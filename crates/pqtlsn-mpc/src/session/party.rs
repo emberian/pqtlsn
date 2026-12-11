@@ -81,20 +81,18 @@ pub struct SessionParty {
     pub(super) ks_stages_run: usize,
     /// Prover under [`Fault::ForgeResponse`]: the commitment to the forged copy it relayed.
     pub(crate) forged_response: Option<[u8; 32]>,
-    /// The chain this party reads under chain-ordered release ([`crate::chain`]).
-    pub(crate) chain: Option<Arc<dyn crate::chain::ChainView>>,
-    /// Prover, chain-ordered release: how it posts the response commitment.
-    pub(crate) committer: Option<Arc<dyn crate::chain::Committer>>,
-    /// Prover, chain-ordered release: the response records' commitment and the records.
-    pub(crate) chain_response: Option<([u8; 32], Vec<Vec<u8>>)>,
-    /// Seat, chain-ordered release: how often to read the chain, and how long to wait for the
-    /// commitment.
-    pub(crate) chain_poll: (Duration, Duration),
-    /// Seat, chain-ordered release: how it posts its release, and the Solana key that owns its
-    /// seat in the request's seat set.
-    pub(crate) releaser: Option<(Arc<dyn crate::chain::Releaser>, [u8; 32])>,
-    /// Seat, chain-ordered release: the least seat fee it works for ([`crate::chain::check_seat_fee`]).
-    pub(crate) min_seat_fee: u64,
+    /// Seat in the prover's process, deferred release: the rule it admits a session by
+    /// ([`SessionParty::set_deferred_seat`]); a seat in another process admits at its hello.
+    pub(crate) deferred_seat: Option<Arc<dyn crate::release::DeferredSeat>>,
+    /// Seat in the prover's process: the prover's admission block for this session
+    /// ([`crate::release::DeferredProver::admission`]), set by the session before it links or binds.
+    pub(crate) admission_proof: Vec<u8>,
+    /// Seat, deferred release: the admitted session's hold.
+    pub(crate) hold: Option<Box<dyn crate::release::SeatHold>>,
+    /// Prover, deferred release: how it commits the response ([`SessionParty::set_deferred_prover`]).
+    pub(crate) prover: Option<Arc<dyn crate::release::DeferredProver>>,
+    /// Prover, deferred release: the response records it commits.
+    pub(crate) deferred_response: Option<Vec<Vec<u8>>>,
     /// The session is bound to what it is for: from the start ([`BindAt::Hello`]), or since its
     /// one [`SessionParty::bind`]. The handshake is refused before.
     pub(crate) bound: bool,
@@ -207,12 +205,11 @@ impl SessionParty {
             ks_ms: None,
             ks_stages_run: 0,
             forged_response: None,
-            chain: None,
-            committer: None,
-            chain_response: None,
-            chain_poll: (Duration::from_millis(500), Duration::from_secs(300)),
-            releaser: None,
-            min_seat_fee: 0,
+            deferred_seat: None,
+            admission_proof: Vec::new(),
+            hold: None,
+            prover: None,
+            deferred_response: None,
             bound: cfg.bind == BindAt::Hello,
             bound_template: None,
         }
@@ -253,16 +250,14 @@ impl SessionParty {
     /// afterwards names the binding. What ran before (links, base OTs, preprocessing, key
     /// generation, stages garbled ahead) took none of the bound values as input.
     ///
-    /// A seat under chain-ordered release admits the request here ([`crate::chain::admit`]), as
-    /// [`SessionParty::link`] does for a session bound at its hello. A refused bind leaves the
-    /// session unbound; its caller ends it.
+    /// A seat under deferred release admits the request here ([`Self::admit_deferred`]), as
+    /// [`SessionParty::link`] does for a session bound at its hello (a seat in another process
+    /// admitted it at the bind message already). A refused bind leaves the session unbound; its
+    /// caller ends it.
     pub fn bind(&mut self, b: &Binding, policy: FlightPolicy) -> Result<()> {
         let cfg = self.bound_config(b, &policy)?;
-        if self.party.me() != 0 && cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
-            let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
-            let (_, owner) = self.releaser.as_ref().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
-            let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
-            crate::chain::admit(view, &cfg, &pk, owner, &self.identity.public_key(), self.min_seat_fee)?;
+        if self.party.me() != 0 && cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && self.hold.is_none() {
+            self.admit_deferred(&cfg, &b.session_id(&self.party.sid))?;
         }
         self.cfg = cfg;
         self.policy = policy;
@@ -274,15 +269,13 @@ impl SessionParty {
 
     /// Channels, base OTs, and all preprocessing. Nothing here depends on the TLS session.
     ///
-    /// A seat under chain-ordered release first admits the request ([`crate::chain::admit`]), before
+    /// A seat under deferred release first admits the request ([`Self::admit_deferred`]), before
     /// any work: a seat in this process has no hello where it would.
     pub fn link(&mut self) -> Result<()> {
         // A prepared session has no request yet: its seat admits one at the bind.
-        if self.bound && self.party.me() != 0 && self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
-            let view = self.chain.as_deref().ok_or(MpcError::Refused("chain-ordered release without a chain to watch"))?;
-            let (_, owner) = self.releaser.as_ref().ok_or(MpcError::Refused("chain-ordered release without a way to post it"))?;
-            let pk = self.identity.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
-            crate::chain::admit(view, &self.cfg, &pk, owner, &self.identity.public_key(), self.min_seat_fee)?;
+        if self.bound && self.party.me() != 0 && self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && self.hold.is_none() {
+            let (cfg, sid) = (self.cfg, self.party.sid);
+            self.admit_deferred(&cfg, &sid)?;
         }
         if self.cfg.seal_links {
             let sid = self.party.sid;
@@ -323,23 +316,32 @@ impl SessionParty {
         &self.request_records
     }
 
-    /// Chain-ordered release ([`crate::chain`]): the chain this party reads and, for the prover,
-    /// how it posts the response commitment.
-    pub fn set_chain(&mut self, view: Arc<dyn crate::chain::ChainView>, committer: Option<Arc<dyn crate::chain::Committer>>) {
-        self.chain = Some(view);
-        self.committer = committer;
+    /// Prover, deferred release: how it commits the response and opens its pad to it.
+    pub fn set_deferred_prover(&mut self, prover: Arc<dyn crate::release::DeferredProver>) {
+        self.prover = Some(prover);
     }
 
-    /// Seat, chain-ordered release: how it posts its own release, and `owner`, the Solana key that
-    /// owns its seat in the request's seat set ([`crate::chain::check_seat`]).
-    pub fn set_releaser(&mut self, releaser: Arc<dyn crate::chain::Releaser>, owner: [u8; 32]) {
-        self.releaser = Some((releaser, owner));
+    /// Seat in the prover's process, deferred release: the rule it admits a session by.
+    pub fn set_deferred_seat(&mut self, seat: Arc<dyn crate::release::DeferredSeat>) {
+        self.deferred_seat = Some(seat);
     }
 
-    /// Seat, chain-ordered release: the least seat fee ([`pqtlsn_sol_wire::account::request::SEAT_FEE`])
-    /// it works for; it refuses a request that pays less before any work. Default 0.
-    pub fn set_min_seat_fee(&mut self, min_seat_fee: u64) {
-        self.min_seat_fee = min_seat_fee;
+    /// Seat, deferred release: the hold of a session admitted elsewhere (a remote seat's hello).
+    pub(crate) fn set_hold(&mut self, hold: Box<dyn crate::release::SeatHold>) {
+        self.hold = Some(hold);
+    }
+
+    /// Seat in the prover's process: admit the deferred session `cfg` with id `sid` by this seat's
+    /// rule ([`crate::release::DeferredSeat::admit`]), shown the prover's block
+    /// [`Self::admission_proof`].
+    fn admit_deferred(&mut self, cfg: &Config, sid: &[u8; 32]) -> Result<()> {
+        let seat = self.deferred_seat.clone().ok_or(MpcError::Refused(crate::release::NOT_SERVED.why))?;
+        let prover_key = pqtlsn_crypto::keccak::sha3_256(&self.roster[0]);
+        let seat_key = self.identity.public_key();
+        let a = crate::release::Admission { cfg, sid, prover_key: &prover_key, seat_key: &seat_key, proof: &self.admission_proof };
+        let (hold, _) = seat.admit(&a).map_err(|v| MpcError::Refused(v.why))?;
+        self.hold = Some(hold);
+        Ok(())
     }
 
     /// Every secret byte string this party holds in the clear: its share of `SATS_0`, the prover's
@@ -357,11 +359,6 @@ impl SessionParty {
             out.push(h.server.clone());
         }
         out
-    }
-
-    /// Seat: how often it reads the chain and how long it waits for the commitment.
-    pub fn set_chain_poll(&mut self, every: Duration, timeout: Duration) {
-        self.chain_poll = (every, timeout);
     }
 
     /// One garbled stage under the configured [`Engine`].
@@ -415,19 +412,11 @@ impl SessionParty {
         if self.key_generated {
             return Err(MpcError::Protocol("the client key share was already generated"));
         }
-        if self.cfg.key_exchange == KeyExchange::SplitHybrid {
-            return self.split_keygen();
-        }
         let params = self.cfg.params();
         let hybrid = self.cfg.group.has_x25519();
         let rho = self.party.coin()?;
-        let (secret, t_share) = match self.cfg.keygen {
-            Keygen::SplitCbd1 => mlkem::keygen_share_eta(&params, &rho, 1, &mut self.party.prg),
-            Keygen::Exact => {
-                let (s, e) = self.exact_noise_shares(&rho)?;
-                mlkem::keygen_from_shares(&params, &rho, s, e)
-            }
-        };
+        let (s, e) = self.exact_noise_shares(&rho)?;
+        let (secret, t_share) = mlkem::keygen_from_shares(&params, &rho, s, e);
         let mut public = mlkem::encode_public_share(&t_share);
         let scalar = if hybrid {
             let x = wei25519::random_cofactor_scalar(&mut self.party.prg);
@@ -466,7 +455,7 @@ impl SessionParty {
         if let Some(x) = sum {
             share.extend_from_slice(&x.to_montgomery_u().to_bytes_le());
         }
-        self.key = Some(EphemeralKeyShare { mlkem: Some(secret), x25519: scalar, kem: None });
+        self.key = Some(EphemeralKeyShare { mlkem: Some(secret), x25519: scalar });
         self.key_generated = true;
         self.client_share = share.clone();
         Ok(share)
@@ -847,11 +836,7 @@ impl SessionParty {
         }
         let hello_hash = cfg.suite.hash().hash(&transcript);
         let hl = cfg.suite.hash().out_len();
-        let mut inputs = if cfg.key_exchange == KeyExchange::SplitHybrid {
-            self.split_inputs(key, &server_share, &hello_hash)?
-        } else {
-            self.shared_inputs(key, &server_share, &hello_hash)?
-        };
+        let mut inputs = self.shared_inputs(key, &server_share, &hello_hash)?;
         if crate::kschedule::applies(&cfg) {
             return self.ks_handshake(inputs, hello_hash, transcript);
         }
@@ -940,8 +925,10 @@ impl SessionParty {
                     Some(a) => a.as_slice(),
                     None => records.ok_or(MpcError::Protocol("the prover holds the response"))?,
                 };
-                let c = crate::quorum::chain_response_commitment(recs).ok_or(MpcError::Malformed("a response the program would not seal"))?;
-                self.chain_response = Some((c, recs.to_vec()));
+                if !self.prover.as_ref().is_some_and(|p| p.response_admissible(recs)) {
+                    return Err(MpcError::Malformed("a response the application would not commit"));
+                }
+                self.deferred_response = Some(recs.to_vec());
             }
             self.resp_commit = Some([0; 32]);
             return Ok([0; 32]);
@@ -983,24 +970,19 @@ impl SessionParty {
         if std::mem::replace(&mut self.response_checked, true) {
             return Err(MpcError::Refused("the response check runs once per session"));
         }
-        // Records `Seal` would refuse (more than the largest buffer, or not tiling it) could never
-        // be committed: neither party works on them (system read F10).
-        let sealable = |r: &[Vec<u8>]| {
-            let buf = r.concat();
-            buf.len() <= pqtlsn_sol_wire::account::request::MAX_BUFFER as usize && pqtlsn_wire::records::tile(&buf).is_some()
-        };
+        // Records the application could never commit: neither party works on them (system read F10).
         let recs = if self.party.me() == 0 {
             let r = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
-            if !sealable(r) {
-                return Err(MpcError::Refused("a response the program would not seal"));
+            if !self.prover.as_ref().is_some_and(|p| p.response_admissible(r)) {
+                return Err(MpcError::Refused("a response the application would not commit"));
             }
             self.party.net.send(1, frame_records(r))?;
             r.to_vec()
         } else {
             unframe_records(&self.party.net.recv(0)?).ok_or(MpcError::Malformed("relayed response"))?
         };
-        if !sealable(&recs) {
-            return Err(MpcError::Refused("a response the program would not seal"));
+        if self.party.me() != 0 && !self.hold.as_ref().is_some_and(|h| h.response_admissible(&recs)) {
+            return Err(MpcError::Refused("a response the application would not commit"));
         }
         let kiv = self.run_stage(&crate::respcheck::server_keys_stage(&sats)?, &[])?.kept;
         let verdicts = crate::respcheck::check(self, &kiv, &recs, 0)?;
@@ -1118,23 +1100,14 @@ impl SessionParty {
         if self.ahead.request.as_ref().is_some_and(|(t, _)| *t != template_digest) {
             return Err(MpcError::Refused("the request is not the one the session prepared for"));
         }
-        // Chain-ordered: the request account names the template it was made for (and a pool
-        // request carries its bytes); a session over any other request stops here, before a record
-        // is made.
+        // Deferred: the application has the last word on the request before a record is made.
         if self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
-            if let Some(view) = self.chain.as_deref() {
-                let reg = view
-                    .account(&self.cfg.context)?
-                    .as_deref()
-                    .and_then(crate::chain::Registration::read)
-                    .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
-                if reg.template != template_digest {
-                    return Err(MpcError::Refused("the request is not the template the request account names"));
-                }
-                // The requester chose how its request may be sent; nothing else is run for it.
-                if let Some(why) = reg.refusal(&cfg) {
-                    return Err(MpcError::Refused(why));
-                }
+            if let Some(h) = self.hold.as_mut() {
+                h.request(&cfg, &template_digest)?;
+            } else if let Some(p) = self.prover.as_ref() {
+                p.request(&cfg, &template_digest)?;
+            } else {
+                return Err(MpcError::Refused(crate::release::NOT_SERVED.why));
             }
         }
         let hl = cfg.suite.hash().out_len();

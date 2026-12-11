@@ -117,7 +117,7 @@ async function listing() {
   const all = await ctx.rpc.programAccounts(P(), null, { slice: { offset: 0, length: 8 } });
   return all.map((a) => ({ address: a.address, magic: ascii(a.data) }));
 }
-const requestMagics = () => new Set((ctx.L.L.request_layouts || [{ magic: ctx.L.L.magic.request }]).map((l) => l.magic));
+const requestMagics = () => new Set([ctx.L.L.magic.request]);
 
 /** Request accounts (all, or the addresses given) in a layout the decoders know, decoded: their
  *  bodies by getMultipleAccounts, 100 to a call. */
@@ -126,7 +126,7 @@ async function requestAccounts(addrs = null) {
   if (!addrs) { const m = requestMagics(); addrs = (await listing()).filter((a) => m.has(a.magic)).map((a) => a.address); }
   const bodies = await ctx.rpc.accounts(addrs);
   const out = [];
-  bodies.forEach((a, i) => { if (a && a.owner === P() && L.requestLayout(a.data)) out.push({ address: addrs[i], ...a, r: L.request(a.data) }); });
+  bodies.forEach((a, i) => { if (a && a.owner === P() && L.isRequest(a.data)) out.push({ address: addrs[i], ...a, r: L.request(a.data) }); });
   return out;
 }
 const PAGE = 25;
@@ -198,15 +198,13 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
   const what = (m) => {
     const named = Object.entries(M).find(([, v]) => v === m);
     if (named) return [named[0].replace("_", " "), ""];
-    const rl = (L.L.request_layouts || []).find((l) => l.magic === m);
-    if (rl) return [`request, retired layout (${rl.head_len}-byte head): decoded, and still settled and closed by the program`, "warn"];
     return [`unknown layout${m.slice(0, 7) === M.request.slice(0, 7) || m.slice(0, 7) === M.seat.slice(0, 7) ? " v" + m[7] : ""}: not decoded (a build these layouts do not describe wrote it)`, "warn"];
   };
   out.append(h("h2", {}, "Accounts by layout"), table(["magic", "accounts", "what"], [...counts].sort().map(([m, n]) => { const [w, cls] = what(m); return h("tr", {}, h("td", {}, m), h("td", {}, n), h("td", { class: cls }, w)); })));
   show();
   const rm = requestMagics();
   const reqAddrs = all.filter((a) => rm.has(a.magic)).map((a) => a.address).sort();
-  const seatAddrs = all.filter((a) => a.magic === M.seat || a.magic === M.seat_retired).map((a) => a.address).sort();
+  const seatAddrs = all.filter((a) => a.magic === M.seat).map((a) => a.address).sort();
   if (only !== "seats") {
   status("reading requests");
   const ra = only === "requests" ? at : 0;
@@ -214,7 +212,7 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
   reqs.sort((a, b) => Number(b.r.head.CREATED_SLOT - a.r.head.CREATED_SLOT));
   out.append(h("h2", {}, `Requests (${reqAddrs.length} open accounts${reqAddrs.length > PAGE ? `; ${ra + 1} to ${Math.min(ra + PAGE, reqAddrs.length)} here` : ""})`),
     reqs.length ? table(["request", "state", "url", "seat", "fees", "created"], reqs.map(({ address, r }) => h("tr", {},
-      h("td", {}, addrLink("request", address), r.layout.current ? "" : h("div", { class: "warn" }, `retired layout ${r.layout.magic}`)), h("td", {}, stateWords(r.head, L.L)), h("td", { class: "wrap" }, ascii(r.url) || h("span", { class: "dim" }, "—")),
+      h("td", {}, addrLink("request", address)), h("td", {}, stateWords(r.head, L.L)), h("td", { class: "wrap" }, ascii(r.url) || h("span", { class: "dim" }, "—")),
       h("td", {}, keyLink("seat", r.head.SEAT)), h("td", {}, `${tokens(r.head.PROVER_FEE)} + ${tokens(r.head.SEAT_FEE)}`), h("td", {}, slotWhen(r.head.CREATED_SLOT)))))
       : h("p", { class: "dim" }, "None open now. A settled request is closed and its account is gone; its transactions remain: see ", link("activity", "activity"), "."),
     nextPage(`requests/${ra + PAGE}`, ra, reqAddrs.length));
@@ -410,7 +408,6 @@ function requestFields(r) {
   });
   const owed = (H.PROVER_FEE + H.SEAT_FEE + H.BUILDER_ON_PROVER + H.BUILDER_ON_SEAT);
   return h("div", {}, kv([
-    ["layout", r.layout.magic, r.layout.current ? "" : h("span", { class: "warn" }, ` (retired: written by an earlier build; the program still settles and closes it, ${r.layout.head_len}-byte head)`)],
     ["state", h("b", {}, stateWords(H, L.L)), H.SETTLED ? h("span", { class: "dim" }, " · settled") : ""],
     ["mode", H.MODE === M.SELF ? "self: the requester is its own prover" : "pool: any prover may claim it" + (isZero(H.PROVER) ? "" : " (one named prover)")],
     ["url", ascii(r.url) || "—"], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(H.SPKI_SHA256))], ["server id", h("span", { class: "hash" }, hex(H.SERVER_ID))],
@@ -607,7 +604,7 @@ async function viewSeat(out, addr, show, alive, before = null) {
         ["expiry", expiryWords(s.EXPIRY)], ["signatures made", `${popcount(s.LEAVES)} of ${L.L.limits["jorts::LEAVES"]} one-time leaves`], ["genesis", plainKey(s.GENESIS)],
         ["link key", s.LINK_KEY ? [h("span", { class: "hash" }, hex(s.LINK_KEY)), h("span", { class: "dim" }, " (Keccak-256 of its ML-DSA-87 key: a prover talks to this seat only if the key in its hello hashes to this)")]
           : h("span", { class: "warn" }, `none: a seat of the layout before the link key (${k.magic}); the program still closes and pays it, but serves no new request with it`)],
-        ["attested", k.retired || !s.ATTESTED_UNTIL ? h("span", { class: "dim" }, "never: no attestation was registered for this seat")
+        ["attested", !s.ATTESTED_UNTIL ? h("span", { class: "dim" }, "never: no attestation was registered for this seat")
           : [`its registration counts until ${when(s.ATTESTED_UNTIL)}`, h("span", { class: "dim" }, " (an attested seat keeps its key for good and releases only until then, or after a fresh registration; its record is the account [\"attest\", seat])")]],
       ]));
     } else if (k.kind === "seat_closed") {

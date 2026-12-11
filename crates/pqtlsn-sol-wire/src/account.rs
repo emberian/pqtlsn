@@ -76,12 +76,6 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// the program checks on every release and clears only for a key no seat held before ([`key`]).
 pub mod seat {
     pub const MAGIC: [u8; 8] = *b"PQSLSEA2";
-    /// A seat made before the link key was in the account ([`RETIRED_LEN`] bytes, the same fields
-    /// up to [`BUMP`]). No prover can tell who answers for it, so nothing takes it as a seat: no
-    /// request is created or released under it and it is not attested. Its owner is still read
-    /// ([`owner`]), for the fee of a release it made before, and still closes it.
-    pub const RETIRED_MAGIC: [u8; 8] = *b"PQSLSEA1";
-    pub const RETIRED_LEN: usize = 289;
     /// All a closed seat's account holds, for good: its address is never a seat again. The magic,
     /// then the owner ([`CLOSED_OWNER`]), who is still paid the seat fee of a request the seat
     /// released before it closed.
@@ -111,9 +105,6 @@ pub mod seat {
     /// (`Release` refuses it afterwards, until it registers a fresh quote). So
     /// every release an attested seat lands is signed by the one key its record names, while a
     /// registration of it counted: what `crate::attest::attested_answer` rests on.
-    ///
-    /// These bytes held a count of unsettled requests before any seat of this layout existed, and
-    /// nothing wrote them since: every seat created before this field reads zero.
     pub const ATTESTED_UNTIL: usize = 148; // u32
     /// Last slot at which the seat's key may attest; set at creation and rotation, lowered by
     /// `ExpireSeat`.
@@ -178,13 +169,12 @@ pub mod seat {
         super::arr(data, LINK_KEY)
     }
 
-    /// The owner of a seat account's data, live, retired or closed (its tombstone keeps the owner,
+    /// The owner of a seat account's data, live or closed (its tombstone keeps the owner,
     /// who is still paid for the releases it made); `None` for anything else.
     #[must_use]
     pub fn owner(data: &[u8]) -> Option<[u8; 32]> {
         match (data.get(..8)?, data.len()) {
             (m, LEN) if m == MAGIC => super::arr(data, OWNER),
-            (m, RETIRED_LEN) if m == RETIRED_MAGIC => super::arr(data, OWNER),
             (m, CLOSED_LEN) if m == CLOSED_MAGIC => super::arr(data, CLOSED_OWNER),
             _ => None,
         }
@@ -228,7 +218,7 @@ pub mod seat {
 /// that party deviating; every other outcome returns each amount to whoever posted it (see the
 /// states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQC";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQD";
 
     /// Mode B: any prover may claim the request ([`PROVER`] zero), or only the one it names.
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
@@ -279,9 +269,6 @@ pub mod request {
     ///   the requester.
     /// * [`EXPIRED_SEAT_SILENT`]: committed, but no release by [`release_end`]: fees to the
     ///   requester, and the seat logged as silent (`pqtlsn/silent`).
-    /// * [`EXPIRED_RETIRED_LAYOUT`]: a request of a [`RETIRED`] layout that had not concluded when
-    ///   the program was upgraded past its layout, settled at once (no instruction but `Settle`
-    ///   and the closes serves it any more): both fees to the requester, nobody logged.
     pub const EXPIRED: u8 = 7;
     /// Under [`CHECK_TAGS`]: the committed records hold one the submitter's own commit rule refuses,
     /// read on-chain under the released secret: a record failing its tag, a padded record (its last
@@ -298,8 +285,7 @@ pub mod request {
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
     pub const EXPIRED_SEAT_SILENT: u32 = 2;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
-    // 4 retired (a fact its submitter never posted).
-    pub const EXPIRED_RETIRED_LAYOUT: u32 = 5;
+    // 4 retired (a fact its submitter never posted), 5 retired (a request of a retired layout).
 
     /// The kinds of a [`FAULTED`] outcome (the low byte of [`RESULT_CODE`]; the record's index
     /// above it). Each is a refusal of `pqtlsn_mpc::respcheck::commit_rule`.
@@ -464,76 +450,66 @@ pub mod request {
     /// `create_with_seed(submitter, buffer_seed(request), program)`, whose head `Commit` sets to
     /// this request's address; the records follow it.
     pub const BUFFER: usize = 408; // 32
-    pub const CREATED_SLOT: usize = 472; // u64
+    pub const CREATED_SLOT: usize = 440; // u64
     /// The last slot for a commitment.
-    pub const DEADLINE_SLOT: usize = 480; // u64
+    pub const DEADLINE_SLOT: usize = 448; // u64
     /// The slot the submitter was fixed: the claim, or the creation in [`MODE_SELF`].
-    pub const CLAIM_SLOT: usize = 488; // u64
-    pub const COMMIT_SLOT: usize = 496; // u64
+    pub const CLAIM_SLOT: usize = 456; // u64
+    pub const COMMIT_SLOT: usize = 464; // u64
     /// Slots after the claim within which the commitment must land; past it with no commitment a
     /// pool request reopens. In [`MODE_SELF`] the deadline less the creation slot.
-    pub const CLAIM_WINDOW: usize = 504; // u64
+    pub const CLAIM_WINDOW: usize = 472; // u64
     /// DREGG base units paid to the prover on [`FULFILLED`], and on [`UNANSWERED`] under
     /// [`PAY_ON_ANSWER`] ([`PROVER_PAY`]).
-    pub const PROVER_FEE: usize = 512; // u64
+    pub const PROVER_FEE: usize = 480; // u64
     /// DREGG base units paid to the seat's owner when its release lands by [`release_end`].
-    pub const SEAT_FEE: usize = 520; // u64
+    pub const SEAT_FEE: usize = 488; // u64
     /// The slot of `Settle` (0 before): [`CLOSE_GRACE`] runs from it.
-    pub const SETTLE_SLOT: usize = 528; // u64
-    pub const RESULT_SLOT: usize = 536; // u64
+    pub const SETTLE_SLOT: usize = 496; // u64
+    pub const RESULT_SLOT: usize = 504; // u64
     /// The server's `Date` header as unix seconds (0 without one), in [`FULFILLED`] and in
     /// [`UNANSWERED`]: there, an authenticated "as of this date the server returned no such
     /// value".
-    pub const RESULT_DATE: usize = 544; // u64
-    pub const N_RECORDS: usize = 552; // u32
+    pub const RESULT_DATE: usize = 512; // u64
+    /// DREGG base units paid to the builders ([`BUILDER_OWNER_MAINNET`]) when [`PROVER_FEE`] is
+    /// paid to the prover: [`builder_share`] of it, computed and escrowed at `CreateRequest` and
+    /// read from here at `Settle`, so a later program never changes what a funded request pays.
+    pub const BUILDER_ON_PROVER: usize = 520; // u64
+    /// The same for [`SEAT_FEE`], paid when the seat's owner is paid.
+    pub const BUILDER_ON_SEAT: usize = 528; // u64
+    pub const N_RECORDS: usize = 536; // u32
     /// The response buffer's declared length ([`BUFFER`]), set at `Commit`; zero before it and
     /// once `CloseBuffer` returned its rent to the submitter.
-    pub const BUFFER_LEN: usize = 556; // u32
+    pub const BUFFER_LEN: usize = 540; // u32
     /// The outcome's code: 0 in [`FULFILLED`]; in [`UNANSWERED`] the code of the first query that
     /// did not match ([`RESULT_QUERY`] says which); in [`NO_ANSWER`] / [`EXPIRED`] why.
-    pub const RESULT_CODE: usize = 560; // u32
+    pub const RESULT_CODE: usize = 544; // u32
     /// Where the result rows of queries 1.. begin ([`result`]): `N_QUERIES - 1` rows of
     /// [`RESULT_ROW_LEN`] bytes, a row's code at 0 (u32), its kind at 4, its length at 5, its
     /// value at 8.
-    pub const RESULTS: usize = 564; // u32
+    pub const RESULTS: usize = 548; // u32
     /// Length of the template's bytes, stored at the account's end ([`template_bytes`]); 0 when
     /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
-    pub const TEMPLATE_LEN: usize = 568; // u16
-    pub const URL_LEN: usize = 570; // u16
+    pub const TEMPLATE_LEN: usize = 552; // u16
+    pub const URL_LEN: usize = 554; // u16
     /// The request's POLICY, fixed at creation and returned by [`super::answer`]: how the request
     /// is sent ([`REQUEST_SHAPE`]), with [`MODE`], [`CHECK`] and [`PROVER_PAY`]. Which policies
     /// exist, and which sessions serve each, is one table (`crate::combos`: `request` at
     /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
     /// statement names the request account, so it is bound to this policy too.
-    pub const REQUEST_SHAPE: usize = 572; // u8
+    pub const REQUEST_SHAPE: usize = 556; // u8
     /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
     /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
     /// [`UNANSWERED`] alike.
-    pub const RESULT_KIND: usize = 575; // u8
-    pub const RESULT_LEN: usize = 576; // u8
+    pub const RESULT_KIND: usize = 557; // u8
+    pub const RESULT_LEN: usize = 558; // u8
     /// In [`UNANSWERED`], the first query that did not match.
-    pub const RESULT_QUERY: usize = 577; // u8
-    pub const RESULT_VALUE: usize = 612; // 128
-    /// In [`MODE_POOL`], the only key that may claim, or zero for any; zero in [`MODE_SELF`].
-    pub const PROVER: usize = 740; // 32
-    /// The statement's pad commitment (`pqtlsn_wire::digest::pad_commitment`), set at `Commit`; `Seal`
-    /// takes the pad and salt that open it ([`PAD`]).
-    pub const PAD_COMMIT: usize = 772; // 32
-    pub const URL: usize = 804; // up to MAX_URL
-    pub const MAX_URL: usize = 180;
-    /// DREGG base units paid to the builders ([`BUILDER_OWNER_MAINNET`]) when [`PROVER_FEE`] is
-    /// paid to the prover: [`builder_share`] of it, computed and escrowed at `CreateRequest` and
-    /// read from here at `Settle`, so a later program never changes what a funded request pays.
-    pub const BUILDER_ON_PROVER: usize = 984; // u64
-    /// The same for [`SEAT_FEE`], paid when the seat's owner is paid.
-    pub const BUILDER_ON_SEAT: usize = 992; // u64
+    pub const RESULT_QUERY: usize = 559; // u8
     /// When the prover is paid, part of the request's policy (returned by [`super::answer`]):
     /// [`PAY_ON_ANSWER`] or [`PAY_ON_MATCH`]. The requester chooses it at creation; it decides only
     /// [`UNANSWERED`] (a [`FULFILLED`] request always pays the prover, any other outcome never
-    /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee. Absent from
-    /// [`RETIRED`] layouts before v11: [`prover_pay`] reads [`PAY_ON_ANSWER`], which those layouts
-    /// applied.
-    pub const PROVER_PAY: usize = 1000; // u8
+    /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee.
+    pub const PROVER_PAY: usize = 560; // u8
     /// The response check the request demands, part of its policy (returned by [`super::answer`]),
     /// fixed at creation: 0, [`CHECK_TAGS`], or [`CHECK_TAGS`] | [`CHECK_CLOSE`] (`crate::combos::Check`).
     /// Under [`CHECK_TAGS`] the prover and the seat check every response record's tag inside the
@@ -541,10 +517,8 @@ pub mod request {
     /// what its commit rule admits (`respcheck::commit_rule`); `Open` applies the same rule to what
     /// was committed, so a committed record the rule refuses is the submitter's doing:
     /// [`FAULTED`]. In [`MODE_POOL`] the prover posts a bond at `Claim` ([`bond`]). The statement
-    /// names the request account, so the seat's signature is over a request with this policy. Zero
-    /// in requests written before it (v12 kept the byte zero), and absent before v11: [`check`]
-    /// reads 0. Bytes 1002 to 1007 are zero.
-    pub const CHECK: usize = 1001; // u8
+    /// names the request account, so the seat's signature is over a request with this policy.
+    pub const CHECK: usize = 561; // u8
     /// [`CHECK`] bit: the response's records are checked in the computation, and a committed record
     /// that fails the commit rule on-chain is [`FAULTED`].
     pub const CHECK_TAGS: u8 = 1;
@@ -552,110 +526,45 @@ pub mod request {
     /// authenticated `close_notify` (a stream that stops without one is [`FAULTED`]), so a path
     /// that cuts the stream after a whole record gets no outcome but expiry.
     pub const CHECK_CLOSE: u8 = 2;
+    pub const RESULT_VALUE: usize = 562; // 128
+    /// In [`MODE_POOL`], the only key that may claim, or zero for any; zero in [`MODE_SELF`].
+    pub const PROVER: usize = 690; // 32
+    /// The statement's pad commitment (`pqtlsn_wire::digest::pad_commitment`), set at `Commit`; `Seal`
+    /// takes the pad and salt that open it ([`PAD`]).
+    pub const PAD_COMMIT: usize = 722; // 32
     /// The builders' wallet whose associated DREGG account `CreateRequest` checked and escrowed
     /// the builders' shares for (the build's wallet then); `Settle` pays those shares to that
     /// wallet's associated account and nowhere else, so a later build with another wallet never
-    /// redirects them (review F3). Absent from [`RETIRED`] layouts before v12: [`builder_wallet`]
-    /// reads `None`, and `Settle` pays the running build's wallet, as those layouts did.
-    pub const BUILDER_WALLET: usize = 1008; // 32
-    pub const HEAD_LEN: usize = 1040;
+    /// redirects them (review F3).
+    pub const BUILDER_WALLET: usize = 754; // 32
+    pub const URL: usize = 786; // up to MAX_URL
+    pub const MAX_URL: usize = 180;
+    /// Bytes 966 and 967 are zero: the head is a multiple of 8 bytes, so the tail's opening state
+    /// (`Extractor`) is 8-byte aligned in account data.
+    pub const HEAD_LEN: usize = 968;
 
-    /// A layout of the request account: its magic and the length of its head. The head is
-    /// append-only: a new layout keeps every field of the one before at its offset and only adds
-    /// fields after its head, and the tail (the queries at the head's end, the opening state, the
-    /// result rows, the template's bytes) follows the head as it always did. So a field `at` of
-    /// `width` bytes is in a layout iff `at + width <= head_len` ([`Layout::has`]), and an account
-    /// of a [`RETIRED`] layout reads with this module's offsets, each field it lacks at its
-    /// documented default. A layout change that moved a field could not be described this way:
-    /// make it append-only, or give [`Layout`] the moved offset.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Layout {
-        pub magic: [u8; 8],
-        pub head_len: usize,
-    }
-
-    impl Layout {
-        /// Whether `width` bytes at `at` are in this layout's head.
-        #[must_use]
-        pub const fn has(&self, at: usize, width: usize) -> bool {
-            at + width <= self.head_len
-        }
-        /// This program's own layout, the one every instruction serves.
-        #[must_use]
-        pub const fn is_current(&self) -> bool {
-            self.head_len == HEAD_LEN && u64::from_le_bytes(self.magic) == u64::from_le_bytes(MAGIC)
-        }
-        /// Where the queries begin (the head's end).
-        #[must_use]
-        pub const fn query(&self) -> usize {
-            self.head_len
-        }
-        /// How much longer the current layout's head is: a tail offset of the current layout less
-        /// this is the same tail offset in this layout.
-        #[must_use]
-        pub const fn shift(&self) -> usize {
-            HEAD_LEN - self.head_len
-        }
-    }
-
-    /// The layout `CreateRequest` writes.
-    pub const CURRENT: Layout = Layout { magic: MAGIC, head_len: HEAD_LEN };
-
-    /// The layouts of earlier builds whose requests this build still settles and closes, newest
-    /// first: a request funded before an in-place upgrade keeps a way out (review F2). `Settle`,
-    /// `CloseBuffer` and `CloseRequest` take them; every other instruction only [`CURRENT`], so a
-    /// retired request that had not concluded settles at once ([`EXPIRED_RETIRED_LAYOUT`]), and a
-    /// concluded one settles by its outcome as its own build would have. A layout leaves this list
-    /// only when no cluster the program runs on can hold a request of it (`sol/DEPLOY.md`,
-    /// "Upgrading").
-    /// * v11 `PQSLREQB` (head 1008): no [`BUILDER_WALLET`].
-    /// * v10 `PQSLREQA` (head 1000): no [`PROVER_PAY`] either.
-    /// * v9 `PQSLREQ9` (head 984): no builders' shares ([`BUILDER_ON_PROVER`], [`BUILDER_ON_SEAT`]
-    ///   read 0: none was escrowed).
-    pub const RETIRED: [Layout; 3] = [
-        Layout { magic: *b"PQSLREQB", head_len: 1008 },
-        Layout { magic: *b"PQSLREQA", head_len: 1000 },
-        Layout { magic: *b"PQSLREQ9", head_len: 984 },
-    ];
-
-    /// The layout of a request account, current or [`RETIRED`], by its magic; `None` for anything
-    /// else or an account shorter than its head.
+    /// Whether `data` is a request account's: its magic, and at least its head.
     #[must_use]
-    pub fn layout(data: &[u8]) -> Option<Layout> {
-        let magic = data.get(..8)?;
-        let l = core::iter::once(CURRENT).chain(RETIRED).find(|l| l.magic == magic)?;
-        (data.len() >= l.head_len).then_some(l)
+    pub fn is_request(data: &[u8]) -> bool {
+        data.len() >= HEAD_LEN && data[..8] == MAGIC
     }
 
-    /// [`PROVER_PAY`], or [`PAY_ON_ANSWER`] in a layout without it; `None` unless [`layout`] knows
-    /// the account.
+    /// [`PROVER_PAY`]; `None` unless `data` is a request account's.
     #[must_use]
     pub fn prover_pay(data: &[u8]) -> Option<u8> {
-        let l = layout(data)?;
-        Some(if l.has(PROVER_PAY, 1) { data[PROVER_PAY] } else { PAY_ON_ANSWER })
+        is_request(data).then(|| data[PROVER_PAY])
     }
 
-    /// A little-endian `u64` field, or 0 in a layout without it (the builders' shares of v9).
-    #[must_use]
-    pub fn u64_or_zero(data: &[u8], at: usize) -> Option<u64> {
-        let l = layout(data)?;
-        if !l.has(at, 8) {
-            return Some(0);
-        }
-        Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
-    }
-
-    /// [`CHECK`], or 0 in a layout without it; `None` unless [`layout`] knows the account.
+    /// [`CHECK`]; `None` unless `data` is a request account's.
     #[must_use]
     pub fn check(data: &[u8]) -> Option<u8> {
-        let l = layout(data)?;
-        Some(if l.has(CHECK, 1) { data[CHECK] } else { 0 })
+        is_request(data).then(|| data[CHECK])
     }
 
     /// The bond a pool prover posts at `Claim` of a request under [`CHECK_TAGS`]: what a
     /// [`FAULTED`] outcome costs the requester, the seat fee and its builders' share (both paid out
     /// for the seat's honest release). 0 for a request that takes none ([`MODE_SELF`], or no
-    /// check); `None` unless [`layout`] knows the account. It sits in the request's escrow from the
+    /// check); `None` unless `data` is a request account's. It sits in the request's escrow from the
     /// claim; a lapsed claim's is returned when the request reopens, and `Settle` returns it on
     /// every outcome but [`FAULTED`], where it goes to the requester.
     #[must_use]
@@ -665,7 +574,7 @@ pub mod request {
         }
         let seat_fee = u64::from_le_bytes(data.get(SEAT_FEE..SEAT_FEE + 8)?.try_into().ok()?);
         // `CreateRequest` refused fees whose escrow overflows, which bounds this sum.
-        Some(seat_fee.saturating_add(u64_or_zero(data, BUILDER_ON_SEAT)?))
+        Some(seat_fee.saturating_add(u64::from_le_bytes(data.get(BUILDER_ON_SEAT..BUILDER_ON_SEAT + 8)?.try_into().ok()?)))
     }
 
     /// Whether the escrow holds a claimant's bond now: a request that takes one ([`bond`] of a
@@ -675,15 +584,6 @@ pub mod request {
     pub fn bond_posted(data: &[u8]) -> Option<bool> {
         let takes = *data.get(MODE)? == MODE_POOL && check(data)? & CHECK_TAGS != 0;
         Some(takes && data.get(SUBMITTER..SUBMITTER + 32)? != [0; 32] && *data.get(SETTLED)? == 0)
-    }
-
-    /// [`BUILDER_WALLET`]: `Some(wallet)` in a layout that stores it, `Some(None)` in one that
-    /// does not (`Settle` then pays the running build's wallet), `None` unless [`layout`] knows
-    /// the account.
-    #[must_use]
-    pub fn builder_wallet(data: &[u8]) -> Option<Option<[u8; 32]>> {
-        let l = layout(data)?;
-        Some(if l.has(BUILDER_WALLET, 32) { Some(data.get(BUILDER_WALLET..BUILDER_WALLET + 32)?.try_into().ok()?) } else { None })
     }
 
     /// [`PROVER_PAY`]: the prover is paid for any authentic answer, [`UNANSWERED`] included (a
@@ -759,12 +659,14 @@ pub mod request {
     pub const RESULT_ROW_LEN: usize = 136;
 
     /// The template's bytes ([`TEMPLATE_LEN`] of them, the account's last bytes; empty when only
-    /// the digest is stored), in any layout [`layout`] knows; `None` for a malformed account.
+    /// the digest is stored); `None` for a malformed account.
     #[must_use]
     pub fn template_bytes(data: &[u8]) -> Option<&[u8]> {
-        let l = layout(data)?;
+        if !is_request(data) {
+            return None;
+        }
         let n = usize::from(u16::from_le_bytes(data.get(TEMPLATE_LEN..TEMPLATE_LEN + 2)?.try_into().ok()?));
-        if n > MAX_TEMPLATE || data.len() < l.head_len + n {
+        if n > MAX_TEMPLATE || data.len() < HEAD_LEN + n {
             return None;
         }
         data.get(data.len() - n..)
@@ -796,17 +698,18 @@ impl Fees {
     }
 }
 
-/// The fees of a request account in any state and any layout [`request::layout`] knows; `None`
-/// for a malformed account.
+/// The fees of a request account in any state; `None` for anything else.
 #[must_use]
 pub fn fees(data: &[u8]) -> Option<Fees> {
     use request::*;
-    layout(data)?;
+    if !is_request(data) {
+        return None;
+    }
     Some(Fees {
         prover: u64_at(data, PROVER_FEE)?,
         seat: u64_at(data, SEAT_FEE)?,
-        builder_on_prover: u64_or_zero(data, BUILDER_ON_PROVER)?,
-        builder_on_seat: u64_or_zero(data, BUILDER_ON_SEAT)?,
+        builder_on_prover: u64_at(data, BUILDER_ON_PROVER)?,
+        builder_on_seat: u64_at(data, BUILDER_ON_SEAT)?,
     })
 }
 
@@ -833,7 +736,7 @@ pub struct Answer<'a> {
     /// [`request::CHECK`]: whether the response was checked in the computation before it was
     /// committed (and with [`request::CHECK_CLOSE`], ended in the server's `close_notify`).
     pub check: u8,
-    /// The account from its head's end ([`request::Layout::query`]) on: query 0's bytes first, then the others'
+    /// The account from its head's end ([`request::QUERY`]) on: query 0's bytes first, then the others'
     /// ([`request::QUERY_STRIDE`] apart).
     pub query: &'a [u8],
     /// How many queries the request asked; every one matched. [`result`] reads each.
@@ -844,9 +747,8 @@ pub struct Answer<'a> {
     pub slot: u64,
 }
 
-/// The answer of a [`request::FULFILLED`] request (settled or not), in any layout
-/// [`request::layout`] knows (a request answered before an upgrade is still an answer); `None` for
-/// any other state or a malformed account.
+/// The answer of a [`request::FULFILLED`] request (settled or not); `None` for any other state or
+/// a malformed account.
 ///
 /// # Seam contract: program to consumer
 ///
@@ -868,8 +770,7 @@ pub struct Answer<'a> {
 #[must_use]
 pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
     use request::*;
-    let l = layout(data)?;
-    if *data.get(STATE)? != FULFILLED {
+    if !is_request(data) || *data.get(STATE)? != FULFILLED {
         return None;
     }
     let len = usize::from(*data.get(RESULT_LEN)?);
@@ -883,7 +784,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         shape: *data.get(REQUEST_SHAPE)?,
         prover_pay: prover_pay(data)?,
         check: check(data)?,
-        query: data.get(l.query()..)?,
+        query: data.get(QUERY..)?,
         n_queries: *data.get(N_QUERIES)?,
         date_unix: u64_at(data, RESULT_DATE)?,
         kind: *data.get(RESULT_KIND)?,
@@ -907,7 +808,7 @@ pub struct QueryResult<'a> {
 #[must_use]
 pub fn result(data: &[u8], k: usize) -> Option<QueryResult<'_>> {
     use request::*;
-    if layout(data).is_none() || *data.get(STATE)? != FULFILLED || k >= usize::from(*data.get(N_QUERIES)?) {
+    if !is_request(data) || *data.get(STATE)? != FULFILLED || k >= usize::from(*data.get(N_QUERIES)?) {
         return None;
     }
     let (code, kind, len, value) = if k == 0 {
@@ -953,7 +854,7 @@ pub struct Negative {
 #[must_use]
 pub fn negative(data: &[u8]) -> Option<Negative> {
     use request::*;
-    if layout(data).is_none() || *data.get(STATE)? != UNANSWERED {
+    if !is_request(data) || *data.get(STATE)? != UNANSWERED {
         return None;
     }
     let kind = match u32_at(data, RESULT_CODE)? {
@@ -1052,79 +953,11 @@ mod tests {
             d[PROVER_PAY] = pay;
             assert_eq!(super::answer(&d).unwrap().prover_pay, pay);
         }
-        const { assert!(PROVER_PAY >= BUILDER_ON_SEAT + 8 && PROVER_PAY < HEAD_LEN && HEAD_LEN.is_multiple_of(8)) };
+        const { assert!(URL + MAX_URL <= HEAD_LEN && HEAD_LEN.is_multiple_of(8)) };
     }
 
-    /// The head is append-only: every field a retired layout has is at the offset that layout
-    /// wrote it, so these numbers, copied from each layout's commit (v9 251d806, v10 0582ec2, v11
-    /// 3542a9f), never change; a field past a layout's head reads its default there.
-    #[test]
-    fn retired_layouts_read_with_todays_offsets_and_defaults() {
-        use super::request::*;
-        let fixed = [
-            (STATE, 8),
-            (BUMP, 9),
-            (ESCROW_BUMP, 10),
-            (MODE, 11),
-            (SETTLED, 13),
-            (N_QUERIES, 15),
-            (NONCE, 16),
-            (REQUESTER, 24),
-            (SEAT, 56),
-            (SUBMITTER, 184),
-            (PAYER, 344),
-            (BUFFER, 408),
-            (DEADLINE_SLOT, 480),
-            (CLAIM_SLOT, 488),
-            (COMMIT_SLOT, 496),
-            (CLAIM_WINDOW, 504),
-            (PROVER_FEE, 512),
-            (SEAT_FEE, 520),
-            (SETTLE_SLOT, 528),
-            (RESULT_SLOT, 536),
-            (RESULT_DATE, 544),
-            (BUFFER_LEN, 556),
-            (RESULT_CODE, 560),
-            (RESULTS, 564),
-            (TEMPLATE_LEN, 568),
-            (RESULT_KIND, 575),
-            (RESULT_LEN, 576),
-            (RESULT_QUERY, 577),
-            (RESULT_VALUE, 612),
-            (BUILDER_ON_PROVER, 984),
-            (BUILDER_ON_SEAT, 992),
-            (PROVER_PAY, 1000),
-            (CHECK, 1001),
-            (BUILDER_WALLET, 1008),
-        ];
-        for (now, then) in fixed {
-            assert_eq!(now, then);
-        }
-        let heads: [usize; 3] = RETIRED.map(|l| l.head_len);
-        assert_eq!(heads, [1008, 1000, 984]);
-        assert!(CURRENT.is_current() && RETIRED.iter().all(|l| !l.is_current() && l.head_len < HEAD_LEN && l.query() + l.shift() == QUERY));
-        assert_eq!(RETIRED.map(|l| l.magic), [*b"PQSLREQB", *b"PQSLREQA", *b"PQSLREQ9"]);
-        for l in core::iter::once(CURRENT).chain(RETIRED) {
-            let mut d = [0u8; HEAD_LEN + 2];
-            d[..8].copy_from_slice(&l.magic);
-            d[PROVER_PAY] = PAY_ON_MATCH;
-            d[BUILDER_WALLET..BUILDER_WALLET + 32].copy_from_slice(&[0xbb; 32]);
-            d[BUILDER_ON_SEAT..BUILDER_ON_SEAT + 8].copy_from_slice(&5u64.to_le_bytes());
-            let d = &d[..l.head_len];
-            assert_eq!(layout(d), Some(l));
-            assert_eq!(layout(&d[..l.head_len - 1]), None, "shorter than its head");
-            assert_eq!(prover_pay(d), Some(if l.head_len > PROVER_PAY { PAY_ON_MATCH } else { PAY_ON_ANSWER }));
-            assert_eq!(builder_wallet(d), Some((l.head_len > BUILDER_WALLET).then_some([0xbb; 32])));
-            assert_eq!(super::fees(d).map(|f| f.builder_on_seat), Some(if l.head_len > BUILDER_ON_SEAT { 5 } else { 0 }));
-        }
-        let mut other = [0u8; HEAD_LEN];
-        other[..8].copy_from_slice(b"PQSLREQ8");
-        assert_eq!((layout(&other), prover_pay(&other), builder_wallet(&other)), (None, None, None));
-    }
-
-    /// The check policy and the bond: read from byte 1001 (0 in layouts without it, which v11's
-    /// head has but never wrote); a bond only for a pool request under the check, the seat fee and
-    /// its builders' share, posted from the claim until settlement.
+    /// The check policy and the bond: a bond only for a pool request under the check, the seat fee
+    /// and its builders' share, posted from the claim until settlement.
     #[test]
     fn the_check_and_the_bond_read_from_the_head() {
         use super::request::*;
@@ -1142,9 +975,6 @@ mod tests {
         assert_eq!(bond_posted(&d), Some(false), "settled: paid out");
         d[MODE] = MODE_SELF;
         assert_eq!((bond(&d), bond_posted(&d)), (Some(0), Some(false)), "a self-proving requester posts nothing");
-        let mut v10 = [0u8; 1000];
-        v10[..8].copy_from_slice(b"PQSLREQA");
-        assert_eq!(check(&v10), Some(0));
         // Which check bytes exist is the table's (`crate::combos::request`).
         use crate::combos::{request, Request};
         for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
@@ -1179,20 +1009,6 @@ mod tests {
         assert_eq!(run(&[(false, 23, false)], 0), None);
     }
 
-    /// A consumer reads an answer of a retired layout: its queries at that head's end.
-    #[test]
-    fn an_answer_of_a_retired_layout_reads_its_queries_at_its_heads_end() {
-        use super::request::*;
-        let l = RETIRED[1];
-        let mut d = [0u8; HEAD_LEN + 4];
-        d[..8].copy_from_slice(&l.magic);
-        d[STATE] = FULFILLED;
-        d[l.query()..l.query() + 4].copy_from_slice(b"qry0");
-        let d = &d[..l.head_len + 4];
-        let a = super::answer(d).unwrap();
-        assert_eq!((a.query, a.prover_pay), (&b"qry0"[..], PAY_ON_ANSWER));
-    }
-
     #[test]
     fn a_seats_owner_reads_from_the_seat_and_from_its_tombstone() {
         use super::seat::*;
@@ -1221,7 +1037,7 @@ mod tests {
         let f = super::fees(&d).unwrap();
         assert_eq!((f.prover, f.seat, f.builder_on_prover, f.builder_on_seat, f.total(), f.builder()), (7, 8, 9, 10, 34, 19));
         assert_eq!(super::fees(&d[..HEAD_LEN - 1]), None);
-        // Not another known layout's magic (`PQSLREQB` is v11's: it reads as that).
+        // Not a request's magic.
         d[0] ^= 1;
         assert_eq!(super::fees(&d), None);
     }

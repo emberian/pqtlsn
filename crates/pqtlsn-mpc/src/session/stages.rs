@@ -34,9 +34,6 @@ pub(super) fn everyone(n: usize) -> Vec<usize> {
 /// asymmetric engine garbled, before the `ClientHello` ([`SessionParty::garble_ahead`]).
 #[must_use]
 pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
-    if cfg.key_exchange == KeyExchange::SplitHybrid {
-        return crate::split_hybrid::handshake_stage(cfg);
-    }
     let n = cfg.computing();
     let alg = cfg.suite.hash();
     let hl = alg.out_len();
@@ -464,10 +461,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     stages.extend(record_stages(cfg, 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
     let asymmetric = cfg.engine == Engine::Asymmetric;
     let (mut abits, mut triples) = (0usize, 0usize);
-    for (i, s) in stages.iter().enumerate() {
-        if i == 0 && (cfg.keygen != Keygen::Exact || cfg.key_exchange == KeyExchange::SplitHybrid) {
-            continue;
-        }
+    for s in &stages {
         if asymmetric {
             abits += crate::gtp::abits_for(s);
         } else {
@@ -495,7 +489,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     if asymmetric {
         abits += crate::quicksilver::MASK_BITS;
     }
-    if cfg.group.has_x25519() && cfg.key_exchange == KeyExchange::Shared {
+    if cfg.group.has_x25519() {
         abits += 255 * (4 * (n - 1) - 1);
     }
     if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {

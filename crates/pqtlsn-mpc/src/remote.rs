@@ -25,21 +25,23 @@
 //! the configuration. The notary accepts only engines it is configured to serve.
 //!
 //! Who each side knows the other to be. The prover names the seat it will run with before it
-//! connects ([`SeatKey`]): under chain order the link key the request's seat account names
-//! ([`crate::chain::seat_link_key`]), otherwise a key its operator pinned, or (said out loud,
+//! connects ([`SeatKey`]): a key its operator pinned or an application named (by its hash, under
+//! deferred release), or (said out loud,
 //! [`SeatKey::AsPresented`]) whoever answers. A far end that presents another key is refused
 //! before the prover signs the session id; one that presents the seat's key without holding it
 //! fails the sealed link, the first phase, which both keys sign over the session id
 //! ([`crate::net::Net::secure_links`]). Whatever carries the link (TCP, a relay, a browser's data
 //! channel) is therefore only a carrier. The seat knows the prover by the ML-DSA-87 key that signs
-//! the session id, and under chain order by the request's submitter, whose Solana key signs it too.
+//! the session id, and under deferred release by what the application's admission block proves
+//! ([`crate::release`]).
 
 use crate::error::{MpcError, Result};
 use crate::garble::Wires;
 use crate::keyupdate::RequestSplit;
 use crate::net::{link_net, local_mesh, tcp_net, Link, Net, Stats};
 use crate::party::Party;
-use crate::session::{BindAt, Binding, Config, Engine, KeyExchange, Keygen, Mode, Phase, Session, SessionParty};
+use crate::release::{Admission, DeferredProver, DeferredSeat, SeatHold};
+use crate::session::{BindAt, Binding, Config, Engine, Mode, Phase, Session, SessionParty};
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::platform::{Duration, Instant};
@@ -52,7 +54,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// The first block of a two-party hello.
-pub const MAGIC: &[u8; 16] = b"pqtlsn-remote-v2";
+pub const MAGIC: &[u8; 16] = b"pqtlsn-remote-v3";
 
 /// ML-DSA-87 context of the prover's signature on the session id in the hello.
 pub(crate) const HELLO_CONTEXT: &[u8] = b"pqtlsn/remote-hello/v1";
@@ -60,28 +62,6 @@ pub(crate) const HELLO_CONTEXT: &[u8] = b"pqtlsn/remote-hello/v1";
 /// ML-DSA-87 context of the prover's signature on the bound session id in a `bind`
 /// ([`Binding::session_id`]).
 pub(crate) const BIND_CONTEXT: &[u8] = b"pqtlsn/remote-bind/v1";
-
-/// What the prover's Solana key signs (Ed25519) in a chain-ordered hello, before the session id:
-/// that key is the request's submitter ([`submitter_proof`]). The leading `0xff` keeps the signed
-/// bytes from ever reading as a Solana transaction message (as the off-chain message format's
-/// does).
-pub(crate) const SUBMITTER_DOMAIN: &[u8] = b"\xffpqtlsn/hello-submitter/v1";
-
-/// The Ed25519 signature, by the Solana key with secret seed `seed`, that a chain-ordered hello
-/// carries after the puzzle: over [`SUBMITTER_DOMAIN`] and the session id, which names the
-/// request account (the configuration's context), both parties' keys and both nonces.
-fn submitter_proof(seed: &[u8; 32], sid: &[u8; 32]) -> [u8; 64] {
-    use ed25519_dalek::Signer;
-    ed25519_dalek::SigningKey::from_bytes(seed).sign(&[SUBMITTER_DOMAIN, sid].concat()).to_bytes()
-}
-
-/// Whether `sig` is [`submitter_proof`] of session `sid` by the Solana key `submitter`.
-fn submitter_proven(submitter: &[u8; 32], sid: &[u8; 32], sig: &[u8]) -> bool {
-    let (Ok(key), Ok(sig)) = (ed25519_dalek::VerifyingKey::from_bytes(submitter), <[u8; 64]>::try_from(sig)) else {
-        return false;
-    };
-    key.verify_strict(&[SUBMITTER_DOMAIN, sid].concat(), &ed25519_dalek::Signature::from_bytes(&sig)).is_ok()
-}
 
 /// The frame that names the next phase, with its arguments.
 #[must_use]
@@ -108,10 +88,10 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 10;
+pub const CONFIG_VERSION: u8 = 12;
 
 /// Length of [`encode_config`]'s output.
-pub const CONFIG_LEN: usize = 52;
+pub const CONFIG_LEN: usize = 51;
 
 /// The configuration as the prover sends it in a hello: every field of [`Config`], each of which
 /// the two sides must agree on. The session id hashes these bytes, so a byte changed on the way
@@ -120,16 +100,15 @@ pub const CONFIG_LEN: usize = 52;
 /// ```text
 /// 0       CONFIG_VERSION
 /// 1..3    group                 3..5    cipher suite
-/// 5       engine and key exchange (KeyExchange::engine_byte)
+/// 5       engine (Engine::id)
 /// 6..10   max_request_len       10      seal_links
 /// 11..43  context               43      rho
-/// 44      keygen (0 Exact, 1 SplitCbd1)
-/// 45      request split (RequestSplit::id)
-/// 46      wire seat (0: the prover holds the connection)
-/// 47, 48  seats, threshold (1, 1: Mode::TwoParty)
-/// 49      release (ReleaseOrder: 0 relayed, 1 chain-ordered)
-/// 50      response check (ResponseCheck: 0 off, 1 tags, 3 tags and close_notify)
-/// 51      bind (BindAt: 0 at the hello, 1 by a bind message: a prepared session)
+/// 44      request split (RequestSplit::id)
+/// 45      wire seat (0: the prover holds the connection)
+/// 46, 47  seats, threshold (1, 1: Mode::TwoParty)
+/// 48      release (ReleaseOrder: 0 relayed, 1 chain-ordered)
+/// 49      response check (ResponseCheck: 0 off, 1 tags, 3 tags and close_notify)
+/// 50      bind (BindAt: 0 at the hello, 1 by a bind message: a prepared session)
 /// ```
 #[must_use]
 pub fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -137,15 +116,11 @@ pub fn encode_config(cfg: &Config) -> Vec<u8> {
     let mut v = vec![CONFIG_VERSION];
     v.extend_from_slice(&cfg.group.id().to_be_bytes());
     v.extend_from_slice(&cfg.suite.id().to_be_bytes());
-    v.push(cfg.key_exchange.engine_byte(cfg.engine));
+    v.push(cfg.engine.id());
     v.extend_from_slice(&u32::try_from(cfg.max_request_len).unwrap_or(u32::MAX).to_be_bytes());
     v.push(u8::from(cfg.seal_links));
     v.extend_from_slice(&cfg.context);
     v.push(u8::try_from(cfg.rho).unwrap_or(u8::MAX));
-    v.push(match cfg.keygen {
-        Keygen::Exact => 0,
-        Keygen::SplitCbd1 => 1,
-    });
     v.push(cfg.request_split.id());
     v.push(small(cfg.wire_seat.unwrap_or(0)));
     v.push(small(cfg.mode.seats()));
@@ -167,15 +142,14 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     }
     let group = NamedGroup::from_id(u16::from_be_bytes([b[1], b[2]])).ok_or(bad)?;
     let suite = CipherSuite::from_id(u16::from_be_bytes([b[3], b[4]])).ok_or(bad)?;
-    let (engine, key_exchange) = KeyExchange::from_engine_byte(b[5]).ok_or(bad)?;
-    let mode = match (usize::from(b[47]), usize::from(b[48])) {
+    let engine = Engine::from_id(b[5]).ok_or(bad)?;
+    let mode = match (usize::from(b[46]), usize::from(b[47])) {
         (1, 1) => Mode::TwoParty,
         (1, _) => return Err(bad),
         (seats, threshold) => Mode::Quorum { seats, threshold },
     };
     let mut cfg = Config::new(group, suite, mode);
     cfg.engine = engine;
-    cfg.key_exchange = key_exchange;
     cfg.max_request_len = u32::from_be_bytes(b[6..10].try_into().unwrap()) as usize;
     cfg.seal_links = match b[10] {
         0 => false,
@@ -184,16 +158,11 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     };
     cfg.context = b[11..43].try_into().unwrap();
     cfg.rho = u32::from(b[43]);
-    cfg.keygen = match b[44] {
-        0 => Keygen::Exact,
-        1 => Keygen::SplitCbd1,
-        _ => return Err(bad),
-    };
-    cfg.request_split = RequestSplit::from_id(b[45]).ok_or(bad)?;
-    cfg.wire_seat = (b[46] != 0).then_some(usize::from(b[46]));
-    cfg.release = crate::quorum::ReleaseOrder::from_byte(b[49]).ok_or(bad)?;
-    cfg.response_check = crate::session::ResponseCheck::from_byte(b[50]).ok_or(bad)?;
-    cfg.bind = BindAt::from_byte(b[51]).ok_or(bad)?;
+    cfg.request_split = RequestSplit::from_id(b[44]).ok_or(bad)?;
+    cfg.wire_seat = (b[45] != 0).then_some(usize::from(b[45]));
+    cfg.release = crate::quorum::ReleaseOrder::from_byte(b[48]).ok_or(bad)?;
+    cfg.response_check = crate::session::ResponseCheck::from_byte(b[49]).ok_or(bad)?;
+    cfg.bind = BindAt::from_byte(b[50]).ok_or(bad)?;
     Ok(cfg)
 }
 
@@ -205,11 +174,9 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"configuration version", "the notary reads another version of the configuration"),
     (b"malformed configuration", "the notary could not read the configuration"),
     (b"invalid configuration", "the configuration's parameters are ones Config::check_parameters refuses"),
-    (crate::chain::UNKNOWN_POLICY.0.as_bytes(), crate::chain::UNKNOWN_POLICY.1),
     (b"two parties only", "this notary serves the two-party mode; a quorum connects to its seats"),
     (b"other quorum", "the configuration names another quorum than the seat's roster"),
     (b"engine not served", "the notary does not serve this engine"),
-    (b"key exchange not served", "the notary does not serve the split-hybrid key exchange"),
     (b"tail not served", "the notary does not serve this request policy (a prover-held tail)"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
@@ -229,21 +196,8 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"malformed binding", "the notary could not read the binding"),
     (b"bind refused", "the seat's own admission of the bound request refused it: the request changed, or the session prepared another"),
     (b"not bound", "the session is bound once, to the release order it was prepared under, before its handshake"),
-    (b"chain order not served", "the notary does not watch a chain, so it cannot release in chain order"),
-    (b"request not open", "the request account is not claimed by a submitter before its deadline for this engine, on the chain the notary watches"),
-    (
-        b"not the request's seat",
-        "the request's seat does not hold this notary's Jorts key and owner or does not name its link key, or the notary holds no Jorts key",
-    ),
-    (b"seat fee too low", "the request's seat fee is below the least this notary works for"),
-    (
-        b"submitter not proven",
-        "the hello's Solana signature is missing or not by the request's submitter (the key that claimed it, or its requester in self mode)",
-    ),
-    (
-        b"prover not the request's submitter",
-        "the notary serves this prover's key only for requests claimed by the Solana key its operator listed with it",
-    ),
+    (crate::release::NOT_SERVED.name.as_bytes(), crate::release::NOT_SERVED.why),
+    (b"admission malformed", "the deferred session's admission block is missing or longer than the seat reads"),
     (b"prover over its session rate", "the notary has run as many sessions for this prover's key as it allows in its window"),
     (
         b"prover over its failure budget",
@@ -253,8 +207,17 @@ const REFUSALS: &[(&[u8], &str)] = &[
 
 /// The reason for a refusal `verdict` ([`REFUSALS`]).
 pub(crate) fn refusal_reason(verdict: &[u8]) -> &'static str {
+    refusal_reason_with(verdict, &[])
+}
+
+/// [`refusal_reason`], knowing also an application's verdicts (a deferred session's admission,
+/// [`crate::release::DeferredProver::verdicts`]).
+pub(crate) fn refusal_reason_with(verdict: &[u8], app: &[crate::release::Verdict]) -> &'static str {
     if let Some(rule) = pqtlsn_sol_wire::combos::Rule::ALL.iter().find(|r| r.name().as_bytes() == verdict) {
         return rule.why();
+    }
+    if let Some(v) = app.iter().find(|v| v.name.as_bytes() == verdict) {
+        return v.why;
     }
     REFUSALS.iter().find(|(v, _)| *v == verdict).map_or("the notary refused with a verdict this prover does not know", |(_, why)| why)
 }
@@ -489,9 +452,9 @@ fn session_id(cfg: &[u8], prover_key: &[u8], prover_nonce: &[u8], notary_key: &[
 /// request's policy shows its seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatKey {
-    /// The key the chain names: its Keccak-256 as the seat account of the session's request holds
-    /// it ([`crate::chain::seat_link_key`]). A chain-ordered session takes no other variant.
-    OnChain([u8; 32]),
+    /// A key named by its Keccak-256, as an application that defers the release names a seat's
+    /// link key (a seat account of sol-pqtlsn). The notary knows the hash, not where it is kept.
+    Keccak256([u8; 32]),
     /// A key the prover's operator pinned: its SHA3-256, as receipts, a seat's prover list and
     /// `pqtlsn verify --pin` name keys.
     Sha3([u8; 32]),
@@ -505,7 +468,7 @@ impl SeatKey {
     /// Whether the far end's `key` is this seat's.
     fn admits(&self, key: &[u8]) -> bool {
         match self {
-            Self::OnChain(h) => pqtlsn_wire::ct_eq(h, &crate::chain::link_key_hash(key)),
+            Self::Keccak256(h) => pqtlsn_wire::ct_eq(h, &pqtlsn_crypto::keccak::keccak256_parts(&[key])),
             Self::Sha3(h) => pqtlsn_wire::ct_eq(h, &pqtlsn_crypto::keccak::sha3_256(key)),
             Self::AsPresented => true,
         }
@@ -537,22 +500,19 @@ pub fn connect_prover_link_as(cfg: Config, policy: FlightPolicy, link: Box<dyn L
     connect_prover_on(cfg, policy, LinkStream::new(link), identity, None, SeatKey::AsPresented)
 }
 
-/// [`connect_prover_as`] with the seat named, which can serve a chain-ordered session. `seat` is
-/// the one link key the prover accepts at the far end ([`SeatKey`]): under chain order
-/// [`SeatKey::OnChain`], the key of the request's seat account, and nothing else. `submitter` is
-/// the secret seed of the request's submitter's Solana key (the key that claimed it, or the
-/// requester in self mode; a Solana keypair file's first 32 bytes), whose signature on the session
-/// id the seat requires under chain order (`submitter not proven` otherwise). Without chain order
-/// it is not used.
+/// [`connect_prover_as`] with the seat named, which can serve a deferred session. `seat` is the
+/// one link key the prover accepts at the far end ([`SeatKey`]). `deferred` is the prover's side of
+/// a deferred release ([`crate::release::DeferredProver`]): it writes the hello's admission block
+/// and commits the response; a deferred session needs it, any other does not use it.
 pub fn connect_prover_with(
     cfg: Config,
     policy: FlightPolicy,
     stream: TcpStream,
     identity: mldsa::SigningKey,
-    submitter: Option<[u8; 32]>,
+    deferred: Option<Arc<dyn DeferredProver>>,
     seat: SeatKey,
 ) -> Result<Session> {
-    connect_prover_on(cfg, policy, stream, identity, submitter, seat)
+    connect_prover_on(cfg, policy, stream, identity, deferred, seat)
 }
 
 /// [`connect_prover_with`] on a [`Link`].
@@ -561,10 +521,10 @@ pub fn connect_prover_link_with(
     policy: FlightPolicy,
     link: Box<dyn Link>,
     identity: mldsa::SigningKey,
-    submitter: Option<[u8; 32]>,
+    deferred: Option<Arc<dyn DeferredProver>>,
     seat: SeatKey,
 ) -> Result<Session> {
-    connect_prover_on(cfg, policy, LinkStream::new(link), identity, submitter, seat)
+    connect_prover_on(cfg, policy, LinkStream::new(link), identity, deferred, seat)
 }
 
 /// The prover's side when its seat dials it (a browser tab over WebRTC Direct, WebTransport or
@@ -580,8 +540,8 @@ pub fn connect_prover_link_with(
 /// to be the attempt, so whoever could open one first ended it). Each link's hello runs on its own
 /// thread, so a link that stays silent holds nothing but itself up to [`PROVER_HELLO`]. A link is
 /// taken only after its far end proved the seat's key, and each hello has its own session id, so
-/// nothing a refused link was sent (under chain order: the prover's and the submitter's
-/// signatures on a session id naming the seat's key and that link's nonces) serves on another.
+/// nothing a refused link was sent (the prover's signature and any admission block, on a session id
+/// naming the seat's key and that link's nonces) serves on another.
 /// Links are taken while `until` has not passed; a hello in flight then may still finish. The
 /// error is the last link's, or a timeout if none opened.
 #[allow(clippy::too_many_arguments)]
@@ -591,7 +551,7 @@ pub fn connect_prover_first<T: Send + 'static>(
     mut accept: impl FnMut(Duration) -> Option<(Box<dyn Link>, T)>,
     until: Instant,
     mut identity: impl FnMut() -> mldsa::SigningKey,
-    submitter: Option<[u8; 32]>,
+    deferred: Option<Arc<dyn DeferredProver>>,
     seat: SeatKey,
     mut refused: impl FnMut(&MpcError),
 ) -> Result<(Session, T)> {
@@ -611,10 +571,10 @@ pub fn connect_prover_first<T: Send + 'static>(
         }
         if Instant::now() < until {
             if let Some((link, keep)) = accept(step) {
-                let (tx, policy, id) = (tx.clone(), policy.clone(), identity());
+                let (tx, policy, id, deferred) = (tx.clone(), policy.clone(), identity(), deferred.clone());
                 pending += 1;
                 std::thread::spawn(move || {
-                    let r = connect_prover_link_with(cfg, policy, link, id, submitter, seat).and_then(|mut s| {
+                    let r = connect_prover_link_with(cfg, policy, link, id, deferred, seat).and_then(|mut s| {
                         s.setup()?;
                         Ok((s, keep))
                     });
@@ -649,10 +609,10 @@ fn connect_prover_on(
     policy: FlightPolicy,
     stream: impl Conn,
     identity: mldsa::SigningKey,
-    submitter: Option<[u8; 32]>,
+    deferred: Option<Arc<dyn DeferredProver>>,
     seat: SeatKey,
 ) -> Result<Session> {
-    connect_prover_within(cfg, policy, stream, identity, submitter, seat, PROVER_HELLO)
+    connect_prover_within(cfg, policy, stream, identity, deferred, seat, PROVER_HELLO)
 }
 
 fn connect_prover_within(
@@ -660,7 +620,7 @@ fn connect_prover_within(
     policy: FlightPolicy,
     mut stream: impl Conn,
     identity: mldsa::SigningKey,
-    submitter: Option<[u8; 32]>,
+    deferred: Option<Arc<dyn DeferredProver>>,
     seat: SeatKey,
     hello: Duration,
 ) -> Result<Session> {
@@ -674,13 +634,13 @@ fn connect_prover_within(
     if late && (cfg.context != [0; 32] || !server_name.is_empty() || cfg.response_check != crate::session::ResponseCheck::Off) {
         return Err(MpcError::Protocol("a prepared session names no request, server or response check before its bind (prepare_prover)"));
     }
-    if chain_ordered && !late && submitter.is_none() {
-        return Err(MpcError::Protocol("a chain-ordered session needs the request submitter's Solana key (connect_prover_with)"));
+    // A prepared session is shown its application at its bind ([`bind_prover`]).
+    if chain_ordered && !late && deferred.is_none() {
+        return Err(MpcError::Refused(crate::release::NOT_SERVED.why));
     }
-    // A request names its seat, and the seat account names the seat's link key: a chain-ordered
-    // session runs with that key or not at all.
-    if chain_ordered && !matches!(seat, SeatKey::OnChain(_)) {
-        return Err(MpcError::Protocol("a chain-ordered session runs only with the link key of the request's seat account (SeatKey::OnChain)"));
+    // A deferred session runs with the seat its application names, or not at all.
+    if chain_ordered && seat == SeatKey::AsPresented {
+        return Err(MpcError::Protocol("a deferred session runs only with a named seat"));
     }
     // The far end proves it holds the key it presents in the sealed link, and nowhere else.
     if seat != SeatKey::AsPresented && !cfg.seal_links {
@@ -700,9 +660,10 @@ fn connect_prover_within(
     write_block(&mut stream, &identity.public_key())?;
     write_block(&mut stream, &nonce)?;
     write_block(&mut stream, server_name.as_bytes())?;
+    let app = deferred.as_ref().map_or(&[][..], |d| d.verdicts());
     let verdict = read_block(&mut stream, 256)?;
     if verdict != b"ok" {
-        return Err(MpcError::Refused(refusal_reason(&verdict)));
+        return Err(MpcError::Refused(refusal_reason_with(&verdict, app)));
     }
     let notary_key = read_block(&mut stream, 4096)?;
     // The far end is the seat this prover named, or the hello ends here: before the session id is
@@ -722,13 +683,17 @@ fn connect_prover_within(
     }
     write_block(&mut stream, &identity.sign(&sid, HELLO_CONTEXT, &mut prg))?;
     write_block(&mut stream, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes())?;
-    // Under chain order, that this prover's Solana key is the request's submitter.
-    if let Some(seed) = submitter.filter(|_| chain_ordered && !late) {
-        write_block(&mut stream, &submitter_proof(&seed, &sid))?;
+    // Deferred: the application's admission block for this session.
+    if let Some(d) = deferred.as_ref().filter(|_| chain_ordered && !late) {
+        let block = d.admission(&cfg, &sid)?;
+        if block.len() > crate::release::MAX_ADMISSION {
+            return Err(MpcError::Protocol("an admission block longer than a seat reads"));
+        }
+        write_block(&mut stream, &block)?;
     }
     let verdict = read_block(&mut stream, 256)?;
     if verdict != b"go" {
-        return Err(MpcError::Refused(refusal_reason(&verdict)));
+        return Err(MpcError::Refused(refusal_reason_with(&verdict, app)));
     }
     // A prepared session: how long the seat holds it unbound.
     let unbound_until = if late {
@@ -743,6 +708,9 @@ fn connect_prover_within(
     let roster = vec![identity.public_key(), notary_key];
     let mut session = Session::remote_prover(cfg, policy, Party::new(net, sid), stats, std::sync::Arc::new(identity), roster);
     session.unbound_until = unbound_until;
+    if let Some(d) = deferred {
+        session.parties[0].set_deferred_prover(d);
+    }
     if let Some(ip) = notary_ip {
         session.relay = relay_address(&mut session, ip)?;
     }
@@ -777,34 +745,45 @@ fn prepared_config(mut cfg: Config) -> Config {
 
 /// Bind a prepared session with a remote seat to `binding`, once, before its handshake; `policy`
 /// is the prover's own policy for the server. The message carries the binding, this prover's
-/// ML-DSA-87 signature on the bound session id ([`Binding::session_id`]) and, under chain order,
-/// the Ed25519 signature of `submitter` (the request's submitter's Solana seed) on it. The seat
+/// ML-DSA-87 signature on the bound session id ([`Binding::session_id`]) and, under deferred
+/// release, the admission block of the session's [`crate::release::DeferredProver`] for it. The seat
 /// runs on the bound configuration every check its hello runs for a session bound there, and
 /// answers `bound` or the verdict that refuses it; a refused session is over at both ends.
 ///
-/// `seat` is the seat the REQUEST names ([`SeatKey::OnChain`] of its seat account under chain
-/// order): it must admit the key the far end presented at the hello and proved in the sealed
+/// `seat` is the seat the request names: it must admit the key the far end presented at the hello and proved in the sealed
 /// link, or nothing is sent.
-pub fn bind_prover(session: &mut Session, binding: &Binding, policy: FlightPolicy, submitter: Option<[u8; 32]>, seat: SeatKey) -> Result<()> {
+pub fn bind_prover(
+    session: &mut Session,
+    binding: &Binding,
+    policy: FlightPolicy,
+    deferred: Option<Arc<dyn DeferredProver>>,
+    seat: SeatKey,
+) -> Result<()> {
     if !session.remote {
         return Err(MpcError::Protocol("this session's parties are in one process (Session::bind)"));
     }
     let chain_ordered = session.config().release == crate::quorum::ReleaseOrder::ChainOrdered;
-    if chain_ordered && submitter.is_none() {
-        return Err(MpcError::Protocol("a chain-ordered session needs the request submitter's Solana key"));
+    if chain_ordered && deferred.is_none() {
+        return Err(MpcError::Refused(crate::release::NOT_SERVED.why));
     }
-    if chain_ordered && !matches!(seat, SeatKey::OnChain(_)) {
-        return Err(MpcError::Protocol("a chain-ordered session runs only with the link key of the request's seat account (SeatKey::OnChain)"));
+    if chain_ordered && seat == SeatKey::AsPresented {
+        return Err(MpcError::Protocol("a deferred session runs only with a named seat"));
     }
     let p = &session.parties[0];
     if !seat.admits(&p.roster[1]) {
         return Err(MpcError::Refused(NOT_THE_SEAT));
     }
     // What this prover's own party refuses is not sent.
-    p.bound_config(binding, &policy)?;
+    let bound = p.bound_config(binding, &policy)?;
     let sid = binding.session_id(&p.party.sid);
     let sig = p.identity.sign(&sid, BIND_CONTEXT)?;
-    let proof = submitter.filter(|_| chain_ordered).map(|seed| submitter_proof(&seed, &sid).to_vec()).unwrap_or_default();
+    let proof = match deferred.as_ref().filter(|_| chain_ordered) {
+        Some(d) => d.admission(&bound, &sid)?,
+        None => Vec::new(),
+    };
+    if let Some(d) = deferred {
+        session.parties[0].set_deferred_prover(d);
+    }
     let mut args = Vec::new();
     for b in [binding.encode().as_slice(), &sig, &proof] {
         args.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -813,7 +792,8 @@ pub fn bind_prover(session: &mut Session, binding: &Binding, policy: FlightPolic
     session.bind_phase(&args, binding, policy)?;
     let verdict = session.parties[0].party.net.recv(1)?;
     if verdict != b"bound" {
-        return Err(MpcError::Refused(refusal_reason(&verdict)));
+        let app = session.parties[0].prover.as_ref().map_or(&[][..], |d| d.verdicts());
+        return Err(MpcError::Refused(refusal_reason_with(&verdict, app)));
     }
     Ok(())
 }
@@ -937,25 +917,11 @@ pub struct NotaryLimits {
     /// If set, serve only provers whose ML-DSA-87 key has one of these SHA3-256 digests. The
     /// sealed link then proves possession of the key before any OT or preprocessing.
     pub provers: Option<Vec<[u8; 32]>>,
-    /// If set, serve a chain-ordered session only to a prover listed here, and only for a request
-    /// whose submitter is the Solana key listed with it: pairs of the SHA3-256 digest of a prover's
-    /// ML-DSA-87 key (which the hello proves) and the Solana key it claims requests with (which
-    /// the request account names). A request that names its prover can only have been claimed by
-    /// that prover (the program refuses any other claim), so the seat then works for it only with
-    /// the ML-DSA key its operator knows to be that prover's. Every chain-ordered hello proves the
-    /// Solana key already (its submitter signature, [`check_chain_for`]), so a stranger never gets
-    /// a session for another's request without this; the list is hardening: the operator's own
-    /// choice of provers. Default: none.
-    pub prover_accounts: Option<Vec<([u8; 32], [u8; 32])>>,
     /// Bound what one prover key may cost this seat ([`ProverBudget`]), with the ledger the
     /// daemon's sessions share. Default: none.
     pub per_prover: Option<(ProverBudget, Arc<ProverLedger>)>,
     /// Least bucketing parameter `rho` the notary runs the authenticated engine at. Default 40.
     pub min_rho: u32,
-    /// Serve the split-hybrid key exchange ([`crate::split_hybrid`]): the prover then holds the
-    /// ML-KEM half of the shared secret, and what this notary signs rests on X25519 not being
-    /// broken by the prover during the session. Default: no.
-    pub split_hybrid: bool,
     /// Leading zero bits of the hello puzzle the prover solves before the notary allocates
     /// anything ([`crate::daemon`] says why). Default 0: none.
     pub puzzle_bits: u8,
@@ -964,10 +930,10 @@ pub struct NotaryLimits {
     /// check against its log that exactly the agreed request records went up ([`crate::relay`]).
     /// The server then sees this notary's address. Default: no.
     pub hold_connection: Option<Upstream>,
-    /// Serve chain-ordered release ([`crate::chain`]): the chain this notary reads, at the
-    /// commitment and from the endpoints its operator chose. Default: none, and chain-ordered
-    /// sessions are refused.
-    pub chain: Option<crate::chain::ChainSeat>,
+    /// Serve deferred release ([`crate::release`]): the application's rule this seat admits a
+    /// deferred session by and releases through. Default: none, and deferred sessions are
+    /// refused.
+    pub deferred: Option<Arc<dyn DeferredSeat>>,
     /// Serve [`RequestSplit::ProverTail`]: the request ends in a private body the prover seals
     /// alone, which this notary attests only by length. Default: no.
     pub prover_tail: bool,
@@ -1158,13 +1124,11 @@ impl Default for NotaryLimits {
             max_request_len: (1 << 14) - 1,
             allow_unsealed: false,
             provers: None,
-            prover_accounts: None,
             per_prover: None,
             min_rho: crate::triple::RHO,
-            split_hybrid: false,
             puzzle_bits: 0,
             hold_connection: None,
-            chain: None,
+            deferred: None,
             prover_tail: false,
             prepared: None,
             kind: pqtlsn_sol_wire::combos::SeatKind::Daemon,
@@ -1209,9 +1173,6 @@ fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[
     if !notary.engines.contains(&cfg.engine) {
         return Err(b"engine not served");
     }
-    if cfg.key_exchange == KeyExchange::SplitHybrid && !notary.limits.split_hybrid {
-        return Err(b"key exchange not served");
-    }
     let tail_served = match cfg.request_split {
         RequestSplit::ProverTail { .. } => notary.limits.prover_tail,
         RequestSplit::Joint | RequestSplit::KeyUpdate { .. } => true,
@@ -1234,8 +1195,8 @@ fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[
     if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(prover_key))) {
         return Err(b"prover not served");
     }
-    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && notary.limits.chain.is_none() {
-        return Err(b"chain order not served");
+    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && notary.limits.deferred.is_none() {
+        return Err(crate::release::NOT_SERVED.name.as_bytes());
     }
     Ok(())
 }
@@ -1263,8 +1224,8 @@ fn check_prepare(
     }
     check_config(notary, cfg, 1, prover_key)?;
     let limits = &notary.limits;
-    let paired = limits.prover_accounts.as_ref().map(|a| a.iter().any(|(k, _)| k == digest));
-    // A chain-ordered bind is served only to a paired key, where the operator paired keys.
+    let paired = limits.deferred.as_ref().and_then(|d| d.prepares_for(digest));
+    // A deferred bind is served only to a key the application prepares for, where it says.
     if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && paired == Some(false) {
         return Err(b"prepare not served");
     }
@@ -1277,74 +1238,34 @@ fn check_prepare(
     }
 }
 
-/// The hello's checks that read the chain, run only once the prover has signed the session id
-/// and solved the puzzle (review K9: before that an unauthenticated hello would spend this seat's
-/// RPC calls): under chain-ordered release the session's request account is claimed and before
-/// its deadline, on the chain this seat watches, before anything is allocated (A5).
-pub(crate) fn check_chain(notary: &NotaryConfig, cfg: &Config) -> std::result::Result<(), &'static [u8]> {
-    check_chain_for(notary, cfg, None, None).map(|_| ())
-}
-
-/// [`check_chain`] for the prover whose ML-DSA-87 key has digest `prover`, which sent `proof`, its
-/// Solana signature on session `sid` ([`submitter_proof`]): under chain order the request's
-/// submitter must have made it (the seat works only for the key the program lets commit), and
-/// under [`NotaryLimits::prover_accounts`] be the Solana key listed with `prover`. Returns that
-/// submitter under chain order.
+/// A deferred session's admission at the hello (or the bind), run only once the prover has
+/// signed the session id and solved the puzzle (review K9: before that an unauthenticated hello
+/// would spend this seat's application calls), before anything is allocated (A5): the seat's
+/// [`DeferredSeat::admit`] shown the prover's admission block `proof`. Returns the session's hold
+/// and the key its cost is charged to; `None` for a session that does not defer its release.
 ///
 /// # Seam contract: prover to seat (the hello)
 ///
-/// *The seat guarantees:* a chain-ordered session is admitted only if the table of combinations
-/// has it for the request's policy ([`pqtlsn_sol_wire::combos::serve`], through
-/// [`crate::chain::Registration::verdict`]), decided before any OT, preprocessing or Jorts leaf
-/// is spent on it. The program applies the same function to the statement at `Commit`, so a seat
-/// never works for a statement the program refuses for its combination. A refusal's verdict is
-/// the rule's name, and the prover reports the rule's message ([`refusal_reason`]).
+/// *The seat guarantees:* a deferred session is admitted only by its application's rule, decided
+/// before any OT, preprocessing or signature is spent on it. A refusal's verdict is the rule's
+/// name, and the prover reports its reason ([`refusal_reason_with`]).
 ///
 /// *It assumes of the prover:* nothing it does not check. The configuration is the hello's own
-/// bytes, and the prover counts as the request's submitter only by its signature on the session.
-///
-/// *The prover* applies the same table to its own configuration before it dials (`pqtlsn-cli`'s
-/// `notarize`), so an honest prover is never refused here for a combination.
-///
-/// *A breach is caught by* `sol/client/tests/matrix.rs`: `refuse` requires every refused
-/// neighbour of a supported combination to be refused by `Config::check` or by
-/// [`crate::chain::admit`] (this verdict, applied in process) with the rule's message and no
-/// transaction sent, and `backstop` requires the program to refuse that session's statement. The
-/// verdict bytes this hello sends are pinned by
-/// `tests::a_listed_prover_is_served_only_for_the_requests_it_claimed`.
-pub(crate) fn check_chain_for(
+/// bytes, and what the admission block proves the application checks.
+pub(crate) fn admit_deferred(
     notary: &NotaryConfig,
     cfg: &Config,
-    prover: Option<&[u8; 32]>,
-    proof: Option<(&[u8; 32], &[u8])>,
-) -> std::result::Result<Option<[u8; 32]>, &'static [u8]> {
-    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
-        let chain = notary.limits.chain.as_ref().ok_or(&b"chain order not served"[..])?;
-        let reg = crate::chain::check_registered(&*chain.view, &cfg.context).map_err(|_| &b"request not open"[..])?;
-        if !proof.is_some_and(|(sid, sig)| submitter_proven(&reg.submitter, sid, sig)) {
-            return Err(b"submitter not proven");
-        }
-        if let Some(accounts) = &notary.limits.prover_accounts {
-            let prover = prover.ok_or(&b"prover not served"[..])?;
-            if !accounts.iter().any(|(k, sol)| k == prover && *sol == reg.submitter) {
-                return Err(b"prover not the request's submitter");
-            }
-        }
-        // The requester's policy and this session, by the one table every component shares
-        // (`pqtlsn_sol_wire::combos::serve`, which the program applies to the statement at
-        // `Commit`): the verdict is the name of the rule that refuses.
-        if let Err((rule, _)) = reg.verdict(cfg) {
-            return Err(rule.as_bytes());
-        }
-        // The seat fee the request pays is at least the least this seat works for (R6).
-        crate::chain::check_seat_fee(&reg, chain.min_seat_fee).map_err(|_| &b"seat fee too low"[..])?;
-        // The request's seat holds this seat's key and owner, checked before any work rather than
-        // at release (sol-review-3 L7; F7).
-        let pk = notary.identity.jorts_public_key().ok_or(&b"not the request's seat"[..])?;
-        crate::chain::check_seat(&*chain.view, &reg, &pk, &chain.owner, &notary.identity.public_key()).map_err(|_| &b"not the request's seat"[..])?;
-        return Ok(Some(reg.submitter));
+    sid: &[u8; 32],
+    prover: &[u8; 32],
+    proof: &[u8],
+) -> std::result::Result<Option<(Box<dyn SeatHold>, Option<[u8; 32]>)>, &'static [u8]> {
+    if cfg.release != crate::quorum::ReleaseOrder::ChainOrdered {
+        return Ok(None);
     }
-    Ok(None)
+    let deferred = notary.limits.deferred.as_ref().ok_or(crate::release::NOT_SERVED.name.as_bytes())?;
+    let seat_key = notary.identity.public_key();
+    let a = Admission { cfg, sid, prover_key: prover, seat_key: &seat_key, proof };
+    deferred.admit(&a).map(Some).map_err(|v| v.name.as_bytes())
 }
 
 /// What one notarized session did at the notary.
@@ -1442,11 +1363,21 @@ fn serve_notary_on(
     // The prover proves its key and pays, before anything is allocated for it.
     let sig = read_block(&mut stream, 8192)?;
     let solution = read_block(&mut stream, 8)?;
-    // Under chain order, the prover's Solana signature that it is the request's submitter.
+    // Deferred: the application's admission block.
     let chain_ordered = cfg.release == crate::quorum::ReleaseOrder::ChainOrdered;
-    // A prepared session shows its request, and the submitter's signature, at its bind.
+    // A prepared session shows its request, and its admission block, at its bind.
     let late = cfg.bind == BindAt::Message;
-    let submitter_sig = if chain_ordered && !late { read_block(&mut stream, 64)? } else { Vec::new() };
+    let proof = if chain_ordered && !late {
+        match read_block(&mut stream, crate::release::MAX_ADMISSION) {
+            Ok(b) => b,
+            Err(_) => {
+                refuse(&mut stream, b"admission malformed");
+                return Err(MpcError::Refused(refusal_reason(b"admission malformed")));
+            }
+        }
+    } else {
+        Vec::new()
+    };
     if !mldsa::verify(&prover_key, &sid, HELLO_CONTEXT, &sig) {
         refuse(&mut stream, b"bad signature");
         return Err(MpcError::Cheat { check: crate::error::Check::Signature, peer: Some(0) });
@@ -1456,12 +1387,9 @@ fn serve_notary_on(
         refuse(&mut stream, b"puzzle unsolved");
         return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
     }
-    let submitter = match if late {
-        Ok(None)
-    } else {
-        check_chain_for(notary, &cfg, Some(&prover_digest), chain_ordered.then_some((&sid, &submitter_sig[..])))
-    } {
-        Ok(s) => s,
+    let (hold, charged) = match if late { Ok(None) } else { admit_deferred(notary, &cfg, &sid, &prover_digest, &proof) } {
+        Ok(Some((hold, charged))) => (Some(hold), charged),
+        Ok(None) => (None, None),
         Err(verdict) => {
             refuse(&mut stream, verdict);
             return Err(MpcError::Refused(refusal_reason(verdict)));
@@ -1478,9 +1406,9 @@ fn serve_notary_on(
             }
         },
     };
-    // A chain-ordered session counts against the proven submitter, any other against the ML-DSA
-    // key; a prepared one against the ML-DSA key until its bind proves a submitter.
-    let budget_key = submitter.unwrap_or(prover_digest);
+    // A deferred session counts against the key its application charges, any other against the
+    // ML-DSA key; a prepared one against the ML-DSA key until its bind is admitted.
+    let budget_key = charged.unwrap_or(prover_digest);
     let mut counted = match &notary.limits.per_prover {
         None => None,
         Some((budget, ledger)) => {
@@ -1513,8 +1441,8 @@ fn serve_notary_on(
     let bind_key = prover_key.clone();
     let roster = vec![prover_key, identity.public_key()];
     let mut sp = SessionParty::new(Party::new(net, sid), cfg, identity, roster, policy);
-    if let Some(chain) = notary.limits.chain.as_ref().filter(|_| chain_ordered && !late) {
-        chain.attach(&mut sp);
+    if let Some(hold) = hold {
+        sp.set_hold(hold);
     }
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
     let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), addresses);
@@ -1539,14 +1467,16 @@ fn serve_notary_on(
             if !mldsa::verify(&bind_key, &sid, BIND_CONTEXT, sig) {
                 return Err(b"bad signature");
             }
-            let submitter = check_chain_for(notary, &bound, Some(&prover_digest), chain_ordered.then_some((&sid, proof)))?;
-            if let (Some(key), Some((budget, ledger))) = (submitter, &notary.limits.per_prover) {
-                let started = Instant::now();
-                ledger.admit(key, budget, started)?;
-                bound_entry = Some(LedgerEntry { ledger, key, started, released: false });
+            if proof.len() > crate::release::MAX_ADMISSION {
+                return Err(b"admission malformed");
             }
-            if let Some(chain) = notary.limits.chain.as_ref().filter(|_| chain_ordered) {
-                chain.attach(sp);
+            if let Some((hold, charged)) = admit_deferred(notary, &bound, &sid, &prover_digest, proof)? {
+                if let (Some(key), Some((budget, ledger))) = (charged, &notary.limits.per_prover) {
+                    let started = Instant::now();
+                    ledger.admit(key, budget, started)?;
+                    bound_entry = Some(LedgerEntry { ledger, key, started, released: false });
+                }
+                sp.set_hold(hold);
             }
             sp.bind(&binding, policy).map_err(|_| &b"bind refused"[..])
         };
@@ -1652,8 +1582,11 @@ pub(crate) fn seat_loop(
         }
         idle = false;
         if let Some(d) = deadlines {
-            // Under chain order the release also waits for the finalized commitment.
-            let wait = if name == "release" && cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { sp.chain_poll.1 } else { Duration::ZERO };
+            // Deferred: the release also waits for the application to fix the commitment.
+            let wait = match (&sp.hold, name) {
+                (Some(h), "release") => h.wait(),
+                _ => Duration::ZERO,
+            };
             // The floor, plus time for the phase's bytes at the slowest honest rate.
             sp.party.net.set_phase_deadline(Instant::now() + d.phase + wait, d.phase_rate);
         }
@@ -1694,6 +1627,12 @@ pub(crate) fn seat_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prover's side of chain-ordered release over an empty fake chain.
+    fn fake_prover() -> Arc<dyn DeferredProver> {
+        let fake = Arc::new(crate::chain::FakeChain::default());
+        Arc::new(crate::chain::ChainProver { view: fake.clone(), committer: fake, submitter: [5; 32] })
+    }
 
     /// Review 2.2: one prover key's sessions are bounded per window, and so are those that ended
     /// without this seat's release; a failure leaves the window with time, and other keys are
@@ -1737,41 +1676,42 @@ mod tests {
         let (mine, theirs) = (solana(&my_seed), solana(&their_seed));
         fake.register([9; 32], mine, 1_000, [0; 32]);
         fake.register([8; 32], theirs, 1_000, [0; 32]);
+        let key = [7u8; 32];
         let seat = crate::chain::ChainSeat {
             view: fake.clone(),
             poll: Duration::from_millis(10),
             timeout: Duration::from_millis(10),
-            releaser: None,
+            releaser: fake.clone(),
             owner: [0; 32],
             min_seat_fee: 0,
+            signer: Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
+            prover_accounts: Some(vec![(key, mine)]),
         };
-        let key = [7u8; 32];
-        let notary = served(NotaryLimits { chain: Some(seat), prover_accounts: Some(vec![(key, mine)]), ..NotaryLimits::default() });
+        let notary = served(NotaryLimits { deferred: Some(Arc::new(seat)), ..NotaryLimits::default() });
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
         let sid = [0x51; 32];
-        let check = |context: [u8; 32], prover: Option<&[u8; 32]>| {
+        let check = |context: [u8; 32], prover: &[u8; 32]| {
             let mut c = cfg;
             c.context = context;
             // Each request proven by its own submitter: only the listing decides here.
-            let proof = submitter_proof(if context == [9; 32] { &my_seed } else { &their_seed }, &sid);
-            check_chain_for(&notary, &c, prover, Some((&sid, &proof)))
+            let proof = crate::chain::submitter_proof(if context == [9; 32] { &my_seed } else { &their_seed }, &sid);
+            admit_deferred(&notary, &c, &sid, prover, &proof).map(|_| ())
         };
         let not_submitter: &[u8] = b"prover not the request's submitter";
-        assert_eq!(check([8; 32], Some(&key)), Err(not_submitter), "another key's claim");
-        assert_eq!(check([9; 32], Some(&[3; 32])), Err(not_submitter), "an unlisted prover key");
-        assert_eq!(check([9; 32], None), Err(&b"prover not served"[..]), "no prover key (the mesh path)");
+        assert_eq!(check([8; 32], &key), Err(not_submitter), "another key's claim");
+        assert_eq!(check([9; 32], &[3; 32]), Err(not_submitter), "an unlisted prover key");
         // Its own claim passes this check (and meets the next: the seat holds no Jorts key here).
-        assert_ne!(check([9; 32], Some(&key)), Err(not_submitter));
-        assert!(REFUSALS.iter().any(|(v, _)| *v == not_submitter));
+        assert_ne!(check([9; 32], &key), Err(not_submitter));
+        assert!(crate::chain::VERDICTS.iter().any(|v| v.name.as_bytes() == not_submitter));
         // System read F4: its own claim, in a suite the program never commits, is refused at the
         // hello, before any work.
         let mut aes = cfg;
         aes.context = [9; 32];
         aes.suite = CipherSuite::Aes128GcmSha256;
-        let proof = submitter_proof(&my_seed, &sid);
+        let proof = crate::chain::submitter_proof(&my_seed, &sid);
         let never = pqtlsn_sol_wire::combos::Rule::ChainSuite;
-        assert_eq!(check_chain_for(&notary, &aes, Some(&key), Some((&sid, &proof))), Err(never.name().as_bytes()));
+        assert_eq!(admit_deferred(&notary, &aes, &sid, &key, &proof).map(|_| ()), Err(never.name().as_bytes()));
         assert_eq!(refusal_reason(never.name().as_bytes()), never.why(), "the prover reports the table's message");
         // And before the chain is read at all: the configuration by itself is the table's refusal.
         assert_eq!(check_hello(&notary, &aes, 1, b"k", "a.test").err(), Some(never.name().as_bytes()));
@@ -1802,11 +1742,13 @@ mod tests {
             view: view.clone(),
             poll: Duration::from_millis(10),
             timeout: Duration::from_millis(10),
-            releaser: None,
+            releaser: Arc::new(crate::chain::FakeChain::default()),
             owner: [0; 32],
             min_seat_fee: 0,
+            signer: Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
+            prover_accounts: None,
         };
-        let notary = Arc::new(served(NotaryLimits { chain: Some(seat), ..NotaryLimits::default() }));
+        let notary = Arc::new(served(NotaryLimits { deferred: Some(Arc::new(seat)), ..NotaryLimits::default() }));
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.release = crate::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = [9; 32];
@@ -1838,7 +1780,7 @@ mod tests {
             let signed = if good { sid } else { [0; 32] };
             write_block(&mut s, &id.sign(&signed, HELLO_CONTEXT, &mut Prg::from_os())).unwrap();
             write_block(&mut s, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes()).unwrap();
-            write_block(&mut s, &solana.map_or_else(Vec::new, |k| submitter_proof(k, &sid).to_vec())).unwrap();
+            write_block(&mut s, &solana.map_or_else(Vec::new, |k| crate::chain::submitter_proof(k, &sid).to_vec())).unwrap();
             read_block(&mut s, 256).unwrap_or_default()
         };
         let hello = |good: bool| hello_as(good, Some(&claimant));
@@ -1922,11 +1864,11 @@ mod tests {
             let (at, t) = far_end(key);
             let id = mldsa::SigningKey::from_seed(&[2; 32]);
             let policy = FlightPolicy::web("a.test".to_string(), 0);
-            let r = connect_prover_within(cfg, policy, TcpStream::connect(at).unwrap(), id, Some([5; 32]), pin, Duration::from_secs(1));
+            let r = connect_prover_within(cfg, policy, TcpStream::connect(at).unwrap(), id, Some(fake_prover()), pin, Duration::from_secs(1));
             (r.err(), t.join().unwrap())
         };
         // Another key than the seat's, under the chain's name for it and under an operator's pin.
-        for pin in [SeatKey::OnChain(seat_chain), SeatKey::Sha3(seat_sha3)] {
+        for pin in [SeatKey::Keccak256(seat_chain), SeatKey::Sha3(seat_sha3)] {
             let mut c = cfg;
             if matches!(pin, SeatKey::Sha3(_)) {
                 c.release = crate::quorum::ReleaseOrder::Relayed;
@@ -1937,22 +1879,20 @@ mod tests {
         }
         // The seat's own key passes the hello: the prover signs and pays (the far end here then
         // goes silent, and holding no key would fail the sealed link).
-        let (err, sent) = run(cfg, seat.public_key(), SeatKey::OnChain(seat_chain));
+        let (err, sent) = run(cfg, seat.public_key(), SeatKey::Keccak256(seat_chain));
         assert_ne!(err, Some(MpcError::Refused(NOT_THE_SEAT)));
         assert!(sent.is_some_and(|n| n > mldsa::SIG_LEN), "the session id was signed for the seat: {sent:?} bytes");
         // The two digests are not each other's.
-        let (err, _) = run(cfg, seat.public_key(), SeatKey::OnChain(seat_sha3));
+        let (err, _) = run(cfg, seat.public_key(), SeatKey::Keccak256(seat_sha3));
         assert_eq!(err, Some(MpcError::Refused(NOT_THE_SEAT)));
-        // Chain order with no key from the chain, or with an operator's pin in its place, does
-        // not connect at all; nor does a named seat over unsealed links.
-        for pin in [SeatKey::AsPresented, SeatKey::Sha3(seat_sha3)] {
-            let (err, sent) = run(cfg, seat.public_key(), pin);
-            assert!(matches!(err, Some(MpcError::Protocol(_))), "{pin:?}: {err:?}");
-            assert_eq!(sent, None);
-        }
+        // A deferred session with no seat named does not connect at all; nor does a named seat
+        // over unsealed links.
+        let (err, sent) = run(cfg, seat.public_key(), SeatKey::AsPresented);
+        assert!(matches!(err, Some(MpcError::Protocol(_))), "{err:?}");
+        assert_eq!(sent, None);
         let mut unsealed = cfg;
         unsealed.seal_links = false;
-        let (err, sent) = run(unsealed, seat.public_key(), SeatKey::OnChain(seat_chain));
+        let (err, sent) = run(unsealed, seat.public_key(), SeatKey::Keccak256(seat_chain));
         assert!(matches!(err, Some(MpcError::Protocol(_))), "{err:?}");
         assert_eq!(sent, None);
     }
@@ -1976,25 +1916,10 @@ mod tests {
 
     /// Every field of the configuration, as one value of the comparable tuple.
     fn fields(c: &Config) -> String {
-        let Config {
-            group,
-            suite,
-            mode,
-            engine,
-            seal_links,
-            max_request_len,
-            keygen,
-            context,
-            rho,
-            key_exchange,
-            request_split,
-            wire_seat,
-            release,
-            response_check,
-            bind,
-        } = c;
+        let Config { group, suite, mode, engine, seal_links, max_request_len, context, rho, request_split, wire_seat, release, response_check, bind } =
+            c;
         format!(
-            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {keygen:?} {context:?} {rho} {key_exchange:?} {request_split:?} {wire_seat:?} {release:?} {response_check:?} {bind:?}"
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {context:?} {rho} {request_split:?} {wire_seat:?} {release:?} {response_check:?} {bind:?}"
         )
     }
 
@@ -2016,10 +1941,8 @@ mod tests {
             with(&|c| c.engine = Engine::Resumption),
             with(&|c| c.seal_links = false),
             with(&|c| c.max_request_len = 77_777),
-            with(&|c| c.keygen = Keygen::SplitCbd1),
             with(&|c| c.context = [0xc7; 32]),
             with(&|c| c.rho = 64),
-            with(&|c| c.key_exchange = KeyExchange::SplitHybrid),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: false }),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }),
             with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: false }),
@@ -2155,7 +2078,19 @@ mod tests {
         let p = || Prepared::new(1, 1, Duration::from_secs(30));
         let stranger = || mldsa::SigningKey::from_seed(&[3; 32]);
         let listed_other = Some(vec![[9u8; 32]]);
-        let pairs = Some(vec![([9u8; 32], [1u8; 32])]);
+        let paired = |pairs: Vec<([u8; 32], [u8; 32])>| -> Option<Arc<dyn DeferredSeat>> {
+            let fake = Arc::new(crate::chain::FakeChain::default());
+            Some(Arc::new(crate::chain::ChainSeat {
+                view: fake.clone(),
+                poll: Duration::from_millis(10),
+                timeout: Duration::from_millis(10),
+                releaser: fake,
+                owner: [0; 32],
+                min_seat_fee: 0,
+                signer: Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
+                prover_accounts: Some(pairs),
+            }))
+        };
         let digest = pqtlsn_crypto::keccak::sha3_256(&stranger().public_key());
         let cases: Vec<(NotaryLimits, Option<&str>)> = vec![
             (NotaryLimits::default(), Some(refusal_reason(b"prepare not served"))),
@@ -2163,10 +2098,17 @@ mod tests {
             (NotaryLimits { prepared: Some(p()), provers: listed_other, ..NotaryLimits::default() }, Some(refusal_reason(b"prover not served"))),
             (NotaryLimits { prepared: Some(Prepared { puzzle_bits: 6, ..p() }), ..NotaryLimits::default() }, None),
             (NotaryLimits { prepared: Some(p()), provers: Some(vec![digest]), ..NotaryLimits::default() }, None),
-            (NotaryLimits { prepared: Some(p()), prover_accounts: Some(vec![(digest, [1; 32])]), ..NotaryLimits::default() }, None),
+            (NotaryLimits { prepared: Some(p()), deferred: paired(vec![(digest, [1; 32])]), ..NotaryLimits::default() }, None),
             // Paired keys only, where the operator paired keys: a stranger's puzzle buys nothing
-            // (the pairing is read under chain order, which this seat does not serve: the first refusal).
-            (NotaryLimits { prepared: Some(Prepared { puzzle_bits: 6, ..p() }), prover_accounts: pairs, ..NotaryLimits::default() }, None),
+            // (the pairing is read under deferred release, which this session does not ask for).
+            (
+                NotaryLimits {
+                    prepared: Some(Prepared { puzzle_bits: 6, ..p() }),
+                    deferred: paired(vec![([9; 32], [1; 32])]),
+                    ..NotaryLimits::default()
+                },
+                None,
+            ),
         ];
         for (i, (limits, want)) in cases.into_iter().enumerate() {
             let (at, t) = seat(limits, 1);
@@ -2390,7 +2332,6 @@ mod tests {
         // Every switch on: only the kind of seat is left to refuse.
         let limits = |kind| NotaryLimits {
             kind,
-            split_hybrid: true,
             prover_tail: true,
             hold_connection: Some(Upstream::Port(443)),
             prepared: Some(Prepared { puzzle_bits: 6, ..Prepared::new(1, 1, Duration::from_secs(30)) }),
@@ -2399,9 +2340,8 @@ mod tests {
         let (tab, daemon) = (served(limits(SeatKind::Browser)), served(limits(SeatKind::Daemon)));
         let base = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         assert!(check_hello(&tab, &base, 1, b"k", "a.test").is_ok());
-        let cases: [(&dyn Fn(&mut Config), Rule); 3] = [
+        let cases: [(&dyn Fn(&mut Config), Rule); 2] = [
             (&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }, Rule::BrowserTail),
-            (&|c| c.key_exchange = KeyExchange::SplitHybrid, Rule::BrowserSplitHybrid),
             (&|c| c.wire_seat = Some(1), Rule::BrowserConnection),
         ];
         for (change, rule) in cases {
@@ -2432,12 +2372,10 @@ mod tests {
         assert_eq!(with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: true }), Some(&b"SeatTailOneSeat"[..]));
         assert_eq!(with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }), Some(&b"tail not served"[..]));
         assert_eq!(with(&|c| c.engine = Engine::Resumption), Some(&b"engine not served"[..]));
-        assert_eq!(with(&|c| c.key_exchange = KeyExchange::SplitHybrid), Some(&b"key exchange not served"[..]));
         assert_eq!(with(&|c| c.max_request_len = 1 << 20), Some(&b"request too long"[..]));
         assert_eq!(with(&|c| c.rho = 20), Some(&b"rho out of range"[..]));
         assert_eq!(with(&|c| c.seal_links = false), Some(&b"links must be sealed"[..]));
         assert_eq!(with(&|c| c.wire_seat = Some(1)), Some(&b"connection not held"[..]));
-        assert_eq!(with(&|c| c.keygen = Keygen::SplitCbd1), None);
         assert_eq!(with(&|c| c.mode = Mode::Quorum { seats: 2, threshold: 1 }), Some(&b"invalid configuration"[..]));
         let holding = served(NotaryLimits { hold_connection: Some(Upstream::Port(443)), ..NotaryLimits::default() });
         let mut c = base;
@@ -2482,9 +2420,6 @@ mod tests {
         changed.push(c);
         c = cfg;
         c.wire_seat = Some(1);
-        changed.push(c);
-        c = cfg;
-        c.keygen = Keygen::SplitCbd1;
         changed.push(c);
         c = cfg;
         c.max_request_len = 300;

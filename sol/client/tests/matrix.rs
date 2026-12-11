@@ -399,7 +399,7 @@ fn group_of(g: combos::Group) -> NamedGroup {
 /// The session configuration of a combination this binary runs. Its axes are read back through
 /// `Config::axes` and compared, so a configuration never runs under another combination's name.
 fn config(s: &combos::Session, f: &Fixture, context: [u8; 32]) -> Config {
-    use pqtlsn_mpc::session::{BindAt, Engine, Keygen, ResponseCheck};
+    use pqtlsn_mpc::session::{BindAt, Engine, ResponseCheck};
     let mut cfg = Config::new(group_of(s.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
     cfg.bind = if s.bind == combos::BindAt::Message { BindAt::Message } else { BindAt::Hello };
     cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::from_id(s.split as u8).expect("a split");
@@ -409,7 +409,6 @@ fn config(s: &combos::Session, f: &Fixture, context: [u8; 32]) -> Config {
         combos::Engine::Asymmetric => Engine::Asymmetric,
         combos::Engine::Resumption => Engine::Resumption,
     };
-    cfg.keygen = if s.keygen == combos::Keygen::SplitCbd1 { Keygen::SplitCbd1 } else { Keygen::Exact };
     cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
     cfg.response_check = ResponseCheck::from_byte(s.check as u8).unwrap();
     cfg.context = context;
@@ -472,14 +471,25 @@ fn run(c: &Combination) -> Result<Ran, String> {
     };
     let mut session = Session::unprepared(first, served).map_err(|e| e.to_string())?;
     let jorts = JortsSeat::new(seat_jorts(), Some(&journal)).map_err(|e| e.to_string())?;
-    session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(jorts) }));
+    let identity = Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(jorts) });
+    session.set_identity(NOTARY, identity.clone());
     let owner = chain.w.lock().unwrap().seat_owner.pubkey().to_bytes();
-    session.parties[PROVER].set_chain(chain.clone(), Some(chain.clone()));
-    session.parties[NOTARY].set_chain(chain.clone(), None);
-    session.parties[NOTARY].set_releaser(chain.clone(), owner);
-    for p in &mut session.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(30));
-    }
+    let seed: [u8; 32] = submitter.to_bytes()[..32].try_into().expect("a keypair's seed");
+    session.parties[PROVER].set_deferred_prover(Arc::new(pqtlsn_mpc::chain::ChainProver {
+        view: chain.clone(),
+        committer: chain.clone(),
+        submitter: seed,
+    }));
+    session.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_mpc::chain::ChainSeat {
+        view: chain.clone(),
+        poll: std::time::Duration::from_millis(5),
+        timeout: std::time::Duration::from_secs(30),
+        releaser: chain.clone(),
+        owner,
+        min_seat_fee: 0,
+        signer: identity,
+        prover_accounts: None,
+    }));
     if late {
         // As `pqtlsn prove` does while its request confirms: everything that needs no request,
         // the request's first record, then the bind, where the seat admits the request account.
@@ -554,11 +564,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         format!("no answer: state {} code {}", d[rq::STATE], u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()))
     })?;
     let asked = Request::read(&d).ok_or("the account's policy does not read back")?;
-    if asked != r
-        || a.seat != w.seat.to_bytes()
-        || a.requester != w.requester.pubkey().to_bytes()
-        || a.engine != combos::engine_byte(s.engine, s.key_exchange)
-    {
+    if asked != r || a.seat != w.seat.to_bytes() || a.requester != w.requester.pubkey().to_bytes() || a.engine != s.engine as u8 {
         return Err(format!("the answer is not to the request asked: {asked:?}, engine {}", a.engine));
     }
     if a.value != PRICE || a.kind != TYPE_NUMBER {
@@ -660,14 +666,10 @@ fn refuse(chain: &Chain, c: &Combination, rule: Rule) -> Result<&'static str, St
 /// The program's backstop for a session the table refuses for request `c.request`: the statement
 /// such a session would sign, for a real claimed request, is refused at `Commit` (`STATEMENT`, 3,
 /// or `POLICY`, 26), and the request stays claimed with no buffer. `None` when the statement
-/// cannot show the refusal (how the key was sampled, when the session was bound, a check the
-/// session did not run): those the hello alone refuses, as the table says.
+/// cannot show the refusal (when the session was bound, a check the session did not run): those the hello alone refuses, as the table says.
 fn backstop(chain: &Chain, c: &Combination) -> Result<Option<&'static str>, String> {
     use pqtlsn_sol_wire::statement::{Release, Statement};
     let (r, s) = (c.request.expect("a request"), c.session);
-    if s.engine == combos::Engine::Resumption && s.key_exchange == combos::KeyExchange::SplitHybrid {
-        return Ok(None); // No engine byte says both.
-    }
     let (seats, threshold) = if s.parties == combos::Parties::TwoParty { (1, 1) } else { (3, 2) };
     let mut st = Statement {
         program_id: [0; 32],
@@ -676,7 +678,7 @@ fn backstop(chain: &Chain, c: &Combination) -> Result<Option<&'static str>, Stri
         request_account: [0; 32],
         group: s.group.id(),
         suite: s.suite.id(),
-        engine: combos::engine_byte(s.engine, s.key_exchange),
+        engine: s.engine as u8,
         binding: s.binding as u8,
         split: s.split as u8,
         seats,
@@ -726,8 +728,7 @@ fn backstop(chain: &Chain, c: &Combination) -> Result<Option<&'static str>, Stri
 /// Set on `cfg` every axis of `s` a two-party configuration has.
 fn apply(cfg: &mut Config, s: &combos::Session) {
     use pqtlsn_mpc::keyupdate::RequestSplit;
-    use pqtlsn_mpc::session::{BindAt, Engine, Keygen, ResponseCheck};
-    use pqtlsn_mpc::split_hybrid::KeyExchange;
+    use pqtlsn_mpc::session::{BindAt, Engine, ResponseCheck};
     cfg.suite = match s.suite {
         combos::Suite::Aes128GcmSha256 => CipherSuite::Aes128GcmSha256,
         combos::Suite::Aes256GcmSha384 => CipherSuite::Aes256GcmSha384,
@@ -738,11 +739,9 @@ fn apply(cfg: &mut Config, s: &combos::Session) {
         combos::Engine::Asymmetric => Engine::Asymmetric,
         combos::Engine::Resumption => Engine::Resumption,
     };
-    cfg.key_exchange = if s.key_exchange == combos::KeyExchange::SplitHybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
     cfg.mode = if s.parties == combos::Parties::Quorum { SessionMode::Quorum { seats: 3, threshold: 2 } } else { SessionMode::TwoParty };
     cfg.request_split = RequestSplit::from_id(s.split as u8).expect("a split");
     cfg.wire_seat = (s.binding == combos::Binding::Seat).then_some(1);
-    cfg.keygen = if s.keygen == combos::Keygen::SplitCbd1 { Keygen::SplitCbd1 } else { Keygen::Exact };
     cfg.release = if s.release == combos::Release::ChainOrdered {
         pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered
     } else {
@@ -758,15 +757,13 @@ fn name(c: &Combination) -> String {
         .request
         .map_or_else(|| "off-chain".to_string(), |r| format!("{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name()));
     format!(
-        "{r} | {} {} {} {} {} {} conn={} {} {} check={} bind={} | {} {} {}",
+        "{r} | {} {} {} {} {} conn={} {} check={} bind={} | {} {} {}",
         s.engine.name(),
-        s.key_exchange.name(),
         s.suite.name(),
         s.group.name(),
         s.parties.name(),
         s.split.name(),
         s.binding.name(),
-        s.keygen.name(),
         s.release.name(),
         s.check.name(),
         s.bind.name(),
@@ -784,12 +781,12 @@ fn mine() -> Vec<Combination> {
 /// The core subset: every policy the table takes (the joint ones, each tail with
 /// and without the ask of the server where the policy's check allows it), under the asymmetric
 /// engine, the session running exactly the request's check and bound at its hello; the
-/// authenticated engine, the other groups, the other key generation and v1 transactions once
+/// authenticated engine, the other groups and v1 transactions once
 /// each; a session that checks more than its request demands; and sessions bound by a message.
 fn core() -> Vec<Combination> {
-    use combos::{BindAt, Engine, Group, Keygen, TxFormat};
+    use combos::{BindAt, Engine, Group, TxFormat};
     let all = mine();
-    let base = |c: &&Combination| c.session.check == c.request.unwrap().check && c.session.keygen == Keygen::Exact && c.session.bind == BindAt::Hello;
+    let base = |c: &&Combination| c.session.check == c.request.unwrap().check && c.session.bind == BindAt::Hello;
     let mut out: Vec<Combination> = all
         .iter()
         .filter(base)
@@ -804,21 +801,13 @@ fn core() -> Vec<Combination> {
     out.extend(pick(&|c| {
         c.session.engine == Engine::Asymmetric && c.session.group == Group::MlKem768 && c.request.unwrap().check == combos::Check::TagsAndClose
     }));
-    out.extend(
-        all.iter()
-            .find(|c| {
-                (c.session.keygen, c.session.engine, c.session.bind) == (Keygen::SplitCbd1, Engine::Asymmetric, BindAt::Hello)
-                    && c.session.check == c.request.unwrap().check
-            })
-            .copied(),
-    );
     // A session may run more than its request demands (`Check::covers`): an unchecked request
     // under a session that checks tags and the close, for a joint request and a tail.
     for shape in [combos::Shape::Joint, combos::Shape::ProverTail] {
         out.extend(pick_any(&all, &|c| {
             let r = c.request.unwrap();
             (r.mode, r.shape, r.check) == (combos::Mode::SelfProving, shape, combos::Check::Off)
-                && (c.session.check, c.session.engine, c.session.keygen) == (combos::Check::TagsAndClose, Engine::Asymmetric, Keygen::Exact)
+                && (c.session.check, c.session.engine) == (combos::Check::TagsAndClose, Engine::Asymmetric)
                 && c.session.bind == BindAt::Hello
                 && c.session.group == Group::X25519MlKem768
                 && c.deployment.tx == TxFormat::Legacy
@@ -838,7 +827,7 @@ fn core() -> Vec<Combination> {
         let bound_late = pick_any(&all, &|c| {
             let r = c.request.unwrap();
             (r.mode, r.shape, r.check) == (combos::Mode::SelfProving, shape, check)
-                && (c.session.bind, c.session.engine, c.session.check, c.session.keygen) == (BindAt::Message, engine, check, Keygen::Exact)
+                && (c.session.bind, c.session.engine, c.session.check) == (BindAt::Message, engine, check)
                 && c.session.group == Group::X25519MlKem768
                 && c.deployment.tx == TxFormat::Legacy
         });

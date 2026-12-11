@@ -40,14 +40,45 @@ export function b64encode(bytes) {
   return btoa(s);
 }
 
+/** A 32-byte address from base58 text, or the bytes themselves; anything else is refused. */
+export function key(k) {
+  const b = typeof k === "string" ? b58decode(k) : k;
+  if (!(b instanceof Uint8Array) || b.length !== 32) throw new Error(`not a 32-byte address: ${typeof k === "string" ? k : `${b?.length} bytes`}`);
+  return b;
+}
+export const isAddress = (s) => { try { key(s); return true; } catch { return false; } };
+
 export const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-export const unhex = (s) => new Uint8Array((s.match(/../g) || []).map((x) => parseInt(x, 16)));
+/** Bytes of even-length hex text; anything else is refused. */
+export function unhex(s) {
+  if (!/^(?:[0-9a-fA-F]{2})*$/.test(s)) throw new Error(`not hex: ${s.length > 16 ? s.slice(0, 16) + "…" : s}`);
+  return new Uint8Array((s.match(/../g) || []).map((x) => parseInt(x, 16)));
+}
 export const eq = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 export const isZero = (b) => b.every((x) => x === 0);
 export const ascii = (b) => new TextDecoder("latin1").decode(b);
 export const utf8 = (s) => new TextEncoder().encode(s);
+/** The byte strings `parts` one after another. */
+export function cat(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
 
-function u(b, at, len) {
+/** `n` as an unsigned little-endian integer of `bytes` bytes. A negative, fractional or too wide
+ *  value is refused, never truncated to another number. */
+export function le(n, bytes) {
+  let v;
+  try { v = BigInt(n); } catch { throw new Error(`${n}: not an integer`); }
+  if (v < 0n || v >= 1n << BigInt(8 * bytes)) throw new Error(`${n}: not a ${8 * bytes}-bit unsigned integer`);
+  const o = new Uint8Array(bytes);
+  for (let i = 0; i < bytes; i++) { o[i] = Number(v & 255n); v >>= 8n; }
+  return o;
+}
+
+/** The unsigned little-endian integer of `len` (1, 2, 4 or 8) bytes at `at` in `b` (8: a BigInt). */
+export function uint(b, at, len) {
   const dv = new DataView(b.buffer, b.byteOffset + at, len);
   if (len === 1) return dv.getUint8(0);
   if (len === 2) return dv.getUint16(0, true);
@@ -61,8 +92,7 @@ function u(b, at, len) {
  *  unless `b` is exactly one such encoding with its private bytes zero (as `decode_template`). */
 /** The row of the table of combinations (`C`: combos.json, printed from the wire crate's `combos`,
  * the one place a combination is supported or refused) for a request's policy: found by the
- * policy's bytes as the account holds them (`H` its decoded head; a retired layout without a
- * field holds that field's zero). A supported row says what
+ * policy's bytes as the account holds them (`H` its decoded head). A supported row says what
  * serves it (`engines`, `splits`, `seats`); a refused one names its rule (`refused`) and carries
  * the rule's message (`why`). `null`: bytes no row has. */
 export function combination(C, H) {
@@ -96,9 +126,22 @@ export function decode(t, b, base = 0) {
   for (const f of t.fields) {
     if (base + f.at + f.len > b.length) continue;
     const isInt = /^u(8|16|32|64)\b/.test(f.ty) && [1, 2, 4, 8].includes(f.len);
-    out[f.name] = isInt ? u(b, base + f.at, f.len) : b.slice(base + f.at, base + f.at + f.len);
+    out[f.name] = isInt ? uint(b, base + f.at, f.len) : b.slice(base + f.at, base + f.at + f.len);
   }
   return out;
+}
+
+/** The data of `acc` (`{ owner, data }`, as an RPC read gives it) when it is an account of the
+ *  program `owner` (base58) in the layout of table `t` (`{ magic, len }`): its first 8 bytes the
+ *  magic, its length `t.len` (at least `t.len` with `min`, for an account with a tail). Null for
+ *  anything else at the address: no account, another program's, an empty one someone funded,
+ *  another layout. Every account a page shows from the chain is read through this, never decoded
+ *  first and checked after. */
+export function owned(acc, owner, t, { min = false } = {}) {
+  if (!acc || acc.owner !== owner || !acc.data) return null;
+  const d = acc.data;
+  if (min ? d.length < t.len : d.length !== t.len) return null;
+  return ascii(d.subarray(0, 8)) === t.magic ? d : null;
 }
 
 /** The layouts, with lookups. `L` is layouts.json parsed. */
@@ -107,8 +150,6 @@ export class Layouts {
     this.L = L;
     this.tagName = Object.fromEntries(Object.entries(L.tags).map(([n, t]) => [t, n]));
     this.stateName = Object.fromEntries(Object.entries(L.states).map(([n, v]) => [v, n]));
-    // Retired CreateRequest tags still in the ledger: the current fields less those each predates.
-    this.createRetired = new Map((L.create_request_retired || []).map((r) => [r.tag, r.without]));
   }
 
   /** `{ field: value }` of a fixed table: integers for u8..u64 (u64 as BigInt), bytes otherwise. */
@@ -123,12 +164,8 @@ export class Layouts {
     const m = ascii(data.subarray(0, 8));
     const M = this.L.magic;
     if (m === M.seat && data.length === this.L.seat.len) return { kind: "seat", magic: m };
-    // The layout before the link key (PQSLSEA1): the same fields but LINK_KEY. The program still
-    // closes and pays such a seat, but it serves no new request.
-    if (M.seat_retired && m === M.seat_retired && data.length === this.L.seat_consts.RETIRED_LEN) return { kind: "seat", magic: m, retired: true };
     if (m === M.seat_closed) return { kind: "seat_closed", magic: m };
-    const rl = this.requestLayout(data);
-    if (rl) return { kind: "request", magic: m, layout: rl, version: m[7], current: rl.current };
+    if (this.isRequest(data)) return { kind: "request", magic: m, version: m[7] };
     if (m === M.key) return { kind: "key", magic: m };
     // Same family, another version: the last character is the layout's version.
     for (const [k, mm] of Object.entries(M)) {
@@ -137,7 +174,7 @@ export class Layouts {
     return { kind: "unknown", magic: m, family: null };
   }
 
-  /** A seat in the current layout, or the retired one (`LINK_KEY` null: it has none). */
+  /** A seat account's fields. */
   seat(data) {
     const out = this.fields("seat", data);
     for (const f of this.L.seat.fields) if (!(f.name in out)) out[f.name] = null;
@@ -149,31 +186,19 @@ export class Layouts {
     return data.length === c.CLOSED_LEN ? { OWNER: data.slice(c.CLOSED_OWNER, c.CLOSED_OWNER + 32) } : { OWNER: null };
   }
 
-  /** The request layout an account is in (`request_layouts`: the current one and those a build
-   *  still reads), by its magic; null for any other or an account shorter than its head. */
-  requestLayout(data) {
-    const m = ascii(data.subarray(0, 8));
-    const list = this.L.request_layouts || [{ magic: this.L.magic.request, head_len: this.L.request_head.len, current: true }];
-    const l = list.find((x) => x.magic === m);
-    return l && data.length >= l.head_len ? l : null;
+  /** Whether `data` is a request account: its magic, and at least its head. */
+  isRequest(data) {
+    return ascii(data.subarray(0, 8)) === this.L.magic.request && data.length >= this.L.request_head.len;
   }
 
-  /** The request account in any layout `requestLayout` knows: its head (the current head's fields
-   *  that lie within this layout's), queries, result rows and template bytes. A field an older
-   *  layout lacks reads as the crate's readers read it: no builders' share, the prover paid on any
-   *  answer (`request::u64_or_zero`, `request::prover_pay`). */
+  /** A request account: its head, queries, result rows and template bytes. */
   request(data) {
-    const layout = this.requestLayout(data);
-    if (!layout) throw new Error(`not a request layout these decoders know: ${ascii(data.subarray(0, 8))}`);
-    const t = this.L.request_head;
-    const h = decode({ fields: t.fields.filter((f) => f.at + f.len <= layout.head_len) }, data);
-    h.BUILDER_ON_PROVER ??= 0n;
-    h.BUILDER_ON_SEAT ??= 0n;
-    h.PROVER_PAY ??= this.L.prover_pay.ON_ANSWER;
+    if (!this.isRequest(data)) throw new Error(`not a request these decoders know: ${ascii(data.subarray(0, 8))}`);
+    const h = decode(this.L.request_head, data);
     const c = this.L.request_consts;
     const n = Math.min(h.N_QUERIES, c.MAX_QUERIES);
     const queries = [];
-    const Q = layout.head_len;
+    const Q = c.QUERY;
     const queryBytes = [];
     for (let k = 0; k < n; k++) queryBytes.push(data.slice(Q + k * c.QUERY_SIZE, Q + (k + 1) * c.QUERY_SIZE));
     for (const b of queryBytes) queries.push(this.query(b));
@@ -184,11 +209,11 @@ export class Layouts {
       const at = h.RESULTS + (k - 1) * c.RESULT_ROW_LEN;
       if (!h.RESULTS || at + c.RESULT_ROW_LEN > data.length) break;
       const row = data.subarray(at, at + c.RESULT_ROW_LEN);
-      results.push({ code: u(row, 0, 4), kind: row[4], value: row.slice(8, 8 + row[5]) });
+      results.push({ code: uint(row, 0, 4), kind: row[4], value: row.slice(8, 8 + row[5]) });
     }
     const template = h.TEMPLATE_LEN ? data.slice(data.length - h.TEMPLATE_LEN) : null;
     const url = h.URL.slice(0, Math.min(h.URL_LEN, h.URL.length));
-    return { head: h, layout, queries, queryBytes, queryAt: Q, results, template, url };
+    return { head: h, queries, queryBytes, queryAt: Q, results, template, url };
   }
 
   /** A `pqtlsn_sol_extract::Query`. */
@@ -196,7 +221,7 @@ export class Layouts {
     const f = this.fields("query", b);
     const Q = this.L.query_consts;
     // The struct's array fields, element by element.
-    const segIndex = (i) => u(f.seg_index, 4 * i, 4);
+    const segIndex = (i) => uint(f.seg_index, 4 * i, 4);
     const path = [];
     let start = 0;
     for (let i = 0; i < f.nseg && i < Q.MAX_SEGS; i++) {
@@ -222,26 +247,18 @@ export class Layouts {
     return this.fields("statement_h_c", b);
   }
 
-  /** `CREATE_REQUEST` data (with its tag), its variable fields placed by their lengths. A retired
-   *  tag's data lacks the fixed fields `without` (layouts.json `create_request_retired`): the
-   *  fields after one sit that much earlier. */
-  createRequest(d, without = []) {
+  /** `CREATE_REQUEST` data (with its tag), its variable fields placed by their lengths. */
+  createRequest(d) {
     const t = this.L.create_request_data;
     const lens = {};
     const out = {};
-    let gone = 0;
     for (const f of t.fields) {
-      if (without.includes(f.name)) {
-        if (typeof f.len !== "number" || f.after.length) throw new Error(`CREATE_REQUEST: a retired tag cannot lack ${f.name}`);
-        gone += f.len;
-        continue;
-      }
-      const at = f.at - gone + f.after.reduce((s, v) => s + lens[v], 0);
+      const at = f.at + f.after.reduce((s, v) => s + lens[v], 0);
       const len = typeof f.len === "number" ? f.len : f.len === "rest" ? d.length - at : lens[f.len];
       if (at + len > d.length) throw new Error(`CREATE_REQUEST: ${f.name} runs past the data`);
       const v = d.subarray(at, at + len);
-      if (f.name.endsWith("_len")) lens[f.name] = u(d, at, len);
-      out[f.name] = /^u(8|16|32|64)$/.test(f.ty) ? u(d, at, len) : v.slice();
+      if (f.name.endsWith("_len")) lens[f.name] = uint(d, at, len);
+      out[f.name] = /^u(8|16|32|64)$/.test(f.ty) ? uint(d, at, len) : v.slice();
     }
     const qs = this.L.request_consts.QUERY_SIZE;
     const qb = out.queries;
@@ -273,9 +290,8 @@ export class Layouts {
         const c = this.createRequestNamed(d);
         return { name, ...c };
       }
-      case "OPEN": return { name, budget: d.length >= 5 ? u(d, 1, 4) : null };
+      case "OPEN": return { name, budget: d.length >= 5 ? uint(d, 1, 4) : null };
       case undefined:
-        if (this.createRetired.has(tag)) return { name: "CREATE_REQUEST", retiredTag: tag, ...this.createRequestNamed(d, this.createRetired.get(tag)) };
         return { name: `tag ${tag} (not in these layouts: retired or newer)` };
       default: return { name };
     }
@@ -288,8 +304,8 @@ export class Layouts {
     return Object.fromEntries(list.map((a, i) => [a.split(" ")[0], addresses[i]]).filter(([, a]) => a));
   }
 
-  createRequestNamed(d, without = []) {
-    const c = this.createRequest(d, without);
+  createRequestNamed(d) {
+    const c = this.createRequest(d);
     // The generator names the variable fields as LAYOUTS.md prints them.
     return {
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,

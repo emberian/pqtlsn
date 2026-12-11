@@ -500,7 +500,6 @@ mod tests {
             1,
             1,
             Engine::Asymmetric,
-            crate::split_hybrid::KeyExchange::Shared,
             crate::relay::RequestBinding::Prover,
             crate::keyupdate::RequestSplit::Joint,
             &[[9; 32]],

@@ -201,9 +201,7 @@ pub fn newest_slot_hash(slot_hashes: &[u8]) -> Option<(u64, [u8; 32])> {
 /// never closed, so it is still there for the answers of a seat that expired or closed since.
 /// Which TD it names never changes (`REGISTER_ATTESTED_SEAT`).
 pub mod attestation {
-    /// A record under the rules [`super::attested_answer`] rests on. A record of the layout's
-    /// earlier magic (`PQSLATT2`, the same fields) was made when a seat could be registered after
-    /// it had released or rotated, and its owner could replace what it said: nothing reads one.
+    /// A record under the rules [`super::attested_answer`] rests on.
     pub const MAGIC: [u8; 8] = *b"PQSLATT3";
     pub const SEAT: usize = 8; // 32
     /// [`super::PLATFORM_TDX`].
@@ -457,7 +455,9 @@ fn facts<'a>(a: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
 #[must_use]
 pub fn attested_answer<'a>(request_data: &[u8], attestation_data: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
     use crate::account::request as rq;
-    rq::layout(request_data)?;
+    if !rq::is_request(request_data) {
+        return None;
+    }
     if !matches!(request_data[rq::STATE], rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED) {
         return None;
     }
@@ -576,8 +576,8 @@ mod tests {
         other[attestation::SEAT] ^= 1;
         assert!(attested_answer(&r, &other, &INTEL_ROOT).is_none(), "another seat's record");
         let mut earlier = a;
-        earlier[..8].copy_from_slice(b"PQSLATT2");
-        assert!(attested_answer(&r, &earlier, &INTEL_ROOT).is_none(), "a record made under the earlier rules");
+        earlier[7] ^= 1;
+        assert!(attested_answer(&r, &earlier, &INTEL_ROOT).is_none(), "another magic");
     }
 
     /// The layout's fields do not overlap and end at its length.

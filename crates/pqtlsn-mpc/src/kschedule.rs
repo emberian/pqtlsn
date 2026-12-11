@@ -120,7 +120,7 @@
 use crate::circuit::Builder;
 use crate::gadgets::Bits;
 use crate::garble::{Handle, Output, Stage};
-use crate::session::{Config, KeyExchange};
+use crate::session::Config;
 use crate::xorand::Program;
 use pqtlsn_crypto::hmac_states::inner;
 use pqtlsn_crypto::kdf::{hkdf_label, HashAlg};
@@ -134,10 +134,10 @@ pub fn applies(cfg: &Config) -> bool {
 }
 
 /// Whether the stages here can be built for this configuration: SHA-256 with a 32-byte client
-/// key, the shared key exchange, and a party count with an emitted H1 program.
+/// key, and a party count with an emitted H1 program.
 #[must_use]
 pub fn shape_fits(cfg: &Config) -> bool {
-    cfg.key_exchange == KeyExchange::Shared && cfg.suite.hash() == HashAlg::Sha256 && cfg.suite.aead().key_len() == 32 && h1_program(cfg).is_some()
+    cfg.suite.hash() == HashAlg::Sha256 && cfg.suite.aead().key_len() == 32 && h1_program(cfg).is_some()
 }
 
 fn h1_program(cfg: &Config) -> Option<Program> {

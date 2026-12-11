@@ -96,20 +96,6 @@ fn main() {
         hex(template)
     ));
 
-    // The same request in the newest retired layout (`request::RETIRED[0]`): its head cut at that
-    // layout's length, everything after moved up by the difference, so it decodes to the same values.
-    let old = rq::RETIRED[0];
-    let shift = rq::HEAD_LEN - old.head_len;
-    let mut rb = [&r[..old.head_len], &r[rq::HEAD_LEN..]].concat();
-    put(&mut rb, 0, &old.magic);
-    put(&mut rb, rq::RESULTS, &((results_at - shift) as u32).to_le_bytes());
-    out.push(format!(
-        "\"request_retired\":{{\"data\":\"{}\",\"magic\":\"{}\",\"head_len\":{}}}",
-        hex(&rb),
-        String::from_utf8_lossy(&old.magic),
-        old.head_len
-    ));
-
     // CreateRequest data.
     let qq = [q0.encode(), q1.encode()].concat();
     let c = ix::CreateRequest {

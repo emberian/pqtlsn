@@ -10,7 +10,7 @@ use pqtlsn_sol_client::{canned, dregg_mint, program_data, token, token_2022, wri
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::release::SeatRelease;
-use pqtlsn_sol_wire::statement::{Statement, ENGINE_ASYMMETRIC_SHARED};
+use pqtlsn_sol_wire::statement::{Statement, ENGINE_ASYMMETRIC};
 use pqtlsn_wire::digest;
 use solana_account::Account;
 use solana_address::Address;
@@ -104,10 +104,6 @@ struct World {
     last_logs: Vec<String>,
     /// Send v1 transactions (SIMD-0385, up to 4,096 B) instead of legacy ones.
     v1: bool,
-    /// Encode `CreateRequest` as builds before the response check did (tag 42, no `check` byte),
-    /// and `Seal` as builds before it named the response (the pad and salt only): for a program
-    /// loaded from an earlier build.
-    legacy_create: bool,
 }
 
 fn so_path() -> PathBuf {
@@ -178,7 +174,6 @@ impl World {
             meter: Meter::default(),
             last_logs: Vec::new(),
             v1: false,
-            legacy_create: false,
         }
     }
 
@@ -191,29 +186,6 @@ impl World {
         let mut w = Self::bare_from(so);
         let o = w.seat_owner.insecure_clone();
         w.send("create_seat", &[w.ix.create_seat(o.pubkey(), &GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &LINK_KEY)], &[&o]).unwrap();
-        w
-    }
-
-    /// [`World::new_from`] for a program built before the seat's link key (v11, 72b940e): its
-    /// `CreateSeat` carries the 80 bytes without the link key hash, and the seat's address is the
-    /// PDA of the `sol-pqtlsn/seat/v1` digest of them.
-    fn new_legacy_from(so: PathBuf) -> Self {
-        let mut w = Self::bare_from(so);
-        let o = w.seat_owner.insecure_clone();
-        let created = pqtlsn_sol_wire::account::seat::created(&GENESIS, &seat_key().public_key(), SEAT_EXPIRY, &LINK_KEY);
-        let created = &created[..pqtlsn_sol_wire::account::seat::CREATE_LINK_KEY];
-        let digest = pqtlsn_wire::Keccak::hashv(&Keccak256, &[b"sol-pqtlsn/seat/v1", o.pubkey().as_ref(), created]);
-        w.seat = Address::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &w.program).0;
-        let key = w.ix.pdas.key(&seat_key().public_key());
-        let mut data = vec![pqtlsn_sol_wire::ix::CREATE_SEAT];
-        data.extend_from_slice(created);
-        let accounts = vec![
-            AccountMeta::new(o.pubkey(), true),
-            AccountMeta::new(w.seat, false),
-            AccountMeta::new(key, false),
-            AccountMeta::new_readonly(Address::default(), false),
-        ];
-        w.send("create_seat", &[Instruction { program_id: w.program, accounts, data }], &[&o]).unwrap();
         w
     }
 
@@ -339,13 +311,7 @@ impl World {
     /// Create a request with `terms`, signed by the world's requester.
     fn create(&mut self, terms: &pqtlsn_sol_wire::ix::CreateRequest) -> Result<Address, String> {
         let r = self.requester.insecure_clone();
-        let mut ix = self.ix.create_request(self.payer.pubkey(), r.pubkey(), self.requester_token, self.seat, terms);
-        if self.legacy_create {
-            assert_eq!(terms.check, 0, "an earlier build has no check");
-            // Tag 42: the same fields without the `check` byte after `prover_pay`.
-            ix.data[0] = 42;
-            ix.data.remove(1 + 5 * 8 + 4);
-        }
+        let ix = self.ix.create_request(self.payer.pubkey(), r.pubkey(), self.requester_token, self.seat, terms);
         self.send("create_request", &[ix], &[&r])?;
         Ok(self.ix.pdas.request(&r.pubkey(), terms.nonce))
     }
@@ -439,11 +405,7 @@ impl World {
 
     /// Seal `req`'s buffer as `p` with `s`'s pad and salt.
     fn seal(&mut self, req: Address, s: &canned::Session, p: &Keypair) -> Result<u64, String> {
-        let mut ix = self.ix.seal(p.pubkey(), req, &s.pad, &s.salt, &s.buffer());
-        if self.legacy_create {
-            // An earlier build's `Seal`: the pad and salt, no response commitment.
-            ix.data.truncate(pqtlsn_sol_wire::ix::SEAL_LEN - 32);
-        }
+        let ix = self.ix.seal(p.pubkey(), req, &s.pad, &s.salt, &s.buffer());
         self.send("seal", &[ix], &[p])
     }
 
@@ -1117,7 +1079,7 @@ fn commit_refusals() {
     assert!(try_with(&mut w, &|s| s.server_id = [1; 32]).is_err(), "another server");
     assert!(try_with(&mut w, &|s| s.template = [1; 32]).is_err(), "another template");
     assert!(try_with(&mut w, &|s| s.engine = 5).is_err(), "resumption");
-    assert!(try_with(&mut w, &|s| s.engine = 3).is_err(), "split hybrid");
+    assert!(try_with(&mut w, &|s| s.engine = 3).is_err(), "a retired engine byte");
     assert!(try_with(&mut w, &|s| s.binding = 1).is_err(), "seat-bound request");
     assert!(try_with(&mut w, &|s| s.split = 1).is_err(), "key-update split");
     assert!(try_with(&mut w, &|s| s.release = pqtlsn_sol_wire::statement::Release::Relayed).is_err(), "relayed release");
@@ -1187,7 +1149,7 @@ fn records_sealed_under_what_a_seat_holds_do_not_fulfil() {
     let honest = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":2}}")), &sats);
     let session = |w: &World, req: Address, records: Vec<Vec<u8>>| {
         let mut s = canned::session(&w.context(req), sats, [8; 32], records);
-        s.statement.engine = ENGINE_ASYMMETRIC_SHARED;
+        s.statement.engine = ENGINE_ASYMMETRIC;
         s
     };
     let req = w.create_request(80, &price_query());
@@ -1301,7 +1263,7 @@ fn the_asymmetric_engine_is_accepted_and_forges_nothing() {
     let sats = [0x49; 32];
     let session = |w: &World, req: Address| {
         let mut s = canned::session(&w.context(req), sats, [7; 32], canned::records(&spec, &sats));
-        s.statement.engine = ENGINE_ASYMMETRIC_SHARED;
+        s.statement.engine = ENGINE_ASYMMETRIC;
         s
     };
     // Attested by the one notary, opened and fulfilled.
@@ -2015,10 +1977,9 @@ fn template_bytes_are_stored_under_the_digest_the_program_recomputes() {
 /// The seat account names the seat's ML-DSA-87 link key, the one key a prover of a request naming
 /// the seat runs its session with (the whole-system read's F1: before, a prover took the key from
 /// the far end's hello). `CreateSeat` writes what its owner signed; another link key is another
-/// address; the bytes `CreateSeat` carried before the link key are refused. A seat of the layout
-/// before it names no link key: it is no seat to any instruction but its owner's close.
+/// address; the bytes `CreateSeat` carried before the link key are refused.
 #[test]
-fn a_seat_account_names_its_link_key_and_a_seat_without_one_only_closes() {
+fn a_seat_account_names_its_link_key() {
     use pqtlsn_sol_wire::account::seat as st;
     let mut w = World::new();
     let owner = w.seat_owner.insecure_clone();
@@ -2029,23 +1990,6 @@ fn a_seat_account_names_its_link_key_and_a_seat_without_one_only_closes() {
     let mut short = w.ix.create_seat(owner.pubkey(), &GENESIS, &other_key().public_key(), SEAT_EXPIRY, &other);
     short.data.truncate(1 + 80);
     assert!(w.send("no_link_key", &[short], &[&owner]).is_err());
-    // The retired layout, as a program before this one left it.
-    let retired = Keypair::new().pubkey();
-    let mut old = vec![0u8; st::RETIRED_LEN];
-    old[..8].copy_from_slice(&st::RETIRED_MAGIC);
-    old[st::OWNER..st::OWNER + 32].copy_from_slice(owner.pubkey().as_ref());
-    old[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&SEAT_EXPIRY.to_le_bytes());
-    w.svm.set_account(retired, Account { lamports: 10_000_000, data: old, owner: w.program, executable: false, rent_epoch: 0 }).unwrap();
-    assert_eq!(st::link_key(&w.data(&retired)), None);
-    assert_eq!(st::owner(&w.data(&retired)), Some(owner.pubkey().to_bytes()));
-    assert!(w.send("expire_retired", &[w.ix.expire_seat(owner.pubkey(), retired)], &[&owner]).is_err(), "not a seat");
-    let stranger = Keypair::new();
-    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    assert!(w.send("close_by_stranger", &[w.ix.close_seat(stranger.pubkey(), retired)], &[&stranger]).is_err());
-    let before = w.lamports(&owner.pubkey());
-    w.send("close_retired", &[w.ix.close_seat(owner.pubkey(), retired)], &[&owner]).unwrap();
-    assert_eq!(w.data(&retired)[..8], st::CLOSED_MAGIC);
-    assert_eq!(w.lamports(&owner.pubkey()), before + 10_000_000 - w.lamports(&retired), "its rent, less the tombstone's, back");
 }
 
 /// A seat's address names its contents (public-data incentives study, 4.4): an owner that
@@ -3075,86 +3019,6 @@ fn upgrade_so(var: &str, file: &str) -> PathBuf {
         std::env::var_os(var).map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/upgrade").join(file), PathBuf::from);
     assert!(p.exists(), "{} missing: build it as sol/DEPLOY.md \"Upgrading\" says, or set {var}", p.display());
     p
-}
-
-/// Review F2: requests funded under the previous request layout (v11 `PQSLREQB`, the program built
-/// from 72b940e: `SOL_PQTLSN_PREV_SO`) are settled and closed by the current program after an
-/// in-place upgrade at the same program id. Only settlement and the closes serve them: a concluded
-/// one pays by its outcome; one released and not opened pays the seat and returns the prover fee
-/// at once; one open, claimed or committed returns everything at once, the seat not logged. Every
-/// escrow ends empty and every rent goes back.
-#[test]
-fn requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade() {
-    let mut w = World::new_legacy_from(upgrade_so("SOL_PQTLSN_PREV_SO", "pqtlsn_sol_program_v11.so"));
-    w.legacy_create = true;
-    let spec = canned::Spec::new(&http(&body_of(300)));
-    let fulfilled = happy(&mut w, 1, &spec);
-    let (released, _) = up_to_release(&mut w, 2, &spec);
-    let committed = w.create_request(3, &price_query());
-    let sats = [0x33; 32];
-    let s3 = canned::session(&w.context(committed), sats, [3; 32], canned::records(&spec, &sats));
-    w.commit(committed, &s3).unwrap();
-    let claimed = w.create_request(4, &price_query());
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let open = w.create(&w.pool_terms(5, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)).unwrap();
-    let all = [fulfilled, released, committed, claimed, open];
-    for req in all {
-        assert_eq!(&w.data(&req)[..8], b"PQSLREQB", "funded under v11");
-        assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
-    }
-
-    // The upgrade, in place.
-    w.svm.add_program_from_file(w.program, so_path()).unwrap();
-    w.legacy_create = false;
-    assert_ne!(rq::MAGIC, *b"PQSLREQB");
-    let p = w.prover.insecure_clone();
-    assert!(w.send("claim", &[w.ix.claim(p.pubkey(), open)], &[&p]).is_err(), "nothing but settlement serves a retired request");
-    assert!(w.release(committed, &s3, 77).is_err(), "nor a release");
-    assert!(w.open(released).is_err(), "nor an opening");
-
-    let (b0, s0, p0, r0) = (w.built(), w.earned(), w.balance(&w.prover_token), w.balance(&w.requester_token));
-    w.settle(fulfilled).unwrap();
-    assert_eq!(w.state(&fulfilled), rq::FULFILLED);
-    assert_eq!(
-        (w.balance(&w.prover_token) - p0, w.earned() - s0, w.built() - b0, w.balance(&w.requester_token) - r0),
-        (PROVER_FEE, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT, 0),
-        "fulfilled: as v11 pays"
-    );
-    // Before any deadline: nothing that was waiting can come any more.
-    assert!(w.now().0 < u64::from_le_bytes(w.data(&released)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap()));
-    let (b0, s0, r0) = (w.built(), w.earned(), w.balance(&w.requester_token));
-    w.settle(released).unwrap();
-    assert_eq!(w.state(&released), rq::RELEASED);
-    assert_eq!(
-        (w.earned() - s0, w.built() - b0, w.balance(&w.requester_token) - r0),
-        (SEAT_FEE, BUILDER_ON_SEAT, PROVER_FEE + BUILDER_ON_PROVER),
-        "released, unopened: the seat paid, the prover fee back"
-    );
-    for req in [committed, claimed, open] {
-        let (b0, s0, p0, r0) = (w.built(), w.earned(), w.balance(&w.prover_token), w.balance(&w.requester_token));
-        w.settle(req).unwrap();
-        let d = w.data(&req);
-        assert_eq!((d[rq::STATE], &d[rq::RESULT_CODE..rq::RESULT_CODE + 4]), (rq::EXPIRED, &rq::EXPIRED_RETIRED_LAYOUT.to_le_bytes()[..]));
-        assert!(!w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "no seat is logged silent");
-        assert_eq!((w.built() - b0, w.earned() - s0, w.balance(&w.prover_token) - p0, w.balance(&w.requester_token) - r0), (0, 0, 0, ESCROWED));
-        assert!(w.settle(req).is_err(), "settled once");
-    }
-
-    // The buffers back to the prover, then every request and escrow closed, rent to the payer.
-    for req in [fulfilled, released, committed] {
-        w.send("close_buffer", &[w.ix.close_buffer(req, w.prover.pubkey())], &[]).unwrap();
-    }
-    let r = w.requester.insecure_clone();
-    let (payer, rt) = (w.payer.pubkey(), w.requester_token);
-    for req in all {
-        let escrow = w.ix.pdas.escrow(&req);
-        assert_eq!(w.balance(&escrow), 0, "every unit paid out");
-        let rent = w.lamports(&req) + w.lamports(&escrow);
-        let before = w.lamports(&payer);
-        w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, payer)], &[&r]).unwrap();
-        assert_eq!(w.lamports(&payer) + tx_fee(2), before + rent);
-        assert!(w.data(&req).is_empty() && w.data(&escrow).is_empty());
-    }
 }
 
 /// Kimi money F2: the DREGG mint is the build's (`SOL_PQTLSN_DREGG_MINT`), not stored per request,

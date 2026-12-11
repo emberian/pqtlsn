@@ -4,23 +4,11 @@
 // send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
 // the escrow crate's); each builder is checked against the Rust client (test/encode.test.mjs).
 
-import { decode, ascii, b58encode, b58decode, hex, unhex, isZero, utf8, eq } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, utf8, eq, cat, key, le, uint } from "../explorer/codec.js";
 import { keccak256 } from "../explorer/crypto.js";
+import { meta, SYSTEM, TOKEN_2022 } from "../solana.js";
 
-/** `n` as an unsigned little-endian integer of `bytes` bytes. A negative, fractional or too wide
- *  value is refused, never truncated to another number. */
-export function le(n, bytes) {
-  let v;
-  try { v = BigInt(n); } catch { throw new Error(`${n}: not an integer`); }
-  if (v < 0n || v >= 1n << BigInt(8 * bytes)) throw new Error(`${n}: not a ${8 * bytes}-bit unsigned integer`);
-  const o = new Uint8Array(bytes);
-  for (let i = 0; i < bytes; i++) { o[i] = Number(v & 255n); v >>= 8n; }
-  return o;
-}
-const be32 = (n) => Uint8Array.of((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
-const cat = (...p) => { const o = new Uint8Array(p.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of p) { o.set(x, i); i += x.length; } return o; };
-const key = (k) => (typeof k === "string" ? b58decode(k) : k);
-const meta = (k, signer, writable) => ({ key: key(k), signer, writable });
+const be32 = (n) => le(n, 4).reverse();
 const field = (t, name) => { const f = t.fields.find((x) => x.name === name); if (!f) throw new Error(`no field ${name} in ${t.title}`); return f; };
 
 export const TYPES = { raw: 0, string: 1, number: 2, bool: 3, null: 4 };
@@ -136,7 +124,7 @@ export function encodePropose(p) {
 
 /** The escrow program's PDAs and instructions (sol/client/src/escrow.rs `EscrowIx`). */
 export class EscrowIx {
-  constructor({ program, mint, token = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", system = new Uint8Array(32), pda }) {
+  constructor({ program, mint, token = TOKEN_2022, system = SYSTEM, pda }) {
     Object.assign(this, { program: key(program), mint: key(mint), token: key(token), system: key(system), pda });
   }
   async bet(a, b, id) { return (await this.pda([utf8("bet"), key(a), key(b), le(id, 8)], this.program))[0]; }
@@ -164,11 +152,12 @@ export class EscrowIx {
   }
 }
 
-/** A bet decoded by `S.escrow` (layouts-sol.json), with its terms hash recomputed from its bytes;
- *  null when the magic or size is not the layouts'. */
-export function decodeBet(d, S) {
+/** The bet in account `acc` (an RPC read) of the escrow program `program`, decoded by `S.escrow`
+ *  (layouts-sol.json), with its terms hash recomputed from its bytes; null for any other account. */
+export function decodeBet(acc, program, S) {
   const B = S.escrow.bet, C = S.escrow.consts;
-  if (d.length !== B.len || ascii(d.subarray(0, 8)) !== B.magic) return null;
+  const d = owned(acc, program, B);
+  if (!d) return null;
   const f = decode(B, d);
   const nN = Math.min(f.N_NEUTRAL, C.MAX_NEUTRAL), nK = Math.min(f.N_KEYS, C.MAX_KEYS);
   const bits = (m) => Array.from({ length: 10 }, (_, j) => j).filter((j) => m & (1 << j));
@@ -204,7 +193,7 @@ export function readQuery(L, q) {
   const segs = [];
   let start = 0;
   for (let i = 0; i < f.nseg; i++) {
-    if (f.seg_kind[i] === C.SEG_INDEX) segs.push({ index: new DataView(f.seg_index.buffer, f.seg_index.byteOffset + 4 * i, 4).getUint32(0, true) });
+    if (f.seg_kind[i] === C.SEG_INDEX) segs.push({ index: uint(f.seg_index, 4 * i, 4) });
     else {
       const k = f.path.slice(start, Math.max(start, f.seg_end[i]));
       let text = null;
@@ -238,7 +227,7 @@ export function nativeQuery(L, q) {
  *  seatFee, deadlineSlot, claimWindow, prover (32 or null for any), spki (32), name,
  *  templateBytes (the encoding), url, query. Accounts as `Ix::create_request`, the requester
  *  paying. */
-export async function poolRequestIx({ L, pda, program, mint, builderToken, token = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" }, requester, requesterToken, seat, c) {
+export async function poolRequestIx({ L, pda, program, mint, builderToken, token = TOKEN_2022 }, requester, requesterToken, seat, c) {
   const T = L.create_request_data;
   const name = utf8(c.name), url = utf8(c.url);
   const vals = {
@@ -259,12 +248,10 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
   const esc = (await pda([utf8("escrow"), req], p))[0];
   const names = L.accounts.CREATE_REQUEST;
   const keys = [meta(requester, true, true), meta(requester, true, false), meta(req, false, true), meta(esc, false, true), meta(seat, false, false), meta(requesterToken, false, true),
-    meta(mint, false, false), meta(token, false, false), meta(new Uint8Array(32), false, false), meta(builderToken, false, false)];
+    meta(mint, false, false), meta(token, false, false), meta(SYSTEM, false, false), meta(builderToken, false, false)];
   if (names.length !== keys.length) throw new Error("CreateRequest's accounts changed: the page is older than these layouts");
   return { ix: { program: p, keys, data: d }, request: req, escrow: esc };
 }
-
-export { hex, unhex, isZero };
 
 /** `CreateSeat` of a seat owned by `owner` with first key `pk` (40 bytes) and `expiry` (slot), on the
  *  cluster of `genesis` (32 bytes). The escrow page makes one with a random `pk` nobody holds: a
@@ -280,21 +267,20 @@ export async function createSeatIx({ L, pda, program }, owner, genesis, pk, expi
   const rec = (await pda([utf8("jorts-key"), pk.subarray(0, 20), pk.subarray(20, 40)], p))[0];
   const names = L.accounts.CREATE_SEAT;
   if (names.length !== 4) throw new Error("CreateSeat's accounts changed: the page is older than these layouts");
-  return { seat, ix: { program: p, keys: [meta(owner, true, true), meta(seat, false, true), meta(rec, false, true), meta(new Uint8Array(32), false, false)], data: cat(Uint8Array.of(L.tags.CREATE_SEAT), created) } };
+  return { seat, ix: { program: p, keys: [meta(owner, true, true), meta(seat, false, true), meta(rec, false, true), meta(SYSTEM, false, false)], data: cat(Uint8Array.of(L.tags.CREATE_SEAT), created) } };
 }
 
 /** The owner (base58) of `acc` if it is a live seat, in the current layout, of `program` (what
  *  the escrow's `Propose` takes: owner, length, magic); null for any other account. */
 export function liveSeatOwner(L, acc, program) {
-  if (!acc || acc.owner !== program || acc.data.length !== L.seat.len || ascii(acc.data.subarray(0, 8)) !== L.magic.seat) return null;
-  const f = L.seat.fields.find((x) => x.name === "OWNER");
-  return b58encode(acc.data.subarray(f.at, f.at + 32));
+  const d = owned(acc, program, { magic: L.magic.seat, len: L.seat.len });
+  return d && b58encode(decode(L.seat, d).OWNER);
 }
 
 /** The base program's `Settle` of `request` (`Ix::settle_to`): anyone may send it once the request
  *  may settle. Token accounts: the prover's (its submitter's), the requester's, the seat owner's,
  *  and the builders' account the request stored. */
-export async function settleIx({ L, pda, program, mint, token = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" }, request, seat, proverToken, requesterToken, ownerToken, builderToken) {
+export async function settleIx({ L, pda, program, mint, token = TOKEN_2022 }, request, seat, proverToken, requesterToken, ownerToken, builderToken) {
   const p = key(program);
   const esc = (await pda([utf8("escrow"), key(request)], p))[0];
   if (L.accounts.SETTLE.length !== 9) throw new Error("Settle's accounts changed: the page is older than these layouts");
@@ -305,7 +291,7 @@ export async function settleIx({ L, pda, program, mint, token = "TokenzQdBNbLqP5
 /** `Ix::close_settled`: the buffer first if `Commit` made one (its rent to the submitter), then the
  *  settled request, closed by `closer` (signing if it is the requester; anyone after CLOSE_GRACE),
  *  its rent to the payer it records. `head` is the request's decoded head. */
-export async function closeSettledIxs({ L, pda, program, mint, token = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" }, closer, request, head, requesterToken) {
+export async function closeSettledIxs({ L, pda, program, mint, token = TOKEN_2022 }, closer, request, head, requesterToken) {
   const p = key(program);
   const esc = (await pda([utf8("escrow"), key(request)], p))[0];
   if (L.accounts.CLOSE_REQUEST.length !== 7 || L.accounts.CLOSE_BUFFER.length !== 3) throw new Error("CloseRequest's accounts changed: the page is older than these layouts");
@@ -321,9 +307,7 @@ export async function closeSettledIxs({ L, pda, program, mint, token = "TokenzQd
  *  exactly when the escrow program that wrote the bet reads `baseProgram`'s requests and seats. */
 export function topicId(S, b, baseProgram) {
   const n = utf8(b.name);
-  const skew = new Uint8Array(4);
-  new DataView(skew.buffer).setUint32(0, b.maxSkewS, true);
-  return keccak256(utf8(S.escrow.domains.TOPIC), key(baseProgram), Uint8Array.of(n.length), n, b.template, Uint8Array.of(b.queryIndex), b.query, skew);
+  return keccak256(utf8(S.escrow.domains.TOPIC), key(baseProgram), Uint8Array.of(n.length), n, b.template, Uint8Array.of(b.queryIndex), b.query, le(b.maxSkewS, 4));
 }
 
 /** Why this page will not offer Accept on a bet whose question its own provers cannot ask exactly

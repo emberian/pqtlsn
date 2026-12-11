@@ -22,7 +22,6 @@
 
 pub mod account;
 pub mod attest;
-pub mod attest_doc;
 pub mod cluster;
 pub mod combos;
 pub mod ix;

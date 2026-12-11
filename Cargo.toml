@@ -9,7 +9,6 @@ members = [
     "crates/pqtlsn-sbf-crypto",
     "crates/pqtlsn-sol-wire",
     "crates/pqtlsn-attest",
-    "crates/pqtlsn-tee-offchain",
     "crates/pqtlsn-sol-extract",
     "crates/pqtlsn-transport",
     "crates/pqtlsn-host",

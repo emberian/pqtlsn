@@ -604,9 +604,9 @@ pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64) -> R
     } else {
         return Err(refuse::NOT_FULFILLED);
     };
-    // Any request layout the base program still settles (`rq::RETIRED`): a reading from before its
-    // upgrade is still a reading; its queries begin at its own head's end.
-    let layout = rq::layout(data).ok_or(refuse::NOT_REQUEST)?;
+    if !rq::is_request(data) {
+        return Err(refuse::NOT_REQUEST);
+    }
     if data[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT {
         return Err(refuse::POLICY);
     }
@@ -617,7 +617,7 @@ pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64) -> R
     if arr32(data, rq::TEMPLATE) != Some(t.template) {
         return Err(refuse::TEMPLATE);
     }
-    if !same_queries(t.source, data.get(layout.query()..).ok_or(refuse::QUERIES)?, data[rq::N_QUERIES]) {
+    if !same_queries(t.source, data.get(rq::QUERY..).ok_or(refuse::QUERIES)?, data[rq::N_QUERIES]) {
         return Err(refuse::QUERIES);
     }
     let seat = arr32(data, rq::SEAT).ok_or(refuse::NOT_REQUEST)?;

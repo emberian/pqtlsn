@@ -66,8 +66,7 @@ Nothing in the page knows an offset. `explorer/layouts.json` is printed by the w
 cargo run -q -p pqtlsn-sol-wire --example layouts -- --json > explorer/layouts.json
 ```
 
-It holds the account, statement and instruction tables of `docs/LAYOUTS.md`, the request layouts a build
-still reads (`request::CURRENT` and `request::RETIRED`), each instruction's account list from its tag's
+It holds the account, statement and instruction tables of `docs/LAYOUTS.md`, each instruction's account list from its tag's
 doc comment, and the query layout. `explorer/layouts-sol.json` holds the tables of the programs under `sol/`,
 from their crates' constants:
 

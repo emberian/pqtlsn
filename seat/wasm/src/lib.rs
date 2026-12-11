@@ -230,8 +230,8 @@ fn keys() -> Arc<Keys> {
     k
 }
 
-/// The chain this seat reads, from the user's endpoints.
-fn chain_seat(c: &ChainArgs) -> MpcResult<ChainSeat> {
+/// The chain this seat reads, from the user's endpoints; its releases signed by `signer`.
+fn chain_seat(c: &ChainArgs, signer: Arc<dyn pqtlsn_mpc::identity::Identity>) -> MpcResult<ChainSeat> {
     let endpoints: Vec<&str> = c.rpc.iter().map(String::as_str).collect();
     let genesis = match c.genesis {
         Some(g) => g,
@@ -249,9 +249,11 @@ fn chain_seat(c: &ChainArgs) -> MpcResult<ChainSeat> {
         view: Arc::new(view),
         poll: c.poll,
         timeout: c.timeout,
-        releaser: Some(Arc::new(HostReleaser)),
+        releaser: Arc::new(HostReleaser),
         owner: c.owner,
         min_seat_fee: c.min_seat_fee,
+        signer,
+        prover_accounts: None,
     })
 }
 
@@ -265,8 +267,8 @@ fn serve(link: u32, args: &str) -> String {
     let identity = k.identity.clone();
     let key_sha3 = hex(&sha3_256(&identity.public_key()));
     let jorts_pk = hex(&identity.jorts_public_key().expect("held"));
-    let chain = match args.chain.as_ref().map(chain_seat).transpose() {
-        Ok(c) => c,
+    let deferred = match args.chain.as_ref().map(|c| chain_seat(c, identity.clone())).transpose() {
+        Ok(c) => c.map(|c| Arc::new(c) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>),
         Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_str(&format!("chain: {e}"))),
     };
     let servers = args.servers.clone();
@@ -281,7 +283,7 @@ fn serve(link: u32, args: &str) -> String {
         identity: identity.clone(),
         // A tab: what the table says no browser seat serves is refused by the table's rule
         // (`combos::seat_serves`); it has no switches of its own to turn on.
-        limits: NotaryLimits { chain, kind: pqtlsn_sol_wire::combos::SeatKind::Browser, ..NotaryLimits::default() },
+        limits: NotaryLimits { deferred, kind: pqtlsn_sol_wire::combos::SeatKind::Browser, ..NotaryLimits::default() },
     };
     let started = Instant::now();
     // A prover that stops talking frees the tab at a deadline, as it frees a daemon's thread.

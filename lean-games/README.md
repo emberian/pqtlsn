@@ -103,14 +103,8 @@ headline theorem (`propext`, `Classical.choice`, `Quot.sound`; no `sorry`, no `n
      target Derive-Secret (real or uniform) and **every other Derive-Secret of the same handshake secret**,
      and queries HMAC `qH` times: `Adv ≤ qH · advPred + qH / |Key|`, with `advPred` the probability that
      an explicit predictor (it runs the adversary and outputs the X25519 half of a random query) computes
-     the X25519 secret from the public shares. The theorem is stated for every secret source; this is the
-     (KDF) assumption of `crates/pqtlsn-mpc/src/split_hybrid.rs` against the prover.
-   - `X25519.sk_le_x25519` (`HybridX25519.lean`): `sk_le` with the source the RFC 7748 exchange of
-     `../lean/PqTlsn/Spec/X25519.lean` (uniform 32-byte scalars `a`, `b`; public `X25519(a, 9)`,
-     `X25519(b, 9)`; secret `X25519(a, X25519(b, 9))`). The predictor term is `advCdh` of an explicit solver:
-     a CDH advantage against X25519 itself (`advPred_x25519` is `rfl`). The specification is checked in the
-     kernel (`decide +kernel`) against RFC 7748's two section 5.2 vectors, the section 6.1 exchange, and the
-     1000-iteration test (`lean/PqTlsn/Spec/X25519Iter.lean`, built by name: about 200 s and 5 GB).
+     the X25519 secret from the public shares. The theorem is stated for every secret source; its
+     machinery (`rowSwap`, `opensAt`) is what `KeyScheduleOpen.lean` builds on.
 
 ## Modelling assumptions, exactly
 
@@ -124,7 +118,6 @@ headline theorem (`propext`, `Classical.choice`, `Quot.sound`; no `sorry`, no `n
 ## Not proved
 
 - The quantum random-oracle bound (JMZ23 Theorem 4.2), and tightness (JMZ23 Theorem 5.1).
-- That CDH is hard for X25519 (the X25519 function itself is specified and checked against RFC 7748).
 - A sharper decryption-failure bound. The script's figures need `u` and `v` to be close to uniform, which
   holds for a uniformly random matrix `Â` (a random-oracle XOF), not for every matrix as proved here. The direct
   route does not reach below what is proved. It replaces the noise-free part `Âᵀy` by a uniform vector, which

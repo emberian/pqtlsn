@@ -50,7 +50,7 @@ sol-pqtlsn (a separate project, below):
 |---|---|
 | `pqtlsn-sol-wire` | `no_std`, no dependencies: the bytes the seat, the prover and the programs share (the statement, the record commitment, Jorts Everyday80 verification, account and instruction layouts, the attestation layouts) |
 | `pqtlsn-sbf-crypto`, `pqtlsn-sol-extract` | ChaCha20-Poly1305 and HKDF without a heap for SBF; the streaming HTTP/JSON extractor |
-| `pqtlsn-attest`, `pqtlsn-tee-offchain` | The Intel TDX quote check one attested seat's registration runs on-chain and every reader runs off-chain; the off-chain check of AMD SEV-SNP and AWS Nitro documents |
+| `pqtlsn-attest` | The Intel TDX quote check one attested seat's registration runs on-chain and every reader runs off-chain |
 | `sol/` (its own cargo workspace) | The program, its client `pqtlsn-sol`, the example consumer, the registry sentry, the lockfile attestation, the escrow, the feeds, LiteSVM tests |
 | `pqtlsn-cli` | sol-pqtlsn's commands in the `pqtlsn` binary: `prove`, `prover-daemon`, `bridge`, `template`, `sol-session`, `jorts-rotate`, `seat-attestation`, `notary-key --jorts`, and `notarize-2pc`'s `--sol-*` options |
 | `explorer/` | A read-only page that reads the cluster and checks every account in the browser |
@@ -89,20 +89,10 @@ bits of a 128-bit AES request key, about 48 of the 256 bits of the resumption se
 ChaCha20 key and of the notary's ML-KEM share, nothing of the handshake secret, and nothing that carries over
 to another session. The equality test costs one round trip and 64 bytes per test.
 
-### Key exchange: shared, or split (`--split-hybrid`)
+### Key exchange
 
-By default the ML-KEM key is secret-shared: generated inside the computation with the exact FIPS 203 noise
-distribution, and decapsulated on shares.
-
-
-For `X25519MLKEM768` with two parties, either engine can also run with nothing of the key exchange shared
-(`KeyExchange::SplitHybrid`, `pqtlsn_mpc::split_hybrid`): the prover alone generates the ML-KEM-768 key and
-decapsulates with unmodified FIPS 203 (full Fujisaki-Okamoto check), the notary alone holds the X25519 scalar,
-and the only joint computation is the key schedule from `HKDF-Extract` of `K_mlkem || ss_x25519`, each party
-inputting its half. Privacy against the notary then rests on ML-KEM-768 alone; integrity against the prover
-rests on X25519 not being broken during the session (and, as always, on the server's certificate signature),
-not on ML-KEM. The receipt says which (engine bytes 3 and 4), and a notary serves it only if configured to
-(`notary-serve --serve-split-hybrid`). Two parties and the hybrid group only.
+The ML-KEM key is secret-shared: generated inside the computation with the exact FIPS 203 noise distribution,
+and decapsulated on shares. Under `X25519MLKEM768` the X25519 scalar is shared too.
 
 ### Resumption: Ticket to Hide (`--engine resumption`)
 
@@ -189,7 +179,7 @@ pqtlsn notarize-2pc --url https://api.anthropic.com/v1/messages \
   --notary notary-host:47900 --notary-holds-connection
 ```
 
-The prover's whole configuration (engine, key exchange, key generation, request split, the seat holding the
+The prover's whole configuration (engine, request split, the seat holding the
 connection, and the rest) crosses the hello, and the notary runs what it reads there or refuses
 with a reason the prover prints (`pqtlsn_mpc::remote::encode_config`).
 
@@ -245,8 +235,7 @@ above can require a session to be registered in advance.
   re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust loader
   that reads them (covered by differential tests, not by proof).
   - Whole stages that are Lean programs, with a theorem about the stage's outputs: the handshake for the
-    ML-KEM groups under SHA-256 and SHA-384 and for `X25519MLKEM768` under SHA-256, and the split key
-    exchange's; the application stage; the gated key-schedule stages; the key update; the masked release and
+    ML-KEM groups under SHA-256 and SHA-384 and for `X25519MLKEM768` under SHA-256; the application stage; the gated key-schedule stages; the key update; the masked release and
     pad commitment; the request tag; the response check's verdict stages; the traffic keys of the response
     check; the Ticket to Hide stages.
   - Stages composed in Rust from the emitted circuits, checked by tests and not by a theorem about the
@@ -280,10 +269,7 @@ above can require a session to be registered in advance.
     chosen by the adversary. For the hybrid group the other direction also holds: with `K` known to the
     adversary and every other Derive-Secret of the same handshake secret opened, the target secret is
     pseudorandom up to `q` times the probability of computing the X25519 secret from the public shares, plus
-    `q / 2^256` (`sk_le`), which is what the split key exchange needs against the prover. With the X25519 half
-    the RFC 7748 function (`lean/PqTlsn/Spec/X25519.lean`, checked in the kernel against the RFC's vectors,
-    including its 1000-iteration test) that probability is the success of an explicit CDH solver for X25519
-    (`X25519.sk_le_x25519`). The one-query attack on the unbound KEM is an adversary in the same game.
+    `q / 2^256` (`sk_le`). The one-query attack on the unbound KEM is an adversary in the same game.
   - The handshake secrets opened, as the session opens them: the adversary gets every Derive-Secret of the
     challenge's handshake secret except `dHS = Derive-Secret(HS, "derived", "")`, and a decapsulation query is
     answered with the openings of its own session. `dHS` is pseudorandom: advantage at most `4 (q + 2)` times
@@ -410,11 +396,9 @@ request-tag check.
 | authenticated | `MLKEM768` | shared | 2.74 s, 77.1 MB | 1.14 s, 23.2 MB | 66 | 684,050 |
 | authenticated | `MLKEM1024` | shared | 2.89 s, 83.4 MB | 1.19 s, 24.4 MB | 68 | 713,980 |
 | authenticated | `X25519MLKEM768` | shared | 2.82 s, 83.2 MB | 1.14 s, 24.2 MB | 74 | 711,417 |
-| authenticated | `X25519MLKEM768` | split | 2.90 s, 84.8 MB | 1.32 s, 25.1 MB | 53 | 758,911 |
 | asymmetric | `MLKEM1024` | shared | 0.87 s, 5.9 MB | 0.89 s, 18.1 MB | 72 | |
 | asymmetric | `MLKEM1024`, notary over TCP | shared | 0.85 s, 3.0 MB | 0.79 s, 18.0 MB | 76 | |
 | asymmetric | `X25519MLKEM768` | shared | 0.84 s, 5.9 MB | 0.84 s, 18.1 MB | 78 | |
-| asymmetric | `X25519MLKEM768` | split | 0.88 s, 5.9 MB | 0.91 s, 19.0 MB | 53 | |
 | resumption | `MLKEM1024` | notary's | 0.65 s, 5.9 MB | 0.54 s, 10.2 MB | 63 | |
 | resumption | `X25519MLKEM768` | notary's | 0.66 s, 5.9 MB | 0.59 s, 10.2 MB | 63 | |
 
@@ -603,7 +587,7 @@ explorer's layouts and fixtures are what the code prints.
 
 Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
 the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
-`malice`, `aes_gcm`, `kschedule`, `realistic`, `resumption` and `split_hybrid`, 1 to 7 GB and
+`malice`, `aes_gcm`, `kschedule`, `realistic` and `resumption`, 1 to 7 GB and
 minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
 browser tests (the explorer's page tests, `seat/prove.test.mjs`, the seat in a browser tab); the
 live-server tests; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds

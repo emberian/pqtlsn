@@ -530,7 +530,7 @@ function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base
     NAME_ONLY: 0, STRIKE_KIND: 2, STRIKE_LEN: strike.length, QUERY_INDEX: queryIndex, NAME_LEN: name.length, TEMPLATE: es.getTemplate(url).digest,
     SEAT_A: seats[0], SEAT_B: seats[1], NEUTRAL: Uint8Array.from(seats.slice(2).flatMap((s) => [...M.b58decode(s)])), KEYS: new Uint8Array(32).fill(0x33), STRIKE: strike, QUERY: query, NAME: name }, M);
   const at = (n) => B.fields.find((x) => x.name === n).at;
-  d.set(es.topicId(S, es.decodeBet(d, S), base), at("TOPIC_ID"));
+  d.set(es.topicId(S, es.decodeBet({ owner: DEV.escrow, data: d }, DEV.escrow, S), base), at("TOPIC_ID"));
   d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS)), at("TERMS_HASH"));
   return { owner: DEV.escrow, data: d };
 }

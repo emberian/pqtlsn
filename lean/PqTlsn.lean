@@ -19,8 +19,6 @@ import PqTlsn.Circuit.Release
 import PqTlsn.Circuit.KeySchedule
 import PqTlsn.Circuit.KeyScheduleGated
 import PqTlsn.Circuit.KeyScheduleWired
-import PqTlsn.Spec.X25519
-import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
 import PqTlsn.Spec.Kdf384

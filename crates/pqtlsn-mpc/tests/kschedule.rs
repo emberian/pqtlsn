@@ -32,7 +32,6 @@ const PROVER: usize = 0;
 const NOTARY: usize = 1;
 
 const ACCT: [u8; 32] = [0xac; 32];
-const SUBMITTER: [u8; 32] = [0x5b; 32];
 const SEAT: [u8; 32] = [0x5e; 32];
 const OWNER: [u8; 32] = [0x0e; 32];
 
@@ -94,15 +93,27 @@ fn chain_ordered(engine: Engine, tag: &str) -> (Session, common::server::TestPki
     let chain = Arc::new(FakeChain::default());
     let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut Prg::from_os());
     chain.add_seat(SEAT, OWNER, key.public_key(), &mldsa.public_key());
-    chain.register(ACCT, SUBMITTER, 1_000, template_digest(&encode_template(&redact(REQUEST, &[PRIVATE]), &[PRIVATE])));
+    let submitter = [0x5b; 32];
+    chain.register(
+        ACCT,
+        ed25519_dalek::SigningKey::from_bytes(&submitter).verifying_key().to_bytes(),
+        1_000,
+        template_digest(&encode_template(&redact(REQUEST, &[PRIVATE]), &[PRIVATE])),
+    );
     let mut s = Session::unprepared(c, policy).unwrap();
-    s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(JortsSeat::new(key, Some(&journal)).unwrap()) }));
-    s.parties[PROVER].set_chain(chain.clone(), Some(chain.clone()));
-    s.parties[NOTARY].set_chain(chain.clone(), None);
-    s.parties[NOTARY].set_releaser(chain, OWNER);
-    for p in &mut s.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
-    }
+    let id = Arc::new(SeatIdentity { mldsa, jorts: Some(JortsSeat::new(key, Some(&journal)).unwrap()) });
+    s.set_identity(NOTARY, id.clone());
+    s.parties[PROVER].set_deferred_prover(Arc::new(pqtlsn_mpc::chain::ChainProver { view: chain.clone(), committer: chain.clone(), submitter }));
+    s.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_mpc::chain::ChainSeat {
+        view: chain.clone(),
+        poll: std::time::Duration::from_millis(5),
+        timeout: std::time::Duration::from_secs(20),
+        releaser: chain,
+        owner: OWNER,
+        min_seat_fee: 0,
+        signer: id,
+        prover_accounts: None,
+    }));
     s.prepare().unwrap();
     (s, pki)
 }

@@ -40,11 +40,12 @@
 //! that, and signs only if the proof verifies: records fabricated after a peek get no signature.
 
 use crate::error::{MpcError, Result};
+use crate::release::{Admission, DeferredProver, DeferredSeat, SeatHold, Verdict};
 use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_sol_wire::account::request;
 use pqtlsn_sol_wire::combos;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The program and cluster a party watches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,18 +249,79 @@ impl Registration {
     }
 }
 
-/// What a seat in another process reads the chain with ([`crate::remote::NotaryLimits::chain`]):
-/// the view, how often it polls for the commitment and how long it waits for it, how it posts its
-/// release, the Solana key that owns its seat, and the least seat fee it works for.
+/// The verdicts a chain seat sends, beside the table's rules (whose name and message are the rule's).
+pub const VERDICTS: &[Verdict] = &[
+    Verdict { name: UNKNOWN_POLICY.0, why: UNKNOWN_POLICY.1 },
+    Verdict {
+        name: "request not open",
+        why: "the request account is not claimed by a submitter before its deadline for this engine, on the chain the notary watches",
+    },
+    Verdict {
+        name: "not the request's seat",
+        why: "the request's seat does not hold this notary's Jorts key and owner or does not name its link key, or the notary holds no Jorts key",
+    },
+    Verdict { name: "seat fee too low", why: "the request's seat fee is below the least this notary works for" },
+    Verdict {
+        name: "submitter not proven",
+        why: "the hello's Solana signature is missing or not by the request's submitter (the key that claimed it, or its requester in self mode)",
+    },
+    Verdict {
+        name: "prover not the request's submitter",
+        why: "the notary serves this prover's key only for requests claimed by the Solana key its operator listed with it",
+    },
+];
+
+fn verdict(name: &'static str) -> Verdict {
+    *VERDICTS.iter().find(|v| v.name == name).expect("a listed verdict")
+}
+
+/// What the prover's Solana key signs (Ed25519) for a chain-ordered session, before the session
+/// id: that key is the request's submitter ([`submitter_proof`]). The leading `0xff` keeps the
+/// signed bytes from ever reading as a Solana transaction message (as the off-chain message
+/// format's does).
+pub const SUBMITTER_DOMAIN: &[u8] = b"\xffpqtlsn/hello-submitter/v1";
+
+/// The Ed25519 signature, by the Solana key with secret seed `seed`, that a chain-ordered
+/// session's admission block carries: over [`SUBMITTER_DOMAIN`] and the session id, which names
+/// the request account (the configuration's context), both parties' keys and both nonces.
+#[must_use]
+pub fn submitter_proof(seed: &[u8; 32], sid: &[u8; 32]) -> [u8; 64] {
+    use ed25519_dalek::Signer;
+    ed25519_dalek::SigningKey::from_bytes(seed).sign(&[SUBMITTER_DOMAIN, sid].concat()).to_bytes()
+}
+
+/// Whether `sig` is [`submitter_proof`] of session `sid` by the Solana key `submitter`.
+#[must_use]
+pub fn submitter_proven(submitter: &[u8; 32], sid: &[u8; 32], sig: &[u8]) -> bool {
+    let (Ok(key), Ok(sig)) = (ed25519_dalek::VerifyingKey::from_bytes(submitter), <[u8; 64]>::try_from(sig)) else {
+        return false;
+    };
+    key.verify_strict(&[SUBMITTER_DOMAIN, sid].concat(), &ed25519_dalek::Signature::from_bytes(&sig)).is_ok()
+}
+
+/// A seat's rule for chain-ordered release ([`DeferredSeat`]): the request account `cfg.context`
+/// of the watched program admits the session, the seat waits for the commitment there and posts
+/// its own release, signed by its Jorts key.
 #[derive(Clone)]
 pub struct ChainSeat {
-    pub view: std::sync::Arc<dyn ChainView>,
+    pub view: Arc<dyn ChainView>,
     pub poll: Duration,
     pub timeout: Duration,
-    pub releaser: Option<std::sync::Arc<dyn Releaser>>,
+    pub releaser: Arc<dyn Releaser>,
+    /// The Solana key that owns this seat's account.
     pub owner: [u8; 32],
     /// The least [`request::SEAT_FEE`] this seat works for ([`check_seat_fee`]); 0 serves any.
     pub min_seat_fee: u64,
+    /// The key that signs releases ([`crate::identity::Identity::release_jorts`]).
+    pub signer: Arc<dyn crate::identity::Identity>,
+    /// If set, serve a chain-ordered session only to a prover listed here, and only for a request
+    /// whose submitter is the Solana key listed with it: pairs of the SHA3-256 digest of a prover's
+    /// ML-DSA-87 key (which the hello proves) and the Solana key it claims requests with (which the
+    /// request account names). Every admission proves the Solana key already (its submitter
+    /// signature), so a stranger never gets a session for another's request without this; the
+    /// list is the operator's own choice of provers. Prepared sessions are then held for listed
+    /// keys only.
+    pub prover_accounts: Option<Vec<([u8; 32], [u8; 32])>>,
 }
 
 impl std::fmt::Debug for ChainSeat {
@@ -269,14 +331,192 @@ impl std::fmt::Debug for ChainSeat {
 }
 
 impl ChainSeat {
-    /// Give a seat's session this chain.
-    pub fn attach(&self, sp: &mut crate::session::SessionParty) {
-        sp.set_chain(self.view.clone(), None);
-        sp.set_chain_poll(self.poll, self.timeout);
-        if let Some(r) = &self.releaser {
-            sp.set_releaser(r.clone(), self.owner);
+    /// The hold of a session for request `account`, as if admitted: for tests that start a
+    /// session past its links.
+    #[cfg(test)]
+    pub(crate) fn hold_for(&self, account: [u8; 32]) -> Box<dyn SeatHold> {
+        Box::new(ChainHold { seat: self.clone(), request: account, committed: None, released: false })
+    }
+}
+
+impl DeferredSeat for ChainSeat {
+    fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
+        let reg = check_registered(&*self.view, &a.cfg.context).map_err(|_| verdict("request not open"))?;
+        if !submitter_proven(&reg.submitter, a.sid, a.proof) {
+            return Err(verdict("submitter not proven"));
         }
-        sp.set_min_seat_fee(self.min_seat_fee);
+        if let Some(accounts) = &self.prover_accounts {
+            if !accounts.iter().any(|(k, sol)| k == a.prover_key && *sol == reg.submitter) {
+                return Err(verdict("prover not the request's submitter"));
+            }
+        }
+        // The requester's policy and this session, by the one table every component shares
+        // (`combos::serve`, which the program applies to the statement at `Commit`): the verdict
+        // is the name of the rule that refuses.
+        reg.verdict(a.cfg).map_err(|(name, why)| Verdict { name, why })?;
+        // The seat fee the request pays is at least the least this seat works for (R6).
+        check_seat_fee(&reg, self.min_seat_fee).map_err(|_| verdict("seat fee too low"))?;
+        // The request's seat holds this seat's key and owner, checked before any work rather than
+        // at release (sol-review-3 L7; F7).
+        let pk = self.signer.jorts_public_key().ok_or(verdict("not the request's seat"))?;
+        check_seat(&*self.view, &reg, &pk, &self.owner, a.seat_key).map_err(|_| verdict("not the request's seat"))?;
+        let hold = ChainHold { seat: self.clone(), request: a.cfg.context, committed: None, released: false };
+        Ok((Box::new(hold), Some(reg.submitter)))
+    }
+
+    fn prepares_for(&self, prover_key: &[u8; 32]) -> Option<bool> {
+        self.prover_accounts.as_ref().map(|a| a.iter().any(|(k, _)| k == prover_key))
+    }
+
+    fn verdicts(&self) -> &'static [Verdict] {
+        VERDICTS
+    }
+}
+
+/// Records `Seal` takes: at most the largest buffer, tiling it.
+#[must_use]
+pub fn sealable(records: &[Vec<u8>]) -> bool {
+    let buf = records.concat();
+    buf.len() <= request::MAX_BUFFER as usize && pqtlsn_wire::records::tile(&buf).is_some()
+}
+
+/// The program, cluster and submitter of request `account` as `view` reads it: the statement's
+/// chain fields.
+fn binding_of(view: &dyn ChainView, account: &[u8; 32]) -> Result<[u8; 96]> {
+    let reg = view
+        .account(account)?
+        .as_deref()
+        .and_then(Registration::read)
+        .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
+    let c = view.cluster();
+    let mut b = [0u8; 96];
+    b[..32].copy_from_slice(&c.program_id);
+    b[32..64].copy_from_slice(&c.genesis);
+    b[64..].copy_from_slice(&reg.submitter);
+    Ok(b)
+}
+
+/// The request account names the template it was made for (and a pool request carries its
+/// bytes), and its policy takes the session: a session over any other request stops before a
+/// record is made.
+fn check_request(view: &dyn ChainView, cfg: &crate::session::Config, template: &[u8; 32]) -> Result<()> {
+    let reg = view
+        .account(&cfg.context)?
+        .as_deref()
+        .and_then(Registration::read)
+        .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
+    if reg.template != *template {
+        return Err(MpcError::Refused("the request is not the template the request account names"));
+    }
+    // The requester chose how its request may be sent; nothing else is run for it.
+    if let Some(why) = reg.refusal(cfg) {
+        return Err(MpcError::Refused(why));
+    }
+    Ok(())
+}
+
+/// One admitted chain-ordered session at a [`ChainSeat`].
+struct ChainHold {
+    seat: ChainSeat,
+    request: [u8; 32],
+    /// The request account as read once it held the committed statement.
+    committed: Option<Registration>,
+    released: bool,
+}
+
+impl SeatHold for ChainHold {
+    fn request(&mut self, cfg: &crate::session::Config, template: &[u8; 32]) -> Result<()> {
+        check_request(&*self.seat.view, cfg, template)
+    }
+
+    fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
+        sealable(records)
+    }
+
+    fn binding(&self) -> Result<[u8; 96]> {
+        binding_of(&*self.seat.view, &self.request)
+    }
+
+    fn committed(&mut self, statement: &[u8]) -> Result<()> {
+        use pqtlsn_wire::Keccak;
+        let digest = pqtlsn_crypto::keccak::Keccak256.hash(statement);
+        self.committed = Some(wait_committed(&*self.seat.view, &self.request, &digest, self.seat.poll, self.seat.timeout)?);
+        Ok(())
+    }
+
+    /// Post this seat's own release over the commitment it read: its `SATS_0 xor pad`. The
+    /// request's seat must hold this seat's key and owner ([`check_seat`]); the signature is
+    /// journaled before it leaves ([`crate::identity::JortsSeat::release`]), once per request
+    /// account and statement, and posted again until the account shows it ([`post_until_seen`]).
+    fn release(&mut self, statement: &[u8], masked: &[u8]) -> Result<()> {
+        use pqtlsn_sol_wire::release::{SeatRelease, MASKED_LEN};
+        use pqtlsn_wire::Keccak;
+        if std::mem::replace(&mut self.released, true) {
+            return Err(MpcError::Protocol("a seat releases once per session"));
+        }
+        let reg = self.committed.ok_or(MpcError::Protocol("release before the commitment"))?;
+        let s = &self.seat;
+        let pk = s.signer.jorts_public_key().ok_or(MpcError::Refused("this seat holds no Jorts key"))?;
+        check_seat(&*s.view, &reg, &pk, &s.owner, &s.signer.public_key())?;
+        let masked: [u8; MASKED_LEN] = masked.try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
+        let rel = SeatRelease {
+            program_id: s.view.cluster().program_id,
+            request: self.request,
+            statement_digest: pqtlsn_crypto::keccak::Keccak256.hash(statement),
+            resp_commit: reg.resp_commit,
+            n_records: reg.n_records,
+            masked,
+        };
+        // The window first: a release that cannot land spends no leaf (review A6).
+        let end = request::release_end(reg.deadline_slot, reg.commit_slot);
+        release_window_open(&*s.view, &self.request, end)?;
+        let sig = s.signer.release_jorts(statement, &rel)?;
+        // Posted is what the account shows, not what one post returned.
+        post_until_seen(&*s.view, &*s.releaser, &self.request, &masked, &sig, end, s.poll, REPOST_AFTER, s.timeout)
+    }
+
+    fn wait(&self) -> Duration {
+        self.seat.timeout
+    }
+}
+
+/// The prover's side of chain-ordered release ([`DeferredProver`]): as the request's submitter
+/// (Solana seed `submitter`), it proves so at the hello and commits through `committer`.
+#[derive(Clone)]
+pub struct ChainProver {
+    pub view: Arc<dyn ChainView>,
+    pub committer: Arc<dyn Committer>,
+    /// The secret seed of the request's submitter's Solana key (the key that claimed it, or the
+    /// requester in self mode; a Solana keypair file's first 32 bytes).
+    pub submitter: [u8; 32],
+}
+
+impl DeferredProver for ChainProver {
+    fn admission(&self, _cfg: &crate::session::Config, sid: &[u8; 32]) -> Result<Vec<u8>> {
+        Ok(submitter_proof(&self.submitter, sid).to_vec())
+    }
+
+    fn request(&self, cfg: &crate::session::Config, template: &[u8; 32]) -> Result<()> {
+        check_request(&*self.view, cfg, template)
+    }
+
+    fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
+        sealable(records)
+    }
+
+    fn binding(&self, cfg: &crate::session::Config) -> Result<[u8; 96]> {
+        binding_of(&*self.view, &cfg.context)
+    }
+
+    fn commit(&self, statement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()> {
+        let statement = statement.try_into().map_err(|_| MpcError::Malformed("statement"))?;
+        let pad: &[u8; 32] = pad.try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
+        let resp = crate::quorum::chain_response_commitment(records).ok_or(MpcError::Malformed("a response the program would not seal"))?;
+        self.committer.commit(statement, &resp, records, pad, salt)
+    }
+
+    fn verdicts(&self) -> &'static [Verdict] {
+        VERDICTS
     }
 }
 

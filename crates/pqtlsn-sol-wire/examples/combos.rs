@@ -56,13 +56,11 @@ fn axes() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
         ax!("policy", Check),
         ax!("policy", ProverPay),
         ax!("session", Engine),
-        ax!("session", KeyExchange),
         ax!("session", Suite),
         ax!("session", Group),
         ax!("session", Parties),
         ax!("session", Split),
         ax!("session", Binding),
-        ax!("session", Keygen),
         ax!("session", Release),
         ax!("session", BindAt),
         ax!("deployment", SeatKind),
@@ -133,8 +131,8 @@ fn markdown() -> String {
         );
     }
     o.push_str(
-        "\nEvery session for a request is chain-ordered, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the key exchange shared, the prover holding\n\
-         the connection; it runs at least the request's check, is bound at the hello or by a message, and samples its key either way.\n\
+        "\nEvery session for a request is chain-ordered, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;\n\
+         it runs at least the request's check and is bound at the hello or by a message.\n\
          A daemon's operator may serve less (tails, prepared sessions, engines and servers are its switches); a browser seat serves what\n\
          its row says, bound at the hello.\n\n",
     );

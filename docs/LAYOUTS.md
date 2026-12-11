@@ -17,14 +17,14 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | account | magic | seeds |
 |---|---|---|
 | seat | `PQSLSEA2` (closed: `PQSLSEAX` and the owner, 40 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry, link_key)]` |
-| request | `PQSLREQC` | `["request", requester, nonce (u64)]` |
+| request | `PQSLREQD` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `PQSLKEY1` | `["jorts-key", pk_seed, pk_root]` |
 | response buffer: a 32-byte head (the request's address), then the response records as the wire carried them | — | an account the submitter creates at `Commit`, named in `request::BUFFER` |
 
 ### Seat
 
-`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a request naming the seat runs its session with; fixed at `CreateSeat`), and the Jorts key and expiry it was created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so the account opens its own address after any rotation (`seat::opening`). `ATTESTED_UNTIL` is zero for a seat that was never attested; otherwise the time until which its last registered attestation counts: such a seat never rotates and releases only until then (`pqtlsn_sol_wire::attest::attested_answer`). A seat of the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner take it.
+`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a request naming the seat runs its session with; fixed at `CreateSeat`), and the Jorts key and expiry it was created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so the account opens its own address after any rotation (`seat::opening`). `ATTESTED_UNTIL` is zero for a seat that was never attested; otherwise the time until which its last registered attestation counts: such a seat never rotates and releases only until then (`pqtlsn_sol_wire::attest::attested_answer`).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -48,7 +48,7 @@ Length: 369 bytes.
 
 ### Request head
 
-`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1040, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
+`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 968, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -75,41 +75,38 @@ Length: 369 bytes.
 | 344 | 32 | `PAYER` | 32 |
 | 376 | 32 | `PAD` | 32 |
 | 408 | 32 | `BUFFER` | 32 (address) |
-| 440 | 32 | *unused* | |
-| 472 | 8 | `CREATED_SLOT` | u64 |
-| 480 | 8 | `DEADLINE_SLOT` | u64 |
-| 488 | 8 | `CLAIM_SLOT` | u64 |
-| 496 | 8 | `COMMIT_SLOT` | u64 |
-| 504 | 8 | `CLAIM_WINDOW` | u64 (slots) |
-| 512 | 8 | `PROVER_FEE` | u64 |
-| 520 | 8 | `SEAT_FEE` | u64 |
-| 528 | 8 | `SETTLE_SLOT` | u64 |
-| 536 | 8 | `RESULT_SLOT` | u64 |
-| 544 | 8 | `RESULT_DATE` | u64 (unix s) |
-| 552 | 4 | `N_RECORDS` | u32 |
-| 556 | 4 | `BUFFER_LEN` | u32 |
-| 560 | 4 | `RESULT_CODE` | u32 |
-| 564 | 4 | `RESULTS` | u32 (offset) |
-| 568 | 2 | `TEMPLATE_LEN` | u16 |
-| 570 | 2 | `URL_LEN` | u16 |
-| 572 | 1 | `REQUEST_SHAPE` | u8 |
-| 573 | 2 | *unused* | |
-| 575 | 1 | `RESULT_KIND` | u8 |
-| 576 | 1 | `RESULT_LEN` | u8 |
-| 577 | 1 | `RESULT_QUERY` | u8 |
-| 578 | 34 | *unused* | |
-| 612 | 128 | `RESULT_VALUE` | bytes |
-| 740 | 32 | `PROVER` | 32 (pool: the only claimant, or zero) |
-| 772 | 32 | `PAD_COMMIT` | 32 |
-| 804 | 180 | `URL` | bytes |
-| 984 | 8 | `BUILDER_ON_PROVER` | u64 (paid with PROVER_FEE) |
-| 992 | 8 | `BUILDER_ON_SEAT` | u64 (paid with SEAT_FEE) |
-| 1000 | 1 | `PROVER_PAY` | u8 (0 on any answer, 1 only when matched) |
-| 1001 | 1 | `CHECK` | u8 (bit 0 the response checked, bit 1 and a final close_notify) |
-| 1002 | 6 | *unused* | |
-| 1008 | 32 | `BUILDER_WALLET` | 32 (the builders' wallet whose account the shares are paid to) |
+| 440 | 8 | `CREATED_SLOT` | u64 |
+| 448 | 8 | `DEADLINE_SLOT` | u64 |
+| 456 | 8 | `CLAIM_SLOT` | u64 |
+| 464 | 8 | `COMMIT_SLOT` | u64 |
+| 472 | 8 | `CLAIM_WINDOW` | u64 (slots) |
+| 480 | 8 | `PROVER_FEE` | u64 |
+| 488 | 8 | `SEAT_FEE` | u64 |
+| 496 | 8 | `SETTLE_SLOT` | u64 |
+| 504 | 8 | `RESULT_SLOT` | u64 |
+| 512 | 8 | `RESULT_DATE` | u64 (unix s) |
+| 520 | 8 | `BUILDER_ON_PROVER` | u64 (paid with PROVER_FEE) |
+| 528 | 8 | `BUILDER_ON_SEAT` | u64 (paid with SEAT_FEE) |
+| 536 | 4 | `N_RECORDS` | u32 |
+| 540 | 4 | `BUFFER_LEN` | u32 |
+| 544 | 4 | `RESULT_CODE` | u32 |
+| 548 | 4 | `RESULTS` | u32 (offset) |
+| 552 | 2 | `TEMPLATE_LEN` | u16 |
+| 554 | 2 | `URL_LEN` | u16 |
+| 556 | 1 | `REQUEST_SHAPE` | u8 |
+| 557 | 1 | `RESULT_KIND` | u8 |
+| 558 | 1 | `RESULT_LEN` | u8 |
+| 559 | 1 | `RESULT_QUERY` | u8 |
+| 560 | 1 | `PROVER_PAY` | u8 (0 on any answer, 1 only when matched) |
+| 561 | 1 | `CHECK` | u8 (bit 0 the response checked, bit 1 and a final close_notify) |
+| 562 | 128 | `RESULT_VALUE` | bytes |
+| 690 | 32 | `PROVER` | 32 (pool: the only claimant, or zero) |
+| 722 | 32 | `PAD_COMMIT` | 32 |
+| 754 | 32 | `BUILDER_WALLET` | 32 (the builders' wallet whose account the shares are paid to) |
+| 786 | 180 | `URL` | bytes |
+| 966 | 2 | *unused* | |
 
-Length: 1040 bytes.
+Length: 968 bytes.
 
 ### Request states and modes
 
@@ -125,7 +122,7 @@ Length: 1040 bytes.
 | EXPIRED | 7 |
 | FAULTED | 8 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, a retired layout's request settled unconcluded after an upgrade 5. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
+`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
 
 | `MODE` | value |
 |---|---:|

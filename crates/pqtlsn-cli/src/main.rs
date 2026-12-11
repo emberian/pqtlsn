@@ -8,7 +8,6 @@ mod prover_daemon;
 mod public;
 mod relay_cmd;
 mod seat_attestation;
-mod seat_attestation_offchain;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +16,7 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::clear::ClearEngine;
 use pqtlsn_mpc::notarize::{notarize as mpc_notarize, Notarized, Timing};
 use pqtlsn_mpc::receipt::{Receipt, Verified};
-use pqtlsn_mpc::session::{Config, Engine, KeyExchange, Mode, Session};
+use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
 use pqtlsn_tls::flight::FlightPolicy;
 
 /// The package version and the commit a release build was made from (`release/build.sh` sets
@@ -305,12 +304,6 @@ enum Commands {
         disclose_response: bool,
         #[arg(long, default_value = "authenticated")]
         engine: EngineChoice,
-        /// Split the X25519MLKEM768 key exchange instead of sharing it: this prover alone holds
-        /// the ML-KEM-768 key, the notary alone the X25519 scalar, and only the key schedule is
-        /// computed jointly. Privacy against the notary then rests on ML-KEM alone; the receipt
-        /// says its integrity rests on X25519 during the session (`pqtlsn_mpc::split_hybrid`).
-        #[arg(long)]
-        split_hybrid: bool,
         /// Where to write the receipt (its byte format is `pqtlsn_mpc::receipt`).
         #[arg(long, default_value = "receipt.pqtlsn")]
         out: String,
@@ -394,10 +387,6 @@ enum Commands {
         /// Engines to serve (repeatable); default both.
         #[arg(long)]
         engine: Vec<EngineChoice>,
-        /// Also serve the split-hybrid key exchange (`notarize-2pc --split-hybrid`): what this
-        /// notary signs for it rests on X25519 not being broken by the prover during the session.
-        #[arg(long)]
-        serve_split_hybrid: bool,
         /// Stop after this many sessions.
         #[arg(long)]
         sessions: Option<usize>,
@@ -1131,24 +1120,16 @@ fn notarize(
     suite_choice: SuiteChoice,
     disclose_response: bool,
     engine: Engine,
-    key_exchange: KeyExchange,
     remote: Remote<'_>,
     options: &RequestOptions,
     out: &str,
     sol: Option<&Sol>,
 ) -> Result<serde_json::Value, String> {
     let url = HttpsUrl { pin: options.server_addrs.clone(), ..parse_https_url(url_text)? };
-    let (group, suite) = match key_exchange {
+    let (group, suite) = match &remote {
         // A prepared session made its key share for one group already.
-        KeyExchange::Shared if matches!(remote, Remote::Prepared(_)) => match &remote {
-            Remote::Prepared(p) => (p.group, p.suite),
-            _ => unreachable!("matched above"),
-        },
-        KeyExchange::Shared => choose_group(&url, choice, suite_choice, &options.roots)?,
-        KeyExchange::SplitHybrid if matches!(choice, GroupChoice::Pure) => {
-            return Err("--split-hybrid needs the hybrid group X25519MLKEM768".into());
-        }
-        KeyExchange::SplitHybrid => choose_group(&url, GroupChoice::Hybrid, suite_choice, &options.roots)?,
+        Remote::Prepared(p) => (p.group, p.suite),
+        _ => choose_group(&url, choice, suite_choice, &options.roots)?,
     };
     let (request, private) = request_of(&url, raw_headers, redact_headers, options.data.as_deref(), options.redact_body)?;
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
@@ -1167,7 +1148,6 @@ fn notarize(
         cfg.wire_seat = Some(1);
     }
     cfg.engine = engine;
-    cfg.key_exchange = key_exchange;
     if let Some(sol) = sol {
         cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
         cfg.context = sol.request;
@@ -1221,7 +1201,7 @@ fn notarize(
                 pqtlsn_mpc::chain::base58(&reg.seat),
                 hex::encode(key)
             );
-            pqtlsn_mpc::remote::SeatKey::OnChain(key)
+            pqtlsn_mpc::remote::SeatKey::Keccak256(key)
         }
         (None, Some(pin)) => pqtlsn_mpc::remote::SeatKey::Sha3(pin),
         (_, None) => {
@@ -1240,10 +1220,29 @@ fn notarize(
     }
     let mut in_process_relay = None;
     let mut _direct_endpoint = None;
+    // Chain order: the prover's side of the release, as the request's submitter.
+    let deferred: Option<std::sync::Arc<dyn pqtlsn_mpc::release::DeferredProver>> = match sol {
+        None => None,
+        Some(sol) => {
+            let committer: std::sync::Arc<dyn pqtlsn_mpc::chain::Committer> = match &sol.committer {
+                Some(c) => c.clone(),
+                None => std::sync::Arc::new(pqtlsn_mpc::sol::FileCommitter {
+                    dir: sol.dir.clone(),
+                    view: sol.view.clone(),
+                    submit: sol.commit_cmd.clone(),
+                    poll: Duration::from_millis(500),
+                    timeout: sol.timeout,
+                }),
+            };
+            let submitter = sol.submitter_seed.ok_or("a chain-ordered session is run by the request's submitter: --sol-keypair")?;
+            Some(std::sync::Arc::new(pqtlsn_mpc::chain::ChainProver { view: sol.view.clone(), committer, submitter }))
+        }
+    };
     let mut session = match remote {
         Remote::InProcess => {
             let mut s = Session::unprepared(cfg, policy).map_err(|e| e.to_string())?;
-            if let Some(sol) = sol {
+            if let (Some(sol), Some(d)) = (sol, &deferred) {
+                s.parties[0].set_deferred_prover(d.clone());
                 in_process_seat_watch(&mut s, sol)?;
             }
             s.prepare().map_err(|e| e.to_string())?;
@@ -1260,9 +1259,8 @@ fn notarize(
         }
         Remote::Pair(addr) => {
             let link = connect_seat(addr)?;
-            let mut s =
-                pqtlsn_mpc::remote::connect_prover_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed), seat_key)
-                    .map_err(|e| e.to_string())?;
+            let mut s = pqtlsn_mpc::remote::connect_prover_with(cfg, policy, link, prover_identity(options), deferred.clone(), seat_key)
+                .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1277,7 +1275,7 @@ fn notarize(
                 |step| endpoints.accept(step),
                 endpoints.until,
                 || prover_identity(options),
-                sol.and_then(|s| s.submitter_seed),
+                deferred.clone(),
                 seat_key,
                 |e| eprintln!("a link was not the seat's, or failed before it proved it was ({e}); waiting on"),
             )
@@ -1294,15 +1292,8 @@ fn notarize(
             // its hello to the seat then proves too.
             let seed = options.prover_seed.ok_or("a relay serves the prover keys its operator listed: give this prover's (--prover-key)")?;
             let link = relay_cmd::accept_relay(dial, &pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed))?;
-            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(
-                cfg,
-                policy,
-                link,
-                prover_identity(options),
-                sol.and_then(|s| s.submitter_seed),
-                seat_key,
-            )
-            .map_err(|e| e.to_string())?;
+            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(cfg, policy, link, prover_identity(options), deferred.clone(), seat_key)
+                .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s.prepare().map_err(|e| e.to_string())?;
             s
@@ -1333,24 +1324,11 @@ fn notarize(
                 response_check: cfg.response_check,
                 server_name: url.host.clone(),
             };
-            pqtlsn_mpc::remote::bind_prover(&mut s, &binding, policy, sol.and_then(|s| s.submitter_seed), seat_key).map_err(|e| e.to_string())?;
+            pqtlsn_mpc::remote::bind_prover(&mut s, &binding, policy, deferred.clone(), seat_key).map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
             s
         }
     };
-    if let Some(sol) = sol {
-        let committer: std::sync::Arc<dyn pqtlsn_mpc::chain::Committer> = match &sol.committer {
-            Some(c) => c.clone(),
-            None => std::sync::Arc::new(pqtlsn_mpc::sol::FileCommitter {
-                dir: sol.dir.clone(),
-                view: sol.view.clone(),
-                submit: sol.commit_cmd.clone(),
-                poll: Duration::from_millis(500),
-                timeout: sol.timeout,
-            }),
-        };
-        session.parties[0].set_chain(sol.view.clone(), Some(committer));
-    }
     let n = if engine == Engine::Resumption {
         // The notary's ticket connection, relayed from this address, then the resumed one.
         let mut ticket = connect(&url)?;
@@ -1387,18 +1365,20 @@ fn in_process_seat_watch(s: &mut Session, sol: &Sol) -> Result<(), String> {
     let cmd = sol.release_cmd.clone().ok_or("a chain-ordered notary in this process posts its release: --sol-release-cmd")?;
     let jorts = JortsSeat::beside(seed, std::path::Path::new(file)).map_err(|e| format!("{file}: {e}"))?;
     let mldsa = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
-    s.set_identity(1, std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
+    let identity = std::sync::Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) });
+    s.set_identity(1, identity.clone());
     let releaser: std::sync::Arc<dyn pqtlsn_mpc::chain::Releaser> =
         std::sync::Arc::new(pqtlsn_mpc::sol::FileReleaser::new(sol.dir.clone(), cmd).map_err(|e| format!("{}: {e}", sol.dir.display()))?);
-    let watch = pqtlsn_mpc::chain::ChainSeat {
+    s.parties[1].set_deferred_seat(std::sync::Arc::new(pqtlsn_mpc::chain::ChainSeat {
         view: sol.view.clone(),
         poll: Duration::from_millis(500),
         timeout: sol.timeout,
-        releaser: Some(releaser),
+        releaser,
         owner,
         min_seat_fee: sol.seat_min_fee,
-    };
-    watch.attach(&mut s.parties[1]);
+        signer: identity,
+        prover_accounts: None,
+    }));
     Ok(())
 }
 
@@ -1412,7 +1392,6 @@ fn render(v: &Verified) -> serde_json::Value {
         "group": format!("{} ({:#06x})", st.group.name(), st.group.id()),
         "cipher_suite": format!("{} ({:#06x})", st.suite.name(), st.suite.id()),
         "engine": format!("{:?}", v.engine),
-        "key_exchange": format!("{:?}", v.key_exchange),
         "peek_resistant": v.peek_resistant,
         "request_received_by_server": match v.request_binding {
             pqtlsn_mpc::receipt::RequestBinding::Prover => "a prefix of the request records (the prover held the connection)".to_string(),
@@ -1492,9 +1471,8 @@ fn check_image(config: &str, image: &str) -> Result<(), String> {
 ///   "roots": "mozilla",
 ///   "max_sessions": 8, "memory_budget_mb": 6000,
 ///   "deadlines_s": { "hello": 20, "phase": 60, "phase_rate": 250000, "idle": 60 },
-///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "split_hybrid": false,
-///               "prover_tail": false, "hold_connection_port": null,
-///               "prover_accounts": null, "per_prover": { "sessions": 20, "failures": 3, "window_s": 3600 } },
+///   "limits": { "max_request_len": 16383, "puzzle_bits": 18, "provers": null, "prover_tail": false,
+///               "hold_connection_port": null, "prover_accounts": null, "per_prover": { "sessions": 20, "failures": 3, "window_s": 3600 } },
 ///   "chain": { "rpc": ["127.0.0.1:8899", "https://rpc.example.org"], "program": "<base58>",
 ///              "genesis": "<base58>", "poll_ms": 500, "timeout_s": 300, "min_seat_fee": 0 },
 ///   "log": "-" }
@@ -1661,10 +1639,8 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
     let lists_provers = provers.is_some() || prover_accounts.is_some();
     let limits = NotaryLimits {
         max_request_len: num(&l, "max_request_len", NotaryLimits::default().max_request_len as u64)? as usize,
-        prover_accounts,
         per_prover,
         puzzle_bits: u8::try_from(num(&l, "puzzle_bits", 0)?).map_err(|_| bad("limits.puzzle_bits"))?,
-        split_hybrid: l.get("split_hybrid").and_then(serde_json::Value::as_bool).unwrap_or(false),
         prover_tail: l.get("prover_tail").and_then(serde_json::Value::as_bool).unwrap_or(false),
         // Prepared sessions: for listed prover keys, or strangers against `puzzle_bits`.
         prepared: match l.get("prepared") {
@@ -1693,9 +1669,12 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                 v.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| bad("limits.hold_connection_port"))?,
             )),
         },
-        chain: match c.get("chain") {
+        deferred: match c.get("chain") {
             None | Some(serde_json::Value::Null) => None,
-            Some(ch) if attested.is_some() => Some(attested.as_ref().expect("guarded").chain_seat(ch).map_err(|e| bad(&e))?),
+            Some(ch) if attested.is_some() => {
+                let seat = attested.as_ref().expect("guarded").chain_seat(ch, identity.clone(), prover_accounts).map_err(|e| bad(&e))?;
+                Some(Arc::new(seat) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>)
+            }
             // A check: `Plan::parse` has read the chain's part, and no seat is made to serve it.
             Some(_) if plan.is_some() => None,
             Some(ch) => {
@@ -1727,14 +1706,16 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                 if let Some(cmd) = str_of(ch, "settle_cmd") {
                     settler = Some((view.clone(), dir.clone().into(), owner, cmd, Duration::from_secs(num(ch, "settle_poll_s", 60)?.max(1))));
                 }
-                Some(pqtlsn_mpc::chain::ChainSeat {
+                Some(Arc::new(pqtlsn_mpc::chain::ChainSeat {
                     view,
                     poll: Duration::from_millis(num(ch, "poll_ms", 500)?),
                     timeout: Duration::from_secs(num(ch, "timeout_s", 300)?),
-                    releaser: Some(Arc::new(releaser)),
+                    releaser: Arc::new(releaser),
                     owner,
                     min_seat_fee: num(ch, "min_seat_fee", 0)?,
-                })
+                    signer: identity.clone(),
+                    prover_accounts,
+                }) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>)
             }
         },
         // What the table says no attested seat serves, this one refuses by the table's rule.
@@ -1845,7 +1826,7 @@ fn notary_signer(
     serve_signer(&listener, &signer, &uids, 64).map_err(|e| e.to_string())
 }
 
-fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, hold_connection: bool, sessions: Option<usize>) -> Result<(), String> {
+fn notary_serve(listen: &str, engines: &[EngineChoice], hold_connection: bool, sessions: Option<usize>) -> Result<(), String> {
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig};
     let engines: Vec<Engine> =
         if engines.is_empty() { vec![Engine::Authenticated, Engine::Asymmetric] } else { engines.iter().map(|e| e.engine()).collect() };
@@ -1856,7 +1837,6 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, hold
         engines,
         identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed)),
         limits: pqtlsn_mpc::remote::NotaryLimits {
-            split_hybrid,
             hold_connection: hold_connection.then_some(pqtlsn_mpc::remote::Upstream::Port(443)),
             ..Default::default()
         },
@@ -1887,9 +1867,8 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], split_hybrid: bool, hold
         });
         match r {
             Ok(rep) => eprintln!(
-                "session served ({:?}, {:?}, group {:#06x}): online {:.1} ms, {} B sent, waiting {:.1} ms; signed: {}; {:.2} s",
+                "session served ({:?}, group {:#06x}): online {:.1} ms, {} B sent, waiting {:.1} ms; signed: {}; {:.2} s",
                 rep.cfg.engine,
-                rep.cfg.key_exchange,
                 rep.cfg.group.id(),
                 online.0,
                 online.1,
@@ -1976,9 +1955,7 @@ fn main() {
             Ok(d) => template(&url, &headers, &redact_header, d.as_deref(), redact_body, out.as_deref()),
             Err(e) => Err(format!("--data: {e}")),
         },
-        Commands::NotaryServe { listen, engine, serve_split_hybrid, sessions, hold_connection } => {
-            notary_serve(&listen, &engine, serve_split_hybrid, hold_connection, sessions)
-        }
+        Commands::NotaryServe { listen, engine, sessions, hold_connection } => notary_serve(&listen, &engine, hold_connection, sessions),
         Commands::NotaryDaemon { config, check_image: Some(image) } => check_image(&config, &image),
         Commands::NotaryDaemon { config, check_image: None } => notary_daemon(&config),
         #[cfg(unix)]
@@ -1999,7 +1976,6 @@ fn main() {
             suite,
             disclose_response,
             engine,
-            split_hybrid,
             notary,
             notary_direct,
             notary_webtransport,
@@ -2025,7 +2001,6 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let kx = if split_hybrid { KeyExchange::SplitHybrid } else { KeyExchange::Shared };
             let direct = notary_direct.map(|bind| DirectArgs {
                 bind,
                 public: notary_direct_public,
@@ -2074,7 +2049,6 @@ fn main() {
                 suite,
                 disclose_response,
                 engine.engine(),
-                kx,
                 match (&notary, &direct, &relay) {
                     (Some(addr), _, _) => Remote::Pair(addr),
                     (None, Some(d), _) => Remote::Direct(d),
@@ -2110,7 +2084,6 @@ fn main() {
                     suite,
                     disclose_response,
                     Engine::Authenticated,
-                    KeyExchange::Shared,
                     r.as_ref().map_or(Remote::InProcess, Remote::Quorum),
                     &RequestOptions::default(),
                     &out,

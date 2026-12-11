@@ -126,7 +126,7 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
     jorts = { leaf, ok: leaf !== null, digest, epoch: seat.epoch };
   }
   // The request's response check and shape decide parts of the outcome: from its account, or its
-  // CreateRequest once closed (a retired tag predates the check: 0).
+  // CreateRequest once closed.
   const check = account ? account.head.CHECK ?? 0 : g.create?.d?.check ?? 0;
   const shape = account ? account.head.REQUEST_SHAPE : g.create?.d?.shape ?? null;
   const opened = openRecords(checks.secret, t.records, { check, faulted: L.L.faulted, checkBits: L.L.check });

@@ -266,9 +266,7 @@ fn request_ok(sol: &Address, request: &AccountView) -> ProgramResult {
         return Err(no(refuse::EVIDENCE));
     }
     let r = request.try_borrow()?;
-    // Any layout the base program still settles (`rq::RETIRED` too): a reading from before an
-    // upgrade is still a reading.
-    if rq::layout(&r).is_none() {
+    if !rq::is_request(&r) {
         return Err(no(refuse::EVIDENCE));
     }
     let at = Address::create_program_address(

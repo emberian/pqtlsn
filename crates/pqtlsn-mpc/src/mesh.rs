@@ -351,7 +351,9 @@ pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfi
         refuse(&mut stream, b"puzzle unsolved");
         return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
     }
-    if let Err(verdict) = crate::remote::check_chain(notary, &cfg) {
+    // A quorum releases to the prover: a deferred release has one seat.
+    if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+        let verdict = crate::release::NOT_SERVED.name.as_bytes();
         refuse(&mut stream, verdict);
         return Err(MpcError::Refused(refusal_reason(verdict)));
     }

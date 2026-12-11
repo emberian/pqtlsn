@@ -138,12 +138,7 @@ impl QuoteDevice for Tsm {
     }
 
     fn quote(&self, report_data: &[u8; 64]) -> Result<Vec<u8>, String> {
-        let r = pqtlsn_attest::tsm::report(report_data).map_err(|e| format!("configfs-tsm: {e}"))?;
-        match r.provider {
-            pqtlsn_attest::tsm::Provider::Tdx => Ok(r.blob),
-            // An SEV-SNP report is checked off-chain only (P-384); this seat registers on-chain.
-            pqtlsn_attest::tsm::Provider::SevSnp => Err("configfs-tsm gave an SEV-SNP report; an on-chain attested seat is Intel TDX".into()),
-        }
+        pqtlsn_attest::tsm::report(report_data).map_err(|e| format!("configfs-tsm: {e}"))
     }
 }
 
@@ -1346,15 +1341,22 @@ impl Seat {
 
     /// The daemon's chain-ordered service for this seat ([`chain_service`]; `release_dir` is not
     /// used: releases are posted from memory).
-    pub fn chain_seat(&self, ch: &serde_json::Value) -> Result<pqtlsn_mpc::chain::ChainSeat, String> {
+    pub fn chain_seat(
+        &self,
+        ch: &serde_json::Value,
+        signer: Arc<dyn pqtlsn_mpc::identity::Identity>,
+        prover_accounts: Option<Vec<([u8; 32], [u8; 32])>>,
+    ) -> Result<pqtlsn_mpc::chain::ChainSeat, String> {
         let (poll, timeout, min_seat_fee) = chain_service(ch)?;
         Ok(pqtlsn_mpc::chain::ChainSeat {
             view: self.view.clone() as Arc<dyn ChainView>,
             poll,
             timeout,
-            releaser: Some(self.releaser.clone()),
+            releaser: self.releaser.clone(),
             owner: self.owner,
             min_seat_fee,
+            signer,
+            prover_accounts,
         })
     }
 }

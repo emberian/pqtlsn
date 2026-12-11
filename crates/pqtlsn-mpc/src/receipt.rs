@@ -94,13 +94,6 @@
 //! handshake issued, so the server proved possession of the resumption PSK rather than signing
 //! this transcript. The statement's `hello_hash`, `handshake_hash` and server handshake traffic
 //! secret are zero, and the receipt carries no hellos: the seat never knew them, and must not.
-//!
-//! Under [`KeyExchange::SplitHybrid`] ([`Verified::key_exchange`]; engine bytes 3 and 4) the
-//! first point above holds only if, in addition, X25519 was not broken by the prover during the
-//! session: the prover holds the ML-KEM half of the shared secret, so the notary's X25519 half is
-//! all that keeps the keys from it ([`crate::split_hybrid`], "What a relying party should
-//! conclude"). Privacy of the request and response against the notary then rests on ML-KEM-768
-//! alone.
 
 use crate::error::{MpcError, Result};
 use crate::keyupdate::RequestSplit;
@@ -111,7 +104,6 @@ use crate::quorum::{
 };
 pub use crate::relay::RequestBinding;
 use crate::session::Engine;
-use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_tls::flight::check_hellos;
 use pqtlsn_tls::http::{completeness, Completeness};
@@ -142,9 +134,6 @@ pub struct Receipt {
 pub struct Verified {
     pub statement: Statement,
     pub engine: Engine,
-    /// Who held the key-exchange secret ([`crate::split_hybrid`]): what the first attested point
-    /// rests on.
-    pub key_exchange: KeyExchange,
     /// Whether the engine prevents the prover from reading the response before it is committed.
     pub peek_resistant: bool,
     /// What the server is attested to have received of the request records: a prefix
@@ -328,7 +317,9 @@ impl Receipt {
             return Err(refused("the chain read is not the program and cluster the statement names"));
         }
         let data = view.account(&st.context)?.ok_or(refused("the statement's request account is not on the chain (or not the program's)"))?;
-        rq::layout(&data).ok_or(refused("the statement's request account is not a request"))?;
+        if !rq::is_request(&data) {
+            return Err(refused("the statement's request account is not a request"));
+        }
         let at = |o: usize| -> [u8; 32] { data[o..o + 32].try_into().expect("32 bytes inside the head") };
         if Some(at(rq::STATEMENT_DIGEST)) != statement_digest(&self.signed_message) {
             return Err(refused("the request account committed another statement"));
@@ -420,7 +411,6 @@ impl Receipt {
         Ok(Verified {
             statement: st.clone(),
             engine: m.engine,
-            key_exchange: m.key_exchange,
             peek_resistant: m.engine == Engine::Authenticated,
             request_binding: m.request_binding,
             request_split: m.request_split,

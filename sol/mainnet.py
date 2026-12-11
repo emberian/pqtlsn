@@ -95,10 +95,10 @@ READ_ONLY = {
     "getGenesisHash", "getAccountInfo", "getMultipleAccounts", "getMinimumBalanceForRentExemption",
     "getBalance", "getRecentPrioritizationFees", "getPriorityFeeEstimate", "getProgramAccounts", "getSlot",
 }
-# pqtlsn_sol_wire::account::request: the current layout's magic, then request::RETIRED's.
-REQUEST_MAGICS = [b"PQSLREQC", b"PQSLREQB", b"PQSLREQA", b"PQSLREQ9"]
+# pqtlsn_sol_wire::account::request: the layout's magic and the offsets read here.
+REQUEST_MAGICS = [b"PQSLREQD"]
 REQUEST_STATES = ["OPEN", "CLAIMED", "COMMITTED", "RELEASED", "FULFILLED", "UNANSWERED", "NO_ANSWER", "EXPIRED", "FAULTED"]
-STATE, SETTLED, DEADLINE_SLOT = 8, 13, 480
+STATE, SETTLED, DEADLINE_SLOT = 8, 13, 448
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 

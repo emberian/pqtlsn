@@ -700,7 +700,7 @@ fn requests_like(rpc: &Rpc, sol: &Address, template: &[u8; 32], seat: &Address, 
     ];
     let mut out = Vec::new();
     for (at, d) in lf::program_accounts(rpc, sol, filters)? {
-        if rq::layout(&d).is_none() || d[rq::REQUESTER..rq::REQUESTER + 32] == me.to_bytes() {
+        if !rq::is_request(&d) || d[rq::REQUESTER..rq::REQUESTER + 32] == me.to_bytes() {
             continue;
         }
         let date = u64::from_le_bytes(d[rq::RESULT_DATE..rq::RESULT_DATE + 8].try_into().expect("8"));

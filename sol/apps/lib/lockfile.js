@@ -5,8 +5,9 @@
 // Every builder is checked byte for byte against the Rust client (test/encode.test.mjs, fixtures
 // from sol/client/examples/apps_fixtures.rs).
 
-import { decode, ascii, b58encode, b58decode, hex, unhex, isZero, utf8 } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, unhex, isZero, utf8, cat, key, le, uint } from "../explorer/codec.js";
 import { keccak256, sha256 } from "../explorer/crypto.js";
+import { meta, createAtaIx, SYSTEM, TOKEN_2022, UPGRADEABLE_LOADER } from "../solana.js";
 
 export const CRATES_IO_SOURCES = ["registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"];
 const MAX_CRATE = 64, MAX_VERSION = 64;
@@ -87,24 +88,17 @@ export function postBatches(entries, maxBytes = 900) {
   return out.map((b) => Uint8Array.from(b));
 }
 
-const le = (n, bytes) => { const o = new Uint8Array(bytes); let v = BigInt(n); for (let i = 0; i < bytes; i++) { o[i] = Number(v & 255n); v >>= 8n; } return o; };
-const cat = (...p) => { const o = new Uint8Array(p.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of p) { o.set(x, i); i += x.length; } return o; };
-const key = (k) => (typeof k === "string" ? b58decode(k) : k);
-const meta = (k, signer, writable) => ({ key: key(k), signer, writable });
-
-/** The instruction builders of one deployment: `program`, `mint`, `token` (Token-2022), `system`,
- *  `ata` (the associated token program) are base58 strings or bytes. PDAs come from `pda(seeds,
- *  program)` (async, solana.js findProgramAddress) so this file holds no curve arithmetic. */
+/** The instruction builders of one deployment: `program`, `mint`, `token` (Token-2022) and `system`
+ *  are base58 strings or bytes. PDAs come from `pda(seeds, program)` (../solana.js `pda`). */
 export class AttIx {
-  constructor({ program, mint, token = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", system = new Uint8Array(32), ata = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", pda }) {
-    Object.assign(this, { program: key(program), mint: key(mint), token: key(token), system: key(system), ataProgram: key(ata), pda });
+  constructor({ program, mint, token = TOKEN_2022, system = SYSTEM, pda }) {
+    Object.assign(this, { program: key(program), mint: key(mint), token: key(token), system: key(system), pda });
   }
   ix(keys, data) { return { program: this.program, keys, data }; }
   async escrow(att) { return (await this.pda([utf8("escrow"), key(att)], this.program))[0]; }
   async flagAddress(att, index, kind) { return (await this.pda([utf8("flag"), key(att), le(index, 2), Uint8Array.of(kind)], this.program))[0]; }
-  async ata(owner) { return (await this.pda([key(owner), this.token, this.mint], this.ataProgram))[0]; }
   /** The program's ProgramData under the upgradeable loader. */
-  async programData(subject) { return (await this.pda([key(subject)], b58decode("BPFLoaderUpgradeab1e11111111111111111111111")))[0]; }
+  async programData(subject) { return (await this.pda([key(subject)], key(UPGRADEABLE_LOADER)))[0]; }
 
   /** `Create`: terms {subject, quorum, seats, bounty, deadlineSlots, flagBounty, watchPool,
    *  watchSlots, osvSentry|null}; `lock` from parseLock; `authority` (the payer, when it is the
@@ -132,9 +126,7 @@ export class AttIx {
     return this.ix([meta(payer, true, true), meta(att, false, true), meta(await this.escrow(att), false, true), meta(payerToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(5));
   }
   /** The associated token program's CreateIdempotent of `owner`'s DREGG account. */
-  async createAta(payer, owner) {
-    return { program: this.ataProgram, keys: [meta(payer, true, true), meta(await this.ata(owner), false, true), meta(owner, false, false), meta(this.mint, false, false), meta(this.system, false, false), meta(this.token, false, false)], data: Uint8Array.of(1) };
-  }
+  createAta(payer, owner) { return createAtaIx(payer, owner, this.mint); }
   /** The system program's CreateAccount of `len` bytes owned by this program. */
   createAccount(payer, att, lamports, len) {
     return { program: this.system, keys: [meta(payer, true, true), meta(att, true, true)], data: cat(le(0, 4), le(lamports, 8), le(len, 8), this.program) };
@@ -213,8 +205,7 @@ export function decodeFlag(d, S, seats = []) {
  *  (bincode: u32 tag 3, u64 slot, Option<Pubkey>). */
 export function decodeProgramData(d) {
   if (!d || d.length < 45 || d[0] !== 3 || d[1] || d[2] || d[3]) return null;
-  const slot = new DataView(d.buffer, d.byteOffset + 4, 8).getBigUint64(0, true);
-  return { slot, authority: d[12] === 1 ? b58encode(d.subarray(13, 45)) : null };
+  return { slot: uint(d, 4, 8), authority: d[12] === 1 ? b58encode(d.subarray(13, 45)) : null };
 }
 
 /** The upgradeable loader's Program account: the ProgramData address it names. */
@@ -223,4 +214,3 @@ export function decodeProgramAccount(d) {
   return b58encode(d.subarray(4, 36));
 }
 
-export { hex, unhex };

@@ -5,7 +5,6 @@
 
 pub mod attest;
 pub mod attest_cli;
-pub mod attest_doc;
 pub mod canned;
 pub mod cluster;
 pub mod escrow;
@@ -66,12 +65,15 @@ pub fn builder_token() -> Address {
 }
 
 /// The builders' token account `Settle` pays for the request whose bytes are `d`: the associated
-/// account of the wallet it stored at creation (`request::BUILDER_WALLET`); for a request of a
-/// layout without one, or bytes that are not a request, this client's [`builder_token`], which is
-/// what such a layout pays.
+/// account of the wallet it stored at creation (`request::BUILDER_WALLET`); for bytes that are not
+/// a request, this client's [`builder_token`].
 #[must_use]
 pub fn builder_token_of(d: &[u8]) -> Address {
-    request::builder_wallet(d).flatten().map_or_else(builder_token, |w| associated_token(&Address::new_from_array(w), &dregg_mint()))
+    if !request::is_request(d) {
+        return builder_token();
+    }
+    let w: [u8; 32] = d[request::BUILDER_WALLET..request::BUILDER_WALLET + 32].try_into().expect("32 bytes inside the head");
+    associated_token(&Address::new_from_array(w), &dregg_mint())
 }
 
 /// The associated token program's `CreateIdempotent` of the builders' account, `payer` paying its
@@ -154,8 +156,7 @@ impl Pdas {
         if owner != &self.program {
             return Err("not owned by the program");
         }
-        // A request of a retired layout too: it still settles and closes (review F2).
-        if request::layout(d).is_none() {
+        if !request::is_request(d) {
             return Err("not a request");
         }
         let requester = Address::new_from_array(d[request::REQUESTER..request::REQUESTER + 32].try_into().unwrap());

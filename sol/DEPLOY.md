@@ -15,7 +15,7 @@ Open design questions the code does not settle: a chain-ordered request is one r
 holds the program's upgrade authority. The program is deployed upgradeable (devnet today):
 whoever holds that authority can change it. A funded request pays the builders' amounts and account it stored, so
 a new rate or builders' wallet applies only to requests funded after an upgrade (review F3), and every build settles
-and closes the requests of the layouts before it ("Upgrading in place" below, review F2).
+and closes what it funded unless it changes a layout ("Upgrading in place" below).
 
 Deployment to devnet or mainnet is ember's decision. Everything below has been run end to end against a
 local `solana-test-validator` (Agave 4.0.2), and the build, the test mint and the deploy against devnet on
@@ -47,10 +47,9 @@ Clients must use the same wallet: `pqtlsn_sol_client` (so `pqtlsn-sol`, `pqtlsn 
 and the LiteSVM tests) reads `SOL_PQTLSN_BUILDER` at run time (default mainnet's), as it reads `SOL_PQTLSN_DREGG_MINT`. A client built for another wallet passes another
 account, and the program refuses it (`Custom(29)`). The rate is a constant of the program and there is no
 configuration account or instruction that changes the rate or the wallet. A request stores the amounts it was funded
-with and the builders' wallet it escrowed them for (`request::BUILDER_WALLET`, layout v12), and `Settle` pays that
+with and the builders' wallet it escrowed them for (`request::BUILDER_WALLET`), and `Settle` pays that
 wallet's associated account and no other: a build with another wallet pays only the requests funded after it.
-`pqtlsn-sol settle` passes that account (`pqtlsn_sol_client::builder_token_of`). Requests of the layouts before v12
-store no wallet and pay the running build's, as they always did.
+`pqtlsn-sol settle` passes that account (`pqtlsn_sol_client::builder_token_of`).
 
 `CreateRequest` refuses to fund a request until the account exists. `pqtlsn-sol create-request` creates it if missing
 (the associated token program's `CreateIdempotent`, the requester's payer paying its rent once for the cluster:
@@ -176,32 +175,14 @@ on devnet and on mainnet (ember's decision; "Mainnet" below says what that means
 
 ## Upgrading in place
 
-The program is upgradeable, on devnet and on mainnet (ember's decision), and an upgrade must never strand what an
-earlier build funded. Each build keeps this:
+The program is upgradeable, on devnet and on mainnet (ember's decision). Every account type has one layout, named by
+its magic (`PQSLREQD` requests, `PQSLSEA2` seats, `PQSLATT3` attestation records): a build reads that layout and no
+other, and a layout change is a new magic that the next build alone reads. So an upgrade that changes a layout is a
+redeploy for what it changes: let what is in flight conclude and settle (stop creating requests one deadline before
+it), then upgrade; accounts of the old magic are no longer read by anything, the program and the readers of answers
+(`account::answer`, the escrow's evidence, the feeds and the sentries) included. An upgrade that keeps every layout
+changes nothing that was funded:
 
-- **Requests.** The request head is append-only (`account::request::Layout`): a new layout only adds fields after the
-  old head, and the tail (queries, opening state, result rows, template bytes) follows the head as before. Each build
-  lists the earlier layouts it can still meet on a cluster in `request::RETIRED`: today v11 `PQSLREQB` (head 1,008),
-  v10 `PQSLREQA` (1,000) and v9 `PQSLREQ9` (984), all three deployed on devnet (`DEVNET.md`). `Settle`,
-  `CloseBuffer` and `CloseRequest` take them, each field a layout lacks at its default: `PROVER_PAY` pay-on-answer
-  (v9, v10), the builders' shares 0 (v9 escrowed none), `BUILDER_WALLET` the running build's (v9 to v11). Every other
-  instruction takes only the current layout, so nothing an old request waits for can come, and it settles at once:
-  - open, claimed or committed: `EXPIRED` with `EXPIRED_RETIRED_LAYOUT` (5), every unit back to the requester, no seat
-    logged silent;
-  - released and not yet opened: as a released request settled unopened, the seat's fee to its owner and the prover's
-    back to the requester;
-  - concluded (fulfilled, unanswered, no answer): by its outcome, as its own build pays.
-
-  Then its buffer and the request close as usual. Nothing is frozen by an upgrade; what one ends is the work in flight
-  on old requests (a claim, a sealed buffer the seat had not released, a release nobody had opened). To lose none of it,
-  stop creating requests (the clients) one deadline before the upgrade and let what is in flight conclude. Readers of
-  answers (`account::answer`, `result`, `negative`, `fees`, `template_bytes`; the escrow program's evidence) read the
-  retired layouts too, so an answer from before the upgrade is still one after it.
-- **A new layout.** Bump the magic, append the fields, put the outgoing (magic, head length) at the front of
-  `RETIRED`, give each new field its default for the older layouts (read through a function, as `prover_pay` and
-  `builder_account` do), and extend `retired_layouts_read_with_todays_offsets_and_defaults` in the wire crate. A layout
-  leaves `RETIRED` only once `getProgramAccounts` with its magic at offset 0 returns nothing on every cluster the
-  program runs on.
 - **The mint never changes.** The DREGG mint is the build's (`chain::DREGG_MINT`, `SOL_PQTLSN_DREGG_MINT` at build
   time), not stored per request: `Settle` and `CloseRequest` take only the running build's mint, so an upgrade to a
   build with another mint freezes every funded escrow (nothing settles or closes; the escrow is untouched) until a
@@ -209,18 +190,12 @@ earlier build funded. Each build keeps this:
   (and `preflight --so NEW --program $P`, against the deployed program) refuses a `.so` that pins another mint than
   the one the cluster runs.
 - **The upgrade tests** (`sol/client/tests/e2e.rs`) load earlier builds from `sol/target/deploy/upgrade/`:
-  `requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade` funds five requests (fulfilled,
-  released, committed, claimed, open) under the previous layout's build, upgrades at the same program id, and settles
-  and closes them all; `an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares` does the same across a
+  `an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares` funds requests under one build and settles them across a
   build with another `SOL_PQTLSN_BUILDER`; `an_upgrade_to_another_mint_freezes_funded_escrows_and_the_preflight_refuses_it`
   upgrades to a build with another `SOL_PQTLSN_DREGG_MINT`, shows the escrow frozen, and runs `mainnet.py mints` on
-  the two binaries. Build them, the first from a commit export of the last commit of the
-  previous layout (v11: `72b940e`):
+  the two binaries. Build them:
 
   ```sh
-  git archive 72b940e | tar -x -m -C /tmp/v11 && cd /tmp/v11/sol/program && \
-    CARGO_TARGET_DIR=/tmp/v11-target cargo-build-sbf --arch v3 --sbf-out-dir /tmp/v11-so -- --ignore-rust-version
-  cp /tmp/v11-so/pqtlsn_sol_program.so <repo>/sol/target/deploy/upgrade/pqtlsn_sol_program_v11.so   # or SOL_PQTLSN_PREV_SO
   cd <repo>/sol/program && SOL_PQTLSN_BUILDER=D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq \
     cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/upgrade/other -- --ignore-rust-version
   mv ../target/deploy/upgrade/other/pqtlsn_sol_program.so ../target/deploy/upgrade/pqtlsn_sol_program_other_builder.so
@@ -230,46 +205,6 @@ earlier build funded. Each build keeps this:
   cargo-build-sbf --arch v3 -- --ignore-rust-version    # the default build again, for the other tests
   ```
 
-  Its own target directory for the export: a second tree built in the shared target can come out "Fresh" with the
-  first tree's binary. Before a real upgrade, run them with `SOL_PQTLSN_PREV_SO` set to the `.so` the cluster runs
-  (`solana program dump`).
-- **Seats** are `PQSLSEA2` (369 bytes) since the seat account names the seat's link key (`seat::LINK_KEY`,
-  DESIGN.md §2) and keeps the first Jorts key and expiry its address was derived from (`seat::FIRST_*`), so it
-  opens its own address. A `PQSLSEA1` seat (289 bytes) names none and is retired by an upgrade to this layout: no request
-  is created, committed or released under it and it cannot be attested or rotated; `CloseSeat` returns its rent to
-  its owner, and `Settle` still reads its owner for a release it made before the upgrade. A request naming one
-  that is not yet released at the upgrade expires with every amount back. Each seat's owner creates its seat
-  again (`create-seat --link-key`), at a new address: whoever pinned the old address (a consumer, a feed's seat
-  list, an escrow) pins the new one.
-- **Seats before that** (`PQSLSEA1`) hold rent and no tokens, and their layout had not changed since v9 but for the tombstone:
-  v9 and v10's `CloseSeat` left 8 bytes naming nobody, v11's 40 bytes naming the owner (`seat::owner`). An 8-byte
-  tombstone is never named by an unsettled request (those builds closed a seat only when no unsettled request named
-  it), so `Settle` never needs its owner. A future seat layout change keeps `CloseSeat` and `seat::owner` reading the
-  old one.
-- **The other programs** are upgraded in place too, under the same rule: the instructions that pay out, refund and
-  close keep reading every layout of their own accounts a cluster holds. None has a retired layout yet: each has had one
-  layout of its own accounts since its first deployment (devnet, `3adde9d`; the lockfile attestation's `PQLKATT1`
-  preceded it and was never deployed), and none of their sources changed between the devnet build (`c93de48`) and
-  this one. When one changes, it gets what the requests have: a magic per layout, a retired list, defaults for the new
-  fields, and an upgrade test funding its accounts under the previous build. What holds money, and what releases it:
-  - the escrow: a bet's vault (both stakes), paid by `Settle` (the window or the expiry passed), `Concede`, or returned
-    by `Cancel`/`Close`. These read the bet, the vault and token accounts; the evidence reads requests through
-    `account::request::layout`/`answer` (retired layouts included) and the request's seat only by the address the bet
-    stored.
-  - the lockfile attestation: the bounty escrow, deposited at `Seal`, paid per `Fill` and flag, returned by `Reclaim`
-    (after the deadline or the conclusion; the watch pool after `WATCH_UNTIL`) and `Close`. An attestation still
-    `POSTING` holds rent only.
-  - the feeds program: a sponsorship's vault, paid at `Record`, returned by `Withdraw` after the notice and by
-    `CloseSponsorship`. A tally and a signed value hold rent only.
-  - the registry sentry holds rent only.
-
-  An upgrade of this program that retires a seat layout (`PQSLSEA1` above) reaches them in two ways only: where they
-  check that a seat is live, all at creation or at a new reading (the escrow's `Propose`, the feeds' `Sponsor`,
-  `CreateTally` and every feeds reading, `pqtlsn_feeds_read::reading`), and in that a retired seat releases nothing
-  new, so no new evidence names it. So nothing they hold is stranded, and what was in flight ends as its rules say: a bet with no bit set refunds both parties at its expiry (`outcome`, row 6) unless one concedes; a sponsorship
-  of a retired seat earns nothing more and its funder withdraws it; a tally that cannot reach its quorum is VOID at its
-  expiry; an attestation whose sentry lists only retired seats lapses at its deadline and `Reclaim` returns the
-  bounties. The parties pin the seats' new addresses in what they create next.
 
 ## Mainnet (prepared; not done)
 
@@ -457,9 +392,7 @@ it, never once its window has passed.
 
 "Upgrading in place" above holds; on mainnet, in this order:
 
-1. Build the new commit as in step 1, run the upgrade tests against the program mainnet runs
-   (`solana -C ~/keys/solana-mainnet.yml program dump $P prev.so`, then `SOL_PQTLSN_PREV_SO=prev.so`), and preflight
-   with both `--so` and `--program $P`: it refuses a build that pins another mint than the program it replaces
+1. Build the new commit as in step 1, run the upgrade tests, and preflight with both `--so` and `--program $P`: it refuses a build that pins another mint than the program it replaces
    ("Upgrading in place", "The mint never changes").
 2. Drain: say on the page that requests are paused, stop the public seat from admitting new sessions, and wait
    until `python3 sol/mainnet.py requests --program $P` shows nothing open, claimed, committed or released and

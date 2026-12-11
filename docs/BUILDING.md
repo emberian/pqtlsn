@@ -21,7 +21,7 @@ Everything below runs against a local validator; the same programs are on devnet
 
 ### How you will know a layout changed
 
-- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQC`
+- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQD`
   requests, `PQSLSEA2` seats, and the example consumer's `PQSLCON6`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
@@ -303,7 +303,7 @@ the cost model a payout scheme has to beat.
 
 **Exists:** a read-only explorer page, `explorer/` ([`EXPLORER.md`](EXPLORER.md)), published beside the seat page. All
 state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
-the magic at offset 0 (`PQSLREQC` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
+the magic at offset 0 (`PQSLREQD` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: its owner, its open
 requests, the leaf bitmap (how many releases a key has left), expiry. Per request: state, fees, the named prover, the

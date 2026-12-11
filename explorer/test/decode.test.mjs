@@ -27,18 +27,6 @@ test("a seat decodes by its magic and the generated offsets", () => {
   assert.equal(s.LINK_KEY.length, 32, "the current layout carries the link key's hash");
 });
 
-test("a seat of the layout before the link key decodes as a retired seat, with no link key", () => {
-  const d = unhex(F.seat.data).slice(0, L.L.seat_consts.RETIRED_LEN);
-  d.set(new TextEncoder().encode(L.L.magic.seat_retired), 0);
-  const k = L.kind(d);
-  assert.equal(k.kind, "seat");
-  assert.equal(k.retired, true);
-  const s = L.seat(d);
-  assert.equal(hex(s.OWNER), F.seat.OWNER);
-  assert.equal(String(s.EXPIRY), F.seat.EXPIRY);
-  assert.equal(s.LINK_KEY, null);
-});
-
 test("a request decodes: head, queries, result rows, template, policy", () => {
   const d = unhex(F.request.data);
   assert.equal(L.kind(d).kind, "request");
@@ -63,35 +51,18 @@ test("a request's policy is found in the table of combinations by its bytes, sup
   // Every row has its own key, and every refusal names a rule the table has.
   assert.equal(new Set(C.policies.map((p) => p.key)).size, C.policies.length);
   for (const p of C.policies) assert.ok(p.refused ? C.rules.some((r) => r.name === p.refused) : p.engines.length && p.seats.length, p.key);
-  // The fixture accounts (the current layout and a retired one): a pool request paid on a match.
-  for (const data of [F.request.data, F.request_retired.data]) {
-    const r = L.request(unhex(data));
-    const row = combination(C, r.head);
-    assert.ok(row && !row.refused, JSON.stringify(row));
-    assert.deepEqual([row.mode, row.shape, row.check, row.prover_pay], ["pool", "joint", "off", "on-match"]);
-    assert.deepEqual(row.engines, ["authenticated", "asymmetric"]);
-  }
+  // The fixture account: a pool request paid on a match.
+  const r = L.request(unhex(F.request.data));
+  const row = combination(C, r.head);
+  assert.ok(row && !row.refused, JSON.stringify(row));
+  assert.deepEqual([row.mode, row.shape, row.check, row.prover_pay], ["pool", "joint", "off", "on-match"]);
+  assert.deepEqual(row.engines, ["authenticated", "asymmetric"]);
   // A pool request with a tail: refused, with the message the program's refusal has in the table.
   const pool = L.request(unhex(F.request.data)).head;
   const tail = combination(C, { ...pool, MODE: L.L.modes.POOL, REQUEST_SHAPE: 2, CHECK: 0, PROVER_PAY: 0 });
   assert.equal(tail.refused, "PoolTail");
   assert.match(tail.why, /a pool request is joint/);
   assert.equal(combination(C, { ...pool, CHECK: 2 }), null, "a check byte no axis has");
-});
-
-test("a retired request layout the crate lists decodes to the same values, its queries after its own head", () => {
-  const d = unhex(F.request_retired.data);
-  const k = L.kind(d);
-  assert.equal(k.kind, "request");
-  assert.equal(k.magic, F.request_retired.magic);
-  assert.equal(k.current, false);
-  const r = L.request(d), c = L.request(unhex(F.request.data));
-  assert.equal(r.queryAt, F.request_retired.head_len);
-  assert.equal(r.head.STATE, c.head.STATE);
-  assert.equal(String(r.head.PROVER_FEE), String(c.head.PROVER_FEE));
-  assert.deepEqual(r.queries, c.queries);
-  assert.deepEqual(r.results, c.results);
-  assert.equal(hex(r.template), hex(c.template));
 });
 
 test("another version of a layout is unknown, never decoded", () => {

@@ -1,5 +1,4 @@
 import PqTlsn.Circuit.Handshake
-import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Arith
 
 /-! # `PqTlsn.Circuit.Hybrid` — the X25519MLKEM768 handshake stage as one program
@@ -11,17 +10,22 @@ proved `add_mod_p25519` circuit and runs RFC 8446 §7.1 on `IKM = K ‖ le32(Σ 
 
 Inputs: the rounded shares as for `hsProg`, then `H(ek)` and the transcript hash (32 bytes
 each), then party `p`'s 255 bits of `u_p` at `uBase k n + 255 p + j`. `hybrid_eval` states the
-outputs are `CHTS ‖ SHTS ‖ MS` of that schedule (`HandshakeSplit.splitSpec`). -/
+outputs are `CHTS ‖ SHTS ‖ MS` of that schedule (`scheduleSpec`). -/
 
 namespace PqTlsn.Circuit.Hybrid
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Kdf PqTlsn.Circuit.Handshake
-open PqTlsn.Circuit.HandshakeSplit (splitSpec)
 open PqTlsn.Circuit.ModArith (DenV)
 open PqTlsn.Circuit.Arith (addModCircuit p25519 binInput addMod_circuit_eval)
 open PqTlsn.Spec.Kdf PqTlsn.Spec.Keccak
 
 set_option autoImplicit false
+
+/-- RFC 8446 §7.1 on the shared secret `ikm`: `CHTS ‖ SHTS ‖ master secret`. -/
+def scheduleSpec (ikm hh : List UInt8) : List UInt8 :=
+  let hs := hkdfExtract earlyDerived ikm
+  deriveSecret hs "c hs traffic" hh ++ deriveSecret hs "s hs traffic" hh ++
+    hkdfExtract (deriveSecret hs "derived" (sha256 [])) (List.replicate 32 0)
 set_option maxRecDepth 8000
 
 /-- The first X25519 input wire. -/
@@ -60,7 +64,7 @@ def hybridP (k n : Nat) : PB (List Byte) := do
 
 /-- RFC 8446 §7.1 on `K ‖ le32 U`. -/
 def hybridSpec (m ekh hh : List UInt8) (U : Nat) : List UInt8 :=
-  splitSpec ((sha3_512 (m ++ ekh)).take 32 ++ le32 U) hh
+  scheduleSpec ((sha3_512 (m ++ ekh)).take 32 ++ le32 U) hh
 
 /-! ## The X25519 sum -/
 
@@ -310,6 +314,6 @@ theorem hybrid_eval (k n : Nat) (rs : Nat → Nat → Nat) (us : Nat → Nat) (h
     hshares hu hek hhs
   show ((((hybridP k n).run (hybridInputs k n)).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false)).val w = _
   rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
-  exact h.2 i (by rw [h.1]; simpa [hybridSpec, splitSpec, deriveSecret_length, hkdfExtract_length] using hi) b hb
+  exact h.2 i (by rw [h.1]; simpa [hybridSpec, scheduleSpec, deriveSecret_length, hkdfExtract_length] using hi) b hb
 
 end PqTlsn.Circuit.Hybrid

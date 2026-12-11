@@ -282,7 +282,7 @@ function setupCreate() {
       try {
         signer = await connect(ws[Number($("wallet-list").value)], C);
         const lamports = (await rawRpc(C.url, "getBalance", [signer.address, { commitment: "confirmed" }])).value;
-        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL`, lamports < 20_000_000 && C.services.faucet ? [" · ", h("a", { href: C.services.faucet }, "get devnet SOL")] : "");
+        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL`, lamports < 20_000_000 && C.faucet ? [" · ", h("a", { href: C.faucet }, "get devnet SOL")] : "");
         subjectInfo().catch(() => {});
         ready();
       } catch (e) { $("wallet").textContent = `not connected: ${e.message}`; }

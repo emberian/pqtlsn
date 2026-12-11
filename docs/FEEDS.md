@@ -27,10 +27,9 @@ only (`account::request::MAGIC`, `HEAD_LEN`, `QUERY`, `account::result`, `accoun
 - the seat account `account::seat::MAGIC`: one seat, created by its own owner (`CreateSeat`), paid its seat fee
   directly at settlement, addressed by its contents, and a tombstone (`seat::CLOSED_MAGIC`) when closed.
 
-**Base layout changes.** The base never changes a magic in place. A feeds build reads the request layouts its wire crate
-knows: the current one and those the base retired (`request::RETIRED`). When the base's request magic changes, a feeds
-program built before refuses the new layout (check R1), and a new build is deployed beside it; the new build still reads the
-old requests.
+**Base layout changes.** The base never changes a magic in place. A feeds build reads the one request layout its wire
+crate knows. When the base's request magic changes, a feeds program built before refuses the new layout (check R1), and a
+new build is deployed beside it.
 
 **No admin, deployed immutable.** The program has no admin, no configuration account and no instruction that changes
 anything but the accounts it describes. Three things are fixed at build, as the base fixes its mint:
@@ -94,7 +93,7 @@ may call it (the escrow, `sol/escrow`, makes its own checks).
 
 | # | Check | Read from |
 |---|---|---|
-| R1 | `request` is owned by `BASE_PROGRAM` and is of a layout this build knows: `request::layout` (the current one, or one the base retired, so an answer from before a base upgrade stays a reading after it); its queries follow that layout's head | request account |
+| R1 | `request` is owned by `BASE_PROGRAM` and is a request of the layout this build knows (`request::is_request`) | request account |
 | R2 | `STATE == FULFILLED` (every query matched) | `request::STATE` |
 | R3 | `digest::server_id(terms.name, request.SPKI_SHA256) == request.SERVER_ID` | |
 | R4 | `request.TEMPLATE == terms.template_digest` | |
@@ -853,8 +852,7 @@ cargo test -p pqtlsn-sol-client --test e2e a_fulfilled_request_is_a_feeds_readin
 ```
 
 What they cover, by test name in `sol/client/tests/feeds.rs` unless noted:
-- the reading rule, each check of §0.1 refused alone, and a retired request layout still read
-  (`feeds_record_takes_a_reading_and_refuses_each_check_alone`, `a_request_of_a_retired_layout_is_still_a_reading`);
+- the reading rule, each check of §0.1 refused alone (`feeds_record_takes_a_reading_and_refuses_each_check_alone`);
 - the key history's runs on the chain clock (`feeds_the_key_history_keeps_runs_on_the_chain_clock`);
 - the bounty: the cap, partial pay for a stale reading with the rest banked, the program equal to the model over a
   random run and never above `rate × T + cap` (also the library's `total_paid_never_exceeds_rate_times_time_plus_cap`),

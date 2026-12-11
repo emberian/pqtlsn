@@ -61,7 +61,7 @@ function setupWallet() {
       try {
         signer = await connect(ws[Number($("wallet-list").value)], C);
         const [lamports, tok] = await Promise.all([rawRpc(C.url, "getBalance", [signer.address, { commitment: "confirmed" }]), tokenBalance(signer.address)]);
-        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports.value / 1e9).toFixed(4)} SOL · ${tok == null ? "no DREGG account" : tokens(tok)}`, lamports.value < 20_000_000 && C.services.faucet ? [" · ", h("a", { href: C.services.faucet }, "get devnet SOL")] : "");
+        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports.value / 1e9).toFixed(4)} SOL · ${tok == null ? "no DREGG account" : tokens(tok)}`, lamports.value < 20_000_000 && C.faucet ? [" · ", h("a", { href: C.faucet }, "get devnet SOL")] : "");
         if (C.services.drip && (tok == null || tok === 0n)) $("wallet").append(" · ", h("button", { onclick: () => drip().catch((e) => $("wallet").append(h("span", { class: "bad" }, ` ${e.message}`))) }, "get 1,000 test DREGG"));
         if (!$("seat-a").value && localStorage.getItem(`pqtlsn-escrow-seat ${C.name} ${signer.address}`)) $("seat-a").value = localStorage.getItem(`pqtlsn-escrow-seat ${C.name} ${signer.address}`);
         check();

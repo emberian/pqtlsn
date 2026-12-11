@@ -5,7 +5,7 @@
 //! RFC 8446 key schedule, independently of the program's own code.
 
 use pqtlsn_crypto::{aead, kdf::HashAlg, keccak::Keccak256, tls13};
-use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_AUTHENTICATED_SHARED};
+use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_AUTHENTICATED};
 use pqtlsn_wire::digest;
 use pqtlsn_wire::records::buffer_commitment;
 
@@ -127,7 +127,7 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
         request_account: ctx.request_account,
         group: 0x0202,
         suite: 0x1303,
-        engine: ENGINE_AUTHENTICATED_SHARED,
+        engine: ENGINE_AUTHENTICATED,
         binding: 0,
         split: 0,
         seats: 1,

@@ -15,7 +15,7 @@ use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::notarize::Notarized;
 use pqtlsn_mpc::quorum::{sats_commitment, signed_message, SeatSignature, STATEMENT_CONTEXT};
 use pqtlsn_mpc::receipt::Receipt;
-use pqtlsn_mpc::session::{Engine, KeyExchange};
+use pqtlsn_mpc::session::Engine;
 use pqtlsn_tls::http::Completeness;
 
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
@@ -30,10 +30,6 @@ fn session(fault: ServerFault) -> Notarized {
 
 /// A 2-of-3 receipt for `n`, signed by seats 0 and 2.
 fn receipt(n: &Notarized, engine: Engine, disclose: bool) -> (Receipt, Vec<mldsa::SigningKey>) {
-    receipt_kx(n, engine, KeyExchange::Shared, disclose)
-}
-
-fn receipt_kx(n: &Notarized, engine: Engine, kx: KeyExchange, disclose: bool) -> (Receipt, Vec<mldsa::SigningKey>) {
     let mut prg = Prg::from_os();
     let keys: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
     // The session's own id, to which the record commitments are bound: the clear engine that
@@ -47,7 +43,6 @@ fn receipt_kx(n: &Notarized, engine: Engine, kx: KeyExchange, disclose: bool) ->
         3,
         2,
         engine,
-        kx,
         pqtlsn_mpc::relay::RequestBinding::Prover,
         pqtlsn_mpc::keyupdate::RequestSplit::Joint,
         &[[1; 32], [2; 32], [3; 32]],
@@ -110,13 +105,6 @@ fn a_receipt_round_trips_and_verifies() {
     let (u, _) = receipt(&n, Engine::Asymmetric, false);
     let v = u.verify().unwrap();
     assert!(!v.peek_resistant && v.response_plaintext.is_none() && v.close_notify.is_none() && v.http.is_none());
-    assert_eq!(v.key_exchange, KeyExchange::Shared);
-    // The split-hybrid key exchange is named in the signed bytes and reported, under either core.
-    for engine in [Engine::Authenticated, Engine::Asymmetric] {
-        let (s, _) = receipt_kx(&n, engine, KeyExchange::SplitHybrid, true);
-        let v = s.verify().unwrap();
-        assert_eq!((v.engine, v.key_exchange, v.peek_resistant), (engine, KeyExchange::SplitHybrid, engine == Engine::Authenticated));
-    }
 }
 
 #[test]
@@ -152,8 +140,6 @@ fn every_check_refuses_a_receipt_that_violates_it() {
     assert!(refused(&mutate(&|r| r.seat_keys[1] = other.clone())), "a substituted non-signer's key");
     // The signed message: any byte (here the engine and the statement's time) breaks it.
     assert!(refused(&mutate(&|r| r.signed_message[36] = Engine::Asymmetric.id())));
-    // Relabelled to the split-hybrid key exchange (or from it): the signatures no longer verify.
-    assert!(refused(&mutate(&|r| r.signed_message[36] = KeyExchange::SplitHybrid.engine_byte(Engine::Authenticated))));
     assert!(refused(&mutate(&|r| {
         let l = r.signed_message.len();
         r.signed_message[l - 140] ^= 1;

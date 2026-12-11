@@ -425,63 +425,11 @@ the request's commitment (DESIGN.md §7), but that leaf's one-time unforgeabilit
 We do not call any of this trustless or permissionless. "Verified on-chain" means the first paragraph of this
 section, and nothing in the third.
 
-## AMD SEV-SNP and AWS Nitro seats: checked by readers, never by a program
+## Other TEEs
 
-A consumer program can accept only Intel TDX seats. SNP and Nitro sign with ECDSA P-384 (SNP: the report under the
-chip's VCEK, the VCEK under AMD's ASK and ARK; Nitro: a COSE_Sign1 under a leaf certificate that AWS's chain of
-about four certificates vouches for). Solana has no P-384 precompile, and P-384 in a program is far past the budget:
-one field multiplication of the RustCrypto `p384` 0.13 crate built for SBF costs 5,275 CU (measured in LiteSVM
-0.18.3, `cargo-build-sbf` 4.0.0, `--arch v3`); one signature verification is about 8,200 field multiplications
-(384 doublings and about 220 additions in projective coordinates, two inversions), about 43 million CU, some 31 times
-the 1.4 million CU a whole transaction may use. A Nitro document needs five such verifications.
-
-So the owner stores the document where anyone can fetch it and writes a record of it on-chain:
-
-    POST_ATTEST_DOC (tag 43)   [owner s w, seat, record w, system]
-    record PDA [b"attest-doc", seat], magic PQSLDOC1, 283 bytes:
-      seat, platform (2 = SNP, 3 = Nitro), the seat's Jorts key (copied by the program),
-      link key hash, SHA-256 of the document, slot, URI (up to 128 bytes)
-
-Only the seat's owner writes it, and only while the seat is live. The program checks nothing in the document: the
-record is the owner's claim. It is a separate account type, so `attested_answer` and `attested_seat` never read it,
-and a rotation of the seat's key ends it (the record names the old key). A reader checks it:
-
-    pqtlsn seat-attestation verify --platform snp|nitro --rpc <E1,E2> --program <P> --seat <S> \
-        --measurement <hex> [--pcr 0:<hex>] [--snp-min-tcb bl:tee:snp:ucode] [--amd-crl crl.der] [--doc F]
-
-It reads the seat and the record at `finalized` through agreeing endpoints, fetches the document (or takes `--doc`;
-pqtlsn's own TLS client offers only post-quantum key exchange, so a host without it needs `--doc`, and the on-chain
-digest is what makes either trustworthy), refuses it unless its SHA-256 is the record's, then checks the vendor's
-chain and signature (`crates/pqtlsn-tee-offchain`, from `tee-verify-core`); the binding (SNP `REPORT_DATA` and Nitro
-`user_data` must be exactly the 64 bytes a TDX quote binds); the measurement against your pins (with no pin it
-refuses); for SNP the TCB floor you give.
-
-What a reader pins:
-- **SNP:** `SHA-256(MEASUREMENT)` (or the raw 48-byte launch digest). It covers what the hypervisor loaded before
-  launch: the firmware and the initial vCPU state. Under measured direct boot (owner-held EPYC, OVMF with the hashes
-  table, QEMU `kernel-hashes=on`) it also names the kernel, initrd and command line, so the seat image. On GCP `n2d`
-  SNP and on Azure the cloud boots its own firmware (or paravisor) and measures the rest into its virtual TPM; the
-  launch digest then names only the cloud's firmware, and we have no verifier for the cloud's vTPM. **On those clouds
-  an SNP document says nothing about the code serving as the seat.**
-- **Nitro:** `SHA-256(PCR0 ‖ PCR1 ‖ PCR2)` (the enclave image, its kernel and bootstrap, its application), or any PCR
-  by index.
-
-What is trusted:
-- **Nitro: AWS alone.** The Nitro hypervisor isolates the enclave and AWS's own CA signs its documents; no CPU vendor
-  is involved, and AWS publishes no revocation list. A debug-mode enclave reports zero PCRs and is refused. The
-  document's leaf certificate lives three hours and a reader refuses a document older than `--nitro-max-age-s`
-  (default 3600), so a Nitro seat must post a fresh document at least hourly (the seat-side loop for that is not
-  built).
-- **SNP: AMD** (the VCEK chain to the ARK, and the TCB the VCEK certifies, against a floor you take from AMD's
-  security bulletin; revocation only if you pass AMD's CRL), and whatever the launch digest names. AWS's SNP instances
-  sign with a VLEK, which this verifier refuses. **An SNP document has no freshness**: the report binds no time, nonce
-  or slot hash, so it shows that a measured platform signed this binding once, not that the seat holds its key now,
-  and the record's slot (`record_slot`) is when the owner last wrote the record, which it may do again for the same
-  document. The verifier says so in its output (`freshness`). Real freshness needs the seat to report over a recent
-  slot hash as a TDX quote does, and the reader to refuse a document older than a bound; that is not built.
-
-Neither has been checked with our binding on real hardware: the real vectors in `crates/pqtlsn-tee-offchain/tests`
-are other people's (an Azure SNP report, refused at the binding; a debug Nitro enclave, refused as debug).
+A consumer program accepts only Intel TDX seats: the program checks the quote's ECDSA P-256 chain with Solana's
+secp256r1 precompile. AMD SEV-SNP and AWS Nitro sign with ECDSA P-384, which Solana cannot verify within a
+transaction's budget (about 43 million CU per signature in a program), so no seat of theirs is served.
 
 ## The test attestation root
 

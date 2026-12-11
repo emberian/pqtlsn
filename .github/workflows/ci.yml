@@ -61,8 +61,8 @@ jobs:
           cargo test --locked -p pqtlsn-mpc --test release_masked
       - name: pqtlsn-transport (the seat links, over loopback and the simulated network)
         run: cargo test --locked -p pqtlsn-transport --lib --test direct --test ice --test relay --test webtransport --test wss
-      - name: attestation (the TDX quote check, real and test-PKI quotes; SNP and Nitro documents)
-        run: cargo test --locked -p pqtlsn-attest -p pqtlsn-tee-offchain --lib --test real_quotes --test test_pki --test real_vectors
+      - name: attestation (the TDX quote check, real and test-PKI quotes)
+        run: cargo test --locked -p pqtlsn-attest --lib --test real_quotes --test test_pki
       - name: sol crates of this workspace (wire formats, on-chain crypto, extractor)
         run: cargo test --locked -p pqtlsn-sol-wire -p pqtlsn-sbf-crypto -p pqtlsn-sol-extract --lib --test differential --test rules --test split
       - name: docs/LAYOUTS.md is what the wire crate prints

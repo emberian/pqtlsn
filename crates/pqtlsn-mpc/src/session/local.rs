@@ -99,9 +99,28 @@ impl Session {
         for p in &self.parties {
             p.bound_config(binding, &policy)?;
         }
+        if !self.remote {
+            let cfg = self.parties[0].bound_config(binding, &policy)?;
+            let sid = binding.session_id(&self.parties[0].party.sid);
+            self.hand_admission(&cfg, &sid)?;
+        }
         self.phase_with("bind", args, |p| p.bind(binding, policy.clone()))?;
         self.cfg = self.parties[0].cfg;
         self.unbound_until = None;
+        Ok(())
+    }
+
+    /// In process, deferred release: the prover's admission block for session `sid`
+    /// ([`crate::release::DeferredProver::admission`]), handed to every seat before it admits.
+    fn hand_admission(&mut self, cfg: &crate::session::Config, sid: &[u8; 32]) -> Result<()> {
+        if self.remote || cfg.release != crate::quorum::ReleaseOrder::ChainOrdered {
+            return Ok(());
+        }
+        let Some(prover) = self.parties[0].prover.clone() else { return Ok(()) };
+        let block = prover.admission(cfg, sid)?;
+        for p in &mut self.parties[1..] {
+            p.admission_proof = block.clone();
+        }
         Ok(())
     }
 
@@ -167,6 +186,8 @@ impl Session {
 
     /// Links and base OTs only; triples are then made when a stage first needs them.
     pub fn setup(&mut self) -> Result<()> {
+        let (cfg, sid) = (self.parties[0].cfg, self.parties[0].party.sid);
+        self.hand_admission(&cfg, &sid)?;
         self.phase("links", SessionParty::link)?;
         self.phase("base-ot", SessionParty::setup_ot)?;
         Ok(())
@@ -255,14 +276,13 @@ impl Session {
     #[must_use]
     pub fn report(&self) -> String {
         let mut s = format!(
-            "group 0x{:04x} suite 0x{:04x} parties {} (seats {}, threshold {}) engine {:?} key exchange {:?} sealed links: {}\n",
+            "group 0x{:04x} suite 0x{:04x} parties {} (seats {}, threshold {}) engine {:?} sealed links: {}\n",
             self.cfg.group.id(),
             self.cfg.suite.id(),
             self.cfg.computing(),
             self.cfg.mode.seats(),
             self.cfg.mode.threshold(),
             self.cfg.engine,
-            self.cfg.key_exchange,
             self.cfg.seal_links
         );
         s.push_str("  phase               wall ms        bytes   rounds   waiting ms   sending ms\n");

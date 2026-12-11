@@ -510,7 +510,7 @@ fn a_certificate_that_expires_between_sessions_is_refused_in_the_second() {
 // commitment finalized on-chain -> the notary opens its inputs -> the proof verifies -> it signs.
 // ---------------------------------------------------------------------------------------------
 
-use pqtlsn_mpc::chain::{ChainView, Committer, FakeChain};
+use pqtlsn_mpc::chain::{ChainProver, ChainSeat, ChainView, Committer, FakeChain, Releaser};
 use pqtlsn_mpc::identity::{JortsSeat, SeatIdentity};
 use std::sync::{Arc, Mutex};
 
@@ -580,9 +580,46 @@ impl Committer for Posting {
 /// An asymmetric two-party session under chain-ordered release for request account [`ACCT`] on
 /// `chain`; the notary holds a Jorts key journaled at `journal`.
 fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journal: &std::path::Path) -> (Session, common::server::TestPki) {
-    let (mut s, pki) = chain_ordered_unprepared(chain, posting, journal, 0);
+    chain_ordered_asymmetric_within(chain, posting, journal, std::time::Duration::from_secs(20))
+}
+
+/// [`chain_ordered_asymmetric`], the seat waiting at most `wait` for the commitment.
+fn chain_ordered_asymmetric_within(
+    chain: &Arc<FakeChain>,
+    posting: Arc<Posting>,
+    journal: &std::path::Path,
+    wait: std::time::Duration,
+) -> (Session, common::server::TestPki) {
+    let (mut s, pki) = chain_ordered_unprepared_within(chain, posting, journal, 0, wait);
     s.prepare().unwrap();
     (s, pki)
+}
+
+/// The two sides of chain-ordered release on session `s`: the prover reads `prover_view` and
+/// commits through `committer` as the submitter [`SUBMITTER_SEED`]; the notary, whose release key
+/// is `signer`'s, reads `seat_view` and posts through `releaser`.
+#[allow(clippy::too_many_arguments)]
+fn defer(
+    s: &mut Session,
+    prover_view: Arc<dyn ChainView>,
+    committer: Arc<dyn Committer>,
+    seat_view: Arc<dyn ChainView>,
+    releaser: Arc<dyn Releaser>,
+    signer: Arc<SeatIdentity>,
+    min_seat_fee: u64,
+    wait: std::time::Duration,
+) {
+    s.parties[PROVER].set_deferred_prover(Arc::new(ChainProver { view: prover_view, committer, submitter: SUBMITTER_SEED }));
+    s.parties[NOTARY].set_deferred_seat(Arc::new(ChainSeat {
+        view: seat_view,
+        poll: std::time::Duration::from_millis(5),
+        timeout: wait,
+        releaser,
+        owner: OWNER,
+        min_seat_fee,
+        signer,
+        prover_accounts: None,
+    }));
 }
 
 /// [`chain_ordered_asymmetric`] before [`Session::prepare`], the notary working for a seat fee of
@@ -593,6 +630,16 @@ fn chain_ordered_unprepared(
     journal: &std::path::Path,
     min_seat_fee: u64,
 ) -> (Session, common::server::TestPki) {
+    chain_ordered_unprepared_within(chain, posting, journal, min_seat_fee, std::time::Duration::from_secs(20))
+}
+
+fn chain_ordered_unprepared_within(
+    chain: &Arc<FakeChain>,
+    posting: Arc<Posting>,
+    journal: &std::path::Path,
+    min_seat_fee: u64,
+    wait: std::time::Duration,
+) -> (Session, common::server::TestPki) {
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
     cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
     cfg.context = ACCT;
@@ -600,14 +647,9 @@ fn chain_ordered_unprepared(
     let mut s = Session::unprepared(cfg, policy).unwrap();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();
     let mldsa = seat_link();
-    s.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
-    s.parties[PROVER].set_chain(chain.clone(), Some(posting));
-    s.parties[NOTARY].set_chain(chain.clone(), None);
-    s.parties[NOTARY].set_releaser(chain.clone(), OWNER);
-    s.parties[NOTARY].set_min_seat_fee(min_seat_fee);
-    for p in &mut s.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
-    }
+    let id = Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) });
+    s.set_identity(NOTARY, id.clone());
+    defer(&mut s, chain.clone(), posting, chain.clone(), chain.clone(), id, min_seat_fee, wait);
     (s, pki)
 }
 
@@ -639,11 +681,13 @@ fn a_seat_refuses_a_request_below_its_minimum_seat_fee_or_naming_another_owners_
     chain.set_seat_fee(ACCT, MIN);
     // A request whose seat holds this notary's key but is owned by another key.
     chain.add_seat(SEAT, [0xee; 32], pk, &seat_link().public_key());
-    refused("the request's seat does not hold this seat's key and owner");
+    // The seat's one admission, in process as at a remote hello: the verdict's reason.
+    let why = |name: &str| pqtlsn_mpc::chain::VERDICTS.iter().find(|v| v.name == name).expect("a chain verdict").why;
+    refused(why("not the request's seat"));
     chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
     // One base unit below the minimum.
     chain.set_seat_fee(ACCT, MIN - 1);
-    refused("the request's seat fee is below this seat's minimum");
+    refused(why("seat fee too low"));
     // Exactly the minimum: served, and released.
     chain.set_seat_fee(ACCT, MIN);
     let (mut session, pki) = chain_ordered_unprepared(&chain, posting.clone(), &journal, MIN);
@@ -853,12 +897,7 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     let mut session = Session::unprepared(cfg, policy).unwrap();
     let id = Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()) });
     session.set_identity(NOTARY, id.clone());
-    session.parties[PROVER].set_chain(real.clone(), Some(lie.clone()));
-    session.parties[NOTARY].set_chain(lying.clone(), None);
-    session.parties[NOTARY].set_releaser(lying.clone(), OWNER);
-    for p in &mut session.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
-    }
+    defer(&mut session, real.clone(), lie.clone(), lying.clone(), lying.clone(), id.clone(), 0, std::time::Duration::from_secs(20));
     session.prepare().unwrap();
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
@@ -957,14 +996,10 @@ fn early_secret_forgery(deviate: bool) {
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
     let mldsa = seat_link();
-    session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()) }));
-    session.parties[PROVER].set_chain(real.clone(), Some(forge.clone()));
-    session.parties[NOTARY].set_chain(view.clone(), None);
+    let id = Arc::new(SeatIdentity { mldsa, jorts: Some(JortsSeat::new(key(), Some(&journal)).unwrap()) });
+    session.set_identity(NOTARY, id.clone());
     // A release, if one were made, would land: it goes to the real chain.
-    session.parties[NOTARY].set_releaser(real.clone(), OWNER);
-    for p in &mut session.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
-    }
+    defer(&mut session, real.clone(), forge.clone(), view.clone(), real.clone(), id, 0, std::time::Duration::from_secs(20));
     session.prepare().unwrap();
     if deviate {
         session.parties[PROVER].gtp.as_mut().unwrap().inject_fault(GtpFault::WrongPad, REQUEST_STAGE);
@@ -1048,13 +1083,9 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     let mut session = Session::unprepared(cfg, policy).unwrap();
     let mldsa = seat_link();
     let jorts = JortsSeat::new(pqtlsn_crypto::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap();
-    session.set_identity(NOTARY, Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) }));
-    session.parties[PROVER].set_chain(chain.clone(), Some(capture.clone()));
-    session.parties[NOTARY].set_chain(chain.clone(), None);
-    session.parties[NOTARY].set_releaser(chain.clone(), OWNER);
-    for p in &mut session.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(20));
-    }
+    let id = Arc::new(SeatIdentity { mldsa, jorts: Some(jorts) });
+    session.set_identity(NOTARY, id.clone());
+    defer(&mut session, chain.clone(), capture.clone(), chain.clone(), chain.clone(), id, 0, std::time::Duration::from_secs(20));
     session.prepare().unwrap();
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
@@ -1083,10 +1114,7 @@ fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
     *chain.never_finalize.lock().unwrap() = true;
     let posting = Arc::new(Posting { chain: chain.clone(), forge: true, posted: Mutex::new(None) });
     let journal = fresh_journal("unfinalized");
-    let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
-    for p in &mut session.parties {
-        p.set_chain_poll(std::time::Duration::from_millis(5), std::time::Duration::from_secs(1));
-    }
+    let (mut session, pki) = chain_ordered_asymmetric_within(&chain, posting.clone(), &journal, std::time::Duration::from_secs(1));
     session.parties[PROVER].gtp.as_mut().unwrap().inject_fault(GtpFault::WrongPad, REQUEST_STAGE);
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     assert_eq!(seen.request, REQUEST, "the TLS session itself succeeded");
@@ -1107,8 +1135,10 @@ fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
 /// finalized commitment and signs with its Jorts key, which the prover checks.
 #[test]
 fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
-    use pqtlsn_mpc::chain::ChainSeat;
     use pqtlsn_mpc::remote::{serve_notary, NotaryConfig, NotaryLimits};
+    let chain = Arc::new(FakeChain::default());
+    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
+    let (chain_for_prover, posting_for_prover) = (chain.clone(), posting.clone());
     // Under chain order the prover proves the request's submitter key in the hello, and runs only
     // with the link key the request's seat account names.
     let connect_prover = |cfg, policy, stream| {
@@ -1117,35 +1147,39 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
             policy,
             stream,
             pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
-            Some(SUBMITTER_SEED),
-            pqtlsn_mpc::remote::SeatKey::OnChain(pqtlsn_mpc::chain::link_key_hash(&seat_link().public_key())),
+            Some(Arc::new(ChainProver { view: chain_for_prover.clone(), committer: posting_for_prover.clone(), submitter: SUBMITTER_SEED })),
+            pqtlsn_mpc::remote::SeatKey::Keccak256(pqtlsn_mpc::chain::link_key_hash(&seat_link().public_key())),
         )
     };
     let _g = serial();
     let (pki, policy) = test_pki();
-    let chain = Arc::new(FakeChain::default());
     let key = || pqtlsn_crypto::jorts::JortsKey::generate([6; 32], [7; 20]);
     register(&chain, key().public_key());
-    let watch = ChainSeat {
-        view: chain.clone(),
-        poll: std::time::Duration::from_millis(5),
-        timeout: std::time::Duration::from_secs(20),
-        releaser: Some(chain.clone()),
-        owner: OWNER,
-        min_seat_fee: 1_000_000,
-    };
     chain.set_seat_fee(ACCT, 1_000_000);
     let journal = fresh_journal("remote");
-    let serve = |chain: Option<ChainSeat>, sessions: usize| {
+    let serve = |watch: bool, sessions: usize| {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let notary_policy = policy.clone();
         let jorts = JortsSeat::new(key(), Some(&journal)).unwrap();
+        let identity = Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(jorts) });
+        let deferred: Option<Arc<dyn pqtlsn_mpc::release::DeferredSeat>> = watch.then(|| {
+            Arc::new(ChainSeat {
+                view: chain.clone(),
+                poll: std::time::Duration::from_millis(5),
+                timeout: std::time::Duration::from_secs(20),
+                releaser: chain.clone(),
+                owner: OWNER,
+                min_seat_fee: 1_000_000,
+                signer: identity.clone(),
+                prover_accounts: None,
+            }) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>
+        });
         let notary = NotaryConfig {
             policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
             engines: vec![SessionEngine::Asymmetric],
-            identity: Arc::new(SeatIdentity { mldsa: seat_link(), jorts: Some(jorts) }),
-            limits: NotaryLimits { chain, ..NotaryLimits::default() },
+            identity,
+            limits: NotaryLimits { deferred, ..NotaryLimits::default() },
         };
         let t = std::thread::spawn(move || (0..sessions).map(|_| serve_notary(listener.accept().unwrap().0, &notary, |_| {})).collect::<Vec<_>>());
         (addr, t)
@@ -1163,19 +1197,19 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     };
 
     // No chain to watch: refused.
-    let (addr, t) = serve(None, 1);
+    let (addr, t) = serve(false, 1);
     let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
-    assert_eq!(why, "the notary does not watch a chain, so it cannot release in chain order");
+    assert_eq!(why, pqtlsn_mpc::release::NOT_SERVED.why);
     assert!(t.join().unwrap()[0].is_err());
     // A request account the chain does not hold: refused.
-    let (addr, t) = serve(Some(watch.clone()), 1);
+    let (addr, t) = serve(true, 1);
     let why = refused(connect_prover(cfg([0x01; 32]), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the request account is not claimed"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
     // sol-review-3 L7: a request whose seat has another owner is refused at the hello, before any
     // work.
     chain.add_seat(SEAT, [0xee; 32], key().public_key(), &seat_link().public_key());
-    let (addr, t) = serve(Some(watch.clone()), 1);
+    let (addr, t) = serve(true, 1);
     let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the request's seat does not hold"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
@@ -1183,7 +1217,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     // R6: a request paying one base unit less than the notary's minimum seat fee is refused at
     // the hello, with the reason sent to the prover.
     chain.set_seat_fee(ACCT, 1_000_000 - 1);
-    let (addr, t) = serve(Some(watch.clone()), 1);
+    let (addr, t) = serve(true, 1);
     let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert_eq!(why, "the request's seat fee is below the least this notary works for");
     assert!(t.join().unwrap()[0].is_err());
@@ -1191,11 +1225,9 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     chain.set_seat_fee(ACCT, 1_000_000);
 
     // Open, paying exactly the minimum: served, signed after the finalized commitment, Jorts signature checked by the prover.
-    let (addr, t) = serve(Some(watch), 1);
+    let (addr, t) = serve(true, 1);
     let mut session = connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()).unwrap();
     session.prepare().unwrap();
-    let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
-    session.parties[0].set_chain(chain.clone(), Some(posting));
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);

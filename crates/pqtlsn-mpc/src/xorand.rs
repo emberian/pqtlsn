@@ -663,11 +663,6 @@ pub enum Program {
     /// `HKDF-Expand-Label(secret, "traffic upd", "", 32)`. Theorem
     /// `PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`.
     KeyUpdateSha256,
-    /// The split-hybrid handshake for SHA-256: inputs `K` (32 bytes), `ss` (32 bytes) and the
-    /// transcript hash through `ServerHello`; outputs `CHTS ‖ SHTS ‖ MS` with
-    /// `HS = HKDF-Extract(Derive-Secret(Early, "derived", ""), K ‖ ss)`. Theorem
-    /// `PqTlsn.Circuit.HandshakeSplit.handshake_split_eval`.
-    HandshakeSplitSha256,
     /// Key schedule with opened inner states, stage H1 (2 parties, 6-bit shares): inputs as
     /// [`Program::HandshakeN2K6`] without the transcript hash; outputs `IV1(HS) ‖ IV2(HS)`, the
     /// SHA-256 chaining values after `kpad(HS) ^ 0x36` and `^ 0x5c` (word `i` bit `j` at
@@ -821,7 +816,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 62] = [
         Self::HandshakeN2K6,
         Self::HandshakeN2K7,
         Self::HandshakeN3K6,
@@ -829,7 +824,6 @@ impl Program {
         Self::HandshakeN5K7,
         Self::AppStageSha256,
         Self::KeyUpdateSha256,
-        Self::HandshakeSplitSha256,
         Self::KsH1N2K6,
         Self::KsH1N2K7,
         Self::KsH1N3K6,
@@ -988,7 +982,6 @@ impl Program {
             Self::HybridN3K6 => "handshake_x25519mlkem_sha256_n3_k6",
             Self::HybridN4K7 => "handshake_x25519mlkem_sha256_n4_k7",
             Self::HybridN5K7 => "handshake_x25519mlkem_sha256_n5_k7",
-            Self::HandshakeSplitSha256 => "handshake_split_sha256",
             Self::KsH1N2K6 => "ks_h1_mlkem_sha256_n2_k6",
             Self::KsH1N2K7 => "ks_h1_mlkem_sha256_n2_k7",
             Self::KsH1N3K6 => "ks_h1_mlkem_sha256_n3_k6",
@@ -1057,7 +1050,6 @@ impl Program {
             Self::HybridN3K6 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n3_k6.prog"),
             Self::HybridN4K7 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n4_k7.prog"),
             Self::HybridN5K7 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n5_k7.prog"),
-            Self::HandshakeSplitSha256 => include_str!("../artifacts/handshake_split_sha256.prog"),
             Self::KsH1N2K6 => include_str!("../artifacts/ks_h1_mlkem_sha256_n2_k6.prog"),
             Self::KsH1N2K7 => include_str!("../artifacts/ks_h1_mlkem_sha256_n2_k7.prog"),
             Self::KsH1N3K6 => include_str!("../artifacts/ks_h1_mlkem_sha256_n3_k6.prog"),
@@ -1819,26 +1811,6 @@ mod tests {
                 x.extend_from_slice(&bytes_to_bits(&u.to_bytes_le())[..255]);
             }
             assert_eq!(bits_to_bytes(&p.eval(&x)), want, "n {n}");
-        }
-    }
-
-    /// The split-hybrid handshake program against the native schedule on IKM `K ‖ ss`.
-    #[test]
-    fn handshake_split_program_matches_the_key_schedule() {
-        use crate::circuit::{bits_to_bytes, bytes_to_bits};
-        use pqtlsn_crypto::kdf::{derive_secret, hkdf_extract, HashAlg};
-        use pqtlsn_crypto::rng::Prg;
-        let alg = HashAlg::Sha256;
-        let mut prg = Prg::new(&[0x51; 32], 0);
-        let p = Program::HandshakeSplitSha256.prog();
-        for _ in 0..2 {
-            let (k, ss, hh) = (prg.seed(), prg.seed(), prg.seed());
-            let hs = hkdf_extract(alg, &pqtlsn_crypto::tls13::early_derived(alg), &[&k[..], &ss[..]].concat());
-            let mut want = derive_secret(alg, &hs, "c hs traffic", &hh);
-            want.extend(derive_secret(alg, &hs, "s hs traffic", &hh));
-            want.extend(hkdf_extract(alg, &derive_secret(alg, &hs, "derived", &alg.hash(b"")), &[0u8; 32]));
-            let x: Vec<bool> = [&k[..], &ss[..], &hh[..]].concat().iter().flat_map(|b| bytes_to_bits(&[*b])).collect();
-            assert_eq!(bits_to_bytes(&p.eval(&x)), want);
         }
     }
 

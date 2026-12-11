@@ -662,7 +662,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
                     Some(f) => pqtlsn_crypto::mldsa::SigningKey::from_seed(&super::read_seed(&f.to_string_lossy())?),
                     None => pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
                 };
-                Ok((addr.clone(), cfg, identity, pqtlsn_mpc::remote::SeatKey::OnChain(link), plain, private))
+                Ok((addr.clone(), cfg, identity, pqtlsn_mpc::remote::SeatKey::Keccak256(link), plain, private))
             };
             Some(plan()?)
         }
@@ -759,7 +759,6 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         SuiteChoice::Chacha20,
         false,
         a.engine.engine(),
-        KeyExchange::Shared,
         remote,
         &RequestOptions {
             data: read_data(a)?,

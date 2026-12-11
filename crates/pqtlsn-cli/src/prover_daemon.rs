@@ -70,7 +70,7 @@
 //! it answers only a browser whose ICE ufrag carries the registration's ticket, so a stranger who
 //! finds the port gets no data channel (`pqtlsn_transport::registration`); whoever does get one is
 //! the seat only if it holds the link key the request's seat account names, which the session's
-//! hello and sealed link require (`pqtlsn_mpc::remote::SeatKey::OnChain`). Before any claim nothing listens, so the unclaimed-link pool
+//! hello and sealed link require (`pqtlsn_mpc::remote::SeatKey::Keccak256`). Before any claim nothing listens, so the unclaimed-link pool
 //! of `pqtlsn_transport::admission` is never exposed to strangers by this daemon.
 //!
 //! ```json
@@ -329,20 +329,17 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
     Ok((url_text, reach))
 }
 
-/// The program's requests, of every layout `Settle` takes, whose `SUBMITTER` is `me`, as one
-/// endpoint lists them (addresses only): discovery, each read back through the view by its chore.
+/// The program's requests whose `SUBMITTER` is `me`, as one endpoint lists them (addresses
+/// only): discovery, each read back through the view by its chore.
 fn list_submitted(endpoint: &Endpoint, program: &str, me: &[u8; 32]) -> Result<Vec<[u8; 32]>, String> {
-    let mut out = Vec::new();
-    for layout in std::iter::once(rq::CURRENT).chain(rq::RETIRED) {
-        let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "getProgramAccounts", "params": [program, {
-            "encoding": "base64", "commitment": "confirmed", "dataSlice": { "offset": 0, "length": 0 },
-            "filters": [ { "memcmp": { "offset": 0, "bytes": base58(&layout.magic) } },
-                         { "memcmp": { "offset": rq::SUBMITTER, "bytes": base58(me) } } ] }] });
-        let text = endpoint.call(&body.to_string()).map_err(|e| e.to_string())?;
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let list = v.get("result").and_then(|r| r.as_array()).ok_or_else(|| format!("getProgramAccounts: {}", v.get("error").unwrap_or(&v)))?;
-        out.extend(list.iter().filter_map(|e| <[u8; 32]>::try_from(base58_decode(e.get("pubkey")?.as_str()?)?).ok()));
-    }
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "getProgramAccounts", "params": [program, {
+        "encoding": "base64", "commitment": "confirmed", "dataSlice": { "offset": 0, "length": 0 },
+        "filters": [ { "memcmp": { "offset": 0, "bytes": base58(&rq::MAGIC) } },
+                     { "memcmp": { "offset": rq::SUBMITTER, "bytes": base58(me) } } ] }] });
+    let text = endpoint.call(&body.to_string()).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let list = v.get("result").and_then(|r| r.as_array()).ok_or_else(|| format!("getProgramAccounts: {}", v.get("error").unwrap_or(&v)))?;
+    let out: Vec<[u8; 32]> = list.iter().filter_map(|e| <[u8; 32]>::try_from(base58_decode(e.get("pubkey")?.as_str()?)?).ok()).collect();
     Ok(out)
 }
 
@@ -737,7 +734,7 @@ mod tests {
     }
 
     /// System read F7: what a restarted daemon still owes is found again: the requests whose
-    /// SUBMITTER is its key, of every layout Settle takes, and its work directories.
+    /// SUBMITTER is its key, and its work directories.
     #[test]
     fn a_restarted_daemon_finds_the_requests_it_claimed() {
         use std::io::{Read, Write};
@@ -745,26 +742,19 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let server = std::thread::spawn(move || {
-            let mut asked = Vec::new();
-            for i in 0..=rq::RETIRED.len() {
-                let (mut s, _) = l.accept().unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = s.read(&mut buf).unwrap();
-                asked.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let result = if i == 0 { format!(r#"[{{"pubkey":"{}","account":{{}}}}]"#, base58(&[7; 32])) } else { "[]".into() };
-                let ok = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
-                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok}", ok.len()).as_bytes()).unwrap();
-            }
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).unwrap();
+            let asked = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let ok = format!(r#"{{"jsonrpc":"2.0","id":1,"result":[{{"pubkey":"{}","account":{{}}}}]}}"#, base58(&[7; 32]));
+            s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok}", ok.len()).as_bytes()).unwrap();
             asked
         });
         let keys = list_submitted(&Endpoint::parse(&addr).unwrap(), "11111111111111111111111111111111", &me).unwrap();
         assert_eq!(keys, vec![[7; 32]]);
         let asked = server.join().unwrap();
         let submitter = format!(r#"{{"memcmp":{{"bytes":"{}","offset":{}}}}}"#, base58(&me), rq::SUBMITTER);
-        for (q, layout) in asked.iter().zip(std::iter::once(rq::CURRENT).chain(rq::RETIRED)) {
-            assert!(q.contains(&submitter), "{q}");
-            assert!(q.contains(&base58(&layout.magic)), "every layout Settle takes: {q}");
-        }
+        assert!(asked.contains(&submitter) && asked.contains(&base58(&rq::MAGIC)), "{asked}");
         let work = std::env::temp_dir().join(format!("pqtlsn-daemon-resume-{}", std::process::id()));
         std::fs::create_dir_all(work.join(base58(&[9; 32]))).unwrap();
         std::fs::create_dir_all(work.join("not-a-key")).unwrap();

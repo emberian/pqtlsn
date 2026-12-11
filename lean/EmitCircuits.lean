@@ -15,7 +15,6 @@ import PqTlsn.Circuit.AppStage
 import PqTlsn.Circuit.Release
 import PqTlsn.Circuit.KeySchedule
 import PqTlsn.Circuit.KeyScheduleGated
-import PqTlsn.Circuit.HandshakeSplit
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
 import PqTlsn.Circuit.Stages384
@@ -91,7 +90,6 @@ def programs : List (String × Prog × String) :=
    ("pad_commit_h32", PqTlsn.Circuit.Release.padCommitProg 32, "PqTlsn.Circuit.Release.padCommit_eval"),
    ("pad_commit_h48", PqTlsn.Circuit.Release.padCommitProg 48, "PqTlsn.Circuit.Release.padCommit_eval"),
    ("key_update_sha256", PqTlsn.Circuit.KeyUpdate.keyUpdateProg, "PqTlsn.Circuit.KeyUpdate.keyUpdate_eval"),
-   ("handshake_split_sha256", PqTlsn.Circuit.HandshakeSplit.splitProg, "PqTlsn.Circuit.HandshakeSplit.handshake_split_eval"),
    ("tth_outer_sha256", PqTlsn.Circuit.Resumption.outerProg, "PqTlsn.Circuit.Resumption.outer_eval"),
    ("tth_inner_hs_sha256", PqTlsn.Circuit.Resumption.innerHsProg, "PqTlsn.Circuit.Resumption.inner_eval"),
    ("tth_inner_ap_sha256", PqTlsn.Circuit.Resumption.innerApProg, "PqTlsn.Circuit.Resumption.inner_eval"),

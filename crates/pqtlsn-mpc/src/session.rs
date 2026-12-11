@@ -51,7 +51,6 @@ use crate::keyupdate::{self, RequestSplit};
 use crate::net::{Stats, Traffic};
 use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
 use crate::quorum::{frame_records, response_commitment, server_key_digest, unframe_records, Release, ReleaseOrder, ReleaseOutcome, Statement};
-pub use crate::split_hybrid::KeyExchange;
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
 use pqtlsn_crypto::mldsa;
@@ -107,8 +106,6 @@ pub use stages::*;
 pub struct EphemeralKeyShare {
     pub(crate) mlkem: Option<SecretShare>,
     pub(crate) x25519: Option<[u8; 32]>,
-    /// The prover's whole ML-KEM-768 key under [`KeyExchange::SplitHybrid`] (wiped on drop).
-    pub(crate) kem: Option<mlkem::DecapsKey>,
 }
 
 impl Drop for EphemeralKeyShare {
@@ -376,19 +373,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn split_cbd1_is_two_party_only() {
-        let p = FlightPolicy::web("notary.test", 0);
-        let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
-        cfg.keygen = Keygen::SplitCbd1;
-        cfg.seal_links = false;
-        let mut s = Session::unprepared(cfg, p.clone()).unwrap();
-        let share = s.client_key_share().unwrap();
-        mlkem::validate_ek(&ML_KEM_1024, &share).unwrap();
-        cfg.mode = Mode::Quorum { seats: 2, threshold: 2 };
-        assert!(matches!(Session::unprepared(cfg, p), Err(MpcError::Protocol(_))));
-    }
-
     /// Every refused combination is refused by [`Config::check`] before any party exists, and the
     /// valid neighbour of each passes.
     #[test]
@@ -428,13 +412,6 @@ mod tests {
             with(q(3, 2), &|c| c.engine = Engine::Resumption),
             with(two, &|c| (c.engine, c.suite) = (Engine::Resumption, CipherSuite::Aes128GcmSha256)),
             with(two, &|c| (c.engine, c.request_split) = (Engine::Resumption, RequestSplit::KeyUpdate { ask_server: false })),
-            with(two, &|c| (c.engine, c.group, c.key_exchange) = (Engine::Resumption, NamedGroup::X25519MlKem768, KeyExchange::SplitHybrid)),
-            with(two, &|c| c.key_exchange = KeyExchange::SplitHybrid),
-            with(two, &|c| (c.group, c.suite, c.key_exchange) = (NamedGroup::X25519MlKem768, CipherSuite::Aes256GcmSha384, KeyExchange::SplitHybrid)),
-            with(q(3, 2), &|c| (c.group, c.key_exchange) = (NamedGroup::X25519MlKem768, KeyExchange::SplitHybrid)),
-            with(q(3, 2), &|c| c.keygen = Keygen::SplitCbd1),
-            with(two, &|c| (c.engine, c.keygen) = (Engine::Resumption, Keygen::SplitCbd1)),
-            with(two, &|c| (c.group, c.key_exchange, c.keygen) = (NamedGroup::X25519MlKem768, KeyExchange::SplitHybrid, Keygen::SplitCbd1)),
             with(two, &|c| c.rho = 129),
             with(two, &|c| (c.engine, c.rho) = (Engine::Asymmetric, 64)),
             with(two, &|c| (c.engine, c.rho) = (Engine::Resumption, 64)),
@@ -464,8 +441,6 @@ mod tests {
             with(two, &|c| c.wire_seat = Some(1)),
             with(q(3, 2), &|c| (c.wire_seat, c.request_split) = (Some(3), RequestSplit::KeyUpdate { ask_server: false })),
             with(two, &|c| c.engine = Engine::Resumption),
-            with(two, &|c| (c.group, c.suite, c.key_exchange) = (NamedGroup::X25519MlKem768, CipherSuite::Aes128GcmSha256, KeyExchange::SplitHybrid)),
-            with(two, &|c| c.keygen = Keygen::SplitCbd1),
             with(two, &|c| c.rho = 128),
             with(two, &|c| c.engine = Engine::Asymmetric),
             with(two, &|c| c.release = ReleaseOrder::ChainOrdered),

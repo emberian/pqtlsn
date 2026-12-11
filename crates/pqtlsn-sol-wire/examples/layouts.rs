@@ -313,9 +313,7 @@ fn accounts(out: &mut String) {
          created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so \
          the account opens its own address after any rotation (`seat::opening`). `ATTESTED_UNTIL` is zero for a seat \
          that was never attested; otherwise the time until which its last registered attestation counts: such a \
-         seat never rotates and releases only until then (`pqtlsn_sol_wire::attest::attested_answer`). A seat of \
-         the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a \
-         settlement's read of its owner take it.",
+         seat never rotates and releases only until then (`pqtlsn_sol_wire::attest::attested_answer`).",
         vec![
             f("MAGIC", 0, 8, "8"),
             f("OWNER", st::OWNER, 32, "32"),
@@ -413,13 +411,12 @@ fn accounts(out: &mut String) {
     }
     let _ = writeln!(
         out,
-        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, a retired layout's request settled unconcluded after an upgrade {}. Of a FAULTED \
+        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}. Of a FAULTED \
          request: `record << 8 | kind`, kind bad tag {}, padded {}, content type {}, alert {}, after close_notify {}, no \
          close_notify {}.\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (a prover claims it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::EXPIRED_UNCOMMITTED,
         rq::EXPIRED_SEAT_SILENT,
-        rq::EXPIRED_RETIRED_LAYOUT,
         rq::faulted::BAD_TAG,
         rq::faulted::PADDED,
         rq::faulted::CONTENT_TYPE,
@@ -622,15 +619,6 @@ fn create_request(out: &mut String) {
         "create_request_data",
         format!("{{\"title\":\"`CREATE_REQUEST` data\",\"tag\":{},\"fields\":[{}]}}", ix::CREATE_REQUEST, json.join(",")),
     );
-    // The retired CreateRequest tags whose transactions are in the ledger (`ix::CREATE_REQUEST`'s
-    // doc): the current fields less the ones each predates. A reader of a closed request finds its
-    // queries in its CreateRequest, whichever tag made it.
-    let retired: [(u8, &[&str]); 2] = [(42, &["check"]), (30, &["prover_pay", "check"])];
-    let retired: Vec<String> = retired
-        .iter()
-        .map(|(tag, without)| format!("{{\"tag\":{tag},\"without\":[{}]}}", without.iter().map(|f| js(f)).collect::<Vec<_>>().join(",")))
-        .collect();
-    json_member("create_request_retired", format!("[{}]", retired.join(",")));
 }
 
 /// The sizes and limits, by name, with a note.
@@ -678,26 +666,17 @@ fn json_extra() {
     json_member(
         "magic",
         format!(
-            "{{\"seat\":{},\"seat_retired\":{},\"seat_closed\":{},\"request\":{},\"key\":{}}}",
+            "{{\"seat\":{},\"seat_closed\":{},\"request\":{},\"key\":{}}}",
             s8(&st::MAGIC),
-            s8(&st::RETIRED_MAGIC),
             s8(&st::CLOSED_MAGIC),
             s8(&rq::MAGIC),
             s8(&pqtlsn_sol_wire::account::key::MAGIC)
         ),
     );
-    // Every request layout a build still reads (`request::CURRENT`, then `request::RETIRED`): each
-    // is the current head cut at its length, its queries from there.
-    let layouts: Vec<String> = core::iter::once(rq::CURRENT)
-        .chain(rq::RETIRED)
-        .map(|l| format!("{{\"magic\":{},\"head_len\":{},\"current\":{}}}", s8(&l.magic), l.head_len, l.is_current()))
-        .collect();
-    json_member("request_layouts", format!("[{}]", layouts.join(",")));
     json_member(
         "seat_consts",
         json_ints(&[
             ("LEN", st::LEN),
-            ("RETIRED_LEN", st::RETIRED_LEN),
             ("CLOSED_LEN", st::CLOSED_LEN),
             ("CLOSED_OWNER", st::CLOSED_OWNER),
             ("KEY_LEN", pqtlsn_sol_wire::account::key::LEN),

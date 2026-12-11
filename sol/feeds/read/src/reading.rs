@@ -50,10 +50,8 @@ pub fn reading<'a, H: Keccak>(
     now: i64,
 ) -> Result<Reading<'a>, u8> {
     let r = request.data;
-    // R1: the base program's request, under a layout this build knows: the current one or one the
-    // base retired, so an answer from before a base upgrade stays a reading after it.
-    let layout = rq::layout(r).ok_or(1)?;
-    if request.owner != base_program {
+    // R1: the base program's request.
+    if !rq::is_request(r) || request.owner != base_program {
         return Err(1);
     }
     // R2: every query matched.
@@ -72,7 +70,7 @@ pub fn reading<'a, H: Keccak>(
     }
     // R5: the query, byte for byte, at its index.
     let qi = usize::from(terms.query_index);
-    let at = layout.query() + qi * rq::QUERY_STRIDE;
+    let at = rq::QUERY + qi * rq::QUERY_STRIDE;
     if usize::from(r[rq::N_QUERIES]) <= qi || terms.query.len() != rq::QUERY_SIZE || r.get(at..at + rq::QUERY_SIZE) != Some(terms.query) {
         return Err(5);
     }
@@ -237,21 +235,5 @@ pub(crate) mod tests {
             .unwrap_err(),
             7
         );
-    }
-
-    /// A request of a layout the base retired is still a reading: its queries follow its own head.
-    #[test]
-    fn a_request_of_a_retired_layout_is_still_a_reading() {
-        let old = rq::RETIRED[0];
-        let cur = request((NOW - 30) as u64, b"0.0421");
-        let mut r = std::vec![0u8; old.head_len + rq::QUERY_SIZE];
-        r[..old.head_len].copy_from_slice(&cur[..old.head_len]);
-        r[..8].copy_from_slice(&old.magic);
-        r[old.query()..].copy_from_slice(&query());
-        assert_eq!(run(&r, &seat(), NOW).unwrap().value, b"0.0421");
-        // Read at the current layout's query offset it would not match.
-        let mut wrong = r.clone();
-        wrong[..8].copy_from_slice(&rq::MAGIC);
-        assert!(run(&wrong, &seat(), NOW).is_err());
     }
 }

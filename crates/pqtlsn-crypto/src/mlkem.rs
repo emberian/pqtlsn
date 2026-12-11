@@ -695,23 +695,16 @@ pub fn keygen_from_shares(params: &Params, rho: &[u8; 32], mut s: Vec<Poly>, mut
 }
 
 /// One party's contribution when every party samples its own noise: `s_i, e_i` from
-/// `CBD_eta`. The joint secret is the sum of the parties' samples, so with `n` parties its
-/// coefficients follow `CBD_(n * eta)`. Two parties with `eta = 1` give exactly the FIPS 203
-/// distribution `CBD_2` of ML-KEM-768 and ML-KEM-1024; any other choice changes it.
-#[must_use]
-pub fn keygen_share_eta(params: &Params, rho: &[u8; 32], eta: usize, prg: &mut Prg) -> (SecretShare, Vec<Poly>) {
-    let k = params.k;
-    let mut sigma = prg.seed();
-    let s: Vec<Poly> = (0..k).map(|i| sample_cbd(&sigma, i as u8, eta)).collect();
-    let e: Vec<Poly> = (0..k).map(|i| sample_cbd(&sigma, (k + i) as u8, eta)).collect();
-    sigma.zeroize();
-    keygen_from_shares(params, rho, s, e)
-}
-
-/// [`keygen_share_eta`] with the parameter set's own `eta1`.
+/// `CBD_eta1`. The joint secret is the sum of the parties' samples, so its coefficients follow
+/// `CBD_(n * eta1)`, not FIPS 203's distribution (tests that need some key on shares use it).
 #[must_use]
 pub fn keygen_share(params: &Params, rho: &[u8; 32], prg: &mut Prg) -> (SecretShare, Vec<Poly>) {
-    keygen_share_eta(params, rho, params.eta1, prg)
+    let k = params.k;
+    let mut sigma = prg.seed();
+    let s: Vec<Poly> = (0..k).map(|i| sample_cbd(&sigma, i as u8, params.eta1)).collect();
+    let e: Vec<Poly> = (0..k).map(|i| sample_cbd(&sigma, (k + i) as u8, params.eta1)).collect();
+    sigma.zeroize();
+    keygen_from_shares(params, rho, s, e)
 }
 
 /// Serialise a public share `t_hat_i` (`ByteEncode_12` per polynomial).

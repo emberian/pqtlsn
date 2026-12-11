@@ -22,8 +22,9 @@ const argv = process.argv.slice(2);
 const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : d; };
 const out = opt("--out", join(root, "site"));
 
-// What the page runs, besides index.html and page.js: page.js checks each against the manifest.
-const CHECKED = ["worker.js", "rtc-direct.js", "wt.js", "wss.js", "relay.js", "chain.js", "solana.js", "release.js", "pqtlsn_seat.wasm"];
+// What the page loads, besides index.html and page.js; page.js checks each against the manifest,
+// and with each every module it imports (its closure, below: the explorer's codec and clusters too).
+const ENTRIES = ["worker.js", "rtc-direct.js", "wt.js", "wss.js", "relay.js", "chain.js", "pqtlsn_seat.wasm"];
 
 if (!argv.includes("--no-build")) execFileSync(join(here, "build.sh"), { stdio: "inherit" });
 
@@ -36,8 +37,7 @@ function commit() {
 
 const sha = (alg, b) => createHash(alg).update(b);
 const files = {};
-for (const name of ["page.js", ...CHECKED]) files[name] = await readFile(join(here, "web", name));
-const manifest = { commit: commit(), files: Object.fromEntries(CHECKED.map((n) => [n, sha("sha256", files[n]).digest("hex")])) };
+for (const name of ["page.js", ...ENTRIES, "solana.js", "release.js"]) files[name] = await readFile(join(here, "web", name));
 
 /** A template with its <style> pinned by hash in its CSP and the other placeholders filled. */
 async function fill(path, values) {
@@ -48,10 +48,6 @@ async function fill(path, values) {
   if (/@[A-Z_]+@/.test(html)) throw new Error(`${path} has an unfilled placeholder`);
   return Buffer.from(html);
 }
-const seatHtml = await fill(join(here, "web", "index.html"), {
-  MANIFEST: JSON.stringify(manifest),
-  PAGE_SRI: `sha384-${sha("sha384", files["page.js"]).digest("base64")}`,
-});
 // The site: a plain index at the root about pqtlsn (no script), and its Solana application,
 // sol-pqtlsn, under sol/: the seat page (https://emberian.github.io/pqtlsn/sol/) and the explorer
 // (sol/explorer/). Every page loads only relative paths.
@@ -93,6 +89,13 @@ function closure(entry, seen = new Set()) {
   }
   return seen;
 }
+// The seat page's manifest: its entries and everything they import, by their paths under sol/.
+const seatChecked = [...new Set(ENTRIES.flatMap((n) => (n.endsWith(".js") ? [...closure(`sol/${n}`)].map((p) => p.slice(4)) : [n])))];
+const manifest = { commit: commit(), files: Object.fromEntries(seatChecked.map((n) => [n, sha("sha256", siteFile(`sol/${n}`)).digest("hex")])) };
+const seatHtml = await fill(join(here, "web", "index.html"), {
+  MANIFEST: JSON.stringify(manifest),
+  PAGE_SRI: `sha384-${sha("sha384", files["page.js"]).digest("base64")}`,
+});
 for (const app of ["watchtower", "escrow"]) {
   const entry = `sol/${app}/${app}.js`;
   explorer[entry] = await readFile(join(appsDir, app, `${app}.js`));

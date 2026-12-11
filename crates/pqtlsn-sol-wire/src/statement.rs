@@ -9,7 +9,7 @@
 //! | 112 | 32 | `request_account`: `Config::context`, the account the session was registered under |
 //! | 144 | 2 | TLS `NamedGroup` |
 //! | 146 | 2 | TLS `CipherSuite` |
-//! | 148 | 1 | engine and key exchange (`pqtlsn_mpc::split_hybrid::KeyExchange::engine_byte`) |
+//! | 148 | 1 | engine (`pqtlsn_mpc::session::Engine::id`: 1 authenticated, 2 asymmetric, 5 resumption) |
 //! | 149 | 1 | request binding: 0 the prover held the connection, `k` seat `k` held it |
 //! | 150 | 1 | request split (`pqtlsn_mpc::keyupdate::RequestSplit::id`): 0 joint; at a client key update, 1 or 2 the seats seal the rest, 5 or 6 the prover seals a private body alone; the odd value without, the even with `update_requested` |
 //! | 151 | 1 | seats `N` |
@@ -55,16 +55,15 @@ pub const SPLIT_PROVER_TAIL: u8 = 5;
 pub const SPLIT_PROVER_TAIL_ASK: u8 = 6;
 /// Length of an encoded statement.
 pub const STATEMENT_LEN: usize = 482;
-/// The engine byte of the authenticated engine with the key exchange shared: nobody on the
-/// prover's side can read the response before it is committed.
-pub const ENGINE_AUTHENTICATED_SHARED: u8 = 1;
-/// The engine byte of the two-party garble-then-prove engine with the key exchange shared. A
-/// prover can read the response key before committing, but a seat signs only after the commitment
+/// The engine byte of the authenticated engine: nobody on the prover's side can read the response
+/// before it is committed.
+pub const ENGINE_AUTHENTICATED: u8 = 1;
+/// The engine byte of the two-party garble-then-prove engine. A prover can read the response key before committing, but a seat signs only after the commitment
 /// is final and the proof of everything it decoded verifies, so records fabricated after a peek get
 /// no signature. What it does not stop is a prover that peeks and walks away (a reroll): nothing
 /// in the security argument rests on the prover not reading first, and a consumer that cares
 /// reads the engine byte the request stores (`crate::account::Answer::engine`).
-pub const ENGINE_ASYMMETRIC_SHARED: u8 = 2;
+pub const ENGINE_ASYMMETRIC: u8 = 2;
 
 /// When the seats release their shares of the server application traffic secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

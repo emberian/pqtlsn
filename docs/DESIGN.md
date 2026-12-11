@@ -533,9 +533,7 @@ readers.
   in the registration and the record; nothing recorded about seats admitted under this one moves.
 
 **Checked off-chain.** `pqtlsn_attest::host` runs the same checker with RustCrypto. AMD SEV-SNP and AWS Nitro sign
-with P-384, which Solana cannot verify in a transaction's budget, so they are checked off-chain only
-(`crates/pqtlsn-tee-offchain`); the owner records the document's SHA-256 and URI in a `PQSLDOC1` account that no
-consumer check reads.
+with P-384, which Solana cannot verify in a transaction's budget; no seat of theirs is served.
 
 **What it does not give:**
 - Intel is trusted, and on a cloud so is the cloud's TD firmware (MRTD). TCB statuses are Intel's judgement.

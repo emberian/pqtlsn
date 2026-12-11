@@ -27,8 +27,8 @@ const F = JSON.parse(readFileSync(join(here, "fixtures.json"), "utf8"));
 const L = JSON.parse(readFileSync(join(site, "sol", "explorer", "layouts.json"), "utf8"));
 const S = JSON.parse(readFileSync(join(site, "sol", "explorer", "layouts-sol.json"), "utf8"));
 const { b58encode, b58decode, hex, unhex, utf8 } = await mod("explorer/codec.js");
-const { findProgramAddress } = await mod("solana.js");
-const pda = (seeds, program) => findProgramAddress(seeds, typeof program === "string" ? b58decode(program) : program);
+const { pda, ata } = await mod("solana.js");
+const codec = await mod("explorer/codec.js");
 const lf = await mod("lib/lockfile.js");
 const es = await mod("lib/escrow.js");
 
@@ -60,7 +60,7 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
     flagBounty: BigInt(X.terms.flag_bounty), watchPool: BigInt(X.terms.watch_pool), watchSlots: BigInt(X.terms.watch_slots), osvSentry: X.osv_sentry };
   assert.deepEqual(asJson(await ix.create(X.payer, X.attestation, X.sentry, t, lock, X.payer)), X.create);
   assert.deepEqual(lf.postBatches(lock.entries, 900).map((b) => asJson(ix.post(X.payer, X.attestation, b))), X.post);
-  const payerToken = await ix.ata(X.payer);
+  const payerToken = await ata(X.payer, F.mint);
   assert.equal(b58encode(payerToken), F.ata);
   assert.deepEqual(asJson(await ix.fill(X.attestation, X.seat_reading, payerToken, 1)), X.fill);
   assert.deepEqual(asJson(await ix.seal(X.payer, X.attestation, payerToken)), X.seal);
@@ -112,7 +112,7 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   const d = new Uint8Array(S.escrow.bet.len);
   d.set(utf8(S.escrow.bet.magic), 0);
   d.set(unhex(X.bet_terms), S.escrow.consts.TERMS);
-  const b = es.decodeBet(d, S);
+  const b = es.decodeBet({ owner: X.program, data: d }, X.program, S);
   assert.equal(hex(b.termsHashComputed), X.terms_hash);
   assert.equal(hex(b.topicId), X.topic_id);
   assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
@@ -166,7 +166,7 @@ test("a key holding '/' or digits is shown as one key, and the page's provers re
     const f = (n) => S.escrow.bet.fields.find((x) => x.name === n).at;
     d.set(query, f("QUERY"));
     d[f("QUERY_INDEX")] = queryIndex;
-    return es.decodeBet(d, S);
+    return es.decodeBet({ owner: "escrow", data: d }, "escrow", S);
   };
   assert.equal(es.acceptRefusal(L, bet(unhex(T.nested_a_b))), null);
   assert.match(es.acceptRefusal(L, bet(unhex(T.key_slash))), /a key holding '\/' or only digits/);
@@ -179,10 +179,10 @@ test("a key holding '/' or digits is shown as one key, and the page's provers re
 });
 
 test("integers are encoded at their width or refused, never truncated", () => {
-  assert.deepEqual([...es.le(258, 2)], [2, 1]);
-  assert.deepEqual([...es.le((1n << 64n) - 1n, 8)], Array(8).fill(255));
-  for (const bad of [-1, 1n << 64n, 1.5, "x"]) assert.throws(() => es.le(bad, 8), undefined, String(bad));
-  assert.throws(() => es.le(65536, 2));
+  assert.deepEqual([...codec.le(258, 2)], [2, 1]);
+  assert.deepEqual([...codec.le((1n << 64n) - 1n, 8)], Array(8).fill(255));
+  for (const bad of [-1, 1n << 64n, 1.5, "x"]) assert.throws(() => codec.le(bad, 8), undefined, String(bad));
+  assert.throws(() => codec.le(65536, 2));
 });
 
 test("the escrow page's Settle and close of a request are the Rust client's", async () => {

@@ -4,9 +4,8 @@
 //!
 //! * its POLICY, fixed in the request account at `CreateRequest` ([`Request`]): [`Mode`],
 //!   [`Shape`], [`Check`], [`ProverPay`];
-//! * the SESSION a prover and its seats run for it ([`Session`]): [`Engine`], [`KeyExchange`],
-//!   [`Suite`], [`Group`], [`Parties`], [`Split`], [`Binding`], [`Keygen`], [`Release`], the check
-//!   it runs, [`BindAt`];
+//! * the SESSION a prover and its seats run for it ([`Session`]): [`Engine`], [`Suite`],
+//!   [`Group`], [`Parties`], [`Split`], [`Binding`], [`Release`], the check it runs, [`BindAt`];
 //! * the DEPLOYMENT that carries the session ([`Deployment`]): [`SeatKind`], [`Transport`],
 //!   [`TxFormat`].
 //!
@@ -117,14 +116,6 @@ axis! {
 }
 
 axis! {
-    /// Who holds the key-exchange secret (`pqtlsn_mpc::split_hybrid::KeyExchange`).
-    KeyExchange {
-        Shared = 0 => "shared",
-        SplitHybrid = 1 => "split-hybrid",
-    }
-}
-
-axis! {
     /// The TLS 1.3 cipher suite (the low byte of its code point, `0x13xx`).
     Suite {
         Aes128GcmSha256 = 1 => "TLS_AES_128_GCM_SHA256",
@@ -170,14 +161,6 @@ axis! {
     Binding {
         Prover = 0 => "prover",
         Seat = 1 => "seat",
-    }
-}
-
-axis! {
-    /// How the ML-KEM secret is sampled (`pqtlsn_mpc::session::Keygen`).
-    Keygen {
-        Exact = 0 => "exact",
-        SplitCbd1 = 1 => "split-cbd1",
     }
 }
 
@@ -256,9 +239,6 @@ impl Suite {
             None
         }
     }
-    const fn sha256(self) -> bool {
-        !matches!(self, Self::Aes256GcmSha384)
-    }
 }
 
 impl Group {
@@ -299,30 +279,6 @@ impl Split {
     }
 }
 
-/// The statement's engine byte for a core and a key exchange
-/// (`pqtlsn_mpc::split_hybrid::KeyExchange::engine_byte`): 1 and 2 shared, 3 and 4 split, 5 the
-/// resumption engine.
-#[must_use]
-pub const fn engine_byte(engine: Engine, kx: KeyExchange) -> u8 {
-    match kx {
-        KeyExchange::Shared => engine as u8,
-        KeyExchange::SplitHybrid => engine as u8 + 2,
-    }
-}
-
-/// The core and key exchange an engine byte names.
-#[must_use]
-pub const fn engine_of_byte(b: u8) -> Option<(Engine, KeyExchange)> {
-    match b {
-        1 => Some((Engine::Authenticated, KeyExchange::Shared)),
-        2 => Some((Engine::Asymmetric, KeyExchange::Shared)),
-        3 => Some((Engine::Authenticated, KeyExchange::SplitHybrid)),
-        4 => Some((Engine::Asymmetric, KeyExchange::SplitHybrid)),
-        5 => Some((Engine::Resumption, KeyExchange::Shared)),
-        _ => None,
-    }
-}
-
 /// A request account's policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -358,13 +314,11 @@ impl Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Session {
     pub engine: Engine,
-    pub key_exchange: KeyExchange,
     pub suite: Suite,
     pub group: Group,
     pub parties: Parties,
     pub split: Split,
     pub binding: Binding,
-    pub keygen: Keygen,
     pub release: Release,
     /// The response check the session runs.
     pub check: Check,
@@ -372,28 +326,26 @@ pub struct Session {
 }
 
 impl Session {
-    /// The session a statement describes, for the program at `Commit`. A statement does not say how
-    /// the key was sampled, when the session was bound or which check it ran; those are given the
+    /// The session a statement describes, for the program at `Commit`. A statement does not say
+    /// when the session was bound or which check it ran; those are given the
     /// values under which no rule refuses more than the statement can show (`demanded` is the
     /// request's check: a session that served it ran at least that). `None` for a byte no axis has.
     #[must_use]
     pub const fn of_statement(st: &crate::statement::Statement, demanded: Check) -> Option<Self> {
         match (
-            engine_of_byte(st.engine),
+            Engine::from_byte(st.engine),
             Suite::from_id(st.suite),
             Group::from_id(st.group),
             Split::from_byte(st.split),
             Release::from_byte(st.release as u8),
         ) {
-            (Some((engine, key_exchange)), Some(suite), Some(group), Some(split), Some(release)) => Some(Self {
+            (Some(engine), Some(suite), Some(group), Some(split), Some(release)) => Some(Self {
                 engine,
-                key_exchange,
                 suite,
                 group,
                 parties: if st.seats == 1 && st.threshold == 1 { Parties::TwoParty } else { Parties::Quorum },
                 split,
                 binding: if st.binding == 0 { Binding::Prover } else { Binding::Seat },
-                keygen: Keygen::Exact,
                 release,
                 check: demanded,
                 bind: BindAt::Hello,
@@ -499,14 +451,8 @@ rules! {
     SeatTailUnnamedSeat: Seat @ Hello => "a key-update split in a quorum needs the seat holding the server connection named",
     GarbleThenProveOneSeat: Seat @ Hello => "the garble-then-prove engines serve the two-party mode only",
     ResumptionProfile: Seat @ Hello => "the resumption engine runs TLS_CHACHA20_POLY1305_SHA256 with a joint request",
-    ResumptionSplitHybrid: Seat @ Hello => "the resumption engine has no shared key exchange to split",
-    SplitHybridOneSeat: Seat @ Hello => "the split-hybrid key exchange is for two parties",
-    SplitHybridGroup: Seat @ Hello => "the split-hybrid key exchange needs X25519MLKEM768",
-    SplitHybridHash: Seat @ Hello => "the split-hybrid key exchange is implemented for SHA-256 suites",
-    SplitCbd1Profile: Seat @ Hello => "split CBD_1 key generation is for a key shared by two parties",
     ChainOneSeat: Seat @ Hello => "chain-ordered release has one seat: Mode::TwoParty",
     ChainEngine: Seat @ Hello => "chain-ordered release needs the authenticated or the asymmetric engine",
-    ChainKeyExchange: Seat @ Hello => "chain-ordered release needs the key exchange shared",
     ChainBinding: Seat @ Hello => "chain-ordered release needs the request made by the computation, or a prover-held tail, sent by the prover",
     /// The program opens records with ChaCha20-Poly1305 and nothing else.
     ChainSuite: Seat @ Hello => "chain-ordered release runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite",
@@ -526,7 +472,6 @@ rules! {
 
     // The deployment: the hello.
     BrowserTail: Seat @ Hello => "a browser seat serves joint requests: tail not served",
-    BrowserSplitHybrid: Seat @ Hello => "a browser seat serves the shared key exchange: key exchange not served",
     BrowserConnection: Seat @ Hello => "a browser seat cannot hold the server connection: connection not held",
     /// A tab holds no session that has no request yet (`NotaryLimits::prepared` is a daemon's).
     BrowserPrepared: Seat @ Hello => "a browser seat holds no prepared sessions: prepare not served",
@@ -561,7 +506,6 @@ pub const fn session(s: &Session) -> Result<(), Rule> {
     let two = matches!(s.parties, Parties::TwoParty);
     let chacha = matches!(s.suite, Suite::ChaCha20Poly1305Sha256);
     let seat_holds = matches!(s.binding, Binding::Seat);
-    let split_kx = matches!(s.key_exchange, KeyExchange::SplitHybrid);
     if matches!(s.split, Split::SeatTail | Split::SeatTailAsk) {
         if two {
             return Err(Rule::SeatTailOneSeat);
@@ -573,27 +517,8 @@ pub const fn session(s: &Session) -> Result<(), Rule> {
     if !matches!(s.engine, Engine::Authenticated) && !two {
         return Err(Rule::GarbleThenProveOneSeat);
     }
-    if matches!(s.engine, Engine::Resumption) {
-        if !chacha || !matches!(s.split, Split::Joint) {
-            return Err(Rule::ResumptionProfile);
-        }
-        if split_kx {
-            return Err(Rule::ResumptionSplitHybrid);
-        }
-    }
-    if split_kx {
-        if !two {
-            return Err(Rule::SplitHybridOneSeat);
-        }
-        if !matches!(s.group, Group::X25519MlKem768) {
-            return Err(Rule::SplitHybridGroup);
-        }
-        if !s.suite.sha256() {
-            return Err(Rule::SplitHybridHash);
-        }
-    }
-    if matches!(s.keygen, Keygen::SplitCbd1) && (!two || split_kx || matches!(s.engine, Engine::Resumption)) {
-        return Err(Rule::SplitCbd1Profile);
+    if matches!(s.engine, Engine::Resumption) && (!chacha || !matches!(s.split, Split::Joint)) {
+        return Err(Rule::ResumptionProfile);
     }
     let chain = matches!(s.release, Release::ChainOrdered);
     if chain {
@@ -602,9 +527,6 @@ pub const fn session(s: &Session) -> Result<(), Rule> {
         }
         if matches!(s.engine, Engine::Resumption) {
             return Err(Rule::ChainEngine);
-        }
-        if split_kx {
-            return Err(Rule::ChainKeyExchange);
         }
         if seat_holds {
             return Err(Rule::ChainBinding);
@@ -665,8 +587,8 @@ pub const fn serve(r: &Request, s: &Session) -> Result<(), Rule> {
 }
 
 /// The verdict on a deployment carrying session `s` ([`session`] being satisfied). A daemon's
-/// operator may serve less than this (`NotaryLimits`: tails, the split key exchange and holding
-/// the connection and holding prepared sessions are switches, off by default; engines and servers
+/// operator may serve less than this (`NotaryLimits`: tails, holding the connection and holding
+/// prepared sessions are switches, off by default; engines and servers
 /// are lists); those are the operator's refusals, each with its own message at the hello, not
 /// combinations that do not exist. A browser seat has no switches: what it does not serve is in
 /// the table.
@@ -679,9 +601,6 @@ pub const fn deploy(s: &Session, d: &Deployment) -> Result<(), Rule> {
             }
             if !matches!(s.split, Split::Joint) {
                 return Err(Rule::BrowserTail);
-            }
-            if matches!(s.key_exchange, KeyExchange::SplitHybrid) {
-                return Err(Rule::BrowserSplitHybrid);
             }
             if matches!(s.binding, Binding::Seat) {
                 return Err(Rule::BrowserConnection);
@@ -841,13 +760,11 @@ impl Request {
 impl Session {
     /// How many session configurations there are.
     pub const COUNT: usize = Engine::ALL.len()
-        * KeyExchange::ALL.len()
         * Suite::ALL.len()
         * Group::ALL.len()
         * Parties::ALL.len()
         * Split::ALL.len()
         * Binding::ALL.len()
-        * Keygen::ALL.len()
         * Release::ALL.len()
         * Check::ALL.len()
         * BindAt::ALL.len();
@@ -856,13 +773,11 @@ impl Session {
     pub fn all() -> impl Iterator<Item = Self> {
         (0..Self::COUNT).map(|mut i| Self {
             engine: pick(Engine::ALL, &mut i),
-            key_exchange: pick(KeyExchange::ALL, &mut i),
             suite: pick(Suite::ALL, &mut i),
             group: pick(Group::ALL, &mut i),
             parties: pick(Parties::ALL, &mut i),
             split: pick(Split::ALL, &mut i),
             binding: pick(Binding::ALL, &mut i),
-            keygen: pick(Keygen::ALL, &mut i),
             release: pick(Release::ALL, &mut i),
             check: pick(Check::ALL, &mut i),
             bind: pick(BindAt::ALL, &mut i),
@@ -909,13 +824,11 @@ impl Combination {
         let sessions = Session::all().filter_map(move |s| {
             let m = me.session;
             let d = (s.engine != m.engine) as u8
-                + (s.key_exchange != m.key_exchange) as u8
                 + (s.suite != m.suite) as u8
                 + (s.group != m.group) as u8
                 + (s.parties != m.parties) as u8
                 + (s.split != m.split) as u8
                 + (s.binding != m.binding) as u8
-                + (s.keygen != m.keygen) as u8
                 + (s.release != m.release) as u8
                 + (s.check != m.check) as u8
                 + (s.bind != m.bind) as u8;
@@ -975,10 +888,6 @@ mod tests {
                 let (seats, threshold) = if s.parties == Parties::TwoParty { (1, 1) } else { (3, 2) };
                 let release =
                     if s.release == Release::ChainOrdered { crate::statement::Release::ChainOrdered } else { crate::statement::Release::Relayed };
-                // The resumption engine has one byte, whatever the key exchange axis says.
-                if s.engine == Engine::Resumption && s.key_exchange == KeyExchange::SplitHybrid {
-                    continue;
-                }
                 let z = [0u8; 32];
                 let st = crate::statement::Statement {
                     program_id: z,
@@ -987,7 +896,7 @@ mod tests {
                     request_account: z,
                     group: s.group.id(),
                     suite: s.suite.id(),
-                    engine: engine_byte(s.engine, s.key_exchange),
+                    engine: s.engine as u8,
                     binding: s.binding as u8,
                     split: s.split as u8,
                     seats,
@@ -1009,12 +918,9 @@ mod tests {
                 if serve(&r, &s).is_ok() {
                     assert_eq!(serve(&r, &st), Ok(()), "{r:?} {s:?}");
                 } else if serve(&r, &st).is_ok() {
-                    // Only what a statement cannot show: how the key was sampled, a prepared
-                    // session, a check the session did not run. Each of those is refused at the hello.
-                    assert!(
-                        s.keygen != Keygen::Exact || s.bind != BindAt::Hello || s.check != r.check,
-                        "{r:?} {s:?} passes Commit and not the hello"
-                    );
+                    // Only what a statement cannot show: a prepared session, a check the session
+                    // did not run. Each of those is refused at the hello.
+                    assert!(s.bind != BindAt::Hello || s.check != r.check, "{r:?} {s:?} passes Commit and not the hello");
                 }
             }
         }
@@ -1075,10 +981,10 @@ mod tests {
         assert!(all.iter().all(|c| verdict(c).is_ok()));
         let policies = |f: &dyn Fn(&Request) -> bool| Request::all().filter(|r| request(r).is_ok() && f(r)).count();
         assert_eq!(policies(&|r| r.mode == Mode::Pool), 6);
-        // A joint, unchecked request: both engines, any group, both key generations, bound at the
+        // A joint, unchecked request: both engines, any group, bound at the
         // hello or by a message, the session running any check.
         let joint = Request { mode: Mode::SelfProving, shape: Shape::Joint, check: Check::Off, prover_pay: ProverPay::OnAnswer };
-        assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * 2 * 3);
+        assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * 3);
         // A prover-held tail under a check: never asking the server.
         let tail = Request { shape: Shape::ProverTail, check: Check::Tags, ..joint };
         assert!(Session::all().filter(|s| serve(&tail, s).is_ok()).all(|s| s.split == Split::ProverTail));
@@ -1113,14 +1019,7 @@ mod tests {
         }
         // A daemon serves every session the table has; a tab and an attested seat refuse by these.
         assert!(Session::all().filter(|s| session(s).is_ok()).all(|s| seat_serves(&s, SeatKind::Daemon).is_ok()));
-        let rules = [
-            Rule::BrowserTail,
-            Rule::BrowserSplitHybrid,
-            Rule::BrowserConnection,
-            Rule::BrowserPrepared,
-            Rule::BrowserOneSeat,
-            Rule::AttestedOneSeat,
-        ];
+        let rules = [Rule::BrowserTail, Rule::BrowserConnection, Rule::BrowserPrepared, Rule::BrowserOneSeat, Rule::AttestedOneSeat];
         assert!(rules.iter().all(|rule| refused.contains(rule)) && refused.len() == rules.len(), "{refused:?}");
     }
 
@@ -1169,12 +1068,8 @@ mod tests {
             (crate::statement::SPLIT_PROVER_TAIL, crate::statement::SPLIT_PROVER_TAIL_ASK)
         );
         assert_eq!(Release::ChainOrdered as u8, crate::statement::Release::ChainOrdered as u8);
-        assert_eq!(engine_byte(Engine::Asymmetric, KeyExchange::Shared), crate::statement::ENGINE_ASYMMETRIC_SHARED);
-        for b in 0..=255u8 {
-            if let Some((e, k)) = engine_of_byte(b) {
-                assert_eq!(engine_byte(e, k), b);
-            }
-        }
+        assert_eq!(Engine::Asymmetric as u8, crate::statement::ENGINE_ASYMMETRIC);
+        assert_eq!(Engine::Authenticated as u8, crate::statement::ENGINE_AUTHENTICATED);
         assert_eq!(Suite::from_id(0x1303), Some(Suite::ChaCha20Poly1305Sha256));
         assert_eq!(Suite::from_id(0x0003), None);
         for g in Group::ALL {

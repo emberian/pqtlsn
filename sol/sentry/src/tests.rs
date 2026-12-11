@@ -138,22 +138,6 @@ fn a_reading_carries_the_values() {
     assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r));
 }
 
-/// A reading from before the base program's upgrade past its layout (v11: the head 32 bytes
-/// shorter, the queries and result rows after it) carries the same values; with today's magic on
-/// that shorter head the queries do not match.
-#[test]
-fn a_reading_of_a_retired_layout_carries_the_values() {
-    let v11 = rq::RETIRED[0];
-    let mut d = good();
-    d.drain(v11.head_len..rq::HEAD_LEN);
-    d[..8].copy_from_slice(&v11.magic);
-    let at = u32::from_le_bytes(d[rq::RESULTS..rq::RESULTS + 4].try_into().unwrap()) - v11.shift() as u32;
-    d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&at.to_le_bytes());
-    assert_eq!(read(&d, Some(3600)), read(&good(), Some(3600)));
-    d[..8].copy_from_slice(&rq::MAGIC);
-    assert_ne!(read(&d, Some(3600)), read(&good(), Some(3600)));
-}
-
 #[test]
 fn every_term_of_a_reading_is_checked() {
     let base = good();

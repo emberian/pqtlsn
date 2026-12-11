@@ -108,42 +108,28 @@ pub enum Cmd {
     },
     /// Check a quote off-chain and print what it attests.
     Verify {
-        /// `tdx` (the on-chain check, here); `snp` and `nitro` are off-chain only.
-        #[arg(long, default_value = "tdx")]
-        platform: String,
-        /// tdx: the quote.
         #[arg(long)]
-        quote: Option<String>,
-        /// tdx: Intel's collateral, dcap-qvl JSON (`pqtlsn-sol tdx-collateral fetch`).
+        quote: String,
+        /// Intel's collateral, dcap-qvl JSON (`pqtlsn-sol tdx-collateral fetch`).
         #[arg(long)]
-        collateral: Option<String>,
+        collateral: String,
         #[arg(long)]
         program: String,
-        /// The cluster's genesis hash (base58 or hex); tdx: required; snp, nitro: default what the
-        /// endpoints agree on.
+        /// The cluster's genesis hash (base58 or hex).
         #[arg(long)]
-        genesis: Option<String>,
-        /// tdx: the seat's Jorts public key (40 bytes hex).
+        genesis: String,
+        /// The seat's Jorts public key (40 bytes hex).
         #[arg(long)]
-        pk: Option<String>,
-        /// tdx: Keccak-256 of the seat's ML-DSA-87 link key (32 bytes hex).
+        pk: String,
+        /// Keccak-256 of the seat's ML-DSA-87 link key (32 bytes hex).
         #[arg(long)]
-        link_key_hash: Option<String>,
+        link_key_hash: String,
         /// The check's time (Unix seconds); default now.
         #[arg(long)]
         now: Option<i64>,
-        /// tdx: `intel`, or `test` (the test PKI's throwaway root: proves plumbing, not a TEE).
+        /// `intel`, or `test` (the test PKI's throwaway root: proves plumbing, not a TEE).
         #[arg(long, default_value = "intel")]
         root: String,
-        /// snp, nitro: RPC endpoints (comma-separated, distinct hosts) to read the seat and its
-        /// document record from, at finalized.
-        #[arg(long)]
-        rpc: Option<String>,
-        /// snp, nitro: the seat (base58).
-        #[arg(long)]
-        seat: Option<String>,
-        #[command(flatten)]
-        off: crate::seat_attestation_offchain::OffchainArgs,
     },
     /// Read a seat's attestation from the chain, decoded, and whether a consumer would accept it.
     Show {
@@ -186,18 +172,9 @@ pub fn run(cmd: Cmd) -> Result<(), String> {
             let r = Registration { endpoint, pk, link_key_hash, slot, seat, create, expiry_slots, genesis, root, finalized, no_local_check };
             register(&rpc, &program, &quote, &owner, payer.as_deref(), &r)
         }
-        Cmd::Verify { platform, quote, collateral, program, genesis, pk, link_key_hash, now, root, rpc, seat, off } => match platform.as_str() {
-            "tdx" => {
-                let need = |v: Option<String>, f: &str| v.ok_or(format!("--platform tdx needs --{f}"));
-                let (quote, collateral, genesis) = (need(quote, "quote")?, need(collateral, "collateral")?, need(genesis, "genesis")?);
-                verify_tdx(&quote, &collateral, &program, &genesis, &need(pk, "pk")?, &need(link_key_hash, "link-key-hash")?, now, &root)
-            }
-            // P-384: off-chain only, through the seat's document record.
-            "snp" | "nitro" => {
-                crate::seat_attestation_offchain::run(&platform, rpc.as_deref(), &program, genesis.as_deref(), seat.as_deref(), now, &off)
-            }
-            p => Err(format!("--platform {p}: tdx, snp or nitro")),
-        },
+        Cmd::Verify { quote, collateral, program, genesis, pk, link_key_hash, now, root } => {
+            verify_tdx(&quote, &collateral, &program, &genesis, &pk, &link_key_hash, now, &root)
+        }
         Cmd::Show { rpc, program, seat, genesis } => show(&rpc, &program, &seat, genesis.as_deref()),
     }
 }
@@ -277,12 +254,12 @@ fn quote(
     };
     let lkh = link_key_hash_of(&link);
     let rd = pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh, &slot_hash);
-    let r = pqtlsn_attest::tsm::report(&rd).map_err(|e| format!("configfs-tsm: {e}"))?;
+    let quote = pqtlsn_attest::tsm::report(&rd).map_err(|e| format!("configfs-tsm: {e}"))?;
     let tmp = format!("{out}.tmp");
-    std::fs::write(&tmp, &r.blob).and_then(|()| std::fs::rename(&tmp, out)).map_err(|e| format!("{out}: {e}"))?;
+    std::fs::write(&tmp, &quote).and_then(|()| std::fs::rename(&tmp, out)).map_err(|e| format!("{out}: {e}"))?;
     println!(
         "{}",
-        json!({"quote": out, "bytes": r.blob.len(), "provider": format!("{:?}", r.provider), "jorts_pk": hex::encode(pk),
+        json!({"quote": out, "bytes": quote.len(), "jorts_pk": hex::encode(pk),
                "link_key_hash": hex::encode(lkh), "slot": slot, "slot_hash": hex::encode(slot_hash), "report_data": hex::encode(rd)})
     );
     Ok(())

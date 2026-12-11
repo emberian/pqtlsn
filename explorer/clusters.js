@@ -1,16 +1,24 @@
-// The clusters the explorer reads, and each program's id there. Devnet's sol-pqtlsn program, mint
-// and genesis are the seat page's (seat/web/chain.js CLUSTERS.devnet; test/clusters.test.mjs checks
-// they agree). A program with no id here is shown as not deployed on that cluster.
+// The clusters the site knows, and each program's id there: the explorer reads them, the seat page
+// (seat/web/chain.js) and the demo pages (sol/apps/lib/chain.js) sign to them. `wallet` is the
+// Wallet Standard chain a wallet is asked for. A program with no id here is not deployed on that
+// cluster, and nothing is signed to it.
 
 export const CLUSTERS = {
   // Mainnet: crates/pqtlsn-sol-wire/src/cluster.rs MAINNET (test/sources.test.mjs checks); no
   // program is deployed there yet.
   mainnet: {
     label: "Solana mainnet (not deployed yet)",
-    // No default endpoint: Solana's public mainnet endpoint refuses requests from web pages
-    // (seat/web/chain.js); a reader enters one that serves browsers.
+    // No default endpoint: api.mainnet-beta.solana.com (cluster.rs's, for the CLI) refuses a
+    // request that carries a web page's Origin (HTTP 403 in Chromium, 415 to curl; 2026-12-10).
     rpc: "",
+    rpcNote: "Solana's public mainnet endpoint refuses requests from web pages: enter one that serves browsers.",
     genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    wallet: "solana:mainnet",
+    // Once a program is deployed here, the seat page sends only after the visitor accepts this (the
+    // CLI's --mainnet-public-and-upgradeable).
+    upgradeAuthority: "9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB",
+    notice: "Experimental; upgradeable by its author (9WzXc4Rn…); use at your own risk; every response is public.",
+    walletNotice: "Signing with a wallet extension on this page has not been tested with a real wallet yet.",
     mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
     decimals: 6,
     programs: { sol: null, consumer: null, sentry: null, escrow: null, lockfile: null, feeds: null },
@@ -19,6 +27,8 @@ export const CLUSTERS = {
     label: "Solana devnet (the demo deployment)",
     rpc: "https://api.devnet.solana.com",
     genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+    wallet: "solana:devnet",
+    faucet: "https://faucet.solana.com",
     mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB",
     decimals: 6,
     programs: {
@@ -34,6 +44,8 @@ export const CLUSTERS = {
     label: "a validator on this machine",
     rpc: "http://127.0.0.1:8899",
     genesis: null,
+    wallet: "solana:localnet",
+    airdrop: true,
     mint: null,
     decimals: 6,
     programs: { sol: null, consumer: null, sentry: null, escrow: null, lockfile: null, feeds: null },

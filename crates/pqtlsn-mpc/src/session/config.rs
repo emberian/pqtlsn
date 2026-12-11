@@ -1,5 +1,5 @@
 //! A session's configuration: who takes part ([`Mode`]), how the stages are
-//! evaluated ([`Engine`], [`Keygen`]), and [`Config::check`]: its parameters, and its combination of
+//! evaluated ([`Engine`]), and [`Config::check`]: its parameters, and its combination of
 //! settings as the one table every component shares decides it ([`pqtlsn_sol_wire::combos`]).
 
 use super::*;
@@ -76,8 +76,7 @@ impl Engine {
         match self {
             Self::Authenticated => 1,
             Self::Asymmetric => 2,
-            // 3 and 4 are the split-hybrid key exchange under the first two
-            // (`crate::split_hybrid::KeyExchange::engine_byte`).
+            // 3 and 4 retired (the split-hybrid key exchange under the first two).
             Self::Resumption => 5,
         }
     }
@@ -103,7 +102,6 @@ pub struct Config {
     pub seal_links: bool,
     /// Size the offline preprocessing for request records up to this many plaintext bytes.
     pub max_request_len: usize,
-    pub keygen: Keygen,
     /// The application context: opaque bytes every party holds before key generation (in the
     /// two-process mode, in the hello, before any protocol message), signed in the
     /// [`crate::quorum::Statement`]. A layer above may require a session to be registered under
@@ -116,10 +114,6 @@ pub struct Config {
     /// 3, `crate::triple::bucket_size`). Default [`crate::triple::RHO`] = 40. The garble-then-prove
     /// engines make no triples, and [`Config::check`] refuses another value under them.
     pub rho: u32,
-    /// Who holds the key-exchange secret: shared among all parties (default), or, for
-    /// `X25519MLKEM768` with two parties, ML-KEM-768 at the prover and X25519 at the notary
-    /// ([`crate::split_hybrid`]). Named in the signed engine byte.
-    pub key_exchange: KeyExchange,
     /// Where request bytes are encrypted ([`crate::keyupdate`]). With a split, `max_request_len`
     /// sizes only the part through the last private byte. The seats sealing the tail unchecked
     /// ([`RequestSplit::KeyUpdate`]) are refused in the two-party mode, and in a quorum unless
@@ -258,22 +252,6 @@ impl ResponseCheck {
     }
 }
 
-/// How the ML-KEM secret and error vectors are sampled.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Keygen {
-    /// `CBD_2` inside the sharing: every party contributes uniform bits, the joint bits are their
-    /// XOR, and one garbled stage converts each coefficient to additive shares modulo `q`
-    /// ([`gadgets::cbd2_to_additive`]). The key has exactly the FIPS 203 distribution for any
-    /// number of parties, and so the FIPS 203 decryption-failure rate.
-    Exact,
-    /// Two parties only: each samples `CBD_1` itself and the sum is `CBD_2` exactly, with no
-    /// MPC. The price is that each party's view of the secret is the other's `CBD_1` share: an
-    /// MLWE instance with `eta = 1`, core-SVP (Kyber security-estimates scripts) classical /
-    /// quantum 164 / 149 for ML-KEM-768 (181 / 164 with `CBD_2`) and 231 / 210 for ML-KEM-1024
-    /// (253 / 230). Every outside observer still faces the full `CBD_2` secret.
-    SplitCbd1,
-}
-
 impl Config {
     #[must_use]
     pub const fn new(group: NamedGroup, suite: CipherSuite, mode: Mode) -> Self {
@@ -284,10 +262,8 @@ impl Config {
             engine: Engine::Authenticated,
             seal_links: true,
             max_request_len: 256,
-            keygen: Keygen::Exact,
             context: [0; 32],
             rho: crate::triple::RHO,
-            key_exchange: KeyExchange::Shared,
             request_split: RequestSplit::Joint,
             wire_seat: None,
             release: ReleaseOrder::Relayed,
@@ -312,10 +288,6 @@ impl Config {
                 Engine::Asymmetric => combos::Engine::Asymmetric,
                 Engine::Resumption => combos::Engine::Resumption,
             },
-            key_exchange: match self.key_exchange {
-                KeyExchange::Shared => combos::KeyExchange::Shared,
-                KeyExchange::SplitHybrid => combos::KeyExchange::SplitHybrid,
-            },
             suite: match self.suite {
                 CipherSuite::Aes128GcmSha256 => combos::Suite::Aes128GcmSha256,
                 CipherSuite::Aes256GcmSha384 => combos::Suite::Aes256GcmSha384,
@@ -332,10 +304,6 @@ impl Config {
             },
             split: combos::Split::from_byte(self.request_split.id()).expect("every request split has its byte in the table"),
             binding: if self.wire_seat.is_some() { combos::Binding::Seat } else { combos::Binding::Prover },
-            keygen: match self.keygen {
-                Keygen::Exact => combos::Keygen::Exact,
-                Keygen::SplitCbd1 => combos::Keygen::SplitCbd1,
-            },
             release: match self.release {
                 ReleaseOrder::Relayed => combos::Release::Relayed,
                 ReleaseOrder::ChainOrdered => combos::Release::ChainOrdered,

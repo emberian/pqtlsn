@@ -48,21 +48,19 @@ pub mod attested;
 pub mod attested_policy {
     use super::attested::AttestWant;
 
-    pub const MAGIC: [u8; 8] = *b"PQSLCAP2";
+    pub const MAGIC: [u8; 8] = *b"PQSLCAP3";
     pub const ROOT: usize = 8; // 32
     pub const MIN_TCB_DATE: usize = 40; // i64
     pub const CLASSICAL_UNTIL: usize = 48; // i64
-                                           // 56..64 retired (two ages measured against the clock, which an answer does not have): zero
-                                           // in a policy set by this build, and read by nothing.
-    pub const MIN_TCB_EVAL: usize = 64; // u32
-    pub const UP_TO_DATE_ONLY: usize = 68; // u8
+    pub const MIN_TCB_EVAL: usize = 56; // u32
+    pub const UP_TO_DATE_ONLY: usize = 60; // u8
     /// How many of each list are set.
-    pub const N_MEASUREMENTS: usize = 69; // u8
-    pub const N_ADVISORIES: usize = 70; // u8
-    pub const N_FMSPCS: usize = 71; // u8
-    pub const N_PPID_HASHES: usize = 72; // u8
-    pub const N_MROWNERS: usize = 73; // u8, then 6 bytes zero
-    pub const MEASUREMENTS: usize = 80; // MAX_MEASUREMENTS × 32
+    pub const N_MEASUREMENTS: usize = 61; // u8
+    pub const N_ADVISORIES: usize = 62; // u8
+    pub const N_FMSPCS: usize = 63; // u8
+    pub const N_PPID_HASHES: usize = 64; // u8
+    pub const N_MROWNERS: usize = 65; // u8, then 6 bytes zero
+    pub const MEASUREMENTS: usize = 72; // MAX_MEASUREMENTS × 32
     pub const ADVISORIES: usize = MEASUREMENTS + 32 * MAX_MEASUREMENTS; // MAX_ADVISORIES × u16
     pub const FMSPCS: usize = ADVISORIES + 2 * MAX_ADVISORIES; // MAX_PINS × 6
     pub const PPID_HASHES: usize = FMSPCS + 6 * MAX_PINS; // MAX_PINS × 32
@@ -121,8 +119,7 @@ pub mod attested_policy {
 
     /// The policy account's bytes ([`LEN`]) for `InitAttested` data `d` ([`init_data`]). `None`
     /// unless `d` is exactly its fixed part and the lists its counts name, each within its
-    /// maximum, with at least one measurement, a boolean that is 0 or 1 and zero padding (the
-    /// retired bytes included).
+    /// maximum, with at least one measurement, a boolean that is 0 or 1 and zero padding.
     #[must_use]
     pub fn account(d: &[u8]) -> Option<[u8; LEN]> {
         let at = |o: usize| o - ROOT;
@@ -130,7 +127,7 @@ pub mod attested_policy {
         let n = |o: usize, max: usize| Some(usize::from(fixed[at(o)])).filter(|&n| n <= max);
         let (nm, na) = (n(N_MEASUREMENTS, MAX_MEASUREMENTS)?, n(N_ADVISORIES, MAX_ADVISORIES)?);
         let (nf, np, no) = (n(N_FMSPCS, MAX_PINS)?, n(N_PPID_HASHES, MAX_PINS)?, n(N_MROWNERS, MAX_PINS)?);
-        let mut padding = fixed[at(CLASSICAL_UNTIL) + 8..at(MIN_TCB_EVAL)].iter().chain(&fixed[at(N_MROWNERS) + 1..]);
+        let mut padding = fixed[at(N_MROWNERS) + 1..].iter();
         if nm == 0 || fixed[at(UP_TO_DATE_ONLY)] > 1 || padding.any(|&b| b != 0) {
             return None;
         }
@@ -718,7 +715,7 @@ mod tests {
             assert_eq!(account.len(), P::LEN);
             assert_eq!(P::Policy::read(&account).unwrap().want(), w);
         }
-        assert_eq!(P::LEN, 396);
+        assert_eq!(P::LEN, 388);
     }
 
     #[test]
@@ -751,10 +748,6 @@ mod tests {
         let mut pad = d;
         pad[at(P::MEASUREMENTS) - 1] = 1;
         assert!(P::account(&pad[..n]).is_none());
-        // The retired ages: a policy that names one is another build's, refused.
-        let mut age = d;
-        age[at(P::CLASSICAL_UNTIL) + 8] = 1;
-        assert!(P::account(&age[..n]).is_none());
         // Lists longer than the account holds are refused when the data is made.
         let five = [[0u8; 32]; 5];
         assert!(P::init_data(&AttestWant { measurements: &five, ..full() }, &mut d).is_none());

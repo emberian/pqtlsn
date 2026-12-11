@@ -247,7 +247,7 @@ fn reading(sentry: &AccountView, art: &AccountView, request: &AccountView, now: 
     // other account the program owns (a buffer, a seat) is taken for one.
     {
         use account::request as rq;
-        if rq::layout(&r).is_none() {
+        if !rq::is_request(&r) {
             return Err(no(refuse::NOT_REQUEST));
         }
         let at = Address::create_program_address(
