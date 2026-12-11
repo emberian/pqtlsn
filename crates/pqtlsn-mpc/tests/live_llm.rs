@@ -152,7 +152,7 @@ fn mpc(engine: Engine) {
         let mut s = Session::new(cfg, policy(api.host)).unwrap();
         let n = run(&mut s, api, direct(api), 1);
         let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap().verify().unwrap();
-        println!("  receipt verifies: engine {:?}, http {:?}, close_notify {:?}\n{}", v.engine, v.http, v.close_notify, s.report());
+        println!("  receipt verifies: engine {:?}, http {:?}, close_notify {:?}\n{}", v.engine(), v.http, v.close_notify, s.report());
     }
 }
 
@@ -185,6 +185,6 @@ fn live_llm_apis_relayed_quorum_key_update_split() {
         let n = run(&mut s, api, std::net::TcpStream::connect(addr).unwrap(), 3);
         let _ = relay.join();
         let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap().verify().unwrap();
-        println!("  receipt verifies: binding {:?}, http {:?}, close_notify {:?}\n{}", v.request_binding, v.http, v.close_notify, s.report());
+        println!("  receipt verifies: binding {:?}, http {:?}, close_notify {:?}\n{}", v.request_binding(), v.http, v.close_notify, s.report());
     }
 }

@@ -11,12 +11,18 @@
 //! * [`merkle`] and [`records`]: the commitment to a direction's TLS records, a Merkle tree whose
 //!   leaves are each record's header-and-tag and its 64-byte ciphertext chunks, built and checked
 //!   in one pass from record 0 with a fixed-size frontier.
+//! * [`statement`]: `pqtlsn/statement` v1, what the seats sign, in its three kinds.
+//! * [`table`]: which sessions exist, the one table the session, the seat and the prover decide by.
+//! * [`check`]: the response check's commit rule.
 
 #![no_std]
 
+pub mod check;
 pub mod digest;
 pub mod merkle;
 pub mod records;
+pub mod statement;
+pub mod table;
 
 /// Keccak-256 with the legacy `0x01` padding over the concatenation of `parts`. It is not
 /// SHA3-256, which pads with `0x06`.

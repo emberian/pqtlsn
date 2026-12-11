@@ -24,11 +24,11 @@ from Lean together with proofs that they compute what the standards specify.
 **pqtlsn and sol-pqtlsn are separate projects.** pqtlsn, the notary, has nothing to do with Solana: its
 receipts are checked by anyone with `pqtlsn verify` and the seats' keys. sol-pqtlsn, a set of Solana programs
 that ask an HTTPS API a question and decrypt the answer on-chain, is built on the notary and shares this
-repository for convenience. It has its own section below and its own documents (`docs/`, `sol/`). Its
-session-side code sits in four modules of `pqtlsn-mpc`: `chain` (an optional release order,
-`ReleaseOrder::ChainOrdered`, in which the seat reads a commitment on a cluster before it releases),
-`sol` and `soltx`, with the seat's on-chain Jorts key held beside its ML-DSA identity (`identity`). A session
-that uses none of them reads and writes no chain.
+repository for convenience. It has its own section below and its own documents (`docs/`, `sol/`). The notary
+knows it only through one seam, `pqtlsn_mpc::release` (the deferred release order,
+`pqtlsn_wire::table::Release::Deferred`, in which the seat waits for an application's commitment to the
+response before it releases); everything that reads or writes a chain lives under `sol/`, and no notary crate
+depends on it (`ci/separation.sh -p pqtlsn-mpc`).
 
 ## What is here
 
@@ -194,9 +194,9 @@ request's seat account names.
 
 ## What a receipt says
 
-A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/2`) carries the bytes the seats
-signed, a fixed-width statement (`H_C`, defined in `pqtlsn-sol-wire` because sol-pqtlsn's program reads the
-same bytes) followed by the values it
+A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/3`) carries the bytes the seats
+signed, a fixed-width statement (`pqtlsn/statement` v1, `pqtlsn_wire::statement`, in one of three kinds: a
+shared handshake released relayed or deferred, or a partitioned resumption) followed by the values it
 digests: the session, the quorum shape, the evaluation core and key-exchange mode, the seat holding the server
 connection (or none), an optional application context fixed before key generation, the server name, a time
 each seat checked against its own clock, the hello and handshake transcript hashes, the server handshake
@@ -205,7 +205,7 @@ it (public bytes, and where the hidden bytes are and of what class), Keccak Merk
 and response records (each record's header and tag and its 64-byte chunks), and a Keccak commitment to the
 server application traffic secret. A seat signs only a statement equal to the one it computes itself.
 `pqtlsn verify receipt.pqtlsn --pin <seat 0 key digest> --pin <seat 1 key digest> ..` (every seat, in seat
-order) checks it, and can re-validate the certificate chain under the verifier's own roots. A chain-ordered
+order) checks it, and can re-validate the certificate chain under the verifier's own roots. A deferred
 receipt's statement names no response: with `--rpc <endpoints>` (and `--program <id>`) `verify` reads the request
 account the statement names, checks that it committed this statement and was released, and that the carried
 records are the buffer it sealed, and then opens the response; without it the response is reported unbound

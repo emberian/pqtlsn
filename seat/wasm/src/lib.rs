@@ -12,10 +12,11 @@
 //!
 //! **Chain-ordered** (the arguments name RPC endpoints): the page first creates this seat's
 //! account on-chain from the Jorts key [`seat_keygen`] reports, owned by the page's Solana key
-//! (`owner=`). The seat then serves only a session whose request account (in the prover's hello)
-//! is claimed, open, of the watched program, pays at least `min_seat_fee=`, and names a seat that
-//! holds this seat's Jorts key and owner (`pqtlsn_sol_seat::chain::ChainSeat`): a request that does not
-//! name this tab's seat is refused before any work. It reads the chain itself from the endpoints
+//! (`owner=`). The seat then serves only a session whose request account (named in the prover's
+//! admission block, `pqtlsn_sol_wire::context::Admission`) is claimed, open, of the watched
+//! program, pays at least `min_seat_fee=`, names a seat that holds this seat's Jorts key and owner,
+//! and whose context is that request's (`pqtlsn_sol_seat::chain::ChainSeat`, a browser seat in
+//! sol-pqtlsn's table): a request that does not name this tab's seat is refused before any work. It reads the chain itself from the endpoints
 //! the user chose (never from the prover), waits for the submitter's commitment, and hands the
 //! signed `Release` instruction to the page ([`HostReleaser`]), which signs the transaction with
 //! the user's wallet and sends it; the seat watches the account until the release shows.
@@ -33,7 +34,9 @@
 //!   (repeatable, distinct hosts), `program=<base58>`, `owner=<base58>`, optional
 //!   `genesis=<base58>` (default: what the endpoints agree on), `commitment=confirmed|finalized`
 //!   (default confirmed), `min_seat_fee=<DREGG base units>` (default 0), `timeout_s=<n>` (how long
-//!   to wait for the commitment and the release; default 300), `poll_ms=<n>` (default 500).
+//!   to wait for the commitment and the release; default 300), `poll_ms=<n>` (default 500);
+//!   `transport=webtransport|wss|relay` (default webtransport): the carried link the page reached
+//!   the prover over, which the notary's table judges the session by (the three carry alike).
 //! * `seat_create_seat(owner_ptr, genesis_ptr, expiry_slot) -> len`: the data of the program's
 //!   `CreateSeat` for this instance's Jorts key (owner and genesis: 32 bytes each at the pointers;
 //!   `pqtlsn_sol_wire::ix::CREATE_SEAT`) and the digest that seeds the seat's address
@@ -59,7 +62,9 @@ use pqtlsn_mpc::remote::{serve_notary_link_under, NotaryConfig, NotaryLimits};
 use pqtlsn_mpc::session::Engine;
 use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainSeat, Cluster, Commitment, Releaser, RpcChain};
 use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat};
+use pqtlsn_sol_wire::policy::SeatKind;
 use pqtlsn_tls::flight::FlightPolicy;
+use pqtlsn_wire::table::{Release, Transport};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
@@ -126,6 +131,7 @@ struct ChainArgs {
 struct Args {
     servers: Vec<String>,
     engines: Vec<Engine>,
+    transport: Transport,
     chain: Option<ChainArgs>,
 }
 
@@ -134,7 +140,7 @@ fn b58_32(what: &str, v: &str) -> Result<[u8; 32], String> {
 }
 
 fn parse_args(text: &str) -> Result<Args, String> {
-    let mut a = Args { servers: Vec::new(), engines: Vec::new(), chain: None };
+    let mut a = Args { servers: Vec::new(), engines: Vec::new(), transport: Transport::WebTransport, chain: None };
     let (mut rpc, mut program, mut genesis, mut owner) = (Vec::new(), None, None, None);
     let (mut commitment, mut min_seat_fee, mut timeout_s, mut poll_ms) = (Commitment::Confirmed, 0, 300, 500);
     let num = |k: &str, v: &str| v.parse::<u64>().map_err(|_| format!("{k}= is not a number"));
@@ -143,6 +149,9 @@ fn parse_args(text: &str) -> Result<Args, String> {
             Some(("server", v)) => a.servers.push(v.to_string()),
             Some(("engine", "asymmetric")) => a.engines.push(Engine::Asymmetric),
             Some(("engine", "authenticated")) => a.engines.push(Engine::Authenticated),
+            Some(("transport", "webtransport")) => a.transport = Transport::WebTransport,
+            Some(("transport", "wss")) => a.transport = Transport::Wss,
+            Some(("transport", "relay")) => a.transport = Transport::Relay,
             Some(("rpc", v)) => rpc.push(v.to_string()),
             Some(("program", v)) => program = Some(b58_32("program", v)?),
             Some(("genesis", v)) => genesis = Some(b58_32("genesis", v)?),
@@ -181,14 +190,19 @@ fn parse_args(text: &str) -> Result<Args, String> {
 /// the user's wallet and sends. It returns once the page has it; what decides whether the release
 /// landed is the request account, which `pqtlsn_sol_seat::chain::post_until_seen` reads from the
 /// user's endpoints, handing the page the same signed release again until it shows (the page
-/// sends a repeat only once the earlier transaction has failed or expired).
-struct HostReleaser;
+/// sends a repeat only once the earlier transaction has failed or expired). It keeps the request
+/// it released for, which the report names (the session's context is a hash and names none).
+#[derive(Default)]
+struct HostReleaser {
+    released: Mutex<Option<[u8; 32]>>,
+}
 
 impl Releaser for HostReleaser {
     fn release(&self, request: &[u8; 32], masked: &[u8; 32], sig: &[u8]) -> MpcResult<()> {
         let sig: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.try_into().map_err(|_| MpcError::Malformed("Jorts release signature"))?;
         let mut data = [0u8; pqtlsn_sol_wire::ix::RELEASE_LEN];
         let n = pqtlsn_sol_wire::ix::release(&mut data, masked, sig).ok_or(MpcError::Malformed("release instruction"))?;
+        *self.released.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*request);
         pqtlsn_host::release(request, &data[..n]);
         Ok(())
     }
@@ -230,7 +244,7 @@ fn keys() -> Arc<Keys> {
 }
 
 /// The chain this seat reads, from the user's endpoints; its releases signed by `release_key`.
-fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>) -> MpcResult<ChainSeat> {
+fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>, releaser: Arc<HostReleaser>) -> MpcResult<ChainSeat> {
     let endpoints: Vec<&str> = c.rpc.iter().map(String::as_str).collect();
     let genesis = match c.genesis {
         Some(g) => g,
@@ -245,10 +259,11 @@ fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>) -> MpcResult<ChainSeat
         endpoints.len()
     ));
     Ok(ChainSeat {
+        kind: SeatKind::Browser,
         view: Arc::new(view),
         poll: c.poll,
         timeout: c.timeout,
-        releaser: Arc::new(HostReleaser),
+        releaser,
         owner: c.owner,
         min_seat_fee: c.min_seat_fee,
         release_key,
@@ -266,7 +281,8 @@ fn serve(link: u32, args: &str) -> String {
     let identity = k.identity.clone();
     let key_sha3 = hex(&sha3_256(&Identity::public_key(&*identity)));
     let jorts_pk = hex(&k.release_key.public_key());
-    let deferred = match args.chain.as_ref().map(|c| chain_seat(c, k.release_key.clone())).transpose() {
+    let releaser = Arc::new(HostReleaser::default());
+    let deferred = match args.chain.as_ref().map(|c| chain_seat(c, k.release_key.clone(), releaser.clone())).transpose() {
         Ok(c) => c.map(|c| Arc::new(c) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>),
         Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_str(&format!("chain: {e}"))),
     };
@@ -280,9 +296,10 @@ fn serve(link: u32, args: &str) -> String {
         }),
         engines: args.engines.clone(),
         identity: identity.clone(),
-        // A tab: what the table says no browser seat serves is refused by the table's rule
-        // (`combos::seat_serves`); it has no switches of its own to turn on.
-        limits: NotaryLimits { deferred, kind: pqtlsn_sol_wire::combos::SeatKind::Browser, ..NotaryLimits::default() },
+        // A tab: reached over a carried link, which the notary's table judges the session by
+        // (`pqtlsn_wire::table::carried`); the rest is the default limits, with no switches to
+        // turn on. Its chain rule is a browser seat's (`pqtlsn_sol_wire::policy::seat_serves`).
+        limits: NotaryLimits { deferred, transport: args.transport, ..NotaryLimits::default() },
     };
     let started = Instant::now();
     // A prover that stops talking frees the tab at a deadline, as it frees a daemon's thread.
@@ -305,8 +322,8 @@ fn serve(link: u32, args: &str) -> String {
         }
         Ok(report) => {
             let _ = write!(out, ",\"ok\":true,\"engine\":{}", json_str(&format!("{:?}", report.cfg.engine)));
-            if report.cfg.release == pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered {
-                let _ = write!(out, ",\"request\":\"{}\"", base58(&report.cfg.context));
+            if let Some(request) = *releaser.released.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                let _ = write!(out, ",\"request\":\"{}\"", base58(&request));
             }
             match report.signed {
                 None => out.push_str(",\"signed\":false}"),
@@ -317,7 +334,7 @@ fn serve(link: u32, args: &str) -> String {
                         out,
                         ",\"signed\":true,\"statement_digest\":\"{}\",\"jorts_used\":{}}}",
                         pqtlsn_mpc::quorum::statement_digest(&m).map(|d| hex(&d)).unwrap_or_default(),
-                        report.cfg.release == pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered,
+                        report.cfg.release == Release::Deferred,
                     );
                 }
             }

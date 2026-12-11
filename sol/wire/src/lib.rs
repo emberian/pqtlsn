@@ -9,12 +9,14 @@
 //! permutation in `pqtlsn_crypto::keccak::Keccak256`, the syscall on-chain), so host and program run
 //! the same encoders.
 //!
-//! * [`statement`]: the fixed-width statement the seats sign (ML-DSA-87 over its bytes for
-//!   verifiers off-chain, Jorts Everyday80 over its Keccak-256 digest for the program).
-//! * [`release`]: what the seat signs to release its masked secret.
-//! * [`combos`]: which combinations of a request's policy, its session and its deployment exist,
-//!   and for every other who refuses it, where, and with which message: the one table every
-//!   component decides by.
+//! * [`context`]: the 32 bytes a session for a request signs as its context
+//!   (`pqtlsn_wire::statement::Core::context`), and the prover's admission block for the seat.
+//! * [`release`]: what the seat signs with its Jorts Everyday80 key to release its masked secret,
+//!   naming the notary's statement by its Keccak-256 digest.
+//! * [`policy`]: which combinations of a request's policy, a session the notary's table
+//!   (`pqtlsn_wire::table`) accepts and its deployment exist, and for every other who refuses it,
+//!   where, and with which message: the one table every sol-pqtlsn component decides by.
+//! * [`account`], [`ix`]: the program's accounts and instructions.
 //! * [`cluster`]: the Solana clusters the clients know by name, and mainnet's notice.
 //! * [`jorts`]: the Everyday80 one-time-signature-under-a-Merkle-tree verifier.
 
@@ -23,11 +25,11 @@
 pub mod account;
 pub mod attest;
 pub mod cluster;
-pub mod combos;
+pub mod context;
 pub mod ix;
 pub mod jorts;
+pub mod policy;
 pub mod release;
-pub mod statement;
 
 /// A Solana address from its base58 text, at compile time where it is a constant (a malformed one
 /// fails the build): the programs' fixed ids, mints and build settings.

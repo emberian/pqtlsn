@@ -15,10 +15,10 @@
 
 use crate::chain::{wait_committed, ChainView, Committer, Releaser};
 use pqtlsn_mpc::error::{MpcError, Result};
-use pqtlsn_mpc::quorum::{signed_part, statement_digest, ReleaseOrder, SignedMessage};
+use pqtlsn_mpc::quorum::{signed_part, statement_digest, SignedMessage};
 use pqtlsn_mpc::receipt::Receipt;
 use pqtlsn_sol_wire::jorts::SIG_LEN;
-use pqtlsn_sol_wire::statement::STATEMENT_LEN;
+use pqtlsn_wire::statement::{Kind, SHARED_LEN as STATEMENT_LEN};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,7 +92,7 @@ pub fn write_commit(dir: &Path, statement: &[u8; STATEMENT_LEN], records: &[Vec<
 /// The prover's session directory from a chain-ordered receipt.
 pub fn write_session(dir: &Path, receipt: &Receipt) -> Result<Vec<PathBuf>> {
     let m = SignedMessage::parse(&receipt.signed_message)?;
-    if m.statement.release != ReleaseOrder::ChainOrdered {
+    if m.statement.kind() != Kind::SharedDeferred {
         return Err(MpcError::Refused("the receipt is not for chain-ordered release"));
     }
     // What `pqtlsn-sol open` streams: the pad went on-chain with the commitment.
@@ -159,8 +159,15 @@ pub struct FileCommitter {
 }
 
 impl Committer for FileCommitter {
-    fn commit(&self, statement: &[u8; STATEMENT_LEN], _resp_commit: &[u8; 32], records: &[Vec<u8>], pad: &[u8; 32], salt: &[u8; 32]) -> Result<()> {
-        let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
+    fn commit(
+        &self,
+        request: &[u8; 32],
+        statement: &[u8; STATEMENT_LEN],
+        _resp_commit: &[u8; 32],
+        records: &[Vec<u8>],
+        pad: &[u8; 32],
+        salt: &[u8; 32],
+    ) -> Result<()> {
         write_commit(&self.dir, statement, records, pad, salt)?;
         if let Some(cmd) = &self.submit {
             let ok = std::process::Command::new("sh")
@@ -174,8 +181,8 @@ impl Committer for FileCommitter {
                 return Err(MpcError::Refused("the commit command failed"));
             }
         }
-        let digest = statement_digest(statement).expect("a whole statement");
-        wait_committed(&*self.view, &w.request_account, &digest, self.poll, self.timeout).map(|_| ())
+        let digest = statement_digest(statement).ok_or(MpcError::Malformed("statement"))?;
+        wait_committed(&*self.view, request, &digest, self.poll, self.timeout).map(|_| ())
     }
 }
 
@@ -274,7 +281,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(STATEMENT_FILE)).unwrap(), st);
         let file = std::fs::read(dir.join(RECORDS_FILE)).unwrap();
         let on_chain = pqtlsn_wire::Keccak::hash(&Keccak256, &file);
-        assert_eq!(Some(on_chain), pqtlsn_mpc::quorum::chain_response_commitment(&records));
+        assert_eq!(Some(on_chain), pqtlsn_mpc::quorum::deferred_response_commitment(&records));
         // A cut-short file is refused, not read as fewer records.
         let mut cut = records.concat();
         cut.pop();

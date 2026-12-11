@@ -15,6 +15,7 @@ pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
 pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 pqtlsn-host = { path = "../../crates/pqtlsn-host" }
+pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../../sol/wire" }
 # The chain-ordered seat's rule and release key.
 pqtlsn-sol-seat = { path = "../../sol/seat-lib" }

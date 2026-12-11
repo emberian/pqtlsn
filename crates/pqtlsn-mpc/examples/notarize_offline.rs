@@ -46,8 +46,8 @@ fn main() {
     println!(
         "receipt: {} bytes, engine {:?} (peek resistant: {}), {} of {} seats signed, server {}, close_notify {:?}, HTTP {:?}",
         bytes.len(),
-        v.engine,
-        v.peek_resistant,
+        v.engine(),
+        v.peek_resistant(),
         v.signers.len(),
         v.seats,
         v.statement.server_name,

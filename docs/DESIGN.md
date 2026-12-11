@@ -28,7 +28,7 @@ code disagree, the code is right and the document is the bug.
 ## 1. The base: what a session gives the chain
 
 A sol-pqtlsn session is a two-party pqtlsn session (`notarize-2pc`) between a **prover** and one **seat**, with
-the release order `ChainOrdered` (`pqtlsn_mpc::chain`). From the notary it takes:
+the release order `Deferred` (`pqtlsn_wire::table::Release`, the seam `pqtlsn_mpc::release`). From the notary it takes:
 
 - **The shared client.** The ML-KEM key is generated and decapsulated on shares; the handshake and key schedule run
   inside the computation. The seat checks the certificate chain, `CertificateVerify` and `Finished` itself.
@@ -39,10 +39,11 @@ the release order `ChainOrdered` (`pqtlsn_mpc::chain`). From the notary it takes
   `mask_eval` and `padCommit_eval`) gives the seat `SATS_0 ⊕ pad`, where `SATS_0` is the server application traffic
   secret and the pad is the prover's, and gives both parties `sats_commit` (Keccak) and
   `pad_commit = Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)`. Before the release nobody holds `SATS_0`.
-- **The statement `H_C`.** 482 bytes, tag `sol-pqtlsn/C/v6` (`pqtlsn_sol_wire::statement`): the session, the
-  server's name and key, the transcript, the request template and request-record commitment, `sats_commit`, the
-  engine, the program, cluster, request account and submitter, `pad_commit`, and a digest of the seat's ML-DSA-87
-  key. It names no response.
+- **The statement `H_C`.** The notary's `pqtlsn/statement` v1, kind 2 (deferred release), 355 bytes
+  (`pqtlsn_wire::statement`): the session, the server's name and key, the transcript, the request template and
+  request-record commitment, `sats_commit`, the engine, `pad_commit`, a digest of the seat's ML-DSA-87 key, and the
+  32-byte context, which sol-pqtlsn sets to `Keccak-256("sol-pqtlsn/context/v1" ‖ program ‖ genesis ‖ request ‖
+  submitter)` (`pqtlsn_sol_wire::context`). It names no response.
 - **Two engines**, recorded in the statement:
   - *authenticated*: nobody on the prover's side can read the response before it is committed;
   - *asymmetric* (garble-then-prove): a deviating prover can learn the keys early. It cannot fabricate a response:
@@ -202,7 +203,8 @@ sends the transaction.
 - **Off-chain receipts:** ML-DSA-87 over `H_C`, only a statement equal to the one it computed. `pqtlsn verify`
   refuses a receipt whose carried key does not hash to the digest in it.
 - **On-chain releases:** Jorts Everyday80 (868 bytes) over
-  `Keccak-256("sol-pqtlsn/release/v2" ‖ program ‖ request ‖ D ‖ R ‖ n_records ‖ masked)`
+  `Keccak-256("sol-pqtlsn/release/v3" ‖ program ‖ request ‖ D ‖ R ‖ n_records ‖ masked)`, `D` the Keccak-256 of the
+  statement's 355 bytes
   (`pqtlsn_sol_wire::release::SeatRelease`). The program rebuilds the digest from the stored commitment, so a
   signature made for one commitment opens no other, and it takes the release only if `masked ⊕ pad` opens
   `sats_commit` (`release::open`); a release that does not lands nothing.
@@ -325,7 +327,7 @@ pass. A seat caught by the MAC fails every record of the session; the batching a
 error. A seat can only make the check fail, never pass a record that fails. The prover commits only
 what its commit rule admits: handshake and application-data records through the first `close_notify`, none padded,
 none failing its tag, and under `CHECK_CLOSE` ending in that `close_notify`. `Open` applies the same rule under the
-released secret (`account::request::rule_step`, one function on both sides), so a committed record the rule refuses
+released secret (`pqtlsn_wire::check::step`, one function on both sides), so a committed record the rule refuses
 was committed knowingly: FAULTED, recorded against the submitter. A failed or aborted check leads to no commitment,
 never to FAULTED. The chain does not follow a server's `KeyUpdate` under the check: it opens every committed record
 under the first application secret at the sequence number of its position, as the check read it, so FAULTED is the
@@ -390,7 +392,7 @@ The policies it takes, printed from it (CI fails if this list is stale):
 <!-- combos:policies -->
 - pool, joint: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer or on-match; seat daemon, attested, browser.
 - self, joint: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested, browser.
-- self, prover-tail: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested.
+- self, prover-tail: engine authenticated or asymmetric; check off, tags, tags+close; prover paid on-answer; seat daemon, attested, browser.
 <!-- /combos:policies -->
 
 **Shapes.** A joint request is one TLS record made inside the computation, at most 16,383 bytes, at about 163 AND
@@ -412,7 +414,7 @@ the silent-OT setup. The response is public after RELEASED. Each party trusts th
 the chain; a dishonest RPC provider is outside what this design defends against.
 
 What each property of a configuration adds to that, printed from the table's trust statements
-(`pqtlsn_sol_wire::combos::TRUST`; CI fails if this is stale): each row with the combinations the table has it in, so
+(`pqtlsn_sol_wire::policy::TRUST`; CI fails if this is stale): each row with the combinations the table has it in, so
 no row describes a configuration the code refuses. A combination has its mode's row, its engine's, and every other
 row that applies to it; "unchanged" means what its other rows say.
 
@@ -423,7 +425,7 @@ row that applies to it; "unchanged" means what its other rows say.
 | Pool (mode B) | mode pool; shape joint | the claimant and the seat; a seat's operator can claim with a fresh key, so in effect the seat alone | A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing. |
 | Authenticated engine | engine authenticated | unchanged | Nobody reads the response before it is committed. |
 | Asymmetric engine | engine asymmetric | unchanged | A deviating prover can read the response early, walk away and retry: rerolling is not prevented. |
-| Prover-held tail | mode self; shape prover-tail; seat daemon, attested | unchanged | The body is attested only by its length. |
+| Prover-held tail | mode self; shape prover-tail | unchanged | The body is attested only by its length. |
 | Response check | check tags, tags+close | unchanged | Adds attribution (FAULTED) and, for a pool request, the claimant's bond. |
 | Attested seat (section 8) | seat attested | the submitter and a seat whose measured code misbehaves, or a broken TEE (Intel, the cloud's firmware, physical access, side channels) | Removes trust in the seat's operator, adds a vendor. |
 <!-- /combos:trust -->

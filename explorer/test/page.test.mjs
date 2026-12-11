@@ -110,6 +110,7 @@ test("a closed devnet request's response is opened from its transactions, every 
     assert.match(text, /✓ opens the pad commitment/);
     assert.match(text, /✓ opens the secret commitment the seat signed/);
     assert.match(text, /✓ verifies under the seat's key \(one-time leaf \d+\)/);
+    assert.match(text, /✓ is the statement's, as the program found at Commit/);
     const tags = await page.$$eval("td", (tds) => tds.map((t) => t.textContent).filter((t) => /verifies|fails/.test(t)));
     assert.ok(tags.length >= 1 && tags.every((t) => t.startsWith("✓ verifies")), `record tags: ${tags}`);
     assert.ok(text.includes(CLOSED.body), "the decrypted body holds the server's answer");

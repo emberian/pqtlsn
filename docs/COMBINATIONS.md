@@ -1,99 +1,60 @@
-# Which combinations exist
+# Which sessions the notary runs
 
-sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.
-
-Generated from `sol/wire/src/combos.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos`; CI fails if it is stale.
-That module is the one place a combination is supported or refused. Its callers: the program at `CreateRequest` and at `Commit`;
-a seat at the hello (the session's configuration, the request account it is asked to serve, and what a seat of its kind serves);
-the prover before it dials; the requester's clients before they send a `CreateRequest`; the prover daemon before it claims. The
-explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.
-
-`sol/client/tests/matrix.rs` runs every policy below end to end against the program with the seat in the prover's process: each on
-every push, and in its slow lane under every session the table has for it (600 of the 2448 supported combinations); for every
-combination one axis away from those that the table refuses, it asserts the refusal where the table says. With the seat in a browser
-tab, `seat/run-chain.mjs` drives the self-proving joint rows (one run per line of its `--list`) and names the rows it leaves; a seat
-in its own process over TCP is the local run of `docs/BUILDING.md`.
+Generated from `crates/pqtlsn-wire/src/table.rs` by `cargo run -q -p pqtlsn-wire --example table`; CI fails if it is stale.
+That module is the one place a session configuration is supported or refused: the session's own configuration check (both
+parties), the seat at the hello before any work, and the prover before it dials. What a daemon's operator switches off
+(`NotaryLimits`: tails, holding the connection, prepared sessions, deferred release, engines, servers) is not a combination
+and is not here. An application that orders the release itself adds a table of its own over the sessions accepted here
+(sol-pqtlsn's is `sol/COMBINATIONS.md`).
 
 ## The axes
 
-| group | axis | values |
-|---|---|---|
-| policy | `Mode` | pool, self |
-| policy | `Shape` | joint, prover-tail |
-| policy | `Check` | off, tags, tags+close |
-| policy | `ProverPay` | on-answer, on-match |
-| session | `Engine` | authenticated, asymmetric, resumption |
-| session | `Suite` | TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256 |
-| session | `Group` | MLKEM768, MLKEM1024, X25519MLKEM768 |
-| session | `Parties` | one-seat, quorum |
-| session | `Split` | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask |
-| session | `Binding` | prover, seat |
-| session | `Release` | relayed, chain-ordered |
-| session | `BindAt` | hello, message |
-| deployment | `SeatKind` | daemon, attested, browser |
-| deployment | `Transport` | in-process, tcp, relay, webtransport, wss |
-| deployment | `TxFormat` | legacy, v1 |
+| axis | values |
+|---|---|
+| `Engine` | authenticated, asymmetric, resumption |
+| `Suite` | TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256 |
+| `Group` | MLKEM768, MLKEM1024, X25519MLKEM768 |
+| `Parties` | one-seat, quorum |
+| `Split` | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask |
+| `Binding` | prover, seat |
+| `Release` | relayed, deferred |
+| `Check` | off, tags, tags+close |
+| `BindAt` | hello, message |
+| `Transport` | in-process, tcp, relay, webtransport, wss |
 
-24 policies, 6480 session configurations, 30 deployments. `CreateRequest` takes 12 policies; the hello admits 324 session
-configurations (84 of them chain-ordered); 2448 combinations of a policy, a session and a deployment are supported.
+6480 session configurations; the hello admits 393 (156 of them deferred, 3 resumption). Over TCP or in one process every
+admitted session runs; over a relay, WebTransport or wss, 267.
 
-## The policies `CreateRequest` takes, and what serves each
+## What each engine runs
 
-| mode | shape | check | prover pay | engines | splits | groups | seats |
-|---|---|---|---|---|---|---|---|
-| pool | joint | off | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | joint | off | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | prover-tail | off | on-answer | authenticated, asymmetric | prover-tail, prover-tail+ask | any | daemon, attested |
-| pool | joint | tags | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | joint | tags | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | prover-tail | tags | on-answer | authenticated, asymmetric | prover-tail | any | daemon, attested |
-| pool | joint | tags+close | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | joint | tags+close | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | prover-tail | tags+close | on-answer | authenticated, asymmetric | prover-tail | any | daemon, attested |
-| pool | joint | off | on-match | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| pool | joint | tags | on-match | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| pool | joint | tags+close | on-match | authenticated, asymmetric | joint | any | daemon, attested, browser |
-
-Every session for a request is chain-ordered, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;
-it runs at least the request's check and is bound at the hello or by a message.
-A daemon's operator may serve less (tails, prepared sessions, engines and servers are its switches); a browser seat serves what
-its row says, bound at the hello.
+| engine | seats | splits | binding | release | check | bound at |
+|---|---|---|---|---|---|---|
+| authenticated | one-seat, quorum | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask | prover, seat | relayed, deferred | off, tags, tags+close | hello, message |
+| asymmetric | one-seat | joint, prover-tail, prover-tail+ask | prover, seat | relayed, deferred | off, tags, tags+close | hello, message |
+| resumption | one-seat | joint | prover | relayed | off | hello |
 
 ## Every refusal
 
-A combination not above is refused by the first of these that applies, at the earliest point where every axis the rule reads is known.
+A session not admitted is refused by the first of these that applies.
 
-| rule | refused by | at | message |
-|---|---|---|---|
-| `SelfPaysNoProver` | program | CreateRequest | a self-proving request has no prover to pay: its prover-pay rule is on-answer |
-| `PoolTail` | program | CreateRequest | a pool request is joint: a tail would let a stranger choose the request's body |
-| `SeatTailOneSeat` | seat | hello | a key-update split needs a quorum: with one notary, the notary alone seals the request after the split |
-| `SeatTailUnnamedSeat` | seat | hello | a key-update split in a quorum needs the seat holding the server connection named |
-| `GarbleThenProveOneSeat` | seat | hello | the garble-then-prove engines serve the two-party mode only |
-| `ResumptionProfile` | seat | hello | the resumption engine runs TLS_CHACHA20_POLY1305_SHA256 with a joint request |
-| `ChainOneSeat` | seat | hello | chain-ordered release has one seat: Mode::TwoParty |
-| `ChainEngine` | seat | hello | chain-ordered release needs the authenticated or the asymmetric engine |
-| `ChainBinding` | seat | hello | chain-ordered release needs the request made by the computation, or a prover-held tail, sent by the prover |
-| `ChainSuite` | seat | hello | chain-ordered release runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite |
-| `CheckProfile` | seat | hello | the response check runs in a chain-ordered TLS_CHACHA20_POLY1305_SHA256 session |
-| `CheckAsksServer` | seat | hello | the response check reads under the first application secret: a split that asks the server to update its keys could never commit |
-| `PreparedOneSeat` | seat | hello | a session bound by a message has one seat: Mode::TwoParty |
-| `PreparedResumption` | seat | hello | the resumption engine fetches its ticket from the server before key generation: it binds at the hello |
-| `PreparedSeatConnection` | seat | hello | a seat holding the server connection opens it at the hello: it binds at the hello |
-| `RequestNeedsChainOrder` | seat | hello | a session for a request account is chain-ordered |
-| `ChainOrderNeedsRequest` | seat | hello | a chain-ordered session is for a request account |
-| `ShapeMismatch` | seat | hello | the request account's shape does not allow this request split |
-| `CheckNotRun` | seat | hello | the request account demands a response check this session does not run |
-| `BrowserTail` | seat | hello | a browser seat serves joint requests: tail not served |
-| `BrowserConnection` | seat | hello | a browser seat cannot hold the server connection: connection not held |
-| `BrowserPrepared` | seat | hello | a browser seat holds no prepared sessions: prepare not served |
-| `BrowserOneSeat` | prover | hello | a browser seat is a session's one seat |
-| `BrowserTransport` | prover | hello | a browser seat is reached over WebTransport, wss or a relay |
-| `NativeTransport` | prover | hello | a daemon seat is reached over TCP (or runs in the prover's process) |
-| `AttestedOneSeat` | seat | hello | an attested seat is a session's one seat |
-| `AttestedTransport` | prover | hello | an attested seat is reached over TCP |
+| rule | refused by | message |
+|---|---|---|
+| `SeatTailOneSeat` | seat | a key-update split needs a quorum: with one notary, the notary alone seals the request after the split |
+| `SeatTailUnnamedSeat` | seat | a key-update split in a quorum needs the seat holding the server connection named |
+| `GarbleThenProveOneSeat` | seat | the garble-then-prove engines serve the two-party mode only |
+| `ResumptionProfile` | seat | the resumption engine runs TLS_CHACHA20_POLY1305_SHA256 with a joint request |
+| `ResumptionOffPath` | seat | the resumption engine keeps the notary off the connection's path: a seat never holds it |
+| `DeferredOneSeat` | seat | deferred release has one seat: Mode::TwoParty |
+| `DeferredEngine` | seat | deferred release needs the authenticated or the asymmetric engine |
+| `DeferredBinding` | seat | deferred release needs the request made by the computation, or a prover-held tail, sent by the prover |
+| `CheckProfile` | seat | the response check runs in a deferred TLS_CHACHA20_POLY1305_SHA256 session |
+| `CheckAsksServer` | seat | the response check reads under the first application secret: a split that asks the server to update its keys could never commit |
+| `PreparedOneSeat` | seat | a session bound by a message has one seat: Mode::TwoParty |
+| `PreparedResumption` | seat | the resumption engine fetches its ticket from the server before key generation: it binds at the hello |
+| `PreparedSeatConnection` | seat | a seat holding the server connection opens it at the hello: it binds at the hello |
+| `CarriedOneSeat` | prover | a seat reached over a relay, WebTransport or wss is a session's one seat |
+| `CarriedConnection` | prover | a seat reached over a relay, WebTransport or wss cannot hold the server connection |
 
-Refused by the seat at the hello means: before any OT, preprocessing or Jorts leaf is spent on the session (a rule that reads the
-request account runs once the prover has proved it is the request's submitter); the prover applies the same rule to its own configuration before it dials, and the program applies it to the statement at
-`Commit` as the backstop. Refused by the program at `CreateRequest` means: before anything is funded; the requester's client and the
-pages apply the same rule before they build the transaction.
+Refused by the seat means: at the hello, before any OT or preprocessing is spent on the session; the prover applies the same
+rule to its own configuration before it dials. Refused by the prover means: the prover knows how it reaches the seat, and does
+not dial.

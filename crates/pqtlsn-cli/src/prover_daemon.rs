@@ -90,7 +90,7 @@
 use crate::finish::{chore, Chore, Role};
 use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainView, Endpoint};
 use pqtlsn_sol_wire::account::request as rq;
-use pqtlsn_sol_wire::combos;
+use pqtlsn_sol_wire::policy;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,16 +110,16 @@ enum Reach {
 impl Reach {
     /// What runs a seat reached this way, on the table's axis: a daemon (attested or not) over
     /// TCP, a browser tab that dials this prover or the relay.
-    const fn seat_kind(&self) -> combos::SeatKind {
+    const fn seat_kind(&self) -> policy::SeatKind {
         match self {
-            Self::Tcp(_) => combos::SeatKind::Daemon,
-            Self::Direct(_) | Self::Relay(_) => combos::SeatKind::Browser,
+            Self::Tcp(_) => policy::SeatKind::Daemon,
+            Self::Direct(_) | Self::Relay(_) => policy::SeatKind::Browser,
         }
     }
 }
 
 /// The engine of every session this daemon runs: `pqtlsn prove --engine` is given it by name.
-const ENGINE: combos::Engine = combos::Engine::Authenticated;
+const ENGINE: policy::Engine = policy::Engine::Authenticated;
 
 #[derive(Debug)]
 struct Config {
@@ -254,8 +254,8 @@ fn url_of(d: &[u8]) -> Option<String> {
 /// *The daemon guarantees:* it claims (and under a check bonds for) a request only after this
 /// function took it: a pool request, open or a lapsed claim, before its deadline, at a fee and a
 /// bond its operator accepts, whose policy the table of combinations takes
-/// ([`combos::request`]) and a session of this daemon's engine serves over the request's seat
-/// ([`combos::servable_by`]), whose template is the plain GET of its URL and whose server
+/// ([`policy::request`]) and a session of this daemon's engine serves over the request's seat
+/// ([`policy::servable_by`]), whose template is the plain GET of its URL and whose server
 /// identity is that URL's host with the pinned key. After a claim it sends only the chores of
 /// `crate::finish` for requests it claimed.
 ///
@@ -274,11 +274,11 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
         return Err("not a pool request".into());
     }
     // The request's policy, by the one table every component decides by
-    // (`pqtlsn_sol_wire::combos`): one the program takes. Whether the session this daemon runs
+    // (`pqtlsn_sol_wire::policy`): one the program takes. Whether the session this daemon runs
     // serves it over the request's seat is asked below, once the seat is known; both before the
     // claim, which under a check posts a bond.
-    let policy = combos::Request::read(d).ok_or("a policy this build does not know")?;
-    combos::request(&policy).map_err(|rule| rule.why().to_string())?;
+    let policy = policy::Request::read(d).ok_or("a policy this build does not know")?;
+    policy::request(&policy).map_err(|rule| rule.why().to_string())?;
     if slot >= u64_at(d, rq::DEADLINE_SLOT) {
         return Err("past its deadline".into());
     }
@@ -319,7 +319,7 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
         return Err("its SERVER_ID is not its URL's host with its pinned key".into());
     }
     let reach = c.seats.get(&key_at(d, rq::SEAT)).cloned().ok_or("a seat this daemon cannot reach")?;
-    if !combos::servable_by(&policy, ENGINE, reach.seat_kind()) {
+    if !policy::servable_by(&policy, ENGINE, reach.seat_kind()) {
         return Err(format!("no session of the {} engine serves its policy over this seat ({})", ENGINE.name(), reach.seat_kind().name()));
     }
     Ok((url_text, reach))
@@ -818,7 +818,7 @@ mod tests {
         assert!(servable(&c, &me, &checked, 10).unwrap_err().contains("bond of 1050"), "max_bond defaults to 0");
         assert!(servable(&Config { max_bond: 1_049, ..config() }, &me, &checked, 10).is_err());
         assert!(servable(&Config { max_bond: 1_050, ..config() }, &me, &checked, 10).is_ok());
-        // The policy is the table's to judge (`pqtlsn_sol_wire::combos`), before any claim: a
+        // The policy is the table's to judge (`pqtlsn_sol_wire::policy`), before any claim: a
         // byte no axis has, a policy the program would not have created (here a pool request
         // with a tail), and a policy no session of this daemon's engine serves over the seat.
         let ok = request("https://api.kraken.com/0/public/Time");
@@ -827,10 +827,10 @@ mod tests {
         assert!(servable(&c, &me, &unknown, 10).unwrap_err().contains("does not know"));
         let mut tail = ok.clone();
         tail[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL;
-        assert_eq!(servable(&c, &me, &tail, 10).unwrap_err(), combos::Rule::PoolTail.why());
-        for r in combos::Request::all().filter(|r| r.mode == combos::Mode::Pool && combos::request(r).is_ok()) {
-            for seat in [combos::SeatKind::Daemon, combos::SeatKind::Browser] {
-                assert!(combos::servable_by(&r, ENGINE, seat), "{r:?} over a {} seat: this daemon would never serve it", seat.name());
+        assert_eq!(servable(&c, &me, &tail, 10).unwrap_err(), policy::Rule::PoolTail.why());
+        for r in policy::Request::all().filter(|r| r.mode == policy::Mode::Pool && policy::request(r).is_ok()) {
+            for seat in [policy::SeatKind::Daemon, policy::SeatKind::Browser] {
+                assert!(policy::servable_by(&r, ENGINE, seat), "{r:?} over a {} seat: this daemon would never serve it", seat.name());
             }
         }
     }

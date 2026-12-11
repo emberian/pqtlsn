@@ -2,7 +2,7 @@
 // words. Every DOM node is built with textContent (a server's bytes, a name in a request, a URL are
 // all someone else's), and nothing is fetched from another origin but the RPC endpoint.
 
-import { Layouts, hex, b58decode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key } from "./codec.js";
+import { Layouts, STATEMENT_TABLES, hex, b58decode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key } from "./codec.js";
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
@@ -293,7 +293,7 @@ async function viewTx(out, sig) {
 
 function ixFields(d) {
   switch (d.name) {
-    case "COMMIT": return [["buffer length", d.buffer_len], ["statement digest", h("span", { class: "hash" }, "(Keccak-256 of the 482 bytes)")], ...statementRows(d.statement)];
+    case "COMMIT": return [["buffer length", d.buffer_len], ["statement digest", h("span", { class: "hash" }, hex(keccak256(d.statementBytes)), ` (Keccak-256 of its ${d.statementBytes.length} bytes)`)], ...statementRows(d.statement)];
     case "SEAL": return [["pad", h("span", { class: "hash" }, hex(d.pad))], ["salt", h("span", { class: "hash" }, hex(d.salt))]];
     case "WRITE": return [["offset", d.offset], ["bytes", d.bytes.length]];
     case "RELEASE": return [["masked secret", h("span", { class: "hash" }, hex(d.masked))], ["signature", `${d.sig.length} bytes (Jorts Everyday80)`]];
@@ -303,12 +303,21 @@ function ixFields(d) {
   }
 }
 
+const KIND_WORDS = { 1: "shared handshake, relayed release", 2: "shared handshake, deferred release", 3: "partitioned resumption" };
+const ENGINE_WORDS = { 1: "authenticated", 2: "asymmetric (garble-then-prove)" };
+
+/** The rows of a `pqtlsn/statement` (codec.js `statement`): the head every kind has, then the kind's part. */
 function statementRows(s) {
+  const k = ctx.L.L.statement_consts.KINDS;
   return [
+    ["kind", `${s.kind}: ${KIND_WORDS[s.kind]}`], ["session id", h("span", { class: "hash" }, hex(s.sid))],
+    ["context", h("span", { class: "hash" }, hex(s.context)), h("span", { class: "dim" }, " (Keccak-256 of the program, the seat's genesis, the request and its submitter; the program checked it at Commit)")],
     ["suite", `0x${s.suite.toString(16)}${s.suite === 0x1303 ? " TLS_CHACHA20_POLY1305_SHA256" : ""}`], ["group", `0x${s.group.toString(16)}`],
     ["time", when(Number(s.time_unix))], ["server id", h("span", { class: "hash" }, hex(s.server_id))], ["template", h("span", { class: "hash" }, hex(s.template))],
-    ["secret commitment", h("span", { class: "hash" }, hex(s.sats_commit))], ["pad commitment", h("span", { class: "hash" }, hex(s.pad_commit))],
-    ["seats / threshold", `${s.seats} / ${s.threshold}`], ["release", s.release === 1 ? "chain-ordered" : "relayed"], ["engine", s.engine],
+    ["secret commitment", h("span", { class: "hash" }, hex(s.sats_commit))],
+    ...(s.kind === k.SHARED_DEFERRED ? [["pad commitment", h("span", { class: "hash" }, hex(s.pad_commit))]] : [["response commitment", h("span", { class: "hash" }, hex(s.resp_commit))]]),
+    ...(s.kind === k.RESUMED ? [["notary position", s.position === ctx.L.L.statement_consts.POSITIONS.OFF_PATH ? "off the connection's path" : `${s.position}`]]
+      : [["seats / threshold", `${s.seats} / ${s.threshold}`], ["engine", ENGINE_WORDS[s.engine] || `${s.engine}`], ["connection held by", s.binding === 0 ? "the prover" : `seat ${s.binding}`]]),
   ];
 }
 
@@ -348,7 +357,7 @@ async function viewRequest(out, addr, show, alive) {
   out.append(h("h2", {}, "The response, opened from the chain"));
   let seat = null;
   const sacct = seatAddr ? await ctx.rpc.account(seatAddr).catch(() => null) : null;
-  if (sacct && L.kind(sacct.data).kind === "seat") { const s = L.seat(sacct.data); seat = { pk: new Uint8Array([...s.PK_SEED, ...s.PK_ROOT]), epoch: s.EPOCH }; }
+  if (sacct && L.kind(sacct.data).kind === "seat") { const s = L.seat(sacct.data); seat = { pk: new Uint8Array([...s.PK_SEED, ...s.PK_ROOT]), epoch: s.EPOCH, genesis: key(s.GENESIS) }; }
   const opened = openFromLedger(g, L, { account: r, program: P(), request: addr, seat });
   // What the registry sentry kept from this response, if it recorded it: the chain's copy of the
   // values after the request's own account is closed.
@@ -488,6 +497,10 @@ function responseView(o, r, g, seatAddr, kept = []) {
     h("li", { class: "check" }, "The seat signed a statement (", tx(g.commit), ") committing to the server's secret, ", h("span", { class: "hash" }, hex(o.statement.sats_commit)),
       ", and to the prover's pad, ", h("span", { class: "hash" }, hex(o.statement.pad_commit)), ". Suite: ", yes(o.suiteOk, o.suiteOk ? "TLS_CHACHA20_POLY1305_SHA256" : `0x${o.statement.suite.toString(16)}`),
       o.accountOk ? [" Statement digest ", yes(o.accountOk.stmt, "is the one the request account stores")] : ""),
+    h("li", { class: "check" }, "Its context, ", h("span", { class: "hash" }, hex(o.statement.context)), ", recomputed here as Keccak-256(\"", L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/context/")).domain, "\" ‖ program ‖ the seat's genesis ‖ request ‖ submitter) from this program, the genesis ",
+      o.context.genesis ? h("span", { class: "addr" }, o.context.genesis) : "(not read: the seat's account is not readable here)", ", this request and the Commit's signer ",
+      o.context.submitter ? h("span", { class: "addr" }, o.context.submitter) : "(unknown)", ": ",
+      o.context.ok === null ? h("span", { class: "dim" }, "not checked here") : yes(o.context.ok, o.context.ok ? "is the statement's, as the program found at Commit" : "is not the statement's"), "."),
     h("li", { class: "check" }, `The prover wrote ${o.buffer.bytes.length} bytes of TLS records in ${g.writes.length} Write${g.writes.length === 1 ? "" : "s"} and sealed them (`, tx(g.seal), "): R = Keccak-256(buffer) = ",
       h("span", { class: "hash" }, hex(c.R)), " ", c.rOk === null ? h("span", { class: "dim" }, "(the account that stored R is closed)") : yes(c.rOk, "is the R the request account stores"), "."),
     h("li", { class: "check" }, "At Seal the prover posted its pad ", h("span", { class: "hash" }, hex(g.seal.d.pad)), " and salt: Keccak-256(\"pqtlsn/pad\" ‖ pad ‖ salt) = ",
@@ -791,7 +804,7 @@ function viewLayouts(out) {
   const L = ctx.L.L;
   out.append(h("h2", {}, "The layouts this page decodes"), h("p", { class: "notice" }, "Generated from the wire crate by ", h("code", {}, L.generator), ". An account whose magic is not one of these is shown as an unknown layout, never decoded."),
     kv(Object.entries(L.magic).map(([k, v]) => [k, v])));
-  for (const t of ["seat", "request_head", "statement_h_c", "query"]) {
+  for (const t of ["seat", "request_head", STATEMENT_TABLES.shared, STATEMENT_TABLES.resumed, "admission_block", "query"]) {
     out.append(h("h3", {}, L[t].title, ` (${L[t].len} bytes)`), table(["offset", "bytes", "field", "type"], L[t].fields.map((f) => h("tr", {}, h("td", {}, f.at), h("td", {}, f.len), h("td", {}, f.name), h("td", {}, f.ty)))));
   }
 }

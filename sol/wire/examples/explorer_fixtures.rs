@@ -12,7 +12,7 @@ use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::ix;
 use pqtlsn_sol_wire::release::SeatRelease;
-use pqtlsn_sol_wire::statement::{Release, Statement};
+use pqtlsn_wire::statement::{Core, Release, Shared, Statement};
 use pqtlsn_wire::{digest, Keccak};
 
 struct H;
@@ -126,31 +126,32 @@ fn main() {
     // A statement, its digest, the digests the page recomputes, and a release signed by a seat key.
     let sats = [0x77u8; 32];
     let (pad, salt) = ([0x88u8; 32], [0x99u8; 32]);
-    let s = Statement {
-        program_id: [1; 32],
-        genesis: [2; 32],
+    // Its context: program [1; 32], genesis [2; 32], request [4; 32], submitter [8; 32].
+    let context = pqtlsn_sol_wire::context::context(&H, &[1; 32], &[2; 32], &[4; 32], &[8; 32]);
+    let core = Core {
         sid: [3; 32],
-        request_account: [4; 32],
+        context,
+        time_unix: 1_796_934_029,
         group: 0x11ec,
         suite: 0x1303,
+        server_id: digest::server_id(&H, b"example.com", &[0x66; 32]).expect("name"),
+        template: digest::template_digest(&H, template),
+        req_commit: [6; 32],
+        sats_commit: digest::sats_commitment(&H, &sats),
+        seat_keys: [9; 32],
+        share_root: [7; 32],
+    };
+    let pad_commit = digest::pad_commitment(&H, &pad, &salt);
+    let s = Statement::Shared(Shared {
+        core,
         engine: 1,
         binding: 0,
         split: 0,
         seats: 1,
         threshold: 1,
-        release: Release::ChainOrdered,
-        time_unix: 1_796_934_029,
-        server_id: digest::server_id(&H, b"example.com", &[0x66; 32]).expect("name"),
         transcript_id: [5; 32],
-        sats_commit: digest::sats_commitment(&H, &sats),
-        template: digest::template_digest(&H, template),
-        req_commit: [6; 32],
-        resp_commit: [0; 32],
-        share_root: [7; 32],
-        submitter: [8; 32],
-        pad_commit: digest::pad_commitment(&H, &pad, &salt),
-        seat_keys: [9; 32],
-    };
+        release: Release::Deferred { pad_commit },
+    });
     let sb = s.to_bytes();
     let masked: [u8; 32] = core::array::from_fn(|i| sats[i] ^ pad[i]);
     let buffer = b"\x17\x03\x03\x00\x14any twenty bytes....";
@@ -160,12 +161,17 @@ fn main() {
     let rd = rel.digest(&H);
     let sig = key.sign(5, &rd, &[0x42; 20]).expect("leaf 5 signs");
     out.push(format!(
-        "\"statement\":{{\"data\":\"{}\",\"digest\":\"{}\",\"suite\":4867,\"time_unix\":\"1796934029\",\"server_id\":\"{}\",\"sats_commit\":\"{}\",\"pad_commit\":\"{}\"}}",
+        "\"statement\":{{\"data\":\"{}\",\"digest\":\"{}\",\"kind\":2,\"suite\":4867,\"time_unix\":\"1796934029\",\"server_id\":\"{}\",\"sats_commit\":\"{}\",\"pad_commit\":\"{}\",\"context\":\"{}\",\"program\":\"{}\",\"genesis\":\"{}\",\"request\":\"{}\",\"submitter\":\"{}\"}}",
         hex(&sb),
         hex(&s.digest(&H)),
-        hex(&s.server_id),
-        hex(&s.sats_commit),
-        hex(&s.pad_commit)
+        hex(&core.server_id),
+        hex(&core.sats_commit),
+        hex(&pad_commit),
+        hex(&context),
+        hex(&[1; 32]),
+        hex(&[2; 32]),
+        hex(&[4; 32]),
+        hex(&[8; 32])
     ));
     out.push(format!(
         "\"release\":{{\"sats\":\"{}\",\"pad\":\"{}\",\"salt\":\"{}\",\"masked\":\"{}\",\"buffer\":\"{}\",\"program\":\"{}\",\"request\":\"{}\",\"digest\":\"{}\",\"pk\":\"{}\",\"sig\":\"{}\",\"leaf\":5}}",

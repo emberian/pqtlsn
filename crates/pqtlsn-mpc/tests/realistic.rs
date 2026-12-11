@@ -149,7 +149,7 @@ fn a_remote_notary_holding_the_connection_notarizes_the_request() {
         assert_eq!(seen.request, req);
         assert_eq!(n.response_plaintext, seen.response);
         let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
-        assert_eq!(v.request_binding, RequestBinding::Seat(1));
+        assert_eq!(v.request_binding(), RequestBinding::Seat(1));
         println!("{engine:?}, remote notary holding the connection:\n{}", s.report());
         drop(s);
         let report = notary.join().unwrap().unwrap();
@@ -291,7 +291,7 @@ fn a_relayed_quorum_splits_the_request() {
             }
             let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap();
             let v = receipt.verify().unwrap();
-            assert_eq!(v.request_binding, RequestBinding::Seat(2));
+            assert_eq!(v.request_binding(), RequestBinding::Seat(2));
             assert_eq!(v.close_notify, Some(true));
             assert_eq!(v.http, Some(Completeness::Complete));
             // The relying party: the request as attested, the credential hidden, the tail opened.
@@ -392,7 +392,7 @@ fn a_prover_holding_the_connection_can_send_only_a_prefix() {
     assert!(seen.request.is_empty(), "the server got {} bytes", seen.request.len());
     assert!(seen.response.is_empty() && n.response_records.is_empty());
     let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
-    assert_eq!(v.request_binding, RequestBinding::Prover);
+    assert_eq!(v.request_binding(), RequestBinding::Prover);
     assert_eq!(v.close_notify, Some(false));
     assert_ne!(v.http, Some(Completeness::Complete));
     // No proper prefix of the request is a complete HTTP/1.1 request.
@@ -444,5 +444,5 @@ fn the_wire_seat_of_a_quorum_can_replace_the_tail() {
     assert!(!seen.response.is_empty());
     let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
     assert_eq!(v.signers.len(), 2);
-    assert_eq!(v.request_binding, RequestBinding::Seat(2));
+    assert_eq!(v.request_binding(), RequestBinding::Seat(2));
 }

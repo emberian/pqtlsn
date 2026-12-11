@@ -5,7 +5,7 @@
 //! budget never fail, advance at every call, and reach `Progress::Done`.
 //!
 //! Under a request's response check (`account::request::CHECK`) the chain judges the committed
-//! records by the prover's commit rule (`rule_step`): it must read each record as the check read
+//! records by the prover's commit rule (`pqtlsn_wire::check::step`): it must read each record as the check read
 //! it (`pqtlsn_mpc::respcheck::Verdict`: the tag under the first application secret at sequence
 //! number `i`, the last inner-plaintext byte, a 3-byte alert's description), after a server's
 //! `KeyUpdate` too, so a prefix the rule admits never faults, and a stream it refuses faults with
@@ -17,7 +17,8 @@ use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_client::canned;
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_program::open::{fault, OpenState, Outcome, Progress, Readers};
-use pqtlsn_sol_wire::account::request::{rule_refusal, rule_step, rule_verdict, CHECK_CLOSE, CHECK_TAGS, RULE_CLOSED};
+use pqtlsn_sol_wire::account::request::{CHECK_CLOSE, CHECK_TAGS};
+use pqtlsn_wire::check::{self as commit_rule, CLOSED};
 use pqtlsn_wire::records::{tile, MAX_PAYLOAD};
 
 struct HostSha;
@@ -233,11 +234,11 @@ fn open_all(recs: &[Vec<u8>], sats: &[u8; 32], check: u8) -> (Outcome, bool) {
 fn honest_prefix(view: &[(bool, u8, bool)], check: u8) -> Option<usize> {
     let mut rule = 0;
     for (i, &(ok, last, close)) in view.iter().enumerate() {
-        rule = rule_step(rule, i as u32, ok, last, close);
-        if rule_refusal(rule) != 0 {
+        rule = commit_rule::step(rule, i as u32, ok, last, close);
+        if commit_rule::refusal(rule) != 0 {
             return None;
         }
-        if rule & RULE_CLOSED != 0 {
+        if rule & CLOSED != 0 {
             return Some(i + 1);
         }
     }
@@ -261,8 +262,8 @@ fn the_chain_judges_committed_records_as_the_check_read_them() {
         }
         // The whole stream, KeyUpdates and all: the chain's fault is exactly the rule's verdict
         // on the check's view, and the chain never leaves the check's secret.
-        let rule = view.iter().enumerate().fold(0, |r, (i, &(ok, last, close))| rule_step(r, i as u32, ok, last, close));
-        let want = rule_verdict(rule, view.len() as u32, check);
+        let rule = view.iter().enumerate().fold(0, |r, (i, &(ok, last, close))| commit_rule::step(r, i as u32, ok, last, close));
+        let want = commit_rule::verdict(rule, view.len() as u32, check);
         let (o, moved) = open_all(&recs, &sats, check);
         assert!(!moved, "case {case}: under the check the chain followed a KeyUpdate");
         let got = match o {
@@ -294,7 +295,7 @@ fn updated_stream(sats: &[u8; 32], close_notify: bool) -> Vec<Vec<u8>> {
 /// own code at the first record after the update.
 #[test]
 fn under_the_check_a_committed_record_after_a_key_update_faults() {
-    use pqtlsn_sol_wire::account::request::faulted;
+    use pqtlsn_wire::check as faulted;
     let sats = [7u8; 32];
     for close in [true, false] {
         let recs = updated_stream(&sats, close);

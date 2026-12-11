@@ -10,12 +10,13 @@ use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::MpcError;
-use pqtlsn_mpc::quorum::{statement_digest, verify_release, ReleaseOrder, SignedMessage};
+use pqtlsn_mpc::quorum::{statement_digest, verify_release, SignedMessage};
 use pqtlsn_mpc::release::{DeferredProver, Ledger, LedgerSeat, Verdict, LEDGER_VERDICTS};
 use pqtlsn_mpc::remote::{bind_prover, prepare_prover, serve_notary, NotaryConfig, NotaryLimits, Prepared, SeatKey, NOT_THE_SEAT};
 use pqtlsn_mpc::session::{BindAt, Binding, Config, Engine, Mode, ResponseCheck, Session};
 use pqtlsn_tls::flight::FlightPolicy;
 use pqtlsn_tls::request::{encode_template, redact, template_digest};
+use pqtlsn_wire::table::Release;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,9 +50,6 @@ impl DeferredProver for Stranger {
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         self.0.response_admissible(records)
     }
-    fn binding(&self, cfg: &Config) -> pqtlsn_mpc::error::Result<[u8; 96]> {
-        self.0.binding(cfg)
-    }
     fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
         self.0.commit(message, records, pad, salt)
     }
@@ -68,7 +66,7 @@ fn prover_key() -> mldsa::SigningKey {
     mldsa::SigningKey::from_seed(&[8; 32])
 }
 
-fn config(engine: Engine, release: ReleaseOrder) -> Config {
+fn config(engine: Engine, release: Release) -> Config {
     let mut c = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
     c.engine = engine;
     c.release = release;
@@ -120,12 +118,11 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         use pqtlsn_wire::Keccak;
         pqtlsn_crypto::keccak::Keccak256.hash(&seat_link().public_key())
     });
-    let prepare =
-        || prepare_prover(config(engine, ReleaseOrder::ChainOrdered), std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat).unwrap();
+    let prepare = || prepare_prover(config(engine, Release::Deferred), std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat).unwrap();
     let binding = Binding {
         context: ACCT,
         template: template_of(REQUEST),
-        release: ReleaseOrder::ChainOrdered,
+        release: Release::Deferred,
         response_check: ResponseCheck::Off,
         server_name: common::HOST.into(),
     };
@@ -194,7 +191,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]));
     // The seat reports the configuration it ran: the bound one, not the prepared one.
     assert_eq!((report.cfg.context, report.cfg.response_check), (binding.context, binding.response_check));
-    assert_ne!(report.cfg.context, config(engine, ReleaseOrder::ChainOrdered).context);
+    assert_ne!(report.cfg.context, config(engine, Release::Deferred).context);
     let names: Vec<&str> = report.phases.iter().map(|p| p.name).collect();
     assert_eq!(
         names,
@@ -248,7 +245,7 @@ fn a_bound_session_encrypts_only_the_template_it_was_bound_to() {
     let _g = serial();
     let session = |request: &[u8]| {
         let (pki, policy) = test_pki();
-        let mut cfg = config(Engine::Asymmetric, ReleaseOrder::Relayed);
+        let mut cfg = config(Engine::Asymmetric, Release::Relayed);
         cfg.bind = BindAt::Message;
         cfg.seal_links = false;
         let mut s = Session::unprepared(cfg, FlightPolicy::web(String::new(), 0)).unwrap();
@@ -256,7 +253,7 @@ fn a_bound_session_encrypts_only_the_template_it_was_bound_to() {
         let b = Binding {
             context: [3; 32],
             template: template_of(request),
-            release: ReleaseOrder::Relayed,
+            release: Release::Relayed,
             response_check: ResponseCheck::Off,
             server_name: common::HOST.into(),
         };

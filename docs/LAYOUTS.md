@@ -135,42 +135,79 @@ Length: 968 bytes.
 
 ## Signed bytes
 
-### Statement `H_C`
+### Statement `pqtlsn/statement` kinds 1 and 2
 
-`pqtlsn_sol_wire::statement::Statement`, tag `sol-pqtlsn/C/v6`. The seats sign these bytes with ML-DSA-87 (receipts) and their Keccak-256 (`Statement::digest`) inside the Jorts release. At most 4 seats off-chain; one under chain-ordered release (`Statement::check_chain_profile`).
+`pqtlsn_wire::statement::Statement`, the notary's statement, tag `pqtlsn/statement`, version 1. The seats sign these bytes with ML-DSA-87 under the context `pqtlsn/statement/v1`. Kind 1 (relayed release) and kind 2 (deferred release) share this layout; at most 4 seats, one under deferred release. The program takes kind 2 only (`Commit`), and names it by its Keccak-256 (`statement_digest`, inside the seat's release).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 16 | `tag` | 16 |
-| 16 | 32 | `program_id` | 32 |
-| 48 | 32 | `genesis` | 32 |
-| 80 | 32 | `sid` | 32 |
-| 112 | 32 | `request_account` | 32 |
-| 144 | 2 | `group` | u16 (TLS NamedGroup) |
-| 146 | 2 | `suite` | u16 (TLS CipherSuite) |
-| 148 | 1 | `engine` | u8 |
-| 149 | 1 | `binding` | u8 (0 prover held the connection, k seat k) |
-| 150 | 1 | `split` | u8 (0 joint) |
-| 151 | 1 | `seats` | u8 (N) |
-| 152 | 1 | `threshold` | u8 (t) |
-| 153 | 1 | `release` | u8 (0 relayed, 1 chain-ordered) |
-| 154 | 8 | `time_unix` | u64 |
-| 162 | 32 | `server_id` | 32 |
-| 194 | 32 | `transcript_id` | 32 |
-| 226 | 32 | `sats_commit` | 32 |
-| 258 | 32 | `template` | 32 |
-| 290 | 32 | `req_commit` | 32 |
-| 322 | 32 | `resp_commit` | 32 (zero under chain order) |
-| 354 | 32 | `share_root` | 32 |
-| 386 | 32 | `submitter` | 32 |
-| 418 | 32 | `pad_commit` | 32 |
-| 450 | 32 | `seat_keys` | 32 |
+| 16 | 1 | `version` | u8 (1) |
+| 17 | 1 | `kind` | u8 (1 relayed, 2 deferred) |
+| 18 | 32 | `sid` | 32 |
+| 50 | 32 | `context` | 32 (sol-pqtlsn: `context::context`, below) |
+| 82 | 8 | `time_unix` | u64 |
+| 90 | 2 | `group` | u16 (TLS NamedGroup) |
+| 92 | 2 | `suite` | u16 (TLS CipherSuite) |
+| 94 | 32 | `server_id` | 32 |
+| 126 | 32 | `template` | 32 |
+| 158 | 32 | `req_commit` | 32 |
+| 190 | 32 | `sats_commit` | 32 |
+| 222 | 32 | `seat_keys` | 32 |
+| 254 | 32 | `share_root` | 32 |
+| 286 | 1 | `engine` | u8 (1 authenticated, 2 asymmetric) |
+| 287 | 1 | `binding` | u8 (0 prover held the connection, k seat k) |
+| 288 | 1 | `split` | u8 (0 joint) |
+| 289 | 1 | `seats` | u8 (N) |
+| 290 | 1 | `threshold` | u8 (t) |
+| 291 | 32 | `transcript_id` | 32 |
+| 323 | 32 | `pad_commit` | 32 (kind 2; kind 1: `resp_commit`) |
 
-Length: 482 bytes.
+Length: 355 bytes.
+
+### Statement `pqtlsn/statement` kind 3
+
+A partitioned resumption. Never the program's: `Commit` refuses it.
+
+| offset | bytes | field | type |
+|---:|---:|---|---|
+| 0 | 16 | `tag` | 16 |
+| 16 | 1 | `version` | u8 (1) |
+| 17 | 1 | `kind` | u8 (3) |
+| 18 | 32 | `sid` | 32 |
+| 50 | 32 | `context` | 32 (sol-pqtlsn: `context::context`, below) |
+| 82 | 8 | `time_unix` | u64 |
+| 90 | 2 | `group` | u16 (TLS NamedGroup) |
+| 92 | 2 | `suite` | u16 (TLS CipherSuite) |
+| 94 | 32 | `server_id` | 32 |
+| 126 | 32 | `template` | 32 |
+| 158 | 32 | `req_commit` | 32 |
+| 190 | 32 | `sats_commit` | 32 |
+| 222 | 32 | `seat_keys` | 32 |
+| 254 | 32 | `share_root` | 32 |
+| 286 | 1 | `position` | u8 (1 off the connection's path) |
+| 287 | 32 | `resp_commit` | 32 |
+
+Length: 319 bytes.
+
+### Session context
+
+The 32 bytes at the statement's `context`: `Keccak-256("sol-pqtlsn/context/v1" || program_id (32) || genesis (32) || request (32) || submitter (32))` (`pqtlsn_sol_wire::context::context`): the program, the genesis its seat's owner declared (`seat::GENESIS`), the request account and the key allowed to commit for it. `Commit` refuses a statement whose context is not this hash of its own id, the seat's genesis, the request's address and `request::SUBMITTER`.
+
+### Admission block
+
+`pqtlsn_sol_wire::context::Admission`: the block a prover sends the seat at the hello, so the seat can read the request and recompute the context. The signature is the request's submitter's over `"pqtlsn/hello-submitter/v1" || sid` (the first byte is 0xff).
+
+| offset | bytes | field | type |
+|---:|---:|---|---|
+| 0 | 32 | `request` | 32 |
+| 32 | 64 | `submitter_sig` | 64 (Ed25519) |
+
+Length: 96 bytes.
 
 ### Seat release message
 
-`pqtlsn_sol_wire::release::SeatRelease`: the fields the seat signs to release its masked secret (`SATS_0 xor pad`), as it read them from the request account. The Jorts Everyday80 signature is over `Keccak-256("sol-pqtlsn/release/v2" || these bytes)`.
+`pqtlsn_sol_wire::release::SeatRelease`: the fields the seat signs to release its masked secret (`SATS_0 xor pad`), as it read them from the request account; `statement_digest` is the Keccak-256 of the statement's 355 bytes. The Jorts Everyday80 signature is over `Keccak-256("sol-pqtlsn/release/v3" || these bytes)`.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -206,15 +243,15 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 
 ### `COMMIT` data
 
-`ix::commit`.
+`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 355 bytes) and the buffer's length.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 1 | `tag` | u8 |
-| 1 | 482 | `statement` | STATEMENT_LEN |
-| 483 | 4 | `buffer_len` | u32 |
+| 1 | 355 | `statement` | 355 (`pqtlsn/statement` kind 2) |
+| 356 | 4 | `buffer_len` | u32 |
 
-Length: 487 bytes.
+Length: 360 bytes.
 
 ### `SEAL` data
 
@@ -292,13 +329,15 @@ Length: 901 bytes.
 
 | constant | value |
 |---|---:|
-| `statement::STATEMENT_LEN` | 482 |
+| `statement::SHARED_LEN` (kinds 1 and 2) | 355 |
+| `statement::RESUMED_LEN` (kind 3) | 319 |
 | `statement::MAX_SEATS` | 4 |
+| `context::ADMISSION_LEN` | 96 |
 | `jorts::PK_LEN` | 40 |
 | `jorts::SIG_LEN` | 868 |
 | `jorts::LEAVES` (per key) | 1024 |
 | `release::MASKED_LEN` | 32 |
-| `ix::COMMIT_LEN` | 487 |
+| `ix::COMMIT_LEN` | 360 |
 | `ix::RELEASE_LEN` | 901 |
 | `request::MAX_TEMPLATE` | 4096 |
 | `request::MAX_URL` | 180 |
@@ -326,5 +365,6 @@ Every hash is Keccak-256 with the legacy padding (`sol_keccak256`), the domain s
 | `pqtlsn/rhdr` | a record's header-and-tag leaf |
 | `pqtlsn/chunk` | a 64-byte ciphertext chunk leaf |
 | `pqtlsn/node` | a Merkle node |
-| `sol-pqtlsn/release/v2` | a seat's release |
+| `sol-pqtlsn/context/v1` | `context::context`: a session's context |
+| `sol-pqtlsn/release/v3` | a seat's release |
 | `sol-pqtlsn/rotate/v3` | a seat's key rotation |

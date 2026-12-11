@@ -50,7 +50,7 @@ use crate::garble::{Handle, Output, Stage};
 use crate::keyupdate::{self, RequestSplit};
 use crate::net::{Stats, Traffic};
 use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
-use crate::quorum::{frame_records, response_commitment, server_key_digest, unframe_records, Release, ReleaseOrder, ReleaseOutcome, Statement};
+use crate::quorum::{frame_records, response_commitment, server_key_digest, unframe_records, Release, ReleaseOutcome, Statement};
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
 use pqtlsn_crypto::mldsa;
@@ -61,6 +61,7 @@ use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
 use pqtlsn_crypto::wei25519::{self, WeiPoint};
 use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
 use pqtlsn_tls::request::ByteClass;
+use pqtlsn_wire::table;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -217,15 +218,14 @@ pub trait HandshakeEngine {
     fn request_template(&self) -> [u8; 32];
     /// The application context fixed before key generation ([`Config::context`]).
     fn context(&self) -> [u8; 32];
-    /// When the seats release, and under chain-ordered release the program, cluster and
-    /// submitter this party reads from the chain ([`crate::chain`]).
-    fn chain_binding(&self) -> Result<(ReleaseOrder, crate::quorum::ChainBinding)> {
-        Ok((ReleaseOrder::Relayed, crate::quorum::ChainBinding::default()))
+    /// When the seats release ([`Config::release`]).
+    fn release_order(&self) -> table::Release {
+        table::Release::Relayed
     }
-    /// Under chain-ordered release, [`crate::quorum::pad_commitment`] as the application stage
-    /// output it; zero otherwise.
-    fn pad_commitment(&self) -> [u8; 32] {
-        [0; 32]
+    /// Under deferred release, [`crate::quorum::pad_commitment`] as the application stage output
+    /// it.
+    fn pad_commitment(&self) -> Option<[u8; 32]> {
+        None
     }
     /// [`crate::quorum::seat_keys_digest`] of the seats' keys as this party's roster holds them
     /// (none for an engine without seats).
@@ -387,8 +387,8 @@ mod tests {
         let chacha = CipherSuite::ChaCha20Poly1305Sha256;
         let two = base(NamedGroup::MlKem768, chacha, Mode::TwoParty);
         let q = |seats, threshold| base(NamedGroup::MlKem768, chacha, Mode::Quorum { seats, threshold });
-        let mut chain_aes = base(NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, Mode::TwoParty);
-        chain_aes.release = ReleaseOrder::ChainOrdered;
+        let mut deferred_aes = base(NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, Mode::TwoParty);
+        deferred_aes.release = table::Release::Deferred;
         let with = |mut c: Config, f: &dyn Fn(&mut Config)| {
             f(&mut c);
             c
@@ -415,18 +415,20 @@ mod tests {
             with(two, &|c| c.rho = 129),
             with(two, &|c| (c.engine, c.rho) = (Engine::Asymmetric, 64)),
             with(two, &|c| (c.engine, c.rho) = (Engine::Resumption, 64)),
-            // The response check runs in a chain-ordered ChaCha20-Poly1305 session only (its
-            // accepted neighbours below).
+            // The response check runs in a deferred ChaCha20-Poly1305 session only (its accepted
+            // neighbours below).
             with(two, &|c| c.response_check = ResponseCheck::Tags),
             with(two, &|c| c.response_check = ResponseCheck::TagsAndClose),
-            with(chain_aes, &|c| c.response_check = ResponseCheck::Tags),
-            // Chain order in a suite the program never opens (system read F4): no statement of
-            // such a session could be committed, so neither party starts one.
-            chain_aes,
+            with(deferred_aes, &|c| c.response_check = ResponseCheck::Tags),
+            // Deferred release has one seat and a resumed statement has no deferred form.
+            with(q(3, 2), &|c| c.release = table::Release::Deferred),
+            with(two, &|c| (c.engine, c.release) = (Engine::Resumption, table::Release::Deferred)),
+            // A resumed session's notary stands off the connection's path (`ResumptionOffPath`).
+            with(two, &|c| (c.engine, c.wire_seat) = (Engine::Resumption, Some(1))),
             // The response check with a split that asks the server to update its keys (F5).
             with(two, &|c| {
                 (c.release, c.response_check, c.request_split) =
-                    (ReleaseOrder::ChainOrdered, ResponseCheck::Tags, RequestSplit::ProverTail { ask_server: true });
+                    (table::Release::Deferred, ResponseCheck::Tags, RequestSplit::ProverTail { ask_server: true });
             }),
         ];
         for c in refused {
@@ -443,9 +445,11 @@ mod tests {
             with(two, &|c| c.engine = Engine::Resumption),
             with(two, &|c| c.rho = 128),
             with(two, &|c| c.engine = Engine::Asymmetric),
-            with(two, &|c| c.release = ReleaseOrder::ChainOrdered),
-            with(two, &|c| (c.release, c.response_check) = (ReleaseOrder::ChainOrdered, ResponseCheck::Tags)),
-            with(two, &|c| (c.release, c.engine, c.response_check) = (ReleaseOrder::ChainOrdered, Engine::Asymmetric, ResponseCheck::TagsAndClose)),
+            with(two, &|c| c.release = table::Release::Deferred),
+            // Which suites an application can open is the application's table, not the notary's.
+            deferred_aes,
+            with(two, &|c| (c.release, c.response_check) = (table::Release::Deferred, ResponseCheck::Tags)),
+            with(two, &|c| (c.release, c.engine, c.response_check) = (table::Release::Deferred, Engine::Asymmetric, ResponseCheck::TagsAndClose)),
         ];
         for c in accepted {
             assert_eq!(c.check(), Ok(()), "{c:?}");
@@ -458,7 +462,7 @@ mod tests {
     fn the_response_check_runs_once_per_session() {
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.seal_links = false;
-        cfg.release = ReleaseOrder::ChainOrdered;
+        cfg.release = table::Release::Deferred;
         cfg.response_check = ResponseCheck::Tags;
         let mut s = Session::unprepared(cfg, FlightPolicy::web("notary.test", 0)).unwrap();
         let p = &mut s.parties[0];
@@ -485,9 +489,6 @@ mod tests {
             fn response_admissible(&self, _: &[Vec<u8>]) -> bool {
                 false
             }
-            fn binding(&self, _: &Config) -> crate::error::Result<[u8; 96]> {
-                Ok([0; 96])
-            }
             fn commit(&self, _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> crate::error::Result<()> {
                 Ok(())
             }
@@ -497,7 +498,7 @@ mod tests {
         }
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         cfg.seal_links = false;
-        cfg.release = ReleaseOrder::ChainOrdered;
+        cfg.release = table::Release::Deferred;
         cfg.response_check = ResponseCheck::Tags;
         let records =
             vec![vec![23, 3, 3, 0, 17, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a]];

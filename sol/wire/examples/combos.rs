@@ -1,12 +1,15 @@
-//! Prints `docs/COMBINATIONS.md`: which combinations of a request's policy, its session and its
-//! deployment exist, and who refuses every other, where, with which message, read from
-//! `pqtlsn_sol_wire::combos` and nothing else.
+//! Prints `sol/COMBINATIONS.md`: which combinations of a request's policy, a session the notary's
+//! table accepts and its deployment exist, and who refuses every other, where, with which message,
+//! read from `pqtlsn_sol_wire::policy` and `pqtlsn_wire::table` and nothing else.
 //!
 //! ```text
-//! cargo run -q -p pqtlsn-sol-wire --example combos > docs/COMBINATIONS.md
-//! cargo run -q -p pqtlsn-sol-wire --example combos -- --json > explorer/combos.json
-//! cargo run -q -p pqtlsn-sol-wire --example combos -- --design docs/DESIGN.md > /tmp/DESIGN.md && mv /tmp/DESIGN.md docs/DESIGN.md
+//! cargo run -q -p pqtlsn-sol-wire --example combos > COMBINATIONS.md
+//! cargo run -q -p pqtlsn-sol-wire --example combos -- --json > ../explorer/combos.json
+//! cargo run -q -p pqtlsn-sol-wire --example combos -- --design ../docs/DESIGN.md > /tmp/DESIGN.md && mv /tmp/DESIGN.md ../docs/DESIGN.md
 //! ```
+//!
+//! (from `sol/`). The notary's own table is `docs/COMBINATIONS.md` (`pqtlsn-wire`'s example
+//! `table`); the JSON carries the rules of both, each with its table.
 //!
 //! CI regenerates all three and fails on any difference, so a change to the table is a diff of
 //! those files. The explorer reads the JSON and shows a request's row of the table (the prove
@@ -15,7 +18,8 @@
 //! `<!-- combos:trust -->` markers) written again from the table: which policies exist, and what
 //! each configuration means for whoever relies on an answer ([`TRUST`]).
 
-use pqtlsn_sol_wire::combos::*;
+use pqtlsn_sol_wire::policy::*;
+use pqtlsn_wire::table::{self, BindAt, Binding, Group, Parties, Release, Split, Suite};
 use std::fmt::Write;
 
 fn js(s: &str) -> String {
@@ -72,10 +76,11 @@ fn axes() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
 fn markdown() -> String {
     let mut o = String::new();
     let rows = rows();
-    o.push_str("# Which combinations exist\n\nsol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.\n\n");
+    o.push_str("# Which combinations exist on sol-pqtlsn\n\nsol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.\n\n");
     o.push_str(
-        "Generated from `sol/wire/src/combos.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos`; CI fails if it is stale.\n\
-         That module is the one place a combination is supported or refused. Its callers: the program at `CreateRequest` and at `Commit`;\n\
+        "Generated from `sol/wire/src/policy.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos` (from `sol/`); CI fails if it is stale.\n\
+         That module decides, over the sessions the notary's table admits (`docs/COMBINATIONS.md`, `pqtlsn_wire::table`), which of them\n\
+         serve which request, and is the one place a combination is supported or refused on sol-pqtlsn. Its callers: the program at `CreateRequest` and at `Commit`;\n\
          a seat at the hello (the session's configuration, the request account it is asked to serve, and what a seat of its kind serves);\n\
          the prover before it dials; the requester's clients before they send a `CreateRequest`; the prover daemon before it claims. The\n\
          explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.\n\n",
@@ -97,17 +102,17 @@ fn markdown() -> String {
     for (g, a, v) in axes() {
         let _ = writeln!(o, "| {g} | `{a}` | {} |", v.join(", "));
     }
-    let n_sessions = Session::all().filter(|s| session(s).is_ok()).count();
+    let n_sessions = Session::all().filter(|s| table::session(s).is_ok()).count();
     let _ = write!(
         o,
-        "\n{} policies, {} session configurations, {} deployments. `CreateRequest` takes {} policies; the hello admits {} session\n\
-         configurations ({} of them chain-ordered); {} combinations of a policy, a session and a deployment are supported.\n\n",
+        "\n{} policies, {} session configurations, {} deployments. `CreateRequest` takes {} policies; the notary's hello admits {} session\n\
+         configurations ({} of them deferred); {} combinations of a policy, a session and a deployment are supported.\n\n",
         Request::COUNT,
         Session::COUNT,
         Deployment::COUNT,
         rows.len(),
         n_sessions,
-        Session::all().filter(|s| session(s).is_ok() && s.release == Release::ChainOrdered).count(),
+        Session::all().filter(|s| table::session(s).is_ok() && s.release == Release::Deferred).count(),
         Combination::supported().count(),
     );
     o.push_str("## The policies `CreateRequest` takes, and what serves each\n\n");
@@ -131,12 +136,15 @@ fn markdown() -> String {
         );
     }
     o.push_str(
-        "\nEvery session for a request is chain-ordered, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;\n\
+        "\nEvery session for a request is deferred, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;\n\
          it runs at least the request's check and is bound at the hello or by a message.\n\
          A daemon's operator may serve less (tails, prepared sessions, engines and servers are its switches); a browser seat serves what\n\
          its row says, bound at the hello.\n\n",
     );
-    o.push_str("## Every refusal\n\nA combination not above is refused by the first of these that applies, at the earliest point where every axis the rule reads is known.\n\n");
+    o.push_str(
+        "## Every refusal\n\nA combination not above is refused by the first rule that applies, at the earliest point where every axis the rule reads is known:\n\
+         the policy's rules below at `CreateRequest`, then the notary's (`docs/COMBINATIONS.md`) on the session, then the rest of these.\n\n",
+    );
     o.push_str("| rule | refused by | at | message |\n|---|---|---|---|\n");
     for r in Rule::ALL {
         let _ = writeln!(o, "| `{}` | {} | {} | {} |", r.name(), r.by().name(), r.at().name(), r.why());
@@ -160,13 +168,14 @@ fn json() -> String {
             .join(","),
     );
     o.push_str("},\n\"rules\":[\n");
-    o.push_str(
-        &Rule::ALL
-            .iter()
-            .map(|r| format!("{{\"name\":{},\"by\":{},\"at\":{},\"why\":{}}}", js(r.name()), js(r.by().name()), js(r.at().name()), js(r.why())))
-            .collect::<Vec<_>>()
-            .join(",\n"),
-    );
+    // Both tables' rules, in the order a combination meets them: the notary's on the session, then
+    // sol-pqtlsn's (each with the point it sits at).
+    let rule = |t: &str, name: &str, by: &str, at: &str, why: &str| {
+        format!("{{\"table\":{},\"name\":{},\"by\":{},\"at\":{},\"why\":{}}}", js(t), js(name), js(by), js(at), js(why))
+    };
+    let notary = table::Rule::ALL.iter().map(|r| rule("notary", r.name(), r.by().name(), At::Hello.name(), r.why()));
+    let sol = Rule::ALL.iter().map(|r| rule("sol", r.name(), r.by().name(), r.at().name(), r.why()));
+    o.push_str(&notary.chain(sol).collect::<Vec<_>>().join(",\n"));
     // Every policy, with its verdict; a supported one with what serves it.
     o.push_str("\n],\n\"policies\":[\n");
     let all: Vec<String> = Request::all()
@@ -244,9 +253,9 @@ fn scope(some: &[Combination], all: &[Combination]) -> String {
             }
         };
     }
-    axis!("mode", Mode, |c: &Combination| c.request.unwrap().mode);
-    axis!("shape", Shape, |c: &Combination| c.request.unwrap().shape);
-    axis!("check", Check, |c: &Combination| c.request.unwrap().check);
+    axis!("mode", Mode, |c: &Combination| c.request.mode);
+    axis!("shape", Shape, |c: &Combination| c.request.shape);
+    axis!("check", Check, |c: &Combination| c.request.check);
     axis!("engine", Engine, |c: &Combination| c.session.engine);
     axis!("seat", SeatKind, |c: &Combination| c.deployment.seat);
     if parts.is_empty() {
@@ -261,7 +270,7 @@ fn design_trust() -> String {
     let all: Vec<Combination> = Combination::supported().collect();
     let mut o = String::from("| Configuration | Exists with | A forged answer needs | Also |\n|---|---|---|---|\n");
     for t in TRUST {
-        let some: Vec<Combination> = all.iter().filter(|c| (t.applies)(c.request.as_ref().unwrap(), &c.session, &c.deployment)).copied().collect();
+        let some: Vec<Combination> = all.iter().filter(|c| (t.applies)(&c.request, &c.session, &c.deployment)).copied().collect();
         if some.is_empty() {
             continue;
         }

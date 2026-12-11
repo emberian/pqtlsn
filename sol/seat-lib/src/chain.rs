@@ -1,8 +1,14 @@
-//! Chain-ordered release ([`pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered`]): the session's one seat
-//! releases its masked secret `SATS_0 xor pad` only after it sees, on a Solana cluster, the
-//! response commitment the session's submitter sealed for the session's request account. The
-//! chain witnesses the order, so the seat never sees, relays or vouches for the response, and a Solana program opens it itself from
-//! the revealed secret.
+//! Chain-ordered release (the notary's deferred release, [`pqtlsn_wire::table::Release::Deferred`]):
+//! the session's one seat releases its masked secret `SATS_0 xor pad` only after it sees, on a
+//! Solana cluster, the response commitment the session's submitter sealed for the session's request
+//! account. The chain witnesses the order, so the seat never sees, relays or vouches for the
+//! response, and a Solana program opens it itself from the revealed secret.
+//!
+//! The session's context ([`pqtlsn_mpc::session::Config::context`]) is
+//! [`pqtlsn_sol_wire::context::context`] of the program, the cluster's genesis, the request
+//! account and its submitter ([`session_context`]); the prover's admission block names the request
+//! account and carries the submitter's signature on the session id
+//! ([`pqtlsn_sol_wire::context::Admission`]).
 //!
 //! A seat reads the chain through [`ChainView`]: tests use [`FakeChain`]; a daemon uses
 //! [`RpcChain`], a JSON-RPC client of the endpoints the seat's operator chooses (each a validator
@@ -20,12 +26,14 @@
 //! What a seat requires, and which attack of the plan each check answers:
 //!
 //! * before it runs a session for request account `A` ([`check_registered`]): `A` is a request
-//!   account of the program the seat watches, claimed by its submitter, before its deadline;
+//!   account of the program the seat watches, claimed by its submitter, before its deadline, and
+//!   the session's context is the hash of this seat's program and genesis, `A` and `A`'s submitter
+//!   ([`session_context`]), whose signature on the session id the prover showed;
 //! * the configuration (`Config::check`): the authenticated engine, or the two-party
 //!   garble-then-prove engine, with the key exchange shared; the request joint, sent by the prover
-//!   (A1, A3);
-//! * at signing: exactly one request record (A3), the statement names the program, cluster and
-//!   submitter the seat read itself;
+//!   (A1, A3); a session sol-pqtlsn's table serves for the request's policy and this seat's kind
+//!   ([`pqtlsn_sol_wire::policy`]);
+//! * at signing: exactly one request record (A3), the statement signs the context above;
 //! * before signing and releasing ([`wait_committed`]): the account holds the digest of the very
 //!   statement this seat accepted, which only the submitter could have posted (A10; the program
 //!   checks the signer), before the deadline;
@@ -44,7 +52,9 @@ use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_mpc::error::{MpcError, Result};
 use pqtlsn_mpc::release::{Admission, DeferredProver, DeferredSeat, SeatHold, Verdict};
 use pqtlsn_sol_wire::account::request;
-use pqtlsn_sol_wire::combos;
+use pqtlsn_sol_wire::context::SUBMITTER_DOMAIN;
+use pqtlsn_sol_wire::policy::{self, SeatKind};
+use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
 #[cfg(any(test, feature = "test-chain"))]
 use std::collections::HashMap;
 #[cfg(any(test, feature = "test-chain"))]
@@ -88,21 +98,38 @@ pub trait ChainView: Send + Sync {
     fn slot(&self) -> Result<u64>;
 }
 
-/// How the prover gets its commitment on-chain: as the submitter, post `Commit` (the statement),
-/// write `records` (the response as received, whose [`pqtlsn_mpc::quorum::response_commitment`] is
-/// `resp_commit`) into the request's buffer and post `Seal` with `pad` and `salt`, which open the
-/// statement's [`pqtlsn_mpc::quorum::pad_commitment`]; return once the sealed commitment is seen.
+/// The session context of request account `request` of the program and cluster `cluster`, whose
+/// submitter is the Solana key `submitter`: [`pqtlsn_sol_wire::context::context`], what
+/// `Config::context` is for a session for the request and what `Commit` requires the statement to
+/// sign.
+#[must_use]
+pub fn session_context(cluster: &Cluster, request: &[u8; 32], submitter: &[u8; 32]) -> [u8; 32] {
+    pqtlsn_sol_wire::context::context(&pqtlsn_crypto::keccak::Keccak256, &cluster.program_id, &cluster.genesis, request, submitter)
+}
+
+/// The Solana address (Ed25519 public key) of the secret seed `seed`.
+#[must_use]
+pub fn solana_address(seed: &[u8; 32]) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
+/// How the prover gets its commitment on-chain: as the submitter of request account `request`,
+/// post `Commit` (the statement, kind 2), write `records` (the response as received, whose
+/// [`pqtlsn_mpc::quorum::deferred_response_commitment`] is `resp_commit`) into the request's buffer
+/// and post `Seal` with `pad` and `salt`, which open the statement's
+/// [`pqtlsn_mpc::quorum::pad_commitment`]; return once the sealed commitment is seen.
 ///
 /// # Seam contract: prover to chain
 ///
 /// *The prover guarantees:* the statement it commits is the one its seat accepted, for a session
-/// the table of combinations has for the request's policy ([`combos::serve`], checked before it
-/// dialed); the buffer it seals is the response records as received; the pad and salt open the
-/// statement's pad commitment.
+/// sol-pqtlsn's table has for the request's policy ([`policy::serve`], checked before it dialed);
+/// the buffer it seals is the response records as received; the pad and salt open the statement's
+/// pad commitment.
 ///
-/// *The program assumes none of it:* at `Commit` it checks that the statement names this
-/// program, cluster, request, submitter, server and template, describes a session
-/// [`combos::serve`] takes for the request's policy, and is recent; `Seal` takes only the buffer
+/// *The program assumes none of it:* at `Commit` it checks that the statement is kind 2, signs
+/// the context of this program, the seat's genesis, the request and its submitter
+/// ([`session_context`]), names the request's server and template, describes a session
+/// [`policy::serve`] takes for the request's policy, and is recent; `Seal` takes only the buffer
 /// whose commitment it is given.
 ///
 /// *A breach is caught by* `sol/client/tests/matrix.rs`: `run` drives this trait onto the real
@@ -112,7 +139,8 @@ pub trait ChainView: Send + Sync {
 pub trait Committer: Send + Sync {
     fn commit(
         &self,
-        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        request: &[u8; 32],
+        statement: &[u8; STATEMENT_LEN],
         resp_commit: &[u8; 32],
         records: &[Vec<u8>],
         pad: &[u8; 32],
@@ -209,19 +237,18 @@ impl Registration {
         })
     }
 
-    /// The request's policy on the axes of the table of combinations
-    /// ([`pqtlsn_sol_wire::combos::Request`]); `None` for bytes no axis has, or a number of
-    /// queries the program never takes.
+    /// The request's policy on the axes of sol-pqtlsn's table ([`policy::Request`]); `None` for
+    /// bytes no axis has, or a number of queries the program never takes.
     #[must_use]
-    pub fn policy(&self) -> Option<combos::Request> {
-        let p = combos::Request::of(self.mode, self.shape, self.check, self.prover_pay)?;
+    pub fn policy(&self) -> Option<policy::Request> {
+        let p = policy::Request::of(self.mode, self.shape, self.check, self.prover_pay)?;
         (1..=request::MAX_QUERIES as u8).contains(&self.n_queries).then_some(p)
     }
 
-    /// The verdict on a session under `cfg` for this request, by the one table every component
-    /// shares ([`combos::serve`]: the program applies it to the statement at `Commit`, so a seat
-    /// that admits a session by it never works for a statement the program refuses): `Err` with
-    /// the name of the rule that refuses it (the verdict a seat's hello sends) and its message.
+    /// The verdict on a session under `cfg` for this request, by the table every component shares
+    /// ([`policy::serve`]: the program applies it to the statement at `Commit`, so a seat that
+    /// admits a session by it never works for a statement the program refuses): `Err` with the
+    /// name of the rule that refuses it (the verdict a seat's hello sends) and its message.
     /// Nothing is forced on the requester: a seat refuses a split the request did not ask for,
     /// before any work, and a prover a request it would commit unchecked.
     ///
@@ -230,7 +257,7 @@ impl Registration {
     /// The rule's name and message ([`UNKNOWN_POLICY`] for a policy the table cannot read).
     pub fn verdict(&self, cfg: &pqtlsn_mpc::session::Config) -> std::result::Result<(), (&'static str, &'static str)> {
         let policy = self.policy().ok_or(UNKNOWN_POLICY)?;
-        combos::serve(&policy, &cfg.axes()).map_err(|rule| (rule.name(), rule.why()))
+        policy::serve(&policy, &cfg.axes()).map_err(|r| (r.name(), r.why()))
     }
 
     /// Whether the table of combinations has a session under `cfg` for this request.
@@ -253,8 +280,8 @@ impl Registration {
     }
 }
 
-/// The verdicts a chain seat sends, beside the table's rules (whose name and message are the rule's).
-pub const VERDICTS: &[Verdict] = &[
+/// The verdicts a chain seat sends of its own, before sol-pqtlsn's rules ([`policy::Rule`]).
+const OWN_VERDICTS: [Verdict; 7] = [
     Verdict { name: UNKNOWN_POLICY.0, why: UNKNOWN_POLICY.1 },
     Verdict {
         name: "request not open",
@@ -267,7 +294,11 @@ pub const VERDICTS: &[Verdict] = &[
     Verdict { name: "seat fee too low", why: "the request's seat fee is below the least this notary works for" },
     Verdict {
         name: "submitter not proven",
-        why: "the hello's Solana signature is missing or not by the request's submitter (the key that claimed it, or its requester in self mode)",
+        why: "the admission block is not a request address and the Solana signature on the session id of that request's submitter (the key that claimed it, or its requester in self mode)",
+    },
+    Verdict {
+        name: "context not the request's",
+        why: "the session's context is not the hash of the notary's program and cluster, the request account named and that account's submitter",
     },
     Verdict {
         name: "prover not the request's submitter",
@@ -275,19 +306,32 @@ pub const VERDICTS: &[Verdict] = &[
     },
 ];
 
+/// Every verdict a chain seat's admission sends besides the notary's own table's: its own, then
+/// sol-pqtlsn's rules ([`policy::Rule`], name and message the rule's).
+pub const VERDICTS: &[Verdict] = &{
+    const N: usize = OWN_VERDICTS.len() + policy::Rule::ALL.len();
+    let mut v = [Verdict { name: "", why: "" }; N];
+    let mut i = 0;
+    while i < N {
+        v[i] = if i < OWN_VERDICTS.len() {
+            OWN_VERDICTS[i]
+        } else {
+            let r = policy::Rule::ALL[i - OWN_VERDICTS.len()];
+            Verdict { name: r.name(), why: r.why() }
+        };
+        i += 1;
+    }
+    v
+};
+
 fn verdict(name: &'static str) -> Verdict {
     *VERDICTS.iter().find(|v| v.name == name).expect("a listed verdict")
 }
 
-/// What the prover's Solana key signs (Ed25519) for a chain-ordered session, before the session
-/// id: that key is the request's submitter ([`submitter_proof`]). The leading `0xff` keeps the
-/// signed bytes from ever reading as a Solana transaction message (as the off-chain message
-/// format's does).
-pub const SUBMITTER_DOMAIN: &[u8] = b"\xffpqtlsn/hello-submitter/v1";
-
 /// The Ed25519 signature, by the Solana key with secret seed `seed`, that a chain-ordered
-/// session's admission block carries: over [`SUBMITTER_DOMAIN`] and the session id, which names
-/// the request account (the configuration's context), both parties' keys and both nonces.
+/// session's admission block carries ([`pqtlsn_sol_wire::context::Admission`]): over
+/// [`SUBMITTER_DOMAIN`] and the session id, which hashes the context (the request account and its
+/// submitter among it), both parties' keys and both nonces.
 #[must_use]
 pub fn submitter_proof(seed: &[u8; 32], sid: &[u8; 32]) -> [u8; 64] {
     use ed25519_dalek::Signer;
@@ -303,11 +347,15 @@ pub fn submitter_proven(submitter: &[u8; 32], sid: &[u8; 32], sig: &[u8]) -> boo
     key.verify_strict(&[SUBMITTER_DOMAIN, sid].concat(), &ed25519_dalek::Signature::from_bytes(&sig)).is_ok()
 }
 
-/// A seat's rule for chain-ordered release ([`DeferredSeat`]): the request account `cfg.context`
-/// of the watched program admits the session, the seat waits for the commitment there and posts
-/// its own release, signed by its Jorts key.
+/// A seat's rule for chain-ordered release ([`DeferredSeat`]): the request account the admission
+/// block names, of the watched program, admits the session when the session's context is that
+/// request's ([`session_context`]); the seat waits for the commitment there and posts its own
+/// release, signed by its Jorts key.
 #[derive(Clone)]
 pub struct ChainSeat {
+    /// What runs this seat: the deployments sol-pqtlsn's table lets it serve
+    /// ([`policy::seat_serves`]).
+    pub kind: SeatKind,
     pub view: Arc<dyn ChainView>,
     pub poll: Duration,
     pub timeout: Duration,
@@ -345,25 +393,32 @@ impl ChainSeat {
 
 impl DeferredSeat for ChainSeat {
     fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
-        let reg = check_registered(&*self.view, &a.cfg.context).map_err(|_| verdict("request not open"))?;
-        if !submitter_proven(&reg.submitter, a.sid, a.proof) {
+        let block = pqtlsn_sol_wire::context::Admission::from_bytes(a.proof).ok_or(verdict("submitter not proven"))?;
+        let reg = check_registered(&*self.view, &block.request).map_err(|_| verdict("request not open"))?;
+        if !submitter_proven(&reg.submitter, a.sid, &block.submitter_sig) {
             return Err(verdict("submitter not proven"));
+        }
+        // The context the session signs is this seat's program and cluster, the request it read
+        // and that request's submitter: what `Commit` requires of the statement.
+        if session_context(&self.view.cluster(), &block.request, &reg.submitter) != a.cfg.context {
+            return Err(verdict("context not the request's"));
         }
         if let Some(accounts) = &self.prover_accounts {
             if !accounts.iter().any(|(k, sol)| k == a.prover_key && *sol == reg.submitter) {
                 return Err(verdict("prover not the request's submitter"));
             }
         }
-        // The requester's policy and this session, by the one table every component shares
-        // (`combos::serve`, which the program applies to the statement at `Commit`): the verdict
-        // is the name of the rule that refuses.
+        // The requester's policy and this session, by the table every component shares
+        // (`policy::serve`, which the program applies to the statement at `Commit`), and the
+        // deployments this seat's kind serves: the verdict is the name of the rule that refuses.
         reg.verdict(a.cfg).map_err(|(name, why)| Verdict { name, why })?;
+        policy::seat_serves(&a.cfg.axes(), self.kind).map_err(|r| Verdict { name: r.name(), why: r.why() })?;
         // The seat fee the request pays is at least the least this seat works for (R6).
         check_seat_fee(&reg, self.min_seat_fee).map_err(|_| verdict("seat fee too low"))?;
         // The request's seat holds this seat's key and owner, checked before any work rather than
         // at release (sol-review-3 L7; F7).
         check_seat(&*self.view, &reg, &self.release_key.public_key(), &self.owner, a.seat_key).map_err(|_| verdict("not the request's seat"))?;
-        let hold = ChainHold { seat: self.clone(), request: a.cfg.context, link_key: a.seat_key.to_vec(), committed: None, released: false };
+        let hold = ChainHold { seat: self.clone(), request: block.request, link_key: a.seat_key.to_vec(), committed: None, released: false };
         Ok((Box::new(hold), Some(reg.submitter)))
     }
 
@@ -389,31 +444,15 @@ pub fn sealable(records: &[Vec<u8>]) -> bool {
     buf.len() <= request::MAX_BUFFER as usize && pqtlsn_wire::records::tile(&buf).is_some()
 }
 
-/// The program, cluster and submitter of request `account` as `view` reads it: the statement's
-/// chain fields.
-fn binding_of(view: &dyn ChainView, account: &[u8; 32]) -> Result<[u8; 96]> {
+/// The request account `account` names the template it was made for (and a pool request carries
+/// its bytes), and its policy takes the session: a session over any other request stops before a
+/// record is made.
+fn check_request(view: &dyn ChainView, account: &[u8; 32], cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32]) -> Result<()> {
     let reg = view
         .account(account)?
         .as_deref()
         .and_then(Registration::read)
-        .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
-    let c = view.cluster();
-    let mut b = [0u8; 96];
-    b[..32].copy_from_slice(&c.program_id);
-    b[32..64].copy_from_slice(&c.genesis);
-    b[64..].copy_from_slice(&reg.submitter);
-    Ok(b)
-}
-
-/// The request account names the template it was made for (and a pool request carries its
-/// bytes), and its policy takes the session: a session over any other request stops before a
-/// record is made.
-fn check_request(view: &dyn ChainView, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32]) -> Result<()> {
-    let reg = view
-        .account(&cfg.context)?
-        .as_deref()
-        .and_then(Registration::read)
-        .ok_or(MpcError::Refused("the context is not a request account of the program"))?;
+        .ok_or(MpcError::Refused("the session's request is not a request account of the program"))?;
     if reg.template != *template {
         return Err(MpcError::Refused("the request is not the template the request account names"));
     }
@@ -437,15 +476,11 @@ struct ChainHold {
 
 impl SeatHold for ChainHold {
     fn request(&mut self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32]) -> Result<()> {
-        check_request(&*self.seat.view, cfg, template)
+        check_request(&*self.seat.view, &self.request, cfg, template)
     }
 
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         sealable(records)
-    }
-
-    fn binding(&self) -> Result<[u8; 96]> {
-        binding_of(&*self.seat.view, &self.request)
     }
 
     fn committed(&mut self, message: &[u8]) -> Result<()> {
@@ -488,8 +523,9 @@ impl SeatHold for ChainHold {
     }
 }
 
-/// The prover's side of chain-ordered release ([`DeferredProver`]): as the request's submitter
-/// (Solana seed `submitter`), it proves so at the hello and commits through `committer`.
+/// The prover's side of chain-ordered release ([`DeferredProver`]): as the submitter (Solana seed
+/// `submitter`) of request account `request`, it proves so at the hello, names the request, and
+/// commits through `committer`. Its session's context is [`ChainProver::context`].
 #[derive(Clone)]
 pub struct ChainProver {
     pub view: Arc<dyn ChainView>,
@@ -497,32 +533,44 @@ pub struct ChainProver {
     /// The secret seed of the request's submitter's Solana key (the key that claimed it, or the
     /// requester in self mode; a Solana keypair file's first 32 bytes).
     pub submitter: [u8; 32],
+    /// The request account the session is for.
+    pub request: [u8; 32],
+}
+
+impl ChainProver {
+    /// The context of this prover's session ([`session_context`] of its view's program and
+    /// cluster, its request and its submitter key): what its `Config::context` must be.
+    #[must_use]
+    pub fn context(&self) -> [u8; 32] {
+        session_context(&self.view.cluster(), &self.request, &solana_address(&self.submitter))
+    }
 }
 
 impl DeferredProver for ChainProver {
-    fn admission(&self, _cfg: &pqtlsn_mpc::session::Config, sid: &[u8; 32]) -> Result<Vec<u8>> {
-        Ok(submitter_proof(&self.submitter, sid).to_vec())
+    fn admission(&self, cfg: &pqtlsn_mpc::session::Config, sid: &[u8; 32]) -> Result<Vec<u8>> {
+        if cfg.context != self.context() {
+            return Err(MpcError::Refused("the session's context is not this prover's request's"));
+        }
+        let block = pqtlsn_sol_wire::context::Admission { request: self.request, submitter_sig: submitter_proof(&self.submitter, sid) };
+        Ok(block.to_bytes().to_vec())
     }
 
     fn request(&self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32]) -> Result<()> {
-        check_request(&*self.view, cfg, template)
+        check_request(&*self.view, &self.request, cfg, template)
     }
 
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         sealable(records)
     }
 
-    fn binding(&self, cfg: &pqtlsn_mpc::session::Config) -> Result<[u8; 96]> {
-        binding_of(&*self.view, &cfg.context)
-    }
-
     fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()> {
         let statement = pqtlsn_mpc::quorum::signed_part(message)
-            .and_then(|s| <&[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN]>::try_from(s.as_slice()).ok())
-            .ok_or(MpcError::Malformed("statement"))?;
+            .filter(|s| pqtlsn_wire::statement::kind_of(s) == Some(pqtlsn_wire::statement::Kind::SharedDeferred))
+            .and_then(|s| <&[u8; STATEMENT_LEN]>::try_from(s).ok())
+            .ok_or(MpcError::Malformed("a deferred statement"))?;
         let pad: &[u8; 32] = pad.try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
-        let resp = pqtlsn_mpc::quorum::chain_response_commitment(records).ok_or(MpcError::Malformed("a response the program would not seal"))?;
-        self.committer.commit(statement, &resp, records, pad, salt)
+        let resp = pqtlsn_mpc::quorum::deferred_response_commitment(records).ok_or(MpcError::Malformed("a response the program would not seal"))?;
+        self.committer.commit(&self.request, statement, &resp, records, pad, salt)
     }
 
     fn verdicts(&self) -> &'static [Verdict] {
@@ -643,29 +691,6 @@ pub fn check_seat_fee(reg: &Registration, min_seat_fee: u64) -> Result<()> {
         return Err(MpcError::Refused("the request's seat fee is below this seat's minimum"));
     }
     Ok(())
-}
-
-/// Everything a seat requires of a chain-ordered session's request account `cfg.context` before
-/// it does any work, on every path (the hello of a seat in another process applies the same
-/// checks one by one, [`pqtlsn_mpc::remote`], to name each refusal): it is claimed and open
-/// ([`check_registered`]), its policy allows `cfg` ([`Registration::allows`]), it pays at least
-/// `min_seat_fee` ([`check_seat_fee`]), and its seat holds this seat's Jorts key `pk` and is owned
-/// by `owner` and names its link key `link_key` ([`check_seat`]). Returns the request.
-pub fn admit(
-    view: &dyn ChainView,
-    cfg: &pqtlsn_mpc::session::Config,
-    pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN],
-    owner: &[u8; 32],
-    link_key: &[u8],
-    min_seat_fee: u64,
-) -> Result<Registration> {
-    let reg = check_registered(view, &cfg.context)?;
-    if let Some(why) = reg.refusal(cfg) {
-        return Err(MpcError::Refused(why));
-    }
-    check_seat_fee(&reg, min_seat_fee)?;
-    check_seat(view, &reg, pk, owner, link_key)?;
-    Ok(reg)
 }
 
 /// Wait until `account`, as the view reads it, holds `digest` as its committed statement
@@ -818,7 +843,7 @@ impl FakeChain {
         if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
             b[request::REQUEST_SHAPE] = shape;
             // As the program creates it: a request with a tail is its requester's own
-            // (`combos::Rule::PoolTail`).
+            // (`policy::Rule::PoolTail`).
             if shape != request::SHAPE_JOINT {
                 b[request::MODE] = request::MODE_SELF;
             }
@@ -929,22 +954,29 @@ impl ChainView for FakeChain {
 
 #[cfg(any(test, feature = "test-chain"))]
 impl Committer for FakeChain {
+    /// As the program's `Commit` and `Seal`: a deferred statement (kind 2) whose context is this
+    /// chain's program and genesis, `request` and the request's submitter, and a pad that opens its
+    /// pad commitment.
     fn commit(
         &self,
-        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        request: &[u8; 32],
+        statement: &[u8; STATEMENT_LEN],
         resp: &[u8; 32],
         records: &[Vec<u8>],
         pad: &[u8; 32],
         salt: &[u8; 32],
     ) -> Result<()> {
         use pqtlsn_wire::Keccak;
-        let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
-        // As the program: a pad that does not open the statement's commitment is refused.
-        if pqtlsn_mpc::quorum::pad_commitment(pad, salt) != w.pad_commit {
+        let st = pqtlsn_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
+        let submitter = self.account(request)?.as_deref().and_then(Registration::read).map(|r| r.submitter);
+        if submitter.is_none_or(|s| st.core().context != session_context(&self.cluster, request, &s)) {
+            return Err(MpcError::Refused("the program refused the statement's context"));
+        }
+        if st.pad_commit() != Some(pqtlsn_mpc::quorum::pad_commitment(pad, salt)) {
             return Err(MpcError::Refused("the program refused the pad"));
         }
         let poster = *self.poster.lock().unwrap();
-        if self.post_commitment(&w.request_account, &poster, &pqtlsn_crypto::keccak::Keccak256.hash(statement), resp, records.len() as u32, pad) {
+        if self.post_commitment(request, &poster, &pqtlsn_crypto::keccak::Keccak256.hash(statement), resp, records.len() as u32, pad) {
             Ok(())
         } else {
             Err(MpcError::Refused("the program refused the commitment"))
@@ -1418,13 +1450,13 @@ mod tests {
     /// A request's response check (`request::CHECK`) admits only a session running at least that
     /// check: a seat refuses at its hello, and a prover before its request record, a session whose
     /// commit rule would be weaker than the rule the program faults by. The verdicts are the
-    /// table's ([`combos::serve`]); this pins the ones the reviews found missing.
+    /// table's ([`policy::serve`]); this pins the ones the reviews found missing.
     #[test]
     fn a_checked_request_allows_only_a_session_running_its_check() {
         use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
         use pqtlsn_mpc::session::{Config, Mode, ResponseCheck};
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
-        cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
         let reg = |check: u8| {
             let mut a = vec![0u8; request::HEAD_LEN + request::QUERY_SIZE];
             a[..8].copy_from_slice(&request::MAGIC);
@@ -1450,7 +1482,6 @@ mod tests {
             // System read F4: the program opens only ChaCha20-Poly1305.
             let aes = Config { suite: CipherSuite::Aes128GcmSha256, response_check: ResponseCheck::Off, ..c };
             assert_eq!(rule(&reg(0), &aes), Some("ChainSuite"), "an AES session can never be committed");
-            assert_eq!(aes.check(), Err(combos::Rule::ChainSuite.why()), "and the prover refuses its own configuration before it dials");
         }
         assert_eq!(
             reg(both).refusal(&Config { response_check: ResponseCheck::Tags, ..cfg }),
@@ -1719,7 +1750,13 @@ mod tests {
     const SEAT: [u8; 32] = [0x5e; 32];
     const OWNER: [u8; 32] = [0xa0; 32];
 
-    /// A statement message for request account [`ACCT`], session `sid`, server `a.test`.
+    /// The context of a session for request account [`ACCT`] of the default cluster, submitted
+    /// by [`SUBMITTER`].
+    fn acct_context() -> [u8; 32] {
+        session_context(&Cluster::default(), &ACCT, &SUBMITTER)
+    }
+
+    /// A deferred statement message for request account [`ACCT`], session `sid`, server `a.test`.
     fn message(sid: u8) -> Vec<u8> {
         use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
         let st = pqtlsn_mpc::quorum::Statement {
@@ -1727,19 +1764,18 @@ mod tests {
             suite: CipherSuite::ChaCha20Poly1305Sha256,
             time_unix: pqtlsn_mpc::quorum::unix_now(),
             server_name: "a.test".to_string(),
-            hello_hash: vec![1; 32],
-            handshake_hash: vec![2; 32],
-            server_handshake_traffic_secret: vec![3; 32],
             server_key: [4; 32],
             req_commit: [5; 32],
-            resp_ciphertext_commit: [0; 32],
             sats_commitment: [7; 32],
-            pad_commitment: [0; 32],
             seat_keys: [0; 32],
             request_template: [8; 32],
-            context: ACCT,
-            release: pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered,
-            chain: pqtlsn_mpc::quorum::ChainBinding::default(),
+            context: acct_context(),
+            part: pqtlsn_mpc::quorum::Part::Shared {
+                hello_hash: vec![1; 32],
+                handshake_hash: vec![2; 32],
+                server_handshake_traffic_secret: vec![3; 32],
+                release: pqtlsn_wire::statement::Release::Deferred { pad_commit: [6; 32] },
+            },
         };
         pqtlsn_mpc::quorum::signed_message(
             &[sid; 32],
@@ -1760,6 +1796,7 @@ mod tests {
         chain.add_seat(SEAT, OWNER, key.public_key(), link);
         chain.register(ACCT, SUBMITTER, 1_000, [0; 32]);
         let seat = ChainSeat {
+            kind: SeatKind::Daemon,
             view: chain.clone(),
             poll: Duration::from_millis(1),
             timeout: Duration::from_millis(300),
@@ -1899,40 +1936,66 @@ mod tests {
     /// proven by its submitter's Solana signature on the session id; under `prover_accounts` only
     /// for a listed prover key and only for requests claimed by the Solana key listed with it; only
     /// for a session the table serves for the request's policy; and prepares only for listed keys.
+    /// Spec stage 3: only when the session's context is the hash of this seat's program and
+    /// genesis, the request named and its submitter; a context naming another program, genesis,
+    /// request or submitter is refused before any work.
     #[test]
-    fn a_chain_seat_admits_only_a_proven_listed_submitters_open_request() {
+    fn a_chain_seat_admits_only_a_proven_listed_submitters_open_request_under_its_context() {
         use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
         use pqtlsn_mpc::release::{Admission, DeferredSeat};
         use pqtlsn_mpc::session::{Config, Mode};
+        use pqtlsn_sol_wire::context::Admission as Block;
         let link = b"the seat's link key".to_vec();
-        let key = jorts_seat();
-        let (chain, seat) = seat_on_chain(key, &link);
+        let (chain, seat) = seat_on_chain(jorts_seat(), &link);
         let (my_seed, their_seed) = ([5u8; 32], [6u8; 32]);
-        let solana = |seed: &[u8; 32]| ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes();
-        chain.register([9; 32], solana(&my_seed), 1_000, [0; 32]);
-        chain.register([8; 32], solana(&their_seed), 1_000, [0; 32]);
+        let (mine, theirs) = (solana_address(&my_seed), solana_address(&their_seed));
+        chain.register([9; 32], mine, 1_000, [0; 32]);
+        chain.register([8; 32], theirs, 1_000, [0; 32]);
         let prover = [7u8; 32];
-        let seat = ChainSeat { prover_accounts: Some(vec![(prover, solana(&my_seed))]), ..seat };
+        let seat = ChainSeat { prover_accounts: Some(vec![(prover, mine)]), ..seat };
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
-        cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
         let sid = [0x51; 32];
-        let admit = |context: [u8; 32], prover: &[u8; 32], seed: &[u8; 32], cfg: Config| {
+        let cluster = chain.cluster;
+        let admit_with = |proof: &[u8], context: [u8; 32], prover: &[u8; 32], cfg: Config| {
             let c = Config { context, ..cfg };
-            let proof = submitter_proof(seed, &sid);
-            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: prover, seat_key: &link, proof: &proof })
-                .map(|(_, charged)| charged)
-                .map_err(|v| v.name)
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: prover, seat_key: &link, proof }).map(|(_, charged)| charged).map_err(|v| v.name)
         };
-        assert_eq!(admit([3; 32], &prover, &my_seed, cfg), Err("request not open"), "no such request");
-        assert_eq!(admit([9; 32], &prover, &their_seed, cfg), Err("submitter not proven"), "another key's signature");
-        assert_eq!(admit([8; 32], &prover, &their_seed, cfg), Err("prover not the request's submitter"), "another key's claim");
-        assert_eq!(admit([9; 32], &[3; 32], &my_seed, cfg), Err("prover not the request's submitter"), "an unlisted prover key");
+        let admit = |request: [u8; 32], context: [u8; 32], prover: &[u8; 32], seed: &[u8; 32], cfg: Config| {
+            admit_with(&Block { request, submitter_sig: submitter_proof(seed, &sid) }.to_bytes(), context, prover, cfg)
+        };
+        let ctx = |request: [u8; 32], submitter: [u8; 32]| session_context(&cluster, &request, &submitter);
+        let ok = ctx([9; 32], mine);
+        assert_eq!(admit([3; 32], ctx([3; 32], mine), &prover, &my_seed, cfg), Err("request not open"), "no such request");
+        assert_eq!(admit([9; 32], ok, &prover, &their_seed, cfg), Err("submitter not proven"), "another key's signature");
+        let sig = submitter_proof(&my_seed, &sid);
+        assert_eq!(admit_with(&sig, ok, &prover, cfg), Err("submitter not proven"), "a signature without the request's address");
+        for (context, what) in [
+            (session_context(&Cluster { program_id: [0x77; 32], ..cluster }, &[9; 32], &mine), "another program"),
+            (session_context(&Cluster { genesis: [0x77; 32], ..cluster }, &[9; 32], &mine), "another genesis"),
+            (ctx([8; 32], mine), "another request"),
+            (ctx([9; 32], theirs), "another submitter"),
+            ([9; 32], "the bare request address"),
+        ] {
+            assert_eq!(admit([9; 32], context, &prover, &my_seed, cfg), Err("context not the request's"), "{what}");
+        }
+        assert_eq!(admit([8; 32], ctx([8; 32], theirs), &prover, &their_seed, cfg), Err("prover not the request's submitter"), "another key's claim");
+        assert_eq!(admit([9; 32], ok, &[3; 32], &my_seed, cfg), Err("prover not the request's submitter"), "an unlisted prover key");
         let aes = Config { suite: CipherSuite::Aes128GcmSha256, ..cfg };
-        assert_eq!(admit([9; 32], &prover, &my_seed, aes), Err("ChainSuite"), "a session the table never serves");
-        assert_eq!(admit([9; 32], &prover, &my_seed, cfg), Ok(Some(solana(&my_seed))), "charged to the submitter");
+        assert_eq!(admit([9; 32], ok, &prover, &my_seed, aes), Err("ChainSuite"), "a session the table never serves");
+        assert_eq!(admit([9; 32], ok, &prover, &my_seed, cfg), Ok(Some(mine)), "charged to the submitter");
         assert_eq!(seat.prepares_for(&prover), Some(true));
         assert_eq!(seat.prepares_for(&[3; 32]), Some(false));
-        assert!(seat.verdicts().iter().any(|v| v.name == "prover not the request's submitter"));
+        for name in ["prover not the request's submitter", "context not the request's", "ChainSuite", "ShapeMismatch"] {
+            assert!(seat.verdicts().iter().any(|v| v.name == name), "{name}");
+        }
+        // The prover's side: it names its request and proves its submitter for a session under its
+        // own request's context only.
+        let p = ChainProver { view: chain.clone(), committer: chain.clone(), submitter: my_seed, request: [9; 32] };
+        assert_eq!(p.context(), ok);
+        assert!(p.admission(&Config { context: ctx([8; 32], mine), ..cfg }, &sid).is_err(), "another request's context");
+        let block = p.admission(&Config { context: ok, ..cfg }, &sid).unwrap();
+        assert_eq!(admit_with(&block, ok, &prover, cfg), Ok(Some(mine)));
     }
 
     /// System read F10: what `Seal` takes, which a chain seat and prover admit before the response

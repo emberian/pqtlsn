@@ -13,7 +13,7 @@
 //                              stream to that prover. A secret for this seat as the registration is.
 // A direct= in the query is refused: the query goes to whoever serves the page.
 // Parameters in the query:
-//   chain=1                    a chain-ordered session (chain.js); this is also what the page
+//   chain=1                    a deferred-release session for a request account (chain.js); this is also what the page
 //                              offers when neither #direct= nor link= names a session
 //   link=ws://host:port/link   a session through a WebSocket bridge to the prover
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
@@ -203,7 +203,7 @@ async function transportStats(stream) {
  * Start the seat: the worker with the checked wasm, which makes its keys at once. Resolves to
  * {mode, keys, serve({args, onEvent, onRelease}) -> report}. `keys` holds the public halves (the
  * ML-DSA-87 key's SHA3-256, the Jorts public key). `serve` runs one session on the transport the
- * query names; `onRelease(request, data)` gets a chain-ordered seat's signed Release instruction.
+ * query names; `onRelease(request, data)` gets a deferred-release seat's signed Release instruction.
  */
 async function makeSeat({ onEvent }) {
   const jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
@@ -255,6 +255,10 @@ async function makeSeat({ onEvent }) {
       }
     }
     const done = new Promise((resolve, reject) => { handlers.report = resolve; handlers.fail = reject; });
+    // The carried link the seat is reached over, for the notary's table (`pqtlsn_wire::table::Transport`):
+    // a relay, WebTransport, or a WebSocket (wss, or the worker's own socket to the link).
+    const carried = relay ? "relay" : pageOwns && handlers.stream.transport === "webtransport" ? "webtransport" : "wss";
+    args = [args, `transport=${carried}`].filter(Boolean).join("\n");
     worker.postMessage({ type: "serve", link: pageOwns ? null : defaultLink(), args, sab: r && r.sab });
     const stream = handlers.stream;
     if (stream) {
@@ -287,7 +291,7 @@ function showEvent(ev) {
 async function main() {
   $("wasm-hash").textContent = manifest.files["pqtlsn_seat.wasm"];
   $("commit").textContent = manifest.commit;
-  // A chain-ordered session is started from its form (chain.js); one named by its prover's
+  // A deferred-release session is started from its form (chain.js); one named by its prover's
   // registration (#direct=) or a bridge (link=), at once.
   if (q.get("chain") === "1" || (!directParam && !q.has("link"))) {
     const chain = await load("chain.js");

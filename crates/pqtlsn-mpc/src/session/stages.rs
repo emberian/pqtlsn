@@ -198,7 +198,7 @@ pub fn open_stage(cfg: &Config, tag: &str, handles: &[Handle], binding: &[u8]) -
 
 /// From the master secret: the client write key and IV (kept), `SATS_0 xor pad` as Shamir
 /// shares, one private output per seat, and [`crate::quorum::sats_commitment`] of `SATS_0` to
-/// every party (output index `seats`; under chain-ordered release followed there by
+/// every party (output index `seats`; under deferred release followed there by
 /// [`crate::quorum::pad_commitment`]). The transcript hash through the server `Finished` is the
 /// seats' input ([`transcript_input`]; with several seats their disagreement flag is output
 /// `seats + 1`), so the stage can be built before the hash exists.
@@ -255,44 +255,44 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
 }
 
 /// Bytes of the prover's inputs to the release ([`sats_release`]): its pad (the hash length),
-/// and under chain-ordered release a 32-byte salt for the pad commitment.
+/// and under deferred release a 32-byte salt for the pad commitment.
 #[must_use]
 pub(crate) fn prover_release_len(cfg: &Config) -> usize {
-    let salt = if cfg.release == crate::quorum::ReleaseOrder::ChainOrdered { 32 } else { 0 };
+    let salt = if cfg.release == pqtlsn_wire::table::Release::Deferred { 32 } else { 0 };
     cfg.suite.hash().out_len() + salt
 }
 
 /// The part of a stage id that names the circuit [`sats_release`] builds for `cfg`: one seat
 /// (the masked secret) or Shamir shares, with or without the pad commitment.
 pub(crate) fn release_id_part(cfg: &Config) -> &'static [u8] {
-    match (cfg.mode.seats() == 1, cfg.release == crate::quorum::ReleaseOrder::ChainOrdered) {
-        (true, true) => b"chain-ordered/pad-commit/one-seat-masked",
+    match (cfg.mode.seats() == 1, cfg.release == pqtlsn_wire::table::Release::Deferred) {
+        (true, true) => b"deferred/pad-commit/one-seat-masked",
         (true, false) => b"one-seat-masked",
-        (false, true) => b"chain-ordered/pad-commit",
+        (false, true) => b"deferred/pad-commit",
         (false, false) => b"",
     }
 }
 
 /// The release outputs of an application stage: `SATS_0 xor pad` (outputs `0 .. seats`, each
 /// seat's to that seat alone), and the commitment to `SATS_0` to every party (output `seats`).
-/// Declares, in order, the prover's pad (and salt, under chain-ordered release) and the seats'
+/// Declares, in order, the prover's pad (and salt, under deferred release) and the seats'
 /// coefficient inputs (none with one seat).
 ///
-/// With one seat (every session on the Solana path) its output is `SATS_0 xor pad` itself, the
+/// With one seat (every deferred session) its output is `SATS_0 xor pad` itself, the
 /// Lean-emitted `release_masked_h32` / `release_masked_h48`
 /// (`PqTlsn.Circuit.Release.mask_eval`): the masked secret the seat signs and posts. With more,
 /// the outputs are Shamir shares, the Lean-emitted `release_shares_h32` / `release_shares_h48`
 /// (`PqTlsn.Circuit.Release.release_eval`): the polynomial with constant term `SATS_0 xor pad`
 /// and the seats' coefficients, zero above degree `t - 1`, at the points `1 ..= 16`.
 ///
-/// Under chain-ordered release output `seats` is followed by
+/// Under deferred release output `seats` is followed by
 /// `Keccak-256("pqtlsn/pad" || pad || salt)` (`pad_commit_h32` / `pad_commit_h48`,
-/// `PqTlsn.Circuit.Release.padCommit_eval`), which the seats sign. The prover posts the pad and the
-/// salt with its response commitment, the Solana program refuses them unless they open this
-/// commitment, and only then can a seat's release land; the secret is the seats' shares combined,
-/// xor the pad. So no coalition of seats holds `SATS_0` before the response is fixed on-chain (a
-/// seat that did could seal records for an on-path party to inject), and a reconstruction that
-/// fails the SATS commitment is the seats' doing, never a wrong pad.
+/// `PqTlsn.Circuit.Release.padCommit_eval`), which the seats sign. The prover hands the pad and
+/// the salt to the application with its response commitment, the application refuses them unless
+/// they open this commitment, and only then can a seat's release land; the secret is the seats'
+/// shares combined, xor the pad. So no coalition of seats holds `SATS_0` before the response is
+/// fixed (a seat that did could seal records for an on-path party to inject), and a
+/// reconstruction that fails the SATS commitment is the seats' doing, never a wrong pad.
 pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitment: &[Bit]) -> Vec<Output> {
     use crate::xorand::Program;
     let n = cfg.computing();
@@ -300,8 +300,8 @@ pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitme
     let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
     assert!(seats <= SHARE_POINTS, "Config::check refuses more than {SHARE_POINTS} seats");
     let pad = b.inputs(0, 8 * hl);
-    let chain = cfg.release == crate::quorum::ReleaseOrder::ChainOrdered;
-    let pad_commit = chain.then(|| {
+    let deferred = cfg.release == pqtlsn_wire::table::Release::Deferred;
+    let pad_commit = deferred.then(|| {
         let mut x = pad.clone();
         x.extend(b.inputs(0, 256));
         let program = if hl == 32 { Program::PadCommitH32 } else { Program::PadCommitH48 };

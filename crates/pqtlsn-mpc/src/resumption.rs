@@ -130,10 +130,13 @@
 //!
 //! # (3) What a receipt from this engine attests
 //!
-//! The statement's `server_key` is the chain the notary verified in **its own** full
-//! handshake with `server_name`, inside the same session, moments before; `hello_hash`,
-//! `handshake_hash` and the server handshake traffic secret are all zero (the notary never knows
-//! them, and must not); the engine byte names [`crate::session::Engine::Resumption`]. With the
+//! The statement is a resumed one (`pqtlsn/statement` kind 3, [`crate::quorum::Part::Resumed`]):
+//! its `server_key` is the chain the notary verified in **its own** full handshake with
+//! `server_name`, inside the same session, moments before; it carries no transcript (no hello
+//! hash, handshake hash or server handshake traffic secret: the notary never knows them, and must
+//! not), and it names the notary's position, [`pqtlsn_wire::statement::NotaryPosition::OffPath`],
+//! which the table makes a fact of the configuration (`ResumptionOffPath`: a seat never holds the
+//! connection). With the
 //! receipt's other checks ([`crate::receipt`]) it attests: an entity that could decrypt a ticket the
 //! server issued to the notary, over a connection in which the server proved possession of the
 //! certificate key for `server_name` (classical signature, as for every engine here), answered the
@@ -1066,29 +1069,25 @@ mod tests {
         );
     }
 
-    /// A resumption receipt names its engine and nothing else: its engine byte (5) parses back to
-    /// [`Engine::Resumption`], which is not peek resistant.
+    /// A resumption's statement is kind 3: no engine byte (the kind is the engine), no transcript,
+    /// the notary's position, and it parses back to [`Engine::Resumption`], which is not peek
+    /// resistant.
     #[test]
-    fn the_signed_engine_byte_names_the_resumption_engine() {
-        use crate::quorum::{signed_message, SignedMessage, Statement};
+    fn a_resumed_statement_is_kind_three() {
+        use crate::quorum::{signed_message, Part, SignedMessage, Statement};
+        use pqtlsn_wire::statement::{Kind, NotaryPosition, RESUMED_LEN};
         let st = Statement {
             group: NamedGroup::MlKem1024,
             suite: CipherSuite::ChaCha20Poly1305Sha256,
             time_unix: 1,
             server_name: "notary.test".into(),
-            hello_hash: vec![0; 32],
-            handshake_hash: vec![0; 32],
-            server_handshake_traffic_secret: vec![0; 32],
             server_key: [1; 32],
             req_commit: [2; 32],
-            resp_ciphertext_commit: [3; 32],
             sats_commitment: [4; 32],
-            pad_commitment: [0; 32],
             seat_keys: [0; 32],
             request_template: [5; 32],
             context: [6; 32],
-            release: crate::quorum::ReleaseOrder::Relayed,
-            chain: crate::quorum::ChainBinding::default(),
+            part: Part::Resumed { position: NotaryPosition::OffPath, resp_commit: [3; 32] },
         };
         let m = signed_message(
             &[7; 32],
@@ -1100,9 +1099,9 @@ mod tests {
             &[[8; 32]],
             &st,
         );
-        assert_eq!(m[148], 5);
+        assert_eq!((m[17], m.len()), (Kind::Resumed as u8, RESUMED_LEN + 1 + st.server_name.len() + 32 + 32));
         let p = SignedMessage::parse(&m).unwrap();
-        assert_eq!(p.engine, Engine::Resumption);
+        assert_eq!((p.engine, p.seats, &p.statement), (Engine::Resumption, 1, &st));
         for (b, e) in [(1, Some(Engine::Authenticated)), (2, Some(Engine::Asymmetric)), (3, None), (4, None)] {
             assert_eq!(Engine::from_id(b), e);
         }

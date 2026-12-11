@@ -7,12 +7,14 @@
 //!   [`pqtlsn_mpc::release::DeferredSeat`] and [`pqtlsn_mpc::release::DeferredProver`]).
 //! * [`release_key`], [`jorts`], [`signer`]: the seat's release key (Jorts Everyday80), its
 //!   journal, and its place in the seat's signer process.
-//! * [`soltx`]: the transactions a seat or prover signs and sends, without the Solana SDK.
-//! * [`receipt`]: a chain-ordered receipt checked against the request account.
+//! * [`soltx`]: the transactions a seat or prover signs and sends, without the Solana SDK;
+//!   [`commit`]: the prover's commitment through it.
+//! * [`receipt`]: a chain-ordered receipt (statement kind 2) checked against its request account.
 //! * [`sol`]: the session directory and release files of the client in another process.
 #![forbid(unsafe_code)]
 
 pub mod chain;
+pub mod commit;
 pub mod jorts;
 pub mod receipt;
 pub mod release_key;

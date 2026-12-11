@@ -457,6 +457,20 @@ impl RpcChain {
         Err(last)
     }
 
+    /// The lamports an account of `len` bytes holds to be rent-exempt
+    /// (`getMinimumBalanceForRentExemption`): the first endpoint that answers. (An endpoint that
+    /// understates it makes the transaction fail: liveness, no more.)
+    pub fn rent_exempt(&self, len: usize) -> TxResult<u64> {
+        let mut last = TxError::Build("no RPC endpoint");
+        for e in self.endpoints() {
+            match rpc_call(e, "getMinimumBalanceForRentExemption", serde_json::json!([len, {"commitment": self.commitment().rpc()}])) {
+                Ok(r) => return r.as_u64().ok_or(TxError::Chain(MpcError::Malformed("RPC rent"))),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
     /// `sendTransaction` to every endpoint, preflight at the view's commitment. `Ok` if any
     /// accepted it; else the first refusal (a preflight refusal carries the program's logs).
     pub fn send_transaction(&self, tx: &Signed) -> TxResult<()> {

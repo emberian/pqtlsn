@@ -146,6 +146,9 @@ export function owned(acc, owner, t, { min = false } = {}) {
   return ascii(d.subarray(0, 8)) === t.magic ? d : null;
 }
 
+/** layouts.json's tables of a `pqtlsn/statement`: kinds 1 and 2 share one, kind 3 has its own. */
+export const STATEMENT_TABLES = { shared: "statement_pqtlsn_statement_kinds_1_and_2", resumed: "statement_pqtlsn_statement_kind_3" };
+
 /** The layouts, with lookups. `L` is layouts.json parsed. */
 export class Layouts {
   constructor(L) {
@@ -245,8 +248,32 @@ export class Layouts {
     };
   }
 
+  /** A `pqtlsn/statement` (`pqtlsn_wire::statement`): its tag and version checked, its kind read
+   *  from its head and the kind's table applied, its length the kind's. `kind` 1 (shared handshake,
+   *  relayed release) names `resp_commit`, kind 2 (deferred release, the one `Commit` takes)
+   *  `pad_commit`, kind 3 (partitioned resumption) `position` and `resp_commit`. Anything else is
+   *  refused, never read as one of them. */
   statement(b) {
-    return this.fields("statement_h_c", b);
+    const c = this.L.statement_consts;
+    const head = this.L[STATEMENT_TABLES.shared];
+    const at = (name) => head.fields.find((f) => f.name === name).at;
+    if (b.length < at("kind") + 1) throw new Error(`a statement of ${b.length} bytes`);
+    if (ascii(b.subarray(0, c.TAG.length)) !== c.TAG) throw new Error(`not a ${c.TAG}: ${ascii(b.subarray(0, c.TAG.length))}`);
+    if (b[at("version")] !== c.VERSION) throw new Error(`${c.TAG} version ${b[at("version")]}, not ${c.VERSION}`);
+    const kind = b[at("kind")];
+    const K = c.KINDS;
+    const table = kind === K.RESUMED ? STATEMENT_TABLES.resumed : kind === K.SHARED_RELAYED || kind === K.SHARED_DEFERRED ? STATEMENT_TABLES.shared : null;
+    if (!table) throw new Error(`${c.TAG} of kind ${kind}, which version ${c.VERSION} does not have`);
+    if (b.length !== this.L[table].len) throw new Error(`a kind ${kind} statement is ${this.L[table].len} bytes, not ${b.length}`);
+    const s = this.fields(table, b);
+    if (kind === K.SHARED_RELAYED) { s.resp_commit = s.pad_commit; delete s.pad_commit; }
+    return s;
+  }
+
+  /** The prover's admission block of a sol-pqtlsn session (`pqtlsn_sol_wire::context::Admission`). */
+  admission(b) {
+    if (b.length !== this.L.admission_block.len) throw new Error(`an admission block is ${this.L.admission_block.len} bytes, not ${b.length}`);
+    return this.fields("admission_block", b);
   }
 
   /** `CREATE_REQUEST` data (with its tag), its variable fields placed by their lengths. */
@@ -279,6 +306,7 @@ export class Layouts {
     const take = (table) => this.fields(table, d);
     switch (name) {
       case "COMMIT": {
+        if (d.length !== T.commit_data.len) throw new Error(`COMMIT data is ${T.commit_data.len} bytes, not ${d.length}`);
         const f = take("commit_data");
         return { name, statement: this.statement(f.statement), statementBytes: f.statement, buffer_len: f.buffer_len };
       }

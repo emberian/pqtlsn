@@ -536,9 +536,6 @@ impl DeferredProver for Deviating {
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         !records.is_empty()
     }
-    fn binding(&self, cfg: &Config) -> pqtlsn_mpc::error::Result<[u8; 96]> {
-        self.ledger.prover().binding(cfg)
-    }
     fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
         if self.withhold {
             return Ok(());
@@ -560,7 +557,7 @@ impl DeferredProver for Deviating {
 /// (the seat waits `wait` for the commitment), the prover committing through `prover`.
 fn deferred_asymmetric(ledger: &Arc<Ledger>, prover: Arc<dyn DeferredProver>) -> (Session, common::server::TestPki) {
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
     cfg.context = CONTEXT;
     ledger.open(CONTEXT);
     let (pki, policy) = test_pki();

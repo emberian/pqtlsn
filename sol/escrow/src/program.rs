@@ -11,6 +11,7 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_sol_program::chain::{self, SolKeccak};
+use pqtlsn_sol_token as dregg;
 use pqtlsn_sol_wire::account::{self, seat as st};
 
 #[cfg(not(feature = "no-entrypoint"))]
@@ -126,7 +127,7 @@ impl BetSeeds {
 fn vault_ok(id: &Address, bet: &AccountView, vault: &AccountView) -> ProgramResult {
     let bump = bet.try_borrow()?[B::VAULT_BUMP];
     let at = Address::create_program_address(&[V::SEED, bet.address().as_ref(), &[bump]], id).map_err(|_| no(refuse::ACCOUNT))?;
-    if vault.address() != &at || !vault.owned_by(&chain::TOKEN_2022) {
+    if vault.address() != &at || !vault.owned_by(&dregg::TOKEN_2022) {
         return Err(no(refuse::ACCOUNT));
     }
     Ok(())
@@ -179,12 +180,12 @@ fn propose(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         pinned[j] = addr;
     }
-    let dec = chain::dregg_decimals(mint)?;
+    let dec = dregg::dregg_decimals(mint)?;
     let idb = p.id.to_le_bytes();
     let bump = create_pda(id, party_a, bet, &[B::SEED, &pa, &p.party_b, &idb], B::LEN, id)?;
-    let vbump = create_pda(id, party_a, vault, &[V::SEED, bet.address().as_ref()], chain::TOKEN_ACCOUNT_LEN, &chain::TOKEN_2022)?;
-    chain::init_token_account(token, vault, mint, bet.address())?;
-    chain::transfer(token, a_token, mint, vault, party_a, p.stake_a, dec, &[])?;
+    let vbump = create_pda(id, party_a, vault, &[V::SEED, bet.address().as_ref()], dregg::TOKEN_ACCOUNT_LEN, &dregg::TOKEN_2022)?;
+    dregg::init_token_account(token, vault, mint, bet.address())?;
+    dregg::transfer(token, a_token, mint, vault, party_a, p.stake_a, dec, &[])?;
     let mut b = bet.try_borrow_mut()?;
     b[..8].copy_from_slice(&B::MAGIC);
     b[B::BUMP] = bump;
@@ -217,8 +218,8 @@ fn accept(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         k.u64(B::STAKE_B)
     };
-    let dec = chain::dregg_decimals(mint)?;
-    chain::transfer(token, b_token, mint, vault, party_b, stake_b, dec, &[])?;
+    let dec = dregg::dregg_decimals(mint)?;
+    dregg::transfer(token, b_token, mint, vault, party_b, stake_b, dec, &[])?;
     bet.try_borrow_mut()?[B::STATE] = state::ACTIVE;
     chain::log_data(&[EVENT, &[EV_ACCEPTED], bet.address().as_ref()]);
     Ok(())
@@ -278,12 +279,12 @@ fn pay(
     let s = BetSeeds::of(bet)?;
     let seeds = s.seeds();
     let signer = [Signer::from(&seeds[..])];
-    let dec = chain::dregg_decimals(mint)?;
+    let dec = dregg::dregg_decimals(mint)?;
     let have = amount(vault)?;
     let x = first.map_or(have, |f| f.min(have));
-    chain::transfer(token, vault, mint, to, bet, x, dec, &signer)?;
+    dregg::transfer(token, vault, mint, to, bet, x, dec, &signer)?;
     if let Some(r) = rest {
-        chain::transfer(token, vault, mint, r, bet, have - x, dec, &signer)?;
+        dregg::transfer(token, vault, mint, r, bet, have - x, dec, &signer)?;
     }
     Ok(())
 }
@@ -318,7 +319,7 @@ fn concede(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(no(refuse::PARTY));
         }
     };
-    chain::check_token_account(winner_token, &winner)?;
+    dregg::token_account(winner_token, Some(&winner))?;
     pay(bet, vault, mint, token, winner_token, None, None)?;
     let (slot, _) = chain::clock()?;
     finish(bet, 0, w, slot)?;
@@ -339,8 +340,8 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if !crate::settleable(&b, slot) {
             return Err(no(refuse::STATE));
         }
-        chain::check_token_account(a_token, &k.key(B::PARTY_A))?;
-        chain::check_token_account(b_token, &k.key(B::PARTY_B))?;
+        dregg::token_account(a_token, Some(&k.key(B::PARTY_A)))?;
+        dregg::token_account(b_token, Some(&k.key(B::PARTY_B)))?;
         (crate::outcome(k.for_a(), k.for_b(), b[B::Q]), k.u64(B::STAKE_B))
     };
     match o.winner {
@@ -378,12 +379,12 @@ fn close(id: &Address, a: &mut [AccountView], d: &[u8], cancel: bool) -> Program
         if party_a.address().as_array() != &k.key(B::PARTY_A) {
             return Err(no(refuse::PARTY));
         }
-        chain::check_token_account(a_token, &k.key(B::PARTY_A))?;
+        dregg::token_account(a_token, Some(&k.key(B::PARTY_A)))?;
     }
     pay(bet, vault, mint, token, a_token, None, None)?;
     let s = BetSeeds::of(bet)?;
     let seeds = s.seeds();
-    chain::close_token_account(token, vault, party_a, bet, &[Signer::from(&seeds[..])])?;
+    dregg::close_token_account(token, vault, party_a, bet, &[Signer::from(&seeds[..])])?;
     chain::log_data(&[EVENT, &[EV_CLOSED], bet.address().as_ref(), &[u8::from(cancel)]]);
     let lamports = bet.lamports();
     party_a.set_lamports(party_a.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);

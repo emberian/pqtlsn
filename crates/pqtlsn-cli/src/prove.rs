@@ -3,9 +3,11 @@
 //! It creates the request (or takes one already created), runs the session with the request's
 //! seat over whichever transport reaches it, commits and uploads the response's records and seals
 //! them, waits for the seat's release, opens the response on-chain, prints the answer, settles,
-//! and closes the buffer and the request. Every Solana transaction is sent by `pqtlsn-sol`, the
-//! client of the `sol/` workspace, which ships beside this binary: this command runs it with an
-//! argument vector (never through a shell) and reads the chain itself to check each step. The
+//! and closes the buffer and the request. The commitment (`Commit`, the records, `Seal`) this
+//! command sends itself (`pqtlsn_sol_seat::commit`); every other Solana transaction is sent by
+//! `pqtlsn-sol`, the client of the `sol/` workspace, which ships beside this binary: this command
+//! runs it with an argument vector (never through a shell) and reads the chain itself to check
+//! each step. The
 //! request's commands all go through one `pqtlsn-sol serve` (one process and one kept connection
 //! to the endpoint, the cluster checks asked once, where a process a command cost about 0.5 s
 //! each); a `pqtlsn-sol` without `serve` runs a process a command.
@@ -14,7 +16,7 @@
 //! error.
 
 use super::*;
-use pqtlsn_sol_seat::chain::{wait_committed, ChainView, Committer, RpcChain};
+use pqtlsn_sol_seat::chain::ChainView;
 use pqtlsn_sol_wire::account::request as rq;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -422,47 +424,6 @@ impl SolClient {
     }
 }
 
-/// The prover's [`Committer`] through `pqtlsn-sol commit`: it writes the session's files, has the
-/// client post `Commit`, the records and `Seal`, and waits until this command's own view of the
-/// chain shows the commitment.
-struct ClientCommitter {
-    client: Arc<SolClient>,
-    request: String,
-    dir: PathBuf,
-    view: Arc<RpcChain>,
-    timeout: Duration,
-}
-
-impl Committer for ClientCommitter {
-    fn commit(
-        &self,
-        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
-        _resp_commit: &[u8; 32],
-        records: &[Vec<u8>],
-        pad: &[u8; 32],
-        salt: &[u8; 32],
-    ) -> pqtlsn_mpc::error::Result<()> {
-        use pqtlsn_mpc::error::MpcError;
-        let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
-        pqtlsn_sol_seat::sol::write_commit(&self.dir, statement, records, pad, salt)?;
-        let args = [OsString::from("--request"), self.request.clone().into(), "--session".into(), self.dir.clone().into_os_string()];
-        // A failed run may have landed part or all of it (an RPC that lost its answers): never give
-        // up a session whose seal may be on-chain. `pqtlsn-sol commit` resumes from the chain, so
-        // it runs again until it succeeds or the timeout passes.
-        let give_up = std::time::Instant::now() + self.timeout;
-        while let Err(e) = self.client.run("commit", &args) {
-            if std::time::Instant::now() >= give_up {
-                eprintln!("pqtlsn prove: {e}");
-                return Err(MpcError::Refused("pqtlsn-sol commit failed"));
-            }
-            eprintln!("pqtlsn prove: {e}; running it again (it resumes from what the chain holds)");
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        let digest = pqtlsn_mpc::quorum::statement_digest(statement).ok_or(MpcError::Malformed("statement"))?;
-        wait_committed(&*self.view, &w.request_account, &digest, Duration::from_millis(500), self.timeout).map(|_| ())
-    }
-}
-
 /// The server key's SPKI digest as the server presents it now, through one plain TLS 1.3 GET, its
 /// chain checked under `--roots` (none: the Mozilla roots) as the session's will be.
 pub(crate) fn server_spki(url: &HttpsUrl, roots: &[std::path::PathBuf]) -> Result<[u8; 32], String> {
@@ -478,18 +439,18 @@ pub(crate) fn server_spki(url: &HttpsUrl, roots: &[std::path::PathBuf]) -> Resul
 /// The policy of the request [`create_request`] makes when no flag chooses another (`--check`):
 /// the requester proving for itself, one joint request, no response check. The bridge's jobs ask
 /// exactly this.
-pub(crate) const DEFAULT_POLICY: pqtlsn_sol_wire::combos::Request = {
-    use pqtlsn_sol_wire::combos::{Check, Mode, ProverPay, Request, Shape};
+pub(crate) const DEFAULT_POLICY: pqtlsn_sol_wire::policy::Request = {
+    use pqtlsn_sol_wire::policy::{Check, Mode, ProverPay, Request, Shape};
     Request { mode: Mode::SelfProving, shape: Shape::Joint, check: Check::Off, prover_pay: ProverPay::OnAnswer }
 };
 
 /// `CreateRequest` in mode A through the client; the new request's address.
 fn create_request(a: &ProveArgs, client: &SolClient, url: &HttpsUrl) -> Result<String, String> {
     // The policy the flags ask, by the one table every component decides by
-    // (`pqtlsn_sol_wire::combos::request`, the program's own rule at `CreateRequest`): refused
+    // (`pqtlsn_sol_wire::policy::request`, the program's own rule at `CreateRequest`): refused
     // here with the table's message, before the client is run or anything is signed.
     {
-        use pqtlsn_sol_wire::combos::{request, Check, Request};
+        use pqtlsn_sol_wire::policy::{request, Check, Request};
         let policy = Request {
             check: match a.check.as_deref() {
                 None | Some("none") => Check::Off,
@@ -651,7 +612,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
                 let mut cfg = Config::new(group, suite, Mode::TwoParty);
                 cfg.max_request_len = plain.len();
                 cfg.engine = a.engine.engine();
-                cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+                cfg.release = pqtlsn_wire::table::Release::Deferred;
                 let identity = match a.prover_key.as_deref() {
                     Some(f) => pqtlsn_crypto::mldsa::SigningKey::from_seed(&super::read_seed(&f.to_string_lossy())?),
                     None => pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
@@ -689,14 +650,22 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     })?;
     let request_key = b58_32("--request", &request)?;
     // Whether the engine chosen serves the request's policy is the table's to say
-    // (`pqtlsn_sol_wire::combos::serve`, in `notarize`, before anything is dialed).
+    // (`pqtlsn_sol_wire::policy::serve`, in `notarize`, before anything is dialed).
     let work = a.work.clone().unwrap_or_else(|| PathBuf::from(format!("pqtlsn-prove-{request}")));
     let session_dir = work.join("session");
     std::fs::create_dir_all(&session_dir).map_err(|e| format!("{}: {e}", session_dir.display()))?;
     eprintln!("pqtlsn prove: request {request}; working directory {}", work.display());
 
-    // 2. The session with the seat; the committer posts Commit, the records and Seal.
-    let committer = ClientCommitter { client: client.clone(), request: request.clone(), dir: session_dir.clone(), view: view.clone(), timeout };
+    // 2. The session with the seat; this prover posts `Commit`, the records and `Seal` itself, as
+    // the request's submitter (`pqtlsn_sol_seat::commit::TxCommitter`, legacy transactions).
+    let submitter = super::solana_seed(&a.keypair)?;
+    let committer = pqtlsn_sol_seat::commit::TxCommitter {
+        chain: view.clone(),
+        submitter: pqtlsn_sol_seat::soltx::Keypair::from_seed(&submitter),
+        v1: false,
+        priority: a.priority_fee.unwrap_or(0),
+        timeout,
+    };
     let sol = Sol {
         request: request_key,
         view: view.clone(),
@@ -709,7 +678,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         seat_min_fee: 0,
         release_cmd: None,
         // This keypair claimed the request (or created it, self-proving): the hello proves it.
-        submitter_seed: Some(super::solana_seed(&a.keypair)?),
+        submitter_seed: Some(submitter),
         // The seat named here (the one a self-proving request was created naming): the request
         // read back must name it.
         seat: a.seat.as_deref().map(|s| b58_32("--seat", s)).transpose()?,
@@ -769,8 +738,7 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
     )?;
 
     // 3. The seat releases on its own; `open` waits for the release and opens the response.
-    let sd = session_dir.clone().into_os_string();
-    client.run("open", &["--request".into(), request.clone().into(), "--session".into(), sd, "--wait-s".into(), a.timeout.to_string().into()])?;
+    client.run("open", &["--request".into(), request.clone().into(), "--wait-s".into(), a.timeout.to_string().into()])?;
     let data = view.account(&request_key).map_err(|e| e.to_string())?.ok_or("the request account is gone")?;
     let mut result = outcome(&data);
     result["request"] = request.clone().into();
@@ -889,7 +857,7 @@ mod tests {
         use pqtlsn_sol_wire::cluster::{DEVNET, MAINNET, MAINNET_NOTICE};
         let view = |g: &str| {
             let cluster = pqtlsn_sol_seat::chain::Cluster { program_id: [1; 32], genesis: b58_32("g", g).unwrap() };
-            RpcChain::new(cluster, &["https://rpc.example.org/"], pqtlsn_sol_seat::chain::Commitment::Finalized).unwrap()
+            pqtlsn_sol_seat::chain::RpcChain::new(cluster, &["https://rpc.example.org/"], pqtlsn_sol_seat::chain::Commitment::Finalized).unwrap()
         };
         assert_eq!(crate::refuse_unacknowledged_mainnet(&view(MAINNET.genesis), false), Err(MAINNET_NOTICE.into()));
         assert_eq!(crate::refuse_unacknowledged_mainnet(&view(MAINNET.genesis), true), Ok(()));

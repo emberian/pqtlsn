@@ -40,7 +40,7 @@ after the request's account is closed:
 3. the pad and salt posted at `Seal`, which must open the pad commitment;
 4. the masked secret released at `Release`: masked ⊕ pad is `SATS_0`, which must open the secret commitment;
 5. the seat's Jorts Everyday80 signature on its release, verified under the seat's key over the release
-   message (`docs/LAYOUTS.md`, `SeatRelease`): Keccak-256 of the domain `sol-pqtlsn/release/v2`, the
+   message (`docs/LAYOUTS.md`, `SeatRelease`): Keccak-256 of the domain `sol-pqtlsn/release/v3`, the
    program, the request, the statement digest, `R`, the record count and the masked secret
    (`jorts.js` is the verifier of `sol/wire/src/jorts.rs`);
 6. each record opened with TLS 1.3's key schedule and ChaCha20-Poly1305, every tag checked;

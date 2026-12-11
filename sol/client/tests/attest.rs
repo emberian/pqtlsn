@@ -1100,7 +1100,7 @@ impl W {
         let buf = s.buffer();
         let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
         let mut ixs = ix.create_buffer(me, req, buf.len() as u32, rent);
-        ixs.push(ix.commit(me, req, *seat, &s.statement.to_bytes(), buf.len() as u32));
+        ixs.push(ix.commit(me, req, *seat, &s.statement_bytes(), buf.len() as u32));
         self.send("Commit", &ixs).unwrap_or_else(|(_, e)| panic!("{e}"));
         for (offset, bytes) in writes(&buf, WRITE_BYTES_V1) {
             self.send("Write", &[ix.write(me, req, offset, bytes)]).unwrap_or_else(|(_, e)| panic!("{e}"));
@@ -1123,7 +1123,7 @@ impl W {
         let rel = pqtlsn_sol_wire::release::SeatRelease {
             program_id: self.program.to_bytes(),
             request: req.to_bytes(),
-            statement_digest: s.statement.digest(&Keccak256),
+            statement_digest: s.statement_digest(),
             resp_commit: s.resp_commit,
             n_records: s.records.len() as u32,
             masked: s.masked(),

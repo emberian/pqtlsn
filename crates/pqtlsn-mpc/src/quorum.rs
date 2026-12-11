@@ -33,12 +33,10 @@ use pqtlsn_crypto::ct::ct_eq;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-use pqtlsn_sol_wire::statement::{Statement as WireStatement, STATEMENT_LEN};
+use pqtlsn_wire::statement::{self as wire, Kind, NotaryPosition, MLDSA_CONTEXT};
+use pqtlsn_wire::table;
 use pqtlsn_wire::Keccak;
 use zeroize::Zeroize;
-
-/// ML-DSA context string of statement signatures.
-pub const STATEMENT_CONTEXT: &[u8] = b"pqtlsn/statement/v6";
 
 /// How far the statement's time may be from a seat's clock, in seconds, for the seat to sign.
 pub const STATEMENT_TIME_SKEW: u64 = 120;
@@ -47,11 +45,10 @@ pub const STATEMENT_TIME_SKEW: u64 = 120;
 pub const SATS_COMMITMENT_DOMAIN: &[u8] = pqtlsn_wire::digest::SATS_DOMAIN;
 
 /// `Keccak-256("pqtlsn/sats" || SATS_0)` ([`pqtlsn_wire::digest::sats_commitment`], `0x01`
-/// padding as Solana's `sol_keccak256` computes it): the commitment to
-/// `server_application_traffic_secret_0` that the application stage outputs to every party and
-/// the statement carries, so a disclosed secret is bound by the seats' signatures and a verifier
-/// (a Solana program among them, in one syscall) never has to search for a key under which the
-/// records happen to open (neither TLS 1.3 AEAD is key-committing). One Keccak-f in the
+/// padding): the commitment to `server_application_traffic_secret_0` that the application stage
+/// outputs to every party and the statement carries, so a disclosed secret is bound by the seats'
+/// signatures and a verifier never has to search for a key under which the records happen to
+/// open (neither TLS 1.3 AEAD is key-committing). One Keccak-f in the
 /// computation (38,400 AND gates; the Lean-emitted stage programs, `appStage_eval`,
 /// `app384_eval`, `a1_eval`, `satsCommit_eval`). It hides a uniform 256- or 384-bit secret in the
 /// random-oracle model.
@@ -61,10 +58,10 @@ pub fn sats_commitment(sats: &[u8]) -> [u8; 32] {
 }
 
 /// `Keccak-256("pqtlsn/pad" || pad || salt)` ([`pqtlsn_wire::digest::pad_commitment`]): under
-/// chain-ordered release, the commitment to the prover's pad on `SATS_0`, which the application
+/// deferred release, the commitment to the prover's pad on `SATS_0`, which the application
 /// stage outputs to every party (`PqTlsn.Circuit.Release.padCommit_eval`) and the statement
-/// carries. The prover posts the pad and the salt with its response commitment and the program
-/// refuses them unless they open it.
+/// carries. The prover hands the pad and the salt to the application with its response
+/// commitment ([`crate::release::DeferredProver::commit`]), which refuses them unless they open it.
 #[must_use]
 pub fn pad_commitment(pad: &[u8], salt: &[u8; 32]) -> [u8; 32] {
     pqtlsn_wire::digest::pad_commitment(&pqtlsn_crypto::keccak::Keccak256, pad, salt)
@@ -79,15 +76,15 @@ pub fn seat_keys_digest(keys: &[Vec<u8>]) -> [u8; 32] {
     pqtlsn_wire::digest::seat_keys(&Keccak256, &digests)
 }
 
-/// What the notary seats attest. Every field is a value each seat computed itself, or (the chain
-/// fields) read from the chain it watches.
+/// What the notary seats attest ([`pqtlsn_wire::statement`], `pqtlsn/statement` v1, with the
+/// preimages of its digests). Every field is a value each seat computed itself.
 ///
-/// The transcript fields are what a later proof about record contents needs (the fields a zkTLS
-/// session notary signs over a record: server name, both transcript hashes, SHTS, the record's
-/// sequence number and the record): a proof that some handshake secret derives `SHTS` under
-/// `hello_hash` and, through the master secret and `handshake_hash`, the key and nonce under
-/// which a committed record opens. Nothing in this repository proves such a statement; the
-/// receipt only carries what one would start from.
+/// The transcript values of a shared handshake are what a later proof about record contents
+/// needs (the fields a zkTLS session notary signs over a record: server name, both transcript
+/// hashes, SHTS, the record's sequence number and the record): a proof that some handshake
+/// secret derives `SHTS` under `hello_hash` and, through the master secret and
+/// `handshake_hash`, the key and nonce under which a committed record opens. Nothing in this
+/// repository proves such a statement; the receipt only carries what one would start from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub group: NamedGroup,
@@ -97,27 +94,14 @@ pub struct Statement {
     pub time_unix: u64,
     /// The DNS name the seat checked the `ClientHello`'s SNI and the certificate against.
     pub server_name: String,
-    /// `Hash(ClientHello || ServerHello)` under the suite's hash.
-    pub hello_hash: Vec<u8>,
-    /// `Hash(ClientHello .. server Finished)`.
-    pub handshake_hash: Vec<u8>,
-    /// `server_handshake_traffic_secret`, opened to every party during the handshake. It keys only
-    /// the server's handshake flight; the application secrets need the master secret.
-    pub server_handshake_traffic_secret: Vec<u8>,
     /// [`server_key_digest`] of the chain each seat verified itself: SHA-256 of the leaf
-    /// certificate's SubjectPublicKeyInfo, the key a consumer pins on-chain together with the name
+    /// certificate's SubjectPublicKeyInfo, the key a consumer pins together with the name
     /// ([`pqtlsn_wire::digest::server_id`]).
     pub server_key: [u8; 32],
     /// [`request_commitment`] of the request records the session produced.
     pub req_commit: [u8; 32],
-    /// [`response_commitment`] of the response records each seat holds, fixed before anyone can
-    /// decrypt them; zero under [`ReleaseOrder::ChainOrdered`], where the commitment is on-chain.
-    pub resp_ciphertext_commit: [u8; 32],
     /// [`sats_commitment`] of the secret the seats release.
     pub sats_commitment: [u8; 32],
-    /// Under [`ReleaseOrder::ChainOrdered`], [`pad_commitment`] of the prover's pad on that secret
-    /// and its salt, output by the application stage; zero otherwise.
-    pub pad_commitment: [u8; 32],
     /// [`seat_keys_digest`] of every seat's ML-DSA-87 key, by seat index, as the session's roster
     /// holds them.
     pub seat_keys: [u8; 32],
@@ -126,29 +110,72 @@ pub struct Statement {
     /// sent no request. A verifier given the template sees exactly what was asked.
     pub request_template: [u8; 32],
     /// The application context ([`crate::session::Config::context`]): opaque bytes every party
-    /// held before key generation; under chain-ordered release the request account the session
-    /// was registered under.
+    /// held before key generation, which the session signs and never interprets.
     pub context: [u8; 32],
-    /// When the seats release ([`crate::session::Config::release`]).
-    pub release: ReleaseOrder,
-    /// Under chain-ordered release, the program, cluster and submitter the seat read from the chain
-    /// it watches; zero otherwise.
-    pub chain: ChainBinding,
+    /// What the statement's kind adds.
+    pub part: Part,
 }
 
-pub use pqtlsn_sol_wire::statement::Release as ReleaseOrder;
+/// The part of a [`Statement`] its kind decides ([`pqtlsn_wire::statement::Kind`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Kinds 1 and 2: every seat computed the handshake with the prover.
+    Shared {
+        /// `Hash(ClientHello || ServerHello)` under the suite's hash.
+        hello_hash: Vec<u8>,
+        /// `Hash(ClientHello .. server Finished)`.
+        handshake_hash: Vec<u8>,
+        /// `server_handshake_traffic_secret`, opened to every party during the handshake. It
+        /// keys only the server's handshake flight; the application secrets need the master
+        /// secret.
+        server_handshake_traffic_secret: Vec<u8>,
+        /// When the seats release, with the commitment that names: the [`response_commitment`]
+        /// of the response records each seat holds, fixed before anyone can decrypt them
+        /// (relayed), or the [`pad_commitment`] of the prover's pad and salt, output by the
+        /// application stage (deferred: the response commitment is the application's).
+        release: wire::Release,
+    },
+    /// Kind 3, a partitioned resumption ([`crate::resumption`]): the seat never holds the
+    /// notarized connection's transcript, and attests where it stood instead.
+    Resumed {
+        position: NotaryPosition,
+        /// [`response_commitment`] of the response records the seat holds.
+        resp_commit: [u8; 32],
+    },
+}
 
-/// The chain a chain-ordered statement is for: the program that may consume it, the cluster's
-/// genesis hash, and the Solana key allowed to post the response commitment. All zero off-chain.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChainBinding {
-    pub program_id: [u8; 32],
-    pub genesis: [u8; 32],
-    pub submitter: [u8; 32],
+impl Statement {
+    /// The statement's kind.
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        match &self.part {
+            Part::Shared { release: wire::Release::Relayed { .. }, .. } => Kind::SharedRelayed,
+            Part::Shared { release: wire::Release::Deferred { .. }, .. } => Kind::SharedDeferred,
+            Part::Resumed { .. } => Kind::Resumed,
+        }
+    }
+
+    /// The response commitment the statement names: kinds 1 and 3.
+    #[must_use]
+    pub const fn resp_commit(&self) -> Option<[u8; 32]> {
+        match &self.part {
+            Part::Shared { release: wire::Release::Relayed { resp_commit }, .. } | Part::Resumed { resp_commit, .. } => Some(*resp_commit),
+            Part::Shared { .. } => None,
+        }
+    }
+
+    /// The pad commitment the statement names: kind 2.
+    #[must_use]
+    pub const fn pad_commit(&self) -> Option<[u8; 32]> {
+        match &self.part {
+            Part::Shared { release: wire::Release::Deferred { pad_commit }, .. } => Some(*pad_commit),
+            _ => None,
+        }
+    }
 }
 
 /// The commitment over one direction's records ([`pqtlsn_wire::records`]): a Merkle tree of
-/// each record's header-and-tag and its 64-byte ciphertext chunks, so a Solana program can stream
+/// each record's header-and-tag and its 64-byte ciphertext chunks, so a verifier can stream
 /// it from record 0. `None` if a record is not a protected TLS 1.3 record.
 #[must_use]
 pub fn records_commitment(domain: &[u8], sid: &[u8; 32], records: &[Vec<u8>]) -> Option<[u8; 32]> {
@@ -167,12 +194,12 @@ pub fn response_commitment(sid: &[u8; 32], records: &[Vec<u8>]) -> Option<[u8; 3
     records_commitment(pqtlsn_wire::records::RESPONSE_DOMAIN, sid, records)
 }
 
-/// Under chain-ordered release, the commitment the program fixes when the prover seals the
-/// uploaded response (design D11): `Keccak-256` of the records as the wire carried them,
-/// concatenated (`pqtlsn_wire::records::buffer_commitment`). `None` unless the records are what
-/// `Seal` accepts: application-data headers of record lengths, tiling the buffer.
+/// Under deferred release, the response commitment an application fixes and
+/// [`crate::receipt::Receipt::verify_committed`] compares: `Keccak-256` of the records as the wire
+/// carried them, concatenated (`pqtlsn_wire::records::buffer_commitment`). `None` unless the
+/// records tile their concatenation as application-data records.
 #[must_use]
-pub fn chain_response_commitment(records: &[Vec<u8>]) -> Option<[u8; 32]> {
+pub fn deferred_response_commitment(records: &[Vec<u8>]) -> Option<[u8; 32]> {
     pqtlsn_wire::records::tile(&records.concat())?;
     Some(pqtlsn_wire::records::buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>()))
 }
@@ -222,39 +249,39 @@ pub fn server_key_digest(chain: &[Vec<u8>]) -> Option<[u8; 32]> {
     pqtlsn_tls::webpki::leaf_spki_sha256(chain.first()?)
 }
 
-/// Length of the signed part of a signed message: the fixed statement `H_C`
-/// ([`pqtlsn_sol_wire::statement`]).
-pub const SIGNED_LEN: usize = STATEMENT_LEN;
-
-/// The bytes the seats sign of a [`signed_message`]: its first [`SIGNED_LEN`] bytes, the
-/// statement `H_C`. ML-DSA-87 signs them under [`STATEMENT_CONTEXT`]; a seat's Jorts key signs
-/// their Keccak-256 ([`statement_digest`]). `None` if the message is shorter.
+/// The bytes the seats sign of a [`signed_message`]: the statement at its head, as long as its
+/// kind says ([`pqtlsn_wire::statement::head_of`]). ML-DSA-87 signs them under
+/// [`MLDSA_CONTEXT`]. `None` if the head names no kind or the message is shorter.
 #[must_use]
-pub fn signed_part(message: &[u8]) -> Option<&[u8; SIGNED_LEN]> {
-    message.get(..SIGNED_LEN)?.try_into().ok()
+pub fn signed_part(message: &[u8]) -> Option<&[u8]> {
+    wire::head_of(message)
 }
 
-/// `D = Keccak-256(H_C)`: what a seat's Jorts Everyday80 key signs and the program stores.
+/// `Keccak-256` of the statement at the head of `message` ([`signed_part`]): what an application
+/// that stores or releases for a statement names it by.
 #[must_use]
 pub fn statement_digest(message: &[u8]) -> Option<[u8; 32]> {
     signed_part(message).map(|h| Keccak256.hash(h))
 }
 
-/// The byte string a seat signs and the receipt carries:
+/// The byte string a seat signs and the receipt carries: the statement
+/// ([`pqtlsn_wire::statement`]), every value fixed-width with the variable ones present as
+/// digests (`server_id`, `transcript_id`, `share_root`), then their preimage:
 ///
-/// `H_C (482) || len (1) || server_name || hello_hash || handshake_hash || SHTS || server_key (32)
-/// || N x share commitment (32)`
+/// * kinds 1 and 2: `len (1) || server_name || hello_hash || handshake_hash || SHTS || server_key
+///   (32) || N x share commitment (32)`;
+/// * kind 3: `len (1) || server_name || server_key (32) || share commitment (32)`.
 ///
-/// `H_C` ([`pqtlsn_sol_wire::statement::Statement`]) is every value fixed-width, with the
-/// variable values present as digests (`server_id`, `transcript_id`, `share_root`); the tail is
-/// their preimage, which [`SignedMessage::parse`] checks against them, so the seats sign only `H_C`
-/// ([`signed_part`]) and one format serves the Solana program (which needs only `H_C`) and
-/// verifiers off-chain (which read the tail). `H_C` names the engine ([`Engine::id`]), the seat
-/// holding the server connection or none ([`RequestBinding::byte`]), the request split and the
-/// quorum shape; each seat writes them from its own configuration. They do not give the same
-/// guarantees (see [`crate::session::Engine`] and [`RequestBinding`]): a verifier that needs peek
-/// resistance reads them with [`SignedMessage::parse`] and refuses [`Engine::Asymmetric`], and one
-/// that will not trust a single seat for what the server received refuses [`RequestBinding::Seat`].
+/// [`SignedMessage::parse`] checks the tail against the digests, so the seats sign only the
+/// statement ([`signed_part`]) and one format serves an application that reads only the
+/// statement and verifiers that read the tail. A shared statement names the engine
+/// ([`Engine::id`]), the seat holding the server connection or none ([`RequestBinding::byte`]),
+/// the request split and the quorum shape; each seat writes them from its own configuration.
+/// They do not give the same guarantees (see [`crate::session::Engine`] and [`RequestBinding`]): a
+/// verifier that needs peek resistance reads them with [`SignedMessage::parse`] and refuses
+/// [`Engine::Asymmetric`], and one that will not trust a single seat for what the server received
+/// refuses [`RequestBinding::Seat`]. A resumed statement names none of them: its kind is its
+/// engine, and it has one seat, a joint request and the prover's connection.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn signed_message(
@@ -269,38 +296,44 @@ pub fn signed_message(
 ) -> Vec<u8> {
     let h = Keccak256;
     let st = statement;
-    let wire = WireStatement {
-        program_id: st.chain.program_id,
-        genesis: st.chain.genesis,
+    let core = wire::Core {
         sid: *sid,
-        request_account: st.context,
+        context: st.context,
+        time_unix: st.time_unix,
         group: st.group.id(),
         suite: st.suite.id(),
-        engine: engine.id(),
-        binding: binding.byte(),
-        split: split.id(),
-        seats: u8::try_from(seats).expect("at most 199 seats"),
-        threshold: u8::try_from(threshold).expect("at most 199 seats"),
-        release: st.release,
-        time_unix: st.time_unix,
         server_id: pqtlsn_wire::digest::server_id(&h, st.server_name.as_bytes(), &st.server_key).expect("a DNS name is at most 253 bytes"),
-        transcript_id: pqtlsn_wire::digest::transcript_id(&h, &st.hello_hash, &st.handshake_hash, &st.server_handshake_traffic_secret)
-            .expect("the three transcript values have the suite's hash length"),
-        sats_commit: st.sats_commitment,
         template: st.request_template,
         req_commit: st.req_commit,
-        resp_commit: st.resp_ciphertext_commit,
-        share_root: pqtlsn_wire::digest::share_root(&h, share_commitments),
-        submitter: st.chain.submitter,
-        pad_commit: st.pad_commitment,
+        sats_commit: st.sats_commitment,
         seat_keys: st.seat_keys,
+        share_root: pqtlsn_wire::digest::share_root(&h, share_commitments),
     };
-    let mut v = wire.to_bytes().to_vec();
+    let head = match &st.part {
+        Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret, release } => wire::Statement::Shared(wire::Shared {
+            core,
+            engine: engine.id(),
+            binding: binding.byte(),
+            split: split.id(),
+            seats: u8::try_from(seats).expect("at most four seats"),
+            threshold: u8::try_from(threshold).expect("at most four seats"),
+            transcript_id: pqtlsn_wire::digest::transcript_id(&h, hello_hash, handshake_hash, server_handshake_traffic_secret)
+                .expect("the three transcript values have the suite's hash length"),
+            release: *release,
+        }),
+        Part::Resumed { position, resp_commit } => {
+            debug_assert!(engine == Engine::Resumption && seats == 1 && binding == RequestBinding::Prover && split == RequestSplit::Joint);
+            wire::Statement::Resumed(wire::Resumed { core, position: *position, resp_commit: *resp_commit })
+        }
+    };
+    let mut v = head.to_bytes().to_vec();
     v.push(u8::try_from(st.server_name.len()).expect("a DNS name is at most 253 bytes"));
     v.extend_from_slice(st.server_name.as_bytes());
-    v.extend_from_slice(&st.hello_hash);
-    v.extend_from_slice(&st.handshake_hash);
-    v.extend_from_slice(&st.server_handshake_traffic_secret);
+    if let Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret, .. } = &st.part {
+        v.extend_from_slice(hello_hash);
+        v.extend_from_slice(handshake_hash);
+        v.extend_from_slice(server_handshake_traffic_secret);
+    }
     v.extend_from_slice(&st.server_key);
     for c in share_commitments {
         v.extend_from_slice(c);
@@ -314,7 +347,7 @@ pub struct SignedMessage {
     pub sid: [u8; 32],
     pub seats: usize,
     pub threshold: usize,
-    /// The engine, written by each seat from its own configuration.
+    /// The engine, written by each seat from its own configuration (a resumed statement's kind).
     pub engine: Engine,
     /// Who saw the request records reach the server.
     pub request_binding: RequestBinding,
@@ -325,22 +358,34 @@ pub struct SignedMessage {
 }
 
 impl SignedMessage {
-    /// Parse exactly the bytes [`signed_message`] produces: `H_C` as
-    /// [`pqtlsn_sol_wire::statement::Statement::from_bytes`] accepts it, and a tail whose digests
-    /// are the ones `H_C` carries.
+    /// Parse exactly the bytes [`signed_message`] produces: a statement
+    /// [`pqtlsn_wire::statement::Statement::from_bytes`] accepts, and a tail whose digests are
+    /// the ones the statement carries.
     pub fn parse(m: &[u8]) -> Result<Self> {
         let bad = MpcError::Malformed("signed message");
         let head = signed_part(m).ok_or(bad.clone())?;
-        let w = WireStatement::from_bytes(head).map_err(|_| MpcError::Malformed("signed statement"))?;
-        let group = NamedGroup::from_id(w.group).ok_or(MpcError::Malformed("statement group"))?;
-        let suite = CipherSuite::from_id(w.suite).ok_or(MpcError::Malformed("statement suite"))?;
-        let engine = Engine::from_id(w.engine).ok_or(MpcError::Malformed("signed engine"))?;
-        let seats = usize::from(w.seats);
-        let threshold = usize::from(w.threshold);
-        let request_binding = RequestBinding::from_byte(w.binding, seats).ok_or(MpcError::Malformed("signed request binding"))?;
-        let request_split = RequestSplit::from_id(w.split).ok_or(MpcError::Malformed("signed request split"))?;
-        let hl = suite.hash().out_len();
-        let tail = &m[SIGNED_LEN..];
+        let w = wire::Statement::from_bytes(head).map_err(|_| MpcError::Malformed("signed statement"))?;
+        let c = *w.core();
+        let group = NamedGroup::from_id(c.group).ok_or(MpcError::Malformed("statement group"))?;
+        let suite = CipherSuite::from_id(c.suite).ok_or(MpcError::Malformed("statement suite"))?;
+        let (engine, seats, threshold, request_binding, request_split) = match &w {
+            wire::Statement::Shared(s) => {
+                let seats = usize::from(s.seats);
+                (
+                    Engine::from_id(s.engine).ok_or(MpcError::Malformed("signed engine"))?,
+                    seats,
+                    usize::from(s.threshold),
+                    RequestBinding::from_byte(s.binding, seats).ok_or(MpcError::Malformed("signed request binding"))?,
+                    RequestSplit::from_id(s.split).ok_or(MpcError::Malformed("signed request split"))?,
+                )
+            }
+            wire::Statement::Resumed(_) => (Engine::Resumption, 1, 1, RequestBinding::Prover, RequestSplit::Joint),
+        };
+        let hl = match w {
+            wire::Statement::Shared(_) => suite.hash().out_len(),
+            wire::Statement::Resumed(_) => 0,
+        };
+        let tail = &m[head.len()..];
         let n = usize::from(*tail.first().ok_or(bad.clone())?);
         if tail.len() != 1 + n + 3 * hl + 32 + 32 * seats {
             return Err(bad);
@@ -348,37 +393,39 @@ impl SignedMessage {
         let server_name = String::from_utf8(tail[1..1 + n].to_vec()).map_err(|_| MpcError::Malformed("statement server name"))?;
         let at = 1 + n;
         let field = |i: usize| tail[at + i * hl..at + (i + 1) * hl].to_vec();
-        let (hello_hash, handshake_hash, shts) = (field(0), field(1), field(2));
         let k = at + 3 * hl;
         let server_key: [u8; 32] = tail[k..k + 32].try_into().unwrap();
         let share_commitments: Vec<[u8; 32]> = tail[k + 32..].chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
         let h = Keccak256;
-        if pqtlsn_wire::digest::server_id(&h, server_name.as_bytes(), &server_key) != Some(w.server_id)
-            || pqtlsn_wire::digest::transcript_id(&h, &hello_hash, &handshake_hash, &shts) != Some(w.transcript_id)
-            || pqtlsn_wire::digest::share_root(&h, &share_commitments) != w.share_root
+        if pqtlsn_wire::digest::server_id(&h, server_name.as_bytes(), &server_key) != Some(c.server_id)
+            || pqtlsn_wire::digest::share_root(&h, &share_commitments) != c.share_root
         {
             return Err(MpcError::Malformed("the signed statement's digests do not match the values carried"));
         }
+        let part = match w {
+            wire::Statement::Shared(s) => {
+                let (hello_hash, handshake_hash, shts) = (field(0), field(1), field(2));
+                if pqtlsn_wire::digest::transcript_id(&h, &hello_hash, &handshake_hash, &shts) != Some(s.transcript_id) {
+                    return Err(MpcError::Malformed("the signed statement's digests do not match the values carried"));
+                }
+                Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret: shts, release: s.release }
+            }
+            wire::Statement::Resumed(r) => Part::Resumed { position: r.position, resp_commit: r.resp_commit },
+        };
         let statement = Statement {
             group,
             suite,
-            time_unix: w.time_unix,
+            time_unix: c.time_unix,
             server_name,
-            hello_hash,
-            handshake_hash,
-            server_handshake_traffic_secret: shts,
             server_key,
-            req_commit: w.req_commit,
-            resp_ciphertext_commit: w.resp_commit,
-            sats_commitment: w.sats_commit,
-            pad_commitment: w.pad_commit,
-            seat_keys: w.seat_keys,
-            request_template: w.template,
-            context: w.request_account,
-            release: w.release,
-            chain: ChainBinding { program_id: w.program_id, genesis: w.genesis, submitter: w.submitter },
+            req_commit: c.req_commit,
+            sats_commitment: c.sats_commit,
+            seat_keys: c.seat_keys,
+            request_template: c.template,
+            context: c.context,
+            part,
         };
-        let parsed = Self { sid: w.sid, seats, threshold, engine, request_binding, request_split, share_commitments, statement };
+        let parsed = Self { sid: c.sid, seats, threshold, engine, request_binding, request_split, share_commitments, statement };
         debug_assert_eq!(parsed.to_bytes(), m);
         Ok(parsed)
     }
@@ -398,16 +445,13 @@ impl SignedMessage {
     }
 }
 
-/// One seat's signatures on the signed message.
+/// One seat's signature on the signed message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeatSignature {
     /// Seat index, `0..N`.
     pub seat: usize,
-    /// ML-DSA-87 signature on [`signed_part`] under [`STATEMENT_CONTEXT`].
+    /// ML-DSA-87 signature on [`signed_part`] under [`MLDSA_CONTEXT`].
     pub signature: Vec<u8>,
-    /// Jorts Everyday80 signature ([`pqtlsn_sol_wire::jorts`]) on [`statement_digest`], from a seat
-    /// that holds such a key: what the Solana program verifies. Empty otherwise.
-    pub jorts: Vec<u8>,
 }
 
 /// Number of distinct seats with a valid ML-DSA-87 signature on `message`'s signed part.
@@ -416,24 +460,11 @@ pub fn count_valid_signatures(seat_keys: &[Vec<u8>], message: &[u8], receipts: &
     let Some(signed) = signed_part(message) else { return 0 };
     let mut seen = vec![false; seat_keys.len()];
     for r in receipts {
-        if r.seat < seat_keys.len() && !seen[r.seat] && mldsa::verify(&seat_keys[r.seat], signed, STATEMENT_CONTEXT, &r.signature) {
+        if r.seat < seat_keys.len() && !seen[r.seat] && mldsa::verify(&seat_keys[r.seat], signed, MLDSA_CONTEXT, &r.signature) {
             seen[r.seat] = true;
         }
     }
     seen.iter().filter(|s| **s).count()
-}
-
-/// What a seat sends the prover: its ML-DSA-87 signature, then its Jorts signature if it has a key.
-pub(crate) fn encode_seat_signature(mldsa_sig: &[u8], jorts: &[u8]) -> Vec<u8> {
-    [mldsa_sig, jorts].concat()
-}
-
-pub(crate) fn decode_seat_signature(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    match b.len() {
-        n if n == mldsa::SIG_LEN => Some((b.to_vec(), Vec::new())),
-        n if n == mldsa::SIG_LEN + pqtlsn_sol_wire::jorts::SIG_LEN => Some((b[..mldsa::SIG_LEN].to_vec(), b[mldsa::SIG_LEN..].to_vec())),
-        _ => None,
-    }
 }
 
 fn encode_signatures(receipts: &[SeatSignature]) -> Vec<u8> {
@@ -450,9 +481,7 @@ fn decode_signatures(b: &[u8]) -> Result<Vec<SeatSignature>> {
     if !b.len().is_multiple_of(item) {
         return Err(MpcError::Malformed("quorum certificate"));
     }
-    Ok(b.chunks_exact(item)
-        .map(|c| SeatSignature { seat: usize::from(u16::from_be_bytes([c[0], c[1]])), signature: c[2..].to_vec(), jorts: Vec::new() })
-        .collect())
+    Ok(b.chunks_exact(item).map(|c| SeatSignature { seat: usize::from(u16::from_be_bytes([c[0], c[1]])), signature: c[2..].to_vec() }).collect())
 }
 
 /// The prover's result of a successful release.
@@ -495,53 +524,46 @@ impl SessionParty {
         {
             return None;
         }
-        // Under the resumption engine a seat never holds the transcript (`crate::resumption`,
-        // item 3): it signs zeros there, and the server key is from its own ticket connection.
-        let (hello_hash, handshake_hash, shts) = if self.cfg.engine == Engine::Resumption {
-            let z = vec![0u8; self.cfg.suite.hash().out_len()];
-            (z.clone(), z.clone(), z)
+        let part = if self.cfg.engine == Engine::Resumption {
+            // A seat never holds the notarized connection's transcript (`crate::resumption`, item
+            // 3); the server key is from its own ticket connection, which the prover relayed. The
+            // position it signs is its configuration's: no seat holds the connection
+            // (`ResumptionOffPath`, refused at the hello and by `Config::check`), so no party has
+            // a relay of it; a party that has one signs no resumed statement.
+            if self.cfg.wire_seat.is_some() || self.wire_log.is_some() {
+                return None;
+            }
+            Part::Resumed { position: NotaryPosition::OffPath, resp_commit: self.resp_commit? }
         } else {
-            (self.hello_hash.clone()?, self.handshake_hash.clone()?, self.handshake_secrets.as_ref()?.server.clone())
+            Part::Shared {
+                hello_hash: self.hello_hash.clone()?,
+                handshake_hash: self.handshake_hash.clone()?,
+                server_handshake_traffic_secret: self.handshake_secrets.as_ref()?.server.clone(),
+                release: match self.cfg.release {
+                    table::Release::Relayed => wire::Release::Relayed { resp_commit: self.resp_commit? },
+                    // The response is the application's to commit; the seat has seen it end.
+                    table::Release::Deferred => self.resp_commit.and(self.pad_commitment).map(|pad_commit| wire::Release::Deferred { pad_commit })?,
+                },
+            }
         };
         Some(Statement {
             group: self.cfg.group,
             suite: self.cfg.suite,
             time_unix,
             server_name: self.policy.server_name.clone(),
-            hello_hash,
-            handshake_hash,
-            server_handshake_traffic_secret: shts,
             server_key: self.server_key?,
             req_commit: self.request_commit()?,
-            resp_ciphertext_commit: self.resp_commit?,
             sats_commitment: self.sats_commitment?,
-            pad_commitment: if self.cfg.release == ReleaseOrder::ChainOrdered { self.pad_commitment? } else { [0; 32] },
             seat_keys: seat_keys_digest(&self.roster[1..]),
             request_template: self.request_template.unwrap_or_default(),
             context: self.cfg.context,
-            release: self.cfg.release,
-            chain: self.chain_binding().ok()?,
+            part,
         })
     }
 
     /// The commitment to this party's request records ([`request_commitment`]).
     pub(crate) fn request_commit(&self) -> Option<[u8; 32]> {
         request_commitment(&self.party.sid, &self.request_records)
-    }
-
-    /// Under deferred release, the application's binding of the statement: from the seat's hold,
-    /// or the prover's [`crate::release::DeferredProver`]; all zero otherwise.
-    pub(crate) fn chain_binding(&self) -> Result<ChainBinding> {
-        if self.cfg.release != ReleaseOrder::ChainOrdered {
-            return Ok(ChainBinding::default());
-        }
-        let b = match (&self.hold, &self.prover) {
-            (Some(h), _) => h.binding()?,
-            (None, Some(p)) => p.binding(&self.cfg)?,
-            (None, None) => return Err(MpcError::Refused(crate::release::NOT_SERVED.why)),
-        };
-        let at = |i: usize| -> [u8; 32] { b[32 * i..32 * (i + 1)].try_into().expect("32 bytes") };
-        Ok(ChainBinding { program_id: at(0), genesis: at(1), submitter: at(2) })
     }
 
     /// Seat, deferred release, once the application holds the commitment for the statement
@@ -570,16 +592,19 @@ impl SessionParty {
         if self.party.net.id() == 0 {
             let mut statement = statement.ok_or(MpcError::Protocol("the prover names the statement"))?.clone();
             if let Some(c) = self.forged_response.filter(|_| self.party.fault == Fault::ForgeResponse) {
-                statement.resp_ciphertext_commit = c;
+                match &mut statement.part {
+                    Part::Shared { release: wire::Release::Relayed { resp_commit }, .. } | Part::Resumed { resp_commit, .. } => *resp_commit = c,
+                    Part::Shared { .. } => {}
+                }
             }
             let statement = &statement;
             let message = signed_message(&sid, seats, t, cfg.engine, cfg.request_binding(), cfg.request_split, &commitments, statement);
             for seat in 1..=seats {
                 self.party.net.send(seat, message.clone())?;
             }
-            // Chain-ordered release: the seat waits for this commitment, as its view reads it,
-            // before it opens anything, signs or releases.
-            if cfg.release == ReleaseOrder::ChainOrdered {
+            // Deferred release: the seat waits for the application's commitment to the response
+            // for this statement before it opens anything, signs or releases.
+            if cfg.release == table::Release::Deferred {
                 let records = self.deferred_response.as_ref().ok_or(MpcError::Protocol("the response is not committed"))?;
                 let prover = self.prover.clone().ok_or(MpcError::Refused(crate::release::NOT_SERVED.why))?;
                 let pad = self.sats_pad.as_deref().ok_or(MpcError::Protocol("no pad"))?;
@@ -594,11 +619,10 @@ impl SessionParty {
             let mut receipts = Vec::new();
             for seat in 0..seats {
                 let got = self.party.net.recv(seat + 1)?;
-                let Some((sig, jorts)) = decode_seat_signature(&got) else { continue };
-                if mldsa::verify(&seat_keys[seat], signed_part(&message).expect("a whole message"), STATEMENT_CONTEXT, &sig) {
-                    // Under chain order a seat's Jorts signature is its release, which it posts
-                    // itself; nothing Jorts comes here.
-                    receipts.push(SeatSignature { seat, signature: sig, jorts });
+                if got.len() == mldsa::SIG_LEN
+                    && mldsa::verify(&seat_keys[seat], signed_part(&message).expect("a whole message"), MLDSA_CONTEXT, &got)
+                {
+                    receipts.push(SeatSignature { seat, signature: got });
                 }
             }
             let quorum = receipts.len() >= t;
@@ -710,18 +734,16 @@ impl SessionParty {
                 && self.sats_share.is_some()
                 && self.party.fault != Fault::RefuseToSign
                 || self.party.fault == Fault::Collude && self.sats_share.is_some();
-            // Chain-ordered release: the request is one joint record (nothing for the prover to
-            // withhold), or a split whose tail is proved to the prover or held by it, which
-            // `Config::check` admits and the signed split byte names (the prover can then withhold
-            // a suffix of the records, as with any split); and the statement's digest committed
-            // for the request account, as the seat's view reads it, before anything is opened or
-            // signed (`crate::chain`).
+            // Deferred release: the request is one joint record (nothing for the prover to
+            // withhold), or a prover-held tail, which `Config::check` admits and the signed split
+            // byte names (the prover can then withhold a suffix of the records, as with any
+            // split).
             let request_shape = match cfg.request_split {
                 RequestSplit::Joint => self.request_records.len() == 1,
                 RequestSplit::ProverTail { .. } => !self.request_records.is_empty(),
                 RequestSplit::KeyUpdate { .. } => false,
             };
-            let deferred = cfg.release == ReleaseOrder::ChainOrdered;
+            let deferred = cfg.release == table::Release::Deferred;
             let acceptable = acceptable && (!deferred || request_shape);
             // Deferred release: the application fixes the commitment to the response for this
             // statement before anything is opened or signed.
@@ -739,7 +761,7 @@ impl SessionParty {
             let sig = match &message {
                 Some(m) => {
                     self.signed_statement = Some(stmt_bytes.clone());
-                    encode_seat_signature(&self.identity.sign(m, STATEMENT_CONTEXT)?, &[])
+                    self.identity.sign(m, MLDSA_CONTEXT)?
                 }
                 None => Vec::new(),
             };
@@ -824,25 +846,28 @@ mod tests {
         // SHA-384 transcript values round-trip too.
         let s384 = Statement {
             suite: CipherSuite::Aes256GcmSha384,
-            hello_hash: vec![4; 48],
-            handshake_hash: vec![5; 48],
-            server_handshake_traffic_secret: vec![6; 48],
+            part: Part::Shared {
+                hello_hash: vec![4; 48],
+                handshake_hash: vec![5; 48],
+                server_handshake_traffic_secret: vec![6; 48],
+                release: wire::Release::Relayed { resp_commit: [3; 32] },
+            },
             ..s.clone()
         };
         let m384 = sm(2, Engine::Authenticated, RequestBinding::Prover, &s384);
         assert_eq!(SignedMessage::parse(&m384).unwrap().statement, s384);
         // The preimage is bound by the signed digests: a changed name, transcript value, server
         // key or share commitment in the tail is refused, though the signed part is untouched.
-        for at in [SIGNED_LEN + 1, SIGNED_LEN + 20, msg.len() - 40, msg.len() - 1] {
+        for at in [wire::SHARED_LEN + 1, wire::SHARED_LEN + 20, msg.len() - 40, msg.len() - 1] {
             let mut t = msg.clone();
             t[at] ^= 1;
             assert!(SignedMessage::parse(&t).is_err(), "tail byte {at}");
         }
-        let sign = |k: &mldsa::SigningKey, m: &[u8], prg: &mut Prg| k.sign(signed_part(m).unwrap(), STATEMENT_CONTEXT, prg);
-        let r0 = SeatSignature { seat: 0, signature: sign(&keys[0], &msg, &mut prg), jorts: Vec::new() };
-        let r2 = SeatSignature { seat: 2, signature: sign(&keys[2], &msg, &mut prg), jorts: Vec::new() };
+        let sign = |k: &mldsa::SigningKey, m: &[u8], prg: &mut Prg| k.sign(signed_part(m).unwrap(), MLDSA_CONTEXT, prg);
+        let r0 = SeatSignature { seat: 0, signature: sign(&keys[0], &msg, &mut prg) };
+        let r2 = SeatSignature { seat: 2, signature: sign(&keys[2], &msg, &mut prg) };
         // The in-process identity signs exactly the signed part.
-        let r1 = SeatSignature { seat: 1, signature: crate::identity::Identity::sign(&keys[1], &msg, STATEMENT_CONTEXT).unwrap(), jorts: Vec::new() };
+        let r1 = SeatSignature { seat: 1, signature: crate::identity::Identity::sign(&keys[1], &msg, MLDSA_CONTEXT).unwrap() };
         assert_eq!(count_valid_signatures(&pks, &msg, std::slice::from_ref(&r1)), 1);
         // Duplicates, wrong seats and out-of-range seats do not count.
         let forged = SeatSignature { seat: 1, ..r0.clone() };
@@ -862,14 +887,15 @@ mod tests {
         }
         assert_eq!(SignedMessage::parse(&others[1]).unwrap().engine, Engine::Asymmetric);
         assert_eq!(SignedMessage::parse(&others[2]).unwrap().request_binding, RequestBinding::Seat(3));
-        // Engine bytes 3, 4 (retired) and 6 name nothing; a binding beyond the quorum is no binding.
-        for b in [3, 4, 6] {
+        // Engine bytes 0, 3, 4 and 5 (resumption is a kind, not an engine) name nothing in a shared
+        // statement; a binding beyond the quorum is no binding.
+        for b in [0, 3, 4, 5] {
             let mut m = msg.clone();
-            m[148] = b;
+            m[wire::HEAD_LEN] = b;
             assert!(SignedMessage::parse(&m).is_err());
         }
         let mut far = msg.clone();
-        far[149] = 4;
+        far[wire::HEAD_LEN + 1] = 4;
         assert!(SignedMessage::parse(&far).is_err());
         assert_eq!(decode_signatures(&encode_signatures(&[r0.clone(), r2.clone()])).unwrap(), vec![r0, r2]);
         // The commitments fix order, direction and session.
@@ -957,44 +983,66 @@ mod tests {
 
     fn statement(s: &Session, resp: u8) -> Statement {
         let p = &s.parties[0];
-        let resp = if p.cfg.release == ReleaseOrder::ChainOrdered { 0 } else { resp };
-        Statement {
+        let mut st = Statement {
             server_key: p.server_key.unwrap(),
             context: p.cfg.context,
-            release: p.cfg.release,
-            chain: p.chain_binding().unwrap(),
-            pad_commitment: p.pad_commitment.unwrap_or_default(),
             seat_keys: seat_keys_digest(&p.roster[1..]),
             ..statement_with(p.sats_commitment.unwrap(), resp, p.request_commit().unwrap())
+        };
+        if p.cfg.release == table::Release::Deferred {
+            st = with_release(&st, wire::Release::Deferred { pad_commit: p.pad_commitment.unwrap() });
         }
+        st
     }
 
     fn statement_with(sats_commitment: [u8; 32], resp: u8, req_commit: [u8; 32]) -> Statement {
         Statement {
             sats_commitment,
-            pad_commitment: [0; 32],
             seat_keys: [0; 32],
             group: NamedGroup::MlKem1024,
             suite: CipherSuite::ChaCha20Poly1305Sha256,
             time_unix: unix_now(),
             server_name: "notary.test".into(),
-            hello_hash: vec![2; 32],
-            handshake_hash: vec![3; 32],
-            server_handshake_traffic_secret: vec![5; 32],
             server_key: [1; 32],
             req_commit,
-            resp_ciphertext_commit: [resp; 32],
             request_template: TPL,
             context: [0; 32],
-            release: ReleaseOrder::Relayed,
-            chain: ChainBinding::default(),
+            part: Part::Shared {
+                hello_hash: vec![2; 32],
+                handshake_hash: vec![3; 32],
+                server_handshake_traffic_secret: vec![5; 32],
+                release: wire::Release::Relayed { resp_commit: [resp; 32] },
+            },
         }
+    }
+
+    /// `st` with its shared part's release replaced.
+    fn with_release(st: &Statement, r: wire::Release) -> Statement {
+        let mut st = st.clone();
+        if let Part::Shared { release, .. } = &mut st.part {
+            *release = r;
+        }
+        st
+    }
+
+    /// `st` naming another response commitment.
+    fn with_resp(st: &Statement, c: u8) -> Statement {
+        with_release(st, wire::Release::Relayed { resp_commit: [c; 32] })
+    }
+
+    /// `st` with one transcript value (0: hello hash, 1: handshake hash, 2: SHTS) replaced.
+    fn with_transcript(st: &Statement, which: usize, v: Vec<u8>) -> Statement {
+        let mut st = st.clone();
+        if let Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret, .. } = &mut st.part {
+            *[hello_hash, handshake_hash, server_handshake_traffic_secret][which] = v;
+        }
+        st
     }
 
     // ---- Deferred release (`crate::release`), against the in-memory application
     // (`crate::release::Ledger`): the order commitment -> open -> release -> sign, and the plan's
-    // attacks A3 and A8 refused. What a chain adds (finality, deadlines, the seat account, the
-    // release key) is `pqtlsn-sol-seat`'s to test.
+    // attacks A3 and A8 refused. What an application adds (finality, deadlines, its own keys) is
+    // its own to test.
 
     const ACCT: [u8; 32] = [0xac; 32];
 
@@ -1021,7 +1069,7 @@ mod tests {
         for p in &mut s.parties {
             p.pad_commitment = Some(pad_commitment(&pad, &pad_salt));
             p.share_commitments = Some(coms.clone());
-            p.cfg.release = ReleaseOrder::ChainOrdered;
+            p.cfg.release = table::Release::Deferred;
             p.cfg.context = ACCT;
             p.resp_commit = Some([0; 32]);
         }
@@ -1050,7 +1098,7 @@ mod tests {
         let ledger = new_ledger();
         let (mut s, sats) = synthetic_deferred(&ledger);
         let st = statement(&s, RESP);
-        assert_eq!(st.resp_ciphertext_commit, [0; 32], "the statement names no response");
+        assert_eq!((st.kind(), st.resp_commit()), (Kind::SharedDeferred, None), "the statement names no response");
         let r = s.commit_and_release(&st).unwrap();
         assert_eq!(r.server_application_traffic_secret, sats);
         let entry = ledger.entry(&ACCT).unwrap();
@@ -1060,8 +1108,6 @@ mod tests {
         let masked = entry.release.expect("released");
         assert_ne!(masked, sats, "the seat's release alone is not the secret");
         assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), sats, "the released masked secret xor the committed pad");
-        // Nothing but the ML-DSA signature went to the prover.
-        assert!(r.signatures.iter().all(|x| x.jorts.is_empty()));
     }
 
     /// The seam's three refusals, which the session relies on: a seat is admitted only for a
@@ -1134,9 +1180,6 @@ mod tests {
             fn response_admissible(&self, _: &[Vec<u8>]) -> bool {
                 true
             }
-            fn binding(&self, _: &Config) -> Result<[u8; 96]> {
-                Ok([0; 96])
-            }
             fn commit(&self, _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> Result<()> {
                 Ok(())
             }
@@ -1164,18 +1207,18 @@ mod tests {
         assert!(s.parties[1..].iter().all(|p| !p.released && p.signed_statement.is_none()));
     }
 
-    /// A1, A3: the configurations chain-ordered release refuses, and the ones it runs.
+    /// A1, A3: the configurations deferred release refuses, and the ones it runs.
     #[test]
-    fn chain_ordered_release_refuses_peekable_and_split_configurations() {
+    fn deferred_release_refuses_peekable_and_split_configurations() {
         use crate::keyupdate::RequestSplit;
         let base = |mode| {
             let mut c = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, mode);
-            c.release = ReleaseOrder::ChainOrdered;
+            c.release = table::Release::Deferred;
             c
         };
         assert!(base(Mode::TwoParty).check().is_ok());
-        assert!(base(Mode::Quorum { seats: 3, threshold: 2 }).check().is_err(), "one seat on the chain path");
-        assert!(base(Mode::Quorum { seats: 2, threshold: 2 }).check().is_err(), "one seat on the chain path");
+        assert!(base(Mode::Quorum { seats: 3, threshold: 2 }).check().is_err(), "deferred release has one seat");
+        assert!(base(Mode::Quorum { seats: 2, threshold: 2 }).check().is_err(), "deferred release has one seat");
         assert!(Config { engine: Engine::Asymmetric, ..base(Mode::TwoParty) }.check().is_ok());
         assert!(Config { engine: Engine::Resumption, ..base(Mode::TwoParty) }.check().is_err());
         assert!(Config { request_split: RequestSplit::KeyUpdate { ask_server: false }, ..base(Mode::TwoParty) }.check().is_err());
@@ -1200,7 +1243,7 @@ mod tests {
         let first = statement(&s, 1);
         s.commit_and_release(&first).unwrap();
         // The prover has read the response and would like a different one attested.
-        let other = Statement { resp_ciphertext_commit: [2; 32], ..first.clone() };
+        let other = with_resp(&first, 2);
         assert_eq!(s.commit_and_release(&other).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
         // Even the same statement is not signed twice once shares are out.
         assert!(s.commit_and_release(&first).is_err());
@@ -1244,7 +1287,7 @@ mod tests {
             s.parties[seat + 1].resp_commit = Some([2; 32]);
         }
         // Statement 2 differs from statement 1 in its response alone (the same time).
-        let second = Statement { resp_ciphertext_commit: [2; 32], ..first };
+        let second = with_resp(&first, 2);
         assert_eq!(s.commit_and_release(&second).unwrap_err(), MpcError::Refused("fewer than t seats signed the statement"));
         assert!(s.parties[1..].iter().all(|p| !p.released));
     }
@@ -1259,11 +1302,11 @@ mod tests {
         // Within the skew is accepted below, after the refusals.
         let variants = [
             Statement { server_name: "other.test".into(), ..base.clone() },
-            Statement { hello_hash: vec![9; 32], ..base.clone() },
-            Statement { handshake_hash: vec![9; 32], ..base.clone() },
-            Statement { server_handshake_traffic_secret: vec![9; 32], ..base.clone() },
+            with_transcript(&base, 0, vec![9; 32]),
+            with_transcript(&base, 1, vec![9; 32]),
+            with_transcript(&base, 2, vec![9; 32]),
             Statement { server_key: [9; 32], ..base.clone() },
-            Statement { resp_ciphertext_commit: [9; 32], ..base.clone() },
+            with_resp(&base, 9),
             Statement { sats_commitment: [9; 32], ..base.clone() },
             // Another request template (H2) or another application context (H3).
             Statement { request_template: [9; 32], ..base.clone() },

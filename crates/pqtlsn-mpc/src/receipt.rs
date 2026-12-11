@@ -8,20 +8,20 @@
 //! response records as ciphertext. If the prover chose to disclose it, it also carries
 //! `server_application_traffic_secret_0`, and then anyone can read the response.
 //!
-//! # Byte format (`pqtlsn-receipt/2`)
+//! # Byte format (`pqtlsn-receipt/3`)
 //!
 //! Integers are big-endian; `vec32(x)` is a four-byte length then `x`, `vec16`, `vec8` likewise.
 //!
 //! ```text
-//! magic              16 bytes  "pqtlsn-receipt/2"
-//! signed_message     vec32     the statement message: the 482-byte statement H_C every seat
-//!                              signed, then its preimage (`crate::quorum::signed_message`)
+//! magic              16 bytes  "pqtlsn-receipt/3"
+//! signed_message     vec32     the statement message: the statement every seat signed
+//!                              (`pqtlsn/statement` v1, 355 bytes for kinds 1 and 2, 319 for
+//!                              kind 3), then its preimage (`crate::quorum::signed_message`)
 //! seat_keys          u16 count, then count x vec16(ML-DSA-87 verification key), by seat index
-//! signatures         u16 count, then count x (u16 seat, vec16(ML-DSA-87 signature on H_C),
-//!                    vec16(Jorts Everyday80 signature on Keccak-256(H_C), or empty))
+//! signatures         u16 count, then count x (u16 seat, vec16(ML-DSA-87 signature on the statement))
 //! certificate_chain  u16 count, then count x vec32(DER), as transmitted
-//! client_hello       vec32     the handshake message as sent
-//! server_hello       vec32     the handshake message as received
+//! client_hello       vec32     the handshake message as sent; absent for kind 3
+//! server_hello       vec32     the handshake message as received; absent for kind 3
 //! request_records    u32 count, then count x vec32(record), in sequence order
 //! response_records   u32 count, then count x vec32(record), in sequence order
 //! disclosed_sats     vec8      server_application_traffic_secret_0, or empty
@@ -50,8 +50,8 @@
 //!   That signature is the certificate's scheme, today classical (RSA, ECDSA, Ed25519);
 //! * the request records are the only records that can exist under the client application key
 //!   (made inside the computation, or, after a key-update split, by the seats), in order; what
-//!   holds after a split is what [`Verified::request_split`] names: the seats sealed the tail
-//!   ([`RequestSplit::KeyUpdate`]); or the prover sealed a private body alone
+//!   holds after a split is what [`Attested::Shared`]'s `request_split` names: the seats sealed
+//!   the tail ([`RequestSplit::KeyUpdate`]); or the prover sealed a private body alone
 //!   ([`RequestSplit::ProverTail`]: of the tail only its length, which the head fixes, is
 //!   attested, and the tail records are the prover's report);
 //! * of what the server received, only what [`Verified::request_binding`] says: with
@@ -63,9 +63,8 @@
 //!   a server that frames by RFC 9112 answered either the whole request or an incomplete one;
 //! * the response records were fixed before anyone on the prover's side could hold
 //!   `server_application_traffic_secret_0`, so once that secret is known they open to what the
-//!   server sent at sequence numbers `0..k`. Under [`ReleaseOrder::Relayed`] the statement names
-//!   their commitment; under deferred release ([`ReleaseOrder::ChainOrdered`]) it names
-//!   none, and the order is the application's: the records are bound only by the commitment the
+//!   server sent at sequence numbers `0..k`. A relayed statement (kind 1) names their commitment;
+//!   a deferred one (kind 2) names none, and the order is the application's: the records are bound only by the commitment the
 //!   application fixed, which its verifier reads where it was fixed and hands to
 //!   [`Receipt::verify_committed`]. Without it a deferred receipt opens no plaintext
 //!   ([`Verified::response_bound`] false): anyone holding the disclosed secret can seal records of
@@ -88,19 +87,23 @@
 //!   have read the response before committing to it ([`Verified::peek_resistant`] is false;
 //!   [`crate::session::Engine`]).
 //!
-//! Under [`Engine::Resumption`] (Ticket to Hide, [`crate::resumption`]) the first bullet reads
-//! differently: the seat verified the chain and `CertificateVerify` in **its own** full handshake
-//! with `server_name` in the same session, and the notarized connection resumed the ticket that
-//! handshake issued, so the server proved possession of the resumption PSK rather than signing
-//! this transcript. The statement's `hello_hash`, `handshake_hash` and server handshake traffic
-//! secret are zero, and the receipt carries no hellos: the seat never knew them, and must not.
+//! A resumed statement (kind 3, [`Engine::Resumption`], Ticket to Hide, [`crate::resumption`])
+//! claims less, and differently: the chain's leaf key is the statement's `server_key`, which the
+//! seat verified with the chain and `CertificateVerify` in **its own** full handshake with
+//! `server_name` in the same session; the notarized connection resumed the ticket that handshake
+//! issued, so the server proved possession of the resumption PSK rather than signing a transcript
+//! the seat saw. The statement has no transcript and the receipt no hellos: the seat never knew
+//! them, and must not. It claims: an entity able to use a ticket the server issued to the notary,
+//! over a connection in which the server proved its certificate key to the notary, answered the
+//! committed request with the committed response. What the prover's privacy against the notary
+//! rests on is the notary's position, which the statement names ([`Attested::Resumed`]).
 
 use crate::error::{MpcError, Result};
 use crate::keyupdate::RequestSplit;
 use crate::notarize::{decrypt_response, Notarized};
 use crate::quorum::{
-    chain_response_commitment, count_valid_signatures, record_root, request_commitment, response_commitment, sats_commitment, server_key_digest,
-    statement_digest, ReleaseOrder, SeatSignature, SignedMessage, Statement,
+    count_valid_signatures, deferred_response_commitment, record_root, request_commitment, response_commitment, sats_commitment, server_key_digest,
+    Part, SeatSignature, SignedMessage, Statement,
 };
 pub use crate::relay::RequestBinding;
 use crate::session::Engine;
@@ -109,8 +112,9 @@ use pqtlsn_tls::flight::check_hellos;
 use pqtlsn_tls::http::{completeness, Completeness};
 use pqtlsn_tls::webpki::{verify_chain, CertificateChainReport, P256CaPolicy, Roots};
 use pqtlsn_tls::wire::{parse_client_hello_body, parse_handshake_message, HS_CLIENT_HELLO};
+use pqtlsn_wire::statement::{Kind, NotaryPosition, Release as Commitment};
 
-const MAGIC: &[u8; 16] = b"pqtlsn-receipt/2";
+const MAGIC: &[u8; 16] = b"pqtlsn-receipt/3";
 
 /// A notarization receipt (see the module documentation for its byte format).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,27 +125,51 @@ pub struct Receipt {
     pub seat_keys: Vec<Vec<u8>>,
     pub signatures: Vec<SeatSignature>,
     pub certificate_chain: Vec<Vec<u8>>,
-    pub client_hello: Vec<u8>,
-    pub server_hello: Vec<u8>,
+    /// The hellos of the notarized connection; absent for a resumed statement (kind 3), whose
+    /// seat never saw them.
+    pub hellos: Option<Hellos>,
     pub request_records: Vec<Vec<u8>>,
     pub response_records: Vec<Vec<u8>>,
     /// `server_application_traffic_secret_0`, if the prover disclosed it.
     pub disclosed_sats: Option<Vec<u8>>,
 }
 
+/// The hellos of a shared handshake, as the wire carried them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hellos {
+    pub client_hello: Vec<u8>,
+    pub server_hello: Vec<u8>,
+}
+
+/// What a receipt's statement attests about the session, by kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attested {
+    /// Kinds 1 and 2: every seat computed the handshake with the prover.
+    Shared {
+        engine: Engine,
+        /// Whether the engine prevents the prover from reading the response before it is
+        /// committed.
+        peek_resistant: bool,
+        /// What the server is attested to have received of the request records: a prefix
+        /// ([`RequestBinding::Prover`]), or exactly them on one seat's word
+        /// ([`RequestBinding::Seat`]).
+        request_binding: RequestBinding,
+        /// Where the request was split at a client `KeyUpdate`, and who sealed what followed
+        /// ([`crate::keyupdate::RequestSplit`]), as the seats signed it.
+        request_split: RequestSplit,
+    },
+    /// Kind 3, a partitioned resumption: one seat, a joint request, the prover's connection, not
+    /// peek resistant, no transcript. `privacy` is where the notary attests it stood, which is
+    /// what the prover's privacy against it rests on ([`NotaryPosition`]).
+    Resumed { privacy: NotaryPosition },
+}
+
 /// What a receipt that verified says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verified {
     pub statement: Statement,
-    pub engine: Engine,
-    /// Whether the engine prevents the prover from reading the response before it is committed.
-    pub peek_resistant: bool,
-    /// What the server is attested to have received of the request records: a prefix
-    /// ([`RequestBinding::Prover`]), or exactly them on one seat's word ([`RequestBinding::Seat`]).
-    pub request_binding: RequestBinding,
-    /// Where the request was split at a client `KeyUpdate`, and who sealed what followed
-    /// ([`crate::keyupdate::RequestSplit`]), as the seats signed it.
-    pub request_split: RequestSplit,
+    /// What the statement's kind attests.
+    pub attested: Attested,
     pub seats: usize,
     pub threshold: usize,
     /// Seats whose signature verified.
@@ -151,21 +179,15 @@ pub struct Verified {
     /// `(sequence number, record root)` of every response record ([`crate::quorum::record_root`]):
     /// what a proof about a record's contents starts from.
     pub response_record_digests: Vec<(u64, [u8; 32])>,
-    /// [`crate::quorum::response_commitment`] of the carried response records: under
-    /// [`ReleaseOrder::Relayed`] the signed one. (Under deferred release the application holds
-    /// another function of them, [`crate::quorum::chain_response_commitment`], which
-    /// [`Receipt::verify_committed`] compares.)
+    /// [`crate::quorum::response_commitment`] of the carried response records: under kinds 1
+    /// and 3 the signed one. (Under deferred release the application holds another function of
+    /// them, [`crate::quorum::deferred_response_commitment`], which [`Receipt::verify_committed`]
+    /// compares.)
     pub response_commitment: [u8; 32],
     /// Whether the response records are bound to what the server sent: by the signed statement
-    /// ([`ReleaseOrder::Relayed`]) or by the application's commitment the caller supplied
-    /// (deferred release, [`Receipt::verify_committed`]). Only a bound response is
-    /// opened.
+    /// (kinds 1 and 3) or by the application's commitment the caller supplied (kind 2,
+    /// [`Receipt::verify_committed`]). Only a bound response is opened.
     pub response_bound: bool,
-    /// `Keccak-256(H_C)`: what each seat's Jorts key signed and the program stores.
-    pub statement_digest: [u8; 32],
-    /// Seats that carried a Jorts signature (not verified here: the program verifies it under the
-    /// key it pins).
-    pub jorts_signers: Vec<usize>,
     /// The response, if the secret was disclosed.
     pub response_plaintext: Option<Vec<u8>>,
     /// Whether the committed records end with the server's `close_notify` (known only if the
@@ -174,6 +196,34 @@ pub struct Verified {
     /// Whether the response is one whole HTTP/1.1 message (known only if the secret was disclosed;
     /// `None` also if it does not parse as HTTP).
     pub http: Option<Completeness>,
+}
+
+impl Verified {
+    /// The engine the session ran (a resumed statement's kind is its engine).
+    #[must_use]
+    pub const fn engine(&self) -> Engine {
+        match self.attested {
+            Attested::Shared { engine, .. } => engine,
+            Attested::Resumed { .. } => Engine::Resumption,
+        }
+    }
+
+    /// Whether the engine prevented the prover from reading the response before it was
+    /// committed: the authenticated engine's shared handshake only.
+    #[must_use]
+    pub const fn peek_resistant(&self) -> bool {
+        matches!(self.attested, Attested::Shared { peek_resistant: true, .. })
+    }
+
+    /// What the server is attested to have received of the request records (a resumed session's
+    /// prover held the connection).
+    #[must_use]
+    pub const fn request_binding(&self) -> RequestBinding {
+        match self.attested {
+            Attested::Shared { request_binding, .. } => request_binding,
+            Attested::Resumed { .. } => RequestBinding::Prover,
+        }
+    }
 }
 
 fn refused(why: &'static str) -> MpcError {
@@ -186,15 +236,13 @@ impl Receipt {
     pub fn new(n: &Notarized, seat_keys: Vec<Vec<u8>>, disclose_response: bool) -> Self {
         // A resumption's seats never saw the hellos, which carry the client random: the receipt
         // does not either (`crate::resumption`, items 1 and 3).
-        let resumed = SignedMessage::parse(&n.release.signed_message).is_ok_and(|m| m.engine == Engine::Resumption);
-        let hello = |h: &Vec<u8>| if resumed { Vec::new() } else { h.clone() };
+        let resumed = crate::quorum::signed_part(&n.release.signed_message).and_then(pqtlsn_wire::statement::kind_of) == Some(Kind::Resumed);
         Self {
             signed_message: n.release.signed_message.clone(),
             seat_keys,
             signatures: n.release.signatures.clone(),
             certificate_chain: n.flight.certificate_chain.clone(),
-            client_hello: hello(&n.client_hello),
-            server_hello: hello(&n.server_hello),
+            hellos: (!resumed).then(|| Hellos { client_hello: n.client_hello.clone(), server_hello: n.server_hello.clone() }),
             request_records: n.request_records.clone(),
             response_records: n.response_records.clone(),
             disclosed_sats: disclose_response.then(|| n.release.server_application_traffic_secret.clone()),
@@ -223,14 +271,15 @@ impl Receipt {
         for s in &self.signatures {
             v.extend_from_slice(&count16(s.seat));
             vec16(&mut v, &s.signature);
-            vec16(&mut v, &s.jorts);
         }
         v.extend_from_slice(&count16(self.certificate_chain.len()));
         for c in &self.certificate_chain {
             vec32(&mut v, c);
         }
-        vec32(&mut v, &self.client_hello);
-        vec32(&mut v, &self.server_hello);
+        if let Some(h) = &self.hellos {
+            vec32(&mut v, &h.client_hello);
+            vec32(&mut v, &h.server_hello);
+        }
         for list in [&self.request_records, &self.response_records] {
             v.extend_from_slice(&u32::try_from(list.len()).expect("count fits").to_be_bytes());
             for r in list {
@@ -243,19 +292,22 @@ impl Receipt {
         v
     }
 
-    /// Parse exactly the bytes [`Receipt::to_bytes`] produces.
+    /// Parse exactly the bytes [`Receipt::to_bytes`] produces. Whether the hellos are present is
+    /// read from the signed message's kind: absent exactly for kind 3.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
         let mut r = Reader { b, at: 0 };
         if r.take(16)? != MAGIC {
             return Err(MpcError::Malformed("receipt magic"));
         }
         let signed_message = r.vec(4)?;
+        let kind = pqtlsn_wire::statement::kind_of(&signed_message).ok_or(MpcError::Malformed("receipt statement kind"))?;
         let seat_keys = (0..r.int(2)?).map(|_| r.vec(2)).collect::<Result<_>>()?;
-        let signatures =
-            (0..r.int(2)?).map(|_| Ok(SeatSignature { seat: r.int(2)?, signature: r.vec(2)?, jorts: r.vec(2)? })).collect::<Result<_>>()?;
+        let signatures = (0..r.int(2)?).map(|_| Ok(SeatSignature { seat: r.int(2)?, signature: r.vec(2)? })).collect::<Result<_>>()?;
         let certificate_chain = (0..r.int(2)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
-        let client_hello = r.vec(4)?;
-        let server_hello = r.vec(4)?;
+        let hellos = match kind {
+            Kind::Resumed => None,
+            Kind::SharedRelayed | Kind::SharedDeferred => Some(Hellos { client_hello: r.vec(4)?, server_hello: r.vec(4)? }),
+        };
         let request_records = (0..r.int(4)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
         let response_records = (0..r.int(4)?).map(|_| r.vec(4)).collect::<Result<_>>()?;
         let sats = r.vec(1)?;
@@ -267,8 +319,7 @@ impl Receipt {
             seat_keys,
             signatures,
             certificate_chain,
-            client_hello,
-            server_hello,
+            hellos,
             request_records,
             response_records,
             disclosed_sats: (!sats.is_empty()).then_some(sats),
@@ -282,19 +333,18 @@ impl Receipt {
         self.verify_bound(None)
     }
 
-    /// [`Receipt::verify`] for a deferred receipt whose response commitment the application fixed:
-    /// `resp_commit`, as [`crate::quorum::chain_response_commitment`] computes it over the response
-    /// records. The carried records must have it, and the response is then bound
-    /// ([`Verified::response_bound`]). The caller has checked where the commitment came from: a
-    /// receipt cannot vouch for it (sol-pqtlsn reads it from the request account the statement
-    /// names, `pqtlsn_sol_seat::receipt::verify_on_chain`).
+    /// [`Receipt::verify`] for a deferred receipt (kind 2) whose response commitment the
+    /// application fixed: `resp_commit`, as [`crate::quorum::deferred_response_commitment`]
+    /// computes it over the response records. The carried records must have it, and the response
+    /// is then bound ([`Verified::response_bound`]). The caller has checked where the commitment
+    /// came from: a receipt cannot vouch for it.
     pub fn verify_committed(&self, resp_commit: [u8; 32]) -> Result<Verified> {
         self.verify_bound(Some(resp_commit))
     }
 
     /// [`Receipt::verify`] with, for a deferred receipt, the commitment the application fixed,
     /// which the carried records must have ([`Receipt::verify_committed`]).
-    fn verify_bound(&self, chain_commit: Option<[u8; 32]>) -> Result<Verified> {
+    fn verify_bound(&self, app_commit: Option<[u8; 32]>) -> Result<Verified> {
         let m = SignedMessage::parse(&self.signed_message)?;
         let st = &m.statement;
         if self.seat_keys.len() != m.seats {
@@ -320,42 +370,49 @@ impl Receipt {
         if server_key_digest(&self.certificate_chain) != Some(st.server_key) {
             return Err(refused("the certificate chain's leaf key is not the one the seats verified"));
         }
-        if m.engine == Engine::Resumption {
-            // The seats held no transcript and signed zeros for it; the chain is the one the seat
-            // verified in its own ticket connection.
-            let zero = |v: &[u8]| v.len() == st.suite.hash().out_len() && v.iter().all(|b| *b == 0);
-            if !(zero(&st.hello_hash) && zero(&st.handshake_hash) && zero(&st.server_handshake_traffic_secret)) {
-                return Err(refused("a resumption statement carries no transcript values"));
+        let attested = match (&st.part, &self.hellos) {
+            // The seat held no transcript; the chain is the one it verified in its own ticket
+            // connection.
+            (Part::Resumed { position, .. }, None) => Attested::Resumed { privacy: *position },
+            (Part::Resumed { .. }, Some(_)) => return Err(refused("a resumed receipt carries no hellos")),
+            (Part::Shared { .. }, None) => return Err(refused("a shared-handshake receipt carries its hellos")),
+            (Part::Shared { hello_hash, .. }, Some(h)) => {
+                let hellos = [h.client_hello.as_slice(), h.server_hello.as_slice()].concat();
+                if st.suite.hash().hash(&hellos) != *hello_hash {
+                    return Err(refused("the hellos are not the ones the seats hashed"));
+                }
+                // The hellos are a TLS 1.3 exchange for the statement's name, group and suite (the
+                // share binding itself the seats checked against the share they generated).
+                let ch = parse_client_hello_body(parse_handshake_message(&h.client_hello, HS_CLIENT_HELLO).map_err(|_| refused("ClientHello"))?)
+                    .map_err(|_| refused("ClientHello"))?;
+                let share = ch.key_shares().ok().and_then(|s| s.first().map(|e| e.1.clone())).ok_or(refused("ClientHello key share"))?;
+                check_hellos(&h.client_hello, &h.server_hello, st.group, &share, &st.server_name, &[st.suite])
+                    .map_err(|_| refused("the hellos are not an exchange for the statement's server, group and suite"))?;
+                Attested::Shared {
+                    engine: m.engine,
+                    peek_resistant: m.engine == Engine::Authenticated,
+                    request_binding: m.request_binding,
+                    request_split: m.request_split,
+                }
             }
-            if !self.client_hello.is_empty() || !self.server_hello.is_empty() {
-                return Err(refused("a resumption receipt carries no hellos"));
-            }
-        } else {
-            let hellos = [self.client_hello.as_slice(), self.server_hello.as_slice()].concat();
-            if st.suite.hash().hash(&hellos) != st.hello_hash {
-                return Err(refused("the hellos are not the ones the seats hashed"));
-            }
-            // The hellos are a TLS 1.3 exchange for the statement's name, group and suite (the
-            // share binding itself the seats checked against the share they generated).
-            let ch = parse_client_hello_body(parse_handshake_message(&self.client_hello, HS_CLIENT_HELLO).map_err(|_| refused("ClientHello"))?)
-                .map_err(|_| refused("ClientHello"))?;
-            let share = ch.key_shares().ok().and_then(|s| s.first().map(|e| e.1.clone())).ok_or(refused("ClientHello key share"))?;
-            check_hellos(&self.client_hello, &self.server_hello, st.group, &share, &st.server_name, &[st.suite])
-                .map_err(|_| refused("the hellos are not an exchange for the statement's server, group and suite"))?;
-        }
+        };
         if request_commitment(&m.sid, &self.request_records) != Some(st.req_commit) {
             return Err(refused("the request records are not the ones the seats committed to"));
         }
         let response = response_commitment(&m.sid, &self.response_records).ok_or(refused("a response record is not a protected record"))?;
-        let bound = match (st.release, chain_commit) {
-            (ReleaseOrder::Relayed, _) if response != st.resp_ciphertext_commit => {
+        let bound = match (&st.part, app_commit) {
+            (Part::Shared { release: Commitment::Relayed { resp_commit }, .. } | Part::Resumed { resp_commit, .. }, _)
+                if response != *resp_commit =>
+            {
                 return Err(refused("the response records are not the ones the seats committed to"));
             }
-            (ReleaseOrder::Relayed, _) => true,
-            (ReleaseOrder::ChainOrdered, Some(c)) if chain_response_commitment(&self.response_records) != Some(c) => {
-                return Err(refused("the response records are not the ones sealed on-chain"));
+            (Part::Shared { release: Commitment::Relayed { .. }, .. } | Part::Resumed { .. }, _) => true,
+            (Part::Shared { release: Commitment::Deferred { .. }, .. }, Some(c))
+                if deferred_response_commitment(&self.response_records) != Some(c) =>
+            {
+                return Err(refused("the response records are not the ones the application committed"));
             }
-            (ReleaseOrder::ChainOrdered, c) => c.is_some(),
+            (Part::Shared { release: Commitment::Deferred { .. }, .. }, c) => c.is_some(),
         };
         let opened = match &self.disclosed_sats {
             Some(sats) => {
@@ -368,13 +425,9 @@ impl Receipt {
             }
             None => None,
         };
-        let jorts_signers = self.signatures.iter().filter(|s| !s.jorts.is_empty() && signers.contains(&s.seat)).map(|s| s.seat).collect();
         Ok(Verified {
             statement: st.clone(),
-            engine: m.engine,
-            peek_resistant: m.engine == Engine::Authenticated,
-            request_binding: m.request_binding,
-            request_split: m.request_split,
+            attested,
             seats: m.seats,
             threshold: m.threshold,
             signers,
@@ -388,8 +441,6 @@ impl Receipt {
                 .ok_or(refused("a response record is not a protected record"))?,
             response_commitment: response,
             response_bound: bound,
-            statement_digest: statement_digest(&self.signed_message).expect("parsed"),
-            jorts_signers,
             http: opened.as_ref().and_then(|o| completeness(&o.plaintext).ok()),
             close_notify: opened.as_ref().map(|o| o.close_notify),
             response_plaintext: opened.map(|o| o.plaintext),

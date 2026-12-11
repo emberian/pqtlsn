@@ -6,7 +6,7 @@
 //! short), so the prover's command line and the seats share them without allocating.
 
 use crate::jorts::SIG_LEN as EV80_SIG_LEN;
-use crate::statement::STATEMENT_LEN;
+use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
 
 // Tags 0, 1, 2 and 21 (a configuration and server pins) are retired: fees are amounts each request
 // sets, and the program computes the server's id from the name and key the request names. Tags 5,
@@ -57,8 +57,10 @@ pub const CREATE_REQUEST: u8 = 47;
 /// lapsed claimant (read only when the claim reopens a lapsed one; pass any account otherwise). A
 /// request without the check takes no bond and the two accounts.
 pub const CLAIM: u8 = 7;
-/// `[submitter s, request w, seat, buffer w]` `statement (STATEMENT_LEN), buffer_len u32`: the
-/// statement, and the response buffer ([`crate::account::request::BUFFER`]): an account of the
+/// `[submitter s, request w, seat, buffer w]` `statement (355), buffer_len u32`: the session's
+/// `pqtlsn/statement` (kind 2, [`pqtlsn_wire::statement`]), whose context is
+/// [`crate::context::context`] of this program, the seat's genesis, the request and its
+/// submitter, and the response buffer ([`crate::account::request::BUFFER`]): an account of the
 /// program at `create_with_seed(submitter, buffer_seed(request), program)`, created by the
 /// submitter in the same transaction (`buffer_len` (at most
 /// [`crate::account::request::MAX_BUFFER`]) plus [`crate::account::request::BUFFER_HEAD`] bytes,
@@ -209,20 +211,20 @@ pub struct CreateRequest<'a> {
 
 impl<'a> CreateRequest<'a> {
     /// The policy these terms ask for, on the axes of the table of combinations
-    /// ([`crate::combos::Request`]); `None` for a byte no axis has.
+    /// ([`crate::policy::Request`]); `None` for a byte no axis has.
     #[must_use]
-    pub const fn policy(&self) -> Option<crate::combos::Request> {
-        crate::combos::Request::of(self.mode, self.shape, self.check, self.prover_pay)
+    pub const fn policy(&self) -> Option<crate::policy::Request> {
+        crate::policy::Request::of(self.mode, self.shape, self.check, self.prover_pay)
     }
 
-    /// Why the program refuses these terms' policy, if it does ([`crate::combos::request`], the
+    /// Why the program refuses these terms' policy, if it does ([`crate::policy::request`], the
     /// rule the program itself applies at `CreateRequest`), for a client or a page to say before
     /// it signs or sends anything.
     #[must_use]
     pub const fn refusal(&self) -> Option<&'static str> {
         match self.policy() {
             None => Some("the request's policy holds a value this build does not know"),
-            Some(p) => match crate::combos::request(&p) {
+            Some(p) => match crate::policy::request(&p) {
                 Ok(()) => None,
                 Err(rule) => Some(rule.why()),
             },
@@ -313,11 +315,14 @@ impl<'a> CreateRequest<'a> {
     }
 }
 
-/// [`COMMIT`] data: `1 + STATEMENT_LEN + 4` bytes: the statement and the buffer's length.
+/// [`COMMIT`] data: `1 + 355 + 4` bytes: the statement and the buffer's length.
 pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 4;
 
+/// [`COMMIT`] data for `statement`, the bytes of a `pqtlsn/statement` (355 for the kind 2 the
+/// program takes; another kind's length is written as given and refused by the program), and the
+/// buffer's length.
 #[must_use]
-pub fn commit(out: &mut [u8], statement: &[u8; STATEMENT_LEN], buffer_len: u32) -> Option<usize> {
+pub fn commit(out: &mut [u8], statement: &[u8], buffer_len: u32) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[COMMIT])?;
     put(out, &mut at, statement)?;

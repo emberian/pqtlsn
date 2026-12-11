@@ -1,9 +1,11 @@
-//! The matrix: every combination the one table has (`pqtlsn_sol_wire::combos`), run or refused.
+//! The matrix: every combination sol-pqtlsn's table has (`pqtlsn_sol_wire::policy`, over the
+//! notary's `pqtlsn_wire::table`), run or refused.
 //!
 //! For each SUPPORTED combination this binary has a fixture for, one real request end to end: the
 //! program built for SBF in LiteSVM, the real session code (`pqtlsn_mpc::session::Session`, both
 //! parties in this process) against the stand-in TLS 1.3 server of `pqtlsn-mpc`'s tests, the
-//! prover committing and the seat releasing through the chain traits onto the SVM; then `Open`,
+//! prover committing (the instructions `pqtlsn_sol_seat::commit::upload` plans, which the prover's
+//! own sender signs) and the seat releasing through the chain traits onto the SVM; then `Open`,
 //! the receipt verified off-chain against the account, the answer read as a consumer reads it,
 //! `Settle` with the books checked, and the closes. A session bound by a message is prepared for
 //! no request (links, base OTs, preprocessing, the key share, the stages garbled ahead), prepares
@@ -38,13 +40,14 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
 use pqtlsn_mpc::gtp::{NOTARY, PROVER};
 use pqtlsn_mpc::session::{Config, Mode as SessionMode, Session};
-use pqtlsn_sol_client::{dregg_mint, token, token_2022, writes, Ix, WRITE_BYTES, WRITE_BYTES_V1};
+use pqtlsn_sol_client::{dregg_mint, token, token_2022, Ix};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER};
-use pqtlsn_sol_seat::chain::{ChainView, Cluster, Committer, Releaser};
+use pqtlsn_sol_seat::chain::{session_context, submitter_proof, ChainView, Cluster, Committer, Releaser};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::release_key::JortsSeat;
 use pqtlsn_sol_wire::account::{self, request as rq};
-use pqtlsn_sol_wire::combos::{self, Combination, Deployment, Request, Rule};
+use pqtlsn_sol_wire::policy::{self, Combination, Deployment, Refusal, Request, Rule};
+use pqtlsn_wire::table;
 use solana_account::Account;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -95,11 +98,11 @@ struct Fixture {
 
 fn fixture(r: &Request) -> Fixture {
     let (text, private) = match (r.mode, r.shape) {
-        (combos::Mode::Pool, _) => (POOL_REQUEST.to_vec(), vec![]),
-        (combos::Mode::SelfProving, combos::Shape::Joint) => (REQUEST.to_vec(), vec![bearer(REQUEST)]),
+        (policy::Mode::Pool, _) => (POOL_REQUEST.to_vec(), vec![]),
+        (policy::Mode::SelfProving, policy::Shape::Joint) => (REQUEST.to_vec(), vec![bearer(REQUEST)]),
         // A tail: the credential on the line after the request line (the computation's part ends
         // with it), then a private body after a client `KeyUpdate`, the prover's alone.
-        (combos::Mode::SelfProving, combos::Shape::ProverTail) => {
+        (policy::Mode::SelfProving, policy::Shape::ProverTail) => {
             let body = common::server::large_body(TAIL_BODY);
             let mut text = format!(
                 "POST /v1/price?symbol=DREGG HTTP/1.1\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nHost: notary.test\r\n\
@@ -119,9 +122,9 @@ fn fixture(r: &Request) -> Fixture {
 /// How much of a request the computation encrypts, as the prover's client sets it
 /// (`pqtlsn-cli`'s `notarize`): all of a joint request, up to the private body before a
 /// prover-held tail.
-fn head_len(f: &Fixture, split: combos::Split) -> usize {
-    match split.shape() {
-        Some(combos::Shape::ProverTail) => f.private.last().map_or(f.text.len(), |r| r.start) + 1,
+fn head_len(f: &Fixture, split: table::Split) -> usize {
+    match policy::shape_of(split) {
+        Some(policy::Shape::ProverTail) => f.private.last().map_or(f.text.len(), |r| r.start) + 1,
         _ => f.text.len().max(256),
     }
 }
@@ -270,7 +273,7 @@ impl World {
 
     /// `CreateRequest` for policy `r` about the server whose leaf key hashes to `spki`.
     fn create(&mut self, r: &Request, spki: [u8; 32]) -> Result<Address, String> {
-        let pool = r.mode == combos::Mode::Pool;
+        let pool = r.mode == policy::Mode::Pool;
         let f = fixture(r);
         let encoded = pqtlsn_tls::request::encode_template(&pqtlsn_tls::request::redact(&f.text, &f.private), &f.private);
         let query: Vec<u8> = f.queries.iter().flat_map(|q| q.encode()).collect();
@@ -303,12 +306,12 @@ impl World {
     /// The key that commits `req`: its claimant (a pool request, claimed here, the bond posted
     /// under a check) or its requester.
     fn submitter(&mut self, r: &Request, req: Address) -> Result<Keypair, String> {
-        if r.mode == combos::Mode::SelfProving {
+        if r.mode == policy::Mode::SelfProving {
             return Ok(self.requester.insecure_clone());
         }
         let p = self.prover.insecure_clone();
         // Under a check the claim posts the claimant's bond from its token account.
-        let claim = if r.check == combos::Check::Off {
+        let claim = if r.check == policy::Check::Off {
             self.ix.claim(p.pubkey(), req)
         } else {
             self.ix.claim_bonded(p.pubkey(), req, self.prover_token, self.prover_token)
@@ -345,31 +348,75 @@ impl ChainView for Chain {
 }
 
 impl Committer for Chain {
+    /// What the prover's own sender sends (`pqtlsn_sol_seat::commit::upload`: the buffer and
+    /// `Commit`, the writes, `Seal`, sized for the world's transaction format), signed and sent
+    /// here into the SVM, stage by stage.
     fn commit(
         &self,
-        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        request: &[u8; 32],
+        statement: &[u8; pqtlsn_wire::statement::SHARED_LEN],
         _resp: &[u8; 32],
         records: &[Vec<u8>],
         pad: &[u8; 32],
         salt: &[u8; 32],
     ) -> MpcResult<()> {
+        use pqtlsn_sol_seat::soltx;
         let p = self.submitter.lock().unwrap().as_ref().expect("a submitter").insecure_clone();
-        let req = Address::new_from_array(statement[112..144].try_into().unwrap());
+        let kp = soltx::Keypair::from_seed(&p.to_bytes()[..32].try_into().expect("a keypair's seed"));
         let buf = records.concat();
         let mut w = self.w.lock().unwrap();
-        let commit = w.ix.commit(p.pubkey(), req, w.seat, statement, buf.len() as u32);
+        let c = pqtlsn_sol_seat::commit::Commitment {
+            program: w.program.to_bytes(),
+            submitter: kp.address(),
+            request: *request,
+            seat: w.seat.to_bytes(),
+            statement,
+            records: &buf,
+            pad: *pad,
+            salt: *salt,
+        };
         let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
-        let mut create = w.ix.create_buffer(p.pubkey(), req, buf.len() as u32, rent);
-        create.push(commit);
-        let mut all = vec![("commit", create)];
-        for (offset, bytes) in writes(&buf, if w.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES }) {
-            all.push(("write", vec![w.ix.write(p.pubkey(), req, offset, bytes)]));
-        }
-        all.push(("seal", vec![w.ix.seal(p.pubkey(), req, pad, salt, &buf)]));
-        for (label, ixs) in all {
-            if let Err(e) = w.send(label, &ixs, &p, &[]) {
-                drop(w);
-                return Err(self.fail(e));
+        let v1 = w.v1;
+        let fits = |ixs: &[soltx::Instruction]| {
+            if v1 {
+                soltx::v1(ixs, &[&kp], &[0; 32]).is_ok()
+            } else {
+                let mut all = soltx::compute_budget(soltx::CU_LIMIT, 0).to_vec();
+                all.extend_from_slice(ixs);
+                soltx::legacy(&all, &[&kp], &[0; 32]).is_ok()
+            }
+        };
+        for stage in pqtlsn_sol_seat::commit::upload(&c, true, rent, fits) {
+            for tx in stage {
+                let label = match tx
+                    .iter()
+                    .map(|i| i.data.first().copied())
+                    .find(|t| matches!(t, Some(pqtlsn_sol_wire::ix::COMMIT | pqtlsn_sol_wire::ix::SEAL)))
+                {
+                    Some(Some(pqtlsn_sol_wire::ix::COMMIT)) => "commit",
+                    Some(_) => "seal",
+                    None => "write",
+                };
+                let ixs: Vec<Instruction> = tx
+                    .into_iter()
+                    .map(|i| Instruction {
+                        program_id: Address::new_from_array(i.program),
+                        accounts: i
+                            .accounts
+                            .iter()
+                            .map(|a| solana_instruction::AccountMeta {
+                                pubkey: Address::new_from_array(a.address),
+                                is_signer: a.signer,
+                                is_writable: a.writable,
+                            })
+                            .collect(),
+                        data: i.data,
+                    })
+                    .collect();
+                if let Err(e) = w.send(label, &ixs, &p, &[]) {
+                    drop(w);
+                    return Err(self.fail(e));
+                }
             }
         }
         Ok(())
@@ -388,28 +435,28 @@ impl Releaser for Chain {
     }
 }
 
-fn group_of(g: combos::Group) -> NamedGroup {
+fn group_of(g: table::Group) -> NamedGroup {
     match g {
-        combos::Group::MlKem768 => NamedGroup::MlKem768,
-        combos::Group::MlKem1024 => NamedGroup::MlKem1024,
-        combos::Group::X25519MlKem768 => NamedGroup::X25519MlKem768,
+        table::Group::MlKem768 => NamedGroup::MlKem768,
+        table::Group::MlKem1024 => NamedGroup::MlKem1024,
+        table::Group::X25519MlKem768 => NamedGroup::X25519MlKem768,
     }
 }
 
 /// The session configuration of a combination this binary runs. Its axes are read back through
 /// `Config::axes` and compared, so a configuration never runs under another combination's name.
-fn config(s: &combos::Session, f: &Fixture, context: [u8; 32]) -> Config {
+fn config(s: &table::Session, f: &Fixture, context: [u8; 32]) -> Config {
     use pqtlsn_mpc::session::{BindAt, Engine, ResponseCheck};
     let mut cfg = Config::new(group_of(s.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
-    cfg.bind = if s.bind == combos::BindAt::Message { BindAt::Message } else { BindAt::Hello };
+    cfg.bind = if s.bind == table::BindAt::Message { BindAt::Message } else { BindAt::Hello };
     cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::from_id(s.split as u8).expect("a split");
     cfg.max_request_len = head_len(f, s.split);
     cfg.engine = match s.engine {
-        combos::Engine::Authenticated => Engine::Authenticated,
-        combos::Engine::Asymmetric => Engine::Asymmetric,
-        combos::Engine::Resumption => Engine::Resumption,
+        table::Engine::Authenticated => Engine::Authenticated,
+        table::Engine::Asymmetric => Engine::Asymmetric,
+        table::Engine::Resumption => Engine::Resumption,
     };
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
+    cfg.release = table::Release::Deferred;
     cfg.response_check = ResponseCheck::from_byte(s.check as u8).unwrap();
     cfg.context = context;
     assert_eq!(cfg.axes(), *s, "the configuration is the combination's");
@@ -420,20 +467,19 @@ fn config(s: &combos::Session, f: &Fixture, context: [u8; 32]) -> Config {
 /// does, which the slow lane reports as a failure.
 fn carried(c: &Combination) -> Option<&'static str> {
     let d = &c.deployment;
-    c.request.as_ref()?;
-    if d.seat == combos::SeatKind::Browser {
+    if d.seat == policy::SeatKind::Browser {
         // The headless page harness, the seat in a tab: one run per line of its `--list`, which
         // it reads from the same table (`explorer/combos.json`; `seat/run-chain.test.mjs`): the
         // self-proving joint rows; it names the pool rows it leaves.
         return Some("seat/run-chain.mjs");
     }
-    if d.transport == combos::Transport::Tcp {
+    if d.transport == policy::Transport::Tcp {
         // The two-process runs on the build boxes (a daemon seat or the attested image over TCP).
         return Some("docs/BUILDING.md, a local run (integrator: end-to-end binaries)");
     }
     // Every policy, under every session, bound at its hello or by a message, both parties in
     // this process.
-    (d.seat == combos::SeatKind::Daemon && d.transport == combos::Transport::InProcess).then_some("matrix")
+    (d.seat == policy::SeatKind::Daemon && d.transport == policy::Transport::InProcess).then_some("matrix")
 }
 
 /// What a run leaves for the report.
@@ -444,24 +490,25 @@ struct Ran {
 
 /// One supported combination, end to end.
 fn run(c: &Combination) -> Result<Ran, String> {
-    let (r, s) = (c.request.expect("a request"), c.session);
+    let (r, s) = (c.request, c.session);
     let f = fixture(&r);
     let _g = common::serial();
     let (pki, policy) = common::test_pki();
     let spki = pqtlsn_tls::webpki::leaf_spki_sha256(pki.leaf_der()).ok_or("the test leaf has no key")?;
-    let mut w = World::new(c.deployment.tx == combos::TxFormat::V1);
+    let mut w = World::new(c.deployment.tx == policy::TxFormat::V1);
     let req = w.create(&r, spki)?;
     let submitter = w.submitter(&r, req)?;
     let before = [w.balance(&w.prover_token), w.balance(&w.seat_token), w.balance(&w.requester_token)];
     let chain = Arc::new(Chain { w: Mutex::new(w), submitter: Mutex::new(Some(submitter.insecure_clone())) });
 
     // The session: the table's verdict first, by the functions the parties themselves call.
-    let cfg = config(&s, &f, req.to_bytes());
+    let context = session_context(&chain.cluster(), &req.to_bytes(), &submitter.pubkey().to_bytes());
+    let cfg = config(&s, &f, context);
     cfg.check().map_err(|e| format!("Config::check refused a supported combination: {e}"))?;
     let journal = std::env::temp_dir().join(format!("pqtlsn-matrix-{}-{}.journal", std::process::id(), Address::new_unique()));
     // A session bound by a message starts for no request, no server and no check: its bind gives
     // it the three (`pqtlsn_mpc::remote::prepare_prover` clears the same fields).
-    let late = s.bind == combos::BindAt::Message;
+    let late = s.bind == table::BindAt::Message;
     let (first, served) = if late {
         let mut ahead = cfg;
         (ahead.context, ahead.response_check) = ([0; 32], pqtlsn_mpc::session::ResponseCheck::Off);
@@ -478,8 +525,10 @@ fn run(c: &Combination) -> Result<Ran, String> {
         view: chain.clone(),
         committer: chain.clone(),
         submitter: seed,
+        request: req.to_bytes(),
     }));
     session.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
+        kind: c.deployment.seat,
         view: chain.clone(),
         poll: std::time::Duration::from_millis(5),
         timeout: std::time::Duration::from_secs(30),
@@ -506,7 +555,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
             server_name: common::HOST.into(),
         };
         session.bind(&binding, policy).map_err(|e| format!("bind: {e}"))?;
-        if session.config().axes() != s || session.config().context != req.to_bytes() || !session.bound() {
+        if session.config().axes() != s || session.config().context != context || !session.bound() {
             return Err("the bound session is not the combination's".into());
         }
     } else {
@@ -517,7 +566,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let n = n.map_err(|e| format!("the session: {e}; chain: {:?}", chain.w.lock().unwrap().errors))?;
     // The server received the request asked, whoever sealed its tail, after one client
     // `KeyUpdate` under a tail and none otherwise.
-    let tail = usize::from(r.shape != combos::Shape::Joint);
+    let tail = usize::from(r.shape != policy::Shape::Joint);
     if seen.request != f.text || seen.client_updates != tail {
         return Err(format!(
             "the server received another request ({} B for {} B, {} client KeyUpdates)",
@@ -529,8 +578,8 @@ fn run(c: &Combination) -> Result<Ran, String> {
 
     // The receipt, off-chain, against the account as a verifier reads it.
     let receipt = pqtlsn_mpc::receipt::Receipt::new(&n, vec![seat_link().public_key()], true);
-    let verified =
-        pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain).map_err(|e| format!("the receipt does not verify against the chain: {e}"))?;
+    let verified = pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req.to_bytes())
+        .map_err(|e| format!("the receipt does not verify against the chain: {e}"))?;
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).ok_or("no statement")?;
     if n.response_plaintext != RESPONSE {
         return Err("the receipt opens another response".into());
@@ -575,10 +624,10 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let settle = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
     w.send("settle", &[settle], &payer, &[])?;
     let after = [w.balance(&w.prover_token), w.balance(&w.seat_token), w.balance(&w.requester_token)];
-    let pool = r.mode == combos::Mode::Pool;
+    let pool = r.mode == policy::Mode::Pool;
     let paid = [after[0] - before[0], after[1] - before[1], after[2].saturating_sub(before[2])];
     // The claimant's bond (under a check) was posted before `before` was read and returns here.
-    let bond = if pool && r.check != combos::Check::Off { SEAT_FEE + rq::builder_share(SEAT_FEE) } else { 0 };
+    let bond = if pool && r.check != policy::Check::Off { SEAT_FEE + rq::builder_share(SEAT_FEE) } else { 0 };
     if paid[0] != if pool { PROVER_FEE + bond } else { 0 } || paid[1] != SEAT_FEE {
         return Err(format!("settlement paid prover {} seat {} (bond {bond})", paid[0], paid[1]));
     }
@@ -598,18 +647,18 @@ fn run(c: &Combination) -> Result<Ran, String> {
 
 /// One refused combination: refused where the table says, by the function that party calls, with
 /// the table's message, and nothing spent.
-fn refuse(chain: &Chain, c: &Combination, rule: Rule) -> Result<&'static str, String> {
-    let r = c.request.expect("a request");
+fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static str, String> {
+    let r = c.request;
     match rule.at() {
         // The program at `CreateRequest`: the transaction fails and nothing is funded.
-        combos::At::Create => {
+        policy::At::Create => {
             let mut w = chain.w.lock().unwrap();
             let before = w.balance(&w.requester_token);
             // The program's code for the refusal: a rule about who proves is `MODE` (24), any
             // other rule about the policy `POLICY` (26); the fixture's request is well-formed, so
             // any other error is another refusal than the table's.
             let code = match rule {
-                Rule::SelfPaysNoProver | Rule::PoolTail => 24,
+                Refusal::Sol(Rule::SelfPaysNoProver | Rule::PoolTail) => 24,
                 _ => 26,
             };
             match w.create(&r, [0x5a; 32]) {
@@ -619,17 +668,17 @@ fn refuse(chain: &Chain, c: &Combination, rule: Rule) -> Result<&'static str, St
                 Err(_) => Ok("the program, CreateRequest"),
             }
         }
-        combos::At::Hello => {
+        policy::At::Hello => {
             // A deployment the table refuses has no session to start: the verdict is the table's.
-            if combos::serve(&r, &c.session).is_ok() {
-                return if combos::deploy(&c.session, &c.deployment) == Err(rule) {
+            if policy::serve(&r, &c.session).is_ok() {
+                return if policy::deploy(&c.session, &c.deployment) == Err(rule) {
                     Ok("the table (no party runs it)")
                 } else {
                     Err("another verdict".into())
                 };
             }
             // The session by itself: both parties' `Config::check`, before a link exists.
-            if combos::session(&c.session) == Err(rule) {
+            if table::session(&c.session).err().map(Refusal::Notary) == Some(rule) {
                 let mut cfg = Config::new(group_of(c.session.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
                 apply(&mut cfg, &c.session);
                 if cfg.axes() != c.session {
@@ -640,23 +689,42 @@ fn refuse(chain: &Chain, c: &Combination, rule: Rule) -> Result<&'static str, St
                     other => Err(format!("Config::check says {other:?}")),
                 };
             }
-            // The session for the request: the seat's admission, reading the real account, before
-            // any work; no transaction is sent and no Jorts leaf is spent.
-            let (req, owner) = {
+            // The session for the request: the seat's admission (`ChainSeat::admit`, the
+            // `DeferredSeat` a hello or a bind calls), reading the real account, before any work;
+            // no transaction is sent and no Jorts leaf is spent.
+            let (req, owner, submitter) = {
                 let mut w = chain.w.lock().unwrap();
                 let req = w.create(&r, [0x5a; 32])?;
-                w.submitter(&r, req)?;
+                let p = w.submitter(&r, req)?;
                 w.sent.clear();
-                (req, w.seat_owner.pubkey().to_bytes())
+                (req, w.seat_owner.pubkey().to_bytes(), p)
             };
             let mut cfg = Config::new(group_of(c.session.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
             apply(&mut cfg, &c.session);
-            cfg.context = req.to_bytes();
-            let admitted = pqtlsn_sol_seat::chain::admit(chain, &cfg, &seat_jorts().public_key(), &owner, &seat_link().public_key(), 0);
+            cfg.context = session_context(&chain.cluster(), &req.to_bytes(), &submitter.pubkey().to_bytes());
+            let seat = pqtlsn_sol_seat::chain::ChainSeat {
+                kind: c.deployment.seat,
+                view: chain.clone(),
+                poll: std::time::Duration::from_millis(5),
+                timeout: std::time::Duration::from_secs(1),
+                releaser: chain.clone(),
+                owner,
+                min_seat_fee: 0,
+                release_key: Arc::new(JortsSeat::new(seat_jorts(), None).map_err(|e| e.to_string())?),
+                prover_accounts: None,
+            };
+            let sid = [0x51; 32];
+            let seed: [u8; 32] = submitter.to_bytes()[..32].try_into().expect("a keypair's seed");
+            let proof = pqtlsn_sol_wire::context::Admission { request: req.to_bytes(), submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
+            let link = seat_link().public_key();
+            let admitted = pqtlsn_mpc::release::DeferredSeat::admit(
+                &seat,
+                &pqtlsn_mpc::release::Admission { cfg: &cfg, sid: &sid, prover_key: &[0; 32], seat_key: &link, proof: &proof },
+            );
             let sent = chain.w.lock().unwrap().sent.len();
             match admitted {
-                Err(MpcError::Refused(why)) if why == rule.why() && sent == 0 => Ok("the seat's admission (chain::admit)"),
-                Err(e) => Err(format!("the seat refused with {e} ({sent} transactions sent)")),
+                Err(v) if v.name == rule.name() && v.why == rule.why() && sent == 0 => Ok("the seat's admission (ChainSeat::admit)"),
+                Err(v) => Err(format!("the seat refused with {} ({sent} transactions sent)", v.name)),
                 Ok(_) => Err("the seat admitted it".into()),
             }
         }
@@ -664,56 +732,66 @@ fn refuse(chain: &Chain, c: &Combination, rule: Rule) -> Result<&'static str, St
 }
 
 /// The program's backstop for a session the table refuses for request `c.request`: the statement
-/// such a session would sign, for a real claimed request, is refused at `Commit` (`STATEMENT`, 3,
-/// or `POLICY`, 26), and the request stays claimed with no buffer. `None` when the statement
-/// cannot show the refusal (when the session was bound, a check the session did not run): those the hello alone refuses, as the table says.
-fn backstop(chain: &Chain, c: &Combination) -> Result<Option<&'static str>, String> {
-    use pqtlsn_sol_wire::statement::{Release, Statement};
-    let (r, s) = (c.request.expect("a request"), c.session);
-    let (seats, threshold) = if s.parties == combos::Parties::TwoParty { (1, 1) } else { (3, 2) };
-    let mut st = Statement {
-        program_id: [0; 32],
-        genesis: GENESIS,
+/// such a session would sign, for a real claimed request and under its context, is refused at
+/// `Commit` (`STATEMENT`, 3: a kind other than 2, or a shape that could not have run; `POLICY`, 26),
+/// and the request stays claimed with no buffer. `None` when the statement cannot show the refusal
+/// (when the session was bound, a check the session did not run): those the hello alone refuses,
+/// as the table says.
+fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>, String> {
+    use pqtlsn_wire::statement::{Core, NotaryPosition, Release, Resumed, Shared, Statement};
+    let (r, s) = (c.request, c.session);
+    let (seats, threshold) = if s.parties == table::Parties::TwoParty { (1, 1) } else { (3, 2) };
+    let statement = |core: Core| {
+        if s.engine == table::Engine::Resumption {
+            Statement::Resumed(Resumed { core, position: NotaryPosition::OffPath, resp_commit: [0x57; 32] })
+        } else {
+            Statement::Shared(Shared {
+                core,
+                engine: s.engine as u8,
+                binding: s.binding as u8,
+                split: s.split as u8,
+                seats,
+                threshold,
+                transcript_id: [0x52; 32],
+                release: if s.release == table::Release::Deferred {
+                    Release::Deferred { pad_commit: [0x55; 32] }
+                } else {
+                    Release::Relayed { resp_commit: [0x57; 32] }
+                },
+            })
+        }
+    };
+    let mut core = Core {
         sid: [0x51; 32],
-        request_account: [0; 32],
+        context: [0; 32],
+        time_unix: 0,
         group: s.group.id(),
         suite: s.suite.id(),
-        engine: s.engine as u8,
-        binding: s.binding as u8,
-        split: s.split as u8,
-        seats,
-        threshold,
-        release: if s.release == combos::Release::ChainOrdered { Release::ChainOrdered } else { Release::Relayed },
-        time_unix: 0,
         server_id: [0; 32],
-        transcript_id: [0x52; 32],
-        sats_commit: [0x53; 32],
         template: [0; 32],
         req_commit: [0x54; 32],
-        resp_commit: [0; 32],
-        share_root: [0; 32],
-        submitter: [0; 32],
-        pad_commit: [0x55; 32],
+        sats_commit: [0x53; 32],
         seat_keys: [0x56; 32],
+        share_root: [0; 32],
     };
-    let shown = combos::Session::of_statement(&st, r.check).ok_or("an axis value without a statement byte")?;
-    if combos::serve(&r, &shown).is_ok() {
+    let shown = table::Session::of_statement(&statement(core), r.check).ok_or("an axis value without a statement byte")?;
+    if policy::serve(&r, &shown).is_ok() {
         return Ok(None);
     }
+    let cluster = chain.cluster();
     let mut w = chain.w.lock().unwrap();
     let req = w.create(&r, [0x5a; 32])?;
     let p = w.submitter(&r, req)?;
     let d = w.data(&req);
     let at = |o: usize| -> [u8; 32] { d[o..o + 32].try_into().unwrap() };
-    st.program_id = w.program.to_bytes();
-    st.request_account = req.to_bytes();
-    st.server_id = at(rq::SERVER_ID);
-    st.template = at(rq::TEMPLATE);
-    st.submitter = p.pubkey().to_bytes();
-    st.time_unix = w.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp as u64;
+    core.context = session_context(&cluster, &req.to_bytes(), &p.pubkey().to_bytes());
+    core.server_id = at(rq::SERVER_ID);
+    core.template = at(rq::TEMPLATE);
+    core.time_unix = w.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp as u64;
+    let st = statement(core).to_bytes();
     let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + 64);
     let mut ixs = w.ix.create_buffer(p.pubkey(), req, 64, rent);
-    ixs.push(w.ix.commit(p.pubkey(), req, w.seat, &st.to_bytes(), 64));
+    ixs.push(w.ix.commit(p.pubkey(), req, w.seat, &st, 64));
     let sent = w.send("commit", &ixs, &p, &[]);
     let d = w.data(&req);
     let untouched = d[rq::STATE] == rq::CLAIMED && d[rq::BUFFER_LEN..rq::BUFFER_LEN + 4] == [0; 4];
@@ -726,36 +804,30 @@ fn backstop(chain: &Chain, c: &Combination) -> Result<Option<&'static str>, Stri
 }
 
 /// Set on `cfg` every axis of `s` a two-party configuration has.
-fn apply(cfg: &mut Config, s: &combos::Session) {
+fn apply(cfg: &mut Config, s: &table::Session) {
     use pqtlsn_mpc::keyupdate::RequestSplit;
     use pqtlsn_mpc::session::{BindAt, Engine, ResponseCheck};
     cfg.suite = match s.suite {
-        combos::Suite::Aes128GcmSha256 => CipherSuite::Aes128GcmSha256,
-        combos::Suite::Aes256GcmSha384 => CipherSuite::Aes256GcmSha384,
-        combos::Suite::ChaCha20Poly1305Sha256 => CipherSuite::ChaCha20Poly1305Sha256,
+        table::Suite::Aes128GcmSha256 => CipherSuite::Aes128GcmSha256,
+        table::Suite::Aes256GcmSha384 => CipherSuite::Aes256GcmSha384,
+        table::Suite::ChaCha20Poly1305Sha256 => CipherSuite::ChaCha20Poly1305Sha256,
     };
     cfg.engine = match s.engine {
-        combos::Engine::Authenticated => Engine::Authenticated,
-        combos::Engine::Asymmetric => Engine::Asymmetric,
-        combos::Engine::Resumption => Engine::Resumption,
+        table::Engine::Authenticated => Engine::Authenticated,
+        table::Engine::Asymmetric => Engine::Asymmetric,
+        table::Engine::Resumption => Engine::Resumption,
     };
-    cfg.mode = if s.parties == combos::Parties::Quorum { SessionMode::Quorum { seats: 3, threshold: 2 } } else { SessionMode::TwoParty };
+    cfg.mode = if s.parties == table::Parties::Quorum { SessionMode::Quorum { seats: 3, threshold: 2 } } else { SessionMode::TwoParty };
     cfg.request_split = RequestSplit::from_id(s.split as u8).expect("a split");
-    cfg.wire_seat = (s.binding == combos::Binding::Seat).then_some(1);
-    cfg.release = if s.release == combos::Release::ChainOrdered {
-        pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered
-    } else {
-        pqtlsn_mpc::quorum::ReleaseOrder::Relayed
-    };
+    cfg.wire_seat = (s.binding == table::Binding::Seat).then_some(1);
+    cfg.release = s.release;
     cfg.response_check = ResponseCheck::from_byte(s.check as u8).unwrap();
-    cfg.bind = if s.bind == combos::BindAt::Message { BindAt::Message } else { BindAt::Hello };
+    cfg.bind = if s.bind == table::BindAt::Message { BindAt::Message } else { BindAt::Hello };
 }
 
 fn name(c: &Combination) -> String {
-    let (s, d) = (&c.session, &c.deployment);
-    let r = c
-        .request
-        .map_or_else(|| "off-chain".to_string(), |r| format!("{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name()));
+    let (r, s, d) = (&c.request, &c.session, &c.deployment);
+    let r = format!("{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name());
     format!(
         "{r} | {} {} {} {} {} conn={} {} check={} bind={} | {} {} {}",
         s.engine.name(),
@@ -784,9 +856,10 @@ fn mine() -> Vec<Combination> {
 /// authenticated engine, the other groups and v1 transactions once
 /// each; a session that checks more than its request demands; and sessions bound by a message.
 fn core() -> Vec<Combination> {
-    use combos::{BindAt, Engine, Group, TxFormat};
+    use policy::{Engine, TxFormat};
+    use table::{BindAt, Group};
     let all = mine();
-    let base = |c: &&Combination| c.session.check == c.request.unwrap().check && c.session.bind == BindAt::Hello;
+    let base = |c: &&Combination| c.session.check == c.request.check && c.session.bind == BindAt::Hello;
     let mut out: Vec<Combination> = all
         .iter()
         .filter(base)
@@ -799,15 +872,15 @@ fn core() -> Vec<Combination> {
     }));
     out.extend(pick(&|c| c.session.engine == Engine::Asymmetric && c.session.group == Group::MlKem1024 && c.deployment.tx == TxFormat::V1));
     out.extend(pick(&|c| {
-        c.session.engine == Engine::Asymmetric && c.session.group == Group::MlKem768 && c.request.unwrap().check == combos::Check::TagsAndClose
+        c.session.engine == Engine::Asymmetric && c.session.group == Group::MlKem768 && c.request.check == policy::Check::TagsAndClose
     }));
     // A session may run more than its request demands (`Check::covers`): an unchecked request
     // under a session that checks tags and the close, for a joint request and a tail.
-    for shape in [combos::Shape::Joint, combos::Shape::ProverTail] {
+    for shape in [policy::Shape::Joint, policy::Shape::ProverTail] {
         out.extend(pick_any(&all, &|c| {
-            let r = c.request.unwrap();
-            (r.mode, r.shape, r.check) == (combos::Mode::SelfProving, shape, combos::Check::Off)
-                && (c.session.check, c.session.engine) == (combos::Check::TagsAndClose, Engine::Asymmetric)
+            let r = c.request;
+            (r.mode, r.shape, r.check) == (policy::Mode::SelfProving, shape, policy::Check::Off)
+                && (c.session.check, c.session.engine) == (policy::Check::TagsAndClose, Engine::Asymmetric)
                 && c.session.bind == BindAt::Hello
                 && c.session.group == Group::X25519MlKem768
                 && c.deployment.tx == TxFormat::Legacy
@@ -816,7 +889,7 @@ fn core() -> Vec<Combination> {
     // A session bound by a message (a prepared session), where a bind could differ from a hello
     // or a stage garbled ahead could be the wrong one: each engine, unchecked and with the check
     // the bind turns on; a prover-held tail.
-    use combos::{Check, Shape};
+    use policy::{Check, Shape};
     for (engine, shape, check) in [
         (Engine::Asymmetric, Shape::Joint, Check::Off),
         (Engine::Authenticated, Shape::Joint, Check::Off),
@@ -825,8 +898,8 @@ fn core() -> Vec<Combination> {
         (Engine::Asymmetric, Shape::ProverTail, Check::Off),
     ] {
         let bound_late = pick_any(&all, &|c| {
-            let r = c.request.unwrap();
-            (r.mode, r.shape, r.check) == (combos::Mode::SelfProving, shape, check)
+            let r = c.request;
+            (r.mode, r.shape, r.check) == (policy::Mode::SelfProving, shape, check)
                 && (c.session.bind, c.session.engine, c.session.check) == (BindAt::Message, engine, check)
                 && c.session.group == Group::X25519MlKem768
                 && c.deployment.tx == TxFormat::Legacy
@@ -886,12 +959,12 @@ fn run_all(list: &[Combination]) -> (usize, Vec<String>) {
 /// Every refused neighbour of `list` (one axis changed), each once; how each was refused. None of
 /// them runs a session, so one world holds all their requests.
 fn refuse_neighbours(list: &[Combination]) -> (usize, Vec<String>) {
-    let chain = Chain { w: Mutex::new(World::new(false)), submitter: Mutex::new(None) };
-    let mut seen: Vec<(Rule, Option<Request>, combos::Session, Deployment)> = Vec::new();
+    let chain = Arc::new(Chain { w: Mutex::new(World::new(false)), submitter: Mutex::new(None) });
+    let mut seen: Vec<(Refusal, Request, table::Session, Deployment)> = Vec::new();
     let mut failures = Vec::new();
     for c in list {
         for n in c.neighbours() {
-            let Err(rule) = combos::verdict(&n) else { continue };
+            let Err(rule) = policy::verdict(&n) else { continue };
             let key = (rule, n.request, n.session, n.deployment);
             if seen.contains(&key) {
                 continue;
@@ -900,7 +973,7 @@ fn refuse_neighbours(list: &[Combination]) -> (usize, Vec<String>) {
             // Where the table says, and (a session for a request) again by the program at
             // `Commit` whenever the statement shows what the hello refused.
             let refused = refuse(&chain, &n, rule).and_then(|by| {
-                let again = if rule.at() == combos::At::Hello && n.request.is_some() { backstop(&chain, &n)? } else { None };
+                let again = if rule.at() == policy::At::Hello { backstop(&chain, &n)? } else { None };
                 Ok((by, again.unwrap_or("")))
             });
             match refused {
@@ -946,7 +1019,7 @@ fn every_supported_combination_runs_or_is_carried_elsewhere() {
                 None => elsewhere.push((h, 1)),
             },
             None => {
-                let r = c.request.unwrap();
+                let r = c.request;
                 if !uncarried.contains(&r) {
                     uncarried.push(r);
                 }
@@ -969,14 +1042,14 @@ fn the_matrix_is_the_tables() {
     let supported = Combination::supported().count();
     let here = mine();
     assert!(!here.is_empty() && here.len() < supported);
-    assert!(here.iter().all(|c| combos::verdict(c).is_ok()));
+    assert!(here.iter().all(|c| policy::verdict(c).is_ok()));
     let core = core();
     assert!(core.iter().all(|c| here.contains(c)));
     // Every policy the program takes is run on every push, and each split a tail's policy allows.
-    for r in Request::all().filter(|r| combos::request(r).is_ok()) {
-        assert!(core.iter().any(|k| k.request == Some(r)), "{r:?} is not run on every push");
-        for c in here.iter().filter(|c| c.request == Some(r)) {
-            assert!(core.iter().any(|k| k.request == Some(r) && k.session.split == c.session.split), "{r:?} never runs split {:?}", c.session.split);
+    for r in Request::all().filter(|r| policy::request(r).is_ok()) {
+        assert!(core.iter().any(|k| k.request == r), "{r:?} is not run on every push");
+        for c in here.iter().filter(|c| c.request == r) {
+            assert!(core.iter().any(|k| k.request == r && k.session.split == c.session.split), "{r:?} never runs split {:?}", c.session.split);
         }
     }
     // The slow lane in several processes: the shards take each combination exactly once.
@@ -1001,14 +1074,14 @@ fn the_fixtures_are_well_formed() {
         let template = pqtlsn_tls::request::redact(&f.text, &f.private);
         let checked = pqtlsn_tls::request::check_request(&template, &f.private, common::HOST).unwrap_or_else(|e| panic!("{r:?}: {e}"));
         let split = match r.shape {
-            combos::Shape::Joint => continue,
-            combos::Shape::ProverTail => pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: false },
+            policy::Shape::Joint => continue,
+            policy::Shape::ProverTail => pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: false },
         };
-        if r.mode == combos::Mode::Pool {
+        if r.mode == policy::Mode::Pool {
             continue;
         }
         let at = split.split(&template, &f.private, &checked.classes).unwrap_or_else(|e| panic!("{r:?}: {e}"));
-        assert_eq!(at + 1, head_len(&f, combos::Split::ProverTail), "{r:?}: the computation's part");
+        assert_eq!(at + 1, head_len(&f, table::Split::ProverTail), "{r:?}: the computation's part");
         assert!(at < f.text.len() - TAIL_BODY + 1, "{r:?}: the body is the tail");
     }
 }

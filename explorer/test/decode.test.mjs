@@ -4,7 +4,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Layouts, unhex, hex, ascii, decodeTemplate, combination } from "../codec.js";
+import { Layouts, unhex, hex, ascii, cat, b58encode, decodeTemplate, combination } from "../codec.js";
+import { solContext, contextCheck } from "../history.js";
 import { keccak256 } from "../crypto.js";
 import { verify, releaseDigest } from "../jorts.js";
 import { releaseChecks, tile } from "../tls.js";
@@ -89,14 +90,68 @@ test("CreateRequest data decodes through its variable-length fields", () => {
   assert.equal(c.queries.length, F.create_request.queries);
 });
 
-test("the statement decodes, and its digest is Keccak-256 of its bytes", () => {
+test("the statement decodes by its kind, and its digest is Keccak-256 of its bytes", () => {
   const b = unhex(F.statement.data);
   const s = L.statement(b);
+  assert.equal(b.length, L.L.limits["statement::SHARED_LEN"]);
+  assert.equal(s.kind, F.statement.kind);
+  assert.equal(s.kind, L.L.statement_consts.KINDS.SHARED_DEFERRED, "the kind Commit takes");
   assert.equal(s.suite, F.statement.suite);
   assert.equal(String(s.time_unix), F.statement.time_unix);
   assert.equal(hex(s.server_id), F.statement.server_id);
   assert.equal(hex(s.sats_commit), F.statement.sats_commit);
+  assert.equal(hex(s.pad_commit), F.statement.pad_commit);
+  assert.equal(hex(s.context), F.statement.context);
+  assert.equal(s.resp_commit, undefined, "a deferred statement names no response commitment");
   assert.equal(hex(keccak256(b)), F.statement.digest);
+  const c = L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), b, Uint8Array.of(7, 0, 0, 0)));
+  assert.equal(c.name, "COMMIT");
+  assert.equal(c.buffer_len, 7);
+  assert.equal(hex(c.statementBytes), F.statement.data);
+});
+
+test("the statement's context is the hash of the program, the seat's genesis, the request and its submitter", () => {
+  const S = F.statement;
+  const parts = { program: unhex(S.program), genesis: unhex(S.genesis), request: unhex(S.request), submitter: unhex(S.submitter) };
+  assert.equal(hex(solContext(L.L.domains, parts)), S.context);
+  for (const k of Object.keys(parts)) {
+    const other = Uint8Array.from(parts[k]);
+    other[0] ^= 1;
+    assert.notEqual(hex(solContext(L.L.domains, { ...parts, [k]: other })), S.context, k);
+  }
+  // As the explorer checks it from a request's ledger: the Commit's signer is the submitter.
+  const b58 = (x) => b58encode(x);
+  const g = { commit: { accounts: [b58(parts.submitter), b58(parts.request), "seat", "buffer"], d: { statement: L.statement(unhex(S.data)) } } };
+  const ok = contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.genesis) });
+  assert.equal(ok.ok, true);
+  assert.equal(contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.program) }).ok, false, "another genesis");
+  assert.equal(contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: null }).ok, null, "no seat account: not checked");
+});
+
+test("a statement of another tag, version, kind or length is refused, never read as one", () => {
+  const b = unhex(F.statement.data);
+  const bad = (f, why) => { const x = Uint8Array.from(b); const y = f(x) || x; assert.throws(() => L.statement(y), why); };
+  bad((x) => { x[0] ^= 1; }, /not a pqtlsn\/statement/);
+  bad((x) => { x[16] = 2; }, /version 2/);
+  bad((x) => { x[17] = 4; }, /kind 4/);
+  bad((x) => { x[17] = 3; }, /kind 3 statement is 319 bytes/);
+  bad((x) => x.subarray(0, x.length - 1), /354/);
+  bad((x) => cat(x, Uint8Array.of(0)), /356/);
+  // Kind 1: the same table, its last field the relayed response's commitment.
+  const k1 = Uint8Array.from(b);
+  k1[17] = L.L.statement_consts.KINDS.SHARED_RELAYED;
+  const s1 = L.statement(k1);
+  assert.equal(hex(s1.resp_commit), F.statement.pad_commit);
+  assert.equal(s1.pad_commit, undefined);
+  // Kind 3: its own table.
+  const k3 = cat(b.subarray(0, 286), Uint8Array.of(L.L.statement_consts.POSITIONS.OFF_PATH), b.subarray(323, 355));
+  k3[17] = L.L.statement_consts.KINDS.RESUMED;
+  const s3 = L.statement(k3);
+  assert.equal(s3.position, 1);
+  assert.equal(hex(s3.resp_commit), F.statement.pad_commit);
+  assert.equal(hex(s3.context), F.statement.context);
+  // Commit data of another length (the 487 bytes of the retired statement) is refused.
+  assert.throws(() => L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), new Uint8Array(486))), /COMMIT data is 360 bytes, not 487/);
 });
 
 test("masked xor pad opens the secret and pad commitments; R and the seat's signature check", () => {

@@ -38,7 +38,9 @@ fn two_of_three_quorum_with_deferred_decryption() {
     assert_eq!(n.response_plaintext, RESPONSE);
     // Anti-reroll: the session attests exactly one response.
     let mut other = n.statement.clone();
-    other.resp_ciphertext_commit = [0xee; 32];
+    if let pqtlsn_mpc::quorum::Part::Shared { release, .. } = &mut other.part {
+        *release = pqtlsn_wire::statement::Release::Relayed { resp_commit: [0xee; 32] };
+    }
     assert!(matches!(session.commit_and_release(&other), Err(MpcError::Refused(_))));
     println!("{}", session.report());
 }
@@ -126,7 +128,7 @@ fn relayed_quorum_with_a_joint_request() {
     assert_eq!(seen.request, REQUEST);
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.response_plaintext, RESPONSE);
-    assert_eq!(Receipt::new(&n, session.seat_keys(), true).verify().unwrap().request_binding, RequestBinding::Seat(1));
+    assert_eq!(Receipt::new(&n, session.seat_keys(), true).verify().unwrap().request_binding(), RequestBinding::Seat(1));
     println!("{}", session.report());
 }
 

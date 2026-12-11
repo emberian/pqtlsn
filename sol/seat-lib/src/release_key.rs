@@ -23,12 +23,28 @@ pub trait ReleaseKey: Send + Sync {
     fn release(&self, statement: &[u8], rel: &SeatRelease) -> Result<Vec<u8>>;
 }
 
+/// The statement a release is for: the head of the statement message `message` is a deferred
+/// statement (`pqtlsn/statement` kind 2) whose digest `rel` names. A release key signs for no
+/// other.
+pub fn released_statement(message: &[u8], rel: &SeatRelease) -> Result<pqtlsn_wire::statement::Statement> {
+    use pqtlsn_wire::statement::{Kind, Statement};
+    let st = pqtlsn_mpc::quorum::signed_part(message)
+        .and_then(|s| Statement::from_bytes(s).ok())
+        .filter(|s| s.kind() == Kind::SharedDeferred)
+        .ok_or(MpcError::Refused("a release is for a deferred statement only"))?;
+    if pqtlsn_mpc::quorum::statement_digest(message) != Some(rel.statement_digest) {
+        return Err(MpcError::Refused("the release names another statement"));
+    }
+    Ok(st)
+}
+
 impl ReleaseKey for JortsSeat {
     fn public_key(&self) -> [u8; jorts::PK_LEN] {
         JortsSeat::public_key(self)
     }
 
-    fn release(&self, _statement: &[u8], rel: &SeatRelease) -> Result<Vec<u8>> {
+    fn release(&self, statement: &[u8], rel: &SeatRelease) -> Result<Vec<u8>> {
+        released_statement(statement, rel)?;
         JortsSeat::release(self, rel)
     }
 }

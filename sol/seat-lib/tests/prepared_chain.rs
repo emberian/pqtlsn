@@ -11,13 +11,15 @@ use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::MpcError;
-use pqtlsn_mpc::quorum::{statement_digest, verify_release, ReleaseOrder, SignedMessage};
+use pqtlsn_mpc::quorum::{statement_digest, verify_release, SignedMessage};
 use pqtlsn_mpc::remote::{bind_prover, prepare_prover, serve_notary, NotaryConfig, NotaryLimits, Prepared, SeatKey, NOT_THE_SEAT};
 use pqtlsn_mpc::session::{Binding, Config, Engine, Mode, ResponseCheck};
-use pqtlsn_sol_seat::chain::{link_key_hash, ChainProver, ChainSeat, FakeChain};
+use pqtlsn_sol_seat::chain::{link_key_hash, session_context, solana_address, ChainProver, ChainSeat, FakeChain};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::release_key::JortsSeat;
+use pqtlsn_sol_wire::policy::SeatKind;
 use pqtlsn_tls::request::{encode_template, redact, template_digest};
+use pqtlsn_wire::table::Release;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +43,12 @@ const SEAT: [u8; 32] = [0x5e; 32];
 const OWNER: [u8; 32] = [0x0e; 32];
 
 fn solana(seed: &[u8; 32]) -> [u8; 32] {
-    ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes()
+    solana_address(seed)
+}
+
+/// The context of a session for [`ACCT`] submitted by the key of `seed`, on the default chain.
+fn context(seed: &[u8; 32]) -> [u8; 32] {
+    session_context(&FakeChain::default().cluster, &ACCT, &solana(seed))
 }
 
 fn seat_link() -> mldsa::SigningKey {
@@ -52,7 +59,7 @@ fn prover_key() -> mldsa::SigningKey {
     mldsa::SigningKey::from_seed(&[8; 32])
 }
 
-fn config(engine: Engine, release: ReleaseOrder) -> Config {
+fn config(engine: Engine, release: Release) -> Config {
     let mut c = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
     c.engine = engine;
     c.release = release;
@@ -83,6 +90,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     let identity = Arc::new(seat_link());
     let release_key = Arc::new(JortsSeat::new(jorts(), Some(&journal)).unwrap());
     let watch = ChainSeat {
+        kind: SeatKind::Daemon,
         view: chain.clone(),
         poll: Duration::from_millis(5),
         timeout: Duration::from_secs(30),
@@ -93,7 +101,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         prover_accounts: Some(vec![(prover_digest, solana(&SUBMITTER_SEED))]),
     };
     let deferred = |seed: [u8; 32]| -> Option<Arc<dyn pqtlsn_mpc::release::DeferredProver>> {
-        Some(Arc::new(ChainProver { view: chain.clone(), committer: chain.clone(), submitter: seed }))
+        Some(Arc::new(ChainProver { view: chain.clone(), committer: chain.clone(), submitter: seed, request: ACCT }))
     };
     let prepared = Prepared::new(2, 2, Duration::from_secs(300));
     let held = prepared.held.clone();
@@ -116,12 +124,11 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         });
     });
     let seat = SeatKey::Keccak256(link_key_hash(&seat_link().public_key()));
-    let prepare =
-        || prepare_prover(config(engine, ReleaseOrder::ChainOrdered), std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat).unwrap();
+    let prepare = || prepare_prover(config(engine, Release::Deferred), std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat).unwrap();
     let binding = Binding {
-        context: ACCT,
+        context: context(&SUBMITTER_SEED),
         template: template_of(REQUEST),
-        release: ReleaseOrder::ChainOrdered,
+        release: Release::Deferred,
         response_check: ResponseCheck::Off,
         server_name: common::HOST.into(),
     };
@@ -145,11 +152,13 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     chain.add_seat(SEAT, OWNER, jorts().public_key(), &seat_link().public_key());
     chain.register(ACCT, solana(&SUBMITTER_SEED), 1_000, template_of(REQUEST));
 
-    // Another key's signature on the bound session id is not the submitter's.
+    // Another key's signature on the bound session id (under the context that key would sign)
+    // is not the submitter's.
     let mut stranger = prepare();
     stranger.setup().unwrap();
-    let why = refusal(bind_prover(&mut stranger, &binding, policy.clone(), deferred([0x42; 32]), seat));
-    assert!(why.starts_with("the hello's Solana signature is missing or not by the request's submitter"), "{why}");
+    let theirs = Binding { context: context(&[0x42; 32]), ..binding.clone() };
+    let why = refusal(bind_prover(&mut stranger, &theirs, policy.clone(), deferred([0x42; 32]), seat));
+    assert!(why.starts_with("the admission block is not a request address and the Solana signature"), "{why}");
     assert!(results.recv().unwrap().is_err());
     drop(stranger);
     assert_eq!(held.held(), 1, "the two refused sessions hold no place");
@@ -171,7 +180,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     bind_prover(&mut session, &binding, policy.clone(), deferred(SUBMITTER_SEED), seat).unwrap();
     assert!(session.bound());
     assert_eq!(held.held(), 0);
-    assert_eq!(session.config().context, ACCT);
+    assert_eq!(session.config().context, context(&SUBMITTER_SEED));
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
     assert_eq!(seen.request, REQUEST);
@@ -180,7 +189,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     let signed = SignedMessage::parse(&n.release.signed_message).unwrap();
     assert_eq!(signed.sid, binding.session_id(&prepared_sid), "the statement names the bound session id");
     assert_ne!(signed.sid, prepared_sid);
-    assert_eq!(signed.statement.context, ACCT);
+    assert_eq!(signed.statement.context, context(&SUBMITTER_SEED));
     assert_eq!(signed.statement.request_template, template_of(REQUEST));
     assert_eq!(signed.engine, engine);
     let digest = statement_digest(&n.release.signed_message).unwrap();
@@ -191,7 +200,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]));
     // The seat reports the configuration it ran: the bound one, not the prepared one.
     assert_eq!((report.cfg.context, report.cfg.response_check), (binding.context, binding.response_check));
-    assert_ne!(report.cfg.context, config(engine, ReleaseOrder::ChainOrdered).context);
+    assert_ne!(report.cfg.context, config(engine, Release::Deferred).context);
     let names: Vec<&str> = report.phases.iter().map(|p| p.name).collect();
     assert_eq!(
         names,

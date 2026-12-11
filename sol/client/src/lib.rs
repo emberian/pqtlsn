@@ -288,16 +288,9 @@ impl Ix {
     /// The statement, and a response buffer of `buffer_len` bytes, its rent paid by the submitter
     /// (design D11: the upload that follows is the commitment, fixed by [`Ix::seal`]). Sent after
     /// [`Ix::create_buffer`], in one transaction.
-    pub fn commit(
-        &self,
-        submitter: Address,
-        req: Address,
-        seat: Address,
-        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
-        buffer_len: u32,
-    ) -> Instruction {
-        let mut d = vec![0u8; ix::COMMIT_LEN];
-        let n = ix::commit(&mut d, statement, buffer_len).expect("buffer is COMMIT_LEN");
+    pub fn commit(&self, submitter: Address, req: Address, seat: Address, statement: &[u8], buffer_len: u32) -> Instruction {
+        let mut d = vec![0u8; 1 + statement.len() + 4];
+        let n = ix::commit(&mut d, statement, buffer_len).expect("sized for the statement");
         d.truncate(n);
         self.ix(vec![rs(submitter), w(req), r(seat), w(self.pdas.buffer(&submitter, &req))], d)
     }
@@ -690,7 +683,7 @@ mod tests {
     use super::*;
 
     /// Review M2: the room [`template_room`] reports is exact (a template of that length makes a
-    /// transaction of [`V1_MAX`] bytes, whatever template the instructions were built with): 3,269
+    /// transaction of [`V1_MAX`] bytes, whatever template the instructions were built with): 3,304
     /// bytes with a one-byte name and URL and one query, under the program's 4,096.
     #[test]
     fn the_template_room_of_a_request_is_exact() {
@@ -720,7 +713,7 @@ mod tests {
             vec![ix.create_request(me, me, Address::new_from_array([2; 32]), Address::new_from_array([3; 32]), &c)]
         };
         let room = template_room(&ixs(0), &me, 0);
-        assert_eq!(room, 3_269);
+        assert_eq!(room, 3_304);
         assert_eq!(template_room(&ixs(request::MAX_TEMPLATE), &me, request::MAX_TEMPLATE), room);
         assert_eq!(v1_size(&ixs(room), &me), V1_MAX);
         assert!(v1_size(&ixs(room + 1), &me) > V1_MAX);
@@ -730,7 +723,7 @@ mod tests {
     /// one resumed after `Commit` landed: every transaction fits its limit; the head is the first
     /// stage's one transaction and the seal ends the last stage's one transaction; the writes
     /// cover the buffer exactly, each byte once; there are at most three stages, and a response of
-    /// 3,000 bytes (a small JSON answer with its headers) is one v1 transaction where it took
+    /// 3,100 bytes (a small JSON answer with its headers) is one v1 transaction where it took
     /// three in a row.
     #[test]
     fn an_upload_plan_covers_the_buffer_once_in_at_most_three_stages() {
@@ -746,7 +739,7 @@ mod tests {
                         Vec::new()
                     } else {
                         let mut head = ix.create_buffer(me, req, len as u32, 1);
-                        head.push(ix.commit(me, req, seat, &[7; pqtlsn_sol_wire::statement::STATEMENT_LEN], len as u32));
+                        head.push(ix.commit(me, req, seat, &[7; pqtlsn_wire::statement::SHARED_LEN], len as u32));
                         head
                     };
                     let seal = ix.seal(me, req, &[1; 32], &[2; 32], &buf);
@@ -772,7 +765,7 @@ mod tests {
                     assert!(seen.iter().all(|s| *s == 1), "{what}: every byte written once");
                     assert_eq!(rebuilt, buf, "{what}");
                     if v1 && !committed {
-                        assert_eq!(plan.len() == 1, len <= 3_000, "{what}: one transaction when it fits");
+                        assert_eq!(plan.len() == 1, len <= 3_100, "{what}: one transaction when it fits");
                     }
                 }
             }

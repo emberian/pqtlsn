@@ -509,16 +509,20 @@ enum Commands {
         /// you to compare.
         #[arg(long = "pin")]
         pins: Vec<String>,
-        /// For a chain-ordered receipt: RPC endpoints (comma-separated, on distinct hosts, every
-        /// read agreeing) of the cluster the statement names. The request account the statement
-        /// names is read there: it must hold this statement's digest, be released, and its
-        /// `RESP_COMMIT` must be the carried records; then the response is bound and opened.
-        /// Without it the response is unbound and not opened.
-        #[arg(long)]
+        /// For a chain-ordered (deferred) receipt: RPC endpoints (comma-separated, on distinct
+        /// hosts, every read agreeing) of the cluster. The request account `--request` is read
+        /// there: the statement's context must be that request's on `--program` and this cluster,
+        /// the account must hold this statement's digest and be released, and its `RESP_COMMIT`
+        /// must be the carried records; then the response is bound and opened. Without it the
+        /// response is unbound and not opened.
+        #[arg(long, requires_all = ["program", "request"])]
         rpc: Option<String>,
-        /// With `--rpc`: the program (base58) you take answers from; the statement must name it.
+        /// With `--rpc`: the program (base58) you take answers from.
         #[arg(long, requires = "rpc")]
         program: Option<String>,
+        /// With `--rpc`: the request account (base58) the receipt answers.
+        #[arg(long, requires = "rpc")]
+        request: Option<String>,
     },
     /// Answer a sol-pqtlsn request as its own prover, end to end: create the request (or take
     /// one), run the session with its seat, upload and seal the response, wait for the release,
@@ -1123,6 +1127,12 @@ fn notarize(
     out: &str,
     sol: Option<&Sol>,
 ) -> Result<serde_json::Value, String> {
+    // The resumption engine's privacy against the notary rests on where the notary stands (off the
+    // notarized connection's path, `NotaryPosition::OffPath`), which means nothing for a notary in
+    // this process: it holds the connection's every byte.
+    if engine == Engine::Resumption && matches!(remote, Remote::InProcess) {
+        return Err("--engine resumption needs a notary in another process (--notary, --notary-direct or --notary-relay): its privacy rests on the notary standing off the notarized connection, which one in this process does not".into());
+    }
     let url = HttpsUrl { pin: options.server_addrs.clone(), ..parse_https_url(url_text)? };
     let (group, suite) = match &remote {
         // A prepared session made its key share for one group already.
@@ -1147,8 +1157,12 @@ fn notarize(
     }
     cfg.engine = engine;
     if let Some(sol) = sol {
-        cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-        cfg.context = sol.request;
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
+        // The context the session signs: this program and cluster, the request and its
+        // submitter (`pqtlsn_sol_wire::context`), which the seat recomputes before any work and
+        // `Commit` requires of the statement.
+        let submitter = sol.submitter_seed.ok_or("a chain-ordered session is run by the request's submitter: --sol-keypair")?;
+        cfg.context = pqtlsn_sol_seat::chain::session_context(&sol.view.cluster, &sol.request, &pqtlsn_sol_seat::chain::solana_address(&submitter));
         // The request is claimed and open before anything runs.
         let reg = pqtlsn_sol_seat::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
         // The response check the request demands (`rq::CHECK`): this prover and its seat run it,
@@ -1157,25 +1171,26 @@ fn notarize(
         cfg.response_check =
             pqtlsn_mpc::session::ResponseCheck::from_byte(reg.check).ok_or("the request demands a response check this prover does not know")?;
         cfg.check().map_err(|e| format!("chain-ordered release: {e}"))?;
-        // This session for this request, by the one table every component decides by
-        // (`pqtlsn_sol_wire::combos::serve`): what the seat's hello and the program's `Commit`
+        // This session for this request, by the table every component decides by
+        // (`pqtlsn_sol_wire::policy::serve`): what the seat's hello and the program's `Commit`
         // refuse is refused here first, before anything is dialed, with the same message.
         if let Some(why) = reg.refusal(&cfg) {
             return Err(format!("the request's policy does not allow this session: {why}"));
         }
     }
-    // And the way this session reaches its seat (`combos::deploy`): a seat in a browser tab dials
-    // this prover or reaches it through a relay, and serves less than a daemon, which is reached
-    // over TCP or runs in this process.
+    // And the way this session reaches its seat (`pqtlsn_wire::table::carried`): a seat in a
+    // browser tab dials this prover or reaches it through a relay, and such a link carries a
+    // session's one seat, which does not hold the server connection; a daemon is reached over TCP
+    // or runs in this process.
     {
-        use pqtlsn_sol_wire::combos::{deploy, Deployment, SeatKind, Transport, TxFormat};
-        let (seat, transport) = match &remote {
-            Remote::InProcess => (SeatKind::Daemon, Transport::InProcess),
-            Remote::Pair(_) | Remote::Quorum(_) | Remote::Prepared(_) => (SeatKind::Daemon, Transport::Tcp),
-            Remote::Direct(_) => (SeatKind::Browser, Transport::WebTransport),
-            Remote::Relay(_) => (SeatKind::Browser, Transport::Relay),
+        use pqtlsn_wire::table::Transport;
+        let transport = match &remote {
+            Remote::InProcess => Transport::InProcess,
+            Remote::Pair(_) | Remote::Quorum(_) | Remote::Prepared(_) => Transport::Tcp,
+            Remote::Direct(_) => Transport::WebTransport,
+            Remote::Relay(_) => Transport::Relay,
         };
-        deploy(&cfg.axes(), &Deployment { seat, transport, tx: TxFormat::Legacy }).map_err(|rule| rule.why().to_string())?;
+        pqtlsn_wire::table::carried(&cfg.axes(), transport).map_err(|rule| rule.why().to_string())?;
     }
     // Whom this prover runs with, when the notary is another process: on the chain path the seat
     // the request names, by the link key its seat account holds, read before anything is dialed
@@ -1238,7 +1253,7 @@ fn notarize(
                 }),
             };
             let submitter = sol.submitter_seed.ok_or("a chain-ordered session is run by the request's submitter: --sol-keypair")?;
-            Some(std::sync::Arc::new(pqtlsn_sol_seat::chain::ChainProver { view: sol.view.clone(), committer, submitter }))
+            Some(std::sync::Arc::new(pqtlsn_sol_seat::chain::ChainProver { view: sol.view.clone(), committer, submitter, request: sol.request }))
         }
     };
     let mut session = match remote {
@@ -1395,6 +1410,7 @@ fn in_process_seat_watch(s: &mut Session, sol: &Sol) -> Result<(), String> {
     let releaser: std::sync::Arc<dyn pqtlsn_sol_seat::chain::Releaser> =
         std::sync::Arc::new(pqtlsn_sol_seat::sol::FileReleaser::new(sol.dir.clone(), cmd).map_err(|e| format!("{}: {e}", sol.dir.display()))?);
     s.parties[1].set_deferred_seat(std::sync::Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
+        kind: pqtlsn_sol_wire::policy::SeatKind::Daemon,
         view: sol.view.clone(),
         poll: Duration::from_millis(500),
         timeout: sol.timeout,
@@ -1416,33 +1432,51 @@ fn render(v: &Verified) -> serde_json::Value {
         "time_unix": st.time_unix,
         "group": format!("{} ({:#06x})", st.group.name(), st.group.id()),
         "cipher_suite": format!("{} ({:#06x})", st.suite.name(), st.suite.id()),
-        "engine": format!("{:?}", v.engine),
-        "peek_resistant": v.peek_resistant,
-        "request_received_by_server": match v.request_binding {
+        "statement_kind": match st.kind() {
+            pqtlsn_wire::statement::Kind::SharedRelayed => "shared handshake, relayed release",
+            pqtlsn_wire::statement::Kind::SharedDeferred => "shared handshake, deferred release",
+            pqtlsn_wire::statement::Kind::Resumed => "partitioned resumption",
+        },
+        "engine": format!("{:?}", v.engine()),
+        "peek_resistant": v.peek_resistant(),
+        "request_received_by_server": match v.request_binding() {
             pqtlsn_mpc::receipt::RequestBinding::Prover => "a prefix of the request records (the prover held the connection)".to_string(),
             pqtlsn_mpc::receipt::RequestBinding::Seat(k) => format!("exactly the request records, on the word of seat {k}, which held the connection"),
         },
-        "request_split": match v.request_split {
-            pqtlsn_mpc::keyupdate::RequestSplit::Joint => "none: every request record made by the computation",
-            pqtlsn_mpc::keyupdate::RequestSplit::KeyUpdate { .. } => "at a client KeyUpdate; the seats sealed the rest",
-            pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { .. } => "at a client KeyUpdate; the prover sealed a private body alone, attested only by its length",
+        "request_split": match v.attested {
+            pqtlsn_mpc::receipt::Attested::Shared { request_split: pqtlsn_mpc::keyupdate::RequestSplit::KeyUpdate { .. }, .. } => {
+                "at a client KeyUpdate; the seats sealed the rest"
+            }
+            pqtlsn_mpc::receipt::Attested::Shared { request_split: pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { .. }, .. } => {
+                "at a client KeyUpdate; the prover sealed a private body alone, attested only by its length"
+            }
+            _ => "none: every request record made by the computation",
         },
         "seats": v.seats,
         "threshold": v.threshold,
         "signers": v.signers,
         "seat_key_sha3_256": v.seat_key_digests.iter().map(hex::encode).collect::<Vec<_>>(),
-        "hello_hash": hex::encode(&st.hello_hash),
-        "handshake_hash": hex::encode(&st.handshake_hash),
-        "server_handshake_traffic_secret": hex::encode(&st.server_handshake_traffic_secret),
         "server_key": hex::encode(st.server_key),
         "request_commitment": hex::encode(st.req_commit),
-        "release": format!("{:?}", st.release),
         "response_commitment": hex::encode(v.response_commitment),
-        "signed_response_commitment": hex::encode(st.resp_ciphertext_commit),
+        "signed_response_commitment": st.resp_commit().map(hex::encode),
         "response_bound": v.response_bound,
         "sats_commitment": hex::encode(st.sats_commitment),
         "response_records": v.response_record_digests.iter().map(|(seq, d)| serde_json::json!({"seq": seq, "sha3_256": hex::encode(d)})).collect::<Vec<_>>(),
     });
+    match &st.part {
+        pqtlsn_mpc::quorum::Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret, release } => {
+            out["hello_hash"] = hex::encode(hello_hash).into();
+            out["handshake_hash"] = hex::encode(handshake_hash).into();
+            out["server_handshake_traffic_secret"] = hex::encode(server_handshake_traffic_secret).into();
+            if let pqtlsn_wire::statement::Release::Deferred { pad_commit } = release {
+                out["pad_commitment"] = hex::encode(pad_commit).into();
+            }
+        }
+        pqtlsn_mpc::quorum::Part::Resumed { position: pqtlsn_wire::statement::NotaryPosition::OffPath, .. } => {
+            out["notary_position"] = "off-path: the notary carried no byte of the notarized connection; the session is private from it only if it also saw no copy of that connection's bytes".into();
+        }
+    }
     if let Some(p) = &v.response_plaintext {
         out["close_notify"] = v.close_notify.into();
         out["http"] = v.http.map(|c| format!("{c:?}")).into();
@@ -1486,7 +1520,7 @@ fn check_image(config: &str, image: &str) -> Result<(), String> {
 /// ```json
 /// { "listen": "0.0.0.0:47900",
 ///   "identity": { "signer_socket": "/run/pqtlsn/signer.sock", "signer_uid": 1000 },
-///   "engines": ["asymmetric", "authenticated"],
+///   "engines": ["asymmetric", "authenticated", "resumption"],
 ///   "servers": ["www.google.com"],
 ///   "roots": "mozilla",
 ///   "max_sessions": 8, "memory_budget_mb": 6000,
@@ -1593,7 +1627,8 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
             .map(|e| match e.as_str() {
                 Some("asymmetric") => Ok(Engine::Asymmetric),
                 Some("authenticated") => Ok(Engine::Authenticated),
-                _ => Err(bad("engines")),
+                Some("resumption") => Ok(Engine::Resumption),
+                _ => Err(bad("engines (asymmetric, authenticated, resumption)")),
             })
             .collect::<Result<_, _>>()?,
     };
@@ -1733,6 +1768,7 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                     settler = Some((view.clone(), dir.clone().into(), owner, cmd, Duration::from_secs(num(ch, "settle_poll_s", 60)?.max(1))));
                 }
                 Some(Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
+                    kind: pqtlsn_sol_wire::policy::SeatKind::Daemon,
                     view,
                     poll: Duration::from_millis(num(ch, "poll_ms", 500)?),
                     timeout: Duration::from_secs(num(ch, "timeout_s", 300)?),
@@ -1745,12 +1781,6 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                     prover_accounts,
                 }) as Arc<dyn pqtlsn_mpc::release::DeferredSeat>)
             }
-        },
-        // What the table says no attested seat serves, this one refuses by the table's rule.
-        kind: if attested.is_some() || plan.is_some() {
-            pqtlsn_sol_wire::combos::SeatKind::Attested
-        } else {
-            pqtlsn_sol_wire::combos::SeatKind::Daemon
         },
         ..NotaryLimits::default()
     };
@@ -1914,29 +1944,19 @@ fn notary_serve(listen: &str, engines: &[EngineChoice], hold_connection: bool, s
     Ok(())
 }
 
-fn verify(path: &str, pinned: &[String], rpc: Option<&str>, program: Option<&str>) -> Result<(), String> {
+fn verify(path: &str, pinned: &[String], rpc: Option<&str>, program: Option<&str>, request: Option<&str>) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
     let receipt = Receipt::from_bytes(&bytes).map_err(|e| format!("parsing receipt: {e}"))?;
-    // The chain the statement names (its program and genesis hash), read at `finalized`.
-    let chain = match rpc {
-        Some(rpc) => {
-            let st = pqtlsn_mpc::quorum::SignedMessage::parse(&receipt.signed_message).map_err(|e| format!("parsing receipt: {e}"))?.statement;
-            if let Some(p) = program {
-                if b58_32("--program", p)? != st.chain.program_id {
-                    return Err(format!("the receipt's statement names another program than {p}"));
-                }
-            }
-            let cluster = pqtlsn_sol_seat::chain::Cluster { program_id: st.chain.program_id, genesis: st.chain.genesis };
-            let endpoints: Vec<&str> = rpc.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
-            Some(
-                pqtlsn_sol_seat::chain::RpcChain::new(cluster, &endpoints, pqtlsn_sol_seat::chain::Commitment::Finalized)
-                    .map_err(|e| format!("{}: {e}", redact_rpc(rpc)))?,
-            )
+    // The program and request named, on the cluster the endpoints agree on, read at `finalized`:
+    // the statement's context must be that request's there.
+    let chain = match (rpc, program, request) {
+        (Some(rpc), Some(program), Some(request)) => {
+            Some((chain_view(rpc, program, None, pqtlsn_sol_seat::chain::Commitment::Finalized)?, b58_32("--request", request)?))
         }
-        None => None,
+        _ => None,
     };
     let check = |r: &Receipt| match &chain {
-        Some(c) => pqtlsn_sol_seat::receipt::verify_on_chain(r, c),
+        Some((c, request)) => pqtlsn_sol_seat::receipt::verify_on_chain(r, c, request),
         None => r.verify(),
     };
     let verified = if pinned.is_empty() {
@@ -2148,7 +2168,7 @@ fn main() {
                 hex::encode(pqtlsn_sol_seat::chain::link_key_hash(&pk))
             );
         }),
-        Commands::Verify { receipt, pins, rpc, program } => verify(&receipt, &pins, rpc.as_deref(), program.as_deref()),
+        Commands::Verify { receipt, pins, rpc, program, request } => verify(&receipt, &pins, rpc.as_deref(), program.as_deref(), request.as_deref()),
         Commands::SolSession { receipt, out } => sol_session(&receipt, &out),
         Commands::Prove(a) => prove::prove(&a),
         Commands::Bridge(a) => bridge::bridge(&a),

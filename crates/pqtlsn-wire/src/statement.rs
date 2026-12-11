@@ -1,0 +1,538 @@
+//! `pqtlsn/statement`, version 1: what the notary seats sign about a session. Fixed width,
+//! integers little-endian. ML-DSA-87 signs it under the context [`MLDSA_CONTEXT`].
+//!
+//! | offset | bytes | field |
+//! |---|---|---|
+//! | 0 | 16 | [`TAG`] `"pqtlsn/statement"` |
+//! | 16 | 1 | [`VERSION`], 1 |
+//! | 17 | 1 | [`Kind`]: 1 shared handshake, relayed release; 2 shared handshake, deferred release; 3 partitioned resumption |
+//! | 18 | 32 | `sid`: the session id |
+//! | 50 | 32 | `context`: 32 bytes the session signs and never interprets (`Config::context`) |
+//! | 82 | 8 | `time_unix`, the proposed time each signing seat checked against its clock |
+//! | 90 | 2 | TLS `NamedGroup` |
+//! | 92 | 2 | TLS `CipherSuite` |
+//! | 94 | 32 | `server_id` ([`crate::digest::server_id`]) |
+//! | 126 | 32 | `template`: the request as every seat checked it ([`crate::digest::template_digest`]) |
+//! | 158 | 32 | `req_commit`: [`crate::records::commitment`] of the request records |
+//! | 190 | 32 | `sats_commit` ([`crate::digest::sats_commitment`]) |
+//! | 222 | 32 | `seat_keys` ([`crate::digest::seat_keys`]) |
+//! | 254 | 32 | `share_root` ([`crate::digest::share_root`]) |
+//! | 286 | | the kind's part |
+//!
+//! | kind | part | length |
+//! |---|---|---|
+//! | 1 [`Kind::SharedRelayed`] | engine, binding, split, seats, threshold (1 each), `transcript_id` (32), `resp_commit` (32) | 355 |
+//! | 2 [`Kind::SharedDeferred`] | the same five bytes, `transcript_id`, `pad_commit` (32) | 355 |
+//! | 3 [`Kind::Resumed`] | `position` ([`NotaryPosition`], 1), `resp_commit` (32) | 319 |
+//!
+//! No field is zero by convention: a relayed statement has no pad commitment, a deferred one no
+//! response commitment, a resumed one no transcript, no engine byte (the kind is the engine), no
+//! seats (one), no split (joint) and no binding (the prover's connection, by its position).
+//!
+//! The engine byte is 1 for the authenticated engine and 2 for garble-then-prove
+//! (`pqtlsn_mpc::session::Engine::id`); the binding byte 0 when the prover held the server
+//! connection and `k` when seat `k` held it; the split byte the request split
+//! (`pqtlsn_mpc::keyupdate::RequestSplit::id`, [`crate::table::Split`]).
+//!
+//! Under deferred release the seats hold `SATS_0 ⊕ pad` and `pad_commit` is
+//! `Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)` ([`crate::digest::pad_commitment`]), computed in the
+//! MPC: the application that fixes the response opens the pad against it, so a seat never holds
+//! `SATS_0` before the response is fixed.
+
+use crate::Keccak;
+
+/// The statement's first 16 bytes.
+pub const TAG: [u8; 16] = *b"pqtlsn/statement";
+/// The version byte.
+pub const VERSION: u8 = 1;
+/// The ML-DSA-87 context string the seats sign the statement under.
+pub const MLDSA_CONTEXT: &[u8] = b"pqtlsn/statement/v1";
+/// Bytes before the kind's part.
+pub const HEAD_LEN: usize = 286;
+/// Length of a kind 1 or 2 statement.
+pub const SHARED_LEN: usize = HEAD_LEN + 5 + 32 + 32;
+/// Length of a kind 3 statement.
+pub const RESUMED_LEN: usize = HEAD_LEN + 1 + 32;
+/// The longest statement.
+pub const MAX_LEN: usize = SHARED_LEN;
+/// The most seats a statement names: every seat computes with the prover, and at most five
+/// parties compute (`pqtlsn_mpc::session::MAX_SEATS`).
+pub const MAX_SEATS: u8 = 4;
+/// The engine byte of the authenticated engine: nobody on the prover's side can read the
+/// response before it is committed.
+pub const ENGINE_AUTHENTICATED: u8 = 1;
+/// The engine byte of the two-party garble-then-prove engine. A prover can read the response key
+/// before committing, but a seat signs only after the commitment is final and the proof of
+/// everything it decoded verifies, so records fabricated after a peek get no signature. What it
+/// does not stop is a prover that peeks and walks away (a reroll).
+pub const ENGINE_ASYMMETRIC: u8 = 2;
+
+/// The kind byte (offset 17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// A shared handshake whose seats released after a certificate naming the response they saw.
+    SharedRelayed = 1,
+    /// A shared handshake whose seats release after an application fixed the response.
+    SharedDeferred = 2,
+    /// A partitioned resumption: the notary's own handshake, the prover's resumed one.
+    Resumed = 3,
+}
+
+impl Kind {
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::SharedRelayed),
+            2 => Some(Self::SharedDeferred),
+            3 => Some(Self::Resumed),
+            _ => None,
+        }
+    }
+
+    /// The statement's length for this kind.
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        match self {
+            Self::SharedRelayed | Self::SharedDeferred => SHARED_LEN,
+            Self::Resumed => RESUMED_LEN,
+        }
+    }
+}
+
+/// What the notary attests about where it stood, which is what the privacy of a resumed session
+/// rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NotaryPosition {
+    /// The notary carried no byte of the notarized connection, and its own ticket connection left
+    /// through the prover. Then, and only if it also saw no copy of that connection's bytes by
+    /// other means, the session's ClientHello (the client random) is hidden from it; a notary that
+    /// recorded the wire reads the session.
+    OffPath = 1,
+}
+
+impl NotaryPosition {
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::OffPath),
+            _ => None,
+        }
+    }
+}
+
+/// The fields every kind has, in the head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Core {
+    pub sid: [u8; 32],
+    pub context: [u8; 32],
+    pub time_unix: u64,
+    pub group: u16,
+    pub suite: u16,
+    pub server_id: [u8; 32],
+    pub template: [u8; 32],
+    pub req_commit: [u8; 32],
+    pub sats_commit: [u8; 32],
+    pub seat_keys: [u8; 32],
+    pub share_root: [u8; 32],
+}
+
+/// When the seats of a shared handshake release, with the commitment that kind names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// The response records' commitment the seats saw relayed to them.
+    Relayed { resp_commit: [u8; 32] },
+    /// The commitment to the prover's pad on the released secret.
+    Deferred { pad_commit: [u8; 32] },
+}
+
+/// A shared-handshake statement (kinds 1 and 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shared {
+    pub core: Core,
+    /// [`ENGINE_AUTHENTICATED`] or [`ENGINE_ASYMMETRIC`].
+    pub engine: u8,
+    /// 0: the prover held the server connection; `k`: seat `k` held it.
+    pub binding: u8,
+    pub split: u8,
+    pub seats: u8,
+    pub threshold: u8,
+    pub transcript_id: [u8; 32],
+    pub release: Release,
+}
+
+/// A partitioned-resumption statement (kind 3): one seat, a joint request, the prover's
+/// connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resumed {
+    pub core: Core,
+    pub position: NotaryPosition,
+    pub resp_commit: [u8; 32],
+}
+
+/// A statement of any kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Statement {
+    Shared(Shared),
+    Resumed(Resumed),
+}
+
+/// Why an encoding is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementError {
+    /// Not the length of the kind it names (or too short to name one).
+    Length,
+    Tag,
+    Version,
+    Kind,
+    Engine,
+    Position,
+    /// A split byte no session has.
+    Split,
+    /// `0 < t <= N <= MAX_SEATS` and `2t > N` fail, a binding names a seat that is not there, or a
+    /// deferred statement has more than one seat.
+    Quorum,
+}
+
+/// The encoded bytes of a statement: [`Encoded::as_bytes`] is the kind's length.
+#[derive(Clone, Copy)]
+pub struct Encoded {
+    buf: [u8; MAX_LEN],
+    len: usize,
+}
+
+impl Encoded {
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl core::ops::Deref for Encoded {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+fn arr<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    let mut o = [0u8; N];
+    o.copy_from_slice(&b[at..at + N]);
+    o
+}
+
+/// The split bytes a session can have (`pqtlsn_mpc::keyupdate::RequestSplit::id`).
+const fn known_split(b: u8) -> bool {
+    matches!(b, 0 | 1 | 2 | 5 | 6)
+}
+
+/// The kind a message's statement names, from its first 18 bytes, if the tag and version are
+/// this crate's: how a reader finds the length of the statement at the head of a signed message.
+#[must_use]
+pub fn kind_of(b: &[u8]) -> Option<Kind> {
+    if b.len() < 18 || b[..16] != TAG || b[16] != VERSION {
+        return None;
+    }
+    Kind::from_byte(b[17])
+}
+
+/// The statement at the head of `message` (a statement followed by anything), as bytes, if its
+/// head names a kind: what the seats sign of a signed message.
+#[must_use]
+pub fn head_of(message: &[u8]) -> Option<&[u8]> {
+    message.get(..kind_of(message)?.encoded_len())
+}
+
+impl Statement {
+    #[must_use]
+    pub const fn core(&self) -> &Core {
+        match self {
+            Self::Shared(s) => &s.core,
+            Self::Resumed(r) => &r.core,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        match self {
+            Self::Shared(Shared { release: Release::Relayed { .. }, .. }) => Kind::SharedRelayed,
+            Self::Shared(Shared { release: Release::Deferred { .. }, .. }) => Kind::SharedDeferred,
+            Self::Resumed(_) => Kind::Resumed,
+        }
+    }
+
+    /// The response commitment the statement names: kinds 1 and 3.
+    #[must_use]
+    pub const fn resp_commit(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Shared(Shared { release: Release::Relayed { resp_commit }, .. }) | Self::Resumed(Resumed { resp_commit, .. }) => Some(*resp_commit),
+            Self::Shared(_) => None,
+        }
+    }
+
+    /// The pad commitment the statement names: kind 2.
+    #[must_use]
+    pub const fn pad_commit(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Shared(Shared { release: Release::Deferred { pad_commit }, .. }) => Some(*pad_commit),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self) -> Encoded {
+        let mut b = [0u8; MAX_LEN];
+        let kind = self.kind();
+        let c = self.core();
+        b[0..16].copy_from_slice(&TAG);
+        b[16] = VERSION;
+        b[17] = kind as u8;
+        b[18..50].copy_from_slice(&c.sid);
+        b[50..82].copy_from_slice(&c.context);
+        b[82..90].copy_from_slice(&c.time_unix.to_le_bytes());
+        b[90..92].copy_from_slice(&c.group.to_le_bytes());
+        b[92..94].copy_from_slice(&c.suite.to_le_bytes());
+        b[94..126].copy_from_slice(&c.server_id);
+        b[126..158].copy_from_slice(&c.template);
+        b[158..190].copy_from_slice(&c.req_commit);
+        b[190..222].copy_from_slice(&c.sats_commit);
+        b[222..254].copy_from_slice(&c.seat_keys);
+        b[254..286].copy_from_slice(&c.share_root);
+        match self {
+            Self::Shared(s) => {
+                b[286] = s.engine;
+                b[287] = s.binding;
+                b[288] = s.split;
+                b[289] = s.seats;
+                b[290] = s.threshold;
+                b[291..323].copy_from_slice(&s.transcript_id);
+                let (Release::Relayed { resp_commit: x } | Release::Deferred { pad_commit: x }) = s.release;
+                b[323..355].copy_from_slice(&x);
+            }
+            Self::Resumed(r) => {
+                b[286] = r.position as u8;
+                b[287..319].copy_from_slice(&r.resp_commit);
+            }
+        }
+        Encoded { buf: b, len: kind.encoded_len() }
+    }
+
+    /// The inverse of [`Statement::to_bytes`]: exactly the kind's length, the tag and version, a
+    /// known kind, engine, split and position, and a quorum shape that could have run
+    /// (`0 < t <= N <= MAX_SEATS`, `2t > N`, a binding naming one of the `N` seats, one seat under
+    /// deferred release).
+    pub fn from_bytes(b: &[u8]) -> Result<Self, StatementError> {
+        if b.len() < 18 {
+            return Err(StatementError::Length);
+        }
+        if b[..16] != TAG {
+            return Err(StatementError::Tag);
+        }
+        if b[16] != VERSION {
+            return Err(StatementError::Version);
+        }
+        let kind = Kind::from_byte(b[17]).ok_or(StatementError::Kind)?;
+        if b.len() != kind.encoded_len() {
+            return Err(StatementError::Length);
+        }
+        let core = Core {
+            sid: arr(b, 18),
+            context: arr(b, 50),
+            time_unix: u64::from_le_bytes(arr(b, 82)),
+            group: u16::from_le_bytes(arr(b, 90)),
+            suite: u16::from_le_bytes(arr(b, 92)),
+            server_id: arr(b, 94),
+            template: arr(b, 126),
+            req_commit: arr(b, 158),
+            sats_commit: arr(b, 190),
+            seat_keys: arr(b, 222),
+            share_root: arr(b, 254),
+        };
+        if kind == Kind::Resumed {
+            let position = NotaryPosition::from_byte(b[286]).ok_or(StatementError::Position)?;
+            return Ok(Self::Resumed(Resumed { core, position, resp_commit: arr(b, 287) }));
+        }
+        let (engine, binding, split, seats, threshold) = (b[286], b[287], b[288], b[289], b[290]);
+        if !matches!(engine, ENGINE_AUTHENTICATED | ENGINE_ASYMMETRIC) {
+            return Err(StatementError::Engine);
+        }
+        if !known_split(split) {
+            return Err(StatementError::Split);
+        }
+        let (n, t) = (u32::from(seats), u32::from(threshold));
+        if t == 0 || t > n || 2 * t <= n || seats > MAX_SEATS || binding > seats {
+            return Err(StatementError::Quorum);
+        }
+        let x = arr(b, 323);
+        let release = if kind == Kind::SharedRelayed {
+            Release::Relayed { resp_commit: x }
+        } else {
+            if seats != 1 {
+                return Err(StatementError::Quorum);
+            }
+            Release::Deferred { pad_commit: x }
+        };
+        Ok(Self::Shared(Shared { core, engine, binding, split, seats, threshold, transcript_id: arr(b, 291), release }))
+    }
+
+    /// `Keccak-256` of the encoded statement: what an application that stores or signs over a
+    /// statement names it by.
+    #[must_use]
+    pub fn digest<H: Keccak>(&self, h: &H) -> [u8; 32] {
+        h.hash(&self.to_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_hash::H;
+
+    fn core() -> Core {
+        Core {
+            sid: [3; 32],
+            context: [4; 32],
+            time_unix: 1_765_000_000,
+            group: 0x11ec,
+            suite: 0x1303,
+            server_id: [5; 32],
+            template: [8; 32],
+            req_commit: [9; 32],
+            sats_commit: [7; 32],
+            seat_keys: [14; 32],
+            share_root: [10; 32],
+        }
+    }
+
+    pub(crate) fn deferred() -> Shared {
+        Shared {
+            core: core(),
+            engine: ENGINE_AUTHENTICATED,
+            binding: 0,
+            split: 0,
+            seats: 1,
+            threshold: 1,
+            transcript_id: [6; 32],
+            release: Release::Deferred { pad_commit: [13; 32] },
+        }
+    }
+
+    fn samples() -> [Statement; 3] {
+        let relayed = Shared { seats: 3, threshold: 2, binding: 2, split: 1, release: Release::Relayed { resp_commit: [11; 32] }, ..deferred() };
+        [
+            Statement::Shared(relayed),
+            Statement::Shared(deferred()),
+            Statement::Resumed(Resumed { core: core(), position: NotaryPosition::OffPath, resp_commit: [12; 32] }),
+        ]
+    }
+
+    #[test]
+    fn lengths_and_offsets() {
+        assert_eq!((SHARED_LEN, RESUMED_LEN), (355, 319));
+        let [a, b, c] = samples();
+        assert_eq!((a.to_bytes().len(), b.to_bytes().len(), c.to_bytes().len()), (355, 355, 319));
+        let e = b.to_bytes();
+        assert_eq!(&e[..18], b"pqtlsn/statement\x01\x02");
+        assert_eq!(&e[50..82], &[4; 32]);
+        assert_eq!(&e[323..355], &[13; 32]);
+        assert_eq!(kind_of(&e), Some(Kind::SharedDeferred));
+        let mut message = e.to_vec();
+        message.extend_from_slice(b"tail");
+        assert_eq!(head_of(&message), Some(&e[..]));
+    }
+
+    #[test]
+    fn round_trip_and_every_byte_moves_the_digest() {
+        for s in samples() {
+            let b = s.to_bytes();
+            assert_eq!(Statement::from_bytes(&b), Ok(s));
+            let d = s.digest(&H);
+            for i in 0..b.len() {
+                let mut c = [0u8; MAX_LEN];
+                c[..b.len()].copy_from_slice(&b);
+                c[i] ^= 0x01;
+                if let Ok(t) = Statement::from_bytes(&c[..b.len()]) {
+                    assert_ne!(t.digest(&H), d, "byte {i}");
+                    assert_ne!(t, s, "byte {i}");
+                }
+            }
+            assert_eq!(Statement::from_bytes(&b[1..]), Err(StatementError::Tag));
+            assert_eq!(Statement::from_bytes(&b[..b.len() - 1]), Err(StatementError::Length));
+        }
+    }
+
+    #[test]
+    fn refusals() {
+        let shared = |f: &dyn Fn(&mut Shared)| {
+            let mut t = deferred();
+            f(&mut t);
+            Statement::from_bytes(&Statement::Shared(t).to_bytes())
+        };
+        let relayed = |f: &dyn Fn(&mut Shared)| {
+            shared(&|t| {
+                t.release = Release::Relayed { resp_commit: [1; 32] };
+                f(t);
+            })
+        };
+        assert!(shared(&|_| {}).is_ok());
+        assert_eq!(shared(&|t| t.engine = 5), Err(StatementError::Engine), "resumption is a kind, not an engine");
+        assert_eq!(shared(&|t| t.engine = 0), Err(StatementError::Engine));
+        for split in [3, 4, 7] {
+            assert_eq!(shared(&|t| t.split = split), Err(StatementError::Split));
+        }
+        assert_eq!(shared(&|t| t.binding = 2), Err(StatementError::Quorum), "seat 2 of 1");
+        assert_eq!(
+            shared(&|t| {
+                t.seats = 3;
+                t.threshold = 2;
+            }),
+            Err(StatementError::Quorum),
+            "deferred is one seat"
+        );
+        assert!(relayed(&|t| {
+            t.seats = 3;
+            t.threshold = 2;
+        })
+        .is_ok());
+        assert!(relayed(&|t| {
+            t.seats = 4;
+            t.threshold = 3;
+        })
+        .is_ok());
+        for (n, th) in [(3, 1), (3, 4), (5, 3), (0, 0), (1, 0)] {
+            assert_eq!(
+                relayed(&|t| {
+                    t.seats = n;
+                    t.threshold = th;
+                }),
+                Err(StatementError::Quorum),
+                "{n} {th}"
+            );
+        }
+        let [_, d, r] = samples();
+        let mut b = d.to_bytes().to_vec();
+        b[16] = 2;
+        assert_eq!(Statement::from_bytes(&b), Err(StatementError::Version));
+        b[16] = 1;
+        b[17] = 4;
+        assert_eq!(Statement::from_bytes(&b), Err(StatementError::Kind));
+        b[17] = 3;
+        assert_eq!(Statement::from_bytes(&b), Err(StatementError::Length), "a shared part read as resumed");
+        let mut b = r.to_bytes().to_vec();
+        b[286] = 0;
+        assert_eq!(Statement::from_bytes(&b), Err(StatementError::Position));
+        b[286] = 1;
+        b[17] = 1;
+        assert_eq!(Statement::from_bytes(&b), Err(StatementError::Length), "a resumed part read as shared");
+    }
+
+    #[test]
+    fn accessors() {
+        let [a, b, c] = samples();
+        assert_eq!((a.kind(), a.resp_commit(), a.pad_commit()), (Kind::SharedRelayed, Some([11; 32]), None));
+        assert_eq!((b.kind(), b.resp_commit(), b.pad_commit()), (Kind::SharedDeferred, None, Some([13; 32])));
+        assert_eq!((c.kind(), c.resp_commit(), c.pad_commit()), (Kind::Resumed, Some([12; 32]), None));
+        assert_eq!(c.core().context, [4; 32]);
+    }
+}

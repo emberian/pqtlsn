@@ -46,7 +46,8 @@
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sbf_crypto::record::RecordOpen;
 use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Query};
-use pqtlsn_sol_wire::account::request::{rule_step, rule_verdict, CHECK_TAGS};
+use pqtlsn_sol_wire::account::request::CHECK_TAGS;
+use pqtlsn_wire::check as commit_rule;
 
 /// Most queries one request asks of its response.
 pub const MAX_QUERIES: usize = pqtlsn_sol_wire::account::request::MAX_QUERIES;
@@ -212,9 +213,8 @@ pub struct OpenState {
     pub record_end: u32,
     /// Records opened to their end.
     pub records: u32,
-    /// The commit rule's state over the records so far (`account::request::rule_step`, the rule
-    /// the prover applied before committing). Zero in an account written before it (the field was
-    /// padding).
+    /// The commit rule's state over the records so far ([`pqtlsn_wire::check::step`], the rule
+    /// the prover applied before committing).
     pub rule: u32,
     pub framer: Framer,
     pub framer_spec: Framer,
@@ -235,7 +235,7 @@ pub enum Outcome {
     /// `0x100 | fault` or a server alert ([`no_answer::ALERT`]).
     NoAnswer(u32),
     /// Under the response check: `record << 8 | kind` of the first record the commit rule refuses
-    /// (`faulted::NO_CLOSE` at the last record when the rule wanted a `close_notify` there).
+    /// (`pqtlsn_wire::check::NO_CLOSE` at the last record when the rule wanted a `close_notify` there).
     Faulted(u32),
 }
 
@@ -354,7 +354,7 @@ impl OpenState {
         // With the type byte last, `alert_len` counts the bytes before it (up to 4): two of them
         // is a 3-byte inner plaintext.
         let close_notify = last == ALERT && self.alert_len == 2 && self.alert[1] == 0;
-        self.rule = rule_step(self.rule, self.records, tag_ok, last, close_notify);
+        self.rule = commit_rule::step(self.rule, self.records, tag_ok, last, close_notify);
     }
 
     fn end_content<S: Sha256>(&mut self, sha: &S, x: &mut Readers<'_>, tag_ok: bool, check: u8) {
@@ -509,7 +509,7 @@ impl OpenState {
 
     fn conclude(&mut self, x: &mut Readers<'_>, check: u8, mut put: impl FnMut(usize, QueryResult<'_>)) -> Outcome {
         // Under the check the rule read every record as the check did.
-        if let Some(code) = rule_verdict(self.rule, self.records, check) {
+        if let Some(code) = commit_rule::verdict(self.rule, self.records, check) {
             return Outcome::Faulted(code);
         }
         if self.fault != 0 {

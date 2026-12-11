@@ -809,7 +809,7 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     let buf = s.buffer();
     let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
     let mut ixs = w.ix.create_buffer(a.pubkey(), req, buf.len() as u32, rent);
-    ixs.push(w.ix.commit(a.pubkey(), req, w.seat_b, &s.statement.to_bytes(), buf.len() as u32));
+    ixs.push(w.ix.commit(a.pubkey(), req, w.seat_b, &s.statement_bytes(), buf.len() as u32));
     w.send("commit", &ixs, &a).unwrap();
     for (off, bytes) in writes(&buf, WRITE_BYTES) {
         w.send("write", &[w.ix.write(a.pubkey(), req, off, bytes)], &a).unwrap();
@@ -819,7 +819,7 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     let rel = SeatRelease {
         program_id: w.base.to_bytes(),
         request: req.to_bytes(),
-        statement_digest: s.statement.digest(&Keccak256),
+        statement_digest: s.statement_digest(),
         resp_commit: s.resp_commit,
         n_records: s.records.len() as u32,
         masked: s.masked(),

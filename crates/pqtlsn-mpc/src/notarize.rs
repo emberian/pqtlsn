@@ -61,13 +61,14 @@
 //! truncated response; it does not fail the session.
 
 use crate::error::{MpcError, Result};
-use crate::quorum::{Release, Statement};
+use crate::quorum::{Part, Release, Statement};
 use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite};
 use pqtlsn_tls::flight::{build_client_hello, build_resumption_client_hello, FlightReader};
 use pqtlsn_tls::record::{parse_record, read_record, write_plain_record, RecordKeys};
 use pqtlsn_tls::wire::*;
+use pqtlsn_wire::statement::NotaryPosition;
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::ops::Range;
@@ -181,8 +182,8 @@ pub fn notarize_connecting(
 /// `connect` opens the notarized connection, which resumes the ticket under `psk_dhe_ke`; it is
 /// called once the key share exists, just before the `ClientHello`, because servers close a
 /// connection that stays silent for seconds (Cloudflare did, while the ticket was fetched). The
-/// statement's transcript fields are zero: the notary never learns them ([`crate::resumption`],
-/// item 3).
+/// statement is a resumed one (kind 3), with no transcript: the notary never learns it
+/// ([`crate::resumption`], item 3).
 pub fn notarize_resumed(
     engine: &mut dyn HandshakeEngine,
     ticket_stream: &mut TcpStream,
@@ -291,27 +292,33 @@ fn drive(
         }
     }
     let resp_commit = engine.response(&response_records)?;
-    // A resumption's seats never hold the transcript; they sign zeros there.
-    let unseen = resumption.as_ref().map(|_| vec![0u8; suite.hash().out_len()]);
-    let (release, chain) = engine.chain_binding()?;
+    // A resumption's seats never hold the transcript: its statement has none (kind 3).
+    let part = match (&resumption, engine.release_order()) {
+        (Some(_), _) => Part::Resumed { position: NotaryPosition::OffPath, resp_commit },
+        (None, order) => Part::Shared {
+            hello_hash: flight.hello_hash.clone(),
+            handshake_hash: flight.handshake_hash.clone(),
+            server_handshake_traffic_secret: secrets.server.clone(),
+            release: match order {
+                pqtlsn_wire::table::Release::Relayed => pqtlsn_wire::statement::Release::Relayed { resp_commit },
+                pqtlsn_wire::table::Release::Deferred => {
+                    pqtlsn_wire::statement::Release::Deferred { pad_commit: engine.pad_commitment().ok_or(MpcError::Protocol("no pad commitment"))? }
+                }
+            },
+        },
+    };
     let statement = Statement {
         group,
         suite,
         time_unix: crate::quorum::unix_now(),
         server_name: server_name.to_string(),
-        hello_hash: unseen.clone().unwrap_or_else(|| flight.hello_hash.clone()),
-        handshake_hash: unseen.clone().unwrap_or_else(|| flight.handshake_hash.clone()),
-        server_handshake_traffic_secret: unseen.unwrap_or_else(|| secrets.server.clone()),
         server_key: flight.server_key,
         req_commit: engine.request_commitment(),
-        resp_ciphertext_commit: resp_commit,
         sats_commitment,
-        pad_commitment: engine.pad_commitment(),
         seat_keys: engine.seat_keys(),
         request_template: engine.request_template(),
         context: engine.context(),
-        release,
-        chain,
+        part,
     };
     let release = engine.commit_and_release(&statement)?;
     let opened = decrypt_response(suite, &release.server_application_traffic_secret, &response_records)?;

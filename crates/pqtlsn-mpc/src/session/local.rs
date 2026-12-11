@@ -113,7 +113,7 @@ impl Session {
     /// In process, deferred release: the prover's admission block for session `sid`
     /// ([`crate::release::DeferredProver::admission`]), handed to every seat before it admits.
     fn hand_admission(&mut self, cfg: &crate::session::Config, sid: &[u8; 32]) -> Result<()> {
-        if self.remote || cfg.release != crate::quorum::ReleaseOrder::ChainOrdered {
+        if self.remote || cfg.release != pqtlsn_wire::table::Release::Deferred {
             return Ok(());
         }
         let Some(prover) = self.parties[0].prover.clone() else { return Ok(()) };
@@ -159,8 +159,8 @@ impl Session {
         Ok(())
     }
 
-    /// Give party `i` the long-term identity `id` (a seat with a Jorts key,
-    /// [`crate::identity::SeatIdentity`]), and every party's roster its key. Before
+    /// Give party `i` the long-term identity `id` (a key in this process, or a signer's), and every
+    /// party's roster its key. Before
     /// [`Session::prepare`], whose links it authenticates.
     pub fn set_identity(&mut self, i: usize, id: Arc<dyn crate::identity::Identity>) {
         let pk = id.public_key();
@@ -187,7 +187,10 @@ impl Session {
     /// Links and base OTs only; triples are then made when a stage first needs them.
     pub fn setup(&mut self) -> Result<()> {
         let (cfg, sid) = (self.parties[0].cfg, self.parties[0].party.sid);
-        self.hand_admission(&cfg, &sid)?;
+        // A prepared session has no context yet: its admission is handed at the bind.
+        if self.parties[0].bound {
+            self.hand_admission(&cfg, &sid)?;
+        }
         self.phase("links", SessionParty::link)?;
         self.phase("base-ot", SessionParty::setup_ot)?;
         Ok(())
@@ -446,16 +449,16 @@ impl HandshakeEngine for Session {
         self.garble_request(server_name, plaintext, private)
     }
 
-    fn chain_binding(&self) -> Result<(ReleaseOrder, crate::quorum::ChainBinding)> {
-        Ok((self.parties[0].cfg.release, self.parties[0].chain_binding()?))
+    fn release_order(&self) -> table::Release {
+        self.parties[0].cfg.release
     }
 
     fn request_commitment(&self) -> [u8; 32] {
         self.parties[0].request_commit().unwrap_or_default()
     }
 
-    fn pad_commitment(&self) -> [u8; 32] {
-        self.parties[0].pad_commitment.unwrap_or_default()
+    fn pad_commitment(&self) -> Option<[u8; 32]> {
+        self.parties[0].pad_commitment
     }
 
     fn seat_keys(&self) -> [u8; 32] {

@@ -21,6 +21,7 @@ pinocchio = { version = "0.12", default-features = false, features = ["cpi", "ac
 pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../wire" }
+pqtlsn-sol-token = { path = "../token" }
 pqtlsn-sbf-crypto = { path = "../sbf-crypto" }
 pqtlsn-sol-extract = { path = "../extract" }
 pqtlsn-attest = { path = "../attest", features = ["ladder"] }

@@ -1,4 +1,4 @@
-// A chain-ordered session with the seat in a browser tab, end to end on a local validator:
+// A deferred-release session with the seat in a browser tab, end to end on a local validator:
 //
 //   node seat/run-chain.mjs --dir <scratch dir> [--agave <dir with solana-test-validator, solana,
 //        spl-token>] [--bin <dir with pqtlsn, pqtlsn-sol, pqtlsn_sol_program.so>] [--engine asymmetric]
@@ -8,14 +8,15 @@
 //   node seat/run-chain.mjs --list
 //
 // Which combination a run is comes from the table of combinations (explorer/combos.json, printed
-// from the wire crate's `combos`; sol/client/tests/matrix.rs runs the same table with the seat in
-// process): a self-proving, joint request under --check, the session under --engine, the seat a
+// by sol-wire's `combos` example from the notary's table and sol's; sol/client/tests/matrix.rs runs
+// the same tables with the seat in process): a self-proving, joint request under --check, the session under --engine, the seat a
 // browser tab over --transport (default webtransport). A run starts only for a row the table has for a browser seat
 // under that engine. --list prints the arguments of every such row, one run per line
 // (`--check <c> --engine <e>`): the browser
 // subset of the matrix is one run of this script per line. The rows the table serves on a
-// browser seat that this script cannot drive (a pool request needs a claimant) are named on
-// stderr.
+// browser seat that this script cannot drive are named on stderr with the reason: a pool request
+// needs a claimant, and a prover-held tail is refused by the tab's own limits (its NotaryLimits
+// are the default, which serve no tail: "tail not served"), not by the table.
 //
 // --wallet test: sign with a wallet the page finds through the Wallet Standard instead of the
 // throwaway key: a test wallet this script injects before the page loads ("pqtlsn test wallet",
@@ -66,11 +67,12 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] :
 // The table's rows a browser seat serves, and of those the ones this script drives.
 const COMBOS = JSON.parse(await readFile(join(here, "..", "explorer", "combos.json"), "utf8"));
 const browserRows = COMBOS.policies.filter((p) => !p.refused && p.seats.includes("browser"));
-const drives = (p) => p.mode === "self" && p.shape === "joint";
+const notDriven = (p) => (p.mode === "pool" ? "a pool request needs a claimant" : p.shape !== "joint" ? "the tab's limits serve no prover-held tail" : null);
+const drives = (p) => !notDriven(p);
 const rowName = (p) => [p.mode, p.shape, p.check, p.prover_pay].join("/");
 if (argv.includes("--list")) {
   for (const p of browserRows.filter(drives)) for (const e of p.engines) console.log(`--check ${p.check} --engine ${e}`);
-  for (const p of browserRows.filter((p) => !drives(p))) console.error(`not driven by this script: ${rowName(p)}`);
+  for (const p of browserRows.filter((p) => !drives(p))) console.error(`not driven by this script: ${rowName(p)} (${notDriven(p)})`);
   process.exit(0);
 }
 const dir = opt("--dir", null);

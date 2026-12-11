@@ -35,10 +35,10 @@ pub struct SessionParty {
     pub(crate) resp_commit: Option<[u8; 32]>,
     /// [`crate::quorum::sats_commitment`], output by the application stage.
     pub(crate) sats_commitment: Option<[u8; 32]>,
-    /// Under chain-ordered release: [`crate::quorum::pad_commitment`] of the prover's pad and
+    /// Under deferred release: [`crate::quorum::pad_commitment`] of the prover's pad and
     /// salt, output by the application stage with the SATS commitment.
     pub(crate) pad_commitment: Option<[u8; 32]>,
-    /// Prover, under chain-ordered release: the salt of [`Self::pad_commitment`].
+    /// Prover, under deferred release: the salt of [`Self::pad_commitment`].
     pub(crate) pad_salt: Option<[u8; 32]>,
     /// `CATS_0 || key || iv` (application stage), kept shared.
     pub(crate) client_keys: Option<Vec<Handle>>,
@@ -247,7 +247,7 @@ impl SessionParty {
     /// caller ends it.
     pub fn bind(&mut self, b: &Binding, policy: FlightPolicy) -> Result<()> {
         let cfg = self.bound_config(b, &policy)?;
-        if self.party.me() != 0 && cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && self.hold.is_none() {
+        if self.party.me() != 0 && cfg.release == pqtlsn_wire::table::Release::Deferred && self.hold.is_none() {
             self.admit_deferred(&cfg, &b.session_id(&self.party.sid))?;
         }
         self.cfg = cfg;
@@ -264,7 +264,7 @@ impl SessionParty {
     /// any work: a seat in this process has no hello where it would.
     pub fn link(&mut self) -> Result<()> {
         // A prepared session has no request yet: its seat admits one at the bind.
-        if self.bound && self.party.me() != 0 && self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered && self.hold.is_none() {
+        if self.bound && self.party.me() != 0 && self.cfg.release == pqtlsn_wire::table::Release::Deferred && self.hold.is_none() {
             let (cfg, sid) = (self.cfg, self.party.sid);
             self.admit_deferred(&cfg, &sid)?;
         }
@@ -788,11 +788,11 @@ impl SessionParty {
         if self.resp_commit.is_some() {
             return Err(MpcError::Protocol("the response is already committed"));
         }
-        // Chain-ordered release: the response goes to the chain, not to the seats. The prover
-        // commits to it there; every party's statement names none. Under the response check the
+        // Deferred release: the response goes to the application, not to the seats. The prover
+        // commits to it there; every party's statement names none (kind 2). Under the response check the
         // prover first shows the seat the records, both check them in the computation, and the
         // prover commits the records its rule admits ([`crate::respcheck::commit_rule`]) or none.
-        if self.cfg.release == ReleaseOrder::ChainOrdered {
+        if self.cfg.release == table::Release::Deferred {
             let mut admitted: Option<Vec<Vec<u8>>> = None;
             if self.cfg.response_check != crate::session::ResponseCheck::Off {
                 let (recs, verdicts) = self.check_response(records)?;
@@ -833,7 +833,7 @@ impl SessionParty {
         Ok(c)
     }
 
-    /// The in-MPC response check ([`crate::respcheck`]) of a two-party, chain-ordered
+    /// The in-MPC response check ([`crate::respcheck`]) of a two-party, deferred
     /// ChaCha20-Poly1305 session, before the prover commits: the prover shows the seat the server's
     /// records (`records`, from sequence number 0 under `SATS_0`; the seat passes `None`), the
     /// server key and IV are derived from the kept `SATS_0`, and both learn per record whether its
@@ -841,8 +841,8 @@ impl SessionParty {
     /// alert bytes. The prover then commits under [`crate::respcheck::commit_rule`]. It runs once:
     /// a second call is refused, whatever the first one gave.
     pub fn check_response(&mut self, records: Option<&[Vec<u8>]>) -> Result<(Vec<Vec<u8>>, Vec<crate::respcheck::Verdict>)> {
-        if self.cfg.release != ReleaseOrder::ChainOrdered || self.party.n() != 2 {
-            return Err(MpcError::Protocol("the response check runs in a two-party chain-ordered session"));
+        if self.cfg.release != table::Release::Deferred || self.party.n() != 2 {
+            return Err(MpcError::Protocol("the response check runs in a two-party deferred session"));
         }
         if self.cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
             return Err(MpcError::Protocol("the response check is built for ChaCha20-Poly1305"));
@@ -907,24 +907,24 @@ impl SessionParty {
         let (me, seats, hl) = (self.party.me(), cfg.mode.seats(), cfg.suite.hash().out_len());
         // Seats are named by their seat index (`1..=N`) in commitments.
         let my_seat = self.party.net.id();
-        // Output `seats`: the SATS commitment, then under chain-ordered release the pad commitment.
+        // Output `seats`: the SATS commitment, then under deferred release the pad commitment.
         let public_out = from_bits(out.outputs[seats].as_ref().expect("public output"));
-        let chain = cfg.release == crate::quorum::ReleaseOrder::ChainOrdered;
-        if public_out.len() != if chain { 64 } else { 32 } {
+        let deferred = cfg.release == pqtlsn_wire::table::Release::Deferred;
+        if public_out.len() != if deferred { 64 } else { 32 } {
             return Err(MpcError::Malformed("application stage commitments"));
         }
         let sats_commitment: [u8; 32] = public_out[..32].try_into().expect("32 bytes");
         self.sats_commitment = Some(sats_commitment);
-        self.pad_commitment = chain.then(|| public_out[32..].try_into().expect("32 bytes"));
+        self.pad_commitment = deferred.then(|| public_out[32..].try_into().expect("32 bytes"));
         self.client_keys = Some(client_keys);
         let sid = self.party.sid;
         if me == 0 {
-            // The pad, then under chain-ordered release the salt of its commitment (`sats_release`).
+            // The pad, then under deferred release the salt of its commitment (`sats_release`).
             if mine.len() != super::prover_release_len(&cfg) {
                 return Err(MpcError::Protocol("the prover's release inputs"));
             }
             let salt = mine.split_off(hl);
-            self.pad_salt = chain.then(|| salt.as_slice().try_into().expect("32 bytes"));
+            self.pad_salt = deferred.then(|| salt.as_slice().try_into().expect("32 bytes"));
             self.sats_pad = Some(core::mem::take(&mut mine));
             self.party.net.broadcast(&[])?;
         } else {
@@ -981,7 +981,7 @@ impl SessionParty {
             return Err(MpcError::Refused("the request is not the one the session prepared for"));
         }
         // Deferred: the application has the last word on the request before a record is made.
-        if self.cfg.release == crate::quorum::ReleaseOrder::ChainOrdered {
+        if self.cfg.release == pqtlsn_wire::table::Release::Deferred {
             if let Some(h) = self.hold.as_mut() {
                 h.request(&cfg, &template_digest)?;
             } else if let Some(p) = self.prover.as_ref() {

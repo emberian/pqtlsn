@@ -1,24 +1,26 @@
-//! A chain-ordered receipt, checked against the request account its statement names: the notary's
-//! receipt binds a deferred response only through the commitment the application fixed
-//! ([`pqtlsn_mpc::receipt::Receipt::verify_committed`]), and here that is the account's
-//! `RESP_COMMIT`.
+//! A chain-ordered receipt (`pqtlsn-receipt/3`, statement kind 2), checked against the request
+//! account it was made for: the notary's receipt binds a deferred response only through the
+//! commitment the application fixed ([`pqtlsn_mpc::receipt::Receipt::verify_committed`]), and here
+//! that is the account's `RESP_COMMIT`.
 
-use crate::chain::ChainView;
+use crate::chain::{session_context, ChainView};
 use pqtlsn_mpc::error::{MpcError, Result};
-use pqtlsn_mpc::quorum::{statement_digest, ReleaseOrder, SignedMessage};
+use pqtlsn_mpc::quorum::{statement_digest, SignedMessage};
 use pqtlsn_mpc::receipt::{Receipt, Verified};
 use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_wire::statement::Kind;
 
-/// [`Receipt::verify`] for a chain-ordered receipt, with its records bound by the request account
-/// its statement names, as `view` reads it.
+/// [`Receipt::verify`] for a chain-ordered receipt of request account `request`, with its records
+/// bound by that account as `view` reads it.
 ///
 /// # Seam contract: receipt to chain
 ///
 /// *It guarantees:* the seats' signatures are valid for the seat keys the receipt carries and the
-/// statement names, and enough of them signed it; the request account the statement names
-/// holds this statement's digest and is past COMMITTED (the seat released); the records it
-/// carries are the buffer sealed there; and the response it discloses opens under the secret
-/// it discloses.
+/// statement names, and enough of them signed it; the statement is a deferred one (kind 2) whose
+/// context is the view's program and cluster, `request` and the request's submitter
+/// ([`session_context`]); the request account holds this statement's digest and is past
+/// COMMITTED (the seat released); the records it carries are the buffer sealed there; and the
+/// response it discloses opens under the secret it discloses.
 ///
 /// *It assumes:* that `view` reads the chain honestly (the verifier's own endpoints), and
 /// that the verifier knows the seat's keys by other means ([`Verified::seat_key_digests`],
@@ -28,21 +30,22 @@ use pqtlsn_sol_wire::account::request as rq;
 /// supported policy's session is verified by this function against the account the real
 /// program wrote (the commitment the chain computes, not one computed beside it), and must
 /// open to the response the server sent.
-pub fn verify_on_chain(receipt: &Receipt, view: &dyn ChainView) -> Result<Verified> {
+pub fn verify_on_chain(receipt: &Receipt, view: &dyn ChainView, request: &[u8; 32]) -> Result<Verified> {
     let m = SignedMessage::parse(&receipt.signed_message)?;
     let st = &m.statement;
-    if st.release != ReleaseOrder::ChainOrdered {
-        return Err(MpcError::Refused("a relayed receipt's statement binds its response itself: no request account to read"));
+    if st.kind() != Kind::SharedDeferred {
+        return Err(MpcError::Refused(
+            "not a deferred receipt: a relayed or resumed statement binds its response itself, no request account to read",
+        ));
     }
-    let cluster = view.cluster();
-    if cluster.program_id != st.chain.program_id || cluster.genesis != st.chain.genesis {
-        return Err(MpcError::Refused("the chain read is not the program and cluster the statement names"));
-    }
-    let data = view.account(&st.context)?.ok_or(MpcError::Refused("the statement's request account is not on the chain (or not the program's)"))?;
+    let data = view.account(request)?.ok_or(MpcError::Refused("the request account is not on the chain (or not the program's)"))?;
     if !rq::is_request(&data) {
-        return Err(MpcError::Refused("the statement's request account is not a request"));
+        return Err(MpcError::Refused("the request account is not a request"));
     }
     let at = |o: usize| -> [u8; 32] { data[o..o + 32].try_into().expect("32 bytes inside the head") };
+    if st.context != session_context(&view.cluster(), request, &at(rq::SUBMITTER)) {
+        return Err(MpcError::Refused("the statement's context is not this program's, cluster's and request's"));
+    }
     if Some(at(rq::STATEMENT_DIGEST)) != statement_digest(&receipt.signed_message) {
         return Err(MpcError::Refused("the request account committed another statement"));
     }

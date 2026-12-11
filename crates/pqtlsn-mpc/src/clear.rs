@@ -294,26 +294,30 @@ impl HandshakeEngine for ClearEngine {
     }
 
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release> {
-        // A resumption's seats never hold the transcript: the statement carries zeros there.
-        let unseen = self.ticket.is_some().then(|| vec![0u8; self.suite.hash().out_len()]);
+        // A resumption's seats never hold the transcript: its statement has none (kind 3).
+        let resp_commit = self.resp_commit.unwrap_or_default();
+        let part = if self.ticket.is_some() {
+            crate::quorum::Part::Resumed { position: pqtlsn_wire::statement::NotaryPosition::OffPath, resp_commit }
+        } else {
+            crate::quorum::Part::Shared {
+                hello_hash: self.hello_hash.clone().unwrap_or_default(),
+                handshake_hash: self.handshake_hash.clone().unwrap_or_default(),
+                server_handshake_traffic_secret: self.hs.as_ref().map(|s| s.server.clone()).unwrap_or_default(),
+                release: pqtlsn_wire::statement::Release::Relayed { resp_commit },
+            }
+        };
         let own = Statement {
             group: self.group,
             suite: self.suite,
             time_unix: statement.time_unix,
             server_name: self.policy.server_name.clone(),
-            hello_hash: unseen.clone().or_else(|| self.hello_hash.clone()).unwrap_or_default(),
-            handshake_hash: unseen.clone().or_else(|| self.handshake_hash.clone()).unwrap_or_default(),
-            server_handshake_traffic_secret: unseen.or_else(|| self.hs.as_ref().map(|s| s.server.clone())).unwrap_or_default(),
             server_key: self.cert_digest.unwrap_or_default(),
             req_commit: self.request_commitment(),
-            resp_ciphertext_commit: self.resp_commit.unwrap_or_default(),
             sats_commitment: self.sats.as_deref().map(sats_commitment).unwrap_or_default(),
-            pad_commitment: [0; 32],
             seat_keys: crate::quorum::seat_keys_digest(&[]),
             request_template: self.request_template,
             context: self.context,
-            release: crate::quorum::ReleaseOrder::Relayed,
-            chain: crate::quorum::ChainBinding::default(),
+            part,
         };
         if self.resp_commit.is_none() || *statement != own || unix_now().abs_diff(statement.time_unix) > STATEMENT_TIME_SKEW {
             return Err(MpcError::Refused("the statement does not match this session"));

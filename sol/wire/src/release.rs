@@ -11,12 +11,15 @@
 //!
 //! [`SeatRelease::digest`] binds the masked secret to the commitment the seat read: a signature
 //! made for one response commitment `R` is worthless for another, whatever happens to the request
-//! account's commitment path later.
+//! account's commitment path later. It is the one message the seat's hash-based key signs for the
+//! program; it names the notary's statement by [`SeatRelease::statement_digest`], Keccak-256 of the
+//! statement's bytes ([`pqtlsn_wire::statement::Statement::digest`]), which the seat signs with
+//! ML-DSA-87 only.
 
 use pqtlsn_wire::Keccak;
 
 /// Domain of [`SeatRelease::digest`].
-pub const RELEASE_DOMAIN: &[u8] = b"sol-pqtlsn/release/v2";
+pub const RELEASE_DOMAIN: &[u8] = b"sol-pqtlsn/release/v3";
 
 /// Bytes of the masked secret: `SATS_0` of a SHA-256 suite, the only hash the program opens
 /// under.
@@ -28,6 +31,8 @@ pub const MASKED_LEN: usize = 32;
 pub struct SeatRelease {
     pub program_id: [u8; 32],
     pub request: [u8; 32],
+    /// Keccak-256 of the 355 bytes of the session's `pqtlsn/statement` (kind 2), as `Commit`
+    /// stored it (`account::request::STATEMENT_DIGEST`).
     pub statement_digest: [u8; 32],
     pub resp_commit: [u8; 32],
     pub n_records: u32,

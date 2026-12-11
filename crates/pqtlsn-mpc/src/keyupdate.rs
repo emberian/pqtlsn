@@ -136,7 +136,7 @@ pub enum RequestSplit {
 
 impl RequestSplit {
     /// The byte that names the split in configurations, stage identifiers and the signed
-    /// statement (`pqtlsn_sol_wire::statement`, offset 150).
+    /// statement (`pqtlsn_wire::statement`, the split byte of kinds 1 and 2).
     #[must_use]
     pub const fn id(self) -> u8 {
         match self {

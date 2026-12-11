@@ -95,13 +95,34 @@ export function rebuildBuffer(g, L) {
   return { bytes: buf, covered };
 }
 
+/** The context a sol-pqtlsn session signs at offset 50 of its statement
+ *  (`pqtlsn_sol_wire::context::context`): Keccak-256(domain ‖ program ‖ genesis ‖ request ‖
+ *  submitter), the domain from layouts.json. */
+export function solContext(domains, { program, genesis, request, submitter }) {
+  const D = domains.find((d) => d.domain.startsWith("sol-pqtlsn/context/")).domain;
+  return keccak256(new TextEncoder().encode(D), program, genesis, request, submitter);
+}
+
+/** The context check `Commit` made, made again from the ledger: the statement's context against
+ *  the hash of the program, the genesis the seat's account declares (`genesis`, base58; null when
+ *  the seat's account is not readable here), the request's address and the key that signed the
+ *  Commit as the request's submitter. */
+export function contextCheck(g, L, { program, request, genesis }) {
+  const submitter = L.roles("COMMIT", g.commit.accounts).submitter;
+  if (!genesis || !submitter) return { ok: null, submitter, genesis };
+  const want = solContext(L.L.domains, { program: b58decode(program), genesis: b58decode(genesis), request: b58decode(request), submitter: b58decode(submitter) });
+  return { ok: eq(want, g.commit.d.statement.context), want, submitter, genesis };
+}
+
 /** Everything the page shows for a released request: the commitments checked, the records opened,
  *  the HTTP response. `account` (decoded request, if it still exists) gives `R` as the chain stored
  *  it; without it `R` is checked against the seat's release signature's message instead (shown,
- *  not verified here). */
+ *  not verified here). `seat` (`{ pk, epoch, genesis }` of the seat's account) checks the seat's
+ *  release signature and the statement's context. */
 export function openFromLedger(g, L, { account = null, program, request, seat = null } = {}) {
   if (!g.commit || !g.seal || !g.release) return { stage: !g.commit ? "uncommitted" : !g.seal ? "unsealed" : "unreleased" };
   const statement = g.commit.d.statement;
+  const context = contextCheck(g, L, { program, request, genesis: seat?.genesis ?? null });
   const buf = rebuildBuffer(g, L);
   const respCommit = account ? account.head.RESP_COMMIT : null;
   const checks = releaseChecks({
@@ -115,7 +136,7 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   });
   const statementDigest = keccak256(g.commit.d.statementBytes);
   const t = tile(buf.bytes);
-  if (t.error) return { stage: "released", statement, statementDigest, checks, buffer: buf, error: `the buffer does not tile: ${t.error}` };
+  if (t.error) return { stage: "released", statement, statementDigest, context, checks, buffer: buf, error: `the buffer does not tile: ${t.error}` };
   // The seat's release signature, over R and the record count as computed here: if it verifies, these
   // are the bytes the seat released on, whether or not the account that stored R still exists.
   let jorts = null;
@@ -134,5 +155,5 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   const suiteOk = statement.suite === 0x1303;
   const nRecords = t.records.length;
   const accountOk = account ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), n: account.head.N_RECORDS === nRecords } : null;
-  return { stage: "released", statement, statementDigest, checks, buffer: buf, records: t.records, opened, http, suiteOk, nRecords, accountOk, jorts, program, request, check, shape };
+  return { stage: "released", statement, statementDigest, context, checks, buffer: buf, records: t.records, opened, http, suiteOk, nRecords, accountOk, jorts, program, request, check, shape };
 }

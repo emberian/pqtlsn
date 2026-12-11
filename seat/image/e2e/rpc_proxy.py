@@ -9,9 +9,9 @@ The control file (JSON, read again on every request, so a harness flips a proxy'
 runs) says what this provider does:
 
   {"mode": "honest"}   forward every call to --upstream;
-  {"mode": "lie"}      forward, but a request account (data opening with b"PQSLREQ") that is
-                       committed comes back with a statement digest nobody committed (0x66 * 32):
-                       a forged commitment;
+  {"mode": "lie"}      forward, but a request account (its layout's magic) that is committed
+                       comes back with a statement digest nobody committed (0x66 * 32): a forged
+                       commitment;
   {"mode": "mitm"}     present --rogue-cert, a certificate under a CA the seat does not pin (the
                        host intercepting TLS); calls are forwarded, but a pinned client never gets
                        that far;
@@ -38,8 +38,13 @@ import threading
 import time
 import urllib.request
 
-REQ_MAGIC = b"PQSLREQ"
-STATE, STATEMENT_DIGEST, COMMITTED = 8, 216, 2
+# The request account's magic, offsets and state from the wire crate's generated layouts
+# (explorer/layouts.json, `cargo run -q -p pqtlsn-sol-wire --example layouts -- --json`).
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "explorer", "layouts.json")) as _f:
+    _L = json.load(_f)
+_AT = {f["name"]: f["at"] for f in _L["request_head"]["fields"]}
+REQ_MAGIC = _L["magic"]["request"].encode()
+STATE, STATEMENT_DIGEST, COMMITTED = _AT["STATE"], _AT["STATEMENT_DIGEST"], _L["states"]["COMMITTED"]
 
 
 def main():

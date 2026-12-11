@@ -342,12 +342,22 @@ def account(addr, url=None, commitment="confirmed"):
     return None if v is None else base64.b64decode(v["data"][0])
 
 
+# The request account's magic, state offset and state names from the wire crate's generated layouts
+# (explorer/layouts.json, `cargo run -q -p pqtlsn-sol-wire --example layouts -- --json`).
+with open(os.path.join(REPO, "explorer", "layouts.json")) as _f:
+    _L = json.load(_f)
+REQUEST_MAGIC = _L["magic"]["request"].encode()
+REQUEST_STATE_AT = next(f["at"] for f in _L["request_head"]["fields"] if f["name"] == "STATE")
+STATES = {v: n for n, v in _L["states"].items()}
+
+
 def request_state(addr, url=None):
     d = account(addr, url)
-    return None if d is None else d[8]
-
-
-STATES = {0: "OPEN", 1: "CLAIMED", 2: "COMMITTED", 3: "RELEASED", 4: "FULFILLED", 5: "UNANSWERED", 6: "NO_ANSWER", 7: "EXPIRED"}
+    if d is None:
+        return None
+    if d[:8] != REQUEST_MAGIC:
+        raise RuntimeError(f"{addr}: not a {REQUEST_MAGIC.decode()} request account (magic {d[:8]!r})")
+    return d[REQUEST_STATE_AT]
 
 
 def pda(program, *seeds):

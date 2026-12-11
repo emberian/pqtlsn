@@ -57,7 +57,8 @@ export function verify(pk, digest, sig) {
 }
 
 /** The digest a seat signs to release: Keccak-256(domain ‖ program ‖ request ‖ statement digest ‖
- *  R ‖ n_records (4, LE) ‖ masked) (`pqtlsn_sol_wire::release::SeatRelease::digest`). */
+ *  R ‖ n_records (4, LE) ‖ masked) (`pqtlsn_sol_wire::release::SeatRelease::digest`), the statement
+ *  digest Keccak-256 of the `pqtlsn/statement` bytes `Commit` carried. */
 export function releaseDigest(domain, { program, request, statementDigest, respCommit, nRecords, masked }) {
   const n = new Uint8Array(4);
   new DataView(n.buffer).setUint32(0, nRecords, true);

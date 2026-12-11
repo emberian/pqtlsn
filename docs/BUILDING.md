@@ -17,7 +17,7 @@ Everything below runs against a local validator; the same programs are on devnet
 | `sol/consumer` | as a template to copy | an example consumer program: pins a server, a template, a query and a seat, asks by CPI, reads the answer with no CPI. |
 | `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the CLI below. |
 | `pqtlsn` (the `pqtlsn-cli` crate) | as a tool | the prover, the notary and seat daemons, receipts, `verify`, `pqtlsn prove` (a requester's whole run in one command), `pqtlsn bridge` (the page drives it), `pqtlsn prover-daemon` (a pool prover); operators read [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) and [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md). |
-| receipts (`pqtlsn-receipt/2`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
+| receipts (`pqtlsn-receipt/3`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
 
 ### How you will know a layout changed
 
@@ -25,7 +25,8 @@ Everything below runs against a local validator; the same programs are on devnet
   requests, `PQSLSEA2` seats, and the example consumer's `PQSLCON6`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
-- The statement carries its version in its tag (`sol-pqtlsn/C/v6`), and each hash has a versioned domain.
+- The notary's statement carries its tag and version (`pqtlsn/statement`, version 1) and its kind, and each hash has
+  a versioned domain.
 - Instruction data has no version byte. An instruction whose meaning changes gets a new tag, and a retired tag
   is never reused (`ix.rs` lists the retired ones).
 - `docs/LAYOUTS.md` changes in the same commit as the layout. Watching that file is enough.

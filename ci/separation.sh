@@ -1,19 +1,53 @@
 #!/usr/bin/env bash
 # The notary's workspace (/Cargo.toml) has no path into sol-pqtlsn: no package of the sol side, no
 # Solana crate, no manifest under sol/. With a release binary built, it also names none of them.
-# Usage: ci/separation.sh [path/to/target/release/pqtlsn]
+#
+# Usage: ci/separation.sh [-p PACKAGE]... [path/to/target/release/pqtlsn]
+#
+# Without -p the whole workspace is held to it. With -p, the normal and build dependency closure
+# of each PACKAGE named (on every target platform; dev-dependencies are a test's, not the
+# package's) is held to it, so one crate can be kept separate while another is not yet.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+packages=()
+binary=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p) [ $# -ge 2 ] || { echo "-p needs a package name" >&2; exit 2; }; packages+=("$2"); shift 2 ;;
+        -*) echo "unknown option $1" >&2; exit 2 ;;
+        *) binary=$1; shift ;;
+    esac
+done
 bad=$(cargo metadata --format-version 1 --locked | python3 -c '
 import json, re, sys
 m = json.load(sys.stdin)
 sol = m["workspace_root"] + "/sol/"
-for p in m["packages"]:
-    if re.match(r"^(pqtlsn-sol|pqtlsn-attest$|pqtlsn-sbf-crypto$|solana-|pinocchio)", p["name"]) or p["manifest_path"].startswith(sol):
-        print(p["name"], p["manifest_path"])')
-if [ -n "$bad" ]; then echo "the notary workspace reaches the sol side:"; echo "$bad"; exit 1; fi
-if [ $# -gt 0 ]; then
-    n=$(strings "$1" | grep -ciE 'solana|sol-pqtlsn|jorts|lamport' || true)
-    if [ "$n" != 0 ]; then echo "$1 names the sol side $n times:"; strings "$1" | grep -iE 'solana|sol-pqtlsn|jorts|lamport' | head; exit 1; fi
+by_id = {p["id"]: p for p in m["packages"]}
+def banned(p):
+    return re.match(r"^(pqtlsn-sol|pqtlsn-attest$|pqtlsn-sbf-crypto$|solana-|pinocchio)", p["name"]) or p["manifest_path"].startswith(sol)
+roots = sys.argv[1:]
+if not roots:
+    reach = list(by_id)
+else:
+    members = {by_id[i]["name"]: i for i in m["workspace_members"]}
+    missing = [r for r in roots if r not in members]
+    if missing:
+        print("no workspace package named", *missing)
+        sys.exit(0)
+    deps = {n["id"]: [d["pkg"] for d in n["deps"] if any(k["kind"] in (None, "build") for k in d["dep_kinds"])] for n in m["resolve"]["nodes"]}
+    reach, todo = set(), [members[r] for r in roots]
+    while todo:
+        i = todo.pop()
+        if i not in reach:
+            reach.add(i)
+            todo.extend(deps.get(i, []))
+for i in sorted(reach):
+    p = by_id[i]
+    if banned(p):
+        print(p["name"], p["manifest_path"])' "${packages[@]+"${packages[@]}"}")
+if [ -n "$bad" ]; then echo "the notary side reaches the sol side${packages[*]+ (${packages[*]})}:"; echo "$bad"; exit 1; fi
+if [ -n "$binary" ]; then
+    n=$(strings "$binary" | grep -ciE 'solana|sol-pqtlsn|jorts|lamport' || true)
+    if [ "$n" != 0 ]; then echo "$binary names the sol side $n times:"; strings "$binary" | grep -iE 'solana|sol-pqtlsn|jorts|lamport' | head; exit 1; fi
 fi
-echo "separation: ok"
+echo "separation: ok${packages[*]+ (${packages[*]})}"

@@ -1,4 +1,4 @@
-// A chain-ordered session with the seat in this tab (page.js loads this for `?chain=1`):
+// A deferred-release session for a request account, with the seat in this tab (page.js loads this for `?chain=1`):
 //
 // 1. The seat makes its keys here (a fresh Jorts Everyday80 key, in memory only).
 // 2. "Create seat": the user's Solana key (a Wallet Standard wallet, or a throwaway key made here

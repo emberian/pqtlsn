@@ -3,7 +3,7 @@
 //! correct) and, when it is, the record's last plaintext byte and, for a 3-byte inner plaintext, its
 //! two alert bytes. Nothing else: not `r`, not `s`, not the tag. The server write key and IV are
 //! carried wires (kept from the stage that derives them); the ciphertext and the received tag are
-//! public to both (the prover shows them; they are public on-chain anyway).
+//! public to both (the prover shows them; the application it commits them to may publish them anyway).
 //!
 //! Per record, with `p = 2^130 - 5` and `k` Poly1305 blocks:
 //! 1. **Key block** ([`key_block_stage`]): ChaCha20 block 0 gives the clamped `r` and `s`; the prover
@@ -541,21 +541,21 @@ pub enum Refusal {
     /// Record `.0` is an alert other than `close_notify` (level, description), or an alert record
     /// that is not exactly two bytes.
     Alert(usize, u8, u8),
-    /// Record `.0` has a content type the program refuses.
+    /// Record `.0` has a content type the rule refuses.
     ContentType(usize, u8),
     /// The policy requires `close_notify` and the stream did not end in one.
     NoCloseNotify,
 }
 
 /// The prover's commit rule over the checked records: how many to commit (through the first
-/// `close_notify`), or why not to commit at all. Record by record it is the program's own rule
-/// (`pqtlsn_sol_wire::account::request::rule_step`, which `Open` applies to what was committed
-/// under a request's `CHECK`): every committed record passes its tag; each is handshake (22) or
-/// application data (23), except that the last may be `close_notify` (21, a 3-byte inner plaintext
-/// with description 0); none is padded; under `require_close_notify` the last is `close_notify`.
-/// A committed record that breaks it is then the submitter's deviation (`FAULTED`).
+/// `close_notify`), or why not to commit at all. Record by record it is the rule
+/// ([`pqtlsn_wire::check::step`]) an application that opens what was committed applies to it:
+/// every committed record passes its tag; each is handshake (22) or application data (23), except
+/// that the last may be `close_notify` (21, a 3-byte inner plaintext with description 0); none is
+/// padded; under `require_close_notify` the last is `close_notify`. A committed record that breaks
+/// it is then the committer's deviation.
 pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_notify: bool) -> std::result::Result<usize, Refusal> {
-    use pqtlsn_sol_wire::account::request::{faulted, rule_refusal, rule_step, RULE_CLOSED};
+    use pqtlsn_wire::check::{refusal, step, ALERT, BAD_TAG, CLOSED, PADDED};
     if records.len() != verdicts.len() {
         // A verdict per record, or nothing is known of the ones without.
         return Err(Refusal::BadTag(records.len().min(verdicts.len())));
@@ -564,14 +564,14 @@ pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_noti
     for (i, (rec, v)) in records.iter().zip(verdicts).enumerate() {
         // The inner plaintext is the record less its header and tag.
         let close_notify = v.last == 21 && rec.len() == 5 + 3 + 16 && v.alert[1] == 0;
-        rule = rule_step(rule, u32::try_from(i).unwrap_or(u32::MAX), v.pass, v.last, close_notify);
-        match rule_refusal(rule) {
-            0 if rule & RULE_CLOSED != 0 => return Ok(i + 1),
+        rule = step(rule, u32::try_from(i).unwrap_or(u32::MAX), v.pass, v.last, close_notify);
+        match refusal(rule) {
+            0 if rule & CLOSED != 0 => return Ok(i + 1),
             0 => {}
-            faulted::BAD_TAG => return Err(Refusal::BadTag(i)),
-            faulted::PADDED => return Err(Refusal::Padded(i)),
-            faulted::ALERT => return Err(Refusal::Alert(i, v.alert[0], v.alert[1])),
-            // A content type the program refuses (after a `close_notify` nothing is reached: the
+            BAD_TAG => return Err(Refusal::BadTag(i)),
+            PADDED => return Err(Refusal::Padded(i)),
+            ALERT => return Err(Refusal::Alert(i, v.alert[0], v.alert[1])),
+            // A content type the rule refuses (after a `close_notify` nothing is reached: the
             // rule commits through it).
             _ => return Err(Refusal::ContentType(i, v.last)),
         }

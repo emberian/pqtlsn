@@ -13,10 +13,8 @@ fault-injection = ["pqtlsn-crypto/fault-injection"]
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 pqtlsn-tls = { path = "../pqtlsn-tls" }
-# The notary's byte layouts (Keccak trait, records, Merkle).
+# The notary's bytes: the statement, records, Merkle, the table of combinations, the check's rule.
 pqtlsn-wire = { path = "../pqtlsn-wire" }
-# The statement and the table of combinations, until they move into pqtlsn-wire (split stage 3).
-pqtlsn-sol-wire = { path = "../../sol/wire" }
 zeroize = { workspace = true }
 
 # The signer daemon (src/signer.rs): the connecting process's uid from the kernel (SO_PEERCRED)

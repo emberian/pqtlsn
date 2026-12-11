@@ -1352,6 +1352,7 @@ impl Seat {
     ) -> Result<pqtlsn_sol_seat::chain::ChainSeat, String> {
         let (poll, timeout, min_seat_fee) = chain_service(ch)?;
         Ok(pqtlsn_sol_seat::chain::ChainSeat {
+            kind: pqtlsn_sol_wire::policy::SeatKind::Attested,
             view: self.view.clone() as Arc<dyn ChainView>,
             poll,
             timeout,

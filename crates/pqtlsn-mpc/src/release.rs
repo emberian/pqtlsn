@@ -1,10 +1,10 @@
 //! The seam between a session and the application that defers its release.
 //!
-//! Under [`ReleaseOrder::Relayed`] the seats sign the statement and hand their shares to the
-//! prover ([`crate::quorum`]); nothing here is used. Under deferred release
-//! ([`ReleaseOrder::ChainOrdered`]) an application fixes the response commitment somewhere the
-//! seat can read it, and the seat releases its share there instead: the notary knows that only as
-//! three hooks, which this module names. A seat holds a [`DeferredSeat`] (one per seat process:
+//! Under [`pqtlsn_wire::table::Release::Relayed`] the seats sign the statement and hand their
+//! shares to the prover ([`crate::quorum`]); nothing here is used. Under deferred release
+//! ([`pqtlsn_wire::table::Release::Deferred`], the statement's kind 2) an application fixes the
+//! response commitment somewhere the seat can read it, and the seat releases its share there
+//! instead: the notary knows that only as three hooks, which this module names. A seat holds a [`DeferredSeat`] (one per seat process:
 //! [`crate::remote::NotaryLimits::deferred`], or [`crate::session::SessionParty::set_deferred_seat`]
 //! in process); the prover holds a [`DeferredProver`]. A deferred session without the one its
 //! side needs is refused before any work.
@@ -12,13 +12,14 @@
 //! The hooks are handed the statement message ([`crate::quorum::SignedMessage`]: the statement
 //! and the preimage of its digests), the bytes a seat signs. What the application fixes and
 //! releases for is its [`crate::quorum::statement_digest`]; its signed part
-//! ([`crate::quorum::signed_part`]) is the statement itself.
+//! ([`crate::quorum::signed_part`]) is the statement itself. The statement binds the application
+//! only through [`Config::context`], 32 bytes the session signs and never interprets: an
+//! application that needs more of itself in the signature hashes it into the context.
 //!
 //! [`Ledger`] is an application that fixes commitments and holds releases in memory: the seam's
 //! reference behaviour, which the session tests run against.
 
 use crate::error::{MpcError, Result};
-pub use crate::quorum::ReleaseOrder;
 use crate::session::Config;
 use pqtlsn_crypto::keccak::sha3_256;
 use std::collections::HashMap;
@@ -75,8 +76,6 @@ pub trait SeatHold: Send {
     /// Whether these response records could be committed at all (asked before the response check
     /// works on them).
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool;
-    /// The 96 bytes the statement carries after its context (the application's binding of it).
-    fn binding(&self) -> Result<[u8; 96]>;
     /// `message` is the statement message this seat computed itself and was asked to sign.
     /// Returns once the commitment to the response for exactly this statement is fixed where the
     /// application fixes it. Until it returns the seat opens no input and signs nothing.
@@ -97,8 +96,6 @@ pub trait DeferredProver: Send + Sync {
     fn request(&self, cfg: &Config, template: &[u8; 32]) -> Result<()>;
     /// As [`SeatHold::response_admissible`].
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool;
-    /// As [`SeatHold::binding`], for the session `cfg`.
-    fn binding(&self, cfg: &Config) -> Result<[u8; 96]>;
     /// Fix the commitment to `records` for the statement message `message` and open the pad to
     /// it (`pad`, `salt` open the statement's pad commitment, [`crate::quorum::pad_commitment`]);
     /// return once the seat can see it.
@@ -232,10 +229,6 @@ impl SeatHold for LedgerHold {
         !records.is_empty()
     }
 
-    fn binding(&self) -> Result<[u8; 96]> {
-        Ok([0; 96])
-    }
-
     fn committed(&mut self, message: &[u8]) -> Result<()> {
         let digest = statement_digest(message)?;
         let start = pqtlsn_crypto::platform::Instant::now();
@@ -291,13 +284,9 @@ impl DeferredProver for LedgerProver {
         !records.is_empty()
     }
 
-    fn binding(&self, _cfg: &Config) -> Result<[u8; 96]> {
-        Ok([0; 96])
-    }
-
     fn commit(&self, message: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()> {
         let m = crate::quorum::SignedMessage::parse(message)?;
-        if crate::quorum::pad_commitment(pad, salt) != m.statement.pad_commitment {
+        if m.statement.pad_commit() != Some(crate::quorum::pad_commitment(pad, salt)) {
             return Err(MpcError::Refused("the pad does not open the statement's pad commitment"));
         }
         let digest = statement_digest(message)?;

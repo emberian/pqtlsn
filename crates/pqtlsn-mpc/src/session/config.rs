@@ -1,9 +1,8 @@
 //! A session's configuration: who takes part ([`Mode`]), how the stages are
 //! evaluated ([`Engine`]), and [`Config::check`]: its parameters, and its combination of
-//! settings as the one table every component shares decides it ([`pqtlsn_sol_wire::combos`]).
+//! settings as the notary's table decides it ([`pqtlsn_wire::table`]).
 
 use super::*;
-use pqtlsn_sol_wire::combos;
 
 /// Who holds the client's secrets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -129,21 +128,22 @@ pub struct Config {
     /// holds the connection, and the server received a prefix of the request records.
     pub wire_seat: Option<usize>,
     /// When the seats release `SATS_0`: after a certificate on a statement naming the response
-    /// they saw relayed ([`ReleaseOrder::Relayed`], default), or after each sees the response
-    /// commitment on a Solana cluster for the request account [`Config::context`]
-    /// ([`ReleaseOrder::ChainOrdered`], [`crate::chain`]). Named in the signed statement.
-    pub release: ReleaseOrder,
+    /// they saw relayed ([`table::Release::Relayed`], default), or after an application fixed the
+    /// response commitment for the statement ([`table::Release::Deferred`], [`crate::release`]).
+    /// Named in the signed statement's kind.
+    pub release: table::Release,
     /// Whether the prover and the seat check the server's records in the computation before the
     /// prover commits ([`crate::respcheck`]): every record's tag, its content type, and under
-    /// [`ResponseCheck::TagsAndClose`] a final `close_notify`. Chain-ordered, two parties,
-    /// `TLS_CHACHA20_POLY1305_SHA256`. Default [`ResponseCheck::Off`]; a request account may require it.
+    /// [`ResponseCheck::TagsAndClose`] a final `close_notify`. Deferred, two parties,
+    /// `TLS_CHACHA20_POLY1305_SHA256`. Default [`ResponseCheck::Off`]; an application may require
+    /// it.
     pub response_check: ResponseCheck,
     /// When the session learns what it is for ([`BindAt`]). Default [`BindAt::Hello`].
     pub bind: BindAt,
 }
 
-/// When a session is bound to what it is for: the application context (under chain order the
-/// request account), the server, the request template and the response check.
+/// When a session is bound to what it is for: the application context, the server, the request
+/// template and the response check.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BindAt {
     /// Before anything runs: the configuration and the hello name them and the session id hashes
@@ -174,12 +174,12 @@ impl BindAt {
 /// and statement made after it names these values and the prepared session they were given to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
-    /// [`Config::context`]: under chain order the request account.
+    /// [`Config::context`].
     pub context: [u8; 32],
     /// [`pqtlsn_tls::request::template_digest`] of the one request this session will encrypt.
     pub template: [u8; 32],
     /// The release order, which must be the one the session was prepared under.
-    pub release: ReleaseOrder,
+    pub release: table::Release,
     /// [`Config::response_check`].
     pub response_check: ResponseCheck,
     pub server_name: String,
@@ -212,7 +212,7 @@ impl Binding {
         let this = Self {
             context: b[1..33].try_into().ok()?,
             template: b[33..65].try_into().ok()?,
-            release: ReleaseOrder::from_byte(b[65])?,
+            release: table::Release::from_byte(b[65])?,
             response_check: ResponseCheck::from_byte(b[66])?,
             server_name,
         };
@@ -266,7 +266,7 @@ impl Config {
             rho: crate::triple::RHO,
             request_split: RequestSplit::Joint,
             wire_seat: None,
-            release: ReleaseOrder::Relayed,
+            release: table::Release::Relayed,
             response_check: ResponseCheck::Off,
             bind: BindAt::Hello,
         }
@@ -278,44 +278,40 @@ impl Config {
         self.wire_seat.map_or(crate::relay::RequestBinding::Prover, crate::relay::RequestBinding::Seat)
     }
 
-    /// The configuration on the axes of the one table of combinations
-    /// ([`pqtlsn_sol_wire::combos::Session`]).
+    /// The configuration on the axes of the notary's table ([`pqtlsn_wire::table::Session`]).
     #[must_use]
-    pub fn axes(&self) -> combos::Session {
-        combos::Session {
+    pub fn axes(&self) -> table::Session {
+        table::Session {
             engine: match self.engine {
-                Engine::Authenticated => combos::Engine::Authenticated,
-                Engine::Asymmetric => combos::Engine::Asymmetric,
-                Engine::Resumption => combos::Engine::Resumption,
+                Engine::Authenticated => table::Engine::Authenticated,
+                Engine::Asymmetric => table::Engine::Asymmetric,
+                Engine::Resumption => table::Engine::Resumption,
             },
             suite: match self.suite {
-                CipherSuite::Aes128GcmSha256 => combos::Suite::Aes128GcmSha256,
-                CipherSuite::Aes256GcmSha384 => combos::Suite::Aes256GcmSha384,
-                CipherSuite::ChaCha20Poly1305Sha256 => combos::Suite::ChaCha20Poly1305Sha256,
+                CipherSuite::Aes128GcmSha256 => table::Suite::Aes128GcmSha256,
+                CipherSuite::Aes256GcmSha384 => table::Suite::Aes256GcmSha384,
+                CipherSuite::ChaCha20Poly1305Sha256 => table::Suite::ChaCha20Poly1305Sha256,
             },
             group: match self.group {
-                NamedGroup::MlKem768 => combos::Group::MlKem768,
-                NamedGroup::MlKem1024 => combos::Group::MlKem1024,
-                NamedGroup::X25519MlKem768 => combos::Group::X25519MlKem768,
+                NamedGroup::MlKem768 => table::Group::MlKem768,
+                NamedGroup::MlKem1024 => table::Group::MlKem1024,
+                NamedGroup::X25519MlKem768 => table::Group::X25519MlKem768,
             },
             parties: match self.mode {
-                Mode::TwoParty => combos::Parties::TwoParty,
-                Mode::Quorum { .. } => combos::Parties::Quorum,
+                Mode::TwoParty => table::Parties::TwoParty,
+                Mode::Quorum { .. } => table::Parties::Quorum,
             },
-            split: combos::Split::from_byte(self.request_split.id()).expect("every request split has its byte in the table"),
-            binding: if self.wire_seat.is_some() { combos::Binding::Seat } else { combos::Binding::Prover },
-            release: match self.release {
-                ReleaseOrder::Relayed => combos::Release::Relayed,
-                ReleaseOrder::ChainOrdered => combos::Release::ChainOrdered,
-            },
+            split: table::Split::from_byte(self.request_split.id()).expect("every request split has its byte in the table"),
+            binding: if self.wire_seat.is_some() { table::Binding::Seat } else { table::Binding::Prover },
+            release: self.release,
             check: match self.response_check {
-                ResponseCheck::Off => combos::Check::Off,
-                ResponseCheck::Tags => combos::Check::Tags,
-                ResponseCheck::TagsAndClose => combos::Check::TagsAndClose,
+                ResponseCheck::Off => table::Check::Off,
+                ResponseCheck::Tags => table::Check::Tags,
+                ResponseCheck::TagsAndClose => table::Check::TagsAndClose,
             },
             bind: match self.bind {
-                BindAt::Hello => combos::BindAt::Hello,
-                BindAt::Message => combos::BindAt::Message,
+                BindAt::Hello => table::BindAt::Hello,
+                BindAt::Message => table::BindAt::Message,
             },
         }
     }
@@ -359,18 +355,18 @@ impl Config {
     }
 
     /// The rule of the table of combinations that refuses this configuration, if one does
-    /// ([`combos::session`]): the seat's hello sends its name, so the prover reports the rule's
+    /// ([`table::session`]): the seat's hello sends its name, so the prover reports the rule's
     /// message.
     #[must_use]
-    pub fn refused_by(&self) -> Option<combos::Rule> {
-        combos::session(&self.axes()).err()
+    pub fn refused_by(&self) -> Option<table::Rule> {
+        table::session(&self.axes()).err()
     }
 
     /// Everything a configuration is refused for by itself, checked before anything runs by every
     /// entry point ([`Session::unprepared`], [`crate::remote`] on both sides, [`crate::mesh`]):
     /// its parameters ([`Config::check_parameters`]), then its combination of settings, which is
-    /// not decided here but by the one table every component shares ([`combos::session`]; the
-    /// reasons for each rule are with the rule there).
+    /// not decided here but by the notary's table ([`table::session`]; the reasons for each rule
+    /// are with the rule there).
     ///
     /// # Errors
     ///
@@ -411,5 +407,5 @@ impl Config {
 /// credential (review F2; `tests/realistic.rs`, `a_two_party_split_is_refused`).
 #[must_use]
 pub fn split_allowed(cfg: &Config) -> bool {
-    !matches!(cfg.refused_by(), Some(combos::Rule::SeatTailOneSeat | combos::Rule::SeatTailUnnamedSeat))
+    !matches!(cfg.refused_by(), Some(table::Rule::SeatTailOneSeat | table::Rule::SeatTailUnnamedSeat))
 }

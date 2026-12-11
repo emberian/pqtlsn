@@ -1,6 +1,6 @@
 //! `pqtlsn-sol`: submit sol-pqtlsn transactions to a validator.
 //!
-//! A prover's session directory holds `statement.bin` (482 B, `STATEMENT_LEN`), `resp_records.bin` (the response
+//! A prover's session directory holds `statement.bin` (the `pqtlsn/statement` kind 2, 355 B), `resp_records.bin` (the response
 //! records as sent on the wire, `header || ciphertext || tag` each) and `pad.bin` (the pad on the
 //! released secret and its salt, 32 + 32 B). The seat's release file is
 //! `masked (32) || Jorts Everyday80 signature (868)`, `masked` being `SATS_0 xor pad` and the
@@ -112,9 +112,9 @@ use pqtlsn_sol_client::{
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::account::seat as st;
-use pqtlsn_sol_wire::statement::Statement;
 use pqtlsn_wire::digest;
 use pqtlsn_wire::records::split;
+use pqtlsn_wire::statement::{Kind, Statement};
 use solana_address::Address;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
@@ -271,9 +271,11 @@ fn records(buf: &[u8]) -> Res<Vec<Vec<u8>>> {
 fn commit(a: &Args) -> Res<()> {
     let c = Ctx::new(a)?;
     let dir = PathBuf::from(a.get("session")?);
-    let st: [u8; pqtlsn_sol_wire::statement::STATEMENT_LEN] =
-        read(&dir, "statement.bin")?.try_into().map_err(|_| format!("statement.bin is not {} bytes", pqtlsn_sol_wire::statement::STATEMENT_LEN))?;
+    let st = read(&dir, "statement.bin")?;
     let statement = Statement::from_bytes(&st).map_err(|e| format!("statement.bin: {e:?}"))?;
+    if statement.kind() != Kind::SharedDeferred {
+        return Err(format!("statement.bin is a {:?} statement: the program commits a deferred one", statement.kind()));
+    }
     let buf = read(&dir, "resp_records.bin")?;
     records(&buf)?;
     let req = a.addr("request")?;
@@ -291,7 +293,7 @@ fn commit(a: &Args) -> Res<()> {
     // until the seal.
     let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
     let ours = d.get(rq::SUBMITTER..rq::SUBMITTER + 32) == Some(me.as_ref())
-        && d.get(rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32) == Some(&statement.digest(&Keccak256)[..]);
+        && d.get(rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32) == Some(&pqtlsn_wire::Keccak::hash(&Keccak256, &st)[..]);
     if ours && d.get(rq::SEALED).is_some_and(|s| *s != 0) {
         println!("commit: this statement is already committed and sealed");
         return Ok(());

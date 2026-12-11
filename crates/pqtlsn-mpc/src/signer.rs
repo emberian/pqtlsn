@@ -2,8 +2,8 @@
 //!
 //! A seat uses its identity key twice: to authenticate its sealed links
 //! ([`crate::net::Net::secure_links`], context `pqtlsn/link/v1`) and to sign the statement
-//! ([`crate::quorum::signed_message`], context [`crate::quorum::STATEMENT_CONTEXT`]). Every use goes
-//! through [`Identity`]. In a deployment the serving process holds a [`RemoteSigner`], and the key
+//! ([`crate::quorum::signed_message`], context [`pqtlsn_wire::statement::MLDSA_CONTEXT`]). Every
+//! use goes through [`Identity`]. In a deployment the serving process holds a [`RemoteSigner`], and the key
 //! lives in a small [`Signer`] process reached over a Unix socket ([`serve_signer`]).
 //!
 //! What this protects, and what it does not:
@@ -34,11 +34,12 @@
 //! permissions alone (there is no safe `getpeereid` binding in the workspace's dependencies).
 
 use crate::error::{MpcError, Result};
-use crate::quorum::{SignedMessage, STATEMENT_CONTEXT};
+use crate::quorum::SignedMessage;
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::{hex, parse_hex_array};
+use pqtlsn_wire::statement::MLDSA_CONTEXT;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -162,7 +163,7 @@ impl Signer {
             }
             return Ok(self.key.sign(message, ctx, &mut Prg::from_os()));
         }
-        if ctx != STATEMENT_CONTEXT {
+        if ctx != MLDSA_CONTEXT {
             return Err(MpcError::Refused("the signer signs links and statements only"));
         }
         self.admit(message, true)?;
@@ -419,19 +420,18 @@ mod tests {
             suite: CipherSuite::ChaCha20Poly1305Sha256,
             time_unix,
             server_name: server.to_string(),
-            hello_hash: vec![1; 32],
-            handshake_hash: vec![2; 32],
-            server_handshake_traffic_secret: vec![3; 32],
             server_key: [4; 32],
             req_commit: [5; 32],
-            resp_ciphertext_commit: [resp; 32],
             sats_commitment: [7; 32],
-            pad_commitment: [0; 32],
             seat_keys: [0; 32],
             request_template: [8; 32],
             context: [0; 32],
-            release: crate::quorum::ReleaseOrder::Relayed,
-            chain: crate::quorum::ChainBinding::default(),
+            part: crate::quorum::Part::Shared {
+                hello_hash: vec![1; 32],
+                handshake_hash: vec![2; 32],
+                server_handshake_traffic_secret: vec![3; 32],
+                release: pqtlsn_wire::statement::Release::Relayed { resp_commit: [resp; 32] },
+            },
         }
     }
 
@@ -485,15 +485,15 @@ mod tests {
 
         let now = unix_now();
         let m1 = message(1, &statement("a.test", now, 6));
-        let sig = remote.sign(&m1, STATEMENT_CONTEXT).unwrap();
-        assert!(mldsa::verify(&remote.public_key(), crate::quorum::signed_part(&m1).unwrap(), STATEMENT_CONTEXT, &sig));
-        remote.sign(&m1, STATEMENT_CONTEXT).unwrap();
+        let sig = remote.sign(&m1, MLDSA_CONTEXT).unwrap();
+        assert!(mldsa::verify(&remote.public_key(), crate::quorum::signed_part(&m1).unwrap(), MLDSA_CONTEXT, &sig));
+        remote.sign(&m1, MLDSA_CONTEXT).unwrap();
         let m1b = message(1, &statement("a.test", now, 99));
-        assert_eq!(remote.sign(&m1b, STATEMENT_CONTEXT).unwrap_err(), MpcError::Refused("the signer refused"));
-        assert!(signer.decide(&m1b, STATEMENT_CONTEXT).is_err());
-        assert!(remote.sign(&message(2, &statement("b.test", now, 6)), STATEMENT_CONTEXT).is_err());
-        assert!(remote.sign(&message(3, &statement("a.test", now - 3600, 6)), STATEMENT_CONTEXT).is_err());
-        assert!(remote.sign(b"not a statement at all", STATEMENT_CONTEXT).is_err());
+        assert_eq!(remote.sign(&m1b, MLDSA_CONTEXT).unwrap_err(), MpcError::Refused("the signer refused"));
+        assert!(signer.decide(&m1b, MLDSA_CONTEXT).is_err());
+        assert!(remote.sign(&message(2, &statement("b.test", now, 6)), MLDSA_CONTEXT).is_err());
+        assert!(remote.sign(&message(3, &statement("a.test", now - 3600, 6)), MLDSA_CONTEXT).is_err());
+        assert!(remote.sign(b"not a statement at all", MLDSA_CONTEXT).is_err());
 
         // A restarted signer remembering the session from its journal:
         // one_signer_per_journal_and_a_restart_remembers.
@@ -515,12 +515,12 @@ mod tests {
         let (m1, m1b) = (message(1, &statement("a.test", now, 6)), message(1, &statement("a.test", now, 99)));
         let first = Signer::new(key(), policy.clone(), Some(&journal)).unwrap();
         assert!(Signer::new(key(), policy.clone(), Some(&journal)).is_err(), "a second live signer on the journal");
-        assert!(first.decide(&m1, STATEMENT_CONTEXT).is_ok());
+        assert!(first.decide(&m1, MLDSA_CONTEXT).is_ok());
         drop(first);
         assert!(Signer::new(mldsa::SigningKey::from_seed(&[4; 32]), policy.clone(), Some(&journal)).is_err(), "another key's journal");
         let again = Signer::new(key(), policy, Some(&journal)).unwrap();
-        assert!(again.decide(&m1b, STATEMENT_CONTEXT).is_err());
-        assert!(again.decide(&m1, STATEMENT_CONTEXT).is_ok());
+        assert!(again.decide(&m1b, MLDSA_CONTEXT).is_err());
+        assert!(again.decide(&m1, MLDSA_CONTEXT).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -555,7 +555,7 @@ mod tests {
         assert!(remote.extension(17, &m1).is_ok());
         assert!(remote.extension(17, &message(2, &statement("b.test", now, 6))).is_err(), "a server outside the policy");
         assert!(remote.extension(17, &message(1, &statement("a.test", now, 7))).is_err(), "a second statement for the session");
-        assert!(remote.sign(&message(1, &statement("a.test", now, 7)), STATEMENT_CONTEXT).is_err(), "nor signed by the key");
+        assert!(remote.sign(&message(1, &statement("a.test", now, 7)), MLDSA_CONTEXT).is_err(), "nor signed by the key");
         let plain = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap();
         assert!(handle(&plain, &[16, 1, 2]).starts_with(&[1]), "no extension: refused");
         let _ = std::fs::remove_dir_all(&d);
@@ -581,9 +581,9 @@ mod tests {
             Signer::new(mldsa::SigningKey::from_seed(&[4; 32]), SignerPolicy { statements_per_minute: 2, ..SignerPolicy::default() }, None).unwrap();
         let now = unix_now();
         for sid in 0..2 {
-            capped.decide(&message(sid, &statement("x", now, 1)), STATEMENT_CONTEXT).unwrap();
+            capped.decide(&message(sid, &statement("x", now, 1)), MLDSA_CONTEXT).unwrap();
         }
-        assert_eq!(capped.decide(&message(9, &statement("x", now, 1)), STATEMENT_CONTEXT), Err(MpcError::Refused("statement rate limit")));
+        assert_eq!(capped.decide(&message(9, &statement("x", now, 1)), MLDSA_CONTEXT), Err(MpcError::Refused("statement rate limit")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

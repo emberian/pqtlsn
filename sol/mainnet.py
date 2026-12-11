@@ -95,10 +95,15 @@ READ_ONLY = {
     "getGenesisHash", "getAccountInfo", "getMultipleAccounts", "getMinimumBalanceForRentExemption",
     "getBalance", "getRecentPrioritizationFees", "getPriorityFeeEstimate", "getProgramAccounts", "getSlot",
 }
-# pqtlsn_sol_wire::account::request: the layout's magic and the offsets read here.
-REQUEST_MAGICS = [b"PQSLREQD"]
-REQUEST_STATES = ["OPEN", "CLAIMED", "COMMITTED", "RELEASED", "FULFILLED", "UNANSWERED", "NO_ANSWER", "EXPIRED", "FAULTED"]
-STATE, SETTLED, DEADLINE_SLOT = 8, 13, 448
+# pqtlsn_sol_wire::account::request: the layout's magic, states and the offsets read here, from the
+# wire crate's generated layouts (explorer/layouts.json, `cargo run -q -p pqtlsn-sol-wire --example
+# layouts -- --json`).
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "explorer", "layouts.json")) as _f:
+    _L = json.load(_f)
+_AT = {f["name"]: f["at"] for f in _L["request_head"]["fields"]}
+REQUEST_MAGICS = [_L["magic"]["request"].encode()]
+REQUEST_STATES = [n for n, _ in sorted(_L["states"].items(), key=lambda kv: kv[1])]
+STATE, SETTLED, DEADLINE_SLOT = _AT["STATE"], _AT["SETTLED"], _AT["DEADLINE_SLOT"]
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 

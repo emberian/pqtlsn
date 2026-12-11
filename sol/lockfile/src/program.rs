@@ -11,6 +11,7 @@ use pinocchio::{
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_registry_sentry::{layout::sentry as S, SeatReading};
 use pqtlsn_sol_program::chain::{self, SolKeccak};
+use pqtlsn_sol_token as dregg;
 use pqtlsn_sol_wire::account;
 
 // The panic handler is pqtlsn-sol-program's (linked as a library).
@@ -83,10 +84,10 @@ fn pay_out(
     bump: u8,
     amount: u64,
 ) -> ProgramResult {
-    let dec = chain::dregg_decimals(mint)?;
+    let dec = dregg::dregg_decimals(mint)?;
     let b = [bump];
     let seeds = [Seed::from(L::ESCROW_SEED), Seed::from(att.address().as_ref()), Seed::from(&b[..])];
-    chain::transfer(token, escrow, mint, to, escrow, amount, dec, &[Signer::from(&seeds[..])])
+    dregg::transfer(token, escrow, mint, to, escrow, amount, dec, &[Signer::from(&seeds[..])])
 }
 
 fn create(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -132,7 +133,7 @@ fn create(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let signed = authority.is_some_and(|au| au.is_signer() && upgrade_authority != [0; 32] && au.address().as_array() == &upgrade_authority);
     // The escrow: a DREGG account at ["escrow", attestation], its own authority.
-    chain::dregg_decimals(mint)?;
+    dregg::dregg_decimals(mint)?;
     let (at, bump) = Address::find_program_address(&[L::ESCROW_SEED, att.address().as_ref()], id);
     if escrow.address() != &at || !escrow.owned_by(&pinocchio_system::ID) || escrow.data_len() != 0 {
         return Err(no(refuse::ACCOUNT));
@@ -141,16 +142,16 @@ fn create(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let seeds = [Seed::from(L::ESCROW_SEED), Seed::from(att.address().as_ref()), Seed::from(&b[..])];
     let signer = [Signer::from(&seeds[..])];
     if escrow.lamports() > 0 {
-        let need = Rent::get()?.try_minimum_balance(chain::TOKEN_ACCOUNT_LEN)?;
+        let need = Rent::get()?.try_minimum_balance(dregg::TOKEN_ACCOUNT_LEN)?;
         if escrow.lamports() < need {
             Transfer { from: payer, to: escrow, lamports: need - escrow.lamports() }.invoke()?;
         }
-        Allocate { account: escrow, space: chain::TOKEN_ACCOUNT_LEN as u64 }.invoke_signed(&signer)?;
-        Assign { account: escrow, owner: &chain::TOKEN_2022 }.invoke_signed(&signer)?;
+        Allocate { account: escrow, space: dregg::TOKEN_ACCOUNT_LEN as u64 }.invoke_signed(&signer)?;
+        Assign { account: escrow, owner: &dregg::TOKEN_2022 }.invoke_signed(&signer)?;
     } else {
-        CreateAccount::with_minimum_balance(payer, escrow, chain::TOKEN_ACCOUNT_LEN as u64, &chain::TOKEN_2022, None)?.invoke_signed(&signer)?;
+        CreateAccount::with_minimum_balance(payer, escrow, dregg::TOKEN_ACCOUNT_LEN as u64, &dregg::TOKEN_2022, None)?.invoke_signed(&signer)?;
     }
-    chain::init_token_account(token, escrow, mint, escrow.address())?;
+    dregg::init_token_account(token, escrow, mint, escrow.address())?;
     let now = slot()?;
     let (pk, sk) = (*payer.address().as_array(), *sentry.address().as_array());
     t.write(&mut att.try_borrow_mut()?, &pk, &sk, sentry_program.as_array(), &upgrade_authority, signed, deploy_slot, bump, now).map_err(no)
@@ -188,7 +189,7 @@ fn fill(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let bump = escrow_check(id, att, escrow)?;
     let f = crate::fill(&SolKeccak, &mut att.try_borrow_mut()?, index, &sr, seat_reading.address().as_array(), slot()?).map_err(no)?;
     if f.pay > 0 {
-        chain::check_token_account(requester_token, &sr.requester).map_err(|_| no(refuse::TOKEN))?;
+        dregg::token_account(requester_token, Some(&sr.requester)).map_err(|_| no(refuse::TOKEN))?;
         pay_out(att, escrow, mint, requester_token, token, bump, f.pay)?;
     }
     Ok(())
@@ -201,8 +202,8 @@ fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     crate::Cur(d).end().map_err(no)?;
     escrow_check(id, att, escrow)?;
     let deposit = crate::seal(&mut att.try_borrow_mut()?, slot()?).map_err(no)?;
-    let dec = chain::dregg_decimals(mint)?;
-    chain::transfer(token, payer_token, mint, escrow, payer, deposit, dec, &[])
+    let dec = dregg::dregg_decimals(mint)?;
+    dregg::transfer(token, payer_token, mint, escrow, payer, deposit, dec, &[])
 }
 
 /// The escrow's balance (anything sent to it included), less `keep`, to the payer's DREGG account.
@@ -216,7 +217,7 @@ fn drain(
     bump: u8,
     keep: u64,
 ) -> ProgramResult {
-    chain::check_token_account(payer_token, &a32(att, L::PAYER)?).map_err(|_| no(refuse::TOKEN))?;
+    dregg::token_account(payer_token, Some(&a32(att, L::PAYER)?)).map_err(|_| no(refuse::TOKEN))?;
     let amount = token_amount(escrow)?.saturating_sub(keep);
     if amount == 0 {
         return Ok(());
@@ -251,7 +252,7 @@ fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     drain(att, escrow, payer_token, mint, token, bump, 0)?;
     let b = [bump];
     let seeds = [Seed::from(L::ESCROW_SEED), Seed::from(att.address().as_ref()), Seed::from(&b[..])];
-    chain::close_token_account(token, escrow, payer, escrow, &[Signer::from(&seeds[..])])?;
+    dregg::close_token_account(token, escrow, payer, escrow, &[Signer::from(&seeds[..])])?;
     let lamports = att.lamports();
     payer.set_lamports(payer.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
     att.set_lamports(0);
@@ -407,7 +408,7 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(ProgramError::NotEnoughAccountKeys);
         }
         for (to, owner) in requester_tokens.iter().zip(&out.payees[..out.n_payees]) {
-            chain::check_token_account(to, owner).map_err(|_| no(refuse::TOKEN))?;
+            dregg::token_account(to, Some(owner)).map_err(|_| no(refuse::TOKEN))?;
             pay_out(att, escrow, mint, to, token, bump, out.pay_each)?;
         }
     }

@@ -14,6 +14,7 @@ use pqtlsn_feeds_read::ix::{self, err};
 use pqtlsn_feeds_read::layout::{latest as la, signed as sg, source_key as sk, sponsorship as sp, tally as ta, topic as tp};
 use pqtlsn_feeds_read::{bounty, k, Pda, Terms, View, MAX_KEYS, MAX_SEATS, MAX_VALUE, QUERY_SIZE};
 use pqtlsn_sol_extract::Query;
+use pqtlsn_sol_token as dregg;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use pqtlsn_sol_wire::jorts;
 use pqtlsn_wire::digest;
@@ -389,8 +390,8 @@ fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         return Ok(());
     }
     // The bounty goes to the request's requester, whoever sends the transaction.
-    chain::token_account(keeper_token, Some(&got.requester))?;
-    let dec = chain::dregg_decimals(mint)?;
+    dregg::token_account(keeper_token, Some(&got.requester))?;
+    let dec = dregg::dregg_decimals(mint)?;
     let mut seen = [[0u8; 32]; MAX_SEATS];
     for (j, pair) in pairs.chunks_exact_mut(2).enumerate() {
         let [sponsorship, vault] = pair else { return Err(ProgramError::NotEnoughAccountKeys) };
@@ -465,7 +466,7 @@ fn pay_bounty(
     if s_topic != *topic {
         return Err(e(err::BAD_ADDRESS));
     }
-    let balance = chain::token_account(vault, Some(sponsorship.address().as_array()))?;
+    let balance = dregg::token_account(vault, Some(sponsorship.address().as_array()))?;
     let paid = {
         let mut s = sponsorship.try_borrow_mut()?;
         let n = usize::from(s[sp::N_SEATS]).min(MAX_SEATS);
@@ -484,7 +485,7 @@ fn pay_bounty(
     };
     let b = [bump];
     let seeds = [Seed::from(sp::SEED), Seed::from(topic), Seed::from(&funder), Seed::from(&sid), Seed::from(&b)];
-    chain::transfer(token, vault, mint, keeper_token, sponsorship, paid, dec, &[Signer::from(&seeds)])
+    dregg::transfer(token, vault, mint, keeper_token, sponsorship, paid, dec, &[Signer::from(&seeds)])
 }
 
 fn close_latest(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -532,12 +533,12 @@ fn sponsor(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         check_seat(s)?;
     }
     let (_, now) = chain::clock()?;
-    let dec = chain::dregg_decimals(mint)?;
+    let dec = dregg::dregg_decimals(mint)?;
     let topic_addr = *topic.address().as_array();
     let sid = c.id.to_le_bytes();
     let bump = create_pda(id, funder, sponsorship, &[sp::SEED, &topic_addr, funder.address().as_ref(), &sid], sp::LEN, id)?;
-    let vault_bump = create_pda(id, funder, vault, &[sp::VAULT_SEED, sponsorship.address().as_ref()], chain::TOKEN_ACCOUNT_LEN, &chain::TOKEN_2022)?;
-    chain::init_token_account(token, vault, mint, sponsorship.address())?;
+    let vault_bump = create_pda(id, funder, vault, &[sp::VAULT_SEED, sponsorship.address().as_ref()], dregg::TOKEN_ACCOUNT_LEN, &dregg::TOKEN_2022)?;
+    dregg::init_token_account(token, vault, mint, sponsorship.address())?;
     {
         let mut s = sponsorship.try_borrow_mut()?;
         s[..8].copy_from_slice(&sp::MAGIC);
@@ -556,7 +557,7 @@ fn sponsor(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
     }
     count(&mut topic.try_borrow_mut()?, tp::REF_COUNT, true)?;
-    chain::transfer(token, funder_token, mint, vault, funder, c.amount, dec, &[])
+    dregg::transfer(token, funder_token, mint, vault, funder, c.amount, dec, &[])
 }
 
 fn top_up(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -567,8 +568,8 @@ fn top_up(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if d.len() != 8 {
         return Err(BAD);
     }
-    let dec = chain::dregg_decimals(mint)?;
-    chain::transfer(token, from_token, mint, vault, from, amount, dec, &[])
+    let dec = dregg::dregg_decimals(mint)?;
+    dregg::transfer(token, from_token, mint, vault, from, amount, dec, &[])
 }
 
 /// The funder signs; returns nothing else.
@@ -634,11 +635,11 @@ fn withdraw(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         wr(&mut s, sp::PENDING_WITHDRAW_AT, &[0; 8])?;
         amount
     };
-    let balance = chain::token_account(vault, Some(sponsorship.address().as_array()))?;
-    let dec = chain::dregg_decimals(mint)?;
+    let balance = dregg::token_account(vault, Some(sponsorship.address().as_array()))?;
+    let dec = dregg::dregg_decimals(mint)?;
     let b = [bump];
     let seeds = [Seed::from(sp::SEED), Seed::from(&topic), Seed::from(&f), Seed::from(&sid), Seed::from(&b)];
-    chain::transfer(token, vault, mint, funder_token, sponsorship, amount.min(balance), dec, &[Signer::from(&seeds)])
+    dregg::transfer(token, vault, mint, funder_token, sponsorship, amount.min(balance), dec, &[Signer::from(&seeds)])
 }
 
 fn close_sponsorship(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -652,12 +653,12 @@ fn close_sponsorship(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRe
         return Err(e(err::BAD_ADDRESS));
     }
     owned(topic, id, &tp::MAGIC, tp::HEAD, true)?;
-    if chain::token_account(vault, Some(sponsorship.address().as_array()))? != 0 {
+    if dregg::token_account(vault, Some(sponsorship.address().as_array()))? != 0 {
         return Err(e(err::IN_USE));
     }
     let b = [bump];
     let seeds = [Seed::from(sp::SEED), Seed::from(&s_topic), Seed::from(&f), Seed::from(&sid), Seed::from(&b)];
-    chain::close_token_account(token, vault, funder, sponsorship, &[Signer::from(&seeds)])?;
+    dregg::close_token_account(token, vault, funder, sponsorship, &[Signer::from(&seeds)])?;
     count(&mut topic.try_borrow_mut()?, tp::REF_COUNT, false)?;
     close_into(sponsorship, funder)
 }

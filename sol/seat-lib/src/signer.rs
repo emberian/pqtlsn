@@ -67,15 +67,18 @@ impl JortsExtension {
         // The statement's time was checked against the chain's clock when the commitment landed
         // (the program's `STATEMENT_SKEW`); a release comes after finality and, under the
         // two-party engine, a proof, so the signer's clock now is not the test (sol-review-3 M2).
-        let m = signer.admit_statement(message)?;
-        if pqtlsn_mpc::quorum::statement_digest(message) != Some(rel.statement_digest)
-            || m.statement.context != rel.request
-            || self.chain.cluster().program_id != rel.program_id
-        {
-            return Err(MpcError::Refused("the release names another statement, request or program"));
+        signer.admit_statement(message)?;
+        let st = crate::release_key::released_statement(message, &rel)?;
+        if self.chain.cluster().program_id != rel.program_id {
+            return Err(MpcError::Refused("the release names another program"));
         }
         // What this signer's own view shows, once it shows the commitment (review K11).
         let reg = crate::chain::wait_committed(&*self.chain, &rel.request, &rel.statement_digest, Duration::from_millis(500), self.commit_wait)?;
+        // The statement signs the context of this view's program and cluster, the request the
+        // release names and that request's submitter.
+        if st.core().context != crate::chain::session_context(&self.chain.cluster(), &rel.request, &reg.submitter) {
+            return Err(MpcError::Refused("the statement's context is not the request's the release names"));
+        }
         if !crate::chain::takes_releases(&reg)
             || reg.statement_digest != rel.statement_digest
             || reg.resp_commit != rel.resp_commit
@@ -144,9 +147,10 @@ mod tests {
     use crate::jorts::JortsKey;
     use pqtlsn_crypto::mldsa;
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-    use pqtlsn_mpc::quorum::{signed_message, Statement, STATEMENT_CONTEXT};
+    use pqtlsn_mpc::quorum::{signed_message, Part, Statement};
     use pqtlsn_mpc::session::Engine;
     use pqtlsn_mpc::signer::{bind_socket, my_uid, serve_signer, SignerPolicy};
+    use pqtlsn_wire::statement::{Release, MLDSA_CONTEXT as STATEMENT_CONTEXT};
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -157,25 +161,30 @@ mod tests {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
     }
 
-    fn statement(server: &str, time_unix: u64, resp: u8) -> Statement {
+    /// The context of request account [0; 32] of the test chain, submitted by [2; 32].
+    fn context() -> [u8; 32] {
+        crate::chain::session_context(&chain().cluster, &[0; 32], &[2; 32])
+    }
+
+    /// A deferred statement for request account [0; 32] (pad commitment `pad`).
+    fn statement(server: &str, time_unix: u64, pad: u8) -> Statement {
         Statement {
             group: NamedGroup::MlKem1024,
             suite: CipherSuite::ChaCha20Poly1305Sha256,
             time_unix,
             server_name: server.to_string(),
-            hello_hash: vec![1; 32],
-            handshake_hash: vec![2; 32],
-            server_handshake_traffic_secret: vec![3; 32],
             server_key: [4; 32],
             req_commit: [5; 32],
-            resp_ciphertext_commit: [resp; 32],
             sats_commitment: [7; 32],
-            pad_commitment: [0; 32],
             seat_keys: [0; 32],
             request_template: [8; 32],
-            context: [0; 32],
-            release: pqtlsn_mpc::quorum::ReleaseOrder::Relayed,
-            chain: pqtlsn_mpc::quorum::ChainBinding::default(),
+            context: context(),
+            part: Part::Shared {
+                hello_hash: vec![1; 32],
+                handshake_hash: vec![2; 32],
+                server_handshake_traffic_secret: vec![3; 32],
+                release: Release::Deferred { pad_commit: [pad; 32] },
+            },
         }
     }
 
@@ -201,8 +210,8 @@ mod tests {
         d
     }
 
-    /// The chain the signer reads itself: request account [0; 32] (every test statement's
-    /// context) of program [0x50; 32], claimed, deadline slot 1,000, now slot 10.
+    /// The chain the signer reads itself: request account [0; 32] (whose context every test
+    /// statement signs) of program [0x50; 32], claimed by [2; 32], deadline slot 1,000, now slot 10.
     fn chain() -> Arc<FakeChain> {
         let mut c = FakeChain::default();
         c.cluster.program_id = [0x50; 32];
@@ -250,6 +259,26 @@ mod tests {
         assert!(key.release(&m1, &SeatRelease { program_id: [0x51; 32], ..rel }).is_err(), "another program");
         assert!(key.release(&message(2, &statement("b.test", now, 6)), &rel).is_err(), "server outside the policy");
         assert!(key.release(b"not a statement", &rel).is_err());
+        // Spec stage 3: a release is signed only for the deferred statement committed for the
+        // request, under the request's context.
+        let relayed = Statement {
+            part: Part::Shared {
+                hello_hash: vec![1; 32],
+                handshake_hash: vec![2; 32],
+                server_handshake_traffic_secret: vec![3; 32],
+                release: Release::Relayed { resp_commit: [6; 32] },
+            },
+            ..statement("a.test", now, 6)
+        };
+        let m = message(3, &relayed);
+        assert!(
+            key.release(&m, &SeatRelease { statement_digest: pqtlsn_mpc::quorum::statement_digest(&m).unwrap(), ..rel }).is_err(),
+            "a relayed statement"
+        );
+        let m5 = message(5, &statement("a.test", now, 9));
+        let d5 = pqtlsn_mpc::quorum::statement_digest(&m5).unwrap();
+        assert!(key.release(&m5, &SeatRelease { statement_digest: d5, ..rel }).is_err(), "a statement other than the committed one");
+        assert!(key.release(&m1, &SeatRelease { statement_digest: d5, ..rel }).is_err(), "a release naming another statement than its message");
         assert_eq!(ext.key().remaining(), left, "a refused release spends no leaf");
         let sig = key.release(&m1, &rel).unwrap();
         let digest = rel.digest(&pqtlsn_crypto::keccak::Keccak256);
@@ -290,6 +319,30 @@ mod tests {
         let sig = ext.decide(&signer, &[&rel(d1).to_bytes()[..], &m1].concat());
         late.join().unwrap();
         assert!(sig.is_ok(), "{sig:?}");
+    }
+
+    /// Spec stage 3: a committed statement whose context is not the request's (another
+    /// submitter, program or request hashed in) gets no release, though the account holds its
+    /// digest.
+    #[test]
+    fn a_release_is_refused_for_a_committed_statement_under_another_context() {
+        let signer = Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap();
+        let cluster = chain().cluster;
+        for (context, what) in [
+            (crate::chain::session_context(&cluster, &[0; 32], &[3; 32]), "another submitter"),
+            (crate::chain::session_context(&cluster, &[1; 32], &[2; 32]), "another request"),
+            (crate::chain::session_context(&crate::chain::Cluster { program_id: [0x51; 32], ..cluster }, &[0; 32], &[2; 32]), "another program"),
+            (crate::chain::session_context(&crate::chain::Cluster { genesis: [0x47; 32], ..cluster }, &[0; 32], &[2; 32]), "another genesis"),
+        ] {
+            let chain = chain();
+            let seat = JortsSeat::new(JortsKey::generate([8; 32], [9; jorts::N]), None).unwrap();
+            let ext = JortsExtension::new(seat, chain.clone()).with_commit_wait(SHORT);
+            let m = message(1, &Statement { context, ..statement("a.test", unix_now(), 6) });
+            let d = pqtlsn_mpc::quorum::statement_digest(&m).unwrap();
+            assert!(chain.post_commitment(&[0; 32], &[2; 32], &d, &[0x77; 32], 3, &[0; 32]));
+            assert!(ext.decide(&signer, &[&rel(d).to_bytes()[..], &m].concat()).is_err(), "{what}");
+            assert_eq!(ext.key().remaining(), 1024, "{what}: no leaf spent");
+        }
     }
 
     /// sol-review-3 M2: a commitment that landed inside the program's skew and finalized after

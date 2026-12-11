@@ -2394,6 +2394,7 @@ dependencies = [
  "pqtlsn-crypto",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",
+ "pqtlsn-sol-token",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
 ]
@@ -2413,6 +2414,7 @@ dependencies = [
  "pinocchio-system",
  "pqtlsn-feeds-read",
  "pqtlsn-sol-extract",
+ "pqtlsn-sol-token",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
  "solana-address 2.8.0",
@@ -2455,6 +2457,7 @@ dependencies = [
  "pqtlsn-crypto",
  "pqtlsn-registry-sentry",
  "pqtlsn-sol-program",
+ "pqtlsn-sol-token",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
 ]
@@ -2464,7 +2467,6 @@ name = "pqtlsn-mpc"
 version = "0.1.0"
 dependencies = [
  "pqtlsn-crypto",
- "pqtlsn-sol-wire",
  "pqtlsn-tls",
  "pqtlsn-wire",
  "rustix",
@@ -2501,6 +2503,7 @@ dependencies = [
  "pqtlsn-sol-seat",
  "pqtlsn-sol-wire",
  "pqtlsn-tls",
+ "pqtlsn-wire",
  "zeroize",
 ]
 
@@ -2585,6 +2588,7 @@ dependencies = [
  "pqtlsn-attest",
  "pqtlsn-sbf-crypto",
  "pqtlsn-sol-extract",
+ "pqtlsn-sol-token",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
 ]
@@ -2604,6 +2608,14 @@ dependencies = [
  "rustix",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "pqtlsn-sol-token"
+version = "0.1.0"
+dependencies = [
+ "pinocchio",
+ "pqtlsn-sol-wire",
 ]
 
 [[package]]

@@ -680,7 +680,7 @@ mod tests {
     /// policy a job then asks is in the table of combinations for both ways of reaching a seat.
     #[test]
     fn a_job_asks_the_one_policy_the_page_can_have() {
-        use pqtlsn_sol_wire::combos::{self, Engine, SeatKind};
+        use pqtlsn_sol_wire::policy::{self, Engine, SeatKind};
         let (b, _) = bridge_for_test();
         let job = serde_json::json!({ "url": "https://1.1.1.1/", "seat": "S", "pointer": "/a", "seat_tcp": "1.2.3.4:5", "response_is_public": true,
             "seat_fee": 300, "check": "tags", "engine": "resumption", "data": "x", "prover_tail": true });
@@ -688,10 +688,10 @@ mod tests {
         for flag in ["--check", "--engine", "--data"] {
             assert!(!argv.iter().any(|a| a == flag), "{flag} reaches prove from the page");
         }
-        let policy = crate::prove::DEFAULT_POLICY;
-        assert_eq!(combos::request(&policy), Ok(()));
+        let asked = crate::prove::DEFAULT_POLICY;
+        assert_eq!(policy::request(&asked), Ok(()));
         for seat in [SeatKind::Daemon, SeatKind::Browser] {
-            assert!(combos::servable_by(&policy, Engine::Authenticated, seat), "{}", seat.name());
+            assert!(policy::servable_by(&asked, Engine::Authenticated, seat), "{}", seat.name());
         }
     }
 

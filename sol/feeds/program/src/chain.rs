@@ -1,23 +1,8 @@
-//! The program's syscalls and cross-program calls: Keccak-256, the clock, program addresses, and
-//! Token-2022 for the pinned DREGG mint. The same calls as the base program's `chain` module, for
-//! a program that must stand alone (it is deployed immutable, beside the base).
+//! The program's syscalls: Keccak-256, the clock and program addresses (Token-2022 for the pinned
+//! DREGG mint is `pqtlsn_sol_token`'s, as the base program's).
 
-use pinocchio::{
-    cpi::{invoke_signed, Signer},
-    error::ProgramError,
-    instruction::{InstructionAccount, InstructionView},
-    AccountView, Address, ProgramResult,
-};
+use pinocchio::{error::ProgramError, Address};
 use pqtlsn_sol_wire::base58_32;
-
-/// Token-2022.
-pub const TOKEN_2022: Address = Address::new_from_array(base58_32(b"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"));
-/// The DREGG mint the program pins: mainnet's, unless the build sets `SOL_PQTLSN_DREGG_MINT` (as
-/// the base program's build does: both must pin the same mint).
-pub const DREGG_MINT: Address = Address::new_from_array(base58_32(match option_env!("SOL_PQTLSN_DREGG_MINT") {
-    Some(s) => s.as_bytes(),
-    None => b"XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
-}));
 
 /// The sol-pqtlsn program whose requests and seats this program reads, fixed at build
 /// (`PQTLSN_FEEDS_BASE_PROGRAM`, base58). An SBF build without it fails: there is no default, so
@@ -53,9 +38,6 @@ const fn genesis_str() -> &'static str {
         None => "11111111111111111111111111111111",
     }
 }
-
-/// Length of a Token-2022 account of a mint whose extensions require none on its accounts.
-pub const TOKEN_ACCOUNT_LEN: usize = 165;
 
 #[repr(C)]
 struct Slice {
@@ -107,91 +89,4 @@ pub fn clock() -> Result<(u64, i64), ProgramError> {
     use pinocchio::sysvars::{clock::Clock, Sysvar};
     let c = Clock::get()?;
     Ok((c.slot, c.unix_timestamp))
-}
-
-/// Checks `a` is a DREGG token account (Token-2022), owned by `owner` if given; returns its amount.
-pub fn token_account(a: &AccountView, owner: Option<&[u8; 32]>) -> Result<u64, ProgramError> {
-    if !a.owned_by(&TOKEN_2022) || a.data_len() < TOKEN_ACCOUNT_LEN {
-        return Err(ProgramError::InvalidAccountData);
-    }
-    let d = a.try_borrow()?;
-    if d[..32] != *DREGG_MINT.as_array() || owner.is_some_and(|o| d[32..64] != *o) {
-        return Err(ProgramError::InvalidAccountData);
-    }
-    Ok(u64::from_le_bytes(d[64..72].try_into().map_err(|_| ProgramError::InvalidAccountData)?))
-}
-
-/// The mint's decimals, after checking it is the DREGG mint.
-pub fn dregg_decimals(mint: &AccountView) -> Result<u8, ProgramError> {
-    if mint.address() != &DREGG_MINT || !mint.owned_by(&TOKEN_2022) || mint.data_len() < 82 {
-        return Err(ProgramError::InvalidAccountData);
-    }
-    Ok(mint.try_borrow()?[44])
-}
-
-fn check_token_program(p: &AccountView) -> ProgramResult {
-    if p.address() != &TOKEN_2022 {
-        return Err(ProgramError::IncorrectProgramId);
-    }
-    Ok(())
-}
-
-/// Token-2022 `TransferChecked` (12); nothing for 0.
-#[allow(clippy::too_many_arguments)]
-pub fn transfer(
-    token_program: &AccountView,
-    from: &AccountView,
-    mint: &AccountView,
-    to: &AccountView,
-    authority: &AccountView,
-    amount: u64,
-    decimals: u8,
-    signers: &[Signer],
-) -> ProgramResult {
-    if amount == 0 {
-        return Ok(());
-    }
-    check_token_program(token_program)?;
-    let mut data = [0u8; 10];
-    data[0] = 12;
-    data[1..9].copy_from_slice(&amount.to_le_bytes());
-    data[9] = decimals;
-    let metas = [
-        InstructionAccount::writable(from.address()),
-        InstructionAccount::readonly(mint.address()),
-        InstructionAccount::writable(to.address()),
-        InstructionAccount::readonly_signer(authority.address()),
-    ];
-    let ix = InstructionView { program_id: &TOKEN_2022, data: &data, accounts: &metas };
-    invoke_signed(&ix, &[from, mint, to, authority], signers)
-}
-
-/// Token-2022 `InitializeAccount3` (18) of `account` for `mint`, owned by `owner`.
-pub fn init_token_account(token_program: &AccountView, account: &AccountView, mint: &AccountView, owner: &Address) -> ProgramResult {
-    check_token_program(token_program)?;
-    let mut data = [0u8; 33];
-    data[0] = 18;
-    data[1..].copy_from_slice(owner.as_ref());
-    let metas = [InstructionAccount::writable(account.address()), InstructionAccount::readonly(mint.address())];
-    let ix = InstructionView { program_id: &TOKEN_2022, data: &data, accounts: &metas };
-    invoke_signed(&ix, &[account, mint], &[])
-}
-
-/// Token-2022 `CloseAccount` (9): rent to `dest`.
-pub fn close_token_account(
-    token_program: &AccountView,
-    account: &AccountView,
-    dest: &AccountView,
-    authority: &AccountView,
-    signers: &[Signer],
-) -> ProgramResult {
-    check_token_program(token_program)?;
-    let data = [9u8];
-    let metas = [
-        InstructionAccount::writable(account.address()),
-        InstructionAccount::writable(dest.address()),
-        InstructionAccount::readonly_signer(authority.address()),
-    ];
-    let ix = InstructionView { program_id: &TOKEN_2022, data: &data, accounts: &metas };
-    invoke_signed(&ix, &[account, dest, authority], signers)
 }

@@ -5,9 +5,9 @@
 //! RFC 8446 key schedule, independently of the program's own code.
 
 use pqtlsn_crypto::{aead, kdf::HashAlg, keccak::Keccak256, tls13};
-use pqtlsn_sol_wire::statement::{Release, Statement, ENGINE_AUTHENTICATED};
 use pqtlsn_wire::digest;
 use pqtlsn_wire::records::buffer_commitment;
+use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_AUTHENTICATED};
 
 /// What the server sends after the handshake.
 #[derive(Clone, Debug)]
@@ -88,7 +88,8 @@ pub struct Session {
     /// so a test's values are stable).
     pub pad: [u8; 32],
     pub salt: [u8; 32],
-    pub statement: Statement,
+    /// The session's `pqtlsn/statement`: a shared handshake with deferred release (kind 2).
+    pub statement: Shared,
     pub records: Vec<Vec<u8>>,
     /// `Keccak-256` of the records concatenated: what `Seal` fixes over the uploaded buffer.
     pub resp_commit: [u8; 32],
@@ -100,9 +101,22 @@ impl Session {
     pub fn buffer(&self) -> Vec<u8> {
         self.records.concat()
     }
+
+    /// The statement's bytes, as `Commit` carries them.
+    #[must_use]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        Statement::Shared(self.statement).to_bytes().to_vec()
+    }
+
+    /// Keccak-256 of [`Session::statement_bytes`]: what the seat's release names.
+    #[must_use]
+    pub fn statement_digest(&self) -> [u8; 32] {
+        Statement::Shared(self.statement).digest(&Keccak256)
+    }
 }
 
-/// Fields of the chain profile a statement must carry.
+/// What a statement for a request must name: its context's parts
+/// ([`pqtlsn_sol_wire::context::context`]), the server and template the request pins, and the time.
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
     pub program_id: [u8; 32],
@@ -117,33 +131,29 @@ pub struct Context {
 pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8>>) -> Session {
     use pqtlsn_wire::Keccak;
     let resp_commit = buffer_commitment(&Keccak256, &records.iter().map(Vec::as_slice).collect::<Vec<_>>());
-    let _ = sid;
     let pad = Keccak256.hashv(&[b"canned/pad", &sats]);
     let salt = Keccak256.hashv(&[b"canned/salt", &sats]);
-    let statement = Statement {
-        program_id: ctx.program_id,
-        genesis: ctx.genesis,
-        sid,
-        request_account: ctx.request_account,
-        group: 0x0202,
-        suite: 0x1303,
+    let statement = Shared {
+        core: Core {
+            sid,
+            context: pqtlsn_sol_wire::context::context(&Keccak256, &ctx.program_id, &ctx.genesis, &ctx.request_account, &ctx.submitter),
+            time_unix: ctx.time_unix,
+            group: 0x0202,
+            suite: 0x1303,
+            server_id: ctx.server_id,
+            template: ctx.template,
+            req_commit: [0x22; 32],
+            sats_commit: digest::sats_commitment(&Keccak256, &sats),
+            seat_keys: [0x44; 32],
+            share_root: [0x33; 32],
+        },
         engine: ENGINE_AUTHENTICATED,
         binding: 0,
         split: 0,
         seats: 1,
         threshold: 1,
-        release: Release::ChainOrdered,
-        time_unix: ctx.time_unix,
-        server_id: ctx.server_id,
         transcript_id: [0x11; 32],
-        sats_commit: digest::sats_commitment(&Keccak256, &sats),
-        template: ctx.template,
-        req_commit: [0x22; 32],
-        resp_commit: [0; 32],
-        share_root: [0x33; 32],
-        submitter: ctx.submitter,
-        pad_commit: digest::pad_commitment(&Keccak256, &pad, &salt),
-        seat_keys: [0x44; 32],
+        release: Release::Deferred { pad_commit: digest::pad_commitment(&Keccak256, &pad, &salt) },
     };
     Session { sats, pad, salt, statement, records, resp_commit }
 }

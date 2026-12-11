@@ -13,7 +13,7 @@
 // Messages to the page: {type:"keys", keys} after init; {type:"event", event} for every line the
 // seat logs, annotated with the link's byte counters, the WASM memory size and the time;
 // {type:"report", report} at the end; {type:"send", bytes} / {type:"close"} for a page-owned link;
-// {type:"release", request, data} (a chain-ordered seat's Release instruction to sign and send);
+// {type:"release", request, data} (a deferred-release seat's Release instruction to sign and send);
 // {type:"create-seat", result}; {type:"error", error}.
 "use strict";
 

@@ -13,10 +13,11 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::clear::ClearEngine;
 use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::notarize::Notarized;
-use pqtlsn_mpc::quorum::{sats_commitment, signed_message, SeatSignature, STATEMENT_CONTEXT};
-use pqtlsn_mpc::receipt::Receipt;
+use pqtlsn_mpc::quorum::{sats_commitment, signed_message, Part, SeatSignature};
+use pqtlsn_mpc::receipt::{Attested, Hellos, Receipt};
 use pqtlsn_mpc::session::Engine;
 use pqtlsn_tls::http::Completeness;
+use pqtlsn_wire::statement::{Kind, NotaryPosition, Release, MLDSA_CONTEXT};
 
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
 
@@ -30,31 +31,34 @@ fn session(fault: ServerFault) -> Notarized {
 
 /// A 2-of-3 receipt for `n`, signed by seats 0 and 2.
 fn receipt(n: &Notarized, engine: Engine, disclose: bool) -> (Receipt, Vec<mldsa::SigningKey>) {
+    receipt_of(n, engine, disclose, (3, 2), &[0, 2])
+}
+
+/// A `t`-of-`seats` receipt for `n`, signed by `signers`.
+fn receipt_of(n: &Notarized, engine: Engine, disclose: bool, (seats, t): (usize, usize), signers: &[usize]) -> (Receipt, Vec<mldsa::SigningKey>) {
     let mut prg = Prg::from_os();
-    let keys: Vec<mldsa::SigningKey> = (0..3).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
+    let keys: Vec<mldsa::SigningKey> = (0..seats).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
     // The session's own id, to which the record commitments are bound: the clear engine that
     // produced `n` has no seats and commits under its fixed one.
     let sid = pqtlsn_mpc::clear::CLEAR_SID;
     // The seats' keys as each signing seat's roster holds them.
     let mut statement = n.statement.clone();
     statement.seat_keys = pqtlsn_mpc::quorum::seat_keys_digest(&keys.iter().map(mldsa::SigningKey::public_key).collect::<Vec<_>>());
+    let commitments: Vec<[u8; 32]> = (1..=seats as u8).map(|i| [i; 32]).collect();
     let msg = signed_message(
         &sid,
-        3,
-        2,
+        seats,
+        t,
         engine,
         pqtlsn_mpc::relay::RequestBinding::Prover,
         pqtlsn_mpc::keyupdate::RequestSplit::Joint,
-        &[[1; 32], [2; 32], [3; 32]],
+        &commitments,
         &statement,
     );
     let mut n = n.clone();
     n.release.signed_message = msg.clone();
     let signed = pqtlsn_mpc::quorum::signed_part(&msg).unwrap();
-    n.release.signatures = [0, 2]
-        .iter()
-        .map(|&seat| SeatSignature { seat, signature: keys[seat].sign(signed, STATEMENT_CONTEXT, &mut prg), jorts: Vec::new() })
-        .collect();
+    n.release.signatures = signers.iter().map(|&seat| SeatSignature { seat, signature: keys[seat].sign(signed, MLDSA_CONTEXT, &mut prg) }).collect();
     (Receipt::new(&n, keys.iter().map(mldsa::SigningKey::public_key).collect(), disclose), keys)
 }
 
@@ -76,13 +80,13 @@ fn a_receipt_round_trips_and_verifies() {
     let n = session(ServerFault::None);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
     let bytes = r.to_bytes();
-    assert_eq!(&bytes[..16], b"pqtlsn-receipt/2");
+    assert_eq!(&bytes[..16], b"pqtlsn-receipt/3");
     assert_eq!(Receipt::from_bytes(&bytes).unwrap(), r);
     assert!(Receipt::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     assert!(Receipt::from_bytes(&[bytes.clone(), vec![0]].concat()).is_err());
     let v = r.verify().unwrap();
     assert_eq!((v.seats, v.threshold, v.signers.clone()), (3, 2, vec![0, 2]));
-    assert!(v.peek_resistant);
+    assert!(v.peek_resistant());
     // The session's statement, with the seats' keys as the signing seats held them.
     let keys_digest = pqtlsn_mpc::quorum::seat_keys_digest(&r.seat_keys);
     assert_eq!(v.statement, pqtlsn_mpc::quorum::Statement { seat_keys: keys_digest, ..n.statement.clone() });
@@ -104,7 +108,7 @@ fn a_receipt_round_trips_and_verifies() {
     // Undisclosed: verifies, says nothing about the plaintext or the end.
     let (u, _) = receipt(&n, Engine::Asymmetric, false);
     let v = u.verify().unwrap();
-    assert!(!v.peek_resistant && v.response_plaintext.is_none() && v.close_notify.is_none() && v.http.is_none());
+    assert!(!v.peek_resistant() && v.response_plaintext.is_none() && v.close_notify.is_none() && v.http.is_none());
 }
 
 #[test]
@@ -139,7 +143,7 @@ fn every_check_refuses_a_receipt_that_violates_it() {
     let other = mldsa::SigningKey::generate(&mut Prg::from_os()).public_key();
     assert!(refused(&mutate(&|r| r.seat_keys[1] = other.clone())), "a substituted non-signer's key");
     // The signed message: any byte (here the engine and the statement's time) breaks it.
-    assert!(refused(&mutate(&|r| r.signed_message[36] = Engine::Asymmetric.id())));
+    assert!(refused(&mutate(&|r| r.signed_message[pqtlsn_wire::statement::HEAD_LEN] = Engine::Asymmetric.id())));
     assert!(refused(&mutate(&|r| {
         let l = r.signed_message.len();
         r.signed_message[l - 140] ^= 1;
@@ -149,8 +153,10 @@ fn every_check_refuses_a_receipt_that_violates_it() {
     assert!(refused(&mutate(&|r| {
         r.certificate_chain.pop();
     })));
-    assert!(refused(&mutate(&|r| r.client_hello[40] ^= 1)));
-    assert!(refused(&mutate(&|r| r.server_hello[40] ^= 1)));
+    assert!(refused(&mutate(&|r| r.hellos.as_mut().unwrap().client_hello[40] ^= 1)));
+    assert!(refused(&mutate(&|r| r.hellos.as_mut().unwrap().server_hello[40] ^= 1)));
+    // A shared handshake's receipt carries its hellos.
+    assert!(matches!(mutate(&|r| r.hellos = None).verify(), Err(MpcError::Refused("a shared-handshake receipt carries its hellos"))));
     assert!(refused(&mutate(&|r| r.request_records[0][7] ^= 1)));
     assert!(refused(&mutate(&|r| r.response_records[1][7] ^= 1)));
     assert!(refused(&mutate(&|r| r.response_records.swap(0, 1))));
@@ -189,30 +195,32 @@ fn a_slow_split_flight_is_read_to_its_finished() {
     r.verify().unwrap();
 }
 
-/// review-2 G1, system read F6: a deferred statement names no response, so the carried records
-/// are bound only by the commitment the application fixed. Without it the receipt verifies but
-/// opens nothing; with it, the honest records open against it as the application computes it
-/// (the buffer's Keccak-256, not the record tree), and records sealed under the disclosed secret
-/// by anyone else are refused. (Where the commitment is read, and what else it must show, is the
-/// application's: `pqtlsn_sol_seat::receipt::verify_on_chain`.)
+/// review-2 G1, system read F6: a deferred statement (kind 2) names no response, so the carried
+/// records are bound only by the commitment the application fixed. Without it the receipt
+/// verifies but reports the response unbound and opens nothing; with it, the honest records open
+/// against it as the application computes it (the buffer's Keccak-256, not the record tree), and
+/// records sealed under the disclosed secret by anyone else are refused. (Where the commitment is
+/// read, and what else it must show, is the application's.)
 #[test]
 fn a_deferred_receipt_opens_only_records_bound_by_the_applications_commitment() {
-    use pqtlsn_mpc::quorum::{chain_response_commitment, response_commitment, ReleaseOrder};
+    use pqtlsn_mpc::quorum::{deferred_response_commitment, response_commitment};
     let mut n = session(ServerFault::None);
-    n.statement.release = ReleaseOrder::ChainOrdered;
-    n.statement.resp_ciphertext_commit = [0; 32];
+    let Part::Shared { release, .. } = &mut n.statement.part else { unreachable!("a full handshake") };
+    *release = Release::Deferred { pad_commit: [0x9d; 32] };
     n.statement.context = [7; 32];
-    let (r, _) = receipt(&n, Engine::Authenticated, true);
-    let sealed = chain_response_commitment(&r.response_records).unwrap();
+    let (r, _) = receipt_of(&n, Engine::Authenticated, true, (1, 1), &[0]);
+    assert_eq!(n.statement.kind(), Kind::SharedDeferred);
+    let sealed = deferred_response_commitment(&r.response_records).unwrap();
     let v = r.verify().unwrap();
     assert!(!v.response_bound && v.response_plaintext.is_none(), "unbound: nothing opened");
+    assert_eq!(v.statement.pad_commit(), Some([0x9d; 32]));
     let v = r.verify_committed(sealed).unwrap();
     assert!(v.response_bound);
     assert!(v.response_plaintext.unwrap().ends_with(RESPONSE.split(|b| *b == b'\n').next_back().unwrap()));
     // The record tree's root is not the application's commitment.
     let tree = response_commitment(&pqtlsn_mpc::clear::CLEAR_SID, &r.response_records).unwrap();
     assert!(r.verify_committed(tree).is_err(), "the record tree is not the commitment");
-    // Records anyone holding the secret seals: refused against the chain's commitment, opened by
+    // Records anyone holding the secret seals: refused against the application's commitment, opened by
     // nothing without it.
     let sats = r.disclosed_sats.clone().unwrap();
     let (key, iv) = pqtlsn_crypto::tls13::traffic_keys(pqtlsn_crypto::kdf::HashAlg::Sha256, &sats, 32);
@@ -226,4 +234,33 @@ fn a_deferred_receipt_opens_only_records_bound_by_the_applications_commitment() 
     assert!(forged.verify_committed(sealed).is_err(), "not the sealed records");
     let v = forged.verify().unwrap();
     assert!(!v.response_bound && v.response_plaintext.is_none(), "the forged plaintext is never returned");
+}
+
+/// Receipt 3, kind 3: a resumed statement's receipt carries no hellos (refused if it does, and
+/// unreadable with them as bytes), verifies as its own shape naming the notary's position, and
+/// claims no transcript. A shared statement's receipt read without its hellos does not parse.
+#[test]
+fn a_resumed_receipt_has_no_hellos_and_attests_the_notarys_position() {
+    let mut n = session(ServerFault::None);
+    let resp_commit = n.statement.resp_commit().expect("relayed");
+    n.statement.part = Part::Resumed { position: NotaryPosition::OffPath, resp_commit };
+    let (r, _) = receipt_of(&n, Engine::Resumption, true, (1, 1), &[0]);
+    assert_eq!(r.hellos, None, "Receipt::new leaves a resumed session's hellos out");
+    let bytes = r.to_bytes();
+    assert_eq!(Receipt::from_bytes(&bytes).unwrap(), r);
+    let v = r.verify().unwrap();
+    assert_eq!(v.attested, Attested::Resumed { privacy: NotaryPosition::OffPath });
+    assert!(!v.peek_resistant() && v.response_bound);
+    assert_eq!(v.response_plaintext.as_deref(), Some(RESPONSE));
+    // With the hellos of the full handshake added: refused as a value, and as bytes the reader
+    // (which takes their absence from the kind) finds bytes it cannot place.
+    let mut with = r.clone();
+    with.hellos = Some(Hellos { client_hello: n.client_hello.clone(), server_hello: n.server_hello.clone() });
+    assert_eq!(with.verify().unwrap_err(), MpcError::Refused("a resumed receipt carries no hellos"));
+    assert!(Receipt::from_bytes(&with.to_bytes()).is_err());
+    // A shared receipt's bytes with its hellos cut out do not parse either.
+    let (shared, _) = receipt(&session(ServerFault::None), Engine::Authenticated, false);
+    let mut cut = shared.clone();
+    cut.hellos = None;
+    assert!(Receipt::from_bytes(&cut.to_bytes()).is_err());
 }

@@ -1,0 +1,14 @@
+[package]
+name = "pqtlsn-sol-token"
+description = "Token-2022 for sol-pqtlsn's programs: the pinned DREGG mint, its accounts and the cross-program calls every program that holds or pays DREGG makes. no_std."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+pqtlsn-sol-wire = { path = "../wire" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

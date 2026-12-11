@@ -1,0 +1,82 @@
+# Which combinations exist on sol-pqtlsn
+
+sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.
+
+Generated from `sol/wire/src/policy.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos` (from `sol/`); CI fails if it is stale.
+That module decides, over the sessions the notary's table admits (`docs/COMBINATIONS.md`, `pqtlsn_wire::table`), which of them
+serve which request, and is the one place a combination is supported or refused on sol-pqtlsn. Its callers: the program at `CreateRequest` and at `Commit`;
+a seat at the hello (the session's configuration, the request account it is asked to serve, and what a seat of its kind serves);
+the prover before it dials; the requester's clients before they send a `CreateRequest`; the prover daemon before it claims. The
+explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.
+
+`sol/client/tests/matrix.rs` runs every policy below end to end against the program with the seat in the prover's process: each on
+every push, and in its slow lane under every session the table has for it (600 of the 3600 supported combinations); for every
+combination one axis away from those that the table refuses, it asserts the refusal where the table says. With the seat in a browser
+tab, `seat/run-chain.mjs` drives the self-proving joint rows (one run per line of its `--list`) and names the rows it leaves; a seat
+in its own process over TCP is the local run of `docs/BUILDING.md`.
+
+## The axes
+
+| group | axis | values |
+|---|---|---|
+| policy | `Mode` | pool, self |
+| policy | `Shape` | joint, prover-tail |
+| policy | `Check` | off, tags, tags+close |
+| policy | `ProverPay` | on-answer, on-match |
+| session | `Engine` | authenticated, asymmetric, resumption |
+| session | `Suite` | TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256 |
+| session | `Group` | MLKEM768, MLKEM1024, X25519MLKEM768 |
+| session | `Parties` | one-seat, quorum |
+| session | `Split` | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask |
+| session | `Binding` | prover, seat |
+| session | `Release` | relayed, deferred |
+| session | `BindAt` | hello, message |
+| deployment | `SeatKind` | daemon, attested, browser |
+| deployment | `Transport` | in-process, tcp, relay, webtransport, wss |
+| deployment | `TxFormat` | legacy, v1 |
+
+24 policies, 6480 session configurations, 30 deployments. `CreateRequest` takes 12 policies; the notary's hello admits 393 session
+configurations (156 of them deferred); 3600 combinations of a policy, a session and a deployment are supported.
+
+## The policies `CreateRequest` takes, and what serves each
+
+| mode | shape | check | prover pay | engines | splits | groups | seats |
+|---|---|---|---|---|---|---|---|
+| pool | joint | off | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | joint | off | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | off | on-answer | authenticated, asymmetric | prover-tail, prover-tail+ask | any | daemon, attested, browser |
+| pool | joint | tags | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | joint | tags | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | tags | on-answer | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
+| pool | joint | tags+close | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | joint | tags+close | on-answer | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | tags+close | on-answer | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
+| pool | joint | off | on-match | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| pool | joint | tags | on-match | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| pool | joint | tags+close | on-match | authenticated, asymmetric | joint | any | daemon, attested, browser |
+
+Every session for a request is deferred, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;
+it runs at least the request's check and is bound at the hello or by a message.
+A daemon's operator may serve less (tails, prepared sessions, engines and servers are its switches); a browser seat serves what
+its row says, bound at the hello.
+
+## Every refusal
+
+A combination not above is refused by the first rule that applies, at the earliest point where every axis the rule reads is known:
+the policy's rules below at `CreateRequest`, then the notary's (`docs/COMBINATIONS.md`) on the session, then the rest of these.
+
+| rule | refused by | at | message |
+|---|---|---|---|
+| `SelfPaysNoProver` | program | CreateRequest | a self-proving request has no prover to pay: its prover-pay rule is on-answer |
+| `PoolTail` | program | CreateRequest | a pool request is joint: a tail would let a stranger choose the request's body |
+| `RequestNeedsDeferred` | seat | hello | a session for a request account releases deferred, after the program fixed the response |
+| `ChainSuite` | seat | hello | a session for a request runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite |
+| `ShapeMismatch` | seat | hello | the request account's shape does not allow this request split |
+| `CheckNotRun` | seat | hello | the request account demands a response check this session does not run |
+| `SeatKindTransport` | prover | hello | a daemon or attested seat is reached over TCP (or runs in the prover's process); a browser seat over a relay, WebTransport or wss |
+| `AttestedOneSeat` | seat | hello | an attested seat is a session's one seat |
+
+Refused by the seat at the hello means: before any OT, preprocessing or Jorts leaf is spent on the session (a rule that reads the
+request account runs once the prover has proved it is the request's submitter); the prover applies the same rule to its own configuration before it dials, and the program applies it to the statement at
+`Commit` as the backstop. Refused by the program at `CreateRequest` means: before anything is funded; the requester's client and the
+pages apply the same rule before they build the transaction.

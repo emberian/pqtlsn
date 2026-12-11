@@ -86,7 +86,8 @@ pub mod seat {
     pub const OWNER: usize = 8; // 32
     /// [`digest`] of what the seat was created with: the seed of its address.
     pub const DIGEST: usize = 40; // 32
-    /// The genesis hash the owner declared at `CreateSeat`, which every statement must carry. The
+    /// The genesis hash the owner declared at `CreateSeat`, which every statement's context must
+    /// hash ([`crate::context::context`]). The
     /// program has no other source for the cluster's: that it is the cluster's own is the seat
     /// software's check (it refuses RPC endpoints that report another, `getGenesisHash`), and an
     /// owner that declares another is a seat, already inside any coalition that forges (review Q1).
@@ -275,7 +276,9 @@ pub mod request {
     /// plaintext byte zero, which the check cannot see past), a content type other than handshake
     /// and application data, an alert other than a 3-byte `close_notify`, a record after the
     /// `close_notify`, or under [`CHECK_CLOSE`] no `close_notify` at the end ([`RESULT_CODE`]:
-    /// `record << 8 | kind`, the kind in [`faulted`]). An honest prover saw each of these in the
+    /// `record << 8 | kind`, the kind one of `pqtlsn_wire::check`'s, [`pqtlsn_wire::check::BAD_TAG`]
+    /// to [`pqtlsn_wire::check::NO_CLOSE`], by the response check's commit rule
+    /// [`pqtlsn_wire::check::step`]). An honest prover saw each of these in the
     /// computation and did not commit; nobody but the submitter can commit. Only records before the
     /// first `KeyUpdate` are judged: the check runs under the first application secret. Prover fee
     /// back to the requester; the seat's fee to its owner (its release was honest work); in
@@ -286,84 +289,6 @@ pub mod request {
     pub const EXPIRED_SEAT_SILENT: u32 = 2;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
     // 4 retired (a fact its submitter never posted), 5 retired (a request of a retired layout).
-
-    /// The kinds of a [`FAULTED`] outcome (the low byte of [`RESULT_CODE`]; the record's index
-    /// above it). Each is a refusal of `pqtlsn_mpc::respcheck::commit_rule`.
-    pub mod faulted {
-        /// A committed record fails its tag.
-        pub const BAD_TAG: u32 = 1;
-        /// A committed record's last plaintext byte is zero (padding hides its type from the check).
-        pub const PADDED: u32 = 2;
-        /// A content type other than handshake, application data and a `close_notify`.
-        pub const CONTENT_TYPE: u32 = 3;
-        /// An alert record that is not a 3-byte `close_notify` (a fatal alert, or malformed).
-        pub const ALERT: u32 = 4;
-        /// A record committed after the `close_notify`.
-        pub const AFTER_CLOSE: u32 = 5;
-        /// Under [`super::CHECK_CLOSE`], the committed records do not end in a `close_notify`.
-        pub const NO_CLOSE: u32 = 6;
-    }
-
-    /// The response check's commit rule, one record at a time: the rule the prover applies to the
-    /// check's verdicts before it commits (`pqtlsn_mpc::respcheck::commit_rule`) and the one `Open`
-    /// applies to what was committed, so both judge by this code. `rule` starts at 0; a record is
-    /// `index` with its tag valid or not, its last inner-plaintext byte `last` (the content type
-    /// unless it was padded), and `close_notify` whether its inner plaintext is the three bytes of
-    /// an alert with description 0. Handshake and application data pass; a `close_notify` closes
-    /// ([`RULE_CLOSED`]); anything after it, or anything else, is refused: `index << 8 | kind`
-    /// ([`faulted`]), which stays.
-    #[must_use]
-    pub const fn rule_step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: bool) -> u32 {
-        if rule_refusal(rule) != 0 {
-            return rule;
-        }
-        let kind = if !tag_ok {
-            faulted::BAD_TAG
-        } else if rule & RULE_CLOSED != 0 {
-            faulted::AFTER_CLOSE
-        } else {
-            match last {
-                22 | 23 => 0,
-                21 if close_notify => return rule | RULE_CLOSED,
-                21 => faulted::ALERT,
-                0 => faulted::PADDED,
-                _ => faulted::CONTENT_TYPE,
-            }
-        };
-        if kind == 0 {
-            rule
-        } else {
-            rule | kind | (if index < 0x7f_ffff { index } else { 0x7f_ffff }) << 8
-        }
-    }
-
-    /// [`rule_step`]'s state bit: a `close_notify` passed.
-    pub const RULE_CLOSED: u32 = 1 << 31;
-
-    /// The refusal's kind in a [`rule_step`] state (0 none).
-    #[must_use]
-    pub const fn rule_refusal(rule: u32) -> u32 {
-        rule & 0xff
-    }
-
-    /// The rule's verdict on all `records` (at least one) judged into `rule` under the request's
-    /// [`CHECK`]: `Some(index << 8 | kind)` for the first refusal, or under [`CHECK_CLOSE`]
-    /// `Some(last << 8 | NO_CLOSE)` for records that do not end in a `close_notify`; `None` when the
-    /// rule admits them (or there is no check).
-    #[must_use]
-    pub const fn rule_verdict(rule: u32, records: u32, check: u8) -> Option<u32> {
-        if check & CHECK_TAGS == 0 {
-            return None;
-        }
-        if rule_refusal(rule) != 0 {
-            return Some(rule & !RULE_CLOSED);
-        }
-        if check & CHECK_CLOSE != 0 && rule & RULE_CLOSED == 0 {
-            let last = records.saturating_sub(1);
-            return Some(faulted::NO_CLOSE | (if last < 0x7f_ffff { last } else { 0x7f_ffff }) << 8);
-        }
-        None
-    }
 
     /// Largest response buffer a `Commit` declares: a 16 KiB record and its overhead, four times.
     pub const MAX_BUFFER: u32 = 4 * (5 + (1 << 14) + 256);
@@ -432,7 +357,8 @@ pub mod request {
     /// The key that alone may commit: zero until a pool prover claims; the requester in
     /// [`MODE_SELF`].
     pub const SUBMITTER: usize = 184; // 32
-    /// `Statement::digest` (`D_C`), set at commit: what the seat signs.
+    /// Keccak-256 of the statement's 355 bytes ([`pqtlsn_wire::statement::Statement::digest`]), set
+    /// at commit: what the seat's release names ([`crate::release::SeatRelease::statement_digest`]).
     pub const STATEMENT_DIGEST: usize = 216; // 32
     /// The response records' commitment `R`, set at commit.
     pub const RESP_COMMIT: usize = 248; // 32
@@ -494,9 +420,10 @@ pub mod request {
     pub const URL_LEN: usize = 554; // u16
     /// The request's POLICY, fixed at creation and returned by [`super::answer`]: how the request
     /// is sent ([`REQUEST_SHAPE`]), with [`MODE`], [`CHECK`] and [`PROVER_PAY`]. Which policies
-    /// exist, and which sessions serve each, is one table (`crate::combos`: `request` at
+    /// exist, and which sessions serve each, is one table ([`crate::policy`]: `request` at
     /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
-    /// statement names the request account, so it is bound to this policy too.
+    /// statement's context names the request account ([`crate::context`]), so it is bound to this
+    /// policy too.
     pub const REQUEST_SHAPE: usize = 556; // u8
     /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
     /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
@@ -511,13 +438,14 @@ pub mod request {
     /// does). [`PAY_ON_ANSWER`] in [`MODE_SELF`], which has no prover fee.
     pub const PROVER_PAY: usize = 560; // u8
     /// The response check the request demands, part of its policy (returned by [`super::answer`]),
-    /// fixed at creation: 0, [`CHECK_TAGS`], or [`CHECK_TAGS`] | [`CHECK_CLOSE`] (`crate::combos::Check`).
+    /// fixed at creation: 0, [`CHECK_TAGS`], or [`CHECK_TAGS`] | [`CHECK_CLOSE`] ([`crate::policy::Check`]).
     /// Under [`CHECK_TAGS`] the prover and the seat check every response record's tag inside the
     /// computation before the prover commits (`pqtlsn_mpc::respcheck`), and the prover commits only
-    /// what its commit rule admits (`respcheck::commit_rule`); `Open` applies the same rule to what
+    /// what its commit rule admits ([`pqtlsn_wire::check`]); `Open` applies the same rule to what
     /// was committed, so a committed record the rule refuses is the submitter's doing:
-    /// [`FAULTED`]. In [`MODE_POOL`] the prover posts a bond at `Claim` ([`bond`]). The statement
-    /// names the request account, so the seat's signature is over a request with this policy.
+    /// [`FAULTED`]. In [`MODE_POOL`] the prover posts a bond at `Claim` ([`bond`]). The statement's
+    /// context names the request account, so the seat's signature is over a request with this
+    /// policy.
     pub const CHECK: usize = 561; // u8
     /// [`CHECK`] bit: the response's records are checked in the computation, and a committed record
     /// that fails the commit rule on-chain is [`FAULTED`].
@@ -631,7 +559,7 @@ pub mod request {
     pub const SHAPE_JOINT: u8 = 0;
     // 1 retired (the proved tail).
     /// A prover-held tail: after the `KeyUpdate`, a private body the prover seals alone, attested
-    /// only by its length (`split` 5 or 6; `crate::statement::SPLIT_PROVER_TAIL`).
+    /// only by its length (`split` 5 or 6: [`pqtlsn_wire::table::Split::ProverTail`] and its ask).
     pub const SHAPE_PROVER_TAIL: u8 = 2;
 
     /// The buffer's head: the request it belongs to.
@@ -754,18 +682,18 @@ pub struct Answer<'a> {
 ///
 /// *The program guarantees* of a FULFILLED request: the value is what the request's query
 /// extracts from the response its submitter sealed and its seat's release opened; and the policy fields are the ones fixed at `CreateRequest`, a policy the table of
-/// combinations takes ([`crate::combos::request`]), committed by a session that serves it
-/// ([`crate::combos::serve`]).
+/// combinations takes ([`crate::policy::request`]), committed by a session that serves it
+/// ([`crate::policy::serve`]).
 ///
 /// *It decides nothing for the consumer*, which checks for itself: that the account is the
 /// program's; the seat and the engine it trusts; the server and template it expects; the policy
 /// it accepts (the shape, the check); how old an answer may be
 /// (`slot`, `date_unix`). What each policy means for whoever relies on the answer is
-/// [`crate::combos::TRUST`].
+/// [`crate::policy::TRUST`].
 ///
 /// *A breach is caught by* `sol/client/tests/matrix.rs` `run`, which reads the answer of every
 /// supported policy through this function after a real session: the value and its kind, the policy read back
-/// ([`crate::combos::Request::read`]) equal to the one asked, the seat, the requester, and the
+/// ([`crate::policy::Request::read`]) equal to the one asked, the seat, the requester, and the
 /// engine byte of the session that ran.
 #[must_use]
 pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
@@ -975,8 +903,8 @@ mod tests {
         assert_eq!(bond_posted(&d), Some(false), "settled: paid out");
         d[MODE] = MODE_SELF;
         assert_eq!((bond(&d), bond_posted(&d)), (Some(0), Some(false)), "a self-proving requester posts nothing");
-        // Which check bytes exist is the table's (`crate::combos::request`).
-        use crate::combos::{request, Request};
+        // Which check bytes exist is the table's (`crate::policy::request`).
+        use crate::policy::{request, Request};
         for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
             assert_eq!(Request::of(MODE_SELF, SHAPE_JOINT, c, PAY_ON_ANSWER).map(|r| request(&r)), verdict, "check {c}");
         }
@@ -984,15 +912,17 @@ mod tests {
         const { assert!(FAULTED > EXPIRED) };
     }
 
-    /// The commit rule over a stream, record by record: what the prover commits and what `Open`
-    /// faults.
+    /// The commit rule over a stream, record by record, under the request's check byte: what the
+    /// prover commits and what `Open` faults.
     #[test]
     fn the_commit_rule_closes_at_close_notify_and_refuses_the_rest() {
         use super::request::*;
+        use pqtlsn_wire::check as faulted;
+        assert_eq!((CHECK_TAGS, CHECK_CLOSE), (faulted::TAGS, faulted::CLOSE));
         // (tag_ok, last, close_notify)
         let run = |recs: &[(bool, u8, bool)], check: u8| {
-            let rule = recs.iter().enumerate().fold(0, |r, (i, &(ok, last, c))| rule_step(r, i as u32, ok, last, c));
-            rule_verdict(rule, recs.len() as u32, check)
+            let rule = recs.iter().enumerate().fold(0, |r, (i, &(ok, last, c))| faulted::step(r, i as u32, ok, last, c));
+            faulted::verdict(rule, recs.len() as u32, check)
         };
         let (hs, data, close, fatal) = ((true, 22, false), (true, 23, false), (true, 21, true), (true, 21, false));
         let both = CHECK_TAGS | CHECK_CLOSE;

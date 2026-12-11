@@ -36,8 +36,9 @@ const REQUEST_STAGE: usize = 3;
 // commitment finalized on-chain -> the notary opens its inputs -> the proof verifies -> it signs.
 // ---------------------------------------------------------------------------------------------
 
-use pqtlsn_sol_seat::chain::{ChainProver, ChainSeat, ChainView, Committer, FakeChain, Releaser};
+use pqtlsn_sol_seat::chain::{session_context, solana_address, ChainProver, ChainSeat, ChainView, Committer, FakeChain, Releaser};
 use pqtlsn_sol_seat::release_key::JortsSeat;
+use pqtlsn_sol_wire::policy::SeatKind;
 use std::sync::{Arc, Mutex};
 
 const ACCT: [u8; 32] = [0xac; 32];
@@ -46,7 +47,11 @@ const ACCT: [u8; 32] = [0xac; 32];
 const SUBMITTER_SEED: [u8; 32] = [0x5b; 32];
 /// Its public key, the request's submitter.
 fn submitter() -> [u8; 32] {
-    ed25519_dalek::SigningKey::from_bytes(&SUBMITTER_SEED).verifying_key().to_bytes()
+    solana_address(&SUBMITTER_SEED)
+}
+/// The context of a session for [`ACCT`] on the default chain: what `Config::context` is.
+fn context() -> [u8; 32] {
+    session_context(&FakeChain::default().cluster, &ACCT, &submitter())
 }
 /// The notary's seat, and the Solana key that owns it.
 const SEAT: [u8; 32] = [0x5e; 32];
@@ -83,7 +88,8 @@ struct Posting {
 impl Committer for Posting {
     fn commit(
         &self,
-        statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+        request: &[u8; 32],
+        statement: &[u8; pqtlsn_wire::statement::SHARED_LEN],
         resp: &[u8; 32],
         records: &[Vec<u8>],
         pad: &[u8; 32],
@@ -95,9 +101,9 @@ impl Committer for Posting {
             let last = records.last_mut().unwrap();
             let at = last.len() - 17;
             last[at] ^= 1;
-            resp = pqtlsn_mpc::quorum::chain_response_commitment(&records).unwrap();
+            resp = pqtlsn_mpc::quorum::deferred_response_commitment(&records).unwrap();
         }
-        let r = self.chain.commit(statement, &resp, &records, pad, salt);
+        let r = self.chain.commit(request, statement, &resp, &records, pad, salt);
         *self.posted.lock().unwrap() = Some(records);
         r
     }
@@ -135,8 +141,9 @@ fn defer(
     min_seat_fee: u64,
     wait: std::time::Duration,
 ) {
-    s.parties[PROVER].set_deferred_prover(Arc::new(ChainProver { view: prover_view, committer, submitter: SUBMITTER_SEED }));
+    s.parties[PROVER].set_deferred_prover(Arc::new(ChainProver { view: prover_view, committer, submitter: SUBMITTER_SEED, request: ACCT }));
     s.parties[NOTARY].set_deferred_seat(Arc::new(ChainSeat {
+        kind: SeatKind::Daemon,
         view: seat_view,
         poll: std::time::Duration::from_millis(5),
         timeout: wait,
@@ -167,8 +174,8 @@ fn chain_ordered_unprepared_within(
     wait: std::time::Duration,
 ) -> (Session, common::server::TestPki) {
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-    cfg.context = ACCT;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.context = context();
     let (pki, policy) = test_pki();
     let mut s = Session::unprepared(cfg, policy).unwrap();
     let jorts = JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();
@@ -220,7 +227,7 @@ fn a_seat_refuses_a_request_below_its_minimum_seat_fee_or_naming_another_owners_
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
-    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
+    let resp = pqtlsn_mpc::quorum::deferred_response_commitment(&n.response_records).unwrap();
     check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
     let _ = std::fs::remove_file(&journal);
 }
@@ -295,7 +302,7 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)], "one finalized commitment, of the signed statement");
     assert_eq!(posting.posted.lock().unwrap().as_deref(), Some(&n.response_records[..]));
     let pk = pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
-    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
+    let resp = pqtlsn_mpc::quorum::deferred_response_commitment(&n.response_records).unwrap();
     check_release(&chain, &pk, &digest, &resp, n.response_records.len() as u32, &seen.sats);
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
     // sol-review-3 H1: nothing the seat holds in the clear opens a request record (the client
@@ -400,7 +407,8 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     impl Committer for Lie {
         fn commit(
             &self,
-            statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+            _request: &[u8; 32],
+            statement: &[u8; pqtlsn_wire::statement::SHARED_LEN],
             _resp: &[u8; 32],
             records: &[Vec<u8>],
             pad: &[u8; 32],
@@ -415,8 +423,8 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     let lie = Arc::new(Lie { lying: lying.clone(), posted: Mutex::new(None) });
     let journal = fresh_journal("lying");
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-    cfg.context = ACCT;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.context = context();
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
     session.set_identity(NOTARY, Arc::new(seat_link()));
@@ -435,7 +443,7 @@ fn a_lying_view_makes_the_two_party_notary_release_early_and_nothing_releases_th
     assert_eq!(masked.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), seen.sats, "the early release and the pad give SATS_0");
     // The prover seals a response of its choosing under SATS_0 and commits it on the real chain.
     let forged = seal_record(&seen.sats, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
-    let resp = pqtlsn_mpc::quorum::chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
+    let resp = pqtlsn_mpc::quorum::deferred_response_commitment(std::slice::from_ref(&forged)).unwrap();
     assert!(real.post_commitment(&ACCT, &submitter(), &d, &resp, 1, &pad));
     // No release under it: the journal holds the one for (ACCT, D), over R*.
     let shown = Registration::read(&lying.account(&ACCT).unwrap().unwrap()).unwrap();
@@ -490,7 +498,8 @@ fn early_secret_forgery(deviate: bool) {
     impl Committer for Forge {
         fn commit(
             &self,
-            statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+            _request: &[u8; 32],
+            statement: &[u8; pqtlsn_wire::statement::SHARED_LEN],
             _resp: &[u8; 32],
             _records: &[Vec<u8>],
             pad: &[u8; 32],
@@ -498,7 +507,7 @@ fn early_secret_forgery(deviate: bool) {
         ) -> pqtlsn_mpc::error::Result<()> {
             let sats = common::server::SATS_ORACLE.lock().unwrap().clone().expect("the server derived SATS_0");
             let forged = seal_record(&sats, FORGED);
-            let r = pqtlsn_mpc::quorum::chain_response_commitment(std::slice::from_ref(&forged)).unwrap();
+            let r = pqtlsn_mpc::quorum::deferred_response_commitment(std::slice::from_ref(&forged)).unwrap();
             let d = pqtlsn_crypto::keccak::Keccak256.hash(statement);
             assert!(self.view.post_commitment(&ACCT, &submitter(), &d, &r, 1, pad));
             assert!(self.real.post_commitment(&ACCT, &submitter(), &d, &r, 1, pad));
@@ -515,8 +524,8 @@ fn early_secret_forgery(deviate: bool) {
     let forge = Arc::new(Forge { real: real.clone(), view: view.clone(), held: Mutex::new(None) });
     let journal = fresh_journal("early-secret");
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-    cfg.context = ACCT;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.context = context();
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
     session.set_identity(NOTARY, Arc::new(seat_link()));
@@ -580,7 +589,8 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     impl Committer for Capture {
         fn commit(
             &self,
-            statement: &[u8; pqtlsn_sol_wire::statement::STATEMENT_LEN],
+            request: &[u8; 32],
+            statement: &[u8; pqtlsn_wire::statement::SHARED_LEN],
             resp: &[u8; 32],
             records: &[Vec<u8>],
             pad: &[u8; 32],
@@ -591,7 +601,7 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
             assert!(!opens(pad), "the pad opens the response");
             assert!(statement.windows(32).all(|w| !opens(w)), "a value in the statement opens the response");
             *self.held.lock().unwrap() = Some((statement.to_vec(), *pad, records.to_vec()));
-            self.chain.commit(statement, resp, records, pad, salt)
+            self.chain.commit(request, statement, resp, records, pad, salt)
         }
     }
     let _g = serial();
@@ -600,8 +610,8 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     let capture = Arc::new(Capture { chain: chain.clone(), held: Mutex::new(None) });
     let journal = fresh_journal("honest-holds");
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
-    cfg.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-    cfg.context = ACCT;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.context = context();
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
     let id = Arc::new(JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap());
@@ -662,13 +672,17 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     let (chain_for_prover, posting_for_prover) = (chain.clone(), posting.clone());
     // Under chain order the prover proves the request's submitter key in the hello, and runs only
     // with the link key the request's seat account names.
-    let connect_prover = |cfg, policy, stream| {
+    let connect_prover_on = |view: Arc<dyn ChainView>, request: [u8; 32], policy, stream| {
+        let prover = ChainProver { view, committer: posting_for_prover.clone(), submitter: SUBMITTER_SEED, request };
+        let mut cfg = asymmetric(NamedGroup::MlKem1024);
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
+        cfg.context = prover.context();
         pqtlsn_mpc::remote::connect_prover_with(
             cfg,
             policy,
             stream,
             pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os()),
-            Some(Arc::new(ChainProver { view: chain_for_prover.clone(), committer: posting_for_prover.clone(), submitter: SUBMITTER_SEED })),
+            Some(Arc::new(prover)),
             pqtlsn_mpc::remote::SeatKey::Keccak256(pqtlsn_sol_seat::chain::link_key_hash(&seat_link().public_key())),
         )
     };
@@ -686,6 +700,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
         let identity = Arc::new(seat_link());
         let deferred: Option<Arc<dyn pqtlsn_mpc::release::DeferredSeat>> = watch.then(|| {
             Arc::new(ChainSeat {
+                kind: SeatKind::Daemon,
                 view: chain.clone(),
                 poll: std::time::Duration::from_millis(5),
                 timeout: std::time::Duration::from_secs(20),
@@ -705,12 +720,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
         let t = std::thread::spawn(move || (0..sessions).map(|_| serve_notary(listener.accept().unwrap().0, &notary, |_| {})).collect::<Vec<_>>());
         (addr, t)
     };
-    let cfg = |context| {
-        let mut c = asymmetric(NamedGroup::MlKem1024);
-        c.release = pqtlsn_mpc::quorum::ReleaseOrder::ChainOrdered;
-        c.context = context;
-        c
-    };
+    let connect_prover = |request: [u8; 32], policy, stream| connect_prover_on(chain_for_prover.clone(), request, policy, stream);
     let refused = |r: pqtlsn_mpc::error::Result<Session>| match r {
         Err(MpcError::Refused(why)) => why,
         Err(e) => panic!("{e:?}"),
@@ -719,19 +729,26 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
 
     // No chain to watch: refused.
     let (addr, t) = serve(false, 1);
-    let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    let why = refused(connect_prover(ACCT, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert_eq!(why, pqtlsn_mpc::release::NOT_SERVED.why);
     assert!(t.join().unwrap()[0].is_err());
     // A request account the chain does not hold: refused.
     let (addr, t) = serve(true, 1);
-    let why = refused(connect_prover(cfg([0x01; 32]), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    let why = refused(connect_prover([0x01; 32], policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the request account is not claimed"), "{why}");
+    assert!(t.join().unwrap()[0].is_err());
+    // Spec stage 3: a prover reading another cluster (its context hashes another genesis) is
+    // refused at the hello, the seat recomputing the context from its own program and genesis.
+    let elsewhere = Arc::new(FakeChain { cluster: pqtlsn_sol_seat::chain::Cluster { genesis: [0x47; 32], ..chain.cluster }, ..FakeChain::default() });
+    let (addr, t) = serve(true, 1);
+    let why = refused(connect_prover_on(elsewhere, ACCT, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    assert!(why.starts_with("the session's context is not the hash of the notary's program and cluster"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
     // sol-review-3 L7: a request whose seat has another owner is refused at the hello, before any
     // work.
     chain.add_seat(SEAT, [0xee; 32], key().public_key(), &seat_link().public_key());
     let (addr, t) = serve(true, 1);
-    let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    let why = refused(connect_prover(ACCT, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("the request's seat does not hold"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
     chain.add_seat(SEAT, OWNER, key().public_key(), &seat_link().public_key());
@@ -739,7 +756,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     // the hello, with the reason sent to the prover.
     chain.set_seat_fee(ACCT, 1_000_000 - 1);
     let (addr, t) = serve(true, 1);
-    let why = refused(connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
+    let why = refused(connect_prover(ACCT, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert_eq!(why, "the request's seat fee is below the least this notary works for");
     assert!(t.join().unwrap()[0].is_err());
     assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
@@ -747,14 +764,14 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
 
     // Open, paying exactly the minimum: served, signed after the finalized commitment, Jorts signature checked by the prover.
     let (addr, t) = serve(true, 1);
-    let mut session = connect_prover(cfg(ACCT), policy.clone(), std::net::TcpStream::connect(addr).unwrap()).unwrap();
+    let mut session = connect_prover(ACCT, policy.clone(), std::net::TcpStream::connect(addr).unwrap()).unwrap();
     session.prepare().unwrap();
     let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
     let n = r.unwrap();
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)]);
-    let resp = pqtlsn_mpc::quorum::chain_response_commitment(&n.response_records).unwrap();
+    let resp = pqtlsn_mpc::quorum::deferred_response_commitment(&n.response_records).unwrap();
     check_release(&chain, &key().public_key(), &digest, &resp, n.response_records.len() as u32, &seen.sats);
     drop(session);
     let report = t.join().unwrap().remove(0).unwrap();
