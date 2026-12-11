@@ -26,21 +26,43 @@
 //!    Verifier `v` inputs `Δ_v`, its key combination `K_v` on the others' commitments (with the
 //!    public `P_0 = 1` of party 0 as the constant `-Δ_v λ1`), and `M_(v,v) = Δ_v Z_v` for itself.
 //!
-//! **Against any coalition that leaves one party `v` honest**: the commitments fix the summed
-//! powers `P̃_j` before `ρ`; `v`'s check binds the coalition's total of `A, B, C` (fixed before `λ`)
-//! to its committed total, except with probability about `2/p` (guessing `Δ_v`, or `λ` hitting a
-//! root); `A = r B` then gives `Σ_q ρ^q (P̃_(q+1) - r P̃_q) = 0`, so `P̃_q = r^q` for every `q` except
-//! with probability `k/p`; so `C` is the accumulator of the public `c` and the tag is its tag. Offsets
-//! that coalition members cancel among themselves leave the totals, which are all the program uses,
-//! unchanged. A deviation can only make `pass` false: an abort before any tag exists, which any
-//! party could cause by stopping. Under the asymmetric engine the two stages are proved with the
-//! others, so a garbler that releases the tag anyway is refused the signature.
+//! **Against any coalition that leaves one party `v` honest.** The argument is the response
+//! check's ([`crate::respcheck`], "Why a seat cannot force a pass"), with the coalition in the
+//! seat's place and `v` verifying:
+//! - *Fixed before each coin.* Before `ρ`: every party's committed values (its OT choice bits and
+//!   the offsets it sent), hence the summed `P̃_j`. Before `λ`: every party's wires `A_i, B_i, C_i`
+//!   (step 4), hence the coalition's total differences `(α, β, γ)` from the same combinations of
+//!   its committed values.
+//! - *Wires are the committed values.* `v`'s equation reduces to the coalition's total `Z` equal to
+//!   its committed total (`v`'s own `Δ_v Z_v` is on both sides). If `(α, β, γ) ≠ 0` then
+//!   `α + λ1 β + λ2 γ ≠ 0` except with probability `2^-128`, and passing then needs `Δ_v`: `1/p`.
+//!   Offsets that coalition members cancel among themselves leave the totals, which are all the
+//!   program uses, unchanged.
+//! - *The committed values are the powers.* `A = r B` on them is
+//!   `Σ_q ρ^q (P̃_(q+1) - r P̃_q) = 0`, coefficients fixed before `ρ`: `P̃_q = r^q` for every `q`
+//!   except with probability `(k - 1)/2^128`. So `C` is the accumulator of the public `c` and the
+//!   tag is its tag.
+//!
+//! A party that knew a coin in time gets a tag the others did not compute, and each is a test with
+//! its control (the coin known, the forgery out): `ρ` before the ladder gives the valid tag of
+//! another ciphertext
+//! (`tests::a_party_gets_an_altered_record_its_tag_only_if_it_knew_rho_before_committing`); `ρ`
+//! before the commitment or `λ` before it pass a shifted accumulator
+//! (`tests::a_party_that_would_use_rho_at_its_commitment_does_not_have_it`,
+//! `tests::a_party_passes_a_shifted_tag_only_if_it_knew_lambda_before_its_inputs_were_fixed`). The
+//! coins are the response check's toss, labelled with the record (`n`, sequence number,
+//! ciphertext), fresh at every toss (`tests::no_challenge_repeats_within_a_record_or_in_the_next_session`);
+//! a record's check is never run twice over one key: a failed check ends the session.
+//!
+//! A deviation can only make `pass` false: an abort before any tag exists, which any party could
+//! cause by stopping. Under the asymmetric engine the two stages are proved with the others, so a
+//! garbler that releases the tag anyway is refused the signature.
 
 use crate::circuit::{Bit, Builder};
 use crate::error::{Check, MpcError, Result};
 use crate::garble::{Handle, Output, Stage};
 use crate::party::Party;
-use crate::respcheck::{challenge, coin_toss, Engine};
+use crate::respcheck::{challenge, coin_toss, Engine, Rig};
 use crate::xorand::Program;
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::Fe1305;
@@ -92,11 +114,57 @@ pub(crate) struct Deviation {
     pub local_blocks: Option<Vec<Fe1305>>,
     /// Added to its share of `C`.
     pub acc_offset: Option<Fe1305>,
+    /// It commits to its share of `P_(j+1)` plus `commit_lies[j]`, and goes on computing with the share.
+    pub commit_lies: Vec<Fe1305>,
+    /// When it commits, if it already holds `ρ` it commits to powers off by `a_1 = −ρ a_2`,
+    /// `a_2 (c_(k−2) − ρ c_(k−1)) = t`, `t` being what its `C` has beyond the public combination of
+    /// its shares (`local_blocks`, `acc_offset`): its MAC combination then moves by `λ2 t` for every
+    /// `λ` and covers it. If `ρ` is not out yet it commits to its shares.
+    pub cover_if_rho_is_out: bool,
+    /// Not a deviation: challenges every party uses in place of the tossed ones ([`Rig`]; `mu` unused).
+    pub rig: Rig,
+    /// Not a deviation: party 0 records the challenges it used (`ρ, λ1, λ2`).
+    pub used: Option<std::sync::Arc<std::sync::Mutex<Vec<Fe1305>>>>,
 }
 
 impl Deviation {
     fn active(&self, me: usize) -> bool {
-        me == self.who && (!self.skew.is_empty() || self.local_blocks.is_some() || self.acc_offset.is_some())
+        me == self.who
+            && (!self.skew.is_empty()
+                || self.local_blocks.is_some()
+                || self.acc_offset.is_some()
+                || !self.commit_lies.is_empty()
+                || self.cover_if_rho_is_out)
+    }
+
+    /// What this party commits to: its shares `powers`, unless it deviates. `rho_tag` labels the
+    /// record's `ρ` toss.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn committed(&self, me: usize, powers: &[Fe1305], blocks: &[Fe1305], rho_tag: &[u8]) -> Vec<Fe1305> {
+        let mut out = powers.to_vec();
+        if !self.active(me) {
+            return out;
+        }
+        for (x, a) in out.iter_mut().zip(&self.commit_lies) {
+            *x = x.add(a);
+        }
+        #[cfg(test)]
+        if self.cover_if_rho_is_out {
+            let out_rho = crate::respcheck::OPENED.with(|o| o.borrow().iter().rev().find(|(t, _)| t == rho_tag).map(|(_, c)| challenge(c, 0)));
+            if let Some(rho) = self.rig.rho.or(out_rho) {
+                let k = blocks.len();
+                let mut t = self.acc_offset.unwrap_or(Fe1305::ZERO);
+                if let Some(mine) = &self.local_blocks {
+                    for q in 1..=k {
+                        t = t.add(&mine[k - q].sub(&blocks[k - q]).mul(&powers[q - 1]));
+                    }
+                }
+                let a2 = t.mul(&blocks[k - 2].sub(&rho.mul(&blocks[k - 1])).invert());
+                out[0] = out[0].sub(&rho.mul(&a2));
+                out[1] = out[1].add(&a2);
+            }
+        }
+        out
     }
 }
 
@@ -225,10 +293,12 @@ pub(crate) fn checked_tag_with<E: Engine>(e: &mut E, rs: &[Handle], seq: u64, ct
     // 1-2. The ladder, then the commitments.
     let powers = ladder(e.party(), r_share, k, dev)?;
     let delta = Fe1305::random(&mut e.party().prg);
-    let (keys, macs) = commit(e.party(), &delta, &powers)?;
-    // 3. rho, bound to the record.
     let bind = sha3_256_parts(&[b"pqtlsn/reqtag/record", &(n as u32).to_le_bytes(), &seq.to_be_bytes(), ct]);
-    let rho = challenge(&coin_toss(e.party(), &[b"reqtag/rho".as_slice(), &bind].concat())?, 0);
+    let rho_tag = [b"reqtag/rho".as_slice(), &bind].concat();
+    let (keys, macs) = commit(e.party(), &delta, &dev.committed(me, &powers, &blocks, &rho_tag))?;
+    // 3. rho, bound to the record.
+    let rho = challenge(&coin_toss(e.party(), &rho_tag)?, 0);
+    let rho = dev.rig.rho.unwrap_or(rho);
     // Coefficients on P_1 .. P_k (index q - 1): A has rho^(q-1), B rho^q (q < k), C c_(k-q).
     let mut ca = Vec::with_capacity(k);
     let mut cb = Vec::with_capacity(k);
@@ -261,7 +331,10 @@ pub(crate) fn checked_tag_with<E: Engine>(e: &mut E, rs: &[Handle], seq: u64, ct
     let fixed = e.run(&stage, &mine)?.kept;
     // 5. lambda.
     let coins = coin_toss(e.party(), &[b"reqtag/lambda".as_slice(), &bind].concat())?;
-    let (l1, l2) = (challenge(&coins, 1), challenge(&coins, 2));
+    let (l1, l2) = dev.rig.lambda.unwrap_or((challenge(&coins, 1), challenge(&coins, 2)));
+    if let (0, Some(used)) = (me, &dev.used) {
+        used.lock().map_err(|_| MpcError::Protocol("the challenge record"))?.extend([rho, l1, l2]);
+    }
     let comb = |v: &[Fe1305]| dot(&ca, v).add(&l1.mul(&dot(&cb, v))).add(&l2.mul(&dot(&cc, v)));
     // This party's inputs: Δ, its key combination on the others' commitments (party 0's public
     // P_0 = 1 enters every other verifier's key as -Δ λ1), its MAC combination towards each
@@ -482,7 +555,7 @@ mod tests {
             let alt_blocks = mac_blocks(&altered);
             let delta = alt_blocks[a].sub(&blocks[a]);
             let d = delta.mul(&blocks[k - m - 1].invert());
-            let dev = Deviation { who: 0, skew: vec![(m, 0, d)], local_blocks: Some(alt_blocks.clone()), acc_offset: None };
+            let dev = Deviation { who: 0, skew: vec![(m, 0, d)], local_blocks: Some(alt_blocks.clone()), ..Deviation::default() };
             // Control: the ladder and accumulators exactly as the tag stage used to receive them.
             let (mut parties, _) = local_parties(n);
             all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
@@ -523,7 +596,7 @@ mod tests {
             for o in honest {
                 assert_eq!(o.unwrap(), Outcome { pass: true, tag: native(&key, &ct) }, "n={n} asymmetric={asym}");
             }
-            let dev = Deviation { who: n - 1, skew: vec![], local_blocks: None, acc_offset: Some(Fe1305::ONE) };
+            let dev = Deviation { who: n - 1, acc_offset: Some(Fe1305::ONE), ..Deviation::default() };
             let (out, _) = run_as(n, asym, key, &ct, r, &dev, true);
             let mac = |o: &Result<Outcome>| matches!(o, Err(MpcError::Cheat { check: Check::Mac, .. }));
             assert!(out.iter().any(mac), "n={n} asymmetric={asym}: {out:?}");
@@ -538,11 +611,131 @@ mod tests {
     fn a_party_shifting_its_accumulator_gets_no_tag() {
         for (n, asym, who) in [(2, false, 1), (2, true, 0), (3, false, 2)] {
             let (key, ct, r) = record(3, 40);
-            let dev = Deviation { who, skew: vec![], local_blocks: None, acc_offset: Some(Fe1305::ONE) };
+            let dev = Deviation { who, acc_offset: Some(Fe1305::ONE), ..Deviation::default() };
             let (out, _) = run(n, asym, key, &ct, r, &dev);
             for o in &out {
                 assert_eq!(*o, Outcome { pass: false, tag: [0; 16] }, "n={n} asymmetric={asym} who={who}");
             }
+        }
+    }
+
+    /// Step `ρ` of the argument (see [`crate::respcheck`]: the same three steps, every party in the
+    /// seat's place): the commitments come before `ρ`. A party that knew `ρ` when it ran the ladder
+    /// gets the valid tag of another ciphertext: two skews of the last doubling, `d0 = −ρ d1`,
+    /// cancel in `A − r B` at that `ρ` and make the summed accumulator the altered record's, and
+    /// its commitments cover its own accumulator of the altered blocks. Control: with `ρ` known the
+    /// altered record's tag comes out at every party; with `ρ` tossed after the commitments, no tag.
+    #[test]
+    fn a_party_gets_an_altered_record_its_tag_only_if_it_knew_rho_before_committing() {
+        for (n, asym) in [(2, false), (2, true), (3, false)] {
+            let (key, ct, r) = record(5, 131);
+            let blocks = mac_blocks(&ct);
+            let k = blocks.len();
+            let m = 8; // the last doubling: r^9, r^10, r^11 from the receiver factor r^8
+            assert!(2 * m >= k && m + 3 <= k);
+            let mut altered = ct.clone();
+            altered[16 * (k - m - 1)] ^= 0x01;
+            let alt_blocks = mac_blocks(&altered);
+            let change = alt_blocks[k - m].sub(&blocks[k - m]);
+            let guess = Fe1305::random(&mut Prg::new(&[71; 32], 0));
+            // The others accumulate the public blocks on the skewed powers:
+            // c[k-m-1] d0 + c[k-m-2] d1 = change with d0 = -guess d1.
+            let d1 = change.mul(&blocks[k - m - 2].sub(&guess.mul(&blocks[k - m - 1])).invert());
+            let d0 = guess.mul(&d1).neg();
+            let dev = Deviation {
+                who: 0,
+                skew: vec![(m, 0, d0), (m, 1, d1)],
+                local_blocks: Some(alt_blocks),
+                cover_if_rho_is_out: true,
+                ..Deviation::default()
+            };
+            let known = Deviation { rig: Rig { rho: Some(guess), ..Rig::default() }, ..dev.clone() };
+            let (out, _) = run(n, asym, key, &ct, r, &known);
+            for o in &out {
+                assert_eq!(
+                    *o,
+                    Outcome { pass: true, tag: native(&key, &altered) },
+                    "control, n={n} asymmetric={asym}: a known rho gives the altered record's tag"
+                );
+            }
+            let (out, _) = run(n, asym, key, &ct, r, &dev);
+            for o in &out {
+                assert_eq!(*o, Outcome { pass: false, tag: [0; 16] }, "n={n} asymmetric={asym}");
+            }
+        }
+    }
+
+    /// The order of the commitments and `ρ`, against a party that uses whatever coin is already
+    /// open: it moves its accumulator share and, if it holds `ρ` when it commits, commits to the
+    /// powers that cover the move. Control: holding `ρ`, a tag that is not the record's comes out
+    /// as passed. In the protocol it commits before `ρ` is tossed, and gets none.
+    #[test]
+    fn a_party_that_would_use_rho_at_its_commitment_does_not_have_it() {
+        for (n, asym, who) in [(2, false, 1), (2, true, 0), (3, false, 1)] {
+            let (key, ct, r) = record(6, 40);
+            let dev = Deviation { who, acc_offset: Some(Fe1305::ONE), cover_if_rho_is_out: true, ..Deviation::default() };
+            let guess = Fe1305::random(&mut Prg::new(&[72; 32], 0));
+            let known = Deviation { rig: Rig { rho: Some(guess), ..Rig::default() }, ..dev.clone() };
+            let (out, _) = run(n, asym, key, &ct, r, &known);
+            for o in &out {
+                assert!(o.pass && o.tag != native(&key, &ct), "control, n={n} asymmetric={asym} who={who}: holding rho passes a shifted tag");
+            }
+            let (out, _) = run(n, asym, key, &ct, r, &dev);
+            for o in &out {
+                assert_eq!(*o, Outcome { pass: false, tag: [0; 16] }, "n={n} asymmetric={asym} who={who}");
+            }
+        }
+    }
+
+    /// Step `λ`: every party's `A, B, C` are kept wires before `λ`. A party that knew `λ1, λ2` when
+    /// it committed moves its accumulator share by `t` and commits to powers off by
+    /// `a_(j+1) = −λ1 a_j`, `a_1 (1 + λ2 Σ_j c_(k−j) (−λ1)^(j−1)) = λ2 t`: its `Z` then equals the
+    /// combination it holds MACs on for every `ρ`. Control: with `λ` known a tag that is not the
+    /// record's comes out as passed; with `λ` tossed after the inputs are fixed, no tag.
+    #[test]
+    fn a_party_passes_a_shifted_tag_only_if_it_knew_lambda_before_its_inputs_were_fixed() {
+        for (n, asym, who) in [(2, false, 1), (2, true, 0), (3, false, 2)] {
+            let (key, ct, r) = record(7, 40);
+            let blocks = mac_blocks(&ct);
+            let k = blocks.len();
+            let mut prg = Prg::new(&[73; 32], 0);
+            let (l1, l2) = (Fe1305::random(&mut prg), Fe1305::random(&mut prg));
+            let pw: Vec<Fe1305> = (0..k)
+                .scan(Fe1305::ONE, |x, _| {
+                    let v = *x;
+                    *x = x.mul(&l1).neg();
+                    Some(v)
+                })
+                .collect();
+            let sum = (1..=k).fold(Fe1305::ZERO, |a, j| a.add(&blocks[k - j].mul(&pw[j - 1])));
+            let a1 = l2.mul(&Fe1305::ONE.add(&l2.mul(&sum)).invert());
+            let dev = Deviation { who, acc_offset: Some(Fe1305::ONE), commit_lies: pw.iter().map(|x| x.mul(&a1)).collect(), ..Deviation::default() };
+            let known = Deviation { rig: Rig { lambda: Some((l1, l2)), ..Rig::default() }, ..dev.clone() };
+            let (out, _) = run(n, asym, key, &ct, r, &known);
+            for o in &out {
+                assert!(o.pass && o.tag != native(&key, &ct), "control, n={n} asymmetric={asym} who={who}: a known lambda passes a shifted tag");
+            }
+            let (out, _) = run(n, asym, key, &ct, r, &dev);
+            for o in &out {
+                assert_eq!(*o, Outcome { pass: false, tag: [0; 16] }, "n={n} asymmetric={asym} who={who}");
+            }
+        }
+    }
+
+    /// No challenge serves twice: `ρ, λ1, λ2` differ, and a second session over the same record and
+    /// key uses none of the first one's.
+    #[test]
+    fn no_challenge_repeats_within_a_record_or_in_the_next_session() {
+        let used = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (key, ct, r) = record(8, 40);
+        for _ in 0..2 {
+            run(2, false, key, &ct, r, &Deviation { who: usize::MAX, used: Some(used.clone()), ..Deviation::default() });
+        }
+        let used = used.lock().unwrap();
+        assert_eq!(used.len(), 6);
+        let mut seen = std::collections::HashSet::new();
+        for c in used.iter() {
+            assert!(*c != Fe1305::ZERO && *c != Fe1305::ONE && seen.insert(c.to_bytes_le().to_vec()), "a challenge is constant or repeats");
         }
     }
 }

@@ -174,9 +174,10 @@ What it needs and what it gives:
   sent (`tests/proved_tail.rs`). Measured: 3.9 MB request phase at 10 kB, 10 MB at 100 kB (two parties, in
   process), against 44 MB for 10 kB joint; live, `pq.cloudflareresearch.com` answered `200` to both sizes.
   **What it weakens:** a notary that is also on the network path between the prover and the server can drop
-  the proved records and put another body of the same length in their place (the head, with the request line
-  and every header, stays the computation's), once per session, under the prover's credential, and the prover
-  does not learn of it; a notary that is always on the prover's path can do it in every session. With the request encrypted jointly a seat on the path can only deny service. As with any request
+  the proved records and put another tail in their place: every header after the credential's line and the body,
+  at any length (only the head, the request line through the line holding the last private byte, is the
+  computation's), once per session, under the prover's credential, and the prover does not learn of it; a
+  proved-tail answer is as good as its notary if it is on the path, and one with nothing private is refused; a notary that is always on the prover's path can do it in every session. With the request encrypted jointly a seat on the path can only deny service. As with any request
   in several records, the prover can withhold the last ones, so the server may answer an incomplete request.
 - **Prover-held tail** (`RequestSplit::ProverTail`, split byte 5 or 6), any mode and the two main engines: for a
   request that ends in one private body of class `Any`, the head is made by the computation and the body is

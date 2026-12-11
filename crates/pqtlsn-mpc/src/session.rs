@@ -477,6 +477,32 @@ mod tests {
         assert_eq!(p.check_response(Some(&[])).unwrap_err(), MpcError::Refused("the response check runs once per session"));
     }
 
+    /// System read F10: records `Seal` would refuse (five full records, more than the largest
+    /// buffer; a record that is not application data) are refused before the first check stage,
+    /// so the seat never works on a response that could not be committed.
+    #[test]
+    fn the_response_check_refuses_a_response_the_program_would_not_seal() {
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        cfg.seal_links = false;
+        cfg.release = ReleaseOrder::ChainOrdered;
+        cfg.response_check = ResponseCheck::Tags;
+        let full = |ty: u8| {
+            let len = (1usize << 14) + 1 + 16;
+            let mut r = vec![ty, 3, 3, (len >> 8) as u8, len as u8];
+            r.resize(5 + len, 0x5a);
+            r
+        };
+        let five = vec![full(23); 5];
+        let handshake = vec![full(22)];
+        assert!(five[..4].concat().len() <= pqtlsn_sol_wire::account::request::MAX_BUFFER as usize, "four fit");
+        for records in [five, handshake] {
+            let mut s = Session::unprepared(cfg, FlightPolicy::web("notary.test", 0)).unwrap();
+            let p = &mut s.parties[0];
+            p.sats_wires = Some(Vec::new());
+            assert_eq!(p.check_response(Some(&records)).unwrap_err(), MpcError::Refused("a response the program would not seal"));
+        }
+    }
+
     /// The gate counts behind the report; `--nocapture` prints the table.
     #[test]
     fn circuit_sizes() {

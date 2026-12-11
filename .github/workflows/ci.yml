@@ -70,7 +70,7 @@ jobs:
         run: |
           cargo run --locked -q -p pqtlsn-sol-wire --example layouts -- --json | diff -u explorer/layouts.json -
           cargo run --locked -q -p pqtlsn-sol-wire --example explorer_fixtures | diff -u explorer/test/fixtures.json -
-          node --test explorer/test/crypto.test.mjs explorer/test/decode.test.mjs explorer/test/sources.test.mjs explorer/test/page.test.mjs
+          node --test explorer/test/crypto.test.mjs explorer/test/decode.test.mjs explorer/test/sources.test.mjs explorer/test/page.test.mjs explorer/test/open.test.mjs
       - name: the seat page's scripts (no browser)
         # seat/prove.test.mjs drives a browser and runs where Playwright is installed.
         run: node --test seat/solana-rpc-429.test.mjs seat/wss-close.test.mjs
@@ -141,7 +141,10 @@ jobs:
             cargo-build-sbf --arch v3 --sbf-out-dir ../../target/deploy/litesvm -- --locked --ignore-rust-version)
       - name: explorer/layouts-sol.json is what the program crates print
         working-directory: sol
-        run: cargo run --locked -q -p pqtlsn-sol-client --example explorer_layouts | diff -u ../explorer/layouts-sol.json -
+        run: |
+          cargo run --locked -q -p pqtlsn-sol-client --example explorer_layouts | diff -u ../explorer/layouts-sol.json -
+          # The explorer's parity cases: what the program's own OpenState::open concludes.
+          cargo run --locked -q -p pqtlsn-sol-client --example explorer_open_vectors | diff -q ../explorer/test/open-vectors.json -
       - name: LiteSVM and host tests (every test target of the workspace)
         working-directory: sol
         # `--tests` takes every test file: one added under sol/*/tests runs here without a list to

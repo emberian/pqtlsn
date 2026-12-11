@@ -572,6 +572,91 @@ impl Link for TcpLink {
     }
 }
 
+/// How much a [`ReadingTcpLink`] holds unread before its reader waits (the bound of what a pipe
+/// link's driver holds, `crate::pipe::IN_CAP`).
+const READ_AHEAD: usize = crate::pipe::IN_CAP;
+
+/// A TCP connection as a [`Link`] that keeps reading on a thread of its own into a bounded buffer
+/// while its owner is blocked sending: how a relay holds a prover's connection.
+///
+/// A splice pump sends on a link and receives from it on one thread. Over plain TCP that thread,
+/// blocked writing to a prover whose party has stopped reading (its own bounded backlog full while
+/// it sends), stops reading that prover, whose send then blocks too: both TCP buffers full, nothing
+/// moves (seen 2026-12-10 on the authenticated engine, prover behind a home router 170 ms from the
+/// relay: 5.2 MB unread at the relay, 3.9 MB at the prover, both `rwnd_limited`). With the relay
+/// always reading, the prover's send completes, its party reads again, and the relay's send
+/// completes. A browser link needs no such thread: its driver buffers what arrives the same way.
+pub struct ReadingTcpLink {
+    stream: std::net::TcpStream,
+    chunks: Receiver<io::Result<Vec<u8>>>,
+    /// Bytes buffered by the reader and not yet received.
+    held: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    /// The front chunk's rest, after a short `recv`.
+    rest: Vec<u8>,
+}
+
+impl ReadingTcpLink {
+    pub fn new(stream: std::net::TcpStream) -> io::Result<Self> {
+        let mut reader = stream.try_clone()?;
+        let (tx, chunks) = mpsc::channel();
+        let held = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let h = held.clone();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                {
+                    let (m, cv) = &*h;
+                    let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    while *g >= READ_AHEAD {
+                        g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+                match std::io::Read::read(&mut reader, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        *h.0.lock().unwrap_or_else(PoisonError::into_inner) += n;
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self { stream, chunks, held, rest: Vec::new() })
+    }
+}
+
+impl Link for ReadingTcpLink {
+    fn send(&mut self, b: &[u8]) -> io::Result<()> {
+        std::io::Write::write_all(&mut self.stream, b)
+    }
+    fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        if self.rest.is_empty() {
+            match self.chunks.recv_timeout(timeout) {
+                Ok(Ok(c)) => self.rest = c,
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(ErrorKind::TimedOut.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.rest.len());
+        buf[..n].copy_from_slice(&self.rest[..n]);
+        self.rest.drain(..n);
+        let (m, cv) = &*self.held;
+        *m.lock().unwrap_or_else(PoisonError::into_inner) -= n;
+        cv.notify_all();
+        Ok(n)
+    }
+    fn close(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Relay {
     /// Accept provers on `listener` until `stop`, serving each on its own thread. Anyone can open
     /// a TCP connection, so each takes a permit from `admission` (the relay's bounds for its
@@ -598,8 +683,9 @@ impl Relay {
                         };
                         let _ = s.set_nonblocking(false);
                         let _ = s.set_nodelay(true);
+                        let Ok(link) = ReadingTcpLink::new(s) else { continue };
                         let r = relay.clone();
-                        std::thread::spawn(move || r.serve(Box::new(TcpLink(s)), Some(permit)));
+                        std::thread::spawn(move || r.serve(Box::new(link), Some(permit)));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
@@ -812,5 +898,52 @@ mod tests {
         b.close();
         p.close();
         let _ = served.join();
+    }
+
+    /// Both ends send far more than TCP buffers hold before reading anything (a party whose
+    /// backlog is full while it sends): over plain TCP links the splice wedges with both buffers
+    /// full; with links that keep reading it completes.
+    #[test]
+    fn a_splice_does_not_wedge_when_both_ends_send_before_reading() {
+        const N: usize = 24 << 20;
+        let r = relay(Duration::from_secs(5));
+        let reading_pair = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let far = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let near = l.accept().unwrap().0;
+            (far, Box::new(ReadingTcpLink::new(near).unwrap()) as Box<dyn Link>)
+        };
+        let (pf, pn) = reading_pair();
+        let (bf, bn) = reading_pair();
+        for near in [pn, bn] {
+            let r = r.clone();
+            std::thread::spawn(move || r.serve(near, None));
+        }
+        let ok = |_: &[u8; 32]| b"ok".to_vec();
+        let ticket = [5u8; 32];
+        let end = |far: TcpStream, prover: bool| {
+            // A wedged splice fails the test instead of hanging it.
+            far.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+            std::thread::spawn(move || {
+                let mut l =
+                    join(Box::new(TcpLink(far)), &REQ, &ticket, prover.then_some(&ok as &dyn Fn(&[u8; 32]) -> Vec<u8>), Duration::from_secs(5))?;
+                l.send(&vec![u8::from(prover); N])?;
+                let mut got = 0;
+                let mut buf = vec![0u8; 1 << 16];
+                while got < N {
+                    let n = l.recv(&mut buf, Duration::from_secs(20))?;
+                    if n == 0 {
+                        return Err(io::Error::from(ErrorKind::UnexpectedEof));
+                    }
+                    assert!(buf[..n].iter().all(|&b| b == u8::from(!prover)));
+                    got += n;
+                }
+                Ok::<usize, io::Error>(got)
+            })
+        };
+        let p = end(pf, true);
+        let b = end(bf, false);
+        assert_eq!(p.join().unwrap().unwrap(), N);
+        assert_eq!(b.join().unwrap().unwrap(), N);
     }
 }

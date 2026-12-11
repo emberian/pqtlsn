@@ -24,23 +24,74 @@
 //!    `Zs = As + λ1 Bs + λ2 accs`.
 //!
 //! Once per session:
-//! 7. **Challenges `μ_i`** (a third coin toss, after every `Zs_i` is kept; `μ_0 = 1`), and one MAC
-//!    check on carried wires: `Z = Σ μ_i Zs_i` (`resp_fold`, `respFold_eval`), then
-//!    `mac = (Δ Z + K = M)` with `K = Σ μ_i K_i`, `M = Σ μ_i M_i` each party's own (`resp_mac`,
-//!    `respMac_eval`). One `Δ` product per session instead of one per record (about 25k AND fewer
-//!    per record after the first: a public `μ` folds its multiplier).
+//! 7. **Challenges `μ_i`** ([`mus`]: a third coin toss, after every `Zs_i` is kept; `μ_0 = 1`, one
+//!    for every record), and one MAC check on carried wires: `Z = Σ μ_i Zs_i` (`resp_fold`,
+//!    `respFold_eval`), then `mac = (Δ Z + K = M)` with `K = Σ μ_i K_i`, `M = Σ μ_i M_i` each
+//!    party's own (`resp_mac`, `respMac_eval`). One `Δ` product per session instead of one per
+//!    record (about 25k AND fewer per record after the first: a public `μ` folds its multiplier).
 //! 8. **Verdicts** (`resp_gate`, `respGate_eval`): per record `pass = ok ∧ mac` and the gated bytes.
 //!
-//! Against a seat that deviates anywhere:
-//! - The MAC check binds its kept inputs `As, Bs, accs` (fixed before `λ`) to the committed shares:
-//!   an error `e_i` in any record's `Zs_i` (fixed before `μ`) leaves `Σ μ_i e_i = 0` with
-//!   probability at most `1/p`, and otherwise passing needs `Δ`; about `3/p` in all.
-//! - The commitments fix the values `P̃_j` before `ρ`. Then `A = r B` gives
-//!   `Σ_j ρ^j (P̃_(j+1) − r P̃_j) = 0`, so `P̃_j = r^j` for every `j`, except with probability `k/p`.
-//! - So `acc` is the true Poly1305 accumulator and `pass` is the true tag check.
-//! - The seat can force "fail" (it can stop anyway), never "pass".
+//! # Why a seat cannot force a pass
 //!
-//! The prover gains nothing by forcing "pass" (it could commit anyway), so its inputs are not checked.
+//! The adversary is the seat, with the path. `N` records, record `i` of `k_i` blocks; a challenge
+//! is 128 bits of a coin, so "negligible" below is a count over `2^128`.
+//!
+//! **What is fixed before each coin.**
+//! - Before `ρ`: the committed values. The seat's choice bits in the commitment's OTs and the
+//!   offsets it then sends define one `x̃_(i,j)` per power, and its MAC on it; with the prover's
+//!   share that is `P̃_(i,j)`. The ladder is over, so nothing the seat did in it can still move.
+//! - Before `λ`: the wires `As_i, Bs_i, accs_i` (the stage of step 5), hence their differences
+//!   `(α_i, β_i, γ_i)` from the same combinations of the committed values, `ρ` being known.
+//! - Before `μ`: the wires `Zs_i` (the record stage), hence `e_i = α_i + λ1 β_i + λ2 γ_i`, the
+//!   difference of `Zs_i` from the combination the seat holds a MAC on.
+//!
+//! **The steps.**
+//! 1. *Wires are the committed values.* If some `(α_i, β_i, γ_i) ≠ 0`, then `e_i ≠ 0` except with
+//!    probability `2^-128` (over `λ`). If some `e_i ≠ 0`, then `E = Σ μ_i e_i ≠ 0` except with
+//!    probability `2^-128` (over `μ`; `μ_0 = 1` costs nothing, the others being independent of it).
+//!    With `E ≠ 0` the check `Δ Z + K = M` needs the seat's `M` to be off by `Δ E`: a guess of `Δ`,
+//!    `1/p`, and the bit `mac` is all the seat ever sees that depends on `Δ`.
+//! 2. *The committed values are the powers.* On the committed values `A − r B` is
+//!    `Q_i(ρ) = Σ_(j<k) ρ^j (P̃_(i,j+1) − r P̃_(i,j))` with `P̃_(i,0) = 1`, a polynomial whose
+//!    coefficients were fixed before `ρ`. `ok` needs `Q_i(ρ) = 0`: every coefficient is zero, that
+//!    is `P̃_(i,j) = r^j` for all `j`, except with probability `(k_i − 1)/2^128`.
+//! 3. *So the verdict is the tag check.* `acc` is then the record's Poly1305 accumulator and `ok`
+//!    compares its tag with the received one.
+//!
+//! In all, a pass on a record the server did not send has probability at most
+//! `(Σ_i (k_i − 1) + N + 1)/2^128 + 1/p`: about `2^-118` for one 16 KiB record (`k = 1030`).
+//!
+//! **What a seat that knew a coin in time would do** (each is a test with its control, in which the
+//! coin is known and the forgery passes):
+//! - `ρ` before committing: two skews of one doubling, `d0 = −ρ d1`, cancel in `Q(ρ)` and absorb a
+//!   changed ciphertext block
+//!   (`tests::a_seat_passes_an_altered_record_only_if_it_knew_rho_before_committing`).
+//! - `λ` before committing: commitments off by `a_(j+1) = −λ1 a_j` make `Zs` agree with its MAC
+//!   for every `ρ` while `accs` is off by a chosen amount, which passes a changed tag
+//!   (`tests::a_seat_passes_a_changed_tag_only_if_it_knew_lambda_before_its_inputs_were_fixed`).
+//! - Two records with one `μ`: opposite offsets on the two accumulator shares cancel in `Σ μ_i Zs_i`
+//!   and pass two changed tags
+//!   (`tests::a_seat_skewing_two_records_by_opposite_amounts_passes_only_if_they_share_a_mu`,
+//!   `tests::every_record_has_its_own_mu`).
+//!
+//! **What may be shared, and what the order is for.** One `ρ` and one `λ` serve every record: each
+//! record's `Q_i` and `(α_i, β_i, γ_i)` are fixed before them, and the bound above counts every
+//! record. A `μ` belongs to one record. No coin serves two sessions: a coin is a hash of the
+//! session id, its label and both parties' fresh seeds, each committed before either is opened
+//! (`tests::a_party_opening_another_seed_than_it_committed_to_is_refused`,
+//! `tests::a_replayed_seed_does_not_repeat_a_coin`), and the check runs once per session
+//! (`SessionParty::check_response`): the party that opens last can stop when it has seen a coin,
+//! which ends the session, and cannot toss again over the same keys. `ρ` after the commitments is
+//! what step 2 stands on. `λ` after step 5 is what makes step 1 a count of roots: tossed together
+//! with `ρ` it would leave the seat choosing `(α, β, γ)` with `λ` in hand, and the argument would
+//! rest on the seat not knowing `r`. `μ` needs only to come after step 5 too (then `E` is a nonzero
+//! polynomial of degree 2 in `λ, μ`); it has its own toss, after the `Zs_i`.
+//!
+//! The seat can force "fail" (it can stop anyway), never "pass". A failed or aborted check faults
+//! nobody: the prover commits nothing.
+//!
+//! The prover gains nothing by forcing "pass" (it could commit anyway), so its inputs are not
+//! checked. It holds `Δ` and learns `K`; neither says anything of `r`, `s` or the seat's shares.
 
 use crate::circuit::{const_bytes, Bit, Builder};
 use crate::error::{MpcError, Result};
@@ -216,22 +267,64 @@ pub(crate) fn coin_toss(p: &mut Party, tag: &[u8]) -> Result<[u8; 32]> {
     }
     all.sort_unstable();
     let parts: Vec<&[u8]> = [b"pqtlsn/respcheck/coins".as_slice(), tag, &p.sid].into_iter().chain(all.iter().map(<[u8; 32]>::as_slice)).collect();
-    Ok(sha3_256_parts(&parts))
+    let coins = sha3_256_parts(&parts);
+    #[cfg(test)]
+    OPENED.with(|o| o.borrow_mut().push((tag.to_vec(), coins)));
+    Ok(coins)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The coins this party has seen opened so far (label, coins): what a deviating party has in
+    /// hand at any point of the protocol. The tests run each party on a thread of its own.
+    pub(crate) static OPENED: std::cell::RefCell<Vec<(Vec<u8>, [u8; 32])>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn challenge(coins: &[u8; 32], i: u8) -> Fe1305 {
     Fe1305::from_bytes_le(&sha3_256_parts(&[b"pqtlsn/respcheck/challenge", coins, &[i]])[..16])
 }
 
+/// The record-batching challenges of step 7: `μ_0 = 1` and, for `i ≥ 1`, 128 bits of the coins and
+/// the index as eight bytes, so no two records of a stream share one, however many records.
+pub(crate) fn mus(coins: &[u8; 32], records: usize) -> Vec<Fe1305> {
+    (0..records as u64)
+        .map(|i| if i == 0 { Fe1305::ONE } else { Fe1305::from_bytes_le(&sha3_256_parts(&[b"pqtlsn/respcheck/mu", coins, &i.to_le_bytes()])[..16]) })
+        .collect()
+}
+
 /// A seat's deviations, for the tests that show they gain nothing. Empty in a session.
 #[derive(Clone, Default)]
 pub(crate) struct Deviation {
-    /// `(m, d)`: on the ladder's doubling `m`, skew product `i` (the `i`-th entry with that `m`) by `d`.
+    /// `(m, d)`: on the ladder's doubling `m` of record 0, skew product `i` (the `i`-th entry with
+    /// that `m`) by `d`.
     pub skew: Vec<(usize, Fe1305)>,
     /// Take `d * (own share of r^m)` back out, so the skew is exactly `d * r^m`.
     pub compensate: bool,
-    /// Added to the seat's kept share of `acc` of record `.0`.
-    pub acc_offset: Option<(usize, Fe1305)>,
+    /// `(i, d)`: `d` is added to the seat's kept share of `acc` of record `i`.
+    pub acc_offsets: Vec<(usize, Fe1305)>,
+    /// `(i, a)`: the seat commits to its share of `P_(j+1)` of record `i` plus `a[j]`, and goes on
+    /// computing with the share.
+    pub commit_lies: Vec<(usize, Vec<Fe1305>)>,
+    /// `(i, t)`: when the seat commits, if it already holds `ρ` it commits to powers of record `i`
+    /// off by `a_1 = −ρ a_2`, `a_2 (c_(k−2) − ρ c_(k−1)) = t`: the MAC combination then moves by
+    /// `λ2 t` for every `λ`, which covers an accumulator share moved by `t`. If `ρ` is not out yet
+    /// it commits to its shares.
+    #[cfg(test)]
+    pub lie_if_rho_is_out: Option<(usize, Fe1305)>,
+    /// Not a deviation: challenges known before they are tossed (see [`Rig`]).
+    pub rig: Rig,
+    /// Not a deviation: the prover records the challenges it used (`ρ, λ1, λ2, μ_1, ..`).
+    pub used: Option<std::sync::Arc<std::sync::Mutex<Vec<Fe1305>>>>,
+}
+
+/// Challenges both parties use in place of the tossed ones: the coin a seat could predict. Only the
+/// tests' controls set one, to show that the deviation beside it is a forgery whenever its coin is
+/// known in time, so that the same deviation failing in the protocol is the coin's doing.
+#[derive(Clone, Default)]
+pub(crate) struct Rig {
+    pub rho: Option<Fe1305>,
+    pub lambda: Option<(Fe1305, Fe1305)>,
+    pub mu: Option<Vec<Fe1305>>,
 }
 
 /// Check `records` (each `17 03 03 ‖ len ‖ ct ‖ tag`, sequence numbers from `first_seq`) under the
@@ -262,10 +355,30 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     }
     // 3. The seat's commitments, under the prover's delta.
     let delta = Fe1305::random(&mut e.party().prg);
-    let flat: Vec<Fe1305> = powers.iter().flatten().copied().collect();
+    let mut flat: Vec<Vec<Fe1305>> = powers.clone();
+    if me == 1 {
+        for (i, lies) in &dev.commit_lies {
+            for (x, a) in flat[*i].iter_mut().zip(lies) {
+                *x = x.add(a);
+            }
+        }
+    }
+    #[cfg(test)]
+    if let (1, Some((i, t))) = (me, dev.lie_if_rho_is_out) {
+        let out = OPENED.with(|o| o.borrow().iter().rev().find(|(tag, _)| tag == b"rho").map(|(_, c)| challenge(c, 0)));
+        if let Some(rho) = dev.rig.rho.or(out) {
+            let blocks = mac_blocks(parsed[i].0);
+            let k = blocks.len();
+            let a2 = t.mul(&blocks[k - 2].sub(&rho.mul(&blocks[k - 1])).invert());
+            flat[i][0] = flat[i][0].sub(&rho.mul(&a2));
+            flat[i][1] = flat[i][1].add(&a2);
+        }
+    }
+    let flat: Vec<Fe1305> = flat.into_iter().flatten().collect();
     let macs = commit_seat_shares(e.party(), &delta, &flat)?;
     // 4. rho; every party's shares of A, B, acc, and the matching MAC combinations.
     let rho = challenge(&coin_toss(e.party(), b"rho")?, 0);
+    let rho = dev.rig.rho.unwrap_or(rho);
     let mut lin = Vec::with_capacity(records.len());
     let mut at = 0;
     for (i, (ct, _)) in parsed.iter().enumerate() {
@@ -288,10 +401,8 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
             b = b.add(&Fe1305::ONE);
         }
         if me == 1 {
-            if let Some((r, d)) = dev.acc_offset {
-                if r == i {
-                    acc = acc.add(&d);
-                }
+            for (_, d) in dev.acc_offsets.iter().filter(|(r, _)| *r == i) {
+                acc = acc.add(d);
             }
         }
         let tags = &macs[at..at + k];
@@ -320,7 +431,7 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     let mine: Vec<u8> = lin.iter().flat_map(|(v, _)| v.iter().flat_map(fe_bits)).collect();
     let fixed = e.run(&fixed, &mine)?.kept;
     let coins = coin_toss(e.party(), b"lambda")?;
-    let (l1, l2) = (challenge(&coins, 1), challenge(&coins, 2));
+    let (l1, l2) = dev.rig.lambda.unwrap_or((challenge(&coins, 1), challenge(&coins, 2)));
     // 6. Per record (the Lean-emitted `resp_record`, in one stage): `ok = (A = r B) ∧ (tag = T)` and
     //    the seat's `Zs = As + λ1 Bs + λ2 accs`, both kept; nothing is output yet.
     let mut b2 = Builder::new();
@@ -351,7 +462,12 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     //    for the session, on `Z = Σ μ_i Zs_i` formed from the kept `Zs_i` (`resp_fold`) and
     //    `K = Σ μ_i K_i`, `M = Σ μ_i M_i`, which each party combines alone.
     let mu_coins = coin_toss(e.party(), b"mu")?;
-    let mu: Vec<Fe1305> = (0..parsed.len()).map(|i| if i == 0 { Fe1305::ONE } else { challenge(&mu_coins, i as u8) }).collect();
+    let mu = dev.rig.mu.clone().unwrap_or_else(|| mus(&mu_coins, parsed.len()));
+    if let (0, Some(used)) = (me, &dev.used) {
+        let mut used = used.lock().map_err(|_| MpcError::Protocol("the challenge record"))?;
+        used.extend([rho, l1, l2]);
+        used.extend_from_slice(&mu[1..]);
+    }
     let mut b3 = Builder::new();
     let mut carried = Vec::new();
     let mut gates = Vec::with_capacity(parsed.len());
@@ -704,7 +820,7 @@ mod tests {
             skewed[m] = skewed[m].add(&d.mul(&pw[m - 1]));
             let acc = |c: &[Fe1305], p: &[Fe1305]| c.iter().enumerate().fold(Fe1305::ZERO, |a, (i, x)| a.add(&x.mul(&p[k - 1 - i])));
             assert_eq!(acc(&altered, &skewed), acc(&mac_blocks(ct), &pw));
-            let dev = Deviation { skew: vec![(m, d)], compensate: true, acc_offset: None };
+            let dev = Deviation { skew: vec![(m, d)], compensate: true, ..Deviation::default() };
             let (v, _) = run_check(asym, recs, key, iv, dev);
             assert!(!v[0][0].pass && !v[1][0].pass, "asymmetric={asym}");
             assert!(v[0][1].pass && v[0][2].pass, "asymmetric={asym}");
@@ -723,12 +839,276 @@ mod tests {
                 let n = recs[at].len();
                 let t = u128::from_le_bytes(recs[at][n - 16..].try_into().unwrap()).wrapping_add(1);
                 recs[at][n - 16..].copy_from_slice(&t.to_le_bytes());
-                let dev = Deviation { skew: vec![], compensate: false, acc_offset: Some((at, Fe1305::ONE)) };
+                let dev = Deviation { acc_offsets: vec![(at, Fe1305::ONE)], ..Deviation::default() };
                 let (v, _) = run_check(asym, recs, key, iv, dev);
                 for party in &v {
                     assert!(party.iter().all(|x| !x.pass), "asymmetric={asym}, record {at}");
                 }
             }
+        }
+    }
+
+    /// One application record of `len` inner bytes (content, then type 23).
+    fn one_record(key: &[u8; 32], iv: &[u8; 12], len: usize) -> Vec<Vec<u8>> {
+        let mut inner = vec![b'x'; len - 1];
+        inner.push(23);
+        vec![seal(key, iv, 0, &inner)]
+    }
+
+    /// Step `ρ` of the argument: the commitments come before `ρ`. A seat that knew `ρ` when it ran
+    /// the ladder passes a record whose ciphertext the path changed: it skews two products of the
+    /// last doubling by `d0 = −ρ d1`, which cancels in `A − r B` at that `ρ` and nowhere else, and
+    /// `d1` is chosen so the skewed powers accumulate the altered blocks to the honest accumulator.
+    /// Control: with `ρ` known (rigged) the altered record passes; with `ρ` tossed after the
+    /// commitments, the same seat fails.
+    #[test]
+    fn a_seat_passes_an_altered_record_only_if_it_knew_rho_before_committing() {
+        for asym in [false, true] {
+            let (key, iv) = key_iv(6);
+            let honest = one_record(&key, &iv, 70);
+            let ct = &honest[0][5..honest[0].len() - 16];
+            let blocks = mac_blocks(ct);
+            let k = blocks.len();
+            // k = 7: the last doubling has receiver factor r^4 and makes r^5, r^6, r^7.
+            let m = 4;
+            assert_eq!(k, 7);
+            let mut recs = honest.clone();
+            // Block k - m (multiplied by r^m) is ciphertext block k - m - 1: block 0 is the aad's.
+            recs[0][5 + 16 * (k - m - 1)] ^= 0x01;
+            let altered = mac_blocks(&recs[0][5..recs[0].len() - 16]);
+            let change = altered[k - m].sub(&blocks[k - m]);
+            let guess = Fe1305::random(&mut Prg::new(&[61; 32], 0));
+            // Products 0 and 1 make r^(m+1), r^(m+2), the powers of blocks k-m-1 and k-m-2:
+            // change + c[k-m-1] d0 + c[k-m-2] d1 = 0 with d0 = -guess d1.
+            let d1 = change.neg().mul(&altered[k - m - 2].sub(&guess.mul(&altered[k - m - 1])).invert());
+            let d0 = guess.mul(&d1).neg();
+            let dev = Deviation { skew: vec![(m, d0), (m, d1)], compensate: true, ..Deviation::default() };
+            let known = Deviation { rig: Rig { rho: Some(guess), ..Rig::default() }, ..dev.clone() };
+            let (v, _) = run_check(asym, recs.clone(), key, iv, known);
+            assert_eq!(
+                v[0],
+                vec![Verdict { pass: true, last: 23, alert: [0, 0] }],
+                "control, asymmetric={asym}: a known rho passes the altered record"
+            );
+            let (v, _) = run_check(asym, recs, key, iv, dev);
+            assert!(!v[0][0].pass && !v[1][0].pass, "asymmetric={asym}");
+        }
+    }
+
+    /// Step `λ` of the argument: the seat's `A, B, acc` are kept wires before `λ`. A seat that knew
+    /// `λ1, λ2` when it committed passes a record whose tag the path moved by `t`: it adds `t` to its
+    /// accumulator share and commits to powers off by `a_(j+1) = −λ1 a_j`, with `a_1` solving
+    /// `a_1 (1 + λ2 Σ_j c_(k−j) (−λ1)^(j−1)) = λ2 t`. Then `As + λ1 Bs + λ2 accs` equals the same
+    /// combination of the committed values for every `ρ`, so the MAC check passes on wires that are
+    /// not the committed ones. Control: with `λ` known the changed tag passes; tossed after the
+    /// inputs are fixed, the same seat fails.
+    #[test]
+    fn a_seat_passes_a_changed_tag_only_if_it_knew_lambda_before_its_inputs_were_fixed() {
+        for asym in [false, true] {
+            let (key, iv) = key_iv(7);
+            let mut recs = one_record(&key, &iv, 20);
+            let blocks = mac_blocks(&recs[0][5..recs[0].len() - 16]);
+            let k = blocks.len();
+            let n = recs[0].len();
+            let t = u128::from_le_bytes(recs[0][n - 16..].try_into().unwrap()).wrapping_add(1);
+            recs[0][n - 16..].copy_from_slice(&t.to_le_bytes());
+            let mut prg = Prg::new(&[62; 32], 0);
+            let (l1, l2) = (Fe1305::random(&mut prg), Fe1305::random(&mut prg));
+            // (-l1)^(j-1) for j = 1..k, and the sum over the powers' blocks c_(k-j).
+            let pw: Vec<Fe1305> = (0..k)
+                .scan(Fe1305::ONE, |x, _| {
+                    let v = *x;
+                    *x = x.mul(&l1).neg();
+                    Some(v)
+                })
+                .collect();
+            let sum = (1..=k).fold(Fe1305::ZERO, |a, j| a.add(&blocks[k - j].mul(&pw[j - 1])));
+            let a1 = l2.mul(&Fe1305::ONE.add(&l2.mul(&sum)).invert());
+            let lies: Vec<Fe1305> = pw.iter().map(|x| x.mul(&a1)).collect();
+            let dev = Deviation { acc_offsets: vec![(0, Fe1305::ONE)], commit_lies: vec![(0, lies)], ..Deviation::default() };
+            let known = Deviation { rig: Rig { lambda: Some((l1, l2)), ..Rig::default() }, ..dev.clone() };
+            let (v, _) = run_check(asym, recs.clone(), key, iv, known);
+            assert_eq!(
+                v[0],
+                vec![Verdict { pass: true, last: 23, alert: [0, 0] }],
+                "control, asymmetric={asym}: a known lambda passes the changed tag"
+            );
+            let (v, _) = run_check(asym, recs, key, iv, dev);
+            assert!(!v[0][0].pass && !v[1][0].pass, "asymmetric={asym}");
+        }
+    }
+
+    /// Step `μ` of the argument: every `Zs_i` is a kept wire before `μ`, and no two records share a
+    /// `μ`. The path moves two records' tags by `+1` and `−1` and the seat moves its two accumulator
+    /// shares by the same amounts: the errors `λ2` and `−λ2` of the two `Zs` cancel in `Σ μ_i Zs_i`
+    /// exactly when the two records have the same `μ`. Controls: with `μ` constant (records 0 and 1),
+    /// or one `μ` for every record after the first (records 1 and 2), both changed tags pass; with
+    /// the tossed `μ_i` no record passes.
+    #[test]
+    fn a_seat_skewing_two_records_by_opposite_amounts_passes_only_if_they_share_a_mu() {
+        let shared = Fe1305::random(&mut Prg::new(&[63; 32], 0));
+        for (asym, (up, down), same) in [
+            (false, (0, 1), vec![Fe1305::ONE; 3]),
+            (true, (0, 1), vec![Fe1305::ONE; 3]),
+            (false, (1, 2), vec![Fe1305::ONE, shared, shared]),
+            (false, (2, 0), vec![Fe1305::ONE; 3]),
+        ] {
+            let (key, iv) = key_iv(8);
+            let mut recs = stream(&key, &iv);
+            for (at, plus) in [(up, true), (down, false)] {
+                let n = recs[at].len();
+                let t = u128::from_le_bytes(recs[at][n - 16..].try_into().unwrap());
+                let t = if plus { t.wrapping_add(1) } else { t.wrapping_sub(1) };
+                recs[at][n - 16..].copy_from_slice(&t.to_le_bytes());
+            }
+            let dev = Deviation { acc_offsets: vec![(up, Fe1305::ONE), (down, Fe1305::ONE.neg())], ..Deviation::default() };
+            let known = Deviation { rig: Rig { mu: Some(same), ..Rig::default() }, ..dev.clone() };
+            let (v, _) = run_check(asym, recs.clone(), key, iv, known);
+            assert!(v[0].iter().all(|x| x.pass), "control, asymmetric={asym}, records {up} and {down}: a shared mu passes both changed tags");
+            let (v, _) = run_check(asym, recs, key, iv, dev);
+            for party in &v {
+                assert!(party.iter().all(|x| !x.pass), "asymmetric={asym}, records {up} and {down}");
+            }
+        }
+    }
+
+    /// No two records share a `μ`, in a stream of any length (an index cut to one byte would give
+    /// records 1 and 257 the same one), and `μ_0 = 1`.
+    #[test]
+    fn every_record_has_its_own_mu() {
+        let mu = mus(&[3; 32], 600);
+        assert_eq!(mu[0], Fe1305::ONE);
+        let mut seen = std::collections::HashSet::new();
+        assert!(mu.iter().all(|m| seen.insert(m.to_bytes_le().to_vec())), "two records share a mu");
+        assert_ne!(mus(&[4; 32], 2)[1], mu[1], "mu does not depend on the coins");
+    }
+
+    /// The coin toss against a party that opens another seed than the one it committed to (what it
+    /// would do to steer a challenge after seeing the other party's seed): refused.
+    #[test]
+    fn a_party_opening_another_seed_than_it_committed_to_is_refused() {
+        use crate::error::Check;
+        let (mut parties, _) = local_parties(2);
+        let res = run_all(&mut parties, |p| {
+            if p.me() == 0 {
+                return coin_toss(p, b"rho").map(|_| ());
+            }
+            let (a, b) = (p.prg.seed(), p.prg.seed());
+            p.net.broadcast(&sha3_256_parts(&[b"pqtlsn/respcheck/toss", b"rho", &p.sid, &1u32.to_le_bytes(), &a]))?;
+            p.net.recv_broadcasts()?;
+            p.net.broadcast(&b)?;
+            p.net.recv_broadcasts()?;
+            Ok(())
+        });
+        assert!(matches!(res[0], Err(MpcError::Cheat { check: Check::Broadcast, peer: Some(1) })), "{:?}", res[0]);
+    }
+
+    /// A challenge is new at every toss: a seat that replays one seed (and its commitment) in two
+    /// tosses of one session under one label gets two different coins, the prover's seed being fresh.
+    #[test]
+    fn a_replayed_seed_does_not_repeat_a_coin() {
+        let (mut parties, _) = local_parties(2);
+        let replayed = [7u8; 32];
+        let coins = all_ok(run_all(&mut parties, |p| {
+            let mut coins = Vec::new();
+            for _ in 0..2 {
+                if p.me() == 0 {
+                    coins.push(coin_toss(p, b"mu")?);
+                } else {
+                    p.net.broadcast(&sha3_256_parts(&[b"pqtlsn/respcheck/toss", b"mu", &p.sid, &1u32.to_le_bytes(), &replayed]))?;
+                    p.net.recv_broadcasts()?;
+                    p.net.broadcast(&replayed)?;
+                    p.net.recv_broadcasts()?;
+                }
+            }
+            Ok(coins)
+        }))
+        .unwrap();
+        assert_ne!(coins[0][0], coins[0][1]);
+    }
+
+    /// The order of step 3 and step 4, against a seat that uses whatever coin is already open: it
+    /// moves its accumulator share by the amount the path moved the tag and, if it holds `ρ` when
+    /// it commits, commits to the powers that cover it. Control: holding `ρ` (rigged), the changed
+    /// tag passes. In the protocol the seat commits before `ρ` is tossed and fails.
+    #[test]
+    fn a_seat_that_would_use_rho_at_its_commitment_does_not_have_it() {
+        for asym in [false, true] {
+            let (key, iv) = key_iv(10);
+            let mut recs = one_record(&key, &iv, 20);
+            let n = recs[0].len();
+            let t = u128::from_le_bytes(recs[0][n - 16..].try_into().unwrap()).wrapping_add(1);
+            recs[0][n - 16..].copy_from_slice(&t.to_le_bytes());
+            let dev = Deviation { acc_offsets: vec![(0, Fe1305::ONE)], lie_if_rho_is_out: Some((0, Fe1305::ONE)), ..Deviation::default() };
+            let guess = Fe1305::random(&mut Prg::new(&[64; 32], 0));
+            let known = Deviation { rig: Rig { rho: Some(guess), ..Rig::default() }, ..dev.clone() };
+            let (v, _) = run_check(asym, recs.clone(), key, iv, known);
+            assert!(v[0][0].pass && v[1][0].pass, "control, asymmetric={asym}: holding rho at the commitment passes the changed tag");
+            let (v, _) = run_check(asym, recs, key, iv, dev);
+            assert!(!v[0][0].pass && !v[1][0].pass, "asymmetric={asym}");
+        }
+    }
+
+    /// No challenge serves twice: within a session `ρ, λ1, λ2` and every `μ_i` differ, and a second
+    /// session over the same records and keys uses none of the first one's.
+    #[test]
+    fn no_challenge_repeats_within_a_session_or_in_the_next() {
+        let used = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (key, iv) = key_iv(9);
+        for _ in 0..2 {
+            let dev = Deviation { used: Some(used.clone()), ..Deviation::default() };
+            run_check(false, stream(&key, &iv), key, iv, dev);
+        }
+        let used = used.lock().unwrap();
+        // Per session: rho, lambda1, lambda2, and mu for the second and third record.
+        assert_eq!(used.len(), 10);
+        let mut seen = std::collections::HashSet::new();
+        for c in used.iter() {
+            assert!(*c != Fe1305::ZERO && *c != Fe1305::ONE && seen.insert(c.to_bytes_le().to_vec()), "a challenge is constant or repeats");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cost {
+    use super::*;
+    use pqtlsn_crypto::rng::Prg;
+
+    /// `cargo test -p pqtlsn-mpc --lib -- respcheck::cost --ignored --nocapture`: the AND gates of
+    /// each stage of the check, for random challenges (constant folding depends on them).
+    #[test]
+    #[ignore = "measurement"]
+    fn stage_and_counts() {
+        let mut prg = Prg::new(&[5; 32], 0);
+        let ands = |art: Artifact, carried: usize, consts: usize, prg: &mut Prg| {
+            let mut b = Builder::new();
+            let mut x = b.carried(carried);
+            for _ in 0..consts {
+                x.extend(fe_const(&Fe1305::from_bytes_le(&prg.bytes(16))));
+            }
+            art.circuit().instantiate(&mut b, &x);
+            b.finish().ands
+        };
+        let key_block = key_block_stage(&vec![0; 352], 0, &[0u8; 331]).circuit.ands;
+        let server_keys = server_keys_stage(&vec![0; 256]).unwrap().circuit.ands;
+        // resp_record: six shares, r (carried), s, then the tag (constant) and two challenges.
+        let record = {
+            let mut b = Builder::new();
+            let mut x = b.carried(780 + 258);
+            x.extend(const_bytes(&prg.bytes(16)));
+            x.extend(fe_const(&Fe1305::from_bytes_le(&prg.bytes(16))));
+            x.extend(fe_const(&Fe1305::from_bytes_le(&prg.bytes(16))));
+            Artifact::RespRecord.circuit().instantiate(&mut b, &x);
+            b.finish().ands
+        };
+        let fold = ands(Artifact::RespFold, 260, 1, &mut prg);
+        let mac = ands(Artifact::RespMac, 520, 0, &mut prg);
+        let gate = ands(Artifact::RespGate, 26, 0, &mut prg);
+        let mul = ands(Artifact::MulModP1305, 260, 0, &mut prg);
+        eprintln!("server keys {server_keys}; key block {key_block}; record {record}; fold {fold}; mac {mac}; gate {gate}; mul_mod_p1305 {mul}");
+        for n in [1usize, 3, 6] {
+            let per = n * (key_block + record + gate) + (n - 1) * fold + mac;
+            eprintln!("{n} records: {} AND with the server keys, {per} without", per + server_keys);
         }
     }
 }

@@ -393,7 +393,7 @@ impl Committer for ClientCommitter {
 
 /// The server key's SPKI digest as the server presents it now, through one plain TLS 1.3 GET, its
 /// chain checked under `--roots` (none: the Mozilla roots) as the session's will be.
-fn server_spki(url: &HttpsUrl, roots: &[std::path::PathBuf]) -> Result<[u8; 32], String> {
+pub(crate) fn server_spki(url: &HttpsUrl, roots: &[std::path::PathBuf]) -> Result<[u8; 32], String> {
     let roots = roots.iter().map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;
     let n = clear_get(url, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, &roots)?;
     n.flight

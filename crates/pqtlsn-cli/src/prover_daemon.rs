@@ -9,6 +9,12 @@
 //! and answers it with a child `pqtlsn prove --request` (session with the request's seat, upload,
 //! seal, open, settle, close: see [`crate::prove`]).
 //!
+//! **What it owes after a restart.** The requests it must still finish are rebuilt at start (and
+//! until one listing succeeds): every request of the program, in any layout it settles, whose
+//! `SUBMITTER` is this key, and every `<work>/<request>/` directory (a claim that lapsed or a
+//! request closed with this key's buffer left behind). So a daemon restarted after a child `prove`
+//! failed past `Commit` still opens, settles and closes what it owes (system read F7).
+//!
 //! **What it remembers.** A request it tried and failed (its claim lost a race, or its `prove`
 //! failed) is tried again after `retry_s`, at most `max_attempts` times for its own failures (lost
 //! races do not count), and forgotten `forget_s` after the last try or once its deadline passed:
@@ -31,6 +37,10 @@
 //!   address for a stranger, and its `prove` dials the addresses it checked, `--public-server`);
 //! - a template that is exactly the plain GET of its URL (no extra header): the prover then knows
 //!   the request's bytes from the account alone;
+//! - a `SERVER_ID` that is the URL's host with the pinned key (`SPKI_SHA256`), and, just before
+//!   the claim, a server that presents that key now (one plain TLS 1.3 GET at the public addresses
+//!   checked, its chain under the Mozilla roots): a request the program would refuse at `Commit`
+//!   is neither claimed nor bonded (system read F8);
 //! - a seat this daemon knows how to reach: `seats` maps a seat account to `"host:port"` (its
 //!   daemon, by TCP) or to `"direct"` (a browser tab that dials this prover over WebRTC Direct, at
 //!   `direct.bind`; the endpoint is bound only while a request this daemon claimed runs). Its DTLS
@@ -259,8 +269,44 @@ fn servable(c: &Config, me: &[u8; 32], d: &[u8], slot: u64) -> Result<(String, R
     if pqtlsn_tls::request::template_digest(&encoded) != key_at(d, rq::TEMPLATE) {
         return Err("its template is not the plain GET of its URL".into());
     }
+    // The statement names the URL's host and the key the server presents; the program checks it
+    // against SERVER_ID at Commit.
+    let id = pqtlsn_sol_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, url.host.as_bytes(), &key_at(d, rq::SPKI_SHA256));
+    if id != Some(key_at(d, rq::SERVER_ID)) {
+        return Err("its SERVER_ID is not its URL's host with its pinned key".into());
+    }
     let reach = c.seats.get(&key_at(d, rq::SEAT)).cloned().ok_or("a seat this daemon cannot reach")?;
     Ok((url_text, reach))
+}
+
+/// The program's requests, of every layout `Settle` takes, whose `SUBMITTER` is `me`, as one
+/// endpoint lists them (addresses only): discovery, each read back through the view by its chore.
+fn list_submitted(endpoint: &Endpoint, program: &str, me: &[u8; 32]) -> Result<Vec<[u8; 32]>, String> {
+    let mut out = Vec::new();
+    for layout in std::iter::once(rq::CURRENT).chain(rq::RETIRED) {
+        let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "getProgramAccounts", "params": [program, {
+            "encoding": "base64", "commitment": "confirmed", "dataSlice": { "offset": 0, "length": 0 },
+            "filters": [ { "memcmp": { "offset": 0, "bytes": base58(&layout.magic) } },
+                         { "memcmp": { "offset": rq::SUBMITTER, "bytes": base58(me) } } ] }] });
+        let text = endpoint.call(&body.to_string()).map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let list = v.get("result").and_then(|r| r.as_array()).ok_or_else(|| format!("getProgramAccounts: {}", v.get("error").unwrap_or(&v)))?;
+        out.extend(list.iter().filter_map(|e| <[u8; 32]>::try_from(base58_decode(e.get("pubkey")?.as_str()?)?).ok()));
+    }
+    Ok(out)
+}
+
+/// The requests this daemon kept a work directory for (`<work>/<request base58>/`).
+fn work_requests(work: &Path) -> Vec<[u8; 32]> {
+    let Ok(dir) = std::fs::read_dir(work) else { return Vec::new() };
+    dir.filter_map(|e| {
+        let e = e.ok()?;
+        if !e.file_type().ok()?.is_dir() {
+            return None;
+        }
+        base58_decode(e.file_name().to_str()?)?.try_into().ok()
+    })
+    .collect()
 }
 
 /// The program's pool requests in `state` (address, data) as one endpoint lists them: discovery
@@ -331,7 +377,22 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     let mut tried: HashMap<[u8; 32], Tried> = HashMap::new();
     // Requests this daemon claimed, until nothing of them is its to finish; the chores that failed.
     let mut mine: HashMap<[u8; 32], u32> = HashMap::new();
+    let mut resumed = false;
     loop {
+        // What a previous run of this daemon claimed and did not finish (F7).
+        if !resumed {
+            match list_submitted(&lister, &c.program, &me) {
+                Ok(keys) => {
+                    let before = mine.len();
+                    for k in keys.into_iter().chain(work_requests(&c.work)) {
+                        mine.entry(k).or_insert(0);
+                    }
+                    log.line(serde_json::json!({ "event": "resumed", "requests": mine.len() - before }));
+                    resumed = true;
+                }
+                Err(e) => log.line(serde_json::json!({ "event": "resume_list_failed", "error": e })),
+            }
+        }
         if let Err(e) = write_registration(&c, &mut registration, &mut log) {
             log.line(serde_json::json!({ "event": "direct_registration_failed", "error": e }));
         }
@@ -379,9 +440,23 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
         }
         if let Some((fee, key, url, reach)) = best {
             let r = base58(&key);
-            let deadline = view.account(&key).ok().flatten().map_or(0, |d| u64_at(&d, rq::DEADLINE_SLOT));
+            let account = view.account(&key).ok().flatten();
+            let deadline = account.as_ref().map_or(0, |d| u64_at(d, rq::DEADLINE_SLOT));
             let t = tried.entry(key).or_insert(Tried { failures: 0, next: Instant::now(), last: Instant::now(), deadline });
             (t.last, t.next) = (Instant::now(), Instant::now() + c.retry);
+            // The server presents the pinned key now, at the public addresses checked: otherwise the
+            // session could never be committed, and the claim (and its bond) would be for nothing.
+            let pinned = account.as_ref().map(|d| key_at(d, rq::SPKI_SHA256));
+            let presented = super::parse_https_url(&url).and_then(|mut u| {
+                u.pin = crate::public::resolve_public(&u.host, u.port)?;
+                super::prove::server_spki(&u, &[])
+            });
+            if presented.as_ref().ok() != pinned.as_ref() {
+                t.failures = t.failures.saturating_add(1);
+                let why = presented.map_or_else(|e| e, |_| "the server presents another key than the request pins".into());
+                log.line(serde_json::json!({ "event": "skip", "request": r, "why": why }));
+                continue;
+            }
             log.line(serde_json::json!({ "event": "claim", "request": r, "prover_fee": fee, "url": url }));
             if sol.run("claim", &r, &[]) {
                 mine.insert(key, 0);
@@ -589,7 +664,47 @@ mod tests {
         let u = super::super::parse_https_url(url).unwrap();
         let (t, _) = super::super::template_encoded(&u, &[], &[], None, false).unwrap();
         d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&pqtlsn_tls::request::template_digest(&t));
+        d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32].copy_from_slice(&[0x5b; 32]);
+        let id = pqtlsn_sol_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, u.host.as_bytes(), &[0x5b; 32]).unwrap();
+        d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&id);
         d
+    }
+
+    /// System read F7: what a restarted daemon still owes is found again: the requests whose
+    /// SUBMITTER is its key, of every layout Settle takes, and its work directories.
+    #[test]
+    fn a_restarted_daemon_finds_the_requests_it_claimed() {
+        use std::io::{Read, Write};
+        let me = [0x31u8; 32];
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for i in 0..=rq::RETIRED.len() {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap();
+                asked.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let result = if i == 0 { format!(r#"[{{"pubkey":"{}","account":{{}}}}]"#, base58(&[7; 32])) } else { "[]".into() };
+                let ok = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#);
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok}", ok.len()).as_bytes()).unwrap();
+            }
+            asked
+        });
+        let keys = list_submitted(&Endpoint::parse(&addr).unwrap(), "11111111111111111111111111111111", &me).unwrap();
+        assert_eq!(keys, vec![[7; 32]]);
+        let asked = server.join().unwrap();
+        let submitter = format!(r#"{{"memcmp":{{"bytes":"{}","offset":{}}}}}"#, base58(&me), rq::SUBMITTER);
+        for (q, layout) in asked.iter().zip(std::iter::once(rq::CURRENT).chain(rq::RETIRED)) {
+            assert!(q.contains(&submitter), "{q}");
+            assert!(q.contains(&base58(&layout.magic)), "every layout Settle takes: {q}");
+        }
+        let work = std::env::temp_dir().join(format!("pqtlsn-daemon-resume-{}", std::process::id()));
+        std::fs::create_dir_all(work.join(base58(&[9; 32]))).unwrap();
+        std::fs::create_dir_all(work.join("not-a-key")).unwrap();
+        std::fs::write(work.join("registration.hex"), b"x").unwrap();
+        assert_eq!(work_requests(&work), vec![[9; 32]]);
+        std::fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]
@@ -615,6 +730,13 @@ mod tests {
         seat[rq::SEAT] ^= 1;
         assert!(servable(&c, &me, &seat, 10).unwrap_err().contains("seat"));
         assert!(servable(&c, &me, &request("https://example.com/x"), 10).unwrap_err().contains("not served"));
+        // System read F8: a SERVER_ID of another name or key is refused before any claim.
+        let mut id = ok.clone();
+        id[rq::SERVER_ID] ^= 1;
+        assert!(servable(&c, &me, &id, 10).unwrap_err().contains("SERVER_ID"));
+        let mut spki = ok.clone();
+        spki[rq::SPKI_SHA256] ^= 1;
+        assert!(servable(&c, &me, &spki, 10).unwrap_err().contains("SERVER_ID"));
         let mut self_mode = ok.clone();
         self_mode[rq::MODE] = rq::MODE_SELF;
         assert!(servable(&c, &me, &self_mode, 10).is_err());

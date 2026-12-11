@@ -70,7 +70,7 @@
 //! # What it does not give
 //!
 //! The notary still holds `CATS_1`. A notary that is also on the network path between the prover
-//! and the server can drop the proved records and put another tail of its own (same length, the
+//! and the server can drop the proved records and put another tail of its own (any length, the
 //! head fixed) in their place, once, under the prover's credential, and the prover does not
 //! learn of it. With one joint record a seat on the path can only deny service. That is the
 //! policy's weakening, signed in the statement's split byte ([`crate::keyupdate`]).

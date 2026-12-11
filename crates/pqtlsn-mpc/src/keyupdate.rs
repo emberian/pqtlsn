@@ -84,9 +84,11 @@
 //!   compares the opened keystream with `ct xor template[split..]` and sends nothing otherwise. The
 //!   tail is then bound by (K) against the prover, as the head is. **It weakens one thing**: a
 //!   notary that is also on the network path between the prover and the server can drop the proved
-//!   records and send another tail of the same length (the head, with every header and the
-//!   `Content-Length`, is the computation's), once, under the prover's credential, and the prover
-//!   does not learn of it. With one joint record a seat on the path can only deny service.
+//!   records and send another tail, every header after the line holding the last private byte
+//!   and the body, at any length (only the head is the computation's; nothing binds the tail's
+//!   length on the wire), once, under the prover's credential, and the prover does not learn of
+//!   it. A proved tail with nothing private (an empty head) is refused: the request line would be
+//!   in the tail too ([`RequestSplit::split`]). With one joint record a seat on the path can only deny service.
 //! * [`RequestSplit::ProverTail`]: for a request ending in one private body of class `Any`, the
 //!   key-update stage gives `CATS_1` to the prover alone, which seals the body. No seat can write a
 //!   request byte. The seats attest the head exactly and of the body only its length, which is what
@@ -140,8 +142,9 @@ pub enum RequestSplit {
     /// and before the prover sends the tail the notary proves to it that the keystream of every
     /// tail record is the one `CATS_1` gives ([`crate::tailproof`]), so the prover sends only the
     /// tail it asked for. Weakening against the joint request: a notary that is also on the
-    /// network path between the prover and the server can replace the tail (same length, the
-    /// head fixed) once, under the prover's credential, and the prover does not learn of it.
+    /// network path between the prover and the server can replace the tail (at any length; the
+    /// head, which must hold a private byte, fixed) once, under the prover's credential, and the
+    /// prover does not learn of it.
     ProvedTail { ask_server: bool },
     /// The prover-held tail: the request must end in one private range of class `Any` (a body
     /// nobody attests); the head through the start of that range is made by the computation, then
@@ -192,10 +195,19 @@ impl RequestSplit {
 
     /// Where the computation's part of the request ends: the whole request when joint;
     /// [`split_point`] when the seats seal the tail; [`prover_tail_point`] when the prover does.
+    /// A proved tail needs a private byte before it: with an empty head the notary would seal the
+    /// whole request, request line included, and a notary on the server path could send any
+    /// request of any length under the prover's connection (system read F2).
     pub fn split(self, template: &[u8], private: &[Range<usize>], classes: &[ByteClass]) -> crate::Result<usize> {
         match self {
             Self::Joint => Ok(template.len()),
-            Self::KeyUpdate { .. } | Self::ProvedTail { .. } => Ok(split_point(template, private)),
+            Self::KeyUpdate { .. } => Ok(split_point(template, private)),
+            Self::ProvedTail { .. } => match split_point(template, private) {
+                0 => Err(crate::MpcError::Refused(
+                    "a proved tail needs a private byte in the computation's part: with none the notary would seal the whole request",
+                )),
+                b => Ok(b),
+            },
             Self::ProverTail { .. } => prover_tail_point(template, private, classes)
                 .ok_or(crate::MpcError::Refused("a prover-held tail is one private body range of class Any that ends the request")),
         }
@@ -384,6 +396,24 @@ mod tests {
         // A private body byte: the split is the end of the last private range.
         let body = REQ.len() - 1..REQ.len();
         assert_eq!(split_point(REQ, &[r, body]), REQ.len());
+    }
+
+    /// System read F2: a proved tail with nothing private would put the request line and every
+    /// header in the notary's tail; it is refused, and the same template with its credential
+    /// private splits after the credential's line.
+    #[test]
+    fn a_proved_tail_with_an_empty_head_is_refused() {
+        for ask_server in [false, true] {
+            let split = RequestSplit::ProvedTail { ask_server };
+            assert!(split.split(REQ, &[], &[]).is_err());
+            let r = range(b"SECRET");
+            assert_eq!(split.split(REQ, std::slice::from_ref(&r), &[]).unwrap(), split_point(REQ, std::slice::from_ref(&r)));
+            assert_eq!(
+                RequestSplit::KeyUpdate { ask_server }.split(REQ, &[], &[]).unwrap(),
+                0,
+                "the quorum's split names its wire seat for the whole request"
+            );
+        }
     }
 
     /// The KeyUpdate stage evaluated in the clear equals RFC 8446's `traffic upd` derivation, for

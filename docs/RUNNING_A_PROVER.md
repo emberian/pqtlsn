@@ -138,7 +138,10 @@ chose `PAY_ON_MATCH`). The daemon first finishes the requests it claimed (opens 
 once the program takes it, closes its buffers, the orphan of a lapsed claim included), then lists the program's
 pool requests that are open or whose claim lapsed with nothing sealed, keeps those it is willing and able to
 serve, claims the one paying most with `pqtlsn-sol claim` (a claim on a lapsed request reopens it in the same
-instruction), answers it with `pqtlsn prove --request`, and repeats. Configuration (all fields: the top of
+instruction), answers it with `pqtlsn prove --request`, and repeats. What it owes survives a restart: at start
+it lists the program's requests whose submitter is its key and the request directories under `work`, and
+finishes those as it does its own (a `prove` that failed after `Commit`, a released response left unopened, a
+buffer's rent, a bond awaiting a reopening). Configuration (all fields: the top of
 `crates/pqtlsn-cli/src/prover_daemon.rs`):
 
 ```json

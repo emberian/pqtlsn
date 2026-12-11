@@ -843,13 +843,25 @@ impl SessionParty {
         if std::mem::replace(&mut self.response_checked, true) {
             return Err(MpcError::Refused("the response check runs once per session"));
         }
+        // Records `Seal` would refuse (more than the largest buffer, or not tiling it) could never
+        // be committed: neither party works on them (system read F10).
+        let sealable = |r: &[Vec<u8>]| {
+            let buf = r.concat();
+            buf.len() <= pqtlsn_sol_wire::account::request::MAX_BUFFER as usize && pqtlsn_sol_wire::records::tile(&buf).is_some()
+        };
         let recs = if self.party.me() == 0 {
             let r = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
+            if !sealable(r) {
+                return Err(MpcError::Refused("a response the program would not seal"));
+            }
             self.party.net.send(1, frame_records(r))?;
             r.to_vec()
         } else {
             unframe_records(&self.party.net.recv(0)?).ok_or(MpcError::Malformed("relayed response"))?
         };
+        if !sealable(&recs) {
+            return Err(MpcError::Refused("a response the program would not seal"));
+        }
         let kiv = self.run_stage(&crate::respcheck::server_keys_stage(&sats)?, &[])?.kept;
         let verdicts = crate::respcheck::check(self, &kiv, &recs, 0)?;
         Ok((recs, verdicts))
