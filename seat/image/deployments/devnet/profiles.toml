@@ -10,7 +10,7 @@ genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 commitment = "finalized"
 mint = "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB"
 builder = "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"
-programs = { base = "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u" }
+programs = { base = "GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3" }
 
 [devnet.seats.attested]
 min_fee = 300000000

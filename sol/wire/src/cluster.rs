@@ -26,6 +26,20 @@ pub struct Cluster {
     pub builder: &'static str,
     /// The program's upgrade authority, where it is fixed.
     pub upgrade_authority: Option<&'static str>,
+    /// The applications built on this cluster's sol-pqtlsn program, where they are deployed.
+    pub apps: Apps,
+}
+
+/// The ids of the applications deployed beside a cluster's sol-pqtlsn program, each built for it
+/// (`SOL_PQTLSN_BASE_PROGRAM`); `None` where one is not deployed. `pqtlsn-sol init` writes them
+/// into a profile that takes the cluster's base program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Apps {
+    pub escrow: Option<&'static str>,
+    pub lockfile: Option<&'static str>,
+    pub sentry: Option<&'static str>,
+    pub feeds: Option<&'static str>,
+    pub consumer: Option<&'static str>,
 }
 
 /// Solana mainnet-beta. The program is not deployed there yet (`sol/DEPLOY.md`, "Mainnet"); its id
@@ -38,6 +52,7 @@ pub const MAINNET: Cluster = Cluster {
     mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
     builder: crate::account::request::BUILDER_OWNER_MAINNET,
     upgrade_authority: Some("9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB"),
+    apps: Apps { escrow: None, lockfile: None, sentry: None, feeds: None, consumer: None },
 };
 
 /// Solana devnet: the demo deployment of `sol/DEVNET.md`, whose ids move when it is redeployed.
@@ -45,10 +60,17 @@ pub const DEVNET: Cluster = Cluster {
     name: "devnet",
     genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
     rpc: Some("https://api.devnet.solana.com"),
-    program: Some("6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u"),
+    program: Some("GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3"),
     mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB",
     builder: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
     upgrade_authority: Some("4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"),
+    apps: Apps {
+        escrow: Some("9CreYT4P5YfS8HXpJ8AdqL1ppJdRrY1gNtw7eMMWcSCn"),
+        lockfile: Some("EhMf6ETRKGwFQQaQGwjej6uYibcXzfhbHfkzuGTmSkuZ"),
+        sentry: Some("8czGNUzYQ53r2rsqxH7sAMrnjktgZwbLPrKPXvLAyV2s"),
+        feeds: Some("8UdzXae5LMW5e8bcgFYCtCXhCVGDCpXCBW3XeEf2CQMz"),
+        consumer: Some("374e1gCyAinvbpPhpMGrumoSJvbbnxEDQjnoxK3ph7hp"),
+    },
 };
 
 /// The one program id at which a program built with `attest-test-root` (the test PKI's root in
@@ -109,6 +131,7 @@ mod tests {
         assert_eq!(m.mint, "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump");
         assert_eq!(m.builder, "J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G");
         assert_eq!((m.program, m.rpc), (None, None));
+        assert_eq!(m.apps, Apps { escrow: None, lockfile: None, sentry: None, feeds: None, consumer: None });
         assert!(MAINNET_NOTICE.contains("init --cluster mainnet"));
         assert_eq!(named("testnet"), None);
     }

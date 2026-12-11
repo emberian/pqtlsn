@@ -5,7 +5,7 @@ use crate::net::addr;
 use crate::out::{b58, Out};
 use crate::profile::{self, ClusterName, Commitment, Profile, Profiles, Programs, Res};
 use pqtlsn_sol_seat::chain::{base58, RpcChain};
-use pqtlsn_sol_wire::cluster::{DEVNET, MAINNET, MAINNET_NOTICE};
+use pqtlsn_sol_wire::cluster::{Apps, DEVNET, MAINNET, MAINNET_NOTICE};
 use std::path::PathBuf;
 
 /// Write (or rewrite) a profile: the cluster's endpoints and genesis hash, the programs, the
@@ -31,7 +31,7 @@ pub struct Args {
     /// The sol-pqtlsn program (default: the cluster's deployment).
     #[arg(long)]
     pub base: Option<String>,
-    /// The escrow program.
+    /// The escrow program (default, without --base: the cluster's deployment; so for the four below).
     #[arg(long)]
     pub escrow: Option<String>,
     /// The lockfile watchtower program.
@@ -103,6 +103,11 @@ pub fn profile_of(g: &Global, a: &Args, name: &str, yes: bool) -> Res<Profile> {
             addr(k, v)?;
         }
     }
+    // The applications deployed beside the cluster's base program, unless named; none beside a base
+    // program named with --base (they are built for one base program and read no other).
+    let apps = if a.base.is_none() { table.map(|t| t.apps) } else { None };
+    let app =
+        |named: &Option<String>, of: fn(&Apps) -> Option<&'static str>| named.clone().or_else(|| apps.as_ref().and_then(of).map(str::to_string));
     let keypair = g.keypair.clone().unwrap_or_else(|| profile::home().join(format!("{name}.json")));
     // Local validators place a DREGG-shaped mint at mainnet's address (`local up`).
     let (mint, builder) = table.map_or((MAINNET.mint, MAINNET.builder), |t| (t.mint, t.builder));
@@ -117,11 +122,11 @@ pub fn profile_of(g: &Global, a: &Args, name: &str, yes: bool) -> Res<Profile> {
         builder: builder.into(),
         programs: Programs {
             base,
-            escrow: a.escrow.clone(),
-            lockfile: a.lockfile.clone(),
-            sentry: a.sentry.clone(),
-            feeds: a.feeds.clone(),
-            consumer: a.consumer.clone(),
+            escrow: app(&a.escrow, |t| t.escrow),
+            lockfile: app(&a.lockfile, |t| t.lockfile),
+            sentry: app(&a.sentry, |t| t.sentry),
+            feeds: app(&a.feeds, |t| t.feeds),
+            consumer: app(&a.consumer, |t| t.consumer),
         },
         priority_fee: a.priority_fee,
         server_roots: Vec::new(),

@@ -26,7 +26,8 @@ test("mainnet and devnet are sol/wire/src/cluster.rs's", () => {
   const one = (name) => {
     const body = rs.split(`pub const ${name}: Cluster = Cluster {`)[1].split("};")[0];
     const f = (k) => { const m = body.match(new RegExp(`${k}: (?:Some\\()?"([^"]+)"`)); return m ? m[1] : null; };
-    return { genesis: f("genesis"), rpc: f("rpc"), program: f("program"), mint: f("mint") };
+    const apps = Object.fromEntries(["escrow", "lockfile", "sentry", "feeds", "consumer"].map((k) => [k, f(k)]));
+    return { genesis: f("genesis"), rpc: f("rpc"), program: f("program"), mint: f("mint"), apps };
   };
   for (const [k, name] of [["mainnet", "MAINNET"], ["devnet", "DEVNET"]]) {
     const w = one(name), e = CLUSTERS[k];
@@ -35,6 +36,7 @@ test("mainnet and devnet are sol/wire/src/cluster.rs's", () => {
     assert.equal(e.rpc || null, w.rpc, k);
     assert.equal(e.mint, w.mint, k);
     assert.equal(e.programs.sol, w.program, k);
+    for (const [app, id] of Object.entries(w.apps)) assert.equal(e.programs[app], id, `${k} ${app}`);
   }
 });
 

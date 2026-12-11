@@ -159,14 +159,14 @@ The last case needs about a day of slots. The validator was stopped, the ledger 
 [`sol/DEVNET.md`](../sol/DEVNET.md) for the ids in force, the commit they were built from, every run made there
 with its transactions, and how devnet differs from the local validator. Do not pin an id, and keep nothing there.
 
-As of 2026-12-11, built from `c93de48` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
+As of 2026-12-11, built from `9846e74` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
 feeds programs deployed beside these):
 
 | | address |
 |---|---|
-| sol-pqtlsn | `6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u` |
-| example consumer | `3NENL8B1EwVevvpdJGESUwJYZEfZytBRSSVK2XEcxFjD` |
-| registry sentry | `6hQPZnJFR1kEtsKP57nxz5eFpiqvJ19TA1JNANKz4rit` |
+| sol-pqtlsn | `GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3` |
+| example consumer | `374e1gCyAinvbpPhpMGrumoSJvbbnxEDQjnoxK3ph7hp` |
+| registry sentry | `8czGNUzYQ53r2rsqxH7sAMrnjktgZwbLPrKPXvLAyV2s` |
 | DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
 | a demo seat you may use | `DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT` at `2.31.77.40:47910` (TCP) |

@@ -3,7 +3,7 @@
 sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the
 notary has nothing to do with Solana and no part in anything below.
 
-**Status (2026-12-11): on devnet (every program built from `c93de48`, upgradeable; `DEVNET.md`); not on mainnet;
+**Status (2026-12-11): on devnet (every program built from `9846e74`, upgradeable; `DEVNET.md`); not on mainnet;
 under independent review; do not deploy this commit to mainnet.** The reviews' findings
 (F1 to F8, G1 to G3, and the third review's H1, M1 to M3, L1 to L7) have fixes in this commit that the
 reviewers have not yet re-read. A session on-chain has one seat: the seat sets (and with them H3, a wrong
@@ -61,8 +61,8 @@ but `ImmutableOwner`), settlements return their share to the requester until it 
 settlement up, and keeping it open is the builders' business.
 
 Toolchain used for every figure here: `cargo-build-sbf 4.0.0`, platform-tools v1.53 (rustc 1.89.0),
-SBPF v3. The mainnet build of `c93de48` (step 1 of "Mainnet" below, verbatim, on the Mac, 2026-12-11) is
-405,928 B, SHA-256 `bcd6228a…`; the devnet build of the same commit (test mint, the deployer as builders' wallet)
+SBPF v3. The mainnet build of `9846e74` (step 1 of "Mainnet" below, verbatim, on bb2, Linux, 2026-12-11) is
+382,768 B, SHA-256 `b10424b0…`; the devnet build of the same commit (test mint, the deployer as builders' wallet)
 is the same size, and that is what devnet runs (`DEVNET.md`). Every figure below is computed from that size. The
 program needs no heap
 (`no_allocator`), and the build reports no stack frame over 4 KB.
@@ -255,7 +255,7 @@ accounts (it reaches them only through what they trust of this one).
   (its address is the program id);
 - the upgrade authority's keypair file (`9WzX…`); it signs the deploy and each upgrade (`solana program upgrade
   --sign-only` lets it sign offline). It holds 0 SOL today and needs none: the fee payer pays;
-- a fee-payer keypair holding at least 2.10 SOL for the deploy (below; about 1.05 SOL of it comes back when the
+- a fee-payer keypair holding at least 1.98 SOL for the deploy (below; about 0.99 SOL of it comes back when the
   write buffer closes) and about 0.06 SOL for the public seat;
 - the Helius key in `~/.helius-key`. Put the endpoint in a Solana CLI config file of its own, so the key is in no
   command line, shell history or log (`printf` is a shell builtin: the key is in no process's arguments):
@@ -328,7 +328,7 @@ python3 sol/mainnet.py verify --program $P --so $W/deploy/pqtlsn_sol_program.so
 ```
 
 The deploy writes the program in about one transaction per 985 bytes (devnet's deploy of 148,752 B paid 151
-signatures): about 412 transactions, 0.00206 SOL of base fees, plus the compute-unit price times the units the CLI
+signatures): about 389 transactions, 0.00195 SOL of base fees, plus the compute-unit price times the units the CLI
 asks for in each. If it stops part way, `solana program deploy` prints the buffer's keypair phrase: rerun with
 `--buffer <that keypair>` to resume, or `solana program close <BUFFER>` to take the rent back.
 
@@ -355,8 +355,8 @@ untried.
 
 | account | bytes | SOL | who pays, and when it comes back |
 |---|---:|---:|---|
-| ProgramData (the 405,928-byte `.so` + 45) | 405,973 | 1.045710075 | the deploy's fee payer; back if the program is closed |
-| deploy (and upgrade) write buffer | 405,965 | 1.045689475 | the fee payer, during the deploy only |
+| ProgramData (the 382,768-byte `.so` + 45) | 382,813 | 0.986073075 | the deploy's fee payer; back if the program is closed |
+| deploy (and upgrade) write buffer | 382,805 | 0.986052475 | the fee payer, during the deploy only |
 | program account | 36 | 0.000422300 | the fee payer, for good |
 | seat | 369 | 0.001279775 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
 | seat attestation record (`PQSLATT3`) | 512 | 0.001648000 | the seat's owner |
@@ -371,11 +371,11 @@ untried.
 | response buffer for a 16.5 kB response | 16,897 | 0.043839375 | the prover; back at `CloseBuffer` |
 | the builders' associated token account | 170 | 0.000767350 | once, by whoever creates it |
 
-**The owner funds**: 2.092 SOL in the fee payer for the deploy, of which 1.046132 stays locked in the program and
-1.045689 comes back when the buffer closes, plus about 0.002 SOL of fees and the priority fee; and for the public
+**The owner funds**: 1.973 SOL in the fee payer for the deploy, of which 0.986495 stays locked in the program and
+0.986052 comes back when the buffer closes, plus about 0.002 SOL of fees and the priority fee; and for the public
 seat 0.034 SOL locked (the seat, its attestation, one PCK CA, two CRLs, one TCB info, the QE identity: 34,494,700
 lamports) plus 0.027 SOL in flight while a collateral document is posted, plus transaction fees for every release
-and collateral refresh. Total locked about 1.081 SOL; about 2.16 SOL in hand on the day.
+and collateral refresh. Total locked about 1.021 SOL; about 2.04 SOL in hand on the day.
 
 ### Priority fees
 
