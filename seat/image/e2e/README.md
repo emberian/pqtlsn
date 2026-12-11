@@ -13,7 +13,9 @@ measurement registers come from the host.
 
 on an x86_64 Linux machine with KVM, qemu, OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd`), swtpm,
 openssl 3.5+, python3, Agave 4.5 (`AGAVE=<dir with solana-test-validator>`, for 4,096-byte v1
-transactions) and `cargo-build-sbf` (`CARGO_BUILD_SBF`). On persvati, from the Mac:
+transactions) and `cargo-build-sbf` (`CARGO_BUILD_SBF`). Seats are forwarded to host ports from
+47910 up (`E2E_SEAT_PORT=<n>` moves them, when another seat on the machine holds 47910). On persvati,
+from the Mac:
 
     ~/tools/pqtlsn/pqtlsn-remote persvati <lane> --mem 24G -- seat/image/e2e/launch.sh /home/ember/mdpool/pqtlsn/e2e-tdx
 
@@ -23,7 +25,8 @@ seat's console). Every process it starts has a PID file in `<dir>/pids` and is s
 validators by `pqtlsn-sol local down`, through theirs); the run itself is stopped by `<dir>.pid`. Every
 `pqtlsn-sol` it runs reads `<dir>/home` (`PQTLSN_SOL_HOME`): the profiles `e2e` and `fork` that
 `local up` wrote, and one profiles file per prover run (`<dir>/prover-<case>.toml`: the profile with
-the prover's key, the seat it proves through and its `prover` section).
+the prover's key, the seat it proves through and its `prover` section); a session's receipt is where
+`pqtlsn-sol` keeps it, `<dir>/home/e2e/receipts/<request>.pqtlsn`.
 
 ## What it sets up
 

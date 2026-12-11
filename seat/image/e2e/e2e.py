@@ -40,7 +40,10 @@ PROXIES = [("rpc-a.pqtlsn.test", 18443), ("rpc-b.pqtlsn.test", 18444), ("rpc-c.p
 # `--providers 1`: the image names ONE provider and its endpoint takes the provider's key from the
 # host (`{rpc_key}`), the shape of the mainnet seat. The provider refuses any call without the key.
 RPC_KEY = "e2e-Key_0123456789abcdef"
+# The port a seat listens on inside its TD, and the first host port forwarded to a seat (seat k of
+# a run at HOST_PORT + k): another seat on the same host may hold 47910 (E2E_SEAT_PORT moves them).
 SEAT_PORT = 47910
+HOST_PORT = int(os.environ.get("E2E_SEAT_PORT", SEAT_PORT))
 URL, POINTER, SERVER = "https://api.kraken.com/0/public/Time", "/result/unixtime", "api.kraken.com"
 SHAPE = {"smp": 2, "mem": 4096}
 OTHER_SHAPE = {"smp": 4, "mem": 4096}
@@ -93,16 +96,22 @@ def bg(name, args, cwd=None):
 
 def stop(name):
     pf = os.path.join(W, "pids", f"{name}.pid")
-    if not os.path.exists(pf):
+    # A process may remove its own PID file as it exits (swtpm --terminate does when its QEMU goes),
+    # so the file can vanish at any point here.
+    try:
+        pid = int(open(pf).read().strip() or 0)
+    except FileNotFoundError:
         return
-    pid = int(open(pf).read().strip() or 0)
     try:
         cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
     except OSError:
         cmd = ""
     # Ours only: its command line names our scratch directory or our binary.
     if pid and cmd and (W in cmd or "rpc_proxy.py" in cmd or "solana-test-validator" in cmd):
-        os.kill(pid, signal.SIGTERM)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         for _ in range(50):
             if not os.path.exists(f"/proc/{pid}"):
                 break
@@ -111,7 +120,10 @@ def stop(name):
             except ChildProcessError:
                 pass
             time.sleep(0.1)
-    os.unlink(pf)
+    try:
+        os.unlink(pf)
+    except FileNotFoundError:
+        pass
 
 
 def wait_for(f, secs, what):
@@ -286,7 +298,7 @@ def prover_profiles(tag, seats, rpc=None, profile="e2e"):
     tables = {"": {"default": profile}, profile: top}
     for name, (account, port) in seats.items():
         tables[f"{profile}.seats.{name}"] = {"account": account, "tcp": f"127.0.0.1:{port}"}
-    tables[f"{profile}.prover"] = {"seats": list(seats), "poll_s": 1, "work": os.path.join(W, f"work-{tag}")}
+    tables[f"{profile}.prover"] = {"seats": list(seats), "poll_s": 1}
     f = os.path.join(W, f"prover-{tag}.toml")
     with open(f, "w") as o:
         o.write(toml(tables))
@@ -430,7 +442,7 @@ def sigs_for(addr, url=None):
 
 
 class Vm:
-    def __init__(self, name, shape, test_td, host_input, rtc=None, port=SEAT_PORT, esp_extra=None, cmdline=None):
+    def __init__(self, name, shape, test_td, host_input, rtc=None, port=HOST_PORT, esp_extra=None, cmdline=None):
         """`esp_extra`: files a hostile host adds to the ESP, {path under the ESP: bytes}. `cmdline`: a
         hostile host starts the UKI with this command line in place of its own, as a boot option's
         load options would: QEMU hands the firmware the UKI and the command line (`-kernel`,
@@ -569,10 +581,8 @@ def session(tag, seat, port, nonce, during=None, after_response=None, vm=None):
     """The consumer asks naming `seat`; the prover (`prover run`, one round) claims it and runs the
     session with the seat at `port`, commits, opens and settles. `after_response` runs once `vm`'s
     console shows the session's response phase ended (the moment between the session and the
-    commitment). Returns (request, prover exit, request state, the prover's work directory)."""
+    commitment). Returns (request, prover exit, request state, the receipt's path)."""
     req = consumer_ask(tag, seat, nonce)
-    work = os.path.join(W, f"work-{tag}")
-    shutil.rmtree(work, ignore_errors=True)
     profiles = prover_profiles(tag, {tag: (seat, port)})
     t0 = time.time()
     p = bg(f"prover-{tag}", [bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1"])
@@ -590,13 +600,13 @@ def session(tag, seat, port, nonce, during=None, after_response=None, vm=None):
     os.unlink(os.path.join(W, "pids", f"prover-{tag}.pid")) if os.path.exists(os.path.join(W, "pids", f"prover-{tag}.pid")) else None
     st = request_state(req)
     log(f"session {tag}: request {req} prover exit {rc} after {time.time() - t0:.0f} s, request {STATES.get(st, st)}")
-    return req, rc, st, work
+    return req, rc, st, receipt_path(req)
 
 
-def receipt_of(work):
-    """The receipt the prover wrote in its work directory."""
-    found = [os.path.join(d, f) for d, _, fs in os.walk(work) for f in fs if f.endswith(".pqtlsn")]
-    return found[0] if found else None
+def receipt_path(req, profile="e2e"):
+    """Where `pqtlsn-sol` keeps the receipt of request `req`'s session (`answer::receipt_path`:
+    `<PQTLSN_SOL_HOME>/<profile>/receipts/<request>.pqtlsn`), whether or not it wrote one."""
+    return os.path.join(W, "home", profile, "receipts", f"{req}.pqtlsn")
 
 
 def check_attestation(seat, vm_keys):
@@ -618,7 +628,7 @@ def check_attestation(seat, vm_keys):
 # --- The cases -----------------------------------------------------------------------------------
 
 
-def boot_seat(name, shape=SHAPE, issued=None, rtc=None, port=SEAT_PORT, test_td=None, td_attributes=None, host=None, **vm_args):
+def boot_seat(name, shape=SHAPE, issued=None, rtc=None, port=HOST_PORT, test_td=None, td_attributes=None, host=None, **vm_args):
     """`td_attributes` (hex, 8 bytes): the attributes the host launches the TD with (the test platform
     reports them in its quotes). `host`: the host's input in place of the usual one."""
     issued = issued or REPORT["quote_issued"]

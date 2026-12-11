@@ -139,13 +139,13 @@ def run(E, a):
         if on("main"):
             def main_case():
                 E.consumer_init([R["measurement"]], "main")
-                req, rc, st, work = E.session("main", seat1, E.SEAT_PORT, next_nonce())
+                req, rc, st, receipt = E.session("main", seat1, E.HOST_PORT, next_nonce())
                 out = {"request": req, "prover_exit": rc, "state": E.STATES.get(st, st)}
                 rel = [e for e in s1["vm"].events() if e.get("ev") == "release_posted" and e.get("request") == req]
                 out["release_signature"] = rel[-1]["signature"] if rel else None
                 use = E.sol("use-main", "consumer", "use-attested", "--nonce", str(nonce[0]))
                 out["consumer"] = use.strip().splitlines()[-1] if use.strip() else ""
-                v = E.sh("verify-main", [E.bins()["pqtlsn"], "verify", E.receipt_of(work) or os.path.join(work, "no-receipt"), "--pin", s1["keys"]["link_key_sha3"]])
+                v = E.sh("verify-main", [E.bins()["pqtlsn"], "verify", receipt, "--pin", s1["keys"]["link_key_sha3"]])
                 out["receipt_verified_pinned_to_link_key"] = s1["keys"]["link_key_sha3"]
                 out["verify"] = v.strip()[:400]
                 out["ok"] = rc == 0 and out["release_signature"] is not None and E.request_state(req) in (3, 4)
@@ -156,12 +156,12 @@ def run(E, a):
         # --- Another machine shape: another measurement, refused by the consumer ---------------
         if on("measurement"):
             def measurement():
-                vm, _ = E.boot_seat("s2", shape=E.OTHER_SHAPE, port=E.SEAT_PORT + 1)
+                vm, _ = E.boot_seat("s2", shape=E.OTHER_SHAPE, port=E.HOST_PORT + 1)
                 vms.append(vm)
                 q = vm.event("quote", 240)
                 seat = vm.event("seat", 60)["seat"]
                 vm.event("registered", 180)
-                req, rc, st, _ = E.session("other-shape", seat, E.SEAT_PORT + 1, next_nonce())
+                req, rc, st, _ = E.session("other-shape", seat, E.HOST_PORT + 1, next_nonce())
                 n_other = nonce[0]
 
                 def use_other(tag, n):
@@ -179,7 +179,7 @@ def run(E, a):
                 # listens where the prover is sent is this VM (an attested seat too, with its own
                 # keys). The prover holds the first seat's link key hash from its account and leaves
                 # at the hello.
-                req3, rc3, st3, _ = E.session("impostor", seat1, E.SEAT_PORT + 1, next_nonce())
+                req3, rc3, st3, _ = E.session("impostor", seat1, E.HOST_PORT + 1, next_nonce())
                 plog = os.path.join(E.W, "logs", "prover-impostor.out")
                 said = os.path.exists(plog) and "another link key than the seat" in open(plog, errors="replace").read()
                 # A firmware roll, as the guide's procedure has it: the consumer's authority adds the
@@ -191,7 +191,7 @@ def run(E, a):
                                   "--measurement", R["measurement_other_shape"], keypair="prover", check=False)
                 set_policy("roll-add", [R["measurement"], R["measurement_other_shape"]])
                 rc_add, use_add, _ = use_other("use-other-after-add", n_other)
-                req4, rc4, _, _ = E.session("other-shape-2", seat, E.SEAT_PORT + 1, next_nonce())
+                req4, rc4, _, _ = E.session("other-shape-2", seat, E.HOST_PORT + 1, next_nonce())
                 set_policy("roll-drop", [R["measurement"]])
                 rc_drop, use_drop, code_drop = use_other("use-other-after-drop", nonce[0])
                 vm.stop()
@@ -215,7 +215,7 @@ def run(E, a):
                 j["release_budget"] = 1
                 with open(td, "w") as f:
                     json.dump(j, f)
-                port = E.SEAT_PORT + 4
+                port = E.HOST_PORT + 4
                 vm, _ = E.boot_seat("lastleaf", port=port, test_td=(td, regs))
                 vms.append(vm)
                 seat = vm.event("seat", 240)["seat"]
@@ -246,7 +246,7 @@ def run(E, a):
         # release, whatever became of the seat. Needs `main` (the consumer).
         if on("retire"):
             def retire():
-                port = E.SEAT_PORT + 6
+                port = E.HOST_PORT + 6
                 vm, _ = E.boot_seat("retire", port=port)
                 vms.append(vm)
                 keys = vm.event("keys", 240)
@@ -278,7 +278,7 @@ def run(E, a):
                 j["refresh_s"] = 60
                 with open(td, "w") as f:
                     json.dump(j, f)
-                port = E.SEAT_PORT + 5
+                port = E.HOST_PORT + 5
                 endpoint = f"127.0.0.1:{port}"
                 host = {"owner": R["other-owner"], "payer": E.keypair_bytes("seatpayer"), "endpoint": endpoint}
                 vm, _ = E.boot_seat("outside", port=port, test_td=(td, regs), host=host)
@@ -313,7 +313,7 @@ def run(E, a):
         # --- The image: what a host changes around it does not attest as the published measurement
         def not_the_published(name, expect_pcr12, **boot):
             def run():
-                vm, _ = E.boot_seat(name, port=E.SEAT_PORT + 2, **boot)
+                vm, _ = E.boot_seat(name, port=E.HOST_PORT + 2, **boot)
                 vms.append(vm)
                 out = {"published_measurement": R["measurement"]}
                 try:
@@ -346,7 +346,7 @@ def run(E, a):
             # A debug TD (its memory is the host's to read): the program refuses its quote, so the
             # seat never registers, whatever it measures.
             def debug():
-                vm, _ = E.boot_seat("debug", port=E.SEAT_PORT + 2, td_attributes="0100001000000000")
+                vm, _ = E.boot_seat("debug", port=E.HOST_PORT + 2, td_attributes="0100001000000000")
                 vms.append(vm)
                 seat = vm.event("seat", 240)["seat"]
                 refused = vm.event("register_refused", 120)
@@ -378,7 +378,7 @@ def run(E, a):
                 # Provider B forges the commitment once the request is committed; A and C do not.
                 E.set_proxy(1, {"mode": "lie"})
                 t = time.time()
-                req, rc, st, _ = E.session("lie", seat1, E.SEAT_PORT, next_nonce())
+                req, rc, st, _ = E.session("lie", seat1, E.HOST_PORT, next_nonce())
                 E.set_proxy(1, {"mode": "honest"})
                 forged = sum(1 for e in E.proxy_log(1, t) if e.get("forged"))
                 r = no_release("lie", req, t)
@@ -399,7 +399,7 @@ def run(E, a):
                         E.set_proxy(i, {"mode": "mitm"})
 
                 t = time.time()
-                req, rc, st, _ = E.session("mitm", seat1, E.SEAT_PORT, next_nonce(), after_response=flip, vm=s1["vm"])
+                req, rc, st, _ = E.session("mitm", seat1, E.HOST_PORT, next_nonce(), after_response=flip, vm=s1["vm"])
                 for i in range(len(E.PROXIES)):
                     E.set_proxy(i, {"mode": "honest"})
                 tls = sum(1 for i in range(len(E.PROXIES)) for e in E.proxy_log(i, t) if "tls_error" in e)
@@ -429,7 +429,7 @@ def run(E, a):
                     E.set_proxy(i, {"mode": "collude", "fork": url_b})
                 # The colluding prover reads and sends through the host's provider (index 3): it
                 # claims and commits on B, which every provider shows the seat.
-                profiles = E.prover_profiles("collude", {"collude": (seat1, E.SEAT_PORT)}, rpc=f"http://127.0.0.1:{E.PROVER_PROXY}")
+                profiles = E.prover_profiles("collude", {"collude": (seat1, E.HOST_PORT)}, rpc=f"http://127.0.0.1:{E.PROVER_PROXY}")
                 p = E.bg("prover-collude", [E.bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1"])
                 rc = p.wait(timeout=600)
                 for i in E.all_proxies():
@@ -452,20 +452,20 @@ def run(E, a):
                 out = {}
                 # Ahead by ten minutes: the certificates still verify, the guard refuses to serve.
                 ahead = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 600))
-                vm, _ = E.boot_seat("s3", rtc=ahead, port=E.SEAT_PORT + 2)
+                vm, _ = E.boot_seat("s3", rtc=ahead, port=E.HOST_PORT + 2)
                 vms.append(vm)
                 ev = vm.event("clock", 300, lambda e: e.get("serving") == "no")
                 seat = vm.event("seat", 120)["seat"]
                 vm.event("registered", 180)
                 t = time.time()
-                req, rc, st, _ = E.session("clock", seat, E.SEAT_PORT + 2, next_nonce())
+                req, rc, st, _ = E.session("clock", seat, E.HOST_PORT + 2, next_nonce())
                 ended = seat_end(vm, t)
                 vm.stop()
                 out["ahead_600s"] = {"clock_event": ev, **no_release("clock", req, t), "prover_exit": rc, "seat_ended": ended}
                 # Two days behind: the providers' certificates are not valid yet by the seat's clock,
                 # so it cannot read the chain: nothing registers.
                 behind = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 2 * DAY))
-                vm2, _ = E.boot_seat("s4", rtc=behind, port=E.SEAT_PORT + 3)
+                vm2, _ = E.boot_seat("s4", rtc=behind, port=E.HOST_PORT + 3)
                 vms.append(vm2)
                 unread = vm2.event("chain_unread", 300)
                 time.sleep(30)
@@ -499,12 +499,15 @@ def run(E, a):
         R["error"] = f"{type(e).__name__}: {e}"[-3000:]
         raise
     finally:
-        for vm in vms:
-            vm.stop()
-        for i in E.all_proxies():
-            E.stop(f"proxy-{i}")
-        E.validator_down("fork")
-        E.validator_down("e2e")
+        # Every step runs whatever the one before it raised: a run that fails leaves nothing behind.
+        steps = [vm.stop for vm in vms] + [lambda i=i: E.stop(f"proxy-{i}") for i in E.all_proxies()]
+        steps += [lambda: E.validator_down("fork"), lambda: E.validator_down("e2e")]
+        for step in steps:
+            try:
+                step()
+            except Exception as e:  # noqa: BLE001  recorded; the next step still runs
+                R.setdefault("cleanup_errors", []).append(f"{type(e).__name__}: {e}"[-600:])
+                E.log(f"cleanup: {type(e).__name__}: {e}")
         ok = "error" not in R and all(c.get("ok") for c in R["cases"].values())
         R["ok"] = ok
         with open(os.path.join(E.W, "report.json"), "w") as f:
