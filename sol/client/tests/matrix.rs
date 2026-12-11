@@ -21,6 +21,9 @@
 //! (cd sol && PQTLSN_MATRIX_ONLY='self/full/joint/tags+close/on-answer | authenticated' cargo test -p pqtlsn-sol-client --test matrix)
 //! # the slow lane (every supported combination with a fixture, and what has none, by name):
 //! (cd sol && cargo test -p pqtlsn-sol-client --test matrix -- --ignored --test-threads=1 --nocapture)
+//! # the slow lane in n processes side by side (a session takes one core): process i of n runs
+//! # every n-th combination and the refusals around those, i = 0..n-1; together they are the lane:
+//! (cd sol && PQTLSN_MATRIX_SHARD=0/8 cargo test -p pqtlsn-sol-client --test matrix -- --ignored --test-threads=1 --nocapture)
 //! ```
 //!
 //! What this binary does not carry is said, not skipped: [`carried`] names the harness that runs a
@@ -922,11 +925,26 @@ fn pick_any(all: &[Combination], f: &dyn Fn(&Combination) -> bool) -> Option<Com
     all.iter().find(|c| f(c)).copied()
 }
 
-/// Run each of `list` (with `PQTLSN_MATRIX_ONLY=<text>`, only those whose printed name contains
-/// the text: one combination by itself, to debug it); how many ran, and the failures.
-fn run_all(list: &[Combination]) -> (usize, Vec<String>) {
+/// The combinations of `list` one process takes: with `only`, those whose printed name contains
+/// the text (one combination by itself, to debug it); with a shard `(i, n)`, every n-th of those
+/// from the i-th, so that n processes take each combination exactly once between them.
+fn taken(list: &[Combination], only: Option<&str>, shard: Option<(usize, usize)>) -> Vec<Combination> {
+    let named = list.iter().filter(|c| only.is_none_or(|o| name(c).contains(o)));
+    named.enumerate().filter(|(k, _)| shard.is_none_or(|(i, n)| k % n == i)).map(|(_, c)| *c).collect()
+}
+
+/// [`taken`] as this process was asked: `PQTLSN_MATRIX_ONLY=<text>`, `PQTLSN_MATRIX_SHARD=<i>/<n>`.
+fn asked(list: &[Combination]) -> Vec<Combination> {
     let only = std::env::var("PQTLSN_MATRIX_ONLY").ok();
-    let list: Vec<Combination> = list.iter().filter(|c| only.as_ref().is_none_or(|o| name(c).contains(o.as_str()))).copied().collect();
+    let shard = std::env::var("PQTLSN_MATRIX_SHARD").ok().map(|s| {
+        let parts = s.split_once('/').and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?)));
+        parts.filter(|(i, n)| i < n).unwrap_or_else(|| panic!("PQTLSN_MATRIX_SHARD={s}: <i>/<n> with i < n"))
+    });
+    taken(list, only.as_deref(), shard)
+}
+
+/// Run each of `list`; how many ran, and the failures.
+fn run_all(list: &[Combination]) -> (usize, Vec<String>) {
     let mut failures = Vec::new();
     for (i, c) in list.iter().enumerate() {
         let started = std::time::Instant::now();
@@ -984,6 +1002,7 @@ fn refuse_neighbours(list: &[Combination]) -> (usize, Vec<String>) {
 fn the_core_combinations_run_end_to_end_and_their_refused_neighbours_are_refused() {
     let list = core();
     assert!(list.len() >= 17, "every policy at least once: {}", list.len());
+    let list = asked(&list);
     let (ran, mut failures) = run_all(&list);
     let (refused, more) = refuse_neighbours(&list);
     failures.extend(more);
@@ -997,7 +1016,8 @@ fn the_core_combinations_run_end_to_end_and_their_refused_neighbours_are_refused
 #[test]
 #[ignore = "the slow lane: every supported combination with a fixture (minutes to hours)"]
 fn every_supported_combination_runs_or_is_carried_elsewhere() {
-    let list = mine();
+    let all = mine();
+    let list = asked(&all);
     let (ran, mut failures) = run_all(&list);
     let (refused, more) = refuse_neighbours(&list);
     failures.extend(more);
@@ -1018,7 +1038,7 @@ fn every_supported_combination_runs_or_is_carried_elsewhere() {
             }
         }
     }
-    eprintln!("matrix full: {ran} of {} run here end to end, {refused} refusals asserted", list.len());
+    eprintln!("matrix full: {ran} of {} run here end to end, {refused} refusals asserted", all.len());
     for (h, n) in &elsewhere {
         eprintln!("  carried by {h}: {n}");
     }
@@ -1044,6 +1064,11 @@ fn the_matrix_is_the_tables() {
             assert!(core.iter().any(|k| k.request == Some(r) && k.session.split == c.session.split), "{r:?} never runs split {:?}", c.session.split);
         }
     }
+    // The slow lane in several processes: the shards take each combination exactly once.
+    let shards: Vec<Vec<Combination>> = (0..5).map(|i| taken(&here, None, Some((i, 5)))).collect();
+    assert_eq!(shards.iter().map(Vec::len).sum::<usize>(), here.len());
+    assert!(here.iter().all(|c| shards.iter().filter(|s| s.contains(c)).count() == 1));
+    assert_eq!(taken(&here, None, None), here);
     eprintln!("matrix: {} supported combinations, {} run here in the slow lane, {} on every push", supported, here.len(), core.len());
 }
 

@@ -29,7 +29,9 @@
 //! (no seat runs a session the program will refuse). Both are about these axes and nothing else.
 //! The table does not read a request's queries, fees or deadline, so a servable policy does not
 //! make a request one a session can conclude: a fact whose queries do not fit its predicate (a
-//! decimal bound over a string, a subject outside the value's object) has a servable policy.
+//! decimal bound over a string, a subject outside the value's object) has a servable policy. The
+//! program refuses that one at `CreateRequest` too, by the rule that reads its queries
+//! (`pqtlsn_sol_extract::Query::serves_fact`), not by this table.
 //!
 //! No component keeps a rule of its own about which combinations exist. The callers of this
 //! module: `pqtlsn_mpc::session::Config::check` ([`session`], both parties);
