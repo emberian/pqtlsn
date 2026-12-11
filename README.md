@@ -40,9 +40,9 @@ The notary:
 | `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, the request-tag check (`reqtag`), the opt-in response check (`respcheck`), deferred release. The evaluation engines behind one trait, `HandshakeEngine` (below), including the Ticket to Hide resumption engine (`resumption`), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
 | `pqtlsn-transport`, `pqtlsn-host`, `seat/` | A two-party notary seat in a browser tab: the notary compiled to `wasm32-unknown-unknown` (`seat/wasm`), the host functions a Web Worker supplies (`pqtlsn-host`), and the prover's end of the transports a tab can dial (WebRTC Direct, WebSocket over TLS, ICE, a relay by another prover: `pqtlsn-transport`) |
-| `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, AES, GF(2^128) multiplication, the rounded ML-KEM decode, the request-tag and response-check verdicts, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side loads the emitted, pinned artifacts and evaluates no other circuit; one stage, the `X25519MLKEM768` handshake under SHA-384, is still composed in Rust from them |
+| `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, AES, GF(2^128) multiplication, the rounded ML-KEM decode, the request-tag and response-check verdicts, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side evaluates no gate outside the emitted, pinned artifacts; some stages are whole Lean programs, others are composed in Rust from the emitted circuits, with tests and no theorem about the composition (which are which: "Machine-checked", below) |
 | `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: proofs about the FIPS 203 definitions in `lean/`. Computing on shares is ML-KEM; the decryption-failure probability on shares is bounded; the KEM without the Fujisaki-Okamoto re-encryption, with keys derived as TLS 1.3 derives them, is IND-1CCA in the random-oracle model for `G` and HMAC (`MlKem.tls_real_bound_sha256`: advantage at most `4 (q + 1) · Adv^{IND-CPA}` of an explicit reduction `+ 6 q (q + 1) / 2^256 +` twice a transcript-hash collision); the same with every Derive-Secret of the handshake secret but `"derived"` opened, as the session opens `CHTS` and `SHTS` (`MlKem.tls_open_real_bound_sha256`), and the master secret below it (`MlKem.ms_real_bound_sha256`); HKDF-Extract of `K ‖ ss` is split-key pseudorandom with the X25519 half the RFC 7748 function (`X25519.sk_le_x25519`); the one-query attack on the unbound KEM is an adversary in the same game (`lean-games/README.md`) |
-| `pqtlsn-cli` | The `pqtlsn` binary. Notary commands: `probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `notary-daemon`, `notary-signer`, `notary-key`, `verify`. It also carries sol-pqtlsn's commands (below) |
+| `pqtlsn-cli` | The `pqtlsn` binary. Notary commands: `probe`, `notarize-2pc` (in-process or `--notary host:port`), `notary-serve`, `notarize-quorum`, `notary-daemon`, `notary-signer`, `notary-key`, `verify`, `relay` (for provers without a public address: browser seats dial it and it splices each to its prover, carrying the sealed session unread). It also carries sol-pqtlsn's commands (below) |
 
 sol-pqtlsn (a separate project, below):
 
@@ -149,9 +149,10 @@ What it needs and what it gives:
 
 - **Inside the computation** (default). Bytes marked private are known to the prover only. Every seat checks a
   strict HTTP/1.1 request shape on the public part (request line, header names, `Host` equal to the attested
-  name, exact `Content-Length`, one request), and the hidden bytes are constrained inside the computation to
-  printable ASCII, so nothing can be smuggled past the seats in a "hidden" header value. This costs megabytes
-  per kilobyte of request.
+  name, exact `Content-Length`, one request). Hidden bytes in a header value are constrained inside the
+  computation to printable ASCII, so nothing can be smuggled past the seats in a "hidden" header value; hidden
+  bytes in a body may be any byte, and a body is allowed only with an exact public `Content-Length`, so
+  nothing can follow it (`pqtlsn_tls::request`). This costs megabytes per kilobyte of request.
 - **Key-update split, seats seal** (`RequestSplit::KeyUpdate`), for large requests, in a quorum only. The request line and
   the credential header are encrypted inside the computation; the client then sends a TLS 1.3 `KeyUpdate`;
   the next client key is derived inside the computation and goes to the seats, which encrypt the rest of the
@@ -258,13 +259,28 @@ above can require a session to be registered in advance.
   Keccak-f[1600], the ChaCha20 block, AES-128 and AES-256 (key schedule and cipher, FIPS 197), multiplication in
   GF(2^128) (SP 800-38D), the rounded ML-KEM decode, the modular adders and the byte-class check is
   a Lean term with a theorem that evaluating its emitted rows in order gives the specification, and each
-  specification is checked against a published vector. The handshake and application-key stages are whole
-  programs with theorems that they output what RFC 8446 specifies. The emitted artifacts are pinned, and CI
-  fails if re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust
-  loader that reads them (covered by differential tests, not by proof).
+  specification is checked against a published vector. The emitted artifacts are pinned, and CI fails if
+  re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust loader
+  that reads them (covered by differential tests, not by proof).
+  - Whole stages that are Lean programs, with a theorem about the stage's outputs: the handshake for the
+    ML-KEM groups under SHA-256 and SHA-384 and for `X25519MLKEM768` under SHA-256, and the split key
+    exchange's; the application stage; the gated key-schedule stages; the key update; the masked release and
+    pad commitment; the request tag; the response check's verdict stages; the traffic keys of the proved tail,
+    the response check and facts; the Ticket to Hide stages.
+  - Stages composed in Rust from the emitted circuits, checked by tests and not by a theorem about the
+    composition: the `X25519MLKEM768` handshake under SHA-384 (`session/stages.rs`, `handshake_stage`); key
+    generation's noise into additive shares (`keygen_stage`); the ChaCha20 request record, that is its
+    keystream, the XOR with the plaintext, the Poly1305 key and its split into shares, and the printable-byte
+    check of private bytes (`request_stage`); the AES-GCM record stages, that is the counter blocks, the XOR
+    and the order of the GHASH products (`aesgcm`); the response check's per-record key block
+    (`respcheck::key_block_stage`); the fact stage's keystream and skeleton (`fact::fact_stage`). The request
+    record stage is the one the seats attest the request through, so a mistake there would change what a
+    receipt says about the request.
 - `lean-games/` (Mathlib), about the scheme itself: `lean/PqTlsn/Spec/MlKem.lean` is FIPS 203 ML-KEM-768/1024,
-  run against the 66 NIST ACVP lines the Rust tests use (all pass), and its NTT is proved a ring isomorphism
-  `R_q ≅ T_q` (`toRq_mul`).
+  run against the 66 keygen, encapsulation and decapsulation lines of the NIST ACVP file the Rust tests use
+  (`cd lean && lake build pqtlsn-mlkem-kat && .lake/build/bin/pqtlsn-mlkem-kat`; not run by CI; 66 cases, 0 failures on 2026-12-11 at `9152265` on a
+  Mac, 45 s), and its NTT
+  is proved a ring isomorphism `R_q ≅ T_q` (`toRq_mul`).
   - Computing on shares is ML-KEM: key generation from additive shares gives the FIPS 203 encapsulation key of
     the summed secret, and decapsulation on shares followed by the rounded decode gives Decaps without the
     re-encryption check whenever no coefficient leaves the rounding margin (`MlKemShares.shares_are_mlkem`,
@@ -334,7 +350,8 @@ Every gap in one place. A bound below "machine-checked" holds only under these.
   after the response commitment, the passively secure multiplications of the X25519 and Poly1305 shares, and
   the IT-MAC commitments that check the Poly1305 ones (whose tag stage is the Lean program `req_tag_n<n>`)
   rest on the cited papers and on tests that remove each check and watch a test fail. The Rust that runs the
-  Lean-emitted circuits, the emitter that prints them and the loader that reads them are tested, not proved.
+  Lean-emitted circuits, the stages it composes from them ("Machine-checked", above), the emitter that prints
+  them and the loader that reads them are tested, not proved.
 
 ## What is borrowed and what is ours
 
@@ -559,20 +576,43 @@ What sol-pqtlsn borrows:
   800-208 §8.1 asks; the program also refuses a spent leaf and a key it has seen before.
 - On-chain verification of Intel's attestation chain is Automata's (full DCAP on EVM; a Solana DCAP framework
   since 2025-02), and Flashbots' Flashtestations registers a TDX-attested key on EVM as our attested seat
-  does. Ours checks the whole chain with the secp256r1 precompile in one transaction and runs the same
-  checker off-chain.
+  does. Ours registers a quote in one transaction (the secp256r1 precompile for the quote's own signatures),
+  takes Intel's collateral documents in separate transactions, those too large for the precompile through a
+  buffer and a software P-256 check (`docs/DESIGN.md` §8), and runs the same checker off-chain.
 - The registry sentry's first-seen-checksum alarm was proposed for crates.io by kornelski (discussion
   #11161, 2025); the global guarantee is Go's checksum database, and package hashes anchored in a chain are
   Contour (2018). A feed bounty that rises with staleness is Tellor's (Autopay, TellorFlex).
 
 ## Build
 
+The notary needs Rust and nothing of Solana: this workspace has no Solana dependency (sol-pqtlsn's programs
+are the separate workspace `sol/`). It is developed and linted with the toolchain CI pins,
+`nightly-2026-06-21`; there is no `rust-toolchain` file, so name it:
+
 ```
-cargo build --release
-cargo run --release -p pqtlsn-cli -- probe www.google.com:443
+rustup toolchain install nightly-2026-06-21
+cargo +nightly-2026-06-21 build --release -p pqtlsn-cli         # target/release/pqtlsn
+target/release/pqtlsn probe www.google.com:443                   # which groups and suites a server completes
+target/release/pqtlsn notarize-2pc --url https://www.google.com/ --out receipt.pqtlsn   # prover and notary in one process
+target/release/pqtlsn verify receipt.pqtlsn
+```
+
+With the notary in another process, as in "Where the notary sits": `pqtlsn notary-serve --listen <addr>` on
+its host, which makes a fresh key at start and prints its digest (`notary key (ML-DSA-87) sha3-256: ..`), and
+`pqtlsn notarize-2pc --notary <host:port> --notary-pin <digest>` on the prover's. A notary with a key that
+outlives the process is `pqtlsn notary-daemon`, from a JSON configuration (`docs/RUNNING_A_SEAT.md` describes
+it as a sol-pqtlsn seat; off the chain, leave out its `chain` section). Peak memory of a two-party session in
+one process is in "Live servers".
+
+The Lean side (elan picks the version in each `lean-toolchain`):
+
+```
 cd lean && lake build
 cd ../lean-games && lake exe cache get && lake build   # Mathlib; several GB
 ```
+
+sol-pqtlsn's toolchain (Agave, `cargo-build-sbf`) and its local run are in
+[`docs/BUILDING.md`](docs/BUILDING.md).
 
 ### What CI checks
 
@@ -589,7 +629,8 @@ explorer's layouts and fixtures are what the code prints.
 Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
 the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
 `malice`, `aes_gcm`, `kschedule`, `proved_tail`, `realistic`, `resumption` and `split_hybrid`, 1 to 7 GB and
-minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
+minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the Lean
+ML-KEM known-answer run (`pqtlsn-mlkem-kat`, above); the
 browser tests (the explorer's page tests, `seat/prove.test.mjs`, the seat in a browser tab); the
 live-server tests; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds
 (`release.yml`, started by hand).
