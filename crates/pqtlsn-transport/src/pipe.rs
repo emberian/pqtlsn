@@ -49,7 +49,10 @@ impl Pipe {
     /// Driver: up to `max` queued outgoing bytes, without removing them.
     pub fn peek_out(&self, max: usize) -> Vec<u8> {
         let g = self.lock();
-        g.out.iter().take(max).copied().collect()
+        let (a, b) = g.out.as_slices();
+        let a = &a[..a.len().min(max)];
+        let b = &b[..b.len().min(max - a.len())];
+        [a, b].concat()
     }
 
     /// Driver: whether there are outgoing bytes.
@@ -149,10 +152,13 @@ impl Link for PipeLink {
         let mut g = p.lock();
         loop {
             if !g.inb.is_empty() {
+                // Copied as at most two slices of the ring, then dropped from it.
                 let n = buf.len().min(g.inb.len());
-                for (d, s) in buf.iter_mut().zip(g.inb.drain(..n)) {
-                    *d = s;
-                }
+                let (a, b) = g.inb.as_slices();
+                let k = a.len().min(n);
+                buf[..k].copy_from_slice(&a[..k]);
+                buf[k..n].copy_from_slice(&b[..n - k]);
+                g.inb.drain(..n);
                 return Ok(n);
             }
             if g.remote_closed || buf.is_empty() {

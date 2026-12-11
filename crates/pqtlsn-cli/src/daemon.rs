@@ -1,7 +1,7 @@
 //! The notary daemon: its configuration (TOML, every table refusing a key it does not know) and its
 //! loop ([`run`]). `pqtlsn notary serve --config FILE` reads a [`Config`] ([`load`]); an
 //! application reads the same type from its own configuration and plugs its rule in through
-//! [`Hooks`] (sol-pqtlsn's `seat run`: its deferred release, an attested seat's key and clock).
+//! [`Hooks`] (its deferred release, an attested seat's key and clock).
 //!
 //! ```toml
 //! listen = "0.0.0.0:47900"
@@ -38,8 +38,8 @@ use std::time::Duration;
 pub struct Config {
     /// `host:port` to listen on.
     pub listen: String,
-    /// Where the notary's ML-DSA-87 key is. Required by `pqtlsn notary serve`; a sol-pqtlsn seat
-    /// keeps its keys in its own directory and names a signer here only to use one.
+    /// Where the notary's ML-DSA-87 key is. Required by `pqtlsn notary serve`; an application that
+    /// keeps its keys itself (through [`Hooks`]) names a signer here only to use one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
     /// Engines served (default: asymmetric and authenticated).

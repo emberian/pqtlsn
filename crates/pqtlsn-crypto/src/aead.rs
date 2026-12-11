@@ -82,11 +82,7 @@ pub fn chacha20_poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciph
 /// If `key` is not `alg.key_len()` bytes.
 #[must_use]
 pub fn seal(alg: AeadAlg, key: &[u8], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    assert_eq!(key.len(), alg.key_len(), "{alg:?} key length");
-    match alg {
-        AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => gcm::aes_gcm_seal(key, nonce, aad, plaintext),
-        AeadAlg::ChaCha20Poly1305 => chacha20_poly1305_seal(key.try_into().expect("32 bytes"), nonce, aad, plaintext),
-    }
+    Key::new(alg, key).seal(nonce, aad, plaintext)
 }
 
 /// The plaintext, or `None` on a bad tag or input shorter than a tag.
@@ -96,10 +92,44 @@ pub fn seal(alg: AeadAlg, key: &[u8], nonce: &[u8; 12], aad: &[u8], plaintext: &
 /// If `key` is not `alg.key_len()` bytes.
 #[must_use]
 pub fn open(alg: AeadAlg, key: &[u8], nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
-    assert_eq!(key.len(), alg.key_len(), "{alg:?} key length");
-    match alg {
-        AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => gcm::aes_gcm_open(key, nonce, aad, ciphertext_and_tag),
-        AeadAlg::ChaCha20Poly1305 => chacha20_poly1305_open(key.try_into().expect("32 bytes"), nonce, aad, ciphertext_and_tag),
+    Key::new(alg, key).open(nonce, aad, ciphertext_and_tag)
+}
+
+/// An AEAD key ready for many messages: AES-GCM's expanded key and `H` are made once
+/// ([`gcm::AesGcm`]); ChaCha20-Poly1305 keeps its 32 bytes. Wiped on drop.
+pub enum Key {
+    AesGcm(Box<gcm::AesGcm>),
+    ChaCha20Poly1305(zeroize::Zeroizing<[u8; 32]>),
+}
+
+impl Key {
+    /// # Panics
+    ///
+    /// If `key` is not `alg.key_len()` bytes.
+    #[must_use]
+    pub fn new(alg: AeadAlg, key: &[u8]) -> Self {
+        assert_eq!(key.len(), alg.key_len(), "{alg:?} key length");
+        match alg {
+            AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => Self::AesGcm(Box::new(gcm::AesGcm::new(key))),
+            AeadAlg::ChaCha20Poly1305 => Self::ChaCha20Poly1305(zeroize::Zeroizing::new(key.try_into().expect("32 bytes"))),
+        }
+    }
+
+    #[must_use]
+    pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        match self {
+            Self::AesGcm(k) => k.seal(nonce, aad, plaintext),
+            Self::ChaCha20Poly1305(k) => chacha20_poly1305_seal(k, nonce, aad, plaintext),
+        }
+    }
+
+    /// The plaintext, or `None` on a bad tag or input shorter than a tag.
+    #[must_use]
+    pub fn open(&self, nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::AesGcm(k) => k.open(nonce, aad, ciphertext_and_tag),
+            Self::ChaCha20Poly1305(k) => chacha20_poly1305_open(k, nonce, aad, ciphertext_and_tag),
+        }
     }
 }
 
@@ -181,7 +211,7 @@ mod tests {
         let aad = unhex(AAD);
         let g = seal(AeadAlg::Aes256Gcm, &key(), &nonce(), &aad, PT);
         let c = seal(AeadAlg::ChaCha20Poly1305, &key(), &nonce(), &aad, PT);
-        assert_eq!(g, gcm::aes_gcm_seal(&key(), &nonce(), &aad, PT));
+        assert_eq!(g, gcm::AesGcm::new(&key()).seal(&nonce(), &aad, PT));
         assert_eq!(c, chacha20_poly1305_seal(&key(), &nonce(), &aad, PT));
         assert_ne!(g, c);
         assert_eq!(open(AeadAlg::ChaCha20Poly1305, &key(), &nonce(), &aad, &g), None);

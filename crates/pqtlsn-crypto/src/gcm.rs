@@ -40,12 +40,21 @@ pub fn ghash_blocks(aad: &[u8], ciphertext: &[u8]) -> Vec<[u8; 16]> {
 /// `GHASH_H` over `ghash_blocks(aad, ciphertext)` (Horner: `y = (y ^ block) * H`).
 #[must_use]
 pub fn ghash(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let h = u128::from_be_bytes(*h);
+    ghash_u128(u128::from_be_bytes(*h), aad, ciphertext).to_be_bytes()
+}
+
+/// [`ghash`] folding the blocks as it reads them: no copy of the input is made.
+fn ghash_u128(h: u128, aad: &[u8], ciphertext: &[u8]) -> u128 {
     let mut y = 0u128;
-    for block in ghash_blocks(aad, ciphertext) {
-        y = mul_gcm(y ^ u128::from_be_bytes(block), h);
+    for part in [aad, ciphertext] {
+        for chunk in part.chunks(16) {
+            let mut b = [0u8; 16];
+            b[..chunk.len()].copy_from_slice(chunk);
+            y = mul_gcm(y ^ u128::from_be_bytes(b), h);
+        }
     }
-    y.to_be_bytes()
+    let lens = (u128::from(8 * aad.len() as u64) << 64) | u128::from(8 * ciphertext.len() as u64);
+    mul_gcm(y ^ lens, h)
 }
 
 /// XOR the CTR keystream (counter blocks 2..) into `data`.
@@ -61,57 +70,86 @@ fn ctr_xor(aes: &Aes, nonce: &[u8; 12], data: &mut [u8]) {
     }
 }
 
-/// `GHASH_H(aad, ciphertext) ^ AES_K(nonce || 1)` with `H = AES_K(0)`.
-fn tag(aes: &Aes, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let mut h = aes.encrypt_block(&[0u8; 16]);
-    let mut t = ghash(&h, aad, ciphertext);
-    h.zeroize();
-    let mut mask = aes.encrypt_block(&counter_block(nonce, 1));
-    for (a, b) in t.iter_mut().zip(mask.iter()) {
-        *a ^= b;
-    }
-    mask.zeroize();
-    t
+/// AES-GCM under one key: the expanded key and `H = AES_K(0)` made once, for every message sealed
+/// or opened under it (a TLS connection's records), both wiped on drop.
+pub struct AesGcm {
+    aes: Aes,
+    h: u128,
 }
 
-/// Returns `ciphertext || 16-byte tag` under a 16- or 32-byte key.
-///
-/// # Panics
-///
-/// On any other key length.
-#[must_use]
-pub fn aes_gcm_seal(key: &[u8], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    let aes = Aes::new(key);
-    let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
-    out.extend_from_slice(plaintext);
-    ctr_xor(&aes, nonce, &mut out);
-    let t = tag(&aes, nonce, aad, &out);
-    out.extend_from_slice(&t);
-    out
+impl Drop for AesGcm {
+    fn drop(&mut self) {
+        self.h.zeroize();
+    }
 }
 
-/// `None` on a bad tag (constant-time compare) or input shorter than a tag.
-///
-/// # Panics
-///
-/// On a key that is not 16 or 32 bytes.
-#[must_use]
-pub fn aes_gcm_open(key: &[u8], nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
-    let ct_len = ciphertext_and_tag.len().checked_sub(TAG_LEN)?;
-    let (ct, received) = ciphertext_and_tag.split_at(ct_len);
-    let aes = Aes::new(key);
-    if !ct_eq(&tag(&aes, nonce, aad, ct), received) {
-        return None;
+impl AesGcm {
+    /// # Panics
+    ///
+    /// On a key that is not 16 or 32 bytes.
+    #[must_use]
+    pub fn new(key: &[u8]) -> Self {
+        let aes = Aes::new(key);
+        let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+        Self { aes, h }
     }
-    let mut out = ct.to_vec();
-    ctr_xor(&aes, nonce, &mut out);
-    Some(out)
+
+    /// `GHASH_H(aad, ciphertext) ^ AES_K(nonce || 1)`.
+    fn tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+        let mut mask = self.aes.encrypt_block(&counter_block(nonce, 1));
+        let t = (ghash_u128(self.h, aad, ciphertext) ^ u128::from_be_bytes(mask)).to_be_bytes();
+        mask.zeroize();
+        t
+    }
+
+    /// `ciphertext || 16-byte tag`.
+    #[must_use]
+    pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
+        out.extend_from_slice(plaintext);
+        ctr_xor(&self.aes, nonce, &mut out);
+        let t = self.tag(nonce, aad, &out);
+        out.extend_from_slice(&t);
+        out
+    }
+
+    /// `None` on a bad tag (constant-time compare) or input shorter than a tag.
+    #[must_use]
+    pub fn open(&self, nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
+        let ct_len = ciphertext_and_tag.len().checked_sub(TAG_LEN)?;
+        let (ct, received) = ciphertext_and_tag.split_at(ct_len);
+        if !ct_eq(&self.tag(nonce, aad, ct), received) {
+            return None;
+        }
+        let mut out = ct.to_vec();
+        ctr_xor(&self.aes, nonce, &mut out);
+        Some(out)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{hex, unhex};
+
+    /// Audit N7: one keyed context over many messages gives the bytes a fresh context gives each,
+    /// and the streaming GHASH is the GHASH of the block list (`ghash_blocks`).
+    #[test]
+    fn one_context_for_many_messages_gives_the_same_bytes() {
+        for key in [[7u8; 16].to_vec(), [9u8; 32].to_vec()] {
+            let ctx = AesGcm::new(&key);
+            for (i, len) in [0usize, 1, 15, 16, 17, 100, 16_385].into_iter().enumerate() {
+                let (nonce, aad) = ([i as u8; 12], vec![0x17u8; 5 + i]);
+                let pt: Vec<u8> = (0..len).map(|j| (j * 31 + i) as u8).collect();
+                let sealed = ctx.seal(&nonce, &aad, &pt);
+                assert_eq!(sealed, AesGcm::new(&key).seal(&nonce, &aad, &pt), "{} {len}", key.len());
+                assert_eq!(ctx.open(&nonce, &aad, &sealed), Some(pt.clone()));
+                let h = Aes::new(&key).encrypt_block(&[0u8; 16]);
+                let by_blocks = ghash_blocks(&aad, &pt).iter().fold(0u128, |y, b| mul_gcm(y ^ u128::from_be_bytes(*b), u128::from_be_bytes(h)));
+                assert_eq!(ghash(&h, &aad, &pt), by_blocks.to_be_bytes());
+            }
+        }
+    }
 
     const K: &str = "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308";
     const IV: &str = "cafebabefacedbaddecaf888";
@@ -126,9 +164,9 @@ mod tests {
         let key = unhex(key);
         let iv: [u8; 12] = unhex(iv).try_into().unwrap();
         let (aad, pt) = (unhex(aad), unhex(pt));
-        let sealed = aes_gcm_seal(&key, &iv, &aad, &pt);
+        let sealed = AesGcm::new(&key).seal(&iv, &aad, &pt);
         assert_eq!(hex(&sealed), format!("{}{}", hex(&unhex(ct)), tag));
-        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed), Some(pt));
+        assert_eq!(AesGcm::new(&key).open(&iv, &aad, &sealed), Some(pt));
     }
 
     #[test]
@@ -181,22 +219,22 @@ mod tests {
         let iv: [u8; 12] = unhex(IV).try_into().unwrap();
         let aad = unhex(AAD);
         let pt = unhex(&P[..120]);
-        let sealed = aes_gcm_seal(&key, &iv, &aad, &pt);
+        let sealed = AesGcm::new(&key).seal(&iv, &aad, &pt);
         let n = sealed.len();
         for flip in [0, 17, n - TAG_LEN - 1, n - TAG_LEN, n - 1] {
             let mut bad = sealed.clone();
             bad[flip] ^= 0x04;
-            assert_eq!(aes_gcm_open(&key, &iv, &aad, &bad), None, "byte {flip}");
+            assert_eq!(AesGcm::new(&key).open(&iv, &aad, &bad), None, "byte {flip}");
         }
         let mut bad_aad = aad.clone();
         bad_aad[3] ^= 0x80;
-        assert_eq!(aes_gcm_open(&key, &iv, &bad_aad, &sealed), None);
-        assert_eq!(aes_gcm_open(&key, &iv, &aad[..19], &sealed), None);
+        assert_eq!(AesGcm::new(&key).open(&iv, &bad_aad, &sealed), None);
+        assert_eq!(AesGcm::new(&key).open(&iv, &aad[..19], &sealed), None);
         let mut bad_iv = iv;
         bad_iv[11] ^= 1;
-        assert_eq!(aes_gcm_open(&key, &bad_iv, &aad, &sealed), None);
-        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed[..n - 1]), None);
-        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed[..TAG_LEN - 1]), None);
-        assert_eq!(aes_gcm_open(&key, &iv, &aad, &sealed), Some(pt));
+        assert_eq!(AesGcm::new(&key).open(&bad_iv, &aad, &sealed), None);
+        assert_eq!(AesGcm::new(&key).open(&iv, &aad, &sealed[..n - 1]), None);
+        assert_eq!(AesGcm::new(&key).open(&iv, &aad, &sealed[..TAG_LEN - 1]), None);
+        assert_eq!(AesGcm::new(&key).open(&iv, &aad, &sealed), Some(pt));
     }
 }

@@ -47,10 +47,11 @@ pub fn parse_record(raw: &[u8]) -> Result<Record> {
     Ok(Record { header, payload: raw[5..].to_vec() })
 }
 
-/// The write key and IV of one traffic secret, for one direction and epoch.
+/// The write key and IV of one traffic secret, for one direction and epoch: the AEAD key made
+/// ready once ([`aead::Key`]: AES-GCM's expanded key and `H`) for every record under it, wiped on
+/// drop.
 pub struct RecordKeys {
-    suite: CipherSuite,
-    key: Vec<u8>,
+    key: aead::Key,
     iv: [u8; 12],
 }
 
@@ -58,8 +59,10 @@ impl RecordKeys {
     /// `key` and `iv` of `traffic_secret` (RFC 8446 section 7.3).
     #[must_use]
     pub fn new(suite: CipherSuite, traffic_secret: &[u8]) -> Self {
-        let (key, iv) = tls13::record_keys(suite, traffic_secret);
-        Self { suite, key, iv }
+        let (mut key, iv) = tls13::record_keys(suite, traffic_secret);
+        let ready = aead::Key::new(suite.aead(), &key);
+        key.zeroize();
+        Self { key: ready, iv }
     }
 
     /// Protect `content` of `inner_type` as record number `seq`.
@@ -71,7 +74,7 @@ impl RecordKeys {
             return wire("outgoing protected record is too large");
         };
         let header = RecordHeader { content_type: CONTENT_APPLICATION_DATA, legacy_version: TLS12_LEGACY_VERSION, length };
-        let payload = aead::seal(self.suite.aead(), &self.key, &tls13::record_nonce(&self.iv, seq), &header.encode(), &inner);
+        let payload = self.key.seal(&tls13::record_nonce(&self.iv, seq), &header.encode(), &inner);
         inner.zeroize();
         Ok(Record { header, payload })
     }
@@ -89,17 +92,13 @@ impl RecordKeys {
         if record.payload.len() < aead::TAG_LEN {
             return wire("protected record shorter than its tag");
         }
-        let mut inner = aead::open(self.suite.aead(), &self.key, &tls13::record_nonce(&self.iv, seq), &record.header.encode(), &record.payload)
+        let mut inner = self
+            .key
+            .open(&tls13::record_nonce(&self.iv, seq), &record.header.encode(), &record.payload)
             .ok_or_else(|| Error::Crypto("record authentication failed".into()))?;
         let opened = split_inner_plaintext(&inner).map(|(c, t)| (c.to_vec(), t));
         inner.zeroize();
         opened
-    }
-}
-
-impl Drop for RecordKeys {
-    fn drop(&mut self) {
-        self.key.zeroize();
     }
 }
 

@@ -12,11 +12,11 @@
 //! ML-DSA-87 keys), and every seat refuses unsealed links, so the relay carries ciphertext it
 //! cannot read or alter unnoticed and cannot answer as the seat. For a prover that takes the key
 //! as presented, the relay, which sees the ticket, can be the seat.
-//! A check could instead read a chain (a sol-pqtlsn request's claim naming its relay: the
-//! [`Claim::Claimed`] case). Then a session may run unclaimed for a while, under the same bounds
+//! A check could instead read an application's record of the session (a claim naming its relay:
+//! the [`Claim::Claimed`] case). Then a session may run unclaimed for a while, under the same bounds
 //! as a prover's own endpoint (the browser link's admission permit: per source, pool size,
 //! unclaimed TTL); once the claim lands it must name this relay, or the splice is cut. No such
-//! check is built: sol-pqtlsn's claim carries no relay.
+//! check is built: no application's claim carries a relay yet.
 //!
 //! **The session id.** The 32 bytes both halves name: whatever the prover and its seat agreed
 //! with the ticket (a fresh random id for each session; a check against an application's record

@@ -1,5 +1,6 @@
 //! `Keccak-f[1600]`, SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (FIPS 202), and Keccak-256 with the
-//! original `0x01` padding as Solana's `sol_keccak256` and Ethereum compute it.
+//! original `0x01` padding (the submission's, which Ethereum also uses), the hash of the notary's
+//! statement and record commitments.
 
 /// Round constants of the iota step.
 pub const RC: [u64; 24] = [
@@ -169,11 +170,11 @@ pub fn sha3_256(data: &[u8]) -> [u8; 32] {
     sha3_256_parts(&[data])
 }
 
-/// Padding suffix of the original Keccak submission (`0x01`), which `sol_keccak256` uses.
+/// Padding suffix of the original Keccak submission (`0x01`).
 pub const KECCAK_SUFFIX: u8 = 0x01;
 
 /// Keccak-256 of the concatenation of `parts`: rate 136, suffix `0x01`. Not SHA3-256 (suffix
-/// `0x06`): this is the hash a Solana program computes with `sol_keccak256`.
+/// `0x06`): the hash the statement's commitments use.
 #[must_use]
 pub fn keccak256_parts(parts: &[&[u8]]) -> [u8; 32] {
     let mut s = Sponge::new(SHA3_256_RATE, KECCAK_SUFFIX);
@@ -185,7 +186,7 @@ pub fn keccak256_parts(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// [`keccak256_parts`] behind the hash trait of the bytes shared with the Solana program.
+/// [`keccak256_parts`] behind `pqtlsn_wire`'s hash trait (the statement's and records' bytes).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Keccak256;
 
@@ -246,7 +247,7 @@ mod tests {
 
     #[test]
     fn keccak256_is_the_legacy_padded_hash() {
-        // Keccak-256 as `sol_keccak256` and Ethereum compute it; SHA3-256 of the same input differs.
+        // Keccak-256 with the original padding (Ethereum's too); SHA3-256 of the same input differs.
         assert_eq!(hex(&keccak256_parts(&[b""])), "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
         assert_eq!(hex(&keccak256_parts(&[b"a", b"bc"])), "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45");
         assert_ne!(keccak256_parts(&[b"abc"]), sha3_256(b"abc"));
