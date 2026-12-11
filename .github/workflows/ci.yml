@@ -196,6 +196,11 @@ jobs:
       - name: circuits are the committed artifacts
         working-directory: lean
         run: ./circuits.sh check
+      - name: the Lean ML-KEM specification against the NIST ACVP known answers
+        # 66 keygen, encapsulation and decapsulation lines of crates/pqtlsn-crypto/tests/kat/mlkem.kat.txt;
+        # exits non-zero on any mismatch or if no case ran.
+        working-directory: lean
+        run: lake build pqtlsn-mlkem-kat && .lake/build/bin/pqtlsn-mlkem-kat
 
   lean-games:
     runs-on: ubuntu-24.04

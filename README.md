@@ -278,7 +278,7 @@ above can require a session to be registered in advance.
     receipt says about the request.
 - `lean-games/` (Mathlib), about the scheme itself: `lean/PqTlsn/Spec/MlKem.lean` is FIPS 203 ML-KEM-768/1024,
   run against the 66 keygen, encapsulation and decapsulation lines of the NIST ACVP file the Rust tests use
-  (`cd lean && lake build pqtlsn-mlkem-kat && .lake/build/bin/pqtlsn-mlkem-kat`; not run by CI; 66 cases, 0 failures on 2026-12-11 at `9152265` on a
+  (`cd lean && lake build pqtlsn-mlkem-kat && .lake/build/bin/pqtlsn-mlkem-kat`; CI runs it; 66 cases, 0 failures on 2026-12-11 at `9152265` on a
   Mac, 45 s), and its NTT
   is proved a ring isomorphism `R_q ≅ T_q` (`toRq_mul`).
   - Computing on shares is ML-KEM: key generation from additive shares gives the FIPS 203 encapsulation key of
@@ -622,15 +622,14 @@ named in the workflow (ML-KEM against the NIST vectors, TLS wire and signature a
 and masked release, the seat transports over loopback and a simulated network, the CLI's units, the
 on-chain crypto and extractor differentials); a two-party notarization against an offline server; every
 sol-pqtlsn program built for SBF and every LiteSVM test, including in-place upgrades from the previous
-request layout's build; `lake build` of `lean/`, and that re-emitted circuits are byte-identical to the
-committed ones; `lean-games/` with no `sorry` and only the standard axioms; and that `docs/LAYOUTS.md` and the
+request layout's build; `lake build` of `lean/`, that re-emitted circuits are byte-identical to the
+committed ones, and the Lean FIPS 203 specification against the 66 NIST ACVP lines (`pqtlsn-mlkem-kat`); `lean-games/` with no `sorry` and only the standard axioms; and that `docs/LAYOUTS.md` and the
 explorer's layouts and fixtures are what the code prints.
 
 Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
 the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
 `malice`, `aes_gcm`, `kschedule`, `proved_tail`, `realistic`, `resumption` and `split_hybrid`, 1 to 7 GB and
-minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the Lean
-ML-KEM known-answer run (`pqtlsn-mlkem-kat`, above); the
+minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
 browser tests (the explorer's page tests, `seat/prove.test.mjs`, the seat in a browser tab); the
 live-server tests; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds
 (`release.yml`, started by hand).
