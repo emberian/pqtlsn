@@ -116,7 +116,7 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
         if cfg.max_bond > 0 { format!("; checked requests with a bond up to {} DREGG", dregg(cfg.max_bond)) } else { String::new() }
     ));
     let claims = profile::home().join(&ctx.name).join(format!("prover-{}.claims", b58(&me)));
-    let mine = read_claims(&claims);
+    let mine = read_claims(&claims)?;
     let keep = KeepArgs { rounds: a.keep.rounds, every_s: a.keep.every_s.or(Some(cfg.poll_s)) };
     let mut p = Prover { ctx: &ctx, kp, me, cfg, seats, mine, claims, tried: HashMap::new(), skipped: HashMap::new(), resumed: false };
     keeper::run(&mut p, &keep, out)
@@ -125,8 +125,18 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
 /// The requests a prover claimed and still owes something for, kept across runs (one address a
 /// line): a claim that lapsed and was reopened names this key nowhere on-chain, and its upload's
 /// rent is still this key's.
-fn read_claims(path: &std::path::Path) -> HashMap<Address, u32> {
-    std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| crate::net::addr("claim", l.trim()).ok()).map(|a| (a, 0)).collect()
+/// No file is no claims; a file it cannot read, or a line that is not an address, is an error (a
+/// claim forgotten is rent and a bond nobody collects).
+fn read_claims(path: &std::path::Path) -> Res<HashMap<Address, u32>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| crate::net::addr("claim", l.trim()).map(|a| (a, 0)).map_err(|e| format!("{}: {e}", path.display())))
+        .collect()
 }
 
 /// A request this prover tried: its own failures, when it may try again, when it last did, and
@@ -173,6 +183,9 @@ struct Prover<'a> {
 enum Entry {
     /// A chore for a request it claimed.
     Chore(Address, Chore),
+    /// A read or a write that failed while finding work (what, why): reported as a failed row,
+    /// the work found beside it still done.
+    Failed(String, String),
     /// Claim and answer a pool request.
     Answer { request: Address, url: String, fee: u64 },
 }
@@ -204,7 +217,8 @@ fn url_of(d: &[u8]) -> Option<String> {
 /// its engine serves over the request's seat ([`policy::servable_by`]), whose template is the
 /// plain GET of its URL and whose server identity is that URL's host with the pinned key.
 ///
-/// *It assumes:* the view its endpoints agree on. A view that lies can make it claim a request it
+/// *It assumes:* the view of the first RPC endpoint that answers (the RPC provider is trusted for the
+/// chain). A view that lies can make it claim a request it
 /// cannot then commit; what it commits is still only what its session with the seat produced.
 fn servable(
     cfg: &profile::Prover,
@@ -266,12 +280,15 @@ fn servable(
 }
 
 impl Prover<'_> {
-    fn save_claims(&self) {
+    /// The claims file rewritten whole: a temporary file beside it, renamed over it.
+    fn save_claims(&self) -> Res<()> {
         let text: String = self.mine.keys().map(|k| format!("{}\n", b58(k))).collect();
+        let at = |e: std::io::Error| format!("the claims file {}: {e}", self.claims.display());
         if let Some(dir) = self.claims.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir).map_err(at)?;
         }
-        let _ = std::fs::write(&self.claims, text);
+        let tmp = self.claims.with_extension("claims.tmp");
+        std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.claims)).map_err(at)
     }
 
     /// The program's requests in `filters` (getProgramAccounts memcmp filters): discovery only,
@@ -294,28 +311,48 @@ impl Keeper for Prover<'_> {
     type Entry = Entry;
     const EVERY_S: u64 = 5;
 
+    /// The chores owed first, each read on its own; then new work. A read that fails is a failed
+    /// row of its own ([`Entry::Failed`]) and never hides the chores already found.
     fn wanted(&mut self, out: &Out) -> Res<Vec<Entry>> {
+        let mut wanted = Vec::new();
         // What an earlier run claimed and did not finish: every request whose submitter is this
         // key, beside the claims file.
         if !self.resumed {
-            for (k, _) in self.list(&[(rq::SUBMITTER, &self.me)])? {
-                self.mine.entry(k).or_insert(0);
+            match self.list(&[(rq::SUBMITTER, &self.me)]) {
+                Ok(listed) => {
+                    for (k, _) in listed {
+                        self.mine.entry(k).or_insert(0);
+                    }
+                    self.resumed = true;
+                    if let Err(e) = self.save_claims() {
+                        wanted.push(Entry::Failed("claims".into(), e));
+                    }
+                }
+                Err(e) => wanted.push(Entry::Failed("resume".into(), format!("listing this key's requests: {e}"))),
             }
-            self.resumed = true;
-            self.save_claims();
         }
         let slot = self.ctx.chain.slot()?;
-        let mut wanted = Vec::new();
         let program = self.ctx.base();
         let keys: Vec<Address> = self.mine.keys().copied().collect();
         for key in keys {
-            let d = self.ctx.chain.account(&key)?.filter(|a| a.owner == program).map(|a| a.data);
-            let buffer = self.ctx.chain.account(&pqtlsn_sol_seat::commit::buffer(&program, &self.me, &key))?.is_some();
+            let read = || -> Res<(Option<Vec<u8>>, bool)> {
+                let d = self.ctx.chain.account(&key)?.filter(|a| a.owner == program).map(|a| a.data);
+                Ok((d, self.ctx.chain.account(&pqtlsn_sol_seat::commit::buffer(&program, &self.me, &key))?.is_some()))
+            };
+            let (d, buffer) = match read() {
+                Ok(x) => x,
+                Err(e) => {
+                    wanted.push(Entry::Failed(b58(&key), format!("reading a claimed request: {e}")));
+                    continue;
+                }
+            };
             match chore(Role::Prover, &self.me, d.as_deref(), slot, buffer) {
                 Chore::Wait => {}
                 Chore::Done => {
                     self.mine.remove(&key);
-                    self.save_claims();
+                    if let Err(e) = self.save_claims() {
+                        wanted.push(Entry::Failed("claims".into(), e));
+                    }
                 }
                 c => wanted.push(Entry::Chore(key, c)),
             }
@@ -323,7 +360,14 @@ impl Keeper for Prover<'_> {
         self.tried.retain(|_, t| slot <= t.deadline && t.last.elapsed() < FORGET);
         let mut best: Option<(u64, Address, String)> = None;
         for state in [rq::OPEN, rq::CLAIMED] {
-            for (key, d) in self.list(&[(rq::STATE, &[state]), (rq::MODE, &[rq::MODE_POOL])])? {
+            let listed = match self.list(&[(rq::STATE, &[state]), (rq::MODE, &[rq::MODE_POOL])]) {
+                Ok(l) => l,
+                Err(e) => {
+                    wanted.push(Entry::Failed("discovery".into(), format!("listing pool requests: {e}")));
+                    continue;
+                }
+            };
+            for (key, d) in listed {
                 if self.tried.get(&key).is_some_and(|t| !t.again()) {
                     continue;
                 }
@@ -356,11 +400,13 @@ impl Keeper for Prover<'_> {
     fn label(&self, e: &Entry) -> String {
         match e {
             Entry::Chore(k, _) | Entry::Answer { request: k, .. } => b58(k),
+            Entry::Failed(what, _) => what.clone(),
         }
     }
 
     fn work(&mut self, e: Entry, out: &Out) -> Res<Value> {
         match e {
+            Entry::Failed(_, why) => Err(why),
             Entry::Chore(key, c) => {
                 let r = send_chore(self.ctx, &self.kp, &key, c, out);
                 let failures = self.mine.entry(key).or_insert(0);
@@ -381,8 +427,8 @@ impl Keeper for Prover<'_> {
                         *failures += 1;
                         if *failures >= MAX_CHORE_FAILURES {
                             self.mine.remove(&key);
-                            self.save_claims();
-                            return Err(format!("{e} (given up after {MAX_CHORE_FAILURES} tries)"));
+                            let saved = self.save_claims().err().map_or_else(String::new, |s| format!("; {s}"));
+                            return Err(format!("{e} (given up after {MAX_CHORE_FAILURES} tries){saved}"));
                         }
                         Err(e)
                     }
@@ -426,7 +472,9 @@ impl Prover<'_> {
         let ix = ctx.ix()?.claim_for(self.me, *request, &d).ok_or("not a request")?;
         out.note(ctx.chain.send("claim", &[ix], &[&self.kp])?.line());
         self.mine.insert(*request, 0);
-        self.save_claims();
+        // Claimed: answer it even if the claim cannot be recorded (this run still owes its chores),
+        // and fail the row after.
+        let saved = self.save_claims();
         let q = Question {
             request: r,
             query: Vec::new(),
@@ -438,7 +486,8 @@ impl Prover<'_> {
             spki_sha256: Some(pinned),
             template: Some(key_at(&d, rq::TEMPLATE)),
         };
-        let ans = answer::answer(ctx, request, &q, out)?;
+        let unsaved = saved.err();
+        let ans = answer::answer(ctx, request, &q, out).map_err(|e| unsaved.as_ref().map_or_else(|| e.clone(), |s| format!("{e}; and {s}")))?;
         // Paid now if the program takes the settlement (an opened answer concludes at once).
         let settled = crate::finish::settle_as(ctx, &self.kp, request, false, out);
         let mut row = ans.json();
@@ -455,7 +504,10 @@ impl Prover<'_> {
             }
         )
         .into();
-        Ok(row)
+        match unsaved {
+            Some(s) => Err(format!("request {} {} (claimed and answered), but {s}", b58(request), ans.state_name)),
+            None => Ok(row),
+        }
     }
 }
 
@@ -464,6 +516,25 @@ mod tests {
     use super::*;
 
     const SEAT: [u8; 32] = [5; 32];
+
+    /// Audit #17: the claims file is what this key still owes for. No file is no claims; a file
+    /// that cannot be read, or holds a line that is not an address, is an error rather than an
+    /// empty set that forgets them.
+    #[test]
+    fn the_claims_file_is_read_or_refused() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-claims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_claims(&dir.join("absent")).unwrap().is_empty());
+        let a = [7u8; 32];
+        let good = dir.join("good");
+        std::fs::write(&good, format!("{}\n\n", b58(&a))).unwrap();
+        assert_eq!(read_claims(&good).unwrap().keys().collect::<Vec<_>>(), vec![&a]);
+        let bad = dir.join("bad");
+        std::fs::write(&bad, format!("{}\nnot-an-address\n", b58(&a))).unwrap();
+        assert!(read_claims(&bad).is_err(), "a malformed line");
+        assert!(read_claims(&dir).is_err(), "a directory, not a file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn cfg() -> profile::Prover {
         profile::Prover { min_fee: 100, servers: Some(vec!["api.kraken.com".into()]), ..profile::Prover::default() }
@@ -568,16 +639,5 @@ mod tests {
         assert!(!t(3, now).again(), "bounded");
         assert!(!t(0, now + RETRY).again(), "not before RETRY");
         assert!(!t(u32::MAX, now).again(), "answered: never again");
-    }
-
-    /// The claims file reads back what was written, and skips what is not an address.
-    #[test]
-    fn claims_are_kept_across_runs() {
-        let path = std::env::temp_dir().join(format!("pqtlsn-prover-claims-{}", std::process::id()));
-        std::fs::write(&path, format!("{}\nnot-a-key\n{}\n", b58(&[7; 32]), b58(&[9; 32]))).unwrap();
-        let mut got: Vec<Address> = read_claims(&path).into_keys().collect();
-        got.sort_unstable();
-        assert_eq!(got, vec![[7; 32], [9; 32]]);
-        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -152,40 +152,6 @@ function defaultLink() {
   return q.get("link") || `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/link`;
 }
 
-// The SharedArrayBuffer ring the worker blocks on in sab mode. Header (Int32): [0] write offset,
-// [1] read offset, [2] closed. Data: CAP bytes.
-function ring() {
-  const CAP = 64 << 20;
-  const sab = new SharedArrayBuffer(16 + CAP);
-  const hdr = new Int32Array(sab, 0, 4), data = new Uint8Array(sab, 16);
-  const pending = [];
-  let draining = false;
-  const push = () => {
-    while (pending.length) {
-      const b = pending[0];
-      const w = Atomics.load(hdr, 0), r = Atomics.load(hdr, 1);
-      const free = (r - w - 1 + CAP) % CAP;
-      if (free === 0) break;
-      const n = Math.min(free, b.length);
-      const first = Math.min(n, CAP - w);
-      data.set(b.subarray(0, first), w);
-      if (n > first) data.set(b.subarray(first, n), 0);
-      Atomics.store(hdr, 0, (w + n) % CAP);
-      Atomics.notify(hdr, 0);
-      if (n === b.length) pending.shift(); else pending[0] = b.subarray(n);
-    }
-    if (pending.length && !draining) {
-      draining = true;
-      Atomics.waitAsync(hdr, 1, Atomics.load(hdr, 1)).value.then(() => { draining = false; push(); });
-    }
-  };
-  return {
-    sab,
-    feed(b) { pending.push(b); push(); },
-    end() { Atomics.store(hdr, 2, 1); Atomics.notify(hdr, 0); },
-  };
-}
-
 /** What the browser says about the WebTransport session under `stream`, if there is one. */
 async function transportStats(stream) {
   if (!stream || !stream.wt || typeof stream.wt.getStats !== "function") return null;
@@ -240,7 +206,7 @@ async function makeSeat({ onEvent }) {
     $("config").textContent = `mode ${mode}, ${direct ? "the prover's registration" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
     // The worker owns a WebSocket itself under JSPI; every other transport is the page's.
     const pageOwns = mode === "sab" || direct;
-    const r = mode === "sab" ? ring() : null;
+    const r = mode === "sab" ? (await load("ring.js")).ring() : null;
     if (pageOwns) {
       const t = performance.now();
       handlers.stream = await openStream(direct);

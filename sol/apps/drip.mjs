@@ -2,9 +2,15 @@
 // DREGG mint has no mint authority, so a visitor's wallet has no other way to get any.
 //
 // It watches its own address. Each transaction that moved at least --min-lamports of SOL to it from
-// a signer it has not paid before earns that signer --amount of test DREGG, sent to the signer's
-// associated Token-2022 account (created if missing). Once per signer, ever: the journal (one JSON
-// line per payment) is read at start, and a payment is journaled before the next one is sent.
+// a signer it has not paid earns that signer --amount of test DREGG, sent to the signer's associated
+// Token-2022 account (created if missing). Once per signer, ever, and only once it is paid: the
+// journal (one JSON line per change, the last line of a signer its state) says where each stands:
+//   owed     a deposit was seen; no payment signed (or the last one never landed): pay it;
+//   signed   a payment was signed, its signature and blockhash journaled before it was sent; until
+//            the chain says it landed, failed or expired, nothing more is sent to that signer;
+//   paid     the payment is confirmed;
+//   failed / expired   the payment took no effect: it is owed again.
+// At start and on every pass, each signed payment is settled against the chain first.
 // The SOL it receives stays with it (it pays the fees and the new accounts' rent).
 //
 //   node sol/apps/drip.mjs --rpc https://api.devnet.solana.com --keypair drip.json \
@@ -15,65 +21,110 @@
 // than devnet's (this mint is a devnet look-alike; nothing here may run against mainnet).
 
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { readKeypair } from "../../seat/node-key.mjs";
-import { ata, createAtaIx, transferCheckedIx, keySigner, sendAll, rpc, ATA_PROGRAM, TOKEN_2022 } from "../../seat/web/solana.js";
+import { ata, createAtaIx, transferCheckedIx, keySigner, sendAll, signatureFate, SendError, rpc, ATA_PROGRAM, TOKEN_2022 } from "../../seat/web/solana.js";
 
-const argv = process.argv.slice(2);
-const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : d; };
-const need = (n) => { const v = opt(n); if (!v) throw new Error(`${n} is required`); return v; };
-const RPC = need("--rpc"), MINT = need("--mint"), JOURNAL = need("--journal");
-const AMOUNT = BigInt(opt("--amount", "1000000000")), MIN = Number(opt("--min-lamports", "1000000")), POLL = Number(opt("--poll-s", "20")) * 1000;
 const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+const STATES = ["owed", "signed", "paid", "failed", "expired"];
+const PAYABLE = ["owed", "failed", "expired"];
 
-const key = readKeypair(need("--keypair"));
-const me = key.publicKey, ME = key.address;
-const signer = keySigner(key, { kind: "service", label: "the drip's key" });
-const log = (o) => console.log(JSON.stringify({ t: new Date().toISOString(), ...o }));
-
-/** Pay `to` AMOUNT test DREGG (six decimals), creating its account if missing. */
-async function pay(to) {
-  const ixs = [await createAtaIx(me, to, MINT), transferCheckedIx(await ata(ME, MINT), MINT, await ata(to, MINT), me, AMOUNT, 6)];
-  const scope = { known: { [ATA_PROGRAM]: "the associated token program", [TOKEN_2022]: "Token-2022" }, where: "the drip's" };
-  const [sig] = await sendAll(RPC, signer, [ixs], { scope, spend: { words: `${AMOUNT} test DREGG to ${to}` } });
-  return sig;
-}
-
-/** Who sent at least MIN lamports to this address in transaction `sig` (the signer of the transfer). */
-async function senderOf(sig) {
-  const tx = await rpc(RPC, "getTransaction", [sig, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]);
-  if (!tx || tx.meta?.err) return null;
-  const ixs = [...tx.transaction.message.instructions, ...(tx.meta?.innerInstructions || []).flatMap((x) => x.instructions)];
-  for (const ix of ixs) {
-    const p = ix.parsed;
-    if (ix.program === "system" && p?.type === "transfer" && p.info.destination === ME && p.info.lamports >= MIN && p.info.source !== ME) return p.info.source;
+/** The drip of `key` on `url`, its state read from `journal`. `pass()` settles signed payments
+ *  against the chain, reads new deposits, and pays what is owed; `state` maps each signer to its
+ *  journal entry. */
+export function drip({ url, key, mint, amount, min, journal, pollMs = 2000, log = () => {} }) {
+  const me = key.publicKey, ME = key.address;
+  const signer = keySigner(key, { kind: "service", label: "the drip's key" });
+  const state = new Map();
+  const seen = new Set();
+  const record = (e) => {
+    const line = { ...e, at: new Date().toISOString() };
+    appendFileSync(journal, JSON.stringify(line) + "\n");
+    state.set(line.to, line);
+    return line;
+  };
+  if (existsSync(journal)) {
+    readFileSync(journal, "utf8").split("\n").forEach((l, i) => {
+      if (!l) return;
+      const j = JSON.parse(l);
+      if (!STATES.includes(j.state)) throw new Error(`${journal} line ${i + 1}: state ${JSON.stringify(j.state)} is none of ${STATES.join(", ")}: settle it by hand`);
+      if (j.state === "signed" && !(j.signature && Number.isFinite(j.lastValid))) throw new Error(`${journal} line ${i + 1}: a signed payment without its signature and lastValid`);
+      state.set(j.to, j);
+      seen.add(j.request);
+    });
   }
-  return null;
+
+  /** Who sent at least `min` lamports to this address in transaction `sig` (the transfer's signer). */
+  async function senderOf(sig) {
+    const tx = await rpc(url, "getTransaction", [sig, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1, commitment: "confirmed" }]);
+    if (!tx || tx.meta?.err) return null;
+    const ixs = [...tx.transaction.message.instructions, ...(tx.meta?.innerInstructions || []).flatMap((x) => x.instructions)];
+    for (const ix of ixs) {
+      const p = ix.parsed;
+      if (ix.program === "system" && p?.type === "transfer" && p.info.destination === ME && p.info.lamports >= min && p.info.source !== ME) return p.info.source;
+    }
+    return null;
+  }
+
+  /** Pay `e.to`, journaling the payment as signed before it is sent; it is paid only once confirmed. */
+  async function pay(e) {
+    let signed = null;
+    try {
+      const ixs = [await createAtaIx(me, e.to, mint), transferCheckedIx(await ata(ME, mint), mint, await ata(e.to, mint), me, amount, 6)];
+      const scope = { known: { [ATA_PROGRAM]: "the associated token program", [TOKEN_2022]: "Token-2022" }, where: "the drip's" };
+      const [sig] = await sendAll(url, signer, [ixs], {
+        scope, spend: { words: `${amount} test DREGG to ${e.to}` }, pollMs,
+        onSigned: ([s], lastValid) => { signed = record({ to: e.to, request: e.request, amount: String(amount), state: "signed", signature: s, lastValid }); },
+      });
+      record({ ...signed, state: "paid" });
+      log({ paid: e.to, signature: sig, for: e.request });
+    } catch (err) {
+      const why = String(err.message || err);
+      if (!signed) return log({ owed: e.to, error: `nothing was signed (${why}); asked again next pass` });
+      if (err instanceof SendError && (err.outcome === "failed" || err.outcome === "expired")) {
+        record({ ...signed, state: err.outcome, error: why });
+        return log({ owed: e.to, signature: signed.signature, [err.outcome]: why });
+      }
+      log({ unsettled: e.to, signature: signed.signature, error: why });
+    }
+  }
+
+  async function pass() {
+    for (const e of [...state.values()].filter((x) => x.state === "signed")) {
+      const fate = await signatureFate(url, e.signature, e.lastValid);
+      if (fate === "landed") { record({ ...e, state: "paid" }); log({ paid: e.to, signature: e.signature, for: e.request, settled: "from the chain" }); }
+      else if (fate === "failed" || fate === "expired") { record({ ...e, state: fate }); log({ owed: e.to, signature: e.signature, [fate]: "from the chain" }); }
+    }
+    const sigs = (await rpc(url, "getSignaturesForAddress", [ME, { limit: 100, commitment: "confirmed" }])).filter((s) => !s.err && !seen.has(s.signature)).reverse();
+    for (const s of sigs) {
+      const from = await senderOf(s.signature);
+      seen.add(s.signature);
+      if (from && !state.has(from)) record({ to: from, request: s.signature, amount: String(amount), state: "owed" });
+    }
+    for (const e of [...state.values()].filter((x) => PAYABLE.includes(x.state))) await pay(e);
+  }
+
+  return { pass, state };
 }
 
 async function main() {
-  if ((await rpc(RPC, "getGenesisHash")) !== DEVNET) throw new Error(`${RPC} is not devnet: refusing`);
-  const paid = new Map();
-  if (existsSync(JOURNAL)) for (const l of readFileSync(JOURNAL, "utf8").split("\n").filter(Boolean)) { const j = JSON.parse(l); paid.set(j.to, j); }
-  const seen = new Set([...paid.values()].map((j) => j.request));
+  const argv = process.argv.slice(2);
+  const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : d; };
+  const need = (n) => { const v = opt(n); if (!v) throw new Error(`${n} is required`); return v; };
+  const url = need("--rpc");
+  const log = (o) => console.log(JSON.stringify({ t: new Date().toISOString(), ...o }));
+  if ((await rpc(url, "getGenesisHash")) !== DEVNET) throw new Error(`${url} is not devnet: refusing`);
+  const key = readKeypair(need("--keypair"));
+  const amount = BigInt(opt("--amount", "1000000000"));
+  const d = drip({ url, key, mint: need("--mint"), amount, min: Number(opt("--min-lamports", "1000000")), journal: need("--journal"), log });
   if (opt("--pid-file")) writeFileSync(opt("--pid-file"), `${process.pid}\n`);
-  log({ start: ME, mint: MINT, amount: String(AMOUNT), paid_before: paid.size });
+  const count = (s) => [...d.state.values()].filter((e) => e.state === s).length;
+  log({ start: key.address, mint: need("--mint"), amount: String(amount), paid_before: count("paid"), signed_unsettled: count("signed") });
+  const poll = Number(opt("--poll-s", "20")) * 1000;
   for (;;) {
-    try {
-      const sigs = (await rpc(RPC, "getSignaturesForAddress", [ME, { limit: 100, commitment: "confirmed" }])).filter((s) => !s.err && !seen.has(s.signature)).reverse();
-      for (const s of sigs) {
-        seen.add(s.signature);
-        const from = await senderOf(s.signature);
-        if (!from || paid.has(from)) continue;
-        const entry = { to: from, request: s.signature, amount: String(AMOUNT), at: new Date().toISOString() };
-        appendFileSync(JOURNAL, JSON.stringify({ ...entry, state: "sending" }) + "\n");
-        paid.set(from, entry);
-        const sig = await pay(from);
-        appendFileSync(JOURNAL, JSON.stringify({ ...entry, state: "paid", signature: sig }) + "\n");
-        log({ paid: from, signature: sig, for: s.signature });
-      }
-    } catch (e) { log({ error: String(e.message || e) }); }
-    await new Promise((r) => setTimeout(r, POLL));
+    try { await d.pass(); } catch (e) { log({ error: String(e.message || e) }); }
+    await new Promise((r) => setTimeout(r, poll));
   }
 }
 
-main().catch((e) => { log({ fatal: String(e.message || e) }); process.exit(1); });
+if (import.meta.url === pathToFileURL(process.argv[1]).href) main().catch((e) => { console.log(JSON.stringify({ t: new Date().toISOString(), fatal: String(e.message || e) })); process.exit(1); });

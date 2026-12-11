@@ -33,6 +33,22 @@ export async function history(rpc, L, program, address, { limit = 50, before = n
   return events;
 }
 
+/** Every transaction that named `address`, oldest first: `history`'s pages, each before the last,
+ *  until the RPC has no older one. A request's reconstruction needs all of them (its CreateRequest
+ *  is the oldest; its Writes have no bound on their number), so there is no cap. `onTx(i)` counts
+ *  transactions read; `alive()` false stops the reading and returns null. */
+export async function wholeHistory(rpc, L, program, address, { onTx = () => {}, alive = () => true } = {}) {
+  let events = [];
+  for (let before = null; ;) {
+    const read = events.length;
+    const page = await history(rpc, L, program, address, { limit: 100, before, onTx: (i) => onTx(read + i) });
+    events = [...page, ...events];
+    if (!alive()) return null;
+    if (!page.older) return events;
+    before = page.older;
+  }
+}
+
 /** The token balance changes of a transaction, by token account: `{ account: { owner, mint, delta
  *  (BigInt base units) } }`, from the RPC's own pre and post balances. */
 export function tokenMoves(tx) {

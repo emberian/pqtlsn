@@ -199,6 +199,10 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
         spki_sha256: None,
         template: None,
     };
+    // Before anything is signed, as `ask` does: the template is one the seats take, and the user
+    // agreed that the response is published.
+    q.template()?;
+    ctx.confirm(crate::answer::PUBLIC_RESPONSE)?;
     let made = crate::answer::create(ctx, &q, out)?;
     let fees = match &q.pool {
         Some(p) => format!("prover {} DREGG, seat {} DREGG", dregg(p.prover_fee), dregg(made.seat_fee)),

@@ -288,7 +288,7 @@ impl<'a> Escrow<'a> {
         let keys: Vec<u8> = if a.name_only {
             Vec::new()
         } else if a.spki.is_empty() {
-            let k = answer::server_key(url)?;
+            let k = answer::server_key(self.ctx, url)?;
             out.note(format!("pinning the key {name} presents now: spki-sha256 {}", hex(&k)));
             k.to_vec()
         } else {
@@ -300,7 +300,9 @@ impl<'a> Escrow<'a> {
         };
         let q = a.query.query()?.encode();
         let (slot, now) = self.ctx.chain.clock()?;
-        let accept = slot + a.accept_slots;
+        let past = |what: &str| format!("{what} is past the last slot: a smaller --accept-slots, --window-slots or --expiry-slots");
+        let accept = slot.checked_add(a.accept_slots).ok_or_else(|| past("the accept deadline"))?;
+        let expiry = accept.checked_add(a.window_slots).and_then(|x| x.checked_add(a.expiry_slots)).ok_or_else(|| past("the expiry"))?;
         let id = a.id.unwrap_or(slot);
         let p = Propose {
             party_b,
@@ -310,7 +312,7 @@ impl<'a> Escrow<'a> {
             not_before: a.not_before.unwrap_or(u64::try_from(now).unwrap_or(0)),
             accept_deadline_slot: accept,
             window_slots: a.window_slots,
-            expiry_slot: accept + a.window_slots + a.expiry_slots,
+            expiry_slot: expiry,
             max_skew_s: a.max_skew_s,
             rule: a.rule.code(),
             q: a.q,
@@ -384,8 +386,10 @@ impl<'a> Escrow<'a> {
         let Some(Asked { url, headers, data }) = self.request_of(&d, &a.url)? else {
             return Err("the bet names its request only by a template digest: pass --url (with its --header and --data)".into());
         };
-        let pinned = (d[B::NAME_ONLY] == 0).then(|| k.key(B::KEYS));
+        // A bet of several keys: the one its server presents now.
+        let keys: Vec<[u8; 32]> = (0..usize::from(d[B::N_KEYS]).min(pqtlsn_escrow::MAX_KEYS)).map(|i| k.key(B::KEYS + 32 * i)).collect();
         let mut request = pqtlsn_cli::notarize::Request::get(&url)?;
+        let pinned = if d[B::NAME_ONLY] == 0 { Some(answer::presented_key(self.ctx, &request.url, &keys)?) } else { None };
         request.headers = headers;
         request.data = data;
         let q = Question {

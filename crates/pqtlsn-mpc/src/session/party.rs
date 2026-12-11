@@ -491,7 +491,7 @@ impl SessionParty {
     /// when the ServerHello arrives and the handshake's input labels wait behind them (measured:
     /// 19.9 MB at 20 Mbit/s put 7.9 s between the ServerHello and the client Finished, and the
     /// server dropped the connection).
-    pub(super) fn garbling_acknowledged(&mut self) -> Result<()> {
+    pub(crate) fn garbling_acknowledged(&mut self) -> Result<()> {
         if self.party.me() == 0 {
             if !self.party.net.recv(1)?.is_empty() {
                 return Err(MpcError::Malformed("garbling acknowledgement"));
@@ -763,6 +763,9 @@ impl SessionParty {
         }
         let transcript = self.hellos.clone().ok_or(MpcError::Protocol("handshake first"))?;
         let flight = self.relay(b"server-flight", records.map(frame_records).as_deref())?;
+        if flight.len() > crate::session::MAX_FLIGHT_LEN {
+            return Err(MpcError::Refused("the server's handshake flight is longer than a session reads"));
+        }
         let recs = unframe_records(&flight).ok_or(MpcError::Malformed("relayed flight"))?;
         let verified =
             verify_flight(&self.policy, cfg.suite, &shts, transcript, &recs).map_err(|_| MpcError::Refused("the server flight does not verify"))?;
@@ -816,7 +819,14 @@ impl SessionParty {
             self.resp_commit = Some([0; 32]);
             return Ok([0; 32]);
         }
-        let got = self.relay(b"response", records.map(frame_records).as_deref())?;
+        let framed = records.map(frame_records);
+        if framed.as_ref().is_some_and(|f| f.len() > self.cfg.max_response_len) {
+            return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
+        }
+        let got = self.relay(b"response", framed.as_deref())?;
+        if got.len() > self.cfg.max_response_len {
+            return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
+        }
         // Each record is a protected record, so its position is its sequence number under SATS_0.
         let recs = unframe_records(&got).ok_or(MpcError::Malformed("relayed response"))?;
         if recs.iter().any(|r| r.len() < 5 || r[0] != pqtlsn_tls::wire::CONTENT_APPLICATION_DATA) {
@@ -859,10 +869,18 @@ impl SessionParty {
             if !self.prover.as_ref().is_some_and(|p| p.response_admissible(r)) {
                 return Err(MpcError::Refused("a response the application would not commit"));
             }
-            self.party.net.send(1, frame_records(r))?;
+            let framed = frame_records(r);
+            if framed.len() > self.cfg.max_response_len {
+                return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
+            }
+            self.party.net.send(1, framed)?;
             r.to_vec()
         } else {
-            unframe_records(&self.party.net.recv(0)?).ok_or(MpcError::Malformed("relayed response"))?
+            let framed = self.party.net.recv(0)?;
+            if framed.len() > self.cfg.max_response_len {
+                return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
+            }
+            unframe_records(&framed).ok_or(MpcError::Malformed("relayed response"))?
         };
         if self.party.me() != 0 && !self.hold.as_ref().is_some_and(|h| h.response_admissible(&recs)) {
             return Err(MpcError::Refused("a response the application would not commit"));

@@ -136,14 +136,18 @@ pub fn dregg(units: u64) -> String {
 }
 
 /// An amount of DREGG as a person writes it (`315`, `1.5`, `0.000001`, `1,000`) in base units; more
-/// than 6 decimals, or a value past `u64`, is refused (a clap value parser).
+/// than 6 decimals, commas anywhere but between thousands (`1,5` is not 15), or a value past `u64`,
+/// is refused (a clap value parser).
 pub fn parse_dregg(s: &str) -> Result<u64, String> {
-    let t = s.replace(',', "");
-    let (whole, frac) = t.split_once('.').unwrap_or((&t, ""));
+    let (grouped, frac) = s.split_once('.').unwrap_or((s, ""));
     let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
-    if !digits(whole) || !(frac.is_empty() || digits(frac)) || frac.len() > 6 {
-        return Err(format!("{s}: an amount of DREGG (digits, at most 6 decimals: 315, 1.5)"));
+    let mut groups = grouped.split(',');
+    let first = groups.next().unwrap_or("");
+    let thousands = groups.all(|g| g.len() == 3 && digits(g)) && (!grouped.contains(',') || first.len() <= 3);
+    if !digits(first) || !thousands || !(frac.is_empty() || digits(frac)) || frac.len() > 6 {
+        return Err(format!("{s}: an amount of DREGG (digits, commas only between thousands, at most 6 decimals: 315, 1,000, 1.5)"));
     }
+    let whole = grouped.replace(',', "");
     let w: u64 = whole.parse().map_err(|_| format!("{s}: too large"))?;
     let f: u64 = format!("{frac:0<6}").parse().map_err(|_| format!("{s}: an amount of DREGG"))?;
     w.checked_mul(1_000_000).and_then(|x| x.checked_add(f)).ok_or_else(|| format!("{s}: too large"))
@@ -162,6 +166,11 @@ mod tests {
         assert!(super::parse_dregg("1.0000001").is_err());
         assert!(super::parse_dregg("-1").is_err());
         assert!(super::parse_dregg("1e3").is_err());
+        // Audit #26: a comma is a thousands separator or a typo, never dropped.
+        assert_eq!(super::parse_dregg("1,000,000.5"), Ok(1_000_000_500_000));
+        for typo in ["1,5", "1,", ",1", "1,,000", "1000,000", "1,0000", "1.5,0", "."] {
+            assert!(super::parse_dregg(typo).is_err(), "{typo}");
+        }
     }
 
     #[test]

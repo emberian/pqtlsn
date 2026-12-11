@@ -235,6 +235,9 @@ pub trait HandshakeEngine {
     /// The server's encrypted application records, as received and before anyone can read them;
     /// returns their commitment as every party computed it.
     fn response(&mut self, records: &[Vec<u8>]) -> Result<[u8; 32]>;
+    /// The most response bytes the session carries ([`Config::max_response_len`], counted as
+    /// [`crate::quorum::frame_records`] frames them): the driver reads no more from the server.
+    fn max_response_len(&self) -> usize;
     /// Have the statement signed and obtain `server_application_traffic_secret_0`.
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release>;
     /// Engines that resume a ticket ([`Engine::Resumption`], [`crate::ClearEngine::resuming`]):

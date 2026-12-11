@@ -339,7 +339,7 @@ export class Layouts {
     // The generator names the variable fields as LAYOUTS.md prints them.
     return {
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,
-      claim_window: c.claim_window, mode: c.mode, shape: c.shape, prover_pay: c.prover_pay,
+      claim_window: c.claim_window, mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check,
       prover: c.prover, spki_sha256: c.spki_sha256, server_name: c.name,
       template: c.template, template_bytes: c["template bytes"], url: c.url, queries: c.queries, queryBytes: c.queryBytes,
     };

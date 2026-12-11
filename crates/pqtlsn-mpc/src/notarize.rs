@@ -250,9 +250,14 @@ fn drive(
     // The encrypted flight, as received, through the record that completes the server Finished.
     let mut reader = FlightReader::new(suite, &secrets.server);
     let mut flight_records = Vec::new();
+    let mut flight_len = 0;
     while !reader.finished() {
         let record = read_record(stream).map_err(tls)?;
         reader.push_record(&record).map_err(tls)?;
+        flight_len += 4 + record.encode().len();
+        if flight_len > crate::session::MAX_FLIGHT_LEN {
+            return Err(MpcError::Refused("the server's handshake flight is longer than a session reads"));
+        }
         flight_records.push(record.encode());
     }
     let flight = engine.server_flight(&flight_records)?;
@@ -277,11 +282,21 @@ fn drive(
 
     // The response, as ciphertext, until the server closes or falls silent. Only protected
     // records belong to it; anything else (a plaintext alert) ends it.
+    // At most the session's `max_response_len`, as relayed: a longer response fails the session
+    // rather than being cut and committed as if the server had stopped there.
     let mut response_records = Vec::new();
+    let (mut response_len, max_response_len) = (0, engine.max_response_len());
     if more_within(stream, timing.first_byte, timing.first_byte)? {
         loop {
             match read_record(stream) {
-                Ok(r) if r.header.content_type == CONTENT_APPLICATION_DATA => response_records.push(r.encode()),
+                Ok(r) if r.header.content_type == CONTENT_APPLICATION_DATA => {
+                    let r = r.encode();
+                    response_len += 4 + r.len();
+                    if response_len > max_response_len {
+                        return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
+                    }
+                    response_records.push(r);
+                }
                 Ok(_) => break,
                 Err(pqtlsn_tls::Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(tls(e)),

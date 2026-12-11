@@ -397,6 +397,16 @@ impl Ix {
         self.close_request_with(r(closer), req, requester_token, payer)
     }
 
+    /// The settled request `req`'s response buffer closed, its rent to the submitter it records, if
+    /// `Commit` made one that is still open (`CloseRequest`, its own or a consumer's by CPI,
+    /// refuses until it is closed): `Some(None)` if none is; `None` if `d` is not a request.
+    #[must_use]
+    pub fn close_open_buffer(&self, req: Address, d: &[u8]) -> Option<Option<Instruction>> {
+        let at = |o: usize| d.get(o..o + 32).map(|b| -> Address { b.try_into().unwrap() });
+        let buffer_len = u32::from_le_bytes(d.get(request::BUFFER_LEN..request::BUFFER_LEN + 4)?.try_into().ok()?);
+        Some(if buffer_len == 0 { None } else { Some(self.close_buffer_to(req, at(request::BUFFER)?, at(request::SUBMITTER)?)) })
+    }
+
     /// Close the settled request `req` whose account bytes are `d`, as `closer`: its buffer first
     /// if `Commit` made one (`CloseRequest` refuses while it is open, `IN_USE`; its rent to the
     /// submitter), then the request ([`Ix::close_request`] if `closer` is its requester, else
@@ -404,12 +414,8 @@ impl Ix {
     #[must_use]
     pub fn close_settled(&self, closer: Address, req: Address, d: &[u8], requester_token: Address) -> Option<Vec<Instruction>> {
         let at = |o: usize| d.get(o..o + 32).map(|b| -> Address { b.try_into().unwrap() });
-        let buffer_len = u32::from_le_bytes(d.get(request::BUFFER_LEN..request::BUFFER_LEN + 4)?.try_into().ok()?);
         let (requester, payer) = (at(request::REQUESTER)?, at(request::PAYER)?);
-        let mut ixs = Vec::with_capacity(2);
-        if buffer_len != 0 {
-            ixs.push(self.close_buffer_to(req, at(request::BUFFER)?, at(request::SUBMITTER)?));
-        }
+        let mut ixs: Vec<Instruction> = self.close_open_buffer(req, d)?.into_iter().collect();
         ixs.push(if closer == requester {
             self.close_request(closer, req, requester_token, payer)
         } else {

@@ -86,8 +86,9 @@ A request that carries a credential (a bearer token as a private part of the tem
 [`sol/demo/credentialed`](../sol/demo/credentialed/README.md) runs one against a local API that refuses it
 without the token, then checks the token is in no transaction, account, ledger file, seat file or seat memory.
 
-Every `pqtlsn-sol` command takes `--json` (one object on stdout, nothing else there) and exits non-zero on any
-failure. `local up` writes the profile; `pqtlsn-sol --help` and `pqtlsn-sol <group> --help` are the manual.
+Every `pqtlsn-sol` command takes `--json` (one object on stdout, nothing else there; a keeper, which may run
+until stopped — `prover run`, `feeds keep`, `sentry keep`, `lockfile keep|watch` — writes JSON lines instead: one
+object a row as it happens, then one closing object) and exits non-zero on any failure. `local up` writes the profile; `pqtlsn-sol --help` and `pqtlsn-sol <group> --help` are the manual.
 
 `ask` is the whole of a self request. Its single steps, for a script or for what it does not cover, are the
 `request` group (`pqtlsn-sol request --help`): create, claim, open, settle, close. The query is `--pointer` and
@@ -169,7 +170,7 @@ feeds programs deployed beside these):
 | registry sentry | `8czGNUzYQ53r2rsqxH7sAMrnjktgZwbLPrKPXvLAyV2s` |
 | DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
-| a demo seat you may use | `DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT` at `2.31.77.40:47910` (TCP) |
+| a demo seat you may use | `HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX` at `2.31.77.40:47910` (TCP) |
 
 The demo seat is a `pqtlsn-sol seat run` on one of our build machines. **There is no promise of uptime**: it may be
 stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address), and it
@@ -189,7 +190,7 @@ pqtlsn-sol init --cluster devnet --keypair me.json
 # The demo seat goes into the profile: its account and where it listens.
 cat >> "$PQTLSN_SOL_HOME/profiles.toml" <<'END'
 [devnet.seats.demo]
-account = "DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT"
+account = "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX"
 tcp = "2.31.77.40:47910"
 END
 pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat demo --seat-fee 0

@@ -91,6 +91,18 @@ impl Engine {
     }
 }
 
+/// The most bytes of server handshake flight a session reads and relays (its records as
+/// [`crate::quorum::frame_records`] frames them): certificate chains of post-quantum signatures
+/// included, a flight is tens of kilobytes; past this the server is not finishing its handshake.
+pub const MAX_FLIGHT_LEN: usize = 1 << 20;
+
+/// [`Config::max_response_len`] by default: 16 MiB of relayed response.
+pub const MAX_RESPONSE_LEN: usize = 1 << 24;
+
+/// The largest [`Config::max_response_len`]: the relayed response is one frame on a link
+/// ([`crate::net::MAX_TCP_FRAME`]), with room left for the frame's own bytes.
+pub const MAX_RESPONSE_CEILING: usize = crate::net::MAX_TCP_FRAME / 2;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub group: NamedGroup,
@@ -101,6 +113,13 @@ pub struct Config {
     pub seal_links: bool,
     /// Size the offline preprocessing for request records up to this many plaintext bytes.
     pub max_request_len: usize,
+    /// The most bytes of response the session carries, as it is relayed to the seats
+    /// ([`crate::quorum::frame_records`]: each protected record as received, after a four-byte
+    /// length). The prover stops reading the server past it (the session fails rather than
+    /// commit a cut response), and a seat refuses a relayed response longer than it. In the
+    /// hello, so a seat admits the memory for it ([`crate::daemon::session_memory`]) and refuses
+    /// more than it serves. Default [`MAX_RESPONSE_LEN`]; at most [`MAX_RESPONSE_CEILING`].
+    pub max_response_len: usize,
     /// The application context: opaque bytes every party holds before key generation (in the
     /// two-process mode, in the hello, before any protocol message), signed in the
     /// [`crate::quorum::Statement`]. A layer above may require a session to be registered under
@@ -262,6 +281,7 @@ impl Config {
             engine: Engine::Authenticated,
             seal_links: true,
             max_request_len: 256,
+            max_response_len: MAX_RESPONSE_LEN,
             context: [0; 32],
             rho: crate::triple::RHO,
             request_split: RequestSplit::Joint,
@@ -345,6 +365,9 @@ impl Config {
         }
         if self.rho > 128 {
             return Err("rho above 128");
+        }
+        if self.max_response_len > MAX_RESPONSE_CEILING {
+            return Err("max_response_len above the ceiling one relayed frame carries");
         }
         // `rho` sizes the authenticated engine's triple bucketing; the garble-then-prove engines
         // make no triples, so another value there would be a setting that changes nothing.

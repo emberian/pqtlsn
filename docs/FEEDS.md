@@ -1,7 +1,7 @@
 # pqtlsn-feeds
 
 **Status (2026-12-10).** On `main`, with tests (§6); run on a local validator and on devnet, where it is deployed
-upgradeable, built from `c93de48` (program id not stable, `sol/DEVNET.md`: a topic, a sponsorship of two seats, one keeper
+upgradeable, built from `9846e74` (program id not stable, `sol/DEVNET.md`: a topic, a sponsorship of two seats, one keeper
 round per seat paid its bounty, and a read with k = 2). Not on mainnet, where it is meant to be deployed
 immutable (below).
 
@@ -701,8 +701,9 @@ One process refreshes one seat's Latest of one topic, `--rounds` times, `--every
    DREGG account, the profile's: the keeper is the request's requester);
 4. it settles and closes the request (the seat fee to the seat's owner, the rent back).
 
-It prints one line per round (with `--json`, one object for the run): the request, the state, the value and its date,
-whether it was recorded, the bounty paid, the Latest after it, the transactions and their compute units.
+It prints one line per round (with `--json`, one JSON object a line per round, then a closing object): the request,
+the state, the value and its date, whether it was recorded, the bounty paid, the Latest after it (`latest`: its
+address, value, date and count, read back), and the `Record` and `Attest` transactions with their compute units.
 
 With `--tally ADDR` it also `Attest`s each FULFILLED reading to that Tally before the request is closed.
 

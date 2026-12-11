@@ -14,10 +14,14 @@ import { createCipheriv } from "node:crypto";
 import { tile, openRecords, chainOutcome } from "../tls.js";
 import { trafficKeyIv } from "../crypto.js";
 import { extractor } from "../extract.js";
+import { Layouts, b58encode, cat } from "../codec.js";
+import { gather, openFromLedger, wholeHistory } from "../history.js";
 
 const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
 const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
 const VECTORS = new URL("./open-vectors.json", import.meta.url);
+// Without the built extractor or the vectors the parity test is skipped; under PQTLSN_NO_SKIP (CI) that fails.
+if ((!existsSync(WASM) || !existsSync(VECTORS)) && process.env.PQTLSN_NO_SKIP) throw new Error("PQTLSN_NO_SKIP: explorer/pqtlsn_extract.wasm (seat/build.sh) or open-vectors.json missing");
 const unhex = (s) => Uint8Array.from(s.match(/../g) || [], (x) => parseInt(x, 16));
 const opts = (check) => ({ check, faulted: L.faulted, checkBits: L.check });
 
@@ -105,4 +109,82 @@ test("a record under another key is BAD_TAG, and the records after it count for 
   const o = tls(buf(seal(other, 0, HTTP, 23), seal(SECRET, 1, [1, 0], 21)));
   assert.deepEqual(o.verdict, { state: "NO_ANSWER", code: 0x100 | 1 });
   assert.equal(o.plaintext.length, 0);
+});
+
+// --- a closed request, opened from its transactions alone -----------------------------------------
+
+const LL = new Layouts(L);
+const FX = JSON.parse(readFileSync(new URL("./fixtures.json", import.meta.url)));
+const addr = (n) => b58encode(Uint8Array.from({ length: 32 }, () => n));
+const [PAYER, REQUEST, SEAT, BUFFER, PROGRAM, ESCROW] = [1, 2, 3, 4, 5, 6].map(addr);
+const u32 = (n) => Uint8Array.of(n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, n >>> 24);
+
+/** The transactions a released request leaves (CreateRequest with `check`, Commit, the records in
+ *  Writes of `chunk` bytes, Seal, Release), oldest first, as getTransaction returns them. */
+function closedLedger(check, records, chunk = records.length) {
+  const pad = Uint8Array.from({ length: 32 }, (_, i) => 0xa0 ^ i);
+  const create = unhex(FX.create_request.data);
+  create[L.create_request_data.fields.find((f) => f.name === "check").at] = check;
+  const ixs = [
+    [[PAYER, PAYER, REQUEST, ESCROW, SEAT], create],
+    [[PAYER, REQUEST, SEAT, BUFFER], cat(Uint8Array.of(L.tags.COMMIT), unhex(FX.statement.data), u32(records.length))],
+  ];
+  for (let at = 0; at < records.length; at += chunk) ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(at), records.subarray(at, at + chunk))]);
+  ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.SEAL), pad, new Uint8Array(64))]);
+  ixs.push([[PAYER, REQUEST, SEAT], cat(Uint8Array.of(L.tags.RELEASE), SECRET.map((x, i) => x ^ pad[i]), new Uint8Array(L.release_data.len - 33))]);
+  return ixs.map(([accounts, data], i) => {
+    const keys = [...accounts.filter((a, j) => accounts.indexOf(a) === j), PROGRAM];
+    return {
+      signature: `sig${i}`, slot: 100 + i, blockTime: 1797000000 + i, meta: { err: null, logMessages: [] },
+      transaction: { message: { accountKeys: keys, instructions: [{ programIdIndex: keys.length - 1, accounts: accounts.map((a) => keys.indexOf(a)), data: b58encode(data) }] } },
+    };
+  });
+}
+
+/** An RPC that answers from `txs` as a node with the whole ledger does: signatures newest first,
+ *  `limit` of them before `before`. */
+function ledgerRpc(txs) {
+  const newest = [...txs].reverse();
+  const asked = [];
+  return {
+    asked,
+    async signaturePage(address, { limit, before }) {
+      asked.push(limit);
+      const from = before ? newest.findIndex((t) => t.signature === before) + 1 : 0;
+      return newest.slice(from, from + limit).map((t) => ({ signature: t.signature, slot: t.slot, err: null }));
+    },
+    async tx(sig) { return txs.find((t) => t.signature === sig) ?? null; },
+  };
+}
+
+test("a closed request's response is opened from the ledger under the check its CreateRequest named", async () => {
+  const cases = [
+    [L.check.TAGS, buf(seal(SECRET, 0, HTTP, 23, 3), seal(SECRET, 1, [1, 0], 21)), { state: "FAULTED", code: L.faulted.PADDED | (0 << 8) }],
+    [L.check.TAGS | L.check.CLOSE, buf(seal(SECRET, 0, HTTP, 23)), { state: "FAULTED", code: L.faulted.NO_CLOSE | (0 << 8) }],
+  ];
+  for (const [check, records, want] of cases) {
+    assert.equal(tls(records).verdict, null, `check ${check}: without the check these records leave the verdict to the extractor`);
+    const events = await wholeHistory(ledgerRpc(closedLedger(check, records)), LL, PROGRAM, REQUEST);
+    const o = openFromLedger(gather(events, REQUEST), LL, { program: PROGRAM, request: REQUEST });
+    assert.equal(o.stage, "released");
+    assert.equal(o.check, check);
+    assert.deepEqual(o.opened.verdict, want, `check ${check}`);
+  }
+});
+
+test("a request with more transactions than a few pages is read to its CreateRequest, and its buffer whole", async () => {
+  // One-byte Writes: a Write is any slice, so a valid request may have any number of transactions.
+  const records = buf(seal(SECRET, 0, HTTP, 23, 200), seal(SECRET, 1, [1, 0], 21));
+  const txs = closedLedger(L.check.TAGS, records, 1);
+  assert.ok(txs.length > 300, `${txs.length} transactions`);
+  const rpc = ledgerRpc(txs);
+  const events = await wholeHistory(rpc, LL, PROGRAM, REQUEST);
+  assert.equal(events.length, txs.length);
+  assert.ok(rpc.asked.length > 3, "read past three pages");
+  const g = gather(events, REQUEST);
+  assert.ok(g.create, "the CreateRequest, the oldest transaction, is read");
+  const o = openFromLedger(g, LL, { program: PROGRAM, request: REQUEST });
+  assert.equal(o.buffer.covered, records.length, "every Write is in the buffer");
+  assert.deepEqual(o.opened.verdict, { state: "FAULTED", code: L.faulted.PADDED | (0 << 8) }, "under the CreateRequest's check");
+  assert.equal(await wholeHistory(ledgerRpc(txs), LL, PROGRAM, REQUEST, { alive: () => false }), null, "a page navigated away from stops reading");
 });

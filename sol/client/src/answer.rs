@@ -105,9 +105,37 @@ impl Question {
     }
 }
 
-/// The SHA-256 of the key (SPKI) the server of the `https://` URL `url` presents now.
-pub fn server_key(url: &str) -> Res<[u8; 32]> {
-    server_key_at(&notarize::parse_https_url(url)?, &[])
+/// What a user agrees to before a command creates a request of a URL they chose (`ask`, `request
+/// create`).
+pub const PUBLIC_RESPONSE: &str = "The whole response becomes public on-chain when the seat releases. Continue?";
+
+/// The SHA-256 of the key (SPKI) the server of the `https://` URL `url` presents now, its chain
+/// checked under the profile's server roots ([`server_roots`]) as the session's will be.
+pub fn server_key(ctx: &Ctx, url: &str) -> Res<[u8; 32]> {
+    server_key_at(&notarize::parse_https_url(url)?, &server_roots(ctx)?)
+}
+
+/// Of the keys `accepted` (a sentry's, a bet's), the one a request of `url` pins: the only one,
+/// else the one its server presents now ([`server_key_at`] under the profile's roots); an error if it presents none of them,
+/// since a request pinning another accepted key could not be answered.
+pub fn presented_key(ctx: &Ctx, url: &notarize::HttpsUrl, accepted: &[[u8; 32]]) -> Res<[u8; 32]> {
+    match accepted {
+        [] => Err(format!("{}: no server key is accepted", url.host)),
+        [only] => Ok(*only),
+        _ => {
+            let now = server_key_at(url, &server_roots(ctx)?)?;
+            if accepted.contains(&now) {
+                Ok(now)
+            } else {
+                Err(format!(
+                    "{}: the server presents the key {} (SPKI SHA-256), none of the {} accepted",
+                    url.host,
+                    pqtlsn_crypto::hex(&now),
+                    accepted.len()
+                ))
+            }
+        }
+    }
 }
 
 /// The SHA-256 of the key `url`'s server presents now (at its pinned addresses if it has them),
@@ -165,7 +193,7 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
         nonce,
         prover_fee: pool.map_or(0, |p| p.prover_fee),
         seat_fee,
-        deadline_slot: slot + q.deadline_slots.unwrap_or(DEADLINE_SLOTS),
+        deadline_slot: slot.checked_add(q.deadline_slots.unwrap_or(DEADLINE_SLOTS)).ok_or("--deadline-slots: past the last slot")?,
         claim_window: pool.map_or(0, |p| p.claim_window.unwrap_or(CLAIM_WINDOW)),
         mode: if pool.is_some() { rq::MODE_POOL } else { rq::MODE_SELF },
         shape: rq::SHAPE_JOINT,

@@ -124,6 +124,9 @@ pub struct Deadlines {
 pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_request_len: Option<usize>,
+    /// Bytes of relayed response a session may carry (absent: 16 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_len: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub puzzle_bits: Option<u8>,
     /// Hex SHA3-256 digests of the prover ML-DSA-87 keys served (absent: any).
@@ -275,6 +278,7 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
     };
     let limits = NotaryLimits {
         max_request_len: l.max_request_len.unwrap_or(NotaryLimits::default().max_request_len),
+        max_response_len: l.max_response_len.unwrap_or(NotaryLimits::default().max_response_len),
         per_prover,
         puzzle_bits: l.puzzle_bits.unwrap_or(0),
         prover_tail: l.prover_tail,

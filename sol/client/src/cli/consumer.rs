@@ -189,7 +189,7 @@ impl<'a> Consumer<'a> {
         let spki = match &a.spki {
             Some(h) => pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))?,
             None => {
-                let k = crate::answer::server_key(&a.url)?;
+                let k = crate::answer::server_key(self.ctx, &a.url)?;
                 out.note(format!("pinning the key {name} presents now: spki-sha256 {}", hex(&k)));
                 k
             }
@@ -237,8 +237,11 @@ impl<'a> Consumer<'a> {
         let me = self.ctx.keypair()?.address();
         let req = self.ix.pdas.request(&self.account, a.nonce);
         let token = self.ctx.token_from(&self.account)?;
-        let fees = u64::from_le_bytes(d[L::PROVER_FEE..L::PROVER_FEE + 8].try_into().expect("8"))
-            + u64::from_le_bytes(d[L::SEAT_FEE..L::SEAT_FEE + 8].try_into().expect("8"));
+        let fee = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().expect("8"));
+        let (prover_fee, seat_fee) = (fee(L::PROVER_FEE), fee(L::SEAT_FEE));
+        // What `CreateRequest` escrows: both fees and the builders' share of each.
+        let total = rq::escrow_total(prover_fee, seat_fee).ok_or("the consumer's fees overflow: the program refuses the request")?;
+        let cost = crate::request_cost(prover_fee, seat_fee).ok_or("the consumer's fees overflow")?;
         let mut ixs = Vec::new();
         if self.ctx.chain.account(&self.ix.builder_token())?.is_none() {
             ixs.push(self.ix.create_builder_token(me));
@@ -257,7 +260,8 @@ impl<'a> Consumer<'a> {
             r(self.ix.builder_token()),
         ];
         ixs.push(Instruction { program: self.program, accounts, data: [&[1u8][..], &a.nonce.to_le_bytes()].concat() });
-        self.ctx.confirm(&format!("The consumer escrows {} DREGG from its account {} for request {}?", dregg(fees), b58(&token), b58(&req)))?;
+        out.note(cost);
+        self.ctx.confirm(&format!("The consumer escrows {} DREGG from its account {} for request {}?", dregg(total), b58(&token), b58(&req)))?;
         self.send("consumer_ask", &ixs, out)?;
         out.line(format!("request {} of consumer {} nonce {}", b58(&req), b58(&self.account), a.nonce));
         out.set("request", b58(&req));
@@ -292,6 +296,9 @@ impl<'a> Consumer<'a> {
         }
         let payer: Address = d[rq::PAYER..rq::PAYER + 32].try_into().expect("32");
         let token = self.ctx.token_from(&self.account)?;
+        // `CloseRequest` refuses while the response buffer is open: close it first, its rent to
+        // the prover that made it (anyone may, once the request settled).
+        let mut ixs: Vec<Instruction> = self.ix.close_open_buffer(req, &d).ok_or("not a request")?.into_iter().collect();
         let accounts = vec![
             rs(me),
             r(self.account),
@@ -303,7 +310,8 @@ impl<'a> Consumer<'a> {
             w(payer),
             r(self.ctx.base()),
         ];
-        self.send("consumer_close", &[Instruction { program: self.program, accounts, data: vec![3u8] }], out)?;
+        ixs.push(Instruction { program: self.program, accounts, data: vec![3u8] });
+        self.send("consumer_close", &ixs, out)?;
         out.line(format!("request {} closed", b58(&req)));
         Ok(())
     }

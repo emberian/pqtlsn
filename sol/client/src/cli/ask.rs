@@ -86,7 +86,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     // Before anything is signed: the request's template is one the seats take (and, for an
     // existing request, the one it names).
     q.template()?;
-    ctx.confirm("The whole response becomes public on-chain when the seat releases. Continue?")?;
+    ctx.confirm(answer::PUBLIC_RESPONSE)?;
     let (req, seat_fee) = match &existing {
         Some((r, d)) => (*r, u64_at(d, rq::SEAT_FEE)),
         None => {

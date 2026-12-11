@@ -1834,14 +1834,66 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     assert!(w.send("consumer_close", &[close_ix(p, p)], &[]).is_err(), "not settled yet");
     w.warp(w.release_end(&req) + 1);
     w.send("settle", &[w.ix.settle(req, set, w.prover_token, consumer_token, w.seat_token)], &[]).unwrap();
-    w.send("close_buffer", &[w.ix.close_buffer(req, w.prover.pubkey())], &[]).unwrap();
-    assert!(w.send_signed_v0("consumer_close", &[close_ix(stranger.pubkey(), p)], &stranger).is_err(), "only the admin closes");
-    assert!(w.send("consumer_close", &[close_ix(p, stranger.pubkey())], &[]).is_err(), "the rent goes to whoever paid it");
+    // Audit #18: the prover has not closed its buffer, which `CloseRequest` waits for; the admin
+    // closes it in the same transaction, as `pqtlsn-sol consumer close` does.
+    assert!(w.send("consumer_close", &[close_ix(p, p)], &[]).is_err(), "the response buffer is still open");
+    let close_buffer = w.ix.close_open_buffer(req, &w.data(&req)).unwrap().expect("Commit made a buffer");
+    assert!(w.send_signed_v0("consumer_close", &[close_buffer.clone(), close_ix(stranger.pubkey(), p)], &stranger).is_err(), "only the admin closes");
+    assert!(w.send("consumer_close", &[close_buffer.clone(), close_ix(p, stranger.pubkey())], &[]).is_err(), "the rent goes to whoever paid it");
     let rent = w.lamports(&req) + w.lamports(&pdas.escrow(&req));
     let before = w.lamports(&p);
-    w.send("consumer_close", &[close_ix(p, p)], &[]).unwrap();
+    w.send("consumer_close", &[close_buffer, close_ix(p, p)], &[]).unwrap();
     assert_eq!(w.lamports(&req), 0);
+    assert!(matches!(w.ix.close_open_buffer(req, &[0; rq::HEAD_LEN]), Some(None)), "no buffer: nothing to close");
     assert_eq!(w.lamports(&p) + tx_fee(1), before + rent, "the admin's rent is back");
+}
+
+/// Anyone may send lamports to the consumer's attested-policy address before its upgrade
+/// authority pins the policy; `InitAttested` still creates it (the prefunding grief `Init`
+/// already survives).
+#[test]
+fn consumer_attested_policy_is_created_at_a_prefunded_address() {
+    use pqtlsn_sol_consumer::{attested::AttestWant, attested_policy as P};
+    let mut w = World::new();
+    let consumer_prog = [0xc0; 32];
+    let so = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_sol_consumer.so");
+    w.svm.add_program_from_file(consumer_prog, so).expect("the example consumer built for LiteSVM (sol/client/tests/escrow.rs says how)");
+    let p = w.payer.pubkey();
+    let pd = program_data(&consumer_prog);
+    let mut a = w.svm.get_account(&pd).unwrap();
+    a.data[12] = 1;
+    a.data[13..45].copy_from_slice(&p);
+    w.svm.set_account(pd, a).unwrap();
+    let policy = pda(&[P::SEED], &consumer_prog);
+    w.svm.airdrop(&policy, 1_000_000).unwrap();
+    let want = AttestWant {
+        root: [7; 32],
+        measurements: &[[1; 32]],
+        min_tcb_date: 0,
+        up_to_date_only: false,
+        min_tcb_eval: 0,
+        refused_advisories: &[],
+        fmspcs: &[],
+        ppid_hashes: &[],
+        mrowners: &[],
+        classical_until: i64::MAX,
+    };
+    let mut body = [0u8; P::INIT_MAX];
+    let n = P::init_data(&want, &mut body).unwrap();
+    let ix = Instruction {
+        program: consumer_prog,
+        accounts: vec![
+            AccountMeta::writable_signer(p),
+            AccountMeta::writable(policy),
+            AccountMeta::readonly(pqtlsn_sol_client::SYSTEM),
+            AccountMeta::readonly(pd),
+        ],
+        data: [&[4u8][..], &body[..n]].concat(),
+    };
+    w.send("consumer_init_attested", &[ix], &[]).unwrap();
+    let acc = w.svm.get_account(&policy).unwrap();
+    assert_eq!(acc.owner.to_bytes(), consumer_prog);
+    assert_eq!(P::Policy::read(&acc.data).unwrap().want(), want);
 }
 
 /// A request is closed by its requester at once after settlement (anyone else only after

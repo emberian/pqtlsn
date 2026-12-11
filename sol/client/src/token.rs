@@ -62,7 +62,36 @@ pub fn associated_account(mint: &Address, owner: &Address, amount: u64) -> Vec<u
     d
 }
 
-/// Amount held by a token account image.
+/// What the account `acc` holds of `mint`: `None` unless it is a Token-2022 account of that mint
+/// (anyone may send lamports to an address before its token account exists, so a system account
+/// can sit at an associated address).
+#[must_use]
+pub fn held(acc: &crate::net::Account, mint: &Address) -> Option<u64> {
+    (acc.owner == crate::TOKEN_2022 && acc.data.len() >= ACCOUNT_LEN && acc.data[..32] == mint[..]).then(|| amount(&acc.data))
+}
+
+/// Amount held by a token account image (one known to be a token account: [`held`] checks one
+/// read from the chain).
 pub fn amount(data: &[u8]) -> u64 {
     u64::from_le_bytes(data[64..72].try_into().expect("token account"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::Account;
+
+    /// Audit #23: what sits at an associated address is read as DREGG only if it is a DREGG token
+    /// account; a prefunded system account (no data) or another mint's account is none, not a
+    /// panic or a balance.
+    #[test]
+    fn only_a_token_account_of_the_mint_holds_dregg() {
+        let (mint, other, owner) = ([1; 32], [2; 32], [3; 32]);
+        let tok = |data: Vec<u8>, program: Address| Account { owner: program, lamports: 1_000_000, data };
+        assert_eq!(held(&tok(associated_account(&mint, &owner, 7), crate::TOKEN_2022), &mint), Some(7));
+        assert_eq!(held(&tok(Vec::new(), crate::SYSTEM), &mint), None, "lamports sent before the account was made");
+        assert_eq!(held(&tok(associated_account(&other, &owner, 7), crate::TOKEN_2022), &mint), None, "another mint");
+        assert_eq!(held(&tok(associated_account(&mint, &owner, 7), crate::SYSTEM), &mint), None, "not the token program's");
+        assert_eq!(held(&tok(vec![1; 64], crate::TOKEN_2022), &mint), None, "too short");
+    }
 }

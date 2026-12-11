@@ -667,7 +667,7 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
             s
         }
         Notary::Quorum(roster) => {
-            let mut s = pqtlsn_mpc::mesh::connect_quorum(cfg, policy, roster).map_err(|e| e.to_string())?;
+            let mut s = pqtlsn_mpc::mesh::connect_quorum_as(cfg, policy, roster, prover_identity(o.prover_seed)).map_err(|e| e.to_string())?;
             s.prepare().map_err(|e| e.to_string())?;
             s
         }

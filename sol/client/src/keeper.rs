@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 /// How long a keeper runs.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct KeepArgs {
-    /// Rounds to run, then exit (default: the keeper's own: until stopped, or until nothing is
-    /// wanted for one that serves a finite list of work).
-    #[arg(long)]
+    /// Rounds to run, then exit, at least one (default: the keeper's own: until stopped, or until
+    /// nothing is wanted for one that serves a finite list of work).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub rounds: Option<u64>,
     /// Seconds between the starts of two rounds (default: the keeper's own).
     #[arg(long)]
@@ -52,6 +52,11 @@ pub trait Keeper {
 pub fn run<K: Keeper>(k: &mut K, a: &KeepArgs, out: &mut Out) -> Res<()> {
     let every = Duration::from_secs(a.every_s.unwrap_or(K::EVERY_S));
     let (mut round, mut entries, mut failed) = (0u64, 0u64, 0u64);
+    if a.rounds == Some(0) {
+        // No round asked for: no work (the command line refuses `--rounds 0` before this).
+        out.set("rounds", 0);
+        return Ok(());
+    }
     let emit = |out: &mut Out, prose: String, row: Value| {
         if out.json() {
             println!("{row}");

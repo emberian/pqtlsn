@@ -209,6 +209,12 @@ pub struct CreateRequest<'a> {
     pub query: &'a [u8],
 }
 
+/// Bytes of a [`CreateRequest`] encoding besides its server name, template bytes, URL and query:
+/// the tag, five `u64`s, the four policy bytes, the prover, the key digest, the name's length, the
+/// template digest and two `u16` lengths. A caller sizing a buffer for the largest terms it accepts
+/// adds its maxima of those four to this.
+pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 5 * 8 + 4 + 32 + 32 + 1 + 32 + 2 + 2;
+
 impl<'a> CreateRequest<'a> {
     /// The policy these terms ask for, on the axes of the table of combinations
     /// ([`crate::policy::Request`]); `None` for a byte no axis has.
@@ -234,7 +240,7 @@ impl<'a> CreateRequest<'a> {
     /// Bytes [`Self::encode`] writes, the tag included.
     #[must_use]
     pub const fn len(&self) -> usize {
-        1 + 5 * 8 + 1 + 3 + 32 + 32 + 1 + self.server_name.len() + 32 + 2 + self.template_bytes.len() + 2 + self.url.len() + self.query.len()
+        CREATE_REQUEST_FIXED_LEN + self.server_name.len() + self.template_bytes.len() + self.url.len() + self.query.len()
     }
 
     /// Never empty: the tag at least.

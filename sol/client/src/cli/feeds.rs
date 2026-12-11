@@ -582,7 +582,8 @@ impl<'a> Feeds<'a> {
 
     fn print_sponsorship(&self, s: &Address, out: &mut Out) -> Res<()> {
         let d = self.data("sponsorship", s, &sp::MAGIC)?;
-        let balance = self.ctx.chain.account(&self.f.vault(s))?.map_or(0, |a| crate::token::amount(&a.data));
+        let mint = self.ctx.mint()?;
+        let balance = self.ctx.chain.account(&self.f.vault(s))?.and_then(|a| crate::token::held(&a, &mint)).unwrap_or(0);
         print_sponsorship(s, &d, Some(balance), out);
         Ok(())
     }
@@ -592,10 +593,12 @@ impl<'a> Feeds<'a> {
     fn record(&self, topic: &Address, req: &Address, seat: &Address, requester: &Address, sponsorships: &[Address], out: &mut Out) -> Res<u64> {
         let me = self.me()?;
         let (token, create) = self.ctx.token_to("requester", requester, &me, out)?;
-        let before = self.ctx.chain.account(&token)?.map_or(0, |a| crate::token::amount(&a.data));
+        let mint = self.ctx.mint()?;
+        let held = |token: &Address| -> Res<u64> { Ok(self.ctx.chain.account(token)?.and_then(|a| crate::token::held(&a, &mint)).unwrap_or(0)) };
+        let before = held(&token)?;
         let ixs: Vec<_> = create.into_iter().chain([self.f.record(me, *topic, *req, *seat, token, sponsorships)]).collect();
         self.send("feeds_record", &ixs, out)?;
-        let after = self.ctx.chain.account(&token)?.map_or(0, |a| crate::token::amount(&a.data));
+        let after = held(&token)?;
         Ok(after.saturating_sub(before))
     }
 
@@ -622,16 +625,13 @@ impl<'a> Feeds<'a> {
                 let seats = a.seats.iter().map(|s| self.ctx.seat(s).map(|x| x.0)).collect::<Res<Vec<_>>>()?;
                 let (slot, now) = self.ctx.chain.clock()?;
                 let keys = a.keys.keys()?;
-                let terms = FeedsIx::tally_terms(
-                    a.not_before.unwrap_or(now),
-                    a.window_slots,
-                    slot + a.expiry_slots.unwrap_or(a.window_slots + 216_000),
-                    a.retain_slots,
-                    a.k,
-                    a.q,
-                    &seats,
-                    keys.as_deref(),
-                );
+                let expiry = a
+                    .expiry_slots
+                    .map_or_else(|| a.window_slots.checked_add(216_000), Some)
+                    .and_then(|e| slot.checked_add(e))
+                    .ok_or("--expiry-slots (or --window-slots): past the last slot")?;
+                let terms =
+                    FeedsIx::tally_terms(a.not_before.unwrap_or(now), a.window_slots, expiry, a.retain_slots, a.k, a.q, &seats, keys.as_deref());
                 if pqtlsn_feeds_read::ix::TallyTerms::parse(&terms).is_none() {
                     return Err("the tally's terms are refused: 1 <= --k, --q <= seats (at most 8), at most 4 --spki".into());
                 }
@@ -897,7 +897,8 @@ impl Keeper for FeedKeeper<'_, '_> {
         };
         let made = answer::create(ctx, &q, out)?;
         let req = made.request;
-        // Progress lines go to stderr through a scratch `Out`; the row carries the result.
+        // Progress lines go to stderr through a scratch `Out`; the row carries the result and the
+        // transactions the scratch collected.
         let mut scratch = Out::new(true);
         let worked = (|| -> Res<Value> {
             let ans = answer::answer(ctx, &req, &q, out)?;
@@ -914,12 +915,22 @@ impl Keeper for FeedKeeper<'_, '_> {
                 None => None,
             };
             let value = ans.values.first().cloned().flatten().map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
+            // The Latest as the Record left it, read back.
+            let l = self.feeds.f.latest(&self.topic, &self.seat);
+            let d = self.feeds.data("Latest", &l, &la::MAGIC)?;
+            let latest = json!({
+                "latest": b58(&l),
+                "value": String::from_utf8_lossy(&d[la::VALUE..la::VALUE + usize::from(d[la::VALUE_LEN]).min(128)]),
+                "date_unix": u64_at(&d, la::DATE),
+                "count": u32::from_le_bytes(d[la::COUNT..la::COUNT + 4].try_into().expect("4")),
+            });
             Ok(json!({
                 "line": format!("request {} FULFILLED  value {value}  recorded{}{}", b58(&req),
                     if bounty > 0 { format!(", bounty {} DREGG", dregg(bounty)) } else { String::new() },
                     attested.map_or_else(String::new, |s| format!(", tally {s}"))),
                 "request": b58(&req), "state": "FULFILLED", "value": value, "date_unix": ans.date_unix,
-                "bounty": bounty, "tally": attested, "session_s": ans.session_s,
+                "bounty": bounty, "tally": attested, "session_s": ans.session_s, "latest": latest,
+                "transactions": scratch.field("transactions").cloned().unwrap_or_else(|| json!([])),
             }))
         })();
         let finished = crate::finish::finish(ctx, &req, out);

@@ -71,7 +71,46 @@ pub const MESSAGE: usize = 64 * 1024;
 /// The ALPN protocol of the ACME tls-alpn-01 challenge (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
-type Tls = StreamOwned<ServerConnection, TcpStream>;
+type Tls = StreamOwned<ServerConnection, Sock>;
+
+/// A connection's socket. Until the upgrade completes, every read and write runs within one
+/// absolute deadline (each first sets the socket's timeouts to what is left of it, and fails once
+/// it is spent), so a peer that trickles bytes cannot hold a handshake slot past it; after the
+/// upgrade the socket is nonblocking and the I/O thread polls it.
+struct Sock {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Sock {
+    fn within_deadline(&self) -> io::Result<()> {
+        let Some(d) = self.deadline else { return Ok(()) };
+        let left = d.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "the handshake deadline passed"));
+        }
+        self.tcp.set_read_timeout(Some(left))?;
+        self.tcp.set_write_timeout(Some(left))
+    }
+}
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.within_deadline()?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.within_deadline()?;
+        self.tcp.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.within_deadline()?;
+        self.tcp.flush()
+    }
+}
 
 fn certified(chain: Vec<Vec<u8>>, pkcs8_key: Vec<u8>) -> io::Result<Arc<CertifiedKey>> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_key));
@@ -235,22 +274,21 @@ impl Drop for WssListener {
     }
 }
 
-/// TLS, then the WebSocket upgrade to the ticket's `path` from an allowed origin, within the
-/// permit's handshake time.
+/// TLS, then the WebSocket upgrade to the ticket's `path` from an allowed origin, both within the
+/// permit's handshake time ([`crate::admission::Bounds::handshake_timeout`]), counted from the
+/// connection's admission.
 fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins: &Origins, path: &str, permit: Permit, tx: &SyncSender<Accepted>) {
-    let deadline = Instant::now() + HANDSHAKE;
+    let Some(deadline) = permit.deadline() else { return };
     let _ = sock.set_nonblocking(false);
     let _ = sock.set_nodelay(true);
-    let _ = sock.set_read_timeout(Some(HANDSHAKE));
-    let _ = sock.set_write_timeout(Some(HANDSHAKE));
     let Ok(mut conn) = ServerConnection::new(tls.clone()) else { return };
     // rustls's writer returns Ok(0) when its plaintext limit is reached, which tungstenite takes
     // for a reset connection. The I/O thread bounds what is buffered instead: it takes no more
     // link bytes while rustls still holds records the socket has not taken.
     conn.set_buffer_limit(None);
-    let mut s: Tls = StreamOwned::new(conn, sock);
+    let mut s: Tls = StreamOwned::new(conn, Sock { tcp: sock, deadline: Some(deadline) });
     while s.conn.is_handshaking() {
-        if Instant::now() >= deadline || s.conn.complete_io(&mut s.sock).is_err() {
+        if s.conn.complete_io(&mut s.sock).is_err() {
             return;
         }
     }
@@ -278,11 +316,13 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins
             refuse("origin not allowed", tungstenite::http::StatusCode::FORBIDDEN)
         }
     };
-    let Ok(ws) = tungstenite::accept_hdr_with_config(s, check, Some(config)) else { return };
+    let Ok(mut ws) = tungstenite::accept_hdr_with_config(s, check, Some(config)) else { return };
     if permit.opened(Instant::now()).is_err() {
         return;
     }
-    if ws.get_ref().sock.set_nonblocking(true).is_err() {
+    let sock = &mut ws.get_mut().sock;
+    sock.deadline = None;
+    if sock.tcp.set_nonblocking(true).is_err() {
         return;
     }
     let Ok((wake_rx, wake)) = waker() else { return };
@@ -293,8 +333,6 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins
     }
 }
 
-/// How long TLS plus the upgrade may take (the admission's handshake bound also applies).
-const HANDSHAKE: Duration = Duration::from_secs(10);
 /// How long the I/O thread sleeps in `poll` at most (the permit's expiry is checked this often).
 const POLL: Duration = Duration::from_millis(500);
 /// Bytes tungstenite may hold unsent before the I/O thread stops taking more from the link.
@@ -324,15 +362,16 @@ fn io_loop(mut ws: WebSocket<Tls>, pipe: Arc<Pipe>, permit: Permit, wake_rx: Uni
         // Out: link bytes become messages while tungstenite's backlog is small.
         while backlog < WRITE_BACKLOG && !ws.get_ref().conn.wants_write() && pipe.has_out() {
             let chunk = pipe.peek_out(MESSAGE);
-            match ws.write(Message::Binary(chunk.clone().into())) {
+            let n = chunk.len();
+            match ws.write(Message::Binary(chunk.into())) {
                 Ok(()) => {
-                    pipe.consume_out(chunk.len());
-                    backlog += chunk.len();
+                    pipe.consume_out(n);
+                    backlog += n;
                 }
                 Err(e) if would_block(&e) => {
                     // Queued: the frame is in tungstenite's buffer.
-                    pipe.consume_out(chunk.len());
-                    backlog += chunk.len();
+                    pipe.consume_out(n);
+                    backlog += n;
                     break;
                 }
                 Err(_) => return pipe.set_remote_closed(),
@@ -377,14 +416,14 @@ fn io_loop(mut ws: WebSocket<Tls>, pipe: Arc<Pipe>, permit: Permit, wake_rx: Uni
             while Instant::now() < until {
                 match ws.read() {
                     Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
-                    Err(e) if would_block(&e) => wait(ws.get_ref().sock.as_fd(), wake_rx.as_fd(), false, Duration::from_millis(50)),
+                    Err(e) if would_block(&e) => wait(ws.get_ref().sock.tcp.as_fd(), wake_rx.as_fd(), false, Duration::from_millis(50)),
                     Err(_) => break,
                     Ok(_) => {}
                 }
             }
             return pipe.set_remote_closed();
         }
-        wait(ws.get_ref().sock.as_fd(), wake_rx.as_fd(), want_write, POLL);
+        wait(ws.get_ref().sock.tcp.as_fd(), wake_rx.as_fd(), want_write, POLL);
         let mut sink = [0u8; 64];
         while matches!((&wake_rx).read(&mut sink), Ok(n) if n > 0) {}
     }

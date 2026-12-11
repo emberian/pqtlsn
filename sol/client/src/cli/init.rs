@@ -20,8 +20,8 @@ pub struct Args {
     /// Which cluster.
     #[arg(long, value_enum, default_value_t = ClusterName::Devnet)]
     pub cluster: ClusterName,
-    /// A JSON-RPC endpoint (repeat for several, on distinct hosts: every read must agree across
-    /// them). Default: devnet's public endpoint; local: http://127.0.0.1:18899. Mainnet has none.
+    /// A JSON-RPC endpoint (repeat for several, on distinct hosts: each read comes from the first
+    /// that answers, the next tried when one fails). Default: devnet's public endpoint; local: http://127.0.0.1:18899. Mainnet has none.
     #[arg(long = "rpc")]
     pub rpc: Vec<String>,
     /// The commitment every command reads and sends at (default: finalized on mainnet, confirmed

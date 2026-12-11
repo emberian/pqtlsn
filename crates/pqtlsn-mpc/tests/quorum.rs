@@ -196,10 +196,20 @@ fn a_prover_and_a_seat_get_no_receipt_for_a_forged_response() {
 /// Seat daemons from a roster on loopback TCP (the shape of seats on separate hosts), serving the
 /// seats in `up`; the roster names `n` seats.
 fn mesh_roster(policy: &pqtlsn_tls::flight::FlightPolicy, n: usize, up: &[usize]) -> pqtlsn_mpc::mesh::Roster {
+    mesh_roster_under(policy, n, up, || pqtlsn_mpc::remote::NotaryLimits { puzzle_bits: 4, ..Default::default() })
+}
+
+/// [`mesh_roster`], each seat under its own `limits()`.
+fn mesh_roster_under(
+    policy: &pqtlsn_tls::flight::FlightPolicy,
+    n: usize,
+    up: &[usize],
+    limits: impl Fn() -> pqtlsn_mpc::remote::NotaryLimits,
+) -> pqtlsn_mpc::mesh::Roster {
     use pqtlsn_crypto::mldsa;
     use pqtlsn_mpc::daemon::{Admission, DaemonConfig, Deadlines};
     use pqtlsn_mpc::mesh::{peek_hello, serve_join, serve_seat, Hello, QuorumSeat, Roster, RosterSeat};
-    use pqtlsn_mpc::remote::{NotaryConfig, NotaryLimits};
+    use pqtlsn_mpc::remote::NotaryConfig;
     use pqtlsn_mpc::session::Engine;
     use std::sync::Arc;
 
@@ -218,7 +228,7 @@ fn mesh_roster(policy: &pqtlsn_tls::flight::FlightPolicy, n: usize, up: &[usize]
             policy: Box::new(move |name| (name == seat_policy.server_name).then(|| seat_policy.clone())),
             engines: vec![Engine::Authenticated],
             identity: Arc::new(k),
-            limits: NotaryLimits { puzzle_bits: 4, ..Default::default() },
+            limits: limits(),
         });
         let daemon =
             DaemonConfig { admission: Admission::new(4, usize::MAX), deadlines: Deadlines::default(), quorum: Some(QuorumSeat::new(roster.clone())) };
@@ -253,6 +263,45 @@ fn a_quorum_over_the_tcp_mesh_notarizes() {
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.release.signatures.len(), 3);
     println!("{}", session.report());
+}
+
+/// Audit N11, N14: a quorum seat holds the prover's key to its per-prover budget, as a pair's
+/// seat does, and the stock quorum client presents a long-term key, so a seat that lists its
+/// provers serves it. A key the seats do not list is refused; the listed key's session that ends
+/// without a release is its failure at every seat, and under a budget of one failure its next
+/// hello is refused.
+#[test]
+fn quorum_seats_serve_a_listed_key_and_hold_it_to_its_budget() {
+    use pqtlsn_crypto::mldsa::SigningKey;
+    use pqtlsn_mpc::remote::{NotaryLimits, ProverBudget, ProverLedger};
+    let _g = serial();
+    let (_, policy) = test_pki();
+    let key = || SigningKey::from_seed(&[0x33; 32]);
+    let listed = pqtlsn_crypto::keccak::sha3_256(&key().public_key());
+    let budget = ProverBudget { sessions: 8, failures: 1, window: std::time::Duration::from_secs(60) };
+    let roster = mesh_roster_under(&policy, 3, &[1, 2, 3], || NotaryLimits {
+        puzzle_bits: 4,
+        provers: Some(vec![listed]),
+        per_prover: Some((budget, std::sync::Arc::new(ProverLedger::default()))),
+        ..Default::default()
+    });
+    let mut cfg = two_of_three();
+    cfg.mode = roster.mode();
+    let refused = |e: Option<MpcError>, why: &str| matches!(e, Some(MpcError::Refused(r)) if r == why);
+    let unlisted = pqtlsn_mpc::mesh::connect_quorum(cfg, policy.clone(), &roster).err();
+    assert!(refused(unlisted.clone(), "the notary does not serve this prover's key"), "{unlisted:?}");
+    drop(pqtlsn_mpc::mesh::connect_quorum_as(cfg, policy.clone(), &roster, key()).unwrap());
+    // The seats book the hang-up when they read it.
+    let failed = "too many of this prover's sessions at the notary ended without a release; refused until they leave the window";
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let again = pqtlsn_mpc::mesh::connect_quorum_as(cfg, policy.clone(), &roster, key()).err();
+        if refused(again.clone(), failed) {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "the key's unreleased session was not its failure: {again:?}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// A roster seat whose daemon is down: the prover cannot open the mesh, so no session (and no

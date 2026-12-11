@@ -289,7 +289,9 @@ pub struct Local {
 pub struct Profile {
     pub cluster: ClusterName,
     /// JSON-RPC endpoints on distinct hosts (`https://…`, or `http://127.0.0.1:port` for a
-    /// validator on this machine); every read must agree across them.
+    /// validator on this machine). A client read comes from the first that answers, the next tried
+    /// when one fails; a seat's reads ([`pqtlsn_sol_seat::chain::ChainView`]) are compared across
+    /// them.
     pub rpc: Vec<String>,
     /// The cluster's genesis hash (base58), recorded by `init`.
     pub genesis: String,

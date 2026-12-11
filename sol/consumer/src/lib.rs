@@ -214,6 +214,10 @@ pub mod attested_policy {
     }
 }
 
+/// Bytes of the `CreateRequest` `Ask` sends for the largest terms `Init` accepts.
+pub const ASK_DATA_LEN: usize =
+    pqtlsn_sol_wire::ix::CREATE_REQUEST_FIXED_LEN + layout::MAX_NAME + layout::MAX_TEMPLATE + layout::MAX_URL + layout::QUERY_LEN;
+
 /// Consumer account layout.
 pub mod layout {
     pub const MAGIC: [u8; 8] = *b"PQSLCON7";
@@ -325,6 +329,23 @@ mod program {
         }
     }
 
+    /// Makes `target`, an empty system account at the PDA `pda` signs for, this program's account
+    /// of `len` bytes, `payer` paying its rent. Anyone may send lamports to an address before it
+    /// exists, and `CreateAccount` refuses an address holding any: such an account is topped up,
+    /// then allocated and assigned.
+    fn create(id: &Address, payer: &AccountView, target: &AccountView, len: usize, pda: &[Signer]) -> ProgramResult {
+        if target.lamports() > 0 {
+            let need = Rent::get()?.try_minimum_balance(len)?;
+            if target.lamports() < need {
+                Transfer { from: payer, to: target, lamports: need - target.lamports() }.invoke()?;
+            }
+            Allocate { account: target, space: len as u64 }.invoke_signed(pda)?;
+            Assign { account: target, owner: id }.invoke_signed(pda)
+        } else {
+            CreateAccount::with_minimum_balance(payer, target, len as u64, id, None)?.invoke_signed(pda)
+        }
+    }
+
     fn consumer_ok(id: &Address, c: &AccountView) -> ProgramResult {
         if !c.owned_by(id) || c.data_len() != L::LEN || c.try_borrow()?[..8] != L::MAGIC {
             return Err(STATE);
@@ -403,18 +424,7 @@ mod program {
         }
         let b = [bump];
         let seeds = [Seed::from(L::SEED), Seed::from(&b)];
-        let pda = [Signer::from(&seeds)];
-        if consumer.lamports() > 0 {
-            // Lamports sent to the address beforehand would make `CreateAccount` fail forever.
-            let need = Rent::get()?.try_minimum_balance(L::LEN)?;
-            if consumer.lamports() < need {
-                Transfer { from: authority, to: consumer, lamports: need - consumer.lamports() }.invoke()?;
-            }
-            Allocate { account: consumer, space: L::LEN as u64 }.invoke_signed(&pda)?;
-            Assign { account: consumer, owner: id }.invoke_signed(&pda)?;
-        } else {
-            CreateAccount::with_minimum_balance(authority, consumer, L::LEN as u64, id, None)?.invoke_signed(&pda)?;
-        }
+        create(id, authority, consumer, L::LEN, &[Signer::from(&seeds)])?;
         let mut c = consumer.try_borrow_mut()?;
         c[..8].copy_from_slice(&L::MAGIC);
         c[L::MAX_AGE..L::MAX_AGE + 4].copy_from_slice(&fixed[..4]);
@@ -445,7 +455,7 @@ mod program {
         if d.len() != 8 {
             return Err(BAD);
         }
-        let mut data = [0u8; 1 + 5 * 8 + 1 + 2 + 32 + 32 + 1 + L::MAX_NAME + 32 + 2 + L::MAX_TEMPLATE + 2 + L::MAX_URL + L::QUERY_LEN];
+        let mut data = [0u8; super::ASK_DATA_LEN];
         let (bump, n) = {
             let c = consumer.try_borrow()?;
             if !admin.is_signer() || c[L::ADMIN..L::ADMIN + 32] != *admin.address().as_array() {
@@ -585,12 +595,12 @@ mod program {
         check_upgrade_authority(id, authority, program_data)?;
         let account = P::account(d).ok_or(BAD)?;
         let (addr, bump) = Address::find_program_address(&[P::SEED], id);
-        if policy.address() != &addr || !policy.owned_by(&pinocchio_system::ID) || policy.data_len() != 0 || policy.lamports() != 0 {
+        if policy.address() != &addr || !policy.owned_by(&pinocchio_system::ID) || policy.data_len() != 0 {
             return Err(ProgramError::InvalidSeeds);
         }
         let b = [bump];
         let seeds = [Seed::from(P::SEED), Seed::from(&b)];
-        CreateAccount::with_minimum_balance(authority, policy, P::LEN as u64, id, None)?.invoke_signed(&[Signer::from(&seeds)])?;
+        create(id, authority, policy, P::LEN, &[Signer::from(&seeds)])?;
         policy.try_borrow_mut()?.copy_from_slice(&account);
         Ok(())
     }
@@ -716,6 +726,37 @@ mod tests {
             assert_eq!(P::Policy::read(&account).unwrap().want(), w);
         }
         assert_eq!(P::LEN, 388);
+    }
+
+    /// `Ask` has room for the request of the largest terms `Init` accepts (a 255-byte name, a
+    /// full template and URL): one byte short, such a consumer could never ask.
+    #[test]
+    fn ask_fits_the_largest_terms_init_accepts() {
+        use super::layout as L;
+        use pqtlsn_sol_wire::{account::request as rq, ix};
+        let (name, tpl, url, query) = ([b'n'; L::MAX_NAME], [b't'; L::MAX_TEMPLATE], [b'u'; L::MAX_URL], [0u8; L::QUERY_LEN]);
+        let req = ix::CreateRequest {
+            nonce: u64::MAX,
+            prover_fee: 1,
+            seat_fee: 1,
+            deadline_slot: 1,
+            claim_window: 1,
+            mode: rq::MODE_POOL,
+            shape: rq::SHAPE_JOINT,
+            prover_pay: rq::PAY_ON_MATCH,
+            check: 0,
+            prover: [0; 32],
+            spki_sha256: [0; 32],
+            server_name: &name,
+            template: [0; 32],
+            template_bytes: &tpl,
+            url: &url,
+            query: &query,
+        };
+        let mut data = [0u8; super::ASK_DATA_LEN];
+        assert_eq!(req.encode(&mut data), Some(super::ASK_DATA_LEN));
+        assert_eq!(req.len(), super::ASK_DATA_LEN);
+        assert!(ix::CreateRequest::parse(&data[1..]).is_some());
     }
 
     #[test]

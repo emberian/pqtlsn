@@ -21,7 +21,8 @@ pub struct Args {
     /// The SHA3-256 of a seat key you trust (repeat for several; `show <seat>` prints a seat's).
     #[arg(long = "pin")]
     pub pins: Vec<String>,
-    /// Write the response's body to this file (`-`: stdout; not with --json).
+    /// Write the response's body to this file (`-`: stdout, its bytes unchanged and nothing else
+    /// there, the summary on stderr; not with --json).
     #[arg(long)]
     pub body: Option<String>,
     /// DER or PEM root certificates to check the server's chain under (default: Mozilla's).
@@ -42,7 +43,13 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let view = ctx.chain.clone();
     let bind = move |r: &pqtlsn_mpc::receipt::Receipt| pqtlsn_sol_seat::receipt::verify_on_chain(r, &*view, &request);
     let checked = pqtlsn_cli::verify::check(&receipt, &pins, &a.roots, Some(&bind))?;
-    out.line(format!("{}; response bound by request {} at {} commitment", checked.line, crate::out::b58(&request), ctx.chain.commitment()));
+    let summary = format!("{}; response bound by request {} at {} commitment", checked.line, crate::out::b58(&request), ctx.chain.commitment());
+    // `--body -`: stdout is the response body, byte for byte; the summary goes to stderr.
+    if a.body.as_deref() == Some("-") {
+        out.note(summary);
+    } else {
+        out.line(summary);
+    }
     for n in &checked.notes {
         out.note(format!("note: {n}"));
     }
@@ -57,7 +64,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         if dest == "-" {
             use std::io::Write;
             let mut so = std::io::stdout().lock();
-            so.write_all(&body).and_then(|()| if body.ends_with(b"\n") { Ok(()) } else { so.write_all(b"\n") }).map_err(|e| e.to_string())?;
+            so.write_all(&body).and_then(|()| so.flush()).map_err(|e| e.to_string())?;
         } else {
             std::fs::write(dest, &body).map_err(|e| format!("--body {dest}: {e}"))?;
             out.set("body_file", dest.clone());

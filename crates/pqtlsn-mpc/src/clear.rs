@@ -114,6 +114,10 @@ impl Drop for ClearEngine {
 }
 
 impl HandshakeEngine for ClearEngine {
+    fn max_response_len(&self) -> usize {
+        crate::session::MAX_RESPONSE_LEN
+    }
+
     fn group(&self) -> NamedGroup {
         self.group
     }

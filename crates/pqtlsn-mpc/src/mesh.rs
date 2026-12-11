@@ -112,8 +112,16 @@ fn seat_puzzle(sid: &[u8; 32], j: usize) -> [u8; 32] {
 }
 
 /// The prover's side: hellos to every seat of `roster`, then a [`Session`] whose seats are the
-/// remote processes. `cfg.mode` must be the roster's.
+/// remote processes. `cfg.mode` must be the roster's. The prover's identity is a fresh ML-DSA-87
+/// key ([`connect_quorum_as`] takes a long-term one).
 pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Result<Session> {
+    connect_quorum_as(cfg, policy, roster, mldsa::SigningKey::generate(&mut Prg::from_os()))
+}
+
+/// [`connect_quorum`] under the prover's long-term `identity`: for seats that serve listed
+/// provers only ([`crate::remote::NotaryLimits::provers`]), and whose per-prover budget
+/// ([`crate::remote::NotaryLimits::per_prover`]) follows one key across connections.
+pub fn connect_quorum_as(cfg: Config, policy: FlightPolicy, roster: &Roster, identity: mldsa::SigningKey) -> Result<Session> {
     if cfg.mode != roster.mode() || roster.seats.is_empty() {
         return Err(MpcError::Protocol("the configuration's mode is not the roster's"));
     }
@@ -121,7 +129,6 @@ pub fn connect_quorum(cfg: Config, policy: FlightPolicy, roster: &Roster) -> Res
     let n = roster.seats.len();
     let server_name = policy.server_name.clone();
     let mut prg = Prg::from_os();
-    let identity = mldsa::SigningKey::generate(&mut prg);
     let nonce = prg.seed();
     let cfg_bytes = encode_config(&cfg);
     let digest = roster.digest();
@@ -357,6 +364,17 @@ pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfi
         refuse(&mut stream, verdict);
         return Err(MpcError::Refused(refusal_reason(verdict)));
     }
+    // The prover key's budget at this seat, counted per session as the pair's is.
+    let mut counted = match &notary.limits.per_prover {
+        None => None,
+        Some((budget, ledger)) => match crate::remote::LedgerEntry::admit(ledger, budget, pqtlsn_crypto::keccak::sha3_256(&prover_key)) {
+            Ok(e) => Some(e),
+            Err(verdict) => {
+                refuse(&mut stream, verdict);
+                return Err(MpcError::Refused(refusal_reason(verdict)));
+            }
+        },
+    };
     let _admitted = match daemon.admission.admit(crate::daemon::session_memory(&cfg)) {
         Ok(a) => a,
         Err(why) => {
@@ -400,8 +418,11 @@ pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfi
     let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), Some((local, prover)));
     // A quorum seat's session is bound at its hello (`Config::check`).
     let mut bind = |_: &mut SessionParty, _: &[u8]| Err(MpcError::Refused("a quorum seat's session is bound at its hello"));
-    let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook, &mut relay, None, &mut bind)?;
-    Ok(NotaryReport { cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
+    let phases = seat_loop(&mut sp, &stats, Some(daemon.deadlines), &mut hook, &mut relay, None, &mut bind, &mut counted);
+    if let Some(c) = counted.as_mut() {
+        c.released = sp.released;
+    }
+    Ok(NotaryReport { cfg, phases: phases?, signed: sp.signed_statement().map(<[u8]>::to_vec) })
 }
 
 /// Connect to `address`, retrying until `until` (a seat may start listening a moment later).

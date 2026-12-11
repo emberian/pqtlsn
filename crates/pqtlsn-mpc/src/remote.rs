@@ -88,10 +88,10 @@ fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 12;
+pub const CONFIG_VERSION: u8 = 13;
 
 /// Length of [`encode_config`]'s output.
-pub const CONFIG_LEN: usize = 51;
+pub const CONFIG_LEN: usize = 55;
 
 /// The configuration as the prover sends it in a hello: every field of [`Config`], each of which
 /// the two sides must agree on. The session id hashes these bytes, so a byte changed on the way
@@ -109,6 +109,7 @@ pub const CONFIG_LEN: usize = 51;
 /// 48      release (pqtlsn_wire::table::Release: 0 relayed, 1 deferred)
 /// 49      response check (ResponseCheck: 0 off, 1 tags, 3 tags and close_notify)
 /// 50      bind (BindAt: 0 at the hello, 1 by a bind message: a prepared session)
+/// 51..55  max_response_len
 /// ```
 #[must_use]
 pub fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -128,6 +129,7 @@ pub fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(cfg.release as u8);
     v.push(cfg.response_check as u8);
     v.push(cfg.bind as u8);
+    v.extend_from_slice(&u32::try_from(cfg.max_response_len).unwrap_or(u32::MAX).to_be_bytes());
     v
 }
 
@@ -163,6 +165,7 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     cfg.release = pqtlsn_wire::table::Release::from_byte(b[48]).ok_or(bad)?;
     cfg.response_check = crate::session::ResponseCheck::from_byte(b[49]).ok_or(bad)?;
     cfg.bind = BindAt::from_byte(b[50]).ok_or(bad)?;
+    cfg.max_response_len = u32::from_be_bytes(b[51..55].try_into().unwrap()) as usize;
     Ok(cfg)
 }
 
@@ -179,6 +182,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"engine not served", "the notary does not serve this engine"),
     (b"tail not served", "the notary does not serve this request policy (a prover-held tail)"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
+    (b"response too long", "the notary carries fewer response bytes than the prover asked for"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
     (b"prover not served", "the notary does not serve this prover's key"),
@@ -844,6 +848,9 @@ pub(crate) fn open_relay(sp: &mut SessionParty, upstream: Option<&str>, addresse
     sp.party.net.send(0, port.to_be_bytes().to_vec())
 }
 
+/// A seat's answer to `renew` that admits the next session; anything else is its refusal's verdict.
+const RENEWED: &[u8] = b"renewed";
+
 /// Start the next session of the same party: keep its links, OT state, pool and tweak counter;
 /// move to a fresh session id; reset everything that belonged to the session.
 fn renew_party(sp: &mut SessionParty) {
@@ -869,10 +876,23 @@ impl Session {
         if self.config().bind == BindAt::Message {
             return Err(MpcError::Protocol("a prepared session is for one request and is not renewed"));
         }
+        // A deferred session's application context, admission and commitment are its own: the
+        // seat refuses to renew one (`seat_loop`), and so does the session here, before it
+        // changes anything.
+        if self.config().release == pqtlsn_wire::table::Release::Deferred {
+            return Err(MpcError::Protocol("a deferred session is for one request and is not renewed"));
+        }
         if self.remote {
             let cfg = *self.config();
             for seat in 1..cfg.mode.parties() {
                 self.parties[0].party.net.send(seat, opcode("renew", &[]))?;
+            }
+            // Each seat admits the next session (its per-prover budget) or says why not.
+            for seat in 1..cfg.mode.parties() {
+                let verdict = self.parties[0].party.net.recv(seat)?;
+                if verdict != RENEWED {
+                    return Err(MpcError::Refused(refusal_reason(&verdict)));
+                }
             }
         }
         for sp in &mut self.parties {
@@ -912,6 +932,9 @@ pub struct NotaryLimits {
     /// Largest request the notary preprocesses for. Default: one TLS record of plaintext
     /// (`2^14 - 1` bytes, leaving the content-type byte).
     pub max_request_len: usize,
+    /// Largest response the notary carries ([`Config::max_response_len`]), which it admits the
+    /// memory for. Default [`crate::session::MAX_RESPONSE_LEN`].
+    pub max_response_len: usize,
     /// Serve unsealed links (every MPC message and the released share in the clear on the
     /// network; for measurement on a trusted network only). Default: no.
     pub allow_unsealed: bool,
@@ -1109,11 +1132,33 @@ impl ProverLedger {
 }
 
 /// A session counted in a [`ProverLedger`]: failed unless marked released before it drops.
-struct LedgerEntry<'a> {
+pub(crate) struct LedgerEntry<'a> {
     ledger: &'a ProverLedger,
+    budget: ProverBudget,
     key: [u8; 32],
     started: Instant,
-    released: bool,
+    pub(crate) released: bool,
+}
+
+impl<'a> LedgerEntry<'a> {
+    /// One more session of the prover key with digest `key`, admitted now under `budget`, or the
+    /// verdict refusing it.
+    pub(crate) fn admit(ledger: &'a ProverLedger, budget: &ProverBudget, key: [u8; 32]) -> std::result::Result<Self, &'static [u8]> {
+        let started = Instant::now();
+        ledger.admit(key, budget, started)?;
+        Ok(Self { ledger, budget: *budget, key, started, released: false })
+    }
+
+    /// The session ended, with this seat's release or not, and the same key starts the next one
+    /// on the same connection: that one is admitted under the same budget, or refused.
+    fn renew(&mut self, released: bool) -> std::result::Result<(), &'static [u8]> {
+        self.ledger.finish(self.key, self.started, released);
+        self.released = released;
+        let now = Instant::now();
+        self.ledger.admit(self.key, &self.budget, now)?;
+        (self.started, self.released) = (now, false);
+        Ok(())
+    }
 }
 
 impl Drop for LedgerEntry<'_> {
@@ -1129,6 +1174,7 @@ impl Default for NotaryLimits {
     fn default() -> Self {
         Self {
             max_request_len: (1 << 14) - 1,
+            max_response_len: crate::session::MAX_RESPONSE_LEN,
             allow_unsealed: false,
             provers: None,
             per_prover: None,
@@ -1188,6 +1234,9 @@ fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[
     }
     if cfg.max_request_len > notary.limits.max_request_len {
         return Err(b"request too long");
+    }
+    if cfg.max_response_len > notary.limits.max_response_len {
+        return Err(b"response too long");
     }
     if cfg.engine == Engine::Authenticated && cfg.rho < notary.limits.min_rho {
         return Err(b"rho out of range");
@@ -1411,14 +1460,13 @@ fn serve_notary_on(
     let budget_key = charged.unwrap_or(prover_digest);
     let mut counted = match &notary.limits.per_prover {
         None => None,
-        Some((budget, ledger)) => {
-            let started = Instant::now();
-            if let Err(verdict) = ledger.admit(budget_key, budget, started) {
+        Some((budget, ledger)) => match LedgerEntry::admit(ledger, budget, budget_key) {
+            Ok(e) => Some(e),
+            Err(verdict) => {
                 refuse(&mut stream, verdict);
                 return Err(MpcError::Refused(refusal_reason(verdict)));
             }
-            Some(LedgerEntry { ledger, key: budget_key, started, released: false })
-        }
+        },
     };
     let _admitted = match admission {
         None => None,
@@ -1474,9 +1522,7 @@ fn serve_notary_on(
             }
             if let Some((hold, charged)) = admit_deferred(notary, &bound, &sid, &prover_digest, proof)? {
                 if let (Some(key), Some((budget, ledger))) = (charged, &notary.limits.per_prover) {
-                    let started = Instant::now();
-                    ledger.admit(key, budget, started)?;
-                    bound_entry = Some(LedgerEntry { ledger, key, started, released: false });
+                    bound_entry = Some(LedgerEntry::admit(ledger, budget, key)?);
                 }
                 sp.set_hold(hold);
             }
@@ -1484,16 +1530,8 @@ fn serve_notary_on(
         };
         match check() {
             Ok(()) => {
-                // Bound: no longer among the unbound. Under deferred release the session is counted
-                // from here against the key its admission named, and the key that prepared it is not charged for
-                // it; any other session stays counted against that key until it ends, a failure
-                // unless it releases.
+                // Bound: no longer among the unbound.
                 slot.take();
-                if bound_entry.is_some() {
-                    if let Some(mut c) = counted.take() {
-                        c.released = true;
-                    }
-                }
                 sp.party.net.send(0, b"bound".to_vec())
             }
             Err(verdict) => {
@@ -1502,15 +1540,31 @@ fn serve_notary_on(
             }
         }
     };
-    let phases = seat_loop(&mut sp, &stats, deadlines, &mut hook, &mut relay, unbound_until, &mut bind)?;
-    if let Some(c) = bound_entry.as_mut().or(counted.as_mut()) {
-        c.released = phases.iter().any(|p| p.name == "release");
+    let phases = seat_loop(&mut sp, &stats, deadlines, &mut hook, &mut relay, unbound_until, &mut bind, &mut counted);
+    // Whether this seat released is the party's own record of it, not that a release phase ran:
+    // a refused statement or a missing quorum ends the phase with nothing released. Under
+    // deferred release a bound session is counted against the key its admission named, and the
+    // key that prepared it is not charged for it; any other session is counted against the key
+    // of its hello, a failure unless it released.
+    match (bound_entry.as_mut(), counted.as_mut()) {
+        (Some(b), c) => {
+            b.released = sp.released;
+            if let Some(c) = c {
+                c.released = true;
+            }
+        }
+        (None, Some(c)) => c.released = sp.released,
+        (None, None) => {}
     }
+    let phases = phases?;
     Ok(NotaryReport { cfg: sp.cfg, phases, signed: sp.signed_statement().map(<[u8]>::to_vec) })
 }
 
 /// A seat's side of a session after its hello: run each phase the prover names, under
-/// `deadlines`, until the prover hangs up between sessions.
+/// `deadlines`, until the prover hangs up between sessions. `counted` is the prover key's
+/// session in the seat's [`ProverLedger`], if it keeps one: each renewal ends it (booked by
+/// whether this seat released) and admits the next under the same budget, or refuses it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seat_loop(
     sp: &mut SessionParty,
     stats: &crate::net::Stats,
@@ -1519,11 +1573,13 @@ pub(crate) fn seat_loop(
     start_session: &mut dyn FnMut(&mut SessionParty) -> Result<()>,
     unbound_until: Option<Instant>,
     bind: &mut dyn FnMut(&mut SessionParty, &[u8]) -> Result<()>,
+    counted: &mut Option<LedgerEntry<'_>>,
 ) -> Result<Vec<Phase>> {
     let cfg = sp.cfg;
     start_session(sp)?;
     let mut phases = Vec::new();
-    let (mut linked, mut setup, mut released) = (false, false, false);
+    // `after_release`: the release phase ran (whether or not this seat released in it).
+    let (mut linked, mut setup, mut after_release) = (false, false, false);
     // Between sessions (before the first phase, after a release, right after a renew) a hang-up
     // is the normal end of the connection.
     let mut idle = true;
@@ -1539,7 +1595,7 @@ pub(crate) fn seat_loop(
         let msg = match sp.party.net.recv(0) {
             Ok(m) => m,
             // The prover hangs up after the release: the session is over.
-            Err(MpcError::PeerAborted) if released || idle => break,
+            Err(MpcError::PeerAborted) if after_release || idle => break,
             Err(e) => return Err(e),
         };
         let (name, args) = parse_opcode(&msg)?;
@@ -1563,9 +1619,16 @@ pub(crate) fn seat_loop(
                 return Err(MpcError::Refused("a deferred or prepared session is not renewed: a new request is a new session"));
             }
             "renew" => {
+                // A renewed session is one more session of the prover's key: the seat answers
+                // with its verdict before it starts it.
+                if let Err(verdict) = counted.as_mut().map_or(Ok(()), |c| c.renew(sp.released)) {
+                    let _ = sp.party.net.send(0, verdict.to_vec());
+                    return Err(MpcError::Refused(refusal_reason(verdict)));
+                }
+                sp.party.net.send(0, RENEWED.to_vec())?;
                 renew_party(sp);
                 start_session(sp)?;
-                released = false;
+                after_release = false;
                 idle = true;
                 continue;
             }
@@ -1612,7 +1675,7 @@ pub(crate) fn seat_loop(
             "response" => sp.response(None).map(drop),
             _ => {
                 // The seat reads the statement from the prover and compares it with its own.
-                sp.commit_release(None).map(|_| released = true)
+                sp.commit_release(None).map(|_| after_release = true)
             }
         };
         if r.is_err() {
@@ -1660,10 +1723,34 @@ mod tests {
         assert_eq!(l.admit(k, &b, at(60)), Ok(()));
         // An entry dropped without a release counts as a failure.
         {
-            let _e = LedgerEntry { ledger: &l, key: other, started: at(4), released: false };
+            let _e = LedgerEntry { ledger: &l, budget: b, key: other, started: at(4), released: false };
         }
         let one = ProverBudget { failures: 1, ..b };
         assert_eq!(l.admit(other, &one, at(5)), Err(&b"prover over its failure budget"[..]));
+    }
+
+    /// Audit N11: each renewed session on one connection is one more session of the prover's key,
+    /// admitted under its budget and booked by whether the seat released (a renewal before any
+    /// release ends a session that released nothing). A renewal past the key's failures, or past
+    /// its rate, is refused with the budget's verdict, and so is the next hello of that key.
+    #[test]
+    fn each_renewed_session_is_admitted_and_booked_under_the_provers_budget() {
+        let refused = |v: &[u8]| Some(MpcError::Refused(refusal_reason(v)));
+        for (budget, verdict) in [
+            (ProverBudget { sessions: 8, failures: 2, window: Duration::from_secs(60) }, &b"prover over its failure budget"[..]),
+            (ProverBudget { sessions: 2, failures: 8, window: Duration::from_secs(60) }, &b"prover over its session rate"[..]),
+        ] {
+            let limits = NotaryLimits { per_prover: Some((budget, Arc::new(ProverLedger::default()))), ..NotaryLimits::default() };
+            let (at, t) = seat(limits, 2);
+            let connect = || connect_prover_as(asymmetric(), FlightPolicy::web("a.test", 0), TcpStream::connect(at).unwrap(), prover_key());
+            let mut s = connect().unwrap();
+            s.renew().unwrap();
+            assert_eq!(s.renew().err(), refused(verdict), "the third session of the connection");
+            drop(s);
+            assert_eq!(connect().err(), refused(verdict), "the next hello of the key");
+            let served = t.join().unwrap();
+            assert_eq!(served[0].as_ref().err(), refused(verdict).as_ref());
+        }
     }
 
     /// Item 6: a deferred session is admitted by the seat's application rule, which sees the
@@ -1898,10 +1985,24 @@ mod tests {
 
     /// Every field of the configuration, as one value of the comparable tuple.
     fn fields(c: &Config) -> String {
-        let Config { group, suite, mode, engine, seal_links, max_request_len, context, rho, request_split, wire_seat, release, response_check, bind } =
-            c;
+        let Config {
+            group,
+            suite,
+            mode,
+            engine,
+            seal_links,
+            max_request_len,
+            max_response_len,
+            context,
+            rho,
+            request_split,
+            wire_seat,
+            release,
+            response_check,
+            bind,
+        } = c;
         format!(
-            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {context:?} {rho} {request_split:?} {wire_seat:?} {release:?} {response_check:?} {bind:?}"
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {max_response_len} {context:?} {rho} {request_split:?} {wire_seat:?} {release:?} {response_check:?} {bind:?}"
         )
     }
 
@@ -1923,6 +2024,7 @@ mod tests {
             with(&|c| c.engine = Engine::Resumption),
             with(&|c| c.seal_links = false),
             with(&|c| c.max_request_len = 77_777),
+            with(&|c| c.max_response_len = 4_242_424),
             with(&|c| c.context = [0xc7; 32]),
             with(&|c| c.rho = 64),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: false }),
@@ -2338,6 +2440,8 @@ mod tests {
         assert_eq!(with(&|c| c.request_split = RequestSplit::ProverTail { ask_server: true }), Some(&b"tail not served"[..]));
         assert_eq!(with(&|c| c.engine = Engine::Resumption), Some(&b"engine not served"[..]));
         assert_eq!(with(&|c| c.max_request_len = 1 << 20), Some(&b"request too long"[..]));
+        assert_eq!(with(&|c| c.max_response_len = crate::session::MAX_RESPONSE_LEN + 1), Some(&b"response too long"[..]));
+        assert_eq!(with(&|c| c.max_response_len = crate::session::MAX_RESPONSE_LEN), None);
         assert_eq!(with(&|c| c.rho = 20), Some(&b"rho out of range"[..]));
         assert_eq!(with(&|c| c.seal_links = false), Some(&b"links must be sealed"[..]));
         assert_eq!(with(&|c| c.wire_seat = Some(1)), Some(&b"connection not held"[..]));

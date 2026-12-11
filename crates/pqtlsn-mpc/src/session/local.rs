@@ -351,6 +351,10 @@ impl Session {
 }
 
 impl HandshakeEngine for Session {
+    fn max_response_len(&self) -> usize {
+        self.config().max_response_len
+    }
+
     fn group(&self) -> NamedGroup {
         self.cfg.group
     }

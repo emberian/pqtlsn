@@ -263,6 +263,22 @@ fn asymmetric_session(group: NamedGroup) {
     println!("{}", session.report());
 }
 
+/// Audit N12: the prover reads at most the session's `max_response_len` of response (as relayed)
+/// from the server; a longer response fails the session, nothing is signed, rather than being
+/// buffered without bound or cut and committed as if the server had stopped there. The same
+/// server under the default bound is the first test's session.
+#[test]
+fn a_response_past_the_sessions_bound_fails_the_session() {
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let mut cfg = asymmetric(NamedGroup::MlKem1024);
+    cfg.max_response_len = RESPONSE.len();
+    let mut session = Session::new(cfg, policy).unwrap();
+    let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(r.err(), Some(MpcError::Refused("the response is longer than the session's max_response_len")));
+    assert!(session.parties[NOTARY].signed_statement().is_none());
+}
+
 #[test]
 fn asymmetric_mlkem1024_session() {
     asymmetric_session(NamedGroup::MlKem1024);
@@ -465,6 +481,45 @@ fn remote_pair_serves_two_sessions_on_one_setup() {
     assert_ne!(sids[0], sids[1], "each session signs under its own session id");
     drop(session);
     server.join().unwrap().unwrap();
+}
+
+/// Audit N11: a release round in which the seat released nothing is the prover key's failure,
+/// not a success because a phase named "release" ran. Here the prover withholds the quorum
+/// certificate (the seat signed, so it does not release); under a budget of one failure the next
+/// session of that key, on the same connection or a new one, is refused.
+#[test]
+fn a_release_round_that_released_nothing_is_the_provers_failure() {
+    use pqtlsn_mpc::party::Fault;
+    use pqtlsn_mpc::remote::{connect_prover_as, serve_notary, NotaryConfig, NotaryLimits, ProverBudget, ProverLedger};
+    let _g = serial();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (pki, policy) = test_pki();
+    let notary_policy = policy.clone();
+    let budget = ProverBudget { sessions: 8, failures: 1, window: std::time::Duration::from_secs(60) };
+    let notary = NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![SessionEngine::Asymmetric],
+        identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[8; 32])),
+        limits: NotaryLimits { per_prover: Some((budget, Arc::new(ProverLedger::default()))), ..NotaryLimits::default() },
+    };
+    let server = std::thread::spawn(move || {
+        listener.incoming().take(2).map(|c| serve_notary(c.unwrap(), &notary, |_| {}).map(|r| r.signed.is_some())).collect::<Vec<_>>()
+    });
+    let key = || pqtlsn_crypto::mldsa::SigningKey::from_seed(&[0x44; 32]);
+    let connect = || connect_prover_as(asymmetric(NamedGroup::MlKem1024), policy.clone(), std::net::TcpStream::connect(addr).unwrap(), key());
+    let mut session = connect().unwrap();
+    session.prepare().unwrap();
+    session.parties[0].party.inject_fault(Fault::ShortCertificate);
+    let (r, _) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert!(r.is_err(), "no certificate, no release: {r:?}");
+    let failed =
+        Some(MpcError::Refused("too many of this prover's sessions at the notary ended without a release; refused until they leave the window"));
+    assert_eq!(session.renew().err(), failed, "the renewal after the unreleased round");
+    drop(session);
+    assert_eq!(connect().err(), failed, "the next hello of the key");
+    let served = server.join().unwrap();
+    assert_eq!(served[0].as_ref().err(), failed.as_ref(), "the seat signed, then refused the renewal");
 }
 
 /// GLM audit B2: a persistent pair whose second server's certificate expires between the two

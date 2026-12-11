@@ -19,7 +19,8 @@ pub struct Global {
     /// escrow, a keeper's own key).
     #[arg(long, global = true)]
     pub keypair: Option<PathBuf>,
-    /// One JSON object on stdout and nothing else there; a non-zero exit on any failure.
+    /// One JSON object on stdout and nothing else there (a command that runs until stopped, a keeper
+    /// or the bridge: JSON lines, one object a row as it happens); a non-zero exit on any failure.
     #[arg(long, global = true)]
     pub json: bool,
     /// Answer yes to every question (a script's run; the questions are printed anyway).

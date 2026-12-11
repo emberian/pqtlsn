@@ -6,7 +6,7 @@ import { Layouts, STATEMENT_TABLES, hex, b58decode, ascii, eq, isZero, decodeTem
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
-import { history, gather, openFromLedger } from "./history.js";
+import { history, wholeHistory, gather, openFromLedger } from "./history.js";
 import { findAll, chainOutcome } from "./tls.js";
 import { CLUSTERS, PROGRAMS } from "./clusters.js";
 import { codeWords, stateWords, TYPE_WORDS } from "./words.js";
@@ -341,16 +341,9 @@ async function viewRequest(out, addr, show, alive) {
   show();
 
   status("reading the request's transactions");
-  // All of a request's transactions are needed to open it (its Create is the oldest): pages of 100,
-  // at most 3, as many as it has.
-  let events = [];
-  for (let before = null, p = 0; p < 3; p++) {
-    const page = await history(ctx.rpc, L, P(), addr, { limit: 100, before, onTx: (i, n) => status(`reading the request's transactions ${i}/${n}`) });
-    events = [...page, ...events];
-    if (!page.older || !alive()) break;
-    before = page.older;
-  }
-  if (!alive()) return;
+  // All of a request's transactions are needed to open it (its Create is the oldest).
+  const events = await wholeHistory(ctx.rpc, L, P(), addr, { alive, onTx: (i) => status(`reading the request's transactions: ${i}`) });
+  if (!events) return;
   const g = gather(events, addr);
   if (!r && g.create?.d?.queries) out.append(createFields(g.create, g));
   const seatAddr = r ? key(r.head.SEAT) : g.create ? L.roles("CREATE_REQUEST", g.create.accounts).seat : g.commit ? L.roles("COMMIT", g.commit.accounts).seat : null;
@@ -376,7 +369,7 @@ async function viewRequest(out, addr, show, alive) {
   if (g.settles.length) out.append(settlementView(g));
   out.append(h("h2", {}, `Every transaction that named it (${events.length})`), table(["slot", "time", "transaction", "instructions"], events.map((e) => h("tr", {},
     h("td", {}, e.slot), h("td", {}, when(e.time)), h("td", {}, link(`tx/${e.sig}`, e.sig.slice(0, 16) + "…", "hash"), e.err ? h("span", { class: "bad" }, " failed") : ""),
-    h("td", { class: "wrap" }, e.ixs.map((i) => i.d.name).join(", ") || h("span", { class: "dim" }, "(none of this program's)"))))));
+    h("td", { class: "wrap" }, e.ixs.map((i) => i.d.name).join(", ") || h("span", { class: e.missing ? "warn" : "dim" }, e.missing ? "(the RPC did not return this transaction)" : "(none of this program's)"))))));
 }
 
 /** Who was paid what at settlement, from the Settle transaction's token balance changes (the
@@ -646,7 +639,9 @@ async function viewSeat(out, addr, show, alive, before = null) {
     if (p.steps.includes("RELEASE") || !p.steps.includes("COMMIT")) continue;
     if (!alive()) return;
     status(`reading request ${p.request.slice(0, 8)}… to tell a silence from a request never sealed`);
-    const g = gather(await history(ctx.rpc, L, P(), p.request), p.request);
+    const ev = await wholeHistory(ctx.rpc, L, P(), p.request, { alive });
+    if (!ev) return;
+    const g = gather(ev, p.request);
     p.sealed = !!g.seal;
   }
   const verdict = (p) => {
@@ -718,7 +713,9 @@ async function viewContradictions(out, show, alive) {
     for (const [i, req] of released.entries()) {
       if (!alive()) return;
       status(`opening released request ${i + 1}/${released.length} from the ledger`);
-      const g = gather(await history(ctx.rpc, L, P(), req), req);
+      const ev = await wholeHistory(ctx.rpc, L, P(), req, { alive });
+      if (!ev) return;
+      const g = gather(ev, req);
       const o = openFromLedger(g, L, { program: P(), request: req });
       const qbytes = g.create?.d?.queryBytes;
       if (o.stage !== "released" || o.error || o.opened.verdict || !qbytes) continue;

@@ -301,14 +301,16 @@ fn a_claim_naming_another_relay_or_a_wrong_proof_is_refused_and_a_later_one_cuts
     }
     assert_eq!(&buf, b"ping");
     *s.chain.0.lock().unwrap() = Claim::Claimed { relay: Some([0xbb; 32]) };
+    // The end of the stream, or a closed link: a receive that only timed out is not a cut.
     let mut ended = false;
     for _ in 0..50 {
         match p.recv(&mut buf, Duration::from_millis(100)) {
-            Ok(0) | Err(_) if !matches!(p.recv(&mut buf, Duration::from_millis(1)), Ok(n) if n > 0) => {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
+            Ok(n) if n > 0 => panic!("bytes after the cut"),
+            Ok(_) | Err(_) => {
                 ended = true;
                 break;
             }
-            _ => {}
         }
     }
     assert!(ended, "the relay cut the splice");

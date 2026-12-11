@@ -96,7 +96,7 @@ expect "$W/c.run.log" 'serving on 127\.0\.0\.1:47911 for api\.kraken\.com'
 kill "$(cat "$SEAT2_PID")"; rm -f "$SEAT2_PID"
 
 step "(d) run a prover that answers a pool request"
-"$S" --json request create "$URL" --pointer /result/unixtime --type number --pool --prover-fee 10 --seat mine >"$W/d.create.json"
+"$S" --yes --json request create "$URL" --pointer /result/unixtime --type number --pool --prover-fee 10 --seat mine >"$W/d.create.json"
 POOL=$(field "$W/d.create.json" request)
 "$S" --keypair "$W/prover.json" prover run --rounds 6 --every-s 3 | tee "$W/d.prover"
 expect "$W/d.prover" "$POOL"

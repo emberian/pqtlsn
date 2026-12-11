@@ -46,7 +46,9 @@ pub const DEFAULT_PER_SOURCE: usize = 8;
 /// ML-KEM-1024 and X25519MLKEM768, with a 10% margin. The request stage's share grows with
 /// `max_request_len`: about 310 AND gates per byte (42,113 for a 134-byte record), each needing
 /// one authenticated bit (asymmetric, 33 bytes with both halves) or a triple and its bits
-/// (authenticated, about 100 bytes), so 12 KiB and 32 KiB per byte bound it from above.
+/// (authenticated, about 100 bytes), so 12 KiB and 32 KiB per byte bound it from above. The
+/// relayed response ([`Config::max_response_len`]) is held twice beyond the link's backlog: the
+/// frame as received and its records unframed.
 #[must_use]
 pub fn session_memory(cfg: &Config) -> usize {
     const MB: usize = 1 << 20;
@@ -60,7 +62,7 @@ pub fn session_memory(cfg: &Config) -> usize {
     // And every link it holds (to the prover and to each other seat) may hold its bounded backlog
     // of frames received ahead of the protocol.
     let links = cfg.mode.seats().max(1);
-    (base + per_byte * cfg.max_request_len) * peers.max(1) + crate::net::LINK_BACKLOG * links
+    (base + per_byte * cfg.max_request_len) * peers.max(1) + crate::net::LINK_BACKLOG * links + 2 * cfg.max_response_len
 }
 
 /// What a notary admits: connections before their peer has proved anything, and sessions

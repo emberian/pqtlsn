@@ -53,8 +53,8 @@ lands, go to standard error; `--json` prints one object (request, state, value, 
 kept in `$PQTLSN_SOL_HOME/<profile>/receipts/<request>.pqtlsn`.
 
 **The response becomes public.** When the seat releases, the key and every ciphertext byte are on-chain:
-anyone can read the whole HTTP response. `ask` says so and asks before it creates the request (`--yes` answers
-for a script). What the server sends back is public; a private part of the request is not: the seat never sees
+anyone can read the whole HTTP response. `ask` and `request create` say so and ask before they create the
+request (`--yes` answers for a script; with no terminal and no `--yes` they refuse). What the server sends back is public; a private part of the request is not: the seat never sees
 it and the request's template on-chain has a hole in its place.
 
 **Reaching the seat.** Nothing on-chain carries a network address; the seat's operator tells you where it is,
@@ -63,11 +63,11 @@ request names holds the hash of the seat's ML-DSA-87 link key. The prover reads 
 standard error, and ends the session at the hello if the far end presents any other key, before it has signed or
 sent anything of the session. So every way below of reaching the seat is only a carrier: whoever runs the network,
 the relay, or the machine a seat lives on cannot answer in the seat's place. Your RPC endpoints are what you trust
-for that account (give several to `init --rpc`: they must agree).
+for that account (several given to `init --rpc` are tried in order: a read comes from the first that answers).
 
 ```toml
 [devnet.seats.bb2]
-account = "DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT"
+account = "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX"
 tcp     = "2.31.77.40:47910"                       # a seat daemon (`pqtlsn-sol seat run`)
 
 [devnet.seats.tab]
@@ -177,9 +177,9 @@ that is exactly the plain GET of its URL, and names a seat in `seats`. A request
 DESIGN.md §6) is served only if its bond (its seat fee and the builders' share on it) is at most `max_bond`
 (default 0: none is served). The claim posts the bond from the keypair's associated DREGG account, the session
 runs the check the request demands, and the prover commits only what its commit rule admits; the bond comes back
-on every outcome but FAULTED, which only a commitment the check refused reaches. The listing comes from the first RPC endpoint and only
-says where to look; every request is read back through all the endpoints, which must agree, before the
-prover claims it.
+on every outcome but FAULTED, which only a commitment the check refused reaches. The listing only says where to look: every request is read back
+(from the first RPC endpoint that answers, as every read of `pqtlsn-sol` is) and checked against what the
+prover serves before it claims it.
 
 **What it exposes.** Nothing: it dials out to the RPC endpoints, the seats (by TCP, or to their relays) and the
 servers. Before a claim nothing listens, so strangers never see the pre-claim pool of `pqtlsn-transport`.

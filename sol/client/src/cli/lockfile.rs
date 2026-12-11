@@ -350,6 +350,10 @@ impl<'a> Watchtower<'a> {
     }
 
     fn attest(&self, a: &AttestArgs, out: &mut Out) -> Res<()> {
+        /// What `Seal` takes for `missing` readings: their bounties and the watch pool.
+        fn deposit(missing: u64, t: &lf::Terms) -> Option<u64> {
+            missing.checked_mul(t.bounty)?.checked_add(t.watch.pool)
+        }
         let subject = crate::net::addr("--subject", &a.subject)?;
         let sentry = Sentry::load(self.ctx, &a.which)?;
         let lock = read_lock(&a.lockfile)?;
@@ -373,6 +377,10 @@ impl<'a> Watchtower<'a> {
             deadline_slots: a.deadline_slots,
             watch: lf::Watch { flag_bounty: a.flag_bounty, pool: a.watch_pool, slots: a.watch_slots, osv_sentry },
         };
+        // The most `Seal` can ask (every entry short of every reading), refused before anything is
+        // sent if it does not fit.
+        let most = (lock.entries.len() as u64).checked_mul(u64::from(a.quorum)).and_then(|n| deposit(n, &terms));
+        most.ok_or("the bounty for every reading of every entry, and the watch pool, overflow: lower --bounty or --watch-pool")?;
         let payer = self.ctx.keypair()?;
         let p = payer.address();
         let token = self.ctx.token_from(&p)?;
@@ -404,7 +412,7 @@ impl<'a> Watchtower<'a> {
             return Err(format!("{} FAILED at once: a reading already recorded names another checksum (above)", b58(&at)));
         }
         let missing = View(&d).readings_missing();
-        let deposit = missing * terms.bounty + terms.watch.pool;
+        let deposit = deposit(missing, &terms).ok_or("the deposit overflows")?;
         out.note(format!("{found} reading(s) already recorded; {missing} missing"));
         // The bounty and the pool are what the command line says; a total it does not say is asked.
         if missing > 1 {

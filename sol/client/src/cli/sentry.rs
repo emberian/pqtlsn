@@ -288,7 +288,7 @@ pub fn send(ctx: &Ctx, what: &str, ixs: &[Instruction], out: &Out) -> Res<Landed
 fn trust_terms(ctx: &Ctx, t: &TrustArgs, name: &[u8]) -> Res<Vec<u8>> {
     let keys: Vec<[u8; 32]> = if t.spki.is_empty() {
         let url = format!("https://{}/", String::from_utf8_lossy(name));
-        vec![answer::server_key(&url)?]
+        vec![answer::server_key(ctx, &url)?]
     } else {
         t.spki.iter().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))).collect::<Res<_>>()?
     };
@@ -390,8 +390,9 @@ impl Sentry {
             .ok_or_else(|| format!("{krate} {version}: not a crate name and version the sentry reads"))
     }
 
-    /// The question a reading of (crate, version) from `seat` asks, as the sentry reads it.
-    pub fn question(&self, krate: &str, version: &str, seat: &Address) -> Res<Question> {
+    /// The question a reading of (crate, version) from `seat` asks, as the sentry reads it, pinning
+    /// the one of the sentry's keys the registry presents ([`answer::presented_key`]).
+    pub fn question(&self, ctx: &Ctx, krate: &str, version: &str, seat: &Address) -> Res<Question> {
         let name = String::from_utf8_lossy(self.name()).into_owned();
         let source = self.source();
         let mut request = if source == reg::SOURCE_OSV {
@@ -406,6 +407,7 @@ impl Sentry {
         };
         request.headers = Vec::new();
         let queries = reg::queries(source).ok_or("a sentry of an unknown source")?;
+        let spki = answer::presented_key(ctx, &request.url, &self.keys())?;
         Ok(Question {
             request,
             query: queries[..reg::n_queries(source)].concat(),
@@ -414,7 +416,7 @@ impl Sentry {
             seat_fee: None,
             deadline_slots: None,
             check: pqtlsn_sol_wire::policy::Check::Off,
-            spki_sha256: self.keys().first().copied(),
+            spki_sha256: Some(spki),
             template: Some(self.template(krate, version)?),
         })
     }
@@ -459,7 +461,7 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seat: &Addres
     // and are not recorded.
     let osv = s.source() == reg::SOURCE_OSV;
     let art = if osv { None } else { Some(s.track(ctx, krate, version, out)?) };
-    let q = s.question(krate, version, seat)?;
+    let q = s.question(ctx, krate, version, seat)?;
     let made = answer::create(ctx, &q, out)?;
     let req = made.request;
     let worked = (|| -> Res<Value> {

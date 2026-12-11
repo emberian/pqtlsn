@@ -380,8 +380,9 @@ export async function sendAll(url, signer, txIxs, { scope, spend, review = null,
 
 /** Send `tx` (signature `sig`) and follow it until confirmed; a SendError otherwise. A refusal in
  *  preflight (a simulation that failed, an unknown blockhash) is "failed": nothing landed. Any other
- *  error of the send is a lost answer, not a failure: the status decides. */
-async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 180000) {
+ *  error of the send is a lost answer, not a failure: the status decides, by one rule (`settled`)
+ *  while the blockhash is valid and at the last look after it expired. */
+export async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 180000) {
   const b64 = b64encode(tx);
   const sendOnce = async () => {
     try { await rpc(url, "sendTransaction", [b64, { encoding: "base64", preflightCommitment: "confirmed" }]); return null; } catch (e) { return e; }
@@ -396,10 +397,7 @@ async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 180000) {
     let st, height;
     try {
       st = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0];
-      if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized" || st.err)) {
-        if (st.err) throw new SendError(`${sig} failed: ${JSON.stringify(st.err)}${refusalWords(st.err)}`, { sig, index, outcome: "failed" });
-        return st;
-      }
+      if (settled(st, sig, index)) return st;
       height = await rpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
     } catch (e) {
       if (e instanceof SendError) throw e;
@@ -407,9 +405,14 @@ async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 180000) {
       continue;
     }
     if (height > lastValid) {
-      // One last look: a status can trail the height that expired it.
-      const late = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }]).catch(() => null))?.value?.[0];
-      if (late && !late.err) return late;
+      // One last look: a status can trail the height that expired it. Once the confirmed height is past
+      // the blockhash, a block that could hold the transaction is confirmed or abandoned, so a status
+      // short of confirmed is one on an abandoned fork.
+      let late;
+      try { late = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0]; } catch (e) {
+        throw new SendError(`${sig}: its blockhash aged out, and the endpoint did not say whether it landed first (${e.message}). Its outcome is unknown: this page reads it from the chain when you come back`, { sig, index, outcome: "unknown" });
+      }
+      if (settled(late, sig, index)) return late;
       throw new SendError(`${sig} expired unconfirmed (its blockhash aged out: it never landed)`, { sig, index, outcome: "expired" });
     }
     if (!st && k % 5 === 4) await sendOnce();
@@ -417,13 +420,25 @@ async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 180000) {
   }
 }
 
-/** What the chain says of a signature: "landed", "failed", "expired" (its blockhash aged out with no
- *  status: it never will land) or "unknown" (it still may). */
+/** The status rule: "failed" for a status with an error, "landed" for one confirmed or finalized,
+ *  null for none or one only processed. */
+function fateOf(st) {
+  return st?.err ? "failed" : st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized" ? "landed" : null;
+}
+/** `fateOf` for `land`: true when landed, a SendError of outcome "failed" when failed. */
+function settled(st, sig, index) {
+  const f = fateOf(st);
+  if (f === "failed") throw new SendError(`${sig} failed: ${JSON.stringify(st.err)}${refusalWords(st.err)}`, { sig, index, outcome: "failed" });
+  return f === "landed";
+}
+
+/** What the chain says of a signature, by `fateOf`'s rule: "landed" (confirmed or finalized),
+ *  "failed", "expired" (its blockhash aged out unconfirmed: it never will land) or "unknown" (it
+ *  still may). The height is read before the status, so a confirmation between the two is seen. */
 export async function signatureFate(url, sig, lastValid) {
-  const st = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0];
-  if (st) return st.err ? "failed" : "landed";
   const height = await rpc(url, "getBlockHeight", [{ commitment: "confirmed" }]);
-  return height > lastValid ? "expired" : "unknown";
+  const st = (await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }])).value[0];
+  return fateOf(st) ?? (height > lastValid ? "expired" : "unknown");
 }
 
 /** Where a page's multi-step flow stands, kept in this browser (localStorage) so a refresh or a

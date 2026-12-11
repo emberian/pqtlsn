@@ -48,9 +48,8 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     if acc.owner == crate::SYSTEM && acc.data.is_empty() {
         return wallet(&ctx, &address, acc.lamports, out);
     }
-    if acc.owner == crate::TOKEN_2022 && acc.data.get(..32) == Some(&ctx.mint()?[..]) {
+    if let Some(amount) = crate::token::held(&acc, &ctx.mint()?) {
         let owner = arr32(&acc.data, 32);
-        let amount = crate::token::amount(&acc.data);
         out.line(format!("DREGG account {} of {}: {} DREGG", b58(&address), b58(&owner), dregg(amount)));
         out.set("kind", "dregg_account");
         out.set("account_owner", b58(&owner));
@@ -75,10 +74,16 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
 /// A wallet: its SOL and its DREGG account.
 fn wallet(ctx: &Ctx, address: &Address, lamports: u64, out: &mut Out) -> Res<()> {
     let token = ctx.token_of(address)?;
-    let dregg_held = ctx.chain.account(&token)?.map(|a| crate::token::amount(&a.data));
+    let mint = ctx.mint()?;
+    let there = ctx.chain.account(&token)?;
+    let dregg_held = there.as_ref().and_then(|a| crate::token::held(a, &mint));
     let sol = format!("{}.{:09}", lamports / 1_000_000_000, lamports % 1_000_000_000);
     let sol = sol.trim_end_matches('0').trim_end_matches('.');
-    let held = dregg_held.map_or_else(|| "no DREGG account".to_string(), |n| format!("{} DREGG in {}", dregg(n), b58(&token)));
+    let held = match (dregg_held, &there) {
+        (Some(n), _) => format!("{} DREGG in {}", dregg(n), b58(&token)),
+        (None, Some(_)) => format!("no DREGG account ({} holds another account: lamports sent there before it was made)", b58(&token)),
+        (None, None) => "no DREGG account".to_string(),
+    };
     out.line(format!("wallet {}: {sol} SOL, {held}", b58(address)));
     out.set("kind", "wallet");
     out.set("lamports", lamports);
@@ -215,8 +220,9 @@ fn seat(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     let leaves = d.get(st::LEAVES..st::LEAVES + 128).map_or(0, |b| b.iter().map(|x| x.count_zeros()).sum::<u32>());
     let attested = u32_at(d, st::ATTESTED_UNTIL);
     let link = arr32(d, st::LINK_KEY);
-    let slot = ctx.chain.slot().unwrap_or(0);
-    let state = if expiry <= slot { "EXPIRED" } else { "LIVE" };
+    // As the program decides (`seat_live`): live through its expiry slot.
+    let slot = ctx.chain.slot()?;
+    let state = if slot > expiry { "EXPIRED" } else { "LIVE" };
     out.line(format!("seat {} {state}", seat_label(ctx, address)));
     out.line(format!("  owner   {}", b58(&owner)));
     out.line(format!(

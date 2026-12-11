@@ -89,7 +89,7 @@ fn certificate_swaps_and_tls_alpn_01_is_answered_on_the_same_port() {
     assert_eq!(leaf, ch.leaf.0[0]);
     assert_eq!(s.conn.alpn_protocol(), Some(ACME_TLS_ALPN));
     let mut b = [0u8; 1];
-    assert_eq!(std::io::Read::read(&mut s, &mut b).unwrap_or(0), 0, "closed after the validation handshake");
+    assert_eq!(std::io::Read::read(&mut s, &mut b).unwrap(), 0, "closed (close_notify) after the validation handshake");
     let (_, leaf) = tls(addr, client_config(&p.root, &[b"http/1.1"])).unwrap();
     assert_eq!(leaf, p.leaf.0[0], "ordinary clients still get the real certificate");
     // Renewal: later connections get the new certificate.
@@ -202,4 +202,62 @@ fn a_silent_link_gives_its_slot_back_at_the_hello_timeout() {
     drop(a);
     let _c3 = dial_from(addr, &p.root, SEAT).unwrap();
     assert!(l.accept(Duration::from_secs(5)).is_some());
+}
+
+/// Feed `write` one byte of `bytes` every 50 ms, and after each see whether the server has closed
+/// (`open` false). The time from `start` to the close, or `None` if it stayed open past `within`.
+fn trickle(mut write: impl FnMut(u8) -> std::io::Result<()>, mut open: impl FnMut() -> bool, start: Instant, within: Duration) -> Option<Duration> {
+    for b in std::iter::repeat(b"X-Pad: abcdefgh\r\n").flatten() {
+        if start.elapsed() > within {
+            return None;
+        }
+        if write(*b).is_err() || !open() {
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+/// Whether a read within 20 ms finds the connection still open (no bytes yet, no end).
+fn still_open(r: std::io::Result<usize>) -> bool {
+    matches!(r, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+}
+
+/// Audit N17: one absolute deadline, the admission's handshake timeout, covers TLS and the
+/// WebSocket upgrade. A peer that completes TLS and then trickles its upgrade request a byte at
+/// a time (each byte far inside any per-read timeout), or that trickles its ClientHello, is
+/// closed at that timeout, not held for as long as it keeps dripping.
+#[test]
+fn a_trickled_handshake_is_closed_at_the_handshake_timeout() {
+    use std::io::{Read, Write};
+    let p = pki("127.0.0.1");
+    let timeout = Duration::from_millis(800);
+    let l =
+        listener(&p, Bounds { handshake_timeout: timeout, max_per_source: 8, new_per_source: (100, Duration::from_secs(60)), ..Bounds::default() });
+    let addr = l.local_addr();
+    let within = Duration::from_secs(5);
+    // After TLS: an upgrade request that never ends.
+    let start = Instant::now();
+    let (s, _) = tls(addr, client_config(&p.root, &[b"http/1.1"])).unwrap();
+    s.sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let s = std::cell::RefCell::new(s);
+    s.borrow_mut().write_all(b"GET /pqtlsn/ HTTP/1.1\r\nHost: 127.0.0.1\r\n").unwrap();
+    let closed = trickle(
+        |b| {
+            let mut s = s.borrow_mut();
+            s.write_all(&[b]).and_then(|()| s.flush())
+        },
+        || still_open(s.borrow_mut().read(&mut [0u8; 1])),
+        start,
+        within,
+    );
+    assert!(closed.is_some_and(|t| t < timeout + Duration::from_secs(1)), "upgrade trickle: closed after {closed:?}");
+    // Before TLS: a ClientHello record header announcing 16 KiB, then its body a byte at a time.
+    let start = Instant::now();
+    let tcp = std::net::TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    (&tcp).write_all(&[0x16, 0x03, 0x01, 0x40, 0x00, 0x01]).unwrap();
+    let closed = trickle(|b| (&tcp).write_all(&[b]), || still_open((&tcp).read(&mut [0u8; 1])), start, within);
+    assert!(closed.is_some_and(|t| t < timeout + Duration::from_secs(1)), "ClientHello trickle: closed after {closed:?}");
 }

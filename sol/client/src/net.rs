@@ -1,9 +1,10 @@
 //! The one RPC client and the one transaction sender of `pqtlsn-sol`: [`Chain`], over
 //! `pqtlsn_sol_seat`'s [`RpcChain`] (pqtlsn's own TLS, no Solana SDK) and [`soltx`].
 //!
-//! Every read and every send is at the profile's one commitment. Before the first of either, the
-//! endpoints' genesis hash must be the profile's, and mainnet's only with the profile's
-//! acknowledgement. A failed transaction is reported by its cause: the instruction that failed, the
+//! Every read and every send is at the profile's one commitment, and every read comes from the
+//! first endpoint that answers (the next is tried when one fails; the RPC provider is trusted for
+//! the chain). Before the first read or send, that endpoint's genesis hash must be the profile's,
+//! and mainnet's only with the profile's acknowledgement. A failed transaction is reported by its cause: the instruction that failed, the
 //! program's own error name where it has one, the token program's ("insufficient DREGG"), never a
 //! bare `{"Custom":1}`.
 
@@ -135,7 +136,8 @@ impl Chain {
         self.rpc.commitment().rpc()
     }
 
-    /// The endpoints serve the profile's cluster, and mainnet only with its acknowledgement.
+    /// The endpoint that answers serves the profile's cluster, and mainnet only with its
+    /// acknowledgement.
     fn check(&self) -> Res<()> {
         if self.checked.get().is_some() {
             return Ok(());
