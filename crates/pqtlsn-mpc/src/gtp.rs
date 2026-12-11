@@ -126,7 +126,12 @@
 //! (`a_skewing_garbler_learns_one_abort_bit_from_the_label_equality_test`).
 //!
 //! Until 2026-12-09 (commits up to `736b447`) the notary sent `mu` itself in the clear in step 3,
-//! where §4.2 runs an equality test. Against that, the garbler above hashed candidates for the
+//! where §4.2 runs an equality test. That is the defect Huang, Katz and Evans warn of for dual
+//! execution (IEEE S&P 2012, §III-C): a generator that knows every output-label pair and sees the
+//! evaluator's hash can test candidate output values. §4.2 places the test to protect the prover
+//! (`F^noerr`), and under its functionality a corrupted prover may learn `f'(x', y)` anyway (§4.1),
+//! so the leak broke this module's stronger property (no leak while the cheat keeps its receipt),
+//! not Garble-then-Prove's theorem. Against that, the garbler above hashed candidates for the
 //! skewed gates' operands and learned, undetected and with a receipt, up to `min(log2 W, 2 T)` bits
 //! per stage with outputs to the prover (`W` its work, `T` the skewed gates no other AND gate reads
 //! that reach those outputs): about 40 to 48 bits of a 128-bit AES request key (the operands of the

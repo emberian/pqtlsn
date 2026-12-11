@@ -9,6 +9,9 @@
 //! replaced by [`crate::Keccak`] and the ping-pong chain buffers by a plain loop over the same
 //! hash inputs. The Lean security analysis of the profile (`>= 159`-bit classical, `>= 80`-bit
 //! quantum) is qsag's (`lean/Qsag/Protocol/Signing/JortsKeccakProfiles.lean`), not repeated here.
+//! WOTS+C is Hülsing, Kudinov, Ronen and Yogev's (SPHINCS+C, IEEE S&P 2023, ePrint 2022/778). With
+//! 160-bit hashes and an 80-bit quantum rating the profile is below the 192- and 256-bit parameter
+//! sets NIST SP 800-208 approves for stateful hash-based signatures.
 //! The signer is `pqtlsn_crypto::jorts`.
 //!
 //! Every hash is `Trunc_20(Keccak-256(A || pk_seed || M))` with the 16-byte address
