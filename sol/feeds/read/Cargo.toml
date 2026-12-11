@@ -8,8 +8,8 @@ repository.workspace = true
 
 [dependencies]
 pqtlsn-wire = { path = "../../../crates/pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../../../crates/pqtlsn-sol-wire" }
-pqtlsn-sol-extract = { path = "../../../crates/pqtlsn-sol-extract" }
+pqtlsn-sol-wire = { path = "../../wire" }
+pqtlsn-sol-extract = { path = "../../extract" }
 
 [dev-dependencies]
 pqtlsn-crypto = { path = "../../../crates/pqtlsn-crypto" }

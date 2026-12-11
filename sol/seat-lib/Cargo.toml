@@ -17,7 +17,7 @@ pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
 pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
+pqtlsn-sol-wire = { path = "../wire" }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 # Solana transactions a seat signs and sends itself (`soltx`, the submitter proof): ed25519, and
 # the JSON-RPC answers.

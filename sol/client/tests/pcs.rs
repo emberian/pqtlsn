@@ -13,7 +13,7 @@ use pqtlsn_sol_client::pcs::{self, CaType, Responses, Served, TcbSet};
 const FMSPC: [u8; 6] = [0xb0, 0xc0, 0x6f, 0, 0, 0];
 /// 2026-12-10T21:32:12Z, the fetch.
 const FETCHED: i64 = 1_796_938_332;
-const QUOTE: &[u8] = include_bytes!("../../../crates/pqtlsn-attest/tests/data/tdx_quote");
+const QUOTE: &[u8] = include_bytes!("../../attest/tests/data/tdx_quote");
 
 fn served(body: &[u8], chain: &str) -> Served {
     Served { body: body.to_vec(), issuer_chain: chain.trim().to_string() }

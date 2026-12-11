@@ -330,7 +330,7 @@ signatures): about 412 transactions, 0.00206 SOL of base fees, plus the compute-
 asks for in each. If it stops part way, `solana program deploy` prints the buffer's keypair phrase: rerun with
 `--buffer <that keypair>` to resume, or `solana program close <BUFFER>` to take the rent back.
 
-Then: set `MAINNET.program` in `crates/pqtlsn-sol-wire/src/cluster.rs` and the mainnet entry of the page's
+Then: set `MAINNET.program` in `sol/wire/src/cluster.rs` and the mainnet entry of the page's
 clusters (`seat/web/chain.js`, `explorer/clusters.js`) to `$P`, so `--cluster mainnet` and the page find it.
 
 ### How anyone checks the deployed bytes

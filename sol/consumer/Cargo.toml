@@ -16,8 +16,8 @@ no-entrypoint = []
 pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
-pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+pqtlsn-sol-wire = { path = "../wire" }
+pqtlsn-sol-extract = { path = "../extract" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

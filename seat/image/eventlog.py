@@ -129,7 +129,7 @@ def cmd_rtmr1(argv):
 def cmd_predict(argv):
     q = open(argv[0], "rb").read()
     td = 48 if q[0] == 4 else 54
-    f = lambda at, n: q[td + at:td + at + n]  # noqa: E731  (offsets: crates/pqtlsn-attest/src/quote.rs, td::)
+    f = lambda at, n: q[td + at:td + at + n]  # noqa: E731  (offsets: sol/attest/src/quote.rs, td::)
     evs = events(read_log(argv[1]))
     m = json.load(open(argv[3]))
     # The platform's part from the reference boot (RTMR0 replayed from its log, the rest as its quote

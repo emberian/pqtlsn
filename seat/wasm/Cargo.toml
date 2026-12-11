@@ -1,4 +1,5 @@
 [package]
+workspace = "../../sol"
 name = "pqtlsn-seat"
 version.workspace = true
 edition.workspace = true
@@ -14,8 +15,7 @@ pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
 pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 pqtlsn-host = { path = "../../crates/pqtlsn-host" }
-pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
-# The chain-ordered seat's rule and release key (sol-pqtlsn), until this crate joins the sol
-# workspace (split stage 1's directory moves).
+pqtlsn-sol-wire = { path = "../../sol/wire" }
+# The chain-ordered seat's rule and release key.
 pqtlsn-sol-seat = { path = "../../sol/seat-lib" }
 zeroize = { workspace = true }

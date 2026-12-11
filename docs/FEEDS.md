@@ -20,7 +20,7 @@ The two-party escrow that was specified here is built separately, as `sol/escrow
 The base is one seat per session: a reading is one seat's word, and k comes from the reader combining independent
 readings (§4).
 
-**What it is written against.** The base layouts in `crates/pqtlsn-sol-wire`, through its constants and functions
+**What it is written against.** The base layouts in `sol/wire`, through its constants and functions
 only (`account::request::MAGIC`, `HEAD_LEN`, `QUERY`, `account::result`, `account::seat::{MAGIC, LEN, OWNER}`):
 - the request account: the policy field `REQUEST_SHAPE`, up to eight queries, the builders' fee
   fields (not read here) and whatever else the base adds to its head;

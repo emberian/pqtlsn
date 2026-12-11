@@ -1,4 +1,5 @@
 [package]
+workspace = "../../sol"
 name = "pqtlsn-explorer-extract"
 version.workspace = true
 edition.workspace = true
@@ -10,7 +11,7 @@ description = "The explorer page's extractor: pqtlsn-sol-extract, the code the S
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+pqtlsn-sol-extract = { path = "../../sol/extract" }
 
 [lints]
 workspace = true

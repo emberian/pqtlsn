@@ -10,7 +10,7 @@ description = "Streaming, strict HTTP/1.1 response and JSON extraction for sol-p
 
 [dev-dependencies]
 serde_json = "1.0.145"
-pqtlsn-tls = { path = "../pqtlsn-tls" }
+pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 
 [lints]
 workspace = true

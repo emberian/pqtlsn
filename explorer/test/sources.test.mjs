@@ -21,8 +21,8 @@ test("the program's fault and no-answer codes are the page's", () => {
   assert.deepEqual(mod("no_answer"), NO_ANSWER);
 });
 
-test("mainnet and devnet are crates/pqtlsn-sol-wire/src/cluster.rs's", () => {
-  const rs = src("crates/pqtlsn-sol-wire/src/cluster.rs");
+test("mainnet and devnet are sol/wire/src/cluster.rs's", () => {
+  const rs = src("sol/wire/src/cluster.rs");
   const one = (name) => {
     const body = rs.split(`pub const ${name}: Cluster = Cluster {`)[1].split("};")[0];
     const f = (k) => { const m = body.match(new RegExp(`${k}: (?:Some\\()?"([^"]+)"`)); return m ? m[1] : null; };

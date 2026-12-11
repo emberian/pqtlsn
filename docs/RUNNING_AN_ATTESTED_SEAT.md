@@ -337,7 +337,7 @@ consumers accept it, which nothing yet measures. On devnet the token is a test t
 
 ## What is checked, and what is not
 
-**What the program checks when a seat registers** (`sol/program/src/attest.rs`, `crates/pqtlsn-attest`): Intel's
+**What the program checks when a seat registers** (`sol/program/src/attest.rs`, `sol/attest`): Intel's
 ECDSA signatures over the PCK certificate, the quoting enclave's report and the TD report, the first under a PCK CA
 certificate itself checked under Intel's root key, which is a constant of the program; that neither certificate is
 on Intel's revocation lists as posted; the quoting enclave against Intel's QE identity; the platform's and the TDX
@@ -409,7 +409,7 @@ and could sign two releases under one leaf. What keeps a seat to one copy:
   `TDH.IMPORT.*`), for a TD created with `ATTRIBUTES.MIGRATABLE` set, and even then its commitment protocol keeps
   the source and the destination from both running (Intel, *TDX Module Architecture Specification: TD Migration*
   348550-003, November 2023, §2.5.6 and Table 2.2). The checker refuses a quote whose TD attributes set `MIGRATABLE`
-  (`crates/pqtlsn-attest/src/verify.rs`, `td_attributes`; test `td_attribute_bits`), so a registered seat is a TD
+  (`sol/attest/src/verify.rs`, `td_attributes`; test `td_attribute_bits`), so a registered seat is a TD
   its module will not export.
 - Google Cloud offers no live migration on its TDX machine types and refuses to suspend a Confidential VM
   (`UNSUPPORTED_OPERATION`): [supported configurations](https://docs.cloud.google.com/confidential-computing/confidential-vm/docs/supported-configurations),

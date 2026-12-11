@@ -12,9 +12,9 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 pinocchio = { version = "0.12", default-features = false }
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
-pqtlsn-sbf-crypto = { path = "../../crates/pqtlsn-sbf-crypto" }
-pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
+pqtlsn-sol-wire = { path = "../wire" }
+pqtlsn-sbf-crypto = { path = "../sbf-crypto" }
+pqtlsn-sol-extract = { path = "../extract" }
 pqtlsn-sol-program = { path = "../program", features = ["no-entrypoint"] }
 # P-256 ECDSA in software (op P256), for Intel-signed documents too large for the secp256r1 precompile.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "expose-field"] }

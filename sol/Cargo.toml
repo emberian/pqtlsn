@@ -3,7 +3,14 @@
 # workspace's no_std crates by path.
 [workspace]
 resolver = "2"
-members = ["program", "consumer", "client", "bench", "sentry", "escrow", "feeds/read", "feeds/program", "feeds/fetch", "lockfile", "seat-lib"]
+members = [
+    "wire", "extract", "sbf-crypto", "attest",
+    "program", "consumer", "client", "bench", "sentry", "escrow", "feeds/read", "feeds/program", "feeds/fetch", "lockfile", "seat-lib",
+    # The notary seat for a browser tab: empty except on wasm32-unknown-unknown (seat/build.sh).
+    "../seat/wasm",
+    # The explorer page's extractor (pqtlsn-sol-extract as wasm; seat/build.sh builds it too).
+    "../explorer/wasm",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +23,9 @@ repository = "https://github.com/emberian/pqtlsn"
 needless_range_loop = "allow"
 type_complexity = "allow"
 single_range_in_vec_init = "allow"
+
+[workspace.dependencies]
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [profile.release]
 codegen-units = 1
@@ -36,3 +46,13 @@ opt-level = 3
 opt-level = 3
 [profile.test.package.pqtlsn-tls]
 opt-level = 3
+
+# The browser seat's published bytes (seat/build.sh): one codegen unit, whole-program LTO, no
+# unwinding tables (wasm32-unknown-unknown cannot unwind), nothing but code and data.
+[profile.seat]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+debug = false
+strip = true

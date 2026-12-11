@@ -2,7 +2,7 @@
 
 sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.
 
-Generated from `crates/pqtlsn-sol-wire/src/combos.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos`; CI fails if it is stale.
+Generated from `sol/wire/src/combos.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos`; CI fails if it is stale.
 That module is the one place a combination is supported or refused. Its callers: the program at `CreateRequest` and at `Commit`;
 a seat at the hello (the session's configuration, the request account it is asked to serve, and what a seat of its kind serves);
 the prover before it dials; the requester's clients before they send a `CreateRequest`; the prover daemon before it claims. The

@@ -12,7 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 pqtlsn-sol-extract = { path = ".." }
-pqtlsn-tls = { path = "../../pqtlsn-tls" }
+pqtlsn-tls = { path = "../../../crates/pqtlsn-tls" }
 
 [[bin]]
 name = "extract"

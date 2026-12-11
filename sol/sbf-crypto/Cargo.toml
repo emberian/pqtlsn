@@ -9,7 +9,7 @@ repository.workspace = true
 [dependencies]
 
 [dev-dependencies]
-pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

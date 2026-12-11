@@ -5,8 +5,7 @@
 #   seat/build.sh            -> seat/web/pqtlsn_seat.wasm, explorer/pqtlsn_extract.wasm
 #
 # What makes it reproducible: the toolchain is pinned (TOOLCHAIN), dependency versions are the
-# workspace's Cargo.lock (--locked), the seat is a member of the main workspace (so Cargo hashes
-# its path dependencies relative to one root, not by absolute path), every absolute path rustc
+# sol workspace's Cargo.lock (--locked, sol/Cargo.lock), the seat is a member of the sol workspace, every absolute path rustc
 # could embed (this checkout, the cargo home, the toolchain) is remapped to a fixed name, nothing in
 # the build is C, crate disambiguators do not depend on the build host (rustc-canon.sh), there is
 # no debug information, and the `seat` profile is one codegen unit.
@@ -29,7 +28,7 @@ recipe="$(cat "$here/build.sh" "$here/rustc-canon.sh" | sum) $TOOLCHAIN $(printf
 stamp="$CARGO_TARGET_DIR/seat-recipe"
 if [ "$(cat "$stamp" 2>/dev/null)" != "$recipe" ]; then rm -rf "$CARGO_TARGET_DIR/wasm32-unknown-unknown"; fi
 mkdir -p "$CARGO_TARGET_DIR"
-cd "$root"
+cd "$root/sol"
 cargo +"$TOOLCHAIN" build --locked --profile seat --target wasm32-unknown-unknown -p pqtlsn-seat
 # The explorer's extractor (explorer/wasm: pqtlsn-sol-extract, the program's own) by the same
 # recipe, in its own invocation so that nothing about the seat's build changes.

@@ -7,16 +7,16 @@ repository.workspace = true
 description = "The byte layouts sol-pqtlsn's notary seats, prover and Solana program share: the statement, the record commitments, the seat signature (Jorts Everyday80). no_std, no allocation; the notary's layouts are pqtlsn-wire's."
 
 [dependencies]
-pqtlsn-wire = { path = "../pqtlsn-wire" }
+pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 
 [dev-dependencies]
-pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
 # The query layout and the extractor's refusal codes, for `examples/layouts.rs --json`.
-pqtlsn-sol-extract = { path = "../pqtlsn-sol-extract" }
+pqtlsn-sol-extract = { path = "../extract" }
 # The root keys `attest::INTEL_ROOT` and `attest::TEST_ROOT` hash.
-pqtlsn-attest = { path = "../pqtlsn-attest" }
+pqtlsn-attest = { path = "../attest" }
 # The release signature in `examples/explorer_fixtures.rs` (a Jorts key, as a seat signs).
-pqtlsn-sol-seat = { path = "../../sol/seat-lib" }
+pqtlsn-sol-seat = { path = "../seat-lib" }
 
 [lints]
 workspace = true

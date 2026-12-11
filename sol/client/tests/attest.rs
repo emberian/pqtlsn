@@ -41,8 +41,8 @@ use solana_signer::Signer;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-const REAL_QUOTE: &[u8] = include_bytes!("../../../crates/pqtlsn-attest/tests/data/tdx_quote");
-const REAL_COLLATERAL: &str = include_str!("../../../crates/pqtlsn-attest/tests/data/tdx_quote_collateral.json");
+const REAL_QUOTE: &[u8] = include_bytes!("../../attest/tests/data/tdx_quote");
+const REAL_COLLATERAL: &str = include_str!("../../attest/tests/data/tdx_quote_collateral.json");
 const GENESIS: [u8; 32] = [0x5e; 32];
 const TEST_ROOT: [u8; 64] = pqtlsn_attest::TEST_ROOT_KEY;
 const INTEL_ROOT: [u8; 64] = pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY;

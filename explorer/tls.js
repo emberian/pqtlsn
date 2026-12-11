@@ -37,7 +37,7 @@ function nonceFor(iv, seq) {
 // The program's record walk (sol/program/src/open.rs `OpenState`), ported line for line: the same
 // fault codes (words.js FAULT, checked against open.rs), the same alert and close rules, the same
 // handshake framer, the same commit rule under the request's response check
-// (crates/pqtlsn-sol-wire/src/account.rs `rule_step`, `rule_verdict`).
+// (sol/wire/src/account.rs `rule_step`, `rule_verdict`).
 const KEY_UPDATE = 24, NEW_SESSION_TICKET = 4;
 const RULE_CLOSED = 0x80000000;
 

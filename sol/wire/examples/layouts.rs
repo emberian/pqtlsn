@@ -441,7 +441,7 @@ fn instructions(out: &mut String) {
     let _ = writeln!(
         out,
         "## Instructions\n\nThe first data byte is the tag. Account lists are in the doc comment of each tag in \
-         `crates/pqtlsn-sol-wire/src/ix.rs`; build instructions with the encoders there (and the client's `Ix`), never by hand. \
+         `sol/wire/src/ix.rs`; build instructions with the encoders there (and the client's `Ix`), never by hand. \
          A retired tag is never reused.\n\n| instruction | tag |\n|---|---:|"
     );
     let mut tags = TAGS.to_vec();
@@ -793,7 +793,7 @@ fn main() {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# sol-pqtlsn layouts\n\nsol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.\n\nGenerated from `crates/pqtlsn-sol-wire` by\n\n```sh\ncargo run -q -p pqtlsn-sol-wire --example layouts > docs/LAYOUTS.md\n```\n\n\
+        "# sol-pqtlsn layouts\n\nsol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.\n\nGenerated from `sol/wire` by\n\n```sh\ncargo run -q -p pqtlsn-sol-wire --example layouts > docs/LAYOUTS.md\n```\n\n\
          Do not edit by hand: CI regenerates this file and fails if it differs. Every offset is in bytes; integers are little-endian.\n"
     );
     accounts(&mut out);

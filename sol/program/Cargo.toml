@@ -20,10 +20,10 @@ attest-test-root = []
 pinocchio = { version = "0.12", default-features = false, features = ["cpi", "account-resize"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../../crates/pqtlsn-sol-wire" }
-pqtlsn-sbf-crypto = { path = "../../crates/pqtlsn-sbf-crypto" }
-pqtlsn-sol-extract = { path = "../../crates/pqtlsn-sol-extract" }
-pqtlsn-attest = { path = "../../crates/pqtlsn-attest", features = ["ladder"] }
+pqtlsn-sol-wire = { path = "../wire" }
+pqtlsn-sbf-crypto = { path = "../sbf-crypto" }
+pqtlsn-sol-extract = { path = "../extract" }
+pqtlsn-attest = { path = "../attest", features = ["ladder"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

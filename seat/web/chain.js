@@ -31,7 +31,7 @@ import * as sol from "./solana.js";
 import { releaseAndOpen } from "./release.js";
 
 // The clusters the form offers: the site's (explorer/clusters.js, the ids of
-// crates/pqtlsn-sol-wire/src/cluster.rs; devnet's also sol/DEVNET.md's: a demo deployment that may
+// sol/wire/src/cluster.rs; devnet's also sol/DEVNET.md's: a demo deployment that may
 // move to new ids; the page is republished when they change), and any other. Mainnet's program is
 // not deployed: with no program id the page sends nothing there, and once there is one it sends
 // only after the user accepts `notice`. A cluster is known by its genesis hash, not its URL.

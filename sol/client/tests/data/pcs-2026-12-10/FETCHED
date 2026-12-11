@@ -1,5 +1,5 @@
 Fetched live from Intel PCS at 2026-12-10T21:32:12Z (curl, one request each), for FMSPC B0C06F000000
-(the platform of crates/pqtlsn-attest/tests/data/tdx_quote, Phala's; its PCK CA is the Platform CA):
+(the platform of sol/attest/tests/data/tdx_quote, Phala's; its PCK CA is the Platform CA):
   tcb.json, tcb.issuer-chain (the TCB-Info-Issuer-Chain header value, URL-encoded as served):
     https://api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=B0C06F000000
   qe_identity.json, qe_identity.issuer-chain (SGX-Enclave-Identity-Issuer-Chain):

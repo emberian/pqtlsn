@@ -2366,6 +2366,7 @@ name = "pqtlsn-attest"
 version = "0.1.0"
 dependencies = [
  "p256",
+ "pqtlsn-attest",
  "pqtlsn-crypto",
  "pqtlsn-sol-wire",
  "serde_json",
@@ -2395,6 +2396,13 @@ dependencies = [
  "pqtlsn-sol-program",
  "pqtlsn-sol-wire",
  "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-explorer-extract"
+version = "0.1.0"
+dependencies = [
+ "pqtlsn-sol-extract",
 ]
 
 [[package]]
@@ -2479,6 +2487,22 @@ dependencies = [
 [[package]]
 name = "pqtlsn-sbf-crypto"
 version = "0.1.0"
+dependencies = [
+ "pqtlsn-crypto",
+]
+
+[[package]]
+name = "pqtlsn-seat"
+version = "0.1.0"
+dependencies = [
+ "pqtlsn-crypto",
+ "pqtlsn-host",
+ "pqtlsn-mpc",
+ "pqtlsn-sol-seat",
+ "pqtlsn-sol-wire",
+ "pqtlsn-tls",
+ "zeroize",
+]
 
 [[package]]
 name = "pqtlsn-sol-bench"
@@ -2547,6 +2571,10 @@ dependencies = [
 [[package]]
 name = "pqtlsn-sol-extract"
 version = "0.1.0"
+dependencies = [
+ "pqtlsn-tls",
+ "serde_json",
+]
 
 [[package]]
 name = "pqtlsn-sol-program"
@@ -2582,6 +2610,10 @@ dependencies = [
 name = "pqtlsn-sol-wire"
 version = "0.1.0"
 dependencies = [
+ "pqtlsn-attest",
+ "pqtlsn-crypto",
+ "pqtlsn-sol-extract",
+ "pqtlsn-sol-seat",
  "pqtlsn-wire",
 ]
 

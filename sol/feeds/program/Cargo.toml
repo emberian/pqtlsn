@@ -16,8 +16,8 @@ no-entrypoint = []
 pinocchio = { version = "0.12", default-features = false, features = ["cpi", "account-resize"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-wire = { path = "../../../crates/pqtlsn-wire" }
-pqtlsn-sol-wire = { path = "../../../crates/pqtlsn-sol-wire" }
-pqtlsn-sol-extract = { path = "../../../crates/pqtlsn-sol-extract" }
+pqtlsn-sol-wire = { path = "../../wire" }
+pqtlsn-sol-extract = { path = "../../extract" }
 pqtlsn-feeds-read = { path = "../read" }
 
 [lints.rust]

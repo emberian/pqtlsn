@@ -4,7 +4,7 @@
 // cluster, and nothing is signed to it.
 
 export const CLUSTERS = {
-  // Mainnet: crates/pqtlsn-sol-wire/src/cluster.rs MAINNET (test/sources.test.mjs checks); no
+  // Mainnet: sol/wire/src/cluster.rs MAINNET (test/sources.test.mjs checks); no
   // program is deployed there yet.
   mainnet: {
     label: "Solana mainnet (not deployed yet)",

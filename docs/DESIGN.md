@@ -7,7 +7,7 @@ sol-pqtlsn is a separate project from pqtlsn, the notary: it is built on the not
 notary's receipts need no chain; everything below is about the Solana programs and the parts of a session they add.
 
 This document is written to be read top to bottom by someone looking for the hole. Byte layouts, instruction tags and
-constants are in [`LAYOUTS.md`](LAYOUTS.md), generated from `crates/pqtlsn-sol-wire`. Where this document and the
+constants are in [`LAYOUTS.md`](LAYOUTS.md), generated from `sol/wire`. Where this document and the
 code disagree, the code is right and the document is the bug.
 
 ## 0. Status (2026-12-10)
@@ -484,7 +484,7 @@ readers.
   (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "One running copy"). An attested seat does not rotate: the program refuses it
   (`RotateSeatRoot`), so its key is the one its attestation names, for good.
 
-**Checked on-chain (Intel TDX)** (`sol/program/src/attest.rs`, the check in `crates/pqtlsn-attest`, the layouts in
+**Checked on-chain (Intel TDX)** (`sol/program/src/attest.rs`, the check in `sol/attest`, the layouts in
 `pqtlsn_sol_wire::attest`):
 - The program pins the Intel SGX Root CA key. Anyone may post Intel's collateral (the PCK CA and TCB Signing
   certificates, the root and PCK CRLs, the TCB info per FMSPC, the TD QE identity); everything is checked under
@@ -503,7 +503,7 @@ readers.
   the QE identity, the TCB level as `dcap-qvl` 0.7.1 matches it, the TDX module identity, for a TD 1.5 report the
   current TCB `TEE_TCB_SVN2` as well as the launch TCB, a converged status of at most SWHardeningNeeded, no debug TD
   or QE, the binding). The collateral it is checked against must be at most 7 days old (Intel's own bound is 30).
-  `crates/pqtlsn-attest/src/verify.rs` lists where the check is stricter than the library.
+  `sol/attest/src/verify.rs` lists where the check is stricter than the library.
   Measured in LiteSVM (2026-12-11): a registration is one transaction of 3,124 bytes and 31,621 CU for a test-PKI
   quote (3,277 bytes and 52,370 CU with `CreateSeat`; a renewal 28,214 CU); Phala's real quote on the production
   build runs to its last check, the binding, in 39,367 CU and 3,501 bytes.

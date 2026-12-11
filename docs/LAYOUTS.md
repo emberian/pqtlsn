@@ -2,7 +2,7 @@
 
 sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.
 
-Generated from `crates/pqtlsn-sol-wire` by
+Generated from `sol/wire` by
 
 ```sh
 cargo run -q -p pqtlsn-sol-wire --example layouts > docs/LAYOUTS.md
@@ -185,7 +185,7 @@ Length: 164 bytes.
 
 ## Instructions
 
-The first data byte is the tag. Account lists are in the doc comment of each tag in `crates/pqtlsn-sol-wire/src/ix.rs`; build instructions with the encoders there (and the client's `Ix`), never by hand. A retired tag is never reused.
+The first data byte is the tag. Account lists are in the doc comment of each tag in `sol/wire/src/ix.rs`; build instructions with the encoders there (and the client's `Ix`), never by hand. A retired tag is never reused.
 
 | instruction | tag |
 |---|---:|

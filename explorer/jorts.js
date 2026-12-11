@@ -1,4 +1,4 @@
-// The Jorts Everyday80 verifier (`crates/pqtlsn-sol-wire/src/jorts.rs`, which the program runs), so
+// The Jorts Everyday80 verifier (`sol/wire/src/jorts.rs`, which the program runs), so
 // a seat's release signature is checked here as the chain checked it: over Keccak-256 of the
 // release message, which names the response commitment R and the record count.
 

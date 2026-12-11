@@ -128,7 +128,7 @@ fn outdated_quote_is_refused_for_its_tcb() {
 /// held layout: four platform levels, the advisories of each, both TDX module identities.
 #[test]
 fn intels_current_tcb_info_parses_with_its_advisories() {
-    let served = include_str!("../../../sol/client/tests/data/pcs-2026-12-10/tcb.json");
+    let served = include_str!("../../client/tests/data/pcs-2026-12-10/tcb.json");
     let doc = served.strip_prefix("{\"tcbInfo\":").unwrap();
     let doc = &doc[..doc.rfind(",\"signature\":\"").unwrap()];
     let mut t = [0u8; collateral::tcb_info::LEN];
