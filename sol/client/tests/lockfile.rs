@@ -2,8 +2,9 @@
 //! both programs built for SBF v3 against the base program id `[0x9d; 32]`
 //! (`SOL_PQTLSN_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz cargo-build-sbf --arch v3
 //! --sbf-out-dir ../target/deploy/litesvm` in each, as `.github/workflows/ci.yml` builds them), a
-//! DREGG-shaped mint, and FULFILLED sol-pqtlsn request accounts placed at their addresses (the
-//! sentry's reading checks are its own tests'; what is tested here is what the readings do to an
+//! DREGG-shaped mint, and FULFILLED sol-pqtlsn request accounts placed at their addresses, with
+//! the base program's attestation records of attested seats placed beside them (the sentry's
+//! reading checks are its own tests'; what is tested here is what the readings do to an
 //! attestation and who is paid). The subject is this repository's example consumer, loaded as an upgradeable program.
 
 mod common;
@@ -15,10 +16,13 @@ use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_lockfile_attestation::{self as la, layout as L, View};
 use pqtlsn_registry_sentry as rs;
 use pqtlsn_sol_client::lockfile::{self as lf, AttIx, Entry, Lock};
+use pqtlsn_sol_client::sentry::{Lists, SentryIx};
 use pqtlsn_sol_client::{pda, program_data, token, DREGG_MINT_MAINNET, SYSTEM, TOKEN_2022};
 use pqtlsn_sol_extract::{TYPE_BOOL, TYPE_STRING};
 use pqtlsn_sol_seat::soltx;
+use pqtlsn_sol_wire::accept::Floors;
 use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
 use solana_keypair::Keypair;
 use std::path::PathBuf;
 
@@ -30,6 +34,10 @@ const DEADLINE: u64 = 5_000;
 const CREATED: &[u8] = b"2024-11-11T21:04:04.377510Z";
 const OSV_HOST: &[u8] = b"api.osv.dev";
 const OSV_SPKI: [u8; 32] = [0x05; 32];
+/// The measurement of the seat image both sentries accept attested seats by.
+const MEASURED: [u8; 32] = [0x6d; 32];
+/// The floors they take it at: evaluation 17 or later, SWHardeningNeeded included.
+const FLOORS: Floors = Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 };
 
 fn so(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../target/deploy/litesvm/{name}.so"))
@@ -57,7 +65,16 @@ struct World {
     payer_token: Address,
     /// The subject: the example consumer, upgradeable, the payer its upgrade authority.
     subject: Address,
+    /// Seat addresses, by index: the first `listed` are the ones the sentries and (by default)
+    /// attestations list by address; later ones are seats nobody listed (attested ones among them,
+    /// `attested_seat`).
     seats: Vec<Address>,
+    listed: usize,
+    /// What an attestation `attest` creates accepts beside the listed seats.
+    measurements: Vec<[u8; 32]>,
+    provers: Vec<Address>,
+    /// The submitter of the readings made from now on (`None`: the requester, proving itself).
+    prover: Option<Address>,
     nonce: u64,
     /// A sentry of source OSV (another admin's), with the same seats.
     osv_sentry: Address,
@@ -112,44 +129,65 @@ impl World {
             sol: [0x9d; 32],
             sentry_program,
             sentry,
-            att_ix: AttIx { program: lockfile_program, mint },
+            att_ix: AttIx { program: lockfile_program, mint, base: [0x9d; 32] },
             admin,
             payer,
             payer_token,
             subject,
             seats,
+            listed: 3,
+            measurements: vec![],
+            provers: vec![],
+            prover: None,
             nonce: 1,
             osv_sentry: [0; 32],
             watch: lf::Watch::default(),
         };
-        let mut d = vec![0u8];
-        d.push(rs::SOURCE_CRATES_IO);
-        d.push(HOST.len() as u8);
-        d.extend(HOST);
-        d.extend(3600u32.to_le_bytes());
-        d.push(1);
-        d.extend(SPKI);
-        d.push(w.seats.len() as u8);
-        w.seats.clone().iter().for_each(|s| d.extend(s));
-        let accounts = vec![AccountMeta::writable_signer(w.admin.pubkey()), AccountMeta::writable(sentry), AccountMeta::readonly(SYSTEM)];
+        // Both sentries accept the three seats by address, and any attested seat running MEASURED.
+        let lists = Lists { seats: w.seats.clone(), measurements: vec![MEASURED], floors: FLOORS, provers: vec![] };
+        let terms = pqtlsn_sol_client::sentry::terms(3600, &[SPKI], &lists).unwrap();
         let admin = w.admin.insecure_clone();
-        w.send(&[Instruction { program: sentry_program, accounts, data: d.clone() }], &admin, &[]).unwrap();
+        let six = w.sentry_ix();
+        w.send(&[six.init(admin.pubkey(), rs::SOURCE_CRATES_IO, HOST, &terms)], &admin, &[]).unwrap();
         // The OSV sentry: another creator, source OSV, OSV's name and key.
         let osv_admin = Keypair::new();
         w.svm.airdrop(&osv_admin.pubkey(), 1_000_000_000).unwrap();
         w.osv_sentry = pda(&[rs::layout::sentry::SEED, &osv_admin.pubkey()], &sentry_program);
-        let mut d = vec![0u8];
-        d.push(rs::SOURCE_OSV);
-        d.push(OSV_HOST.len() as u8);
-        d.extend(OSV_HOST);
-        d.extend(3600u32.to_le_bytes());
-        d.push(1);
-        d.extend(OSV_SPKI);
-        d.push(w.seats.len() as u8);
-        w.seats.clone().iter().for_each(|s| d.extend(s));
-        let accounts = vec![AccountMeta::writable_signer(osv_admin.pubkey()), AccountMeta::writable(w.osv_sentry), AccountMeta::readonly(SYSTEM)];
-        w.send(&[Instruction { program: sentry_program, accounts, data: d }], &osv_admin, &[]).unwrap();
+        let terms = pqtlsn_sol_client::sentry::terms(3600, &[OSV_SPKI], &lists).unwrap();
+        w.send(&[six.init(osv_admin.pubkey(), rs::SOURCE_OSV, OSV_HOST, &terms)], &osv_admin, &[]).unwrap();
         w
+    }
+
+    fn sentry_ix(&self) -> SentryIx {
+        SentryIx { program: self.sentry_program, base: self.sol }
+    }
+
+    /// A new seat nobody lists, attested: the base program's attestation record of it placed at
+    /// its address, running `measurement`, appraised at evaluation `eval`, under Intel's root (the
+    /// root of a base program at any id but the test-root one). Its index in `seats`.
+    fn attested_seat(&mut self, measurement: [u8; 32], eval: u32) -> usize {
+        let seat = unique();
+        let (rec, bump) = soltx::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &seat], &self.sol).unwrap();
+        let mut a = vec![0u8; at::LEN];
+        a[..8].copy_from_slice(&at::MAGIC);
+        a[at::SEAT..at::SEAT + 32].copy_from_slice(&seat);
+        a[at::PLATFORM] = PLATFORM_TDX;
+        a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+        a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&measurement);
+        a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+        a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+        a[at::BUMP] = bump;
+        self.svm.set_account(rec, account(&self.sol, 10_000_000, a)).unwrap();
+        self.seats.push(seat);
+        self.seats.len() - 1
+    }
+
+    /// The crates.io sentry's admin replaces its terms with `lists`.
+    fn set_terms(&mut self, lists: &Lists) -> Result<u64, String> {
+        let terms = pqtlsn_sol_client::sentry::terms(3600, &[SPKI], lists)?;
+        let admin = self.admin.insecure_clone();
+        let ix = self.sentry_ix().set_terms(admin.pubkey(), &terms);
+        self.send(&[ix], &admin, &[])
     }
 
     fn send(&mut self, ixs: &[Instruction], fee_payer: &Keypair, extra: &[&Keypair]) -> Result<u64, String> {
@@ -224,6 +262,7 @@ impl World {
         d[rq::N_QUERIES] = n as u8;
         d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
         d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester);
+        d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&self.prover.unwrap_or(*requester));
         d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&self.seats[seat]);
         let sid = pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
@@ -270,6 +309,7 @@ impl World {
         d[rq::N_QUERIES] = 1;
         d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
         d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester);
+        d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&self.prover.unwrap_or(*requester));
         d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&self.seats[seat]);
         let sid = pqtlsn_wire::digest::server_id(&Keccak256, OSV_HOST, &OSV_SPKI).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid);
@@ -297,7 +337,8 @@ impl World {
         let stranger = Keypair::new();
         self.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
         let source = if kind == la::ADVISORY { self.osv_sentry } else { self.sentry };
-        self.send(&[self.att_ix.flag(stranger.pubkey(), att, index, kind, source, request, tokens)], &stranger, &[])
+        let seat: Address = self.svm.get_account(&request).unwrap().data[rq::SEAT..rq::SEAT + 32].try_into().unwrap();
+        self.send(&[self.att_ix.flag(stranger.pubkey(), att, index, kind, source, request, seat, tokens)], &stranger, &[])
     }
 
     /// `Record` with the seat's reading kept, `keeper` sending and paying; the seat reading's address.
@@ -314,16 +355,8 @@ impl World {
         let req = self.fulfilled(krate, version, seat, checksum, requester);
         let art = self.artifact(krate, version);
         let sr = lf::seat_reading(&self.sentry_program, &art, &self.seats[seat]);
-        let accounts = vec![
-            AccountMeta::readonly_signer(keeper.pubkey()),
-            AccountMeta::readonly(self.sentry),
-            AccountMeta::writable(art),
-            AccountMeta::readonly(req),
-            AccountMeta::writable_signer(keeper.pubkey()),
-            AccountMeta::writable(sr),
-            AccountMeta::readonly(SYSTEM),
-        ];
-        let cu = self.send(&[Instruction { program: self.sentry_program, accounts, data: vec![3] }], keeper, &[])?;
+        let ix = self.sentry_ix().record(keeper.pubkey(), self.sentry, art, req, self.seats[seat], true);
+        let cu = self.send(&[ix], keeper, &[])?;
         println!("record with the seat's reading {cu} CU");
         Ok(sr)
     }
@@ -331,7 +364,7 @@ impl World {
     /// Create and post `lock`, the payer signing as the subject's upgrade authority when `signed`.
     fn attest(&mut self, lock: &Lock, quorum: u8, signed: bool) -> Result<Address, String> {
         let att = Keypair::new();
-        let len = AttIx::account_len(lock);
+        let len = AttIx::account_len(lock, quorum);
         let lamports = self.svm.minimum_balance_for_rent_exemption(len);
         let p = self.payer.pubkey();
         let mut alloc = vec![0u8; 4];
@@ -340,9 +373,14 @@ impl World {
         alloc.extend(self.att_ix.program);
         let create_account =
             Instruction { program: SYSTEM, accounts: vec![AccountMeta::writable_signer(p), AccountMeta::writable_signer(att.pubkey())], data: alloc };
-        let seats = self.seats.clone();
-        let terms = lf::Terms { subject: self.subject, quorum, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE, watch: self.watch };
-        let create = self.att_ix.create(p, att.pubkey(), self.sentry, program_data(&self.subject), signed.then_some(p), &terms, lock);
+        let lists = Lists {
+            seats: self.seats[..self.listed.min(self.seats.len())].to_vec(),
+            measurements: self.measurements.clone(),
+            floors: FLOORS,
+            provers: self.provers.clone(),
+        };
+        let terms = lf::Terms { subject: self.subject, quorum, lists: &lists, bounty: BOUNTY, deadline_slots: DEADLINE, watch: self.watch };
+        let create = self.att_ix.create(p, att.pubkey(), self.sentry, program_data(&self.subject), signed.then_some(p), &terms, lock)?;
         let payer = self.payer.insecure_clone();
         let create_cu = self.send(&[create_account, create], &payer, &[&att])?;
         let mut post_cu = 0;
@@ -398,17 +436,15 @@ fn the_sentry_keeps_each_seats_first_reading_and_its_requester() {
     let req = w.fulfilled("log", "0.4.10", 0, &[0xb2; 32], &requester);
     let art = w.artifact("log", "0.4.10");
     let wrong = lf::seat_reading(&w.sentry_program, &art, &w.seats[2]);
-    let accounts = vec![
-        AccountMeta::readonly_signer(keeper.pubkey()),
-        AccountMeta::readonly(w.sentry),
-        AccountMeta::writable(art),
-        AccountMeta::readonly(req),
-        AccountMeta::writable_signer(keeper.pubkey()),
-        AccountMeta::writable(wrong),
-        AccountMeta::readonly(SYSTEM),
-    ];
-    let e = w.send(&[Instruction { program: w.sentry_program, accounts, data: vec![3] }], &keeper, &[]).unwrap_err();
+    let mut ix = w.sentry_ix().record(keeper.pubkey(), w.sentry, art, req, w.seats[0], true);
+    ix.accounts[6] = AccountMeta::writable(wrong);
+    let e = w.send(&[ix], &keeper, &[]).unwrap_err();
     assert!(e.contains("InvalidSeeds"), "{e}");
+    // The seat's attestation account must be the one at its address, whether it exists or not:
+    // nobody records a reading with an attested seat's record left out.
+    let mut ix = w.sentry_ix().record(keeper.pubkey(), w.sentry, art, req, w.seats[0], true);
+    ix.accounts[4] = AccountMeta::readonly(unique());
+    assert_eq!(code(&w.send(&[ix], &keeper, &[]).unwrap_err()), rs::refuse::ACCOUNT);
 }
 
 #[test]
@@ -495,7 +531,10 @@ fn a_seat_naming_another_checksum_fails_it_with_both_sides_and_the_rest_returns(
     assert_eq!(v.state(), la::FAILED);
     assert_eq!(v.entry(2).unwrap().checksum, [0xc3; 32]);
     assert_eq!(v.a32(L::FAIL_ADDRESS), bad);
-    assert_eq!(rs::SeatReading::from_bytes(&d[L::FAIL_READING..L::OSV_SENTRY]).unwrap().reading.checksum, [0xee; 32]);
+    assert_eq!(
+        rs::SeatReading::from_bytes(&d[L::FAIL_READING..L::FAIL_READING + rs::layout::seat_reading::LEN]).unwrap().reading.checksum,
+        [0xee; 32]
+    );
     // A seat that agrees cannot clear it.
     let agree = w.record(&k, "serde", "1.0.215", 2, &[0xc3; 32], &k.pubkey()).unwrap();
     assert_eq!(code(&w.fill(att, agree, t, 2).unwrap_err()), la::refuse::STATE);
@@ -605,7 +644,7 @@ fn create_refuses_a_subject_that_is_not_the_program_and_a_seal_before_every_entr
     // Posting only part of the lockfile.
     let lock = lock3();
     let att = Keypair::new();
-    let len = AttIx::account_len(&lock);
+    let len = AttIx::account_len(&lock, 1);
     let lamports = w.svm.minimum_balance_for_rent_exemption(len);
     let p = w.payer.pubkey();
     let mut alloc = vec![0u8; 4];
@@ -614,9 +653,9 @@ fn create_refuses_a_subject_that_is_not_the_program_and_a_seal_before_every_entr
     alloc.extend(w.att_ix.program);
     let create_account =
         Instruction { program: SYSTEM, accounts: vec![AccountMeta::writable_signer(p), AccountMeta::writable_signer(att.pubkey())], data: alloc };
-    let seats = w.seats.clone();
-    let terms = lf::Terms { subject: w.subject, quorum: 1, seats: &seats, bounty: BOUNTY, deadline_slots: DEADLINE, watch: lf::Watch::default() };
-    let create = w.att_ix.create(p, att.pubkey(), w.sentry, program_data(&w.subject), None, &terms, &lock);
+    let lists = Lists { seats: w.seats.clone(), ..Lists::default() };
+    let terms = lf::Terms { subject: w.subject, quorum: 1, lists: &lists, bounty: BOUNTY, deadline_slots: DEADLINE, watch: lf::Watch::default() };
+    let create = w.att_ix.create(p, att.pubkey(), w.sentry, program_data(&w.subject), None, &terms, &lock).unwrap();
     let payer = w.payer.insecure_clone();
     w.send(&[create_account, create], &payer, &[&att]).unwrap();
     let first = Lock { entries: lock.entries[..2].to_vec(), ..Lock::default() };
@@ -635,7 +674,7 @@ fn a_real_lockfile_is_posted_sealed_and_filled_and_measured() {
     let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")).unwrap();
     let lock = lf::parse(&text).unwrap();
     let mut w = World::new();
-    let len = AttIx::account_len(&lock);
+    let len = AttIx::account_len(&lock, 1);
     let t0 = std::time::Instant::now();
     let att = w.attest(&lock, 1, true).unwrap();
     let posts = lock.post_batches(900).len();
@@ -723,7 +762,7 @@ fn a_yank_and_an_advisory_are_flagged_their_requesters_paid_and_the_attestation_
     let f = flag_view(&w, &att, 2, la::ADVISORY);
     let fv = la::FlagView::new(&f).unwrap();
     assert_eq!((fv.confirmed(), fv.id(), fv.attestation(), fv.index()), (true, &b"RUSTSEC-2026-0009"[..], att, 2));
-    assert_eq!(fv.evidence(2).map(|e| (e.0, e.1, e.2)), Some((adv, r2, NOW as u64 - 50)));
+    assert_eq!(fv.evidence(0).map(|e| (e.seat, e.request, e.requester, e.date)), Some((w.seats[2], adv, r2, NOW as u64 - 50)));
     let listed: Vec<_> = (0..3u16)
         .flat_map(|i| [la::YANKED, la::ADVISORY].map(|k| (i, k)))
         .filter(|&(i, k)| w.svm.get_account(&w.att_ix.flag_address(&att, i, k)).is_some_and(|a| raw(&a.owner) == w.att_ix.program))
@@ -762,7 +801,7 @@ fn a_flag_is_tied_to_the_entry_by_the_template_and_to_the_sources_keys_and_seats
     // A crates.io reading as an advisory, through the crates.io sentry: not the OSV sentry.
     let s = Keypair::new();
     w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
-    let ix = w.att_ix.flag(s.pubkey(), att, 1, la::ADVISORY, w.sentry, yank, &[t]);
+    let ix = w.att_ix.flag(s.pubkey(), att, 1, la::ADVISORY, w.sentry, yank, w.seats[1], &[t]);
     assert_eq!(code(&w.send(&[ix], &s, &[]).unwrap_err()), la::refuse::SENTRY);
     // An OSV reading offered as a yank.
     let adv = w.osv("log", "0.4.10", 1, &r, Some(b"RUSTSEC-2026-0009"), NOW as u64 - 5);
@@ -812,4 +851,172 @@ fn the_watch_pool_stays_for_keepers_until_the_watch_ends() {
     assert_eq!(balance(&w.svm, &w.payer_token) - before, POOL - FLAG_BOUNTY);
     w.send(&[w.att_ix.close(payer.pubkey(), att, w.payer_token)], &payer, &[]).unwrap();
     assert!(w.svm.get_account(&w.att_ix.flag_address(&att, 1, la::YANKED)).is_some(), "flags outlive the attestation");
+}
+
+// --- seats accepted by measurement, provers, and the brake -----------------------------------
+
+/// A keeper with a DREGG account; both.
+fn keeper(w: &mut World) -> (Keypair, Address) {
+    let k = Keypair::new();
+    w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
+    let t = token_acct(&mut w.svm, &k.pubkey(), 0);
+    (k, t)
+}
+
+/// The seat reading at `sr`.
+fn seat_reading(w: &World, sr: &Address) -> rs::SeatReading {
+    rs::SeatReading::from_bytes(&w.svm.get_account(sr).unwrap().data).unwrap()
+}
+
+/// The goal: a seat nobody ever listed by address, attested under a listed measurement, has its
+/// reading recorded by the sentry (its appraisal kept beside it) and counted by an attestation
+/// that lists the measurement, and the reading's requester is paid the bounty. The same TD
+/// rebooted is a new seat at a new address with a new record: its readings count the same way,
+/// with no list edited anywhere. A seat reading's rent goes back to whoever paid it, and to nobody
+/// else.
+#[test]
+fn an_attested_seat_nobody_listed_counts_and_is_paid_and_its_reboot_needs_no_edit() {
+    let mut w = World::new();
+    w.measurements = vec![MEASURED];
+    let lock = lock3();
+    let att = w.attest(&lock, 1, false).unwrap();
+    w.seal(att).unwrap();
+    let (k, t) = keeper(&mut w);
+    let sentry_before = w.svm.get_account(&w.sentry).unwrap().data;
+    let x = w.attested_seat(MEASURED, 17);
+    let sr = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
+    let got = seat_reading(&w, &sr);
+    assert_eq!((got.reading.seat, got.reading.appraisal.map(|a| (a.measurement, a.tcb_eval))), (w.seats[x], Some((MEASURED, 17))));
+    w.fill(att, sr, t, 0).unwrap();
+    assert_eq!(balance(&w.svm, &t), BOUNTY, "the reading's requester is paid");
+    // Rebooted: a new seat, a new record, the same measurement; nobody edits anything.
+    let y = w.attested_seat(MEASURED, 17);
+    assert_ne!(w.seats[x], w.seats[y]);
+    let sr2 = w.record(&k, "log", "0.4.10", y, &[0xb2; 32], &k.pubkey()).unwrap();
+    w.fill(att, sr2, t, 1).unwrap();
+    assert_eq!(balance(&w.svm, &t), 2 * BOUNTY);
+    assert_eq!(w.svm.get_account(&w.sentry).unwrap().data, sentry_before, "the sentry's terms were never edited");
+    let d = w.view(&att);
+    let v = View::new(&d).unwrap();
+    assert_eq!((v.entry(0).unwrap().counted, v.entry(1).unwrap().counted), (&w.seats[x][..], &w.seats[y][..]), "each seat counted as itself");
+    // The seat reading's rent: its payer takes it back; anyone else is refused.
+    let six = w.sentry_ix();
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    assert_eq!(code(&w.send(&[six.close_reading(stranger.pubkey(), sr)], &stranger, &[]).unwrap_err()), rs::refuse::NOT_PAYER);
+    let (before, rent) = (w.svm.get_balance(&k.pubkey()).unwrap(), w.svm.get_balance(&sr).unwrap());
+    w.send(&[six.close_reading(k.pubkey(), sr)], &k, &[]).unwrap();
+    assert_eq!(w.svm.get_balance(&k.pubkey()).unwrap(), before + rent - 5_000);
+    assert_eq!(View::new(&w.view(&att)).unwrap().entry(0).unwrap().counted, &w.seats[x][..], "what was counted stays counted");
+}
+
+/// An attested seat running a measurement the sentry does not list is refused, and one appraised
+/// below its floors; an attestation refuses a reading the sentry took by a measurement the
+/// attestation does not list.
+#[test]
+fn an_unlisted_measurement_is_refused() {
+    let mut w = World::new();
+    let (k, t) = keeper(&mut w);
+    let other = w.attested_seat([0x6e; 32], 17);
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", other, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::MEASUREMENT);
+    let low = w.attested_seat(MEASURED, 16);
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", low, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::FLOOR);
+    let never = w.seats.len();
+    w.seats.push(unique());
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", never, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::SEAT, "not attested at all");
+    // The sentry takes MEASURED; an attestation listing another measurement does not.
+    w.measurements = vec![[0x6f; 32]];
+    let att = w.attest(&lock3(), 1, false).unwrap();
+    w.seal(att).unwrap();
+    let x = w.attested_seat(MEASURED, 17);
+    let sr = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, sr, t, 0).unwrap_err()), la::refuse::MEASUREMENT);
+    assert_eq!(balance(&w.svm, &t), 0);
+}
+
+/// Terms that list provers take a reading only if its request's submitter is one of them: the
+/// sentry's, and an attestation's, fixed at its creation.
+#[test]
+fn a_prover_list_refuses_another_submitter() {
+    let mut w = World::new();
+    let (k, t) = keeper(&mut w);
+    let p = unique();
+    let lists = Lists { seats: w.seats[..3].to_vec(), measurements: vec![MEASURED], floors: FLOORS, provers: vec![p] };
+    w.set_terms(&lists).unwrap();
+    let x = w.attested_seat(MEASURED, 17);
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::PROVER, "the keeper proved it");
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", 0, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::PROVER, "a listed seat too");
+    w.prover = Some(p);
+    let sr = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
+    assert_eq!(seat_reading(&w, &sr).reading.submitter, p);
+    // An attestation listing another prover refuses that reading; one listing `p` counts it.
+    w.measurements = vec![MEASURED];
+    w.provers = vec![unique()];
+    let att = w.attest(&lock3(), 1, false).unwrap();
+    w.seal(att).unwrap();
+    assert_eq!(code(&w.fill(att, sr, t, 0).unwrap_err()), la::refuse::PROVER);
+    w.provers = vec![p];
+    let att = w.attest(&lock3(), 1, false).unwrap();
+    w.seal(att).unwrap();
+    w.fill(att, sr, t, 0).unwrap();
+    assert_eq!(balance(&w.svm, &t), BOUNTY);
+}
+
+/// Two attested seats running one listed measurement are two seats: each counts toward a quorum
+/// of two, and each reading's requester is paid. The same seat does not count twice.
+#[test]
+fn two_attested_seats_each_count_toward_a_quorum_of_two() {
+    let mut w = World::new();
+    w.listed = 0;
+    w.measurements = vec![MEASURED];
+    let lock = Lock { entries: vec![entry("serde", "1.0.215", 0xc3)], ..Lock::default() };
+    let att = w.attest(&lock, 2, false).unwrap();
+    w.seal(att).unwrap();
+    let ((k1, t1), (k2, t2)) = (keeper(&mut w), keeper(&mut w));
+    let (a, b) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 20));
+    let sa = w.record(&k1, "serde", "1.0.215", a, &[0xc3; 32], &k1.pubkey()).unwrap();
+    w.fill(att, sa, t1, 0).unwrap();
+    assert_eq!(code(&w.fill(att, sa, t1, 0).unwrap_err()), la::refuse::COUNTED);
+    assert_eq!(View::new(&w.view(&att)).unwrap().state(), la::OPEN, "one seat of two");
+    let sb = w.record(&k2, "serde", "1.0.215", b, &[0xc3; 32], &k2.pubkey()).unwrap();
+    w.fill(att, sb, t2, 0).unwrap();
+    let d = w.view(&att);
+    let v = View::new(&d).unwrap();
+    assert_eq!(v.state(), la::COMPLETE);
+    assert_eq!(v.entry(0).unwrap().counted, &[w.seats[a], w.seats[b]].concat()[..]);
+    assert_eq!((balance(&w.svm, &t1), balance(&w.svm, &t2)), (BOUNTY, BOUNTY));
+}
+
+/// The brake: the sentry's admin removes the measurement (or raises a floor). New readings from
+/// seats running it are refused, old and new seats alike; what was recorded stays, and still
+/// counts for an attestation whose own lists name the measurement.
+#[test]
+fn removing_the_measurement_stops_new_readings_and_keeps_old_ones() {
+    let mut w = World::new();
+    let (k, t) = keeper(&mut w);
+    let x = w.attested_seat(MEASURED, 17);
+    let old = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
+    // A floor raised above the seat's appraisal stops it.
+    w.set_terms(&Lists {
+        seats: w.seats[..3].to_vec(),
+        measurements: vec![MEASURED],
+        floors: Floors { min_tcb_eval: 18, ..FLOORS },
+        provers: vec![],
+    })
+    .unwrap();
+    assert_eq!(code(&w.record(&k, "log", "0.4.10", x, &[0xb2; 32], &k.pubkey()).unwrap_err()), rs::refuse::FLOOR);
+    // The measurement removed: no seat running it records, a new one included.
+    w.set_terms(&Lists { seats: w.seats[..3].to_vec(), ..Lists::default() }).unwrap();
+    assert_eq!(code(&w.record(&k, "log", "0.4.10", x, &[0xb2; 32], &k.pubkey()).unwrap_err()), rs::refuse::MEASUREMENT);
+    let y = w.attested_seat(MEASURED, 17);
+    assert_eq!(code(&w.record(&k, "log", "0.4.10", y, &[0xb2; 32], &k.pubkey()).unwrap_err()), rs::refuse::MEASUREMENT);
+    // What was recorded stays: the artifact's history and the seat's reading, appraisal and all.
+    let art = w.svm.get_account(&w.artifact("anyhow", "1.0.93")).unwrap().data;
+    assert_eq!(rs::History::read(&art).unwrap().first.seat, w.seats[x]);
+    assert_eq!(seat_reading(&w, &old).reading.appraisal.map(|a| a.measurement), Some(MEASURED));
+    w.measurements = vec![MEASURED];
+    let att = w.attest(&lock3(), 1, false).unwrap();
+    w.seal(att).unwrap();
+    w.fill(att, old, t, 0).unwrap();
+    assert_eq!(balance(&w.svm, &t), BOUNTY, "an attestation's own lists decide what it counts");
 }

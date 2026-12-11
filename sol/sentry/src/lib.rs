@@ -440,7 +440,7 @@ pub struct Reading {
 }
 
 impl Reading {
-    pub const LEN: usize = 5 * 32 + 3 * 8 + 4 + 4 + 8 + 32;
+    pub const LEN: usize = 5 * 32 + 3 * 8 + 3 + 4 + 8 + 32;
 
     #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
@@ -457,9 +457,9 @@ impl Reading {
         if let Some(a) = &self.appraisal {
             o[185] = 1;
             o[186] = a.status;
-            o[188..192].copy_from_slice(&a.tcb_eval.to_le_bytes());
-            o[192..200].copy_from_slice(&a.tcb_date.to_le_bytes());
-            o[200..232].copy_from_slice(&a.measurement);
+            o[187..191].copy_from_slice(&a.tcb_eval.to_le_bytes());
+            o[191..199].copy_from_slice(&a.tcb_date.to_le_bytes());
+            o[199..231].copy_from_slice(&a.measurement);
         }
         o
     }
@@ -480,9 +480,9 @@ impl Reading {
             slot: u64_at(176),
             yanked: b[184] != 0,
             appraisal: (b[185] != 0).then(|| Appraisal {
-                measurement: a32(200),
-                tcb_date: u64_at(192) as i64,
-                tcb_eval: u32::from_le_bytes(b[188..192].try_into().unwrap_or([0; 4])),
+                measurement: a32(199),
+                tcb_date: u64_at(191) as i64,
+                tcb_eval: u32::from_le_bytes(b[187..191].try_into().unwrap_or([0; 4])),
                 status: b[186],
             }),
         })

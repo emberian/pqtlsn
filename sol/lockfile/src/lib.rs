@@ -62,7 +62,7 @@ use pqtlsn_wire::Keccak;
 /// The attestation's layout: a head, `n_entries` entries of [`entry::len`]`(quorum)` bytes, then
 /// the names.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQLKATT2";
+    pub const MAGIC: [u8; 8] = *b"PQLKATT3";
     /// The program attested about.
     pub const SUBJECT: usize = 8; // 32
     /// Who created it and paid; the deposit's remainder and the rent return to it.
@@ -126,7 +126,7 @@ pub mod layout {
     pub const FAIL_READING: usize = BOUNTY + 64;
     /// The sentry of source OSV whose keys an [`crate::ADVISORY`] flag's reading must be under
     /// (zero: advisories are not flagged).
-    pub const OSV_SENTRY: usize = FAIL_READING + pqtlsn_registry_sentry::layout::seat_reading::LEN; // 32
+    pub const OSV_SENTRY: usize = (FAIL_READING + pqtlsn_registry_sentry::layout::seat_reading::LEN).next_multiple_of(8); // 32
     /// DREGG base units per counted reading of a flag's first confirmation.
     pub const FLAG_BOUNTY: usize = OSV_SENTRY + 32; // u64
     /// What the payer deposits at `Seal` for flags.
@@ -152,7 +152,7 @@ pub mod layout {
 
     /// A flag: `["flag", attestation, index u16 le, kind u8]`, this program's.
     pub mod flag {
-        pub const MAGIC: [u8; 8] = *b"PQLKFLG1";
+        pub const MAGIC: [u8; 8] = *b"PQLKFLG2";
         pub const ATTESTATION: usize = 8; // 32
         pub const INDEX: usize = 40; // u16
         /// [`crate::YANKED`] or [`crate::ADVISORY`].

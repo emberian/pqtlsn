@@ -14,7 +14,7 @@ use pqtlsn_sol_wire::{accept::Accept, account};
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
-pinocchio::program_entrypoint!(process, 7);
+pinocchio::program_entrypoint!(process, 8);
 
 /// The sol-pqtlsn deployment whose requests are readings.
 const BASE: Address = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);

@@ -152,8 +152,13 @@ impl W {
 
     /// One v1 transaction of `ixs`, paid and signed by `payer` alone.
     fn send_as(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, (u64, String)> {
+        self.send_signed(label, ixs, &[payer])
+    }
+
+    /// [`W::send_as`] signed by `signers`, the first paying.
+    fn send_signed(&mut self, label: &str, ixs: &[Instruction], signers: &[&Keypair]) -> Result<u64, (u64, String)> {
         self.svm.expire_blockhash();
-        let tx = v1_tx(ixs, &[payer], self.svm.latest_blockhash()).map_err(|e| (0, e))?;
+        let tx = v1_tx(ixs, signers, self.svm.latest_blockhash()).map_err(|e| (0, e))?;
         let bytes = wincode::serialize(&tx).unwrap().len();
         match self.svm.send_transaction(tx) {
             Ok(m) => {
@@ -1474,4 +1479,148 @@ fn test_pki_an_attested_answer_outlives_its_seat() {
         assert_eq!(w.price(&c), (42_100, ANSWER_DATE as u64));
         w.print();
     }
+}
+
+// --- The watchtower takes an attested seat nobody listed ------------------------------------------
+
+/// The registry sentry and the lockfile attestation built for the test-root program id
+/// (`.github/workflows/ci.yml`, the attest-test builds), loaded at ids of their own.
+const SENTRY_ID: Address = [0x5e; 32];
+const LOCKFILE_ID: Address = [0x1f; 32];
+const CRATES_IO: &[u8] = b"crates.io";
+/// The `.crate` checksum of the reading.
+const SUM: [u8; 32] = [0xc3; 32];
+
+/// crates.io's answer for serde 1.0.215, dated as [`answer`] is.
+fn crates_io_answer() -> Vec<u8> {
+    let body = format!(
+        "{{\"version\":{{\"crate\":\"serde\",\"num\":\"1.0.215\",\"checksum\":\"{}\",\"created_at\":\"2024-11-11T21:04:04.377510Z\",\"yanked\":false}}}}",
+        pqtlsn_crypto::hex(&SUM)
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nDate: Mon, 16 Jun 2025 15:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The goal, on the real base program: a TD seat that nobody ever listed by address registers its
+/// quote, a requester asks it for crates.io's serde 1.0.215 (proving itself), the seat endorses
+/// and releases, and the reading is FULFILLED. The registry sentry, whose terms list only the
+/// measurement, records it with the seat's appraisal; a lockfile attestation that lists only the
+/// measurement counts it and pays its bounty to the requester; `Settle` pays the seat's owner its
+/// fee. No account anywhere names the seat before it answered.
+#[test]
+fn test_pki_a_seat_nobody_listed_serves_the_watchtower_by_its_measurement_and_is_paid() {
+    use pqtlsn_lockfile_attestation as la;
+    use pqtlsn_registry_sentry as rs;
+    use pqtlsn_sol_client::lockfile::{self as lf, AttIx, Entry, Lock};
+    use pqtlsn_sol_client::sentry::{Lists, SentryIx};
+    let (mut w, spec) = test_world();
+    let m = measurement_of(&spec);
+    let me = w.owner.pubkey();
+    let mint = w.ix.mint;
+    w.put(mint, token::mint(&mint, 10_000_000_000));
+    w.put(w.ix.builder_token(), token::associated_account(&mint, &w.ix.builder, 0));
+    for (id, var, file) in [
+        (SENTRY_ID, "SOL_PQTLSN_SENTRY_SO", "pqtlsn_registry_sentry_attest_test.so"),
+        (LOCKFILE_ID, "SOL_PQTLSN_LOCKFILE_SO", "pqtlsn_lockfile_attestation_attest_test.so"),
+    ] {
+        w.svm
+            .add_program_from_file(id, so(var, file))
+            .unwrap_or_else(|e| panic!("{file}: {e:?} (the attest-test build of .github/workflows/ci.yml)"));
+    }
+    // The sentry: crates.io under one pinned key; seats by measurement only, no seat named.
+    let six = SentryIx { program: SENTRY_ID, base: w.program };
+    let lists = Lists { measurements: vec![m], floors: pqtlsn_sol_wire::accept::Floors { max_status: 1, ..Default::default() }, ..Lists::default() };
+    let terms = pqtlsn_sol_client::sentry::terms(3_600, &[SPKI], &lists).unwrap();
+    w.send("sentry Init", &[six.init(me, rs::SOURCE_CRATES_IO, CRATES_IO, &terms)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let sentry = six.sentry(&me);
+
+    // A TD seat registers itself. Nobody lists it.
+    let seat = w.attested_seat(td_key(), &[0x1c; 32], &spec);
+
+    // A requester proving itself asks it: crates.io's serde 1.0.215, the sentry's template and queries.
+    let requester_token = unique();
+    w.put(requester_token, token::account(&mint, &me, 10 * SEAT_FEE));
+    let template = rs::template_digest(&Keccak256, rs::SOURCE_CRATES_IO, CRATES_IO, b"serde", b"1.0.215").unwrap();
+    let query = rs::queries(rs::SOURCE_CRATES_IO).unwrap().concat();
+    let slot = w.svm.get_sysvar::<solana_clock::Clock>().slot;
+    let c = pqtlsn_sol_wire::ix::CreateRequest {
+        nonce: 7,
+        prover_fee: 0,
+        seat_fee: SEAT_FEE,
+        deadline_slot: slot + DEADLINE_IN,
+        mode: rq::MODE_SELF,
+        shape: rq::SHAPE_JOINT,
+        prover_pay: rq::PAY_ON_ANSWER,
+        check: 0,
+        prover: [0; 32],
+        spki_sha256: SPKI,
+        server_name: CRATES_IO,
+        template,
+        template_bytes: &[],
+        url: b"https://crates.io/api/v1/crates/serde/1.0.215",
+        query: &query,
+    };
+    w.send("CreateRequest", &[w.ix.create_request(me, me, requester_token, &[seat], &c)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let req = w.ix.pdas.request(&me, 7);
+    let sats = [0x77; 32];
+    let ctx = canned::Context {
+        program_id: w.program,
+        genesis: GENESIS,
+        request_account: req,
+        submitter: me,
+        seat,
+        server_id: pqtlsn_wire::digest::server_id(&Keccak256, CRATES_IO, &SPKI).unwrap(),
+        template,
+        time_unix: w.now() as u64,
+    };
+    let s = canned::session(&ctx, sats, sats, canned::records(&canned::Spec::new(&crates_io_answer()), &sats));
+    w.commit(req, &seat, &s, td_key(), 1);
+    w.release(req, &seat, &s).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.open(req);
+    assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
+
+    // The sentry records it: the seat is accepted by its measurement, its appraisal kept.
+    w.send("sentry Track", &[six.track(me, sentry, "serde", "1.0.215")]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let art = six.artifact(&sentry, "serde", "1.0.215");
+    w.send("sentry Record", &[six.record(me, sentry, art, req, seat, true)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let sr = lf::seat_reading(&SENTRY_ID, &art, &seat);
+    let got = rs::SeatReading::from_bytes(&w.data(&sr)).unwrap();
+    assert_eq!((got.reading.seat, got.reading.checksum, got.reading.appraisal.map(|a| a.measurement)), (seat, SUM, Some(m)));
+
+    // A lockfile attestation listing only the measurement counts it; its bounty goes to the requester.
+    let aix = AttIx { program: LOCKFILE_ID, mint, base: w.program };
+    let lock = Lock { entries: vec![Entry { krate: "serde".into(), version: "1.0.215".into(), checksum: SUM }], ..Lock::default() };
+    let att = Keypair::new();
+    let len = AttIx::account_len(&lock, 1);
+    let mut alloc = vec![0u8; 4];
+    alloc.extend(w.svm.minimum_balance_for_rent_exemption(len).to_le_bytes());
+    alloc.extend((len as u64).to_le_bytes());
+    alloc.extend(LOCKFILE_ID);
+    let create_account = Instruction {
+        program: pqtlsn_sol_client::SYSTEM,
+        accounts: vec![AccountMeta::writable_signer(me), AccountMeta::writable_signer(att.pubkey())],
+        data: alloc,
+    };
+    let lt = lf::Terms { subject: SENTRY_ID, quorum: 1, lists: &lists, bounty: 1_000, deadline_slots: 5_000, watch: lf::Watch::default() };
+    let create = aix.create(me, att.pubkey(), sentry, program_data(&SENTRY_ID), None, &lt, &lock).unwrap();
+    let owner = w.owner.insecure_clone();
+    w.send_signed("lockfile Create", &[create_account, create], &[&owner, &att]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.send("lockfile Post", &[aix.post(me, att.pubkey(), &lock.post_batches(900)[0])]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.send("lockfile Seal", &[aix.seal(me, att.pubkey(), requester_token)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let before = w.balance(&requester_token);
+    w.send("lockfile Fill", &[aix.fill(att.pubkey(), sr, requester_token, 0)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(w.balance(&requester_token), before + 1_000, "the reading's requester is paid its bounty");
+    let d = w.data(&att.pubkey());
+    let v = la::View::new(&d).unwrap();
+    assert_eq!((v.state(), v.entry(0).unwrap().counted), (la::COMPLETE, &seat[..]));
+
+    // The seat's owner is paid its fee.
+    let earned = unique();
+    w.put(earned, token::account(&mint, &me, 0));
+    w.settle(req, &seat, earned, requester_token).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(w.balance(&earned), SEAT_FEE, "the attested seat, named by nobody, is paid as itself");
+    w.print();
 }

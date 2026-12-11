@@ -1152,7 +1152,8 @@ fn print_attestation(at: &Address, d: &[u8], out: &mut Out) {
     out.set("watch_until", v.u64(L::WATCH_UNTIL));
     if v.state() == la::FAILED {
         let i = u32::from_le_bytes(d[L::FAIL_ENTRY..L::FAIL_ENTRY + 4].try_into().expect("4")) as usize;
-        if let (Some(e), Some(sr)) = (v.entry(i), reg::SeatReading::from_bytes(&d[L::FAIL_READING..L::OSV_SENTRY])) {
+        if let (Some(e), Some(sr)) = (v.entry(i), reg::SeatReading::from_bytes(&d[L::FAIL_READING..L::FAIL_READING + reg::layout::seat_reading::LEN]))
+        {
             out.line(format!(
                 "  FAILED at {} {}: the lockfile says {}, seat {} read {} (request {})",
                 String::from_utf8_lossy(e.krate),

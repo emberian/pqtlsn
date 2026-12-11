@@ -58,7 +58,9 @@
 <div id="lock-summary"></div>
 <div class="form">
   <label>The program it is about (program id)<input id="subject" spellcheck="false" autocomplete="off"></label>
-  <label>Accepted seats (comma-separated)<input id="seats" spellcheck="false" autocomplete="off"></label>
+  <label>Accepted seats, by address (comma-separated)<input id="seats" spellcheck="false" autocomplete="off"></label>
+  <label>Accepted measurements: any attested seat running one counts, whoever runs it (64 hex digits, comma-separated; <a href="https://github.com/emberian/pqtlsn/blob/main/seat/image/RELEASES.json">published</a>)<input id="measurements" spellcheck="false" autocomplete="off"></label>
+  <label>Accepted provers (comma-separated; empty: anyone, and a reading is then as good as its seat alone)<input id="provers" spellcheck="false" autocomplete="off"></label>
   <label>Quorum (seats that must agree per entry)<input id="quorum" value="1" inputmode="numeric"></label>
   <label>Bounty per missing reading (DREGG)<input id="bounty" value="0"></label>
   <label>Deadline (slots after sealing; 216,000 ≈ 1 day)<input id="deadline" value="216000" inputmode="numeric"></label>

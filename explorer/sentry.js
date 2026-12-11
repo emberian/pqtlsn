@@ -5,6 +5,8 @@
 import { decode, ascii, hex, isZero, addressOrNone as addr } from "./codec.js";
 
 const magicOf = (d) => ascii(d.subarray(0, 8));
+/** An i64 field (`decode` reads only unsigned ones), as a Number. */
+const i64 = (b) => Number(new DataView(b.buffer, b.byteOffset, 8).getBigInt64(0, true));
 
 /** Every sentry account of `program`, decoded; unknown magics are counted, never decoded. */
 export async function readSentry(rpc, program, S) {
@@ -21,10 +23,14 @@ export async function readSentry(rpc, program, S) {
 }
 
 
+/** A stored reading: its request, the seat that served it (and, if that seat is attested, the
+ *  measurement and Intel appraisal its record named when the reading was recorded), its prover
+ *  (the request's submitter), the values. */
 export function readingOf(b, S) {
   const r = decode(S.reading, b);
   if (isZero(b.subarray(0, S.reading.len))) return null;
-  return { request: addr(r.request), seat: addr(r.seat), serverId: hex(r.server_id), checksum: hex(r.checksum), created: r.created, date: r.date, slot: r.slot, yanked: r.yanked === 1 };
+  const attested = r.attested === 1 ? { measurement: hex(r.measurement), status: r.status, tcbEval: r.tcb_eval, tcbDate: i64(r.tcb_date) } : null;
+  return { request: addr(r.request), seat: addr(r.seat), prover: addr(r.submitter), attested, serverId: hex(r.server_id), checksum: hex(r.checksum), created: r.created, date: r.date, slot: r.slot, yanked: r.yanked === 1 };
 }
 
 function sub(d, S, table, field) {
@@ -40,6 +46,8 @@ function sentryOf(d, S) {
     source: s.SOURCE === S.consts.SOURCE_CRATES_IO ? "crates.io" : s.SOURCE === S.consts.SOURCE_OSV ? "OSV" : `source ${s.SOURCE}`,
     name: ascii(s.NAME.subarray(0, s.NAME_LEN)),
     spkis: list(s.SPKIS, s.N_KEYS).map(hex), seats: list(s.SEATS, s.N_SEATS).map(addr),
+    measurements: list(s.MEASUREMENTS, s.N_MEASUREMENTS).map(hex), provers: list(s.PROVERS, s.N_PROVERS).map(addr),
+    floors: { maxStatus: s.MAX_STATUS, minTcbEval: s.MIN_TCB_EVAL, minTcbDate: i64(s.MIN_TCB_DATE) },
   };
 }
 
@@ -57,7 +65,7 @@ function artifactOf(d, S) {
 
 function seatReadingOf(d, S) {
   const r = decode(S.seat_reading, d);
-  return { sentry: addr(r.SENTRY), artifact: addr(r.ARTIFACT), slot: r.SLOT, requester: addr(r.REQUESTER), reading: readingOf(sub(d, S, "seat_reading", "READING"), S) };
+  return { sentry: addr(r.SENTRY), artifact: addr(r.ARTIFACT), slot: r.SLOT, requester: addr(r.REQUESTER), payer: addr(r.PAYER), reading: readingOf(sub(d, S, "seat_reading", "READING"), S) };
 }
 
 /** A publication time in nanoseconds since the epoch, as crates.io's `created_at`. */

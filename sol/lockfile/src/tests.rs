@@ -257,7 +257,10 @@ fn a_disagreeing_seat_fails_it_with_the_evidence_and_the_rest_returns() {
     let v = View::new(&d).unwrap();
     assert_eq!(u32::from_le_bytes(d[layout::FAIL_ENTRY..layout::FAIL_ENTRY + 4].try_into().unwrap()), 2);
     assert_eq!(v.a32(layout::FAIL_ADDRESS), [8; 32]);
-    assert_eq!(SeatReading::from_bytes(&d[layout::FAIL_READING..layout::OSV_SENTRY]), Some(liar));
+    assert_eq!(
+        SeatReading::from_bytes(&d[layout::FAIL_READING..layout::FAIL_READING + pqtlsn_registry_sentry::layout::seat_reading::LEN]),
+        Some(liar)
+    );
     assert_eq!(v.entry(2).unwrap().checksum, [0xc3; 32], "the lockfile's side stays");
     assert_eq!(v.u64(layout::OWED), BOUNTY);
     // More seats cannot clear it.

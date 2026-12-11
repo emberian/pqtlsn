@@ -167,6 +167,14 @@ jobs:
           (cd consumer && SOL_PQTLSN_BASE_PROGRAM=2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL \
             cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/attest-test -- --locked --ignore-rust-version)
           mv target/deploy/attest-test/pqtlsn_sol_consumer.so target/deploy/pqtlsn_sol_consumer_attest_test.so
+          # The registry sentry and the lockfile attestation reading the test-root program (the attested
+          # watchtower's end-to-end test, sol/client/tests/attest.rs), the lockfile pinning its mint.
+          for c in sentry lockfile; do
+            (cd "$c" && SOL_PQTLSN_BASE_PROGRAM=2R28yRKkPJYvzmhcDJ9QNURxy2Z4RMsMEpuZ4fRku7pL SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
+              cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/attest-test -- --locked --ignore-rust-version)
+          done
+          mv target/deploy/attest-test/pqtlsn_registry_sentry.so target/deploy/pqtlsn_registry_sentry_attest_test.so
+          mv target/deploy/attest-test/pqtlsn_lockfile_attestation.so target/deploy/pqtlsn_lockfile_attestation_attest_test.so
           # Every application program as the LiteSVM tests load it: reading the base program they
           # load at [0x9d; 32] (pqtlsn_sol_wire::deployment::BASE_PROGRAM, fixed at build).
           for c in escrow feeds/program sentry lockfile consumer; do

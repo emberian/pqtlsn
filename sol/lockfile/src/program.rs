@@ -18,7 +18,7 @@ use pqtlsn_sol_wire::account;
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
-pinocchio::program_entrypoint!(process, 17);
+pinocchio::program_entrypoint!(process, 18);
 
 /// The upgradeable BPF loader, `BPFLoaderUpgradeab1e11111111111111111111111`.
 const UPGRADEABLE_LOADER: Address = Address::new_from_array([

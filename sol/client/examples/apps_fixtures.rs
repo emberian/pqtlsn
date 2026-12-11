@@ -87,25 +87,81 @@ fn main() {
 
     // --- the lockfile attestation -------------------------------------------------------------
     let lock = lf::parse(LOCK).expect("the fixture lockfile parses");
-    let lix = AttIx { program: addr(1), mint };
+    let lix = AttIx { program: addr(1), mint, base: addr(10) };
     let (payer, att, sentry, subject, seat_a, seat_b) = (addr(2), addr(3), addr(4), addr(5), addr(6), addr(7));
     let seats = [seat_a, seat_b];
+    let lists = pqtlsn_sol_client::sentry::Lists {
+        seats: seats.to_vec(),
+        measurements: vec![[0x6d; 32]],
+        floors: pqtlsn_sol_wire::accept::Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 },
+        provers: vec![addr(11)],
+    };
     let terms = lf::Terms {
         subject,
         quorum: 2,
-        seats: &seats,
+        lists: &lists,
         bounty: 400_000_000,
         deadline_slots: 216_000,
         watch: lf::Watch { flag_bounty: 7, pool: 1_000, slots: 50_000, osv_sentry: Some(addr(8)) },
     };
-    let create = lix.create(payer, att, sentry, pqtlsn_sol_client::program_data(&subject), Some(payer), &terms, &lock);
+    let create =
+        lix.create(payer, att, sentry, pqtlsn_sol_client::program_data(&subject), Some(payer), &terms, &lock).expect("the lists are accepted");
     let posts: Vec<serde_json::Value> = lock.post_batches(900).iter().map(|b| ix_json(&lix.post(payer, att, b))).collect();
     let posts_small: Vec<String> = lock.post_batches(60).iter().map(|b| hex(b)).collect();
     let sentry_program = addr(9);
     let e0 = &lock.entries[0];
     let artifact = lf::artifact(&sentry_program, &sentry, &e0.krate, &e0.version);
     let seat_reading = lf::seat_reading(&sentry_program, &artifact, &seat_a);
-    let lockfile = serde_json::json!({
+    // An attestation as the program leaves it, through the program crate's own functions: these
+    // terms, the lock posted and sealed, its first entry counted from `seat_a` (listed) and from an
+    // attested seat nobody listed, then flagged yanked by that seat; and the two seat readings.
+    let attested = addr(12);
+    let reading_of = |seat: Address, appraisal| pqtlsn_registry_sentry::SeatReading {
+        sentry,
+        artifact,
+        key: pqtlsn_registry_sentry::artifact_key(&Keccak256, e0.krate.as_bytes(), e0.version.as_bytes()),
+        bump: 254,
+        slot: 1_200,
+        requester: payer,
+        payer,
+        reading: pqtlsn_registry_sentry::Reading {
+            request: addr(13),
+            seat,
+            server_id: [0x51; 32],
+            checksum: e0.checksum,
+            submitter: addr(11),
+            created: 1_731_359_044_377_510_000,
+            date: 1_796_930_700,
+            slot: 1_199,
+            yanked: false,
+            appraisal,
+        },
+    };
+    let ap = pqtlsn_sol_wire::accept::Appraisal { measurement: [0x6d; 32], tcb_date: 1_700_000_000, tcb_eval: 17, status: 0 };
+    let (sr_listed, sr_attested) = (reading_of(seat_a, None), reading_of(attested, Some(ap)));
+    let mut account = vec![0u8; AttIx::account_len(&lock, 2)];
+    let t = pqtlsn_lockfile_attestation::Terms::parse(&create.data[1..]).expect("the create data parses");
+    t.write(&mut account, &payer, &sentry, &sentry_program, &payer, true, 77, 254, 1_000).expect("a fresh head");
+    for b in lock.post_batches(900) {
+        pqtlsn_lockfile_attestation::post(&Keccak256, &mut account, &b).expect("posted");
+    }
+    pqtlsn_lockfile_attestation::seal(&mut account, 1_100).expect("sealed");
+    for sr in [&sr_listed, &sr_attested] {
+        pqtlsn_lockfile_attestation::fill(&Keccak256, &mut account, 0, sr, &[0x99; 32], 1_201).expect("counted");
+    }
+    let mut flag = vec![0u8; pqtlsn_lockfile_attestation::layout::flag::LEN];
+    let ev = pqtlsn_lockfile_attestation::Evidence {
+        request: addr(14),
+        seat: attested,
+        requester: payer,
+        date: 1_796_930_710,
+        slot: 1_210,
+        listed: true,
+        id: [0; pqtlsn_registry_sentry::MAX_ADVISORY_ID],
+        id_len: 0,
+    };
+    pqtlsn_lockfile_attestation::flag(&mut account, &mut flag, &att, 0, pqtlsn_lockfile_attestation::YANKED, 253, &ev, 1_211).expect("flagged");
+    let mut lockfile = serde_json::json!({
         "text": LOCK,
         "entries": lock.entries.iter().map(|e| serde_json::json!([e.krate, e.version, hex(&e.checksum)])).collect::<Vec<_>>(),
         "others": lock.others.iter().map(|(n, v, s)| serde_json::json!([n, v, s])).collect::<Vec<_>>(),
@@ -113,9 +169,10 @@ fn main() {
         "sha256": hex(&lock.sha256),
         "digest": hex(&lock.digest()),
         "heap_len": lock.heap_len(),
-        "account_len": AttIx::account_len(&lock),
+        "account_len": AttIx::account_len(&lock, 2),
         "program": b(&lix.program), "payer": b(&payer), "attestation": b(&att), "sentry": b(&sentry),
         "subject": b(&subject), "seats": seats.iter().map(b).collect::<Vec<_>>(), "osv_sentry": b(&addr(8)),
+        "measurements": [hex(&[0x6d; 32])], "provers": [b(&addr(11))], "floors": {"max_status": 1, "min_tcb_eval": 17, "min_tcb_date": 0},
         "sentry_program": b(&sentry_program),
         "terms": {"quorum": 2, "bounty": "400000000", "deadline_slots": "216000", "flag_bounty": "7", "watch_pool": "1000", "watch_slots": "50000"},
         "program_data": b(&pqtlsn_sol_client::program_data(&subject)),
@@ -136,6 +193,16 @@ fn main() {
             "crate": e0.krate, "version": e0.version,
         },
     });
+    for (k, v) in [
+        ("account", hex(&account)),
+        ("flag_account", hex(&flag)),
+        ("attested_seat", b(&attested)),
+        ("prover", b(&addr(11))),
+        ("seat_reading_listed", hex(&sr_listed.to_bytes())),
+        ("seat_reading_attested", hex(&sr_attested.to_bytes())),
+    ] {
+        lockfile[k] = v.into();
+    }
 
     // --- the escrow --------------------------------------------------------------------------
     let eix = EscrowIx { program: addr(10), mint };

@@ -22,12 +22,19 @@ The source is a parameter of the sentry. Two are built:
 
 ## What it claims, and what it does not
 
-**A reading** means: "a seat the sentry's creator listed, together with whoever proved the request, says
-crates.io sent these bytes for this GET at this `Date`."
+**A reading** means: "a seat the sentry's terms accept, together with the prover that committed the request,
+says crates.io sent these bytes for this GET at this `Date`."
 - crates.io is identified by its name and one of the server keys the creator pinned.
-- One reading is only as good as that one seat: its operator can run the prover too, and then forges alone. One
-  seat is one trust root.
-- A consumer that wants k independent seats asks for readings from k listed seats whose operators it believes are
+- **Seats** are accepted by address, or by what they run: any attested seat (an Intel TDX seat whose quote the base
+  program checked, `docs/DESIGN.md`, "Attested seats") whose record names a measurement the terms list, appraised
+  at least as well as the terms' floors (Intel TCB status and evaluation number). A TD seat is a new address at
+  every boot; it is accepted by its measurement with no list edited, and each one counts, and is paid, as itself.
+  Listing a measurement trusts every machine running that image: it tolerates a fault of one machine, not a break
+  of the TEE or of the image, and one operator may run several such seats.
+- **Provers** are accepted by the request's submitter, if the terms list any. With none listed, anyone proves, the
+  seat's operator included, and a reading is as good as its seat alone. Who must act together to forge, for each
+  choice, is `docs/DESIGN.md`'s trust table.
+- A consumer that wants k independent seats asks for readings from k seats whose operators it believes are
   different; the chain cannot tell.
 
 **Alarms.** Each alarm comes from two readings that both passed every check:
@@ -76,8 +83,10 @@ as well should:
 - **A rollback.** crates.io's per-version document has no monotonic serial. Two readings can contradict each
   other only on fields that never change.
 - **That nothing happened.** No alarm says nothing beyond the readings recorded.
-- **More than its terms.** The creator (admin) pins the server keys and seats and may replace them; a sentry is
-  as good as those pins. A reading under an unpinned key is refused, not alarmed.
+- **More than its terms.** The creator (admin) pins the server keys, seats, measurements and provers and may
+  replace them; a sentry is as good as those pins. A reading under an unpinned key is refused, not alarmed.
+  Removing a measurement or raising a floor (`SetTerms`) is the brake: new readings from those seats are refused,
+  and what was recorded stays.
 
 ## What a reading is
 
@@ -110,32 +119,43 @@ refuses, each with its own code:
 | 5 `SERVER` | the name and server key are not the sentry's name under a pinned key |
 | 6 `TEMPLATE` | the template is not this (crate, version)'s |
 | 7 `QUERIES` | the queries are not these five, byte for byte |
-| 8 `SEAT` | the seat is not listed |
+| 8 `SEAT` | the seat is neither listed nor attested |
 | 9 `DATE` | no `Date`, or a `Date` more than 60 s ahead of the chain clock |
 | 10 `STALE` | at `Record`, a `Date` older than `max_age_s` (default 3,600) |
 | 11 `VALUE` | `checksum` is not 64 lowercase hex, or `created_at` is not an RFC 3339 UTC time |
 | 12 `SUBJECT` | `crate` or `num` is not the tracked one |
 | 14 `NO_CONTRADICTION` | `Contradict` was given two readings that agree |
 | 15 `TERMS` | malformed instruction data |
+| 16 `MEASUREMENT` | an attested seat running a measurement the terms do not list |
+| 17 `FLOOR` | an attested seat of a listed measurement, appraised below the floors |
+| 18 `PROVER` | the request's submitter is not a listed prover |
 
 `created_at` is compared as nanoseconds, so a change in the number of fraction digits is not a change of time.
 
 **Accounts and instructions.**
 - **Sentry**, at `["sentry", creator]`:
-  - holds the sol-pqtlsn program, the source, the server name, up to 8 pinned keys, up to 8 seats and `max_age_s`;
-  - `Init` creates it (the creator becomes admin); `SetTerms` (admin only) replaces the keys, seats and limit.
+  - holds the source, the server name, up to 8 pinned keys, the accepted seats, measurements (with floors) and
+    provers (at most 8 together, `pqtlsn_sol_wire::accept`) and `max_age_s`; the base program is fixed at build;
+  - `Init` creates it (the creator becomes admin); `SetTerms` (admin only) replaces the keys, lists and limit.
 - **Artifact**, at `["artifact", sentry, Keccak(crate 0 version)]`:
   - `Track` creates it, anyone, who pays its rent;
   - it keeps the first reading, the latest reading and the first yanked reading, the counts, and the first alarm:
     both readings copied, the slot, and who raised it.
-- **`Record`** (anyone) compares a fresh reading with the first one.
+- **`Record`** (anyone) compares a fresh reading with the first one. It takes the base program's attestation
+  account of the request's seat (`["attest", seat]`, existing or not; any other address is refused), and keeps,
+  with the reading, its seat, its prover and, for an attested seat, the measurement and appraisal its record
+  named then (a record never names its TD worse later).
 - **Seat reading**, at `["reading", artifact, seat]`:
   - `Record` creates it when given three more accounts, `[payer s w, seat_reading w, system]`; the payer pays its
-    rent (312 B);
-  - it keeps the first reading that seat gave, and the requester of the request it came from, unchanged after that;
+    rent (415 B, 0.0029 SOL);
+  - it keeps the first reading that seat gave, and the requester of the request it came from, unchanged while it
+    exists;
   - the lockfile attestation ([`LOCKFILE_ATTESTATION.md`](LOCKFILE_ATTESTATION.md)) counts it and pays that
     requester;
-  - `keep` always passes the accounts, and `record --seat` does too.
+  - per seat, so a seat nobody listed needs no list edited, and a TD seat booted again starts afresh;
+  - `CloseReading` returns its rent to its payer, and to nobody else; what an attestation counted stays counted.
+    `pqtlsn-sol sentry reclaim` closes the ones your key paid for, recorded more than a day ago;
+  - `keep` and `request` always pass the accounts, and `record` does too.
 - **`Contradict`** (anyone) takes any two readings of any age that still exist.
 
 Request accounts can be closed after settlement, so an alarm copies the values it compared.
@@ -169,13 +189,17 @@ sentry beside the base program, and its seat `mine` serves `crates.io` (`--serve
 api.npmjs.org and crates.io) under the Mozilla roots.
 
 ```sh
-# The sentry: crates.io under the key it presents now, your seat. Then the versions to watch.
-pqtlsn-sol sentry init --spki 3a5b815e6fb9e56becc5a41c6fd3820c92dc9f1667e5cc07d9847f60c2871030 --seat mine
+# The sentry: crates.io under the key it presents now, your seat, and any attested seat running the published
+# image (seat/image/RELEASES.json). Then the versions to watch.
+pqtlsn-sol sentry init --spki 3a5b815e6fb9e56becc5a41c6fd3820c92dc9f1667e5cc07d9847f60c2871030 --seat mine \
+  --measurement <the published measurement>
 printf 'serde 1.0.215\nanyhow 1.0.93\nlog 0.4.10\n' > watch.list
 for c in serde:1.0.215 anyhow:1.0.93 log:0.4.10; do pqtlsn-sol sentry track ${c%%:*} ${c#*:}; done
 
-# The keeper: per line, create a request, run the session with the seat, Record, settle, close.
-pqtlsn-sol sentry keep --list watch.list --seat mine --rounds 1
+# The keeper: per line, create a request listing up to four seats the sentry accepts, at random (your listed
+# seats, and every live attested seat running a listed measurement, found by its record and reached at the
+# endpoint it names), run the session, Record, settle, close. --seat asks only that one.
+pqtlsn-sol sentry keep --list watch.list --rounds 1
 pqtlsn-sol sentry show log 0.4.10      # yanked, no alarm, the first reading's checksum, date and seat
 ```
 

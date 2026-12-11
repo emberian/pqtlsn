@@ -100,11 +100,12 @@ export class AttIx {
   /** The program's ProgramData under the upgradeable loader. */
   async programData(subject) { return (await this.pda([key(subject)], key(UPGRADEABLE_LOADER)))[0]; }
 
-  /** `Create`: terms {subject, quorum, seats, bounty, deadlineSlots, flagBounty, watchPool,
-   *  watchSlots, osvSentry|null}; `lock` from parseLock; `authority` (the payer, when it is the
-   *  subject's upgrade authority and signs as such) or null. */
+  /** `Create`: terms {subject, quorum, seats, measurements, floors {maxStatus, minTcbEval,
+   *  minTcbDate}, provers, bounty, deadlineSlots, flagBounty, watchPool, watchSlots,
+   *  osvSentry|null}; `lock` from parseLock; `authority` (the payer, when it is the subject's
+   *  upgrade authority and signs as such) or null. */
   async create(payer, att, sentry, t, lock, authority = null) {
-    const d = cat(Uint8Array.of(0), key(t.subject), Uint8Array.of(t.quorum, t.seats.length), ...t.seats.map(key), le(t.bounty, 8), le(t.deadlineSlots, 8),
+    const d = cat(Uint8Array.of(0), key(t.subject), Uint8Array.of(t.quorum), acceptWire(t), le(t.bounty, 8), le(t.deadlineSlots, 8),
       le(lock.entries.length, 2), le(heapLen(lock.entries), 4), le(Math.min(lock.others.length, 65535), 2), lock.sha256,
       le(t.flagBounty, 8), le(t.watchPool, 8), le(t.watchSlots, 8), t.osvSentry ? key(t.osvSentry) : new Uint8Array(32));
     const keys = [meta(payer, true, true), meta(att, true, true), meta(sentry, false, false), meta(t.subject, false, false), meta(await this.programData(t.subject), false, false),
@@ -133,6 +134,35 @@ export class AttIx {
   }
 }
 
+/** The most seats, measurements and provers together (pqtlsn_sol_wire::accept::MAX_LISTED). */
+export const MAX_LISTED = 8;
+
+/** The lists an application accepts answers by, in pqtlsn_sol_wire::accept's wire form: seats
+ *  (addresses), measurements (32-byte hex or bytes), floors {maxStatus, minTcbEval, minTcbDate}
+ *  and provers (addresses). Throws where the programs refuse them. */
+export function acceptWire({ seats = [], measurements = [], floors = {}, provers = [] }) {
+  const m = measurements.map((x) => (typeof x === "string" ? unhex(x) : x));
+  if (seats.length + m.length + provers.length > MAX_LISTED) throw new Error(`at most ${MAX_LISTED} seats, measurements and provers together`);
+  if (seats.length + m.length === 0) throw new Error("the lists accept no seat: name a seat or a measurement");
+  if (m.some((x) => x.length !== 32)) throw new Error("a measurement is 32 bytes");
+  for (const l of [seats.map((s) => hex(key(s))), m.map(hex), provers.map((p) => hex(key(p)))]) if (new Set(l).size !== l.length) throw new Error("an entry twice in its list");
+  const f = cat(Uint8Array.of(floors.maxStatus ?? 1), le(floors.minTcbEval ?? 0, 4), le(BigInt(floors.minTcbDate ?? 0), 8));
+  return cat(Uint8Array.of(seats.length), ...seats.map(key), Uint8Array.of(m.length), ...m, f, Uint8Array.of(provers.length), ...provers.map(key));
+}
+
+/** An i64 field (`decode` reads only unsigned ones), as a Number. */
+export const i64 = (b) => Number(new DataView(b.buffer, b.byteOffset, 8).getBigInt64(0, true));
+
+/** The lists of a decoded head `f` (a sentry's or an attestation's, fields named alike). */
+function listsOf(f, C) {
+  const list = (b, n) => Array.from({ length: Math.min(n, C.MAX_LISTED ?? MAX_LISTED) }, (_, i) => b.subarray(32 * i, 32 * i + 32));
+  return {
+    seats: list(f.SEATS, f.N_SEATS).map(b58encode), measurements: list(f.MEASUREMENTS, f.N_MEASUREMENTS).map(hex),
+    floors: { maxStatus: f.MAX_STATUS, minTcbEval: f.MIN_TCB_EVAL, minTcbDate: i64(f.MIN_TCB_DATE) }, provers: list(f.PROVERS, f.N_PROVERS).map(b58encode),
+  };
+}
+export { listsOf };
+
 /** The sentry's artifact of (crate, version) and a seat's reading of it. */
 export const artifactKey = (crate, version) => keccak256(utf8(crate), Uint8Array.of(0), utf8(version));
 export async function artifactAddress(pda, sentryProgram, sentry, crate, version) {
@@ -153,17 +183,22 @@ export function decodeAttestation(acc, program, S) {
   const d = owned(acc, program, A, { min: true });
   if (!d) return null;
   const f = decode(A, d);
-  const nSeats = Math.min(f.N_SEATS, C.MAX_SEATS);
-  const seats = Array.from({ length: nSeats }, (_, i) => b58encode(f.SEATS.subarray(32 * i, 32 * i + 32)));
+  const lists = listsOf(f, C);
   const nEntries = f.N_ENTRIES;
-  const heap = A.len + nEntries * E.len;
+  // An entry is its fields, then QUORUM x 32: the seats it counted, COUNT of them set.
+  if (f.QUORUM > C.MAX_QUORUM) return null;
+  const stride = E.len + 32 * f.QUORUM;
+  const heap = A.len + nEntries * stride;
   if (d.length < heap + f.HEAP_LEN) return null;
   const entries = [];
   for (let i = 0; i < f.POSTED; i++) {
-    const e = decode(E, d, A.len + i * E.len);
+    const at0 = A.len + i * stride;
+    const e = decode(E, d, at0);
     const at = heap + e.NAME;
     const crate = ascii(d.subarray(at, at + e.CRATE_LEN)), version = ascii(d.subarray(at + e.CRATE_LEN, at + e.CRATE_LEN + e.VERSION_LEN));
-    entries.push({ index: i, crate, version, checksum: e.CHECKSUM, state: ["WANTED", "PRESENT", "MISMATCH"][e.STATE] || `state ${e.STATE}`, seatBits: e.SEATS, counted: seats.filter((_, k) => e.SEATS & (1 << k)) });
+    const n = Math.min(e.COUNT, f.QUORUM);
+    const counted = Array.from({ length: n }, (_, k) => b58encode(d.subarray(at0 + E.len + 32 * k, at0 + E.len + 32 * k + 32)));
+    entries.push({ index: i, crate, version, checksum: e.CHECKSUM, state: ["WANTED", "PRESENT", "MISMATCH"][e.STATE] || `state ${e.STATE}`, counted });
   }
   const sr = S.sentry.seat_reading;
   const failReading = isZero(f.FAIL_READING) ? null : { sentry: addr(decode(sr, f.FAIL_READING).SENTRY), requester: addr(decode(sr, f.FAIL_READING).REQUESTER) };
@@ -171,7 +206,7 @@ export function decodeAttestation(acc, program, S) {
     subject: b58encode(f.SUBJECT), payer: b58encode(f.PAYER), sentry: b58encode(f.SENTRY), sentryProgram: b58encode(f.SENTRY_PROGRAM),
     authority: addr(f.AUTHORITY), authoritySigned: f.AUTHORITY_SIGNED === 1, digest: f.DIGEST, lockfileSha256: f.LOCKFILE_SHA256,
     failAddress: addr(f.FAIL_ADDRESS), failEntry: f.FAIL_ENTRY === C.NONE ? null : f.FAIL_ENTRY, failReading,
-    seats, quorum: f.QUORUM, state: STATE_NAMES[f.STATE] || `state ${f.STATE}`, stateCode: f.STATE,
+    ...lists, quorum: f.QUORUM, state: STATE_NAMES[f.STATE] || `state ${f.STATE}`, stateCode: f.STATE,
     nEntries, posted: f.POSTED, present: f.PRESENT, others: f.OTHERS, heapLen: f.HEAP_LEN,
     bounty: f.BOUNTY, owed: f.OWED, paid: f.PAID, deadlineSlots: f.DEADLINE_SLOTS, deadlineSlot: f.DEADLINE_SLOT,
     createdSlot: f.CREATED_SLOT, deploySlot: f.DEPLOY_SLOT, doneSlot: f.DONE_SLOT,
@@ -180,18 +215,17 @@ export function decodeAttestation(acc, program, S) {
   };
 }
 
-/** The flag in account `acc` of the lockfile program `program`, decoded, or null. `seats` are the
- *  attestation's accepted seats (evidence is per seat index). */
-export function decodeFlag(acc, program, S, seats = []) {
+/** The flag in account `acc` of the lockfile program `program`, decoded, or null; its evidence
+ *  in the order the seats counted. */
+export function decodeFlag(acc, program, S) {
   const T = S.lockfile, F = T.flag, V = T.evidence, C = T.consts;
   const d = owned(acc, program, F, { min: true });
   if (!d) return null;
   const f = decode(F, d);
   const evidence = [];
-  for (let k = 0; k < C.MAX_SEATS; k++) {
-    if (!(f.SEATS & (1 << k))) continue;
+  for (let k = 0; k < Math.min(f.N_COUNTED, C.MAX_QUORUM); k++) {
     const e = decode(V, f.EVIDENCE, k * V.len);
-    evidence.push({ seatIndex: k, seat: seats[k] || null, request: b58encode(e.REQUEST), requester: b58encode(e.REQUESTER), date: Number(e.DATE), slot: e.SLOT });
+    evidence.push({ seat: b58encode(e.SEAT), request: b58encode(e.REQUEST), requester: b58encode(e.REQUESTER), date: Number(e.DATE), slot: e.SLOT });
   }
   return {
     attestation: b58encode(f.ATTESTATION), index: f.INDEX, kind: f.KIND === C.YANKED ? "YANKED" : f.KIND === C.ADVISORY ? "ADVISORY" : `kind ${f.KIND}`,

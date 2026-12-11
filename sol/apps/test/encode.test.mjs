@@ -43,7 +43,8 @@ test("a Cargo.lock is read as the Rust client reads it", () => {
   assert.equal(hex(lock.sha256), F.lockfile.sha256);
   assert.equal(hex(lf.entriesDigest(lock.entries)), F.lockfile.digest);
   assert.equal(lf.heapLen(lock.entries), F.lockfile.heap_len);
-  assert.equal(S.lockfile.attestation.len + lock.entries.length * S.lockfile.entry.len + lf.heapLen(lock.entries), F.lockfile.account_len);
+  const stride = S.lockfile.entry.len + 32 * F.lockfile.terms.quorum;
+  assert.equal(S.lockfile.attestation.len + lock.entries.length * stride + lf.heapLen(lock.entries), F.lockfile.account_len);
   assert.deepEqual(lf.postBatches(lock.entries, 60).map(hex), F.lockfile.post_batches_60);
 });
 
@@ -56,7 +57,8 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
   const X = F.lockfile;
   const ix = new lf.AttIx({ program: X.program, mint: F.mint, pda });
   const lock = lf.parseLock(X.text);
-  const t = { subject: X.subject, quorum: X.terms.quorum, seats: X.seats, bounty: BigInt(X.terms.bounty), deadlineSlots: BigInt(X.terms.deadline_slots),
+  const floors = { maxStatus: X.floors.max_status, minTcbEval: X.floors.min_tcb_eval, minTcbDate: X.floors.min_tcb_date };
+  const t = { subject: X.subject, quorum: X.terms.quorum, seats: X.seats, measurements: X.measurements, floors, provers: X.provers, bounty: BigInt(X.terms.bounty), deadlineSlots: BigInt(X.terms.deadline_slots),
     flagBounty: BigInt(X.terms.flag_bounty), watchPool: BigInt(X.terms.watch_pool), watchSlots: BigInt(X.terms.watch_slots), osvSentry: X.osv_sentry };
   assert.deepEqual(asJson(await ix.create(X.payer, X.attestation, X.sentry, t, lock, X.payer)), X.create);
   assert.deepEqual(lf.postBatches(lock.entries, 900).map((b) => asJson(ix.post(X.payer, X.attestation, b))), X.post);
@@ -74,6 +76,31 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
   const art = await lf.artifactAddress(pda, X.sentry_program, X.sentry, e0.crate, e0.version);
   assert.equal(b58encode(art), X.artifact);
   assert.equal(b58encode(await lf.seatReadingAddress(pda, X.sentry_program, art, X.seats[0])), X.seat_reading);
+});
+
+test("the lists are refused where the programs refuse them", () => {
+  const m = "6d".repeat(32);
+  assert.ok(lf.acceptWire({ measurements: [m] }).length > 0, "measurements alone");
+  assert.throws(() => lf.acceptWire({ provers: [F.lockfile.payer] }), /no seat/);
+  assert.throws(() => lf.acceptWire({ measurements: [m, m] }), /twice/);
+  assert.throws(() => lf.acceptWire({ measurements: Array.from({ length: 9 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32)) }), /at most 8/);
+});
+
+test("an attestation and a flag as the program leaves them decode to the seats each entry counted and how each was accepted", async () => {
+  const X = F.lockfile;
+  const sr = await mod("explorer/sentry.js");
+  const a = lf.decodeAttestation({ owner: X.program, data: unhex(X.account) }, X.program, S);
+  assert.deepEqual([a.seats, a.measurements, a.provers, a.floors], [X.seats, X.measurements, X.provers, { maxStatus: 1, minTcbEval: 17, minTcbDate: 0 }]);
+  assert.deepEqual(a.entries[0].counted, [X.seats[0], X.attested_seat], "a listed seat, then an attested seat nobody listed");
+  assert.deepEqual([a.entries[0].state, a.entries[1].counted], ["PRESENT", []]);
+  const f = lf.decodeFlag({ owner: X.program, data: unhex(X.flag_account) }, X.program, S);
+  assert.deepEqual(f.evidence.map((e) => e.seat), [X.attested_seat]);
+  const T = S.sentry.seat_reading;
+  const at = T.fields.find((x) => x.name === "READING").at;
+  const listed = sr.readingOf(unhex(X.seat_reading_listed).subarray(at), S.sentry);
+  const attested = sr.readingOf(unhex(X.seat_reading_attested).subarray(at), S.sentry);
+  assert.deepEqual([listed.seat, listed.prover, listed.attested], [X.seats[0], X.prover, null]);
+  assert.deepEqual([attested.seat, attested.attested], [X.attested_seat, { measurement: X.measurements[0], status: 0, tcbEval: 17, tcbDate: 1_700_000_000 }]);
 });
 
 test("a crates.io reading's request template is the sentry's", () => {

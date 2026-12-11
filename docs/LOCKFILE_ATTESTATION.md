@@ -14,8 +14,11 @@ that the crates.io entries of a `Cargo.lock` are what crates.io serves. It build
 version), checked by the chain.
 
 A payer, usually the program's deployer, lists the entries (crate, version, checksum), names the program, the
-sentry, the seats it accepts and how many must agree per entry (`quorum`), and deposits a bounty in DREGG for
-every reading still missing. Keepers fill the missing readings and are paid by the program. When every entry has
+sentry, the seats and provers it accepts and how many seats must agree per entry (`quorum`), and deposits a
+bounty in DREGG for every reading still missing. Seats are accepted by address, or by what they run: any attested
+seat whose record names a listed measurement over the floors, each such seat counting as one, whoever runs it
+(`REGISTRY_SENTRY.md`, "What it claims", for what that trusts). Provers are accepted by the request's submitter;
+none listed accepts anyone, and a reading is then as good as its seat alone. All of it is fixed at `Create`. Keepers fill the missing readings and are paid by the program. When every entry has
 `quorum` agreeing readings from accepted seats, the attestation is `COMPLETE`.
 
 ## What it says, and what it does not
@@ -23,8 +26,9 @@ every reading still missing. Keepers fill the missing readings and are paid by t
 A `COMPLETE` attestation says:
 
 > For program P, payer X listed these (crate, version, checksum) entries, whose entries digest is D. For each
-> entry, `quorum` of the seats X accepted read crates.io's per-version document through sentry S, and the
-> document named that checksum.
+> entry, `quorum` distinct seats X accepted (by address, or attested and running a measurement X listed), each
+> with a prover X accepted, read crates.io's per-version document through sentry S, and the document named that
+> checksum.
 
 It says **these are the registry's files**. It does not say P was built from this lockfile. That is the claim of
 verified-build tooling (solana-verify and OtterSec's registry: "the deployed executable hash was built from repo R
@@ -60,12 +64,15 @@ keeps checksums under `[metadata]` instead, which is not read: its crates.io pac
 An attestation needs a reading from a given seat to stay on-chain after the sol-pqtlsn request is closed. It
 also needs the request's **requester**, whom a bounty pays. So the sentry keeps one more account:
 - **SeatReading**, at `["reading", artifact, seat]`, owned by the sentry program;
-- it holds the artifact key `Keccak(crate 0 version)`, the sentry, the artifact, the first reading that seat gave,
-  the request's requester and the slot it was recorded. It never changes.
+- it holds the artifact key `Keccak(crate 0 version)`, the sentry, the artifact, the first reading that seat gave
+  (with its prover and, for an attested seat, the measurement and appraisal its record named), the request's
+  requester, its payer and the slot it was recorded. It never changes while it exists.
 - `Record` takes three optional accounts `[payer s w, seat_reading w, system]`. Given them, it creates the seat's
   reading the first time, the payer paying its rent, and leaves it alone after that.
+- It is keyed by the seat's address, so a seat nobody listed, or a TD seat booted again under a new address,
+  needs no list edited anywhere. Its payer takes the rent back with `CloseReading` (`pqtlsn-sol sentry
+  reclaim`); an entry that counted it keeps the seat's address.
 - A later reading from the same seat is compared with the artifact's first reading as before.
-- The four-account `Record` is unchanged.
 - `pqtlsn-sol sentry keep` and `sentry record` pass the three accounts.
 
 ## The attestation
@@ -78,7 +85,8 @@ initializes it in the same transaction, which needs its signature. It holds:
 | subject | the program attested about |
 | payer | who created it and paid. The remainder of the deposit and the rent go back to the payer |
 | sentry, sentry program | whose seat readings count |
-| seats (1 to 8), quorum (1 to n) | the accepted seats, and how many must agree per entry |
+| seats, measurements and floors, provers (at most 8 together) | who counts: seats by address, any attested seat running a listed measurement over the floors, the provers (none: anyone) |
+| quorum (1 to the listed seats, or to 8 with a measurement) | how many distinct accepted seats must agree per entry |
 | bounty | DREGG base units per reading counted while OPEN |
 | upgrade authority, `authority_signed` | the subject's upgrade authority at `Create` (from its ProgramData), and whether it signed `Create` |
 | deploy slot | the ProgramData's `slot` at `Create` (0 for a non-upgradeable program) |
@@ -87,8 +95,8 @@ initializes it in the same transaction, which needs its signature. It holds:
 | state, counts, owed, paid, deadline, failure evidence | |
 | OSV sentry, flag bounty, watch pool, watch slots, watch until, flag paid, flags, flags confirmed | the watch ([below](#the-watch-yanks-and-advisories)) |
 
-Then come the entries, 40 bytes each (checksum, state, a bitmap of the seats counted, the offset into a name heap),
-then the heap. Entries are carried in `Post` batches into the account, not under a Merkle root: keepers must read
+Then come the entries, `40 + 32 × quorum` bytes each (checksum, state, how many seats counted, the offset into a
+name heap, then the addresses of the seats counted, in order), then the heap. Entries are carried in `Post` batches into the account, not under a Merkle root: keepers must read
 the names to know what to read, and a reader must see the list without having the lockfile. `Post` takes entries
 in strictly increasing (crate, version) order, so a duplicate cannot be posted. The CLI sorts them that way.
 
@@ -116,13 +124,13 @@ POSTING --Seal--> OPEN --every entry present--> COMPLETE
 
 | # | instruction | who | accounts |
 |---|---|---|---|
-| 0 | `Create {subject, quorum, seats, bounty, deadline_slots, n_entries, heap_len, others, lockfile_sha256, flag_bounty, watch_pool, watch_slots, osv_sentry}` | payer | `[payer s w, attestation s w, sentry, subject, program_data, escrow w, mint, token, system]`, optionally `[authority s]` |
+| 0 | `Create {subject, quorum, accept (seats, measurements, floors, provers: pqtlsn_sol_wire::accept's wire form), bounty, deadline_slots, n_entries, heap_len, others, lockfile_sha256, flag_bounty, watch_pool, watch_slots, osv_sentry}` | payer | `[payer s w, attestation s w, sentry, subject, program_data, escrow w, mint, token, system]`, optionally `[authority s]` |
 | 1 | `Post {n, entries}` | payer, POSTING | `[payer s, attestation w]` |
 | 2 | `Fill {index}` | anyone | `[attestation w, seat_reading, escrow w, requester_token w, mint, token]` |
 | 3 | `Seal {}` | payer | `[payer s, attestation w, payer_token w, escrow w, mint, token]` |
 | 4 | `Reclaim {}` | anyone; FAILED, COMPLETE, or OPEN past the deadline (it lapses) | `[attestation w, escrow w, payer_token w, mint, token]` |
 | 5 | `Close {}` | payer; not OPEN, and no watch pool left before the watch ends | `[payer s w, attestation w, escrow w, payer_token w, mint, token]` |
-| 6 | `Flag {index, kind}` | anyone | `[payer s w, attestation w, flag w, source_sentry, request, escrow w, mint, token, system]`, and on a paying confirmation one `requester_token w` per counted seat |
+| 6 | `Flag {index, kind}` | anyone | `[payer s w, attestation w, flag w, source_sentry, request, seat_record, escrow w, mint, token, system]` (`seat_record`: the base program's `["attest", seat]` of the request's seat, existing or not), and on a paying confirmation one `requester_token w` per counted seat, in the order counted |
 
 The escrow is a DREGG (Token-2022) account at `["escrow", attestation]` and is its own authority. `Reclaim` and
 `Close` pay the escrow's balance, anything sent to it included, to the payer's DREGG account, except the watch
@@ -134,7 +142,8 @@ pool's unpaid rest, which stays until the watch ends.
 |---|---|
 | 8 `SENTRY` | the seat reading is owned by the attestation's sentry program, under its magic, and names the attestation's sentry |
 | 9 `SUBJECT` | its key is `Keccak(crate 0 version)` of entry `index` |
-| 10 `SEAT` | its seat is accepted |
+| 10 `SEAT`, 21 `MEASUREMENT`, 22 `FLOOR` | its seat is listed, or attested (by the appraisal the sentry kept with the reading) running a listed measurement over the floors |
+| 23 `PROVER` | if the attestation lists provers, the reading's request's submitter is one |
 | 11 `COUNTED` | that seat has not counted for this entry |
 | 12 `NOT_WANTED` | the entry is still wanted |
 | 7 `INDEX` | the entry exists |
@@ -181,7 +190,7 @@ request when the reading is recorded. So front-running a `Fill`, or a `Record`, 
 - **Keepers racing for one item.** The first reading recorded per seat is the one that counts, so a second
   keeper's reading from the same seat earns nothing. This is a race, not front-running: the reading is theirs or
   it is not. The CLI keepers (`pqtlsn-sol lockfile keep` and `lockfile watch`) look before they pay: a sol-pqtlsn request with the same
-  template from the same seat, still in flight, is another keeper's reading under way, and they skip it. That
+  template (one crate version), still in flight, is another keeper's reading under way, and they skip it. That
   check needs no program change and cannot be had for free: the other reading is a paid request, and if it
   concludes, it pays its own requester. An abandoned one blocks only until its deadline.
 - **A requester with no DREGG account** cannot hold up a `Fill`. Anyone can create its associated account without
@@ -198,7 +207,10 @@ A wallet, an explorer, CI, or a program reading the bytes checks:
    attestation may name any sentry, and its readings are then that program's. A sentry trusted by address alone is
    enough when the address is the sentry program's `["sentry", admin]` of an admin the reader trusts, since only that
    program writes there and only at that admin's `Init`; the watchtower page checks all three;
-3. every accepted seat is one it trusts, and `quorum` is at least its minimum;
+3. every seat accepted by address is one it trusts, every measurement accepted is an image it trusts (with the
+   floors it wants), the provers are ones it accepts (none listed: a reading is as good as its seat), and
+   `quorum` is at least its minimum. Seats accepted by measurement count as distinct machines, not distinct
+   operators;
 4. the state is `COMPLETE`;
 5. if it wants the owner's statement: `authority_signed`, with `upgrade authority` equal to the program's current
    one;
@@ -262,8 +274,8 @@ admin has one sentry (`["sentry", admin]`), so the OSV sentry has its own admin 
 
 A flag is an account `["flag", attestation, index u16, kind u8]` of the attestation program, created by the
 first `Flag` of that entry and kind (the sender pays its 856 bytes of rent). It keeps:
-- per accepted seat, that seat's first reading showing it: the request, its requester, the server's `Date`, the
-  slot. These are never overwritten;
+- per seat that showed it, in the order they came, that seat's first reading showing it: the seat, the request,
+  its requester, the server's `Date`, the slot. These are never overwritten;
 - the first advisory id (ADVISORY);
 - `CONFIRMED` once `quorum` accepted seats have shown it, and when;
 - the **latest** reading of that kind from an accepted seat, positive or negative, by server date.
@@ -277,7 +289,7 @@ evidence stays, so the history is never erased. A later yank again sets `listed`
 |---|---|
 | 19 `KIND` | the kind is YANKED or ADVISORY; for ADVISORY the attestation names an OSV sentry |
 | 8 `SENTRY` | `source_sentry` is the attestation's sentry (YANKED) or OSV sentry (ADVISORY): owned by its sentry program, under its magic, of that source |
-| 20 `EVIDENCE` | the request is a sol-pqtlsn request of that sentry's program at its own address, joint, under one of the sentry's pinned keys, with the template recomputed for this entry and the source's queries, from an **accepted seat**, dated no later than 60 s past the chain clock; FULFILLED (yanked true or false; an advisory id), or for OSV the absent-id negative |
+| 20 `EVIDENCE` | the request is a sol-pqtlsn request of that sentry's program at its own address, joint, under one of the sentry's pinned keys, with the template recomputed for this entry and the source's queries, from an **accepted seat and prover** (listed, or attested by the seat's record, `seat_record`), dated no later than 60 s past the chain clock; FULFILLED (yanked true or false; an advisory id), or for OSV the absent-id negative |
 | 7 `INDEX` | the entry exists |
 | 18 `NOTHING_NEW` | the reading adds a seat's evidence or is newer than the latest; a negative needs a flag to note |
 | 15 `TOKEN` | a paid account is a DREGG account of that reading's requester |
@@ -302,7 +314,8 @@ the seat fee, the builders' 5%, the flag account's rent and the transactions. `a
 
 ### The keeper's watch
 
-`pqtlsn-sol lockfile watch` keeps the flags of the attestations that accept its seat. Each round it:
+`pqtlsn-sol lockfile watch` keeps the flags of the attestations that accept its seat (by address, or by its
+record's measurement). Each round it:
 1. collects every (crate, version) the attestations list;
 2. reads, with **ordinary HTTP**, crates.io's sparse index (`https://index.crates.io/<prefix>/<crate>`, one request
    per crate, every version's `yanked`) and OSV's batch endpoint (`POST /v1/querybatch`, up to 1,000 versions a
@@ -321,12 +334,19 @@ profile's payer (its address is the `consumer` program `local up` prints).
 
 ```sh
 SUBJECT=<the consumer program local up printed>
-# The payer (the subject's upgrade authority, so --as-authority) attests; it deposits for what is missing.
+# The payer (the subject's upgrade authority, so --as-authority) attests; it deposits for what is missing. With no
+# --seat, --measurement or --prover, it accepts what the sentry accepts now; --measurement accepts any attested
+# seat running that image (seat/image/RELEASES.json lists the published ones).
 pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile consumer.lock --seat mine --quorum 1 --bounty 400 --as-authority
-# A keeper with its own key and DREGG reads what is wanted of its seat. It is paid at its associated account.
-pqtlsn-sol --keypair keeper.json lockfile keep --subject $SUBJECT --seat mine
+# A keeper with its own key and DREGG proves each wanted reading itself, asking up to four seats the attestation and
+# its sentry accept, at random: the listed seats it reaches, and every live attested seat running a listed
+# measurement, found by its attestation record and reached at the endpoint the record names (nobody lists it).
+# It is paid at its associated account. --seat asks only that seat.
+pqtlsn-sol --keypair keeper.json lockfile keep --subject $SUBJECT
 pqtlsn-sol lockfile status --subject $SUBJECT --wanted
 pqtlsn-sol lockfile verify --subject $SUBJECT --lockfile consumer.lock --seat mine --require-authority
+# A reader that trusts an image names its measurement; an attestation accepting another one is refused.
+pqtlsn-sol lockfile verify --subject $SUBJECT --lockfile consumer.lock --seat mine --measurement <hex>
 ```
 
 `lockfile keep` follows the same crates.io etiquette as `sentry keep`: one API request per reading, with the

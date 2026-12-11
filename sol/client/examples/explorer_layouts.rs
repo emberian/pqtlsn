@@ -92,25 +92,39 @@ fn derived(title: &str, base: &[u8], fields: Vec<(&str, &str, Vec<u8>)>) -> Stri
 }
 
 fn sentry_tables() -> Vec<(String, String)> {
+    // Against a reading with an (all-zero) appraisal, so that each of its fields is found alone;
+    // `attested` is the byte that taking it away clears.
+    let zero = pqtlsn_sol_wire::accept::Appraisal::default();
     let reading = |g: &dyn Fn(&mut sentry::Reading)| {
-        let mut r = sentry::Reading::default();
+        let mut r = sentry::Reading { appraisal: Some(zero), ..sentry::Reading::default() };
         g(&mut r);
         r.to_bytes().to_vec()
     };
-    let base = sentry::Reading::default().to_bytes();
+    let base = sentry::Reading { appraisal: Some(zero), ..sentry::Reading::default() }.to_bytes();
     let x = [0xff; 32];
+    let ap = |g: &dyn Fn(&mut pqtlsn_sol_wire::accept::Appraisal)| {
+        let mut a = zero;
+        g(&mut a);
+        reading(&move |r| r.appraisal = Some(a))
+    };
     let rd = derived(
         "Reading",
         &base,
         vec![
             ("request", "32 (address)", reading(&|r| r.request = x)),
-            ("seat", "32 (address)", reading(&|r| r.seat = x)),
+            ("seat", "32 (address: the seat that served it)", reading(&|r| r.seat = x)),
             ("server_id", "32", reading(&|r| r.server_id = x)),
             ("checksum", "32 (SHA-256 of the .crate file)", reading(&|r| r.checksum = x)),
+            ("submitter", "32 (address: the prover, the key that committed it)", reading(&|r| r.submitter = x)),
             ("created", "u64 (ns since the epoch)", reading(&|r| r.created = u64::MAX)),
             ("date", "u64 (the server's Date, unix s)", reading(&|r| r.date = u64::MAX)),
             ("slot", "u64 (the request concluded)", reading(&|r| r.slot = u64::MAX)),
             ("yanked", "u8 (bool)", reading(&|r| r.yanked = true)),
+            ("attested", "u8 (1: the seat's attestation record named the four fields below when it was recorded)", reading(&|r| r.appraisal = None)),
+            ("status", "u8 (Intel TCB status: 0 UpToDate, 1 SWHardeningNeeded)", ap(&|a| a.status = 0xff)),
+            ("tcb_eval", "u32 (Intel TCB evaluation number)", ap(&|a| a.tcb_eval = u32::MAX)),
+            ("tcb_date", "i64 (TCB date, unix s)", ap(&|a| a.tcb_date = -1)),
+            ("measurement", "32 (what the attested seat runs)", ap(&|a| a.measurement = x)),
         ],
     );
     let r = sentry::Reading::LEN;
@@ -129,10 +143,17 @@ fn sentry_tables() -> Vec<(String, String)> {
                     ("BUMP", snt::BUMP, 1, "u8"),
                     ("N_KEYS", snt::N_KEYS, 1, "u8"),
                     ("N_SEATS", snt::N_SEATS, 1, "u8"),
+                    ("N_MEASUREMENTS", snt::N_MEASUREMENTS, 1, "u8"),
+                    ("N_PROVERS", snt::N_PROVERS, 1, "u8"),
+                    ("MAX_STATUS", snt::MAX_STATUS, 1, "u8 (highest TCB status taken)"),
+                    ("MIN_TCB_EVAL", snt::MIN_TCB_EVAL, 4, "u32"),
+                    ("MIN_TCB_DATE", snt::MIN_TCB_DATE, 8, "i64 (unix s)"),
                     ("NAME_LEN", snt::NAME_LEN, 1, "u8"),
                     ("SERVER_IDS", snt::SERVER_IDS, 32 * snt::MAX_KEYS, "32 x N_KEYS"),
                     ("SPKIS", snt::SPKIS, 32 * snt::MAX_KEYS, "32 x N_KEYS"),
-                    ("SEATS", snt::SEATS, 32 * snt::MAX_SEATS, "32 x N_SEATS (addresses)"),
+                    ("SEATS", snt::SEATS, 32 * snt::MAX_LISTED, "32 x N_SEATS (addresses)"),
+                    ("MEASUREMENTS", snt::MEASUREMENTS, 32 * snt::MAX_LISTED, "32 x N_MEASUREMENTS"),
+                    ("PROVERS", snt::PROVERS, 32 * snt::MAX_LISTED, "32 x N_PROVERS (addresses)"),
                     ("NAME", snt::NAME, snt::MAX_NAME, "NAME_LEN bytes"),
                 ],
             ),
@@ -178,6 +199,7 @@ fn sentry_tables() -> Vec<(String, String)> {
                     ("BUMP", srd::BUMP, 1, "u8"),
                     ("SLOT", srd::SLOT, 8, "u64"),
                     ("REQUESTER", srd::REQUESTER, 32, "32 (address)"),
+                    ("PAYER", srd::PAYER, 32, "32 (address: paid its rent, may close it)"),
                     ("READING", srd::READING, r, reading_ty),
                 ],
             ),
@@ -216,12 +238,19 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("DIGEST", L::DIGEST, 32, "32"),
                     ("LOCKFILE_SHA256", L::LOCKFILE_SHA256, 32, "32"),
                     ("FAIL_ADDRESS", L::FAIL_ADDRESS, 32, "32 (address)"),
-                    ("SEATS", L::SEATS, 32 * L::MAX_SEATS, "32 x N_SEATS (addresses)"),
+                    ("SEATS", L::SEATS, 32 * L::MAX_LISTED, "32 x N_SEATS (addresses)"),
+                    ("MEASUREMENTS", L::MEASUREMENTS, 32 * L::MAX_LISTED, "32 x N_MEASUREMENTS"),
+                    ("PROVERS", L::PROVERS, 32 * L::MAX_LISTED, "32 x N_PROVERS (addresses)"),
                     ("STATE", L::STATE, 1, "u8"),
                     ("QUORUM", L::QUORUM, 1, "u8"),
                     ("N_SEATS", L::N_SEATS, 1, "u8"),
                     ("AUTHORITY_SIGNED", L::AUTHORITY_SIGNED, 1, "u8"),
                     ("ESCROW_BUMP", L::ESCROW_BUMP, 1, "u8"),
+                    ("N_MEASUREMENTS", L::N_MEASUREMENTS, 1, "u8"),
+                    ("N_PROVERS", L::N_PROVERS, 1, "u8"),
+                    ("MAX_STATUS", L::FLOORS, 1, "u8 (highest TCB status taken)"),
+                    ("MIN_TCB_EVAL", L::FLOORS + 1, 4, "u32"),
+                    ("MIN_TCB_DATE", L::FLOORS + 5, 8, "i64 (unix s)"),
                     ("N_ENTRIES", L::N_ENTRIES, 2, "u16"),
                     ("POSTED", L::POSTED, 2, "u16"),
                     ("PRESENT", L::PRESENT, 2, "u16"),
@@ -252,12 +281,12 @@ fn lockfile_tables() -> Vec<(String, String)> {
         (
             "entry".into(),
             record(
-                "lockfile entry (at HEAD_LEN + index x len)",
-                E::LEN,
+                "lockfile entry (at HEAD_LEN + index x (len + 32 x QUORUM)): these fields, then QUORUM x 32, the seats it counted, COUNT of them set",
+                E::COUNTED,
                 vec![
                     ("CHECKSUM", E::CHECKSUM, 32, "32 (SHA-256 of the .crate file)"),
                     ("STATE", E::STATE, 1, "u8"),
-                    ("SEATS", E::SEATS, 1, "u8 (bit k: accepted seat k counted)"),
+                    ("COUNT", E::COUNT, 1, "u8 (seats counted)"),
                     ("CRATE_LEN", E::CRATE_LEN, 1, "u8"),
                     ("VERSION_LEN", E::VERSION_LEN, 1, "u8"),
                     ("NAME", E::NAME, 4, "u32 (offset in the names, after the entries)"),
@@ -276,7 +305,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("KIND", F::KIND, 1, "u8"),
                     ("BUMP", F::BUMP, 1, "u8"),
                     ("STATE", F::STATE, 1, "u8"),
-                    ("SEATS", F::SEATS, 1, "u8 (bit k: accepted seat k showed it)"),
+                    ("N_COUNTED", F::N_COUNTED, 1, "u8 (seats that showed it)"),
                     ("ID_LEN", F::ID_LEN, 1, "u8"),
                     ("LATEST_LISTED", F::LATEST_LISTED, 1, "u8"),
                     ("CREATED_SLOT", F::CREATED_SLOT, 8, "u64"),
@@ -287,7 +316,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("ID", F::ID, sentry::MAX_ADVISORY_ID, "ID_LEN bytes"),
                     ("LATEST_REQUEST", F::LATEST_REQUEST, 32, "32 (address)"),
                     ("LATEST_SEAT", F::LATEST_SEAT, 32, "32 (address)"),
-                    ("EVIDENCE", F::EVIDENCE, la::layout::MAX_SEATS * F::EV_LEN, "MAX_SEATS x evidence"),
+                    ("EVIDENCE", F::EVIDENCE, L::MAX_QUORUM * F::EV_LEN, "N_COUNTED x evidence, in the order counted"),
                 ],
             ),
         ),
@@ -297,17 +326,19 @@ fn lockfile_tables() -> Vec<(String, String)> {
                 "a flag's evidence from one seat",
                 F::EV_LEN,
                 vec![
-                    ("REQUEST", 0, 32, "32 (address)"),
-                    ("REQUESTER", 32, 32, "32 (address)"),
-                    ("DATE", 64, 8, "u64 (unix s)"),
-                    ("SLOT", 72, 8, "u64"),
+                    ("SEAT", 0, 32, "32 (address)"),
+                    ("REQUEST", 32, 32, "32 (address)"),
+                    ("REQUESTER", 64, 32, "32 (address)"),
+                    ("DATE", 96, 8, "u64 (unix s)"),
+                    ("SLOT", 104, 8, "u64"),
                 ],
             ),
         ),
         (
             "consts".into(),
             consts(&[
-                ("MAX_SEATS", L::MAX_SEATS as u64),
+                ("MAX_LISTED", L::MAX_LISTED as u64),
+                ("MAX_QUORUM", L::MAX_QUORUM as u64),
                 ("MAX_ENTRIES", L::MAX_ENTRIES as u64),
                 ("POSTING", u64::from(la::POSTING)),
                 ("OPEN", u64::from(la::OPEN)),
