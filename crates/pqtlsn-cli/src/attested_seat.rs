@@ -706,6 +706,42 @@ struct Registrar {
     owner: Owner,
     payer: Arc<Keypair>,
     endpoint: String,
+    /// `chain.priority_fee`, which registrations and renewals pay as releases do (review S9).
+    priority_fee: u64,
+    /// The `VALID_UNTIL` (Unix time) of the last registration this seat saw land; 0 before the
+    /// first ([`Seat::end_with_the_key`] admits by it).
+    valid_until: Arc<AtomicI64>,
+}
+
+/// The v1 configuration of a registration or renewal: [`soltx::V1Config::DEFAULT`] with the
+/// seat's priority fee, if it pays one, as its releases carry it (review S9).
+fn registration_config(priority_fee: u64) -> soltx::V1Config {
+    soltx::V1Config { priority_fee: (priority_fee != 0).then_some(priority_fee), ..soltx::V1Config::DEFAULT }
+}
+
+/// The `VALID_UNTIL` of an attestation account's bytes.
+fn valid_until_of(d: &[u8]) -> Option<i64> {
+    use wa::attestation as at;
+    (d.len() == at::LEN && d[..8] == at::MAGIC).then(|| i64::from_le_bytes(d[at::VALID_UNTIL..at::VALID_UNTIL + 8].try_into().expect("8 bytes")))
+}
+
+/// What a session itself may take, from its admission to the end of its last phase: the margin
+/// [`lapse_margin`] allows it.
+const SESSION_ALLOWANCE: Duration = Duration::from_secs(3600);
+
+/// How long before its attestation's `VALID_UNTIL` an attested seat stops admitting sessions: a
+/// session admitted now has posted its release, or given up, by the end of the session itself
+/// ([`SESSION_ALLOWANCE`]), the wait for its commitment (`chain.timeout_s`) and the posting of the
+/// release (`chain.timeout_s` again). It costs nothing while renewals land (each leaves some 36
+/// hours).
+fn lapse_margin(chain_timeout: Duration) -> Duration {
+    SESSION_ALLOWANCE + 2 * chain_timeout
+}
+
+/// Whether an attestation valid until `valid_until` still counts `margin` after `now` (Unix
+/// seconds).
+fn counts_through(valid_until: i64, now: i64, margin: Duration) -> bool {
+    now.saturating_add(i64::try_from(margin.as_secs()).unwrap_or(i64::MAX)) < valid_until
 }
 
 impl Registrar {
@@ -719,6 +755,38 @@ impl Registrar {
             first = false;
             std::thread::sleep(REGISTER_RETRY);
         }
+        self.note_valid_until();
+    }
+
+    /// Read the landed registration's `VALID_UNTIL` into [`Registrar::valid_until`]: the chain
+    /// view may show the new record a little after the landing, so it is read until it moves (for
+    /// a renewal at most two minutes, and the next round reads it again; for the first
+    /// registration until it is seen, since the seat admits nothing before).
+    fn note_valid_until(&self) {
+        let start = Instant::now();
+        let first = self.valid_until.load(Ordering::SeqCst) == 0;
+        loop {
+            let seen = self.view.account(&self.attestation).ok().flatten().as_deref().and_then(valid_until_of);
+            if let Some(v) = seen {
+                if v > self.valid_until.load(Ordering::SeqCst) {
+                    self.valid_until.store(v, Ordering::SeqCst);
+                    say("attestation_valid_until", &[("seat", base58(&self.seat).into()), ("unix", v.to_string().into())]);
+                    return;
+                }
+            }
+            if !first && start.elapsed() > Duration::from_secs(120) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
+    /// Sign `ixs` as a v1 transaction (`signers[0]` paying) with [`registration_config`] and
+    /// submit it until it lands.
+    fn send(&self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<soltx::Signed, String> {
+        let tx = soltx::v1_with(ixs, signers, &self.view.latest_blockhash().map_err(err)?, &registration_config(self.priority_fee)).map_err(err)?;
+        self.view.submit(&tx, soltx::SUBMIT_TIMEOUT).map_err(err)?;
+        Ok(tx)
     }
 
     fn attempt(&self, print_quote: bool) -> Result<(), String> {
@@ -764,7 +832,7 @@ impl Registrar {
             let payer = self.payer.address();
             let ixs =
                 register_instructions(&self.program, &payer, &self.seat, &quote, &self.link_key_hash, self.endpoint.as_bytes(), slot, &root, 1)?;
-            let tx = self.view.send_v1(&ixs, &[&self.payer]).map_err(err)?;
+            let tx = self.send(&ixs, &[&self.payer])?;
             say(
                 "registered",
                 &[
@@ -797,7 +865,7 @@ impl Registrar {
         match &self.owner {
             Owner::Key(owner_key) => {
                 let signers: Vec<&Keypair> = if self.payer.address() == owner { vec![owner_key] } else { vec![&self.payer, owner_key] };
-                let tx = self.view.send_v1(&ixs, &signers).map_err(err)?;
+                let tx = self.send(&ixs, &signers)?;
                 let mut fields = vec![
                     ("seat", base58(&self.seat).into()),
                     ("slot", slot.into()),
@@ -869,6 +937,10 @@ pub struct Seat {
     releaser: Arc<ChainReleaser>,
     /// A test platform's [`TestKnobs::release_budget`]; `None` in every published image.
     release_budget: Option<usize>,
+    /// The landed registration's `VALID_UNTIL` ([`Registrar::valid_until`]).
+    valid_until: Arc<AtomicI64>,
+    /// [`lapse_margin`] of the image's `chain.timeout_s`.
+    lapse_margin: Duration,
 }
 
 fn root_files(ch: &serde_json::Value, image: Option<&Path>) -> Result<Option<Vec<Vec<u8>>>, String> {
@@ -934,6 +1006,8 @@ pub struct Plan {
     pub expiry_slots: u64,
     /// `chain.priority_fee`: micro-lamports a compute unit for the seat's releases (0: none).
     pub priority_fee: u64,
+    /// `chain.timeout_s`: how long a session waits for its commitment and posts its release.
+    pub chain_timeout: Duration,
     pub journal_dir: PathBuf,
     pub host_input: Vec<String>,
     device: Box<dyn QuoteDevice>,
@@ -1011,7 +1085,7 @@ impl Plan {
             .filter(|r| !r.is_empty())
             .ok_or("chain.rpc_roots: an ephemeral seat pins the roots its RPC endpoints' certificates chain to (DER files in the measured image), never the general web roots")?;
         pqtlsn_tls::webpki::Roots::Custom(roots.clone()).check().map_err(|e| format!("chain.rpc_roots: {e}"))?;
-        chain_service(ch)?;
+        let (_, chain_timeout, _) = chain_service(ch)?;
         let commitment = match ch.get("commitment").and_then(|v| v.as_str()) {
             None | Some("finalized") => Commitment::Finalized,
             Some("confirmed") => Commitment::Confirmed,
@@ -1030,7 +1104,19 @@ impl Plan {
                 .map(|x| x.as_str().map(str::to_string).ok_or("identity.host_input: strings"))
                 .collect::<Result<_, _>>()?,
         };
-        Ok(Some(Self { program, genesis, rpc, roots, commitment, expiry_slots, priority_fee, journal_dir, host_input, device: quote_device(id)? }))
+        Ok(Some(Self {
+            program,
+            genesis,
+            rpc,
+            roots,
+            commitment,
+            expiry_slots,
+            priority_fee,
+            chain_timeout,
+            journal_dir,
+            host_input,
+            device: quote_device(id)?,
+        }))
     }
 
     /// The hosts the seat reads the chain from, as the image names them.
@@ -1174,6 +1260,7 @@ impl Seat {
             ],
         );
         let payer = Arc::new(host.payer);
+        let valid_until = Arc::new(AtomicI64::new(0));
         let registrar = Registrar {
             program,
             genesis,
@@ -1187,6 +1274,8 @@ impl Seat {
             owner: host.owner,
             payer: payer.clone(),
             endpoint: host.endpoint,
+            priority_fee: plan.priority_fee,
+            valid_until: valid_until.clone(),
         };
         registrar.until_registered();
         let every = knobs.refresh.unwrap_or(REFRESH_EVERY);
@@ -1196,7 +1285,16 @@ impl Seat {
         });
         let releaser =
             Arc::new(ChainReleaser { view: view.clone(), payer, seat, priority_fee: plan.priority_fee, sent_with_open: Default::default() });
-        Ok(Some(Self { identity, view, owner, clock, releaser, release_budget: knobs.release_budget }))
+        Ok(Some(Self {
+            identity,
+            view,
+            owner,
+            clock,
+            releaser,
+            release_budget: knobs.release_budget,
+            valid_until,
+            lapse_margin: lapse_margin(plan.chain_timeout),
+        }))
     }
 
     /// A TD seat's key signs a fixed number of releases and is never rotated, so the seat ends
@@ -1204,7 +1302,16 @@ impl Seat {
     /// release left for it and for every session already admitted; once the last is signed no
     /// session is admitted; the sessions in flight finish (each posts its release until the seat's
     /// chain view shows it, and answers its prover); then the process exits and the VM powers off.
+    /// Nor is a session admitted while the seat's attestation would lapse before its release lands
+    /// ([`lapse_margin`], review S8): the key's releases are not spent on answers no attested
+    /// consumer accepts, and admission resumes when a renewal lands.
     pub fn end_with_the_key(&self, admission: &Arc<pqtlsn_mpc::daemon::Admission>) {
+        let (valid_until, margin) = (self.valid_until.clone(), self.lapse_margin);
+        admission.bound_by_attestation(move || {
+            let now =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            counts_through(valid_until.load(Ordering::SeqCst), now, margin)
+        });
         let left = {
             let id = self.identity.clone();
             let of_key = move || id.jorts.as_ref().map_or(0, |j| j.releases_left() as usize);
@@ -1338,6 +1445,50 @@ mod tests {
             registration_instructions(&program, &genesis, &b.address(), &pk, 1000, &q, &[3; 32], b"", 77, &pqtlsn_attest::TEST_ROOT_KEY).unwrap().1;
         let tx = soltx::v1(&ixs2, &[&a, &b], &[0; 32]).unwrap();
         assert!(tx.bytes.len() <= soltx::V1_MAX);
+        // With the priority fee it pays (review S9): 8 bytes more, still one transaction.
+        let paid = soltx::v1_with(&ixs2, &[&a, &b], &[0; 32], &registration_config(10_000)).unwrap();
+        assert_eq!(paid.bytes.len(), tx.bytes.len() + 8);
+    }
+
+    /// Review S9: a registration or renewal carries the image's priority fee in its v1 header, as
+    /// a release carries it in its compute budget; none when the image sets none.
+    #[test]
+    fn a_registration_pays_the_priority_fee_releases_pay() {
+        let payer = Keypair::from_seed(&[1; 32]);
+        let ix = Instruction { program: [9; 32], accounts: vec![AccountMeta::writable_signer(payer.address())], data: vec![1, 2, 3] };
+        for fee in [0u64, 10_000] {
+            let tx = soltx::v1_with(std::slice::from_ref(&ix), &[&payer], &[0; 32], &registration_config(fee)).unwrap();
+            // Version byte, header (3), configuration mask (4), blockhash, instruction and key
+            // counts, keys, then the priority fee if the mask says so.
+            let m = &tx.bytes;
+            let mask = u32::from_le_bytes(m[4..8].try_into().unwrap());
+            assert_eq!(mask & 0b11 == 0b11, fee != 0, "fee {fee}");
+            assert_eq!(mask & 0b1100, 0b1100, "the compute-unit and loaded-accounts limits as before");
+            if fee != 0 {
+                let at = 42 + 32 * usize::from(m[41]);
+                assert_eq!(u64::from_le_bytes(m[at..at + 8].try_into().unwrap()), fee);
+            }
+        }
+    }
+
+    /// Review S8: the seat reads its attestation's `VALID_UNTIL`, and admits a session only while
+    /// it still counts when a session admitted now has posted its release.
+    #[test]
+    fn an_attestation_counts_for_admission_until_the_margin() {
+        use wa::attestation as at;
+        let mut d = vec![0u8; at::LEN];
+        d[..8].copy_from_slice(&at::MAGIC);
+        d[at::VALID_UNTIL..at::VALID_UNTIL + 8].copy_from_slice(&1_000_000i64.to_le_bytes());
+        assert_eq!(valid_until_of(&d), Some(1_000_000));
+        assert_eq!(valid_until_of(&d[..at::LEN - 1]), None, "not an attestation account");
+        d[0] ^= 1;
+        assert_eq!(valid_until_of(&d), None, "another magic");
+        // The default `chain.timeout_s` (300 s): an hour for the session, then 600 s.
+        let margin = lapse_margin(Duration::from_secs(300));
+        assert_eq!(margin, Duration::from_secs(4_200));
+        assert!(counts_through(1_000_000, 1_000_000 - 4_201, margin));
+        assert!(!counts_through(1_000_000, 1_000_000 - 4_200, margin), "inside the margin");
+        assert!(!counts_through(0, 1_765_000_000, margin), "before the first registration is seen");
     }
 
     fn keypair_json(seed: u8) -> (Keypair, String) {

@@ -81,6 +81,9 @@ pub struct Admission {
     conns: Mutex<Conns>,
     /// [`Admission::bound_by_releases`]: how many more releases the seat's key can sign.
     releases_left: std::sync::OnceLock<Box<dyn Fn() -> usize + Send + Sync>>,
+    /// [`Admission::bound_by_attestation`]: whether the seat's attestation will still count when a
+    /// session admitted now posts its release.
+    attested: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -154,6 +157,7 @@ impl Admission {
             per_source,
             conns: Mutex::default(),
             releases_left: std::sync::OnceLock::new(),
+            attested: std::sync::OnceLock::new(),
         })
     }
 
@@ -165,6 +169,14 @@ impl Admission {
     /// when the sessions in flight have ended ([`Admission::finished`]). Set once.
     pub fn bound_by_releases(&self, left: impl Fn() -> usize + Send + Sync + 'static) {
         let _ = self.releases_left.set(Box::new(left));
+    }
+
+    /// For an attested seat: admit a session only while `counts` says the seat's attestation will
+    /// still count when that session's release lands. A release no attested consumer accepts
+    /// would spend one of the key's releases for nothing; once a renewal lands, `counts` is true
+    /// again and sessions are admitted. Set once.
+    pub fn bound_by_attestation(&self, counts: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.attested.set(Box::new(counts));
     }
 
     /// Whether a seat bound by its key's releases ([`Admission::bound_by_releases`]) has signed
@@ -209,6 +221,9 @@ impl Admission {
         }
         if self.releases_left.get().is_some_and(|left| u.0 >= left()) {
             return Err("the seat's key has no release left for another session");
+        }
+        if self.attested.get().is_some_and(|counts| !counts()) {
+            return Err("the seat's attestation lapses before a release of this session could land; it admits again once a renewal lands");
         }
         u.0 += 1;
         u.1 += bytes;
@@ -465,6 +480,28 @@ mod tests {
         drop(s3);
         assert!(a.finished());
         assert!(a.admit(1).is_err());
+    }
+
+    /// Review S8: an attested seat whose attestation would lapse before a release lands admits
+    /// nothing (its key's releases are not spent on answers no attested consumer takes), and admits
+    /// again once a renewal lands. A session admitted before is not cut off.
+    #[test]
+    fn an_attested_seat_admits_only_while_its_attestation_will_count() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let counts = Arc::new(AtomicBool::new(true));
+        let a = Admission::new(8, usize::MAX);
+        let c = counts.clone();
+        a.bound_by_attestation(move || c.load(Ordering::SeqCst));
+        let s1 = a.admit(1).unwrap();
+        counts.store(false, Ordering::SeqCst);
+        assert_eq!(
+            a.admit(1).err(),
+            Some("the seat's attestation lapses before a release of this session could land; it admits again once a renewal lands")
+        );
+        assert_eq!(a.in_use().0, 1, "the session admitted before keeps its place");
+        drop(s1);
+        counts.store(true, Ordering::SeqCst);
+        assert!(a.admit(1).is_ok(), "a renewal landed");
     }
 
     #[test]
