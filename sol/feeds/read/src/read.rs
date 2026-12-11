@@ -3,7 +3,7 @@
 //! without its date.
 //!
 //! What they trust: the account bytes they are handed (on-chain the runtime's; off-chain obtain
-//! them through `pqtlsn-feeds-fetch`, which reads several endpoints and refuses any disagreement),
+//! them through `pqtlsn-feeds-fetch`, which reads the endpoints its caller names and refuses any disagreement among them),
 //! the reader's own pins, the base program's code and the feeds program's immutability.
 
 use crate::layout::{latest as la, signed as sg};

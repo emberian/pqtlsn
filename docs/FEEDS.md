@@ -388,7 +388,7 @@ Genesis and program are inside, so a signature made for one cluster or deploymen
 - `post-signed --seed-file F --journal J --key-topic T --seat A,B --label TEXT --value V` takes the next leaf from the
   journal, writes the journal before it signs (a crash never signs twice with one leaf), and posts. It needs a cluster
   that takes v1 transactions;
-- `read-signed --rpc URL,URL --key-topic T --seat A,B --label TEXT --k N --spki KEY` is the reader's `signed` through
+- `read-signed --rpc URL --key-topic T --seat A,B --label TEXT --k N --spki KEY` is the reader's `signed` through
   the fetcher.
 
 ## 2. Instructions of `pqtlsn-feeds`
@@ -711,8 +711,7 @@ With `--tally ADDR` it also `Attest`s each FULFILLED reading to that Tally befor
   sponsorship 11,100 CU. Bounties 1.7, 3.4 and 2.9 DREGG: 17, 34 and 29 seconds of accrual, paid in full (fresh).
 - A reader, `pqtlsn-sol feeds read --rpc http://127.0.0.1:28899,http://localhost:28899 --topic T --seat A,B --k 2
   --spki KEY --median 0`, returned the median of the two seats' readings with the older date. `agree` on the same
-  accounts refused `TooFew` (the value moves); an unpinned key gave `TooFew`; one endpoint was refused. The two URLs
-  are distinct hosts by the fetcher's rule and one validator in fact.
+  accounts refused `TooFew` (the value moves); an unpinned key gave `TooFew`. The two URLs name one validator.
 - A Tally of seats A and B, k = q = 2, the server's key pinned, on `https://api.kraken.com/0/public/Assets?asset=XBT`,
   `/result/XXBT/decimals` (4,252 CU to create): the two seats' readings of `10`, attested (2,505 and 2,512 CU), made it
   FINAL on `10`.
@@ -824,14 +823,15 @@ published; `median` is for numbers that move.
 ### 4.1 The fetcher `pqtlsn-feeds-fetch`
 
 `std`. It gives the reader accounts as the chain holds them.
-- It is configured with at least two JSON-RPC endpoints on distinct hosts and the cluster's genesis hash. It refuses
-  fewer endpoints, two on one host, and any endpoint whose `getGenesisHash` is another.
+- It is configured with one JSON-RPC endpoint, or several on distinct hosts, and the cluster's genesis hash. It refuses
+  no endpoint, two on one host, and any endpoint whose `getGenesisHash` is another. The reader trusts the RPC provider
+  it names for its view of the chain.
 - Per account it reads `getAccountInfo` at `finalized` from every endpoint, and returns the account only if every
   endpoint gives the same owner and the same bytes (or all say it does not exist). Endpoints a few slots apart can
   disagree on an account written in between: it retries (three attempts by default), then refuses.
 - It returns `Fetched { owner, address, data }`, whose `account()` is the reader's `Account`.
 
-`pqtlsn-sol feeds read --rpc URL,URL ...` is a reader built on it.
+`pqtlsn-sol feeds read --rpc URL ...` is a reader built on it.
 
 ## 5. The escrow
 
@@ -871,7 +871,7 @@ What they cover, by test name in `sol/client/tests/feeds.rs` unless noted:
   `feeds_post_signed_refuses_latests_that_do_not_vouch_alike_and_non_key_topics`);
 - the reader library (`sol/feeds/read/src/read.rs`): `agree`'s `Ambiguous` and `TooFew`, pins, ages, `name_only`,
   `distinct_seats`, `median` with `max_spread` and malformed readings;
-- the fetcher (`sol/feeds/fetch`): disagreeing endpoints, too few, one host twice, another cluster.
+- the fetcher (`sol/feeds/fetch`): no endpoint, disagreeing endpoints, one host twice, another cluster.
 
 ## 7. Costs at 2026-12-09 prices
 

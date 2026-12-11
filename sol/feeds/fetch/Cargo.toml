@@ -1,6 +1,6 @@
 [package]
 name = "pqtlsn-feeds-fetch"
-description = "pqtlsn-feeds' fetcher: accounts as the chain holds them, read at finalized from several JSON-RPC endpoints on distinct hosts and refused unless they all agree"
+description = "pqtlsn-feeds' fetcher: accounts as the chain holds them, read at finalized from one JSON-RPC endpoint, or from several on distinct hosts and refused unless they all agree"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

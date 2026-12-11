@@ -18,7 +18,7 @@
 //! pqtlsn-sol feeds finalize-tally|close-tally --rpc URL --feeds ID --keypair FILE --tally ADDR
 //! pqtlsn-sol feeds close-latest|close-topic   --rpc URL --feeds ID --keypair FILE (--latest ADDR | --topic ADDR)
 //! pqtlsn-sol feeds show         --rpc URL --feeds ID (--topic|--latest|--sponsorship|--tally ADDR)
-//! pqtlsn-sol feeds read         --rpc URL,URL[,..] --feeds ID --topic A[,B..] --seat A[,B..] --k N
+//! pqtlsn-sol feeds read         --rpc URL[,URL..] --feeds ID --topic A[,B..] --seat A[,B..] --k N
 //!                               [--max-age-s 600] (--spki HEX[,HEX..] | --name-only [--min-key-age-s N])
 //!                               [--median SCALE [--max-spread N]] [--distinct-seats]
 //! pqtlsn-sol feeds keep         --rpc URL --feeds ID --program SOL --keypair FILE --topic ADDR --seat ADDR
@@ -28,12 +28,12 @@
 //! pqtlsn-sol feeds source-key   --seed-file F          (a source's 64-key tree: its root, and what to serve)
 //! pqtlsn-sol feeds post-signed  --rpc URL --feeds ID --keypair FILE --key-topic ADDR --seat A[,B..]
 //!                               --seed-file F --journal FILE --label TEXT --value V [--timestamp UNIX]
-//! pqtlsn-sol feeds read-signed  --rpc URL,URL[,..] --feeds ID --key-topic ADDR --seat A[,B..] --label TEXT --k N
+//! pqtlsn-sol feeds read-signed  --rpc URL[,URL..] --feeds ID --key-topic ADDR --seat A[,B..] --label TEXT --k N
 //!                               (--spki HEX[,HEX..] | --name-only) [--max-age-s 600] [--value-max-age-s 600]
 //! ```
 //!
-//! `read` takes its accounts through `pqtlsn-feeds-fetch` from every `--rpc` endpoint (at least two,
-//! on distinct hosts, all of one cluster) and prints the agreed value (or the median) with its date.
+//! `read` takes its accounts through `pqtlsn-feeds-fetch` from every `--rpc` endpoint (one, or
+//! several on distinct hosts that must agree, all of one cluster) and prints the agreed value (or the median) with its date.
 //!
 //! `keep` refreshes one seat's Latest of one topic, `--rounds` times: per round it creates a
 //! request in mode A from the Topic account itself (its name, template digest and query, so the

@@ -1,14 +1,12 @@
 //! `pqtlsn-feeds-fetch`: accounts as the chain holds them, for `pqtlsn-feeds-read`'s calls
 //! off-chain (`docs/FEEDS.md` §4.1).
 //!
-//! A [`Fetcher`] is configured with at least two JSON-RPC endpoints on distinct hosts and the
+//! A [`Fetcher`] is configured with one JSON-RPC endpoint or several on distinct hosts, and the
 //! cluster's genesis hash. It checks each endpoint's genesis once, then reads every account with
 //! `getAccountInfo` at `finalized` from every endpoint and returns it only if all of them return
 //! the same owner and the same bytes (or all say it does not exist). Endpoints a few slots apart
 //! can disagree on an account written in between: the read is retried a few times, then refused.
-//!
-//! "Distinct hosts" is URL-host distinctness. Two front ends of one provider are one failure
-//! domain, and the operator's choice of endpoints is part of what it trusts.
+//! The caller trusts the RPC provider it names for its view of the chain.
 
 use base64::Engine;
 use pqtlsn_feeds_read::Account;
@@ -70,10 +68,10 @@ fn b58_32(s: &str) -> Res<[u8; 32]> {
 }
 
 impl Fetcher {
-    /// At least two endpoints on distinct hosts, each reporting `genesis`.
+    /// One endpoint or several on distinct hosts, each reporting `genesis`.
     pub fn new(endpoints: &[String], genesis: &[u8; 32]) -> Res<Self> {
-        if endpoints.len() < 2 {
-            return Err("at least two RPC endpoints".into());
+        if endpoints.is_empty() {
+            return Err("no RPC endpoint".into());
         }
         let mut hosts = Vec::new();
         for e in endpoints {
@@ -201,12 +199,16 @@ mod tests {
     }
 
     #[test]
-    fn endpoints_must_be_two_on_distinct_hosts_of_the_pinned_cluster() {
+    fn endpoints_are_one_or_several_on_distinct_hosts_of_the_pinned_cluster() {
         let g = [7u8; 32];
-        let a = endpoint(g, vec![]);
+        let a = endpoint(g, vec![1, 2, 3]);
         let b = endpoint(g, vec![]);
         let other = endpoint([8; 32], vec![]);
-        assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}")], &g).is_err(), "one endpoint");
+        assert!(Fetcher::new(&[], &g).is_err(), "no endpoint");
+        let mut one = Fetcher::new(&[format!("http://127.0.0.1:{a}")], &g).expect("one endpoint is enough");
+        one.pause = Duration::from_millis(1);
+        assert_eq!(one.account(&[9; 32]).unwrap().unwrap().data, vec![1, 2, 3]);
+        assert!(Fetcher::new(&[format!("http://127.0.0.1:{other}")], &g).is_err(), "one endpoint of another cluster");
         assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://127.0.0.1:{b}")], &g).is_err(), "one host");
         assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{other}")], &g).is_err(), "another genesis");
         assert_eq!(host("https://user@RPC.Example.com:8899/x?y"), Some("rpc.example.com".into()));

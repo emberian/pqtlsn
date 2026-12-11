@@ -114,8 +114,8 @@ still delay one.
 
 Every prover also dials out: TCP 443 to the server it notarizes, the RPC endpoints.
 
-**Costs** (DESIGN.md §4, "A cost example"): the seat fee you offer, about nine transactions, and a float of rent
-returned at close. Memory: measured peaks: 1.39 GB for prover and notary together in one process under the authenticated engine (README, "Live servers"), 0.56 to 0.66 GB for the prover alone under the asymmetric engine (`docs/BUILDING.md`, "Tails").
+**Costs:** the seat fee you offer, the request's transactions, and its rent, returned at close (recorded runs:
+[`sol/DEVNET.md`](../sol/DEVNET.md); local ones: [`BUILDING.md`](BUILDING.md)). Memory: measured peaks: 1.39 GB for prover and notary together in one process under the authenticated engine (README, "Live servers"), 0.56 to 0.66 GB for the prover alone under the asymmetric engine (`docs/BUILDING.md`, "Tails").
 
 ## `pqtlsn bridge`: the page drives this machine's prover
 
@@ -200,7 +200,7 @@ daemon serves cannot open one first. (The single `direct.cert` every seat shared
 still has it names the change.)
 Before a claim nothing listens, so strangers never see the pre-claim pool of `pqtlsn-transport`.
 
-**Pricing.** A session costs the prover CPU and memory (see Costs, above), about nine
+**Pricing.** A session costs the prover CPU and memory (see Costs, above), its
 transactions, and the buffer's rent until it is closed (returned). Set `min_prover_fee` above that.
 Settlement pays the prover fee into the keypair's associated DREGG token account.
 

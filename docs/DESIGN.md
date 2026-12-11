@@ -306,9 +306,7 @@ slashing rests on it. The one bond is a pool prover's under the response check (
 creation, so a price move changes what a request is worth to its workers (a seat may refuse at its hello, a prover
 may walk before sealing), never what is escrowed. The program reads no price.
 
-**A cost example** at 2026-12-09 prices (SOL $61.13, DREGG $0.0007032, mainnet rent 2,575 lamports a byte): a
-self-proving request at 330 bytes costs the 300-DREGG seat fee ($0.21) and the builders' 15 DREGG on it ($0.011),
-9 transactions ($0.003), and a float of about 0.0091 SOL ($0.56) returned at close.
+**What a request costs in transactions and SOL:** the recorded runs in [`sol/DEVNET.md`](../sol/DEVNET.md).
 
 ## 5. Request integrity and the response check
 
