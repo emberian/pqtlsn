@@ -466,14 +466,22 @@ def run(E, a):
         elif on("lie"):
             def lie():
                 # Provider B forges the commitment once the request is committed; A and C do not.
+                # The prover's round answers the best-paid open request listing this seat, which is
+                # not always this case's own: a request whose session an earlier case refused stays
+                # open for any prover (`impostor`'s does). The case is judged on the request the
+                # prover committed, which its log names when the seat ends the session.
                 E.set_proxy(1, {"mode": "lie"})
                 t = time.time()
-                req, rc, st, _ = E.session("lie", seat1, E.HOST_PORT, next_nonce())
+                asked, rc, _, _ = E.session("lie", seat1, E.HOST_PORT, next_nonce())
                 E.set_proxy(1, {"mode": "honest"})
                 forged = sum(1 for e in E.proxy_log(1, t) if e.get("forged"))
+                plog = os.path.join(E.W, "logs", "prover-lie.out")
+                m = re.search(r"^; request (\S+) is committed by this key", open(plog, errors="replace").read(), re.M) if os.path.exists(plog) else None
+                req = m.group(1) if m else asked
+                st = E.request_state(req)
                 r = no_release("lie", req, t)
-                r.update(prover_exit=rc, forged_answers=forged, seat_ended=seat_end(s1["vm"], t))
-                r["ok"] = r["nothing_released"] and forged > 0 and st == 2 and any("disagree" in (x["error"] or "") for x in r["seat_ended"])
+                r.update(asked=asked, prover_exit=rc, forged_answers=forged, seat_ended=seat_end(s1["vm"], t))
+                r["ok"] = m is not None and r["nothing_released"] and forged > 0 and st == 2 and any("disagree" in (x["error"] or "") for x in r["seat_ended"])
                 return r
 
             E.case("lie", lie)
