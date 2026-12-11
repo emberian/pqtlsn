@@ -154,13 +154,12 @@ enable `hold_connection_port`).
 
 ## The chain view
 
-The seat releases after it reads the request COMMITTED with its own statement digest. Reading at
-`finalized` from two endpoints on distinct hosts, which must agree, is the safe default; `confirmed`
-and a single endpoint are your choice, and a view that lies can only make the seat release early, once,
-over a commitment the prover cannot then match (DESIGN.md §5). The seat speaks TLS to an `https://` endpoint
-with pqtlsn's own client, which offers only `X25519MLKEM768` and ChaCha20-Poly1305: on 2026-12-10 the only
-keyless public devnet endpoint that accepted it was `api.devnet.solana.com`, so a second endpoint means a keyed
-RPC or a validator of your own (`sol/DEVNET.md`). The release is posted until the configured
+The seat releases after it reads the request COMMITTED with its own statement digest, from the RPC endpoints
+you configure (one, or several on distinct hosts whose answers must then agree), at `finalized` or `confirmed`. The
+seat trusts its RPC provider for its view of the chain; a dishonest provider is outside what this design defends
+against. The seat speaks TLS to an `https://` endpoint with pqtlsn's own client, which offers only
+`X25519MLKEM768` and ChaCha20-Poly1305: on 2026-12-10 the only keyless public devnet endpoint that accepted it was
+`api.devnet.solana.com` (`sol/DEVNET.md`). The release is posted until the configured
 view shows it: at `finalized` that is final; at `confirmed` a release on a fork the cluster drops is not
 posted again once the view has shown it. A separate signer (`notary-signer`) reads its own view, finalized,
 and waits up to 40 s for it to show the commitment a `confirmed` daemon asks it to release for.

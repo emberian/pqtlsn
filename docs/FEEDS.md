@@ -663,7 +663,7 @@ What this gives (each is a test, §6):
 - **Several sponsorships** of one `(topic, seat)` add up. The keeper lists them all in one `Record`.
 
 **Who the keeper is in practice.** The seat fee is paid to the seat's owner at settlement, and with it the builders'
-fee of 5% of it (15 DREGG on a 300-DREGG seat fee; README "Fees") to the builders.
+fee of 5% of it (15 DREGG on a 300-DREGG seat fee; [`DESIGN.md`](DESIGN.md) §4) to the builders.
 - A seat operator keeping its own seat pays itself 300 of the 322 DREGG a refresh costs. Its own cost is about 22 DREGG:
   the builders' 15, and SOL fees, `Record` and traffic.
 - An independent keeper's cost is 322.
@@ -831,8 +831,7 @@ published; `median` is for numbers that move.
   disagree on an account written in between: it retries (three attempts by default), then refuses.
 - It returns `Fetched { owner, address, data }`, whose `account()` is the reader's `Account`.
 
-"Distinct hosts" is URL-host distinctness. Two front ends of one provider are one failure domain, and the operator's
-choice of endpoints is part of what it trusts. `pqtlsn-sol feeds read --rpc URL,URL ...` is a reader built on it.
+`pqtlsn-sol feeds read --rpc URL,URL ...` is a reader built on it.
 
 ## 5. The escrow
 

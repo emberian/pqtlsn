@@ -36,9 +36,7 @@ the statement's role, the release message, Jorts Everyday80 seat keys, one seat 
 
 This runs a real session against a live API (api.kraken.com's public time endpoint, which serves TLS 1.3 with
 `X25519MLKEM768` and `TLS_CHACHA20_POLY1305_SHA256`) with one seat in its own process, on a local validator,
-in mode A (the requester is its own prover). The seat reads the local validator at `confirmed`; a seat on a
-public cluster should read `finalized` from two endpoints on distinct hosts (`RUNNING_A_SEAT.md`, "The chain
-view").
+in mode A (the requester is its own prover). The seat reads the local validator at `confirmed`.
 
 Needs: Rust (`rustup`), `curl`, `openssl`, about 8 GB of free memory (the prover peaks near 3 GB, each seat less),
 and network access to api.kraken.com (and api.npmjs.org for the fact, step 8).

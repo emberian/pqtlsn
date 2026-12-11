@@ -99,7 +99,7 @@ it up by closing its own. `CancelUnaccepted` (anyone, after an unaccepted bet's 
 A's stake; `Close` (anyone, once settled) closes the bet and the vault. Both return the rent to A,
 who paid it, and anything sent to the vault that was nobody's stake goes to A's token account.
 
-The 5% builders' fee is the base program's, on each request's notary fees (README, sol-pqtlsn, "Fees"). The
+The 5% builders' fee is the base program's, on each request's notary fees ([`DESIGN.md`](DESIGN.md) §4, "Outcomes and fees"). The
 escrow charges nothing on the stakes.
 
 ## What each party runs and checks

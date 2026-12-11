@@ -1,15 +1,18 @@
 # Deploying sol-pqtlsn
 
+sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the
+notary has nothing to do with Solana and no part in anything below.
+
 **Status (2026-12-10): on devnet (every program from `3adde9d`, upgradeable; `DEVNET.md`); not on mainnet;
 under independent review; do not deploy this commit to mainnet.** The reviews' findings
 (F1 to F8, G1 to G3, and the third review's H1, M1 to M3, L1 to L7) have fixes in this commit that the
 reviewers have not yet re-read. A session on-chain has one seat: the seat sets (and with them H3, a wrong
-share among `t`) were cut (`pqtlsn-research/MULTI_SEAT_ON_CHAIN_PARKED_2026-12-09.md`). A release whose
+share among `t`) were cut (`docs/DESIGN.md` §12). A release whose
 masked secret, xor the pad posted at `Seal`, does not open the statement's secret commitment lands nothing,
 and the request expires with the seat silent.
 
 Open design questions the code does not settle: a chain-ordered request is one record, at most 16 KB; who
-holds the program's upgrade authority (design v4 §10 item 1). The program is deployed upgradeable (devnet today):
+holds the program's upgrade authority. The program is deployed upgradeable (devnet today):
 whoever holds that authority can change it. A funded request pays the builders' amounts and account it stored, so
 a new rate or builders' wallet applies only to requests funded after an upgrade (review F3), and every build settles
 and closes the requests of the layouts before it ("Upgrading in place" below, review F2).
@@ -30,7 +33,7 @@ SOL_PQTLSN_DREGG_MINT=<devnet test mint> SOL_PQTLSN_BUILDER=<deployer pubkey> \
 
 ### The builders' fee destination
 
-The program pays the builders' fee (5% of each fee paid at settlement, `request::BUILDER_BPS`; README "Fees") to the
+The program pays the builders' fee (5% of each fee paid at settlement, `request::BUILDER_BPS`; `docs/DESIGN.md` §4) to the
 associated Token-2022 account, for the pinned mint, of one wallet fixed at build time, as the mint is:
 - mainnet default: `J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G` (ember's; a destination address only);
 - `SOL_PQTLSN_BUILDER=<wallet>` at build time sets another. Devnet and local builds set the deployer's, so tests can
