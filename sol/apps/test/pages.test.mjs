@@ -12,7 +12,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { createPrivateKey, sign as edSign } from "node:crypto";
+import { createPrivateKey, generateKeyPairSync, sign as edSign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join, dirname, extname } from "node:path";
@@ -116,7 +116,11 @@ async function open(browser, path, tape, { edit = null, missing = null, live = R
       return r.fulfill({ response: res });
     }
     if (!(k in replay)) {
-      const m = missing ? missing(body.method, body.params) : undefined;
+      // The pages read the devnet test mint's decimals (one account, recorded after the tapes
+      // were): Token-2022, 6 decimals, as sol/DEVNET.md says.
+      const isMint = body.method === "getMultipleAccounts" && body.params[0].length === 1 && body.params[0][0] === DEV.mint;
+      const m = isMint ? { context: { slot: SLOT }, value: [{ owner: TOKEN22, lamports: 1e7, data: [Buffer.from(mintAccount().data).toString("base64"), "base64"], executable: false, rentEpoch: 0 }] }
+        : missing ? missing(body.method, body.params) : undefined;
       if (m !== undefined) return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ jsonrpc: "2.0", id: body.id, result: m }) });
       return r.fulfill({ status: 500, body: JSON.stringify({ error: `not in the tape: ${k.slice(0, 200)}` }) });
     }
@@ -236,19 +240,19 @@ test("live: a bet on a crates.io value, proposed, accepted, read through the dev
     await P.locator("#stake-b").fill("10");
     await P.locator("#stake-b").dispatchEvent("input");
     await P.locator("#propose:not([disabled])").click();
-    await P.locator("#propose-log .ok a").waitFor({ timeout: 120000 });
+    await P.locator("#propose-log .ok a").last().waitFor({ timeout: 120000 });
     const link = await P.locator("#propose-log .ok a").last().getAttribute("href");
     console.log("bet", link);
     // B reads the terms and accepts.
     await B.page.goto(link.replace(/^https?:\/\/[^/]+/, base));
     await B.page.locator("#actions button", { hasText: "Accept" }).click();
-    await B.page.locator("#bet-log .ok").waitFor({ timeout: 120000 });
+    await B.page.getByText(/^Bet \S+: ACTIVE$/).waitFor({ timeout: 120000 });
     // A asks the devnet prover; the page submits the reading when it is FULFILLED.
     await P.goto(link.replace(/^https?:\/\/[^/]+/, base));
     await P.reload();
     await P.locator("#connect:not([disabled])").click();
     await P.locator("#actions button", { hasText: "Ask the devnet prover" }).click();
-    await P.locator("#bet-log .ok", { hasText: "submitted" }).waitFor({ timeout: 900000 });
+    await P.locator("#bet-log .ok", { hasText: "submitted" }).last().waitFor({ timeout: 900000 });
     console.log(await text(P, "#bet-log"));
     // Anyone settles once the window has closed (150 slots, about a minute).
     for (let i = 0; i < 30; i++) {
@@ -388,7 +392,7 @@ test("escrow: a custom-cluster link fills nothing; the visitor types the ids and
     // Typed in, not confirmed: refused.
     const inputs = page.locator("#view .custom input:not([type=checkbox])");
     await inputs.nth(0).fill("http://127.0.0.1:8899");
-    for (let i = 1; i <= 3; i++) await inputs.nth(i).fill(ATTACKER);
+    for (let i = 1; i <= 4; i++) await inputs.nth(i).fill(ATTACKER);
     await page.locator("#view .custom button", { hasText: "Use this deployment" }).click();
     assert.match(await text(page, "#view .custom .bad"), /confirm that these are not the project's programs/);
     await page.locator("#custom-ack").check();
@@ -418,5 +422,302 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
         assert.match(err || "", /confirm that the program id you typed is not the project's/);
       }
     }
+  } finally { await browser.close(); }
+});
+
+// --- the review of the two wallet pages (PQTLSN_KIMI_REVIEW_PAGES_CODE): F1, F2, F6, F7, F9 -------
+//
+// Offline: a fake devnet answers every RPC call from accounts the test writes, and records every
+// transaction the page sends (its instructions decoded); a fake `pqtlsn bridge` answers the page's
+// fetches. The wallets are throwaway Ed25519 keys made here.
+
+const DEV = { sol: "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u", escrow: "7kn99Z3T6fQPWWtHrc764MpGcQ8Frce3HHa2VMDVXmwg", sentry: "6hQPZnJFR1kEtsKP57nxz5eFpiqvJ19TA1JNANKz4rit",
+  lockfile: "APbAFZgjaBEi3phcrotKVZKiztaJUziCK1BqxGih6XtQ", mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+  seat: "DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
+const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", LOADER = "BPFLoaderUpgradeab1e11111111111111111111111", SYSTEM = "11111111111111111111111111111111";
+const SLOT = 400_000_000;
+const addrOf = (n) => b58(new Uint8Array(32).fill(n));
+
+/** A throwaway wallet key file; its address. */
+function walletKey() {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const seed = Buffer.from(privateKey.export({ format: "jwk" }).d, "base64url"), pub = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
+  const file = join(mkdtempSync(join(tmpdir(), "pqtlsn-key-")), "k.json");
+  writeFileSync(file, JSON.stringify([...seed, ...pub]));
+  return { file, address: b58(pub) };
+}
+
+/** The site's own modules and layouts, as a page loads them. */
+async function siteModules() {
+  await up();
+  const m = (p) => import(pathToFileURL(join(site, "sol", p)).href);
+  const [codec, crypto, es, lf, sol] = await Promise.all([m("explorer/codec.js"), m("explorer/crypto.js"), m("lib/escrow.js"), m("lib/lockfile.js"), m("solana.js")]);
+  const L = JSON.parse(readFileSync(join(site, "sol/explorer/layouts.json"), "utf8")), S = JSON.parse(readFileSync(join(site, "sol/explorer/layouts-sol.json"), "utf8"));
+  const pda = (seeds, program) => sol.findProgramAddress(seeds, typeof program === "string" ? codec.b58decode(program) : program);
+  return { ...codec, keccak256: crypto.keccak256, es, lf, L, S, pda };
+}
+
+/** Bytes of a table `t` with named fields set (numbers little-endian at the field's width). */
+function fill(t, sets, M, magic = t.magic) {
+  const d = new Uint8Array(t.len);
+  if (magic) d.set(M.utf8(magic), 0);
+  for (const [name, v] of Object.entries(sets)) {
+    const f = t.fields.find((x) => x.name === name);
+    if (!f) throw new Error(`no field ${name}`);
+    if (v instanceof Uint8Array) d.set(v, f.at);
+    else if (typeof v === "string") d.set(M.b58decode(v), f.at);
+    else { let x = BigInt(v); for (let i = 0; i < f.len; i++) { d[f.at + i] = Number(x & 255n); x >>= 8n; } }
+  }
+  return d;
+}
+
+/** A legacy transaction's instructions: `{ program, data }`. */
+function txInstructions(raw, M) {
+  const b = Buffer.from(raw, "base64");
+  let i = 0;
+  const cu = () => { let n = 0, s = 0; for (;;) { const x = b[i++]; n |= (x & 0x7f) << s; if (!(x & 0x80)) return n; s += 7; } };
+  const nsig = cu();
+  i += 64 * nsig + 3;
+  const keys = Array.from({ length: cu() }, () => { const k = M.b58encode(b.subarray(i, i + 32)); i += 32; return k; });
+  i += 32;
+  return Array.from({ length: cu() }, () => {
+    const program = keys[b[i++]];
+    const accounts = Array.from({ length: cu() }, () => keys[b[i++]]);
+    const n = cu();
+    const data = b.subarray(i, i + n); i += n;
+    return { program, accounts, data: Uint8Array.from(data) };
+  });
+}
+
+/** The fake devnet: `accounts` (address → { owner, data, executable }) answers reads; every sent
+ *  transaction is decoded into `sent` and confirmed; `onSend(ixs)` may change the accounts. */
+function fakeDevnet(M, accounts, { onSend = () => {} } = {}) {
+  const sent = [];
+  const acct = (a) => { const x = accounts.get(a); return x ? { owner: x.owner, lamports: x.lamports ?? 10_000_000, data: [Buffer.from(x.data).toString("base64"), "base64"], executable: !!x.executable, rentEpoch: 0 } : null; };
+  const answer = (method, params) => {
+    switch (method) {
+      case "getGenesisHash": return DEV.genesis;
+      case "getSlot": return SLOT;
+      case "getMultipleAccounts": return { context: { slot: SLOT }, value: params[0].map(acct) };
+      case "getAccountInfo": return { context: { slot: SLOT }, value: acct(params[0]) };
+      case "getBalance": return { context: { slot: SLOT }, value: 5_000_000_000 };
+      case "getSignaturesForAddress": return [];
+      case "getTransaction": return null;
+      case "getMinimumBalanceForRentExemption": return 1_000_000;
+      case "getLatestBlockhash": return { context: { slot: SLOT }, value: { blockhash: b58(new Uint8Array(32).fill(3)), lastValidBlockHeight: 1000 } };
+      case "getBlockHeight": return 900;
+      case "getSignatureStatuses": return { context: { slot: SLOT }, value: params[0].map(() => ({ slot: SLOT, confirmations: 1, err: null, confirmationStatus: "confirmed" })) };
+      case "sendTransaction": {
+        const ixs = txInstructions(params[0], M);
+        sent.push(ixs);
+        onSend(ixs);
+        return M.b58encode(Buffer.from(params[0], "base64").subarray(1, 65));
+      }
+      default: return undefined;
+    }
+  };
+  return { sent, answer };
+}
+
+/** A bet of the devnet escrow in bytes: PROPOSED unless `state`, its topic id computed under `base`
+ *  (the sol-pqtlsn the escrow that wrote it reads), its terms hash over its terms. */
+function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base = DEV.sol, state = 0, notBefore = 1_700_000_000 }) {
+  const { S, es } = M;
+  const B = S.escrow.bet;
+  const name = M.utf8(es.parseUrl(url).host), strike = M.utf8("1");
+  const d = fill(B, { STATE: state, ROW: 0xff, PARTY_A: partyA, PARTY_B: partyB, ID: 7, STAKE_A: 4_000_000, STAKE_B: 6_000_000, NOT_BEFORE: notBefore,
+    ACCEPT_DEADLINE_SLOT: SLOT + 10_000, WINDOW_SLOTS: 150, EXPIRY_SLOT: SLOT + 300_000, MAX_SKEW_S: 600, RULE: 1, Q: 1, N_NEUTRAL: seats.length - 2, N_KEYS: 1,
+    NAME_ONLY: 0, STRIKE_KIND: 2, STRIKE_LEN: strike.length, QUERY_INDEX: queryIndex, NAME_LEN: name.length, TEMPLATE: es.getTemplate(url).digest,
+    SEAT_A: seats[0], SEAT_B: seats[1], NEUTRAL: Uint8Array.from(seats.slice(2).flatMap((s) => [...M.b58decode(s)])), KEYS: new Uint8Array(32).fill(0x33), STRIKE: strike, QUERY: query, NAME: name }, M);
+  const at = (n) => B.fields.find((x) => x.name === n).at;
+  d.set(es.topicId(S, es.decodeBet(d, S), base), at("TOPIC_ID"));
+  d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS)), at("TERMS_HASH"));
+  return { owner: DEV.escrow, data: d };
+}
+
+const seatAccount = (M, owner) => ({ owner: DEV.sol, data: fill({ ...M.L.seat, magic: M.L.magic.seat }, { OWNER: owner }, M) });
+const mintAccount = () => { const d = new Uint8Array(82); d[44] = 6; d[45] = 1; return { owner: TOKEN22, data: d }; };
+
+/** A FULFILLED request of the devnet sol-pqtlsn answering `query` with `value`, read now. */
+function fulfilled(M, { requester, payer = requester, seat, submitter, query, value = "5" }) {
+  const { L } = M;
+  const cur = L.request_layouts.find((x) => x.current);
+  const head = fill({ ...L.request_head, len: cur.head_len, magic: cur.magic }, { STATE: L.states.FULFILLED, N_QUERIES: 1, REQUESTER: requester, PAYER: payer, SEAT: seat, SUBMITTER: submitter,
+    RESULT_DATE: Math.floor(Date.now() / 1000) - 5, RESULT_KIND: 2, RESULT_LEN: value.length, RESULT_VALUE: M.utf8(value), DEADLINE_SLOT: SLOT + 1000 }, M);
+  const d = new Uint8Array(cur.head_len + query.length);
+  d.set(head);
+  d.set(query, cur.head_len);
+  return { owner: DEV.sol, data: d };
+}
+
+const tagsSent = (sent, program) => sent.flat().filter((x) => x.program === program).map((x) => x.data[0]);
+
+test("escrow: Accept is offered only for a bet whose evidence and query this page can answer exactly (F1, F2, F10)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const B = walletKey(), A = addrOf(41), other = addrOf(42);
+  const seats = [addrOf(51), addrOf(52), addrOf(53)];
+  const url = "https://api.kraken.com/0/public/Time";
+  const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A)], [seats[1], seatAccount(M, B.address)], [seats[2], seatAccount(M, other)]]);
+  const T = JSON.parse(readFileSync(join(here, "fixtures.json"), "utf8")).escrow.query_typed;
+  const cases = [
+    ["nested", addrOf(61), { query: M.es.encodeQuery(M.L, { pointer: "/a/b" }) }, true, /query 0 of the request: key "a" → key "b", a number/],
+    ["another base program", addrOf(62), { query: M.es.encodeQuery(M.L, { pointer: "/a/b" }), base: addrOf(99) }, false, /not this page's sol-pqtlsn/],
+    ["a key holding a slash", addrOf(63), { query: M.unhex(T.key_slash) }, false, /query 0 of the request: key "a\/b", a number[\s\S]*will not accept it/],
+    ["a key of digits", addrOf(64), { query: M.unhex(T.key_zero) }, false, /query 0 of the request: key "0", a number/],
+    ["query index 1", addrOf(65), { query: M.es.encodeQuery(M.L, { pointer: "/a/b" }), queryIndex: 1 }, false, /query 1 of a request/],
+  ];
+  for (const [, bet, o] of cases) accounts.set(bet, betAccount(M, { partyA: A, partyB: B.address, seats, url, ...o }));
+  const chain = fakeDevnet(M, accounts);
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await injectWallet(page, B.file, "B");
+    await page.goto(`${base}/sol/escrow/`);
+    await page.locator("#connect:not([disabled])").click();
+    await page.locator("#wallet .addr").waitFor();
+    for (const [label, bet, , accept, words] of cases) {
+      await page.evaluate(([b, u]) => { location.hash = new URLSearchParams({ bet: b, url: u }).toString(); }, [bet, url]);
+      await page.locator("#view h2", { hasText: `Bet ${bet.slice(0, 4)}` }).waitFor({ timeout: 30000 });
+      await page.locator("#actions > *").first().waitFor();
+      const t = await text(page, "#view");
+      assert.match(t, words, label);
+      assert.equal(await page.locator("#actions button", { hasText: "Accept" }).count(), accept ? 1 : 0, `${label}: ${await text(page, "#actions")}`);
+    }
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("escrow: a pool reading the page asked for is followed from the chain: FULFILLED, submitted, settled and closed (F6, F12, F3)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const A = walletKey(), B = addrOf(43), owner = addrOf(44);
+  const seats = [addrOf(54), addrOf(55), DEV.seat];
+  const url = "https://api.kraken.com/0/public/Time", bet = addrOf(66), R = addrOf(67);
+  const query = M.es.encodeQuery(M.L, { pointer: "/result/unixtime" });
+  const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [DEV.seat, seatAccount(M, owner)],
+    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })], [R, fulfilled(M, { requester: A.address, seat: DEV.seat, submitter: DEV.prover, query })]]);
+  // The page's CloseRequest closes the request, as the program would.
+  const chain = fakeDevnet(M, accounts, { onSend: (ixs) => { if (ixs.some((x) => x.program === DEV.sol && x.data[0] === M.L.tags.CLOSE_REQUEST)) accounts.delete(R); } });
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await injectWallet(page, A.file, "A");
+    // Where the flow stood when the tab was lost: the request created, nothing since.
+    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [`pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`, JSON.stringify({ route: "pool", request: R, sig: "1".repeat(64), lastValid: 1000 })]);
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.locator("#connect:not([disabled])").click();
+    await page.locator("#actions button", { hasText: "resume it from the chain" }).click();
+    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    const log = await text(page, "#bet-log");
+    assert.match(log, /request \S+: FULFILLED, value 5/);
+    assert.match(log, /✓ submitted/);
+    assert.match(log, /✓ settled and closed/);
+    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "one Submit to the bet");
+    const T = M.L.tags;
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.SETTLE, T.CLOSE_REQUEST], "then the request settled and closed by its requester");
+    const submitAt = chain.sent.findIndex((t) => t.some((x) => x.program === DEV.escrow)), closeAt = chain.sent.findIndex((t) => t.some((x) => x.program === DEV.sol));
+    assert.ok(submitAt < closeAt, "the bet took the reading before the request closed");
+    assert.equal(await page.evaluate((k) => localStorage.getItem(k), `pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`), null, "nothing left to resume");
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("escrow: the bridge's reading stays open until the bet has it, then the bridge settles and closes it (F9)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const A = walletKey(), B = addrOf(45), requester = addrOf(46);
+  const seats = [addrOf(56), addrOf(57), addrOf(58)];
+  const url = "https://api.example.com/v1/price", bet = addrOf(68), R = addrOf(69);
+  const query = M.es.encodeQuery(M.L, { pointer: "/data/0/price" });
+  const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [seats[2], seatAccount(M, addrOf(47))],
+    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })]]);
+  const chain = fakeDevnet(M, accounts);
+  const events = [];
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await page.route("http://127.0.0.1:47999/**", async (r) => {
+      const u = new URL(r.request().url()), m = r.request().method();
+      const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, content-type", "access-control-allow-methods": "GET, POST" };
+      if (m === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
+      const json = (o) => r.fulfill({ status: 200, contentType: "application/json", headers: cors, body: JSON.stringify(o) });
+      events.push(`${m} ${u.pathname}`);
+      if (u.pathname === "/v1/hello") return json({ bridge: 1, program: DEV.sol, requester });
+      if (u.pathname === "/v1/prove") {
+        events.push(JSON.parse(r.request().postData()));
+        // The bridge's prover answers the request and, asked not to settle, leaves it open.
+        accounts.set(R, fulfilled(M, { requester, seat: seats[2], submitter: requester, query }));
+        return json({ job: 0 });
+      }
+      if (u.pathname === "/v1/jobs/0") return json({ job: 0, state: "done", exit: 0, log: [], result: { request: R, settled: false } });
+      if (u.pathname === "/v1/jobs/0/finish") { events.push({ sentBeforeFinish: chain.sent.length }); accounts.delete(R); return json({ job: 1 }); }
+      if (u.pathname === "/v1/jobs/1") return json({ job: 1, state: "done", exit: 0, log: [], result: { request: R, closed: true } });
+      return r.fulfill({ status: 404, body: "{}" });
+    });
+    await injectWallet(page, A.file, "A");
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.locator("#connect:not([disabled])").click();
+    const panel = page.locator(".card", { hasText: "Your own prover, through pqtlsn bridge" });
+    await panel.waitFor();
+    const cmd = await panel.locator("pre").innerText();
+    for (const flag of [`--program ${DEV.sol}`, "--rpc ", "--keypair ", "--token ", "--max-seat-fee 0"]) assert.ok(cmd.includes(flag), `${flag} in ${cmd}`);
+    await panel.locator("input.wide").fill(`https://emberian.github.io/pqtlsn/sol/prove/#bridge=127.0.0.1:47999&token=${"ab".repeat(32)}`);
+    await panel.locator("input:not(.wide)").fill("1.2.3.4:5");
+    await panel.locator("button", { hasText: "Prove through my bridge" }).click();
+    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    const job = events.find((e) => typeof e === "object" && "url" in e);
+    assert.deepEqual([job.no_settle, job.pointer, job.type, job.seat_tcp], [true, "/data/0/price", "number", "1.2.3.4:5"]);
+    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "the bet took the reading");
+    assert.equal(events.find((e) => e.sentBeforeFinish != null)?.sentBeforeFinish, 1, "the bridge was asked to finish only after the bet took the reading");
+    assert.match(await text(page, "#bet-log"), /the bridge settled and closed the request/);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("watchtower: two prerecorded seats and quorum 1 count one reading per entry, and Seal follows; an empty prefunded reading is no reading (F7, F8)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const A = walletKey();
+  const subject = addrOf(70), pd = M.b58encode((await M.pda([M.b58decode(subject)], LOADER))[0]);
+  const lockText = '[[package]]\nname = "itoa"\nversion = "1.0.19"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"\n';
+  const e0 = M.lf.parseLock(lockText).entries[0];
+  const seats = [addrOf(71), addrOf(72), addrOf(73)];
+  const sentry = M.b58encode((await M.pda([M.utf8("sentry"), M.b58decode(DEV.sentryAdmin)], DEV.sentry))[0]);
+  const art = await M.lf.artifactAddress(M.pda, DEV.sentry, sentry, e0.crate, e0.version);
+  const readingAt = async (s) => M.b58encode(await M.lf.seatReadingAddress(M.pda, DEV.sentry, art, s));
+  const SR = M.S.sentry.seat_reading, RD = M.S.sentry.reading;
+  const reading = (s) => {
+    const rd = fill({ ...RD, magic: null }, { request: addrOf(80), seat: s, checksum: e0.checksum, date: 1_796_000_000 }, M, null);
+    return { owner: DEV.sentry, data: fill(SR, { SENTRY: sentry, ARTIFACT: art, REQUESTER: addrOf(81), READING: rd }, M) };
+  };
+  const programAccount = new Uint8Array(36); programAccount[0] = 2; programAccount.set(M.b58decode(pd), 4);
+  const programData = new Uint8Array(45); programData[0] = 3; programData[4] = 9; programData[12] = 1; programData.set(M.b58decode(addrOf(82)), 13);
+  const accounts = new Map([[DEV.mint, mintAccount()], [subject, { owner: LOADER, data: programAccount, executable: true }], [pd, { owner: LOADER, data: programData }],
+    [await readingAt(seats[0]), reading(seats[0])], [await readingAt(seats[1]), reading(seats[1])],
+    // Anyone may send lamports to the third seat's absent reading: an empty System account there.
+    [await readingAt(seats[2]), { owner: SYSTEM, data: new Uint8Array(0), lamports: 1 }]]);
+  const chain = fakeDevnet(M, accounts);
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await injectWallet(page, A.file, "A");
+    await page.goto(`${base}/sol/watchtower/`);
+    await page.locator("#connect:not([disabled])").click();
+    await page.locator("#wallet .addr").waitFor();
+    await page.locator("#paste").fill(lockText);
+    await page.locator("#paste").dispatchEvent("input");
+    await page.locator("#subject").fill(subject);
+    await page.locator("#subject").dispatchEvent("change");
+    await page.locator("#seats").fill(seats.join(","));
+    await page.locator("#seats").dispatchEvent("input");
+    await page.locator("#attest:not([disabled])").waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}: ${await page.locator("#attest").getAttribute("title")}`); });
+    await page.locator("#attest").click();
+    await page.locator("#progress", { hasText: "sealed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#progress")}`); });
+    const log = await text(page, "#progress");
+    assert.match(log, /1 readings to count now; 0 missing/);
+    assert.doesNotMatch(log, /stopped/);
+    assert.deepEqual(tagsSent(chain.sent, DEV.lockfile), [0, 1, 2, 3], "Create, Post, one Fill, Seal");
+    assert.deepEqual(errors.filter((e) => !/attestation is gone/.test(e)), []);
   } finally { await browser.close(); }
 });

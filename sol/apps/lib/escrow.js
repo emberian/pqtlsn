@@ -232,20 +232,28 @@ export function nativeQuery(L, q) {
   try { return eq(encodeQuery(L, { pointer, type: r.type }), q) ? { pointer, type: r.type } : null; } catch { return null; }
 }
 
-/** A pool request asking exactly a bet's question (`CreateRequest`, layouts.json's
- *  create_request_data in field order): `c` holds nonce, proverFee, seatFee, deadlineSlot,
- *  claimWindow, prover (32 or null for any), spki (32), name, templateBytes (the encoding),
- *  url, query. Accounts as `Ix::create_request` with the requester paying. */
+/** A pool request asking exactly a bet's question (`CreateRequest`), its data built field by field
+ *  in the order layouts.json's create_request_data lists them, each fixed field at its width; a
+ *  field this page has no value for is refused, never guessed. `c` holds nonce, proverFee,
+ *  seatFee, deadlineSlot, claimWindow, prover (32 or null for any), spki (32), name,
+ *  templateBytes (the encoding), url, query. Accounts as `Ix::create_request`, the requester
+ *  paying. */
 export async function poolRequestIx({ L, pda, program, mint, builderToken, token = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" }, requester, requesterToken, seat, c) {
   const T = L.create_request_data;
   const name = utf8(c.name), url = utf8(c.url);
-  const d = cat(Uint8Array.of(T.tag), ...[c.nonce, c.proverFee, c.seatFee, c.deadlineSlot, c.claimWindow].map((v) => le(v, 8)),
-    Uint8Array.of(L.modes.POOL, L.shapes.JOINT, L.prover_pay.ON_ANSWER, c.check || 0),
-    c.prover ? key(c.prover) : new Uint8Array(32), c.spki, Uint8Array.of(name.length), name, templateDigest(c.templateBytes),
-    le(c.templateBytes.length, 2), c.templateBytes, le(url.length, 2), url, c.query);
-  // The fixed head must sit where the layouts say (a moved field is a refusal here, not a request
-  // the program misreads).
-  for (const [n, at] of [["nonce", 1], ["mode", 41], ["prover", 45]]) if (field(T, n).at !== at) throw new Error(`create_request_data.${n} moved: the page is older than these layouts`);
+  const vals = {
+    tag: Uint8Array.of(T.tag), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8), claim_window: le(c.claimWindow, 8),
+    mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), disclosure: L.disclosure ? Uint8Array.of(L.disclosure.FULL) : null, prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
+    check: Uint8Array.of(c.check || 0), fact_policy: L.request_consts.FACT_POLICY_LEN ? new Uint8Array(L.request_consts.FACT_POLICY_LEN) : null,
+    prover: c.prover ? key(c.prover) : new Uint8Array(32), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
+    template_len: le(c.templateBytes.length, 2), "template bytes": c.templateBytes, url_len: le(url.length, 2), url, queries: c.query,
+  };
+  const d = cat(...T.fields.map((f) => {
+    const v = vals[f.name];
+    if (v == null) throw new Error(`create_request_data.${f.name}: a field this page does not know (it is older than these layouts)`);
+    if (typeof f.len === "number" && v.length !== f.len) throw new Error(`create_request_data.${f.name}: ${v.length} bytes, the layouts say ${f.len}`);
+    return v;
+  }));
   const p = key(program);
   const req = (await pda([utf8("request"), key(requester), le(c.nonce, 8)], p))[0];
   const esc = (await pda([utf8("escrow"), req], p))[0];

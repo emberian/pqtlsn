@@ -193,7 +193,11 @@ request when the reading is recorded. So front-running a `Fill`, or a `Record`, 
 
 A wallet, an explorer, CI, or a program reading the bytes checks:
 1. the owner is the attestation program it trusts, and `subject` is the program;
-2. sentry and sentry program are the ones it trusts;
+2. sentry and sentry program are the ones it trusts, and the sentry reads the sol-pqtlsn deployment it trusts
+   (`SOL_PROGRAM` in the sentry's account, fixed at its `Init`). The attestation program checks none of this: an
+   attestation may name any sentry, and its readings are then that program's. A sentry trusted by address alone is
+   enough when the address is the sentry program's `["sentry", admin]` of an admin the reader trusts, since only that
+   program writes there and only at that admin's `Init`; the watchtower page checks all three;
 3. every accepted seat is one it trusts, and `quorum` is at least its minimum;
 4. the state is `COMPLETE`;
 5. if it wants the owner's statement: `authority_signed`, with `upgrade authority` equal to the program's current
