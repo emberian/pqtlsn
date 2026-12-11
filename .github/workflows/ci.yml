@@ -105,7 +105,7 @@ jobs:
           persist-credentials: false
       - name: toolchain
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
           rustup default "$RUST_TOOLCHAIN"
       - name: agave
         run: |
@@ -162,6 +162,8 @@ jobs:
         run: |
           SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP \
             cargo run --locked -q -p pqtlsn-sol-client --example apps_fixtures | diff -u apps/test/fixtures.json -
+          # The tests read the site seat/site.mjs assembles, which carries the seat's wasm.
+          sh ../seat/build.sh
           node --test apps/test/encode.test.mjs apps/test/pages.test.mjs
       - name: LiteSVM and host tests (every test target of the workspace)
         working-directory: sol
