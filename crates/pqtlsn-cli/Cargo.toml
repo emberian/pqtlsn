@@ -22,3 +22,7 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The end-to-end tests' TLS server (`pqtlsn-mpc/tests/common`), for the probe-under-roots test.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

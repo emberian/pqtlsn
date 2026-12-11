@@ -10,8 +10,12 @@
 //! pins) and `root.der` is what the seat (`"roots"`) and the prover (`pqtlsn prove --roots`) trust.
 //!
 //! ```text
-//! cargo run --release -p pqtlsn-mpc --example standin_registry -- DIR [PORT] [NAME]
+//! cargo run --release -p pqtlsn-mpc --example standin_registry -- DIR [PORT] [NAME] [BIND]
 //! ```
+//!
+//! `BIND` is the address it listens on, `127.0.0.1` by default. A client that dials the name at
+//! port 443 (the feeds keeper, `pqtlsn-sol feeds keep`) needs `0.0.0.0` with `PORT` 443 on macOS,
+//! which lets an unprivileged process take a low port on the wildcard address only.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -40,9 +44,10 @@ fn imf_fixdate(t: u64) -> String {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().expect("usage: standin_registry DIR [PORT] [NAME]"));
+    let dir = PathBuf::from(args.next().expect("usage: standin_registry DIR [PORT] [NAME] [BIND]"));
     let port: u16 = args.next().map_or(8443, |p| p.parse().expect("PORT"));
     let name = args.next().unwrap_or_else(|| "localhost".into());
+    let bind: std::net::IpAddr = args.next().map_or(std::net::Ipv4Addr::LOCALHOST.into(), |b| b.parse().expect("BIND: an IP address"));
     std::fs::create_dir_all(&dir).expect("DIR");
     let (root, leaf, key) = (dir.join("root.der"), dir.join("leaf.der"), dir.join("leaf.key"));
     let pki = if key.exists() {
@@ -55,8 +60,8 @@ fn main() {
         pki
     };
     let spki = pqtlsn_tls::webpki::leaf_spki_sha256(pki.leaf_der()).expect("leaf SPKI");
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind");
-    println!("standin {name} 127.0.0.1:{port} spki {}", spki.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let listener = std::net::TcpListener::bind((bind, port)).expect("bind");
+    println!("standin {name} {bind}:{port} spki {}", spki.iter().map(|b| format!("{b:02x}")).collect::<String>());
     let body_file = dir.join("body.json");
     let response = std::sync::Arc::new(move || {
         let body = std::fs::read(&body_file).unwrap_or_default();

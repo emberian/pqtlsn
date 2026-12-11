@@ -557,10 +557,15 @@ fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
 
 /// One plain TLS client (the clear engine) through the notarization driver: `GET /` in `group`
 /// under `suite`.
-fn clear_get(url: &HttpsUrl, group: NamedGroup, suite: CipherSuite) -> Result<Notarized, String> {
+/// The certificate chain is checked under `roots` (none: the Mozilla roots), as the session's.
+fn clear_get(url: &HttpsUrl, group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> Result<Notarized, String> {
     let host = &url.host;
     let request = pqtlsn_tls::http::build_get_request(host, "/", &[]).map_err(|e| e.to_string())?;
-    let mut engine = ClearEngine::new(group, suite, FlightPolicy::web(host, now_unix()));
+    let mut policy = FlightPolicy::web(host, now_unix());
+    if !roots.is_empty() {
+        policy.roots = pqtlsn_tls::webpki::Roots::Custom(roots.to_vec());
+    }
+    let mut engine = ClearEngine::new(group, suite, policy);
     let mut stream = connect(url)?;
     mpc_notarize(&mut engine, &mut stream, host, &request, &[], Timing::default()).map_err(|e| e.to_string())
 }
@@ -650,7 +655,7 @@ fn probe(host_port: &str) -> Result<(), String> {
         let start = std::time::Instant::now();
         let mut row = serde_json::json!({ "group": group.name(), "group_code": format!("{:#06x}", group.id()),
             "cipher_suite": suite.name() });
-        match clear_get(&url, group, suite) {
+        match clear_get(&url, group, suite, &[]) {
             Ok(n) => {
                 row["supported"] = true.into();
                 row["certificate_chain_len"] = n.flight.certificate_chain.len().into();
@@ -673,8 +678,9 @@ fn probe(host_port: &str) -> Result<(), String> {
 }
 
 /// The group and suite to run the MPC handshake in: where either is `auto`, the server is asked
-/// with a plain client first (the prover's own connection, no secrets involved).
-fn choose_group(url: &HttpsUrl, choice: GroupChoice, suite: SuiteChoice) -> Result<(NamedGroup, CipherSuite), String> {
+/// with a plain client first (the prover's own connection, no secrets involved), its chain checked
+/// under the session's `roots`.
+fn choose_group(url: &HttpsUrl, choice: GroupChoice, suite: SuiteChoice, roots: &[Vec<u8>]) -> Result<(NamedGroup, CipherSuite), String> {
     let groups: &[NamedGroup] = match choice {
         GroupChoice::Auto => &[NamedGroup::MlKem1024, NamedGroup::X25519MlKem768],
         GroupChoice::Pure => &[NamedGroup::MlKem1024],
@@ -687,7 +693,7 @@ fn choose_group(url: &HttpsUrl, choice: GroupChoice, suite: SuiteChoice) -> Resu
     let mut errors = Vec::new();
     for group in groups {
         for suite in suites {
-            match clear_get(url, *group, *suite) {
+            match clear_get(url, *group, *suite, roots) {
                 Ok(_) => return Ok((*group, *suite)),
                 Err(e) => errors.push(format!("{} {}: {e}", group.name(), suite.name())),
             }
@@ -980,11 +986,11 @@ fn notarize(
 ) -> Result<serde_json::Value, String> {
     let url = HttpsUrl { pin: options.server_addrs.clone(), ..parse_https_url(url_text)? };
     let (group, suite) = match key_exchange {
-        KeyExchange::Shared => choose_group(&url, choice, suite_choice)?,
+        KeyExchange::Shared => choose_group(&url, choice, suite_choice, &options.roots)?,
         KeyExchange::SplitHybrid if matches!(choice, GroupChoice::Pure) => {
             return Err("--split-hybrid needs the hybrid group X25519MLKEM768".into());
         }
-        KeyExchange::SplitHybrid => choose_group(&url, GroupChoice::Hybrid, suite_choice)?,
+        KeyExchange::SplitHybrid => choose_group(&url, GroupChoice::Hybrid, suite_choice, &options.roots)?,
     };
     let (request, private) = request_of(&url, raw_headers, redact_headers, options.data.as_deref(), options.redact_body)?;
     let mode = if seats == 1 { Mode::TwoParty } else { Mode::Quorum { seats, threshold } };
@@ -1769,8 +1775,32 @@ fn main() {
     }
 }
 
+/// The end-to-end tests' TLS server, for the probe test below.
+#[cfg(test)]
+#[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
+mod test_common;
+
 #[cfg(test)]
 mod tests {
+    use super::test_common as common;
+
+    /// The group probe and the SPKI probe check the server's chain under the session's `--roots`:
+    /// a server under a private root passes with that root and is refused under the Mozilla roots
+    /// (the feeds keeper's run against a local key source failed at the probe before this).
+    #[test]
+    fn the_probe_handshake_verifies_under_the_session_roots() {
+        use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+        let (pki, _) = common::server::pki_named("localhost");
+        let root = pki.root_der.clone();
+        let port = common::server::serve_forever(pki, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256);
+        let url =
+            super::HttpsUrl { pin: vec![([127, 0, 0, 1], port).into()], ..super::parse_https_url(&format!("https://localhost:{port}/")).unwrap() };
+        let (g, s) = (NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256);
+        assert!(super::clear_get(&url, g, s, &[]).is_err(), "a private root is not a Mozilla root");
+        assert!(super::clear_get(&url, g, s, std::slice::from_ref(&root)).is_ok());
+        assert_eq!(super::choose_group(&url, super::GroupChoice::Auto, super::SuiteChoice::Auto, &[root]).unwrap(), (g, s));
+    }
+
     /// Review K2 (Kimi, product path): a URL with checked addresses is dialled at them, never by
     /// its name, so a name whose answers change after the check cannot redirect the connection.
     #[test]

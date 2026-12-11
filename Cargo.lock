@@ -1526,6 +1526,7 @@ dependencies = [
  "pqtlsn-sol-wire",
  "pqtlsn-tls",
  "pqtlsn-transport",
+ "rcgen",
  "serde_json",
 ]
 

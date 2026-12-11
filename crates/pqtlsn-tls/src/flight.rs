@@ -480,11 +480,7 @@ impl ServerFlight {
         match (self.expect, ty) {
             (Expect::EncryptedExtensions, HS_ENCRYPTED_EXTENSIONS) => {
                 let exts = parse_extension_list(parse_handshake_message(message, HS_ENCRYPTED_EXTENSIONS)?)?;
-                for (t, _) in &exts {
-                    if matches!(*t, EXT_SUPPORTED_GROUPS | EXT_KEY_SHARE | EXT_PRE_SHARED_KEY | EXT_EARLY_DATA) {
-                        return hs_err(format!("forbidden EncryptedExtensions extension {t}"));
-                    }
-                }
+                check_encrypted_extensions(&exts)?;
                 let alpn = alpn_from_encrypted_extensions(&exts)?;
                 if let Some(a) = &alpn {
                     if !self.policy.alpn_protocols.contains(a) {
@@ -563,6 +559,20 @@ impl Drop for ServerFlight {
     }
 }
 
+/// Refuse an `EncryptedExtensions` extension that would change the key schedule or belongs in
+/// `ServerHello` (`key_share`, `pre_shared_key`) or that this client never offers (`early_data`).
+/// `supported_groups` is allowed: RFC 8446 section 4.2 lists it for `EncryptedExtensions`, where a
+/// server names the groups it prefers (OpenSSL sends it whenever the client's share is not its first
+/// choice); it changes nothing in this connection (section 4.2.7) and is read no further.
+fn check_encrypted_extensions(exts: &[(u16, Vec<u8>)]) -> Result<()> {
+    for (t, _) in exts {
+        if matches!(*t, EXT_KEY_SHARE | EXT_PRE_SHARED_KEY | EXT_EARLY_DATA) {
+            return hs_err(format!("forbidden EncryptedExtensions extension {t}"));
+        }
+    }
+    Ok(())
+}
+
 /// Verify a complete flight given as raw records: the server `Finished` must arrive in the last
 /// record that is not a compatibility `change_cipher_spec`, and nothing may follow it.
 pub fn verify_flight(
@@ -617,11 +627,7 @@ pub fn verify_resumed_flight(
         return hs_err("a resumed flight is EncryptedExtensions then Finished");
     }
     let exts = parse_extension_list(parse_handshake_message(&messages[0], HS_ENCRYPTED_EXTENSIONS)?)?;
-    for (t, _) in &exts {
-        if matches!(*t, EXT_SUPPORTED_GROUPS | EXT_KEY_SHARE | EXT_PRE_SHARED_KEY | EXT_EARLY_DATA) {
-            return hs_err(format!("forbidden EncryptedExtensions extension {t}"));
-        }
-    }
+    check_encrypted_extensions(&exts)?;
     let alpn = alpn_from_encrypted_extensions(&exts)?;
     if alpn.as_ref().is_some_and(|a| !alpn_protocols.contains(a)) {
         return hs_err("server selected an unoffered ALPN protocol");
@@ -716,6 +722,43 @@ mod tests {
 
     /// Our resumption `ClientHello`: the binder verifies over our own prefix, and changing any byte
     /// of the prefix (the client random here) changes the binder; a full-handshake check refuses it.
+    /// `EncryptedExtensions` carrying `ext` (type, body), then the server `Finished`, sealed in one
+    /// record under a handshake secret: the resumed flight's result, and what the full flight's
+    /// check says of the `EncryptedExtensions` alone.
+    fn flights_with_encrypted_extension(ext: (u16, &[u8])) -> (Result<ResumedFlight>, Result<()>) {
+        let suite = CipherSuite::ChaCha20Poly1305Sha256;
+        let alg = suite.hash();
+        let shts = vec![3u8; alg.out_len()];
+        let transcript = b"ClientHello || ServerHello".to_vec();
+        let mut body = Vec::new();
+        encode_vec16(&mut body, &extension(ext.0, ext.1));
+        let ee = handshake_message(HS_ENCRYPTED_EXTENSIONS, &body);
+        let mut through_ee = transcript.clone();
+        through_ee.extend_from_slice(&ee);
+        let fin = handshake_message(HS_FINISHED, &tls13::finished_verify_data(alg, &shts, &alg.hash(&through_ee)));
+        let keys = RecordKeys::new(suite, &shts);
+        let resumed = keys.seal(0, CONTENT_HANDSHAKE, &[ee.clone(), fin].concat()).unwrap().encode();
+        let resumed = verify_resumed_flight(suite, &shts, transcript.clone(), &[b"http/1.1".to_vec()], &[resumed]);
+        let mut full = ServerFlight::new(&FlightPolicy::web("host.test", 0), suite, &shts, transcript).unwrap();
+        let ee_only = keys.seal(0, CONTENT_HANDSHAKE, &ee).unwrap();
+        (resumed, full.push_record(&ee_only))
+    }
+
+    #[test]
+    fn a_server_may_name_its_preferred_groups_in_encrypted_extensions() {
+        // RFC 8446 section 4.2: supported_groups is an EncryptedExtensions extension; OpenSSL sends
+        // it when the client's share is not its first choice. Neither flight check refuses it.
+        let mut groups = Vec::new();
+        encode_vec16(&mut groups, &[0x02, 0x02, 0x11, 0xec]);
+        let (resumed, full) = flights_with_encrypted_extension((EXT_SUPPORTED_GROUPS, &groups));
+        assert!(resumed.is_ok(), "{resumed:?}");
+        assert!(full.is_ok(), "{full:?}");
+        // What still changes the key schedule is refused in both.
+        let (resumed, full) = flights_with_encrypted_extension((EXT_KEY_SHARE, &[0x11, 0xec, 0, 0]));
+        assert!(format!("{:?}", resumed.unwrap_err()).contains("forbidden EncryptedExtensions extension"));
+        assert!(format!("{:?}", full.unwrap_err()).contains("forbidden EncryptedExtensions extension"));
+    }
+
     #[test]
     fn our_resumption_hello_carries_a_valid_binder() {
         let suite = CipherSuite::ChaCha20Poly1305Sha256;

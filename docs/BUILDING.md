@@ -143,6 +143,10 @@ $S close-request "${C[@]}" --request $FREQ --token $TOK
 for f in seat/daemon.pid validator.pid; do kill "$(cat $f)"; done
 ```
 
+A request that carries a credential (a bearer token as a private part of the template) runs the same way;
+[`sol/demo/credentialed`](../sol/demo/credentialed/README.md) runs one against a local API that refuses it
+without the token, then checks the token is in no transaction, account, ledger file, seat file or seat memory.
+
 Every `pqtlsn-sol` command prints the compute units, bytes and wall time of each transaction it lands. For a
 look at the program without the network or the MPC, `pqtlsn-sol demo "${C[@]}" --token $TOK` runs the whole on-chain
 flow with a canned session.
