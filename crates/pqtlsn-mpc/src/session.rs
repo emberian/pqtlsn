@@ -280,9 +280,9 @@ mod tests {
         assert!(base(16, 9).check().is_err());
     }
 
-    /// The handshake stage for ML-KEM groups and SHA-256 (the Lean-emitted program) against the
-    /// native RFC 8446 schedule on the message the rounded shares decode to, for every party count
-    /// with an emitted program; the hybrid group and SHA-384 (gadget compositions) likewise.
+    /// The handshake stage (a Lean-emitted program for every group and suite) against the native
+    /// RFC 8446 schedule on the message the rounded shares decode to, for every group and hash of
+    /// the table and two to five computing parties.
     #[test]
     fn handshake_stage_matches_the_native_key_schedule() {
         use pqtlsn_crypto::kdf::{self, hkdf_extract};
@@ -298,6 +298,7 @@ mod tests {
             (NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256),
             (NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256),
             (NamedGroup::MlKem1024, CipherSuite::Aes256GcmSha384),
+            (NamedGroup::X25519MlKem768, CipherSuite::Aes256GcmSha384),
         ] {
             for mode in modes {
                 let cfg = Config::new(group, suite, mode);

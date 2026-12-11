@@ -193,7 +193,8 @@ pub struct TxCommitter {
     pub submitter: Keypair,
     /// v1 transactions (SIMD-0385); legacy otherwise.
     pub v1: bool,
-    /// Micro-lamports per compute unit a legacy transaction offers (`SetComputeUnitPrice`).
+    /// Micro-lamports per compute unit every transaction offers (`SetComputeUnitPrice` in a legacy
+    /// one, [`soltx::V1Config::priced`] in a v1 one).
     pub priority: u64,
     pub timeout: Duration,
 }
@@ -201,7 +202,7 @@ pub struct TxCommitter {
 impl TxCommitter {
     fn signed(&self, ixs: &[Instruction], blockhash: &[u8; 32]) -> soltx::TxResult<soltx::Signed> {
         if self.v1 {
-            soltx::v1(ixs, &[&self.submitter], blockhash)
+            soltx::v1_with(ixs, &[&self.submitter], blockhash, &soltx::V1Config::priced(self.priority))
         } else {
             let mut all = ixs.to_vec();
             all.extend(soltx::compute_budget(soltx::CU_LIMIT, self.priority));
@@ -313,6 +314,27 @@ impl Committer for TxCommitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit #16: a v1 commitment offers the profile's priority fee as a legacy one does, priced
+    /// as `pqtlsn-sol`'s own sends are.
+    #[test]
+    fn a_v1_commitment_carries_the_priority_fee() {
+        let chain = Arc::new(RpcChain::new(crate::chain::Cluster::default(), &["127.0.0.1:1"], crate::chain::Commitment::Finalized).unwrap());
+        let c = |priority| TxCommitter {
+            chain: chain.clone(),
+            submitter: Keypair::from_seed(&[7; 32]),
+            v1: true,
+            priority,
+            timeout: Duration::from_secs(1),
+        };
+        let ixs = [Instruction { program: [9; 32], accounts: vec![], data: vec![1] }];
+        let bh = [3; 32];
+        let priced = soltx::v1_with(&ixs, &[&c(0).submitter], &bh, &soltx::V1Config::priced(2_000)).unwrap();
+        assert_eq!(c(2_000).signed(&ixs, &bh).unwrap().bytes, priced.bytes);
+        assert_eq!(c(0).signed(&ixs, &bh).unwrap().bytes, soltx::v1(&ixs, &[&c(0).submitter], &bh).unwrap().bytes, "no fee: none offered");
+        assert_ne!(priced.bytes, soltx::v1(&ixs, &[&c(0).submitter], &bh).unwrap().bytes);
+        assert_eq!(soltx::V1Config::priced(2_000).priority_fee, Some((2_000 * u64::from(soltx::CU_LIMIT)).div_ceil(1_000_000)));
+    }
 
     /// The writes of a plan, `(offset, length)`, in order, and whether every transaction fits.
     fn writes(stages: &[Vec<Vec<Instruction>>]) -> Vec<(u32, usize)> {

@@ -290,8 +290,6 @@ pub enum Artifact {
     /// bit `j` of party `p`'s rounded share, the output the message bit. Theorem
     /// `PqTlsn.Circuit.Decode.decode_n2_k6` (FIPS 203 decode under `Clear 208`).
     DecodeN2K6,
-    /// As [`Artifact::DecodeN2K6`] for 2 shares of 7 bits (`decode_n2_k7`, `Clear 104`).
-    DecodeN2K7,
     /// 3 shares of 6 bits (`decode_n3_k6`, `Clear 312`, tight).
     DecodeN3K6,
     /// 4 shares of 7 bits (`decode_n4_k7`, `Clear 208`, tight).
@@ -307,8 +305,6 @@ pub enum Artifact {
     SubModP1305,
     /// `(x + y) mod (2^255 - 19)` on 255-bit operands. `addMod_circuit_eval`.
     AddModP25519,
-    /// `(x - y) mod (2^255 - 19)` on 255-bit operands. `subMod_circuit_eval`.
-    SubModP25519,
     /// `(x + y) mod 3329` on 12-bit operands. `addMod_circuit_eval`.
     AddModQ,
     /// `(x + y) mod 2^128`. Theorem `PqTlsn.Circuit.Arith.add_circuit_eval`.
@@ -369,20 +365,18 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 28] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
         Self::ChaCha20Block,
         Self::DecodeN2K6,
-        Self::DecodeN2K7,
         Self::DecodeN3K6,
         Self::DecodeN4K7,
         Self::DecodeN5K7,
         Self::AddModP1305,
         Self::SubModP1305,
         Self::AddModP25519,
-        Self::SubModP25519,
         Self::AddModQ,
         Self::Add2e128,
         Self::MulModP1305,
@@ -407,7 +401,6 @@ impl Artifact {
     pub fn decode(parties: usize, bits: usize) -> Option<Self> {
         match (parties, bits) {
             (2, 6) => Some(Self::DecodeN2K6),
-            (2, 7) => Some(Self::DecodeN2K7),
             (3, 6) => Some(Self::DecodeN3K6),
             (4, 7) => Some(Self::DecodeN4K7),
             (5, 7) => Some(Self::DecodeN5K7),
@@ -424,14 +417,12 @@ impl Artifact {
             Self::KeccakF1600 => "keccak_f1600",
             Self::ChaCha20Block => "chacha20_block",
             Self::DecodeN2K6 => "decode_rounded_n2_k6",
-            Self::DecodeN2K7 => "decode_rounded_n2_k7",
             Self::DecodeN3K6 => "decode_rounded_n3_k6",
             Self::DecodeN4K7 => "decode_rounded_n4_k7",
             Self::DecodeN5K7 => "decode_rounded_n5_k7",
             Self::AddModP1305 => "add_mod_p1305",
             Self::SubModP1305 => "sub_mod_p1305",
             Self::AddModP25519 => "add_mod_p25519",
-            Self::SubModP25519 => "sub_mod_p25519",
             Self::AddModQ => "add_mod_q",
             Self::Add2e128 => "add_2e128",
             Self::MulModP1305 => "mul_mod_p1305",
@@ -461,14 +452,12 @@ impl Artifact {
             Self::KeccakF1600 => include_str!("../artifacts/keccak_f1600.xorand"),
             Self::ChaCha20Block => include_str!("../artifacts/chacha20_block.xorand"),
             Self::DecodeN2K6 => include_str!("../artifacts/decode_rounded_n2_k6.xorand"),
-            Self::DecodeN2K7 => include_str!("../artifacts/decode_rounded_n2_k7.xorand"),
             Self::DecodeN3K6 => include_str!("../artifacts/decode_rounded_n3_k6.xorand"),
             Self::DecodeN4K7 => include_str!("../artifacts/decode_rounded_n4_k7.xorand"),
             Self::DecodeN5K7 => include_str!("../artifacts/decode_rounded_n5_k7.xorand"),
             Self::AddModP1305 => include_str!("../artifacts/add_mod_p1305.xorand"),
             Self::SubModP1305 => include_str!("../artifacts/sub_mod_p1305.xorand"),
             Self::AddModP25519 => include_str!("../artifacts/add_mod_p25519.xorand"),
-            Self::SubModP25519 => include_str!("../artifacts/sub_mod_p25519.xorand"),
             Self::AddModQ => include_str!("../artifacts/add_mod_q.xorand"),
             Self::Add2e128 => include_str!("../artifacts/add_2e128.xorand"),
             Self::MulModP1305 => include_str!("../artifacts/mul_mod_p1305.xorand"),
@@ -583,9 +572,7 @@ pub enum Program {
     /// and the transcript hash through `ServerHello` (32 bytes each); outputs
     /// `CHTS ‖ SHTS ‖ MS`. Theorem `PqTlsn.Circuit.Handshake.handshake_eval`.
     HandshakeN2K6,
-    /// As [`Program::HandshakeN2K6`], 2 parties, 7-bit shares.
-    HandshakeN2K7,
-    /// 3 parties, 6-bit shares.
+    /// As [`Program::HandshakeN2K6`], 3 parties, 6-bit shares.
     HandshakeN3K6,
     /// 4 parties, 7-bit shares.
     HandshakeN4K7,
@@ -612,6 +599,17 @@ pub enum Program {
     HybridN4K7,
     /// 5 parties, 7-bit shares.
     HybridN5K7,
+    /// The X25519MLKEM768 handshake stage for SHA-384 suites, 2 parties with 6-bit shares: inputs
+    /// as [`Program::HybridN2K6`] with a 48-byte transcript hash; outputs `CHTS ‖ SHTS ‖ MS` (48
+    /// bytes each) on `IKM = K ‖ le32(Σ u_p mod p)`. Theorem
+    /// `PqTlsn.Circuit.Hybrid384.hybrid384_eval`.
+    Hybrid384N2K6,
+    /// As [`Program::Hybrid384N2K6`], 3 parties, 6-bit shares.
+    Hybrid384N3K6,
+    /// 4 parties, 7-bit shares.
+    Hybrid384N4K7,
+    /// 5 parties, 7-bit shares.
+    Hybrid384N5K7,
     /// The SHA-384 application stage's computed outputs: from the master secret and the transcript
     /// hash (48 bytes each), `CATS_0 ‖ SATS_0 (48 each) ‖ key(32) ‖ iv(12) ‖
     /// Keccak-256("pqtlsn/sats" ‖ SATS_0)`. Theorem `PqTlsn.Circuit.Stages384.app384_eval`.
@@ -693,9 +691,8 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 36] = [
         Self::HandshakeN2K6,
-        Self::HandshakeN2K7,
         Self::HandshakeN3K6,
         Self::HandshakeN4K7,
         Self::HandshakeN5K7,
@@ -705,6 +702,10 @@ impl Program {
         Self::HybridN3K6,
         Self::HybridN4K7,
         Self::HybridN5K7,
+        Self::Hybrid384N2K6,
+        Self::Hybrid384N3K6,
+        Self::Hybrid384N4K7,
+        Self::Hybrid384N5K7,
         Self::AppStageSha384,
         Self::Sha384N2K6,
         Self::Sha384N3K6,
@@ -753,12 +754,24 @@ impl Program {
         }
     }
 
+    /// The X25519MLKEM768 handshake program for SHA-384 suites, `parties` shares rounded to `bits`
+    /// bits.
+    #[must_use]
+    pub fn hybrid384(parties: usize, bits: usize) -> Option<Self> {
+        match (parties, bits) {
+            (2, 6) => Some(Self::Hybrid384N2K6),
+            (3, 6) => Some(Self::Hybrid384N3K6),
+            (4, 7) => Some(Self::Hybrid384N4K7),
+            (5, 7) => Some(Self::Hybrid384N5K7),
+            _ => None,
+        }
+    }
+
     /// The handshake program for `parties` shares rounded to `bits` bits, if one is emitted.
     #[must_use]
     pub fn handshake(parties: usize, bits: usize) -> Option<Self> {
         match (parties, bits) {
             (2, 6) => Some(Self::HandshakeN2K6),
-            (2, 7) => Some(Self::HandshakeN2K7),
             (3, 6) => Some(Self::HandshakeN3K6),
             (4, 7) => Some(Self::HandshakeN4K7),
             (5, 7) => Some(Self::HandshakeN5K7),
@@ -770,7 +783,6 @@ impl Program {
     pub fn name(self) -> &'static str {
         match self {
             Self::HandshakeN2K6 => "handshake_mlkem_sha256_n2_k6",
-            Self::HandshakeN2K7 => "handshake_mlkem_sha256_n2_k7",
             Self::HandshakeN3K6 => "handshake_mlkem_sha256_n3_k6",
             Self::HandshakeN4K7 => "handshake_mlkem_sha256_n4_k7",
             Self::HandshakeN5K7 => "handshake_mlkem_sha256_n5_k7",
@@ -788,6 +800,10 @@ impl Program {
             Self::HybridN3K6 => "handshake_x25519mlkem_sha256_n3_k6",
             Self::HybridN4K7 => "handshake_x25519mlkem_sha256_n4_k7",
             Self::HybridN5K7 => "handshake_x25519mlkem_sha256_n5_k7",
+            Self::Hybrid384N2K6 => "handshake_x25519mlkem_sha384_n2_k6",
+            Self::Hybrid384N3K6 => "handshake_x25519mlkem_sha384_n3_k6",
+            Self::Hybrid384N4K7 => "handshake_x25519mlkem_sha384_n4_k7",
+            Self::Hybrid384N5K7 => "handshake_x25519mlkem_sha384_n5_k7",
             Self::TthOuterSha256 => "tth_outer_sha256",
             Self::TthInnerHsSha256 => "tth_inner_hs_sha256",
             Self::TthInnerApSha256 => "tth_inner_ap_sha256",
@@ -809,7 +825,6 @@ impl Program {
     pub fn text(self) -> &'static str {
         match self {
             Self::HandshakeN2K6 => include_str!("../artifacts/handshake_mlkem_sha256_n2_k6.prog"),
-            Self::HandshakeN2K7 => include_str!("../artifacts/handshake_mlkem_sha256_n2_k7.prog"),
             Self::HandshakeN3K6 => include_str!("../artifacts/handshake_mlkem_sha256_n3_k6.prog"),
             Self::HandshakeN4K7 => include_str!("../artifacts/handshake_mlkem_sha256_n4_k7.prog"),
             Self::HandshakeN5K7 => include_str!("../artifacts/handshake_mlkem_sha256_n5_k7.prog"),
@@ -827,6 +842,10 @@ impl Program {
             Self::HybridN3K6 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n3_k6.prog"),
             Self::HybridN4K7 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n4_k7.prog"),
             Self::HybridN5K7 => include_str!("../artifacts/handshake_x25519mlkem_sha256_n5_k7.prog"),
+            Self::Hybrid384N2K6 => include_str!("../artifacts/handshake_x25519mlkem_sha384_n2_k6.prog"),
+            Self::Hybrid384N3K6 => include_str!("../artifacts/handshake_x25519mlkem_sha384_n3_k6.prog"),
+            Self::Hybrid384N4K7 => include_str!("../artifacts/handshake_x25519mlkem_sha384_n4_k7.prog"),
+            Self::Hybrid384N5K7 => include_str!("../artifacts/handshake_x25519mlkem_sha384_n5_k7.prog"),
             Self::TthOuterSha256 => include_str!("../artifacts/tth_outer_sha256.prog"),
             Self::TthInnerHsSha256 => include_str!("../artifacts/tth_inner_hs_sha256.prog"),
             Self::TthInnerApSha256 => include_str!("../artifacts/tth_inner_ap_sha256.prog"),
@@ -1041,7 +1060,7 @@ mod tests {
     fn decode_artifacts_compute_the_top_two_bits() {
         use pqtlsn_crypto::rng::Prg;
         let mut prg = Prg::new(&[0x77; 32], 0);
-        for (n, k) in [(2usize, 6usize), (2, 7), (3, 6), (4, 7), (5, 7)] {
+        for (n, k) in [(2usize, 6usize), (3, 6), (4, 7), (5, 7)] {
             let c = Artifact::decode(n, k).unwrap().circuit();
             assert_eq!(c.inputs as usize, n * k);
             assert_eq!(c.and_rows(), (n - 1) * (k - 1));
@@ -1171,7 +1190,7 @@ mod tests {
         use pqtlsn_crypto::tls13::early_derived;
         let alg = HashAlg::Sha256;
         let mut prg = Prg::new(&[0x4b; 32], 0);
-        for (n, k) in [(2usize, 6usize), (2, 7), (3, 6), (4, 7), (5, 7)] {
+        for (n, k) in [(2usize, 6usize), (3, 6), (4, 7), (5, 7)] {
             let p = Program::handshake(n, k).unwrap().prog();
             assert_eq!(p.calls.len(), 273);
             let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
@@ -1267,9 +1286,6 @@ mod tests {
             let mut s = Artifact::AddModP25519.circuit().eval(&i);
             s.push(false);
             assert_eq!(crate::circuit::bits_to_bytes(&s), x.add(&y).to_bytes_le());
-            let mut d = Artifact::SubModP25519.circuit().eval(&i);
-            d.push(false);
-            assert_eq!(crate::circuit::bits_to_bytes(&d), x.sub(&y).to_bytes_le());
             let (x, y) = (Fe1305::random(&mut prg), Fe1305::random(&mut prg));
             let mut i = bytes_to_bits(&x.to_bytes_le())[..130].to_vec();
             i.extend_from_slice(&bytes_to_bits(&y.to_bytes_le())[..130]);
@@ -1282,8 +1298,8 @@ mod tests {
         }
         // The edges: p - 1 + p - 1, 0 - (p - 1), x - p (the subtrahend may equal p).
         for (w, p, add, sub) in [
-            (130usize, Fe1305::modulus(), Artifact::AddModP1305, Artifact::SubModP1305),
-            (255, Fe25519::modulus(), Artifact::AddModP25519, Artifact::SubModP25519),
+            (130usize, Fe1305::modulus(), Artifact::AddModP1305, Some(Artifact::SubModP1305)),
+            (255, Fe25519::modulus(), Artifact::AddModP25519, None),
         ] {
             let pm1: Vec<u64> = {
                 let mut v = p.to_vec();
@@ -1295,6 +1311,7 @@ mod tests {
             let mut want = p.to_vec();
             want[0] -= 2;
             assert_eq!(add.circuit().eval(&i), bits_of(&want, w), "{w}: (p-1)+(p-1)");
+            let Some(sub) = sub else { continue };
             let mut i = bits_of(&[0], w);
             i.extend(bits_of(&pm1, w));
             assert_eq!(sub.circuit().eval(&i), bits_of(&[1], w), "{w}: 0-(p-1)");
@@ -1485,21 +1502,25 @@ mod tests {
         }
     }
 
-    /// Every X25519MLKEM768 handshake program against the native schedule on
-    /// `K ‖ le32(Σ u_p mod p)`, `K` from the message the rounded shares decode to.
+    /// Every X25519MLKEM768 handshake program, SHA-256 and SHA-384, against the native schedule
+    /// on `K ‖ le32(Σ u_p mod p)`, `K` from the message the rounded shares decode to.
     #[test]
     fn hybrid_programs_match_the_key_schedule() {
         use crate::circuit::{bits_to_bytes, bytes_to_bits};
         use pqtlsn_crypto::field::Fe25519;
         use pqtlsn_crypto::kdf::{derive_secret, hkdf_extract, HashAlg};
         use pqtlsn_crypto::rng::Prg;
-        let alg = HashAlg::Sha256;
         let mut prg = Prg::new(&[0x77; 32], 0);
-        for (n, k) in [(2usize, 6usize), (3, 6), (4, 7), (5, 7)] {
-            let p = Program::hybrid(n, k).unwrap().prog();
+        let cases = [HashAlg::Sha256, HashAlg::Sha384].into_iter().flat_map(|a| [(2usize, 6usize), (3, 6), (4, 7), (5, 7)].map(|nk| (a, nk)));
+        for (alg, (n, k)) in cases {
+            let program = match alg {
+                HashAlg::Sha256 => Program::hybrid(n, k),
+                HashAlg::Sha384 => Program::hybrid384(n, k),
+            };
+            let p = program.unwrap().prog();
             let rs: Vec<Vec<u64>> = (0..n).map(|_| (0..256).map(|_| prg.below(1 << k)).collect()).collect();
             let us: Vec<Fe25519> = (0..n).map(|_| Fe25519::random(&mut prg)).collect();
-            let (ekh, hh) = (prg.seed(), prg.seed());
+            let (ekh, hh) = (prg.seed(), alg.hash(&prg.seed()));
             let mut m = [0u8; 32];
             for i in 0..256 {
                 let s = rs.iter().map(|r| r[i]).sum::<u64>() % (1 << k);
@@ -1512,14 +1533,14 @@ mod tests {
             let hs = hkdf_extract(alg, &pqtlsn_crypto::tls13::early_derived(alg), &[&kk[..32], &ss[..]].concat());
             let mut want = derive_secret(alg, &hs, "c hs traffic", &hh);
             want.extend(derive_secret(alg, &hs, "s hs traffic", &hh));
-            want.extend(hkdf_extract(alg, &derive_secret(alg, &hs, "derived", &alg.hash(b"")), &[0u8; 32]));
+            want.extend(hkdf_extract(alg, &derive_secret(alg, &hs, "derived", &alg.hash(b"")), &vec![0u8; alg.out_len()]));
             let mut x: Vec<bool> = rs.iter().flat_map(|r| r.iter().flat_map(move |v| (0..k).map(move |j| (v >> j) & 1 == 1))).collect();
             x.extend(bytes_to_bits(&ekh));
             x.extend(bytes_to_bits(&hh));
             for u in &us {
                 x.extend_from_slice(&bytes_to_bits(&u.to_bytes_le())[..255]);
             }
-            assert_eq!(bits_to_bytes(&p.eval(&x)), want, "n {n}");
+            assert_eq!(bits_to_bytes(&p.eval(&x)), want, "{alg:?} n {n}");
         }
     }
 

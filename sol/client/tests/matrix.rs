@@ -336,9 +336,6 @@ impl ChainView for Chain {
     fn owner(&self, address: &[u8; 32]) -> MpcResult<Option<[u8; 32]>> {
         Ok(self.w.lock().unwrap().svm.get_account(address).map(|a| raw(&a.owner)))
     }
-    fn commitment(&self) -> pqtlsn_sol_seat::chain::Commitment {
-        pqtlsn_sol_seat::chain::Commitment::Confirmed
-    }
     fn slot(&self) -> MpcResult<u64> {
         Ok(self.w.lock().unwrap().slot())
     }

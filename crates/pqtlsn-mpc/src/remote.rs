@@ -492,7 +492,7 @@ pub fn connect_prover_as(cfg: Config, policy: FlightPolicy, stream: TcpStream, i
     connect_prover_on(cfg, policy, stream, identity, None, SeatKey::AsPresented)
 }
 
-/// [`connect_prover`] on a [`Link`] (a WebRTC data channel or WebSocket to a seat in a browser
+/// [`connect_prover`] on a [`Link`] (a WebTransport session or WebSocket to a seat in a browser
 /// tab, which dialed this prover): the same hello and session, byte for byte. A notary on a link
 /// cannot hold the server connection.
 pub fn connect_prover_link(cfg: Config, policy: FlightPolicy, link: Box<dyn Link>) -> Result<Session> {
@@ -531,7 +531,7 @@ pub fn connect_prover_link_with(
     connect_prover_on(cfg, policy, LinkStream::new(link), identity, deferred, seat)
 }
 
-/// The prover's side when its seat dials it (a browser tab over WebRTC Direct, WebTransport or
+/// The prover's side when its seat dials it (a browser tab over WebTransport, a relay or
 /// wss): the session on the first link `accept` hands over whose far end is the seat `seat` names
 /// and proves it, hello and sealed links ([`Session::setup`]) done; the caller then runs
 /// [`Session::preprocess`]. `accept` waits at most the given time for the next link and returns it

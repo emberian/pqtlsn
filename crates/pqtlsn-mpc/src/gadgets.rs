@@ -44,13 +44,7 @@ fn modular(width: usize, p: &[u64], sub: bool) -> Artifact {
                 Artifact::AddModP1305
             }
         }
-        255 if p == trim(&Fe25519::modulus()) => {
-            if sub {
-                Artifact::SubModP25519
-            } else {
-                Artifact::AddModP25519
-            }
-        }
+        255 if !sub && p == trim(&Fe25519::modulus()) => Artifact::AddModP25519,
         12 if !sub && p == [u64::from(Q)] => Artifact::AddModQ,
         w => panic!("no Lean-emitted modular {} on {w} bits for {p:?}", if sub { "subtractor" } else { "adder" }),
     }
@@ -365,14 +359,10 @@ mod tests {
             let (out, c) = run(&inp, |b, i| {
                 let mut s = add_mod(b, &i[..255], &i[256..511], &p);
                 s.push(Bit::ZERO);
-                let mut d = sub_mod(b, &i[..255], &i[256..511], &p);
-                d.push(Bit::ZERO);
-                s.extend(d);
                 s
             });
             assert_eq!(out[..32], x.add(&y).to_bytes_le());
-            assert_eq!(out[32..], x.sub(&y).to_bytes_le());
-            assert!(c.ands < 255 * 8);
+            assert!(c.ands < 255 * 4);
 
             let (x, y) = (Fe1305::random(&mut prg), Fe1305::random(&mut prg));
             let mut inp = x.to_bytes_le()[..17].to_vec();
@@ -390,20 +380,20 @@ mod tests {
             assert_eq!(out[17..], x.sub(&y).to_bytes_le()[..17]);
         }
         // x - 0 and 0 - x.
-        let x = Fe25519::from_u64(5);
-        let mut inp = x.to_bytes_le().to_vec();
-        inp.extend_from_slice(&[0u8; 32]);
-        let p = Fe25519::modulus();
+        let x = Fe1305::from_u64(5);
+        let mut inp = x.to_bytes_le()[..17].to_vec();
+        inp.extend_from_slice(&[0u8; 17]);
+        let p = Fe1305::modulus();
         let (out, _) = run(&inp, |b, i| {
-            let mut s = sub_mod(b, &i[..255], &i[256..511], &p);
-            s.push(Bit::ZERO);
-            let mut d = sub_mod(b, &i[256..511], &i[..255], &p);
-            d.push(Bit::ZERO);
+            let mut s = sub_mod(b, &i[..130], &i[136..266], &p);
+            s.resize(136, Bit::ZERO);
+            let mut d = sub_mod(b, &i[136..266], &i[..130], &p);
+            d.resize(136, Bit::ZERO);
             s.extend(d);
             s
         });
-        assert_eq!(out[..32], x.to_bytes_le());
-        assert_eq!(out[32..], x.neg().to_bytes_le());
+        assert_eq!(out[..17], x.to_bytes_le()[..17]);
+        assert_eq!(out[17..], x.neg().to_bytes_le()[..17]);
     }
 
     #[test]
@@ -515,8 +505,8 @@ mod tests {
             out.iter().map(|o| Circuit::read(&w, *o)).collect()
         };
         // Tightness witnesses from LocalRounding.lean: FIPS 203 says one, the rounded decode zero.
-        let witnesses: [(usize, &[u16]); 5] =
-            [(7, &[2484, 3316]), (6, &[2679, 3095]), (6, &[2471, 3303, 3303]), (7, &[3004, 3004, 3108, 3316]), (7, &[3316, 3316, 3316, 2484, 3316])];
+        let witnesses: [(usize, &[u16]); 4] =
+            [(6, &[2679, 3095]), (6, &[2471, 3303, 3303]), (7, &[3004, 3004, 3108, 3316]), (7, &[3316, 3316, 3316, 2484, 3316])];
         for (k, ws) in witnesses {
             let shares: Vec<Vec<u16>> = ws.iter().map(|w| vec![*w; 256]).collect();
             let w = ws.iter().map(|x| u32::from(*x)).sum::<u32>() % q;
@@ -526,7 +516,7 @@ mod tests {
         // At the proved margins (n, k, margin): every coefficient whose distance from a boundary
         // is at least margin/4, split into n shares in 256 different ways, decodes as FIPS 203.
         let mut prg = Prg::new(&[11u8; 32], 0);
-        for (n, k, margin) in [(2usize, 6usize, 208u32), (2, 7, 104), (3, 6, 312), (4, 7, 208), (5, 7, 260)] {
+        for (n, k, margin) in [(2usize, 6usize, 208u32), (3, 6, 312), (4, 7, 208), (5, 7, 260)] {
             let clear = |w: u32| 4 * w + margin <= q || (q + margin <= 4 * w && 4 * w + margin <= 3 * q) || 3 * q + margin <= 4 * w;
             // The extreme coefficients that are still clear, on both sides of both boundaries.
             let edge: Vec<u32> = (0..q).filter(|w| clear(*w) && (!clear(w + 1) || *w == 0 || !clear(w - 1))).collect();

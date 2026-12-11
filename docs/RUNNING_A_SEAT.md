@@ -158,15 +158,16 @@ enable `hold_connection_port`).
 ## The chain view
 
 The seat releases after it reads the request COMMITTED with its own statement digest, from the profile's RPC
-endpoints (one, or several on distinct hosts whose answers must then agree), at the profile's `commitment`
-(`finalized` or `confirmed`). The
+endpoints (one, or several on distinct hosts whose answers must then agree), at `finalized` commitment on every
+cluster (local, devnet, mainnet, the browser seat, the attested image alike: about 13 s after the commitment
+lands). The profile's `commitment` is only what the seat's own transactions wait for. The
 seat trusts its RPC provider for its view of the chain; a dishonest provider is outside what this design defends
 against. The seat speaks TLS to an `https://` endpoint with pqtlsn's own client, which offers only
 `X25519MLKEM768` and ChaCha20-Poly1305: on 2026-12-10 the only keyless public devnet endpoint that accepted it was
-`api.devnet.solana.com` (`sol/DEVNET.md`). The release is posted until the configured
-view shows it: at `finalized` that is final; at `confirmed` a release on a fork the cluster drops is not
-posted again once the view has shown it. A separate signer (`pqtlsn-sol seat signer`) reads its own view,
-finalized, and waits up to 40 s for it to show the commitment a `confirmed` seat asks it to release for.
+`api.devnet.solana.com` (`sol/DEVNET.md`). The release is posted until the view shows it
+finalized (again every 20 s until then: a post on a fork the cluster drops, or one the RPC lost, is posted again).
+A separate signer (`pqtlsn-sol seat signer`) reads its own view, finalized, and waits up to 40 s for it to show the
+commitment the seat asks it to release for.
 
 ## The Jorts key: leaves, rotation, expiry
 

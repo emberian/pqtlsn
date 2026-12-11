@@ -17,9 +17,8 @@ started by hand, and deploys only while the repository variable `PAGES_PUBLISH` 
 The published page is a demo on Solana devnet: it opens on devnet's program id and token
 (`seat/web/chain.js`, `CLUSTERS`, the ids of `sol/DEVNET.md`), which change when the devnet
 deployment moves. The page is rebuilt and republished from the commit that devnet runs. **Today (2026-12-11) it is
-not**: the live site is `66a785c`'s, devnet runs `c93de48` (`sol/DEVNET.md`). The live seat page was built before the
-seat layout `PQSLSEA2` and the `CreateSeat` that names a link key, so do not expect a chain-ordered session from it to
-work until the site is republished (not tried on the live page).
+not**: the live site is `66a785c`'s and names programs that were closed; devnet runs the build of `9846e74` at the ids
+`210d2ed` names (`sol/DEVNET.md`). No session works from the live page until it is republished.
 
 ## What the page is made of
 
@@ -135,24 +134,6 @@ engine, api.kraken.com `/0/public/Time`); the tab sent its
 [Release](https://explorer.solana.com/tx/41ootG1c1tNWsos1AjVhUDnPsakgmppZBKvzG3okHHUAZDDPB6oyb8BS3nasNGZ4F37FWYyHEwsGrGs1Q3k3FEza?cluster=devnet)
 (70,321 CU); FULFILLED, value `1796947572`, session 24.0 s, settled (the seat's owner +300 DREGG), closed; the
 receipt verified pinned to the tab's ML-DSA-87 key.
-
-The first, 2026-12-10, the page served from <https://emberian.github.io/pqtlsn/sol/> at commit `3adde9d` (live
-`SHA256SUMS` `388f1a13…`, equal to a rebuild of that commit on another machine), opened in headless
-Chromium as `?chain=1&signer=throwaway&engine=asymmetric&server=api.kraken.com`, on devnet:
-
-- the tab made its keys, read devnet's genesis from api.devnet.solana.com, and its throwaway key
-  (`iv6WjNN4…`, funded 0.05 SOL from the devnet deployer: devnet refuses the RPC airdrop) created its
-  seat `CWgukS5eAUzES9xTXVHxiyS7sgqmVwPyiiih1zPC1m2E`
-  ([CreateSeat](https://explorer.solana.com/tx/4RJ59YrXdU9Bgu8b6gbBuYFzXu7MHAgocHdWE9YRAoSE8SaKpznPeSbiMQD8MJn1YSoxoZNvFsSJmtETYT7J9LQQ?cluster=devnet), 14,798 CU);
-- a native prover (`pqtlsn notarize-2pc --notary-direct` as the CLI was then, asymmetric engine, api.kraken.com
-  `/0/public/Time`) served request `2483k7HjTfBgHHZ3hACofczWdw5qXPw27CcHzaz9Fx7i` with the tab over
-  WebRTC Direct; the tab sent its own
-  [Release](https://explorer.solana.com/tx/2CZXVfD58j1DAMUFTN1tpgspVb2MYJFkVfsJH99b3bwPwqogJqPJLv8KLDsp6hkmG7UMjV3UG6iMXQVLMvLET6QR?cluster=devnet)
-  (70,321 CU, legacy);
-- FULFILLED, value `1796943662`, session 71.7 s; settled (the seat's owner +300 DREGG), buffer and
-  request closed, the tab's seat closed
-  ([CloseSeat](https://explorer.solana.com/tx/2UjhrdcDkASLxBUDDy9NfXBSM3bLrzP25feWQNr16XZjBZN68ZQq6kwHosFZMqmfGZURJPRVNNEXCHvZKGWDwtu3?cluster=devnet));
-- the receipt verified pinned to the tab's ML-DSA-87 key, the certificate chain valid under Mozilla's roots.
 
 ## Where a page names an attested seat
 

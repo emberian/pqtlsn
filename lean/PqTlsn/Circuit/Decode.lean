@@ -144,11 +144,6 @@ theorem decode_n2_k6 (w₁ w₂ : Nat) (h₁ : w₁ < q) (h₂ : w₂ < q) (hcle
     decodeBit 4 1 [w₁, w₂] = decide (SpecOne ((w₁ + w₂) % q)) := by
   exact (decode_rounded 4 1 top2_six _ rfl).trans <| decide_eq_decide.mpr <| ((roundedOneN_two 6 w₁ w₂).trans (rounded_six w₁ w₂ h₁ h₂ hclear))
 
-/-- **Two shares, `k = 7`** (`decode_rounded_n2_k7.xorand`): FIPS 203 decode outside distance 26. -/
-theorem decode_n2_k7 (w₁ w₂ : Nat) (h₁ : w₁ < q) (h₂ : w₂ < q) (hclear : Clear 104 ((w₁ + w₂) % q)) :
-    decodeBit 5 1 [w₁, w₂] = decide (SpecOne ((w₁ + w₂) % q)) := by
-  exact (decode_rounded 5 1 top2_seven _ rfl).trans <| decide_eq_decide.mpr <| ((roundedOneN_two 7 w₁ w₂).trans (rounded_seven w₁ w₂ h₁ h₂ hclear))
-
 /-- **Three shares, `k = 6`** (`decode_rounded_n3_k6.xorand`). -/
 theorem decode_n3_k6 (a b c : Nat) (ha : a < q) (hb : b < q) (hc : c < q)
     (hclear : Clear 312 ((a + b + c) % q)) :

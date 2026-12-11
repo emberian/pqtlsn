@@ -697,7 +697,8 @@ impl<'a> Feeds<'a> {
     /// endpoint of the profile must return the same.
     fn fetch(&self, addrs: &[Address]) -> Res<Vec<pqtlsn_feeds_fetch::Fetched>> {
         let genesis = addr("genesis", &self.ctx.profile.genesis)?;
-        let fetcher = pqtlsn_feeds_fetch::Fetcher::new(&self.ctx.profile.rpc, &genesis)?;
+        // At the profile's commitment, as every other command reads.
+        let fetcher = pqtlsn_feeds_fetch::Fetcher::new(&self.ctx.profile.rpc, &genesis, self.ctx.chain.commitment())?;
         fetcher.accounts(addrs)
     }
 

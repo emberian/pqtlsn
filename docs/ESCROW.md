@@ -1,8 +1,8 @@
 # The two-sided escrow (`sol/escrow`)
 
 **Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a local
-validator and on devnet (upgradeable, built from `c93de48`, program id not stable, `sol/DEVNET.md`: bets settled
-through a seat in a browser tab and through the devnet prover). Not on mainnet.** It is built on sol-pqtlsn, a separate project built on
+validator and on devnet (upgradeable, built from `9846e74`, program id not stable, `sol/DEVNET.md`: a bet settled
+through a seat in a browser tab). Not on mainnet.** It is built on sol-pqtlsn, a separate project built on
 the pqtlsn notary; the notary has no part in anything below.
 
 Two named parties stake DREGG on a value a web server returns. One of them proves the value
@@ -124,7 +124,9 @@ escrow charges nothing on the stakes.
    reaches the tab through a relay that both dial (B's seat entry in A's profile names the relay and its
    registration) and hands B's tab the page fragment written beside the profile (docs/RUNNING_A_PROVER.md, "The relay"). The
    relay carries the sealed session unread, and A's prover runs only with the link key B's seat account names,
-   so the relay cannot answer as B's seat.
+   so the relay cannot answer as B's seat. A tab on a home uplink serves under `escrow ask --engine asymmetric`:
+   under the authenticated engine its 27 MB between the server's handshake and the request reached api.kraken.com
+   after the server had closed the connection, and the request concluded NO_ANSWER (`sol/DEVNET.md`).
 5. After the window: `pqtlsn-sol escrow settle` (or anyone does).
 
 **Party B (accepts, holds a seat):**

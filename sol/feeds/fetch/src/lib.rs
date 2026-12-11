@@ -3,7 +3,8 @@
 //!
 //! A [`Fetcher`] is configured with one JSON-RPC endpoint or several on distinct hosts, and the
 //! cluster's genesis hash. It checks each endpoint's genesis once, then reads every account with
-//! `getAccountInfo` at `finalized` from every endpoint and returns it only if all of them return
+//! `getAccountInfo` at the commitment it was made with (`finalized` or `confirmed`: a client's own,
+//! as `pqtlsn-sol feeds read` passes its profile's) from every endpoint and returns it only if all of them return
 //! the same owner and the same bytes (or all say it does not exist). Endpoints a few slots apart
 //! can disagree on an account written in between: the read is retried a few times, then refused.
 //! The caller trusts the RPC provider it names for its view of the chain.
@@ -43,6 +44,7 @@ pub fn host(url: &str) -> Option<String> {
 
 pub struct Fetcher {
     endpoints: Vec<String>,
+    commitment: &'static str,
     /// Attempts per account before a disagreement is final.
     pub attempts: u32,
     pub pause: Duration,
@@ -68,8 +70,14 @@ fn b58_32(s: &str) -> Res<[u8; 32]> {
 }
 
 impl Fetcher {
-    /// One endpoint or several on distinct hosts, each reporting `genesis`.
-    pub fn new(endpoints: &[String], genesis: &[u8; 32]) -> Res<Self> {
+    /// One endpoint or several on distinct hosts, each reporting `genesis`, read at `commitment`
+    /// (`finalized` or `confirmed`).
+    pub fn new(endpoints: &[String], genesis: &[u8; 32], commitment: &str) -> Res<Self> {
+        let commitment = match commitment {
+            "finalized" => "finalized",
+            "confirmed" => "confirmed",
+            other => return Err(format!("commitment {other}: finalized or confirmed")),
+        };
         if endpoints.is_empty() {
             return Err("no RPC endpoint".into());
         }
@@ -87,12 +95,12 @@ impl Fetcher {
                 return Err(format!("{e} reports another cluster's genesis"));
             }
         }
-        Ok(Self { endpoints: endpoints.to_vec(), attempts: 3, pause: Duration::from_millis(800) })
+        Ok(Self { endpoints: endpoints.to_vec(), commitment, attempts: 3, pause: Duration::from_millis(800) })
     }
 
-    fn one(url: &str, address: &[u8; 32]) -> Res<Option<([u8; 32], Vec<u8>)>> {
+    fn one(&self, url: &str, address: &[u8; 32]) -> Res<Option<([u8; 32], Vec<u8>)>> {
         let addr = bs58::encode(address).into_string();
-        let v = call(url, "getAccountInfo", json!([addr, {"encoding": "base64", "commitment": "finalized"}]))?;
+        let v = call(url, "getAccountInfo", json!([addr, {"encoding": "base64", "commitment": self.commitment}]))?;
         let value = &v["value"];
         if value.is_null() {
             return Ok(None);
@@ -113,7 +121,7 @@ impl Fetcher {
             let mut seen: Option<Option<([u8; 32], Vec<u8>)>> = None;
             let mut agree = true;
             for e in &self.endpoints {
-                let got = Self::one(e, address)?;
+                let got = self.one(e, address)?;
                 match &seen {
                     None => seen = Some(got),
                     Some(s) if *s == got => {}
@@ -190,10 +198,10 @@ mod tests {
         let a = endpoint(g, vec![1, 2, 3]);
         let b = endpoint(g, vec![1, 2, 3]);
         let c = endpoint(g, vec![1, 2, 4]);
-        let mut f = Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{b}")], &g).unwrap();
+        let mut f = Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{b}")], &g, "finalized").unwrap();
         f.pause = Duration::from_millis(1);
         assert_eq!(f.account(&[9; 32]).unwrap().unwrap(), Fetched { owner: [3; 32], address: [9; 32], data: vec![1, 2, 3] });
-        let mut f = Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{c}")], &g).unwrap();
+        let mut f = Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{c}")], &g, "finalized").unwrap();
         f.pause = Duration::from_millis(1);
         assert!(f.account(&[9; 32]).is_err());
     }
@@ -204,13 +212,14 @@ mod tests {
         let a = endpoint(g, vec![1, 2, 3]);
         let b = endpoint(g, vec![]);
         let other = endpoint([8; 32], vec![]);
-        assert!(Fetcher::new(&[], &g).is_err(), "no endpoint");
-        let mut one = Fetcher::new(&[format!("http://127.0.0.1:{a}")], &g).expect("one endpoint is enough");
+        assert!(Fetcher::new(&[], &g, "finalized").is_err(), "no endpoint");
+        assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}")], &g, "processed").is_err(), "a commitment a profile has not");
+        let mut one = Fetcher::new(&[format!("http://127.0.0.1:{a}")], &g, "finalized").expect("one endpoint is enough");
         one.pause = Duration::from_millis(1);
         assert_eq!(one.account(&[9; 32]).unwrap().unwrap().data, vec![1, 2, 3]);
-        assert!(Fetcher::new(&[format!("http://127.0.0.1:{other}")], &g).is_err(), "one endpoint of another cluster");
-        assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://127.0.0.1:{b}")], &g).is_err(), "one host");
-        assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{other}")], &g).is_err(), "another genesis");
+        assert!(Fetcher::new(&[format!("http://127.0.0.1:{other}")], &g, "finalized").is_err(), "one endpoint of another cluster");
+        assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://127.0.0.1:{b}")], &g, "finalized").is_err(), "one host");
+        assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{other}")], &g, "finalized").is_err(), "another genesis");
         assert_eq!(host("https://user@RPC.Example.com:8899/x?y"), Some("rpc.example.com".into()));
         assert_eq!(host("http://[::1]:80/"), Some("::1".into()));
         assert_eq!(host("ftp://x"), None);

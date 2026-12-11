@@ -54,48 +54,25 @@ pub fn handshake_stage(cfg: &Config, ek_hash: &[u8; 32]) -> Stage {
     //
     // ML-KEM groups with SHA-384: `handshake_mlkem_sha384_n*_k*.prog`
     // (`PqTlsn.Circuit.Stages384.hs384_eval`), 48-byte transcript hash and secrets.
+    //
+    // X25519MLKEM768 with SHA-384: `handshake_x25519mlkem_sha384_n*_k*.prog`
+    // (`PqTlsn.Circuit.Hybrid384.hybrid384_eval`), the hybrid schedule on SHA-384.
     let hybrid = cfg.group.has_x25519();
     let program = match (alg, hybrid) {
         (pqtlsn_crypto::kdf::HashAlg::Sha256, true) => crate::xorand::Program::hybrid(n, width),
         (pqtlsn_crypto::kdf::HashAlg::Sha256, false) => crate::xorand::Program::handshake(n, width),
         (pqtlsn_crypto::kdf::HashAlg::Sha384, false) => crate::xorand::Program::handshake384(n, width),
-        (pqtlsn_crypto::kdf::HashAlg::Sha384, true) => None,
-    };
-    if let Some(program) = program {
-        let u_in: Vec<Bits> = if hybrid { (0..n).map(|p| b.inputs(p, 255)).collect() } else { Vec::new() };
-        let (hello_hash, agree) = transcript_input(&mut b, n, hl);
-        let mut x: Bits = w_in.into_iter().flatten().flatten().collect();
-        x.extend(const_bytes(ek_hash));
-        x.extend(hello_hash);
-        x.extend(u_in.into_iter().flatten());
-        let keep = program.prog().instantiate(&mut b, &x);
-        return Stage { id, circuit: b.finish(), carried: vec![], outputs: agree_output(agree, n), keep };
+        (pqtlsn_crypto::kdf::HashAlg::Sha384, true) => crate::xorand::Program::hybrid384(n, width),
     }
-    let u_in: Option<Vec<Bits>> = cfg.group.has_x25519().then(|| (0..n).map(|p| b.inputs(p, 255)).collect());
+    .expect("a handshake program is emitted for every group, suite and party count Config::check admits");
+    let u_in: Vec<Bits> = if hybrid { (0..n).map(|p| b.inputs(p, 255)).collect() } else { Vec::new() };
     let (hello_hash, agree) = transcript_input(&mut b, n, hl);
-    // X25519MLKEM768 with SHA-384 has no emitted program yet: the same schedule from the proved
-    // circuits (rounded decode, Keccak-f, SHA-512 compression, the mod-p adder) composed here.
-    let mut g_in = gadgets::mlkem_decode_rounded(&mut b, &w_in, width);
-    g_in.extend(const_bytes(ek_hash));
-    let mut ikm = gadgets::sha3_512_short(&mut b, &g_in)[..256].to_vec();
-    if let Some(u) = u_in {
-        let p = Fe25519::modulus();
-        let mut acc = u[0].clone();
-        for s in &u[1..] {
-            acc = gadgets::add_mod(&mut b, &acc, s, &p);
-        }
-        acc.push(Bit::ZERO);
-        ikm.extend(acc);
-    }
-    let salt = gadgets::hmac_key(&mut b, alg, &const_bytes(&tls13::early_derived(alg)));
-    let hs = gadgets::hmac(&mut b, &salt, &ikm);
-    let hs_key = gadgets::hmac_key(&mut b, alg, &hs);
-    let mut secrets = gadgets::hkdf_expand_label_bits(&mut b, &hs_key, "c hs traffic", &hello_hash, hl);
-    secrets.extend(gadgets::hkdf_expand_label_bits(&mut b, &hs_key, "s hs traffic", &hello_hash, hl));
-    let derived = gadgets::hkdf_expand_label(&mut b, &hs_key, "derived", &alg.hash(b""), hl);
-    let d_key = gadgets::hmac_key(&mut b, alg, &derived);
-    let ms = gadgets::hmac(&mut b, &d_key, &const_bytes(&vec![0u8; hl]));
-    Stage { id, circuit: b.finish(), carried: vec![], outputs: agree_output(agree, n), keep: secrets.into_iter().chain(ms).collect() }
+    let mut x: Bits = w_in.into_iter().flatten().flatten().collect();
+    x.extend(const_bytes(ek_hash));
+    x.extend(hello_hash);
+    x.extend(u_in.into_iter().flatten());
+    let keep = program.prog().instantiate(&mut b, &x);
+    Stage { id, circuit: b.finish(), carried: vec![], outputs: agree_output(agree, n), keep }
 }
 
 /// A transcript hash of `len` bytes as circuit input, so that a stage can be built, and garbled,

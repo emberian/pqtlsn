@@ -26,13 +26,16 @@ pub fn now_unix() -> u64 {
 /// The key-exchange group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum GroupChoice {
-    /// Try pure MLKEM1024 first, then X25519MLKEM768 if the server rejects the pure share.
+    /// Try pure MLKEM1024 first, then X25519MLKEM768, then pure MLKEM768: the first the server
+    /// completes a probe handshake in.
     #[default]
     Auto,
     /// Pure MLKEM1024 (0x0202).
     Pure,
     /// RFC 10024 X25519MLKEM768 (0x11EC).
     Hybrid,
+    /// Pure MLKEM768 (0x0201).
+    Mlkem768,
 }
 
 /// The cipher suite.
@@ -266,9 +269,10 @@ pub fn probe(host: &str, port: u16) -> Vec<serde_json::Value> {
 /// under the session's `roots`.
 pub fn choose_group(url: &HttpsUrl, choice: GroupChoice, suite: SuiteChoice, roots: &[Vec<u8>]) -> Result<(NamedGroup, CipherSuite), String> {
     let groups: &[NamedGroup] = match choice {
-        GroupChoice::Auto => &[NamedGroup::MlKem1024, NamedGroup::X25519MlKem768],
+        GroupChoice::Auto => &[NamedGroup::MlKem1024, NamedGroup::X25519MlKem768, NamedGroup::MlKem768],
         GroupChoice::Pure => &[NamedGroup::MlKem1024],
         GroupChoice::Hybrid => &[NamedGroup::X25519MlKem768],
+        GroupChoice::Mlkem768 => &[NamedGroup::MlKem768],
     };
     let suites = suite.candidates();
     if let ([g], [s]) = (groups, suites) {
@@ -758,6 +762,20 @@ mod tests {
         assert!(clear_get(&url, g, s, &[]).is_err(), "a private root is not a Mozilla root");
         assert!(clear_get(&url, g, s, std::slice::from_ref(&root)).is_ok());
         assert_eq!(choose_group(&url, GroupChoice::Auto, SuiteChoice::Auto, &[root]).unwrap(), (g, s));
+    }
+
+    /// Audit N18: a server that speaks only MLKEM768 is reached by `auto`, after the two groups
+    /// before it fail their probes, and `--group mlkem768` names it without a probe.
+    #[test]
+    fn auto_reaches_a_server_that_speaks_only_mlkem768() {
+        let (pki, _) = common::server::pki_named("localhost");
+        let root = pki.root_der.clone();
+        let port = common::server::serve_forever(pki, NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256);
+        let url = HttpsUrl { pin: vec![([127, 0, 0, 1], port).into()], ..parse_https_url(&format!("https://localhost:{port}/")).unwrap() };
+        let want = (NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256);
+        assert_eq!(choose_group(&url, GroupChoice::Auto, SuiteChoice::Auto, std::slice::from_ref(&root)), Ok(want));
+        assert!(choose_group(&url, GroupChoice::Pure, SuiteChoice::Auto, std::slice::from_ref(&root)).is_err(), "the server refuses MLKEM1024");
+        assert_eq!(choose_group(&url, GroupChoice::Mlkem768, SuiteChoice::Chacha20, &[]), Ok(want));
     }
 
     /// Review K2: a URL with checked addresses is dialled at them, never by its name, so a name

@@ -3,7 +3,7 @@
 //
 // * "jspi" (JavaScript Promise Integration: Chrome 137+, Firefox 153+): `link_recv` is a
 //   suspending import and no isolation headers are needed. The worker owns the WebSocket, or, for
-//   a transport only a page has (an RTCDataChannel: there is no RTCPeerConnection in workers),
+//   a link the page opened (a WebTransport session to the prover, or a relay's stream),
 //   the page posts the bytes here ({type:"bytes"}, {type:"closed"}) and takes ours ({type:"send"}).
 // * "sab": the page owns the WebSocket and fills a SharedArrayBuffer ring; `link_recv` blocks in
 //   `Atomics.wait`. Needs a cross-origin-isolated page (COOP/COEP).

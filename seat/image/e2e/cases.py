@@ -166,10 +166,16 @@ def run(E, a):
 
                 def use_other(tag, n):
                     rc, out = E.sol(tag, "consumer", "use-attested", "--nonce", str(n), check=False)
-                    # The consumer's refusal by its code (`error 13`, or as the program's custom error).
+                    # The consumer's refusal: by the name `pqtlsn-sol` gives its code (`... (the example
+                    # consumer <id>) failed: MEASUREMENT: ...`, code 13 = 10 + Refusal::Measurement), or
+                    # by the bare code where it names none (`error 13`, `custom program error: 0xd`).
+                    named = re.search(r"\(the example consumer [^)]*\) failed: ([A-Z_]+):", out)
+                    if named:
+                        return rc, out, named.group(1)
                     code = re.search(r"(?:custom program error: (0x[0-9a-f]+))|(?:error (\d+))", out)
-                    n = None if not code else (int(code.group(1), 16) if code.group(1) else int(code.group(2)))
-                    return rc, out, n
+                    return rc, out, None if not code else f"Custom({int(code.group(1), 16) if code.group(1) else int(code.group(2))})"
+
+                refused_by_measurement = lambda why: why in ("MEASUREMENT", "Custom(13)")  # noqa: E731
 
                 def set_policy(tag, ms):
                     E.sol(f"consumer-set-attested-{tag}", "consumer", "set-attested", "--root", "test", *[x for m in ms for x in ("--measurement", m)])
@@ -195,12 +201,12 @@ def run(E, a):
                 set_policy("roll-drop", [R["measurement"]])
                 rc_drop, use_drop, code_drop = use_other("use-other-after-drop", nonce[0])
                 vm.stop()
-                roll = {"not_authority_refused": rc_bad != 0, "added_then_used": rc_add == 0, "dropped_then_refused": rc_drop != 0 and code_drop == 13,
-                        "after_drop": f"Custom({code_drop})" if code_drop is not None else use_drop[-300:]}
+                roll = {"not_authority_refused": rc_bad != 0, "added_then_used": rc_add == 0, "dropped_then_refused": rc_drop != 0 and refused_by_measurement(code_drop),
+                        "after_drop": code_drop or use_drop[-300:]}
                 return {"roll": roll, "seat": seat, "measurement": q["measurement"], "request_state": E.STATES.get(E.request_state(req)), "consumer_exit": rc2,
-                        "consumer_error": f"Custom({code}) = 10 + Refusal::Measurement" if code == 13 else use[-400:],
+                        "consumer_error": code or use[-400:],
                         "impostor": {"request": req3, "prover_exit": rc3, "state": E.STATES.get(st3, st3), "prover_names_the_link_key": said},
-                        "ok": q["measurement"] == R["measurement_other_shape"] and rc2 != 0 and code == 13 and rc3 != 0 and st3 not in (2, 3, 4) and said
+                        "ok": q["measurement"] == R["measurement_other_shape"] and rc2 != 0 and refused_by_measurement(code) and rc3 != 0 and st3 not in (2, 3, 4) and said
                               and rc4 == 0 and roll["not_authority_refused"] and roll["added_then_used"] and roll["dropped_then_refused"]}
 
             E.case("measurement", measurement)

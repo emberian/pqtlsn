@@ -11,9 +11,9 @@ the two ways one half can fail:
   `KeySchedule.tls_le` / `MlKem.tls_real_bound` with `Zx` the X25519 secret: the adversary picks
   `aux*` and `ss* = π.xs aux*`, and every decapsulation query carries its own `aux`. Nothing more to
   prove here.
-* **ML-KEM half known to or chosen by the adversary, X25519 half secret** (`sk_le`, this file).
-  This is what `crates/pqtlsn-mpc/src/split_hybrid.rs` relies on for integrity against the prover,
-  who holds the ML-KEM key and so knows `K`. It is the split-key pseudorandomness of
+* **ML-KEM half known to or chosen by the adversary, X25519 half secret** (`sk_le`, this file):
+  a broken ML-KEM, or a party that holds the ML-KEM key and so knows `K`, leaves the handshake
+  secret to the X25519 half alone. It is the split-key pseudorandomness of
   concatenate-then-HMAC (Giacon, Heuer, Poettering, *KEM Combiners*, PKC 2018, section 3.3) in the
   random-oracle model for HMAC.
 

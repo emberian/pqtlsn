@@ -21,6 +21,8 @@ import PqTlsn.Circuit.Hybrid
 import PqTlsn.Spec.Kdf384
 import PqTlsn.Circuit.Kdf384
 import PqTlsn.Circuit.Stages384
+import PqTlsn.Circuit.Hybrid384
+import PqTlsn.Axioms
 import PqTlsn.Spec.Aes
 import PqTlsn.Circuit.Aes
 import PqTlsn.Spec.Gf128

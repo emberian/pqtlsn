@@ -8,18 +8,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { serve } from "./serve.mjs";
 
-const PW = process.env.PLAYWRIGHT || "/Users/ember/tools/playwright/node_modules/playwright/index.mjs";
+const PW = process.env.PLAYWRIGHT || join(homedir(), "tools/playwright/node_modules/playwright/index.mjs");
 const LIVE = !!process.env.EXPLORER_LIVE || !!process.env.EXPLORER_RECORD;
 const RECORD = !!process.env.EXPLORER_RECORD;
-// Where Playwright is not installed (CI's runners), the page tests are skipped, not failed.
+// Where Playwright is not installed, the page tests are skipped; under PQTLSN_NO_SKIP (CI) that fails.
 const NO_PW = !existsSync(PW) && `no Playwright at ${PW} (set PLAYWRIGHT)`;
+if (NO_PW && process.env.PQTLSN_NO_SKIP) throw new Error(`PQTLSN_NO_SKIP: ${NO_PW}`);
 const RPC = "https://api.devnet.solana.com/";
 
-// A released, settled and closed devnet request (run 01, 2026-12-10): its response is opened from
-// its transactions alone.
-const CLOSED = { request: "3rkF9EkQtjBK46g77CgPV5cSJGRCuLuQhcQZoBGX5aTF", tape: "devnet-3rkF9EkQ.json", body: '"unixtime":1796934029', seat: "Gwsa2AeV6w6dp7HCH6MahKNZAFA9UeS36VXZWwMbg9S2" };
+// A released, settled and closed devnet request (sol/DEVNET.md, a stranger's self request, 2026-12-11):
+// its response is opened from its transactions alone.
+const CLOSED = { request: "GBZvKRC6Mpn12GoRapJQ7x4yAAPqybpvQrDnYTnfiqnS", tape: "devnet-GBZvKRC6.json", body: '"unixtime":1797009570', seat: "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX" };
 
 const idle = () => document.body.dataset.done === "1";
 
@@ -150,7 +153,7 @@ test("the same request with one ciphertext byte changed in its Write fails its t
 
 // A sentry reading's request (crates.io's document for anyhow 1.0.93): the checksum the sentry
 // stored is in the response decrypted from the chain. Cargo's own index gives the same checksum.
-const ANYHOW = { request: "B8Ln2qzH7udkWJgGpv8F21hobo5RoKpaFuWTW3yPKvxx", tape: "devnet-B8Ln2qzH.json", checksum: "4c95c10ba0b00a02636238b814946408b1322d5ac4760326e6fb8ec956d85775" };
+const ANYHOW = { request: "EBedZHYvjTmXiwf5gVLRoDjHeXP73ugWJjrGRdmGGGqY", tape: "devnet-EBedZHYv.json", checksum: "4c95c10ba0b00a02636238b814946408b1322d5ac4760326e6fb8ec956d85775" };
 
 test("a sentry reading's request opens to crates.io's document holding the checksum the sentry stored", { skip: NO_PW, timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`request/${ANYHOW.request}`, ANYHOW.tape);
@@ -184,11 +187,12 @@ test("the devnet sentry's artifacts decode: checksums, a yank, the seat each rea
   }
 });
 
-// A pool request after the v11 deploy (CreateRequest of the current tag), settled and closed: its
+// A pool request served by the devnet prover (sol/DEVNET.md), settled and closed: its
 // query is read from its CreateRequest and the program's extractor (wasm) answers it on the bytes
 // decrypted here.
-const POOL = { request: "AMiKYxYgsSqzpKxPZUpf4P4LnZMUaL77jiehC4mNkXKZ", tape: "devnet-AMiKYxYg.json" };
+const POOL = { request: "4n9j9iPJWoY37QdwyGUJPp5MavrmSDeFBRSXXrLADgXN", tape: "devnet-4n9j9iPJ.json" };
 const WASM_BUILT = existsSync(new URL("../pqtlsn_extract.wasm", import.meta.url));
+if (!WASM_BUILT && process.env.PQTLSN_NO_SKIP) throw new Error("PQTLSN_NO_SKIP: explorer/pqtlsn_extract.wasm not built (seat/build.sh)");
 
 test("a closed request's query is answered by the program's own extractor on the decrypted response", { skip: NO_PW || (!WASM_BUILT && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)"), timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`request/${POOL.request}`, POOL.tape);
@@ -199,8 +203,8 @@ test("a closed request's query is answered by the program's own extractor on the
     assert.match(text, /serverapi\.kraken\.com/);
     assert.match(text, /the JSON number at \/result\/unixtime/);
     assert.match(text, /✓ is the template digest the request names/);
-    assert.match(text, /query 0: 1796939003 \(JSON number\) ✓ at body byte \d+/);
-    assert.ok(text.includes('"unixtime":1796939003'));
+    assert.match(text, /query 0: 1797009682 \(JSON number\) ✓ at body byte \d+/);
+    assert.ok(text.includes('"unixtime":1797009682'));
     // Settlement, from the Settle transaction's token balances: 2,415 escrowed = 2,000 + 300 + 5% of 2,300.
     assert.match(text, /the request's escrow\w+−2415 DREGG/);
     assert.match(text, /the prover\w+\+2000 DREGG/);
@@ -211,9 +215,9 @@ test("a closed request's query is answered by the program's own extractor on the
   }
 });
 
-// The seat of run 07 (closed since): it stayed silent on a sealed response, which the page tells from a
+// A seat whose owner could not pay for its release (closed since): it stayed silent on a sealed response, which the page tells from a
 // request that was never sealed by reading the request's own transactions.
-const SILENT = { seat: "4Pi49S5G3tgVpuKLHjUHPmGDqwYQBV6R9cxTMSrqydPL", request: "2r5vzFTYqVmidhG7aJ2QZBMp6iYNyc4ipLqndsZjz5Pu", tape: "devnet-4Pi49S5G.json" };
+const SILENT = { seat: "Aa4wigmJRvGZFSyyhJGQfqBNSXqSgVrEPdNtuZJ2ds7y", request: "7m6CuGFzDtuBv2d2aAKchVz2gXfifrBAsCkB6CPPaheS", tape: "devnet-Aa4wigmJ.json" };
 
 test("a seat's silence is told from the ledger: a sealed response it never released", { skip: NO_PW, timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`seat/${SILENT.seat}`, SILENT.tape);

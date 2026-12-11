@@ -16,6 +16,7 @@ import PqTlsn.Circuit.Release
 import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Hybrid
 import PqTlsn.Circuit.Stages384
+import PqTlsn.Circuit.Hybrid384
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.Gf128
 
@@ -40,7 +41,6 @@ def artifacts : List (String × Circuit × String) :=
    ("keccak_f1600", PqTlsn.Circuit.Keccak.keccakCircuit, "PqTlsn.Circuit.Keccak.keccak_circuit_eval"),
    ("chacha20_block", PqTlsn.Circuit.ChaCha20.chachaCircuit, "PqTlsn.Circuit.ChaCha20.chacha_circuit_eval"),
    ("decode_rounded_n2_k6", PqTlsn.Circuit.Decode.decodeCircuit 4 1, "PqTlsn.Circuit.Decode.decode_n2_k6"),
-   ("decode_rounded_n2_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 1, "PqTlsn.Circuit.Decode.decode_n2_k7"),
    ("decode_rounded_n3_k6", PqTlsn.Circuit.Decode.decodeCircuit 4 2, "PqTlsn.Circuit.Decode.decode_n3_k6"),
    ("decode_rounded_n4_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 3, "PqTlsn.Circuit.Decode.decode_n4_k7"),
    ("decode_rounded_n5_k7", PqTlsn.Circuit.Decode.decodeCircuit 5 4, "PqTlsn.Circuit.Decode.decode_n5_k7"),
@@ -50,8 +50,6 @@ def artifacts : List (String × Circuit × String) :=
      "PqTlsn.Circuit.Arith.subMod_circuit_eval"),
    ("add_mod_p25519", PqTlsn.Circuit.Arith.addModCircuit 253 PqTlsn.Circuit.Arith.p25519,
      "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
-   ("sub_mod_p25519", PqTlsn.Circuit.Arith.subModCircuit 253 PqTlsn.Circuit.Arith.p25519,
-     "PqTlsn.Circuit.Arith.subMod_circuit_eval"),
    ("add_mod_q", PqTlsn.Circuit.Arith.addModCircuit 10 PqTlsn.Circuit.Arith.q, "PqTlsn.Circuit.Arith.addMod_circuit_eval"),
    ("add_2e128", PqTlsn.Circuit.Arith.addCircuit 126, "PqTlsn.Circuit.Arith.add_circuit_eval"),
    ("mul_mod_p1305", PqTlsn.Circuit.MulMod.mulModCircuit, "PqTlsn.Circuit.MulMod.mulMod_circuit_eval"),
@@ -97,7 +95,10 @@ def programs : List (String × Prog × String) :=
   ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_mlkem_sha384_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Stages384.hs384Prog k n,
       "PqTlsn.Circuit.Stages384.hs384_eval")) ++
-  ([(4, 1), (5, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
+  ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
+    (s!"handshake_x25519mlkem_sha384_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Hybrid384.hybrid384Prog k n,
+      "PqTlsn.Circuit.Hybrid384.hybrid384_eval")) ++
+  ([(4, 1), (4, 2), (5, 3), (5, 4)].map fun (k, n) =>
     (s!"handshake_mlkem_sha256_n{n + 1}_k{k + 2}", PqTlsn.Circuit.Handshake.hsProg k n,
       "PqTlsn.Circuit.Handshake.handshake_eval"))
 

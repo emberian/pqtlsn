@@ -416,6 +416,34 @@ pub fn answer(ctx: &Ctx, request: &Address, q: &Question, out: &Out) -> Res<Answ
     answer_with(ctx, request, q, None, pqtlsn_mpc::session::Engine::Authenticated, out)
 }
 
+/// How long [`finalized_claim`] waits for the cluster to finalize a request's claim (finality is
+/// about 32 slots, some 13 s).
+const FINALIZE_WAIT: Duration = Duration::from_secs(90);
+
+/// The request `request` as the seat will read it: at `finalized`, the only commitment a seat
+/// reads. A request created or claimed a moment ago at the profile's commitment is not there yet,
+/// or not yet claimed by `me`: waited for, up to [`FINALIZE_WAIT`]; any other refusal at once.
+fn finalized_claim(ctx: &Ctx, request: &Address, me: &Address, out: &Out) -> Res<chain::Registration> {
+    let start = Instant::now();
+    let mut said = false;
+    loop {
+        let r = chain::check_registered(&*ctx.chain, request);
+        let pending = match &r {
+            Err(chain::NotServable::Absent { .. } | chain::NotServable::NotClaimed { .. }) => true,
+            Ok(reg) => reg.submitter != *me,
+            Err(_) => false,
+        };
+        if !pending || start.elapsed() >= FINALIZE_WAIT {
+            return r.map_err(|e| e.to_string());
+        }
+        if !said {
+            out.note(format!("request {}: waiting for the cluster to finalize it (the seat reads only finalized)", b58(request)));
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// [`answer`] through `reach` when given (a bridge job's relay), else the profile's way to the
 /// seat, under `engine` (the request's policy and the seat decide whether it serves it).
 pub fn answer_with(
@@ -428,7 +456,7 @@ pub fn answer_with(
 ) -> Res<Answer> {
     let payer = ctx.keypair()?;
     let me = payer.address();
-    let reg = chain::check_registered(&*ctx.chain, request).map_err(|e| e.to_string())?;
+    let reg = finalized_claim(ctx, request, &me, out)?;
     if reg.submitter != me {
         return Err(format!("request {}: its submitter is {}, not this profile's key {}", b58(request), b58(&reg.submitter), b58(&me)));
     }

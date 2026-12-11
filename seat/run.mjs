@@ -4,7 +4,7 @@
 //
 //   node seat/run.mjs [--browser chromium|firefox|webkit] [--mode jspi|sab]
 //                     [--engine asymmetric|authenticated] [--url https://www.google.com/]
-//                     [--group pure|hybrid|auto] [--out <dir>] [--pqtlsn <path to the CLI>]
+//                     [--group pure|hybrid|mlkem768|auto] [--out <dir>] [--pqtlsn <path to the CLI>]
 //                     [--direct local|bb2|persvati] [--transport webtransport|wss]
 //                     [--tcp-via bb2] [--no-coi]
 //                     [--relay bb2 [--prover-host local|bb2|persvati] --prover-key <seed file on that host>]

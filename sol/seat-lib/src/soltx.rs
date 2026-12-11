@@ -294,6 +294,15 @@ pub struct V1Config {
 }
 
 impl V1Config {
+    /// [`Self::DEFAULT`] with the priority fee a legacy transaction's `SetComputeUnitPrice` of
+    /// `micro_lamports_per_cu` would pay for [`CU_LIMIT`] (a v1 message carries the total, in
+    /// lamports); none for 0. Every v1 sender (`pqtlsn-sol`'s, the prover's commitments) prices so.
+    #[must_use]
+    pub fn priced(micro_lamports_per_cu: u64) -> Self {
+        let total = (u128::from(micro_lamports_per_cu) * u128::from(CU_LIMIT)).div_ceil(1_000_000);
+        Self { priority_fee: (micro_lamports_per_cu > 0).then_some(u64::try_from(total).unwrap_or(u64::MAX)), ..Self::DEFAULT }
+    }
+
     /// [`CU_LIMIT`] and [`LOADED_ACCOUNTS_LIMIT`], as `sol/client`'s `v1_transaction`.
     pub const DEFAULT: Self = Self {
         priority_fee: None,

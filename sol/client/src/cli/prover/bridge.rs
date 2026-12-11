@@ -8,8 +8,9 @@
 //! - `Authorization: Bearer <token>`: 32 random bytes drawn at start, printed on the terminal and
 //!   in the page link (`#bridge=127.0.0.1:<port>&token=<hex>`; a URL fragment is never sent to any
 //!   server). Compared in constant time.
-//! - `Host: 127.0.0.1:<port>` (or `localhost:<port>`, `[::1]:<port>`): a page that rebinds its own
-//!   name to 127.0.0.1 sends its own name, and is refused.
+//! - `Host:` the address bound (`127.0.0.1:<port>`, `[::1]:<port>`, any loopback address), or
+//!   `localhost:<port>` when that is `127.0.0.1` or `::1`: a page that rebinds its own name to
+//!   127.0.0.1 sends its own name, and is refused.
 //! - `Origin`, when present, in the allowlist (`--origin`, default the published page,
 //!   `https://emberian.github.io`). CORS preflights are answered for allowed origins only, with
 //!   `Access-Control-Allow-Private-Network: true` (Chrome's Private Network Access).
@@ -538,6 +539,16 @@ fn prove(ctx: &Ctx, spec: &Spec, reach: Reach, out: &Out) -> Res<Value> {
     Ok(v)
 }
 
+/// The `Host` values a request may carry: the address bound (what the printed link names), and
+/// `localhost` with its port when that is the address bound.
+fn allowed_hosts(at: SocketAddr) -> Vec<String> {
+    let mut hosts = vec![at.to_string()];
+    if at.ip() == std::net::Ipv4Addr::LOCALHOST || at.ip() == std::net::Ipv6Addr::LOCALHOST {
+        hosts.push(format!("localhost:{}", at.port()));
+    }
+    hosts
+}
+
 pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     if !a.listen.ip().is_loopback() {
         return Err(format!("--listen {}: the bridge binds a loopback address only", a.listen));
@@ -549,12 +560,14 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let at = listener.local_addr().map_err(|e| e.to_string())?;
     let mut token = [0u8; 32];
     pqtlsn_crypto::rng::os_random(&mut token);
-    let port = at.port();
-    let work = profile::home().join(&ctx.name).join("bridge");
+    // Each run its own directory: a job's registration and fragment are never an earlier run's.
+    let mut run = [0u8; 8];
+    pqtlsn_crypto::rng::os_random(&mut run);
+    let work = profile::home().join(&ctx.name).join("bridge").join(format!("run-{}", pqtlsn_crypto::hex(&run)));
     let bridge = Arc::new(Bridge {
         token,
         origins: if a.origins.is_empty() { vec!["https://emberian.github.io".into()] } else { a.origins.clone() },
-        hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")],
+        hosts: allowed_hosts(at),
         jobs: Mutex::new(Vec::new()),
         args: a.clone(),
         ctx,
@@ -568,7 +581,16 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         a.max_requests,
         pqtlsn_crypto::hex(&pin)
     ));
-    out.line(format!("open {}#bridge={at}&token={}", a.page, pqtlsn_crypto::hex(&token)));
+    let link = format!("{}#bridge={at}&token={}", a.page, pqtlsn_crypto::hex(&token));
+    if out.json() {
+        // It serves until stopped: its one object is printed now, a line of its own.
+        println!(
+            "{}",
+            json!({ "listening": at.to_string(), "link": link, "token": pqtlsn_crypto::hex(&token), "prover_pin": pqtlsn_crypto::hex(&pin) })
+        );
+    } else {
+        out.line(format!("open {link}"));
+    }
     let live = Arc::new(AtomicUsize::new(0));
     for s in listener.incoming() {
         let Ok(s) = s else {
@@ -624,6 +646,23 @@ mod tests {
         }
         assert_eq!(g(&head("OPTIONS", &[("host", "127.0.0.1:9"), page])), Ok(Some(page.1.into())));
         assert_eq!(g(&head("OPTIONS", &[("host", "127.0.0.1:9"), ("origin", "https://evil.example")])), Err((403, "Origin")));
+    }
+
+    /// Audit #19: the Host a request may carry is the address the bridge bound, which its printed
+    /// link names: a bridge on 127.0.0.2 answers its own link, and no other loopback name.
+    #[test]
+    fn the_host_is_the_address_bound() {
+        let token = [7u8; 32];
+        let auth = format!("Bearer {}", pqtlsn_crypto::hex(&token));
+        let ok = |bound: &str, host: &str| {
+            let hosts = allowed_hosts(bound.parse().unwrap());
+            gate(&head("GET", &[("host", host), ("authorization", &auth)]), &token, &hosts, &[]).is_ok()
+        };
+        assert!(ok("127.0.0.2:9", "127.0.0.2:9"));
+        assert!(!ok("127.0.0.2:9", "127.0.0.1:9") && !ok("127.0.0.2:9", "localhost:9"));
+        assert!(ok("127.0.0.1:9", "127.0.0.1:9") && ok("127.0.0.1:9", "localhost:9"));
+        assert!(ok("[::1]:9", "[::1]:9") && ok("[::1]:9", "localhost:9"));
+        assert!(!ok("127.0.0.1:9", "127.0.0.1:10"), "another port");
     }
 
     fn body(extra: Value) -> Value {

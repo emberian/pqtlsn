@@ -16,7 +16,7 @@ export const SERVICES = {
   devnet: {
     // The bb2 seat: serves api.kraken.com, api.npmjs.org, crates.io, pq.cloudflareresearch.com,
     // api.osv.dev; seat fee 0. Run by the project (ember's machine).
-    seat: "DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT",
+    seat: "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX",
     seatTcp: "2.31.77.40:47910",
     seatServers: ["api.kraken.com", "api.npmjs.org", "crates.io", "pq.cloudflareresearch.com", "api.osv.dev"],
     // The pool prover daemon on bb2: claims pool requests naming it (or no prover) for those
@@ -27,7 +27,7 @@ export const SERVICES = {
     keeper: "8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU",
     // The crates.io sentry's admin (the deployer): the sentry is ["sentry", admin].
     sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
-    osvSentry: "GnGDuSViAptRGtp8PMm2W6tx6utDdur1QZ85faiBHfWW",
+    osvSentry: "DfMuQqXhZccoqQsKhe5bTpS4C4ZSRp72pM9SDwPCjkvz",
     // The builders' wallet these devnet builds pay (SOL_PQTLSN_BUILDER).
     builder: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
     // The test-DREGG drip (sol/apps/drip.mjs on bb2): 0.001 SOL sent to it earns 1,000 test DREGG,

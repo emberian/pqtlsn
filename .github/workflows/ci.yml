@@ -50,10 +50,12 @@ jobs:
       - name: docs/COMBINATIONS.md is what the notary's table prints
         run: cargo run --locked -q -p pqtlsn-wire --example table | diff -u docs/COMBINATIONS.md -
       # The fast tests, by name. Not run here: pqtlsn-mpc's end-to-end binaries (two_party, quorum,
-      # asymmetric, suites, security, malice, aes_gcm, realistic, resumption; 1-7 GB each,
+      # asymmetric, suites, security, malice, aes_gcm but one case, realistic, resumption; 1-7 GB each,
       # minutes; those that inject faults need
       # `--features fault-injection`), pqtlsn-transport's whole-session test (session), and the
       # live-network tests (live, live_llm; ignored by default).
+      - name: pqtlsn-wire (the statement, the records and the table of combinations)
+        run: cargo test --locked -p pqtlsn-wire --lib
       - name: pqtlsn-crypto
         run: cargo test --locked -p pqtlsn-crypto --lib --test mlkem_kat
       - name: pqtlsn-tls
@@ -65,23 +67,33 @@ jobs:
         run: |
           cargo test --locked -p pqtlsn-mpc --lib --test receipt -- --test-threads=2
           cargo test --locked -p pqtlsn-mpc --test release_masked
+          # Prepared sessions (four sessions, about 4.4 GB at four threads) and the one live
+          # session on the X25519MLKEM768 + SHA-384 handshake program (asymmetric, seconds).
+          cargo test --locked -p pqtlsn-mpc --test prepared -- --test-threads=2
+          cargo test --locked -p pqtlsn-mpc --test aes_gcm -- aes256_gcm_request_hybrid_group_asymmetric
       - name: pqtlsn-transport (the seat links and the relay, over loopback)
         run: cargo test --locked -p pqtlsn-transport --lib --test webtransport --test wss --test relay
       - name: the seat page's scripts (no browser)
-        # seat/prove.test.mjs drives a browser and runs where Playwright is installed.
-        run: node --test seat/solana-rpc-429.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs seat/prover-link.test.mjs seat/local-relay.test.mjs
+        # seat/prove.test.mjs drives a browser: it runs in the sol job, after seat/build.sh, with Playwright.
+        run: node --test seat/solana-rpc-429.test.mjs seat/solana-land.test.mjs seat/ring.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs seat/prover-link.test.mjs seat/local-relay.test.mjs
       - name: pqtlsn-cli
         run: cargo test --locked -p pqtlsn-cli --lib --bins
+      - name: the seat image's release history (seat/image/RELEASES.json) is consistent
+        run: python3 seat/image/releases.py lint
       - name: two-party notarization against the offline server (the crate-level example)
         run: cargo run --locked -p pqtlsn-mpc --example notarize_offline
 
   # The Solana workspace (`sol/`): every program built for SBF v3 as deployed (sol/DEPLOY.md), and
   # the other-builder and other-mint builds the upgrade tests load, then every test of the workspace
-  # in LiteSVM against those builds.
+  # in LiteSVM against those builds. The browser tests (the explorer, the demo pages, the prover
+  # bridge's page) run here too, in Playwright's Chromium, replaying recorded RPC: nothing here sends
+  # to a public cluster (their live modes are opt-in by variables this workflow never sets).
   sol:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      # A test whose prerequisite is missing (Playwright, the built wasm) fails instead of skipping.
+      PQTLSN_NO_SKIP: "1"
       # Agave's release, which carries cargo-build-sbf (it fetches platform-tools v1.53 itself).
       AGAVE_VERSION: v4.0.2
       AGAVE_SHA256: ec92ded45536d82c737b4df70404bbc052ec1711773ecb56a240c11d0d71937a
@@ -113,9 +125,17 @@ jobs:
           cargo run --locked -q -p pqtlsn-sol-wire --example combos -- --json | diff -u ../explorer/combos.json -
           # docs/DESIGN.md's list of policies (section 6) and its trust table (section 7) are printed from the same table.
           cargo run --locked -q -p pqtlsn-sol-wire --example combos -- --design ../docs/DESIGN.md | diff -u ../docs/DESIGN.md -
+      - name: the seat's and the explorer's wasm (seat/build.sh), which the tests below load
+        run: sh seat/build.sh
+      - name: Playwright 1.62.1 (ci/playwright's lockfile) and its Chromium
+        run: |
+          mkdir -p "$RUNNER_TEMP/playwright"
+          cp ci/playwright/package.json ci/playwright/package-lock.json "$RUNNER_TEMP/playwright/"
+          npm ci --prefix "$RUNNER_TEMP/playwright" --ignore-scripts --no-audit --no-fund
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
+          echo "PLAYWRIGHT=$RUNNER_TEMP/playwright/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
       - name: the explorer's layouts and fixtures are what the wire crate prints, and its tests
         working-directory: sol
-        # The page tests (Playwright) skip here; they run where Playwright is installed.
         run: |
           cargo run --locked -q -p pqtlsn-sol-wire --example layouts -- --json | diff -u ../explorer/layouts.json -
           cargo run --locked -q -p pqtlsn-sol-wire --example explorer_fixtures | diff -u ../explorer/test/fixtures.json -
@@ -164,9 +184,12 @@ jobs:
         run: |
           SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP \
             cargo run --locked -q -p pqtlsn-sol-client --example apps_fixtures | diff -u apps/test/fixtures.json -
-          # The tests read the site seat/site.mjs assembles, which carries the seat's wasm.
-          sh ../seat/build.sh
-          node --test apps/test/encode.test.mjs apps/test/links.test.mjs apps/test/pages.test.mjs
+          # The tests read the site seat/site.mjs assembles, which carries the seat's wasm (built above).
+          node --test apps/test/encode.test.mjs apps/test/links.test.mjs apps/test/pages.test.mjs apps/test/drip.test.mjs
+      - name: the prover bridge's page (seat/prove.test.mjs, against a stand-in bridge)
+        run: node --test seat/prove.test.mjs
+      - name: node runs the seat's wasm with every host import it declares (seat/node-seat.mjs --check)
+        run: node seat/node-seat.mjs --check
       - name: the seat's chain side (pqtlsn-sol-seat, with its test chain and fault injection)
         working-directory: sol
         run: cargo test --locked -p pqtlsn-sol-seat --features test-chain,fault-injection --lib --test soltx --test prepared_chain --test chain_asymmetric
@@ -190,9 +213,12 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/3d5138e1526a569a23901b8ee559032793cf445e/elan-init.sh -o elan-init.sh
           sh elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: lake build
+      - name: lake build, and only the standard axioms under every theorem the emitter names
         working-directory: lean
-        run: lake build
+        run: |
+          set -o pipefail
+          lake build 2>&1 | tee build.log
+          python3 ../ci/lean_axioms.py build.log PqTlsn/Axioms.lean --cover EmitCircuits.lean
       - name: circuits are the committed artifacts
         working-directory: lean
         run: ./circuits.sh check
@@ -223,5 +249,4 @@ jobs:
         run: |
           set -o pipefail
           lake build 2>&1 | tee build.log
-          test "$(grep -c 'depends on axioms: \[propext, Classical.choice, Quot.sound\]' build.log)" -ge 6
-          ! grep -E "sorryAx|declaration uses 'sorry'" build.log
+          python3 ../ci/lean_axioms.py build.log PqTlsnGames/Axioms.lean

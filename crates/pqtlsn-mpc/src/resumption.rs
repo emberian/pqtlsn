@@ -804,7 +804,10 @@ pub(crate) fn keygen(p: &mut crate::session::SessionParty) -> Result<Vec<u8>> {
 }
 
 /// Garble both joint stages before the `ClientHello`: neither depends on a public value of the
-/// session, so only input labels cross the network once the transcript exists.
+/// session, so only input labels cross the network once the transcript exists. The prover then
+/// waits for the notary's acknowledgement of the tables, as the full handshake's engine does
+/// ([`crate::session::SessionParty::garbling_acknowledged`]), so the resumed handshake's input
+/// labels never queue behind them.
 pub(crate) fn garble_ahead(p: &mut crate::session::SessionParty) -> Result<()> {
     let cfg = p.cfg;
     let hs = handshake_stage(&cfg);
@@ -815,7 +818,7 @@ pub(crate) fn garble_ahead(p: &mut crate::session::SessionParty) -> Result<()> {
     let st = state(p)?;
     st.handshake_id = Some(hs.id);
     st.application_id = Some(app.id);
-    Ok(())
+    p.garbling_acknowledged()
 }
 
 fn run(

@@ -14,7 +14,7 @@
 //    released and expires; releases made before still settle to the owner.
 //
 // Query parameters prefill the form: cluster=devnet|mainnet|localnet|custom, rpc= (repeatable; on
-// devnet and mainnet only, whose genesis hash the endpoints must serve), commitment=, min_seat_fee=,
+// devnet and mainnet only, whose genesis hash the endpoints must serve), min_seat_fee=,
 // expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway, wallet_chain=; the
 // registration comes from the fragment's #direct= (page.js: it is a secret). Without cluster= or
 // rpc= the page is on devnet. A program id never comes from the address: devnet's and mainnet's
@@ -310,7 +310,6 @@ export async function start({ makeSeat, showEvent, status, finish, q, direct, $ 
       `program=${b58encode(program())}`,
       `genesis=${b58encode(state.genesis)}`,
       `owner=${b58encode(state.signer.publicKey)}`,
-      `commitment=${q.get("commitment") || "confirmed"}`,
       `min_seat_fee=${Number(feeIn.value) || 0}`,
       ...q.getAll("engine").map((e) => `engine=${e}`),
       ...q.getAll("server").map((s) => `server=${s}`),

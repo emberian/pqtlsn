@@ -87,8 +87,9 @@ A request that carries a credential (a bearer token as a private part of the tem
 without the token, then checks the token is in no transaction, account, ledger file, seat file or seat memory.
 
 Every `pqtlsn-sol` command takes `--json` (one object on stdout, nothing else there; a keeper, which may run
-until stopped — `prover run`, `feeds keep`, `sentry keep`, `lockfile keep|watch` — writes JSON lines instead: one
-object a row as it happens, then one closing object) and exits non-zero on any failure. `local up` writes the profile; `pqtlsn-sol --help` and `pqtlsn-sol <group> --help` are the manual.
+until stopped — `prover run`, `prover bridge`, `feeds keep`, `sentry keep`, `lockfile keep|watch` — writes JSON
+lines instead: one object a row as it happens (the bridge: one line at start, its link and token), then a keeper's
+closing object) and exits non-zero on any failure. `local up` writes the profile; `pqtlsn-sol --help` and `pqtlsn-sol <group> --help` are the manual.
 
 `ask` is the whole of a self request. Its single steps, for a script or for what it does not cover, are the
 `request` group (`pqtlsn-sol request --help`): create, claim, open, settle, close. The query is `--pointer` and

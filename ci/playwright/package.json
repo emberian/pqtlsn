@@ -1,0 +1,8 @@
+{
+  "name": "pqtlsn-ci-playwright",
+  "private": true,
+  "description": "The Playwright the browser tests run with in CI (.github/workflows/ci.yml): this exact version, installed by npm ci from this lockfile.",
+  "dependencies": {
+    "playwright": "1.62.1"
+  }
+}

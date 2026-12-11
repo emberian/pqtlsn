@@ -13,7 +13,8 @@
 //! cluster    = "local"
 //! rpc        = ["http://127.0.0.1:18899"]
 //! genesis    = "…"              # recorded by init; every command checks it against the endpoints
-//! commitment = "confirmed"      # the one level every command reads AND sends at
+//! commitment = "confirmed"      # the one level every command reads AND sends at (a seat's release
+//!                               # reads are finalized, always)
 //! keypair    = "~/.config/pqtlsn-sol/local.json"
 //! token      = "auto"           # the keypair's associated DREGG account, created by init
 //! mint = "…"; builder = "…"
@@ -56,7 +57,9 @@ impl ClusterName {
 
 /// The commitment a profile reads and sends at: one level, so a command never reads at one level
 /// what it sent at another (the survey's J2: "not a request account" for an account sent at
-/// `confirmed` and read at `finalized`).
+/// `confirmed` and read at `finalized`). Not the seat's: a seat reads only at `finalized`
+/// ([`pqtlsn_sol_seat::chain::ChainView`]), and a prover waits for its claim to be finalized before
+/// it reaches the seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Commitment {

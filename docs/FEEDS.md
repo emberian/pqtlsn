@@ -832,7 +832,8 @@ published; `median` is for numbers that move.
 - It is configured with one JSON-RPC endpoint, or several on distinct hosts, and the cluster's genesis hash. It refuses
   no endpoint, two on one host, and any endpoint whose `getGenesisHash` is another. The reader trusts the RPC provider
   it names for its view of the chain.
-- Per account it reads `getAccountInfo` at `finalized` from every endpoint, and returns the account only if every
+- Per account it reads `getAccountInfo` at the commitment it is made with (`pqtlsn-sol feeds read`: the profile's,
+  as every command reads) from every endpoint, and returns the account only if every
   endpoint gives the same owner and the same bytes (or all say it does not exist). Endpoints a few slots apart can
   disagree on an account written in between: it retries (three attempts by default), then refuses.
 - It returns `Fetched { owner, address, data }`, whose `account()` is the reader's `Account`.

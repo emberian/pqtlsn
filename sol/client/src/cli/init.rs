@@ -25,7 +25,7 @@ pub struct Args {
     #[arg(long = "rpc")]
     pub rpc: Vec<String>,
     /// The commitment every command reads and sends at (default: finalized on mainnet, confirmed
-    /// elsewhere).
+    /// elsewhere). A seat reads at finalized whatever this says.
     #[arg(long, value_enum)]
     pub commitment: Option<Commitment>,
     /// The sol-pqtlsn program (default: the cluster's deployment).

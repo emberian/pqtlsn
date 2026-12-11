@@ -32,8 +32,8 @@
 //!   names this seat attests; none: any name that passes WebPKI), `engine=asymmetric|authenticated`
 //!   (repeatable; default both); chain-ordered: `rpc=<https://...|loopback host:port>`
 //!   (repeatable, distinct hosts), `program=<base58>`, `owner=<base58>`, optional
-//!   `genesis=<base58>` (default: what the endpoints agree on), `commitment=confirmed|finalized`
-//!   (default confirmed), `min_seat_fee=<DREGG base units>` (default 0), `timeout_s=<n>` (how long
+//!   `genesis=<base58>` (default: what the endpoints agree on), `min_seat_fee=<DREGG base units>`
+//!   (default 0; every read at `finalized`, the one commitment a seat releases over), `timeout_s=<n>` (how long
 //!   to wait for the commitment and the release; default 300), `poll_ms=<n>` (default 500);
 //!   `transport=webtransport|wss|relay` (default webtransport): the carried link the page reached
 //!   the prover over, which the notary's table judges the session by (the three carry alike).
@@ -122,7 +122,6 @@ struct ChainArgs {
     program: [u8; 32],
     genesis: Option<[u8; 32]>,
     owner: [u8; 32],
-    commitment: Commitment,
     min_seat_fee: u64,
     timeout: Duration,
     poll: Duration,
@@ -142,7 +141,7 @@ fn b58_32(what: &str, v: &str) -> Result<[u8; 32], String> {
 fn parse_args(text: &str) -> Result<Args, String> {
     let mut a = Args { servers: Vec::new(), engines: Vec::new(), transport: Transport::WebTransport, chain: None };
     let (mut rpc, mut program, mut genesis, mut owner) = (Vec::new(), None, None, None);
-    let (mut commitment, mut min_seat_fee, mut timeout_s, mut poll_ms) = (Commitment::Confirmed, 0, 300, 500);
+    let (mut min_seat_fee, mut timeout_s, mut poll_ms) = (0, 300, 500);
     let num = |k: &str, v: &str| v.parse::<u64>().map_err(|_| format!("{k}= is not a number"));
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         match line.split_once('=') {
@@ -156,8 +155,6 @@ fn parse_args(text: &str) -> Result<Args, String> {
             Some(("program", v)) => program = Some(b58_32("program", v)?),
             Some(("genesis", v)) => genesis = Some(b58_32("genesis", v)?),
             Some(("owner", v)) => owner = Some(b58_32("owner", v)?),
-            Some(("commitment", "confirmed")) => commitment = Commitment::Confirmed,
-            Some(("commitment", "finalized")) => commitment = Commitment::Finalized,
             Some(("min_seat_fee", v)) => min_seat_fee = num("min_seat_fee", v)?,
             Some(("timeout_s", v)) => timeout_s = num("timeout_s", v)?,
             Some(("poll_ms", v)) => poll_ms = num("poll_ms", v)?,
@@ -173,7 +170,6 @@ fn parse_args(text: &str) -> Result<Args, String> {
             program: program.ok_or("a chain-ordered seat needs program=")?,
             genesis,
             owner: owner.ok_or("a chain-ordered seat needs owner= (the Solana key that owns its seat account)")?,
-            commitment,
             min_seat_fee,
             timeout: Duration::from_secs(timeout_s),
             poll: Duration::from_millis(poll_ms),
@@ -250,7 +246,9 @@ fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>, releaser: Arc<HostRele
         Some(g) => g,
         None => RpcChain::genesis_hash(&endpoints)?,
     };
-    let view = RpcChain::new(Cluster { program_id: c.program, genesis }, &endpoints, c.commitment)?;
+    // The view reads at `finalized` (`ChainView`); the commitment given here is a sender's, and
+    // this view sends nothing.
+    let view = RpcChain::new(Cluster { program_id: c.program, genesis }, &endpoints, Commitment::Finalized)?;
     pqtlsn_host::log_line(&format!(
         "{{\"event\":\"chain\",\"program\":\"{}\",\"genesis\":\"{}\",\"owner\":\"{}\",\"endpoints\":{}}}",
         base58(&c.program),

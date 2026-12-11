@@ -342,7 +342,7 @@ fn remote_session(engine: SessionEngine) -> Vec<(&'static str, u64, u64)> {
 }
 
 /// A [`pqtlsn_mpc::net::Link`] over a loopback socket, writing in `chunk`-byte pieces: a stand-in
-/// for a browser tab's WebSocket or data channel.
+/// for a browser tab's WebSocket or WebTransport stream.
 struct SocketLink(std::net::TcpStream, usize);
 
 impl pqtlsn_mpc::net::Link for SocketLink {

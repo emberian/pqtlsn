@@ -142,15 +142,22 @@ fn account_file(dir: &Path, name: &str, address: &[u8; 32], owner: &[u8; 32], da
 }
 
 /// `cmd` started in its own process group with stdin closed and its output in `log`; its PID
-/// written to `pid_file`. It outlives this process; `exited` says whether it has ended meanwhile.
-fn spawn(cmd: &mut std::process::Command, log: &Path, pid_file: &Path) -> Res<std::process::Child> {
+/// written to `pid_file` with `mark`, a part of its command line only it has (so a PID the system
+/// reused for another process is never taken for it). It outlives this process; `exited` says
+/// whether it has ended meanwhile. If the PID file cannot be written the child is stopped: a
+/// process nothing names could not be stopped later.
+fn spawn(cmd: &mut std::process::Command, log: &Path, pid_file: &Path, mark: &str) -> Res<std::process::Child> {
     let f = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let f2 = f.try_clone().map_err(|e| e.to_string())?;
     cmd.stdin(std::process::Stdio::null()).stdout(f).stderr(f2);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
-    let child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-    std::fs::write(pid_file, format!("{}\n", child.id())).map_err(|e| format!("{}: {e}", pid_file.display()))?;
+    let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    if let Err(e) = std::fs::write(pid_file, format!("{}\n{mark}\n", child.id())) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{}: {e} (the process it would name was stopped)", pid_file.display()));
+    }
     Ok(child)
 }
 
@@ -159,27 +166,21 @@ fn exited(child: &mut std::process::Child) -> bool {
     !matches!(child.try_wait(), Ok(None))
 }
 
-/// Whether the process in `pid_file` is running.
-fn alive(pid_file: &Path) -> bool {
-    let Some(pid) = read_pid(pid_file) else { return false };
-    #[cfg(unix)]
-    {
-        rustix::process::test_kill_process(pid).is_ok()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
+/// The process `pid_file` names, if it is running and is still the one [`spawn`] started: its
+/// command line (`ps`) carries the file's mark.
 #[cfg(unix)]
-fn read_pid(pid_file: &Path) -> Option<rustix::process::Pid> {
-    let n: i32 = std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()?;
-    rustix::process::Pid::from_raw(n)
+fn ours(pid_file: &Path) -> Option<rustix::process::Pid> {
+    let text = std::fs::read_to_string(pid_file).ok()?;
+    let mut lines = text.lines();
+    let n: i32 = lines.next()?.trim().parse().ok()?;
+    let mark = lines.next().filter(|m| !m.is_empty())?;
+    let pid = rustix::process::Pid::from_raw(n)?;
+    rustix::process::test_kill_process(pid).ok()?;
+    let ps = std::process::Command::new("ps").args(["-ww", "-o", "command=", "-p", &n.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&ps.stdout).contains(mark).then_some(pid)
 }
 #[cfg(not(unix))]
-fn read_pid(_: &Path) -> Option<u32> {
+fn ours(_: &Path) -> Option<u32> {
     None
 }
 
@@ -195,7 +196,7 @@ fn up(g: &Global, a: &UpArgs, out: &mut Out) -> Res<()> {
     let dir = profile::home().join(&name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let validator_pid = dir.join("validator.pid");
-    if alive(&validator_pid) {
+    if ours(&validator_pid).is_some() {
         return Err(format!(
             "profile \"{name}\": a validator `local up` started is running ({}): `pqtlsn-sol local down` first",
             validator_pid.display()
@@ -283,7 +284,7 @@ fn up(g: &Global, a: &UpArgs, out: &mut Out) -> Res<()> {
         cmd.arg("--account").arg(b58(address)).arg(file);
     }
     let log = dir.join("validator.log");
-    let mut validator = spawn(&mut cmd, &log, &validator_pid)?;
+    let mut validator = spawn(&mut cmd, &log, &validator_pid, &ledger.display().to_string())?;
     let rpc = format!("http://127.0.0.1:{}", a.rpc_port);
     let start = Instant::now();
     loop {
@@ -362,7 +363,7 @@ fn up(g: &Global, a: &UpArgs, out: &mut Out) -> Res<()> {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--profiles").arg(&path).arg("--profile").arg(&name).args(["seat", "run", &a.seat]);
         let (log, pid) = (dir.join(format!("seat-{}.log", a.seat)), dir.join(format!("seat-{}.pid", a.seat)));
-        let mut seat = spawn(&mut cmd, &log, &pid)?;
+        let mut seat = spawn(&mut cmd, &log, &pid, &format!("--profile {name} seat run {}", a.seat))?;
         // Serving once its own log says so (a connection to the address could be another
         // process's), and while it is alive.
         let start = Instant::now();
@@ -405,14 +406,21 @@ fn down(g: &Global, out: &mut Out) -> Res<()> {
     let mut stopped = Vec::new();
     for f in pids {
         let what = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
-        if alive(&f) {
-            #[cfg(unix)]
-            if let Some(pid) = read_pid(&f) {
-                rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(|e| format!("{what} ({}): {e}", f.display()))?;
-                let t = Instant::now();
-                while alive(&f) && t.elapsed() < Duration::from_secs(20) {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+        // A PID file whose process ended, or whose PID now names another process, is only removed.
+        #[cfg(unix)]
+        if let Some(pid) = ours(&f) {
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(|e| format!("{what} ({}): {e}", f.display()))?;
+            let t = Instant::now();
+            while ours(&f).is_some() && t.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if ours(&f).is_some() {
+                return Err(format!(
+                    "{what} (PID {}) is still running 20 s after SIGTERM; its PID file {} is kept{}",
+                    pid.as_raw_nonzero(),
+                    f.display(),
+                    if stopped.is_empty() { String::new() } else { format!(" (stopped before it: {})", stopped.join(", ")) }
+                ));
             }
             stopped.push(what);
         }

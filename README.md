@@ -130,7 +130,8 @@ What it needs and what it gives:
 - Integrity against the prover rests on the PSK, which only the notary and the server hold. The receipt's
   certificate digest is the chain the notary checked in its own connection, its transcript fields are zero, and
   it carries no hellos (`pqtlsn_mpc::resumption` states exactly what it attests). Not peek resistant; two parties;
-  the notary runs in the prover's process for now.
+  the notary runs in another process off the prover's path (`pqtlsn notary serve --engine resumption`, then
+  `pqtlsn notarize --engine resumption --notary <addr>`): `notarize` refuses it with the notary in its own process.
 
 ### How the request is encrypted
 
@@ -205,10 +206,11 @@ and response records (each record's header and tag and its 64-byte chunks), and 
 server application traffic secret. A seat signs only a statement equal to the one it computes itself.
 `pqtlsn verify receipt.pqtlsn --pin <seat 0 key digest> --pin <seat 1 key digest> ..` (every seat, in seat
 order) checks it, and can re-validate the certificate chain under the verifier's own roots. A deferred
-receipt's statement names no response: with `--rpc <endpoints>` (and `--program <id>`) `verify` reads the request
-account the statement names, checks that it committed this statement and was released, and that the carried
-records are the buffer it sealed, and then opens the response; without it the response is reported unbound
-and not opened.
+receipt's statement names no response and no request account (it signs only a hash of its application
+context): `pqtlsn verify` reports such a response unbound and does not open it. `pqtlsn-sol verify RECEIPT
+--request <account>` (with its global `--rpc`/`--program`, or a profile) reads that request account, checks that
+it committed this statement and was released, and that the carried records are the buffer it sealed, and then
+opens the response.
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
 records are the only ones that can exist under the client key (or, with a key-update split, what the signed
@@ -368,13 +370,13 @@ of percent between runs; bytes, rounds and gate counts do not. Numbers from diff
 
 Against the previous measurement (`b0a88b0`), every `TLS_CHACHA20_POLY1305_SHA256` row moved by the request-tag
 stage (two-party `MLKEM1024`: 129,437 more AND gates online, 4.4 MB more online, 12 more rounds); the AES-GCM rows'
-bytes, rounds and gates are identical. The `TLS_CHACHA20_POLY1305_SHA256` rows were measured with the key schedule
-that opened inner HMAC states, since removed (above); every session now runs the stages that fix each label inside
-the circuit. The authenticated two-party `MLKEM1024` row is re-measured with them (2026-12-11, `tests/two_party.rs`
+bytes, rounds and gates are identical. Every session now runs the key schedule inside the circuit, each label fixed
+there; the `TLS_CHACHA20_POLY1305_SHA256` rows below are `66a785c`'s, which did not. The authenticated two-party
+`MLKEM1024` row is re-measured on the current schedule (2026-12-11, `tests/two_party.rs`
 `mlkem1024_pure_post_quantum_session`, on an Apple M-series laptop, both parties in one process: the times are that
-machine's): 145,388 more AND gates online than the same test with the opened schedule on the same machine (713,199 to
-858,587), 4.7 MB more online (24.3 to 29.0), 8 fewer online rounds (68 to 60) and 15.0 MB more offline (83.4 to
-98.4). The other `TLS_CHACHA20_POLY1305_SHA256` rows are not re-measured: expect each to move by about as much.
+machine's): 858,587 AND gates online, 29.0 MB online, 60 online rounds and 98.4 MB offline, against 713,199, 24.3 MB,
+68 and 83.4 MB for the same test at `66a785c` on the same machine. The other `TLS_CHACHA20_POLY1305_SHA256` rows are
+not re-measured: expect each to move by about as much.
 
 Not re-measured: the cross-machine quorum (below, still `40616fe`), and the request-mode figures quoted in "How the
 request is encrypted" (the key-update split, the joint 10 kB request), which are from before the
@@ -443,8 +445,8 @@ Two parties, prover and notary in one process on bb2 (32 cores), release build a
 A 2-of-3 quorum across machines, live against www.google.com (`MLKEM1024`, `TLS_CHACHA20_POLY1305_SHA256`):
 the prover and seat 1 on persvati, seats 2 and 3 as two `pqtlsn notary-daemon` processes on bb2 across the
 public internet, committee {1, 2} (seat 3 only checked and signed: a configuration since removed, every seat now
-computes), the prover holding the server connection, tree `40616fe`, which ran the first, ungated version of a
-key schedule that opened inner HMAC states (since removed; not measured again). The receipt
+computes), the prover holding the server connection, tree `40616fe`, whose key schedule is not the one sessions run
+now (the quorum is not measured on the current one). The receipt
 verified with three signatures against the threshold of two. Bytes are those of the prover's own links; peak RSS is the prover's process.
 
 | seats, threshold, committee | offline | online | online rounds | AND gates online | prover wall | peak RSS |
@@ -500,7 +502,7 @@ value itself. Fees are in the DREGG token, with 5% to the builders on each fee t
   content: it signs the release of its share over the commitment it read.
 - **Trust.** One seat is one trust root: a forged answer needs the submitter and the seat, and those can be
   one operator. A consumer that needs more combines sessions on seats it believes have different operators.
-- **Status (2026-12-11).** Built on `main` with LiteSVM tests. Deployed to devnet (built from `c93de48`), upgradeable, with the
+- **Status (2026-12-11).** Built on `main` with LiteSVM tests. Deployed to devnet (built from `9846e74`), upgradeable, with the
   example consumer, the registry sentry, the lockfile attestation, the escrow and the feeds, and run there end
   to end ([`sol/DEVNET.md`](sol/DEVNET.md)). Not on mainnet ([`sol/DEPLOY.md`](sol/DEPLOY.md)).
 
@@ -575,15 +577,17 @@ and masked release, the seat transports over loopback and a simulated network, t
 on-chain crypto and extractor differentials); a two-party notarization against an offline server; every
 sol-pqtlsn program built for SBF and every LiteSVM test, including in-place upgrades from the previous
 request layout's build; `lake build` of `lean/`, that re-emitted circuits are byte-identical to the
-committed ones, and the Lean FIPS 203 specification against the 66 NIST ACVP lines (`pqtlsn-mlkem-kat`); `lean-games/` with no `sorry` and only the standard axioms; and that `docs/LAYOUTS.md` and the
-explorer's layouts and fixtures are what the code prints.
+committed ones, and the Lean FIPS 203 specification against the 66 NIST ACVP lines (`pqtlsn-mlkem-kat`); `lean-games/` with no `sorry` and only the standard axioms; that `docs/LAYOUTS.md` and the
+explorer's layouts and fixtures are what the code prints; and, with the wasm built by `seat/build.sh` and
+Playwright's Chromium (pinned by `ci/playwright`), the browser tests of the explorer and the demo pages
+(replaying recorded devnet RPC) and `seat/prove.test.mjs`, with the explorer's wasm parity tests. There a
+missing Playwright or wasm fails the run (`PQTLSN_NO_SKIP`) instead of skipping the tests.
 
 Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
 the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
 `malice`, `aes_gcm`, `realistic` and `resumption`, 1 to 7 GB and
 minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
-browser tests (the explorer's page tests, `seat/prove.test.mjs`, the seat in a browser tab); the
-live-server tests; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds
+seat in a browser tab against a prover; the live-server tests and the pages' live devnet reads and writes; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds
 (`release.yml`, started by hand).
 
 

@@ -12,16 +12,17 @@
 //!
 //! A seat reads the chain through [`ChainView`]: tests use [`FakeChain`]; a daemon uses
 //! [`RpcChain`], a JSON-RPC client of the endpoints the seat's operator chooses (each a validator
-//! on its own host, or HTTPS), every read the same from all of them, at the commitment the operator
-//! chooses ([`Commitment`]).
+//! on its own host, or HTTPS), every read the same from all of them, at `finalized` commitment:
+//! a seat releases only over a commitment the cluster has finalized, on every cluster, so what is
+//! tested locally is what mainnet runs.
 //!
 //! **What the chain view is to a seat.** A chain-ordered session has one seat
 //! (`Config::check`). The seat fixes nothing on the prover's side by releasing: it reads
 //! `(D, R, n)` and only then reveals, and it releases at most once per `(request account, D)`
 //! ([`crate::jorts::JortsSeat::release`]). So the view is a liveness input: a view that lies
 //! makes the seat release early over an `R` that never lands, and the prover, which then learns
-//! the secret, finds no seat that will release over another `R`. Which commitment the seat reads
-//! at, and from how many endpoints, is its operator's choice ([`Commitment`], [`RpcChain`]).
+//! the secret, finds no seat that will release over another `R`. From how many endpoints the seat
+//! reads is its operator's choice ([`RpcChain`]); the commitment is not.
 //!
 //! What a seat requires, and which attack of the plan each check answers:
 //!
@@ -68,11 +69,12 @@ pub struct Cluster {
     pub genesis: [u8; 32],
 }
 
-/// At which commitment an [`RpcChain`] reads.
+/// The commitment a client's own reads (`pqtlsn-sol`'s, through [`RpcChain::call`]) and its sender
+/// ([`crate::soltx`]) wait for. A [`ChainView`] has no such choice: it reads at `finalized`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commitment {
     Finalized,
-    /// Earlier and enough: the view is a liveness input to the session's one seat.
+    /// Earlier, for a client that sends and reads its own transactions back.
     Confirmed,
 }
 
@@ -87,7 +89,8 @@ impl Commitment {
     }
 }
 
-/// What a seat reads from the chain, every answer at the view's commitment.
+/// What a seat reads from the chain, every answer at `finalized` commitment (a seat releases only
+/// over a commitment the cluster finalized).
 pub trait ChainView: Send + Sync {
     /// The program whose request accounts this party reads, and the cluster's genesis hash (the
     /// operator's configuration, not the chain's answer).
@@ -97,9 +100,7 @@ pub trait ChainView: Send + Sync {
     /// The owner of `address` if any account is there, whoever owns it: why [`Self::account`]
     /// found nothing.
     fn owner(&self, address: &[u8; 32]) -> Result<Option<[u8; 32]>>;
-    /// The commitment every answer is read at.
-    fn commitment(&self) -> Commitment;
-    /// The last slot at the view's commitment.
+    /// The last finalized slot.
     fn slot(&self) -> Result<u64>;
 }
 
@@ -584,13 +585,13 @@ impl DeferredProver for ChainProver {
 }
 
 /// Why no session may run for a request account ([`check_registered`]), with its cause: a
-/// request sent at one commitment and read at a stricter one is not yet there, which is not the
-/// same as an account of another program or of another layout.
+/// request sent and confirmed but not yet finalized is not yet there, which is not the same as an
+/// account of another program or of another layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotServable {
-    /// No account at the address at the view's commitment: not created, closed, or not yet
-    /// visible at that commitment.
-    Absent { request: [u8; 32], commitment: Commitment },
+    /// No account at the address at finalized commitment: not created, closed, or not yet
+    /// finalized.
+    Absent { request: [u8; 32] },
     /// An account another program owns.
     Foreign { request: [u8; 32], owner: [u8; 32], program: [u8; 32] },
     /// An account of the program that is not a request.
@@ -606,9 +607,8 @@ pub enum NotServable {
 impl core::fmt::Display for NotServable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Absent { request, commitment } => {
-                let c = commitment.rpc();
-                write!(f, "request {}: no account at {c} commitment yet (not created, closed, or not yet {c})", base58(request))
+            Self::Absent { request } => {
+                write!(f, "request {}: no account at finalized commitment yet (not created, closed, or not yet finalized)", base58(request))
             }
             Self::Foreign { request, owner, program } => {
                 write!(f, "request {}: owned by {}, not by the program {}", base58(request), base58(owner), base58(program))
@@ -646,7 +646,7 @@ pub fn check_registered(view: &dyn ChainView, account: &[u8; 32]) -> core::resul
         return Err(match view.owner(account).map_err(chain)? {
             Some(owner) if owner != program => NotServable::Foreign { request: at, owner, program },
             Some(_) => NotServable::Layout { request: at },
-            None => NotServable::Absent { request: at, commitment: view.commitment() },
+            None => NotServable::Absent { request: at },
         });
     };
     let r = Registration::read(&data).ok_or(NotServable::Layout { request: at })?;
@@ -1016,10 +1016,6 @@ impl ChainView for FakeChain {
         Ok(self.accounts.lock().unwrap().contains_key(address).then_some(self.cluster.program_id))
     }
 
-    fn commitment(&self) -> Commitment {
-        Commitment::Confirmed
-    }
-
     fn slot(&self) -> Result<u64> {
         Ok(*self.slot.lock().unwrap())
     }
@@ -1259,12 +1255,13 @@ enum Answer {
     TooMany(Option<u64>),
 }
 
-/// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at the view's
-/// [`Commitment`]): the distinct [`Endpoint`]s the seat's operator chooses, every account read the
-/// same from all of them, so with two or more one lying or intercepted RPC cannot make a seat sign
-/// and journal a release for a commitment that is not the chain's (sol-review-3 L1; plan attack
-/// A9). One endpoint, and `confirmed`, are the operator's choice: the view is a liveness input to
-/// the session's one seat. Account addresses are base58, account data base64, both decoded here.
+/// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at `finalized`): the
+/// distinct [`Endpoint`]s the seat's operator chooses, every account read the same from all of
+/// them, so with two or more one lying or intercepted RPC cannot make a seat sign and journal a
+/// release for a commitment that is not the chain's (sol-review-3 L1; plan attack A9). One
+/// endpoint is the operator's choice: the view is a liveness input to the session's one seat. Its
+/// [`Commitment`] is a client's: what [`Self::call`]ers and the sender ([`crate::soltx`]) wait for,
+/// never what the view reads. Account addresses are base58, account data base64, both decoded here.
 pub struct RpcChain {
     pub cluster: Cluster,
     endpoints: Vec<Endpoint>,
@@ -1317,7 +1314,7 @@ impl RpcChain {
         &self.endpoints
     }
 
-    /// The commitment every read waits for.
+    /// The commitment a client's reads and sends wait for (not the [`ChainView`]'s: `finalized`).
     #[must_use]
     pub fn commitment(&self) -> Commitment {
         self.commitment
@@ -1473,24 +1470,20 @@ impl ChainView for RpcChain {
 
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         self.on_cluster()?;
-        self.agree(|e| e.owned_by(address, &self.cluster.program_id, self.commitment))
+        self.agree(|e| e.owned_by(address, &self.cluster.program_id, Commitment::Finalized))
     }
 
     fn owner(&self, address: &[u8; 32]) -> Result<Option<[u8; 32]>> {
         self.on_cluster()?;
-        self.agree(|e| e.owner_of(address, self.commitment))
+        self.agree(|e| e.owner_of(address, Commitment::Finalized))
     }
 
-    fn commitment(&self) -> Commitment {
-        self.commitment
-    }
-
-    /// The lowest slot the endpoints report at the view's commitment.
+    /// The lowest finalized slot the endpoints report.
     fn slot(&self) -> Result<u64> {
         self.on_cluster()?;
         self.endpoints
             .iter()
-            .map(|e| e.slot(self.commitment))
+            .map(|e| e.slot(Commitment::Finalized))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .min()
@@ -1737,6 +1730,49 @@ mod tests {
             });
             addr
         })
+    }
+
+    /// A seat reads only at `finalized`, whatever commitment its chain's client side was built
+    /// with: an endpoint that answers only reads at `finalized` serves the view of a chain built
+    /// for `confirmed` sends, and every account and slot read names `finalized`.
+    #[test]
+    fn the_view_reads_only_finalized() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while !String::from_utf8_lossy(&req).contains("\"jsonrpc\"") || !req.ends_with(b"}") {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let finalized = req.contains("\"finalized\"");
+                let body = if req.contains("getGenesisHash") {
+                    format!(r#"{{"jsonrpc":"2.0","result":"{}","id":1}}"#, base58(&[3; 32]))
+                } else if !finalized {
+                    r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"not finalized"},"id":1}"#.to_string()
+                } else if req.contains("getSlot") {
+                    r#"{"jsonrpc":"2.0","result":100,"id":1}"#.to_string()
+                } else {
+                    r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":null},"id":1}"#.to_string()
+                };
+                log.lock().unwrap().push(req);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let view = RpcChain::new(Cluster { program_id: [1; 32], genesis: [3; 32] }, &[addr.as_str()], Commitment::Confirmed).unwrap();
+        assert_eq!(ChainView::slot(&view).unwrap(), 100);
+        assert_eq!(ChainView::account(&view, &[2; 32]).unwrap(), None);
+        assert_eq!(ChainView::owner(&view, &[2; 32]).unwrap(), None);
+        let reads: Vec<String> = seen.lock().unwrap().iter().filter(|r| !r.contains("getGenesisHash")).cloned().collect();
+        assert!(reads.len() >= 3 && reads.iter().all(|r| r.contains("\"finalized\"") && !r.contains("\"confirmed\"")), "{reads:?}");
     }
 
     /// A view pinned to one cluster reads nothing from endpoints that serve another, however
@@ -2116,11 +2152,11 @@ mod tests {
         let chain = FakeChain::default();
         *chain.slot.lock().unwrap() = 100;
         let (acct, sub) = ([1; 32], [2; 32]);
-        // Each refusal names its cause: an account not yet at the view's commitment is not an
-        // account of another layout.
+        // Each refusal names its cause: an account not yet finalized is not an account of another
+        // layout.
         let why = |a: &[u8; 32]| check_registered(&chain, a).unwrap_err();
-        assert_eq!(why(&acct), NotServable::Absent { request: acct, commitment: Commitment::Confirmed });
-        assert!(why(&acct).to_string().ends_with("no account at confirmed commitment yet (not created, closed, or not yet confirmed)"));
+        assert_eq!(why(&acct), NotServable::Absent { request: acct });
+        assert!(why(&acct).to_string().ends_with("no account at finalized commitment yet (not created, closed, or not yet finalized)"));
         chain.accounts.lock().unwrap().insert([4; 32], vec![0; 64]);
         assert_eq!(why(&[4; 32]), NotServable::Layout { request: [4; 32] });
         chain.register(acct, sub, 200, [0; 32]);

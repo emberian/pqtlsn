@@ -294,7 +294,8 @@ impl Chain {
 }
 
 /// The session code's view of the profile's chain (a seat's admission, commitment and release
-/// checks; a signer's own reading of each commitment): the same endpoints and commitment.
+/// checks; a signer's own reading of each commitment): the same endpoints, read at `finalized`
+/// whatever the profile's commitment (which is its own reads' and sends').
 impl ChainView for Chain {
     fn cluster(&self) -> Cluster {
         self.rpc.cluster
@@ -304,9 +305,6 @@ impl ChainView for Chain {
     }
     fn owner(&self, address: &[u8; 32]) -> pqtlsn_mpc::error::Result<Option<[u8; 32]>> {
         ChainView::owner(&*self.rpc, address)
-    }
-    fn commitment(&self) -> pqtlsn_sol_seat::chain::Commitment {
-        self.rpc.commitment()
     }
     fn slot(&self) -> pqtlsn_mpc::error::Result<u64> {
         ChainView::slot(&*self.rpc)
@@ -358,12 +356,7 @@ pub fn transaction(
             soltx::LEGACY_MAX
         ));
     }
-    let config = V1Config { priority_fee: (priority_fee > 0).then_some(lamports_at(priority_fee, soltx::CU_LIMIT)), ..V1Config::DEFAULT };
-    Ok((soltx::v1_with(ixs, signers, blockhash, &config).map_err(|e| e.to_string())?, "v1"))
-}
-
-fn lamports_at(micro_lamports_per_cu: u64, limit: u32) -> u64 {
-    (u128::from(micro_lamports_per_cu) * u128::from(limit)).div_ceil(1_000_000) as u64
+    Ok((soltx::v1_with(ixs, signers, blockhash, &V1Config::priced(priority_fee)).map_err(|e| e.to_string())?, "v1"))
 }
 
 /// A send's failure by its cause. `ixs` are the caller's instructions, the transaction's first

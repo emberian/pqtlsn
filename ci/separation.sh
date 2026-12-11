@@ -47,7 +47,13 @@ for i in sorted(reach):
         print(p["name"], p["manifest_path"])' "${packages[@]+"${packages[@]}"}")
 if [ -n "$bad" ]; then echo "the notary side reaches the sol side${packages[*]+ (${packages[*]})}:"; echo "$bad"; exit 1; fi
 if [ -n "$binary" ]; then
-    n=$(strings "$binary" | grep -ciE 'solana|sol-pqtlsn|jorts|lamport' || true)
-    if [ "$n" != 0 ]; then echo "$binary names the sol side $n times:"; strings "$binary" | grep -iE 'solana|sol-pqtlsn|jorts|lamport' | head; exit 1; fi
+    # A binary that is missing, unreadable or empty, or that `strings` cannot read, is a failure,
+    # never "no matches"; only grep's own no-match status (1) is.
+    if [ ! -f "$binary" ] || [ ! -r "$binary" ] || [ ! -s "$binary" ]; then echo "$binary: not a readable, non-empty file" >&2; exit 1; fi
+    text=$(strings "$binary") || { echo "$binary: strings failed" >&2; exit 1; }
+    st=0
+    hits=$(printf '%s\n' "$text" | grep -iE 'solana|sol-pqtlsn|jorts|lamport') || st=$?
+    if [ "$st" -gt 1 ]; then echo "grep failed ($st)" >&2; exit 1; fi
+    if [ "$st" = 0 ]; then echo "$binary names the sol side $(printf '%s\n' "$hits" | wc -l | tr -d ' ') times:"; printf '%s\n' "$hits" | head; exit 1; fi
 fi
 echo "separation: ok${packages[*]+ (${packages[*]})}"

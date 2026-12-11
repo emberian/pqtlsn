@@ -181,6 +181,8 @@ test("account roles come from the tags' doc comments", () => {
 });
 
 const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
+// Without the built extractor its test is skipped; under PQTLSN_NO_SKIP (CI) that fails.
+if (!existsSync(WASM) && process.env.PQTLSN_NO_SKIP) throw new Error("PQTLSN_NO_SKIP: explorer/pqtlsn_extract.wasm not built (seat/build.sh)");
 test("the wasm extractor returns what pqtlsn-sol-extract returns for the same query and bytes", { skip: !existsSync(WASM) && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)" }, async () => {
   const X = await extractor(readFileSync(WASM));
   const E = F.extract;

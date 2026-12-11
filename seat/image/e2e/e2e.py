@@ -95,6 +95,9 @@ def bg(name, args, cwd=None):
 
 
 def stop(name):
+    """Stop the process `name`'s PID file names, if it is still ours (its command line names this
+    run's scratch directory W: a PID the system reused is never signalled), and remove the file
+    once it has exited. A process still running 5 s after SIGTERM is an error, its PID file kept."""
     pf = os.path.join(W, "pids", f"{name}.pid")
     # A process may remove its own PID file as it exits (swtpm --terminate does when its QEMU goes),
     # so the file can vanish at any point here.
@@ -102,24 +105,29 @@ def stop(name):
         pid = int(open(pf).read().strip() or 0)
     except FileNotFoundError:
         return
-    try:
-        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
-    except OSError:
-        cmd = ""
-    # Ours only: its command line names our scratch directory or our binary.
-    if pid and cmd and (W in cmd or "rpc_proxy.py" in cmd or "solana-test-validator" in cmd):
+
+    def ours():
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            return False
+        return bool(pid) and W in cmd
+
+    if ours():
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         for _ in range(50):
-            if not os.path.exists(f"/proc/{pid}"):
-                break
             try:
                 os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:
                 pass
+            if not ours():
+                break
             time.sleep(0.1)
+        if ours():
+            raise RuntimeError(f"{name} (PID {pid}) is still running 5 s after SIGTERM; its PID file {pf} is kept")
     try:
         os.unlink(pf)
     except FileNotFoundError:
@@ -527,7 +535,7 @@ class Vm:
         try:
             self.qemu.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            pass
+            raise RuntimeError(f"vm {self.name}: QEMU (PID {self.qemu.pid}) did not exit 10 s after SIGTERM")
         stop(f"swtpm-{self.name}")
 
 
