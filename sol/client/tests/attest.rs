@@ -33,7 +33,7 @@ use litesvm::LiteSVM;
 use pqtlsn_attest::host::{CollateralV3, HostSha};
 use pqtlsn_attest::{binding, test_pki};
 use pqtlsn_crypto::keccak::Keccak256;
-use pqtlsn_sol_client::{attest, canned, program_data, token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
+use pqtlsn_sol_client::{attest, canned, net, program_data, token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
 use pqtlsn_sol_seat::commit::{self, Commitment};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
@@ -75,6 +75,9 @@ struct W {
     ix: Ix,
     owner: Keypair,
     rows: Vec<(String, u64, usize)>,
+    /// `Some(priority fee)`: [`W::send`] signs as `pqtlsn-sol` does (`net::transaction`, legacy
+    /// when it fits); `None`: a v1 transaction of the SDK's.
+    cli_fee: Option<u64>,
 }
 
 impl W {
@@ -90,7 +93,7 @@ impl W {
             .unwrap_or_else(|e| panic!("load {}: {e:?} (build it: see sol/DEPLOY.md, attested seats)", so.display()));
         let owner = Keypair::new();
         svm.airdrop(&owner.pubkey(), 100_000_000_000).unwrap();
-        let mut w = Self { svm, program, ix: Ix::new(program, mint, BUILDER), owner, rows: Vec::new() };
+        let mut w = Self { svm, program, ix: Ix::new(program, mint, BUILDER), owner, rows: Vec::new(), cli_fee: None };
         w.set_clock(SLOT, unix);
         // The `SlotHashes` sysvar account as a validator serialises it: a count, then (slot, hash)
         // newest first, in an account of the sysvar's full size.
@@ -121,7 +124,30 @@ impl W {
 
     fn send(&mut self, label: &str, ixs: &[Instruction]) -> Result<u64, (u64, String)> {
         let payer = self.owner.insecure_clone();
-        self.send_as(label, ixs, &payer)
+        match self.cli_fee {
+            Some(fee) => self.send_cli(label, ixs, &payer, fee),
+            None => self.send_as(label, ixs, &payer),
+        }
+    }
+
+    /// The transaction `pqtlsn-sol` signs of `ixs` (`net::transaction`, which `net::Chain::send`
+    /// submits) with a priority fee of `fee`, on a cluster with v1 transactions, paid by `payer`.
+    fn send_cli(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair, fee: u64) -> Result<u64, (u64, String)> {
+        self.svm.expire_blockhash();
+        let kp = pqtlsn_sol_seat::soltx::Keypair::from_seed(payer.secret_bytes());
+        let (signed, format) = net::transaction(ixs, &[&kp], &self.svm.latest_blockhash().to_bytes(), fee, || Ok(true)).map_err(|e| (0, e))?;
+        let tx: solana_transaction::versioned::VersionedTransaction = wincode::deserialize(&signed.bytes).unwrap();
+        let label = format!("{label} [{format}]");
+        match self.svm.send_transaction(tx) {
+            Ok(m) => {
+                self.rows.push((label, m.compute_units_consumed, signed.bytes.len()));
+                Ok(m.compute_units_consumed)
+            }
+            Err(e) => {
+                self.rows.push((format!("{label} (refused)"), e.meta.compute_units_consumed, signed.bytes.len()));
+                Err((e.meta.compute_units_consumed, format!("{:?} {}", e.err, e.meta.logs.join("\n"))))
+            }
+        }
     }
 
     /// One v1 transaction of `ixs`, paid and signed by `payer` alone.
@@ -854,6 +880,30 @@ fn real_pcs_collateral_posts_with_the_tcb_info_buffered() {
     // Posting it again is refused as not newer; the plan skips it.
     let (again, skipped) = w.plan(&c, &INTEL_ROOT);
     assert_eq!((again.len(), skipped.len()), (0, 6));
+}
+
+/// Intel's real collateral posted through the transactions `pqtlsn-sol seat attest collateral post`
+/// sends (`net::transaction`: legacy where one fits, the compute budget beside the caller's
+/// instructions; else v1), with and without a priority fee. Every secp256r1 precompile instruction
+/// names the program instruction holding its messages by index, so the sender must leave each
+/// instruction where the builder put it: the stage-4 sender put the compute budget first in a
+/// legacy transaction, and the CA and CRL posts, which fit one, failed in the precompile.
+#[test]
+fn real_pcs_collateral_posts_through_the_cli_sender() {
+    let c = recorded_pcs();
+    for fee in [0, 7_772] {
+        let mut w = W::new(so("SOL_PQTLSN_SO", "pqtlsn_sol_program.so"), PCS_FETCHED);
+        w.cli_fee = Some(fee);
+        let items = attest::collateral_items(&w.program, &w.owner.pubkey(), &c, &INTEL_ROOT).unwrap();
+        for it in &items {
+            w.send_item(it).unwrap_or_else(|e| panic!("priority fee {fee}: {}: {e}", it.label));
+            assert!(w.svm.get_account(&it.held).is_some_and(|a| a.lamports > 0), "{} held", it.label);
+        }
+        w.print();
+        assert!(w.rows.iter().any(|(l, ..)| l.ends_with("[legacy]")), "some item went as a legacy transaction");
+        let (again, skipped) = w.plan(&c, &INTEL_ROOT);
+        assert_eq!((again.len(), skipped.len()), (0, 6), "priority fee {fee}");
+    }
 }
 
 /// The test-root build: a TCB info larger than a transaction (Spec::tcb_advisories) goes through

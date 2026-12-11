@@ -75,13 +75,14 @@ const procs = [];
 async function bg(name, cmd, args) {
   const p = spawn(cmd, args, { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] });
   await writeFile(join(dir, `${name}.pid`), String(p.pid));
-  const out = [];
+  const out = [], notes = [];
   const take = (d) => process.stderr.write(`[${name}] ${d}`);
   p.stdout.on("data", (d) => { out.push(d.toString()); take(d); });
-  p.stderr.on("data", take);
+  p.stderr.on("data", (d) => { notes.push(d.toString()); take(d); });
   const done = new Promise((res) => p.on("exit", (c) => res(c)));
   const printed = new Promise((res) => p.stdout.on("end", () => res(out.join(""))));
-  const h = { p, done, printed, name };
+  const noted = new Promise((res) => p.stderr.on("end", () => res(notes.join(""))));
+  const h = { p, done, printed, noted, name };
   procs.push(h);
   return h;
 }
@@ -96,7 +97,14 @@ const waitFor = async (f, ms, what) => {
 const field = (out, key) => { const m = new RegExp(`^\\s*${key} ([^\\s:]+)`, "m").exec(out); if (!m) throw new Error(`no ${key} in:\n${out}`); return m[1]; };
 const json = (out) => JSON.parse(out.slice(out.indexOf("{")));
 const pubkey = (f) => sh("pubkey", "solana-keygen", ["pubkey", f]).trim();
-const balance = (addr, rpc) => Number(sh("balance", "spl-token", ["-u", rpc, "--program-2022", "balance", "--address", addr]).trim().replace(/[^0-9.]/g, ""));
+// A token account's balance in DREGG base units (6 decimals), from spl-token's UI amount.
+const balance = (addr, rpc) => {
+  const ui = sh("balance", "spl-token", ["-u", rpc, "--program-2022", "balance", "--address", addr]).trim();
+  if (!/^\d+(\.\d{1,6})?$/.test(ui)) throw new Error(`balance of ${addr}: ${ui}`);
+  const [w, f = ""] = ui.split(".");
+  return Number(w) * 1e6 + Number(f.padEnd(6, "0"));
+};
+const dregg = (units) => units / 1e6;
 const profiles = join(home, "profiles.toml");
 
 const result = { url, steps };
@@ -177,8 +185,8 @@ try {
   const terms = json(sh("escrow-show", S, ["--json", "escrow", "show", BET, "--url", url])).terms_hash;
   sh("escrow-accept", S, ["--keypair", "keys/b.json", "--yes", "escrow", "accept", BET, "--terms-hash", terms, "--url", url]);
   const before = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
-  result.balances_after_stakes = before;
-  log(`bet ${BET} accepted; A ${before.a}, B ${before.b}`);
+  result.balances_after_stakes = { a: dregg(before.a), b: dregg(before.b) };
+  log(`bet ${BET} accepted; A ${dregg(before.a)}, B ${dregg(before.b)}`);
 
   // 4. A asks the question through B's seat; once it waits at the relay the tab serves and releases.
   const ask = await bg("escrow-ask", S, ["--yes", "escrow", "ask", BET, "--seat", "b", "--url", url]);
@@ -194,19 +202,32 @@ try {
   if (seatError) throw seatError;
   if (askExit !== 0) throw new Error("escrow ask failed");
   result.bet_after_submit = sh("escrow-show-submitted", S, ["escrow", "show", BET]);
+  // The ask's own cost, as it stated its request's escrow (`pqtlsn_sol_client::request_cost`): A,
+  // the requester, paid the seat fee and the builders' share of it; B's seat earned the seat fee.
+  // The ask names no pool, so no prover fee. The request is settled and closed when the ask exits.
+  const cost = /escrow (\d+) DREGG base units: prover fee (\d+) \+ seat fee (\d+) \+ builders' fee (\d+)/.exec(await ask.noted);
+  if (!cost) throw new Error("escrow ask did not state its request's escrow");
+  const [total, proverFee, seatFee, builders] = cost.slice(1).map(Number);
+  if (proverFee !== 0 || total !== seatFee + builders) throw new Error(`the ask's request has a prover fee: ${cost[0]}`);
+  const asked = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
+  result.balances_after_ask = { a: dregg(asked.a), b: dregg(asked.b) };
+  result.ask_cost = { seat_fee: dregg(seatFee), builders: dregg(builders) };
+  if (asked.a - before.a !== -total || asked.b - before.b !== seatFee)
+    throw new Error(`the ask: A ${dregg(asked.a - before.a)}, B +${dregg(asked.b - before.b)}; want A -${dregg(total)} (seat fee and builders' share), B +${dregg(seatFee)} (the seat fee)`);
 
   // 5. Settle after the window (anyone: N here), then close the bet.
   result.settled = await waitFor(() => { try { return sh("escrow-settle", S, ["--keypair", "keys/n.json", "escrow", "settle", BET]); } catch { return null; } }, 60000, "the window to close");
   result.bet_settled = sh("escrow-show-settled", S, ["escrow", "show", BET]);
   if (!/settled +slot \d+: A \(row 1\)/.test(result.bet_settled)) throw new Error(`not settled by row 1 (B's own seat for A):\n${result.bet_settled}`);
   const after = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
-  result.balances_after_settle = after;
-  result.a_won = after.a - before.a;
-  // B's own seat said A: A has both stakes; B, the seat fee its seat earned and nothing more.
-  if (Math.round((after.a - before.a) * 1e6) < (STAKE_A + STAKE_B) * 1e6 - 1) throw new Error(`payout: A +${after.a - before.a}, B ${after.b - before.b}`);
+  result.balances_after_settle = { a: dregg(after.a), b: dregg(after.b) };
+  result.a_won = dregg(after.a - asked.a);
+  // B's own seat said A: the settlement pays A both stakes and B nothing.
+  if (after.a - asked.a !== (STAKE_A + STAKE_B) * 1e6 || after.b !== asked.b)
+    throw new Error(`payout: A +${dregg(after.a - asked.a)}, B ${dregg(after.b - asked.b)}; want A +${STAKE_A + STAKE_B}, B 0`);
   sh("escrow-close", S, ["--keypair", "keys/n.json", "escrow", "close", BET]);
   await tab("closeSeat");
-  result.b_seat_fee = after.b - before.b;
+  result.b_seat_fee = dregg(after.b - before.b);
   result.wallet_signed = await page.evaluate(() => window.__walletSigned);
   result.ok = true;
 } catch (err) {

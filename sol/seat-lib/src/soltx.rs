@@ -55,7 +55,9 @@ pub const COMPUTE_BUDGET: Address =
 
 /// A legacy transaction's compute budget: `SetComputeUnitLimit(limit)` and
 /// `SetComputeUnitPrice(micro_lamports)` (a priority fee of `micro_lamports` x `limit` / 10^6
-/// lamports), to put before its instructions.
+/// lamports), to put after its instructions, so that instruction `i` of the caller's is
+/// instruction `i` of the transaction (a secp256r1 precompile instruction names the instruction
+/// holding its messages by index). The runtime reads them wherever they sit.
 #[must_use]
 pub fn compute_budget(limit: u32, micro_lamports: u64) -> [Instruction; 2] {
     let mut price = vec![3];

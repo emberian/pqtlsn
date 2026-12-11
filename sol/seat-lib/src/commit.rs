@@ -203,8 +203,8 @@ impl TxCommitter {
         if self.v1 {
             soltx::v1(ixs, &[&self.submitter], blockhash)
         } else {
-            let mut all = soltx::compute_budget(soltx::CU_LIMIT, self.priority).to_vec();
-            all.extend_from_slice(ixs);
+            let mut all = ixs.to_vec();
+            all.extend(soltx::compute_budget(soltx::CU_LIMIT, self.priority));
             soltx::legacy(&all, &[&self.submitter], blockhash)
         }
     }

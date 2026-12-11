@@ -271,43 +271,15 @@ impl Chain {
         Ok(*self.v1.get_or_init(|| v))
     }
 
-    /// Sign `ixs` (`signers[0]` pays) and send them as one transaction: legacy if it fits 1,232
-    /// bytes, else v1 if the cluster takes it, else an error saying so. The profile's priority fee
-    /// and the compute limit ride along. Returns once the profile's commitment has it.
+    /// Sign `ixs` (`signers[0]` pays) and send them as one transaction ([`transaction`]: legacy if
+    /// it fits 1,232 bytes, else v1 if the cluster takes it, else an error saying so; the profile's
+    /// priority fee and the compute limit ride along). Returns once the profile's commitment has it.
     pub fn send(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair]) -> Res<Landed> {
         self.check()?;
-        if signers.is_empty() {
-            return Err(format!("{what}: a transaction needs a payer"));
-        }
         let start = Instant::now();
         let blockhash = self.rpc.latest_blockhash().map_err(|e| format!("{what}: {e}"))?;
-        // The compute limit, and the price only when the profile pays one: a seat's release with
-        // the request's first `Open` fits a legacy transaction without it (1,221 B), not with it.
-        let [limit, price] = soltx::compute_budget(soltx::CU_LIMIT, self.priority_fee);
-        let mut legacy_ixs = if self.priority_fee == 0 { vec![limit] } else { vec![limit, price] };
-        let lead = legacy_ixs.len();
-        legacy_ixs.extend_from_slice(ixs);
-        // The legacy form's size, from its message (one byte of signature count, then each
-        // signature): signed as legacy only if it fits.
-        let message = soltx::legacy_message(&signers[0].address(), &legacy_ixs, &blockhash).map_err(|e| format!("{what}: {e}"))?;
-        let legacy_len = 1 + 64 * usize::from(message[0]) + message.len();
-        let (tx, format): (Signed, &'static str) = if legacy_len <= soltx::LEGACY_MAX {
-            (soltx::legacy(&legacy_ixs, signers, &blockhash).map_err(|e| format!("{what}: {e}"))?, "legacy")
-        } else if self.v1()? {
-            let config =
-                V1Config { priority_fee: (self.priority_fee > 0).then_some(lamports_at(self.priority_fee, soltx::CU_LIMIT)), ..V1Config::DEFAULT };
-            (soltx::v1_with(ixs, signers, &blockhash, &config).map_err(|e| format!("{what}: {e}"))?, "v1")
-        } else {
-            return Err(format!(
-                "{what}: the transaction is {} B, over the legacy limit of {} B, and this cluster has no v1 transactions (enable_tx_v1; Agave 4.5 or later)",
-                legacy_len,
-                soltx::LEGACY_MAX
-            ));
-        };
-        let lead = if format == "legacy" { lead } else { 0 };
-        self.rpc
-            .submit(&tx, soltx::SUBMIT_TIMEOUT)
-            .map_err(|e| format!("{what}: {}", explain(&e, ixs, lead, &signers[0].address(), &self.programs)))?;
+        let (tx, format) = transaction(ixs, signers, &blockhash, self.priority_fee, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
+        self.rpc.submit(&tx, soltx::SUBMIT_TIMEOUT).map_err(|e| format!("{what}: {}", explain(&e, ixs, &signers[0].address(), &self.programs)))?;
         let cu = self
             .call(
                 "getTransaction",
@@ -346,17 +318,59 @@ fn decode_account(v: &Value, method: &str) -> Res<Account> {
     Ok(Account { owner, lamports: v["lamports"].as_u64().unwrap_or(0), data })
 }
 
+/// The one transaction [`Chain::send`] signs of `ixs` (`signers[0]` pays) at `blockhash` with a
+/// priority fee of `priority_fee` micro-lamports per CU: legacy if it fits 1,232 bytes, else v1 if
+/// `v1()` says the cluster takes it (asked only then), else an error saying so. Returns it and its
+/// format (`legacy` or `v1`).
+///
+/// Instruction `i` of `ixs` is instruction `i` of the transaction in both formats: a legacy
+/// transaction carries the compute limit (and the price, only when there is a fee: a seat's release
+/// with the request's first `Open` fits a legacy transaction without it, 1,221 B, not with it)
+/// after the caller's instructions, which the runtime reads wherever they sit; a v1 transaction
+/// carries them in its header. A secp256r1 precompile instruction names the instruction holding
+/// its messages by that index (`pqtlsn_attest::precompile::instruction_data`).
+pub fn transaction(
+    ixs: &[Instruction],
+    signers: &[&Keypair],
+    blockhash: &[u8; 32],
+    priority_fee: u64,
+    v1: impl FnOnce() -> Res<bool>,
+) -> Res<(Signed, &'static str)> {
+    let payer = signers.first().ok_or("a transaction needs a payer")?.address();
+    let [limit, price] = soltx::compute_budget(soltx::CU_LIMIT, priority_fee);
+    let mut legacy_ixs = ixs.to_vec();
+    legacy_ixs.push(limit);
+    if priority_fee > 0 {
+        legacy_ixs.push(price);
+    }
+    // The legacy form's size, from its message (one byte of signature count, then each
+    // signature): signed as legacy only if it fits.
+    let message = soltx::legacy_message(&payer, &legacy_ixs, blockhash).map_err(|e| e.to_string())?;
+    let legacy_len = 1 + 64 * usize::from(message[0]) + message.len();
+    if legacy_len <= soltx::LEGACY_MAX {
+        return Ok((soltx::legacy(&legacy_ixs, signers, blockhash).map_err(|e| e.to_string())?, "legacy"));
+    }
+    if !v1()? {
+        return Err(format!(
+            "the transaction is {legacy_len} B, over the legacy limit of {} B, and this cluster has no v1 transactions (enable_tx_v1; Agave 4.5 or later)",
+            soltx::LEGACY_MAX
+        ));
+    }
+    let config = V1Config { priority_fee: (priority_fee > 0).then_some(lamports_at(priority_fee, soltx::CU_LIMIT)), ..V1Config::DEFAULT };
+    Ok((soltx::v1_with(ixs, signers, blockhash, &config).map_err(|e| e.to_string())?, "v1"))
+}
+
 fn lamports_at(micro_lamports_per_cu: u64, limit: u32) -> u64 {
     (u128::from(micro_lamports_per_cu) * u128::from(limit)).div_ceil(1_000_000) as u64
 }
 
-/// A send's failure by its cause. `ixs` are the caller's instructions, after `lead` the sender put
-/// first (the compute budget's two in a legacy transaction); `payer` paid; `programs` name the
+/// A send's failure by its cause. `ixs` are the caller's instructions, the transaction's first
+/// ([`transaction`]: a legacy one's compute budget follows them); `payer` paid; `programs` name the
 /// programs whose codes [`crate::errors`] knows.
 #[must_use]
-pub fn explain(e: &TxError, ixs: &[Instruction], lead: usize, payer: &Address, programs: &[(Address, Program)]) -> String {
+pub fn explain(e: &TxError, ixs: &[Instruction], payer: &Address, programs: &[(Address, Program)]) -> String {
     match e {
-        TxError::Rpc(m) | TxError::Failed(m) => explain_err(m, ixs, lead, payer, programs).unwrap_or_else(|| e.to_string()),
+        TxError::Rpc(m) | TxError::Failed(m) => explain_err(m, ixs, payer, programs).unwrap_or_else(|| e.to_string()),
         _ => e.to_string(),
     }
 }
@@ -381,7 +395,7 @@ fn data_text(parts: &str) -> Option<String> {
         .map(|v| v.join(": "))
 }
 
-fn explain_err(m: &str, ixs: &[Instruction], lead: usize, payer: &Address, programs: &[(Address, Program)]) -> Option<String> {
+fn explain_err(m: &str, ixs: &[Instruction], payer: &Address, programs: &[(Address, Program)]) -> Option<String> {
     let (err, logs) = parts(m);
     // The last line the failing program logged, which often names the account or the check: a
     // `msg!` line, or an event (`sol_log_data`, base64 parts) whose parts are text, as the
@@ -407,7 +421,7 @@ fn explain_err(m: &str, ixs: &[Instruction], lead: usize, payer: &Address, progr
     }
     let ie = err.get("InstructionError")?.as_array()?;
     let i = usize::try_from(ie.first()?.as_u64()?).ok()?;
-    let Some(ix) = i.checked_sub(lead).and_then(|k| ixs.get(k)) else {
+    let Some(ix) = ixs.get(i) else {
         return Some(format!("the compute budget instruction {i} failed: {}", ie.get(1)?));
     };
     let known = programs.iter().find(|(a, _)| *a == ix.program).map(|(_, p)| *p);
@@ -426,7 +440,7 @@ fn explain_err(m: &str, ixs: &[Instruction], lead: usize, payer: &Address, progr
             None => what.to_string(),
         },
     };
-    Some(format!("instruction {} ({program}) failed: {why}{said}", i - lead))
+    Some(format!("instruction {i} ({program}) failed: {why}{said}"))
 }
 
 #[cfg(test)]
@@ -460,29 +474,32 @@ mod tests {
         let ixs = [Instruction { program: base, accounts: vec![AccountMeta::writable([1; 32])], data: vec![8] }];
         let programs = [(base, Program::Base), (crate::TOKEN_2022, Program::Token)];
         let e =
-            preflight("{\"InstructionError\":[2,{\"Custom\":3}]}", &["Program x invoke [1]", "Program log: context mismatch", "Program x failed"]);
-        let m = explain(&e, &ixs, 2, &[5; 32], &programs);
+            preflight("{\"InstructionError\":[0,{\"Custom\":3}]}", &["Program x invoke [1]", "Program log: context mismatch", "Program x failed"]);
+        let m = explain(&e, &ixs, &[5; 32], &programs);
         assert!(m.starts_with(&format!("instruction 0 (sol-pqtlsn {}) failed: STATEMENT: ", base58(&base))), "{m}");
         assert!(m.ends_with("(its log: context mismatch)"), "{m}");
         let e = preflight("\"AccountNotFound\"", &[]);
         assert_eq!(
-            explain(&e, &ixs, 2, &[5; 32], &programs),
+            explain(&e, &ixs, &[5; 32], &programs),
             format!("the fee payer {} has no SOL on this cluster: fund it (`solana airdrop` on a local validator or devnet)", base58(&[5; 32]))
         );
         let e = preflight("{\"InstructionError\":[0,{\"Custom\":1}]}", &[]);
         let token = [Instruction { program: crate::TOKEN_2022, accounts: vec![], data: vec![12] }];
         assert_eq!(
-            explain(&e, &token, 0, &[5; 32], &programs),
+            explain(&e, &token, &[5; 32], &programs),
             format!(
                 "instruction 0 (Token-2022 {}) failed: InsufficientFunds: insufficient DREGG in the paying token account",
                 base58(&crate::TOKEN_2022)
             )
         );
         // A program this profile does not name: its address and the bare code.
-        let e = preflight("{\"InstructionError\":[2,{\"Custom\":7}]}", &[]);
+        let e = preflight("{\"InstructionError\":[0,{\"Custom\":7}]}", &[]);
         let other = [Instruction { program: [3; 32], accounts: vec![], data: vec![] }];
-        assert_eq!(explain(&e, &other, 2, &[5; 32], &programs), format!("instruction 0 ({}) failed: error 7", base58(&[3; 32])));
+        assert_eq!(explain(&e, &other, &[5; 32], &programs), format!("instruction 0 ({}) failed: error 7", base58(&[3; 32])));
+        // Past the caller's instructions: the compute budget the sender put after them.
+        let e = preflight("{\"InstructionError\":[1,\"InvalidInstructionData\"]}", &[]);
+        assert_eq!(explain(&e, &other, &[5; 32], &programs), "the compute budget instruction 1 failed: \"InvalidInstructionData\"");
         // Not a JSON error: as the transport said it.
-        assert_eq!(explain(&TxError::Timeout("x".into()), &ixs, 2, &[5; 32], &programs), "transaction not landed: x");
+        assert_eq!(explain(&TxError::Timeout("x".into()), &ixs, &[5; 32], &programs), "transaction not landed: x");
     }
 }

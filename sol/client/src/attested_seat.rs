@@ -1134,22 +1134,22 @@ mod tests {
     use pqtlsn_sol_seat::soltx;
 
     /// Review M3: the largest release (`Release`: tag, masked secret, Everyday80 signature) fits
-    /// one legacy transaction with the compute budget `net::Chain::send` puts first (the limit and
-    /// the priority fee's price, both always present).
+    /// one legacy transaction with the compute budget `net::Chain::send` adds (the limit and the
+    /// priority fee's price, both always present).
     #[test]
     fn a_release_with_a_priority_fee_fits_a_legacy_transaction() {
         let payer = Keypair::from_seed(&[1; 32]);
         let ix = crate::Ix::new([9; 32], [5; 32], [6; 32]);
         for fee in [0, 7_772] {
-            let mut ixs = soltx::compute_budget(soltx::CU_LIMIT, fee).to_vec();
-            ixs.push(ix.release(payer.address(), [2; 32], [3; 32], &[0; 32], &[0; pqtlsn_sol_wire::jorts::SIG_LEN]));
+            let mut ixs = vec![ix.release(payer.address(), [2; 32], [3; 32], &[0; 32], &[0; pqtlsn_sol_wire::jorts::SIG_LEN])];
+            ixs.extend(soltx::compute_budget(soltx::CU_LIMIT, fee));
             let tx = soltx::legacy(&ixs, &[&payer], &[0; 32]).expect("within 1,232 bytes");
             assert!(tx.bytes.len() <= soltx::LEGACY_MAX, "{}", tx.bytes.len());
         }
     }
 
     /// D4a: the release carries the request's first `Open` in one legacy transaction under the
-    /// compute limit `net::Chain::send` puts first (1,221 bytes); with a priority fee's price
+    /// compute limit `net::Chain::send` adds after it (1,221 bytes); with a priority fee's price
     /// instruction the pair is over, and goes as a v1 transaction where the cluster takes them,
     /// else the release goes alone. The open reads the request's buffer, with the budget left
     /// beside a release. A request with no buffer gets the release alone.
@@ -1167,10 +1167,10 @@ mod tests {
         assert_eq!(both[1].data, pqtlsn_sol_wire::ix::open(pqtlsn_sol_wire::ix::open_budget_after_release(1)));
         assert_eq!(both[1].accounts[2].address, [4; 32]);
         let [limit, price] = soltx::compute_budget(soltx::CU_LIMIT, 7_772);
-        let mut ixs = vec![limit];
-        ixs.extend(both.iter().cloned());
+        let mut ixs = both.to_vec();
+        ixs.push(limit);
         assert_eq!(soltx::legacy(&ixs, &[&payer], &[0; 32]).map(|t| t.bytes.len()), Ok(1_221));
-        ixs.insert(1, price);
+        ixs.push(price);
         assert!(soltx::legacy(&ixs, &[&payer], &[0; 32]).is_err(), "with the price, over the legacy limit");
         assert!(soltx::v1(&both, &[&payer], &[0; 32]).is_ok_and(|t| t.bytes.len() <= soltx::V1_MAX));
     }
