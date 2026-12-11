@@ -46,7 +46,7 @@ def run(E, a):
         R["rpc"], R["genesis"], R["consumer_token"], R["payer_token"] = E.validator("e2e", E.RPC_PORT)
         R["mint"], R["builder"] = E.profile_of("e2e")["mint"], E.profile_of("e2e")["builder"]
         E.log(f"validator {R['rpc']} genesis {R['genesis']} program {R['program']} consumer {R['consumer']}")
-        R["spki"] = re.search(r'"server_key_spki_sha256": *"([0-9a-f]{64})"', E.sh("probe", [E.bins()["pqtlsn"], "probe", f"{E.SERVER}:443"])).group(1)
+        R["spki"] = re.search(r'"server_key_spki_sha256": *"([0-9a-f]{64})"', E.sh("probe", [E.bins()["pqtlsn"], "probe", "--json", f"{E.SERVER}:443"])).group(1)
         E.log("image: SEAT_VARIANT=test build (the genesis, program, RPC names and the test CA in the measured initrd)")
         E.build_image(R["genesis"])
         now = int(time.time())
