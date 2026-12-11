@@ -511,11 +511,16 @@ enum Commands {
         /// you to compare.
         #[arg(long = "pin")]
         pins: Vec<String>,
-        /// For a chain-ordered receipt: the response commitment the request account holds
-        /// (`RESP_COMMIT`, 64 hex digits; `pqtlsn-sol show` prints it). Without it the response is
-        /// unbound and not opened.
-        #[arg(long = "resp-commit")]
-        resp_commit: Option<String>,
+        /// For a chain-ordered receipt: RPC endpoints (comma-separated, on distinct hosts, every
+        /// read agreeing) of the cluster the statement names. The request account the statement
+        /// names is read there: it must hold this statement's digest, be released, and its
+        /// `RESP_COMMIT` must be the carried records; then the response is bound and opened.
+        /// Without it the response is unbound and not opened.
+        #[arg(long)]
+        rpc: Option<String>,
+        /// With `--rpc`: the program (base58) you take answers from; the statement must name it.
+        #[arg(long, requires = "rpc")]
+        program: Option<String>,
     },
     /// Answer a sol-pqtlsn request as its own prover, end to end: create the request (or take
     /// one), run the session with its seat, upload and seal the response, wait for the release,
@@ -1659,21 +1664,40 @@ fn notary_serve(
     Ok(())
 }
 
-fn verify(path: &str, pinned: &[String], resp_commit: Option<&str>) -> Result<(), String> {
+fn verify(path: &str, pinned: &[String], rpc: Option<&str>, program: Option<&str>) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
     let receipt = Receipt::from_bytes(&bytes).map_err(|e| format!("parsing receipt: {e}"))?;
-    let chain_commit = resp_commit
-        .map(|h| hex::decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| format!("--resp-commit {h}: expected 64 hex digits")))
-        .transpose()?;
+    // The chain the statement names (its program and genesis hash), read at `finalized`.
+    let chain = match rpc {
+        Some(rpc) => {
+            let st = pqtlsn_mpc::quorum::SignedMessage::parse(&receipt.signed_message).map_err(|e| format!("parsing receipt: {e}"))?.statement;
+            if let Some(p) = program {
+                if b58_32("--program", p)? != st.chain.program_id {
+                    return Err(format!("the receipt's statement names another program than {p}"));
+                }
+            }
+            let cluster = pqtlsn_mpc::chain::Cluster { program_id: st.chain.program_id, genesis: st.chain.genesis };
+            let endpoints: Vec<&str> = rpc.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+            Some(
+                pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints, pqtlsn_mpc::chain::Commitment::Finalized)
+                    .map_err(|e| format!("{}: {e}", redact_rpc(rpc)))?,
+            )
+        }
+        None => None,
+    };
+    let check = |r: &Receipt| match &chain {
+        Some(c) => r.verify_on_chain(c),
+        None => r.verify(),
+    };
     let verified = if pinned.is_empty() {
         eprintln!("note: no --pin given; the seat keys are the ones the receipt carries, compare seat_key_sha3_256 with keys you trust");
-        receipt.verify_with(chain_commit)
+        check(&receipt)
     } else {
         let pins = pinned
             .iter()
             .map(|h| hex::decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or_else(|| format!("--pin {h}: expected 64 hex digits")))
             .collect::<Result<Vec<_>, _>>()?;
-        receipt.verify_pinned(&pins).and_then(|_| receipt.verify_with(chain_commit))
+        receipt.verify_pinned(&pins).and_then(|_| check(&receipt))
     };
     match verified {
         Ok(v) => {
@@ -1868,7 +1892,7 @@ fn main() {
             println!("{}", hex::encode(&pk));
             eprintln!("sha3-256: {}", hex::encode(pqtlsn_crypto::keccak::sha3_256(&pk)));
         }),
-        Commands::Verify { receipt, pins, resp_commit } => verify(&receipt, &pins, resp_commit.as_deref()),
+        Commands::Verify { receipt, pins, rpc, program } => verify(&receipt, &pins, rpc.as_deref(), program.as_deref()),
         Commands::SolSession { receipt, out } => sol_session(&receipt, &out),
         Commands::Prove(a) => prove::prove(&a),
         Commands::Bridge(a) => bridge::bridge(&a),

@@ -67,10 +67,11 @@
 //!   `server_application_traffic_secret_0`, so once that secret is known they open to what the
 //!   server sent at sequence numbers `0..k`. Under [`ReleaseOrder::Relayed`] the statement names
 //!   their commitment; under [`ReleaseOrder::ChainOrdered`] it names none, and the order is the
-//!   chain's: the records are bound only by the commitment a verifier reads from the request
-//!   account and hands to [`Receipt::verify_with`]. Without it a chain-ordered receipt opens no
-//!   plaintext ([`Verified::response_bound`] false): anyone holding the disclosed secret can seal
-//!   records of its own under it;
+//!   chain's: the records are bound only by the request account the statement names, which
+//!   [`Receipt::verify_on_chain`] reads (the program and cluster the statement names, its
+//!   statement digest, released, and its `RESP_COMMIT`, the Keccak-256 of the sealed buffer).
+//!   Without it a chain-ordered receipt opens no plaintext ([`Verified::response_bound`] false):
+//!   anyone holding the disclosed secret can seal records of its own under it;
 //! * the seats signed within [`crate::quorum::STATEMENT_TIME_SKEW`] of `time_unix` by their clocks.
 //!
 //! It does **not** attest:
@@ -107,8 +108,8 @@ use crate::error::{MpcError, Result};
 use crate::keyupdate::RequestSplit;
 use crate::notarize::{decrypt_response, Notarized};
 use crate::quorum::{
-    count_valid_signatures, record_root, request_commitment, response_commitment, sats_commitment, server_key_digest, statement_digest, ReleaseOrder,
-    SeatSignature, SignedMessage, Statement,
+    chain_response_commitment, count_valid_signatures, record_root, request_commitment, response_commitment, sats_commitment, server_key_digest,
+    statement_digest, ReleaseOrder, SeatSignature, SignedMessage, Statement,
 };
 pub use crate::relay::RequestBinding;
 use crate::session::Engine;
@@ -163,13 +164,15 @@ pub struct Verified {
     /// `(sequence number, record root)` of every response record ([`crate::quorum::record_root`]):
     /// what a proof about a record's contents starts from.
     pub response_record_digests: Vec<(u64, [u8; 32])>,
-    /// [`crate::quorum::response_commitment`] of the carried response records. Under
-    /// [`ReleaseOrder::Relayed`] it is the signed one; under [`ReleaseOrder::ChainOrdered`] it must be
-    /// compared with the request account's.
+    /// [`crate::quorum::response_commitment`] of the carried response records: under
+    /// [`ReleaseOrder::Relayed`] the signed one. (Under [`ReleaseOrder::ChainOrdered`] the chain
+    /// holds another function of them, [`crate::quorum::chain_response_commitment`], which
+    /// [`Receipt::verify_on_chain`] compares.)
     pub response_commitment: [u8; 32],
     /// Whether the response records are bound to what the server sent: by the signed statement
     /// ([`ReleaseOrder::Relayed`]) or by the request account's commitment the caller supplied
-    /// ([`ReleaseOrder::ChainOrdered`], [`Receipt::verify_with`]). Only a bound response is opened.
+    /// ([`ReleaseOrder::ChainOrdered`], [`Receipt::verify_on_chain`]). Only a bound response is
+    /// opened.
     pub response_bound: bool,
     /// `Keccak-256(H_C)`: what each seat's Jorts key signed and the program stores.
     pub statement_digest: [u8; 32],
@@ -289,13 +292,42 @@ impl Receipt {
     /// verifier knows them to be the seats': compare [`Verified::seat_key_digests`] with keys
     /// obtained out of band, or use [`Receipt::verify_pinned`].
     pub fn verify(&self) -> Result<Verified> {
-        self.verify_with(None)
+        self.verify_bound(None)
     }
 
-    /// [`Receipt::verify`] with, for a chain-ordered receipt, `chain_commit`: the response
-    /// commitment the request account holds (`RESP_COMMIT`), which the carried records must have.
-    /// Without it a chain-ordered receipt's response is unbound and not opened.
-    pub fn verify_with(&self, chain_commit: Option<[u8; 32]>) -> Result<Verified> {
+    /// [`Receipt::verify`] of a chain-ordered receipt with its response bound by the chain: `view`
+    /// (the cluster and program the statement names) holds the statement's request account, its
+    /// `STATEMENT_DIGEST` is this statement's, the seat released (the account is past
+    /// `COMMITTED`), and the carried records are the sealed buffer
+    /// ([`crate::quorum::chain_response_commitment`] equals its `RESP_COMMIT`). Then the response
+    /// is bound and, with the disclosed secret, opened.
+    pub fn verify_on_chain(&self, view: &dyn crate::chain::ChainView) -> Result<Verified> {
+        use pqtlsn_sol_wire::account::request as rq;
+        let m = SignedMessage::parse(&self.signed_message)?;
+        let st = &m.statement;
+        if st.release != ReleaseOrder::ChainOrdered {
+            return Err(refused("a relayed receipt's statement binds its response itself: no request account to read"));
+        }
+        let cluster = view.cluster();
+        if cluster.program_id != st.chain.program_id || cluster.genesis != st.chain.genesis {
+            return Err(refused("the chain read is not the program and cluster the statement names"));
+        }
+        let data = view.account(&st.context)?.ok_or(refused("the statement's request account is not on the chain (or not the program's)"))?;
+        rq::layout(&data).ok_or(refused("the statement's request account is not a request"))?;
+        let at = |o: usize| -> [u8; 32] { data[o..o + 32].try_into().expect("32 bytes inside the head") };
+        if Some(at(rq::STATEMENT_DIGEST)) != statement_digest(&self.signed_message) {
+            return Err(refused("the request account committed another statement"));
+        }
+        if !matches!(data[rq::STATE], rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED) {
+            return Err(refused("the seat has not released the request (its account is not past COMMITTED)"));
+        }
+        self.verify_bound(Some(at(rq::RESP_COMMIT)))
+    }
+
+    /// [`Receipt::verify`] with, for a chain-ordered receipt, the request account's `RESP_COMMIT`,
+    /// which the carried records must have. The caller has checked the account it came from
+    /// ([`Receipt::verify_on_chain`]).
+    fn verify_bound(&self, chain_commit: Option<[u8; 32]>) -> Result<Verified> {
         let m = SignedMessage::parse(&self.signed_message)?;
         let st = &m.statement;
         if self.seat_keys.len() != m.seats {
@@ -353,8 +385,8 @@ impl Receipt {
                 return Err(refused("the response records are not the ones the seats committed to"));
             }
             (ReleaseOrder::Relayed, _) => true,
-            (ReleaseOrder::ChainOrdered, Some(c)) if c != response => {
-                return Err(refused("the response records are not the ones committed on-chain"));
+            (ReleaseOrder::ChainOrdered, Some(c)) if chain_response_commitment(&self.response_records) != Some(c) => {
+                return Err(refused("the response records are not the ones sealed on-chain"));
             }
             (ReleaseOrder::ChainOrdered, c) => c.is_some(),
         };

@@ -223,8 +223,10 @@ and response records (each record's header and tag and its 64-byte chunks), and 
 server application traffic secret. A seat signs only a statement equal to the one it computes itself.
 `pqtlsn verify receipt.pqtlsn --pin <seat 0 key digest> --pin <seat 1 key digest> ..` (every seat, in seat
 order) checks it, and can re-validate the certificate chain under the verifier's own roots. A chain-ordered
-receipt's statement names no response: `--resp-commit` with the request account's commitment binds and opens
-it, and without it the response is reported unbound and not opened.
+receipt's statement names no response: with `--rpc <endpoints>` (and `--program <id>`) `verify` reads the request
+account the statement names, checks that it committed this statement and was released, and that the carried
+records are the buffer it sealed, and then opens the response; without it the response is reported unbound
+and not opened.
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
 records are the only ones that can exist under the client key (or, with a key-update split, what the signed
