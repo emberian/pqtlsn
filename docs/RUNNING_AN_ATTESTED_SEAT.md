@@ -103,8 +103,8 @@ endpoint), so the seat renews every 12 hours with its fee payer alone.
 
    `show` reads the seat and attestation accounts and runs the same check a consumer program runs; `verify` checks
    the quote off-chain with the same checker the program uses (`pqtlsn-attest`).
-4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT1",
-   memcmp 82 = <measurement>)`. Each attestation names its seat, its `host:port` hint (not attested) and the hash of
+4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT2",
+   memcmp 88 = <measurement>)` (`pqtlsn_sol_wire::attest::attestation`: 512 bytes, the measurement at 88). Each attestation names its seat, its `host:port` hint (not attested) and the hash of
    its link key (attested): whoever answers at the hint proves itself with that key.
 - **A reboot is a new key, and so a new seat.** Register again; the old seat expires. A TEE seat never rotates its
   key: after its 1,023 releases it stops, and you boot a new one.
@@ -290,7 +290,8 @@ Stop the instance: its keys are gone with its memory, and nothing can sign as th
 key, `pqtlsn-sol expire-seat` (if it should end before its expiry slot) and `pqtlsn-sol close-seat`. Closing returns
 the seat account's rent above a 40-byte tombstone. What stays for good: the tombstone, the key record (it is what
 stops a key from ever being registered twice) and the attestation account, which has no close instruction: about
-1.9 million lamports per retired seat at mainnet's rent on 2026-12-10. Delete the instance, its disk and the
+2.43 million lamports per retired seat at mainnet's rent on 2026-12-10 (tombstone 432,600, key record 350,200,
+attestation 1,648,000). Delete the instance, its disk and the
 `pqtlsn-host` metadata, and stop funding the payer.
 
 ## Rebuild the image and compare
@@ -328,7 +329,8 @@ On Solana: the seat, its key record and the attestation account cost rent, of wh
 the seat account's above a tombstone ("Retiring a seat"); each release and settlement costs a transaction fee. Posting collateral costs rent for the held items
 (once per item; replacements reuse the account) and fees.
 
-**Earnings.** The seat fee of each request it releases, paid at `Settle` to the owner's DREGG account (README,
+**Earnings.** The seat fee of each request it releases (but a NO_ANSWER of a request without the response check,
+whose seat fee goes back to the requester; DESIGN.md §4), paid at `Settle` to the owner's DREGG account (README,
 "Fees"; you set the least fee you work for, `chain.min_seat_fee`). How many requests a seat gets depends on how many
 consumers accept it, which nothing yet measures. On devnet the token is a test token and earns nothing.
 

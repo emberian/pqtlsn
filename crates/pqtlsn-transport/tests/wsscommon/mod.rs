@@ -64,15 +64,24 @@ pub struct WssClient {
     at: usize,
 }
 
+/// The ticket the tests' listeners are bound with.
+pub const TICKET: [u8; pqtlsn_transport::registration::TICKET_LEN] = [0x5c; 16];
+
+/// `wss://<addr>/pqtlsn/<TICKET>`, with no `Origin` (not a page).
 pub fn dial(addr: SocketAddr, root: &[u8]) -> io::Result<WssClient> {
     dial_from(addr, root, None)
 }
 
 /// [`dial`] as a page at `origin` would, sending that `Origin` header.
 pub fn dial_from(addr: SocketAddr, root: &[u8], origin: Option<&str>) -> io::Result<WssClient> {
+    dial_path(addr, root, origin, &pqtlsn_transport::wt::path(&TICKET))
+}
+
+/// [`dial_from`] asking for `path`.
+pub fn dial_path(addr: SocketAddr, root: &[u8], origin: Option<&str>, path: &str) -> io::Result<WssClient> {
     use tungstenite::client::IntoClientRequest;
     let (s, _) = tls(addr, client_config(root, &[b"http/1.1"]))?;
-    let mut req = format!("wss://{addr}/").into_client_request().map_err(|e| io::Error::other(e.to_string()))?;
+    let mut req = format!("wss://{addr}{path}").into_client_request().map_err(|e| io::Error::other(e.to_string()))?;
     if let Some(o) = origin {
         req.headers_mut().insert("origin", o.parse().map_err(|_| io::Error::other("origin header"))?);
     }

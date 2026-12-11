@@ -29,6 +29,16 @@
 //!    port: install its challenge certificate with [`WssListener::set_acme_challenge`]. Certbot
 //!    does not speak tls-alpn-01.
 //!
+//! **Who may open a link.** As at the WebTransport endpoint (`crate::wt`), the upgrade request
+//! must name the path `/pqtlsn/<ticket, hex>`, the ticket of the prover's registration
+//! (`crate::registration`): a stranger who finds the port gets a TLS handshake and a 404, never a
+//! link the prover would take (review V4, 2026-12-11; before, the first WebSocket anyone opened
+//! was the prover's seat link for that attempt). The ticket travels inside TLS here, so unlike
+//! WebRTC Direct's (in the clear in STUN) an observer of the path does not learn it. With an
+//! [`Origins::Only`] list, a request without `Origin` is refused too: the list exists to keep
+//! pages other than the seat's from dialing, and a client that sends no `Origin` is not the
+//! seat's page.
+//!
 //! The certificate authenticates nothing pqtlsn relies on: the link layer above authenticates
 //! the prover by its ML-DSA key and seals every byte. It only gets the browser to open the socket.
 //!
@@ -110,6 +120,8 @@ pub struct WssConfig {
     pub admission: Admission,
     /// The pages whose scripts may dial this listener.
     pub origins: Origins,
+    /// The registration's ticket: the upgrade request must name [`crate::wt::path`] of it.
+    pub ticket: [u8; crate::registration::TICKET_LEN],
 }
 
 /// Which web pages may open a link: the `Origin` a browser sends with the upgrade request.
@@ -117,7 +129,7 @@ pub struct WssConfig {
 /// A WebSocket is not held by the same-origin policy, so without this check any page could make
 /// its visitors' browsers dial the prover, each visitor a fresh source for the admission bounds.
 /// A browser always sends `Origin`; a request without one is not a page's script (a native or
-/// Node seat) and is let through to the admission bounds like any other connection.
+/// Node seat): [`Origins::Any`] lets it through, [`Origins::Only`] refuses it.
 #[derive(Clone, Debug)]
 pub enum Origins {
     /// Exactly these origins (`scheme://host[:port]`, compared as ASCII without case).
@@ -131,7 +143,8 @@ impl Origins {
     #[must_use]
     pub fn allow(&self, origin: Option<&[u8]>) -> bool {
         match (self, origin) {
-            (_, None) | (Self::Any, _) => true,
+            (Self::Any, _) => true,
+            (Self::Only(_), None) => false,
             (Self::Only(list), Some(o)) => list.iter().any(|a| a.as_bytes().eq_ignore_ascii_case(o)),
         }
     }
@@ -167,16 +180,17 @@ impl WssListener {
         let stop2 = stop.clone();
         let admission = cfg.admission;
         let origins = Arc::new(cfg.origins);
+        let path: Arc<str> = crate::wt::path(&cfg.ticket).into();
         let thread = std::thread::Builder::new().name("pqtlsn-wss".into()).spawn(move || {
             while !stop2.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((sock, peer)) => {
                         // Admission before any TLS work; a refused connection is just closed.
                         let Ok(permit) = admission.begin(peer.ip(), Instant::now()) else { continue };
-                        let (tls, tx, origins) = (tls.clone(), tx.clone(), origins.clone());
+                        let (tls, tx, origins, path) = (tls.clone(), tx.clone(), origins.clone(), path.clone());
                         let _ = std::thread::Builder::new()
                             .name("pqtlsn-wss-hs".into())
-                            .spawn(move || handshake(sock, peer, &tls, &origins, permit, &tx));
+                            .spawn(move || handshake(sock, peer, &tls, &origins, &path, permit, &tx));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
                     Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -221,8 +235,9 @@ impl Drop for WssListener {
     }
 }
 
-/// TLS, then the WebSocket upgrade from an allowed origin, within the permit's handshake time.
-fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins: &Origins, permit: Permit, tx: &SyncSender<Accepted>) {
+/// TLS, then the WebSocket upgrade to the ticket's `path` from an allowed origin, within the
+/// permit's handshake time.
+fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins: &Origins, path: &str, permit: Permit, tx: &SyncSender<Accepted>) {
     let deadline = Instant::now() + HANDSHAKE;
     let _ = sock.set_nonblocking(false);
     let _ = sock.set_nodelay(true);
@@ -247,12 +262,20 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins
     }
     let config = WebSocketConfig::default().max_message_size(Some(MESSAGE)).max_frame_size(Some(MESSAGE));
     let check = |req: &tungstenite::handshake::server::Request, resp: tungstenite::handshake::server::Response| {
+        let refuse = |why: &str, status| {
+            let mut refused = tungstenite::handshake::server::ErrorResponse::new(Some(why.into()));
+            *refused.status_mut() = status;
+            Err(refused)
+        };
+        // Compared as bytes, in constant time: the path carries the ticket.
+        let (got, want) = (req.uri().path().as_bytes(), path.as_bytes());
+        if !(got.len() == want.len() && got.iter().zip(want).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0) {
+            return refuse("not found", tungstenite::http::StatusCode::NOT_FOUND);
+        }
         if origins.allow(req.headers().get("origin").map(tungstenite::http::HeaderValue::as_bytes)) {
             Ok(resp)
         } else {
-            let mut refused = tungstenite::handshake::server::ErrorResponse::new(Some("origin not allowed".into()));
-            *refused.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
-            Err(refused)
+            refuse("origin not allowed", tungstenite::http::StatusCode::FORBIDDEN)
         }
     };
     let Ok(ws) = tungstenite::accept_hdr_with_config(s, check, Some(config)) else { return };

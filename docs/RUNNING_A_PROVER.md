@@ -83,14 +83,22 @@ several: they must agree).
   that. Behind a NAT, forward the same port number (`--seat-direct-public`'s address is used with this
   port).
 - `--seat-wss ip:port` with `--seat-wss-cert fullchain.pem --seat-wss-key privkey.pem` (beside
-  `--seat-direct`): a `wss://` listener for a tab whose network blocks UDP; the tab opens the page with
-  `link=wss://<ip>:<port>/`. Browsers accept only a WebPKI certificate here: one for the prover's IP
-  address (Let's Encrypt's six-day `shortlived` profile, `crates/pqtlsn-transport/src/wss.rs` says how).
-  `--seat-wss-origin` (repeatable) limits which pages may dial it. It has no ticket: the admission bounds stand between it and a
-  stranger's connections, and a stranger that connects is refused at the hello for not holding the seat's link
-  key, which ends that attempt.
+  `--seat-direct`): a `wss://` listener for a tab whose network blocks UDP. The tab opens the seat page with
+  `?chain=1&wss=<port>` and is given the registration as always; it dials
+  `wss://<the registration's address>:<port>/pqtlsn/<the ticket, hex>` (with `transport=wss`, only that;
+  otherwise after WebRTC Direct fails). The listener opens a link only for that path, so the ticket admits here
+  as it does at the UDP endpoints, and it travels inside TLS. Browsers accept only a WebPKI certificate here:
+  one for the prover's IP address (Let's Encrypt's six-day `shortlived` profile,
+  `crates/pqtlsn-transport/src/wss.rs` says how). `--seat-wss-origin` (repeatable) limits which pages may dial
+  it; with it, a request that carries no `Origin` (no page's) is refused too.
 
-The prover takes the first seat link to open on any of these, under one set of admission bounds.
+A link that opens on any of these is not yet the seat. Each runs its hello and sealed link on its own; the
+first whose far end proves the seat's link key is the session, and one that presents another key, refuses,
+stays silent or fails the seal is logged (`a link was not the seat's ...; waiting on`) while the prover goes on
+waiting until `--seat-direct-wait`. So whoever holds a ticket and is not the seat (another seat's operator, an
+observer of a WebRTC Direct ticket, which crosses the network in the clear in STUN) cannot end an attempt by
+opening a link first; with the bounded admission all of these share, many such links from many sources can
+still delay one.
 
 **Ports.**
 
@@ -156,7 +164,7 @@ buffer's rent, a bond awaiting a reopening). Configuration (all fields: the top 
   "keypair": "/var/lib/pqtlsn-prover/prover.json",
   "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "max_bond": 0, "servers": ["api.kraken.com"],
   "seats": { "<seat account>": "seat.example.org:47910", "<another seat>": "direct" },
-  "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert" },
+  "direct": { "bind": "0.0.0.0:47920", "public": null, "certs": "/var/lib/pqtlsn-prover/direct" },
   "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
   "prover_key": null, "work": "/var/lib/pqtlsn-prover", "log": "/var/log/pqtlsn-prover.log" }
 ```
@@ -181,11 +189,13 @@ seats that serve listed provers only (RUNNING_A_SEAT.md); by default each sessio
 servers. With a seat reached `"direct"` (a browser tab), one UDP port while a session it has claimed runs,
 which answers only the holder of its registration's ticket (as for `prove --seat-direct` above), and with
 `"direct": {"webtransport": "ip:port"}` a second UDP port for WebTransport (`prove --seat-webtransport`); its
-certificate hashes in the registration change every six days, and the daemon rewrites
-`<work>/registration.hex` when they do. The
-certificate is kept in `direct.cert` (made on first use), so the registration is the same for every
-session; the daemon writes it at start to `<work>/registration.hex` (mode 0600): give it to those seats
-only.
+certificate hashes in the registration change every six days, and the daemon rewrites each seat's
+registration file when they do. Each seat reached `"direct"` has its own certificate, kept in the directory
+`direct.certs` as `<seat>.cert` (made on first use), so its registration is its own and the same for every
+session; the daemon writes it at start to `<work>/direct-<seat>.hex` (mode 0600): give each seat its own file
+and no other. While a request names seat B, only B's ticket opens a link, so the operator of another seat this
+daemon serves cannot open one first. (The single `direct.cert` every seat shared is refused: a config that
+still has it names the change.)
 Before a claim nothing listens, so strangers never see the pre-claim pool of `pqtlsn-transport`.
 
 **Pricing.** A session costs the prover CPU and memory (up to about 3 GB at its peak), about nine

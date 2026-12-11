@@ -318,8 +318,9 @@ fn commit(a: &Args) -> Res<()> {
         println!("commit: this statement is already committed; writing and sealing");
         Vec::new()
     } else {
-        let create = c.ix.create_buffer(me, req, buf.len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + buf.len())?);
-        vec![create, c.ix.commit(me, req, seat, &st, buf.len() as u32)]
+        let mut head = c.ix.create_buffer(me, req, buf.len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + buf.len())?);
+        head.push(c.ix.commit(me, req, seat, &st, buf.len() as u32));
+        head
     };
     upload_and_seal(&c, &head, req, &buf, &pad, &salt, level)
 }
@@ -844,6 +845,13 @@ fn create_request(a: &Args) -> Res<()> {
     let value = query_of(a)?;
     let fact_policy = if a.has("fact") { Some(fact_policy_of(a)?) } else { None };
     let mut q = value.encode().to_vec();
+    if let Some(p) = fact_policy {
+        // The program refuses what the fact protocol cannot serve (`Query::serves_fact`); say why.
+        if !value.serves_fact(None, p.value_type()) {
+            let want = if p.value_type() == TYPE_NUMBER { "number" } else { "string" };
+            return Err(format!("--fact: this predicate reads a JSON {want}: --pointer with --type {want}"));
+        }
+    }
     if fact_policy.is_some_and(|p| p.subject) {
         let subject = subject_query_of(a)?;
         if !value.same_object(&subject) {
@@ -1198,8 +1206,9 @@ fn demo(a: &Args) -> Res<()> {
     };
     let s = canned::session(&ctx, sats, [nonce as u8; 32], canned::records(&spec, &sats));
     // A seat whose operator waits for finality releases only then: wait for it as it would.
-    let create = c.ix.create_buffer(me, req, s.buffer().len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + s.buffer().len())?);
-    c.send("commit", &[create, c.ix.commit(me, req, seat, &s.statement.to_bytes(), s.buffer().len() as u32)], "confirmed")?;
+    let mut ixs = c.ix.create_buffer(me, req, s.buffer().len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + s.buffer().len())?);
+    ixs.push(c.ix.commit(me, req, seat, &s.statement.to_bytes(), s.buffer().len() as u32));
+    c.send("commit", &ixs, "confirmed")?;
     upload_and_seal(&c, &[], req, &s.buffer(), &s.pad, &s.salt, "finalized")?;
     let rel = SeatRelease {
         program_id: c.ix.pdas.program.to_bytes(),

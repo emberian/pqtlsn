@@ -18,15 +18,18 @@
   #chain input { width: 100%; font: inherit; }
   .warn { color: #a00; font-weight: bold; }
   .hidden { display: none; }
+  .custom { border: 3px solid #a00; padding: .4em .8em; }
+  dialog { max-width: 60em; border: 2px solid #8a5a00; }
+  dialog.custom { border-color: #a00; }
 </style>
 </head>
 <body>
 <h1>sol-pqtlsn: a notary seat in your browser</h1>
 <p>This tab is the notary of a two-party pqtlsn session: it holds the only notary key share, checks the
-server's certificate itself, and signs the statement only if the prover's proof checks. Its keys are made
-here, used once and never stored.</p>
-<p>sol-pqtlsn is pqtlsn's application on Solana: a request for a notarized answer is an account, and a
-seat releases its key share only after the response is committed on-chain.</p>
+server's certificate itself, and signs the statement only after its own checks of the session pass. Its
+keys are made here, used once and never stored.</p>
+<p>sol-pqtlsn is a separate project built on the pqtlsn notary, a Solana program: a request for a notarized
+answer is an account, and a seat releases its key share only after the response is committed on-chain.</p>
 <h2>Two minutes on sol-pqtlsn</h2>
 <p><b>What this is.</b> A Solana program for notarized web answers. A request for a value from an HTTPS
 server is an account; a notary seat (this page can be one) shares the TLS session's keys with a prover, so
@@ -53,9 +56,9 @@ prover and the keeper these pages use all run on one machine of the project's au
 the mechanism, not independence. The programs are research code, not audited.</p>
 <p class="warn">A demo on Solana devnet. Its program id, its token and every account on it will change
 without notice, and nothing on devnet is worth money. Research code, not audited.</p>
-<p>An answer is as trustworthy as the seat that signed it. This page proves that the code in this tab is
-the repository's, not that whoever runs a seat is honest: a consumer of answers trusts the seat keys it
-chose to pin, and nothing else.</p>
+<p>An answer is as trustworthy as the seat that signed it. This page shows which code runs in this tab
+(the commit and hashes below) and runs no file its manifest does not name; it does not show that whoever
+runs a seat is honest: a consumer of answers trusts the seat keys it chose to pin, and nothing else.</p>
 <p><strong>With only this browser</strong> you can hold a seat for someone else's request: connect a wallet
 (set to devnet) or make a throwaway key here and fund it with devnet SOL, then "Create seat". Give the seat's
 account address to a requester; their request names it. When their prover is ready it gives you its
@@ -72,8 +75,10 @@ recipe; no release has been cut yet.</p>
 <div class="hash" id="commit"></div>
 <p>The code this tab runs, <code>pqtlsn_seat.wasm</code>, has SHA-256</p>
 <div class="hash" id="wasm-hash"></div>
-<p>The page refuses any file whose SHA-256 differs from the manifest below. To check that this page is
-the repository's, see <code>docs/PAGE.md</code>: rebuild the commit above and compare.</p>
+<p>The page refuses any file whose SHA-256 differs from the manifest below. That holds only if this page
+itself is the one the repository builds: whoever serves it (the host, the domain, a proxy) could serve you
+another page with another manifest, and nothing in the page can tell. To check it, rebuild the commit
+above and compare, or serve a copy you checked yourself (<a href="https://github.com/emberian/pqtlsn/blob/main/docs/PAGE.md">docs/PAGE.md</a>).</p>
 <div id="chain" class="hidden"></div>
 <div id="config"></div>
 <div id="status">starting</div>

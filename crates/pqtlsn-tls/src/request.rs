@@ -93,6 +93,19 @@ pub struct CheckedRequest {
     pub target: String,
 }
 
+/// Whether a Host value names `host`: the name alone, or the name and a port other than 443
+/// (`name:8443`, RFC 9110 7.2: what a client sends to a non-default port). The port is the
+/// prover's word: TLS authenticates the server's key, not the port it was reached at.
+fn host_names(value: &str, host: &str) -> bool {
+    let (name, port) = match value.rsplit_once(':') {
+        Some((n, p)) if !host.contains(':') => (n, Some(p)),
+        _ => (value, None),
+    };
+    let port_ok =
+        port.is_none_or(|p| !p.starts_with('0') && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p != 443));
+    port_ok && name.eq_ignore_ascii_case(host)
+}
+
 fn tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
@@ -177,7 +190,7 @@ pub fn check_request(template: &[u8], private: &[Range<usize>], host: &str) -> R
         match name.as_str() {
             "host" => {
                 host_seen += 1;
-                if !value.is_ok_and(|v| v.eq_ignore_ascii_case(host)) {
+                if !value.is_ok_and(|v| host_names(v, host)) {
                     return http("Host is not the attested server name");
                 }
             }
@@ -328,6 +341,13 @@ mod tests {
         }
         let refuse = |req: &[u8]| assert!(!ok(req, &[]), "{}", String::from_utf8_lossy(req));
         refuse(b"GET /x HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n");
+        // A port: any but the default (sent without one), canonical decimal.
+        assert!(ok(b"GET /x HTTP/1.1\r\nHost: notary.test:8443\r\nConnection: close\r\n\r\n", &[]));
+        for bad in
+            ["notary.test:443", "notary.test:", "notary.test:08443", "notary.test:65536", "notary.test:84a3", "other.test:8443", "notary.test:8443:1"]
+        {
+            refuse(format!("GET /x HTTP/1.1\r\nHost: {bad}\r\nConnection: close\r\n\r\n").as_bytes());
+        }
         refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\nHost: notary.test\r\nConnection: close\r\n\r\n");
         refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\n\r\n");
         refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\nConnection: keep-alive\r\n\r\n");

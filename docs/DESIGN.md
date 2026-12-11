@@ -98,10 +98,34 @@ another link key is another seat at another address.
   link key instead, once.
 - TCP, the relay, WebRTC Direct, WebTransport and `wss://`, and the registration strings that carry their
   addresses, certificate hashes and tickets, are carriers. None is trusted for who the far end is; each can still
-  refuse or drop a link.
-- The prover reads the seat account from its own RPC endpoints (several must agree). One that lies about that
-  account and is also on the path to the seat can still stand in for it: the prover's view of the chain is trusted
-  for this, as it is for the request itself.
+  refuse or drop a link. A link that is not the seat does not end the attempt: the prover runs each opened link's
+  hello on its own and waits on for its seat (`remote::connect_prover_first`). A pool daemon gives each seat its own
+  registration, so one seat's ticket opens no link while another's request runs.
+- A WebRTC Direct ticket crosses the network in the clear (STUN's `USERNAME`); WebTransport's and `wss://`'s travel
+  inside QUIC and TLS. Someone who saw one session's STUN can open links to that prover from anywhere for as long
+  as the registration lasts (a pool daemon keeps it). With the two points above, such links get no session and
+  cost the seat's sessions only admission slots, a delay. A fresh ticket per attempt would remove that only by
+  handing the seat a new registration before every attempt, the per-session signalling the registration exists to
+  avoid, against an observer who, still on the path, could drop the attempt's packets anyway. It is not done.
+- The prover reads the seat account from its own RPC endpoints (several must agree), and keeps its link key only if
+  the seat's address opens to it (`chain::opened_link_key`). The address is the program-derived address (under the
+  program the prover is configured with) of `Keccak("sol-pqtlsn/seat/v2" ‖ owner ‖ genesis ‖ first Jorts key ‖
+  first expiry ‖ link-key hash)`, and the program creates a live seat only there, so an endpoint that reports
+  another link key for the address would have to find another preimage of it. The first key and expiry are the
+  account's own until the seat rotates its key or lowers its expiry; after that they come from the `CreateSeat`
+  the endpoints find in the seat's oldest transaction (any endpoint's answer: only one that opens the address
+  counts).
+- So a self-proving user's seat key rests on the address they typed: `pqtlsn prove --seat <address>` creates the
+  request naming it, refuses a request read back naming any other, and runs only with the key that address opens
+  to. What an RPC provider can still do to a prover is deny: withhold or misreport the request, the seat account or
+  its history, and the prover does not run. For a request the prover did not create (`prove --request`, the pool
+  daemon), the request's seat is as the endpoints report it, so an endpoint can name another seat instead. The
+  prover still runs only with the key that seat's address opens to, and the daemon dials only seats its operator
+  configured: the substitution is among those. It matters little, because a pool request carries nothing secret:
+  the table of combinations takes a pool request only joint and fully disclosed (`combos` rules `PoolTail`,
+  `PoolFact`), so its request is the template on-chain and its response is published by `Open`. The substituted
+  seat learns that response early, and the request, which its own seat never releases, expires unanswered: the
+  prover's work is lost.
 - A seat in a browser tab makes its keys for one run and creates its seat account with them, so the same check
   holds: the tab's link key is in the account the request names.
 - Off the chain path (`notarize-2pc` without `--sol-*`) nothing names the notary but the operator:
@@ -140,7 +164,7 @@ request record.
 | 2 | prover (B) | `Claim`, on an OPEN request or one whose claim lapsed unsealed | CLAIMED |
 | 3 | prover ↔ seat | Links under ML-KEM-1024 and ML-DSA-87. The prover runs only with the link key the request's seat account names, read before it connects. The prover signs the session id (which names the request account) with its Solana key; the seat serves only the request's `SUBMITTER`. Before anything is allocated the seat checks that the request is claimed and before its deadline, its policy is one it implements, the request's seat account holds its key and owner and names its link key, and the seat fee is at least its minimum. | |
 | 4 | prover + seat | The session (§1). | |
-| 5 | prover | `Commit`: the statement and the buffer length; the program stores the pad commitment. In the same transaction the prover creates the buffer (`CreateAccountWithSeed`, base = submitter, seed = `request::buffer_seed`) and pays its rent. | CLAIMED |
+| 5 | prover | `Commit`: the statement and the buffer length; the program stores the pad commitment. In the same transaction the prover creates the buffer (a transfer of its rent, then `AllocateWithSeed`, base = submitter, seed = `request::buffer_seed`, owner = the program; not `CreateAccountWithSeed`, which refuses an address anyone has already sent lamports to) and pays its rent. | CLAIMED |
 | 6 | prover | `Write` at offsets, in any order. Then `Seal`: every record header is `17 03 03` with a length a record can have, the records tile the buffer, `R = Keccak-256(buffer)` and the record count are fixed, and the pad and salt must open the pad commitment (zero under a fact). Strictly before the deadline slot. | COMMITTED |
 | 7 | seat | Reads its statement digest `D` and `R` from the RPC endpoints its operator chose, which must agree. Under the asymmetric engine it then reveals its inputs and checks the prover's proof. It journals, signs over the `(D, R, n)` it read, and posts `Release` until the account shows it. | RELEASED |
 | 8 | anyone | `Open`: an opener sends only how far to go. ChaCha20-Poly1305 per record from record 0, HTTP/1.1 framing, extraction for every query; under the response check, the commit rule on every record. It always concludes. | FULFILLED / UNANSWERED / NO_ANSWER / FAULTED |
@@ -244,17 +268,28 @@ one already funded.
 **The rule:** no escrowed amount moves from one party to another unless only that party's deviation reaches the
 outcome.
 
-| Outcome | Prover fee | Seat fee | Builders' fee |
-|---|---|---|---|
-| FULFILLED | prover | the seat, if its release landed | 5% of each fee paid |
-| UNANSWERED, `PAY_ON_ANSWER` (default) | prover | the seat, if its release landed | 5% of each fee paid |
-| UNANSWERED, `PAY_ON_MATCH` | requester | the seat, if its release landed | 5% of the seat fee |
-| NO_ANSWER, under the response check | requester | the seat, if its release landed | 5% of the seat fee |
-| NO_ANSWER, without it | requester | requester | none |
-| RELEASED, never opened, after `OPEN_GRACE` | requester | the seat | 5% of the seat fee |
-| FAULTED | requester (and in mode B the prover's bond) | the seat | 5% of the seat fee |
-| pool claim lapsed, nothing sealed | — (the request reopens) | — | — |
-| EXPIRED | requester | requester | none |
+`P` is the prover fee, `S` the seat fee, `Bp = floor(P/20)` and `Bs = floor(S/20)` the builders' shares, `E = P + S +
+Bp + Bs` what the requester escrowed, and `X = S + Bs` the bond a pool claim under the response check posted (0
+otherwise, and in mode A, where also `P = 0`). What `Settle` pays (`sol/program/src/process.rs` `settle`, checked
+against it term by term on 2026-12-11; from the outside review of money across upgrades):
+
+| Outcome | Prover | Seat's owner | Builders | Requester | Sum |
+|---|---:|---:|---:|---:|---:|
+| FULFILLED, a signed fact included | `P + X` | `S` | `Bp + Bs` | 0 | `E + X` |
+| UNANSWERED, `PAY_ON_ANSWER` (default) | `P + X` | `S` | `Bp + Bs` | 0 | `E + X` |
+| UNANSWERED, `PAY_ON_MATCH` | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
+| NO_ANSWER, under the response check | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
+| NO_ANSWER, without it | 0 (`X` is 0) | 0 | 0 | `E` | `E` |
+| RELEASED, never opened, after `OPEN_GRACE` | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
+| FAULTED | 0 | `S` | `Bs` | `P + Bp + X` | `E + X` |
+| EXPIRED (uncommitted, the seat silent, the fact unposted) | `X` | 0 | 0 | `E` | `E + X` |
+| pool claim lapsed, nothing sealed | the lapsed claimant `X`; the request reopens, `E` stays escrowed | 0 | 0 | 0 | `X` |
+
+A builders' term the builders' account cannot take (closed, frozen, memo-gated) goes to the requester instead; a
+requester's term its account cannot take stays in the escrow for `CloseRequest`, which sweeps whatever the escrow
+holds (donations included) to the requester. The seat is not paid for a NO_ANSWER without the check: without the
+check a bad tag cannot be told from a seat's bad release. A request of a retired layout (`sol/DEPLOY.md`, "Upgrading
+in place") pays its NO_ANSWER as its own build did, the seat included.
 
 **When the prover is paid.** UNANSWERED is a whole, authentic HTTP response that does not match: a dated absence,
 but also a 403, a 429, a 5xx or a challenge page, which a prover at a bad vantage point can produce. The chain sees
@@ -352,6 +387,15 @@ What is attributable:
   no `close_notify`), a malformed handshake message the server itself sent,
   and every outcome of a request without `CHECK`. An on-path party that flips a bit of a checked response makes the
   check fail: the honest prover does not commit, and the request expires with every amount back.
+
+**What a server's answer proves, and the port.** TLS authenticates a key, not a TCP port. A fulfilled request says
+that a server holding a key the request accepts for its name (a pinned SPKI, or one its WebPKI certificate names)
+answered this request; it does not say which port the prover connected to, and nothing the seat or the chain sees
+could. Two services on two ports of one host behind one key are one server to a seat. A URL's port other than 443 is
+in the request (`Host: name:port`, RFC 9110 7.2: `pqtlsn notarize`, the escrow page's template), so the template the
+seat checks and the statement binds names the port the requester meant (`pqtlsn_tls::request::check_request` accepts
+the name with or without a port); a prover that dials another port with those bytes is not caught. A requester whose
+server shares its key between services on several ports should ask a question only one of them answers.
 
 ## 6. Policy: request shapes and disclosure
 
@@ -622,6 +666,6 @@ including the 128-byte overhead, about twice mainnet's):
 The buffer is the records with their headers and tags (the fixtures carry two tickets and a `close_notify`) and a
 32-byte head naming the request. `Commit` is 6k to 104k CU (it checks the buffer is fresh), a write 0.4k to 0.5k,
 `Seal` 1.7k to 9.8k. Opening costs about 93 CU a byte and 23k a record; a response cut into one-byte records opens in
-6 transactions. The release is 70k CU in a 1,178-byte transaction; settlement 9.6k CU. A seat account is 321 bytes.
+6 transactions. The release is 70k CU in a 1,178-byte transaction; settlement 9.6k CU. A seat account is 369 bytes.
 The program was 156,448 bytes as deployed to devnet at `3adde9d`; with the attested-seat instructions in the tree it is
 364,232 bytes (`sol/DEPLOY.md`).

@@ -23,7 +23,7 @@ const CLOSED = { request: "3rkF9EkQtjBK46g77CgPV5cSJGRCuLuQhcQZoBGX5aTF", tape: 
 
 const idle = () => document.body.dataset.done === "1";
 
-async function open(route, tapeName, edit = null) {
+async function open(route, tapeName, edit = null, query = "cluster=devnet") {
   const { chromium } = await import(PW);
   const srv = await serve();
   const browser = await chromium.launch();
@@ -53,7 +53,7 @@ async function open(route, tapeName, edit = null) {
     if (!(key in tape)) { unrecorded.push(key.slice(0, 160)); return r.fulfill({ status: 500, body: "not in the recording" }); }
     return r.fulfill({ json: { jsonrpc: "2.0", id: req.id, result: tape[key] } });
   });
-  await page.goto(`${srv.url}?cluster=devnet#/${route}`);
+  await page.goto(`${srv.url}?${query}#/${route}`);
   await page.waitForFunction(idle, null, { timeout: LIVE ? 240000 : 60000 });
   const text = await page.textContent("main");
   const done = async () => {
@@ -245,4 +245,15 @@ test("live: the overview reads devnet and every current-layout fulfilled request
   } finally {
     await done();
   }
+});
+
+test("a devnet link naming other program ids reads devnet's own, and says it ignored them", { skip: NO_PW || (LIVE && "replay only"), timeout: 120000 }, async () => {
+  const attacker = "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR"; // any other address
+  const { page, text, unrecorded, done } = await open(`request/${CLOSED.request}`, CLOSED.tape, null, `cluster=devnet&program=${attacker}&sol=${attacker}&sentry=${attacker}`);
+  try {
+    assert.deepEqual(unrecorded, [], "every call names devnet's own programs (the recording has no other)");
+    assert.match(text, /✓ opens the secret commitment the seat signed/);
+    assert.equal(await page.inputValue("#program"), "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u");
+    assert.match(await page.textContent("#cluster-note"), /This link tried to set program=, sol=, sentry=: ignored/);
+  } finally { await done(); }
 });

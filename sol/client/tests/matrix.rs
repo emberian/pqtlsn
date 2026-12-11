@@ -374,10 +374,11 @@ impl Committer for Chain {
         let req = Address::new_from_array(statement[112..144].try_into().unwrap());
         let buf = records.concat();
         let mut w = self.w.lock().unwrap();
-        let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
-        let create = w.ix.create_buffer(p.pubkey(), req, buf.len() as u32, rent);
         let commit = w.ix.commit(p.pubkey(), req, w.seat, statement, buf.len() as u32);
-        let mut all = vec![("commit", vec![create, commit])];
+        let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
+        let mut create = w.ix.create_buffer(p.pubkey(), req, buf.len() as u32, rent);
+        create.push(commit);
+        let mut all = vec![("commit", create)];
         for (offset, bytes) in writes(&buf, if w.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES }) {
             all.push(("write", vec![w.ix.write(p.pubkey(), req, offset, bytes)]));
         }
@@ -774,7 +775,8 @@ fn backstop(chain: &Chain, c: &Combination) -> Result<Option<&'static str>, Stri
     st.submitter = p.pubkey().to_bytes();
     st.time_unix = w.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp as u64;
     let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + 64);
-    let ixs = [w.ix.create_buffer(p.pubkey(), req, 64, rent), w.ix.commit(p.pubkey(), req, w.seat, &st.to_bytes(), 64)];
+    let mut ixs = w.ix.create_buffer(p.pubkey(), req, 64, rent);
+    ixs.push(w.ix.commit(p.pubkey(), req, w.seat, &st.to_bytes(), 64));
     let sent = w.send("commit", &ixs, &p, &[]);
     let d = w.data(&req);
     let untouched = d[rq::STATE] == rq::CLAIMED && d[rq::BUFFER_LEN..rq::BUFFER_LEN + 4] == [0; 4];

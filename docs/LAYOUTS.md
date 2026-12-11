@@ -22,7 +22,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 
 ### Seat
 
-`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a request naming the seat runs its session with; fixed at `CreateSeat`). A seat of the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner take it.
+`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a request naming the seat runs its session with; fixed at `CreateSeat`), and the Jorts key and expiry it was created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so the account opens its own address after any rotation (`seat::opening`). A seat of the layout before the link key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner take it.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -38,8 +38,11 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | 160 | 128 | `LEAVES` | bitmap |
 | 288 | 1 | `BUMP` | u8 |
 | 289 | 32 | `LINK_KEY` | 32 (Keccak-256) |
+| 321 | 20 | `FIRST_PK_SEED` | 20 |
+| 341 | 20 | `FIRST_PK_ROOT` | 20 |
+| 361 | 8 | `FIRST_EXPIRY` | u64 (slot) |
 
-Length: 321 bytes.
+Length: 369 bytes.
 
 ### Request head
 

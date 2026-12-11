@@ -13,10 +13,16 @@
 //    never reused), the rest of the rent comes back. A request naming it afterwards is never
 //    released and expires; releases made before still settle to the owner.
 //
-// Query parameters prefill the form: cluster=devnet|localnet|custom, rpc= (repeatable), program=,
-// commitment=, min_seat_fee=, expiry_slots=, engine= (repeatable), server= (repeatable),
-// signer=throwaway, wallet_chain=; the registration comes from the fragment's #direct= (page.js:
-// it is a secret). Without cluster=, rpc= or program= the page is on devnet.
+// Query parameters prefill the form: cluster=devnet|mainnet|localnet|custom, rpc= (repeatable; on
+// devnet and mainnet only, whose genesis hash the endpoints must serve), commitment=, min_seat_fee=,
+// expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway, wallet_chain=; the
+// registration comes from the fragment's #direct= (page.js: it is a secret). Without cluster= or
+// rpc= the page is on devnet. A program id never comes from the address: devnet's and mainnet's
+// are built in (and the field is read-only); on localnet or a custom cluster the visitor types the
+// endpoints and the program id and confirms that it is not the project's program before anything
+// is signed, so a link alone cannot point this page's signatures at another program. Before a
+// wallet signs, the page says what: the program by full id, the visitor's writable account, the
+// most that can leave it.
 // window.seatChain exposes the same steps to a test driver.
 
 // The clusters the form offers: the ids of crates/pqtlsn-sol-wire/src/cluster.rs (devnet's also
@@ -52,6 +58,10 @@ export const CLUSTERS = {
   custom: { label: "another cluster (enter its RPC endpoints and program id)", rpc: [], program: "", wallet: "solana:localnet", airdrop: true },
 };
 
+/** The seat account's length and its key record's (explorer/layouts.json seat.len and
+ *  seat_consts.KEY_LEN; explorer/test/sources.test.mjs checks): the rent a CreateSeat takes. */
+export const SEAT_LEN = 369, KEY_RECORD_LEN = 8;
+
 export async function start({ makeSeat, showEvent, status, finish, load, q, direct, $ }) {
   const sol = await load("solana.js");
   const { releaseAndOpen } = await load("release.js");
@@ -73,13 +83,19 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   box.append(el("h2", {}, "Chain-ordered session"));
   const clusterSel = el("select", { id: "cluster" });
   for (const [k, c] of Object.entries(CLUSTERS)) clusterSel.append(el("option", { value: k, textContent: c.label }));
-  clusterSel.value = q.get("cluster") || (q.has("rpc") || q.has("program") ? "custom" : "devnet");
+  clusterSel.value = q.get("cluster") || (q.has("rpc") ? "custom" : "devnet");
   if (!CLUSTERS[clusterSel.value]) throw new Error(`cluster=${q.get("cluster")}: one of ${Object.keys(CLUSTERS).join(", ")}`);
   box.append(el("label", { htmlFor: "cluster" }, "Cluster", clusterSel));
   const clusterP = line("chain-cluster");
   const ackBox = el("input", { type: "checkbox", id: "mainnet-ack" });
-  const rpcIn = field("RPC endpoints (yours, not the prover's; comma-separated, distinct hosts)", "rpc", q.getAll("rpc").join(", "), "https://… (a public endpoint may answer HTTP 429 when busy: the page waits and asks again), or a validator on this machine, http://127.0.0.1:8899");
-  const programIn = field("Program id", "program", q.get("program"));
+  const rpcIn = field("RPC endpoints (yours, not the prover's; comma-separated, distinct hosts)", "rpc", "", "https://… (a public endpoint may answer HTTP 429 when busy: the page waits and asks again), or a validator on this machine, http://127.0.0.1:8899");
+  const programIn = field("Program id", "program", "");
+  // A custom program: typed by the visitor (never from the address) and confirmed as not the project's.
+  const customAck = el("input", { type: "checkbox", id: "custom-ack" });
+  const customP = el("p", { id: "chain-custom", className: "custom hidden" }, el("b", { textContent: "NOT the project's program. " }),
+    "On this cluster the page knows no program: type the endpoints and the program id yourself, from someone you trust. ",
+    el("label", {}, customAck, " I typed this program id myself; it is not the project's, and I trust its deployer with what my key signs to it."));
+  box.append(customP);
   const regIn = field("Prover's WebRTC Direct registration (hex, a secret)", "registration", direct);
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
   const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
@@ -129,10 +145,15 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
       g.className = "warn";
     }
   }
+  // A named cluster (one with a genesis hash) has its program built in; any other is custom.
+  const named = () => !!cluster().genesis;
   function fillCluster() {
     const c = cluster();
-    rpcIn.value = q.has("rpc") && clusterSel.value === "custom" ? q.getAll("rpc").join(", ") : c.rpc.join(", ");
-    programIn.value = q.get("program") && clusterSel.value === "custom" ? q.get("program") : c.program;
+    rpcIn.value = q.has("rpc") && named() ? q.getAll("rpc").join(", ") : c.rpc.join(", ");
+    programIn.value = named() ? c.program : "";
+    programIn.readOnly = named();
+    customP.classList.toggle("hidden", named());
+    customAck.checked = false;
     if (airdropBtn) airdropBtn.hidden = !c.airdrop;
     state.signer = null;
     signerP.textContent = "";
@@ -181,11 +202,38 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     const c = cluster();
     if (c.notice && !c.program) throw new Error("sol-pqtlsn is not deployed on mainnet yet: nothing is sent");
     if (c.notice && !ackBox.checked) throw new Error("accept the mainnet notice first");
+    programGuard([]);
   }
-  async function sendTx(what, ixs) {
+  // Every program a transaction names is this cluster's: the built-in one, or the one the visitor
+  // typed and confirmed. A wallet signs only after the visitor reads what (`most`: words for the most
+  // that can leave their key); a throwaway key made in this tab holds nothing of theirs.
+  function programGuard(ixs) {
+    const c = cluster();
+    if (named() && sol.b58encode(program()) !== c.program) throw new Error(`the program is ${clusterSel.value}'s own, ${c.program || "none yet"}`);
+    if (!named() && !customAck.checked) throw new Error("confirm that the program id you typed is not the project's (the box under the cluster)");
+    for (const ix of ixs) if (sol.b58encode(ix.program) !== sol.b58encode(program())) throw new Error(`refusing to sign for program ${sol.b58encode(ix.program)}: not this cluster's ${sol.b58encode(program())}`);
+  }
+  function confirmSigning(what, ixs, most, s) {
+    if (s.kind === "throwaway") return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const d = el("dialog", { id: "sign-summary", className: named() ? "" : "custom" },
+        el("h3", { textContent: `Your wallet will be asked to sign: ${what}` }),
+        named() ? "" : el("p", { className: "warn", textContent: "A program you typed, not the project's: whatever it does with your signature is its own." }),
+        el("p", {}, "program: ", el("span", { className: "hash", textContent: sol.b58encode(program()) }), ` (${named() ? `sol-pqtlsn, ${clusterSel.value}'s, built into this page` : "typed by you"})`),
+        el("p", {}, "your account it may change: ", el("span", { className: "hash", textContent: sol.b58encode(s.publicKey) }), " (fee payer)"),
+        el("p", {}, el("b", { textContent: `The most that can leave it: ${most}` })),
+        el("button", { id: "sign-ok", textContent: "Ask my wallet to sign", onclick: () => { d.close(); d.remove(); resolve(); } }), " ",
+        el("button", { id: "sign-cancel", textContent: "Cancel", onclick: () => { d.close(); d.remove(); reject(new Error("you declined: nothing was signed")); } }));
+      document.body.append(d);
+      d.showModal();
+    });
+  }
+  async function sendTx(what, ixs, most) {
     mainnetGuard();
+    programGuard(ixs);
     await genesis();
     const s = await signer();
+    if (most) await confirmSigning(what, ixs, most, s);
     const r = await sol.send(url(endpoints()[0]), s, ixs);
     state.txs.push({ what, ...r });
     note(`${what}: ${r.signature} (slot ${r.slot}, ${r.bytes} B)`);
@@ -202,6 +250,12 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
       await new Promise((r) => setTimeout(r, 500));
     }
     note(`airdrop: ${await sol.balance(e, s.publicKey)} lamports`);
+  }
+
+  async function rentWords(words, lens) {
+    let lamports = 5000;
+    for (const n of lens) lamports += Number(await sol.rpc(url(endpoints()[0]), "getMinimumBalanceForRentExemption", [n]));
+    return `${(lamports / 1e9).toFixed(6)} SOL: ${words}`;
   }
 
   async function createSeat() {
@@ -225,7 +279,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
         { key: sol.SYSTEM_PROGRAM, signer: false, writable: false },
       ],
       data: sol.unhex(data),
-    }]);
+    }], await rentWords("the seat account's rent and its key record's (the seat's comes back when you close it), and the fee", [SEAT_LEN, KEY_RECORD_LEN]));
     state.seatAddress = address;
     state.expiry = expiry;
     seatP.textContent = `This tab's seat account: ${sol.b58encode(address)} (expires at slot ${expiry}). A requester names this seat; the seat serves only such a request.`;
@@ -262,6 +316,9 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     mainnetGuard();
     if (!state.seatAddress) throw new Error("create the seat first");
     if (!regIn.value.trim()) throw new Error("the prover's registration is needed");
+    // The releases this session sends are signed as they come, without asking again: they are said
+    // here, once.
+    await confirmSigning("Release (and Open) transactions for each request this seat serves, as they come", [], "a fee of 5,000 lamports per signature on each; nothing else (a release names the request and this seat, and pays you any seat fee)", await signer());
     const args = [
       ...endpoints().map((e) => `rpc=${e}`),
       `program=${sol.b58encode(program())}`,
@@ -287,7 +344,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
       program: program(),
       keys: [{ key: s.publicKey, signer: true, writable: true }, { key: state.seatAddress, signer: false, writable: true }],
       data: Uint8Array.of(35),
-    }]);
+    }], "the fee (5,000 lamports); the seat's rent comes back to you");
     seatP.textContent += " Closed.";
     status("seat closed");
   }

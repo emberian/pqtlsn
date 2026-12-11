@@ -567,6 +567,75 @@ pub fn connect_prover_link_with(
     connect_prover_on(cfg, policy, LinkStream::new(link), identity, submitter, seat)
 }
 
+/// The prover's side when its seat dials it (a browser tab over WebRTC Direct, WebTransport or
+/// wss): the session on the first link `accept` hands over whose far end is the seat `seat` names
+/// and proves it, hello and sealed links ([`Session::setup`]) done; the caller then runs
+/// [`Session::preprocess`]. `accept` waits at most the given time for the next link and returns it
+/// with what the caller keeps alive beside it (its admission permit), handed back with the
+/// session.
+///
+/// Every link before it that fails (presents another key, [`NOT_THE_SEAT`]; refuses; stays silent;
+/// cannot prove the key it presents) is that link's failure, reported to `refused`, and the prover
+/// goes on waiting for its seat until `until` (review V4, 2026-12-11: the first link to open used
+/// to be the attempt, so whoever could open one first ended it). Each link's hello runs on its own
+/// thread, so a link that stays silent holds nothing but itself up to [`PROVER_HELLO`]. A link is
+/// taken only after its far end proved the seat's key, and each hello has its own session id, so
+/// nothing a refused link was sent (under chain order: the prover's and the submitter's
+/// signatures on a session id naming the seat's key and that link's nonces) serves on another.
+/// Links are taken while `until` has not passed; a hello in flight then may still finish. The
+/// error is the last link's, or a timeout if none opened.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_prover_first<T: Send + 'static>(
+    cfg: Config,
+    policy: FlightPolicy,
+    mut accept: impl FnMut(Duration) -> Option<(Box<dyn Link>, T)>,
+    until: Instant,
+    mut identity: impl FnMut() -> mldsa::SigningKey,
+    submitter: Option<[u8; 32]>,
+    seat: SeatKey,
+    mut refused: impl FnMut(&MpcError),
+) -> Result<(Session, T)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (mut pending, mut last) = (0usize, None);
+    let step = Duration::from_millis(50);
+    loop {
+        while let Ok(r) = rx.try_recv() {
+            pending -= 1;
+            match r {
+                Ok(won) => return Ok(won),
+                Err(e) => {
+                    refused(&e);
+                    last = Some(e);
+                }
+            }
+        }
+        if Instant::now() < until {
+            if let Some((link, keep)) = accept(step) {
+                let (tx, policy, id) = (tx.clone(), policy.clone(), identity());
+                pending += 1;
+                std::thread::spawn(move || {
+                    let r = connect_prover_link_with(cfg, policy, link, id, submitter, seat).and_then(|mut s| {
+                        s.setup()?;
+                        Ok((s, keep))
+                    });
+                    let _ = tx.send(r);
+                });
+            }
+        } else if pending == 0 {
+            return Err(last.unwrap_or(MpcError::Refused("no seat connected in time")));
+        } else if let Ok(r) = rx.recv_timeout(step) {
+            pending -= 1;
+            match r {
+                Ok(won) => return Ok(won),
+                Err(e) => {
+                    refused(&e);
+                    last = Some(e);
+                }
+            }
+        }
+    }
+}
+
 /// Why a prover ends a hello whose far end presents another key than its seat's ([`SeatKey`]).
 pub const NOT_THE_SEAT: &str = "the far end of the link presents another link key than the seat's: it is not the seat this session names";
 
@@ -910,6 +979,12 @@ pub struct NotaryLimits {
     /// preprocessing, key share and garbled stages are made before a request exists.
     /// Default: none, and such a hello is refused.
     pub prepared: Option<Prepared>,
+    /// What runs this seat. What a seat of that kind does not serve of a session is the table's
+    /// rule ([`pqtlsn_sol_wire::combos::seat_serves`]), refused at the hello with the table's
+    /// message before any switch above is read. A tab has no switches: everything it refuses of
+    /// a session's shape it refuses this way. Default: a daemon, which the table lets serve
+    /// every session, less what its operator leaves switched off.
+    pub kind: pqtlsn_sol_wire::combos::SeatKind,
 }
 
 /// What a seat allows of prepared sessions. A session bound at its hello costs the seat nothing
@@ -1097,6 +1172,7 @@ impl Default for NotaryLimits {
             proved_tail: false,
             prover_tail: false,
             prepared: None,
+            kind: pqtlsn_sol_wire::combos::SeatKind::Daemon,
         }
     }
 }
@@ -1128,6 +1204,11 @@ pub(crate) fn check_hello(
 fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[u8]) -> std::result::Result<(), &'static [u8]> {
     cfg.check_parameters().map_err(|_| &b"invalid configuration"[..])?;
     if let Some(rule) = cfg.refused_by() {
+        return Err(rule.name().as_bytes());
+    }
+    // What a seat of this kind serves of the session is the table's too; after it come this
+    // seat's own switches and lists, which are its operator's and not combinations.
+    if let Err(rule) = pqtlsn_sol_wire::combos::seat_serves(&cfg.axes(), notary.limits.kind) {
         return Err(rule.name().as_bytes());
     }
     if !notary.engines.contains(&cfg.engine) {
@@ -1176,6 +1257,12 @@ fn check_prepare(
     digest: &[u8; 32],
     server_name: &str,
 ) -> std::result::Result<u8, &'static [u8]> {
+    // A kind of seat that holds no prepared session says so by the table's rule, not a switch.
+    if cfg.refused_by().is_none() {
+        if let Err(rule) = pqtlsn_sol_wire::combos::seat_serves(&cfg.axes(), notary.limits.kind) {
+            return Err(rule.name().as_bytes());
+        }
+    }
     let Some(prepared) = &notary.limits.prepared else { return Err(b"prepare not served") };
     if cfg.context != [0; 32] || !server_name.is_empty() || cfg.response_check != crate::session::ResponseCheck::Off {
         return Err(b"prepared for a request");
@@ -2299,6 +2386,48 @@ mod tests {
             identity: std::sync::Arc::new(mldsa::SigningKey::from_seed(&[1; 32])),
             limits,
         }
+    }
+
+    /// A seat that is a browser tab ([`NotaryLimits::kind`]) refuses what the table says no tab
+    /// serves by the table's rule, at a hello and at a prepared hello, whatever its switches say,
+    /// and the prover reports the rule's message. What the table lets a tab serve it serves; a
+    /// daemon with the same switches serves all of it.
+    #[test]
+    fn a_tab_refuses_what_the_table_says_no_tab_serves() {
+        use pqtlsn_sol_wire::combos::{Rule, SeatKind};
+        // Every switch on: only the kind of seat is left to refuse.
+        let limits = |kind| NotaryLimits {
+            kind,
+            split_hybrid: true,
+            proved_tail: true,
+            prover_tail: true,
+            hold_connection: Some(Upstream::Port(443)),
+            prepared: Some(Prepared { puzzle_bits: 6, ..Prepared::new(1, 1, Duration::from_secs(30)) }),
+            ..NotaryLimits::default()
+        };
+        let (tab, daemon) = (served(limits(SeatKind::Browser)), served(limits(SeatKind::Daemon)));
+        let base = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        assert!(check_hello(&tab, &base, 1, b"k", "a.test").is_ok());
+        let proved_tail = |c: &mut Config| {
+            c.engine = Engine::Asymmetric;
+            c.request_split = RequestSplit::ProvedTail { ask_server: true };
+        };
+        let cases: [(&dyn Fn(&mut Config), Rule); 3] = [
+            (&proved_tail, Rule::BrowserTail),
+            (&|c| c.key_exchange = KeyExchange::SplitHybrid, Rule::BrowserSplitHybrid),
+            (&|c| c.wire_seat = Some(1), Rule::BrowserConnection),
+        ];
+        for (change, rule) in cases {
+            let mut c = base;
+            change(&mut c);
+            assert_eq!(check_hello(&tab, &c, 1, b"k", "a.test").err(), Some(rule.name().as_bytes()), "{rule:?}");
+            assert_eq!(refusal_reason(rule.name().as_bytes()), rule.why(), "the prover reports the table's message");
+            assert!(check_hello(&daemon, &c, 1, b"k", "a.test").is_ok(), "{rule:?}: a daemon's switch, on here");
+        }
+        // A prepared hello: a tab holds none, by the rule; the daemon, by its switch, does.
+        let late = prepared_config(asymmetric());
+        assert_eq!(check_prepare(&tab, &late, b"k", &[7; 32], "").err(), Some(Rule::BrowserPrepared.name().as_bytes()));
+        assert_eq!(check_prepare(&daemon, &late, b"k", &[7; 32], "").ok(), Some(6));
     }
 
     /// A configuration the notary's policy does not allow is refused at the hello with the verdict

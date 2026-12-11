@@ -310,7 +310,9 @@ fn accounts(out: &mut String) {
         "Seat",
         "`pqtlsn_sol_wire::account::seat`: who created it and is paid its fees, its Jorts Everyday80 key, which \
          leaves of that key signed on-chain, and the Keccak-256 of its ML-DSA-87 link key (the one key a prover of a \
-         request naming the seat runs its session with; fixed at `CreateSeat`). A seat of the layout before the link \
+         request naming the seat runs its session with; fixed at `CreateSeat`), and the Jorts key and expiry it was \
+         created with (`FIRST_*`): with the owner, genesis and link key, everything its address was derived from, so \
+         the account opens its own address after any rotation (`seat::opening`). A seat of the layout before the link \
          key (`PQSLSEA1`, 289 bytes) is retired: only its owner's `CloseSeat` and a settlement's read of its owner \
          take it.",
         vec![
@@ -326,6 +328,9 @@ fn accounts(out: &mut String) {
             f("LEAVES", st::LEAVES, jorts::LEAVES / 8, "bitmap"),
             f("BUMP", st::BUMP, 1, "u8"),
             f("LINK_KEY", st::LINK_KEY, 32, "32 (Keccak-256)"),
+            f("FIRST_PK_SEED", st::FIRST_PK_SEED, 20, "20"),
+            f("FIRST_PK_ROOT", st::FIRST_PK_ROOT, 20, "20"),
+            f("FIRST_EXPIRY", st::FIRST_EXPIRY, 8, "u64 (slot)"),
         ],
         st::LEN,
     );

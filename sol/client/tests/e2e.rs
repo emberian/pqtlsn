@@ -406,17 +406,23 @@ impl World {
     fn commit_by(&mut self, req: Address, s: &canned::Session, p: &Keypair) -> Result<u64, String> {
         let buf = s.buffer();
         let ix = self.ix.commit(p.pubkey(), req, self.seat, &s.statement.to_bytes(), buf.len() as u32);
-        let create = self.create_buffer(req, buf.len(), p);
-        let cu = self.send("commit", &[create, ix], &[p])?;
+        let cu = self.send("commit", &self.with_buffer(req, buf.len(), p, ix), &[p])?;
         self.upload(req, &buf, p)?;
         self.seal(req, s, p)?;
         Ok(cu)
     }
 
-    /// `CreateAccountWithSeed` of `req`'s buffer for `len` response bytes, funded by `p`.
-    fn create_buffer(&self, req: Address, len: usize, p: &Keypair) -> Instruction {
+    /// The creation of `req`'s buffer for `len` response bytes, funded by `p` ([`Ix::create_buffer`]).
+    fn create_buffer(&self, req: Address, len: usize, p: &Keypair) -> Vec<Instruction> {
         let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + len);
         self.ix.create_buffer(p.pubkey(), req, len as u32, rent)
+    }
+
+    /// [`World::create_buffer`], then `commit`: one transaction.
+    fn with_buffer(&self, req: Address, len: usize, p: &Keypair, commit: Instruction) -> Vec<Instruction> {
+        let mut ixs = self.create_buffer(req, len, p);
+        ixs.push(commit);
+        ixs
     }
 
     /// The buffer `req` recorded at `Commit`.
@@ -805,8 +811,7 @@ fn the_upload_is_the_commitment_sealed_once_whole_and_opened_by_anyone() {
     let p = w.prover.insecure_clone();
     let buf = s.buffer();
     let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
-    let create = w.create_buffer(req, buf.len(), &p);
-    w.send("commit", &[create, ix], &[&p]).unwrap();
+    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
     assert_eq!(w.state(&req), rq::CLAIMED, "committed to a statement, not yet sealed");
     let mut bad = buf.clone();
     bad[s.records[0].len() + 2] = 0x01;
@@ -1144,8 +1149,7 @@ fn commit_refusals() {
     let p = w.prover.insecure_clone();
     let buf = good.buffer();
     let ix = w.ix.commit(p.pubkey(), req, w.seat, &good.statement.to_bytes(), buf.len() as u32);
-    let create = w.create_buffer(req, buf.len(), &p);
-    w.send("commit", &[create, ix], &[&p]).unwrap();
+    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
     let d = w.data(&req);
     assert_eq!(d[rq::PAD..rq::PAD + 32], [0; 32], "no pad before the seal");
     assert_eq!(d[rq::PAD_COMMIT..rq::PAD_COMMIT + 32], good.statement.pad_commit, "the pad commitment, from the statement");
@@ -1406,6 +1410,11 @@ fn rotation_replaces_a_seats_root_and_logs_it() {
     w.send("rotate", &[rot], &[]).unwrap();
     assert_eq!(w.data(&record), pqtlsn_sol_wire::account::key::MAGIC);
     assert_eq!(pqtlsn_sol_wire::account::seat::link_key(&w.data(&w.seat)), Some(LINK_KEY), "a rotation keeps the link key");
+    let d = w.data(&w.seat);
+    let st = |a: usize, n: usize| d[a..a + n].to_vec();
+    use pqtlsn_sol_wire::account::seat as seat_layout;
+    assert_ne!(st(seat_layout::PK_SEED, 40), st(seat_layout::FIRST_PK_SEED, 40), "the current key is the new one");
+    assert!(opens_its_own_address(&w), "a rotated seat still opens its address from its own bytes");
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "rotation event logged: {:?}", w.last_logs);
     // The replayed rotation is refused (the epoch moved).
     assert!(w.send("rotate", &[w.ix.rotate_seat_root(w.payer.pubkey(), w.seat, &new_pk, exp, &sig)], &[]).is_err());
@@ -1475,6 +1484,17 @@ fn a_key_is_accepted_once_so_a_leaf_never_signs_twice() {
     w.send("create_seat", &[w.ix.create_seat(owner.pubkey(), &GENESIS, &fresh, SEAT_EXPIRY, &LINK_KEY)], &[&owner]).unwrap();
 }
 
+/// Whether the seat account's own bytes (`seat::opening`: genesis, first Jorts key and expiry, link
+/// key) and owner derive its address under the program: what a prover checks before it takes the
+/// link key (`pqtlsn_mpc::chain::opened_link_key`).
+fn opens_its_own_address(w: &World) -> bool {
+    use pqtlsn_sol_wire::account::seat as st;
+    let d = w.data(&w.seat);
+    let owner: [u8; 32] = d[st::OWNER..st::OWNER + 32].try_into().unwrap();
+    let digest = st::digest(&Keccak256, &owner, &st::opening(&d).expect("a live seat")).unwrap();
+    Address::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &w.program).0 == w.seat
+}
+
 /// Review K3 (Kimi, program): `ExpireSeat` ends the key in its own slot, so the expired key can
 /// neither release nor rotate itself a new expiry in the rest of that slot.
 #[test]
@@ -1523,6 +1543,7 @@ fn an_expired_seat_cannot_release() {
     let owner = w.seat_owner.insecure_clone();
     w.send("expire_seat", &[w.ix.expire_seat(owner.pubkey(), w.seat)], &[&owner]).unwrap();
     assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "expiry event logged");
+    assert!(opens_its_own_address(&w), "a seat whose expiry was lowered still opens its address from its own bytes");
     let (slot, _) = w.now();
     w.svm.warp_to_slot(slot + 1);
     assert!(w.release(req, &s, 31).is_err(), "expired seat");
@@ -2081,6 +2102,53 @@ fn a_closed_seat_cannot_come_back_at_its_address() {
     assert!(w.create_self(92, &price_query()).is_err());
 }
 
+/// Kimi money F1: a buffer's address is known as soon as its request is claimed, and anyone may
+/// send lamports to it first (at least the rent of an empty account, which a new account must
+/// hold). `CreateAccountWithSeed` refuses an address holding any, which held the request until its
+/// deadline; the stock creation (a transfer of the rent and `AllocateWithSeed`) takes the address
+/// as it finds it, and the gift stays in the buffer, the submitter's at `CloseBuffer`.
+#[test]
+fn lamports_sent_to_a_buffer_before_it_exists_do_not_stop_the_commit() {
+    let mut w = World::new();
+    let spec = canned::Spec::new(&http("{\"data\":{\"price\":7}}"));
+    let p = w.prover.insecure_clone();
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 10_000_000_000).unwrap();
+    let least = w.svm.minimum_balance_for_rent_exemption(0);
+    for (nonce, gift) in [(311u64, least), (312, 1_000_000_000)] {
+        let req = w.create_request(nonce, &price_query());
+        let sats = [nonce as u8; 32];
+        let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&spec, &sats));
+        let buf = s.buffer();
+        let at = w.ix.pdas.buffer(&p.pubkey(), &req);
+        let mut d = 2u32.to_le_bytes().to_vec();
+        d.extend(gift.to_le_bytes());
+        let to = vec![AccountMeta::new(stranger.pubkey(), true), AccountMeta::new(at, false)];
+        w.send("prefund", &[Instruction { program_id: pqtlsn_sol_client::SYSTEM, accounts: to, data: d }], &[&stranger]).unwrap();
+        // What the client sent before: `CreateAccountWithSeed`, refused on a funded address.
+        let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + buf.len());
+        let seed = pqtlsn_sol_client::buffer_seed(&req);
+        let mut d = 3u32.to_le_bytes().to_vec();
+        d.extend(p.pubkey().as_ref());
+        d.extend((seed.len() as u64).to_le_bytes());
+        d.extend(seed.as_bytes());
+        d.extend(rent.to_le_bytes());
+        d.extend(((rq::BUFFER_HEAD + buf.len()) as u64).to_le_bytes());
+        d.extend(w.ix.pdas.program.as_ref());
+        let to = vec![AccountMeta::new(p.pubkey(), true), AccountMeta::new(at, false)];
+        let old = Instruction { program_id: pqtlsn_sol_client::SYSTEM, accounts: to, data: d };
+        let commit = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
+        let e = w.send("create_with_seed_and_commit", &[old, commit], &[&p]).unwrap_err();
+        assert!(e.contains("AccountAlreadyInUse") || e.contains("already in use"), "gift {gift}: {e}");
+        w.commit_by(req, &s, &p).unwrap();
+        assert_eq!(w.state(&req), rq::COMMITTED, "gift {gift}: committed and sealed");
+        assert_eq!(w.buffer_of(req), at);
+        let acct = w.svm.get_account(&at).unwrap();
+        assert_eq!((acct.owner, acct.data.len()), (w.ix.pdas.program, rq::BUFFER_HEAD + buf.len()));
+        assert_eq!(acct.lamports, rent + gift, "gift {gift}: the submitter's rent and the gift");
+    }
+}
+
 /// A buffer is claimed only by a request it was made for: `Commit` takes only the account at
 /// `create_with_seed(submitter, buffer_seed(request), program)`, so a buffer its prover created in
 /// a transaction of its own cannot be claimed by another request's commitment (whose submitter
@@ -2096,7 +2164,7 @@ fn a_buffer_made_for_one_request_cannot_be_claimed_by_another() {
     let buf = s.buffer();
     let p = w.prover.insecure_clone();
     let create = w.create_buffer(victim, buf.len(), &p);
-    w.send("create_buffer", &[create], &[&p]).unwrap();
+    w.send("create_buffer", &create, &[&p]).unwrap();
     let victims_buffer = w.ix.pdas.buffer(&p.pubkey(), &victim);
     // The attacker: its own self-proving request, committed with the victim's buffer.
     let attacker = w.requester.insecure_clone();
@@ -2129,8 +2197,7 @@ fn a_claim_that_lapses_unsealed_reopens_and_its_buffer_goes_back() {
     let p = w.prover.insecure_clone();
     let buf = s.buffer();
     let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
-    let create = w.create_buffer(req, buf.len(), &p);
-    w.send("commit", &[create, ix], &[&p]).unwrap();
+    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
     w.send_paid("write", &[w.ix.write(p.pubkey(), req, 0, &buf[..22])], &p, &[]).unwrap();
     let orphan = w.buffer_of(req);
     assert!(w.settle(req).is_err(), "inside the window");
@@ -2558,6 +2625,46 @@ fn a_fact_concludes_only_on_the_value_the_submitter_posted() {
     assert_eq!(paid, (0, SEAT_FEE, BUILDER_ON_SEAT));
 }
 
+/// Kimi money F4: `CreateRequest` refuses a fact whose queries the fact protocol could never
+/// serve (the seat refuses it only after the session, and the escrow waited for the deadline): a
+/// decimal predicate over a string or a byte range, a digest over a number, a subject that is not
+/// a member of the value's object. The servable shapes are created.
+#[test]
+fn a_fact_the_protocol_cannot_serve_is_not_created() {
+    use pqtlsn_sol_extract::{TYPE_BOOL, TYPE_STRING};
+    use pqtlsn_sol_wire::fact::{FactPolicy, AT_LEAST, KECCAK256};
+    let mut w = World::new();
+    w.v1 = true;
+    let json = |path: &[&[u8]], ty| {
+        let segs: Vec<Seg> = path.iter().map(|k| Seg::Key(k)).collect();
+        Query::json(b"application/json", &segs, ty, 1 << 20, true).unwrap()
+    };
+    let at_least = FactPolicy::new(AT_LEAST, b"1000").unwrap();
+    let digest = FactPolicy::new(KECCAK256, &[7; 32]).unwrap();
+    let number = json(&[b"data", b"balance"], TYPE_NUMBER);
+    let string = json(&[b"data", b"memo"], TYPE_STRING);
+    let range = Query::byte_range(b"application/json", 0, 4, 1 << 20, true).unwrap();
+    let owner = json(&[b"data", b"owner"], TYPE_STRING);
+    let cases: [(&str, FactPolicy, Vec<u8>, bool); 9] = [
+        ("decimal over a number", at_least, number.encode().to_vec(), true),
+        ("decimal over a string", at_least, string.encode().to_vec(), false),
+        ("decimal over a byte range", at_least, range.encode().to_vec(), false),
+        ("decimal over a boolean", at_least, json(&[b"data", b"ok"], TYPE_BOOL).encode().to_vec(), false),
+        ("digest over a string", digest, string.encode().to_vec(), true),
+        ("digest over a number", digest, number.encode().to_vec(), false),
+        ("subject in the value's object", at_least.with_subject(), [number.encode(), owner.encode()].concat(), true),
+        ("subject in another object", at_least.with_subject(), [number.encode(), json(&[b"other", b"owner"], TYPE_STRING).encode()].concat(), false),
+        ("subject the value itself", at_least.with_subject(), [number.encode(), number.encode()].concat(), false),
+    ];
+    for (i, (what, policy, q, servable)) in cases.into_iter().enumerate() {
+        let r = create_with_queries(&mut w, 190 + i as u64, rq::SHAPE_JOINT, rq::DISCLOSE_FACT, policy.to_bytes(), &q);
+        match (servable, r) {
+            (true, r) => assert!(r.is_ok(), "{what}: {r:?}"),
+            (false, r) => assert!(r.as_ref().is_err_and(|e| e.contains("Custom(26)")), "{what}: {r:?}"),
+        }
+    }
+}
+
 /// C12, a fact bound to its subject (design v4 §3.4): a policy with the subject flag needs exactly
 /// two queries at creation (the value, then a member of the same object naming the account); the
 /// post must carry a subject; a release over a fact with another subject or date is refused; the
@@ -2672,8 +2779,7 @@ fn a_seal_on_the_deadline_slot_is_refused() {
         w.svm.warp_to_slot(deadline - 2);
         let buf = s.buffer();
         let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
-        let create = w.create_buffer(req, buf.len(), &p);
-        w.send("commit", &[create, ix], &[&p]).unwrap();
+        w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
         w.upload(req, &buf, &p).unwrap();
         w.svm.warp_to_slot(if at_deadline { deadline } else { deadline - 1 });
         let r = w.seal(req, &s, &p);
@@ -2919,8 +3025,7 @@ fn the_client_closes_the_orphan_of_a_reopened_request() {
     let p = w.prover.insecure_clone();
     let buf = s.buffer();
     let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
-    let create = w.create_buffer(req, buf.len(), &p);
-    w.send("commit", &[create, ix], &[&p]).unwrap();
+    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
     let orphan = w.buffer_of(req);
     let recorded = w.ix.close_buffer_for(req, &w.data(&req), None, w.payer.pubkey()).unwrap();
     assert_eq!(recorded.accounts[1].pubkey, orphan, "the recorded submitter's buffer");
@@ -3357,6 +3462,43 @@ fn requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade() 
     }
 }
 
+/// Kimi money F2: the DREGG mint is the build's (`SOL_PQTLSN_DREGG_MINT`), not stored per request,
+/// so an in-place upgrade to a build with another mint (`SOL_PQTLSN_OTHER_MINT_SO`, the devnet test
+/// mint's) freezes a funded escrow: `Settle` and `CloseRequest` refuse, the escrow untouched, until
+/// a build with the old mint runs again. `sol/mainnet.py mints`, which preflight runs against the
+/// deployed program, refuses that upgrade from the two binaries before it is made.
+#[test]
+fn an_upgrade_to_another_mint_freezes_funded_escrows_and_the_preflight_refuses_it() {
+    let other = upgrade_so("SOL_PQTLSN_OTHER_MINT_SO", "pqtlsn_sol_program_other_mint.so");
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mainnet.py");
+    let mints = |running: &PathBuf, new: &PathBuf| {
+        let mut c = std::process::Command::new("python3");
+        c.env("PYTHONDONTWRITEBYTECODE", "1").arg(&script).arg("mints").arg(running).arg(new);
+        c.output().unwrap().status.success()
+    };
+    assert!(mints(&so_path(), &so_path()), "the same mint");
+    assert!(!mints(&so_path(), &other), "the preflight refuses another mint");
+
+    let mut w = World::new();
+    let spec = canned::Spec::new(&http(&body_of(300)));
+    let fulfilled = happy(&mut w, 1, &spec);
+    let escrow = w.ix.pdas.escrow(&fulfilled);
+    assert_eq!(w.balance(&escrow), ESCROWED);
+    // The upgrade made anyway: nothing pays out or closes.
+    w.svm.add_program_from_file(w.program, &other).unwrap();
+    let e = w.settle(fulfilled).unwrap_err();
+    assert!(e.contains("InvalidAccountData") || e.contains("Custom("), "{e}");
+    assert_eq!((w.data(&fulfilled)[rq::SETTLED], w.balance(&escrow)), (0, ESCROWED), "frozen, not paid");
+    let r = w.requester.insecure_clone();
+    let (payer, rt) = (w.payer.pubkey(), w.requester_token);
+    assert!(w.send("close", &[w.ix.close_request(r.pubkey(), fulfilled, rt, payer)], &[&r]).is_err(), "nor closed");
+    // A build with the old mint again: settled as it would have been.
+    w.svm.add_program_from_file(w.program, so_path()).unwrap();
+    let p0 = w.balance(&w.prover_token);
+    w.settle(fulfilled).unwrap();
+    assert_eq!((w.balance(&escrow), w.balance(&w.prover_token) - p0), (0, PROVER_FEE));
+}
+
 /// The builders' wallet of the build at `upgrade/pqtlsn_sol_program_other_builder.so`
 /// (`SOL_PQTLSN_BUILDER` at its build): `[0xb2; 32]`.
 const OTHER_BUILDER: &str = "D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq";
@@ -3457,8 +3599,7 @@ fn a_seal_names_its_records_so_a_dropped_write_is_refused_not_sealed() {
     let p = w.prover.insecure_clone();
     let buf = s.buffer();
     let ix = w.ix.commit(p.pubkey(), req, w.seat, &s.statement.to_bytes(), buf.len() as u32);
-    let create = w.create_buffer(req, buf.len(), &p);
-    w.send("commit", &[create, ix], &[&p]).unwrap();
+    w.send("commit", &w.with_buffer(req, buf.len(), &p, ix), &[&p]).unwrap();
     let ws = writes(&buf, if w.v1 { WRITE_BYTES_V1 } else { WRITE_BYTES });
     // A write inside a record: the buffer without it still tiles (only a tag fails), so nothing
     // but `R` tells it from the records.
@@ -3672,6 +3813,34 @@ fn the_bond_returns_on_expiry_unopened_settlement_and_a_lapsed_claim() {
     assert_eq!((p1 - w.balance(&w.prover_token), w.balance(&escrow)), (BOND, ESCROWED + BOND));
 }
 
+/// Kimi money F3: under the check with no seat fee the bond is zero, and a lapsed claimant holding
+/// no DREGG account does not hold up the stock replacement claim (`claim_for`), which names the
+/// lapsed key's associated account whether it exists or not.
+#[test]
+fn a_zero_bond_lapsed_claim_needs_no_token_account_to_be_replaced() {
+    let mut w = World::new();
+    let (q, tpl) = (price_query().encode(), template_bytes());
+    let terms = pqtlsn_sol_wire::ix::CreateRequest {
+        check: rq::CHECK_TAGS | rq::CHECK_CLOSE,
+        seat_fee: 0,
+        ..w.pool_terms(504, &q, &tpl, DEADLINE_IN, CLAIM_WINDOW)
+    };
+    let req = w.create(&terms).unwrap();
+    assert_eq!(rq::bond(&w.data(&req)), Some(0));
+    let ghost = Keypair::new();
+    w.svm.airdrop(&ghost.pubkey(), 1_000_000_000).unwrap();
+    let ix = w.ix.claim_for(ghost.pubkey(), req, &w.data(&req)).unwrap();
+    w.send("claim", &[ix], &[&ghost]).unwrap();
+    assert_eq!(rq::bond_posted(&w.data(&req)), Some(true));
+    w.svm.warp_to_slot(w.now().0 + CLAIM_WINDOW + 1);
+    let p = w.prover.insecure_clone();
+    let ix = w.ix.claim_for(p.pubkey(), req, &w.data(&req)).unwrap();
+    assert!(w.svm.get_account(&ix.accounts[6].pubkey).is_none(), "the lapsed key has no DREGG account");
+    w.send("claim", &[ix], &[&p]).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32]), (rq::CLAIMED, p.pubkey().as_ref()));
+}
+
 /// The check's policy is fixed at creation and is one the table takes (`combos::request`); a
 /// self-proving requester posts no bond, and a FAULTED request of its own pays as NO_ANSWER does:
 /// it faults only against itself.
@@ -3845,7 +4014,7 @@ fn the_planned_upload_and_the_one_transaction_close_do_what_the_separate_steps_d
             let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&spec, &sats));
             let (p, buf) = (w.prover.insecure_clone(), s.buffer());
             let me = p.pubkey();
-            let head = vec![w.create_buffer(req, buf.len(), &p), w.ix.commit(me, req, w.seat, &s.statement.to_bytes(), buf.len() as u32)];
+            let head = w.with_buffer(req, buf.len(), &p, w.ix.commit(me, req, w.seat, &s.statement.to_bytes(), buf.len() as u32));
             let seal = w.ix.seal(me, req, &s.pad, &s.salt, &buf);
             let plan = {
                 let ix = &w.ix;

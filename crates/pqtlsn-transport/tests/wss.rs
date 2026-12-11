@@ -8,7 +8,7 @@ use pqtlsn_mpc::net::Link;
 use pqtlsn_transport::admission::{Admission, Bounds};
 use pqtlsn_transport::wss::{Origins, WssConfig, WssListener, ACME_TLS_ALPN};
 use std::time::{Duration, Instant};
-use wsscommon::{client_config, dial, dial_from, pki, tls};
+use wsscommon::{client_config, dial, dial_from, dial_path, pki, tls, TICKET};
 
 fn listener(p: &wsscommon::Pki, bounds: Bounds) -> WssListener {
     WssListener::bind(WssConfig {
@@ -17,9 +17,13 @@ fn listener(p: &wsscommon::Pki, bounds: Bounds) -> WssListener {
         key: p.leaf.1.clone(),
         admission: Admission::new(bounds),
         origins: Origins::Only(vec!["https://seat.example".into()]),
+        ticket: TICKET,
     })
     .unwrap()
 }
+
+/// The page the tests' listeners allow.
+const SEAT: Option<&str> = Some("https://seat.example");
 
 fn read_exact(l: &mut dyn Link, n: usize) -> Vec<u8> {
     let mut out = vec![0u8; n];
@@ -60,7 +64,7 @@ fn wss_link_carries_megabytes_both_ways_and_closes() {
         drop(a);
         l
     });
-    let mut c = dial(addr, &p.root).unwrap();
+    let mut c = dial_from(addr, &p.root, SEAT).unwrap();
     let up2 = up.clone();
     c.send(&up2).unwrap();
     assert_eq!(read_exact(&mut c, down.len()), down);
@@ -127,28 +131,58 @@ fn a_source_gets_one_unclaimed_wss_link() {
     let p = pki("127.0.0.1");
     let l = listener(&p, Bounds::default());
     let addr = l.local_addr();
-    let _c1 = dial(addr, &p.root).unwrap();
+    let _c1 = dial_from(addr, &p.root, SEAT).unwrap();
     let a = l.accept(Duration::from_secs(5)).expect("first link");
     // The second connection from 127.0.0.1 is closed before TLS.
-    assert!(dial(addr, &p.root).is_err());
+    assert!(dial_from(addr, &p.root, SEAT).is_err());
     a.permit.claimed(Instant::now()).unwrap();
-    let _c2 = dial(addr, &p.root).unwrap();
+    let _c2 = dial_from(addr, &p.root, SEAT).unwrap();
     assert!(l.accept(Duration::from_secs(5)).is_some());
 }
 
-/// A page that is not in the listener's origins cannot make its visitors dial the prover; the
-/// allowed page can, and so can a client that sends no `Origin` (not a browser).
+/// A page that is not in the listener's origins cannot make its visitors dial the prover, nor
+/// can a client that sends no `Origin` once there is a list; the allowed page can. With
+/// [`Origins::Any`] a client without `Origin` (a native seat) can.
 #[test]
 fn only_allowed_origins_open_a_link() {
     let p = pki("127.0.0.1");
-    let l = listener(&p, Bounds { max_per_source: 8, new_per_source: (100, Duration::from_secs(60)), ..Bounds::default() });
+    let bounds = Bounds { max_per_source: 8, new_per_source: (100, Duration::from_secs(60)), ..Bounds::default() };
+    let l = listener(&p, bounds.clone());
     let addr = l.local_addr();
     assert!(dial_from(addr, &p.root, Some("https://elsewhere.example")).is_err(), "another page is refused");
+    assert!(dial(addr, &p.root).is_err(), "no Origin under a list is refused");
     assert!(l.accept(Duration::from_millis(500)).is_none());
     let _c = dial_from(addr, &p.root, Some("https://SEAT.example")).unwrap();
     assert!(l.accept(Duration::from_secs(5)).is_some(), "the seat's page opens a link");
-    let _d = dial(addr, &p.root).unwrap();
-    assert!(l.accept(Duration::from_secs(5)).is_some(), "no Origin: not a page");
+    let any = WssListener::bind(WssConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        chain: p.leaf.0.clone(),
+        key: p.leaf.1.clone(),
+        admission: Admission::new(bounds),
+        origins: Origins::Any,
+        ticket: TICKET,
+    })
+    .unwrap();
+    let _d = dial(any.local_addr(), &p.root).unwrap();
+    assert!(any.accept(Duration::from_secs(5)).is_some(), "no Origin and no list: a native seat");
+}
+
+/// Only an upgrade to the registration's ticket path opens a link (review V4): a stranger who
+/// finds the port, without the ticket, under another ticket or at the root, gets nothing the
+/// prover takes; the ticket holder then does.
+#[test]
+fn only_the_tickets_path_opens_a_link() {
+    let p = pki("127.0.0.1");
+    let l = listener(&p, Bounds { max_per_source: 8, new_per_source: (100, Duration::from_secs(60)), ..Bounds::default() });
+    let addr = l.local_addr();
+    let mut other = TICKET;
+    other[15] ^= 1;
+    for path in ["/", "/pqtlsn/", &pqtlsn_transport::wt::path(&other), &format!("{}0", pqtlsn_transport::wt::path(&TICKET))] {
+        assert!(dial_path(addr, &p.root, SEAT, path).is_err(), "{path} is refused");
+    }
+    assert!(l.accept(Duration::from_millis(500)).is_none(), "no link reached the prover");
+    let _c = dial_from(addr, &p.root, SEAT).unwrap();
+    assert!(l.accept(Duration::from_secs(5)).is_some(), "the ticket's path opens one");
 }
 
 /// An opened link whose session hello never completes gives its unclaimed slot back at the hello
@@ -158,14 +192,14 @@ fn a_silent_link_gives_its_slot_back_at_the_hello_timeout() {
     let p = pki("127.0.0.1");
     let l = listener(&p, Bounds { max_unclaimed: 1, max_per_source: 8, hello_timeout: Duration::from_millis(600), ..Bounds::default() });
     let addr = l.local_addr();
-    let _c1 = dial(addr, &p.root).unwrap();
+    let _c1 = dial_from(addr, &p.root, SEAT).unwrap();
     let a = l.accept(Duration::from_secs(5)).expect("first link");
     // The pool is full while the first link is young.
-    let _c2 = dial(addr, &p.root);
+    let _c2 = dial_from(addr, &p.root, SEAT);
     assert!(l.accept(Duration::from_millis(200)).is_none());
     std::thread::sleep(Duration::from_millis(700));
     assert!(a.permit.expired(Instant::now()), "no hello: expired at the hello timeout");
     drop(a);
-    let _c3 = dial(addr, &p.root).unwrap();
+    let _c3 = dial_from(addr, &p.root, SEAT).unwrap();
     assert!(l.accept(Duration::from_secs(5)).is_some());
 }

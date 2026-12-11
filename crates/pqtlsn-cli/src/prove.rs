@@ -181,9 +181,10 @@ pub(crate) struct ProveArgs {
     #[arg(long, requires = "seat_direct")]
     seat_webtransport: Option<std::net::SocketAddr>,
     /// Beside `--seat-direct`, a `wss://` listener on this TCP `ip:port` for a tab whose network
-    /// blocks UDP (the tab opens the page with `link=wss://<ip>:<port>/`). Needs
-    /// `--seat-wss-cert` and `--seat-wss-key`: a WebPKI certificate for the IP address
-    /// (`pqtlsn_transport::wss`).
+    /// blocks UDP: the tab opens the seat page with `?chain=1&wss=<port>` and is given the
+    /// registration as always, and dials `wss://<the registration's address>:<port>/pqtlsn/<its
+    /// ticket>`; no other path opens a link. Needs `--seat-wss-cert` and `--seat-wss-key`: a
+    /// WebPKI certificate for the IP address (`pqtlsn_transport::wss`).
     #[arg(long, requires_all = ["seat_direct", "seat_wss_cert", "seat_wss_key"])]
     seat_wss: Option<std::net::SocketAddr>,
     /// `--seat-wss`'s certificate chain (PEM, leaf first).
@@ -192,7 +193,8 @@ pub(crate) struct ProveArgs {
     /// `--seat-wss`'s private key (PEM, PKCS#8).
     #[arg(long, requires = "seat_wss")]
     seat_wss_key: Option<PathBuf>,
-    /// A page origin allowed to dial `--seat-wss` (repeatable; default any page).
+    /// A page origin allowed to dial `--seat-wss` (repeatable; default any page). With it, a
+    /// request carrying no `Origin` is refused too.
     #[arg(long, requires = "seat_wss")]
     seat_wss_origin: Vec<String>,
     /// A seat in a browser tab reaches this prover through a relay (`pqtlsn relay`) at this
@@ -797,6 +799,9 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
         release_cmd: None,
         // This keypair claimed the request (or created it, self-proving): the hello proves it.
         submitter_seed: Some(super::solana_seed(&a.keypair)?),
+        // The seat named here (the one a self-proving request was created naming): the request
+        // read back must name it.
+        seat: a.seat.as_deref().map(|s| b58_32("--seat", s)).transpose()?,
     };
     let direct = a.seat_direct.map(|bind| DirectArgs {
         bind,

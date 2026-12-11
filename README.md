@@ -210,6 +210,15 @@ The prover's whole configuration (engine, key exchange, key generation, request 
 connection, and the rest) crosses the hello, and the notary runs what it reads there or refuses
 with a reason the prover prints (`pqtlsn_mpc::remote::encode_config`).
 
+Off the chain, without `--notary-pin <SHA3-256 of the notary's ML-DSA-87 key>` (as `pqtlsn notary-key`
+prints it), the session runs with whoever answers at the notary's address: whoever is on the path can answer
+with a key of its own and is then the notary, holding its share of every key and seeing what the session
+shows the notary. That is by design for a notary whose key the prover does not know yet, and the prover says
+so on standard error every time; the receipt names the key that answered, and `pqtlsn verify --pin` checks
+it afterwards. With `--notary-pin`, the prover ends the hello at any other key, before it signs anything. A
+chain-ordered session (`--sol-*`, `pqtlsn prove`) takes no `--notary-pin`: it runs only with the key its
+request's seat account names.
+
 ## What a receipt says
 
 A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/2`) carries the bytes the seats

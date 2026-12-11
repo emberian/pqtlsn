@@ -142,10 +142,24 @@ escrow charges nothing on the stakes.
   honesty. Choose neutral seats run by someone who gains nothing from either side.
 - **A value that can change.** The escrow is for a value fixed once and read after `not_before`. Two
   honest readings of a value that changes may disagree, and the bet refunds.
+- **The prover chooses which reading to bring.** From the release on, the prover decrypts the response
+  itself (the request holds the released share and its pad), and only its `Open` makes the request
+  FULFILLED, which `Submit` needs. So the side that proves reads each answer first and brings only the
+  ones that favour it, paying a seat fee per attempt. On a value that moves inside the window that side holds a free option; the escrow
+  reads no engine byte and does not limit it. The settlement table bounds the harm (a contrary reading
+  from the other side refunds or decides against the prover), and a value fixed before `not_before`
+  leaves nothing to choose.
 - **A stake the DREGG market cannot absorb.** Stakes are DREGG only; a bet whose stake moves the DREGG
   price, or whose question is the DREGG price, is one the parties should not make.
 - **Timeliness.** A reading counts only within `max_skew_s` of its server `Date`, and only before
   `expiry - window`. A party that waits too long loses its chance to submit.
+- **The port is the prover's word.** A reading proves that a server holding a key the bet accepts for
+  its name answered the bet's request, not which port it was reached at: TLS authenticates a key, not
+  a port (docs/DESIGN.md, "What a server's answer proves, and the port"). A URL's port other than 443
+  is in the request's Host header and so in the template both parties sign; the page shows it, and
+  accepts no bet whose URL it cannot show. A prover that sends those bytes to another port of the same
+  host, where another service answers under the same key, is not caught: bet only on a server whose
+  key no other service on that host shares, or ask a question only one of them answers.
 - **What the chain checks is the request's statement.** The trust in a reading is the base program's
   (README, sol-pqtlsn, "What the chain checks itself"): the seat's Jorts key, the server's WebPKI certificate, and the AEAD.
 

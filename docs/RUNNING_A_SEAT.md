@@ -211,7 +211,8 @@ journals would each sign a different statement for one session id, and nothing c
 ## Fees and closing
 
 The seat fee is paid to the owner's DREGG token account at `Settle`, when the seat's release landed in its
-window (DESIGN.md §6), whatever the outcome. Anyone may settle, and nobody is paid to, so with
+window, on every outcome but one: a NO_ANSWER of a request without the response check returns the seat fee to
+the requester (without the check a bad tag cannot be told from a bad release; DESIGN.md §4 has the table). Anyone may settle, and nobody is paid to, so with
 `chain.settle_cmd` the daemon settles what it is owed itself: every `settle_poll_s` it reads each request it
 released (the files in `release_dir`) and, once the request concluded or its open grace passed, runs the command
 with `PQTLSN_SOL_REQUEST` set; a settled request's file moves to `release_dir/settled/`. Without it, settle by

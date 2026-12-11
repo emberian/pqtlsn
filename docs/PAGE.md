@@ -31,6 +31,7 @@ visitor on to `sol/explorer/` (`seat/moved.html`, `seat/moved.js`), and the seat
 | `worker.js` | the seat's Web Worker: supplies the wasm's imports | `page.js`, against the manifest |
 | `pqtlsn_seat.wasm` | the seat (`seat/wasm`: the notary of `pqtlsn-mpc`) | `page.js`, against the manifest; its hash is shown on the page |
 | `rtc-direct.js` | WebRTC Direct to a prover from its 54- or 66-byte registration (address, certificate hash, ticket) | `page.js`, against the manifest |
+| `wss.js` | the `wss://` fallback for a network that blocks UDP (`?wss=<port>`, `prove --seat-wss`): the registration's address and ticket | `page.js`, against the manifest |
 | `chain.js`, `solana.js` | the chain-ordered session: seat account, RPC reads, transactions, wallet | `page.js`, against the manifest |
 | `sol/watchtower/index.html`, `sol/escrow/index.html` | the demo pages ([below](#the-demo-pages-the-watchtower-and-the-escrow)); each pins every module it loads (`sol/lib/`, the explorer's, `solana.js`) in an import map with `sha384` integrity, the import map itself by hash in its Content-Security-Policy, its entry script by `integrity`, and the layouts' SHA-256 in its manifest | you, as `sol/index.html`; the browser refuses a module whose hash differs |
 | `SHA256SUMS` | the SHA-256 of every file served but itself, paths relative to the site's root (`index.html`, `sol/…`) | |
@@ -185,8 +186,12 @@ The page opens a chain-ordered session on devnet unless the address names a rela
   validator on this machine, or another), whose genesis hash the page asks the endpoints for and
   shows (for devnet it must be devnet's); the RPC endpoints *you* choose (never the prover's: the
   seat reads the chain itself; a public endpoint's HTTP 429 is waited out and asked again), the
-  program id and the prover's registration. Query parameters (`cluster=`, `rpc=`, `program=`,
-  ...) prefill the form; `chain.js` lists them.
+  program id and the prover's registration. Query parameters (`cluster=`, `rpc=`, ...) prefill
+  the form; `chain.js` lists them. A program id never comes from a link: devnet's and mainnet's
+  are built into the page, and on a validator of your own or another cluster you type it, and the
+  endpoints, and tick that it is not the project's program before anything is signed. Before a
+  wallet signs, the page shows the program by full id, the account of yours it changes and the
+  most that can leave it.
   "Create seat" creates the tab's seat account, owned by your Solana key, with the tab's fresh
   Jorts key; a requester names that seat in its request; "Serve" serves only a request that names
   this seat (key and owner), waits for the submitter's commitment, and sends the seat's Release

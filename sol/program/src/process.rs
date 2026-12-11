@@ -155,6 +155,15 @@ fn pod_ref<T>(d: &[u8]) -> Result<&T, ProgramError> {
     Ok(unsafe { &*d.as_ptr().cast::<T>() })
 }
 
+/// Query `i` of the queries `queries` (`QUERY_SIZE` bytes each), copied into the aligned `buf`.
+fn query_in<'a>(queries: &[u8], i: usize, buf: &'a mut [u64; rq::QUERY_SIZE.div_ceil(8)]) -> Result<&'a Query, ProgramError> {
+    let q = queries.get(i * rq::QUERY_SIZE..(i + 1) * rq::QUERY_SIZE).ok_or(BAD)?;
+    // SAFETY: `buf` is at least `QUERY_SIZE` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), rq::QUERY_SIZE) };
+    bytes.copy_from_slice(q);
+    pod_ref(bytes)
+}
+
 fn check(a: &AccountView, id: &Address, len: usize, magic: &[u8; 8]) -> ProgramResult {
     if !a.owned_by(id) || a.data_len() != len || a.try_borrow()?[..8] != *magic {
         return Err(STATE);
@@ -276,6 +285,10 @@ fn create_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     s[st::PK_SEED..st::PK_SEED + 40].copy_from_slice(&d[st::CREATE_PK..st::CREATE_EXPIRY]);
     s[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&d[st::CREATE_EXPIRY..st::CREATE_LINK_KEY]);
     s[st::LINK_KEY..st::LINK_KEY + 32].copy_from_slice(&d[st::CREATE_LINK_KEY..st::CREATE_LEN]);
+    // What the address was derived from, kept for good: the account opens its own address after
+    // any rotation or early expiry (`st::opening`).
+    s[st::FIRST_PK_SEED..st::FIRST_EXPIRY].copy_from_slice(&d[st::CREATE_PK..st::CREATE_EXPIRY]);
+    s[st::FIRST_EXPIRY..st::FIRST_EXPIRY + 8].copy_from_slice(&d[st::CREATE_EXPIRY..st::CREATE_LINK_KEY]);
     s[st::BUMP] = bump;
     seat_event(event::REGISTER, &seat_addr, &s)
 }
@@ -450,14 +463,22 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     }
     let server_id = digest::server_id(&SolKeccak, c.server_name, &c.spki_sha256).ok_or(BAD)?;
     // Each query is copied into an aligned buffer and checked before anything is created.
-    for q in c.query.chunks(rq::QUERY_SIZE) {
+    for i in 0..n_queries {
         let mut qbuf = [0u64; rq::QUERY_SIZE.div_ceil(8)];
-        // SAFETY: `qbuf` is at least `QUERY_SIZE` bytes.
-        let qbytes = unsafe { core::slice::from_raw_parts_mut(qbuf.as_mut_ptr().cast::<u8>(), rq::QUERY_SIZE) };
-        qbytes.copy_from_slice(q);
-        let query: &Query = pod_ref(qbytes)?;
-        if query.validate().is_err() {
+        if query_in(c.query, i, &mut qbuf)?.validate().is_err() {
             return Err(e(err::QUERY));
+        }
+    }
+    // A fact's queries are ones the fact protocol can serve: its value query selects the JSON
+    // type the predicate reads, its subject query a member of the same object. The seat refuses
+    // any other only after the session, and the escrow would wait for the deadline (Kimi F4).
+    if !matches!(policy.disclosure, combos::Disclosure::Full) {
+        let p = pqtlsn_sol_wire::fact::FactPolicy::from_bytes(&c.fact_policy).ok_or(e(err::POLICY))?;
+        let (mut b0, mut b1) = ([0u64; rq::QUERY_SIZE.div_ceil(8)], [0u64; rq::QUERY_SIZE.div_ceil(8)]);
+        let value = query_in(c.query, 0, &mut b0)?;
+        let subject = if p.subject { Some(query_in(c.query, 1, &mut b1)?) } else { None };
+        if !value.serves_fact(subject, p.value_type()) {
+            return Err(e(err::POLICY));
         }
     }
     let (slot, _) = chain::clock()?;
@@ -607,7 +628,9 @@ fn claim(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let dec = chain::dregg_decimals(mint)?;
-    if let Some(lapsed) = lapsed_bond {
+    // A zero bond (no seat fee) moves nothing back: the lapsed claimant needs no DREGG account for
+    // it, as at `Settle`'s reopening, or a fresh key with none would hold up the replacement claim.
+    if let Some(lapsed) = lapsed_bond.filter(|_| bond != 0) {
         chain::check_token_account(lapsed_token, &lapsed)?;
         let (requester, nonce, bump) = parts;
         let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];

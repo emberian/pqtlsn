@@ -174,6 +174,9 @@ struct Sol {
     /// The secret seed of the request's submitter's Solana key, which signs the chain-ordered
     /// hello (`pqtlsn_mpc::remote::connect_prover_with`).
     submitter_seed: Option<[u8; 32]>,
+    /// The seat the prover was told to run with (`pqtlsn prove --seat`): the request, as the view
+    /// reads it, must name it, so the seat's key rests on this address and not on the view.
+    seat: Option<[u8; 32]>,
 }
 
 fn b58_32(what: &str, s: &str) -> Result<[u8; 32], String> {
@@ -242,6 +245,7 @@ impl SolArgs {
             seat_min_fee: self.sol_seat_min_fee,
             release_cmd: self.sol_release_cmd.clone(),
             submitter_seed: self.sol_keypair.as_deref().map(|p| solana_seed(std::path::Path::new(p))).transpose()?,
+            seat: None,
         }))
     }
 }
@@ -590,6 +594,19 @@ struct HttpsUrl {
     pin: Vec<std::net::SocketAddr>,
 }
 
+impl HttpsUrl {
+    /// The request's Host value: the name, and the port when it is not 443 (RFC 9110 7.2). The
+    /// template a seat checks and the statement binds then names the port the requester meant;
+    /// nothing binds the port the prover dials (docs/DESIGN.md, "What a server's answer proves").
+    fn host_header(&self) -> String {
+        if self.port == 443 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
     let rest = url.strip_prefix("https://").ok_or("only https:// URLs are supported")?;
     if rest.contains('#') || rest.contains('@') {
@@ -630,7 +647,7 @@ fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
 /// The certificate chain is checked under `roots` (none: the Mozilla roots), as the session's.
 fn clear_get(url: &HttpsUrl, group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> Result<Notarized, String> {
     let host = &url.host;
-    let request = pqtlsn_tls::http::build_get_request(host, "/", &[]).map_err(|e| e.to_string())?;
+    let request = pqtlsn_tls::http::build_get_request(&url.host_header(), "/", &[]).map_err(|e| e.to_string())?;
     let mut policy = FlightPolicy::web(host, now_unix());
     if !roots.is_empty() {
         policy.roots = pqtlsn_tls::webpki::Roots::Custom(roots.to_vec());
@@ -663,8 +680,8 @@ fn request_of(
 ) -> Result<(Vec<u8>, Vec<std::ops::Range<usize>>), String> {
     let headers = parse_headers(raw_headers)?;
     let request = match data {
-        None => pqtlsn_tls::http::build_get_request(&url.host, &url.path, &headers),
-        Some(body) => pqtlsn_tls::http::build_post_request(&url.host, &url.path, &headers, body),
+        None => pqtlsn_tls::http::build_get_request(&url.host_header(), &url.path, &headers),
+        Some(body) => pqtlsn_tls::http::build_post_request(&url.host_header(), &url.path, &headers, body),
     }
     .map_err(|e| e.to_string())?;
     let mut private = header_value_ranges(&request, redact);
@@ -957,14 +974,50 @@ fn direct_registration(
     Ok(pqtlsn_transport::registration::Registration { addr, certhash, ticket, webtransport })
 }
 
-/// Bind a WebRTC Direct endpoint, hand out its registration (a secret: its ticket is what admits a
-/// browser, `pqtlsn_transport::registration`), and take the first seat that opens a data channel
-/// to it; a dialer without the ticket never gets one. Nothing here claims a chain request, so the link is marked claimed at once
-/// (a chain-ordered prover's request names its one seat; the seat admits only that request).
+/// The endpoints a seat in a browser tab dials ([`bind_direct`]): they carry the link and must live
+/// as long as the session.
+struct DirectEndpoints {
+    rtc: pqtlsn_transport::rtc::DirectEndpoint,
+    wt: Option<pqtlsn_transport::wt::WtEndpoint>,
+    #[cfg(unix)]
+    wss: Option<pqtlsn_transport::wss::WssListener>,
+    /// Until when links are taken (`--seat-direct-wait`).
+    until: std::time::Instant,
+}
+
+impl DirectEndpoints {
+    /// The next link any endpoint opened within about `step`, and its admission permit. Nothing
+    /// here claims a chain request, so the link is marked claimed at once (a chain-ordered
+    /// prover's request names its one seat; the seat admits only that request).
+    fn accept(&self, step: Duration) -> Option<(Box<dyn pqtlsn_mpc::net::Link>, pqtlsn_transport::admission::Permit)> {
+        let step = step / 3;
+        let (a, how) = None
+            .or_else(|| self.rtc.accept(step).map(|a| (a, "WebRTC Direct")))
+            .or_else(|| self.wt.as_ref().and_then(|w| w.accept(step)).map(|a| (a, "WebTransport")))
+            .or_else(|| self.wss_accept(step))?;
+        eprintln!("a link opened from {} over {how}", a.peer);
+        a.permit.claimed(std::time::Instant::now()).ok()?;
+        Some((a.link, a.permit))
+    }
+
+    #[cfg(unix)]
+    fn wss_accept(&self, step: Duration) -> Option<(pqtlsn_transport::Accepted, &'static str)> {
+        self.wss.as_ref().and_then(|w| w.accept(step)).map(|a| (a, "wss"))
+    }
+
+    #[cfg(not(unix))]
+    fn wss_accept(&self, _: Duration) -> Option<(pqtlsn_transport::Accepted, &'static str)> {
+        None
+    }
+}
+
+/// Bind a WebRTC Direct endpoint (and WebTransport and wss beside it if asked) and hand out its
+/// registration (a secret: its ticket is what admits a browser, `pqtlsn_transport::registration`;
+/// a dialer without it never gets a link on any of them). The session then takes the first link
+/// whose far end is its seat ([`pqtlsn_mpc::remote::connect_prover_first`]).
 ///
-/// Every endpoint shares one admission (the bounds are per prover, not per transport). Returns
-/// the endpoints, which carry the link and must live as long as the session, and the link.
-fn accept_direct(d: &DirectArgs) -> Result<(Box<dyn std::any::Any>, Box<dyn pqtlsn_mpc::net::Link>), String> {
+/// Every endpoint shares one admission (the bounds are per prover, not per transport).
+fn bind_direct(d: &DirectArgs) -> Result<DirectEndpoints, String> {
     use pqtlsn_transport::admission::{Admission, Bounds};
     use pqtlsn_transport::rtc::{generate_certificate, DirectConfig, DirectEndpoint};
     let cert = match &d.cert_file {
@@ -1010,9 +1063,15 @@ fn accept_direct(d: &DirectArgs) -> Result<(Box<dyn std::any::Any>, Box<dyn pqtl
                 key,
                 admission: admission.clone(),
                 origins,
+                ticket: reg.ticket,
             })
             .map_err(|e| format!("wss {}: {e}", w.bind))?;
-            eprintln!("wss listening at {}", l.local_addr());
+            eprintln!(
+                "wss listening at {}: a tab whose network blocks UDP opens the seat page with ?chain=1&wss={} and is given the registration as always (it dials wss://<the registration's address>:{}/pqtlsn/<its ticket>)",
+                l.local_addr(),
+                l.local_addr().port(),
+                l.local_addr().port()
+            );
             Some(l)
         }
         None => None,
@@ -1022,26 +1081,15 @@ fn accept_direct(d: &DirectArgs) -> Result<(Box<dyn std::any::Any>, Box<dyn pqtl
     if let Some(path) = &d.registration_out {
         write_private(path, format!("{text}\n").as_bytes())?;
     }
-    let until = std::time::Instant::now() + d.wait;
-    let step = Duration::from_millis(50);
-    let (a, how) = loop {
-        if let Some(a) = ep.accept(step) {
-            break (a, "WebRTC Direct");
-        }
-        if let Some(a) = wt.as_ref().and_then(|w| w.accept(step)) {
-            break (a, "WebTransport");
-        }
+    #[cfg(not(unix))]
+    let _ = wss;
+    Ok(DirectEndpoints {
+        rtc: ep,
+        wt,
         #[cfg(unix)]
-        if let Some(a) = wss.as_ref().and_then(|w| w.accept(step)) {
-            break (a, "wss");
-        }
-        if std::time::Instant::now() >= until {
-            return Err(format!("no seat connected in {} s", d.wait.as_secs()));
-        }
-    };
-    eprintln!("seat connected from {} over {how}", a.peer);
-    a.permit.claimed(std::time::Instant::now()).map_err(|e| format!("admission: {e:?}"))?;
-    Ok((Box::new((ep, wt, wss)), a.link))
+        wss,
+        until: std::time::Instant::now() + d.wait,
+    })
 }
 
 /// A TCP connection to a seat at `addr` (`host:port`), each address tried for at most 30 s.
@@ -1178,6 +1226,14 @@ fn notarize(
         (Some(_), Some(_)) => return Err("--notary-pin is for sessions off the chain path: a request's seat is known by its seat account".into()),
         (Some(sol), None) if matches!(remote, Remote::Pair(_) | Remote::Direct(_) | Remote::Relay(_) | Remote::Prepared(_)) => {
             let reg = pqtlsn_mpc::chain::check_registered(&*sol.view, &sol.request).map_err(|e| e.to_string())?;
+            // The seat this prover named, if it named one; its key is then the one that seat's
+            // address opens to (`seat_link_key`), whatever else the view says.
+            if sol.seat.is_some_and(|s| s != reg.seat) {
+                return Err(format!(
+                    "the request names the seat {}, not the seat this prover was told to run with",
+                    pqtlsn_mpc::chain::base58(&reg.seat)
+                ));
+            }
             let key = pqtlsn_mpc::chain::seat_link_key(&*sol.view, &reg)
                 .map_err(|e| format!("the request's seat {}: {e}", pqtlsn_mpc::chain::base58(&reg.seat)))?;
             eprintln!(
@@ -1232,20 +1288,25 @@ fn notarize(
             s
         }
         Remote::Direct(direct) => {
-            let (endpoint, link) = accept_direct(direct)?;
-            // The endpoint's driver carries the link: it lives as long as the session.
-            _direct_endpoint = Some(endpoint);
-            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(
+            let endpoints = bind_direct(direct)?;
+            // A link whose far end is not the seat is that link's failure: the prover waits on for
+            // its seat until `--seat-direct-wait` (review V4).
+            let (mut s, permit) = pqtlsn_mpc::remote::connect_prover_first(
                 cfg,
                 policy,
-                link,
-                prover_identity(options),
+                |step| endpoints.accept(step),
+                endpoints.until,
+                || prover_identity(options),
                 sol.and_then(|s| s.submitter_seed),
                 seat_key,
+                |e| eprintln!("a link was not the seat's, or failed before it proved it was ({e}); waiting on"),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("no seat in {} s: {e}", direct.wait.as_secs()))?;
+            eprintln!("the seat proved its link key");
+            // The endpoints' drivers carry the link: they live as long as the session.
+            _direct_endpoint = Some(Box::new((endpoints, permit)) as Box<dyn std::any::Any>);
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
-            s.prepare().map_err(|e| e.to_string())?;
+            s.preprocess().map_err(|e| e.to_string())?;
             s
         }
         Remote::Relay(dial) => {
@@ -1701,6 +1762,12 @@ fn daemon(path: &str, check_image: Option<&std::path::Path>) -> Result<(), Strin
                 })
             }
         },
+        // What the table says no attested seat serves, this one refuses by the table's rule.
+        kind: if attested.is_some() || plan.is_some() {
+            pqtlsn_sol_wire::combos::SeatKind::Attested
+        } else {
+            pqtlsn_sol_wire::combos::SeatKind::Daemon
+        },
         ..NotaryLimits::default()
     };
     let d = c.get("deadlines_s").cloned().unwrap_or_default();
@@ -2136,6 +2203,26 @@ mod test_common;
 #[cfg(test)]
 mod tests {
     use super::test_common as common;
+
+    /// A URL's port reaches the request (Host `name:port`, RFC 9110 7.2) and so its template; the
+    /// default one does not. The seat's grammar accepts both under the bare name. The same bytes as
+    /// the escrow page's getTemplate (sol/apps/test/encode.test.mjs).
+    #[test]
+    fn a_non_default_port_is_in_the_host_header_and_the_seat_accepts_it() {
+        for (url, host) in [
+            ("https://api.example:8443/v1/x", "api.example:8443"),
+            ("https://api.example/v1/x", "api.example"),
+            ("https://api.example:443/v1/x", "api.example"),
+        ] {
+            let (req, private) = super::request_of(&super::parse_https_url(url).unwrap(), &[], &[], None, false).unwrap();
+            assert_eq!(
+                String::from_utf8(req.clone()).unwrap(),
+                format!("GET /v1/x HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"),
+                "{url}"
+            );
+            assert!(pqtlsn_tls::request::check_request(&req, &private, "api.example").is_ok(), "{url}");
+        }
+    }
 
     /// The group probe and the SPKI probe check the server's chain under the session's `--roots`:
     /// a server under a private root passes with that root and is refused under the Mozilla roots

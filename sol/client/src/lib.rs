@@ -285,7 +285,8 @@ impl Ix {
     }
 
     /// The statement, and a response buffer of `buffer_len` bytes, its rent paid by the submitter
-    /// (design D11: the upload that follows is the commitment, fixed by [`Ix::seal`]).
+    /// (design D11: the upload that follows is the commitment, fixed by [`Ix::seal`]). Sent after
+    /// [`Ix::create_buffer`], in one transaction.
     pub fn commit(
         &self,
         submitter: Address,
@@ -300,19 +301,28 @@ impl Ix {
         self.ix(vec![rs(submitter), w(req), r(seat), w(self.pdas.buffer(&submitter, &req))], d)
     }
 
-    /// The system program's `CreateAccountWithSeed` of `req`'s buffer by `submitter` (base and
-    /// funder): `BUFFER_HEAD + buffer_len` bytes owned by the program, `lamports` its rent-exempt
-    /// minimum. Sent with [`Ix::commit`], in one transaction.
-    pub fn create_buffer(&self, submitter: Address, req: Address, buffer_len: u32, lamports: u64) -> Instruction {
+    /// The system program's creation of `req`'s buffer by `submitter` (base and funder):
+    /// `BUFFER_HEAD + buffer_len` bytes owned by the program, `lamports` (its rent-exempt minimum)
+    /// from the submitter. A transfer and `AllocateWithSeed` (which assigns it too), not
+    /// `CreateAccountWithSeed`: anyone may send lamports to the address as soon as the request is
+    /// claimed, and that refuses an address holding any, which kept the request from ever
+    /// committing. Whatever was sent stays in the buffer and goes to the submitter with its rent at
+    /// [`Ix::close_buffer`]. Sent before [`Ix::commit`], in one transaction.
+    pub fn create_buffer(&self, submitter: Address, req: Address, buffer_len: u32, lamports: u64) -> Vec<Instruction> {
+        let buffer = self.pdas.buffer(&submitter, &req);
+        let mut fund = 2u32.to_le_bytes().to_vec();
+        fund.extend(lamports.to_le_bytes());
         let seed = buffer_seed(&req);
-        let mut d = 3u32.to_le_bytes().to_vec();
+        let mut d = 9u32.to_le_bytes().to_vec();
         d.extend(submitter.as_ref());
         d.extend((seed.len() as u64).to_le_bytes());
         d.extend(seed.as_bytes());
-        d.extend(lamports.to_le_bytes());
         d.extend(((request::BUFFER_HEAD + buffer_len as usize) as u64).to_le_bytes());
         d.extend(self.pdas.program.as_ref());
-        Instruction { program_id: SYSTEM, accounts: vec![ws(submitter), w(self.pdas.buffer(&submitter, &req))], data: d }
+        vec![
+            Instruction { program_id: SYSTEM, accounts: vec![ws(submitter), w(buffer)], data: fund },
+            Instruction { program_id: SYSTEM, accounts: vec![w(buffer), rs(submitter)], data: d },
+        ]
     }
 
     /// The submitter writes `bytes` at `offset` of the request's buffer.
@@ -738,10 +748,9 @@ mod tests {
                     let head = if committed {
                         Vec::new()
                     } else {
-                        vec![
-                            ix.create_buffer(me, req, len as u32, 1),
-                            ix.commit(me, req, seat, &[7; pqtlsn_sol_wire::statement::STATEMENT_LEN], len as u32),
-                        ]
+                        let mut head = ix.create_buffer(me, req, len as u32, 1);
+                        head.push(ix.commit(me, req, seat, &[7; pqtlsn_sol_wire::statement::STATEMENT_LEN], len as u32));
+                        head
                     };
                     let seal = ix.seal(me, req, &[1; 32], &[2; 32], &buf);
                     let plan = plan_upload(&head, &seal, &buf, max_write, |o, b| ix.write(me, req, o, b), fits);

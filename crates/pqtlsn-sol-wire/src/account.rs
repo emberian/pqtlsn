@@ -53,7 +53,10 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// Its owner creates it (`CreateSeat`, signed by the owner) and is paid its seat fees directly at
 /// settlement. Its address is the PDA of [`seat::digest`]: the owner, the cluster's genesis, the
 /// first key, its first expiry and the seat's link key. A consumer that pins a seat's address pins
-/// those. Later keys come only from the seat itself (`RotateSeatRoot`, signed by its current key),
+/// those, and the account holds all of them for good ([`seat::FIRST_PK_SEED`],
+/// [`seat::FIRST_EXPIRY`] beside the rest), so it opens its own address from its own bytes after
+/// any rotation or early expiry ([`seat::opening`]): a prover checks the link key it is given
+/// against the address it was given, not against whoever served the bytes. Later keys come only from the seat itself (`RotateSeatRoot`, signed by its current key),
 /// and each key, the first included, only once in the program's life ([`key`]).
 ///
 /// The link key ([`seat::LINK_KEY`]) is how a prover knows the party at the other end of its link
@@ -113,7 +116,14 @@ pub mod seat {
     /// sends anything of the session; a seat serves only a seat account that names its own. An
     /// attested seat's quote binds the same hash, and `RegisterAttestedSeat` refuses another.
     pub const LINK_KEY: usize = 289; // 32
-    pub const LEN: usize = 321;
+    /// The Jorts key the seat was created with ([`PK_SEED`] and [`PK_ROOT`] until the first
+    /// rotation), as the address's [`digest`] holds it: never changed.
+    pub const FIRST_PK_SEED: usize = 321; // 20
+    pub const FIRST_PK_ROOT: usize = 341; // 20
+    /// The expiry slot the seat was created with ([`EXPIRY`] until a rotation or `ExpireSeat`),
+    /// as the address's [`digest`] holds it: never changed.
+    pub const FIRST_EXPIRY: usize = 361; // u64
+    pub const LEN: usize = 369;
 
     /// Domain of [`digest`].
     pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seat/v2";
@@ -167,6 +177,22 @@ pub mod seat {
             (m, CLOSED_LEN) if m == CLOSED_MAGIC => super::arr(data, CLOSED_OWNER),
             _ => None,
         }
+    }
+
+    /// The [`CREATE_LEN`] bytes the live seat account `data` was created with, from its own fields
+    /// (genesis, first key, first expiry, link key): with its [`OWNER`], what its address's
+    /// [`digest`] opens to. `None` for anything else.
+    #[must_use]
+    pub fn opening(data: &[u8]) -> Option<[u8; CREATE_LEN]> {
+        if data.len() != LEN || data[..8] != MAGIC {
+            return None;
+        }
+        let mut d = [0u8; CREATE_LEN];
+        d[..CREATE_PK].copy_from_slice(&data[GENESIS..GENESIS + 32]);
+        d[CREATE_PK..CREATE_EXPIRY].copy_from_slice(&data[FIRST_PK_SEED..FIRST_EXPIRY]);
+        d[CREATE_EXPIRY..CREATE_LINK_KEY].copy_from_slice(&data[FIRST_EXPIRY..FIRST_EXPIRY + 8]);
+        d[CREATE_LINK_KEY..].copy_from_slice(&data[LINK_KEY..LINK_KEY + 32]);
+        Some(d)
     }
 
     /// `Keccak-256(domain || owner || genesis || pk_seed || pk_root || expiry (8, LE) || link key

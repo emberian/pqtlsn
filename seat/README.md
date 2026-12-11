@@ -12,6 +12,7 @@ proof checks. Its ML-DSA-87 and Jorts keys are made in the worker, used for one 
 | `web/page.js` | checks every file against the manifest, starts the worker with exactly the checked wasm, owns the page-side transports |
 | `web/worker.js` | the protocol worker: supplies the `pqtlsn_host` imports (`crates/pqtlsn-host`); blocks with JSPI (Chrome 137+, Firefox 153+) or, without it, on a SharedArrayBuffer ring the page fills (needs COOP/COEP) |
 | `web/rtc-direct.js` | WebRTC Direct to a prover from its registration (`pqtlsn notarize-2pc --notary-direct`) |
+| `web/wss.js` | the `wss://` fallback when UDP is blocked (`?wss=<port>`, `pqtlsn prove --seat-wss`), dialed at the registration's address with its ticket |
 | `web/chain.js`, `web/solana.js` | a chain-ordered session (`?chain=1`): the tab's seat account, RPC reads, Release, a Wallet Standard wallet or a throwaway key |
 | `site.mjs` | the reproducible page: `seat/build.sh`, then `site/` with the filled `index.html` and `SHA256SUMS` (`docs/PAGE.md`) |
 | `bridge.mjs` | Node, no dependencies: serves `site/` (with COOP/COEP unless `--no-coi`) and copies bytes unchanged between the seat's WebSocket (`/link`) and the prover's TCP connection |

@@ -72,6 +72,11 @@ pub struct FactPolicy {
     pub subject: bool,
 }
 
+/// [`FactPolicy::value_type`] of [`KECCAK256`]: the extractor's JSON string type.
+pub const VALUE_STRING: u8 = 1;
+/// [`FactPolicy::value_type`] of a decimal predicate: the extractor's JSON number type.
+pub const VALUE_NUMBER: u8 = 2;
+
 /// Length of [`FactPolicy::to_bytes`].
 pub const POLICY_BYTES: usize = 2 + 32;
 
@@ -98,6 +103,19 @@ impl FactPolicy {
     #[must_use]
     pub const fn with_subject(self) -> Self {
         Self { subject: true, ..self }
+    }
+
+    /// The JSON type the value query (query 0) must select, as the extractor numbers its types
+    /// (`pqtlsn_sol_extract::TYPE_NUMBER`, `TYPE_STRING`): a number for a decimal predicate, a
+    /// string for [`KECCAK256`]. The fact protocol opens that token as written, so a request
+    /// whose value query selects anything else can never be served (`CreateRequest` refuses it).
+    #[must_use]
+    pub const fn value_type(&self) -> u8 {
+        if self.predicate == KECCAK256 {
+            VALUE_STRING
+        } else {
+            VALUE_NUMBER
+        }
     }
 
     /// How many queries a request under this policy asks: the value, and the subject if flagged.
@@ -243,11 +261,16 @@ impl FactBody {
 /// them: the output from `FACT_POSTED`, under the subject flag the subject from result row 1 (the
 /// post writes it), the date from `RESULT_DATE`; `None` for the fact before a post. `None` overall
 /// for an account that is not a fact request, or whose posted fact is not its `FACT_DIGEST`. Only a
-/// [`crate::account::request::FULFILLED`] request with [`KIND_FACT`] has a released fact.
+/// [`crate::account::request::FULFILLED`] request with [`KIND_FACT`] has a released fact. A request
+/// of a retired layout ([`crate::account::request::layout`]) reads as one of the current: a fact
+/// posted before an upgrade stays readable after it, as its answer does.
 #[must_use]
 pub fn posted<H: Keccak>(h: &H, data: &[u8]) -> Option<(FactPolicy, Option<FactBody>)> {
     use crate::account::request as rq;
-    if data.get(..8)? != rq::MAGIC || *data.get(rq::DISCLOSURE)? != rq::DISCLOSE_FACT {
+    let l = rq::layout(data)?;
+    let fields =
+        [(rq::DISCLOSURE, 1), (rq::FACT_POLICY, POLICY_BYTES), (rq::FACT_POSTED, 1), (rq::RESULTS, 4), (rq::RESULT_DATE, 8), (rq::FACT_DIGEST, 32)];
+    if !fields.iter().all(|&(at, width)| l.has(at, width)) || data[rq::DISCLOSURE] != rq::DISCLOSE_FACT {
         return None;
     }
     let policy = FactPolicy::from_bytes(data.get(rq::FACT_POLICY..rq::FACT_POLICY + POLICY_BYTES)?)?;
@@ -426,19 +449,41 @@ mod tests {
         assert_ne!(d, FactRelease { n_records: 6, ..r }.digest(&H));
     }
 
+    /// [`FactPolicy::value_type`] names the extractor's own type codes.
+    #[test]
+    fn value_types_are_the_extractors() {
+        assert_eq!((VALUE_STRING, VALUE_NUMBER), (pqtlsn_sol_extract::TYPE_STRING, pqtlsn_sol_extract::TYPE_NUMBER));
+        assert_eq!(FactPolicy::new(AT_LEAST, b"1").unwrap().value_type(), VALUE_NUMBER);
+        assert_eq!(FactPolicy::new(KECCAK256, &[0; 32]).unwrap().value_type(), VALUE_STRING);
+    }
+
     /// The posted fact reads back from a request account as the post wrote it (output, subject in
-    /// result row 1, date), only while it is the posted digest; before a post there is none.
+    /// result row 1, date), only while it is the posted digest; before a post there is none. So
+    /// does one of every retired layout (review Kimi money F7: `pqtlsn-sol show` printed none after
+    /// an upgrade), each with its own head; an unknown magic is not a request.
     #[test]
     fn a_posted_fact_reads_back_from_the_account() {
         use crate::account::request as rq;
+        for l in core::iter::once(rq::CURRENT).chain(rq::RETIRED) {
+            a_posted_fact_reads_back_from(l);
+        }
+        let mut d = [0u8; rq::HEAD_LEN + 2 * rq::QUERY_STRIDE + rq::RESULT_ROW_LEN];
+        d[..8].copy_from_slice(b"PQSLREQ8");
+        d[rq::DISCLOSURE] = rq::DISCLOSE_FACT;
+        assert_eq!(posted(&H, &d), None, "not a layout this build knows");
+    }
+
+    fn a_posted_fact_reads_back_from(l: crate::account::request::Layout) {
+        use crate::account::request as rq;
         let policy = FactPolicy::new(AT_LEAST, b"1000").unwrap().with_subject();
         let body = FactBody::new(policy, 1, FactSubject::new(2, b"alice"), 1_765_188_000).unwrap();
-        let mut d = [0u8; rq::HEAD_LEN + 2 * rq::QUERY_STRIDE + rq::RESULT_ROW_LEN];
-        d[..8].copy_from_slice(&rq::MAGIC);
+        let mut whole = [0u8; rq::HEAD_LEN + 2 * rq::QUERY_STRIDE + rq::RESULT_ROW_LEN];
+        let d = &mut whole[..l.head_len + 2 * rq::QUERY_STRIDE + rq::RESULT_ROW_LEN];
+        d[..8].copy_from_slice(&l.magic);
         d[rq::DISCLOSURE] = rq::DISCLOSE_FACT;
         d[rq::FACT_POLICY..rq::FACT_POLICY + POLICY_BYTES].copy_from_slice(&policy.to_bytes());
-        assert_eq!(posted(&H, &d), Some((policy, None)), "nothing posted yet");
-        let at = rq::HEAD_LEN + 2 * rq::QUERY_STRIDE;
+        assert_eq!(posted(&H, d), Some((policy, None)), "nothing posted yet");
+        let at = l.head_len + 2 * rq::QUERY_STRIDE;
         d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(at as u32).to_le_bytes());
         d[at + 4] = 2;
         d[at + 5] = 5;
@@ -446,11 +491,11 @@ mod tests {
         d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&body.date_unix.to_le_bytes());
         d[rq::FACT_DIGEST..rq::FACT_DIGEST + 32].copy_from_slice(&body.digest(&H));
         d[rq::FACT_POSTED] = 2;
-        assert_eq!(posted(&H, &d), Some((policy, Some(body))));
+        assert_eq!(posted(&H, d), Some((policy, Some(body))));
         d[at + 8] = b'A';
-        assert_eq!(posted(&H, &d), None, "a subject that is not the posted digest's");
+        assert_eq!(posted(&H, d), None, "a subject that is not the posted digest's");
         d[at + 8] = b'a';
         d[rq::DISCLOSURE] = rq::DISCLOSE_FULL;
-        assert_eq!(posted(&H, &d), None, "not a fact request");
+        assert_eq!(posted(&H, d), None, "not a fact request");
     }
 }

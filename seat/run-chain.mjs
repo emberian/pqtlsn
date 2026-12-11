@@ -6,6 +6,7 @@
 //        [--other-seat] [--wallet test|phantom:<unpacked extension dir>] [--rpc-port 28899]
 //        [--check off|tags|tags+close] [--disclosure full|fact|fact+subject]
 //        [--fact at-least:1 --subject-pointer /result/rfc1123]
+//        [--transport wss]
 //   node seat/run-chain.mjs --list
 //
 // Which combination a run is comes from the table of combinations (explorer/combos.json, printed
@@ -33,6 +34,15 @@
 // Chrome Web Store, unzipped into <dir>), in Chromium with a profile made for this run in
 // --dir/phantom-profile: a new recovery-phrase wallet with a throwaway password, every connect and
 // signature approved in Phantom's own window (seat/wallet-ext.mjs). No one's real wallet.
+//
+// --transport wss (with --disclosure fact, whose prover is `pqtlsn prove`): the documented path
+// for a tab whose network blocks UDP (docs/RUNNING_A_PROVER.md): `prove --seat-direct ...
+// --seat-wss 127.0.0.1:<port> --seat-wss-cert --seat-wss-key --seat-wss-origin <the page's>`, the
+// page opened with `?chain=1&wss=<port>&transport=wss` and given the registration as always; the
+// tab dials wss://127.0.0.1:<port>/pqtlsn/<ticket> and nothing else. The certificate is a
+// self-signed one for 127.0.0.1 made for the run, which Chromium is told to trust by its key
+// (--ignore-certificate-errors-spki-list), as a WebPKI one would be. The run passes only if the
+// session ran over wss.
 //
 // --other-seat: the refutation. The request names a seat the requester created (another key,
 // another owner) instead of the tab's; the tab must refuse the session before any work, and the
@@ -85,6 +95,11 @@ if (!row.engines.includes(engine)) {
   throw new Error(`--engine ${engine}: the table of combinations serves ${rowName(row)} on a browser seat under ${row.engines.join(" or ")} only`);
 }
 if (disclosure !== "full" && argv.includes("--other-seat")) throw new Error("--other-seat is the refutation of the fully disclosed row");
+const transport = opt("--transport", "webrtc-direct");
+if (!["webrtc-direct", "wss"].includes(transport)) throw new Error("--transport webrtc-direct|wss");
+if (transport === "wss" && (disclosure === "full" || (opt("--wallet", null) || "").startsWith("phantom:"))) {
+  throw new Error("--transport wss runs `pqtlsn prove` (--disclosure fact or fact+subject) in the plain browser");
+}
 // Only a run needs the browser (--list and a refused run do not).
 const { chromium } = await import(join(homedir(), "tools/playwright/node_modules/playwright/index.mjs"));
 const url = opt("--url", "https://api.kraken.com/0/public/Time");
@@ -100,6 +115,13 @@ const subjectPointer = opt("--subject-pointer", "/result/rfc1123");
 const CHECK_FLAG = { tags: "tags", "tags+close": "tags-close" };
 const testWallet = opt("--wallet", null) === "test";
 const phantomExt = (opt("--wallet", "") || "").startsWith("phantom:") ? opt("--wallet", "").slice("phantom:".length) : null;
+
+// The seat page asks a visitor to confirm what a wallet will sign (seat/web/chain.js confirmSigning);
+// the harness confirms as one would, and keeps what it was shown.
+const CONFIRM_SIGNING = `new MutationObserver(() => {
+  const ok = document.getElementById("sign-ok");
+  if (ok && !ok.dataset.seen) { ok.dataset.seen = "1"; (window.__signSummaries ||= []).push(ok.closest("dialog").innerText); ok.click(); }
+}).observe(document, { childList: true, subtree: true });`;
 
 // The injected test wallet (Wallet Standard: it registers on "wallet-standard:app-ready" and
 // announces itself with "wallet-standard:register-wallet").
@@ -134,7 +156,7 @@ const TEST_WALLET = `(() => {
   window.addEventListener("wallet-standard:app-ready", (e) => register(e.detail));
   window.dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
 })();`;
-const RPC_PORT = +opt("--rpc-port", "28899"), RPC = `http://127.0.0.1:${RPC_PORT}`, HTTP = 47971, DIRECT = 47961;
+const RPC_PORT = +opt("--rpc-port", "28899"), RPC = `http://127.0.0.1:${RPC_PORT}`, HTTP = 47971, DIRECT = 47961, WSS = 47962;
 const env = { ...process.env, PATH: `${agave}:${process.env.PATH}` };
 await mkdir(join(dir, "keys"), { recursive: true });
 await mkdir(join(dir, "logs"), { recursive: true });
@@ -210,15 +232,30 @@ try {
     result.wallet = "phantom";
     result.wallet_approvals = phantom.approvals;
   } else {
-    browser = await chromium.launch({ headless: true, args: ["--allow-loopback-in-peer-connection"] });
+    const args = ["--allow-loopback-in-peer-connection"];
+    if (transport === "wss") {
+      // The prover's wss certificate: self-signed for 127.0.0.1, P-256, its key PKCS#8.
+      sh("wss-cert", "openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "wss-key.pem", "-out", "wss-cert.pem",
+        "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"]);
+      const { X509Certificate, createHash } = await import("node:crypto");
+      const spki = new X509Certificate(await readFile(join(dir, "wss-cert.pem"))).publicKey.export({ type: "spki", format: "der" });
+      args.push(`--ignore-certificate-errors-spki-list=${createHash("sha256").update(spki).digest("base64")}`);
+    }
+    browser = await chromium.launch({ headless: true, args });
     page = await browser.newPage();
   }
   if (testWallet) await page.addInitScript(TEST_WALLET);
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
-  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&program=${PROG}&engine=${engine}&server=${host}`;
+  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}${transport === "wss" ? `&wss=${WSS}&transport=wss` : ""}`;
+  await page.addInitScript(CONFIRM_SIGNING);
   await page.goto(pageUrl);
   await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
+  // On a local cluster the page takes no endpoint or program id from the address: typed here, and
+  // confirmed as not the project's program, as a visitor would.
+  await page.fill("#rpc", `127.0.0.1:${RPC_PORT}`);
+  await page.fill("#program", PROG);
+  await page.check("#custom-ack");
   const tab = async (f) => {
     const t = Date.now();
     const r = await page.evaluate(async (name) => { const s = window.seatChain; s.error = null; await s[name](); return s.error; }, f);
@@ -248,7 +285,7 @@ try {
       "--link-key", "00".repeat(32)]), "seat");
     result.other_seat = named;
   }
-  result.combination = `${rowName(row)} | ${engine} | browser webrtc-direct`;
+  result.combination = `${rowName(row)} | ${engine} | browser ${transport}`;
   let REQ = null, prover;
   if (isFact) {
     // 3+4. `pqtlsn prove` creates the fact request naming the tab's seat (the row's check with
@@ -258,7 +295,10 @@ try {
       ...(disclosure === "fact+subject" ? ["--subject-pointer", subjectPointer, "--subject-type", "string"] : []),
       ...(check === "off" ? [] : ["--check", CHECK_FLAG[check]]),
       "--seat", named, "--token", TOK, "--seat-token", STOK, "--engine", engine, "--group", group,
-      "--seat-direct", `127.0.0.1:${DIRECT}`, "--registration-out", "registration.hex", "--work", "work"]);
+      "--seat-direct", `127.0.0.1:${DIRECT}`, "--registration-out", "registration.hex", "--work", "work",
+      ...(transport === "wss"
+        ? ["--seat-wss", `127.0.0.1:${WSS}`, "--seat-wss-cert", "wss-cert.pem", "--seat-wss-key", "wss-key.pem", "--seat-wss-origin", `http://127.0.0.1:${HTTP}`]
+        : [])]);
   } else {
     const spki = /"server_key_spki_sha256": *"([0-9a-f]{64})"/.exec(sh("probe", P, ["probe", `${host}:443`]))[1];
     sh("template", P, ["template", "--url", url, "--out", "tpl.bin"]);
@@ -307,6 +347,9 @@ try {
   }
   if (seatError) throw seatError;
   if (proverExit !== 0) throw new Error("the prover failed");
+  // What carried the session, as the tab opened it.
+  result.transport = ((tabState.events || []).find((e) => e.event === "transport-open") || {}).transport;
+  if (result.transport !== transport) throw new Error(`the session ran over ${result.transport}, not ${transport}`);
 
   if (isFact) {
     // 5. `pqtlsn prove` printed the account's outcome as it was concluded, then settled and

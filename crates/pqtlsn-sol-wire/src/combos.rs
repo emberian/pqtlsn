@@ -20,19 +20,31 @@
 //! |---|---|---|---|
 //! | `CreateRequest` | the policy | [`request`] | the program (authoritative), the requester's client and page before they send |
 //! | `Claim` | the policy | [`request`], [`servable_by`] | a pool prover's daemon before it claims and bonds |
-//! | the hello | policy, session, deployment | [`session`], [`serve`], [`deploy`] | the prover before it dials, the seat before any work (authoritative) |
+//! | the hello | policy, session, deployment | [`session`], [`serve`], [`deploy`] | the prover before it dials; the seat before any work (authoritative), of the deployment its own half ([`seat_serves`]: it knows its kind, the prover how it reaches it) |
 //! | `Commit` | policy, the statement | [`serve`] on [`Session::of_statement`] | the program, as the backstop: nothing is first refused here |
 //!
 //! Two properties make the points agree, both checked by this module's tests over every
-//! combination: a policy [`request`] accepts has a session [`serve`] accepts (nothing creatable is
-//! unservable), and a chain-ordered session [`session`] accepts serves some policy (no seat runs a
-//! session the program will refuse).
+//! combination: a policy [`request`] accepts has a session [`serve`] accepts (no policy that can
+//! be created is unservable), and a chain-ordered session [`session`] accepts serves some policy
+//! (no seat runs a session the program will refuse). Both are about these axes and nothing else.
+//! The table does not read a request's queries, fees or deadline, so a servable policy does not
+//! make a request one a session can conclude: a fact whose queries do not fit its predicate (a
+//! decimal bound over a string, a subject outside the value's object) has a servable policy.
 //!
-//! No component keeps a rule of its own. `pqtlsn_mpc::session::Config::check`,
-//! `pqtlsn_mpc::chain::Registration::refusal`, the seat's hello, the program's `create_request`
-//! and `check_statement`, the prover daemon's `servable` and the page's form are callers of this
-//! module; `cargo run -p pqtlsn-sol-wire --example combos` prints the table for `docs/` and as
-//! JSON for the pages. A new axis value is added here, with its rules, and nowhere else.
+//! No component keeps a rule of its own about which combinations exist. The callers of this
+//! module: `pqtlsn_mpc::session::Config::check` ([`session`], both parties);
+//! `pqtlsn_mpc::chain::Registration::refusal` ([`serve`], the seat's admission of a request
+//! account and the prover's before it dials); the seat's hello (`pqtlsn_mpc::remote`: those two
+//! and [`seat_serves`] for the kind of seat it is); the program's `create_request` ([`request`])
+//! and `check_statement` ([`serve`]); the prover's `notarize` ([`deploy`], before it dials); the
+//! requester's clients before they send a `CreateRequest` (`pqtlsn prove`, `pqtlsn-sol`:
+//! [`request`]); the prover daemon's `servable` ([`request`], [`servable_by`]).
+//! `cargo run -p pqtlsn-sol-wire --example combos` prints the table for `docs/` and as JSON for
+//! the pages: the explorer shows a request's row of it; the prove page asks for one policy,
+//! which a test of its bridge holds to the table. What a daemon's operator switches off
+//! (`NotaryLimits`) and the request's other terms (fees, the deadline, the server, the
+//! queries) are not combinations and are not here. A new axis value is added here, with its
+//! rules, and nowhere else.
 
 /// Declares an axis: a fieldless enum with every value ([`ALL`](Self::ALL)) and its name.
 macro_rules! axis {
@@ -803,12 +815,24 @@ pub const fn verdict(c: &Combination) -> Result<(), Rule> {
     deploy(&c.session, &c.deployment)
 }
 
+/// The seat's half of [`deploy`]: whether a seat of kind `seat` serves session `s` at all, over
+/// some transport the table has for that kind, or the rule that says why not. A seat asks this
+/// of its own kind at the hello (`pqtlsn_mpc::remote::NotaryLimits::kind`), before any work; how
+/// it is reached is the prover's half ([`deploy`], before it dials).
+pub const fn seat_serves(s: &Session, seat: SeatKind) -> Result<(), Rule> {
+    let transport = match seat {
+        SeatKind::Browser => Transport::WebRtcDirect,
+        SeatKind::Daemon | SeatKind::Attested => Transport::Tcp,
+    };
+    deploy(s, &Deployment { seat, transport, tx: TxFormat::Legacy })
+}
+
 /// Whether a prover that runs `engine` over `suite`, reaching a seat of kind `seat`, can serve a
-/// request of policy `r` at all: some session [`serve`] accepts and [`deploy`] carries exists. A
-/// pool prover's daemon asks this before it claims (and bonds).
+/// request of policy `r` at all: some session [`serve`] accepts and a seat of that kind serves
+/// ([`seat_serves`]) exists. A pool prover's daemon asks this before it claims (and bonds).
 #[must_use]
 pub fn servable_by(r: &Request, engine: Engine, seat: SeatKind) -> bool {
-    Session::all().any(|s| s.engine == engine && serve(r, &s).is_ok() && Deployment::all().any(|d| d.seat == seat && deploy(&s, &d).is_ok()))
+    Session::all().any(|s| s.engine == engine && serve(r, &s).is_ok() && seat_serves(&s, seat).is_ok())
 }
 
 /// What a property of a combination means for whoever relies on its answer: whose collusion (or
@@ -1018,8 +1042,9 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
-    /// Nothing creatable is unservable: every policy `CreateRequest` takes has a session that
-    /// serves it and a deployment that carries it (review F5 was a policy that could never commit).
+    /// No policy that can be created is unservable: every policy `CreateRequest` takes has a
+    /// session that serves it and a deployment that carries it (review F5 was a policy that could
+    /// never commit). Of the policy alone: a request's queries are not the table's.
     #[test]
     fn every_policy_the_program_takes_can_be_served() {
         let mut taken = 0;
@@ -1180,6 +1205,37 @@ mod tests {
         for d in Deployment::all().filter(|d| deploy(&s, d).is_ok()) {
             assert_eq!(deploy(&late, &d), if d.seat == SeatKind::Browser { Err(Rule::BrowserPrepared) } else { Ok(()) }, "{d:?}");
         }
+    }
+
+    /// The seat's half of the deployment is the table's: a seat of a kind serves a session
+    /// exactly when some deployment of that kind carries it, and what it refuses it refuses by a
+    /// rule that reads the session and the kind alone, never the transport.
+    #[test]
+    fn a_seat_serves_what_some_deployment_of_its_kind_carries() {
+        let mut refused = Vec::new();
+        for s in Session::all().filter(|s| session(s).is_ok()) {
+            for kind in SeatKind::ALL {
+                let carried = Deployment::all().any(|d| d.seat == *kind && deploy(&s, &d).is_ok());
+                assert_eq!(seat_serves(&s, *kind).is_ok(), carried, "{s:?} {kind:?}");
+                if let Err(rule) = seat_serves(&s, *kind) {
+                    assert!(Deployment::all().filter(|d| d.seat == *kind).all(|d| deploy(&s, &d) == Err(rule)), "{rule:?} reads the transport");
+                    if !refused.contains(&rule) {
+                        refused.push(rule);
+                    }
+                }
+            }
+        }
+        // A daemon serves every session the table has; a tab and an attested seat refuse by these.
+        assert!(Session::all().filter(|s| session(s).is_ok()).all(|s| seat_serves(&s, SeatKind::Daemon).is_ok()));
+        let rules = [
+            Rule::BrowserTail,
+            Rule::BrowserSplitHybrid,
+            Rule::BrowserConnection,
+            Rule::BrowserPrepared,
+            Rule::BrowserOneSeat,
+            Rule::AttestedOneSeat,
+        ];
+        assert!(rules.iter().all(|rule| refused.contains(rule)) && refused.len() == rules.len(), "{refused:?}");
     }
 
     /// A pool prover's daemon: it can serve a request only with an engine and a seat that some

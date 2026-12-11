@@ -20,7 +20,10 @@
 //                              offers when neither #direct= nor link= names a relayed session
 //   link=ws://host:port/link   a relayed session through a WebSocket bridge to the prover
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
-//   transport=webtransport|webrtc-direct  only this transport for #direct= (no fallback)
+//   transport=webtransport|webrtc-direct|wss  only this transport for #direct= (no fallback)
+//   wss=<port>                 the prover's wss listener (`prove --seat-wss`) on the registration's
+//                              address, for a network that blocks UDP: dialed with the registration's
+//                              ticket (wss.js) after WebRTC Direct fails, or alone under transport=wss
 //   server=<name>              a server name this seat attests (repeatable; default any)
 //   engine=asymmetric|authenticated (repeatable; default both)
 //   report=1                   POST what was measured to this origin's /result (the local runner)
@@ -115,7 +118,7 @@ async function openStream(direct) {
     const bytes = registrationBytes(direct.trim());
     const reg = rtc.decodeRegistration(bytes);
     const only = q.get("transport");
-    if (reg.webtransport && only !== "webrtc-direct") {
+    if (reg.webtransport && only !== "webrtc-direct" && only !== "wss") {
       const wt = await load("wt.js");
       if (wt.available() || only === "webtransport") {
         try {
@@ -127,7 +130,20 @@ async function openStream(direct) {
       }
     }
     if (only === "webtransport") throw new Error("transport=webtransport: the registration offers no WebTransport endpoint");
-    return Object.assign(await rtc.dialDirect(bytes), { transport: "webrtc-direct" });
+    const wssPort = Number(q.get("wss")) || 0;
+    if (only === "wss" && !wssPort) throw new Error("transport=wss: the page needs wss=<port> (prove --seat-wss)");
+    const overWss = async () => {
+      const wss = await load("wss.js");
+      return Object.assign(await wss.dialWss(wss.wssTicketUrl(reg, wssPort)), { transport: "wss" });
+    };
+    if (only === "wss") return overWss();
+    try {
+      return Object.assign(await rtc.dialDirect(bytes), { transport: "webrtc-direct" });
+    } catch (e) {
+      if (!wssPort || only === "webrtc-direct") throw e;
+      window.seatEvents.push({ event: "webrtc-direct-failed", error: String(e) });
+      return overWss();
+    }
   }
   return Object.assign(await wsStream(defaultLink()), { transport: "websocket" });
 }

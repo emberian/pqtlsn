@@ -4,13 +4,15 @@
     python3 sol/mainnet.py preflight [--so FILE] [--program ID] [--payer ADDR]
     python3 sol/mainnet.py verify --program ID --so FILE
     python3 sol/mainnet.py so FILE
+    python3 sol/mainnet.py mints RUNNING NEW
     python3 sol/mainnet.py requests --program ID
 
 `preflight`: the cluster is mainnet; the DREGG mint exists with the shape the program handles
 (Token-2022, 6 decimals, no mint or freeze authority, no extension but the metadata pointer and the
 metadata); the builders' associated token account (exists, or who creates it); the feature gates the
 program needs; the upgrade authority's balance; the rent of every account at today's rate; recent
-priority fees. With `--so`, also `so`'s checks; with `--program`, the deployed program's state.
+priority fees. With `--so`, also `so`'s checks; with `--program`, the deployed program's state; with
+both, `mints`' check of the deployed program against `--so`.
 
 `verify`: the bytes the cluster runs for `--program` are `--so`'s (the ProgramData account's ELF
 equals the file, and whatever follows it up to the account's end is zero).
@@ -20,6 +22,12 @@ deadline among the unsettled: what an upgrade waits for (sol/DEPLOY.md, "Upgradi
 
 `so`: a built `.so` holds the mainnet mint, the builders' wallet and Intel's root key hash, and not
 the devnet test mint or the test root.
+
+`mints`: an upgrade from the program in RUNNING (`solana program dump`) to NEW keeps the DREGG mint:
+each pins exactly one of the mints this script knows, the same one. The mint is the build's, not
+stored per request: `Settle` and `CloseRequest` take only the running build's, so an upgrade to a
+build with another mint freezes every funded escrow until one with the old mint runs again
+(sol/DEPLOY.md, "Upgrading in place").
 
 The RPC endpoint is Helius, with the key read from ~/.helius-key at run time (never printed, never
 in a command line), unless --rpc names another (https://api.mainnet-beta.solana.com works for all
@@ -69,13 +77,13 @@ ACCOUNT_EXTENSIONS_OK = {7}  # ImmutableOwner
 # Account sizes in bytes (pqtlsn_sol_wire, sol/program/src/lib.rs `tail::len`; checked 2026-12-10).
 ACCOUNTS = [
     ("program account (loader)", 36, "once; held for good"),
-    ("seat", 321, "per seat; back to its owner at CloseSeat less a 40-byte tombstone"),
+    ("seat", 369, "per seat; back to its owner at CloseSeat less a 40-byte tombstone"),
     ("seat tombstone (kept at CloseSeat)", 40, "per closed seat; never refunded"),
-    ("seat attestation record", 309, "per attested seat"),
+    ("seat attestation record", 512, "per attested seat (PQSLATT2)"),
     ("PCK CA record", 110, "once per PCK CA (Platform or Processor)"),
     ("CRL record", 3842, "once per issuer (Intel's root CA, the PCK CA)"),
-    ("TCB info record", 8 + 1881, "once per FMSPC"),
-    ("QE identity record", 8 + 184, "once"),
+    ("TCB info record", 110 + 3285, "once per FMSPC"),
+    ("QE identity record", 110 + 320, "once"),
     ("collateral buffer (largest)", 10240, "while a document is posted; closed after"),
     ("request, 1 query, no template bytes", 2160, "per request; back to its payer at CloseRequest"),
     ("request, 8 queries, 4,096 template bytes", 8064 + 4096, "the largest request"),
@@ -230,6 +238,24 @@ def check_so(path, r):
     return len(d)
 
 
+def pinned_mints(elf):
+    """The mints this script knows that `elf` holds (a build pins one)."""
+    return sorted(m for m in (DREGG_MINT, DEVNET_TEST_MINT) if b58decode(m) in elf)
+
+
+def check_mints(running, new, r):
+    a, b = pinned_mints(running), pinned_mints(new)
+    r.check(len(a) == 1 and a == b,
+            f"the new build pins the running one's mint (running {a or 'none known'}, new {b or 'none known'}): "
+            "Settle and CloseRequest take only the running build's mint, so another freezes every funded escrow")
+
+
+def mints(args):
+    r = Report()
+    check_mints(open(args[0], "rb").read(), open(args[1], "rb").read(), r)
+    return 1 if r.failed else 0
+
+
 def preflight(args):
     rpc, r = rpc_from(args), Report()
     so_len = None
@@ -291,7 +317,9 @@ def preflight(args):
 
     if opt(args, "--program"):
         print(f"the program {opt(args, '--program')}")
-        program_state(rpc, opt(args, "--program"), r)
+        d = program_state(rpc, opt(args, "--program"), r)
+        if d is not None and opt(args, "--so"):
+            check_mints(d[45:], open(opt(args, "--so"), "rb").read(), r)
 
     print("rent at today's rate (getMinimumBalanceForRentExemption)")
     per = rpc.rent(1) - rpc.rent(0)
@@ -375,14 +403,14 @@ def requests(args):
 
 
 def main(argv):
-    if len(argv) < 2 or argv[1] not in ("preflight", "verify", "so", "requests"):
+    if len(argv) < 2 or argv[1] not in ("preflight", "verify", "so", "mints", "requests"):
         print(__doc__)
         return 2
     if argv[1] == "so":
         r = Report()
         check_so(argv[2], r)
         return 1 if r.failed else 0
-    return {"preflight": preflight, "verify": verify, "requests": requests}[argv[1]](argv[2:])
+    return {"preflight": preflight, "verify": verify, "mints": mints, "requests": requests}[argv[1]](argv[2:])
 
 
 if __name__ == "__main__":

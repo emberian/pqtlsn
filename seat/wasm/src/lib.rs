@@ -289,7 +289,9 @@ fn serve(link: u32, args: &str) -> String {
         }),
         engines: args.engines.clone(),
         identity: identity.clone(),
-        limits: NotaryLimits { chain, ..NotaryLimits::default() },
+        // A tab: what the table says no browser seat serves is refused by the table's rule
+        // (`combos::seat_serves`); it has no switches of its own to turn on.
+        limits: NotaryLimits { chain, kind: pqtlsn_sol_wire::combos::SeatKind::Browser, ..NotaryLimits::default() },
     };
     let started = Instant::now();
     // A prover that stops talking frees the tab at a deadline, as it frees a daemon's thread.

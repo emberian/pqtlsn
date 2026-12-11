@@ -145,7 +145,7 @@ a byte; a local `solana-test-validator` charges 5,080):
   refunded to whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest`
   after settlement, which the requester may post at once (`pqtlsn-sol close-request`; the example
   consumer's `Close`) and anyone after `CLOSE_GRACE` (216,000 slots);
-- a seat (321 B; 1,156,175 lamports on mainnet, at the same 2,575 lamports a byte): refunded to its owner by `CloseSeat`, less a 40-byte tombstone's
+- a seat (369 B; 1,279,775 lamports on mainnet, at the same 2,575 lamports a byte): refunded to its owner by `CloseSeat`, less a 40-byte tombstone's
   rent (432,600 lamports; magic and owner, `seat::CLOSED_LEN`) kept at the seat's address
   for good, so that the address never names another seat; seat fees are paid at settlement straight to a
   token account of the owner, so a seat holds no vault;
@@ -195,11 +195,19 @@ earlier build funded. Each build keeps this:
   `builder_account` do), and extend `retired_layouts_read_with_todays_offsets_and_defaults` in the wire crate. A layout
   leaves `RETIRED` only once `getProgramAccounts` with its magic at offset 0 returns nothing on every cluster the
   program runs on.
+- **The mint never changes.** The DREGG mint is the build's (`chain::DREGG_MINT`, `SOL_PQTLSN_DREGG_MINT` at build
+  time), not stored per request: `Settle` and `CloseRequest` take only the running build's mint, so an upgrade to a
+  build with another mint freezes every funded escrow (nothing settles or closes; the escrow is untouched) until a
+  build with the old mint runs again. One cluster, one mint, for good: `python3 sol/mainnet.py mints RUNNING NEW`
+  (and `preflight --so NEW --program $P`, against the deployed program) refuses a `.so` that pins another mint than
+  the one the cluster runs.
 - **The upgrade tests** (`sol/client/tests/e2e.rs`) load earlier builds from `sol/target/deploy/upgrade/`:
   `requests_of_the_previous_layout_settle_and_close_after_an_in_place_upgrade` funds five requests (fulfilled,
   released, committed, claimed, open) under the previous layout's build, upgrades at the same program id, and settles
   and closes them all; `an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares` does the same across a
-  build with another `SOL_PQTLSN_BUILDER`. Build them, the first from a commit export of the last commit of the
+  build with another `SOL_PQTLSN_BUILDER`; `an_upgrade_to_another_mint_freezes_funded_escrows_and_the_preflight_refuses_it`
+  upgrades to a build with another `SOL_PQTLSN_DREGG_MINT`, shows the escrow frozen, and runs `mainnet.py mints` on
+  the two binaries. Build them, the first from a commit export of the last commit of the
   previous layout (v11: `72b940e`):
 
   ```sh
@@ -209,14 +217,18 @@ earlier build funded. Each build keeps this:
   cd <repo>/sol/program && SOL_PQTLSN_BUILDER=D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq \
     cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/upgrade/other -- --ignore-rust-version
   mv ../target/deploy/upgrade/other/pqtlsn_sol_program.so ../target/deploy/upgrade/pqtlsn_sol_program_other_builder.so
+  SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
+    cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/upgrade/other -- --ignore-rust-version
+  mv ../target/deploy/upgrade/other/pqtlsn_sol_program.so ../target/deploy/upgrade/pqtlsn_sol_program_other_mint.so
   cargo-build-sbf --arch v3 -- --ignore-rust-version    # the default build again, for the other tests
   ```
 
   Its own target directory for the export: a second tree built in the shared target can come out "Fresh" with the
   first tree's binary. Before a real upgrade, run them with `SOL_PQTLSN_PREV_SO` set to the `.so` the cluster runs
   (`solana program dump`).
-- **Seats** are `PQSLSEA2` (321 bytes) since the seat account names the seat's link key (`seat::LINK_KEY`,
-  DESIGN.md §2). A `PQSLSEA1` seat (289 bytes) names none and is retired by an upgrade to this layout: no request
+- **Seats** are `PQSLSEA2` (369 bytes) since the seat account names the seat's link key (`seat::LINK_KEY`,
+  DESIGN.md §2) and keeps the first Jorts key and expiry its address was derived from (`seat::FIRST_*`), so it
+  opens its own address. A `PQSLSEA1` seat (289 bytes) names none and is retired by an upgrade to this layout: no request
   is created, committed or released under it and it cannot be attested or rotated; `CloseSeat` returns its rent to
   its owner, and `Settle` still reads its owner for a release it made before the upgrade. A request naming one
   that is not yet released at the upgrade expires with every amount back. Each seat's owner creates its seat
@@ -271,6 +283,27 @@ which every client prints and which `--mainnet-public-and-upgradeable` acknowled
   (the measurement on the page) on a platform Intel's collateral rates; it sees the response, as a seat does.
 - that seat's RPC provider, Helius, one provider: the seat trusts it for its view of the chain.
 - every response a request opens is public, on-chain, for good.
+
+### What the upgrade authority can and cannot do
+
+From the outside review of money across upgrades (2026-12-10), against the program's source. With no timelock and
+no second signature, the authority can deploy code that:
+- signs Token-2022 transfers as any request PDA (each stores its requester, nonce and bump) and drains its whole
+  escrow anywhere, whatever its outcome, bond, fees, builders' wallet, settled flag or layout;
+- writes any request's state, answer or amounts, and closes any account the program owns (requests, seats,
+  attestations, buffers, collateral) to wherever it likes;
+- changes the mint or token program it assumes (and an honest upgrade to another mint freezes every escrow:
+  "Upgrading in place"), the builders' rate and wallet for later requests, the attestation root, the accepted
+  measurements, and every rule a seat or a request is checked by;
+- so deceives any program that trusts this one's accounts, though it still cannot make a real Jorts or ML-DSA
+  signature without the seat's key.
+
+What a funded request stored (its fees, the builders' shares and wallet) and the retired-layout readers bind
+honest upgrades only. The authority cannot, by holding that authority: spend users' wallets or their token
+accounts outside the escrows (their owners are not the program's PDAs); change DREGG's supply or freeze it (the
+mint has no mint or freeze authority); undo a transfer that landed or reopen an escrow that closed; learn a seat's
+private keys, a prover's unpublished pad or a request's private bytes from the chain; or write another program's
+accounts (it reaches them only through what they trust of this one).
 
 ### What the owner needs
 
@@ -381,12 +414,12 @@ untried.
 | ProgramData (the 364,232-byte `.so` + 45) | 364,277 | 0.938342875 | the deploy's fee payer; back if the program is closed |
 | deploy (and upgrade) write buffer | 364,269 | 0.938322275 | the fee payer, during the deploy only |
 | program account | 36 | 0.000422300 | the fee payer, for good |
-| seat | 321 | 0.001156175 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
-| seat attestation record | 309 | 0.001125275 | the seat's owner |
+| seat | 369 | 0.001279775 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
+| seat attestation record (`PQSLATT2`) | 512 | 0.001648000 | the seat's owner |
 | PCK CA record (one: the Platform or Processor CA) | 110 | 0.000612850 | whoever posts the collateral first |
 | CRL record (Intel's root CA, the PCK CA) | 3,842 each | 0.010222750 each | the same |
-| TCB info record (per FMSPC) | 1,889 | 0.005193775 | the same |
-| QE identity record | 192 | 0.000824000 | the same |
+| TCB info record (per FMSPC) | 3,395 | 0.009071725 | the same |
+| QE identity record | 430 | 0.001436850 | the same |
 | collateral buffer (the largest document) | 10,240 | 0.026697600 | its poster, while a document is posted |
 | request, one query, no template bytes | 2,160 | 0.005891600 | `CreateRequest`'s payer; back at `CloseRequest` |
 | request, eight queries, 4,096 template bytes | 12,160 | 0.031641600 | the same |
@@ -396,9 +429,9 @@ untried.
 
 **The owner funds**: 1.877 SOL in the fee payer for the deploy, of which 0.938765 stays locked in the program and
 0.938322 comes back when the buffer closes, plus about 0.002 SOL of fees and the priority fee; and for the public
-seat 0.029 SOL locked (the seat, its attestation, one PCK CA, two CRLs, one TCB info, the QE identity: 29,275,175
+seat 0.034 SOL locked (the seat, its attestation, one PCK CA, two CRLs, one TCB info, the QE identity: 34,494,700
 lamports) plus 0.027 SOL in flight while a collateral document is posted, plus transaction fees for every release
-and collateral refresh. Total locked about 0.968 SOL; about 1.94 SOL in hand on the day.
+and collateral refresh. Total locked about 0.973 SOL; about 1.94 SOL in hand on the day.
 
 ### Priority fees
 
@@ -418,7 +451,9 @@ it, never once its window has passed.
 "Upgrading in place" above holds; on mainnet, in this order:
 
 1. Build the new commit as in step 1, run the upgrade tests against the program mainnet runs
-   (`solana -C ~/keys/solana-mainnet.yml program dump $P prev.so`, then `SOL_PQTLSN_PREV_SO=prev.so`), and preflight.
+   (`solana -C ~/keys/solana-mainnet.yml program dump $P prev.so`, then `SOL_PQTLSN_PREV_SO=prev.so`), and preflight
+   with both `--so` and `--program $P`: it refuses a build that pins another mint than the program it replaces
+   ("Upgrading in place", "The mint never changes").
 2. Drain: say on the page that requests are paused, stop the public seat from admitting new sessions, and wait
    until `python3 sol/mainnet.py requests --program $P` shows nothing open, claimed, committed or released and
    unsettled (it prints the latest deadline among the unsettled; at most `MAX_DEADLINE_SLOTS` ahead). What is not

@@ -86,7 +86,9 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<(&'static str, u64,
                 chain: pki.leaf.0.clone(),
                 key: pki.leaf.1.clone(),
                 admission: Admission::new(Bounds::default()),
-                origins: pqtlsn_transport::wss::Origins::Only(Vec::new()),
+                // The notary here is native: it sends no `Origin`.
+                origins: pqtlsn_transport::wss::Origins::Any,
+                ticket: wsscommon::TICKET,
             })
             .unwrap();
             let addr = l.local_addr();
@@ -129,6 +131,79 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<(&'static str, u64,
         println!("  {:<18} {:>8.1} ms {:>10} B {:>4} rounds", p.name, p.wall.as_secs_f64() * 1e3, p.traffic.bytes, p.traffic.rounds);
     }
     (report.phases.iter().map(|p| (p.name, p.traffic.bytes, p.traffic.rounds)).collect(), wall)
+}
+
+/// Review V4: a link whose far end is not the seat the prover names does not end the attempt.
+/// Over wss (the ticket admits both: a seat operator that kept another seat's registration, say),
+/// a notary under another key dials first and is refused at its hello; the named seat dials after
+/// that refusal, and the session completes with it.
+#[test]
+fn a_wrong_key_link_first_then_the_seat_and_the_session_completes() {
+    use pqtlsn_mpc::remote::{connect_prover_first, SeatKey, NOT_THE_SEAT};
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let notary = |seed: u8| {
+        let p = policy.clone();
+        NotaryConfig {
+            policy: Box::new(move |name| (name == common::HOST).then(|| p.clone())),
+            engines: vec![SessionEngine::Asymmetric],
+            identity: std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[seed; 32])),
+            limits: NotaryLimits::default(),
+        }
+    };
+    let (seat, other) = (notary(7), notary(8));
+    let seat_key = seat.public_key();
+    let pin = SeatKey::Sha3(pqtlsn_crypto::keccak::sha3_256(&seat_key));
+    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    cfg.engine = SessionEngine::Asymmetric;
+    let tls = wsscommon::pki("127.0.0.1");
+    let l = pqtlsn_transport::wss::WssListener::bind(pqtlsn_transport::wss::WssConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        chain: tls.leaf.0.clone(),
+        key: tls.leaf.1.clone(),
+        admission: Admission::new(Bounds::default()),
+        origins: pqtlsn_transport::wss::Origins::Any,
+        ticket: wsscommon::TICKET,
+    })
+    .unwrap();
+    let addr = l.local_addr();
+    let root = tls.root.clone();
+    // One thread dials as both, in order: the other notary's hello has ended before the seat dials.
+    let dialers = std::thread::spawn(move || {
+        let first = serve_notary_link(Box::new(wsscommon::dial(addr, &root).unwrap()), &other, |_| {});
+        let second = serve_notary_link(Box::new(wsscommon::dial(addr, &root).unwrap()), &seat, |_| {});
+        (first.map(|_| ()), second)
+    });
+    let mut refusals = Vec::new();
+    let (mut session, _permit) = connect_prover_first(
+        cfg,
+        policy.clone(),
+        // As `pqtlsn prove` takes a link (`DirectEndpoints::accept`): claimed at once, so the
+        // listener does not close it at the unproved hello timeout while the session runs.
+        |step| {
+            l.accept(step).map(|a| {
+                a.permit.claimed(Instant::now()).unwrap();
+                (a.link, a.permit)
+            })
+        },
+        Instant::now() + Duration::from_secs(60),
+        || pqtlsn_crypto::mldsa::SigningKey::from_seed(&[2; 32]),
+        None,
+        pin,
+        |e| refusals.push(e.clone()),
+    )
+    .expect("the seat, after the other notary");
+    assert_eq!(refusals, vec![pqtlsn_mpc::error::MpcError::Refused(NOT_THE_SEAT)], "one refusal: the other key");
+    session.preprocess().unwrap();
+    let (r, seen) = run_against_test_server(&mut session, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    let n = r.unwrap();
+    assert_eq!(seen.request, REQUEST);
+    verify_release(&[seat_key], 1, &n.release).unwrap();
+    drop(session);
+    let (first, second) = dialers.join().unwrap();
+    assert!(first.is_err(), "the other notary served nothing");
+    second.unwrap();
+    drop(l);
 }
 
 #[test]

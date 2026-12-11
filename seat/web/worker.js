@@ -149,30 +149,108 @@ const hostErrors = [];
 // A public RPC endpoint answers 429 to a polling seat (api.devnet.solana.com does: found on devnet,
 // 2026-12-10). Such an answer is asked again after its Retry-After, else after 0.5 s doubling to
 // 8 s, for up to about 40 s; every call the seat makes is a read.
+//
+// An endpoint is the visitor's choice, not the project's, and may be hostile: each attempt has a
+// deadline (RPC_DEADLINE_MS, the native seat's read timeout) and its body a cap (RPC_MAX_BYTES:
+// the largest account the seat reads is a request account, at most 10 KiB of data since a program
+// creates no larger one in a call, about 14 KiB in base64), counted as the bytes arrive, so an
+// endpoint that never finishes or streams without end fails the call instead of holding the seat
+// past its session timeout or filling the tab's memory.
+const RPC_DEADLINE_MS = 20000;
+const RPC_MAX_BYTES = 64 * 1024;
 const tooManyWait = (retryAfter, backoff) => {
   const s = Number.parseInt(retryAfter || "", 10);
   return Number.isFinite(s) ? Math.min(s, 10) * 1000 : backoff;
 };
-function rpcPostSync(url, body) {
+/** One POST of `body` to `url`: {status, text}, or a rejection when an attempt passes `deadlineMs`
+ *  or its body passes `maxBytes`. A 429 is asked again as above. */
+async function boundedPost(url, body, deadlineMs, maxBytes, fetchImpl = fetch) {
   for (let backoff = 500, waited = 0; ; backoff = Math.min(backoff * 2, 8000)) {
-    const x = new XMLHttpRequest();
-    x.open("POST", url, false);
-    x.setRequestHeader("Content-Type", "application/json");
-    x.send(body);
-    if (x.status !== 429 || waited >= 40000) return { status: x.status, text: x.responseText };
-    const w = tooManyWait(x.getResponseHeader("retry-after"), backoff);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, w);
-    waited += w;
+    const abort = new AbortController();
+    let late = null;
+    const timer = setTimeout(() => { late = new Error(`no answer within ${deadlineMs / 1000} s`); abort.abort(late); }, deadlineMs);
+    try {
+      const r = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal: abort.signal });
+      if (r.status === 429 && waited < 40000) {
+        abort.abort();
+        const w = tooManyWait(r.headers.get("retry-after"), backoff);
+        clearTimeout(timer);
+        await new Promise((res) => setTimeout(res, w));
+        waited += w;
+        continue;
+      }
+      const declared = Number(r.headers.get("content-length"));
+      if (declared > maxBytes) { abort.abort(); throw new Error(`a body of ${declared} bytes, over ${maxBytes}`); }
+      const parts = [];
+      let n = 0;
+      const reader = r.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        n += value.length;
+        if (n > maxBytes) { abort.abort(); throw new Error(`a body over ${maxBytes} bytes`); }
+        parts.push(value);
+      }
+      const all = new Uint8Array(n);
+      let o = 0;
+      for (const x of parts) { all.set(x, o); o += x.length; }
+      return { status: r.status, text: new TextDecoder().decode(all) };
+    } catch (e) {
+      throw late || e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
-async function rpcPostAsync(url, body) {
-  for (let backoff = 500, waited = 0; ; backoff = Math.min(backoff * 2, 8000)) {
-    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
-    if (r.status !== 429 || waited >= 40000) return { status: r.status, text: await r.text() };
-    const w = tooManyWait(r.headers.get("retry-after"), backoff);
-    await new Promise((res) => setTimeout(res, w));
-    waited += w;
+const rpcPostAsync = (url, body) => boundedPost(url, body, RPC_DEADLINE_MS, RPC_MAX_BYTES);
+
+// Under sab the instance cannot wait for a promise: the call runs in a helper worker (the same
+// boundedPost) and this worker blocks on a SharedArrayBuffer for its answer, no longer than every
+// attempt's deadline and the 429 waits together. Header (Int32): [0] state (0 waiting, 1 answered,
+// 2 failed), [1] HTTP status, [2] body length; then the body, or the error's words.
+const RPC_HELPER = `"use strict";
+const tooManyWait = ${tooManyWait};
+${boundedPost}
+let buf = null;
+onmessage = async (e) => {
+  if (e.data.buf) { buf = e.data.buf; postMessage("ready"); return; }
+  const hdr = new Int32Array(buf, 0, 4), out = new Uint8Array(buf, 16);
+  try {
+    const r = await boundedPost(e.data.url, e.data.body, ${RPC_DEADLINE_MS}, ${RPC_MAX_BYTES});
+    const b = new TextEncoder().encode(r.text);
+    out.set(b);
+    Atomics.store(hdr, 1, r.status); Atomics.store(hdr, 2, b.length); Atomics.store(hdr, 0, 1);
+  } catch (err) {
+    const b = new TextEncoder().encode(String(err && err.message || err)).subarray(0, 256);
+    out.set(b);
+    Atomics.store(hdr, 2, b.length); Atomics.store(hdr, 0, 2);
   }
+  Atomics.notify(hdr, 0);
+};`;
+let rpcHelper = null;
+async function startRpcHelper() {
+  const buf = new SharedArrayBuffer(16 + RPC_MAX_BYTES);
+  const w = new Worker(URL.createObjectURL(new Blob([RPC_HELPER], { type: "text/javascript" })));
+  await new Promise((res, rej) => { w.onmessage = res; w.onerror = rej; w.postMessage({ buf }); });
+  rpcHelper = { w, buf, hdr: new Int32Array(buf, 0, 4) };
+}
+function rpcPostSync(url, body) {
+  // Replaced after a stuck call, its successor cannot start while the session blocks this worker.
+  if (!rpcHelper) throw new Error("an earlier RPC call never ended: no more calls this session");
+  const { w, buf, hdr } = rpcHelper;
+  Atomics.store(hdr, 0, 0);
+  w.postMessage({ url, body });
+  // Every attempt's deadline and the 429 waits, and a little more for the helper itself.
+  const limit = 6 * RPC_DEADLINE_MS + 45000;
+  if (Atomics.wait(hdr, 0, 0, limit) === "timed-out") {
+    // The helper is stuck in a call it cannot end: replace it, so a late answer lands nowhere.
+    w.terminate();
+    rpcHelper = null;
+    throw new Error(`no answer within ${limit / 1000} s`);
+  }
+  const words = dec.decode(new Uint8Array(buf, 16, Atomics.load(hdr, 2)).slice());
+  if (Atomics.load(hdr, 0) === 2) throw new Error(words);
+  return { status: Atomics.load(hdr, 1), text: words };
 }
 function tookRpc(url, r) {
   if (r.status !== 200) { hostErrors.push(`${url}: HTTP ${r.status}`); return -1; }
@@ -229,6 +307,7 @@ async function init(msg) {
       },
     },
   };
+  if (msg.mode === "sab") await startRpcHelper();
   const module = await WebAssembly.compile(msg.wasm);
   instance = await WebAssembly.instantiate(module, imports);
   memory = instance.exports.memory;

@@ -340,11 +340,34 @@ fn seat_account(view: &dyn ChainView, reg: &Registration) -> Result<Vec<u8>> {
 
 /// The link key the seat account at `seat` names ([`seat_link_key`], for a seat no request names
 /// yet): what a prover prepares a session with before its request exists
-/// ([`crate::remote::prepare_prover`]). The bind checks the request's own seat again.
+/// ([`crate::remote::prepare_prover`]). The bind checks the request's own seat again. Checked
+/// against the address as [`opened_link_key`] checks it.
 pub fn link_key_of_seat(view: &dyn ChainView, seat: &[u8; 32]) -> Result<[u8; 32]> {
+    opened_link_key(view, seat)
+}
+
+/// Why a prover refuses a seat account whose link key its address does not name.
+pub const SEAT_NOT_OPENED: &str = "the seat account's link key is not the one its address was created with";
+
+/// The link key of the seat account at `seat`, kept only if `seat` is the address the program
+/// gives a seat created with it: `seat` is the program-derived address of
+/// [`pqtlsn_sol_wire::account::seat::digest`] over the account's owner, genesis, first Jorts key
+/// and expiry and this link key ([`pqtlsn_sol_wire::account::seat::opening`]: the account keeps
+/// them all), under the program this view watches (the operator's configuration, not the chain's
+/// answer). So the key rests on the address the prover was given, not on the view: the program
+/// creates a live seat only at that address and never changes its link key, and a view that
+/// reports another link key for the address would have to find another preimage of it.
+pub fn opened_link_key(view: &dyn ChainView, seat: &[u8; 32]) -> Result<[u8; 32]> {
     use pqtlsn_sol_wire::account::seat as st;
-    let seat = seat_account_at(view, seat)?;
-    Ok(seat[st::LINK_KEY..st::LINK_KEY + 32].try_into().expect("32 bytes"))
+    let data = seat_account_at(view, seat)?;
+    let opens = st::opening(&data)
+        .and_then(|created| st::digest(&pqtlsn_crypto::keccak::Keccak256, &data[st::OWNER..st::OWNER + 32].try_into().ok()?, &created))
+        .and_then(|d| crate::soltx::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &d], &view.cluster().program_id))
+        .is_some_and(|(a, _)| a == *seat);
+    if !opens {
+        return Err(MpcError::Refused(SEAT_NOT_OPENED));
+    }
+    Ok(data[st::LINK_KEY..st::LINK_KEY + 32].try_into().expect("32 bytes"))
 }
 
 fn seat_account_at(view: &dyn ChainView, seat: &[u8; 32]) -> Result<Vec<u8>> {
@@ -383,11 +406,11 @@ pub fn check_seat(
 /// ([`pqtlsn_sol_wire::account::seat::LINK_KEY`], [`link_key_hash`] of an ML-DSA-87 key): the one
 /// key a prover of this request accepts at the far end of its link
 /// ([`crate::remote::SeatKey::OnChain`]). The seat account is the program's, made by the seat's
-/// owner and named by the request; the link key in it never changes.
+/// owner and named by the request; the link key in it never changes. Kept only if the request's
+/// seat address opens to it ([`opened_link_key`]); which address that is, the request as the view
+/// reads it says: a prover that knows its seat otherwise (the one it named) compares first.
 pub fn seat_link_key(view: &dyn ChainView, reg: &Registration) -> Result<[u8; 32]> {
-    use pqtlsn_sol_wire::account::seat as st;
-    let seat = seat_account(view, reg)?;
-    Ok(seat[st::LINK_KEY..st::LINK_KEY + 32].try_into().expect("32 bytes"))
+    opened_link_key(view, &reg.seat)
 }
 
 /// The request pays the seat at least `min_seat_fee`, the least its operator works for (design
@@ -621,8 +644,30 @@ impl FakeChain {
         b[st::OWNER..st::OWNER + 32].copy_from_slice(&owner);
         b[st::PK_SEED..st::PK_SEED + pk.len()].copy_from_slice(&pk);
         b[st::LINK_KEY..st::LINK_KEY + 32].copy_from_slice(&link_key_hash(link_key));
+        b[st::FIRST_PK_SEED..st::FIRST_PK_SEED + pk.len()].copy_from_slice(&pk);
         self.accounts.lock().unwrap().insert(address, b);
         *self.seat.lock().unwrap() = address;
+    }
+
+    /// A seat as the program's `CreateSeat` makes it: at the address its owner `owner`, this
+    /// view's genesis, first Jorts key `pk`, `expiry` and link key `link_key` derive under this
+    /// view's program, holding them; the request accounts registered afterwards name it. Returns
+    /// the address.
+    pub fn create_seat(&self, owner: [u8; 32], pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], expiry: u64, link_key: &[u8]) -> [u8; 32] {
+        use pqtlsn_sol_wire::account::seat as st;
+        let created = st::created(&self.cluster.genesis, &pk, expiry, &link_key_hash(link_key));
+        let digest = st::digest(&pqtlsn_crypto::keccak::Keccak256, &owner, &created).expect("CREATE_LEN bytes");
+        let (address, bump) =
+            crate::soltx::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &self.cluster.program_id).expect("a seat address");
+        self.add_seat(address, owner, pk, link_key);
+        if let Some(b) = self.accounts.lock().unwrap().get_mut(&address) {
+            b[st::DIGEST..st::DIGEST + 32].copy_from_slice(&digest);
+            b[st::GENESIS..st::GENESIS + 32].copy_from_slice(&self.cluster.genesis);
+            b[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&expiry.to_le_bytes());
+            b[st::FIRST_EXPIRY..st::FIRST_EXPIRY + 8].copy_from_slice(&expiry.to_le_bytes());
+            b[st::BUMP] = bump;
+        }
+        address
     }
 
     /// Write a commitment for `address` as the program's `Commit` would, if `poster` is its
@@ -1336,6 +1381,46 @@ mod tests {
         let body = Endpoint::parse(&addr).unwrap().call(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#).unwrap();
         assert_eq!(body, r#"{"jsonrpc":"2.0","id":1,"result":7}"#);
         server.join().unwrap();
+    }
+
+    /// Item 1 of the seat-pin follow-ups: a prover keeps a seat account's link key only if the
+    /// seat's address opens to it, so a view that reports another link key (or owner, or first
+    /// key) for the address it was given is refused; a seat whose key rotated and whose expiry was
+    /// lowered still opens its address from its own bytes.
+    #[test]
+    fn a_seats_link_key_is_kept_only_if_its_address_opens_to_it() {
+        use pqtlsn_sol_wire::account::seat as st;
+        let chain = FakeChain { cluster: Cluster { program_id: [0x50; 32], genesis: [0x47; 32] }, ..FakeChain::default() };
+        let (owner, pk, link) = ([8; 32], [5; 40], b"the seat's link key".to_vec());
+        let seat = chain.create_seat(owner, pk, 1_000, &link);
+        assert_eq!(opened_link_key(&chain, &seat).unwrap(), link_key_hash(&link));
+        let set = |at: usize, v: &[u8]| chain.accounts.lock().unwrap().get_mut(&seat).unwrap()[at..at + v.len()].copy_from_slice(v);
+        // Rotated (another Jorts key, a new epoch) and its expiry lowered: the first ones still open it.
+        set(st::PK_SEED, &[6; 40]);
+        set(st::EPOCH, &1u32.to_le_bytes());
+        set(st::EXPIRY, &900u64.to_le_bytes());
+        assert_eq!(opened_link_key(&chain, &seat).unwrap(), link_key_hash(&link), "rotated: opened from FIRST_*");
+        // Any field of the opening reported otherwise: refused.
+        let honest = chain.accounts.lock().unwrap()[&seat].clone();
+        for (at, len) in
+            [(st::LINK_KEY, 32), (st::OWNER, 32), (st::GENESIS, 32), (st::FIRST_PK_SEED, 20), (st::FIRST_PK_ROOT, 20), (st::FIRST_EXPIRY, 8)]
+        {
+            let mut b = honest.clone();
+            b[at] ^= 1;
+            chain.accounts.lock().unwrap().insert(seat, b);
+            assert_eq!(opened_link_key(&chain, &seat), Err(MpcError::Refused(SEAT_NOT_OPENED)), "offset {at} ({len} bytes)");
+        }
+        chain.accounts.lock().unwrap().insert(seat, honest.clone());
+        // The address is what is opened: the same bytes at another address, or under another
+        // program, are refused.
+        chain.accounts.lock().unwrap().insert([9; 32], honest.clone());
+        assert_eq!(opened_link_key(&chain, &[9; 32]), Err(MpcError::Refused(SEAT_NOT_OPENED)));
+        let elsewhere = FakeChain { cluster: Cluster { program_id: [0x51; 32], ..chain.cluster }, ..FakeChain::default() };
+        elsewhere.accounts.lock().unwrap().insert(seat, honest);
+        assert_eq!(opened_link_key(&elsewhere, &seat), Err(MpcError::Refused(SEAT_NOT_OPENED)));
+        // `seat_link_key` and `link_key_of_seat` are this check.
+        assert_eq!(link_key_of_seat(&chain, &seat).unwrap(), link_key_hash(&link));
+        assert_eq!(link_key_of_seat(&chain, &[9; 32]), Err(MpcError::Refused(SEAT_NOT_OPENED)));
     }
 
     /// sol-review-3 L1: plain HTTP only to this host, and endpoints on distinct hosts.

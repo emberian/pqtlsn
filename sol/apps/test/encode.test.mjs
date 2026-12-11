@@ -82,6 +82,17 @@ test("a crates.io reading's request template is the sentry's", () => {
   assert.equal(hex(t.digest), X.crates_io);
 });
 
+test("a URL's port other than 443 is in its template's Host, as pqtlsn notarize sends it; the default is not", () => {
+  // The bytes of crates/pqtlsn-cli/src/main.rs a_non_default_port_is_in_the_host_header_and_the_seat_accepts_it.
+  const req = (host) => `GET /v1/x HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n`;
+  const text = (url) => new TextDecoder().decode(es.getTemplate(url).text);
+  assert.equal(text("https://api.example:8443/v1/x"), req("api.example:8443"));
+  assert.equal(text("https://api.example/v1/x"), req("api.example"));
+  assert.equal(text("https://api.example:443/v1/x"), req("api.example"));
+  assert.notEqual(hex(es.getTemplate("https://api.example:8443/v1/x").digest), hex(es.getTemplate("https://api.example/v1/x").digest));
+  for (const bad of ["https://api.example:0/x", "https://api.example:65536/x", "https://api.example:08443/x", "https://api.example:/x", "https://api.example:8a/x"]) assert.throws(() => es.parseUrl(bad), /not a URL port/, bad);
+});
+
 test("the escrow's Propose, its terms hash and its other instructions are the Rust client's", async () => {
   const X = F.escrow;
   const eix = new es.EscrowIx({ program: X.program, mint: F.mint, pda });

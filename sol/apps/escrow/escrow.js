@@ -4,14 +4,14 @@
 // in the link (#bet=…&url=…); everything else is read from the chain and checked here.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine } from "../lib/ui.js";
-import { clusterFromQuery, loadLayouts, freshAccounts, checkGenesis, wallets, connect, sendAll, refusals, explorerLink, pda, ata, createAtaIx } from "../lib/chain.js";
+import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, freshAccounts, checkGenesis, wallets, connect, sendAll, refusals, explorerLink, pda, ata, createAtaIx } from "../lib/chain.js";
 import { EscrowIx, decodeBet, encodeQuery, getTemplate, parseUrl, readQuery, poolRequestIx, createSeatIx, RULES, RULE_WORDS, ROW_WORDS, TYPES, decimalOk, isSeat } from "../lib/escrow.js";
 import { Layouts, decode, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8 } from "../explorer/codec.js";
 import { rpc as rawRpc } from "../solana.js";
 
 const q = new URLSearchParams(location.search);
 const manifest = JSON.parse($("manifest").textContent);
-let st, C, L, S, LL, eix, signer = null;
+let st, C, L, S, LL, eix, signer = null, genesisSeen = null;
 
 refusals.words = {
   1: "TERMS: malformed, or refused (two parties, 1 ≤ q ≤ neutral seats ≤ 8, a key or name-only, a strike the rule reads, a full window before the expiry)", 2: "ACCOUNT: an account is not what the instruction names",
@@ -26,7 +26,7 @@ refusals.words = {
 const seatWords = (b, s) => {
   if (!b) return {};
   const w = { [b.seatA]: "A's own seat: counts only if it says B wins", [b.seatB]: "B's own seat: counts only if it says A wins" };
-  for (const n of b.neutral) w[n] = n === C.services.seat ? "neutral: the project's devnet seat, on ember's machine bb2" : "neutral";
+  for (const n of b.neutral) w[n] = !C.custom && C.name === "devnet" && n === C.services.seat ? "neutral: the project's devnet seat, on ember's machine bb2" : "neutral";
   return w;
 };
 
@@ -35,14 +35,14 @@ async function main() {
   st = statusLine($("status"), C.rpc);
   $("rpc").value = C.url || "";
   $("rpc").onchange = () => { const p = new URLSearchParams(location.search); p.set("rpc", $("rpc").value.trim()); location.search = p.toString(); };
-  $("cluster-notice").textContent = C.name === "devnet"
-    ? "Solana devnet, the demo deployment. Its program ids, its test DREGG and every account here change without notice when the code moves (sol/DEVNET.md); nothing on devnet is worth money. Research code, not audited. Every response a bet reads becomes public on-chain."
-    : C.name === "mainnet" ? "Mainnet: the escrow is not deployed there yet." : `Cluster ${C.name} at ${C.url}.`;
+  $("cluster-notice").replaceChildren(clusterBanner(C, "Solana devnet, the demo deployment. Its program ids, its test DREGG and every account here change without notice when the code moves (sol/DEVNET.md); nothing on devnet is worth money. Research code, not audited. Every response a bet reads becomes public on-chain.", h));
+  if (C.custom) $("cluster-notice").classList.add("custom");
+  if (C.custom && !C.entered) { customSetup($("view"), C, ["sol", "escrow", "sentry"], h); $("steps").classList.add("hidden"); st.set("a custom deployment: enter it below"); return; }
   if (!C.programs.escrow || !C.url) { st.set("No escrow program on this cluster (or no endpoint)."); return; }
   ({ L, S } = await loadLayouts(manifest));
   LL = new Layouts(L);
   eix = new EscrowIx({ program: C.programs.escrow, mint: C.mint, pda });
-  await checkGenesis(C);
+  genesisSeen = await checkGenesis(C);
   setupWallet();
   setupPropose();
   window.addEventListener("hashchange", route);
@@ -81,7 +81,7 @@ async function drip() {
   if (!C.services.drip) throw new Error("no drip on this cluster");
   const amt = new Uint8Array(8); new DataView(amt.buffer).setBigUint64(0, 1_000_000n, true);
   const transfer = { program: new Uint8Array(32), keys: [{ key: signer.publicKey, signer: true, writable: true }, { key: b58decode(C.services.drip), signer: false, writable: true }], data: Uint8Array.of(2, 0, 0, 0, ...amt) };
-  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), transfer]]);
+  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), transfer]], { spend: { words: `0.001 SOL to the test-DREGG drip (${C.services.drip}), which pays 1,000 test DREGG back to this wallet once.` } });
   $("wallet").append(h("span", {}, " · asked the drip (", txLink(sig), "); it pays within a minute"));
 }
 const txLink = (sig) => h("a", { href: `https://explorer.solana.com/tx/${sig}?cluster=${C.name === "devnet" ? "devnet" : "custom"}` }, sig.slice(0, 16) + "…");
@@ -92,8 +92,8 @@ async function makeSeat() {
   if (!signer) throw new Error("connect a wallet first");
   const pk = crypto.getRandomValues(new Uint8Array(40)), link = crypto.getRandomValues(new Uint8Array(32));
   const slot = await rawRpc(C.url, "getSlot", [{ commitment: "confirmed" }]);
-  const { seat, ix } = await createSeatIx({ L, pda, program: C.programs.sol }, signer.address, b58decode(C.genesis), pk, BigInt(slot) + 2_000_000n, link);
-  const [sig] = await send([[ix]]);
+  const { seat, ix } = await createSeatIx({ L, pda, program: C.programs.sol }, signer.address, b58decode(C.genesis || genesisSeen), pk, BigInt(slot) + 2_000_000n, link);
+  const [sig] = await send([[ix]], { spend: { rentBytes: [L.seat.len, L.seat_consts.KEY_LEN], words: "A placeholder seat: its account's rent and its key record's, from your wallet (the seat's rent comes back when you close it)." } });
   const s = b58encode(seat);
   localStorage.setItem(`pqtlsn-escrow-seat ${C.name} ${signer.address}`, s);
   $("seat-a").value = s;
@@ -207,8 +207,9 @@ async function propose() {
   const ix = await eix.propose(signer.address, aToken, seats, p);
   const bet = b58encode(await eix.bet(signer.address, t.partyB, slot));
   plog(`proposing bet ${bet}: you stake ${tokens(t.stakeA)}, they stake ${tokens(t.stakeB)}; the bet's rent (about 0.0045 SOL) comes back to you when it is closed.`);
-  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), ix]]);
+  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), ix]], { spend: { tokens: t.stakeA, rentBytes: [S.escrow.bet.len, 165], words: `Propose bet ${bet}: your stake of ${tokens(t.stakeA)} goes into its vault; the bet's rent and its vault's, from your wallet, come back to you when it is closed.` } });
   const link = betLink(bet, t.url);
+  if (parseUrl(t.url).port !== 443) plog(`The URL's port, ${parseUrl(t.url).port}, is in the request's Host header and so in the terms; nothing binds the port a prover connects to (docs/ESCROW.md).`, "warn");
   plog(h("span", {}, "✓ proposed (", txLink(sig), "). Send your opponent this link; they read every term there and accept: ", h("a", { href: link }, link)), "ok");
   location.hash = new URL(link).hash;
 }
@@ -248,7 +249,7 @@ function outcome(b) {
 async function renderBet(address, url) {
   st.set(`reading bet ${address}`);
   const [acc] = await freshAccounts(C.rpc, [address]);
-  if (!acc || acc.owner !== C.programs.escrow) { $("view").replaceChildren(h("h2", {}, "No such bet"), h("p", {}, `${address} is not a bet of the escrow program on this cluster.`)); return; }
+  if (!acc || acc.owner !== C.programs.escrow) { $("view").replaceChildren(h("h2", {}, "No such bet"), h("p", {}, `${address} is not a bet of the escrow program ${C.programs.escrow} on ${C.name === "custom" ? "this custom deployment" : C.name}.`)); return; }
   const b = decodeBet(acc.data, S);
   if (!b) { $("view").replaceChildren(h("p", { class: "warn" }, "A bet in a layout this page does not know.")); return; }
   const slot = await C.rpc.slot();
@@ -268,6 +269,7 @@ async function renderBet(address, url) {
     h("h2", {}, `Bet ${short(address)}: ${b.state}`),
     kv([
       ["the question", [h("b", {}, url && urlOk ? url : `https://${b.name}/…`), qd ? ` → ${qd.pointer} (${qd.type})` : " (a byte range)", url && urlOk === false ? h("span", { class: "bad" }, " (the link's URL is not the bet's: its request template differs)") : !url ? h("span", { class: "dim" }, " (the link carries no URL: the bet stores its request's digest, not its path)") : yes(true, "the URL's request is exactly the one the bet pins")]],
+      url && urlOk && parseUrl(url).port !== 443 ? ["port", h("span", { class: "warn" }, `${parseUrl(url).port}, not 443: named in the request's Host header, so in the terms both parties sign. Nothing binds the port a prover connects to: a reading proves that a server holding a key for ${b.name} answered this request, and two services sharing that key on two ports are one to the seat (docs/ESCROW.md).`)] : null,
       ["A wins if", `${RULE_WORDS[b.rule]}, strike ${JSON.stringify(b.strike)}; otherwise B`],
       ["read no earlier than", `${when(b.notBefore)} (the server's own Date), and submitted within ${b.maxSkewS} s of it`],
       ["server keys", b.nameOnly ? "any key the server's WebPKI certificate names" : b.keys.map((k) => h("div", { class: "hash" }, hex(k)))],
@@ -321,14 +323,17 @@ function actions(bet, b, role, slot, url, qd) {
   const box = $("actions");
   const btn = (label, f, title) => h("button", { onclick: guard(f), title }, label);
   const aTok = () => ata(b.partyA, C.mint), bTok = () => ata(b.partyB, C.mint);
-  const done = async (label, txs) => { const sigs = await send(txs); blog(h("span", {}, `✓ ${label} `, txLink(sigs[sigs.length - 1])), "ok"); await renderBet(bet, url); };
+  const done = async (label, txs, spend) => { const sigs = await send(txs, { spend }); blog(h("span", {}, `✓ ${label} `, txLink(sigs[sigs.length - 1])), "ok"); await renderBet(bet, url); };
   const items = [];
   if (!signer) items.push(h("p", { class: "dim" }, "Connect a wallet to act on this bet (anyone may submit a reading, settle, cancel an unaccepted bet after its deadline, and close a settled one)."));
   else if (b.stateCode === 0) {
-    if (role === "B" && slot <= Number(b.acceptDeadlineSlot)) {
+    if (role === "B" && slot <= Number(b.acceptDeadlineSlot) && !url) {
+      items.push(h("p", { class: "warn" }, "Open this bet with the link your opponent sent, which carries its URL: without it this page cannot show you the question you would accept (its path and port), only its digest."));
+    } else if (role === "B" && slot <= Number(b.acceptDeadlineSlot)) {
       items.push(h("p", {}, "Read every term above: the question and the server, the rule and strike, your own seat (is it yours?), the neutral seats (run by someone who gains nothing from either side?), q, the stakes and the times. Accepting signs the terms hash this page recomputed from the bet's bytes, and nothing else."),
-        btn(`Accept and stake ${tokens(b.stakeB)}`, async () => done("accepted", [[await createAtaIx(signer.address, signer.address, C.mint), await eix.accept(signer.address, b58decode(bet), await bTok(), b.termsHashComputed)]])));
-    } else if (slot > Number(b.acceptDeadlineSlot)) items.push(btn("Cancel (unaccepted past its deadline): A's stake back", async () => done("cancelled", [[await eix.cancel(signer.address, b58decode(bet), await aTok(), b.partyA)]])));
+        btn(`Accept and stake ${tokens(b.stakeB)}`, async () => done("accepted", [[await createAtaIx(signer.address, signer.address, C.mint), await eix.accept(signer.address, b58decode(bet), await bTok(), b.termsHashComputed)]],
+          { tokens: b.stakeB, words: `Accept bet ${bet}: your stake of ${tokens(b.stakeB)} goes into its vault, bound to the terms hash recomputed above.` })));
+    } else if (slot > Number(b.acceptDeadlineSlot)) items.push(btn("Cancel (unaccepted past its deadline): A's stake back", async () => done("cancelled", [[await eix.cancel(signer.address, b58decode(bet), await aTok(), b.partyA)]], { words: `Cancel bet ${bet}: A's stake and the bet's rent go back to A. Only the fee is yours.` })));
     else items.push(h("p", { class: "dim" }, `Waiting for B (${short(b.partyB)}) to accept, until ${slotWhen(b.acceptDeadlineSlot, slot)}. Send them this page's link.`));
   } else if (b.stateCode === 1 || b.stateCode === 2) {
     const ready = Math.floor(Date.now() / 1000) >= b.notBefore;
@@ -336,12 +341,14 @@ function actions(bet, b, role, slot, url, qd) {
     if (!ready) items.push(h("p", { class: "warn" }, `Not yet: a reading counts only if the server's Date is at least ${when(b.notBefore)}.`));
     items.push(provePanel(bet, b, url, qd, ready));
     items.push(h("div", { class: "row" }, h("label", {}, "or submit a request already answered", h("input", { id: "submit-req", class: "wide", spellcheck: "false" })),
-      btn("Submit it", async () => done("submitted", [[eix.submit(signer.address, b58decode(bet), b58decode($("submit-req").value.trim()))]]))));
+      btn("Submit it", async () => done("submitted", [[eix.submit(signer.address, b58decode(bet), b58decode($("submit-req").value.trim()))]], { words: `Submit a request's reading to bet ${bet}. Only the fee is yours.` }))));
     const settleable = (b.stateCode === 2 && slot > Number(b.windowEndSlot)) || (b.stateCode === 1 && slot > Number(b.expirySlot));
-    if (settleable) items.push(btn("Settle (anyone)", async () => done("settled", [[await createAtaIx(signer.address, b.partyA, C.mint), await createAtaIx(signer.address, b.partyB, C.mint), await eix.settle(signer.address, b58decode(bet), await aTok(), await bTok())]])));
-    if (role) items.push(btn("Concede: both stakes to my opponent now", async () => done("conceded", [[await createAtaIx(signer.address, role === "A" ? b.partyB : b.partyA, C.mint), await eix.concede(signer.address, b58decode(bet), await (role === "A" ? bTok() : aTok()))]])));
+    if (settleable) items.push(btn("Settle (anyone)", async () => done("settled", [[await createAtaIx(signer.address, b.partyA, C.mint), await createAtaIx(signer.address, b.partyB, C.mint), await eix.settle(signer.address, b58decode(bet), await aTok(), await bTok())]],
+      { words: `Settle bet ${bet}: the vault pays as the table says. Your wallet pays the fee and the rent of either party's token account if it has none.` })));
+    if (role) items.push(btn("Concede: both stakes to my opponent now", async () => done("conceded", [[await createAtaIx(signer.address, role === "A" ? b.partyB : b.partyA, C.mint), await eix.concede(signer.address, b58decode(bet), await (role === "A" ? bTok() : aTok()))]],
+      { words: `Concede bet ${bet}: both stakes, yours included (${tokens(role === "A" ? b.stakeA : b.stakeB)}, already in its vault), go to your opponent now. Nothing more leaves your token account.` })));
   } else {
-    items.push(btn("Close (anyone): the bet's rent back to A", async () => done("closed", [[await eix.close(signer.address, b58decode(bet), await aTok(), b.partyA)]])));
+    items.push(btn("Close (anyone): the bet's rent back to A", async () => done("closed", [[await eix.close(signer.address, b58decode(bet), await aTok(), b.partyA)]], { words: `Close bet ${bet}: its rent goes back to A. Only the fee is yours.` })));
   }
   box.replaceChildren(...items);
 }
@@ -356,7 +363,7 @@ function provePanel(bet, b, url, qd, ready) {
   box.append(h("label", {}, "The bet's URL ", urlIn));
   // (a) The pool prover.
   const poolSeat = svc.seat && b.neutral.includes(svc.seat) && svc.seatServers?.includes(b.name);
-  box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
+  if (C.name === "devnet" && svc.prover) box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
     h("p", { class: "notice" }, `A pool request naming the devnet prover daemon (${short(svc.prover)}) and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a bet that matters, the prover is you (below) and the seat is your opponent's own or a neutral one neither of you runs. It costs you only transaction fees and the request's rent (returned at its close): the daemon and the seat charge nothing on devnet.`),
     poolSeat ? h("button", { onclick: guard(() => poolProve(bet, b, checkUrl())), disabled: !ready }, "Ask the devnet prover") : h("p", { class: "dim" }, `Not for this bet: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
   // (b) Your own prover through the bridge.
@@ -382,7 +389,8 @@ async function poolProve(bet, b, url) {
   const { ix, request } = await poolRequestIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint), builderToken }, signer.publicKey, reqTok, b58decode(svc.seat),
     { nonce: slot, proverFee: 0, seatFee: 0, deadlineSlot: slot + 3000n, claimWindow: 300, prover: svc.prover, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
   const r = b58encode(request);
-  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), await createAtaIx(signer.address, svc.builder, C.mint), ix]]);
+  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), await createAtaIx(signer.address, svc.builder, C.mint), ix]],
+    { spend: { rentBytes: [10240, 165], words: `A pool request ${r} to sol-pqtlsn, naming the devnet prover and seat with fees of 0. Its rent (counted here at the most a program may create in one call, 10 KiB) and its fee escrow's come back when it is closed.` } });
   blog(h("span", {}, `✓ pool request `, addr(r, explorerLink(C, `request/${r}`)), " created (", txLink(sig), "). The daemon polls every 20 s, claims it, runs the session with its seat, and opens the response on-chain: about one to two minutes."));
   await waitAndSubmit(bet, r, b);
 }
@@ -400,7 +408,7 @@ async function waitAndSubmit(bet, r, b) {
     if (name === "FULFILLED") {
       const age = Math.floor(Date.now() / 1000) - Number(f.RESULT_DATE);
       if (age > b.maxSkewS) throw new Error(`the reading's server Date is ${age} s old, more than the bet's ${b.maxSkewS} s: it cannot be submitted (ask again)`);
-      const [sig] = await send([[eix.submit(signer.address, b58decode(bet), b58decode(r))]]);
+      const [sig] = await send([[eix.submit(signer.address, b58decode(bet), b58decode(r))]], { spend: { words: `Submit request ${r}'s reading to bet ${bet}. Only the fee is yours.` } });
       blog(h("span", {}, "✓ submitted (", txLink(sig), ")"), "ok");
       await renderBet(bet, new URLSearchParams(location.hash.slice(1)).get("url"));
       return;

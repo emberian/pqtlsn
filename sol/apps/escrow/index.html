@@ -33,12 +33,15 @@
   .hidden { display: none; }
   .log div { margin: 0.1em 0; }
   .row { display: flex; flex-wrap: wrap; gap: 0.6em; align-items: center; }
+  .custom { border: 3px solid var(--bad); padding: 0.4em 0.8em; margin: 0.6em 0; background: var(--bg2); }
+  dialog { max-width: 60em; color: var(--fg); background: var(--bg2); border: 2px solid var(--warn); }
+  dialog.custom { border-color: var(--bad); }
 </style>
 </head>
 <body>
 <header>
 <h1>sol-pqtlsn escrow</h1>
-<p class="notice">Two people stake on a value a public web API returns at a time they agree on: a download count, a server's clock, a price. When the time comes, one of them has the value notarized by a seat (a pqtlsn session the chain checks), the reading is submitted, and the escrow pays whoever the value favours. Neither side can fake the answer alone: the prover cannot forge a response a seat helped open, and a party's own seat never counts for that party. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../watchtower/">watchtower</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/ESCROW.md">how it works</a></p>
+<p class="notice">Two people stake on a value a public web API returns at a time they agree on: a download count, a server's clock, a price. When the time comes, one of them has the value notarized by a seat (a pqtlsn session the chain checks), the reading is submitted, and the escrow pays whoever the value favours. Neither side can fake the answer alone: the prover cannot forge a response a seat helped open, and a party's own seat never counts for that party. But the side that proves reads the answer before anyone else and chooses whether to bring it: on a value that moves while a reading counts, that side holds an option, and contradicting readings refund. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../watchtower/">watchtower</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/ESCROW.md">how it works</a></p>
 <p class="warnbox" id="cluster-notice"></p>
 <div class="bar">
   <select id="wallet-list"></select><button id="connect" disabled>Connect wallet</button><span id="wallet" class="dim">no wallet connected</span>
@@ -50,7 +53,7 @@
 <section id="view"></section>
 <section id="steps">
 <h2>1. Each of you: your own seat</h2>
-<p class="notice">A bet names one seat of each party (a party's own seat counts only against that party) and one or more neutral seats. Your own seat can be one you run (the <a href="../">seat page</a> in a tab you keep open, or <code>pqtlsn notary-daemon</code>): then it can testify if your opponent's own reading goes against them. Or make a placeholder here: a seat account whose key nobody holds, so it never testifies, and the neutral seats decide. Send your opponent your wallet address and your seat's address.</p>
+<p class="notice">A bet names one seat of each party (a party's own seat counts only against that party) and one or more neutral seats. Your own seat can testify only against you: a reading your opponent proves through it, if the value favours your opponent, decides the bet at once. Run it (the <a href="../">seat page</a> in a tab you keep open, or <code>pqtlsn notary-daemon</code>) and your opponent can prove through you; leave it silent and only the neutral seats decide. A placeholder made here is a seat account whose key nobody holds: it never testifies, which is the same as a seat switched off. Send your opponent your wallet address and your seat's address.</p>
 <div class="row"><button id="make-seat">Make a placeholder own seat</button><span id="my-seat" class="addr"></span></div>
 <h2>2. One of you: propose the bet</h2>
 <div class="form">

@@ -11,9 +11,13 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 /// link-local, shared (CGNAT), unique-local, unspecified, multicast, documentation, benchmarking
 /// (198.18.0.0/15), reserved (240.0.0.0/4), IETF protocol assignments (192.0.0.0/24); an IPv6
 /// address that carries an IPv4 one (mapped, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) is judged by
-/// the IPv4 address a gateway would reach; the local-use NAT64 prefix `64:ff9b:1::/48`, the
-/// deprecated IPv4-compatible `::/96` and Teredo `2001::/32` (whose far end is obfuscated) are
-/// refused whole.
+/// the IPv4 address a gateway would reach. Any other IPv6 address is public only inside global
+/// unicast, `2000::/3` (so site-local `fec0::/10`, discard-only `100::/64`, the local-use NAT64
+/// prefix `64:ff9b:1::/48`, the deprecated IPv4-compatible `::/96` and SRv6 `5f00::/16` are refused
+/// with everything else outside it), and outside the parts of it IANA's special-purpose registry
+/// marks not globally reachable: the IETF protocol assignments `2001::/23` (Teredo `2001::/32`,
+/// whose far end is obfuscated, benchmarking `2001:2::/48`, ORCHIDv2 `2001:20::/28`, ...) but for
+/// AMT `2001:3::/32` and AS112 `2001:4:112::/48`, and documentation `2001:db8::/32` and `3fff::/20`.
 pub(crate) fn non_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
@@ -44,15 +48,10 @@ pub(crate) fn non_public(ip: IpAddr) -> bool {
             if s[0] == 0x2002 {
                 return v4([o[2], o[3], o[4], o[5]]);
             }
-            a.is_loopback()
-                || a.is_unspecified()
-                || a.is_multicast()
-                || s[..6] == [0; 6]
-                || s[..3] == [0x64, 0xff9b, 1]
-                || s[0] == 0x2001 && s[1] == 0
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || s[0] == 0x2001 && s[1] == 0x0db8
+            let global_unicast = (s[0] & 0xe000) == 0x2000;
+            let ietf = s[0] == 0x2001 && s[1] < 0x0200;
+            let ietf_global = s[0] == 0x2001 && (s[1] == 3 || (s[1] == 4 && s[2] == 0x0112));
+            !global_unicast || (ietf && !ietf_global) || (s[0] == 0x2001 && s[1] == 0x0db8) || (s[0] == 0x3fff && s[1] < 0x1000)
         }
     }
 }
@@ -108,12 +107,41 @@ mod tests {
             "::10.0.0.1",
             "::8.8.8.8",
             "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            // browser-path review F7: site-local, benchmarking, discard-only
+            "fec0::1",
+            "feff:ffff::1",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+            // and the rest of the special-purpose registry that is not globally reachable
+            "2001:20::1",
+            "2001:1ff::1",
+            "2001:db8::1",
+            "3fff::1",
+            "3fff:fff::1",
+            "5f00::1",
+            "4000::1",
+            "ff02::1",
         ] {
             assert!(non_public(a.parse().unwrap()), "{a}");
         }
-        for a in
-            ["1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "2002:0808:0808::1", "198.20.0.1", "192.0.1.1", "223.1.1.1"]
-        {
+        for a in [
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "2002:0808:0808::1",
+            "198.20.0.1",
+            "192.0.1.1",
+            "223.1.1.1",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:200::1",
+            "2a00:1450:4001::1",
+            "3fff:1000::1",
+            "3ffe::1",
+        ] {
             assert!(!non_public(a.parse().unwrap()), "{a}");
         }
     }

@@ -504,6 +504,9 @@ fn wide(s: UdpSocket) -> UdpSocket {
 /// `wss` mode: a WebSocket-over-TLS echo listener with a fresh self-signed IP-address certificate.
 /// Prints `WSS <url> <base64 sha256 of the SPKI>` (Chromium's `--ignore-certificate-errors-spki-list`
 /// trusts exactly that key) and a placeholder `REG` line.
+/// The benchmark's wss ticket: nothing it carries is secret.
+const BENCH_TICKET: [u8; pqtlsn_transport::registration::TICKET_LEN] = [0xbe; 16];
+
 fn wss_echo(bind: SocketAddr) {
     use pqtlsn_transport::wss::{WssConfig, WssListener};
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
@@ -516,9 +519,10 @@ fn wss_echo(bind: SocketAddr) {
         admission: Admission::new(Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() }),
         // The benchmark page is served from a loopback port chosen at run time.
         origins: pqtlsn_transport::wss::Origins::Any,
+        ticket: BENCH_TICKET,
     })
     .unwrap();
-    println!("WSS wss://{}/ {}", l.local_addr(), base64(&spki));
+    println!("WSS wss://{}{} {}", l.local_addr(), pqtlsn_transport::wt::path(&BENCH_TICKET), base64(&spki));
     println!("REG -");
     std::thread::spawn(|| {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());

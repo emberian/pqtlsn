@@ -84,7 +84,7 @@ use crate::session::stage_id;
 use crate::xorand::{Artifact, Program};
 use pqtlsn_crypto::kdf::HashAlg;
 use pqtlsn_crypto::platform::{sleep, Duration, Instant};
-use pqtlsn_sol_extract::{Extractor, Output as Extracted, Query, MAX_VALUE, TYPE_NUMBER, TYPE_STRING};
+use pqtlsn_sol_extract::{Extractor, Output as Extracted, Query, MAX_VALUE};
 use pqtlsn_sol_wire::fact::{FactBody, FactPolicy, FactRelease, FactSubject, AT_LEAST, AT_MOST, EQUALS, KECCAK256, MAX_DIGITS, MAX_STRING};
 use pqtlsn_sol_wire::records::split;
 
@@ -441,7 +441,7 @@ fn hole_certificate(query: &Query, inner: &[Vec<u8>], hole: &Hole, policy: &Fact
         }
         end.get_or_insert(r);
     }
-    let want = if decimal(policy) { TYPE_NUMBER } else { TYPE_STRING };
+    let want = policy.value_type();
     let o = end.ok_or(refuse.clone())?.finish(query).map_err(|_| refuse.clone())?;
     if o.kind != want || usize::from(o.len) != n {
         return Err(refuse);
@@ -879,7 +879,7 @@ mod tests {
     use crate::error::Check;
     use crate::gtp::GtpFault;
     use crate::party::{all_ok, local_parties, run_all, AsParty};
-    use pqtlsn_sol_extract::Seg;
+    use pqtlsn_sol_extract::{Seg, TYPE_NUMBER, TYPE_STRING};
     use pqtlsn_sol_wire::fact::FactPolicy;
 
     struct Two {

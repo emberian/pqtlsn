@@ -81,7 +81,7 @@ jobs:
           node --test explorer/test/crypto.test.mjs explorer/test/decode.test.mjs explorer/test/sources.test.mjs explorer/test/page.test.mjs explorer/test/open.test.mjs
       - name: the seat page's scripts (no browser)
         # seat/prove.test.mjs drives a browser and runs where Playwright is installed.
-        run: node --test seat/solana-rpc-429.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs
+        run: node --test seat/solana-rpc-429.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs
       - name: pqtlsn-cli
         run: |
           cargo build --locked -p pqtlsn-cli
@@ -130,6 +130,10 @@ jobs:
           (cd program && SOL_PQTLSN_BUILDER=D2ZcUbtpG5sKq7XLeB4YnpNnTGSptKCxTddoNeydzJQq \
             cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/upgrade/other -- --locked --ignore-rust-version)
           mv target/deploy/upgrade/other/pqtlsn_sol_program.so target/deploy/upgrade/pqtlsn_sol_program_other_builder.so
+          # The build with another DREGG mint (an upgrade to it freezes funded escrows: the e2e test and mainnet.py mints).
+          (cd program && SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB \
+            cargo-build-sbf --arch v3 --sbf-out-dir ../target/deploy/upgrade/other -- --locked --ignore-rust-version)
+          mv target/deploy/upgrade/other/pqtlsn_sol_program.so target/deploy/upgrade/pqtlsn_sol_program_other_mint.so
           # The previous request layout's program (v11), from a commit export in a target of its own:
           # in the shared target it could come out "Fresh" with this tree's binary.
           git -C .. fetch --no-tags --depth=1 origin "$SOL_PREV_LAYOUT_COMMIT"
@@ -166,7 +170,7 @@ jobs:
             cargo run --locked -q -p pqtlsn-sol-client --example apps_fixtures | diff -u apps/test/fixtures.json -
           # The tests read the site seat/site.mjs assembles, which carries the seat's wasm.
           sh ../seat/build.sh
-          node --test apps/test/encode.test.mjs apps/test/pages.test.mjs
+          node --test apps/test/encode.test.mjs apps/test/links.test.mjs apps/test/pages.test.mjs
       - name: LiteSVM and host tests (every test target of the workspace)
         working-directory: sol
         # `--tests` takes every test file: one added under sol/*/tests runs here without a list to

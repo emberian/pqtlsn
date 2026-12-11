@@ -1,5 +1,6 @@
-// The fallback when UDP is blocked: a pqtlsn prover's wss://<ip>:<port>/ listener (its
-// certificate is a short-lived WebPKI IP-address certificate). Dependency-free; the prover's end
+// The fallback when UDP is blocked: a pqtlsn prover's wss://<ip>:<port>/pqtlsn/<ticket> listener
+// (its certificate is a short-lived WebPKI IP-address certificate; it opens a link only for the
+// path of its registration's ticket). Dependency-free; the prover's end
 // is crates/pqtlsn-transport/src/wss.rs. Same byte-stream shape as rtc-direct.js's byteStream:
 //   send(Uint8Array) -> bool, onbytes = (Uint8Array) => {}, queue, onclose, close(), queued()
 // The TLS here is trusted for nothing: pqtlsn's link layer authenticates the prover by its ML-DSA
@@ -12,6 +13,11 @@ const CLOSE_LINGER_MS = 30000; // a closing stream hangs up after this whatever 
 /** "wss://203.0.113.7:443/" (IPv6: "wss://[2001:db8::1]:443/") for a registration's address. */
 export function wssUrl(ip, port) {
   return `wss://${ip.includes(":") ? `[${ip}]` : ip}:${port}/`;
+}
+
+/** The URL of the listener at the registration's address on `port`, for its ticket. */
+export function wssTicketUrl(reg, port) {
+  return `${wssUrl(reg.ip, port)}pqtlsn/${Array.from(reg.ticket, (x) => x.toString(16).padStart(2, "0")).join("")}`;
 }
 
 export function dialWss(url, { timeoutMs = 10000 } = {}) {

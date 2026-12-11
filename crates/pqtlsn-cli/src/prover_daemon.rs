@@ -43,14 +43,18 @@
 //!   is neither claimed nor bonded (system read F8);
 //! - a seat this daemon knows how to reach: `seats` maps a seat account to `"host:port"` (its
 //!   daemon, by TCP) or to `"direct"` (a browser tab that dials this prover over WebRTC Direct, at
-//!   `direct.bind`; the endpoint is bound only while a request this daemon claimed runs). Its DTLS
-//!   certificate is kept in `direct.cert` (made on first use), so its registration is the same for
-//!   every session: the daemon writes it at start to `<work>/registration.hex` (mode 0600), and
-//!   the operator gives it to those seats. It is a secret: its ticket is what admits a browser.
-//!   With `direct.webtransport` (a UDP `ip:port`), `prove` also binds a WebTransport endpoint
-//!   there and the registration carries its certificate hashes; those rotate every six days
-//!   (`pqtlsn_transport::wt::EPOCH_SECS`), so the daemon rewrites the file when they change, and a
-//!   seat's copy is good for at least six days after it was written.
+//!   `direct.bind`; the endpoint is bound only while a request this daemon claimed runs). Each
+//!   such seat has its own DTLS certificate, kept in the directory `direct.certs` as
+//!   `<seat>.cert` (made on first use), so its registration is its own and the same for every
+//!   session: the daemon writes it at start to `<work>/direct-<seat>.hex` (mode 0600), and the
+//!   operator gives that seat its file and no other. It is a secret: its ticket is what admits a
+//!   browser, and while a request names seat B only B's ticket opens a link, so the operator of
+//!   another seat this daemon serves cannot open one first (review V4, 2026-12-11: one
+//!   registration was shared by every seat). With `direct.webtransport` (a UDP `ip:port`),
+//!   `prove` also binds a WebTransport endpoint there and the registration carries its
+//!   certificate hashes; those rotate every six days (`pqtlsn_transport::wt::EPOCH_SECS`), so the
+//!   daemon rewrites the files when they change, and a seat's copy is good for at least six days
+//!   after it was written.
 //!
 //! - or `"relay"`: a browser tab that reaches this daemon through a relay (`pqtlsn relay`, run by
 //!   someone with a public address) at `relay.at`, its registration in the file `relay.registration`
@@ -74,7 +78,7 @@
 //!   "keypair": "/etc/pqtlsn-prover/prover.json", "prover_key": null, "confirmed": false, "sol_client": null,
 //!   "min_prover_fee": 1000000000, "min_prover_fee_on_match": 1500000000, "max_bond": 0, "servers": ["api.kraken.com"],
 //!   "seats": { "<seat base58>": "seat.example.org:47910", "<seat base58>": "direct" },
-//!   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert",
+//!   "direct": { "bind": "0.0.0.0:47920", "public": null, "certs": "/var/lib/pqtlsn-prover/direct",
 //!               "webtransport": "0.0.0.0:47921" },
 //!   "relay": { "at": "relay.example.org:47930", "registration": "/var/lib/pqtlsn-prover/relay.hex" },
 //!   "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
@@ -98,7 +102,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Reach {
     Tcp(String),
-    Direct,
+    /// Directly: the seat's own address, which names its certificate and registration files.
+    Direct([u8; 32]),
     /// Through the relay: the seat's own address, which names its pairing and fragment files.
     Relay([u8; 32]),
 }
@@ -109,7 +114,7 @@ impl Reach {
     const fn seat_kind(&self) -> combos::SeatKind {
         match self {
             Self::Tcp(_) => combos::SeatKind::Daemon,
-            Self::Direct | Self::Relay(_) => combos::SeatKind::Browser,
+            Self::Direct(_) | Self::Relay(_) => combos::SeatKind::Browser,
         }
     }
 }
@@ -132,7 +137,7 @@ struct Config {
     max_bond: u64,
     servers: Option<Vec<String>>,
     seats: HashMap<[u8; 32], Reach>,
-    /// `direct.bind`, `direct.public`, `direct.cert`, `direct.webtransport`.
+    /// `direct.bind`, `direct.public`, `direct.certs` (a directory), `direct.webtransport`.
     direct: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>, PathBuf, Option<std::net::SocketAddr>)>,
     /// `relay.at` (the relay's prover port) and `relay.registration` (the file of its registration).
     relay: Option<(String, PathBuf)>,
@@ -160,7 +165,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
     for (k, r) in v.get("seats").and_then(|m| m.as_object()).ok_or("config: \"seats\" (seat account -> \"host:port\" or \"direct\")")? {
         let seat: [u8; 32] = base58_decode(k).and_then(|b| b.try_into().ok()).ok_or_else(|| format!("config: seat {k} is not a base58 address"))?;
         let reach = match r.as_str() {
-            Some("direct") => Reach::Direct,
+            Some("direct") => Reach::Direct(seat),
             Some("relay") => Reach::Relay(seat),
             Some(a) if a.contains(':') => Reach::Tcp(a.to_string()),
             _ => return Err(format!("config: seat {k}: \"host:port\", \"direct\" or \"relay\"")),
@@ -173,14 +178,16 @@ fn parse_config(text: &str) -> Result<Config, String> {
             let addr = |k: &str| {
                 d.get(k).and_then(|x| x.as_str()).map(|x| x.parse::<std::net::SocketAddr>().map_err(|e| format!("config: direct.{k}: {e}")))
             };
-            let cert = d
-                .get("cert")
-                .and_then(|x| x.as_str())
-                .ok_or("config: direct.cert (the file that keeps the DTLS certificate, so the registration its seats hold stays the same)")?;
+            if d.get("cert").is_some() {
+                return Err("config: direct.cert is replaced by direct.certs, a directory of one certificate per seat (each seat gets its own registration, <work>/direct-<seat>.hex: hand each seat its own)".into());
+            }
+            let cert = d.get("certs").and_then(|x| x.as_str()).ok_or(
+                "config: direct.certs (the directory that keeps each direct seat's DTLS certificate, so the registration it holds stays the same)",
+            )?;
             Some((addr("bind").ok_or("config: direct.bind")??, addr("public").transpose()?, PathBuf::from(cert), addr("webtransport").transpose()?))
         }
     };
-    if direct.is_none() && seats.values().any(|r| *r == Reach::Direct) {
+    if direct.is_none() && seats.values().any(|r| matches!(r, Reach::Direct(_))) {
         return Err("config: a seat reached \"direct\" needs \"direct\": {\"bind\": ...}".into());
     }
     let relay = match v.get("relay") {
@@ -410,7 +417,7 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let sol_client = c.sol_client.clone().unwrap_or_else(|| exe.with_file_name(if cfg!(windows) { "pqtlsn-sol.exe" } else { "pqtlsn-sol" }));
     log.line(serde_json::json!({ "event": "start", "prover": base58(&me), "program": c.program, "seats": c.seats.len() }));
-    let mut registration = String::new();
+    let mut registration = HashMap::new();
     write_registration(&c, &mut registration, &mut log)?;
     let mut fragments = HashMap::new();
     write_relay_fragments(&c, &mut fragments, &mut log)?;
@@ -522,13 +529,13 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                     Reach::Tcp(addr) => {
                         cmd.args(["--seat-tcp", addr]);
                     }
-                    Reach::Direct => {
-                        let (bind, public, cert, wt) = c.direct.clone().expect("checked at load");
+                    Reach::Direct(seat) => {
+                        let (bind, public, _, wt) = c.direct.clone().expect("checked at load");
                         cmd.args(["--seat-direct", &bind.to_string()]);
                         if let Some(p) = public {
                             cmd.args(["--seat-direct-public", &p.to_string()]);
                         }
-                        cmd.arg("--seat-direct-cert").arg(cert);
+                        cmd.arg("--seat-direct-cert").arg(direct_cert(&c, seat).expect("checked at load"));
                         if let Some(w) = wt {
                             cmd.args(["--seat-webtransport", &w.to_string()]);
                         }
@@ -640,8 +647,6 @@ fn finish_mine(mine: &mut HashMap<[u8; 32], u32>, view: &dyn ChainView, sol: &So
     }
 }
 
-/// Write `<work>/registration.hex` when it changes (at start, and when the WebTransport
-/// certificates rotate). `last`: what was last written.
 /// `<work>/relay-<seat>.<ext>`: a relayed seat's pairing or page fragment.
 fn relay_file(c: &Config, seat: &[u8; 32], ext: &str) -> PathBuf {
     c.work.join(format!("relay-{}.{ext}", base58(seat)))
@@ -665,17 +670,34 @@ fn write_relay_fragments(c: &Config, last: &mut HashMap<[u8; 32], String>, log: 
     Ok(())
 }
 
-fn write_registration(c: &Config, last: &mut String, log: &mut Log) -> Result<(), String> {
-    let Some((bind, public, cert, wt)) = &c.direct else { return Ok(()) };
-    let reg = super::direct_registration(cert, public.unwrap_or(*bind), wt.map(|w| w.port()))?;
-    let text = hex::encode(reg.encode());
-    if text != *last {
-        let out = c.work.join("registration.hex");
-        super::write_private(&out, format!("{text}\n").as_bytes())?;
-        log.line(
-            serde_json::json!({ "event": "direct_registration", "file": out, "addr": reg.addr.to_string(), "webtransport": wt.map(|w| w.port()) }),
-        );
-        *last = text;
+/// `<direct.certs>/<seat>.cert`: the DTLS certificate a seat reached directly is dialed under, its
+/// own (`None` without `direct`).
+fn direct_cert(c: &Config, seat: &[u8; 32]) -> Option<PathBuf> {
+    c.direct.as_ref().map(|(_, _, certs, _)| certs.join(format!("{}.cert", base58(seat))))
+}
+
+/// `<work>/direct-<seat>.hex`: the registration of a seat reached directly.
+fn direct_registration_file(c: &Config, seat: &[u8; 32]) -> PathBuf {
+    c.work.join(format!("direct-{}.hex", base58(seat)))
+}
+
+/// Each directly reached seat's registration, written when it changes (at start, and when the
+/// WebTransport certificates rotate), from its own certificate. `last`: what was last written.
+fn write_registration(c: &Config, last: &mut HashMap<[u8; 32], String>, log: &mut Log) -> Result<(), String> {
+    let Some((bind, public, certs, wt)) = &c.direct else { return Ok(()) };
+    std::fs::create_dir_all(certs).map_err(|e| format!("{}: {e}", certs.display()))?;
+    for seat in c.seats.values().filter_map(|r| if let Reach::Direct(s) = r { Some(*s) } else { None }) {
+        let cert = direct_cert(c, &seat).expect("direct is set");
+        let reg = super::direct_registration(&cert, public.unwrap_or(*bind), wt.map(|w| w.port()))?;
+        let text = hex::encode(reg.encode());
+        if last.get(&seat) != Some(&text) {
+            let out = direct_registration_file(c, &seat);
+            super::write_private(&out, format!("{text}\n").as_bytes())?;
+            log.line(serde_json::json!({
+                "event": "direct_registration", "seat": base58(&seat), "file": out, "addr": reg.addr.to_string(), "webtransport": wt.map(|w| w.port())
+            }));
+            last.insert(seat, text);
+        }
     }
     Ok(())
 }
@@ -853,12 +875,52 @@ mod tests {
     fn a_direct_seat_needs_a_direct_endpoint() {
         let text = format!(r#"{{"rpc": ["127.0.0.1:1"], "program": "p", "keypair": "k", "seats": {{"{}": "direct"}}}}"#, base58(&SEAT));
         assert!(parse_config(&text).unwrap_err().contains("direct"));
-        // Review D1: a direct endpoint needs the file that keeps its certificate (and so its ticket).
+        // Review D1: a direct endpoint needs the directory that keeps its seats' certificates (and
+        // so their tickets); the one file every seat shared is refused (review V4).
         let text = format!(
             r#"{{"rpc": ["127.0.0.1:1"], "program": "p", "keypair": "k", "seats": {{"{}": "direct"}}, "direct": {{"bind": "127.0.0.1:47920"}}}}"#,
             base58(&SEAT)
         );
-        assert!(parse_config(&text).unwrap_err().contains("direct.cert"));
+        assert!(parse_config(&text).unwrap_err().contains("direct.certs"));
+        let shared = text.replace(r#""bind""#, r#""cert": "d.cert", "bind""#);
+        assert!(parse_config(&shared).unwrap_err().contains("replaced by direct.certs"));
+    }
+
+    /// Review V4: each seat reached directly has its own certificate and so its own registration
+    /// and ticket, written to its own file and the same on the next run; the certificate `prove`
+    /// is given for a request naming a seat is that seat's.
+    #[test]
+    fn each_direct_seat_has_its_own_registration() {
+        use pqtlsn_transport::registration::Registration;
+        let dir = std::env::temp_dir().join(format!("pqtlsn-daemon-direct-seats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = [6; 32];
+        let text = format!(
+            r#"{{"rpc": ["127.0.0.1:1"], "program": "p", "keypair": "k", "seats": {{"{}": "direct", "{}": "direct"}},
+                "direct": {{"bind": "127.0.0.1:47920", "certs": "{}"}}, "work": "{}"}}"#,
+            base58(&SEAT),
+            base58(&other),
+            dir.join("certs").display(),
+            dir.join("work").display()
+        );
+        let c = parse_config(&text).unwrap();
+        std::fs::create_dir_all(&c.work).unwrap();
+        let read = |seat: &[u8; 32]| {
+            let h = std::fs::read_to_string(direct_registration_file(&c, seat)).unwrap();
+            Registration::decode(&hex::decode(h.trim()).unwrap()).unwrap()
+        };
+        write_registration(&c, &mut HashMap::new(), &mut Log(None)).unwrap();
+        let (a, b) = (read(&SEAT), read(&other));
+        assert_ne!(a.ticket, b.ticket, "one seat's registration does not open the other's sessions");
+        assert_ne!(a.certhash, b.certhash);
+        assert_eq!(
+            super::super::direct_registration(&direct_cert(&c, &SEAT).unwrap(), a.addr, None).unwrap(),
+            a,
+            "prove is given this seat's certificate"
+        );
+        write_registration(&c, &mut HashMap::new(), &mut Log(None)).unwrap();
+        assert_eq!((read(&SEAT), read(&other)), (a, b), "the same on the next run");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A relayed seat needs the relay and a long-term prover key; its fragment is written at start

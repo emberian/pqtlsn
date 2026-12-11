@@ -66,17 +66,22 @@ export function parseUrl(url) {
   const host = c >= 0 ? authority.slice(0, c) : authority;
   if (!host || /[\0\r\n\s]/.test(authority)) throw new Error("not a URL host");
   if (/[\0\r\n]/.test(path)) throw new Error("not a URL path");
-  return { host, port: c >= 0 ? Number(authority.slice(c + 1)) : 443, path };
+  const port = c >= 0 ? Number(authority.slice(c + 1)) : 443;
+  if (!(Number.isInteger(port) && port >= 1 && port <= 65535 && (c < 0 || /^[1-9][0-9]*$/.test(authority.slice(c + 1))))) throw new Error("not a URL port");
+  return { host, port, path };
 }
 
 /** The public GET a prover sends for `url` (pqtlsn_tls::http::build_get_request with no extra
- *  header), encoded as seats receive it (`encode_template`, no private range), and its digest
- *  (`template_digest`: Keccak-256 of "pqtlsn/request-template" and the encoding). */
+ *  header, as `pqtlsn notarize` builds it: Host names a port other than 443), encoded as seats
+ *  receive it (`encode_template`, no private range), and its digest (`template_digest`: Keccak-256
+ *  of "pqtlsn/request-template" and the encoding). A port is in the template, so a bet's terms
+ *  name it; nothing binds the port a prover dials (docs/ESCROW.md). */
 export function getTemplate(url) {
-  const { host, path } = parseUrl(url);
-  const text = utf8(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
+  const { host, port, path } = parseUrl(url);
+  const hostHeader = port === 443 ? host : `${host}:${port}`;
+  const text = utf8(`GET ${path} HTTP/1.1\r\nHost: ${hostHeader}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
   const encoded = cat(be32(text.length), text, be32(0));
-  return { host, text, encoded, digest: templateDigest(encoded) };
+  return { host, port, text, encoded, digest: templateDigest(encoded) };
 }
 export const templateDigest = (encoded) => keccak256(utf8("pqtlsn/request-template"), encoded);
 

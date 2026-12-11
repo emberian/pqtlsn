@@ -191,7 +191,7 @@ pub fn verify(view: &dyn ChainView, platform: u8, seat_b58: &str, now: Option<i6
 fn fetch(uri: &str) -> Result<Vec<u8>, String> {
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
     let url = super::parse_https_url(uri).map_err(|e| format!("the record's URI {uri:?}: {e}; fetch it yourself and pass --doc"))?;
-    let request = pqtlsn_tls::http::build_get_request(&url.host, &url.path, &[]).map_err(|e| e.to_string())?;
+    let request = pqtlsn_tls::http::build_get_request(&url.host_header(), &url.path, &[]).map_err(|e| e.to_string())?;
     let mut last = String::new();
     for group in [NamedGroup::X25519MlKem768, NamedGroup::MlKem1024] {
         let mut engine = pqtlsn_mpc::clear::ClearEngine::new(

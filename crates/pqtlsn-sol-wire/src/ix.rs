@@ -57,9 +57,12 @@ pub const CREATE_REQUEST: u8 = 47;
 pub const CLAIM: u8 = 7;
 /// `[submitter s, request w, seat, buffer w]` `statement (STATEMENT_LEN), buffer_len u32`: the
 /// statement, and the response buffer ([`crate::account::request::BUFFER`]): an account of the
-/// program, created by the submitter in the same transaction (`buffer_len` (at most
+/// program at `create_with_seed(submitter, buffer_seed(request), program)`, created by the
+/// submitter in the same transaction (`buffer_len` (at most
 /// [`crate::account::request::MAX_BUFFER`]) plus [`crate::account::request::BUFFER_HEAD`] bytes,
-/// all zero), whose head this request claims. Within the claim window, once per request under
+/// all zero), whose head this request claims. Anyone may send lamports to that address first, and
+/// the system program's `CreateAccountWithSeed` refuses an address holding any: create it with a
+/// transfer of its rent and `AllocateWithSeed` (which assigns it too), as the stock client does. Within the claim window, once per request under
 /// either engine. The commitment is fixed, and the pad posted, by [`SEAL`].
 pub const COMMIT: u8 = 8;
 /// `[payer s, request w, seat w]` `masked (32), sig (868)`: the seat releases its masked secret

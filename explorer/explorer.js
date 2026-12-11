@@ -41,18 +41,29 @@ function configure() {
   sel.value = CLUSTERS[name] || name === "custom" ? name : "devnet";
   const c = CLUSTERS[sel.value] || { label: "custom", rpc: "", genesis: null, decimals: 6, programs: {} };
   ctx.cluster = { name: sel.value, ...c, programs: { ...c.programs } };
-  if (q.get("program")) ctx.cluster.programs.sol = q.get("program");
-  for (const k of Object.keys(PROGRAMS)) if (q.get(k)) ctx.cluster.programs[k] = q.get(k);
+  // Devnet's and mainnet's program ids are the page's own (clusters.js): an address names no other.
+  // Any other cluster reads the ids its address names, and says that they are not the project's.
+  const named = sel.value === "devnet" || sel.value === "mainnet";
+  const tried = ["program", ...Object.keys(PROGRAMS)].filter((k) => q.get(k));
+  if (!named) {
+    if (q.get("program")) ctx.cluster.programs.sol = q.get("program");
+    for (const k of Object.keys(PROGRAMS)) if (q.get(k)) ctx.cluster.programs[k] = q.get(k);
+  }
+  const note = named
+    ? tried.length ? h("p", { class: "bad", id: "cluster-note" }, `This link tried to set ${tried.map((k) => k + "=").join(", ")}: ignored. On ${sel.value} the program ids are built into this page.`) : null
+    : h("p", { class: "custom", id: "cluster-note" }, `Cluster ${sel.value}: program ids from the address (${Object.entries(ctx.cluster.programs).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join("; ") || "none"}), NOT the project's deployment. Nothing here is vouched for by the project.`);
+  if (note) $("nav").before(note);
   const rpcUrl = q.get("rpc") || c.rpc;
   $("rpc").value = rpcUrl || "";
   $("program").value = ctx.cluster.programs.sol || "";
+  $("program").readOnly = named;
   ctx.rpc = new Rpc(rpcUrl, { onWait: (w) => setWait(w) });
   sel.onchange = () => { const p = new URLSearchParams(); p.set("cluster", sel.value); location.search = p.toString(); };
   $("read").onclick = () => {
     const p = new URLSearchParams();
     p.set("cluster", sel.value);
     if ($("rpc").value && $("rpc").value !== (CLUSTERS[sel.value] || {}).rpc) p.set("rpc", $("rpc").value);
-    if ($("program").value && $("program").value !== (CLUSTERS[sel.value] || {}).programs?.sol) p.set("program", $("program").value);
+    if (!named && $("program").value) p.set("program", $("program").value);
     location.search = p.toString();
   };
 }

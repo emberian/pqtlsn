@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { FAULT, NO_ANSWER } from "../words.js";
 import { CLUSTERS } from "../clusters.js";
-import { CLUSTERS as SEAT_CLUSTERS } from "../../seat/web/chain.js";
+import { CLUSTERS as SEAT_CLUSTERS, SEAT_LEN, KEY_RECORD_LEN } from "../../seat/web/chain.js";
 import { FILES } from "./serve.mjs";
 
 const root = new URL("../../", import.meta.url);
@@ -88,4 +88,10 @@ test("the page makes only reads: no transaction, signing or key API is reference
     const s = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
     assert.doesNotMatch(s, /sendTransaction|simulateTransaction|requestAirdrop|signTransaction|signMessage|localStorage|eval\(|new Function|innerHTML|insertAdjacentHTML|document\.write/, f);
   }
+});
+
+test("the seat page's rent figures are the layouts' (a CreateSeat's summary before a wallet signs)", () => {
+  const L = JSON.parse(src("explorer/layouts.json"));
+  assert.equal(SEAT_LEN, L.seat.len);
+  assert.equal(KEY_RECORD_LEN, L.seat_consts.KEY_LEN);
 });

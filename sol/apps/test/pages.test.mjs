@@ -16,7 +16,7 @@ import { createPrivateKey, sign as edSign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join, dirname, extname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..", "..");
@@ -77,6 +77,13 @@ async function injectWallet(page, keyFile, name) {
         })) },
       },
     };
+    // The page's summary of each signing (sol/apps/lib/chain.js confirmSigning): kept, and confirmed
+    // as a visitor would.
+    window.__summaries = [];
+    new MutationObserver(() => {
+      const ok = document.getElementById("sign-ok");
+      if (ok && !ok.dataset.seen) { ok.dataset.seen = "1"; window.__summaries.push(ok.closest("dialog").innerText); ok.click(); }
+    }).observe(document, { childList: true, subtree: true });
     const register = (api) => api.register(wallet);
     window.addEventListener("wallet-standard:app-ready", (e) => register(e.detail));
     window.dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
@@ -87,7 +94,7 @@ function b58(b) { const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopq
 
 /** A page whose devnet RPC is replayed from `tape` (or live, and recorded when APPS_RECORD). Reads
  *  are counted per method. `edit(method, params, result)` may change a replayed answer. */
-async function open(browser, path, tape, { edit = null, live = RECORD || WRITE } = {}) {
+async function open(browser, path, tape, { edit = null, missing = null, live = RECORD || WRITE } = {}) {
   await up();
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
@@ -108,7 +115,11 @@ async function open(browser, path, tape, { edit = null, live = RECORD || WRITE }
       if (j && !j.error && res.status() === 200) recorded[k] = j.result;
       return r.fulfill({ response: res });
     }
-    if (!(k in replay)) return r.fulfill({ status: 500, body: JSON.stringify({ error: `not in the tape: ${k.slice(0, 200)}` }) });
+    if (!(k in replay)) {
+      const m = missing ? missing(body.method, body.params) : undefined;
+      if (m !== undefined) return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ jsonrpc: "2.0", id: body.id, result: m }) });
+      return r.fulfill({ status: 500, body: JSON.stringify({ error: `not in the tape: ${k.slice(0, 200)}` }) });
+    }
     const result = edit ? edit(body.method, body.params, structuredClone(replay[k])) : replay[k];
     return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
   });
@@ -252,5 +263,160 @@ test("live: a bet on a crates.io value, proposed, accepted, read through the dev
     console.log(t);
     assert.match(t, /row 3: .* → A has both stakes/);
     assert.deepEqual([...A.errors, ...B.errors], []);
+  } finally { await browser.close(); }
+});
+
+// --- hostile links (the browser-path review, F1 and F2) and the badge's verdict (F5) ------------
+
+const ATTACKER = b58(new Uint8Array(32).fill(7)); // the attacker's program (any address)
+const ATTACKER_SEAT = b58(new Uint8Array(32).fill(8));
+const ATTACKER_ADMIN = b58(new Uint8Array(32).fill(9));
+/** An answer for what the tape lacks: no such account. */
+const noAccounts = (method, params) => (method === "getMultipleAccounts" ? { context: { slot: 400000000 }, value: params[0].map(() => null) } : undefined);
+const badgeAlt = (page) => page.locator(`#att-${ATTESTATION} img`).getAttribute("alt");
+
+test("watchtower: a link's lockfile=, seat= and sentryAdmin= change nothing; the page names them as ignored", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+  const { chromium } = await import(PW);
+  const browser = await chromium.launch();
+  try {
+    // The tape answers only for the built-in lockfile program: a substituted one would be refused.
+    const { page, errors } = await open(browser, "", "tape-watchtower");
+    await page.goto(`${base}/sol/watchtower/?cluster=devnet&lockfile=${ATTACKER}&sentry=${ATTACKER}&seat=${ATTACKER_SEAT}&sentryAdmin=${ATTACKER_ADMIN}#program=${SUBJECT}`);
+    await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
+    assert.match(await text(page, "#cluster-notice"), /This link tried to set sentry=, lockfile=, seat=, sentryAdmin=: ignored/);
+    const t = await text(page, `#att-${ATTESTATION}`);
+    assert.match(t, /an account of the lockfile attestation program APbAFZgjaBEi3phcrotKVZKiztaJUziCK1BqxGih6XtQ/);
+    assert.doesNotMatch(t, new RegExp(ATTACKER));
+    assert.match(t, /the crates\.io sentry this site knows/);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("watchtower: an attestation naming another seat and sentry gets no project label, however the link names them; its badge is red", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+  const { chromium } = await import(PW);
+  await up();
+  const { b58decode } = await import(pathToFileURL(join(site, "sol", "explorer", "codec.js")).href);
+  const browser = await chromium.launch();
+  try {
+    const A = JSON.parse(readFileSync(join(site, "sol/explorer/layouts-sol.json"), "utf8")).lockfile.attestation;
+    const at = (n) => A.fields.find((x) => x.name === n).at;
+    // The attacker's attestation: the devnet one with its seat and sentry replaced.
+    const swap = (method, params, result) => {
+      if (method !== "getProgramAccounts" || !JSON.stringify(params).includes(SUBJECT)) return result;
+      for (const a of Array.isArray(result) ? result : result.value) {
+        const d = Buffer.from(a.account.data[0], "base64");
+        d.set(b58decode(ATTACKER_SEAT), at("SEATS"));
+        d.set(b58decode(ATTACKER), at("SENTRY"));
+        a.account.data[0] = d.toString("base64");
+      }
+      return result;
+    };
+    const { page } = await open(browser, "", "tape-watchtower", { edit: swap, missing: noAccounts });
+    await page.goto(`${base}/sol/watchtower/?seat=${ATTACKER_SEAT}&sentryAdmin=${ATTACKER_ADMIN}#program=${SUBJECT}`);
+    await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
+    const t = await text(page, `#att-${ATTESTATION}`);
+    assert.doesNotMatch(t, /the project's devnet seat/);
+    assert.match(t, /✗ another sentry than the one this site knows/);
+    assert.match(await badgeAlt(page), /fails: .*another sentry/);
+  } finally { await browser.close(); }
+});
+
+test("watchtower: a program redeployed since its attestation fails check 6, and the badge says so in red", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+  const { chromium } = await import(PW);
+  const browser = await chromium.launch();
+  try {
+    const redeploy = (method, params, result) => {
+      if (method !== "getMultipleAccounts" || params[0][0] !== SUBJECT || params[0].length < 2) return result;
+      const pd = result.value[1];
+      const d = Buffer.from(pd.data[0], "base64");
+      d.writeBigUInt64LE(d.readBigUInt64LE(4) + 1n, 4); // ProgramData's deploy slot
+      pd.data[0] = d.toString("base64");
+      return result;
+    };
+    const { page } = await open(browser, "", "tape-watchtower", { edit: redeploy });
+    await page.goto(`${base}/sol/watchtower/#program=${SUBJECT}`);
+    await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
+    assert.match(await text(page, `#att-${ATTESTATION}`), /✗ deployed again at slot/);
+    const alt = await badgeAlt(page);
+    assert.match(alt, /fails: redeployed since/);
+    assert.doesNotMatch(alt, /complete/);
+  } finally { await browser.close(); }
+});
+
+test("escrow: a mainnet link naming an escrow program and a mint reads and offers nothing", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+  const { chromium } = await import(PW);
+  const browser = await chromium.launch();
+  try {
+    const { page, calls } = await open(browser, "", null, { live: false });
+    await page.goto(`${base}/sol/escrow/?cluster=mainnet&rpc=${encodeURIComponent(RPC)}&escrow=${ATTACKER}&mint=${ATTACKER}&sol=${ATTACKER}#bet=${ATTACKER_SEAT}`);
+    await page.locator("#status", { hasText: "No escrow program" }).waitFor({ timeout: 30000 });
+    assert.match(await text(page, "#cluster-notice"), /This link tried to set sol=, escrow=, mint=: ignored/);
+    assert.equal(await page.locator("#actions button").count(), 0);
+    assert.deepEqual(calls, {});
+  } finally { await browser.close(); }
+});
+
+test("escrow: a devnet link naming another escrow program shows the attacker's bet as no bet", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+  const { chromium } = await import(PW);
+  const browser = await chromium.launch();
+  try {
+    const lies = (method, params) => {
+      if (method === "getGenesisHash") return "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+      if (method === "getSlot") return 400000000;
+      // The bet exists and belongs to the attacker's program.
+      if (method === "getMultipleAccounts") return { context: { slot: 400000000 }, value: params[0].map((a) => (a === ATTACKER_SEAT ? { owner: ATTACKER, lamports: 1e7, data: [Buffer.alloc(1336).toString("base64"), "base64"], executable: false, rentEpoch: 0 } : null)) };
+      return undefined;
+    };
+    const { page, errors, calls } = await open(browser, "", null, { live: false, missing: lies });
+    await page.goto(`${base}/sol/escrow/?cluster=devnet&escrow=${ATTACKER}&mint=${ATTACKER}#bet=${ATTACKER_SEAT}`);
+    await page.locator("#view h2", { hasText: "No such bet" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}; status: ${await text(page, "#status")}; calls ${JSON.stringify(calls)}; ${errors.join(" | ")}`); });
+    assert.match(await text(page, "#view"), /is not a bet of the escrow program 7kn99Z3T6fQPWWtHrc764MpGcQ8Frce3HHa2VMDVXmwg on devnet/);
+    assert.equal(await page.locator("#actions button").count(), 0);
+  } finally { await browser.close(); }
+});
+
+test("escrow: a custom-cluster link fills nothing; the visitor types the ids and confirms they are not the project's", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+  const { chromium } = await import(PW);
+  const browser = await chromium.launch();
+  try {
+    const { page, calls } = await open(browser, "", null, { live: false });
+    await page.goto(`${base}/sol/escrow/?cluster=custom&rpc=${encodeURIComponent(RPC)}&escrow=${ATTACKER}&sol=${ATTACKER}&mint=${ATTACKER}#bet=${ATTACKER_SEAT}`);
+    await page.locator("#view .custom h2").waitFor({ timeout: 30000 });
+    assert.match(await text(page, "#cluster-notice"), /CUSTOM DEPLOYMENT: not the project's programs/);
+    for (const v of await page.locator("#view .custom input:not([type=checkbox])").evaluateAll((es) => es.map((e) => e.value))) assert.equal(v, "");
+    assert.deepEqual(calls, {}, "nothing read before the visitor confirms");
+    // Typed in, not confirmed: refused.
+    const inputs = page.locator("#view .custom input:not([type=checkbox])");
+    await inputs.nth(0).fill("http://127.0.0.1:8899");
+    for (let i = 1; i <= 3; i++) await inputs.nth(i).fill(ATTACKER);
+    await page.locator("#view .custom button", { hasText: "Use this deployment" }).click();
+    assert.match(await text(page, "#view .custom .bad"), /confirm that these are not the project's programs/);
+    await page.locator("#custom-ack").check();
+    await Promise.all([page.waitForEvent("load"), page.locator("#view .custom button", { hasText: "Use this deployment" }).click()]);
+    await page.locator("#cluster-notice", { hasText: "Entered in this tab" }).waitFor({ timeout: 30000 });
+    assert.match(await text(page, "#cluster-notice"), new RegExp(`escrow ${ATTACKER}`));
+  } finally { await browser.close(); }
+});
+
+test("the seat tab: a link's program= is never the program it signs for; a custom one is typed and confirmed", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const browser = await chromium.launch();
+  try {
+    const { page } = await open(browser, "", null, { live: false });
+    for (const [query, want] of [[`cluster=devnet&program=${ATTACKER}`, "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u"], [`cluster=custom&rpc=127.0.0.1:1&program=${ATTACKER}`, ""], [`rpc=127.0.0.1:1&program=${ATTACKER}`, ""]]) {
+      await page.goto(`${base}/sol/?chain=1&signer=throwaway&${query}`);
+      await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
+      assert.equal(await page.locator("#program").inputValue(), want, query);
+      assert.equal(await page.locator("#program").evaluate((e) => e.readOnly), want !== "", query);
+      if (!want) {
+        assert.equal(await page.locator("#rpc").inputValue(), "", `${query}: no endpoint from the link on a custom cluster`);
+        assert.ok(await page.locator("#chain-custom").isVisible());
+        // Typed, not confirmed: nothing is signed.
+        await page.fill("#rpc", "127.0.0.1:1");
+        await page.fill("#program", ATTACKER);
+        const err = await page.evaluate(async () => { try { await window.seatChain.createSeat(); return null; } catch (e) { return e.message; } });
+        assert.match(err || "", /confirm that the program id you typed is not the project's/);
+      }
+    }
   } finally { await browser.close(); }
 });

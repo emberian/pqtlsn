@@ -1,8 +1,16 @@
 # Which combinations exist
 
 Generated from `crates/pqtlsn-sol-wire/src/combos.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos`; CI fails if it is stale.
-That module is the one place a combination is supported or refused: the program, the seat, the prover, the prover daemon,
-the bridge and the pages call it. `sol/client/tests/matrix.rs` runs every supported row end to end and asserts every refusal.
+That module is the one place a combination is supported or refused. Its callers: the program at `CreateRequest` and at `Commit`;
+a seat at the hello (the session's configuration, the request account it is asked to serve, and what a seat of its kind serves);
+the prover before it dials; the requester's clients before they send a `CreateRequest`; the prover daemon before it claims. The
+explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.
+
+`sol/client/tests/matrix.rs` runs every policy below end to end against the program with the seat in the prover's process: each on
+every push, and in its slow lane under every session the table has for it (1512 of the 6552 supported combinations); for every
+combination one axis away from those that the table refuses, it asserts the refusal where the table says. With the seat in a browser
+tab, `seat/run-chain.mjs` drives the self-proving joint rows (one run per line of its `--list`) and names the rows it leaves; a seat
+in its own process over TCP is the local run of `docs/BUILDING.md`.
 
 ## The axes
 
