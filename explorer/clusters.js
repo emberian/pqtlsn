@@ -3,6 +3,18 @@
 // they agree). A program with no id here is shown as not deployed on that cluster.
 
 export const CLUSTERS = {
+  // Mainnet: crates/pqtlsn-sol-wire/src/cluster.rs MAINNET (test/sources.test.mjs checks); no
+  // program is deployed there yet.
+  mainnet: {
+    label: "Solana mainnet (not deployed yet)",
+    // No default endpoint: Solana's public mainnet endpoint refuses requests from web pages
+    // (seat/web/chain.js); a reader enters one that serves browsers.
+    rpc: "",
+    genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
+    decimals: 6,
+    programs: { sol: null, consumer: null, sentry: null, escrow: null, lockfile: null, feeds: null },
+  },
   devnet: {
     label: "Solana devnet (the demo deployment)",
     rpc: "https://api.devnet.solana.com",

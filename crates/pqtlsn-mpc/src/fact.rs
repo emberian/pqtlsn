@@ -857,6 +857,8 @@ impl crate::session::SessionParty {
         if Some(rel.statement_digest) != crate::quorum::statement_digest(message) {
             return Err(MpcError::Refused("the committed statement is not the one this seat accepted"));
         }
+        // The window first: a release that cannot land spends no leaf (review A6).
+        crate::chain::release_window_open(&*view, &self.cfg.context, end)?;
         let sig = self.identity.release_fact_jorts(message, &rel)?;
         let ctx = self.cfg.context;
         crate::chain::post_until_seen_with(&*view, &|| releaser.fact_release(&ctx, &sig), &ctx, end, poll, crate::chain::REPOST_AFTER, timeout)?;

@@ -374,6 +374,26 @@ pub fn takes_releases(r: &Registration) -> bool {
     r.state == request::COMMITTED && !r.settled
 }
 
+/// Before a seat signs a release (spending a one-time leaf, which is journaled) and posts it: the
+/// request still takes releases and the view's slot is not past `release_end`, the last slot a
+/// release can land (review A6: a release that cannot land spends the leaf and discloses the
+/// release for nothing; repeated, it wears a public seat's keys out). A request that already shows
+/// the release passes: the seat is finishing what it began, and [`post_until_seen_with`] posts
+/// nothing new.
+pub fn release_window_open(view: &dyn ChainView, request: &[u8; 32], release_end: u64) -> Result<()> {
+    let r = view.account(request)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused("the request account is gone"))?;
+    if r.released() {
+        return Ok(());
+    }
+    if !takes_releases(&r) {
+        return Err(MpcError::Refused("the request settled or expired: no release can land"));
+    }
+    if view.slot()? > release_end {
+        return Err(MpcError::Refused("the release window has passed: nothing is signed"));
+    }
+    Ok(())
+}
+
 /// How long a seat waits for a release it posted to show in its view before it posts the same
 /// signed release again (finality is about 32 slots, some 13 s).
 pub const REPOST_AFTER: Duration = Duration::from_secs(20);
@@ -385,7 +405,8 @@ pub const REPOST_AFTER: Duration = Duration::from_secs(20);
 /// failed post is not final either (the first may have landed meanwhile, and the program refuses a
 /// second): what decides is the account. Refused when the account shows the request settled or
 /// expired without the release, when the view's slot is past `release_end` (the last slot a release
-/// can land), or after `timeout`; the last post's error, if any, is returned then.
+/// can land), or after `timeout`; the last post's error, if any, is returned then. Each of these is
+/// checked before every post, the first included (review A6).
 #[allow(clippy::too_many_arguments)]
 pub fn post_until_seen(
     view: &dyn ChainView,
@@ -414,23 +435,22 @@ pub fn post_until_seen_with(
 ) -> Result<()> {
     let start = Instant::now();
     let mut last = None;
+    let mut posted: Option<Instant> = None;
     loop {
-        let posted = Instant::now();
-        last = post().err().or(last);
-        loop {
-            let r = view.account(request)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused("the request account is gone"))?;
-            if r.released() {
-                return Ok(());
-            }
-            if !takes_releases(&r) {
-                return Err(MpcError::Refused("the request settled or expired without the seat's release"));
-            }
-            if view.slot()? > release_end || start.elapsed() >= timeout {
-                return Err(last.unwrap_or(MpcError::Refused("the release did not land in its window")));
-            }
-            if posted.elapsed() >= repost {
-                break;
-            }
+        let r = view.account(request)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused("the request account is gone"))?;
+        if r.released() {
+            return Ok(());
+        }
+        if !takes_releases(&r) {
+            return Err(MpcError::Refused("the request settled or expired without the seat's release"));
+        }
+        if view.slot()? > release_end || start.elapsed() >= timeout {
+            return Err(last.unwrap_or(MpcError::Refused("the release did not land in its window")));
+        }
+        if posted.is_none_or(|p| p.elapsed() >= repost) {
+            posted = Some(Instant::now());
+            last = post().err().or(last);
+        } else {
             sleep(poll);
         }
     }
@@ -1311,6 +1331,12 @@ mod tests {
         *chain.slot.lock().unwrap() = 1_001;
         let never = Lossy { chain: &chain, drop_first: usize::MAX, posts: Mutex::new(Vec::new()) };
         assert!(post_until_seen(&chain, &never, &acct, &[5; 32], &sig, 1_000, fast, fast, Duration::from_secs(10)).is_err());
+        // Review A6: and nothing was posted (the window is checked before the first post), nor may
+        // a seat sign for it.
+        assert!(never.posts.lock().unwrap().is_empty(), "no post past the release window");
+        assert!(release_window_open(&chain, &acct, 1_000).is_err());
+        *chain.slot.lock().unwrap() = 1_000;
+        assert!(release_window_open(&chain, &acct, 1_000).is_ok(), "the last slot of the window is in it");
     }
 
     #[test]

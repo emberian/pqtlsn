@@ -59,6 +59,36 @@ pub mod tail {
     }
 }
 
+// A test-root build (`attest-test-root`) never pins mainnet's mint, set by default or named in
+// `SOL_PQTLSN_DREGG_MINT`: such a build could otherwise take mainnet's tokens. Checked when the
+// program is compiled, on any target (the attested-seat code itself compiles only for SBF).
+#[cfg(feature = "attest-test-root")]
+const _: () = {
+    let mainnet = pqtlsn_sol_wire::cluster::MAINNET.mint.as_bytes();
+    let mint = match option_env!("SOL_PQTLSN_DREGG_MINT") {
+        Some(m) => m.as_bytes(),
+        None => mainnet,
+    };
+    let mut same = mint.len() == mainnet.len();
+    let mut i = 0;
+    while same && i < mint.len() {
+        same = mint[i] == mainnet[i];
+        i += 1;
+    }
+    assert!(!same, "attest-test-root is never built with mainnet's mint: set SOL_PQTLSN_DREGG_MINT to a test mint");
+    // Nor for mainnet's program id, once it is known (review A4).
+    if let (Some(test), Some(prod)) = (option_env!("PQTLSN_TEST_ROOT_PROGRAM"), pqtlsn_sol_wire::cluster::MAINNET.program) {
+        let (t, p) = (test.as_bytes(), prod.as_bytes());
+        let mut same = t.len() == p.len();
+        let mut i = 0;
+        while same && i < t.len() {
+            same = t[i] == p[i];
+            i += 1;
+        }
+        assert!(!same, "attest-test-root may not be built for mainnet's program id");
+    }
+};
+
 // Host builds compile it for its tests (the syscalls are not called off-chain).
 #[cfg(any(target_os = "solana", test))]
 pub mod chain;

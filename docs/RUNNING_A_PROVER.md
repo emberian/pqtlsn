@@ -17,6 +17,20 @@ There are three ways to run one:
 | the same person, from the web page | `pqtlsn bridge` | A, driven by the page |
 | an operator serving pool requests | `pqtlsn prover-daemon` | B (`MODE_POOL`): public data, for a fee |
 
+## Which cluster
+
+`--cluster devnet` fills in devnet's public endpoint, program, mint and builders' wallet (the demo deployment,
+`sol/DEVNET.md`). `--cluster mainnet` does the same once sol-pqtlsn is deployed there (not yet: until then it asks
+for `--program`), except the endpoint: name your own with `--rpc` (the client picks no provider for you; Solana's
+public mainnet endpoint rate-limits). Every command, `pqtlsn-sol`'s too, asks its endpoint for the cluster's genesis
+hash before it sends anything, and on mainnet refuses unless you pass `--mainnet-public-and-upgradeable`: sol-pqtlsn
+there is experimental and upgradeable by its author (`9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB`), and every
+response a request opens is public, on-chain, for good. (`pqtlsn bridge` takes the same flag; a prover daemon's
+config, `"mainnet_public_and_upgradeable": true`.) On a busy mainnet, `--priority-fee <micro-lamports per
+compute unit>` (`pqtlsn prove` passes it to every `pqtlsn-sol` it runs) pays for its transactions to land; a
+transaction whose answer was lost is resent and decided by the chain, not reported failed. Rent and fees on
+mainnet: `sol/DEPLOY.md` ("Mainnet").
+
 ## `pqtlsn prove`
 
 ```sh
@@ -79,7 +93,7 @@ The prover takes the first seat link to open on any of these, under one set of a
 | WebRTC Direct | `--seat-direct` | that UDP port |
 | WebTransport | `--seat-webtransport` | that UDP port too (a second one) |
 | `wss://` | `--seat-wss` | that TCP port (443 passes most filters), and TCP 80 or the same port for the certificate's ACME validation |
-| relay (another prover's) | see "The relay" | nothing inbound: an outbound TCP connection to the relay |
+| relay (`pqtlsn relay`, someone else's) | `--seat-relay` | nothing inbound: an outbound TCP connection to the relay |
 
 Every prover also dials out: TCP 443 to the server it notarizes, the RPC endpoints.
 
@@ -177,7 +191,43 @@ the pad, and in mode A the request's private bytes are only ever in the process.
 
 ## The relay
 
-`pqtlsn-transport`'s relay (`relay.rs`) lets a prover without a public address reach a browser seat
-through another prover that has one. The prover hands its seat a random 32-byte ticket with the relay's
-address; the relay pairs the seat's link with the prover's only when the ticket matches, so a stranger who
-knows the (public) request account cannot take the seat's place. No command runs a relay yet.
+A prover without a public address (behind a home router, no forwarded port) reaches a browser seat through a
+relay: `pqtlsn relay`, run by someone with a public address. The tab dials the relay (WebRTC Direct, or
+WebTransport beside it), the prover dials the relay out over TCP, and the relay splices the two, carrying
+the session's link unread: that link is sealed end to end between seat and prover (ML-KEM-1024, then the
+prover's signed hello), and every seat refuses an unsealed one, so a relay can delay or drop a session but
+not read or alter it. The relay reads no chain; it serves the provers its operator lists.
+
+**Running a relay.**
+
+```sh
+pqtlsn relay --direct 0.0.0.0:47970 --webtransport 0.0.0.0:47971 --cert /var/lib/pqtlsn-relay/relay.cert \
+    --registration-out /var/lib/pqtlsn-relay/registration.hex \
+    --provers-listen 0.0.0.0:47972 --provers /etc/pqtlsn-relay/provers
+```
+
+`--provers` lists one SHA3-256 (hex) of a prover's ML-DSA-87 public key per line: what `pqtlsn notary-key
+--seed-file FILE` prints for that prover's `--prover-key`. A prover proves its key over the relay's fresh
+challenge and the session id before it is paired; any other connection is refused. The relay needs the two
+UDP ports and the TCP port reachable. The registration (`--registration-out`, logged too) is public within
+the relay's circle: its provers pass it to their seats. Its WebTransport certificate hashes turn every six
+days and the relay rewrites the file when they do; `--cert` keeps the rest the same across restarts. Bounds:
+256 MiB per session (both ways; `--session-cap-mib`), 30 s for a half to meet its counterpart, the admission bounds of a prover's
+own endpoint on both sides. The relay logs one JSON line per splice (session, bytes each way, how it ended).
+
+**Proving through one.** `pqtlsn prove --seat-relay relay.example.org:47972 --seat-relay-registration
+registration.hex --prover-key prover.seed` (or `notarize-2pc --notary-relay ... --notary-relay-registration
+... --prover-key ...`, which reads no chain) draws a session id and a ticket, prints the page fragment
+`#direct=<relay registration>&relay=<session id><ticket>` (and writes it to `--fragment-out`), and waits for
+the tab. The fragment is a secret for that tab: the relay pairs a browser with this prover only when the
+browser's ticket hashes to the prover's tag, so a stranger who knows the relay cannot take the tab's place.
+`--seat-relay-pairing FILE` keeps the session id and ticket, so the tab's fragment stays the same for every
+session (until the relay's registration turns).
+
+**From the daemon.** A seat mapped to `"relay"` in `pqtlsn prover-daemon`'s `seats`, with `"relay": {"at":
+"host:port", "registration": FILE}` and a `prover_key`, is reached that way: its pairing is kept in
+`<work>/relay-<seat>.pairing` and its fragment written to `<work>/relay-<seat>.fragment` at start and
+whenever the relay's registration changes.
+
+What a relay does not do: it is not paid (its operator serves the provers it lists for its own reasons), and
+it does not check a sol-pqtlsn claim (the claim names no relay).

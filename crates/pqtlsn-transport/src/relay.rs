@@ -3,11 +3,21 @@
 //! two links byte for byte: it never parses, decrypts or holds what it carries (pqtlsn's link
 //! layer seals it end to end between browser and prover).
 //!
-//! **Who may use a relay.** Only a session whose on-chain claim names this relay. The chain is
-//! another lane's: the relay asks a [`ClaimCheck`]. In the solo flow the browser and the prover
-//! prepare *before* the claim, so a session may run unclaimed for a while, under the same bounds
+//! **Who may use a relay.** Whom its [`ClaimCheck`] admits. The one built is [`Listed`], an
+//! operator's relay: it serves the provers whose ML-DSA-87 keys its operator listed (each proves
+//! its key over the relay's fresh challenge) and nobody else, whatever the session, so it needs no
+//! chain. A seat's link through it is no weaker than a direct one: the session's link is sealed
+//! end to end (ML-KEM-1024, then the prover's signed hello, `pqtlsn_mpc::remote`), and every seat
+//! refuses unsealed links, so the relay carries ciphertext it cannot read or alter unnoticed.
+//! A check could instead read a chain (a sol-pqtlsn request's claim naming its relay: the
+//! [`Claim::Claimed`] case). Then a session may run unclaimed for a while, under the same bounds
 //! as a prover's own endpoint (the browser link's admission permit: per source, pool size,
-//! unclaimed TTL); once the claim lands it must name this relay, or the splice is cut.
+//! unclaimed TTL); once the claim lands it must name this relay, or the splice is cut. No such
+//! check is built: sol-pqtlsn's claim carries no relay.
+//!
+//! **The session id.** The 32 bytes both halves name: whatever the prover and its seat agreed
+//! with the ticket (a fresh random id for each `pqtlsn prove`; a chain-reading check would need it
+//! to be the request account's address).
 //!
 //! **Hellos** (relay framing, before the carried bytes; integers big-endian):
 //!
@@ -42,7 +52,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// An on-chain request's address.
+/// The session id both halves name (module documentation, "The session id").
 pub type RequestId = [u8; 32];
 
 const MAGIC: &[u8; 4] = b"PQRL";
@@ -73,9 +83,12 @@ pub enum Claim {
     Claimed { relay: Option<[u8; 32]> },
     /// No such open request (unknown, expired, fulfilled).
     Closed,
+    /// No chain is read: this relay's operator vouches for every prover the check authenticates,
+    /// so a browser link spliced to one counts as claimed from the splice on.
+    Vouched,
 }
 
-/// The relay's view of the chain, implemented by the on-chain side.
+/// Who the relay serves: [`Listed`], or a view of a chain.
 pub trait ClaimCheck: Send + Sync {
     /// The request's current claim state.
     fn claim(&self, request: &RequestId) -> Claim;
@@ -109,9 +122,10 @@ pub struct RelayConfig {
 impl RelayConfig {
     #[must_use]
     pub fn new(identity: [u8; 32]) -> Self {
-        // An asymmetric session moves about 30 MB; the cap leaves room and stops a relay being
-        // used as a general pipe.
-        Self { identity, session_cap: 64 << 20, pair_timeout: Duration::from_secs(30), recheck: Duration::from_secs(2) }
+        // Measured 2026-12-10 (both ways summed): an asymmetric session moves about 21 MB, an
+        // authenticated one about 85 MB, and the response check adds up to 56 MB to the latter. The
+        // cap leaves room for those and still stops a relay being used as a general pipe.
+        Self { identity, session_cap: 256 << 20, pair_timeout: Duration::from_secs(30), recheck: Duration::from_secs(2) }
     }
 }
 
@@ -130,6 +144,8 @@ pub struct Relay {
     active: Mutex<std::collections::HashSet<Rendezvous>>,
     /// The last [`LOG`] finished splices, newest last.
     log: Mutex<std::collections::VecDeque<(RequestId, Spliced)>>,
+    /// Splices finished since the relay started.
+    total: AtomicU64,
 }
 
 /// Finished splices the relay remembers.
@@ -188,7 +204,15 @@ impl Relay {
             waiting: Mutex::new(HashMap::new()),
             active: Mutex::new(Default::default()),
             log: Mutex::new(Default::default()),
+            total: AtomicU64::new(0),
         })
+    }
+
+    /// How many splices have finished since the relay started (the last [`LOG`] of them are
+    /// [`Relay::finished`]).
+    #[must_use]
+    pub fn total_finished(&self) -> u64 {
+        self.total.load(Ordering::Acquire)
     }
 
     /// The most recently finished splices (request, outcome), oldest first.
@@ -329,6 +353,7 @@ impl Relay {
                 log.pop_front();
             }
             log.push_back((request, sp.clone()));
+            self.total.fetch_add(1, Ordering::AcqRel);
         }
         r
     }
@@ -409,13 +434,22 @@ impl Relay {
         };
         let tb = pump(b, to_p, from_p, total.clone(), stop.clone(), end.clone());
         let tp = pump(p, to_b, from_b, total.clone(), stop.clone(), end.clone());
-        let mut last = Instant::now();
+        // The first check at once: a vouched-for (or already claimed) session's browser link
+        // leaves the unclaimed pool as soon as it is spliced, not after its unclaimed TTL.
+        let mut last: Option<Instant> = None;
         while !stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(20));
-            if last.elapsed() >= self.cfg.recheck {
-                last = Instant::now();
+            if last.is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if last.is_none_or(|t| t.elapsed() >= self.cfg.recheck) {
+                last = Some(Instant::now());
                 match self.check.claim(&request) {
                     Claim::Unclaimed => {}
+                    Claim::Vouched => {
+                        if let Some(pm) = &permit {
+                            let _ = pm.claimed(Instant::now());
+                        }
+                    }
                     Claim::Claimed { relay } if relay == Some(self.cfg.identity) => {
                         if let Some(pm) = &permit {
                             let _ = pm.claimed(Instant::now());
@@ -462,9 +496,63 @@ pub fn join(
     let mut status = [0u8; 1];
     read_exact(link.as_mut(), &mut status, until)?;
     if status[0] != 0 {
-        return Err(io::Error::new(ErrorKind::PermissionDenied, format!("relay refused with code {}", status[0])));
+        return Err(io::Error::new(ErrorKind::PermissionDenied, Refused(status[0])));
     }
     Ok(link)
+}
+
+/// The relay's status byte when it refused a [`join`].
+#[derive(Debug)]
+struct Refused(u8);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "relay refused with code {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The relay's refusal code if `e` is a [`join`] the relay refused (a [`Refusal`] as `u8`), as
+/// opposed to a link that failed.
+#[must_use]
+pub fn refusal_of(e: &io::Error) -> Option<u8> {
+    e.get_ref().and_then(|r| r.downcast_ref::<Refused>()).map(|r| r.0)
+}
+
+/// The context of a prover's proof to a relay ([`prover_proof`]).
+const PROOF_CONTEXT: &[u8] = b"pqtlsn/relay/prover/v1";
+
+/// A prover's proof to a [`Listed`] relay: its ML-DSA-87 public key, then its signature over the
+/// relay's challenge and the session id (7,219 bytes, under the relay's limit).
+#[must_use]
+pub fn prover_proof(key: &pqtlsn_crypto::mldsa::SigningKey, session: &RequestId, challenge: &[u8; 32]) -> Vec<u8> {
+    let mut prg = pqtlsn_crypto::rng::Prg::from_os();
+    let mut proof = key.public_key();
+    proof.extend(key.sign(&[challenge.as_slice(), session].concat(), PROOF_CONTEXT, &mut prg));
+    proof
+}
+
+/// An operator's relay: it serves the provers whose ML-DSA-87 public keys hash (SHA3-256) to one
+/// of `provers`, for any session, and reads no chain (module documentation). The digests are
+/// what a prover's operator gets from `pqtlsn notary-key --seed-file FILE`, as a seat's
+/// `limits.provers` lists them.
+pub struct Listed {
+    pub provers: std::collections::HashSet<[u8; 32]>,
+}
+
+impl ClaimCheck for Listed {
+    fn claim(&self, _: &RequestId) -> Claim {
+        Claim::Vouched
+    }
+    fn authenticate(&self, session: &RequestId, challenge: &[u8; 32], proof: &[u8]) -> bool {
+        use pqtlsn_crypto::mldsa::{verify, PK_LEN, SIG_LEN};
+        if proof.len() != PK_LEN + SIG_LEN {
+            return false;
+        }
+        let (key, sig) = proof.split_at(PK_LEN);
+        self.provers.contains(&pqtlsn_crypto::keccak::sha3_256(key)) && verify(key, &[challenge.as_slice(), session].concat(), PROOF_CONTEXT, sig)
+    }
 }
 
 /// A TCP connection as a [`Link`]: how a prover without a public address reaches its relay
@@ -674,5 +762,55 @@ mod tests {
         let mut b = dial(&r, &[3; 32], false).expect("not Busy");
         let mut p = p.join().unwrap().unwrap();
         echo(&mut p, &mut b);
+    }
+
+    /// An operator's relay splices a listed prover (its key proved over the challenge and this
+    /// session) and refuses an unlisted key, a listed key's proof for another session or
+    /// challenge, and a truncated proof; the spliced browser link is claimed at once.
+    #[test]
+    fn a_listed_relay_serves_listed_provers_only() {
+        use crate::admission::{Admission, Bounds};
+        use pqtlsn_crypto::mldsa::SigningKey;
+        let listed = SigningKey::from_seed(&[1; 32]);
+        let stranger = SigningKey::from_seed(&[2; 32]);
+        let check = Listed { provers: [pqtlsn_crypto::keccak::sha3_256(&listed.public_key())].into() };
+        let ch = [7u8; 32];
+        assert!(check.authenticate(&REQ, &ch, &prover_proof(&listed, &REQ, &ch)));
+        assert!(!check.authenticate(&REQ, &ch, &prover_proof(&stranger, &REQ, &ch)));
+        assert!(!check.authenticate(&[8; 32], &ch, &prover_proof(&listed, &REQ, &ch)));
+        assert!(!check.authenticate(&REQ, &[6; 32], &prover_proof(&listed, &REQ, &ch)));
+        let p = prover_proof(&listed, &REQ, &ch);
+        assert!(!check.authenticate(&REQ, &ch, &p[..p.len() - 1]));
+
+        let r = Relay::new(RelayConfig::new([0xaa; 32]), Arc::new(check));
+        let admission = Admission::new(Bounds::default());
+        let ticket = [4u8; 32];
+        let dial_prover = {
+            let r = r.clone();
+            move |key: SigningKey| {
+                let (mine, theirs) = pair();
+                let r = r.clone();
+                std::thread::spawn(move || r.serve(theirs, None));
+                let prove = move |c: &[u8; 32]| prover_proof(&key, &REQ, c);
+                join(mine, &REQ, &ticket, Some(&prove), Duration::from_secs(5))
+            }
+        };
+        let refused = dial_prover.clone()(SigningKey::from_seed(&[2; 32])).err().expect("an unlisted prover is refused");
+        assert_eq!(refusal_of(&refused), Some(Refusal::NotTheProver as u8), "{refused}");
+        let p = std::thread::spawn(move || dial_prover(SigningKey::from_seed(&[1; 32])));
+        let permit = admission.begin("192.0.2.1".parse().unwrap(), Instant::now()).unwrap();
+        permit.opened(Instant::now()).unwrap();
+        let (mine, theirs) = pair();
+        let served = std::thread::spawn({
+            let (r, permit) = (r.clone(), permit.clone());
+            move || r.serve(theirs, Some(permit))
+        });
+        let mut b = join(mine, &REQ, &ticket, None, Duration::from_secs(5)).expect("spliced");
+        let mut p = p.join().unwrap().expect("the listed prover is spliced");
+        echo(&mut b, &mut p);
+        assert!(permit.is_claimed(), "a vouched-for session's browser link is claimed once spliced");
+        b.close();
+        p.close();
+        let _ = served.join();
     }
 }

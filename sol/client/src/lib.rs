@@ -7,6 +7,7 @@ pub mod attest;
 pub mod attest_cli;
 pub mod attest_doc;
 pub mod canned;
+pub mod cluster;
 pub mod escrow;
 pub mod feeds;
 pub mod lockfile;
@@ -511,16 +512,57 @@ pub const CU_LIMIT: u32 = 1_400_000;
 /// and the loaded-data limit 64 MiB, the values a legacy transaction gets by default; in a v1
 /// header an absent limit means zero. `Err` if the transaction would not compile (more than 64
 /// keys) or would serialize to more than [`V1_MAX`] bytes.
+/// What every v1 transaction of these clients states: [`CU_LIMIT`], 64 MiB of loaded account
+/// data, and the priority fee of `--priority-fee` over that limit ([`cluster::priority_lamports`]).
+#[must_use]
+pub fn v1_config() -> solana_message::v1::TransactionConfig {
+    let c = solana_message::v1::TransactionConfig::empty().with_compute_unit_limit(CU_LIMIT).with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
+    match cluster::priority_lamports(CU_LIMIT) {
+        0 => c,
+        p => c.with_priority_fee(p),
+    }
+}
+
+/// A legacy transaction's compute budget: `limit` units, and `--priority-fee`'s price if any.
+#[must_use]
+pub fn compute_budget(limit: u32) -> Vec<Instruction> {
+    use solana_compute_budget_interface::ComputeBudgetInstruction as C;
+    let mut v = vec![C::set_compute_unit_limit(limit)];
+    if cluster::priority_fee() > 0 {
+        v.push(C::set_compute_unit_price(cluster::priority_fee()));
+    }
+    v
+}
+
+/// The size of a v1 transaction of `ixs` paid by `payer`, as [`v1_transaction`] would sign it
+/// (`usize::MAX` if it does not compile).
+#[must_use]
+pub fn v1_size(ixs: &[Instruction], payer: &Address) -> usize {
+    solana_message::v1::Message::try_compile_with_config(payer, ixs, solana_message::Hash::default(), v1_config()).map_or(usize::MAX, |m| {
+        1 + wincode::serialized_size(&m).map_or(usize::MAX, |n| n as usize) + 64 * usize::from(m.header.num_required_signatures)
+    })
+}
+
+/// The most template bytes the v1 transaction that creates a request can carry, given `ixs` (the
+/// `CreateRequest` with template bytes `template_len` long, and whatever goes with it): the
+/// transaction grows by a byte with each template byte, and is at most [`V1_MAX`] (review M2:
+/// with a one-byte name and URL and one query, 3,269 bytes). The program admits
+/// [`request::MAX_TEMPLATE`], which a program creating the request by CPI (10 KiB of instruction
+/// data) can pass; a client sending `CreateRequest` itself is bound by this.
+#[must_use]
+pub fn template_room(ixs: &[Instruction], payer: &Address, template_len: usize) -> usize {
+    (V1_MAX + template_len).saturating_sub(v1_size(ixs, payer))
+}
+
 pub fn v1_transaction(
     ixs: &[Instruction],
     signers: &[&solana_keypair::Keypair],
     blockhash: solana_message::Hash,
 ) -> Result<solana_transaction::versioned::VersionedTransaction, String> {
-    use solana_message::v1::{Message, TransactionConfig};
+    use solana_message::v1::Message;
     use solana_signer::Signer;
     let payer = signers.first().ok_or("no signer")?.pubkey();
-    let config = TransactionConfig::empty().with_compute_unit_limit(CU_LIMIT).with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
-    let msg = Message::try_compile_with_config(&payer, ixs, blockhash, config).map_err(|e| format!("v1 compile: {e:?}"))?;
+    let msg = Message::try_compile_with_config(&payer, ixs, blockhash, v1_config()).map_err(|e| format!("v1 compile: {e:?}"))?;
     msg.validate().map_err(|e| format!("v1 message: {e:?}"))?;
     let tx = solana_transaction::versioned::VersionedTransaction::try_new(solana_message::VersionedMessage::V1(msg), signers)
         .map_err(|e| format!("v1 sign: {e}"))?;
@@ -529,4 +571,48 @@ pub fn v1_transaction(
         return Err(format!("v1 transaction of {len} B exceeds {V1_MAX} B"));
     }
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review M2: the room [`template_room`] reports is exact (a template of that length makes a
+    /// transaction of [`V1_MAX`] bytes, whatever template the instructions were built with): 3,269
+    /// bytes with a one-byte name and URL and one query, under the program's 4,096.
+    #[test]
+    fn the_template_room_of_a_request_is_exact() {
+        let ix = Ix::new(Address::new_from_array([9; 32]));
+        let me = Address::new_from_array([1; 32]);
+        let query = [0u8; request::QUERY_SIZE];
+        let ixs = |n: usize| {
+            let tpl = vec![0u8; n];
+            let c = ix::CreateRequest {
+                nonce: 0,
+                prover_fee: 0,
+                seat_fee: 0,
+                deadline_slot: 0,
+                claim_window: 0,
+                mode: 0,
+                shape: 0,
+                disclosure: 0,
+                prover_pay: 0,
+                check: 0,
+                fact_policy: [0; request::FACT_POLICY_LEN],
+                prover: [0; 32],
+                spki_sha256: [0; 32],
+                server_name: b"a",
+                template: [0; 32],
+                template_bytes: &tpl,
+                url: b"/",
+                query: &query,
+            };
+            vec![ix.create_request(me, me, Address::new_from_array([2; 32]), Address::new_from_array([3; 32]), &c)]
+        };
+        let room = template_room(&ixs(0), &me, 0);
+        assert_eq!(room, 3_269);
+        assert_eq!(template_room(&ixs(request::MAX_TEMPLATE), &me, request::MAX_TEMPLATE), room);
+        assert_eq!(v1_size(&ixs(room), &me), V1_MAX);
+        assert!(v1_size(&ixs(room + 1), &me) > V1_MAX);
+    }
 }

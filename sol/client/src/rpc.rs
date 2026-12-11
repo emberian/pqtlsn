@@ -3,13 +3,19 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use solana_address::Address;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub struct Rpc {
     pub url: String,
+    /// Set once [`crate::cluster::check_send`] passed for this endpoint's genesis hash.
+    send_checked: OnceLock<()>,
 }
 
 pub type Res<T> = Result<T, String>;
+
+/// How often a sent transaction the cluster has not seen yet is sent again ([`Rpc::send`]).
+pub const RESEND: Duration = Duration::from_secs(2);
 
 fn b58(a: &Address) -> String {
     a.to_string()
@@ -17,7 +23,7 @@ fn b58(a: &Address) -> String {
 
 impl Rpc {
     pub fn new(url: &str) -> Self {
-        Self { url: url.to_string() }
+        Self { url: url.to_string(), send_checked: OnceLock::new() }
     }
 
     /// One JSON-RPC call. A public endpoint that answers 429 (api.devnet.solana.com does, under
@@ -25,6 +31,13 @@ impl Rpc {
     /// 8 s, for up to about 40 s; every call here is safe to repeat (`sendTransaction` of the same
     /// signed transaction lands at most once).
     pub fn call(&self, method: &str, params: Value) -> Res<Value> {
+        self.call_or(method, params).map_err(|(_, e)| e)
+    }
+
+    /// [`Rpc::call`], saying whether a failure is the endpoint's answer (`true`: a JSON-RPC error,
+    /// such as a refused preflight) or no answer at all (`false`: the network, an HTTP status, a
+    /// 429 past the budget), after which what the call did is unknown.
+    fn call_or(&self, method: &str, params: Value) -> Result<Value, (bool, String)> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let mut backoff = Duration::from_millis(500);
         let mut waited = Duration::ZERO;
@@ -36,14 +49,25 @@ impl Rpc {
                     waited += wait;
                     backoff = (backoff * 2).min(Duration::from_secs(8));
                 }
-                r => break r.map_err(|e| format!("{method}: {e}"))?,
+                r => break r.map_err(|e| (false, format!("{method}: {}", self.redact(&e.to_string()))))?,
             }
         };
-        let resp: Value = resp.into_json().map_err(|e| format!("{method}: {e}"))?;
+        let resp: Value = resp.into_json().map_err(|e| (false, format!("{method}: {e}")))?;
         if let Some(err) = resp.get("error") {
-            return Err(format!("{method}: {err}"));
+            return Err((true, format!("{method}: {err}")));
         }
         Ok(resp["result"].clone())
+    }
+
+    /// `text` with this endpoint's URL cut to its scheme and host: a provider's key travels in the
+    /// path or the query (`?api-key=`), and errors end up in logs.
+    fn redact(&self, text: &str) -> String {
+        let host_end = self.url.find("://").map_or(0, |i| i + 3);
+        let cut = self.url[host_end..].find(['/', '?']).map_or(self.url.len(), |i| host_end + i);
+        if cut == self.url.len() {
+            return text.to_string();
+        }
+        text.replace(&self.url, &format!("{}/…", &self.url[..cut]))
     }
 
     pub fn genesis_hash(&self) -> Res<[u8; 32]> {
@@ -90,25 +114,57 @@ impl Rpc {
 
     pub fn airdrop(&self, to: &Address, lamports: u64) -> Res<()> {
         let sig = self.call("requestAirdrop", json!([b58(to), lamports]))?;
-        self.confirm(sig.as_str().ok_or("airdrop sig")?, "confirmed").map(|_| ())
+        self.confirm(sig.as_str().ok_or("airdrop sig")?, "confirmed", None).map(|_| ())
     }
 
     /// Send a serialized transaction and wait for `commitment`; returns compute units consumed.
+    ///
+    /// Before the first one, the endpoint's genesis hash passes [`crate::cluster::check_send`]: the
+    /// named cluster's, and mainnet's only with the user's acknowledgement.
+    ///
+    /// What happened is decided from the chain, not from one answer: only the endpoint's refusal
+    /// (a failed preflight) or the transaction's own failure is an error. A send or a status read
+    /// that gets no answer (the network, a 429 past the budget) leaves the transaction's fate
+    /// unknown, so this keeps resending and asking until it is seen or its blockhash has expired; a
+    /// transaction that landed is never reported as failed because a read about it failed. The
+    /// compute units are read once it landed, best effort (0 when that read fails).
     pub fn send(&self, tx: &[u8], commitment: &str) -> Res<u64> {
+        if self.send_checked.get().is_none() {
+            let g = self.call("getGenesisHash", json!([]))?;
+            crate::cluster::check_send(g.as_str().ok_or("genesis")?)?;
+            let _ = self.send_checked.set(());
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(tx);
-        let sig = self.call("sendTransaction", json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed"}]))?;
-        let sig = sig.as_str().ok_or("signature")?.to_string();
-        self.confirm(&sig, commitment)?;
-        let t = self.call("getTransaction", json!([sig, {"commitment": "confirmed", "maxSupportedTransactionVersion": 1, "encoding": "json"}]))?;
-        Ok(t["meta"]["computeUnitsConsumed"].as_u64().unwrap_or(0))
+        let ours = wincode::deserialize::<solana_transaction::versioned::VersionedTransaction>(tx)
+            .ok()
+            .and_then(|t| t.signatures.first().map(ToString::to_string));
+        let sig = match self.call_or("sendTransaction", json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed"}])) {
+            Ok(s) => s.as_str().ok_or("signature")?.to_string(),
+            Err((true, e)) => return Err(e),
+            Err((false, e)) => ours.ok_or(e)?,
+        };
+        self.confirm(&sig, commitment, Some(&b64))?;
+        let t = self.call("getTransaction", json!([sig, {"commitment": "confirmed", "maxSupportedTransactionVersion": 1, "encoding": "json"}]));
+        Ok(t.ok().and_then(|t| t["meta"]["computeUnitsConsumed"].as_u64()).unwrap_or(0))
     }
 
-    fn confirm(&self, sig: &str, commitment: &str) -> Res<()> {
+    /// Wait for `sig` at `commitment`. Until the cluster has seen it, the signed transaction
+    /// (`resend`, base64) goes out again every [`RESEND`]: a leader that dropped it under load, or an
+    /// endpoint that never forwarded it, does not leave it unsent (the signature makes a second copy
+    /// harmless). Its blockhash expires within the 90 s waited here.
+    fn confirm(&self, sig: &str, commitment: &str, resend: Option<&str>) -> Res<()> {
         let start = Instant::now();
+        let mut sent = Instant::now();
         loop {
-            let r = self.call("getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))?;
+            // A status read with no answer says nothing: ask again (and resend) until the deadline.
+            let r = self.call("getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}])).unwrap_or(Value::Null);
             let st = &r["value"][0];
-            if !st.is_null() {
+            if st.is_null() {
+                if let Some(b64) = resend.filter(|_| sent.elapsed() >= RESEND) {
+                    let _ = self.call("sendTransaction", json!([b64, {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]));
+                    sent = Instant::now();
+                }
+            } else {
                 if !st["err"].is_null() {
                     return Err(format!("transaction {sig} failed: {}", st["err"]));
                 }
@@ -118,7 +174,7 @@ impl Rpc {
                 }
             }
             if start.elapsed() > Duration::from_secs(90) {
-                return Err(format!("transaction {sig} not {commitment} after 90 s"));
+                return Err(format!("transaction {sig} not seen {commitment} after 90 s (its blockhash has expired: it will not land)"));
             }
             std::thread::sleep(Duration::from_millis(400));
         }
@@ -129,6 +185,162 @@ impl Rpc {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    /// A transaction the endpoint does not report as seen is sent again (the same bytes) until it
+    /// is, then confirmed: here the first two copies are "lost".
+    #[test]
+    fn an_unseen_transaction_is_sent_again() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut sends = Vec::new();
+            loop {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = Vec::new();
+                let body: Value = loop {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    let Some(h) = text.find("\r\n\r\n") else { continue };
+                    let len: usize =
+                        text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap();
+                    if req.len() >= h + 4 + len {
+                        break serde_json::from_slice(&req[h + 4..h + 4 + len]).unwrap();
+                    }
+                };
+                let result = match body["method"].as_str().unwrap() {
+                    "getGenesisHash" => json!("4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"),
+                    "sendTransaction" => {
+                        sends.push(body["params"][0].as_str().unwrap().to_string());
+                        json!("SIG")
+                    }
+                    "getSignatureStatuses" if sends.len() < 3 => json!({"value": [null]}),
+                    "getSignatureStatuses" => json!({"value": [{"err": null, "confirmationStatus": "confirmed"}]}),
+                    "getTransaction" => json!({"meta": {"computeUnitsConsumed": 5}}),
+                    m => panic!("{m}"),
+                };
+                let ok = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+                let a = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}", ok.len());
+                s.write_all(a.as_bytes()).unwrap();
+                if body["method"] == "getTransaction" {
+                    return sends;
+                }
+            }
+        });
+        assert_eq!(Rpc::new(&url).send(b"signed bytes", "confirmed").unwrap(), 5);
+        let sends = server.join().unwrap();
+        assert_eq!(sends.len(), 3);
+        assert!(sends.iter().all(|b| *b == sends[0]));
+    }
+
+    /// The coordinator's devnet defect (request DYqLeySM…): a send whose `sendTransaction` and status
+    /// reads lose their answers (here: the connection is dropped) is still decided from the chain:
+    /// it is resent, seen, and reported as landed, with its compute units unknown (0) when that
+    /// read fails too.
+    #[test]
+    fn a_send_is_decided_from_the_chain_not_from_a_lost_answer() {
+        use solana_signer::Signer;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let kp = solana_keypair::Keypair::new_from_array([5; 32]);
+        let tx = solana_transaction::Transaction::new_signed_with_payer(&[], Some(&kp.pubkey()), &[&kp], solana_message::Hash::default());
+        let sig = tx.signatures[0].to_string();
+        let bytes = wincode::serialize(&tx).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sends, mut statuses, mut asked) = (0, 0, Vec::new());
+            loop {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = Vec::new();
+                let body: Value = loop {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    let Some(h) = text.find("\r\n\r\n") else { continue };
+                    let len: usize =
+                        text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap();
+                    if req.len() >= h + 4 + len {
+                        break serde_json::from_slice(&req[h + 4..h + 4 + len]).unwrap();
+                    }
+                };
+                let method = body["method"].as_str().unwrap().to_string();
+                // Lost answers: the first send, the first status read, every getTransaction.
+                let result = match method.as_str() {
+                    "getGenesisHash" => Some(json!("4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY")),
+                    "sendTransaction" => {
+                        sends += 1;
+                        (sends > 1).then(|| json!("ignored"))
+                    }
+                    "getSignatureStatuses" => {
+                        statuses += 1;
+                        asked.push(body["params"][0][0].as_str().unwrap().to_string());
+                        match (statuses, sends) {
+                            (1, _) => None,
+                            (_, 1) => Some(json!({"value": [null]})),
+                            _ => Some(json!({"value": [{"err": null, "confirmationStatus": "confirmed"}]})),
+                        }
+                    }
+                    "getTransaction" => None,
+                    m => panic!("{m}"),
+                };
+                match result {
+                    Some(r) => {
+                        let ok = json!({"jsonrpc": "2.0", "id": 1, "result": r}).to_string();
+                        let a = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                            ok.len()
+                        );
+                        s.write_all(a.as_bytes()).unwrap();
+                    }
+                    None => drop(s),
+                }
+                if method == "getTransaction" {
+                    return (sends, asked);
+                }
+            }
+        });
+        assert_eq!(Rpc::new(&url).send(&bytes, "confirmed").unwrap(), 0);
+        let (sends, asked) = server.join().unwrap();
+        assert!(sends >= 2);
+        assert!(asked.iter().all(|s| *s == sig), "{asked:?} {sig}");
+    }
+
+    /// A refusal (a JSON-RPC error to `sendTransaction`: a failed preflight) is final.
+    #[test]
+    fn a_refused_send_is_an_error_at_once() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for answer in [
+                r#"{"jsonrpc":"2.0","id":1,"result":"4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY"}"#,
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"custom program error: 0x1d"}}"#,
+            ] {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf).unwrap();
+                let a = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                s.write_all(a.as_bytes()).unwrap();
+            }
+        });
+        let e = Rpc::new(&url).send(b"signed bytes", "confirmed").unwrap_err();
+        assert!(e.contains("0x1d"), "{e}");
+        server.join().unwrap();
+    }
+
+    /// A provider's key in the endpoint's query never reaches an error (which ends up in logs).
+    #[test]
+    fn an_error_does_not_carry_the_endpoints_key() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/?api-key=SECRETKEY", l.local_addr().unwrap());
+        drop(l);
+        let e = Rpc::new(&url).call("getSlot", json!([])).unwrap_err();
+        assert!(!e.contains("SECRETKEY") && e.starts_with("getSlot: "), "{e}");
+        assert_eq!(Rpc::new("https://h.example/p/KEY").redact("https://h.example/p/KEY: 500"), "https://h.example/…: 500");
+    }
 
     /// A loopback endpoint that answers 429 (once with `Retry-After: 0`, once without) and then the
     /// result: the call returns the result, having asked three times.

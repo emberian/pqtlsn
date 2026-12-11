@@ -1,8 +1,9 @@
-// Tier 3: reach a prover with no public address through a relay prover the request's claim
-// names. Dial the relay as any prover (rtc-direct.js or wss.js), then join the request's session;
-// the relay splices the stream to the prover unread (crates/pqtlsn-transport/src/relay.rs).
+// Tier 3: reach a prover with no public address through a relay (`pqtlsn relay`, run by someone
+// with one). Dial the relay as any prover (rtc-direct.js or wt.js, from its registration), then
+// join the session; the relay splices the stream to the prover unread
+// (crates/pqtlsn-transport/src/relay.rs). page.js does this for a fragment's relay=.
 
-/** Send the relay hello for `request` (32 bytes) on `stream` and wait for the relay's verdict;
+/** Send the relay hello for session `request` (32 bytes) on `stream` and wait for the relay's verdict;
  *  resolves to the same stream, now carrying the session. `ticket` (32 bytes) is the rendezvous
  *  secret the prover handed this seat with the relay's address: the relay pairs this seat only
  *  with the prover that holds it, so a stranger who knows the (public) request cannot take its

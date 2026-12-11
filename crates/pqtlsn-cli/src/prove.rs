@@ -27,12 +27,26 @@ use std::sync::Arc;
 pub(crate) struct ProveArgs {
     /// The Solana JSON-RPC endpoints, comma-separated, on distinct hosts (`https://host[/path]`, or a
     /// validator on this host as `127.0.0.1:port`). This command reads the chain from all of them
-    /// (every read must agree) and sends transactions to the first.
-    #[arg(long)]
+    /// (every read must agree) and sends transactions to the first. Default: `--cluster`'s public
+    /// endpoint.
+    #[arg(long, default_value = "", hide_default_value = true)]
     rpc: String,
-    /// The sol-pqtlsn program id (base58).
-    #[arg(long)]
+    /// The sol-pqtlsn program id (base58). Default: `--cluster`'s.
+    #[arg(long, default_value = "", hide_default_value = true)]
     program: String,
+    /// `mainnet` or `devnet` (`pqtlsn_sol_wire::cluster`): fills `--rpc` and `--program` where not
+    /// given, and every endpoint must serve that cluster.
+    #[arg(long)]
+    cluster: Option<String>,
+    /// Acknowledge that sol-pqtlsn on mainnet is experimental and upgradeable by its author, and that
+    /// every response a request opens is public: needed for anything on mainnet, whatever the
+    /// endpoint's name (the cluster is told by its genesis hash).
+    #[arg(long)]
+    mainnet_public_and_upgradeable: bool,
+    /// A priority fee for every transaction, in micro-lamports a compute unit (`pqtlsn-sol
+    /// --priority-fee`): on a busy mainnet a transaction without one may not land in time.
+    #[arg(long)]
+    priority_fee: Option<u64>,
     /// The Solana keypair file (JSON, as `solana-keygen` writes it) of the requester, which is also
     /// the prover: it pays the escrow, the transaction fees and the rent, and gets the rent back.
     #[arg(long)]
@@ -174,6 +188,25 @@ pub(crate) struct ProveArgs {
     /// A page origin allowed to dial `--seat-wss` (repeatable; default any page).
     #[arg(long, requires = "seat_wss")]
     seat_wss_origin: Vec<String>,
+    /// A seat in a browser tab reaches this prover through a relay (`pqtlsn relay`) at this
+    /// `host:port` (its prover port): this prover dials out to it, so it needs no public address.
+    /// Needs `--seat-relay-registration` and `--prover-key` (a key the relay's operator listed).
+    /// Prints the page fragment to hand the tab (`--fragment-out`).
+    #[arg(long, conflicts_with_all = ["seat_tcp", "seat_direct"], requires_all = ["seat_relay_registration", "prover_key"])]
+    seat_relay: Option<String>,
+    /// The relay's registration: a file holding its hex (`pqtlsn relay --registration-out`), read
+    /// when the session starts.
+    #[arg(long, requires = "seat_relay")]
+    seat_relay_registration: Option<PathBuf>,
+    /// Keep the relay session id and ticket in this file (made on first use), so the fragment the
+    /// tab holds is the same on every run (what a prover daemon's relayed seats hold). Default:
+    /// fresh ones for each run.
+    #[arg(long, requires = "seat_relay")]
+    seat_relay_pairing: Option<PathBuf>,
+    /// Where `--seat-relay` writes the tab's page fragment (`direct=...&relay=...`, one line, mode
+    /// 0600): a secret for that tab.
+    #[arg(long, requires = "seat_relay")]
+    fragment_out: Option<PathBuf>,
     #[arg(long, default_value = "authenticated")]
     engine: EngineChoice,
     #[arg(long, default_value = "auto")]
@@ -199,12 +232,54 @@ pub(crate) struct ProveArgs {
     roots: Vec<PathBuf>,
 }
 
+impl ProveArgs {
+    /// `--rpc` and `--program` filled from `--cluster` where not given.
+    fn with_cluster(&self) -> Result<Self, String> {
+        let mut a = self.clone();
+        if let Some(n) = &self.cluster {
+            let c = pqtlsn_sol_wire::cluster::named(n).ok_or_else(|| format!("--cluster {n}: mainnet or devnet"))?;
+            if a.rpc.is_empty() {
+                a.rpc = c
+                    .rpc
+                    .ok_or_else(|| {
+                        format!("--cluster {}: name your RPC endpoint with --rpc (this command does not choose a provider for you)", c.name)
+                    })?
+                    .into();
+            }
+            if a.program.is_empty() {
+                a.program = c.program.ok_or_else(|| format!("sol-pqtlsn is not deployed on {} yet: pass --program", c.name))?.into();
+            }
+        }
+        if a.rpc.is_empty() || a.program.is_empty() {
+            return Err("name the cluster: --cluster mainnet|devnet, or --rpc and --program".into());
+        }
+        Ok(a)
+    }
+
+    /// What every `pqtlsn-sol` run gets besides its command's own options.
+    fn sol_flags(&self) -> Vec<OsString> {
+        let mut v = Vec::new();
+        if let Some(c) = &self.cluster {
+            v.extend(["--cluster".into(), c.into()]);
+        }
+        if self.mainnet_public_and_upgradeable {
+            v.push(format!("--{}", pqtlsn_sol_wire::cluster::MAINNET_ACK_FLAG).into());
+        }
+        if let Some(p) = self.priority_fee {
+            v.extend(["--priority-fee".into(), p.to_string().into()]);
+        }
+        v
+    }
+}
+
 /// The `pqtlsn-sol` client, run by argument vector.
 struct SolClient {
     exe: PathBuf,
     rpc_url: String,
     program: String,
     keypair: PathBuf,
+    /// `--cluster` and the mainnet acknowledgement, passed on.
+    flags: Vec<OsString>,
 }
 
 /// The JSON-RPC URL `pqtlsn-sol` takes for an endpoint as `chain_view` takes it.
@@ -230,7 +305,7 @@ impl SolClient {
             }
         };
         let first = a.rpc.split(',').map(str::trim).find(|e| !e.is_empty()).ok_or("--rpc: no endpoint")?;
-        Ok(Self { exe, rpc_url: rpc_url(first), program: a.program.clone(), keypair: a.keypair.clone() })
+        Ok(Self { exe, rpc_url: rpc_url(first), program: a.program.clone(), keypair: a.keypair.clone(), flags: a.sol_flags() })
     }
 
     /// Run `pqtlsn-sol <cmd> --rpc .. --program .. --keypair .. <args>` (`show` without the keypair); its standard output is
@@ -241,7 +316,7 @@ impl SolClient {
         if cmd != "show" {
             c.arg("--keypair").arg(&self.keypair);
         }
-        c.args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
+        c.args(&self.flags).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit());
         eprintln!("pqtlsn prove: pqtlsn-sol {cmd}");
         let out = c.output().map_err(|e| format!("{}: {e} (install pqtlsn-sol beside pqtlsn, or pass --sol-client)", self.exe.display()))?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -281,10 +356,18 @@ impl Committer for ClientCommitter {
         let w = pqtlsn_sol_wire::statement::Statement::from_bytes(statement).map_err(|_| MpcError::Malformed("statement"))?;
         pqtlsn_mpc::sol::write_commit(&self.dir, statement, records, pad, salt)?;
         let args = [OsString::from("--request"), self.request.clone().into(), "--session".into(), self.dir.clone().into_os_string()];
-        self.client.run("commit", &args).map_err(|e| {
-            eprintln!("pqtlsn prove: {e}");
-            MpcError::Refused("pqtlsn-sol commit failed")
-        })?;
+        // A failed run may have landed part or all of it (an RPC that lost its answers): never give
+        // up a session whose seal may be on-chain. `pqtlsn-sol commit` resumes from the chain, so
+        // it runs again until it succeeds or the timeout passes.
+        let give_up = std::time::Instant::now() + self.timeout;
+        while let Err(e) = self.client.run("commit", &args) {
+            if std::time::Instant::now() >= give_up {
+                eprintln!("pqtlsn prove: {e}");
+                return Err(MpcError::Refused("pqtlsn-sol commit failed"));
+            }
+            eprintln!("pqtlsn prove: {e}; running it again (it resumes from what the chain holds)");
+            std::thread::sleep(Duration::from_secs(2));
+        }
         let digest = pqtlsn_mpc::quorum::statement_digest(statement).ok_or(MpcError::Malformed("statement"))?;
         wait_committed(&*self.view, &w.request_account, &digest, Duration::from_millis(500), self.timeout).map(|_| ())
     }
@@ -451,13 +534,22 @@ fn read_data(a: &ProveArgs) -> Result<Option<Vec<u8>>, String> {
 }
 
 pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
+    let a = &a.with_cluster()?;
     let client = SolClient::new(a)?;
     let commitment = if a.confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
-    let view = Arc::new(chain_view(&a.rpc, &a.program, None, commitment)?);
+    let genesis = a.cluster.as_deref().and_then(pqtlsn_sol_wire::cluster::named).map(|c| c.genesis);
+    let view = Arc::new(chain_view(&a.rpc, &a.program, genesis, commitment)?);
+    // Before anything is spent: the endpoints serve the named cluster, and mainnet is acknowledged.
+    view.slot().map_err(|e| format!("{}: {e}", crate::redact_rpc(&a.rpc)))?;
+    crate::refuse_unacknowledged_mainnet(&view, a.mainnet_public_and_upgradeable)?;
     let mut url = parse_https_url(&a.url)?;
     let timeout = Duration::from_secs(a.timeout);
-    if a.seat_tcp.is_none() && a.seat_direct.is_none() {
-        return Err("name how the seat is reached: --seat-tcp host:port (a daemon) or --seat-direct ip:port (a browser tab)".into());
+    if a.seat_tcp.is_none() && a.seat_direct.is_none() && a.seat_relay.is_none() {
+        return Err(
+            "name how the seat is reached: --seat-tcp host:port (a daemon), --seat-direct ip:port (a browser tab) or --seat-relay host:port \
+             (a browser tab, through a relay)"
+                .into(),
+        );
     }
     // Resolved and checked once, before anything is spent; every connection below dials these.
     if a.public_server {
@@ -523,10 +615,18 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
             origins: a.seat_wss_origin.clone(),
         }),
     });
-    let remote = match (&seat_tcp, &direct) {
-        (Some(addr), _) => Remote::Pair(addr),
-        (None, Some(d)) => Remote::Direct(d),
-        (None, None) => unreachable!("checked above"),
+    let relay = a.seat_relay.clone().map(|at| crate::relay_cmd::RelayDial {
+        at,
+        registration: a.seat_relay_registration.clone().expect("required by clap"),
+        pairing: a.seat_relay_pairing.clone(),
+        fragment_out: a.fragment_out.clone(),
+        wait: timeout,
+    });
+    let remote = match (&seat_tcp, &direct, &relay) {
+        (Some(addr), _, _) => Remote::Pair(addr),
+        (None, Some(d), _) => Remote::Direct(d),
+        (None, None, Some(r)) => Remote::Relay(r),
+        (None, None, None) => unreachable!("checked above"),
     };
     let receipt_path = work.join("receipt.pqtlsn");
     let receipt = notarize(
@@ -624,6 +724,63 @@ pub(crate) fn prove(a: &ProveArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(extra: &[&str]) -> ProveArgs {
+        #[derive(clap::Parser)]
+        struct P {
+            #[command(flatten)]
+            a: ProveArgs,
+        }
+        let mut v = vec!["prove", "--keypair", "k.json", "--url", "https://example.org/"];
+        v.extend(extra);
+        <P as clap::Parser>::try_parse_from(v).map_err(|e| e.to_string()).unwrap().a
+    }
+
+    /// `--cluster` fills what is not given; mainnet has no program id until it is deployed; neither
+    /// a cluster nor `--rpc`/`--program` is refused; the acknowledgement reaches `pqtlsn-sol`.
+    #[test]
+    fn a_named_cluster_fills_the_endpoint_and_program() {
+        let d = parse(&["--cluster", "devnet"]).with_cluster().unwrap();
+        assert_eq!((d.rpc.as_str(), d.program.as_str()), ("https://api.devnet.solana.com", "6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u"));
+        let m = parse(&["--cluster", "mainnet", "--rpc", "https://rpc.example.org/?api-key=K"]);
+        assert!(m.with_cluster().err().unwrap().contains("not deployed on mainnet"));
+        let m = parse(&["--cluster", "mainnet", "--program", "11111111111111111111111111111111", "--mainnet-public-and-upgradeable"]);
+        assert!(m.with_cluster().err().unwrap().contains("--rpc"));
+        let m = parse(&[
+            "--cluster",
+            "mainnet",
+            "--rpc",
+            "https://rpc.example.org/",
+            "--program",
+            "11111111111111111111111111111111",
+            "--mainnet-public-and-upgradeable",
+        ]);
+        assert_eq!(m.with_cluster().unwrap().rpc, "https://rpc.example.org/");
+        assert_eq!(m.sol_flags(), ["--cluster", "mainnet", "--mainnet-public-and-upgradeable"].map(OsString::from));
+        let f = parse(&["--cluster", "devnet", "--priority-fee", "7772"]).sol_flags();
+        assert_eq!(f, ["--cluster", "devnet", "--priority-fee", "7772"].map(OsString::from));
+        assert!(parse(&[]).with_cluster().is_err());
+        assert!(parse(&["--rpc", "127.0.0.1:8899"]).with_cluster().is_err());
+        assert!(parse(&["--cluster", "testnet"]).with_cluster().is_err());
+    }
+
+    /// A view of mainnet (by genesis hash, whatever the endpoint is called) is refused without the
+    /// acknowledgement; devnet is not.
+    #[test]
+    fn mainnet_needs_the_acknowledgement() {
+        use pqtlsn_sol_wire::cluster::{DEVNET, MAINNET, MAINNET_NOTICE};
+        let view = |g: &str| {
+            let cluster = pqtlsn_mpc::chain::Cluster { program_id: [1; 32], genesis: b58_32("g", g).unwrap() };
+            RpcChain::new(cluster, &["https://rpc.example.org/"], pqtlsn_mpc::chain::Commitment::Finalized).unwrap()
+        };
+        assert_eq!(crate::refuse_unacknowledged_mainnet(&view(MAINNET.genesis), false), Err(MAINNET_NOTICE.into()));
+        assert_eq!(crate::refuse_unacknowledged_mainnet(&view(MAINNET.genesis), true), Ok(()));
+        assert_eq!(crate::refuse_unacknowledged_mainnet(&view(DEVNET.genesis), false), Ok(()));
+        assert_eq!(
+            crate::redact_rpc("https://a.example/?api-key=K, https://b.example, 127.0.0.1:8899"),
+            "https://a.example/…,https://b.example,127.0.0.1:8899"
+        );
+    }
 
     #[test]
     fn endpoints_become_client_urls() {

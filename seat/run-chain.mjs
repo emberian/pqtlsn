@@ -3,12 +3,17 @@
 //   node seat/run-chain.mjs --dir <scratch dir> [--agave <dir with solana-test-validator, solana,
 //        spl-token>] [--bin <dir with pqtlsn, pqtlsn-sol, pqtlsn_sol_program.so>] [--engine asymmetric]
 //        [--url https://api.kraken.com/0/public/Time --pointer /result/unixtime --group hybrid]
-//        [--other-seat] [--wallet test]
+//        [--other-seat] [--wallet test|phantom:<unpacked extension dir>] [--rpc-port 28899]
 //
 // --wallet test: sign with a wallet the page finds through the Wallet Standard instead of the
 // throwaway key: a test wallet this script injects before the page loads ("pqtlsn test wallet",
 // an Ed25519 key in WebCrypto), so the page's discovery, connect and solana:signTransaction path
 // runs. It is not a wallet extension.
+//
+// --wallet phantom:<dir>: sign with Phantom, the wallet extension as published (its .crx from the
+// Chrome Web Store, unzipped into <dir>), in Chromium with a profile made for this run in
+// --dir/phantom-profile: a new recovery-phrase wallet with a throwaway password, every connect and
+// signature approved in Phantom's own window (seat/wallet-ext.mjs). No one's real wallet.
 //
 // --other-seat: the refutation. The request names a seat the requester created (another key,
 // another owner) instead of the tab's; the tab must refuse the session before any work, and the
@@ -50,6 +55,7 @@ const group = opt("--group", "hybrid");
 const host = new URL(url).hostname;
 const otherSeat = argv.includes("--other-seat");
 const testWallet = opt("--wallet", null) === "test";
+const phantomExt = (opt("--wallet", "") || "").startsWith("phantom:") ? opt("--wallet", "").slice("phantom:".length) : null;
 
 // The injected test wallet (Wallet Standard: it registers on "wallet-standard:app-ready" and
 // announces itself with "wallet-standard:register-wallet").
@@ -84,7 +90,7 @@ const TEST_WALLET = `(() => {
   window.addEventListener("wallet-standard:app-ready", (e) => register(e.detail));
   window.dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
 })();`;
-const RPC_PORT = 28899, RPC = `http://127.0.0.1:${RPC_PORT}`, HTTP = 47971, DIRECT = 47961;
+const RPC_PORT = +opt("--rpc-port", "28899"), RPC = `http://127.0.0.1:${RPC_PORT}`, HTTP = 47971, DIRECT = 47961;
 const env = { ...process.env, PATH: `${agave}:${process.env.PATH}` };
 await mkdir(join(dir, "keys"), { recursive: true });
 await mkdir(join(dir, "logs"), { recursive: true });
@@ -149,12 +155,22 @@ try {
   // 2. the page; the tab creates its seat with a throwaway key.
   const bridge = await bg("bridge", "node", [join(here, "bridge.mjs"), "--http", String(HTTP), "--prover-port", "47972", "--result-file", join(dir, "page-results.jsonl")]);
   await new Promise((r) => setTimeout(r, 500));
-  browser = await chromium.launch({ headless: true, args: ["--allow-loopback-in-peer-connection"] });
-  const page = await browser.newPage();
+  let page, phantom = null;
+  if (phantomExt) {
+    const { phantomContext } = await import("./wallet-ext.mjs");
+    phantom = await phantomContext(chromium, { ext: phantomExt, profile: join(dir, "phantom-profile"), args: ["--allow-loopback-in-peer-connection"], log, shots: join(dir, "logs") });
+    browser = phantom.context;
+    page = await browser.newPage();
+    result.wallet = "phantom";
+    result.wallet_approvals = phantom.approvals;
+  } else {
+    browser = await chromium.launch({ headless: true, args: ["--allow-loopback-in-peer-connection"] });
+    page = await browser.newPage();
+  }
   if (testWallet) await page.addInitScript(TEST_WALLET);
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
-  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&program=${PROG}&engine=${engine}&server=${host}`;
+  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&program=${PROG}&engine=${engine}&server=${host}`;
   await page.goto(pageUrl);
   await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
   const tab = async (f) => {

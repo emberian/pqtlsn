@@ -1,6 +1,6 @@
 //! `pqtlsn-sol`: submit sol-pqtlsn transactions to a validator.
 //!
-//! A prover's session directory holds `statement.bin` (522 B), `resp_records.bin` (the response
+//! A prover's session directory holds `statement.bin` (482 B, `STATEMENT_LEN`), `resp_records.bin` (the response
 //! records as sent on the wire, `header || ciphertext || tag` each) and `pad.bin` (the pad on the
 //! released secret and its salt, 32 + 32 B). The seat's release file is
 //! `masked (32) || Jorts Everyday80 signature (868)`, `masked` being `SATS_0 xor pad` and the
@@ -81,6 +81,14 @@
 //!                            attested seats (Intel TDX): `sol/client/src/attest_cli.rs`
 //! ```
 //!
+//! Every command takes `--priority-fee N` (micro-lamports a compute unit; on mainnet under load a
+//! transaction without one may not land) and `--cluster mainnet|devnet` (`pqtlsn_sol_wire::cluster`): the cluster's public
+//! RPC endpoint, program id, mint and builders' wallet, each where not given. Before its first
+//! transaction a command asks its endpoint for the genesis hash: another cluster than the one named
+//! is refused, and mainnet is refused unless `--mainnet-public-and-upgradeable` acknowledges that
+//! the program there is experimental and upgradeable by its author and that every opened response is
+//! public (`pqtlsn_sol_wire::cluster::MAINNET_NOTICE`).
+//!
 //! `open` and `release` send v1 transactions (SIMD-0385, up to 4,096 B) when the cluster has the
 //! `enable_tx_v1` feature active (Agave 4.5 and later), legacy ones otherwise or with `--legacy`.
 //!
@@ -109,7 +117,6 @@ use pqtlsn_sol_wire::records::split;
 use pqtlsn_sol_wire::release::SeatRelease;
 use pqtlsn_sol_wire::{digest, statement::Statement};
 use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -185,7 +192,7 @@ impl Ctx {
     /// Sign with the payer as a legacy transaction, send, wait; prints and returns
     /// `(compute units, bytes)`.
     fn send(&self, label: &str, ixs: &[Instruction], commitment: &str) -> Res<(u64, usize)> {
-        let mut all = vec![ComputeBudgetInstruction::set_compute_unit_limit(1_400_000)];
+        let mut all = pqtlsn_sol_client::compute_budget(1_400_000);
         all.extend_from_slice(ixs);
         let tx = Transaction::new_signed_with_payer(&all, Some(&self.payer.pubkey()), &[&self.payer], self.rpc.latest_blockhash()?);
         let bytes = wincode::serialize(&tx).map_err(|e| e.to_string())?;
@@ -236,7 +243,7 @@ fn commit(a: &Args) -> Res<()> {
     let dir = PathBuf::from(a.get("session")?);
     let st: [u8; pqtlsn_sol_wire::statement::STATEMENT_LEN] =
         read(&dir, "statement.bin")?.try_into().map_err(|_| format!("statement.bin is not {} bytes", pqtlsn_sol_wire::statement::STATEMENT_LEN))?;
-    Statement::from_bytes(&st).map_err(|e| format!("statement.bin: {e:?}"))?;
+    let statement = Statement::from_bytes(&st).map_err(|e| format!("statement.bin: {e:?}"))?;
     let buf = read(&dir, "resp_records.bin")?;
     records(&buf)?;
     let req = a.addr("request")?;
@@ -248,8 +255,23 @@ fn commit(a: &Args) -> Res<()> {
     let (pad, salt): ([u8; 32], [u8; 32]) = (pad_salt[..32].try_into().unwrap(), pad_salt[32..].try_into().unwrap());
     let level = if a.has("finalized") { "finalized" } else { "confirmed" };
     let me = c.payer.pubkey();
-    let create = c.ix.create_buffer(me, req, buf.len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + buf.len())?);
-    c.send("commit", &[create, c.ix.commit(me, req, seat, &st, buf.len() as u32)], "confirmed")?;
+    // Decided from the chain, so that a run whose answers were lost (the transaction landed, the
+    // reply did not) is finished by the next: a request that already holds this statement from
+    // this submitter is not committed again, and a sealed one is done. The writes repeat safely
+    // until the seal.
+    let (_, d) = c.rpc.account(&req)?.ok_or("no such request")?;
+    let ours = d.get(rq::SUBMITTER..rq::SUBMITTER + 32) == Some(me.as_ref())
+        && d.get(rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32) == Some(&statement.digest(&Keccak256)[..]);
+    if ours && d.get(rq::SEALED).is_some_and(|s| *s != 0) {
+        println!("commit: this statement is already committed and sealed");
+        return Ok(());
+    }
+    if ours {
+        println!("commit: this statement is already committed; writing and sealing");
+    } else {
+        let create = c.ix.create_buffer(me, req, buf.len() as u32, c.rpc.rent_exempt(rq::BUFFER_HEAD + buf.len())?);
+        c.send("commit", &[create, c.ix.commit(me, req, seat, &st, buf.len() as u32)], "confirmed")?;
+    }
     upload_and_seal(&c, req, &buf, &pad, &salt, level)
 }
 
@@ -754,7 +776,15 @@ fn create_request(a: &Args) -> Res<()> {
         println!("check: the claiming prover posts a bond of {bond} (the seat fee and its builders' share), yours if it commits a record its check refused");
     }
     let ixs = pqtlsn_sol_client::with_builder_token(&c.rpc, me, &[c.ix.create_request(me, me, a.addr("token")?, seat, &terms)])?;
-    // A long template, URL or several queries pass a legacy transaction's 1,232 B.
+    // One transaction carries the request (a long template, URL or several queries pass a legacy
+    // transaction's 1,232 B): refused here, before signing, if it cannot.
+    let room = pqtlsn_sol_client::template_room(&ixs, &me, tpl.len());
+    if c.v1 && tpl.len() > room {
+        return Err(format!(
+            "a template of {} B does not fit the transaction that creates this request: with this server name, URL and queries it carries at most {room} B",
+            tpl.len()
+        ));
+    }
     c.send_large("create_request", &ixs, "confirmed")?;
     println!("request {}", c.ix.pdas.request(&me, nonce));
     if let Some(p) = fact_policy {
@@ -1022,7 +1052,13 @@ fn demo(a: &Args) -> Res<()> {
 }
 
 fn main() {
-    let v: Vec<String> = std::env::args().collect();
+    let mut v: Vec<String> = std::env::args().collect();
+    let mut opts = v.split_off(2.min(v.len()));
+    if let Err(e) = pqtlsn_sol_client::cluster::prepare(&mut opts) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    v.extend(opts);
     if v.get(1).map(String::as_str) == Some("feeds") {
         if let Err(e) = pqtlsn_sol_client::feeds::cli(&v[2..]) {
             eprintln!("error: {e}");

@@ -206,11 +206,7 @@ pub fn buffer_close(program: &Address, poster: &Address, buffer: &Address) -> In
 /// The size of a v1 transaction of `ixs` paid by `payer` (signed by a stand-in: the bytes are the
 /// same length).
 fn v1_size(ixs: &[Instruction], payer: &Address) -> usize {
-    use solana_message::v1::{Message, TransactionConfig};
-    let config = TransactionConfig::empty().with_compute_unit_limit(crate::CU_LIMIT).with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
-    Message::try_compile_with_config(payer, ixs, solana_message::Hash::default(), config).map_or(usize::MAX, |m| {
-        1 + wincode::serialized_size(&m).map_or(usize::MAX, |n| n as usize) + 64 * usize::from(m.header.num_required_signatures)
-    })
+    crate::v1_size(ixs, payer)
 }
 
 /// The buffered form of a document item: `kind` (`buffer::KIND_*`), the document `body`, the

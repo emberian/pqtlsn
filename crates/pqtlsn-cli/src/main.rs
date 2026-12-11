@@ -6,6 +6,7 @@ mod finish;
 mod prove;
 mod prover_daemon;
 mod public;
+mod relay_cmd;
 mod seat_attestation;
 mod seat_attestation_offchain;
 
@@ -191,10 +192,33 @@ fn chain_view(
     let endpoints: Vec<&str> = rpc.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
     let genesis = match genesis {
         Some(g) => b58_32("genesis", g)?,
-        None => pqtlsn_mpc::chain::RpcChain::genesis_hash(&endpoints).map_err(|e| format!("{rpc}: {e}"))?,
+        None => pqtlsn_mpc::chain::RpcChain::genesis_hash(&endpoints).map_err(|e| format!("{}: {e}", redact_rpc(rpc)))?,
     };
     let cluster = pqtlsn_mpc::chain::Cluster { program_id: b58_32("program", program)?, genesis };
-    pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints, commitment).map_err(|e| format!("{rpc}: {e}"))
+    pqtlsn_mpc::chain::RpcChain::new(cluster, &endpoints, commitment).map_err(|e| format!("{}: {e}", redact_rpc(rpc)))
+}
+
+/// `rpc` (comma-separated endpoints) with each endpoint cut to its scheme and host, for errors and
+/// logs: a provider's key travels in the path or the query (`?api-key=`).
+pub(crate) fn redact_rpc(rpc: &str) -> String {
+    rpc.split(',')
+        .map(|e| {
+            let e = e.trim();
+            let host = e.find("://").map_or(0, |i| i + 3);
+            e[host..].find(['/', '?']).map_or_else(|| e.to_string(), |i| format!("{}/…", &e[..host + i]))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The genesis hash of Solana mainnet, which `pqtlsn prove`, `pqtlsn bridge` and `pqtlsn
+/// prover-daemon` refuse without the user's acknowledgement
+/// (`pqtlsn_sol_wire::cluster::MAINNET_NOTICE`).
+pub(crate) fn refuse_unacknowledged_mainnet(view: &pqtlsn_mpc::chain::RpcChain, acknowledged: bool) -> Result<(), String> {
+    if view.cluster.genesis == b58_32("genesis", pqtlsn_sol_wire::cluster::MAINNET.genesis)? && !acknowledged {
+        return Err(pqtlsn_sol_wire::cluster::MAINNET_NOTICE.into());
+    }
+    Ok(())
 }
 
 impl SolArgs {
@@ -311,6 +335,23 @@ enum Commands {
         registration_out: Option<std::path::PathBuf>,
         #[arg(long, default_value_t = 600, requires = "notary_direct")]
         notary_direct_wait: u64,
+        /// Let the notary, a browser tab, reach this prover through a relay (`pqtlsn relay`) at
+        /// this `host:port` (its prover port): this prover dials it, so it needs no public
+        /// address. Needs `--notary-relay-registration` and `--prover-key` (a key the relay's
+        /// operator listed). Prints the page fragment to hand the seat (`--fragment-out`).
+        #[arg(long, conflicts_with_all = ["notary", "notary_direct"], requires_all = ["notary_relay_registration", "prover_key"])]
+        notary_relay: Option<String>,
+        /// The relay's registration: a file holding its hex (`pqtlsn relay --registration-out`).
+        #[arg(long, requires = "notary_relay")]
+        notary_relay_registration: Option<std::path::PathBuf>,
+        /// Where `--notary-relay` writes the seat's page fragment (`direct=...&relay=...`, one
+        /// line, mode 0600): a secret for that seat.
+        #[arg(long, requires = "notary_relay")]
+        fragment_out: Option<std::path::PathBuf>,
+        /// A file holding the hex seed of this prover's long-term ML-DSA-87 key (its hello to the
+        /// notary proves it). Default: a fresh key for the session.
+        #[arg(long)]
+        prover_key: Option<String>,
         /// Send a POST whose body is this file (the request grammar fixes it with an exact
         /// `Content-Length`). The `--header`s come first, so put the redacted one first.
         #[arg(long)]
@@ -489,6 +530,10 @@ enum Commands {
         #[arg(long)]
         config: String,
     },
+    /// Relay for provers without a public address: browser seats dial this host (WebRTC Direct,
+    /// WebTransport), the provers listed here dial out to it over TCP, and it splices each seat
+    /// to the prover holding its ticket, carrying the sealed session unread (`relay_cmd.rs`).
+    Relay(relay_cmd::RelayArgs),
     /// Write the sol-pqtlsn session directory of a chain-ordered receipt that discloses the
     /// secret (`statement.bin`, `resp_records.bin`, `seat-<k>.sig`, `sats.bin`), for the client
     /// (`pqtlsn-sol commit`, `attest`, `open`).
@@ -759,6 +804,8 @@ enum Remote<'a> {
     Pair(&'a str),
     /// The notary dials this prover over WebRTC Direct.
     Direct(&'a DirectArgs),
+    /// The notary, a browser tab, reaches this prover through a relay this prover dials.
+    Relay(&'a relay_cmd::RelayDial),
     Quorum(&'a pqtlsn_mpc::mesh::Roster),
 }
 
@@ -887,6 +934,15 @@ fn accept_direct(d: &DirectArgs) -> Result<(Box<dyn std::any::Any>, Box<dyn pqtl
         }
         None => None,
     };
+    // The wss tier is Unix-only (`pqtlsn_transport::wss` runs its I/O on poll(2)): elsewhere
+    // `--seat-wss` is refused before anything listens.
+    #[cfg(not(unix))]
+    if d.wss.is_some() {
+        return Err("--seat-wss: the wss tier runs on Unix only; on this platform use --seat-direct (and --seat-webtransport)".into());
+    }
+    #[cfg(not(unix))]
+    let wss = ();
+    #[cfg(unix)]
     let wss = match &d.wss {
         Some(w) => {
             let (chain, key) = pqtlsn_transport::wss::load_pem(&w.fullchain, &w.privkey).map_err(|e| format!("--seat-wss certificate: {e}"))?;
@@ -919,6 +975,7 @@ fn accept_direct(d: &DirectArgs) -> Result<(Box<dyn std::any::Any>, Box<dyn pqtl
         if let Some(a) = wt.as_ref().and_then(|w| w.accept(step)) {
             break (a, "WebTransport");
         }
+        #[cfg(unix)]
         if let Some(a) = wss.as_ref().and_then(|w| w.accept(step)) {
             break (a, "wss");
         }
@@ -1071,6 +1128,17 @@ fn notarize(
             let (endpoint, link) = accept_direct(direct)?;
             // The endpoint's driver carries the link: it lives as long as the session.
             _direct_endpoint = Some(endpoint);
+            let mut s = pqtlsn_mpc::remote::connect_prover_link_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed))
+                .map_err(|e| e.to_string())?;
+            s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
+            s.prepare().map_err(|e| e.to_string())?;
+            s
+        }
+        Remote::Relay(dial) => {
+            // The relay serves the keys its operator listed: this prover's long-term key, which
+            // its hello to the seat then proves too.
+            let seed = options.prover_seed.ok_or("a relay serves the prover keys its operator listed: give this prover's (--prover-key)")?;
+            let link = relay_cmd::accept_relay(dial, &pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed))?;
             let mut s = pqtlsn_mpc::remote::connect_prover_link_with(cfg, policy, link, prover_identity(options), sol.and_then(|s| s.submitter_seed))
                 .map_err(|e| e.to_string())?;
             s.parties[0].party.net.set_idle(Some(seat_idle(sol)));
@@ -1671,6 +1739,10 @@ fn main() {
             notary_direct_public,
             registration_out,
             notary_direct_wait,
+            notary_relay,
+            notary_relay_registration,
+            fragment_out,
+            prover_key,
             out,
             data,
             notary_holds_connection,
@@ -1696,10 +1768,24 @@ fn main() {
                 webtransport: notary_webtransport,
                 wss: None,
             });
+            let relay = notary_relay.map(|at| relay_cmd::RelayDial {
+                at,
+                registration: notary_relay_registration.expect("required by clap"),
+                pairing: None,
+                fragment_out,
+                wait: Duration::from_secs(notary_direct_wait),
+            });
             let data = match data.as_deref().map(std::fs::read).transpose() {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("error: --data: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let prover_seed = match prover_key.as_deref().map(read_seed).transpose() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: --prover-key: {e}");
                     std::process::exit(1);
                 }
             };
@@ -1714,10 +1800,11 @@ fn main() {
                 disclose_response,
                 engine.engine(),
                 kx,
-                match (&notary, &direct) {
-                    (Some(addr), _) => Remote::Pair(addr),
-                    (None, Some(d)) => Remote::Direct(d),
-                    (None, None) => Remote::InProcess,
+                match (&notary, &direct, &relay) {
+                    (Some(addr), _, _) => Remote::Pair(addr),
+                    (None, Some(d), _) => Remote::Direct(d),
+                    (None, None, Some(r)) => Remote::Relay(r),
+                    (None, None, None) => Remote::InProcess,
                 },
                 &RequestOptions {
                     data,
@@ -1727,7 +1814,7 @@ fn main() {
                     prover_tail,
                     roots: Vec::new(),
                     server_addrs: Vec::new(),
-                    prover_seed: None,
+                    prover_seed,
                 },
                 &out,
                 sol.as_ref(),
@@ -1786,6 +1873,7 @@ fn main() {
         Commands::Prove(a) => prove::prove(&a),
         Commands::Bridge(a) => bridge::bridge(&a),
         Commands::ProverDaemon { config } => prover_daemon::prover_daemon(&config),
+        Commands::Relay(a) => relay_cmd::relay(&a),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

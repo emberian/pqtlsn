@@ -19,9 +19,26 @@
 // it is a secret). Without cluster=, rpc= or program= the page is on devnet.
 // window.seatChain exposes the same steps to a test driver.
 
-// The clusters the form offers. Devnet's ids are sol/DEVNET.md's: a demo deployment that is
-// upgraded with main and may move to new ids; the page is republished when they change.
+// The clusters the form offers: the ids of crates/pqtlsn-sol-wire/src/cluster.rs (devnet's also
+// sol/DEVNET.md's: a demo deployment that may move to new ids; the page is republished when they
+// change). Mainnet's program is not deployed: with no program id the page sends nothing there, and
+// once there is one it sends only after the user accepts `notice` (the CLI's
+// --mainnet-public-and-upgradeable). A cluster is known by its genesis hash, not its URL.
 export const CLUSTERS = {
+  mainnet: {
+    label: "Solana mainnet (not deployed yet)",
+    // No default endpoint: api.mainnet-beta.solana.com (cluster.rs's, for the CLI) refuses a
+    // request that carries a web page's Origin (HTTP 403 in Chromium, 415 to curl; 2026-12-10).
+    rpc: [],
+    rpcNote: "Solana's public mainnet endpoint refuses requests from web pages: enter one that serves browsers.",
+    program: "",
+    mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
+    genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    upgradeAuthority: "9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB",
+    wallet: "solana:mainnet",
+    notice: "Experimental; upgradeable by its author (9WzXc4Rn…); use at your own risk; every response is public.",
+    walletNotice: "Signing with a wallet extension on this page has not been tested with a real wallet yet.",
+  },
   devnet: {
     label: "Solana devnet (the demo deployment)",
     rpc: ["https://api.devnet.solana.com"],
@@ -59,6 +76,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   if (!CLUSTERS[clusterSel.value]) throw new Error(`cluster=${q.get("cluster")}: one of ${Object.keys(CLUSTERS).join(", ")}`);
   box.append(el("label", { htmlFor: "cluster" }, "Cluster", clusterSel));
   const clusterP = line("chain-cluster");
+  const ackBox = el("input", { type: "checkbox", id: "mainnet-ack" });
   const rpcIn = field("RPC endpoints (yours, not the prover's; comma-separated, distinct hosts)", "rpc", q.getAll("rpc").join(", "), "https://… (a public endpoint may answer HTTP 429 when busy: the page waits and asks again), or a validator on this machine, http://127.0.0.1:8899");
   const programIn = field("Program id", "program", q.get("program"));
   const regIn = field("Prover's WebRTC Direct registration (hex, a secret)", "registration", direct);
@@ -93,12 +111,18 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   async function showCluster() {
     const c = cluster();
     clusterP.textContent = "";
+    if (c.notice) {
+      clusterP.append(el("span", { className: "warn", textContent: c.notice }), " ", c.walletNotice, ` You trust the program's upgrade authority (${c.upgradeAuthority}) and the seat you choose. `);
+      if (!c.program) clusterP.append(el("span", { className: "warn", textContent: "sol-pqtlsn is not deployed on mainnet yet: this page sends nothing there. " }));
+      else clusterP.append(el("label", {}, ackBox, " I accept this notice; send to mainnet."), " ");
+    }
+    if (c.rpcNote) clusterP.append(c.rpcNote, " ");
     if (c.mint) clusterP.append(`Fees and stakes are in one token, mint ${c.mint}. `);
     if (c.faucet) clusterP.append("Devnet SOL for your key: ", el("a", { href: c.faucet, target: "_blank", rel: "noopener noreferrer", textContent: c.faucet }), " (devnet refuses the RPC airdrop). ");
     const g = el("span", { textContent: "genesis: asking the endpoints..." });
     clusterP.append(g);
     try {
-      g.textContent = `genesis hash ${sol.b58encode(await genesis())}${c.genesis ? " (devnet's)" : ""}`;
+      g.textContent = `genesis hash ${sol.b58encode(await genesis())}${c.genesis ? ` (${clusterSel.value}'s)` : ""}`;
     } catch (e) {
       g.textContent = `genesis: ${e.message || e}`;
       g.className = "warn";
@@ -145,11 +169,21 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
     if (hs.some((h) => sol.b58encode(h) !== sol.b58encode(hs[0]))) throw new Error("the RPC endpoints serve different clusters");
     const want = cluster().genesis;
     if (want && sol.b58encode(hs[0]) !== want) throw new Error(`the RPC endpoints serve genesis ${sol.b58encode(hs[0])}, not ${clusterSel.value}'s ${want}`);
+    if (!want && sol.b58encode(hs[0]) === CLUSTERS.mainnet.genesis) throw new Error("the RPC endpoints serve Solana mainnet: choose the mainnet cluster, whose notice applies");
     state.genesis = hs[0];
     return hs[0];
   }
 
+  // Mainnet: nothing while the program is not deployed; afterwards only once its notice is
+  // accepted. Checked before any step reads or sends anything, and again in sendTx.
+  function mainnetGuard() {
+    const c = cluster();
+    if (c.notice && !c.program) throw new Error("sol-pqtlsn is not deployed on mainnet yet: nothing is sent");
+    if (c.notice && !ackBox.checked) throw new Error("accept the mainnet notice first");
+  }
   async function sendTx(what, ixs) {
+    mainnetGuard();
+    await genesis();
     const s = await signer();
     const r = await sol.send(url(endpoints()[0]), s, ixs);
     state.txs.push({ what, ...r });
@@ -170,6 +204,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   }
 
   async function createSeat() {
+    mainnetGuard();
     const s = await signer();
     const g = await genesis();
     const now = await sol.slot(url(endpoints()[0]));
@@ -211,6 +246,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   }
 
   async function serve() {
+    mainnetGuard();
     if (!state.seatAddress) throw new Error("create the seat first");
     if (!regIn.value.trim()) throw new Error("the prover's registration is needed");
     const args = [
@@ -232,6 +268,7 @@ export async function start({ makeSeat, showEvent, status, finish, load, q, dire
   }
 
   async function closeSeat() {
+    mainnetGuard();
     const s = await signer();
     await sendTx("CloseSeat", [{
       program: program(),

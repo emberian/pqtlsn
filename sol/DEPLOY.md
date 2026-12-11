@@ -1,6 +1,7 @@
-# Deploying sol-pqtlsn (prepared; not done)
+# Deploying sol-pqtlsn
 
-**Status: not deployed, under independent review; do not deploy this commit.** The reviews' findings
+**Status (2026-12-10): on devnet (every program from `3adde9d`, upgradeable; `DEVNET.md`); not on mainnet;
+under independent review; do not deploy this commit to mainnet.** The reviews' findings
 (F1 to F8, G1 to G3, and the third review's H1, M1 to M3, L1 to L7) have fixes in this commit that the
 reviewers have not yet re-read. A session on-chain has one seat: the seat sets (and with them H3, a wrong
 share among `t`) were cut (`pqtlsn-research/MULTI_SEAT_ON_CHAIN_PARKED_2026-12-09.md`). A release whose
@@ -54,17 +55,20 @@ settlement up, and keeping it open is the builders' business.
 
 Toolchain used for every figure here: `cargo-build-sbf 4.0.0`, platform-tools v1.53 (rustc 1.89.0),
 SBPF v3. The mainnet build of the seat-set program was 150,552 B; the one-seat program is 147,192 B
-(Mac, 2026-12-09). The program needs no heap
+(Mac, 2026-12-09); with attested seats (Intel's DCAP collateral checked on-chain) it is 364,232 B (Mac,
+2026-12-10). The program needs no heap
 (`no_allocator`), and the build reports no stack frame over 4 KB.
 
 Checked on 2026-12-09 with `solana feature status` on devnet and mainnet-beta (not assumed):
-- active on both: SBPFv3 deployment (SIMD-0178/0189/0377), the secp256r1 precompile, and the
-  curve25519, alt_bn128 and Poseidon syscalls;
+- active on both: SBPFv3 deployment (SIMD-0178/0189/0377), the secp256r1 precompile, the
+  curve25519, alt_bn128 and Poseidon syscalls, and `enable_tx_v1` (4,096-byte v1 transactions; read
+  2026-12-10);
 - inactive on both: `big_mod_exp`, `remaining_compute_units`, and the CPI nesting raise to 8;
 - `sol_sha256` and `sol_keccak256` are baseline and have no feature gate.
 
-Mode C uses only `sol_sha256`, `sol_keccak256`, the clock and rent sysvars, and CPIs to System and
-Token-2022, which are nested at most 3 deep through the example consumer.
+The program uses only `sol_sha256`, `sol_keccak256`, the clock, rent and Instructions sysvars (the last to read
+the secp256r1 precompile's instructions in an attested seat's registration and in collateral posts), and CPIs to
+System and Token-2022, which are nested at most 3 deep through the example consumer.
 
 ## The DREGG mint off mainnet
 
@@ -131,18 +135,23 @@ solana program deploy --url devnet --program-id ~/keys/sol-pqtlsn-program.json \
     sol/target/deploy/pqtlsn_sol_program.so
 ```
 
-Rent quoted by devnet `solana rent` on 2026-12-09:
-- program data of about 147 KB: about 0.38 SOL, refundable on close;
+Rent (mainnet's figures, with the whole table, are under "Mainnet" below; devnet charges the same 2,575 lamports
+a byte; a local `solana-test-validator` charges 5,080):
+- program data (the `.so` plus 45 bytes): refundable on close;
 - a request account (the head and opening state, about 2.2 KB for one query) and its 165-byte escrow:
   refunded to whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest`
   after settlement, which the requester may post at once (`pqtlsn-sol close-request`; the example
   consumer's `Close`) and anyone after `CLOSE_GRACE` (216,000 slots);
-- a seat (289 B; 2,118,360 lamports at 5,080 a byte): refunded to its owner by `CloseSeat` once no
-  unsettled request names it, less an 8-byte tombstone's rent (690,880 lamports) kept at the seat's address
+- a seat (289 B; 1,073,775 lamports on mainnet): refunded to its owner by `CloseSeat`, less a 40-byte tombstone's
+  rent (432,600 lamports; magic and owner, `seat::CLOSED_LEN`) kept at the seat's address
   for good, so that the address never names another seat; seat fees are paid at settlement straight to a
   token account of the owner, so a seat holds no vault;
-- a pool request's template bytes (at most 4,096) add their rent to the request's;
-- a response buffer (the response's records plus 32 bytes; 16,897 B, 0.0865 SOL, for a 16.5 kB response):
+- a request's template bytes add their rent to the request's. The program stores up to 4,096 (`MAX_TEMPLATE`),
+  which a program creating the request by CPI can pass; a client sending `CreateRequest` itself is bound by the
+  one v1 transaction that carries it: 3,269 bytes with a one-byte server name and URL and one query, less with
+  more of either (`pqtlsn-sol create-request` computes the room for its request and says so before signing,
+  `pqtlsn_sol_client::template_room`; review M2);
+- a response buffer (the response's records plus 32 bytes; 16,897 B, 0.0438 SOL on mainnet, for a 16.5 kB response):
   fronted by the prover at `Commit`, returned to it by `CloseBuffer` (anyone, after settlement).
 
 Then each seat's owner, from its own key:
@@ -151,7 +160,8 @@ Then each seat's owner, from its own key:
 
 There is nothing else to configure: no admin, no configuration account and no server registry. Each
 request names its server (name and key; the program computes the pin), its fees as absolute amounts,
-and its template, so the program can be deployed `--final`.
+and its template, so the program could be deployed `--final`; it is not: it is upgradeable by its author,
+on devnet and on mainnet (ember's decision; "Mainnet" below says what that means for a user).
 
 ## Upgrading in place
 
@@ -161,7 +171,7 @@ earlier build funded. Each build keeps this:
 - **Requests.** The request head is append-only (`account::request::Layout`): a new layout only adds fields after the
   old head, and the tail (queries, opening state, result rows, template bytes) follows the head as before. Each build
   lists the earlier layouts it can still meet on a cluster in `request::RETIRED`: today v11 `PQSLREQB` (head 1,008),
-  v10 `PQSLREQA` (1,000) and v9 `PQSLREQ9` (984), the last two deployed on devnet (`DEVNET.md`). `Settle`,
+  v10 `PQSLREQA` (1,000) and v9 `PQSLREQ9` (984), all three deployed on devnet (`DEVNET.md`). `Settle`,
   `CloseBuffer` and `CloseRequest` take them, each field a layout lacks at its default: `PROVER_PAY` pay-on-answer
   (v9, v10), the builders' shares 0 (v9 escrowed none), `BUILDER_WALLET` the running build's (v9 to v11). Every other
   instruction takes only the current layout, so nothing an old request waits for can come, and it settles at once:
@@ -206,11 +216,215 @@ earlier build funded. Each build keeps this:
   tombstone is never named by an unsettled request (those builds closed a seat only when no unsettled request named
   it), so `Settle` never needs its owner. A future seat layout change keeps `CloseSeat` and `seat::owner` reading the
   old one.
-- **The other programs.** The escrow (`pqtlsn-escrow`, holds both stakes), the lockfile attestation (holds the
-  bounty escrow), the registry sentry and the feeds program (holds sponsors' vaults) have each had one layout of their
-  own accounts since their first commit, so nothing of theirs is retired yet; the same rule binds each when its layout
-  changes: the instructions that pay out, refund and close keep reading the layouts before. Their reads of this
-  program's requests go through `account::request::layout`, `answer` and `result`, which know the retired layouts.
+- **The other programs** are upgraded in place too, under the same rule: the instructions that pay out, refund and
+  close keep reading every layout of their own accounts a cluster holds. None has a retired layout yet: each has had one
+  layout of its own accounts since its first deployment (devnet, `3adde9d`; the lockfile attestation's `PQLKATT1`
+  preceded it and was never deployed), and none of their sources changed between the devnet build (`66a785c`) and
+  this one. When one changes, it gets what the requests have: a magic per layout, a retired list, defaults for the new
+  fields, and an upgrade test funding its accounts under the previous build. What holds money, and what releases it:
+  - the escrow: a bet's vault (both stakes), paid by `Settle` (the window or the expiry passed), `Concede`, or returned
+    by `Cancel`/`Close`. These read the bet, the vault and token accounts; the evidence reads requests through
+    `account::request::layout`/`answer` (retired layouts included) and the request's seat only by the address the bet
+    stored.
+  - the lockfile attestation: the bounty escrow, deposited at `Seal`, paid per `Fill` and flag, returned by `Reclaim`
+    (after the deadline or the conclusion; the watch pool after `WATCH_UNTIL`) and `Close`. An attestation still
+    `POSTING` holds rent only.
+  - the feeds program: a sponsorship's vault, paid at `Record`, returned by `Withdraw` after the notice and by
+    `CloseSponsorship`. A tally and a signed value hold rent only.
+  - the registry sentry holds rent only.
+
+  An upgrade of this program that retires a seat layout (`PQSLSEA1` above) reaches them in two ways only: where they
+  check that a seat is live, all at creation or at a new reading (the escrow's `Propose`, the feeds' `Sponsor`,
+  `CreateTally` and every feeds reading, `pqtlsn_feeds_read::reading`), and in that a retired seat releases nothing
+  new, so no new evidence names it. So nothing they hold is stranded, and what was in flight ends as its rules say: a bet with no bit set refunds both parties at its expiry (`outcome`, row 6) unless one concedes; a sponsorship
+  of a retired seat earns nothing more and its funder withdraws it; a tally that cannot reach its quorum is VOID at its
+  expiry; an attestation whose sentry lists only retired seats lapses at its deadline and `Reclaim` returns the
+  bounties. The parties pin the seats' new addresses in what they create next.
+
+## Mainnet (prepared; not done)
+
+Nobody deploys to mainnet or sends a mainnet transaction until ember says so. This is the procedure for that day,
+every step but the deploy and the upgrade checked read-only against mainnet on 2026-12-10 by `sol/mainnet.py`
+(standard-library Python; it sends only the read methods it lists, so it cannot sign or send anything).
+
+**What goes to mainnet.** sol-pqtlsn alone, with attested seats: one program. The escrow, the lockfile
+attestation, the feeds, the registry sentry and the example consumer stay on devnet.
+
+**What a user trusts**, stated where they will read it (the page, `pqtlsn_sol_wire::cluster::MAINNET_NOTICE`,
+which every client prints and which `--mainnet-public-and-upgradeable` acknowledges):
+- the upgrade authority, `9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB` (ember). A new binary can do anything with
+  the accounts the program owns: change what a request pays and to whom, write any answer, close accounts, accept
+  other attestations. What a funded request stored (its fees, the builders' shares and wallet) binds honest
+  upgrades only. An attestation names the program id, not the binary, so an upgrade keeps every attested seat.
+- the one public seat, an Intel TDX confidential VM ember operates: its attestation says which image it runs
+  (the measurement on the page) on a platform Intel's collateral rates; it sees the response, as a seat does.
+- that seat's RPC provider, Helius, one provider: the seat trusts it for its view of the chain.
+- every response a request opens is public, on-chain, for good.
+
+### What the owner needs
+
+- a new program keypair, outside the repository: `solana-keygen new -o ~/keys/sol-pqtlsn-mainnet-program.json`
+  (its address is the program id);
+- the upgrade authority's keypair file (`9WzX…`); it signs the deploy and each upgrade (`solana program upgrade
+  --sign-only` lets it sign offline). It holds 0 SOL today and needs none: the fee payer pays;
+- a fee-payer keypair holding at least 1.88 SOL for the deploy (below; about 0.94 SOL of it comes back when the
+  write buffer closes) and about 0.06 SOL for the public seat;
+- the Helius key in `~/.helius-key`. Put the endpoint in a Solana CLI config file of its own, so the key is in no
+  command line, shell history or log (`printf` is a shell builtin: the key is in no process's arguments):
+
+  ```sh
+  umask 077; printf 'json_rpc_url: "https://mainnet.helius-rpc.com/?api-key=%s"\nkeypair_path: %s\ncommitment: confirmed\n' \
+    "$(cat ~/.helius-key)" ~/keys/mainnet-payer.json > ~/keys/solana-mainnet.yml
+  ```
+
+### 1. Build, from a commit
+
+From an export of the commit (never the shared working tree), with no build variable set: no
+`SOL_PQTLSN_DREGG_MINT` (the program pins mainnet's `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`), no
+`SOL_PQTLSN_BUILDER` (it pins the builders' `J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G`) and no
+`--features attest-test-root` (it pins Intel's SGX root; a test-root build with mainnet's mint does not compile):
+
+```sh
+C=<commit>; W=/tmp/pqtlsn-mainnet-$C
+mkdir -p $W/src && git -C ~/dev/pqtlsn archive $C | tar -x -m -C $W/src
+cd $W/src/sol/program && env -u SOL_PQTLSN_DREGG_MINT -u SOL_PQTLSN_BUILDER -u PQTLSN_TEST_ROOT_PROGRAM \
+  CARGO_TARGET_DIR=$W/target cargo-build-sbf --arch v3 --sbf-out-dir $W/deploy -- --ignore-rust-version --locked
+python3 $W/src/sol/mainnet.py so $W/deploy/pqtlsn_sol_program.so     # five "ok": mint, builders, no test mint, Intel root, no test root
+shasum -a 256 $W/deploy/pqtlsn_sol_program.so
+```
+
+Toolchain: `cargo-build-sbf 4.0.0` with platform-tools v1.53 (`cargo-build-sbf --version` prints both); the
+`sol/Cargo.lock` of the commit (`--locked`); the fixed directory above (`/tmp/pqtlsn-mainnet-<commit>`), so every
+builder's paths are the same. **Build the mainnet `.so` on Linux x86_64**, and check it on Linux (or in a Linux
+container): platform-tools' prebuilt `core` library carries the paths it was itself built at, `/home/runner/…` in the
+Linux distribution and `/Users/runner/…` in the macOS one, in its panic locations. Checked 2026-12-10 with this
+step verbatim at `2ff9ed5`: the Mac and persvati (Debian) gave the same size, 156,448 bytes, and 521 differing
+bytes (`8ef2b514…` against `fc42d41e…`), the macOS build holding the `/Users/runner` paths and the Linux one the
+`/home/runner` ones. Building twice on one machine gives the same bytes (`DEVNET.md`). Two Linux machines are
+expected to agree (one toolchain binary, one path) but have not been compared yet.
+
+### 2. Preflight, read-only
+
+```sh
+python3 sol/mainnet.py preflight --so $W/deploy/pqtlsn_sol_program.so --payer $(solana-keygen pubkey ~/keys/mainnet-payer.json)
+```
+
+It checks, against mainnet (by its genesis hash, `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`):
+- the `.so` (as `so` above);
+- the DREGG mint: Token-2022, 6 decimals, no mint authority, no freeze authority, and no extension but the
+  metadata pointer and the metadata (anything else, a transfer fee or hook, a permanent delegate, a default frozen
+  state, would change what a transfer does; the program handles none of them);
+- the builders' associated account `4BwRQ4xgjqudLcrng3GwmiDN3KcAxW1DeY9wAxwbhy87`: exists with no extension but
+  `ImmutableOwner`, or does not yet (2026-12-10: it does not). Then the first `pqtlsn-sol create-request` creates it
+  (`CreateIdempotent`, its payer paying 0.00076735 SOL once), or the builders create it first:
+  `spl-token create-account --owner J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump --program-2022 --fee-payer <KEYPAIR>`;
+- the feature gates the program needs: SBPFv3 deployment and execution (`5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC`)
+  and the secp256r1 precompile (`srremy31J5Y25FrAApwVb9kZcfXbusYMMsvTK9aWv5q`), both active on 2026-12-10;
+  `enable_tx_v1` (`txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL`, optional: `open`, `release` and long
+  `create-request`s fit one v1 transaction) is active too;
+- the balances of the upgrade authority and the fee payer; the rent of every account at the day's rate; the day's
+  priority fees.
+
+### 3. Deploy
+
+```sh
+solana -C ~/keys/solana-mainnet.yml program deploy $W/deploy/pqtlsn_sol_program.so \
+  --program-id ~/keys/sol-pqtlsn-mainnet-program.json \
+  --upgrade-authority <path to the 9WzXc4Rn… keypair> \
+  --fee-payer ~/keys/mainnet-payer.json \
+  --with-compute-unit-price <micro-lamports, the preflight's "medium" or higher> \
+  --use-rpc --max-sign-attempts 50
+P=$(solana-keygen pubkey ~/keys/sol-pqtlsn-mainnet-program.json)
+python3 sol/mainnet.py preflight --program $P     # "upgrade authority 9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB" must read ok
+python3 sol/mainnet.py verify --program $P --so $W/deploy/pqtlsn_sol_program.so
+```
+
+The deploy writes the program in about one transaction per 985 bytes (devnet's deploy of 148,752 B paid 151
+signatures): about 370 transactions, 0.00185 SOL of base fees, plus the compute-unit price times the units the CLI
+asks for in each. If it stops part way, `solana program deploy` prints the buffer's keypair phrase: rerun with
+`--buffer <that keypair>` to resume, or `solana program close <BUFFER>` to take the rent back.
+
+Then: set `MAINNET.program` in `crates/pqtlsn-sol-wire/src/cluster.rs` and the mainnet entry of the page's
+clusters (`seat/web/chain.js`, `explorer/clusters.js`) to `$P`, so `--cluster mainnet` and the page find it.
+
+### How anyone checks the deployed bytes
+
+```sh
+python3 sol/mainnet.py verify --rpc https://api.mainnet-beta.solana.com --program <id> --so <your build of the commit>
+```
+
+reads the ProgramData account and compares: the cluster's program is the file's bytes, and every byte after them
+(an upgrade to a smaller binary leaves some) is zero. `solana program dump <id> out.so` gives the same bytes for a
+manual comparison. The commit, the toolchain and the `.so`'s SHA-256 of each deployment go in a table here, as
+`DEVNET.md` keeps them. Not done: a verified-build registry entry (`solana-verify`, OtterSec's), which runs the build
+in a pinned container; its use with this repository's layout (the program's path dependencies outside `sol/`) is
+untried.
+
+### Rent and what the owner funds
+
+`getMinimumBalanceForRentExemption` on mainnet, 2026-12-10 23:26 UTC: 2,575 lamports a byte (an empty account
+329,600). `python3 sol/mainnet.py preflight` prints the day's.
+
+| account | bytes | SOL | who pays, and when it comes back |
+|---|---:|---:|---|
+| ProgramData (the 364,232-byte `.so` + 45) | 364,277 | 0.938342875 | the deploy's fee payer; back if the program is closed |
+| deploy (and upgrade) write buffer | 364,269 | 0.938322275 | the fee payer, during the deploy only |
+| program account | 36 | 0.000422300 | the fee payer, for good |
+| seat | 289 | 0.001073775 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
+| seat attestation record | 309 | 0.001125275 | the seat's owner |
+| PCK CA record (one: the Platform or Processor CA) | 110 | 0.000612850 | whoever posts the collateral first |
+| CRL record (Intel's root CA, the PCK CA) | 3,842 each | 0.010222750 each | the same |
+| TCB info record (per FMSPC) | 1,889 | 0.005193775 | the same |
+| QE identity record | 192 | 0.000824000 | the same |
+| collateral buffer (the largest document) | 10,240 | 0.026697600 | its poster, while a document is posted |
+| request, one query, no template bytes | 2,160 | 0.005891600 | `CreateRequest`'s payer; back at `CloseRequest` |
+| request, eight queries, 4,096 template bytes | 12,160 | 0.031641600 | the same |
+| request escrow (a Token-2022 account) | 165 | 0.000754475 | the same |
+| response buffer for a 16.5 kB response | 16,897 | 0.043839375 | the prover; back at `CloseBuffer` |
+| the builders' associated token account | 170 | 0.000767350 | once, by whoever creates it |
+
+**The owner funds**: 1.877 SOL in the fee payer for the deploy, of which 0.938765 stays locked in the program and
+0.938322 comes back when the buffer closes, plus about 0.002 SOL of fees and the priority fee; and for the public
+seat 0.029 SOL locked (the seat, its attestation, one PCK CA, two CRLs, one TCB info, the QE identity: 29,275,175
+lamports) plus 0.027 SOL in flight while a collateral document is posted, plus transaction fees for every release
+and collateral refresh. Total locked about 0.968 SOL; about 1.94 SOL in hand on the day.
+
+### Priority fees
+
+Mainnet transactions compete for block space; one without a priority fee may wait or be dropped. On 2026-12-10
+(Helius `getPriorityFeeEstimate`, for the loader and Token-2022) the levels were: low 0, medium 7,772, high 57,283,
+very high 1,242,095 micro-lamports a compute unit. `solana program deploy` takes `--with-compute-unit-price`;
+`pqtlsn-sol` takes `--priority-fee` on every command (a legacy transaction's `SetComputeUnitPrice` beside its
+1,400,000-unit limit, a v1 transaction's priority fee over the same limit: at 7,772 that is 10,881 lamports a
+transaction), and resends a transaction the cluster has not seen every 2 s until its blockhash expires (review M3).
+The attested seat's releases take `chain.priority_fee` in its configuration (micro-lamports a compute unit over a
+200,000-unit limit: at 7,772, 1,555 lamports a release; 0, the default, sends today's transaction), and its sends
+are decided by the chain too: a lost answer is not a failure, and a release is posted again until the request shows
+it, never once its window has passed.
+
+### Upgrading on mainnet
+
+"Upgrading in place" above holds; on mainnet, in this order:
+
+1. Build the new commit as in step 1, run the upgrade tests against the program mainnet runs
+   (`solana -C ~/keys/solana-mainnet.yml program dump $P prev.so`, then `SOL_PQTLSN_PREV_SO=prev.so`), and preflight.
+2. Drain: say on the page that requests are paused, stop the public seat from admitting new sessions, and wait
+   until `python3 sol/mainnet.py requests --program $P` shows nothing open, claimed, committed or released and
+   unsettled (it prints the latest deadline among the unsettled; at most `MAX_DEADLINE_SLOTS` ahead). What is not
+   drained is not stranded: a retired layout's requests settle at once ("Upgrading in place"), but their work in
+   flight ends.
+3. Write the new binary to a buffer and check it before it becomes the program:
+   ```sh
+   solana -C ~/keys/solana-mainnet.yml program write-buffer $W/deploy/pqtlsn_sol_program.so \
+     --with-compute-unit-price <µlamports> --use-rpc --max-sign-attempts 50          # prints BUFFER
+   solana -C ~/keys/solana-mainnet.yml program dump BUFFER buffer.so && cmp buffer.so $W/deploy/pqtlsn_sol_program.so
+   ```
+   If the new `.so` is larger than the ProgramData holds, `solana program extend $P <bytes>` first (2,575 lamports a
+   byte; at least 10,240 bytes at a time on some clusters, `DEVNET.md`).
+4. `solana -C ~/keys/solana-mainnet.yml program set-buffer-authority BUFFER --new-buffer-authority 9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB`
+   (if another key wrote it), then `solana -C ~/keys/solana-mainnet.yml program upgrade BUFFER $P --upgrade-authority <path>`.
+5. `python3 sol/mainnet.py verify --program $P --so $W/deploy/pqtlsn_sol_program.so`, add the row to the
+   deployments table, and lift the pause.
 
 ## Local validator, as run
 

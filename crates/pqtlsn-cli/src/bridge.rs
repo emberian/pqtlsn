@@ -67,6 +67,9 @@ pub(crate) struct BridgeArgs {
     /// The sol-pqtlsn program id (base58).
     #[arg(long)]
     program: String,
+    /// Pass `pqtlsn prove --mainnet-public-and-upgradeable` (needed for every request on mainnet).
+    #[arg(long)]
+    mainnet_public_and_upgradeable: bool,
     /// The keypair that pays for every request this bridge creates.
     #[arg(long)]
     keypair: PathBuf,
@@ -229,6 +232,9 @@ impl Bridge {
         public_targets(url, seat_tcp)?;
         let mut v: Vec<String> = vec!["prove".into(), "--rpc".into(), a.rpc.clone(), "--program".into(), a.program.clone()];
         v.push("--public-server".into());
+        if a.mainnet_public_and_upgradeable {
+            v.push("--mainnet-public-and-upgradeable".into());
+        }
         v.extend(["--keypair".into(), a.keypair.to_string_lossy().into_owned(), "--token".into(), a.token.clone(), "--url".into(), url.into()]);
         v.extend(["--work".into(), work.to_string_lossy().into_owned()]);
         if a.confirmed {
@@ -471,6 +477,7 @@ mod tests {
             page: String::new(),
             rpc: "127.0.0.1:1".into(),
             program: "11111111111111111111111111111111".into(),
+            mainnet_public_and_upgradeable: false,
             keypair: PathBuf::new(),
             confirmed: false,
             token: "t".into(),

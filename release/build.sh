@@ -20,6 +20,8 @@
 # - SOURCE_DATE_EPOCH (the commit's time), for any tool that would stamp the time;
 # - Linux: musl, statically linked, compiled and linked by zig's clang for both architectures from
 #   any x86_64 or aarch64 Linux host, so CI and a build box use the same C compiler, libc and linker;
+# - macOS: the target directory read through the symlink /tmp/pqtlsn-release-target too (ld64's
+#   LC_UUID hashes the object paths);
 # - Windows: the static CRT and link.exe /Brepro (no timestamp in the PE header).
 set -eu
 
@@ -31,6 +33,17 @@ toolchain=nightly-2026-06-21
 export SOURCE_DATE_EPOCH
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 target_dir=${CARGO_TARGET_DIR:-$root/target}
+case "$target" in
+  *-apple-darwin)
+    # ld64 derives the binary's LC_UUID from the paths of the objects it links, so two target
+    # directories give two UUIDs (and two code signatures) for the same code: link through one
+    # fixed path, as the source is read through one.
+    mkdir -p "$target_dir"
+    target_dir=$(cd "$target_dir" && pwd)
+    ln -sfn "$target_dir" /tmp/pqtlsn-release-target
+    target_dir=/tmp/pqtlsn-release-target
+    ;;
+esac
 export CARGO_TARGET_DIR="$target_dir"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)

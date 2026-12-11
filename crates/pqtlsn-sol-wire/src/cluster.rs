@@ -1,0 +1,85 @@
+//! The Solana clusters the clients know by name (`pqtlsn-sol --cluster`, `pqtlsn prove --cluster`),
+//! and the notice a client shows before it sends anything to mainnet.
+//!
+//! A cluster is recognised by its genesis hash, never by its RPC URL: a client that sends a
+//! transaction first asks its endpoint for `getGenesisHash`, and on mainnet's it refuses unless the
+//! user passed [`MAINNET_ACK_FLAG`], whatever URL or cluster name the user gave.
+//!
+//! The page's tables (`seat/web/chain.js`, `explorer/clusters.js`) hold the same ids.
+
+/// A cluster the clients know by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cluster {
+    /// `mainnet` or `devnet`.
+    pub name: &'static str,
+    /// The genesis hash (base58), which identifies the cluster.
+    pub genesis: &'static str,
+    /// The public RPC endpoint used when the user names none; `None` where the user must name one
+    /// (mainnet: the client does not choose a provider for its user).
+    pub rpc: Option<&'static str>,
+    /// The sol-pqtlsn program id, or `None` where it is not deployed.
+    pub program: Option<&'static str>,
+    /// The DREGG mint the program on this cluster was built for (`SOL_PQTLSN_DREGG_MINT`).
+    pub mint: &'static str,
+    /// The builders' wallet the program on this cluster was built for (`SOL_PQTLSN_BUILDER`).
+    pub builder: &'static str,
+    /// The program's upgrade authority, where it is fixed.
+    pub upgrade_authority: Option<&'static str>,
+}
+
+/// Solana mainnet-beta. The program is not deployed there yet (`sol/DEPLOY.md`, "Mainnet"); its id
+/// goes here when it is.
+pub const MAINNET: Cluster = Cluster {
+    name: "mainnet",
+    genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    rpc: None,
+    program: None,
+    mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
+    builder: crate::account::request::BUILDER_OWNER_MAINNET,
+    upgrade_authority: Some("9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB"),
+};
+
+/// Solana devnet: the demo deployment of `sol/DEVNET.md`, whose ids move when it is redeployed.
+pub const DEVNET: Cluster = Cluster {
+    name: "devnet",
+    genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+    rpc: Some("https://api.devnet.solana.com"),
+    program: Some("6XuB9BsdVnwpGC8d8RdfE9yJ5n3ersiJExCHZDhQd55u"),
+    mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB",
+    builder: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
+    upgrade_authority: Some("4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"),
+};
+
+/// Every named cluster.
+pub const CLUSTERS: [Cluster; 2] = [MAINNET, DEVNET];
+
+/// The cluster called `name`.
+#[must_use]
+pub fn named(name: &str) -> Option<Cluster> {
+    CLUSTERS.into_iter().find(|c| c.name == name)
+}
+
+/// The option (without its leading `--`) that a client needs before it sends a transaction to
+/// mainnet: the user's acknowledgement of [`MAINNET_NOTICE`].
+pub const MAINNET_ACK_FLAG: &str = "mainnet-public-and-upgradeable";
+
+/// What a client prints when it refuses to send to mainnet without [`MAINNET_ACK_FLAG`].
+pub const MAINNET_NOTICE: &str = "this RPC endpoint serves Solana mainnet. sol-pqtlsn on mainnet is experimental and \
+upgradeable by its author (upgrade authority 9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB): an upgrade can change \
+what the program does with the tokens a request escrows. Every response a request opens is public, on-chain, \
+forever. Use it at your own risk. Pass --mainnet-public-and-upgradeable to proceed.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mainnet_is_the_pinned_mint_and_builders_and_has_no_program_yet() {
+        let m = named("mainnet").unwrap();
+        assert_eq!(m.mint, "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump");
+        assert_eq!(m.builder, "J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G");
+        assert_eq!((m.program, m.rpc), (None, None));
+        assert!(MAINNET_NOTICE.contains(MAINNET_ACK_FLAG));
+        assert_eq!(named("testnet"), None);
+    }
+}

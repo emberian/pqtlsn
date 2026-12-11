@@ -14,13 +14,15 @@ One artifact named `release`:
 |---|---|
 | `pqtlsn-<target>[.exe]`, `pqtlsn-sol-<target>[.exe]` | the bare binaries (no archive, so the hash you check is of the file you run) |
 | `SHA256SUMS` | `sha256sum` format, one line per binary |
-| `release.json` | `{"format": "pqtlsn-release/1", "version", "commit", "rust_toolchain", "zig", "recipe", "artifacts": [{"name", "binary", "target", "sha256", "bytes", "same_bytes_on_rebuild", "cross_machine_reproducible"}]}`: what the web page reads to show the expected hashes |
+| `release.json` | `{"format": "pqtlsn-release/1", "version", "commit", "rust_toolchain", "zig", "recipe", "artifacts": [{"name", "binary", "target", "sha256", "bytes", "same_bytes_on_rebuild", "cross_machine_reproducible"}]}`: the same facts for a program to read (nothing reads it yet) |
 
 and a GitHub build provenance attestation (SLSA, signed through the workflow's OIDC identity) over every binary.
 
 Targets: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`. The Linux binaries are static (musl). The macOS binaries link
-only the system's `libSystem`, as every macOS program must. The Windows binaries carry the static CRT.
+only `/usr/lib/libSystem.B.dylib` and `/usr/lib/libiconv.2.dylib`, both part of every macOS; they are signed ad hoc
+by the linker (no Developer ID), so macOS quarantines a downloaded copy until its user clears it. The Windows
+binaries carry the static CRT.
 
 `pqtlsn --version` prints the commit it was built from.
 
@@ -46,7 +48,7 @@ second target directory and compares the bytes.
 |---|---|---|
 | `x86_64-unknown-linux-musl` | **yes** (checked: see below) | the whole toolchain is pinned: Rust by version, and the C compiler, libc and linker are zig's (`ZIG_VERSION`, by SHA-256), the same on any x86_64 Linux host. A difference fails the workflow. |
 | `aarch64-unknown-linux-musl` | **yes** (checked: see below) | the same, cross-compiled by zig from an x86_64 host. |
-| `aarch64-apple-darwin`, `x86_64-apple-darwin` | only with the same Xcode | the linker (`ld64`) and the SDK come from the runner image's Xcode, which GitHub updates; a different Xcode can change the bytes. `ZERO_AR_DATE` and the path remapping remove dates and paths; the linker's ad hoc signature is computed from the content. The workflow records whether its own rebuild matched. |
+| `aarch64-apple-darwin`, `x86_64-apple-darwin` | only with the same Xcode (checked on a Mac: see below) | the linker (`ld64`) and the SDK come from the runner image's Xcode, which GitHub updates; a different Xcode can change the bytes. `ZERO_AR_DATE` and the path remapping remove dates and paths. `ld64` derives the binary's `LC_UUID` from the paths of the objects it links, and the ad hoc signature covers the page holding it: two target directories gave 48 differing bytes until the recipe read the target directory, like the source, through one fixed path (`/tmp/pqtlsn-release-target`). The workflow records whether its own rebuild matched. |
 | `x86_64-pc-windows-msvc` | only on the same runner image | `link.exe /Brepro` removes the PE timestamp, but MSVC's `cl.exe` (aws-lc's C) takes no file-prefix map, so a build path can reach the binary; the runner's checkout path is fixed, and the MSVC version is the image's. The workflow records whether its own rebuild matched. |
 
 ### Checked
@@ -63,8 +65,27 @@ into a cold target directory. All four Linux binaries came out identical, static
 | `pqtlsn-sol-aarch64-unknown-linux-musl` | 2.2 MB | `e664691f9b6ed0c0ebce4382e21c7a08c67be454005e26c5b0ba3b7423172e79` |
 
 The first run, before the fixed source path, gave identical `pqtlsn` binaries and different `pqtlsn-sol`
-ones (same size, code in another order): that is how the path hashing above was found. Not yet checked: the
-same bytes from a GitHub runner (that needs the workflow's first run), and any macOS or Windows leg.
+ones (same size, code in another order): that is how the path hashing above was found.
+
+2026-12-10 on the Mac (Apple silicon, Xcode 27.2), from two `git archive` exports of `2ff9ed5` (with the fixed
+target path above) at two paths, into two cold target directories, one after the other: both macOS targets came
+out identical (`x86_64-apple-darwin` cross-built, as on the arm64 `macos-15` runner; it runs under Rosetta).
+`--version` prints the commit.
+
+| Binary | Bytes | SHA-256 (that tree, not a release) |
+|---|---|---|
+| `pqtlsn-aarch64-apple-darwin` | 39.2 MB | `7a017c642d13f9fa9d4a46fa45013a5b6be1e3673d7bc343c4c71794a5316253` |
+| `pqtlsn-sol-aarch64-apple-darwin` | 2.5 MB | `5d10cb0b5499c8c751f65ca669a95d1cfba9f83488bdd0feb5243efa6c5b1a34` |
+| `pqtlsn-x86_64-apple-darwin` | 40.9 MB | `c83fb3d9a95d57f783525efa8e9a3c1288a930f941049894c2e54afbf17a2e9c` |
+| `pqtlsn-sol-x86_64-apple-darwin` | 2.8 MB | `ad3b4a6da583d7f76c47787708a5c9f1c7bc2641e4c5f53f6dac61cbd4218d8a` |
+
+Windows: `cargo xwin check --target x86_64-pc-windows-msvc` of both binaries on the Mac (clang-cl and the MSVC
+CRT and SDK that `cargo-xwin` fetches) found that `pqtlsn` did not compile for Windows at `2ff9ed5` (the wss tier,
+`pqtlsn_transport::wss`, is Unix-only and was used unconditionally); now `--seat-wss` is refused on Windows and
+both binaries check clean. That is a type check with another C compiler, not the workflow's MSVC build.
+
+Not yet checked: the same bytes from a GitHub runner (that needs the workflow's first run; a runner's Xcode may
+differ from this Mac's), and a Windows binary built by MSVC and run on Windows.
 
 ## Building the Linux binaries yourself
 

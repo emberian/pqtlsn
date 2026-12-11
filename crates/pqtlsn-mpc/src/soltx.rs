@@ -48,6 +48,22 @@ pub const SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The system program.
 pub const SYSTEM: Address = [0; 32];
 
+/// `ComputeBudget111111111111111111111111111111`.
+pub const COMPUTE_BUDGET: Address =
+    [3, 6, 70, 111, 229, 33, 23, 50, 255, 236, 173, 186, 114, 195, 155, 231, 188, 140, 229, 187, 197, 247, 18, 107, 44, 67, 155, 58, 64, 0, 0, 0];
+
+/// A legacy transaction's compute budget: `SetComputeUnitLimit(limit)` and
+/// `SetComputeUnitPrice(micro_lamports)` (a priority fee of `micro_lamports` x `limit` / 10^6
+/// lamports), to put before its instructions.
+#[must_use]
+pub fn compute_budget(limit: u32, micro_lamports: u64) -> [Instruction; 2] {
+    let mut price = vec![3];
+    price.extend_from_slice(&micro_lamports.to_le_bytes());
+    let mut units = vec![2];
+    units.extend_from_slice(&limit.to_le_bytes());
+    [Instruction { program: COMPUTE_BUDGET, accounts: vec![], data: units }, Instruction { program: COMPUTE_BUDGET, accounts: vec![], data: price }]
+}
+
 /// Why building or sending a transaction failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxError {
@@ -493,10 +509,17 @@ impl RpcChain {
     /// at the view's commitment, sending again every [`RESEND_EVERY`]; at most `timeout`.
     pub fn submit(&self, tx: &Signed, timeout: Duration) -> TxResult<()> {
         let start = Instant::now();
-        self.send_transaction(tx)?;
+        // Decided from the chain: a refusal (a JSON-RPC error, such as a failed preflight) is
+        // final, but a send or a status read that got no answer says nothing about the
+        // transaction, which may have landed; the statuses decide, until the timeout.
+        match self.send_transaction(tx) {
+            Ok(()) | Err(TxError::Chain(_)) => {}
+            Err(e) => return Err(e),
+        }
         let mut sent = Instant::now();
         loop {
-            let st = self.signature_statuses(&tx.signature)?;
+            // A read with no answer counts as pending.
+            let st = self.signature_statuses(&tx.signature).unwrap_or_else(|_| vec![Status::Pending]);
             if st.iter().all(|s| *s == Status::Landed) {
                 return Ok(());
             }
@@ -576,6 +599,53 @@ mod tests {
             let (a, b) = find_program_address(&seeds, &program).unwrap();
             assert_eq!((base58(&a).as_str(), b), (want, bump));
         }
+    }
+
+    #[test]
+    fn submit_is_decided_from_the_chain_not_from_a_lost_answer() {
+        // The coordinator's devnet defect (DYqLeySM) on the seat's side: the first send and the
+        // first status read lose their answers (the connection drops); the second read says the
+        // transaction landed. That is a landing, not an error.
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut statuses = 0;
+            for mut s in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while !String::from_utf8_lossy(&req).contains("\"jsonrpc\"") || !req.ends_with(b"}") {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req);
+                let body = if req.contains("sendTransaction") {
+                    None
+                } else if req.contains("getSignatureStatuses") {
+                    statuses += 1;
+                    (statuses > 1)
+                        .then(|| r#"{"jsonrpc":"2.0","result":{"value":[{"err":null,"confirmationStatus":"finalized"}]},"id":1}"#.to_string())
+                } else {
+                    Some(format!(r#"{{"jsonrpc":"2.0","result":"{}","id":1}}"#, crate::chain::base58(&[0; 32])))
+                };
+                if let Some(body) = body {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        let chain = crate::chain::RpcChain::new(crate::chain::Cluster::default(), &[addr.as_str()], crate::chain::Commitment::Finalized).unwrap();
+        let tx = Signed { bytes: vec![1; 100], signature: [7; 64] };
+        assert_eq!(chain.submit(&tx, Duration::from_secs(20)), Ok(()));
+    }
+
+    #[test]
+    fn the_compute_budget_program() {
+        assert_eq!(crate::chain::base58(&COMPUTE_BUDGET), "ComputeBudget111111111111111111111111111111");
+        let [units, price] = compute_budget(200_000, 7_772);
+        assert_eq!(units.data, [2, 0x40, 0x0d, 0x03, 0x00]);
+        assert_eq!(price.data, [3, 0x5c, 0x1e, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

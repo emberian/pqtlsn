@@ -17,6 +17,7 @@
 //! * [`release`]: what the seat signs to release its masked secret.
 //! * [`fact`]: a FACT outcome: the request's predicate, the submitter's posted output, what a seat
 //!   signs for it.
+//! * [`cluster`]: the Solana clusters the clients know by name, and mainnet's notice.
 //! * [`jorts`]: the Everyday80 one-time-signature-under-a-Merkle-tree verifier.
 
 #![no_std]
@@ -24,6 +25,7 @@
 pub mod account;
 pub mod attest;
 pub mod attest_doc;
+pub mod cluster;
 pub mod digest;
 pub mod fact;
 pub mod ix;

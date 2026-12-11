@@ -145,7 +145,7 @@ async function route() {
   const out = h("div");
   const show = () => { if (alive()) main.replaceChildren(out); };
   try {
-    if (!P()) { out.append(h("p", { class: "warn" }, "No sol-pqtlsn program id for this cluster: enter one above.")); show(); return; }
+    if (!P()) { out.append(h("p", { class: "warn" }, ctx.cluster.name === "mainnet" ? "sol-pqtlsn is not deployed on Solana mainnet yet: there is nothing of it to read there." : "No sol-pqtlsn program id for this cluster: enter one above.")); show(); return; }
     if (kind === "request" && arg) await viewRequest(out, arg, show, alive);
     else if (kind === "seat" && arg) await viewSeat(out, arg, show, alive, more || null);
     else if (kind === "tx" && arg) await viewTx(out, arg, show, alive);

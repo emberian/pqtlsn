@@ -42,6 +42,15 @@
 //!   (`pqtlsn_transport::wt::EPOCH_SECS`), so the daemon rewrites the file when they change, and a
 //!   seat's copy is good for at least six days after it was written.
 //!
+//! - or `"relay"`: a browser tab that reaches this daemon through a relay (`pqtlsn relay`, run by
+//!   someone with a public address) at `relay.at`, its registration in the file `relay.registration`
+//!   (the relay's `--registration-out`, re-read for every session). The daemon dials the relay out
+//!   over TCP and proves its `prover_key` (needed: the relay serves the keys its operator listed).
+//!   Each such seat has its own session id and ticket, kept in `<work>/relay-<seat>.pairing`, and
+//!   its page fragment is written to `<work>/relay-<seat>.fragment` (mode 0600) at start and
+//!   whenever the relay's registration changes: the operator gives it to that seat, a secret as the
+//!   registration is.
+//!
 //! **What it exposes to the network.** Nothing at all with TCP seats only: it dials out (the RPC
 //! endpoints, the seats, the servers). With `direct`, one UDP port while a claimed session runs;
 //! it answers only a browser whose ICE ufrag carries the registration's ticket, so a stranger who
@@ -56,9 +65,14 @@
 //!   "seats": { "<seat base58>": "seat.example.org:47910", "<seat base58>": "direct" },
 //!   "direct": { "bind": "0.0.0.0:47920", "public": null, "cert": "/var/lib/pqtlsn-prover/direct.cert",
 //!               "webtransport": "0.0.0.0:47921" },
+//!   "relay": { "at": "relay.example.org:47930", "registration": "/var/lib/pqtlsn-prover/relay.hex" },
 //!   "poll_s": 10, "timeout_s": 300, "retry_s": 60, "max_attempts": 3, "forget_s": 3600,
-//!   "work": "/var/lib/pqtlsn-prover", "log": "-" }
+//!   "work": "/var/lib/pqtlsn-prover", "log": "-", "mainnet_public_and_upgradeable": false }
 //! ```
+//!
+//! On mainnet the daemon refuses to start unless `mainnet_public_and_upgradeable` is `true`: its
+//! operator's acknowledgement of `pqtlsn_sol_wire::cluster::MAINNET_NOTICE`, passed on to every
+//! `pqtlsn-sol` and `pqtlsn prove` it runs.
 
 use crate::finish::{chore, Chore, Role};
 use pqtlsn_mpc::chain::{base58, base58_decode, base64_decode, ChainView, Endpoint};
@@ -73,6 +87,8 @@ use std::time::{Duration, Instant};
 enum Reach {
     Tcp(String),
     Direct,
+    /// Through the relay: the seat's own address, which names its pairing and fragment files.
+    Relay([u8; 32]),
 }
 
 #[derive(Debug)]
@@ -92,6 +108,8 @@ struct Config {
     seats: HashMap<[u8; 32], Reach>,
     /// `direct.bind`, `direct.public`, `direct.cert`, `direct.webtransport`.
     direct: Option<(std::net::SocketAddr, Option<std::net::SocketAddr>, PathBuf, Option<std::net::SocketAddr>)>,
+    /// `relay.at` (the relay's prover port) and `relay.registration` (the file of its registration).
+    relay: Option<(String, PathBuf)>,
     poll: Duration,
     timeout_s: u64,
     retry: Duration,
@@ -99,6 +117,8 @@ struct Config {
     forget: Duration,
     work: PathBuf,
     log: Option<PathBuf>,
+    /// The operator's acknowledgement of the mainnet notice.
+    mainnet_ack: bool,
 }
 
 fn parse_config(text: &str) -> Result<Config, String> {
@@ -115,8 +135,9 @@ fn parse_config(text: &str) -> Result<Config, String> {
         let seat: [u8; 32] = base58_decode(k).and_then(|b| b.try_into().ok()).ok_or_else(|| format!("config: seat {k} is not a base58 address"))?;
         let reach = match r.as_str() {
             Some("direct") => Reach::Direct,
+            Some("relay") => Reach::Relay(seat),
             Some(a) if a.contains(':') => Reach::Tcp(a.to_string()),
-            _ => return Err(format!("config: seat {k}: \"host:port\" or \"direct\"")),
+            _ => return Err(format!("config: seat {k}: \"host:port\", \"direct\" or \"relay\"")),
         };
         seats.insert(seat, reach);
     }
@@ -136,6 +157,21 @@ fn parse_config(text: &str) -> Result<Config, String> {
     if direct.is_none() && seats.values().any(|r| *r == Reach::Direct) {
         return Err("config: a seat reached \"direct\" needs \"direct\": {\"bind\": ...}".into());
     }
+    let relay = match v.get("relay") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(r) => {
+            let f = |k: &str| r.get(k).and_then(|x| x.as_str()).map(str::to_string).ok_or_else(|| format!("config: relay.{k}"));
+            Some((f("at")?, PathBuf::from(f("registration")?)))
+        }
+    };
+    if seats.values().any(|r| matches!(r, Reach::Relay(_))) {
+        if relay.is_none() {
+            return Err("config: a seat reached \"relay\" needs \"relay\": {\"at\": \"host:port\", \"registration\": FILE}".into());
+        }
+        if s("prover_key").is_none() {
+            return Err("config: a seat reached \"relay\" needs \"prover_key\" (the relay serves the prover keys its operator listed)".into());
+        }
+    }
     let num = |k: &str, d: u64| v.get(k).map_or(Ok(d), |x| x.as_u64().ok_or_else(|| format!("config: \"{k}\" is a number")));
     let min_prover_fee = num("min_prover_fee", 0)?;
     Ok(Config {
@@ -144,6 +180,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
         keypair: need("keypair")?.into(),
         prover_key: s("prover_key").map(PathBuf::from),
         confirmed: v.get("confirmed").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        mainnet_ack: v.get("mainnet_public_and_upgradeable").and_then(serde_json::Value::as_bool).unwrap_or(false),
         sol_client: s("sol_client").map(PathBuf::from),
         min_prover_fee,
         min_prover_fee_on_match: num("min_prover_fee_on_match", min_prover_fee)?,
@@ -156,6 +193,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
         },
         seats,
         direct,
+        relay,
         poll: Duration::from_secs(num("poll_s", 10)?.max(1)),
         timeout_s: num("timeout_s", 300)?,
         retry: Duration::from_secs(num("retry_s", 60)?),
@@ -272,6 +310,8 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     let me = pubkey_of(&c.keypair)?;
     let commitment = if c.confirmed { pqtlsn_mpc::chain::Commitment::Confirmed } else { pqtlsn_mpc::chain::Commitment::Finalized };
     let view = super::chain_view(&c.rpc.join(","), &c.program, None, commitment)?;
+    super::refuse_unacknowledged_mainnet(&view, c.mainnet_ack)
+        .map_err(|e| e.replace("Pass --mainnet-public-and-upgradeable", "Set \"mainnet_public_and_upgradeable\": true in the config"))?;
     let lister = Endpoint::parse(&c.rpc[0]).map_err(|e| e.to_string())?;
     let mut log = Log(match &c.log {
         Some(p) => Some(std::fs::OpenOptions::new().create(true).append(true).open(p).map_err(|e| format!("{}: {e}", p.display()))?),
@@ -283,8 +323,10 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     log.line(serde_json::json!({ "event": "start", "prover": base58(&me), "program": c.program, "seats": c.seats.len() }));
     let mut registration = String::new();
     write_registration(&c, &mut registration, &mut log)?;
+    let mut fragments = HashMap::new();
+    write_relay_fragments(&c, &mut fragments, &mut log)?;
     let program = base58_decode(&c.program).and_then(|b| <[u8; 32]>::try_from(b).ok()).ok_or("config: \"program\" is not a base58 address")?;
-    let sol = Sol { exe: &sol_client, rpc: super::prove::rpc_url(&c.rpc[0]), program: &c.program, keypair: &c.keypair };
+    let sol = Sol { exe: &sol_client, rpc: super::prove::rpc_url(&c.rpc[0]), program: &c.program, keypair: &c.keypair, mainnet_ack: c.mainnet_ack };
     let mut refused: HashMap<[u8; 32], String> = HashMap::new();
     let mut tried: HashMap<[u8; 32], Tried> = HashMap::new();
     // Requests this daemon claimed, until nothing of them is its to finish; the chores that failed.
@@ -292,6 +334,9 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
     loop {
         if let Err(e) = write_registration(&c, &mut registration, &mut log) {
             log.line(serde_json::json!({ "event": "direct_registration_failed", "error": e }));
+        }
+        if let Err(e) = write_relay_fragments(&c, &mut fragments, &mut log) {
+            log.line(serde_json::json!({ "event": "relay_fragment_failed", "error": e }));
         }
         let slot = view.slot().unwrap_or(0);
         finish_mine(&mut mine, &view, &sol, &me, &program, slot, &mut log);
@@ -345,6 +390,9 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                 cmd.args(["prove", "--public-server", "--rpc", &c.rpc.join(","), "--program", &c.program, "--keypair"]).arg(&c.keypair);
                 cmd.args(["--request", &r, "--url", &url, "--timeout", &c.timeout_s.to_string(), "--work"]).arg(&work);
                 cmd.arg("--sol-client").arg(&sol_client);
+                if c.mainnet_ack {
+                    cmd.arg("--mainnet-public-and-upgradeable");
+                }
                 if let Some(k) = &c.prover_key {
                     cmd.arg("--prover-key").arg(k);
                 }
@@ -365,6 +413,12 @@ pub(crate) fn prover_daemon(path: &str) -> Result<(), String> {
                         if let Some(w) = wt {
                             cmd.args(["--seat-webtransport", &w.to_string()]);
                         }
+                    }
+                    Reach::Relay(seat) => {
+                        let (at, registration) = c.relay.clone().expect("checked at load");
+                        cmd.args(["--seat-relay", &at]).arg("--seat-relay-registration").arg(registration);
+                        cmd.arg("--seat-relay-pairing").arg(relay_file(&c, seat, "pairing"));
+                        cmd.arg("--fragment-out").arg(relay_file(&c, seat, "fragment"));
                     }
                 }
                 let out = cmd.stdin(std::process::Stdio::null()).output();
@@ -412,6 +466,7 @@ struct Sol<'a> {
     rpc: String,
     program: &'a str,
     keypair: &'a Path,
+    mainnet_ack: bool,
 }
 
 impl Sol<'_> {
@@ -421,6 +476,7 @@ impl Sol<'_> {
             .args([cmd, "--rpc", &self.rpc, "--program", self.program, "--keypair"])
             .arg(self.keypair)
             .args(["--request", request])
+            .args(self.mainnet_ack.then_some("--mainnet-public-and-upgradeable"))
             .args(extra)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -467,6 +523,29 @@ fn finish_mine(mine: &mut HashMap<[u8; 32], u32>, view: &dyn ChainView, sol: &So
 
 /// Write `<work>/registration.hex` when it changes (at start, and when the WebTransport
 /// certificates rotate). `last`: what was last written.
+/// `<work>/relay-<seat>.<ext>`: a relayed seat's pairing or page fragment.
+fn relay_file(c: &Config, seat: &[u8; 32], ext: &str) -> PathBuf {
+    c.work.join(format!("relay-{}.{ext}", base58(seat)))
+}
+
+/// Each relayed seat's page fragment, written when it changes (the relay's registration turned):
+/// its kept pairing (made on first use) and the relay's registration now.
+fn write_relay_fragments(c: &Config, last: &mut HashMap<[u8; 32], String>, log: &mut Log) -> Result<(), String> {
+    let Some((_, registration)) = &c.relay else { return Ok(()) };
+    let reg = crate::relay_cmd::read_registration(registration)?;
+    for seat in c.seats.values().filter_map(|r| if let Reach::Relay(s) = r { Some(*s) } else { None }) {
+        let (session, ticket) = crate::relay_cmd::pairing(&relay_file(c, &seat, "pairing"))?;
+        let frag = crate::relay_cmd::fragment(&reg, &session, &ticket);
+        if last.get(&seat) != Some(&frag) {
+            let out = relay_file(c, &seat, "fragment");
+            super::write_private(&out, format!("{frag}\n").as_bytes())?;
+            log.line(serde_json::json!({ "event": "relay_fragment", "seat": base58(&seat), "file": out }));
+            last.insert(seat, frag);
+        }
+    }
+    Ok(())
+}
+
 fn write_registration(c: &Config, last: &mut String, log: &mut Log) -> Result<(), String> {
     let Some((bind, public, cert, wt)) = &c.direct else { return Ok(()) };
     let reg = super::direct_registration(cert, public.unwrap_or(*bind), wt.map(|w| w.port()))?;
@@ -599,6 +678,38 @@ mod tests {
             base58(&SEAT)
         );
         assert!(parse_config(&text).unwrap_err().contains("direct.cert"));
+    }
+
+    /// A relayed seat needs the relay and a long-term prover key; its fragment is written at start
+    /// from the kept pairing and the relay's registration, and stays the same on the next run.
+    #[test]
+    fn a_relayed_seat_gets_a_kept_fragment() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-daemon-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seats = format!(r#""seats": {{"{}": "relay"}}"#, base58(&SEAT));
+        let base = r#""rpc": ["127.0.0.1:1"], "program": "p", "keypair": "k""#;
+        assert!(parse_config(&format!("{{{base}, {seats}}}")).unwrap_err().contains("\"relay\""));
+        let reg_file = dir.join("relay.hex");
+        let relay = format!(r#""relay": {{"at": "relay.example:47930", "registration": "{}"}}"#, reg_file.display());
+        assert!(parse_config(&format!("{{{base}, {seats}, {relay}}}")).unwrap_err().contains("prover_key"));
+        let c = parse_config(&format!(r#"{{{base}, {seats}, {relay}, "prover_key": "pk", "work": "{}"}}"#, dir.display())).unwrap();
+        let reg = pqtlsn_transport::registration::Registration {
+            addr: "192.0.2.7:47920".parse().unwrap(),
+            certhash: [1; 32],
+            ticket: [2; 16],
+            webtransport: None,
+        };
+        let reg_hex = hex::encode(reg.encode());
+        std::fs::write(&reg_file, format!("{reg_hex}\n")).unwrap();
+        let mut log = Log(None);
+        let mut last = HashMap::new();
+        write_relay_fragments(&c, &mut last, &mut log).unwrap();
+        let frag = std::fs::read_to_string(relay_file(&c, &SEAT, "fragment")).unwrap();
+        assert!(frag.starts_with(&format!("direct={reg_hex}&relay=")) && frag.trim_end().len() == "direct=&relay=".len() + reg_hex.len() + 128);
+        let _ = std::fs::remove_file(relay_file(&c, &SEAT, "fragment"));
+        write_relay_fragments(&c, &mut HashMap::new(), &mut log).unwrap();
+        assert_eq!(std::fs::read_to_string(relay_file(&c, &SEAT, "fragment")).unwrap(), frag, "the same pairing on the next run");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Review D1: the registration the daemon writes at start, from its kept certificate, is the

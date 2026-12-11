@@ -590,9 +590,11 @@ impl SessionParty {
             n_records: reg.n_records,
             masked,
         };
+        // The window first: a release that cannot land spends no leaf (review A6).
+        let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
+        crate::chain::release_window_open(&*view, &self.cfg.context, end)?;
         let sig = self.identity.release_jorts(message, &rel)?;
         // Posted is what the account shows, not what one post returned.
-        let end = pqtlsn_sol_wire::account::request::release_end(reg.deadline_slot, reg.commit_slot);
         let (poll, timeout) = self.chain_poll;
         crate::chain::post_until_seen(&*view, &*releaser, &self.cfg.context, &masked, &sig, end, poll, crate::chain::REPOST_AFTER, timeout)?;
         self.released = true;

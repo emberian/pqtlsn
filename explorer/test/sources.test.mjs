@@ -29,6 +29,27 @@ test("devnet's program, mint and genesis are the seat page's", () => {
   assert.equal(a.rpc, b.rpc[0]);
 });
 
+test("mainnet and devnet in both pages are crates/pqtlsn-sol-wire/src/cluster.rs's", () => {
+  const rs = src("crates/pqtlsn-sol-wire/src/cluster.rs");
+  const one = (name) => {
+    const body = rs.split(`pub const ${name}: Cluster = Cluster {`)[1].split("};")[0];
+    const f = (k) => { const m = body.match(new RegExp(`${k}: (?:Some\\()?"([^"]+)"`)); return m ? m[1] : null; };
+    return { genesis: f("genesis"), rpc: f("rpc"), program: f("program"), mint: f("mint") };
+  };
+  for (const [k, name] of [["mainnet", "MAINNET"], ["devnet", "DEVNET"]]) {
+    const w = one(name), e = CLUSTERS[k], s = SEAT_CLUSTERS[k];
+    assert.equal(e.genesis, w.genesis, k);
+    assert.equal(s.genesis, w.genesis, k);
+    // A cluster with no default endpoint there (mainnet: its public one refuses web pages) has none here.
+    assert.equal(e.rpc || null, w.rpc, k);
+    assert.equal(s.rpc[0] || null, w.rpc, k);
+    assert.equal(e.mint, w.mint, k);
+    assert.equal(s.mint, w.mint, k);
+    assert.equal(e.programs.sol, w.program, k);
+    assert.equal(s.program || null, w.program, k);
+  }
+});
+
 test("devnet's program ids are sol/DEVNET.md's, and a program it does not list is not deployed here", () => {
   const md = src("sol/DEVNET.md");
   const row = (name) => (md.match(new RegExp(`^\\| ${name} \\| \\[\`([1-9A-HJ-NP-Za-km-z]{32,44})\``, "m")) || [])[1] || null;
