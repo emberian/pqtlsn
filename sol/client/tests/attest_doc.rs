@@ -124,6 +124,11 @@ fn only_the_owner_writes_a_document_record_and_it_is_no_attestation() {
     assert!(err.contains("InvalidAccountData"), "{err}");
     assert_eq!(w.data(&record)[rc::DOC_DIGEST], 0xd1);
 
+    // A record naming a link key other than the seat account's is refused (Kimi money F8).
+    let other_link = attest_doc::post(&w.program, &owner.pubkey(), &seat, wd::PLATFORM_SNP, &[0x1d; 32], &[0xd3; 32], URI).unwrap();
+    assert!(w.send(&owner, &[other_link]).unwrap_err().contains("InvalidInstructionData"));
+    assert_eq!(w.data(&record)[rc::DOC_DIGEST], 0xd1);
+
     // A platform that is not SNP or Nitro is refused (the builder refuses it too).
     assert!(attest_doc::post(&w.program, &owner.pubkey(), &seat, wa::PLATFORM_TDX, &LINK, &digest, URI).is_none());
     let mut tdx = attest_doc::post(&w.program, &owner.pubkey(), &seat, wd::PLATFORM_SNP, &LINK, &digest, URI).unwrap();

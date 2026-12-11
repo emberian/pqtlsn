@@ -379,6 +379,7 @@ mod tests {
         s[st::GENESIS..st::GENESIS + 32].copy_from_slice(&GENESIS);
         s[st::PK_SEED..st::PK_SEED + 40].copy_from_slice(pk);
         s[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        s[st::LINK_KEY..st::LINK_KEY + 32].copy_from_slice(&LINK);
         s
     }
 
@@ -443,6 +444,10 @@ mod tests {
         );
         // A record for another seat.
         assert_eq!(verify_seat(&PROGRAM, &[0x5f; 32], &s, &r, 0, &doc, &pins, &policy(), Some(&roots)).err(), Some(SeatRefusal::Record));
+        // A seat account naming another link key: the document does not speak for it (Kimi money F8).
+        let mut other_link = s.clone();
+        other_link[st::LINK_KEY] ^= 1;
+        assert_eq!(verify_seat(&PROGRAM, &seat, &other_link, &r, 0, &doc, &pins, &policy(), Some(&roots)).err(), Some(SeatRefusal::Record));
         // A document whose digest is not the record's.
         let other = synthetic::nitro_doc(&p, pcr0, &binding(&PK), NOW as u64 * 1000 + 1, &[&p.root, &p.int]);
         assert!(matches!(verify_seat(&PROGRAM, &seat, &s, &r, 0, &other, &pins, &policy(), Some(&roots)), Err(SeatRefusal::Digest { .. })));

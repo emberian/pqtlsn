@@ -92,7 +92,8 @@ pub struct Claimed<'a> {
 }
 
 /// The document record of `seat_address`, if `record_data` is the record of that seat, names the
-/// seat's current key, and the seat (`seat_data`) is live at `slot`. The caller has checked that
+/// seat's current key and the seat account's link key, and the seat (`seat_data`) is live at
+/// `slot`. The caller has checked that
 /// both accounts are owned by the program. The reader then fetches the document, compares its
 /// SHA-256 with `doc_digest`, and checks it off-chain; until then it is a claim.
 #[must_use]
@@ -103,6 +104,11 @@ pub fn claimed_document<'a>(seat_address: &[u8; 32], seat_data: &[u8], record_da
         return None;
     }
     if record_data[rc::SEAT..rc::SEAT + 32] != *seat_address || record_data[rc::PK..rc::PK + 40] != seat_data[st::PK_SEED..st::PK_SEED + 40] {
+        return None;
+    }
+    // The link key provers pin is the seat account's: a document binding another key does not
+    // speak for this seat, whatever the record says.
+    if record_data[rc::LINK_KEY_HASH..rc::LINK_KEY_HASH + 32] != seat_data[st::LINK_KEY..st::LINK_KEY + 32] {
         return None;
     }
     if slot > u64::from_le_bytes(seat_data[st::EXPIRY..st::EXPIRY + 8].try_into().ok()?) {
@@ -160,6 +166,9 @@ mod tests {
         assert!(claimed_document(&a, &seat(10, 100), &r, 100).is_none(), "rotated key");
         assert!(claimed_document(&a, &s, &rec(&a, 9, super::super::attest::PLATFORM_TDX, b"u"), 100).is_none(), "not SNP or Nitro");
         assert!(claimed_document(&a, &s, &rec(&a, 9, PLATFORM_SNP, b""), 100).is_none(), "no URI");
+        let mut other_link = r;
+        other_link[record::LINK_KEY_HASH] = 1;
+        assert!(claimed_document(&a, &s, &other_link, 100).is_none(), "a link key that is not the seat account's");
     }
 
     #[test]

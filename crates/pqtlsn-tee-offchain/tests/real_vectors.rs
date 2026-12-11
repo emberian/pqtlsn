@@ -136,6 +136,7 @@ fn a_document_whose_digest_is_not_the_records_is_refused() {
     s[st::GENESIS..st::GENESIS + 32].copy_from_slice(&[0x47; 32]);
     s[st::PK_SEED..st::PK_SEED + 40].copy_from_slice(&[0x4b; 40]);
     s[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    s[st::LINK_KEY..st::LINK_KEY + 32].copy_from_slice(&[0x1c; 32]);
     let mut r = vec![0u8; rc::LEN];
     r[..8].copy_from_slice(&rc::MAGIC);
     r[rc::SEAT..rc::SEAT + 32].copy_from_slice(&addr);

@@ -13,7 +13,9 @@ use pqtlsn_sol_wire::account::seat as st;
 use pqtlsn_sol_wire::attest_doc::{self as wd, record as rc};
 
 /// `[owner s w, seat, record w, system]`: only the seat's owner, while the seat is live. The record
-/// takes the seat's current Jorts key, so it speaks for that key only.
+/// takes the seat's current Jorts key, so it speaks for that key only, and names the seat
+/// account's link key (as `RegisterAttestedSeat` requires of a quote): a document binding another
+/// key would vouch for a seat provers never reach.
 pub(super) fn post(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [owner, seat, record, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(owner)?;
@@ -26,6 +28,9 @@ pub(super) fn post(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResu
             return Err(SIGNER);
         }
         seat_live(&s, slot)?;
+        if s[st::LINK_KEY..st::LINK_KEY + 32] != *link {
+            return Err(BAD);
+        }
         s[st::PK_SEED..st::PK_SEED + 40].try_into().map_err(|_| STATE)?
     };
     let seat_addr = *seat.address().as_array();
