@@ -17,7 +17,7 @@ export const SERVICES = {
   devnet: {
     // The bb2 seat: serves api.kraken.com, api.npmjs.org, crates.io, pq.cloudflareresearch.com,
     // api.osv.dev; seat fee 0. Run by the project (ember's machine).
-    seat: "Gwsa2AeV6w6dp7HCH6MahKNZAFA9UeS36VXZWwMbg9S2",
+    seat: "DKvRkbZz5sXGv9ofkndQGs6NyywznuBZnATbmzesA7NT",
     seatTcp: "2.31.77.40:47910",
     seatServers: ["api.kraken.com", "api.npmjs.org", "crates.io", "pq.cloudflareresearch.com", "api.osv.dev"],
     // The pool prover daemon on bb2: claims pool requests naming it (or no prover) for those
