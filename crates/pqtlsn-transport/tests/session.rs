@@ -1,6 +1,7 @@
 //! The report's test 3, natively: a whole asymmetric notarized session with the notary dialing the
 //! prover over WebRTC Direct, over `wss://` and over WebTransport (as the browser seat does),
-//! sends, phase by phase, exactly the bytes and rounds of the same session over TCP.
+//! sends, phase by phase, exactly the bytes and rounds of the same session over TCP. In every
+//! session, each phase's bytes from the seat are the bytes the prover received in it.
 
 #[path = "../../pqtlsn-mpc/tests/common/mod.rs"]
 mod common;
@@ -12,7 +13,7 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::net::Link;
 use pqtlsn_mpc::quorum::verify_release;
 use pqtlsn_mpc::remote::{connect_prover, connect_prover_link, serve_notary, serve_notary_link, NotaryConfig, NotaryLimits};
-use pqtlsn_mpc::session::{Config, Engine as SessionEngine, Mode};
+use pqtlsn_mpc::session::{Config, Engine as SessionEngine, Mode, Phase};
 use pqtlsn_transport::admission::{Admission, Bounds};
 use pqtlsn_transport::rtc::{dial_direct, generate_certificate, DirectConfig, DirectEndpoint};
 use std::time::{Duration, Instant};
@@ -34,12 +35,20 @@ enum Transport {
     Wt,
 }
 
-/// The notary's per-phase (name, bytes, rounds), and the session's wall time.
-fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
-    session_with(t, SessionEngine::Asymmetric)
+/// The notary's per-phase (name, bytes, rounds).
+fn shape(phases: &[Phase]) -> Vec<(&'static str, u64, u64)> {
+    phases.iter().map(|p| (p.name, p.traffic.bytes, p.traffic.rounds)).collect()
 }
 
-fn session_with(t: Transport, engine: SessionEngine) -> (Vec<(&'static str, u64, u64)>, Duration) {
+/// The notary's per-phase (name, bytes, rounds), and the session's wall time.
+fn session_on(t: Transport) -> (Vec<(&'static str, u64, u64)>, Duration) {
+    let (phases, wall) = session_with(t, SessionEngine::Asymmetric);
+    (shape(&phases), wall)
+}
+
+/// One whole session over `t`: the notary's phases, and the session's wall time. Every phase's
+/// bytes from the notary are the bytes the prover received in that phase.
+fn session_with(t: Transport, engine: SessionEngine) -> (Vec<Phase>, Duration) {
     let _g = serial();
     let (pki, policy) = test_pki();
     let notary_policy = policy.clone();
@@ -122,15 +131,25 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<(&'static str, u64,
     assert_eq!(seen.request, REQUEST);
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     verify_release(&[notary_key], 1, &n.release).unwrap();
+    let received: Vec<(&'static str, u64)> = session.phases.iter().map(|p| (p.name, p.traffic.received)).collect();
     drop(session);
     let report = server.join().unwrap().unwrap();
     let wall = t0.elapsed();
     drop(endpoint);
     println!("{t:?} {engine:?}: {:.2} s", wall.as_secs_f64());
     for p in &report.phases {
-        println!("  {:<18} {:>8.1} ms {:>10} B {:>4} rounds", p.name, p.wall.as_secs_f64() * 1e3, p.traffic.bytes, p.traffic.rounds);
+        println!(
+            "  {:<18} {:>8.1} ms {:>10} B {:>4} messages {:>4} rounds",
+            p.name,
+            p.wall.as_secs_f64() * 1e3,
+            p.traffic.bytes,
+            p.traffic.messages,
+            p.traffic.rounds
+        );
     }
-    (report.phases.iter().map(|p| (p.name, p.traffic.bytes, p.traffic.rounds)).collect(), wall)
+    let sent: Vec<(&'static str, u64)> = report.phases.iter().map(|p| (p.name, p.traffic.bytes)).collect();
+    assert_eq!(received, sent, "{t:?}: per phase, the bytes the seat sent are the bytes the prover received");
+    (report.phases, wall)
 }
 
 /// Review V4: a link whose far end is not the seat the prover names does not end the attempt.
@@ -223,10 +242,18 @@ fn asymmetric_session_over_webtransport_matches_tcp() {
 }
 
 /// The authenticated engine (the one whose 37 MB seat upload WebRTC Direct could not carry in a
-/// browser) over WebTransport: the same bytes and rounds as TCP.
+/// browser) over WebTransport: the same bytes and rounds as TCP in every phase but the request's.
+/// There the request tag's stage folds the session's fresh public coins into its circuit as
+/// constants (reqtag::checked_tag_with), so its size, and with it the phase's bytes, varies from
+/// one session to the next on any transport; the request phase compares by messages and rounds.
+/// That each byte the seat sent arrived is [`session_with`]'s check, within each session.
 #[test]
 fn authenticated_session_over_webtransport_matches_tcp() {
     let (tcp, _) = session_with(Transport::Tcp, SessionEngine::Authenticated);
     let (wt, _) = session_with(Transport::Wt, SessionEngine::Authenticated);
-    assert_eq!(wt, tcp, "WebTransport");
+    let exact = |phases: &[Phase]| -> Vec<_> {
+        phases.iter().map(|p| (p.name, (p.name != "request").then_some(p.traffic.bytes), p.traffic.messages, p.traffic.rounds)).collect()
+    };
+    assert_eq!(exact(&wt), exact(&tcp), "WebTransport");
+    assert!(tcp.iter().any(|p| p.name == "request"), "the session has a request phase");
 }
