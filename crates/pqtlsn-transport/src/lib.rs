@@ -1,5 +1,5 @@
 //! The native prover's end of the transports a browser notary seat dials, with no server operated
-//! by anyone but the prover (research: `BROWSER_SEAT_TRANSPORT_2026-12-09.md`).
+//! by anyone but the prover.
 //!
 //! | tier | transport | prover needs | module |
 //! |---|---|---|---|

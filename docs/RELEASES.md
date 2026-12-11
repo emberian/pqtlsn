@@ -1,6 +1,7 @@
 # Release builds
 
-The prover's two programs, `pqtlsn` and `pqtlsn-sol`, are built for every platform by
+Two programs, `pqtlsn` (the notary's binary, which also carries sol-pqtlsn's prover and seat commands) and
+`pqtlsn-sol` (sol-pqtlsn's Solana client; sol-pqtlsn is a separate project built on the notary), are built for every platform by
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) with one recipe,
 [`release/build.sh`](../release/build.sh). The workflow runs only when started by hand
 (`workflow_dispatch`, with the commit to build); it creates no tag and no release. Cutting a release from its

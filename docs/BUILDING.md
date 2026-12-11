@@ -1,5 +1,8 @@
 # Building on sol-pqtlsn
 
+sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the
+notary has nothing to do with Solana. To build the notary alone, see the README's "Build".
+
 You can build on this now. The design is in [`DESIGN.md`](DESIGN.md), with what is built, what is in flight and
 what is decided marked as such. Code generated this fast has bugs; when you find one, report it (last section).
 Everything below runs against a local validator; the same programs are on devnet for a demo (last section before
@@ -38,7 +41,7 @@ This runs a real session against a live API (api.kraken.com's public time endpoi
 `X25519MLKEM768` and `TLS_CHACHA20_POLY1305_SHA256`) with one seat in its own process, on a local validator,
 in mode A (the requester is its own prover). The seat reads the local validator at `confirmed`.
 
-Needs: Rust (`rustup`), `curl`, `openssl`, about 8 GB of free memory (the prover peaks near 3 GB, each seat less),
+Needs: Rust (`rustup`), `curl`, `openssl`, a few GB of free memory (measured peaks: 1.39 GB for prover and notary together in one process under the authenticated engine (README, "Live servers"), 0.56 to 0.66 GB for the prover alone under the asymmetric engine ("Tails", below)),
 and network access to api.kraken.com (and api.npmjs.org for the fact, step 8).
 
 ```sh
@@ -347,7 +350,7 @@ the cost model a payout scheme has to beat.
 
 **Exists:** a read-only explorer page, `explorer/` ([`EXPLORER.md`](EXPLORER.md)), published beside the seat page. All
 state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
-the magic at offset 0 (`PQSLREQC` requests, `PQSLSEA1` seats), decode with the wire crate's offsets (or a port
+the magic at offset 0 (`PQSLREQC` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: its owner, its open
 requests, the leaf bitmap (how many releases a key has left), expiry. Per request: state, fees, the named prover, the

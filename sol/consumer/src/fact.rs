@@ -1,5 +1,5 @@
 //! Reading a FACT answer (`pqtlsn_sol_wire::fact`), meant to be copied: every check a consumer of
-//! a fact must make before it acts on it (design v4 §3.4). A consumer program calls
+//! a fact must make before it acts on it (docs/DESIGN.md §6, "Binding a fact to the requester"). A consumer program calls
 //! [`check_fact`] on the request account it was handed, from its own `Use` instruction, with what
 //! it pinned ([`FactWant`]).
 //!
@@ -70,7 +70,7 @@ pub struct FactAnswer {
     pub slot: u64,
 }
 
-/// Every check of design v4 §3.4 on a request account's bytes `data`, owned by `owner`, where
+/// Every check of docs/DESIGN.md §6 ("Binding a fact to the requester") on a request account's bytes `data`, owned by `owner`, where
 /// `sol_program` is the sol-pqtlsn program the consumer pinned.
 pub fn check_fact(data: &[u8], owner: &[u8; 32], sol_program: &[u8; 32], want: &FactWant<'_>) -> Result<FactAnswer, Refusal> {
     // 1. Owner, magic, FULFILLED (`answer` checks the magic and the state), a fact.

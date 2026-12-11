@@ -2665,7 +2665,7 @@ fn a_fact_the_protocol_cannot_serve_is_not_created() {
     }
 }
 
-/// C12, a fact bound to its subject (design v4 §3.4): a policy with the subject flag needs exactly
+/// A fact bound to its subject (docs/DESIGN.md §6): a policy with the subject flag needs exactly
 /// two queries at creation (the value, then a member of the same object naming the account); the
 /// post must carry a subject; a release over a fact with another subject or date is refused; the
 /// release over the posted fact concludes with the subject as result row 1 and the response's
@@ -2763,7 +2763,7 @@ fn a_proved_tail_request_commits_and_fulfils_on_one_asymmetric_seat() {
     assert_eq!(pqtlsn_sol_wire::account::answer(&d).unwrap().shape, rq::SHAPE_PROVED_TAIL, "the answer names the policy");
 }
 
-/// C7 (design v4 B1): `Seal` lands strictly before the deadline slot, since a seat refuses a
+/// docs/DESIGN.md §2, "The deadline": `Seal` lands strictly before the deadline slot, since a seat refuses a
 /// commitment at the deadline (`chain.rs` `wait_committed`): a seal on the deadline slot would
 /// otherwise be a commitment no seat releases. The control seals one slot earlier.
 #[test]
@@ -2822,7 +2822,7 @@ fn a_pool_request_is_joint_and_only_its_named_prover_claims_it() {
     assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
 }
 
-/// R7 (design v4 2.4): a released request that nobody opens settles after `OPEN_GRACE` past its
+/// docs/DESIGN.md §2 (RELEASED): a released request that nobody opens settles after `OPEN_GRACE` past its
 /// release end: the seat, whose release is on-chain, is paid; the prover fee goes back to the
 /// requester (no outcome was reached, and anyone could have opened it); nothing opens it after.
 /// Before then it does not settle.
@@ -2850,7 +2850,7 @@ fn a_released_request_nobody_opens_settles_after_the_open_grace() {
     w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap();
 }
 
-/// R8 (design v4 2.4): after `CLOSE_GRACE` past its settlement anyone closes a request, unsigned:
+/// docs/DESIGN.md §2 (flow step 9): after `CLOSE_GRACE` past its settlement anyone closes a request, unsigned:
 /// the rent still goes to the account that paid it, and what the escrow holds to the requester's
 /// token account; another token account, or another rent payer, is refused.
 #[test]

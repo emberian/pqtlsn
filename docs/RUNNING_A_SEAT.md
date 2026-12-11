@@ -1,7 +1,7 @@
 # Running a seat
 
-A seat is a pqtlsn notary (`pqtlsn notary-daemon`) that also serves sol-pqtlsn, the Solana program built on
-the notary. The notary part (its ML-DSA-87 key, the session, the certificate check, the receipt) needs no chain;
+A seat is a pqtlsn notary (`pqtlsn notary-daemon`) that also serves sol-pqtlsn, a separate project of Solana
+programs built on the notary (the two share a repository for convenience; the notary has nothing to do with Solana). The notary part (its ML-DSA-87 key, the session, the certificate check, the receipt) needs no chain;
 the daemon's `chain` block and the Jorts key below are sol-pqtlsn's, and a daemon without them notarizes
 off-chain only and refuses chain-ordered sessions.
 

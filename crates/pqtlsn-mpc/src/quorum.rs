@@ -243,7 +243,7 @@ pub fn statement_digest(message: &[u8]) -> Option<[u8; 32]> {
 
 /// The byte string a seat signs and the receipt carries:
 ///
-/// `H_C (434) || len (1) || server_name || hello_hash || handshake_hash || SHTS || server_key (32)
+/// `H_C (482) || len (1) || server_name || hello_hash || handshake_hash || SHTS || server_key (32)
 /// || N x share commitment (32)`
 ///
 /// `H_C` ([`pqtlsn_sol_wire::statement::Statement`]) is every value fixed-width, with the

@@ -416,13 +416,14 @@ fn accounts(out: &mut String) {
     }
     let _ = writeln!(
         out,
-        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}. Of a FAULTED \
+        "\n`RESULT_CODE` of an EXPIRED request: uncommitted {}, seat silent {}, fact never posted {}, a retired layout's request settled unconcluded after an upgrade {}. Of a FAULTED \
          request: `record << 8 | kind`, kind bad tag {}, padded {}, content type {}, alert {}, after close_notify {}, no \
          close_notify {}.\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (a prover claims it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::EXPIRED_UNCOMMITTED,
         rq::EXPIRED_SEAT_SILENT,
         rq::EXPIRED_FACT_UNPOSTED,
+        rq::EXPIRED_RETIRED_LAYOUT,
         rq::faulted::BAD_TAG,
         rq::faulted::PADDED,
         rq::faulted::CONTENT_TYPE,
@@ -843,7 +844,7 @@ fn main() {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# sol-pqtlsn layouts\n\nGenerated from `crates/pqtlsn-sol-wire` by\n\n```sh\ncargo run -q -p pqtlsn-sol-wire --example layouts > docs/LAYOUTS.md\n```\n\n\
+        "# sol-pqtlsn layouts\n\nsol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.\n\nGenerated from `crates/pqtlsn-sol-wire` by\n\n```sh\ncargo run -q -p pqtlsn-sol-wire --example layouts > docs/LAYOUTS.md\n```\n\n\
          Do not edit by hand: CI regenerates this file and fails if it differs. Every offset is in bytes; integers are little-endian.\n"
     );
     accounts(&mut out);

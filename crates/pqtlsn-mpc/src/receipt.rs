@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! magic              16 bytes  "pqtlsn-receipt/2"
-//! signed_message     vec32     the statement message: the 434-byte statement H_C every seat
+//! signed_message     vec32     the statement message: the 482-byte statement H_C every seat
 //!                              signed, then its preimage (`crate::quorum::signed_message`)
 //! seat_keys          u16 count, then count x vec16(ML-DSA-87 verification key), by seat index
 //! signatures         u16 count, then count x (u16 seat, vec16(ML-DSA-87 signature on H_C),

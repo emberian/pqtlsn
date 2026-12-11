@@ -1,5 +1,5 @@
 //! A consumer of a FACT answer, off-chain: read a request account over RPC and take the fact only
-//! if every check of the design (v4 §3.4) passes, as `pqtlsn_sol_consumer::fact::check_fact` makes
+//! if every check of docs/DESIGN.md §6 ("Binding a fact to the requester") passes, as `pqtlsn_sol_consumer::fact::check_fact` makes
 //! them inside a consumer program. Every term is pinned here by the consumer, never read from the
 //! account it checks: the program, the server's name and key, the template, the two queries, the
 //! predicate, the seat, the requester it serves, the subject that binds the fact to that party, and

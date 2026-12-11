@@ -39,7 +39,7 @@
 //!   (a measurement added before a firmware roll reaches the seat, one dropped on disclosure day).
 #![cfg_attr(target_os = "solana", no_std)]
 
-/// The checks a consumer of a FACT answer makes (design v4 §3.4), as a function its `Use` calls.
+/// The checks a consumer of a FACT answer makes (docs/DESIGN.md §6, "Binding a fact to the requester"), as a function its `Use` calls.
 pub mod fact;
 
 /// The checks a consumer accepting any attested seat makes, as a function its `UseAttested` calls.

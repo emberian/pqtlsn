@@ -1,5 +1,7 @@
 # sol-pqtlsn layouts
 
+sol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.
+
 Generated from `crates/pqtlsn-sol-wire` by
 
 ```sh
@@ -124,7 +126,7 @@ Length: 1040 bytes.
 | EXPIRED | 7 |
 | FAULTED | 8 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, fact never posted 4. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
+`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent 2, fact never posted 4, a retired layout's request settled unconcluded after an upgrade 5. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
 
 | `MODE` | value |
 |---|---:|

@@ -75,7 +75,7 @@ fn axes() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
 fn markdown() -> String {
     let mut o = String::new();
     let rows = rows();
-    o.push_str("# Which combinations exist\n\n");
+    o.push_str("# Which combinations exist\n\nsol-pqtlsn is a separate project built on pqtlsn, the notary, and shares its repository for convenience; the notary has nothing to do with Solana.\n\n");
     o.push_str(
         "Generated from `crates/pqtlsn-sol-wire/src/combos.rs` by `cargo run -q -p pqtlsn-sol-wire --example combos`; CI fails if it is stale.\n\
          That module is the one place a combination is supported or refused. Its callers: the program at `CreateRequest` and at `Commit`;\n\

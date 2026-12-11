@@ -3,7 +3,8 @@
 `explorer/` is a static, read-only page that shows what sol-pqtlsn and the programs built on it hold on a
 cluster: requests, seats, responses, the registry sentry. It holds no key and signs nothing: it reads the
 cluster through one RPC endpoint (devnet's by default; any other in the field at the top, or `rpc=` in the
-address), and every check runs in the browser. It is sol-pqtlsn's, so it is published with the seat page
+address), and every check runs in the browser. It is sol-pqtlsn's (a separate project built on the pqtlsn notary; the notary has nothing to do with Solana),
+so it is published with the seat page
 under `/sol/`: <https://emberian.github.io/pqtlsn/sol/explorer/> (`seat/site.mjs`; `docs/PAGE.md`). Its
 first address, `/explorer/`, sends a visitor on with the address's `#/route` kept.
 

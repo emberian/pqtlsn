@@ -1,8 +1,8 @@
 # The site, and how to check it is this repository's
 
-<https://emberian.github.io/pqtlsn/> is about pqtlsn, the notary. Its application on Solana, sol-pqtlsn,
-lives under `/sol/` (sol-pqtlsn was meant to be its own repository; the two share one for convenience, and
-the site keeps them apart): the seat page at `/sol/` and the explorer at `/sol/explorer/`
+<https://emberian.github.io/pqtlsn/> is about pqtlsn, the notary, which has nothing to do with Solana.
+sol-pqtlsn, a separate project built on the notary, lives under `/sol/` (the two share a repository for
+convenience, and the site keeps them apart): the seat page at `/sol/` and the explorer at `/sol/explorer/`
 (`docs/EXPLORER.md`).
 
 The seat page runs a pqtlsn notary seat in a browser tab: the seat's key share, its certificate checks
@@ -151,8 +151,8 @@ Chromium as `?chain=1&signer=throwaway&engine=asymmetric&server=api.kraken.com`,
 
 ## Where a page names an attested seat
 
-The public seat of the mainnet demo runs in an Intel TDX VM and is accepted by its measurement
-(`docs/RUNNING_AN_ATTESTED_SEAT.md`). A page that offers it, or a consumer that accepts it, says these
+No page offers an attested seat yet: there is no mainnet deployment and no published measurement
+(`seat/image/RELEASES.json` lists none). When one does (`docs/RUNNING_AN_ATTESTED_SEAT.md`), the page that offers it, or a consumer that accepts it, says these
 beside the seat's address, in the page's own text and not behind a link:
 
 - **What was checked, and by whom.** The program checked Intel's signatures over the seat's quote, Intel's

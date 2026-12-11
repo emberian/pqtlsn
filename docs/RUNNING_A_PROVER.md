@@ -1,12 +1,14 @@
 # Running a prover
 
-This page is about sol-pqtlsn, the Solana program built on the pqtlsn notary: a prover here answers a
+This page is about sol-pqtlsn, a separate project of Solana programs built on the pqtlsn notary (the two share a
+repository for convenience; the notary has nothing to do with Solana): a prover here answers a
 request account on-chain. Notarizing an exchange off-chain, with no chain involved, is `pqtlsn notarize-2pc`
 or `pqtlsn notarize-quorum` (README).
 
 A browser cannot be the prover: the prover holds the TCP connection to the server and the private bytes of
-the request, and runs the heavy half of the computation. It ships as two programs, `pqtlsn` and `pqtlsn-sol`
-(the Solana client), from the release builds ([`RELEASES.md`](RELEASES.md)); keep them in one directory, as
+the request, and runs the heavy half of the computation. It is two programs, `pqtlsn` and `pqtlsn-sol`
+(the Solana client), built from source ([`BUILDING.md`](BUILDING.md); no release has been cut yet,
+[`RELEASES.md`](RELEASES.md)); keep them in one directory, as
 `pqtlsn` runs `pqtlsn-sol` from beside itself.
 
 There are three ways to run one:
@@ -112,8 +114,8 @@ still delay one.
 
 Every prover also dials out: TCP 443 to the server it notarizes, the RPC endpoints.
 
-**Costs** (DESIGN.md §6): the seat fee you offer, about nine transactions, and a float of rent returned at
-close. The prover peaks near 3 GB of memory in a session.
+**Costs** (DESIGN.md §4, "A cost example"): the seat fee you offer, about nine transactions, and a float of rent
+returned at close. Memory: measured peaks: 1.39 GB for prover and notary together in one process under the authenticated engine (README, "Live servers"), 0.56 to 0.66 GB for the prover alone under the asymmetric engine (`docs/BUILDING.md`, "Tails").
 
 ## `pqtlsn bridge`: the page drives this machine's prover
 
@@ -198,7 +200,7 @@ daemon serves cannot open one first. (The single `direct.cert` every seat shared
 still has it names the change.)
 Before a claim nothing listens, so strangers never see the pre-claim pool of `pqtlsn-transport`.
 
-**Pricing.** A session costs the prover CPU and memory (up to about 3 GB at its peak), about nine
+**Pricing.** A session costs the prover CPU and memory (see Costs, above), about nine
 transactions, and the buffer's rent until it is closed (returned). Set `min_prover_fee` above that.
 Settlement pays the prover fee into the keypair's associated DREGG token account.
 

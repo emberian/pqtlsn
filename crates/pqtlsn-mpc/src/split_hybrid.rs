@@ -20,9 +20,8 @@
 //!   the computation, the request is encrypted inside it, and `SATS_0` is released only after the
 //!   response ciphertext is committed.
 //!
-//! The orientation (prover holds ML-KEM, notary holds X25519) and the attacks below follow
-//! `pqtlsn-research/PRIOR_ART_2026-12-08.md`, section Q6-A, which analyses the mirror split and
-//! recommends this one.
+//! The orientation is prover holds ML-KEM, notary holds X25519; the mirror split (notary holds
+//! ML-KEM) is not offered. The attacks it answers are below.
 //!
 //! # Security statement
 //!

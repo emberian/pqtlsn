@@ -2,8 +2,10 @@
 
 The two-party notary of `pqtlsn-mpc` (`remote::serve_notary_link`) compiled to `wasm32-unknown-unknown` and run
 in a Web Worker, so that whoever cares about an answer can hold the notary's key share in their own tab: the
-tab checks the server's certificate itself, holds the only notary share, and signs only after the prover's
-proof checks. Its ML-DSA-87 and Jorts keys are made in the worker, used for one session and never stored.
+tab checks the server's certificate itself, holds the only notary share, and signs only after its own checks of
+the session pass (under the asymmetric engine, among them the prover's proof). Its ML-DSA-87 and Jorts keys are made in the worker, used for one session and never stored. The chain-ordered files below (`web/chain.js`,
+`web/solana.js`, `run-chain.mjs`) serve sol-pqtlsn, a separate project built on the notary that shares this
+repository; the notary itself has nothing to do with Solana.
 
 | file | what |
 |---|---|
