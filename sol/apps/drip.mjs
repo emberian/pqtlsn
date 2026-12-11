@@ -14,9 +14,8 @@
 // Stop it with the PID it writes: kill "$(cat drip.pid)". It refuses to start on a genesis other
 // than devnet's (this mint is a devnet look-alike; nothing here may run against mainnet).
 
-import { createPrivateKey, sign as edSign } from "node:crypto";
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
-import { b58encode } from "../../explorer/codec.js";
+import { readKeypair } from "../../seat/node-key.mjs";
 import { ata, createAtaIx, transferCheckedIx, keySigner, sendAll, rpc, ATA_PROGRAM, TOKEN_2022 } from "../../seat/web/solana.js";
 
 const argv = process.argv.slice(2);
@@ -26,10 +25,9 @@ const RPC = need("--rpc"), MINT = need("--mint"), JOURNAL = need("--journal");
 const AMOUNT = BigInt(opt("--amount", "1000000000")), MIN = Number(opt("--min-lamports", "1000000")), POLL = Number(opt("--poll-s", "20")) * 1000;
 const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 
-const kp = Uint8Array.from(JSON.parse(readFileSync(need("--keypair"), "utf8")));
-const priv = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(kp.subarray(0, 32))]), format: "der", type: "pkcs8" });
-const me = kp.subarray(32, 64), ME = b58encode(me);
-const signer = keySigner({ publicKey: me, address: ME, sign: async (m) => new Uint8Array(edSign(null, m, priv)) }, { kind: "service", label: "the drip's key" });
+const key = readKeypair(need("--keypair"));
+const me = key.publicKey, ME = key.address;
+const signer = keySigner(key, { kind: "service", label: "the drip's key" });
 const log = (o) => console.log(JSON.stringify({ t: new Date().toISOString(), ...o }));
 
 /** Pay `to` AMOUNT test DREGG (six decimals), creating its account if missing. */

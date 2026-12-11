@@ -58,6 +58,7 @@ import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
+import { freshKeypair, injectWallet, confirmSummaries } from "./node-key.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -104,46 +105,6 @@ const CHECK_FLAG = { tags: "tags", "tags+close": "tags-close" };
 const testWallet = opt("--wallet", null) === "test";
 const phantomExt = (opt("--wallet", "") || "").startsWith("phantom:") ? opt("--wallet", "").slice("phantom:".length) : null;
 
-// The seat page asks a visitor to confirm what a wallet will sign (seat/web/chain.js confirmSigning);
-// the harness confirms as one would, and keeps what it was shown.
-const CONFIRM_SIGNING = `new MutationObserver(() => {
-  const ok = document.getElementById("sign-ok");
-  if (ok && !ok.dataset.seen) { ok.dataset.seen = "1"; (window.__signSummaries ||= []).push(ok.closest("dialog").innerText); ok.click(); }
-}).observe(document, { childList: true, subtree: true });`;
-
-// The injected test wallet (Wallet Standard: it registers on "wallet-standard:app-ready" and
-// announces itself with "wallet-standard:register-wallet").
-const TEST_WALLET = `(() => {
-  const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-  const b58 = (b) => { let n = 0n; for (const x of b) n = (n << 8n) | BigInt(x); let s = ""; while (n > 0n) { s = B58[Number(n % 58n)] + s; n /= 58n; } for (const x of b) { if (x) break; s = "1" + s; } return s; };
-  let key = null, pub = null;
-  const ready = crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign"]).then(async (k) => { key = k.privateKey; pub = new Uint8Array(await crypto.subtle.exportKey("raw", k.publicKey)); });
-  const chains = ["solana:localnet"];
-  const account = () => ({ address: b58(pub), publicKey: pub, chains, features: ["solana:signTransaction"] });
-  window.__testWalletSigned = 0;
-  const wallet = {
-    version: "1.0.0", name: "pqtlsn test wallet", icon: "data:image/svg+xml;base64,PHN2Zy8+", chains,
-    get accounts() { return pub ? [account()] : []; },
-    features: {
-      "standard:connect": { version: "1.0.0", connect: async () => { await ready; return { accounts: [account()] }; } },
-      "solana:signTransaction": { version: "1.0.0", supportedTransactionVersions: ["legacy"], signTransaction: async (...inputs) => {
-        await ready;
-        return Promise.all(inputs.map(async ({ transaction }) => {
-          const tx = new Uint8Array(transaction);
-          if (tx[0] !== 1) throw new Error("test wallet: one signature expected");
-          const message = tx.subarray(65);
-          const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, message));
-          const out = new Uint8Array(tx); out.set(sig, 1);
-          window.__testWalletSigned++;
-          return { signedTransaction: out };
-        }));
-      } },
-    },
-  };
-  const register = (api) => api.register(wallet);
-  window.addEventListener("wallet-standard:app-ready", (e) => register(e.detail));
-  window.dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
-})();`;
 const RPC_PORT = +opt("--rpc-port", "28899"), RPC = `http://127.0.0.1:${RPC_PORT}`, HTTP = 47971, DIRECT = 47961, WSS = 47962;
 const env = { ...process.env, PATH: `${agave}:${process.env.PATH}` };
 await mkdir(join(dir, "keys"), { recursive: true });
@@ -232,11 +193,12 @@ try {
     browser = await chromium.launch({ headless: true, args });
     page = await browser.newPage();
   }
-  if (testWallet) await page.addInitScript(TEST_WALLET);
+  // A Wallet Standard wallet of a fresh key, and a visitor who confirms each signing summary.
+  if (testWallet) await injectWallet(page, freshKeypair());
+  await confirmSummaries(page);
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
   const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}${transport === "wss" ? `&wss=${WSS}&transport=wss` : ""}`;
-  await page.addInitScript(CONFIRM_SIGNING);
   await page.goto(pageUrl);
   await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
   // On a local cluster the page takes no endpoint or program id from the address: typed here, and
@@ -355,7 +317,7 @@ try {
   await tab("closeSeat");
   result.seat_owner_dregg = sh("seat-owner-balance", "spl-token", ["-u", RPC, "--program-2022", "balance", "--address", STOK]).trim();
   result.verify = sh("verify", P, ["verify", viaProve ? "work/receipt.pqtlsn" : "receipt.pqtlsn", "--pin", seat.keys.mldsa87_sha3]);
-  result.wallet_signed = await page.evaluate(() => window.__testWalletSigned);
+  result.wallet_signed = await page.evaluate(() => window.__walletSigned);
   result.ok = true;
 } catch (e) {
   if (e !== null) result.error = String(e && e.stack || e);

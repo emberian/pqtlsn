@@ -12,7 +12,6 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { createPrivateKey, generateKeyPairSync, sign as edSign } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join, dirname, extname } from "node:path";
@@ -20,6 +19,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..", "..");
+const { b58encode: b58 } = await import(pathToFileURL(join(root, "explorer", "codec.js")).href);
+const { readKeypair, freshKeypair, injectWallet: injectNodeWallet, confirmSummaries } = await import(pathToFileURL(join(root, "seat", "node-key.mjs")).href);
 const PW = process.env.PLAYWRIGHT || join(homedir(), "tools/playwright/node_modules/playwright/index.mjs");
 const NO_PW = !existsSync(PW) && `no Playwright at ${PW} (set PLAYWRIGHT)`;
 const RECORD = !!process.env.APPS_RECORD, WRITE = !!process.env.APPS_LIVE_WRITE;
@@ -48,49 +49,12 @@ async function up() {
 }
 after(() => { server?.close(); server?.closeAllConnections?.(); if (site) rmSync(site, { recursive: true, force: true }); });
 
-/** A Wallet Standard wallet in the page whose signatures Node makes with `keyFile`'s key. */
-async function injectWallet(page, keyFile, name) {
-  const kp = Uint8Array.from(JSON.parse(readFileSync(keyFile, "utf8")));
-  const priv = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(kp.subarray(0, 32))]), format: "der", type: "pkcs8" });
-  await page.exposeFunction("__nodeSign", (msgB64) => Buffer.from(edSign(null, Buffer.from(msgB64, "base64"), priv)).toString("base64"));
-  await page.addInitScript(({ pub, name }) => {
-    const pk = Uint8Array.from(pub);
-    const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    const b58 = (b) => { let n = 0n; for (const x of b) n = (n << 8n) | BigInt(x); let s = ""; while (n > 0n) { s = B58[Number(n % 58n)] + s; n /= 58n; } for (const x of b) { if (x) break; s = "1" + s; } return s; };
-    const chains = ["solana:devnet"];
-    const account = { address: b58(pk), publicKey: pk, chains, features: ["solana:signTransaction"] };
-    window.__signed = 0;
-    const wallet = {
-      version: "1.0.0", name, icon: "data:image/svg+xml;base64,PHN2Zy8+", chains, accounts: [account],
-      features: {
-        "standard:connect": { version: "1.0.0", connect: async () => ({ accounts: [account] }) },
-        "solana:signTransaction": { version: "1.0.0", supportedTransactionVersions: ["legacy"], signTransaction: async (...inputs) => Promise.all(inputs.map(async ({ transaction }) => {
-          const tx = new Uint8Array(transaction);
-          const n = tx[0], msg = tx.subarray(1 + 64 * n);
-          const keys = Array.from({ length: n }, (_, i) => b58(msg.subarray(4 + 32 * i, 36 + 32 * i)));
-          const at = keys.indexOf(account.address);
-          if (at < 0) throw new Error("not a signer of this transaction");
-          const sig = Uint8Array.from(atob(await window.__nodeSign(btoa(String.fromCharCode(...msg)))), (c) => c.charCodeAt(0));
-          const out = new Uint8Array(tx); out.set(sig, 1 + 64 * at);
-          window.__signed++;
-          return { signedTransaction: out };
-        })) },
-      },
-    };
-    // The page's summary of each signing (sol/apps/lib/chain.js confirmSigning): kept, and confirmed
-    // as a visitor would.
-    window.__summaries = [];
-    new MutationObserver(() => {
-      const ok = document.getElementById("sign-ok");
-      if (ok && !ok.dataset.seen) { ok.dataset.seen = "1"; window.__summaries.push(ok.closest("dialog").innerText); ok.click(); }
-    }).observe(document, { childList: true, subtree: true });
-    const register = (api) => api.register(wallet);
-    window.addEventListener("wallet-standard:app-ready", (e) => register(e.detail));
-    window.dispatchEvent(new CustomEvent("wallet-standard:register-wallet", { detail: register }));
-  }, { pub: [...kp.subarray(32, 64)], name });
-  return b58(kp.subarray(32, 64));
+/** A Wallet Standard wallet in the page holding `key` (seat/node-key.mjs), and a visitor who
+ *  confirms each signing summary (kept in `window.__signSummaries`). */
+async function injectWallet(page, key, name) {
+  await confirmSummaries(page);
+  return injectNodeWallet(page, key, { name, chain: "solana:devnet" });
 }
-function b58(b) { const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"; let n = 0n; for (const x of b) n = (n << 8n) | BigInt(x); let s = ""; while (n > 0n) { s = B58[Number(n % 58n)] + s; n /= 58n; } for (const x of b) { if (x) break; s = "1" + s; } return s; }
 
 /** A page whose devnet RPC is replayed from `tape` (or live, and recorded when APPS_RECORD). Reads
  *  are counted per method. `edit(method, params, result)` may change a replayed answer. */
@@ -184,7 +148,7 @@ test("live: attest a program from a Cargo.lock with a wallet; the recorded readi
   const browser = await chromium.launch();
   try {
     const { page, errors } = await open(browser, "", null);
-    const me = await injectWallet(page, process.env.APPS_KEY_A, "pqtlsn test wallet A");
+    const me = await injectWallet(page, readKeypair(process.env.APPS_KEY_A), "pqtlsn test wallet A");
     await page.goto(`${base}/sol/watchtower/`);
     // The subject's own 12 entries (subject.lock, rebuilt from the devnet attestation: its digest is
     // the attestation's D), all read by the bb2 seat already, and one more the keeper must read.
@@ -216,8 +180,8 @@ test("live: a bet on a crates.io value, proposed, accepted, read through the dev
   const browser = await chromium.launch();
   try {
     const A = await open(browser, "", null), B = await open(browser, "", null);
-    const a = await injectWallet(A.page, process.env.APPS_KEY_A, "pqtlsn test wallet A");
-    const b = await injectWallet(B.page, process.env.APPS_KEY_B, "pqtlsn test wallet B");
+    const a = await injectWallet(A.page, readKeypair(process.env.APPS_KEY_A), "pqtlsn test wallet A");
+    const b = await injectWallet(B.page, readKeypair(process.env.APPS_KEY_B), "pqtlsn test wallet B");
     const seatOf = async (p) => {
       await p.goto(`${base}/sol/escrow/`);
       await p.locator("#connect:not([disabled])").click();
@@ -438,14 +402,6 @@ const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", LOADER = "BPFLoad
 const SLOT = 400_000_000;
 const addrOf = (n) => b58(new Uint8Array(32).fill(n));
 
-/** A throwaway wallet key file; its address. */
-function walletKey() {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const seed = Buffer.from(privateKey.export({ format: "jwk" }).d, "base64url"), pub = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
-  const file = join(mkdtempSync(join(tmpdir(), "pqtlsn-key-")), "k.json");
-  writeFileSync(file, JSON.stringify([...seed, ...pub]));
-  return { file, address: b58(pub) };
-}
 
 /** The site's own modules and layouts, as a page loads them. */
 async function siteModules() {
@@ -555,7 +511,7 @@ const tagsSent = (sent, program) => sent.flat().filter((x) => x.program === prog
 test("escrow: Accept is offered only for a bet whose evidence and query this page can answer exactly (F1, F2, F10)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
-  const B = walletKey(), A = addrOf(41), other = addrOf(42);
+  const B = freshKeypair(), A = addrOf(41), other = addrOf(42);
   const seats = [addrOf(51), addrOf(52), addrOf(53)];
   const url = "https://api.kraken.com/0/public/Time";
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A)], [seats[1], seatAccount(M, B.address)], [seats[2], seatAccount(M, other)]]);
@@ -572,7 +528,7 @@ test("escrow: Accept is offered only for a bet whose evidence and query this pag
   const browser = await chromium.launch();
   try {
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
-    await injectWallet(page, B.file, "B");
+    await injectWallet(page, B, "B");
     await page.goto(`${base}/sol/escrow/`);
     await page.locator("#connect:not([disabled])").click();
     await page.locator("#wallet .addr").waitFor();
@@ -591,7 +547,7 @@ test("escrow: Accept is offered only for a bet whose evidence and query this pag
 test("escrow: a pool reading the page asked for is followed from the chain: FULFILLED, submitted, settled and closed (F6, F12, F3)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
-  const A = walletKey(), B = addrOf(43), owner = addrOf(44);
+  const A = freshKeypair(), B = addrOf(43), owner = addrOf(44);
   const seats = [addrOf(54), addrOf(55), DEV.seat];
   const url = "https://api.kraken.com/0/public/Time", bet = addrOf(66), R = addrOf(67);
   const query = M.es.encodeQuery(M.L, { pointer: "/result/unixtime" });
@@ -602,7 +558,7 @@ test("escrow: a pool reading the page asked for is followed from the chain: FULF
   const browser = await chromium.launch();
   try {
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
-    await injectWallet(page, A.file, "A");
+    await injectWallet(page, A, "A");
     // Where the flow stood when the tab was lost: the request created, nothing since.
     await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [`pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`, JSON.stringify({ route: "pool", request: R, sig: "1".repeat(64), lastValid: 1000 })]);
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
@@ -626,7 +582,7 @@ test("escrow: a pool reading the page asked for is followed from the chain: FULF
 test("escrow: the bridge's reading stays open until the bet has it, then the bridge settles and closes it (F9)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
-  const A = walletKey(), B = addrOf(45), requester = addrOf(46);
+  const A = freshKeypair(), B = addrOf(45), requester = addrOf(46);
   const seats = [addrOf(56), addrOf(57), addrOf(58)];
   const url = "https://api.example.com/v1/price", bet = addrOf(68), R = addrOf(69);
   const query = M.es.encodeQuery(M.L, { pointer: "/data/0/price" });
@@ -655,7 +611,7 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
       if (u.pathname === "/v1/jobs/1") return json({ job: 1, state: "done", exit: 0, log: [], result: { request: R, closed: true } });
       return r.fulfill({ status: 404, body: "{}" });
     });
-    await injectWallet(page, A.file, "A");
+    await injectWallet(page, A, "A");
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
     await page.locator("#connect:not([disabled])").click();
     const panel = page.locator(".card", { hasText: "Your own prover, through pqtlsn bridge" });
@@ -678,7 +634,7 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
 test("watchtower: two prerecorded seats and quorum 1 count one reading per entry, and Seal follows; an empty prefunded reading is no reading (F7, F8)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
-  const A = walletKey();
+  const A = freshKeypair();
   const subject = addrOf(70), pd = M.b58encode((await M.pda([M.b58decode(subject)], LOADER))[0]);
   const lockText = '[[package]]\nname = "itoa"\nversion = "1.0.19"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"\n';
   const e0 = M.lf.parseLock(lockText).entries[0];
@@ -701,7 +657,7 @@ test("watchtower: two prerecorded seats and quorum 1 count one reading per entry
   const browser = await chromium.launch();
   try {
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
-    await injectWallet(page, A.file, "A");
+    await injectWallet(page, A, "A");
     await page.goto(`${base}/sol/watchtower/`);
     await page.locator("#connect:not([disabled])").click();
     await page.locator("#wallet .addr").waitFor();

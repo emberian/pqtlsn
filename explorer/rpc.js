@@ -74,9 +74,10 @@ export class Rpc {
     return now != null && now - e.slot <= maxAgeSlots;
   }
 
-  /** One JSON-RPC call through the queue, or its cached answer. `immutable`: kept for the session.
-   *  Otherwise kept until the chain is `maxAgeSlots` past the slot it was read at; `slotOf(result)`
-   *  names that slot (an answer's context), else the estimated slot when it was read. */
+  /** One JSON-RPC call through the queue, or its cached answer. `immutable`: kept for the session
+   *  (an empty answer is not: a transaction not found yet may be found later). Otherwise kept
+   *  until the chain is `maxAgeSlots` past the slot it was read at; `slotOf(result)` names that
+   *  slot (an answer's context), else the estimated slot when it was read. */
   call(method, params = [], { immutable = false, maxAgeSlots = this.maxAgeSlots, slotOf = null } = {}) {
     if (!READS.has(method)) throw new Error(`${method} is not a read this explorer makes`);
     const k = method + JSON.stringify(params);
@@ -87,7 +88,7 @@ export class Rpc {
     const p = (this.queue = this.queue.then(run, run)).then((v) => {
       const s = slotOf ? slotOf(v) : null;
       if (s) this.learn(s);
-      this.save(k, { v, slot: immutable ? null : s || this.slotNow() || 0 });
+      this.save(k, { v, slot: immutable && v != null ? null : s || this.slotNow() || 0 });
       return v;
     }).finally(() => this.inflight.delete(k));
     this.inflight.set(k, p);
