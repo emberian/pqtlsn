@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 pub enum Cmd {
     /// Start a validator with sol-pqtlsn and its applications deployed, fund a payer with SOL and
     /// DREGG, create and start a seat, and write the profile (`local` unless --profile).
-    Up(UpArgs),
+    Up(Box<UpArgs>),
     /// Stop what `local up` started (by its PID files) and keep the ledger.
     Down,
 }
@@ -43,6 +43,11 @@ pub struct UpArgs {
     /// Start no seat.
     #[arg(long)]
     pub no_seat: bool,
+    /// Where the DREGG-shaped mint is placed (default: mainnet's address, which the default build
+    /// of the program pins). A build with another `SOL_PQTLSN_DREGG_MINT` (the attest-test-root
+    /// build, which refuses mainnet's) names its mint here.
+    #[arg(long)]
+    pub mint: Option<String>,
     /// A base program build to load in place of the programs directory's, at the id `--base-id`
     /// names: a build with no keypair (the `attest-test-root` build, which runs only at
     /// `TEST_ROOT_PROGRAM`). The applications that pin the base program must pin this id.
@@ -211,7 +216,7 @@ fn up(g: &Global, a: &UpArgs, out: &mut Out) -> Res<()> {
     // A DREGG-shaped mint at mainnet's address (the program's default build pins it; a local
     // validator is the only place such an account is made), the payer's associated account, and
     // the builders' account the program's build names.
-    let mint = crate::net::addr("mint", pqtlsn_sol_wire::cluster::MAINNET.mint)?;
+    let mint = crate::net::addr("--mint", a.mint.as_deref().unwrap_or(pqtlsn_sol_wire::cluster::MAINNET.mint))?;
     let builder = crate::net::addr("builder", pqtlsn_sol_wire::cluster::MAINNET.builder)?;
     let token_program = crate::net::addr("token", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")?;
     let accounts = dir.join("accounts");
@@ -310,6 +315,7 @@ fn up(g: &Global, a: &UpArgs, out: &mut Out) -> Res<()> {
     };
     let g = Global { profile: Some(name.clone()), keypair: Some(keypair_path), ..g.clone() };
     let mut p = super::init::profile_of(&g, &init, &name, true)?;
+    p.mint = b58(&mint);
     p.local = Some(profile::Local { dir: dir.clone(), rpc_port: a.rpc_port });
     // A reset ledger has none of the old seats.
     let path = g.profiles_path();

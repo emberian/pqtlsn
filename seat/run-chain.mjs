@@ -226,7 +226,10 @@ try {
     named = /^seat (\S+) created/m.exec(sh("seat-create-other", S, ["seat", "create", "--name", "other", "--listen", `127.0.0.1:${OTHER}`, "--server", host]))[1];
     result.other_seat = named;
   }
-  await relaySeat(profiles, "local", seatName, named, `127.0.0.1:${RELAY_PROVERS}`, join(dir, "relay.hex"));
+  // Refuting, the tab is refused at its first hello, and the prover waits on for the seat the
+  // request names (review V4: a far end with another key cannot end the session); that wait is
+  // the entry's relay_wait_s, short here since the named seat never comes.
+  await relaySeat(profiles, "local", seatName, named, `127.0.0.1:${RELAY_PROVERS}`, join(dir, "relay.hex"), otherSeat ? 20 : null);
   result.combination = `${rowName(row)} | ${engine} | browser over ${transport} through a relay`;
   const ask = await bg("ask", S, ["--yes", "--json", "ask", url, "--pointer", pointer, "--type", "number", "--seat", seatName, "--engine", engine,
     ...(check === "off" ? [] : ["--check", CHECK_FLAG[check]]), "--keep"]);

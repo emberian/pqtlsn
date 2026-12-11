@@ -26,10 +26,10 @@ export async function pairing(home, profile, name, relayRegistration) {
 
 /** Seat `name` of profile `profile` in `profilesFile`, reached through the relay and nothing else:
  *  an entry `seat create` wrote is replaced (its tcp would win over the relay), any other appended. */
-export async function relaySeat(profilesFile, profile, name, account, relayAt, registrationFile) {
+export async function relaySeat(profilesFile, profile, name, account, relayAt, registrationFile, waitS = null) {
   const t = await readFile(profilesFile, "utf8");
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const block = new RegExp(`\\n\\[${esc(profile)}\\.seats\\.${esc(name)}\\]\\n[^\\[]*`);
-  const entry = `\n[${profile}.seats.${name}]\naccount = "${account}"\nrelay = "${relayAt}"\nrelay_registration = "${registrationFile}"\n`;
+  const entry = `\n[${profile}.seats.${name}]\naccount = "${account}"\nrelay = "${relayAt}"\nrelay_registration = "${registrationFile}"\n${waitS === null ? "" : `relay_wait_s = ${waitS}\n`}`;
   await writeFile(profilesFile, block.test(t) ? t.replace(block, entry) : `${t.trimEnd()}\n${entry}`);
 }

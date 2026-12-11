@@ -246,9 +246,10 @@ impl Reach {
     }
 }
 
-/// How the profile says `seat` is reached (its entry's `tcp`, else its `relay`); a relayed seat's
-/// pairing is kept, and its page fragment written, in `<PQTLSN_SOL_HOME>/<profile>/relay-<name>/`.
-pub fn reach(ctx: &Ctx, seat: &Address, wait: Duration) -> Res<Reach> {
+/// How the profile says `seat` is reached (its entry's `tcp`, else its `relay`, waited on for its
+/// `relay_wait_s`); a relayed seat's pairing is kept, and its page fragment written, in
+/// `<PQTLSN_SOL_HOME>/<profile>/relay-<name>/`.
+pub fn reach(ctx: &Ctx, seat: &Address) -> Res<Reach> {
     let (name, e) = seat_entry(ctx, seat).ok_or_else(|| {
         format!(
             "seat {}: profile \"{}\" has no entry with this account, so nothing says how to reach it: add [{}.seats.<name>] with account = \"{}\" and tcp = \"host:port\" (or relay) to {}",
@@ -272,7 +273,7 @@ pub fn reach(ctx: &Ctx, seat: &Address, wait: Duration) -> Res<Reach> {
                 registration: profile::expand(registration),
                 pairing: Some(dir.join("pairing")),
                 fragment_out: Some(dir.join("fragment")),
-                wait,
+                wait: Duration::from_secs(e.relay_wait_s),
             }))
         }
         (None, None) => Err(format!("seats.{name} says neither tcp nor relay: how this seat is reached")),
@@ -419,7 +420,7 @@ pub fn answer_with(
     let timeout = Duration::from_secs(seat_entry(ctx, &q.seat).map_or(300, |(_, e)| e.chain_timeout_s));
     let reach = match reach_by {
         Some(r) => r,
-        None => reach(ctx, &q.seat, timeout)?,
+        None => reach(ctx, &q.seat)?,
     };
     // The seat's key is the one its account's address opens to: the address the request names,
     // not anything the far end says.

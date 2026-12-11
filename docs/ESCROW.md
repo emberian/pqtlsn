@@ -130,10 +130,13 @@ escrow charges nothing on the stakes.
 **Party B (accepts, holds a seat):**
 1. Its own seat, run by B from an origin B controls: `pqtlsn-sol seat run`, or the seat page in a
    tab B loaded from a copy of the page B checked (docs/PAGE.md). Its owner key is B's key.
-2. `pqtlsn-sol escrow show <bet>` and reads every term: the question (is it the value agreed, at
-   the server agreed, under the key `pqtlsn probe` shows?), the rule and strike, its own seat's
-   address, the neutral seats (are they seats B trusts, run by someone who is neither party?), `q`,
-   the stakes and the times. Then `pqtlsn-sol escrow accept <bet> --terms-hash <the hash it read>`.
+2. `pqtlsn-sol escrow show <bet> --url <the URL it was told>` and reads every term: the question
+   (is it the value agreed, at the server agreed, under the key `pqtlsn probe` shows?), the rule
+   and strike, its own seat's address, the neutral seats (are they seats B trusts, run by someone
+   who is neither party?), `q`, the stakes and the times. A bet stores only its request's template
+   digest, so `--url` (with `--header`/`--data` for anything but a plain GET) is checked against
+   it: B reads the request itself, not a hash. Then `pqtlsn-sol escrow accept <bet> --terms-hash
+   <the hash it read> --url <the same URL>`.
 3. Keeps its seat serving through the window, and answers any request that names it: its seat
    refusing to serve is its right, but then the neutral seats decide.
 4. If the value turns out against B, `pqtlsn-sol escrow concede` ends the bet at once.

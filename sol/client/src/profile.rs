@@ -119,6 +119,12 @@ pub struct Seat {
     /// every session (it turns when the relay's certificates do). Needed with `relay`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_registration: Option<PathBuf>,
+    /// How long a prover waits at the relay for this seat to prove its link key (seconds). A link
+    /// whose far end presents another key is refused at its hello and the prover waits on for the
+    /// seat (review V4: whoever holds the fragment, or the relay itself, must not be able to end
+    /// the session), so this bounds that wait too.
+    #[serde(default = "default_relay_wait_s", skip_serializing_if = "is_default_relay_wait_s")]
+    pub relay_wait_s: u64,
     /// The directory holding this seat's seeds (`link.seed`, `release.seed`, the release key's
     /// journal beside it): present for a seat this machine runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +156,7 @@ impl Default for Seat {
             tcp: None,
             relay: None,
             relay_registration: None,
+            relay_wait_s: default_relay_wait_s(),
             keys: None,
             min_fee: 0,
             serve: None,
@@ -158,6 +165,15 @@ impl Default for Seat {
             attested: None,
         }
     }
+}
+
+const fn default_relay_wait_s() -> u64 {
+    120
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_relay_wait_s(v: &u64) -> bool {
+    *v == default_relay_wait_s()
 }
 
 const fn default_chain_timeout_s() -> u64 {

@@ -79,7 +79,9 @@ relay_registration = "relay.hex"                   # the relay's registration (`
 - `tcp = "host:port"`: a seat daemon. The prover dials it.
 - `relay` with `relay_registration`: a seat in a browser tab reaches this prover through someone else's relay,
   and this prover needs no public address ([The relay](#the-relay), below). `ask` writes the page fragment the
-  tab needs to `$PQTLSN_SOL_HOME/<profile>/relay-<name>/fragment`.
+  tab needs to `$PQTLSN_SOL_HOME/<profile>/relay-<name>/fragment`. `relay_wait_s` (default 120) bounds how
+  long the prover waits there for the seat to prove its key: a far end with another key is refused at its hello
+  and the prover waits on for the named seat, so a request naming a seat that never comes ends after it.
 - A seat in a browser tab that dials this prover over WebTransport: through `pqtlsn-sol prover bridge
   --direct-bind` (below), whose job prints the registration to give the tab.
 

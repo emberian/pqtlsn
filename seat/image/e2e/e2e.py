@@ -26,6 +26,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 HOME = os.path.expanduser("~")
 AGAVE = os.environ.get("AGAVE", "/home/ember/mdpool/pqtlsn/tools/agave-4.5.0-rc.1/solana-release/bin")
+# The mint the attest-test-root build pins (it refuses mainnet's, which a test build must never
+# take): the devnet test mint, as ci.yml's test-root build; `local up --mint` places it.
+TEST_MINT = "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB"
 SBF = os.environ.get("CARGO_BUILD_SBF", f"{HOME}/.local/share/solana/install/active_release/bin/cargo-build-sbf")
 TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO, "target"))
 SOL_TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO, "sol", "target"))
@@ -184,16 +187,17 @@ def build_host():
 
 
 def build_sbf():
-    """The program built with `attest-test-root` (runs at TEST_ROOT_PROGRAM only) and the consumer,
-    both for mainnet's DREGG mint and builders' wallet (the default build), which `local up` makes on
-    its validator. The consumer's id is its keypair's, written beside it."""
+    """The program built with `attest-test-root` (runs at TEST_ROOT_PROGRAM only) for the test mint
+    TEST_MINT (which `local up --mint` places; the builders' wallet stays the default build's), and
+    the consumer built for that base program (SOL_PQTLSN_BASE_PROGRAM). The consumer's id is its
+    keypair's, written beside it."""
     out = os.path.join(W, "bin")
     os.makedirs(out, exist_ok=True)
     e = {"CARGO_TARGET_DIR": os.path.join(W, "sbf-target")}
     sh("build-sbf-program", [SBF, "--manifest-path", "sol/program/Cargo.toml", "--sbf-out-dir", out, "--arch", "v3", "--features", "attest-test-root",
-                             "--", "--ignore-rust-version"], cwd=REPO, extra_env=e)
+                             "--", "--ignore-rust-version"], cwd=REPO, extra_env={**e, "SOL_PQTLSN_DREGG_MINT": TEST_MINT})
     sh("build-sbf-consumer", [SBF, "--manifest-path", "sol/consumer/Cargo.toml", "--sbf-out-dir", out, "--arch", "v3", "--", "--ignore-rust-version"],
-       cwd=REPO, extra_env=e)
+       cwd=REPO, extra_env={**e, "SOL_PQTLSN_BASE_PROGRAM": TEST_ROOT_PROGRAM})
 
 
 def validator(name, rpc):
@@ -202,7 +206,7 @@ def validator(name, rpc):
     DREGG mint, the payer's and the consumer's DREGG accounts; no seat. `local down` stops it."""
     out = json.loads(sh(f"local-up-{name}", [bins()["sol"], "--profile", name, "--keypair", kp("payer"), "--json", "local", "up", "--rpc-port", str(rpc),
                                             "--programs", os.path.join(W, "bin"), "--base-so", os.path.join(W, "bin", "pqtlsn_sol_program.so"),
-                                            "--base-id", REPORT["program"], "--dregg-for", REPORT["consumer_pda"], "--no-seat"]))
+                                            "--base-id", REPORT["program"], "--mint", TEST_MINT, "--dregg-for", REPORT["consumer_pda"], "--no-seat"]))
     url = out["rpc"]
     if out["programs"].get("consumer") != REPORT["consumer"]:
         raise RuntimeError(f"local up deployed the consumer at {out['programs'].get('consumer')}, not {REPORT['consumer']}")

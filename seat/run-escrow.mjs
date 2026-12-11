@@ -172,14 +172,16 @@ try {
     "--max-skew-s", "600", "--accept-slots", "600", "--window-slots", String(WINDOW), "--expiry-slots", "3000"]);
   const BET = field(proposed, "bet");
   result.proposed = proposed;
-  const terms = json(sh("escrow-show", S, ["--json", "escrow", "show", BET])).terms_hash;
-  sh("escrow-accept", S, ["--keypair", "keys/b.json", "escrow", "accept", BET, "--terms-hash", terms]);
+  // B names the URL it is asked about: show and accept check it against the bet's template digest
+  // (a bet stores only the digest), so B agrees to a request it has read, not to a hash.
+  const terms = json(sh("escrow-show", S, ["--json", "escrow", "show", BET, "--url", url])).terms_hash;
+  sh("escrow-accept", S, ["--keypair", "keys/b.json", "--yes", "escrow", "accept", BET, "--terms-hash", terms, "--url", url]);
   const before = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
   result.balances_after_stakes = before;
   log(`bet ${BET} accepted; A ${before.a}, B ${before.b}`);
 
   // 4. A asks the question through B's seat; once it waits at the relay the tab serves and releases.
-  const ask = await bg("escrow-ask", S, ["--yes", "escrow", "ask", BET, "--seat", "b"]);
+  const ask = await bg("escrow-ask", S, ["--yes", "escrow", "ask", BET, "--seat", "b", "--url", url]);
   const written = await waitFor(async () => (await readFile(fragmentFile, "utf8").catch(() => "")).trim(), 120000, "escrow ask at the relay");
   if (written !== fragment) throw new Error(`escrow ask wrote the fragment ${written}, not the one its pairing gives`);
   await page.fill("#registration", `#${fragment}`);
