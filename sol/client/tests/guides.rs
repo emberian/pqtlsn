@@ -155,6 +155,47 @@ fn the_design_s_stock_floor_table_is_the_stock_floors() {
     assert!(text.contains(&format!("costlier), {max_bond} DREGG")), "§10 quotes the default max_bond, {max_bond} DREGG");
 }
 
+/// `text`'s line that starts with `start`, its thousands separators removed.
+fn line_of(text: &str, start: &str) -> String {
+    text.lines().find(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no line starting {start:?}")).replace(',', "")
+}
+
+/// The seat's key and account sizes the docs quote are the wire crate's: a seat process's key
+/// height and its leaves (`jorts::SEAT_HEIGHT`), the seat account at that height and at a browser
+/// tab's (`seat/wasm`'s `TAB_HEIGHT`, 10), and the opening rate DESIGN.md §10 prices a KiB at.
+#[test]
+fn the_docs_quote_the_seat_key_the_seat_account_and_the_opening_rate_the_code_has() {
+    use pqtlsn_sol_wire::{account::seat, fees::cost::OPEN_LAMPORTS_PER_KIB, jorts};
+    const TAB_HEIGHT: usize = 10;
+    let h = jorts::SEAT_HEIGHT;
+    let key = line_of(&doc("docs/RUNNING_A_SEAT.md"), "| Jorts Everyday80 release key");
+    assert!(key.contains(&format!("a key of height {h} has {} one-time leaves", jorts::leaves(h))), "RUNNING_A_SEAT.md: {key}");
+    let design = doc("docs/DESIGN.md").replace(',', "");
+    let sizes = format!("A seat account is `seat::len(HEIGHT)` bytes: {} at a seat process's height {h}, {} at a tab's {TAB_HEIGHT}", seat::len(h), seat::len(TAB_HEIGHT));
+    assert!(design.contains(&sizes), "DESIGN.md: {sizes:?}");
+    let opening = line_of(&doc("docs/DESIGN.md"), "| opening |");
+    assert!(opening.contains(&format!(": {OPEN_LAMPORTS_PER_KIB} lamports a KiB |")), "DESIGN.md §10's opening row: {opening}");
+}
+
+/// Every floor the docs name in prose (a backticked `min_fee…`) is a key of a seat entry and of a
+/// prover section, which refuse a key they do not have: DESIGN.md once named a
+/// `min_prover_fee_on_match` no profile reads.
+#[test]
+fn every_floor_the_docs_name_is_a_profile_key() {
+    let mut named = 0;
+    for path in ["docs/DESIGN.md", "docs/RUNNING_A_SEAT.md", "docs/RUNNING_A_PROVER.md", "README.md"] {
+        let text = doc(path);
+        for key in text.split('`').skip(1).step_by(2).filter(|s| s.starts_with("min_fee") || s.starts_with("min_prover")) {
+            named += 1;
+            assert!(FLOOR_KEYS.contains(&key), "{path} names `{key}`, which is not one of the nine floors");
+            let line = format!("{key} = 1");
+            toml::from_str::<Seat>(&line).unwrap_or_else(|e| panic!("{path}: `{key}` in a seat entry: {e}"));
+            toml::from_str::<Prover>(&line).unwrap_or_else(|e| panic!("{path}: `{key}` in a prover section: {e}"));
+        }
+    }
+    assert!(named > 0, "the docs name floors");
+}
+
 /// The keeper guides quote the default bounty and the account sizes the code computes, and none
 /// of the sizes of the layouts before them.
 #[test]

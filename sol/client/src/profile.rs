@@ -583,6 +583,14 @@ pub struct ProverWarm {
     /// (MLKEM1024) or `mlkem768`. A request to a server that completes no handshake in it runs cold.
     #[serde(default)]
     pub group: WarmGroup,
+    /// The cipher suites of its sessions, in the order it holds them: `aes128`
+    /// (TLS_AES_128_GCM_SHA256, what a checked request declares where its server completes it) and
+    /// `chacha20` (TLS_CHACHA20_POLY1305_SHA256, a server without AES-128-GCM, or a request that
+    /// names it). With each seat a later suite is prepared only while every earlier one is held,
+    /// within `max_mb` and the seat's own caps (a stock seat holds one session per prover key: the
+    /// first suite). A request declaring a suite not listed runs cold.
+    #[serde(default = "default_warm_suites")]
+    pub suites: Vec<WarmSuite>,
 }
 
 impl Default for ProverWarm {
@@ -594,6 +602,7 @@ impl Default for ProverWarm {
             max_request_len: default_warm_max_request_len(),
             requests: default_warm_requests(),
             group: WarmGroup::default(),
+            suites: default_warm_suites(),
         }
     }
 }
@@ -639,6 +648,30 @@ const fn default_warm_max_mb() -> u64 {
 /// four places of the stock attested seat's memory.
 const fn default_warm_max_request_len() -> usize {
     768
+}
+
+/// Both suites the program opens, AES-128-GCM first (a pool request is checked, and a checked
+/// request declares AES-128-GCM where its server completes it: `answer::chain_suites`).
+fn default_warm_suites() -> Vec<WarmSuite> {
+    vec![WarmSuite::Aes128, WarmSuite::Chacha20]
+}
+
+/// A suite of [`ProverWarm::suites`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WarmSuite {
+    Aes128,
+    Chacha20,
+}
+
+impl WarmSuite {
+    #[must_use]
+    pub const fn suite(self) -> pqtlsn_crypto::tls13::CipherSuite {
+        match self {
+            Self::Aes128 => pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256,
+            Self::Chacha20 => pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256,
+        }
+    }
 }
 
 fn default_warm_requests() -> Vec<u8> {

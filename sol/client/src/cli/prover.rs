@@ -361,21 +361,21 @@ fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (Strin
     if w.sessions == 0 || dialed.is_empty() {
         return None;
     }
+    // The suites in the operator's order, each for every count of requests: with each seat the pool
+    // holds a later class only while every earlier one is held (`crate::warm`).
     let classes = w
-        .requests
+        .suites
         .iter()
-        .map(|&requests| crate::warm::Class {
-            engine: pqtlsn_mpc::session::Engine::Authenticated,
-            group: w.group.group(),
-            // What a pool request declares wherever its server completes it (pool requests are
-            // checked, and a checked request declares AES-128-GCM first: `answer::chain_suites`),
-            // and TLS 1.3 makes AES-128-GCM every server's to implement; a request declaring
-            // ChaCha20-Poly1305 (a server without AES-128-GCM) runs cold.
-            suite: pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256,
-            requests,
-            max_request_len: w.max_request_len,
-            // A pool request's answer is public (`policy::Rule::PoolSealed`).
-            release: policy::Answer::Public.release(),
+        .flat_map(|s| {
+            w.requests.iter().map(move |&requests| crate::warm::Class {
+                engine: pqtlsn_mpc::session::Engine::Authenticated,
+                group: w.group.group(),
+                suite: s.suite(),
+                requests,
+                max_request_len: w.max_request_len,
+                // A pool request's answer is public (`policy::Rule::PoolSealed`).
+                release: policy::Answer::Public.release(),
+            })
         })
         .collect();
     let settings =

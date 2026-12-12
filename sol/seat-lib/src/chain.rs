@@ -783,12 +783,11 @@ fn session_fits(reg: &Registration, cfg: &pqtlsn_mpc::session::Config, template:
     Ok(())
 }
 
+const NOT_A_REQUEST: &str = "the session's request is not a request account of the program";
+
 /// The request account `account` as a [`Registration`], read now.
 fn read_request(view: &dyn ChainView, account: &[u8; 32]) -> Result<Registration> {
-    view.account(account)?
-        .as_deref()
-        .and_then(Registration::read)
-        .ok_or(MpcError::Refused("the session's request is not a request account of the program"))
+    view.account(account)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused(NOT_A_REQUEST))
 }
 
 /// One admitted chain-ordered session at a [`ChainSeat`].
@@ -1019,9 +1018,10 @@ pub struct ChainProver {
     pub request: [u8; 32],
     /// The seat account the session runs with: one of the request's seats.
     pub seat: [u8; 32],
-    /// The request account as the last admission read it, with the address it read: the request
-    /// stage holds the session to it ([`session_fits`]) without a read of its own.
-    admitted: Arc<Mutex<Option<([u8; 32], Registration)>>>,
+    /// The request account as the last admission read it (`None`: no request account there), with
+    /// the address it read: the request stage holds the session to it ([`session_fits`]) without a
+    /// read of its own.
+    admitted: Arc<Mutex<Option<([u8; 32], Option<Registration>)>>>,
 }
 
 impl ChainProver {
@@ -1045,8 +1045,9 @@ impl DeferredProver for ChainProver {
         if cfg.context != self.context() {
             return Err(MpcError::Refused("the session's context is not this prover's request's"));
         }
-        // Read here, before the handshake: the request stage only compares (`session_fits`).
-        let reg = read_request(&*self.view, &self.request)?;
+        // Read here, before the handshake: the request stage only compares (`session_fits`). An
+        // account that is not there is the seat's to refuse at the hello, in its words.
+        let reg = self.view.account(&self.request)?.as_deref().and_then(Registration::read);
         *self.admitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((self.request, reg));
         let block = pqtlsn_sol_wire::context::Admission {
             request: self.request,
@@ -1059,7 +1060,8 @@ impl DeferredProver for ChainProver {
     fn request(&self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<()> {
         let admitted = *self.admitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match admitted {
-            Some((at, reg)) if at == self.request => session_fits(&reg, cfg, template, count),
+            Some((at, Some(reg))) if at == self.request => session_fits(&reg, cfg, template, count),
+            Some((at, None)) if at == self.request => Err(MpcError::Refused(NOT_A_REQUEST)),
             _ => Err(MpcError::Protocol("the request stage before this prover's admission")),
         }
     }

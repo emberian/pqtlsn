@@ -47,6 +47,10 @@ pub enum MpcError {
     KeyShareConsumed,
     /// A notary seat refused: wrong statement, second commitment, or no quorum.
     Refused(&'static str),
+    /// A seat's application refused this session until a point of its own clock (`until`: a chain
+    /// slot for sol-pqtlsn), from which the same request is served again
+    /// ([`crate::release::Refusal`]): the verdict and its reason, as the seat sent them.
+    RefusedUntil { verdict: crate::release::Verdict, until: u64 },
     /// Too few or too many wrong shares to reconstruct.
     Reconstruction(&'static str),
     /// The TLS connection or its bytes failed.
@@ -155,6 +159,7 @@ impl core::fmt::Display for MpcError {
             Self::Protocol(m) => write!(f, "protocol misuse: {m}"),
             Self::KeyShareConsumed => f.write_str("the ephemeral key share was already consumed"),
             Self::Refused(m) => write!(f, "refused: {m}"),
+            Self::RefusedUntil { verdict, until } => write!(f, "refused until {until}: {}", verdict.why),
             Self::Reconstruction(m) => write!(f, "reconstruction failed: {m}"),
             Self::Tls(m) => write!(f, "TLS: {m}"),
             Self::Io { what, error, .. } => write!(f, "{what}: {error}"),

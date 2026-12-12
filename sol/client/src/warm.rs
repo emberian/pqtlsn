@@ -169,8 +169,10 @@ struct State {
     held: Vec<Held>,
     /// Preparations running: seat and class.
     filling: Vec<(Address, Class)>,
-    /// Seats that refused or failed: until when they rest, why, and failures in a row.
-    resting: HashMap<Address, (Instant, String, u32)>,
+    /// Seats that refused or failed a class (its place in [`Settings::classes`]): until when that
+    /// class rests at that seat, why, and failures in a row. A seat that refuses a later class (a
+    /// stock seat holds one session per prover key) still prepares the earlier ones.
+    resting: HashMap<(Address, usize), (Instant, String, u32)>,
     events: Vec<Event>,
     /// Whether a server completed a handshake in a group and suite, and when that was learned.
     /// Keyed by host, port, and the group's and suite's code points.
@@ -347,8 +349,16 @@ impl Pool {
             .map(|s| {
                 let held: Vec<&Held> = st.held.iter().filter(|h| h.seat == s.address).collect();
                 let filling = st.filling.iter().filter(|(a, _)| *a == s.address).count();
-                let rest =
-                    st.resting.get(&s.address).filter(|(t, ..)| *t > now).map(|(t, why, _)| format!(", resting {} s ({why})", (*t - now).as_secs()));
+                let rest = st
+                    .resting
+                    .iter()
+                    .filter(|((a, _), (t, ..))| *a == s.address && *t > now)
+                    .map(|((_, i), (t, why, _))| {
+                        let class = self.inner.settings.classes.get(*i).map_or_else(String::new, |c| format!("{}: ", c.suite.name()));
+                        format!(", resting {} s ({class}{why})", (*t - now).as_secs())
+                    })
+                    .collect::<String>();
+                let rest = (!rest.is_empty()).then_some(rest);
                 format!(
                     "seat {}: {} held{}, {filling} preparing{}",
                     b58(&s.address),
@@ -371,7 +381,13 @@ impl Pool {
 /// and a cold session would run (one probe handshake with the server, which the session then does not repeat). A seat that
 /// prepares no session for this prover's key refuses it, and the session runs cold after the
 /// request is created, as it would have.
-pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine: pqtlsn_mpc::session::Engine, out: &crate::out::Out) -> Option<Pool> {
+pub fn prepare_ahead(
+    ctx: &crate::ctx::Ctx,
+    q: &crate::answer::Question,
+    engine: pqtlsn_mpc::session::Engine,
+    named: Option<CipherSuite>,
+    out: &crate::out::Out,
+) -> Option<Pool> {
     // A prepared session makes the response check's material whatever its bind turns out to ask
     // (`pqtlsn_mpc::session::may_check_response`), about 21 MB more each way than an unchecked
     // session makes: over a WAN that costs more than the creation it overlaps saves (measured, the
@@ -382,9 +398,10 @@ pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine:
     let seat = q.seats[0];
     let crate::answer::Reach::Tcp(tcp) = crate::answer::reach(ctx, &seat).ok()? else { return None };
     let roots = crate::answer::server_roots(ctx).ok()?;
-    // The suite the request will declare: the first of `answer::chain_suites` (a checked request's
-    // order) the server completes.
-    let (group, suite) = crate::answer::chain_suites(true).iter().find_map(|s| {
+    // The suite the request will declare: the one named (`--suite`), else the first of
+    // `answer::chain_suites` (a checked request's order) the server completes.
+    let order = named.map_or_else(|| crate::answer::chain_suites(true).to_vec(), |s| vec![s]);
+    let (group, suite) = order.iter().find_map(|s| {
         let choice =
             if *s == CipherSuite::Aes128GcmSha256 { pqtlsn_cli::notarize::SuiteChoice::Aes128 } else { pqtlsn_cli::notarize::SuiteChoice::Chacha20 };
         pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, choice, &roots).ok()
@@ -402,6 +419,19 @@ pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine:
     let view: std::sync::Arc<dyn pqtlsn_sol_seat::chain::ChainView> = ctx.chain.clone();
     out.note(format!("preparing a session with seat {} at {tcp} while the request is created", b58(&seat)));
     Some(Pool::one(view, seed, Seat { address: seat, tcp }, class, q.server()))
+}
+
+/// Which class [`Inner::keep`] prepares next with a seat holding `held`, `preparing` there or
+/// not, with `kept` MiB held and preparing in the whole pool and `resting(i)` whether class `i`
+/// rests at that seat: nothing while a preparation runs there; else the first class short of
+/// [`Settings::sessions`], unless it rests or the memory cannot take it, and then nothing (a later
+/// class waits for every earlier one).
+fn next_class(settings: &Settings, held: &[Class], preparing: bool, kept: u64, resting: impl Fn(usize) -> bool) -> Option<usize> {
+    if preparing {
+        return None;
+    }
+    let (i, class) = settings.classes.iter().enumerate().find(|(_, c)| held.iter().filter(|h| *h == *c).count() < settings.sessions)?;
+    (!resting(i) && kept + class.mib() <= settings.max_mb).then_some(i)
 }
 
 impl Drop for Pool {
@@ -425,24 +455,23 @@ impl Inner {
         st.events.extend(gone.into_iter().map(|seat| Event::Expired { seat }));
     }
 
-    /// One pass of a resident pool: expired sessions dropped, and a preparation started for every
-    /// seat and class short of [`Settings::sessions`], while the memory allows and the seat is not
-    /// resting.
+    /// One pass of a resident pool: expired sessions dropped, and with each seat that prepares
+    /// nothing now, a preparation of the first class (in [`Settings::classes`]' order, the operator's)
+    /// short of [`Settings::sessions`], while the memory allows and that class is not resting
+    /// there. A later class is prepared only while every earlier one is held, so it never takes a
+    /// seat's place (a stock seat holds one session per prover key) from an earlier one.
     fn keep(self: &Arc<Self>) {
         let mut st = self.lock();
         self.expire(&mut st);
         let now = Instant::now();
         for seat in &self.seats {
-            if st.resting.get(&seat.address).is_some_and(|(t, ..)| *t > now) {
-                continue;
-            }
-            for class in &self.settings.classes {
-                let have = st.held.iter().filter(|h| h.seat == seat.address && h.class == *class).count()
-                    + st.filling.iter().filter(|(s, c)| *s == seat.address && c == class).count();
-                let kept: u64 = st.held.iter().map(|h| h.class.mib()).chain(st.filling.iter().map(|(_, c)| c.mib())).sum();
-                if have < self.settings.sessions && kept + class.mib() <= self.settings.max_mb {
-                    self.start(&mut st, seat, *class);
-                }
+            let held: Vec<Class> = st.held.iter().filter(|h| h.seat == seat.address).map(|h| h.class).collect();
+            let preparing = st.filling.iter().any(|(s, _)| *s == seat.address);
+            let kept: u64 = st.held.iter().map(|h| h.class.mib()).chain(st.filling.iter().map(|(_, c)| c.mib())).sum();
+            let resting = |i: usize| st.resting.get(&(seat.address, i)).is_some_and(|(t, ..)| *t > now);
+            if let Some(i) = next_class(&self.settings, &held, preparing, kept, resting) {
+                let class = self.settings.classes[i];
+                self.start(&mut st, seat, class);
             }
         }
     }
@@ -454,6 +483,7 @@ impl Inner {
         let spawned = std::thread::Builder::new().name("pqtlsn-warm-prepare".into()).spawn(move || {
             let started = Instant::now();
             let r = inner.prepare(&seat, class);
+            let at = (seat.address, inner.settings.classes.iter().position(|c| *c == class).unwrap_or(0));
             let mut st = inner.lock();
             if let Some(i) = st.filling.iter().position(|(s, c)| *s == seat.address && *c == class) {
                 st.filling.swap_remove(i);
@@ -463,16 +493,16 @@ impl Inner {
                     let seat_left = session.unbound_for().unwrap_or_default().saturating_sub(MARGIN);
                     let held_for = inner.settings.ttl.map_or(seat_left, |t| t.min(seat_left));
                     let made = Instant::now();
-                    st.resting.remove(&seat.address);
+                    st.resting.remove(&at);
                     st.events.push(Event::Ready { seat: seat.address, class, secs: started.elapsed().as_secs_f64(), held_for });
                     st.held.push(Held { seat: seat.address, link, class, session, made, until: made + held_for });
                 }
                 Ok(_) => {}
                 Err(why) => {
-                    let failures = st.resting.get(&seat.address).map_or(0, |r| r.2) + 1;
+                    let failures = st.resting.get(&at).map_or(0, |r| r.2) + 1;
                     let rest = REST.saturating_mul(1 << (failures - 1).min(5)).min(REST_MAX);
-                    st.events.push(Event::Rests { seat: seat.address, why: why.clone(), rest });
-                    st.resting.insert(seat.address, (Instant::now() + rest, why, failures));
+                    st.events.push(Event::Rests { seat: seat.address, why: format!("{}: {why}", class.suite.name()), rest });
+                    st.resting.insert(at, (Instant::now() + rest, why, failures));
                 }
             }
             inner.changed.notify_all();
@@ -497,5 +527,57 @@ impl Inner {
         )?;
         let session = p.session.into_inner().ok().flatten().ok_or("no session")?;
         Ok((link, session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(suite: CipherSuite) -> Class {
+        Class {
+            engine: Engine::Authenticated,
+            group: NamedGroup::X25519MlKem768,
+            suite,
+            requests: 1,
+            max_request_len: 768,
+            release: pqtlsn_wire::table::Release::Deferred,
+        }
+    }
+
+    fn two_suites(max_mb: u64) -> Settings {
+        Settings {
+            sessions: 1,
+            ttl: None,
+            max_mb,
+            classes: vec![class(CipherSuite::Aes128GcmSha256), class(CipherSuite::ChaCha20Poly1305Sha256)],
+        }
+    }
+
+    /// `[prover.warm] suites` holds its suites in the operator's order: the first while none is
+    /// held, the next only once every earlier one is held, nothing while a preparation runs with
+    /// the seat; a later suite resting at the seat (a stock seat holds one session per prover key
+    /// and refuses the second) never keeps the first from being prepared again once it is taken;
+    /// and a first suite the memory cannot take is not passed over for a later one.
+    #[test]
+    fn the_warm_pool_holds_its_suites_in_order_within_its_memory() {
+        let (aes, chacha) = (class(CipherSuite::Aes128GcmSha256), class(CipherSuite::ChaCha20Poly1305Sha256));
+        let s = two_suites(u64::MAX);
+        let none = |_: usize| false;
+        assert_eq!(next_class(&s, &[], false, 0, none), Some(0), "the first suite first");
+        assert_eq!(next_class(&s, &[], true, 0, none), None, "one preparation with a seat at a time");
+        assert_eq!(next_class(&s, &[aes], false, aes.mib(), none), Some(1), "the next once the first is held");
+        assert_eq!(next_class(&s, &[aes, chacha], false, aes.mib() + chacha.mib(), none), None, "both held");
+        let second_rests = |i: usize| i == 1;
+        assert_eq!(next_class(&s, &[aes], false, aes.mib(), second_rests), None, "the second rests at this seat");
+        assert_eq!(next_class(&s, &[], false, 0, second_rests), Some(0), "the first is taken: prepared again");
+        assert_eq!(next_class(&s, &[chacha], false, chacha.mib(), none), Some(0), "the first, missing, before anything");
+        let first_rests = |i: usize| i == 0;
+        assert_eq!(next_class(&s, &[], false, 0, first_rests), None, "a resting first suite is not passed over");
+        let tight = two_suites(aes.mib() + chacha.mib() - 1);
+        assert_eq!(next_class(&tight, &[aes], false, aes.mib(), none), None, "the second does not fit the memory");
+        let small = two_suites(aes.mib() - 1);
+        assert_eq!(next_class(&small, &[], false, 0, none), None, "nor is the first skipped for want of memory");
+        println!("held session booking, MiB: AES-128-GCM {}, ChaCha20-Poly1305 {}", aes.mib(), chacha.mib());
     }
 }

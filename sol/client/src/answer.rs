@@ -271,7 +271,7 @@ pub fn presented_key(ctx: &Ctx, url: &notarize::HttpsUrl, accepted: &[[u8; 32]])
 /// session's will be.
 pub fn server_key_at(url: &notarize::HttpsUrl, roots: &[Vec<u8>]) -> Res<[u8; 32]> {
     let get = pqtlsn_tls::http::build_get_request(&url.host_header(), "/", &[]).map_err(|e| e.to_string())?;
-    let (n, _) = clear_send_chain(url, &[pqtlsn_mpc::notarize::Request::new(&get, &[])], roots, false)?;
+    let (n, _) = clear_send_chain(url, &[pqtlsn_mpc::notarize::Request::new(&get, &[])], roots, &chain_suites(false))?;
     n.flight
         .certificate_chain
         .first()
@@ -295,17 +295,17 @@ pub const fn chain_suites(checked: bool) -> [pqtlsn_crypto::tls13::CipherSuite; 
     }
 }
 
-/// [`notarize::clear_send`] under the first of [`chain_suites`] the server completes, and that
-/// suite.
+/// [`notarize::clear_send`] under the first of `order` (of [`chain_suites`]) the server completes,
+/// and that suite.
 fn clear_send_chain(
     url: &notarize::HttpsUrl,
     list: &[pqtlsn_mpc::notarize::Request],
     roots: &[Vec<u8>],
-    checked: bool,
+    order: &[pqtlsn_crypto::tls13::CipherSuite],
 ) -> Res<(pqtlsn_mpc::notarize::Notarized, pqtlsn_wire::table::Suite)> {
     use pqtlsn_crypto::tls13::NamedGroup;
     let mut errors = Vec::new();
-    for suite in chain_suites(checked) {
+    for &suite in order {
         match notarize::clear_send(url, list, NamedGroup::X25519MlKem768, suite, roots) {
             Ok(n) => return Ok((n, pqtlsn_wire::table::Suite::from_id(suite.id()).ok_or("a suite with no table value")?)),
             Err(e) => errors.push(format!("{}: {e}", suite.name())),
@@ -379,14 +379,14 @@ impl Probe {
 /// answer's records and bytes, read as a session reads it; under the suite a request `checked` or
 /// not declares ([`chain_suites`]).
 pub fn probe(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Probe> {
-    probe_reading(requests, roots, checked).map(|(p, _)| p)
+    probe_reading(requests, roots, &chain_suites(checked)).map(|(p, _)| p)
 }
 
 /// [`probe`], with the answer's bytes as they came (the HTTP responses, in order).
-fn probe_reading(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<(Probe, Vec<u8>)> {
+fn probe_reading(requests: &[Request], roots: &[Vec<u8>], order: &[pqtlsn_crypto::tls13::CipherSuite]) -> Res<(Probe, Vec<u8>)> {
     let list = notarize::mpc_requests(requests)?;
     let url = &requests[0].url;
-    let (n, suite) = clear_send_chain(url, &list, roots, checked)?;
+    let (n, suite) = clear_send_chain(url, &list, roots, order)?;
     let spki = n
         .flight
         .certificate_chain
@@ -411,12 +411,12 @@ fn probe_reading(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<
 /// [`probe`], refused for a list the server does not answer whole on one connection: a request
 /// made of it would never be answered.
 pub fn probe_list(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Probe> {
-    probe_list_reading(requests, roots, checked).map(|(p, _)| p)
+    probe_list_reading(requests, roots, &chain_suites(checked)).map(|(p, _)| p)
 }
 
 /// [`probe_list`], with the answer's bytes ([`probe_reading`]).
-fn probe_list_reading(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<(Probe, Vec<u8>)> {
-    let (p, answer) = probe_reading(requests, roots, checked)?;
+fn probe_list_reading(requests: &[Request], roots: &[Vec<u8>], order: &[pqtlsn_crypto::tls13::CipherSuite]) -> Res<(Probe, Vec<u8>)> {
+    let (p, answer) = probe_reading(requests, roots, order)?;
     if !p.kept_alive() {
         return Err(format!(
             "{} answered {} of the {} requests whole on one connection{}: it does not keep a connection alive for this list, so no session could answer it",
@@ -683,7 +683,7 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
 /// depend on the request (the registry sentry's `Track` of the artifact the reading is for). A
 /// refused `lead` refuses that transaction, and nothing of it lands.
 pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> Res<Made> {
-    make(ctx, q, lead, None, Kinds::Given, out)
+    make(ctx, q, lead, Suites::Chain, Kinds::Given, out)
 }
 
 /// [`create`], each JSON pointer query of `q` taking its value's kind from the probe's answer, as
@@ -692,7 +692,27 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
 /// where the probe shows none, and said. As the response limit and the server's key come from the
 /// probe unless named.
 pub fn create_kinds_by_probe(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
-    make(ctx, q, &[], None, Kinds::FromProbe, out)
+    make(ctx, q, &[], Suites::Chain, Kinds::FromProbe, out)
+}
+
+/// What `ask` and `request create` make: [`create_kinds_by_probe`] (`kinds_by_probe`, no `--type`)
+/// or [`create`], under `suite` where the user names one (`--suite`): the probe then tries that
+/// suite alone, and a server that does not complete it refuses the request before anything is
+/// signed; `None`, the first of [`chain_suites`] the server completes.
+pub fn create_asked(ctx: &Ctx, q: &Question, suite: Option<pqtlsn_crypto::tls13::CipherSuite>, kinds_by_probe: bool, out: &Out) -> Res<Made> {
+    let kinds = if kinds_by_probe { Kinds::FromProbe } else { Kinds::Given };
+    make(ctx, q, &[], suite.map_or(Suites::Chain, Suites::Only), kinds, out)
+}
+
+/// How a request's suite is chosen ([`make`]).
+#[derive(Clone, Copy)]
+enum Suites {
+    /// The first of [`chain_suites`] the probe completes.
+    Chain,
+    /// This one, the probe completing it, or the request is refused.
+    Only(pqtlsn_crypto::tls13::CipherSuite),
+    /// This one, without the probe ([`create_declared`]).
+    Declared(pqtlsn_wire::table::Suite),
 }
 
 /// [`create`] without the probe: the request declares `suite`, the server key `q` names (it must
@@ -701,12 +721,12 @@ pub fn create_kinds_by_probe(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
 /// which the program cannot tell from any other request: a server may answer the probe well and
 /// the session badly, and then only the session's own rules stand between it and a commitment.
 pub fn create_declared(ctx: &Ctx, q: &Question, suite: pqtlsn_wire::table::Suite, out: &Out) -> Res<Made> {
-    make(ctx, q, &[], Some(suite), Kinds::Given, out)
+    make(ctx, q, &[], Suites::Declared(suite), Kinds::Given, out)
 }
 
-/// [`create_with`], under `declared` without the probe ([`create_declared`]) or, `None`, under the
-/// suite the probe completes, its queries' kinds as `kinds` says (against the probe's answer).
-fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_wire::table::Suite>, kinds: Kinds, out: &Out) -> Res<Made> {
+/// [`create_with`], under the suite `suites` chooses ([`Suites`]), its queries' kinds as `kinds`
+/// says (against the probe's answer).
+fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], suites: Suites, kinds: Kinds, out: &Out) -> Res<Made> {
     if q.seats.is_empty() || q.seats.len() > rq::MAX_SEATS {
         return Err(format!("a request lists 1 to {} seats, not {}", rq::MAX_SEATS, q.seats.len()));
     }
@@ -755,10 +775,18 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
     // for a checked request), its check and limits (unless named) come from what it answers, and
     // a list must be answered whole on one connection.
     let checked = q.check.map_or(q.pool.is_some(), |c| c != Check::Off);
-    let (suite, probed, query) = if let Some(s) = declared {
+    let order = match suites {
+        Suites::Declared(_) => Vec::new(),
+        Suites::Chain => chain_suites(checked).to_vec(),
+        Suites::Only(s) => vec![s],
+    };
+    let (suite, probed, query) = if let Suites::Declared(s) = suites {
         (s, None, q.query.clone())
     } else {
-        let (p, answer) = probe_list_reading(&q.requests, &server_roots(ctx)?, checked)?;
+        let (p, answer) = probe_list_reading(&q.requests, &server_roots(ctx)?, &order).map_err(|e| match suites {
+            Suites::Only(s) => format!("--suite {}: {e}", s.name()),
+            _ => e,
+        })?;
         out.note(format!(
             "{host} answered {} request{} under {} in {} records, {} B, ending {}",
             p.requests,

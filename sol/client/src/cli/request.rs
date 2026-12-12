@@ -107,6 +107,12 @@ pub struct CreateArgs {
     /// sends it once to see), else `tags`; a self-proving request `none`.
     #[arg(long, value_enum)]
     pub check: Option<Check>,
+    /// The cipher suite the request declares and its session runs: `aes128` (TLS_AES_128_GCM_SHA256)
+    /// or `chacha20` (TLS_CHACHA20_POLY1305_SHA256), refused if the server does not complete a
+    /// handshake in it. Default: the first the server completes, AES-128-GCM first for a checked
+    /// request (its check costs less), ChaCha20-Poly1305 first otherwise.
+    #[arg(long, value_enum)]
+    pub suite: Option<Suite>,
 }
 
 /// `--response-limit RECORDS:BYTES`, each from 1 to the largest the program takes.
@@ -129,6 +135,25 @@ pub enum Check {
     Tags,
     /// The tags, and the response ends in close_notify.
     TagsClose,
+}
+
+/// `--suite`: one of the suites the program opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Suite {
+    /// TLS_AES_128_GCM_SHA256.
+    Aes128,
+    /// TLS_CHACHA20_POLY1305_SHA256.
+    Chacha20,
+}
+
+impl Suite {
+    #[must_use]
+    pub const fn suite(self) -> pqtlsn_crypto::tls13::CipherSuite {
+        match self {
+            Self::Aes128 => pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256,
+            Self::Chacha20 => pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256,
+        }
+    }
 }
 
 impl Check {
@@ -255,7 +280,7 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
     }
     ctx.confirm(q.confirmation())?;
     // Without --type the probe's answer says the value's kind, as it says the response limit.
-    let made = if a.query.value_type.is_some() { crate::answer::create(ctx, &q, out)? } else { crate::answer::create_kinds_by_probe(ctx, &q, out)? };
+    let made = crate::answer::create_asked(ctx, &q, a.suite.map(Suite::suite), a.query.value_type.is_none(), out)?;
     let fees = if a.pool {
         format!("prover {} DREGG, seat {} DREGG", dregg(made.prover_fee), dregg(made.seat_fee))
     } else {

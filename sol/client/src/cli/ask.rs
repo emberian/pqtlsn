@@ -72,6 +72,12 @@ pub struct Args {
     /// once; otherwise the request is settled and kept, its buffer left for the recipient.
     #[arg(long, value_parser = |s: &str| crate::net::addr("--sealed-to", s), conflicts_with = "existing")]
     pub sealed_to: Option<[u8; 32]>,
+    /// The cipher suite the request declares and its session runs: `aes128` (TLS_AES_128_GCM_SHA256)
+    /// or `chacha20` (TLS_CHACHA20_POLY1305_SHA256), refused if the server does not complete a
+    /// handshake in it. Default: the first the server completes, AES-128-GCM first for a checked
+    /// request (its check costs less), ChaCha20-Poly1305 first otherwise.
+    #[arg(long, value_enum, conflicts_with = "existing")]
+    pub suite: Option<super::request::Suite>,
 }
 
 fn parse_spki(s: &str) -> Result<[u8; 32], String> {
@@ -118,12 +124,13 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     ctx.confirm(q.confirmation())?;
     // A new request's session is prepared with its first seat while the request is created: its
     // links, base OTs, preprocessing and key share need no request.
-    let warm = if existing.is_none() { crate::warm::prepare_ahead(&ctx, &q, a.engine.engine(), out) } else { None };
+    let suite = a.suite.map(super::request::Suite::suite);
+    let warm = if existing.is_none() { crate::warm::prepare_ahead(&ctx, &q, a.engine.engine(), suite, out) } else { None };
     let (req, seat_fee) = match &existing {
         Some((r, d)) => (*r, u64_at(d, rq::SEAT_FEE)),
         None => {
             // Without --type the probe's answer says the value's kind, as it says the limit.
-            let made = if a.query.value_type.is_some() { answer::create(&ctx, &q, out)? } else { answer::create_kinds_by_probe(&ctx, &q, out)? };
+            let made = answer::create_asked(&ctx, &q, suite, a.query.value_type.is_none(), out)?;
             (made.request, made.seat_fee)
         }
     };

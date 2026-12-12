@@ -42,6 +42,23 @@ pub struct Verdict {
     pub why: &'static str,
 }
 
+/// An application's refusal of a session ([`DeferredSeat::admit`], or [`SeatHold::endorse`] as
+/// [`MpcError::RefusedUntil`]): its verdict and, where the refusal lasts only until a point of the
+/// application's own clock (a chain slot for sol-pqtlsn), that point, which the seat sends the
+/// prover with the verdict ([`crate::remote`]: the verdict's name, a zero byte and `until` as eight
+/// little-endian bytes) and the prover's application is told ([`DeferredProver::refused_until`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub verdict: Verdict,
+    pub until: Option<u64>,
+}
+
+impl From<Verdict> for Refusal {
+    fn from(verdict: Verdict) -> Self {
+        Self { verdict, until: None }
+    }
+}
+
 /// The refusal of a deferred session by a side that holds no rule for it.
 pub const NOT_SERVED: Verdict =
     Verdict { name: "deferred release not served", why: "the notary holds no application rule for deferred release, so it cannot release that way" };
@@ -81,7 +98,7 @@ pub trait DeferredSeat: Send + Sync {
     /// [`crate::session::SessionParty::link`] for a seat in the prover's process, and by the bind
     /// of a prepared session. Returns the session's hold and the key its cost is charged to
     /// (`None`: the prover's ML-DSA key).
-    fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict>;
+    fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Refusal>;
     /// Whether a prepared session (no context yet) is held for this prover key; `None`: no opinion.
     fn prepares_for(&self, prover_key: &[u8; 32]) -> Option<bool>;
     /// Every verdict [`Self::admit`] returns, for a prover's report of a seat's refusal.
@@ -116,6 +133,14 @@ pub trait SeatHold: Send {
     fn release(&mut self, message: &[u8], masked: &[u8]) -> Result<()>;
     /// The longest [`Self::committed`] waits.
     fn wait(&self) -> Duration;
+    /// Hello puzzle bits this session pays beyond the seat's own
+    /// ([`crate::remote::NotaryLimits::puzzle_bits`], or what its prepared session paid), asked
+    /// once the admission has named what the session is for and before the seat's `go` (or its
+    /// `bound`): an application that serves several sessions for one thing at once makes the later
+    /// ones dearer. Default none.
+    fn extra_puzzle_bits(&self) -> u8 {
+        0
+    }
 }
 
 /// The prover's side of a deferred release.
@@ -137,6 +162,11 @@ pub trait DeferredProver: Send + Sync {
     /// The verdicts of the seats this prover's application admits at (as
     /// [`DeferredSeat::verdicts`]), for its report of a refusal.
     fn verdicts(&self) -> &'static [Verdict];
+    /// The seat refused this session with `verdict` until `until` of its application's clock
+    /// ([`Refusal`]), at its hello, its bind or in place of its endorsement: the session ends with
+    /// [`MpcError::RefusedUntil`], and this tells the application when to come back. Default:
+    /// nothing kept.
+    fn refused_until(&self, _verdict: &Verdict, _until: u64) {}
 }
 
 impl std::fmt::Debug for dyn DeferredSeat {
@@ -233,16 +263,16 @@ pub struct LedgerSeat {
 }
 
 impl DeferredSeat for LedgerSeat {
-    fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
+    fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Refusal> {
         let context = a.cfg.context;
         if self.ledger.entry(&context).is_none() {
-            return Err(LEDGER_VERDICTS[0]);
+            return Err(LEDGER_VERDICTS[0].into());
         }
         if a.proof != Ledger::admission(&context, a.sid) {
-            return Err(LEDGER_VERDICTS[1]);
+            return Err(LEDGER_VERDICTS[1].into());
         }
         if self.provers.as_ref().is_some_and(|p| !p.contains(a.prover_key)) {
-            return Err(LEDGER_VERDICTS[2]);
+            return Err(LEDGER_VERDICTS[2].into());
         }
         Ok((Box::new(LedgerHold { ledger: self.ledger.clone(), context, limit: None, endorsed: None, committed: None, released: false }), None))
     }

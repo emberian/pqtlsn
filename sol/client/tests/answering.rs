@@ -2054,9 +2054,9 @@ fn a_self_request_runs_on_the_session_prepared_while_it_was_created() {
     let c = ctx(w, "warmself");
     let out = Out::new(true);
     let unchecked = question(w.closing, vec![seat], false, None);
-    assert!(warm::prepare_ahead(&c, &unchecked, pqtlsn_mpc::session::Engine::Authenticated, &out).is_none());
+    assert!(warm::prepare_ahead(&c, &unchecked, pqtlsn_mpc::session::Engine::Authenticated, None, &out).is_none());
     let q = question(w.closing, vec![seat], false, Some(Check::TagsAndClose));
-    let pool = warm::prepare_ahead(&c, &q, pqtlsn_mpc::session::Engine::Authenticated, &out).expect("a daemon seat it dials");
+    let pool = warm::prepare_ahead(&c, &q, pqtlsn_mpc::session::Engine::Authenticated, None, &out).expect("a daemon seat it dials");
     let req = answer::create(&c, &q, &out).unwrap().request;
     let ans = answer::attempt(&c, &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, Some(Finish::Requester), Some(&pool), &out)
         .and_then(|o| o.answered(&req))

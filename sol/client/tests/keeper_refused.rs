@@ -54,6 +54,8 @@ struct World {
     /// The stand-in that answers with `close_notify`, and the one that keeps a connection alive.
     closing: u16,
     kept: u16,
+    /// A stand-in that completes a handshake in either suite (the others take ChaCha20-Poly1305 only).
+    both: u16,
 }
 
 fn free_port() -> u16 {
@@ -111,6 +113,13 @@ fn world() -> &'static World {
             std::thread::spawn(move || support::server::serve_forever_shaped(l, pki, g, s, shape));
             port
         };
+        let both = {
+            let pki = support::server::pki_from_der(pki.root_der.clone(), pki.leaf_der().to_vec(), &key_der);
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || support::server::serve_forever_any_suite(l, pki, g, Arc::new(|| RESPONSE.to_vec())));
+            port
+        };
         let mut text = String::from("default = \"keeper\"\n");
         for party in PARTIES {
             let kp = dir.join(format!("{party}.json"));
@@ -134,7 +143,7 @@ fn world() -> &'static World {
         std::fs::write(&profiles, text).unwrap();
         let builder = pqtlsn_sol_wire::base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes());
         v.svm.lock().unwrap().set_account(pqtlsn_sol_client::associated_token(&builder, &DREGG_MINT_MAINNET), token_account(&builder, 0)).unwrap();
-        let mut w = World { v, profiles, busy: [0; 32], closing, kept };
+        let mut w = World { v, profiles, busy: [0; 32], closing, kept, both };
         // The seat, made by `seat create`'s code; it serves no session at all (`max_sessions = 0`):
         // every hello it reaches its admission with is refused as busy.
         let port = free_port();
@@ -324,4 +333,34 @@ fn request_create_takes_the_values_kind_from_its_probe() {
     };
     assert_eq!(kind(&create("creator", &[])), pqtlsn_sol_extract::TYPE_STRING, "the probe's answer holds a string there");
     assert_eq!(kind(&create("typed", &["--type", "number"])), pqtlsn_sol_extract::TYPE_NUMBER, "as named");
+}
+
+/// `request create --suite`: a checked request to a server that completes both suites declares
+/// AES-128-GCM by default (its check costs less) and ChaCha20-Poly1305 when named; naming a suite
+/// the server does not complete (the ChaCha20-only stand-in, AES-128-GCM) refuses the request
+/// before anything is signed. The suite is the account's (`rq::SUITE`), which the session runs.
+#[test]
+fn request_create_declares_the_suite_named_or_refuses_it() {
+    let w = world();
+    let _g = support::serial();
+    let create = |port: u16, extra: &[&str]| -> Res<Address> {
+        let url = format!("https://{}:{}/v1/owner", support::HOST, port);
+        let to = format!("127.0.0.1:{port}");
+        let mut args = vec!["pqtlsn-sol", "request", "create", &url, "--connect-to", &to, "--pointer", "/data/owner", "--seat", "busy", "--check", "tags"];
+        args.extend_from_slice(extra);
+        let c = <cli::Cli as clap::Parser>::try_parse_from(args).unwrap();
+        let cli::Cmd::Request(cmd) = c.cmd else { unreachable!() };
+        let mut out = Out::new(true);
+        cli::request::run(&global(w, "creator"), cmd, &mut out)?;
+        Ok(pqtlsn_sol_client::net::addr("request", out.field("request").unwrap().as_str().unwrap()).unwrap())
+    };
+    let suite = |req: &Address| w.v.data(req).unwrap()[rq::SUITE];
+    assert_eq!(suite(&create(w.both, &[]).unwrap()), rq::SUITE_AES_128_GCM, "a checked request's default");
+    assert_eq!(suite(&create(w.both, &["--suite", "chacha20"]).unwrap()), rq::SUITE_CHACHA20_POLY1305, "as named");
+    assert_eq!(suite(&create(w.both, &["--suite", "aes128"]).unwrap()), rq::SUITE_AES_128_GCM, "as named");
+    let me = ctx(w, "creator").keypair().unwrap().address();
+    let mine = requests_of(w, &me);
+    let why = create(w.closing, &["--suite", "aes128"]).unwrap_err();
+    assert!(why.contains("--suite"), "{why}");
+    assert_eq!(requests_of(w, &me), mine, "nothing was created");
 }

@@ -124,6 +124,47 @@ pub fn serve_forever_updated(
     serve_each(listener, pki, group, suite, response, |http| Shape::Updated { http, updates: 1, stale: false });
 }
 
+/// [`serve_forever_with`] by a server that completes a handshake in any of the three suites: each
+/// connection's in the first of AES-128-GCM, ChaCha20-Poly1305 and AES-256-GCM its client offers
+/// (a server offering both suites the program opens, as most do).
+pub fn serve_forever_any_suite(listener: TcpListener, pki: TestPki, group: NamedGroup, response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>) {
+    let pki = std::sync::Arc::new(pki);
+    for conn in listener.incoming() {
+        let Ok(mut s) = conn else { continue };
+        let (pki, response) = (pki.clone(), response.clone());
+        std::thread::spawn(move || {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+            let Some(suite) = offered_suite(&s) else { return };
+            let http = response();
+            let _ = run(&mut s, &pki, group, suite, ServerFault::None, Shape::Bytes(&http), &mut Seen::default());
+        });
+    }
+}
+
+/// The suite a server taking any of the three answers the ClientHello waiting on `s` in, read
+/// without consuming it.
+fn offered_suite(s: &TcpStream) -> Option<CipherSuite> {
+    let mut head = [0u8; 5];
+    let len = loop {
+        match s.peek(&mut head) {
+            Ok(5) => break 5 + usize::from(u16::from_be_bytes([head[3], head[4]])),
+            Ok(0) | Err(_) => return None,
+            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    };
+    let mut rec = vec![0u8; len];
+    loop {
+        match s.peek(&mut rec) {
+            Ok(n) if n == len => break,
+            Ok(0) | Err(_) => return None,
+            Ok(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    let body = parse_handshake_message(&rec[5..], HS_CLIENT_HELLO).ok()?;
+    let offered = parse_client_hello_body(body).ok()?.cipher_suites;
+    [CipherSuite::Aes128GcmSha256, CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes256GcmSha384].into_iter().find(|c| offered.contains(&c.id()))
+}
+
 fn serve_each(
     listener: TcpListener,
     pki: TestPki,
