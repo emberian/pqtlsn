@@ -123,6 +123,10 @@ test("watchtower: the devnet attestation, every reader check made in the browser
     save();
     // The verdict leads, in words, before anything is opened.
     assert.match(await text(page, `#att-${ATTESTATION} .verdict`), /^COMPLETE · 12 of 12 entries checked · 2 flags$/);
+    // A program with several attestations: the newest in full, each older one folded to its verdict line.
+    const cards = await page.locator("#view > .card").evaluateAll((l) => l.map((c) => [c.tagName, c.open ?? null, c.querySelector(".verdict")?.innerText]));
+    assert.equal(cards[0][0], "DIV", "the newest is shown in full");
+    for (const [tag, open, line] of cards.slice(1)) { assert.equal(tag, "DETAILS"); assert.equal(open, false, "older ones start closed"); assert.match(line, /^[A-Z]+ · \d+ of \d+ entries checked( · \d+ flags?)? · created /); }
     const t = await allText(page, `#att-${ATTESTATION}`);
     assert.match(t, /COMPLETE/);
     assert.match(t, /recomputed here from the posted entries: equal/);
@@ -416,7 +420,7 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
 
 const DEV = { sol: "aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS", escrow: "FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd", sentry: "BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL",
   lockfile: "sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW", mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
-  seat: "ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
+  seat: "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
 const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", LOADER = "BPFLoaderUpgradeab1e11111111111111111111111", SYSTEM = "11111111111111111111111111111111";
 const SLOT = 400_000_000;
 const addrOf = (n) => b58(new Uint8Array(32).fill(n));
