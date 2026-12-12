@@ -10,6 +10,18 @@
   :root { --fg: #1b1b1b; --dim: #666; --line: #ddd; --ok: #0a7a2f; --bad: #b3261e; --warn: #8a5a00; --hl: #fff2a8; --bg2: #f6f6f4; }
   @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --line: #333; --ok: #5fd07f; --bad: #ff7b72; --warn: #e3b341; --hl: #5c4d00; --bg2: #1d1d1d; } body { background: #121212; } a { color: #8ab4f8; } }
   body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg); margin: 0 auto; padding: 0.8em; max-width: 72em; }
+  /* Form controls from the page's own colours, in both schemes (native pickers follow color-scheme). */
+  :root { color-scheme: light dark; --bg: #fff; --field: #fbfbfa; --button: #efefec; --edge: #8a8a8a; --focus: #1a5fb4; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121212; --field: #1d1d1d; --button: #2a2a2a; --edge: #6e6e6e; --focus: #8ab4f8; } }
+  body { background: var(--bg); color: var(--fg); }
+  input, select, textarea, button { color: var(--fg); background-color: var(--field); border: 1px solid var(--edge); border-radius: 2px; }
+  button { background-color: var(--button); cursor: pointer; } button:hover:not(:disabled) { border-color: var(--fg); }
+  input::placeholder, textarea::placeholder { color: var(--dim); opacity: 1; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  button:disabled, input:disabled, select:disabled, textarea:disabled { color: var(--dim); border-style: dashed; cursor: not-allowed; }
+  input[type=checkbox], input[type=radio] { accent-color: var(--focus); }
+  input[type=file] { border: none; background: none; padding: 0; }
+  ::file-selector-button { font: inherit; color: var(--fg); background: var(--button); border: 1px solid var(--edge); border-radius: 2px; padding: 0.2em 0.5em; cursor: pointer; }
   h1 { font-size: 1.25em; margin: 0.2em 0; } h2 { font-size: 1.1em; margin-top: 1.6em; border-bottom: 1px solid var(--line); } h3 { font-size: 1em; margin-bottom: 0.3em; }
   nav a { margin-right: 0.9em; white-space: nowrap; } nav { margin: 0.4em 0; display: flex; flex-wrap: wrap; row-gap: 0.2em; }
   .bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: end; margin: 0.5em 0; }

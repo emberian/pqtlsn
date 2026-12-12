@@ -379,6 +379,11 @@ impl Probe {
 /// answer's records and bytes, read as a session reads it; under the suite a request `checked` or
 /// not declares ([`chain_suites`]).
 pub fn probe(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Probe> {
+    probe_reading(requests, roots, checked).map(|(p, _)| p)
+}
+
+/// [`probe`], with the answer's bytes as they came (the HTTP responses, in order).
+fn probe_reading(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<(Probe, Vec<u8>)> {
     let list = notarize::mpc_requests(requests)?;
     let url = &requests[0].url;
     let (n, suite) = clear_send_chain(url, &list, roots, checked)?;
@@ -391,7 +396,7 @@ pub fn probe(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Prob
     let methods: Vec<&str> = requests.iter().map(|r| if r.data.is_some() { "POST" } else { "GET" }).collect();
     let responses = pqtlsn_tls::http::completeness_each(&n.response_plaintext, &methods)
         .map_or(0, |c| c.iter().take_while(|c| **c == pqtlsn_tls::http::Completeness::Complete).count());
-    Ok(Probe {
+    let p = Probe {
         suite,
         spki,
         close_notify: n.response_close_notify,
@@ -399,13 +404,19 @@ pub fn probe(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Prob
         responses,
         records: n.response_records.len(),
         bytes: n.response_records.iter().map(Vec::len).sum(),
-    })
+    };
+    Ok((p, n.response_plaintext))
 }
 
 /// [`probe`], refused for a list the server does not answer whole on one connection: a request
 /// made of it would never be answered.
 pub fn probe_list(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Probe> {
-    let p = probe(requests, roots, checked)?;
+    probe_list_reading(requests, roots, checked).map(|(p, _)| p)
+}
+
+/// [`probe_list`], with the answer's bytes ([`probe_reading`]).
+fn probe_list_reading(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<(Probe, Vec<u8>)> {
+    let (p, answer) = probe_reading(requests, roots, checked)?;
     if !p.kept_alive() {
         return Err(format!(
             "{} answered {} of the {} requests whole on one connection{}: it does not keep a connection alive for this list, so no session could answer it",
@@ -415,7 +426,100 @@ pub fn probe_list(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res
             if p.close_notify { " and closed" } else { "" }
         ));
     }
-    Ok(p)
+    Ok((p, answer))
+}
+
+/// The JSON kind of the value the JSON pointer query `query` selects in the first HTTP response of
+/// `answer` (a probe's bytes, [`probe_reading`]), as the program's extractor reads it: string,
+/// number or bool (`pqtlsn_sol_extract::TYPE_*`), or the extractor's refusal under every one of
+/// them (`TargetTypeMismatch` for a null).
+pub fn value_kind(answer: &[u8], query: &pqtlsn_sol_extract::Query) -> Result<u8, pqtlsn_sol_extract::Error> {
+    use pqtlsn_sol_extract::{Error, Extractor, TYPE_BOOL, TYPE_NUMBER, TYPE_STRING};
+    let read = |q: &pqtlsn_sol_extract::Query| -> Result<(), Error> {
+        let mut x = Extractor::init(q)?;
+        // The first response alone: a byte at a time up to its end, as the program would stop.
+        for b in answer.chunks(1) {
+            if x.done() {
+                break;
+            }
+            x.feed(q, b)?;
+        }
+        x.finish(q).map(|_| ())
+    };
+    let mut why = Error::TargetTypeMismatch;
+    for kind in [TYPE_STRING, TYPE_NUMBER, TYPE_BOOL] {
+        match read(&pqtlsn_sol_extract::Query { expected_type: kind, ..*query }) {
+            Ok(()) => return Ok(kind),
+            Err(Error::TargetTypeMismatch) => {}
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
+}
+
+/// How a request's queries take the JSON kind of their value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kinds {
+    /// As encoded (named, or a caller's own): a probe that shows another kind is said.
+    Given,
+    /// Each JSON pointer query's from the probe's answer, as the value it selects stands there
+    /// ([`value_kind`]); the encoded kind where the probe shows none.
+    FromProbe,
+}
+
+/// `query` (encoded queries, concatenated) with each JSON pointer query's kind as `kinds` says,
+/// read against the probe's `answer`; what it found said.
+fn kinds_by_probe(query: &[u8], answer: &[u8], kinds: Kinds, out: &Out) -> Res<Vec<u8>> {
+    use pqtlsn_sol_extract::{Query, EXTRACT_JSON};
+    let mut taken = Vec::with_capacity(query.len());
+    for chunk in query.chunks(Query::SIZE) {
+        let Ok(q) = Query::decode(chunk) else {
+            taken.extend_from_slice(chunk);
+            continue;
+        };
+        if q.extract_kind != EXTRACT_JSON {
+            taken.extend_from_slice(chunk);
+            continue;
+        }
+        let what = crate::cli::show::describe_query(&q);
+        let named = kind_name(q.expected_type);
+        let q = match (value_kind(answer, &q), kinds) {
+            (Ok(k), Kinds::FromProbe) => {
+                if k != q.expected_type {
+                    out.note(format!("{what}: the probe's answer holds a {} there: the query takes --type {} from it", kind_name(k), kind_name(k)));
+                }
+                Query { expected_type: k, ..q }
+            }
+            (Ok(k), Kinds::Given) if k != q.expected_type => {
+                out.note(format!(
+                    "{what}: the probe's answer holds a {} there, not the {named} asked: such an answer settles UNANSWERED (--type {} reads it)",
+                    kind_name(k),
+                    kind_name(k)
+                ));
+                q
+            }
+            (Err(e), Kinds::FromProbe) => {
+                out.note(format!(
+                    "{what}: the probe's answer shows no string, number or bool there ({e:?}): the query asks a {named}; name its kind with --type"
+                ));
+                q
+            }
+            _ => q,
+        };
+        taken.extend_from_slice(&q.encode());
+    }
+    Ok(taken)
+}
+
+/// A JSON kind as `--type` names it.
+fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        pqtlsn_sol_extract::TYPE_STRING => "string",
+        pqtlsn_sol_extract::TYPE_NUMBER => "number",
+        pqtlsn_sol_extract::TYPE_BOOL => "bool",
+        pqtlsn_sol_extract::TYPE_NULL => "null",
+        _ => "raw",
+    }
 }
 
 /// The probe a keeper's requests to the server of `requests` go by ([`probe_list`] of the first
@@ -483,6 +587,9 @@ pub struct Made {
     pub prover_fee: u64,
     /// The check it demands (the default resolved).
     pub check: Check,
+    /// Its queries as it names them (each kind taken from the probe where asked,
+    /// [`create_kinds_by_probe`]).
+    pub query: Vec<u8>,
     pub landed: Vec<Landed>,
 }
 
@@ -543,7 +650,16 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
 /// depend on the request (the registry sentry's `Track` of the artifact the reading is for). A
 /// refused `lead` refuses that transaction, and nothing of it lands.
 pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> Res<Made> {
-    make(ctx, q, lead, None, out)
+    make(ctx, q, lead, None, Kinds::Given, out)
+}
+
+/// [`create`], each JSON pointer query of `q` taking its value's kind from the probe's answer, as
+/// the value it selects stands there ([`value_kind`]), in place of the kind it encodes (a default
+/// the caller's user did not name: `ask` and `request create` without `--type`); the kind encoded
+/// where the probe shows none, and said. As the response limit and the server's key come from the
+/// probe unless named.
+pub fn create_kinds_by_probe(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
+    make(ctx, q, &[], None, Kinds::FromProbe, out)
 }
 
 /// [`create`] without the probe: the request declares `suite`, the server key `q` names (it must
@@ -552,12 +668,12 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
 /// which the program cannot tell from any other request: a server may answer the probe well and
 /// the session badly, and then only the session's own rules stand between it and a commitment.
 pub fn create_declared(ctx: &Ctx, q: &Question, suite: pqtlsn_wire::table::Suite, out: &Out) -> Res<Made> {
-    make(ctx, q, &[], Some(suite), out)
+    make(ctx, q, &[], Some(suite), Kinds::Given, out)
 }
 
 /// [`create_with`], under `declared` without the probe ([`create_declared`]) or, `None`, under the
-/// suite the probe completes.
-fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_wire::table::Suite>, out: &Out) -> Res<Made> {
+/// suite the probe completes, its queries' kinds as `kinds` says (against the probe's answer).
+fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_wire::table::Suite>, kinds: Kinds, out: &Out) -> Res<Made> {
     if q.seats.is_empty() || q.seats.len() > rq::MAX_SEATS {
         return Err(format!("a request lists 1 to {} seats, not {}", rq::MAX_SEATS, q.seats.len()));
     }
@@ -606,10 +722,10 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
     // for a checked request), its check and limits (unless named) come from what it answers, and
     // a list must be answered whole on one connection.
     let checked = q.check.map_or(q.pool.is_some(), |c| c != Check::Off);
-    let (suite, probed) = if let Some(s) = declared {
-        (s, None)
+    let (suite, probed, query) = if let Some(s) = declared {
+        (s, None, q.query.clone())
     } else {
-        let p = probe_list(&q.requests, &server_roots(ctx)?, checked)?;
+        let (p, answer) = probe_list_reading(&q.requests, &server_roots(ctx)?, checked)?;
         out.note(format!(
             "{host} answered {} request{} under {} in {} records, {} B, ending {}",
             p.requests,
@@ -619,7 +735,7 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
             p.bytes,
             if p.close_notify { "with close_notify" } else { "without close_notify" },
         ));
-        (p.suite, Some(p))
+        (p.suite, Some(p), kinds_by_probe(&q.query, &answer, kinds, out)?)
     };
     let spki = match (q.spki_sha256, probed) {
         (Some(s), _) => s,
@@ -696,7 +812,7 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
         server_name: q.server().host.as_bytes(),
         template,
         url: url.as_bytes(),
-        query: &q.query,
+        query: &query,
     };
     if let Some(why) = terms.refusal() {
         return Err(why.into());
@@ -731,7 +847,7 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
         ixs.push(create);
         let l = ctx.chain.send("create_request", &ixs, &[&payer])?;
         out.note(l.line());
-        return Ok(Made { request, seat_fee, prover_fee, check, landed: vec![l] });
+        return Ok(Made { request, seat_fee, prover_fee, check, query, landed: vec![l] });
     }
     // The template buffer first, written whole, then `CreateRequest`, which freezes it.
     let rent = ctx.chain.rent_exempt(rq::BUFFER_HEAD + encoded.len())?;
@@ -762,7 +878,7 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
             }
         }
     }
-    Ok(Made { request, seat_fee, prover_fee, check, landed })
+    Ok(Made { request, seat_fee, prover_fee, check, query, landed })
 }
 
 /// The roots the profile checks web servers under (its `server_roots`; none: the Mozilla roots).

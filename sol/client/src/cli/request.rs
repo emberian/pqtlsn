@@ -254,7 +254,8 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
         }
     }
     ctx.confirm(q.confirmation())?;
-    let made = crate::answer::create(ctx, &q, out)?;
+    // Without --type the probe's answer says the value's kind, as it says the response limit.
+    let made = if a.query.value_type.is_some() { crate::answer::create(ctx, &q, out)? } else { crate::answer::create_kinds_by_probe(ctx, &q, out)? };
     let fees = if a.pool {
         format!("prover {} DREGG, seat {} DREGG", dregg(made.prover_fee), dregg(made.seat_fee))
     } else {

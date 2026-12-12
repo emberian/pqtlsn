@@ -4,11 +4,15 @@
 // explorer's queue (one call in flight, cached); a lookup costs at most 5 calls plus one per 100
 // entries (their artifacts at the sentry). Every instruction and the closure are built by
 // ../lib/lockfile.js, checked against the Rust client.
+//
+// The page is a lookup first: one box, then the result (a verdict, the flags, the entries with their
+// evidence folded). Creating is a second path, opened on request, in three steps (the Cargo.lock, the
+// program, the wallet), the terms folded with working defaults.
 
-import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
+import { $, h, kv, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, endpointRow, gate, saveFile } from "../lib/ui.js";
 import { clusterFromQuery, bindEndpoint, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
-import { readLock, pathPackages, manifestName, advisorySummary, entriesDigest, postBatches, postRoom, accountLen as attestationLen, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
-import { decode, owned, b58encode, b58decode, b64decode, hex, eq, utf8, isAddress, acceptWire } from "../explorer/codec.js";
+import { readLock, lockPackages, pathPackages, manifestName, advisorySummary, entriesDigest, postBatches, postRoom, accountLen as attestationLen, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
+import { owned, b58encode, b58decode, b64decode, hex, eq, utf8, isAddress, acceptWire } from "../explorer/codec.js";
 import { artifactOf, sentryOf } from "../explorer/sentry.js";
 import { localKey, SendError, pending, signatureFate, refusals, pda, ata, balance, rentFor, fitsLegacy, withUnitLimit, CU_MAX } from "../solana.js";
 
@@ -23,13 +27,14 @@ const manifests = new Map();
 let generation = 0;
 
 refusals.words = {
-  1: "ACCOUNT: an account is not the one expected", 2: "TERMS: the terms are refused (at most 8 seats and 18 entries over seats, images, platforms and provers, at least one seat or image, images and platforms together or neither, quorum 1 to the listed seats or 8 with an image, a deadline, a watch pool needs a flag bounty and watch slots)",
-  3: "STATE", 4: "NOT_PAYER", 5: "FULL", 6: "ORDER: an entry out of order or not a crates.io name and version", 7: "INDEX", 8: "SENTRY: the sentry, or the artifact, is not the attestation's sentry's",
+  1: "ACCOUNT: an account is not the one expected", 2: "TERMS: the program refuses these terms (at most 8 seats; 18 list entries in all; a seat or an image; images with platforms; quorum 1 to the seats, or to 8 with an image; a deadline)",
+  3: "STATE: the attestation is not in the state this step needs", 4: "NOT_PAYER: only its payer may do this", 5: "FULL: every entry is posted", 6: "ORDER: an entry out of order, or not a crates.io name and version", 7: "INDEX: no such entry",
+  8: "SENTRY: not the attestation's sentry, or not its artifact",
   9: "SUBJECT: the artifact is of another crate and version, or holds no reading", 10: "SEAT: neither a listed seat nor an attested one",
-  11: "COUNTED: that seat, or another identity of its machine, already counted", 12: "NOT_WANTED", 13: "INCOMPLETE: not every entry posted", 14: "NOT_YET", 15: "TOKEN", 16: "PROGRAM: the subject is not an executable program, or its ProgramData is not its own", 17: "LATE",
-  18: "NOTHING_NEW", 19: "KIND", 20: "EVIDENCE: the request is not a reading of this entry under the sentry's terms",
-  21: "IMAGE: an attested seat whose image the attestation does not list", 22: "FLOOR: an attested seat appraised below the attestation's floors", 23: "PROVER: the reading's prover is not one the attestation lists",
-  24: "PLATFORM: an attested seat of a listed image, on a platform the attestation does not list",
+  11: "COUNTED: that seat, or another identity of its machine, already counted", 12: "NOT_WANTED: that entry needs no more readings", 13: "INCOMPLETE: not every entry is posted", 14: "NOT_YET: too early for this step", 15: "TOKEN: not the expected token account", 16: "PROGRAM: the subject is not an upgradeable program with its own ProgramData", 17: "LATE: the deadline has passed",
+  18: "NOTHING_NEW: this reading changes nothing", 19: "KIND: not a flag of this kind", 20: "EVIDENCE: the request is not a reading of this entry under the sentry's terms",
+  21: "IMAGE: an attested seat whose image the attestation does not list", 22: "FLOOR: an attested seat below the attestation's floors", 23: "PROVER: the reading's prover is not one the attestation lists",
+  24: "PLATFORM: an attested seat on a platform the attestation does not list",
 };
 
 /** Whether lists `t` (seats, images, platforms, floors, provers) accept reading `rd`
@@ -45,7 +50,7 @@ function accepts(t, rd) {
 /** A flag and why, as far as it can be known: an advisory names its id (OSV's word, read notarized);
  *  a yank has no reason anyone can notarize (crates.io records none), and a yank is not a
  *  vulnerability: its author withdrew the version, for whatever reason. */
-const flagWhy = (f) => (f.kind === "ADVISORY" ? `ADVISORY ${f.id || "(no id)"}: an advisory OSV lists for this version` : f.kind === "YANKED" ? "YANKED: its author withdrew this version from new resolution; crates.io records no reason, so none can be notarized (a yank is not itself a vulnerability)" : f.kind);
+const flagWhy = (f) => (f.kind === "ADVISORY" ? `ADVISORY ${f.id || "(no id)"}: OSV lists an advisory for this version` : f.kind === "YANKED" ? "YANKED: its author withdrew this version. crates.io records no reason, and a yank is not a vulnerability" : f.kind);
 
 /** How a reading's seat counts, in words: `listed`, or attested, by its image and platform, as its
  *  machine. */
@@ -54,15 +59,18 @@ const howAccepted = (t, rd) => (t.seats.includes(rd.seat) ? "listed" : rd.attest
 /** The seats this site knows, in words (anything else is shown by address alone). */
 const seatLabel = () => (!C.custom && C.name === "devnet" && C.services.seat ? { [C.services.seat]: "the project's devnet seat, on ember's machine bb2" } : {});
 
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
 async function main() {
   C = clusterFromQuery(q, (w) => st?.wait(w));
-  st = statusLine($("status"), C.rpc);
+  st = statusLine($("status"), C.rpc, { quiet: true });
   bindEndpoint($("rpc"), C);
+  endpointRow($("rpc-field"), C.url);
   $("cluster-notice").replaceChildren(clusterBanner(C, "Devnet. Accounts change without notice. Nothing here is worth money. Research code, not audited.", h));
   if (C.custom) $("cluster-notice").classList.add("custom");
-  if (C.custom && !C.entered) { customSetup($("view"), C, ["lockfile", "sentry"], h); $("create").classList.add("hidden"); st.set("a custom deployment: enter it below"); return; }
-  if (!C.programs.lockfile || !C.url) { st.set("No lockfile program or endpoint on this cluster: nothing to read."); return; }
-  st.set("loading the layouts");
+  if (C.custom && !C.entered) { customSetup($("view"), C, ["lockfile", "sentry"], h); $("create-open").hidden = true; st.set("A custom deployment: enter it below."); return; }
+  if (!C.programs.lockfile || !C.url) { st.set("No lockfile program on this cluster: nothing to read."); $("create-open").hidden = true; return; }
+  st.set("loading…");
   ({ L, S } = await loadLayouts(manifest));
   ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, pda });
   await checkGenesis(C);
@@ -70,9 +78,16 @@ async function main() {
   await loadSlotTime(C, L);
   $("seats").value = C.services.seat || "";
   $("osv").value = C.services.osvSentry || "";
-  // At least a day of slots (counted at the fastest plausible slot: pqtlsn_sol_wire::timing::DAY_SLOTS).
-  $("deadline").value = String(L.timing.DAY_SLOTS);
-  $("look").onclick = () => { location.hash = `#program=${$("target").value.trim()}`; };
+  // At least a day of slots, counted at the fastest plausible slot (pqtlsn_sol_wire::timing::DAY_SLOTS):
+  // the old form's default first, then longer ones.
+  const day = BigInt(L.timing.DAY_SLOTS);
+  $("deadline").replaceChildren(...[[1n, "at least a day"], [3n, "at least 3 days"], [7n, "at least a week"], [30n, "at least 30 days"]].map(([n, w]) => h("option", { value: String(day * n) }, w)));
+  const slotsLine = () => { $("deadline-slots").textContent = `${BigInt($("deadline").value).toLocaleString("en-US")} slots`; };
+  $("deadline").onchange = () => { slotsLine(); ready(); };
+  slotsLine();
+  const look = () => { const t = $("target").value.trim(); if (t) location.hash = `#program=${t}`; };
+  $("look").onclick = look;
+  $("target").onkeydown = (e) => { if (e.key === "Enter") look(); };
   window.addEventListener("hashchange", () => route());
   setupCreate();
   await route();
@@ -81,10 +96,10 @@ async function main() {
 async function route() {
   const f = new URLSearchParams(location.hash.slice(1));
   const t = f.get("attestation") || f.get("program");
-  if (!t) { st.set("Enter a program id, or attest one below."); return; }
+  if (!t) { st.set("ready"); return; }
   $("target").value = t;
   const gen = ++generation;
-  try { await lookup(t, gen); } catch (e) { if (gen === generation) st.set(`error: ${e.message}`); console.error(e); }
+  try { await lookup(t, gen); } catch (e) { if (gen === generation) st.set(`Error: ${e.message}`); console.error(e); }
 }
 
 // --- reading -------------------------------------------------------------------------------------
@@ -102,36 +117,37 @@ async function attestationsOf(target) {
 async function lookup(target, gen = generation) {
   const view = $("view");
   view.replaceChildren(h("p", { class: "dim" }, "reading…"));
-  st.set(`reading the attestations of ${target}`);
+  st.set("reading…");
+  st.detail(target);
   let found;
   try { found = await attestationsOf(target); } catch (e) {
     // Finding a program's attestations is the one listing this page makes (an attestation's address
     // is its creator's key, not derived from the program); one link to an attestation needs none.
     if (!e.refused && !e.limited || gen !== generation) throw e;
-    view.replaceChildren(h("h2", {}, `The attestations of ${target}`), h("p", { class: "warn" }, e.refused
-      ? `This endpoint does not list a program's accounts (${e.message}), so the attestations of a program cannot be found through it.`
-      : `This endpoint still rate-limits after retries (${e.message}), so the attestations of a program cannot be found now.`),
-    h("p", {}, "An attestation's own link (", h("code", {}, "#attestation=<its address>"), ") still opens, every check included. With your own endpoint the search comes back."));
-    st.set("cannot list attestations through this endpoint");
+    view.replaceChildren(h("p", { class: "warn" }, e.refused
+      ? `No search through this endpoint: it does not list a program's accounts (${e.message}).`
+      : `No search now: this endpoint still limits after retries (${e.message}).`),
+    h("p", {}, "An attestation's own link (", h("code", {}, "#attestation=<its address>"), ") still opens, every check included. So does a search through your own endpoint."));
+    st.set("This endpoint cannot search.");
     return;
   }
   const { subject, list } = found;
   const slot = await C.rpc.slot();
   if (gen !== generation) return;
   if (!list.length) {
-    view.replaceChildren(h("h2", {}, `No attestation of ${target}`), h("p", {}, "Nobody has attested this program on this cluster. You can, below."));
-    $("subject").value = target; $("subject").dispatchEvent(new Event("change"));
-    st.set("none found");
+    view.replaceChildren(h("h2", {}, `No attestation of ${target}`),
+      h("p", {}, "Nobody has attested this program on this cluster. ", h("button", { type: "button", class: "link", onclick: () => openCreate(target) }, "Attest it.")));
+    st.set("ready");
     return;
   }
-  const parts = [h("h2", {}, `${list.length} attestation${list.length > 1 ? "s" : ""} of ${subject || "this address"}`)];
+  const parts = list.length > 1 ? [h("p", { class: "dim" }, `${list.length} attestations of ${subject || target}, newest first.`)] : [];
   const created = (a) => decodeAttestation(a.acc, C.programs.lockfile, S)?.createdSlot;
   for (const a of list.sort((x, y) => (created(y) > created(x) ? 1 : -1))) parts.push(await renderAttestation(a.address, a.acc, slot));
   if (gen !== generation) return;
   for (const u of badgeUrls.splice(0)) URL.revokeObjectURL(u);
   badgeUrls.push(...parts.flatMap((p) => [...(p.querySelectorAll?.("img[data-badge]") || [])].map((i) => i.src)));
   view.replaceChildren(...parts);
-  st.set(`read ${list.length} attestation${list.length > 1 ? "s" : ""}`);
+  st.set("ready");
 }
 
 /** The flags of the attestation at `address` (`a` decoded, `arts` its entries' artifacts), read at
@@ -161,10 +177,23 @@ async function flagsOf(address, a, arts) {
 /** The badge images of the shown attestations: revoked when the view is drawn again. */
 const badgeUrls = [];
 
-/** Every reader check and every entry of one attestation. */
+/** What a state means, in a sentence. */
+function stateMeaning(a, slot) {
+  const n = a.nEntries - a.present;
+  return {
+    COMPLETE: `Every entry has ${plural(a.quorum, "accepted seat")} reading its checksum from crates.io.`,
+    OPEN: `Keepers may read the other ${plural(n, "entry", "entries")} until ${slotWhen(a.deadlineSlot, slot)}.`,
+    POSTING: `Its payer is still posting entries: ${a.posted} of ${a.nEntries}. Nothing is read until it seals.`,
+    FAILED: "An accepted seat read a checksum from crates.io that the lockfile does not name.",
+    LAPSED: "Its deadline passed before every entry was read.",
+  }[a.state] || "";
+}
+
+/** One attestation: the verdict, the flags, the entries (each one's evidence folded), then the
+ *  reader checks, the terms and the badge, each folded. */
 async function renderAttestation(address, acc, slot) {
   const a = decodeAttestation(acc, C.programs.lockfile, S);
-  if (!a) return h("div", { class: "card" }, h("p", { class: "warn" }, `${address}: a layout this page does not know (not decoded).`));
+  if (!a) return h("div", { class: "card" }, h("p", { class: "warn" }, `${address}: a layout this page does not know. Not decoded.`));
   const sentryAdmin = C.services.sentryAdmin;
   const knownSentry = sentryAdmin ? b58encode((await pda([utf8("sentry"), b58decode(sentryAdmin)], C.programs.sentry))[0]) : null;
   const programData = b58encode(await ix.programData(a.subject));
@@ -188,12 +217,12 @@ async function renderAttestation(address, acc, slot) {
   const D = entriesDigest(a.entries);
   const digestOk = a.posted === a.nEntries && eq(D, a.digest);
   const alarms = arts.map((x, i) => x?.alarm && { i, alarm: x.alarm }).filter(Boolean);
-  // The Cargo.lock loaded below, read as this attestation's closure: the closure of its root.
+  // The Cargo.lock loaded under "Attest", read as this attestation's closure: the closure of its root.
   let mine = null;
   if (lockText) try { mine = readLock(lockText, a.root, manifests, { bytes: lockBytes }); } catch (e) { mine = { error: e.message }; }
   const osv = advisorySummary(a);
   // Each check's verdict (true, false, or null: nothing to compare), shown below and summed up in
-  // the badge: the badge is green only when the page is.
+  // the verdict and the badge: the badge is green only when the page is.
   // The known sentry is the sentry program's account at ["sentry", admin]: only that program could
   // write it, at its admin's Init. The sol-pqtlsn program a sentry reads is the one its sentry
   // program was built for (SOL_PQTLSN_BASE_PROGRAM), so this site's sentry program reads this
@@ -207,47 +236,46 @@ async function renderAttestation(address, acc, slot) {
     !progOk && "not an upgradeable program", sentryOk === false && "another sentry", authorityOk === false && "authority changed", deployOk === false && "redeployed since",
     !digestOk && a.posted === a.nEntries && "digest differs", alarms.length && "registry alarm", a.state === "FAILED" && "a checksum mismatch",
   ].filter(Boolean), unknown: [sentryOk === null && "no known sentry to compare", deployOk === null && "no ProgramData"].filter(Boolean) };
-  const L1 = (k, v) => [k, v];
   const checks = [
-    L1("1. owner", yes(true, `an account of the lockfile attestation program ${C.programs.lockfile} (this cluster's)`)),
-    L1("   subject", [yes(progOk, progOk ? "an upgradeable program, ProgramData its own" : "not an upgradeable program whose ProgramData is its own"), " ", addr(a.subject)]),
-    L1("2. sentry", [yes(sentryOk, knownSentry ? (a.sentry !== knownSentry ? "another sentry than the one this site knows"
+    ["1. program", yes(true, `an account of the lockfile attestation program ${C.programs.lockfile}`)],
+    ["   subject", [yes(progOk, progOk ? "an upgradeable program; its ProgramData is its own" : "not an upgradeable program with its own ProgramData"), " ", addr(a.subject)]],
+    ["2. sentry", [yes(sentryOk, knownSentry ? (a.sentry !== knownSentry ? "another sentry than the one this site knows"
       : a.sentryProgram !== C.programs.sentry ? `the known sentry's address, but readings of another program (${a.sentryProgram})`
       : `the crates.io sentry this site knows, reading sol-pqtlsn ${C.programs.sol}`) : "no sentry known here to compare"), " ", addr(a.sentry, explorerLink(C, "sentry")),
-      sentryAcc ? h("span", { class: "dim" }, ` (${sentryD ? sentryWords(sentryD) : "not a sentry of this cluster's sentry program"})`) : h("span", { class: "bad" }, " (no such account)")]),
-    L1("3. who counts", [`${a.quorum} distinct accepted seat${a.quorum > 1 ? "s" : ""} must agree per entry, fixed when it was created. Seats by address: `,
+      sentryAcc ? h("span", { class: "dim" }, ` (${sentryD ? sentryWords(sentryD) : "not a sentry of this cluster's sentry program"})`) : h("span", { class: "bad" }, " (no such account)")]],
+    ["3. who counts", [`${plural(a.quorum, "accepted seat")} must agree per entry. Seats: `,
       a.seats.length ? a.seats.map((s, k) => [k ? ", " : "", h("a", { href: explorerLink(C, `seat/${s}`), class: "addr" }, s), seatLabel()[s] ? ` (${seatLabel()[s]})` : "", seatAccs[k] ? "" : h("span", { class: "dim" }, " (closed)")]) : "none",
-      a.images.length ? [". Any attested seat whose image is ", a.images.map((m, k) => [k ? " or " : "", h("span", { class: "hash" }, m)]),
-        ", on the platform ", a.platforms.map((m, k) => [k ? " or " : "", h("span", { class: "hash" }, m)]),
-        ` (Intel TCB ${a.floors.maxStatus === 0 ? "UpToDate" : "UpToDate or SWHardeningNeeded"}${a.floors.minTcbEval ? `, evaluation ${a.floors.minTcbEval} or later` : ""}): each such seat counts as its machine, whoever runs it, so this trusts every machine running a listed image on a listed platform`] : "",
-      ". Provers: ", a.provers.length ? a.provers.map((p, k) => [k ? ", " : "", h("span", { class: "addr" }, p)]) : "anyone (a reading is then as good as its seat alone)"]),
-    L1("4. state", h("b", { class: a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "warn" }, `${a.state}${a.state === "OPEN" ? `: ${a.present} of ${a.nEntries} entries present, waiting for keepers until ${slotWhen(a.deadlineSlot, slot)}` : ""}`)),
-    L1("5. the owner's statement", a.authoritySigned
-      ? yes(authorityOk, pd ? (pd.authority === a.authority ? `signed by the upgrade authority ${a.authority}, still the program's` : `signed by ${a.authority}, but the program's authority is now ${pd.authority || "none (immutable)"}`) : "signed by the then upgrade authority (the ProgramData is gone)")
-      : yes(null, `not signed by the program's upgrade authority (paid by ${a.payer}: anyone may attest about any program)`)),
-    L1("6. not redeployed since", pd ? yes(deployOk, deployOk ? `deployed at slot ${a.deploySlot}, as when attested` : `deployed again at slot ${pd.slot} (attested at ${a.deploySlot}): this list describes an older build`) : yes(deployOk, "no ProgramData to compare")),
-    L1("7. entries digest D", [yes(digestOk, digestOk ? "recomputed here from the posted entries: equal" : a.posted < a.nEntries ? "not every entry posted yet" : "recomputed here, and it differs from the stored one"), " ", h("span", { class: "hash" }, hex(a.digest)),
-      mine?.error ? [" ", yes(false, `the Cargo.lock loaded below gives no closure of ${a.root}: ${mine.error}`)]
-      : mine ? [" ", yes(eq(entriesDigest(mine.entries), a.digest), eq(entriesDigest(mine.entries), a.digest) ? `equals the closure of ${a.root} in the Cargo.lock loaded below`
-        : `differs from the closure of ${a.root} in the Cargo.lock loaded below${mine.unread.length ? ` (read without the Cargo.toml of ${mine.unread.join(", ")}: their dev-dependencies counted; add them below)` : ""}`)]
-      : h("span", { class: "dim" }, " (load a Cargo.lock below to compare it with yours)")]),
-    L1("8. registry alarms", alarms.length ? h("span", { class: "bad" }, alarms.map((x) => `${a.entries[x.i].crate} ${a.entries[x.i].version}: CHANGED or REPUBLISHED on crates.io (two readings disagreed)`).join("; ")) : yes(true, "none on any entry's artifact")),
-    L1("9. flags", flags.length ? h("span", { class: "warn" }, `${flags.length} (below)`) : yes(null, "none recorded (no flag proves nothing: nobody may have looked)")),
-    L1("10. OSV", a.osvSentry ? h("span", { class: osv.listed ? "warn" : osv.read ? "" : "dim" }, `OSV: ${osv.read} of ${a.nEntries} entries read, ${osv.listed} with an advisory, oldest reading dated ${osv.read ? when(osv.oldest) : "—"}`)
-      : yes(null, "not watched: the attestation names no OSV sentry, so no advisory is read")),
+      a.images.length ? [". Attested seats of image ", a.images.map((m, k) => [k ? " or " : "", h("span", { class: "hash" }, m)]),
+        " on platform ", a.platforms.map((m, k) => [k ? " or " : "", h("span", { class: "hash" }, m)]),
+        ` (Intel TCB ${a.floors.maxStatus === 0 ? "UpToDate" : "UpToDate or SWHardeningNeeded"}${a.floors.minTcbEval ? `, evaluation ${a.floors.minTcbEval} or later` : ""}) count once per machine, whoever runs them`] : "",
+      ". Provers: ", a.provers.length ? a.provers.map((p, k) => [k ? ", " : "", h("span", { class: "addr" }, p)]) : "anyone (a reading is then as good as its seat)", "."]],
+    ["4. state", h("b", { class: a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "warn" }, `${a.state}${a.state === "OPEN" ? `: ${a.present} of ${a.nEntries} entries present, open until ${slotWhen(a.deadlineSlot, slot)}` : ""}`)],
+    ["5. statement", a.authoritySigned
+      ? yes(authorityOk, pd ? (pd.authority === a.authority ? `signed by the upgrade authority ${a.authority}, still the program's` : `signed by ${a.authority}, but the program's authority is now ${pd.authority || "none (immutable)"}`) : "signed by the upgrade authority then; the ProgramData is gone")
+      : yes(null, `not signed by the upgrade authority. Its payer, ${a.payer}, attests as a third party.`)],
+    ["6. redeployed?", pd ? yes(deployOk, deployOk ? `no: deployed at slot ${a.deploySlot}, as when attested` : `deployed again at slot ${pd.slot} (attested at ${a.deploySlot}): the list describes an older build`) : yes(deployOk, "no ProgramData to compare")],
+    ["7. digest D", [yes(digestOk, digestOk ? "recomputed here from the posted entries: equal" : a.posted < a.nEntries ? "not every entry is posted yet" : "recomputed here, and it differs from the stored one"), " ", h("span", { class: "hash" }, hex(a.digest)),
+      mine?.error ? [" ", yes(false, `your Cargo.lock gives no closure of ${a.root}: ${mine.error}`)]
+      : mine ? [" ", yes(eq(entriesDigest(mine.entries), a.digest), eq(entriesDigest(mine.entries), a.digest) ? `equals the closure of ${a.root} in your Cargo.lock`
+        : `differs from the closure of ${a.root} in your Cargo.lock${mine.unread.length ? ` (read without the Cargo.toml of ${mine.unread.join(", ")}: their dev-dependencies counted)` : ""}`)]
+      : h("span", { class: "dim" }, " (to compare with yours, load your Cargo.lock under Attest your own program)")]],
+    ["8. alarms", alarms.length ? h("span", { class: "bad" }, alarms.map((x) => `${a.entries[x.i].crate} ${a.entries[x.i].version}: two readings disagree (CHANGED or REPUBLISHED on crates.io)`).join("; ")) : yes(true, "none on any entry's artifact")],
+    ["9. flags", flags.length ? h("span", { class: "warn" }, `${flags.length}, listed above`) : yes(null, "none recorded. No flag is no proof: nobody may have looked.")],
+    ["10. OSV", a.osvSentry ? h("span", { class: osv.listed ? "warn" : osv.read ? "" : "dim" }, `OSV: ${osv.read} of ${a.nEntries} entries read, ${osv.listed} with an advisory, oldest reading dated ${osv.read ? when(osv.oldest) : "—"}`)
+      : yes(null, "not watched: no OSV sentry named, so no advisory is read")],
   ];
-  const money = kv([
-    ["the closure of", [h("b", {}, a.root || "(no root)"), ": the crates.io packages this package reaches by normal and build edges, its workspace members' dev-dependencies left out, as the payer's client computed it from the lockfile"]],
+  const terms = kv([
+    ["the closure of", [h("b", {}, a.root || "(no root)"), ": the crates.io packages this package reaches by normal and build edges. Its workspace's dev-dependencies are left out."]],
     ["paid by", addr(a.payer)],
-    ["bounty", `${tokens(a.bounty)} per missing reading; ${tokens(a.paid)} paid, ${tokens(a.owed)} still owed`],
-    ["watch", a.osvSentry ? `yanks and OSV advisories (OSV sentry ${short(a.osvSentry)}); flag bounty ${tokens(a.flagBounty)}, pool ${tokens(a.watchPool)}${a.watchUntil ? `, until ${slotWhen(a.watchUntil, slot)}` : ""}` : "yanks only (no OSV sentry named)"],
+    ["bounty", `${tokens(a.bounty)} per missing reading. Paid ${tokens(a.paid)}; owed ${tokens(a.owed)}.`],
+    ["watch", a.osvSentry ? `Yanks and OSV advisories (OSV sentry ${short(a.osvSentry)}). Flag bounty ${tokens(a.flagBounty)}, pool ${tokens(a.watchPool)}${a.watchUntil ? `, until ${slotWhen(a.watchUntil, slot)}` : ""}.` : "Yanks only: no OSV sentry named."],
     ["created", slotWhen(a.createdSlot, slot)],
-    ["others", a.others ? `${a.others} git or other-registry dependencies in the closure, the payer declared, not attested` : "none declared"],
-    ["lockfile SHA-256", h("span", { class: "hash" }, `${hex(a.lockfileSha256)} (the payer's statement, not checked on-chain)`)],
+    ["not attested", a.others ? `${a.others} git or other-registry dependencies, as its payer declared` : "none declared"],
+    ["lockfile SHA-256", h("span", { class: "hash" }, `${hex(a.lockfileSha256)} (its payer's statement, not checked on-chain)`)],
   ]);
-  const rows = a.entries.map((e, i) => {
+  const entries = a.entries.map((e, i) => {
     // The seats this entry counted (the program checked each against the lists when it counted).
-    const counted = e.counted.map((s) => h("div", {}, h("span", { class: "addr", title: s }, short(s)), h("span", { class: "dim" }, a.seats.includes(s) ? " (listed)" : " (an attested seat, by its image and platform, as its machine)")));
+    const counted = e.counted.map((s) => h("div", {}, h("span", { class: "addr", title: s }, short(s)), h("span", { class: "dim" }, a.seats.includes(s) ? " (listed)" : " (attested: counts as its machine)")));
     if (e.state === "WANTED") counted.push(h("div", { class: "dim" }, `${e.counted.length} of ${a.quorum} seats so far`));
     // The sentry's first and latest readings of the version: which seat served each, how this
     // attestation's lists take it, who proved it, and whether it names this entry's checksum.
@@ -256,11 +284,11 @@ async function renderAttestation(address, acc, slot) {
     const pair = !art ? [] : one(art.first, art.latest) ? [["first and latest", art.first]] : [["first", art.first], ["latest", art.latest]];
     const readings = pair.filter(([, rd]) => rd).map(([label, rd]) => {
       const same = hex(e.checksum) === rd.checksum;
-      return h("div", {}, yes(same, `${short(rd.seat)} ${same ? "read this checksum" : `read ${rd.checksum.slice(0, 12)}…`}`), " ",
-        rd.request ? h("a", { href: explorerLink(C, `request/${rd.request}`), title: "open the reading's response from the ledger, in the explorer" }, "evidence") : "",
-        h("span", { class: "dim" }, ` (${label}; ${accepts(a, rd) ? howAccepted(a, rd) : "not a seat and prover this attestation accepts"}; proved by ${short(rd.prover)}) ${rd.date ? when(Number(rd.date)) : ""}${rd.yanked ? " · yanked when read" : ""}`));
+      return h("div", {}, yes(same, `${short(rd.seat)} ${same ? "read this checksum" : `read ${rd.checksum.slice(0, 12)}…`}`),
+        h("span", { class: "dim" }, ` · ${label} · ${accepts(a, rd) ? howAccepted(a, rd) : "not a seat and prover this attestation accepts"} · proved by ${short(rd.prover)}${rd.date ? ` · ${when(Number(rd.date))}` : ""}${rd.yanked ? " · yanked when read" : ""} · `),
+        rd.request ? h("a", { href: explorerLink(C, `request/${rd.request}`), title: "the reading's response, from the ledger, in the explorer" }, "evidence") : "");
     });
-    if (!readings.length) readings.push(h("div", { class: "dim" }, "the sentry holds no reading of this version"));
+    if (!readings.length) readings.push(h("div", { class: "dim" }, "The sentry holds no reading of this version."));
     else if (art.count > pair.length) readings.push(h("div", { class: "dim" }, `${art.count} readings recorded in all`));
     // What the latest OSV batch reading that covered it said, and when.
     const adv = flags.find((f) => f.index === i && f.kind === "ADVISORY");
@@ -268,37 +296,55 @@ async function renderAttestation(address, acc, slot) {
       : e.advisory === "LISTED" ? h("span", { class: "warn" }, `listed: ${adv?.id || "(no flag recorded yet)"} (${when(e.advisoryDate)})`)
       : h("span", { class: "dim" }, e.advisory === "UNREAD" ? "unread" : e.advisory);
     const fl = flags.filter((f) => f.index === i);
-    return h("tr", {}, h("td", {}, `${e.crate} ${e.version}`), h("td", { class: e.state === "PRESENT" ? "ok" : e.state === "MISMATCH" ? "bad" : "dim" }, e.state),
-      h("td", { class: "hash" }, hex(e.checksum).slice(0, 16) + "…"), h("td", {}, counted), h("td", {}, readings), h("td", {}, osvCell),
-      h("td", {}, fl.map((f) => h("div", { class: "warn" }, `${flagWhy(f)}${f.confirmed ? "" : " (not confirmed)"}${f.latestListed ? "" : " (no longer listed)"}`))));
-  });
-  const flagRows = flags.map((f) => {
-    const e = a.entries[f.index];
-    return h("div", { class: "card" }, h("b", { class: "warn" }, `${f.kind} ${e ? `${e.crate} ${e.version}` : `entry ${f.index}`}${f.id ? `: ${f.id}` : ""}`),
+    const mark = e.state === "PRESENT" ? h("span", { class: "ok" }, "✓") : e.state === "MISMATCH" ? h("span", { class: "bad" }, "✗") : h("span", { class: "dim" }, "·");
+    return h("details", { class: "entry" },
+      h("summary", {}, mark, ` ${e.crate} ${e.version}`, e.state === "PRESENT" ? "" : h("span", { class: e.state === "MISMATCH" ? "bad" : "dim" }, ` · ${e.state}`),
+        fl.map((f) => h("span", { class: "warn" }, ` · ${f.kind}`)), !adv && e.advisory === "LISTED" ? h("span", { class: "warn" }, " · advisory") : ""),
       kv([
-        ["what it means", f.kind === "YANKED" ? "crates.io said this version is yanked (its author withdrew it). The files are still the registry's; a reader decides what a yank means for it." : "OSV lists an advisory for this version. An advisory for a crate is not a vulnerability in the program: it may not use the affected code."],
-        ["confirmed", f.confirmed ? `yes, by ${a.quorum} accepted seat${a.quorum > 1 ? "s" : ""}, ${slotWhen(f.confirmedSlot, slot)}` : `not yet (${f.evidence.length} of ${a.quorum})`],
-        ["evidence", f.evidence.map((v) => h("div", {}, `seat ${short(v.seat)}: server Date ${when(v.date)}, `, h("a", { href: explorerLink(C, `request/${v.request}`) }, "the reading"), `, requester ${short(v.requester)}`))],
-        ["latest reading", `${f.latestListed ? "still shows it" : "no longer shows it (the history stays)"}, server Date ${when(f.latestDate)}${f.latestSeat ? `, seat ${short(f.latestSeat)}` : ""}`],
+        ["checksum", h("span", { class: "hash" }, hex(e.checksum))],
+        ["counted", counted.length ? counted : h("span", { class: "dim" }, "no seat yet")],
+        ["readings", readings],
+        ["OSV", osvCell],
+        fl.length && ["flags", fl.map((f) => h("div", { class: "warn" }, `${flagWhy(f)}${f.confirmed ? "" : " (not confirmed)"}${f.latestListed ? "" : " (no longer listed)"}`))],
+      ]));
+  });
+  const flagBlocks = flags.map((f) => {
+    const e = a.entries[f.index];
+    return h("div", { class: "flag" }, h("b", { class: "warn" }, `${f.kind} ${e ? `${e.crate} ${e.version}` : `entry ${f.index}`}${f.id ? `: ${f.id}` : ""}`), " ",
+      f.kind === "YANKED" ? "Its author withdrew this version. crates.io records no reason, and a yank is not a vulnerability."
+      : "OSV lists this advisory for the version. The program may not use the affected code.",
+      h("div", { class: "dim" }, f.confirmed ? `Confirmed by ${plural(a.quorum, "accepted seat")}, ${slotWhen(f.confirmedSlot, slot)}.` : `Not confirmed yet: ${f.evidence.length} of ${a.quorum} seats.`,
+        f.latestListed ? "" : " The latest reading no longer shows it.", " ",
+        f.evidence.map((v, k) => [k ? ", " : "", h("a", { href: explorerLink(C, `request/${v.request}`) }, "the reading")])),
+      h("details", { class: "entry" }, h("summary", { class: "dim" }, "evidence"), kv([
+        ["readings", f.evidence.map((v) => h("div", {}, `seat ${short(v.seat)}${seatLabel()[v.seat] ? ` (${seatLabel()[v.seat]})` : ""}: server Date ${when(v.date)}, `, h("a", { href: explorerLink(C, `request/${v.request}`) }, "the reading"), `, requester ${short(v.requester)}`))],
+        ["latest reading", `${f.latestListed ? "still shows it" : "no longer shows it; the history stays"}. Server Date ${when(f.latestDate)}${f.latestSeat ? `, seat ${short(f.latestSeat)}` : ""}.`],
         ["paid", tokens(f.paid)],
-      ]), trust(f.evidence.map((v) => v.seat), seatLabel()));
+      ])));
   });
   const link = shareLink(address);
   const badge = badgeSvg(a, flags, slot, verdict);
+  const md = `[![lockfile attestation](lockfile-attestation-${address.slice(0, 8)}.svg)](${link})`;
+  const cls = verdict.fails.length || a.state === "FAILED" ? "bad" : a.state === "COMPLETE" ? "ok" : "warn";
   return h("div", { class: "card", id: `att-${address}` },
-    h("h3", {}, "Attestation ", h("a", { href: link, class: "addr" }, address)),
-    kv(checks), money,
+    h("p", { class: "verdict" }, h("b", { class: cls }, a.state), ` · ${a.present} of ${a.nEntries} entries checked`,
+      flags.length ? h("span", { class: "warn" }, ` · ${plural(flags.length, "flag")}`) : ""),
+    h("p", {}, stateMeaning(a, slot), flags.length ? ` ${flags.length === 1 ? "A version raised a flag" : "Some versions raised flags"}. A flag does not change the state.` : ""),
+    verdict.fails.length ? h("p", { class: "bad" }, `✗ Failed here: ${verdict.fails.join(", ")}. See the checks below.`) : null,
+    verdict.unknown.length ? h("p", { class: "dim" }, `Not checked: ${verdict.unknown.join(", ")}.`) : null,
+    h("p", { class: "bar" }, h("img", { "data-badge": "1", src: URL.createObjectURL(new Blob([badge], { type: "image/svg+xml" })), alt: /aria-label="([^"]*)"/.exec(badge)[1] }),
+      h("span", { class: "dim" }, `${a.root || "(no root)"} · created ${slotWhen(a.createdSlot, slot)} · `), h("a", { href: link, title: address }, "link to this attestation")),
     trust(a.seats, seatLabel()),
-    a.images.length ? h("p", { class: "notice" }, "Attested seats count too: a seat whose Intel TDX quote the chain checked, running a listed image on a listed platform. Each counts as its machine (the PPID in Intel's certificate), so one machine counts once; several machines may be one operator's. This tolerates a faulty machine, not a broken TEE, image or platform firmware.") : null,
-    h("h3", {}, `Entries (${a.posted} of ${a.nEntries} posted)`),
-    table(["crate version", "state", "checksum (the lockfile's)", "the seats it counted", "the sentry's first and latest readings", "OSV", "flags"], rows),
-    flags.length ? [h("h3", {}, "Flags"), flagRows] : null,
-    h("h3", {}, "Share it"),
-    h("p", {}, "This attestation, checked again in the reader's own browser: ", h("a", { href: link }, link)),
-    h("p", {}, h("img", { "data-badge": "1", src: URL.createObjectURL(new Blob([badge], { type: "image/svg+xml" })), alt: /aria-label="([^"]*)"/.exec(badge)[1] }), " ",
-      h("button", { onclick: () => saveFile(`lockfile-attestation-${address.slice(0, 8)}.svg`, badge, "image/svg+xml") }, "save the badge (SVG)")),
-    h("pre", {}, `[![lockfile attestation](lockfile-attestation-${address.slice(0, 8)}.svg)](${link})`),
-    h("p", { class: "notice" }, `The badge is a picture of what the chain said at slot ${slot}, and of the checks above as this page made them then: green only when the attestation is COMPLETE and none of them failed${verdict.fails.length ? ` (now it is red: ${verdict.fails.join(", ")})` : verdict.unknown.length ? ` (now it is grey: ${verdict.unknown.join(", ")})` : ""}. It does not change by itself. ${BADGE_LIMITS} What makes it worth anything is the link under it: the reader's browser reads the chain again and runs every check above. Commit the SVG next to your README with that markdown, and anyone who doubts it clicks.`));
+    flags.length ? [h("h3", {}, "Flags"), flagBlocks] : null,
+    h("h3", {}, a.posted === a.nEntries ? `Entries (${a.nEntries})` : `Entries (${a.posted} of ${a.nEntries} posted)`),
+    h("div", { class: "entries" }, entries),
+    h("details", { class: "fold", open: verdict.fails.length ? "" : null }, h("summary", {}, "The checks this page made"), kv(checks)),
+    h("details", { class: "fold" }, h("summary", {}, "Terms and payments"), terms,
+      a.images.length ? h("p", { class: "notice" }, "An attested seat is one whose Intel TDX quote the chain checked. Each counts as its machine, so one machine counts once; several machines may be one operator's. This tolerates a faulty machine, not a broken TEE, image or platform firmware.") : null),
+    h("details", { class: "fold" }, h("summary", {}, "Badge for your README"),
+      h("p", {}, h("button", { onclick: () => saveFile(`lockfile-attestation-${address.slice(0, 8)}.svg`, badge, "image/svg+xml") }, "Save the badge (SVG)"), " and commit it beside your README with:"),
+      h("pre", {}, md),
+      h("p", { class: "notice" }, `The badge is a picture of these checks at slot ${slot}: green only when the attestation is COMPLETE and no check failed${verdict.fails.length ? ` (now red: ${verdict.fails.join(", ")})` : verdict.unknown.length ? ` (now grey: ${verdict.unknown.join(", ")})` : ""}. It does not change by itself. The link under it is what counts: a reader's browser runs every check again. ${BADGE_LIMITS}`)));
 }
 
 /** A sentry (`sentryOf`) in words. */
@@ -317,7 +363,7 @@ function shareLink(attestation) {
 }
 
 /** What an attestation, and so its badge, says nothing about. */
-const BADGE_LIMITS = "It covers the crates.io entries of the program package's dependency closure in its lockfile, as the accepted seats read them; not the program's own source, its path, git or other-registry dependencies, nor whether the deployed build was made from this lockfile.";
+const BADGE_LIMITS = "It covers the crates.io packages of the program package's closure, as the accepted seats read them. It does not cover the program's own source, its path, git or other-registry dependencies, or whether the deployed build came from this lockfile.";
 
 /** A flat badge, drawn here from the attestation as read and the page's own verdict on it: red when
  *  any reader check failed, grey when one had nothing to compare or the attestation is not
@@ -337,36 +383,62 @@ export function badgeSvg(a, flags, slot, verdict) {
 }
 
 // --- creating ------------------------------------------------------------------------------------
+//
+// Three steps, each shown once the one before it is done: the Cargo.lock (step 1 folds to its one
+// line once read), the program id, the wallet and Create. The terms live in one closed Details with
+// the old form's defaults: the deployment's seat, quorum 1, no bounty, at least a day, its OSV sentry.
 
 function log(s, cls) { $("progress").append(h("div", { class: cls }, s)); }
+
+/** Whether step 1 is open again to replace the Cargo.lock ("change"). */
+let editLock = false;
+
+/** The page opens the create flow, `subjectId` (if any) filled in as the program. */
+function openCreate(subjectId) {
+  $("create").hidden = false;
+  $("create-open").hidden = true;
+  if (subjectId) { $("subject").value = subjectId; $("subject").dispatchEvent(new Event("change")); }
+  $("create").scrollIntoView({ block: "start" });
+}
 
 /** The closure of the root package named on the page in the Cargo.lock loaded, under the
  *  manifests given (sol/client/src/closure.rs), shown; `lock` is it, or null. */
 function closeOver() {
   lock = null;
-  if (lockText == null) { $("lock-summary").replaceChildren(); return ready(); }
+  const found = $("lock-found");
+  $("manifests-line").hidden = lockText == null;
+  if (lockText == null) { found.replaceChildren(); $("lock-summary").replaceChildren(); $("lock-more").hidden = true; $("root-field").hidden = true; return ready(); }
   try {
+    lockPackages(lockText); // a lockfile that does not read says why here
     const roots = pathPackages(lockText);
-    $("roots").replaceChildren(...roots.map((r) => h("option", { value: r })));
-    // The default root: the lockfile's only path package.
-    if (!$("root").value.trim() && roots.length === 1) $("root").value = roots[0];
-    const root = $("root").value.trim();
-    if (!root) throw new Error(`name the program's package: one of the lockfile's path packages (${roots.join(", ") || "it has none"})`);
+    const was = $("root").value;
+    $("root").replaceChildren(...(roots.length > 1 ? [h("option", { value: "" }, "choose…")] : []), ...roots.map((r) => h("option", { value: r }, r)));
+    // The default root: the lockfile's only path package. With several the visitor chooses.
+    $("root").value = roots.includes(was) ? was : roots.length === 1 ? roots[0] : "";
+    $("root-field").hidden = roots.length < 2;
+    if (!roots.length) throw new Error("This lockfile has no path package, so no program package to attest.");
+    const root = $("root").value;
+    if (!root) { found.replaceChildren(h("p", {}, `${plural(roots.length, "path package")} in this lockfile. Which one is the program?`)); $("lock-summary").replaceChildren(); $("lock-more").hidden = true; return ready(); }
     lock = readLock(lockText, root, manifests, { bytes: lockBytes, maxEntries: S.lockfile.consts.MAX_ENTRIES });
     const D = entriesDigest(lock.entries);
     $("lock-summary").replaceChildren(kv([
-      ["root package", h("b", {}, lock.root)],
-      ["crates.io entries", `${lock.entries.length} of the lockfile's ${lock.lockfileEntries}: what ${lock.root} reaches by normal and build edges (attested)`],
-      ["path crates", lock.paths.length ? `${lock.paths.length}: ${lock.paths.join(", ")} (your own source tree: a verified build covers it, not this)` : "none"],
+      ["program package", h("b", {}, lock.root)],
+      ["attested", `${lock.entries.length} of the lockfile's ${lock.lockfileEntries} packages: what ${lock.root} reaches by normal and build edges`],
+      ["your own crates", lock.paths.length ? `${lock.paths.join(", ")}: a verified build covers these, not this attestation` : "none"],
       ["dev-dependencies", lock.unread.length
-        ? h("span", { class: "warn" }, `The Cargo.toml of ${lock.unread.join(", ")} was not given: ${lock.unread.length > 1 ? "their" : "its"} dev-dependencies are counted in the closure as if they were normal ones (the lockfile does not tell them apart). Add ${lock.unread.length > 1 ? "those files" : "that file"} above to leave them out.`)
-        : yes(true, `left out: the Cargo.toml of every path crate ${lock.root} reaches was read`)],
-      ["others", lock.others.length ? h("span", { class: "warn" }, `${lock.others.length} git or other-registry packages in the closure, not attested: ${lock.others.map((o) => `${o[0]} ${o[1]}`).join(", ")}`) : "none"],
+        ? h("span", { class: "warn" }, `Counted: the Cargo.toml of ${lock.unread.join(", ")} was not given. The lockfile cannot tell dev-dependencies apart.`)
+        : yes(true, `Left out: the Cargo.toml of every path crate ${lock.root} reaches was read.`)],
+      ["not attested", lock.others.length ? h("span", { class: "warn" }, `${lock.others.length} git or other-registry packages: ${lock.others.map((o) => `${o[0]} ${o[1]}`).join(", ")}`) : "none"],
       ["entries digest D", h("span", { class: "hash" }, hex(D))],
       ["file SHA-256", h("span", { class: "hash" }, hex(lock.sha256))],
     ]));
-    if (lock.entries.length === 0) throw new Error(`${lock.root} reaches no crates.io entry: nothing to attest`);
-  } catch (e) { $("lock-summary").replaceChildren(h("p", { class: "bad" }, e.message)); lock = null; }
+    if (lock.entries.length === 0) throw new Error(`${lock.root} reaches no crates.io package: nothing to attest.`);
+    found.replaceChildren(h("p", {}, yes(true, `${plural(lock.entries.length, "crates.io package")} reachable from ${lock.root}.`),
+      lock.unread.length ? h("span", { class: "warn" }, ` Dev-dependencies count until you add the Cargo.toml of ${lock.unread.join(", ")}.`) : " Dev-dependencies left out.",
+      lock.others.length ? h("span", { class: "warn" }, ` ${plural(lock.others.length, "git or other-registry package")} not attested.`) : "",
+      " ", h("button", { type: "button", class: "link dim", onclick: () => { editLock = true; ready(); } }, "change")));
+  } catch (e) { found.replaceChildren(h("p", { class: "bad" }, e.message)); lock = null; }
+  $("lock-more").hidden = !lock;
   ready();
   if ($("target").value) route();
 }
@@ -379,31 +451,33 @@ async function takeManifests(files) {
     const text = new TextDecoder().decode(new Uint8Array(await f.arrayBuffer()));
     let name;
     try { name = manifestName(text); } catch (e) { notes.push(h("div", { class: "bad" }, `${f.name}: not read (${e.message})`)); continue; }
-    if (!name) { notes.push(h("div", { class: "dim" }, `${f.name}: no [package] (a workspace root?): not needed`)); continue; }
+    if (!name) { notes.push(h("div", { class: "dim" }, `${f.name}: no [package], so not needed (a workspace root?)`)); continue; }
     if (from.has(name)) { notes.push(h("div", { class: "bad" }, `${f.name} and ${from.get(name)} are both the Cargo.toml of ${name}: neither is used`)); manifests.delete(name); continue; }
     from.set(name, f.name);
     manifests.set(name, text);
   }
-  if (manifests.size) notes.unshift(h("div", {}, `read the Cargo.toml of ${[...manifests.keys()].join(", ")}`));
+  if (manifests.size) notes.unshift(h("div", {}, `Read the Cargo.toml of ${[...manifests.keys()].join(", ")}.`));
   $("manifest-summary").replaceChildren(...notes);
   closeOver();
 }
 
 function setupCreate() {
-  const take = (text, bytes) => { lockText = text; lockBytes = bytes ?? utf8(text); closeOver(); };
+  $("attest-own").onclick = () => openCreate();
+  const take = (text, bytes) => { lockText = text; lockBytes = bytes ?? utf8(text); editLock = false; closeOver(); };
   const fromFile = async (f) => { const b = new Uint8Array(await f.arrayBuffer()); take(new TextDecoder().decode(b), b); };
   $("file").onchange = () => $("file").files[0] && fromFile($("file").files[0]);
+  $("paste-open").onclick = () => { $("paste").hidden = false; $("paste").focus(); };
   $("paste").oninput = () => $("paste").value.trim() && take($("paste").value);
   const drop = $("drop");
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
   drop.ondragleave = () => drop.classList.remove("over");
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) fromFile(f); };
-  $("root").oninput = closeOver;
+  $("root").onchange = closeOver;
   $("manifests").onchange = () => takeManifests([...$("manifests").files]).catch((e) => $("manifest-summary").replaceChildren(h("p", { class: "bad" }, e.message)));
-  $("subject").onchange = () => subjectInfo().catch((e) => $("subject-info").replaceChildren(h("p", { class: "bad" }, e.message)));
-  for (const id of ["seats", "images", "platforms", "provers", "quorum", "bounty", "deadline", "osv"]) $(id).oninput = ready;
+  $("subject").onchange = () => subjectInfo().catch((e) => { $("subject-info").replaceChildren(h("span", { class: "bad" }, e.message)); ready(); });
+  for (const id of ["seats", "images", "platforms", "provers", "quorum", "bounty", "osv"]) $(id).oninput = ready;
   wallets().then((ws) => {
-    $("wallet-list").replaceChildren(...(ws.length ? ws.map((w, i) => h("option", { value: String(i) }, w.name)) : [h("option", { value: "" }, "no Wallet Standard wallet found in this browser")]));
+    $("wallet-list").replaceChildren(...(ws.length ? ws.map((w, i) => h("option", { value: String(i) }, w.name)) : [h("option", { value: "" }, "no wallet found in this browser")]));
     $("connect").disabled = !ws.length;
     $("connect").onclick = async () => {
       try {
@@ -412,32 +486,34 @@ function setupCreate() {
         $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL`, lamports < 20_000_000 && C.faucet ? [" · ", h("a", { href: C.faucet }, "get devnet SOL")] : "");
         subjectInfo().catch(() => {});
         ready();
-      } catch (e) { $("wallet").textContent = `not connected: ${e.message}`; }
+      } catch (e) { $("wallet").textContent = `Not connected: ${e.message}`; }
     };
   });
-  $("attest").onclick = () => attest().catch((e) => { log(`stopped: ${e.message}`, "bad"); console.error(e); ready(); });
+  $("attest").onclick = () => attest().catch((e) => { log(`Stopped: ${e.message}`, "bad"); console.error(e); ready(); });
   // What was entered while the page loaded.
   if ($("paste").value.trim()) take($("paste").value);
   if ($("manifests").files.length) $("manifests").onchange();
   if ($("subject").value.trim()) $("subject").onchange();
+  ready();
 }
 
 let subject = null;
 async function subjectInfo() {
   const id = $("subject").value.trim();
   subject = null;
+  $("subject-info").replaceChildren();
   if (!id) return ready();
+  ready();
   const pdAddr = b58encode(await ix.programData(id));
   const [p, pdAcc] = await freshAccounts(C.rpc, [id, pdAddr]);
-  if (!p?.executable || decodeProgramAccount(p) !== pdAddr) throw new Error(`${id} is not an upgradeable program on this cluster (the attestation program refuses it: PROGRAM)`);
+  if (!p?.executable || decodeProgramAccount(p) !== pdAddr) throw new Error(`${id} is not an upgradeable program on this cluster. The attestation program refuses it (PROGRAM).`);
   const pd = decodeProgramData(pdAcc);
   subject = { id, authority: pd?.authority || null, slot: pd?.slot };
   const mine = signer && subject.authority === signer.address;
-  $("subject-info").replaceChildren(kv([
-    ["upgrade authority", subject.authority ? addr(subject.authority) : "none (immutable)"],
-    ["deployed at", `slot ${subject.slot}`],
-    ["your statement?", mine ? yes(true, "your wallet is the upgrade authority: it signs as such, and readers see authority_signed") : yes(null, "your wallet is not the upgrade authority: you attest as a third party (allowed; readers see who paid)")],
-  ]));
+  $("subject-info").replaceChildren(mine ? yes(true, "Your wallet is its upgrade authority: it signs as such, and readers see that.")
+    : [`Upgrade authority: `, subject.authority ? h("span", { class: "addr", title: subject.authority }, short(subject.authority)) : "none (immutable)", ". ",
+      signer ? "Not your wallet: you attest as a third party, and readers see who paid." : "Anyone else attests as a third party, and readers see who paid."],
+    ` Deployed at slot ${subject.slot}.`);
   ready();
 }
 
@@ -460,11 +536,38 @@ function terms() {
   return { subject: subject.id, quorum, seats, images, platforms, floors, provers, bounty: units($("bounty").value), deadlineSlots, flagBounty: 0n, watchPool: 0n, watchSlots: 0n, osvSentry: osv || null };
 }
 
+/** The rent of an account of each length asked, once read. */
+const rents = new Map();
+
+/** What Create will do and cost, in three lines, for terms `t`. */
+function summarize(t) {
+  const box = $("create-summary");
+  if (!t || !lock) { box.replaceChildren(); return; }
+  const len = attestationLen(S, lock, t);
+  if (!rents.has(len)) { rents.set(len, null); rentFor(C.url)(len).then((r) => { rents.set(len, r); ready(); }, () => rents.delete(len)); }
+  const rent = rents.get(len);
+  const labels = seatLabel();
+  const who = [t.seats.length === 1 && labels[t.seats[0]] ? "the project's devnet seat" : t.seats.length ? plural(t.seats.length, "listed seat") : "",
+    t.images.length ? `attested seats of ${plural(t.images.length, "image")}` : ""].filter(Boolean).join(" and ");
+  const keeperServes = !C.custom && C.name === "devnet" && (t.seats.includes(C.services.seat) || t.images.length > 0);
+  box.replaceChildren(
+    h("div", {}, `Publishes the ${plural(lock.entries.length, "crates.io package")} of ${lock.root} on-chain, read by ${who}${t.quorum > 1 ? `, ${t.quorum} agreeing per entry` : ""}.`),
+    h("div", {}, `Rent: ${rent == null ? "…" : `${(rent / 1e9).toFixed(5)} SOL`}, returned when you close it.`),
+    h("div", {}, t.bounty > 0n ? `Bounty: ${tokens(t.bounty)} per missing reading, at most ${tokens(BigInt(lock.entries.length * t.quorum) * t.bounty)} deposited at Seal.`
+      : keeperServes ? "No bounty: the project's devnet keeper reads for free."
+      : h("span", { class: "warn" }, "No bounty, and no keeper of this project reads these seats. Set a bounty, or run pqtlsn-sol lockfile keep.")));
+}
+
 function ready() {
-  let why = !lock ? (lockText == null ? "load a Cargo.lock" : "name the program's package (see above)") : !subject ? "name a program" : !signer ? "connect a wallet" : null;
-  if (!why) try { terms(); } catch (e) { why = e.message; }
-  $("attest").disabled = !!why;
-  $("attest").title = why || "";
+  $("step-lock").classList.toggle("done", !!lock && !editLock);
+  $("step-program").hidden = !lock;
+  $("step-create").hidden = !lock || !subject;
+  let why = !lock ? (lockText == null ? "load a Cargo.lock" : "choose the program's package") : !subject ? "enter the program id" : null;
+  let t = null;
+  if (!why) try { t = terms(); } catch (e) { why = e.message; }
+  if (!why && !signer) why = "connect a wallet";
+  gate($("attest"), $("attest-why"), why);
+  summarize(t);
 }
 
 /** The local key an attestation's Create was signed with, kept while this tab lives: a retry of a
@@ -475,7 +578,7 @@ async function attest() {
   $("attest").disabled = true;
   $("progress").replaceChildren();
   const t = terms();
-  if (!C.services.sentryAdmin) throw new Error("this page knows no crates.io sentry on this cluster: attest with `pqtlsn-sol lockfile attest`");
+  if (!C.services.sentryAdmin) throw new Error("This page knows no crates.io sentry on this cluster. Attest with `pqtlsn-sol lockfile attest`.");
   const sentry = b58encode((await pda([utf8("sentry"), b58decode(C.services.sentryAdmin)], C.programs.sentry))[0]);
   const keeperServes = t.seats.includes(C.services.seat) || t.images.length > 0;
   // One attestation per (program, lockfile, payer) in flight: a retry resumes it from the chain at
@@ -485,23 +588,23 @@ async function attest() {
   if (prior) {
     const [acc] = await freshAccounts(C.rpc, [prior.attestation]);
     now = decodeAttestation(acc, C.programs.lockfile, S);
-    if (now && now.payer === signer.address) log(`resuming attestation ${prior.attestation} from the chain: ${now.state}, ${now.posted} of ${now.nEntries} entries posted`);
+    if (now && now.payer === signer.address) log(`Resuming attestation ${prior.attestation} from the chain: ${now.state}, ${now.posted} of ${now.nEntries} entries posted.`);
     else {
       const fate = prior.created ? "landed" : await signatureFate(C.url, prior.createSig, prior.lastValid);
-      if (fate === "unknown") throw new Error(`attestation ${prior.attestation}'s Create (${prior.createSig}) may still land: its outcome is known when its blockhash ages out, about a minute. Press Attest again then; nothing is created twice.`);
-      if (fate === "landed") { pending.drop(key); throw new Error(`attestation ${prior.attestation} was created and is gone (closed): attest again to make a new one`); }
-      log(`attestation ${prior.attestation} was never created (its Create ${fate}): creating it now`);
+      if (fate === "unknown") throw new Error(`Attestation ${prior.attestation}'s Create (${prior.createSig}) may still land. Its outcome is known in about a minute, when its blockhash ages out. Press Create again then: nothing is created twice.`);
+      if (fate === "landed") { pending.drop(key); throw new Error(`Attestation ${prior.attestation} was created and is gone (closed). Create again to make a new one.`); }
+      log(`Attestation ${prior.attestation} was never created (its Create ${fate}). Creating it now.`);
       now = null;
     }
   }
-  if (now && now.state !== "POSTING") { pending.drop(key); log(`attestation ${prior.attestation} is ${now.state}: nothing left to send`, "ok"); return watch(prior.attestation); }
+  if (now && now.state !== "POSTING") { pending.drop(key); log(`Attestation ${prior.attestation} is ${now.state}: nothing left to send.`, "ok"); return watch(prior.attestation); }
   // What is already recorded: each entry's artifact at the sentry (one read per 100 entries) keeps
   // the version's first and latest readings. Those from a seat and prover these terms accept count
   // while POSTING, unpaid (Reuse), at most what each entry still needs, each seat once: once an
   // entry is PRESENT the program refuses another (NOT_WANTED), and that refusal would undo the whole
   // transaction it is in. An accepted reading naming another checksum would make the attestation
   // FAILED at once: refused here before anything is sent.
-  log(`checking which readings crates.io already gave (${lock.entries.length} entries)`);
+  log(`Reading what the sentry already holds for ${plural(lock.entries.length, "entry", "entries")}…`);
   const artAddrs = [];
   for (const e of lock.entries) artAddrs.push(b58encode(await artifactAddress(pda, C.programs.sentry, sentry, e.crate, e.version)));
   const artAccs = [];
@@ -518,7 +621,7 @@ async function attest() {
       for (const [latest, rd] of [[false, art.first], [true, art.latest]]) {
         if (!rd || seen.includes(rd.seat) || !accepts(t, rd)) continue;
         seen.push(rd.seat);
-        if (rd.checksum !== hex(e.checksum)) throw new Error(`seat ${rd.seat} already read ${e.crate} ${e.version} from crates.io with checksum ${rd.checksum}, and your lockfile says ${hex(e.checksum)}: this attestation would be FAILED at once. Check the lockfile (or crates.io: a republished version?)`);
+        if (rd.checksum !== hex(e.checksum)) throw new Error(`Seat ${rd.seat} already read ${e.crate} ${e.version} from crates.io with checksum ${rd.checksum}; your lockfile says ${hex(e.checksum)}. This attestation would be FAILED at once. Check the lockfile, or whether crates.io republished the version.`);
         if (have >= t.quorum || counted(i).includes(rd.seat)) continue;
         have++;
         reusable.push({ index: i, artifact: artAddrs[i], latest });
@@ -529,7 +632,7 @@ async function attest() {
   const deposit = BigInt(missing) * t.bounty;
   const accountLen = attestationLen(S, lock, t);
   const rent = await rentFor(C.url)(accountLen);
-  log(`${reusable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
+  log(`${reusable.length} reading${reusable.length === 1 ? " counts" : "s count"} now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
   if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}), so the devnet keeper will not fill this. Run pqtlsn-sol lockfile keep for your seats.`, "warn");
   let att = null, address = prior?.attestation;
   if (!now) {
@@ -553,7 +656,7 @@ async function attest() {
   txs.push([await ix.createAta(signer.address, signer.address), await ix.seal(signer.address, address, await ata(signer.address, C.mint))]);
   labels.push("seal");
   extra.push([]);
-  log(`attestation ${address}: ${txs.length} transactions (${labels.join(", ")}). Your wallet asks once per group of 8.`);
+  log(`Attestation ${address}: ${plural(txs.length, "transaction")} (${labels.join(", ")}). Your wallet asks once per 8.`);
   // What leaves the wallet, per group: the account's rent (a System CreateAccount, counted from the
   // instruction) and the deposit escrow's at Create; the deposit at Seal, which the program computes
   // then and which is at most a bounty for every reading of every entry.
@@ -562,12 +665,12 @@ async function attest() {
   for (let g = 0; g < txs.length; g += 8) {
     const hasCreate = g === 0 && !now, hasSeal = g + 8 >= txs.length;
     const spend = { tokens: hasSeal ? most : 0n, rentBytes: hasCreate ? [165] : [],
-      words: `${hasCreate ? `Create attestation ${address} about ${t.subject} (its account's rent, ${(rent / 1e9).toFixed(5)} SOL, and its deposit escrow's come back when you close it)` : `Continue attestation ${address}`}${hasSeal ? `; Seal it, which moves the deposit (${tokens(deposit)} now, at most ${tokens(most)} if readings vanish meanwhile) into its escrow` : ""}.` };
+      words: `${hasCreate ? `Create attestation ${address} about ${t.subject}. Its rent (${(rent / 1e9).toFixed(5)} SOL) and its escrow's come back when you close it.` : `Continue attestation ${address}.`}${hasSeal ? ` Seal it: the deposit (${tokens(deposit)} now, at most ${tokens(most)} if readings vanish meanwhile) moves into its escrow.` : ""}` };
     try {
       await sendAll(C, signer, txs.slice(g, g + 8), { spend, extra: extra.slice(g, g + 8),
         onSigned: (sigs, lastValid) => {
           if (hasCreate) pending.set(key, { attestation: address, createSig: sigs[0], lastValid });
-          log(h("span", {}, `signed ${sigs.length} transaction${sigs.length > 1 ? "s" : ""}: `, sigs.map((x, i) => [i ? ", " : "", `${labels[g + i]} `, explorerTx(x)])));
+          log(h("span", {}, `Signed ${plural(sigs.length, "transaction")}: `, sigs.map((x, i) => [i ? ", " : "", `${labels[g + i]} `, explorerTx(x)])));
         },
         onConfirmed: (i, sig) => {
           if (hasCreate && i === 0) pending.set(key, { ...pending.get(key), created: true });
@@ -576,14 +679,14 @@ async function attest() {
     } catch (e) {
       if (e instanceof SendError) {
         if (hasCreate && e.index === 0 && e.outcome !== "unknown") pending.drop(key);
-        throw new Error(`${e.outcome === "unknown" ? "outcome unknown" : e.outcome}: ${e.message}. Press Attest again: it reads attestation ${address} from the chain and sends only what is missing.`);
+        throw new Error(`${e.outcome === "unknown" ? "outcome unknown" : e.outcome}: ${e.message}. Press Create again: it reads attestation ${address} from the chain and sends only what is missing.`);
       }
       throw e;
     }
   }
   pending.drop(key);
   const link = shareLink(address);
-  log(h("span", {}, "sealed. The link to share: ", h("a", { href: link }, link)), "ok");
+  log(h("span", {}, "Sealed. The link to share: ", h("a", { href: link }, link)), "ok");
   history.replaceState(null, "", link);
   await watch(address);
 }
@@ -595,15 +698,15 @@ async function watch(address, gen = generation) {
     if (gen !== generation) return;
     const [acc] = await freshAccounts(C.rpc, [address]);
     const a = decodeAttestation(acc, C.programs.lockfile, S);
-    if (!a) { log("the attestation is gone (closed?)", "bad"); return; }
+    if (!a) { log("The attestation is gone (closed?).", "bad"); return; }
     if (a.present !== last) {
       last = a.present;
       const now = a.entries.filter((e) => e.state === "PRESENT").map((e) => `${e.crate} ${e.version}`);
-      log(`${a.state}: ${a.present} of ${a.nEntries} present${now.length && a.state === "OPEN" ? ` (latest: ${now[now.length - 1]})` : ""}${a.state === "OPEN" ? ". A keeper reads each missing entry through a seat, one to two minutes each on devnet. This page checks every 20 s." : ""}`, a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "");
+      log(`${a.state}: ${a.present} of ${a.nEntries} present${now.length && a.state === "OPEN" ? ` (latest: ${now[now.length - 1]})` : ""}.${a.state === "OPEN" ? " A keeper reads each missing entry, one to two minutes each on devnet. This page checks every 20 s." : ""}`, a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "");
     }
     if (a.state !== "OPEN") { if (gen === generation) await lookup(address, gen); return; }
     await new Promise((r) => setTimeout(r, 20000));
   }
 }
 
-main().catch((e) => { (st ? st.set : console.error)(`error: ${e.message}`); console.error(e); });
+main().catch((e) => { (st ? st.set : console.error)(`Error: ${e.message}`); console.error(e); });

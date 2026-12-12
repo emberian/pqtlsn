@@ -31,8 +31,9 @@ use pqtlsn_sol_wire::account::request as rq;
 use reg::layout::artifact as A;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
@@ -293,7 +294,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let seats = s.seats_to_ask(&ctx, a.seat.as_deref(), &[])?;
             let l = s.lists().flat();
             let who = crate::sentry::proving(&ctx.keypair()?.address(), &[l.accept()], &|p: &Address| crate::sentry::last_commit_slot(&ctx, p))?;
-            let row = read_checksums(&ctx, &s, &[(a.krate.clone(), a.ver.clone())], &seats, &who, &mut nothing, out)?;
+            let row = read_checksums(&ctx, &s, &[(a.krate.clone(), a.ver.clone())], &seats, &who, None, &mut nothing, out)?;
             out.line(format!("{} {}  {}", a.krate, a.ver, row["line"].as_str().unwrap_or_default()));
             if let Value::Object(m) = row {
                 for (k, v) in m.into_iter().filter(|(k, _)| k != "line") {
@@ -499,6 +500,13 @@ impl Sentry {
             .ok_or_else(|| format!("{krate} {version}: not a crate name and version the sentry reads"))
     }
 
+    /// The template digest of a request reading `names` (crates.io readings, in order) in one
+    /// session: the digest of their list ([`list_templates`]). What [`Self::question`] asks, and
+    /// what a keeper finds its own open request of the same readings by ([`held_for`]).
+    pub fn list_template(&self, names: &[(String, String)]) -> Res<[u8; 32]> {
+        Ok(pqtlsn_tls::request::requests_digest(&list_templates(self.name(), names)?))
+    }
+
     /// The question crates.io readings of `names` ((crate, version), 1 to `MAX_REQUESTS`) from any
     /// of `seats` ask, one request each, sent in one session as the sentry reads each response,
     /// pinning the one of the sentry's keys the registry presents ([`answer::presented_key`]),
@@ -515,7 +523,7 @@ impl Sentry {
         let requests = self.version_requests(names)?;
         let digests = list_templates(self.name(), names)?;
         let queries = reg::queries(reg::SOURCE_CRATES_IO).ok_or("a sentry of an unknown source")?;
-        let template = pqtlsn_tls::request::requests_digest(&digests);
+        let template = self.list_template(names)?;
         Ok((self.asked(ctx, requests, queries.concat(), seats, who, template, out)?, digests))
     }
 
@@ -612,12 +620,13 @@ impl Sentry {
     }
 
     /// How many of `names` (crates.io readings, in order) the next session of this sentry's keeper
-    /// asks of a seat admitting `budget` bytes ([`batch_size`] under the registry's probe).
-    pub fn batch_size(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, out: &Out) -> Res<usize> {
+    /// asks of a seat admitting `budget` bytes ([`batch_size`] under the registry's probe), and at
+    /// most `most` (what the seats asked take now, [`Budgets::most`]; at least one).
+    pub fn batch_size(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, most: usize, out: &Out) -> Res<usize> {
         let Some(first) = names.first() else { return Ok(0) };
         let p = self.version_probe(ctx, first, out)?;
         let requests = self.version_requests(names)?;
-        batch_size(&p, &requests, budget)?.ok_or_else(|| {
+        batch_size(&p, &requests, budget)?.map(|n| n.min(most.max(1))).ok_or_else(|| {
             format!(
                 "a session reading {} {} books {} MiB, more than the {} MiB of the seat asked (--seat-memory-mib, or the profile's serve.memory_budget_mb for it)",
                 first.0,
@@ -629,16 +638,26 @@ impl Sentry {
     }
 
     /// `names` cut into the batches [`Self::batch_size`] makes, in order, for a seat admitting
-    /// `budget` bytes.
-    pub fn batches(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, out: &Out) -> Res<Vec<std::ops::Range<usize>>> {
+    /// `budget` bytes, at most `most` readings each.
+    pub fn batches(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, most: usize, out: &Out) -> Res<Vec<Range<usize>>> {
         let mut at = 0;
         let mut out_batches = Vec::new();
         while at < names.len() {
-            let n = self.batch_size(ctx, &names[at..], budget, out)?;
+            let n = self.batch_size(ctx, &names[at..], budget, most, out)?;
             out_batches.push(at..at + n);
             at += n;
         }
         Ok(out_batches)
+    }
+
+    /// `names` cut into a keeper's batches: each run of them that a request of this keeper's still
+    /// holds open ([`Held`], of `held`) one batch, as that request asks it, so the keeper answers it
+    /// again rather than paying for another ([`keep_batch`]); the readings between those runs cut
+    /// as [`Self::batches`] cuts them.
+    pub fn plan(&self, ctx: &Ctx, names: &[(String, String)], held: &[Held], budget: usize, most: usize, out: &Out) -> Res<Vec<Range<usize>>> {
+        plan(names.len(), held, &|r| self.list_template(&names[r]), &mut |r: Range<usize>| {
+            Ok(self.batches(ctx, &names[r.clone()], budget, most, out)?.into_iter().map(|b| r.start + b.start..r.start + b.end).collect())
+        })
     }
 
     /// The artifact of (crate, version), and the `Track` that creates it if it does not exist yet
@@ -827,18 +846,47 @@ pub struct SeatMemory {
 /// The memory budgets of the seats a keeper asks, as it knows them: a seat publishes none, so it is
 /// the profile's `serve.memory_budget_mb` for a seat this operator runs, else the keeper's
 /// `--seat-memory-mib` (a stock seat's by default), and below the least booking a seat refused as
-/// never fitting.
+/// never fitting. Nothing a seat sends says how much of that budget is free (the sessions it runs
+/// and the prepared sessions it holds take theirs): a seat that refuses a session as busy is backed
+/// off from, and asked smaller batches ([`Busy`]).
 #[derive(Clone, Debug)]
 pub struct Budgets {
     assumed: usize,
     /// Seats that refused a session as never fitting their budget, with the least booking refused.
     refused: HashMap<Address, usize>,
+    /// Seats that refused a session at their session cap or memory budget.
+    busy: HashMap<Address, Busy>,
 }
+
+/// How a keeper backs off from a seat that refused a session at its session cap or memory budget
+/// (`pqtlsn_mpc::daemon::BUSY`): it is not asked for a while, and a new batch for it holds fewer
+/// readings, down to one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Busy {
+    /// The most readings a new batch for the seat holds: half of the refused batch's, at least one;
+    /// one more for each session it serves, until no cap is left ([`MAX_REQUESTS`]).
+    readings: usize,
+    /// The seat is not asked before this.
+    until: Instant,
+    /// What its last refusal made the keeper wait: the next waits twice that, at most
+    /// [`BUSY_WAIT_MOST`]; none once it serves, so the next refusal waits [`BUSY_WAIT`].
+    wait: Duration,
+}
+
+/// The wait after a seat's first refusal as busy.
+pub const BUSY_WAIT: Duration = Duration::from_secs(60);
+/// The longest wait after a seat's refusals as busy (the fifth in a row).
+pub const BUSY_WAIT_MOST: Duration = Duration::from_secs(960);
+const MAX_REQUESTS: usize = pqtlsn_tls::request::MAX_REQUESTS;
 
 impl Budgets {
     #[must_use]
     pub fn new(m: SeatMemory) -> Self {
-        Self { assumed: usize::try_from(m.seat_memory_mib).unwrap_or(usize::MAX).saturating_mul(1 << 20), refused: HashMap::new() }
+        Self {
+            assumed: usize::try_from(m.seat_memory_mib).unwrap_or(usize::MAX).saturating_mul(1 << 20),
+            refused: HashMap::new(),
+            busy: HashMap::new(),
+        }
     }
 
     /// Bytes `seat` admits a session of, as far as this keeper knows.
@@ -858,20 +906,40 @@ impl Budgets {
         seats.iter().map(|s| self.of(ctx, s)).min().unwrap_or(self.assumed)
     }
 
-    /// The seats of `seats` whose budget admits a session of `booked` bytes.
+    /// The most readings a new batch for `seats` holds now: the least that a seat of them that
+    /// refused as busy takes ([`Busy`]), else [`MAX_REQUESTS`].
     #[must_use]
-    pub fn admitting(&self, ctx: &Ctx, seats: &[Address], booked: usize) -> Vec<Address> {
-        seats.iter().copied().filter(|s| self.of(ctx, s) >= booked).collect()
+    pub fn most(&self, seats: &[Address]) -> usize {
+        seats.iter().filter_map(|s| self.busy.get(s)).map(|b| b.readings).min().unwrap_or(MAX_REQUESTS)
     }
 
-    /// Learn from `error`, a failed request's (its per-seat causes `seat <address>: ...`, as
-    /// [`answer::attempt`] gives them) which of `seats` refused a session of `booked` bytes as
-    /// never fitting its budget (`pqtlsn_mpc::daemon::SESSION_BEYOND_MEMORY` or
-    /// `RESPONSE_LIMIT_BEYOND_MEMORY`); a refusal naming no seat is every seat's. The seats learned.
-    pub fn refused(&mut self, error: &str, seats: &[Address], booked: usize) -> Vec<Address> {
-        use pqtlsn_mpc::daemon::{RESPONSE_LIMIT_BEYOND_MEMORY_WHY, SESSION_BEYOND_MEMORY_WHY};
-        let never = |t: &str| t.contains(SESSION_BEYOND_MEMORY_WHY) || t.contains(RESPONSE_LIMIT_BEYOND_MEMORY_WHY);
-        if !never(error) {
+    /// How long `seat` is still backed off from at `now` (`None`: it may be asked).
+    #[must_use]
+    pub fn waiting(&self, seat: &Address, now: Instant) -> Option<Duration> {
+        self.busy.get(seat).and_then(|b| b.until.checked_duration_since(now)).filter(|d| !d.is_zero())
+    }
+
+    /// The seats of `seats` asked at `now` for a session booking `booked` bytes of `readings`
+    /// readings (`None`: a held request's, whatever its size, [`Held`]): not backed off from,
+    /// their budget admitting it, and a new batch no larger than a seat that refused as busy takes.
+    #[must_use]
+    pub fn asking(&self, ctx: &Ctx, seats: &[Address], booked: usize, readings: Option<usize>, now: Instant) -> Vec<Address> {
+        seats
+            .iter()
+            .copied()
+            .filter(|s| {
+                self.waiting(s, now).is_none()
+                    && self.of(ctx, s) >= booked
+                    && readings.is_none_or(|n| self.busy.get(s).is_none_or(|b| n <= b.readings))
+            })
+            .collect()
+    }
+
+    /// Of `seats`, those `error` (a failed request's, its per-seat causes `seat <address>: ...` as
+    /// [`answer::attempt`] gives them) names with a cause `is` holds of; every seat when it names
+    /// none and `is` holds of it whole.
+    fn named(error: &str, seats: &[Address], is: impl Fn(&str) -> bool) -> Vec<Address> {
+        if !is(error) {
             return Vec::new();
         }
         let cause = |s: &Address| {
@@ -881,14 +949,172 @@ impl Budgets {
             Some(&rest[..rest.find("; seat ").unwrap_or(rest.len())])
         };
         let named: Vec<Address> = seats.iter().copied().filter(|s| cause(s).is_some()).collect();
-        let learned: Vec<Address> =
-            if named.is_empty() { seats.to_vec() } else { named.into_iter().filter(|s| cause(s).is_some_and(never)).collect() };
+        if named.is_empty() {
+            seats.to_vec()
+        } else {
+            named.into_iter().filter(|s| cause(s).is_some_and(&is)).collect()
+        }
+    }
+
+    /// Learn from `error` (as [`Self::named`] reads it) which of `seats` refused a session of
+    /// `booked` bytes as never fitting its budget (`pqtlsn_mpc::daemon::SESSION_BEYOND_MEMORY` or
+    /// `RESPONSE_LIMIT_BEYOND_MEMORY`). The seats learned.
+    pub fn refused(&mut self, error: &str, seats: &[Address], booked: usize) -> Vec<Address> {
+        use pqtlsn_mpc::daemon::{RESPONSE_LIMIT_BEYOND_MEMORY_WHY, SESSION_BEYOND_MEMORY_WHY};
+        let learned = Self::named(error, seats, |t| t.contains(SESSION_BEYOND_MEMORY_WHY) || t.contains(RESPONSE_LIMIT_BEYOND_MEMORY_WHY));
         for s in &learned {
             let b = self.refused.entry(*s).or_insert(booked);
             *b = (*b).min(booked);
         }
         learned
     }
+
+    /// Learn from `error` (as [`Self::named`] reads it) which of `seats` refused a batch of
+    /// `readings` readings at `now` as busy (`pqtlsn_mpc::daemon::BUSY_WHY`): each is backed off
+    /// from ([`Busy`]). The seats learned, with the most readings a new batch for each holds and
+    /// how long it is not asked.
+    pub fn busy(&mut self, error: &str, seats: &[Address], readings: usize, now: Instant) -> Vec<(Address, usize, Duration)> {
+        let learned = Self::named(error, seats, |t| t.contains(pqtlsn_mpc::daemon::BUSY_WHY));
+        learned
+            .into_iter()
+            .map(|s| {
+                let b = self.busy.entry(s).or_insert(Busy { readings: MAX_REQUESTS, until: now, wait: Duration::ZERO });
+                b.readings = b.readings.min((readings / 2).max(1));
+                b.wait = if b.wait.is_zero() { BUSY_WAIT } else { b.wait.saturating_mul(2).min(BUSY_WAIT_MOST) };
+                b.until = now + b.wait;
+                (s, b.readings, b.wait)
+            })
+            .collect()
+    }
+
+    /// `seat` served a session: a seat backed off from takes one more reading in a new batch (and
+    /// none fewer than [`MAX_REQUESTS`] is no cap at all), and its next refusal as busy waits
+    /// [`BUSY_WAIT`] again.
+    pub fn served(&mut self, seat: &Address) {
+        if let Some(b) = self.busy.get_mut(seat) {
+            b.readings += 1;
+            b.wait = Duration::ZERO;
+            if b.readings >= MAX_REQUESTS {
+                self.busy.remove(seat);
+            }
+        }
+    }
+}
+
+/// A request of this keeper's key that is OPEN and unanswered (never committed, or reopened) and
+/// may not settle yet: its escrow and rent are held until its deadline whatever the keeper does, so
+/// a later batch of the same readings answers it again rather than paying for another
+/// ([`keep_batch`]). A seat that refuses its session at the hello leaves it so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub request: Address,
+    /// The template digest it names (its list's, [`Sentry::list_template`]).
+    pub template: [u8; 32],
+    /// Its requests: the readings of its batch.
+    pub n: usize,
+    /// The seats it lists, struck ones left out.
+    pub seats: Vec<Address>,
+    /// The provers a pool request lists (`None`: self-proving).
+    pub provers: Option<Vec<Address>>,
+    pub deadline: u64,
+    /// A session may still start before its deadline ([`answer::session_slots`]).
+    pub answerable: bool,
+}
+
+impl Held {
+    /// The request at `at` (account bytes `d`), if it is one of `me`'s held at `slot`.
+    fn read(at: Address, d: &[u8], me: &Address, slot: u64) -> Option<Self> {
+        if !rq::is_request(d) || d[rq::REQUESTER..rq::REQUESTER + 32] != me[..] || d[rq::STATE] != rq::OPEN || d[rq::SETTLED] != 0 {
+            return None;
+        }
+        // Past its deadline (or with every seat struck) it settles now: the sweep's, not held.
+        if !crate::finish::settles_from(d).is_some_and(|from| slot <= from) {
+            return None;
+        }
+        let deadline = u64::from_le_bytes(d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().ok()?);
+        Some(Self {
+            request: at,
+            template: d[rq::TEMPLATE..rq::TEMPLATE + 32].try_into().ok()?,
+            n: usize::from(d[rq::N_REQUESTS]),
+            seats: rq::seats(d)?.iter().copied().filter(|s| !rq::struck(d, s)).collect(),
+            provers: (d[rq::MODE] == rq::MODE_POOL).then(|| rq::provers(d).unwrap_or_default().to_vec()),
+            deadline,
+            answerable: slot.saturating_add(answer::session_slots(d[rq::N_REQUESTS])) < deadline,
+        })
+    }
+
+    /// Who answers it: this key, or the provers it lists.
+    #[must_use]
+    pub fn proving(&self) -> Proving {
+        self.provers.clone().map_or(Proving::Myself, Proving::Listed)
+    }
+}
+
+/// This key's held requests ([`Held`]), only those naming `template` when it is given.
+fn held_requests(ctx: &Ctx, template: Option<&[u8; 32]>) -> Res<Vec<Held>> {
+    let me = ctx.keypair()?.address();
+    let mut filters = vec![
+        json!({"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&rq::MAGIC)}}),
+        json!({"memcmp": {"offset": rq::REQUESTER, "bytes": b58(&me)}}),
+    ];
+    if let Some(t) = template {
+        filters.push(json!({"memcmp": {"offset": rq::TEMPLATE, "bytes": b58(t)}}));
+    }
+    let slot = ctx.chain.slot()?;
+    Ok(ctx.chain.program_accounts(&ctx.base(), Value::Array(filters))?.into_iter().filter_map(|(at, d)| Held::read(at, &d, &me, slot)).collect())
+}
+
+/// Every request this key holds ([`Held`]): what a keeper's batches are cut around ([`Sentry::plan`]).
+pub fn held_all(ctx: &Ctx) -> Res<Vec<Held>> {
+    held_requests(ctx, None)
+}
+
+/// The request this key holds that names `template`, if any (one a session may still start for
+/// first).
+pub fn held_for(ctx: &Ctx, template: &[u8; 32]) -> Res<Option<Held>> {
+    let mut held = held_requests(ctx, Some(template))?;
+    held.sort_by_key(|h| !h.answerable);
+    Ok(held.into_iter().next())
+}
+
+/// The batches of `len` readings, in order: each run that is the list of a request in `held` (by
+/// its template, `template` of the run's range) one batch; the readings between such runs cut by
+/// `cut`.
+pub fn plan(
+    len: usize,
+    held: &[Held],
+    template: &dyn Fn(Range<usize>) -> Res<[u8; 32]>,
+    cut: &mut dyn FnMut(Range<usize>) -> Res<Vec<Range<usize>>>,
+) -> Res<Vec<Range<usize>>> {
+    let mut sizes: Vec<usize> = held.iter().map(|h| h.n).filter(|&n| n > 0).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes.dedup();
+    let (mut batches, mut run, mut i) = (Vec::new(), 0, 0);
+    while i < len {
+        let mut found = None;
+        for &n in sizes.iter().filter(|&&n| i + n <= len) {
+            let t = template(i..i + n)?;
+            if held.iter().any(|h| h.n == n && h.template == t) {
+                found = Some(n);
+                break;
+            }
+        }
+        match found {
+            Some(n) => {
+                if run < i {
+                    batches.extend(cut(run..i)?);
+                }
+                batches.push(i..i + n);
+                i += n;
+                run = i;
+            }
+            None => i += 1,
+        }
+    }
+    if run < len {
+        batches.extend(cut(run..len)?);
+    }
+    Ok(batches)
 }
 
 /// The crates.io readings of `names` (1 to `MAX_REQUESTS` (crate, version)) from any of `seats`
@@ -896,7 +1122,8 @@ impl Budgets {
 /// serves a session is the readings' seat), proved by `who`: the artifacts tracked first if new
 /// (one in the request's creating transaction, more in their own), the request created and
 /// answered in this process (self-proving) or by the prover it names (a pool request this key
-/// follows to its conclusion, [`answer::awaited`]), `then` run while it is open, then each response
+/// follows to its conclusion, [`answer::awaited`]), or `held`, this key's own request of the same
+/// readings still open ([`Held`]), answered again; `then` run while it is open, then each response
 /// read whole recorded in its artifact, what `then` adds, and the request's settlement and close
 /// ([`settle`]). A response not read whole (a cut, an over-limit stream) records nothing: the
 /// keeper asks for it again. A named prover that does not commit in time is passed over by this
@@ -909,6 +1136,7 @@ pub fn read_checksums(
     names: &[(String, String)],
     seats: &[Address],
     who: &Proving,
+    held: Option<Address>,
     then: &mut Then<'_>,
     out: &Out,
 ) -> Res<Value> {
@@ -929,7 +1157,7 @@ pub fn read_checksums(
         Vec::new()
     };
     let (q, digests) = s.question(ctx, names, seats, who, out)?;
-    let mut row = asked(ctx, s, q, &digests, who, &arts, &lead, then, out)?;
+    let mut row = asked(ctx, s, q, &digests, who, held, &arts, &lead, then, out)?;
     row["entries"] = names.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().into();
     Ok(row)
 }
@@ -950,7 +1178,7 @@ pub fn read_batch(
 ) -> Res<Value> {
     let q = s.batch_question(ctx, names, ranges, seats, who, out)?;
     let template = q.template.ok_or("an OSV batch names its template")?;
-    asked(ctx, s, q, &[template], who, &[], &[], then, out)
+    asked(ctx, s, q, &[template], who, None, &[], &[], then, out)
 }
 
 /// The request `req` settled and closed with `parts` first in the same transaction (when one
@@ -976,9 +1204,45 @@ pub fn settle(ctx: &Ctx, req: &Address, parts: &[(&'static str, Vec<Instruction>
     }
 }
 
-/// Ask `q` (its create transaction led by `lead`; `digests` its requests' template digests) and
-/// conclude it: [`read_checksums`] and [`read_batch`]; with `arts` (one per request), each response
-/// read whole is recorded in its artifact.
+/// A keeper's request for `q`, answered by `who`: `held`, this key's own request of the same
+/// readings still open ([`Held`]), answered again, or else a new one, its create transaction led
+/// by `lead`. A request that fails and is still OPEN is left open: its escrow is held until its
+/// deadline either way, and the keeper answers it again rather than paying for another
+/// ([`keep_batch`]); this key's expired ones are settled and closed by the sweep
+/// ([`crate::finish::sweep`]). One that fails otherwise is settled and closed if it may be.
+pub fn keeper_answer(ctx: &Ctx, q: &Question, held: Option<Address>, lead: &[Instruction], who: &Proving, out: &Out) -> Res<(Address, Answer)> {
+    crate::finish::sweep(ctx, out)?;
+    let req = match held {
+        Some(r) => {
+            out.note(format!("request {}: this key's own, still OPEN for these readings: answered again, not made anew", b58(&r)));
+            r
+        }
+        None => answer::create_with(ctx, q, lead, out)?.request,
+    };
+    match who.answer(ctx, &req, q, out) {
+        Ok(a) => Ok((req, a)),
+        Err(e) => {
+            let d = crate::finish::request(ctx, &req)?;
+            let slot = ctx.chain.slot()?;
+            if d[rq::STATE] == rq::OPEN && crate::finish::settles_from(&d).is_some_and(|from| slot <= from) {
+                return Err(format!(
+                    "request {} failed: {e}; it stays OPEN until its deadline (slot {}), and this keeper answers it again rather than making another",
+                    b58(&req),
+                    u64::from_le_bytes(d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().expect("8"))
+                ));
+            }
+            Err(match crate::finish::finish(ctx, &req, out) {
+                Ok(_) => format!("request {} failed: {e}", b58(&req)),
+                Err(f) => format!("request {} failed: {e}; its settlement failed too: {f}", b58(&req)),
+            })
+        }
+    }
+}
+
+/// Ask `q` (its create transaction led by `lead`; `digests` its requests' template digests), or
+/// answer `held` again ([`keeper_answer`]), and conclude it: [`read_checksums`] and
+/// [`read_batch`]; with `arts` (one per request), each response read whole is recorded in its
+/// artifact.
 #[allow(clippy::too_many_arguments)]
 fn asked(
     ctx: &Ctx,
@@ -986,27 +1250,14 @@ fn asked(
     q: Question,
     digests: &[[u8; 32]],
     who: &Proving,
+    held: Option<Address>,
     arts: &[Address],
     lead: &[Instruction],
     then: &mut Then<'_>,
     out: &Out,
 ) -> Res<Value> {
     let osv = arts.is_empty();
-    if *who != Proving::Myself {
-        crate::finish::sweep(ctx, out)?;
-    }
-    let made = answer::create_with(ctx, &q, lead, out)?;
-    let req = made.request;
-    let ans = who.answer(ctx, &req, &q, out);
-    let ans = match ans {
-        Ok(a) => a,
-        Err(e) => {
-            return Err(match crate::finish::finish(ctx, &req, out) {
-                Ok(_) => format!("request {} failed: {e}", b58(&req)),
-                Err(f) => format!("request {} failed: {e}; its settlement failed too: {f}", b58(&req)),
-            });
-        }
-    };
+    let (req, ans) = keeper_answer(ctx, &q, held, lead, who, out)?;
     let me = ctx.keypair()?.address();
     let results = ctx.ix()?.pdas.results(&me, &req);
     let read = Read { request: req, answer: &ans, at: (0..digests.len()).map(|index| At { index, digests: digests.to_vec(), results }).collect() };
@@ -1089,11 +1340,14 @@ impl Keeper for ListKeeper<'_> {
     const ENTRY_GAP: Duration = Duration::from_secs(1);
 
     fn wanted(&mut self, out: &Out) -> Res<Vec<Vec<(String, String)>>> {
+        crate::finish::sweep(self.ctx, out)?;
         if self.list.is_empty() {
             return Ok(Vec::new());
         }
-        let budget = self.budgets.least(self.ctx, &self.seats()?);
-        Ok(self.sentry.batches(self.ctx, &self.list, budget, out)?.into_iter().map(|r| self.list[r].to_vec()).collect())
+        let seats = self.seats()?;
+        let (budget, most) = (self.budgets.least(self.ctx, &seats), self.budgets.most(&seats));
+        let held = held_all(self.ctx)?;
+        Ok(self.sentry.plan(self.ctx, &self.list, &held, budget, most, out)?.into_iter().map(|r| self.list[r].to_vec()).collect())
     }
 
     fn label(&self, names: &Vec<(String, String)>) -> String {
@@ -1101,38 +1355,113 @@ impl Keeper for ListKeeper<'_> {
     }
 
     fn work(&mut self, names: Vec<(String, String)>, out: &Out) -> Res<Value> {
-        let (seats, booked) = admitting(self.ctx, &self.budgets, &self.sentry, &names, self.seats()?, out)?;
-        let l = self.sentry.lists().flat();
-        let who = crate::sentry::proving(&self.ctx.keypair()?.address(), &[l.accept()], &|p: &Address| crate::sentry::last_commit_slot(self.ctx, p))?;
-        read_checksums(self.ctx, &self.sentry, &names, &seats, &who, &mut nothing, out)
-            .map_err(|e| learned(&mut self.budgets, e, &seats, booked, out))
+        let (ctx, sentry, named) = (self.ctx, &self.sentry, self.seat);
+        let batch = KeptBatch { template: sentry.list_template(&names)?, readings: names.len(), booked: sentry.booking(ctx, &names, out)? };
+        let chosen = || match named {
+            Some(s) => Ok(vec![s]),
+            None => sentry.seats_to_ask(ctx, None, &[]),
+        };
+        let ask = |seats: &[Address], held: Option<&Held>| {
+            let who = match held {
+                Some(h) => h.proving(),
+                None => {
+                    let l = sentry.lists().flat();
+                    crate::sentry::proving(&ctx.keypair()?.address(), &[l.accept()], &|p: &Address| crate::sentry::last_commit_slot(ctx, p))?
+                }
+            };
+            read_checksums(ctx, sentry, &names, seats, &who, held.map(|h| h.request), &mut nothing, out)
+        };
+        keep_batch(ctx, &mut self.budgets, &batch, chosen, ask, out)
     }
 }
 
-/// Of `seats` (chosen for a batch of `names` since the round sized it), those whose budget admits the
-/// batch's session ([`Budgets::admitting`]), with its booking: a seat that would refuse it as never
-/// fitting is not listed. None left is an error, and the next round sizes its batches for them.
-pub fn admitting(ctx: &Ctx, budgets: &Budgets, s: &Sentry, names: &[(String, String)], seats: Vec<Address>, out: &Out) -> Res<(Vec<Address>, usize)> {
-    let booked = s.booking(ctx, names, out)?;
-    let fit = budgets.admitting(ctx, &seats, booked);
-    if fit.is_empty() {
+/// A batch of a keeper's readings: its list's template digest ([`Sentry::list_template`]), how
+/// many readings, and the bytes a seat books for its session ([`Sentry::booking`]).
+#[derive(Clone, Copy, Debug)]
+pub struct KeptBatch {
+    pub template: [u8; 32],
+    pub readings: usize,
+    pub booked: usize,
+}
+
+/// One batch, as both keepers ask it (`sentry keep`, `lockfile keep`). A request of this keeper's
+/// still open for the same readings ([`held_for`]) is answered again, through the seats it lists,
+/// rather than another paid for while its escrow is held anyway; one too near its deadline for a
+/// session is waited out (the sweep settles it after its deadline, and a later round asks anew).
+/// Otherwise `chosen()` are the seats a new request would list. Of those, the ones asked are those
+/// `budgets` lets the keeper ask now ([`Budgets::asking`]); when every one is backed off from, the
+/// row says so and nothing is asked. `ask` asks them (with the held request, if any): from its
+/// failure `budgets` learns the seats that refused the session as busy or as never fitting
+/// ([`learned`]), from its success the seat that served (its row's `seat`).
+pub fn keep_batch(
+    ctx: &Ctx,
+    budgets: &mut Budgets,
+    batch: &KeptBatch,
+    chosen: impl FnOnce() -> Res<Vec<Address>>,
+    ask: impl FnOnce(&[Address], Option<&Held>) -> Res<Value>,
+    out: &Out,
+) -> Res<Value> {
+    let held = held_for(ctx, &batch.template)?;
+    if let Some(h) = held.as_ref().filter(|h| !h.answerable) {
+        return Ok(json!({
+            "line": format!(
+                "request {} of these readings is OPEN until its deadline (slot {}), too near it for a session: they are asked again once it settles",
+                b58(&h.request),
+                h.deadline
+            ),
+            "request": b58(&h.request), "skipped": true,
+        }));
+    }
+    let listed = match &held {
+        Some(h) => h.seats.clone(),
+        None => chosen()?,
+    };
+    let now = Instant::now();
+    let seats = budgets.asking(ctx, &listed, batch.booked, held.is_none().then_some(batch.readings), now);
+    if seats.is_empty() {
+        let waits: Vec<String> = listed.iter().filter_map(|s| budgets.waiting(s, now).map(|d| format!("seat {} for {} s more", b58(s), d.as_secs().max(1)))).collect();
+        if !listed.is_empty() && waits.len() == listed.len() {
+            let mut row = json!({"line": format!("backing off ({}): it refused a session at its session cap or memory budget", waits.join(", ")), "skipped": true});
+            if let Some(h) = &held {
+                row["request"] = b58(&h.request).into();
+            }
+            return Ok(row);
+        }
         return Err(format!(
-            "no seat asked admits this batch's session ({} MiB; the least budget among them {} MiB): the next round's batches are sized for them",
-            booked >> 20,
-            budgets.least(ctx, &seats) >> 20
+            "no seat asked admits this batch's session now ({} readings, {} MiB; the least budget among them {} MiB): the next round's batches are sized for them",
+            batch.readings,
+            batch.booked >> 20,
+            budgets.least(ctx, &listed) >> 20
         ));
     }
-    Ok((fit, booked))
+    match ask(&seats, held.as_ref()) {
+        Ok(row) => {
+            if let Some(s) = row["seat"].as_str().and_then(|s| crate::net::addr("seat", s).ok()) {
+                budgets.served(&s);
+            }
+            Ok(row)
+        }
+        Err(e) => Err(learned(budgets, e, &seats, batch, out)),
+    }
 }
 
 /// A batch's failure `e`, from which `budgets` learns the seats of `seats` that refused its session
-/// of `booked` bytes as never fitting (said, and the next round's batches to them smaller).
-pub fn learned(budgets: &mut Budgets, e: String, seats: &[Address], booked: usize, out: &Out) -> String {
-    for s in budgets.refused(&e, seats, booked) {
+/// as never fitting (the next round's batches to them sized below it) or as busy (backed off from,
+/// and asked smaller batches), each said.
+pub fn learned(budgets: &mut Budgets, e: String, seats: &[Address], batch: &KeptBatch, out: &Out) -> String {
+    for s in budgets.refused(&e, seats, batch.booked) {
         out.note(format!(
             "seat {} refused a session of {} MiB as beyond its whole memory budget: its batches are sized below that from now on",
             b58(&s),
-            booked >> 20
+            batch.booked >> 20
+        ));
+    }
+    for (s, most, wait) in budgets.busy(&e, seats, batch.readings, Instant::now()) {
+        out.note(format!(
+            "seat {} refused a session of {} readings at its session cap or memory budget: not asked for {} s, and a new batch for it holds at most {most} until it serves one",
+            b58(&s),
+            batch.readings,
+            wait.as_secs()
         ));
     }
     e
@@ -1334,6 +1663,68 @@ mod tests {
         assert_eq!(b.refused(&any, &[s2], 3_500 << 20), vec![s2], "a refusal naming no seat is the seats asked");
         assert_eq!(b.refused(&error, &[s1], 3_200 << 20), vec![s1]);
         assert_eq!(b.refused.get(&s1), Some(&(3_000 << 20)), "the least booking refused");
+        assert!(b.busy(&error, &[s1, s2], 12, std::time::Instant::now()).is_empty(), "never is not busy");
+    }
+
+    /// A seat that refuses a batch at its session cap or memory budget (the devnet keeper of
+    /// 2026-12-12: 12 readings sized for a stock seat's whole budget, refused by a seat holding a
+    /// prepared session) is not asked for a minute, then two, four, up to sixteen, and a new batch
+    /// for it holds half the refused one's readings, down to one; each session it serves takes one
+    /// more back, and its next refusal waits a minute again. Only the seat whose cause says so.
+    #[test]
+    fn a_seat_at_its_cap_is_backed_off_from_and_asked_smaller_batches() {
+        use pqtlsn_mpc::daemon::BUSY_WHY;
+        use std::time::{Duration, Instant};
+        let mut b = super::Budgets::new(super::SeatMemory { seat_memory_mib: 4_096 });
+        let (s1, s2) = ([1u8; 32], [2u8; 32]);
+        let busy = format!("request X failed: seat {}: refused: {BUSY_WHY}; seat {}: connection refused", crate::out::b58(&s1), crate::out::b58(&s2));
+        let t0 = Instant::now();
+        assert_eq!(b.most(&[s1, s2]), 32, "no cap before a refusal");
+        assert_eq!(b.busy(&busy, &[s1, s2], 12, t0), vec![(s1, 6, Duration::from_secs(60))], "only the seat that said so");
+        assert!(b.refused(&busy, &[s1, s2], 1).is_empty(), "busy is not never");
+        assert_eq!(b.waiting(&s1, t0 + Duration::from_secs(59)), Some(Duration::from_secs(1)));
+        assert_eq!(b.waiting(&s1, t0 + Duration::from_secs(60)), None, "asked again after its wait");
+        assert_eq!(b.waiting(&s2, t0), None);
+        assert_eq!((b.most(&[s1]), b.most(&[s2]), b.most(&[s1, s2])), (6, 32, 6), "a request listing it holds what it takes");
+        let t1 = t0 + Duration::from_secs(60);
+        assert_eq!(b.busy(&busy, &[s1], 6, t1), vec![(s1, 3, Duration::from_secs(120))]);
+        assert_eq!(b.busy(&busy, &[s1], 3, t1), vec![(s1, 1, Duration::from_secs(240))]);
+        assert_eq!(b.busy(&busy, &[s1], 1, t1), vec![(s1, 1, Duration::from_secs(480))], "one reading at the least");
+        assert_eq!(b.busy(&busy, &[s1], 1, t1)[0].2, Duration::from_secs(960));
+        assert_eq!(b.busy(&busy, &[s1], 1, t1)[0].2, super::BUSY_WAIT_MOST, "at most sixteen minutes");
+        b.served(&s1);
+        assert_eq!(b.most(&[s1]), 2, "one more after a session it served");
+        assert_eq!(b.busy(&busy, &[s1], 2, t1), vec![(s1, 1, super::BUSY_WAIT)], "its next refusal waits a minute again");
+        for _ in 0..40 {
+            b.served(&s1);
+        }
+        assert_eq!(b.most(&[s1]), 32, "no cap once it serves batches as large as any");
+        let anon = format!("refused: {BUSY_WHY}");
+        assert_eq!(b.busy(&anon, &[s2], 4, t0).len(), 1, "a refusal naming no seat is the seats asked");
+    }
+
+    fn held(n: usize, template: [u8; 32]) -> super::Held {
+        super::Held { request: [9; 32], template, n, seats: vec![], provers: None, deadline: 0, answerable: true }
+    }
+
+    /// A keeper's batches are cut around its own open requests: the run a request reads is one
+    /// batch, as it was asked (so it is answered again, not paid for twice), wherever it falls; the
+    /// readings around it are cut afresh (here at most four a batch, as a smaller budget would).
+    #[test]
+    fn a_keepers_batches_keep_the_runs_its_open_requests_read() {
+        use std::ops::Range;
+        let template = |r: Range<usize>| -> crate::profile::Res<[u8; 32]> {
+            let mut t = [0u8; 32];
+            (t[0], t[1]) = (r.start as u8, r.end as u8);
+            Ok(t)
+        };
+        let mut cut = |r: Range<usize>| -> crate::profile::Res<Vec<Range<usize>>> { Ok(r.clone().step_by(4).map(|a| a..(a + 4).min(r.end)).collect()) };
+        let at = |a: usize, b: usize| template(a..b).unwrap();
+        assert_eq!(super::plan(10, &[], &template, &mut cut).unwrap(), vec![0..4, 4..8, 8..10], "none held: cut afresh");
+        assert_eq!(super::plan(12, &[held(6, at(2, 8))], &template, &mut cut).unwrap(), vec![0..2, 2..8, 8..12], "the held run, as it was asked");
+        let two = [held(3, at(0, 3)), held(12, at(5, 17))];
+        assert_eq!(super::plan(18, &two, &template, &mut cut).unwrap(), vec![0..3, 3..5, 5..17, 17..18]);
+        assert_eq!(super::plan(4, &[held(6, at(0, 6))], &template, &mut cut).unwrap(), vec![0..4], "a run longer than what is wanted now");
     }
 
     /// The devnet red of 2026-12-12 (`lockfile keep` refused every batch before creating its

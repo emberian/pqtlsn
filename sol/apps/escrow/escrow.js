@@ -342,6 +342,9 @@ async function route() {
   const g = ++generation;
   const f = new URLSearchParams(location.hash.slice(1));
   const payment = f.get("payment");
+  // A payment shown is the page: the proposal form waits behind "Propose another payment".
+  $("steps").hidden = !!payment;
+  $("propose-another").hidden = !payment;
   if (!payment) { $("view").replaceChildren(); return; }
   try { await renderPayment(payment, f.get("url"), g); } catch (e) { if (g === generation) st.set(`error: ${e.message}`); console.error(e); }
 }
@@ -371,9 +374,9 @@ function standing(b, now) {
   if (b.stateCode >= 2) return h("b", {}, `${b.state} ${when(b.settledAt)} (row ${b.row}: ${ROW_WORDS[b.row] || ""}): ${tokens(b.amount + b.payeeDeposit)} to the ${b.stateCode === 2 ? "payee" : "payer"}`);
   const r = releasedRow(b);
   if (b.stateCode === 1 && r) return h("b", { class: "ok" }, `released now if settled (row ${r}: ${ROW_WORDS[r]}): anyone may settle it`);
-  const how = `released when ${b.seat ? "one reading through the payer's seat or " : ""}readings from ${b.q} neutral seat${b.q > 1 ? "s" : ""} meet the condition`;
+  const how = `Released when ${b.seat ? "one reading through the payer's seat or " : ""}readings from ${b.q} neutral seat${b.q > 1 ? "s" : ""} meet the condition`;
   if (b.stateCode === 1 && now > b.refundAfter) return h("b", {}, `refunded if settled now (row 3: ${ROW_WORDS[3]}): anyone may settle it`);
-  return `${how}. Refunded after ${when(b.refundAfter)} (the deadline + ${b.maxSkewS} s to submit) if none does.`;
+  return `${how} (submitted within ${b.maxSkewS} s of their server Date).`;
 }
 
 async function renderPayment(address, url, g = generation) {

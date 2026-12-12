@@ -7,18 +7,32 @@
 <meta name="referrer" content="no-referrer">
 <title>sol-pqtlsn: drive your prover</title>
 <style>
+  :root { --fg: #1b1b1b; --dim: #666; --line: #ddd; --ok: #0a7a2f; --bad: #b3261e; --warn: #8a5a00; --bg2: #f6f6f4; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --line: #333; --ok: #5fd07f; --bad: #ff7b72; --warn: #e3b341; --bg2: #1d1d1d; } a { color: #8ab4f8; } }
   body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em auto; padding: 0 1em; max-width: 52em; }
+  /* Form controls from the page's own colours, in both schemes (native pickers follow color-scheme). */
+  :root { color-scheme: light dark; --bg: #fff; --field: #fbfbfa; --button: #efefec; --edge: #8a8a8a; --focus: #1a5fb4; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121212; --field: #1d1d1d; --button: #2a2a2a; --edge: #6e6e6e; --focus: #8ab4f8; } }
+  body { background: var(--bg); color: var(--fg); }
+  input, select, textarea, button { color: var(--fg); background-color: var(--field); border: 1px solid var(--edge); border-radius: 2px; }
+  button { background-color: var(--button); cursor: pointer; } button:hover:not(:disabled) { border-color: var(--fg); }
+  input::placeholder, textarea::placeholder { color: var(--dim); opacity: 1; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  button:disabled, input:disabled, select:disabled, textarea:disabled { color: var(--dim); border-style: dashed; cursor: not-allowed; }
+  input[type=checkbox], input[type=radio] { accent-color: var(--focus); }
+  input[type=file] { border: none; background: none; padding: 0; }
+  ::file-selector-button { font: inherit; color: var(--fg); background: var(--button); border: 1px solid var(--edge); border-radius: 2px; padding: 0.2em 0.5em; cursor: pointer; }
   h1 { font-size: 1.2em; }
   h2 { font-size: 1.05em; margin-top: 1.6em; }
   label { display: block; margin-top: .8em; }
   label input, label textarea, label select { margin-top: .2em; }
   label.check input { margin-top: 0; }
-  .hint { color: #666; font-size: .9em; }
+  .hint { color: var(--dim); font-size: .9em; }
   .hint::before { content: "· "; }
   input, textarea, select { width: 100%; font: inherit; box-sizing: border-box; }
   input[type=checkbox] { width: auto; }
-  pre { background: #f4f4f4; padding: .5em; white-space: pre-wrap; word-break: break-all; max-height: 30em; overflow: auto; }
-  .warn { color: #a00; font-weight: bold; }
+  pre { background: var(--bg2); padding: .5em; white-space: pre-wrap; word-break: break-all; max-height: 30em; overflow: auto; }
+  .warn { color: var(--bad); font-weight: bold; }
   .hash { word-break: break-all; }
   .hidden { display: none; }
 </style>

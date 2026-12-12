@@ -624,7 +624,7 @@ test("escrow: Settle pays the payee on a release and the payer on a refund, then
     assert.equal(settle.accounts[3], await ataOf(A.address), "a refund pays the payer's account");
     // Neither yet: no Settle, and what settles it said.
     await show(waiting);
-    assert.match(await text(page, "#view"), /released when one reading through the payer's seat or readings from 1 neutral seat meet the condition\. Refunded after \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC \(the deadline \+ 600 s to submit\) if none does\./);
+    assert.match(await text(page, "#view"), /Released when one reading through the payer's seat or readings from 1 neutral seat meet the condition \(submitted within 600 s of their server Date\)\./);
     assert.equal(await page.locator("#actions button", { hasText: "Settle" }).count(), 0);
     assert.deepEqual(errors, []);
     // The payer's Release pays the payee; the payee's Refund pays the payer.

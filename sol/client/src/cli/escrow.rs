@@ -411,7 +411,7 @@ impl<'a> Escrow<'a> {
             own_seat: a.my_seat.is_some(),
             name_only: a.name_only,
             keys: &keys,
-            value_kind: a.query.value_type.code(),
+            value_kind: a.query.kind().code(),
             target: a.target.as_bytes(),
             query_index: 0,
             template,

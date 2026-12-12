@@ -35,9 +35,11 @@ pub struct QueryArgs {
     /// body, which must then be a scalar). A segment of digits selects an array element.
     #[arg(long)]
     pub pointer: String,
-    /// The JSON kind the value must have.
-    #[arg(long = "type", value_enum, default_value_t)]
-    pub value_type: ValueType,
+    /// The JSON kind the value must have. Default: where the command probes the server before it
+    /// creates the request (`ask`, `request create`), the kind the probe's answer holds at the
+    /// pointer (said; number where it holds none); elsewhere number.
+    #[arg(long = "type", value_enum)]
+    pub value_type: Option<ValueType>,
     /// The response's media type must start with this.
     #[arg(long, default_value = "application/json")]
     pub content_type: String,
@@ -52,7 +54,13 @@ pub struct QueryArgs {
 
 impl QueryArgs {
     pub fn query(&self) -> Res<Query> {
-        pointer_query(&self.pointer, self.value_type.code(), &self.content_type, self.max_body, !self.no_require_date)
+        pointer_query(&self.pointer, self.kind().code(), &self.content_type, self.max_body, !self.no_require_date)
+    }
+
+    /// The kind `--type` names, number if none.
+    #[must_use]
+    pub fn kind(&self) -> ValueType {
+        self.value_type.unwrap_or_default()
     }
 }
 

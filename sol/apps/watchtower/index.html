@@ -9,29 +9,53 @@
 <style>
   :root { --fg: #1b1b1b; --dim: #666; --line: #ddd; --ok: #0a7a2f; --bad: #b3261e; --warn: #8a5a00; --bg2: #f6f6f4; }
   @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --line: #333; --ok: #5fd07f; --bad: #ff7b72; --warn: #e3b341; --bg2: #1d1d1d; } body { background: #121212; } a { color: #8ab4f8; } }
-  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg); margin: 0 auto; padding: 0.8em; max-width: 72em; }
-  h1 { font-size: 1.25em; margin: 0.2em 0; } h2 { font-size: 1.1em; margin-top: 1.6em; border-bottom: 1px solid var(--line); } h3 { font-size: 1em; margin-bottom: 0.3em; }
-  .bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: end; margin: 0.5em 0; }
-  .bar label, .form label { display: flex; flex-direction: column; font-size: 0.85em; color: var(--dim); }
-  .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(20em, 1fr)); gap: 0.5em 1em; margin: 0.5em 0; }
-  input, select, button, textarea { font: inherit; padding: 0.2em 0.4em; max-width: 100%; }
-  input.wide { width: 34em; } textarea { width: 100%; min-height: 6em; }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--fg); margin: 0 auto; padding: 0.8em; max-width: 60em; }
+  /* Form controls from the page's own colours, in both schemes (native pickers follow color-scheme). */
+  :root { color-scheme: light dark; --bg: #fff; --field: #fbfbfa; --button: #efefec; --edge: #8a8a8a; --focus: #1a5fb4; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121212; --field: #1d1d1d; --button: #2a2a2a; --edge: #6e6e6e; --focus: #8ab4f8; } }
+  body { background: var(--bg); color: var(--fg); }
+  input, select, textarea, button { color: var(--fg); background-color: var(--field); border: 1px solid var(--edge); border-radius: 2px; }
+  button { background-color: var(--button); cursor: pointer; } button:hover:not(:disabled) { border-color: var(--fg); }
+  input::placeholder, textarea::placeholder { color: var(--dim); opacity: 1; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  button:disabled, input:disabled, select:disabled, textarea:disabled { color: var(--dim); border-style: dashed; cursor: not-allowed; }
+  input[type=checkbox], input[type=radio] { accent-color: var(--focus); }
+  input[type=file] { border: none; background: none; padding: 0; }
+  ::file-selector-button { font: inherit; color: var(--fg); background: var(--button); border: 1px solid var(--edge); border-radius: 2px; padding: 0.2em 0.5em; cursor: pointer; }
+  h1 { font-size: 1.25em; margin: 0.2em 0; } h2 { font-size: 1.1em; margin-top: 1.6em; border-bottom: 1px solid var(--line); } h3 { font-size: 1em; margin: 0.9em 0 0.3em; }
+  .bar { display: flex; flex-wrap: wrap; gap: 0.5em; align-items: center; margin: 0.5em 0; }
+  .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(16em, 1fr)); gap: 0.5em 1em; margin: 0.3em 0 0.8em; }
+  .form label, .field { display: flex; flex-direction: column; font-size: 0.85em; color: var(--dim); }
+  input, select, button, textarea { font: inherit; padding: 0.2em 0.4em; max-width: 100%; box-sizing: border-box; }
+  input.wide { width: 34em; } textarea { width: 100%; min-height: 8em; }
   button.go { font-weight: bold; }
-  .notice { color: var(--dim); font-size: 0.9em; max-width: 46em; } .lede { margin: 0.6em 0 0.2em; } .hint { opacity: 0.85; } .hint::before { content: "· "; } .warnbox { border: 1px solid var(--warn); padding: 0.4em 0.8em; margin: 0.6em 0; }
+  .notice { color: var(--dim); font-size: 0.9em; max-width: 46em; } .lede { margin: 0.6em 0 0.2em; } .warnbox { border: 1px solid var(--warn); padding: 0.4em 0.8em; margin: 0.6em 0; }
   .status { color: var(--dim); font-size: 0.85em; min-height: 1.3em; }
+  .quiet { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.3em 1em; font-size: 0.85em; color: var(--dim); }
+  .quiet label { display: flex; flex-wrap: wrap; gap: 0.4em; align-items: center; }
   table { border-collapse: collapse; width: 100%; margin: 0.4em 0; }
   td, th { border-bottom: 1px solid var(--line); padding: 0.2em 0.5em 0.2em 0; text-align: left; vertical-align: top; }
-  th { color: var(--dim); font-weight: normal; }
-  .kv td:first-child { color: var(--dim); white-space: nowrap; width: 14em; }
+  .kv td:first-child { color: var(--dim); white-space: nowrap; width: 11em; }
+  @media (max-width: 760px) { input.wide { width: 100%; } .kv td:first-child { white-space: normal; width: 7em; } }
   .addr, .hash, .wrap { word-break: break-all; }
   .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .dim { color: var(--dim); }
   .trust { border-left: 3px solid var(--warn); padding: 0.3em 0.7em; background: var(--bg2); margin: 0.6em 0; font-size: 0.9em; }
-  .card { border: 1px solid var(--line); padding: 0.5em 0.8em; margin: 0.6em 0; }
-  .drop { border: 2px dashed var(--line); padding: 1em; text-align: center; color: var(--dim); }
+  .card { border: 1px solid var(--line); padding: 0.5em 0.8em; margin: 0.8em 0; }
+  .verdict { font-size: 1.15em; margin: 0.2em 0; } .verdict b { letter-spacing: 0.04em; }
+  .flag { border-left: 3px solid var(--warn); padding: 0.2em 0.7em; margin: 0.5em 0; }
+  details.entry { border-bottom: 1px solid var(--line); padding: 0.15em 0; } details.entry > summary { cursor: pointer; list-style-position: outside; }
+  details.entry[open] { padding-bottom: 0.4em; } details.entry .kv { font-size: 0.9em; }
+  .drop { border: 2px dashed var(--line); padding: 1.2em; text-align: center; }
   .drop.over { border-color: var(--ok); }
+  .pick input[type=file] { display: none; }
+  .pick { text-decoration: underline; cursor: pointer; }
+  .step { margin: 0.4em 0 1em; } .step.done > .body { display: none; }
+  .terms h4 { margin: 0.8em 0 0; font-size: 0.95em; } .terms p { margin: 0.1em 0 0.3em; }
   pre { background: var(--bg2); padding: 0.6em; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 0.3em 0; }
-  .hidden { display: none; }
-  @media (max-width: 760px) { input.wide { width: 100%; box-sizing: border-box; } }
+  [hidden], .hidden { display: none !important; }
+  button.link { background: none; border: none; padding: 0; color: inherit; text-decoration: underline; cursor: pointer; }
+  details.fold { border: 1px solid var(--line); padding: 0.3em 0.8em; margin: 0.6em 0; } details.fold > summary { cursor: pointer; color: var(--dim); }
+  .why { color: var(--dim); font-size: 0.9em; margin-left: 0.6em; }
   .log div { margin: 0.1em 0; }
   .custom { border: 3px solid var(--bad); padding: 0.4em 0.8em; margin: 0.6em 0; background: var(--bg2); }
   dialog { max-width: 60em; color: var(--fg); background: var(--bg2); border: 2px solid var(--warn); }
@@ -42,49 +66,64 @@
 <header>
 <h1>Watchtower</h1>
 <p class="lede"><b>Does crates.io still stand behind a program's dependencies?</b></p>
-<p class="notice">A <b>lockfile attestation</b> lists a program's crates.io dependencies on-chain. For each one, notary
-seats read crates.io's own record and the chain checks the session. Every checksum matches: COMPLETE. A yanked
-version or a security advisory raises a flag, with the reading that showed it.</p>
-<p class="notice">Enter a program id. This page reads the attestation and re-checks it in your browser.
-<a href="https://github.com/emberian/pqtlsn/blob/main/docs/LOCKFILE_ATTESTATION.md">How it works</a></p>
-<p class="notice"><a href="../">sol-pqtlsn</a> · <a href="../explorer/">Explorer</a> · <a href="../escrow/">Payments</a></p>
+<p class="notice">Notary seats read each crates.io dependency of a program from crates.io itself, and the chain
+records what they read. This page reads that record and checks it again in your browser.</p>
+<p class="notice"><a href="https://github.com/emberian/pqtlsn/blob/main/docs/LOCKFILE_ATTESTATION.md">How it works</a> · <a href="../">sol-pqtlsn</a> · <a href="../explorer/">Explorer</a> · <a href="../escrow/">Payments</a></p>
 <p class="warnbox" id="cluster-notice"></p>
-<div class="bar">
-  <label>Program id or attestation address<input id="target" class="wide" spellcheck="false" autocomplete="off"></label>
-  <button id="look">Look up</button>
-  <label>RPC endpoint<input id="rpc" spellcheck="false" autocomplete="off"></label>
-</div>
-<div class="status" id="status"></div>
 </header>
 <main>
+<label class="field" for="target">Program id or attestation address</label>
+<div class="bar"><input id="target" class="wide" placeholder="base58" spellcheck="false" autocomplete="off"><button id="look" class="go">Look up</button></div>
+<div class="quiet"><span class="status" id="status"></span><label id="rpc-field">RPC endpoint <input id="rpc" spellcheck="false" autocomplete="off"></label></div>
 <section id="view"></section>
-<section id="create">
+<p id="create-open"><button type="button" class="link" id="attest-own">Attest your own program</button></p>
+<section id="create" hidden>
 <h2>Attest a program</h2>
-<p class="notice">Drop a <code>Cargo.lock</code>. The page lists what the program's package depends on. Add each
-workspace member's <code>Cargo.toml</code> to leave dev-dependencies out.</p>
-<p class="notice">You need a wallet on this cluster with a little SOL. The rent comes back when you close the attestation.
-The bounty pays whoever brings each reading.</p>
-<div class="drop" id="drop">Drop a <code>Cargo.lock</code> here, choose it <input type="file" id="file" accept=".lock,text/plain">, or paste it:<textarea id="paste" spellcheck="false" placeholder="[[package]]&#10;name = &quot;...&quot;"></textarea></div>
-<div class="form">
-  <label>Program package<input id="root" list="roots" placeholder="a path package in the lockfile" spellcheck="false" autocomplete="off"><datalist id="roots"></datalist></label>
-  <label><span><code>Cargo.toml</code> files (optional) <span class="hint">to leave dev-dependencies out</span></span><input type="file" id="manifests" multiple accept=".toml,text/plain"></label>
+<div class="step" id="step-lock">
+  <h3>1. Your Cargo.lock</h3>
+  <div class="body">
+    <div class="drop" id="drop">Drop it here, or <label class="pick">choose it<input type="file" id="file" accept=".lock,text/plain"></label>. <button type="button" class="link dim" id="paste-open">Or paste it.</button></div>
+    <textarea id="paste" hidden spellcheck="false" placeholder="[[package]]&#10;name = &quot;...&quot;"></textarea>
+  </div>
+  <div id="lock-found"></div>
+  <label class="field" id="root-field" hidden>Which package is the program?<select id="root"></select></label>
+  <p class="notice" id="manifests-line" hidden>Optional: <label class="pick">add Cargo.toml files<input type="file" id="manifests" multiple accept=".toml,text/plain"></label> to leave dev-dependencies out.</p>
+  <div id="manifest-summary" class="notice"></div>
+  <details class="fold" id="lock-more" hidden><summary>The closure in detail</summary><div id="lock-summary"></div></details>
 </div>
-<div id="manifest-summary" class="notice"></div>
-<div id="lock-summary"></div>
-<div class="form">
-  <label>Program id<input id="subject" placeholder="base58" spellcheck="false" autocomplete="off"></label>
-  <label>Accepted seats<input id="seats" placeholder="addresses, comma-separated" spellcheck="false" autocomplete="off"></label>
-  <label><span>Accepted images <span class="hint">attested seats running one count by machine. <a href="https://github.com/emberian/pqtlsn/blob/main/seat/image/RELEASES.json">Published images</a></span></span><input id="images" placeholder="64 hex digits, comma-separated" spellcheck="false" autocomplete="off"></label>
-  <label><span>Accepted platforms <span class="hint">required with images</span></span><input id="platforms" placeholder="64 hex digits, comma-separated" spellcheck="false" autocomplete="off"></label>
-  <label><span>Accepted provers <span class="hint">empty: anyone</span></span><input id="provers" placeholder="addresses, comma-separated" spellcheck="false" autocomplete="off"></label>
-  <label><span>Quorum <span class="hint">seats that must agree per entry</span></span><input id="quorum" value="1" inputmode="numeric"></label>
-  <label>Bounty per reading (DREGG)<input id="bounty" value="0"></label>
-  <label><span>Deadline (slots) <span class="hint">default: at least a day</span></span><input id="deadline" inputmode="numeric"></label>
-  <label><span>OSV sentry <span class="hint">empty: no advisory flags</span></span><input id="osv" placeholder="address" spellcheck="false" autocomplete="off"></label>
+<div class="step" id="step-program" hidden>
+  <h3>2. The program</h3>
+  <label class="field">Program id<input id="subject" class="wide" placeholder="base58" spellcheck="false" autocomplete="off"></label>
+  <div id="subject-info" class="notice"></div>
 </div>
-<div id="subject-info"></div>
-<div class="bar"><select id="wallet-list"></select><button id="connect" disabled>Connect wallet</button><span id="wallet" class="dim">no wallet connected</span></div>
-<div class="bar"><button id="attest" class="go" disabled>Create the attestation</button></div>
+<div class="step" id="step-create" hidden>
+  <h3>3. Create it</h3>
+  <div class="bar"><select id="wallet-list"></select><button id="connect" disabled>Connect wallet</button><span id="wallet" class="dim">no wallet connected</span></div>
+  <p id="create-summary"></p>
+  <details class="fold terms" id="terms">
+    <summary>Seats, quorum, bounty, deadline</summary>
+    <h4>Who may read</h4>
+    <p class="notice">A reading counts only from these seats, or from an attested seat running a listed image on a listed platform.</p>
+    <div class="form">
+      <label>Accepted seats<input id="seats" placeholder="addresses, comma-separated" spellcheck="false" autocomplete="off"></label>
+      <label>Accepted images<input id="images" placeholder="64 hex digits, comma-separated" spellcheck="false" autocomplete="off"></label>
+      <label>Accepted platforms<input id="platforms" placeholder="64 hex digits, comma-separated" spellcheck="false" autocomplete="off"></label>
+      <label>Accepted provers<input id="provers" placeholder="empty: anyone" spellcheck="false" autocomplete="off"></label>
+    </div>
+    <p class="notice"><a href="https://github.com/emberian/pqtlsn/blob/main/seat/image/RELEASES.json">Published images</a>. Images need platforms.</p>
+    <h4>How many, how much, how long</h4>
+    <div class="form">
+      <label>Quorum<input id="quorum" value="1" inputmode="numeric" placeholder="seats that agree per entry"></label>
+      <label>Bounty per reading (DREGG)<input id="bounty" value="0"></label>
+      <label>Deadline<select id="deadline"></select><span id="deadline-slots" class="dim"></span></label>
+    </div>
+    <h4>Advisories</h4>
+    <div class="form">
+      <label>OSV sentry<input id="osv" placeholder="empty: yanks only" spellcheck="false" autocomplete="off"></label>
+    </div>
+  </details>
+  <div class="bar"><button id="attest" class="go" disabled>Create the attestation</button><span id="attest-why" class="why"></span></div>
+</div>
 <div id="progress" class="log"></div>
 </section>
 </main>

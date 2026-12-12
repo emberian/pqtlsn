@@ -122,7 +122,8 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let (req, seat_fee) = match &existing {
         Some((r, d)) => (*r, u64_at(d, rq::SEAT_FEE)),
         None => {
-            let made = answer::create(&ctx, &q, out)?;
+            // Without --type the probe's answer says the value's kind, as it says the limit.
+            let made = if a.query.value_type.is_some() { answer::create(&ctx, &q, out)? } else { answer::create_kinds_by_probe(&ctx, &q, out)? };
             (made.request, made.seat_fee)
         }
     };

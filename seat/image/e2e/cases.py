@@ -348,7 +348,8 @@ def run(E, a):
                 out["a2"] = {"request": a2, "prover_exit": rc_a2, "state": E.STATES.get(st_a2, st_a2)}
                 out["b3"] = {"request": b3, "prover_exit": rc_b3, "state": E.STATES.get(st_b3, st_b3)}
                 a_exits = [e for e in vm.events() if e.get("ev") == "identity_exited" and e.get("identity") == A]
-                a_gens = sorted({e.get("generation") for e in vm.events() if e.get("identity") == A and e.get("generation") is not None})
+                # The identity's own generations (from 1): the supervisor's threads (closer, collateral upkeep) tag their lines about it 0.
+                a_gens = sorted({e.get("generation") for e in vm.events() if e.get("identity") == A and e.get("generation")})
                 image = next((e for e in vm.events() if e.get("ev") == "image"), {})
                 vm.stop()
                 out.update(a_generations=a_gens, a_exits=len(a_exits), image={k: image.get(k) for k in ("deployments", "pool_sessions", "pool_mib", "mem_total_mib", "pool_fits")},
