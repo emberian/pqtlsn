@@ -1814,8 +1814,10 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
         for v in [PROVER_FEE, SEAT_FEE, 2_000] {
             d.extend(v.to_le_bytes());
         }
-        // No response check: the consumer's requests take no bond here.
+        // No response check: the consumer's requests take no bond here; they declare the suite
+        // the records here are sealed under.
         d.push(0);
+        d.push(rq::SUITE_CHACHA20_POLY1305);
         d.extend(records.to_le_bytes());
         d.extend(bytes.to_le_bytes());
         d.extend(set);
@@ -2078,7 +2080,7 @@ fn consumer_close_returns_the_consumer_and_its_policy_rent_to_the_admin() {
     w.send("consumer_init_attested", &[Instruction { program: consumer_prog, accounts, data: [&[4u8][..], &body[..n]].concat() }], &[]).unwrap();
     let (c, pol) = (w.lamports(&cix.account()), w.lamports(&cix.policy()));
     assert_eq!((w.data(&cix.account()).len(), w.data(&cix.policy()).len()), (L::LEN, P::LEN));
-    assert_eq!((L::LEN, P::LEN), (1_888, 516));
+    assert_eq!((L::LEN, P::LEN), (1_896, 516));
     // Another account where the policy goes: refused, nothing closed.
     let mut wrong = cix.close_consumer(p);
     wrong.accounts[1] = AccountMeta::writable(unique());

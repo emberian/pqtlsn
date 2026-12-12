@@ -170,7 +170,7 @@ Length: 248 bytes.
 | 1096 | 4 | `MAX_RESPONSE_BYTES` | u32 (the response limit in bytes of records) |
 | 1100 | 1 | `RESPONSES` | u8 (responses read whole) |
 | 1101 | 1 | `RESULT_RESPONSE` | u8 (UNANSWERED: the response that did not match) |
-| 1102 | 1 | `SUITE` | u8 (the committed session's suite: 1 TLS_AES_128_GCM_SHA256, 3 TLS_CHACHA20_POLY1305_SHA256) |
+| 1102 | 1 | `SUITE` | u8 (the suite the request declares, its session runs and Open opens: 1 TLS_AES_128_GCM_SHA256, 3 TLS_CHACHA20_POLY1305_SHA256) |
 | 1103 | 1 | *unused* | |
 | 1104 | 32 | `SEAT_LINK_KEY` | 32 (the serving seat's link-key hash, recorded at Commit) |
 | 1136 | 128 | `PROVERS` | N_PROVERS x 32, then zeros (the first commits at any slot, the others from OPENED_SLOT + PROVER_WINDOW_SLOTS) |

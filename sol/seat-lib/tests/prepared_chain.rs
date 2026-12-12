@@ -308,7 +308,19 @@ fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
     });
     let cfg = config(Engine::Asymmetric, Release::Deferred);
     let one = prepared_memory(&cfg);
-    let admission = Admission::new(4, one * 5 / 2);
+    // Room for one prepared session and a running one beside it, not for two prepared: and not for
+    // the session of the largest limits (the asymmetric engine holds one segment of the check's
+    // records and keeps 3 MiB of each past it, so only a limit near the largest exceeds it).
+    let budget = one * 2;
+    let largest = pqtlsn_mpc::session::Config {
+        response_check: ResponseCheck::TagsAndClose,
+        max_response_records: u32::from(rq::LARGEST_RECORDS),
+        max_response_bytes: rq::MAX_BUFFER,
+        max_response_len: pqtlsn_mpc::session::response_ceiling(u32::from(rq::LARGEST_RECORDS), rq::MAX_BUFFER),
+        ..cfg
+    };
+    assert!(pqtlsn_mpc::daemon::session_memory(&largest) > budget, "the premise: the largest limits are beyond the budget");
+    let admission = Admission::new(4, budget);
     let daemon = DaemonConfig { admission: admission.clone(), deadlines: Deadlines::default(), quorum: None };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -353,11 +365,11 @@ fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
     assert_eq!((admission.in_use(), admission.prepared()), ((1, one), 1));
     assert_eq!(refusal(prepare()), busy, "a second would leave no running session room");
 
-    // 200 records declared, as the request account says: beyond the whole budget, refused at the
-    // bind, booking returned.
-    chain.set_limits(ACCT, 1, 200, 64 << 10);
+    // The largest limits declared, as the request account says: beyond the whole budget, refused
+    // at the bind, booking returned.
+    chain.set_limits(ACCT, 1, rq::LARGEST_RECORDS, rq::MAX_BUFFER);
     assert_eq!(
-        refusal(bind_prover(&mut held, &binding(200, 64 << 10), policy.clone(), Some(prover.clone()), seat)),
+        refusal(bind_prover(&mut held, &binding(rq::LARGEST_RECORDS, rq::MAX_BUFFER), policy.clone(), Some(prover.clone()), seat)),
         "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits"
     );
     drop(held);
