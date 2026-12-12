@@ -118,6 +118,7 @@ test("watchtower: the devnet attestation, every reader check made in the browser
     assert.match(t, /YANKED/);
     assert.match(t, /ADVISORY time 0\.3\.36: GHSA-r6v5-fh4h-64xc/);
     assert.match(t, /the crates\.io sentry this site knows/);
+    assert.match(t, /OSV: \d+ of 12 entries read, \d+ with an advisory/);
     assert.equal((t.match(/✓ Hvos…/g) || []).length, 12, "each of the 12 entries read by the bb2 seat with the lockfile's checksum");
     const n = Object.values(calls).reduce((a, b) => a + b, 0);
     assert.ok(n <= 9, `at most 9 RPC calls for a 12-entry attestation, made ${n}: ${JSON.stringify(calls)}`);
@@ -172,7 +173,7 @@ test("live: attest a program from a Cargo.lock with a wallet; the recorded readi
     await page.locator("#progress .ok").first().waitFor({ timeout: 600000 });
     const log = await text(page, "#progress");
     console.log(log);
-    assert.match(log, /12 readings already recorded; 1 missing/);
+    assert.match(log, /12 readings to count now; 1 missing/);
     assert.match(log, /sealed/);
     // The devnet keeper reads itoa 1.0.19 through the bb2 seat and fills it.
     await page.waitForFunction(() => /COMPLETE: 13 of 13 present/.test(document.querySelector("#progress").innerText), null, { timeout: 900000 });
@@ -774,29 +775,34 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
   } finally { await browser.close(); }
 });
 
-test("watchtower: two prerecorded seats and quorum 1 count one reading per entry, and Seal follows; an empty prefunded reading is no reading (F7, F8)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+test("watchtower: the closure of the named package is attested; the sentry's first and latest readings from two seats count once under quorum 1 (Reuse), Seal follows; an empty prefunded artifact address is no artifact (F7, F8)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
   const A = freshKeypair();
   const subject = addrOf(70), pd = M.b58encode((await M.pda([M.b58decode(subject)], LOADER))[0]);
-  const lockText = '[[package]]\nname = "itoa"\nversion = "1.0.19"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"\n';
-  const e0 = M.lf.parseLock(lockText).entries[0];
+  const REG = "registry+https://github.com/rust-lang/crates.io-index";
+  const pkg = (name, version, checksum) => `[[package]]\nname = "${name}"\nversion = "${version}"\nsource = "${REG}"\nchecksum = "${checksum}"\n\n`;
+  // demo (the program's package) depends on itoa and ryu, and on pretty only as a dev-dependency.
+  const lockText = '[[package]]\nname = "demo"\nversion = "0.1.0"\ndependencies = [\n "itoa",\n "pretty",\n "ryu",\n]\n\n' + pkg("itoa", "1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4")
+    + pkg("pretty", "1.0.0", "11".repeat(32)) + pkg("ryu", "1.0.20", "28d3b2b1366ec20994f1fd18c3c594f05c5dd4bc44d8bb0c1c632c8d6829481f") + pkg("unrelated", "1.0.0", "22".repeat(32));
+  const manifest = '[package]\nname = "demo"\nversion = "0.1.0"\n\n[dependencies]\nitoa = "1"\nryu = { version = "1" }\n\n[dev-dependencies]\npretty = "1"\n';
+  const [itoa, ryu] = M.lf.readLock(lockText, "demo", { demo: manifest }).entries;
   const seats = [addrOf(71), addrOf(72), addrOf(73)];
   const sentry = M.b58encode((await M.pda([M.utf8("sentry"), M.b58decode(DEV.sentryAdmin)], DEV.sentry))[0]);
-  const art = await M.lf.artifactAddress(M.pda, DEV.sentry, sentry, e0.crate, e0.version);
-  // Each seat's reading through the prover its request names (here the zero key: no prover listed).
-  const readingAt = async (s) => M.b58encode(await M.lf.seatReadingAddress(M.pda, DEV.sentry, art, s, M.b58encode(new Uint8Array(32))));
-  const SR = M.S.sentry.seat_reading, RD = M.S.sentry.reading;
-  const reading = (s) => {
-    const rd = fill({ ...RD, magic: null }, { request: addrOf(80), seat: s, checksum: e0.checksum, date: 1_796_000_000 }, M, null);
-    return { owner: DEV.sentry, data: fill(SR, { SENTRY: sentry, ARTIFACT: art, REQUESTER: addrOf(81), READING: rd }, M) };
-  };
+  const artOf = async (e) => M.b58encode(await M.lf.artifactAddress(M.pda, DEV.sentry, sentry, e.crate, e.version));
+  // itoa's artifact: its first reading from seat 0, its latest from seat 1 (the zero prover: none listed).
+  const SA = M.S.sentry.artifact, RD = M.S.sentry.reading, K = M.S.sentry.consts;
+  const reading = (s, request, date) => fill({ ...RD, magic: null }, { request, seat: s, checksum: itoa.checksum, date }, M, null);
+  const names = M.utf8(itoa.crate + itoa.version);
+  const art = new Uint8Array(K.NAMES + names.length);
+  art.set(fill(SA, { SENTRY: sentry, CRATE_LEN: itoa.crate.length, VERSION_LEN: itoa.version.length, COUNT: 2, FIRST: reading(seats[0], addrOf(80), 1_796_000_000), LATEST: reading(seats[1], addrOf(81), 1_796_000_100) }, M));
+  art.set(names, K.NAMES);
   const programAccount = new Uint8Array(36); programAccount[0] = 2; programAccount.set(M.b58decode(pd), 4);
   const programData = new Uint8Array(45); programData[0] = 3; programData[4] = 9; programData[12] = 1; programData.set(M.b58decode(addrOf(82)), 13);
   const accounts = new Map([[DEV.mint, mintAccount()], [subject, { owner: LOADER, data: programAccount, executable: true }], [pd, { owner: LOADER, data: programData }],
-    [await readingAt(seats[0]), reading(seats[0])], [await readingAt(seats[1]), reading(seats[1])],
-    // Anyone may send lamports to the third seat's absent reading: an empty System account there.
-    [await readingAt(seats[2]), { owner: SYSTEM, data: new Uint8Array(0), lamports: 1 }]]);
+    [await artOf(itoa), { owner: DEV.sentry, data: art }],
+    // Anyone may send lamports to ryu's absent artifact: an empty System account there.
+    [await artOf(ryu), { owner: SYSTEM, data: new Uint8Array(0), lamports: 1 }]]);
   const chain = fakeDevnet(M, accounts);
   const browser = await chromium.launch();
   try {
@@ -807,6 +813,17 @@ test("watchtower: two prerecorded seats and quorum 1 count one reading per entry
     await page.locator("#wallet .addr").waitFor();
     await page.locator("#paste").fill(lockText);
     await page.locator("#paste").dispatchEvent("input");
+    // The root defaults to the only path package; without its Cargo.toml its dev-dependency counts.
+    await page.locator("#lock-summary", { hasText: "root package" }).waitFor({ timeout: 30000 });
+    assert.equal(await page.locator("#root").inputValue(), "demo");
+    let summary = await text(page, "#lock-summary");
+    assert.match(summary, /3 of the lockfile's 4/);
+    assert.match(summary, /The Cargo\.toml of demo was not given: its dev-dependencies are counted/);
+    await page.locator("#manifests").setInputFiles([{ name: "Cargo.toml", mimeType: "text/plain", buffer: Buffer.from(manifest) }, { name: "root-Cargo.toml", mimeType: "text/plain", buffer: Buffer.from('[workspace]\nmembers = ["demo"]\n') }]);
+    await page.locator("#lock-summary", { hasText: "2 of the lockfile's 4" }).waitFor({ timeout: 30000 });
+    summary = await text(page, "#lock-summary");
+    assert.match(summary, /left out: the Cargo\.toml of every path crate demo reaches was read/);
+    assert.match(await text(page, "#manifest-summary"), /root-Cargo\.toml: no \[package\]/);
     await page.locator("#subject").fill(subject);
     await page.locator("#subject").dispatchEvent("change");
     await page.locator("#seats").fill(seats.join(","));
@@ -815,9 +832,51 @@ test("watchtower: two prerecorded seats and quorum 1 count one reading per entry
     await page.locator("#attest").click();
     await page.locator("#progress", { hasText: "sealed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#progress")}`); });
     const log = await text(page, "#progress");
-    assert.match(log, /1 readings to count now; 0 missing/);
+    assert.match(log, /1 readings to count now; 1 missing/);
     assert.doesNotMatch(log, /stopped/);
-    assert.deepEqual(tagsSent(chain.sent, DEV.lockfile), [0, 1, 2, 3], "Create, Post, one Fill, Seal");
+    assert.deepEqual(tagsSent(chain.sent, DEV.lockfile), [0, 1, 8, 3], "Create, Post, one Reuse, Seal");
+    const ixs = chain.sent.flat().filter((x) => x.program === DEV.lockfile);
+    const create = ixs.find((x) => x.data[0] === 0), post = ixs.find((x) => x.data[0] === 1), reuse = ixs.find((x) => x.data[0] === 8);
+    assert.equal(M.ascii(create.data.subarray(create.data.length - 5)), "\u0004demo", "Create names the root package");
+    assert.equal(post.data[1], 2, "the closure's two entries posted, pretty and unrelated left out");
+    assert.deepEqual([...reuse.data], [8, 0, 0, 0], "itoa's first reading");
+    assert.equal(reuse.accounts[1], await artOf(itoa));
     assert.deepEqual(errors.filter((e) => !/attestation is gone/.test(e)), []);
+  } finally { await browser.close(); }
+});
+
+test("watchtower: an attestation the Rust program wrote is shown per entry: the seats it counted, the sentry's first and latest readings, its OSV reading; no seat reading is listed", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const X = JSON.parse(readFileSync(join(here, "fixtures.json"), "utf8")).lockfile;
+  // The fixture attestation (its first entry counted by a listed and an attested seat, then flagged
+  // yanked; both swept by an OSV batch reading listing an advisory for the second) under the devnet
+  // lockfile program; the artifact of its first entry under the sentry program it names.
+  const accounts = new Map([[DEV.mint, mintAccount()], [X.attestation, { owner: DEV.lockfile, data: M.unhex(X.account) }], [X.flag_address, { owner: DEV.lockfile, data: M.unhex(X.flag_account) }],
+    [X.artifact, { owner: X.sentry_program, data: M.unhex(X.artifact_account) }]]);
+  const chain = fakeDevnet(M, accounts);
+  const listed = [];
+  const answer = (method, params) => { if (method === "getProgramAccounts") listed.push(params[0]); return chain.answer(method, params); };
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: answer });
+    await page.goto(`${base}/sol/watchtower/#attestation=${X.attestation}`);
+    await page.locator(`#att-${X.attestation}`).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#status")} ${errors.join(" | ")}`); });
+    const t = await text(page, `#att-${X.attestation}`);
+    assert.match(t, /the closure of\s+demo: the crates\.io packages this package reaches/);
+    assert.match(t, /OSV: 2 of 2 entries read, 1 with an advisory, oldest reading dated 2026-12-10/);
+    const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
+    const row = (crate) => page.locator(`#att-${X.attestation} tr`, { hasText: crate }).innerText();
+    const log = await row(`${X.entries[0][0]} ${X.entries[0][1]}`), time = await row(`${X.entries[1][0]} ${X.entries[1][1]}`);
+    assert.match(log, new RegExp(`${short(X.seats[0])} \\(listed\\)[\\s\\S]*${short(X.attested_seat)} \\(an attested seat, by its measurement\\)`), "the seats the entry counted");
+    assert.match(log, new RegExp(`✓ ${short(X.seats[0])} read this checksum[\\s\\S]*\\(first; listed; proved by ${short(X.prover)}\\)`), "the sentry's first reading");
+    assert.match(log, new RegExp(`✓ ${short(X.attested_seat)} read this checksum[\\s\\S]*\\(latest; attested, running 6d6d6d6d6d6d…; proved by ${short(X.prover)}\\)[^\\n]*yanked when read`), "and its latest");
+    assert.match(log, /none listed \(2026-12-10/);
+    assert.match(log, /YANKED: its author withdrew/);
+    assert.match(time, /listed: \(no flag recorded yet\) \(2026-12-10/);
+    assert.match(time, /the sentry holds no reading of this version/);
+    assert.match(time, new RegExp(`0 of ${X.terms.quorum} seats so far`));
+    assert.deepEqual([...new Set(listed)], [DEV.lockfile], "the only listings are the lockfile program's (attestations and flags), never the sentry's");
+    assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

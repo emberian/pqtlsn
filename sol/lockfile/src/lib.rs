@@ -85,7 +85,7 @@ pub mod layout {
     pub const PAYER: usize = 40; // 32
     /// The registry sentry whose seats' readings count.
     pub const SENTRY: usize = 72; // 32
-    /// The program that owns the sentry and its seat readings.
+    /// The program that owns the sentry and its artifacts.
     pub const SENTRY_PROGRAM: usize = 104; // 32
     /// The subject's upgrade authority when it was created (zero if it has none or is not
     /// upgradeable).

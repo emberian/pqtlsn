@@ -125,6 +125,10 @@ pub const ESCROW: &[(u32, &str, &str)] = &[
     (20, "OWN_SEAT", "a party's own seat vouching for that party"),
     (21, "DUPLICATE", "this (seat, side) is already recorded"),
     (22, "LATE", "evidence too late for a full window before expiry"),
+    (23, "MEASUREMENT", "an attested seat whose measurement the bet does not list for its neutral seats"),
+    (24, "FLOOR", "an attested seat of a listed measurement, appraised below the bet's floors"),
+    (25, "PROVER", "neutral evidence whose prover (its request's submitter) the bet does not list"),
+    (26, "FULL", "a side already counts as many attested neutral seats as it holds"),
 ];
 
 /// `pqtlsn_registry_sentry::refuse`.
@@ -146,7 +150,6 @@ pub const SENTRY: &[(u32, &str, &str)] = &[
     (16, "MEASUREMENT", "an attested seat whose measurement the terms do not list"),
     (17, "FLOOR", "an attested seat of a listed measurement, appraised below the terms' floors"),
     (18, "PROVER", "the request's submitter is not a prover the terms list"),
-    (19, "NOT_PAYER", "CloseReading by another than the reading's payer"),
 ];
 
 /// `pqtlsn_lockfile_attestation::refuse`.
@@ -158,8 +161,8 @@ pub const LOCKFILE: &[(u32, &str, &str)] = &[
     (5, "FULL", "more entries or name bytes than declared"),
     (6, "ORDER", "an entry that is not a crates.io name and version, or not after the one before it"),
     (7, "INDEX", "no entry at that index"),
-    (8, "SENTRY", "the seat reading is not the attestation's sentry's"),
-    (9, "SUBJECT", "the seat reading is of another (crate, version)"),
+    (8, "SENTRY", "the sentry, or the artifact, is not the attestation's sentry's"),
+    (9, "SUBJECT", "Reuse: the artifact is of another (crate, version), or holds no such reading"),
     (10, "SEAT", "the seat is neither listed nor attested"),
     (11, "COUNTED", "this seat already counted for this entry"),
     (12, "NOT_WANTED", "the entry is not wanted (present already)"),
@@ -168,9 +171,9 @@ pub const LOCKFILE: &[(u32, &str, &str)] = &[
     (15, "TOKEN", "a token account is not the payer's, the requester's or the escrow"),
     (16, "PROGRAM", "the subject is not a program, or the ProgramData is not its"),
     (17, "LATE", "Fill of an OPEN attestation past its deadline"),
-    (18, "NOTHING_NEW", "Flag with a reading that adds nothing"),
+    (18, "NOTHING_NEW", "Flag or Sweep with a reading that adds nothing"),
     (19, "KIND", "Flag of an unknown kind, or of advisories by an attestation that names no OSV sentry"),
-    (20, "EVIDENCE", "the evidence request is not a reading of this entry under the source's terms (the sentry's refusal is in the log)"),
+    (20, "EVIDENCE", "the request is not a reading of this entry (or batch) under the source's terms (the sentry's refusal is in the log)"),
     (21, "MEASUREMENT", "an attested seat whose measurement the attestation does not list"),
     (22, "FLOOR", "an attested seat of a listed measurement, appraised below the attestation's floors"),
     (23, "PROVER", "the reading's prover is not one the attestation lists"),

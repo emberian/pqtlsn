@@ -841,7 +841,7 @@ async function viewSentry(out, show) {
   const S = ctx.S.sentry;
   status("reading the sentry's accounts");
   const x = await readSentry(ctx.rpc, id, S);
-  out.append(h("p", { class: "notice" }, "Program ", h("span", { class: "addr" }, id), `: ${x.sentries.length} sentr${x.sentries.length === 1 ? "y" : "ies"}, ${x.artifacts.length} artifacts, ${x.readings.length} seat readings`,
+  out.append(h("p", { class: "notice" }, "Program ", h("span", { class: "addr" }, id), `: ${x.sentries.length} sentr${x.sentries.length === 1 ? "y" : "ies"}, ${x.artifacts.length} artifact${x.artifacts.length === 1 ? "" : "s"}`,
     x.unknown.length ? `, ${x.unknown.length} of an unknown layout (${[...new Set(x.unknown.map((u) => u.magic))].join(", ")}), not decoded` : "", "."));
   for (const s of x.sentries) {
     out.append(h("h3", {}, "Sentry ", h("span", { class: "addr" }, s.address)), kv([
@@ -856,9 +856,8 @@ async function viewSentry(out, show) {
     ["server's Date", when(Number(r.date))], ["request", addrLink("request", r.request)], ["seat", addrLink("seat", r.seat)],
   ]), h("div", { class: "dim" }, "As trustworthy as seat ", addrLink("seat", r.seat), " alone.")) : null);
   for (const a of x.artifacts) {
-    const perSeat = x.readings.filter((r) => r.artifact === a.address);
     out.append(h("h3", {}, `${a.crate} ${a.version}`, " ", a.alarm ? h("span", { class: "bad" }, `ALARM: ${a.alarm}`) : "", a.yanked ? h("span", { class: "warn" }, " yanked") : ""),
-      kv([["artifact", h("span", { class: "addr" }, a.address)], ["readings", `${a.count} recorded, from ${perSeat.length} seat${perSeat.length === 1 ? "" : "s"}`], ["contradictions found", a.alarmCount]]));
+      kv([["artifact", h("span", { class: "addr" }, a.address)], ["sentry", h("span", { class: "addr" }, a.sentry || "—")], ["readings", `${a.count} recorded (the first and the latest by Date are kept)`], ["contradictions found", a.alarmCount]]));
     if (a.alarm) {
       out.append(h("p", { class: "bad" }, `Two readings that cannot both be true (${a.alarm === "CHANGED" ? "same publication time, different checksum" : "different publication times"}), raised by `,
         h("span", { class: "addr" }, a.alarmBy || "—"), " at ", slotWhen(a.alarmSlot), ". The chain cannot say which seat lied, or whether crates.io changed its record."),
@@ -866,9 +865,6 @@ async function viewSentry(out, show) {
     }
     out.append(h("div", { class: "side" }, reading(a.first, "first reading"), reading(a.latest, "latest reading")));
     if (a.firstYanked) out.append(reading(a.firstYanked, "the first reading that saw it yanked"));
-    if (perSeat.length) out.append(table(["seat", "its first reading", "checksum", "recorded", "asked by"], perSeat.map((r) => h("tr", {},
-      h("td", {}, addrLink("seat", r.reading?.seat)), h("td", {}, addrLink("request", r.reading?.request)), h("td", { class: "hash" }, (r.reading?.checksum || "").slice(0, 16) + "…"),
-      h("td", {}, slotWhen(r.slot)), h("td", { class: "addr" }, r.requester || "—")))));
   }
 }
 

@@ -1,26 +1,33 @@
 // The watchtower page: a program's lockfile attestations read from the chain and checked here
 // (docs/LOCKFILE_ATTESTATION.md, "What a reader checks"), and a new one created from a Cargo.lock
-// with the visitor's wallet. Reads go through the explorer's queue (one call in flight, cached);
-// a lookup costs at most 6 calls plus one per 100 readings. Every instruction is built by
+// (the dependency closure of the program's package) with the visitor's wallet. Reads go through the
+// explorer's queue (one call in flight, cached); a lookup costs at most 5 calls plus one per 100
+// entries (their artifacts at the sentry). Every instruction and the closure are built by
 // ../lib/lockfile.js, checked against the Rust client.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
 import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
-import { parseLock, entriesDigest, postBatches, heapLen, acceptWire, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
+import { readLock, pathPackages, manifestName, advisorySummary, entriesDigest, postBatches, heapLen, acceptWire, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
 import { decode, owned, b58encode, b58decode, b64decode, hex, eq, ascii, utf8, isAddress } from "../explorer/codec.js";
-import { readingOf } from "../explorer/sentry.js";
+import { artifactOf } from "../explorer/sentry.js";
 import { localKey, SendError, pending, signatureFate, refusals, pda, ata, balance, rentFor } from "../solana.js";
 
 const q = new URLSearchParams(location.search);
 const manifest = JSON.parse($("manifest").textContent);
 let st, C, L, S, ix, signer = null, lock = null;
+/** The Cargo.lock loaded below (its text and bytes) and the members' Cargo.toml files given, by
+ *  package name: `lock` is the closure of the root package named there. */
+let lockText = null, lockBytes = null;
+const manifests = new Map();
 /** The route a lookup or a watch belongs to: one of an older route commits nothing. */
 let generation = 0;
 
 refusals.words = {
   1: "ACCOUNT: an account is not the one expected", 2: "TERMS: the terms are refused (at most 8 seats, measurements and provers together, at least one seat or measurement, quorum 1 to the listed seats or 8 with a measurement, a deadline, a watch pool needs a flag bounty and watch slots)",
-  3: "STATE", 4: "NOT_PAYER", 5: "FULL", 6: "ORDER: an entry out of order or not a crates.io name and version", 7: "INDEX", 8: "SENTRY", 9: "SUBJECT", 10: "SEAT: neither a listed seat nor an attested one",
+  3: "STATE", 4: "NOT_PAYER", 5: "FULL", 6: "ORDER: an entry out of order or not a crates.io name and version", 7: "INDEX", 8: "SENTRY: the sentry, or the artifact, is not the attestation's sentry's",
+  9: "SUBJECT: the artifact is of another crate and version, or holds no reading", 10: "SEAT: neither a listed seat nor an attested one",
   11: "COUNTED: that seat already counted", 12: "NOT_WANTED", 13: "INCOMPLETE: not every entry posted", 14: "NOT_YET", 15: "TOKEN", 16: "PROGRAM: the subject is not an executable program, or its ProgramData is not its own", 17: "LATE",
+  18: "NOTHING_NEW", 19: "KIND", 20: "EVIDENCE: the request is not a reading of this entry under the sentry's terms",
   21: "MEASUREMENT: an attested seat running a measurement the attestation does not list", 22: "FLOOR: an attested seat appraised below the attestation's floors", 23: "PROVER: the reading's prover is not one the attestation lists",
 };
 
@@ -55,7 +62,7 @@ async function main() {
   if (!C.programs.lockfile || !C.url) { st.set("No lockfile program on this cluster (or no endpoint): nothing to read."); return; }
   st.set("loading the layouts");
   ({ L, S } = await loadLayouts(manifest));
-  ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, pda });
+  ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, base: C.programs.sol, pda });
   await checkGenesis(C);
   await loadMint(C);
   $("seats").value = C.services.seat || "";
@@ -113,18 +120,6 @@ async function lookup(target, gen = generation) {
 /** The badge images of the shown attestations: revoked when the view is drawn again. */
 const badgeUrls = [];
 
-/** A seat's first reading of an artifact, only from an initialized seat reading of `program`
- *  (owner, length, magic, a reading in it); null for anything else at that address. Anyone can
- *  send lamports to an absent reading's address: that account is no reading, not an error. */
-function seatReading(acc, program) {
-  const T = S.sentry.seat_reading;
-  const d = owned(acc, program, T);
-  if (!d) return null;
-  const sr = decode(T, d);
-  const rd = readingOf(sr.READING, S.sentry);
-  return rd ? { sr, rd } : null;
-}
-
 /** Every reader check and every entry of one attestation. */
 async function renderAttestation(address, acc, slot) {
   const a = decodeAttestation(acc, C.programs.lockfile, S);
@@ -137,26 +132,16 @@ async function renderAttestation(address, acc, slot) {
   const [subj, pdAcc, sentryAcc, ...seatAccs] = await C.rpc.accounts(head);
   const pd = decodeProgramData(pdAcc);
   const progOk = decodeProgramAccount(subj) === programData;
-  // One listing: the sentry's seat readings. A seat's reading is per prover, so each seat an entry
-  // counted is shown with its reading through a prover the attestation accepts (any of its readings
-  // if it has none such). One read per 100: each entry's artifact.
-  const T = S.sentry.seat_reading;
-  const gr = await C.rpc.call("getProgramAccounts", [a.sentryProgram, { encoding: "base64", commitment: "confirmed", withContext: true,
-    filters: [{ memcmp: { offset: 0, bytes: b58encode(utf8(T.magic)) } }, { memcmp: { offset: T.fields.find((x) => x.name === "SENTRY").at, bytes: a.sentry } }] }], { slotOf: (v) => v?.context?.slot });
-  const held = new Map();
-  for (const x of Array.isArray(gr) ? gr : gr.value) {
-    const got = seatReading({ owner: x.account.owner, data: b64decode(x.account.data[0]) }, a.sentryProgram);
-    if (!got) continue;
-    const k = `${b58encode(got.sr.ARTIFACT)}:${got.rd.seat}`;
-    if (!held.has(k) || (!accepts(a, held.get(k).rd) && accepts(a, got.rd))) held.set(k, got);
-  }
-  const readAddrs = [], artAddrs = [];
-  for (const e of a.entries) {
-    const art = b58encode(await artifactAddress(pda, a.sentryProgram, a.sentry, e.crate, e.version));
-    artAddrs.push(art);
-    for (const s of e.counted) readAddrs.push({ i: e.index, s, got: held.get(`${art}:${s}`) ?? null });
-  }
-  const arts = await C.rpc.accounts(artAddrs);
+  // One read per 100 entries: each entry's artifact at the attestation's sentry, which keeps the
+  // version's first and latest readings (nothing on-chain is kept per seat: an entry keeps the
+  // seats it counted). Only an artifact of that sentry, of that crate and version, is shown.
+  const artAddrs = [];
+  for (const e of a.entries) artAddrs.push(b58encode(await artifactAddress(pda, a.sentryProgram, a.sentry, e.crate, e.version)));
+  const arts = (await C.rpc.accounts(artAddrs)).map((x, i) => {
+    const d = owned(x, a.sentryProgram, S.sentry.artifact, { min: true });
+    const art = d && artifactOf(d, S.sentry);
+    return art && art.sentry === a.sentry && art.crate === a.entries[i].crate && art.version === a.entries[i].version ? art : null;
+  });
   // The flags: one listing.
   const F = S.lockfile.flag;
   const fr = await C.rpc.call("getProgramAccounts", [C.programs.lockfile, { encoding: "base64", commitment: "confirmed", withContext: true,
@@ -165,7 +150,11 @@ async function renderAttestation(address, acc, slot) {
 
   const D = entriesDigest(a.entries);
   const digestOk = a.posted === a.nEntries && eq(D, a.digest);
-  const alarms = arts.map((x, i) => { const d = owned(x, a.sentryProgram, S.sentry.artifact, { min: true }); return d && { i, alarm: decode(S.sentry.artifact, d).ALARM }; }).filter((x) => x && x.alarm);
+  const alarms = arts.map((x, i) => x?.alarm && { i, alarm: x.alarm }).filter(Boolean);
+  // The Cargo.lock loaded below, read as this attestation's closure: the closure of its root.
+  let mine = null;
+  if (lockText) try { mine = readLock(lockText, a.root, manifests, { bytes: lockBytes }); } catch (e) { mine = { error: e.message }; }
+  const osv = advisorySummary(a);
   // Each check's verdict (true, false, or null: nothing to compare), shown below and summed up in
   // the badge: the badge is green only when the page is.
   // The known sentry is the sentry program's account at ["sentry", admin]: only that program could
@@ -200,34 +189,50 @@ async function renderAttestation(address, acc, slot) {
       : yes(null, `not signed by the program's upgrade authority (paid by ${a.payer}: anyone may attest about any program)`)),
     L1("6. not redeployed since", pd ? yes(deployOk, deployOk ? `deployed at slot ${a.deploySlot}, as when attested` : `deployed again at slot ${pd.slot} (attested at ${a.deploySlot}): this list describes an older build`) : yes(deployOk, "no ProgramData to compare")),
     L1("7. entries digest D", [yes(digestOk, digestOk ? "recomputed here from the posted entries: equal" : a.posted < a.nEntries ? "not every entry posted yet" : "recomputed here, and it differs from the stored one"), " ", h("span", { class: "hash" }, hex(a.digest)),
-      lock ? [" ", yes(eq(entriesDigest(lock.entries), a.digest), eq(entriesDigest(lock.entries), a.digest) ? "equals the Cargo.lock loaded below" : "differs from the Cargo.lock loaded below")] : h("span", { class: "dim" }, " (load a Cargo.lock below to compare it with yours)")]),
+      mine?.error ? [" ", yes(false, `the Cargo.lock loaded below gives no closure of ${a.root}: ${mine.error}`)]
+      : mine ? [" ", yes(eq(entriesDigest(mine.entries), a.digest), eq(entriesDigest(mine.entries), a.digest) ? `equals the closure of ${a.root} in the Cargo.lock loaded below`
+        : `differs from the closure of ${a.root} in the Cargo.lock loaded below${mine.unread.length ? ` (read without the Cargo.toml of ${mine.unread.join(", ")}: their dev-dependencies counted; add them below)` : ""}`)]
+      : h("span", { class: "dim" }, " (load a Cargo.lock below to compare it with yours)")]),
     L1("8. registry alarms", alarms.length ? h("span", { class: "bad" }, alarms.map((x) => `${a.entries[x.i].crate} ${a.entries[x.i].version}: CHANGED or REPUBLISHED on crates.io (two readings disagreed)`).join("; ")) : yes(true, "none on any entry's artifact")),
     L1("9. flags", flags.length ? h("span", { class: "warn" }, `${flags.length} (below)`) : yes(null, "none recorded (no flag proves nothing: nobody may have looked)")),
+    L1("10. OSV", a.osvSentry ? h("span", { class: osv.listed ? "warn" : osv.read ? "" : "dim" }, `OSV: ${osv.read} of ${a.nEntries} entries read, ${osv.listed} with an advisory, oldest reading dated ${osv.read ? when(osv.oldest) : "—"}`)
+      : yes(null, "not watched: the attestation names no OSV sentry, so no advisory is read")),
   ];
   const money = kv([
+    ["the closure of", [h("b", {}, a.root || "(no root)"), ": the crates.io packages this package reaches by normal and build edges, its workspace members' dev-dependencies left out, as the payer's client computed it from the lockfile"]],
     ["paid by", addr(a.payer)],
     ["bounty", `${tokens(a.bounty)} per missing reading; ${tokens(a.paid)} paid, ${tokens(a.owed)} still owed`],
     ["watch", a.osvSentry ? `yanks and OSV advisories (OSV sentry ${short(a.osvSentry)}); flag bounty ${tokens(a.flagBounty)}, pool ${tokens(a.watchPool)}${a.watchUntil ? `, until ${slotWhen(a.watchUntil, slot)}` : ""}` : "yanks only (no OSV sentry named)"],
     ["created", slotWhen(a.createdSlot, slot)],
-    ["others", a.others ? `${a.others} git or other-registry dependencies the payer declared, not attested` : "none declared"],
+    ["others", a.others ? `${a.others} git or other-registry dependencies in the closure, the payer declared, not attested` : "none declared"],
     ["lockfile SHA-256", h("span", { class: "hash" }, `${hex(a.lockfileSha256)} (the payer's statement, not checked on-chain)`)],
   ]);
   const rows = a.entries.map((e, i) => {
-    // The seats this entry counted, each with the reading it gave: which seat served it, how it was
-    // accepted (listed, or attested and running what), and who proved it.
-    const cells = readAddrs.filter((x) => x.i === i).map((x) => {
-      const got = x.got;
-      if (!got) return h("div", { class: "dim" }, `${short(x.s)}: counted; its reading account was closed since (its payer took the rent back)`);
-      const { rd } = got;
+    // The seats this entry counted (the program checked each against the lists when it counted).
+    const counted = e.counted.map((s) => h("div", {}, h("span", { class: "addr", title: s }, short(s)), h("span", { class: "dim" }, a.seats.includes(s) ? " (listed)" : " (an attested seat, by its measurement)")));
+    if (e.state === "WANTED") counted.push(h("div", { class: "dim" }, `${e.counted.length} of ${a.quorum} seats so far`));
+    // The sentry's first and latest readings of the version: which seat served each, how this
+    // attestation's lists take it, who proved it, and whether it names this entry's checksum.
+    const art = arts[i];
+    const one = (x, y) => x && y && ["request", "seat", "prover", "checksum", "date", "slot", "yanked"].every((k) => x[k] === y[k]);
+    const pair = !art ? [] : one(art.first, art.latest) ? [["first and latest", art.first]] : [["first", art.first], ["latest", art.latest]];
+    const readings = pair.filter(([, rd]) => rd).map(([label, rd]) => {
       const same = hex(e.checksum) === rd.checksum;
-      return h("div", {}, yes(same, `${short(x.s)} ${same ? "read this checksum" : `read ${rd.checksum.slice(0, 12)}…`}`), " ",
+      return h("div", {}, yes(same, `${short(rd.seat)} ${same ? "read this checksum" : `read ${rd.checksum.slice(0, 12)}…`}`), " ",
         rd.request ? h("a", { href: explorerLink(C, `request/${rd.request}`), title: "open the reading's response from the ledger, in the explorer" }, "evidence") : "",
-        h("span", { class: "dim" }, ` (${howAccepted(a, rd)}; proved by ${short(rd.prover)}) ${rd.date ? when(Number(rd.date)) : ""}${rd.yanked ? " · yanked when read" : ""}`));
+        h("span", { class: "dim" }, ` (${label}; ${accepts(a, rd) ? howAccepted(a, rd) : "not a seat and prover this attestation accepts"}; proved by ${short(rd.prover)}) ${rd.date ? when(Number(rd.date)) : ""}${rd.yanked ? " · yanked when read" : ""}`));
     });
-    if (e.state === "WANTED") cells.push(h("div", { class: "dim" }, `${e.counted.length} of ${a.quorum} seats so far`));
+    if (!readings.length) readings.push(h("div", { class: "dim" }, "the sentry holds no reading of this version"));
+    else if (art.count > pair.length) readings.push(h("div", { class: "dim" }, `${art.count} readings recorded in all`));
+    // What the latest OSV batch reading that covered it said, and when.
+    const adv = flags.find((f) => f.index === i && f.kind === "ADVISORY");
+    const osvCell = e.advisory === "NONE" ? h("span", { class: "ok" }, `none listed (${when(e.advisoryDate)})`)
+      : e.advisory === "LISTED" ? h("span", { class: "warn" }, `listed: ${adv?.id || "(no flag recorded yet)"} (${when(e.advisoryDate)})`)
+      : h("span", { class: "dim" }, e.advisory === "UNREAD" ? "unread" : e.advisory);
     const fl = flags.filter((f) => f.index === i);
     return h("tr", {}, h("td", {}, `${e.crate} ${e.version}`), h("td", { class: e.state === "PRESENT" ? "ok" : e.state === "MISMATCH" ? "bad" : "dim" }, e.state),
-      h("td", { class: "hash" }, hex(e.checksum).slice(0, 16) + "…"), h("td", {}, cells), h("td", {}, fl.map((f) => h("div", { class: "warn" }, `${flagWhy(f)}${f.confirmed ? "" : " (not confirmed)"}${f.latestListed ? "" : " (no longer listed)"}`))));
+      h("td", { class: "hash" }, hex(e.checksum).slice(0, 16) + "…"), h("td", {}, counted), h("td", {}, readings), h("td", {}, osvCell),
+      h("td", {}, fl.map((f) => h("div", { class: "warn" }, `${flagWhy(f)}${f.confirmed ? "" : " (not confirmed)"}${f.latestListed ? "" : " (no longer listed)"}`))));
   });
   const flagRows = flags.map((f) => {
     const e = a.entries[f.index];
@@ -248,7 +253,7 @@ async function renderAttestation(address, acc, slot) {
     trust(a.seats, seatLabel()),
     a.measurements.length ? h("p", { class: "notice" }, "This attestation also counts attested seats nobody named, by what they run: a seat whose Intel TDX quote the chain checked, running a listed measurement. Each counts as itself and is paid as itself; several may be one operator's. Seats accepted by measurement tolerate a fault of one machine, not a break of the TEE or of the image.") : null,
     h("h3", {}, `Entries (${a.posted} of ${a.nEntries} posted)`),
-    table(["crate version", "state", "checksum (the lockfile's)", "the seats it counted, and their readings", "flags"], rows),
+    table(["crate version", "state", "checksum (the lockfile's)", "the seats it counted", "the sentry's first and latest readings", "OSV", "flags"], rows),
     flags.length ? [h("h3", {}, "Flags"), flagRows] : null,
     h("h3", {}, "Share it"),
     h("p", {}, "This attestation, checked again in the reader's own browser: ", h("a", { href: link }, link)),
@@ -273,7 +278,7 @@ function shareLink(attestation) {
 }
 
 /** What an attestation, and so its badge, says nothing about. */
-const BADGE_LIMITS = "It covers the crates.io entries of the lockfile as the accepted seats read them; not the program's own source, its path, git or other-registry dependencies, nor whether the deployed build was made from this lockfile.";
+const BADGE_LIMITS = "It covers the crates.io entries of the program package's dependency closure in its lockfile, as the accepted seats read them; not the program's own source, its path, git or other-registry dependencies, nor whether the deployed build was made from this lockfile.";
 
 /** A flat badge, drawn here from the attestation as read and the page's own verdict on it: red when
  *  any reader check failed, grey when one had nothing to compare or the attestation is not
@@ -296,30 +301,66 @@ export function badgeSvg(a, flags, slot, verdict) {
 
 function log(s, cls) { $("progress").append(h("div", { class: cls }, s)); }
 
+/** The closure of the root package named on the page in the Cargo.lock loaded, under the
+ *  manifests given (sol/client/src/closure.rs), shown; `lock` is it, or null. */
+function closeOver() {
+  lock = null;
+  if (lockText == null) { $("lock-summary").replaceChildren(); return ready(); }
+  try {
+    const roots = pathPackages(lockText);
+    $("roots").replaceChildren(...roots.map((r) => h("option", { value: r })));
+    // The default root: the lockfile's only path package.
+    if (!$("root").value.trim() && roots.length === 1) $("root").value = roots[0];
+    const root = $("root").value.trim();
+    if (!root) throw new Error(`name the program's package: one of the lockfile's path packages (${roots.join(", ") || "it has none"})`);
+    lock = readLock(lockText, root, manifests, { bytes: lockBytes, maxEntries: S.lockfile.consts.MAX_ENTRIES });
+    const D = entriesDigest(lock.entries);
+    $("lock-summary").replaceChildren(kv([
+      ["root package", h("b", {}, lock.root)],
+      ["crates.io entries", `${lock.entries.length} of the lockfile's ${lock.lockfileEntries}: what ${lock.root} reaches by normal and build edges (attested)`],
+      ["path crates", lock.paths.length ? `${lock.paths.length}: ${lock.paths.join(", ")} (your own source tree: a verified build covers it, not this)` : "none"],
+      ["dev-dependencies", lock.unread.length
+        ? h("span", { class: "warn" }, `The Cargo.toml of ${lock.unread.join(", ")} was not given: ${lock.unread.length > 1 ? "their" : "its"} dev-dependencies are counted in the closure as if they were normal ones (the lockfile does not tell them apart). Add ${lock.unread.length > 1 ? "those files" : "that file"} above to leave them out.`)
+        : yes(true, `left out: the Cargo.toml of every path crate ${lock.root} reaches was read`)],
+      ["others", lock.others.length ? h("span", { class: "warn" }, `${lock.others.length} git or other-registry packages in the closure, not attested: ${lock.others.map((o) => `${o[0]} ${o[1]}`).join(", ")}`) : "none"],
+      ["entries digest D", h("span", { class: "hash" }, hex(D))],
+      ["file SHA-256", h("span", { class: "hash" }, hex(lock.sha256))],
+    ]));
+    if (lock.entries.length === 0) throw new Error(`${lock.root} reaches no crates.io entry: nothing to attest`);
+  } catch (e) { $("lock-summary").replaceChildren(h("p", { class: "bad" }, e.message)); lock = null; }
+  ready();
+  if ($("target").value) route();
+}
+
+/** The members' Cargo.toml files chosen, keyed by their `[package] name`; what was not taken, said. */
+async function takeManifests(files) {
+  manifests.clear();
+  const notes = [], from = new Map();
+  for (const f of files) {
+    const text = new TextDecoder().decode(new Uint8Array(await f.arrayBuffer()));
+    let name;
+    try { name = manifestName(text); } catch (e) { notes.push(h("div", { class: "bad" }, `${f.name}: not read (${e.message})`)); continue; }
+    if (!name) { notes.push(h("div", { class: "dim" }, `${f.name}: no [package] (a workspace root?): not needed`)); continue; }
+    if (from.has(name)) { notes.push(h("div", { class: "bad" }, `${f.name} and ${from.get(name)} are both the Cargo.toml of ${name}: neither is used`)); manifests.delete(name); continue; }
+    from.set(name, f.name);
+    manifests.set(name, text);
+  }
+  if (manifests.size) notes.unshift(h("div", {}, `read the Cargo.toml of ${[...manifests.keys()].join(", ")}`));
+  $("manifest-summary").replaceChildren(...notes);
+  closeOver();
+}
+
 function setupCreate() {
-  const take = async (text, bytes) => {
-    try {
-      lock = parseLock(text, bytes);
-      const D = entriesDigest(lock.entries);
-      $("lock-summary").replaceChildren(kv([
-        ["crates.io entries", `${lock.entries.length} (attested)`],
-        ["path crates", lock.paths.length ? `${lock.paths.length}: ${lock.paths.join(", ")} (your own source tree: a verified build covers it, not this)` : "none"],
-        ["others", lock.others.length ? h("span", { class: "warn" }, `${lock.others.length} git or other-registry packages, not attested: ${lock.others.map((o) => `${o[0]} ${o[1]}`).join(", ")}`) : "none"],
-        ["entries digest D", h("span", { class: "hash" }, hex(D))],
-        ["file SHA-256", h("span", { class: "hash" }, hex(lock.sha256))],
-      ]));
-      if (lock.entries.length === 0) throw new Error("no crates.io entry: nothing to attest");
-      ready();
-      if ($("target").value) route();
-    } catch (e) { $("lock-summary").replaceChildren(h("p", { class: "bad" }, e.message)); lock = null; ready(); }
-  };
-  const fromFile = async (f) => { const b = new Uint8Array(await f.arrayBuffer()); await take(new TextDecoder().decode(b), b); };
+  const take = (text, bytes) => { lockText = text; lockBytes = bytes ?? utf8(text); closeOver(); };
+  const fromFile = async (f) => { const b = new Uint8Array(await f.arrayBuffer()); take(new TextDecoder().decode(b), b); };
   $("file").onchange = () => $("file").files[0] && fromFile($("file").files[0]);
   $("paste").oninput = () => $("paste").value.trim() && take($("paste").value);
   const drop = $("drop");
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
   drop.ondragleave = () => drop.classList.remove("over");
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) fromFile(f); };
+  $("root").oninput = closeOver;
+  $("manifests").onchange = () => takeManifests([...$("manifests").files]).catch((e) => $("manifest-summary").replaceChildren(h("p", { class: "bad" }, e.message)));
   $("subject").onchange = () => subjectInfo().catch((e) => $("subject-info").replaceChildren(h("p", { class: "bad" }, e.message)));
   for (const id of ["seats", "measurements", "provers", "quorum", "bounty", "deadline", "osv"]) $(id).oninput = ready;
   wallets().then((ws) => {
@@ -338,6 +379,7 @@ function setupCreate() {
   $("attest").onclick = () => attest().catch((e) => { log(`stopped: ${e.message}`, "bad"); console.error(e); ready(); });
   // What was entered while the page loaded.
   if ($("paste").value.trim()) take($("paste").value);
+  if ($("manifests").files.length) $("manifests").onchange();
   if ($("subject").value.trim()) $("subject").onchange();
 }
 
@@ -374,12 +416,11 @@ function terms() {
   if (deadlineSlots <= 0n) throw new Error("a deadline of at least one slot");
   const osv = $("osv").value.trim();
   if (osv && !isAddress(osv)) throw new Error("the OSV sentry: an address, or nothing");
-  if (lock.entries.length > S.lockfile.consts.MAX_ENTRIES) throw new Error(`${lock.entries.length} crates.io entries: an attestation holds at most ${S.lockfile.consts.MAX_ENTRIES}`);
   return { subject: subject.id, quorum, seats, measurements, floors, provers, bounty: units($("bounty").value), deadlineSlots, flagBounty: 0n, watchPool: 0n, watchSlots: 0n, osvSentry: osv || null };
 }
 
 function ready() {
-  let why = !lock ? "load a Cargo.lock" : !subject ? "name a program" : !signer ? "connect a wallet" : null;
+  let why = !lock ? (lockText == null ? "load a Cargo.lock" : "name the program's package (see above)") : !subject ? "name a program" : !signer ? "connect a wallet" : null;
   if (!why) try { terms(); } catch (e) { why = e.message; }
   $("attest").disabled = !!why;
   $("attest").title = why || "";
@@ -398,7 +439,7 @@ async function attest() {
   const keeperServes = t.seats.includes(C.services.seat) || t.measurements.length > 0;
   // One attestation per (program, lockfile, payer) in flight: a retry resumes it from the chain at
   // its first missing step, and never creates a second one while the first may still land.
-  const key = `watchtower ${C.name} ${C.programs.lockfile} ${t.subject} ${hex(entriesDigest(lock.entries))} ${signer.address}`;
+  const key = `watchtower ${C.name} ${C.programs.lockfile} ${t.subject} ${lock.root} ${hex(entriesDigest(lock.entries))} ${signer.address}`;
   let prior = pending.get(key), now = null;
   if (prior) {
     const [acc] = await freshAccounts(C.rpc, [prior.attestation]);
@@ -413,41 +454,41 @@ async function attest() {
     }
   }
   if (now && now.state !== "POSTING") { pending.drop(key); log(`attestation ${prior.attestation} is ${now.state}: nothing left to send`, "ok"); return watch(prior.attestation); }
-  // What is already recorded: every seat reading the sentry holds (one listing), those of a listed
-  // entry from a seat and prover these terms accept (counted for free while POSTING). A reading
-  // that names another checksum would make the attestation FAILED at once.
+  // What is already recorded: each entry's artifact at the sentry (one read per 100 entries) keeps
+  // the version's first and latest readings. Those from a seat and prover these terms accept count
+  // while POSTING, unpaid (Reuse), at most what each entry still needs, each seat once: once an
+  // entry is PRESENT the program refuses another (NOT_WANTED), and that refusal would undo the whole
+  // transaction it is in. An accepted reading naming another checksum would make the attestation
+  // FAILED at once: refused here before anything is sent.
   log(`checking which readings crates.io already gave (${lock.entries.length} entries)`);
-  const T = S.sentry.seat_reading;
-  const gpa = await C.rpc.call("getProgramAccounts", [C.programs.sentry, { encoding: "base64", commitment: "confirmed", withContext: true,
-    filters: [{ memcmp: { offset: 0, bytes: b58encode(utf8(T.magic)) } }, { memcmp: { offset: T.fields.find((x) => x.name === "SENTRY").at, bytes: sentry } }] }], { slotOf: (v) => v?.context?.slot });
-  const held = new Map();
-  for (const x of Array.isArray(gpa) ? gpa : gpa.value) {
-    const got = seatReading({ owner: x.account.owner, data: b64decode(x.account.data[0]) }, C.programs.sentry);
-    if (!got || !accepts(t, got.rd)) continue;
-    const art = b58encode(got.sr.ARTIFACT);
-    held.set(art, [...(held.get(art) || []), { at: x.pubkey, ...got }]);
-  }
-  // Per entry, at most `quorum` readings counted, each seat once: once an entry is PRESENT the
-  // program refuses another Fill of it (NOT_WANTED), and that refusal would undo the whole
-  // transaction it is in.
+  const artAddrs = [];
+  for (const e of lock.entries) artAddrs.push(b58encode(await artifactAddress(pda, C.programs.sentry, sentry, e.crate, e.version)));
+  const artAccs = [];
+  for (let k = 0; k < artAddrs.length; k += 100) artAccs.push(...await freshAccounts(C.rpc, artAddrs.slice(k, k + 100)));
   const counted = (i) => (now ? now.entries[i].counted : []);
-  const fillable = [], per = new Map();
-  for (let i = 0; i < lock.entries.length; i++) {
-    const e = lock.entries[i];
-    const art = b58encode(await artifactAddress(pda, C.programs.sentry, sentry, e.crate, e.version));
-    for (const got of held.get(art) || []) {
-      if (got.rd.checksum !== hex(e.checksum)) throw new Error(`seat ${got.rd.seat} already read ${e.crate} ${e.version} from crates.io with checksum ${got.rd.checksum}, and your lockfile says ${hex(e.checksum)}: this attestation would be FAILED at once. Check the lockfile (or crates.io: a republished version?)`);
-      const have = per.get(i) ?? counted(i).length;
-      if (counted(i).includes(got.rd.seat) || have >= t.quorum) continue;
-      per.set(i, have + 1);
-      fillable.push({ index: i, at: got.at, requester: b58encode(got.sr.REQUESTER) });
+  const reusable = [];
+  let missing = 0;
+  lock.entries.forEach((e, i) => {
+    let have = counted(i).length;
+    const d = owned(artAccs[i], C.programs.sentry, S.sentry.artifact, { min: true });
+    const art = d && artifactOf(d, S.sentry);
+    if (art && art.sentry === sentry && art.crate === e.crate && art.version === e.version && art.count > 0 && (!now || now.entries[i].state === "WANTED")) {
+      const seen = [];
+      for (const [latest, rd] of [[false, art.first], [true, art.latest]]) {
+        if (!rd || seen.includes(rd.seat) || !accepts(t, rd)) continue;
+        seen.push(rd.seat);
+        if (rd.checksum !== hex(e.checksum)) throw new Error(`seat ${rd.seat} already read ${e.crate} ${e.version} from crates.io with checksum ${rd.checksum}, and your lockfile says ${hex(e.checksum)}: this attestation would be FAILED at once. Check the lockfile (or crates.io: a republished version?)`);
+        if (have >= t.quorum || counted(i).includes(rd.seat)) continue;
+        have++;
+        reusable.push({ index: i, artifact: artAddrs[i], latest });
+      }
     }
-  }
-  const missing = lock.entries.reduce((n, _, i) => n + t.quorum - Math.min(t.quorum, per.get(i) ?? counted(i).length), 0);
+    missing += t.quorum - Math.min(t.quorum, have);
+  });
   const deposit = BigInt(missing) * t.bounty;
   const accountLen = S.lockfile.attestation.len + lock.entries.length * (S.lockfile.entry.len + 32 * t.quorum) + heapLen(lock.entries);
   const rent = await rentFor(C.url)(accountLen);
-  log(`${fillable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
+  log(`${reusable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
   if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}): the devnet keeper will not fill this one. Someone running pqtlsn-sol lockfile keep for your seats must.`, "warn");
   let att = null, address = prior?.attestation;
   if (!now) {
@@ -459,9 +500,8 @@ async function attest() {
   const txs = [], labels = [], extra = [];
   if (!now) { txs.push([ix.createAccount(signer.address, address, rent, accountLen), await ix.create(signer.address, address, sentry, t, lock, authority)]); labels.push("create"); extra.push([att]); }
   for (const b of postBatches(lock.entries.slice(now ? now.posted : 0), 900)) { txs.push([ix.post(signer.address, address, b)]); labels.push(`post ${b[0]} entries`); extra.push([]); }
-  for (let k = 0; k < fillable.length; k += 5) {
-    const group = [];
-    for (const f of fillable.slice(k, k + 5)) group.push(await ix.fill(address, f.at, await ata(f.requester, C.mint), f.index));
+  for (let k = 0; k < reusable.length; k += 8) {
+    const group = reusable.slice(k, k + 8).map((f) => ix.reuse(address, f.artifact, f.index, f.latest));
     txs.push(group);
     labels.push(`count ${group.length} recorded readings`);
     extra.push([]);

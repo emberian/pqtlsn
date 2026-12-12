@@ -1,8 +1,9 @@
 # A registry sentry: what crates.io said, checked on-chain
 
-**Status (2026-12-10): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a
-local validator; deployed on devnet (upgradeable, program id not stable, built from `9846e74`, `sol/DEVNET.md`),
-where the lockfile attestation's keeper records crates.io readings through it. Not on mainnet.**
+**Status (2026-12-12): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a
+local validator (2026-12-10, before the layouts below). Its 2026-12-12 layouts (`PQRSART3`, no seat readings, OSV
+batches) are not on devnet yet: the devnet deployment (`sol/DEVNET.md`) predates them and must be redeployed. Not on
+mainnet.**
 
 The sentry is a Solana program built on sol-pqtlsn, which is itself a separate project built on the pqtlsn
 notary; the notary has no part in anything below.
@@ -16,8 +17,9 @@ an alarm.
 The source is a parameter of the sentry. Two are built:
 - `crates.io` (`SOURCE_CRATES_IO`): the per-version API document,
   `GET https://crates.io/api/v1/crates/<crate>/<version>`. Everything below is about this source.
-- `osv` (`SOURCE_OSV`): OSV's advisories for one crates.io version (`POST /v1/query`). A sentry of this source
-  only holds OSV's pinned keys and seats, for the lockfile attestation's advisory flags
+- `osv` (`SOURCE_OSV`): OSV's advisories for a run of a lockfile attestation's entries in one session
+  (`POST /v1/querybatch`, read by list queries: "OSV's advisories", below). A sentry of this source only holds OSV's
+  pinned keys and seats, for the lockfile attestation's advisory readings
   ([`LOCKFILE_ATTESTATION.md`](LOCKFILE_ATTESTATION.md)); it tracks and records nothing itself.
 
 ## What it claims, and what it does not
@@ -137,29 +139,45 @@ refuses, each with its own code:
   - holds the source, the server name, up to 8 pinned keys, the accepted seats, measurements (with floors) and
     provers (at most 8 together, `pqtlsn_sol_wire::accept`) and `max_age_s`; the base program is fixed at build;
   - `Init` creates it (the creator becomes admin); `SetTerms` (admin only) replaces the keys, lists and limit.
-- **Artifact**, at `["artifact", sentry, Keccak(crate 0 version)]`:
+- **Artifact**, at `["artifact", sentry, Keccak(crate 0 version)]` (`PQRSART3`):
   - `Track` creates it, anyone, who pays its rent;
-  - it keeps the first reading, the latest reading and the first yanked reading, the counts, and the first alarm:
-    both readings copied, the slot, and who raised it.
-- **`Record`** (anyone) compares a fresh reading with the first one. It takes the base program's attestation
-  account of the request's seat (`["attest", seat]`, existing or not; any other address is refused), and keeps,
-  with the reading, its seat, its prover and, for an attested seat, the measurement and appraisal its record
-  named then (a record never names its TD worse later).
-- **Seat reading**, at `["reading", artifact, seat, prover]`, `prover` the request's submitter:
-  - `Record` creates it when given three more accounts, `[payer s w, seat_reading w, system]`; the payer pays its
-    rent (415 B, 0.0029 SOL);
-  - it keeps the first reading that seat gave through that prover, and the requester of the request it came
-    from, unchanged while it exists. Per prover, so that a reading through a prover a lockfile attestation does
-    not list never takes the place of the seat's reading through one it does;
-  - the lockfile attestation ([`LOCKFILE_ATTESTATION.md`](LOCKFILE_ATTESTATION.md)) counts it and pays that
-    requester;
-  - per seat, so a seat nobody listed needs no list edited, and a TD seat booted again starts afresh;
-  - `CloseReading` returns its rent to its payer, and to nobody else; what an attestation counted stays counted.
-    `pqtlsn-sol sentry reclaim` closes the ones your key paid for, recorded more than a day ago;
-  - `keep` and `request` always pass the accounts, and `record` does too.
-- **`Contradict`** (anyone) takes any two readings of any age that still exist.
+  - it keeps the first reading and the latest reading (231 B each: the request, the seat, the server id, the
+    checksum, the prover, `created_at`, `Date`, the slot, `yanked`, and for an attested seat its appraisal), the
+    counts, and the crate and version names at their exact lengths: 518 B and the names, 530 B for serde 1.0.215;
+  - it grows only when it must: the first yank appends the first yanked reading (231 B), the first alarm then
+    appends both readings copied, the slot and who raised it (502 B). The instruction's caller pays the growth's
+    rent. Its length says which slots it has.
+- **`Record`** (anyone) `[caller s w, sentry, artifact w, request, seat_record, system]` compares a fresh reading
+  with the first one. It takes the base program's attestation account of the request's seat (`["attest", seat]`,
+  existing or not; any other address is refused), and keeps, with the reading, its seat, its prover and, for an
+  attested seat, the measurement and appraisal its record named then (a record never names its TD worse later).
+- **`Contradict`** (anyone) `[caller s w, sentry, artifact w, request_a, request_b, seat_record_a, seat_record_b,
+  system]` takes any two readings of any age that still exist.
 
-Request accounts can be closed after settlement, so an alarm copies the values it compared.
+Nothing is kept per seat. An application that counts seats' readings (the lockfile attestation's `Fill`) reads
+each request itself while it is open, before its requester closes it, or takes the artifact's first or latest
+reading. Request accounts can be closed after settlement, so an alarm copies the values it compared.
+
+## OSV's advisories, many versions a session
+
+An OSV sentry's reading is a batch: `POST /v1/querybatch` with the public body
+`{"queries":[{"package":{"purl":"pkg:cargo/<crate>@<version>"}},...]}` (no whitespace; a `+` in a version is `%2B`),
+the versions a run of a lockfile attestation's entries in their order, so the program rebuilds the template from the
+entries (`osv_batch_body`, `osv_batch_head`, `osv_batch_template`). One request record holds it: 16,383 B with the
+headers, about 280 entries (283 of this workspace's closure took 14,500 B).
+
+OSV answers one result per query, in the queries' order (`{"results":[{"vulns":[{"id":..,"modified":..}]},{},...]}`).
+The request reads it with **list queries** (`pqtlsn_sol_extract::EXTRACT_EACH`): `/results/*/vulns/0/id` over the
+results `lo .. lo + n`. Each list query's output (128 B) is the number of results, then `index, len, id` for each
+result in its range that names an advisory; a result with none adds nothing. The program refuses a list whose array
+is shorter than its range, a target of another type, and an answer that does not fit. So a FULFILLED batch says, at
+its one `Date`, for every version in it, "OSV listed this advisory first" or "OSV listed none": the negatives are
+authenticated as well. A batch asks up to 8 list queries tiling its results (about 5 advisories each, 40 a session);
+the keeper chooses the ranges from its ordinary poll of the same endpoint (`osv_batch_ranges`).
+
+`batch_of` checks a batch reading as `Record` checks a crates.io one (FULFILLED, joint, pinned key, the template,
+the seat and prover, the `Date`), and that its queries are list queries tiling the batch and every answer counts
+exactly the batch's results; `batch_hit` and `batch_hits` read each result.
 
 ## Being a polite client of crates.io
 
@@ -266,12 +284,12 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 | wall time per reading | 7.2 to 7.8 s |
 | DREGG per reading | the seat fee, by default the seat's floor (a stock seat's for a checked request: 430 DREGG), to the seat's owner (nothing if you are the seat's owner), and the builders' fee on it, 5% (`docs/DESIGN.md` §4), escrowed with it and paid only if the seat is paid |
 | rent the keeper fronts per reading | the request, its escrow and the buffer (about 3 kB); all returned at `close-request` and `close-buffer` |
-| artifact | 1,056 B: 8,240,640 lamports on this validator (6,960 a byte with the 128-byte overhead), the tracker's, kept |
-| sentry | 920 B: 7,294,080 lamports, the creator's |
-| alarm paths | `Record` 16,048 to 16,237 CU, `Contradict` 30,203 CU, `Track` 5,873 to 7,398 CU |
-| program | 53,408 B (SBF v3) at the build measured; 61,608 B at `3adde9d`, which adds per-seat readings and the OSV source; 62,104 B at `66a785c` and `c93de48`; 59,728 B at `9846e74` |
+| artifact | 1,056 B then. Now (`PQRSART3`, 2026-12-12) 518 B and the names: 530 B for serde 1.0.215, 1,707,000 lamports at mainnet's rent (2,575 a byte with the 128-byte overhead, 2026-12-12), the tracker's, kept; a first yank adds 231 B (594,825 lamports), a first alarm 502 B more, each the caller's |
+| sentry | 920 B then; 1,408 B now (its lists), the creator's |
+| alarm paths | `Record` 16,048 to 16,237 CU, `Contradict` 30,203 CU, `Track` 5,873 to 7,398 CU then; `Record` 19,087 to 28,123 CU in LiteSVM now (the larger ones grow the artifact) |
+| program | 53,408 B (SBF v3) at the build measured; 59,728 B at `9846e74`; 68,424 B on 2026-12-12 (the OSV batch builders, the growth) |
 
-The lamport amounts are this local validator's rent, not mainnet's. The table predates the builders' fee: `create_request`
+The lamport amounts in the first rows are this local validator's rent, not mainnet's. The table predates the builders' fee: `create_request`
 and `settle` now also derive the builders' account and `settle` makes one more transfer (a fulfilled pool request's
 `settle` measured 20,930 CU in LiteSVM, 2026-12-10), and a cluster's first request pays the builders' account's rent
 once (`sol/DEPLOY.md`).

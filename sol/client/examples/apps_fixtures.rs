@@ -225,6 +225,7 @@ fn main() {
         ("flag_account", hex(&flag)),
         ("attested_seat", b(&attested)),
         ("prover", b(&addr(11))),
+        ("base", b(&lix.base)),
         ("reading_listed", hex(&sr_listed.to_bytes())),
         ("reading_attested", hex(&sr_attested.to_bytes())),
         ("artifact_account", hex(&artifact_account)),

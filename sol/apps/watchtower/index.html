@@ -40,7 +40,7 @@
 <body>
 <header>
 <h1>sol-pqtlsn watchtower</h1>
-<p class="notice">Which crates.io files does a Solana program depend on, and does the registry still stand behind them? A <b>lockfile attestation</b> lists a program's <code>Cargo.lock</code> entries on-chain; for each, notary seats the payer chose read crates.io's own record of that version through a TLS session the chain checked, and the attestation is COMPLETE when every checksum matched. Yanks and security advisories are flagged afterwards, with the reading that showed them. This page reads it all from the chain and checks it here in your browser. It runs on sol-pqtlsn, a separate project built on the pqtlsn notary; the notary has nothing to do with Solana. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../escrow/">escrow</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/LOCKFILE_ATTESTATION.md">how it works</a></p>
+<p class="notice">Which crates.io files does a Solana program depend on, and does the registry still stand behind them? A <b>lockfile attestation</b> lists on-chain the crates.io entries of a program's <code>Cargo.lock</code> that its own package depends on; for each, notary seats the payer chose read crates.io's own record of that version through a TLS session the chain checked, and the attestation is COMPLETE when every checksum matched. Yanks and security advisories are flagged afterwards, with the reading that showed them. This page reads it all from the chain and checks it here in your browser. It runs on sol-pqtlsn, a separate project built on the pqtlsn notary; the notary has nothing to do with Solana. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../escrow/">escrow</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/LOCKFILE_ATTESTATION.md">how it works</a></p>
 <p class="warnbox" id="cluster-notice"></p>
 <div class="bar">
   <label>Solana program id (or an attestation's address)<input id="target" class="wide" spellcheck="false" autocomplete="off"></label>
@@ -53,8 +53,13 @@
 <section id="view"></section>
 <section id="create">
 <h2>Attest a program</h2>
-<p class="notice">Post a program's dependencies and have them read. You need a Solana wallet in this browser (one that speaks the Wallet Standard, set to the cluster above) with a little SOL for rent and fees; the rent comes back when you close the attestation. The bounty pays whoever brings each missing reading; on devnet the project's keeper fills attestations that accept its seat for any bounty, zero included.</p>
+<p class="notice">Post a program's dependencies and have them read: the crates.io packages its own package reaches in the <code>Cargo.lock</code> by normal and build dependencies, as <code>pqtlsn-sol lockfile attest --package</code> computes them. The lockfile does not say which of a workspace member's dependencies are dev-dependencies; its <code>Cargo.toml</code> does, so add those files to leave them out. You need a Solana wallet in this browser (one that speaks the Wallet Standard, set to the cluster above) with a little SOL for rent and fees; the rent comes back when you close the attestation. The bounty pays whoever brings each missing reading; on devnet the project's keeper fills attestations that accept its seat for any bounty, zero included.</p>
 <div class="drop" id="drop">Drop a <code>Cargo.lock</code> here, or <input type="file" id="file" accept=".lock,text/plain"> or paste it:<textarea id="paste" spellcheck="false" placeholder="[[package]]&#10;name = &quot;...&quot;"></textarea></div>
+<div class="form">
+  <label>The program's package (a path package of the lockfile; its dependency closure is attested)<input id="root" list="roots" spellcheck="false" autocomplete="off"><datalist id="roots"></datalist></label>
+  <label>The <code>Cargo.toml</code> of your workspace members (optional, several): their dev-dependencies are then left out<input type="file" id="manifests" multiple accept=".toml,text/plain"></label>
+</div>
+<div id="manifest-summary" class="notice"></div>
 <div id="lock-summary"></div>
 <div class="form">
   <label>The program it is about (program id)<input id="subject" spellcheck="false" autocomplete="off"></label>

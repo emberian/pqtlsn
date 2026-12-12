@@ -35,36 +35,137 @@ const es = await mod("lib/escrow.js");
 /** An instruction as the fixtures print it. */
 const asJson = (ix) => ({ program: b58encode(ix.program), data: hex(ix.data), keys: ix.keys.map((k) => [b58encode(k.key), k.signer, k.writable]) });
 
-test("a Cargo.lock is read as the Rust client reads it", () => {
-  const lock = lf.parseLock(F.lockfile.text);
-  assert.deepEqual(lock.entries.map((e) => [e.crate, e.version, hex(e.checksum)]), F.lockfile.entries);
-  assert.deepEqual(lock.others, F.lockfile.others);
-  assert.deepEqual(lock.paths, F.lockfile.paths);
-  assert.equal(hex(lock.sha256), F.lockfile.sha256);
-  assert.equal(hex(lf.entriesDigest(lock.entries)), F.lockfile.digest);
-  assert.equal(lf.heapLen(lock.entries), F.lockfile.heap_len);
-  const stride = S.lockfile.entry.len + 32 * F.lockfile.terms.quorum;
-  assert.equal(S.lockfile.attestation.len + lock.entries.length * stride + lf.heapLen(lock.entries), F.lockfile.account_len);
-  assert.deepEqual(lf.postBatches(lock.entries, 60).map(hex), F.lockfile.post_batches_60);
+test("a Cargo.lock's closure is read as the Rust client reads it", () => {
+  const X = F.lockfile;
+  assert.deepEqual(lf.pathPackages(X.text), [X.root], "the root the page offers by default");
+  const lock = lf.readLock(X.text, X.root, X.manifests);
+  assert.deepEqual(lock.entries.map((e) => [e.crate, e.version, hex(e.checksum)]), X.entries);
+  assert.deepEqual(lock.others, X.others);
+  assert.deepEqual(lock.paths, X.paths);
+  assert.deepEqual(lock.unread, []);
+  assert.equal(lock.lockfileEntries, X.lockfile_entries);
+  assert.equal(hex(lock.sha256), X.sha256);
+  assert.equal(hex(lf.entriesDigest(lock.entries)), X.digest);
+  assert.equal(lf.heapLen(lock.entries), X.heap_len);
+  const stride = S.lockfile.entry.len + 32 * X.terms.quorum;
+  assert.equal(S.lockfile.attestation.len + lock.entries.length * stride + lf.heapLen(lock.entries), X.account_len);
+  assert.deepEqual(lf.postBatches(lock.entries, 60).map(hex), X.post_batches_60);
+  // Without demo's Cargo.toml its dev-dependency `pretty` is an edge like any other, and demo is
+  // listed as unread; `pretty` is in the lockfile, so that closure is a different attestation.
+  const blind = lf.readLock(X.text, X.root, {});
+  assert.deepEqual(blind.entries.map((e) => e.crate), [...X.entries.map((e) => e[0]), "pretty"].sort());
+  assert.deepEqual(blind.unread, [X.root]);
+  assert.notEqual(hex(lf.entriesDigest(blind.entries)), X.digest);
 });
 
-test("a lockfile without a crates.io checksum, or with a name the sentry cannot read, is refused", () => {
-  assert.throws(() => lf.parseLock('[[package]]\nname = "a"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'), /checksum/);
-  assert.throws(() => lf.parseLock(`[[package]]\nname = "1bad"\nversion = "1.0.0"\nsource = "sparse+https://index.crates.io/"\nchecksum = "${"ab".repeat(32)}"\n`), /sentry reads/);
+test("a lockfile's closure is refused where the Rust refuses it", () => {
+  const pkg = (name, version, source, deps = [], checksum = source?.includes("crates.io") || source?.startsWith("sparse") ? "ab".repeat(32) : null) =>
+    `[[package]]\nname = "${name}"\nversion = "${version}"\n${source ? `source = "${source}"\n` : ""}${checksum ? `checksum = "${checksum}"\n` : ""}${deps.length ? `dependencies = [\n${deps.map((d) => ` "${d}",\n`).join("")}]\n` : ""}\n`;
+  const REG = "registry+https://github.com/rust-lang/crates.io-index";
+  assert.throws(() => lf.readLock(pkg("app", "0.1.0", null, ["a"]) + pkg("a", "1.0.0", REG, [], ""), "app"), /a 1\.0\.0: no crates\.io checksum/);
+  assert.throws(() => lf.readLock(pkg("app", "0.1.0", null, ["1bad"]) + pkg("1bad", "1.0.0", REG), "app"), /sentry reads/);
+  assert.throws(() => lf.readLock(pkg("app", "0.1.0", null) + pkg("serde", "1.0.0", REG), "serde"), /serde is not a path package of the lockfile; its path packages: app/);
+  const two = pkg("app", "0.1.0", null, ["syn"]) + pkg("syn", "1.0.109", REG) + pkg("syn", "2.0.87", REG);
+  assert.throws(() => lf.readLock(two, "app"), /app 0\.1\.0: dependency "syn" names 2 packages/);
+  assert.deepEqual(lf.readLock(two.replace('"syn",', '"syn 2.0.87",'), "app").entries.map((e) => e.version), ["2.0.87"], "a version tells them apart");
+  assert.throws(() => lf.readLock(two.replace('"syn",', '"syn 3.0.0",'), "app"), /names no package/);
+  const git = "git+https://example.com/syn#abc";
+  const placed = pkg("app", "0.1.0", null, [`syn 2.0.87 (${git})`]) + pkg("syn", "2.0.87", REG) + pkg("syn", "2.0.87", git);
+  assert.deepEqual(lf.readLock(placed, "app").others, [["syn", "2.0.87", git]], "a source tells one version from two places apart");
+  assert.throws(() => lf.readLock(placed.replace(`(${git})`, `(${git}`), "app"), /an unclosed source/);
+  assert.throws(() => lf.readLock(pkg("app", "0.1.0", null) + pkg("app", "0.2.0", null), "app"), /names 2 path packages/);
+  assert.throws(() => lf.readLock('[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "a",\n[[package]]\n', "app"), /a table header inside a dependencies array/);
+  assert.deepEqual(lf.readLock('[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = ["a", "b"] # one line\n' + pkg("a", "1.0.0", REG) + pkg("b", "1.0.0", REG), "app").entries.map((e) => e.crate), ["a", "b"]);
+});
+
+test("a member's Cargo.toml drops its dev-only dependencies, in every form TOML writes them", () => {
+  const REG = "registry+https://github.com/rust-lang/crates.io-index";
+  const pkg = (name, version, deps = [], source = REG) =>
+    `[[package]]\nname = "${name}"\nversion = "${version}"\n${source ? `source = "${source}"\nchecksum = "${"ab".repeat(32)}"\n` : ""}${deps.length ? `dependencies = [\n${deps.map((d) => ` "${d}",\n`).join("")}]\n` : ""}\n`;
+  // closure.rs's dev_lock: app depends on serde (normal, renamed), rand (normal and dev), proptest
+  // (dev, renamed), tempfile (dev under a target table, workspace form), cc (build).
+  const lock = [pkg("app", "0.1.0", ["cc", "proptest", "rand", "serde", "tempfile"], null), pkg("serde", "1.0.215"), pkg("rand", "0.8.5", ["rand_core"]), pkg("rand_core", "0.6.4"),
+    pkg("proptest", "1.5.0", ["bit-set", "rand"]), pkg("bit-set", "0.5.3", ["bit-vec"]), pkg("bit-vec", "0.6.3"), pkg("tempfile", "3.14.0", ["fastrand"]), pkg("fastrand", "2.2.0"),
+    pkg("cc", "1.2.1"), pkg("unrelated", "1.0.0")].join("");
+  const APP = `
+[package]
+name = "app"
+version = "0.1.0"
+description = """
+Not a table:
+[dev-dependencies]
+serde = "1"
+"""
+
+[dependencies]
+s = { package = "serde", version = "1" }
+rand = "0.8"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+pt = { package = "proptest", version = "1" }
+rand = "0.8"
+serde = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
+`;
+  const names = (c) => c.entries.map((e) => `${e.crate} ${e.version}`);
+  const want = ["cc 1.2.1", "rand 0.8.5", "rand_core 0.6.4", "serde 1.0.215"];
+  const c = lf.readLock(lock, "app", { app: APP });
+  assert.deepEqual(names(c), want);
+  assert.deepEqual([c.paths, c.unread, c.others, c.lockfileEntries], [["app"], [], [], 10]);
+  assert.equal(lf.readLock(lock, "app", {}).entries.length, 9, "without the manifest every edge counts, `unrelated` still out");
+  // The same dependencies in other TOML: sub-tables, dotted keys, a multi-line inline table, quoted keys.
+  const other = `[package]
+name = "app" # the root
+keywords = [
+  "[dev-dependencies]",
+  ["nested"],
+]
+[dependencies.s]
+package = "serde"
+version = "1"
+[dependencies]
+"rand" = { version = "0.8",
+  features = ["std"], }
+[target."cfg(unix)".build-dependencies]
+cc.version = "1"
+[dev-dependencies]
+pt.package = 'proptest'
+pt.version = "1"
+[target.'cfg(windows)'.dev-dependencies.tempfile]
+workspace = true
+`;
+  assert.deepEqual(names(lf.readLock(lock, "app", new Map([["app", other]]))), want);
+  // A dev-dependency named also as a build dependency under a target stays.
+  assert.deepEqual(names(lf.readLock(lock, "app", { app: APP + "[target.'cfg(unix)'.build-dependencies]\nproptest = \"1\"\n" })), ["bit-set 0.5.3", "bit-vec 0.6.3", "cc 1.2.1", "proptest 1.5.0", "rand 0.8.5", "rand_core 0.6.4", "serde 1.0.215"]);
+  assert.equal(lf.manifestName(other), "app");
+  assert.equal(lf.manifestName("[workspace]\nmembers = [\"a\"]\n"), null);
+  assert.throws(() => lf.readLock(lock, "app", { app: APP.replace('name = "app"', 'name = "helper"') }), /the Cargo\.toml supplied for app is helper's/);
+  assert.throws(() => lf.readLock(lock, "app", { app: "dev-dependencies = 1\n[package]\nname = \"app\"\n" }), /app's Cargo\.toml: dev-dependencies is not a table/);
+  for (const bad of ["[package\nname = \"app\"\n", "[package]\nname = \"app\" x\n", "[package]\nname = \"app\n", "[package]\nd = \"\"\"never closed\n"]) assert.throws(() => lf.manifestName(bad), /line \d+:/, bad);
 });
 
 test("every lockfile-attestation instruction is the Rust client's", async () => {
   const X = F.lockfile;
-  const ix = new lf.AttIx({ program: X.program, mint: F.mint, pda });
-  const lock = lf.parseLock(X.text);
+  const ix = new lf.AttIx({ program: X.program, mint: F.mint, base: X.base, pda });
+  const lock = lf.readLock(X.text, X.root, X.manifests);
   const floors = { maxStatus: X.floors.max_status, minTcbEval: X.floors.min_tcb_eval, minTcbDate: X.floors.min_tcb_date };
   const t = { subject: X.subject, quorum: X.terms.quorum, seats: X.seats, measurements: X.measurements, floors, provers: X.provers, bounty: BigInt(X.terms.bounty), deadlineSlots: BigInt(X.terms.deadline_slots),
     flagBounty: BigInt(X.terms.flag_bounty), watchPool: BigInt(X.terms.watch_pool), watchSlots: BigInt(X.terms.watch_slots), osvSentry: X.osv_sentry };
   assert.deepEqual(asJson(await ix.create(X.payer, X.attestation, X.sentry, t, lock, X.payer)), X.create);
+  await assert.rejects(ix.create(X.payer, X.attestation, X.sentry, t, { ...lock, root: "" }, X.payer), /root package/);
+  await assert.rejects(ix.create(X.payer, X.attestation, X.sentry, t, { ...lock, root: "r".repeat(65) }, X.payer), /1 to 64 bytes/);
   assert.deepEqual(lf.postBatches(lock.entries, 900).map((b) => asJson(ix.post(X.payer, X.attestation, b))), X.post);
   const payerToken = await ata(X.payer, F.mint);
   assert.equal(b58encode(payerToken), F.ata);
-  assert.deepEqual(asJson(await ix.fill(X.attestation, X.seat_reading, payerToken, 1)), X.fill);
+  // Fill reads the open request itself, and its seat's record under the base program.
+  assert.deepEqual(asJson(await ix.fill(X.attestation, X.sentry, X.fill.keys[2][0], X.seats[0], payerToken, 1)), X.fill);
+  assert.deepEqual(asJson(ix.reuse(X.attestation, X.artifact, 1, true)), X.reuse);
+  assert.deepEqual(asJson(await ix.sweep(X.payer, X.attestation, X.osv_sentry, X.sweep.keys[3][0], X.seats[0], 0, 2)), X.sweep);
   assert.deepEqual(asJson(await ix.seal(X.payer, X.attestation, payerToken)), X.seal);
   assert.deepEqual(asJson(await ix.reclaim(X.attestation, payerToken)), X.reclaim);
   assert.deepEqual(asJson(await ix.close(X.payer, X.attestation, payerToken)), X.close);
@@ -75,7 +176,6 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
   const e0 = lock.entries[0];
   const art = await lf.artifactAddress(pda, X.sentry_program, X.sentry, e0.crate, e0.version);
   assert.equal(b58encode(art), X.artifact);
-  assert.equal(b58encode(await lf.seatReadingAddress(pda, X.sentry_program, art, X.seats[0], X.prover)), X.seat_reading);
 });
 
 test("the lists are refused where the programs refuse them", () => {
@@ -86,21 +186,36 @@ test("the lists are refused where the programs refuse them", () => {
   assert.throws(() => lf.acceptWire({ measurements: Array.from({ length: 9 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32)) }), /at most 8/);
 });
 
-test("an attestation and a flag as the program leaves them decode to the seats each entry counted and how each was accepted", async () => {
+test("an attestation, a flag and an artifact as the programs leave them decode: the seats each entry counted, its OSV reading, the sentry's first and latest readings", async () => {
   const X = F.lockfile;
   const sr = await mod("explorer/sentry.js");
   const a = lf.decodeAttestation({ owner: X.program, data: unhex(X.account) }, X.program, S);
   assert.deepEqual([a.seats, a.measurements, a.provers, a.floors], [X.seats, X.measurements, X.provers, { maxStatus: 1, minTcbEval: 17, minTcbDate: 0 }]);
+  assert.equal(a.root, X.root);
   assert.deepEqual(a.entries[0].counted, [X.seats[0], X.attested_seat], "a listed seat, then an attested seat nobody listed");
   assert.deepEqual([a.entries[0].state, a.entries[1].counted], ["PRESENT", []]);
+  // Swept by one OSV batch reading dated 1_796_930_720: nothing listed for the first, an advisory for the second.
+  assert.deepEqual(a.entries.map((e) => [e.advisory, e.advisoryDate]), [["NONE", 1_796_930_720], ["LISTED", 1_796_930_720]]);
+  assert.deepEqual(lf.advisorySummary(a), { read: 2, listed: 1, oldest: 1_796_930_720 });
+  assert.deepEqual([a.failEntry, a.failRequester, a.failReading], [null, null, null]);
   const f = lf.decodeFlag({ owner: X.program, data: unhex(X.flag_account) }, X.program, S);
-  assert.deepEqual(f.evidence.map((e) => e.seat), [X.attested_seat]);
-  const T = S.sentry.seat_reading;
-  const at = T.fields.find((x) => x.name === "READING").at;
-  const listed = sr.readingOf(unhex(X.seat_reading_listed).subarray(at), S.sentry);
-  const attested = sr.readingOf(unhex(X.seat_reading_attested).subarray(at), S.sentry);
+  assert.deepEqual([f.kind, f.index, f.quorum, f.evidence.map((e) => e.seat)], ["YANKED", 0, 2, [X.attested_seat]]);
+  assert.equal(lf.decodeFlag({ owner: X.program, data: unhex(X.flag_account).subarray(0, unhex(X.flag_account).length - 1) }, X.program, S), null, "a length no quorum gives");
+  const listed = sr.readingOf(unhex(X.reading_listed), S.sentry);
+  const attested = sr.readingOf(unhex(X.reading_attested), S.sentry);
   assert.deepEqual([listed.seat, listed.prover, listed.attested], [X.seats[0], X.prover, null]);
   assert.deepEqual([attested.seat, attested.attested], [X.attested_seat, { measurement: X.measurements[0], status: 0, tcbEval: 17, tcbDate: 1_700_000_000 }]);
+  // The artifact of the first entry: both readings, the second yanked (its yank slot added).
+  const d = unhex(X.artifact_account);
+  const art = sr.artifactOf(d, S.sentry);
+  assert.deepEqual([art.crate, art.version, art.count, art.alarm, art.yanked], [X.entries[0][0], X.entries[0][1], 2, null, true]);
+  assert.deepEqual([art.first.seat, art.latest.seat, art.firstYanked.seat], [X.seats[0], X.attested_seat, X.attested_seat]);
+  assert.equal(art.first.checksum, X.entries[0][2]);
+  const K = S.sentry.consts;
+  assert.equal(d.length, K.NAMES + art.crate.length + art.version.length + K.YANK_LEN, "its length says the yank slot exists");
+  assert.equal(sr.artifactOf(d.subarray(0, d.length - K.YANK_LEN), S.sentry).firstYanked, null, "no yank slot, no first yank");
+  assert.equal(sr.artifactOf(d.subarray(0, d.length - 1), S.sentry), null, "a length no artifact has");
+  assert.equal(sr.artifactOf(codec.cat(d, new Uint8Array(K.ALARM_LEN)), S.sentry).alarmA, null, "an alarm slot with no alarm raised is no alarm");
 });
 
 test("a crates.io reading's request template is the sentry's", () => {

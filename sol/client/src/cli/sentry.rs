@@ -840,3 +840,21 @@ pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Re
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    /// The batch request the keeper sends (the CLI's request of the body) has the template the
+    /// lockfile program rebuilds from the entries: a request the program would refuse is never made.
+    #[test]
+    fn the_keepers_batch_request_has_the_programs_template() {
+        let names: Vec<(String, String)> =
+            [("ahash", "0.7.6"), ("wasi", "0.11.0+wasi-snapshot-preview1")].iter().map(|(c, v)| (c.to_string(), v.to_string())).collect();
+        let mut body = Vec::new();
+        super::reg::osv_batch_body(names.iter().map(|(c, v)| (c.as_bytes(), v.as_bytes())), |p| body.extend_from_slice(p)).unwrap();
+        let mut request = pqtlsn_cli::notarize::Request::get("https://api.osv.dev/v1/querybatch").unwrap();
+        request.headers = Vec::new();
+        request.data = Some(body);
+        let (encoded, _) = request.template().unwrap();
+        assert_eq!(Some(pqtlsn_tls::request::template_digest(&encoded)), super::batch_template(b"api.osv.dev", &names));
+    }
+}

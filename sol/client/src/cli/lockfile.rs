@@ -3,7 +3,7 @@
 //! A program's publisher (or anyone) attests its dependency closure (`attest --subject PROGRAM
 //! --lockfile Cargo.lock --package NAME`): every crates.io package the program's package reaches by
 //! normal and build edges, read from the lockfile and its workspace members' manifests beside it,
-//! with a bounty for each seat reading still missing, and the seats (by address or by measurement)
+//! with a bounty for each reading still missing, and the seats (by address or by measurement)
 //! and provers whose readings count, fixed then (default: the sentry's). Keepers read the wanted
 //! entries through the registry sentry, asking seats the attestation accepts at random (live
 //! attested seats with a listed measurement included, found by their records), proved by the
@@ -998,12 +998,13 @@ impl Polite {
     }
 }
 
-/// What a watched version needs from this keeper's seat for one kind: a reading showing it, or
-/// one recording that it is no longer listed.
+/// What a watched version needs from this keeper's seat for one kind: a reading showing it (while
+/// the flag still has room for this seat's evidence: it holds `quorum` seats', and is confirmed
+/// when full), or one recording that it is listed again, or no longer.
 fn needs(flag: Option<&[u8]>, seat: &Address, listed_now: bool) -> bool {
     match flag.and_then(la::FlagView::new) {
         None => listed_now,
-        Some(f) if listed_now => !f.counted(seat) || !f.latest_listed(),
+        Some(f) if listed_now => !f.latest_listed() || (!f.confirmed() && !f.counted(seat)),
         Some(f) => f.latest_listed(),
     }
 }
@@ -1396,6 +1397,35 @@ pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Re
 mod tests {
     use crate::cli::{Cli, Cmd};
     use clap::Parser;
+    use pqtlsn_lockfile_attestation as la;
+
+    /// A keeper reads again only for what a flag can still take: a full (confirmed) flag takes no
+    /// more seats' evidence, so its seat not being counted is no reason for a session.
+    #[test]
+    fn a_full_flag_wants_only_a_change() {
+        let (me, other) = ([1u8; 32], [2u8; 32]);
+        let lists = crate::sentry::Lists { seats: vec![[3; 32]], ..Default::default() };
+        let lock = crate::lockfile::Lock {
+            root: "r".into(),
+            entries: vec![crate::lockfile::Entry { krate: "a".into(), version: "1.0".into(), checksum: [0; 32] }],
+            ..Default::default()
+        };
+        let terms = crate::lockfile::Terms { subject: [5; 32], quorum: 1, lists: &lists, bounty: 1, deadline_slots: 9, watch: Default::default() };
+        let ix = crate::lockfile::AttIx { program: [6; 32], mint: [7; 32], base: [8; 32] };
+        let create = ix.create([1; 32], [2; 32], [4; 32], [0; 32], None, &terms, &lock).unwrap();
+        let mut att = vec![0u8; crate::lockfile::AttIx::account_len(&lock, 1)];
+        la::Terms::parse(&create.data[1..]).unwrap().write(&mut att, &[0; 32], &[0; 32], &[0; 32], &[0; 32], false, 0, 0, 0).unwrap();
+        la::post(&pqtlsn_crypto::keccak::Keccak256, &mut att, &lock.post_batches(900)[0]).unwrap();
+        let mut f = vec![0u8; la::layout::flag::len(1)];
+        let ev =
+            |seat: [u8; 32], listed, date| la::Evidence { request: [9; 32], seat, requester: [0; 32], date, slot: 1, listed, id: [0; 64], id_len: 0 };
+        assert!(super::needs(None, &me, true) && !super::needs(None, &me, false));
+        la::flag(&mut att, &mut f, &[7; 32], 0, la::YANKED, 1, &ev(other, true, 10), 1).unwrap();
+        assert!(!super::needs(Some(&f), &me, true), "confirmed at quorum 1 by another seat: nothing to add");
+        assert!(super::needs(Some(&f), &me, false), "no longer listed: the latest to record");
+        la::flag(&mut att, &mut f, &[7; 32], 0, la::YANKED, 1, &ev(me, false, 20), 2).unwrap();
+        assert!(super::needs(Some(&f), &me, true), "listed again");
+    }
 
     fn parse(args: &[&str]) -> Result<super::Cmd, clap::Error> {
         let mut v = vec!["pqtlsn-sol", "lockfile"];
