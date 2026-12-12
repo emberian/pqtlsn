@@ -85,8 +85,8 @@ give an honest key.
 
 4. Run it under a service manager with its own user: `pqtlsn-sol seat run mine`. It posts each release itself,
    from the profile's keypair, at a priority fee of the profile's `priority_fee` or 10,000 micro-lamports per
-   compute unit, whichever is more, and settles what it is owed. At start it releases what its release journal
-   still owes (below). Tell the provers you serve where it listens
+   compute unit, whichever is more, and settles what it is owed. At start, and every 30 s after, it releases what
+   its release journal still owes (below). Tell the provers you serve where it listens
    (`tcp`): nothing on-chain carries a network address.
 
 ## Which requests it serves
@@ -187,7 +187,8 @@ enable `hold_connection_port`).
 
 The seat releases after it reads the request COMMITTED with exactly the commitment it endorsed (this instance of
 the request, itself as the serving seat, the statement digest, `R`, the lock and the commit-by slot), from the
-profile's RPC endpoints (one, or several on distinct hosts whose answers must then agree), at `finalized` commitment on every
+profile's RPC endpoints (one, or several on distinct hosts: a read goes by the endpoints that answer it, any one of
+them suffices, and those that answer must agree), at `finalized` commitment on every
 cluster (local, devnet, mainnet, the browser seat, the attested image alike: about 13 s after the commitment
 lands). The profile's `commitment` is only what the seat's own transactions wait for. The
 seat trusts its RPC provider for its view of the chain; a dishonest provider is outside what this design defends
@@ -243,11 +244,15 @@ The journal is append-only and synced before a signature leaves the process; the
 lock on it, so a second process on the same key and journal refuses to start. Copying the journal for
 inspection is harmless; putting a copy back is not.
 
-**The release journal** is what a restart releases from: `seat run` reads it at start and releases every
-authenticated-engine session it endorsed whose commitment is on-chain inside its window, or still may be (its request
-open before the commit-by slot: it waits for that commitment as the session would have). An asymmetric one it does
-not: its prover's proof is checked inside the session, which the restart ended, so it goes unreleased: reopened, or
-expired at the deadline, logged against nobody and striking nobody. A seat in a browser tab does the same when its page is opened again (its next "Serve", or "Release
+**The release journal** is what a restart releases from: `seat run` reads it at start, and every 30 s while it
+runs, and releases every authenticated-engine session it endorsed whose commitment is on-chain inside its window, or
+still may be (its request open before the commit-by slot: it waits for that commitment as the session would have),
+and that no session of the running seat is releasing itself; so a session whose wait ended while the chain could not
+be read is still released once reads return inside its window. An asymmetric one it does not: its prover's proof is
+checked inside the session, which the restart ended, so it goes unreleased: reopened, or expired at the deadline,
+logged against nobody and striking nobody. A session's line is dropped from the journal (the file rewritten,
+owner-only) once nothing can release it any more: released, committed by another session, reopened, settled, or its
+window closed. A seat in a browser tab does the same when its page is opened again (its next "Serve", or "Release
 earlier sessions"), from the journals earlier tabs left in the page's storage; it serves no chain-ordered session
 when the browser gives the page no such storage, and the page says whether the browser granted it persistent
 storage (without it the browser may clear the journal while no tab of the page is open: reopen the page within the

@@ -9,7 +9,8 @@
 //! - `release.seed`: the Jorts Everyday80 key the seat account pins, which signs endorsements,
 //!   with its leaf journal beside it (`jorts-<key>.journal`, `pqtlsn_sol_seat::release_key::JortsSeat`);
 //! - `releases-<seat>.journal`: each endorsed session's release token and masked secret, written by
-//!   `seat run` before the endorsement is signed and read back when it starts
+//!   `seat run` before the endorsement is signed, read against the chain when it starts and every
+//!   [`RECOVER_EVERY`] after, and dropped once nothing can release it
 //!   (`pqtlsn_sol_seat::release_key::ReleaseJournal`, [`recovery`]);
 //! - `signer.journal`: the statements a `seat signer` signed;
 //! - during a rotation, `release.next.seed` and `release.next.expiry`; after it, the retired key
@@ -207,30 +208,46 @@ pub fn release_journal(dir: &Path, program: &Address, seat: &Address) -> Res<Arc
 /// How long the recovery waits before it reads the chain again after a read failed.
 const RECOVERY_RETRY: Duration = Duration::from_secs(5);
 
-/// The work that releases, when the seat starts, what it endorsed before it stopped: each
-/// authenticated-engine session in `journal` whose request holds its commitment, or may still
-/// (`pqtlsn_sol_seat::chain::pending_releases`), waited for and released through `releaser`, each
-/// on its own thread. One log line for what is owed, and one per release with its outcome.
+/// How often the recovery reads the release journal against the chain while reads succeed: well
+/// inside a release window (600 slots, some 240 s), which starts at the commit-by slot.
+pub const RECOVER_EVERY: Duration = Duration::from_secs(30);
+
+/// The seat's recovery, for the life of the process: a pass over `journal`
+/// (`pqtlsn_sol_seat::chain::recover`) at start and every [`RECOVER_EVERY`] after (every
+/// [`RECOVERY_RETRY`] while the chain cannot be read). So a session endorsed before a restart, or
+/// one whose hold ended while the chain could not be read, is still released inside its window:
+/// each authenticated-engine session whose request holds its commitment, or may still, and whose
+/// release no hold of this process is posting, is waited for and released through `releaser` on
+/// a thread of its own; and the line of every session nothing can release any more is dropped from
+/// the journal. A log line for each pass that finds something, and one per release with its
+/// outcome.
 pub fn recovery(view: Arc<dyn ChainView>, journal: Arc<ReleaseJournal>, releaser: Arc<dyn Releaser>, poll: Duration) -> Work {
-    Box::new(move |log: Log| {
-        let owed = loop {
-            match pqtlsn_sol_seat::chain::pending_releases(&*journal, &*view) {
-                Ok(p) => break p,
-                Err(e) => say(&log, "recovery_unread", &[("error", format!("{e:?}"))]),
+    Box::new(move |log: Log| loop {
+        let pause = match pqtlsn_sol_seat::chain::recover(&journal, &*view) {
+            Err(e) => {
+                say(&log, "recovery_unread", &[("error", format!("{e:?}"))]);
+                RECOVERY_RETRY
             }
-            std::thread::sleep(RECOVERY_RETRY);
-        };
-        say(&log, "recovery", &[("owed", owed.len().to_string())]);
-        for p in owed {
-            let (view, releaser, log) = (view.clone(), releaser.clone(), log.clone());
-            let _ = std::thread::Builder::new().name("recovery".into()).spawn(move || {
-                let request = base58(&p.endorsement.request);
-                match pqtlsn_sol_seat::chain::release_pending(&p, &*view, &*releaser, poll) {
-                    Ok(()) => say(&log, "recovered_release", &[("request", request)]),
-                    Err(e) => say(&log, "recovery_failed", &[("request", request), ("error", format!("{e:?}"))]),
+            Ok(r) => {
+                if !r.owed.is_empty() || r.forgotten > 0 {
+                    say(&log, "recovery", &[("owed", r.owed.len().to_string()), ("forgotten", r.forgotten.to_string())]);
                 }
-            });
-        }
+                for (p, claim) in r.owed {
+                    let (view, releaser, log) = (view.clone(), releaser.clone(), log.clone());
+                    let _ = std::thread::Builder::new().name("recovery".into()).spawn(move || {
+                        let request = base58(&p.endorsement.request);
+                        match pqtlsn_sol_seat::chain::release_pending(&p, &*view, &*releaser, poll) {
+                            Ok(()) => say(&log, "recovered_release", &[("request", request)]),
+                            Err(e) => say(&log, "recovery_failed", &[("request", request), ("error", format!("{e:?}"))]),
+                        }
+                        // The next pass may take the session again, or drop its line.
+                        drop(claim);
+                    });
+                }
+                RECOVER_EVERY
+            }
+        };
+        std::thread::sleep(pause);
     })
 }
 

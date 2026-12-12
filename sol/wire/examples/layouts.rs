@@ -949,13 +949,16 @@ fn json_extra() {
         json_ints(&[
             ("EXTRACT_RANGE", pqtlsn_sol_extract::EXTRACT_RANGE),
             ("EXTRACT_JSON", pqtlsn_sol_extract::EXTRACT_JSON),
+            ("EXTRACT_EACH", pqtlsn_sol_extract::EXTRACT_EACH),
             ("TYPE_RAW", pqtlsn_sol_extract::TYPE_RAW),
             ("TYPE_STRING", pqtlsn_sol_extract::TYPE_STRING),
             ("TYPE_NUMBER", pqtlsn_sol_extract::TYPE_NUMBER),
             ("TYPE_BOOL", pqtlsn_sol_extract::TYPE_BOOL),
             ("TYPE_NULL", pqtlsn_sol_extract::TYPE_NULL),
+            ("TYPE_LIST", pqtlsn_sol_extract::TYPE_LIST),
             ("SEG_KEY", pqtlsn_sol_extract::SEG_KEY),
             ("SEG_INDEX", pqtlsn_sol_extract::SEG_INDEX),
+            ("SEG_EACH", pqtlsn_sol_extract::SEG_EACH),
             ("MAX_SEGS", pqtlsn_sol_extract::MAX_SEGS as u8),
         ]),
     );

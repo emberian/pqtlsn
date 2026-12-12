@@ -762,3 +762,91 @@ fn arbitrary_state_and_query_bytes_never_panic() {
         let _ = x.finish(&q);
     }
 }
+
+// ------------------------------------------------------------------ list queries
+
+/// OSV's `querybatch` answer shape: one result per query, `{}` for a version with no advisory.
+const BATCH: &str = r#"{"results":[{"vulns":[{"id":"RUSTSEC-2023-0033","modified":"2024-01-01T00:00:00Z"},{"id":"GHSA-x"}]},{},{"vulns":[]},{"vulns":[{"id":"GHSA-fjx5-qpf4-xjf2"}]},{}]}"#;
+
+fn batch_q(first: u32, count: u16) -> Query {
+    Query::each(
+        b"application/json",
+        &[Seg::Key(b"results"), Seg::Each, Seg::Key(b"vulns"), Seg::Index(0), Seg::Key(b"id")],
+        first,
+        count,
+        TYPE_STRING,
+        4096,
+        false,
+    )
+    .unwrap()
+}
+
+/// The items of a list output: `(index, value)`, after its element count.
+fn items(o: &Output) -> (u16, Vec<(u16, Vec<u8>)>) {
+    let v = o.value();
+    let n = u16::from_le_bytes([v[0], v[1]]);
+    let mut out = Vec::new();
+    let mut at = 2;
+    while at < v.len() {
+        let ix = u16::from_le_bytes([v[at], v[at + 1]]);
+        let len = usize::from(v[at + 2]);
+        out.push((ix, v[at + 3..at + 3 + len].to_vec()));
+        at += 3 + len;
+    }
+    (n, out)
+}
+
+#[test]
+fn a_list_names_each_present_target_and_absent_ones_add_nothing() {
+    let o = ok(&batch_q(0, 5), &json_resp(BATCH));
+    assert_eq!(o.kind, TYPE_LIST);
+    assert_eq!(items(&o), (5, vec![(0, b"RUSTSEC-2023-0033".to_vec()), (3, b"GHSA-fjx5-qpf4-xjf2".to_vec())]), "`{{}}` and `[]` are negatives");
+    // A sub-range: only its elements, the whole array's count all the same.
+    assert_eq!(items(&ok(&batch_q(1, 3), &json_resp(BATCH))), (5, vec![(3, b"GHSA-fjx5-qpf4-xjf2".to_vec())]));
+    assert_eq!(items(&ok(&batch_q(1, 2), &json_resp(BATCH))), (5, vec![]), "an authenticated empty list");
+    // Every split gives the same output.
+    let r = json_resp(BATCH);
+    for cut in 0..r.len() {
+        assert_eq!(run_cuts(&batch_q(0, 5), &r, &[cut]), Ok(o), "cut {cut}");
+    }
+}
+
+#[test]
+fn a_list_refuses_a_short_array_another_type_a_container_and_more_than_it_holds() {
+    refused(&batch_q(3, 3), &json_resp(BATCH), Error::ListTooShort);
+    refused(&batch_q(0, 1), &json_resp(r#"{"results":[{"vulns":[{"id":7}]}]}"#), Error::TargetTypeMismatch);
+    refused(&batch_q(0, 1), &json_resp(r#"{"results":[{"vulns":[{"id":{"a":1}}]}]}"#), Error::TargetNotScalar);
+    refused(&batch_q(0, 1), &json_resp(r#"{"results":{"0":1}}"#), Error::TargetNotFound);
+    refused(&batch_q(0, 1), &json_resp(r#"{"other":[]}"#), Error::TargetNotFound);
+    // The rules of the path hold in every element of the range, and only there.
+    refused(&batch_q(0, 1), &json_resp(r#"{"results":[{"vulns":[{"id":"a"}],"vulns":[]}]}"#), Error::DuplicateKeyOnPath);
+    refused(&batch_q(0, 1), &json_resp(r#"{"results":[{"vu\u006cns":[]}]}"#), Error::EscapedKeyOnPath);
+    assert_eq!(
+        items(&ok(&batch_q(1, 1), &json_resp(r#"{"results":[{"vu\u006cns":[]},{}]}"#))),
+        (2, vec![]),
+        "an element outside the range is not on the path"
+    );
+    refused(&batch_q(0, 1), &json_resp(r#"{"results":[{}],"results":[]}"#), Error::DuplicateKeyOnPath);
+    // 128 bytes at most: items that do not fit are refused, not dropped.
+    let many: Vec<String> = (0..7).map(|i| format!(r#"{{"vulns":[{{"id":"RUSTSEC-2026-{i:04}"}}]}}"#)).collect();
+    let body = format!(r#"{{"results":[{}]}}"#, many.join(","));
+    assert_eq!(items(&ok(&batch_q(0, 6), &json_resp(&body))).1.len(), 6, "6 x 20 + 2 = 122 bytes");
+    refused(&batch_q(0, 7), &json_resp(&body), Error::TargetTooLong);
+}
+
+#[test]
+fn a_list_query_is_canonical_and_only_a_list_has_each() {
+    let q = batch_q(2, 9);
+    assert_eq!(Query::decode(&q.encode()), Ok(q));
+    assert_eq!((q.each_level(), q.segment(1)), (Some(1), Some(Seg::Each)));
+    let p = [Seg::Key(b"results"), Seg::Each];
+    assert!(Query::json(b"application/json", &p, TYPE_STRING, 1, false).is_err(), "SEG_EACH in a scalar query");
+    assert!(Query::each(b"application/json", &[Seg::Key(b"results")], 0, 1, TYPE_STRING, 1, false).is_err(), "no SEG_EACH");
+    assert!(Query::each(b"application/json", &[Seg::Each, Seg::Each], 0, 1, TYPE_STRING, 1, false).is_err(), "two");
+    assert!(Query::each(b"application/json", &p, 0, 0, TYPE_STRING, 1, false).is_err(), "an empty range");
+    assert!(Query::each(b"application/json", &p, 65_535, 2, TYPE_STRING, 1, false).is_err(), "an index past u16");
+    assert!(Query::each(b"application/json", &p, 65_535, 1, TYPE_STRING, 1, false).is_ok());
+    let mut b = q.encode();
+    b[8 + 4] = 1; // SEG_EACH's seg_index must be 0
+    assert_eq!(Query::decode(&b), Err(Error::InvalidQuery));
+}

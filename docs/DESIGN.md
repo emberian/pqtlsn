@@ -139,9 +139,10 @@ credential stays in the requester's process, a private part of the one request r
   buffer, an account at `create_with_seed(requester, template_seed(request), program)` that the requester writes
   with `Write` before it sends `CreateRequest`. `CreateRequest` checks that the bytes hash to the template digest
   and writes the request's address into the buffer's head, after which nobody can write it; `Commit` never takes it
-  as a response buffer, and `CloseRequest` closes it with the request, its rent to the request's payer. Readers (the
-  prover daemon, the seat's admission, the explorer) read the template there and check the head and the digest
-  (`account::request_template`). A template is one joint record of at most 16,383 bytes
+  as a response buffer, and `CloseRequest` closes it with the request, its rent to the request's payer. The prover
+  daemon and the explorer read the template there and check the head and the digest (`account::request_template`).
+  The seat's admission reads only the request account: its template's length (`TEMPLATE_LEN`, for the fee and
+  `max_request_len`) and digest (`TEMPLATE`), to which it pins the session's template. A template is one joint record of at most 16,383 bytes
   (`pqtlsn_wire::records::MAX_REQUEST_RECORD`, a seat's default `max_request_len`; its encoding with no private
   range is `MAX_TEMPLATE`, 16,391 bytes); its rent is returned (`sol/DEPLOY.md`, "Rent and what the owner funds"). A self request stores
   no template bytes.
@@ -273,8 +274,12 @@ reads the finalized slot first and the account after it, and gives up only when 
 `commit_by` and the account, read later, is not its commitment; a read that fails tells it nothing, and it reads
 again (a view that answers nothing for the whole commit window ends the session's wait, the token still journaled
 for a restart). So any commitment the program takes is one the seat is still waiting for. `Release`, `Settle` and the seat
-all count the release window from the same `commit_by`. The statement's time still has to be within 300 s of the
-chain's clock at `Commit` (`STATEMENT_SKEW`), which keeps a statement fresh and decides nothing about who is silent.
+all count the release window from the same `commit_by`. The statement's time has to be within `STATEMENT_SKEW`,
+653 s, of the chain's clock at `Commit`: the seat's own skew at its endorsement (120 s), then the longest commit window
+(888 slots, the largest buffer's) at 600 ms a slot. So an answer's time is the cluster's to within 653 s whatever the
+seat's clock said. Every commitment an honest seat waits for meets it while slots average at most 600 ms; past that,
+`Commit` can refuse it as `STALE`, the request still open and nobody logged. The check decides nothing about who is
+silent.
 The seat does not endorse when its own key would expire before `release_end(commit_by)`, and `Commit` refuses such a
 seat (`SEAT_EXPIRED`); an owner that ends its key early (`ExpireSeat`) silences its own seat.
 
@@ -457,6 +462,8 @@ does. The prover daemon serves checked requests up to its `max_bond`. There is n
   serving seat (`pqtlsn/silent`, request and seat) and strikes that seat from the request: `Commit` refuses it there
   from then on, another listed seat serves the next attempt, and the prover's bond returns. A strike is not a slash:
   the seat loses this request and nothing else, on the chain's own fact that no release landed by `release_end`.
+  The strike covers silence after an endorsement only: a seat that refuses at its hello, or aborts or declines the
+  statement before it endorses, leaves nothing on-chain and is never struck (below, "To nobody").
   A silence nobody reopens before the deadline settles `EXPIRED_SEAT_SILENT`, logged the same way. That includes a
   seat that lost its journal (an attested seat's reboot, `docs/RUNNING_AN_ATTESTED_SEAT.md`) and one whose finalized
   view falls behind the chain by more than the window (a finality stall). There is no seat bond, so the prover is not
@@ -470,9 +477,8 @@ does. The prover daemon serves checked requests up to its `max_bond`. There is n
   - under the asymmetric engine, no release after a commitment: the seat endorses before the prover's proof
     (garble-then-prove reveals after the commitment), so a silent seat and a prover whose proof failed look alike.
     `Reopen` logs and strikes nobody, and past the deadline it is `EXPIRED_UNRELEASED`, logged against nobody. Only
-    a request that accepts the asymmetric engine runs it (§6), so the delay a failed proof buys (one attempt, at the
-    price of one session, repeatable) exists only where the requester allowed it: in self mode, by default, where
-    the prover is the requester;
+    a self request accepts the asymmetric engine (§6), so the delay a failed proof buys (one attempt, at the price of
+    one session, repeatable) exists only where the prover is the requester;
   - a seat and a prover forging together: bounded only by the choice of seats (an attested seat, §8);
   - a path that only delays, a truncation without `CHECK_CLOSE` (www.google.com sends no `close_notify`), a
     malformed handshake message the server itself sent, and every outcome of a request without `CHECK`. An on-path
@@ -501,10 +507,12 @@ does. The prover daemon serves checked requests up to its `max_bond`. There is n
 
 **What reopen lets a party do, and its bound.**
 - *Time.* A failed attempt holds the request for at most its commit window and the release window after it. Under
-  the authenticated engine each seat can do this once, and is struck after it, so a request with `N` listed seats
-  survives `N − 1` seat-caused delays; the client's default deadline holds three attempts (§2, "The deadline").
-- *The asymmetric loop.* A prover whose proof fails costs an attempt and is not struck. Only a request that accepts
-  the asymmetric engine runs it: by default a self request, where the prover is the requester.
+  the authenticated engine each seat can do this once by silence after its endorsement, and is struck after it, so
+  a request with `N` listed seats survives `N − 1` such delays; the client's default deadline holds three attempts
+  (§2, "The deadline"). A seat that refuses before it endorses costs the prover a session and is not struck: it
+  delays nothing past that session, since the prover goes to the next listed seat.
+- *The asymmetric loop.* A prover whose proof fails costs an attempt and is not struck. Only a self request accepts
+  the asymmetric engine, so the prover is the requester.
 - *An honest seat struck.* A seat whose release was kept out of the chain for the whole release window is struck.
   It loses this request's fee and nothing else.
 - *Leaves.* Each attempt costs its seat one leaf, as every endorsed session does; admission bounds it (above).
@@ -526,11 +534,12 @@ it. No statement version is added for it: `H_C` names the request account, whose
 - when the prover is paid (`PROVER_PAY`, §4);
 - the response check (`CHECK`, §5). The seat and the prover each refuse a session that runs less than the request
   demands;
-- the engines it accepts (`ENGINES`): any, or the authenticated engine only. The client writes authenticated-only
-  for a pool request and any for a self request, and has no flag for it. A pool request is open to strangers, and
-  under the asymmetric engine a stranger's failed proof is a free delay (§5), so a pool request refuses it; a tab
-  seat on the asymmetric engine therefore serves no pool request by default. A self request's prover is
-  its requester, so the asymmetric engine harms nobody else there. The seat refuses at its hello and the program at
+- the engines it accepts (`ENGINES`): any, or the authenticated engine only. A pool request accepts only the
+  authenticated engine: `CreateRequest` refuses one that accepts any (`PoolAnyEngine`, `MODE`), because a pool
+  request is open to strangers and under the asymmetric engine a stranger's failed proof is a delay nobody is struck
+  for (§5); a tab seat on the asymmetric engine therefore serves no pool request. A self request's prover is its
+  requester, so the asymmetric engine harms nobody else there. The client writes authenticated-only for a pool
+  request and any for a self request, and has no flag for it. The seat refuses at its hello and the program at
   `Commit` (`ENGINE`). The fee floors carry no engine term: pool requests are authenticated-only, so the pool's
   floors are authenticated floors, and a seat that serves only the asymmetric engine prices self requests alone.
 
@@ -560,8 +569,8 @@ Common to every configuration. The program checks itself: the serving seat's end
 `Commit`; the release token against the lock it signed; `masked ⊕ pad` against `sats_commit` and the pad against
 `pad_commit`; every record's tag under keys it derives; that the opened bytes are the committed buffer; HTTP framing
 and extraction, with a full JSON tokenizer; the statement's program, cluster (the genesis the seat's owner declared at
-`CreateSeat`), request, submitter, serving seat, `server_id`, template, engine, policy, and its time within 300 s of
-the chain's clock. The assumptions: ChaCha20-Poly1305 tags, Keccak-256, Jorts Everyday80 one-time unforgeability
+`CreateSeat`), request, submitter, serving seat, `server_id`, template, engine, policy, and its time within
+`STATEMENT_SKEW` of the chain's clock (§3). The assumptions: ChaCha20-Poly1305 tags, Keccak-256, Jorts Everyday80 one-time unforgeability
 (80-bit quantum), the seat's WebPKI roots and the server certificate's signature (classical), a uniform pad, and the
 notary's own (README, "What the proofs assume"). Classical parts: the server's certificate, every Solana signature,
 consensus, the silent-OT setup. The response is public after RELEASED. Each party trusts the RPC provider it uses for
@@ -757,7 +766,9 @@ costs, are in [`sol/DEPLOY.md`](../sol/DEPLOY.md).
 
 **Fees.** A seat and a prover each take at least a session floor (the greater one under the response check) plus a
 floor for each started KiB of a pool request's template (`pqtlsn_sol_wire::fees`: the seat's hello, the prover
-daemon, and the fees a client and the escrow page offer by default all use that one rule). The stock floors, which
+daemon, and the fees a client and the escrow page offer by default all use that one rule). A floor is paid only
+for a release, so it prices honest work across requests; a failed session is paid by nobody, whoever caused it (an
+expired request returns every fee to its requester), and admission bounds those (§5). The stock floors, which
 a profile that names none gets, are measured costs priced at the rate the stock session fee implies:
 
 | | session | under the check | per started KiB of template |
@@ -784,7 +795,7 @@ programs built on the base state their own rules in their documents (§9).
 | Attack | Defence | Where |
 |---|---|---|
 | The prover learns `SATS_0` early by deviating (asymmetric engine) and fabricates records | One commitment; the seat reads it, then reveals, then checks the proof; the release needs the seat's token | §1, §3; `sol/seat-lib/tests/chain_asymmetric.rs` `asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering`, `a_prover_that_learned_the_secret_early_commits_its_forgery_and_gets_no_release` |
-| The prover reads the response before committing and walks away or retries (asymmetric engine) | Not prevented under that engine; a request that accepts only the authenticated engine (the pool default) never runs it; the engine is in the statement and `account::answer` | §1, §6, §7 |
+| The prover reads the response before committing and walks away or retries (asymmetric engine) | Not prevented under that engine; a request that accepts only the authenticated engine (every pool request) never runs it; the engine is in the statement and `account::answer` | §1, §6, §7 |
 | A prover commits a statement with no session, to lock a request and frame its seat | `Commit` takes a statement only with the serving seat's endorsement | §3, §5 |
 | An endorsement reused for another request, instance, attempt, seat, statement or records | The endorsement digest names program, request, its `CREATED_SLOT` and `ATTEMPT`, seat, `D`, `R`, the lock and the commit-by slot; the context names the seat and the submitter | §1, §3; `an_endorsement_of_a_closed_request_does_not_commit_its_successor_at_the_address`, `an_endorsement_of_an_earlier_attempt_does_not_commit_the_reopened_request`, `a_commit_of_other_records_than_the_endorsed_ones_is_refused` |
 | A prover commits after the seat stopped waiting, to have an honest seat logged silent | `Commit` lands only strictly before the commit-by slot the seat signed (`LATE`); the seat waits, token journaled, until its finalized view has passed it, reading the slot before the account; the window runs from that slot | §3, §5; `a_commit_at_or_after_the_seats_commit_by_slot_is_refused`, `the_release_window_runs_from_commit_by_whenever_the_prover_committed`, `the_hold_keeps_its_token_until_commit_by_has_passed`, `a_commit_in_the_last_slot_before_commit_by_is_released` |

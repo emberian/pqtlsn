@@ -654,7 +654,7 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
             // other rule about the policy `POLICY` (26); the fixture's request is well-formed, so
             // any other error is another refusal than the table's.
             let code = match rule {
-                Refusal::Sol(Rule::SelfPaysNoProver | Rule::PoolTail) => 24,
+                Refusal::Sol(Rule::SelfPaysNoProver | Rule::PoolTail | Rule::PoolAnyEngine) => 24,
                 _ => 26,
             };
             match w.create(&r, [0x5a; 32]) {

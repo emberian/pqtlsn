@@ -106,6 +106,10 @@ pub enum Error {
     DuplicateTarget = 49,
     /// Byte-range extraction past the end of the body.
     BodyTooShort = 50,
+    /// A list query's array has fewer elements than its range reaches.
+    ListTooShort = 51,
+    /// A list query's array has more than 65,535 elements (its output counts them in a u16).
+    ListTooLong = 52,
 }
 
 impl Error {
@@ -166,6 +170,8 @@ impl Error {
             48 => TargetNotFound,
             49 => DuplicateTarget,
             50 => BodyTooShort,
+            51 => ListTooShort,
+            52 => ListTooLong,
             _ => return None,
         })
     }

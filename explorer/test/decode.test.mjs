@@ -81,8 +81,9 @@ test("a request's policy is found in the table of combinations by its bytes, sup
   assert.ok(row && !row.refused, JSON.stringify(row));
   assert.deepEqual([row.mode, row.shape, row.check, row.prover_pay, row.allows, row.default], ["pool", "joint", "off", "on-match", "authenticated-only", true]);
   assert.deepEqual(row.engines, ["authenticated"], "an authenticated-only request is served under that engine alone");
-  const any = combination(C, { ...r.head, ENGINES: L.L.request_consts.ENGINES_ANY ?? 0 });
-  assert.deepEqual([any.allows, any.default, any.engines], ["any", false, ["authenticated", "asymmetric"]], "the same policy accepting any engine: not the pool default");
+  const any = combination(C, { ...r.head, ENGINES: L.L.engines.ANY });
+  assert.deepEqual([any.allows, any.default, any.refused], ["any", false, "PoolAnyEngine"], "the same pool policy accepting any engine: refused at CreateRequest");
+  assert.match(any.why, /a pool request is authenticated-only/);
   // A pool request with a tail: refused, with the message the program's refusal has in the table.
   const pool = L.request(unhex(F.request.data)).head;
   const tail = combination(C, { ...pool, MODE: L.L.modes.POOL, REQUEST_SHAPE: 2, CHECK: 0, PROVER_PAY: 0 });

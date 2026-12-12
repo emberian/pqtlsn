@@ -12,6 +12,7 @@ pub mod attest;
 pub mod attested_seat;
 pub mod canned;
 pub mod cli;
+pub mod closure;
 pub mod ctx;
 pub mod errors;
 pub mod escrow;

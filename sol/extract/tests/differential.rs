@@ -17,6 +17,7 @@ fn extractor_agrees_with_reference_and_completeness() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut accepted = 0usize;
     let mut accepted_json = 0usize;
+    let mut accepted_each = 0usize;
     let mut by_error: BTreeMap<String, usize> = BTreeMap::new();
     // Responses `completeness` calls Complete that the extractor refuses, by the extractor's
     // reason: where completeness is laxer.
@@ -35,6 +36,9 @@ fn extractor_agrees_with_reference_and_completeness() {
                 accepted += 1;
                 if q.extract_kind == EXTRACT_JSON {
                     accepted_json += 1;
+                }
+                if q.extract_kind == EXTRACT_EACH {
+                    accepted_each += 1;
                 }
             }
             (Err(e), Err(_)) => *by_error.entry(format!("{e:?}")).or_default() += 1,
@@ -58,7 +62,7 @@ fn extractor_agrees_with_reference_and_completeness() {
             assert_eq!(run_cuts(q, resp, &cuts), mine, "split {cuts:?}\n{}", show());
         }
     }
-    eprintln!("accepted {accepted} of {CASES} ({accepted_json} JSON); refusals {by_error:?}");
+    eprintln!("accepted {accepted} of {CASES} ({accepted_json} JSON, {accepted_each} lists); refusals {by_error:?}");
     eprintln!("completeness Complete but extractor refuses: {lax:?}");
     for (k, (n, ex)) in &stricter {
         eprintln!("extractor accepts, completeness says {k}: {n} cases, e.g. {ex}");
@@ -68,7 +72,7 @@ fn extractor_agrees_with_reference_and_completeness() {
     for (k, (_, ex)) in &stricter {
         assert!(k.contains("non-numeric Content-Length") && ex.contains("cl-trailing-ows"), "unexpected completeness disagreement {k}: {ex}");
     }
-    assert!(accepted > CASES / 5 && accepted_json > CASES / 10, "generator coverage: {accepted} accepted");
+    assert!(accepted > CASES / 5 && accepted_json > CASES / 10 && accepted_each > CASES / 100, "generator coverage: {accepted} accepted");
     for must in [
         "DuplicateKeyOnPath",
         "EscapedKeyOnPath",
@@ -80,6 +84,7 @@ fn extractor_agrees_with_reference_and_completeness() {
         "TrailingBytes",
         "TargetTooLong",
         "JsonDepth",
+        "ListTooShort",
     ] {
         assert!(by_error.contains_key(must), "generator never produced {must}: {by_error:?}");
     }

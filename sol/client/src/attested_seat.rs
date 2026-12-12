@@ -1221,11 +1221,13 @@ impl Seat {
     /// stopped: every release journal in the journal directory (the guest memory this boot's
     /// processes share) of another seat account than this process's (each process makes its own
     /// keys and seat) that no running process holds, through [`crate::seat_host::recovery`], the
-    /// releases paid by this process's payer.
+    /// releases paid by this process's payer; and this process's own journal the same way, for a
+    /// session whose hold ended while the chain could not be read.
     #[must_use]
     pub fn recovery(&self, poll: Duration) -> crate::seat_host::Work {
         let (dir, chain, me) = (self.journal_dir.clone(), self.chain.clone(), self.seat);
         let (payer, mint, builder) = (self.payer.clone(), self.releaser.mint, self.releaser.builder);
+        let own = crate::seat_host::recovery(self.chain.clone() as Arc<dyn ChainView>, self.releases.clone(), self.releaser.clone(), poll);
         Box::new(move |log: Log| {
             let program = chain.base_program();
             let journals = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path());
@@ -1247,6 +1249,7 @@ impl Seat {
                 let log = log.clone();
                 std::thread::spawn(move || work(log));
             }
+            own(log);
         })
     }
 }

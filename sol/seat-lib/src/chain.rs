@@ -13,7 +13,8 @@
 //!
 //! A seat reads the chain through [`ChainView`]: tests use [`FakeChain`]; a daemon uses
 //! [`RpcChain`], a JSON-RPC client of the endpoints the seat's operator chooses (each a validator
-//! on its own host, or HTTPS), every read the same from all of them, at `finalized` commitment.
+//! on its own host, or HTTPS), every read from those that answer, the same from each of them, at
+//! `finalized` commitment.
 //!
 //! The seat signs one [`Endorsement`] per session, with a release lock only it can open, and
 //! releases by revealing the lock's token once the request is committed with exactly that
@@ -45,7 +46,7 @@
 //! Under the garble-then-prove engine the notary opens its inputs and checks the proof only after
 //! the commitment, and releases only if the proof verifies.
 
-use crate::release_key::{Journal, Journaled, ReleaseKey};
+use crate::release_key::{Journal, Journaled, ReleaseJournal, ReleaseKey};
 use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_mpc::error::{MpcError, Result};
 pub use pqtlsn_mpc::release::OTHER_COMMITMENT;
@@ -57,6 +58,7 @@ use pqtlsn_sol_wire::policy::{self, SeatKind};
 use pqtlsn_sol_wire::release::{Endorsement, ENDORSEMENT_LEN};
 use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The program and cluster a party watches.
@@ -656,11 +658,30 @@ pub(crate) struct ChainHold {
     /// This session's place in the request's bound until it endorses; none for the requester's
     /// own.
     slot: Option<Slot>,
+    /// This process's claim on posting the release of the token's lock, from the endorsement until
+    /// the hold drops ([`ReleaseClaim`]): [`recover`] leaves the session to the hold meanwhile.
+    claim: Option<ReleaseClaim>,
+    /// How long a run of failed chain reads lasts before the hold ends ([`hold_wait`]): the wall
+    /// clock's only part in the hold's life ([`wait_committed`]).
+    backstop: Duration,
 }
 
 impl ChainHold {
     fn new(seat: ChainSeat, request: [u8; 32], at: (u64, u32), submitter: [u8; 32], link_key: Vec<u8>, slot: Option<Slot>) -> Self {
-        Self { seat, request, at, submitter, link_key, token: None, endorsed: None, committed: None, released: false, slot }
+        Self {
+            seat,
+            request,
+            at,
+            submitter,
+            link_key,
+            token: None,
+            endorsed: None,
+            committed: None,
+            released: false,
+            slot,
+            claim: None,
+            backstop: hold_wait(),
+        }
     }
 }
 
@@ -712,6 +733,11 @@ impl SeatHold for ChainHold {
             pqtlsn_crypto::rng::Prg::from_os().fill(&mut t[..]);
             t
         });
+        let lock = lock(&pqtlsn_crypto::keccak::Keccak256, token);
+        // Claimed before it is journaled: a recovery pass never posts what this hold may post.
+        if self.claim.is_none() {
+            self.claim = Some(ReleaseClaim::take(&lock).ok_or(MpcError::Protocol("this process already holds the release lock"))?);
+        }
         let e = Endorsement {
             program_id: cluster.program_id,
             request: self.request,
@@ -720,7 +746,7 @@ impl SeatHold for ChainHold {
             seat: s.address,
             statement_digest: digest,
             resp_commit,
-            lock: lock(&pqtlsn_crypto::keccak::Keccak256, token),
+            lock,
             commit_by,
         };
         let st = crate::release_key::endorsed_statement(message, &e)?;
@@ -752,7 +778,7 @@ impl SeatHold for ChainHold {
         if statement_digest(message)? != e.statement_digest {
             return Err(MpcError::Protocol("the seat waits only for the statement it endorsed"));
         }
-        self.committed = Some(wait_committed(&*self.seat.view, e, self.seat.poll)?);
+        self.committed = Some(wait_committed_within(&*self.seat.view, e, self.seat.poll, self.backstop)?);
         Ok(())
     }
 
@@ -779,7 +805,7 @@ impl SeatHold for ChainHold {
             if let Ok(Some(d)) = read {
                 break d;
             }
-            if unread.get_or_insert_with(Instant::now).elapsed() >= release_wait() {
+            if unread.get_or_insert_with(Instant::now).elapsed() >= self.backstop {
                 return Err(read.err().unwrap_or(MpcError::Refused("the seat is not an account of the program")));
             }
             sleep(s.poll);
@@ -787,21 +813,22 @@ impl SeatHold for ChainHold {
         check_seat_account(Some(&data), &s.release_key.public_key(), &s.owner, &self.link_key)?;
         let masked: [u8; MASKED_LEN] = masked.try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
         // Nothing is posted outside the window: a release that cannot land reveals nothing.
-        post_until_seen(
+        let req = self.request;
+        post_until_seen_with(
             &*s.view,
-            &*s.releaser,
-            &self.request,
+            &|| s.releaser.release(&req, &masked, token),
+            &req,
             (reg.instance, reg.attempt),
-            &masked,
-            token,
             request::release_end(reg.commit_by),
             s.poll,
             REPOST_AFTER,
+            self.backstop,
         )
     }
 
-    /// The longest the session's release phase lasts at this seat: the commit window and the
-    /// release window ([`hold_wait`]).
+    /// How long the link waits on the release phase at this seat: the commit window and the
+    /// release window at [`SLOT_TIME`] a slot ([`hold_wait`]). It bounds the link's receives only;
+    /// the hold itself ends by the chain ([`wait_committed`], [`post_until_seen`]).
     fn wait(&self) -> Duration {
         hold_wait()
     }
@@ -1244,9 +1271,18 @@ pub fn holds(r: &Registration, e: &Endorsement) -> bool {
 /// (which only a commitment of it can be), is [`OTHER_COMMITMENT`] at once (an attempt is committed
 /// once). A failed read, no account, or an account of another instance (the
 /// address closed and made again, which follows this instance's deadline, past `e.commit_by`)
-/// teaches nothing by itself; a view that answers nothing for [`commit_wait`] in a row ends the
-/// wait with its error, the token still journaled for [`pending_releases`].
+/// teaches nothing by itself. Only the chain ends the wait while it answers, however slow its
+/// slots; a view that answers nothing for [`hold_wait`] in a row (the whole of a hold's windows at
+/// [`SLOT_TIME`] a slot) ends it with its error, the token still journaled, and [`recover`] then
+/// releases it by the chain's bounds once reads return. Waits poll together at one rate
+/// ([`WAIT_ROUNDS_PER_POLL`]).
 pub fn wait_committed(view: &dyn ChainView, e: &Endorsement, poll: Duration) -> Result<Registration> {
+    wait_committed_within(view, e, poll, hold_wait())
+}
+
+/// [`wait_committed`] ended by a run of failed reads `backstop` long.
+fn wait_committed_within(view: &dyn ChainView, e: &Endorsement, poll: Duration, backstop: Duration) -> Result<Registration> {
+    let waiting = Waiting::start();
     let mut unread: Option<Instant> = None;
     loop {
         let slot = view.slot();
@@ -1270,12 +1306,46 @@ pub fn wait_committed(view: &dyn ChainView, e: &Endorsement, poll: Duration) -> 
             (Ok(s), Ok(_)) if s >= e.commit_by => return Err(MpcError::Refused("the seat's commit-by slot passed without its commitment")),
             (Ok(_), Ok(_)) => unread = None,
             (Err(err), _) | (_, Err(err)) => {
-                if unread.get_or_insert_with(Instant::now).elapsed() >= commit_wait() {
+                if unread.get_or_insert_with(Instant::now).elapsed() >= backstop {
                     return Err(err);
                 }
             }
         }
-        sleep(poll);
+        sleep(waiting.pace(poll));
+    }
+}
+
+/// Rounds that every wait for a commitment in this process together makes per poll interval:
+/// with more waits than this, each polls less often (one round every `poll * ceil(waits / 4)`), so
+/// the waits' load on the RPC stays one rate however many endorsed sessions wait. A seat's waits
+/// are at most its key's leaves (1,023): at the stock 500 ms poll a wait reads the chain at least
+/// every 128 s, inside the release window of 600 slots that starts at the commit-by slot, so a
+/// commitment in the commit window's last slot is still released. A hold whose commitment landed
+/// posts at its own poll ([`post_until_seen`]): it is a committed request that pays this seat.
+pub const WAIT_ROUNDS_PER_POLL: usize = 4;
+
+/// Waits for a commitment running in this process.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// One wait for a commitment, counted in [`WAITING`] for its life.
+struct Waiting;
+
+impl Waiting {
+    fn start() -> Self {
+        WAITING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+
+    /// The pause after a round: `poll`, times the waits sharing [`WAIT_ROUNDS_PER_POLL`].
+    fn pace(&self, poll: Duration) -> Duration {
+        let shares = WAITING.load(Ordering::SeqCst).div_ceil(WAIT_ROUNDS_PER_POLL).max(1);
+        poll.saturating_mul(u32::try_from(shares).unwrap_or(u32::MAX))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1301,8 +1371,9 @@ pub const REPOST_AFTER: Duration = Duration::from_secs(20);
 /// settled or expired without the release, another instance at the address (made only after
 /// this one settled), another attempt (reopened once `release_end` passed), or a slot past
 /// `release_end` (the last post's error, if any, is returned
-/// then). A failed read teaches nothing; a view that answers nothing for [`release_wait`] in a
-/// row ends it with its error.
+/// then). A failed read teaches nothing; only the chain ends the posting while it answers, and a
+/// view that answers nothing for [`hold_wait`] in a row ends it with its error (the journaled
+/// token is then [`recover`]'s).
 #[allow(clippy::too_many_arguments)]
 pub fn post_until_seen(
     view: &dyn ChainView,
@@ -1315,10 +1386,12 @@ pub fn post_until_seen(
     poll: Duration,
     repost: Duration,
 ) -> Result<()> {
-    post_until_seen_with(view, &|| releaser.release(request, masked, token), request, at, release_end, poll, repost)
+    post_until_seen_with(view, &|| releaser.release(request, masked, token), request, at, release_end, poll, repost, hold_wait())
 }
 
-/// [`post_until_seen`] for any posting of the seat's release (`post`).
+/// [`post_until_seen`] for any posting of the seat's release (`post`), ended by a run of failed
+/// reads `backstop` long.
+#[allow(clippy::too_many_arguments)]
 pub fn post_until_seen_with(
     view: &dyn ChainView,
     post: &dyn Fn() -> Result<()>,
@@ -1327,6 +1400,7 @@ pub fn post_until_seen_with(
     release_end: u64,
     poll: Duration,
     repost: Duration,
+    backstop: Duration,
 ) -> Result<()> {
     let mut last = None;
     let mut posted: Option<Instant> = None;
@@ -1355,7 +1429,7 @@ pub fn post_until_seen_with(
                 unread.get_or_insert_with(Instant::now);
             }
             (Err(err), _) | (_, Err(err)) => {
-                if unread.get_or_insert_with(Instant::now).elapsed() >= release_wait() {
+                if unread.get_or_insert_with(Instant::now).elapsed() >= backstop {
                     return Err(last.unwrap_or(err));
                 }
             }
@@ -1390,24 +1464,99 @@ pub fn pending_releases(journal: &dyn Journal, view: &dyn ChainView) -> Result<V
     let slot = view.slot()?;
     let mut out: Vec<Pending> = Vec::new();
     for j in journal.entries() {
-        let e = j.endorsement;
-        if j.engine != pqtlsn_wire::statement::ENGINE_AUTHENTICATED
-            || slot > request::release_end(e.commit_by)
-            || out.iter().any(|p| p.endorsement == e)
-        {
-            continue;
-        }
-        let Some(r) =
-            view.account(&e.request)?.as_deref().and_then(Registration::read).filter(|r| (r.instance, r.attempt) == (e.instance, e.attempt))
-        else {
-            continue;
-        };
-        let owed = if r.committed() { holds(&r, &e) && takes_releases(&r) } else { r.state == request::OPEN && slot < e.commit_by };
-        if owed {
-            out.push(Pending { endorsement: e, token: j.token, masked: j.masked });
+        if !out.iter().any(|p| p.endorsement == j.endorsement) && owed(&j, slot, view)? == Some(true) {
+            out.push(Pending { endorsement: j.endorsement, token: j.token, masked: j.masked });
         }
     }
     Ok(out)
+}
+
+/// Whether the journaled session `j` is owed a release ([`pending_releases`]) at finalized slot
+/// `slot`: `Some(false)` once it never can be again (the window closed, the request concluded, was
+/// committed by another session, reopened past this attempt or made again at its address, or its
+/// commit-by slot passed uncommitted; or the session is asymmetric, which only its own hold
+/// releases); `None` while the view shows no request of this instance and attempt to judge by (no
+/// account, or an attempt older than the endorsed one), which the window's end settles.
+fn owed(j: &Journaled, slot: u64, view: &dyn ChainView) -> Result<Option<bool>> {
+    let e = &j.endorsement;
+    if j.engine != pqtlsn_wire::statement::ENGINE_AUTHENTICATED || slot > request::release_end(e.commit_by) {
+        return Ok(Some(false));
+    }
+    let Some(r) = view.account(&e.request)?.as_deref().and_then(Registration::read) else { return Ok(None) };
+    Ok(match r.attempt.cmp(&e.attempt) {
+        _ if r.instance != e.instance => Some(false),
+        std::cmp::Ordering::Greater => Some(false),
+        std::cmp::Ordering::Less => None,
+        std::cmp::Ordering::Equal if r.committed() => Some(holds(&r, e) && takes_releases(&r)),
+        std::cmp::Ordering::Equal => Some(r.state == request::OPEN && slot < e.commit_by),
+    })
+}
+
+/// The release locks whose releases this process may post now: each held by one [`ReleaseClaim`],
+/// a session's hold ([`ChainHold`]) from its endorsement until it drops, or a release [`recover`]
+/// owes. A lock is a fresh token's, so it names one endorsed session in every process; the release
+/// journal's file lock keeps the journal in one process.
+static RELEASING: Mutex<Vec<[u8; 32]>> = Mutex::new(Vec::new());
+
+/// This process's one claim on posting the release of a lock ([`RELEASING`]), given back when
+/// dropped: so a hold and a recovery pass never post one release at once, nor two passes.
+#[derive(Debug)]
+pub struct ReleaseClaim([u8; 32]);
+
+impl ReleaseClaim {
+    /// The claim on `lock`, unless this process holds it already.
+    #[must_use]
+    pub fn take(lock: &[u8; 32]) -> Option<Self> {
+        let mut held = RELEASING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.contains(lock) {
+            return None;
+        }
+        held.push(*lock);
+        Some(Self(*lock))
+    }
+}
+
+impl Drop for ReleaseClaim {
+    fn drop(&mut self) {
+        RELEASING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|l| *l != self.0);
+    }
+}
+
+/// What a [`recover`] pass found.
+#[derive(Debug)]
+pub struct Recovered {
+    /// The releases owed and no hold or earlier pass of this process is posting, each claimed
+    /// for whoever posts it ([`release_pending`]).
+    pub owed: Vec<(Pending, ReleaseClaim)>,
+    /// The journal lines dropped: sessions nothing can release any more.
+    pub forgotten: usize,
+}
+
+/// One pass of a seat process's recovery over its release journal, run at start and then
+/// periodically for the process's life (`pqtlsn-sol seat run`), so a session whose hold ended
+/// while the chain could not be read is still released once reads return, inside its window. A
+/// session whose release this process is posting now (a live hold, or an earlier pass's) is left
+/// to it. Every other session is either owed ([`pending_releases`]) and returned claimed, or can
+/// never be released any more and its line is dropped from the journal
+/// ([`ReleaseJournal::forget`]): its token and masked secret are kept no longer than they can be
+/// used. Read errors are returned and nothing is dropped: the caller tries again.
+pub fn recover(journal: &ReleaseJournal, view: &dyn ChainView) -> Result<Recovered> {
+    let entries = journal.entries();
+    if entries.is_empty() {
+        return Ok(Recovered { owed: Vec::new(), forgotten: 0 });
+    }
+    let slot = view.slot()?;
+    let (mut owed_now, mut dead) = (Vec::new(), Vec::new());
+    for j in entries {
+        let Some(claim) = ReleaseClaim::take(&j.endorsement.lock) else { continue };
+        match owed(&j, slot, view)? {
+            Some(true) => owed_now.push((Pending { endorsement: j.endorsement, token: j.token, masked: j.masked }, claim)),
+            Some(false) => dead.push(j.endorsement.lock),
+            None => {}
+        }
+    }
+    let forgotten = journal.forget(&dead).map_err(|_| MpcError::Protocol("release journal"))?;
+    Ok(Recovered { owed: owed_now, forgotten })
 }
 
 /// Release `p` ([`pending_releases`]): wait for its commitment as the session would have
@@ -2011,9 +2160,20 @@ pub struct RpcChain {
     pub cluster: Cluster,
     endpoints: Vec<Endpoint>,
     commitment: Commitment,
-    /// Set once the endpoints agreed that their cluster's genesis hash is [`Cluster::genesis`].
-    genesis_checked: OnceLock<()>,
+    /// Per endpoint: set once it answered that its cluster's genesis hash is [`Cluster::genesis`].
+    on_cluster: Vec<OnceLock<()>>,
+    /// The highest finalized slot [`ChainView::slot`] gave. An account is taken only from a root at
+    /// or past it, so an account read after a slot read holds every commitment that slot
+    /// finalized, whichever endpoints answered either.
+    seen: AtomicU64,
 }
+
+/// Why a read fails when an endpoint serves another cluster than the configured one: the
+/// operator's to fix, never skipped as an outage is.
+const ANOTHER_CLUSTER: &str = "an RPC endpoint serves another cluster (its genesis hash is not the one configured)";
+
+/// Why an endpoint's account answer is not taken: its root is older than a slot the view gave.
+const BEHIND: &str = "an RPC endpoint's finalized root is behind a slot the view already read";
 
 /// The widest spread of the endpoints' Clock readings [`RpcChain::chain_time`] accepts, in seconds.
 pub const CHAIN_TIME_SPREAD: i64 = 10;
@@ -2024,34 +2184,56 @@ const CLOCK_SYSVAR: [u8; 32] =
 const SYSVAR_OWNER: [u8; 32] =
     [6, 167, 213, 23, 24, 117, 247, 41, 199, 61, 147, 64, 143, 33, 97, 32, 6, 126, 216, 140, 118, 224, 140, 40, 127, 193, 148, 96, 0, 0, 0, 0];
 
-/// Rounds an [`RpcChain`] read is retried while its endpoints disagree (they may be a slot or two
-/// apart at finalized commitment) or one of them fails to answer, 400 ms apart.
+/// Rounds an [`RpcChain`] read is retried while the endpoints that answer disagree (they may be a
+/// slot or two apart at finalized commitment) or none answers, 400 ms apart.
 pub const AGREE_TRIES: usize = 6;
 
 impl RpcChain {
     /// Endpoints ([`Endpoint::parse`]) on distinct hosts, at least one: two paths or ports of one
-    /// host, or `127.0.0.1` and `localhost`, are one source, and one source is what a second
-    /// endpoint is there to check. (Two names of one machine are not detected; the operator names
-    /// independent providers.) Before the first read, the endpoints must agree that their cluster
-    /// is the one `cluster.genesis` names.
+    /// host, or `127.0.0.1` and `localhost`, are one source. (Two names of one machine are not
+    /// detected; the operator names independent providers.) A read goes by the endpoints that
+    /// answer it: any one suffices, and those that answer must agree. Before an endpoint's first
+    /// read it must show that its cluster is the one `cluster.genesis` names.
     pub fn new(cluster: Cluster, endpoints: &[&str], commitment: Commitment) -> Result<Self> {
         let endpoints = endpoints.iter().map(|e| Endpoint::parse(e.trim())).collect::<Result<Vec<_>>>()?;
         if endpoints.is_empty() || (1..endpoints.len()).any(|i| endpoints[..i].iter().any(|e| e.host() == endpoints[i].host())) {
             return Err(MpcError::Refused("a seat reads the chain from RPC endpoints on distinct hosts"));
         }
-        Ok(Self { cluster, endpoints, commitment, genesis_checked: OnceLock::new() })
+        Ok(Self::of(cluster, endpoints, commitment))
     }
 
-    /// The endpoints serve the cluster this view was made for: checked once, before any read.
-    fn on_cluster(&self) -> Result<()> {
-        if self.genesis_checked.get().is_some() {
-            return Ok(());
+    fn of(cluster: Cluster, endpoints: Vec<Endpoint>, commitment: Commitment) -> Self {
+        let on_cluster = endpoints.iter().map(|_| OnceLock::new()).collect();
+        Self { cluster, endpoints, commitment, on_cluster, seen: AtomicU64::new(0) }
+    }
+
+    /// `read` of every endpoint that answers it, each once it showed (at its first read) that it
+    /// serves this view's cluster: an endpoint that fails (a 5xx, a dropped connection, a
+    /// timeout, a 429 past its retries) is skipped; none answering is the last failure; one that
+    /// serves another cluster fails the read ([`ANOTHER_CLUSTER`]).
+    fn answers<T>(&self, read: impl Fn(&Endpoint) -> Result<T>) -> Result<Vec<T>> {
+        let mut got = Vec::new();
+        let mut last = MpcError::Protocol("no RPC endpoint");
+        for (e, checked) in self.endpoints.iter().zip(&self.on_cluster) {
+            let on_cluster = || {
+                if checked.get().is_none() {
+                    if e.genesis_hash()? != self.cluster.genesis {
+                        return Err(MpcError::Refused(ANOTHER_CLUSTER));
+                    }
+                    let _ = checked.set(());
+                }
+                Ok(())
+            };
+            match on_cluster().and_then(|()| read(e)) {
+                Ok(v) => got.push(v),
+                Err(err) if err == MpcError::Refused(ANOTHER_CLUSTER) => return Err(err),
+                Err(err) => last = err,
+            }
         }
-        if self.agree(Endpoint::genesis_hash)? != self.cluster.genesis {
-            return Err(MpcError::Refused("the RPC endpoints serve another cluster (its genesis hash is not the one configured)"));
+        if got.is_empty() {
+            return Err(last);
         }
-        let _ = self.genesis_checked.set(());
-        Ok(())
+        Ok(got)
     }
 
     #[must_use]
@@ -2073,20 +2255,15 @@ impl RpcChain {
     }
 
     /// The cluster's time (the Clock sysvar's `unix_timestamp`, the validators' stake-weighted
-    /// estimate) at the view's commitment, read from every endpoint: the earliest of their answers,
-    /// refused if they are more than [`CHAIN_TIME_SPREAD`] seconds apart (endpoints a slot or two
-    /// apart differ by a second or so; a further spread is a lying endpoint). What a TD uses to
-    /// bound the clock its host gives it.
+    /// estimate) at the view's commitment, read from the endpoints that answer: the earliest of
+    /// their answers, refused if they are more than [`CHAIN_TIME_SPREAD`] seconds apart (endpoints a
+    /// slot or two apart differ by a second or so; a further spread is a lying endpoint). What a TD
+    /// uses to bound the clock its host gives it.
     pub fn chain_time(&self) -> Result<i64> {
-        self.on_cluster()?;
-        let t = self
-            .endpoints
-            .iter()
-            .map(|e| {
-                let d = e.owned_by(&CLOCK_SYSVAR, &SYSVAR_OWNER, self.commitment)?.ok_or(MpcError::Malformed("no Clock sysvar"))?;
-                d.get(32..40).map(|b| i64::from_le_bytes(b.try_into().expect("8 bytes"))).ok_or(MpcError::Malformed("the Clock sysvar"))
-            })
-            .collect::<Result<Vec<i64>>>()?;
+        let t = self.answers(|e| {
+            let d = e.owned_by(&CLOCK_SYSVAR, &SYSVAR_OWNER, self.commitment)?.1.ok_or(MpcError::Malformed("no Clock sysvar"))?;
+            d.get(32..40).map(|b| i64::from_le_bytes(b.try_into().expect("8 bytes"))).ok_or(MpcError::Malformed("the Clock sysvar"))
+        })?;
         let (lo, hi) = (t.iter().min().copied(), t.iter().max().copied());
         match (lo, hi) {
             (Some(lo), Some(hi)) if hi - lo <= CHAIN_TIME_SPREAD => Ok(lo),
@@ -2100,26 +2277,20 @@ impl RpcChain {
     /// program can see the quote is recent. (An endpoint that invents one makes the registration
     /// fail: liveness, no more.)
     pub fn slot_hash(&self) -> Result<(u64, [u8; 32])> {
-        self.on_cluster()?;
-        let mut last = MpcError::Protocol("no RPC endpoint");
-        for e in &self.endpoints {
-            match e.owned_by(&pqtlsn_sol_wire::attest::SLOT_HASHES, &SYSVAR_OWNER, self.commitment) {
-                Ok(d) => return d.as_deref().and_then(pqtlsn_sol_wire::attest::newest_slot_hash).ok_or(MpcError::Malformed("the SlotHashes sysvar")),
-                Err(err) => last = err,
-            }
-        }
-        Err(last)
+        let d = self.answers(|e| e.owned_by(&pqtlsn_sol_wire::attest::SLOT_HASHES, &SYSVAR_OWNER, self.commitment))?.swap_remove(0).1;
+        d.as_deref().and_then(pqtlsn_sol_wire::attest::newest_slot_hash).ok_or(MpcError::Malformed("the SlotHashes sysvar"))
     }
 
-    /// `read` from every endpoint until all give the same value. An endpoint that fails to answer
-    /// in a round (a 5xx, a dropped connection, a timeout) is asked again in the next, as one that
-    /// disagrees is: a read fails only once every round did, with the last round's error.
+    /// `read` from the endpoints that answer ([`Self::answers`]) until those that do give the
+    /// same value. A round in which none answers, or those that answer disagree, is asked again: a
+    /// read fails only once every round did, with the last round's error.
     fn agree<T: PartialEq>(&self, read: impl Fn(&Endpoint) -> Result<T>) -> Result<T> {
         let mut last = MpcError::Refused("the RPC endpoints disagree about the chain");
         for round in 0..AGREE_TRIES {
-            match self.endpoints.iter().map(&read).collect::<Result<Vec<T>>>() {
+            match self.answers(&read) {
                 Ok(mut got) if got.windows(2).all(|w| w[0] == w[1]) => return Ok(got.swap_remove(0)),
                 Ok(_) => last = MpcError::Refused("the RPC endpoints disagree about the chain"),
+                Err(e) if e == MpcError::Refused(ANOTHER_CLUSTER) => return Err(e),
                 Err(e) => last = e,
             }
             if round + 1 < AGREE_TRIES {
@@ -2157,40 +2328,50 @@ fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 }
 
 impl Endpoint {
-    /// The data of `address` at `commitment` if it exists and `owner` owns it.
-    fn owned_by(&self, address: &[u8; 32], owner: &[u8; 32], commitment: Commitment) -> Result<Option<Vec<u8>>> {
+    /// The slot of the root an answer was read at (`context.slot`).
+    fn root(resp: &str) -> Result<u64> {
+        json_field(resp, "slot").and_then(|s| s.parse().ok()).ok_or(MpcError::Malformed("validator RPC context slot"))
+    }
+
+    /// The root the read was at, and the data of `address` at `commitment` if it exists and
+    /// `owner` owns it.
+    fn owned_by(&self, address: &[u8; 32], owner: &[u8; 32], commitment: Commitment) -> Result<(u64, Option<Vec<u8>>)> {
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["{}",{{"encoding":"base64","commitment":"{}"}}]}}"#,
             base58(address),
             commitment.rpc()
         );
         let resp = self.call(&body)?;
+        let root = Self::root(&resp)?;
         if resp.contains(r#""value":null"#) {
-            return Ok(None);
+            return Ok((root, None));
         }
         let got = json_field(&resp, "owner").ok_or(MpcError::Malformed("validator RPC account"))?;
         if got != base58(owner) {
-            return Ok(None);
+            return Ok((root, None));
         }
         // `"data":["<base64>","base64"]`
         let i = resp.find(r#""data":[""#).ok_or(MpcError::Malformed("validator RPC account data"))? + 9;
         let end = resp[i..].find('"').ok_or(MpcError::Malformed("validator RPC account data"))?;
-        pqtlsn_crypto::base64_decode(&resp.as_bytes()[i..i + end]).map(Some).ok_or(MpcError::Malformed("validator RPC base64"))
+        let data = pqtlsn_crypto::base64_decode(&resp.as_bytes()[i..i + end]).ok_or(MpcError::Malformed("validator RPC base64"))?;
+        Ok((root, Some(data)))
     }
 
-    /// The owner of the account at `address`, if one is there.
-    fn owner_of(&self, address: &[u8; 32], commitment: Commitment) -> Result<Option<[u8; 32]>> {
+    /// The root the read was at, and the owner of the account at `address` if one is there.
+    fn owner_of(&self, address: &[u8; 32], commitment: Commitment) -> Result<(u64, Option<[u8; 32]>)> {
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["{}",{{"encoding":"base64","dataSlice":{{"offset":0,"length":0}},"commitment":"{}"}}]}}"#,
             base58(address),
             commitment.rpc()
         );
         let resp = self.call(&body)?;
+        let root = Self::root(&resp)?;
         if resp.contains(r#""value":null"#) {
-            return Ok(None);
+            return Ok((root, None));
         }
         let got = json_field(&resp, "owner").ok_or(MpcError::Malformed("validator RPC account"))?;
-        base58_decode(got).and_then(|v| v.try_into().ok()).map(Some).ok_or(MpcError::Malformed("validator RPC account owner"))
+        let owner = base58_decode(got).and_then(|v| v.try_into().ok()).ok_or(MpcError::Malformed("validator RPC account owner"))?;
+        Ok((root, Some(owner)))
     }
 
     fn slot(&self, commitment: Commitment) -> Result<u64> {
@@ -2205,10 +2386,24 @@ impl Endpoint {
 }
 
 impl RpcChain {
-    /// The genesis hash every endpoint reports (`getGenesisHash`), for an operator that names only
-    /// the endpoints. A seat that must not trust its RPCs for the cluster pins it instead.
+    /// The genesis hash the endpoints that answer report (`getGenesisHash`), the same from each,
+    /// for an operator that names only the endpoints. A seat that must not trust its RPCs for the
+    /// cluster pins it instead.
     pub fn genesis_hash(endpoints: &[&str]) -> Result<[u8; 32]> {
-        Self::new(Cluster::default(), endpoints, Commitment::Finalized)?.agree(Endpoint::genesis_hash)
+        let view = Self::new(Cluster::default(), endpoints, Commitment::Finalized)?;
+        let mut last = MpcError::Protocol("no RPC endpoint");
+        for round in 0..AGREE_TRIES {
+            let got: Vec<[u8; 32]> = view.endpoints.iter().filter_map(|e| e.genesis_hash().map_err(|err| last = err).ok()).collect();
+            match got.first() {
+                Some(g) if got.iter().all(|x| x == g) => return Ok(*g),
+                Some(_) => last = MpcError::Refused("the RPC endpoints disagree about the chain"),
+                None => {}
+            }
+            if round + 1 < AGREE_TRIES {
+                sleep(Duration::from_millis(400));
+            }
+        }
+        Err(last)
     }
 }
 
@@ -2217,26 +2412,29 @@ impl ChainView for RpcChain {
         self.cluster
     }
 
+    /// The account as the endpoints that answer agree it is, each answer read at a root at or
+    /// past every slot this view gave ([`RpcChain::seen`]).
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        self.on_cluster()?;
-        self.agree(|e| e.owned_by(address, &self.cluster.program_id, Commitment::Finalized))
+        let seen = self.seen.load(Ordering::SeqCst);
+        self.agree(|e| match e.owned_by(address, &self.cluster.program_id, Commitment::Finalized)? {
+            (root, _) if root < seen => Err(MpcError::Protocol(BEHIND)),
+            (_, data) => Ok(data),
+        })
     }
 
     fn owner(&self, address: &[u8; 32]) -> Result<Option<[u8; 32]>> {
-        self.on_cluster()?;
-        self.agree(|e| e.owner_of(address, Commitment::Finalized))
+        let seen = self.seen.load(Ordering::SeqCst);
+        self.agree(|e| match e.owner_of(address, Commitment::Finalized)? {
+            (root, _) if root < seen => Err(MpcError::Protocol(BEHIND)),
+            (_, owner) => Ok(owner),
+        })
     }
 
-    /// The lowest finalized slot the endpoints report.
+    /// The lowest finalized slot the endpoints that answer report.
     fn slot(&self) -> Result<u64> {
-        self.on_cluster()?;
-        self.endpoints
-            .iter()
-            .map(|e| e.slot(Commitment::Finalized))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .min()
-            .ok_or(MpcError::Protocol("no RPC endpoint"))
+        let s = self.answers(|e| e.slot(Commitment::Finalized))?.into_iter().min().ok_or(MpcError::Protocol("no RPC endpoint"))?;
+        self.seen.fetch_max(s, Ordering::SeqCst);
+        Ok(s)
     }
 }
 
@@ -2448,35 +2646,94 @@ mod tests {
     }
 
     /// Validators on loopback answering `getGenesisHash` with `genesis`, `getSlot` with 100 and
-    /// every account as absent; their two addresses.
+    /// every account as absent at root 100; their two addresses.
     fn fake_validators(genesis: [u8; 32]) -> [String; 2] {
+        core::array::from_fn(|_| validator(genesis, Some(100), Some((100, None))))
+    }
+
+    /// A validator on loopback answering `getGenesisHash` with `genesis`, `getSlot` with `slot`, and
+    /// every account read at root `account.0` as absent, or as `account.1`'s data owned by the
+    /// program `[1; 32]`; a 500 for a read whose answer is `None`. Its address.
+    fn validator(genesis: [u8; 32], slot: Option<u64>, account: Option<(u64, Option<&'static [u8]>)>) -> String {
         use std::io::{Read, Write};
-        core::array::from_fn(|_| {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = l.local_addr().unwrap().to_string();
-            std::thread::spawn(move || {
-                for mut s in l.incoming().flatten() {
-                    let mut req = Vec::new();
-                    let mut b = [0u8; 4096];
-                    while !String::from_utf8_lossy(&req).contains("\"jsonrpc\"") || !req.ends_with(b"}") {
-                        match s.read(&mut b) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => req.extend_from_slice(&b[..n]),
-                        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while !String::from_utf8_lossy(&req).contains("\"jsonrpc\"") || !req.ends_with(b"}") {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
                     }
-                    let req = String::from_utf8_lossy(&req);
-                    let body = if req.contains("getGenesisHash") {
-                        format!(r#"{{"jsonrpc":"2.0","result":"{}","id":1}}"#, base58(&genesis))
-                    } else if req.contains("getSlot") {
-                        r#"{"jsonrpc":"2.0","result":100,"id":1}"#.to_string()
-                    } else {
-                        r#"{"jsonrpc":"2.0","result":{"context":{"slot":100},"value":null},"id":1}"#.to_string()
-                    };
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 }
-            });
-            addr
-        })
+                let req = String::from_utf8_lossy(&req);
+                let body = if req.contains("getGenesisHash") {
+                    Some(format!(r#"{{"jsonrpc":"2.0","result":"{}","id":1}}"#, base58(&genesis)))
+                } else if req.contains("getSlot") {
+                    slot.map(|n| format!(r#"{{"jsonrpc":"2.0","result":{n},"id":1}}"#))
+                } else {
+                    account.map(|(root, data)| match data {
+                        None => format!(r#"{{"jsonrpc":"2.0","result":{{"context":{{"slot":{root}}},"value":null}},"id":1}}"#),
+                        Some(d) => format!(
+                            r#"{{"jsonrpc":"2.0","result":{{"context":{{"slot":{root}}},"value":{{"data":["{}","base64"],"executable":false,"lamports":1,"owner":"{}","rentEpoch":0}}}},"id":1}}"#,
+                            pqtlsn_crypto::base64(d),
+                            base58(&[1; 32])
+                        ),
+                    })
+                };
+                let _ = match body {
+                    Some(body) => write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
+                    None => write!(s, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                };
+            }
+        });
+        addr
+    }
+
+    /// GLM R1: a seat reads the chain by the endpoints that answer. One of two endpoints down
+    /// (nothing listens), or failing every slot read, blinds nothing: the slot is the lowest an
+    /// answering endpoint gives, an account what the answering endpoints agree on. Two that
+    /// answer and disagree are still refused. And an account answer read at a root older than a
+    /// slot the view already gave is not taken (fix 5: the account read follows the slot read,
+    /// whichever endpoints answer them), so it cannot pass for "not committed by that slot".
+    #[test]
+    fn an_endpoint_outage_does_not_blind_the_seat() {
+        let g = [3; 32];
+        let view = |eps: &[&String]| {
+            RpcChain::of(
+                Cluster { program_id: [1; 32], genesis: g },
+                eps.iter().map(|a| Endpoint::Loopback((*a).clone())).collect(),
+                Commitment::Finalized,
+            )
+        };
+        let up = validator(g, Some(100), Some((100, None)));
+        let down = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        for eps in [[&up, &down], [&down, &up]] {
+            let v = view(&eps);
+            assert_eq!(ChainView::slot(&v), Ok(100), "{eps:?}");
+            assert_eq!(ChainView::account(&v, &[2; 32]), Ok(None), "{eps:?}");
+            assert_eq!(ChainView::owner(&v, &[2; 32]), Ok(None), "{eps:?}");
+        }
+        // The second endpoint answers no slot, and accounts from a root ten slots behind: after
+        // the view read slot 100, its account (which shows one) is not taken; the first's is.
+        let behind = validator(g, None, Some((90, Some(b"an account"))));
+        let v = view(&[&up, &behind]);
+        assert_eq!(ChainView::slot(&v), Ok(100));
+        assert_eq!(ChainView::account(&v, &[2; 32]), Ok(None), "the answer behind the slot is not taken");
+        // Both at or past the slot, and disagreeing: refused.
+        let other = validator(g, Some(100), Some((100, Some(b"an account"))));
+        let v = view(&[&up, &other]);
+        assert_eq!(ChainView::slot(&v), Ok(100));
+        assert_eq!(ChainView::account(&v, &[2; 32]), Err(MpcError::Refused("the RPC endpoints disagree about the chain")));
+        // Alone, its answer is the view's.
+        assert_eq!(ChainView::account(&view(&[&other]), &[2; 32]), Ok(Some(b"an account".to_vec())));
+        // Nothing answering is an error, not an empty view.
+        assert!(ChainView::slot(&view(&[&down])).is_err() && ChainView::account(&view(&[&down]), &[2; 32]).is_err());
     }
 
     /// A seat reads only at `finalized`, whatever commitment its chain's client side was built
@@ -2529,11 +2786,12 @@ mod tests {
         let [a, b] = fake_validators([3; 32]);
         // Two loopback validators are one host, which `new` refuses; built directly here to reach
         // the genesis check over real HTTP.
-        let view = |genesis: [u8; 32]| RpcChain {
-            cluster: Cluster { program_id: [1; 32], genesis },
-            endpoints: vec![Endpoint::Loopback(a.clone()), Endpoint::Loopback(b.clone())],
-            commitment: Commitment::Finalized,
-            genesis_checked: OnceLock::new(),
+        let view = |genesis: [u8; 32]| {
+            RpcChain::of(
+                Cluster { program_id: [1; 32], genesis },
+                vec![Endpoint::Loopback(a.clone()), Endpoint::Loopback(b.clone())],
+                Commitment::Finalized,
+            )
         };
         let ours = view([3; 32]);
         assert_eq!(ours.slot().unwrap(), 100);
@@ -3088,8 +3346,8 @@ mod tests {
 
     /// Fix 6 and coordinator (c) (GLM F4): a failed read, or a read that shows no account, ends
     /// neither the wait for the commitment nor the posting of the release: both read again until
-    /// their own bound. And an RPC view asks an endpoint that failed again, as it asks endpoints
-    /// that disagree, instead of failing the read.
+    /// the chain ends them. And an RPC view asks an endpoint that failed again, as it asks
+    /// endpoints that disagree, instead of failing the read.
     #[test]
     fn a_failing_read_does_not_end_the_wait() {
         let (chain, seat) = seat_on_chain(jorts_seat());
@@ -3122,14 +3380,8 @@ mod tests {
                 let _ = s.write_all(a.as_bytes());
             }
         });
-        let checked = OnceLock::new();
-        checked.set(()).unwrap();
-        let view = RpcChain {
-            cluster: Cluster { program_id: [1; 32], genesis: [3; 32] },
-            endpoints: vec![Endpoint::Loopback(addr)],
-            commitment: Commitment::Finalized,
-            genesis_checked: checked,
-        };
+        let view = RpcChain::of(Cluster { program_id: [1; 32], genesis: [3; 32] }, vec![Endpoint::Loopback(addr)], Commitment::Finalized);
+        view.on_cluster[0].set(()).unwrap();
         assert_eq!(ChainView::account(&view, &[2; 32]), Ok(None), "the 500 is asked again");
     }
 
@@ -3765,5 +4017,262 @@ mod tests {
         // Another statement than the seat's own: another session won, at once.
         let other = Endorsement { statement_digest: [8; 32], ..e };
         assert_eq!(wait_committed(&chain, &other, fast), Err(MpcError::Refused(OTHER_COMMITMENT)));
+    }
+
+    /// A release journal in a fresh directory for seat [`SEAT`] of `chain`'s program.
+    fn journal_on(chain: &FakeChain, name: &str) -> (std::path::PathBuf, Arc<ReleaseJournal>) {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-{name}-{}-{:x}", std::process::id(), pqtlsn_crypto::rng::os_seed()[0]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = Arc::new(ReleaseJournal::open(&ReleaseJournal::path_in(&dir, &SEAT), &chain.cluster.program_id, &SEAT).unwrap());
+        (dir, journal)
+    }
+
+    /// GLM R1 (b): a hold that ended while the chain could not be read (every read failing longer
+    /// than its backstop) posted nothing; its journaled token is released by the next recovery
+    /// pass once reads return, inside the window. While the hold lives, a pass leaves the session
+    /// to it; a pass that owes a release claims it, so a second pass does not post it again; once
+    /// the release landed, the line is dropped.
+    #[test]
+    fn a_hold_dropped_during_an_outage_is_released_when_reads_return() {
+        use pqtlsn_mpc::session::Engine;
+        let (chain, seat) = seat_on_chain(jorts_seat());
+        let (dir, journal) = journal_on(&chain, "outage");
+        let flaky = Arc::new(Flaky { chain: chain.clone(), fail: Mutex::new(0), absent: Mutex::new(0) });
+        let seat = ChainSeat { view: flaky.clone(), journal: Some(journal.clone()), ..seat };
+        let m = message_for(1, &ACCT, &submitter(), Engine::Authenticated);
+        let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
+        hold.backstop = Duration::from_millis(30);
+        let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        let pass = recover(&journal, &*chain).unwrap();
+        assert!(pass.owed.is_empty() && pass.forgotten == 0, "the live hold's session is the hold's");
+        // The outage outlasts the hold's backstop: the hold ends having posted nothing.
+        *flaky.fail.lock().unwrap() = usize::MAX;
+        assert!(hold.committed(&m).is_err());
+        drop(hold);
+        assert!(chain.releases.lock().unwrap().is_empty());
+        assert!(recover(&journal, &*flaky).is_err(), "nothing is learned, or dropped, while reads fail");
+        assert_eq!(journal.entries().len(), 1);
+        // Reads return inside the window: the next pass owes it, claimed.
+        *flaky.fail.lock().unwrap() = 0;
+        let pass = recover(&journal, &*flaky).unwrap();
+        assert_eq!(pass.owed.len(), 1);
+        let again = recover(&journal, &*flaky).unwrap();
+        assert!(again.owed.is_empty() && again.forgotten == 0, "claimed: not posted twice at once");
+        for (p, _) in &pass.owed {
+            release_pending(p, &*flaky, &*chain, Duration::from_millis(1)).unwrap();
+        }
+        drop(pass);
+        let posted = chain.releases.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            pqtlsn_sol_wire::release::lock(&pqtlsn_crypto::keccak::Keccak256, &posted[0].2),
+            *pqtlsn_sol_wire::release::endorsement_parts(&bytes).unwrap().lock
+        );
+        let pass = recover(&journal, &*chain).unwrap();
+        assert_eq!((pass.owed.len(), pass.forgotten), (0, 1), "released: the line is dropped");
+        drop(journal);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// GLM R3: the hold's own bound is the chain's. While the chain answers, a wait for the
+    /// commitment outlives any wall-clock span (here ten backstops of stalled slots before the
+    /// commit-by slot) and a commitment then is released; the posting likewise keeps posting
+    /// while the window is open. Only a run of failed reads as long as the backstop ends either.
+    #[test]
+    fn the_hold_is_bounded_by_the_chain_and_the_clock_only_backstops_an_unread_chain() {
+        let (chain, seat) = seat_on_chain(jorts_seat());
+        let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
+        hold.backstop = Duration::from_millis(20);
+        let m = message(1);
+        let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
+        let e = endorsed(&chain, &m, &records(), &bytes);
+        *chain.slot.lock().unwrap() = e.commit_by - 1;
+        let waiting = {
+            let m = m.clone();
+            std::thread::spawn(move || hold.committed(&m).and_then(|()| hold.release(&m, &MASKED)))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished(), "slow slots: the chain has not ended the wait, and nothing else does");
+        commit_at_the_tip(&chain, &m, &bytes).unwrap();
+        waiting.join().unwrap().unwrap();
+        assert_eq!(chain.releases.lock().unwrap().len(), 1);
+        // The posting: every post fails for ten backstops while the slot stays in the window; the
+        // release still lands when a post does.
+        let (chain, seat) = seat_on_chain(jorts_seat());
+        let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
+        let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        let reg = wait_committed(&*chain, &endorsed(&chain, &m, &records(), &bytes), Duration::from_millis(1)).unwrap();
+        let commitments = chain.pending.lock().unwrap().len();
+        assert_eq!(commitments, 1);
+        let start = Instant::now();
+        let held = hold.token.as_ref().unwrap().clone();
+        let post = || {
+            if start.elapsed() < Duration::from_millis(200) {
+                Err(MpcError::Protocol("posting the release"))
+            } else {
+                chain.release(&ACCT, &MASKED, &held)
+            }
+        };
+        let fast = Duration::from_millis(1);
+        post_until_seen_with(
+            &*chain,
+            &post,
+            &ACCT,
+            (reg.instance, reg.attempt),
+            request::release_end(reg.commit_by),
+            fast,
+            fast,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        assert_eq!(chain.releases.lock().unwrap().len(), 1);
+        // A run of failed reads as long as the backstop ends it, with nothing posted.
+        let (chain, _) = seat_on_chain(jorts_seat());
+        let dead = Flaky { chain: chain.clone(), fail: Mutex::new(usize::MAX), absent: Mutex::new(0) };
+        let posts = AtomicUsize::new(0);
+        let count = || {
+            posts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        assert!(post_until_seen_with(&dead, &count, &ACCT, (START, 0), START + 1_000, fast, fast, Duration::from_millis(20)).is_err());
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+    }
+
+    /// GLM R1 (c): waits for a commitment poll together at one rate. Twenty-four endorsed sessions
+    /// whose provers never commit read the chain about as often as [`WAIT_ROUNDS_PER_POLL`] would,
+    /// not twenty-four times as often; a commitment for one of them is still seen and released.
+    #[test]
+    fn waiting_holds_poll_at_one_rate_together() {
+        use pqtlsn_mpc::session::Engine;
+        struct Counting {
+            chain: Arc<FakeChain>,
+            reads: AtomicUsize,
+        }
+        impl ChainView for Counting {
+            fn cluster(&self) -> Cluster {
+                self.chain.cluster
+            }
+            fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.chain.account(address)
+            }
+            fn owner(&self, address: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+                self.chain.owner(address)
+            }
+            fn slot(&self) -> Result<u64> {
+                self.chain.slot()
+            }
+        }
+        const N: u8 = 24;
+        let poll = Duration::from_millis(5);
+        let (chain, seat) = seat_on_chain(jorts_seat());
+        let counting = Arc::new(Counting { chain: chain.clone(), reads: AtomicUsize::new(0) });
+        let seat = ChainSeat { view: counting.clone(), poll, ..seat };
+        let mut sessions = Vec::new();
+        for i in 0..N {
+            let request = [0x40 + i; 32];
+            chain.register(request, solana_address(&REQUESTER_SEED), DEADLINE, [0; 32]);
+            let m = message_for(i, &request, &submitter(), Engine::Authenticated);
+            let mut hold = seat.hold_for(request, submitter(), LINK.to_vec());
+            let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
+            let waiting = {
+                let m = m.clone();
+                std::thread::spawn(move || hold.committed(&m).and_then(|()| hold.release(&m, &MASKED)))
+            };
+            sessions.push((request, m, bytes, waiting));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let before = counting.reads.load(Ordering::SeqCst);
+        let span = Duration::from_millis(400);
+        std::thread::sleep(span);
+        let reads = counting.reads.load(Ordering::SeqCst) - before;
+        let alone = usize::from(N) * (span.as_millis() / poll.as_millis()) as usize;
+        assert!(reads * 3 < alone, "{reads} account reads in {span:?}; each waiting alone would make {alone}");
+        // One prover commits: its hold sees it and releases.
+        let (request, m, bytes, waiting) = sessions.remove(0);
+        ChainProver { request, ..prover(&chain, SUBMITTER_SEED) }.commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        waiting.join().unwrap().unwrap();
+        assert_eq!(chain.releases.lock().unwrap().len(), 1);
+        // The others' commit-by slot passes: every wait ends.
+        *chain.slot.lock().unwrap() = endorsed(&chain, &m, &records(), &bytes).commit_by;
+        for (_, _, _, waiting) in sessions {
+            assert!(waiting.join().unwrap().is_err());
+        }
+    }
+
+    /// Kimi F3 / GLM R5: the release journal keeps a session's token and masked secret only while
+    /// something can still release it. A pass drops the line of a session released, never
+    /// committed by its commit-by slot, released after its pass owed it, or reopened; it keeps a
+    /// session a live hold holds (even past its commit-by slot) until the hold drops. The file is
+    /// rewritten without them, owner-only, and reads back as what is kept.
+    #[test]
+    fn the_release_journal_forgets_what_can_no_longer_be_released() {
+        use pqtlsn_mpc::session::Engine;
+        let (chain, seat) = seat_on_chain(jorts_seat());
+        let (dir, journal) = journal_on(&chain, "forget");
+        let seat = ChainSeat { journal: Some(journal.clone()), ..seat };
+        // Five sessions on five requests: 0 released by its hold, 1 committed and silent (reopened
+        // later), 2 never committed, 3 committed and released from a recovery pass, 4 a live hold.
+        let requests: Vec<[u8; 32]> = (0..5u8).map(|i| [0x60 + i; 32]).collect();
+        let mut holds = Vec::new();
+        let mut lock_of = Vec::new();
+        for (i, r) in requests.iter().enumerate() {
+            chain.register(*r, solana_address(&REQUESTER_SEED), DEADLINE, [0; 32]);
+            let m = message_for(i as u8, r, &submitter(), Engine::Authenticated);
+            let mut hold = seat.hold_for(*r, submitter(), LINK.to_vec());
+            let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
+            lock_of.push(*pqtlsn_sol_wire::release::endorsement_parts(&bytes).unwrap().lock);
+            if [0, 1, 3].contains(&i) {
+                ChainProver { request: *r, ..prover(&chain, SUBMITTER_SEED) }.commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+            }
+            holds.push((hold, m));
+        }
+        let commit_by = START + commit_window(22);
+        let mut holds = holds.into_iter();
+        let (mut h0, m0) = holds.next().unwrap();
+        h0.committed(&m0).unwrap();
+        h0.release(&m0, &MASKED).unwrap();
+        let live = holds.nth(3).unwrap();
+        drop((h0, holds));
+        let kept = |j: &ReleaseJournal| j.entries().iter().map(|e| e.endorsement.lock).collect::<Vec<_>>();
+        assert_eq!(kept(&journal).len(), 5);
+        // Past the commit-by slot: 0 (released) and 2 (never committed) dropped; 1 and 3 owed; 4 the hold's.
+        *chain.slot.lock().unwrap() = commit_by;
+        let pass = recover(&journal, &*chain).unwrap();
+        let mut owed: Vec<_> = pass.owed.iter().map(|(p, _)| p.endorsement.request).collect();
+        owed.sort_unstable();
+        assert_eq!((owed, pass.forgotten), (vec![requests[1], requests[3]], 2));
+        assert_eq!(kept(&journal), vec![lock_of[1], lock_of[3], lock_of[4]]);
+        let path = ReleaseJournal::path_in(&dir, &SEAT);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_journal_locks(&text, &chain.cluster.program_id), vec![lock_of[1], lock_of[3], lock_of[4]], "the file is what is kept");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        let three = pass.owed.into_iter().find(|(p, _)| p.endorsement.request == requests[3]).unwrap();
+        release_pending(&three.0, &*chain, &*chain, Duration::from_millis(1)).unwrap();
+        drop(three);
+        // After the release window, request 1 is reopened (its seat struck): 1 and 3 dropped, 4 kept.
+        *chain.slot.lock().unwrap() = request::release_end(commit_by) + 1;
+        assert!(chain.reopen(requests[1]));
+        let pass = recover(&journal, &*chain).unwrap();
+        assert_eq!((pass.owed.len(), pass.forgotten), (0, 2));
+        assert_eq!(kept(&journal), vec![lock_of[4]]);
+        // The hold drops: nothing can release it any more.
+        drop(live);
+        assert_eq!(recover(&journal, &*chain).unwrap().forgotten, 1);
+        assert!(journal.entries().is_empty());
+        // A journal reopened after the passes reads back as kept, and takes new lines.
+        drop((journal, seat));
+        let journal = ReleaseJournal::open(&path, &chain.cluster.program_id, &SEAT).unwrap();
+        assert!(journal.entries().is_empty());
+        drop(journal);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The release locks a journal's text holds, in order.
+    fn parse_journal_locks(text: &str, program: &[u8; 32]) -> Vec<[u8; 32]> {
+        crate::release_key::parse_journal(text, program).unwrap().1.iter().map(|j| j.endorsement.lock).collect()
     }
 }

@@ -48,7 +48,7 @@
 //!   to A's token account).
 #![cfg_attr(target_os = "solana", no_std)]
 
-use pqtlsn_sol_extract::{Query, EXTRACT_JSON, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
+use pqtlsn_sol_extract::{Query, EXTRACT_EACH, EXTRACT_JSON, TYPE_LIST, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_wire::accept::{Accept, Appraisal, Floors, Refusal};
 use pqtlsn_sol_wire::account::{self, request as rq};
 use pqtlsn_wire::{digest, Keccak};
@@ -355,13 +355,13 @@ pub fn topic_id<H: Keccak>(
 }
 
 /// The kind of value a FULFILLED request's result row holds for query `q`: its JSON type, or
-/// [`TYPE_RAW`] for a byte range (`pqtlsn_sol_extract`).
+/// [`TYPE_RAW`] for a byte range, [`TYPE_LIST`] for a list (`pqtlsn_sol_extract`).
 #[must_use]
 pub fn result_kind(q: &Query) -> u8 {
-    if q.extract_kind == EXTRACT_JSON {
-        q.expected_type
-    } else {
-        TYPE_RAW
+    match q.extract_kind {
+        EXTRACT_JSON => q.expected_type,
+        EXTRACT_EACH => TYPE_LIST,
+        _ => TYPE_RAW,
     }
 }
 

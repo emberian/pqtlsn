@@ -9,12 +9,15 @@ use pqtlsn_tls::http::{completeness, Completeness};
 
 fn query(sel: u8) -> Query {
     let ct = b"application/json";
-    match sel % 6 {
+    match sel % 8 {
         0 => Query::json(ct, &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 16, false),
         1 => Query::json(ct, &[Seg::Key(b"k")], TYPE_STRING, 1 << 16, sel & 0x80 != 0),
         2 => Query::json(ct, &[Seg::Key(b"a"), Seg::Index(1)], TYPE_BOOL, 1 << 16, false),
         3 => Query::json(ct, &[], TYPE_NUMBER, 1 << 16, false),
         4 => Query::json(ct, &[Seg::Index(0), Seg::Key(b"")], TYPE_NULL, 64, false),
+        // A list query as the OSV batch reading asks it, and one whose elements are the targets.
+        6 => Query::each(ct, &[Seg::Key(b"results"), Seg::Each, Seg::Key(b"vulns"), Seg::Index(0), Seg::Key(b"id")], u32::from(sel >> 6), 3, TYPE_STRING, 1 << 16, false),
+        7 => Query::each(ct, &[Seg::Each], u32::from(sel >> 5), 4, TYPE_NUMBER, 1 << 16, false),
         _ => Query::byte_range(ct, u32::from(sel >> 4), 4, 1 << 16, false),
     }
     .expect("fixed queries are valid")

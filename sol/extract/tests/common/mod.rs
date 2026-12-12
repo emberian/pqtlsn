@@ -454,9 +454,79 @@ fn pointer_string(q: &Query) -> String {
         match q.segment(i).unwrap() {
             Seg::Key(k) => p.push_str(&String::from_utf8_lossy(k).replace('~', "~0").replace('/', "~1")),
             Seg::Index(ix) => p.push_str(&ix.to_string()),
+            Seg::Each => p.push('*'),
         }
     }
     p
+}
+
+/// One step of a path through the raw tree: the member or element `seg` selects. `Err` for the
+/// rules that refuse (an escaped key in an object on the path, the selected key twice); `Ok(None)`
+/// when the step selects nothing.
+fn step<'j>(cur: &'j J, seg: Seg<'_>) -> Result<Option<&'j J>, String> {
+    Ok(match cur {
+        J::Obj(members) => {
+            if members.iter().any(|(k, _)| k.contains(&b'\\')) {
+                return Err("escaped key on path".into());
+            }
+            let Seg::Key(want) = seg else { return Ok(None) };
+            let hits: Vec<&J> = members.iter().filter(|(k, _)| k.as_slice() == want).map(|(_, v)| v).collect();
+            match hits.len() {
+                0 => None,
+                1 => Some(hits[0]),
+                _ => return Err("duplicate key on path".into()),
+            }
+        }
+        J::Arr(items) => {
+            let Seg::Index(ix) = seg else { return Ok(None) };
+            items.get(ix as usize)
+        }
+        J::Scalar(..) => None,
+    })
+}
+
+/// The reference list query: the prefix path must reach an array of at least the range's
+/// elements; each element in range walks the rest of the path, an element where it selects nothing
+/// adds no item, any refusal on the way refuses the whole response.
+fn each_extract(q: &Query, v: &serde_json::Value, tree: &J, body: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    let lvl = q.each_level().expect("a list query");
+    let mut cur = tree;
+    for i in 0..lvl {
+        cur = step(cur, q.segment(i).unwrap())?.ok_or("not found")?;
+    }
+    let J::Arr(items) = cur else { return Err("not found".into()) };
+    let (lo, n) = (q.range_offset as usize, q.range_len as usize);
+    if items.len() < lo + n {
+        return Err("list too short".into());
+    }
+    let mut out = (items.len() as u16).to_le_bytes().to_vec();
+    for (ix, item) in items.iter().enumerate().skip(lo).take(n) {
+        let mut at = Some(item);
+        for i in lvl + 1..q.nseg as usize {
+            at = match at {
+                Some(j) => step(j, q.segment(i).unwrap())?,
+                None => None,
+            };
+        }
+        let Some(target) = at else { continue };
+        let J::Scalar(ty, raw) = target else { return Err("target not scalar".into()) };
+        if *ty != q.expected_type {
+            return Err("type".into());
+        }
+        out.extend_from_slice(&(ix as u16).to_le_bytes());
+        out.push(raw.len() as u8);
+        out.extend_from_slice(raw);
+        if out.len() > 128 {
+            return Err("too long".into());
+        }
+        // Cross-check against serde_json at this element's pointer.
+        let ptr = pointer_string(q).replacen('*', &ix.to_string(), 1);
+        let via_serde = v.pointer(&ptr).unwrap_or_else(|| panic!("serde_json finds nothing at {ptr} in {}", String::from_utf8_lossy(body)));
+        let token = if *ty == TYPE_STRING { [b"\"".as_slice(), raw, b"\""].concat() } else { raw.clone() };
+        let decoded: serde_json::Value = serde_json::from_slice(&token).expect("a raw token parses");
+        assert_eq!(&decoded, via_serde, "serde_json pointer value differs from the raw token in {}", String::from_utf8_lossy(body));
+    }
+    Ok((TYPE_LIST, out))
 }
 
 /// JSON layer of the reference: serde_json decides validity and cross-checks the value; a
@@ -467,6 +537,9 @@ pub fn json_extract(q: &Query, body: &[u8]) -> Result<(u8, Vec<u8>), String> {
     let tree = p.value(0);
     if p.max_depth > 32 {
         return Err("depth".into());
+    }
+    if q.extract_kind == EXTRACT_EACH {
+        return each_extract(q, &v, &tree, body);
     }
     let mut cur = &tree;
     for i in 0..q.nseg as usize {
@@ -779,7 +852,29 @@ pub fn gen_case(rng: &mut Rng) -> Case {
     let ctype: &[u8] = if rng.pct(90) { b"application/json" } else { b"application/vnd.api+json" };
     let max_body = if bad(rng, 8) { rng.below(body.len() + 2) as u32 } else { 1 << 16 };
     let require_date = rng.pct(30);
-    let q = if rng.pct(15) {
+    // A list query over the array of one of the path's index segments, its range around that index
+    // (sometimes past the array's end).
+    let each_at = segs.iter().position(|(is_key, _, _)| !is_key);
+    let q = if let Some(at) = each_at.filter(|_| rng.pct(30)) {
+        tags.push("each");
+        let ix = segs[at].2;
+        let lo = ix.saturating_sub(rng.below(3) as u32);
+        let n = rng.range(1, 6) as u16;
+        let sv: Vec<Seg<'_>> = segs
+            .iter()
+            .enumerate()
+            .map(|(j, (is_key, k, i))| {
+                if j == at {
+                    Seg::Each
+                } else if *is_key {
+                    Seg::Key(k)
+                } else {
+                    Seg::Index(*i)
+                }
+            })
+            .collect();
+        Query::each(ctype, &sv, lo, n, ty, max_body, require_date).unwrap()
+    } else if rng.pct(15) {
         tags.push("range");
         let (off, len) = if clean && !body.is_empty() {
             let off = rng.below(body.len());

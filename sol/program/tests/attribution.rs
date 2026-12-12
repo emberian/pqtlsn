@@ -18,7 +18,7 @@ use pqtlsn_sol_wire::account::{self, request as rq, seat as st};
 use pqtlsn_sol_wire::policy::{Engines, Mode};
 use pqtlsn_sol_wire::release::{self, Endorsement};
 use pqtlsn_sol_wire::{base58_32, context, ix};
-use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_ASYMMETRIC, ENGINE_AUTHENTICATED};
+use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_ASYMMETRIC, ENGINE_AUTHENTICATED, STATEMENT_TIME_SKEW};
 use pqtlsn_wire::{digest, Keccak};
 use solana_account::Account;
 use solana_address::Address;
@@ -417,8 +417,13 @@ impl World {
         (c.slot, c.unix_timestamp)
     }
 
+    /// To slot `slot`, the cluster's clock with it: [`rq::SLOT_TIME_MS`] a slot from the start,
+    /// the slot time the program's bounds in seconds assume.
     fn warp(&mut self, slot: u64) {
         self.svm.warp_to_slot(slot);
+        let mut clock: solana_clock::Clock = self.svm.get_sysvar();
+        clock.unix_timestamp = START_UNIX + ((slot - START_SLOT) * rq::SLOT_TIME_MS / 1000) as i64;
+        self.svm.set_sysvar(&clock);
     }
 
     fn data(&self, a: &Address) -> Vec<u8> {
@@ -537,6 +542,21 @@ impl World {
     /// The session prover `p` runs for `req` with seat `seat` under `engine`: its statement (the
     /// v2 context names `p` and `seat`) and the records `recs` makes under its secret.
     fn session(&self, req: &Address, p: &Address, seat: &Address, engine: u8, tag: u8, recs: impl Fn(&[u8; 32]) -> Vec<Vec<u8>>) -> Session {
+        self.session_at(self.now().1 as u64, req, p, seat, engine, tag, recs)
+    }
+
+    /// [`World::session`] with the statement's time `time_unix`.
+    #[allow(clippy::too_many_arguments)]
+    fn session_at(
+        &self,
+        time_unix: u64,
+        req: &Address,
+        p: &Address,
+        seat: &Address,
+        engine: u8,
+        tag: u8,
+        recs: impl Fn(&[u8; 32]) -> Vec<Vec<u8>>,
+    ) -> Session {
         let sats = Keccak256.hashv(&[b"sats", &[tag], &req.to_bytes(), &p.to_bytes()]);
         let pad = Keccak256.hashv(&[b"pad", &sats]);
         let salt = Keccak256.hashv(&[b"salt", &sats]);
@@ -545,7 +565,7 @@ impl World {
             core: Core {
                 sid: [tag; 32],
                 context: context::context(&Keccak256, &PROGRAM.to_bytes(), &GENESIS, &req.to_bytes(), &p.to_bytes(), &seat.to_bytes()),
-                time_unix: self.now().1 as u64,
+                time_unix,
                 group: 0x0202,
                 suite: 0x1303,
                 server_id: self.server_id,
@@ -1135,20 +1155,26 @@ fn p1_to_p4_under_the_check_fault_the_submitter_and_its_bond() {
 /// S1: committed, no release by the release end, and the deadline come (before it the request
 /// reopens instead). Under the authenticated engine the silence is the serving seat's:
 /// EXPIRED_SEAT_SILENT and the `pqtlsn/silent` event naming the request and that seat (the second
-/// of two listed). Under the asymmetric engine (a request that allows it) nobody is named:
-/// EXPIRED_UNRELEASED, no event. Both return every fee to the requester.
+/// of two listed). Under the asymmetric engine (a self-proving request, the only kind that allows
+/// it) nobody is named: EXPIRED_UNRELEASED, no event. Both return every fee to the requester.
 #[test]
 fn s1_silence_after_the_endorsement_is_the_seats_only_under_the_authenticated_engine() {
     let mut w = World::new(2);
     let (a, b) = (w.seat(0), w.seat(1));
     let p = w.provers[0].insecure_clone();
+    let me = w.requester.insecure_clone();
     let pk = p.pubkey();
     for (nonce, engine, want, logged) in
         [(50, ENGINE_AUTHENTICATED, rq::EXPIRED_SEAT_SILENT, true), (51, ENGINE_ASYMMETRIC, rq::EXPIRED_UNRELEASED, false)]
     {
-        let req = w.create(&Terms { seats: vec![a, b], engines: rq::ENGINES_ANY, ..w.terms(nonce) }).unwrap();
-        let s = w.session(&req, &pk, &b, engine, nonce as u8, |s| records(s, &http("{\"data\":{\"price\":1}}"), 1 << 14, true));
-        w.serve(1, &p, &req, &s, false).unwrap();
+        let (terms, committer, escrowed) = if engine == ENGINE_AUTHENTICATED {
+            (Terms { seats: vec![a, b], ..w.terms(nonce) }, &p, ESCROWED)
+        } else {
+            (Terms { mode: rq::MODE_SELF, seats: vec![a, b], engines: rq::ENGINES_ANY, ..w.terms(nonce) }, &me, SEAT_FEE + BUILDER_ON_SEAT)
+        };
+        let req = w.create(&terms).unwrap();
+        let s = w.session(&req, &committer.pubkey(), &b, engine, nonce as u8, |s| records(s, &http("{\"data\":{\"price\":1}}"), 1 << 14, true));
+        w.serve(1, committer, &req, &s, false).unwrap();
         assert_eq!(code(w.settle(&req, &b, &pk)), 13, "TOO_EARLY within the release window");
         w.past_release_end(&req);
         assert_eq!(code(w.release(&req, &b, &s.masked(), &s.token)), 2, "a release after its window");
@@ -1157,7 +1183,7 @@ fn s1_silence_after_the_endorsement_is_the_seats_only_under_the_authenticated_en
         let paid = w.settle_books(&req, &b, &pk);
         let d = w.data(&req);
         assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, want));
-        assert_eq!(paid, [0, ESCROWED, 0, 0, 0]);
+        assert_eq!(paid, [0, escrowed, 0, 0, 0]);
         let silent: Vec<Vec<u8>> = events(&w.logs).into_iter().filter(|e| e.starts_with(SILENT)).collect();
         if logged {
             assert_eq!(silent, [[SILENT, req.as_ref(), b.as_ref()].concat()], "the serving seat is logged");
@@ -1643,10 +1669,10 @@ fn attempt(d: &[u8]) -> u32 {
 }
 
 /// Engine axis, at `Commit` (the backstop to the seat's hello): an asymmetric session of an
-/// authenticated-only request (the pool default) is ENGINE, its endorsement's leaf untaken, the
-/// bond unmoved and the buffer untaken; the same session commits a request that allows any engine,
-/// and an authenticated one commits the authenticated-only request. An engines byte with no
-/// meaning is refused at `CreateRequest`.
+/// authenticated-only request (every pool request) is ENGINE, its endorsement's leaf untaken, the
+/// bond unmoved and the buffer untaken; an authenticated one commits it, and an asymmetric session
+/// commits a self-proving request that allows any engine. An engines byte with no meaning is
+/// refused at `CreateRequest`.
 #[test]
 fn a_commit_under_an_engine_the_request_refuses_is_refused() {
     let mut w = World::new(1);
@@ -1654,7 +1680,7 @@ fn a_commit_under_an_engine_the_request_refuses_is_refused() {
     let p = w.provers[0].insecure_clone();
     let pk = p.pubkey();
     let only = w.create(&Terms { check: CHECKED, ..w.terms(200) }).unwrap();
-    assert_eq!(w.data(&only)[rq::ENGINES], rq::ENGINES_AUTHENTICATED_ONLY, "the pool default");
+    assert_eq!(w.data(&only)[rq::ENGINES], rq::ENGINES_AUTHENTICATED_ONLY, "a pool request");
     let s = w.session(&only, &pk, &a, ENGINE_ASYMMETRIC, 200, |s| records(s, &http("{\"data\":{\"price\":1}}"), 1 << 14, true));
     let e = w.endorsement(&only, &a, &s);
     let (bytes, leaf) = w.sign(0, &e);
@@ -1670,10 +1696,11 @@ fn a_commit_under_an_engine_the_request_refuses_is_refused() {
     let t = w.honest(&only, &pk, &a, 201, true);
     w.serve(0, &p, &only, &t, true).unwrap();
     assert_eq!(w.data(&only)[rq::ENGINE], ENGINE_AUTHENTICATED);
-    // A request that allows any engine takes the asymmetric session.
-    let any = w.create(&Terms { check: CHECKED, engines: rq::ENGINES_ANY, ..w.terms(202) }).unwrap();
-    let s = w.session(&any, &pk, &a, ENGINE_ASYMMETRIC, 202, |s| records(s, &http("{\"data\":{\"price\":1}}"), 1 << 14, true));
-    w.serve(0, &p, &any, &s, true).unwrap();
+    // A self-proving request that allows any engine takes its requester's asymmetric session.
+    let me = w.requester.insecure_clone();
+    let any = w.create(&Terms { mode: rq::MODE_SELF, check: CHECKED, engines: rq::ENGINES_ANY, ..w.terms(202) }).unwrap();
+    let s = w.session(&any, &me.pubkey(), &a, ENGINE_ASYMMETRIC, 202, |s| records(s, &http("{\"data\":{\"price\":1}}"), 1 << 14, true));
+    w.serve(0, &me, &any, &s, false).unwrap();
     assert_eq!(w.data(&any)[rq::ENGINE], ENGINE_ASYMMETRIC);
     assert_eq!(code(w.create(&Terms { engines: 2, ..w.terms(203) })), err::POLICY, "an engines byte with no meaning");
 }
@@ -1808,16 +1835,17 @@ fn reopen_and_settle_partition_the_slots_after_release_end() {
     assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, rq::EXPIRED_SEAT_SILENT));
 }
 
-/// Under the asymmetric engine (a request that allows it) the chain cannot tell a silent seat from
-/// a failed proof: `Reopen` logs nobody and strikes nobody, and the same seat serves the next
-/// attempt.
+/// Under the asymmetric engine (a self-proving request, the only kind that allows it) the chain
+/// cannot tell a silent seat from a failed proof: `Reopen` logs nobody and strikes nobody, and the
+/// same seat serves the next attempt. The prover is the requester, so the loop this leaves open
+/// is its own.
 #[test]
 fn reopen_under_the_asymmetric_engine_strikes_nobody() {
     let mut w = World::new(1);
     let a = w.seat(0);
-    let p = w.provers[0].insecure_clone();
+    let p = w.requester.insecure_clone();
     let pk = p.pubkey();
-    let req = w.create(&Terms { engines: rq::ENGINES_ANY, deadline_in: 5_000, ..w.terms(240) }).unwrap();
+    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, deadline_in: 5_000, ..w.terms(240) }).unwrap();
     let s = w.session(&req, &pk, &a, ENGINE_ASYMMETRIC, 240, |s| records(s, &http("{\"data\":{\"price\":1}}"), 1 << 14, true));
     w.serve(0, &p, &req, &s, false).unwrap();
     w.past_release_end(&req);
@@ -1964,4 +1992,71 @@ fn reopen_and_create_with_a_large_template_compute_units() {
     w.past_release_end(&req);
     let cu = w.reopen(&req, &p.pubkey()).unwrap();
     eprintln!("Reopen (bond returned, seat struck): {cu} CU");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review fixes (round 3 reviews).
+
+/// Kimi F1, GLM R2: a pool request is authenticated-only. `CreateRequest` of a pool request that
+/// allows any engine is MODE and creates nothing (no request account, no escrow, the requester's
+/// tokens unmoved, its template buffer untaken); the same request, authenticated-only, is created;
+/// a self-proving request that allows any engine is created too.
+#[test]
+fn a_pool_request_that_allows_the_asymmetric_engine_is_refused() {
+    let mut w = World::new(1);
+    let me = w.requester.pubkey();
+    let tokens = w.balance(&w.token(&me));
+    let req = request_address(&me, 290);
+    assert_eq!(code(w.create(&Terms { engines: rq::ENGINES_ANY, ..w.terms(290) })), err::MODE);
+    assert!(w.data(&req).is_empty() && w.data(&escrow_address(&req)).is_empty(), "nothing created");
+    assert_eq!(w.balance(&w.token(&me)), tokens, "nothing escrowed");
+    assert_eq!(w.data(&template_address(&me, &req))[..32], [0; 32], "the template buffer is not taken");
+    let t = w.terms(290);
+    w.create_only(&t).unwrap();
+    assert_eq!(w.data(&req)[rq::ENGINES], rq::ENGINES_AUTHENTICATED_ONLY);
+    let mine = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(291) }).unwrap();
+    assert_eq!(w.data(&mine)[rq::ENGINES], rq::ENGINES_ANY);
+}
+
+/// Kimi F2: `Commit` takes a statement whose time is within `rq::STATEMENT_SKEW` of the cluster's
+/// clock, the seat's own skew plus the largest buffer's commit window at the program's slot time.
+/// The seat endorses at its clock a statement proposed `STATEMENT_TIME_SKEW` earlier (the oldest
+/// it signs) with the largest commit window; the cluster's slots and clock advance together, and
+/// the prover commits in the window's last slot: taken. A statement one second older than the
+/// bound, or one second ahead of it, is STALE there and moves nothing.
+#[test]
+fn a_commit_in_the_largest_commit_window_takes_the_oldest_statement_a_seat_signs() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&Terms { deadline_in: 5_000, ..w.terms(300) }).unwrap();
+    let (endorsed_at, seat_clock) = w.now();
+    let commit_by = endorsed_at + rq::MAX_COMMIT_WINDOW_SLOTS;
+    let body = http("{\"data\":{\"price\":7}}");
+    let honest = w.session_at(seat_clock as u64 - STATEMENT_TIME_SKEW, &req, &pk, &a, ENGINE_AUTHENTICATED, 30, |s| records(s, &body, 1 << 14, true));
+    w.warp(commit_by - 1);
+    let (_, clock) = w.now();
+    assert!(clock.abs_diff(seat_clock) > 300, "the window is longer than 300 s");
+    let stale = |w: &World, t: u64, tag: u8| w.session_at(t, &req, &pk, &a, ENGINE_AUTHENTICATED, tag, |s| records(s, &body, 1 << 14, true));
+    let cases = [
+        ("a second older", stale(&w, clock as u64 - rq::STATEMENT_SKEW - 1, 31)),
+        ("a second ahead", stale(&w, clock as u64 + rq::STATEMENT_SKEW + 1, 32)),
+    ];
+    for (i, (what, s)) in cases.iter().enumerate() {
+        let (bytes, leaf) = w.sign(0, &Endorsement { commit_by, ..w.endorsement(&req, &a, s) });
+        if i == 0 {
+            w.upload(&p, &req, &bytes, &s.records).unwrap();
+        } else {
+            w.rewrite(&p, &req, &bytes, &s.records);
+        }
+        assert_eq!(code(w.commit(&p, &req, &a, s, false)), 14, "STALE: {what}");
+        assert_eq!(w.state(&req), rq::OPEN, "{what}");
+        assert!(!w.leaf_taken(&a, leaf), "{what}");
+    }
+    let (bytes, leaf) = w.sign(0, &Endorsement { commit_by, ..w.endorsement(&req, &a, &honest) });
+    w.rewrite(&p, &req, &bytes, &honest.records);
+    w.commit(&p, &req, &a, &honest, false).unwrap();
+    assert!(w.leaf_taken(&a, leaf));
+    assert_eq!((w.state(&req), w.slot_at(&req, rq::COMMIT_SLOT), w.slot_at(&req, rq::COMMIT_BY)), (rq::COMMITTED, commit_by - 1, commit_by));
 }

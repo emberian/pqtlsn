@@ -5,7 +5,7 @@ use crate::ctx::{Ctx, Global};
 use crate::net::addr;
 use crate::out::{b58, dregg, iso_date, Out};
 use crate::profile::Res;
-use pqtlsn_sol_extract::{Query, Seg, EXTRACT_JSON, TYPE_BOOL, TYPE_NULL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
+use pqtlsn_sol_extract::{Query, Seg, EXTRACT_EACH, EXTRACT_JSON, TYPE_BOOL, TYPE_NULL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
 use pqtlsn_sol_seat::soltx::Address;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use serde_json::json;
@@ -117,17 +117,19 @@ pub fn describe_query(q: &Query) -> String {
         _ => "?",
     };
     let ctype = String::from_utf8_lossy(q.content_type()).into_owned();
-    let what = if q.extract_kind == EXTRACT_JSON {
+    let what = if q.extract_kind == EXTRACT_JSON || q.extract_kind == EXTRACT_EACH {
         let mut p = String::new();
         let mut i = 0;
         while let Some(s) = q.segment(i) {
             match s {
                 Seg::Key(k) => p.push_str(&format!("/{}", String::from_utf8_lossy(k).replace('~', "~0").replace('/', "~1"))),
                 Seg::Index(n) => p.push_str(&format!("/{n}")),
+                Seg::Each => p.push_str(&format!("/[{}..{}]", q.range_offset, u64::from(q.range_offset) + u64::from(q.range_len))),
             }
             i += 1;
         }
-        format!("{} as {ty}", if p.is_empty() { "/".into() } else { p })
+        let list = if q.extract_kind == EXTRACT_EACH { "a list of each " } else { "" };
+        format!("{list}{} as {ty}", if p.is_empty() { "/".into() } else { p })
     } else {
         format!("bytes {}..{}", q.range_offset, u64::from(q.range_offset) + u64::from(q.range_len))
     };

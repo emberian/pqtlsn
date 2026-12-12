@@ -17,6 +17,8 @@
 //!   pairs, the number grammar, literals), depth at most [`MAX_DEPTH`]. On the path, keys are
 //!   compared byte for byte and a key with an escape is refused, as is a second occurrence of the
 //!   selected key. The target is a scalar of the query's type, at most [`MAX_VALUE`] bytes raw.
+//! * **Lists** ([`EXTRACT_EACH`]). The same rules on every element of the range; the output lists
+//!   the array's length and the targets found, at most [`MAX_VALUE`] bytes in all.
 //!
 //! Errors are sticky: the first is recorded in the state, and every later call returns it.
 
@@ -37,7 +39,10 @@ mod query;
 
 pub use date::{parse_imf_fixdate, IMF_FIXDATE_LEN};
 pub use error::Error;
-pub use query::{Query, Seg, EXTRACT_JSON, EXTRACT_RANGE, SEG_INDEX, SEG_KEY, TYPE_BOOL, TYPE_NULL, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
+pub use query::{
+    Query, Seg, EXTRACT_EACH, EXTRACT_JSON, EXTRACT_RANGE, SEG_EACH, SEG_INDEX, SEG_KEY, TYPE_BOOL, TYPE_LIST, TYPE_NULL, TYPE_NUMBER, TYPE_RAW,
+    TYPE_STRING,
+};
 
 /// Longest required `Content-Type` prefix.
 pub const MAX_CTYPE: usize = 48;
@@ -131,6 +136,12 @@ const LITS: [&[u8]; 3] = [b"true", b"false", b"null"];
 const CAP_ON: u8 = 1;
 const CAP_DONE: u8 = 2;
 
+// `each` (list queries): the array not reached yet, open, closed.
+const EACH_OPEN: u8 = 1;
+const EACH_CLOSED: u8 = 2;
+/// A list output's head: the array's element count, u16 le.
+const LIST_HEAD: u8 = 2;
+
 /// The extracted value. `#[repr(C)]` integers only, like the state.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +150,7 @@ pub struct Output {
     pub date_unix: u64,
     /// Length of the (de-chunked) body.
     pub body_len: u64,
-    /// [`TYPE_RAW`] for a byte range, else the JSON type `TYPE_*`.
+    /// [`TYPE_RAW`] for a byte range, [`TYPE_LIST`] for a list, else the JSON type `TYPE_*`.
     pub kind: u8,
     /// Bytes used in `value`.
     pub len: u8,
@@ -153,7 +164,7 @@ impl Output {
     pub const SIZE: usize = 8 + 8 + 1 + 1 + 6 + MAX_VALUE;
 
     /// The extracted bytes: a number token as written, a string's raw bytes between the quotes
-    /// (escapes not decoded), `true`/`false`/`null`, or the byte range.
+    /// (escapes not decoded), `true`/`false`/`null`, the byte range, or a list ([`EXTRACT_EACH`]).
     pub fn value(&self) -> &[u8] {
         self.value.get(..usize::from(self.len)).unwrap_or(&[])
     }
@@ -212,7 +223,11 @@ pub struct Extractor {
     pub found: u8,
     pub out_type: u8,
     pub out_len: u8,
-    pub reserved: [u8; 3],
+    /// A list query: where in `out` the current item's length byte is.
+    pub item: u8,
+    /// A list query: whether its array is open or closed ([`EACH_OPEN`], [`EACH_CLOSED`]).
+    pub each: u8,
+    pub reserved: u8,
     pub date_buf: [u8; IMF_FIXDATE_LEN],
     pub out: [u8; MAX_VALUE],
 }
@@ -378,7 +393,9 @@ impl Extractor {
             found: 0,
             out_type: 0,
             out_len: 0,
-            reserved: [0; 3],
+            item: 0,
+            each: 0,
+            reserved: 0,
             date_buf: [0; IMF_FIXDATE_LEN],
             out: [0; MAX_VALUE],
         }
@@ -537,14 +554,19 @@ impl Extractor {
         if self.phase != P_DONE {
             return Err(Error::Truncated);
         }
-        if q.extract_kind == EXTRACT_JSON {
+        if q.extract_kind == EXTRACT_JSON || q.extract_kind == EXTRACT_EACH {
             if self.jstate == J_NUM {
                 self.end_number()?;
             }
             if self.jstate != J_END {
                 return Err(Error::JsonIncomplete);
             }
-            if self.found != 1 || self.capture != CAP_DONE || self.out_type != q.expected_type {
+            if q.extract_kind == EXTRACT_EACH {
+                if self.each != EACH_CLOSED {
+                    return Err(Error::TargetNotFound);
+                }
+                self.out_type = TYPE_LIST;
+            } else if self.found != 1 || self.capture != CAP_DONE || self.out_type != q.expected_type {
                 return Err(Error::TargetNotFound);
             }
         } else {
@@ -920,7 +942,7 @@ impl Extractor {
     fn body_run(&mut self, q: &Query, run: &[u8]) -> Result<(), Error> {
         let start = self.body_len;
         self.body_len = start.saturating_add(run.len() as u64);
-        if q.extract_kind == EXTRACT_JSON {
+        if q.extract_kind != EXTRACT_RANGE {
             return self.json_run(q, run);
         }
         let off = u64::from(q.range_offset);
@@ -1004,7 +1026,16 @@ impl Extractor {
 
     fn value_done(&mut self) {
         if self.capture == CAP_ON {
-            self.capture = CAP_DONE;
+            if self.each == EACH_OPEN {
+                // A list item ends: its length into its head, and the next element may capture.
+                let len = self.out_len.wrapping_sub(self.item).wrapping_sub(1);
+                if let Some(slot) = self.out.get_mut(usize::from(self.item)) {
+                    *slot = len;
+                }
+                self.capture = 0;
+            } else {
+                self.capture = CAP_DONE;
+            }
         }
         self.jstate = if self.depth == 0 { J_END } else { J_AFTER };
     }
@@ -1034,7 +1065,12 @@ impl Extractor {
         }
         let lvl = usize::from(self.depth.saturating_sub(1));
         if self.top_is_array() {
-            q.seg_kind.get(lvl) == Some(&SEG_INDEX) && self.elem.get(lvl).is_some() && self.elem.get(lvl) == q.seg_index.get(lvl)
+            let Some(&e) = self.elem.get(lvl) else { return false };
+            match q.seg_kind.get(lvl) {
+                Some(&SEG_INDEX) => q.seg_index.get(lvl) == Some(&e),
+                Some(&SEG_EACH) => e >= q.range_offset && u64::from(e) < u64::from(q.range_offset).saturating_add(u64::from(q.range_len)),
+                _ => false,
+            }
         } else {
             matched
         }
@@ -1054,13 +1090,27 @@ impl Extractor {
             if ty != q.expected_type {
                 return Err(Error::TargetTypeMismatch);
             }
-            self.found = self.found.saturating_add(1);
-            if self.found > 1 {
-                return Err(Error::DuplicateTarget);
+            if self.each == EACH_OPEN {
+                // A list item: `index u16 le, len u8`, then the value.
+                let lvl = q.each_level().ok_or(Error::CorruptState)?;
+                let ix = u16::try_from(self.elem.get(lvl).copied().ok_or(Error::CorruptState)?).map_err(|_| Error::InvalidQuery)?;
+                let at = self.out_len;
+                let [lo, hi] = ix.to_le_bytes();
+                for (k, b) in [lo, hi, 0].into_iter().enumerate() {
+                    *self.out.get_mut(usize::from(at).saturating_add(k)).ok_or(Error::TargetTooLong)? = b;
+                }
+                self.item = at.saturating_add(2);
+                self.out_len = at.saturating_add(3);
+                self.found = self.found.saturating_add(1);
+            } else {
+                self.found = self.found.saturating_add(1);
+                if self.found > 1 {
+                    return Err(Error::DuplicateTarget);
+                }
+                self.out_len = 0;
             }
             self.capture = CAP_ON;
             self.out_type = ty;
-            self.out_len = 0;
         }
         match b {
             b'{' | b'[' => {
@@ -1080,6 +1130,11 @@ impl Extractor {
                     self.seen_key &= !bit(lvl);
                     if let Some(e) = self.elem.get_mut(usize::from(lvl)) {
                         *e = 0;
+                    }
+                    // A list query's array: the path reaches it once (keys on the path are unique).
+                    if b == b'[' && q.each_level() == Some(usize::from(lvl)) {
+                        self.each = EACH_OPEN;
+                        self.out_len = LIST_HEAD;
                     }
                 }
                 self.jstate = if b == b'[' { J_ARR_FIRST } else { J_OBJ_FIRST };
@@ -1133,11 +1188,22 @@ impl Extractor {
         }
     }
 
-    fn close(&mut self, array: bool) -> Result<(), Error> {
+    fn close(&mut self, q: &Query, array: bool) -> Result<(), Error> {
         if self.depth == 0 || self.top_is_array() != array {
             return Err(Error::JsonSyntax);
         }
         if self.depth == self.pm {
+            let lvl = usize::from(self.depth.saturating_sub(1));
+            if array && self.each == EACH_OPEN && q.each_level() == Some(lvl) {
+                // The list's array ends: its element count heads the output, and must cover the range.
+                let n = if self.jstate == J_ARR_FIRST { 0 } else { u64::from(self.elem.get(lvl).copied().unwrap_or(0)).saturating_add(1) };
+                if n < u64::from(q.range_offset).saturating_add(u64::from(q.range_len)) {
+                    return Err(Error::ListTooShort);
+                }
+                let count = u16::try_from(n).map_err(|_| Error::ListTooLong)?.to_le_bytes();
+                self.out.get_mut(..2).ok_or(Error::CorruptState)?.copy_from_slice(&count);
+                self.each = EACH_CLOSED;
+            }
             self.pm = self.pm.saturating_sub(1);
         }
         self.depth = self.depth.saturating_sub(1);
@@ -1254,13 +1320,13 @@ impl Extractor {
             J_VALUE => self.begin_value(q, b),
             J_ARR_FIRST => {
                 if b == b']' {
-                    self.close(true)
+                    self.close(q, true)
                 } else {
                     self.begin_value(q, b)
                 }
             }
             J_OBJ_FIRST | J_OBJ_KEY => match b {
-                b'}' if self.jstate == J_OBJ_FIRST => self.close(false),
+                b'}' if self.jstate == J_OBJ_FIRST => self.close(q, false),
                 b'"' => {
                     self.start_key(q);
                     Ok(())
@@ -1314,8 +1380,8 @@ impl Extractor {
                     }
                     Ok(())
                 }
-                b']' => self.close(true),
-                b'}' => self.close(false),
+                b']' => self.close(q, true),
+                b'}' => self.close(q, false),
                 _ => Err(Error::JsonSyntax),
             },
             J_END => Err(Error::JsonSyntax),

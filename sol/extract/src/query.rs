@@ -7,6 +7,14 @@ use crate::{Error, MAX_CTYPE, MAX_PATH, MAX_SEGS, MAX_VALUE};
 pub const EXTRACT_RANGE: u8 = 0;
 /// Extract the scalar a JSON pointer selects; the body must be exactly one valid JSON value.
 pub const EXTRACT_JSON: u8 = 1;
+/// A list query: one path segment is [`SEG_EACH`], over the elements `range_offset ..
+/// range_offset + range_len` of an array; the rest of the path is followed from each of them. The
+/// output ([`TYPE_LIST`]) is the array's element count, then every element in range whose target is
+/// present (`index u16 le, len u8, value`). An element where the path selects nothing adds nothing:
+/// the response says, authenticated, that it has no target. A target of another type, a target that
+/// is a container, or an array shorter than the range is refused. The body must be exactly one
+/// valid JSON value, under every rule of [`EXTRACT_JSON`].
+pub const EXTRACT_EACH: u8 = 2;
 
 /// Output kind of a byte-range extraction.
 pub const TYPE_RAW: u8 = 0;
@@ -18,11 +26,15 @@ pub const TYPE_NUMBER: u8 = 2;
 pub const TYPE_BOOL: u8 = 3;
 /// `null`.
 pub const TYPE_NULL: u8 = 4;
+/// The output kind of a list query ([`EXTRACT_EACH`]); never an expected type.
+pub const TYPE_LIST: u8 = 5;
 
 /// A path segment that names an object member by its exact (unescaped, escape-free) key bytes.
 pub const SEG_KEY: u8 = 0;
 /// A path segment that selects an array element by its zero-based position.
 pub const SEG_INDEX: u8 = 1;
+/// A list query's segment ([`EXTRACT_EACH`]): every element of an array in the query's range.
+pub const SEG_EACH: u8 = 2;
 
 /// One JSON pointer segment. Segments are typed: a key matches only an object member, an index
 /// only an array element (so `/0` never selects the member `"0"` of an object, unlike RFC 6901).
@@ -30,6 +42,8 @@ pub const SEG_INDEX: u8 = 1;
 pub enum Seg<'a> {
     Key(&'a [u8]),
     Index(u32),
+    /// Every element of the query's range ([`EXTRACT_EACH`] only).
+    Each,
 }
 
 /// The query, `#[repr(C)]` with no padding and only integer fields: every bit pattern is a value
@@ -121,6 +135,34 @@ impl Query {
     pub fn json(content_type: &[u8], path: &[Seg<'_>], expected_type: u8, max_body: u32, require_date: bool) -> Result<Query, Error> {
         let mut q = Query::with_head(content_type, max_body, require_date)?;
         q.extract_kind = EXTRACT_JSON;
+        q.put_path(path, expected_type)?;
+        q.validate()?;
+        Ok(q)
+    }
+
+    /// A list query ([`EXTRACT_EACH`]): `path` holds exactly one [`Seg::Each`], over the `count`
+    /// elements from `first`; each element's target is of `expected_type`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn each(
+        content_type: &[u8],
+        path: &[Seg<'_>],
+        first: u32,
+        count: u16,
+        expected_type: u8,
+        max_body: u32,
+        require_date: bool,
+    ) -> Result<Query, Error> {
+        let mut q = Query::with_head(content_type, max_body, require_date)?;
+        q.extract_kind = EXTRACT_EACH;
+        q.range_offset = first;
+        q.range_len = count;
+        q.put_path(path, expected_type)?;
+        q.validate()?;
+        Ok(q)
+    }
+
+    fn put_path(&mut self, path: &[Seg<'_>], expected_type: u8) -> Result<(), Error> {
+        let q = self;
         q.expected_type = expected_type;
         if path.len() > MAX_SEGS {
             return Err(Error::InvalidQuery);
@@ -138,12 +180,20 @@ impl Query {
                     *q.seg_kind.get_mut(i).ok_or(Error::InvalidQuery)? = SEG_INDEX;
                     *q.seg_index.get_mut(i).ok_or(Error::InvalidQuery)? = ix;
                 }
+                Seg::Each => *q.seg_kind.get_mut(i).ok_or(Error::InvalidQuery)? = SEG_EACH,
             }
             *q.seg_end.get_mut(i).ok_or(Error::InvalidQuery)? = u8::try_from(end).map_err(|_| Error::InvalidQuery)?;
         }
         q.nseg = u8::try_from(path.len()).map_err(|_| Error::InvalidQuery)?;
-        q.validate()?;
-        Ok(q)
+        Ok(())
+    }
+
+    /// The level of a list query's [`SEG_EACH`] segment (`None` for any other query).
+    pub fn each_level(&self) -> Option<usize> {
+        if self.extract_kind != EXTRACT_EACH {
+            return None;
+        }
+        self.seg_kind.iter().take(usize::from(self.nseg)).position(|&k| k == SEG_EACH)
     }
 
     /// A byte-range query: `len` (1..=128) bytes at `offset` of the de-chunked body.
@@ -183,6 +233,7 @@ impl Query {
         match *self.seg_kind.get(i)? {
             SEG_KEY => Some(Seg::Key(self.key(i))),
             SEG_INDEX => Some(Seg::Index(*self.seg_index.get(i)?)),
+            SEG_EACH => Some(Seg::Each),
             _ => None,
         }
     }
@@ -211,11 +262,19 @@ impl Query {
                     return bad;
                 }
             }
-            EXTRACT_JSON => {
+            EXTRACT_JSON | EXTRACT_EACH => {
                 let n = usize::from(self.nseg);
-                if self.range_offset != 0 || self.range_len != 0 || !(TYPE_STRING..=TYPE_NULL).contains(&self.expected_type) || n > MAX_SEGS {
+                let list = self.extract_kind == EXTRACT_EACH;
+                // A list query's range: at least one element, every index a u16 (the output's).
+                let range_ok = if list {
+                    self.range_len >= 1 && u64::from(self.range_offset).saturating_add(u64::from(self.range_len)) <= 1 << 16
+                } else {
+                    self.range_offset == 0 && self.range_len == 0
+                };
+                if !range_ok || !(TYPE_STRING..=TYPE_NULL).contains(&self.expected_type) || n > MAX_SEGS {
                     return bad;
                 }
+                let mut each = 0usize;
                 let mut end = 0usize;
                 for i in 0..MAX_SEGS {
                     let kind = self.seg_kind.get(i).copied().unwrap_or(0xff);
@@ -242,11 +301,18 @@ impl Query {
                                 return bad;
                             }
                         }
+                        SEG_EACH if list => {
+                            if e != end || ix != 0 {
+                                return bad;
+                            }
+                            each = each.saturating_add(1);
+                        }
                         _ => return bad,
                     }
                     end = e;
                 }
-                if self.path.get(end..).is_none_or(any_nonzero) {
+                // A list query has exactly one SEG_EACH; a scalar query none (refused above).
+                if self.path.get(end..).is_none_or(any_nonzero) || (list && each != 1) {
                     return bad;
                 }
             }
