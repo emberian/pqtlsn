@@ -546,12 +546,7 @@ mod tests {
     }
 
     fn two_suites(max_mb: u64) -> Settings {
-        Settings {
-            sessions: 1,
-            ttl: None,
-            max_mb,
-            classes: vec![class(CipherSuite::Aes128GcmSha256), class(CipherSuite::ChaCha20Poly1305Sha256)],
-        }
+        Settings { sessions: 1, ttl: None, max_mb, classes: vec![class(CipherSuite::Aes128GcmSha256), class(CipherSuite::ChaCha20Poly1305Sha256)] }
     }
 
     /// `[prover.warm] suites` holds its suites in the operator's order: the first while none is

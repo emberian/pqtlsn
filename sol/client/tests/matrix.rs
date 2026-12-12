@@ -840,8 +840,8 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
             );
             let sent = chain.w.lock().unwrap().sent.len();
             match admitted {
-                Err(v) if v.name == rule.name() && v.why == rule.why() && sent == 0 => Ok("the seat's admission (ChainSeat::admit)"),
-                Err(v) => Err(format!("the seat refused with {} ({sent} transactions sent)", v.name)),
+                Err(r) if r.verdict.name == rule.name() && r.verdict.why == rule.why() && sent == 0 => Ok("the seat's admission (ChainSeat::admit)"),
+                Err(r) => Err(format!("the seat refused with {} ({sent} transactions sent)", r.verdict.name)),
                 Ok(_) => Err("the seat admitted it".into()),
             }
         }

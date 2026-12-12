@@ -165,7 +165,7 @@ fn wait_listening(port: u16) {
 /// prover keys and receipts). A test's provers are its own, so a settlement of another test's
 /// request (the seats settle what they released, in the background) never moves the DREGG a test
 /// measures.
-const PARTIES: [&str; 42] = [
+const PARTIES: [&str; 43] = [
     "seats",
     "req",
     "race1",
@@ -208,6 +208,7 @@ const PARTIES: [&str; 42] = [
     "buyer",
     "maintainer",
     "sealer",
+    "comeback",
 ];
 
 /// The parties seats `w` and `v` list (`prover_accounts`): they prepare sessions for their prover
@@ -430,6 +431,7 @@ fn answered(o: Outcome) -> answer::Answer {
     match o {
         Outcome::Answered(a) => *a,
         Outcome::Lost { by } => panic!("lost to {}", base58(&by)),
+        Outcome::Later { until, why } => panic!("told to come back at slot {until}: {why}"),
     }
 }
 
@@ -550,6 +552,135 @@ impl pqtlsn_sol_seat::chain::Committer for Withholding {
     fn commit(&self, _: &pqtlsn_sol_seat::chain::Submission<'_>) -> pqtlsn_mpc::error::Result<()> {
         Err(pqtlsn_mpc::error::MpcError::Refused("withheld"))
     }
+}
+
+/// One session for `req` with the seat named `seat`, as `answer::attempt` runs one, by the Solana
+/// key of `seed` (a fresh key, none of the profiles') whose committer never sends ([`Withholding`]):
+/// its error, and the slot the seat said to come back at if it refused so
+/// (`ChainProver::come_back`); `None` if the request no longer takes the key at the seat.
+fn withheld_session(w: &World, seed: [u8; 32], req: &Address, seat: &str, q: &Question) -> Option<(String, Option<u64>)> {
+    let c = ctx(w, "seats");
+    let view: Arc<dyn pqtlsn_sol_seat::chain::ChainView> = c.chain.clone();
+    let at = w.seats[seat];
+    let reg = pqtlsn_sol_seat::chain::check_registered(&*view, req, &at, &pqtlsn_sol_seat::chain::solana_address(&seed)).ok()?;
+    let link = pqtlsn_sol_seat::chain::opened_link_key(&*view, &at).unwrap();
+    let prover = pqtlsn_sol_seat::chain::ChainProver::new(view, Arc::new(Withholding), seed, *req, at);
+    let told = prover.clone();
+    let deferred = pqtlsn_cli::notarize::Deferred {
+        context: prover.context(),
+        prover: Arc::new(prover),
+        response_check: pqtlsn_mpc::session::ResponseCheck::from_byte(reg.check).unwrap(),
+        configure: Some(Box::new(move |cfg| reg.configure(cfg))),
+        policy: None,
+        seat_key: Some(pqtlsn_mpc::remote::SeatKey::Keccak256(link)),
+        seat_idle: Duration::from_secs(120),
+        in_process_seat: None,
+    };
+    let options = pqtlsn_cli::notarize::Options {
+        engine: pqtlsn_mpc::session::Engine::Authenticated,
+        prover_seed: Some(seed),
+        roots: answer::server_roots(&c).unwrap(),
+        deferred: Some(deferred),
+        ..pqtlsn_cli::notarize::Options::default()
+    };
+    let tcp = c.profile.seats[seat].tcp.clone().unwrap();
+    let r = pqtlsn_cli::notarize::notarize(&q.requests, pqtlsn_cli::notarize::Notary::Tcp(&tcp), &options);
+    Some((r.err().expect("a session whose prover withholds its commitment ends in error"), told.come_back()))
+}
+
+/// The leaves the seat named `seat` spent on endorsements of `req`: its Jorts key's journal lines
+/// for the request (the journal is never rewritten: a line per leaf signed).
+fn leaves_for(w: &World, seat: &str, req: &Address) -> usize {
+    let dir = profile::expand(ctx(w, "seats").profile.seats[seat].keys.as_ref().unwrap());
+    let req = pqtlsn_crypto::hex(req);
+    std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("jorts-"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .map(|text| text.lines().filter(|l| l.starts_with("endorse ") && l.split(' ').nth(2) == Some(req.as_str())).count())
+        .sum()
+}
+
+/// E2-2's bound at a real seat (`pqtlsn_sol_seat::chain::Sessions`): two provers race through one
+/// seat for one pool request and take its endorsement without committing. The seat endorses one,
+/// with one leaf; the other is refused with the slot its endorsement's commit-by slot names, before
+/// the seat signs. A third prover before that slot is told the same slot (`Outcome::Later`) and
+/// spends nothing; once the window has passed without a commitment, it is admitted and answers.
+#[test]
+fn two_provers_racing_at_one_seat_get_one_endorsement_and_the_loser_comes_back_at_its_slot() {
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let q = question(w.closing, vec![a], true, None);
+    let req = create(w, &q).request;
+    let runs: Vec<_> = [[0xb1u8; 32], [0xb2; 32]]
+        .into_iter()
+        .map(|seed| std::thread::spawn(move || withheld_session(world(), seed, &req, "a", &question(world().closing, vec![a], true, None)).unwrap()))
+        .collect();
+    let ends: Vec<(String, Option<u64>)> = runs.into_iter().map(|h| h.join().unwrap()).collect();
+    let endorsed = ends.iter().filter(|(why, back)| why.contains("withheld") && back.is_none()).count();
+    let backs: Vec<u64> = ends.iter().filter_map(|(_, back)| *back).collect();
+    assert_eq!((endorsed, backs.len()), (1, 1), "one endorsement, one refusal with a slot: {ends:?}");
+    let until = backs[0];
+    let slot = ctx(w, "seats").chain.slot().unwrap();
+    assert!(until > slot, "the slot to come back at is ahead: {until} at {slot}");
+    assert_eq!(leaves_for(w, "a", &req), 1, "one leaf for the race");
+    // Before the slot a third prover is told it, and nothing is spent.
+    match attempt(w, "comeback", &req, &q).unwrap() {
+        Outcome::Later { until: told, why } => assert_eq!(told, until, "{why}"),
+        other => panic!("not told to come back: {other:?}"),
+    }
+    assert_eq!(leaves_for(w, "a", &req), 1);
+    assert_eq!(w.v.data(&req).unwrap()[rq::STATE], rq::OPEN);
+    // The window passes with no commitment: the seat admits the next prover, which answers.
+    w.v.warp(until);
+    let ans = answered(attempt(w, "comeback", &req, &q).unwrap());
+    assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
+    assert_eq!(at32(&w.v.data(&req).unwrap(), rq::SUBMITTER), key(w, "comeback").address());
+    assert_eq!(leaves_for(w, "a", &req), 2, "one more leaf, for the answer");
+}
+
+/// The griefer E2-2 names, against the bound: a fresh key for every session (no failure budget
+/// binds it), each taking the endorsement and never committing, against one pool request at one
+/// seat, coming back exactly at the slot it is told, until the request's deadline. The seat spends
+/// at most `chain::max_endorsements` leaves on it (one per commit window of the request's life,
+/// the last cut at its deadline), every other session refused at its hello.
+#[test]
+fn a_griefer_with_fresh_keys_spends_at_most_one_leaf_per_commit_window() {
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let mut q = question(w.closing, vec![a], true, None);
+    q.deadline_slots = Some(1_000);
+    let req = create(w, &q).request;
+    let d = w.v.data(&req).unwrap();
+    let deadline = u64::from_le_bytes(d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    let (mut endorsed, mut refused, mut first, mut window) = (0usize, 0usize, None, None);
+    for i in 0..64u8 {
+        let slot = ctx(w, "seats").chain.slot().unwrap();
+        let mut seed = [0x5a; 32];
+        seed[..2].copy_from_slice(&[0xc0, i]);
+        let Some((why, back)) = withheld_session(w, seed, &req, "a", &q) else { break };
+        match back {
+            None if why.contains("withheld") => {
+                endorsed += 1;
+                first.get_or_insert(slot);
+            }
+            // The deadline leaves no slot to land in: no endorsement, and the request's life is over.
+            None => break,
+            Some(until) => {
+                refused += 1;
+                window.get_or_insert(until - first.expect("an endorsement before the first refusal"));
+                w.v.warp(until);
+            }
+        }
+    }
+    let (first, window) = (first.unwrap(), window.unwrap());
+    let bound = pqtlsn_sol_seat::chain::max_endorsements(first, deadline, window) as usize;
+    assert_eq!((endorsed, leaves_for(w, "a", &req)), (bound, bound), "the bound, reached, one leaf each: window {window}, life {}", deadline - first);
+    assert!(refused + 1 >= endorsed, "each later session came back when told");
+    assert!(bound <= 1 + (deadline - first) as usize / window as usize);
 }
 
 /// P5: a prover that takes the seat's endorsement and never commits leaves the request open, holds

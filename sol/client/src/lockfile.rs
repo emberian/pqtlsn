@@ -149,38 +149,31 @@ pub fn closure_objection(att: &[u8], lock: &Lock, allow_others: bool) -> Option<
 }
 
 /// What a keeper pays out for one reading an attestation under `lists` counts, the least bounty
-/// that never leaves it out of pocket: its share of the escrow of the batch request it reads in
-/// (`request::escrow_total`, the fees and the builders' shares, at the stock floors
-/// `pqtlsn_sol_wire::fees::Floors` of a checked request of [`crate::cli::sentry::stock_batch`]
-/// readings, the batch a stock seat admits, of [`crate::cli::sentry::VERSION_RESPONSE`] bytes each,
-/// declaring the largest byte limit, asking the crates.io sentry's queries), divided by the
-/// readings. With no prover listed the keeper proves itself (a self
-/// request); with provers listed it names one in a pool request, whose template list is priced
-/// too. The default `--bounty` and `--flag-bounty` of `lockfile attest`.
+/// that never leaves it out of pocket at stock settings: its share of the escrow of the batch it
+/// reads in, by the planner that sizes the batch and the price it offers for it, rounded up. The
+/// batch is [`crate::cli::sentry::stock_batch`] (a stock seat's memory and, with provers listed,
+/// the bond a stock prover posts), the escrow `request::escrow_total` of its fees
+/// ([`crate::cli::sentry::batch_fees`]: what `answer::create` offers, the builders' shares on top).
+/// With no prover listed the keeper proves itself (a self request); with provers listed its pool
+/// request names up to four of them, ranked, and pays a prover's fee and the template list too.
+/// The suite is fixed only when a request is made (the keeper's probe takes the first of
+/// `answer::chain_suites` the server completes), so the bounty is the larger share of the two.
+/// The default `--bounty` and `--flag-bounty` of `lockfile attest`.
 #[must_use]
 pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
     use pqtlsn_sol_wire::account::request as rq;
-    use pqtlsn_sol_wire::fees::{Asked, Floors};
-    let n = crate::cli::sentry::stock_batch();
-    let asked = |template_len| Asked {
-        template_len,
-        checked: true,
-        requests: n as u8,
-        max_records: (3 * n + 2).min(usize::from(rq::LARGEST_RECORDS)) as u16,
-        max_bytes: rq::MAX_BUFFER,
-        // The costlier suite to check: crates.io completes AES-128-GCM too, which its requests then
-        // declare (`answer::chain_suites`), but the bounty is fixed before any request is made, and
-        // never leaves the keeper out of pocket.
-        suite: rq::SUITE_CHACHA20_POLY1305,
-    };
-    let (prover, template_len) = if lists.provers.is_empty() {
-        (0, 0)
-    } else {
-        let len = n * (pqtlsn_registry_sentry::MAX_REQUEST + 8);
-        (Floors::PROVER.floor(asked(len)).total, len)
-    };
-    let seat = Floors::SEAT.floor(asked(template_len)).total;
-    rq::escrow_total(prover, seat).map_or(u64::MAX, |t| t.div_ceil(n as u64))
+    let listed = !lists.provers.is_empty();
+    crate::answer::chain_suites(true)
+        .iter()
+        .map(|cs| {
+            let suite = pqtlsn_wire::table::Suite::from_id(cs.id()).expect("a suite the table knows");
+            let (p, requests, n) = crate::cli::sentry::stock_batch(suite, listed);
+            let (seat, prover) = crate::cli::sentry::batch_fees(&p, &requests[..n], &[pqtlsn_sol_wire::fees::Floors::SEAT], listed)
+                .expect("a stock batch is priced");
+            rq::escrow_total(prover.map_or(0, |f| f.total), seat.total).map_or(u64::MAX, |t| t.div_ceil(n as u64))
+        })
+        .max()
+        .unwrap_or(u64::MAX)
 }
 
 /// `Create`'s terms.
@@ -511,40 +504,38 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
         assert_eq!(batches.iter().map(|b| b[0] as usize).sum::<usize>(), 2);
     }
 
-    /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
-    /// default: its share of one checked batch request of 12 readings (the batch a stock seat admits,
-    /// `cli::sentry::stock_batch`), declaring ChaCha20-Poly1305, each term of the floor written out
-    /// here (the checked session, 11 more requests, the 31 records beyond the allowance checked,
-    /// the 57 started KiB beyond it of the largest limit and its crossing record, their traffic and
-    /// opening), with the builders' 5%: at the stock floors 654.885 DREGG proving itself, 54.57375
-    /// a reading; with a prover named, the prover's fee and the template list's 7 started KiB too,
-    /// 1,409.52 DREGG, 117.46 a reading.
+    /// The default bounty is what the keeper pays for the reading, so a keeper at stock settings
+    /// never loses by default, by construction: for each suite its request may declare, the batch
+    /// the keeper's planner asks (`cli::sentry::stock_batch`: the seat's memory and, with provers
+    /// listed, a stock prover's bond) priced as its client offers it (`cli::sentry::batch_fees`),
+    /// the escrow over the readings, rounded up; the larger of the two suites. The figures the CLI
+    /// help and the guide cite, at the stock floors of 2026-12-12: self-proving, the 12-reading
+    /// batch's escrow under ChaCha20-Poly1305, 54.57375 DREGG a reading; listing provers, the
+    /// bond-cut batch's, with the prover's fee and the template list.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
+        use crate::cli::sentry::{batch_fees, stock_batch};
         use pqtlsn_sol_wire::account::request as rq;
-        use pqtlsn_sol_wire::fees::{Floors, ALLOWANCE_KIB, ALLOWANCE_RECORDS, KIB};
-        assert_eq!(crate::cli::sentry::stock_batch(), 12, "the batch a stock seat admits");
-        let n = 12u64;
-        let committed = u64::from(rq::MAX_BUFFER) + u64::from(rq::MAX_RECORD);
-        let (records, kib) = (3 * n + 2, committed.div_ceil(KIB));
-        let floor = |f: Floors, template_len: u64| {
-            let t = f.of_suite(rq::SUITE_CHACHA20_POLY1305);
-            t.checked.max(f.base)
-                + f.per_kb * template_len.div_ceil(KIB)
-                + f.per_request * (n - 1)
-                + t.per_response_record * (records - ALLOWANCE_RECORDS)
-                + t.per_response_kb * (kib - ALLOWANCE_KIB)
+        use pqtlsn_sol_wire::fees::Floors;
+        use pqtlsn_wire::table::Suite;
+        let share = |suite: Suite, listed: bool| {
+            let (p, requests, n) = stock_batch(suite, listed);
+            let (seat, prover) = batch_fees(&p, &requests[..n], &[Floors::SEAT], listed).unwrap();
+            let escrow = rq::escrow_total(prover.map_or(0, |f| f.total), seat.total).unwrap();
+            (n, escrow, escrow.div_ceil(n as u64))
         };
-        let share = |prover, seat| rq::escrow_total(prover, seat).unwrap().div_ceil(n);
-        let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };
-        assert_eq!(default_bounty(&open), share(0, floor(Floors::SEAT, 0)));
-        let named = crate::sentry::Lists { provers: vec![[2; 32]], ..open };
-        let len = n * (pqtlsn_registry_sentry::MAX_REQUEST as u64 + 8);
-        assert_eq!(default_bounty(&named), share(floor(Floors::PROVER, len), floor(Floors::SEAT, len)));
-        assert!(default_bounty(&named) > default_bounty(&crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }));
-        assert_eq!((records - ALLOWANCE_RECORDS, kib - ALLOWANCE_KIB, len.div_ceil(KIB)), (31, 57, 7));
-        let seat_only = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };
-        assert_eq!((default_bounty(&seat_only), default_bounty(&named)), (54_573_750, 117_460_000), "the numbers the CLI help and docs cite");
+        let (open, named) = (crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }, crate::sentry::Lists { provers: vec![[2; 32]], seats: vec![[1; 32]], ..Default::default() });
+        for (lists, listed) in [(&open, false), (&named, true)] {
+            let (aes, chacha) = (share(Suite::Aes128GcmSha256, listed), share(Suite::ChaCha20Poly1305Sha256, listed));
+            assert_eq!(default_bounty(lists), aes.2.max(chacha.2), "the larger share of the two suites");
+            for (n, escrow, _) in [aes, chacha] {
+                assert!(default_bounty(lists) * n as u64 >= escrow, "the bounties of a batch pay its escrow");
+            }
+        }
+        assert!(default_bounty(&named) > default_bounty(&open));
+        let figures = |listed: bool| [Suite::Aes128GcmSha256, Suite::ChaCha20Poly1305Sha256].map(|s| share(s, listed));
+        assert_eq!((figures(false), figures(true)), ([(0, 0, 0); 2], [(0, 0, 0); 2]), "the planner's batches and escrows");
+        assert_eq!((default_bounty(&open), default_bounty(&named)), (0, 0), "the numbers the CLI help and docs cite");
     }
 
     #[test]

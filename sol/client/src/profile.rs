@@ -650,10 +650,11 @@ const fn default_warm_max_request_len() -> usize {
     768
 }
 
-/// Both suites the program opens, AES-128-GCM first (a pool request is checked, and a checked
-/// request declares AES-128-GCM where its server completes it: `answer::chain_suites`).
+/// AES-128-GCM alone: a pool request is checked, and a checked request declares AES-128-GCM where
+/// its server completes it (`answer::chain_suites`), and a stock seat holds one prepared session
+/// for a prover key, so a second suite would only be refused there.
 fn default_warm_suites() -> Vec<WarmSuite> {
-    vec![WarmSuite::Aes128, WarmSuite::Chacha20]
+    vec![WarmSuite::Aes128]
 }
 
 /// A suite of [`ProverWarm::suites`].

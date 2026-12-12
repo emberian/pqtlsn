@@ -1951,7 +1951,7 @@ mod tests {
         let check = |context: [u8; 32], prover: &[u8; 32], proof: [u8; 32]| {
             let mut c = cfg;
             c.context = context;
-            admit_deferred(&notary, &c, &sid, prover, &proof).map(|a| a.is_some())
+            admit_deferred(&notary, &c, &sid, prover, &proof).map(|a| a.is_some()).map_err(|r| r.verdict.name.as_bytes())
         };
         assert_eq!(check([8; 32], &key, Ledger::admission(&[8; 32], &sid)), Err(&b"context not open"[..]));
         assert_eq!(check([9; 32], &key, Ledger::admission(&[9; 32], &[0x52; 32])), Err(&b"admission not proven"[..]), "another session's block");

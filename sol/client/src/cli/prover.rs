@@ -385,21 +385,30 @@ fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (Strin
 }
 
 /// A request this prover tried: at which of its attempts ([`rq::ATTEMPT`]), its own failures,
-/// when it may try again, when it last did, and the request's deadline (after which it is
-/// forgotten).
+/// when it may try again, when it last did, the request's deadline (after which it is forgotten),
+/// and the slot a seat said it serves the request again from, if one refused it so.
 struct Tried {
     attempt: u32,
     failures: u32,
     next: Instant,
     last: Instant,
     deadline: u64,
+    /// The slot from which a seat that refused the last try serves the request again
+    /// ([`answer::Outcome::Later`]): that seat's endorsement of another session was outstanding.
+    /// The request is tried again from it, and the refusal is not one of this prover's failures.
+    back_at: Option<u64>,
 }
 
 impl Tried {
-    /// Whether to try the request again at its attempt `attempt`: a later attempt than the one
-    /// tried (the request was reopened) is new work.
-    fn again(&self, attempt: u32) -> bool {
-        attempt != self.attempt || (self.failures < MAX_ATTEMPTS && Instant::now() >= self.next)
+    /// Whether to try the request again at its attempt `attempt`, the cluster at `slot`: a later
+    /// attempt than the one tried (the request was reopened) is new work; a request a seat said to
+    /// come back to at a slot waits for that slot instead of [`RETRY`].
+    fn again(&self, attempt: u32, slot: u64) -> bool {
+        attempt != self.attempt
+            || match self.back_at {
+                Some(at) => self.failures < MAX_ATTEMPTS && slot >= at,
+                None => self.failures < MAX_ATTEMPTS && Instant::now() >= self.next,
+            }
     }
 }
 
@@ -807,7 +816,7 @@ impl Keeper for Prover<'_> {
                         continue;
                     }
                     let attempt = u32_at(&d, rq::ATTEMPT);
-                    if self.tried.get(&key).is_some_and(|t| !t.again(attempt)) {
+                    if self.tried.get(&key).is_some_and(|t| !t.again(attempt, slot)) {
                         continue;
                     }
                     let template = buffer.as_deref().and_then(|b| rq::request_template(&pqtlsn_crypto::keccak::Keccak256, &key, &d, b));
@@ -927,18 +936,23 @@ impl Keeper for Prover<'_> {
                 // Until it is answered or lost, a failure here gives way to the round's next choice.
                 self.answer_failed = true;
                 let deadline = self.ctx.chain.account(&request)?.map_or(0, |a| u64_at(&a.data, rq::DEADLINE_SLOT));
-                let t = self.tried.entry(request).or_insert(Tried { attempt, failures: 0, next: Instant::now(), last: Instant::now(), deadline });
+                let t = self.tried.entry(request).or_insert(Tried { attempt, failures: 0, next: Instant::now(), last: Instant::now(), deadline, back_at: None });
                 if t.attempt != attempt {
                     (t.attempt, t.failures) = (attempt, 0);
                 }
-                (t.last, t.next) = (Instant::now(), Instant::now() + RETRY);
+                (t.last, t.next, t.back_at) = (Instant::now(), Instant::now() + RETRY, None);
                 let r = self.answer_one(&request, &url, &template, fee, seats, out);
                 self.answer_failed = r.is_err();
                 if let Some(t) = self.tried.get_mut(&request) {
                     // Answered or lost: the attempt is committed, not tried again (a reopened
-                    // request is a later attempt). Failed: again after RETRY, a bounded number of
-                    // times, while it stays open.
-                    t.failures = if r.is_ok() { u32::MAX } else { t.failures.saturating_add(1) };
+                    // request is a later attempt). Told by a seat when to come back: again from
+                    // that slot, not counted as a failure. Failed: again after RETRY, a bounded
+                    // number of times, while it stays open.
+                    t.failures = match (&r, t.back_at) {
+                        (_, Some(_)) => t.failures,
+                        (Ok(_), None) => u32::MAX,
+                        (Err(_), None) => t.failures.saturating_add(1),
+                    };
                 }
                 r
             }
@@ -1009,6 +1023,14 @@ impl Prover<'_> {
                 "lost_to": b58(&by),
                 "line": format!("lost: {} committed it first; this upload closed, nothing else moved", b58(&by)),
             })),
+            // A seat holds its endorsement of another session of the request: tried again from the
+            // slot it named, and the round goes on with its next choice meanwhile.
+            answer::Outcome::Later { until, why } => {
+                if let Some(t) = self.tried.get_mut(request) {
+                    t.back_at = Some(until);
+                }
+                Err(format!("{why}; tried again from slot {until}"))
+            }
             answer::Outcome::Answered(ans) => {
                 // Paid now if the program takes the settlement (an opened answer concludes at once),
                 // unless the last `Open` carried it.
@@ -1283,11 +1305,15 @@ mod tests {
     #[test]
     fn a_failed_request_is_tried_again_a_bounded_number_of_times() {
         let now = Instant::now();
-        let t = |failures: u32, next: Instant| Tried { attempt: 0, failures, next, last: now, deadline: 0 };
-        assert!(t(0, now).again(0) && t(2, now).again(0));
-        assert!(!t(3, now).again(0), "bounded");
-        assert!(!t(0, now + RETRY).again(0), "not before RETRY");
-        assert!(!t(u32::MAX, now).again(0), "answered: not again at this attempt");
-        assert!(t(u32::MAX, now + RETRY).again(1), "reopened: the next attempt is new work");
+        let t = |failures: u32, next: Instant| Tried { attempt: 0, failures, next, last: now, deadline: 0, back_at: None };
+        assert!(t(0, now).again(0, 0) && t(2, now).again(0, 0));
+        assert!(!t(3, now).again(0, 0), "bounded");
+        assert!(!t(0, now + RETRY).again(0, 0), "not before RETRY");
+        assert!(!t(u32::MAX, now).again(0, 0), "answered: not again at this attempt");
+        assert!(t(u32::MAX, now + RETRY).again(1, 0), "reopened: the next attempt is new work");
+        // A seat said when to come back: from that slot, whatever RETRY says, and not before.
+        let told = Tried { back_at: Some(500), ..t(1, now + RETRY) };
+        assert!(!told.again(0, 499) && told.again(0, 500), "from the slot the seat named");
+        assert!(Tried { back_at: Some(500), ..t(0, now) }.again(1, 0), "reopened: at once");
     }
 }

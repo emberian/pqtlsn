@@ -368,6 +368,41 @@ mod imp {
         };
         String::from_utf16_lossy(units)
     }
+
+    /// What the tests read back: whether the DACL of `path` is protected (inherits nothing), and
+    /// each of its entries as (type, flags, mask, SID as text). Read by GetNamedSecurityInfoW, not
+    /// by the code that set it.
+    #[cfg(test)]
+    pub fn dacl(path: &Path) -> io::Result<(bool, Vec<(u8, u8, u32, String)>)> {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
+        let name = wide(path);
+        let (mut dacl, mut sd): (*mut ACL, PSECURITY_DESCRIPTOR) = (null_mut(), null_mut());
+        // SAFETY: as in `others_may_read`.
+        let r = unsafe {
+            GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl, null_mut(), &mut sd)
+        };
+        win32(r)?;
+        let _sd = Local(sd);
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: `sd` is the descriptor just returned; the out-pointers are this frame's.
+        if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entries = Vec::new();
+        if !dacl.is_null() {
+            // SAFETY: a valid ACL inside `sd`; each entry read as in `others_may_read`.
+            for i in 0..unsafe { (*dacl).AceCount } {
+                let mut ace: *mut c_void = null_mut();
+                if unsafe { GetAce(dacl, u32::from(i), &mut ace) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let a = ace.cast::<ACCESS_ALLOWED_ACE>();
+                let (header, mask, sid) = unsafe { ((*a).Header, (*a).Mask, std::ptr::addr_of_mut!((*a).SidStart).cast::<c_void>()) };
+                entries.push((header.AceType, header.AceFlags, mask, sid_text(sid)));
+            }
+        }
+        Ok((control & SE_DACL_PROTECTED != 0, entries))
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -448,5 +483,92 @@ mod tests {
         assert_eq!(others_may_read(&p).unwrap(), None);
         assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Windows: what the files and directories carry, read back from the system, against the
+    /// user `whoami` names (not the token this crate reads), and against what `icacls` grants.
+    #[cfg(windows)]
+    mod windows {
+        use super::super::{create_dir_all, imp::dacl, open, others_may_read, Access, Create};
+        use super::dir;
+        use std::path::Path;
+
+        /// The SID of the user running the tests, as `whoami /user` prints it.
+        fn whoami() -> String {
+            let o = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout);
+            let sid = text.trim().rsplit(',').next().unwrap().trim_matches('"').to_string();
+            assert!(sid.starts_with("S-1-"), "whoami printed {text:?}");
+            sid
+        }
+
+        fn grant(path: &Path, sid: &str) {
+            let s = std::process::Command::new("icacls").arg(path).args(["/grant", &format!("*{sid}:(R)")]).status().unwrap();
+            assert!(s.success(), "icacls /grant {sid} on {}", path.display());
+        }
+
+        const ALLOWED: u8 = 0; // ACCESS_ALLOWED_ACE_TYPE
+        const INHERIT: u8 = 0x1 | 0x2; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        const INHERITED: u8 = 0x10; // INHERITED_ACE
+        const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+
+        #[test]
+        fn a_new_file_grants_this_user_alone_and_inherits_nothing() {
+            let d = dir("acl-new");
+            let p = d.join("seed");
+            open(&p, Create::New, Access::Write).unwrap();
+            assert_eq!(dacl(&p).unwrap(), (true, vec![(ALLOWED, 0, FILE_ALL_ACCESS, whoami())]));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn what_is_made_in_an_owner_only_directory_inherits_this_user_alone() {
+            let d = dir("acl-dir");
+            assert_eq!(dacl(&d).unwrap(), (true, vec![(ALLOWED, INHERIT, FILE_ALL_ACCESS, whoami())]));
+            // Made by the standard library, with no DACL of its own: the directory's is inherited.
+            let p = d.join("journal");
+            std::fs::write(&p, b"x").unwrap();
+            let (protected, entries) = dacl(&p).unwrap();
+            assert!(!protected);
+            assert_eq!(entries, vec![(ALLOWED, INHERITED, FILE_ALL_ACCESS, whoami())]);
+            assert_eq!(others_may_read(&p).unwrap(), None);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn a_file_users_or_everyone_may_read_is_named_and_narrowed_when_kept() {
+            // A directory of the standard library's: what it inherits from the temporary directory.
+            let d = std::env::temp_dir().join(format!("pqtlsn-private-file-acl-wide-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            for (name, sid) in [("users", "S-1-5-32-545"), ("everyone", "S-1-1-0")] {
+                let p = d.join(name);
+                std::fs::write(&p, b"kept").unwrap();
+                grant(&p, sid);
+                let why = others_may_read(&p).unwrap().unwrap_or_else(|| panic!("{sid} may read {}", p.display()));
+                assert!(why.contains(sid) && why.contains("icacls"), "{why}");
+                drop(open(&p, Create::Keep, Access::ReadAppend).unwrap());
+                assert_eq!(others_may_read(&p).unwrap(), None);
+                assert_eq!(dacl(&p).unwrap(), (true, vec![(ALLOWED, 0, FILE_ALL_ACCESS, whoami())]));
+                assert_eq!(std::fs::read(&p).unwrap(), b"kept");
+            }
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        #[test]
+        fn a_file_held_open_elsewhere_is_still_narrowed() {
+            let d = std::env::temp_dir().join(format!("pqtlsn-private-file-acl-held-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            create_dir_all(&d).unwrap();
+            let p = d.join("journal");
+            std::fs::write(&p, b"a\n").unwrap();
+            grant(&p, "S-1-5-32-545");
+            // A reader's handle (the standard library shares read, write and delete).
+            let reader = std::fs::File::open(&p).unwrap();
+            drop(open(&p, Create::Keep, Access::ReadAppend).unwrap());
+            drop(reader);
+            assert_eq!(dacl(&p).unwrap(), (true, vec![(ALLOWED, 0, FILE_ALL_ACCESS, whoami())]));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 }

@@ -235,7 +235,7 @@ max_mb          = 4096      # memory of the held and preparing sessions together
 max_request_len = 768       # the longest request record a held session covers; a longer one runs cold
 requests        = [1]       # the counts of requests it prepares for
 group           = "hybrid"  # its key shares' group: hybrid (X25519MLKEM768), pure (MLKEM1024), mlkem768
-suites          = ["aes128", "chacha20"]  # its sessions' suites, held in this order
+suites          = ["aes128"]  # its sessions' suites, held in this order; add "chacha20" where seats hold two for you
 ```
 
 With each seat the pool holds a later suite only while every earlier one is held, one preparation with a seat at a

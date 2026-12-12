@@ -313,7 +313,7 @@ struct Charging(LedgerSeat);
 const SUBMITTER: [u8; 32] = [0x5b; 32];
 
 impl pqtlsn_mpc::release::DeferredSeat for Charging {
-    fn admit(&self, a: &pqtlsn_mpc::release::Admission<'_>) -> Result<(Box<dyn pqtlsn_mpc::release::SeatHold>, Option<[u8; 32]>), Verdict> {
+    fn admit(&self, a: &pqtlsn_mpc::release::Admission<'_>) -> Result<(Box<dyn pqtlsn_mpc::release::SeatHold>, Option<[u8; 32]>), pqtlsn_mpc::release::Refusal> {
         self.0.admit(a).map(|(hold, _)| (hold, Some(SUBMITTER)))
     }
     fn prepares_for(&self, k: &[u8; 32]) -> Option<bool> {

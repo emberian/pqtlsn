@@ -839,6 +839,24 @@ pub fn batch_size(p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request],
     Ok(None)
 }
 
+/// The fees of the request reading `requests` as a keeper asks them, the server probed `p`, as
+/// `answer::create` offers them when none is named ([`answer::default_fees`] of `seat_floors`, a
+/// prover's floor too for a pool request): [`answer::asked`] of its template list (a pool request
+/// carries one; a self-proving request none), the probe's check, the limits it declares for that
+/// many and the probe's suite. The one price a keeper's batch has: the bond a listed prover posts
+/// for it ([`PoolBond::bond`]) and the default bounty (`lockfile::default_bounty`) are of these.
+pub fn batch_fees(
+    p: &answer::Probe,
+    requests: &[pqtlsn_cli::notarize::Request],
+    seat_floors: &[pqtlsn_sol_wire::fees::Floors],
+    pool: bool,
+) -> Res<(pqtlsn_sol_wire::fees::Floor, Option<pqtlsn_sol_wire::fees::Floor>)> {
+    let template_len = if pool { pqtlsn_cli::notarize::Request::templates(requests)?.0.len() } else { 0 };
+    let n = u8::try_from(requests.len()).map_err(|_| "more requests than a request lists")?;
+    let asked = answer::asked(template_len, p.check(), n, p.limits_for(requests.len()), p.suite);
+    Ok(answer::default_fees(seat_floors, pool, asked))
+}
+
 /// What a pool batch must stay within for the provers it lists to commit it: the bond a committing
 /// prover posts under the check is the seat fee and its builders' share (`rq::bond`), and a prover
 /// refuses a request whose bond is above its `max_bond` (`cli::prover::servable`), however good
@@ -861,10 +879,7 @@ impl PoolBond {
     /// seat fee the one the client offers, and that fee's builders' share
     /// ([`answer::pool_bond`]).
     pub fn bond(&self, p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request]) -> Res<u64> {
-        let (encoded, _, _) = pqtlsn_cli::notarize::Request::templates(requests)?;
-        let n = u8::try_from(requests.len()).map_err(|_| "more requests than a request lists")?;
-        let asked = answer::asked(encoded.len(), p.check(), n, p.limits_for(requests.len()), p.suite);
-        Ok(answer::pool_bond(answer::default_fees(&self.seat_floors, true, asked).0.total))
+        Ok(answer::pool_bond(batch_fees(p, requests, &self.seat_floors, true)?.0.total))
     }
 
     /// The terms a batch of a keeper proved by `who` asks of `seats` stays within: none when it
@@ -913,17 +928,23 @@ pub fn version_probe_default() -> answer::Probe {
     }
 }
 
-/// The smallest batch a keeper asks of a stock seat: [`batch_size`] at
-/// [`pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB`] for readings of the longest crate name and
-/// version a sentry takes, under [`version_probe_default`]; 12. What a default bounty is priced at
-/// (`lockfile::default_bounty`): a keeper's outlay per reading is its batch's escrow over its
-/// readings, the most at the smallest batch.
+/// The batch a keeper at stock settings asks for readings of the longest crate name and version a
+/// sentry takes, under [`version_probe_default`] declaring `suite`: [`batch_size`] at a stock seat's
+/// [`pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB`] and, for a keeper that lists provers
+/// (`listed`), the bond a stock prover posts at most ([`crate::profile::default_max_bond`], stock
+/// seat floors): the probe, the readings (the batch is their first `n`) and `n`. Self-proving, 12
+/// under either suite; listing provers, 10 under AES-128-GCM (the bond cuts it) and 9 under
+/// ChaCha20-Poly1305. A keeper's outlay per reading is its batch's escrow over its readings, the most
+/// at the smallest batch: what a default bounty is priced at (`lockfile::default_bounty`).
 #[must_use]
-pub fn stock_batch() -> usize {
+pub fn stock_batch(suite: pqtlsn_wire::table::Suite, listed: bool) -> (answer::Probe, Vec<pqtlsn_cli::notarize::Request>, usize) {
     let url = format!("https://crates.io/api/v1/crates/{}/{}", "a".repeat(A::MAX_CRATE), "1".repeat(A::MAX_VERSION));
     let requests = vec![pqtlsn_cli::notarize::Request::get(&url).expect("a crates.io URL"); pqtlsn_tls::request::MAX_REQUESTS];
     let stock = usize::try_from(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB).unwrap_or(usize::MAX) << 20;
-    batch_size(&version_probe_default(), &requests, stock, None).ok().flatten().expect("a stock seat admits a crates.io reading")
+    let p = answer::Probe { suite, ..version_probe_default() };
+    let bond = listed.then(|| PoolBond { seat_floors: vec![pqtlsn_sol_wire::fees::Floors::SEAT], max_bond: crate::profile::default_max_bond() });
+    let n = batch_size(&p, &requests, stock, bond.as_ref()).ok().flatten().expect("a stock seat admits a crates.io reading");
+    (p, requests, n)
 }
 
 /// `--seat-memory-mib`: the budget a keeper sizes its batches by for a seat whose budget it does not
@@ -1743,7 +1764,7 @@ mod tests {
         let one = session_memory(&cfg(1));
         assert_eq!(super::batch_size(&p, &requests, one, None).unwrap(), Some(1));
         assert_eq!(super::batch_size(&p, &requests, one - 1, None).unwrap(), None);
-        assert_eq!(super::stock_batch(), 12, "readings of the longest names a sentry takes: still 12 at a stock seat");
+        assert_eq!(super::stock_batch(p.suite, false).2, 12, "readings of the longest names a sentry takes: still 12 at a stock seat");
         // The session the keeper runs is the one the request declares: its count and limits.
         assert_eq!((cfg(12).requests, cfg(12).max_response_records, cfg(12).max_response_bytes), (12, 38, 54 * 1024));
     }

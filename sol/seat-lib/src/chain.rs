@@ -761,18 +761,21 @@ impl Sessions {
 
 /// The most endorsements a seat makes for one attempt of one request whose first endorsement is at
 /// finalized slot `first` and whose deadline is `deadline`, when no commitment lands and every
-/// response is `records_len` bytes ([`Sessions`]): each endorsement's commit-by slot is
-/// `min(f + commit_window(records_len), deadline)` for the finalized slot f it is signed at, the next
-/// comes only at a finalized slot at or past it, and none is signed once the commit-by slot would be
-/// the deadline with no slot left to land in ([`commit_by`]).
+/// commit window is `window` slots ([`commit_window`] of the response, [`Sessions`]): each
+/// endorsement's commit-by slot is `min(f + window, deadline)` for the finalized slot f it is signed
+/// at, the next comes only at a finalized slot at or past it, and none is signed once that slot
+/// would leave no slot past the finalized lag to land in ([`commit_by`]).
 #[must_use]
-pub fn max_endorsements(first: u64, deadline: u64, records_len: usize) -> u64 {
+pub fn max_endorsements(first: u64, deadline: u64, window: u64) -> u64 {
     let (mut f, mut n) = (first, 0);
-    while let Ok(by) = commit_by(f, deadline, records_len) {
+    loop {
+        let by = f.saturating_add(window).min(deadline);
+        if !lands_before(f, 0, by) {
+            return n;
+        }
         n += 1;
         f = by;
     }
-    n
 }
 
 /// One session's place in [`Sessions`]: freed when its hold endorses or drops.
@@ -969,7 +972,6 @@ fn session_fits(reg: &Registration, cfg: &pqtlsn_mpc::session::Config, template:
 
 const NOT_A_REQUEST: &str = "the session's request is not a request account of the program";
 
-
 /// One admitted chain-ordered session at a [`ChainSeat`].
 pub(crate) struct ChainHold {
     seat: ChainSeat,
@@ -1009,7 +1011,15 @@ pub(crate) struct ChainHold {
 }
 
 impl ChainHold {
-    fn new(seat: ChainSeat, request: [u8; 32], admitted: Registration, submitter: [u8; 32], link_key: Vec<u8>, slot: Option<Slot>, extra_bits: u8) -> Self {
+    fn new(
+        seat: ChainSeat,
+        request: [u8; 32],
+        admitted: Registration,
+        submitter: [u8; 32],
+        link_key: Vec<u8>,
+        slot: Option<Slot>,
+        extra_bits: u8,
+    ) -> Self {
         Self {
             seat,
             request,
@@ -4488,7 +4498,9 @@ mod tests {
         let ctx = |request: [u8; 32], submitter: [u8; 32]| session_context(&cluster, &request, &submitter, &SEAT);
         let admit_with = |s: &ChainSeat, proof: &[u8], context: [u8; 32], prover: &[u8; 32], cfg: Config| {
             let c = Config { context, ..cfg };
-            s.admit(&Admission { cfg: &c, sid: &sid, prover_key: prover, seat_key: LINK, proof }).map(|(_, charged)| charged).map_err(|v| v.verdict.name)
+            s.admit(&Admission { cfg: &c, sid: &sid, prover_key: prover, seat_key: LINK, proof })
+                .map(|(_, charged)| charged)
+                .map_err(|v| v.verdict.name)
         };
         let admit = |s: &ChainSeat, request: [u8; 32], seed: &[u8; 32]| {
             let sub = solana_address(seed);
@@ -4628,7 +4640,9 @@ mod tests {
             let sub = solana_address(&seed);
             let c = Config { context: session_context(&chain.cluster, &request, &sub, &SEAT), ..cfg };
             let block = Block { request, submitter: sub, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
-            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|(h, _)| h).map_err(|v| v.verdict.name)
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block })
+                .map(|(h, _)| h)
+                .map_err(|v| v.verdict.name)
         };
         let sitters: Vec<_> = (0..MAX_SESSIONS_PER_REQUEST as u8).map(|i| admit(ACCT, [0x20 + i; 32]).unwrap()).collect();
         assert_eq!(seat.sessions.running(&ACCT), MAX_SESSIONS_PER_REQUEST);
@@ -4669,7 +4683,7 @@ mod tests {
         use pqtlsn_mpc::release::{Admission, DeferredSeat};
         use pqtlsn_mpc::session::{Config, Mode};
         use pqtlsn_sol_wire::context::Admission as Block;
-        const SEAT2: [u8; 32] = [0x5e; 32];
+        const SEAT2: [u8; 32] = [0x5d; 32];
         let dir = std::env::temp_dir().join(format!("pqtlsn-bound-{}-{:x}", std::process::id(), pqtlsn_crypto::rng::os_seed()[0]));
         std::fs::create_dir_all(&dir).unwrap();
         let key = jorts_seat();
@@ -4762,7 +4776,7 @@ mod tests {
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
         runs_registered(&mut cfg);
         cfg.release = pqtlsn_wire::table::Release::Deferred;
-        let bound = max_endorsements(START, deadline, 22);
+        let bound = max_endorsements(START, deadline, commit_window(22));
         assert_eq!(bound, 4, "three whole windows and one cut at the deadline");
         let (before, mut refused, mut endorsed) = (key.remaining(), 0, 0);
         for i in 0..200u32 {
@@ -4775,12 +4789,14 @@ mod tests {
             let c = Config { context: session_context(&chain.cluster, &[0x0d; 32], &sub, &SEAT), ..cfg };
             let block = Block { request: [0x0d; 32], submitter: sub, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
             match seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }) {
-                Ok((mut h, _)) => match h.endorse(&message_for(seed[0], &[0x0d; 32], &sub, pqtlsn_mpc::session::Engine::Authenticated), &records(), &MASKED) {
-                    Ok(_) => endorsed += 1,
-                    Err(MpcError::RefusedUntil { .. }) => panic!("a lone session is never refused at its endorsement"),
-                    // The deadline leaves no slot to land in: no endorsement, no leaf.
-                    Err(_) => {}
-                },
+                Ok((mut h, _)) => {
+                    match h.endorse(&message_for(seed[0], &[0x0d; 32], &sub, pqtlsn_mpc::session::Engine::Authenticated), &records(), &MASKED) {
+                        Ok(_) => endorsed += 1,
+                        Err(MpcError::RefusedUntil { .. }) => panic!("a lone session is never refused at its endorsement"),
+                        // The deadline leaves no slot to land in: no endorsement, no leaf.
+                        Err(_) => {}
+                    }
+                }
                 Err(Refusal { until: Some(until), .. }) => {
                     refused += 1;
                     // The griefer comes back exactly when told, at once.
@@ -5069,7 +5085,7 @@ mod tests {
             (Config { max_response_len: good.max_response_len + 1, ..good }, "more relay memory than the limits need"),
             (Config { max_response_records: u32::MAX, max_response_bytes: u32::MAX, ..good }, "no limit"),
         ] {
-            assert_eq!(admit(c).err().map(|v| v.name), Some("limits not the request's"), "{what}");
+            assert_eq!(admit(c).err().map(|v| v.verdict.name), Some("limits not the request's"), "{what}");
         }
         let mut hold = admit(good).expect("the configured session");
         assert!(hold.request(&good, &[0x44; 32], 3).is_err(), "three request records for a list of four");

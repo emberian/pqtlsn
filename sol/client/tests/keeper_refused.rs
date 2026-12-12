@@ -346,7 +346,8 @@ fn request_create_declares_the_suite_named_or_refuses_it() {
     let create = |port: u16, extra: &[&str]| -> Res<Address> {
         let url = format!("https://{}:{}/v1/owner", support::HOST, port);
         let to = format!("127.0.0.1:{port}");
-        let mut args = vec!["pqtlsn-sol", "request", "create", &url, "--connect-to", &to, "--pointer", "/data/owner", "--seat", "busy", "--check", "tags"];
+        let mut args =
+            vec!["pqtlsn-sol", "request", "create", &url, "--connect-to", &to, "--pointer", "/data/owner", "--seat", "busy", "--check", "tags"];
         args.extend_from_slice(extra);
         let c = <cli::Cli as clap::Parser>::try_parse_from(args).unwrap();
         let cli::Cmd::Request(cmd) = c.cmd else { unreachable!() };
