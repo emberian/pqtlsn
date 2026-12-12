@@ -14,6 +14,7 @@ fn image_dir() -> PathBuf {
 
 const DEVNET_IMAGE: &str = "e093b1b8af90d8ad21ab88692a22b78ae8f2cd5d1fdda4ff71bad6e7cc2580e5";
 const PUBLIC_IMAGE: &str = "6f96088cefebe1ce26bd2131928a70eca3afa21f829c353732a7872d7db674c8";
+const MAINNET_IMAGE: &str = "e94dfabae4cec8512b3b95d9ab280f98d9160819d4091e6679bb503ddfd0ad11";
 const C4_F21E: &str = "4b804665513c118e154d351f96d043bb78837b21c2a0f1eb6350f2a7340979c4";
 const C4_8FD7: &str = "4b2fa09feed8ea84e87361155ad7aebff43024d1fb1c169f6716ff5b813ff22e";
 const C3_F21E: &str = "c650051e98b170cf1a0620c308d2aa6f82c0e45f6e985c9cbc84efd415be6542";
@@ -22,7 +23,14 @@ const C3_F21E: &str = "c650051e98b170cf1a0620c308d2aa6f82c0e45f6e985c9cbc84efd41
 fn the_published_releases_check_from_their_evidence() {
     let r = Releases::load(&image_dir().join("RELEASES.json")).unwrap();
     let images: Vec<(String, String)> = r.images.iter().map(|i| (i.deployment.clone(), hex(&i.image))).collect();
-    assert_eq!(images, [("devnet".to_string(), DEVNET_IMAGE.to_string()), ("devnet-public".to_string(), PUBLIC_IMAGE.to_string())]);
+    assert_eq!(
+        images,
+        [
+            ("devnet".to_string(), DEVNET_IMAGE.to_string()),
+            ("devnet-public".to_string(), PUBLIC_IMAGE.to_string()),
+            ("devnet-mainnet".to_string(), MAINNET_IMAGE.to_string())
+        ]
+    );
     let platforms: Vec<(&str, String, u8, u32)> = r.platforms.iter().map(|p| (p.name.as_str(), hex(&p.platform), p.tcb_status, p.tcb_eval)).collect();
     assert_eq!(
         platforms,

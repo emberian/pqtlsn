@@ -266,6 +266,8 @@ pub struct KeepList {
     #[command(flatten)]
     pub memory: SeatMemory,
     #[command(flatten)]
+    pub bond: ProverMaxBond,
+    #[command(flatten)]
     pub keep: KeepArgs,
 }
 
@@ -348,7 +350,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
                     _ => return Err(format!("--list {} line {n}: `crate version`, not {line:?}", a.list.display())),
                 }
             }
-            keeper::run(&mut ListKeeper { ctx: &ctx, sentry: s, seat, list, budgets: Budgets::new(a.memory) }, &a.keep, out)
+            keeper::run(&mut ListKeeper { ctx: &ctx, sentry: s, seat, list, budgets: Budgets::new(a.memory), max_bond: a.bond.get() }, &a.keep, out)
         }
     }
 }
@@ -620,30 +622,42 @@ impl Sentry {
     }
 
     /// How many of `names` (crates.io readings, in order) the next session of this sentry's keeper
-    /// asks of a seat admitting `budget` bytes ([`batch_size`] under the registry's probe), and at
-    /// most `most` (what the seats asked take now, [`Budgets::most`]; at least one).
-    pub fn batch_size(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, most: usize, out: &Out) -> Res<usize> {
+    /// asks of a seat admitting `budget` bytes, within `bond` for a pool request ([`batch_size`]
+    /// under the registry's probe), and at most `most` (what the seats asked take now,
+    /// [`Budgets::most`]; at least one).
+    pub fn batch_size(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, most: usize, bond: Option<&PoolBond>, out: &Out) -> Res<usize> {
         let Some(first) = names.first() else { return Ok(0) };
         let p = self.version_probe(ctx, first, out)?;
         let requests = self.version_requests(names)?;
-        batch_size(&p, &requests, budget)?.map(|n| n.min(most.max(1))).ok_or_else(|| {
-            format!(
+        if let Some(n) = batch_size(&p, &requests, budget, bond)? {
+            return Ok(n.min(most.max(1)));
+        }
+        let booked = answer::booking(&requests[..1], p.limits_for(1), p.check(), p.suite)?;
+        Err(match bond {
+            Some(b) if booked <= budget => format!(
+                "a pool request reading {} {} alone offers a seat fee whose bond is {} DREGG, more than the {} DREGG the provers it lists post (--prover-max-bond)",
+                first.0,
+                first.1,
+                crate::out::dregg(b.bond(&p, &requests[..1])?),
+                crate::out::dregg(b.max_bond)
+            ),
+            _ => format!(
                 "a session reading {} {} books {} MiB, more than the {} MiB of the seat asked (--seat-memory-mib, or the profile's serve.memory_budget_mb for it)",
                 first.0,
                 first.1,
-                answer::booking(&requests[..1], p.limits_for(1), p.check(), p.suite).unwrap_or(0) >> 20,
+                booked >> 20,
                 budget >> 20
-            )
+            ),
         })
     }
 
     /// `names` cut into the batches [`Self::batch_size`] makes, in order, for a seat admitting
-    /// `budget` bytes, at most `most` readings each.
-    pub fn batches(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, most: usize, out: &Out) -> Res<Vec<Range<usize>>> {
+    /// `budget` bytes, at most `most` readings each, each within `bond` for a pool request.
+    pub fn batches(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, most: usize, bond: Option<&PoolBond>, out: &Out) -> Res<Vec<Range<usize>>> {
         let mut at = 0;
         let mut out_batches = Vec::new();
         while at < names.len() {
-            let n = self.batch_size(ctx, &names[at..], budget, most, out)?;
+            let n = self.batch_size(ctx, &names[at..], budget, most, bond, out)?;
             out_batches.push(at..at + n);
             at += n;
         }
@@ -654,9 +668,19 @@ impl Sentry {
     /// holds open ([`Held`], of `held`) one batch, as that request asks it, so the keeper answers it
     /// again rather than paying for another ([`keep_batch`]); the readings between those runs cut
     /// as [`Self::batches`] cuts them.
-    pub fn plan(&self, ctx: &Ctx, names: &[(String, String)], held: &[Held], budget: usize, most: usize, out: &Out) -> Res<Vec<Range<usize>>> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan(
+        &self,
+        ctx: &Ctx,
+        names: &[(String, String)],
+        held: &[Held],
+        budget: usize,
+        most: usize,
+        bond: Option<&PoolBond>,
+        out: &Out,
+    ) -> Res<Vec<Range<usize>>> {
         plan(names.len(), held, &|r| self.list_template(&names[r]), &mut |r: Range<usize>| {
-            Ok(self.batches(ctx, &names[r.clone()], budget, most, out)?.into_iter().map(|b| r.start + b.start..r.start + b.end).collect())
+            Ok(self.batches(ctx, &names[r.clone()], budget, most, bond, out)?.into_iter().map(|b| r.start + b.start..r.start + b.end).collect())
         })
     }
 
@@ -791,16 +815,78 @@ pub fn checksum_batch(per_response: usize) -> usize {
 /// `budget` bytes, the server probed `p`: at most [`checksum_batch`] of the bytes a response took in
 /// the probe (as many as the largest response limit holds), and of those the most whose session the
 /// seat takes ([`answer::booking`] under the probe's check and the limits it declares for that
-/// many, [`answer::Probe::limits_for`]: the seat's own rule). Of crates.io's version documents, 12
-/// at a stock seat's 4,096 MiB, and 21 at 6,144 MiB. `None` when not even one fits.
-pub fn batch_size(p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request], budget: usize) -> Res<Option<usize>> {
+/// many, [`answer::Probe::limits_for`]: the seat's own rule) and, for a pool request (`bond`), whose
+/// bond a prover it lists posts ([`PoolBond`]). Of crates.io's version documents, 12 at a stock
+/// seat's 4,096 MiB, and 21 at 6,144 MiB, self-proving. `None` when not even one fits.
+pub fn batch_size(p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request], budget: usize, bond: Option<&PoolBond>) -> Res<Option<usize>> {
     let most = checksum_batch(p.bytes.div_ceil(p.responses.max(1))).min(requests.len());
     for n in (1..=most).rev() {
-        if answer::booking(&requests[..n], p.limits_for(n), p.check(), p.suite)? <= budget {
+        if answer::booking(&requests[..n], p.limits_for(n), p.check(), p.suite)? <= budget
+            && bond.map_or(Ok(true), |b| b.bond(p, &requests[..n]).map(|x| x <= b.max_bond))?
+        {
             return Ok(Some(n));
         }
     }
     Ok(None)
+}
+
+/// What a pool batch must stay within for the provers it lists to commit it: the bond a committing
+/// prover posts under the check is the seat fee and its builders' share (`rq::bond`), and a prover
+/// refuses a request whose bond is above its `max_bond` (`cli::prover::servable`), however good
+/// its prover fee. A keeper that lists provers sizes its batches by the bond they post as well as
+/// by the seat's memory; one that proves its own readings posts none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolBond {
+    /// The floors of the seats the request lists: the seat fee the keeper's client offers is the
+    /// highest of them (`answer::default_fees`).
+    pub seat_floors: Vec<pqtlsn_sol_wire::fees::Floors>,
+    /// The largest bond the listed provers post (`--prover-max-bond`, a stock prover's
+    /// `max_bond` by default).
+    pub max_bond: u64,
+}
+
+impl PoolBond {
+    /// The bond a prover posts with its `Commit` of the pool request reading `requests` as the
+    /// keeper asks them: the template list it carries, the probe's check, the limits it declares
+    /// for that many and the probe's suite ([`answer::asked`], as `answer::create` prices it), its
+    /// seat fee the one the client offers, and that fee's builders' share
+    /// (`rq::bond_of_seat_fee`).
+    pub fn bond(&self, p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request]) -> Res<u64> {
+        let (encoded, _, _) = pqtlsn_cli::notarize::Request::templates(requests)?;
+        let n = u8::try_from(requests.len()).map_err(|_| "more requests than a request lists")?;
+        let asked = answer::asked(encoded.len(), p.check(), n, p.limits_for(requests.len()), p.suite);
+        Ok(rq::bond_of_seat_fee(answer::default_fees(&self.seat_floors, true, asked).0.total))
+    }
+
+    /// The terms a batch of a keeper proved by `who` asks of `seats` stays within: none when it
+    /// proves its own readings, else the seats' floors as this profile knows them and `max_bond`.
+    #[must_use]
+    pub fn of(ctx: &Ctx, who: &Proving, seats: &[Address], max_bond: u64) -> Option<Self> {
+        match who {
+            Proving::Myself => None,
+            Proving::Listed(_) => Some(Self { seat_floors: answer::seat_floors(ctx, seats), max_bond }),
+        }
+    }
+}
+
+/// `--prover-max-bond`: the bond a keeper assumes the provers it lists post at most.
+#[derive(clap::Args, Clone, Copy, Debug)]
+pub struct ProverMaxBond {
+    /// The largest bond (DREGG) the provers a keeper's pool request lists post with a commitment:
+    /// a batch whose seat fee and its builders' share exceed it is one none of them commits, so
+    /// the keeper asks fewer readings in it. Default: a stock prover's `max_bond`. A keeper that
+    /// proves its own readings posts no bond, and sizes its batches by the seat's memory alone.
+    #[arg(long, value_parser = crate::out::parse_dregg)]
+    pub prover_max_bond: Option<u64>,
+}
+
+impl ProverMaxBond {
+    /// The bond assumed: as given, else a stock prover's `max_bond`
+    /// ([`crate::profile::default_max_bond`]).
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.prover_max_bond.unwrap_or(crate::profile::default_max_bond())
+    }
 }
 
 /// The probe a keeper's crates.io readings are sized by where none of its own says otherwise: two
@@ -828,7 +914,7 @@ pub fn stock_batch() -> usize {
     let url = format!("https://crates.io/api/v1/crates/{}/{}", "a".repeat(A::MAX_CRATE), "1".repeat(A::MAX_VERSION));
     let requests = vec![pqtlsn_cli::notarize::Request::get(&url).expect("a crates.io URL"); pqtlsn_tls::request::MAX_REQUESTS];
     let stock = usize::try_from(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB).unwrap_or(usize::MAX) << 20;
-    batch_size(&version_probe_default(), &requests, stock).ok().flatten().expect("a stock seat admits a crates.io reading")
+    batch_size(&version_probe_default(), &requests, stock, None).ok().flatten().expect("a stock seat admits a crates.io reading")
 }
 
 /// `--seat-memory-mib`: the budget a keeper sizes its batches by for a seat whose budget it does not
@@ -1319,6 +1405,8 @@ struct ListKeeper<'a> {
     seat: Option<Address>,
     list: Vec<(String, String)>,
     budgets: Budgets,
+    /// The bond the provers its pool requests list post at most ([`ProverMaxBond`]).
+    max_bond: u64,
 }
 
 impl ListKeeper<'_> {
@@ -1346,8 +1434,12 @@ impl Keeper for ListKeeper<'_> {
         }
         let seats = self.seats()?;
         let (budget, most) = (self.budgets.least(self.ctx, &seats), self.budgets.most(&seats));
+        // Proved by this key, or by the provers the sentry lists (whichever of them `work` names,
+        // the same lists decide which): a pool batch is sized by their bond too.
+        let who = crate::sentry::proving(&self.ctx.keypair()?.address(), &[self.sentry.lists().flat().accept()], &|_: &Address| None)?;
+        let bond = PoolBond::of(self.ctx, &who, &seats, self.max_bond);
         let held = held_all(self.ctx)?;
-        Ok(self.sentry.plan(self.ctx, &self.list, &held, budget, most, out)?.into_iter().map(|r| self.list[r].to_vec()).collect())
+        Ok(self.sentry.plan(self.ctx, &self.list, &held, budget, most, bond.as_ref(), out)?.into_iter().map(|r| self.list[r].to_vec()).collect())
     }
 
     fn label(&self, names: &Vec<(String, String)>) -> String {
@@ -1419,7 +1511,8 @@ pub fn keep_batch(
     let now = Instant::now();
     let seats = budgets.asking(ctx, &listed, batch.booked, held.is_none().then_some(batch.readings), now);
     if seats.is_empty() {
-        let waits: Vec<String> = listed.iter().filter_map(|s| budgets.waiting(s, now).map(|d| format!("seat {} for {} s more", b58(s), d.as_secs().max(1)))).collect();
+        let waits: Vec<String> =
+            listed.iter().filter_map(|s| budgets.waiting(s, now).map(|d| format!("seat {} for {} s more", b58(s), d.as_secs().max(1)))).collect();
         if !listed.is_empty() && waits.len() == listed.len() {
             let mut row = json!({"line": format!("backing off ({}): it refused a session at its session cap or memory budget", waits.join(", ")), "skipped": true});
             if let Some(h) = &held {
@@ -1718,7 +1811,8 @@ mod tests {
             (t[0], t[1]) = (r.start as u8, r.end as u8);
             Ok(t)
         };
-        let mut cut = |r: Range<usize>| -> crate::profile::Res<Vec<Range<usize>>> { Ok(r.clone().step_by(4).map(|a| a..(a + 4).min(r.end)).collect()) };
+        let mut cut =
+            |r: Range<usize>| -> crate::profile::Res<Vec<Range<usize>>> { Ok(r.clone().step_by(4).map(|a| a..(a + 4).min(r.end)).collect()) };
         let at = |a: usize, b: usize| template(a..b).unwrap();
         assert_eq!(super::plan(10, &[], &template, &mut cut).unwrap(), vec![0..4, 4..8, 8..10], "none held: cut afresh");
         assert_eq!(super::plan(12, &[held(6, at(2, 8))], &template, &mut cut).unwrap(), vec![0..2, 2..8, 8..12], "the held run, as it was asked");

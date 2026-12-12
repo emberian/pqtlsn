@@ -7,7 +7,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 use pqtlsn_cli::keys::{new_seed, notary_key, parse_pin, read_seed};
 use pqtlsn_cli::links::{read_roster, DirectArgs, WssFlags};
 use pqtlsn_cli::notarize::{
-    notarize, parse_https_url, probe, render, write_receipt, EngineChoice, GroupChoice, Notary, Options, Request, SuiteChoice,
+    notarize, parse_https_url, parse_port, probe, render, write_receipt, EngineChoice, GroupChoice, Notary, Options, Request, SuiteChoice,
 };
 use pqtlsn_cli::{daemon, verify};
 use pqtlsn_mpc::receipt::Receipt;
@@ -502,7 +502,7 @@ fn verify_cmd(a: &VerifyArgs, out: &Out) -> Result<(), String> {
 
 fn probe_cmd(host: &str, out: &Out) -> Result<(), String> {
     let (name, port) = match host.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') => (h.to_string(), p.parse::<u16>().map_err(|_| format!("{host}: the port is not a number"))?),
+        Some((h, p)) if !h.contains(':') => (h.to_string(), parse_port(p).map_err(|e| format!("{host}: {e}"))?),
         _ => (host.to_string(), 443),
     };
     if name.is_empty() {
@@ -703,8 +703,9 @@ mod tests {
     }
 
     /// Audit N24: flags that would mean nothing are refused: a browser-seat wait for another
-    /// notary, `--json` on a command with no end, zero sessions; and `--body -` writes exactly the
-    /// body's bytes (checked in `verify_cmd`).
+    /// notary, `--json` on a command with no end, zero sessions. That `verify --body -` writes the
+    /// summary and then exactly the body's bytes is checked by sol/client/tests/day_one.sh step (a),
+    /// which compares that stream with the file-mode summary and body of the same receipt.
     #[test]
     fn flags_that_mean_nothing_are_refused() {
         let cli = |args: &[&str]| super::Cli::try_parse_from([&["pqtlsn"][..], args].concat()).unwrap();

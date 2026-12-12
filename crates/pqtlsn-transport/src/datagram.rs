@@ -39,9 +39,9 @@ pub struct Udp {
 impl Udp {
     pub fn new(sock: UdpSocket) -> io::Result<Self> {
         widen_buffers(&sock);
-        // `recv` waits in poll(2); this only bounds a read after a readiness that vanished (a
-        // datagram dropped for a bad checksum after poll reported it, see select(2) BUGS).
-        #[cfg(unix)]
+        // `recv` waits in poll(2) (WSAPoll on Windows); this only bounds a read after a readiness
+        // that vanished (a datagram dropped for a bad checksum after poll reported it, see
+        // select(2) BUGS).
         sock.set_read_timeout(Some(Duration::from_millis(5)))?;
         let local = sock.local_addr()?;
         let (any, target_ip) = match local.ip() {
@@ -77,8 +77,8 @@ impl Datagrams for Udp {
     fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<Option<(usize, SocketAddr)>> {
         // Wait in poll(2), whose timeout is a high-resolution timer. SO_RCVTIMEO is counted in
         // scheduler ticks on Linux (4 ms at HZ=250): a 1 ms wait for QUIC's next paced packet
-        // became 4 to 8 ms, and paced sending ran at a few hundred packets a second.
-        #[cfg(unix)]
+        // became 4 to 8 ms, and paced sending ran at a few hundred packets a second. On Windows
+        // this is WSAPoll, whose timeout is whole milliseconds (rounded up).
         {
             use rustix::event::{poll, PollFd, PollFlags, Timespec};
             let t = Timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
@@ -89,8 +89,6 @@ impl Datagrams for Udp {
                 Err(e) => return Err(e.into()),
             }
         }
-        #[cfg(not(unix))]
-        self.sock.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
         match self.sock.recv_from(buf) {
             Ok((_, src)) if src == self.waker_addr => {
                 self.pending.store(false, Ordering::Release);
@@ -115,19 +113,14 @@ impl Datagrams for Udp {
 }
 
 fn widen_buffers(sock: &UdpSocket) {
-    #[cfg(unix)]
-    {
-        for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4] {
-            if rustix::net::sockopt::set_socket_recv_buffer_size(sock, size).is_ok() {
-                break;
-            }
-        }
-        for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4] {
-            if rustix::net::sockopt::set_socket_send_buffer_size(sock, size).is_ok() {
-                break;
-            }
+    for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4] {
+        if rustix::net::sockopt::set_socket_recv_buffer_size(sock, size).is_ok() {
+            break;
         }
     }
-    #[cfg(not(unix))]
-    let _ = sock;
+    for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4] {
+        if rustix::net::sockopt::set_socket_send_buffer_size(sock, size).is_ok() {
+            break;
+        }
+    }
 }

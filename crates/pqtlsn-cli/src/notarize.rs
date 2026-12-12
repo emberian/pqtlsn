@@ -139,19 +139,18 @@ pub fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
     if authority.is_empty() || authority.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
         return Err("invalid URL authority".into());
     }
-    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p != 0).ok_or("invalid HTTPS port");
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let (addr, after) = v6.split_once(']').ok_or("an IPv6 literal's bracket is not closed")?;
         let addr = addr.parse::<std::net::Ipv6Addr>().map_err(|_| "not an IPv6 address in the brackets (a zone is not accepted)")?;
         let port = match after {
             "" => 443,
-            _ => port(after.strip_prefix(':').ok_or("invalid URL authority")?)?,
+            _ => parse_port(after.strip_prefix(':').ok_or("invalid URL authority")?)?,
         };
         (addr.to_string(), port)
     } else if authority.matches(':').count() > 1 {
         return Err("an IPv6 literal goes in brackets: https://[2001:db8::1]/".into());
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h.to_string(), port(p)?)
+        (h.to_string(), parse_port(p)?)
     } else {
         (authority.to_string(), 443)
     };
@@ -159,6 +158,17 @@ pub fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
         return Err("empty URL host".into());
     }
     Ok(HttpsUrl { host, port, path: path.to_string(), pin: Vec::new() })
+}
+
+/// A port as written after the host: 1 to 65535 in canonical decimal (no sign, no leading zero),
+/// the escrow page's rule (`parseUrl` in sol/apps/lib/escrow.js), so `:08443` is refused on both
+/// sides rather than read as 8443 here alone.
+pub fn parse_port(p: &str) -> Result<u16, String> {
+    let canonical = p.as_bytes().first().is_some_and(|b| (b'1'..=b'9').contains(b)) && p.bytes().all(|b| b.is_ascii_digit());
+    canonical
+        .then(|| p.parse::<u16>().ok())
+        .flatten()
+        .ok_or_else(|| format!("invalid HTTPS port {p:?}: a decimal 1 to 65535 with no sign or leading zero"))
 }
 
 /// One `--header` argument: `Name: value`, or `@FILE`, a file holding that one line (curl's

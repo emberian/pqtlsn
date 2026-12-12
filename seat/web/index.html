@@ -14,7 +14,7 @@
   :root { color-scheme: light dark; --bg: #fff; --field: #fbfbfa; --button: #efefec; --edge: #8a8a8a; --focus: #1a5fb4; }
   @media (prefers-color-scheme: dark) { :root { --bg: #121212; --field: #1d1d1d; --button: #2a2a2a; --edge: #6e6e6e; --focus: #8ab4f8; } }
   body { background: var(--bg); color: var(--fg); }
-  input, select, textarea, button { color: var(--fg); background-color: var(--field); border: 1px solid var(--edge); border-radius: 2px; }
+  input, select, textarea, button { font: inherit; max-width: 100%; color: var(--fg); background-color: var(--field); border: 1px solid var(--edge); border-radius: 2px; }
   button { background-color: var(--button); cursor: pointer; } button:hover:not(:disabled) { border-color: var(--fg); }
   input::placeholder, textarea::placeholder { color: var(--dim); opacity: 1; }
   input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }

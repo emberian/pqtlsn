@@ -25,7 +25,9 @@ import PqTlsn.Circuit.Text
 
 /-! The axioms of every theorem `EmitCircuits.lean` names beside an emitted circuit or program
 (expected: at most `propext`, `Classical.choice`, `Quot.sound`). Printed on every build and
-checked by `ci/lean_axioms.py`, which also requires every theorem the emitter names to be here. -/
+checked by `ci/lean_axioms.py`, which also requires every theorem the emitter names to be here.
+The last lines are declarations `README.md` and `docs/DESIGN.md` cite that the emitter does not
+name (`ci/lean_citations.py` requires every cited name to be printed here or in the games' file). -/
 
 #print axioms PqTlsn.Circuit.Agree.differ_eval
 #print axioms PqTlsn.Circuit.Aes.cipher_circuit_eval
@@ -76,3 +78,4 @@ checked by `ci/lean_axioms.py`, which also requires every theorem the emitter na
 #print axioms PqTlsn.Circuit.Stages384.app384_eval
 #print axioms PqTlsn.Circuit.Stages384.hs384_eval
 #print axioms PqTlsn.Circuit.Stages384.keyUpdate384_eval
+#print axioms PqTlsn.Spec.Gf128.ghashV_eq_ghash

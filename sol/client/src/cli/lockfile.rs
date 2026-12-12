@@ -17,8 +17,8 @@
 //! `--subject` is always the attested program.
 
 use crate::cli::sentry::{
-    batch_label, held_all, keep_batch, print_lists, read_batch, read_checksums, response_at, seat_or_only, send, AcceptArgs, After, Budgets,
-    Held, KeptBatch, Read, SeatMemory, Sentry, Which,
+    batch_label, held_all, keep_batch, print_lists, read_batch, read_checksums, response_at, seat_or_only, send, AcceptArgs, After, Budgets, Held,
+    KeptBatch, PoolBond, ProverMaxBond, Read, SeatMemory, Sentry, Which,
 };
 use crate::ctx::{App, Ctx, Global};
 use crate::keeper::{self, KeepArgs, Keeper};
@@ -175,6 +175,8 @@ pub struct KeepWanted {
     #[command(flatten)]
     pub memory: SeatMemory,
     #[command(flatten)]
+    pub bond: ProverMaxBond,
+    #[command(flatten)]
     pub keep: KeepArgs,
 }
 
@@ -246,7 +248,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         Cmd::Keep(a) => {
             let subject = a.subject.as_deref().map(|s| crate::net::addr("--subject", s)).transpose()?;
             let seat = a.seat.as_deref().map(|n| ctx.seat(n).map(|x| x.0)).transpose()?;
-            keeper::run(&mut WantedKeeper { w: &w, seat, subject, forever: a.forever, budgets: Budgets::new(a.memory) }, &a.keep, out)
+            keeper::run(&mut WantedKeeper { w: &w, seat, subject, forever: a.forever, budgets: Budgets::new(a.memory), max_bond: a.bond.get() }, &a.keep, out)
         }
         Cmd::Watch(a) => w.watch(&a, out),
         Cmd::Flag(a) => w.flag(&a, out),
@@ -845,6 +847,8 @@ struct WantedKeeper<'a, 'b> {
     subject: Option<Address>,
     forever: bool,
     budgets: Budgets,
+    /// The bond the provers its pool requests list post at most ([`ProverMaxBond`]).
+    max_bond: u64,
 }
 
 /// The seats a reading of attestation bytes `d` by `sentry` that excludes `exclude` is asked of
@@ -922,17 +926,28 @@ impl Keeper for WantedKeeper<'_, '_> {
             }
         }
         // Each cut for the seats it would ask: by their budgets, at most what a seat that refused as
-        // busy takes now, and around the runs this key's open requests still read (each answered
-        // again, not paid for twice).
+        // busy takes now, within the bond of the provers a pool request lists (a keeper proving its
+        // own readings posts none), and around the runs this key's open requests still read (each
+        // answered again, not paid for twice). A group that cannot fit one reading is said, and the
+        // other groups are read.
         let mut out_batches = Vec::new();
         for b in batches {
             let sentry = Sentry::at(ctx, self.w.sentries, b[0].sentry)?;
             let d = self.w.attestation(&b[0].attestation)?;
             let seats = seats_to_ask(ctx, self.seat, &d, &sentry, &b[0].exclude)?;
             let (budget, most) = (self.budgets.least(ctx, &seats), self.budgets.most(&seats));
+            let who = crate::sentry::proving(&me, &[View(&d).accept(), sentry.lists().flat().accept()], &|_: &Address| None)?;
+            let bond = PoolBond::of(ctx, &who, &seats, self.max_bond);
             let names: Vec<(String, String)> = b.iter().map(|e| (e.krate.clone(), e.version.clone())).collect();
+            let cut = match sentry.plan(ctx, &names, &held, budget, most, bond.as_ref(), out) {
+                Ok(cut) => cut,
+                Err(why) => {
+                    out.note(format!("attestation {}: {} not asked now: {why}", b58(&b[0].attestation), batch_label(&names)));
+                    continue;
+                }
+            };
             let mut b = b.into_iter();
-            for r in sentry.plan(ctx, &names, &held, budget, most, out)? {
+            for r in cut {
                 out_batches.push(b.by_ref().take(r.len()).collect());
             }
         }

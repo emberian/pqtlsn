@@ -776,10 +776,11 @@ const fn default_direct_wait_s() -> u64 {
 /// The default `max_bond`: the bond (a seat fee and its 5% builders' share) of a stock seat's floor
 /// for the longest checked template with the default limits declaring ChaCha20-Poly1305 (395.64 DREGG), so the stock daemon
 /// serves every such request a client prices for stock seats; an honest prover's bond comes back
-/// on every outcome but FAULTED.
-const fn default_max_bond() -> u64 {
-    let longest = Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, ..Asked::plain(true) }).total;
-    longest + rq::builder_share(longest)
+/// on every outcome but FAULTED. What a keeper assumes of the provers it lists unless told more
+/// (`--prover-max-bond`, `cli::sentry::BatchSizing`).
+#[must_use]
+pub const fn default_max_bond() -> u64 {
+    rq::bond_of_seat_fee(Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, ..Asked::plain(true) }).total)
 }
 
 fn default_poll_s() -> u64 {

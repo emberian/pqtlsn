@@ -72,10 +72,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig, ServerConnection};
 use rustls::sign::CertifiedKey;
 use rustls::StreamOwned;
+use rustix::fd::{AsFd, BorrowedFd};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::net::UnixStream;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, RwLock};
@@ -502,15 +501,20 @@ fn handshake(
 /// How long the I/O thread sleeps in `poll` at most (the permit's expiry is checked this often).
 const POLL: Duration = Duration::from_millis(500);
 
-/// Wakes the I/O thread: one byte into a socketpair (dropped if one is already waiting).
-fn waker() -> io::Result<(UnixStream, Box<dyn Fn() + Send + Sync>)> {
-    let (tx, rx) = UnixStream::pair()?;
-    tx.set_nonblocking(true)?;
+/// Wakes the I/O thread: a one-byte datagram that a loopback UDP socket sends to itself (dropped
+/// when the socket's buffer is full, so a byte is already waiting). The socket is connected to its
+/// own address, so it takes datagrams from no other; a datagram socket rather than a socketpair
+/// because Windows has none, and the I/O thread polls it beside the connection's socket either way.
+fn waker() -> io::Result<(UdpSocket, Box<dyn Fn() + Send + Sync>)> {
+    let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    rx.connect(rx.local_addr()?)?;
     rx.set_nonblocking(true)?;
+    let tx = rx.try_clone()?;
+    tx.set_nonblocking(true)?;
     Ok((
         rx,
         Box::new(move || {
-            let _ = (&tx).write(&[0]);
+            let _ = tx.send(&[0]);
         }),
     ))
 }
@@ -520,7 +524,7 @@ fn waker() -> io::Result<(UnixStream, Box<dyn Fn() + Send + Sync>)> {
 /// reader thread gives the same guarantee: two peers sending large flights at once cannot
 /// deadlock). A holding pipe ([`Buffers::hold`]) reads the socket only while it has room for a
 /// whole message, so TCP's flow control holds a peer that sends faster than the link is read.
-fn io_loop(mut ws: WebSocket<Stream>, pipe: Arc<Pipe>, permit: Permit, wake_rx: UnixStream) {
+fn io_loop(mut ws: WebSocket<Stream>, pipe: Arc<Pipe>, permit: Permit, wake_rx: UdpSocket) {
     let mut backlog = 0usize;
     let mut want_write;
     let ws_backlog = pipe.buffers().ws_backlog;
@@ -594,7 +598,7 @@ fn io_loop(mut ws: WebSocket<Stream>, pipe: Arc<Pipe>, permit: Permit, wake_rx: 
         }
         wait(ws.get_ref().sock().tcp.as_fd(), wake_rx.as_fd(), room, want_write, POLL);
         let mut sink = [0u8; 64];
-        while matches!((&wake_rx).read(&mut sink), Ok(n) if n > 0) {}
+        while wake_rx.recv(&mut sink).is_ok() {}
     }
 }
 

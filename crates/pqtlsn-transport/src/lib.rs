@@ -28,7 +28,6 @@ pub mod portmap;
 pub mod registration;
 pub mod relay;
 pub mod trace;
-#[cfg(unix)]
 pub mod wss;
 pub mod wt;
 

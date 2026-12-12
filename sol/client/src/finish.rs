@@ -26,7 +26,7 @@ use crate::out::{b58, Out};
 use crate::profile::Res;
 use pqtlsn_sol_seat::opening;
 use pqtlsn_sol_seat::soltx::{Address, Instruction, Keypair};
-use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::account::{pays_seat, request as rq};
 use std::time::{Duration, Instant};
 
 /// Whose interest the request is followed for.
@@ -106,18 +106,18 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
     }
     match role {
         Role::Seat => match state {
-            // Without the response check NO_ANSWER pays the seat nothing (`sol/program`, `settle`).
-            rq::NO_ANSWER if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS == 0 => Chore::Done,
-            // A sealed answer is concluded by the release itself: settled at once.
-            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::SEALED => Chore::Settle,
-            // Released and not yet opened to its end: only an opened outcome pays the seat, so it
-            // opens (its daemon after the prover had its turn, `seat_host::settle_round`); past
-            // the open grace a settlement pays it nothing, and the prover and requester settle.
-            rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Done,
-            rq::RELEASED => Chore::Open,
-            // Its release may still be landing until the release window ends; after it, nothing is
-            // owed to it.
+            // Released and not yet opened to its end: settling it unopened pays the seat nothing,
+            // only an opened outcome may, so it opens (its daemon after the prover had its turn,
+            // `seat_host::settle_round`) until the open grace ends.
+            rq::RELEASED if slot <= release_end.saturating_add(rq::OPEN_GRACE) => Chore::Open,
+            // Its release may still be landing until the release window ends.
             rq::COMMITTED if slot <= release_end => Chore::Wait,
+            // Otherwise it settles exactly what pays it (`pays_seat`, the program's own rule): a
+            // concluded outcome but NO_ANSWER without the response check and INCOMPLETE (a sealed
+            // answer is concluded by the release itself). The rest, a release unopened past the
+            // grace and a commitment unreleased, are the prover's to settle (its bond) or the
+            // requester's (its escrow).
+            _ if pays_seat(d, state) == Some(true) => Chore::Settle,
             _ => Chore::Done,
         },
         // Not committed by this key (open, or another key's commitment won): only an upload of its
@@ -796,6 +796,27 @@ mod tests {
         assert_eq!(chore(Role::Prover, &ME, None, 0, true), CloseBuffer);
         assert_eq!(chore(Role::Prover, &ME, None, 0, false), Done);
         assert_eq!(chore(Role::Seat, &ME, None, 0, false), Done);
+    }
+
+    /// A checked batch that ended short of its responses (NO_ANSWER, INCOMPLETE) pays the seat
+    /// nothing (`pays_seat`, as `payout` pays it): its settlement is the prover's, for its bond, and
+    /// the seat's daemon does not volunteer it. The control: an ordinary checked NO_ANSWER pays the
+    /// seat, which settles it.
+    #[test]
+    fn a_checked_incomplete_batch_is_the_provers_settlement_for_its_bond() {
+        let mut d = request(rq::NO_ANSWER);
+        d[rq::CHECK] = rq::CHECK_TAGS | rq::CHECK_CLOSE;
+        d[rq::N_REQUESTS] = 2;
+        d[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&100u64.to_le_bytes());
+        d[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&5u64.to_le_bytes());
+        d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&rq::INCOMPLETE.to_le_bytes());
+        assert_eq!(pqtlsn_sol_wire::account::payout(&d, rq::NO_ANSWER).map(|p| p.seat), Some(0));
+        assert_eq!(chore(Role::Seat, &[2; 32], Some(&d), 500, false), Chore::Done);
+        assert_eq!(chore(Role::Prover, &ME, Some(&d), 500, false), Chore::Settle);
+        d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&(0x100u32 | 7).to_le_bytes());
+        assert_eq!(pqtlsn_sol_wire::account::payout(&d, rq::NO_ANSWER).map(|p| p.seat), Some(100));
+        assert_eq!(chore(Role::Seat, &[2; 32], Some(&d), 500, false), Chore::Settle);
+        assert_eq!(chore(Role::Prover, &ME, Some(&d), 500, false), Chore::Settle);
     }
 
     /// `settles_from` is the last slot the program refuses a settlement in: one slot later the

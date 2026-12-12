@@ -14,15 +14,16 @@ import { money, tokens, clock, h } from "./ui.js";
  *  stay up", and the keeper). They change when devnet is redeployed; the page is republished then. */
 export const SERVICES = {
   devnet: {
-    // The bb2 seat: serves any host (its `serve.servers` unset), at the stock seat fees (67 DREGG,
-    // 91 under the check). Run by the project (ember's machine).
-    seat: "ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL",
+    // The bb2 seat: serves any host (its `serve.servers` unset), at the stock seat fees (67 DREGG;
+    // under the check 108 for ChaCha20-Poly1305, 86 for AES-128-GCM). Run by the project (ember's machine).
+    seat: "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY",
     seatTcp: "2.31.77.40:47910",
     // null: any host.
     seatServers: null,
-    // The pool prover daemon on bb2: answers and commits pool requests naming it (or no prover) for
-    // api.kraken.com, api.npmjs.org, crates.io, api.osv.dev and pq.cloudflareresearch.com through the
-    // bb2 seat, at the stock prover fees (69 DREGG, 93 under the check), with a session prepared ahead.
+    // The pool prover daemon on bb2: answers and commits pool requests naming it (or no prover) for any
+    // server its seats serve, through the bb2 seat or the attested seat on Google Cloud, at the stock prover
+    // fees (69 DREGG; under the check 110 for ChaCha20-Poly1305, 88 for AES-128-GCM), with a session
+    // prepared ahead with each.
     prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn",
     // That prover's endpoint for seats in browser tabs (`[prover.direct]`, docs/RUNNING_A_PROVER.md):
     // { registrations: { <epoch>: "<link>", ... } }, the links `pqtlsn-sol prover registration
@@ -50,12 +51,12 @@ export const SERVICES = {
     keeper: "8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU",
     // The crates.io sentry's admin (the deployer): the sentry is ["sentry", admin].
     sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
-    osvSentry: "3CBkpgD2NKXEob7Yd5GGQZ7gJPhRKUmY2kNUsV9XQnMU",
+    osvSentry: "FhSXcwV3XZGG6FQDpSkvNXu7n7KAB5EpEyyAfiCv3vrm",
     // The builders' wallet these devnet builds pay (SOL_PQTLSN_BUILDER).
     builder: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
     // The test-DREGG drip (sol/apps/drip.mjs on bb2): 0.001 SOL sent to it earns 1,000 test DREGG,
-    // once per wallet. Null until it runs.
-    drip: null,
+    // once per wallet.
+    drip: "FZ48JBFSQAnvpnmsinS2AHbDd8VjEZT4rDrpMsqVzexG",
   },
   mainnet: {},
 };

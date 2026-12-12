@@ -77,3 +77,17 @@ checksum = "ef927ca75afb808a4d64dd374f00a2adf8d0fcff8e7b184af886c3c87ec4a3f3"
 [[package]]
 name = "lockfile-subject"
 version = "0.1.0"
+dependencies = [
+ "cfg-if",
+ "deranged",
+ "log",
+ "num-conv",
+ "pinocchio",
+ "powerfmt",
+ "solana-account-view",
+ "solana-address",
+ "solana-define-syscall",
+ "solana-program-error",
+ "time",
+ "time-core",
+]

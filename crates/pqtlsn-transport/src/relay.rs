@@ -322,11 +322,8 @@ impl Carried {
     pub fn tcp(s: TcpStream) -> Self {
         let _ = s.set_nodelay(true);
         let _ = s.set_nonblocking(false);
-        #[cfg(unix)]
-        {
-            let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&s, TCP_BUF);
-            let _ = rustix::net::sockopt::set_socket_send_buffer_size(&s, TCP_BUF);
-        }
+        let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&s, TCP_BUF);
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&s, TCP_BUF);
         Self::Tcp(s)
     }
 

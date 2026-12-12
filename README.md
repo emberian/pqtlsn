@@ -41,7 +41,7 @@ The notary:
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
 | `pqtlsn-transport`, `pqtlsn-host`, `seat/` | A two-party notary seat in a browser tab: the notary compiled to `wasm32-unknown-unknown` (`seat/wasm`), the host functions a Web Worker supplies (`pqtlsn-host`), and the prover's end of the transports a tab can dial (WebTransport, and WebSocket over TLS where UDP is blocked), and a relay both dial for a prover without a public address: `pqtlsn-transport`) |
 | `lean/` | Lean 4: circuits as XOR-AND rows with theorems that the emitted circuit computes its specification: SHA-256 and SHA-512 compression, Keccak-f[1600], the ChaCha20 block, AES, GF(2^128) multiplication, the rounded ML-KEM decode, the request-tag and response-check verdicts, and the handshake and application-key stages as whole programs that output what RFC 8446 specifies. The Rust side evaluates no gate outside the emitted, pinned artifacts; some stages are whole Lean programs, others are composed in Rust from the emitted circuits, with tests and no theorem about the composition (which are which: "Machine-checked", below) |
-| `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: proofs about the FIPS 203 definitions in `lean/`. Computing on shares is ML-KEM; the decryption-failure probability on shares is bounded; the KEM without the Fujisaki-Okamoto re-encryption, with keys derived as TLS 1.3 derives them, is IND-1CCA in the random-oracle model for `G` and HMAC (`MlKem.tls_real_bound_sha256`: advantage at most `4 (q + 1) · Adv^{IND-CPA}` of an explicit reduction `+ 6 q (q + 1) / 2^256 +` twice a transcript-hash collision); the same with every Derive-Secret of the handshake secret but `"derived"` opened, as the session opens `CHTS` and `SHTS` (`MlKem.tls_open_real_bound_sha256`), and the master secret below it (`MlKem.ms_real_bound_sha256`); HKDF-Extract of `K ‖ ss` is split-key pseudorandom with the X25519 half the RFC 7748 function (`X25519.sk_le_x25519`); the one-query attack on the unbound KEM is an adversary in the same game (`lean-games/README.md`) |
+| `lean-games/` | Lean 4 with Mathlib, separate from `lean/`: proofs about the FIPS 203 definitions in `lean/`. Computing on shares is ML-KEM; the decryption-failure probability on shares is bounded; the KEM without the Fujisaki-Okamoto re-encryption, with keys derived as TLS 1.3 derives them, is IND-1CCA in the random-oracle model for `G` and HMAC (`MlKem.tls_real_bound_sha256`: advantage at most `4 (q + 1) · Adv^{IND-CPA}` of an explicit reduction `+ 6 q (q + 1) / 2^256 +` twice a transcript-hash collision); the same with every Derive-Secret of the handshake secret but `"derived"` opened, as the session opens `CHTS` and `SHTS` (`MlKem.tls_open_real_bound_sha256`), and the master secret below it (`MlKem.ms_real_bound_sha256`); HKDF-Extract of `K ‖ ss` is split-key pseudorandom when `K` is the adversary's and `ss` comes from an abstract secret source (`PqTlsnGames.sk_le`; X25519 is not formalised, so reading the source as X25519 rests on assuming its CDH problem hard); the one-query attack on the unbound KEM is an adversary in the same game (`lean-games/README.md`) |
 | `pqtlsn-cli` | The `pqtlsn` binary and the library under it (`pqtlsn_cli`: the prover's session client, the notary daemon and its TOML configuration, the signer). Commands: `notarize` (the notary in this process, `--notary host:port`, a browser seat over `--notary-webtransport` or `--notary-relay`, or `--quorum T/N --roster FILE`), `verify`, `probe`, `template`, `notary serve` (`--config FILE` or `--ephemeral`), `notary signer`, `notary key`, `relay` (for provers without a public address: browser seats dial it and it splices each to its prover, carrying the sealed session unread) |
 
 sol-pqtlsn (a separate project, below):
@@ -256,17 +256,33 @@ above can require a session to be registered in advance.
   re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust loader
   that reads them (covered by differential tests, not by proof).
   - Whole stages that are Lean programs, with a theorem about the stage's outputs: the handshake for the
-    ML-KEM groups under SHA-256 and SHA-384 and for `X25519MLKEM768` under SHA-256; the application stage; the gated key-schedule stages; the key update; the masked release and
-    pad commitment; the request tag; the response check's verdict stages; the traffic keys of the response
-    check; the Ticket to Hide stages; the response check under `TLS_AES_128_GCM_SHA256`, whose per-record program
-    computes SP 800-38D's tag of the record under the RFC 8446 nonce and compares it with the received tag
-    (`gcm_record_k<K>_g<G>`, theorem `PqTlsn.Circuit.GcmCheck.gcm_record_eval`; the key stage `gcm_key_eval`;
-    GHASH by powers of `H` proved equal to SP 800-38D Algorithm 2 in `PqTlsn.Spec.Gf128Alg.ghashV_eq_ghash`, on
-    `GF(2^128)`'s field laws proved there); the AES-GCM request record's tag (`gcm_tag_k<K>_g<G>`,
-    `gcm_tag_eval`).
+    ML-KEM groups under SHA-256 and SHA-384 (`handshake_eval`, `hs384_eval`) and for `X25519MLKEM768` under
+    SHA-256 and SHA-384 (`hybrid_eval`, `hybrid384_eval`; the X25519 output enters these as additive shares the
+    program sums mod `2^255 - 19`, and the multiplication that makes the shares is Rust); the application stage
+    (`appStage_eval`, `app384_eval`) and its commitment to `SATS` (`satsCommit_eval`); the key update
+    (`keyUpdate_eval`, `keyUpdate384_eval`); the transcript comparison (`differ_eval`); the masked release, the
+    pad commitment and the sealed release's commitment to the masked secret (`mask_eval`, `padCommit_eval`,
+    `maskedCommit_eval`); the request tag's verdict (`PqTlsn.Circuit.RequestTag.reqTag_eval`: the pass bit,
+    and the tag gated by it, for two to five parties); the traffic keys of the response check
+    (`trafficKeys_eval`); the Ticket to Hide stages (`outer_eval`, `inner_eval`).
+  - The response check under `TLS_CHACHA20_POLY1305_SHA256` (`PqTlsn.Circuit.RespCheck`): per record,
+    `respRecord_eval` (the pass bit is `A = r B` and the Poly1305 tag equal to the received one; the other
+    outputs are the seat's combination `Zs`); per segment, `respFold_eval` (one step `Z + μ_i Zs_i mod p` of
+    the fold, once per record of the segment) and `respMac_eval` (one IT-MAC check of the fold); per record,
+    `respGate_eval` (the record's bytes are released only if both bits pass) and, for a 27-byte record,
+    `respKeyUpdate_eval` (the pass bit AND the six inner-plaintext bytes being one `KeyUpdate`). A segment
+    ends after 16 records, after every 27-byte record and at the end of the response. The ladder of powers
+    of `r` and the key block are Rust (below).
+  - The response check under `TLS_AES_128_GCM_SHA256`: its per-record program `gcm_record_k<K>_g<G>` computes
+    SP 800-38D's tag of the record under the RFC 8446 nonce, compares it with the received tag, and opens the
+    record's facts only on a pass (`PqTlsn.Circuit.GcmCheck.gcm_record_eval`); its key stage gives the round
+    keys and the powers of `H` (`gcm_key_eval`); GHASH by powers of `H` equals SP 800-38D's GHASH
+    (`PqTlsn.Spec.Gf128.ghashV_eq_ghash`, in `lean/PqTlsn/Spec/Gf128Alg.lean`, on `GF(2^128)`'s field laws
+    proved there). The record's public layout fed to the program is a Lean definition (`recordInput`); that
+    the Rust builds that layout is tested against AES-GCM, not proved. The AES-GCM request record's tag
+    (`gcm_tag_k<K>_g<G>`) is SP 800-38D's tag given `H` and `E_K(J0)` (`gcm_tag_eval`, `gcm_tag_is_sp800_38d`).
   - Stages composed in Rust from the emitted circuits, checked by tests and not by a theorem about the
-    composition: the `X25519MLKEM768` handshake under SHA-384 (`session/stages.rs`, `handshake_stage`); key
-    generation's noise into additive shares (`keygen_stage`); the ChaCha20 request record, that is its
+    composition: key generation's noise into additive shares (`session/stages.rs`, `keygen_stage`); the ChaCha20 request record, that is its
     keystream, the XOR with the plaintext, the Poly1305 key and its split into shares, and the printable-byte
     check of private bytes (`request_stage`); the AES-GCM request record's keystream, that is its counter
     blocks and the XOR with the plaintext (`aesgcm::request_stage`; its tag is the Lean program above); the
@@ -277,8 +293,8 @@ above can require a session to be registered in advance.
 - `lean-games/` (Mathlib), about the scheme itself: `lean/PqTlsn/Spec/MlKem.lean` is FIPS 203 ML-KEM-768/1024,
   run against the 66 keygen, encapsulation and decapsulation lines of the NIST ACVP file the Rust tests use
   (`cd lean && lake build pqtlsn-mlkem-kat && .lake/build/bin/pqtlsn-mlkem-kat`; CI runs it; 66 cases, 0 failures on 2026-12-11 at `9152265` on a
-  Mac, 45 s), and its NTT
-  is proved a ring isomorphism `R_q ≅ T_q` (`toRq_mul`).
+  Mac, 45 s). Its NTT is invertible (`invNtt_ntt`, `ntt_invNtt`), and `MultiplyNTTs` in the NTT domain is
+  multiplication in `R_q` (`toRq_mul`).
   - Computing on shares is ML-KEM: key generation from additive shares gives the FIPS 203 encapsulation key of
     the summed secret, and decapsulation on shares followed by the rounded decode gives Decaps without the
     re-encryption check whenever no coefficient leaves the rounding margin (`MlKemShares.shares_are_mlkem`,
@@ -293,10 +309,14 @@ above can require a session to be registered in advance.
     advantage of an explicit reduction against K-PKE, plus `6 q (q + 1) / 2^256`, plus twice the probability that
     the adversary's decapsulation query is a transcript-hash collision (`MlKem.tls_real_bound_sha256`; Jiang, Ma
     and Zhang's Theorem 4.1 carried through the two-stage derivation). The X25519 half `ss` may be known to or
-    chosen by the adversary. For the hybrid group the other direction also holds: with `K` known to the
-    adversary and every other Derive-Secret of the same handshake secret opened, the target secret is
-    pseudorandom up to `q` times the probability of computing the X25519 secret from the public shares, plus
-    `q / 2^256` (`sk_le`). The one-query attack on the unbound KEM is an adversary in the same game.
+    chosen by the adversary. For the hybrid group the other direction is proved for an abstract secret source
+    (`PqTlsnGames.sk_le`): with `K` chosen by the adversary and every other Derive-Secret of the same handshake
+    secret opened, the target secret is pseudorandom up to `q` times the probability of computing the
+    source's secret `ss` from its public view, plus `q / 2^256`. With X25519 as the source that probability is
+    a CDH solver's success; X25519 itself is not formalised (below). The one-query attack on a KEM that leaves
+    the ciphertext out of the key derivation wins the same IND-1CCA game against a one-coefficient toy K-PKE
+    with advantage `1/2 - 1/(2|K|)` (`Toy.unbound_attack_advantage`), and gets advantage 0 once the ciphertext
+    is bound in (`Toy.bound_attack_fails`).
   - The handshake secrets opened, as the session opens them: the adversary gets every Derive-Secret of the
     challenge's handshake secret except `dHS = Derive-Secret(HS, "derived", "")`, and a decapsulation query is
     answered with the openings of its own session. `dHS` is pseudorandom: advantage at most `4 (q + 2)` times
@@ -304,12 +324,6 @@ above can require a session to be registered in advance.
     (`MlKem.tls_open_real_bound_sha256`), and so is the master secret `HKDF-Extract(dHS, 0)` and everything the
     key schedule computes from it (`MlKem.ms_real_bound_sha256`: `4 (q + 3) · Adv^{IND-CPA} + (6 (q + 1) (q + 3)
     + q + 3) / 2^256`).
-  - The checks the protocol runs inside the computation are Lean programs with evaluation theorems: the
-    request tag's verdict (`PqTlsn.Circuit.RequestTag.reqTag_eval`: the outputs are the pass bit and the
-    pass bit AND the tag, for two to five parties), the response check's stages (`PqTlsn.Circuit.RespCheck`:
-    `respRecord_eval` per record, `respFold_eval` and `respMac_eval` once per session, `respGate_eval`), the masked release and pad commitment (`mask_eval`,
-    `padCommit_eval`). What they decide about the protocol (that a skewed share can only abort) is argued
-    in `pqtlsn_mpc::reqtag` and `respcheck`, not proved.
 
 ### What the proofs assume, and what is not proved
 
@@ -323,10 +337,12 @@ Every gap in one place. A bound below "machine-checked" holds only under these.
   the adversary is a classical oracle program with `q` queries. The quantum random-oracle bound (Jiang, Ma,
   Zhang, Theorem 4.2) is not proved, so an adversary that queries SHA-3 or HMAC in superposition is outside
   every theorem.
-- **X25519's CDH problem is assumed hard.** X25519 is specified and checked against RFC 7748; the bound for the
-  hybrid group has the success of an explicit CDH solver as a term.
-- **The decryption-failure figures are proved only as worst cases.** `2^-75` (ML-KEM-768) and `2^-94`
-  (ML-KEM-1024) hold for every public matrix. The sharper `2^-143` and `2^-153` of `analysis/decode_failure.py`
+- **X25519 is not formalised, and its CDH problem is assumed hard.** `sk_le` is stated for an abstract secret
+  source, and its predictor term is the probability of computing the source's secret from its public view.
+  Reading that term as a CDH solver's success assumes the source is X25519. The Rust X25519 is tested against
+  RFC 7748's vectors, not proved.
+- **The decryption-failure figures are worst-case upper bounds.** `2^-75` (ML-KEM-768) and `2^-94`
+  (ML-KEM-1024) bound the probability for every public matrix. The sharper `2^-143` and `2^-153` of `analysis/decode_failure.py`
   are estimates. A proof that uses a uniform matrix cannot simply replace `Âᵀy` by a uniform vector: that
   needs `y` to be nonzero in every NTT slot in some coordinate, which fails with probability about
   `128 · q^(-2k)` (`2^-63` for ML-KEM-768, `2^-87` for 1024, itself unproved). That is above the bounds
@@ -339,9 +355,16 @@ Every gap in one place. A bound below "machine-checked" holds only under these.
   The authenticated and asymmetric engines, silent OT (learning parity with noise), the QuickSilver proof
   after the response commitment, the passively secure multiplications of the X25519 and Poly1305 shares, and
   the IT-MAC commitments that check the Poly1305 ones (whose tag stage is the Lean program `req_tag_n<n>`)
-  rest on the cited papers and on tests that remove each check and watch a test fail. The Rust that runs the
-  Lean-emitted circuits, the stages it composes from them ("Machine-checked", above), the emitter that prints
-  them and the loader that reads them are tested, not proved.
+  rest on the cited papers and on tests that remove each check and watch a test fail. The digests those checks
+  compare over vectors of MACs are ParallelHash256 (SP 800-185, `pqtlsn_crypto::parallel_hash`), tested against
+  NIST's samples, not proved. The Rust that runs the Lean-emitted circuits, the stages it composes from them
+  ("Machine-checked", above), the emitter that prints them and the loader that reads them are tested, not proved.
+- **What the request-tag and response checks decide is argued, not proved.** Their stages are Lean programs;
+  that a skewed share can then only abort is argued in `pqtlsn_mpc::reqtag` and `pqtlsn_mpc::respcheck`. For
+  the ChaCha20-Poly1305 response check that argument bounds a pass on a record the server did not send by
+  `(Σ_i (k_i - 1) + N + S) / 2^128 + S / p` for `N` records of `k_i` Poly1305 blocks read in `S` segments,
+  `p = 2^130 - 5`. Under AES-128-GCM no coin is tossed: the verdict is what `gcm_record_eval` states, as far as the engine
+  computes the program faithfully.
 
 ## What is borrowed and what is ours
 
@@ -514,11 +537,13 @@ verified with three signatures against the threshold of two. Bytes are those of 
   engine a full record is one stage and the peak stays below ChaCha20's.
 - A notarized exchange with a valid credential, and so a notarized successful API response, has not been
   run yet.
-- The proved probability that an honest ciphertext fails to decode on shares is `2^-75` for ML-KEM-768 with two
-  parties (`2^-68` with three) and `2^-94` for ML-KEM-1024 (`2^-86` with three), for every public matrix. The
-  rounding widths were chosen from `analysis/decode_failure.py`, which gives `2^-143` and `2^-153` for two
+- For every public matrix, the probability that an honest ciphertext leaves a coefficient inside the rounding
+  margin or decodes a wrong bit on shares is at most `2^-75` for ML-KEM-768 with two parties (`2^-68` with
+  three) and `2^-94` for ML-KEM-1024 (`2^-86` with three) (`DecodeFailure.honest_fail_numbers`). That event
+  also counts a coefficient inside the margin that still decodes correctly, so the bound is an upper bound on a
+  wrong bit and not its probability. The rounding widths were chosen from `analysis/decode_failure.py`, which gives `2^-143` and `2^-153` for two
   parties because it treats the compression errors as independent uniform noise, as FIPS 203's own failure
-  figure does; the proof bounds them in the worst case. A failure makes the session's keys disagree with the
+  figure does; the proof bounds them in the worst case. A wrong bit makes the session's keys disagree with the
   server's and the session fails; the key share is single-use and the security bounds hold for any decryption
   function.
 
@@ -561,10 +586,20 @@ What sol-pqtlsn borrows:
   (CCS 2018), whose contract decrypts after the key is revealed on-chain; Shutter and Ferveo deploy
   ledger-ordered decryption. Ours is that pattern applied to TLS 1.3, with the program checking every
   record's ChaCha20-Poly1305 tag and parsing the response.
-- The seat's on-chain key, Jorts Everyday80, is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023)
-  under a 2^16-leaf Merkle tree (qsag's profile, its tree taller), rated at least 80-bit quantum with 160-bit hashes: below the 192- and
-  256-bit sets NIST SP 800-208 approves. The seat persists the leaf index before an endorsement leaves, as SP
-  800-208 §8.1 asks; the program also refuses a spent leaf and a key it has seen before.
+- The seat's on-chain key, Jorts Everyday80, is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023) with
+  160-bit Keccak-256 truncations under a Merkle tree of `2^16` leaves (qsag's profile, its tree taller). qsag's
+  Lean analysis (`lean/Qsag/Protocol/Signing/JortsKeccakProfiles.lean` in qsag) covers every height up to 32:
+  the classical rating is at least 159 bits, and the key-level QROM forgery advantage is below `2^-80` at
+  `2^37` queries of each kind when each query is charged to the leaf its address names
+  (`ev80_height_classical_159bit_and_qrom_80bit_bounds`, by `keyClassicalAdv_le_total` and
+  `keyQromAdv_le_padded`). That charging is an argument about classical queries; for superposition queries the
+  80-bit figure rests on the standard multi-target argument for addressed hashes, which is not mechanized. The
+  plain union over leaves gives more than `81 - h` bits at `2^37` queries, more than 65 at height 16
+  (`ev80_height_qrom_plain_union_bounds`). The profile is below the 192- and 256-bit sets NIST SP 800-208
+  approves. The seat persists the leaf index before an endorsement leaves, as SP 800-208 §8.1 asks; the program
+  also refuses a spent leaf and a key it has seen before. What it protects today: the seat's endorsement is
+  post-quantum, while the seat's owner, the submitter and the program's upgrade authority are Solana Ed25519
+  keys.
 - On-chain verification of Intel's attestation chain is Automata's (full DCAP on EVM; a Solana DCAP framework
   since 2025-02), and Flashbots' Flashtestations registers a TDX-attested key on EVM as our attested seat
   does. Ours registers a quote in one transaction (the secp256r1 precompile for the quote's own signatures),
@@ -612,11 +647,16 @@ sol-pqtlsn's toolchain (Agave, `cargo-build-sbf`) and its local run are in
 [`ci`](https://github.com/emberian/pqtlsn/actions/workflows/ci.yml) runs on every push to `main`, from a
 clean runner: rustfmt and clippy on both workspaces; the unit tests and the fast integration tests, each
 named in the workflow (ML-KEM against the NIST vectors, TLS wire and signature algorithms, the MPC engine's units, receipts
-and masked release, the seat transports over loopback and a simulated network, the CLI's units, the
-on-chain crypto and extractor differentials); a two-party notarization against an offline server; every
+and masked release, the prepared sessions (`prepared`), one end-to-end session (`aes_gcm`'s
+`aes256_gcm_request_hybrid_group_asymmetric`: an AES-256-GCM request on the `X25519MLKEM768` + SHA-384 handshake
+program, asymmetric engine), the seat transports over loopback and a simulated network, the seat page's scripts
+without a browser, the CLI's units, the on-chain crypto and extractor differentials); that the notary's crates
+reach nothing of sol-pqtlsn (`ci/separation.sh`) and that `docs/COMBINATIONS.md` is what the table prints; a
+two-party notarization against an offline server; the seat's chain side with fault injection; every
 sol-pqtlsn program built for SBF and every LiteSVM test, including in-place upgrades from the previous
 request layout's build; `lake build` of `lean/`, that re-emitted circuits are byte-identical to the
-committed ones, and the Lean FIPS 203 specification against the 66 NIST ACVP lines (`pqtlsn-mlkem-kat`); `lean-games/` with no `sorry` and only the standard axioms; that `docs/LAYOUTS.md` and the
+committed ones, that every Lean name this README, `docs/DESIGN.md` and `lean-games/README.md` cite is a
+declaration an axioms file prints (`ci/lean_citations.py`), and the Lean FIPS 203 specification against the 66 NIST ACVP lines (`pqtlsn-mlkem-kat`); `lean-games/` with no `sorry` and only the standard axioms; that `docs/LAYOUTS.md` and the
 explorer's layouts and fixtures are what the code prints; and, with the wasm built by `seat/build.sh` and
 Playwright's Chromium (pinned by `ci/playwright`), the browser tests of the explorer and the demo pages
 (replaying recorded devnet RPC) and `seat/prove.test.mjs`, with the explorer's wasm parity tests. There a
@@ -624,7 +664,7 @@ missing Playwright or wasm fails the run (`PQTLSN_NO_SKIP`) instead of skipping 
 
 Not run by CI, run by hand on our own machines before a commit lands (and so only as good as that):
 the end-to-end MPC sessions (`pqtlsn-mpc`'s `two_party`, `quorum`, `asymmetric`, `suites`, `security`,
-`malice`, `aes_gcm`, `realistic` and `resumption`, 1 to 7 GB and
+`malice`, `aes_gcm` but the one case above, `realistic` and `resumption`, 1 to 7 GB and
 minutes each, some with `--features fault-injection`) and `pqtlsn-transport`'s whole-session test; the
 seat in a browser tab against a prover; the live-server tests and the pages' live devnet reads and writes; the cross-machine quorum; the devnet runs (`sol/DEVNET.md`); and the release builds
 (`release.yml`, started by hand).

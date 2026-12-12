@@ -56,6 +56,10 @@ cat "$W/a.verify.err" "$W/a.verify"
 expect "$W/a.verify" '^unpinned: api\.kraken\.com at .*chain valid under the Mozilla roots$'
 expect "$W/a.verify.err" 'nothing you trust signed this'
 expect "$W/a.verify" '"unixtime":[0-9]+'
+# The dash stream is the file mode's summary followed by exactly the body's bytes: nothing added,
+# nothing dropped (a field search above would pass with a stray trailing byte).
+"$P" verify "$W/r.pqtlsn" --unpinned --body "$W/a.body" >"$W/a.summary" 2>/dev/null || fail "(a) verify --body FILE"
+cat "$W/a.summary" "$W/a.body" | cmp -s - "$W/a.verify" || fail "(a) verify --body - is not the summary and then the body's bytes"
 # A tampered receipt is refused, and says so with a non-zero exit.
 python3 -I -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[len(b)//2]^=1; open(sys.argv[2],"wb").write(b)' "$W/r.pqtlsn" "$W/bad.pqtlsn"
 if "$P" verify "$W/bad.pqtlsn" --unpinned >"$W/a.bad" 2>&1; then fail "(a) a tampered receipt verified"; fi

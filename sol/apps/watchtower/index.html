@@ -14,7 +14,7 @@
   :root { color-scheme: light dark; --bg: #fff; --field: #fbfbfa; --button: #efefec; --edge: #8a8a8a; --focus: #1a5fb4; }
   @media (prefers-color-scheme: dark) { :root { --bg: #121212; --field: #1d1d1d; --button: #2a2a2a; --edge: #6e6e6e; --focus: #8ab4f8; } }
   body { background: var(--bg); color: var(--fg); }
-  input, select, textarea, button { color: var(--fg); background-color: var(--field); border: 1px solid var(--edge); border-radius: 2px; }
+  input, select, textarea, button { font: inherit; max-width: 100%; color: var(--fg); background-color: var(--field); border: 1px solid var(--edge); border-radius: 2px; }
   button { background-color: var(--button); cursor: pointer; } button:hover:not(:disabled) { border-color: var(--fg); }
   input::placeholder, textarea::placeholder { color: var(--dim); opacity: 1; }
   input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
@@ -38,12 +38,13 @@
   .kv td:first-child { color: var(--dim); white-space: nowrap; width: 11em; }
   @media (max-width: 760px) { input.wide { width: 100%; } .kv td:first-child { white-space: normal; width: 7em; } }
   .addr, .hash, .wrap { word-break: break-all; }
+  .kv td.wrap { word-break: normal; overflow-wrap: anywhere; } .kv .hash, .kv .addr { word-break: break-all; }
   .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .dim { color: var(--dim); }
   .trust { border-left: 3px solid var(--warn); padding: 0.3em 0.7em; background: var(--bg2); margin: 0.6em 0; font-size: 0.9em; }
   .card { border: 1px solid var(--line); padding: 0.5em 0.8em; margin: 0.8em 0; }
   .verdict { font-size: 1.15em; margin: 0.2em 0; } .verdict b { letter-spacing: 0.04em; }
   .flag { border-left: 3px solid var(--warn); padding: 0.2em 0.7em; margin: 0.5em 0; }
-  details.entry { border-bottom: 1px solid var(--line); padding: 0.15em 0; } details.entry > summary { cursor: pointer; list-style-position: outside; }
+  details.entry { border-bottom: 1px solid var(--line); padding: 0.15em 0; } details.entry > summary { cursor: pointer; list-style-position: inside; }
   details.entry[open] { padding-bottom: 0.4em; } details.entry .kv { font-size: 0.9em; }
   .drop { border: 2px dashed var(--line); padding: 1.2em; text-align: center; }
   .drop.over { border-color: var(--ok); }

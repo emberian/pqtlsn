@@ -31,9 +31,11 @@ rcgen = { version = "0.14", default-features = false }
 time = { version = "0.3", default-features = false }
 
 # Socket buffer sizes (a 16 MiB QUIC window overflows the default UDP receive buffer), and `poll`
-# for the UDP driver and the wss I/O thread, without unsafe code here.
-[target.'cfg(unix)'.dependencies]
+# for the UDP driver and the wss I/O thread, without unsafe code here: poll(2) on Unix, WSAPoll on
+# Windows.
 rustix = { version = "1.1", default-features = false, features = ["std", "net", "event"] }
+
+[target.'cfg(unix)'.dependencies]
 # A router port mapping is removed when SIGINT, SIGTERM or SIGHUP ends the process (src/portmap.rs):
 # the signals are taken on a thread of its own, and a second one ends the process at once.
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }

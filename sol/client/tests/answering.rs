@@ -1605,7 +1605,10 @@ fn the_seat_opens_a_release_its_prover_left_unopened_and_is_paid() {
     let seen = settle_round(&sc, &a, &seat_key, 1, &seen, &log);
     assert!(seen.contains(&req) && lines.lock().unwrap().iter().any(|l| l.contains("open_over_budget")), "{:?}", lines.lock().unwrap());
     assert_eq!(w.v.data(&req).unwrap()[rq::STATE], rq::RELEASED, "over its budget the seat sends nothing");
-    assert_eq!(w.v.asked.lock().unwrap().len(), from, "nothing landed");
+    // Nothing of this request landed. The round does settle the seat's other concluded requests,
+    // which the other tests of this binary leave it, so the count is this request's alone.
+    let touching = w.v.asked.lock().unwrap()[from..].iter().filter(|t| t.ixs.iter().any(|i| i.accounts.iter().any(|m| m.address == req))).count();
+    assert_eq!(touching, 0, "nothing of it landed");
     let seen = settle_round(&sc, &a, &seat_key, pqtlsn_sol_client::finish::SEAT_OPEN_LAMPORTS, &seen, &log);
     let d = w.v.data(&req).unwrap();
     assert_eq!(d[rq::STATE], rq::FULFILLED, "{:?}", lines.lock().unwrap());
@@ -2079,7 +2082,7 @@ fn a_keepers_batch_sized_for_a_stock_seat_is_admitted_and_one_more_is_refused_fo
     let all = batch_question(w.kept, vec![a], 32).requests;
     let p = answer::keeper_probe(&c, &all, &out).unwrap();
     let mut budgets = Budgets::new(SeatMemory { seat_memory_mib: pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB });
-    let n = batch_size(&p, &all, budgets.of(&c, &a)).unwrap().unwrap();
+    let n = batch_size(&p, &all, budgets.of(&c, &a), None).unwrap().unwrap();
     assert!(n > 1 && n < 32, "a stock seat admits some of the 32 and not all: {n}");
     // As the keeper asks: self-proving, the probe's check, the limits it declares for that many.
     let keeper_q = |n: usize| {
@@ -2100,7 +2103,7 @@ fn a_keepers_batch_sized_for_a_stock_seat_is_admitted_and_one_more_is_refused_fo
     assert!(e.contains(RESPONSE_LIMIT_BEYOND_MEMORY_WHY) || e.contains(SESSION_BEYOND_MEMORY_WHY), "{e}");
     let booked = answer::booking(&q.requests, p.limits_for(n + 1), p.check(), p.suite).unwrap();
     assert_eq!(budgets.refused(&e, &[a], booked), vec![a]);
-    assert_eq!(batch_size(&p, &all, budgets.of(&c, &a)).unwrap(), Some(n), "the next batch for it is the admitted size");
+    assert_eq!(batch_size(&p, &all, budgets.of(&c, &a), None).unwrap(), Some(n), "the next batch for it is the admitted size");
 }
 
 /// Two keepers on one topic (`docs/FEEDS.md` §3.1): while keeper A's refresh is in flight (made,

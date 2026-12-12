@@ -140,7 +140,7 @@ async function lookup(target, gen = generation) {
     st.set("ready");
     return;
   }
-  const parts = list.length > 1 ? [h("p", { class: "dim" }, `${list.length} attestations of ${subject || target}, newest first.`)] : [];
+  const parts = list.length > 1 ? [h("p", { class: "dim wrap" }, `${list.length} attestations of ${subject || target}, newest first.`)] : [];
   const created = (a) => decodeAttestation(a.acc, C.programs.lockfile, S)?.createdSlot;
   for (const a of list.sort((x, y) => (created(y) > created(x) ? 1 : -1))) parts.push(await renderAttestation(a.address, a.acc, slot));
   if (gen !== generation) return;
@@ -483,7 +483,7 @@ function setupCreate() {
       try {
         signer = await connect(ws[Number($("wallet-list").value)], C);
         const lamports = await balance(C.url, signer.address);
-        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL`, lamports < 20_000_000 && C.faucet ? [" · ", h("a", { href: C.faucet }, "get devnet SOL")] : "");
+        $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL`, lamports < 20_000_000 && C.faucet ? h("span", {}, " · ", h("a", { href: C.faucet }, "get devnet SOL")) : "");
         subjectInfo().catch(() => {});
         ready();
       } catch (e) { $("wallet").textContent = `Not connected: ${e.message}`; }
@@ -511,8 +511,8 @@ async function subjectInfo() {
   subject = { id, authority: pd?.authority || null, slot: pd?.slot };
   const mine = signer && subject.authority === signer.address;
   $("subject-info").replaceChildren(mine ? yes(true, "Your wallet is its upgrade authority: it signs as such, and readers see that.")
-    : [`Upgrade authority: `, subject.authority ? h("span", { class: "addr", title: subject.authority }, short(subject.authority)) : "none (immutable)", ". ",
-      signer ? "Not your wallet: you attest as a third party, and readers see who paid." : "Anyone else attests as a third party, and readers see who paid."],
+    : h("span", {}, "Upgrade authority: ", subject.authority ? h("span", { class: "addr", title: subject.authority }, short(subject.authority)) : "none (immutable)", ". ",
+      signer ? "Not your wallet: you attest as a third party, and readers see who paid." : "Anyone else attests as a third party, and readers see who paid."),
     ` Deployed at slot ${subject.slot}.`);
   ready();
 }

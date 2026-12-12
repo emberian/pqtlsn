@@ -109,6 +109,9 @@ const text = (page, sel) => page.locator(sel).innerText();
 /** Opens every fold of a payment's view (all its terms, the other routes, conceding), as a visitor
  *  clicking each. */
 const openFolds = (page) => page.evaluate(() => document.querySelectorAll("#view details").forEach((d) => { d.open = true; }));
+/** The text of `sel` with every fold in it open, as a visitor clicking each: a closed <details>
+ *  renders no text (the watchtower folds each entry's evidence, the checks, the terms, the badge). */
+const allText = async (page, sel) => { await page.locator(sel).evaluate((el) => el.querySelectorAll("details").forEach((d) => { d.open = true; })); return page.locator(sel).innerText(); };
 
 test("watchtower: the devnet attestation, every reader check made in the browser, within its RPC budget", { skip: NO_PW || (WRITE && "write run") || noTape("tape-watchtower"), timeout: 300000 }, async () => {
   const { chromium } = await import(PW);
@@ -118,7 +121,9 @@ test("watchtower: the devnet attestation, every reader check made in the browser
     await page.goto(`${base}/sol/watchtower/#program=${SUBJECT}`);
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: RECORD ? 240000 : 60000 });
     save();
-    const t = await text(page, `#att-${ATTESTATION}`);
+    // The verdict leads, in words, before anything is opened.
+    assert.match(await text(page, `#att-${ATTESTATION} .verdict`), /^COMPLETE · 12 of 12 entries checked · 2 flags$/);
+    const t = await allText(page, `#att-${ATTESTATION}`);
     assert.match(t, /COMPLETE/);
     assert.match(t, /recomputed here from the posted entries: equal/);
     assert.match(t, /signed by the upgrade authority 4zrxtw5c\S+, still the program's/);
@@ -127,7 +132,7 @@ test("watchtower: the devnet attestation, every reader check made in the browser
     assert.match(t, /ADVISORY time 0\.3\.36: GHSA-r6v5-fh4h-64xc/);
     assert.match(t, /the crates\.io sentry this site knows/);
     assert.match(t, /OSV: \d+ of 12 entries read, \d+ with an advisory/);
-    assert.equal((t.match(/✓ ALaZ…fLUL read this checksum evidence \(first/g) || []).length, 12, "each of the 12 entries read by the bb2 seat with the lockfile's checksum (its first reading; log 0.4.10 has a later one too)");
+    assert.equal((t.match(/✓ ALaZ…fLUL read this checksum · first/g) || []).length, 12, "each of the 12 entries read by the bb2 seat with the lockfile's checksum (its first reading; log 0.4.10 has a later one too)");
     const n = Object.values(calls).reduce((a, b) => a + b, 0);
     // The page's reads, and one for the cluster's slot time (getRecentPerformanceSamples).
     assert.ok(n <= 10, `at most 10 RPC calls for a 12-entry attestation, made ${n}: ${JSON.stringify(calls)}`);
@@ -153,7 +158,8 @@ test("watchtower: one changed byte of a posted checksum fails the digest and tha
     const { page } = await open(browser, "", "tape-watchtower", { edit: flip });
     await page.goto(`${base}/sol/watchtower/#program=${SUBJECT}`);
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
-    const t = await text(page, `#att-${ATTESTATION}`);
+    const t = await allText(page, `#att-${ATTESTATION}`);
+    assert.match(t, /✗ Failed here: digest differs\./, "the verdict names the failed check");
     assert.match(t, /✗ recomputed here, and it differs from the stored one/);
     assert.match(t, /✗ ALaZ…fLUL read 4785bdd1c96b…/);
   } finally { await browser.close(); }
@@ -168,8 +174,14 @@ test("live: attest a program from a Cargo.lock with a wallet; the recorded readi
     await page.goto(`${base}/sol/watchtower/`);
     // The subject's own 12 entries (subject.lock, rebuilt from the devnet attestation: its digest is
     // the attestation's D), all read by the bb2 seat already, and one more the keeper must read.
+    // itoa joins the program package's dependencies, so its closure holds it.
     const extra = '\n[[package]]\nname = "itoa"\nversion = "1.0.19"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"\n';
-    await page.locator("#paste").fill(readFileSync(join(here, "subject.lock"), "utf8") + extra);
+    const lockText = readFileSync(join(here, "subject.lock"), "utf8").replace(' "time-core",\n]', ' "time-core",\n "itoa",\n]');
+    assert.ok(lockText.includes(' "itoa",'), "subject.lock's program package lists its dependencies");
+    await page.locator("#attest-own").click();
+    await page.locator("#paste-open").click();
+    await page.locator("#paste").fill(lockText + extra);
+    await page.locator("#lock-found", { hasText: "13 crates.io packages reachable from lockfile-subject" }).waitFor({ timeout: 30000 });
     await page.locator("#subject").fill(SUBJECT);
     await page.locator("#subject").dispatchEvent("change");
     await page.locator("#connect:not([disabled])").click();
@@ -182,8 +194,8 @@ test("live: attest a program from a Cargo.lock with a wallet; the recorded readi
     await page.locator("#progress .ok").first().waitFor({ timeout: 600000 });
     const log = await text(page, "#progress");
     console.log(log);
-    assert.match(log, /12 readings to count now; 1 missing/);
-    assert.match(log, /sealed/);
+    assert.match(log, /12 readings count now; 1 missing/);
+    assert.match(log, /Sealed\./);
     // The devnet keeper reads itoa 1.0.19 through the bb2 seat and fills it.
     await page.waitForFunction(() => /COMPLETE: 13 of 13 present/.test(document.querySelector("#progress").innerText), null, { timeout: 900000 });
     console.log(await text(page, "#progress"));
@@ -249,7 +261,7 @@ test("watchtower: a link's lockfile=, seat= and sentryAdmin= change nothing; the
     await page.goto(`${base}/sol/watchtower/?cluster=devnet&lockfile=${ATTACKER}&sentry=${ATTACKER}&seat=${ATTACKER_SEAT}&sentryAdmin=${ATTACKER_ADMIN}#program=${SUBJECT}`);
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
     assert.match(await text(page, "#cluster-notice"), /This link tried to set sentry=, lockfile=, seat=, sentryAdmin=: ignored/);
-    const t = await text(page, `#att-${ATTESTATION}`);
+    const t = await allText(page, `#att-${ATTESTATION}`);
     assert.match(t, /an account of the lockfile attestation program sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW/);
     assert.doesNotMatch(t, new RegExp(ATTACKER));
     assert.match(t, /the crates\.io sentry this site knows/);
@@ -283,12 +295,13 @@ test("watchtower: an attestation naming another seat and sentry gets no project 
     const { page } = await open(browser, "", "tape-watchtower", { edit: swap, missing: noAccounts });
     await page.goto(`${base}/sol/watchtower/?seat=${ATTACKER_SEAT}&sentryAdmin=${ATTACKER_ADMIN}#program=${SUBJECT}`);
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
-    const t = await text(page, `#att-${ATTESTATION}`);
+    const t = await allText(page, `#att-${ATTESTATION}`);
     // The attestation's own seat gets no project label (the flags' readings, by the project's seat,
     // keep theirs: those evidence accounts are not the attacker's).
     assert.match(t, new RegExp(`Vouched for by seat ${ATTACKER_SEAT}\\. A value here`));
     assert.doesNotMatch(t, new RegExp(`${ATTACKER_SEAT} \\(the project's`));
     assert.match(t, /✗ another sentry than the one this site knows/);
+    assert.match(t, /✗ Failed here: [^\n]*another sentry/, "the verdict names the failed check");
     assert.match(await badgeAlt(page), /fails: .*another sentry/);
   } finally { await browser.close(); }
 });
@@ -308,7 +321,9 @@ test("watchtower: a program redeployed since its attestation fails check 6, and 
     const { page } = await open(browser, "", "tape-watchtower", { edit: redeploy });
     await page.goto(`${base}/sol/watchtower/#program=${SUBJECT}`);
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
-    assert.match(await text(page, `#att-${ATTESTATION}`), /✗ deployed again at slot/);
+    // Read before anything is opened: a failed check opens the checks by itself.
+    assert.equal(await page.locator(`#att-${ATTESTATION} details.fold`, { hasText: "The checks this page made" }).getAttribute("open"), "", "a failed check opens the checks");
+    assert.match(await allText(page, `#att-${ATTESTATION}`), /✗ deployed again at slot/);
     const alt = await badgeAlt(page);
     assert.match(alt, /fails: redeployed since/);
     assert.doesNotMatch(alt, /complete/);

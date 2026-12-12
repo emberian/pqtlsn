@@ -604,6 +604,30 @@ pub fn default_fees(seats: &[Floors], pool: bool, asked: Asked) -> (Floor, Optio
     (seat, pool.then(|| Floors::PROVER.floor(asked)))
 }
 
+/// What a request's fees price ([`Asked`]) when it carries a template list of `template_len` bytes
+/// (0 for a self-proving request), demands `check`, sends `n_requests` and declares `limits` and
+/// `suite`: a zero limit as the largest the program stores. How [`create`] prices a request, and a
+/// keeper the batch it plans (`cli::sentry::batch_size`).
+#[must_use]
+pub fn asked(template_len: usize, check: Check, n_requests: u8, limits: Limits, suite: pqtlsn_wire::table::Suite) -> Asked {
+    let stored = |declared: u32, largest: u32| if declared == 0 { largest } else { declared };
+    Asked {
+        template_len,
+        checked: (check as u8) & rq::CHECK_TAGS != 0,
+        requests: n_requests,
+        max_records: stored(u32::from(limits.records), u32::from(rq::LARGEST_RECORDS)) as u16,
+        max_bytes: stored(limits.bytes, rq::MAX_BUFFER),
+        suite: suite as u8,
+    }
+}
+
+/// The floors of `seats` as this profile knows them: a seat's own entry's, else the stock
+/// [`Floors::SEAT`] (a stranger's). What [`default_fees`] offers the highest of.
+#[must_use]
+pub fn seat_floors(ctx: &Ctx, seats: &[Address]) -> Vec<Floors> {
+    seats.iter().map(|s| seat_entry(ctx, s).map_or(Floors::SEAT, |(_, e)| e.floors())).collect()
+}
+
 /// A floor as its profile keys make it, each term that adds something, the check's terms under
 /// the keys of the suite the request declares (`_aes128` for AES-128-GCM): `112.2 DREGG
 /// (min_fee_checked 108 + 1 started KiB of template × min_fee_per_kb 4.2)`.
@@ -766,17 +790,8 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
     policy::request(&policy).map_err(|rule| rule.why().to_string())?;
     let pool = q.pool.as_ref();
     let (slot, _) = ctx.chain.clock()?;
-    let stored = |declared: u32, largest: u32| if declared == 0 { largest } else { declared };
-    let asked = Asked {
-        template_len,
-        checked: (check as u8) & rq::CHECK_TAGS != 0,
-        requests: n_requests,
-        max_records: stored(u32::from(limits.records), u32::from(rq::LARGEST_RECORDS)) as u16,
-        max_bytes: stored(limits.bytes, rq::MAX_BUFFER),
-        suite: suite as u8,
-    };
-    let floors: Vec<Floors> = q.seats.iter().map(|s| seat_entry(ctx, s).map_or(Floors::SEAT, |(_, e)| e.floors())).collect();
-    let (seat_floor, prover_floor) = default_fees(&floors, pool.is_some(), asked);
+    let asked = asked(template_len, check, n_requests, limits, suite);
+    let (seat_floor, prover_floor) = default_fees(&seat_floors(ctx, &q.seats), pool.is_some(), asked);
     let seat_fee = q.seat_fee.unwrap_or(seat_floor.total);
     let prover_fee = pool.map_or(0, |p| p.prover_fee.unwrap_or_else(|| prover_floor.map_or(0, |f| f.total)));
     out.note(format!(
@@ -821,7 +836,7 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
     if pool.is_some() && check != Check::Off {
         out.note(format!(
             "check: the committing prover posts a bond of {} DREGG (the seat fee and its builders' share), yours if it commits a record its check refused",
-            dregg(seat_fee + rq::builder_share(seat_fee))
+            dregg(rq::bond_of_seat_fee(seat_fee))
         ));
     }
     let mut ixs = lead.to_vec();

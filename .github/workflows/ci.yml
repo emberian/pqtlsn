@@ -77,7 +77,7 @@ jobs:
         # seat/prove.test.mjs drives a browser: it runs in the sol job, after seat/build.sh, with Playwright.
         run: node --test seat/solana-rpc-429.test.mjs seat/solana-land.test.mjs seat/ring.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs seat/prover-link.test.mjs seat/serve-loop.test.mjs seat/local-relay.test.mjs seat/worker-link.test.mjs
       - name: pqtlsn-cli
-        run: cargo test --locked -p pqtlsn-cli --lib --bins
+        run: cargo test --locked -p pqtlsn-cli --lib --bins --test template
       - name: the seat image's release history (seat/image/RELEASES.json) checks from its evidence
         run: python3 seat/image/releases.py lint && python3 seat/image/releases_test.py
       - name: two-party notarization against the offline server (the crate-level example)
@@ -232,6 +232,8 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/3d5138e1526a569a23901b8ee559032793cf445e/elan-init.sh -o elan-init.sh
           sh elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: every Lean name README.md, docs/DESIGN.md and lean-games/README.md cite is one an axioms file prints (ci/lean_citations.py)
+        run: python3 ci/lean_citations.py README.md docs/DESIGN.md lean-games/README.md
       - name: lake build, and only the standard axioms under every theorem the emitter names
         working-directory: lean
         run: |

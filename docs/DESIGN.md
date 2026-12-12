@@ -397,14 +397,19 @@ takes; a rotation clears it for the new key. A session that ends without a commi
 what bounds that is the seat's admission (§5). The seat holds no stake and nothing is slashed.
 
 **The scheme.** Jorts Everyday80 is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023) under a Merkle tree of
-`2^h` leaves with 160-bit Keccak-256 truncations, rated at least 80-bit quantum (qsag's analysis, at `h = 10`). That
-is below the 192- and 256-bit parameter sets NIST SP 800-208 approves. It was chosen because it verifies in about 60k
-CU plus about 165 a tree level; Solana has no post-quantum signature precompile. qsag fixes `h = 10` so a signature
-fits one transaction; an endorsement rides in the response buffer instead, so a seat's height is 16. The height
-changes only how many leaves a key signs with, the targets of the union over signed leaves: every hash input carries
-its leaf's or tree node's address, so a query is aimed at one target and the per-leaf query budgets sum to the
-adversary's own, and the rating stands (`pqtlsn_sol_wire::jorts`). A rotation's 988-byte signature needs a v1
-transaction.
+`2^h` leaves with 160-bit Keccak-256 truncations. It was chosen because it verifies in about 60k CU plus about 165 a
+tree level; Solana has no post-quantum signature precompile. qsag fixes `h = 10` so a signature fits one
+transaction; an endorsement rides in the response buffer instead, so a seat's height is 16. qsag's Lean analysis
+(`lean/Qsag/Protocol/Signing/JortsKeccakProfiles.lean` in qsag) covers every height up to 32: the classical rating
+is at least 159 bits, and the key-level QROM forgery advantage is below `2^-80` at `2^37` queries of each kind when
+each query is charged to the leaf its address names (`ev80_height_classical_159bit_and_qrom_80bit_bounds`, by
+`keyClassicalAdv_le_total` and `keyQromAdv_le_padded`; every hash input carries its leaf's or tree node's address).
+That charging is an argument about classical queries; for superposition queries the 80-bit figure rests on the
+standard multi-target argument for addressed hashes, which is not mechanized. The plain union over leaves gives more
+than `81 - h` bits at `2^37` queries, more than 65 at height 16 (`ev80_height_qrom_plain_union_bounds`). The profile
+is below the 192- and 256-bit parameter sets NIST SP 800-208 approves. What it protects today: the seat's
+endorsement is post-quantum, while the seat's owner, the submitter and the program's upgrade authority are Solana
+Ed25519 keys. A rotation's 988-byte signature needs a v1 transaction.
 
 **The chain view.** The seat reads the slot and the request's `STATE`, `SEAT`, `D` and `R` at `finalized` on every
 cluster (what is tested is what mainnet runs), then reveals (asymmetric engine), then releases, its transaction
@@ -526,12 +531,17 @@ tag: the prover, the network and the server look alike, so a bad tag is NO_ANSWE
 requester sets it at creation (`CHECK` byte; `pqtlsn-sol request create --check`, `pqtlsn-sol ask --check`; returned
 by `account::answer`). The prover and the seat then check every response record inside the computation before the
 prover commits (`pqtlsn_mpc::respcheck`: the tag under the first application secret, the last plaintext byte, a
-3-byte alert's description). Its stages are Lean programs (`PqTlsn.Circuit.RespCheck`): per record `respRecord_eval`
-(`A = rB` and the tag equals the received one); once per session `respFold_eval`, which folds the seat's per-record
-MAC values with coin-tossed coefficients, and `respMac_eval`, one IT-MAC check of the fold; per record
-`respGate_eval`, which releases the gated bytes only if both pass. A seat caught by the MAC fails every record of the
-session; the batching adds about `1/p` to the soundness error. A seat can only make the check fail, never pass a
-record that fails. The prover commits only what its commit rule admits: handshake and application-data records
+3-byte alert's description). It reads the response in segments: a segment ends after 16 records
+(`respcheck::SEGMENT_RECORDS`), after every 27-byte record (the only size of a lone `KeyUpdate`) and at the end. Its
+stages are Lean programs (`PqTlsn.Circuit.RespCheck`): per record `respRecord_eval` (`A = rB` and the tag equals the
+received one); once per segment `respFold_eval`, one step of the fold of the seat's per-record MAC values with
+coin-tossed coefficients, applied to every record of the segment, and `respMac_eval`, one IT-MAC check of the fold;
+per record `respGate_eval`, which releases the gated bytes only if both pass, and for a 27-byte record
+`respKeyUpdate_eval`, the pass bit AND the six bytes being one `KeyUpdate`. Each segment has its own commitment, `Δ`
+and coin tosses. A seat caught by a segment's MAC fails every record of that segment, and the check ends there. The
+argument in `pqtlsn_mpc::respcheck` (not proved in Lean) bounds a pass on a record the server did not send by
+`(Σ_i (k_i - 1) + N + S) / 2^128 + S / p` for `N` records of `k_i` Poly1305 blocks in `S` segments. Beyond that
+probability, a seat can only make the check fail. The prover commits only what its commit rule admits: handshake and application-data records
 through the first `close_notify`, none padded, none failing its tag, and under `CHECK_CLOSE` ending in that
 `close_notify`. `Open` applies the same rule under the released secret (`pqtlsn_wire::check::step`, one function on
 both sides), so a committed record the rule refuses was committed knowingly: FAULTED, recorded against the submitter.
@@ -741,7 +751,7 @@ Common to every configuration. The program checks itself: the serving seat's end
 and extraction, with a full JSON tokenizer; the statement's program, cluster (the genesis the seat's owner declared at
 `CreateSeat`), request, submitter, serving seat, `server_id`, template, engine, policy, and its time within
 `STATEMENT_SKEW` of the chain's clock (§3). The assumptions: ChaCha20-Poly1305 and AES-128-GCM tags, Keccak-256, Jorts Everyday80 one-time unforgeability
-(80-bit quantum), the seat's WebPKI roots and the server certificate's signature (classical), a uniform pad, and the
+(80-bit quantum under the charging argument of §3), the seat's WebPKI roots and the server certificate's signature (classical), a uniform pad, and the
 notary's own (README, "What the proofs assume"). Classical parts: the server's certificate, every Solana signature,
 consensus, the silent-OT setup. The response is public after RELEASED. Each party trusts the RPC provider it uses for
 its view of the chain; a dishonest RPC provider is outside what this design defends against.
@@ -1099,7 +1109,7 @@ programs built on the base state their own rules in their documents (§9).
 | The seat, with a party on the prover's path, seals records of its own | The prover's pad, committed in the computation and published only with `R` at `Commit` | §1, §2 |
 | The seat spoils the keys through the transcript hash | The prover inputs the hash too; a difference aborts the session before any key is used | §1 |
 | A Jorts leaf signs twice | The seat's synced journal; the program's used-leaf bitmap; a key is accepted once in the program's life | §2, §3; `a_reused_leaf_is_refused_and_stake_and_slashing_are_gone`, `a_key_is_accepted_once_so_a_leaf_never_signs_twice` |
-| A quantum forger of endorsements | Jorts Everyday80, at least 80-bit quantum | §3 (a parameter) |
+| A quantum forger of endorsements | Jorts Everyday80: key-level QROM advantage below `2^-80` at `2^37` queries, by the charging argument of §3 | §3 (a parameter) |
 | Another request in place of the template | The template digest in `H_C` and in the account; one joint record per request; the request-tag check | §1, §5 |
 | A request outside the list, reordered or repeated | The list digest binds each request's digest in order; the seat refuses another count of request records before it endorses | §1, §5 |
 | A prover sends some of a list's requests and waits for the server's close | `INCOMPLETE` pays nobody and returns the bond | §4, §5 |
