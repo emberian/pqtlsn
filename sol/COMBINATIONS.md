@@ -37,13 +37,31 @@ in its own process over TCP is the local run of `docs/BUILDING.md`.
 | deployment | `Transport` | in-process, tcp, relay, webtransport, wss |
 | deployment | `TxFormat` | legacy, v1 |
 
-48 policies, 9720 session configurations, 30 deployments. `CreateRequest` takes 18 policies; the notary's hello admits 645 session
+144 policies, 9720 session configurations, 30 deployments. `CreateRequest` takes 36 policies; the notary's hello admits 645 session
 configurations (204 of them deferred, 204 sealed); 6912 combinations of a policy, a session and a deployment are supported.
 
 ## The policies `CreateRequest` takes, and what serves each
 
 | mode | check | prover pay | allows | answer | engines | splits | groups | seats |
 |---|---|---|---|---|---|---|---|---|
+| self | off | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | tags | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | tags+close | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| pool | off | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | off | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| pool | tags | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | tags | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| pool | tags+close | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | tags+close | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| pool | off | on-match | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| pool | tags | on-match | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| pool | tags+close | on-match | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | off | on-answer | any | sealed | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | tags | on-answer | any | sealed | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | tags+close | on-answer | any | sealed | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | off | on-answer | authenticated-only | sealed | authenticated | joint | any | daemon, attested, browser |
+| self | tags | on-answer | authenticated-only | sealed | authenticated | joint | any | daemon, attested, browser |
+| self | tags+close | on-answer | authenticated-only | sealed | authenticated | joint | any | daemon, attested, browser |
 | self | off | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | tags | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | tags+close | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
@@ -83,7 +101,8 @@ the policy's rules below at `CreateRequest`, then the notary's (`docs/COMBINATIO
 | `PoolSealed` | program | CreateRequest | a sealed answer is self-proving: a pool prover is paid by an outcome the program reads, and it never reads a sealed response |
 | `RequestNeedsDeferred` | seat | hello | a session for a request account releases deferred, after the program fixed the response |
 | `AnswerRelease` | seat | hello | a public request takes a deferred release (the pad posted), a sealed one a sealed release (the pad kept, the masked secret committed) |
-| `ChainSuite` | seat | hello | a session for a request runs TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256: the program opens no other suite |
+| `DeclaredSuite` | seat | hello | a session for a request runs the suite the request declares, which its fees are priced by |
+| `ChainSuite` | program | CreateRequest | a request declares TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256: the program opens no other suite |
 | `ChainSplit` | seat | hello | a session for a request sends its request jointly, one record made inside the computation: the program takes no tail |
 | `CheckNotRun` | seat | hello | the request account demands a response check this session does not run |
 | `EngineNotAllowed` | seat | hello | the request account allows only the authenticated engine |

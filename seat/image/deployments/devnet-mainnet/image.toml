@@ -7,7 +7,7 @@
 # identity's own cap (3 sessions, 4,096 MB) leaves the other cluster room for one authenticated session
 # (1,381 MiB as the daemon admits one checked, for a short request and a response limit of 3 records).
 max_sessions = 4
-memory_budget_mb = 5632
+memory_budget_mb = 5376
 # One of those places may hold a session a prover prepared before its request (its warm pool): booked
 # for its whole preparation and admitted only while a running session of its size still fits beside it,
 # so while it waits the VM serves one running session fewer (docs/RUNNING_AN_ATTESTED_SEAT.md).

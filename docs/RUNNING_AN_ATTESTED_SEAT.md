@@ -112,7 +112,7 @@ themselves.
 One VM can serve several deployments and several seat keys of each. The image's `image.toml` says which:
 
     max_sessions = 4             # the pool: sessions at once, every identity together
-    memory_budget_mb = 5632      # and the memory they are admitted for, together
+    memory_budget_mb = 5376      # and the memory they are admitted for, together
     max_prepared = 1             # of those places, one may hold a session prepared ahead
     [[deployment]]
     profile = "devnet"           # a profile of profiles.toml, its seat entry `attested`
@@ -145,8 +145,8 @@ One VM can serve several deployments and several seat keys of each. The image's 
   measured to hold for its shape (its engine, its count and length of requests and, under the response check,
   the records its response limit lets the check read), 10% over that, and 128 MiB for what a prover can make the
   link hold (`docs/RUNNING_A_SEAT.md`). The images we ship are sized for the cheapest
-  TDX shape, `c4-standard-2` (2 vCPUs, 7 GB; the shape of our real quotes): a pool of 4 sessions and 5,632 MiB (88
-  places of 64 MiB), the VM's memory less about 1.5 GiB for the kernel, the initrd and the identities' processes
+  TDX shape, `c4-standard-2` (2 vCPUs, 7 GB; the shape of our real quotes): a pool of 4 sessions and 5,376 MiB (84
+  places of 64 MiB), what the TD reports (6,483 MiB) less 1,024 MiB for the kernel, the initrd and the identities' processes
   (the supervisor's `image` line prints the VM's memory beside the pool). An authenticated session for a short
   request is booked 1,400 MiB with the response check and the default response limit, 7 records and 8 KiB (22
   places), and 1,689 MiB at the largest, 256 records (27), 1,049 MiB without the check; an asymmetric one 931 MiB
@@ -741,8 +741,8 @@ example consumer, whose policy lists this image on both `c4-standard-2` platform
 the seat served.
 
 The image's pool does not fit the VM it is sized for: the supervisor's `image` line says `pool_fits: no: the pool and
-1024 MiB for the rest are more than the VM has`. A `c4-standard-2` TD reports 6,483 MiB, and the shipped images ask
-5,632 MiB for sessions plus 1,024 MiB for the rest; a pool of 5,376 MiB (84 places) or less fits.
+1024 MiB for the rest are more than the VM has`. A `c4-standard-2` TD reports 6,483 MiB, and the image as booted asked
+5,632 MiB for sessions plus 1,024 MiB for the rest; the images now ask 5,376 MiB (84 places), which fits.
 
 ## The test attestation root and the real one: what differs
 

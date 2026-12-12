@@ -61,7 +61,9 @@ min_fee_per_kb = 50000000                     # added for each started kilobyte 
 # min_fee_per_request, min_fee_per_response_record, min_fee_per_response_kb: added for each request of a list after
 # the first, each record (checked) and started KiB its response limits allow beyond 7 records and 25 KiB (8 KiB and
 # the record that crosses them); the KiB term carries opening it on-chain (the seat may have to open the whole
-# response itself: an unopened release pays it nothing)
+# response itself: an unopened release pays it nothing). min_fee_checked and those two terms price a request that
+# declares TLS_CHACHA20_POLY1305_SHA256; min_fee_checked_aes128, min_fee_per_response_record_aes128 and
+# min_fee_per_response_kb_aes128 one that declares TLS_AES_128_GCM_SHA256, whose response check costs less
 # open_lamports = 1000000                     # the most SOL it spends opening one released request (default 0.001)
 
 [devnet.seats.mine.serve]
@@ -124,9 +126,10 @@ The seat refuses, at the prover's hello and before any work, every request that 
   (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`), plus the list's and the response limits' terms
   (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`; a client declares the limits
   its probe of the server saw, or 7 records and 8 KiB a request, which the session floor covers with the record that
-  crosses them). Left out, they are the stock floors, 67, 103 and 4.2 DREGG: the owner's, set above what a session,
-  a checked session (with the records of the default limit and the two server `KeyUpdate`s the check follows at
-  most) and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (30, 66 and 4.1
+  crosses them; the check's terms by the suite the request declares, the `_aes128` keys for AES-128-GCM). Left out,
+  they are the stock floors, 67, 108 (86 for AES-128-GCM) and 4.2 DREGG: the owner's, set above what a session, a
+  checked session (with the records of the default limit and the two server `KeyUpdate`s the check follows at most)
+  and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (30, 71 (49) and 4.1
   at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a $500,000 cap, a 50% margin),
   and what a client offers a seat it knows no floors of; 0 in all three serves any fee. The fee is the requester's
   offer, fixed in the request; set the minimums to what a session costs you (CPU, memory, the release's transaction

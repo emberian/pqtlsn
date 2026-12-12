@@ -3,7 +3,7 @@
 //!
 //! ```toml
 //! max_sessions = 4             # sessions at once, every identity of the image together
-//! memory_budget_mb = 5632      # memory those sessions are admitted for, together
+//! memory_budget_mb = 5376      # memory those sessions are admitted for, together
 //! max_prepared = 1             # of those, sessions prepared ahead and not yet bound (default 0)
 //!
 //! [[deployment]]

@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(MAX_FOLLOWED_KEY_UPDATES, 2);
         for i in 0..2 {
             assert_eq!((cost::allowance_kb(true, i), cost::allowance_kb(false, i)), ((7 + 1 - 3) * PER_RESPONSE_RECORD_KB[i] + 20 * PER_RESPONSE_KIB_KB[0], 20 * PER_RESPONSE_KIB_KB[0]));
-            assert!(PER_RESPONSE_RECORD_KB[1] < PER_RESPONSE_RECORD_KB[0] && PER_RESPONSE_KIB_KB[1] < PER_RESPONSE_KIB_KB[0] && KEY_UPDATE_KB[1] < KEY_UPDATE_KB[0]);
+            const { assert!(PER_RESPONSE_RECORD_KB[1] < PER_RESPONSE_RECORD_KB[0] && PER_RESPONSE_KIB_KB[1] < PER_RESPONSE_KIB_KB[0] && KEY_UPDATE_KB[1] < KEY_UPDATE_KB[0]) };
             let two = MAX_FOLLOWED_KEY_UPDATES as u64 * KEY_UPDATE_KB[i];
             for (p, f) in [(cost::SEAT, Floors::SEAT), (cost::PROVER, Floors::PROVER)] {
                 let flow = cost::flow_lamports(&p.flow);
@@ -840,8 +840,8 @@ mod tests {
             }
         }
         assert_eq!(cost::PROVER.flow.per_response_kib - cost::SEAT.flow.per_response_kib, cost::UPLOAD_LAMPORTS_PER_KIB);
-        assert!(cost::OPEN_CU_PER_BYTE * 10_000 >= 8_841 * 1_100, "10% above the costliest body");
-        assert!(cost::OPEN_CU_PER_BYTE * 22 >= 8_443, "a record's own units over its least 22 bytes");
+        // 10% above the costliest body; a record's own units over its least 22 bytes.
+        const { assert!(cost::OPEN_CU_PER_BYTE * 10_000 >= 8_841 * 1_100 && cost::OPEN_CU_PER_BYTE * 22 >= 8_443) };
     }
 
     #[test]

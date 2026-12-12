@@ -901,12 +901,15 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     // term covers: the checked session and one started KiB of template, nothing
     // for the response (the formula's terms for it, each its count beyond the allowance, are
     // zero; the byte limit counted with the record that crosses it).
-    const Fs = M.L.fees.SEAT, Fc = M.L.request_consts, KIB = M.L.fees.KIB;
+    // Declaring AES-128-GCM: its check's terms.
+    const Fc = M.L.request_consts, KIB = M.L.fees.KIB;
+    assert.equal(field("suite")[0], Fc.SUITE_AES_128_GCM, "the page's pool request declares AES-128-GCM");
+    const Fs = M.L.fees.SEAT, Ft = Fs.BY_SUITE[Fc.SUITE_AES_128_GCM];
     const beyond = (n, allowance) => BigInt(Math.max(n - allowance, 0));
-    const floor = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + beyond(Fc.DEFAULT_RESPONSE_RECORDS, M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD)
-      + beyond(Math.ceil((Fc.DEFAULT_RESPONSE_BYTES + M.L.fees.PAST_LIMIT) / KIB), M.L.fees.ALLOWANCE_KIB) * BigInt(Fs.PER_RESPONSE_KB);
+    const floor = BigInt(Ft.CHECKED) + BigInt(Fs.PER_KB) + beyond(Fc.DEFAULT_RESPONSE_RECORDS, M.L.fees.ALLOWANCE_RECORDS) * BigInt(Ft.PER_RESPONSE_RECORD)
+      + beyond(Math.ceil((Fc.DEFAULT_RESPONSE_BYTES + M.L.fees.PAST_LIMIT) / KIB), M.L.fees.ALLOWANCE_KIB) * BigInt(Ft.PER_RESPONSE_KB);
     assert.equal(u64(field("seat_fee")), floor, "the checked session, its one started KiB and the default response limits");
-    assert.equal(floor, BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB), "the default limits are the allowance");
+    assert.equal(floor, BigInt(Ft.CHECKED) + BigInt(Fs.PER_KB), "the default limits are the allowance");
     const le = (v, n) => Array.from({ length: n }, (_, i) => Number((BigInt(v) >> BigInt(8 * i)) & 255n));
     assert.deepEqual([field("n_requests")[0], ...field("max_response_records"), ...field("max_response_bytes")], [1, ...le(Fc.DEFAULT_RESPONSE_RECORDS, 2), ...le(Fc.DEFAULT_RESPONSE_BYTES, 4)], "one request, the default limits declared");
     const listedAt = M.L.accounts.CREATE_REQUEST.filter((n) => !/\(more than one request only\)/.test(n)).length - 1;

@@ -1268,7 +1268,7 @@ fn commit_refusals() {
     assert!(try_with(&mut w, &|s| s.engine = 3).is_err(), "a retired engine byte");
     assert!(try_with(&mut w, &|s| s.binding = 1).is_err(), "seat-bound request");
     assert!(try_with(&mut w, &|s| s.split = 1).is_err(), "key-update split");
-    assert!(try_with(&mut w, &|s| s.core.suite = 0x1301).is_err(), "AES suite");
+    assert!(try_with(&mut w, &|s| s.core.suite = 0x1301).is_err(), "a suite the request did not declare");
     // A statement older than the cluster's clock by more than the statement skew (the seat's own
     // skew and the longest commit window, `rq::STATEMENT_SKEW`): STALE.
     let e = try_with(&mut w, &|s| s.core.time_unix -= rq::STATEMENT_SKEW + 1).unwrap_err();
@@ -2736,7 +2736,7 @@ fn a_pool_request_is_joint_and_only_its_listed_prover_commits_it() {
     assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
     // The same under AES-128-GCM (a server that refuses ChaCha20-Poly1305): the listed prover
     // commits, and the answer is read.
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { provers: &listed, ..w.pool_terms(211, &q, DEADLINE_IN) };
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { provers: &listed, suite: rq::SUITE_AES_128_GCM, ..w.pool_terms(211, &q, DEADLINE_IN) };
     let req = w.create(&terms).unwrap();
     let spec = canned::Spec { suite: canned::Suite::Aes128GcmSha256, ..canned::Spec::new(&http("{\"data\":{\"price\":4}}")) };
     let mut s = canned::session(&w.context_of(req, named.pubkey()), sats, [0x2b; 32], canned::records(&spec, &sats));
@@ -3432,8 +3432,13 @@ impl World {
     /// A pool request under `check`: nothing is posted until a prover's commitment brings the
     /// bond.
     fn create_checked(&mut self, nonce: u64, query: &Query, check: u8, pay: u8) -> Address {
+        self.create_checked_under(nonce, query, check, pay, rq::SUITE_CHACHA20_POLY1305)
+    }
+
+    /// [`World::create_checked`] of a request declaring `suite`.
+    fn create_checked_under(&mut self, nonce: u64, query: &Query, check: u8, pay: u8, suite: u8) -> Address {
         let q = query.encode();
-        let terms = pqtlsn_sol_wire::ix::CreateRequest { check, prover_pay: pay, ..self.pool_terms(nonce, &q, DEADLINE_IN) };
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { check, prover_pay: pay, suite, ..self.pool_terms(nonce, &q, DEADLINE_IN) };
         let req = self.create(&terms).unwrap();
         assert_eq!(rq::bond(&self.data(&req)), Some(if check & rq::CHECK_TAGS != 0 { BOND } else { 0 }));
         assert_eq!(self.balance(&self.ix.pdas.escrow(&req)), ESCROWED);
@@ -3763,12 +3768,12 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
         for (i, &(what, check, records, state, code)) in cases.iter().enumerate() {
             let nonce = 400 + 32 * k as u64 + i as u64;
             let pay = if state == rq::UNANSWERED { rq::PAY_ON_MATCH } else { rq::PAY_ON_ANSWER };
-            let req = w.create_checked(nonce, &price_query(), check, pay);
+            let req = w.create_checked_under(nonce, &price_query(), check, pay, (suite.id() & 0xff) as u8);
             let sats = [0xc0 ^ i as u8; 32];
             let mut s = canned::session(&w.context(req), sats, [nonce as u8; 32], records(suite, &spec, &closed, &sats));
             s.statement.core.suite = suite.id();
             w.commit(req, &s).unwrap();
-            assert_eq!(w.data(&req)[rq::SUITE] as u16, suite.id() & 0xff, "{what}: Commit records the statement's suite");
+            assert_eq!(w.data(&req)[rq::SUITE] as u16, suite.id() & 0xff, "{what}: the declared suite, the statement's");
             w.release(req, &s).unwrap();
             w.open(req).unwrap();
             let d = w.data(&req);

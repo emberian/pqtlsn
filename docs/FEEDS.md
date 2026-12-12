@@ -849,7 +849,7 @@ With `--tally ADDR` it also `Attest`s each FULFILLED reading to that Tally befor
 **What a hostile keeper can do with step 2.** It can open decoys: requests of the topic it never answers, to make
 honest keepers stand down while the feed goes stale. What a decoy costs, against what it buys:
 - it must look like a refresh a seat would take: the topic's exact question, and an escrow of at least a listed seat's
-  floor (with the stock floors about 67 to 106 DREGG and the builders' 5 %, more for a pool request's prover fee). The
+  floor (with the stock floors about 67 to 110 DREGG and the builders' 5 %, more for a pool request's prover fee). The
   escrow comes back at its deadline, so this is capital held, not spent; the request's rent (about 0.009 SOL for a
   self request, more with a pool request's template buffer) also comes back at its close. Spent: its transaction fees,
   5,000 lamports a signature and the priority fee, for the create and later the settlement and close;

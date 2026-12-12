@@ -368,11 +368,13 @@ export const DEADLINE_SLOTS = 8361n;
  *  BASE and CHECKED), its floor for each started KiB of the template, for each request after the
  *  first, under the check for each record the response limit allows beyond the allowance, and for
  *  each started KiB beyond the allowance of what the byte limit lets a prover commit (the limit and
- *  the record that crosses it, `PAST_LIMIT` bytes; its traffic and opening it on-chain). The page's
- *  requests are one request of the default limits (layouts.json's `request_consts.DEFAULT_RESPONSE_*`,
- *  what a client declares when nothing measured the server), which the session floor covers; a
- *  limit of 0 is priced as the largest, as the program stores it. DREGG base units. */
-export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords, maxBytes } = {}) {
+ *  the record that crosses it, `PAST_LIMIT` bytes; its traffic and opening it on-chain), the
+ *  check's terms those of the suite the request declares (`BY_SUITE`). The page's requests are one
+ *  request of the default limits (layouts.json's `request_consts.DEFAULT_RESPONSE_*`, what a client
+ *  declares when nothing measured the server), which the session floor covers, declaring
+ *  AES-128-GCM (`poolRequestIx`); a limit of 0 is priced as the largest, as the program stores it.
+ *  DREGG base units. */
+export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords, maxBytes, suite = L.request_consts.SUITE_AES_128_GCM } = {}) {
   const F = L.fees, C = L.request_consts, KIB = BigInt(F.KIB);
   const stored = (v, dflt, largest) => BigInt(v == null ? dflt : v || largest);
   const records = stored(maxRecords, C.DEFAULT_RESPONSE_RECORDS, C.LARGEST_RECORDS), bytes = stored(maxBytes, C.DEFAULT_RESPONSE_BYTES, C.MAX_BUFFER);
@@ -383,9 +385,11 @@ export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords,
   const extraRecords = checked ? over(records, BigInt(F.ALLOWANCE_RECORDS)) : 0n;
   const extraKib = over(up(committed), BigInt(F.ALLOWANCE_KIB));
   const floor = (f) => {
-    const base = BigInt(f.BASE), c = BigInt(f.CHECKED);
+    const t = f.BY_SUITE[suite];
+    if (!t) throw new Error(`a suite no request declares: ${suite}`);
+    const base = BigInt(f.BASE), c = BigInt(t.CHECKED);
     return (checked && c > base ? c : base) + kib * BigInt(f.PER_KB) + BigInt(Math.max(requests - 1, 0)) * BigInt(f.PER_REQUEST)
-      + extraRecords * BigInt(f.PER_RESPONSE_RECORD) + extraKib * BigInt(f.PER_RESPONSE_KB);
+      + extraRecords * BigInt(t.PER_RESPONSE_RECORD) + extraKib * BigInt(t.PER_RESPONSE_KB);
   };
   return { seat: floor(F.SEAT), prover: floor(F.PROVER) };
 }
@@ -419,6 +423,10 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
     check: Uint8Array.of(c.check || 0), engines: Uint8Array.of(L.engines.AUTHENTICATED_ONLY),
     // A payment's reading is public: anyone reads the answer, so no recipient.
     answer: Uint8Array.of(L.answer.PUBLIC), recipient: new Uint8Array(32),
+    // The suite it declares, which its session runs and its fees are priced by: AES-128-GCM unless
+    // `c.suite` says otherwise. The page cannot probe the server (a browser opens no raw TLS), and
+    // AES-128-GCM is the suite TLS 1.3 makes every server implement; its check costs the least.
+    suite: Uint8Array.of(c.suite ?? L.request_consts.SUITE_AES_128_GCM),
     // One request, of the response limits it declares.
     n_requests: Uint8Array.of(1), max_response_records: le(c.maxRecords ?? L.request_consts.DEFAULT_RESPONSE_RECORDS, 2), max_response_bytes: le(c.maxBytes ?? L.request_consts.DEFAULT_RESPONSE_BYTES, 4),
     n_provers: Uint8Array.of(provers.length), provers: cat(...provers), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),

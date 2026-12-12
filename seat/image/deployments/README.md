@@ -17,7 +17,7 @@ directory is part of what an image hash names:
 | `devnet-public` | one devnet identity (port 47910) | `api.devnet.solana.com` and `api.devnet.sonic.game`, which must agree | Sectigo E46, USERTrust ECC, GTS Root R4 |
 | `devnet-mainnet` | one devnet identity (port 47910) and two mainnet identities (47920, 47921) in one TD | Helius for each cluster | ISRG Root X1, ISRG Root X2 |
 
-Every image is sized for `c4-standard-2` (2 vCPUs, 7 GB): a pool of 4 sessions and 5,632 MiB, one of whose places
+Every image is sized for `c4-standard-2` (2 vCPUs, 7 GB): a pool of 4 sessions and 5,376 MiB, one of whose places
 may hold a session prepared ahead for any prover key against a 22-bit puzzle (`max_prepared = 1`). A mainnet
 consumer lists `mainnet`'s image; `devnet-mainnet` is another, and the guide says what serving both
 clusters from one TD costs in isolation and in coupling.

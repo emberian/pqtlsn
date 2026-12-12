@@ -95,7 +95,8 @@ test("a request's policy is found in the table of combinations by its bytes, sup
   const r = L.request(unhex(F.request.data));
   const row = combination(C, r.head);
   assert.ok(row && !row.refused, JSON.stringify(row));
-  assert.deepEqual([row.mode, row.check, row.prover_pay, row.allows, row.default], ["pool", "off", "on-match", "authenticated-only", true]);
+  assert.deepEqual([row.mode, row.check, row.prover_pay, row.allows, row.suite, row.default], ["pool", "off", "on-match", "authenticated-only", "TLS_AES_128_GCM_SHA256", true]);
+  assert.equal(combination(C, { ...r.head, SUITE: 0x02 }).refused, "ChainSuite", "a request declaring AES-256-GCM: refused at CreateRequest");
   assert.deepEqual(row.engines, ["authenticated"], "an authenticated-only request is served under that engine alone");
   const any = combination(C, { ...r.head, ENGINES: L.L.engines.ANY });
   assert.deepEqual([any.allows, any.default, any.refused], ["any", false, "PoolAnyEngine"], "the same pool policy accepting any engine: refused at CreateRequest");

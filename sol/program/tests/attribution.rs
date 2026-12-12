@@ -2014,7 +2014,6 @@ fn uncommitted(d: &[u8]) -> bool {
         (rq::N_RECORDS, 4),
         (rq::BUFFER_LEN, 4),
         (rq::ENGINE, 1),
-        (rq::SUITE, 1),
         (rq::OVER, 1),
         (rq::APPRAISAL, wa::appraisal::LEN),
     ]

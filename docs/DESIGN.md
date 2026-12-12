@@ -183,7 +183,7 @@ credential stays in the requester's process, a private part of its request recor
 
 | # | Who | What | State after |
 |---|---|---|---|
-| 1 | requester | `CreateRequest`: the server name and SHA-256 of its key (the program computes `server_id`); the template digest (in pool mode the template buffer, written first); the count of requests (`N_REQUESTS`) and the response limits it declares (`MAX_RESPONSE_RECORDS`, `MAX_RESPONSE_BYTES`: from the client's probe of the server, else the default limits, 7 records and 8 KiB a request, `request::default_limits`; a larger limit is asked for and priced; 0, which no client of ours sends, is stored as the largest, 256 records and `MAX_BUFFER`); for a list, its results account (made zeroed by the requester first, `results_seed`); URL; one to eight queries, which read every response; the policy, with the engines it accepts (§6); prover fee; seat fee; deadline; the named prover (pool, optional); one to four seats. It escrows both fees and the builders' 5% of each (§4). | OPEN |
+| 1 | requester | `CreateRequest`: the server name and SHA-256 of its key (the program computes `server_id`); the template digest (in pool mode the template buffer, written first); the count of requests (`N_REQUESTS`) and the response limits it declares (`MAX_RESPONSE_RECORDS`, `MAX_RESPONSE_BYTES`: from the client's probe of the server, else the default limits, 7 records and 8 KiB a request, `request::default_limits`; a larger limit is asked for and priced; 0, which no client of ours sends, is stored as the largest, 256 records and `MAX_BUFFER`); for a list, its results account (made zeroed by the requester first, `results_seed`); URL; one to eight queries, which read every response; the policy, with the engines it accepts (§6) and the suite it declares (`SUITE`: ChaCha20-Poly1305 or AES-128-GCM, the first of the client's order its probe completed, §5); prover fee; seat fee; deadline; the named prover (pool, optional); one to four seats. It escrows both fees and the builders' 5% of each (§4). | OPEN |
 | 2 | prover ↔ seat | Links under ML-KEM-1024 and ML-DSA-87. The prover runs only with the link key the seat's account names, read before it connects. The hello carries the admission block `request ‖ submitter ‖ signature`: the submitter's Ed25519 signature over the session id, which names the request, the submitter and the seat through the context. Before anything is allocated the seat checks that the request is OPEN and before its deadline, lists this seat, allows the submitter (`account::request::may_commit`), has a policy it implements with an engine the request accepts, has not struck this seat (`STRUCK`), and pays at least its floor for its count and limits; that a session bound at its hello runs the request's count of requests and response limits, with the relay ceiling those need (`Registration::runs`; a prepared session is held to them at its binding, where the count of request records it will make must be the list's); and that its seat account holds its key and owner and names its link key. It admits the requester's own key first, bounds concurrent sessions per request, and charges failures to the submitter key (`docs/RUNNING_A_SEAT.md`). | OPEN |
 | 3 | prover + seat | The session (§1), with the response check under `CHECK` (§5). | OPEN |
 | 4 | seat | Endorses the statement and the records it holds (§3): draws a release token, sets its commit-by slot, journals the endorsement with the token and its masked secret, synced, then hands the prover the lock, the commit-by slot and its Jorts signature. | OPEN |
@@ -561,8 +561,12 @@ outputs as SP 800-38D's tag comparison and Algorithm 5's plaintext bytes (with `
 authenticated, or covered by the QuickSilver proof), with no `1/p` or coin term. Segments, the commit rule and
 `KeyUpdate` following are the ChaCha20 path's, unchanged; within a segment the record stages are split by ciphertext
 bytes, which needs no argument here (no coin is tossed: each verdict is a function of the carried keys and the public
-record). So a pool request may run either suite; the client's probe keeps ChaCha20-Poly1305 first (cheaper to open
-on-chain) and takes AES-128-GCM for a server that refuses it.
+record). So a request may run either suite, and it declares which at `CreateRequest` (`SUITE`): its session runs that
+suite and no other (`policy::Rule::DeclaredSuite`, at the seat's hello and at `Commit`), `Reopen` keeps it, and its fees
+are priced by it (§10). The client's probe picks it (`answer::chain_suites`): for a checked request AES-128-GCM first,
+whose check costs a fraction of ChaCha20-Poly1305's in traffic (below), and for an unchecked one ChaCha20-Poly1305
+first, the cheaper to make the request in; the first the server completes is declared. A server that stops offering
+the declared suite leaves the request unservable until it expires, as a server that goes away does.
 
 **The check is the default for pool requests.** The client learns from the probe it runs before it creates a
 request (its requests sent in the clear as the session will send them, one a second on one connection) whether the
@@ -999,9 +1003,10 @@ costs, are in [`sol/DEPLOY.md`](../sol/DEPLOY.md).
 floor for each started KiB of a pool request's template, for each request of a batch after the first, and for what
 the request's response limits allow beyond what a single request of the default limits can commit (seven records,
 and 8 KiB with the record that crosses them: 25 KiB): a record under the check, and a KiB of what a prover can commit
-(the byte limit and the crossing record, the bytes the seat books), which carries its traffic and its opening on-chain
-(`pqtlsn_sol_wire::fees`: the seat's hello, the prover daemon, and the fees a client and the escrow page offer by
-default all use that one rule). Opening is priced at one generous rate a KiB, the same whatever the suite, the
+(the byte limit and the crossing record, the bytes the seat books), which carries its traffic and its opening on-chain.
+The check's terms (the checked session, a record, a KiB) are those of the suite the request declares (§5), each
+measured (`pqtlsn_sol_wire::fees`: the seat's hello, the prover daemon, and the fees a client and the escrow page offer
+by default all use that one rule). Opening is priced at one generous rate a KiB, the same whatever the suite, the
 queries and the records: what a byte costs `Open` varies about tenfold with the JSON's shape, and the client finds
 each `Open`'s budget by simulating it (`pqtlsn_sol_seat::opening`), so no constant decides whether a response opens.
 The rate is both parties': the seat may have to open the whole response itself (an unopened release pays nobody, §4).
@@ -1011,9 +1016,10 @@ whoever caused it (an expired request returns every fee to its requester), and a
 The stock floors, which a profile that names none gets, are the owner's: a session floor of 67 DREGG for a seat
 and 69 for a prover, and 4.2 a started KiB of template for both (2026-12-12). They sit above what a cost model
 gives (`pqtlsn_sol_wire::fees::cost`, below), which is their justification; the checked floors add the model's
-check surcharge to them (36 DREGG for a seat and 37 for a prover: the check, the four records the default limit
-allows past the expected response and the one that crosses it, and the two server `KeyUpdate`s the check may follow,
-apart only by rounding: 103 and 106), and the batch and response terms are the model's. Opening what the session
+check surcharge under the declared suite to them (the check, the four records the default limit allows past the
+expected response and the one that crosses it, and the two server `KeyUpdate`s the check may follow: under
+ChaCha20-Poly1305 41 DREGG for both, so 108 and 110; under AES-128-GCM 19, so 86 and 88), and the batch and response
+terms are the model's. Opening what the session
 floor covers is not in the model: an 8 KiB JSON answer with one query opens in one or two `Open`s (about 16,000
 lamports), while the opening rate would price the allowance's 25 KiB at more than the session floor itself.
 `Floors::SEAT` and `Floors::PROVER` are made by `cost::stock`, which refuses at compile time a choice below the
@@ -1039,18 +1045,24 @@ or read:
 | machine | 0.00010 | 0.00010 | |
 | Solana | 0.00110 | 0.00256 | |
 | total | 0.00986 | 0.01132 | |
+| ***Check terms by declared suite*** (`two_party.rs` `checked_fee_terms_under_both_suites`, bb2, whole two-party sessions, `tags+close`; ChaCha20-Poly1305 / AES-128-GCM) | | | |
+| a further response record of an answer | 18,070 / 486 kB | the same | 13 records against 5 of the same bytes (the 12,600 kB before came from batch sessions, records spread across answers) |
+| a further KiB under the check | 604 / 419 kB | the same | a 32,000-byte answer against a short one, two records each |
+| a followed server `KeyUpdate` | 37,079 / 30,487 kB | the same | two updates against none, the same seven records |
+| the checked baseline (three records) | 191,000 / 173,436 kB | the same | ChaCha20-Poly1305's study §2.1; AES-128-GCM's that less what it saves on a whole seven-record session (235.8 against 147.9 MB) beyond its four records past three |
 | ***Modeled floors, DREGG*** (cost × 1.5, rounded up to two significant figures) | | | |
-| session (132 MB, study §2.1, and 20 KiB past the expected response at the KiB rate) | 30 | 34 | |
-| under the check (191 MB, study §2.1; the same 20 KiB; five records past the expected three at 12.6 MB; two followed server `KeyUpdate`s, 38.3 MB each, measured) | 66 | 71 | |
+| session (132 MB, study §2.1, and 20 KiB past the expected response at ChaCha20-Poly1305's KiB rate) | 30 | 34 | |
+| under the check, ChaCha20-Poly1305 (its baseline; the same 20 KiB; five records past the expected three; two followed `KeyUpdate`s) | 71 | 75 | |
+| under the check, AES-128-GCM (the same, at its rates) | 49 | 53 | |
 | a started KiB of template (22 MB: 5.7 MB online and 16 MB offline a kB, LR §3) | 4.1 | 4.1 | |
 | a further request of a batch (21.3 MB, measured) | 3.9 | 3.9 | |
-| a further response record under the check (12.6 MB, measured) | 2.3 | 2.3 | |
-| a further KiB a prover can commit (0.62 MB, measured; its opening, 14,090 lamports, and for a prover also its upload: 15,402) | 6.5 | 7.1 | |
+| a further response record under the check, ChaCha20-Poly1305 / AES-128-GCM | 3.3 / 0.089 | 3.3 / 0.089 | |
+| a further KiB a prover can commit (its traffic; its opening, 14,090 lamports, and for a prover also its upload: 15,402) | 6.5 | 7.1 | under either suite: the opening dominates |
 | ***Stock floors, DREGG*** (the owner's session and template floors; the rest as modeled) | | | |
 | session | **67** | **69** | the owner's choice, above 30 and 34 |
-| under the check | 103 | 106 | the session floor plus the model's 36 and 37 |
+| under the check, ChaCha20-Poly1305 / AES-128-GCM | 108 / 86 | 110 / 88 | the session floor plus the model's surcharge under the suite |
 | a started KiB of template | **4.2** | **4.2** | the owner's choice, above 4.1 |
-| a further request, response record, KiB | 3.9, 2.3, 6.5 | 3.9, 2.3, 7.1 | as modeled |
+| a further request, response record (ChaCha20-Poly1305 / AES-128-GCM), KiB | 3.9, 3.3 / 0.089, 6.5 | 3.9, 3.3 / 0.089, 7.1 | as modeled |
 
 The session's traffic is the baseline: two parties, the authenticated engine, a plain GET and a three-record
 response, with base OT and preprocessing (`RESPONSE_CHECK_STUDY_2026-12-11.md` §2.1). Egress is most of every
@@ -1058,9 +1070,11 @@ traffic term, so the floors move almost in proportion to the egress price and in
 session terms and the KiB term. The engine has no term: only pool templates are priced per KiB, and a pool request allows only
 the authenticated engine. A machine's idle hours are not in a floor: an operator whose machine waits for work most of
 the day prices that in its own floors. The builders' share stays 5% on top (§4). The default `max_bond` is the bond
-of a stock seat's floor for the longest checked template with the default limits, 390.39 DREGG. At the stock floors a
-single request of the default limits pays 67 / 69 DREGG (103 / 106 checked); the largest request (32 requests, 256
-records, `MAX_BUFFER`, the longest template, checked) 1,435.90 to a seat and 1,473.10 to a prover.
+of a stock seat's floor for the longest checked template with the default limits declaring ChaCha20-Poly1305 (the
+costlier), 395.64 DREGG. At the stock floors a single request of the default limits pays 67 / 69 DREGG unchecked;
+checked, 108 / 110 declaring ChaCha20-Poly1305 and 86 / 88 declaring AES-128-GCM; the largest request (32 requests,
+256 records, `MAX_BUFFER`, the longest template, checked) 1,689.90 to a seat and 1,726.10 to a prover under
+ChaCha20-Poly1305, 868.36 and 904.56 under AES-128-GCM.
 
 ## 11. Attacks, and what stops each
 

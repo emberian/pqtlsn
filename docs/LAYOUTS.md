@@ -429,19 +429,20 @@ Length: 65 bytes.
 | 37 | 1 | `check` | u8 |
 | 38 | 1 | `engines` | u8 |
 | 39 | 1 | `answer` | u8 |
-| 40 | 1 | `n_requests` | u8 |
-| 41 | 2 | `max_response_records` | u16 |
-| 43 | 4 | `max_response_bytes` | u32 |
-| 47 | 1 | `n_provers` | u8 |
-| 48 | 32 n_provers | `provers` | n_provers x 32 |
-| 48 + 32 n_provers | 32 | `recipient` | 32 |
-| 80 + 32 n_provers | 32 | `spki_sha256` | 32 |
-| 112 + 32 n_provers | 1 | `name_len` | u8 |
-| 113 + 32 n_provers | name_len | `name` | name_len |
-| 113 + 32 n_provers + name_len | 32 | `template` | 32 |
-| 145 + 32 n_provers + name_len | 2 | `url_len` | u16 |
-| 147 + 32 n_provers + name_len | url_len | `url` | url_len |
-| 147 + 32 n_provers + name_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
+| 40 | 1 | `suite` | u8 |
+| 41 | 1 | `n_requests` | u8 |
+| 42 | 2 | `max_response_records` | u16 |
+| 44 | 4 | `max_response_bytes` | u32 |
+| 48 | 1 | `n_provers` | u8 |
+| 49 | 32 n_provers | `provers` | n_provers x 32 |
+| 49 + 32 n_provers | 32 | `recipient` | 32 |
+| 81 + 32 n_provers | 32 | `spki_sha256` | 32 |
+| 113 + 32 n_provers | 1 | `name_len` | u8 |
+| 114 + 32 n_provers | name_len | `name` | name_len |
+| 114 + 32 n_provers + name_len | 32 | `template` | 32 |
+| 146 + 32 n_provers + name_len | 2 | `url_len` | u16 |
+| 148 + 32 n_provers + name_len | url_len | `url` | url_len |
+| 148 + 32 n_provers + name_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
 
 ## Sizes, limits and hash domains
 

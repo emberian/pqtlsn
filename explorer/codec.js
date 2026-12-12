@@ -207,7 +207,7 @@ export const resultsSeed = (request) => utf8("r" + hex(key(request)).slice(0, 31
  * serves it (`engines`, `splits`, `seats`); a refused one names its rule (`refused`) and carries
  * the rule's message (`why`). `null`: bytes no row has. */
 export function combination(C, H) {
-  const key = [H.MODE, H.CHECK, H.PROVER_PAY, H.ENGINES, H.ANSWER].map((b) => Number(b ?? 0)).join(".");
+  const key = [H.MODE, H.CHECK, H.PROVER_PAY, H.ENGINES, H.ANSWER, H.SUITE].map((b) => Number(b ?? 0)).join(".");
   const row = C.policies.find((p) => p.key === key);
   if (!row) return null;
   return row.refused ? { ...row, why: (C.rules.find((x) => x.name === row.refused) || {}).why || "" } : row;

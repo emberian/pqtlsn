@@ -3063,6 +3063,7 @@ mod tests {
             a[request::MODE] = request::MODE_SELF;
             a[request::ENGINES] = request::ENGINES_ANY;
             a[request::ANSWER] = answer;
+            a[request::SUITE] = request::SUITE_CHACHA20_POLY1305;
             a[request::RECIPIENT..request::RECIPIENT + 32].fill(u8::from(answer == request::ANSWER_SEALED) * 9);
             let reg = Registration::read(&a).unwrap();
             for start in [Release::Relayed, Release::Deferred, Release::Sealed] {

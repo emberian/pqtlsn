@@ -192,17 +192,18 @@ fn json() -> String {
     let all: Vec<String> = Request::all()
         .map(|r| {
             // `key`: the policy as a request account holds it (mode, check, prover pay, engines,
-            // answer, as bytes), for a page that reads an account to find its row without an
-            // encoding of its own.
-            let key = format!("{}.{}.{}.{}.{}", r.mode as u8, r.check as u8, r.prover_pay as u8, r.engines as u8, r.answer as u8);
+            // answer, suite, as bytes), for a page that reads an account to find its row without
+            // an encoding of its own.
+            let key = format!("{}.{}.{}.{}.{}.{}", r.mode as u8, r.check as u8, r.prover_pay as u8, r.engines as u8, r.answer as u8, r.suite as u8);
             let head = format!(
-                "{{\"key\":{},\"mode\":{},\"check\":{},\"prover_pay\":{},\"allows\":{},\"answer\":{},\"default\":{}",
+                "{{\"key\":{},\"mode\":{},\"check\":{},\"prover_pay\":{},\"allows\":{},\"answer\":{},\"suite\":{},\"default\":{}",
                 js(&key),
                 js(r.mode.name()),
                 js(r.check.name()),
                 js(r.prover_pay.name()),
                 js(r.engines.name()),
                 js(r.answer.name()),
+                js(r.suite.name()),
                 r.engines == Engines::default_for(r.mode)
             );
             match request(&r) {

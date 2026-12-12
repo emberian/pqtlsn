@@ -14,7 +14,7 @@ builder = "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"
 programs = { base = "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo" }
 
 [devnet.seats.attested]
-min_fee = 300000000
+# fee floors: the stock ones (the profile's defaults, `pqtlsn_sol_wire::fees::Floors::SEAT`)
 
 [devnet.seats.attested.attested]
 rpc_roots = ["/etc/pqtlsn-sol/rpc-roots/isrg-root-x1.der", "/etc/pqtlsn-sol/rpc-roots/isrg-root-x2.der"]
@@ -54,7 +54,7 @@ priority_fee = 10000
 acknowledge_mainnet = true
 
 [mainnet.seats.attested]
-min_fee = 300000000
+# fee floors: the stock ones (the profile's defaults, `pqtlsn_sol_wire::fees::Floors::SEAT`)
 
 [mainnet.seats.attested.attested]
 rpc_roots = ["/etc/pqtlsn-sol/rpc-roots/isrg-root-x1.der", "/etc/pqtlsn-sol/rpc-roots/isrg-root-x2.der"]

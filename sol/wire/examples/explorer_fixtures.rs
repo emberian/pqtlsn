@@ -67,6 +67,7 @@ fn main() {
     r[rq::N_QUERIES] = 2;
     r[rq::PROVER_PAY] = rq::PAY_ON_MATCH;
     r[rq::ENGINES] = rq::ENGINES_AUTHENTICATED_ONLY;
+    r[rq::SUITE] = rq::SUITE_AES_128_GCM;
     r[rq::STRUCK] = 0b01;
     put(&mut r, rq::ATTEMPT, &1u32.to_le_bytes());
     put(&mut r, rq::NONCE, &7u64.to_le_bytes());

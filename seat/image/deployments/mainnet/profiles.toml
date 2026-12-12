@@ -17,7 +17,7 @@ priority_fee = 10000
 acknowledge_mainnet = true
 
 [mainnet.seats.attested]
-min_fee = 300000000
+# fee floors: the stock ones (the profile's defaults, `pqtlsn_sol_wire::fees::Floors::SEAT`)
 
 [mainnet.seats.attested.attested]
 rpc_roots = ["/etc/pqtlsn-sol/rpc-roots/isrg-root-x1.der", "/etc/pqtlsn-sol/rpc-roots/isrg-root-x2.der"]
@@ -31,7 +31,7 @@ listen = "0.0.0.0:47910"
 engines = ["authenticated", "asymmetric"]
 servers = ["api.kraken.com"]
 max_sessions = 4
-memory_budget_mb = 5632
+memory_budget_mb = 5376
 
 [mainnet.seats.attested.serve.deadlines_s]
 hello = 20

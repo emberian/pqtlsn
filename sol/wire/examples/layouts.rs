@@ -632,7 +632,7 @@ fn accounts(out: &mut String) {
             f("MAX_RESPONSE_BYTES", rq::MAX_RESPONSE_BYTES, 4, "u32 (the response limit in bytes of records)"),
             f("RESPONSES", rq::RESPONSES, 1, "u8 (responses read whole)"),
             f("RESULT_RESPONSE", rq::RESULT_RESPONSE, 1, "u8 (UNANSWERED: the response that did not match)"),
-            f("SUITE", rq::SUITE, 1, "u8 (the committed session's suite: 1 TLS_AES_128_GCM_SHA256, 3 TLS_CHACHA20_POLY1305_SHA256)"),
+            f("SUITE", rq::SUITE, 1, "u8 (the suite the request declares, its session runs and Open opens: 1 TLS_AES_128_GCM_SHA256, 3 TLS_CHACHA20_POLY1305_SHA256)"),
             f("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32, "32 (the serving seat's link-key hash, recorded at Commit)"),
             f("APPRAISAL", rq::APPRAISAL, pqtlsn_sol_wire::attest::appraisal::LEN, "the serving seat's appraisal as `Commit` copied it from its record (table \"Appraisal\"; zero: not attested)"),
             f("RECIPIENT", rq::RECIPIENT, 32, "32 (a sealed request's recipient, an Ed25519 key; zero: public)"),
@@ -1043,6 +1043,9 @@ fn json_extra() {
             ("DEFAULT_RESPONSE_RECORDS", u64::from(rq::default_limits(1).0)),
             ("DEFAULT_RESPONSE_BYTES", u64::from(rq::default_limits(1).1)),
             ("MAX_RECORD", u64::from(rq::MAX_RECORD)),
+            // The suites a request may declare (`SUITE`, the low byte of the code point).
+            ("SUITE_AES_128_GCM", u64::from(rq::SUITE_AES_128_GCM)),
+            ("SUITE_CHACHA20_POLY1305", u64::from(rq::SUITE_CHACHA20_POLY1305)),
             // A record's share of an `Open`'s budget besides its bytes (`ix::RECORD_COST`), which
             // the tab seat's opening counts its work in (`seat/web/release.js`).
             ("RECORD_COST", u64::from(pqtlsn_sol_wire::ix::RECORD_COST)),

@@ -725,7 +725,7 @@ const fn default_direct_wait_s() -> u64 {
 }
 
 /// The default `max_bond`: the bond (a seat fee and its 5% builders' share) of a stock seat's floor
-/// for the longest checked template with the default limits (390.39 DREGG), so the stock daemon
+/// for the longest checked template with the default limits declaring ChaCha20-Poly1305 (395.64 DREGG), so the stock daemon
 /// serves every such request a client prices for stock seats; an honest prover's bond comes back
 /// on every outcome but FAULTED.
 const fn default_max_bond() -> u64 {

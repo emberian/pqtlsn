@@ -386,15 +386,18 @@ test("a reading meets the condition as pqtlsn_escrow::meets reads it, and readin
 
 test("the escrow page's default fees are the Rust client's, by the stock floors", () => {
   assert.ok(F.pool.default_fees.length > 0);
-  for (const [n, checked, seat, prover, requests, maxRecords, maxBytes] of F.pool.default_fees) {
-    assert.deepEqual(es.defaultFees(L, n, checked, { requests, maxRecords, maxBytes }), { seat: BigInt(seat), prover: BigInt(prover) }, `${n} B, checked ${checked}, ${requests} requests, limits ${maxRecords} / ${maxBytes}`);
+  for (const [n, checked, seat, prover, requests, maxRecords, maxBytes, suite] of F.pool.default_fees) {
+    assert.deepEqual(es.defaultFees(L, n, checked, { requests, maxRecords, maxBytes, suite }), { seat: BigInt(seat), prover: BigInt(prover) }, `${n} B, checked ${checked}, ${requests} requests, limits ${maxRecords} / ${maxBytes}, suite ${suite}`);
   }
   // The page's own requests declare the default limits (layouts.json's), which the session floor
   // covers; one that declares none is priced as the largest.
   const C = L.request_consts;
-  const [n, checked, seat, prover] = F.pool.default_fees.find(([, c, , , r, rec, by]) => c && r === 1 && rec === C.DEFAULT_RESPONSE_RECORDS && by === C.DEFAULT_RESPONSE_BYTES);
+  const [n, checked, seat, prover] = F.pool.default_fees.find(([, c, , , r, rec, by, s]) => c && r === 1 && rec === C.DEFAULT_RESPONSE_RECORDS && by === C.DEFAULT_RESPONSE_BYTES && s === C.SUITE_AES_128_GCM);
   assert.deepEqual(es.defaultFees(L, n, checked), { seat: BigInt(seat), prover: BigInt(prover) });
-  const [, , seatNone] = F.pool.default_fees.find(([m, c, , , r, rec, by]) => m === n && c && r === 1 && rec === 0 && by === 0);
+  const [, , seatNone] = F.pool.default_fees.find(([m, c, , , r, rec, by, s]) => m === n && c && r === 1 && rec === 0 && by === 0 && s === C.SUITE_AES_128_GCM);
+  // A checked request declaring ChaCha20-Poly1305 is priced above the same one declaring AES-128-GCM.
+  const [, , seatChaCha] = F.pool.default_fees.find(([m, c, , , r, rec, by, s]) => m === n && c && r === 1 && rec === C.DEFAULT_RESPONSE_RECORDS && by === C.DEFAULT_RESPONSE_BYTES && s === C.SUITE_CHACHA20_POLY1305);
+  assert.ok(BigInt(seatChaCha) > BigInt(seat), "the check under ChaCha20-Poly1305 costs more");
   assert.ok(BigInt(seatNone) > BigInt(seat), "the largest limits cost more than the default ones");
 });
 

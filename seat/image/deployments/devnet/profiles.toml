@@ -15,7 +15,7 @@ builder = "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"
 programs = { base = "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo" }
 
 [devnet.seats.attested]
-min_fee = 300000000
+# fee floors: the stock ones (the profile's defaults, `pqtlsn_sol_wire::fees::Floors::SEAT`)
 
 [devnet.seats.attested.attested]
 rpc_roots = ["/etc/pqtlsn-sol/rpc-roots/isrg-root-x1.der", "/etc/pqtlsn-sol/rpc-roots/isrg-root-x2.der"]
@@ -28,7 +28,7 @@ expiry_slots = 17280000
 listen = "0.0.0.0:47910"
 engines = ["authenticated", "asymmetric"]
 max_sessions = 4
-memory_budget_mb = 5632
+memory_budget_mb = 5376
 
 [devnet.seats.attested.serve.deadlines_s]
 hello = 20
