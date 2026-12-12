@@ -709,6 +709,10 @@ pub struct Profile {
     pub prover: Option<Prover>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<Local>,
+    /// What `pqtlsn-sol status` watches beyond the profile's own seats, keypair and prover
+    /// (`crate::status::Watch`, `docs/OPERATING.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<crate::status::Watch>,
 }
 
 fn auto() -> String {

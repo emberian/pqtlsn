@@ -2,15 +2,15 @@
 // words. Every DOM node is built with textContent (a server's bytes, a name in a request, a URL are
 // all someone else's), and nothing is fetched from another origin but the RPC endpoint.
 
-import { Layouts, STATEMENT_TABLES, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key } from "./codec.js";
+import { Layouts, STATEMENT_TABLES, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key, isAddress, requestAddress } from "./codec.js";
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions, slotWords } from "./rpc.js";
 import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, silentEvents, requestEvents } from "./history.js";
 import { findAll, chainOutcome, SUITES } from "./tls.js";
-import { CLUSTERS, PROGRAMS } from "./clusters.js";
+import { CLUSTERS, PROGRAMS, chosenRpc, saveRpc, endpointWords, endpointLabel } from "./clusters.js";
 import { codeWords, stateWords, releaseEnd, programErrorWords, TYPE_WORDS } from "./words.js";
-import { readSentry, fromNs } from "./sentry.js";
+import { readSentry, readSentryAt, fromNs } from "./sentry.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,7 +29,8 @@ function h(tag, attrs = {}, ...kids) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Configuration from the address bar: ?cluster=devnet|localnet|custom&rpc=…&program=…
+// Configuration from the address bar: ?cluster=devnet|localnet|custom&rpc=…&program=…; the
+// endpoint of a named cluster also from what this browser saved (clusters.js `chosenRpc`).
 
 const q = new URLSearchParams(location.search);
 const ctx = { L: null, rpc: null, cluster: null, programs: {}, gen: 0, slot: null, slotAt: 0 };
@@ -53,19 +54,32 @@ function configure() {
     ? tried.length ? h("p", { class: "bad", id: "cluster-note" }, `This link tried to set ${tried.map((k) => k + "=").join(", ")}: ignored. On ${sel.value} the program ids are built into this page.`) : null
     : h("p", { class: "custom", id: "cluster-note" }, `Cluster ${sel.value}: program ids from the address (${Object.entries(ctx.cluster.programs).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join("; ") || "none"}), NOT the project's deployment. Nothing here is vouched for by the project.`);
   if (note) $("nav").before(note);
-  const rpcUrl = q.get("rpc") || c.rpc;
-  $("rpc").value = rpcUrl || "";
+  // A named cluster's endpoint: the link's rpc= (this visit), else the one this browser saved, else
+  // the default (none on mainnet). A custom cluster's comes from its link alone, as its ids do.
+  const known = !!CLUSTERS[sel.value];
+  const chosen = known ? chosenRpc(sel.value, q) : { url: q.get("rpc") || "", from: q.get("rpc") ? "link" : "none" };
+  ctx.endpoint = chosen;
+  $("rpc").value = chosen.url || "";
+  $("rpc").placeholder = known && !CLUSTERS[sel.value].rpc ? "your endpoint's URL (kept in this browser only)" : "";
+  $("rpc-from").textContent = known ? endpointWords(chosen, sel.value) : chosen.url ? "from this link" : "enter the cluster's endpoint";
+  $("rpc-default").hidden = !(known && chosen.from === "saved");
   $("program").value = ctx.cluster.programs.sol || "";
   $("program").readOnly = named;
-  ctx.rpc = new Rpc(rpcUrl, { onWait: (w) => setWait(w) });
+  ctx.rpc = new Rpc(chosen.url, { onWait: (w) => setWait(w) });
   sel.onchange = () => { const p = new URLSearchParams(); p.set("cluster", sel.value); location.search = p.toString(); };
+  // Read: a named cluster's endpoint is saved in this browser (so the links this page makes never
+  // carry it, nor the key a provider's URL holds); a custom cluster's stays in the address.
   $("read").onclick = () => {
     const p = new URLSearchParams();
     p.set("cluster", sel.value);
-    if ($("rpc").value && $("rpc").value !== (CLUSTERS[sel.value] || {}).rpc) p.set("rpc", $("rpc").value);
+    const v = $("rpc").value.trim();
+    if (known) {
+      try { saveRpc(sel.value, v); } catch (e) { status(e.message); return; }
+    } else if (v) p.set("rpc", v);
     if (!named && $("program").value) p.set("program", $("program").value);
     location.search = p.toString();
   };
+  $("rpc-default").onclick = () => { saveRpc(sel.value, ""); const p = new URLSearchParams(); p.set("cluster", sel.value); location.search = p.toString(); };
 }
 
 let waitMsg = null, statusMsg = "";
@@ -162,7 +176,9 @@ async function route() {
   const show = () => { if (alive()) main.replaceChildren(out); };
   try {
     if (!P()) { out.append(h("p", { class: "warn" }, ctx.cluster.name === "mainnet" ? "sol-pqtlsn is not deployed on Solana mainnet yet: there is nothing of it to read there." : "No sol-pqtlsn program id for this cluster: enter one above.")); show(); return; }
-    if (kind === "request" && arg) await viewRequest(out, arg, show, alive);
+    if (!ctx.rpc.url) { out.append(h("p", { class: "warn" }, ctx.cluster.rpcNote || "No RPC endpoint: enter one above.")); show(); return; }
+    if (kind === "address" && arg) await viewAddress(arg);
+    else if (kind === "request" && arg) await viewRequest(out, arg, show, alive);
     else if (kind === "seat" && arg) await viewSeat(out, arg, show, alive, more || null);
     else if (kind === "tx" && arg) await viewTx(out, arg, show, alive);
     else if (kind === "activity") await viewActivity(out, show, alive, arg || null);
@@ -180,6 +196,46 @@ async function route() {
   if (alive()) { status(""); document.body.dataset.done = "1"; window.explorerCalls = { total: ctx.rpc.calls, byMethod: { ...ctx.rpc.byMethod } }; }
 }
 
+// -- finding one thing without a listing ------------------------------------------------------------
+
+/** What a view that needed a listing says when the endpoint refuses it or keeps limiting: what it
+ *  cannot draw, and that everything reached from an address still opens (the lookup above). */
+function cannotList(e, what) {
+  return h("div", { class: "card" }, h("p", { class: "warn" }, e.refused
+    ? `This endpoint does not list a program's accounts (${e.message}), so ${what} cannot be drawn here.`
+    : `This endpoint is still rate-limiting after the page waited and retried (${e.message}), so ${what} cannot be drawn now.`),
+  h("p", {}, "A request, a seat or a transaction still opens from its address or signature (above), and the program's recent transactions are under ", link("activity", "activity"), ": those read by address, not by listing. With your own endpoint (above) the lists come back."));
+}
+
+/** A form that opens one request, seat or transaction: by address or signature, or a request by
+ *  its requester and nonce (its address derived: ["request", requester, nonce]). No listing. */
+function lookup() {
+  const any = h("input", { class: "wide", placeholder: "an address or a transaction signature", spellcheck: "false", autocomplete: "off" });
+  const requester = h("input", { class: "wide", placeholder: "requester's address", spellcheck: "false", autocomplete: "off" });
+  const nonce = h("input", { placeholder: "nonce", inputmode: "numeric", size: "8" });
+  const err = h("span", { class: "bad" });
+  const go = (f) => { try { location.hash = f(); err.textContent = ""; } catch (e) { err.textContent = e.message; } };
+  const open = h("button", { type: "button" }, "open");
+  open.onclick = () => go(() => { const v = any.value.trim(); if (!/^[1-9A-HJ-NP-Za-km-z]{32,90}$/.test(v)) throw new Error("not an address or a signature"); return `#/address/${v}`; });
+  const derive = h("button", { type: "button" }, "open the request");
+  derive.onclick = () => go(() => {
+    const r = requester.value.trim();
+    if (!isAddress(r)) throw new Error("the requester: an address");
+    if (!/^\d+$/.test(nonce.value.trim())) throw new Error("the nonce: a number");
+    return `#/request/${requestAddress(P(), r, nonce.value.trim())}`;
+  });
+  return h("div", { class: "bar", id: "lookup" }, h("label", {}, "find ", any), open, h("label", {}, " or a request by ", requester), nonce, derive, err);
+}
+
+/** An address or a signature, sent to its view: a signature to the transaction, an address to the
+ *  view of what the program holds there (a seat, else a request, open or closed: one read). */
+async function viewAddress(arg) {
+  if (arg.length > 50) { location.replace(`#/tx/${arg}`); return; }
+  const acct = await ctx.rpc.account(arg);
+  const k = acct && acct.owner === P() ? ctx.L.kind(acct.data).kind : null;
+  location.replace(`#/${k === "seat" ? "seat" : "request"}/${arg}`);
+}
+
 // -- overview ------------------------------------------------------------------------------------
 
 async function viewOverview(out, show, alive, only = null, at = 0) {
@@ -189,15 +245,21 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
   const c = ctx.cluster;
   const genesis = await ctx.rpc.genesis().catch((e) => `(${e.message})`);
   out.append(h("h2", {}, "Cluster"), kv([
-    ["RPC", ctx.rpc.url],
+    ["RPC", endpointLabel(ctx.rpc.url), h("span", { class: "dim" }, ` (${ctx.endpoint.from === "saved" ? "saved in this browser" : ctx.endpoint.from === "link" ? "from this link" : "the page's default"})`)],
     ["genesis", h("span", { class: "addr" }, genesis), c.genesis ? [" ", yes(genesis === c.genesis, genesis === c.genesis ? `is ${c.name}'s` : `is not ${c.name}'s (${c.genesis})`)] : ""],
     ["slot", ctx.slot ?? "—"],
     ["slot time", `${Math.round(ctx.rpc.slotMs)} ms `, h("span", { class: "dim" }, ctx.rpc.slotMeasured ? "(the cluster's recent performance samples)" : "(not read from the cluster: the typical slot time pqtlsn-sol-wire's timing gives)")],
     ["sol-pqtlsn", h("span", { class: "addr" }, P())],
   ]));
+  out.append(lookup());
   show();
   status("listing the program's accounts");
-  const all = await listing();
+  let all;
+  try { all = await listing(); } catch (e) {
+    if (!e.refused && !e.limited) throw e;
+    out.append(cannotList(e, "the lists of open requests and seats"));
+    return;
+  }
   const counts = new Map();
   for (const a of all) counts.set(a.magic, (counts.get(a.magic) || 0) + 1);
   const M = L.L.magic;
@@ -418,7 +480,7 @@ async function viewRequest(out, addr, show, alive) {
   // values after the request's own account is closed.
   let kept = [];
   if (ctx.cluster.programs.sentry && ctx.S?.sentry) {
-    const x = await readSentry(ctx.rpc, ctx.cluster.programs.sentry, ctx.S.sentry).catch(() => null);
+    const x = await artifactsNamedBy(events, ctx.cluster.programs.sentry).catch(() => null);
     for (const a of x?.artifacts || []) {
       for (const [label, rd] of [["first", a.first], ["latest", a.latest], ["first yanked", a.firstYanked], ["alarm A", a.alarmA], ["alarm B", a.alarmB]]) {
         if (rd?.request === addr) kept.push({ where: `${a.crate} ${a.version} (${label} reading of artifact ${a.address.slice(0, 8)}…)`, rd });
@@ -434,6 +496,21 @@ async function viewRequest(out, addr, show, alive) {
   out.append(h("h2", {}, `Every transaction that named it (${events.length})`), table(["slot", "time", "transaction", "instructions"], events.map((e) => h("tr", {},
     h("td", {}, e.slot), h("td", {}, when(e.time)), h("td", {}, link(`tx/${e.sig}`, e.sig.slice(0, 16) + "…", "hash"), e.err ? h("span", { class: "bad" }, " failed") : ""),
     h("td", { class: "wrap" }, e.ixs.map((i) => i.d.name).join(", ") || h("span", { class: e.missing ? "warn" : "dim" }, e.missing ? "(the RPC did not return this transaction)" : "(none of this program's)"))))));
+}
+
+/** The registry sentry's artifacts a request's own transactions name, decoded: a sentry stores a
+ *  reading of a request only in an instruction that takes the request account (Record, Alarm), so
+ *  those transactions are among the request's, and they name every artifact that can hold one of
+ *  its readings. The transactions are already read (cached); the artifacts are one
+ *  getMultipleAccounts, no listing of the sentry's accounts. */
+async function artifactsNamedBy(events, sentry) {
+  const at = new Set();
+  for (const e of events) {
+    if (e.err || e.missing) continue;
+    const tx = await ctx.rpc.tx(e.sig).catch(() => null);
+    for (const ix of tx ? programInstructions(tx, sentry, b58decode) : []) for (const a of ix.accounts) at.add(a);
+  }
+  return readSentryAt(ctx.rpc, sentry, ctx.S.sentry, [...at]);
 }
 
 /** Who was paid what at settlement, from the Settle transaction's token balance changes (the
@@ -872,7 +949,12 @@ async function viewContradictions(out, show, alive) {
     if (!g.items.some((i) => i.address === item.address)) g.items.push(item);
     groups.set(id, g);
   };
-  const reqs = await requestAccounts();
+  let reqs;
+  try { reqs = await requestAccounts(); } catch (e) {
+    if (!e.refused && !e.limited) throw e;
+    out.append(h("h2", {}, "Contradictions"), cannotList(e, "the open requests to compare"));
+    return;
+  }
   for (const { address, r } of reqs) {
     if (r.head.STATE !== L.L.states.FULFILLED) continue;
     // Response 0's values are in the request account (a list's others in its results account).
@@ -965,7 +1047,12 @@ async function viewSentry(out, show) {
   if (!id) { out.append(h("p", { class: "dim" }, "Not deployed on this cluster.")); return; }
   const S = ctx.S.sentry;
   status("reading the sentry's accounts");
-  const x = await readSentry(ctx.rpc, id, S);
+  let x;
+  try { x = await readSentry(ctx.rpc, id, S); } catch (e) {
+    if (!e.refused && !e.limited) throw e;
+    out.append(cannotList(e, "the sentry's sentries and artifacts"));
+    return;
+  }
   out.append(h("p", { class: "notice" }, "Program ", h("span", { class: "addr" }, id), `: ${x.sentries.length} sentr${x.sentries.length === 1 ? "y" : "ies"}, ${x.artifacts.length} artifact${x.artifacts.length === 1 ? "" : "s"}`,
     x.unknown.length ? `, ${x.unknown.length} of an unknown layout (${[...new Set(x.unknown.map((u) => u.magic))].join(", ")}), not decoded` : "", "."));
   for (const s of x.sentries) {

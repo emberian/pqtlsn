@@ -17,6 +17,9 @@ pub struct Out {
     fields: Map<String, Value>,
     /// Set by an entry of a loop that failed while the loop went on.
     failed: bool,
+    /// The exit status of a command that succeeded but reports a level (`status`: 1 a warning, 2
+    /// failing).
+    exit: Option<u8>,
     notes: Notes,
 }
 
@@ -85,6 +88,11 @@ impl Out {
         }
     }
 
+    /// Exit `code` when the command succeeds (`status`'s verdict: 0, 1 or 2).
+    pub fn exit_code(&mut self, code: u8) {
+        self.exit = Some(code);
+    }
+
     /// An entry of a loop failed; the command goes on but exits 1.
     pub fn entry_failed(&mut self) {
         self.failed = true;
@@ -111,7 +119,7 @@ impl Out {
         if failed {
             ExitCode::from(1)
         } else {
-            ExitCode::SUCCESS
+            ExitCode::from(self.exit.unwrap_or(0))
         }
     }
 }

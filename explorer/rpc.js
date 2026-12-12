@@ -1,11 +1,17 @@
 // A read-only Solana JSON-RPC client that is gentle with public endpoints:
 // - one queue for the whole page, one call in flight, a pause between calls that widens after every
-//   HTTP 429 (and narrows again slowly), the server's Retry-After honoured, the wait shown;
+//   HTTP 429 (and narrows again slowly), the server's Retry-After honoured, every wait jittered and
+//   shown;
+// - on a public endpoint (api.<cluster>.solana.com), each method kept under the limit that endpoint
+//   sets per address (`PUBLIC_LIMITS`), so a page waits its turn instead of being refused;
 // - a cache in memory and in sessionStorage, so a reload or a second visit to a view costs almost
 //   nothing. Each answer is kept with the slot it was read at: an immutable answer (a transaction,
 //   the genesis hash) for the session, any other until the chain has moved `maxAgeSlots` past it;
 // - batch reads: getMultipleAccounts (100 a call), getProgramAccounts with dataSlice for a list.
-// It sends nothing but reads: no method that takes a transaction or a key exists here.
+// It sends nothing but reads: no method that takes a transaction or a key exists here. An endpoint
+// that refuses a method (HTTP 403, a disabled or unknown method) throws an error with `refused`
+// set, and one still limiting after every try an error with `limited` set, so a page can say what
+// it cannot read and draw what it can.
 
 import { b64decode, b58encode } from "./codec.js";
 
@@ -18,6 +24,71 @@ const BATCH = 100;
 // kept until the chain has moved 3,000 slots past them (minutes at any slot time measured).
 const SAMPLES = 10;
 const SAMPLES_AGE_SLOTS = 3000;
+
+// What the public endpoints allow one address, per method, as their `x-ratelimit-method-limit`
+// headers said on 2026-12-12 (devnet and mainnet alike; a page cannot read those headers itself,
+// they are not exposed to scripts): 10 getProgramAccounts, getSignaturesForAddress or
+// getTransaction calls, 50 getMultipleAccounts, 150 of any other, each a window of about 10 s.
+// Mainnet's public endpoint also refuses every request that carries a web page's Origin (HTTP
+// 403), so on mainnet a page reads through an endpoint the visitor gives it.
+export const PUBLIC_LIMITS = Object.freeze({ getProgramAccounts: 10, getSignaturesForAddress: 10, getTransaction: 10, getMultipleAccounts: 50, "*": 150 });
+export const PUBLIC_WINDOW_MS = 10000;
+/** Whether `url` is one of Solana's public endpoints (whose `PUBLIC_LIMITS` apply). */
+export const isPublicEndpoint = (url) => /^https:\/\/api\.(?:mainnet-beta|devnet|testnet)\.solana\.com\/?$/.test(String(url || ""));
+
+/** A wait of about `ms`: between half of it and all of it, so pages that were limited together do
+ *  not all ask again at the same instant. `random` is Math.random's shape. */
+export function jittered(ms, random = Math.random) {
+  return Math.round(ms / 2 + (random() * ms) / 2);
+}
+
+/** Calls per method within a sliding window (`limits[method]`, else `limits["*"]`; none: no limit). */
+export class Budget {
+  constructor(limits, windowMs, now = () => Date.now()) {
+    this.limits = limits;
+    this.windowMs = windowMs;
+    this.now = now;
+    this.sent = new Map();
+  }
+  limit(method) { return this.limits?.[method] ?? this.limits?.["*"] ?? 0; }
+  recent(method) {
+    const t = this.now();
+    const s = (this.sent.get(method) || []).filter((x) => x > t - this.windowMs);
+    this.sent.set(method, s);
+    return s;
+  }
+  /** Milliseconds until one more call of `method` fits in its window (0: now). */
+  waitFor(method) {
+    const lim = this.limit(method);
+    if (!lim) return 0;
+    const s = this.recent(method);
+    return s.length < lim ? 0 : Math.max(0, s[s.length - lim] + this.windowMs - this.now());
+  }
+  spend(method) { if (this.limit(method)) this.recent(method).push(this.now()); }
+  /** The endpoint said too many: count the method's window as spent from now. */
+  full(method) {
+    const lim = this.limit(method);
+    if (lim) this.sent.set(method, Array(lim).fill(this.now()));
+  }
+}
+
+/** Whether an endpoint's answer refuses the method outright (asking again will not help): HTTP 401,
+ *  403, 405 or 410, or a JSON-RPC error saying the method is unknown, disabled, forbidden or not
+ *  indexed (`-32601`, `-32010` "excluded from account secondary indexes", a provider's 403). */
+export function isRefusal({ status = 200, code = null, message = "" } = {}) {
+  if ([401, 403, 405, 410].includes(status)) return true;
+  if ([-32601, -32010, 401, 403, 410].includes(Number(code))) return true;
+  return /forbidden|disabled|not (?:allowed|supported|available)|excluded from account secondary indexes|method not found/i.test(String(message));
+}
+
+/** An error from the endpoint, with `method`, `status`, `code`, and `refused` (`isRefusal`) or
+ *  `limited` (still HTTP 429 after every try). */
+export class RpcFailure extends Error {
+  constructor(message, { method, status = null, code = null, refused = false, limited = false } = {}) {
+    super(message);
+    Object.assign(this, { method, status, code, refused, limited });
+  }
+}
 
 /** The milliseconds a slot takes, from a `getRecentPerformanceSamples` answer: the samples'
  *  periods over the slots they counted. Null when they count none (no answer, an endpoint that
@@ -50,8 +121,12 @@ function store() {
 }
 
 export class Rpc {
-  constructor(url, { gapMs = 300, maxGapMs = 4000, tries = 8, maxAgeSlots = 150, onWait = () => {}, fetchImpl = globalThis.fetch.bind(globalThis), storage = store() } = {}) {
+  constructor(url, { gapMs = 300, maxGapMs = 4000, tries = 8, maxAgeSlots = 150, onWait = () => {}, fetchImpl = globalThis.fetch.bind(globalThis), storage = store(), limits = isPublicEndpoint(url) ? PUBLIC_LIMITS : null, windowMs = PUBLIC_WINDOW_MS, random = Math.random } = {}) {
     this.url = url;
+    // Per-method pacing: the public endpoints' limits on those endpoints, none on any other (the
+    // visitor's own endpoint sets its own; a 429 from it still widens the gap below).
+    this.budget = new Budget(limits, windowMs);
+    this.random = random;
     this.gapMs = gapMs;
     this.minGapMs = gapMs;
     this.maxGapMs = maxGapMs;
@@ -150,9 +225,12 @@ export class Rpc {
   async send(method, params) {
     let wait = 1000;
     for (let t = 0; ; t++) {
+      const turn = this.budget.waitFor(method);
+      if (turn > 0) await this.pause(turn + jittered(250, this.random), `keeping under the endpoint's limit of ${this.budget.limit(method)} ${method} calls in ${Math.round(this.budget.windowMs / 1000)} s: the next in ${((turn + 250) / 1000).toFixed(1)} s`);
       const idle = this.lastSent + this.gapMs - Date.now();
       if (idle > 0) await new Promise((r) => setTimeout(r, idle));
       this.lastSent = Date.now();
+      this.budget.spend(method);
       this.calls++;
       this.byMethod[method] = (this.byMethod[method] || 0) + 1;
       let res;
@@ -163,25 +241,33 @@ export class Rpc {
           body: JSON.stringify({ jsonrpc: "2.0", id: ++this.id, method, params }),
         });
       } catch (e) {
-        if (t + 1 >= this.tries) throw new Error(`${method}: ${e.message}`);
-        await this.pause(wait, `${method}: network error, asking again`);
+        // A browser reports a refused cross-origin answer (no CORS headers) as a network error too.
+        if (t + 1 >= this.tries) throw new RpcFailure(`${method}: ${e.message} (the endpoint could not be reached, or refused this page)`, { method });
+        const ms = jittered(wait, this.random);
+        await this.pause(ms, `${method}: network error, asking again in ${(ms / 1000).toFixed(1)} s`);
         wait = Math.min(wait * 2, 30000);
         continue;
       }
       if (res.status === 429 || res.status === 503) {
-        // The endpoint says too fast: space every later call further apart, and wait as told.
+        // The endpoint says too fast: space every later call further apart, count this method's
+        // window as spent, and wait as told (or a doubling wait), jittered.
         this.gapMs = Math.min(this.gapMs * 2, this.maxGapMs);
-        if (t + 1 >= this.tries) throw new Error(`${method}: HTTP ${res.status} after ${this.tries} tries (the endpoint is limiting this address: try again later, or enter your own endpoint above)`);
+        this.budget.full(method);
+        if (t + 1 >= this.tries) throw new RpcFailure(`${method}: HTTP ${res.status} after ${this.tries} tries (the endpoint is limiting this address: try again later, or enter your own endpoint above)`, { method, status: res.status, limited: true });
         const ra = Number(res.headers.get("retry-after"));
-        const ms = Number.isFinite(ra) && ra > 0 ? Math.min(ra, 60) * 1000 : wait;
-        await this.pause(ms, `the endpoint answered HTTP ${res.status} (too many requests): waiting ${(ms / 1000).toFixed(1)} s before asking again`);
+        const ms = Number.isFinite(ra) && ra > 0 ? Math.min(ra, 60) * 1000 + jittered(500, this.random) : jittered(wait, this.random);
+        await this.pause(ms, `the RPC endpoint is rate-limiting this page (HTTP ${res.status}): retrying in ${(ms / 1000).toFixed(1)} s`);
         wait = Math.min(wait * 2, 30000);
         continue;
       }
       this.gapMs = Math.max(this.minGapMs, Math.floor(this.gapMs * 0.9));
-      if (!res.ok) throw new Error(`${method}: HTTP ${res.status}`);
-      const j = await res.json();
-      if (j.error) throw new Error(`${method}: ${j.error.message} (${j.error.code})`);
+      let j = null;
+      try { j = await res.json(); } catch { /* not JSON: the status speaks */ }
+      if (j?.error) {
+        const { code, message } = j.error;
+        throw new RpcFailure(`${method}: ${message} (${code})`, { method, status: res.status, code, refused: isRefusal({ status: res.status, code, message }) });
+      }
+      if (!res.ok || !j) throw new RpcFailure(`${method}: HTTP ${res.status}`, { method, status: res.status, refused: isRefusal({ status: res.status }) });
       return j.result;
     }
   }

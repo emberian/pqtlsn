@@ -39,7 +39,7 @@
 // most that can leave it.
 // window.seatChain exposes the same steps to a test driver.
 
-import { CLUSTERS as NAMED } from "./explorer/clusters.js";
+import { CLUSTERS as NAMED, chosenRpc, saveRpc, endpointWords } from "./explorer/clusters.js";
 import { b58encode, hex, unhex } from "./explorer/codec.js";
 import * as sol from "./solana.js";
 import { openAfterRelease, pick, releaseAndOpen, releaseAlone, restOfResponse, REQUEST as RQ, RELEASE_PRIORITY_FEE } from "./release.js";
@@ -87,32 +87,70 @@ export const MAX_DIALS = 40;
 
 const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
-/** The first OPEN request of `program` that lists `seat`, has not struck it, allows an engine
- *  this tab serves (`engines`, the page's engine= values; none: both) and whose deadline is after the
+/** What a tab remembers between its looks for work (`openRequestFor`): the newest transaction of
+ *  its seat's history it has read, and the accounts those transactions named that may be requests
+ *  listing the seat. */
+export const newWatch = () => ({ newest: null, candidates: new Set() });
+
+/** The first OPEN request of `program` that lists `seat`, has not struck it, allows an engine this
+ *  tab serves (`engines`, the page's engine= values; none: both) and whose deadline is after the
  *  finalized slot, as `endpoint` holds it at `finalized` (the commitment the seat reads at): its
- *  address, or null. One the seat would refuse at its hello is not work. `rpc(endpoint, method,
- *  params)` is solana.js `rpc`. */
-export async function openRequestFor(rpc, endpoint, program, seat, engines = []) {
+ *  address, or null. One the seat would refuse at its hello is not work.
+ *
+ *  Found from the seat's own history, never by listing the program's accounts: a request that
+ *  lists the seat names it in its CreateRequest (the program takes each listed seat's account), so
+ *  that transaction is among the seat's. Each look reads the seat's transactions since the last
+ *  (`watch`, from `newWatch`: one getSignaturesForAddress, and one getTransaction for each new one),
+ *  keeps the accounts they named as candidates, and reads the candidates' heads in one
+ *  getMultipleAccounts a hundred (its context slot is the finalized slot the deadlines are compared
+ *  with). A candidate stays one while it is a request account listing the seat in any state (a
+ *  Reopen makes a request OPEN again without naming the seat); anything else is dropped. A look
+ *  with nothing new costs one call, two while a request is held. `rpc(endpoint, method, params)` is
+ *  solana.js `rpc`. */
+export async function openRequestFor(rpc, endpoint, program, seat, engines = [], watch = newWatch()) {
   const authenticated = !engines.length || engines.includes("authenticated");
-  const slot = BigInt(await rpc(endpoint, "getSlot", [{ commitment: "finalized" }]));
-  const magic = b58encode(new TextEncoder().encode(REQUEST.magic));
-  for (let i = 0; i < REQUEST.maxSeats; i++) {
-    const filters = [
-      { memcmp: { offset: 0, bytes: magic } },
-      { memcmp: { offset: REQUEST.state, bytes: b58encode(Uint8Array.of(REQUEST.open)) } },
-      { memcmp: { offset: REQUEST.seats + 32 * i, bytes: b58encode(seat) } },
-    ];
-    const span = REQUEST.struck + 1 - REQUEST.deadline;
-    const got = await rpc(endpoint, "getProgramAccounts", [b58encode(program), { commitment: "finalized", encoding: "base64", dataSlice: { offset: REQUEST.deadline, length: span }, filters }]);
-    for (const a of got || []) {
-      const d = b64(a.account.data[0]);
-      if (d.length !== span || new DataView(d.buffer).getBigUint64(0, true) <= slot) continue;
-      if (d[REQUEST.struck - REQUEST.deadline] & (1 << i)) continue;
-      if (d[REQUEST.engines - REQUEST.deadline] === REQUEST.authenticatedOnly && !authenticated) continue;
-      return a.pubkey;
-    }
+  const seatAt = b58encode(seat), prog = b58encode(program);
+  const fresh = [];
+  for (let before = null; ;) {
+    const cfg = { limit: 1000, commitment: "finalized" };
+    if (watch.newest) cfg.until = watch.newest;
+    if (before) cfg.before = before;
+    const page = await rpc(endpoint, "getSignaturesForAddress", [seatAt, cfg]);
+    fresh.push(...page);
+    if (page.length < 1000) break;
+    before = page[page.length - 1].signature;
   }
-  return null;
+  // Oldest first; a transaction the endpoint does not return yet is read again at the next look.
+  for (const s of fresh.reverse()) {
+    if (!s.err) {
+      const tx = await rpc(endpoint, "getTransaction", [s.signature, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "finalized" }]);
+      if (!tx) break;
+      const m = tx.transaction.message;
+      const keys = [...m.accountKeys, ...(tx.meta?.loadedAddresses?.writable || []), ...(tx.meta?.loadedAddresses?.readonly || [])];
+      if (keys.includes(prog)) for (const k of keys) if (k !== seatAt && k !== prog) watch.candidates.add(k);
+    }
+    watch.newest = s.signature;
+  }
+  const list = [...watch.candidates];
+  const magic = new TextEncoder().encode(REQUEST.magic);
+  let found = null;
+  for (let k = 0; k < list.length; k += 100) {
+    const at = list.slice(k, k + 100);
+    const r = await rpc(endpoint, "getMultipleAccounts", [at, { encoding: "base64", commitment: "finalized", dataSlice: { offset: 0, length: REQUEST.struck + 1 } }]);
+    const slot = BigInt(r.context.slot);
+    r.value.forEach((a, j) => {
+      const d = a && a.owner === prog ? b64(a.data[0]) : null;
+      const place = d && d.length === REQUEST.struck + 1 && magic.every((x, i) => d[i] === x)
+        ? Array.from({ length: REQUEST.maxSeats }, (_, i) => i).find((i) => seat.every((x, n) => d[REQUEST.seats + 32 * i + n] === x)) : undefined;
+      if (place === undefined) { watch.candidates.delete(at[j]); return; }
+      if (found || d[REQUEST.state] !== REQUEST.open) return;
+      if (new DataView(d.buffer, d.byteOffset).getBigUint64(REQUEST.deadline, true) <= slot) return;
+      if (d[REQUEST.struck] & (1 << place)) return;
+      if (d[REQUEST.engines] === REQUEST.authenticatedOnly && !authenticated) return;
+      found = at[j];
+    });
+  }
+  return found;
 }
 
 /**
@@ -210,7 +248,9 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
   box.append(buttons);
   const btn = (text, f) => { const b = el("button", { textContent: text }); b.onclick = () => run(text, f); buttons.append(b, " "); return b; };
 
-  const state = { seat: null, seatAddress: null, signer: null, genesis: null, txs: [], releases: new Map(), withOpen: new Set(), report: null };
+  // A wait for a limiting endpoint is said on the status line (solana.js `rpcWaiting`).
+  sol.rpcWaiting.say = (w) => { if (w) status(w); };
+  const state = { seat: null, seatAddress: null, watch: newWatch(), signer: null, genesis: null, txs: [], releases: new Map(), withOpen: new Set(), report: null };
   window.seatChain = state;
   let airdropBtn = null;
   const note = (s) => { txP.append(el("div", {}, s)); };
@@ -234,7 +274,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
       if (!c.program) clusterP.append(el("span", { className: "warn", textContent: "sol-pqtlsn is not deployed on mainnet yet: this page sends nothing there. " }));
       else clusterP.append(el("label", {}, ackBox, " I accept this notice; send to mainnet."), " ");
     }
-    if (c.rpcNote) clusterP.append(c.rpcNote, " ");
+    if (isNamed()) clusterP.append(`${endpointWords(endpoint, clusterSel.value)}. `);
     if (c.mint) clusterP.append(`Fees and payments are in one token, mint ${c.mint}. `);
     if (c.faucet) clusterP.append("Devnet SOL for your key: ", el("a", { href: c.faucet, target: "_blank", rel: "noopener noreferrer", textContent: c.faucet }), " (devnet refuses the RPC airdrop). ");
     const g = el("span", { textContent: "genesis: asking the endpoints..." });
@@ -248,9 +288,13 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
   }
   // A named cluster (one with a genesis hash) has its program built in; any other is custom.
   const isNamed = () => !!cluster().genesis;
+  // A named cluster's endpoints: the link's rpc= (this visit), else those this browser saved (an
+  // edit of the field saves them: clusters.js `saveRpc`), else the default (none on mainnet).
+  let endpoint = { url: "", from: "none" };
   function fillCluster() {
     const c = cluster();
-    rpcIn.value = q.has("rpc") && isNamed() ? q.getAll("rpc").join(", ") : c.rpc.join(", ");
+    endpoint = isNamed() ? chosenRpc(clusterSel.value, q) : { url: c.rpc.join(", "), from: "default" };
+    rpcIn.value = endpoint.url;
     programIn.value = isNamed() ? c.program : "";
     programIn.readOnly = isNamed();
     customP.classList.toggle("hidden", isNamed());
@@ -261,7 +305,13 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     return showCluster();
   }
   clusterSel.onchange = () => { fillCluster(); };
-  rpcIn.onchange = () => { showCluster(); };
+  rpcIn.onchange = () => {
+    if (isNamed()) {
+      try { saveRpc(clusterSel.value, rpcIn.value); endpoint = { url: rpcIn.value.trim(), from: rpcIn.value.trim() ? "saved" : "none" }; } catch (e) { status(e.message || String(e)); }
+      if (!rpcIn.value.trim()) { endpoint = chosenRpc(clusterSel.value, new URLSearchParams()); rpcIn.value = endpoint.url; }
+    }
+    showCluster();
+  };
 
   // The seat and its keys.
   const seat = await makeSeat({ onEvent: showEvent });
@@ -370,6 +420,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
       data: bytes,
     }], { rentBytes: [SEAT_LEN, KEY_RECORD_LEN], words: "CreateSeat: the seat account's rent and its key record's (the seat's comes back when you close it), and the fee." });
     state.seatAddress = address;
+    state.watch = newWatch();
     state.expiry = expiry;
     seatP.textContent = `This tab's seat account: ${b58encode(address)} (expires at slot ${expiry}). A requester lists this seat; the seat serves only such a request.`;
     status("seat created; waiting for you to serve");
@@ -469,7 +520,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     state.stopped = false;
     const report = await serveLoop({
       once: !!link.relay,
-      work: () => openRequestFor(sol.rpc, url(endpoints()[0]), program(), state.seatAddress, q.getAll("engine")),
+      work: () => openRequestFor(sol.rpc, url(endpoints()[0]), program(), state.seatAddress, q.getAll("engine"), state.watch),
       session: () => seat.serve({ args, onRelease, journal: hex(state.seatAddress), link }),
       wait: (ms) => new Promise((r) => setTimeout(r, ms)),
       say: (s, kept = true) => { status(`serving: ${s}`); if (kept) note(s); },

@@ -135,6 +135,7 @@ pub fn profile_of(g: &Global, a: &Args, name: &str, yes: bool) -> Res<Profile> {
         provers: Default::default(),
         prover: None,
         local: None,
+        status: None,
     })
 }
 

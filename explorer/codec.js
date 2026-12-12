@@ -153,6 +153,42 @@ export function acceptOf(b, { exact = false } = {}) {
   return { seats: seats.map(b58encode), images: images.map(hex), platforms: platforms.map(hex), floors, provers: provers.map(b58encode), len: at };
 }
 
+// --- program addresses -----------------------------------------------------------------------------
+// A program address must not be an Ed25519 point: y (255 bits, little-endian) decompresses iff
+// (y^2 - 1) / (d y^2 + 1) is a square mod p (curve25519-dalek's `decompress`, which the runtime uses).
+const ED_P = (1n << 255n) - 19n;
+function modpow(b, e) {
+  let r = 1n;
+  b %= ED_P;
+  while (e > 0n) { if (e & 1n) r = (r * b) % ED_P; b = (b * b) % ED_P; e >>= 1n; }
+  return r;
+}
+const ED_D = (((-121665n * modpow(121666n, ED_P - 2n)) % ED_P) + ED_P) % ED_P;
+/** Whether 32 bytes decompress to an Ed25519 point. */
+export function onCurve(bytes) {
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
+  y %= ED_P;
+  const y2 = (y * y) % ED_P;
+  const u = (y2 - 1n + ED_P) % ED_P, v = (ED_D * y2 + 1n) % ED_P;
+  const x2 = (u * modpow(v, ED_P - 2n)) % ED_P;
+  return x2 === 0n || modpow(x2, (ED_P - 1n) / 2n) === 1n;
+}
+const PDA_TAG = new TextEncoder().encode("ProgramDerivedAddress");
+/** [address bytes, bump] of the program address of `seeds` (bytes) under `program` (base58 or
+ *  bytes), as `find_program_address`: an address is derived, never searched for on the chain. */
+export function programAddress(seeds, program) {
+  for (let bump = 255; bump >= 0; bump--) {
+    const h = sha256(...seeds, Uint8Array.of(bump), key(program), PDA_TAG);
+    if (!onCurve(h)) return [h, bump];
+  }
+  throw new Error("no program address");
+}
+/** `account::request`'s address: ["request", requester, nonce u64 le] under `program`, base58. */
+export function requestAddress(program, requester, nonce) {
+  return b58encode(programAddress([utf8("request"), key(requester), le(BigInt(nonce), 8)], program)[0]);
+}
+
 /** `create_with_seed(base, seed, owner)`: the address SHA-256(base ‖ seed ‖ owner). */
 export const seedAddress = (base, seed, owner) => sha256(key(base), seed, key(owner));
 /** `account::request::buffer_seed`: the request address's first 32 hex digits. */

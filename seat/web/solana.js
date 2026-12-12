@@ -5,7 +5,7 @@
 // build, summarise for the visitor, sign, send, and follow until its fate is known. Bytes, base58
 // and base64 are the explorer's (explorer/codec.js), which signs nothing and imports none of this.
 
-import { b58encode, b58decode, b64encode, b64decode, cat, eq, key, le, uint } from "./explorer/codec.js";
+import { b58encode, b58decode, b64encode, b64decode, cat, eq, key, le, uint, programAddress } from "./explorer/codec.js";
 
 export const SYSTEM = "11111111111111111111111111111111";
 export const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -23,36 +23,11 @@ export const CU_MAX = 1400000;
 export const meta = (k, signer, writable) => ({ key: key(k), signer, writable });
 
 // --- program addresses -----------------------------------------------------------------------------
-// A program address must not be an Ed25519 point: y (255 bits, little-endian) decompresses iff
-// (y^2 - 1) / (d y^2 + 1) is a square mod p (curve25519-dalek's `decompress`, which the runtime uses).
-const P = (1n << 255n) - 19n;
-const D = (((-121665n * modpow(121666n, P - 2n)) % P) + P) % P;
-function modpow(b, e) {
-  let r = 1n;
-  b %= P;
-  while (e > 0n) { if (e & 1n) r = (r * b) % P; b = (b * b) % P; e >>= 1n; }
-  return r;
-}
-function onCurve(bytes) {
-  let y = 0n;
-  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
-  y %= P;
-  const y2 = (y * y) % P;
-  const u = (y2 - 1n + P) % P, v = (D * y2 + 1n) % P;
-  const x2 = (u * modpow(v, P - 2n)) % P;
-  return x2 === 0n || modpow(x2, (P - 1n) / 2n) === 1n;
-}
-const sha256 = async (b) => new Uint8Array(await crypto.subtle.digest("SHA-256", b));
 
 /** [address, bump] of the program address of `seeds` under `program` (base58 or bytes), as
- *  `find_program_address`. */
+ *  `find_program_address` (explorer/codec.js `programAddress`). */
 export async function pda(seeds, program) {
-  const tag = new TextEncoder().encode("ProgramDerivedAddress");
-  for (let bump = 255; bump >= 0; bump--) {
-    const h = await sha256(cat(...seeds, Uint8Array.of(bump), key(program), tag));
-    if (!onCurve(h)) return [h, bump];
-  }
-  throw new Error("no program address");
+  return programAddress(seeds, program);
 }
 
 /** `owner`'s associated Token-2022 account of `mint`. */
@@ -148,9 +123,13 @@ export const signatureOf = (tx) => { const { sigAt } = parseTx(tx); return b58en
 
 // --- JSON-RPC ----------------------------------------------------------------------------------------
 let rpcId = 0;
+/** Told of each wait for an endpoint that is limiting (`say(words)`, then `say(null)` when the call
+ *  goes again), so a page can show it rather than look stuck. */
+export const rpcWaiting = { say: null };
 // A public endpoint that answers 429 (api.devnet.solana.com does, under a confirmation poll) is
-// asked again after its Retry-After, else after 0.5 s doubling to 8 s, for up to about 40 s. Every
-// call here is safe to repeat (a sendTransaction of the same signed transaction lands at most once).
+// asked again after its Retry-After, else after 0.5 s doubling to 8 s (each wait jittered between
+// half and all of it, so tabs limited together do not ask again together), for up to about 40 s.
+// Every call here is safe to repeat (a sendTransaction of the same signed transaction lands at most once).
 export async function rpc(url, method, params = []) {
   const body = JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params });
   let res;
@@ -158,8 +137,10 @@ export async function rpc(url, method, params = []) {
     res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
     if (res.status !== 429 || waited >= 40000) break;
     const after = Number.parseInt(res.headers.get("retry-after") || "", 10);
-    const wait = Number.isFinite(after) ? Math.min(after, 10) * 1000 : backoff;
+    const wait = Number.isFinite(after) ? Math.min(after, 10) * 1000 : Math.round(backoff / 2 + (Math.random() * backoff) / 2);
+    rpcWaiting.say?.(`the RPC endpoint is rate-limiting this page (HTTP 429): retrying ${method} in ${(wait / 1000).toFixed(1)} s`);
     await new Promise((r) => setTimeout(r, wait));
+    rpcWaiting.say?.(null);
     waited += wait;
   }
   if (!res.ok) throw new Error(`${url} ${method}: HTTP ${res.status}`);

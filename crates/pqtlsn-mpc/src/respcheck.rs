@@ -15,7 +15,7 @@
 //! only size of a record whose inner plaintext is one `KeyUpdate`, which the rule follows), once
 //! it holds [`SEGMENT_RECORDS`] records, and at the end. Each stage of a run holds the material of
 //! every record of its segment at once (at a seat under the authenticated engine about 47 MiB a
-//! ChaCha20 record made on demand, about 93 KiB a byte of AES-128-GCM record), so bounding a segment bounds what a check holds, whatever the response
+//! ChaCha20 record made on demand, about 39 KiB a byte of AES-128-GCM record), so bounding a segment bounds what a check holds, whatever the response
 //! limit lets the server send: a seat books one segment (`crate::daemon::session_memory`), and every
 //! limit the chain allows is one a seat can book. Each segment is one run of the steps below
 //! ([`check_segment`], under AES-128-GCM [`gcm_check_segment`]), under the key of its
@@ -159,7 +159,9 @@
 //!   keystream of its last block, 10,240 AND), the tag comparison and its Horner steps in `H^K`
 //!   (2,187 AND each, `ceil(m / K) - 1` for `m` GHASH blocks): 10,391 AND for `close_notify`,
 //!   14,749 for 331 bytes, 27,871 for 4 KiB, 80,359 for 16 KiB. The XOR forms are not free in
-//!   memory: a 16 KiB record's stage has 23.5 million wires, hence the stages by bytes.
+//!   memory: a 16 KiB record's stage has 10.8 million wires (the products with public blocks run
+//!   `gf128_mul_pub`, theorem `PqTlsn.Circuit.Gf128Pub.gf128pub_circuit_eval`, which folds to about
+//!   8,600 XOR gates for a public operand where `gf128_mul` gave 21,000), hence the stages by bytes.
 //!
 //! Splitting a segment's records over several stages changes nothing the argument below stands
 //! on: there is no coin, each verdict is a function of the carried keys and the record's public
@@ -1022,7 +1024,7 @@ pub fn gcm_check_segment<E: Engine>(
 }
 
 /// The most ciphertext bytes one AES-128-GCM record stage holds: a stage's memory grows with its
-/// records' bytes (the XOR forms of the GHASH products, about 93 KiB a byte at a seat under the
+/// records' bytes (the XOR forms of the GHASH products, about 39 KiB a byte at a seat under the
 /// authenticated engine), so a segment's records are read in stages of at most this many bytes,
 /// and a longer record in a stage of its own ([`gcm_stage_groups`]).
 pub const GCM_STAGE_BYTES: usize = 8 << 10;
@@ -2483,23 +2485,28 @@ mod cost {
         let server_keys = server_keys_stage(gcm, &[0; 256], 0).unwrap().circuit.ands;
         let next_secret = next_secret_stage(&[0; 256], 0).unwrap().circuit.ands;
         let mut prg = Prg::new(&[0x3d; 32], 0);
-        // One product of a public block with a secret power, as the record programs replay it:
-        // the multiplier's rows by kind, and the XOR gates and wires the replay emits.
-        let mul = Artifact::Gf128Mul.circuit();
-        let and_rows = mul.and_rows();
-        let mut b = Builder::new();
-        let mut x: Vec<Bit> = prg.bytes(16).iter().flat_map(|v| (0..8).map(move |i| Bit::Const((v >> i) & 1 == 1))).collect();
-        x.extend(b.carried(128));
-        mul.instantiate(&mut b, &x);
-        let c = b.finish();
-        eprintln!(
-            "gf128_mul: {} rows, {and_rows} AND rows, {} linear; with a public operand: {} AND, {} gates, {} wires past its 128 inputs",
-            mul.rows.len(),
-            mul.rows.len() - and_rows,
-            c.ands,
-            c.gates.len(),
-            c.wires - 128
-        );
+        // One product of a public block with a secret power, as the record programs replay it
+        // (`gf128_mul_pub`), beside the general multiplier on the same operands: rows by kind, and
+        // the XOR gates and wires the replay emits.
+        let block: Vec<Bit> = prg.bytes(16).iter().flat_map(|v| (0..8).map(move |i| Bit::Const((v >> i) & 1 == 1))).collect();
+        for art in [Artifact::Gf128MulPub, Artifact::Gf128Mul] {
+            let mul = art.circuit();
+            let and_rows = mul.and_rows();
+            let mut b = Builder::new();
+            let mut x = block.clone();
+            x.extend(b.carried(128));
+            mul.instantiate(&mut b, &x);
+            let c = b.finish();
+            eprintln!(
+                "{}: {} rows, {and_rows} AND rows, {} linear; with a public operand: {} AND, {} gates, {} wires past its 128 inputs",
+                art.name(),
+                mul.rows.len(),
+                mul.rows.len() - and_rows,
+                c.ands,
+                c.gates.len(),
+                c.wires - 128
+            );
+        }
         for k in [8usize, 32] {
             let key = gcm_key_stage(&[0; 128], 0, k).unwrap().circuit.ands;
             eprintln!("GCM K={k}: key stage {key} AND; server keys {server_keys}; a followed KeyUpdate: next secret {next_secret} + server keys {server_keys} + key stage {key} = {}", next_secret + server_keys + key);

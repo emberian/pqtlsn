@@ -88,8 +88,16 @@ test("every module the page imports is served, and nothing else in explorer/ is"
 });
 
 test("the page makes only reads: no transaction, signing or key API is referenced", () => {
+  // The one thing kept beyond the session: the endpoint the visitor chose, in clusters.js, under its
+  // one key (`rpcKey`); no other module touches localStorage.
+  const LOCAL = "const local = () => { try { return globalThis.localStorage || null; } catch { return null; } };";
   for (const f of FILES.filter((f) => f.endsWith(".js"))) {
-    const s = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+    let s = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+    if (f === "clusters.js") {
+      assert.ok(s.includes(LOCAL), "clusters.js reaches localStorage through `local` alone");
+      assert.deepEqual(s.match(/storage\?\.setItem\([^,]*,/g), ["storage?.setItem(rpcKey(name),"], "and writes only the endpoint's key");
+      s = s.replace(LOCAL, "");
+    }
     assert.doesNotMatch(s, /sendTransaction|simulateTransaction|requestAirdrop|signTransaction|signMessage|localStorage|eval\(|new Function|innerHTML|insertAdjacentHTML|document\.write/, f);
   }
 });

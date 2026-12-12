@@ -6,7 +6,7 @@
 // ../lib/lockfile.js, checked against the Rust client.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
+import { clusterFromQuery, bindEndpoint, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
 import { readLock, pathPackages, manifestName, advisorySummary, entriesDigest, postBatches, postRoom, accountLen as attestationLen, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
 import { decode, owned, b58encode, b58decode, b64decode, hex, eq, utf8, isAddress, acceptWire } from "../explorer/codec.js";
 import { artifactOf, sentryOf } from "../explorer/sentry.js";
@@ -57,8 +57,7 @@ const seatLabel = () => (!C.custom && C.name === "devnet" && C.services.seat ? {
 async function main() {
   C = clusterFromQuery(q, (w) => st?.wait(w));
   st = statusLine($("status"), C.rpc);
-  $("rpc").value = C.url || "";
-  $("rpc").onchange = () => { const p = new URLSearchParams(location.search); p.set("rpc", $("rpc").value.trim()); location.search = p.toString(); };
+  bindEndpoint($("rpc"), C);
   $("cluster-notice").replaceChildren(clusterBanner(C, "Solana devnet, the demo deployment. Its program ids, its test DREGG and every account here change without notice when the code moves (sol/DEVNET.md); nothing on devnet is worth money. Research code, not audited.", h));
   if (C.custom) $("cluster-notice").classList.add("custom");
   if (C.custom && !C.entered) { customSetup($("view"), C, ["lockfile", "sentry"], h); $("create").classList.add("hidden"); st.set("a custom deployment: enter it below"); return; }
@@ -104,7 +103,19 @@ async function lookup(target, gen = generation) {
   const view = $("view");
   view.replaceChildren(h("p", { class: "dim" }, "reading…"));
   st.set(`reading the attestations of ${target}`);
-  const { subject, list } = await attestationsOf(target);
+  let found;
+  try { found = await attestationsOf(target); } catch (e) {
+    // Finding a program's attestations is the one listing this page makes (an attestation's address
+    // is its creator's key, not derived from the program); one link to an attestation needs none.
+    if (!e.refused && !e.limited || gen !== generation) throw e;
+    view.replaceChildren(h("h2", {}, `The attestations of ${target}`), h("p", { class: "warn" }, e.refused
+      ? `This endpoint does not list a program's accounts (${e.message}), so the attestations of a program cannot be found through it.`
+      : `This endpoint is still rate-limiting after the page waited and retried (${e.message}), so the attestations of a program cannot be found now.`),
+    h("p", {}, "An attestation's own link (", h("code", {}, "#attestation=<its address>"), ", the link its creator shares) opens without a listing, every check included. With your own endpoint (above) the search comes back."));
+    st.set("cannot list attestations through this endpoint");
+    return;
+  }
+  const { subject, list } = found;
   const slot = await C.rpc.slot();
   if (gen !== generation) return;
   if (!list.length) {
@@ -121,6 +132,30 @@ async function lookup(target, gen = generation) {
   badgeUrls.push(...parts.flatMap((p) => [...(p.querySelectorAll?.("img[data-badge]") || [])].map((i) => i.src)));
   view.replaceChildren(...parts);
   st.set(`read ${list.length} attestation${list.length > 1 ? "s" : ""}`);
+}
+
+/** The flags of the attestation at `address` (`a` decoded, `arts` its entries' artifacts), read at
+ *  their addresses, never listed: a flag lives at ["flag", attestation, its created slot, index,
+ *  kind] (`AttIx.flagAddress`), and the attestation counts the flags made (N_FLAGS), so the page
+ *  reads the likely ones first (a yanked artifact's YANKED, an entry OSV listed an advisory for's
+ *  ADVISORY), then the others, a hundred to a getMultipleAccounts, until it has found as many as
+ *  the attestation counts. None counted: no read at all. */
+async function flagsOf(address, a, arts) {
+  if (!a.nFlags) return [];
+  const K = S.lockfile.consts;
+  const likely = [], rest = [];
+  a.entries.forEach((e, i) => {
+    (arts[i]?.yanked ? likely : rest).push([i, K.YANKED]);
+    (e.advisory === "LISTED" ? likely : rest).push([i, K.ADVISORY]);
+  });
+  const found = [];
+  const order = [...likely, ...rest];
+  for (let k = 0; k < order.length && found.length < a.nFlags; k += 100) {
+    const at = (await Promise.all(order.slice(k, k + 100).map(([i, kind]) => ix.flagAddress(address, a.createdSlot, i, kind)))).map(b58encode);
+    const accs = await C.rpc.accounts(at);
+    accs.forEach((acc, j) => { const f = acc && decodeFlag(acc, C.programs.lockfile, S); if (f?.kind && f.attestation === address) found.push({ address: at[j], ...f }); });
+  }
+  return found;
 }
 
 /** The badge images of the shown attestations: revoked when the view is drawn again. */
@@ -148,11 +183,7 @@ async function renderAttestation(address, acc, slot) {
     const art = d && artifactOf(d, S.sentry);
     return art && art.sentry === a.sentry && art.crate === a.entries[i].crate && art.version === a.entries[i].version ? art : null;
   });
-  // The flags: one listing.
-  const F = S.lockfile.flag;
-  const fr = await C.rpc.call("getProgramAccounts", [C.programs.lockfile, { encoding: "base64", commitment: "confirmed", withContext: true,
-    filters: [{ memcmp: { offset: 0, bytes: b58encode(utf8(F.magic)) } }, { memcmp: { offset: F.fields.find((x) => x.name === "ATTESTATION").at, bytes: address } }] }], { slotOf: (v) => v?.context?.slot });
-  const flags = (Array.isArray(fr) ? fr : fr.value).map((x) => ({ address: x.pubkey, ...decodeFlag({ owner: x.account.owner, data: b64decode(x.account.data[0]) }, C.programs.lockfile, S) })).filter((x) => x.kind);
+  const flags = await flagsOf(address, a, arts);
 
   const D = entriesDigest(a.entries);
   const digestOk = a.posted === a.nEntries && eq(D, a.digest);

@@ -33,6 +33,7 @@ pub mod relay;
 pub mod releases;
 pub mod seat_host;
 pub mod sentry;
+pub mod status;
 pub mod token;
 pub mod unseal;
 pub mod warm;

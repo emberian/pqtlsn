@@ -23,6 +23,7 @@ pub mod request;
 pub mod seat;
 pub mod sentry;
 pub mod show;
+pub mod status;
 pub mod unseal;
 pub mod verify;
 
@@ -90,6 +91,10 @@ pub enum Cmd {
     /// evidence, and the lists of every application you administer kept to them.
     #[command(subcommand)]
     Measurements(measurements::Cmd),
+    /// Whether a deployment is healthy, from the chain and the daemons' own state: its seats,
+    /// Intel's collateral, its wallets, stuck requests, its daemons and the relay's budget. Exits 0
+    /// healthy, 1 on a warning, 2 failing; `--watch --on-change <command>` tells you.
+    Status(status::Args),
 }
 
 /// Parse, run, print, exit.
@@ -115,6 +120,7 @@ pub fn main() -> ExitCode {
         Cmd::Sentry(c) => sentry::run(&g, c, &mut out),
         Cmd::Consumer(c) => consumer::run(&g, c, &mut out),
         Cmd::Measurements(c) => measurements::run(&g, c, &mut out),
+        Cmd::Status(a) => status::run(&g, a, &mut out),
     };
     out.finish(r)
 }

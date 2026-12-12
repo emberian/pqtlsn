@@ -3,12 +3,12 @@
 // for every read, the generated layouts (checked against the page's manifest), and what a
 // transaction signed on it may name (sent by ../solana.js, the seat page's too).
 
-import { CLUSTERS } from "../explorer/clusters.js";
+import { CLUSTERS, chosenRpc, saveRpc, endpointWords } from "../explorer/clusters.js";
 import { Rpc } from "../explorer/rpc.js";
 import { b58encode, b64decode, hex, isAddress } from "../explorer/codec.js";
 import { sha256 } from "../explorer/crypto.js";
-import { ata, sendAll as send, walletStandardWallets, walletSigner, SYSTEM, ATA_PROGRAM, TOKEN_2022 } from "../solana.js";
-import { money, tokens, clock } from "./ui.js";
+import { ata, sendAll as send, walletStandardWallets, walletSigner, rpcWaiting, SYSTEM, ATA_PROGRAM, TOKEN_2022 } from "../solana.js";
+import { money, tokens, clock, h } from "./ui.js";
 
 /** The services this project runs on devnet for the demos (sol/DEVNET.md, "Seats and a prover that
  *  stay up", and the keeper). They change when devnet is redeployed; the page is republished then. */
@@ -101,20 +101,24 @@ const customStore = () => { try { return globalThis.sessionStorage || null; } ca
 /**
  * The cluster a page works on. `?cluster=devnet` (or nothing) and `?cluster=mainnet` are the
  * project's clusters: their program ids, mint and services are the constants above
- * (explorer/clusters.js and SERVICES), and nothing in the address changes them; `rpc=` only picks
- * the endpoint (whose genesis must be the cluster's). Any other `cluster=` (localnet, custom) is a
+ * (explorer/clusters.js and SERVICES), and nothing in the address changes them; the endpoint is the
+ * visitor's choice (clusters.js `chosenRpc`: a link's `rpc=` for that visit, else the one this
+ * browser saved, else the default; its genesis must be the cluster's). Any other `cluster=` (localnet, custom) is a
  * custom deployment: its endpoint, ids and mint are the ones the visitor typed into this page and
  * confirmed (customSetup), kept in this tab, with no services and none of the project's labels.
  * `ignored` lists the parameters of the address that tried to set ids or services.
  */
 export function clusterFromQuery(q, onWait = () => {}) {
+  // A send's waits for a limiting endpoint (../solana.js) are shown where the reads' are.
+  rpcWaiting.say = onWait;
   const ignored = LINK_IDS.filter((k) => q.has(k));
   const asked = q.get("cluster");
   if (!asked || asked === "devnet" || asked === "mainnet") {
     const name = asked || "devnet";
     const c = CLUSTERS[name];
-    const url = q.get("rpc") || c.rpc;
-    return Object.freeze({ name, custom: false, ...c, programs: Object.freeze({ ...c.programs }), services: Object.freeze({ ...SERVICES[name] }), url, mint: c.mint,
+    const endpoint = chosenRpc(name, q);
+    const url = endpoint.url;
+    return Object.freeze({ name, custom: false, ...c, programs: Object.freeze({ ...c.programs }), services: Object.freeze({ ...SERVICES[name] }), url, endpoint, mint: c.mint,
       rpc: url ? new Rpc(url, { onWait }) : null, ignored });
   }
   let d = null;
@@ -122,7 +126,27 @@ export function clusterFromQuery(q, onWait = () => {}) {
   const programs = Object.fromEntries(Object.keys(CLUSTERS.devnet.programs).map((k) => [k, d?.programs?.[k] || null]));
   const url = d?.rpc || null;
   return Object.freeze({ name: "custom", custom: true, label: "a custom deployment entered in this tab", genesis: null, programs: Object.freeze(programs),
-    wallet: d?.wallet || "solana:localnet", services: Object.freeze({}), url, mint: d?.mint || null, rpc: url ? new Rpc(url, { onWait }) : null, ignored, entered: !!d });
+    wallet: d?.wallet || "solana:localnet", services: Object.freeze({}), url, endpoint: { url, from: url ? "custom" : "none" }, mint: d?.mint || null, rpc: url ? new Rpc(url, { onWait }) : null, ignored, entered: !!d });
+}
+
+/**
+ * The page's endpoint field `input`: the endpoint the page reads through, where it came from (a line
+ * after the field), and on a change the visitor's own endpoint saved in this browser (clusters.js
+ * `saveRpc`) and the page reloaded without any `rpc=` (so no link the page makes or shows carries a
+ * provider's URL or its key); "forget my endpoint" goes back to the default. A custom deployment's
+ * endpoint is the one entered in its form.
+ */
+export function bindEndpoint(input, cluster) {
+  input.value = cluster.url || "";
+  const note = h("span", { class: "dim" }), forget = h("button", { type: "button", hidden: "" }, "forget my endpoint");
+  input.after(" ", forget, " ", note);
+  if (cluster.custom) { input.readOnly = true; note.textContent = "the endpoint entered for this custom deployment"; return; }
+  if (!CLUSTERS[cluster.name].rpc) input.placeholder = "your endpoint's URL (kept in this browser only)";
+  note.textContent = endpointWords(cluster.endpoint, cluster.name);
+  forget.hidden = cluster.endpoint.from !== "saved";
+  const reload = () => { const p = new URLSearchParams(location.search); p.delete("rpc"); location.search = p.toString(); };
+  input.onchange = () => { try { saveRpc(cluster.name, input.value); reload(); } catch (e) { note.textContent = e.message; note.className = "bad"; } };
+  forget.onclick = () => { saveRpc(cluster.name, ""); reload(); };
 }
 
 /**
@@ -164,7 +188,8 @@ export function clusterBanner(cluster, devnetWords, h) {
     return h("div", { class: "custom" }, h("b", {}, "CUSTOM DEPLOYMENT: not the project's programs. "),
       cluster.entered ? [`Entered in this tab: endpoint ${cluster.url}; `, known.map(([k, v]) => `${k} ${v}`).join("; "), cluster.mint ? `; mint ${cluster.mint}` : "", ". No label on this page vouches for anyone here."] : "Nothing entered yet (below).", ignored);
   }
-  const rpcNote = cluster.url && cluster.url !== CLUSTERS[cluster.name].rpc ? ` Reading through ${cluster.url} (from the address), not the page's default endpoint; its genesis hash is checked, the program ids are the page's own.` : "";
+  const words = cluster.url && cluster.endpoint.from !== "default" ? endpointWords(cluster.endpoint, cluster.name) : "";
+  const rpcNote = words ? ` ${words[0].toUpperCase()}${words.slice(1)}, not the page's default endpoint; its genesis hash is checked, the program ids are the page's own.` : "";
   return h("div", {}, cluster.name === "devnet" ? devnetWords : cluster.name === "mainnet" ? "Mainnet: no program of sol-pqtlsn is deployed there yet; this page reads and signs nothing until it is." : "", rpcNote, ignored);
 }
 
@@ -256,6 +281,10 @@ export function explorerLink(cluster, route) {
     for (const [k, v] of Object.entries(cluster.programs)) if (v) p.set(k, v);
     return `../explorer/?${p}#/${route}`;
   }
-  const q = cluster.name === "devnet" && !new URLSearchParams(location.search).get("rpc") ? "" : `?cluster=${encodeURIComponent(cluster.name)}${cluster.url !== (CLUSTERS[cluster.name] || {}).rpc ? "&rpc=" + encodeURIComponent(cluster.url) : ""}`;
+  // The explorer reads the endpoint this browser saved itself; only a link's own rpc= is passed on.
+  const p = new URLSearchParams();
+  if (cluster.name !== "devnet") p.set("cluster", cluster.name);
+  if (cluster.endpoint?.from === "link") p.set("rpc", cluster.url);
+  const q = p.size ? `?${p}` : "";
   return `../explorer/${q}#/${route}`;
 }

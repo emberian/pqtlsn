@@ -7,7 +7,7 @@
 // everything else is read from the chain and checked here.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, when, trust, statusLine, busy } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
+import { clusterFromQuery, bindEndpoint, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
 import { EscrowIx, paymentLen, decodePayment, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, bridgeRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, DEADLINE_SLOTS, defaultFees, settleIx, reopenIx, closeSettledIxs, liveSeatOwner, seatAt, releasedRow, meets, CONDITIONS, CONDITION_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
 import { Layouts, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8 } from "../explorer/codec.js";
 import { SendError, pending, signatureFate, refusals, pda, ata, createAtaIx, transferIx, balance, rentFor, fitsLegacy, slot as slotNow, TOKEN_2022 } from "../solana.js";
@@ -50,8 +50,7 @@ const seatWords = (b) => {
 async function main() {
   C = clusterFromQuery(q, (w) => st?.wait(w));
   st = statusLine($("status"), C.rpc);
-  $("rpc").value = C.url || "";
-  $("rpc").onchange = () => { const p = new URLSearchParams(location.search); p.set("rpc", $("rpc").value.trim()); location.search = p.toString(); };
+  bindEndpoint($("rpc"), C);
   $("cluster-notice").replaceChildren(clusterBanner(C, "Solana devnet, the demo deployment. Its program ids, its test DREGG and every account here change without notice when the code moves (sol/DEVNET.md); nothing on devnet is worth money. Research code, not audited. Every response a payment reads becomes public on-chain.", h));
   if (C.custom) $("cluster-notice").classList.add("custom");
   if (C.custom && !C.entered) { customSetup($("view"), C, ["sol", "escrow", "sentry"], h); $("steps").classList.add("hidden"); st.set("a custom deployment: enter it below"); return; }

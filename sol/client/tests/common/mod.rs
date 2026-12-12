@@ -6,6 +6,8 @@
 #![allow(dead_code, unused_imports)]
 
 use litesvm::LiteSVM;
+
+pub mod rpc;
 pub use pqtlsn_sol_seat::soltx::{AccountMeta, Address, Instruction};
 use solana_account::Account;
 use solana_keypair::Keypair;

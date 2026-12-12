@@ -249,7 +249,8 @@ above can require a session to be registered in advance.
 
 - `lean/` (no dependencies): each circuit the engines evaluate for SHA-256 and SHA-512 compression,
   Keccak-f[1600], the ChaCha20 block, AES-128 and AES-256 (key schedule and cipher, FIPS 197), multiplication in
-  GF(2^128) (SP 800-38D), the rounded ML-KEM decode, the modular adders and the byte-class check is
+  GF(2^128) (SP 800-38D; a Karatsuba circuit, and one shaped for a public operand that GHASH uses for its public
+  blocks), the rounded ML-KEM decode, the modular adders and the byte-class check is
   a Lean term with a theorem that evaluating its emitted rows in order gives the specification, and each
   specification is checked against a published vector. The emitted artifacts are pinned, and CI fails if
   re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust loader

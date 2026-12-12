@@ -8,9 +8,21 @@ const magicOf = (d) => ascii(d.subarray(0, 8));
 /** An i64 field (`decode` reads only unsigned ones), as a Number. */
 const i64 = (b) => Number(new DataView(b.buffer, b.byteOffset, 8).getBigInt64(0, true));
 
-/** Every sentry account of `program`, decoded; unknown magics are counted, never decoded. */
+/** Every sentry account of `program`, decoded; unknown magics are counted, never decoded. One
+ *  getProgramAccounts: the sentry view's list of everything the program keeps. */
 export async function readSentry(rpc, program, S) {
-  const all = await rpc.programAccounts(program, null);
+  return decodeSentryAccounts(await rpc.programAccounts(program, null), S);
+}
+
+/** The accounts of `program` among `addrs`, decoded as `readSentry` decodes them: one
+ *  getMultipleAccounts a hundred, no listing (an address the program does not own is left out). */
+export async function readSentryAt(rpc, program, S, addrs) {
+  const accts = addrs.length ? await rpc.accounts(addrs) : [];
+  return decodeSentryAccounts(accts.map((a, i) => (a && a.owner === program ? { address: addrs[i], data: a.data } : null)).filter(Boolean), S);
+}
+
+/** `{ address, data }` accounts of a sentry program, decoded. */
+export function decodeSentryAccounts(all, S) {
   const out = { sentries: [], artifacts: [], unknown: [] };
   for (const a of all) {
     const m = magicOf(a.data);
