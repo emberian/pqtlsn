@@ -694,7 +694,9 @@ fn an_open_attestation_pays_each_reading_to_its_requester_whoever_fills_it() {
     let v = View::new(&d).unwrap();
     assert_eq!((v.state(), v.u64(L::OWED), v.u64(L::PAID), balance(&w.svm, &escrow)), (la::COMPLETE, 0, 6 * BOUNTY, 0));
     assert_eq!(d[L::AUTHORITY_SIGNED], 0, "the authority did not sign");
-    // Closing returns both accounts' rent to the payer.
+    // Closing returns both accounts' rent to the payer, from the slot after the one the
+    // attestation was created in (a Close in that slot is refused NOT_YET; tested below).
+    w.warp(1);
     let lamports = w.svm.get_balance(&w.payer.pubkey()).unwrap();
     let rent = w.svm.get_balance(&att).unwrap() + w.svm.get_balance(&escrow).unwrap();
     let payer = w.payer.insecure_clone();

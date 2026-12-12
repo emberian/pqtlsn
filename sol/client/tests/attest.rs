@@ -1493,8 +1493,10 @@ fn test_pki_an_attested_seat_never_rotates() {
 /// request committed while the registration counts is released after it lapsed (a host that
 /// withholds renewals cannot make the seat silent inside its window), the seat is paid, and the
 /// answer is attested by the record (the endorsement was taken while a registration counted). A
-/// `Commit` once the registration lapsed is refused (`ATTESTATION_LAPSED`) and moves nothing; a
-/// fresh quote registered, the seat is committed with again. A seat that was never attested is
+/// `Commit` once the registration lapsed, for a request asked while it counted (a request listing
+/// a lapsed seat is refused at `CreateRequest`, tested in the program's attribution tests), is
+/// refused (`ATTESTATION_LAPSED`) and moves nothing; a fresh quote registered, the seat is
+/// committed with again. A seat that was never attested is
 /// held to no time.
 #[test]
 fn test_pki_a_lapsed_attested_seat_releases_what_it_endorsed_and_takes_no_new_commitment() {
@@ -1512,6 +1514,9 @@ fn test_pki_a_lapsed_attested_seat_releases_what_it_endorsed_and_takes_no_new_co
     let mut leaves = [0u8; 128];
     leaves[0] = 1 << 1;
     assert_eq!(w.data(&seat)[st::LEAVES..], leaves, "the commitment took the endorsement's leaf");
+    // A second request, asked while the registration counts and not yet committed.
+    let req2 = w.ask(&c, 2, &seat);
+    let s2 = w.session(req2, &seat, [0x64; 32]);
 
     // The registration lapses (the last second counts, the next does not) before the release.
     w.set_clock(SLOT, registered + 2 * DAY + 1);
@@ -1529,8 +1534,6 @@ fn test_pki_a_lapsed_attested_seat_releases_what_it_endorsed_and_takes_no_new_co
     assert_eq!(funds, w.balance(&c.token), "nothing back with the requester");
 
     // A commitment after the lapse is refused, and moves nothing.
-    let req2 = w.ask(&c, 2, &seat);
-    let s2 = w.session(req2, &seat, [0x64; 32]);
     assert_custom(w.try_commit(req2, &seat, &s2, td_key(), 2).map(|()| 0), 33, "a Commit after the registration lapsed");
     assert_eq!(w.data(&req2)[rq::STATE], rq::OPEN);
     assert_eq!(w.data(&seat)[st::LEAVES..], leaves, "the refused Commit took no leaf");
