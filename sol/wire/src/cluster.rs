@@ -60,16 +60,16 @@ pub const DEVNET: Cluster = Cluster {
     name: "devnet",
     genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
     rpc: Some("https://api.devnet.solana.com"),
-    program: Some("GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3"),
+    program: Some("4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo"),
     mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB",
     builder: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
     upgrade_authority: Some("4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"),
     apps: Apps {
-        escrow: Some("9CreYT4P5YfS8HXpJ8AdqL1ppJdRrY1gNtw7eMMWcSCn"),
-        lockfile: Some("EhMf6ETRKGwFQQaQGwjej6uYibcXzfhbHfkzuGTmSkuZ"),
-        sentry: Some("8czGNUzYQ53r2rsqxH7sAMrnjktgZwbLPrKPXvLAyV2s"),
-        feeds: Some("8UdzXae5LMW5e8bcgFYCtCXhCVGDCpXCBW3XeEf2CQMz"),
-        consumer: Some("374e1gCyAinvbpPhpMGrumoSJvbbnxEDQjnoxK3ph7hp"),
+        escrow: Some("BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5"),
+        lockfile: Some("5vxpm1W22NVMrDiBfbtvswNUsq6H5iAqxbJiL1bnmWva"),
+        sentry: Some("7zpU9d9rzAL6kjNGETQzRMHEgrW9FaH6bw2n5r5dEG64"),
+        feeds: Some("4HRAKNEJkThqGALMzhMGhZ5nQVRyBYYb63F9E2MyVpU9"),
+        consumer: Some("E167DTttZqjRtA3JoDbiEkGAJxWDY7p4Le617rsF4rb6"),
     },
 };
 
