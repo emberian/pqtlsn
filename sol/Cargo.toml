@@ -21,6 +21,11 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/emberian/pqtlsn"
 
+# The Agave release whose image the verified build (solana-verify) builds in: cargo-build-sbf 4.0.0,
+# platform-tools v1.53, as DEPLOY.md builds (sol/verified-build.sh; DEPLOY.md, "Verified build").
+[workspace.metadata.cli]
+solana = "4.0.2"
+
 # As the main workspace's (/Cargo.toml), for the crates that take them (`[lints] workspace = true`).
 [workspace.lints.clippy]
 needless_range_loop = "allow"

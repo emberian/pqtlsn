@@ -64,7 +64,7 @@ try {
   await page.goto(`${origin}/sol/prove/#bridge=127.0.0.1:${bridgePort}&token=${token}`);
   await page.waitForFunction(() => window.proveReady === true, null, { timeout: 30000 });
   assert.equal(new URL(page.url()).hash, "", "the token is taken off the address bar");
-  assert.match(await page.textContent("#hello"), /pays from \(the requester\): REQUESTER111/);
+  assert.match(await page.textContent("#hello"), /requester, who pays: REQUESTER111/);
 
   await page.fill("#seat", "SEAT111");
   await page.click("#go");
@@ -89,7 +89,7 @@ try {
   const p2 = await browser.newPage();
   await p2.goto(`${origin}/sol/prove/#bridge=evil.example:${bridgePort}&token=${token}`);
   await p2.waitForFunction(() => /error: /.test(document.getElementById("status").textContent), null, { timeout: 30000 });
-  assert.match(await p2.textContent("#status"), /refusing to send anything elsewhere/);
+  assert.match(await p2.textContent("#status"), /bridge=evil\.example:\d+ is not on this machine .*Nothing was sent\./);
   assert.equal(seen.any, before, "no request reached any bridge");
   console.log("ok: the prove page drives a bridge, and refuses one off this machine");
 } finally {
