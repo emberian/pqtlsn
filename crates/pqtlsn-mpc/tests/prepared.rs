@@ -657,8 +657,10 @@ fn a_seat_books_prepared_sessions_in_its_budget_and_keeps_a_place_for_a_running_
 
     // Prepared again, bound to the served request with a limit the budget takes: its booking moves
     // to the bound session's, and the session is released.
+    let preparing = std::time::Instant::now();
     let mut bound = prepare().unwrap();
     bound.prepare_ahead().unwrap();
+    let prep = preparing.elapsed();
     bound.garble_request(common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]).unwrap();
     bind_prover(&mut bound, &binding(3, 16 << 10), policy.clone(), Some(ledger.prover()), seat).unwrap();
     assert_eq!(admission.prepared(), 0, "bound: a running session now");
@@ -672,13 +674,16 @@ fn a_seat_books_prepared_sessions_in_its_budget_and_keeps_a_place_for_a_running_
     drop(bound);
     settle(&admission, (0, 0));
 
-    // Never bound, at a seat that holds a prepared session for two seconds: the seat drops it at
-    // its limit and its booking with it.
-    let (short, admission) = start(Duration::from_secs(2));
+    // Never bound, at a seat that holds a prepared session for a short limit: the seat drops it at
+    // its limit and its booking with it. The limit runs from the hello, so preparing counts
+    // against it: it is four times what preparing took on this machine above (at least two
+    // seconds), so a slow runner's preparation does not reach it.
+    let ttl = (prep * 4).max(Duration::from_secs(2));
+    let (short, admission) = start(ttl);
     let mut idle = prepare_at(short).unwrap();
     idle.prepare_ahead().unwrap();
     assert_eq!((admission.in_use(), admission.prepared()), ((1, one), 1));
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(ttl);
     settle(&admission, (0, 0));
     assert_eq!(admission.prepared(), 0);
 }
