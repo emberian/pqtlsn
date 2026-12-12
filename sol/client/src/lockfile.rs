@@ -496,18 +496,33 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
     }
 
     /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
-    /// default: its share of one checked batch request of 21 readings of 3,028 bytes, whose
-    /// escrow at the stock floors (5% to the builders) is 321.216 DREGG proving itself, 15.296 a
-    /// reading; with a prover named, the prover's fee and the template list's bytes too, 836.346
-    /// DREGG, 39.826 a reading.
+    /// default: its share of one checked batch request of 21 readings of 3,028 bytes, each term of
+    /// the floor written out here (the checked session, 20 more requests, the 65 records and 66
+    /// started KiB of its limits beyond the allowance), with the builders' 5%: at the stock
+    /// floors 321.216 DREGG proving itself, 15.296 a reading (81.9 a reading when every reading
+    /// was its own request); with a prover named, the prover's fee and the template list's bytes
+    /// too, 836.346 DREGG, 39.826 a reading.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
+        use pqtlsn_sol_wire::account::request as rq;
+        use pqtlsn_sol_wire::fees::{Floors, ALLOWANCE_KIB, ALLOWANCE_RECORDS, KIB};
         let per = crate::cli::sentry::VERSION_RESPONSE;
         assert_eq!((per, crate::cli::sentry::checksum_batch(per)), (3_028, 21));
+        let n = 21u64;
+        let (records, kib) = (3 * n + 2, u64::from(rq::MAX_BUFFER).div_ceil(KIB));
+        let floor = |f: Floors, template_len: u64| {
+            f.checked.max(f.base)
+                + f.per_kb * template_len.div_ceil(KIB)
+                + f.per_request * (n - 1)
+                + f.per_response_record * (records - ALLOWANCE_RECORDS)
+                + f.per_response_kb * (kib - ALLOWANCE_KIB)
+        };
+        let share = |prover, seat| rq::escrow_total(prover, seat).unwrap().div_ceil(n);
         let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };
-        assert_eq!(default_bounty(&open), 321_216_000 / 21);
+        assert_eq!(default_bounty(&open), share(0, floor(Floors::SEAT, 0)));
         let named = crate::sentry::Lists { provers: vec![[2; 32]], ..open };
-        assert_eq!(default_bounty(&named), 836_346_000 / 21);
+        let len = n * (pqtlsn_registry_sentry::MAX_REQUEST as u64 + 8);
+        assert_eq!(default_bounty(&named), share(floor(Floors::PROVER, len), floor(Floors::SEAT, len)));
         assert!(default_bounty(&named) > default_bounty(&crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }));
     }
 

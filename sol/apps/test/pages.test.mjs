@@ -778,14 +778,17 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     assert.deepEqual([0, 1, 2].map((k) => M.b58encode(create.data.subarray(pAt + 1 + 32 * k, pAt + 33 + 32 * k))), [prover, listed[0], listed[2]], "the pool prover first, the bet's other listed provers after it");
     assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
     assert.equal(u64(field("seat_fee")), M.es.defaultFees(M.L, M.es.getTemplate(url).encoded.length, true).seat, "left blank: the stock seat floor for its template, checked, as the CLI offers it");
-    // One request that declares no response limit: the program stores the largest, and the floor
-    // prices it (the checked session, one started KiB of template, the records and KiB the largest
-    // limits allow beyond the allowance).
+    // One request of the default response limits (layouts.json's), which the floor's session
+    // term covers: the checked session and one started KiB of template, nothing for the response
+    // (the formula's terms for it, each its count beyond the allowance, are zero).
     const Fs = M.L.fees.SEAT, Fc = M.L.request_consts, KIB = M.L.fees.KIB;
-    const largest = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + BigInt(Fc.LARGEST_RECORDS - M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD)
-      + BigInt(Math.ceil(Fc.MAX_BUFFER / KIB) - M.L.fees.ALLOWANCE_KIB) * BigInt(Fs.PER_RESPONSE_KB);
-    assert.equal(u64(field("seat_fee")), largest, "the checked session, its one started KiB and the largest response limits");
-    assert.deepEqual([field("n_requests")[0], ...field("max_response_records"), ...field("max_response_bytes")], [1, 0, 0, 0, 0, 0, 0], "one request, no limit declared");
+    const beyond = (n, allowance) => BigInt(Math.max(n - allowance, 0));
+    const floor = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + beyond(Fc.DEFAULT_RESPONSE_RECORDS, M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD)
+      + beyond(Math.ceil(Fc.DEFAULT_RESPONSE_BYTES / KIB), M.L.fees.ALLOWANCE_KIB) * BigInt(Fs.PER_RESPONSE_KB);
+    assert.equal(u64(field("seat_fee")), floor, "the checked session, its one started KiB and the default response limits");
+    assert.equal(floor, BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB), "the default limits are the allowance");
+    const le = (v, n) => Array.from({ length: n }, (_, i) => Number((BigInt(v) >> BigInt(8 * i)) & 255n));
+    assert.deepEqual([field("n_requests")[0], ...field("max_response_records"), ...field("max_response_bytes")], [1, ...le(Fc.DEFAULT_RESPONSE_RECORDS, 2), ...le(Fc.DEFAULT_RESPONSE_BYTES, 4)], "one request, the default limits declared");
     const listedAt = M.L.accounts.CREATE_REQUEST.filter((n) => !/\(more than one request only\)/.test(n)).length - 1;
     assert.deepEqual(create.accounts.slice(listedAt), [seats[1]], "the request lists that one seat");
     await page.locator("#bet-log pre", { hasText: `#direct=${reg}` }).waitFor({ timeout: 30000 });

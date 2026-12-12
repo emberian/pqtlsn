@@ -320,23 +320,25 @@ export function nativeQuery(L, q) {
 }
 
 /** The deadline a pool request is given, in slots after its creation: the client's default for
- *  one request that declares no response limit (`pqtlsn_sol_client::answer::deadline_slots(1, 0)`),
- *  which holds three attempts (a session, the commit window of a response at the largest limit,
- *  the release window and finality each), so a seat that stays silent costs an attempt and the
- *  request is reopened, not lost. */
-export const DEADLINE_SLOTS = 10953n;
+ *  one request of the default response limit (`pqtlsn_sol_client::answer::deadline_slots(1,
+ *  request::default_limits(1).1)`), which holds three attempts (a session, the commit window of a
+ *  response at that limit, the release window and finality each), so a seat that stays silent
+ *  costs an attempt and the request is reopened, not lost. */
+export const DEADLINE_SLOTS = 8037n;
 
 /** The fees a pool request offers by default, as the Rust client offers them for a seat it knows
  *  no floors of (`pqtlsn_sol_client::answer::default_fees`, by the rule of `pqtlsn_sol_wire::fees`,
  *  from layouts.json's `fees`): each party's stock session floor (under the check the greater of
  *  BASE and CHECKED), its floor for each started KiB of the template, for each request after the
  *  first, under the check for each record the response limit allows beyond the allowance, and for
- *  each started KiB the byte limit allows beyond it. The page's requests are one request that
- *  declares no limit, which the program stores as the largest limits, and the floors price those.
- *  DREGG base units. */
-export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords = 0, maxBytes = 0 } = {}) {
+ *  each started KiB the byte limit allows beyond it. The page's requests are one request of the
+ *  default limits (layouts.json's `request_consts.DEFAULT_RESPONSE_*`, what a client declares
+ *  when nothing measured the server), which the session floor covers; a limit of 0 is priced as
+ *  the largest, as the program stores it. DREGG base units. */
+export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords, maxBytes } = {}) {
   const F = L.fees, C = L.request_consts, KIB = BigInt(F.KIB);
-  const records = BigInt(maxRecords || C.LARGEST_RECORDS), bytes = BigInt(maxBytes || C.MAX_BUFFER);
+  const stored = (v, dflt, largest) => BigInt(v == null ? dflt : v || largest);
+  const records = stored(maxRecords, C.DEFAULT_RESPONSE_RECORDS, C.LARGEST_RECORDS), bytes = stored(maxBytes, C.DEFAULT_RESPONSE_BYTES, C.MAX_BUFFER);
   const over = (n, allowance) => (n > allowance ? n - allowance : 0n);
   const kib = (BigInt(templateLen) + KIB - 1n) / KIB;
   const extraRecords = checked ? over(records, BigInt(F.ALLOWANCE_RECORDS)) : 0n;
@@ -354,7 +356,8 @@ export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords 
  *  field this page has no value for is refused, never guessed. `c` holds nonce, proverFee,
  *  seatFee, deadlineSlot, check, provers (0 to MAX_PROVERS addresses: the first commits at any
  *  slot, the others once its window has passed, `request::commit_from`; none, any prover), spki
- *  (32), name, templateBytes (the encoding), url, query: one request, no response limit declared. The engines byte is the pool
+ *  (32), name, templateBytes (the encoding), url, query: one request of the default response limits (layouts.json's
+ *  `request_consts.DEFAULT_RESPONSE_*`). The engines byte is the pool
  *  default (`policy::Engines::default_for`: the authenticated engine only), as every client writes it. `seats` are the 1 to MAX_SEATS seats
  *  it lists, any one of which may serve it. Accounts as `Ix::create_request`, the requester paying,
  *  its template buffer (`template`: the requester writes it first, `templateUpload`), the seats
@@ -376,8 +379,8 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
     check: Uint8Array.of(c.check || 0), engines: Uint8Array.of(L.engines.AUTHENTICATED_ONLY),
     // A bet's reading is public: anyone reads the answer, so no recipient.
     answer: Uint8Array.of(L.answer.PUBLIC), recipient: new Uint8Array(32),
-    // One request, no response limit declared: the program stores the largest.
-    n_requests: Uint8Array.of(1), max_response_records: le(0, 2), max_response_bytes: le(0, 4),
+    // One request of the default response limits, which the session floor covers.
+    n_requests: Uint8Array.of(1), max_response_records: le(L.request_consts.DEFAULT_RESPONSE_RECORDS, 2), max_response_bytes: le(L.request_consts.DEFAULT_RESPONSE_BYTES, 4),
     n_provers: Uint8Array.of(provers.length), provers: cat(...provers), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
     url_len: le(url.length, 2), url, queries: c.query,
   };

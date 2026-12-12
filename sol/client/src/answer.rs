@@ -63,11 +63,26 @@ pub fn deadline_slots(requests: u8, max_bytes: u32) -> u64 {
 /// The response limits a request declares ([`rq::MAX_RESPONSE_RECORDS`],
 /// [`rq::MAX_RESPONSE_BYTES`]): the prover stops reading at the first record that crosses either,
 /// and the request concludes OVER_LIMIT if fewer than its requests' whole responses came before.
-/// 0 declares none: the program stores the largest, and the floor prices it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// A client declares them from its probe of the server ([`Probe::limits`]), else
+/// [`Limits::expected`]; larger ones, up to [`Limits::LARGEST`], are asked for by name and priced
+/// by the floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub records: u16,
     pub bytes: u32,
+}
+
+impl Limits {
+    /// The largest limits the program takes.
+    pub const LARGEST: Self = Self { records: rq::LARGEST_RECORDS, bytes: rq::MAX_BUFFER };
+
+    /// The limits of `n` requests whose server nothing measured: the expected response for each
+    /// ([`rq::default_limits`]), which a single request's session fee covers.
+    #[must_use]
+    pub const fn expected(n: u8) -> Self {
+        let (records, bytes) = rq::default_limits(n);
+        Self { records, bytes }
+    }
 }
 
 /// A pool request's terms for its prover.
@@ -105,7 +120,7 @@ pub struct Question {
     pub deadline_slots: Option<u64>,
     /// The response limits the request declares; `None`: from the probe of the server, its
     /// answer's records and two more, its bytes and half again, rounded up to a KiB
-    /// ([`Probe::limits`]).
+    /// ([`Probe::limits`]). A larger limit is asked for here, and priced.
     pub limits: Option<Limits>,
     /// The response check. `None`: a pool request's is `tags+close` where the server ended its
     /// answer to the request's own template with `close_notify` and `tags` otherwise ([`probe`]);
@@ -331,7 +346,7 @@ impl Probe {
     pub fn limits_for(&self, n: usize) -> Limits {
         let per = self.requests.max(1);
         let records = (self.records * n).div_ceil(per) + 2;
-        let bytes = (self.bytes * n * 3).div_ceil(2 * per).div_ceil(1024) * 1024;
+        let bytes = (self.bytes * n * 3).div_ceil(2 * per).div_ceil(1024).max(1) * 1024;
         Limits { records: records.min(usize::from(rq::LARGEST_RECORDS)) as u16, bytes: bytes.min(rq::MAX_BUFFER as usize) as u32 }
     }
 }
@@ -524,13 +539,16 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         (None, Some(_), Some(p)) => p.check(),
         _ => Check::Off,
     };
-    let limits = q.limits.or_else(|| probed.map(|p| p.limits())).unwrap_or_default();
+    // Whenever the caller names no limits the server was probed above.
+    let limits = q.limits.or_else(|| probed.map(|p| p.limits())).unwrap_or(Limits::expected(n_requests));
     out.note(format!(
-        "response limit: {}",
-        if limits == Limits::default() {
-            "none declared (the largest, priced as such)".to_string()
-        } else {
-            format!("{} records, {} B", limits.records, limits.bytes)
+        "response limit: {} records, {} B{}",
+        limits.records,
+        limits.bytes,
+        match (q.limits, probed) {
+            (Some(_), _) => " as given",
+            (None, Some(_)) => " from the probe",
+            (None, None) => " (the expected response)",
         }
     ));
     if q.spki_sha256.is_none() {

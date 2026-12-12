@@ -15,10 +15,13 @@
 //!
 //! Instructions (`tag u8` first):
 //! * 0 `Init {max_age_s u32, admin (32), prover_fee u64,
-//!   seat_fee u64, deadline_slots u64, check u8, seat (32), spki_sha256 (32),
-//!   name_len u8, name, template_len u16, template, url_len u16, url, query}`
-//!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
-//!   upgrade authority (named by its ProgramData account);
+//!   seat_fee u64, deadline_slots u64, check u8, max_response_records u16, max_response_bytes u32,
+//!   seat (32), spki_sha256 (32), name_len u8, name, template_len u16, template, url_len u16, url,
+//!   query}` `[authority s w, consumer w, system, program_data]`, `authority` the consumer
+//!   program's upgrade authority (named by its ProgramData account). The response limits are the
+//!   ones every request it asks declares, each from 1 to the largest the program takes
+//!   (`account::request::LARGEST_RECORDS`, `MAX_BUFFER`): its fees are priced for them, so it
+//!   never declares none (which the program would store as the largest);
 //! * 1 `Ask {nonce u64, request_bump u8, escrow_bump u8}` `[admin s w, consumer, request w, escrow w, seat, consumer_token w,
 //!   mint, token_program, system, sol_program, builder_token, template w]`: the admin pays the
 //!   request's rent and its template buffer's (`template`, at `create_with_seed(consumer,
@@ -257,7 +260,7 @@ pub const WRITE_DATA_LEN: usize = 5 + layout::MAX_TEMPLATE;
 
 /// Consumer account layout.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQSLCON8";
+    pub const MAGIC: [u8; 8] = *b"PQSLCON9";
     /// `pqtlsn_wire::digest::server_id` of [`NAME`] and [`SPKI`], computed at `Init`.
     pub const SERVER_ID: usize = 8;
     /// `pqtlsn_wire::digest::template_digest` of the template's bytes, computed at `Init`.
@@ -281,7 +284,11 @@ pub mod layout {
     pub const TEMPLATE_LEN: usize = 224; // u16
     /// The response check every request it asks demands (`account::request::CHECK`).
     pub const CHECK: usize = 226; // u8
-    pub const NAME: usize = 227; // up to MAX_NAME
+    /// The response limits every request it asks declares (`account::request::MAX_RESPONSE_RECORDS`,
+    /// `MAX_RESPONSE_BYTES`), never 0.
+    pub const MAX_RESPONSE_RECORDS: usize = 227; // u16
+    pub const MAX_RESPONSE_BYTES: usize = 229; // u32
+    pub const NAME: usize = 233; // up to MAX_NAME
     pub const MAX_NAME: usize = pqtlsn_sol_wire::account::request::MAX_SERVER_NAME;
     pub const QUERY: usize = (NAME + MAX_NAME + 7) & !7; // QUERY_LEN
     pub const QUERY_LEN: usize = core::mem::size_of::<pqtlsn_sol_extract::Query>();
@@ -442,8 +449,9 @@ mod program {
             at += n;
             Ok(s)
         };
-        // max_age, admin, the three amounts and slot counts, the check, seat, spki.
-        let fixed = take(4 + 32 + 3 * 8 + 1 + 32 + 32)?;
+        // max_age, admin, the three amounts and slot counts, the check, the response limits, seat,
+        // spki.
+        let fixed = take(4 + 32 + 3 * 8 + 1 + 6 + 32 + 32)?;
         let name_len = usize::from(take(1)?[0]);
         let name = take(name_len)?;
         let tpl_len = usize::from(u16::from_le_bytes(take(2)?.try_into().map_err(|_| BAD)?));
@@ -468,7 +476,13 @@ mod program {
         if !policy.is_some_and(|p| pqtlsn_sol_wire::policy::request(&p).is_ok()) {
             return Err(BAD);
         }
-        let spki: [u8; 32] = arr(fixed, 4 + 32 + 24 + 1 + 32)?;
+        // Limits the program takes, each declared: never 0, which it would store as the largest.
+        let records = u16::from_le_bytes(arr(fixed, 61)?);
+        let bytes = u32::from_le_bytes(arr(fixed, 63)?);
+        if !(1..=account::request::LARGEST_RECORDS).contains(&records) || !(1..=account::request::MAX_BUFFER).contains(&bytes) {
+            return Err(BAD);
+        }
+        let spki: [u8; 32] = arr(fixed, 4 + 32 + 24 + 1 + 6 + 32)?;
         let server_id = pqtlsn_wire::digest::server_id(&Kec, name, &spki).ok_or(BAD)?;
         let template = pqtlsn_wire::digest::template_digest(&Kec, tpl);
         let (addr, bump) = Address::find_program_address(&[L::SEED], id);
@@ -484,7 +498,8 @@ mod program {
         c[L::ADMIN..L::ADMIN + 32].copy_from_slice(&fixed[4..36]);
         c[L::PROVER_FEE..L::PROVER_FEE + 24].copy_from_slice(&fixed[36..60]);
         c[L::CHECK] = check;
-        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[61..93]);
+        c[L::MAX_RESPONSE_RECORDS..L::MAX_RESPONSE_RECORDS + 6].copy_from_slice(&fixed[61..67]);
+        c[L::SEAT..L::SEAT + 32].copy_from_slice(&fixed[67..99]);
         c[L::SPKI..L::SPKI + 32].copy_from_slice(&spki);
         c[L::BUMP] = bump;
         c[L::SERVER_ID..L::SERVER_ID + 32].copy_from_slice(&server_id);
@@ -547,10 +562,10 @@ mod program {
                 // A public answer, which the consumer reads.
                 answer: pqtlsn_sol_wire::account::request::ANSWER_PUBLIC,
                 recipient: [0; 32],
-                // One request; no response limit declared (the largest, which its fees price).
+                // One request, of the response limits `Init` pinned, which its fees price.
                 n_requests: 1,
-                max_response_records: 0,
-                max_response_bytes: 0,
+                max_response_records: u16::from_le_bytes(arr(&c, L::MAX_RESPONSE_RECORDS)?),
+                max_response_bytes: u32::from_le_bytes(arr(&c, L::MAX_RESPONSE_BYTES)?),
                 provers: &[],
                 spki_sha256: arr(&c, L::SPKI)?,
                 server_name: &c[L::NAME..L::NAME + name_len],
@@ -891,8 +906,8 @@ mod tests {
             answer: 0,
             recipient: [0; 32],
             n_requests: 1,
-            max_response_records: 0,
-            max_response_bytes: 0,
+            max_response_records: rq::LARGEST_RECORDS,
+            max_response_bytes: rq::MAX_BUFFER,
             provers: &[],
             spki_sha256: [0; 32],
             server_name: &name,

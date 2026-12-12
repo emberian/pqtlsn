@@ -1056,6 +1056,10 @@ fn json_extra() {
             ("MAX_REQUESTS", rq::MAX_REQUESTS as u64),
             ("LARGEST_RECORDS", u64::from(rq::LARGEST_RECORDS)),
             ("MAX_BUFFER", u64::from(rq::MAX_BUFFER)),
+            // The limits a single request declares when nothing measured its server
+            // (`request::default_limits(1)`), which the pages declare.
+            ("DEFAULT_RESPONSE_RECORDS", u64::from(rq::default_limits(1).0)),
+            ("DEFAULT_RESPONSE_BYTES", u64::from(rq::default_limits(1).1)),
             ("MAX_RECORD", u64::from(rq::MAX_RECORD)),
             ("OVER_LIMIT", u64::from(rq::OVER_LIMIT)),
             ("INCOMPLETE", u64::from(rq::INCOMPLETE)),

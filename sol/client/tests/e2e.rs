@@ -1801,7 +1801,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     w.svm.set_account(pd, a).unwrap();
     let url = b"https://api.example.com/v1/price?symbol=DREGG";
     let (pdas, set) = (w.ix.pdas, w.seat);
-    let init_data = |q: &Query| {
+    let init_data_with = |q: &Query, (records, bytes): (u16, u32)| {
         let mut d = vec![0u8];
         d.extend(600u32.to_le_bytes());
         d.extend(p);
@@ -1810,6 +1810,8 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
         }
         // No response check: the consumer's requests take no bond here.
         d.push(0);
+        d.extend(records.to_le_bytes());
+        d.extend(bytes.to_le_bytes());
         d.extend(set);
         d.extend(SPKI);
         d.push(SERVER_NAME.len() as u8);
@@ -1822,6 +1824,8 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
         d.extend(q.encode());
         d
     };
+    let limits = rq::default_limits(1);
+    let init_data = |q: &Query| init_data_with(q, limits);
     let init = |who: Address, d: Vec<u8>| Instruction {
         program: consumer_prog,
         accounts: vec![
@@ -1835,6 +1839,11 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 10_000_000_000).unwrap();
     assert!(w.send("consumer_init", &[init(stranger.pubkey(), init_data(&price_query()))], &[&stranger]).is_err(), "not the upgrade authority");
+    // Its requests declare their limits: none (0, which the program would store as the largest)
+    // and one past the largest are refused; the control, the expected response's, is taken below.
+    for none in [(0, limits.1), (limits.0, 0), (rq::LARGEST_RECORDS + 1, limits.1)] {
+        assert!(w.send("consumer_init", &[init(p, init_data_with(&price_query(), none))], &[]).is_err(), "{none:?}");
+    }
     // Lamports sent to the consumer's address beforehand do not block its creation (F5).
     w.svm.airdrop(&consumer, 1_000_000).unwrap();
     w.send("consumer_init", &[init(p, init_data(&price_query()))], &[]).unwrap();
@@ -1879,6 +1888,8 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
         "a pool prover reads the request from its template buffer, which Ask made"
     );
     assert_eq!(d[rq::QUERY..rq::QUERY + L::QUERY_LEN], price_query().encode()[..], "the consumer's own query");
+    let asked = pqtlsn_sol_wire::fees::Asked::of_request(&d).unwrap();
+    assert_eq!((asked.max_records, asked.max_bytes), limits, "the limits Init pinned, not the largest");
 
     let cix = ConsumerIx { program: consumer_prog, ix: w.ix };
     let use_ix = |nonce: u64| cix.use_answer(nonce);
@@ -2015,6 +2026,9 @@ fn consumer_close_returns_the_consumer_and_its_policy_rent_to_the_admin() {
         init.extend(v.to_le_bytes());
     }
     init.push(0);
+    let (records, bytes) = pqtlsn_sol_wire::account::request::default_limits(1);
+    init.extend(records.to_le_bytes());
+    init.extend(bytes.to_le_bytes());
     init.extend([0u8; 32]);
     init.extend(SPKI);
     init.push(SERVER_NAME.len() as u8);

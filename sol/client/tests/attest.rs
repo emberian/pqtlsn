@@ -1118,6 +1118,9 @@ impl W {
         // The consumer's requests are checked, as `pqtlsn-sol consumer init` makes them; tags only,
         // as for a server whose answer does not end with close_notify (the records here do not).
         d.push(rq::CHECK_TAGS);
+        let (records, bytes) = rq::default_limits(1);
+        d.extend(records.to_le_bytes());
+        d.extend(bytes.to_le_bytes());
         d.extend([0u8; 32]);
         d.extend(SPKI);
         d.push(SERVER_NAME.len() as u8);

@@ -968,6 +968,25 @@ mod tests {
         assert!(at(segment - 2) < at(segment - 1), "below a segment, each record is booked");
     }
 
+    /// A session no idle notary of this budget admits is refused for good and told why: for its
+    /// response limit when the expected response's limit would fit, else for itself; the control,
+    /// the same session of a small limit, fits.
+    #[test]
+    fn a_session_beyond_the_whole_budget_is_refused_for_its_limit_or_itself() {
+        let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        (cfg.engine, cfg.release, cfg.response_check) =
+            (Engine::Authenticated, pqtlsn_wire::table::Release::Deferred, crate::session::ResponseCheck::TagsAndClose);
+        (cfg.max_response_records, cfg.max_response_len) = (3, 64 << 10);
+        let large = Config { max_response_records: 255, ..cfg };
+        let (small_b, large_b) = (session_memory(&cfg), session_memory(&large));
+        assert!(large_b > small_b);
+        let budget = small_b + (large_b - small_b) / 2;
+        assert_eq!(beyond_budget(&cfg, budget), None);
+        assert_eq!(beyond_budget(&large, budget), Some(RESPONSE_LIMIT_BEYOND_MEMORY));
+        assert_eq!(beyond_budget(&large, small_b - 1), Some(SESSION_BEYOND_MEMORY));
+        assert_eq!(Admission::new(4, budget).never_admits(&large), Some(RESPONSE_LIMIT_BEYOND_MEMORY));
+    }
+
     #[test]
     fn admission_caps_sessions_and_memory_and_returns_both() {
         let a = Admission::new(2, 1000);

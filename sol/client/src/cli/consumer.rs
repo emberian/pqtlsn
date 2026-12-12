@@ -71,9 +71,15 @@ pub struct InitArgs {
     #[arg(long, value_parser = parse_dregg)]
     pub seat_fee: Option<u64>,
     /// Slots from a request's creation to its deadline (default: three attempts, as every
-    /// request's: a request whose seat stays silent reopens and is answered through another).
-    #[arg(long, default_value_t = crate::answer::deadline_slots(1, 0))]
-    pub deadline_slots: u64,
+    /// request's, for its response limit: a request whose seat stays silent reopens and is
+    /// answered through another).
+    #[arg(long)]
+    pub deadline_slots: Option<u64>,
+    /// The response limit every request declares, `RECORDS:BYTES` (default: what the probe of the
+    /// server saw, its records and two more, its bytes and half again). A larger limit is priced
+    /// by the fee defaults.
+    #[arg(long, value_parser = super::request::parse_limit)]
+    pub response_limit: Option<crate::answer::Limits>,
     /// An answer's `Date` at most this many seconds old when used.
     #[arg(long, default_value_t = 600)]
     pub max_age_s: u32,
@@ -227,14 +233,21 @@ impl<'a> Consumer<'a> {
                 probe.spki
             }
         };
-        // The fees its requests carry: by default what a stock prover and its seat take for this
-        // template under this check, the response limit the largest (its requests declare none).
+        // The response limit every request declares, and the fees its requests carry: by default
+        // what a stock prover and its seat take for this template under this check and this limit.
+        let limits = a.response_limit.unwrap_or_else(|| probe.limits());
+        out.note(format!(
+            "its requests' response limit: {} records, {} B{}",
+            limits.records,
+            limits.bytes,
+            if a.response_limit.is_some() { " as given" } else { " from the probe" }
+        ));
         let asked = pqtlsn_sol_wire::fees::Asked {
             template_len: tpl.len(),
             checked: (probe.check() as u8) & rq::CHECK_TAGS != 0,
             requests: 1,
-            max_records: rq::LARGEST_RECORDS,
-            max_bytes: rq::MAX_BUFFER,
+            max_records: limits.records,
+            max_bytes: limits.bytes,
         };
         let floors = [crate::answer::seat_entry(self.ctx, &seat).map_or(pqtlsn_sol_wire::fees::Floors::SEAT, |(_, e)| e.floors())];
         let (seat_floor, prover_floor) = crate::answer::default_fees(&floors, true, asked);
@@ -249,10 +262,12 @@ impl<'a> Consumer<'a> {
         let mut d = vec![0u8];
         d.extend(a.max_age_s.to_le_bytes());
         d.extend(me);
-        for v in [prover_fee, seat_fee, a.deadline_slots] {
+        for v in [prover_fee, seat_fee, a.deadline_slots.unwrap_or_else(|| crate::answer::deadline_slots(1, limits.bytes))] {
             d.extend(v.to_le_bytes());
         }
         d.push(probe.check() as u8);
+        d.extend(limits.records.to_le_bytes());
+        d.extend(limits.bytes.to_le_bytes());
         d.extend(seat);
         d.extend(spki);
         d.push(u8::try_from(name.len()).map_err(|_| "the URL's host: at most 255 bytes")?);
@@ -463,8 +478,10 @@ fn print_consumer(at: &Address, d: &[u8], out: &mut Out) {
     out.line(format!("consumer {} of {name}, admin {}", b58(at), b58(&d[L::ADMIN..L::ADMIN + 32].try_into().expect("32"))));
     out.line(format!("  asks {url}  {query}"));
     let check = pqtlsn_sol_wire::policy::Check::from_byte(d[L::CHECK]).map_or("?", pqtlsn_sol_wire::policy::Check::name);
+    let records = u16::from_le_bytes([d[L::MAX_RESPONSE_RECORDS], d[L::MAX_RESPONSE_RECORDS + 1]]);
+    let bytes = u32::from_le_bytes(d[L::MAX_RESPONSE_BYTES..L::MAX_RESPONSE_BYTES + 4].try_into().expect("4"));
     out.line(format!(
-        "  fees prover {} DREGG, seat {} DREGG; seat {}; check {check}",
+        "  fees prover {} DREGG, seat {} DREGG; seat {}; check {check}; response limit {records} records, {bytes} B",
         dregg(u64_at(d, L::PROVER_FEE)),
         dregg(u64_at(d, L::SEAT_FEE)),
         if seat == [0; 32] { "any (attested)".to_string() } else { b58(&seat) }

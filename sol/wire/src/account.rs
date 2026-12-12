@@ -792,8 +792,27 @@ pub mod request {
     /// Most requests one session sends ([`N_REQUESTS`]).
     pub const MAX_REQUESTS: usize = pqtlsn_wire::records::MAX_REQUESTS;
     /// The largest record limit ([`MAX_RESPONSE_RECORDS`]), and what a request that declares none
-    /// gets.
+    /// gets. A caller asks for it by declaring it; no client of ours declares none.
     pub const LARGEST_RECORDS: u16 = 256;
+
+    /// The response limits `(records, bytes)` a request of `n_requests` requests declares when its
+    /// client measured nothing of its server (a client that probed declares from what the server
+    /// sent): [`pqtlsn_wire::records::EXPECTED_RESPONSE`] for each request, three records and
+    /// 5 KiB, within the largest. The limits the session fee covers for one request
+    /// ([`crate::fees::ALLOWANCE_RECORDS`], [`crate::fees::ALLOWANCE_KIB`]), and those a seat books
+    /// no record for past its preprocessing but the one that would cross them
+    /// (`pqtlsn_mpc::daemon::session_memory`).
+    #[must_use]
+    pub const fn default_limits(n_requests: u8) -> (u16, u32) {
+        use pqtlsn_wire::records::{EXPECTED_RESPONSE, EXPECTED_RESPONSE_BYTES};
+        let n = if n_requests == 0 { 1 } else { n_requests as usize };
+        let records = n * EXPECTED_RESPONSE.len();
+        let bytes = n * EXPECTED_RESPONSE_BYTES.div_ceil(1024) * 1024;
+        (
+            if records > LARGEST_RECORDS as usize { LARGEST_RECORDS } else { records as u16 },
+            if bytes > MAX_BUFFER as usize { MAX_BUFFER } else { bytes as u32 },
+        )
+    }
     /// One record as the buffer holds it, at its largest: what `Commit` takes past the byte limit
     /// (the record that crosses it).
     pub const MAX_RECORD: u32 = (5 + pqtlsn_wire::records::MAX_PAYLOAD) as u32;

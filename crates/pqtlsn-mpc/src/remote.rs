@@ -2736,8 +2736,15 @@ mod tests {
         assert_eq!((v.as_slice(), r), (&b"puzzle unsolved"[..], Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")))));
         let (v, r) = run(0, Admission::new(0, usize::MAX));
         assert_eq!((v.as_slice(), r), (&b"busy"[..], Err(MpcError::Refused("the notary is at its session cap"))));
-        let (v, r) = run(0, Admission::new(4, 1 << 20));
+        // A budget the running sessions have spent: busy. One no session of this shape ever fits:
+        // refused for good, saying so; with a response limit, the limit is named.
+        let spent = Admission::new(4, crate::daemon::session_memory(&cfg));
+        let _running = spent.admit(1).unwrap();
+        let (v, r) = run(0, spent.clone());
         assert_eq!((v.as_slice(), r), (&b"busy"[..], Err(MpcError::Refused("the notary's memory budget is spent"))));
+        let (v, r) = run(0, Admission::new(4, 1 << 20));
+        let never = crate::daemon::SESSION_BEYOND_MEMORY;
+        assert_eq!((v.as_slice(), r), (never, Err(MpcError::Refused(refusal_reason(never)))));
         // Admitted, then the prover hangs up before any phase: the session ends and its
         // admission is returned.
         let a = room();

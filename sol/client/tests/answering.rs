@@ -568,7 +568,7 @@ fn world() -> &'static World {
         // The seats, made by `seat create`'s code in the "seats" profile; then every profile has
         // their entries (how a prover reaches them), the seats check servers under the test roots,
         // and `r` takes nothing it is offered here.
-        let ports: Vec<(&'static str, u16)> = ["a", "b", "r", "w", "v"].into_iter().map(|n| (n, free_port())).collect();
+        let ports: Vec<(&'static str, u16)> = ["a", "b", "r", "w", "v", "m"].into_iter().map(|n| (n, free_port())).collect();
         {
             let mut c = ctx(&w, "seats");
             let mut out = Out::new(true);
@@ -584,6 +584,12 @@ fn world() -> &'static World {
             if n == "r" {
                 s.min_fee = 1_000 * Floors::SEAT.base;
             }
+            // `m` has memory for a checked session of a small response limit and not of the
+            // largest ([`SMALL_SEAT_MIB`]), and holds no prepared session beside it.
+            if n == "m" {
+                serve.memory_budget_mb = Some(SMALL_SEAT_MIB);
+                serve.limits.get_or_insert_with(Default::default).prepared = None;
+            }
             // `w` and `v` hold sessions prepared ahead for the provers they list.
             if n == "w" || n == "v" {
                 serve.limits.get_or_insert_with(Default::default).prepared =
@@ -594,7 +600,7 @@ fn world() -> &'static World {
                     s.prover_accounts.insert(pqtlsn_crypto::hex(&pin), base58(&c.keypair().unwrap().address()));
                 }
             }
-            w.seats.insert(["a", "b", "r", "w", "v"].into_iter().find(|x| x == n).unwrap(), pqtlsn_sol_client::net::addr("seat", s.account.as_ref().unwrap()).unwrap());
+            w.seats.insert(["a", "b", "r", "w", "v", "m"].into_iter().find(|x| x == n).unwrap(), pqtlsn_sol_client::net::addr("seat", s.account.as_ref().unwrap()).unwrap());
         }
         for p in file.profiles.values_mut() {
             p.seats.clone_from(&seats);
@@ -861,6 +867,45 @@ fn a_checked_pool_request_made_with_defaults_is_served_by_the_stock_daemon() {
     // The same rule on an unchecked request at its default fee: served.
     let plain = create(w, &question(w.closing, vec![a], true, Some(Check::Off))).request;
     assert!(cli::prover::servable(&pricey, &reach, &me, &w.v.data(&plain).unwrap(), Some(&template_of(w, &plain)), slot).is_ok());
+}
+
+/// Seat `m`'s memory budget, MiB: a checked one-request session of a response limit of a few
+/// records books about 1.4 GiB, one of the largest limit (one segment of the check's records made
+/// on demand) about 2.1 GiB (`pqtlsn_mpc::daemon::session_memory`).
+const SMALL_SEAT_MIB: u64 = 1_800;
+
+/// A checked pool request of the largest response limit, what a request that declares none is
+/// stored with (256 records, `MAX_BUFFER` bytes), is priced by the formula for that limit and is
+/// served by the stock seat: the seat books one segment of the check, not every record the limit
+/// allows (it booked about 14 GiB for this request, which every stock seat refused at the hello
+/// as "busy"). The control: the same request through seat `m`, whose memory holds a small limit's
+/// session and not this one, is refused at the hello for its response limit, not as busy, and
+/// the prover says so.
+#[test]
+fn a_checked_request_of_the_largest_limit_is_priced_for_it_and_served_by_a_stock_seat() {
+    let w = world();
+    let _g = support::serial();
+    let (a, m) = (w.seats["a"], w.seats["m"]);
+    let largest = |seats| Question { limits: Some(answer::Limits::LARGEST), ..question(w.closing, seats, true, None) };
+    let q = largest(vec![a]);
+    let made = create(w, &q);
+    let d = w.v.data(&made.request).unwrap();
+    let asked = Asked::of_request(&d).unwrap();
+    assert_eq!((asked.checked, asked.max_records, asked.max_bytes), (true, rq::LARGEST_RECORDS, rq::MAX_BUFFER));
+    assert_eq!((made.seat_fee, made.prover_fee), (Floors::SEAT.floor(asked).total, Floors::PROVER.floor(asked).total));
+    assert!(made.seat_fee > Floors::SEAT.floor(Asked { max_records: 3, max_bytes: 5 * 1024, ..asked }).total, "priced above the default limits");
+    let ans = answered(attempt(w, "stock", &made.request, &q).unwrap());
+    assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
+    pqtlsn_sol_client::finish::settle_as(&ctx(w, "stock"), &key(w, "stock"), &made.request, false, &Out::new(true)).unwrap();
+    let small = largest(vec![m]);
+    let refused = create(w, &small).request;
+    let why = attempt(w, "stock", &refused, &small).map(|_| ()).unwrap_err();
+    assert!(why.contains("response limit"), "refused for its limit, not as busy: {why}");
+    // Through `m` with the limit from the probe (the client's default): answered.
+    let q = question(w.closing, vec![m], true, None);
+    let req = create(w, &q).request;
+    let ans = answered(attempt(w, "stock", &req, &q).unwrap());
+    assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
 }
 
 /// The probe: the server's answer to the request's own template, read as a session reads it, ends

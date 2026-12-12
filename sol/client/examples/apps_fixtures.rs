@@ -404,8 +404,8 @@ fn main() {
         answer: 0,
         recipient: [0; 32],
         n_requests: 1,
-        max_response_records: 0,
-        max_response_bytes: 0,
+        max_response_records: rq::default_limits(1).0,
+        max_response_bytes: rq::default_limits(1).1,
         provers: &[addr(21), addr(22)],
         spki_sha256: [0x33; 32],
         server_name: b"api.kraken.com",
@@ -430,11 +430,14 @@ fn main() {
         "close_by_stranger": bix.close_settled(addr(28), req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
     });
     // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit]: the page's
-    // own requests (one request, no limit declared: the largest, as the program stores it), and
-    // lists with declared limits.
+    // own requests (one request of the default limits), one that declares none (the largest, as
+    // the program stores it), and lists with declared limits.
     let default_fees: Vec<serde_json::Value> = [0usize, 120, 1024, 1025, 12_296, rq::MAX_TEMPLATE]
         .iter()
-        .flat_map(|&n| [(n, 1u8, 0u16, 0u32), (n, 4, 20, 30_000), (n, 32, 3, 5 * 1024)])
+        .flat_map(|&n| {
+            let (records, bytes) = rq::default_limits(1);
+            [(n, 1u8, records, bytes), (n, 1, 0, 0), (n, 4, 20, 30_000), (n, 32, 3, 5 * 1024)]
+        })
         .flat_map(|(n, requests, records, bytes)| {
             [false, true].map(|checked| {
                 let asked = pqtlsn_sol_wire::fees::Asked {
@@ -465,8 +468,8 @@ fn main() {
         "reopen": ix_json(&bix.reopen(req, addr(22))),
         "template_bytes": hex(b"\x00\x00\x00\x01X\x00\x00\x00\x00"), "template_rent": "2000000",
         "close_template": ix_json(&bix.close_template(requester, req)),
-        // The escrow page's pool request deadline: the client's default.
-        "deadline_slots": pqtlsn_sol_client::answer::deadline_slots(1, 0).to_string(),
+        // The escrow page's pool request deadline: the client's default for its limits.
+        "deadline_slots": pqtlsn_sol_client::answer::deadline_slots(1, rq::default_limits(1).1).to_string(),
         // The fees the escrow page offers by default, as the client does for a seat it knows no
         // floors of (`answer::default_fees`): [template bytes, checked, seat fee, prover fee].
         "default_fees": default_fees,

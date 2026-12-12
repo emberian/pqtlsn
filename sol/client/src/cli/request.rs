@@ -93,6 +93,11 @@ pub struct CreateArgs {
     /// stays silent reopens and is answered through the next).
     #[arg(long)]
     pub deadline_slots: Option<u64>,
+    /// The response limit, `RECORDS:BYTES` (records, and framed record bytes as the buffer holds
+    /// them; at most 256:66580). Default: what the probe of the server saw, its records and two
+    /// more, its bytes and half again. A larger limit is priced by the floors.
+    #[arg(long, value_parser = parse_limit)]
+    pub response_limit: Option<crate::answer::Limits>,
     /// Pay the prover only when every query matched (a pool request).
     #[arg(long)]
     pub pay_on_match: bool,
@@ -101,6 +106,19 @@ pub struct CreateArgs {
     /// sends it once to see), else `tags`; a self-proving request `none`.
     #[arg(long, value_enum)]
     pub check: Option<Check>,
+}
+
+/// `--response-limit RECORDS:BYTES`, each from 1 to the largest the program takes.
+pub fn parse_limit(s: &str) -> Result<crate::answer::Limits, String> {
+    use crate::answer::Limits;
+    let largest = Limits::LARGEST;
+    let bad = || format!("{s}: RECORDS:BYTES, 1 to {} records and 1 to {} bytes", largest.records, largest.bytes);
+    let (r, b) = s.split_once(':').ok_or_else(bad)?;
+    let (records, bytes) = (r.parse::<u16>().map_err(|_| bad())?, b.parse::<u32>().map_err(|_| bad())?);
+    if records == 0 || bytes == 0 || records > largest.records || bytes > largest.bytes {
+        return Err(bad());
+    }
+    Ok(Limits { records, bytes })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -205,7 +223,7 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
         seats: seats.clone(),
         seat_fee: a.seat_fee,
         deadline_slots: a.deadline_slots,
-        limits: None,
+        limits: a.response_limit,
         check: a.check.map(Check::policy),
         spki_sha256: None,
         template: None,

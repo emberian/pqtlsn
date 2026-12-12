@@ -50,6 +50,10 @@ pub struct Args {
     /// SHA-256 (hex) of the server's key (its SPKI) to pin (default: the key it presents now).
     #[arg(long, value_parser = parse_spki, conflicts_with = "existing")]
     pub spki: Option<[u8; 32]>,
+    /// The response limit, `RECORDS:BYTES` (default: what the probe of the server saw, its records
+    /// and two more, its bytes and half again; at most 256:66580).
+    #[arg(long, value_parser = super::request::parse_limit, conflicts_with = "existing")]
+    pub response_limit: Option<crate::answer::Limits>,
     /// Answer this request instead of creating one: a self-proving request of this profile's key
     /// (one `ask` created and did not answer), asked again with the same URL, headers and body.
     #[arg(long = "request", conflicts_with = "seats", value_parser = |s: &str| crate::net::addr("--request", s))]
@@ -90,7 +94,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         pool: None,
         seat_fee: a.seat_fee,
         deadline_slots: None,
-        limits: None,
+        limits: a.response_limit,
         check: a.check.map(super::request::Check::policy),
         spki_sha256: a.spki,
         template,

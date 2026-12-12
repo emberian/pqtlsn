@@ -6,7 +6,7 @@
 //! A party's floor for a request is the sum of:
 //! - its session term, `base` (under the response check the greater of `base` and `checked`),
 //!   which covers one request record and the expected response ([`ALLOWANCE_RECORDS`] records,
-//!   [`ALLOWANCE_KIB`] KiB: `pqtlsn_mpc::respcheck::EXPECTED_RESPONSE`);
+//!   [`ALLOWANCE_KIB`] KiB: the limits a request declares by default, [`request::default_limits`]);
 //! - `per_kb` for each started KiB of a pool request's template list ([`request::TEMPLATE_LEN`]; a
 //!   self request stores none);
 //! - `per_request` for each request after the first ([`request::N_REQUESTS`]): its own request
@@ -17,8 +17,9 @@
 //!   ([`request::MAX_RESPONSE_BYTES`]).
 //!
 //! The response terms price what the request's declared limits allow, which bound what a session
-//! for it can cost: a request that declares none is read as the largest limits, and pays for
-//! them. Operators set their own [`Floors`] in their profiles; [`Floors::SEAT`] and
+//! for it can cost: a single request of the default limits pays its session term alone, and one
+//! that asks for more pays for what it asks (one that declares none is stored with the largest
+//! limits, and pays for them). Operators set their own [`Floors`] in their profiles; [`Floors::SEAT`] and
 //! [`Floors::PROVER`] are the stock ones, which a profile that names none gets and which a client
 //! offers for a seat or prover it knows no floors of.
 //!
@@ -57,10 +58,10 @@ pub const DREGG: u64 = 1_000_000;
 
 /// The bytes the per-KiB terms count in.
 pub const KIB: u64 = 1024;
-/// Response records the session term covers.
-pub const ALLOWANCE_RECORDS: u64 = 3;
-/// Started KiB of response records the session term covers.
-pub const ALLOWANCE_KIB: u64 = 5;
+/// Response records the session term covers: a single request's default record limit.
+pub const ALLOWANCE_RECORDS: u64 = request::default_limits(1).0 as u64;
+/// Started KiB of response records the session term covers: a single request's default byte limit.
+pub const ALLOWANCE_KIB: u64 = (request::default_limits(1).1 as u64).div_ceil(KIB);
 
 /// What one more request record costs a session, kB of traffic (its encryption and its tag check).
 pub const PER_REQUEST_KB: u64 = 21_300;
@@ -496,6 +497,21 @@ mod tests {
         assert!(!low.floor(Asked::plain(true)).by_checked, "a checked floor below the base: the base");
         assert_eq!(low.floor(Asked::plain(true)).total, 10);
         assert_eq!(Floors { base: u64::MAX, ..f }.floor(Asked { template_len: 2048, ..Asked::plain(false) }).total, u64::MAX);
+    }
+
+    /// The allowance is a single request's default limits, the expected response (3 records,
+    /// 4,418 framed bytes: 5 started KiB), and a request of them pays the session term alone.
+    #[test]
+    fn the_allowance_is_the_default_limits_of_one_request() {
+        assert_eq!((ALLOWANCE_RECORDS, ALLOWANCE_KIB), (3, 5));
+        assert_eq!(request::default_limits(1), (3, 5 * 1024));
+        let (max_records, max_bytes) = request::default_limits(1);
+        for f in [Floors::SEAT, Floors::PROVER] {
+            let fl = f.floor(Asked { max_records, max_bytes, ..Asked::plain(true) });
+            assert_eq!((fl.extra_records, fl.extra_kib, fl.total), (0, 0, f.checked), "{f:?}");
+        }
+        assert_eq!(request::default_limits(4), (12, 20 * 1024));
+        assert_eq!(request::default_limits(32), (96, request::MAX_BUFFER), "within the largest");
     }
 
     /// A batch pays per request after the first, per response record beyond the allowance under
