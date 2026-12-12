@@ -271,7 +271,7 @@ test("a seat's missing release is told from the ledger: a commitment it endorsed
     assert.deepEqual(unrecorded, []);
     assert.deepEqual(errors, []);
     assert.match(text, /0 releases, 1 missing release logged against it/);
-    assert.ok(text.includes(`${UNRELEASED.request}unreleased: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)`));
+    assert.ok(text.includes(`${UNRELEASED.request}unreleased: committed inside its commit-by bound, not released by the release end, expired at the deadline. Logged against it.`));
   } finally {
     await done();
   }

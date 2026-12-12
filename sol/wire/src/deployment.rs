@@ -23,8 +23,9 @@ pub const BASE_PROGRAM: [u8; 32] = base58_32(
     .as_bytes(),
 );
 
-/// The program id of the first cluster of [`cluster::CLUSTERS`] it is deployed on (mainnet's once
-/// it is there, devnet's until then).
+/// The program id of the first cluster of [`cluster::CLUSTERS`] that names one: mainnet's, fixed
+/// before its deploy, so an application's default build is its mainnet build (`sol/DEPLOY.md`,
+/// "Verified build"). Devnet and local builds set `SOL_PQTLSN_BASE_PROGRAM`.
 pub const DEFAULT_BASE_PROGRAM: &str = {
     let mut i = 0;
     loop {

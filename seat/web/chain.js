@@ -62,9 +62,9 @@ export function proverLink(text) {
 
 // The clusters the form offers: the site's (explorer/clusters.js, the ids of
 // sol/wire/src/cluster.rs; devnet's also sol/DEVNET.md's: a demo deployment that may
-// move to new ids; the page is republished when they change), and any other. Mainnet's program is
-// not deployed: with no program id the page sends nothing there, and once there is one it sends
-// only after the user accepts `notice`. A cluster is known by its genesis hash, not its URL.
+// move to new ids; the page is republished when they change), and any other. Mainnet's program id
+// is fixed before its deploy: the page sends nothing there while its account does not exist
+// (`genesis`), and afterwards only once the user accepts `notice`. A cluster is known by its genesis hash, not its URL.
 const named = (c) => ({ ...c, rpc: c.rpc ? [c.rpc] : [], program: c.programs.sol || "" });
 export const CLUSTERS = {
   mainnet: named(NAMED.mainnet),
@@ -282,7 +282,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     try {
       g.textContent = `genesis hash ${b58encode(await genesis())}${c.genesis ? ` (${clusterSel.value}'s)` : ""}`;
     } catch (e) {
-      g.textContent = `genesis: ${e.message || e}`;
+      g.textContent = e.notDeployed ? e.message : `genesis: ${e.message || e}`;
       g.className = "warn";
     }
   }
@@ -350,12 +350,19 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     const want = cluster().genesis;
     if (want && b58encode(hs[0]) !== want) throw new Error(`the RPC endpoints serve genesis ${b58encode(hs[0])}, not ${clusterSel.value}'s ${want}`);
     if (!want && b58encode(hs[0]) === CLUSTERS.mainnet.genesis) throw new Error("the RPC endpoints serve Solana mainnet. Choose the mainnet cluster");
+    // Mainnet's program id is in the table before the program is deployed: until its account
+    // exists, nothing there is sent, and the page says why.
+    const c = cluster();
+    if (c.notice && c.program && !(await sol.accountData(url(endpoints()[0]), c.program))) {
+      throw Object.assign(new Error(`sol-pqtlsn is not deployed on Solana mainnet yet: its program ${c.program} has no account there. This page sends nothing there.`), { notDeployed: true });
+    }
     state.genesis = hs[0];
     return hs[0];
   }
 
-  // Mainnet: nothing while the program is not deployed; afterwards only once its notice is
-  // accepted. Checked before any step reads or sends anything, and again in sendTx.
+  // Mainnet: nothing with no program id, and only once its notice is accepted; `genesis` refuses
+  // while the program's account does not exist. Checked before any step reads or sends anything,
+  // and again in sendTx.
   function mainnetGuard() {
     const c = cluster();
     if (c.notice && !c.program) throw new Error("not on mainnet yet: nothing is sent");

@@ -42,13 +42,15 @@ pub struct Apps {
     pub consumer: Option<&'static str>,
 }
 
-/// Solana mainnet-beta. The program is not deployed there yet (`sol/DEPLOY.md`, "Mainnet"); its id
-/// goes here when it is.
+/// Solana mainnet-beta. The program's id is fixed before its deploy (`sol/DEPLOY.md`, "Mainnet"), so
+/// the applications' default build reads it (`crate::deployment`) and a verified build of a commit is
+/// its default build. Until the program is deployed its account does not exist, and a client says so
+/// before it reads or sends anything there.
 pub const MAINNET: Cluster = Cluster {
     name: "mainnet",
     genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
     rpc: None,
-    program: None,
+    program: Some("8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP"),
     mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
     builder: crate::account::request::BUILDER_OWNER_MAINNET,
     upgrade_authority: Some("9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB"),
@@ -126,11 +128,13 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_is_the_pinned_mint_and_builders_and_has_no_program_yet() {
+    fn mainnet_is_the_pinned_mint_builders_and_program_and_the_applications_default() {
         let m = named("mainnet").unwrap();
         assert_eq!(m.mint, "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump");
         assert_eq!(m.builder, "J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G");
-        assert_eq!((m.program, m.rpc), (None, None));
+        assert_eq!((m.program, m.rpc), (Some("8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP"), None));
+        // An application built with no SOL_PQTLSN_BASE_PROGRAM reads mainnet's program.
+        assert_eq!(crate::deployment::DEFAULT_BASE_PROGRAM, "8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP");
         assert_eq!(m.apps, Apps { escrow: None, lockfile: None, sentry: None, feeds: None, consumer: None });
         assert!(MAINNET_NOTICE.contains("init --cluster mainnet"));
         assert_eq!(named("testnet"), None);

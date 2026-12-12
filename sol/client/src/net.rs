@@ -192,6 +192,18 @@ impl Chain {
         if g == pqtlsn_sol_wire::cluster::MAINNET.genesis && !(self.acknowledged && self.name == ClusterName::Mainnet) {
             return Err(pqtlsn_sol_wire::cluster::MAINNET_NOTICE.into());
         }
+        // Mainnet's program id is fixed before the program is deployed: until its account exists,
+        // nothing there is read or sent, and the reason is said instead of a bare RPC error.
+        if g == pqtlsn_sol_wire::cluster::MAINNET.genesis {
+            let p = self.rpc.cluster.program_id;
+            let r = self.call(
+                "getAccountInfo",
+                json!([base58(&p), {"encoding": "base64", "dataSlice": {"offset": 0, "length": 0}, "commitment": self.commitment()}]),
+            )?;
+            if r["value"].is_null() {
+                return Err(not_deployed_on_mainnet(&p));
+            }
+        }
         let _ = self.checked.set(());
         Ok(())
     }
@@ -477,6 +489,16 @@ pub fn out_of_units(why: &str) -> bool {
     why.contains("exceeded CUs meter") || why.contains("ComputationalBudgetExceeded")
 }
 
+/// Why nothing is read or sent on mainnet while the profile's base program `p` has no account there.
+fn not_deployed_on_mainnet(p: &Address) -> String {
+    let p = base58(p);
+    if Some(p.as_str()) == pqtlsn_sol_wire::cluster::MAINNET.program {
+        format!("sol-pqtlsn is not deployed on Solana mainnet yet: its program {p} has no account there. Nothing was read or sent")
+    } else {
+        format!("the profile's sol-pqtlsn program {p} has no account on Solana mainnet (not deployed): nothing was read or sent")
+    }
+}
+
 /// A send's failure by its cause. `ixs` are the caller's instructions, the transaction's first
 /// ([`transaction`]: a legacy one's compute budget follows them); `payer` paid; `programs` name the
 /// programs whose codes [`crate::errors`] knows.
@@ -501,6 +523,19 @@ fn explain_refusal(r: &RpcRefusal, ixs: &[Instruction], payer: &Address, program
             }
             "InsufficientFundsForFee" => Some(format!("the fee payer {} has too little SOL for the fee", base58(payer))),
             "BlockhashNotFound" => Some("the blockhash expired before the transaction landed: send it again".into()),
+            "ProgramAccountNotFound" => {
+                let mut called: Vec<String> = Vec::new();
+                for ix in ixs {
+                    let name = programs.iter().find(|(a, _)| *a == ix.program).map_or_else(
+                        || base58(&ix.program),
+                        |(_, p)| format!("{} {}", p.name(), base58(&ix.program)),
+                    );
+                    if !called.contains(&name) {
+                        called.push(name);
+                    }
+                }
+                Some(format!("a program the transaction calls is not deployed on this cluster (it has no account): one of {}", called.join(", ")))
+            }
             _ => None,
         };
     }
@@ -614,5 +649,75 @@ mod tests {
         assert_eq!(explain(&e, &other, &[5; 32], &programs), "the compute budget instruction 1 failed: \"InvalidInstructionData\"");
         // Not a JSON error: as the transport said it.
         assert_eq!(explain(&TxError::Timeout("x".into()), &ixs, &[5; 32], &programs), "transaction not landed: x");
+        // A program with no account on the cluster (a devnet redeploy that closed it): named as such.
+        let e = preflight("\"ProgramAccountNotFound\"", &[]);
+        assert_eq!(
+            explain(&e, &ixs, &[5; 32], &programs),
+            format!("a program the transaction calls is not deployed on this cluster (it has no account): one of sol-pqtlsn {}", base58(&base))
+        );
+    }
+
+    /// An endpoint on 127.0.0.1 that serves mainnet's genesis hash and answers `getAccountInfo`
+    /// with `account` (`null`: no account), for one test's reads.
+    fn mainnet_endpoint(account: Value) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().map_while(Result::ok) {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                let body = loop {
+                    let n = c.read(&mut b).unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&b[..n]);
+                    let t = String::from_utf8_lossy(&buf).into_owned();
+                    if let Some((head, rest)) = t.split_once("\r\n\r\n") {
+                        let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()));
+                        if rest.len() >= len.unwrap_or(0) {
+                            break Some(rest.to_string());
+                        }
+                    }
+                };
+                let Some(body) = body else { continue };
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let result = match req["method"].as_str() {
+                    Some("getGenesisHash") => json!(pqtlsn_sol_wire::cluster::MAINNET.genesis),
+                    Some("getAccountInfo") => json!({"context": {"slot": 1}, "value": account}),
+                    m => panic!("unexpected {m:?}"),
+                };
+                let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string();
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        format!("http://{at}")
+    }
+
+    fn mainnet_profile(rpc: &str, base: &str) -> Profile {
+        let m = pqtlsn_sol_wire::cluster::MAINNET;
+        toml::from_str(&format!(
+            "cluster = \"mainnet\"\nrpc = [\"{rpc}\"]\ngenesis = \"{}\"\ncommitment = \"finalized\"\nmint = \"{}\"\nbuilder = \"{}\"\nprograms = {{ base = \"{base}\" }}\nacknowledge_mainnet = true\n",
+            m.genesis, m.mint, m.builder
+        ))
+        .unwrap()
+    }
+
+    /// Mainnet's program id is in the cluster table before the program is deployed: a profile for it
+    /// reads and sends nothing while its account does not exist, and says why; once it exists, the
+    /// same profile reads.
+    #[test]
+    fn mainnet_before_its_deploy_says_the_program_is_not_deployed() {
+        let id = pqtlsn_sol_wire::cluster::MAINNET.program.unwrap();
+        let chain = Chain::new(&mainnet_profile(&mainnet_endpoint(Value::Null), id)).unwrap();
+        let e = chain.account(&[1; 32]).unwrap_err();
+        assert_eq!(e, format!("sol-pqtlsn is not deployed on Solana mainnet yet: its program {id} has no account there. Nothing was read or sent"));
+        let other = base58(&[0x9d; 32]);
+        let chain = Chain::new(&mainnet_profile(&mainnet_endpoint(Value::Null), &other)).unwrap();
+        assert!(chain.account(&[1; 32]).unwrap_err().starts_with(&format!("the profile's sol-pqtlsn program {other} has no account on Solana mainnet")));
+        let deployed = json!({"lamports": 1, "owner": "BPFLoaderUpgradeab1e11111111111111111111111", "data": ["", "base64"], "executable": true, "rentEpoch": 0, "space": 36});
+        let chain = Chain::new(&mainnet_profile(&mainnet_endpoint(deployed), id)).unwrap();
+        assert!(chain.account(&[1; 32]).unwrap().is_some());
     }
 }

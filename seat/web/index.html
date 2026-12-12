@@ -19,7 +19,8 @@
   td:first-child, th:first-child { text-align: left; }
   #status { margin-top: 1em; font-weight: bold; }
   #chain label { display: block; margin-top: .5em; }
-  #chain input { width: 100%; font: inherit; }
+  #chain input { width: 100%; font: inherit; box-sizing: border-box; }
+  #chain p, #chain label { overflow-wrap: anywhere; }
   .warn { color: #a00; font-weight: bold; }
   .hidden { display: none; }
   .custom { border: 3px solid #a00; padding: .4em .8em; }

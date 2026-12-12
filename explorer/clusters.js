@@ -4,10 +4,11 @@
 // cluster, and nothing is signed to it.
 
 export const CLUSTERS = {
-  // Mainnet: sol/wire/src/cluster.rs MAINNET (test/sources.test.mjs checks); no
-  // program is deployed there yet.
+  // Mainnet: sol/wire/src/cluster.rs MAINNET (test/sources.test.mjs checks). The program's id is
+  // fixed before its deploy; until its account exists the pages read and send nothing there and
+  // say so (explorer.js, seat/web/chain.js).
   mainnet: {
-    label: "Solana mainnet (not deployed yet)",
+    label: "Solana mainnet",
     // No default endpoint: api.mainnet-beta.solana.com (cluster.rs's, for the CLI) refuses every
     // request that carries a web page's Origin ({"code":403,"message":"Access forbidden"} for any
     // origin but its own explorer's, measured 2026-12-12; the same call without an Origin is
@@ -17,14 +18,13 @@ export const CLUSTERS = {
     rpcNote: "Solana's public mainnet endpoint refuses requests from web pages: enter your own endpoint. It stays in this browser.",
     genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
     wallet: "solana:mainnet",
-    // Once a program is deployed here, the seat page sends only after the visitor accepts this (the
-    // CLI's --mainnet-public-and-upgradeable).
+    // The seat page sends only after the visitor accepts this (the CLI's --mainnet-public-and-upgradeable).
     upgradeAuthority: "9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB",
     notice: "Experimental; upgradeable by its author (9WzXc4Rn…); use at your own risk; every response is public.",
     walletNotice: "Signing with a wallet extension on this page has not been tested with a real wallet yet.",
     mint: "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump",
     decimals: 6,
-    programs: { sol: null, consumer: null, sentry: null, escrow: null, lockfile: null, feeds: null },
+    programs: { sol: "8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP", consumer: null, sentry: null, escrow: null, lockfile: null, feeds: null },
   },
   devnet: {
     label: "Solana devnet (the demo deployment)",

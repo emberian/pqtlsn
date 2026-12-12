@@ -65,7 +65,7 @@ test("a page asks no wallet to sign for a program its cluster does not know", as
   const c = clusterFromQuery(new URLSearchParams({ cluster: "devnet" }));
   const evil = { program: b58decode(ATTACKER), keys: [{ key: b58decode(VICTIM), signer: true, writable: true }], data: Uint8Array.of(1) };
   await assert.rejects(summarize(c, b58decode(VICTIM), [[evil]], {}, rent), new RegExp(`names program ${ATTACKER}, not devnet's built into this page: nothing was signed`));
-  // Mainnet knows only the system programs while nothing is deployed there.
+  // Mainnet knows the system programs and sol-pqtlsn's id, none of its applications.
   const m = clusterFromQuery(new URLSearchParams({ cluster: "mainnet", escrow: ATTACKER }));
   await assert.rejects(summarize(m, b58decode(VICTIM), [[evil]], {}, rent), /, not mainnet's .*: nothing was signed/);
 });

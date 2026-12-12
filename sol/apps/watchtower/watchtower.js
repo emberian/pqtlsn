@@ -58,10 +58,10 @@ async function main() {
   C = clusterFromQuery(q, (w) => st?.wait(w));
   st = statusLine($("status"), C.rpc);
   bindEndpoint($("rpc"), C);
-  $("cluster-notice").replaceChildren(clusterBanner(C, "Solana devnet, the demo deployment. Its program ids, its test DREGG and every account here change without notice when the code moves (sol/DEVNET.md); nothing on devnet is worth money. Research code, not audited.", h));
+  $("cluster-notice").replaceChildren(clusterBanner(C, "Devnet. Accounts change without notice. Nothing here is worth money. Research code, not audited.", h));
   if (C.custom) $("cluster-notice").classList.add("custom");
   if (C.custom && !C.entered) { customSetup($("view"), C, ["lockfile", "sentry"], h); $("create").classList.add("hidden"); st.set("a custom deployment: enter it below"); return; }
-  if (!C.programs.lockfile || !C.url) { st.set("No lockfile program on this cluster (or no endpoint): nothing to read."); return; }
+  if (!C.programs.lockfile || !C.url) { st.set("No lockfile program or endpoint on this cluster: nothing to read."); return; }
   st.set("loading the layouts");
   ({ L, S } = await loadLayouts(manifest));
   ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, pda });
@@ -81,7 +81,7 @@ async function main() {
 async function route() {
   const f = new URLSearchParams(location.hash.slice(1));
   const t = f.get("attestation") || f.get("program");
-  if (!t) { st.set("Enter a program id to see its attestations, or attest one below."); return; }
+  if (!t) { st.set("Enter a program id, or attest one below."); return; }
   $("target").value = t;
   const gen = ++generation;
   try { await lookup(t, gen); } catch (e) { if (gen === generation) st.set(`error: ${e.message}`); console.error(e); }
@@ -110,8 +110,8 @@ async function lookup(target, gen = generation) {
     if (!e.refused && !e.limited || gen !== generation) throw e;
     view.replaceChildren(h("h2", {}, `The attestations of ${target}`), h("p", { class: "warn" }, e.refused
       ? `This endpoint does not list a program's accounts (${e.message}), so the attestations of a program cannot be found through it.`
-      : `This endpoint is still rate-limiting after the page waited and retried (${e.message}), so the attestations of a program cannot be found now.`),
-    h("p", {}, "An attestation's own link (", h("code", {}, "#attestation=<its address>"), ", the link its creator shares) opens without a listing, every check included. With your own endpoint (above) the search comes back."));
+      : `This endpoint still rate-limits after retries (${e.message}), so the attestations of a program cannot be found now.`),
+    h("p", {}, "An attestation's own link (", h("code", {}, "#attestation=<its address>"), ") still opens, every check included. With your own endpoint the search comes back."));
     st.set("cannot list attestations through this endpoint");
     return;
   }
@@ -119,7 +119,7 @@ async function lookup(target, gen = generation) {
   const slot = await C.rpc.slot();
   if (gen !== generation) return;
   if (!list.length) {
-    view.replaceChildren(h("h2", {}, `No attestation of ${target}`), h("p", {}, "Nobody has attested this program's dependencies on this cluster. You can, below."));
+    view.replaceChildren(h("h2", {}, `No attestation of ${target}`), h("p", {}, "Nobody has attested this program on this cluster. You can, below."));
     $("subject").value = target; $("subject").dispatchEvent(new Event("change"));
     st.set("none found");
     return;
@@ -289,7 +289,7 @@ async function renderAttestation(address, acc, slot) {
     h("h3", {}, "Attestation ", h("a", { href: link, class: "addr" }, address)),
     kv(checks), money,
     trust(a.seats, seatLabel()),
-    a.images.length ? h("p", { class: "notice" }, "This attestation also counts attested seats nobody named, by what they run: a seat whose Intel TDX quote the chain checked, running a listed image on a listed platform. Each counts as its machine (the PPID Intel's certificate names), so seat identities of one machine count once; several machines may be one operator's. Seats accepted by image tolerate a fault of one machine, not a break of the TEE, of the image or of a listed platform's firmware.") : null,
+    a.images.length ? h("p", { class: "notice" }, "Attested seats count too: a seat whose Intel TDX quote the chain checked, running a listed image on a listed platform. Each counts as its machine (the PPID in Intel's certificate), so one machine counts once; several machines may be one operator's. This tolerates a faulty machine, not a broken TEE, image or platform firmware.") : null,
     h("h3", {}, `Entries (${a.posted} of ${a.nEntries} posted)`),
     table(["crate version", "state", "checksum (the lockfile's)", "the seats it counted", "the sentry's first and latest readings", "OSV", "flags"], rows),
     flags.length ? [h("h3", {}, "Flags"), flagRows] : null,
@@ -530,7 +530,7 @@ async function attest() {
   const accountLen = attestationLen(S, lock, t);
   const rent = await rentFor(C.url)(accountLen);
   log(`${reusable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
-  if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}): the devnet keeper will not fill this one. Someone running pqtlsn-sol lockfile keep for your seats must.`, "warn");
+  if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}), so the devnet keeper will not fill this. Run pqtlsn-sol lockfile keep for your seats.`, "warn");
   let att = null, address = prior?.attestation;
   if (!now) {
     att = (address && attKeys.get(address)) || await localKey();
@@ -599,7 +599,7 @@ async function watch(address, gen = generation) {
     if (a.present !== last) {
       last = a.present;
       const now = a.entries.filter((e) => e.state === "PRESENT").map((e) => `${e.crate} ${e.version}`);
-      log(`${a.state}: ${a.present} of ${a.nEntries} present${now.length && a.state === "OPEN" ? ` (latest: ${now[now.length - 1]})` : ""}${a.state === "OPEN" ? ". A keeper reads crates.io through a seat for each missing entry, about one to two minutes each on devnet; this page checks every 20 s." : ""}`, a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "");
+      log(`${a.state}: ${a.present} of ${a.nEntries} present${now.length && a.state === "OPEN" ? ` (latest: ${now[now.length - 1]})` : ""}${a.state === "OPEN" ? ". A keeper reads each missing entry through a seat, one to two minutes each on devnet. This page checks every 20 s." : ""}`, a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "");
     }
     if (a.state !== "OPEN") { if (gen === generation) await lookup(address, gen); return; }
     await new Promise((r) => setTimeout(r, 20000));

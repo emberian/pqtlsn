@@ -118,8 +118,8 @@ function trustLine(seat, listed = []) {
   const others = listed.filter((a) => a !== seat);
   return h("div", { class: "trust" }, "Served by seat ", seat ? addrLink("seat", seat) : "(none)",
     others.length ? [", one of the ", listed.length, " seats its request listed (", others.map((a, i) => [i ? ", " : "", addrLink("seat", a)]), ")"] : "",
-    ". The chain checks the seat's endorsement and the server's bytes, not the seat's honesty: a seat whose operator also proves can forge alone",
-    others.length ? ", and an answer is as good as the weakest seat its request listed." : ".");
+    ". An answer is as good as its seat: the chain checks the seat's endorsement and the server's bytes, not the seat's honesty",
+    others.length ? ", and the weakest listed seat counts." : ".");
 }
 
 /** The serving seat of a decoded request, or its listed seats while none served. */
@@ -175,8 +175,10 @@ async function route() {
   const out = h("div");
   const show = () => { if (alive()) main.replaceChildren(out); };
   try {
-    if (!P()) { out.append(h("p", { class: "warn" }, ctx.cluster.name === "mainnet" ? "sol-pqtlsn is not deployed on Solana mainnet yet: there is nothing of it to read there." : "No sol-pqtlsn program id for this cluster: enter one above.")); show(); return; }
+    if (!P()) { out.append(h("p", { class: "warn" }, ctx.cluster.name === "mainnet" ? "Not on Solana mainnet yet: nothing to read." : "No program id for this cluster. Enter one above.")); show(); return; }
     if (!ctx.rpc.url) { out.append(h("p", { class: "warn" }, ctx.cluster.rpcNote || "No RPC endpoint: enter one above.")); show(); return; }
+    // Mainnet's program id is in clusters.js before its deploy: until its account exists, say so.
+    if (ctx.cluster.name === "mainnet" && !(await ctx.rpc.account(P()))) { out.append(h("p", { class: "warn" }, `Not on Solana mainnet yet: its program ${P()} has no account there. Nothing to read.`)); show(); return; }
     if (kind === "address" && arg) await viewAddress(arg);
     else if (kind === "request" && arg) await viewRequest(out, arg, show, alive);
     else if (kind === "seat" && arg) await viewSeat(out, arg, show, alive, more || null);
@@ -203,8 +205,8 @@ async function route() {
 function cannotList(e, what) {
   return h("div", { class: "card" }, h("p", { class: "warn" }, e.refused
     ? `This endpoint does not list a program's accounts (${e.message}), so ${what} cannot be drawn here.`
-    : `This endpoint is still rate-limiting after the page waited and retried (${e.message}), so ${what} cannot be drawn now.`),
-  h("p", {}, "A request, a seat or a transaction still opens from its address or signature (above), and the program's recent transactions are under ", link("activity", "activity"), ": those read by address, not by listing. With your own endpoint (above) the lists come back."));
+    : `This endpoint still rate-limits after retries (${e.message}), so ${what} cannot be drawn now.`),
+  h("p", {}, "A request, seat or transaction still opens by its address or signature. Recent transactions are under ", link("activity", "activity"), ". With your own endpoint the lists come back."));
 }
 
 /** A form that opens one request, seat or transaction: by address or signature, or a request by
@@ -282,7 +284,7 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
     reqs.length ? table(["request", "state", "url", "seat", "fees", "created"], reqs.map(({ address, r }) => h("tr", {},
       h("td", {}, addrLink("request", address)), h("td", {}, stateWords(r.head, L.L)), h("td", { class: "wrap" }, ascii(r.url) || h("span", { class: "dim" }, "—")),
       h("td", {}, seatCell(r)), h("td", {}, `${tokens(r.head.PROVER_FEE)} + ${tokens(r.head.SEAT_FEE)}`), h("td", {}, slotWhen(r.head.CREATED_SLOT)))))
-      : h("p", { class: "dim" }, "None open now. A settled request is closed and its account is gone; its transactions remain: see ", link("activity", "activity"), "."),
+      : h("p", { class: "dim" }, "None open now. Settled requests are closed; their transactions remain under ", link("activity", "activity"), "."),
     nextPage(`requests/${ra + PAGE}`, ra, reqAddrs.length));
   show();
   }
@@ -295,7 +297,7 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
     h("td", {}, addrLink("seat", address)), h("td", {}, plainKey(s.OWNER)), h("td", {}, expiryWords(s.EXPIRY)), h("td", {}, popcount(s.LEAVES)), h("td", {}, s.EPOCH)))),
     nextPage(`seats/${sa + PAGE}`, sa, seatAddrs.length));
   }
-  out.append(h("p", { class: "notice" }, "Settled requests are closed and their accounts are gone; their transactions remain in the ledger: the program's recent transactions are under ", link("activity", "activity"), ", read a page at a time."));
+  out.append(h("p", { class: "notice" }, "Settled requests are closed; their transactions remain under ", link("activity", "activity"), "."));
 }
 
 function popcount(b) { let n = 0; for (const x of b) { let y = x; while (y) { n += y & 1; y >>= 1; } } return n; }
@@ -312,7 +314,7 @@ async function viewActivity(out, show, alive, before = null) {
   status("reading the program's recent transactions");
   const sigs = await ctx.rpc.signaturePage(P(), { limit: n, before });
   out.append(h("h2", {}, `${before ? "Earlier" : "Recent"} transactions of the program (${sigs.length}, newest first)`),
-    h("p", { class: "notice" }, "Each is decoded by the instruction tags in layouts.json. A closed request still has its transactions: follow its address to open its response from them."));
+    h("p", { class: "notice" }, "Decoded by layouts.json's instruction tags. A closed request's response still opens from its transactions."));
   const rows = sigs.map((s) => {
     const cell = h("td", { class: "dim" }, "…");
     const tr = h("tr", {}, h("td", {}, link(`tx/${s.signature}`, s.signature.slice(0, 16) + "…", "hash")), h("td", {}, when(s.blockTime)), h("td", {}, s.err ? h("span", { class: "bad" }, "failed") : "ok"), cell);
@@ -354,7 +356,7 @@ function eventsView(evs) {
   const L = ctx.L;
   const state = (s) => Object.keys(L.L.states).find((k) => L.L.states[k] === s) || `state ${s}`;
   return h("div", {}, h("h2", {}, "Outcome, as the program logged it"),
-    h("p", { class: "notice" }, "The program logs one event when an Open concludes a request and one when Settle pays it out (pqtlsn/request), so a request's outcome is in its transactions' logs after its account is closed."),
+    h("p", { class: "notice" }, "The program logs an event when Open concludes a request and when Settle pays it out (pqtlsn/request). The outcome outlives the account."),
     table(["event", "slot", "state", "code", "responses", "seat", "submitter", "value"], evs.map((e) => h("tr", {},
       h("td", {}, e.kind.toLowerCase()), h("td", {}, String(e.slot)), h("td", {}, state(e.state)),
       h("td", {}, e.code ? [String(e.code), ": ", e.state === L.L.states.EXPIRED ? (Object.keys(L.L.expired).find((k) => L.L.expired[k] === e.code) || "") : codeWords(e.code, L.L)] : "0"),
@@ -368,7 +370,7 @@ function eventsView(evs) {
 async function viewTx(out, sig) {
   const L = ctx.L;
   const tx = await ctx.rpc.tx(sig);
-  if (!tx) { out.append(h("p", {}, "No such transaction on this cluster (or the endpoint no longer keeps it).")); return; }
+  if (!tx) { out.append(h("p", {}, "No such transaction here, or the endpoint no longer keeps it.")); return; }
   const m = tx.transaction.message;
   const refused = programErrorWords(tx.meta?.err, P(), (i) => m.accountKeys[m.instructions[i]?.programIdIndex]);
   out.append(h("h2", {}, "Transaction"), kv([
@@ -434,7 +436,7 @@ async function viewRequest(out, addr, show, alive) {
   const acct = await ctx.rpc.account(addr);
   let r = null;
   out.append(h("h2", {}, "Request ", h("span", { class: "addr" }, addr)));
-  if (!acct) out.append(h("p", { class: "notice" }, "There is no account at this address now: the request was settled and closed (or never made). Its transactions remain in the ledger, and everything below is read from them."));
+  if (!acct) out.append(h("p", { class: "notice" }, "There is no account at this address now: settled and closed, or never made. Everything below is read from its transactions."));
   else if (acct.owner !== P()) out.append(h("p", { class: "warn" }, `This account belongs to ${acct.owner}, not to the sol-pqtlsn program read here.`));
   else {
     const k = L.kind(acct.data);
@@ -528,8 +530,8 @@ function settlementView(g) {
         h("td", { class: m.delta > 0n ? "ok" : "" }, `${m.delta > 0n ? "+" : "−"}${tokens(m.delta > 0n ? m.delta : -m.delta)}`), h("td", {}, link(`tx/${s.sig}`, s.sig.slice(0, 10) + "…", "hash"))));
     }
   }
-  return h("div", {}, h("h2", {}, "Settlement: who was paid"), h("p", { class: "notice" }, "From the Settle transaction's token balances as the cluster reports them. The builders' share goes with each fee its worker is paid."),
-    rows.length ? table(["to", "owner", "amount", "in"], rows) : h("p", { class: "dim" }, "No token moved at settlement (fees of zero, or everything returned to the escrow for CloseRequest)."));
+  return h("div", {}, h("h2", {}, "Settlement: who was paid"), h("p", { class: "notice" }, "From the Settle transaction's token balances. The builders' share goes with each fee paid."),
+    rows.length ? table(["to", "owner", "amount", "in"], rows) : h("p", { class: "dim" }, "No token moved at settlement: fees of zero, or all returned to the escrow for CloseRequest."));
 }
 
 // The request's policy in the table of combinations (`combination`, codec.js): what serves it, or
@@ -674,7 +676,7 @@ function attemptsView(attempts) {
       back && back.delta > 0n ? `; the prover's bond, ${tokens(back.delta)}, went back to it` : "", ".");
   });
   return h("div", {}, h("h2", {}, `Earlier attempts (${attempts.length})`),
-    h("p", { class: "notice" }, "A committed request its seat did not release by the release end opens again before its deadline (Reopen): nothing is paid, the escrow stays whole, and the next attempt's endorsement names its own attempt, so none of these commits it."),
+    h("p", { class: "notice" }, "A request its seat did not release by the release end reopens before its deadline. Nothing is paid; the escrow stays whole. Each attempt's endorsement names its own attempt."),
     h("ol", {}, rows));
 }
 
@@ -695,7 +697,7 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
     o.commitSlot != null ? `. The Commit landed at slot ${o.commitSlot}, ${o.commitBy - o.commitSlot} slots before that bound` : "",
     `; the seat's release could land until slot ${o.releaseEnd}, ${L.L.request_consts.RELEASE_WINDOW_SLOTS} slots after it.`);
   if (o.stage === "uncommitted") {
-    box.append(h("p", { class: "dim" }, g.reopened.length ? `No response is committed in attempt ${g.attempt + 1} yet.` : "No response was committed (no Commit in its transactions). Nothing on-chain asked a seat for anything."));
+    box.append(h("p", { class: "dim" }, g.reopened.length ? `No response is committed in attempt ${g.attempt + 1} yet.` : "No response was committed: no Commit in its transactions."));
     return box;
   }
   if (o.stage === "unreleased") {
@@ -705,11 +707,11 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
     const asym = o.engine === L.L.statement_consts.ENGINES.ASYMMETRIC;
     box.append(h("ol", {}, endorsement()));
     box.append(bySeat || code === E.UNRELEASED_BY_SEAT
-      ? h("p", { class: "bad" }, "The serving seat, ", addrLink("seat", seatAddr), `, endorsed this commitment with its own commit-by slot ${o.commitBy}, the Commit landed before it, the seat did not release by slot ${o.releaseEnd}, and nobody reopened the request before its deadline: settled EXPIRED with the missing release logged against it (pqtlsn/unreleased). Every amount went back; the prover was not compensated.`)
+      ? h("p", { class: "bad" }, "The serving seat, ", addrLink("seat", seatAddr), `, did not release by slot ${o.releaseEnd}. The Commit landed before its commit-by slot ${o.commitBy}, and nobody reopened in time. Settled EXPIRED, the missing release logged against the seat (pqtlsn/unreleased). Every amount went back; the prover was not compensated.`)
       : g.settles.length || code === E.UNRELEASED
-        ? h("p", { class: "warn" }, `Not released by slot ${o.releaseEnd}, under the `, asym ? "asymmetric" : "authenticated", " engine, not reopened before the deadline, and settled EXPIRED", asym ? ": there the seat endorses before the prover's proof, so a seat that did not release and a failed proof look alike, and nobody is logged." : ".", " Every amount went back.")
-        : h("p", {}, "The seat that is to release it: ", addrLink("seat", seatAddr), `. It has not released yet; its release can land until slot `, slotWhen(o.releaseEnd),
-          r ? [". After that slot, before the deadline (", slotWhen(r.head.DEADLINE_SLOT), "), anyone may reopen the request for another attempt", asym ? "" : ", striking this seat from it"] : "", "."));
+        ? h("p", { class: "warn" }, `Not released by slot ${o.releaseEnd}, under the `, asym ? "asymmetric" : "authenticated", " engine, and not reopened in time. Settled EXPIRED", asym ? ". Under this engine a silent seat and a failed proof look alike, so nobody is logged." : ".", " Every amount went back.")
+        : h("p", {}, "Waiting for seat ", addrLink("seat", seatAddr), ` to release, until slot `, slotWhen(o.releaseEnd),
+          r ? [". After that, before the deadline (", slotWhen(r.head.DEADLINE_SLOT), "), anyone may reopen", asym ? "" : ", striking this seat"] : "", "."));
     return box;
   }
   if (o.stage === "sealed") return sealedView(o, g, seatAddr, listed, endorsement, tx);
@@ -810,7 +812,7 @@ function sealedView(o, g, seatAddr, listed, endorsement, tx) {
     h("li", { class: "check" }, "The seat released (", tx(g.release), ") its token ", h("span", { class: "hash" }, hex(g.release.d.token)), ": it ", yes(c.lockOk, "opens the lock its endorsement signed"),
       "; and its masked secret ", h("span", { class: "hash" }, hex(g.release.d.masked)), ": Keccak-256(\"pqtlsn/masked\" ‖ masked) = ", h("span", { class: "hash" }, hex(c.maskedCommit)), " ",
       yes(c.maskedOk, "opens the statement's masked-secret commitment, as the program checked before it concluded the request SEALED"), a ? [" ", yes(a.masked, "and is the masked secret the request account keeps")] : "", "."),
-  ), h("p", { class: "notice" }, "Sealed: the response is readable by the recipient alone. With the pad from the sealed box, masked ⊕ pad is the secret the statement commits to, and the recipient opens the records and runs the request's queries off-chain (pqtlsn-sol unseal). This page has no pad and decrypts nothing; the chain never read the response."));
+  ), h("p", { class: "notice" }, "Sealed: only the recipient can read the response. Its pad, from the sealed box, opens the records off-chain (pqtlsn-sol unseal). This page has no pad and decrypts nothing; the chain never read the response."));
 }
 
 /** The response limits the request declared and whether the committed records cross them (the
@@ -878,7 +880,7 @@ async function viewSeat(out, addr, show, alive, before = null) {
   const acct = await ctx.rpc.account(addr);
   out.append(h("h2", {}, "Seat ", h("span", { class: "addr" }, addr)));
   let owner = null;
-  if (!acct) out.append(h("p", { class: "dim" }, "No account at this address: never created, or closed by its owner (CloseSeat closes the account; a request it served keeps the owner it pays, and the address never names a seat again)."));
+  if (!acct) out.append(h("p", { class: "dim" }, "No account at this address: never created, or closed by its owner. A closed seat's address never names a seat again."));
   else {
     const k = L.kind(acct.data);
     if (k.kind === "seat") {
@@ -920,10 +922,10 @@ async function viewSeat(out, addr, show, alive, before = null) {
     const st = p.steps;
     if (st.includes("RELEASE")) return h("span", { class: "ok" }, "endorsed the commitment and released");
     if (!st.includes("COMMIT")) return h("span", { class: "dim" }, "listed; it served no commitment");
-    if (p.unreleased) return h("span", { class: "bad" }, "unreleased: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)");
-    if (st.includes("SETTLE")) return h("span", { class: "warn" }, p.engine === E.ASYMMETRIC ? "not released, under the asymmetric engine: a seat that did not release or a failed proof, logged against nobody" : "not released");
+    if (p.unreleased) return h("span", { class: "bad" }, "unreleased: committed inside its commit-by bound, not released by the release end, expired at the deadline. Logged against it.");
+    if (st.includes("SETTLE")) return h("span", { class: "warn" }, p.engine === E.ASYMMETRIC ? "not released, under the asymmetric engine: a silent seat or a failed proof. Logged against nobody." : "not released");
     // A Reopen names the request, not the seat, so it is not among the seat's transactions.
-    return h("span", { class: "dim" }, "endorsed the commitment; not released (still due, or reopened: the request's page says, and whether the seat was struck)");
+    return h("span", { class: "dim" }, "endorsed; not released yet, or reopened. The request's page says which.");
   };
   const list = [...per.values()].sort((a, b) => b.first - a.first);
   const endorsed = list.filter((p) => p.steps.includes("COMMIT")).length;
@@ -962,7 +964,7 @@ async function viewContradictions(out, show, alive) {
       { address, seat: key(r.head.SEAT), value: r.results[k]?.value || new Uint8Array(0), date: r.head.RESULT_DATE, k, response: 0, from: "the request account" }));
   }
   out.append(h("h2", {}, "Contradictions"), h("p", { class: "notice" },
-    "Requests answered for the same server, template and query whose values differ. A difference may be honest (the value changed between the server's Dates) or a seat that lied; the chain cannot tell which, so each value is shown with the seat that vouched for it."));
+    "Answers to the same server, template and query that differ. The value may have changed between the server's Dates, or a seat lied; the chain cannot tell. Each value shows the seat that vouched for it."));
   const results = h("div");
   const render = (what) => {
     const bad = [...groups.values()].filter((g) => new Set(g.items.map((i) => hex(i.value))).size > 1);

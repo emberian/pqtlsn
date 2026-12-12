@@ -172,9 +172,9 @@ export function customSetup(box, cluster, need, h) {
   };
   box.replaceChildren(h("div", { class: "custom" },
     h("h2", {}, "A custom deployment: NOT the project's programs"),
-    h("p", {}, "This page is on a cluster it does not know. Type or paste the endpoint and the program ids yourself, from someone you trust: the page signs nothing to a program until you confirm here, and a link can neither fill these fields nor confirm them. The project's labels (its seat, its prover, its sentry) never appear in this mode."),
+    h("p", {}, "This page does not know this cluster. Type the endpoint and program ids yourself. Nothing is signed until you confirm here, and a link can neither fill nor confirm these fields. The project's labels do not appear in this mode."),
     h("div", { class: "form" }, h("label", {}, "RPC endpoint", fields.rpc), need.map((k) => h("label", {}, `${k} program id`, fields[k])), h("label", {}, "token mint (DREGG's counterpart here)", fields.mint)),
-    h("p", {}, h("label", {}, ack, " These are not the project's programs. I entered them myself and I trust whoever deployed them with what my wallet signs to them.")),
+    h("p", {}, h("label", {}, ack, " These are not the project's programs. I entered them, and I trust their deployer with what my wallet signs.")),
     h("button", { onclick: () => { try { use(); } catch (e) { err.textContent = e.message; } } }, "Use this deployment"), " ",
     h("button", { onclick: () => { customStore()?.removeItem(CUSTOM_KEY); location.search = ""; } }, "Leave: back to devnet"), err));
 }
@@ -182,15 +182,15 @@ export function customSetup(box, cluster, need, h) {
 /** The words a page shows above everything about its cluster: the project's (devnet or mainnet,
  *  with any link parameter it ignored named), or a custom deployment, in a visibly different box. */
 export function clusterBanner(cluster, devnetWords, h) {
-  const ignored = cluster.ignored.length ? h("div", { class: "bad" }, `This link tried to set ${cluster.ignored.map((k) => k + "=").join(", ")}: ignored. On ${cluster.name === "custom" ? "a custom deployment" : cluster.name} the program ids, the mint and the project's services are built into this page; no link changes them.`) : null;
+  const ignored = cluster.ignored.length ? h("div", { class: "bad" }, `This link tried to set ${cluster.ignored.map((k) => k + "=").join(", ")}: ignored. On ${cluster.name === "custom" ? "a custom deployment" : cluster.name} the program ids, the mint and the project's services are built into this page.`) : null;
   if (cluster.custom) {
     const known = Object.entries(cluster.programs).filter(([, v]) => v);
     return h("div", { class: "custom" }, h("b", {}, "CUSTOM DEPLOYMENT: not the project's programs. "),
       cluster.entered ? [`Entered in this tab: endpoint ${cluster.url}; `, known.map(([k, v]) => `${k} ${v}`).join("; "), cluster.mint ? `; mint ${cluster.mint}` : "", ". No label on this page vouches for anyone here."] : "Nothing entered yet (below).", ignored);
   }
   const words = cluster.url && cluster.endpoint.from !== "default" ? endpointWords(cluster.endpoint, cluster.name) : "";
-  const rpcNote = words ? ` ${words[0].toUpperCase()}${words.slice(1)}, not the page's default endpoint; its genesis hash is checked, the program ids are the page's own.` : "";
-  return h("div", {}, cluster.name === "devnet" ? devnetWords : cluster.name === "mainnet" ? "Mainnet: no program of sol-pqtlsn is deployed there yet; this page reads and signs nothing until it is." : "", rpcNote, ignored);
+  const rpcNote = words ? ` ${words[0].toUpperCase()}${words.slice(1)}. Its genesis hash is checked; the program ids are the page's own.` : "";
+  return h("div", {}, cluster.name === "devnet" ? devnetWords : cluster.name === "mainnet" ? "Mainnet: sol-pqtlsn is not deployed there yet. This page reads and signs nothing there." : "", rpcNote, ignored);
 }
 
 // --- what a page asks a wallet to sign ----------------------------------------------------------

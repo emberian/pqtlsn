@@ -78,7 +78,7 @@ export const slotWhen = (slot, now) => slotWords(slot, { now, slotMs: clock.slot
 export function trust(seats, labels = {}) {
   const list = (Array.isArray(seats) ? seats : [seats]).filter(Boolean);
   return h("div", { class: "trust" }, list.length ? ["Vouched for by seat", list.length > 1 ? "s " : " ", list.map((s, i) => [i ? ", " : "", h("span", { class: "addr" }, s), labels[s] ? ` (${labels[s]})` : ""])] : "No seat vouched for this.",
-    ". A value here is exactly as trustworthy as that seat: the chain checked the seat's signature and the server's TLS key, not the seat's honesty, and a seat whose operator also proves can forge alone.");
+    ". A value here is as good as that seat: the chain checked its signature and the server's TLS key, not its honesty.");
 }
 
 /** A status line with the RPC calls counted. */
