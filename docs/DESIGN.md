@@ -43,11 +43,11 @@ the release order `Deferred` (`pqtlsn_wire::table::Release`, the seam `pqtlsn_mp
   value constrained to printable ASCII, in a body any byte under an exact public `Content-Length`. The record's
   Poly1305 tag leaves the computation only after the request-tag check (§5).
 - **Transcript agreement.** The prover and the seat each input the handshake transcript hash, and the application
-  stage opens one bit to both: whether the two differ (an emitted Lean program with its evaluation theorem). A set
+  stage opens one bit to both: whether the two differ (the Lean program `transcript_differ_h32`, theorem `differ_eval`). A set
   bit aborts the session before any key is used, so a seat cannot spoil the keys by inputting another transcript.
 - **A masked secret.** The application stage (the Lean programs `release_masked` and `pad_commit`, theorems
   `mask_eval` and `padCommit_eval`) gives the seat `SATS_0 ⊕ pad`, where `SATS_0` is the server application traffic
-  secret and the pad is the prover's, and gives both parties `sats_commit` (Keccak) and
+  secret and the pad is the prover's, and gives both parties `sats_commit` (Keccak, theorem `satsCommit_eval`) and
   `pad_commit = Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)`. Before the release nobody holds `SATS_0`.
 - **The statement `H_C`.** The notary's `pqtlsn/statement` v1, kind 2 (deferred release), 355 bytes
   (`pqtlsn_wire::statement`): the session, the server's name and key, the transcript, the request template and
@@ -479,7 +479,9 @@ and its floor carries the opening of what the request's limits allow. SEALED is 
 but also a 403, a 429, a 5xx or a challenge page, which a prover at a bad vantage point can produce. The chain sees
 the response, not whose fault it was, so the requester chooses at creation (`PROVER_PAY`): `PAY_ON_ANSWER` pays the
 prover for any authentic answer; `PAY_ON_MATCH` (`--pay-on-match`) only for FULFILLED, so the prover carries the
-server's errors and prices them (`min_prover_fee_on_match` in the prover daemon). Records that carry no HTTP response
+server's errors. The prover daemon has one set of floors for both policies (`min_fee` and the rest of its profile
+section); under `PAY_ON_MATCH` it names the policy when it refuses a fee, and a prover that wants more for carrying
+the errors sets its floors higher. Records that carry no HTTP response
 (NO_ANSWER) cannot be told on-chain from an on-path party's doing, so the prover fee goes back.
 
 **When NO_ANSWER pays the seat.** Without the response check, NO_ANSWER is the bucket the chain cannot attribute
@@ -1001,7 +1003,8 @@ each `Open` the stock client, the seat's daemon and the pages pick the largest b
 95% of the compute cap (`pqtlsn_sol_seat::opening::pick`, mirrored in `seat/web/release.js`): from the program's
 constant, or from the units a byte cost in the last `Open` of the same request, growing while there is headroom and
 halving when the simulation runs out, at most three simulations an `Open`, 64 bytes when nothing fits (which always
-advances). The constants (`ix::open_budget`, `RECORD_COST`, `opener_cu`) seed the first guess and price the fee; a
+advances). The constants (`ix::open_budget`, `RECORD_COST`, `opener_cu`) only seed the first guess: the fee prices opening
+at one flat rate a KiB (§10, "Fees"), whatever budget the simulation picks. A
 released request is never stuck on an optimistic one (the devnet red of 2026-12-12: a crates.io batch at ~99 CU a byte
 against the 89 assumed, every `Open` out of units), and a cheap response opens in fewer transactions
 (`the_client_s_simulated_budget_opens_any_response_under_the_cap`). (`sol_remaining_compute_units`, which would let
@@ -1009,7 +1012,7 @@ against the 89 assumed, every `Open` out of units), and a cheap response opens i
 `pqtlsn/request` event (state, result code, request, seat, submitter, slot, first value; `docs/LAYOUTS.md`): 640 CU
 for a 115-byte event (a 2-byte value), of which the `sol_log_data` charge is 429 (100, plus 100 a field, plus a
 CU a byte); a 128-byte value adds 126 bytes to log and to copy (LiteSVM, the same build with and without the
-events, `a_conclusion_and_a_settlement_each_log_the_requests_outcome`); 2,032 bytes of program. `Commit` of a full 65,540-byte buffer (the endorsement verified, the records hashed, the bond moved) is about 104k CU; `Release` about 8k (7.6k for one query, 8.6k for eight), so the release and the first `Open` share one transaction (`ix::RELEASE_ROOM`, LiteSVM, `sol/program/tests/attribution.rs` `commit_and_release_compute_units`). `CreateRequest` of a pool request with a 12,296-byte template (its Keccak checked) is 33.7k CU; `Reopen` with a bond returned and a seat struck is 6.6k (`reopen_and_create_with_a_large_template_compute_units`). A seat account is 369 bytes. The program's size, and what its deployment
+events, `a_conclusion_and_a_settlement_each_log_the_requests_outcome`); 2,032 bytes of program. `Commit` of a full 65,540-byte buffer (the endorsement verified, the records hashed, the bond moved) is about 104k CU; `Release` about 8k (7.6k for one query, 8.6k for eight), so the release and the first `Open` share one transaction (`ix::RELEASE_ROOM`, LiteSVM, `sol/program/tests/attribution.rs` `commit_and_release_compute_units`). `CreateRequest` of a pool request with a 12,296-byte template (its Keccak checked) is 33.7k CU; `Reopen` with a bond returned and a seat struck is 6.6k (`reopen_and_create_with_a_large_template_compute_units`). A seat account is `seat::len(HEIGHT)` bytes: 8,434 at a seat process's height 16, 370 at a tab's 10 ([LAYOUTS](LAYOUTS.md), "Seat"). The program's size, and what its deployment
 costs, are in [`sol/DEPLOY.md`](../sol/DEPLOY.md).
 
 **Fees.** A seat and a prover each take at least a session floor (the greater one under the response check) plus a

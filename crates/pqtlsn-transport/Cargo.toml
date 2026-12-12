@@ -29,6 +29,8 @@ bytes = "1"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rcgen = { version = "0.14", default-features = false }
 time = { version = "0.3", default-features = false }
+# Registrations, pairings and fragments are written their owner's only (`registration::write_private`).
+pqtlsn-private-file = { path = "../pqtlsn-private-file" }
 
 # Socket buffer sizes (a 16 MiB QUIC window overflows the default UDP receive buffer), and `poll`
 # for the UDP driver and the wss I/O thread, without unsafe code here: poll(2) on Unix, WSAPoll on
@@ -42,6 +44,11 @@ signal-hook = { version = "0.4", default-features = false, features = ["iterator
 # Only to ask whether a signal was inherited as ignored (sigaction(2) with no new action), which
 # signal-hook does not tell: such a signal stays ignored.
 libc = "0.2"
+
+# Windows: the console's Ctrl-C, Ctrl-Break, close and shutdown events in place of the signals
+# (src/portmap.rs), and the default gateway from the IP helper's route table.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_NetworkManagement_IpHelper"] }
 
 [dev-dependencies]
 # tests/session.rs runs a whole notarized session over each transport against the offline test

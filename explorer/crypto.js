@@ -6,6 +6,11 @@
 // crypto-wasm.js by seat/build.sh, instantiated once when this module loads, so every function is
 // synchronous and runs the same in a page, a worker and node. Every function takes and returns
 // Uint8Array.
+//
+// The same module carries the response check's commit rule and limit rule (pqtlsn_wire::check,
+// pqtlsn_wire::records::over_limit): `checkRule` and `overLimit` below run the code the prover,
+// the notary reader and the program run, so the explorer judges an opened record by the rule
+// itself rather than a copy of it.
 
 import { WASM } from "./crypto-wasm.js";
 
@@ -96,4 +101,42 @@ export function chachaPolyOpen(key, nonce, aad, ct, tag) {
 /** AES-128-GCM opening: `{ ok, pt }` (see `aeadOpen`). */
 export function aesGcmOpen(key, nonce, aad, ct, tag) {
   return aeadOpen(x.aes128gcm_open, 16, key, nonce, aad, ct, tag);
+}
+
+const bit = (b) => (b ? 1 : 0);
+
+/** A byte string through `f(len)` over the buffer's first `len` bytes: whether it holds (1). */
+function onBytes(f, b) {
+  if (b.length > CAP) return false;
+  io().set(b);
+  return f(b.length) === 1;
+}
+
+/** The response check's commit rule, `pqtlsn_wire::check`, as the wasm module exports it: `step`
+ *  (the next state; `rule` starts at 0), `updates` (the record just judged moves the server to its
+ *  next secret), `verdict` (the refusal code, as RESULT_CODE stores a FAULTED one, or null),
+ *  `keyUpdate` (a record's inner plaintext is one KeyUpdate and nothing else) and `closeNotify` (an
+ *  alert's content is close_notify). */
+export const checkRule = {
+  step: (rule, index, tagOk, last, closeNotify, keyUpdate) => x.check_step(rule, index, bit(tagOk), last, bit(closeNotify), bit(keyUpdate)) >>> 0,
+  updates: (rule) => x.check_updates(rule) === 1,
+  verdict: (rule, records, check, over) => {
+    const v = x.check_verdict(rule, records, check, bit(over)) >>> 0;
+    return v === 0 ? null : v;
+  },
+  keyUpdate: (inner) => onBytes(x.check_key_update, inner),
+  closeNotify: (alert) => onBytes(x.check_close_notify, alert),
+};
+
+/** `pqtlsn_wire::records::over_limit`: records of framed lengths `lens` (5 + payload each, as the
+ *  buffer holds them) against at most `maxRecords` records and `maxBytes` bytes: `{ over: "within"
+ *  }`, `{ over: "crossed", at }` when records 0..at are within both limits and records 0..=at are
+ *  not, and the list ends at `at` (Commit writes OVER = 1), or `{ over: "past" }` when records
+ *  follow the crossing one (Commit refuses them). */
+export function overLimit(lens, maxRecords, maxBytes) {
+  if (lens.length * 4 > CAP) throw new Error(`${lens.length} records are more than the limit rule's buffer holds`);
+  const dv = new DataView(x.memory.buffer, x.crypto_io_ptr(), CAP);
+  lens.forEach((len, i) => dv.setUint32(4 * i, len, true));
+  const r = x.over_limit(lens.length, maxRecords >>> 0, maxBytes >>> 0) >>> 0;
+  return r === 0 ? { over: "within" } : r === 1 ? { over: "past" } : { over: "crossed", at: r - 2 };
 }

@@ -259,17 +259,14 @@ pub fn prover_then_relay(own: &Link, relayed: &str) -> String {
     format!("{}&{relayed}", mine.join("&"))
 }
 
-/// Write `bytes` to `path` owner-only (mode 0600 where the platform has modes), whole or not at all
-/// (a temporary file, synced, then renamed): a registration, or anything else that admits a seat
-/// (a relay pairing, a page fragment).
+/// Write `bytes` to `path` owner-only (`pqtlsn_private_file`: mode 0600 on Unix, an owner-only DACL
+/// on Windows), whole or not at all (a temporary file, synced, then renamed): a registration, or
+/// anything else that admits a seat (a relay pairing, a page fragment).
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use pqtlsn_private_file::{Access, Create};
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(&tmp)?;
+    let mut f = pqtlsn_private_file::open(&tmp, Create::New, Access::Write)?;
     std::io::Write::write_all(&mut f, bytes).and_then(|()| f.sync_all())?;
     std::fs::rename(&tmp, path)
 }

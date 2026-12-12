@@ -188,11 +188,19 @@ request), closes that attempt's buffer, and may answer the request again with an
 
 ```toml
 [devnet.prover]
-min_fee         = 69000000       # DREGG base units: the least prover fee it serves for
-min_fee_checked = 110000000      # under the response check (a request declaring ChaCha20-Poly1305), the greater of this and min_fee
-min_fee_checked_aes128 = 88000000   # the same for a request declaring AES-128-GCM
-min_fee_per_kb  = 4200000        # added for each started kilobyte of the request's template
-max_bond        = 395640000      # the largest bond it posts with a commitment (default 395.64 DREGG)
+# The nine fee floors, in DREGG base units (1 DREGG = 1,000,000), here the stock ones; a key left out takes its
+# stock floor (DESIGN.md §10, table "Stock floors").
+min_fee = 69000000                            # a session
+min_fee_per_kb = 4200000                      # added for each started KiB of the request's template
+min_fee_per_request = 3900000                 # added for each request of a list after the first
+min_fee_checked = 110000000                   # under the check, ChaCha20-Poly1305: the greater of this and min_fee
+min_fee_per_response_record = 3300000         # under the check, each record the limit allows beyond 7
+min_fee_per_response_kb = 7100000             # each started KiB beyond 25 KiB: traffic, upload and opening
+min_fee_checked_aes128 = 88000000             # the same three for a request declaring AES-128-GCM
+min_fee_per_response_record_aes128 = 89000
+min_fee_per_response_kb_aes128 = 7100000
+# max_bond: the largest bond it posts with a commitment (default: a stock seat's bond for the longest checked
+# template, `profile::default_max_bond`)
 servers  = ["api.kraken.com"]    # absent: any its seats serve
 seats    = ["bb2"]               # names in [devnet.seats]; absent: every seat with a way to reach it
 poll_s   = 10
@@ -268,13 +276,12 @@ with one place for a prepared session refuses the next one ("busy") while the bo
 **What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at least
 `min_fee` (under the response check the greater of it and `min_fee_checked`) plus `min_fee_per_kb` for each started
 kilobyte of its template and the terms for its requests and response limits beyond the default ones (7 records and
-8 KiB) (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`: `pqtlsn_sol_wire::fees`;
-stock 3.9, 3.3 (0.089 for a request declaring AES-128-GCM: `min_fee_per_response_record_aes128`) and 7.1 DREGG,
-the KiB term its traffic, upload and opening), accepts an engine one of its seats runs, asks a server in `servers` whose name resolves to public addresses
+8 KiB) (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`, and the check's terms
+by the suite the request declares: `pqtlsn_sol_wire::fees`), accepts an engine one of its seats runs, asks a server in `servers` whose name resolves to public addresses
 only (the requester chose it; the session then dials the addresses checked, never the name again), has a template
 (read from its template buffer, DESIGN.md §2) that is exactly the plain GET of its URL, and lists a seat in `seats`. A request under the response check
 (`CHECK`, DESIGN.md §5; the default for pool requests) is served only if its bond (its seat fee and the builders'
-share on it) is at most `max_bond` (default 395.64 DREGG: a stock seat's for the longest checked template). The session runs the check the request demands, the
+share on it) is at most `max_bond` (default: a stock seat's for the longest checked template). The session runs the check the request demands, the
 prover commits only what its commit rule admits, and the `Commit` posts the bond from the keypair's associated
 DREGG account; the bond comes back on every outcome but FAULTED, which only a commitment the check refused reaches.
 The listing only says where to look: every request is read back (from the first RPC endpoint that answers, as every
@@ -329,10 +336,11 @@ seat or not yet waiting, until a session released; a fragment with `relay=` is o
 **Pricing.** A session costs the prover CPU and memory (see Costs, above), its
 transactions, and the buffer's rent until it is closed (returned); the response check adds to a session what
 DESIGN.md §5 measures, and each kilobyte of request about a sixth of a session. A session another prover beats to
-the `Commit` is unpaid. The floors left out of `[prover]` are the stock ones above (69, 110 (88 for a request declaring AES-128-GCM) and 4.2 DREGG, the owner's,
-above what the cost model of DESIGN.md §10, "Fees" gives for a session's traffic, machine time and transactions; and
-the model's batch and response terms), which are also the prover fee `request create --pool` offers by default; 0 in
-all of them serves any fee.
+the `Commit` is unpaid. The floors left out of `[prover]` are the stock ones (the example above; DESIGN.md §10, table "Stock floors": the
+owner's session and template floors, above what the cost model there gives, and the model's other terms), which are
+also the prover fee `request create --pool` offers by default. Setting a ChaCha20-Poly1305 check term without its
+`_aes128` twin leaves AES-128-GCM requests at the stock floor (`pqtlsn-sol status`: `floors_one_suite`). Zero in all
+nine serves any fee.
 Settlement pays the prover fee into the keypair's associated DREGG token account.
 
 **Keys and backups.** The prover holds two long-term keys: its Solana keypair (the profile's: it commits, pays

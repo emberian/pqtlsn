@@ -93,9 +93,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         Some(d) => profile::expand(d),
         None => {
             let d = keys_dir(&ctx.name, &name);
-            std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            #[cfg(unix)]
-            std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| format!("{}: {e}", d.display()))?;
+            pqtlsn_private_file::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
             d
         }
     };
@@ -312,6 +310,7 @@ pub struct SignerArgs {
     pub allow_uids: Vec<u32>,
 }
 
+#[cfg(unix)]
 pub fn signer(g: &Global, a: SignerArgs, out: &mut Out) -> Res<()> {
     let ctx = Ctx::load(g)?;
     let s = ctx.profile.seats.get(&a.name).ok_or_else(|| missing(&ctx, &a.name))?;
@@ -348,4 +347,15 @@ pub fn signer(g: &Global, a: SignerArgs, out: &mut Out) -> Res<()> {
             println!("{line}");
         }
     })
+}
+
+/// `seat signer` where there are no Unix sockets: refused before anything is read.
+#[cfg(not(unix))]
+pub fn signer(_: &Global, a: SignerArgs, _: &mut Out) -> Res<()> {
+    Err(format!(
+        "seat signer {}: the signer serves the seat's keys over a Unix socket and admits each caller by its uid (the kernel's peer \
+         credentials), which this platform does not offer; run the seat with its keys in its directory (seats.{}.keys, no \
+         serve.identity), or run the signer on Linux or macOS",
+        a.name, a.name
+    ))
 }

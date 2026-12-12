@@ -28,6 +28,9 @@ serde_json = "1.0.145"
 # connection, the version and features pqtlsn-transport's wss listener already uses.
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# The release key's journals and leaf cache, their owner's only (Unix modes, Windows DACLs); a seat
+# in a browser tab writes no files.
+pqtlsn-private-file = { path = "../../crates/pqtlsn-private-file" }
 
 # A seat in a browser tab reads the chain through its host page (`chain::Endpoint::call`).
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

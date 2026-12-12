@@ -15,6 +15,12 @@
 //! * [`chacha20poly1305_open`] / [`aes128gcm_open`]`(aad_len, ct_len)`: `key ‖ nonce (12) ‖ tag
 //!   (16) ‖ aad ‖ ciphertext` in (a 32- or 16-byte key), the plaintext decrypted in place over the
 //!   ciphertext; 1 if the tag holds, 0 (and the ciphertext left as it was) if not.
+//!
+//! And the response check's commit rule an opened record is judged by (`pqtlsn_wire::check`, the
+//! prover's, the notary reader's and the program's own code, not a port): [`check_step`],
+//! [`check_updates`], [`check_verdict`] on the rule's state; [`check_key_update`] and
+//! [`check_close_notify`] on a record's inner plaintext or an alert's content in the buffer; and
+//! [`over_limit`] (`pqtlsn_wire::records::over_limit`) on records' framed lengths in it.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -211,6 +217,54 @@ pub extern "C" fn chacha20poly1305_open(aad_len: u32, ct_len: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn aes128gcm_open(aad_len: u32, ct_len: u32) -> u32 {
     open::<aes_gcm::Aes128Gcm, 16>(aad_len, ct_len)
+}
+
+/// `pqtlsn_wire::check::step` (booleans as 0 or 1): the rule's next state.
+#[no_mangle]
+pub extern "C" fn check_step(rule: u32, index: u32, tag_ok: u32, last: u32, close_notify: u32, key_update: u32) -> u32 {
+    pqtlsn_wire::check::step(rule, index, tag_ok != 0, last as u8, close_notify != 0, key_update != 0)
+}
+
+/// `pqtlsn_wire::check::updates`: 1 if the record just judged moves the server to its next secret.
+#[no_mangle]
+pub extern "C" fn check_updates(rule: u32) -> u32 {
+    u32::from(pqtlsn_wire::check::updates(rule))
+}
+
+/// `pqtlsn_wire::check::verdict` (`over` as 0 or 1): the refusal code, or 0 for none (no verdict
+/// code is 0: each carries its kind, 1 to 6, in its low byte).
+#[no_mangle]
+pub extern "C" fn check_verdict(rule: u32, records: u32, check: u32, over: u32) -> u32 {
+    pqtlsn_wire::check::verdict(rule, records, check as u8, over != 0).unwrap_or(0)
+}
+
+/// `pqtlsn_wire::check::key_update` of the buffer's first `len` bytes (a record's inner
+/// plaintext): 1 or 0.
+#[no_mangle]
+pub extern "C" fn check_key_update(len: u32) -> u32 {
+    io().get(..len as usize).map_or(0, |b| u32::from(pqtlsn_wire::check::key_update(b)))
+}
+
+/// `pqtlsn_wire::check::close_notify` of the buffer's first `len` bytes (an alert's content): 1
+/// or 0.
+#[no_mangle]
+pub extern "C" fn check_close_notify(len: u32) -> u32 {
+    io().get(..len as usize).map_or(0, |b| u32::from(pqtlsn_wire::check::close_notify(b)))
+}
+
+/// `pqtlsn_wire::records::over_limit` of `n` framed record lengths, little-endian `u32`s at the
+/// buffer's start: 0 within, 1 past, `2 + at` crossed at record `at`; `u32::MAX` if `n` lengths
+/// do not fit the buffer.
+#[no_mangle]
+pub extern "C" fn over_limit(n: u32, max_records: u32, max_bytes: u32) -> u32 {
+    use pqtlsn_wire::records::Over;
+    let Some(lens) = io().get(..(n as usize).saturating_mul(4)) else { return u32::MAX };
+    let lens = lens.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    match pqtlsn_wire::records::over_limit(lens, max_records, max_bytes) {
+        Over::Within => 0,
+        Over::Past => 1,
+        Over::Crossed { at } => at.saturating_add(2),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -13,6 +13,7 @@ members = [
     "crates/pqtlsn-transport",
     "crates/pqtlsn-host",
     "crates/pqtlsn-test-support",
+    "crates/pqtlsn-private-file",
 ]
 
 [workspace.package]

@@ -52,12 +52,13 @@
 //!    kept, not output: `ok = (A = r B) ∧ ((acc + s) mod 2^128 = T)` and the seat's
 //!    `Zs = As + λ1 Bs + λ2 accs`.
 //!
-//! Once per session:
+//! Once per segment:
 //! 7. **Challenges `μ_i`** ([`mus`]: a third coin toss, after every `Zs_i` is kept; `μ_0 = 1`, one
-//!    for every record), and one MAC check on carried wires: `Z = Σ μ_i Zs_i` (`resp_fold`,
-//!    `respFold_eval`), then `mac = (Δ Z + K = M)` with `K = Σ μ_i K_i`, `M = Σ μ_i M_i` each
-//!    party's own (`resp_mac`, `respMac_eval`). One `Δ` product per session instead of one per
-//!    record (about 25k AND fewer per record after the first: a public `μ` folds its multiplier).
+//!    for every record), and one MAC check on carried wires: `Z = Σ μ_i Zs_i` (`resp_fold`, one
+//!    step of the sum per record, `respFold_eval`), then `mac = (Δ Z + K = M)` with
+//!    `K = Σ μ_i K_i`, `M = Σ μ_i M_i` each party's own (`resp_mac`, `respMac_eval`). One `Δ`
+//!    product per segment instead of one per record (about 25k AND fewer per record after the
+//!    first: a public `μ` folds its multiplier).
 //! 8. **Verdicts** (`resp_gate`, `respGate_eval`): per record `pass = ok ∧ mac` and the gated bytes.
 //!
 //! # Why a seat cannot force a pass
@@ -88,8 +89,9 @@
 //! 3. *So the verdict is the tag check.* `acc` is then the record's Poly1305 accumulator and `ok`
 //!    compares its tag with the received one.
 //!
-//! In all, a pass on a record the server did not send has probability at most
-//! `(Σ_i (k_i − 1) + N + 1)/2^128 + 1/p`: about `2^-118` for one 16 KiB record (`k = 1030`).
+//! In all, for one run (one segment), a pass on a record the server did not send has probability
+//! at most `(Σ_i (k_i − 1) + N + 1)/2^128 + 1/p`: about `2^-118` for one 16 KiB record
+//! (`k = 1030`). A response read in `S` segments has `S` runs ("Segments", below).
 //!
 //! **What a seat that knew a coin in time would do** (each is a test with its control, in which the
 //! coin is known and the forgery passes):
@@ -109,8 +111,8 @@
 //! record. A `μ` belongs to one record. No coin serves two sessions: a coin is a hash of the
 //! session id, its label and both parties' fresh seeds, each committed before either is opened
 //! (`tests::a_party_opening_another_seed_than_it_committed_to_is_refused`,
-//! `tests::a_replayed_seed_does_not_repeat_a_coin`), and the check runs once per session
-//! (`SessionParty::check_response`): the party that opens last can stop when it has seen a coin,
+//! `tests::a_replayed_seed_does_not_repeat_a_coin`), and the whole check, every segment of it, runs
+//! once per session (`SessionParty::check_response`): the party that opens last can stop when it has seen a coin,
 //! which ends the session, and cannot toss again over the same keys. `ρ` after the commitments is
 //! what step 2 stands on. `λ` after step 5 is what makes step 1 a count of roots: tossed together
 //! with `ρ` it would leave the seat choosing `(α, β, γ)` with `λ` in hand, and the argument would

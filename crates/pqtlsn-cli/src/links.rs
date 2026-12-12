@@ -164,11 +164,7 @@ pub fn direct_secret(path: &std::path::Path) -> Result<Vec<u8>, String> {
             let secret = pqtlsn_crypto::rng::os_seed().to_vec();
             let at = |e: std::io::Error| format!("{}: {e}", path.display());
             let tmp = path.with_extension("tmp");
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-            let mut f = o.open(&tmp).map_err(at)?;
+            let mut f = pqtlsn_private_file::open(&tmp, pqtlsn_private_file::Create::New, pqtlsn_private_file::Access::Write).map_err(at)?;
             std::io::Write::write_all(&mut f, format!("secret {}\n", hex::encode(&secret)).as_bytes()).and_then(|()| f.sync_all()).map_err(at)?;
             std::fs::rename(&tmp, path).map_err(at)?;
             Ok(secret)
@@ -198,7 +194,6 @@ pub fn direct_registration(
 /// they carry the link and must live as long as the session.
 pub struct DirectEndpoints {
     pub wt: pqtlsn_transport::wt::WtEndpoint,
-    #[cfg(unix)]
     pub wss: Option<pqtlsn_transport::wss::WssListener>,
     /// The URL a tab dials for the wss listener, ticket included.
     pub wss_url: Option<String>,
@@ -238,35 +233,17 @@ impl DirectEndpoints {
     }
 
     /// The wss listener's address, if there is one.
-    #[cfg(unix)]
     pub fn wss_addr(&self) -> Option<std::net::SocketAddr> {
         self.wss.as_ref().map(pqtlsn_transport::wss::WssListener::local_addr)
     }
 
-    #[cfg(not(unix))]
-    pub fn wss_addr(&self) -> Option<std::net::SocketAddr> {
-        None
-    }
-
     /// Serve a renewed certificate on the wss listener from now on.
-    #[cfg(unix)]
     pub fn set_wss_certificate(&self, chain: Vec<Vec<u8>>, key: Vec<u8>) -> std::io::Result<()> {
         self.wss.as_ref().map_or(Ok(()), |w| w.set_certificate(chain, key))
     }
 
-    #[cfg(not(unix))]
-    pub fn set_wss_certificate(&self, _: Vec<Vec<u8>>, _: Vec<u8>) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    #[cfg(unix)]
     fn wss_accept(&self, step: Duration) -> Option<(pqtlsn_transport::Accepted, &'static str)> {
         self.wss.as_ref().and_then(|w| w.accept(step)).map(|a| (a, "wss"))
-    }
-
-    #[cfg(not(unix))]
-    fn wss_accept(&self, _: Duration) -> Option<(pqtlsn_transport::Accepted, &'static str)> {
-        None
     }
 }
 
@@ -325,15 +302,6 @@ pub fn bind_endpoints(
     )
     .map_err(|e| format!("WebTransport {}: {e}", d.bind))?;
     let reg = wt.registration().map_err(|e| e.to_string())?;
-    // The wss listener is Unix-only (`pqtlsn_transport::wss` runs its I/O on poll(2)): elsewhere
-    // wss is refused before anything listens.
-    #[cfg(not(unix))]
-    if d.wss.is_some() {
-        return Err("wss runs on Unix only; on this platform the seat dials WebTransport".into());
-    }
-    #[cfg(not(unix))]
-    let (wss, wss_url, wss_first) = ((), None, false);
-    #[cfg(unix)]
     let (wss, wss_url, wss_first) = match &d.wss {
         Some(w) => {
             let tls = match &w.tls {
@@ -378,11 +346,8 @@ pub fn bind_endpoints(
         }
         None => (None, None, false),
     };
-    #[cfg(not(unix))]
-    let _ = wss;
     let eps = DirectEndpoints {
         wt,
-        #[cfg(unix)]
         wss,
         wss_url,
         wss_first,

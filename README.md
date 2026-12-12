@@ -251,8 +251,9 @@ above can require a session to be registered in advance.
   Keccak-f[1600], the ChaCha20 block, AES-128 and AES-256 (key schedule and cipher, FIPS 197), multiplication in
   GF(2^128) (SP 800-38D; a Karatsuba circuit, and one shaped for a public operand that GHASH uses for its public
   blocks), the rounded ML-KEM decode, the modular adders and the byte-class check is
-  a Lean term with a theorem that evaluating its emitted rows in order gives the specification, and each
-  specification is checked against a published vector. The emitted artifacts are pinned, and CI fails if
+  a Lean term with a theorem that evaluating its emitted rows in order gives the specification. The
+  specifications of the standard primitives (SHA-2, SHA-3 and Keccak-f, ChaCha20, AES, AES-GCM) are checked
+  against published vectors by the kernel. The emitted artifacts are pinned, and CI fails if
   re-emission is not byte-identical. What is trusted: the emitter that prints the rows and the Rust loader
   that reads them (covered by differential tests, not by proof).
   - Whole stages that are Lean programs, with a theorem about the stage's outputs: the handshake for the

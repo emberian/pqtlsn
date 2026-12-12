@@ -2800,6 +2800,7 @@ dependencies = [
  "hex",
  "pqtlsn-crypto",
  "pqtlsn-mpc",
+ "pqtlsn-private-file",
  "pqtlsn-tls",
  "pqtlsn-transport",
  "pqtlsn-wire",
@@ -2856,6 +2857,7 @@ dependencies = [
  "chacha20poly1305",
  "hkdf 0.13.0",
  "hmac 0.13.0",
+ "pqtlsn-wire",
  "sha2 0.11.3",
  "sha3 0.12.0",
 ]
@@ -2936,6 +2938,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-private-file"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "pqtlsn-registry-sentry"
 version = "0.1.0"
 dependencies = [
@@ -2999,6 +3008,7 @@ dependencies = [
  "pqtlsn-feeds-read",
  "pqtlsn-lockfile-attestation",
  "pqtlsn-mpc",
+ "pqtlsn-private-file",
  "pqtlsn-registry-sentry",
  "pqtlsn-sbf-crypto",
  "pqtlsn-sol-consumer",
@@ -3087,6 +3097,7 @@ dependencies = [
  "pqtlsn-crypto",
  "pqtlsn-host",
  "pqtlsn-mpc",
+ "pqtlsn-private-file",
  "pqtlsn-sol-wire",
  "pqtlsn-test-support",
  "pqtlsn-tls",
@@ -3153,6 +3164,7 @@ dependencies = [
  "p256",
  "pqtlsn-crypto",
  "pqtlsn-mpc",
+ "pqtlsn-private-file",
  "quinn-proto",
  "rcgen",
  "rustix",
@@ -3160,6 +3172,7 @@ dependencies = [
  "signal-hook",
  "time",
  "tungstenite",
+ "windows-sys 0.101.0",
  "wtransport-proto",
 ]
 

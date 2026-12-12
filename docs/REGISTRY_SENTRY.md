@@ -154,15 +154,15 @@ refuses, each with its own code:
     and takes back the rent of what it drops.
 - **Artifact**, at `["artifact", sentry, Keccak(crate 0 version)]` (`PQRSART5`):
   - `Track` creates it, anyone, who pays its rent;
-  - it keeps the first reading (263 B: the request, the seat, the server id, the checksum, the prover,
+  - it keeps the first reading (297 B: the request, the seat, the server id, the checksum, the prover,
     `created_at`, `Date`, the slot, `yanked`, and for an attested seat its appraisal and platform), the counts, and
-    the crate and version names at their exact lengths: 319 B and the names, 331 B for serde 1.0.215 (1,181,925
-    lamports);
-  - it grows only when it must, by slots in this order: the latest reading (263 B), once a reading other than the
-    first is the latest; the first yanked reading (263 B), only when it is neither the first nor the latest (a
+    the crate and version names at their exact lengths: 353 B and the names, 365 B for serde 1.0.215 (1,269,475
+    lamports at mainnet's rent);
+  - it grows only when it must, by slots in this order: the latest reading (297 B), once a reading other than the
+    first is the latest; the first yanked reading (297 B), only when it is neither the first nor the latest (a
     yanked first or latest reading is marked where it is, not copied; when a newer reading replaces a yanked
     latest, the yanked one moves to its own slot); the first alarm, both readings copied, the slot and who raised
-    it (566 B). The instruction's caller pays the growth's rent. Its head says which slots it has
+    it (634 B). The instruction's caller pays the growth's rent. Its head says which slots it has
     (`LATEST_KEPT`, `FIRST_YANKED`, `ALARM`), and its length is exactly theirs.
 - **`Record {at}`** (anyone) `[caller s w, sentry, artifact w, request, results, system]` compares a fresh reading
   with the first one, and keeps, with the reading, its seat, its prover and, for an attested seat, the appraisal

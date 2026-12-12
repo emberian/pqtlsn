@@ -8,8 +8,8 @@
 import { b58decode, b58encode, b64decode, ascii, eq } from "./codec.js";
 import { verify, signatureIn, endorsementDigest } from "./jorts.js";
 import { programInstructions } from "./rpc.js";
-import { keccak256 } from "./crypto.js";
-import { tile, openRecords, overLimit, splitHttp, releaseChecks, sealedChecks, SUITES } from "./tls.js";
+import { keccak256, overLimit } from "./crypto.js";
+import { tile, openRecords, splitHttp, releaseChecks, sealedChecks, SUITES } from "./tls.js";
 
 /** One page of the transactions that named `address` (its newest `limit`, or those before
  *  `before`), oldest first, with this program's instructions in it. `events.older` is the
@@ -323,8 +323,8 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   // The suite the statement names, which Commit admitted (policy ChainSuite) and Open reads.
   const suiteOk = statement.suite >> 8 === 0x13 && SUITES[statement.suite & 0xff] !== undefined;
   const opened = suiteOk
-    ? openRecords(checks.secret, t.records, { suite: statement.suite & 0xff, check, over, faulted: L.L.faulted, checkBits: L.L.check })
-    : openRecords(checks.secret, t.records, { check, over, faulted: L.L.faulted, checkBits: L.L.check });
+    ? openRecords(checks.secret, t.records, { suite: statement.suite & 0xff, check, over, checkBits: L.L.check })
+    : openRecords(checks.secret, t.records, { check, over, checkBits: L.L.check });
   const http = splitHttp(opened.plaintext);
   const nRecords = t.records.length;
   const accountOk = account

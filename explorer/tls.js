@@ -5,7 +5,7 @@
 // inner content type is its last non-zero byte, and a KeyUpdate moves the next record to the next
 // secret. What this file concludes is shown beside the program's own result, never in its place.
 
-import { chachaPolyOpen, aesGcmOpen, trafficKeyIv, nextTrafficSecret, keccak256 } from "./crypto.js";
+import { chachaPolyOpen, aesGcmOpen, trafficKeyIv, nextTrafficSecret, keccak256, checkRule } from "./crypto.js";
 import { eq } from "./codec.js";
 import { FAULT } from "./words.js";
 
@@ -28,22 +28,6 @@ export function tile(buf, { tagLen = 16, maxPayload = (1 << 14) + 256 } = {}) {
   return { records: recs };
 }
 
-/** pqtlsn_wire::records::over_limit: records of framed lengths `lens` (5 + payload each, as the
- *  buffer holds them) against at most `maxRecords` records and `maxBytes` bytes: `{ over: "within"
- *  }`, `{ over: "crossed", at }` when records 0..at are within both limits and records 0..=at are
- *  not, and the list ends at `at` (Commit writes OVER = 1), or `{ over: "past" }` when records
- *  follow the crossing one (Commit refuses them). */
-export function overLimit(lens, maxRecords, maxBytes) {
-  let count = 0, bytes = 0, crossed = null;
-  for (const len of lens) {
-    if (crossed !== null) return { over: "past" };
-    count++;
-    bytes += len;
-    if (count > maxRecords || bytes > maxBytes) crossed = count - 1;
-  }
-  return crossed === null ? { over: "within" } : { over: "crossed", at: crossed };
-}
-
 function nonceFor(iv, seq) {
   const n = Uint8Array.from(iv);
   let s = BigInt(seq);
@@ -53,21 +37,10 @@ function nonceFor(iv, seq) {
 
 // The program's record walk (sol/program/src/open.rs `OpenState`), ported line for line: the same
 // fault codes (words.js FAULT, checked against open.rs), the same alert and close rules, the same
-// handshake framer, the same commit rule under the request's response check
-// (crates/pqtlsn-wire/src/check.rs `step`, `updates`, `verdict`).
+// handshake framer. The commit rule under the request's response check is not ported: it is
+// crates/pqtlsn-wire/src/check.rs itself (`step`, `updates`, `verdict`, `key_update`,
+// `close_notify`), run from the explorer's wasm module (crypto.js `checkRule`).
 const KEY_UPDATE = 24, NEW_SESSION_TICKET = 4;
-const RULE_CLOSED = 0x80000000;
-// pqtlsn_wire::check::UPDATE: set by a KeyUpdate record the rule follows, for the next record alone.
-const RULE_UPDATE = 0x40000000;
-// The KeyUpdates the rule followed (two bits), at most layouts.json `check.MAX_FOLLOWED_KEY_UPDATES`.
-const RULE_FOLLOWED_SHIFT = 28, RULE_FOLLOWED = 0x30000000;
-const INDEX_MAX = 0xfffff;
-
-/** pqtlsn_wire::check::key_update: a record's whole inner plaintext (content, then type) is one
- *  KeyUpdate and nothing else. */
-export function isKeyUpdate(inner) {
-  return inner.length === 6 && inner[0] === 24 && inner[1] === 0 && inner[2] === 0 && inner[3] === 1 && inner[4] <= 1 && inner[5] === 22;
-}
 
 /** Handshake messages across records (open.rs `Framer`). */
 class Framer {
@@ -105,38 +78,6 @@ class Framer {
   mid() { return this.hdrLen !== 0; }
 }
 
-/** pqtlsn_wire::check::step: the commit rule on record `index` (kinds from layouts.json `faulted`;
- *  `maxFollowed`: layouts.json `check.MAX_FOLLOWED_KEY_UPDATES`, past which a lone KeyUpdate passes
- *  as a handshake record and moves nothing). */
-export function ruleStep(rule, index, tagOk, last, closeNotify, keyUpdate, F, maxFollowed) {
-  rule = (rule & ~RULE_UPDATE) >>> 0;
-  if (rule & 0xff) return rule;
-  let kind;
-  if (!tagOk) kind = F.BAD_TAG;
-  else if (rule & RULE_CLOSED) kind = F.AFTER_CLOSE;
-  else if (last === HANDSHAKE && keyUpdate && (rule & RULE_FOLLOWED) >>> RULE_FOLLOWED_SHIFT < maxFollowed) return ((rule + (1 << RULE_FOLLOWED_SHIFT)) | RULE_UPDATE) >>> 0;
-  else if (last === HANDSHAKE || last === APPLICATION_DATA) kind = 0;
-  else if (last === ALERT) { if (closeNotify) return (rule | RULE_CLOSED) >>> 0; kind = F.ALERT; }
-  else if (last === 0) kind = F.PADDED;
-  else kind = F.CONTENT_TYPE;
-  return kind ? (rule | kind | (Math.min(index, INDEX_MAX) << 8)) >>> 0 : rule;
-}
-
-/** pqtlsn_wire::check::updates: the record just judged moves the server to its next secret. */
-export function ruleUpdates(rule) {
-  return (rule & RULE_UPDATE) !== 0;
-}
-
-/** pqtlsn_wire::check::verdict: the FAULTED code under the request's check, or null. `over`: the
- *  records cross the request's limit at their last record (the request's OVER), so NO_CLOSE does
- *  not apply. */
-export function ruleVerdict(rule, records, check, F, C, over = false) {
-  if (!(check & C.TAGS)) return null;
-  if (rule & 0xff) return (rule & 0x0fffffff) >>> 0;
-  if (check & C.CLOSE && !(rule & RULE_CLOSED) && !over) return (F.NO_CLOSE | (Math.min(Math.max(records - 1, 0), INDEX_MAX) << 8)) >>> 0;
-  return null;
-}
-
 /** The suites the program opens, by the low byte of their code point (account::request::SUITE):
  *  the record key's length and the AEAD. */
 export const SUITES = {
@@ -146,12 +87,12 @@ export const SUITES = {
 
 /** Opens every record under `secret` (SATS_0) as the program does, under `suite` (a key of
  *  `SUITES`, the statement's code point's low byte). `check` is the request's CHECK
- *  byte; `over` its OVER (the records cross its response limit); `faulted`, `checkBits`:
- *  layouts.json `faulted` and `check`. Returns each record's row, the application data the program's extractor reads
+ *  byte; `over` its OVER (the records cross its response limit); `checkBits`: layouts.json
+ *  `check`. Returns each record's row, the application data the program's extractor reads
  *  (the records' up to the first fault), and `verdict`: the program's outcome where the TLS layer
  *  or the commit rule decides it ({ state: "FAULTED" | "NO_ANSWER", code } as RESULT_CODE stores
  *  it), else null (the extractor decides: `chainOutcome`). */
-export function openRecords(secret, records, { suite = 0x03, check = 0, over = false, faulted = {}, checkBits = { TAGS: 1, CLOSE: 2, MAX_FOLLOWED_KEY_UPDATES: 2 } } = {}) {
+export function openRecords(secret, records, { suite = 0x03, check = 0, over = false, checkBits = { TAGS: 1, CLOSE: 2 } } = {}) {
   const S = SUITES[suite];
   if (!S) throw new Error(`suite 0x13${suite.toString(16).padStart(2, "0")}: the program opens no such suite`);
   let sec = secret, { key, iv } = trafficKeyIv(secret, S.keyLen), seq = 0, epoch = 0;
@@ -173,9 +114,9 @@ export function openRecords(secret, records, { suite = 0x03, check = 0, over = f
     const trailing = haveLast ? pt.length - 1 - k : pt.length;
     // judge: the commit rule reads every record, after a fault too.
     const last = haveLast && trailing === 0 ? type : 0;
-    const closeNotify = last === ALERT && content.length === 2 && content[1] === 0;
-    const keyUpdate = o.ok && last !== 0 && isKeyUpdate(pt);
-    rule = ruleStep(rule, i, o.ok, last, closeNotify, keyUpdate, faulted, checkBits.MAX_FOLLOWED_KEY_UPDATES);
+    const closeNotify = last === ALERT && checkRule.closeNotify(content);
+    const keyUpdate = o.ok && last !== 0 && checkRule.keyUpdate(pt);
+    rule = checkRule.step(rule, i, o.ok, last, closeNotify, keyUpdate);
     row.type = haveLast ? type : null;
     row.ptLen = content.length;
     const checked = (check & checkBits.TAGS) !== 0;
@@ -198,7 +139,7 @@ export function openRecords(secret, records, { suite = 0x03, check = 0, over = f
         if (spec.fault) { fault = spec.fault; row.what = "a malformed handshake message"; return false; }
         const ku = spec.keyUpdate !== 0;
         framer = spec;
-        if (!checked || ruleUpdates(rule)) framer.keyUpdate = 0;
+        if (!checked || checkRule.updates(rule)) framer.keyUpdate = 0;
         row.what = ku ? "KeyUpdate" : "NewSessionTicket";
         return ku && !checked;
       } else if (type === ALERT) {
@@ -214,7 +155,7 @@ export function openRecords(secret, records, { suite = 0x03, check = 0, over = f
     const framed = endContent();
     // end_record: under the check the rule moves the key (as the check moved), after a fault too;
     // without it the framer's KeyUpdate does.
-    if (checked ? ruleUpdates(rule) : framed) {
+    if (checked ? checkRule.updates(rule) : framed) {
       sec = nextTrafficSecret(sec);
       ({ key, iv } = trafficKeyIv(sec, S.keyLen));
       seq = 0;
@@ -226,7 +167,7 @@ export function openRecords(secret, records, { suite = 0x03, check = 0, over = f
   }
   // The program's conclusion, as far as the TLS layer and the rule decide it (open.rs `conclude`).
   let verdict = null;
-  const rv = ruleVerdict(rule, records.length, check, faulted, checkBits, over);
+  const rv = checkRule.verdict(rule, records.length, check, over);
   if (rv !== null) verdict = { state: "FAULTED", code: rv };
   else if (fault) verdict = { state: "NO_ANSWER", code: 0x100 | fault };
   else if (framer.mid()) verdict = { state: "NO_ANSWER", code: 0x100 | FAULT.SPLIT_HANDSHAKE };

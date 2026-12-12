@@ -23,7 +23,7 @@ const VECTORS = new URL("./open-vectors.json", import.meta.url);
 // Without the built extractor or the vectors the parity test is skipped; under PQTLSN_NO_SKIP (CI) that fails.
 if ((!existsSync(WASM) || !existsSync(VECTORS)) && process.env.PQTLSN_NO_SKIP) throw new Error("PQTLSN_NO_SKIP: explorer/pqtlsn_extract.wasm (seat/build.sh) or open-vectors.json missing");
 const unhex = (s) => Uint8Array.from(s.match(/../g) || [], (x) => parseInt(x, 16));
-const opts = (check) => ({ check, faulted: L.faulted, checkBits: L.check });
+const opts = (check) => ({ check, checkBits: L.check });
 
 function verdict(X, secret, buffer, check, queries, { requests = 1, over = false, suite = 0x03 } = {}) {
   const t = tile(buffer);

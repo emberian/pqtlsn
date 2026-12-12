@@ -1616,7 +1616,10 @@ fn the_seat_opens_a_release_its_prover_left_unopened_and_is_paid() {
         .iter()
         .filter(|t| {
             t.ixs.iter().any(|i| {
-                i.program == PROGRAM && i.data.first() == Some(&ix::OPEN) && i.accounts.first().map(|m| m.address) == Some(seat_key.address())
+                i.program == PROGRAM
+                    && i.data.first() == Some(&ix::OPEN)
+                    && i.accounts.first().map(|m| m.address) == Some(seat_key.address())
+                    && i.accounts.iter().any(|m| m.address == req)
             })
         })
         .count();

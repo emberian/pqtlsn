@@ -21,8 +21,9 @@ Everything below runs against a local validator; the same programs are on devnet
 
 ### How you will know a layout changed
 
-- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQF`
-  requests, `PQSLSEA2` seats, and the example consumer's `PQSLCON7`). The wire crate compares all eight bytes, so an old reader
+- Every program account opens with an 8-byte magic whose last character is its layout version
+  ([`LAYOUTS.md`](LAYOUTS.md), generated from the wire crate, lists the request's, the seat's and the others'; the
+  example consumer's is `pqtlsn_sol_consumer::layout::MAGIC`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
 - The notary's statement carries its tag and version (`pqtlsn/statement`, version 1) and its kind, and each hash has
@@ -205,7 +206,7 @@ the cost model a payout scheme has to beat.
 
 **Exists:** a read-only explorer page, `explorer/` ([`EXPLORER.md`](EXPLORER.md)), published beside the seat page. All
 state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
-the magic at offset 0 (`PQSLREQF` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
+the magic at offset 0 (`account::request::MAGIC`, `account::seat::MAGIC`; their bytes in [`LAYOUTS.md`](LAYOUTS.md)), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries unreleased by their serving seat as `pqtlsn/unreleased`. Per seat: its owner, its open
 requests, the leaf bitmap (which leaves of its key a `Commit` took), expiry. Per request: state, fees, the listed provers and their window, the

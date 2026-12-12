@@ -1352,6 +1352,7 @@ dependencies = [
  "hex",
  "pqtlsn-crypto",
  "pqtlsn-mpc",
+ "pqtlsn-private-file",
  "pqtlsn-test-support",
  "pqtlsn-tls",
  "pqtlsn-transport",
@@ -1410,6 +1411,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-private-file"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "pqtlsn-test-support"
 version = "0.1.0"
 dependencies = [
@@ -1447,6 +1455,7 @@ dependencies = [
  "p256",
  "pqtlsn-crypto",
  "pqtlsn-mpc",
+ "pqtlsn-private-file",
  "pqtlsn-test-support",
  "pqtlsn-tls",
  "quinn-proto",
@@ -1456,6 +1465,7 @@ dependencies = [
  "signal-hook",
  "time",
  "tungstenite",
+ "windows-sys 0.101.0",
  "wtransport-proto",
 ]
 

@@ -989,31 +989,56 @@ test("watchtower: the closure of the named package is attested; the sentry's fir
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
     await injectWallet(page, A, "A");
     await page.goto(`${base}/sol/watchtower/`);
-    await page.locator("#connect:not([disabled])").click();
-    await page.locator("#wallet .addr").waitFor();
+    // The create flow waits behind one line; its steps show one at a time.
+    assert.ok(await page.locator("#create").isHidden(), "the page opens as the lookup alone");
+    await page.locator("#attest-own").click();
+    assert.ok(await page.locator("#paste").isHidden(), "the paste box waits behind \"Or paste it\"");
+    assert.ok(await page.locator("#step-program").isHidden(), "step 2 waits for the Cargo.lock");
+    await page.locator("#paste-open").click();
     await page.locator("#paste").fill(lockText);
-    await page.locator("#paste").dispatchEvent("input");
     // The root defaults to the only path package; without its Cargo.toml its dev-dependency counts.
-    await page.locator("#lock-summary", { hasText: "root package" }).waitFor({ timeout: 30000 });
+    await page.locator("#lock-found", { hasText: "3 crates.io packages reachable from demo" }).waitFor({ timeout: 30000 });
     assert.equal(await page.locator("#root").inputValue(), "demo");
-    let summary = await text(page, "#lock-summary");
+    assert.ok(await page.locator("#root-field").isHidden(), "one path package: nothing to choose");
+    assert.match(await text(page, "#lock-found"), /Dev-dependencies count until you add the Cargo\.toml of demo\./);
+    let summary = await allText(page, "#step-lock");
     assert.match(summary, /3 of the lockfile's 4/);
-    assert.match(summary, /The Cargo\.toml of demo was not given: its dev-dependencies are counted/);
+    assert.match(summary, /Counted: the Cargo\.toml of demo was not given/);
     await page.locator("#manifests").setInputFiles([{ name: "Cargo.toml", mimeType: "text/plain", buffer: Buffer.from(manifest) }, { name: "root-Cargo.toml", mimeType: "text/plain", buffer: Buffer.from('[workspace]\nmembers = ["demo"]\n') }]);
-    await page.locator("#lock-summary", { hasText: "2 of the lockfile's 4" }).waitFor({ timeout: 30000 });
-    summary = await text(page, "#lock-summary");
-    assert.match(summary, /left out: the Cargo\.toml of every path crate demo reaches was read/);
+    await page.locator("#lock-found", { hasText: "2 crates.io packages reachable from demo. Dev-dependencies left out." }).waitFor({ timeout: 30000 });
+    summary = await allText(page, "#step-lock");
+    assert.match(summary, /2 of the lockfile's 4/);
+    assert.match(summary, /Left out: the Cargo\.toml of every path crate demo reaches was read/);
     assert.match(await text(page, "#manifest-summary"), /root-Cargo\.toml: no \[package\]/);
+    assert.ok(await page.locator("#step-create").isHidden(), "step 3 waits for the program");
     await page.locator("#subject").fill(subject);
     await page.locator("#subject").dispatchEvent("change");
+    // The button says why it waits; the click on Connect also blurs the program id (a change event
+    // that checks it again): step 3 must stay shown under the click.
+    await page.locator("#attest-why", { hasText: "Connect a wallet" }).waitFor({ timeout: 30000 });
+    await page.locator("#connect:not([disabled])").click();
+    await page.locator("#wallet .addr").waitFor();
+    // The terms wait in one closed fold, filled with the old form's defaults.
+    assert.equal(await page.locator("#terms").getAttribute("open"), null);
+    await page.locator("#terms summary").click();
+    const { SERVICES } = await import(pathToFileURL(join(site, "sol", "lib", "chain.js")).href);
+    assert.equal(await page.locator("#seats").inputValue(), SERVICES.devnet.seat, "the deployment's seat");
+    assert.equal(await page.locator("#deadline").inputValue(), String(M.L.timing.DAY_SLOTS), "at least a day, the old default");
+    assert.equal(await page.locator("#quorum").inputValue(), "1");
+    assert.equal(await page.locator("#bounty").inputValue(), "0");
     await page.locator("#seats").fill(seats.join(","));
     await page.locator("#seats").dispatchEvent("input");
     await page.locator("#attest:not([disabled])").waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}: ${await page.locator("#attest").getAttribute("title")}`); });
+    await page.locator("#create-summary", { hasText: "Rent: 0.00100 SOL" }).waitFor({ timeout: 30000 });
+    const plan = await text(page, "#create-summary");
+    assert.match(plan, /^Publishes the 2 crates\.io packages of demo on-chain, read by 3 listed seats\.$/m);
+    assert.match(plan, /^Rent: 0\.00100 SOL, returned when you close it\.$/m);
+    assert.match(plan, /^No bounty, and no keeper of this project reads these seats\./m, "seats the keeper does not serve, no bounty: said before Create");
     await page.locator("#attest").click();
-    await page.locator("#progress", { hasText: "sealed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#progress")}`); });
+    await page.locator("#progress", { hasText: "Sealed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#progress")}`); });
     const log = await text(page, "#progress");
-    assert.match(log, /1 readings to count now; 1 missing/);
-    assert.doesNotMatch(log, /stopped/);
+    assert.match(log, /1 reading counts now; 1 missing/);
+    assert.doesNotMatch(log, /Stopped/);
     assert.deepEqual(tagsSent(chain.sent, DEV.lockfile), [0, 1, 8, 3], "Create, Post, one Reuse, Seal");
     const ixs = chain.sent.flat().filter((x) => x.program === DEV.lockfile);
     const create = ixs.find((x) => x.data[0] === 0), post = ixs.find((x) => x.data[0] === 1), reuse = ixs.find((x) => x.data[0] === 8);
@@ -1021,6 +1046,20 @@ test("watchtower: the closure of the named package is attested; the sentry's fir
     assert.equal(post.data[1], 2, "the closure's two entries posted, pretty and unrelated left out");
     assert.deepEqual([...reuse.data], [8, 0, 0, 0], "itoa's first reading");
     assert.equal(reuse.accounts[1], await artOf(itoa));
+    // What is sent is what the old form sent for the same inputs: Create and Post are, byte for
+    // byte, the encoder's (the one test/encode.test.mjs checks against the Rust client) under the
+    // old form's defaults: the seats typed, quorum 1, no image, platform or prover, the default
+    // floors, no bounty, DAY_SLOTS, no watch pool, the deployment's OSV sentry, no authority.
+    const enc = new M.lf.AttIx({ program: DEV.lockfile, mint: DEV.mint, pda: M.pda });
+    const closure = M.lf.readLock(lockText, "demo", { demo: manifest });
+    const defaults = { subject, quorum: 1, seats, images: [], platforms: [], floors: { maxStatus: 1, minTcbEval: 0, minTcbDate: 0 }, provers: [], bounty: 0n,
+      deadlineSlots: BigInt(M.L.timing.DAY_SLOTS), flagBounty: 0n, watchPool: 0n, watchSlots: 0n, osvSentry: SERVICES.devnet.osvSentry };
+    const [payer, attestation] = create.accounts;
+    assert.equal(payer, A.address);
+    const want = await enc.create(payer, attestation, sentry, defaults, closure, null);
+    assert.deepEqual([...create.data], [...want.data], "Create's data: the old form's defaults");
+    assert.deepEqual(create.accounts, want.keys.map((k) => M.b58encode(k.key)), "Create's accounts");
+    assert.deepEqual([...post.data], [...enc.post(payer, attestation, M.lf.postBatches(closure.entries)[0]).data], "Post's data");
     assert.deepEqual(errors.filter((e) => !/attestation is gone/.test(e)), []);
   } finally { await browser.close(); }
 });
@@ -1047,20 +1086,20 @@ test("watchtower: an attestation the Rust program wrote is shown per entry: the 
     const { page, errors } = await open(browser, "", null, { live: false, missing: answer });
     await page.goto(`${base}/sol/watchtower/#attestation=${X.attestation}`);
     await page.locator(`#att-${X.attestation}`).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#status")} ${errors.join(" | ")}`); });
-    const t = await text(page, `#att-${X.attestation}`);
+    const t = await allText(page, `#att-${X.attestation}`);
     assert.match(t, /the closure of\s+demo: the crates\.io packages this package reaches/);
     assert.match(t, /OSV: 2 of 2 entries read, 1 with an advisory, oldest reading dated 2026-12-10/);
     const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
-    const row = (crate) => page.locator(`#att-${X.attestation} tr`, { hasText: crate }).innerText();
+    const row = (crate) => page.locator(`#att-${X.attestation} .entries > details`, { hasText: crate }).innerText();
     const log = await row(`${X.entries[0][0]} ${X.entries[0][1]}`), time = await row(`${X.entries[1][0]} ${X.entries[1][1]}`);
     const machine = M.b58encode(M.unhex(X.attested_machine));
-    assert.match(log, new RegExp(`${short(X.seats[0])} \\(listed\\)[\\s\\S]*${short(machine)} \\(an attested seat, by its image and platform, as its machine\\)`), "the seats the entry counted: a listed one by address, an attested one as its machine");
-    assert.match(log, new RegExp(`✓ ${short(X.seats[0])} read this checksum[\\s\\S]*\\(first; listed; proved by ${short(X.prover)}\\)`), "the sentry's first reading");
-    assert.match(log, new RegExp(`✓ ${short(X.attested_seat)} read this checksum[\\s\\S]*\\(latest; attested, image ${X.images[0].slice(0, 12)}… on platform ${X.platforms[0].slice(0, 12)}…, as machine ${X.attested_machine.slice(0, 12)}…; proved by ${short(X.prover)}\\)[^\\n]*yanked when read`), "and its latest");
+    assert.match(log, new RegExp(`${short(X.seats[0])} \\(listed\\)[\\s\\S]*${short(machine)} \\(attested: counts as its machine\\)`), "the seats the entry counted: a listed one by address, an attested one as its machine");
+    assert.match(log, new RegExp(`✓ ${short(X.seats[0])} read this checksum · first · listed · proved by ${short(X.prover)} · `), "the sentry's first reading");
+    assert.match(log, new RegExp(`✓ ${short(X.attested_seat)} read this checksum · latest · attested, image ${X.images[0].slice(0, 12)}… on platform ${X.platforms[0].slice(0, 12)}…, as machine ${X.attested_machine.slice(0, 12)}… · proved by ${short(X.prover)} · [^\\n]*yanked when read`), "and its latest");
     assert.match(log, /none listed \(2026-12-10/);
     assert.match(log, /YANKED: its author withdrew/);
     assert.match(time, /listed: \(no flag recorded yet\) \(2026-12-10/);
-    assert.match(time, /the sentry holds no reading of this version/);
+    assert.match(time, /The sentry holds no reading of this version\./);
     assert.match(time, new RegExp(`0 of ${X.terms.quorum} seats so far`));
     assert.deepEqual(listed, [], "an attestation's link opens without a listing: its flags are read at their derived addresses, the sentry's artifacts at theirs");
     assert.deepEqual(errors, []);
@@ -1101,7 +1140,7 @@ test("behind an endpoint that limits (HTTP 429 every third call) and refuses lis
     });
     await page.goto(`${base}/sol/watchtower/#attestation=${X.attestation}`);
     await page.locator(`#att-${X.attestation}`).waitFor({ timeout: 120000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#status")} ${errors.join(" | ")}`); });
-    const t = await text(page, `#att-${X.attestation}`);
+    const t = await allText(page, `#att-${X.attestation}`);
     assert.match(t, /YANKED: its author withdrew/, "the flag, read at its derived address");
     assert.match(t, /OSV: 2 of 2 entries read/);
     assert.equal(seen.listings, 0, "an attestation's link needs no listing");
@@ -1109,8 +1148,8 @@ test("behind an endpoint that limits (HTTP 429 every third call) and refuses lis
     assert.ok((await page.evaluate(() => window.__statuses)).some((x) => /rate-limiting this page \(HTTP 429\): retrying in/.test(x)), "and the page said it was retrying");
     // A program's attestations need the one listing this page makes: refused, and said so.
     await page.evaluate((s) => { location.hash = `program=${s}`; }, X.subject);
-    await page.locator("#view", { hasText: "cannot be found through it" }).waitFor({ timeout: 60000 });
-    assert.match(await text(page, "#view"), /An attestation's own link \(#attestation=<its address>/);
+    await page.locator("#view", { hasText: "No search through this endpoint" }).waitFor({ timeout: 60000 });
+    assert.match(await text(page, "#view"), /An attestation's own link \(#attestation=<its address>\) still opens/);
     assert.equal(seen.listings, 1);
 
     // The payments page reads a payment by its address (derived from its payer, payee and id): no listing.

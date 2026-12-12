@@ -70,18 +70,16 @@ pub struct LeafJournal {
 
 impl LeafJournal {
     /// Open (or create) the journal at `path` for the key `key` (hex): the journal and its
-    /// records, each line split at spaces, in order. Its owner's only (0600), like the seeds beside
-    /// it: what it signed is the seat's to tell.
+    /// records, each line split at spaces, in order. Its owner's only (`pqtlsn_private_file`: 0600
+    /// on Unix, an owner-only DACL on Windows), like the seeds beside it: what it signed is the
+    /// seat's to tell. One an earlier build made under the umask (0664) is narrowed too.
     pub fn open(path: &Path, key: &str) -> std::io::Result<(Self, Vec<Vec<String>>)> {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
-        let mut o = std::fs::OpenOptions::new();
-        o.create(true).read(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut file = o.open(path)?;
-        // One an earlier build made under the umask (0664) is narrowed too.
-        #[cfg(unix)]
-        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let mut file = pqtlsn_private_file::open(path, pqtlsn_private_file::Create::Keep, pqtlsn_private_file::Access::ReadAppend)?;
+        // A seat in a browser tab has no files: this fails as every file operation there does.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
         file.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "Jorts journal: held by another process"))?;
         let text = std::fs::read_to_string(path)?;
         let header = format!("key {key}");
@@ -234,11 +232,10 @@ impl ReleaseJournal {
         let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("releases.journal");
         let next = self.path.with_file_name(format!(".{name}.next"));
         let _ = std::fs::remove_file(&next);
-        let mut o = std::fs::OpenOptions::new();
-        o.create_new(true).read(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut file = o.open(&next)?;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let mut file = pqtlsn_private_file::open(&next, pqtlsn_private_file::Create::New, pqtlsn_private_file::Access::ReadAppend)?;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let mut file = std::fs::OpenOptions::new().create_new(true).read(true).append(true).open(&next)?;
         file.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "release journal: held by another process"))?;
         let mut text = format!("key {}\n", hex(&self.seat));
         for j in &kept {
@@ -359,11 +356,10 @@ pub fn cached_key(seed: &[u8; 32], height: usize, dir: &Path) -> std::io::Result
     }
     let key = JortsKey::generate(sk, pk, height);
     let next = dir.join(format!(".jorts-{}-h{height}.leaves.next", hex(&pk[..16])));
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(&next)?;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let mut f = pqtlsn_private_file::open(&next, pqtlsn_private_file::Create::Truncate, pqtlsn_private_file::Access::Write)?;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&next)?;
     f.write_all(key.leaf_digests().as_flattened())?;
     f.sync_all()?;
     std::fs::rename(&next, &path)?;

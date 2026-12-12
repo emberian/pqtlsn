@@ -136,9 +136,7 @@ fn make(
     // The seeds: new, or both left by an attempt whose account never landed (no profile entry
     // names them, and the program refuses a second seat of one release key).
     // The directory is the seat's alone: its seeds, and the release key's journal beside them.
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    pqtlsn_private_file::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (link, release) = (dir.join(LINK_SEED), dir.join(RELEASE_SEED));
     let reused = link.exists() && release.exists();
     if reused {

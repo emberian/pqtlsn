@@ -62,6 +62,10 @@ const seatLabel = () => (!C.custom && C.name === "devnet" && C.services.seat ? {
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 async function main() {
+  // The second path opens at once, before the reads finish (what is pasted meanwhile is taken when
+  // setupCreate runs).
+  $("attest-own").onclick = () => openCreate();
+  $("paste-open").onclick = () => { $("paste").hidden = false; $("paste").focus(); };
   C = clusterFromQuery(q, (w) => st?.wait(w));
   st = statusLine($("status"), C.rpc, { quiet: true });
   bindEndpoint($("rpc"), C);
@@ -418,7 +422,7 @@ function closeOver() {
     $("root-field").hidden = roots.length < 2;
     if (!roots.length) throw new Error("This lockfile has no path package, so no program package to attest.");
     const root = $("root").value;
-    if (!root) { found.replaceChildren(h("p", {}, `${plural(roots.length, "path package")} in this lockfile. Which one is the program?`)); $("lock-summary").replaceChildren(); $("lock-more").hidden = true; return ready(); }
+    if (!root) { found.replaceChildren(h("p", {}, `${plural(roots.length, "path package")} in this lockfile.`)); $("lock-summary").replaceChildren(); $("lock-more").hidden = true; return ready(); }
     lock = readLock(lockText, root, manifests, { bytes: lockBytes, maxEntries: S.lockfile.consts.MAX_ENTRIES });
     const D = entriesDigest(lock.entries);
     $("lock-summary").replaceChildren(kv([
@@ -462,11 +466,9 @@ async function takeManifests(files) {
 }
 
 function setupCreate() {
-  $("attest-own").onclick = () => openCreate();
   const take = (text, bytes) => { lockText = text; lockBytes = bytes ?? utf8(text); editLock = false; closeOver(); };
   const fromFile = async (f) => { const b = new Uint8Array(await f.arrayBuffer()); take(new TextDecoder().decode(b), b); };
   $("file").onchange = () => $("file").files[0] && fromFile($("file").files[0]);
-  $("paste-open").onclick = () => { $("paste").hidden = false; $("paste").focus(); };
   $("paste").oninput = () => $("paste").value.trim() && take($("paste").value);
   const drop = $("drop");
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
@@ -474,7 +476,7 @@ function setupCreate() {
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) fromFile(f); };
   $("root").onchange = closeOver;
   $("manifests").onchange = () => takeManifests([...$("manifests").files]).catch((e) => $("manifest-summary").replaceChildren(h("p", { class: "bad" }, e.message)));
-  $("subject").onchange = () => subjectInfo().catch((e) => { $("subject-info").replaceChildren(h("span", { class: "bad" }, e.message)); ready(); });
+  $("subject").onchange = () => subjectInfo().catch((e) => { subject = null; $("subject-info").replaceChildren(h("span", { class: "bad" }, e.message)); ready(); });
   for (const id of ["seats", "images", "platforms", "provers", "quorum", "bounty", "osv"]) $(id).oninput = ready;
   wallets().then((ws) => {
     $("wallet-list").replaceChildren(...(ws.length ? ws.map((w, i) => h("option", { value: String(i) }, w.name)) : [h("option", { value: "" }, "no wallet found in this browser")]));
@@ -484,6 +486,7 @@ function setupCreate() {
         signer = await connect(ws[Number($("wallet-list").value)], C);
         const lamports = await balance(C.url, signer.address);
         $("wallet").replaceChildren(addr(signer.address), ` · ${(lamports / 1e9).toFixed(4)} SOL`, lamports < 20_000_000 && C.faucet ? h("span", {}, " · ", h("a", { href: C.faucet }, "get devnet SOL")) : "");
+        $("wallet-list").hidden = $("connect").hidden = true;
         subjectInfo().catch(() => {});
         ready();
       } catch (e) { $("wallet").textContent = `Not connected: ${e.message}`; }
@@ -498,14 +501,19 @@ function setupCreate() {
 }
 
 let subject = null;
+/** The latest program check asked: an older one's answer is dropped. */
+let subjectAsk = 0;
 async function subjectInfo() {
   const id = $("subject").value.trim();
-  subject = null;
-  $("subject-info").replaceChildren();
+  const ask = ++subjectAsk;
+  // The same program checked again (a change event on blur, a wallet connected) keeps step 3 shown
+  // while it is read: hiding it under a click would swallow the click.
+  if (subject?.id !== id) { subject = null; $("subject-info").replaceChildren(); }
   if (!id) return ready();
   ready();
   const pdAddr = b58encode(await ix.programData(id));
   const [p, pdAcc] = await freshAccounts(C.rpc, [id, pdAddr]);
+  if (ask !== subjectAsk) return;
   if (!p?.executable || decodeProgramAccount(p) !== pdAddr) throw new Error(`${id} is not an upgradeable program on this cluster. The attestation program refuses it (PROGRAM).`);
   const pd = decodeProgramData(pdAcc);
   subject = { id, authority: pd?.authority || null, slot: pd?.slot };

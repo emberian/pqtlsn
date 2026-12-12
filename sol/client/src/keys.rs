@@ -15,17 +15,12 @@ pub fn keypair(path: &Path) -> Res<Keypair> {
     Keypair::read(&p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Write `bytes` to a new file at `path` readable and writable by its owner only; an existing file
-/// is replaced.
+/// Write `bytes` to a new file at `path` readable and writable by its owner only (mode 0600 on Unix,
+/// an owner-only DACL on Windows: `pqtlsn_private_file`); an existing file is replaced, and narrowed.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Res<()> {
+    use pqtlsn_private_file::{Access, Create};
     use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    #[cfg(unix)]
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = pqtlsn_private_file::open(path, Create::Truncate, Access::Write).map_err(|e| format!("{}: {e}", path.display()))?;
     f.write_all(bytes).and_then(|()| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))
 }
 

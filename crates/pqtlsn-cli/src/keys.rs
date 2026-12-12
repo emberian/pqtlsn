@@ -3,31 +3,24 @@
 use std::path::Path;
 
 /// The seed in `path`, a file only its owner can read (a seed others can read is refused: whoever
-/// reads it holds the key).
+/// reads it holds the key). Unix: no group or other mode bit; Windows: no DACL entry letting anyone
+/// but this user, `SYSTEM` or the Administrators read it (`pqtlsn_private_file::others_may_read`).
 pub fn read_seed(path: &Path) -> Result<[u8; 32], String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(format!("{}: a seed must be readable by its owner only (mode {:o}; chmod 600 it)", path.display(), mode & 0o777));
-        }
+    if let Some(why) = pqtlsn_private_file::others_may_read(path).map_err(|e| format!("{}: {e}", path.display()))? {
+        return Err(format!("{}: a seed must be readable by its owner only ({why})", path.display()));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = hex::decode(text.trim()).map_err(|e| format!("{}: not hex ({e})", path.display()))?;
     bytes.try_into().map_err(|_| format!("{}: a seed is 32 bytes (64 hex digits)", path.display()))
 }
 
-/// A new seed from the operating system, written to `path` owner-only (`0600`); refused if `path`
-/// exists, so no key is ever overwritten.
+/// A new seed from the operating system, written to `path` owner-only (mode 0600 on Unix, an
+/// owner-only DACL on Windows); refused if `path` exists, so no key is ever overwritten.
 pub fn new_seed(path: &Path) -> Result<[u8; 32], String> {
+    use pqtlsn_private_file::{Access, Create};
     let seed = pqtlsn_crypto::rng::os_seed();
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path).map_err(|e| {
+    let mut f = pqtlsn_private_file::open(path, Create::New, Access::Write).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             format!("{}: exists; a seed is never overwritten", path.display())
         } else {

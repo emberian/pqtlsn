@@ -128,7 +128,7 @@ initializes it in the same transaction, which needs its signature. It holds:
 | state, counts, owed, paid, deadline, failure evidence (the reading that disagreed, and its requester) | |
 | OSV sentry, flag bounty, watch pool, watch slots, watch until, flag paid, flags, flags confirmed | the watch ([below](#the-watch-yanks-and-advisories)) |
 
-The head (`PQLKATT6`) is 768 B. Then come the entries, `49 + 32 × quorum` bytes each (checksum, state, how many
+The head (`PQLKATT6`) is 808 B (`layout::HEAD_LEN`). Then come the entries, `49 + 32 × quorum` bytes each (checksum, state, how many
 seats counted, the offset into a name heap, the `Date` of the latest OSV batch reading that covered it and what it
 said, then what each counted seat counted as, in order: a seat listed by address its address, a seat accepted by
 its image and platform its machine's PPID hash), then the heap, then the lists: `17 + 32 × listed` B (49 B
@@ -549,39 +549,39 @@ overhead, `getMinimumBalanceForRentExemption`, 2026-12-12):
 | item | amount | whose | returned |
 |---|---|---|---|
 | a notarized crates.io session | 6.5 to 9.4 s; 4 keeper transactions for a 3-kB response (create_request carrying `Track` for a new artifact, the commitment and buffer writes in 2, and one settlement carrying `Record`, `Fill` and a yank's flag before settle, close_buffer and close_request) and the seat's release, which carries the first open; 0.71 to 1.07 M CU, the open most of it | | |
-| seat fee and the builders' 5 % | 81.9 DREGG at the stock checked floor (`fees::Floors::SEAT`) | keeper, to the seat's owner and the builders | |
+| seat fee and the builders' 5 % | at the stock checked floor (`fees::Floors::SEAT`), 113.4 DREGG declaring ChaCha20-Poly1305, 90.3 declaring AES-128-GCM | keeper, to the seat's owner and the builders | |
 | bounty | by default the keeper's share of a stock seat's batch of 12, 54.57375 DREGG (`lockfile::default_bounty`) | payer, to the reading's requester | |
-| artifact | 319 B and the names: 331 B for serde 1.0.215, 1,181,925 lamports | the first tracker | no: shared by every later reading of the version |
-| the latest reading's slot, once a second reading is the latest | 263 B, 677,225 lamports | `Record`'s caller | no |
-| a yank's slot, only for a yanked reading neither the first nor the latest | 263 B, 677,225 lamports | `Record`'s caller | no |
+| artifact | 353 B and the names: 365 B for serde 1.0.215, 1,269,475 lamports | the first tracker | no: shared by every later reading of the version |
+| the latest reading's slot, once a second reading is the latest | 297 B, 764,775 lamports | `Record`'s caller | no |
+| a yank's slot, only for a yanked reading neither the first nor the latest | 297 B, 764,775 lamports | `Record`'s caller | no |
 | request, escrow, buffer | about 3 kB | keeper | at close_request and close_buffer |
 | attestation entry | `49 + 32 × quorum` B and its names (about 18 B) | payer | at `Close` |
 
 Nothing is per seat any more: the 415-B seat reading (1,398,225 lamports a reading, reclaimable only by giving up
-reuse) is gone, and the artifact is 331 B instead of 1,411.
+reuse) is gone, and the artifact is 365 B instead of 1,411.
 
 Per attestation, besides: one OSV batch session per run of about 280 entries (the advisories of every entry, dated,
 negatives included), with a `Sweep`; per flag (a yank or an advisory one wants confirmed and paid), one `Flag`
-transaction and a 328-B account (1,174,200 lamports), the flag's sender's, kept. A yank seen while filling is flagged
+transaction and a 368-B account at quorum 1 (1,277,200 lamports), the flag's sender's, kept. A yank seen while filling is flagged
 from the same reading.
 
 **The three candidates** of `pqtlsn-research/watchtower-candidates/` (their closures and in-closure hits from
-`pqtlsn-research/WATCHTOWER_COST_2026-12-12.md`; computed from the layouts by
-`pqtlsn-research/watchtower-cost-2026-12-12/scripts/built.py`), quorum 1, nothing read before, every in-closure
-hit flagged once:
+`pqtlsn-research/WATCHTOWER_COST_2026-12-12.md`; computed from `explorer/layouts-sol.json` as it stands on
+2026-12-12 by the method of `pqtlsn-research/watchtower-cost-2026-12-12/scripts/built.py`), quorum 1, nothing read
+before, every in-closure hit flagged once:
 
 | | Squads v3 (`squads-mpl`) | Pyth (`publisher-caps`) | Token-2022 (`spl-token-2022`) |
 |---|---:|---:|---:|
 | crates.io entries attested (of the lockfile's) | 163 (of 167) | 224 (of 579) | 224 (of 1,026) |
-| permanent rent per new entry (its artifact) | 1,707,193 lamports | 1,708,202 lamports | 1,709,926 lamports |
+| permanent rent per new entry (its artifact) | 1,282,318 lamports | 1,283,327 lamports | 1,285,051 lamports |
 | notarized sessions at stock seats, 4,096 MiB (checksum batches + OSV batches) | 15 (14 + 1) | 20 (19 + 1) | 20 (19 + 1) |
 | notarized sessions at 6 GiB seats | 9 (8 + 1) | 12 (11 + 1) | 12 (11 + 1) |
 | the OSV batch: request bytes, list queries | 8,621 B, 3 | 11,880 B, 4 | 12,030 B, 1 |
-| DREGG to seats and builders (81.9 a session) | 13,431.6 | 18,427.5 | 18,427.5 |
-| flags (advisory + yank), 328 B each | 14 + 3 | 19 + 1 | 5 + 4 |
-| SOL left permanently (artifacts, yank slots, flags) | 0.300 | 0.407 | 0.396 |
+| DREGG to seats and builders, one session a reading (113.4 a session: the ChaCha20-Poly1305 checked floor and 5%) | 18,597.6 | 25,515 | 25,515 |
+| flags (advisory + yank), 368 B each | 14 + 3 | 19 + 1 | 5 + 4 |
+| SOL left permanently (artifacts, yank slots, flags) | 0.233 | 0.314 | 0.302 |
 | SOL reclaimable by keepers | 0 | 0 | 0 |
-| attestation bytes / SOL back to the payer at `Close` | 17,492 / 0.045 | 23,557 / 0.061 | 23,707 / 0.061 |
+| attestation bytes / SOL back to the payer at `Close` | 16,780 / 0.044 | 22,845 / 0.059 | 22,995 / 0.060 |
 
 Before these changes (the study's "today": the whole lockfile, one OSV session per advisory, a 1,411-B artifact and
 a 415-B seat reading per reading, 1,112-B flags): 184 / 636 / 1,088 sessions, 0.716 / 2.477 / 4.264 SOL left

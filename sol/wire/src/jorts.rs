@@ -7,24 +7,29 @@
 //! constants, the address encoding (`encode_keccak_adrs`), the digit extraction
 //! (`extract_digits_ev80`) and the verifier (`verify_jorts_ev80_wire`), with the Keccak oracle
 //! replaced by [`pqtlsn_wire::Keccak`] and the ping-pong chain buffers by a plain loop over the same
-//! hash inputs. The Lean security analysis of the profile (`>= 159`-bit classical, `>= 80`-bit
-//! quantum) is qsag's (`lean/Qsag/Protocol/Signing/JortsKeccakProfiles.lean`), not repeated here.
-//! WOTS+C is Hülsing, Kudinov, Ronen and Yogev's (SPHINCS+C, IEEE S&P 2023, ePrint 2022/778). With
-//! 160-bit hashes and an 80-bit quantum rating the profile is below the 192- and 256-bit parameter
-//! sets NIST SP 800-208 approves for stateful hash-based signatures.
-//! The signer is `pqtlsn_sol_seat::jorts`.
+//! hash inputs. WOTS+C is Hülsing, Kudinov, Ronen and Yogev's (SPHINCS+C, IEEE S&P 2023, ePrint
+//! 2022/778). The signer is `pqtlsn_sol_seat::jorts`.
 //!
 //! **The height.** qsag fixes `h = 10`; here the height is the key's, from 1 to [`MAX_HEIGHT`], and
 //! the rest of the profile (`n`, `w`, `v`, `T`, the addresses) is qsag's unchanged. A seat account
-//! records its key's height (`account::seat::HEIGHT`) and the program verifies with it. qsag's
-//! theorem bounds the forgery of one signed leaf by an adversary's hash queries; the height only
-//! sets how many leaves a key signs with (`2^h`, so 65,536 at [`SEAT_HEIGHT`] against 1,024), the
-//! targets of the union over signed leaves. Every hash input carries its address (the leaf in the
-//! key-pair field of the chain, leaf, digest and binding calls; level and index in the tree's), so
-//! a query is aimed at one leaf or tree node and the per-leaf budgets sum to the adversary's own:
-//! the union costs nothing in the classical terms, and in the quantum ones (`8 (q + 1)^2` a leaf)
-//! adds at most `2^h` to `q`, against the `q <= 2^37` the theorem holds for. The ratings stand at
-//! every height here. A key's `pk_seed` is its own, so keys never share targets either.
+//! records its key's height (`account::seat::HEIGHT`) and the program verifies with it.
+//!
+//! **What is proved, at every height.** qsag's Lean analysis
+//! (`lean/Qsag/Protocol/Signing/JortsKeccakProfiles.lean`, §6) covers every height up to 32: the
+//! classical rating is at least 159 bits, and the key-level QROM forgery advantage is below `2^-80`
+//! at `2^37` queries of each kind when each query is charged to the leaf its address names
+//! (`ev80_height_classical_159bit_and_qrom_80bit_bounds`, by `keyClassicalAdv_le_total` and
+//! `keyQromAdv_le_padded`). Every hash input carries its address (the leaf in the key-pair field of
+//! the chain, leaf, digest and binding calls; level and index in the tree's), which is what the
+//! charging rests on. That charging is an argument about classical queries; for superposition
+//! queries the 80-bit figure rests on the standard multi-target argument for addressed hashes, which
+//! is not mechanized. The plain union over the `2^h` leaves gives more than `81 - h` bits at `2^37`
+//! queries, more than 65 at [`SEAT_HEIGHT`] (`ev80_height_qrom_plain_union_bounds`). A key's
+//! `pk_seed` is its own, so keys never share targets. With 160-bit hashes the profile is below the
+//! 192- and 256-bit parameter sets NIST SP 800-208 approves for stateful hash-based signatures.
+//!
+//! **What it is for today.** The seat's endorsement is post-quantum; the seat's owner, the
+//! submitter and the program's upgrade authority are Solana Ed25519 keys.
 //!
 //! Every hash is `Trunc_20(Keccak-256(A || pk_seed || M))` with the 16-byte address
 //! `A = [profile | role | 0 0 | key_pair (4, LE) | idx1 (4, LE) | idx2 (4, LE)]`.

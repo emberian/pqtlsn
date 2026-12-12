@@ -184,7 +184,7 @@ on devnet and on mainnet (ember's decision; "Mainnet" below says what that means
 ## Upgrading in place
 
 The program is upgradeable, on devnet and on mainnet (ember's decision). Every account type has one layout, named by
-its magic (`PQSLREQF` requests, `PQSLSEA2` seats, `PQSLATT4` attestation records): a build reads that layout and no
+its magic (each listed in `docs/LAYOUTS.md`, generated from the wire crate): a build reads that layout and no
 other, and a layout change is a new magic that the next build alone reads. So an upgrade that changes a layout is a
 redeploy for what it changes: let what is in flight conclude and settle (stop creating requests one deadline before
 it), then upgrade; accounts of the old magic are no longer read by anything, the program and the readers of answers

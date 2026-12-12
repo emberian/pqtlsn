@@ -31,9 +31,9 @@
 //!
 //! **Where the stock floors come from** (docs/DESIGN.md §10, "Fees"). The session and template
 //! floors are the owner's choice (seat 67 DREGG, prover 69, 4.2 a KiB of template, 2026-12-12), set
-//! above what [`cost`] models; the checked floors add the model's check surcharge, and the batch,
-//! response, record and query terms are the model's. [`cost`] is a model of what each party's work
-//! costs it in USD, plus a margin, in DREGG at an assumed market cap. Every term is a measured
+//! above what [`cost`] models; the checked floors add the model's check surcharge, and the
+//! further-request, response-record and response-KiB terms are the model's. [`cost`] is a model
+//! of what each party's work costs it in USD, plus a margin, in DREGG at an assumed market cap. Every term is a measured
 //! resource priced by that model:
 //! - The baseline session: two parties, the authenticated engine, a plain GET, a three-record
 //!   response, no check: 132 MB of traffic with base OT and preprocessing; 191 MB with the check

@@ -21,7 +21,7 @@ What a seat is on-chain, the release message and the fee table are in [`DESIGN.m
 | Key or file | What it does | Where |
 |---|---|---|
 | ML-DSA-87 link key (32-byte seed) | authenticates the seat's MPC links and signs off-chain receipts | `link.seed` in the seat's `keys` directory, or in a separate signer process (`pqtlsn-sol seat signer`, named by `serve.identity.signer_socket`) |
-| Jorts Everyday80 release key (32-byte seed) | endorses, on-chain, the statement of each session it serves to the end (one leaf each); 1,024 one-time leaves, the last kept for the key's rotation | `release.seed` in the seat's `keys` directory, or in the signer |
+| Jorts Everyday80 release key (32-byte seed) | endorses, on-chain, the statement of each session it serves to the end (one leaf each); a key of height 16 has 65,536 one-time leaves, the last kept for the key's rotation | `release.seed` in the seat's `keys` directory, or in the signer |
 | The Jorts leaf journal | which leaves are spent, and which endorsement each request account and statement got | beside the release seed, named by the key |
 | The release journal | one line per endorsed session: what the endorsement names, its release token and the seat's masked secret. **Secret material**: the masked secrets open the responses of commitments not yet released, and the tokens release them. Owner-only (0600) | `releases-<first 16 bytes of the seat address, hex>.journal` in the seat's `keys` directory, or, for a seat whose keys are in its signer, in `$PQTLSN_SOL_HOME/<profile>/seat-<name>/`; a seat in a browser tab keeps it in the page's own storage (the origin-private file system) |
 | The signer's statement journal | the statements the signer signed (one per session id) | the signer's `--journal` |
@@ -55,15 +55,19 @@ answers.
 account = "<the seat's address>"
 tcp     = "seat.example.org:47910"            # where provers reach it
 keys    = "~/.config/pqtlsn-sol/devnet/seat-mine"
-min_fee = 300000000                           # DREGG base units: the least seat fee it works for
-min_fee_checked = 430000000                   # under the response check, the greater of this and min_fee
-min_fee_per_kb = 50000000                     # added for each started kilobyte of the request's template
-# min_fee_per_request, min_fee_per_response_record, min_fee_per_response_kb: added for each request of a list after
-# the first, each record (checked) and started KiB its response limits allow beyond 7 records and 25 KiB (8 KiB and
-# the record that crosses them); the KiB term carries opening it on-chain (the seat may have to open the whole
-# response itself: an unopened release pays it nothing). min_fee_checked and those two terms price a request that
-# declares TLS_CHACHA20_POLY1305_SHA256; min_fee_checked_aes128, min_fee_per_response_record_aes128 and
-# min_fee_per_response_kb_aes128 one that declares TLS_AES_128_GCM_SHA256, whose response check costs less
+# The nine fee floors, in DREGG base units (1 DREGG = 1,000,000). A key left out takes its stock floor.
+min_fee = 300000000                           # a session
+min_fee_per_kb = 50000000                     # added for each started KiB of the request's template
+min_fee_per_request = 3900000                 # added for each request of a list after the first
+# Under the response check, by the suite the request declares: the session (the greater of this and min_fee),
+# each record its response limit allows beyond 7, and each started KiB beyond 25 KiB (8 KiB and the record that
+# crosses them). The KiB term also carries opening the response on-chain: the seat may have to open it itself.
+min_fee_checked = 430000000                   # TLS_CHACHA20_POLY1305_SHA256
+min_fee_per_response_record = 3300000
+min_fee_per_response_kb = 6500000
+min_fee_checked_aes128 = 400000000            # TLS_AES_128_GCM_SHA256
+min_fee_per_response_record_aes128 = 89000
+min_fee_per_response_kb_aes128 = 6500000
 # open_lamports = 1000000                     # the most SOL it spends opening one released request (default 0.001)
 
 [devnet.seats.mine.serve]
@@ -126,14 +130,27 @@ The seat refuses, at the prover's hello and before any work, every request that 
   (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`), plus the list's and the response limits' terms
   (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`; a client declares the limits
   its probe of the server saw, or 7 records and 8 KiB a request, which the session floor covers with the record that
-  crosses them; the check's terms by the suite the request declares, the `_aes128` keys for AES-128-GCM). Left out,
-  they are the stock floors, 67, 108 (86 for AES-128-GCM) and 4.2 DREGG: the owner's, set above what a session, a
-  checked session (with the records of the default limit and the two server `KeyUpdate`s the check follows at most)
-  and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (30, 71 (49) and 4.1
-  at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a $500,000 cap, a 50% margin),
-  and what a client offers a seat it knows no floors of; 0 in all three serves any fee. The fee is the requester's
-  offer, fixed in the request; set the minimums to what a session costs you (CPU, memory, the release's transaction
-  fee, a leaf of your key) plus what you want for it;
+  crosses them; the check's terms by the suite the request declares, the `_aes128` keys for AES-128-GCM). A key
+  left out takes its stock floor: the owner's, above what the cost model of DESIGN.md §10, "Fees", gives; that
+  section's table "Stock floors" lists all nine, and a client offers them to a seat it knows no floors of. Setting a
+  ChaCha20-Poly1305 check term without its `_aes128` twin leaves AES-128-GCM requests at the stock floor, which
+  `pqtlsn-sol status` reports (`floors_one_suite`). The fee is the requester's offer, fixed in the request; set
+  the floors to what a session costs you (CPU, memory, the release's transaction fee, a leaf of your key) plus
+  what you want for it. To serve any fee, 0 included, set all nine to zero:
+
+  ```toml
+  [devnet.seats.mine]
+  min_fee = 0
+  min_fee_per_kb = 0
+  min_fee_per_request = 0
+  min_fee_checked = 0
+  min_fee_per_response_record = 0
+  min_fee_per_response_kb = 0
+  min_fee_checked_aes128 = 0
+  min_fee_per_response_record_aes128 = 0
+  min_fee_per_response_kb_aes128 = 0
+  ```
+
 - a server in `servers` (`null` serves any name), whose certificate chains to `roots` and whose key matches
   the request's pin;
 - under `serve.limits.provers` (hex SHA3-256 digests of prover ML-DSA-87 keys), a listed prover key;

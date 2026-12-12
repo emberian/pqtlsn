@@ -1,0 +1,21 @@
+[package]
+name = "pqtlsn-private-file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Files and directories only their owner can open (mode 0600/0700 on Unix, an owner-only protected DACL on Windows), for the seeds, registrations and journals pqtlsn writes"
+
+# The Windows security calls (the process's user, an ACL of one entry, a file's or directory's DACL).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -12,6 +12,8 @@ pqtlsn-mpc = { path = "../pqtlsn-mpc" }
 pqtlsn-wire = { path = "../pqtlsn-wire" }
 # A browser tab seat dials this prover over WebTransport or wss, or reaches it through a relay.
 pqtlsn-transport = { path = "../pqtlsn-transport" }
+# Seeds and secrets written, and checked, their owner's only (Unix modes, Windows DACLs).
+pqtlsn-private-file = { path = "../pqtlsn-private-file" }
 clap = { version = "4.5.53", features = ["derive"] }
 hex = "0.4.3"
 serde_json = "1.0.145"

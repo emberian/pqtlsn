@@ -1725,17 +1725,63 @@ mod tests {
         let (p, requests) = squads_first_21();
         let stock = usize::try_from(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB).unwrap() << 20;
         let cfg = |n: usize| crate::answer::session_for(&requests[..n], p.limits_for(n), p.check(), p.suite).unwrap();
-        assert_eq!(super::batch_size(&p, &requests, stock).unwrap(), Some(12));
+        assert_eq!(super::batch_size(&p, &requests, stock, None).unwrap(), Some(12));
         assert_eq!(beyond_budget(&cfg(12), stock), None, "the stock seat admits the batch");
         // One more is refused for good, for the response limit 13 documents need.
         assert_eq!(beyond_budget(&cfg(13), stock), Some(RESPONSE_LIMIT_BEYOND_MEMORY), "and refuses one more for good");
-        assert_eq!(super::batch_size(&p, &requests, 6_144 << 20).unwrap(), Some(21));
+        assert_eq!(super::batch_size(&p, &requests, 6_144 << 20, None).unwrap(), Some(21));
         let one = session_memory(&cfg(1));
-        assert_eq!(super::batch_size(&p, &requests, one).unwrap(), Some(1));
-        assert_eq!(super::batch_size(&p, &requests, one - 1).unwrap(), None);
+        assert_eq!(super::batch_size(&p, &requests, one, None).unwrap(), Some(1));
+        assert_eq!(super::batch_size(&p, &requests, one - 1, None).unwrap(), None);
         assert_eq!(super::stock_batch(), 12, "readings of the longest names a sentry takes: still 12 at a stock seat");
         // The session the keeper runs is the one the request declares: its count and limits.
         assert_eq!((cfg(12).requests, cfg(12).max_response_records, cfg(12).max_response_bytes), (12, 38, 54 * 1024));
+    }
+
+    /// A keeper that lists provers sizes a pool batch by the bond they post as well as by the seat's
+    /// memory (review ECON-04): the seat fee its client offers for the batch, and that fee's
+    /// builders' share, are the committing prover's bond, which a stock prover refuses above its
+    /// default `max_bond` (`cli::prover::servable`). Of the Squads entries under the suite a checked
+    /// keeper request of crates.io declares (AES-128-GCM, `answer::chain_suites`) at a stock seat
+    /// and the stock floors of 2026-12-12: memory admits 12, the bond 10 (390.83625 DREGG, within
+    /// a stock prover's 395.64; 11 readings bond 422.5116); a cap set at exactly a batch's bond takes
+    /// that batch and no more; below one reading's bond (94.71) nothing fits. A self-proving keeper
+    /// posts no bond and is sized by the memory alone.
+    #[test]
+    fn a_pool_checksum_batch_fits_the_provers_bond_as_well_as_the_seat() {
+        use pqtlsn_sol_wire::fees::Floors;
+        let (p, requests) = squads_first_21();
+        let p = crate::answer::Probe { suite: pqtlsn_wire::table::Suite::Aes128GcmSha256, ..p };
+        let stock = usize::try_from(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB).unwrap() << 20;
+        let memory = super::batch_size(&p, &requests, stock, None).unwrap().unwrap();
+        let bond = super::PoolBond { seat_floors: vec![Floors::SEAT], max_bond: crate::profile::default_max_bond() };
+        let n = super::batch_size(&p, &requests, stock, Some(&bond)).unwrap().unwrap();
+        let of = |k: usize| bond.bond(&p, &requests[..k]).unwrap();
+        assert_eq!((memory, n, bond.max_bond), (12, 10, 395_640_000));
+        assert_eq!((of(1), of(10), of(11)), (94_710_000, 390_836_250, 422_511_600));
+        assert!(of(n) <= bond.max_bond && of(n + 1) > bond.max_bond, "the next reading's bond is over the stock prover's");
+        // The bond is the one the prover reads off the account `CreateRequest` writes.
+        let seat_fee = crate::answer::default_fees(&bond.seat_floors, true, {
+            let (encoded, _, _) = pqtlsn_cli::notarize::Request::templates(&requests[..n]).unwrap();
+            crate::answer::asked(encoded.len(), p.check(), n as u8, p.limits_for(n), p.suite)
+        })
+        .0
+        .total;
+        let mut d = vec![0u8; super::rq::HEAD_LEN];
+        d[..8].copy_from_slice(&super::rq::MAGIC);
+        (d[super::rq::MODE], d[super::rq::CHECK]) = (super::rq::MODE_POOL, p.check() as u8);
+        d[super::rq::SEAT_FEE..super::rq::SEAT_FEE + 8].copy_from_slice(&seat_fee.to_le_bytes());
+        d[super::rq::BUILDER_ON_SEAT..super::rq::BUILDER_ON_SEAT + 8].copy_from_slice(&super::rq::builder_share(seat_fee).to_le_bytes());
+        assert_eq!(super::rq::bond(&d), Some(of(n)));
+        // A keeper told its provers post more: exactly the memory batch's bond takes it, one base
+        // unit less does not.
+        let exact = super::PoolBond { max_bond: of(memory), ..bond.clone() };
+        assert_eq!(super::batch_size(&p, &requests, stock, Some(&exact)).unwrap(), Some(memory));
+        let under = super::PoolBond { max_bond: of(memory) - 1, ..bond.clone() };
+        assert_eq!(super::batch_size(&p, &requests, stock, Some(&under)).unwrap(), Some(memory - 1));
+        // Below one reading's bond nothing fits.
+        let none = super::PoolBond { max_bond: of(1) - 1, ..bond };
+        assert_eq!(super::batch_size(&p, &requests, stock, Some(&none)).unwrap(), None);
     }
 
     /// A seat's budget as a keeper knows it: assumed, below what it refused as never fitting, and

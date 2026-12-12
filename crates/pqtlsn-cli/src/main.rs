@@ -265,11 +265,12 @@ enum NotaryCmd {
     /// key in a signer process), or with `--ephemeral` a fresh key for as long as it runs.
     Serve(ServeArgs),
     /// Hold a notary's key in its own process, serving `notary serve` over a Unix socket: it signs
-    /// link transcripts and statements only, one statement per session id.
-    #[cfg(unix)]
+    /// link transcripts and statements only, one statement per session id. Unix only (it admits
+    /// callers by their uid); refused elsewhere.
     Signer(SignerArgs),
     /// Print a seed file's ML-DSA-87 key and its pin (SHA3-256, what `--pin` takes) as one JSON
-    /// object; with `--new`, make the seed first (mode 0600; never over an existing file).
+    /// object; with `--new`, make the seed first (owner-only: mode 0600, or on Windows an owner-only
+    /// DACL; never over an existing file).
     Key {
         #[arg(long, value_name = "FILE")]
         seed_file: PathBuf,
@@ -306,7 +307,6 @@ struct ServeArgs {
     hold_connection: bool,
 }
 
-#[cfg(unix)]
 #[derive(Args)]
 struct SignerArgs {
     /// The socket; its directory must be yours and not group- or world-writable.
@@ -595,6 +595,17 @@ fn ephemeral(a: &ServeArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// `notary signer` where there are no Unix sockets: refused before anything is read.
+#[cfg(not(unix))]
+fn signer_cmd(a: &SignerArgs) -> Result<(), String> {
+    Err(format!(
+        "notary signer --socket {}: the signer serves its key over a Unix socket and admits each caller by its uid (the kernel's peer \
+         credentials), which this platform does not offer; give the daemon the seed itself (identity.seed_file), or run the signer \
+         on Linux or macOS",
+        a.socket.display()
+    ))
+}
+
 #[cfg(unix)]
 fn signer_cmd(a: &SignerArgs) -> Result<(), String> {
     let args = pqtlsn_cli::signer::SignerArgs {
@@ -627,7 +638,6 @@ fn main() {
     let cli = Cli::parse();
     let out = Out { json: cli.json };
     let result = match &cli.command {
-        #[cfg(unix)]
         Commands::Notary(NotaryCmd::Signer(_)) if cli.json => Err(JSON_ENDS.into()),
         Commands::Relay(_) if cli.json => Err(JSON_ENDS.into()),
         Commands::Notarize(a) => notarize_cmd(a, &out),
@@ -635,7 +645,6 @@ fn main() {
         Commands::Probe { host } => probe_cmd(host, &out),
         Commands::Template(a) => template_cmd(a, &out),
         Commands::Notary(NotaryCmd::Serve(a)) => serve_cmd(a, &out),
-        #[cfg(unix)]
         Commands::Notary(NotaryCmd::Signer(a)) => signer_cmd(a),
         Commands::Notary(NotaryCmd::Key { seed_file, new }) => key_cmd(seed_file, *new, &out),
         Commands::Relay(a) => relay_cmd::relay(a),
