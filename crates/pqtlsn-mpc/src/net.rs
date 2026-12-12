@@ -23,7 +23,7 @@
 //! side's own work, and waiting on something outside the link (the server, a chain).
 
 use crate::error::{cheat, Check, MpcError, Result};
-use pqtlsn_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
+use pqtlsn_crypto::aead::{chacha20_poly1305_open_in_place, chacha20_poly1305_seal};
 use pqtlsn_crypto::kdf::{hkdf_expand_label, hkdf_extract, HashAlg};
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::mldsa;
@@ -489,13 +489,19 @@ impl Net {
         }
         self.moved += frame.data.len() as u64;
         self.clock = self.clock.max(frame.depth);
+        // Opened where it was received: a frame is never held twice.
+        let mut data = frame.data;
         match &mut self.sealed[from] {
             Some(s) => {
-                let pt = chacha20_poly1305_open(&s.recv_key, &nonce(s.recv_ctr), &[from as u8, self.me as u8], &frame.data);
+                let opened = chacha20_poly1305_open_in_place(&s.recv_key, &nonce(s.recv_ctr), &[from as u8, self.me as u8], &mut data);
                 s.recv_ctr += 1;
-                pt.ok_or(MpcError::Cheat { check: Check::Channel, peer: Some(from) })
+                if opened {
+                    Ok(data)
+                } else {
+                    Err(MpcError::Cheat { check: Check::Channel, peer: Some(from) })
+                }
             }
-            None => Ok(frame.data),
+            None => Ok(data),
         }
     }
 
@@ -687,10 +693,10 @@ pub const LINK_BACKLOG: usize = 64 << 20;
 
 /// The most a peer can make its party hold on one link beyond what the protocol itself holds:
 /// the backlog full (at most [`LINK_BACKLOG`], or one frame of up to [`MAX_TCP_FRAME`] taken into
-/// an empty one), and one frame of the largest size in the party's hands as received and as
-/// opened, where the protocol expected a short one, before the party refuses it.
+/// an empty one), and one frame of the largest size in the party's hands (opened in place) where
+/// the protocol expected a short one, before the party refuses it.
 /// [`crate::daemon::session_memory`] books it per link.
-pub const LINK_HOLD: usize = (if LINK_BACKLOG > MAX_TCP_FRAME { LINK_BACKLOG } else { MAX_TCP_FRAME }) + 2 * MAX_TCP_FRAME;
+pub const LINK_HOLD: usize = (if LINK_BACKLOG > MAX_TCP_FRAME { LINK_BACKLOG } else { MAX_TCP_FRAME }) + MAX_TCP_FRAME;
 
 /// What a TCP link's reader thread has delivered and its party not yet received.
 pub(crate) struct Backlog {
@@ -897,7 +903,7 @@ mod tests {
     #[test]
     fn a_peer_gets_no_more_of_a_link_than_its_backlog() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (mine, _) = l.accept().unwrap();
         let backlog = Backlog::new(LINK_BACKLOG);
         let (send, recv) = channel();
@@ -923,7 +929,7 @@ mod tests {
         let queued = *backlog.queued.lock().unwrap();
         assert!(queued <= LINK_BACKLOG.max(MAX_TCP_FRAME), "the backlog holds {queued} bytes");
         assert!(sent.load(Ordering::SeqCst) < 3 * MAX_TCP_FRAME as u64, "the peer's writes were held back once the backlog was full");
-        assert!(LINK_HOLD >= queued + 2 * MAX_TCP_FRAME);
+        assert!(LINK_HOLD >= queued + MAX_TCP_FRAME);
         // The control: the party receives, and what waited arrives.
         let first = recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(first.data.len(), MAX_TCP_FRAME);

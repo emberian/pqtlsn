@@ -16,12 +16,14 @@ pub mod feeds;
 pub mod init;
 pub mod local;
 pub mod lockfile;
+pub mod measurements;
 pub mod prover;
 pub mod relay;
 pub mod request;
 pub mod seat;
 pub mod sentry;
 pub mod show;
+pub mod unseal;
 pub mod verify;
 
 /// sol-pqtlsn on Solana: ask the chain for a web value, run a seat or a prover, and the
@@ -54,6 +56,9 @@ pub enum Cmd {
     Show(show::Args),
     /// Verify a receipt: the notary's checks, then the chain's binding of the response.
     Verify(verify::Args),
+    /// Read a sealed answer as its recipient: the pad sealed to your key opened and checked
+    /// against the chain's commitments, the response decrypted and the queries read.
+    Unseal(unseal::Args),
     /// A request's single steps (for scripts and for what `ask` does not cover).
     #[command(subcommand)]
     Request(request::Cmd),
@@ -81,6 +86,10 @@ pub enum Cmd {
     /// The example consumer program.
     #[command(subcommand)]
     Consumer(consumer::Cmd),
+    /// The published seat images and platforms (`seat/image/RELEASES.json`), checked from their
+    /// evidence, and the lists of every application you administer kept to them.
+    #[command(subcommand)]
+    Measurements(measurements::Cmd),
 }
 
 /// Parse, run, print, exit.
@@ -95,6 +104,7 @@ pub fn main() -> ExitCode {
         Cmd::Ask(a) => ask::run(&g, a, &mut out),
         Cmd::Show(a) => show::run(&g, a, &mut out),
         Cmd::Verify(a) => verify::run(&g, a, &mut out),
+        Cmd::Unseal(a) => unseal::run(&g, a, &mut out),
         Cmd::Request(c) => request::run(&g, c, &mut out),
         Cmd::Seat(c) => seat::run(&g, c, &mut out),
         Cmd::Prover(c) => prover::run(&g, c, &mut out),
@@ -104,8 +114,30 @@ pub fn main() -> ExitCode {
         Cmd::Lockfile(c) => lockfile::run(&g, c, &mut out),
         Cmd::Sentry(c) => sentry::run(&g, c, &mut out),
         Cmd::Consumer(c) => consumer::run(&g, c, &mut out),
+        Cmd::Measurements(c) => measurements::run(&g, c, &mut out),
     };
     out.finish(r)
+}
+
+/// A date for an option: `YYYY-MM-DD` (midnight UTC) or Unix seconds.
+pub fn parse_date(s: &str) -> Result<i64, String> {
+    if let Ok(n) = s.parse::<i64>() {
+        return Ok(n);
+    }
+    let bad = || format!("{s}: a date is YYYY-MM-DD or Unix seconds");
+    let mut it = s.split('-');
+    let (Some(y), Some(m), Some(d), None) = (it.next(), it.next(), it.next(), it.next()) else { return Err(bad()) };
+    let (y, m, d): (i64, i64, i64) = (y.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?);
+    if y.to_string().len() != 4 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return Err(bad());
+    }
+    // Days from 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Ok((era * 146_097 + doe - 719_468) * 86_400)
 }
 
 #[cfg(test)]
@@ -115,6 +147,15 @@ mod tests {
     #[test]
     fn the_command_tree_is_consistent() {
         super::Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn dates_are_days_or_seconds() {
+        assert_eq!(super::parse_date("1970-01-01"), Ok(0));
+        assert_eq!(super::parse_date("2026-08-12"), Ok(1_786_492_800), "Intel's TCB date of the GCP machines, 2026-12-12");
+        assert_eq!(super::parse_date("2024-03-13"), Ok(1_710_288_000));
+        assert_eq!(super::parse_date("1786492800"), Ok(1_786_492_800));
+        assert!(super::parse_date("2026-13-01").is_err() && super::parse_date("26-08-12").is_err() && super::parse_date("2026-08").is_err());
     }
 
     #[test]

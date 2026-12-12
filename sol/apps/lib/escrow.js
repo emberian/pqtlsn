@@ -4,7 +4,7 @@
 // create` send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
 // the escrow crate's); each builder is checked against the Rust client (test/encode.test.mjs).
 
-import { decode, owned, ascii, b58encode, hex, unhex, utf8, eq, cat, key, le, uint, seedAddress, templateSeed, acceptOf, seatHeight } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, unhex, utf8, eq, cat, key, le, uint, seedAddress, templateSeed, acceptOf, MAX_SEATS, MAX_LISTED, seatHeight } from "../explorer/codec.js";
 import { keccak256 } from "../explorer/crypto.js";
 import { meta, SYSTEM, TOKEN_2022 } from "../solana.js";
 
@@ -173,27 +173,29 @@ export const ROW_WORDS = {
 /** `Propose` data (after the tag), `Propose::encode`. `p`: partyB, id, stakeA, stakeB, notBefore,
  *  acceptDeadlineSlot, windowSlots, expirySlot, maxSkewS, rule, q, nNeutral, nameOnly, keys
  *  (32-byte SPKI hashes), strikeKind, strike (text), queryIndex, template (32), name, query (bytes),
- *  and the neutral side's other lists: measurements (32 bytes or hex each: any attested seat
- *  running one is a neutral seat), floors {maxStatus, minTcbEval, minTcbDate}, provers (addresses:
- *  the only provers of neutral evidence; none, anyone). A bet names no base program: the escrow
- *  reads the one it was built for. */
+ *  and the neutral side's other lists: images and platforms (32 bytes or hex each: an attested
+ *  seat whose image is listed, on a listed platform, over the floors, is a neutral seat; both
+ *  listed or neither), floors {maxStatus, minTcbEval, minTcbDate}, provers (addresses: the only
+ *  provers of neutral evidence; none, anyone). A bet names no base program: the escrow reads the
+ *  one it was built for. */
 export function encodePropose(p) {
   const keys = cat(...(p.keys || []));
   const strike = utf8(p.strike), name = utf8(p.name);
-  const m = (p.measurements || []).map((x) => (typeof x === "string" ? unhex(x) : x)), pr = (p.provers || []).map(key), f = p.floors || {};
-  if (strike.length > 128 || name.length > 255 || keys.length > 32 * 4 || p.nNeutral + m.length + pr.length > 8) throw new Error("terms beyond their limits");
+  const bytes = (l) => (l || []).map((x) => (typeof x === "string" ? unhex(x) : x));
+  const im = bytes(p.images), pl = bytes(p.platforms), pr = (p.provers || []).map(key), f = p.floors || {};
+  if (strike.length > 128 || name.length > 255 || keys.length > 32 * 4 || p.nNeutral > MAX_SEATS || p.nNeutral + im.length + pl.length + pr.length > MAX_LISTED) throw new Error("terms beyond their limits");
   return cat(key(p.partyB), ...[p.id, p.stakeA, p.stakeB, p.notBefore, p.acceptDeadlineSlot, p.windowSlots, p.expirySlot].map((v) => le(v, 8)), le(p.maxSkewS, 4),
     Uint8Array.of(p.rule, p.q, p.nNeutral, p.nameOnly ? 1 : 0, keys.length / 32), keys, Uint8Array.of(p.strikeKind, strike.length), strike,
     Uint8Array.of(p.queryIndex || 0), p.template, Uint8Array.of(name.length), name, p.query,
-    Uint8Array.of(m.length), ...m, Uint8Array.of(f.maxStatus ?? 1), le(f.minTcbEval ?? 0, 4), le(BigInt(f.minTcbDate ?? 0), 8), Uint8Array.of(pr.length), ...pr);
+    Uint8Array.of(im.length), ...im, Uint8Array.of(pl.length), ...pl, Uint8Array.of(f.maxStatus ?? 1), le(f.minTcbEval ?? 0, 4), le(BigInt(f.minTcbDate ?? 0), 8), Uint8Array.of(pr.length), ...pr);
 }
 
 /** Bytes of the bet `encodePropose(p)` makes (`Propose::bet_len`): its fixed part, the keys, the
- *  strike, the name and the neutral lists, then the attested evidence if a measurement is listed. */
+ *  strike, the name and the neutral lists, then the attested evidence if an image is listed. */
 export function betLen(S, p) {
-  const C = S.escrow.consts, m = (p.measurements || []).length;
-  const lists = 3 + 32 * (p.nNeutral + m + (p.provers || []).length) + 13;
-  return C.KEYS + 32 * (p.keys || []).length + utf8(p.strike).length + utf8(p.name).length + lists + (m ? C.ATT_LEN : 0);
+  const C = S.escrow.consts, im = (p.images || []).length;
+  const lists = 4 + 32 * (p.nNeutral + im + (p.platforms || []).length + (p.provers || []).length) + 13;
+  return C.KEYS + 32 * (p.keys || []).length + utf8(p.strike).length + utf8(p.name).length + lists + (im ? C.ATT_LEN : 0);
 }
 
 /** The escrow program's PDAs and instructions (sol/client/src/escrow.rs `EscrowIx`). */
@@ -217,11 +219,10 @@ export class EscrowIx {
   }
   cancel(payer, bet, aToken, partyA) { return this.closeLike(2, payer, bet, aToken, partyA); }
   close(payer, bet, aToken, partyA) { return this.closeLike(6, payer, bet, aToken, partyA); }
-  /** `Submit` the reading `request` of `seat` (its attestation account `["attest", seat]` of the
-   *  base program `base` read beside it, existing or not). */
-  async submit(payer, bet, request, seat, base) {
-    const record = (await this.pda([utf8("attest"), key(seat)], key(base)))[0];
-    return this.ix([meta(payer, true, false), meta(bet, false, true), meta(request, false, false), meta(record, false, false)], Uint8Array.of(3));
+  /** `Submit` the reading `request` (a seat the bet does not list counts by the appraisal
+   *  `Commit` copied into it). */
+  submit(payer, bet, request) {
+    return this.ix([meta(payer, true, false), meta(bet, false, true), meta(request, false, false)], Uint8Array.of(3));
   }
   async concede(loser, bet, winnerToken) {
     return this.ix([meta(loser, true, false), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(winnerToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(4));
@@ -238,8 +239,8 @@ export class EscrowIx {
  *  (layouts-sol.json), with its terms hash recomputed from its bytes; null for any other account.
  *  A bet is sized to its terms (`Bet::read`): its fixed fields, then the keys, the strike, the
  *  name and the neutral lists in the accept wire form (`acceptOf`), which end the terms; then,
- *  with a measurement listed, the platforms (PPID hashes, hex) of the attested neutral seats counted
- *  for each side (one per machine), and nothing else. */
+ *  with an image listed, the machines (PPID hashes, hex) of the attested neutral seats counted for
+ *  each side (each machine once), and nothing else. */
 export function decodeBet(acc, program, S) {
   const B = S.escrow.bet, C = S.escrow.consts;
   const d = owned(acc, program, B, { min: true });
@@ -251,10 +252,10 @@ export function decodeBet(acc, program, S) {
   const lists = acceptOf(d.subarray(listsAt));
   if (!lists) return null;
   const termsEnd = listsAt + lists.len;
-  if (d.length - termsEnd !== (lists.measurements.length ? C.ATT_LEN : 0)) return null;
+  if (d.length - termsEnd !== (lists.images.length ? C.ATT_LEN : 0)) return null;
   const bits = (m) => Array.from({ length: 10 }, (_, j) => j).filter((j) => m & (1 << j));
   const attested = (n, at) => Array.from({ length: Math.min(n, C.MAX_NEUTRAL) }, (_, j) => hex(d.subarray(at + 32 * j, at + 32 * j + 32)));
-  const att = lists.measurements.length ? [attested(f.N_ATT_A, termsEnd), attested(f.N_ATT_B, termsEnd + C.ATT_LEN / 2)] : [[], []];
+  const att = lists.images.length ? [attested(f.N_ATT_A, termsEnd), attested(f.N_ATT_B, termsEnd + C.ATT_LEN / 2)] : [[], []];
   return {
     state: STATE_WORDS[f.STATE] || `state ${f.STATE}`, stateCode: f.STATE, row: f.ROW, winner: ["", "A", "B", "refund"][f.WINNER] ?? "?",
     forA: bits(f.FOR_A), forB: bits(f.FOR_B), nEvidence: f.N_EVIDENCE, windowEndSlot: f.WINDOW_END_SLOT, settleSlot: f.SETTLE_SLOT,
@@ -265,8 +266,8 @@ export function decodeBet(acc, program, S) {
     name: ascii(d.subarray(nameAt, listsAt)), topicId: f.TOPIC_ID, template: f.TEMPLATE,
     seatA: b58encode(f.SEAT_A), seatB: b58encode(f.SEAT_B), neutral: lists.seats,
     keys: Array.from({ length: f.N_KEYS }, (_, j) => d.slice(keysAt + 32 * j, keysAt + 32 * j + 32)), query: f.QUERY,
-    // The neutral side's other lists, and the platforms of the attested neutral seats counted per side.
-    measurements: lists.measurements, floors: lists.floors, provers: lists.provers, attestedA: att[0], attestedB: att[1],
+    // The neutral side's other lists, and the machines of the attested neutral seats counted per side.
+    images: lists.images, platforms: lists.platforms, floors: lists.floors, provers: lists.provers, attestedA: att[0], attestedB: att[1],
   };
 }
 
@@ -323,7 +324,7 @@ export function nativeQuery(L, q) {
  *  which holds three attempts (a session, the commit window of a response at the largest limit,
  *  the release window and finality each), so a seat that stays silent costs an attempt and the
  *  request is reopened, not lost. */
-export const DEADLINE_SLOTS = 3570n;
+export const DEADLINE_SLOTS = 10953n;
 
 /** The fees a pool request offers by default, as the Rust client offers them for a seat it knows
  *  no floors of (`pqtlsn_sol_client::answer::default_fees`, by the rule of `pqtlsn_sol_wire::fees`,
@@ -351,8 +352,9 @@ export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords 
 /** A pool request asking exactly a bet's question (`CreateRequest`), its data built field by field
  *  in the order layouts.json's create_request_data lists them, each fixed field at its width; a
  *  field this page has no value for is refused, never guessed. `c` holds nonce, proverFee,
- *  seatFee, deadlineSlot, check, prover (32 or null for any), spki (32), name, templateBytes (the
- *  encoding), url, query: one request, no response limit declared. The engines byte is the pool
+ *  seatFee, deadlineSlot, check, provers (0 to MAX_PROVERS addresses: the first commits at any
+ *  slot, the others once its window has passed, `request::commit_from`; none, any prover), spki
+ *  (32), name, templateBytes (the encoding), url, query: one request, no response limit declared. The engines byte is the pool
  *  default (`policy::Engines::default_for`: the authenticated engine only), as every client writes it. `seats` are the 1 to MAX_SEATS seats
  *  it lists, any one of which may serve it. Accounts as `Ix::create_request`, the requester paying,
  *  its template buffer (`template`: the requester writes it first, `templateUpload`), the seats
@@ -363,13 +365,20 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
   const p = key(program);
   const [req, requestBump] = await pda([utf8("request"), key(requester), le(c.nonce, 8)], p);
   const [esc, escrowBump] = await pda([utf8("escrow"), req], p);
+  // The provers it lists, refused here as the program refuses them (NOT_NAMED): more than
+  // MAX_PROVERS, a zero key, or one twice.
+  const provers = (c.provers || []).map((a) => key(a));
+  const most = L.request_consts.MAX_PROVERS;
+  if (provers.length > most || provers.some((a) => a.every((x) => x === 0)) || new Set(provers.map(hex)).size !== provers.length) throw new Error(`a pool request lists 0 to ${most} provers, none zero, no two the same`);
   const vals = {
     tag: Uint8Array.of(T.tag), request_bump: Uint8Array.of(requestBump), escrow_bump: Uint8Array.of(escrowBump), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8),
     mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
     check: Uint8Array.of(c.check || 0), engines: Uint8Array.of(L.engines.AUTHENTICATED_ONLY),
+    // A bet's reading is public: anyone reads the answer, so no recipient.
+    answer: Uint8Array.of(L.answer.PUBLIC), recipient: new Uint8Array(32),
     // One request, no response limit declared: the program stores the largest.
     n_requests: Uint8Array.of(1), max_response_records: le(0, 2), max_response_bytes: le(0, 4),
-    prover: c.prover ? key(c.prover) : new Uint8Array(32), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
+    n_provers: Uint8Array.of(provers.length), provers: cat(...provers), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
     url_len: le(url.length, 2), url, queries: c.query,
   };
   const d = cat(...T.fields.map((f) => {

@@ -48,7 +48,7 @@ const PROBE_KEPT: Duration = Duration::from_secs(600);
 
 /// What a held session is prepared as: every value of its configuration its preparation fixes
 /// (the bind gives it the rest: `pqtlsn_cli::notarize::prepared_fits`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Class {
     pub engine: Engine,
     pub group: NamedGroup,
@@ -74,12 +74,12 @@ impl Class {
         c
     }
 
-    /// The memory one held session of this class keeps, in MiB: its whole session's booking
-    /// (`pqtlsn_mpc::daemon::session_memory`), since a prepared session holds its preprocessing
-    /// until it runs.
+    /// The memory one held session of this class keeps, in MiB: a prepared session's booking
+    /// (`pqtlsn_mpc::daemon::prepared_memory`: the session's peak at its expected response), since
+    /// it holds its preprocessing until it runs.
     #[must_use]
     pub fn mib(&self) -> u64 {
-        (pqtlsn_mpc::daemon::session_memory(&self.config()) >> 20) as u64
+        (pqtlsn_mpc::daemon::prepared_memory(&self.config()) >> 20) as u64
     }
 
     #[must_use]
@@ -111,7 +111,7 @@ pub struct Seat {
 }
 
 /// What happened in a pool, for the prover's status.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// A session is ready: its seat, class, and how long it may be held.
     Ready { seat: Address, class: Class, secs: f64, held_for: Duration },
@@ -134,7 +134,9 @@ impl Event {
             }
             Self::Expired { seat } => format!("warm: a session with seat {} was not taken in time and is dropped; preparing another", b58(seat)),
             Self::LinkChanged { seat } => format!("warm: seat {}'s account names another link key: its held sessions are dropped", b58(seat)),
-            Self::Rests { seat, why, rest } => format!("warm: seat {} prepares no session now ({why}); asked again in {} s", b58(seat), rest.as_secs()),
+            Self::Rests { seat, why, rest } => {
+                format!("warm: seat {} prepares no session now ({why}); asked again in {} s", b58(seat), rest.as_secs())
+            }
         }
     }
 }
@@ -166,7 +168,8 @@ struct State {
     resting: HashMap<Address, (Instant, String, u32)>,
     events: Vec<Event>,
     /// Whether a server completed a handshake in a group and suite, and when that was learned.
-    probed: HashMap<(String, u16, NamedGroup, CipherSuite), (bool, Instant)>,
+    /// Keyed by host, port, and the group's and suite's code points.
+    probed: HashMap<(String, u16, u16, u16), (bool, Instant)>,
 }
 
 struct Inner {
@@ -214,7 +217,7 @@ impl Pool {
         let pool = Self::new(view, seed, vec![seat.clone()], settings);
         {
             let mut st = pool.inner.lock();
-            st.probed.insert((url.host.clone(), url.port, class.group, class.suite), (true, Instant::now()));
+            st.probed.insert((url.host.clone(), url.port, class.group.id(), class.suite.id()), (true, Instant::now()));
             pool.inner.start(&mut st, &seat, class);
         }
         pool
@@ -255,7 +258,15 @@ impl Pool {
     /// a class whose server `url` completes a handshake in, and whose configuration `fits` the
     /// request; a session that was preparing for `seat` is waited for (up to `wait`). A held
     /// session with `seat` under another link key is dropped: its seat's account changed.
-    pub fn take(&self, seat: &Address, link: &[u8; 32], url: &HttpsUrl, roots: &[Vec<u8>], wait: Duration, fits: impl Fn(&Config) -> bool) -> Option<Taken> {
+    pub fn take(
+        &self,
+        seat: &Address,
+        link: &[u8; 32],
+        url: &HttpsUrl,
+        roots: &[Vec<u8>],
+        wait: Duration,
+        fits: impl Fn(&Config) -> bool,
+    ) -> Option<Taken> {
         {
             let st = self.inner.lock();
             if !st.held.iter().any(|h| h.seat == *seat) && !st.filling.iter().any(|(s, _)| s == seat) {
@@ -292,7 +303,7 @@ impl Pool {
     /// Whether the server of `url` completes a plain handshake in `group` and `suite`, remembered
     /// for a while: a prepared session made its key share in one group.
     fn serves(&self, url: &HttpsUrl, group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> bool {
-        let key = (url.host.clone(), url.port, group, suite);
+        let key = (url.host.clone(), url.port, group.id(), suite.id());
         if let Some((ok, at)) = self.inner.lock().probed.get(&key) {
             if at.elapsed() < PROBE_KEPT {
                 return *ok;
@@ -331,12 +342,16 @@ impl Pool {
             .map(|s| {
                 let held: Vec<&Held> = st.held.iter().filter(|h| h.seat == s.address).collect();
                 let filling = st.filling.iter().filter(|(a, _)| *a == s.address).count();
-                let rest = st.resting.get(&s.address).filter(|(t, ..)| *t > now).map(|(t, why, _)| format!(", resting {} s ({why})", (*t - now).as_secs()));
+                let rest =
+                    st.resting.get(&s.address).filter(|(t, ..)| *t > now).map(|(t, why, _)| format!(", resting {} s ({why})", (*t - now).as_secs()));
                 format!(
                     "seat {}: {} held{}, {filling} preparing{}",
                     b58(&s.address),
                     held.len(),
-                    held.iter().map(|h| h.until.saturating_duration_since(now).as_secs()).min().map_or_else(String::new, |s| format!(" (the first for {s} s more)")),
+                    held.iter()
+                        .map(|h| h.until.saturating_duration_since(now).as_secs())
+                        .min()
+                        .map_or_else(String::new, |s| format!(" (the first for {s} s more)")),
                     rest.unwrap_or_default()
                 )
             })
@@ -355,15 +370,11 @@ pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine:
     let seat = q.seats[0];
     let crate::answer::Reach::Tcp(tcp) = crate::answer::reach(ctx, &seat).ok()? else { return None };
     let roots = crate::answer::server_roots(ctx).ok()?;
-    let (group, suite) = pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, pqtlsn_cli::notarize::SuiteChoice::Auto, &roots).ok()?;
+    let (group, suite) =
+        pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, pqtlsn_cli::notarize::SuiteChoice::Auto, &roots)
+            .ok()?;
     let list = pqtlsn_cli::notarize::mpc_requests(&q.requests).ok()?;
-    let class = Class {
-        engine,
-        group,
-        suite,
-        requests: q.n_requests(),
-        max_request_len: list.iter().map(|r| r.text.len()).max().unwrap_or(0),
-    };
+    let class = Class { engine, group, suite, requests: q.n_requests(), max_request_len: list.iter().map(|r| r.text.len()).max().unwrap_or(0) };
     let seed = crate::answer::prover_seed(ctx, out).ok()?;
     let view: std::sync::Arc<dyn pqtlsn_sol_seat::chain::ChainView> = ctx.chain.clone();
     out.note(format!("preparing a session with seat {} at {tcp} while the request is created", b58(&seat)));

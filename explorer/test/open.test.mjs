@@ -153,7 +153,7 @@ function closedLedger(check, records, chunk = records.length) {
   const ixs = [[[PAYER, PAYER, REQUEST, ESCROW, OTHER, OTHER, OTHER, OTHER, OTHER, SEAT], create]];
   ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(0), new Uint8Array(atRecords))]);
   for (let at = 0; at < records.length; at += chunk) ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(atRecords + at), records.subarray(at, at + chunk))]);
-  ixs.push([[PAYER, REQUEST, SEAT, BUFFER], cat(Uint8Array.of(L.tags.COMMIT), unhex(FX.statement.data), pad, new Uint8Array(32), keccak256(records))]);
+  ixs.push([[PAYER, REQUEST, SEAT, OTHER, BUFFER], cat(Uint8Array.of(L.tags.COMMIT), unhex(FX.statement.data), pad, new Uint8Array(32), keccak256(records))]);
   ixs.push([[PAYER, REQUEST, SEAT], cat(Uint8Array.of(L.tags.RELEASE), SECRET.map((x, i) => x ^ pad[i]), new Uint8Array(32))]);
   return ixs.map(([accounts, data], i) => {
     const keys = [...accounts.filter((a, j) => accounts.indexOf(a) === j), PROGRAM];

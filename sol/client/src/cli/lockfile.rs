@@ -3,10 +3,10 @@
 //! A program's publisher (or anyone) attests its dependency closure (`attest --subject PROGRAM
 //! --lockfile Cargo.lock --package NAME`): every crates.io package the program's package reaches by
 //! normal and build edges, read from the lockfile and its workspace members' manifests beside it,
-//! with a bounty for each reading still missing, and the seats (by address or by measurement)
-//! and provers whose readings count, fixed then (default: the sentry's). Keepers read the wanted
-//! entries through the registry sentry, asking seats the attestation accepts at random (live
-//! attested seats with a listed measurement included, found by their records), proved by the
+//! with a bounty for each reading still missing, and the seats (by address, or by image on a
+//! platform) and provers whose readings count, fixed then (default: the sentry's). Keepers read the
+//! wanted entries through the registry sentry, asking seats the attestation accepts at random (live
+//! attested seats of a listed image on a listed platform included, found by their records), proved by the
 //! keeper's own key where the lists take it and otherwise by a listed prover its pool request
 //! names, and count each reading from its request while it is open, paid as it counts, a yank it
 //! shows flagged in the same flow (`keep`); a reader checks a lockfile against the attestations of
@@ -16,7 +16,9 @@
 //!
 //! `--subject` is always the attested program.
 
-use crate::cli::sentry::{batch_label, print_lists, read_batch, read_checksums, response_at, seat_or_only, send, AcceptArgs, After, Read, Sentry, Which};
+use crate::cli::sentry::{
+    batch_label, print_lists, read_batch, read_checksums, response_at, seat_or_only, send, AcceptArgs, After, Read, Sentry, Which,
+};
 use crate::ctx::{App, Ctx, Global};
 use crate::keeper::{self, KeepArgs, Keeper};
 use crate::lockfile::{self as lf, AttIx, Lock};
@@ -82,8 +84,8 @@ pub struct AttestArgs {
     /// a named prover's fees with provers listed), so a keeper never loses by default.
     #[arg(long, value_parser = parse_dregg)]
     pub bounty: Option<u64>,
-    /// Slots until an incomplete attestation lapses.
-    #[arg(long, default_value_t = 216_000)]
+    /// Slots until an incomplete attestation lapses (default: at least a day, `timing::DAY_SLOTS`).
+    #[arg(long, default_value_t = pqtlsn_sol_wire::timing::DAY_SLOTS)]
     pub deadline_slots: u64,
     /// Sign as the program's upgrade authority (your keypair must be it): readers may require it.
     #[arg(long)]
@@ -130,10 +132,13 @@ pub struct VerifyArgs {
     /// A seat you trust (name or address; repeat). Default: the profile's seats.
     #[arg(long = "seat")]
     pub seats: Vec<String>,
-    /// A measurement (hex) you trust any attested seat running it by (repeat). Default: none, so
-    /// an attestation accepting seats by measurement is refused.
-    #[arg(long = "measurement")]
-    pub measurements: Vec<String>,
+    /// An image (hex) you trust any attested seat running it by, on a platform you trust (repeat).
+    /// Default: none, so an attestation accepting seats by image is refused.
+    #[arg(long = "image")]
+    pub images: Vec<String>,
+    /// A platform (hex) you trust an attested seat on (repeat).
+    #[arg(long = "platform")]
+    pub platforms: Vec<String>,
     /// Seats that must have agreed on each entry, at least.
     #[arg(long, default_value_t = 1)]
     pub quorum: u8,
@@ -437,8 +442,10 @@ impl<'a> Watchtower<'a> {
         // As many entries a transaction as the cluster's largest transaction holds.
         let fee = self.ctx.chain.priority_fee();
         let room = lf::post_room(|n| {
-            crate::net::transaction(&[self.ix.post(p, at, &vec![0; n])], &[&payer], &[0; 32], fee, pqtlsn_sol_seat::soltx::CU_MAX, || self.ctx.chain.v1())
-                .is_ok()
+            crate::net::transaction(&[self.ix.post(p, at, &vec![0; n])], &[&payer], &[0; 32], fee, pqtlsn_sol_seat::soltx::CU_MAX, || {
+                self.ctx.chain.v1()
+            })
+            .is_ok()
         });
         for b in lock.post_batches(room) {
             send(self.ctx, "lockfile_post", &[self.ix.post(p, at, &b)], out)?;
@@ -558,7 +565,7 @@ impl<'a> Watchtower<'a> {
         lock: &Lock,
         sentry: &Sentry,
         trusted: &[Address],
-        trusted_measurements: &[[u8; 32]],
+        (trusted_images, trusted_platforms): (&[[u8; 32]], &[[u8; 32]]),
         a: &VerifyArgs,
         current: Option<(u64, [u8; 32])>,
     ) -> Res<Vec<String>> {
@@ -570,15 +577,22 @@ impl<'a> Watchtower<'a> {
         if v.a32(L::SENTRY_PROGRAM) != sentry.ix.program || v.a32(L::SENTRY) != sentry.at {
             no.push(format!("read through another sentry ({})", b58(&v.a32(L::SENTRY))));
         }
-        let untrusted: Vec<String> =
-            v.accept().seats.chunks_exact(32).map(|s| <Address>::try_from(s).expect("32")).filter(|s| !trusted.contains(s)).map(|s| b58(&s)).collect();
+        let untrusted: Vec<String> = v
+            .accept()
+            .seats
+            .chunks_exact(32)
+            .map(|s| <Address>::try_from(s).expect("32"))
+            .filter(|s| !trusted.contains(s))
+            .map(|s| b58(&s))
+            .collect();
         if !untrusted.is_empty() {
             no.push(format!("accepts seats you do not trust: {}", untrusted.join(" ")));
         }
-        let unknown: Vec<String> =
-            v.accept().measurements.chunks_exact(32).filter(|m| !trusted_measurements.iter().any(|t| t[..] == **m)).map(hex).collect();
-        if !unknown.is_empty() {
-            no.push(format!("accepts any attested seat running measurements you do not trust: {}", unknown.join(" ")));
+        for (what, listed, trusted) in [("images", v.accept().images, trusted_images), ("platforms", v.accept().platforms, trusted_platforms)] {
+            let unknown: Vec<String> = listed.chunks_exact(32).filter(|m| !trusted.iter().any(|t| t[..] == **m)).map(hex).collect();
+            if !unknown.is_empty() {
+                no.push(format!("accepts attested seats by {what} you do not trust: {}", unknown.join(" ")));
+            }
         }
         if v.quorum() < a.quorum {
             no.push(format!("quorum {} < {}", v.quorum(), a.quorum));
@@ -619,11 +633,10 @@ impl<'a> Watchtower<'a> {
             return Err(format!("profile \"{}\" has no seats: name the seats you trust with --seat", self.ctx.name));
         }
         let trusted: Vec<Address> = names.iter().map(|n| self.ctx.seat(n).map(|x| x.0)).collect::<Res<_>>()?;
-        let measurements: Vec<[u8; 32]> = a
-            .measurements
-            .iter()
-            .map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--measurement {h}: 32 bytes of hex")))
-            .collect::<Res<_>>()?;
+        let hashes = |flag: &str, l: &[String]| {
+            l.iter().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--{flag} {h}: 32 bytes of hex"))).collect::<Res<Vec<[u8; 32]>>>()
+        };
+        let (images, platforms) = (hashes("image", &a.images)?, hashes("platform", &a.platforms)?);
         let current =
             self.ctx.chain.account(&crate::program_data(&subject))?.map(|a| a.data).filter(|d| d.len() >= 45 && d[..4] == 3u32.to_le_bytes()).map(
                 |d| {
@@ -644,7 +657,7 @@ impl<'a> Watchtower<'a> {
                     continue;
                 }
             };
-            let mut no = self.objections(d, lock, &sentry, &trusted, &measurements, a, current)?;
+            let mut no = self.objections(d, lock, &sentry, &trusted, (&images, &platforms), a, current)?;
             let flags = self.flag_list(at, d)?;
             if a.refuse_flagged {
                 for f in flags.iter().filter(|f| f["confirmed"] == true) {
@@ -654,13 +667,19 @@ impl<'a> Watchtower<'a> {
             if no.is_empty() {
                 let v = View(d);
                 let seat_names: Vec<String> = v
-                    .accept().seats
+                    .accept()
+                    .seats
                     .chunks_exact(32)
                     .map(|s| <Address>::try_from(s).expect("32"))
                     .map(|s| trusted.iter().position(|t| *t == s).map_or_else(|| b58(&s), |i| names[i].clone()))
                     .collect();
-                let ms: Vec<String> = v.accept().measurements.chunks_exact(32).map(hex).collect();
-                let by = if ms.is_empty() { String::new() } else { format!(" or attested seats running [{}]", ms.join(", ")) };
+                let images: Vec<String> = v.accept().images.chunks_exact(32).map(hex).collect();
+                let platforms: Vec<String> = v.accept().platforms.chunks_exact(32).map(hex).collect();
+                let by = if images.is_empty() {
+                    String::new()
+                } else {
+                    format!(" or attested seats running [{}] on [{}]", images.join(", "), platforms.join(", "))
+                };
                 out.line(format!("verified: every entry attested by {} of [{}]{by}", v.quorum(), seat_names.join(", ")));
                 out.line(format!(
                     "  attestation {}  {} crates.io {}: the closure of {} ({} of the lockfile's {})",
@@ -692,7 +711,8 @@ impl<'a> Watchtower<'a> {
                 out.set("attestation", b58(at));
                 out.set("root", lock.root.clone());
                 out.set("seats", seat_names);
-                out.set("measurements", ms);
+                out.set("images", images);
+                out.set("platforms", platforms);
                 out.set("quorum", v.quorum());
                 out.set("flags", flags);
                 return Ok(());
@@ -906,7 +926,7 @@ impl Keeper for WantedKeeper<'_, '_> {
                 let mut c = crate::sentry::candidates(ctx, &[mine, theirs.accept()], &e.exclude)?;
                 c.truncate(rq::MAX_SEATS);
                 if c.is_empty() {
-                    return Err("no seat the attestation and its sentry accept can be asked now (none reachable, no live attested seat with a listed measurement)".into());
+                    return Err("no seat the attestation and its sentry accept can be asked now (none reachable, no live attested seat of a listed image on a listed platform)".into());
                 }
                 c
             }
@@ -925,7 +945,8 @@ impl Keeper for WantedKeeper<'_, '_> {
             let d = w.attestation(&att)?;
             for ((&index, at), reply) in indices.iter().zip(&r.at).zip(&r.answer.responses) {
                 let Some(reply) = reply else { continue };
-                let fill: Vec<Instruction> = std::mem::take(&mut create).into_iter().chain([w.ix.fill(att, sentry_at, r.request, token, index, at)]).collect();
+                let fill: Vec<Instruction> =
+                    std::mem::take(&mut create).into_iter().chain([w.ix.fill(att, sentry_at, r.request, token, index, at)]).collect();
                 parts.push(("lockfile_fill", fill));
                 let yanked = reply.values.get(4).map(Vec::as_slice) == Some(&b"true"[..]);
                 // Only a flag this reading adds to: a refused part would send the settlement's
@@ -934,7 +955,10 @@ impl Keeper for WantedKeeper<'_, '_> {
                     let fd = ctx.chain.account(&w.ix.flag_address(&att, index, la::YANKED))?.map(|a| a.data);
                     let id = crate::sentry::counts_as(ctx, &View(&d).accept(), &r.answer.seat)?.unwrap_or(r.answer.seat);
                     if needs(fd.as_deref(), &id, true) {
-                        parts.push(("lockfile_flag", w.flag_ixs(&att, &d, index, la::YANKED, &r.request, &r.answer.seat, &me, lf::FlagReading::Yank(at), out)?));
+                        parts.push((
+                            "lockfile_flag",
+                            w.flag_ixs(&att, &d, index, la::YANKED, &r.request, &r.answer.seat, &me, lf::FlagReading::Yank(at), out)?,
+                        ));
                     }
                 }
             }
@@ -1471,8 +1495,17 @@ mod tests {
         la::Terms::parse(&create.data[1..]).unwrap().write(&mut att, &[0; 32], &[0; 32], &[0; 32], &[0; 32], false, 0, 0, 0).unwrap();
         la::post(&pqtlsn_crypto::keccak::Keccak256, &mut att, &lock.post_batches(900)[0]).unwrap();
         let mut f = vec![0u8; la::layout::flag::len(1)];
-        let ev =
-            |seat: [u8; 32], listed, date| la::Evidence { request: [9; 32], seat, counts_as: seat, requester: [0; 32], date, slot: 1, listed, id: [0; 64], id_len: 0 };
+        let ev = |seat: [u8; 32], listed, date| la::Evidence {
+            request: [9; 32],
+            seat,
+            counts_as: seat,
+            requester: [0; 32],
+            date,
+            slot: 1,
+            listed,
+            id: [0; 64],
+            id_len: 0,
+        };
         assert!(super::needs(None, &me, true) && !super::needs(None, &me, false));
         la::flag(&mut att, &mut f, &[7; 32], 0, la::YANKED, 1, &ev(other, true, 10), 1).unwrap();
         assert!(!super::needs(Some(&f), &me, true), "confirmed at quorum 1 by another seat: nothing to add");

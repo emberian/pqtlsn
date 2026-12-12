@@ -195,12 +195,7 @@ impl<'a> TallyTerms<'a> {
     #[must_use]
     pub fn counts(&self) -> bool {
         let (k, q, n) = (usize::from(self.k), usize::from(self.q), usize::from(self.slots));
-        1 <= k
-            && k <= q
-            && q <= n
-            && n <= crate::MAX_SEATS
-            && 2 * q > n
-            && (!self.accept.images.is_empty() || n <= self.accept.seats.len() / 32)
+        1 <= k && k <= q && q <= n && n <= crate::MAX_SEATS && 2 * q > n && (!self.accept.images.is_empty() || n <= self.accept.seats.len() / 32)
     }
 }
 

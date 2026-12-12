@@ -283,11 +283,7 @@ impl SessionParty {
         if self.ahead.request.as_ref().is_some_and(|(t, name)| *t != b.template || *name != b.server_name) {
             return Err(MpcError::Refused("the session prepared another request than the binding names"));
         }
-        let mut cfg = self.cfg;
-        cfg.context = b.context;
-        cfg.response_check = b.response_check;
-        cfg.max_response_records = b.max_response_records;
-        cfg.max_response_bytes = b.max_response_bytes;
+        let cfg = b.bound_config(&self.cfg).map_err(MpcError::Refused)?;
         cfg.check().map_err(MpcError::Refused)?;
         Ok(cfg)
     }

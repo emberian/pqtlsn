@@ -586,7 +586,9 @@ impl<'a> Terms<'a> {
         put(d, L::SENTRY_PROGRAM, sentry_program);
         put(d, L::AUTHORITY, authority);
         put(d, L::LOCKFILE_SHA256, &self.lockfile_sha256);
-        self.accept.write(&mut d[accept_at(usize::from(self.n_entries), usize::from(self.quorum), self.heap_len as usize)..]).ok_or(refuse::ACCOUNT)?;
+        self.accept
+            .write(&mut d[accept_at(usize::from(self.n_entries), usize::from(self.quorum), self.heap_len as usize)..])
+            .ok_or(refuse::ACCOUNT)?;
         d[L::STATE] = POSTING;
         d[L::QUORUM] = self.quorum;
         d[L::AUTHORITY_SIGNED] = u8::from(authority_signed);

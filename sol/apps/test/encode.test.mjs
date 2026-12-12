@@ -149,10 +149,10 @@ workspace = true
 
 test("every lockfile-attestation instruction is the Rust client's", async () => {
   const X = F.lockfile;
-  const ix = new lf.AttIx({ program: X.program, mint: F.mint, base: X.base, pda });
+  const ix = new lf.AttIx({ program: X.program, mint: F.mint, pda });
   const lock = lf.readLock(X.text, X.root, X.manifests);
   const floors = { maxStatus: X.floors.max_status, minTcbEval: X.floors.min_tcb_eval, minTcbDate: X.floors.min_tcb_date };
-  const t = { subject: X.subject, quorum: X.terms.quorum, seats: X.seats, measurements: X.measurements, floors, provers: X.provers, bounty: BigInt(X.terms.bounty), deadlineSlots: BigInt(X.terms.deadline_slots),
+  const t = { subject: X.subject, quorum: X.terms.quorum, seats: X.seats, images: X.images, platforms: X.platforms, floors, provers: X.provers, bounty: BigInt(X.terms.bounty), deadlineSlots: BigInt(X.terms.deadline_slots),
     flagBounty: BigInt(X.terms.flag_bounty), watchPool: BigInt(X.terms.watch_pool), watchSlots: BigInt(X.terms.watch_slots), osvSentry: X.osv_sentry };
   assert.deepEqual(asJson(await ix.create(X.payer, X.attestation, X.sentry, t, lock, X.payer)), X.create);
   assert.equal(lf.accountLen(S, lock, t), X.account_len, "the account the page creates is the Rust client's size, its lists included");
@@ -161,14 +161,14 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
   assert.deepEqual(lf.postBatches(lock.entries, 900).map((b) => asJson(ix.post(X.payer, X.attestation, b))), X.post);
   const payerToken = await ata(X.payer, F.mint);
   assert.equal(b58encode(payerToken), F.ata);
-  // Fill reads the open request itself, its seat's record under the base program, and the results
+  // Fill reads the open request itself (an attested seat's appraisal is its copy) and the results
   // account of its list: response 1 of a list of two.
-  const at = { index: 1, digests: [new Uint8Array(32).fill(0x31), new Uint8Array(32).fill(0x32)], results: X.fill.keys[4][0] };
-  assert.deepEqual(asJson(await ix.fill(X.attestation, X.sentry, X.fill.keys[2][0], X.seats[0], payerToken, 1, at)), X.fill);
+  const at = { index: 1, digests: [new Uint8Array(32).fill(0x31), new Uint8Array(32).fill(0x32)], results: X.fill.keys[3][0] };
+  assert.deepEqual(asJson(await ix.fill(X.attestation, X.sentry, X.fill.keys[2][0], payerToken, 1, at)), X.fill);
   assert.throws(() => lf.atBytes({ ...at, index: 2 }), /index below their count/, "no response past the list");
   assert.deepEqual([...lf.atBytes({ index: 0, digests: [at.digests[0]] }).subarray(0, 2)], [0, 1], "a single request is response 0 of a list of one");
   assert.deepEqual(asJson(ix.reuse(X.attestation, X.artifact, 1, true)), X.reuse);
-  assert.deepEqual(asJson(await ix.sweep(X.payer, X.attestation, X.osv_sentry, X.sweep.keys[3][0], X.seats[0], 0, 2)), X.sweep);
+  assert.deepEqual(asJson(await ix.sweep(X.payer, X.attestation, X.osv_sentry, X.sweep.keys[3][0], 0, 2)), X.sweep);
   assert.deepEqual(asJson(await ix.seal(X.payer, X.attestation, payerToken)), X.seal);
   assert.deepEqual(asJson(await ix.reclaim(X.attestation, payerToken)), X.reclaim);
   assert.deepEqual(asJson(await ix.close(X.payer, X.attestation, payerToken)), X.close);
@@ -183,13 +183,16 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
 
 test("the page posts as many entries a transaction as its transactions hold: the sol workspace's closure in a few, by the Rust client's rule", async () => {
   const X = F.lockfile;
-  const ix = new lf.AttIx({ program: X.program, mint: F.mint, base: X.base, pda });
+  const ix = new lf.AttIx({ program: X.program, mint: F.mint, pda });
   const payer = X.payer;
   // The page's own transactions are legacy, with the unit limit sendAll sets.
   const room = lf.postRoom((n) => fitsLegacy(payer, withUnitLimit([ix.post(payer, X.attestation, new Uint8Array(n))], CU_MAX)));
   assert.equal(room, X.post_room_legacy, "the room the Rust client finds for a legacy transaction");
   assert.ok(!fitsLegacy(payer, withUnitLimit([ix.post(payer, X.attestation, new Uint8Array(room + 1))], CU_MAX)), "one byte more does not fit");
-  const closure = X.closure.map(([crate, version]) => ({ crate, version, checksum: new Uint8Array(32) }));
+  // The closure frozen beside the fixtures, the input of the batch counts apps_fixtures prints.
+  const closure = readFileSync(join(here, "closure.txt"), "utf8").split("\n").filter((l) => l && !l.startsWith("#"))
+    .map((l) => { const [crate, version] = l.split(" "); return { crate, version, checksum: new Uint8Array(32) }; });
+  assert.equal(closure.length, X.closure_entries);
   const batches = lf.postBatches(closure, room);
   assert.equal(batches.length, X.closure_posts_legacy);
   assert.ok(batches.length < X.closure_posts_900, `${batches.length} transactions, ${X.closure_posts_900} in 900-B batches`);
@@ -197,29 +200,44 @@ test("the page posts as many entries a transaction as its transactions hold: the
 });
 
 test("the lists are refused where the programs refuse them, and read back as written", () => {
-  const m = "6d".repeat(32);
-  assert.ok(codec.acceptWire({ measurements: [m] }).length > 0, "measurements alone");
+  const m = "6d".repeat(32), p = "70".repeat(32);
+  const e = (i) => i.toString(16).padStart(2, "0").repeat(32);
+  assert.ok(codec.acceptWire({ images: [m], platforms: [p] }).length > 0, "an image on a platform alone");
+  assert.ok(codec.acceptWire({ images: [m], platforms: [m] }).length > 0, "one value in two lists is two entries");
   assert.throws(() => codec.acceptWire({ provers: [F.lockfile.payer] }), /no seat/);
-  assert.throws(() => codec.acceptWire({ measurements: [m, m] }), /twice/);
-  assert.throws(() => codec.acceptWire({ measurements: Array.from({ length: 9 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32)) }), /at most 8/);
-  const lists = { seats: [F.lockfile.seats[0]], measurements: [m], floors: { maxStatus: 0, minTcbEval: 17, minTcbDate: -5 }, provers: [F.lockfile.payer] };
+  assert.throws(() => codec.acceptWire({ seats: [F.lockfile.seats[0]], images: [m] }), /together or neither/, "an image on no platform");
+  assert.throws(() => codec.acceptWire({ seats: [F.lockfile.seats[0]], platforms: [p] }), /together or neither/, "a platform for no image");
+  assert.throws(() => codec.acceptWire({ platforms: [p] }), /no seat/, "platforms alone");
+  assert.throws(() => codec.acceptWire({ images: [m, m], platforms: [p] }), /twice/);
+  assert.throws(() => codec.acceptWire({ images: [m], platforms: [p, p] }), /twice/);
+  const many = Array.from({ length: 19 }, (_, i) => e(i + 1));
+  assert.throws(() => codec.acceptWire({ images: many.slice(0, 10), platforms: many.slice(10) }), new RegExp(`at most ${codec.MAX_LISTED}`), "nineteen entries");
+  assert.equal(codec.acceptWire({ images: many.slice(0, 10), platforms: many.slice(10, 18) }).length, 4 + 13 + 32 * codec.MAX_LISTED, "eighteen entries are the longest form (accept::MAX_LEN)");
+  const nine = Array.from({ length: 9 }, (_, i) => b58encode(unhex(e(i + 1))));
+  assert.throws(() => codec.acceptWire({ seats: nine }), new RegExp(`at most ${codec.MAX_SEATS} seats`));
+  assert.ok(codec.acceptWire({ seats: nine.slice(0, 8) }).length > 0, "eight seats");
+  const lists = { seats: [F.lockfile.seats[0]], images: [m], platforms: [p], floors: { maxStatus: 0, minTcbEval: 17, minTcbDate: -5 }, provers: [F.lockfile.payer] };
   const w = codec.acceptWire(lists);
   assert.deepEqual(codec.acceptOf(w, { exact: true }), { ...lists, len: w.length });
   assert.equal(codec.acceptOf(codec.cat(w, Uint8Array.of(0)), { exact: true }), null, "a byte after the lists of an account");
   assert.equal(codec.acceptOf(codec.cat(w, Uint8Array.of(0))).len, w.length, "the lists at the front of instruction data");
   assert.equal(codec.acceptOf(w.subarray(0, w.length - 1)), null, "short");
-  const twice = codec.cat(Uint8Array.of(0, 2), unhex(m), unhex(m), new Uint8Array(13), Uint8Array.of(0));
+  const twice = codec.cat(Uint8Array.of(0, 2), unhex(m), unhex(m), Uint8Array.of(1), unhex(p), new Uint8Array(13), Uint8Array.of(0));
   assert.equal(codec.acceptOf(twice), null, "an entry twice");
-  assert.equal(codec.acceptOf(codec.cat(Uint8Array.of(0, 0), new Uint8Array(13), Uint8Array.of(0))), null, "no seat and no measurement");
+  assert.equal(codec.acceptOf(codec.cat(Uint8Array.of(0, 0, 0), new Uint8Array(13), Uint8Array.of(0))), null, "no seat and no image");
+  assert.equal(codec.acceptOf(codec.cat(Uint8Array.of(0, 1), unhex(m), Uint8Array.of(0), new Uint8Array(13), Uint8Array.of(0))), null, "an image on no platform");
+  assert.equal(codec.acceptOf(codec.cat(Uint8Array.of(0, 0, 1), unhex(p), new Uint8Array(13), Uint8Array.of(0))), null, "a platform alone");
+  const nineSeats = codec.cat(Uint8Array.of(9), ...Array.from({ length: 9 }, (_, i) => unhex(e(i + 1))), Uint8Array.of(0, 0), new Uint8Array(13), Uint8Array.of(0));
+  assert.equal(codec.acceptOf(nineSeats), null, "nine seats");
 });
 
 test("an attestation, a flag and an artifact as the programs leave them decode: the seats each entry counted, its OSV reading, the sentry's first and latest readings", async () => {
   const X = F.lockfile;
   const sr = await mod("explorer/sentry.js");
   const a = lf.decodeAttestation({ owner: X.program, data: unhex(X.account) }, X.program, S);
-  assert.deepEqual([a.seats, a.measurements, a.provers, a.floors], [X.seats, X.measurements, X.provers, { maxStatus: 1, minTcbEval: 17, minTcbDate: 0 }]);
+  assert.deepEqual([a.seats, a.images, a.platforms, a.provers, a.floors], [X.seats, X.images, X.platforms, X.provers, { maxStatus: 1, minTcbEval: 17, minTcbDate: 0 }]);
   assert.equal(a.root, X.root);
-  assert.deepEqual(a.entries[0].counted, [X.seats[0], X.attested_seat], "a listed seat, then an attested seat nobody listed");
+  assert.deepEqual(a.entries[0].counted, [X.seats[0], b58encode(unhex(X.attested_machine))], "a listed seat as its address, then an attested seat nobody listed as its machine");
   assert.deepEqual([a.entries[0].state, a.entries[1].counted], ["PRESENT", []]);
   // Swept by one OSV batch reading dated 1_796_930_720: nothing listed for the first, an advisory for the second.
   assert.deepEqual(a.entries.map((e) => [e.advisory, e.advisoryDate]), [["NONE", 1_796_930_720], ["LISTED", 1_796_930_720]]);
@@ -231,7 +249,7 @@ test("an attestation, a flag and an artifact as the programs leave them decode: 
   const listed = sr.readingOf(unhex(X.reading_listed), S.sentry);
   const attested = sr.readingOf(unhex(X.reading_attested), S.sentry);
   assert.deepEqual([listed.seat, listed.prover, listed.attested], [X.seats[0], X.prover, null]);
-  assert.deepEqual([attested.seat, attested.attested], [X.attested_seat, { measurement: X.measurements[0], status: 0, tcbEval: 17, tcbDate: 1_700_000_000 }]);
+  assert.deepEqual([attested.seat, attested.attested], [X.attested_seat, { image: X.images[0], platform: X.platforms[0], machine: X.attested_machine, status: 0, tcbEval: 17, tcbDate: 1_700_000_000 }]);
   // The artifact of the first entry: both readings, the second yanked and the latest (its slot
   // added, the yank marked on it).
   const d = unhex(X.artifact_account);
@@ -253,7 +271,7 @@ test("an attestation, a flag and an artifact as the programs leave them decode: 
   assert.equal(sr.artifactOf(once, S.sentry), null, "a yank marked on a latest slot that is not there");
   // The sentry's account: its name, keys and lists exactly.
   const s = sr.sentryOf(unhex(X.sentry_account), S.sentry);
-  assert.deepEqual([s.name, s.source, s.spkis, s.seats, s.measurements], ["crates.io", "crates.io", [X.sentry_spki], X.seats, X.measurements]);
+  assert.deepEqual([s.name, s.source, s.spkis, s.seats, s.images, s.platforms], ["crates.io", "crates.io", [X.sentry_spki], X.seats, X.images, X.platforms]);
   assert.equal(sr.sentryOf(codec.cat(unhex(X.sentry_account), Uint8Array.of(0)), S.sentry), null, "a byte after the lists");
 });
 
@@ -302,7 +320,7 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   const p = { partyB: X.party_b, id: 77n, stakeA: 40_000_000n, stakeB: 60_000_000n, notBefore: 1_796_900_000, acceptDeadlineSlot: 1000n, windowSlots: 25n, expirySlot: 5000n,
     maxSkewS: 600, rule: es.RULES.ge, q: 1, nNeutral: 2, nameOnly: false, keys, strikeKind: es.TYPES.number, strike: "1796899999.5", queryIndex: 0,
     template: unhex(X.template), name: "api.kraken.com", query: unhex(X.query_number),
-    measurements: [X.neutral_measurement], floors: { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, provers: [X.neutral_prover] };
+    images: [X.neutral_image], platforms: [X.neutral_platform], floors: { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, provers: [X.neutral_prover] };
   const aToken = await pda([b58decode(X.party_a), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
   const bToken = await pda([b58decode(X.party_b), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
   assert.deepEqual(asJson(await eix.propose(X.party_a, aToken[0], X.seats, p)), X.propose);
@@ -318,14 +336,14 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   assert.equal(hex(b.termsHashComputed), X.terms_hash);
   assert.equal(hex(b.topicId), X.topic_id);
   assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
-  assert.deepEqual([b.measurements, b.floors, b.provers], [[X.neutral_measurement], { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, [X.neutral_prover]]);
+  assert.deepEqual([b.images, b.platforms, b.floors, b.provers], [[X.neutral_image], [X.neutral_platform], { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, [X.neutral_prover]]);
   const rq = es.readQuery(L, b.query);
   assert.deepEqual(rq.segs.map(es.segWords), ['key "result"', 'key "unixtime"']);
   assert.deepEqual([rq.type, rq.contentType, rq.maxBody, rq.requireDate], ["number", "application/json", 65536, true]);
   assert.equal(es.acceptRefusal(L, b), null, "the page's own proposal is one its provers can answer");
   const th = unhex(X.terms_hash);
   assert.deepEqual(asJson(await eix.accept(X.party_b, bet, bToken[0], th)), X.accept);
-  assert.deepEqual(asJson(await eix.submit(X.party_b, bet, b58decode(X.submit.keys[2][0]), X.seats[2], X.bet_base)), X.submit);
+  assert.deepEqual(asJson(eix.submit(X.party_b, bet, b58decode(X.submit.keys[2][0]))), X.submit);
   assert.deepEqual(asJson(await eix.concede(X.party_b, bet, aToken[0])), X.concede);
   assert.deepEqual(asJson(await eix.settle(X.party_b, bet, aToken[0], bToken[0])), X.settle);
   assert.deepEqual(asJson(await eix.cancel(X.party_b, bet, aToken[0], X.party_a)), X.cancel);
@@ -346,7 +364,7 @@ test("the escrow page's default fees are the Rust client's, by the stock floors"
 test("a pool request asking a bet's question, and a placeholder seat, are the Rust client's", async () => {
   const X = F.pool;
   const reqTok = (await pda([b58decode(X.requester), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
-  const c = { nonce: 123456789n, proverFee: 5n, seatFee: 6n, deadlineSlot: 999999n, check: X.check, prover: X.prover, spki: new Uint8Array(32).fill(0x33), name: "api.kraken.com",
+  const c = { nonce: 123456789n, proverFee: 5n, seatFee: 6n, deadlineSlot: 999999n, check: X.check, provers: X.provers, spki: new Uint8Array(32).fill(0x33), name: "api.kraken.com",
     templateBytes: Uint8Array.of(0, 0, 0, 1, 0x58, 0, 0, 0, 0), url: X.url, query: unhex(F.escrow.query_number) };
   const ctx = { L, pda, program: X.program, mint: b58decode(F.mint), builderToken: b58decode(X.builder_token) };
   const seats = X.seats.map(b58decode);
@@ -377,6 +395,16 @@ test("a pool request asking a bet's question, and a placeholder seat, are the Ru
   await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, [], c), /1 to \d+ seats/, "a request lists a seat");
   await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, [seats[0], seats[0]], c), /no two the same/);
   await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, Array(L.request_consts.MAX_SEATS + 1).fill(0).map((_, i) => new Uint8Array(32).fill(i + 1)), c), /1 to \d+ seats/);
+  // The provers it lists, refused before signing as the program refuses them (NOT_NAMED).
+  assert.ok(X.provers.length > 1, "the fixture lists several provers");
+  const lists = (provers) => es.poolRequestIx(ctx, b58decode(X.requester), reqTok, seats, { ...c, provers });
+  await assert.rejects(lists(Array(L.request_consts.MAX_PROVERS + 1).fill(0).map((_, i) => new Uint8Array(32).fill(i + 1))), /0 to \d+ provers/, "more than MAX_PROVERS");
+  await assert.rejects(lists([X.provers[0], X.provers[0]]), /no two the same/);
+  await assert.rejects(lists([X.provers[0], new Uint8Array(32)]), /none zero/);
+  // None listed: the count byte is 0 and the keys' bytes are gone, the data otherwise the same.
+  const open = (await lists([])).ix.data, at = L.create_request_data.fields.find((f) => f.name === "n_provers").at;
+  assert.equal(ix.data[at], X.provers.length);
+  assert.equal(hex(open), hex(codec.cat(ix.data.subarray(0, at), Uint8Array.of(0), ix.data.subarray(at + 1 + 32 * X.provers.length))));
   assert.equal(b58encode(request), X.request);
   assert.equal(b58encode(escrow), X.escrow);
   const seat = await es.createSeatIx({ L, pda, program: X.program }, b58decode(X.requester), unhex(X.genesis), unhex(X.pk), X.height, BigInt(X.expiry), new Uint8Array(32).fill(0x66));

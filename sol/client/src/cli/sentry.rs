@@ -3,12 +3,12 @@
 //! alarms two contradicting readings raise.
 //!
 //! A sentry is `["sentry", admin]`: by default your keypair's own (`--sentry ADDR` or `--admin
-//! ADDR` names another). Its terms accept seats by address (`--seat`), or any attested seat whose
-//! record names a listed measurement over the floors (`--measurement`), and, if any is listed, only
+//! ADDR` names another). Its terms accept seats by address (`--seat`), or any attested seat of a
+//! listed image (`--image`) on a listed platform (`--platform`) over the floors, and, if any is listed, only
 //! the provers listed (`--prover`). `request` reads one version now; `keep` reads a list of
 //! versions every round. A reading asks up to four seats the terms accept in a random order (any of
-//! them may serve it: the listed seats you reach, and every live attested seat with a listed
-//! measurement, found by its record). It is proved in this process by your own key when the terms
+//! them may serve it: the listed seats you reach, and every live attested seat of a listed image on
+//! a listed platform, found by its record). It is proved in this process by your own key when the terms
 //! accept it (no prover listed, or yours is); otherwise it is a pool request naming one listed
 //! prover at random, whose daemon answers it for the prover fee while this process follows it (a
 //! prover that does not commit within about two minutes is passed over for an hour, the request
@@ -89,24 +89,33 @@ pub struct TrustArgs {
     pub max_age_s: u32,
 }
 
-/// Whose readings count: seats by address or by measurement, and provers. At most 8 seats,
-/// measurements and provers together.
+/// Whose readings count: seats by address, attested seats by image and platform, and provers. At
+/// most 8 seats and 18 entries over seats, images, platforms and provers.
 #[derive(clap::Args, Clone, Default)]
 pub struct AcceptArgs {
-    /// A seat whose readings count (name or address; repeat). Default, when no --measurement
-    /// either: the profile's seats.
+    /// A seat whose readings count (name or address; repeat). Default, when no --image either:
+    /// the profile's seats.
     #[arg(long = "seat")]
     pub seats: Vec<String>,
-    /// A measurement (hex) an attested seat's readings count by, whoever runs it (repeat):
-    /// `seat/image/RELEASES.json` lists the published ones. Trusts every machine running that image.
-    #[arg(long = "measurement")]
-    pub measurements: Vec<String>,
-    /// Take an attested seat only on a platform Intel rates UpToDate (else SWHardeningNeeded too).
+    /// An image (hex, `seat/image/RELEASES.json`'s `images[].image`) an attested seat's readings
+    /// count by, whoever runs it, on a listed --platform (repeat). Trusts every machine running it.
+    /// `pqtlsn-sol measurements follow` keeps these and the platforms to the published releases.
+    #[arg(long = "image")]
+    pub images: Vec<String>,
+    /// A platform (hex, `RELEASES.json`'s `platforms[].platform`: a firmware build on a machine
+    /// type) a listed image is taken on (repeat). Images and platforms go together.
+    #[arg(long = "platform")]
+    pub platforms: Vec<String>,
+    /// Take an attested seat only on a machine Intel rates UpToDate (else SWHardeningNeeded too).
     #[arg(long)]
     pub up_to_date_only: bool,
     /// The lowest Intel TCB evaluation number taken for an attested seat.
     #[arg(long, default_value_t = 0)]
     pub min_tcb_eval: u32,
+    /// The earliest Intel TCB date taken for an attested seat (YYYY-MM-DD, or Unix seconds): the
+    /// TCB recovery its machine is patched to.
+    #[arg(long, value_parser = crate::cli::parse_date, default_value = "0")]
+    pub min_tcb_date: i64,
     /// The only prover (the key that commits a reading) whose readings count (repeat). None: anyone,
     /// and a reading is then as good as its seat alone.
     #[arg(long = "prover")]
@@ -117,24 +126,27 @@ impl AcceptArgs {
     /// Whether any list is given.
     #[must_use]
     pub fn given(&self) -> bool {
-        !self.seats.is_empty() || !self.measurements.is_empty() || !self.provers.is_empty()
+        !self.seats.is_empty() || !self.images.is_empty() || !self.platforms.is_empty() || !self.provers.is_empty()
     }
 
-    /// The lists, `default_seats` taken when neither a seat nor a measurement is named.
+    /// The lists, `default_seats` taken when neither a seat nor an image is named.
     pub fn lists(&self, ctx: &Ctx, default_seats: impl FnOnce() -> Res<Vec<Address>>) -> Res<Lists> {
-        let seats = if self.seats.is_empty() && self.measurements.is_empty() {
+        let seats = if self.seats.is_empty() && self.images.is_empty() {
             default_seats()?
         } else {
             self.seats.iter().map(|n| ctx.seat(n).map(|x| x.0)).collect::<Res<_>>()?
         };
-        let measurements = self
-            .measurements
-            .iter()
-            .map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--measurement {h}: 32 bytes of hex")))
-            .collect::<Res<_>>()?;
+        let hashes = |flag: &str, l: &[String]| {
+            l.iter().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--{flag} {h}: 32 bytes of hex"))).collect::<Res<Vec<_>>>()
+        };
         let provers = self.provers.iter().map(|p| crate::net::addr("--prover", p)).collect::<Res<_>>()?;
-        let floors = Floors { max_status: u8::from(!self.up_to_date_only), min_tcb_eval: self.min_tcb_eval, min_tcb_date: 0 };
-        Ok(Lists { seats, measurements, floors, provers })
+        Ok(Lists { seats, images: hashes("image", &self.images)?, platforms: hashes("platform", &self.platforms)?, floors: self.floors(), provers })
+    }
+
+    /// The floors the options give.
+    #[must_use]
+    pub fn floors(&self) -> Floors {
+        Floors { max_status: u8::from(!self.up_to_date_only), min_tcb_eval: self.min_tcb_eval, min_tcb_date: self.min_tcb_date }
     }
 }
 
@@ -355,7 +367,7 @@ pub fn send(ctx: &Ctx, what: &str, ixs: &[Instruction], out: &Out) -> Res<Landed
 }
 
 /// `Init`'s or `SetTerms`'s terms from the options, their defaults filled in: the key `name`
-/// presents now, the profile's seats (when neither a seat nor a measurement is named).
+/// presents now, the profile's seats (when neither a seat nor an image is named).
 fn trust_terms(ctx: &Ctx, t: &TrustArgs, name: &[u8]) -> Res<Vec<u8>> {
     let keys: Vec<[u8; 32]> = if t.spki.is_empty() {
         let url = format!("https://{}/", String::from_utf8_lossy(name));
@@ -366,7 +378,7 @@ fn trust_terms(ctx: &Ctx, t: &TrustArgs, name: &[u8]) -> Res<Vec<u8>> {
     let lists = t.accept.lists(ctx, || {
         let all: Vec<String> = ctx.profile.seats.iter().filter(|(_, s)| s.account.is_some()).map(|(n, _)| n.clone()).collect();
         if all.is_empty() {
-            return Err(format!("profile \"{}\" has no seats: name the seats the sentry trusts with --seat, or a --measurement", ctx.name));
+            return Err(format!("profile \"{}\" has no seats: name the seats the sentry trusts with --seat, or --image and --platform", ctx.name));
         }
         all.iter().map(|n| ctx.seat(n).map(|x| x.0)).collect()
     })?;
@@ -448,7 +460,7 @@ impl Sentry {
         self.view().source()
     }
 
-    /// The seats, measurements, floors and provers the sentry accepts now.
+    /// The seats, images, platforms, floors and provers the sentry accepts now.
     #[must_use]
     pub fn lists(&self) -> Lists {
         Lists::of(&self.view().accept())
@@ -466,7 +478,7 @@ impl Sentry {
         seats.truncate(rq::MAX_SEATS);
         if seats.is_empty() {
             return Err(format!(
-                "no seat the sentry {} accepts can be asked now: no listed seat this profile reaches, and no live attested seat with a listed measurement (name one with --seat)",
+                "no seat the sentry {} accepts can be asked now: no listed seat this profile reaches, and no live attested seat of a listed image on a listed platform (name one with --seat)",
                 b58(&self.at)
             ));
         }
@@ -566,6 +578,7 @@ impl Sentry {
             check: Some(probe.check()),
             spki_sha256: Some(spki),
             template: Some(template),
+            sealed_to: None,
         })
     }
 
@@ -707,7 +720,15 @@ pub fn checksum_batch(per_response: usize) -> usize {
 /// process for an hour, and its request left to expire ([`crate::finish::sweep`]). The row: `line`
 /// (prose), request, its seat and prover, state, values, the records' outcomes.
 #[allow(clippy::too_many_arguments)]
-pub fn read_checksums(ctx: &Ctx, s: &Sentry, names: &[(String, String)], seats: &[Address], who: &Proving, then: &mut Then<'_>, out: &Out) -> Res<Value> {
+pub fn read_checksums(
+    ctx: &Ctx,
+    s: &Sentry,
+    names: &[(String, String)],
+    seats: &[Address],
+    who: &Proving,
+    then: &mut Then<'_>,
+    out: &Out,
+) -> Res<Value> {
     let mut arts = Vec::new();
     let mut tracks = Vec::new();
     for (k, v) in names {
@@ -916,27 +937,32 @@ fn reading_json(r: &reg::Reading) -> Value {
     json!({
         "request": b58(&r.request), "seat": b58(&r.seat), "prover": b58(&r.submitter), "checksum": hex(&r.checksum),
         "created_ns": r.created, "date": r.date, "slot": r.slot, "yanked": r.yanked,
-        "measurement": r.appraisal.map(|a| hex(&a.measurement)),
+        "image": r.appraisal.map(|a| hex(&a.image)),
+        "platform": r.appraisal.map(|a| hex(&a.platform)),
     })
 }
 
 /// The lists in words and JSON.
 pub fn print_lists(l: &Lists, out: &mut Out) {
     let seats: Vec<String> = l.seats.iter().map(b58).collect();
-    let ms: Vec<String> = l.measurements.iter().map(|m| hex(m)).collect();
+    let images: Vec<String> = l.images.iter().map(|m| hex(m)).collect();
+    let platforms: Vec<String> = l.platforms.iter().map(|m| hex(m)).collect();
     let provers: Vec<String> = l.provers.iter().map(b58).collect();
     out.line(format!("  seats by address: {}", if seats.is_empty() { "none".into() } else { seats.join(" ") }));
-    if !ms.is_empty() {
+    if !images.is_empty() {
         out.line(format!(
-            "  any attested seat running: {} (TCB {}, evaluation >= {})",
-            ms.join(" "),
+            "  any attested seat running an image of {} on a platform of {} (TCB {}, evaluation >= {}, TCB date >= {})",
+            images.join(" "),
+            platforms.join(" "),
             if l.floors.max_status == 0 { "UpToDate" } else { "UpToDate or SWHardeningNeeded" },
-            l.floors.min_tcb_eval
+            l.floors.min_tcb_eval,
+            l.floors.min_tcb_date
         ));
     }
     out.line(format!("  provers: {}", if provers.is_empty() { "anyone (a reading is as good as its seat alone)".into() } else { provers.join(" ") }));
     out.set("seats", seats);
-    out.set("measurements", ms);
+    out.set("images", images);
+    out.set("platforms", platforms);
     out.set("floors", json!({"max_status": l.floors.max_status, "min_tcb_eval": l.floors.min_tcb_eval, "min_tcb_date": l.floors.min_tcb_date}));
     out.set("provers", provers);
 }
@@ -998,7 +1024,7 @@ fn print_artifact(at: &Address, d: &[u8], out: &mut Out) {
 
 /// Which seat served a reading, how it is attested, and its prover: `from seat X (attested M…) by P`.
 fn served(r: &reg::Reading) -> String {
-    let how = r.appraisal.map_or(String::new(), |a| format!(" (attested, measurement {}…)", &hex(&a.measurement)[..12]));
+    let how = r.appraisal.map_or(String::new(), |a| format!(" (attested, image {}… on platform {}…)", &hex(&a.image)[..12], &hex(&a.platform)[..12]));
     format!("from seat {}{how}, proved by {}", b58(&r.seat), b58(&r.submitter))
 }
 

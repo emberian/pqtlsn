@@ -225,7 +225,7 @@ test("live: a bet on a crates.io value, proposed, accepted, read through the dev
     await P.locator("#actions button", { hasText: "Ask the devnet prover" }).click();
     await P.locator("#bet-log .ok", { hasText: "submitted" }).last().waitFor({ timeout: 900000 });
     console.log(await text(P, "#bet-log"));
-    // Anyone settles once the window has closed (150 slots, about a minute).
+    // Anyone settles once the window has closed (at least a minute: 400 slots counted at 150 ms).
     for (let i = 0; i < 30; i++) {
       await P.waitForTimeout(20000);
       await P.reload();
@@ -496,7 +496,7 @@ function fakeDevnet(M, accounts, { onSend = () => {} } = {}) {
 /** A bet of the devnet escrow in bytes: PROPOSED unless `state`, its topic id computed under `base`
  *  (the sol-pqtlsn the escrow that wrote it reads), its terms hash over its terms (`Bet::read`: the
  *  fixed fields, one key, the strike, the name and the neutral lists, which end it). */
-function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base = DEV.sol, state = 0, notBefore = 1_700_000_000 }) {
+function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base = DEV.sol, state = 0, notBefore = 1_700_000_000, provers = [] }) {
   const { S, es } = M;
   const B = S.escrow.bet;
   const name = M.utf8(es.parseUrl(url).host), strike = M.utf8("1");
@@ -504,7 +504,7 @@ function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base
     ACCEPT_DEADLINE_SLOT: SLOT + 10_000, WINDOW_SLOTS: 150, EXPIRY_SLOT: SLOT + 300_000, MAX_SKEW_S: 600, RULE: 1, Q: 1, N_KEYS: 1,
     NAME_ONLY: 0, STRIKE_KIND: 2, STRIKE_LEN: strike.length, QUERY_INDEX: queryIndex, NAME_LEN: name.length, TEMPLATE: es.getTemplate(url).digest,
     SEAT_A: seats[0], SEAT_B: seats[1], QUERY: query }, M);
-  const d = M.cat(fixed, new Uint8Array(32).fill(0x33), strike, name, M.acceptWire({ seats: seats.slice(2) }));
+  const d = M.cat(fixed, new Uint8Array(32).fill(0x33), strike, name, M.acceptWire({ seats: seats.slice(2), provers }));
   const at = (n) => B.fields.find((x) => x.name === n).at;
   d.set(es.topicId(S, es.decodeBet({ owner: DEV.escrow, data: d }, DEV.escrow, S), base), at("TOPIC_ID"));
   d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS)), at("TERMS_HASH"));
@@ -711,20 +711,22 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
   } finally { await browser.close(); }
 });
 
-test("escrow: a seat in a browser tab is asked through a pool prover: one listed seat, that prover named and paid its fee, the tab's link shown; no relay offered", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+test("escrow: a seat in a browser tab is asked through a pool prover: one listed seat, that prover listed first (the bet's other provers after it) and paid its fee, the tab's link shown; no relay offered", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
   const A = freshKeypair(), B = addrOf(48), prover = addrOf(49);
+  // The bet takes neutral evidence from three provers, the pool prover the second of them.
+  const listed = [addrOf(120), prover, addrOf(121)];
   const seats = [addrOf(59), addrOf(60), addrOf(61)];
   const url = "https://api.example.com/v1/price", bet = addrOf(62);
   const query = M.es.encodeQuery(M.L, { pointer: "/data/0/price" });
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [seats[2], seatAccount(M, addrOf(47))],
-    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })]]);
+    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1, provers: listed })]]);
   // CreateRequest makes the request, OPEN, as the program would.
   const chain = fakeDevnet(M, accounts, { onSend: (ixs) => {
     const c = ixs.find((x) => x.program === DEV.sol && x.data[0] === M.L.tags.CREATE_REQUEST);
     if (!c) return;
-    const head = fill({ ...M.L.request_head, magic: M.L.magic.request }, { STATE: M.L.states.OPEN, N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: seats[1], PROVER: prover, DEADLINE_SLOT: SLOT + 3000 }, M);
+    const head = fill({ ...M.L.request_head, magic: M.L.magic.request }, { STATE: M.L.states.OPEN, N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: seats[1], N_PROVERS: 3, PROVERS: M.cat(...[prover, listed[0], listed[2]].map(M.b58decode)), DEADLINE_SLOT: SLOT + 3000 }, M);
     const d = new Uint8Array(head.length + query.length);
     d.set(head);
     d.set(query, head.length);
@@ -769,11 +771,23 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     const field = (name) => { const [o, n] = at(name); return create.data.subarray(o, o + n); };
     const u64 = (b) => new DataView(b.buffer, b.byteOffset, 8).getBigUint64(0, true);
     assert.equal(field("mode")[0], M.L.modes.POOL);
-    assert.equal(M.b58encode(field("prover")), prover, "only the pool prover the tab dials may commit it");
+    // The provers it lists: the pool prover the tab dials first (alone able to commit for the first
+    // PROVER_WINDOW_SLOTS), then the bet's other listed provers as fallbacks, none the bet refuses.
+    const [pAt] = at("n_provers");
+    assert.equal(create.data[pAt], 3);
+    assert.deepEqual([0, 1, 2].map((k) => M.b58encode(create.data.subarray(pAt + 1 + 32 * k, pAt + 33 + 32 * k))), [prover, listed[0], listed[2]], "the pool prover first, the bet's other listed provers after it");
     assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
     assert.equal(u64(field("seat_fee")), M.es.defaultFees(M.L, M.es.getTemplate(url).encoded.length, true).seat, "left blank: the stock seat floor for its template, checked, as the CLI offers it");
-    assert.equal(u64(field("seat_fee")), 82_200_000n, "78 DREGG under the check and 4.2 for its one started KiB");
-    assert.deepEqual(create.accounts.slice(M.L.accounts.CREATE_REQUEST.length - 1), [seats[1]], "the request lists that one seat");
+    // One request that declares no response limit: the program stores the largest, and the floor
+    // prices it (the checked session, one started KiB of template, the records and KiB the largest
+    // limits allow beyond the allowance).
+    const Fs = M.L.fees.SEAT, Fc = M.L.request_consts, KIB = M.L.fees.KIB;
+    const largest = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + BigInt(Fc.LARGEST_RECORDS - M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD)
+      + BigInt(Math.ceil(Fc.MAX_BUFFER / KIB) - M.L.fees.ALLOWANCE_KIB) * BigInt(Fs.PER_RESPONSE_KB);
+    assert.equal(u64(field("seat_fee")), largest, "the checked session, its one started KiB and the largest response limits");
+    assert.deepEqual([field("n_requests")[0], ...field("max_response_records"), ...field("max_response_bytes")], [1, 0, 0, 0, 0, 0, 0], "one request, no limit declared");
+    const listedAt = M.L.accounts.CREATE_REQUEST.filter((n) => !/\(more than one request only\)/.test(n)).length - 1;
+    assert.deepEqual(create.accounts.slice(listedAt), [seats[1]], "the request lists that one seat");
     await page.locator("#bet-log pre", { hasText: `#direct=${reg}` }).waitFor({ timeout: 30000 });
     await page.locator("#bet-log div", { hasText: /: OPEN$/ }).waitFor({ timeout: 30000 });
     assert.deepEqual(errors, []);
@@ -874,9 +888,10 @@ test("watchtower: an attestation the Rust program wrote is shown per entry: the 
     const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
     const row = (crate) => page.locator(`#att-${X.attestation} tr`, { hasText: crate }).innerText();
     const log = await row(`${X.entries[0][0]} ${X.entries[0][1]}`), time = await row(`${X.entries[1][0]} ${X.entries[1][1]}`);
-    assert.match(log, new RegExp(`${short(X.seats[0])} \\(listed\\)[\\s\\S]*${short(X.attested_seat)} \\(an attested seat, by its measurement\\)`), "the seats the entry counted");
+    const machine = M.b58encode(M.unhex(X.attested_machine));
+    assert.match(log, new RegExp(`${short(X.seats[0])} \\(listed\\)[\\s\\S]*${short(machine)} \\(an attested seat, by its image and platform, as its machine\\)`), "the seats the entry counted: a listed one by address, an attested one as its machine");
     assert.match(log, new RegExp(`✓ ${short(X.seats[0])} read this checksum[\\s\\S]*\\(first; listed; proved by ${short(X.prover)}\\)`), "the sentry's first reading");
-    assert.match(log, new RegExp(`✓ ${short(X.attested_seat)} read this checksum[\\s\\S]*\\(latest; attested, running 6d6d6d6d6d6d…; proved by ${short(X.prover)}\\)[^\\n]*yanked when read`), "and its latest");
+    assert.match(log, new RegExp(`✓ ${short(X.attested_seat)} read this checksum[\\s\\S]*\\(latest; attested, image ${X.images[0].slice(0, 12)}… on platform ${X.platforms[0].slice(0, 12)}…, as machine ${X.attested_machine.slice(0, 12)}…; proved by ${short(X.prover)}\\)[^\\n]*yanked when read`), "and its latest");
     assert.match(log, /none listed \(2026-12-10/);
     assert.match(log, /YANKED: its author withdrew/);
     assert.match(time, /listed: \(no flag recorded yet\) \(2026-12-10/);

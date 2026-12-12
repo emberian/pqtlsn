@@ -634,7 +634,8 @@ const TICKET_RECORDS: usize = 64;
 /// application data to the ticket.
 pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherSuite, policy: &FlightPolicy, prg: &mut Prg) -> Result<Ticket> {
     let alg = suite.hash();
-    let crate::plain::Established { cats, sats, rms, certificate_chain, trailing_handshake } = crate::plain::handshake(wire, group, suite, policy, prg)?;
+    let crate::plain::Established { cats, sats, rms, certificate_chain, trailing_handshake } =
+        crate::plain::handshake(wire, group, suite, policy, prg)?;
     let client = RecordKeys::new(suite, &cats);
     let head = format!("HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", policy.server_name);
     wire.send(&client.seal(0, CONTENT_APPLICATION_DATA, head.as_bytes()).map_err(tls)?.encode())?;

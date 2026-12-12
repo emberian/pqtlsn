@@ -105,7 +105,8 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
         Role::Seat => match state {
             // Without the response check NO_ANSWER pays the seat nothing (`sol/program`, `settle`).
             rq::NO_ANSWER if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS == 0 => Chore::Done,
-            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => Chore::Settle,
+            // A sealed answer is concluded by the release itself: settled at once.
+            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::SEALED => Chore::Settle,
             rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
             rq::RELEASED => Chore::Wait,
             // Its release may still be landing until the release window ends; after it, nothing is
@@ -123,7 +124,8 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
             }
         }
         Role::Prover => match state {
-            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => Chore::Settle,
+            // A sealed answer has nothing to open: its release concluded it.
+            rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::SEALED => Chore::Settle,
             rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
             rq::RELEASED => Chore::Open,
             // Unreleased by the end of its release window: reopened before the deadline (its bond
@@ -154,10 +156,12 @@ pub fn settles_from(d: &[u8]) -> Option<u64> {
     }
 }
 
-/// Whether a request in `state` has its outcome (settled or not).
+/// Whether a request in `state` has its outcome (settled or not). A sealed answer ([`rq::SEALED`])
+/// has it at its release: the program never opens it, and only its recipient reads it
+/// ([`crate::unseal`]).
 #[must_use]
 pub const fn concluded(state: u8) -> bool {
-    matches!(state, rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::EXPIRED)
+    matches!(state, rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::EXPIRED | rq::SEALED)
 }
 
 /// The request account at `req`: one the profile's base program made, at the requester and nonce
@@ -179,7 +183,7 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
         let d = request(ctx, req)?;
         match d[rq::STATE] {
             rq::RELEASED => {
-                let budget = crate::open_budget(usize::from(d[rq::N_QUERIES]));
+                let budget = crate::open_budget(d[rq::SUITE], usize::from(d[rq::N_QUERIES]));
                 let l = ctx.chain.send("open", &[ix.open(payer.address(), *req, &d, key_at(&d, rq::BUFFER), budget)], &[payer])?;
                 out.note(l.line());
                 landed.push(l);
@@ -205,12 +209,11 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
 /// measured together in LiteSVM), or the prover's `Settle` and `CloseBuffer`, with room.
 pub const FINISH_ROOM: u32 = 40_000;
 
-/// The bytes of a request of `n_queries` queries an `Open` opens beside [`FINISH_ROOM`], as
-/// `open_budget_after_release` beside the release's room.
+/// The bytes of a request of `n_queries` queries whose session ran `suite` an `Open` opens beside
+/// [`FINISH_ROOM`], as `open_budget_after_release` beside the release's room.
 #[must_use]
-pub fn open_budget_beside_finish(n_queries: usize) -> u32 {
-    let n = n_queries.clamp(1, rq::MAX_QUERIES) as u32;
-    ((crate::OPEN_BUDGET * 89 - FINISH_ROOM) / (72 + 17 * n)) & !63
+pub fn open_budget_beside_finish(suite: u8, n_queries: usize) -> u32 {
+    crate::open_budget_beside(suite, n_queries, FINISH_ROOM)
 }
 
 /// The `Open` budget the rest of the released request at `d` takes, its buffer's records being
@@ -310,20 +313,20 @@ pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish,
         let n = usize::from(d[rq::N_QUERIES]);
         let buffer = key_at(&d, rq::BUFFER);
         let records = ctx.chain.owned("buffer", &buffer, &ctx.base())?;
-        let fits = records.get(rq::BUFFER_RECORDS..).and_then(|r| work_left(&d, r)).is_some_and(|w| w <= open_budget_beside_finish(n));
+        let fits = records.get(rq::BUFFER_RECORDS..).and_then(|r| work_left(&d, r)).is_some_and(|w| w <= open_budget_beside_finish(d[rq::SUITE], n));
         let (settle, requester_token) = settle_ixs(ctx, &me, req, &d, out)?;
         let mine = match finish {
             Finish::Requester => key_at(&d, rq::REQUESTER) == me,
             Finish::Prover => key_at(&d, rq::SUBMITTER) == me,
         };
         if !(fits && mine && settle.len() == 1) {
-            let budget = crate::open_budget(n);
+            let budget = crate::open_budget(d[rq::SUITE], n);
             let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, budget)], &[payer])?;
             out.note(l.line());
             landed.push(l);
             continue;
         }
-        let last = ix.open(me, *req, &d, buffer, open_budget_beside_finish(n));
+        let last = ix.open(me, *req, &d, buffer, open_budget_beside_finish(d[rq::SUITE], n));
         // The conclusion as the last `Open` leaves it (the requester's transaction closes the
         // account and its results account, so they are read from a simulation first).
         let watched: Vec<Address> = [*req].into_iter().chain(ix.results_of(req, &d)).collect();
@@ -332,7 +335,7 @@ pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish,
         let results_d = after.next().flatten().map(|a| a.data).unwrap_or_default();
         let Some(concluded_d) = concluded_d else {
             // It does not conclude with this budget after all: a full `Open`, and look again.
-            let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, crate::open_budget(n))], &[payer])?;
+            let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, crate::open_budget(d[rq::SUITE], n))], &[payer])?;
             out.note(l.line());
             landed.push(l);
             continue;
@@ -469,7 +472,8 @@ fn settle_once(ctx: &Ctx, payer: &Keypair, req: &Address, d: &[u8], close_too: b
         // One transaction if the cluster carries it (decided by its size, before anything is
         // sent; the units of these instructions are far below a transaction's), else the lead
         // first on its own.
-        let fits = crate::net::transaction(&ixs, &[payer], &[0; 32], ctx.chain.priority_fee(), pqtlsn_sol_seat::soltx::CU_MAX, || ctx.chain.v1()).is_ok();
+        let fits =
+            crate::net::transaction(&ixs, &[payer], &[0; 32], ctx.chain.priority_fee(), pqtlsn_sol_seat::soltx::CU_MAX, || ctx.chain.v1()).is_ok();
         if fits {
             what = format!("{lead_what}+{what}");
         } else {
@@ -624,6 +628,17 @@ mod tests {
             d[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
         d
+    }
+
+    /// A sealed answer is concluded by its release: nothing to open, settled at once by its prover
+    /// and its seat, and `settles_from` says now.
+    #[test]
+    fn a_sealed_answer_settles_at_once_and_is_never_opened() {
+        let d = request(rq::SEALED);
+        assert!(concluded(rq::SEALED));
+        assert_eq!(chore(Role::Prover, &ME, Some(&d), 0, false), Chore::Settle);
+        assert_eq!(chore(Role::Seat, &[2; 32], Some(&d), 0, false), Chore::Settle);
+        assert_eq!(settles_from(&d), None);
     }
 
     /// The windows are the program's: a chore is never sent before the program takes it, and every

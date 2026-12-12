@@ -72,6 +72,7 @@ export function stateWords(h, L) {
       }[kind] || `code 0x${c.toString(16)}`;
       return `faulted: the prover committed a response its own check refuses (${what}); the requester gets the prover's fee back`;
     }
+    case S.SEALED: return "sealed: the seat's release opened the computation's commitment to its masked secret and concluded the request; the response is readable by the request's recipient alone, and the chain never read it";
     default: return `state ${h.STATE}`;
   }
 }
@@ -99,10 +100,10 @@ export const PROGRAM_ERRORS = [
   [21, "PAD", "the pad and salt posted at Commit do not open the statement's pad commitment"],
   [22, "IN_USE", "the account to close is still referred to (a request whose buffer is open)"],
   [23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names, or are a HEAD request (no query can be answered from its bodiless response)"],
-  [24, "MODE", "the request's terms do not fit its mode (fees, prover, template buffer, shape)"],
+  [24, "MODE", "the request's terms do not fit its mode (fees, provers, template buffer, shape)"],
   [25, "BUFFER", "a buffer: not the submitter's for this request, a write past its end or into a buffer a Commit or CreateRequest took, at Commit not whole application-data records, at CreateRequest a template buffer of another length or with its head set"],
   [26, "POLICY", "the request's policy: one this program does not know, or a statement the policy does not allow"],
-  [27, "NOT_NAMED", "a Commit by a key the request does not allow (not its requester in self mode, not the prover it names in a pool)"],
+  [27, "NOT_NAMED", "a Commit by a key the request does not allow at its slot (in self mode any key but the requester; in a pool request that lists provers a key it does not list, or a later listed one before the first prover's window has passed); at CreateRequest more than 4 provers, a zero key or one twice"],
   [28, "KEY_USED", "a seat created with, or rotating to, a Jorts key the program accepted before"],
   [29, "BUILDER", "the builders' account is not the build's associated DREGG account, or does not exist or take a transfer"],
   [30, "ATTESTATION", "an attested-seat instruction refused: the quote, the collateral or the binding did not check (the log names why)"],

@@ -58,8 +58,8 @@
 //!   after it whose tag holds under the unchanged key the server sealed against TLS, and it is
 //!   nobody's answer ([`fault::STALE_KEY`], NO_ANSWER).
 
-use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sbf_crypto::aead::{Record, RecordKey};
+use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Query, Splitter};
 use pqtlsn_sol_wire::account::request::{CHECK_TAGS, INCOMPLETE, OVER_LIMIT, SUITE_AES_128_GCM, SUITE_CHACHA20_POLY1305};
 use pqtlsn_wire::check as commit_rule;
@@ -706,9 +706,13 @@ impl OpenState {
         let failed = |v: Verdict| Outcome::Unanswered { code: v.code, query: v.query, response: v.failed - 1, date_unix: v.date, status: v.status };
         if whole >= x.requests {
             return match (v.failed, self.split.error()) {
-                (0, Some(ExtractError::TrailingBytes)) => {
-                    Outcome::Unanswered { code: u32::from(ExtractError::TrailingBytes.code()), query: 0, response: x.requests, date_unix: 0, status: 0 }
-                }
+                (0, Some(ExtractError::TrailingBytes)) => Outcome::Unanswered {
+                    code: u32::from(ExtractError::TrailingBytes.code()),
+                    query: 0,
+                    response: x.requests,
+                    date_unix: 0,
+                    status: 0,
+                },
                 (0, _) => Outcome::Fulfilled { date_unix: v.date0 },
                 _ => failed(v),
             };

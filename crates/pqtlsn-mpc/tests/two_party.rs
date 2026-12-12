@@ -353,3 +353,72 @@ fn a_server_that_closes_after_two_of_four_ends_the_read_cleanly() {
     assert!(n.response_close_notify);
     assert_eq!(completeness_each(&n.response_plaintext, &["GET"; 4]).unwrap(), [Completeness::Complete; 2]);
 }
+
+/// One checked deferred session (`tags+close`) against the stand-in answering in `shape`: the
+/// session's result, the records the ledger committed, the AND gates the prover evaluated and the
+/// response phase's rounds.
+fn checked_session(
+    engine: pqtlsn_mpc::session::Engine,
+    shape: common::server::Shape<'static>,
+    context: [u8; 32],
+) -> (pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>, Option<Vec<Vec<u8>>>, u64, u64) {
+    use pqtlsn_mpc::release::Ledger;
+    use pqtlsn_mpc::session::ResponseCheck;
+    let ledger = Ledger::new(std::time::Duration::from_secs(60));
+    ledger.open(context);
+    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    cfg.engine = engine;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.context = context;
+    cfg.response_check = ResponseCheck::TagsAndClose;
+    let (pki, policy) = test_pki();
+    let mut s = Session::unprepared(cfg, policy).unwrap();
+    s.parties[0].set_deferred_prover(ledger.prover());
+    s.parties[1].set_deferred_seat(ledger.seat());
+    s.prepare().unwrap();
+    let (r, _) = common::run_shaped(&mut s, pki, ServerFault::None, shape, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]);
+    let committed = ledger.entry(&context).and_then(|e| e.commitment).map(|c| c.1);
+    let rounds = s.phases.iter().find(|p| p.name == "response").map_or(0, |p| p.traffic.rounds);
+    (r, committed, s.parties[0].party.pre.evaluated_ands, rounds)
+}
+
+/// Server `KeyUpdate` (BATCH_BUILD section 5), the session's part: a stand-in server that updates
+/// its keys halfway through its answer (`Shape::Updated`: the update alone in its record, the rest
+/// and `close_notify` under the next generation) is checked under `tags+close` (the check opens the
+/// update's bit, derives `SATS_1` and its keys in the computation, and reads the rest from sequence
+/// number 0), the prover commits all five records, and they decrypt from the released `SATS_0` to
+/// the server's answer. The control: the same server sealing the rest under the old key, numbered
+/// on (`stale`, the attack of `sol/program/src/open.rs`'s module doc): the check fails the record
+/// after the update, the prover commits nothing. The AND gates and rounds of each, beside the same
+/// answer in one record with no update.
+#[test]
+fn a_checked_session_follows_a_server_key_update_and_commits_the_answer() {
+    use common::server::Shape;
+    use pqtlsn_mpc::session::Engine;
+    let _g = serial();
+    let http = RESPONSE;
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        let (r, committed, plain_ands, plain_rounds) = checked_session(engine, Shape::Bytes(http), [0x51; 32]);
+        r.unwrap_or_else(|e| panic!("{engine:?}, no update: {e:?}"));
+        assert_eq!(committed.map(|c| c.len()), Some(3));
+        let updated = Shape::Updated { http, split: http.len() / 2, stale: false };
+        let (r, committed, ands, rounds) = checked_session(engine, updated, [0x52; 32]);
+        let n = r.unwrap_or_else(|e| panic!("{engine:?}: {e:?}"));
+        let committed = committed.expect("committed");
+        assert_eq!(committed.len(), 5, "{engine:?}: a ticket, the first half, the KeyUpdate, the rest, close_notify");
+        assert_eq!(committed[2].len(), 27, "the KeyUpdate alone in its record");
+        assert_eq!(n.response_records, committed);
+        let opened =
+            pqtlsn_mpc::notarize::decrypt_response(CipherSuite::ChaCha20Poly1305Sha256, &n.release.server_application_traffic_secret, &committed)
+                .unwrap();
+        assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
+        println!(
+            "KEYUPDATE {engine:?}: no update {plain_ands} AND, response phase {plain_rounds} rounds; one update {ands} AND (+{}), {rounds} rounds",
+            ands - plain_ands
+        );
+        let stale = Shape::Updated { http, split: http.len() / 2, stale: true };
+        let (r, committed, _, _) = checked_session(engine, stale, [0x53; 32]);
+        assert!(r.is_err(), "{engine:?}: the prover committed a stream the check refuses");
+        assert_eq!(committed, None, "{engine:?}: nothing committed");
+    }
+}

@@ -49,6 +49,8 @@ fn the_checks_preprocessing_is_within_what_a_seat_admits_for_it() {
         cfg.engine = engine;
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         cfg.max_request_len = REQUEST.len();
+        // The response: three records, and the one that would cross a limit of three.
+        cfg.max_response_records = 3;
         let off = Config { context: [1; 32], response_check: ResponseCheck::Off, ..cfg };
         let on = Config { context: [2; 32], response_check: ResponseCheck::TagsAndClose, ..cfg };
         let (p_off, k_off) = heap(off);

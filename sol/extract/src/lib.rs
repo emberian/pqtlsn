@@ -44,11 +44,11 @@ mod split;
 
 pub use date::{parse_imf_fixdate, IMF_FIXDATE_LEN};
 pub use error::Error;
-pub use split::Splitter;
 pub use query::{
     Query, Seg, EXTRACT_EACH, EXTRACT_JSON, EXTRACT_RANGE, SEG_EACH, SEG_INDEX, SEG_KEY, TYPE_BOOL, TYPE_LIST, TYPE_NULL, TYPE_NUMBER, TYPE_RAW,
     TYPE_STRING,
 };
+pub use split::Splitter;
 
 /// Longest required `Content-Type` prefix.
 pub const MAX_CTYPE: usize = 48;

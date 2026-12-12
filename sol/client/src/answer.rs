@@ -117,6 +117,11 @@ pub struct Question {
     /// The template digest the caller expects (a keeper rebuilding a request it read from an
     /// account): refused, naming both, if this request's differs.
     pub template: Option<[u8; 32]>,
+    /// A sealed answer's recipient (an Ed25519 public key: a Solana address): the prover seals its
+    /// pad to it, the program never reads the response, and only the recipient unseals it
+    /// (`pqtlsn-sol unseal`). `None`: the answer is public. Self-proving only
+    /// ([`policy::Rule::PoolSealed`]).
+    pub sealed_to: Option<Address>,
 }
 
 impl Question {
@@ -132,6 +137,7 @@ impl Question {
             check,
             prover_pay: if self.pool.as_ref().is_some_and(|p| p.pay_on_match) { ProverPay::OnMatch } else { ProverPay::OnAnswer },
             engines: Engines::default_for(mode),
+            answer: if self.sealed_to.is_some() { policy::Answer::Sealed } else { policy::Answer::Public },
         }
     }
 
@@ -173,6 +179,38 @@ impl Question {
 /// What a user agrees to before a command creates a request of a URL they chose (`ask`, `request
 /// create`).
 pub const PUBLIC_RESPONSE: &str = "The whole response becomes public on-chain when the seat releases. Continue?";
+
+/// What a user agrees to before a command creates a sealed request (`--sealed-to`).
+pub const SEALED_RESPONSE: &str = "The response is sealed: only the recipient's key opens it (`pqtlsn-sol unseal`), not the seat and not the public, and the program never reads it, so no consumer reads an answer on-chain. The pad is sealed to the recipient with X25519, the one classical step: whoever later breaks Curve25519 opens a recorded sealed answer. Continue?";
+
+impl Question {
+    /// What a user agrees to before this question's request is created: [`PUBLIC_RESPONSE`], or
+    /// [`SEALED_RESPONSE`] for a sealed one.
+    #[must_use]
+    pub const fn confirmation(&self) -> &'static str {
+        if self.sealed_to.is_some() {
+            SEALED_RESPONSE
+        } else {
+            PUBLIC_RESPONSE
+        }
+    }
+}
+
+/// `--sealed-to`'s check, before anything is signed: a sealed answer is self-proving
+/// ([`policy::Rule::PoolSealed`]), and its recipient must be an Ed25519 key a secret opens (on the
+/// curve, in the prime-order subgroup), or the pad sealed to it is lost.
+pub fn check_sealed_to(recipient: &Address, pool: bool) -> Res<()> {
+    if pool {
+        return Err(format!("--sealed-to: {}", policy::Rule::PoolSealed.why()));
+    }
+    if pqtlsn_crypto::sealed::ed25519_public_to_x25519(recipient).is_none() {
+        return Err(format!(
+            "--sealed-to {}: not an Ed25519 public key any secret key has (off the curve, of small order, or outside the prime-order subgroup): a pad sealed to it would be lost",
+            b58(recipient)
+        ));
+    }
+    Ok(())
+}
 
 /// The SHA-256 of the key (SPKI) the server of the `https://` URL `url` presents now, its chain
 /// checked under the profile's server roots ([`server_roots`]) as the session's will be.
@@ -224,7 +262,11 @@ pub const CHAIN_SUITES: [pqtlsn_crypto::tls13::CipherSuite; 2] =
     [pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256, pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256];
 
 /// [`notarize::clear_send`] under the first of [`CHAIN_SUITES`] the server completes, and that suite.
-fn clear_send_chain(url: &notarize::HttpsUrl, list: &[pqtlsn_mpc::notarize::Request], roots: &[Vec<u8>]) -> Res<(pqtlsn_mpc::notarize::Notarized, pqtlsn_wire::table::Suite)> {
+fn clear_send_chain(
+    url: &notarize::HttpsUrl,
+    list: &[pqtlsn_mpc::notarize::Request],
+    roots: &[Vec<u8>],
+) -> Res<(pqtlsn_mpc::notarize::Notarized, pqtlsn_wire::table::Suite)> {
     use pqtlsn_crypto::tls13::NamedGroup;
     let mut errors = Vec::new();
     for suite in CHAIN_SUITES {
@@ -428,6 +470,9 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         return Err(format!("a request lists 1 to {} seats, not {}", rq::MAX_SEATS, q.seats.len()));
     }
     let (encoded, template) = q.template()?;
+    if let Some(r) = &q.sealed_to {
+        check_sealed_to(r, q.pool.is_some())?;
+    }
     // A pool prover reads the requests' bytes from the template buffer; a self-proving one has
     // them.
     let template_len = if q.pool.is_some() { encoded.len() } else { 0 };
@@ -537,6 +582,8 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         prover_pay: policy.prover_pay as u8,
         check: check as u8,
         engines: policy.engines as u8,
+        answer: policy.answer as u8,
+        recipient: q.sealed_to.unwrap_or([0; 32]),
         n_requests,
         max_response_records: limits.records,
         max_response_bytes: limits.bytes,
@@ -866,6 +913,9 @@ impl Answer {
     pub fn line(&self) -> String {
         match self.value() {
             Some(v) => format!("answer {v} (slot {})", self.slot),
+            None if self.state == rq::SEALED => {
+                format!("sealed: its recipient reads it with `pqtlsn-sol unseal {} --keypair <its keypair>`", b58(&self.request))
+            }
             None => format!("no answer: {}", self.state_name),
         }
     }
@@ -955,9 +1005,10 @@ pub fn awaited(ctx: &Ctx, request: &Address, out: &Out) -> Res<Option<Answer>> {
             rq::OPEN if slot >= deadline || rq::all_struck(&d) => {
                 return Err(format!("request {}: not answered by its deadline {deadline}; it expires at its settlement", b58(request)))
             }
-            rq::OPEN if u32_at(&d, rq::ATTEMPT) == 0
-                && rq::provers(&d).is_some_and(|p| p.len() <= 1)
-                && slot >= u64_at(&d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS) =>
+            rq::OPEN
+                if u32_at(&d, rq::ATTEMPT) == 0
+                    && rq::provers(&d).is_some_and(|p| p.len() <= 1)
+                    && slot >= u64_at(&d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS) =>
             {
                 return Ok(None)
             }
@@ -1047,8 +1098,9 @@ impl Outcome {
     }
 }
 
-/// How long [`finalized_open`] waits for the cluster to finalize a request's creation (finality is
-/// about 32 slots, some 13 s).
+/// How long [`finalized_open`] waits for the cluster to finalize a request's creation: finalized
+/// trails the newest slot by 0 to 2 slots on the clusters measured, and by at most
+/// `timing::FINALITY_SLOTS` (32 slots, 19.2 s at the slowest slot) as the windows budget it.
 const FINALIZE_WAIT: Duration = Duration::from_secs(90);
 
 /// The request `request` as a seat will read it: at `finalized`, the only commitment a seat reads,
@@ -1278,7 +1330,14 @@ fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, 
 /// something kept it out, and it may land until the release end; without, an error while the
 /// release may still land. An error once the deadline came first (the request then expires at its
 /// settlement), or if the cluster's slots stop for longer than the seat's whole hold.
-fn released(ctx: &Ctx, payer: &Keypair, request: &Address, patient: bool, finishing: Option<finish::Finish>, out: &Out) -> Res<Option<finish::Opened>> {
+fn released(
+    ctx: &Ctx,
+    payer: &Keypair,
+    request: &Address,
+    patient: bool,
+    finishing: Option<finish::Finish>,
+    out: &Out,
+) -> Res<Option<finish::Opened>> {
     let start = Instant::now();
     let mut said = false;
     loop {
@@ -1530,7 +1589,15 @@ mod tests {
     /// at most the largest limits. A list is kept alive only when every request was answered whole.
     #[test]
     fn the_probe_sets_the_declared_limits() {
-        let p = Probe { suite: pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256, spki: [0; 32], close_notify: true, requests: 1, responses: 1, records: 3, bytes: 3_028 };
+        let p = Probe {
+            suite: pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256,
+            spki: [0; 32],
+            close_notify: true,
+            requests: 1,
+            responses: 1,
+            records: 3,
+            bytes: 3_028,
+        };
         assert_eq!(p.limits(), Limits { records: 5, bytes: 5 * 1024 }, "4,542 B is five started KiB");
         let two = Probe { requests: 2, responses: 2, records: 6, bytes: 6_056, ..p };
         assert_eq!(two.limits_for(4), Limits { records: 14, bytes: 18 * 1024 });
@@ -1569,6 +1636,6 @@ mod tests {
         assert_eq!(REQUEST_SLOTS, timing::lasting(timing::REQUEST_GAP_MS));
         assert_eq!(pqtlsn_mpc::Timing::default().request_gap.as_millis(), u128::from(timing::REQUEST_GAP_MS), "the driver's own gap");
         let d = deadline_slots(1, 5 * 1024);
-        assert_eq!((d, d * 215 / 1000 / 60), (8_361, 29), "slots, and minutes at 215 ms");
+        assert_eq!((d, d * 215 / 1000 / 60), (8_037, 28), "slots, and whole minutes at 215 ms");
     }
 }

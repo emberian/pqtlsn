@@ -45,7 +45,9 @@ pub mod err {
     pub const LEAF_USED: u32 = 6;
     // 7 retired (a second release by a seat: the release concludes the request).
     // 8 retired (a reconstruction naming other than `t` shares).
-    /// The seat's masked secret, xor the posted pad, is not the secret the statement commits to.
+    /// The seat's masked secret, xor the posted pad, is not the secret the statement commits to;
+    /// for a sealed request, it does not open the statement's masked-secret commitment
+    /// (`account::request::MASKED_COMMIT`).
     pub const SATS: u32 = 9;
     /// `Open` past the conclusion, or over records `Commit` would not have taken (unreachable for a
     /// committed buffer: see `open::OpenState::open`).
@@ -69,8 +71,8 @@ pub mod err {
     /// are a `HEAD` request, which no query can be answered from.
     pub const TEMPLATE: u32 = 23;
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a listed
-    /// prover or a prover paid only on a match; a pool request with a shape other than joint, or
-    /// allowing the asymmetric engine).
+    /// prover or a prover paid only on a match; a pool request with a shape other than joint,
+    /// allowing the asymmetric engine, or sealed).
     pub const MODE: u32 = 24;
     /// A buffer: not one derived for its maker and the request (the response buffer, or for
     /// `Write` and `CreateRequest` the template buffer), not the program's, a write past its end or
@@ -244,7 +246,14 @@ fn create_pda(id: &Address, payer: &AccountView, target: &AccountView, seeds: &[
 /// Create the PDA `target` of `seeds` at its canonical bump, searched for here (for an account
 /// whose seeds must give one address only: a record readers find by deriving it), owned by
 /// `owner`, with `len` bytes; returns the bump.
-fn create_canonical(id: &Address, payer: &AccountView, target: &AccountView, seeds: &[&[u8]], len: usize, owner: &Address) -> Result<u8, ProgramError> {
+fn create_canonical(
+    id: &Address,
+    payer: &AccountView,
+    target: &AccountView,
+    seeds: &[&[u8]],
+    len: usize,
+    owner: &Address,
+) -> Result<u8, ProgramError> {
     let (addr, bump) = Address::find_program_address(seeds, id);
     if target.address() != &addr {
         return Err(ProgramError::InvalidSeeds);
@@ -571,8 +580,14 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     };
     match policy::request(&policy) {
         Ok(()) => {}
-        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolTail | policy::Rule::PoolAnyEngine) => return Err(e(err::MODE)),
+        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolTail | policy::Rule::PoolAnyEngine | policy::Rule::PoolSealed) => {
+            return Err(e(err::MODE))
+        }
         Err(_) => return Err(e(err::POLICY)),
+    }
+    // A sealed request names the recipient its pad is sealed to; a public one names none.
+    if !c.recipient_fits() {
+        return Err(e(err::POLICY));
     }
     // The mode's parameters. The requester as its own prover: nobody to pay or name, nobody to
     // exclude.
@@ -679,6 +694,8 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     r[rq::PROVER_PAY] = c.prover_pay;
     r[rq::CHECK] = c.check;
     r[rq::ENGINES] = c.engines;
+    r[rq::ANSWER] = c.answer;
+    wr(&mut r, rq::RECIPIENT, &c.recipient)?;
     r[rq::STATE] = rq::OPEN;
     wr(&mut r, rq::PAYER, payer.address().as_ref())?;
     wr(&mut r, rq::URL_LEN, &(c.url.len() as u16).to_le_bytes())?;
@@ -739,7 +756,12 @@ fn check_statement<'s>(
     unix: i64,
 ) -> Result<(&'s Shared, [u8; 32]), ProgramError> {
     let bad = || e(err::STATEMENT);
-    let Statement::Shared(sh @ Shared { release: Release::Deferred { pad_commit }, .. }) = s else {
+    // Deferred (the pad posted) or sealed (the masked secret committed): which one the request's
+    // answer takes is the policy's (`policy::Rule::AnswerRelease`, below).
+    let Statement::Shared(
+        sh @ Shared { release: Release::Deferred { pad_commit: release_commit } | Release::Sealed { masked_commit: release_commit }, .. },
+    ) = s
+    else {
         return Err(bad());
     };
     // The session signed this request's context: this program, the cluster the seat's owner
@@ -764,7 +786,8 @@ fn check_statement<'s>(
         }
         let about_the_policy = match refusal {
             Refusal::Sol(rule) => {
-                matches!(rule, policy::Rule::ShapeMismatch | policy::Rule::CheckNotRun | policy::Rule::PoolSuite) || matches!(rule.at(), policy::At::Create)
+                matches!(rule, policy::Rule::ShapeMismatch | policy::Rule::CheckNotRun | policy::Rule::PoolSuite | policy::Rule::AnswerRelease)
+                    || matches!(rule.at(), policy::At::Create)
             }
             Refusal::Notary(rule) => matches!(rule, table::Rule::CheckAsksServer),
         };
@@ -779,7 +802,7 @@ fn check_statement<'s>(
     if unix.abs_diff(t) > rq::STATEMENT_SKEW {
         return Err(e(err::STALE));
     }
-    Ok((sh, *pad_commit))
+    Ok((sh, *release_commit))
 }
 
 /// The buffer `submitter` uploads for request `req` into: the account at
@@ -834,7 +857,9 @@ fn derived(id: &Address, maker: &Address, seed: &[u8; 32], a: &AccountView) -> P
 ///    (`pqtlsn_sol_wire::attest::attested_answer`);
 /// 4. the statement is this request's, for this submitter and seat, of an engine the request
 ///    allows ([`check_statement`]: [`err::STATEMENT`], [`err::POLICY`], [`err::ENGINE`],
-///    [`err::STALE`]), and `pad`, `salt` open its pad commitment ([`err::PAD`]);
+///    [`err::STALE`]), and `pad`, `salt` open its pad commitment ([`err::PAD`]); a sealed request
+///    ([`rq::ANSWER_SEALED`]) takes a sealed statement instead, and its data carries the pad sealed
+///    to the recipient ([`rq::SEALED_PAD`], not read) in the pad and salt's place;
 /// 5. the buffer is the submitter's for this request ([`own_buffer`]), its head zero, its length
 ///    an endorsement and at most the request's byte limit ([`rq::MAX_RESPONSE_BYTES`]) and one
 ///    record ([`rq::MAX_RECORD`]) of records that tile, within the request's limits or crossing one
@@ -858,6 +883,9 @@ fn derived(id: &Address, maker: &Address, seed: &[u8; 32], a: &AccountView) -> P
 /// head names the request, and a request that takes a bond ([`rq::bond`] not zero) takes it from
 /// `prover_token`, a DREGG account the submitter signs for.
 ///
+/// A sealed request's pad is never public: the program keeps the statement's masked-secret
+/// commitment ([`rq::MASKED_COMMIT`]) for `Release`, and the box the recipient alone opens.
+///
 /// The pad is public only here, with `R` in the same instruction: the seat holds `SATS_0 xor pad`,
 /// so with the pad public before `R` is fixed the seat would hold the secret and could seal records
 /// of its own for a party on the prover's path. A `Commit` that is included but fails publishes
@@ -875,20 +903,22 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     };
     signer(submitter)?;
     load_request(id, req)?;
-    if d.len() != SHARED_LEN + 96 {
+    // A public request's prover posts its pad and salt; a sealed one's posts its pad sealed to the
+    // recipient, which the program stores and never reads.
+    let sealed = req.try_borrow()?[rq::ANSWER] == rq::ANSWER_SEALED;
+    if d.len() != if sealed { ix::COMMIT_SEALED_LEN - 1 } else { ix::COMMIT_LEN - 1 } {
         return Err(BAD);
     }
     let (bytes, rest) = d.split_at(SHARED_LEN);
-    let pad: [u8; 32] = ix_arr(rest, 0)?;
-    let salt: [u8; 32] = ix_arr(rest, 32)?;
-    let want: [u8; 32] = ix_arr(rest, 64)?;
+    let (opening, r_bytes) = rest.split_at(rest.len() - 32);
+    let want: [u8; 32] = ix_arr(r_bytes, 0)?;
     let s = Statement::from_bytes(bytes).map_err(|_| e(err::STATEMENT))?;
     let (slot, unix) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
     let seat_addr = Address::new_from_array(*seat.address().as_array());
     // What the seat's endorsement names and the request records: Keccak-256 of the statement.
     let statement_digest = SolKeccak.hash(bytes);
-    let (sh, bond, instance, attempt, deadline, max_records, max_bytes) = {
+    let (sh, release_commit, bond, instance, attempt, deadline, max_records, max_bytes) = {
         let r = req.try_borrow()?;
         if r[rq::STATE] != rq::OPEN {
             return Err(e(err::WRONG_STATE));
@@ -912,16 +942,30 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if rd_u32(&s_data, st::ATTESTED_UNTIL)? != 0 {
             attest::check_record(id, record, &seat_addr)?;
         }
-        let (sh, pad_commit) = check_statement(id, &req_addr, &r, submitter.address(), &seat_addr, &s_data, &s, unix)?;
-        if digest::pad_commitment(&SolKeccak, &pad, &salt) != pad_commit {
-            return Err(e(err::PAD));
+        // The statement's release commitment: the pad commitment, which the posted pad and salt
+        // open, or (sealed) the masked-secret commitment, which `Release` checks.
+        let (sh, release_commit) = check_statement(id, &req_addr, &r, submitter.address(), &seat_addr, &s_data, &s, unix)?;
+        if !sealed {
+            let (pad, salt): ([u8; 32], [u8; 32]) = (ix_arr(opening, 0)?, ix_arr(opening, 32)?);
+            if digest::pad_commitment(&SolKeccak, &pad, &salt) != release_commit {
+                return Err(e(err::PAD));
+            }
         }
         let bond = rq::bond(&r).ok_or(STATE)?;
         if let (true, Some((_, escrow, ..))) = (bond != 0, &bonding) {
             check_escrow_at(id, &req_addr, &r, escrow)?;
         }
         let max_records = u32::from(u16::from_le_bytes(arr(&r, rq::MAX_RESPONSE_RECORDS)?));
-        (sh, bond, rd_u64(&r, rq::CREATED_SLOT)?, rd_u32(&r, rq::ATTEMPT)?, rd_u64(&r, rq::DEADLINE_SLOT)?, max_records, rd_u32(&r, rq::MAX_RESPONSE_BYTES)?)
+        (
+            sh,
+            release_commit,
+            bond,
+            rd_u64(&r, rq::CREATED_SLOT)?,
+            rd_u32(&r, rq::ATTEMPT)?,
+            rd_u64(&r, rq::DEADLINE_SLOT)?,
+            max_records,
+            rd_u32(&r, rq::MAX_RESPONSE_BYTES)?,
+        )
     };
     // The buffer: the submitter's, untaken, an endorsement then whole records hashing to `R`, at
     // most the request's byte limit and the one record that may cross it.
@@ -993,7 +1037,12 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         wr(&mut r, rq::RESP_COMMIT, &want)?;
         wr(&mut r, rq::N_RECORDS, &n_records.to_le_bytes())?;
-        wr(&mut r, rq::PAD, &pad)?;
+        if sealed {
+            wr(&mut r, rq::MASKED_COMMIT, &release_commit)?;
+            wr(&mut r, rq::SEALED_PAD, opening)?;
+        } else {
+            wr(&mut r, rq::PAD, &opening[..32])?;
+        }
         wr(&mut r, rq::RELEASE_LOCK, &lock)?;
         wr(&mut r, rq::COMMIT_BY, &commit_by.to_le_bytes())?;
         wr(&mut r, rq::BUFFER, buffer.address().as_ref())?;
@@ -1061,9 +1110,12 @@ fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
 /// took the endorsement only if the key outlives the window; an owner that ends it early silences
 /// its own seat), and only if the token opens the lock ([`err::LOCK`]) and the
 /// masked secret xor the pad the prover posted is the secret the statement commits to
-/// ([`err::SATS`]): the request is then released, and its open state keyed. A release that is
-/// neither lands nothing, and the request reopens ([`reopen`]) or expires unreleased. The seat
-/// account is only read.
+/// ([`err::SATS`]): the request is then released, and its open state keyed. A sealed request
+/// ([`rq::ANSWER_SEALED`]) has no pad on-chain: its release is taken only if the masked secret
+/// opens the statement's masked-secret commitment ([`rq::MASKED_COMMIT`], [`err::SATS`]), is kept
+/// ([`rq::MASKED`]) and concludes the request [`rq::SEALED`] (logged as its conclusion), which
+/// `Settle` pays at once; nothing is opened. A release that is neither lands nothing, and the
+/// request reopens ([`reopen`]) or expires unreleased. The seat account is only read.
 fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
@@ -1075,6 +1127,7 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let masked: [u8; MASKED_LEN] = ix_arr(d, 0)?;
     let token: [u8; TOKEN_LEN] = ix_arr(d, MASKED_LEN)?;
     let (slot, _) = chain::clock()?;
+    let req_addr = Address::new_from_array(*req.address().as_array());
     let mut r = req.try_borrow_mut()?;
     if r[rq::STATE] != rq::COMMITTED {
         return Err(e(err::WRONG_STATE));
@@ -1086,6 +1139,17 @@ fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     seat_live(&seat.try_borrow()?, slot)?;
     if release::lock(&SolKeccak, &token) != arr::<32>(&r, rq::RELEASE_LOCK)? {
         return Err(e(err::LOCK));
+    }
+    // A sealed request: the masked secret opens the computation's commitment to it, and that
+    // concludes it. Nothing is opened: the pad is the recipient's, sealed at `Commit`.
+    if r[rq::ANSWER] == rq::ANSWER_SEALED {
+        if !release::opens_masked(&SolKeccak, &masked, &arr(&r, rq::MASKED_COMMIT)?) {
+            return Err(e(err::SATS));
+        }
+        wr(&mut r, rq::MASKED, &masked)?;
+        r[rq::STATE] = rq::SEALED;
+        wr(&mut r, rq::RESULT_SLOT, &slot.to_le_bytes())?;
+        return request_event(event::CONCLUDED, &req_addr, &r, slot);
     }
     let secret = release::open(&SolKeccak, &masked, &arr(&r, rq::PAD)?, &arr(&r, rq::SATS_COMMIT)?).ok_or(e(err::SATS))?;
     r[rq::STATE] = rq::RELEASED;
@@ -1219,7 +1283,9 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let Tail { head, mut readers, open, rows, entries } = tail_mut(&mut r)?;
         let results: &mut [u8] = res.as_deref_mut().unwrap_or(&mut []);
         let progress = open
-            .open(&SolSha, &mut readers, &b[rq::BUFFER_RECORDS..], n_records, budget, check, over, |p| put(head, rows, entries, results, n_queries, p))
+            .open(&SolSha, &mut readers, &b[rq::BUFFER_RECORDS..], n_records, budget, check, over, |p| {
+                put(head, rows, entries, results, n_queries, p)
+            })
             .map_err(open_err)?;
         (progress, open.responses())
     };
@@ -1470,7 +1536,8 @@ fn silent_event(req: &Address, seat: &Address) {
 }
 
 /// A buffer's rent back to the key that made it (see `ix::CLOSE_BUFFER`). The request's own buffer
-/// (the one its `Commit` took) waits for settlement. A buffer the request does not hold (its head
+/// (the one its `Commit` took) waits for settlement; a sealed request's, closed by anyone but its
+/// maker, for [`rq::CLOSE_GRACE`] past it too, so its recipient can read the records. A buffer the request does not hold (its head
 /// zero, or the request's after `Reopen` ended its attempt) closes at once, by anyone once its
 /// request is no longer open (committed with another buffer, expired, or gone), and by its maker
 /// alone (`submitter` signing) while the request is open: a stranger cannot destroy a prover's
@@ -1504,6 +1571,15 @@ fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         if r[rq::BUFFER..rq::BUFFER + 32] == *buffer.address().as_array() {
             if r[rq::SETTLED] == 0 || rd_u32(&r, rq::BUFFER_LEN)? == 0 {
                 return Err(e(err::WRONG_STATE));
+            }
+            // A sealed request's records are its recipient's to read, and the program never
+            // opened them: a stranger closes them only after the close grace past settlement,
+            // as it closes the request ([`close_request`]); their maker at once.
+            if r[rq::ANSWER] == rq::ANSWER_SEALED && !submitter.is_signer() {
+                let (slot, _) = chain::clock()?;
+                if slot <= rd_u64(&r, rq::SETTLE_SLOT)?.saturating_add(rq::CLOSE_GRACE) {
+                    return Err(e(err::TOO_EARLY));
+                }
             }
             wr(&mut r, rq::BUFFER_LEN, &0u32.to_le_bytes())?;
         } else if r[rq::STATE] == rq::OPEN && r[rq::SETTLED] == 0 && !submitter.is_signer() {
@@ -1640,6 +1716,8 @@ fn reopen(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             (rq::SEAT_LINK_KEY, 32),
             (rq::APPRAISAL, wa::appraisal::LEN),
             (rq::PAD, 32),
+            (rq::MASKED_COMMIT, 32),
+            (rq::SEALED_PAD, rq::SEALED_PAD_LEN),
             (rq::BUFFER, 32),
             (rq::RELEASE_LOCK, 32),
             (rq::COMMIT_BY, 8),

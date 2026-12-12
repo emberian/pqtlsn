@@ -146,17 +146,18 @@ No page error and no console error but devnet's HTTP 429s.
 
 ## Where a page names an attested seat
 
-No page offers an attested seat yet: there is no mainnet deployment and no published measurement
-(`seat/image/RELEASES.json` lists none). When one does (`docs/RUNNING_AN_ATTESTED_SEAT.md`), the page that offers it, or a consumer that accepts it, says these
+No page offers an attested seat yet: there is no mainnet deployment and no published mainnet image
+(`seat/image/RELEASES.json` lists devnet images only). When one does (`docs/RUNNING_AN_ATTESTED_SEAT.md`), the page that offers it, or a consumer that accepts it, says these
 beside the seat's address, in the page's own text and not behind a link:
 
 - **What was checked, and by whom.** The program checked Intel's signatures over the seat's quote, Intel's
   revocation lists and TCB data as posted, that the TD is not a debug TD, and that the quote binds this
-  program, this cluster and the seat's keys. It recorded the measurement and did not judge it: the page (or
-  the consumer program it calls) accepts the measurements on a list, shown with the commit each was built
-  from (`seat/image/RELEASES.json`) and the command that rebuilds it (`seat/image/verify.sh`).
-- **What was not.** Where the machine is and who can touch it (physical access forges quotes: the list names
-  the cloud and machine type a measurement belongs to, and that still trusts the cloud); that the seat's one
+  program, this cluster and the seat's keys. It recorded the image and the platform and did not judge them: the page
+  (or the consumer program it calls) accepts the images and platforms on its lists, each image shown with the commit
+  it was built from (`seat/image/RELEASES.json`) and the command that rebuilds it (`seat/image/verify.sh`), each
+  platform with its machine type and firmware build and the evidence that shows them (`pqtlsn-sol measurements check`).
+- **What was not.** Where the machine is and who can touch it (physical access forges quotes: a platform
+  names the cloud's firmware and machine type, and that still trusts the cloud); that the seat's one
   RPC provider tells it the truth about the chain; Intel's own keys and judgement.
 - **Admission is classical.** It rests on Intel's ECDSA P-256 signatures, which are not post-quantum and which
   the NSA has retired for its own systems. What the seat signs afterwards (ML-DSA-87, Jorts) is post-quantum.
@@ -194,7 +195,7 @@ The page opens a chain-ordered session on devnet unless the address names a rela
   Release (its masked secret and the release token) in a transaction your key signs. The token and
   the masked secret are journaled in the page's storage before the endorsement leaves
   (`RUNNING_A_SEAT.md`, "The release journal"): a tab closed before a session's release end (its
-  commit-by slot plus 600 slots, about four minutes) releases it when the page is opened again in time;
+  commit-by slot plus `RELEASE_WINDOW_SLOTS`, 1,632 slots, at least four minutes) releases it when the page is opened again in time;
   a commitment it does not release by then is, under the authenticated engine, logged against the
   tab's seat, which is struck from that request when it reopens. "Close seat" closes it whenever its owner chooses: the account closes and its whole rent comes back (no seat is made at that address again: its first key's record stays); a request it serves afterwards is never released and expires, and releases made before still settle to the owner each request recorded at `Commit`
   (`sol/program/src/process.rs`, `close_seat`). The seat's keys live in the tab's memory and are gone when it closes.

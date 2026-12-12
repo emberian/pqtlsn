@@ -67,6 +67,21 @@ impl ConsumerIx {
         Instruction { program: self.program, accounts, data: vec![3u8] }
     }
 
+    /// The upgrade authority's `InitAttested` (`set` false) or `SetAttested` (`set` true) of the
+    /// policy `want`; `None` if a list is longer than the policy holds, or no image or no platform
+    /// is listed.
+    #[must_use]
+    pub fn attested_policy(&self, authority: Address, want: &pqtlsn_sol_consumer::attested::AttestWant<'_>, set: bool) -> Option<Instruction> {
+        let mut body = [0u8; P::INIT_MAX];
+        let n = P::init_data(want, &mut body)?;
+        let data = [&[if set { 6u8 } else { 4 }][..], &body[..n]].concat();
+        let mut accounts = vec![ws(authority), w(self.policy()), r(crate::SYSTEM), r(crate::program_data(&self.program))];
+        if set {
+            accounts.remove(2);
+        }
+        Some(Instruction { program: self.program, accounts, data })
+    }
+
     /// The admin's `CloseConsumer {}`: the consumer account and the attested policy (if one was
     /// pinned) closed, their rent to the admin.
     #[must_use]

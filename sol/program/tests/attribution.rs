@@ -82,6 +82,7 @@ mod err {
     pub const STRUCK: u32 = 38;
     pub const POLICY: u32 = 26;
     pub const IN_USE: u32 = 22;
+    pub const KEY_USED: u32 = 28;
 }
 
 /// The `i`th Jorts key: seat `i`'s in `World::new` (a key is a seat's at most once). Keys 0 to 3
@@ -243,6 +244,9 @@ struct Terms {
     engines: u8,
     /// The deadline, slots after creation.
     deadline_in: u64,
+    /// `rq::ANSWER` and `rq::RECIPIENT`: public (and none) unless a test seals the answer.
+    answer: u8,
+    recipient: [u8; 32],
 }
 
 struct World {
@@ -494,6 +498,8 @@ impl World {
             limits: (0, 0),
             engines: Engines::default_for(Mode::Pool) as u8,
             deadline_in: DEADLINE_IN,
+            answer: rq::ANSWER_PUBLIC,
+            recipient: [0; 32],
         }
     }
 
@@ -555,6 +561,8 @@ impl World {
             prover_pay: rq::PAY_ON_ANSWER,
             check: t.check,
             engines: t.engines,
+            answer: t.answer,
+            recipient: t.recipient,
             n_requests: t.texts.len() as u8,
             max_response_records: t.limits.0,
             max_response_bytes: t.limits.1,
@@ -783,7 +791,7 @@ impl World {
             if self.state(req) != rq::RELEASED {
                 return;
             }
-            let ixn = self.open_ix(req, ix::open_budget(1));
+            let ixn = self.open_ix(req, ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 1));
             self.send(&[ixn], &[]).unwrap();
         }
         panic!("open did not conclude");
@@ -949,7 +957,11 @@ fn p6_a_commit_the_seat_did_not_endorse_is_refused_and_moves_nothing() {
     // No endorsement at all: its commit-by slot reads as 0, LATE before anything else.
     let mut cases: Vec<(&str, Vec<u8>, u32)> = vec![("no endorsement", vec![0u8; release::ENDORSEMENT_LEN], err::LATE)];
     let e = w.endorsement(&req, &a, &s);
-    cases.push(("a lock and commit-by slot with no signature", e.in_buffer(&[0u8; pqtlsn_sol_wire::jorts::sig_len(10)]).unwrap().to_vec(), err::SIGNATURE));
+    cases.push((
+        "a lock and commit-by slot with no signature",
+        e.in_buffer(&[0u8; pqtlsn_sol_wire::jorts::sig_len(10)]).unwrap().to_vec(),
+        err::SIGNATURE,
+    ));
     // The seat's own signature with a byte after it in the field's padding: one encoding only.
     let mut padded = w.sign(0, &e).0;
     padded[40 + pqtlsn_sol_wire::jorts::sig_len(10)] = 1;
@@ -1619,7 +1631,7 @@ fn commit_and_release_compute_units() {
         let req = w.create(&Terms { queries, ..w.terms(nonce + 10) }).unwrap();
         let s = w.session(&req, &p.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8 + 10, |s| records(s, &full, 1 << 14, false));
         w.serve(0, &p, &req, &s, false).unwrap();
-        let budget = ix::open_budget_after_release(queries);
+        let budget = ix::open_budget_after_release(rq::SUITE_CHACHA20_POLY1305, queries);
         let both = [w.release_ix(&req, &a, &s.masked(), &s.token), w.open_ix(&req, budget)];
         let cu = w.send(&both, &[]).unwrap();
         eprintln!("Release + Open of {budget} B, {queries} queries: {cu} CU");
@@ -1646,10 +1658,11 @@ fn a_conclusion_and_a_settlement_each_log_the_requests_outcome() {
     let bonded = rq::bond(&w.data(&req)).unwrap() != 0;
     w.commit(&p, &req, &a, &s, bonded).unwrap();
     w.release(&req, &a, &s.masked(), &s.token).unwrap();
-    let ours = |w: &World| -> Vec<Vec<u8>> { events(&w.logs).into_iter().filter_map(|e| e.strip_prefix(event::REQUEST_TAG).map(<[u8]>::to_vec)).collect() };
+    let ours =
+        |w: &World| -> Vec<Vec<u8>> { events(&w.logs).into_iter().filter_map(|e| e.strip_prefix(event::REQUEST_TAG).map(<[u8]>::to_vec)).collect() };
     let mut open_cu = 0;
     while w.state(&req) == rq::RELEASED {
-        let ixn = w.open_ix(&req, ix::open_budget(1));
+        let ixn = w.open_ix(&req, ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 1));
         open_cu = w.send(&[ixn], &[]).unwrap();
         if w.state(&req) == rq::RELEASED {
             assert!(ours(&w).is_empty(), "an Open that does not conclude logs nothing");
@@ -2096,8 +2109,12 @@ fn an_endorsement_of_an_earlier_attempt_does_not_commit_the_reopened_request() {
     let (p, q) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
     let req = w.create(&Terms { seats: vec![a, b], check: CHECKED, deadline_in: 5_000, ..w.terms(220) }).unwrap();
     let deadline = w.slot_at(&req, rq::DEADLINE_SLOT);
-    // B endorses q's session of attempt 0 with a commit-by slot at the deadline.
-    let t = w.honest(&req, &q.pubkey(), &b, 221, true);
+    // B endorses q's session of attempt 0 with a commit-by slot at the deadline. Its statement's
+    // time is the clock's where the commitment lands, past a whole release window (`STATEMENT_SKEW`
+    // would refuse it as STALE before the signature is read).
+    let at_commit = w.now().1 as u64 + timing::at_most_ms(COMMIT_WINDOW + rq::RELEASE_WINDOW_SLOTS) / 1000;
+    let t =
+        w.session_at(at_commit, &req, &q.pubkey(), &b, ENGINE_AUTHENTICATED, 221, |s| records(s, &http("{\"data\":{\"price\":42}}"), 1 << 14, true));
     let old = Endorsement { commit_by: deadline, ..w.endorsement(&req, &b, &t) };
     assert_eq!(old.attempt, 0);
     let (old_bytes, old_leaf) = w.sign(1, &old);
@@ -2326,13 +2343,55 @@ fn reopen_and_create_with_a_large_template_compute_units() {
     eprintln!("Reopen (bond returned, seat struck): {cu} CU");
 }
 
+/// `CloseSeat` closes the seat account: its whole rent goes to the owner and nothing stays at the
+/// address. A request the seat released before the close recorded the owner at `Commit`
+/// (`rq::SEAT_OWNER`), so `Settle` pays that owner the seat fee though the seat account is gone.
+/// The seat's own contents cannot come back at the address: they carry its first key, whose record
+/// outlives the seat (`KEY_USED`), and the address stays empty.
+#[test]
+fn a_closed_seat_returns_its_rent_and_what_it_released_still_pays_its_owner() {
+    let mut w = World::new(0);
+    let owner = Keypair::new();
+    let (a, _) = w.add_seat_by(&owner, 0, SEAT_EXPIRY).unwrap();
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&w.terms(400)).unwrap();
+    let s = w.honest(&req, &pk, &a, 40, true);
+    w.serve(0, &p, &req, &s, false).unwrap();
+    assert_eq!(w.data(&req)[rq::SEAT_OWNER..rq::SEAT_OWNER + 32], owner.pubkey().to_bytes(), "Commit records the seat's owner");
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    assert_eq!(w.state(&req), rq::FULFILLED);
+    let rent = w.svm.get_account(&a).unwrap().lamports;
+    assert_eq!(rent, w.svm.minimum_balance_for_rent_exemption(st::len(key(0).height())), "a seat's rent");
+    let before = w.svm.get_account(&owner.pubkey()).unwrap().lamports;
+    let close = Instruction { program_id: PROGRAM, accounts: vec![AccountMeta::new(owner.pubkey(), true), wm(a)], data: vec![ix::CLOSE_SEAT] };
+    let cu = w.send(&[close], &[&owner]).unwrap();
+    eprintln!("CloseSeat: {cu} CU");
+    assert!(w.svm.get_account(&a).is_none_or(|x| x.lamports == 0 && x.data.is_empty()), "nothing stays at the address");
+    assert_eq!(w.svm.get_account(&owner.pubkey()).unwrap().lamports, before + rent, "the whole rent back (the world's payer pays the fee)");
+    assert_eq!(w.settle_books(&req, &a, &pk), [PROVER_FEE, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT], "the seat fee to the owner");
+    // The same contents again, at the same address: refused, and the address stays empty.
+    let first = key(0).public_key();
+    let created = st::created(&GENESIS, &first, key(0).height() as u8, SEAT_EXPIRY, &LINK_KEY);
+    let (again, bump) = seat_address(&owner.pubkey(), &created);
+    assert_eq!(again, a);
+    let ixn = Instruction {
+        program_id: PROGRAM,
+        accounts: vec![AccountMeta::new(owner.pubkey(), true), wm(a), wm(pda(&[account::KEY_SEED, &first[..20], &first[20..]])), rm(SYSTEM)],
+        data: ix::create_seat(&created, bump).to_vec(),
+    };
+    assert_eq!(code(w.send(&[ixn], &[&owner])), err::KEY_USED);
+    assert!(w.svm.get_account(&a).is_none_or(|x| x.lamports == 0 && x.data.is_empty()));
+}
+
 /// Compute units of a `create_program_address` attempt, as `find_program_address` pays it for
 /// every bump it tries.
 const PDA_ATTEMPT_CU: u64 = 1_500;
 /// What `CreateRequest` of `World::terms` takes (one query, a pool request), measured (LiteSVM
-/// 0.18.3, 2026-12-12), whatever its requester and nonce.
-const CREATE_REQUEST_CU: u64 = 0;
-/// What `CreateSeat` takes past the search for its key's record, measured the same way (7,591),
+/// 0.18.3, 2026-12-12: 25,359), whatever its requester and nonce, with room above that.
+const CREATE_REQUEST_CU: u64 = 25_500;
+/// What `CreateSeat` takes past the search for its key's record, measured the same way (7,606),
 /// whatever its owner, with room above that.
 const CREATE_SEAT_CU: u64 = 7_700;
 
@@ -2740,7 +2799,8 @@ fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
     w.upload_template(&req, &list_of(&three.texts)).unwrap();
     w.make_results(&req, rq::results_len(4, 1)).unwrap();
     let mut four = w.create_ix(&three);
-    let at = 1 + 2 + 32 + 5;
+    // The tag, the bumps, four u64s, the six policy bytes (the answer the sixth): the request count.
+    let at = 1 + 2 + 32 + 6;
     assert_eq!(four.data[at], 3);
     four.data[at] = 4;
     assert_eq!(code(w.send(&[four], &[&me])), err::TEMPLATE, "a list of three for a request of four");
@@ -2771,7 +2831,10 @@ fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
     let req = w.create(&Terms { limits: (70, 0), ..w.batch_terms(466, 4) }).unwrap();
     let d = w.data(&req);
     let at = |o: usize, n: usize| d[o..o + n].to_vec();
-    assert_eq!((d[rq::N_REQUESTS], at(rq::MAX_RESPONSE_RECORDS, 2), at(rq::MAX_RESPONSE_BYTES, 4)), (4, 70u16.to_le_bytes().to_vec(), rq::MAX_BUFFER.to_le_bytes().to_vec()));
+    assert_eq!(
+        (d[rq::N_REQUESTS], at(rq::MAX_RESPONSE_RECORDS, 2), at(rq::MAX_RESPONSE_BYTES, 4)),
+        (4, 70u16.to_le_bytes().to_vec(), rq::MAX_BUFFER.to_le_bytes().to_vec())
+    );
     assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1, 4));
     let list = list_of(&BATCH);
     assert_eq!(rq::request_template(&Keccak256, &req.to_bytes(), &d, &w.data(&template_address(&me.pubkey(), &req))), Some(&list[..]));
@@ -2788,8 +2851,9 @@ fn batch_sizes_and_compute_units() {
     let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
     let pk = p.pubkey();
     let me = w.requester.insecure_clone();
-    let texts: Vec<&'static [u8]> =
-        (0..22).map(|i| &*Box::leak(format!("GET /api/v1/crates/c{i}/1.0.{i} HTTP/1.1\r\nHost: api.example.com\r\n\r\n").into_bytes().into_boxed_slice())).collect();
+    let texts: Vec<&'static [u8]> = (0..22)
+        .map(|i| &*Box::leak(format!("GET /api/v1/crates/c{i}/1.0.{i} HTTP/1.1\r\nHost: api.example.com\r\n\r\n").into_bytes().into_boxed_slice()))
+        .collect();
     for (nonce, n) in [(470u64, 1usize), (471, 4), (472, 22)] {
         let t = Terms { texts: texts[..n].to_vec(), queries: 5, ..w.batch_terms(nonce, 4) };
         let req = request_address(&me.pubkey(), nonce);
@@ -2816,7 +2880,7 @@ fn batch_sizes_and_compute_units() {
         w.release(&req, &a, &s.masked(), &s.token).unwrap();
         let (mut txs, mut total) = (Vec::new(), 0u64);
         while w.state(&req) == rq::RELEASED {
-            let cu = w.send(&[w.open_ix(&req, ix::open_budget(5))], &[]).unwrap();
+            let cu = w.send(&[w.open_ix(&req, ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 5))], &[]).unwrap();
             txs.push(cu);
             total += cu;
         }
@@ -2829,9 +2893,449 @@ fn batch_sizes_and_compute_units() {
             s.records.len(),
             pqtlsn_wire::records::tile(&s.records).unwrap(),
             txs.len(),
-            ix::open_budget(5),
+            ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 5),
             txs,
             total / s.records.len() as u64
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sealed answers: the prover never posts its pad. It seals it to the request's recipient at
+// `Commit`, the seat's release is checked against the statement's commitment to its masked
+// secret, and the request concludes SEALED without the program reading the response.
+
+/// `s` as a sealed session's: the same session, its statement of kind 4 naming
+/// `Keccak-256("pqtlsn/masked" || masked)` in the pad commitment's place (the application stage's
+/// output under sealed release; `crates/pqtlsn-mpc/tests/sealed.rs` runs the real one).
+fn sealed(s: Session) -> Session {
+    let Statement::Shared(sh) = Statement::from_bytes(&s.statement).unwrap() else { unreachable!("a shared statement") };
+    let st = Statement::Shared(Shared { release: Release::Sealed { masked_commit: digest::masked_commitment(&Keccak256, &s.masked()) }, ..sh });
+    Session { statement: st.to_bytes().to_vec(), ..s }
+}
+
+/// A recipient: an ordinary Solana key pair, its Ed25519 public key named in the request.
+fn recipient(tag: u8) -> Keypair {
+    Keypair::new_from_array([tag; 32])
+}
+
+/// Its Ed25519 seed, from which it opens a box sealed to it.
+fn seed_of(k: &Keypair) -> [u8; 32] {
+    k.to_bytes()[..32].try_into().unwrap()
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+impl World {
+    /// A self-proving request sealed to `to`, by the world's requester.
+    fn sealed_terms(&self, nonce: u64, to: &Keypair) -> Terms {
+        Terms {
+            mode: rq::MODE_SELF,
+            engines: Engines::default_for(Mode::SelfProving) as u8,
+            answer: rq::ANSWER_SEALED,
+            recipient: to.pubkey().to_bytes(),
+            ..self.terms(nonce)
+        }
+    }
+
+    /// `pad` sealed to `req`'s recipient for the statement of `s`, as a sealed `Commit` carries it.
+    fn seal_pad(&self, req: &Address, s: &Session, pad: &[u8; 32]) -> [u8; rq::SEALED_PAD_LEN] {
+        let d = self.data(req);
+        let instance = u64::from_le_bytes(d[rq::CREATED_SLOT..rq::CREATED_SLOT + 8].try_into().unwrap());
+        let to: [u8; 32] = d[rq::RECIPIENT..rq::RECIPIENT + 32].try_into().unwrap();
+        pqtlsn_sol_seat::chain::seal_pad(&PROGRAM.to_bytes(), &req.to_bytes(), instance, &to, &s.digest(), pad).expect("a recipient with a secret")
+    }
+
+    /// The sealed `Commit` of `s` by `p` with seat account `seat`, carrying `sealed_pad`.
+    fn commit_sealed_ix(&self, p: &Address, req: &Address, seat: &Address, s: &Session, sealed_pad: &[u8; rq::SEALED_PAD_LEN]) -> Instruction {
+        let mut data = vec![0u8; ix::COMMIT_SEALED_LEN];
+        ix::commit_sealed(&mut data, &s.statement, sealed_pad, &s.resp_commit()).unwrap();
+        let record = pda(&[wa::ATTEST_SEED, seat.as_ref()]);
+        let accounts = vec![AccountMeta::new_readonly(*p, true), wm(*req), wm(*seat), rm(record), wm(buffer_address(p, req))];
+        Instruction { program_id: PROGRAM, accounts, data }
+    }
+
+    /// `p`'s whole sealed commitment of `s` (its own pad sealed to the recipient), endorsed by seat
+    /// `i`: upload, then `Commit`; the instruction's data and its compute units.
+    fn serve_sealed(&mut self, i: usize, p: &Keypair, req: &Address, s: &Session) -> Result<(Vec<u8>, u64), Fail> {
+        let e = self.endorse(i, req, s);
+        self.upload(p, req, &e, &s.records)?;
+        let boxed = self.seal_pad(req, s, &s.pad);
+        let ixn = self.commit_sealed_ix(&p.pubkey(), req, &self.seat(i), s, &boxed);
+        let data = ixn.data.clone();
+        let cu = self.send(&[ixn], &[p])?;
+        Ok((data, cu))
+    }
+}
+
+/// Lifecycle rows "sealed: commit, release, settle" and "recipient unseals": a sealed self request
+/// is committed with no pad and its pad sealed to the recipient, the seat's release concludes it
+/// SEALED, `Open` has nothing to open, `Settle` pays the seat at once; the recipient's key opens
+/// the box, the pad xor the released masked secret opens the SATS commitment and the committed
+/// records under it, and no other key opens the box. The pad is in no account and in no
+/// instruction's data.
+#[test]
+fn a_sealed_self_request_concludes_sealed_and_opens_for_its_recipient_alone() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let to = recipient(0x51);
+    let me = w.requester.insecure_clone();
+    let req = w.create(&w.sealed_terms(800, &to)).unwrap();
+    let d = w.data(&req);
+    assert_eq!((d[rq::ANSWER], &d[rq::RECIPIENT..rq::RECIPIENT + 32]), (rq::ANSWER_SEALED, &to.pubkey().to_bytes()[..]));
+    let s = sealed(w.honest(&req, &me.pubkey(), &a, 80, true));
+    let (commit_data, commit_cu) = w.serve_sealed(0, &me, &req, &s).unwrap();
+    let d = w.data(&req);
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    assert_eq!(d[rq::MASKED_COMMIT..rq::MASKED_COMMIT + 32], digest::masked_commitment(&Keccak256, &s.masked()));
+    assert_eq!(d[rq::PAD..rq::PAD + 32], [0; 32], "no pad is posted");
+    // The seat releases: checked against the masked commitment, concluded SEALED, logged.
+    let release_cu = w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    eprintln!("sealed: Commit {commit_cu} CU ({} B of data), Release {release_cu} CU", commit_data.len());
+    let d = w.data(&req);
+    assert_eq!((d[rq::STATE], &d[rq::MASKED..rq::MASKED + 32]), (rq::SEALED, &s.masked()[..]));
+    assert!(events(&w.logs).iter().any(|e| e.starts_with(account::event::REQUEST_TAG)), "the conclusion is logged");
+    assert_eq!(account::answer(&d), None, "no consumer reads an answer from a sealed request");
+    // Nothing to open.
+    let open = w.open_ix(&req, 1_000);
+    assert_eq!(code(w.send(&[open], &[])), err::WRONG_STATE);
+    // Settled at once: the seat is paid for a release the program verified; nothing else is owed.
+    // `books` order: the prover (here the requester), the requester, the seat's owner, the
+    // builders. A self request escrows the seat fee and its share only.
+    let paid = w.settle_books(&req, &a, &me.pubkey());
+    assert_eq!(paid, vec![0, 0, SEAT_FEE, BUILDER_ON_SEAT]);
+    // The recipient unseals, from the account alone and the buffer's records.
+    let d = w.data(&req);
+    let instance = u64::from_le_bytes(d[rq::CREATED_SLOT..rq::CREATED_SLOT + 8].try_into().unwrap());
+    let digest_of: [u8; 32] = d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap();
+    let boxed = &d[rq::SEALED_PAD..rq::SEALED_PAD + rq::SEALED_PAD_LEN];
+    let open_with =
+        |k: &Keypair| pqtlsn_sol_seat::chain::open_sealed_pad(&PROGRAM.to_bytes(), &req.to_bytes(), instance, &seed_of(k), &digest_of, boxed);
+    let pad = open_with(&to).expect("the recipient opens the box");
+    assert_eq!(pad, s.pad);
+    for other in [&recipient(0x52), &me, &w.payer.insecure_clone()] {
+        assert_eq!(open_with(other), None, "only the recipient opens the box");
+    }
+    let masked: [u8; 32] = d[rq::MASKED..rq::MASKED + 32].try_into().unwrap();
+    let sats_commit: [u8; 32] = d[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap();
+    let secret = release::open(&Keccak256, &masked, &pad, &sats_commit).expect("masked xor pad opens the SATS commitment");
+    let buffer = w.data(&buffer_address(&me.pubkey(), &req));
+    let records = &buffer[rq::BUFFER_RECORDS..];
+    assert_eq!(Keccak256.hash(records), d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32], "the records are the committed ones");
+    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, &secret, 32);
+    let first = &records[..5 + usize::from(u16::from_be_bytes([records[3], records[4]]))];
+    let inner = aead::chacha20_poly1305_open(&key.try_into().unwrap(), &tls13::record_nonce(&iv, 0), &first[..5], &first[5..])
+        .expect("the record's tag verifies");
+    assert_eq!(&inner[..inner.len() - 1], &http("{\"data\":{\"price\":42}}")[..]);
+    // The response is not recoverable from chain data alone: the pad is in no account, nor in the
+    // `Commit` the prover sent; the masked secret alone is not the secret.
+    for (what, bytes) in [("request", d.as_slice()), ("buffer", buffer.as_slice()), ("commit", commit_data.as_slice())] {
+        assert!(!contains(bytes, &s.pad), "the pad is in the {what}");
+        assert!(!contains(bytes, &s.sats), "SATS_0 is in the {what}");
+    }
+    assert!(release::open(&Keccak256, &masked, &[0; 32], &sats_commit).is_none());
+}
+
+/// Lifecycle row "the seat releases a wrong masked secret": refused against the masked commitment
+/// (`SATS`), the request still committed; a wrong token is refused too (`LOCK`); the honest
+/// release lands.
+#[test]
+fn a_sealed_release_of_another_masked_secret_is_refused_against_the_masked_commitment() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    let req = w.create(&w.sealed_terms(810, &recipient(0x53))).unwrap();
+    let s = sealed(w.honest(&req, &me.pubkey(), &a, 81, true));
+    w.serve_sealed(0, &me, &req, &s).unwrap();
+    let mut wrong = s.masked();
+    wrong[0] ^= 1;
+    assert_eq!(code(w.release(&req, &a, &wrong, &s.token)), err::SATS);
+    // The posted-pad rule cannot rescue it: the request has no pad to xor with.
+    assert_eq!(code(w.release(&req, &a, &s.sats, &s.token)), err::SATS, "the bare secret is not the masked one");
+    assert_eq!(code(w.release(&req, &a, &s.masked(), &[0; 32])), err::LOCK);
+    assert_eq!(w.state(&req), rq::COMMITTED);
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    assert_eq!(w.state(&req), rq::SEALED);
+}
+
+/// Lifecycle row "the prover seals a wrong pad": the program cannot see inside the box, so the
+/// commitment lands and the seat's release concludes it; the recipient's check catches it: the box
+/// opens, and its pad xor the masked secret (which opened the masked commitment the seat endorsed)
+/// does not open the SATS commitment. The evidence is on-chain: the statement digest, the masked
+/// commitment, the SATS commitment and the box.
+#[test]
+fn a_wrong_sealed_pad_lands_and_its_recipient_detects_it_against_the_commitments() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let to = recipient(0x54);
+    let me = w.requester.insecure_clone();
+    let req = w.create(&w.sealed_terms(820, &to)).unwrap();
+    let s = sealed(w.honest(&req, &me.pubkey(), &a, 82, true));
+    let e = w.endorse(0, &req, &s);
+    w.upload(&me, &req, &e, &s.records).unwrap();
+    let mut other = s.pad;
+    other[7] ^= 0x10;
+    let boxed = w.seal_pad(&req, &s, &other);
+    let ixn = w.commit_sealed_ix(&me.pubkey(), &req, &a, &s, &boxed);
+    w.send(&[ixn], &[&me]).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::SEALED);
+    let instance = u64::from_le_bytes(d[rq::CREATED_SLOT..rq::CREATED_SLOT + 8].try_into().unwrap());
+    let pad = pqtlsn_sol_seat::chain::open_sealed_pad(
+        &PROGRAM.to_bytes(),
+        &req.to_bytes(),
+        instance,
+        &seed_of(&to),
+        &d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap(),
+        &d[rq::SEALED_PAD..rq::SEALED_PAD + rq::SEALED_PAD_LEN],
+    )
+    .expect("the box is the recipient's");
+    let masked: [u8; 32] = d[rq::MASKED..rq::MASKED + 32].try_into().unwrap();
+    assert_eq!(digest::masked_commitment(&Keccak256, &masked), d[rq::MASKED_COMMIT..rq::MASKED_COMMIT + 32], "the masked secret is the session's");
+    assert_eq!(
+        release::open(&Keccak256, &masked, &pad, &d[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap()),
+        None,
+        "the sealed pad is not"
+    );
+}
+
+/// Lifecycle rows "a pool request asks for a sealed answer" and "the recipient fits the answer":
+/// refused at `CreateRequest` (`MODE`: `policy::Rule::PoolSealed`; `POLICY`: a sealed request
+/// naming no recipient, a public one naming one), nothing created or escrowed.
+#[test]
+fn a_sealed_pool_request_is_refused_and_a_recipient_must_fit_the_answer() {
+    let mut w = World::new(1);
+    let to = recipient(0x55);
+    let pool = Terms { answer: rq::ANSWER_SEALED, recipient: to.pubkey().to_bytes(), ..w.terms(830) };
+    assert_eq!(code(w.create(&pool)), err::MODE);
+    assert_eq!(code(w.create_only(&Terms { recipient: [0; 32], ..w.sealed_terms(831, &to) })), err::POLICY);
+    assert_eq!(code(w.create_only(&Terms { answer: rq::ANSWER_PUBLIC, ..w.sealed_terms(832, &to) })), err::POLICY);
+    assert_eq!(code(w.create_only(&Terms { answer: 2, ..w.sealed_terms(833, &to) })), err::POLICY, "an answer byte with no meaning");
+    for n in [830, 831, 832, 833] {
+        let req = request_address(&w.requester.pubkey(), n);
+        assert!(w.data(&req).is_empty() && w.data(&escrow_address(&req)).is_empty(), "nothing created for {n}");
+    }
+    w.create(&w.sealed_terms(834, &to)).unwrap();
+}
+
+/// Lifecycle row "the release order does not match the answer": a sealed request takes a sealed
+/// statement only, and a public one a deferred statement only (`POLICY`, `AnswerRelease`); the
+/// data of the other shape is not even read (`BAD`).
+#[test]
+fn a_sealed_request_commits_a_sealed_statement_and_a_public_one_a_deferred_one() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    let to = recipient(0x56);
+    // A sealed request and a deferred statement, in the sealed data's shape.
+    let req = w.create(&w.sealed_terms(840, &to)).unwrap();
+    let s = w.honest(&req, &me.pubkey(), &a, 84, true);
+    let e = w.endorse(0, &req, &s);
+    w.upload(&me, &req, &e, &s.records).unwrap();
+    let boxed = w.seal_pad(&req, &s, &s.pad);
+    let ixn = w.commit_sealed_ix(&me.pubkey(), &req, &a, &s, &boxed);
+    assert_eq!(code(w.send(&[ixn], &[&me])), err::POLICY);
+    // The posted shape on a sealed request: the length is not a sealed `Commit`'s.
+    let ixn = w.commit_ix(&me.pubkey(), &req, &a, &s, false);
+    assert!(matches!(w.send(&[ixn], &[&me]).unwrap_err().instruction(), Some(InstructionError::InvalidInstructionData)));
+    assert_eq!(w.state(&req), rq::OPEN);
+    // A public self request and a sealed statement.
+    let public = w.create(&Terms { mode: rq::MODE_SELF, engines: Engines::default_for(Mode::SelfProving) as u8, ..w.terms(841) }).unwrap();
+    let s = sealed(w.honest(&public, &me.pubkey(), &a, 85, true));
+    let e = w.endorse(0, &public, &s);
+    w.upload(&me, &public, &e, &s.records).unwrap();
+    let ixn = w.commit_ix(&me.pubkey(), &public, &a, &s, false);
+    assert_eq!(code(w.send(&[ixn], &[&me])), err::POLICY);
+    assert_eq!(w.state(&public), rq::OPEN);
+}
+
+/// Lifecycle row "reopen": a sealed commitment the seat never released reopens like any other: the
+/// seat struck under the authenticated engine, every committed field zeroed, the masked commitment
+/// and the sealed pad with them; the recipient and the answer stay; the next attempt commits.
+#[test]
+fn a_sealed_commitment_left_unreleased_reopens_with_its_sealed_fields_zeroed() {
+    let mut w = World::new(2);
+    let (a, b) = (w.seat(0), w.seat(1));
+    let me = w.requester.insecure_clone();
+    let to = recipient(0x57);
+    let req = w.create(&Terms { seats: vec![a, b], deadline_in: 6_000, ..w.sealed_terms(850, &to) }).unwrap();
+    let s = sealed(w.honest(&req, &me.pubkey(), &a, 86, true));
+    w.serve_sealed(0, &me, &req, &s).unwrap();
+    w.past_release_end(&req);
+    w.reopen(&req, &me.pubkey()).unwrap();
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::OPEN);
+    assert_eq!(d[rq::MASKED_COMMIT..rq::MASKED_COMMIT + 32], [0; 32]);
+    assert!(d[rq::SEALED_PAD..rq::SEALED_PAD + rq::SEALED_PAD_LEN].iter().all(|x| *x == 0));
+    assert_eq!((d[rq::ANSWER], &d[rq::RECIPIENT..rq::RECIPIENT + 32]), (rq::ANSWER_SEALED, &to.pubkey().to_bytes()[..]));
+    assert!(rq::struck(&d, &a.to_bytes()));
+    // The second attempt, through the other seat, from a fresh buffer.
+    w.close_buffer(&req, &me.pubkey(), Some(&me)).unwrap();
+    let s2 = sealed(w.honest(&req, &me.pubkey(), &b, 87, true));
+    w.serve_sealed(1, &me, &req, &s2).unwrap();
+    w.release(&req, &b, &s2.masked(), &s2.token).unwrap();
+    assert_eq!(w.state(&req), rq::SEALED);
+}
+
+/// A TLS 1.3 record under `suite` (`0x1301` AES-128-GCM, `0x1303` ChaCha20-Poly1305) of inner
+/// plaintext `inner` (content, type, padding), sequence `seq`, under the server traffic secret
+/// `secret` (`pqtlsn-crypto`'s key schedule and AEADs, not the program's).
+fn seal_inner(suite: u16, secret: &[u8; 32], seq: u64, inner: &[u8]) -> Vec<u8> {
+    let alg = if suite == 0x1301 { aead::AeadAlg::Aes128Gcm } else { aead::AeadAlg::ChaCha20Poly1305 };
+    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, secret, alg.key_len());
+    let header = tls13::record_aad(inner.len() + 16);
+    let mut rec = header.to_vec();
+    rec.extend(aead::seal(alg, &key, &tls13::record_nonce(&iv, seq), &header, inner));
+    rec
+}
+
+/// `s` with its statement naming `suite` (a TLS code point): what a session under that suite signs.
+fn under_suite(mut s: Session, suite: u16) -> Session {
+    let Ok(Statement::Shared(mut sh)) = Statement::from_bytes(&s.statement) else { panic!("a shared statement") };
+    sh.core.suite = suite;
+    s.statement = Statement::Shared(sh).to_bytes().to_vec();
+    s
+}
+
+/// `response` as application-data records under `sats` and `suite`, each padded with `padding`
+/// zeros and holding as much of the response as the largest record allows.
+fn records_in(suite: u16, sats: &[u8; 32], response: &[u8], padding: usize) -> Vec<Vec<u8>> {
+    let size = pqtlsn_wire::records::MAX_PAYLOAD - 16 - 1 - padding;
+    response
+        .chunks(size)
+        .enumerate()
+        .map(|(i, c)| {
+            let mut inner = c.to_vec();
+            inner.push(23);
+            inner.extend(std::iter::repeat_n(0u8, padding));
+            seal_inner(suite, sats, i as u64, &inner)
+        })
+        .collect()
+}
+
+/// `TLS_AES_128_GCM_SHA256` on-chain, measured against `TLS_CHACHA20_POLY1305_SHA256` on the same
+/// 16.5 kB response: the units of the `Open`s that opened a whole budget, at two budgets, give each
+/// suite's units a byte (the slope) and a transaction's fixed part; at the budget the client asks
+/// for the suite and query count (`ix::open_budget`) every transaction stays under the cap, and so
+/// does a record of the largest size a commitment takes. Both suites reach the same answer.
+#[test]
+fn aes128_gcm_opens_within_the_cap_and_is_measured() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    let body = http(&body_of(16_500));
+    let mut nonce = 640u64;
+    let mut rows = Vec::new();
+    let mut serve_under = |w: &mut World, suite: u16, n: usize, padding: usize| -> Address {
+        nonce += 1;
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, ..w.terms(nonce) }).unwrap();
+        let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records_in(suite, s, &body, padding)), suite);
+        w.serve(0, &me, &req, &s, false).unwrap();
+        assert_eq!(w.data(&req)[rq::SUITE], suite as u8, "Commit records the statement's suite");
+        w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        req
+    };
+    for suite in [0x1303u16, 0x1301] {
+        for n in [1usize, 8] {
+            let mut at = Vec::new();
+            for budget in [1024u32, 4096] {
+                let req = serve_under(&mut w, suite, n, 0);
+                let mut full = Vec::new();
+                while w.state(&req) == rq::RELEASED {
+                    let cu = w.send(&[w.open_ix(&req, budget)], &[]).unwrap();
+                    if w.state(&req) == rq::RELEASED {
+                        full.push(cu);
+                    }
+                    assert!(full.len() < 64);
+                }
+                assert_eq!(w.state(&req), rq::FULFILLED, "suite {suite:#x}, {n} queries, budget {budget}");
+                full.sort_unstable();
+                at.push((budget, full[full.len() / 2]));
+            }
+            let per_byte = (at[1].1 - at[0].1) as f64 / f64::from(at[1].0 - at[0].0);
+            let fixed = at[0].1 as f64 - per_byte * f64::from(at[0].0);
+            let budget = ix::open_budget(suite as u8, n);
+            let mut most = Vec::new();
+            for padding in [0, 239] {
+                let req = serve_under(&mut w, suite, n, padding);
+                let (mut txs, mut top) = (0, 0u64);
+                while w.state(&req) == rq::RELEASED {
+                    top = top.max(w.send(&[w.open_ix(&req, budget)], &[]).unwrap());
+                    txs += 1;
+                    assert!(txs < 64);
+                }
+                assert_eq!(w.state(&req), rq::FULFILLED);
+                assert!(top <= 1_400_000, "suite {suite:#x}, {n} queries, padding {padding}: {top} CU at the client's budget {budget}");
+                most.push((txs, top));
+            }
+            rows.push(format!(
+                "suite {suite:#06x}, {n} queries: {per_byte:.1} CU a byte, {fixed:.0} CU a transaction (median full Opens {at:?}); at ix::open_budget = {budget} B: (Opens, most CU) {most:?} (whole records, the largest record)"
+            ));
+        }
+    }
+    eprintln!("{}", rows.join("\n"));
+}
+
+/// A pool request is never committed under AES-128-GCM (`policy::Rule::PoolSuite`: `err::POLICY`),
+/// nor any request under AES-256-GCM (`ChainSuite`: `err::STATEMENT`): `Commit` checks the
+/// statement's suite as the seat checked the session's at its hello. The controls: the pool request
+/// under ChaCha20-Poly1305, a self-proving request under AES-128-GCM, answered.
+#[test]
+fn commit_refuses_aes_for_a_pool_request_and_aes_256_for_any() {
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let small = http("{\"data\":{\"price\":42}}");
+    let req = w.create(&w.terms(660)).unwrap();
+    let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 66, |s| records_in(0x1301, s, &small, 0)), 0x1301);
+    assert_eq!(code(w.serve(0, &p, &req, &s, true)), err::POLICY, "a pool request under AES-128-GCM");
+    assert_eq!(w.state(&req), rq::OPEN);
+    let req = w.create(&w.terms(661)).unwrap();
+    let s = w.honest(&req, &pk, &a, 67, false);
+    w.serve(0, &p, &req, &s, true).unwrap();
+    let me = w.requester.insecure_clone();
+    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(662) }).unwrap();
+    let s = w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 68, |s| records_in(0x1301, s, &small, 0));
+    assert_eq!(code(w.serve(0, &me, &req, &under_suite(s.clone(), 0x1302), false)), err::STATEMENT, "AES-256-GCM, which the program does not open");
+    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(663) }).unwrap();
+    let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 69, |s| records_in(0x1301, s, &small, 0)), 0x1301);
+    w.serve(0, &me, &req, &s, false).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    assert_eq!(w.state(&req), rq::FULFILLED, "a self-proving request under AES-128-GCM");
+}
+
+/// Lifecycle row "settled, the recipient still reading": a sealed request settles at its release,
+/// and its records are the recipient's only copy on-chain, so a stranger closes its buffer only
+/// after the close grace past settlement (`TOO_EARLY` before), as it closes the request; the
+/// buffer's maker closes it at once.
+#[test]
+fn a_sealed_requests_buffer_outlives_its_settlement_for_the_close_grace() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    let to = recipient(0x58);
+    let mut reqs = Vec::new();
+    for (n, tag) in [(860, 88), (861, 89)] {
+        let req = w.create(&w.sealed_terms(n, &to)).unwrap();
+        let s = sealed(w.honest(&req, &me.pubkey(), &a, tag, true));
+        w.serve_sealed(0, &me, &req, &s).unwrap();
+        w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        w.settle(&req, &a, &me.pubkey()).unwrap();
+        reqs.push(req);
+    }
+    // A stranger, before the grace has passed: refused, the records still there.
+    assert_eq!(code(w.close_buffer(&reqs[0], &me.pubkey(), None)), err::TOO_EARLY);
+    assert!(!w.data(&buffer_address(&me.pubkey(), &reqs[0])).is_empty());
+    // The maker, at once.
+    w.close_buffer(&reqs[1], &me.pubkey(), Some(&me)).unwrap();
+    assert!(w.data(&buffer_address(&me.pubkey(), &reqs[1])).is_empty());
+    // A stranger, once the grace has passed.
+    let settled = w.slot_at(&reqs[0], rq::SETTLE_SLOT);
+    w.warp(settled + rq::CLOSE_GRACE + 1);
+    w.close_buffer(&reqs[0], &me.pubkey(), None).unwrap();
+    assert!(w.data(&buffer_address(&me.pubkey(), &reqs[0])).is_empty());
 }

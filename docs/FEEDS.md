@@ -22,19 +22,19 @@ readings (§4).
 
 **Whose readings count.** A sponsorship, a Tally and a reader's pins each name whose readings they take, by the one
 acceptance rule every application of sol-pqtlsn shares (`pqtlsn_sol_wire::accept`): seats listed by address, or any
-attested seat whose attestation record names a listed **measurement** on a platform appraised at least at the
-**floors** (TCB status, evaluation number, TCB date); and **provers** listed by key (the request's submitter), or anyone
-if none is. At most 8 entries over the three lists. A TD seat is a new address at every boot and is accepted by its
-measurement with no list edited, and earns its own seat fee. Listing a measurement trusts every machine running that
-image; listing provers makes a forgery take a listed prover too (`docs/DESIGN.md`'s trust table).
+attested seat running a listed **image** on a listed **platform** (the firmware and machine type it booted on),
+appraised by Intel at least at the **floors** (TCB status, evaluation number, TCB date); and **provers** listed by
+key (the request's submitter), or anyone if none is. At most 8 seats and 18 entries over the four lists. A TD seat is a
+new address at every boot and is accepted by its image and platform with no list edited, and earns its own seat fee.
+Listing an image trusts every machine running it on a listed platform; listing provers makes a forgery take a listed prover too (`docs/DESIGN.md`'s trust table).
 
-**Each machine counts once.** One TDX VM can register any number of seat identities under one measurement (the
+**Each machine counts once.** One TDX VM can register any number of seat identities of one image (the
 multi-identity image), so wherever feeds counts seats (a sponsorship's slots, a Tally's count, a reader's k, the
 seats vouching for a signed value) it counts **machines**: what the counting account's own lists accept the seat as
 (`Accept::seat`, the rule every application shares). A seat listed by address counts as its address (its lister
-vouches for it); a seat accepted by its measurement counts as its platform, the PPID hash its attestation record
-carries, which every seat identity of one TDX host carries alike. `PostSigned`, which has no lists, counts an attested
-seat as its platform and any other as its address. Machines, not operators: one operator with n TEE machines is n machines, and
+vouches for it); a seat accepted by its image counts as its machine, the PPID hash its appraisal carries, which every
+seat identity of one TDX host carries alike. `PostSigned`, which has no lists, counts an attested seat as its machine
+and any other as its address. Machines, not operators: one operator with n TEE machines is n machines, and
 nothing on-chain tells operators apart. A prover list is what adds independence beyond the seats.
 
 **What it is written against.** The base layouts in `sol/wire`, through its constants and functions
@@ -108,12 +108,11 @@ payer (or creator, funder), never to the signer.
 ### 0.1 The reading rule: when a base request counts as a reading of a topic
 
 `Record`, `Attest` and `PostSigned` (through the Latests it reads) share this check: `pqtlsn_feeds_read::reading(terms,
-request, record, now)`. Here `terms` is the topic's `(name, template_digest, query_index, query, max_skew_s)` and
-`record` the base program's attestation account of the request's seat (`["attest", seat]`), if it exists: the program
-takes that account at that address, existing or not (another is `BadAddress`), so nobody records an attested seat's
-reading with its appraisal left out. It returns `(seat, submitter, appraisal, kind, value, date, spki, commit_slot,
+request, now)`. Here `terms` is the topic's `(name, template_digest, query_index, query, max_skew_s)`; an attested
+seat's appraisal is the one `Commit` copied into the request (`APPRAISAL`), so nobody records an attested seat's
+reading with its appraisal left out, and it stays when the seat's record closes. It returns `(seat, submitter, appraisal, kind, value, date, spki, commit_slot,
 requester)`, or the number of the check that failed. The seat is the request's `SEAT` and the prover its `SUBMITTER`;
-the appraisal is `Appraisal::of_answer` of the record under the deployment's root (none for a seat with no record),
+the appraisal is `Appraisal::of_answer` of the request's copy under the deployment's root (none for a seat that is not attested),
 its platform's PPID hash included.
 The rule says what a reading is and whose; whom to believe is each account's own lists. Any program may call it (the
 escrow, `sol/escrow`, makes its own checks).
@@ -205,7 +204,7 @@ it: the bytes `pqtlsn-sol ask` sends for that URL, so a keeper's readings match 
 
 ### 1.2 Latest: the newest reading of a topic from one seat, with its key history
 
-The PDA is `["latest", topic, seat]`. Its length is 696. A TD seat is a new address at every boot, so a dead seat's
+The PDA is `["latest", topic, seat]`. Its length is 728. A TD seat is a new address at every boot, so a dead seat's
 Latest is left behind: its payer closes it at any time (`CloseLatest`), anyone else after the retention.
 
 | Offset | Bytes | Field |
@@ -228,7 +227,7 @@ Latest is left behind: its payer closes it at any time (`CloseLatest`), anyone e
 | 232 | 32 | `payer` (gets the rent back) |
 | 264 | 128 | `value`, zero-padded past `len` |
 | 392 | 4 × 56 | `keys[4]`, each laid out below |
-| 616 | 80 | the seat's appraisal when the newest reading was recorded (`Appraisal::keep`: `attested u8, status u8, 0 0, tcb_eval u32, tcb_date i64, measurement (32), ppid_hash (32)`; zero for a seat with no record) |
+| 616 | 112 | the appraisal the newest reading's answer was committed under (`Appraisal::keep`: `attested u8, status u8, 0 0, tcb_eval u32, tcb_date i64, image (32), platform (32), ppid_hash (32)`; zero for a seat with no attestation) |
 
 A Latest keeps its newest reading only: a refresh by a prover a reader does not take replaces it, and that reader then
 skips the Latest until a prover it takes refreshes it.
@@ -246,8 +245,8 @@ Each `keys` entry is 56 bytes. Every time in it is the **chain clock** at `Recor
 ### 1.3 Sponsorship: money pointed at a topic
 
 The PDA is `["sponsor", topic, funder, id u64]`. Its vault is the PDA `["svault", sponsorship]`, a Token-2022 account of
-the mint whose authority is the sponsorship PDA. The length is `152 + 88 × n_slots` plus its lists' wire form: 288 for
-one slot and one seat listed, 408 for two slots by one measurement with one prover, at most 1,832.
+the mint whose authority is the sponsorship PDA. The length is `152 + 88 × n_slots` plus its lists' wire form: 289 for
+one slot and one seat listed, 441 for two slots by one image on one platform with one prover, at most 2,153.
 
 It pays for the readings its lists accept through **`n_slots` slots** (1 to `MAX_SLOTS` = 16), the sponsor's choice:
 usually its readers' k plus a margin. Each slot has its own accrual (`last_paid`, `banked`, `paid_date`) and is held
@@ -277,7 +276,7 @@ Which slot pays a reading is §2.2's rule.
 | 136 | 8 | `pending_withdraw` (amount) |
 | 144 | 8 | `pending_withdraw_at` (0 = none) |
 | 152 | 88 × `n_slots` | the slots, each laid out below |
-| 152 + 88 × `n_slots` | to the end | the lists in `pqtlsn_sol_wire::accept`'s wire form: `n_seats u8`, seats, `n_measurements u8`, measurements, floors (max status u8, min evaluation u32, min TCB date i64), `n_provers u8`, provers (none: anyone); at most 8 entries together |
+| 152 + 88 × `n_slots` | to the end | the lists in `pqtlsn_sol_wire::accept`'s wire form: `n_seats u8`, seats, `n_images u8`, images, `n_platforms u8`, platforms, floors (max status u8, min evaluation u32, min TCB date i64), `n_provers u8`, provers (none: anyone); at most 8 seats and 18 entries together |
 
 Each slot is 88 bytes:
 
@@ -305,8 +304,8 @@ them. When closed, the account is closed outright and its whole rent goes to its
 at that address: the terms the address is the digest of carry an `expiry_slot`, a Tally closes only after
 `expiry_slot + retain_slots`, and `CreateTally` refuses terms whose expiry is not at least a window ahead (§2.7).
 
-The length is 1,960 plus its lists' wire form (2,072 for three seats, at most 2,232). It counts each machine its lists
-accept once (§0: a seat its lists name by its address; an attested seat they take by measurement by its platform, so a
+The length is 1,960 plus its lists' wire form (2,073 for three seats, at most 2,553). It counts each machine its lists
+accept once (§0: a seat its lists name by its address; an attested seat they take by image by its machine, so a
 second identity of one TDX host, or the same host after a reboot, is the machine already counted), at most `slots` of
 them.
 
@@ -337,7 +336,7 @@ them.
 | 168 | 128 | `keys[4]`: SPKI hashes |
 | 296 | 8 × 176 | `values[8]`, each laid out below |
 | 1704 | 256 | `counted[8]`: the machines counted, in the order they attested |
-| 1960 | to the end | the lists in `pqtlsn_sol_wire::accept`'s wire form (seats, measurements, floors, provers), at most 8 entries together |
+| 1960 | to the end | the lists in `pqtlsn_sol_wire::accept`'s wire form (seats, images, platforms, floors, provers), at most 8 seats and 18 entries together |
 
 Each entry of `values` is 176 bytes:
 
@@ -354,7 +353,7 @@ Each entry of `values` is 176 bytes:
 Eight value slots are enough, because at most eight seats are counted, each once.
 
 Constraints at creation:
-- `1 ≤ k ≤ q ≤ slots ≤ 8`, and `2q > slots`; with no measurement listed, `slots ≤ n_seats`;
+- `1 ≤ k ≤ q ≤ slots ≤ 8`, and `2q > slots`; with no image listed, `slots ≤ n_seats`;
 - `window_slots ≥ MIN_WINDOW_SLOTS`;
 - `expiry_slot > now + window_slots`;
 - `name_only ∈ {0, 1}`; if 0, then `1 ≤ n_keys ≤ 4`, distinct; if 1, `n_keys = 0`.
@@ -366,7 +365,7 @@ moving price: honest seats reading a moving value never agree.
 none is listed) make any value FINAL at once, whatever the others attest. `k` colluding seats make it FINAL if no
 accepted seat attests another value within `window_slots` of their last attestation: a watcher with one honest accepted
 seat turns that into CONTESTED, which then needs `q`. Since at most `slots` seats count and `2q > slots`, two values
-cannot both reach `q`. A consumer that runs no watcher should require `k = q`. With a measurement listed, `q` attested
+cannot both reach `q`. A consumer that runs no watcher should require `k = q`. With an image listed, `q` attested
 seats running it are `q` machines running one image, not `q` operators: one operator may run several, and a break of
 the image breaks them all.
 
@@ -477,15 +476,14 @@ Effect: write every field; `payer` = payer.
 
 ### 2.2 Tag 1, `Record`
 
-Accounts: `[payer s w, topic w, latest w, request, seat_record, keeper_token w, mint, token_program, system,
-(sponsorship w, vault w) × m]`, with `m` from 0 to 8; `seat_record` is the base program's attestation account of the
-request's seat (`["attest", seat]`), existing or not.
+Accounts: `[payer s w, topic w, latest w, request, keeper_token w, mint, token_program, system,
+(sponsorship w, vault w) × m]`, with `m` from 0 to 8.
 
 Data: none.
 
 Checks:
 1. `topic` is a Topic.
-2. `reading(topic, request, seat_record)` succeeds (§0.1); `seat` below is the request's.
+2. `reading(topic, request)` succeeds (§0.1); `seat` below is the request's.
 3. `latest` is the PDA `["latest", topic, seat]`.
    - If it does not exist: create it, paid by `payer`; set `topic`, `seat` and `payer`; increment
      `topic.latest_count`.
@@ -496,7 +494,7 @@ Checks:
    `m > 0`.
 5. For each pair: `sponsorship.topic == topic` (`BadAddress`); `vault` is the sponsorship's vault PDA; the pairs are
    distinct (`BadData`); the sponsorship's lists accept the reading (`NotListed` for a seat neither listed nor
-   attested, `Measurement`, `Floor`, `Prover`).
+   attested, `Image`, `Platform`, `Floor`, `Prover`).
 
 Effect on `latest`, with `now` the clock's unix time:
 - Key history.
@@ -545,15 +543,16 @@ The requester's own `Record` of the same request still claims it, once per spons
 
 Accounts: `[funder s w, sponsorship w, vault w, topic w, funder_token w, mint, token_program, system]`.
 
-Data: `id u64, rate u64, cap u64, n_slots u8, pins u8, accept (the lists' wire form: seats, measurements, floors,
+Data: `id u64, rate u64, cap u64, n_slots u8, pins u8, accept (the lists' wire form: seats, images, platforms, floors,
 provers), amount u64`. `pins` is a bitmap over the listed seats: bit `j` pins a slot to seat `j`.
 
 Checks:
 1. `topic` is a Topic.
-2. The lists parse (at most 8 entries, none twice, at least one seat or measurement), else `BadData`. No seat account is
+2. The lists parse (at most 8 seats and 18 entries, none twice, images and platforms together, at least one seat or
+   image), else `BadData`. No seat account is
    read: a listed address that is no seat never refreshes.
 3. `rate > 0` and `cap > 0`; `1 ≤ n_slots ≤ 16`; `pins` only over listed seats, at most `n_slots` of them; with no
-   measurement listed, `n_slots` at most the seats listed (no other seat could hold a slot). Else `BadData`.
+   image listed, `n_slots` at most the seats listed (no other seat could hold a slot). Else `BadData`.
 4. The PDAs are correct, and the accounts do not exist.
 
 Effect:
@@ -632,14 +631,14 @@ Checks:
 
 Effect: `state = OPEN`; `topic.ref_count += 1`.
 
-`Attest`, accounts `[payer s, tally w, topic, request, seat_record]`.
+`Attest`, accounts `[payer s, tally w, topic, request]`.
 
 Checks:
 1. `tally.topic == topic`.
-2. `reading(topic, request, seat_record)` succeeds.
+2. `reading(topic, request)` succeeds.
 3. `date ≥ tally.not_before` (`TooEarly`).
 4. Unless `name_only`: `spki ∈ tally.keys`, else `NotPinned`.
-5. The tally's lists accept the reading's seat and prover (`NotListed`, `Measurement`, `Floor`, `Prover`); the
+5. The tally's lists accept the reading's seat and prover (`NotListed`, `Image`, `Platform`, `Floor`, `Prover`); the
    reading's machine is not in `counted` yet (`NotNewer`); fewer than `slots` machines are counted (`Full`). The machine
    is `i = n_counted`.
 6. `state ∈ {OPEN, PROPOSED, CONTESTED}`, and 7. `slot ≤ expiry_slot` (`WrongState`).
@@ -791,7 +790,7 @@ with its own prover. The defences are outside the bounty:
 - readers combine seats of different operators and sources on different servers.
 
 Sponsors should take at least two machines of different operators. One operator with `n` TEE machines running a listed
-measurement can hold all `n` slots: slots count machines, not operators. A prover list is what adds independence.
+image can hold all `n` slots: slots count machines, not operators. A prover list is what adds independence.
 
 **Runway.** A consumer that relies on a sponsored topic may require a runway (vault balance over the sum of rates). A
 sponsor's notice is 600 s. Notice is not liveness: a feed nobody funds fails closed, and a consumer that needs a value
@@ -801,17 +800,18 @@ brings its own reading.
 
 One process refreshes Latests of one topic, `--rounds` times, `--every-s` apart. Per round:
 1. the seats: `--seat`, or up to four seats the sponsorships (and the tally) accept: of the listed seats the profile
-   reaches and every live attested seat running a listed measurement, found by its attestation record and reached at
+   reaches and every live attested seat running a listed image on a listed platform, found by its attestation record and reached at
    the endpoint the record names (`pqtlsn_sol_client::sentry::candidates`), those a sponsorship would pay now (a slot
    their machine holds or may take over, by `layout::sponsorship::choose` for a reading dated now), those paid by more
    sponsorships first, else at random. With every slot paid a reading of this second by machines it cannot ask, the
    round asks nothing and says so (`NO_SLOT`), unless `--tally` wants the reading anyway. With neither `--seat` nor a
    sponsorship, the profile's only seat;
 2. who proves: the keeper's own key where every list takes it (no prover listed, or it is one), a self-proving
-   request; otherwise a pool request naming one prover every list takes, at random, whose `prover run` answers it for
-   the prover fee while the keeper follows the request (`pqtlsn_sol_client::answer::awaited`). A named prover that
-   commits nothing within about two minutes is passed over by the process for an hour, and its request expires at its
-   deadline (settled and closed then by the keeper). The request is made from the Topic account itself: its name,
+   request; otherwise a pool request listing up to four provers every list takes, the one whose last `Commit` is the
+   most recent first, whose `prover run` answers it for the prover fee while the keeper follows the request
+   (`pqtlsn_sol_client::answer::awaited`). The first may commit at once, the others once its window
+   (`PROVER_WINDOW_SLOTS`) has passed; a first prover that let it pass is passed over by the process for an hour. A
+   request listing one prover that commits nothing expires at its deadline (settled and closed then by the keeper). The request is made from the Topic account itself: its name,
    template digest and query, the server key `--spki`. The reading then matches the topic byte for byte;
 3. if the request is FULFILLED, it reads the sponsorships again and `Record`s it with those whose lists take the reading
    and that have a slot for it now (each bounty to the keeper's own DREGG account, the profile's: the keeper is the
@@ -849,10 +849,10 @@ caller through the trait `Pda` (`create_program_address`: the syscall on-chain,
 1. **The account bytes it is handed.** It checks owner, magic, PDA and pins on those bytes, and cannot know they are
    the chain's. An off-chain caller must obtain them through `pqtlsn-feeds-fetch` (§4.1) or an equivalent. On-chain,
    the runtime supplies them.
-2. Its own pins: the feeds program id, the topics, whose readings it takes (seats, measurements with floors, provers:
+2. Its own pins: the feeds program id, the topics, whose readings it takes (seats, images and platforms with floors, provers:
    `pqtlsn_sol_wire::accept`), the server keys, k and the ages. Seats by address should be one per operator the reader
-   believes independent; nothing on-chain can tell two operators apart. A measurement takes every attested seat running
-   that image, each machine once (§0): machines, not operators.
+   believes independent; nothing on-chain can tell two operators apart. An image takes every attested seat running it
+   on a listed platform, each machine once (§0): machines, not operators.
 3. The base program's code, and the feeds program's immutability.
 
 ```rust
@@ -861,7 +861,7 @@ pub struct Account<'a> { pub owner: [u8; 32], pub address: [u8; 32], pub data: &
 pub struct Pins<'a> {
     pub feeds_program: [u8; 32],
     pub topics: &'a [[u8; 32]],             // Topic account addresses the reader accepts
-    pub accept: Accept<'a>,                 // seats, measurements and floors, provers (pqtlsn_sol_wire::accept)
+    pub accept: Accept<'a>,                 // seats, images, platforms and floors, provers (pqtlsn_sol_wire::accept)
     pub keys: &'a [([u8; 32], [u8; 32])],   // (topic, spki_sha256) pairs the reader accepts (the default)
     pub name_only: bool,                    // explicit opt-in: accept any key for a topic's name, aged per key
     pub min_key_age_s: u64,                 // with name_only: record_unix - first_unix of the reading's key
@@ -888,14 +888,14 @@ A call takes at most 32 accounts (`MAX_READINGS`; more, or `k = 0`, is `Bad`).
 
 Per account, all three check, in this order:
 1. owner = `feeds_program`, else `Owner`;
-2. magic `PQFLAT03` and length 696, else `Magic`;
+2. magic `PQFLAT03` and length 728, else `Magic`;
 3. `address` = PDA `["latest", topic, seat]` under `feeds_program`, else `Address`;
 4. `topic ∈ pins.topics`, else `Pin`;
 5. no address twice, else `Duplicate`.
 
 Then each account is either **fresh**, or skipped (skipping is not an error):
 - skipped unless `pins.accept` takes its seat (listed, or by the appraisal the Latest kept) and its `submitter` (a
-  reader that takes seats by measurement may be handed every Latest of its topics, and counts those it takes);
+  reader that takes seats by image may be handed every Latest of its topics, and counts those it takes);
 - skipped if `now − date_unix > max_age_s`, or if `date_unix > now + FUTURE_S`;
 - **key, by default:** skipped unless `(topic, spki_sha256) ∈ pins.keys`;
 - **key, with `name_only`:**
@@ -904,8 +904,8 @@ Then each account is either **fresh**, or skipped (skipping is not an error):
   - with `refuse_concurrent_keys`, if another entry has `last_unix ≥ now − max_age_s`, refuse the call with
     `ConcurrentKeys`.
 
-Only the newest fresh reading per machine (what `pins.accept` takes the Latest's seat as, its kept appraisal's platform
-for a seat taken by measurement) of each topic is kept: two seat identities of one TDX host are one reading, not two
+Only the newest fresh reading per machine (what `pins.accept` takes the Latest's seat as, its kept appraisal's machine
+for a seat taken by image) of each topic is kept: two seat identities of one TDX host are one reading, not two
 toward k. With `distinct_seats`, only the newest per machine across all the topics.
 
 **`agree`.**
@@ -990,11 +990,12 @@ cargo test -p pqtlsn-sol-client --test e2e a_fulfilled_request_is_a_feeds_readin
 What they cover, by test name in `sol/client/tests/feeds.rs` unless noted:
 - the reading rule, each check of §0.1 refused alone (`feeds_record_takes_a_reading_and_refuses_each_check_alone`);
 - the key history's runs on the chain clock (`feeds_the_key_history_keeps_runs_on_the_chain_clock`);
-- the acceptance rule: two attested seats nobody listed read at k = 2 by a reader taking their measurement, each
-  counted as itself, and a seat closed since still counting (its Latest, and a reading it gave before the close
+- the acceptance rule: two attested seats nobody listed read at k = 2 by a reader taking their image and platform,
+  each counted as its machine, and a seat closed since still counting (its Latest, and a reading it gave before the close
   recorded), a Latest closed by its payer at once
   (`feeds_attested_seats_nobody_listed_read_k2_and_a_closed_seats_readings_still_count`; the library's
-  `a_reader_counts_attested_seats_by_measurement_each_as_itself` for floors, another measurement and provers); a
+  `a_reader_counts_attested_seats_by_image_and_platform_each_as_its_machine` for floors, another image, another
+  platform and provers); a
   sponsorship paying attested seats through a listed prover only
   (`feeds_a_sponsorship_pays_attested_seats_from_their_measurements_slot_through_a_listed_prover`); a Tally counting
   attested machines once each (a second identity of a counted host refused), up to its slots
@@ -1038,10 +1039,10 @@ overhead (`solana rent 165` = 754,475 lamports).
 | Account | Bytes | Rent |
 |---|---|---|
 | Topic, 200-byte template | 812 | 0.00242 SOL ($0.15) |
-| Latest | 696 | 0.00212 SOL ($0.13) |
-| Sponsorship of one slot and one seat, plus its vault | 288 + 165 | 0.00183 SOL ($0.11) |
+| Latest | 728 | 0.00220 SOL ($0.13) |
+| Sponsorship of one slot and one seat, plus its vault | 289 + 165 | 0.00183 SOL ($0.11) |
 | each further slot | 88 | 0.00023 SOL ($0.014) |
-| Tally of three seats | 2,072 | 0.00567 SOL ($0.35), all of it back at its close |
+| Tally of three seats | 2,073 | 0.00567 SOL ($0.35), all of it back at its close |
 | SourceKey (one per key tree) | 8,320 | 0.02175 SOL ($1.33) |
 | SignedValue | 624 | 0.00194 SOL ($0.12) |
 

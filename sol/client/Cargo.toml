@@ -36,6 +36,8 @@ pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../wire" }
 pqtlsn-attest = { path = "../attest", features = ["host"] }
 pqtlsn-sol-extract = { path = "../extract" }
+# `unseal`: the program's own opener (`pqtlsn_sol_program::open`) run on the host takes its SHA-256 by this trait.
+pqtlsn-sbf-crypto = { path = "../sbf-crypto" }
 # pqtlsn-feeds' layouts, reading rule and reader calls, for `pqtlsn_sol_client::feeds` and `pqtlsn-sol feeds`.
 pqtlsn-feeds-read = { path = "../feeds/read" }
 pqtlsn-feeds-fetch = { path = "../feeds/fetch" }
@@ -69,7 +71,6 @@ solana-transaction = { version = "4.3", features = ["wincode"] }
 solana-compute-budget-interface = "3.1"
 wincode = "0.6.3"
 pqtlsn-attest = { path = "../attest", features = ["test-pki"] }
-pqtlsn-sbf-crypto = { path = "../sbf-crypto" }
 solana-clock = "=3.2.1"
 solana-account = "4.7"
 solana-address-lookup-table-interface = "3.2"

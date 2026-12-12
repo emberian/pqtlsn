@@ -51,7 +51,7 @@
 //! None of them is needed for the seat's safety: the seat's keys are made inside and never leave,
 //! the seat endorses only a session it served and releases only for its own commitment as its
 //! chain view shows it, and a consumer accepts a
-//! seat by its measurement and its attested key, never by its owner, payer or address. The vTPM's
+//! seat by its image, its platform and its attested key, never by its owner, payer or address. The vTPM's
 //! PCRs and the firmware's event log are read only to be printed. Any field in the host's input
 //! other than these four is refused.
 //!
@@ -92,9 +92,9 @@ use pqtlsn_attest::quote::Quote;
 use pqtlsn_crypto::hex;
 use pqtlsn_sol_seat::chain::{base58, ChainView};
 use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat, ReleaseJournal};
-use pqtlsn_sol_wire::jorts::SEAT_HEIGHT;
 use pqtlsn_sol_seat::soltx::{Address, Keypair};
 use pqtlsn_sol_wire::attest as wa;
+use pqtlsn_sol_wire::jorts::SEAT_HEIGHT;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
@@ -167,7 +167,7 @@ impl QuoteDevice for Tsm {
 /// option passes in place of the UKI's (PCR 12), credentials and add-ons the host put beside the
 /// UKI on the ESP (PCR 12), system extensions (PCR 13). The image's own boot leaves both PCRs
 /// zero. So when either is not zero this device reports `SHA-384(RTMR2 ‖ PCR12 ‖ PCR13)` as RTMR2:
-/// a seat booted with anything added reports another measurement, as it would in a TD.
+/// a seat booted with anything added reports another image, as it would in a TD.
 ///
 /// `"td_attributes": hex8` (optional) is the TD's attributes, which the host that launches a TD
 /// chooses (a debug TD is byte 0 bit 0); default: SEPT_VE_DISABLE alone.
@@ -608,7 +608,6 @@ fn counts_through(valid_until: i64, now: i64, margin: Duration) -> bool {
     now.saturating_add(i64::try_from(margin.as_secs()).unwrap_or(i64::MAX)) < valid_until
 }
 
-
 /// How many slots before its key's `EXPIRY` an attested seat stops admitting sessions: a session
 /// admitted then is released, or can no longer be, before the expiry. The session itself
 /// ([`SESSION_ALLOWANCE`], slots that last at least that long: `timing::lasting`), the longest
@@ -688,7 +687,8 @@ impl Registrar {
         let outside = matches!(self.owner, Owner::Address(_));
         let mut fields = vec![
             ("device", self.device.name().to_string()),
-            ("measurement", hex(&pqtlsn_attest::binding::measurement(&HostSha, &q))),
+            ("image", hex(&pqtlsn_attest::binding::image(&HostSha, &q))),
+            ("platform", hex(&pqtlsn_attest::binding::platform(&HostSha, &q))),
             ("mrtd", reg(td::MRTD)),
             ("rtmr0", reg(td::RTMR0)),
             ("rtmr1", reg(td::RTMR1)),
@@ -711,8 +711,8 @@ impl Registrar {
         let seat_exists = ChainView::account(&*self.chain, &self.seat).map_err(err)?.is_some();
         let bad = |e: pqtlsn_attest::Error| format!("the quote: {e:?}");
         // A renewal: the record exists, and the program takes a fresh quote for it from any signer
-        // when the evidence gives what the record holds (measurement, platform instance, link key,
-        // root, endpoint). So a seat whose owner's keypair is outside renews by its fee payer
+        // when the evidence gives what the record holds (image, platform, machine, link key, root,
+        // endpoint). So a seat whose owner's keypair is outside renews by its fee payer
         // alone, and needs the operator for its first registration only.
         if let (true, true, Owner::Address(_)) = (seat_exists, before.is_some(), &self.owner) {
             let payer = self.payer.address();
@@ -1285,7 +1285,9 @@ impl Seat {
                             "stopped",
                             &[(
                                 "why",
-                                format!("{why} and its sessions ended; a seat in a TD never rotates: its supervisor starts a successor with a fresh key"),
+                                format!(
+                                    "{why} and its sessions ended; a seat in a TD never rotates: its supervisor starts a successor with a fresh key"
+                                ),
                             )],
                         );
                         std::process::exit(crate::image::EXIT_KEY_SPENT);
@@ -1385,7 +1387,8 @@ pub fn left_by_an_earlier_boot(att: &[u8], endpoints: &[String], booted: i64) ->
     }
     let raw = &att[at::ENDPOINT..at::ENDPOINT + 64];
     let endpoint = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(64)];
-    let unix = wa::record_appraisal(att).map_or(i64::MAX, |a| i64::from_le_bytes(a[wa::appraisal::UNIX..wa::appraisal::UNIX + 8].try_into().expect("8 bytes")));
+    let unix = wa::record_appraisal(att)
+        .map_or(i64::MAX, |a| i64::from_le_bytes(a[wa::appraisal::UNIX..wa::appraisal::UNIX + 8].try_into().expect("8 bytes")));
     !endpoint.is_empty() && endpoints.iter().any(|e| !e.is_empty() && e.as_bytes() == endpoint) && unix < booted
 }
 
@@ -1473,7 +1476,12 @@ impl Closer {
         let seats: Vec<Address> = self.chain.program_accounts(&program, filters)?.into_iter().map(|(a, _)| a).collect();
         let records: Vec<Address> = seats.iter().map(|s| attestation_address(&program, s)).collect();
         let atts = self.chain.accounts(&records)?;
-        Ok(seats.into_iter().zip(atts).filter(|(_, a)| a.as_ref().is_some_and(|a| left_by_an_earlier_boot(&a.data, &self.endpoints, booted))).map(|(s, _)| s).collect())
+        Ok(seats
+            .into_iter()
+            .zip(atts)
+            .filter(|(_, a)| a.as_ref().is_some_and(|a| left_by_an_earlier_boot(&a.data, &self.endpoints, booted)))
+            .map(|(s, _)| s)
+            .collect())
     }
 
     /// One look at the retired seat `seat`: closed now if [`closable`], or why not.
@@ -1495,8 +1503,7 @@ impl Closer {
             {"memcmp": {"offset": rq::SEAT, "bytes": base58(seat)}},
             {"memcmp": {"offset": rq::STATE, "bytes": base58(&[rq::COMMITTED])}},
         ]);
-        let ends: Vec<u64> =
-            self.chain.program_accounts(&program, filters)?.iter().filter_map(|(_, d)| rq::release_end_of(d)).collect();
+        let ends: Vec<u64> = self.chain.program_accounts(&program, filters)?.iter().filter_map(|(_, d)| rq::release_end_of(d)).collect();
         if !closable(&ends, slot) {
             return Ok(Closing::Wait(format!(
                 "{} request(s) it serves may still be released, until slot {}",
@@ -1546,14 +1553,15 @@ mod tests {
         use pqtlsn_sol_wire::account::request as rq;
         let payer = Keypair::from_seed(&[1; 32]);
         let ix = crate::Ix::new([9; 32], [5; 32], [6; 32]);
-        let mut d = vec![0u8; rq::BUFFER + 32];
+        let mut d = vec![0u8; rq::SUITE + 1];
         d[rq::N_QUERIES] = 1;
+        d[rq::SUITE] = rq::SUITE_CHACHA20_POLY1305;
         let token = [0x70; 32];
         assert!(ix.release_and_open(payer.address(), [2; 32], [3; 32], &[0; 32], &token, &d).is_none(), "no buffer");
-        d[rq::BUFFER..].copy_from_slice(&[4; 32]);
+        d[rq::BUFFER..rq::BUFFER + 32].copy_from_slice(&[4; 32]);
         let both = ix.release_and_open(payer.address(), [2; 32], [3; 32], &[0; 32], &token, &d).unwrap();
         assert_eq!(both[0].data, pqtlsn_sol_wire::ix::release(&[0; 32], &token));
-        assert_eq!(both[1].data, pqtlsn_sol_wire::ix::open(pqtlsn_sol_wire::ix::open_budget_after_release(1)));
+        assert_eq!(both[1].data, pqtlsn_sol_wire::ix::open(pqtlsn_sol_wire::ix::open_budget_after_release(rq::SUITE_CHACHA20_POLY1305, 1)));
         assert_eq!(both[1].accounts[2].address, [4; 32]);
         let [limit, price] = soltx::compute_budget(soltx::CU_MAX, 7_772);
         let mut ixs = both.to_vec();
@@ -1614,12 +1622,12 @@ mod tests {
         assert_eq!(valid_until_of(&d[..at::LEN - 1]), None, "not an attestation account");
         d[0] ^= 1;
         assert_eq!(valid_until_of(&d), None, "another magic");
-        // An hour for the session, then the longest commit window and the finalized lag: 888 + 32
-        // slots at 600 ms, 552 s.
+        // An hour for the session, then the longest commit window and the finalized lag at the
+        // slowest slot: 1,587 + 32 slots at 600 ms, 971.4 s.
         let margin = lapse_margin();
-        assert_eq!(margin, Duration::from_millis(4_152_000));
-        assert!(counts_through(1_000_000, 1_000_000 - 4_153, margin));
-        assert!(!counts_through(1_000_000, 1_000_000 - 4_152, margin), "inside the margin");
+        assert_eq!(margin, Duration::from_millis(4_571_400));
+        assert!(counts_through(1_000_000, 1_000_000 - 4_572, margin));
+        assert!(!counts_through(1_000_000, 1_000_000 - 4_571, margin), "inside the margin");
         assert!(!counts_through(0, 1_765_000_000, margin), "before the first registration is seen");
     }
 
@@ -1632,7 +1640,8 @@ mod tests {
         let margin = expiry_margin_slots();
         use pqtlsn_sol_wire::timing;
         assert!(margin > timing::lasting(SESSION_ALLOWANCE.as_secs() * 1000) + rq::RELEASE_WINDOW_SLOTS);
-        let (boot, lifetime) = (1_000_000, 6_480_000);
+        assert_eq!(margin, 27_251, "an hour at 150 ms, the longest commit window, the finalized lag and the release window");
+        let (boot, lifetime) = (1_000_000, 30 * timing::DAY_SLOTS);
         let expiry = boot + lifetime;
         // Serving: the key's own count decides, through the slot before the margin.
         assert_eq!(endorsements_left(65_535, boot, expiry), 65_535);
@@ -1675,7 +1684,8 @@ mod tests {
         let mut att = vec![0u8; at::LEN];
         att[..8].copy_from_slice(&at::MAGIC);
         att[at::ENDPOINT..at::ENDPOINT + 16].copy_from_slice(b"34.1.2.3:47911\0\0");
-        att[at::UNIX..at::UNIX + 8].copy_from_slice(&1_000i64.to_le_bytes());
+        let unix = at::APPRAISAL + wa::appraisal::UNIX;
+        att[unix..unix + 8].copy_from_slice(&1_000i64.to_le_bytes());
         let here = ["34.1.2.3:47910".to_string(), "34.1.2.3:47911".to_string()];
         assert!(left_by_an_earlier_boot(&att, &here, 2_000));
         assert!(!left_by_an_earlier_boot(&att, &here, 1_000), "registered since this boot began: this boot's");

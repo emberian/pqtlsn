@@ -76,6 +76,21 @@ pub fn chacha20_poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciph
     Some(out)
 }
 
+/// [`chacha20_poly1305_open`] in the buffer it was received in: on a good tag `buf` becomes the
+/// plaintext (no second copy of a large frame exists at any point); on a bad tag, or input
+/// shorter than a tag, `false` and `buf` is left as it was.
+#[must_use]
+pub fn chacha20_poly1305_open_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], buf: &mut Vec<u8>) -> bool {
+    let Some(ct_len) = buf.len().checked_sub(TAG_LEN) else { return false };
+    let (ct, received) = buf.split_at(ct_len);
+    if !ct_eq(&chacha20_poly1305_tag(key, nonce, aad, ct), received) {
+        return false;
+    }
+    buf.truncate(ct_len);
+    xor_keystream_split(key, nonce, buf);
+    true
+}
+
 /// The RFC 8439 encryption keystream (from block 1) XORed into `data`, a large frame split over
 /// worker threads: part `i` starts at its own block counter, so the bytes are exactly those of one
 /// sequential pass. The engine's links carry frames of tens of megabytes (the leaky-AND blocks, the
@@ -189,6 +204,23 @@ mod tests {
             assert_eq!(&sealed[..len], &want[..]);
             assert_eq!(chacha20_poly1305_open(&k, &n, b"aad", &sealed).as_deref(), Some(&pt[..]));
         }
+    }
+
+    /// Opening in place gives the RFC vector's plaintext in the received buffer, and on a forged
+    /// tag or a short input refuses and leaves the buffer as it was.
+    #[test]
+    fn opening_in_place_is_opening() {
+        let aad = unhex(AAD);
+        let mut buf = [unhex(CT), unhex(TAG)].concat();
+        assert!(chacha20_poly1305_open_in_place(&key(), &nonce(), &aad, &mut buf));
+        assert_eq!(buf, PT);
+        let mut forged = [unhex(CT), unhex(TAG)].concat();
+        *forged.last_mut().unwrap() ^= 1;
+        let before = forged.clone();
+        assert!(!chacha20_poly1305_open_in_place(&key(), &nonce(), &aad, &mut forged));
+        assert_eq!(forged, before);
+        let mut short = vec![0u8; TAG_LEN - 1];
+        assert!(!chacha20_poly1305_open_in_place(&key(), &nonce(), &aad, &mut short));
     }
 
     #[test]

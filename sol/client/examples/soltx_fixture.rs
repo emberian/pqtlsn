@@ -37,7 +37,8 @@ fn ix_json(ix: &Instruction) -> Value {
 
 /// The v1 transaction of SDK instructions, as `common::v1_tx` makes it of the client's.
 fn v1_sdk(ixs: &[Instruction], signers: &[&Keypair], bh: solana_message::Hash) -> solana_transaction::versioned::VersionedTransaction {
-    let msg = solana_message::v1::Message::try_compile_with_config(&signers[0].pubkey(), ixs, bh, common::v1_config(pqtlsn_sol_seat::soltx::CU_MAX)).unwrap();
+    let msg = solana_message::v1::Message::try_compile_with_config(&signers[0].pubkey(), ixs, bh, common::v1_config(pqtlsn_sol_seat::soltx::CU_MAX))
+        .unwrap();
     solana_transaction::versioned::VersionedTransaction::try_new(solana_message::VersionedMessage::V1(msg), signers).unwrap()
 }
 

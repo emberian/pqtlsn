@@ -80,7 +80,9 @@ fn committed_from_ledger(ctx: &Ctx, request: &[u8; 32]) -> Res<pqtlsn_sol_seat::
     let sigs = ctx.chain.call("getSignaturesForAddress", json!([crate::out::b58(request), {"limit": 1000, "commitment": ctx.chain.commitment()}]))?;
     for s in sigs.as_array().into_iter().flatten().filter(|s| s["err"].is_null()) {
         let Some(sig) = s["signature"].as_str() else { continue };
-        let tx = ctx.chain.call("getTransaction", json!([sig, {"commitment": ctx.chain.commitment(), "maxSupportedTransactionVersion": 1, "encoding": "json"}]))?;
+        let tx = ctx
+            .chain
+            .call("getTransaction", json!([sig, {"commitment": ctx.chain.commitment(), "maxSupportedTransactionVersion": 1, "encoding": "json"}]))?;
         if !tx["meta"]["err"].is_null() {
             continue;
         }

@@ -49,6 +49,19 @@ impl Bond {
     }
 }
 
+/// What a `Commit` opens the statement's release commitment with: the request's answer decides
+/// which (`pqtlsn_sol_wire::account::request::ANSWER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// A public request (a deferred statement, kind 2): the pad and the salt that open its pad
+    /// commitment, posted; the program opens the response.
+    Posted { pad: [u8; 32], salt: [u8; 32] },
+    /// A sealed request (a sealed statement, kind 4): the pad sealed to the request's recipient
+    /// (`crate::chain::seal_pad`), which the program stores and never reads. The pad itself is
+    /// never posted.
+    Sealed { sealed_pad: [u8; rq::SEALED_PAD_LEN] },
+}
+
 /// What a prover commits for one session.
 #[derive(Clone, Copy, Debug)]
 pub struct Commitment<'a> {
@@ -57,8 +70,9 @@ pub struct Commitment<'a> {
     pub request: Address,
     /// The serving seat: one of the request's seats ([`rq::SEATS`]), whose endorsement this is.
     pub seat: Address,
-    /// The bytes of the session's statement: the 355 of a kind-2 statement, the one kind the
-    /// program commits (another is refused there, not here).
+    /// The bytes of the session's statement: the 355 of a kind-2 statement (a public request) or
+    /// a kind-4 one (a sealed request), the kinds the program commits (another is refused there,
+    /// not here).
     pub statement: &'a [u8],
     /// The seat's endorsement ([`pqtlsn_sol_wire::release::ENDORSEMENT_LEN`] bytes), written at
     /// the buffer's offset 0.
@@ -66,8 +80,7 @@ pub struct Commitment<'a> {
     /// The response records as the wire carried them, concatenated, written from
     /// [`ix::WRITE_RECORDS`].
     pub records: &'a [u8],
-    pub pad: [u8; 32],
-    pub salt: [u8; 32],
+    pub opening: Opening,
     /// The bond's accounts, for a request that takes one.
     pub bond: Option<Bond>,
 }
@@ -125,14 +138,18 @@ impl Commitment<'_> {
     }
 
     /// `Commit`: `[submitter s, request w, seat w, attestation, buffer w]` and, bonded,
-    /// `[prover_token w, escrow w, mint, token_program]`; the statement, the pad and salt and
-    /// `Keccak-256` of the records. `attestation` is the seat's record address
+    /// `[prover_token w, escrow w, mint, token_program]`; the statement, the opening (the pad and
+    /// salt, or the sealed pad) and `Keccak-256` of the records. `attestation` is the seat's record address
     /// (`["attest", seat]`), which the program reads only for an attested seat.
     #[must_use]
     pub fn commit(&self) -> Instruction {
         let r = pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[self.records]);
-        let mut d = vec![0u8; 1 + self.statement.len() + 96];
-        let n = ix::commit(&mut d, self.statement, &self.pad, &self.salt, &r).expect("sized for the statement");
+        let mut d = vec![0u8; 1 + self.statement.len() + rq::SEALED_PAD_LEN + 32];
+        let n = match &self.opening {
+            Opening::Posted { pad, salt } => ix::commit(&mut d, self.statement, pad, salt, &r),
+            Opening::Sealed { sealed_pad } => ix::commit_sealed(&mut d, self.statement, sealed_pad, &r),
+        }
+        .expect("sized for the statement");
         d.truncate(n);
         let mut a = vec![
             AccountMeta::readonly_signer(self.submitter),
@@ -272,10 +289,10 @@ pub const SYSTEM_CU: u32 = 150;
 pub fn upload_limit(program: &Address, ixs: &[Instruction]) -> u32 {
     ixs.iter()
         .map(|i| match (i.program == *program, i.data.first()) {
-            _ if i.program == soltx::SYSTEM => SYSTEM_CU,
             (true, Some(&ix::WRITE)) => WRITE_CU,
             (true, Some(&ix::COMMIT)) => COMMIT_CU,
             (true, Some(&ix::CLOSE_BUFFER)) => CLOSE_BUFFER_CU,
+            _ if i.program == soltx::SYSTEM => SYSTEM_CU,
             _ => soltx::CU_MAX,
         })
         .fold(0u32, u32::saturating_add)
@@ -342,8 +359,7 @@ pub fn upload_waves(records_len: usize) -> u64 {
         statement: &statement,
         endorsement: &endorsement,
         records: &records,
-        pad: [0; 32],
-        salt: [0; 32],
+        opening: Opening::Posted { pad: [0; 32], salt: [0; 32] },
         bond: Some(Bond { prover_token: [5; 32], escrow: [6; 32], mint: [7; 32] }),
     };
     let fits = |ixs: &[Instruction]| {
@@ -418,8 +434,7 @@ impl TxCommitter {
             statement: s.statement,
             endorsement: s.endorsement,
             records,
-            pad: s.pad,
-            salt: s.salt,
+            opening: s.opening,
             bond,
         };
         let len = rq::BUFFER_HEAD + s.endorsement.len() + records.len();
@@ -501,6 +516,8 @@ mod tests {
         assert_eq!(soltx::RESEND_EVERY.as_millis(), u128::from(RESEND_MS));
         assert_eq!(2 * soltx::SUBMIT_TIMEOUT.as_millis(), u128::from(RELEASE_MS), "the release window holds two of the seat's sends");
         assert_eq!(commit_window(rq::MAX_COMMITTED as usize), rq::MAX_COMMIT_WINDOW_SLOTS);
+        // A posted release is posted again only after the finalized lag could have shown it.
+        assert!(crate::chain::REPOST_AFTER.as_millis() >= u128::from(pqtlsn_sol_wire::timing::at_most_ms(FINALITY_SLOTS)));
     }
 
     /// Audit #16: a v1 commitment offers the profile's priority fee as a legacy one does, priced
@@ -580,8 +597,7 @@ mod tests {
                 statement: &statement,
                 endorsement: &endorsement,
                 records: &records,
-                pad: [5; 32],
-                salt: [6; 32],
+                opening: Opening::Posted { pad: [5; 32], salt: [6; 32] },
                 bond: Some(Bond::of(&[2; 32], &sender.submitter.address(), &[3; 32], &[8; 32])),
             };
             let plan = upload(&c, true, 2_000_000, |ixs| sender.signed(ixs, &[0; 32]).is_ok());
@@ -636,8 +652,7 @@ mod tests {
                 statement: &statement,
                 endorsement: &endorsement,
                 records: &records,
-                pad: [5; 32],
-                salt: [6; 32],
+                opening: Opening::Posted { pad: [5; 32], salt: [6; 32] },
                 bond: bonded.then_some(bond),
             };
             let body = c.body();

@@ -54,7 +54,7 @@ pub struct Reading<'a> {
 }
 
 /// Whether `request` (an account of `base_program`) is a reading of `terms` at chain time `now`,
-/// the seat's appraisal the request's copy, read under `root` (`_record` is not read); on refusal, the
+/// the seat's appraisal the request's copy, read under `root`; on refusal, the
 /// number of the check of
 /// §0.1 that failed (1 to 10; 6 and 7 are retired: the seat is the request's, live or not).
 pub fn reading<'a, H: Keccak>(
@@ -63,7 +63,6 @@ pub fn reading<'a, H: Keccak>(
     root: &[u8; 32],
     terms: &Terms<'_>,
     request: View<'a>,
-    _record: Option<&[u8]>,
     now: i64,
 ) -> Result<Reading<'a>, u8> {
     let r = request.data;
@@ -166,7 +165,7 @@ pub(crate) mod tests {
     fn run(r: &[u8], now: i64) -> Result<Reading<'static>, u8> {
         let q = query();
         let r: &'static [u8] = Box::leak(r.to_vec().into_boxed_slice());
-        reading(&H, &BASE, &[0; 32], &terms(&q), View { address: &[1; 32], owner: &BASE, data: r }, None, now)
+        reading(&H, &BASE, &[0; 32], &terms(&q), View { address: &[1; 32], owner: &BASE, data: r }, now)
     }
 
     extern crate std;
@@ -209,6 +208,6 @@ pub(crate) mod tests {
         // R1: another owner.
         let q = query();
         let r = request(date, b"1");
-        assert_eq!(reading(&H, &BASE, &[0; 32], &terms(&q), View { address: &[1; 32], owner: &[2; 32], data: &r }, None, NOW).unwrap_err(), 1);
+        assert_eq!(reading(&H, &BASE, &[0; 32], &terms(&q), View { address: &[1; 32], owner: &[2; 32], data: &r }, NOW).unwrap_err(), 1);
     }
 }

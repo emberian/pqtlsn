@@ -295,6 +295,11 @@ pub struct CreateRequest<'a> {
     pub check: u8,
     /// [`crate::account::request::ENGINES`]: the engines whose sessions may commit it.
     pub engines: u8,
+    /// [`crate::account::request::ANSWER`]: who can read the answer.
+    pub answer: u8,
+    /// [`crate::account::request::RECIPIENT`]: a sealed request's recipient (an Ed25519 public
+    /// key), zero for a public one ([`Self::recipient_fits`]).
+    pub recipient: [u8; 32],
     /// [`crate::account::request::N_REQUESTS`]: 1 to [`crate::account::request::MAX_REQUESTS`].
     pub n_requests: u8,
     /// [`crate::account::request::MAX_RESPONSE_RECORDS`], 0 for the largest ([`Self::limits`]).
@@ -315,18 +320,27 @@ pub struct CreateRequest<'a> {
 }
 
 /// Bytes of a [`CreateRequest`] encoding besides its server name, URL and query: the tag, the two
-/// bumps, four `u64`s, the five policy bytes, the request count and the two limits, the provers'
-/// count, the key digest, the name's length, the template digest and the URL's `u16` length. A
-/// caller sizing a buffer for the largest terms it accepts adds its maxima of the provers (32
-/// bytes each), the name, the URL and the query to this.
-pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 2 + 4 * 8 + 5 + 1 + 2 + 4 + 1 + 32 + 1 + 32 + 2;
+/// bumps, four `u64`s, the six policy bytes, the request count and the two limits, the provers'
+/// count, the recipient, the key digest, the name's length, the template digest and the URL's `u16`
+/// length. A caller sizing a buffer for the largest terms it accepts adds its maxima of the provers
+/// (32 bytes each), the name, the URL and the query to this.
+pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 2 + 4 * 8 + 6 + 1 + 2 + 4 + 1 + 32 + 32 + 1 + 32 + 2;
 
 impl<'a> CreateRequest<'a> {
     /// The policy these terms ask for, on the axes of the table of combinations
     /// ([`crate::policy::Request`]); `None` for a byte no axis has.
     #[must_use]
     pub const fn policy(&self) -> Option<crate::policy::Request> {
-        crate::policy::Request::of(self.mode, self.shape, self.check, self.prover_pay, self.engines)
+        crate::policy::Request::of(self.mode, self.shape, self.check, self.prover_pay, self.engines, self.answer)
+    }
+
+    /// Whether the recipient fits the answer: a sealed request names one (not zero), a public one
+    /// none. The program refuses the terms otherwise (`POLICY`). Whether the key has a secret
+    /// (lies on the curve, outside the small subgroup) is the requester's to check: a box to a key
+    /// nobody holds is lost to its own requester.
+    #[must_use]
+    pub fn recipient_fits(&self) -> bool {
+        (self.answer == crate::account::request::ANSWER_SEALED) == (self.recipient != [0; 32])
     }
 
     /// Why the program refuses these terms' policy, if it does ([`crate::policy::request`], the
@@ -379,13 +393,14 @@ impl<'a> CreateRequest<'a> {
         for v in [self.nonce, self.prover_fee, self.seat_fee, self.deadline_slot] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
-        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check, self.engines, self.n_requests])?;
+        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check, self.engines, self.answer, self.n_requests])?;
         put(out, &mut at, &self.max_response_records.to_le_bytes())?;
         put(out, &mut at, &self.max_response_bytes.to_le_bytes())?;
         put(out, &mut at, &[u8::try_from(self.provers.len()).ok()?])?;
         for p in self.provers {
             put(out, &mut at, p)?;
         }
+        put(out, &mut at, &self.recipient)?;
         put(out, &mut at, &self.spki_sha256)?;
         put(out, &mut at, &[u8::try_from(self.server_name.len()).ok()?])?;
         put(out, &mut at, self.server_name)?;
@@ -416,11 +431,13 @@ impl<'a> CreateRequest<'a> {
         let prover_pay = take(1)?[0];
         let check = take(1)?[0];
         let engines = take(1)?[0];
+        let answer = take(1)?[0];
         let n_requests = take(1)?[0];
         let max_response_records = u16::from_le_bytes(take(2)?.try_into().ok()?);
         let max_response_bytes = u32::from_le_bytes(take(4)?.try_into().ok()?);
         let n = usize::from(take(1)?[0]);
         let provers = take(n.checked_mul(32)?)?.as_chunks::<32>().0;
+        let recipient = take(32)?.try_into().ok()?;
         let spki_sha256 = take(32)?.try_into().ok()?;
         let n = usize::from(take(1)?[0]);
         let server_name = take(n)?;
@@ -439,6 +456,8 @@ impl<'a> CreateRequest<'a> {
             prover_pay,
             check,
             engines,
+            answer,
+            recipient,
             n_requests,
             max_response_records,
             max_response_bytes,
@@ -457,6 +476,28 @@ impl<'a> CreateRequest<'a> {
 /// that open the statement's pad commitment, and the response commitment `R` the buffer's records
 /// must hash to ([`pqtlsn_wire::records::buffer_commitment`] of the records the prover commits).
 pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 96;
+
+/// [`COMMIT`] data of a sealed request: `1 + 355 + 80 + 32` bytes: the statement (kind 4), the
+/// prover's pad sealed to the request's recipient
+/// ([`crate::account::request::SEALED_PAD_LEN`] bytes, under [`crate::release::sealed_pad_info`]
+/// and the statement digest; the program stores it and does not read it) and `R`.
+pub const COMMIT_SEALED_LEN: usize = 1 + STATEMENT_LEN + crate::account::request::SEALED_PAD_LEN + 32;
+
+/// [`COMMIT`] data of a sealed request ([`COMMIT_SEALED_LEN`]).
+#[must_use]
+pub fn commit_sealed(
+    out: &mut [u8],
+    statement: &[u8],
+    sealed_pad: &[u8; crate::account::request::SEALED_PAD_LEN],
+    resp_commit: &[u8; 32],
+) -> Option<usize> {
+    let mut at = 0;
+    put(out, &mut at, &[COMMIT])?;
+    put(out, &mut at, statement)?;
+    put(out, &mut at, sealed_pad)?;
+    put(out, &mut at, resp_commit)?;
+    Some(at)
+}
 
 /// [`COMMIT`] data for `statement`, the bytes of a `pqtlsn/statement` (355 for the kind 2 the
 /// program takes; another kind's length is written as given and refused by the program).
@@ -505,17 +546,36 @@ pub fn open(budget: u32) -> [u8; 5] {
     [OPEN, b[0], b[1], b[2], b[3]]
 }
 
-/// Ciphertext bytes one `Open` transaction asks for: about 91 CU a byte, within the 1.4M
-/// compute units a transaction may ask for.
+/// Ciphertext bytes one `Open` transaction asks for under ChaCha20-Poly1305 with one query: about
+/// 89 CU a byte, within the 1.4M compute units a transaction may ask for.
 pub const OPEN_BUDGET: u32 = 14_336;
 
-/// [`OPEN_BUDGET`] for a request of `n_queries` queries, each fed every byte: opening costs about
-/// 72 CU a byte plus 17 a byte for each query (measured, LiteSVM, 16.5 kB fixture), so the bytes
-/// one transaction opens scale by `89 / (72 + 17 n)`, in whole 64-byte chunks.
+/// The compute units an `Open`'s bytes are budgeted against: [`OPEN_BUDGET`] at 89 a byte.
+pub const OPEN_CU: u32 = OPEN_BUDGET * 89;
+
+/// What a ciphertext byte costs the record opener of the committed suite
+/// ([`crate::account::request::SUITE`]), compute units, before the queries' share, and what the
+/// opener costs once a transaction (AES-128-GCM's round keys and GHASH tables, made again in
+/// every `Open`). Measured in LiteSVM on the 16.5 kB fixture (`sol/program/tests/attribution.rs`,
+/// `aes128_gcm_opens_within_the_cap_and_is_measured`, 2026-12-12): a whole `Open` is 92.4 CU a byte
+/// with one query and 207.0 with eight under ChaCha20-Poly1305, 116.2 and 230.9 under AES-128-GCM
+/// (23.8 more a byte at either count), and an AES-128-GCM transaction 1,828 CU more besides.
 #[must_use]
-pub fn open_budget(n_queries: usize) -> u32 {
-    let n = n_queries.clamp(1, crate::account::request::MAX_QUERIES) as u32;
-    (OPEN_BUDGET * 89 / (72 + 17 * n)) & !63
+pub const fn opener_cu(suite: u8) -> (u32, u32) {
+    if suite == crate::account::request::SUITE_AES_128_GCM {
+        (96, 1_830)
+    } else {
+        (72, 0)
+    }
+}
+
+/// [`OPEN_BUDGET`] for a request of `n_queries` queries, each fed every byte, whose session ran
+/// `suite` ([`crate::account::request::SUITE`]): opening costs the opener's units a byte
+/// ([`opener_cu`]) plus 17 a byte for each query (measured, LiteSVM, 16.5 kB fixture), so the
+/// bytes one transaction opens are [`OPEN_CU`] over that, in whole 64-byte chunks.
+#[must_use]
+pub fn open_budget(suite: u8, n_queries: usize) -> u32 {
+    open_budget_beside(suite, n_queries, 0)
 }
 
 /// Compute units kept for the seat's `Release` when an `Open` follows it in the same transaction:
@@ -527,9 +587,17 @@ pub const RELEASE_ROOM: u32 = 12_000;
 /// [`open_budget`] for the `Open` that shares its transaction with the `Release`: the bytes that
 /// fit beside [`RELEASE_ROOM`].
 #[must_use]
-pub fn open_budget_after_release(n_queries: usize) -> u32 {
+pub fn open_budget_after_release(suite: u8, n_queries: usize) -> u32 {
+    open_budget_beside(suite, n_queries, RELEASE_ROOM)
+}
+
+/// [`open_budget`] for an `Open` that leaves `room` compute units of its transaction to other
+/// instructions.
+#[must_use]
+pub fn open_budget_beside(suite: u8, n_queries: usize, room: u32) -> u32 {
     let n = n_queries.clamp(1, crate::account::request::MAX_QUERIES) as u32;
-    ((OPEN_BUDGET * 89 - RELEASE_ROOM) / (72 + 17 * n)) & !63
+    let (per_byte, fixed) = opener_cu(suite);
+    ((OPEN_CU - room - fixed) / (per_byte + 17 * n)) & !63
 }
 
 #[cfg(test)]
@@ -541,12 +609,20 @@ mod tests {
     /// numbers); within `open_budget`, whose transaction has no release in it.
     #[test]
     fn the_open_budget_beside_a_release() {
-        assert_eq!((open_budget_after_release(1), open_budget_after_release(8)), (14_144, 6_016));
-        assert_eq!(open_budget_after_release(0), open_budget_after_release(1));
-        assert_eq!(open_budget_after_release(99), open_budget_after_release(8));
-        for n in 1..=crate::account::request::MAX_QUERIES {
-            assert!(open_budget_after_release(n) < open_budget(n));
-            assert_eq!(open_budget_after_release(n) % 64, 0);
+        use crate::account::request::{SUITE_AES_128_GCM as AES, SUITE_CHACHA20_POLY1305 as CHACHA};
+        assert_eq!((open_budget_after_release(CHACHA, 1), open_budget_after_release(CHACHA, 8)), (14_144, 6_016));
+        assert_eq!(open_budget(CHACHA, 1), OPEN_BUDGET);
+        assert_eq!((open_budget(AES, 1), open_budget(AES, 8)), (11_264, 5_440));
+        assert_eq!((open_budget_after_release(AES, 1), open_budget_after_release(AES, 8)), (11_136, 5_376));
+        for suite in [CHACHA, AES] {
+            assert_eq!(open_budget_after_release(suite, 0), open_budget_after_release(suite, 1));
+            assert_eq!(open_budget_after_release(suite, 99), open_budget_after_release(suite, 8));
+            for n in 1..=crate::account::request::MAX_QUERIES {
+                assert!(open_budget_after_release(suite, n) < open_budget(suite, n));
+                assert_eq!(open_budget_after_release(suite, n) % 64, 0);
+                // AES-128-GCM costs more a byte: fewer bytes a transaction.
+                assert!(suite == CHACHA || open_budget(AES, n) < open_budget(CHACHA, n));
+            }
         }
         assert_eq!(open(14_144), [OPEN, 0x40, 0x37, 0, 0]);
     }
@@ -564,6 +640,8 @@ mod tests {
             prover_pay: crate::account::request::PAY_ON_MATCH,
             check: crate::account::request::CHECK_TAGS | crate::account::request::CHECK_CLOSE,
             engines: crate::account::request::ENGINES_AUTHENTICATED_ONLY,
+            answer: crate::account::request::ANSWER_PUBLIC,
+            recipient: [0; 32],
             n_requests: 22,
             max_response_records: 70,
             max_response_bytes: 66_000,
@@ -581,12 +659,12 @@ mod tests {
         assert_eq!(out[..3], [CREATE_REQUEST, 254, 251]);
         assert_eq!(CreateRequest::parse(&out[1..n]), Some((c, bumps)));
         // Cut inside the url: its length no longer fits.
-        let cut = 1 + 2 + 4 * 8 + 5 + 7 + 1 + 64 + 32 + 1 + 15 + 32 + 2 + 3;
+        let cut = 1 + 2 + 4 * 8 + 6 + 7 + 1 + 64 + 32 + 32 + 1 + 15 + 32 + 2 + 3;
         assert_eq!(CreateRequest::parse(&out[1..cut]), None);
         assert_eq!(c.encode(bumps, &mut out[..n - 1]), None);
-        assert_eq!(out[1 + 2 + 32 + 5..1 + 2 + 32 + 5 + 7], [22, 70, 0, 0xd0, 0x01, 0x01, 0]);
+        assert_eq!(out[1 + 2 + 32 + 6..1 + 2 + 32 + 6 + 7], [22, 70, 0, 0xd0, 0x01, 0x01, 0]);
         // The provers' count, then the keys in order.
-        let at = 1 + 2 + 32 + 5 + 7;
+        let at = 1 + 2 + 32 + 6 + 7;
         assert_eq!((out[at], out[at + 1], out[at + 33]), (2, 4, 6));
         // A count claiming more keys than the data holds does not parse.
         out[at] = 200;
@@ -596,6 +674,20 @@ mod tests {
         let m = open.encode(bumps, &mut out).unwrap();
         assert_eq!((m, out[at]), (n - 64, 0));
         assert_eq!(CreateRequest::parse(&out[1..m]), Some((open, bumps)));
+        // A sealed request: its answer byte after the engines, its recipient after the provers.
+        let sealed = CreateRequest {
+            mode: crate::account::request::MODE_SELF,
+            answer: crate::account::request::ANSWER_SEALED,
+            recipient: [0x5e; 32],
+            provers: &[],
+            ..c
+        };
+        let m = sealed.encode(bumps, &mut out).unwrap();
+        assert_eq!((out[1 + 2 + 32 + 5], &out[at + 1..at + 33]), (crate::account::request::ANSWER_SEALED, &[0x5e; 32][..]));
+        assert_eq!(CreateRequest::parse(&out[1..m]), Some((sealed, bumps)));
+        assert!(sealed.recipient_fits() && open.recipient_fits());
+        assert!(!CreateRequest { recipient: [0; 32], ..sealed }.recipient_fits(), "a sealed request names its recipient");
+        assert!(!CreateRequest { recipient: [1; 32], ..open }.recipient_fits(), "a public request names none");
     }
 
     /// A limit of 0 is the largest; one above the largest is refused; the rest are as declared.
@@ -612,6 +704,8 @@ mod tests {
             prover_pay: 0,
             check: 0,
             engines: 0,
+            answer: 0,
+            recipient: [0; 32],
             n_requests: 1,
             max_response_records: records,
             max_response_bytes: bytes,

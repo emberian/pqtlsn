@@ -48,51 +48,101 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
 /// Connections one source may hold within their hello deadline by default.
 pub const DEFAULT_PER_SOURCE: usize = 8;
 
-/// Peak memory a session is admitted for.
-///
-/// Calibrated on the measured peak RSS of one two-party session on Linux (x86-64, glibc, notary
-/// on Hetzner fsn1, `GET /` requests): 442 MB asymmetric, 815 MB authenticated, for both
-/// ML-KEM-1024 and X25519MLKEM768, with a 10% margin. The request stage's share grows with
-/// `max_request_len`: about 310 AND gates per byte (42,113 for a 134-byte record), each needing
-/// one authenticated bit (asymmetric, 33 bytes with both halves) or a triple and its bits
-/// (authenticated, about 100 bytes), so 12 KiB and 32 KiB per byte bound it from above, for each
-/// of [`Config::requests`] records. The relayed response ([`Config::max_response_len`]) is held twice beyond the link's backlog: the
-/// frame as received and its records unframed. A session that may run the response check
-/// ([`crate::session::preprocessing_budget`] then makes the check's material for
-/// [`crate::respcheck::EXPECTED_RESPONSE`] per request ahead) peaks higher (`check_memory` per
-/// request, measured for one).
-#[must_use]
-pub fn session_memory(cfg: &Config) -> usize {
-    const MB: usize = 1 << 20;
-    let (base, per_byte) = match cfg.engine {
-        Engine::Asymmetric => (490 * MB, 12 << 10),
-        _ => (900 * MB, 32 << 10),
-    };
-    // A seat's state grows with the number of peers its authenticated bits are MAC'd to: every
-    // other party.
-    let peers = cfg.computing() - 1;
-    // And every link it holds (to the prover and to each other seat) may hold its bounded backlog
-    // of frames received ahead of the protocol.
-    let links = cfg.mode.seats().max(1);
-    let requests = usize::from(cfg.requests.max(1));
-    let check = if crate::session::may_check_response(cfg) { requests * check_memory(cfg.engine) } else { 0 };
-    (base + per_byte * cfg.max_request_len * requests) * peers.max(1) + crate::net::LINK_BACKLOG * links + 2 * cfg.max_response_len + check
+/// What one seat's session holds at its peak, by engine: measured on bb2 (x86-64, glibc,
+/// 2026-12-12) one session per seat process (`examples/party_heap.rs`, ML-KEM-1024, ChaCha20,
+/// deferred release, requests of 70 bytes, answers of a head and two body records), as the larger
+/// of the resident high-water mark's growth over the process before the session and the heap's
+/// peak. Authenticated: 832 MiB (835.9 and 832.7 resident, two runs, less 4.0 before), 1,084 MiB
+/// checked (1,087.6 and 1,087.8), 1,678 MiB checked with four requests, 1,097 MiB unchecked with
+/// four; checked with 17, 32, 64 and 128 response records 1,197, 1,649, 3,158 and 6,148 MiB (heap
+/// above resident from 32 records). Asymmetric: 359 MiB (363.0 and 354.9), 411 MiB checked (414.7
+/// and 414.6), 626 MiB checked with four requests; checked with 17, 64 and 128 records 649, 1,420
+/// and 2,643 MiB. Checked with request records of 4,096 and 16,383 bytes: authenticated 1,369 and
+/// 2,399 MiB, asymmetric (16,383) 1,751 MiB (heap; 1,257 resident).
+struct Peak {
+    /// One request, no response check.
+    base: usize,
+    /// Each request after the first: its record's preprocessing.
+    per_request: usize,
+    /// What the response check adds for the expected response of one request
+    /// ([`crate::respcheck::EXPECTED_RESPONSE`], made in the preprocessing).
+    check: usize,
+    /// The same for each request after the first.
+    check_per_request: usize,
+    /// Each checked response record past the expected response: its material made on demand, and
+    /// its share of the check's stages. The steepest step measured: from 64 to 128 records (from 4
+    /// to 17 records each costs less, the preprocessed pool covering part of it).
+    per_record: usize,
+    /// Each byte of request record (`max_request_len`, per request): from 96 to 16,383 bytes,
+    /// 1,315 MiB authenticated and 1,340 MiB asymmetric.
+    per_byte: usize,
 }
 
-/// What the response check's preprocessing adds to one party's peak heap, per engine: measured
-/// (`tests/session_memory.rs`, a deferred two-party session on the expected response, ML-KEM-1024,
-/// macOS arm64 and Linux x86-64 alike) at 174 to 219 MiB authenticated (its 339k triples and their
-/// bits) and 18 to 41 MiB asymmetric (its authenticated bits: the checked peak is the same in every
-/// run, the unchecked session's peak it is compared with moves by 23 MiB a party between trees),
-/// with a margin above the largest. A session
-/// whose check makes its material on demand peaks no higher than one without the check: that
-/// material is made after the session's own pool is spent.
-const fn check_memory(engine: Engine) -> usize {
-    const MB: usize = 1 << 20;
+const MIB: usize = 1 << 20;
+
+const fn peak(engine: Engine) -> Peak {
     match engine {
-        Engine::Asymmetric => 48 * MB,
-        _ => 256 * MB,
+        // Four requests checked: 626 = 411 + 3 x 72 (no unchecked run of four: all of it is booked
+        // per request, check or not).
+        Engine::Asymmetric => {
+            Peak { base: 359 * MIB, per_request: 72 * MIB, check: 52 * MIB, check_per_request: 0, per_record: 19 * MIB, per_byte: 84 << 10 }
+        }
+        // 1,097 = 832 + 3 x 89 unchecked; 1,678 = 1,084 + 3 x (89 + 109) checked.
+        _ => {
+            Peak { base: 832 * MIB, per_request: 89 * MIB, check: 252 * MIB, check_per_request: 109 * MIB, per_record: 47 * MIB, per_byte: 83 << 10 }
+        }
     }
+}
+
+/// The margin over a measured peak, percent: the spread between runs of one shape (at most 2.3%
+/// above), the allocator's placement in a seat process that has run sessions before, records a
+/// server adds (a ticket), and what differs between hosts.
+const MARGIN_PCT: usize = 10;
+
+/// The least bytes a relayed response record takes: its four-byte length, the five-byte header
+/// and a sixteen-byte tag over at least its content type.
+const MIN_RELAYED_RECORD: usize = 4 + 5 + 17;
+
+/// Peak memory a session is admitted for: what its engine holds at its peak for its count of
+/// requests and their length, with the response check's material when its preprocessing makes it
+/// ([`crate::session::may_check_response`]: a checked session, and every prepared one) and, when
+/// the check runs ([`Config::response_check`]), every record its response limit lets it read
+/// ([`Config::max_response_records`] and one more, at most what [`Config::max_response_len`]
+/// carries); with [`MARGIN_PCT`]; times the peers its authenticated bits are MAC'd to; plus what a
+/// peer can make each link hold ([`crate::net::LINK_HOLD`]) and the relayed response held twice
+/// (the frame as received and its records unframed). A session whose response limit lets the
+/// check read more than a seat can hold is refused by its budget. A prepared session's hello
+/// names no check, so it is booked at its expected response until its bind moves the booking to
+/// the bound configuration's ([`Admitted::bind`]).
+#[must_use]
+pub fn session_memory(cfg: &Config) -> usize {
+    let p = peak(cfg.engine);
+    let requests = usize::from(cfg.requests.max(1));
+    let mut session = p.base + p.per_byte.saturating_mul(cfg.max_request_len).saturating_mul(requests) + p.per_request * (requests - 1);
+    if crate::session::may_check_response(cfg) {
+        session += p.check + p.check_per_request * (requests - 1);
+    }
+    if cfg.response_check != crate::session::ResponseCheck::Off {
+        let expected = requests * crate::respcheck::EXPECTED_RESPONSE.len();
+        let limit = usize::try_from(cfg.max_response_records).unwrap_or(usize::MAX).saturating_add(1);
+        let records = limit.min(cfg.max_response_len / MIN_RELAYED_RECORD);
+        session = session.saturating_add(p.per_record.saturating_mul(records.saturating_sub(expected)));
+    }
+    let session = session.saturating_mul(100 + MARGIN_PCT) / 100;
+    // A seat's state grows with the number of peers its authenticated bits are MAC'd to: every
+    // other party; and every link it holds (to the prover and to each other seat) may be made to
+    // hold its bound beyond the protocol.
+    let peers = (cfg.computing() - 1).max(1);
+    let links = cfg.mode.seats().max(1);
+    session.saturating_mul(peers).saturating_add(crate::net::LINK_HOLD * links).saturating_add(2 * cfg.max_response_len)
+}
+
+/// What a seat books at the hello of a session `cfg` prepared ahead
+/// ([`crate::remote::prepare_prover`] sends `cfg` with its context and response check cleared):
+/// [`session_memory`] of that configuration.
+#[must_use]
+pub fn prepared_memory(cfg: &Config) -> usize {
+    session_memory(&crate::remote::prepared_config(*cfg))
 }
 
 /// What a notary admits: connections before their peer has proved anything, and sessions
@@ -814,6 +864,65 @@ mod tests {
         p.wait(50);
         assert_eq!(*seen.0.lock().unwrap(), ["take 300 true", "take 100 false", "bound 250", "keep 50"]);
         assert_eq!(pooled.in_use(), (1, 150), "250 bound, 50 kept while it waits, beside the running 100");
+    }
+
+    /// Item 3: every booking is the measured seat peak of its shape with the margin, plus what a
+    /// peer can make the link hold ([`crate::net::LINK_HOLD`]) and the relayed response twice. Each
+    /// shape measured on bb2 (2026-12-12, `examples/party_heap.rs`: engine, check, requests,
+    /// response records read, the seat's peak in MiB) is booked at its peak and 10% at least, and
+    /// at most a tolerance above that (10% for the shapes the constants are read from, up to 50% for
+    /// the record counts the steepest step stands for): a constant moved away from its measurement
+    /// fails here. A
+    /// prepared session is booked at its expected response; a checked session whose response limit
+    /// is unbounded is booked past any budget.
+    #[test]
+    fn bookings_are_the_measured_peaks_with_their_margin() {
+        use crate::session::ResponseCheck;
+        const MEASURED: [(Engine, bool, u8, u32, usize, usize, usize); 17] = [
+            (Engine::Authenticated, false, 1, 4, 96, 832, 10),
+            (Engine::Authenticated, true, 1, 4, 96, 1084, 10),
+            (Engine::Authenticated, false, 4, 13, 96, 1097, 10),
+            (Engine::Authenticated, true, 4, 13, 96, 1678, 10),
+            (Engine::Authenticated, true, 1, 17, 96, 1197, 50),
+            (Engine::Authenticated, true, 1, 32, 96, 1649, 50),
+            (Engine::Authenticated, true, 1, 64, 96, 3158, 30),
+            (Engine::Authenticated, true, 1, 128, 96, 6148, 20),
+            (Engine::Asymmetric, false, 1, 4, 96, 359, 10),
+            (Engine::Asymmetric, true, 1, 4, 96, 411, 10),
+            (Engine::Asymmetric, true, 4, 13, 96, 626, 10),
+            (Engine::Asymmetric, true, 1, 17, 96, 649, 10),
+            (Engine::Asymmetric, true, 1, 64, 96, 1420, 15),
+            (Engine::Asymmetric, true, 1, 128, 96, 2643, 10),
+            (Engine::Authenticated, true, 1, 4, 4096, 1369, 10),
+            (Engine::Authenticated, true, 1, 4, 16383, 2399, 10),
+            (Engine::Asymmetric, true, 1, 4, 16383, 1751, 10),
+        ];
+        let shape = |engine, check: bool, requests: u8, records: u32, len: usize| {
+            let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+            (cfg.engine, cfg.release, cfg.requests, cfg.max_request_len) = (engine, pqtlsn_wire::table::Release::Deferred, requests, len);
+            cfg.response_check = if check { ResponseCheck::TagsAndClose } else { ResponseCheck::Off };
+            (cfg.max_response_records, cfg.max_response_len) = (records - 1, 64 << 10);
+            cfg
+        };
+        for (engine, check, requests, records, len, peak_mib, above_pct) in MEASURED {
+            let cfg = shape(engine, check, requests, records, len);
+            let session = session_memory(&cfg) - crate::net::LINK_HOLD - 2 * cfg.max_response_len;
+            let least = peak_mib * MIB * 110 / 100;
+            let most = least + least * above_pct / 100;
+            assert!(
+                (least..=most).contains(&session),
+                "{engine:?} check {check} {requests} x {records} of {len} B: booked {} MiB, measured {peak_mib}",
+                session / MIB
+            );
+        }
+        // A prepared session: the check's material for the expected response, no record past it,
+        // whatever limit the configuration it was made from carries.
+        let mut open = shape(Engine::Authenticated, true, 1, 4, 96);
+        (open.max_response_records, open.max_response_len) = (u32::MAX, 16 << 20);
+        let unchecked = Config { response_check: ResponseCheck::Off, release: pqtlsn_wire::table::Release::Relayed, ..open };
+        let check = 252 * MIB * 110 / 100;
+        assert!(prepared_memory(&open).abs_diff(session_memory(&unchecked) + check) <= 1, "the expected response's material and nothing per record");
+        assert!(session_memory(&open) > 1 << 40, "a checked session with no record limit: more than any seat holds");
     }
 
     #[test]

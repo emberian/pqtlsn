@@ -6,10 +6,10 @@
 //! RFC 8446 key schedule, independently of the program's own code.
 
 use pqtlsn_crypto::{aead, kdf::HashAlg, keccak::Keccak256, tls13};
-pub use pqtlsn_wire::table::Suite;
 use pqtlsn_wire::digest;
 use pqtlsn_wire::records::buffer_commitment;
 use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_AUTHENTICATED};
+pub use pqtlsn_wire::table::Suite;
 
 /// What the server sends after the handshake.
 #[derive(Clone, Debug)]

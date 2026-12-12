@@ -30,7 +30,7 @@ use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::soltx;
 use pqtlsn_sol_wire::accept::{Appraisal, Floors};
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
-use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
+use pqtlsn_sol_wire::attest::{appraisal as ap, INTEL_ROOT, MEASUREMENT_VERSION, TEE_TDX};
 use pqtlsn_wire::digest;
 use solana_keypair::Keypair;
 use std::path::PathBuf;
@@ -44,17 +44,21 @@ const START: i64 = 1_796_800_000;
 const SKEW: u32 = 600;
 /// The measurement of the seat image the lists below accept attested seats by.
 const MEASURED: [u8; 32] = [0x6d; 32];
+/// The platform (`appraisal::PLATFORM`) the attested seats here run on.
+const ON_PLATFORM: [u8; 32] = [0x7a; 32];
 
 /// Seats by address only.
 fn seats(s: &[Address]) -> Lists {
     Lists { seats: s.to_vec(), ..Lists::default() }
 }
 
-/// Any attested seat running [`MEASURED`], evaluation 17 or later, and `seats` by address.
+/// Any attested seat running the image [`MEASURED`] on [`ON_PLATFORM`], evaluation 17 or later,
+/// and `seats` by address.
 fn measured(seats: &[Address]) -> Lists {
     Lists {
         seats: seats.to_vec(),
-        measurements: vec![MEASURED],
+        images: vec![MEASURED],
+        platforms: vec![ON_PLATFORM],
         floors: Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 },
         provers: vec![],
     }
@@ -112,6 +116,8 @@ struct Req {
     date: u64,
     magic: [u8; 8],
     owner: Address,
+    /// The appraisal `Commit` copied from the seat's record (zero: not attested).
+    appraisal: [u8; ap::LEN],
 }
 
 impl Req {
@@ -127,6 +133,7 @@ impl Req {
             r[rq::QUERY + i * rq::QUERY_STRIDE..][..rq::QUERY_SIZE].copy_from_slice(q);
         }
         r[rq::SEAT..rq::SEAT + 32].copy_from_slice(self.seat.as_ref());
+        r[rq::APPRAISAL..rq::APPRAISAL + ap::LEN].copy_from_slice(&self.appraisal);
         r[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(self.requester.as_ref());
         r[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(self.submitter.as_ref());
         r[rq::REQUEST_SHAPE] = self.shape;
@@ -156,6 +163,8 @@ struct World {
     nonce: u64,
     /// The platform (PPID hash) of each attested seat made here.
     platforms: std::collections::HashMap<Address, [u8; 32]>,
+    /// The appraisal of each attested seat, which `Commit` copies into its requests.
+    appraisals: std::collections::HashMap<Address, [u8; ap::LEN]>,
 }
 
 fn custom(e: &str) -> Option<u32> {
@@ -171,7 +180,14 @@ impl World {
         svm.set_account(mint, account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000))).unwrap();
         let payer = Keypair::new();
         svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
-        let mut w = World { svm, f: FeedsIx { program: FEEDS, base: BASE, mint }, payer, nonce: 0, platforms: std::collections::HashMap::new() };
+        let mut w = World {
+            svm,
+            f: FeedsIx { program: FEEDS, base: BASE, mint },
+            payer,
+            nonce: 0,
+            platforms: std::collections::HashMap::new(),
+            appraisals: std::collections::HashMap::new(),
+        };
         w.set_clock(1_000, START);
         w
     }
@@ -242,9 +258,10 @@ impl World {
         a
     }
 
-    /// A seat nobody lists, attested: a live seat of the base program and its attestation record
-    /// (TDX, running `measurement`, appraised at evaluation `eval`, under Intel's root: the root of
-    /// a base program at any id but the test-root one) placed at their addresses.
+    /// A seat nobody lists, attested: a live seat of the base program, TDX, running `measurement`
+    /// (the image) on [`ON_PLATFORM`], appraised at evaluation `eval`, under Intel's root (the root
+    /// of a base program at any id but the test-root one), on a machine of its own. Its requests
+    /// carry that appraisal, as `Commit` copies it (`rq::APPRAISAL`).
     fn attested_seat(&mut self, measurement: [u8; 32], eval: u32) -> Address {
         self.attested_on(measurement, eval, unique())
     }
@@ -254,18 +271,15 @@ impl World {
     fn attested_on(&mut self, measurement: [u8; 32], eval: u32, platform: [u8; 32]) -> Address {
         let seat = self.seat();
         self.platforms.insert(seat, platform);
-        let (rec, bump) = soltx::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &seat], &BASE).unwrap();
-        let mut a = vec![0u8; at::LEN];
-        a[..8].copy_from_slice(&at::MAGIC);
-        a[at::SEAT..at::SEAT + 32].copy_from_slice(&seat);
-        a[at::PLATFORM] = PLATFORM_TDX;
-        a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
-        a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&measurement);
-        a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
-        a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
-        a[at::PPID_HASH..at::PPID_HASH + 32].copy_from_slice(&platform);
-        a[at::BUMP] = bump;
-        self.svm.set_account(rec, account(&BASE, 10_000_000, a)).unwrap();
+        let mut a = [0u8; ap::LEN];
+        a[ap::TEE] = TEE_TDX;
+        a[ap::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+        a[ap::IMAGE..ap::IMAGE + 32].copy_from_slice(&measurement);
+        a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(&ON_PLATFORM);
+        a[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+        a[ap::TCB_EVAL..ap::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+        a[ap::PPID_HASH..ap::PPID_HASH + 32].copy_from_slice(&platform);
+        self.appraisals.insert(seat, a);
         seat
     }
 
@@ -299,6 +313,7 @@ impl World {
             date: date as u64,
             magic: rq::MAGIC,
             owner: BASE,
+            appraisal: self.appraisals.get(&seat).copied().unwrap_or([0; ap::LEN]),
         }
     }
     fn put(&mut self, r: &Req) -> Address {
@@ -402,12 +417,12 @@ fn feeds_record_takes_a_reading_and_refuses_each_check_alone() {
         let ix = w.f.record(w.payer.pubkey(), topic, req, seat, unique(), &[]);
         assert_eq!(w.refused(&[ix], &[]), code, "{label}");
     }
-    // The seat is the request's: its Latest and its attestation account are at that seat's
-    // addresses (passing another seat's is refused).
+    // The seat is the request's: its Latest is at that seat's address (passing another seat's is
+    // refused).
     let other = w.seat();
     let req = w.put(&w.req(other, keeper, now - 10, b"1"));
     let ix = w.f.record(w.payer.pubkey(), topic, req, seat, unique(), &[]);
-    assert_eq!(w.refused(&[ix], &[]), err::BAD_ADDRESS, "another seat's attestation account");
+    assert_eq!(w.refused(&[ix], &[]), err::BAD_ADDRESS, "another seat's Latest");
 
     // The good one, then the same Date and an older one.
     w.record(topic, &good, unique(), &[]).unwrap();
@@ -532,11 +547,11 @@ fn feeds_the_bounty_is_the_cap_after_cap_over_rate_and_never_more() {
     let (rate, cap) = (10, 36_000);
     let s = sponsored(&mut w, rate, cap, 1_000_000);
     let sp_data = w.data(&s.sponsorship);
-    // Its head, one slot and its lists sized to the one seat they list: 152 + 88 + 48 bytes, and
-    // the rent of those.
-    assert_eq!(sp_data.len(), sp::slot_at(1) + 3 + 32 + 13);
-    assert_eq!(sp_data.len(), 288);
-    assert_eq!(w.lamports(&s.sponsorship), w.svm.minimum_balance_for_rent_exemption(288));
+    // Its head, one slot and its lists sized to the one seat they list: 152 + 88 + 49 bytes (four
+    // counts, the seat, the floors), and the rent of those.
+    assert_eq!(sp_data.len(), sp::slot_at(1) + 4 + 32 + 13);
+    assert_eq!(sp_data.len(), 289);
+    assert_eq!(w.lamports(&s.sponsorship), w.svm.minimum_balance_for_rent_exemption(289));
     assert_eq!(w.balance(&w.f.vault(&s.sponsorship)), 1_000_000);
     assert_eq!(w.u32_at(&s.topic, tp::REF_COUNT), 1);
     let keeper = unique();
@@ -863,7 +878,7 @@ impl World {
         let mut r = self.req(t.seats[i], unique(), now - 5, value);
         r.spki = spki;
         let req = self.put(&r);
-        let ix = self.f.attest(self.payer.pubkey(), t.tally, t.topic, req, t.seats[i]);
+        let ix = self.f.attest(self.payer.pubkey(), t.tally, t.topic, req);
         self.send(&[ix], &[])
     }
     fn finalize(&mut self, t: &Tallied) -> Result<u64, String> {
@@ -881,9 +896,9 @@ fn feeds_a_tally_proposes_at_k_and_finalizes_a_full_window_after_the_last_attest
     let mut w = World::new();
     let window = pqtlsn_feeds_read::MIN_WINDOW_SLOTS;
     let t = tallied(&mut w, 3, 1, 2, window, Some(&[SPKI])).unwrap();
-    // Its lists (three seats) end it: 1,960 + 112 bytes.
-    assert_eq!(w.data(&t.tally).len(), ta::LISTS + 3 + 96 + 13);
-    assert_eq!(w.data(&t.tally).len(), 2_072);
+    // Its lists (three seats) end it: 1,960 + 113 bytes (four counts, the seats, the floors).
+    assert_eq!(w.data(&t.tally).len(), ta::LISTS + 4 + 96 + 13);
+    assert_eq!(w.data(&t.tally).len(), 2_073);
     w.attest(&t, 0, b"42", SPKI).unwrap();
     assert_eq!(w.data(&t.tally)[ta::STATE], ta::PROPOSED);
     w.slots(window - 10);
@@ -938,7 +953,7 @@ fn feeds_tally_refusals_void_and_eight_values() {
     let stranger = w.seat();
     let r = w.req(stranger, unique(), w.now().1, b"0");
     let req = w.put(&r);
-    let ix = w.f.attest(w.payer.pubkey(), t.tally, t.topic, req, stranger);
+    let ix = w.f.attest(w.payer.pubkey(), t.tally, t.topic, req);
     assert_eq!(w.refused(&[ix], &[]), err::NOT_LISTED);
     // Eight distinct values, one per seat.
     for i in 1..8 {
@@ -970,11 +985,11 @@ fn feeds_tally_refusals_void_and_eight_values() {
     let mut r = w.req(seats[0], unique(), now - 3_601, b"5");
     r.date = (now - 3_601) as u64;
     let req = w.put(&r);
-    let ix = w.f.attest(w.payer.pubkey(), tally, topic, req, seats[0]);
+    let ix = w.f.attest(w.payer.pubkey(), tally, topic, req);
     assert_eq!(w.refused(&[ix], &[]), err::TOO_EARLY);
     let r = w.req(seats[0], unique(), now - 3_599, b"5");
     let req = w.put(&r);
-    let ix = w.f.attest(w.payer.pubkey(), tally, topic, req, seats[0]);
+    let ix = w.f.attest(w.payer.pubkey(), tally, topic, req);
     w.send(&[ix], &[]).unwrap();
 }
 
@@ -1179,7 +1194,13 @@ fn feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized() {
         let pins = Pins {
             feeds_program: FEEDS,
             topics: &topics,
-            accept: pqtlsn_sol_wire::accept::Accept { seats: pinned.as_flattened(), measurements: &[], floors: Floors::default(), provers: &[] },
+            accept: pqtlsn_sol_wire::accept::Accept {
+                seats: pinned.as_flattened(),
+                images: &[],
+                platforms: &[],
+                floors: Floors::default(),
+                provers: &[],
+            },
             keys: &keys,
             name_only: false,
             min_key_age_s: 0,
@@ -1230,7 +1251,7 @@ fn feeds_post_signed_refuses_latests_that_do_not_vouch_alike_and_non_key_topics(
     assert_eq!(custom(&w.post(&s2, label, now, b"1", 12, GENESIS, &s2.seats).unwrap_err()), Some(err::KEY));
     // Two Latests of seats on one platform (seat identities of one TDX host): one vouch, not two.
     let s4 = w.source(2, 0, &[SPKI]);
-    let host = Appraisal { measurement: MEASURED, tcb_eval: 17, ppid_hash: [0x99; 32], ..Appraisal::default() };
+    let host = Appraisal { image: MEASURED, platform: ON_PLATFORM, tcb_eval: 17, ppid_hash: [0x99; 32], ..Appraisal::default() };
     for l in &s4.latests {
         let mut acct = w.svm.get_account(l).unwrap();
         acct.data[la::APPRAISAL..la::APPRAISAL + Appraisal::KEPT_LEN].copy_from_slice(&Appraisal::keep(Some(&host)));
@@ -1312,7 +1333,7 @@ fn feeds_attested_seats_nobody_listed_read_k2_and_a_closed_seats_readings_still_
         w.record(topic, &w.req(s, keeper, now - 10, b"7"), unique(), &[]).unwrap();
     }
     let (_, la_a) = latest_of(&w, &topic, &a);
-    assert_eq!(Appraisal::kept(&la_a[la::APPRAISAL..]).map(|x| (x.measurement, x.tcb_eval)), Some((MEASURED, 17)), "the appraisal kept");
+    assert_eq!(Appraisal::kept(&la_a[la::APPRAISAL..]).map(|x| (x.image, x.tcb_eval)), Some((MEASURED, 17)), "the appraisal kept");
     let lists = measured(&[]);
     let flat = lists.flat();
     let topics = [topic];
@@ -1374,8 +1395,8 @@ fn feeds_a_sponsorship_pays_attested_seats_from_their_measurements_slot_through_
     let s = w.f.sponsorship(&topic, &funder.pubkey(), 1);
     let d = w.data(&s);
     let a = sp::accept(&d).unwrap();
-    assert_eq!((a.seats.len() / 32, a.measurements.len() / 32, a.provers.len() / 32, sp::n_slots(&d)), (0, 1, 1, 1));
-    assert_eq!(d.len(), sp::slot_at(1) + 3 + 32 + 13 + 32, "the lists end the sponsorship, sized to what they list");
+    assert_eq!((a.seats.len() / 32, a.images.len() / 32, a.provers.len() / 32, sp::n_slots(&d)), (0, 1, 1, 1));
+    assert_eq!(d.len(), sp::slot_at(1) + 4 + 32 + 32 + 13 + 32, "the lists end the sponsorship, sized to what they list");
     let (a, b) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
     let keeper = unique();
     let kt = w.token(&keeper, 0);
@@ -1399,7 +1420,7 @@ fn feeds_a_sponsorship_pays_attested_seats_from_their_measurements_slot_through_
     let c = w.attested_seat([0x6e; 32], 17);
     let mut r = w.req(c, keeper, w.now().1, b"1");
     r.submitter = prover;
-    assert_eq!(w.record(topic, &r, kt, &[s]).map_err(|e| custom(&e)), Err(Some(err::MEASUREMENT)));
+    assert_eq!(w.record(topic, &r, kt, &[s]).map_err(|e| custom(&e)), Err(Some(err::IMAGE)));
 }
 
 /// A tally that takes seats by measurement counts each attested seat once, by its address, at
@@ -1423,16 +1444,20 @@ fn feeds_a_tally_counts_attested_seats_each_once_up_to_its_slots() {
     let attest = |w: &mut World, seat: Address, value: &[u8]| -> Result<u64, String> {
         let r = w.req(seat, unique(), w.now().1 - 5, value);
         let req = w.put(&r);
-        let ix = w.f.attest(w.payer.pubkey(), tally, topic, req, seat);
+        let ix = w.f.attest(w.payer.pubkey(), tally, topic, req);
         w.send(&[ix], &[])
     };
     let (a, b, c) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
     attest(&mut w, a, b"1").unwrap();
     assert_eq!(attest(&mut w, a, b"1").map_err(|e| custom(&e)), Err(Some(err::NOT_NEWER)), "a seat counts once");
     let a2 = w.attested_on(MEASURED, 17, w.machine(&a));
-    assert_eq!(attest(&mut w, a2, b"1").map_err(|e| custom(&e)), Err(Some(err::NOT_NEWER)), "another seat identity of a's machine: a counted already");
+    assert_eq!(
+        attest(&mut w, a2, b"1").map_err(|e| custom(&e)),
+        Err(Some(err::NOT_NEWER)),
+        "another seat identity of a's machine: a counted already"
+    );
     let other = w.attested_seat([0x6e; 32], 17);
-    assert_eq!(attest(&mut w, other, b"1").map_err(|e| custom(&e)), Err(Some(err::MEASUREMENT)));
+    assert_eq!(attest(&mut w, other, b"1").map_err(|e| custom(&e)), Err(Some(err::IMAGE)));
     // Seat b retired since: its reading still attests.
     w.close_seat(&b);
     attest(&mut w, b, b"2").unwrap();
@@ -1491,7 +1516,7 @@ impl World {
 fn feeds_two_attested_seats_nobody_listed_each_hold_a_slot_and_each_refresh_is_paid() {
     let mut w = World::new();
     let s = slotted(&mut w, 2, &[], 1, 1_000);
-    assert_eq!(w.data(&s.sponsorship).len(), sp::slot_at(2) + 3 + 32 + 13, "152 + 2 x 88 + the lists");
+    assert_eq!(w.data(&s.sponsorship).len(), sp::slot_at(2) + 4 + 32 + 32 + 13, "152 + 2 x 88 + the lists (an image, a platform)");
     let (a, b) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
     w.wait(100);
     assert_eq!(w.refresh_slot(&s, a, 0), 100);

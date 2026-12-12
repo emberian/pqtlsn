@@ -24,9 +24,9 @@ use crate::profile::{self, Res};
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
 use pqtlsn_sol_seat::chain::{base58, ChainView, Releaser};
 use pqtlsn_sol_seat::release_key::{cached_key, JortsSeat, ReleaseJournal};
-use pqtlsn_sol_wire::jorts::SEAT_HEIGHT;
 use pqtlsn_sol_seat::soltx::{Address, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::jorts::SEAT_HEIGHT;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -72,7 +72,9 @@ impl Keys {
     /// The release key's public key (`pk_seed || pk_root`), without opening its journal; its
     /// public tree is made and kept in the directory the first time ([`cached_key`]).
     pub fn release_public(&self) -> Res<[u8; 40]> {
-        Ok(cached_key(&self.release, SEAT_HEIGHT, &self.dir).map_err(|e| format!("{}: the release key's tree: {e}", self.dir.display()))?.public_key())
+        Ok(cached_key(&self.release, SEAT_HEIGHT, &self.dir)
+            .map_err(|e| format!("{}: the release key's tree: {e}", self.dir.display()))?
+            .public_key())
     }
 
     /// The public key of another release seed of this seat (a rotation's next key), its tree kept

@@ -29,9 +29,11 @@ pub mod pcs;
 pub mod profile;
 pub mod question;
 pub mod relay;
+pub mod releases;
 pub mod seat_host;
 pub mod sentry;
 pub mod token;
+pub mod unseal;
 pub mod warm;
 
 use pqtlsn_crypto::keccak::Keccak256;
@@ -475,7 +477,8 @@ impl Ix {
     /// nothing waits for the release to be seen before the answer is read, and a response of up to
     /// [`open_budget_after_release`] bytes is concluded by the seat's one transaction. `Open` is
     /// anyone's and adds nothing the seat vouches for: it reads the buffer the submitter committed.
-    /// `None` if `d` is not a request with a buffer.
+    /// `None` if `d` is not a request with a buffer, or is a sealed one
+    /// ([`request::ANSWER_SEALED`]): its release concludes it, and nothing is ever opened.
     #[must_use]
     pub fn release_and_open(
         &self,
@@ -487,10 +490,10 @@ impl Ix {
         d: &[u8],
     ) -> Option<[Instruction; 2]> {
         let buffer: Address = d.get(request::BUFFER..request::BUFFER + 32)?.try_into().ok()?;
-        if buffer == [0; 32] {
+        if buffer == [0; 32] || *d.get(request::ANSWER)? == request::ANSWER_SEALED {
             return None;
         }
-        let budget = open_budget_after_release(usize::from(*d.get(request::N_QUERIES)?));
+        let budget = open_budget_after_release(*d.get(request::SUITE)?, usize::from(*d.get(request::N_QUERIES)?));
         Some([self.release(payer, req, seat, masked, token), self.open(payer, req, d, buffer, budget)])
     }
 
@@ -577,7 +580,13 @@ impl Ix {
     #[must_use]
     pub fn close_settled(&self, closer: Address, req: Address, d: &[u8], requester_token: Address) -> Option<Vec<Instruction>> {
         let payer: Address = d.get(request::PAYER..request::PAYER + 32)?.try_into().ok()?;
-        let mut ixs: Vec<Instruction> = self.close_open_buffer(req, d)?.into_iter().collect();
+        let submitter: Address = d.get(request::SUBMITTER..request::SUBMITTER + 32)?.try_into().ok()?;
+        // The buffer's maker closes it signing (a self requester): a sealed request's buffer closes
+        // at once only so; anyone else waits out the close grace, as for the request.
+        let mut ixs: Vec<Instruction> = match self.close_open_buffer(req, d)? {
+            Some(_) if submitter == closer => vec![self.close_buffer(req, submitter)],
+            other => other.into_iter().collect(),
+        };
         ixs.push(self.close_request(closer, req, d, requester_token, payer)?);
         Some(ixs)
     }
@@ -585,7 +594,7 @@ impl Ix {
 
 /// The open budgets, shared with the seat that posts from the main workspace
 /// (`pqtlsn-cli`'s attested seat) and defined beside the `Open` encoding.
-pub use pqtlsn_sol_wire::ix::{open_budget, open_budget_after_release, OPEN_BUDGET, RELEASE_ROOM};
+pub use pqtlsn_sol_wire::ix::{open_budget, open_budget_after_release, open_budget_beside, OPEN_BUDGET, RELEASE_ROOM};
 
 /// The bytes of a signed v1 transaction of `ixs`, `payer` paying (`usize::MAX` if it does not
 /// compile): the message and a signature for each signing account.
@@ -597,6 +606,20 @@ pub fn v1_size(ixs: &[Instruction], payer: &Address) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The seat's release of a public request carries the first `Open`; a sealed request's never:
+    /// its release concludes it and nothing is opened.
+    #[test]
+    fn a_sealed_release_carries_no_open() {
+        let ix = Ix::new([9; 32], DREGG_MINT_MAINNET, [8; 32]);
+        let mut d = vec![0u8; pqtlsn_sol_program::tail::len(1, 1)];
+        d[..8].copy_from_slice(&request::MAGIC);
+        d[request::BUFFER..request::BUFFER + 32].copy_from_slice(&[4; 32]);
+        (d[request::SUITE], d[request::N_QUERIES], d[request::N_REQUESTS]) = (request::SUITE_CHACHA20_POLY1305, 1, 1);
+        assert!(ix.release_and_open([1; 32], [2; 32], [3; 32], &[5; 32], &[6; 32], &d).is_some());
+        d[request::ANSWER] = request::ANSWER_SEALED;
+        assert!(ix.release_and_open([1; 32], [2; 32], [3; 32], &[5; 32], &[6; 32], &d).is_none());
+    }
 
     /// A pool request's upload: the template buffer made and written whole before `CreateRequest`
     /// takes it, in as few transactions as fit (one for a small template; a 12 kB one in legacy
@@ -618,6 +641,8 @@ mod tests {
             prover_pay: 0,
             check: 0,
             engines: request::ENGINES_AUTHENTICATED_ONLY,
+            answer: 0,
+            recipient: [0; 32],
             n_requests: 1,
             max_response_records: 0,
             max_response_bytes: 0,

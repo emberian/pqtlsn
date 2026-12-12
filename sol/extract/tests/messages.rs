@@ -13,7 +13,8 @@ fn with_status(status: &str, body: &str) -> Vec<u8> {
 }
 
 fn chunked(body: &str, sizes: &[usize]) -> Vec<u8> {
-    [b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), chunk_encode(body.as_bytes(), sizes)].concat()
+    [b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), chunk_encode(body.as_bytes(), sizes)]
+        .concat()
 }
 
 /// The ends the splitter finds in `stream` fed in pieces cut at `cuts`, and how it stands after.
@@ -53,10 +54,13 @@ fn a_stream_of_responses_splits_at_each_end() {
         with_status("200 OK", r#"{"data":{"price":3}}"#),
     ];
     let stream = parts.concat();
-    let want: Vec<usize> = parts.iter().scan(0, |at, p| {
-        *at += p.len();
-        Some(*at)
-    }).collect();
+    let want: Vec<usize> = parts
+        .iter()
+        .scan(0, |at, p| {
+            *at += p.len();
+            Some(*at)
+        })
+        .collect();
     let (got, s, err) = ends(&stream, &[]);
     assert_eq!((got.as_slice(), err, s.messages, s.at_boundary()), (want.as_slice(), None, 7, true));
     for cut in 0..stream.len() {
@@ -85,7 +89,10 @@ fn a_stream_of_responses_splits_at_each_end() {
     assert_eq!(verdicts[0], Ok(b"1".to_vec()));
     assert_eq!(verdicts[1], Err(Error::BadStatus));
     assert_eq!(verdicts[2], Ok(b"2".to_vec()));
-    assert_eq!((verdicts[3].clone(), verdicts[4].clone(), verdicts[5].clone()), (Err(Error::BadStatus), Err(Error::BadStatus), Err(Error::BadStatus)));
+    assert_eq!(
+        (verdicts[3].clone(), verdicts[4].clone(), verdicts[5].clone()),
+        (Err(Error::BadStatus), Err(Error::BadStatus), Err(Error::BadStatus))
+    );
     assert_eq!(verdicts[6], Ok(b"3".to_vec()));
 }
 
@@ -161,10 +168,13 @@ fn random_responses_one_after_another_split_at_their_ends() {
             }
         }
         let stream = parts.concat();
-        let want: Vec<usize> = parts.iter().scan(0, |at, p| {
-            *at += p.len();
-            Some(*at)
-        }).collect();
+        let want: Vec<usize> = parts
+            .iter()
+            .scan(0, |at, p| {
+                *at += p.len();
+                Some(*at)
+            })
+            .collect();
         let mut cuts: Vec<usize> = (0..rng.below(20)).map(|_| rng.below(stream.len())).collect();
         cuts.sort_unstable();
         let (got, s, err) = ends(&stream, &cuts);

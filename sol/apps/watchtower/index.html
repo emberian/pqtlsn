@@ -64,11 +64,12 @@
 <div class="form">
   <label>The program it is about (program id)<input id="subject" spellcheck="false" autocomplete="off"></label>
   <label>Accepted seats, by address (comma-separated)<input id="seats" spellcheck="false" autocomplete="off"></label>
-  <label>Accepted measurements: any attested seat running one counts, whoever runs it (64 hex digits, comma-separated; <a href="https://github.com/emberian/pqtlsn/blob/main/seat/image/RELEASES.json">published</a>)<input id="measurements" spellcheck="false" autocomplete="off"></label>
+  <label>Accepted images: an attested seat whose image is listed, on a listed platform, counts as its machine, whoever runs it (64 hex digits, comma-separated; <a href="https://github.com/emberian/pqtlsn/blob/main/seat/image/RELEASES.json">published</a>)<input id="images" spellcheck="false" autocomplete="off"></label>
+  <label>Accepted platforms: the firmware, VM configuration and host TD settings those seats may boot on (64 hex digits, comma-separated; with images, at least one)<input id="platforms" spellcheck="false" autocomplete="off"></label>
   <label>Accepted provers (comma-separated; empty: anyone, and a reading is then as good as its seat alone)<input id="provers" spellcheck="false" autocomplete="off"></label>
   <label>Quorum (seats that must agree per entry)<input id="quorum" value="1" inputmode="numeric"></label>
   <label>Bounty per missing reading (DREGG)<input id="bounty" value="0"></label>
-  <label>Deadline (slots after sealing; 216,000 ≈ 1 day)<input id="deadline" value="216000" inputmode="numeric"></label>
+  <label>Deadline (slots after sealing; the default lasts at least a day, slots counted at 150 ms, the fastest plausible)<input id="deadline" inputmode="numeric"></label>
   <label>OSV sentry for advisories (empty: no advisory flags)<input id="osv" spellcheck="false" autocomplete="off"></label>
 </div>
 <div id="subject-info"></div>

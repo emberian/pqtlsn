@@ -49,8 +49,10 @@ pub const NOT_SERVED: Verdict =
 /// The largest admission block a prover sends ([`DeferredProver::admission`]).
 pub const MAX_ADMISSION: usize = 256;
 
-/// The largest endorsement a seat sends ([`SeatHold::endorse`]).
-pub const MAX_ENDORSEMENT: usize = 1024;
+/// The largest endorsement a seat sends ([`SeatHold::endorse`]): above sol-pqtlsn's (its lock,
+/// commit-by slot and Jorts signature, `pqtlsn_sol_wire::release::ENDORSEMENT_LEN`: 1,028 bytes for a
+/// height-16 key, `40 + 668 + 20 h`).
+pub const MAX_ENDORSEMENT: usize = 1280;
 
 /// The reason [`SeatHold::committed`] refuses with (as [`MpcError::Refused`]) when the request was
 /// committed by another session than this one: the prover lost the first-valid-commit race, which

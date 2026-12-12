@@ -78,7 +78,7 @@ pub const BASE: &[(u32, &str, &str)] = &[
     (3, "STATEMENT", "the statement is not this request's: another kind, context, server, template, engine or session shape"),
     (5, "SIGNATURE", "a Jorts signature does not verify under the seat's current key: at Commit the seat's endorsement in the buffer, at RotateSeatRoot the rotation"),
     (6, "LEAF_USED", "the signature's Jorts leaf was taken by a Commit before"),
-    (9, "SATS", "the seat's masked secret, xor the posted pad, is not the secret the statement commits to"),
+    (9, "SATS", "the seat's masked secret, xor the posted pad, is not the secret the statement commits to (a sealed request: it does not open the statement's masked-secret commitment)"),
     (11, "OPEN", "Open past the conclusion, or over records Commit would not have taken"),
     (12, "QUERY", "the request's query is malformed"),
     (13, "TOO_EARLY", "too early: the release window, the deadline (a committed request reopens before it), the open grace or the close grace has not passed"),
@@ -87,7 +87,7 @@ pub const BASE: &[(u32, &str, &str)] = &[
     (21, "PAD", "the pad and salt posted at Commit do not open the statement's pad commitment"),
     (22, "IN_USE", "the account to close is still referred to (a request whose buffer is open)"),
     (23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names, or are a HEAD request (no query can be answered from its bodiless response)"),
-    (24, "MODE", "the request's terms do not fit its mode (fees, prover, template buffer, shape)"),
+    (24, "MODE", "the request's terms do not fit its mode (fees, prover, template buffer, shape; a pool request sealed or allowing the asymmetric engine)"),
     (25, "BUFFER", "a buffer: not the submitter's for this request, a write past its end or into a buffer a Commit or CreateRequest took, at Commit not whole application-data records, at CreateRequest a template buffer of another length or with its head set"),
     (26, "POLICY", "the request's policy: one this program does not know, or a statement the policy does not allow"),
     (27, "NOT_NAMED", "a Commit by a key the request does not allow (not its requester in self mode, not the prover it names in a pool)"),
@@ -125,8 +125,9 @@ pub const ESCROW: &[(u32, &str, &str)] = &[
     (20, "OWN_SEAT", "a party's own seat vouching for that party"),
     (21, "DUPLICATE", "this (seat, side) is already recorded"),
     (22, "LATE", "evidence too late for a full window before expiry"),
-    (23, "MEASUREMENT", "an attested seat whose measurement the bet does not list for its neutral seats"),
-    (24, "FLOOR", "an attested seat of a listed measurement, appraised below the bet's floors"),
+    (23, "IMAGE", "an attested seat whose image the bet does not list for its neutral seats"),
+    (27, "PLATFORM", "an attested seat of a listed image on a platform the bet does not list"),
+    (24, "FLOOR", "an attested seat of a listed image on a listed platform, appraised below the bet's floors"),
     (25, "PROVER", "neutral evidence whose prover (its request's submitter) the bet does not list"),
     (26, "FULL", "a side already counts as many attested neutral seats as it holds"),
 ];
@@ -147,8 +148,9 @@ pub const SENTRY: &[(u32, &str, &str)] = &[
     (12, "SUBJECT", "the body is about another crate or version"),
     (14, "NO_CONTRADICTION", "Contradict: the two readings agree (or are one request)"),
     (15, "TERMS", "a malformed instruction or term (a name, a list too long, an unknown source)"),
-    (16, "MEASUREMENT", "an attested seat whose measurement the terms do not list"),
-    (17, "FLOOR", "an attested seat of a listed measurement, appraised below the terms' floors"),
+    (16, "IMAGE", "an attested seat whose image the terms do not list"),
+    (20, "PLATFORM", "an attested seat of a listed image on a platform the terms do not list"),
+    (17, "FLOOR", "an attested seat of a listed image on a listed platform, appraised below the terms' floors"),
     (18, "PROVER", "the request's submitter is not a prover the terms list"),
     (19, "NO_RESPONSE", "the request has no whole response at that index in which every query matched, or not its results account"),
 ];
@@ -175,8 +177,9 @@ pub const LOCKFILE: &[(u32, &str, &str)] = &[
     (18, "NOTHING_NEW", "Flag or Sweep with a reading that adds nothing"),
     (19, "KIND", "Flag of an unknown kind, or of advisories by an attestation that names no OSV sentry"),
     (20, "EVIDENCE", "the request is not a reading of this entry (or batch) under the source's terms (the sentry's refusal is in the log)"),
-    (21, "MEASUREMENT", "an attested seat whose measurement the attestation does not list"),
-    (22, "FLOOR", "an attested seat of a listed measurement, appraised below the attestation's floors"),
+    (21, "IMAGE", "an attested seat whose image the attestation does not list"),
+    (24, "PLATFORM", "an attested seat of a listed image on a platform the attestation does not list"),
+    (22, "FLOOR", "an attested seat of a listed image on a listed platform, appraised below the attestation's floors"),
     (23, "PROVER", "the reading's prover is not one the attestation lists"),
 ];
 
@@ -197,8 +200,9 @@ pub const FEEDS: &[(u32, &str, &str)] = &[
     (13, "SIGNATURE", "the source's signature does not verify"),
     (14, "KEY", "a key topic's Latest does not carry the root, or the Latests disagree"),
     (15, "GENESIS", "the seats behind the signed value's Latests declared different clusters (genesis hashes), or one is no live seat"),
-    (16, "MEASUREMENT", "an attested seat whose measurement the lists do not name"),
-    (17, "FLOOR", "an attested seat of a listed measurement, appraised below the floors"),
+    (16, "IMAGE", "an attested seat whose image the lists do not name"),
+    (20, "PLATFORM", "an attested seat of a listed image on a platform the lists do not name"),
+    (17, "FLOOR", "an attested seat of a listed image on a listed platform, appraised below the floors"),
     (18, "PROVER", "the reading's prover (its request's submitter) is not one the lists name"),
     (19, "FULL", "the tally has counted as many seats as its terms allow"),
     (FEEDS_NOT_READING, "NOT_READING", "the request is not a reading of the topic (docs/FEEDS.md)"),
@@ -215,18 +219,16 @@ pub const CONSUMER: &[(u32, &str, &str)] = &[
 ];
 
 /// `pqtlsn_sol_consumer::attested::Refusal`, by its number (the code less 10).
-const CONSUMER_ATTESTED: [Option<(&str, &str)>; 14] = [
-    Some(("ATTESTED_ACCOUNT", "the attestation account is not the sol-pqtlsn program's, or not at its address")),
-    Some(("NOT_ATTESTED", "the request was not released, or its seat has no attestation under this root")),
-    Some(("PLATFORM", "attested, but not on Intel TDX")),
-    Some(("MEASUREMENT", "a measurement the consumer does not list")),
+const CONSUMER_ATTESTED: [Option<(&str, &str)>; 12] = [
+    Some(("NOT_ATTESTED", "the request was not released, or its seat had no appraisal under this root when it was committed")),
+    Some(("TEE", "attested, but not on Intel TDX")),
+    Some(("MEASUREMENT_VERSION", "an image and platform of another definition than the consumer's lists are of")),
+    Some(("IMAGE", "an image the consumer does not list")),
+    Some(("PLATFORM", "a listed image on a platform the consumer does not list")),
     Some(("TCB", "TCB status or date below the policy")),
-    None,
-    Some(("MEASUREMENT_VERSION", "a measurement of another definition than the consumer's list is of")),
     Some(("TCB_EVAL", "judged by an older evaluation of Intel's than the policy asks")),
     Some(("ADVISORY", "an advisory the policy refuses, or an incomplete advisory list")),
-    None,
-    Some(("FMSPC", "not on a platform family the policy lists")),
+    Some(("FMSPC", "not on a processor family the policy lists")),
     Some(("PPID_HASH", "not on a machine the policy lists")),
     Some(("MROWNER", "not an instance the policy lists")),
     Some(("CLASSICAL", "classically attested, registered after the consumer stopped accepting that")),
@@ -294,10 +296,17 @@ mod tests {
     #[test]
     fn the_consumers_attested_refusals_are_its_enum() {
         use pqtlsn_sol_consumer::attested::Refusal as R;
-        for (r, name) in [(R::Account, "ATTESTED_ACCOUNT"), (R::Tcb, "TCB"), (R::Advisory, "ADVISORY"), (R::Classical, "CLASSICAL")] {
+        for (r, name) in [
+            (R::NotAttested, "NOT_ATTESTED"),
+            (R::Image, "IMAGE"),
+            (R::Platform, "PLATFORM"),
+            (R::Tcb, "TCB"),
+            (R::Advisory, "ADVISORY"),
+            (R::Classical, "CLASSICAL"),
+        ] {
             assert!(describe(Program::Consumer, 10 + r as u32).unwrap().starts_with(name), "{r:?}");
         }
-        assert_eq!(describe(Program::Consumer, 15), None, "5 retired");
+        assert_eq!(describe(Program::Consumer, 10 + R::Classical as u32 + 1), None, "past the last");
         assert_eq!(describe(Program::Feeds, 103).unwrap(), "NOT_READING(3): check R3 of the reading rule failed (docs/FEEDS.md)");
     }
 

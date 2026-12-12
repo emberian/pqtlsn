@@ -153,7 +153,8 @@ fn concluded(state: u8, names: &[(&[u8], &[u8])], responses: &[Vals<'_>], date: 
     }
     d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(results as u32).to_le_bytes());
     for (i, &(krate, num, sum, created, yanked)) in responses.iter().enumerate() {
-        let vals: [(&[u8], u8); N_QUERIES] = [(krate, TYPE_STRING), (num, TYPE_STRING), (sum, TYPE_STRING), (created, TYPE_STRING), (yanked, TYPE_BOOL)];
+        let vals: [(&[u8], u8); N_QUERIES] =
+            [(krate, TYPE_STRING), (num, TYPE_STRING), (sum, TYPE_STRING), (created, TYPE_STRING), (yanked, TYPE_BOOL)];
         for (k, (v, kind)) in vals.iter().enumerate() {
             let (b, at) = match (i, k) {
                 (0, 0) => {
@@ -224,10 +225,7 @@ fn an_attested_seat_is_accepted_by_its_image_and_platform_and_a_prover_list_by_t
     assert_eq!(read(&bare, None), Err(refuse::SEAT), "neither listed nor attested");
     let d = appraised(&bare, &IMAGE, &PLATFORM, 17);
     let r = read(&d, None).unwrap();
-    assert_eq!(
-        (r.seat, r.appraisal.map(|a| (a.image, a.platform, a.tcb_eval, a.ppid_hash))),
-        (newcomer, Some((IMAGE, PLATFORM, 17, MACHINE)))
-    );
+    assert_eq!((r.seat, r.appraisal.map(|a| (a.image, a.platform, a.tcb_eval, a.ppid_hash))), (newcomer, Some((IMAGE, PLATFORM, 17, MACHINE))));
     assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r), "the appraisal is kept, its machine with it");
     // What an application counting readings counts: this seat's machine. Another identity on the
     // same TDX host is the same machine; a listed seat stays its address.
@@ -296,7 +294,9 @@ fn a_batch_reading_is_its_own_response() {
     let (d, r) = concluded(rq::UNANSWERED, &names, &resp, NOW - 5);
     let ids = [sid()];
     let t = terms(&ids, &[], b"serde", b"1.0.215");
-    let read = |d: &[u8], i: usize, digests: &[[u8; 32]], r: &[u8]| reading_of(&Keccak256, d, REQ, &t, &At { index: i, digests, results: r }, NOW, Some(3600));
+    let read = |d: &[u8], i: usize, digests: &[[u8; 32]], r: &[u8]| {
+        reading_of(&Keccak256, d, REQ, &t, &At { index: i, digests, results: r }, NOW, Some(3600))
+    };
     let x = read(&d, 1, &digests, &r).expect("serde from response 1");
     assert_eq!((x.yanked, x.date, x.request), (true, NOW - 5, REQ));
     assert_eq!(read(&d, 0, &digests, &r), Err(refuse::TEMPLATE), "response 0 is ahash's request");

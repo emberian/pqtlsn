@@ -286,10 +286,12 @@ pub mod cost {
     /// The margin on cost, percent. **Assumption** (a choice).
     pub const MARGIN_PCT: u64 = 50;
     /// A prover's SOL a KiB of response beyond the allowance: its upload (5,000 lamports a v1
-    /// transaction of about 3.9 kB of writes) and its opening (93 compute units a byte at the
-    /// priority fee, and 5,000 lamports an `Open` of 8,064 bytes, `ix::open_budget(5)`).
+    /// transaction of about 3.9 kB of writes) and its opening at the costlier of the suites the
+    /// program opens, since the fee is fixed before the session picks one: AES-128-GCM, 116 compute
+    /// units a byte with one query at the priority fee (`ix::opener_cu`), and 5,000 lamports an
+    /// `Open` of 6,976 bytes (`ix::open_budget(SUITE_AES_128_GCM, 5)`).
     pub const PROVER_LAMPORTS_PER_RESPONSE_KIB: u64 =
-        1024 * BASE_FEE_LAMPORTS / 3_900 + 1024 * 93 * PRIORITY_MICROLAMPORTS_PER_CU / 1_000_000 + 1024 * BASE_FEE_LAMPORTS / 8_064;
+        1024 * BASE_FEE_LAMPORTS / 3_900 + 1024 * 116 * PRIORITY_MICROLAMPORTS_PER_CU / 1_000_000 + 1024 * BASE_FEE_LAMPORTS / 6_976;
 
     /// The machine a party runs sessions on.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,12 +457,13 @@ mod tests {
                 per_kb: d(4, 10),
                 per_request: d(3, 90),
                 per_response_record: d(2, 30),
-                per_response_kb: d(1, 50)
+                per_response_kb: d(1, 60)
             }
         );
         assert_eq!(cost::flow_lamports(&cost::SEAT.flow), 5_000 + 2_000 + 341);
         assert_eq!(cost::flow_lamports(&cost::PROVER.flow), 15_000 + 2_000 + 35);
-        assert_eq!(cost::PROVER_LAMPORTS_PER_RESPONSE_KIB, 1_312 + 952 + 634);
+        assert_eq!(cost::PROVER_LAMPORTS_PER_RESPONSE_KIB, 1_312 + 1_187 + 733);
+        assert_eq!(crate::ix::open_budget(crate::account::request::SUITE_AES_128_GCM, 5), 6_976);
         let seat_session = cost::nano_usd(&cost::SEAT, cost::SESSION_KB, cost::flow_lamports(&cost::SEAT.flow));
         assert_eq!(seat_session, 7_920_000 + 89_722 + 1_101_150);
         // 27.33 DREGG before rounding: $0.0136 at $0.000500085 a DREGG.

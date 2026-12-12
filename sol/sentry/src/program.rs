@@ -23,8 +23,11 @@ const fn no(code: u32) -> ProgramError {
     ProgramError::Custom(code)
 }
 
-/// Keccak-256 (`sol_keccak256`) over at most four parts.
+/// Keccak-256 (`sol_keccak256`) over at most [`PARTS`] parts: a request list's digest is the
+/// domain, the count and each request's digest (`pqtlsn_wire::digest::requests_digest`).
 struct Kec;
+
+const PARTS: usize = 2 + pqtlsn_wire::records::MAX_REQUESTS;
 
 impl pqtlsn_wire::Keccak for Kec {
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
@@ -33,8 +36,8 @@ impl pqtlsn_wire::Keccak for Kec {
             ptr: *const u8,
             len: u64,
         }
-        assert!(parts.len() <= 4, "at most four parts");
-        let mut s: [Slice; 4] = core::array::from_fn(|_| Slice { ptr: core::ptr::null(), len: 0 });
+        assert!(parts.len() <= PARTS, "at most PARTS parts");
+        let mut s: [Slice; PARTS] = core::array::from_fn(|_| Slice { ptr: core::ptr::null(), len: 0 });
         for (d, p) in s.iter_mut().zip(parts) {
             *d = Slice { ptr: p.as_ptr(), len: p.len() as u64 };
         }

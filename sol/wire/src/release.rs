@@ -185,6 +185,32 @@ pub fn endorsement_parts(b: &[u8]) -> Option<InBuffer<'_>> {
     Some(InBuffer { lock: b[..32].try_into().ok()?, commit_by: u64::from_le_bytes(b[32..40].try_into().ok()?), sig: b[40..].try_into().ok()? })
 }
 
+/// Whether a sealed request's release opens the statement's masked-secret commitment
+/// ([`pqtlsn_wire::digest::masked_commitment`]), as the program's `Release` checks it: there is no
+/// pad on-chain to open the SATS commitment with.
+#[must_use]
+pub fn opens_masked<H: Keccak>(h: &H, masked: &[u8; MASKED_LEN], masked_commit: &[u8; 32]) -> bool {
+    pqtlsn_wire::digest::masked_commitment(h, masked) == *masked_commit
+}
+
+/// Domain of [`sealed_pad_info`].
+pub const SEALED_PAD_DOMAIN: &[u8] = b"sol-pqtlsn/sealed-pad/v1";
+
+/// The HPKE `info` a sealed request's pad is sealed under (`pqtlsn_crypto::sealed`): the domain,
+/// the program, the request's address and its instance ([`crate::account::request::CREATED_SLOT`]),
+/// so a box opens for this request only. Its `aad` is the statement digest the commitment names
+/// ([`crate::account::request::STATEMENT_DIGEST`]): the pad is bound to the session it is the pad
+/// of.
+#[must_use]
+pub fn sealed_pad_info(program_id: &[u8; 32], request: &[u8; 32], instance: u64) -> [u8; 24 + 32 + 32 + 8] {
+    let mut out = [0u8; 24 + 32 + 32 + 8];
+    out[..24].copy_from_slice(SEALED_PAD_DOMAIN);
+    out[24..56].copy_from_slice(program_id);
+    out[56..88].copy_from_slice(request);
+    out[88..].copy_from_slice(&instance.to_le_bytes());
+    out
+}
+
 /// What a release opens to, as the program's `Release` computes it: the secret `masked ⊕ pad`,
 /// if it opens the statement's SATS commitment ([`pqtlsn_wire::digest::sats_commitment`]), else `None`
 /// (and nothing lands).

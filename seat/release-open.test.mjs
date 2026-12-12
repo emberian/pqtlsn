@@ -17,6 +17,7 @@ test("offsets, tags and lengths are the wire crate's", () => {
   const at = (n) => L.request_head.fields.find((f) => f.name === n).at;
   assert.equal(R.REQUEST.BUFFER, at("BUFFER"));
   assert.equal(R.REQUEST.N_QUERIES, at("N_QUERIES"));
+  assert.equal(R.REQUEST.SUITE, at("SUITE"));
   assert.equal(R.REQUEST.MAX_QUERIES, L.request_consts.MAX_QUERIES);
   assert.equal(R.RELEASE, L.tags.RELEASE);
   assert.equal(R.OPEN, L.tags.OPEN);
@@ -24,10 +25,15 @@ test("offsets, tags and lengths are the wire crate's", () => {
 });
 
 test("the open budget beside a release is the wire crate's", () => {
-  assert.equal(R.openAfterRelease(1), 14144);
-  assert.equal(R.openAfterRelease(8), 6016);
-  assert.equal(R.openAfterRelease(0), R.openAfterRelease(1));
-  assert.equal(R.openAfterRelease(99), R.openAfterRelease(8));
+  const { AES_128_GCM: AES, CHACHA20_POLY1305: CHACHA } = R.SUITE;
+  assert.equal(R.openAfterRelease(1, CHACHA), 14144);
+  assert.equal(R.openAfterRelease(8, CHACHA), 6016);
+  assert.equal(R.openAfterRelease(1, AES), 11136);
+  assert.equal(R.openAfterRelease(8, AES), 5376);
+  for (const s of [CHACHA, AES]) {
+    assert.equal(R.openAfterRelease(0, s), R.openAfterRelease(1, s));
+    assert.equal(R.openAfterRelease(99, s), R.openAfterRelease(8, s));
+  }
 });
 
 test("release and open fit one legacy transaction; no buffer gets none", () => {

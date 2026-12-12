@@ -267,7 +267,7 @@ fn run_attested(g: &Global, ctx: Ctx, name: &str, id: &image::Identity, image_fi
         deferred: Some(Arc::new(deferred)),
         serving: Some(Arc::new(move || clock.ok())),
         on_admission: Some(Box::new(move |admission: &Arc<pqtlsn_mpc::daemon::Admission>| {
-            admission.bound_by_pool(move |bytes| pool.take(bytes).map(|h| Box::new(h) as Box<dyn Send + Sync>));
+            admission.bound_by_pool(move |bytes, prepared| pool.take(bytes, prepared).map(|h| Box::new(h) as Box<dyn pqtlsn_mpc::daemon::PoolPlace>));
             end(admission);
         })),
         background,

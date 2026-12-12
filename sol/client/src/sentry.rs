@@ -10,34 +10,33 @@ use crate::{r, w, ws, SYSTEM};
 use pqtlsn_registry_sentry::layout::sentry as S;
 use pqtlsn_sol_seat::chain::base58;
 use pqtlsn_sol_seat::soltx::{Address, Instruction};
-use pqtlsn_sol_wire::accept::{Accept, Appraisal, Floors, MAX_LISTED};
-use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
+use pqtlsn_sol_wire::accept::{Accept, Appraisal, Floors, MAX_LISTED, MAX_SEATS};
+use pqtlsn_sol_wire::attest::{self as wa, appraisal as ap, attestation as at};
 
-/// The sentry program's instruction builders, for the sentry program `program` built on the base
-/// program `base`.
+/// The sentry program's instruction builders, for the sentry program `program`.
 #[derive(Clone, Copy, Debug)]
 pub struct SentryIx {
     pub program: Address,
-    pub base: Address,
 }
 
-/// The seats (by address and by measurement, with floors) and the provers an application accepts
-/// (`pqtlsn_sol_wire::accept`), owned.
+/// The seats (by address, and by image on a platform, with floors) and the provers an application
+/// accepts (`pqtlsn_sol_wire::accept`), owned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lists {
     pub seats: Vec<Address>,
-    pub measurements: Vec<[u8; 32]>,
+    pub images: Vec<[u8; 32]>,
+    pub platforms: Vec<[u8; 32]>,
     pub floors: Floors,
     pub provers: Vec<Address>,
 }
 
 /// The same lists, flattened as `Accept` borrows them.
-pub struct Flat(Vec<u8>, Vec<u8>, Floors, Vec<u8>);
+pub struct Flat(Vec<u8>, Vec<u8>, Vec<u8>, Floors, Vec<u8>);
 
 impl Flat {
     #[must_use]
     pub fn accept(&self) -> Accept<'_> {
-        Accept { seats: &self.0, measurements: &self.1, floors: self.2, provers: &self.3 }
+        Accept { seats: &self.0, images: &self.1, platforms: &self.2, floors: self.3, provers: &self.4 }
     }
 }
 
@@ -46,12 +45,12 @@ impl Lists {
     #[must_use]
     pub fn of(a: &Accept<'_>) -> Self {
         let v = |l: &[u8]| l.chunks_exact(32).map(|c| c.try_into().expect("32")).collect();
-        Self { seats: v(a.seats), measurements: v(a.measurements), floors: a.floors, provers: v(a.provers) }
+        Self { seats: v(a.seats), images: v(a.images), platforms: v(a.platforms), floors: a.floors, provers: v(a.provers) }
     }
 
     #[must_use]
     pub fn flat(&self) -> Flat {
-        Flat(self.seats.concat(), self.measurements.concat(), self.floors, self.provers.concat())
+        Flat(self.seats.concat(), self.images.concat(), self.platforms.concat(), self.floors, self.provers.concat())
     }
 
     /// The wire form the applications' instructions carry; refused (in words) as the programs
@@ -59,16 +58,21 @@ impl Lists {
     pub fn wire(&self) -> Res<Vec<u8>> {
         let f = self.flat();
         let a = f.accept();
-        if self.seats.len() + self.measurements.len() + self.provers.len() > MAX_LISTED {
+        let n = self.seats.len() + self.images.len() + self.platforms.len() + self.provers.len();
+        if n > MAX_LISTED || self.seats.len() > MAX_SEATS {
             return Err(format!(
-                "at most {MAX_LISTED} seats, measurements and provers together ({} seats, {} measurements, {} provers given)",
+                "at most {MAX_SEATS} seats and {MAX_LISTED} entries over seats, images, platforms and provers ({} seats, {} images, {} platforms, {} provers given)",
                 self.seats.len(),
-                self.measurements.len(),
+                self.images.len(),
+                self.platforms.len(),
                 self.provers.len()
             ));
         }
+        if self.images.is_empty() != self.platforms.is_empty() {
+            return Err("images and platforms go together: an image is accepted on the platforms listed, and a platform for the images listed".into());
+        }
         if !a.valid() {
-            return Err("the lists accept no seat (name a seat or a measurement), or name one entry twice".into());
+            return Err("the lists accept no seat (name a seat, or an image and a platform), or name one entry twice".into());
         }
         let mut out = vec![0u8; a.encoded_len()];
         a.write(&mut out).ok_or("the lists do not encode")?;
@@ -213,8 +217,9 @@ pub struct Live {
     pub endpoint: String,
 }
 
-/// The live attested seats whose record names one of `accept`'s measurements over its floors, from
-/// the base program's attestation records (one listing per measurement), each checked against its
+/// The live attested seats whose record names one of `accept`'s images on one of its platforms over
+/// its floors, from the base program's attestation records (one listing per image), each checked
+/// against its
 /// seat account and the cluster's clock now ([`wa::attested_seat`]: its key, its expiry, its
 /// registration counting), and naming an endpoint. Nobody lists them: a seat that registered is
 /// found here.
@@ -223,11 +228,11 @@ pub fn live_attested(ctx: &Ctx, accept: &Accept<'_>) -> Res<Vec<Live>> {
     let root = pqtlsn_sol_wire::deployment::attest_root(&base);
     let (slot, now) = ctx.chain.clock()?;
     let mut recs: Vec<(Address, Vec<u8>)> = Vec::new();
-    for m in accept.measurements.chunks_exact(32) {
+    for m in accept.images.chunks_exact(32) {
         let filters = serde_json::json!([
             {"dataSize": at::LEN},
             {"memcmp": {"offset": 0, "bytes": base58(&at::MAGIC)}},
-            {"memcmp": {"offset": at::MEASUREMENT, "bytes": base58(m)}},
+            {"memcmp": {"offset": at::APPRAISAL + ap::IMAGE, "bytes": base58(m)}},
         ]);
         for (_, d) in ctx.chain.program_accounts(&base, filters)? {
             let seat: Address = d[at::SEAT..at::SEAT + 32].try_into().expect("32");
@@ -271,7 +276,7 @@ pub fn appraisal_now(ctx: &Ctx, seat: &Address) -> Res<Option<Appraisal>> {
 }
 
 /// What `seat` counts as under `accept` now ([`Accept::seat`]: its address if listed, its
-/// platform's PPID hash if it is a live attested seat accepted by its measurement); `None` if
+/// machine's PPID hash if it is a live attested seat accepted by its image and platform); `None` if
 /// `accept` does not take it.
 pub fn counts_as(ctx: &Ctx, accept: &Accept<'_>, seat: &Address) -> Res<Option<[u8; 32]>> {
     if pqtlsn_sol_wire::accept::listed(accept.seats, seat) {
@@ -283,7 +288,7 @@ pub fn counts_as(ctx: &Ctx, accept: &Accept<'_>, seat: &Address) -> Res<Option<[
 /// The seats a keeper asks for a reading accepted under every one of `accepts` (an application's
 /// lists, and the sentry's that records the reading), in a random order, none counting (under the
 /// first, [`Accept::seat`]) as one of `exclude`, and one seat per machine: the first's listed seats
-/// this profile can reach, and every live attested seat with one of its measurements
+/// this profile can reach, and every live attested seat of one of its images on one of its platforms
 /// ([`live_attested`]), so that a seat nobody named gets work. A request lists up to four of them
 /// (any of them may serve it); two seat identities of one TDX host would count as one.
 pub fn candidates(ctx: &Ctx, accepts: &[Accept<'_>], exclude: &[[u8; 32]]) -> Res<Vec<Address>> {
@@ -436,7 +441,9 @@ pub fn last_commit_slot(ctx: &Ctx, prover: &Address) -> Option<u64> {
     let sigs = ctx.chain.call("getSignaturesForAddress", serde_json::json!([base58(prover), {"limit": SIGNATURES}])).ok()?;
     let program = base58(&ctx.base());
     for s in sigs.as_array()?.iter().filter(|s| s.get("err").is_some_and(serde_json::Value::is_null)).take(TRANSACTIONS) {
-        let (Some(sig), Some(slot)) = (s.get("signature").and_then(|v| v.as_str()), s.get("slot").and_then(serde_json::Value::as_u64)) else { continue };
+        let (Some(sig), Some(slot)) = (s.get("signature").and_then(|v| v.as_str()), s.get("slot").and_then(serde_json::Value::as_u64)) else {
+            continue;
+        };
         let Ok(tx) = ctx.chain.call("getTransaction", serde_json::json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 1}])) else {
             continue;
         };

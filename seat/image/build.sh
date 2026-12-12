@@ -3,7 +3,7 @@
 # initrd holds a static `pqtlsn-sol`, the image's description and the seat's profiles file. The same bytes
 # from the same tree on any x86_64 Linux machine with python3, curl, ar, tar and xz. See README.md.
 #
-#   SEAT_DEPLOYMENT=<name> seat/image/build.sh   -> seat/image/target/out/<name>/{pqtlsn-sol,initrd.cpio,seat.efi,SHA256SUMS,measure.*,inputs.txt}
+#   SEAT_DEPLOYMENT=<name> seat/image/build.sh   -> seat/image/target/out/<name>/{pqtlsn-sol,initrd.cpio,seat.efi,SHA256SUMS,measure.*,gpt.bin,inputs.txt}
 #
 # <name> is a directory of deployments/: the image's description (image.toml: which profiles the TD
 # runs, how many seat identities of each, the session pool they share), the profiles file
@@ -286,7 +286,7 @@ digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -pri
     echo "source a working tree, not a commit: never published"
   fi
   echo "source tree (crates sol) $(digest_of "$root" crates sol)"
-  echo "seat/image recipe $(cd "$img" && digest_of . build.sh cmdline mkcpio.py measure.py pins.txt rootfs deployments)"
+  echo "seat/image recipe $(cd "$img" && digest_of . build.sh cmdline mkcpio.py mkdisk.py measure.py pins.txt rootfs deployments)"
   echo "variant $VARIANT"
   [ -n "$dep" ] && echo "deployment $dep"
   echo "image config $image_config"
@@ -302,4 +302,6 @@ digest_of() { (cd "$1" && shift && find "$@" -name target -prune -o -type f -pri
 (cd "$out" && sha256sum pqtlsn-sol initrd.cpio vmlinuz seat.efi > SHA256SUMS)
 python3 "$img/measure.py" "$out/seat.efi" > "$out/measure.txt"
 python3 "$img/measure.py" "$out/seat.efi" --json > "$out/measure.json"
+# The first 34 sectors of mkdisk.py's boot disk: TDVF measures its GPT into RTMR1 (releases.py check, eventlog.py rtmr1).
+python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkdisk; open(sys.argv[2], "wb").write(mkdisk.gpt()[0])' "$img" "$out/gpt.bin"
 cat "$out/inputs.txt" "$out/SHA256SUMS" "$out/measure.txt"

@@ -439,21 +439,16 @@ export function atBytes({ index, digests }) {
  *  whose requests and seats it reads), `token` (Token-2022) and `system` are base58 strings or
  *  bytes. PDAs come from `pda(seeds, program)` (../solana.js `pda`). */
 export class AttIx {
-  constructor({ program, mint, base, token = TOKEN_2022, system = SYSTEM, pda }) {
-    Object.assign(this, { program: key(program), mint: key(mint), base: base == null ? null : key(base), token: key(token), system: key(system), pda });
+  constructor({ program, mint, token = TOKEN_2022, system = SYSTEM, pda }) {
+    Object.assign(this, { program: key(program), mint: key(mint), token: key(token), system: key(system), pda });
   }
   ix(keys, data) { return { program: this.program, keys, data }; }
   async escrow(att) { return (await this.pda([utf8("escrow"), key(att)], this.program))[0]; }
   async flagAddress(att, index, kind) { return (await this.pda([utf8("flag"), key(att), le(index, 2), Uint8Array.of(kind)], this.program))[0]; }
-  /** The base program's attestation record of `seat` (`["attest", seat]`, which need not exist). */
-  async seatRecord(seat) {
-    if (!this.base) throw new Error("no sol-pqtlsn program to read seats of");
-    return (await this.pda([utf8("attest"), key(seat)], this.base))[0];
-  }
   /** The program's ProgramData under the upgradeable loader. */
   async programData(subject) { return (await this.pda([key(subject)], key(UPGRADEABLE_LOADER)))[0]; }
 
-  /** `Create`: terms {subject, quorum, seats, measurements, floors {maxStatus, minTcbEval,
+  /** `Create`: terms {subject, quorum, seats, images, platforms, floors {maxStatus, minTcbEval,
    *  minTcbDate}, provers, bounty, deadlineSlots, flagBounty, watchPool, watchSlots,
    *  osvSentry|null}; `lock` from readLock (its root package named in the attestation);
    *  `authority` (the payer, when it is the subject's upgrade authority and signs as such) or null. */
@@ -469,11 +464,11 @@ export class AttIx {
     return this.ix(keys, d);
   }
   post(payer, att, batch) { return this.ix([meta(payer, true, false), meta(att, false, true)], cat(Uint8Array.of(1), batch)); }
-  /** `Fill {index, at}` with the open crates.io reading `request` (served by `seat`) under
-   *  `sentry` (the attestation's), paying `requesterToken` while OPEN. `at` names the response
-   *  read (`atBytes`): `{ index, digests, results }`, its results account read for a list. */
-  async fill(att, sentry, request, seat, requesterToken, index, at) {
-    return this.ix([meta(att, false, true), meta(sentry, false, false), meta(request, false, false), meta(await this.seatRecord(seat), false, false), meta(at.results, false, false),
+  /** `Fill {index, at}` with the open crates.io reading `request` under `sentry` (the
+   *  attestation's), paying `requesterToken` while OPEN. `at` names the response read
+   *  (`atBytes`): `{ index, digests, results }`, its results account read for a list. */
+  async fill(att, sentry, request, requesterToken, index, at) {
+    return this.ix([meta(att, false, true), meta(sentry, false, false), meta(request, false, false), meta(at.results, false, false),
       meta(await this.escrow(att), false, true), meta(requesterToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], cat(Uint8Array.of(2), le(index, 2), atBytes(at)));
   }
   /** `Reuse {index, which}`: while POSTING, count the first (`latest` false) or latest reading of
@@ -481,10 +476,10 @@ export class AttIx {
   reuse(att, artifact, index, latest) {
     return this.ix([meta(att, false, true), meta(artifact, false, false)], cat(Uint8Array.of(8), le(index, 2), Uint8Array.of(latest ? 1 : 0)));
   }
-  /** `Sweep {first, n}` with the OSV batch reading `request` (served by `seat`) of entries
-   *  `first .. first + n` under `osvSentry`. */
-  async sweep(caller, att, osvSentry, request, seat, first, n) {
-    return this.ix([meta(caller, true, false), meta(att, false, true), meta(osvSentry, false, false), meta(request, false, false), meta(await this.seatRecord(seat), false, false)],
+  /** `Sweep {first, n}` with the OSV batch reading `request` of entries `first .. first + n`
+   *  under `osvSentry`. */
+  async sweep(caller, att, osvSentry, request, first, n) {
+    return this.ix([meta(caller, true, false), meta(att, false, true), meta(osvSentry, false, false), meta(request, false, false)],
       cat(Uint8Array.of(7), le(first, 2), le(n, 2)));
   }
   async seal(payer, att, payerToken) {

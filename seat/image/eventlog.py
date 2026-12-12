@@ -6,11 +6,15 @@ quote reports, and the RTMR1 a GCP TDX boot of a seat image will report, predict
         every event (register, type, SHA-384, description), then RTMR0..3 folded from the log; with --quote, each
         compared with the quote's register (exit status 1 on any difference)
     eventlog.py predict <quote.bin> <ccel.bin | serial.log> <gpt.bin> <measure.json>
-        the measurement (version 2: SHA-256("pqtlsn/measurement/v2" || MRTD || RTMR0 || RTMR1 || RTMR2 || RTMR3 ||
-        MRCONFIGID || MROWNERCONFIG || TDATTRIBUTES || XFAM)) the image measure.json describes will report on the
-        host and shape that made the reference quote and log: MRTD from the quote, RTMR0 replayed from the log
-        (firmware, shape, boot variables: none of it the image's), RTMR1 as `rtmr1` below, RTMR2 measure.py's
-        model of a TD with a vTPM (GCP's TDX VMs have one: the Linux EFI stub's PCR 9 events then go to the vTPM only)
+        the image and platform hashes (measurement version 3, pqtlsn_attest::binding) of the image measure.json
+        describes, booted on the host and shape that made the reference quote and log:
+          image    = SHA-256("pqtlsn/image/v3" || RTMR1 || RTMR2 || RTMR3 || MRCONFIGID || MROWNERCONFIG), RTMR1 as
+                     `rtmr1` below, RTMR2 measure.py's model of a TD with a vTPM (GCP's TDX VMs have one: the Linux
+                     EFI stub's PCR 9 events then go to the vTPM only), RTMR3, MRCONFIGID and MROWNERCONFIG zero (a
+                     seat never extends RTMR3 and is launched with both zero);
+          platform = SHA-256("pqtlsn/platform/v3" || MRTD || RTMR0 || TDATTRIBUTES || XFAM), from the reference boot:
+                     RTMR0 replayed from the log (firmware, shape, boot variables: none of it the image's), the rest
+                     as its quote reports them. Exit status 1 when the log does not replay to the quote's RTMR0.
     eventlog.py rtmr1 <ccel.bin | serial.log> <gpt.bin> <measure.json>
         RTMR1 for the image measure.json describes, booted from the disk whose first 34 sectors are gpt.bin, under
         the firmware that wrote the reference log: the firmware's own RTMR1 events (EFI_ACTION "Calling EFI
@@ -33,18 +37,27 @@ ALGS = {0x4: ("sha1", 20), 0xB: ("sha256", 32), 0xC: ("sha384", 48), 0xD: ("sha5
 
 
 def read_log(path):
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     if data[:4] == b"\x01\x00\x00\x00":
         return data
     for line in data.decode("latin1").splitlines():
         line = line.strip()
         if line.startswith("{") and '"event_log"' in line:
             return bytes.fromhex(json.loads(line)["ccel"])
-    sys.exit(f"{path}: neither a CCEL log nor a serial log with an event_log line")
+    raise ValueError(f"{path}: neither a CCEL log nor a serial log with an event_log line")
 
 
 def events(log):
-    """(register, type, {alg: digest}, data) for each event after the spec-id header."""
+    """(register, type, {alg: digest}, data) for each event after the spec-id header. ValueError for a log that
+    does not parse."""
+    try:
+        return _events(log)
+    except (struct.error, KeyError) as e:
+        raise ValueError(f"the log does not parse: {e!r}") from None
+
+
+def _events(log):
     off = 32 + struct.unpack_from("<I", log, 28)[0]
     out = []
     while off + 12 <= len(log):
@@ -58,10 +71,20 @@ def events(log):
             o += 2 + size
         size = struct.unpack_from("<I", log, o)[0]
         if o + 4 + size > len(log):
-            sys.exit(f"event at offset {off} runs past the log: the log was cut")
+            raise ValueError(f"event at offset {off} runs past the log: the log was cut")
         out.append((reg, typ, digests, log[o + 4:o + 4 + size]))
         off = o + 4 + size
     return out
+
+
+def image_hash(rtmr1, rtmr2, rtmr3, mrconfigid, mrownerconfig):
+    """pqtlsn_attest::binding::image (measurement version 3): what the image's build fixes."""
+    return hashlib.sha256(b"pqtlsn/image/v3" + rtmr1 + rtmr2 + rtmr3 + mrconfigid + mrownerconfig).digest()
+
+
+def platform_hash(mrtd, rtmr0, td_attributes, xfam):
+    """pqtlsn_attest::binding::platform (measurement version 3): what the image runs on."""
+    return hashlib.sha256(b"pqtlsn/platform/v3" + mrtd + rtmr0 + td_attributes + xfam).digest()
 
 
 def fold(digests):
@@ -132,18 +155,23 @@ def cmd_predict(argv):
     f = lambda at, n: q[td + at:td + at + n]  # noqa: E731  (offsets: sol/attest/src/quote.rs, td::)
     evs = events(read_log(argv[1]))
     m = json.load(open(argv[3]))
-    # The platform's part from the reference boot (RTMR0 replayed from its log, the rest as its quote
-    # reports them: set by the host and the firmware, none of it the image's), the image's part predicted.
-    regs = [("MRTD", f(136, 48)), ("RTMR0", replay(evs)[0]), ("RTMR1", predicted_rtmr1(evs, open(argv[2], "rb").read(), m)),
-            ("RTMR2", bytes.fromhex(m["rtmr2_model_with_vtpm"])), ("RTMR3", f(472, 48)), ("MRCONFIGID", f(184, 48)),
-            ("MROWNERCONFIG", f(280, 48)), ("TDATTRIBUTES", f(120, 8)), ("XFAM", f(128, 8))]
-    for name, r in regs:
+    zero = bytes(48)
+    image = [("RTMR1", predicted_rtmr1(evs, open(argv[2], "rb").read(), m)), ("RTMR2", bytes.fromhex(m["rtmr2_model_with_vtpm"])),
+             ("RTMR3", zero), ("MRCONFIGID", zero), ("MROWNERCONFIG", zero)]
+    platform = [("MRTD", f(136, 48)), ("RTMR0", replay(evs)[0]), ("TDATTRIBUTES", f(120, 8)), ("XFAM", f(128, 8))]
+    for name, r in image + platform:
         print(f"{name:13} {r.hex()}")
-    # pqtlsn_attest::binding::measurement (version 2).
-    print(f"measurement {hashlib.sha256(b'pqtlsn/measurement/v2' + b''.join(r for _, r in regs)).hexdigest()}")
+    print(f"image    {image_hash(*(r for _, r in image)).hex()}")
+    print(f"platform {platform_hash(*(r for _, r in platform)).hex()}")
+    if platform[1][1] != f(328, 48):
+        print(f"the log replays to RTMR0 {platform[1][1].hex()}, the quote reports {f(328, 48).hex()}: not the log of that boot")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 3 or sys.argv[1] not in ("log", "rtmr1", "predict"):
         sys.exit(__doc__)
-    {"log": cmd_log, "rtmr1": cmd_rtmr1, "predict": cmd_predict}[sys.argv[1]](sys.argv[2:])
+    try:
+        {"log": cmd_log, "rtmr1": cmd_rtmr1, "predict": cmd_predict}[sys.argv[1]](sys.argv[2:])
+    except ValueError as e:
+        sys.exit(str(e))

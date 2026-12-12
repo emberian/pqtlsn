@@ -227,7 +227,7 @@ fn accept(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 }
 
 fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, bet, request, record] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [payer, bet, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
     empty(d)?;
     bet_ok(id, bet)?;
@@ -254,23 +254,8 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if &at != request.address() {
             return Err(no(refuse::NOT_REQUEST));
         }
-        // The seat's attestation account is read only for a seat the bet does not list, which
-        // counts only by what its record says (a listed seat counts by its address, and a seat
-        // with no record of the base program is refused): the record at the seat's attestation
-        // PDA, checked by the bump it stores.
-        let seat: [u8; 32] = r[rq::SEAT..rq::SEAT + 32].try_into().map_err(|_| no(refuse::NOT_REQUEST))?;
-        let rec = if k.seat_index(&seat).is_none() && record.owned_by(&BASE) {
-            let d = record.try_borrow()?;
-            let bump = [*d.get(pqtlsn_sol_wire::attest::attestation::BUMP).ok_or(no(refuse::ACCOUNT))?];
-            let at = Address::create_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &seat, &bump], &BASE).map_err(|_| no(refuse::ACCOUNT))?;
-            if record.address() != &at {
-                return Err(no(refuse::ACCOUNT));
-            }
-            Some(d)
-        } else {
-            None
-        };
-        crate::evidence(&SolKeccak, &k, &r, rec.as_deref(), &pqtlsn_sol_wire::deployment::ATTEST_ROOT, now).map_err(no)?
+        // A seat the bet does not list counts by the appraisal `Commit` copied into the request.
+        crate::evidence(&SolKeccak, &k, &r, &pqtlsn_sol_wire::deployment::ATTEST_ROOT, now).map_err(no)?
     };
     crate::take(&mut bet.try_borrow_mut()?, &e, c.slot).map_err(no)?;
     let side = [match e.side {

@@ -9,7 +9,8 @@
 //! party_heap prover 127.0.0.1:47811 /tmp/ph authenticated tags-close 1x3x1900 [idle_s]
 //! ```
 //!
-//! The run is `requests x records per answer x body bytes`. `idle_s` makes the session a prepared
+//! The run is `requests x records per answer x body bytes`; the request records are sized for 96
+//! bytes each, or `PQTLSN_MAX_REQUEST_LEN`. `idle_s` makes the session a prepared
 //! one: prepared ahead, held unbound for that many seconds, then bound and run. The seat's line
 //! has its resident high-water mark over the session (`hwm_mib`, from `VmHWM`), its resident set
 //! before the session and while a prepared session waits (`rss_*_mib`), its heap peak, and what
@@ -134,7 +135,8 @@ fn seat(listen: &str, dir: &Path) {
     });
     let seen = seen.lock().unwrap();
     let at = |name: &str| seen.iter().find(|(n, _, _)| n == name).map_or(0.0, |(_, rss, _)| *rss);
-    let phases: Vec<String> = seen.iter().map(|(n, rss, heap)| format!("{{\"phase\":\"{n}\",\"rss_mib\":{rss:.1},\"heap_mib\":{heap:.1}}}")).collect();
+    let phases: Vec<String> =
+        seen.iter().map(|(n, rss, heap)| format!("{{\"phase\":\"{n}\",\"rss_mib\":{rss:.1},\"heap_mib\":{heap:.1}}}")).collect();
     let cfg = r.as_ref().map(|r| r.cfg).ok();
     println!(
         "SEAT {{\"ok\":{},\"engine\":\"{:?}\",\"check\":\"{:?}\",\"requests\":{},\"hwm_mib\":{:.1},\"rss_before_mib\":{rss_before:.1},\"rss_prepared_mib\":{:.1},\"rss_bound_mib\":{:.1},\"heap_peak_mib\":{:.1},\"booked_mib\":{:.1},\"error\":\"{}\",\"phases\":[{}]}}",
@@ -163,7 +165,7 @@ fn prover(addr: &str, dir: &Path, engine: &str, check: &str, run: &str, idle: Op
     cfg.release = pqtlsn_wire::table::Release::Deferred;
     let response_check = if check == "tags-close" { ResponseCheck::TagsAndClose } else { ResponseCheck::Off };
     cfg.requests = u8::try_from(n).unwrap();
-    cfg.max_request_len = 96;
+    cfg.max_request_len = std::env::var("PQTLSN_MAX_REQUEST_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(96);
     let seat = SeatKey::Keccak256({
         use pqtlsn_wire::Keccak;
         pqtlsn_crypto::keccak::Keccak256.hash(&SigningKey::from_seed(&SEAT_SEED).public_key())

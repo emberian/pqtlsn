@@ -54,7 +54,9 @@ fn op(code: u8, n: usize, accounts: Vec<AccountMeta>) -> Instruction {
 fn a_program_makes_at_most_ten_kib_of_an_account_in_one_instruction() {
     let (mut svm, payer) = svm();
     let pda = |n: usize| Address::find_program_address(&[b"probe", &(n as u16).to_le_bytes()], &BENCH).0;
-    let create = |n: usize| op(CREATE, n, vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pda(n), false), AccountMeta::new_readonly(SYSTEM, false)]);
+    let create = |n: usize| {
+        op(CREATE, n, vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pda(n), false), AccountMeta::new_readonly(SYSTEM, false)])
+    };
     let cu = send(&mut svm, &payer, &[create(TEN_KIB)]).expect("10 KiB is created");
     assert_eq!(svm.get_account(&pda(TEN_KIB)).unwrap().data.len(), TEN_KIB);
     let refused = send(&mut svm, &payer, &[create(TEN_KIB + 1)]).expect_err("one byte more is refused");
@@ -82,11 +84,8 @@ fn a_program_makes_at_most_ten_kib_of_an_account_in_one_instruction() {
     data[4..12].copy_from_slice(&lamports.to_le_bytes());
     data[12..20].copy_from_slice(&(n as u64).to_le_bytes());
     data[20..].copy_from_slice(BENCH.as_ref());
-    let ix = Instruction {
-        program_id: SYSTEM,
-        accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(results.pubkey(), true)],
-        data,
-    };
+    let ix =
+        Instruction { program_id: SYSTEM, accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(results.pubkey(), true)], data };
     svm.expire_blockhash();
     let tx = Transaction::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer, &results], svm.latest_blockhash());
     svm.send_transaction(tx).expect("a top-level CreateAccount of 14,312 bytes");

@@ -29,13 +29,14 @@ pub trait ReleaseKey: Send + Sync {
 }
 
 /// The statement an endorsement is for: the head of the statement message `message` is a deferred
-/// statement (`pqtlsn/statement` kind 2) whose digest `e` names. The key endorses no other.
+/// or sealed statement (`pqtlsn/statement` kind 2 or 4) whose digest `e` names. The key endorses
+/// no other.
 pub fn endorsed_statement(message: &[u8], e: &Endorsement) -> Result<pqtlsn_wire::statement::Statement> {
     use pqtlsn_wire::statement::{Kind, Statement};
     let st = pqtlsn_mpc::quorum::signed_part(message)
         .and_then(|s| Statement::from_bytes(s).ok())
-        .filter(|s| s.kind() == Kind::SharedDeferred)
-        .ok_or(MpcError::Refused("an endorsement is for a deferred statement only"))?;
+        .filter(|s| matches!(s.kind(), Kind::SharedDeferred | Kind::SharedSealed))
+        .ok_or(MpcError::Refused("an endorsement is for a deferred or sealed statement only"))?;
     if pqtlsn_mpc::quorum::statement_digest(message) != Some(e.statement_digest) {
         return Err(MpcError::Refused("the endorsement names another statement"));
     }
@@ -689,7 +690,8 @@ mod tests {
         std::fs::write(&path, format!("{head}leaf 5 zz zz\n")).unwrap();
         assert!(JortsSeat::new(key(), Some(&path)).is_err(), "a malformed line");
         // An endorsement on a leaf past the key's endorsing ones (the last is the rotation's).
-        let past = format!("endorse 1023 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::sig_len(10)]));
+        let past =
+            format!("endorse 1023 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::sig_len(10)]));
         std::fs::write(&path, format!("{head}{past}\n")).unwrap();
         assert!(JortsSeat::new(key(), Some(&path)).is_err(), "the rotation's leaf as an endorsement's");
         let _ = std::fs::remove_file(&path);
@@ -702,7 +704,8 @@ mod tests {
     #[test]
     fn a_rotation_after_a_lost_journal_signs_with_the_reserved_leaf() {
         let key = seat_key;
-        let verify = |pk: &[u8; jorts::PK_LEN], e: &Endorsement, sig: &[u8]| jorts::verify(&Keccak256, pk, jorts::SEAT_HEIGHT, &e.digest(&Keccak256), sig);
+        let verify =
+            |pk: &[u8; jorts::PK_LEN], e: &Endorsement, sig: &[u8]| jorts::verify(&Keccak256, pk, jorts::SEAT_HEIGHT, &e.digest(&Keccak256), sig);
         let path = journal("lost");
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         let first = seat.endorse(&end(1, 1)).unwrap();
@@ -734,7 +737,8 @@ mod tests {
         let h = H;
         let fresh = JortsSeat::new(key(), None).unwrap();
         assert_eq!((fresh.remaining(), fresh.endorsements_left()), (65_536, 65_535));
-        let spent = format!("endorse 65533 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::sig_len(H)]));
+        let spent =
+            format!("endorse 65533 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::sig_len(H)]));
         std::fs::write(&path, format!("key {}\n{spent}\n", hex(&key().public_key()))).unwrap();
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         assert_eq!((seat.remaining(), seat.endorsements_left()), (2, 1), "leaf 65,534 left to endorse, then the rotation's");

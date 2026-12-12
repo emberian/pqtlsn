@@ -49,7 +49,7 @@ sol-pqtlsn (a separate project, below):
 | Crate | Content |
 |---|---|
 | `pqtlsn-sol-wire` | `no_std`, no dependencies: the bytes the seat, the prover and the programs share (the statement, the record commitment, Jorts Everyday80 verification, account and instruction layouts, the attestation layouts) |
-| `pqtlsn-sbf-crypto`, `pqtlsn-sol-extract` | ChaCha20-Poly1305 and HKDF without a heap for SBF; the streaming HTTP/JSON extractor |
+| `pqtlsn-sbf-crypto`, `pqtlsn-sol-extract` | ChaCha20-Poly1305, AES-128-GCM and HKDF without a heap for SBF; the streaming HTTP/JSON extractor |
 | `pqtlsn-attest` | The Intel TDX quote check one attested seat's registration runs on-chain and every reader runs off-chain |
 | `sol/` (its own cargo workspace) | The program, its client `pqtlsn-sol`, the example consumer, the registry sentry, the lockfile attestation, the escrow, the feeds, LiteSVM tests |
 | `explorer/` | A read-only page that reads the cluster and checks every account in the browser |
@@ -222,6 +222,14 @@ key to the serving seat's link key the request recorded at `Commit` (so a seat t
 answers verifiable; a closed request is read from the `pqtlsn/request` event its conclusion or settlement logged),
 checks that it committed this statement and was released, and that the carried records are the buffer it committed, and
 then opens the response.
+
+A self-proving request may instead be answered to one recipient (`pqtlsn-sol ask … --sealed-to <address>`, any
+Solana address): the prover seals its pad to that key and never posts it, the seat's release is checked against a
+commitment to its masked secret that the computation made, and the request concludes SEALED without the chain
+reading the response. The recipient runs `pqtlsn-sol unseal <request> --keypair <file>`: the pad opens the statement's
+secret commitment against the released masked secret, every record's tag verifies, and the queries run locally.
+Sealing the pad is classical (X25519): a recorded sealed answer can be read by whoever later breaks Curve25519
+(docs/DESIGN.md §2, "Sealed answers").
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
 records are the only ones that can exist under the client key (or, with a key-update split, what the signed
@@ -507,7 +515,8 @@ A Solana program asks an HTTPS API a question. A prover answers it in a two-part
 seat** (of the one to four the request lists); the seat endorses the session's statement; the prover uploads the
 response's records and commits them with that endorsement in one instruction; the seat reads the commitment from
 the cluster and only then releases its masked share of the server's key (`SATS_0 ⊕ pad`); the program
-derives the keys, checks every record's ChaCha20-Poly1305 tag, parses the HTTP response and extracts the
+derives the keys, checks every record's tag (ChaCha20-Poly1305, or AES-128-GCM for a server that refuses
+ChaCha20), parses the HTTP response and extracts the
 value itself. Fees are in the DREGG token, with 5% to the builders on each fee that is paid.
 
 - **What the seat signs.** Before the commitment, once per session: the statement, the records' commitment (as

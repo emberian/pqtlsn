@@ -35,8 +35,8 @@ const DEADLINE: u64 = 5_000;
 const CREATED: &[u8] = b"2024-11-11T21:04:04.377510Z";
 const OSV_HOST: &[u8] = b"api.osv.dev";
 const OSV_SPKI: [u8; 32] = [0x05; 32];
-/// The measurement of the seat image both sentries accept attested seats by.
-const MEASURED: [u8; 32] = [0x6d; 32];
+/// The seat image both sentries accept attested seats by (on [`ON_PLATFORM`]).
+const IMAGE: [u8; 32] = [0x6d; 32];
 /// The platform the attested seats here run on (`appraisal::PLATFORM`).
 const ON_PLATFORM: [u8; 32] = [0x7a; 32];
 /// The floors they take it at: evaluation 17 or later, SWHardeningNeeded included.
@@ -75,8 +75,9 @@ struct World {
     /// The appraisal of each attested seat, which `Commit` copies into its requests.
     appraisals: std::collections::HashMap<Address, [u8; ap::LEN]>,
     listed: usize,
-    /// What an attestation `attest` creates accepts beside the listed seats.
-    measurements: Vec<[u8; 32]>,
+    /// The images an attestation `attest` creates accepts beside the listed seats (on
+    /// [`ON_PLATFORM`]).
+    images: Vec<[u8; 32]>,
     provers: Vec<Address>,
     /// The submitter of the readings made from now on (`None`: the requester, proving itself).
     prover: Option<Address>,
@@ -143,15 +144,16 @@ impl World {
             seats,
             appraisals: std::collections::HashMap::new(),
             listed: 3,
-            measurements: vec![],
+            images: vec![],
             provers: vec![],
             prover: None,
             nonce: 1,
             osv_sentry: [0; 32],
             watch: lf::Watch::default(),
         };
-        // Both sentries accept the three seats by address, and any attested seat running MEASURED.
-        let lists = Lists { seats: w.seats.clone(), measurements: vec![MEASURED], floors: FLOORS, provers: vec![] };
+        // Both sentries accept the three seats by address, and any attested seat running IMAGE on
+        // ON_PLATFORM.
+        let lists = Lists { seats: w.seats.clone(), images: vec![IMAGE], platforms: vec![ON_PLATFORM], floors: FLOORS, provers: vec![] };
         let terms = pqtlsn_sol_client::sentry::terms(3600, &[SPKI], &lists).unwrap();
         let admin = w.admin.insecure_clone();
         let six = w.sentry_ix();
@@ -167,7 +169,8 @@ impl World {
 
     /// The one response of the single request `req`, as `Record`, `Fill` and `Flag` name it.
     fn at(&self, req: Address) -> pqtlsn_sol_client::sentry::At {
-        pqtlsn_sol_client::sentry::At::of_single(&self.sol, &req, &self.svm.get_account(&req).unwrap().data).unwrap_or_else(|| pqtlsn_sol_client::sentry::At::single([0; 32], req))
+        pqtlsn_sol_client::sentry::At::of_single(&self.sol, &req, &self.svm.get_account(&req).unwrap().data)
+            .unwrap_or_else(|| pqtlsn_sol_client::sentry::At::single([0; 32], req))
     }
 
     fn sentry_ix(&self) -> SentryIx {
@@ -357,8 +360,13 @@ impl World {
         d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(rows as u32).to_le_bytes());
         for (i, (krate, version, checksum)) in names.iter().enumerate() {
             let sum = hex(checksum);
-            let vals: [(&[u8], u8); 5] =
-                [(krate.as_bytes(), TYPE_STRING), (version.as_bytes(), TYPE_STRING), (sum.as_bytes(), TYPE_STRING), (CREATED, TYPE_STRING), (b"false", TYPE_BOOL)];
+            let vals: [(&[u8], u8); 5] = [
+                (krate.as_bytes(), TYPE_STRING),
+                (version.as_bytes(), TYPE_STRING),
+                (sum.as_bytes(), TYPE_STRING),
+                (CREATED, TYPE_STRING),
+                (b"false", TYPE_BOOL),
+            ];
             for (k, (v, kind)) in vals.iter().enumerate() {
                 let (b, at) = match (i, k) {
                     (0, 0) => {
@@ -488,7 +496,8 @@ impl World {
         let att = Keypair::new();
         let lists = Lists {
             seats: self.seats[..self.listed.min(self.seats.len())].to_vec(),
-            measurements: self.measurements.clone(),
+            images: self.images.clone(),
+            platforms: if self.images.is_empty() { vec![] } else { vec![ON_PLATFORM] },
             floors: FLOORS,
             provers: self.provers.clone(),
         };
@@ -574,7 +583,7 @@ fn the_sentry_keeps_a_compact_artifact_grown_only_for_what_it_must_hold() {
     let keeper = Keypair::new();
     w.svm.airdrop(&keeper.pubkey(), 1_000_000_000).unwrap();
     let requester = unique();
-    w.record(&keeper, "serde", "1.0.215", 1, &requester).unwrap();
+    w.record(&keeper, "serde", "1.0.215", 1, &[0xc3; 32], &requester).unwrap();
     let art = w.artifact("serde", "1.0.215");
     let names = "serde1.0.215".len();
     let len = |w: &World| w.svm.get_account(&art).unwrap().data.len();
@@ -595,7 +604,7 @@ fn the_sentry_keeps_a_compact_artifact_grown_only_for_what_it_must_hold() {
     assert_eq!(w.history("serde", "1.0.215").first_yanked.map(|r| r.seat), Some(w.seats[2]));
     // Another checksum for the same publication, as recent: an alarm, and the newest reading; the
     // yank moves to a slot of its own and the alarm's slots follow.
-    w.record(&keeper, "serde", "1.0.215", 0, &requester).unwrap();
+    w.record(&keeper, "serde", "1.0.215", 0, &[0xee; 32], &requester).unwrap();
     let alarmed = w.svm.get_account(&art).unwrap().data;
     assert_eq!(alarmed.len(), A::len(names) + 2 * A::SLOT_LEN + A::ALARM_LEN);
     assert_eq!(rs::alarm(&alarmed).map(|a| (a.0, a.1.checksum, a.2.checksum)), Some((rs::ALARM_CHANGED, [0xc3; 32], [0xee; 32])));
@@ -618,11 +627,11 @@ fn readings_already_recorded_complete_it_at_seal_for_nothing() {
     let rt = token_acct(&mut w.svm, &keeper.pubkey(), 0);
     let lock = lock3();
     for e in lock.entries.clone() {
-        w.record(&keeper, &e.krate, &e.version, 0, &keeper.pubkey()).unwrap();
+        w.record(&keeper, &e.krate, &e.version, 0, &e.checksum, &keeper.pubkey()).unwrap();
     }
     let att = w.attest(&lock, 1, true).unwrap();
     // Another seat's later reading of anyhow is its latest; the first is seat 0's.
-    w.record(&keeper, "anyhow", "1.0.93", 1, &keeper.pubkey()).unwrap();
+    w.record(&keeper, "anyhow", "1.0.93", 1, &[0xa1; 32], &keeper.pubkey()).unwrap();
     assert_eq!(code(&w.reuse(att, "log", "0.4.10", 0, false).unwrap_err()), la::refuse::SUBJECT, "log's artifact for anyhow");
     let mut cu = 0;
     for (i, e) in lock.entries.clone().iter().enumerate() {
@@ -664,10 +673,10 @@ fn an_open_attestation_pays_each_reading_to_its_requester_whoever_fills_it() {
     let mut cu = 0;
     for (i, e) in lock.entries.clone().iter().enumerate() {
         for (k, t, seat) in [(&k1, t1, 0), (&k2, t2, 2)] {
-            let req = w.record(k, &e.krate, &e.version, seat, &k.pubkey()).unwrap();
+            let req = w.record(k, &e.krate, &e.version, seat, &e.checksum, &k.pubkey()).unwrap();
             // Anyone's token account of another owner is refused.
             let wrong = if t == t1 { t2 } else { t1 };
-            assert_eq!(code(&w.fill(att, req, wrong, la::refuse::TOKEN);
+            assert_eq!(code(&w.fill(att, req, wrong, i as u16).unwrap_err()), la::refuse::TOKEN);
             cu = cu.max(w.fill(att, req, t, i as u16).unwrap());
         }
     }
@@ -695,9 +704,11 @@ fn a_seat_naming_another_checksum_fails_it_with_both_sides_and_the_rest_returns(
     let k = Keypair::new();
     w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
     let t = token_acct(&mut w.svm, &k.pubkey(), 0);
-    let good = w.record(&k, "anyhow", "1.0.93", 0, &k.pubkey()).unwrap();
-    w.fill(att, good, t, "serde", "1.0.215", 1, &k.pubkey()).unwrap();
-    w.fill(att, bad, t, &t), 2 * BOUNTY, "a reading the payer's terms asked for is paid whatever it says");
+    let good = w.record(&k, "anyhow", "1.0.93", 0, &[0xa1; 32], &k.pubkey()).unwrap();
+    w.fill(att, good, t, 0).unwrap();
+    let bad = w.record(&k, "serde", "1.0.215", 1, &[0xee; 32], &k.pubkey()).unwrap();
+    w.fill(att, bad, t, 2).unwrap();
+    assert_eq!(balance(&w.svm, &t), 2 * BOUNTY, "a reading the payer's terms asked for is paid whatever it says");
     let d = w.view(&att);
     let v = View::new(&d).unwrap();
     assert_eq!(v.state(), la::FAILED);
@@ -706,8 +717,8 @@ fn a_seat_naming_another_checksum_fails_it_with_both_sides_and_the_rest_returns(
     let r = rs::Reading::from_bytes(&d[L::FAIL_READING..]).unwrap();
     assert_eq!((r.request, r.checksum, r.seat), (bad, [0xee; 32], w.seats[1]));
     // A seat that agrees cannot clear it.
-    let agree = w.record(&k, "serde", "1.0.215", 2, &k.pubkey()).unwrap();
-    assert_eq!(code(&w.fill(att, agree, t, la::refuse::STATE);
+    let agree = w.record(&k, "serde", "1.0.215", 2, &[0xc3; 32], &k.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, agree, t, 2).unwrap_err()), la::refuse::STATE);
     let before = balance(&w.svm, &w.payer_token);
     let s = Keypair::new();
     w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
@@ -730,8 +741,8 @@ fn an_open_attestation_lapses_at_its_deadline_and_returns_the_rest() {
     let k0 = Keypair::new();
     w.svm.airdrop(&k0.pubkey(), 1_000_000_000).unwrap();
     let t0 = token_acct(&mut w.svm, &k0.pubkey(), 0);
-    let overdue = w.record(&k0, "anyhow", "1.0.93", 0, &k0.pubkey()).unwrap();
-    assert_eq!(code(&w.fill(att, overdue, t0, la::refuse::LATE);
+    let overdue = w.record(&k0, "anyhow", "1.0.93", 0, &[0xa1; 32], &k0.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, overdue, t0, 0).unwrap_err()), la::refuse::LATE);
     assert_eq!(balance(&w.svm, &t0), 0);
     let before = balance(&w.svm, &w.payer_token);
     w.send(&[w.att_ix.reclaim(att, w.payer_token)], &s, &[]).unwrap();
@@ -740,8 +751,8 @@ fn an_open_attestation_lapses_at_its_deadline_and_returns_the_rest() {
     let k = Keypair::new();
     w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
     let t = token_acct(&mut w.svm, &k.pubkey(), 0);
-    let late = w.record(&k, "log", "0.4.10", 0, &k.pubkey()).unwrap();
-    assert_eq!(code(&w.fill(att, late, t, la::refuse::STATE);
+    let late = w.record(&k, "log", "0.4.10", 0, &[0xb2; 32], &k.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, late, t, 1).unwrap_err()), la::refuse::STATE);
 }
 
 /// `Fill` takes the request itself: a reading of that entry (its template recomputed), a request of
@@ -756,26 +767,26 @@ fn fill_takes_only_a_fresh_reading_of_that_entry_from_an_accepted_seat_once() {
     let k = Keypair::new();
     w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
     let t = token_acct(&mut w.svm, &k.pubkey(), 0);
-    let req = w.record(&k, "log", "0.4.10", 1, &k.pubkey()).unwrap();
-    assert_eq!(code(&w.fill(att, req, t, la::refuse::EVIDENCE, "log's reading for anyhow");
+    let req = w.record(&k, "log", "0.4.10", 1, &[0xb2; 32], &k.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, req, t, 0).unwrap_err()), la::refuse::EVIDENCE, "log's reading for anyhow");
     assert_eq!(code(&w.fill(att, req, t, 3).unwrap_err()), la::refuse::INDEX);
     // The same bytes in an account the base program does not own, and at another address.
     let mut forged = w.svm.get_account(&req).unwrap();
     forged.owner = sdk(&unique());
     let f = unique();
     w.svm.set_account(f, forged.clone()).unwrap();
-    assert_eq!(code(&w.fill(att, f, t, la::refuse::EVIDENCE);
+    assert_eq!(code(&w.fill(att, f, t, 1).unwrap_err()), la::refuse::EVIDENCE);
     forged.owner = sdk(&w.sol);
     let moved = unique();
     w.svm.set_account(moved, forged).unwrap();
     assert_eq!(code(&w.fill(att, moved, t, 1).unwrap_err()), la::refuse::EVIDENCE);
     // Older than the sentry's age limit.
     let stale = w.fulfilled_y("log", "0.4.10", 0, &[0xb2; 32], &k.pubkey(), b"false", NOW as u64 - 3_601);
-    assert_eq!(code(&w.fill(att, stale, t, la::refuse::EVIDENCE);
+    assert_eq!(code(&w.fill(att, stale, t, 1).unwrap_err()), la::refuse::EVIDENCE);
     w.fill(att, req, t, 1).unwrap();
-    assert_eq!(code(&w.fill(att, req, t, la::refuse::COUNTED);
+    assert_eq!(code(&w.fill(att, req, t, 1).unwrap_err()), la::refuse::COUNTED);
     // Closed (the keeper settles and closes it after): nothing left to count.
-    let gone = w.record(&k, "log", "0.4.10", 2, &k.pubkey()).unwrap();
+    let gone = w.record(&k, "log", "0.4.10", 2, &[0xb2; 32], &k.pubkey()).unwrap();
     w.svm.set_account(gone, account(&SYSTEM, 0, vec![])).unwrap();
     let ix = w.att_ix.fill(att, w.sentry, gone, t, 1, &pqtlsn_sol_client::sentry::At::single([0; 32], gone));
     assert_eq!(code(&w.send(&[ix], &k, &[]).unwrap_err()), la::refuse::EVIDENCE);
@@ -785,8 +796,8 @@ fn fill_takes_only_a_fresh_reading_of_that_entry_from_an_accepted_seat_once() {
     w.seats.truncate(2);
     let narrow = w.attest(&lock1, 1, false).unwrap();
     w.seats = all;
-    let r3 = w.record(&k, "log", "0.4.10", 2, &k.pubkey()).unwrap();
-    assert_eq!(code(&w.fill(narrow, r3, t, la::refuse::SEAT);
+    let r3 = w.record(&k, "log", "0.4.10", 2, &[0xb2; 32], &k.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(narrow, r3, t, 0).unwrap_err()), la::refuse::SEAT);
     // Posting after the seal, and a seal by another than the payer.
     let payer = w.payer.insecure_clone();
     assert_eq!(code(&w.send(&[w.att_ix.post(payer.pubkey(), att, &lock.post_batches(900)[0])], &payer, &[]).unwrap_err()), la::refuse::STATE);
@@ -811,11 +822,11 @@ fn a_reading_through_another_sentry_is_not_this_attestations() {
     d.data[rs::layout::sentry::ADMIN..rs::layout::sentry::ADMIN + 32].copy_from_slice(&admin2.pubkey());
     w.svm.set_account(sentry2, d).unwrap();
     let p1 = w.payer.insecure_clone();
-    let req = w.record(&p1, "log", "0.4.10", 0, &p1.pubkey()).unwrap();
+    let req = w.record(&p1, "log", "0.4.10", 0, &[0xb2; 32], &p1.pubkey()).unwrap();
     let t = token_acct(&mut w.svm, &p1.pubkey(), 0);
     let s1 = w.sentry;
     w.sentry = sentry2;
-    assert_eq!(code(&w.fill(att, req, t, la::refuse::SENTRY);
+    assert_eq!(code(&w.fill(att, req, t, 0).unwrap_err()), la::refuse::SENTRY);
     w.sentry = s1;
     w.fill(att, req, t, 0).unwrap();
 }
@@ -942,8 +953,10 @@ fn a_real_closure_is_posted_sealed_and_filled_and_measured() {
     w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
     let t = token_acct(&mut w.svm, &k.pubkey(), 0);
     let e = lock.entries[lock.entries.len() / 2].clone();
-    let req = w.record(&k, &e.krate, &e.version, 0, &k.pubkey()).unwrap();
-    let fill_cu = w.fill(att, req, t, paths {}), heap {} B, attestation {} B ({} lamports here), {} Post txs ({} in 900-B batches), seal {} CU (deposit {}), fill {} CU, {:.1} s",
+    let req = w.record(&k, &e.krate, &e.version, 0, &e.checksum, &k.pubkey()).unwrap();
+    let fill_cu = w.fill(att, req, t, (lock.entries.len() / 2) as u16).unwrap();
+    println!(
+        "closure of {}: {} of {} crates.io entries (others {}, paths {}), heap {} B, attestation {} B ({} lamports here), {} Post txs ({} in 900-B batches), seal {} CU (deposit {}), fill {} CU, {:.1} s",
         lock.root,
         lock.entries.len(),
         lock.lockfile_entries,
@@ -976,8 +989,9 @@ fn a_real_closure_is_posted_sealed_and_filled_and_measured() {
     let s = Keypair::new();
     w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
     let sweep_cu = w.send(&[w.att_ix.sweep(s.pubkey(), att, w.osv_sentry, req, 0, n as u16)], &s, &[]).unwrap();
-    let flag_cu =
-        w.send(&[w.att_ix.flag(s.pubkey(), att, 7, la::ADVISORY, w.osv_sentry, req, FlagReading::Advisory { first: 0, n: n as u16 }, &[])], &s, &[]).unwrap();
+    let flag_cu = w
+        .send(&[w.att_ix.flag(s.pubkey(), att, 7, la::ADVISORY, w.osv_sentry, req, FlagReading::Advisory { first: 0, n: n as u16 }, &[])], &s, &[])
+        .unwrap();
     let d = w.view(&att);
     let v = View::new(&d).unwrap();
     assert_eq!((v.entry(7).unwrap().advisory, v.entry(8).unwrap().advisory), (la::ADV_LISTED, la::ADV_NONE));
@@ -1003,8 +1017,10 @@ fn complete_watched(w: &mut World) -> Address {
     w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
     let t = token_acct(&mut w.svm, &k.pubkey(), 0);
     for (i, e) in lock.entries.iter().enumerate() {
-        let req = w.record(&k, &e.krate, &e.version, 0, &k.pubkey()).unwrap();
-        w.fill(att, req, t, la::COMPLETE);
+        let req = w.record(&k, &e.krate, &e.version, 0, &e.checksum, &k.pubkey()).unwrap();
+        w.fill(att, req, t, i as u16).unwrap();
+    }
+    assert_eq!(View::new(&w.view(&att)).unwrap().state(), la::COMPLETE);
     att
 }
 
@@ -1028,7 +1044,10 @@ fn a_batch_reading_sweeps_every_entry_and_raises_one_advisory_flag() {
     let v = |w: &World| -> Vec<(u8, u64)> {
         let d = w.view(&att);
         let v = View::new(&d).unwrap();
-        (0..3).map(|i| v.entry(i).map(|e| (e.advisory, [(la::ADV_NONE, date), (la::ADV_NONE, date), (la::ADV_LISTED, date)], "two authenticated negatives, one advisory");
+        (0..3).map(|i| v.entry(i).map(|e| (e.advisory, e.advisory_date)).unwrap()).collect()
+    };
+    let date = NOW as u64 - 50;
+    assert_eq!(v(&w), [(la::ADV_NONE, date), (la::ADV_NONE, date), (la::ADV_LISTED, date)], "two authenticated negatives, one advisory");
     assert_eq!(code(&w.sweep(att, adv).unwrap_err()), la::refuse::NOTHING_NEW, "the same reading again");
     let cu = w.flag(att, 2, la::ADVISORY, adv, &[t2]).unwrap();
     println!("flag (advisory from a batch reading, creating the flag, paying) {cu} CU");
@@ -1120,7 +1139,7 @@ fn an_attestation_filled_and_closed_leaves_only_the_stated_rent() {
     w.flag(att, 1, la::YANKED, yank, &[t]).unwrap();
     let adv = w.batch3(&[(2, b"RUSTSEC-2026-0009")], 2, &k.pubkey(), NOW as u64 - 5);
     w.sweep(att, adv).unwrap();
-    w.flag(att, 2, la::ADVISORY, &[t]).unwrap();
+    w.flag(att, 2, la::ADVISORY, adv, &[t]).unwrap();
     assert_eq!(balance(&w.svm, &t), 2 * FLAG_BOUNTY);
     w.warp(WATCH + 1);
     let payer = w.payer.insecure_clone();
@@ -1185,7 +1204,7 @@ fn the_watch_pool_stays_for_keepers_until_the_watch_ends() {
     assert!(w.svm.get_account(&w.att_ix.flag_address(&att, 1, la::YANKED)).is_some(), "flags outlive the attestation");
 }
 
-// --- seats accepted by measurement, provers, and the brake -----------------------------------
+// --- seats accepted by image and platform, provers, and the brake --------------------------
 
 /// A keeper with a DREGG account; both.
 fn keeper(w: &mut World) -> (Keypair, Address) {
@@ -1195,57 +1214,67 @@ fn keeper(w: &mut World) -> (Keypair, Address) {
     (k, t)
 }
 
-/// The goal: a seat nobody ever listed by address, attested under a listed measurement, has its
+/// The goal: a seat nobody ever listed by address, attested running a listed image on a listed platform, has its
 /// reading recorded by the sentry (its appraisal kept beside it) and counted by an attestation
-/// that lists the measurement, and the reading's requester is paid the bounty. The same TD
+/// that lists the image, and the reading's requester is paid the bounty. The same TD
 /// rebooted is a new seat at a new address with a new record: its readings count the same way,
 /// with no list edited anywhere.
 #[test]
 fn an_attested_seat_nobody_listed_counts_and_is_paid_and_its_reboot_needs_no_edit() {
     let mut w = World::new();
-    w.measurements = vec![MEASURED];
+    w.images = vec![IMAGE];
     let lock = lock3();
     let att = w.attest(&lock, 1, false).unwrap();
     w.seal(att).unwrap();
     let (k, t) = keeper(&mut w);
     let sentry_before = w.svm.get_account(&w.sentry).unwrap().data;
-    let x = w.attested_seat(MEASURED, 17);
-    let req = w.record(&k, "anyhow", "1.0.93", x, &k.pubkey()).unwrap();
+    let x = w.attested_seat(IMAGE, 17);
+    let req = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
     let got = w.history("anyhow", "1.0.93").first;
-    assert_eq!((got.seat, got.appraisal.map(|a| (a.measurement, a.tcb_eval))), (w.seats[x], Some((MEASURED, 17))));
-    w.fill(att, req, t, &t), BOUNTY, "the reading's requester is paid");
-    // Rebooted: a new seat, a new record, the same measurement; nobody edits anything.
-    let y = w.attested_seat(MEASURED, 17);
+    assert_eq!((got.seat, got.appraisal.map(|a| (a.image, a.tcb_eval))), (w.seats[x], Some((IMAGE, 17))));
+    w.fill(att, req, t, 0).unwrap();
+    assert_eq!(balance(&w.svm, &t), BOUNTY, "the reading's requester is paid");
+    // Rebooted: a new seat, a new record, the same image; nobody edits anything.
+    let y = w.attested_seat(IMAGE, 17);
     assert_ne!(w.seats[x], w.seats[y]);
-    let req2 = w.record(&k, "log", "0.4.10", y, &k.pubkey()).unwrap();
-    w.fill(att, req2, t, &t), 2 * BOUNTY);
+    let req2 = w.record(&k, "log", "0.4.10", y, &[0xb2; 32], &k.pubkey()).unwrap();
+    w.fill(att, req2, t, 1).unwrap();
+    assert_eq!(balance(&w.svm, &t), 2 * BOUNTY);
     assert_eq!(w.svm.get_account(&w.sentry).unwrap().data, sentry_before, "the sentry's terms were never edited");
     let d = w.view(&att);
     let v = View::new(&d).unwrap();
     assert_eq!((v.entry(0).unwrap().counted, v.entry(1).unwrap().counted), (&w.seats[x][..], &w.seats[y][..]), "each seat counted as itself");
 }
 
-/// An attested seat running a measurement the sentry does not list is refused, and one appraised
-/// below its floors; an attestation refuses a reading by a measurement it does not list.
+/// An attested seat running an image the sentry does not list is refused, and one appraised below
+/// its floors; an attestation refuses a reading of an image it does not list; a sentry that lists
+/// the image on another platform only refuses it too.
 #[test]
-fn an_unlisted_measurement_is_refused() {
+fn an_unlisted_image_or_platform_is_refused() {
     let mut w = World::new();
     let (k, t) = keeper(&mut w);
     let other = w.attested_seat([0x6e; 32], 17);
-    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", other, &k.pubkey()).unwrap_err()), rs::refuse::MEASUREMENT);
-    let low = w.attested_seat(MEASURED, 16);
-    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", low, &k.pubkey()).unwrap_err()), rs::refuse::FLOOR);
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", other, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::IMAGE);
+    let low = w.attested_seat(IMAGE, 16);
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", low, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::FLOOR);
     let never = w.seats.len();
     w.seats.push(unique());
-    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", never, &k.pubkey()).unwrap_err()), rs::refuse::SEAT, "not attested at all");
-    // The sentry takes MEASURED; an attestation listing another measurement does not.
-    w.measurements = vec![[0x6f; 32]];
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", never, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::SEAT, "not attested at all");
+    // The sentry takes IMAGE; an attestation listing another image does not.
+    w.images = vec![[0x6f; 32]];
     let att = w.attest(&lock3(), 1, false).unwrap();
     w.seal(att).unwrap();
-    let x = w.attested_seat(MEASURED, 17);
-    let req = w.record(&k, "anyhow", "1.0.93", x, &k.pubkey()).unwrap();
-    assert_eq!(code(&w.fill(att, req, t, la::refuse::MEASUREMENT);
+    let x = w.attested_seat(IMAGE, 17);
+    let req = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, req, t, 0).unwrap_err()), la::refuse::IMAGE);
     assert_eq!(balance(&w.svm, &t), 0);
+    // The sentry lists the image on another platform only: the seat on ON_PLATFORM is refused.
+    w.set_terms(&Lists { seats: w.seats[..3].to_vec(), images: vec![IMAGE], platforms: vec![[0x7b; 32]], floors: FLOORS, provers: vec![] }).unwrap();
+    assert_eq!(
+        code(&w.record(&k, "log", "0.4.10", x, &[0xb2; 32], &k.pubkey()).unwrap_err()),
+        rs::refuse::PLATFORM,
+        "a listed image on an unlisted platform"
+    );
 }
 
 /// Terms that list provers take a reading only if its request's submitter is one of them: the
@@ -1256,92 +1285,101 @@ fn a_prover_list_refuses_another_submitter() {
     let mut w = World::new();
     let (k, t) = keeper(&mut w);
     let p = unique();
-    let lists = Lists { seats: w.seats[..3].to_vec(), measurements: vec![MEASURED], floors: FLOORS, provers: vec![p] };
+    let lists = Lists { seats: w.seats[..3].to_vec(), images: vec![IMAGE], platforms: vec![ON_PLATFORM], floors: FLOORS, provers: vec![p] };
     w.set_terms(&lists).unwrap();
-    let x = w.attested_seat(MEASURED, 17);
-    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", x, &k.pubkey()).unwrap_err()), rs::refuse::PROVER, "the keeper proved it");
-    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", 0, &k.pubkey()).unwrap_err()), rs::refuse::PROVER, "a listed seat too");
+    let x = w.attested_seat(IMAGE, 17);
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::PROVER, "the keeper proved it");
+    assert_eq!(code(&w.record(&k, "anyhow", "1.0.93", 0, &[0xa1; 32], &k.pubkey()).unwrap_err()), rs::refuse::PROVER, "a listed seat too");
     w.prover = Some(p);
-    let req = w.record(&k, "anyhow", "1.0.93", x, &k.pubkey()).unwrap();
+    let req = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
     assert_eq!(w.history("anyhow", "1.0.93").first.submitter, p);
     // An attestation listing another prover refuses that reading; one listing `p` counts it.
-    w.measurements = vec![MEASURED];
+    w.images = vec![IMAGE];
     let q = unique();
     w.provers = vec![q];
     let att = w.attest(&lock3(), 1, false).unwrap();
     w.seal(att).unwrap();
-    assert_eq!(code(&w.fill(att, req, t, la::refuse::PROVER);
+    assert_eq!(code(&w.fill(att, req, t, 0).unwrap_err()), la::refuse::PROVER);
     w.provers = vec![p];
     let att2 = w.attest(&lock3(), 1, false).unwrap();
     w.seal(att2).unwrap();
-    w.fill(att2, req, t, &t), BOUNTY);
+    w.fill(att2, req, t, 0).unwrap();
+    assert_eq!(balance(&w.svm, &t), BOUNTY);
     // The first attestation: the same seat through its listed prover counts.
     w.set_terms(&Lists { provers: vec![], ..lists }).unwrap();
     w.prover = Some(q);
-    let through_q = w.record(&k, "anyhow", "1.0.93", x, &k.pubkey()).unwrap();
-    w.fill(att, through_q, t, &w.seats[x][..]);
+    let through_q = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
+    w.fill(att, through_q, t, 0).unwrap();
+    assert_eq!(View::new(&w.view(&att)).unwrap().entry(0).unwrap().counted, &w.seats[x][..]);
 }
 
-/// Two attested seats running one listed measurement are two seats: each counts toward a quorum
+/// Two attested seats running one listed image are two seats: each counts toward a quorum
 /// of two, and each reading's requester is paid. The same seat does not count twice.
 #[test]
 fn two_attested_seats_each_count_toward_a_quorum_of_two() {
     let mut w = World::new();
     w.listed = 0;
-    w.measurements = vec![MEASURED];
+    w.images = vec![IMAGE];
     let lock = lock_of(vec![entry("serde", "1.0.215", 0xc3)]);
     let att = w.attest(&lock, 2, false).unwrap();
     w.seal(att).unwrap();
     let ((k1, t1), (k2, t2)) = (keeper(&mut w), keeper(&mut w));
-    let (a, b) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 20));
-    let sa = w.record(&k1, "serde", "1.0.215", a, &k1.pubkey()).unwrap();
-    w.fill(att, sa, t1, sa, t1, 0).unwrap_err()), la::refuse::COUNTED);
+    let (a, b) = (w.attested_seat(IMAGE, 17), w.attested_seat(IMAGE, 20));
+    let sa = w.record(&k1, "serde", "1.0.215", a, &[0xc3; 32], &k1.pubkey()).unwrap();
+    w.fill(att, sa, t1, 0).unwrap();
+    assert_eq!(code(&w.fill(att, sa, t1, 0).unwrap_err()), la::refuse::COUNTED);
     assert_eq!(View::new(&w.view(&att)).unwrap().state(), la::OPEN, "one seat of two");
-    let sb = w.record(&k2, "serde", "1.0.215", b, &k2.pubkey()).unwrap();
-    w.fill(att, sb, t2, la::COMPLETE);
+    let sb = w.record(&k2, "serde", "1.0.215", b, &[0xc3; 32], &k2.pubkey()).unwrap();
+    w.fill(att, sb, t2, 0).unwrap();
+    let d = w.view(&att);
+    let v = View::new(&d).unwrap();
+    assert_eq!(v.state(), la::COMPLETE);
     assert_eq!(v.entry(0).unwrap().counted, &[w.seats[a], w.seats[b]].concat()[..]);
     assert_eq!((balance(&w.svm, &t1), balance(&w.svm, &t2)), (BOUNTY, BOUNTY));
 }
 
-/// The brake: the sentry's admin removes the measurement (or raises a floor). New readings from
+/// The brake: the sentry's admin removes the image (or raises a floor). New readings from
 /// seats running it are refused, old and new seats alike; what was recorded stays, and a reading
-/// taken before still counts for an attestation whose own lists name the measurement.
+/// taken before still counts for an attestation whose own lists name the image.
 #[test]
-fn removing_the_measurement_stops_new_readings_and_keeps_old_ones() {
+fn removing_the_image_stops_new_readings_and_keeps_old_ones() {
     let mut w = World::new();
     let (k, t) = keeper(&mut w);
-    let x = w.attested_seat(MEASURED, 17);
-    let old = w.record(&k, "anyhow", "1.0.93", x, &k.pubkey()).unwrap();
+    let x = w.attested_seat(IMAGE, 17);
+    let old = w.record(&k, "anyhow", "1.0.93", x, &[0xa1; 32], &k.pubkey()).unwrap();
     // A floor raised above the seat's appraisal stops it.
     w.set_terms(&Lists {
         seats: w.seats[..3].to_vec(),
-        measurements: vec![MEASURED],
+        images: vec![IMAGE],
+        platforms: vec![ON_PLATFORM],
         floors: Floors { min_tcb_eval: 18, ..FLOORS },
         provers: vec![],
     })
     .unwrap();
-    assert_eq!(code(&w.record(&k, "log", "0.4.10", x, &k.pubkey()).unwrap_err()), rs::refuse::FLOOR);
-    // The measurement removed: no seat running it records, a new one included.
+    assert_eq!(code(&w.record(&k, "log", "0.4.10", x, &[0xb2; 32], &k.pubkey()).unwrap_err()), rs::refuse::FLOOR);
+    // The image removed: no seat running it records, a new one included.
     w.set_terms(&Lists { seats: w.seats[..3].to_vec(), ..Lists::default() }).unwrap();
-    assert_eq!(code(&w.record(&k, "log", "0.4.10", x, &k.pubkey()).unwrap_err()), rs::refuse::MEASUREMENT);
-    let y = w.attested_seat(MEASURED, 17);
-    assert_eq!(code(&w.record(&k, "log", "0.4.10", y, &k.pubkey()).unwrap_err()), rs::refuse::MEASUREMENT);
+    assert_eq!(code(&w.record(&k, "log", "0.4.10", x, &[0xb2; 32], &k.pubkey()).unwrap_err()), rs::refuse::IMAGE);
+    let y = w.attested_seat(IMAGE, 17);
+    assert_eq!(code(&w.record(&k, "log", "0.4.10", y, &[0xb2; 32], &k.pubkey()).unwrap_err()), rs::refuse::IMAGE);
     // What was recorded stays: the artifact's history, appraisal and all.
     let h = w.history("anyhow", "1.0.93");
-    assert_eq!((h.first.seat, h.first.appraisal.map(|a| a.measurement)), (w.seats[x], Some(MEASURED)));
+    assert_eq!((h.first.seat, h.first.appraisal.map(|a| a.image)), (w.seats[x], Some(IMAGE)));
     // The sentry's keys still pin the server; the attestation's own lists decide the seat.
-    w.measurements = vec![MEASURED];
+    w.images = vec![IMAGE];
     let att = w.attest(&lock3(), 1, false).unwrap();
     w.seal(att).unwrap();
-    w.fill(att, old, t, &t), BOUNTY, "an attestation's own lists decide what it counts");
+    w.fill(att, old, t, 0).unwrap();
+    assert_eq!(balance(&w.svm, &t), BOUNTY, "an attestation's own lists decide what it counts");
 }
 
 /// A checksum batch: one session's request of lock3's three readings fills each entry from its own
 /// response (the response's index and the list's per-request digests name it; the program
 /// recomputes the list digest and checks the entry's template at that index), and each is
 /// recorded in its artifact the same way. The controls: a response named for another entry, the
-/// list in another order, and another account in the results account's place are refused, and
-/// nothing of them is counted.
+/// list in another order, another request's results account and bytes in an account the base
+/// program does not own are refused, and nothing of them is counted. (Only `CreateRequest` writes
+/// a base-program account whose head names the request, at the seeded address it checks.)
 #[test]
 fn a_batch_of_checksum_readings_fills_each_entry_from_its_own_response() {
     use pqtlsn_sol_client::sentry::At;
@@ -1363,9 +1401,15 @@ fn a_batch_of_checksum_readings_fills_each_entry_from_its_own_response() {
     let mut swapped = at(1);
     swapped.digests.swap(0, 2);
     assert_eq!(code(&fill(&mut w, 1, &swapped).unwrap_err()), la::refuse::EVIDENCE, "another order is another list");
-    let elsewhere = unique();
-    w.svm.set_account(elsewhere, account(&w.sol, 10_000_000, w.svm.get_account(&results).unwrap().data)).unwrap();
-    assert_eq!(code(&fill(&mut w, 1, &At { results: elsewhere, ..at(1) }).unwrap_err()), la::refuse::EVIDENCE, "not the request's results account");
+    // Another request's results account (its head names that request), and the same bytes in an
+    // account the base program does not own.
+    let mut theirs = w.svm.get_account(&results).unwrap().data;
+    theirs[0] ^= 1;
+    let (other, forged) = (unique(), unique());
+    w.svm.set_account(other, account(&w.sol, 10_000_000, theirs)).unwrap();
+    w.svm.set_account(forged, account(&SYSTEM, 10_000_000, w.svm.get_account(&results).unwrap().data)).unwrap();
+    assert_eq!(code(&fill(&mut w, 1, &At { results: other, ..at(1) }).unwrap_err()), la::refuse::EVIDENCE, "another request's results account");
+    assert_eq!(code(&fill(&mut w, 1, &At { results: forged, ..at(1) }).unwrap_err()), la::refuse::EVIDENCE, "not the base program's");
     assert_eq!(balance(&w.svm, &t), 0, "nothing counted");
     let mut cu = 0;
     for i in 0..3 {
@@ -1377,10 +1421,9 @@ fn a_batch_of_checksum_readings_fills_each_entry_from_its_own_response() {
     assert_eq!(View::new(&d).unwrap().state(), la::COMPLETE);
     for (i, (krate, version, _)) in names.iter().enumerate() {
         w.track(krate, version);
-        let ix = w.sentry_ix().record(k.pubkey(), w.sentry, w.artifact(krate, version), req, w.seats[0], &at(i));
+        let ix = w.sentry_ix().record(k.pubkey(), w.sentry, w.artifact(krate, version), req, &at(i));
         w.send(&[ix], &k, &[]).unwrap();
         let h = pqtlsn_registry_sentry::History::read(&w.svm.get_account(&w.artifact(krate, version)).unwrap().data).unwrap();
         assert_eq!((h.count, h.first.request), (1, req), "{krate} recorded from response {i}");
     }
 }
-

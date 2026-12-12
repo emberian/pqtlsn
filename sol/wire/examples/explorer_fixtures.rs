@@ -53,8 +53,12 @@ fn main() {
     let q0 = Query::json(b"application/json", &[Seg::Key(b"result"), Seg::Key(b"unixtime")], TYPE_NUMBER, 4096, true).expect("query 0");
     let q1 = Query::json(b"application/json", &[Seg::Key(b"items"), Seg::Index(2), Seg::Key(b"name")], TYPE_STRING, 4096, false).expect("query 1");
     let template = b"GET /time HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    // Its encoding as a template list holds it (`account::request::split_template`: the text's
+    // length and the count of private ranges, big-endian, around the text): one request, no ranges.
+    let tenc = [&(template.len() as u32).to_be_bytes()[..], template, &0u32.to_be_bytes()].concat();
+    let tdigest = digest::template_digest(&H, &tenc);
     let results_at = rq::QUERY + 2 * rq::QUERY_SIZE + 64; // any offset past the queries: the head says where
-    // The rows of queries 1.., then the one response's entry.
+                                                          // The rows of queries 1.., then the one response's entry.
     let len = results_at + rq::RESULT_ROW_LEN + rq::ENTRY_LEN;
     let mut r = vec![0u8; len];
     put(&mut r, 0, &rq::MAGIC);
@@ -99,8 +103,8 @@ fn main() {
     put(&mut r, results_at, &48u32.to_le_bytes()); // query 1: TargetNotFound
     r[results_at + 4] = 0;
     r[results_at + 5] = 0;
-    put(&mut r, rq::TEMPLATE_LEN, &(template.len() as u16).to_le_bytes());
-    put(&mut r, rq::TEMPLATE, &digest::template_digest(&H, template));
+    put(&mut r, rq::TEMPLATE_LEN, &(tenc.len() as u16).to_le_bytes());
+    put(&mut r, rq::TEMPLATE, &tdigest);
     // One request, its limits as declared, read whole.
     r[rq::N_REQUESTS] = 1;
     put(&mut r, rq::MAX_RESPONSE_RECORDS, &6u16.to_le_bytes());
@@ -112,9 +116,9 @@ fn main() {
     r[entry + rq::ENTRY_FLAGS] = rq::ENTRY_WHOLE;
     put(&mut r, entry + rq::ENTRY_DATE, &1_796_934_029u64.to_le_bytes());
     // The template buffer of the request at [4; 32]: its head the request, then the template.
-    let tb = [&[4u8; 32][..], template].concat();
-    assert_eq!(rq::request_template(&H, &[4; 32], &r, &tb), Some(&template[..]));
-    out.push(format!("\"template_buffer\":{{\"data\":\"{}\",\"request\":\"{}\",\"template\":\"{}\"}}", hex(&tb), hex(&[4; 32]), hex(template)));
+    let tb = [&[4u8; 32][..], &tenc].concat();
+    assert_eq!(rq::request_template(&H, &[4; 32], &r, &tb), Some(&tenc[..]));
+    out.push(format!("\"template_buffer\":{{\"data\":\"{}\",\"request\":\"{}\",\"template\":\"{}\"}}", hex(&tb), hex(&[4; 32]), hex(&tenc)));
     out.push(format!(
         "\"request\":{{\"data\":\"{}\",\"STATE\":{},\"N_QUERIES\":2,\"N_SEATS\":2,\"ENGINES\":{},\"STRUCK\":1,\"ATTEMPT\":1,\"SEAT\":\"{}\",\"seats\":[\"{}\",\"{}\"],\"RELEASE_LOCK\":\"{}\",\"COMMIT_BY\":\"1300\",\"release_end\":\"{}\",\"PROVER_PAY\":{},\"PROVER_FEE\":\"2000000\",\"BUILDER_ON_PROVER\":\"{}\",\"url\":\"https://example.com/time\",\
          \"OPENED_SLOT\":\"1100\",\"provers\":[\"{}\",\"{}\"],\"fallbacks_from\":\"{}\",\
@@ -147,13 +151,15 @@ fn main() {
         prover_pay: rq::PAY_ON_MATCH,
         check: 0,
         engines: rq::ENGINES_AUTHENTICATED_ONLY,
+        answer: 0,
+        recipient: [0; 32],
         n_requests: 1,
         max_response_records: 6,
         max_response_bytes: 9_000,
         provers: &[[0x71; 32], [0x72; 32]],
         spki_sha256: [0x66; 32],
         server_name: b"example.com",
-        template: digest::template_digest(&H, template),
+        template: tdigest,
         url,
         query: &qq,
     };
@@ -165,7 +171,7 @@ fn main() {
         hex(&b),
         rq::PAY_ON_MATCH,
         rq::ENGINES_AUTHENTICATED_ONLY,
-        hex(template),
+        hex(&tenc),
         hex(&[0x71; 32]),
         hex(&[0x72; 32])
     ));
@@ -183,7 +189,7 @@ fn main() {
         group: 0x11ec,
         suite: 0x1303,
         server_id: digest::server_id(&H, b"example.com", &[0x66; 32]).expect("name"),
-        template: digest::template_digest(&H, template),
+        template: tdigest,
         req_commit: [6; 32],
         sats_commit: digest::sats_commitment(&H, &sats),
         seat_keys: [9; 32],
@@ -257,6 +263,68 @@ fn main() {
         hex(&e.in_buffer(&sig).expect("a signature of the field's width or less")),
         hex(&ix::release(&masked, &token))
     ));
+    // A sealed request: its statement (kind 4) commits to the seat's masked secret instead of the
+    // pad, its Commit carries the pad sealed to the recipient (bytes the page never opens), its
+    // release concludes it SEALED, and its CreateRequest names the recipient.
+    let masked_commit = digest::masked_commitment(&H, &masked);
+    let ss = Statement::Shared(Shared {
+        release: Release::Sealed { masked_commit },
+        ..match s {
+            Statement::Shared(x) => x,
+            _ => unreachable!(),
+        }
+    });
+    let ssb = ss.to_bytes();
+    let sealed_pad = [0xa5u8; rq::SEALED_PAD_LEN];
+    let mut cd = vec![0u8; ix::COMMIT_SEALED_LEN];
+    let n = ix::commit_sealed(&mut cd, &ssb, &sealed_pad, &resp_commit).expect("encodes");
+    cd.truncate(n);
+    let recipient = [0x3e; 32];
+    let mut sr = vec![0u8; rq::QUERY + rq::QUERY_SIZE + 64];
+    put(&mut sr, 0, &rq::MAGIC);
+    sr[rq::STATE] = rq::SEALED;
+    sr[rq::MODE] = rq::MODE_SELF;
+    sr[rq::N_QUERIES] = 1;
+    sr[rq::N_SEATS] = 1;
+    sr[rq::N_REQUESTS] = 1;
+    sr[rq::ANSWER] = rq::ANSWER_SEALED;
+    put(&mut sr, rq::SEATS, &[0x10; 32]);
+    put(&mut sr, rq::SEAT, &[0x10; 32]);
+    put(&mut sr, rq::REQUESTER, &[8; 32]);
+    put(&mut sr, rq::RECIPIENT, &recipient);
+    put(&mut sr, rq::MASKED_COMMIT, &masked_commit);
+    put(&mut sr, rq::MASKED, &masked);
+    put(&mut sr, rq::SEALED_PAD, &sealed_pad);
+    put(&mut sr, rq::STATEMENT_DIGEST, &ss.digest(&H));
+    put(&mut sr, rq::RESULTS, &((rq::QUERY + rq::QUERY_SIZE) as u32).to_le_bytes());
+    put(&mut sr, rq::QUERY, &q0.encode());
+    let c2 = ix::CreateRequest {
+        mode: rq::MODE_SELF,
+        prover_fee: 0,
+        provers: &[],
+        engines: rq::ENGINES_ANY,
+        answer: rq::ANSWER_SEALED,
+        recipient,
+        prover_pay: rq::PAY_ON_ANSWER,
+        ..c
+    };
+    let mut cb = vec![0u8; c2.len()];
+    let n = c2.encode(ix::RequestBumps { request: 253, escrow: 255 }, &mut cb).expect("encodes");
+    cb.truncate(n);
+    out.push(format!(
+        "\"sealed\":{{\"statement\":\"{}\",\"kind\":4,\"masked_commit\":\"{}\",\"masked\":\"{}\",\"commit\":\"{}\",\"sealed_pad\":\"{}\",\"resp_commit\":\"{}\",\"request\":\"{}\",\"STATE\":{},\"ANSWER\":{},\"recipient\":\"{}\",\"create_request\":\"{}\"}}",
+        hex(&ssb),
+        hex(&masked_commit),
+        hex(&masked),
+        hex(&cd),
+        hex(&sealed_pad),
+        hex(&resp_commit),
+        hex(&sr),
+        rq::SEALED,
+        rq::ANSWER_SEALED,
+        hex(&recipient),
+        hex(&cb)
+    ));
     // The extractor (`pqtlsn_sol_extract`) on a response, as the program runs it: what the explorer's
     // wasm build of it must return for the same query and bytes; and a refusal.
     let resp = b"HTTP/1.1 200 OK\r\nDate: Thu, 10 Dec 2026 20:20:29 GMT\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n{\"result\":{\"unixt\r\n11\r\nime\":1796934029}}\r\n0\r\n\r\n";
@@ -289,7 +357,8 @@ fn main() {
     head[rq::RESULT_KIND] = TYPE_NUMBER;
     head[rq::RESULT_LEN] = 10;
     put(&mut head, rq::RESULT_VALUE, b"1796934029");
-    let (body, len) = pqtlsn_sol_wire::account::event::request_event(&head, pqtlsn_sol_wire::account::event::CONCLUDED, &[0x33; 32], 531_994_988).expect("a head");
+    let (body, len) =
+        pqtlsn_sol_wire::account::event::request_event(&head, pqtlsn_sol_wire::account::event::CONCLUDED, &[0x33; 32], 531_994_988).expect("a head");
     out.push(format!(
         "\"request_event\":{{\"tag\":\"{}\",\"body\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"submitter\":\"{}\",\"state\":{},\"slot\":\"531994988\",\"value\":\"{}\",\"kind\":{}}}",
         hex(pqtlsn_sol_wire::account::event::REQUEST_TAG),

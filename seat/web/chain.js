@@ -199,7 +199,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
   const feeCheckedIn = field("Least seat fee under the response check (the greater of the two applies)", "min-fee-checked", q.get("min_seat_fee_checked") || "0");
   const feePerKbIn = field("Added to the least seat fee for each started kilobyte of the request's template", "min-fee-per-kb", q.get("min_seat_fee_per_kb") || "0");
-  const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
+  const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "576000", "at least a day (slots counted at 150 ms, the fastest plausible slot: pqtlsn_sol_wire::timing::DAY_SLOTS)");
   const signerSel = el("select", { id: "signer" });
   box.append(el("label", { htmlFor: "signer" }, "Signs the seat's transactions", signerSel));
   const keysP = line("chain-keys");

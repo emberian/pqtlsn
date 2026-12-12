@@ -200,6 +200,35 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     let requester = arr32(d, rq::REQUESTER);
     out.set("requester", b58(&requester));
     out.set("mode", mode);
+    // Who reads the answer: everyone, or a sealed answer's recipient alone.
+    if d[rq::ANSWER] == rq::ANSWER_SEALED {
+        let recipient = arr32(d, rq::RECIPIENT);
+        let boxed = d[rq::SEALED_PAD..rq::SEALED_PAD + rq::SEALED_PAD_LEN].iter().any(|b| *b != 0);
+        out.line(format!(
+            "  answer  sealed to {}: the program never reads the response; {}",
+            b58(&recipient),
+            if boxed {
+                "its prover's pad is on-chain sealed to that key (X25519: the one classical step)"
+            } else {
+                "no pad sealed yet (not committed)"
+            }
+        ));
+        out.set("answer", "sealed");
+        out.set("recipient", b58(&recipient));
+        out.set("sealed_pad", boxed);
+        let masked_commit = arr32(d, rq::MASKED_COMMIT);
+        if masked_commit != [0; 32] {
+            out.line(format!("  masked  commitment {}", pqtlsn_crypto::hex(&masked_commit)));
+            out.set("masked_commit", pqtlsn_crypto::hex(&masked_commit));
+        }
+        let masked = arr32(d, rq::MASKED);
+        if masked != [0; 32] {
+            out.line(format!("  masked  released {} (opens the commitment; with the pad, the secret)", pqtlsn_crypto::hex(&masked)));
+            out.set("masked", pqtlsn_crypto::hex(&masked));
+        }
+    } else {
+        out.set("answer", "public");
+    }
     // A pool request's template is in its template buffer, which a prover reads and sends.
     if d[rq::MODE] == rq::MODE_POOL {
         let buffer = ctx.ix()?.pdas.template(&requester, address);
@@ -230,6 +259,17 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
         out.line(format!("  prover  {}", b58(&submitter)));
         out.set("submitter", b58(&submitter));
     }
+    // The serving seat's appraisal, as `Commit` copied it from the seat's record: the one the
+    // commitment was taken under, whatever became of the seat and its record since.
+    let appraisal = &d[rq::APPRAISAL..rq::APPRAISAL + pqtlsn_sol_wire::attest::appraisal::LEN];
+    if appraisal[pqtlsn_sol_wire::attest::appraisal::TEE] != 0 {
+        let (lines, fields) = crate::cli::seat::attest::appraisal_fields(appraisal.try_into().expect("an appraisal's length"));
+        out.line("  attested, as committed:");
+        for l in lines {
+            out.line(format!("  {l}"));
+        }
+        out.set("appraisal", fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<serde_json::Map<_, _>>());
+    }
     if state == rq::FAULTED {
         let code = u32_at(d, rq::RESULT_CODE);
         let kind = ["?", "a bad tag", "a padded record", "a content type", "an alert", "a record after close_notify", "no close_notify"];
@@ -243,6 +283,13 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
         out.set("value", value);
         out.set("date", ans.date_unix);
         out.set("slot", ans.slot);
+    } else if state == rq::SEALED {
+        out.line(format!(
+            "  sealed  released at slot {}: no answer on-chain; its recipient reads it with `pqtlsn-sol unseal {} --keypair <its keypair>`",
+            u64_at(d, rq::RESULT_SLOT),
+            b58(address)
+        ));
+        out.set("slot", u64_at(d, rq::RESULT_SLOT));
     } else if state >= rq::UNANSWERED {
         let code = u32_at(d, rq::RESULT_CODE);
         out.line(format!("  result  code {code:#x}"));

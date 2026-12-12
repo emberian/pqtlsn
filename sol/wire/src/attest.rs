@@ -246,7 +246,7 @@ pub mod attestation {
     /// itself with the link key [`LINK_KEY_HASH`] names.
     pub const ENDPOINT: usize = 208; // 64
     pub const BUMP: usize = 272; // u8
-    // Bytes 273 to 279 are zero.
+                                 // Bytes 273 to 279 are zero.
     /// The appraisal ([`super::appraisal`], [`super::appraisal::LEN`] bytes): what a consumer
     /// decides on, one range, which `Commit` copies verbatim into the request
     /// (`account::request::APPRAISAL`).
@@ -509,7 +509,7 @@ pub fn attested_answer<'a>(request_data: &'a [u8], root: &[u8; 32]) -> Option<At
     if !rq::is_request(request_data) {
         return None;
     }
-    if !matches!(request_data[rq::STATE], rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED) {
+    if !matches!(request_data[rq::STATE], rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::SEALED) {
         return None;
     }
     appraised(request_data.get(rq::APPRAISAL..rq::APPRAISAL + appraisal::LEN)?, root)
@@ -569,6 +569,7 @@ mod tests {
         a[at::PK..at::PK + 40].copy_from_slice(&[9u8; 40]);
         a[at::VALID_UNTIL..at::VALID_UNTIL + 8].copy_from_slice(&2_000i64.to_le_bytes());
         let b = &mut a[at::APPRAISAL..];
+        b[ap::TEE] = TEE_TDX;
         b[ap::IMAGE] = 0xab;
         b[ap::PLATFORM] = 0xcd;
         b[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
@@ -616,6 +617,7 @@ mod tests {
             (rq::NO_ANSWER, true),
             (rq::EXPIRED, false),
             (rq::FAULTED, true),
+            (rq::SEALED, true),
         ] {
             r[rq::STATE] = state;
             assert_eq!(attested_answer(&r, &INTEL_ROOT).map(|f| f.image[0]), released.then_some(0xab), "state {state}");

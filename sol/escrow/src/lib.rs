@@ -38,10 +38,9 @@
 //!   deposits `stake_b`, before the accept deadline.
 //! * 2 `CancelUnaccepted {}` `[payer s, bet w, vault w, a_token w, mint, token_program, party_a w]`,
 //!   anyone after the accept deadline: A's stake back, both accounts closed, their rent to A.
-//! * 3 `Submit {}` `[payer s, bet w, request, seat_record]`, anyone: one reading as evidence
-//!   ([`evidence`], [`take`]); `seat_record` is the base program's attestation account of the
-//!   request's seat (`["attest", seat]`), read only for a seat the bet does not list (any account
-//!   stands in for a listed seat's).
+//! * 3 `Submit {}` `[payer s, bet w, request]`, anyone: one reading as evidence ([`evidence`],
+//!   [`take`]); a seat the bet does not list counts by the appraisal `Commit` copied into the
+//!   request.
 //! * 4 `Concede {}` `[loser s, bet w, vault w, winner_token w, mint, token_program]`: both stakes to
 //!   the other party at once.
 //! * 5 `Settle {}` `[payer s, bet w, vault w, a_token w, b_token w, mint, token_program]`, anyone
@@ -589,7 +588,7 @@ pub struct Evidence {
 /// bet's terms), and what it is evidence of. The caller checked R1: the account is
 /// [`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]'s, at the request address of the requester and
 /// nonce it records. An attested seat's appraisal is the one `Commit` copied into the request,
-/// read under `root` (`record` is not read). A seat the bet lists is
+/// read under `root`. A seat the bet lists is
 /// identified by its address alone: the bet pinned it, after checking it was a seat of the base
 /// program owned by whom the bet says, and a seat's address never names another seat, so a seat
 /// closed since cannot void what it signed. Any other seat counts only as an attested neutral seat
@@ -599,7 +598,7 @@ pub struct Evidence {
 ///
 /// # Errors
 /// The [`refuse`] code of the first check that fails.
-pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], _record: Option<&[u8]>, root: &[u8; 32], now: u64) -> Result<Evidence, u32> {
+pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], root: &[u8; 32], now: u64) -> Result<Evidence, u32> {
     use layout::bet as B;
     let ans = account::answer(req).ok_or(refuse::NOT_FULFILLED)?;
     if ans.shape != rq::SHAPE_JOINT {

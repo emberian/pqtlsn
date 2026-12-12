@@ -215,6 +215,14 @@ pub enum Cmd {
         /// The seat: name or address.
         seat: String,
     },
+    /// Close the attestation record of a seat that can never commit or release again (its
+    /// account closed, or its key expired): anyone may, paying only the fee; the record's rent
+    /// goes to the payer it names. Its answers keep their appraisal (`Commit` copied it into each
+    /// request).
+    Close {
+        /// The seat: name or address.
+        seat: String,
+    },
     /// Check a quote off-chain against collateral, and print what it attests.
     Verify {
         /// The seat (name or address) whose keys the quote must bind; or `--pk` and
@@ -269,6 +277,11 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let ctx = Ctx::load(g)?;
             let (seat, _) = ctx.seat(&seat)?;
             show(&ctx, &seat, out)
+        }
+        Cmd::Close { seat } => {
+            let ctx = Ctx::load(g)?;
+            let (seat, _) = ctx.seat(&seat)?;
+            close_record(&ctx, &seat, out)
         }
         Cmd::Verify { seat, pk, link_key_hash, quote, collateral, root, now } => {
             let ctx = Ctx::load(g)?;
@@ -435,7 +448,7 @@ fn show(ctx: &Ctx, seat: &Address, out: &mut Out) -> Res<()> {
 
 /// `show` of an attestation record found by its address (`pqtlsn-sol show`).
 pub fn describe(ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res<bool> {
-    if data.len() != at::LEN || data[..8] != at::MAGIC {
+    if wa::record_appraisal(data).is_none() {
         return Ok(false);
     }
     let seat: Address = data[at::SEAT..at::SEAT + 32].try_into().expect("32");
@@ -446,7 +459,8 @@ pub fn describe(ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res
 fn print_record(ctx: &Ctx, seat: &Address, record: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     let (slot, now) = ctx.chain.clock()?;
     let seat_data = ctx.chain.account(seat)?.filter(|a| a.owner == ctx.base()).map(|a| a.data).unwrap_or_default();
-    let root: [u8; 32] = d.get(at::ROOT..at::ROOT + 32).and_then(|r| r.try_into().ok()).ok_or("not an attestation account")?;
+    let a = wa::record_appraisal(d).ok_or("not an attestation account")?;
+    let root: [u8; 32] = a[wa::appraisal::ROOT..wa::appraisal::ROOT + 32].try_into().expect("32");
     let counts = wa::attested_seat(seat, &seat_data, d, slot, now, &root).is_some();
     let (lines, fields) = record_fields(seat, d, now, counts)?;
     for l in lines {
@@ -468,20 +482,13 @@ fn date(t: i64) -> String {
 /// An attestation record as `show` prints it: its prose lines and its JSON fields.
 type Record = (Vec<String>, Vec<(&'static str, Value)>);
 
-/// What `show` prints of the attestation record `d` of `seat`, read at Unix `now`, and its JSON
-/// fields; `counts` is [`pqtlsn_sol_wire::attest::attested_seat`]'s verdict under the record's own
-/// root.
-fn record_fields(seat: &Address, d: &[u8], now: i64, counts: bool) -> Res<Record> {
+/// What `show` prints of an appraisal `a` ([`wa::appraisal`]: a record's, or the copy `Commit`
+/// made in a request), and its JSON fields.
+pub fn appraisal_fields(a: &[u8; wa::appraisal::LEN]) -> Record {
     use pqtlsn_attest::x509;
-    if d.len() != at::LEN || d[..8] != at::MAGIC {
-        return Err("not an attestation account of this layout".into());
-    }
-    if d[at::SEAT..at::SEAT + 32] != seat[..] {
-        return Err("the attestation account names another seat".into());
-    }
-    let i64_at = |o: usize| i64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
-    let u64_at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
-    let root = &d[at::ROOT..at::ROOT + 32];
+    use wa::appraisal as ap;
+    let i64_at = |o: usize| i64::from_le_bytes(a[o..o + 8].try_into().expect("8"));
+    let root = &a[ap::ROOT..ap::ROOT + 32];
     let root_name = if root == wa::INTEL_ROOT {
         "Intel SGX Root CA"
     } else if root == wa::TEST_ROOT {
@@ -489,29 +496,89 @@ fn record_fields(seat: &Address, d: &[u8], now: i64, counts: bool) -> Res<Record
     } else {
         "unknown"
     };
-    let status = match d[at::STATUS] {
+    let status = match a[ap::STATUS] {
         pqtlsn_attest::STATUS_UP_TO_DATE => "UpToDate",
         pqtlsn_attest::STATUS_SW_HARDENING_NEEDED => "SWHardeningNeeded",
         _ => "?",
     };
-    let evidence = if d[at::EVIDENCE] == pqtlsn_attest::EVIDENCE_TDX_ECDSA_P256 { "TDX DCAP quote, ECDSA P-256" } else { "?" };
-    let algorithm = if d[at::ALGORITHM] == pqtlsn_attest::ALG_ECDSA_P256_SHA256 { "ECDSA P-256 with SHA-256 (classical)" } else { "?" };
-    let n = usize::from(d[at::N_ADVISORIES] & !at::ADVISORIES_INCOMPLETE).min(at::MAX_ADVISORIES);
+    let evidence = if a[ap::EVIDENCE] == pqtlsn_attest::EVIDENCE_TDX_ECDSA_P256 { "TDX DCAP quote, ECDSA P-256" } else { "?" };
+    let algorithm = if a[ap::ALGORITHM] == pqtlsn_attest::ALG_ECDSA_P256_SHA256 { "ECDSA P-256 with SHA-256 (classical)" } else { "?" };
+    let n = usize::from(a[ap::N_ADVISORIES] & !ap::ADVISORIES_INCOMPLETE).min(ap::MAX_ADVISORIES);
     let advisories: Vec<String> =
-        d[at::ADVISORIES..at::ADVISORIES + 2 * n].chunks_exact(2).map(|c| format!("INTEL-SA-{:05}", u16::from_le_bytes([c[0], c[1]]))).collect();
-    let incomplete = d[at::N_ADVISORIES] & at::ADVISORIES_INCOMPLETE != 0;
-    let flags = d[at::PLATFORM_FLAGS];
+        a[ap::ADVISORIES..ap::ADVISORIES + 2 * n].chunks_exact(2).map(|c| format!("INTEL-SA-{:05}", u16::from_le_bytes([c[0], c[1]]))).collect();
+    let incomplete = a[ap::N_ADVISORIES] & ap::ADVISORIES_INCOMPLETE != 0;
+    let flags = a[ap::PLATFORM_FLAGS];
     let flag_names = if flags & x509::FLAGS_PRESENT == 0 {
         "not stated by the PCK certificate".to_string()
     } else {
         let on = |bit: u8, name: &str| format!("{name} {}", if flags & bit != 0 { "yes" } else { "no" });
         [on(x509::FLAG_DYNAMIC_PLATFORM, "dynamic platform"), on(x509::FLAG_CACHED_KEYS, "cached keys"), on(x509::FLAG_SMT, "SMT")].join(", ")
     };
-    let pck_ca = match d[at::PCK_CA] {
+    let pck_ca = match a[ap::PCK_CA] {
         pqtlsn_attest::collateral::CA_PLATFORM => "PCK Platform CA",
         pqtlsn_attest::collateral::CA_PROCESSOR => "PCK Processor CA",
         _ => "?",
     };
+    let h = |o: usize, n: usize| hex(&a[o..o + n]);
+    let tcb_eval = u32::from_le_bytes(a[ap::TCB_EVAL..ap::TCB_EVAL + 4].try_into().expect("4"));
+    let lines = vec![
+        format!("  TEE                 {}", if a[ap::TEE] == wa::TEE_TDX { "Intel TDX" } else { "?" }),
+        format!("  evidence            {} ({evidence})", a[ap::EVIDENCE]),
+        format!("  algorithm           {} ({algorithm})", a[ap::ALGORITHM]),
+        format!("  root                {} ({root_name})", hex(root)),
+        format!("  image               {} (version {})", h(ap::IMAGE, 32), a[ap::MEASUREMENT_VERSION]),
+        format!("  platform            {}", h(ap::PLATFORM, 32)),
+        format!("  MROWNER             {}", h(ap::MROWNER, 48)),
+        format!("  TCB status          {} ({status})", a[ap::STATUS]),
+        format!("  TCB date            {}", date(i64_at(ap::TCB_DATE))),
+        format!("  TCB evaluation      {tcb_eval}"),
+        format!(
+            "  advisories          {}{}",
+            if advisories.is_empty() { "none listed".to_string() } else { advisories.join(" ") },
+            if incomplete { " (INCOMPLETE: more apply than are listed, or one is not an INTEL-SA number)" } else { "" }
+        ),
+        format!("  registered          {}", date(i64_at(ap::UNIX))),
+        format!("  FMSPC               {}", h(ap::FMSPC, 6)),
+        format!("  PPID hash           {}", h(ap::PPID_HASH, 32)),
+        format!("  PCK CA              {} ({pck_ca})", a[ap::PCK_CA]),
+        format!("  SGX type            {}", a[ap::SGX_TYPE]),
+        format!("  platform flags      {flags:#04x} ({flag_names})"),
+    ];
+    let fields: Vec<(&'static str, Value)> = vec![
+        ("tee", a[ap::TEE].into()),
+        ("evidence", a[ap::EVIDENCE].into()),
+        ("algorithm", a[ap::ALGORITHM].into()),
+        ("root", hex(root).into()),
+        ("root_name", root_name.into()),
+        ("image", h(ap::IMAGE, 32).into()),
+        ("platform", h(ap::PLATFORM, 32).into()),
+        ("measurement_version", a[ap::MEASUREMENT_VERSION].into()),
+        ("mrowner", h(ap::MROWNER, 48).into()),
+        ("tcb_status", a[ap::STATUS].into()),
+        ("tcb_date_unix", i64_at(ap::TCB_DATE).into()),
+        ("tcb_eval", tcb_eval.into()),
+        ("advisories", json!(advisories)),
+        ("advisories_incomplete", incomplete.into()),
+        ("registered_unix", i64_at(ap::UNIX).into()),
+        ("fmspc", h(ap::FMSPC, 6).into()),
+        ("ppid_hash", h(ap::PPID_HASH, 32).into()),
+        ("pck_ca", a[ap::PCK_CA].into()),
+        ("sgx_type", a[ap::SGX_TYPE].into()),
+        ("platform_flags", flags.into()),
+    ];
+    (lines, fields)
+}
+
+/// What `show` prints of the attestation record `d` of `seat`, read at Unix `now`, and its JSON
+/// fields; `counts` is [`pqtlsn_sol_wire::attest::attested_seat`]'s verdict under the record's own
+/// root.
+fn record_fields(seat: &Address, d: &[u8], now: i64, counts: bool) -> Res<Record> {
+    let a = wa::record_appraisal(d).ok_or("not an attestation account of this layout")?;
+    if d[at::SEAT..at::SEAT + 32] != seat[..] {
+        return Err("the attestation account names another seat".into());
+    }
+    let i64_at = |o: usize| i64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
+    let u64_at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().expect("8"));
     let endpoint = &d[at::ENDPOINT..at::ENDPOINT + 64];
     let endpoint = String::from_utf8_lossy(&endpoint[..endpoint.iter().position(|&b| b == 0).unwrap_or(64)]).into_owned();
     let valid_until = i64_at(at::VALID_UNTIL);
@@ -520,73 +587,65 @@ fn record_fields(seat: &Address, d: &[u8], now: i64, counts: bool) -> Res<Record
     } else if now > valid_until {
         "does NOT count: lapsed (the seat lands no release until it registers a fresh quote; the answers it gave stay attested)".to_string()
     } else {
-        "does NOT count: the seat is expired or closed (the answers it gave stay attested)".to_string()
+        "does NOT count: the seat is expired or closed (the answers it gave stay attested; `seat attest close` returns the record's rent)".to_string()
     };
     let h = |o: usize, n: usize| hex(&d[o..o + n]);
-    let tcb_eval = u32::from_le_bytes(d[at::TCB_EVAL..at::TCB_EVAL + 4].try_into().expect("4"));
-    let lines = vec![
-        format!("attested seat {}: {verdict}", b58(seat)),
-        format!("  platform            {}", if d[at::PLATFORM] == wa::PLATFORM_TDX { "Intel TDX" } else { "?" }),
-        format!("  evidence            {} ({evidence})", d[at::EVIDENCE]),
-        format!("  algorithm           {} ({algorithm})", d[at::ALGORITHM]),
-        format!("  root                {} ({root_name})", hex(root)),
-        format!("  measurement         {} (version {})", h(at::MEASUREMENT, 32), d[at::MEASUREMENT_VERSION]),
-        format!("  MROWNER             {}", h(at::MROWNER, 48)),
+    let payer: Address = d[at::PAYER..at::PAYER + 32].try_into().expect("32");
+    let (appraisal, appraisal_json) = appraisal_fields(a);
+    let mut lines = vec![format!("attested seat {}: {verdict}", b58(seat))];
+    lines.extend(appraisal);
+    lines.extend([
         format!("  release key         {}", h(at::PK, 40)),
         format!("  link key hash       {}", h(at::LINK_KEY_HASH, 32)),
         format!("  endpoint            {endpoint} (a hint, not attested)"),
-        format!("  TCB status          {} ({status})", d[at::STATUS]),
-        format!("  TCB date            {}", date(i64_at(at::TCB_DATE))),
-        format!("  TCB evaluation      {tcb_eval}"),
-        format!(
-            "  advisories          {}{}",
-            if advisories.is_empty() { "none listed".to_string() } else { advisories.join(" ") },
-            if incomplete { " (INCOMPLETE: more apply than are listed, or one is not an INTEL-SA number)" } else { "" }
-        ),
+        format!("  payer               {} (paid the record's rent; gets it back when it closes)", b58(&payer)),
         format!("  collateral issued   {} (the oldest of TCB info, QE identity, PCK CRL)", date(i64_at(at::COLLATERAL_ISSUED))),
-        format!("  registered          {} at slot {}", date(i64_at(at::UNIX)), u64_at(at::SLOT)),
+        format!("  registered at slot  {}", u64_at(at::SLOT)),
         format!("  valid until         {}", date(valid_until)),
         format!("  quote slot          {} (the quote was made after it)", u64_at(at::QUOTE_SLOT)),
         format!("  quote digest        {}", h(at::QUOTE_DIGEST, 32)),
-        format!("  FMSPC               {}", h(at::FMSPC, 6)),
-        format!("  PPID hash           {}", h(at::PPID_HASH, 32)),
-        format!("  PCK CA              {} ({pck_ca})", d[at::PCK_CA]),
-        format!("  SGX type            {}", d[at::SGX_TYPE]),
-        format!("  platform flags      {flags:#04x} ({flag_names})"),
-    ];
-    let fields: Vec<(&'static str, Value)> = vec![
-        ("seat", b58(seat).into()),
-        ("counts", counts.into()),
-        ("platform", d[at::PLATFORM].into()),
-        ("evidence", d[at::EVIDENCE].into()),
-        ("algorithm", d[at::ALGORITHM].into()),
-        ("root", hex(root).into()),
-        ("root_name", root_name.into()),
-        ("measurement", h(at::MEASUREMENT, 32).into()),
-        ("measurement_version", d[at::MEASUREMENT_VERSION].into()),
-        ("mrowner", h(at::MROWNER, 48).into()),
+    ]);
+    let mut fields: Vec<(&'static str, Value)> = vec![("seat", b58(seat).into()), ("counts", counts.into())];
+    fields.extend(appraisal_json);
+    fields.extend([
         ("release_key", h(at::PK, 40).into()),
         ("link_key_hash", h(at::LINK_KEY_HASH, 32).into()),
         ("endpoint", endpoint.into()),
-        ("tcb_status", d[at::STATUS].into()),
-        ("tcb_date_unix", i64_at(at::TCB_DATE).into()),
-        ("tcb_eval", tcb_eval.into()),
-        ("advisories", json!(advisories)),
-        ("advisories_incomplete", incomplete.into()),
+        ("payer", b58(&payer).into()),
         ("collateral_issued_unix", i64_at(at::COLLATERAL_ISSUED).into()),
-        ("registered_unix", i64_at(at::UNIX).into()),
         ("registered_slot", u64_at(at::SLOT).into()),
         ("valid_until_unix", valid_until.into()),
         ("quote_slot", u64_at(at::QUOTE_SLOT).into()),
         ("quote_digest", h(at::QUOTE_DIGEST, 32).into()),
-        ("fmspc", h(at::FMSPC, 6).into()),
-        ("ppid_hash", h(at::PPID_HASH, 32).into()),
-        ("pck_ca", d[at::PCK_CA].into()),
-        ("sgx_type", d[at::SGX_TYPE].into()),
-        ("platform_flags", flags.into()),
         ("checked_at_unix", now.into()),
-    ];
+    ]);
     Ok((lines, fields))
+}
+
+/// `close`: anyone closes the attestation record of a seat that can never commit or release again
+/// (its account closed, or its key expired), the record's rent to the payer it names. Refused here
+/// while the seat lives, as the program refuses it.
+fn close_record(ctx: &Ctx, seat: &Address, out: &mut Out) -> Res<()> {
+    let base = ctx.base();
+    let record = attestation_address(&base, seat);
+    let rec = ctx.chain.account(&record)?.filter(|a| a.owner == base).ok_or_else(|| format!("seat {} has no attestation record", b58(seat)))?;
+    wa::record_appraisal(&rec.data).ok_or("not an attestation record of this layout")?;
+    let payer: Address = rec.data[at::PAYER..at::PAYER + 32].try_into().expect("32");
+    if let Some(s) = ctx.chain.account(seat)?.filter(|a| a.owner == base && !a.data.is_empty()) {
+        let expiry = u64::from_le_bytes(s.data.get(st::EXPIRY..st::EXPIRY + 8).ok_or("not a seat account")?.try_into().expect("8"));
+        let slot = ctx.chain.slot()?;
+        if slot <= expiry {
+            return Err(format!("seat {} is live until slot {expiry}: its record closes once the seat is closed or expired", b58(seat)));
+        }
+    }
+    let landed = ctx.chain.send("close_attestation", &[attest::close_attestation(&base, seat, &payer)], &[&ctx.keypair()?])?;
+    out.note(landed.line());
+    out.line(format!("attestation record {} of seat {} closed: {} lamports back to {}", b58(&record), b58(seat), rec.lamports, b58(&payer)));
+    out.set("attestation", b58(&record));
+    out.set("payer", b58(&payer));
+    out.set("lamports", rec.lamports);
+    out.set("tx", landed.json());
+    Ok(())
 }
 
 /// `verify`: the full DCAP check of `quote` against the collateral file, and the binding of the
@@ -610,9 +669,10 @@ fn verify(
     let rd = pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh, &slot_hash);
     let a = pqtlsn_attest::host::check_quote_under(quote, &c, now, &rd, &root.key()).map_err(|e| format!("refused: {e:?}"))?;
     out.line(format!(
-        "valid under the {} root: measurement {}, TCB status {}, FMSPC {}; binds release key {} for program {} on genesis {}",
+        "valid under the {} root: image {} on platform {}, TCB status {}, FMSPC {}; binds release key {} for program {} on genesis {}",
         if root == Root::Intel { "Intel" } else { "TEST" },
-        hex(&a.measurement),
+        hex(&a.image),
+        hex(&a.platform),
         a.status,
         hex(&a.fmspc),
         hex(&pk),
@@ -622,7 +682,8 @@ fn verify(
     out.line("freshness is not judged here: the program takes a quote only while its slot hash is among the cluster's last 512");
     for (k, v) in [
         ("root", json!(if root == Root::Intel { "intel" } else { "test" })),
-        ("measurement", json!(hex(&a.measurement))),
+        ("image", json!(hex(&a.image))),
+        ("platform", json!(hex(&a.platform))),
         ("status", json!(a.status)),
         ("tcb_date", json!(a.tcb_date)),
         ("tcb_eval", json!(a.tcb_eval)),
@@ -852,7 +913,16 @@ impl Keeper for Keep<'_> {
         let now = pcs::unix_now();
         let c = pcs::fetch(&fmspc, ca, self.set, now)?;
         let eval = pcs::tcb_eval(&c)?;
-        let n = post_collateral(&self.ctx.chain, &self.ctx.base(), &self.payer, &c, &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY, now, attest::REFRESH_AGE_S, out)?;
+        let n = post_collateral(
+            &self.ctx.chain,
+            &self.ctx.base(),
+            &self.payer,
+            &c,
+            &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY,
+            now,
+            attest::REFRESH_AGE_S,
+            out,
+        )?;
         Ok(
             json!({"line": format!("{} set, evaluation {eval}: {n} items posted", self.set.name()), "tcb_set": self.set.name(), "tcb_evaluation_data_number": eval, "posted": n}),
         )
@@ -881,32 +951,40 @@ mod tests {
     /// `show` names every field of the record.
     #[test]
     fn show_prints_every_field() {
+        use wa::appraisal as ap;
         let seat: Address = [7; 32];
         let mut d = vec![0u8; at::LEN];
         d[..8].copy_from_slice(&at::MAGIC);
         d[at::SEAT..at::SEAT + 32].copy_from_slice(&[7; 32]);
-        d[at::PLATFORM] = wa::PLATFORM_TDX;
-        (d[at::EVIDENCE], d[at::ALGORITHM], d[at::STATUS], d[at::MEASUREMENT_VERSION]) = (1, 1, 1, 2);
-        (d[at::PCK_CA], d[at::SGX_TYPE], d[at::PLATFORM_FLAGS]) = (1, 1, 0x84);
-        d[at::ROOT..at::ROOT + 32].copy_from_slice(&wa::INTEL_ROOT);
-        d[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&20u32.to_le_bytes());
-        d[at::N_ADVISORIES] = 2 | at::ADVISORIES_INCOMPLETE;
-        d[at::ADVISORIES..at::ADVISORIES + 4].copy_from_slice(&[0x20, 0x05, 0x2a, 0x00]);
-        d[at::UNIX..at::UNIX + 8].copy_from_slice(&1_796_938_332i64.to_le_bytes());
+        d[at::PAYER..at::PAYER + 32].copy_from_slice(&[0x99; 32]);
         d[at::VALID_UNTIL..at::VALID_UNTIL + 8].copy_from_slice(&(1_796_938_332i64 + 172_800).to_le_bytes());
         d[at::QUOTE_SLOT..at::QUOTE_SLOT + 8].copy_from_slice(&4_242u64.to_le_bytes());
         d[at::COLLATERAL_ISSUED..at::COLLATERAL_ISSUED + 8].copy_from_slice(&1_796_900_000i64.to_le_bytes());
-        d[at::FMSPC..at::FMSPC + 6].copy_from_slice(&[0xb0, 0xc0, 0x6f, 0, 0, 0]);
-        d[at::PPID_HASH..at::PPID_HASH + 32].copy_from_slice(&[0xaa; 32]);
-        d[at::MROWNER..at::MROWNER + 48].copy_from_slice(&[0xbb; 48]);
         d[at::ENDPOINT..at::ENDPOINT + 18].copy_from_slice(b"seat.example:47910");
+        let a = &mut d[at::APPRAISAL..];
+        a[ap::TEE] = wa::TEE_TDX;
+        (a[ap::EVIDENCE], a[ap::ALGORITHM], a[ap::STATUS], a[ap::MEASUREMENT_VERSION]) = (1, 1, 1, 3);
+        (a[ap::PCK_CA], a[ap::SGX_TYPE], a[ap::PLATFORM_FLAGS]) = (1, 1, 0x84);
+        a[ap::ROOT..ap::ROOT + 32].copy_from_slice(&wa::INTEL_ROOT);
+        a[ap::TCB_EVAL..ap::TCB_EVAL + 4].copy_from_slice(&20u32.to_le_bytes());
+        a[ap::N_ADVISORIES] = 2 | ap::ADVISORIES_INCOMPLETE;
+        a[ap::ADVISORIES..ap::ADVISORIES + 4].copy_from_slice(&[0x20, 0x05, 0x2a, 0x00]);
+        a[ap::UNIX..ap::UNIX + 8].copy_from_slice(&1_796_938_332i64.to_le_bytes());
+        a[ap::FMSPC..ap::FMSPC + 6].copy_from_slice(&[0xb0, 0xc0, 0x6f, 0, 0, 0]);
+        a[ap::IMAGE..ap::IMAGE + 32].copy_from_slice(&[0xcc; 32]);
+        a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(&[0xdd; 32]);
+        a[ap::PPID_HASH..ap::PPID_HASH + 32].copy_from_slice(&[0xaa; 32]);
+        a[ap::MROWNER..ap::MROWNER + 48].copy_from_slice(&[0xbb; 48]);
         let (lines, fields) = record_fields(&seat, &d, 1_796_938_400, true).unwrap();
         let text = lines.join("\n");
         for want in [
             "counts now, for 172732 s more",
             "evidence            1 (TDX DCAP quote, ECDSA P-256)",
             "algorithm           1 (ECDSA P-256 with SHA-256 (classical))",
-            "(version 2)",
+            &format!("image               {} (version 3)", "cc".repeat(32)),
+            &format!("platform            {}", "dd".repeat(32)),
+            &format!("payer               {} (paid", b58(&[0x99; 32])),
+            "registered          2026-12-10T21:32:12Z",
             "(Intel SGX Root CA)",
             &format!("MROWNER             {}", "bb".repeat(48)),
             "TCB status          1 (SWHardeningNeeded)",

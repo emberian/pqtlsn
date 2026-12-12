@@ -93,34 +93,43 @@ export function uint(b, at, len) {
 
 // -- whose answers an application accepts (pqtlsn_sol_wire::accept) --------------------------------
 
-/** The most seats, measurements and provers together (`pqtlsn_sol_wire::accept::MAX_LISTED`). */
-export const MAX_LISTED = 8;
+/** The most entries over the four lists: seats, images, platforms and provers
+ *  (`pqtlsn_sol_wire::accept::MAX_LISTED`). */
+export const MAX_LISTED = 18;
+/** The most seats listed by address (`accept::MAX_SEATS`). */
+export const MAX_SEATS = 8;
 /** Bytes of floors in the wire form (`accept::Floors::LEN`). */
 const FLOORS_LEN = 13;
 
 /** The lists an application accepts answers by, in `pqtlsn_sol_wire::accept`'s wire form (`n_seats
- *  u8, seats, n_measurements u8, measurements, floors, n_provers u8, provers`), which instructions
- *  carry and accounts keep as their tail: seats (addresses), measurements (32-byte hex or bytes),
- *  floors {maxStatus, minTcbEval, minTcbDate} and provers (addresses). Throws where the programs
- *  refuse them. */
-export function acceptWire({ seats = [], measurements = [], floors = {}, provers = [] }) {
-  const m = measurements.map((x) => (typeof x === "string" ? unhex(x) : x));
-  if (seats.length + m.length + provers.length > MAX_LISTED) throw new Error(`at most ${MAX_LISTED} seats, measurements and provers together`);
-  if (seats.length + m.length === 0) throw new Error("the lists accept no seat: name a seat or a measurement");
-  if (m.some((x) => x.length !== 32)) throw new Error("a measurement is 32 bytes");
-  for (const l of [seats.map((s) => hex(key(s))), m.map(hex), provers.map((p) => hex(key(p)))]) if (new Set(l).size !== l.length) throw new Error("an entry twice in its list");
+ *  u8, seats, n_images u8, images, n_platforms u8, platforms, floors, n_provers u8, provers`),
+ *  which instructions carry and accounts keep as their tail: seats (addresses), images and
+ *  platforms (32-byte hex or bytes: an attested seat is accepted iff its image is listed AND its
+ *  platform is listed AND it meets the floors), floors {maxStatus, minTcbEval, minTcbDate} and
+ *  provers (addresses). Throws where the programs refuse them. */
+export function acceptWire({ seats = [], images = [], platforms = [], floors = {}, provers = [] }) {
+  const bytes = (l) => l.map((x) => (typeof x === "string" ? unhex(x) : x));
+  const im = bytes(images), pl = bytes(platforms);
+  if (seats.length > MAX_SEATS) throw new Error(`at most ${MAX_SEATS} seats listed by address`);
+  if (seats.length + im.length + pl.length + provers.length > MAX_LISTED) throw new Error(`at most ${MAX_LISTED} seats, images, platforms and provers together`);
+  if (seats.length + im.length === 0) throw new Error("the lists accept no seat: name a seat or an image");
+  if ((im.length === 0) !== (pl.length === 0)) throw new Error("images and platforms are listed together or neither: an image on no platform, or a platform for no image, accepts nothing");
+  if (im.some((x) => x.length !== 32)) throw new Error("an image is 32 bytes");
+  if (pl.some((x) => x.length !== 32)) throw new Error("a platform is 32 bytes");
+  for (const l of [seats.map((s) => hex(key(s))), im.map(hex), pl.map(hex), provers.map((p) => hex(key(p)))]) if (new Set(l).size !== l.length) throw new Error("an entry twice in its list");
   // The earliest TCB date is an i64: written in two's complement, as Rust's `to_le_bytes`.
   const date = BigInt(floors.minTcbDate ?? 0);
   if (BigInt.asIntN(64, date) !== date) throw new Error(`${date}: not a 64-bit signed integer`);
   const f = cat(Uint8Array.of(floors.maxStatus ?? 1), le(floors.minTcbEval ?? 0, 4), le(BigInt.asUintN(64, date), 8));
-  return cat(Uint8Array.of(seats.length), ...seats.map(key), Uint8Array.of(m.length), ...m, f, Uint8Array.of(provers.length), ...provers.map(key));
+  return cat(Uint8Array.of(seats.length), ...seats.map(key), Uint8Array.of(im.length), ...im, Uint8Array.of(pl.length), ...pl, f, Uint8Array.of(provers.length), ...provers.map(key));
 }
 
-/** The lists in the wire form at the front of `b` (`Accept::parse`): `{ seats, measurements, floors,
- *  provers, len }` (seats and provers base58, measurements hex, `len` the bytes read), or null for
- *  what the programs refuse (more than MAX_LISTED entries, an entry twice in its list, no seat and
- *  no measurement, short bytes). With `exact`, the lists must be the whole of `b`, as an account
- *  keeps them (`Accept::exact`). */
+/** The lists in the wire form at the front of `b` (`Accept::parse`): `{ seats, images, platforms,
+ *  floors, provers, len }` (seats and provers base58, images and platforms hex, `len` the bytes
+ *  read), or null for what the programs refuse (more than MAX_SEATS seats or MAX_LISTED entries,
+ *  an entry twice in its list, images without platforms or platforms without images, no seat and
+ *  no image, short bytes). With `exact`, the lists must be the whole of `b`, as an account keeps
+ *  them (`Accept::exact`). */
 export function acceptOf(b, { exact = false } = {}) {
   let at = 0;
   const list = () => {
@@ -131,16 +140,17 @@ export function acceptOf(b, { exact = false } = {}) {
     at = end;
     return l;
   };
-  const seats = list(), measurements = seats && list();
-  if (!measurements || at + FLOORS_LEN > b.length) return null;
+  const seats = list(), images = seats && list(), platforms = images && list();
+  if (!platforms || at + FLOORS_LEN > b.length) return null;
   const dv = new DataView(b.buffer, b.byteOffset + at, FLOORS_LEN);
   const floors = { maxStatus: dv.getUint8(0), minTcbEval: dv.getUint32(1, true), minTcbDate: Number(dv.getBigInt64(5, true)) };
   at += FLOORS_LEN;
   const provers = list();
   if (!provers || (exact && at !== b.length)) return null;
   const distinct = (l) => new Set(l.map(hex)).size === l.length;
-  if (seats.length + measurements.length + provers.length > MAX_LISTED || seats.length + measurements.length === 0 || ![seats, measurements, provers].every(distinct)) return null;
-  return { seats: seats.map(b58encode), measurements: measurements.map(hex), floors, provers: provers.map(b58encode), len: at };
+  if (seats.length > MAX_SEATS || seats.length + images.length + platforms.length + provers.length > MAX_LISTED || seats.length + images.length === 0
+    || (images.length === 0) !== (platforms.length === 0) || ![seats, images, platforms, provers].every(distinct)) return null;
+  return { seats: seats.map(b58encode), images: images.map(hex), platforms: platforms.map(hex), floors, provers: provers.map(b58encode), len: at };
 }
 
 /** `create_with_seed(base, seed, owner)`: the address SHA-256(base ‖ seed ‖ owner). */
@@ -161,7 +171,7 @@ export const resultsSeed = (request) => utf8("r" + hex(key(request)).slice(0, 31
  * serves it (`engines`, `splits`, `seats`); a refused one names its rule (`refused`) and carries
  * the rule's message (`why`). `null`: bytes no row has. */
 export function combination(C, H) {
-  const key = [H.MODE, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY, H.ENGINES].map((b) => Number(b ?? 0)).join(".");
+  const key = [H.MODE, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY, H.ENGINES, H.ANSWER].map((b) => Number(b ?? 0)).join(".");
   const row = C.policies.find((p) => p.key === key);
   if (!row) return null;
   return row.refused ? { ...row, why: (C.rules.find((x) => x.name === row.refused) || {}).why || "" } : row;
@@ -222,8 +232,8 @@ export function owned(acc, owner, t, { min = false } = {}) {
   return ascii(d.subarray(0, 8)) === t.magic ? d : null;
 }
 
-/** layouts.json's tables of a `pqtlsn/statement`: kinds 1 and 2 share one, kind 3 has its own. */
-export const STATEMENT_TABLES = { shared: "statement_pqtlsn_statement_kinds_1_and_2", resumed: "statement_pqtlsn_statement_kind_3" };
+/** layouts.json's tables of a `pqtlsn/statement`: kinds 1, 2 and 4 share one, kind 3 has its own. */
+export const STATEMENT_TABLES = { shared: "statement_pqtlsn_statement_kinds_1_2_and_4", resumed: "statement_pqtlsn_statement_kind_3" };
 
 /** The layouts, with lookups. `L` is layouts.json parsed. */
 export class Layouts {
@@ -305,7 +315,13 @@ export class Layouts {
     for (let k = 0; k < Math.min(h.N_SEATS, c.MAX_SEATS); k++) seats.push(h.SEATS.slice(32 * k, 32 * (k + 1)));
     // The listed seats a Reopen struck from this request (bit k of STRUCK is SEATS[k]).
     const struck = seats.filter((_, k) => (h.STRUCK >> k) & 1);
-    return { head: h, queries, queryBytes, queryAt: Q, results, entries, url, seats, struck };
+    // The provers a pool request lists (N_PROVERS of the MAX_PROVERS slots at PROVERS): the first
+    // may commit at any slot, the others from `fallbacksFrom` (OPENED_SLOT + PROVER_WINDOW_SLOTS,
+    // `request::commit_from`); none listed, any prover.
+    const provers = [];
+    for (let k = 0; k < Math.min(h.N_PROVERS, c.MAX_PROVERS); k++) provers.push(h.PROVERS.slice(32 * k, 32 * (k + 1)));
+    const fallbacksFrom = h.OPENED_SLOT + BigInt(c.PROVER_WINDOW_SLOTS);
+    return { head: h, queries, queryBytes, queryAt: Q, results, entries, url, seats, struck, provers, fallbacksFrom };
   }
 
   /** The address of the results account of the request at `request` made by `requester` under
@@ -398,9 +414,10 @@ export class Layouts {
 
   /** A `pqtlsn/statement` (`pqtlsn_wire::statement`): its tag and version checked, its kind read
    *  from its head and the kind's table applied, its length the kind's. `kind` 1 (shared handshake,
-   *  relayed release) names `resp_commit`, kind 2 (deferred release, the one `Commit` takes)
-   *  `pad_commit`, kind 3 (partitioned resumption) `position` and `resp_commit`. Anything else is
-   *  refused, never read as one of them. */
+   *  relayed release) names `resp_commit`, kind 2 (deferred release, what `Commit` takes for a
+   *  public request) `pad_commit`, kind 4 (sealed release, what it takes for a sealed request)
+   *  `masked_commit`, kind 3 (partitioned resumption) `position` and `resp_commit`. Anything else
+   *  is refused, never read as one of them. */
   statement(b) {
     const c = this.L.statement_consts;
     const head = this.L[STATEMENT_TABLES.shared];
@@ -410,11 +427,12 @@ export class Layouts {
     if (b[at("version")] !== c.VERSION) throw new Error(`${c.TAG} version ${b[at("version")]}, not ${c.VERSION}`);
     const kind = b[at("kind")];
     const K = c.KINDS;
-    const table = kind === K.RESUMED ? STATEMENT_TABLES.resumed : kind === K.SHARED_RELAYED || kind === K.SHARED_DEFERRED ? STATEMENT_TABLES.shared : null;
+    const table = kind === K.RESUMED ? STATEMENT_TABLES.resumed : [K.SHARED_RELAYED, K.SHARED_DEFERRED, K.SHARED_SEALED].includes(kind) ? STATEMENT_TABLES.shared : null;
     if (!table) throw new Error(`${c.TAG} of kind ${kind}, which version ${c.VERSION} does not have`);
     if (b.length !== this.L[table].len) throw new Error(`a kind ${kind} statement is ${this.L[table].len} bytes, not ${b.length}`);
     const s = this.fields(table, b);
     if (kind === K.SHARED_RELAYED) { s.resp_commit = s.pad_commit; delete s.pad_commit; }
+    if (kind === K.SHARED_SEALED) { s.masked_commit = s.pad_commit; delete s.pad_commit; }
     return s;
   }
 
@@ -424,7 +442,9 @@ export class Layouts {
     return this.fields("admission_block", b);
   }
 
-  /** `CREATE_REQUEST` data (with its tag), its variable fields placed by their lengths. */
+  /** `CREATE_REQUEST` data (with its tag), its variable fields placed by their lengths: a `_len`
+   *  field adds its value in bytes to the offsets after it, a count with a `unit` (`n_provers`) its
+   *  value times the unit. `provers` is the listed provers' 32-byte keys, in order. */
   createRequest(d) {
     const t = this.L.create_request_data;
     const lens = {};
@@ -434,9 +454,13 @@ export class Layouts {
       const len = typeof f.len === "number" ? f.len : f.len === "rest" ? d.length - at : lens[f.len];
       if (at + len > d.length) throw new Error(`CREATE_REQUEST: ${f.name} runs past the data`);
       const v = d.subarray(at, at + len);
-      if (f.name.endsWith("_len")) lens[f.name] = uint(d, at, len);
+      if (f.unit) lens[f.name] = uint(d, at, len) * f.unit;
+      else if (f.name.endsWith("_len")) lens[f.name] = uint(d, at, len);
       out[f.name] = /^u(8|16|32|64)$/.test(f.ty) ? uint(d, at, len) : v.slice();
     }
+    const pv = out.provers;
+    out.provers = [];
+    for (let at = 0; at < pv.length; at += 32) out.provers.push(pv.slice(at, at + 32));
     const qs = this.L.request_consts.QUERY_SIZE;
     const qb = out.queries;
     if (qb.length % qs) throw new Error(`CREATE_REQUEST: ${qb.length} query bytes, not a multiple of ${qs}`);
@@ -454,9 +478,16 @@ export class Layouts {
     const take = (table) => this.fields(table, d);
     switch (name) {
       case "COMMIT": {
-        if (d.length !== T.commit_data.len) throw new Error(`COMMIT data is ${T.commit_data.len} bytes, not ${d.length}`);
+        // A public request's (the pad and salt posted) or a sealed one's (the pad sealed to its
+        // recipient, which nothing here can open), told apart by their lengths.
+        const sealed = T.commit_data_of_a_sealed_request;
+        if (d.length === sealed.len) {
+          const f = take("commit_data_of_a_sealed_request");
+          return { name, sealed: true, statement: this.statement(f.statement), statementBytes: f.statement, sealed_pad: f.sealed_pad, resp_commit: f.resp_commit };
+        }
+        if (d.length !== T.commit_data.len) throw new Error(`COMMIT data is ${T.commit_data.len} or ${sealed.len} bytes, not ${d.length}`);
         const f = take("commit_data");
-        return { name, statement: this.statement(f.statement), statementBytes: f.statement, pad: f.pad, salt: f.salt, resp_commit: f.resp_commit };
+        return { name, sealed: false, statement: this.statement(f.statement), statementBytes: f.statement, pad: f.pad, salt: f.salt, resp_commit: f.resp_commit };
       }
       case "WRITE": {
         const at = T.write_data.fields.find((x) => x.name === "bytes").at;
@@ -505,9 +536,9 @@ export class Layouts {
     return {
       request_bump: c.request_bump, escrow_bump: c.escrow_bump,
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,
-      mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check, engines: c.engines,
+      mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check, engines: c.engines, answer: c.answer, recipient: c.recipient,
       n_requests: c.n_requests, max_response_records: c.max_response_records, max_response_bytes: c.max_response_bytes,
-      prover: c.prover, spki_sha256: c.spki_sha256, server_name: c.name,
+      provers: c.provers, spki_sha256: c.spki_sha256, server_name: c.name,
       template: c.template, url: c.url, queries: c.queries, queryBytes: c.queryBytes,
     };
   }

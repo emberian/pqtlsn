@@ -11,7 +11,7 @@ for an open request. The
 explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.
 
 `sol/client/tests/matrix.rs` runs every policy below end to end against the program with the seat in the prover's process: each on
-every push, and in its slow lane under every session the table has for it (612 of the 3672 supported combinations); for every
+every push, and in its slow lane under every session the table has for it (1296 of the 7776 supported combinations); for every
 combination one axis away from those that the table refuses, it asserts the refusal where the table says. With the seat in a browser
 tab, `seat/run-chain.mjs` drives the self-proving joint rows (one run per line of its `--list`) and names the rows it leaves; a seat
 in its own process over TCP is the local run of `docs/BUILDING.md`.
@@ -25,48 +25,61 @@ in its own process over TCP is the local run of `docs/BUILDING.md`.
 | policy | `Check` | off, tags, tags+close |
 | policy | `ProverPay` | on-answer, on-match |
 | policy | `Engines` | any, authenticated-only |
+| policy | `Answer` | public, sealed |
 | session | `Engine` | authenticated, asymmetric, resumption |
 | session | `Suite` | TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256 |
 | session | `Group` | MLKEM768, MLKEM1024, X25519MLKEM768 |
 | session | `Parties` | one-seat, quorum |
 | session | `Split` | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask |
 | session | `Binding` | prover, seat |
-| session | `Release` | relayed, deferred |
+| session | `Release` | relayed, deferred, sealed |
 | session | `BindAt` | hello, message |
 | deployment | `SeatKind` | daemon, attested, browser |
 | deployment | `Transport` | in-process, tcp, relay, webtransport, wss |
 | deployment | `TxFormat` | legacy, v1 |
 
-48 policies, 6480 session configurations, 30 deployments. `CreateRequest` takes 18 policies; the notary's hello admits 393 session
-configurations (156 of them deferred); 3672 combinations of a policy, a session and a deployment are supported.
+96 policies, 9720 session configurations, 30 deployments. `CreateRequest` takes 30 policies; the notary's hello admits 549 session
+configurations (156 of them deferred, 156 sealed); 7776 combinations of a policy, a session and a deployment are supported.
 
 ## The policies `CreateRequest` takes, and what serves each
 
-| mode | shape | check | prover pay | allows | engines | splits | groups | seats |
-|---|---|---|---|---|---|---|---|---|
-| self | joint | off | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | prover-tail | off | on-answer | any | authenticated, asymmetric | prover-tail, prover-tail+ask | any | daemon, attested, browser |
-| self | joint | tags | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | prover-tail | tags | on-answer | any | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
-| self | joint | tags+close | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| self | prover-tail | tags+close | on-answer | any | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
-| pool | joint | off | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| self | joint | off | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| self | prover-tail | off | on-answer | authenticated-only | authenticated | prover-tail, prover-tail+ask | any | daemon, attested, browser |
-| pool | joint | tags | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| self | joint | tags | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| self | prover-tail | tags | on-answer | authenticated-only | authenticated | prover-tail | any | daemon, attested, browser |
-| pool | joint | tags+close | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| self | joint | tags+close | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| self | prover-tail | tags+close | on-answer | authenticated-only | authenticated | prover-tail | any | daemon, attested, browser |
-| pool | joint | off | on-match | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| pool | joint | tags | on-match | authenticated-only | authenticated | joint | any | daemon, attested, browser |
-| pool | joint | tags+close | on-match | authenticated-only | authenticated | joint | any | daemon, attested, browser |
+| mode | shape | check | prover pay | allows | answer | engines | splits | groups | seats |
+|---|---|---|---|---|---|---|---|---|---|
+| self | joint | off | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | off | on-answer | any | public | authenticated, asymmetric | prover-tail, prover-tail+ask | any | daemon, attested, browser |
+| self | joint | tags | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | tags | on-answer | any | public | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
+| self | joint | tags+close | on-answer | any | public | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | tags+close | on-answer | any | public | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
+| pool | joint | off | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | joint | off | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | prover-tail | off | on-answer | authenticated-only | public | authenticated | prover-tail, prover-tail+ask | any | daemon, attested, browser |
+| pool | joint | tags | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | joint | tags | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | prover-tail | tags | on-answer | authenticated-only | public | authenticated | prover-tail | any | daemon, attested, browser |
+| pool | joint | tags+close | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | joint | tags+close | on-answer | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | prover-tail | tags+close | on-answer | authenticated-only | public | authenticated | prover-tail | any | daemon, attested, browser |
+| pool | joint | off | on-match | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| pool | joint | tags | on-match | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| pool | joint | tags+close | on-match | authenticated-only | public | authenticated | joint | any | daemon, attested, browser |
+| self | joint | off | on-answer | any | sealed | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | off | on-answer | any | sealed | authenticated, asymmetric | prover-tail, prover-tail+ask | any | daemon, attested, browser |
+| self | joint | tags | on-answer | any | sealed | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | tags | on-answer | any | sealed | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
+| self | joint | tags+close | on-answer | any | sealed | authenticated, asymmetric | joint | any | daemon, attested, browser |
+| self | prover-tail | tags+close | on-answer | any | sealed | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
+| self | joint | off | on-answer | authenticated-only | sealed | authenticated | joint | any | daemon, attested, browser |
+| self | prover-tail | off | on-answer | authenticated-only | sealed | authenticated | prover-tail, prover-tail+ask | any | daemon, attested, browser |
+| self | joint | tags | on-answer | authenticated-only | sealed | authenticated | joint | any | daemon, attested, browser |
+| self | prover-tail | tags | on-answer | authenticated-only | sealed | authenticated | prover-tail | any | daemon, attested, browser |
+| self | joint | tags+close | on-answer | authenticated-only | sealed | authenticated | joint | any | daemon, attested, browser |
+| self | prover-tail | tags+close | on-answer | authenticated-only | sealed | authenticated | prover-tail | any | daemon, attested, browser |
 
 `allows` is the request's engines (`account::request::ENGINES`). The clients write authenticated-only for a pool request and any for a
 self-proving one (`Engines::default_for`), and offer no other; the program takes only the first for a pool request (`PoolAnyEngine`).
 
-Every session for a request is deferred, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;
+Every session for a request is deferred (a sealed request's: sealed, `answer` above), one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;
 it runs at least the request's check and is bound at the hello or by a message.
 A daemon's operator may serve less (tails, prepared sessions, engines and servers are its switches); a browser seat serves what
 its row says, bound at the hello.
@@ -81,8 +94,11 @@ the policy's rules below at `CreateRequest`, then the notary's (`docs/COMBINATIO
 | `SelfPaysNoProver` | program | CreateRequest | a self-proving request has no prover to pay: its prover-pay rule is on-answer |
 | `PoolTail` | program | CreateRequest | a pool request is joint: a tail would let a stranger choose the request's body |
 | `PoolAnyEngine` | program | CreateRequest | a pool request is authenticated-only: under the asymmetric engine a stranger prover could fail its proof after its commitment, and nobody would be struck for the missing release |
+| `PoolSealed` | program | CreateRequest | a sealed answer is self-proving: a pool prover is paid by an outcome the program reads, and it never reads a sealed response |
 | `RequestNeedsDeferred` | seat | hello | a session for a request account releases deferred, after the program fixed the response |
-| `ChainSuite` | seat | hello | a session for a request runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite |
+| `AnswerRelease` | seat | hello | a public request takes a deferred release (the pad posted), a sealed one a sealed release (the pad kept, the masked secret committed) |
+| `ChainSuite` | seat | hello | a session for a request runs TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256: the program opens no other suite |
+| `PoolSuite` | seat | hello | a pool request runs TLS_CHACHA20_POLY1305_SHA256: the response check a pool request relies on reads no other suite |
 | `ShapeMismatch` | seat | hello | the request account's shape does not allow this request split |
 | `CheckNotRun` | seat | hello | the request account demands a response check this session does not run |
 | `EngineNotAllowed` | seat | hello | the request account allows only the authenticated engine |

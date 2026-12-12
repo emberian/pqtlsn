@@ -9,7 +9,7 @@ import { b58decode, b58encode, b64decode, ascii, eq } from "./codec.js";
 import { verify, signatureIn, endorsementDigest } from "./jorts.js";
 import { programInstructions } from "./rpc.js";
 import { keccak256 } from "./crypto.js";
-import { tile, openRecords, overLimit, splitHttp, releaseChecks, SUITES } from "./tls.js";
+import { tile, openRecords, overLimit, splitHttp, releaseChecks, sealedChecks, SUITES } from "./tls.js";
 
 /** One page of the transactions that named `address` (its newest `limit`, or those before
  *  `before`), oldest first, with this program's instructions in it. `events.older` is the
@@ -278,6 +278,16 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   const { statement, statementDigest, buffer: buf, commitBy } = base;
   const respCommit = g.commit.d.resp_commit;
   if (!g.release) return { stage: "unreleased", ...base };
+  // A sealed request: its pad was sealed to the recipient at Commit, never posted, so nothing is
+  // opened here; the release is checked as the program checked it, against the masked commitment.
+  if (g.commit.d.sealed) {
+    const checks = sealedChecks({ masked: g.release.d.masked, token: g.release.d.token, lock: buf.lock, records: buf.records, statement, respCommit, domains: L.L.domains });
+    const recipient = account ? account.head.RECIPIENT : g.create?.d?.recipient ?? null;
+    const accountOk = account
+      ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), r: eq(respCommit, account.head.RESP_COMMIT), lock: eq(buf.lock, account.head.RELEASE_LOCK), masked: eq(g.release.d.masked, account.head.MASKED) }
+      : null;
+    return { stage: "sealed", ...base, checks, recipient, sealedPad: g.commit.d.sealed_pad, nRecords: tile(buf.records).records?.length ?? null, accountOk, program, request };
+  }
   const checks = releaseChecks({
     masked: g.release.d.masked,
     token: g.release.d.token,

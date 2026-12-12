@@ -206,8 +206,7 @@ pub fn key_blocks_stage(key_iv: &[Handle], generation: u32, first_seq: u64, cts:
     let iv = b.carried(96);
     let mut outputs = Vec::with_capacity(cts.len());
     let mut keep = Vec::with_capacity(KEPT_PER_RECORD * cts.len());
-    let mut id: Vec<Vec<u8>> =
-        vec![b"pqtlsn/respcheck/key-blocks".to_vec(), generation.to_be_bytes().to_vec(), first_seq.to_be_bytes().to_vec()];
+    let mut id: Vec<Vec<u8>> = vec![b"pqtlsn/respcheck/key-blocks".to_vec(), generation.to_be_bytes().to_vec(), first_seq.to_be_bytes().to_vec()];
     for (i, ct) in cts.iter().enumerate() {
         let seq = first_seq + i as u64;
         let mut seq_pad = [0u8; 12];
@@ -1000,8 +999,12 @@ mod tests {
             let data = k.seal(0, 23, b"x").unwrap().encode();
             let last = k.seal(1, 21, &alert).unwrap().encode();
             let opened = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()]).unwrap();
-            let rule =
-                commit_rule(&[data, last], &[Verdict { pass: true, last: 23, alert: [0, 0], key_update: false }, Verdict { pass: true, last: 21, alert, key_update: false }], true, NONE);
+            let rule = commit_rule(
+                &[data, last],
+                &[Verdict { pass: true, last: 23, alert: [0, 0], key_update: false }, Verdict { pass: true, last: 21, alert, key_update: false }],
+                true,
+                NONE,
+            );
             assert_eq!((opened.close_notify, rule.is_ok()), (closes, closes), "{alert:?}");
         }
     }
@@ -1425,7 +1428,13 @@ mod tests {
         nst.push(22);
         let mut a = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".to_vec();
         a.push(23);
-        vec![seal_under(s0, 0, &nst), seal_under(s0, 1, &a), seal_under(s0, 2, middle), seal_under(rest, from, b"\r\n{}\x17"), seal_under(rest, from + 1, &[1, 0, 21])]
+        vec![
+            seal_under(s0, 0, &nst),
+            seal_under(s0, 1, &a),
+            seal_under(s0, 2, middle),
+            seal_under(rest, from, b"\r\n{}\x17"),
+            seal_under(rest, from + 1, &[1, 0, 21]),
+        ]
     }
 
     /// A server `KeyUpdate` alone in its record, then the rest under `SATS_1` from sequence number 0
@@ -1490,7 +1499,7 @@ mod tests {
             }
         }
         let mut prg = Prg::new(&[0x6b; 32], 0);
-        cases.extend((0..4096).map(|_| prg.bytes(6).try_into().unwrap()));
+        cases.extend((0..4096).map(|_| <[u8; 6]>::try_from(prg.bytes(6)).unwrap()));
         let mut ones = 0;
         for x in &cases {
             let want = pqtlsn_wire::check::key_update(x);
@@ -1578,7 +1587,13 @@ mod cost {
         let mac = ands(Artifact::RespMac, 520, 0, &mut prg);
         let gate = ands(Artifact::RespGate, 26, 0, &mut prg);
         let mul = ands(Artifact::MulModP1305, 260, 0, &mut prg);
+        let key_update = ands(Artifact::RespKeyUpdate, 49, 0, &mut prg);
+        let next_secret = next_secret_stage(&vec![0; 256], 0).unwrap().circuit.ands;
         eprintln!("server keys {server_keys}; key block {key_block}; record {record}; fold {fold}; mac {mac}; gate {gate}; mul_mod_p1305 {mul}");
+        eprintln!(
+            "KeyUpdate bit {key_update} per 27-byte record; one followed update: next secret {next_secret} + server keys {server_keys} = {}",
+            next_secret + server_keys
+        );
         for n in [1usize, 3, 6] {
             let per = n * (key_block + record + gate) + (n - 1) * fold + mac;
             eprintln!("{n} records: {} AND with the server keys, {per} without", per + server_keys);

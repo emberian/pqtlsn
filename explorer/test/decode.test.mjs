@@ -9,7 +9,7 @@ import { solContext, contextCheck, silentEvents, requestEvents, gather, openFrom
 import { keccak256 } from "../crypto.js";
 import { verify, signatureIn, sigLen, endorsementDigest } from "../jorts.js";
 import { releaseEnd } from "../words.js";
-import { releaseChecks, tile } from "../tls.js";
+import { releaseChecks, sealedChecks, tile } from "../tls.js";
 import { extractor } from "../extract.js";
 import { existsSync } from "node:fs";
 
@@ -68,6 +68,9 @@ test("a request decodes: head, queries, result rows, listed and struck seats, at
   assert.equal(hex(r.head.RELEASE_LOCK), F.request.RELEASE_LOCK);
   assert.equal(String(r.head.COMMIT_BY), F.request.COMMIT_BY);
   assert.equal(String(releaseEnd(r.head.COMMIT_BY, L.L)), F.request.release_end, "the release end is request::release_end of COMMIT_BY");
+  assert.equal(String(r.head.OPENED_SLOT), F.request.OPENED_SLOT, "the slot its window runs from: its Reopen's");
+  assert.deepEqual(r.provers.map(hex), F.request.provers, "the listed provers, in order, the first the one with the window");
+  assert.equal(String(r.fallbacksFrom), F.request.fallbacks_from, "the later provers commit from OPENED_SLOT + PROVER_WINDOW_SLOTS (request::commit_from)");
 });
 
 test("a pool request's template is read from its template buffer, and only from one that names the request and hashes to its digest", () => {
@@ -103,6 +106,11 @@ test("a request's policy is found in the table of combinations by its bytes, sup
   assert.equal(tail.refused, "PoolTail");
   assert.match(tail.why, /a pool request is joint/);
   assert.equal(combination(C, { ...pool, CHECK: 2 }), null, "a check byte no axis has");
+  const sealedPool = combination(C, { ...pool, MODE: L.L.modes.POOL, REQUEST_SHAPE: 0, CHECK: 0, PROVER_PAY: 0, ENGINES: L.L.engines.AUTHENTICATED_ONLY, ANSWER: L.L.answer.SEALED });
+  assert.equal(sealedPool.refused, "PoolSealed", "a sealed answer is self-proving");
+  const sealedSelf = combination(C, { ...pool, MODE: L.L.modes.SELF, REQUEST_SHAPE: 0, CHECK: 0, PROVER_PAY: 0, ENGINES: L.L.engines.ANY, ANSWER: L.L.answer.SEALED });
+  assert.equal(sealedSelf.answer, "sealed");
+  assert.ok(!sealedSelf.refused && sealedSelf.engines.length);
 });
 
 test("another version of a layout is unknown, never decoded", () => {
@@ -129,6 +137,15 @@ test("CreateRequest data decodes through its variable-length fields", () => {
   assert.equal(hex(c.template), hex(keccak256(new TextEncoder().encode("pqtlsn/request-template"), unhex(F.create_request.template))), "the template's digest; its bytes are in the template buffer");
   assert.equal(ascii(c.url), F.create_request.url);
   assert.equal(c.queries.length, F.create_request.queries);
+  assert.deepEqual(c.provers.map(hex), F.create_request.provers, "the listed provers, 32 bytes each after their count");
+  // The same request listing none: the count says 0 and everything after moves back by the keys'
+  // bytes, so the fields after still decode to the same values.
+  const d = unhex(F.create_request.data);
+  const at = L.L.create_request_data.fields.find((f) => f.name === "n_provers").at;
+  assert.equal(d[at], F.create_request.provers.length);
+  const open = L.ixData(cat(d.subarray(0, at), Uint8Array.of(0), d.subarray(at + 1 + 32 * d[at])));
+  assert.deepEqual(open.provers, []);
+  assert.deepEqual([ascii(open.server_name), ascii(open.url), open.queries.length, hex(open.template)], [ascii(c.server_name), ascii(c.url), c.queries.length, hex(c.template)]);
 });
 
 test("the statement decodes by its kind, and its digest is Keccak-256 of its bytes", () => {
@@ -163,10 +180,10 @@ test("the statement's context is the hash of the program, the seat's genesis, th
   }
   // As the explorer checks it from a request's ledger: the Commit's signer is the submitter.
   const b58 = (x) => b58encode(x);
-  const g = { commit: { accounts: [b58(parts.submitter), b58(parts.request), b58(parts.seat), "buffer"], d: { statement: L.statement(unhex(S.data)) } } };
+  const g = { commit: { accounts: [b58(parts.submitter), b58(parts.request), b58(parts.seat), "attestation", "buffer"], d: { statement: L.statement(unhex(S.data)) } } };
   const ok = contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.genesis) });
   assert.equal(ok.ok, true);
-  const otherSeat = { commit: { ...g.commit, accounts: [b58(parts.submitter), b58(parts.request), b58(parts.program), "buffer"] } };
+  const otherSeat = { commit: { ...g.commit, accounts: [b58(parts.submitter), b58(parts.request), b58(parts.program), "attestation", "buffer"] } };
   assert.equal(contextCheck(otherSeat, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.genesis) }).ok, false, "a Commit naming another seat");
   assert.equal(contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: b58(parts.program) }).ok, false, "another genesis");
   assert.equal(contextCheck(g, L, { program: b58(parts.program), request: b58(parts.request), genesis: null }).ok, null, "no seat account: not checked");
@@ -177,7 +194,7 @@ test("a statement of another tag, version, kind or length is refused, never read
   const bad = (f, why) => { const x = Uint8Array.from(b); const y = f(x) || x; assert.throws(() => L.statement(y), why); };
   bad((x) => { x[0] ^= 1; }, /not a pqtlsn\/statement/);
   bad((x) => { x[16] = 2; }, /version 2/);
-  bad((x) => { x[17] = 4; }, /kind 4/);
+  bad((x) => { x[17] = 5; }, /kind 5/);
   bad((x) => { x[17] = 3; }, /kind 3 statement is 319 bytes/);
   bad((x) => x.subarray(0, x.length - 1), /354/);
   bad((x) => cat(x, Uint8Array.of(0)), /356/);
@@ -195,7 +212,7 @@ test("a statement of another tag, version, kind or length is refused, never read
   assert.equal(hex(s3.resp_commit), F.statement.pad_commit);
   assert.equal(hex(s3.context), F.statement.context);
   // Commit data of another length is refused, never read as one.
-  assert.throws(() => L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), new Uint8Array(L.L.commit_data.len))), new RegExp(`COMMIT data is ${L.L.commit_data.len} bytes, not ${L.L.commit_data.len + 1}`));
+  assert.throws(() => L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), new Uint8Array(L.L.commit_data.len))), new RegExp(`COMMIT data is ${L.L.commit_data.len} or ${L.L.commit_data_of_a_sealed_request.len} bytes, not ${L.L.commit_data.len + 1}`));
 });
 
 test("masked xor pad opens the secret and pad commitments, the token opens the lock, and the seat's endorsement verifies", () => {
@@ -252,7 +269,7 @@ test("masked xor pad opens the secret and pad commitments, the token opens the l
 });
 
 test("account roles come from the tags' doc comments", () => {
-  assert.deepEqual(L.roles("COMMIT", ["a", "b", "c", "d"]), { submitter: "a", request: "b", seat: "c", buffer: "d" });
+  assert.deepEqual(L.roles("COMMIT", ["a", "b", "c", "d", "e"]), { submitter: "a", request: "b", seat: "c", attestation: "d", buffer: "e" });
   assert.equal(L.roles("RELEASE", ["p", "r", "s"]).seat, "s");
   const self = ["payer", "requester", "request", "escrow", "requester_token", "mint", "token", "system", "builder", "seat0", "seat1"];
   const pool = [...self.slice(0, 9), "template", "seat0", "seat1"];
@@ -311,7 +328,7 @@ test("the buffer is the Writes into the Commit's buffer before the Commit: the e
   const w = (n, buffer, offset, bytes) => ({ n, accounts: ["submitter", "req", buffer], d: { name: "WRITE", offset, bytes: Uint8Array.from(bytes) } });
   const endorsement = Uint8Array.from({ length: split }, (_, i) => i & 0xff);
   const g = {
-    commit: { n: 20, accounts: ["submitter2", "req", "seat", "bufB"], d: {} },
+    commit: { n: 20, accounts: ["submitter2", "req", "seat", "att", "bufB"], d: {} },
     writes: [w(10, "bufA", split, [9, 9, 9, 9]), w(11, "bufB", 0, endorsement), w(12, "bufB", split, [1, 2]), w(13, "bufB", split + 2, [3, 4]), w(21, "bufB", split, [7, 7])],
   };
   const b = rebuildBuffer(g, L);
@@ -332,7 +349,7 @@ test("an address created again is read as its latest instance, whose creation sl
   const ev = (slot, name, accounts, d = {}) => ({ slot, ixs: [{ accounts, d: { name, ...d } }] });
   const req = "req";
   const events = [
-    ev(100, "CREATE_REQUEST", ["payer", "requester", req]), ev(110, "COMMIT", ["sub", req, "seat", "buf"]),
+    ev(100, "CREATE_REQUEST", ["payer", "requester", req]), ev(110, "COMMIT", ["sub", req, "seat", "att", "buf"]),
     ev(900, "SETTLE", [req]), ev(901, "CLOSE_REQUEST", ["requester", req]), ev(950, "CREATE_REQUEST", ["payer", "requester", req]),
   ];
   const g = gather(events, req);
@@ -346,12 +363,13 @@ test("an address created again is read as its latest instance, whose creation sl
 test("each Reopen ends an attempt: its Commit, its seat's endorsement checked for that attempt, and the seat it struck, once each", () => {
   const S = F.statement, R = F.release, b58 = (x) => b58encode(unhex(x));
   const [submitter, request, seat, buffer, other] = [b58(S.submitter), b58(S.request), b58(S.seat), b58encode(new Uint8Array(32).fill(0xbb)), b58encode(new Uint8Array(32).fill(0xcc))];
+  const attestation = b58encode(new Uint8Array(32).fill(0xaa));
   const atRecords = L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD;
   const ix = (accounts, data) => ({ accounts, d: L.ixData(data) });
   const tag = new TextEncoder().encode(L.L.silent_event.tag);
   const silentLog = (s) => `Program data: ${[tag, unhex(S.request), unhex(s)].map(b64encode).join(" ")}`;
   const write = (off, bytes) => ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(off, 4), bytes));
-  const commit = ix([submitter, request, seat, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), keccak256(unhex(R.records))));
+  const commit = ix([submitter, request, seat, attestation, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), keccak256(unhex(R.records))));
   const reopen = ix([request, seat, submitter, seat, seat], Uint8Array.of(L.L.tags.REOPEN));
   const closeBuf = ix([request, buffer, submitter], Uint8Array.of(L.L.tags.CLOSE_BUFFER));
   const created = Number(R.instance), n = Number(R.attempt);
@@ -439,6 +457,7 @@ test("a request's conclusion is read from its logs as the program logs it (pqtls
 test("a request rebuilt from its instructions alone: the seat's endorsement verifies, the token opens its lock, R, the pad and the secret check", () => {
   const S = F.statement, R = F.release, b58 = (x) => b58encode(unhex(x));
   const [submitter, request, seat, buffer] = [b58(S.submitter), b58(S.request), b58(S.seat), b58encode(new Uint8Array(32).fill(0xbb))];
+  const attestation = b58encode(new Uint8Array(32).fill(0xaa));
   const records = unhex(R.records), atRecords = L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD;
   const ix = (accounts, data) => ({ accounts, d: L.ixData(data) });
   const create = ix([submitter, submitter, request, seat, seat, seat, seat, seat, seat, seat], unhex(F.create_request.data));
@@ -449,7 +468,7 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
     ...Array.from({ length: reopens }, (_, i) => ({ slot: created + 0.5, ixs: [reopen] })),
     { slot: created + 1, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(0, 4), endorsement))] },
     { slot: created + 2, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(atRecords, 4), records))] },
-    { slot: created + 3, ixs: [ix([submitter, request, seat, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), commitR))] },
+    { slot: created + 3, ixs: [ix([submitter, request, seat, attestation, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), commitR))] },
     { slot: created + 4, ixs: [ix([submitter, request, seat], cat(Uint8Array.of(L.L.tags.RELEASE), unhex(R.masked), token))] },
   ];
   const seatAcct = { pk: unhex(F.release.pk), height: F.release.height, epoch: 0, genesis: b58(S.genesis) };
@@ -499,4 +518,41 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
   assert.equal(open(ledger(good).slice(0, -1)).stage, "unreleased");
   // Without its CreateRequest (and no account), the instance is unknown: the signature is not checked.
   assert.equal(open(ledger(good).slice(1)).jorts, null);
+});
+
+test("a sealed request decodes: its statement (kind 4), its Commit with the pad sealed, its head, its CreateRequest, and its release checks against the masked commitment", () => {
+  const S = F.sealed;
+  const st = L.statement(unhex(S.statement));
+  assert.equal(st.kind, S.kind);
+  assert.equal(hex(st.masked_commit), S.masked_commit, "kind 4's last field is the masked-secret commitment");
+  assert.equal(st.pad_commit, undefined, "and no pad commitment");
+  const c = L.ixData(unhex(S.commit));
+  assert.equal(c.name, "COMMIT");
+  assert.equal(c.sealed, true);
+  assert.equal(hex(c.sealed_pad), S.sealed_pad);
+  assert.equal(c.pad, undefined, "a sealed Commit posts no pad");
+  assert.equal(hex(c.resp_commit), S.resp_commit);
+  assert.equal(hex(c.statement.masked_commit), S.masked_commit);
+  const d = unhex(S.request);
+  assert.equal(L.kind(d).kind, "request");
+  const r = L.request(d);
+  assert.equal(r.head.STATE, S.STATE);
+  assert.equal(r.head.STATE, L.L.states.SEALED);
+  assert.equal(r.head.ANSWER, L.L.answer.SEALED);
+  assert.equal(hex(r.head.RECIPIENT), S.recipient);
+  assert.equal(hex(r.head.MASKED_COMMIT), S.masked_commit);
+  assert.equal(hex(r.head.MASKED), S.masked);
+  assert.equal(hex(r.head.SEALED_PAD), S.sealed_pad);
+  const cr = L.ixData(unhex(S.create_request));
+  assert.equal(cr.answer, L.L.answer.SEALED);
+  assert.equal(hex(cr.recipient), S.recipient, "the recipient follows the provers");
+  assert.equal(cr.provers.length, 0);
+  // The release checks as the program's Release made them: the masked secret opens the commitment;
+  // another does not.
+  const masked = unhex(S.masked), token = unhex(F.release.token), lock = unhex(F.release.lock), records = unhex(F.release.records);
+  const ok = sealedChecks({ masked, token, lock, records, statement: st, respCommit: c.resp_commit, domains: L.L.domains });
+  assert.deepEqual([ok.maskedOk, ok.rOk, ok.lockOk], [true, true, true]);
+  const bad = masked.slice();
+  bad[0] ^= 1;
+  assert.equal(sealedChecks({ masked: bad, token, lock, records, statement: st, respCommit: c.resp_commit, domains: L.L.domains }).maskedOk, false);
 });

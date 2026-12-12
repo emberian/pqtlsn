@@ -63,7 +63,9 @@ settlement up, and keeping it open is the builders' business.
 Toolchain used for every figure here: `cargo-build-sbf 4.0.0`, platform-tools v1.53 (rustc 1.89.0),
 SBPF v3. The mainnet build of `9846e74` (step 1 of "Mainnet" below, verbatim, on bb2, Linux, 2026-12-11) is
 382,768 B, SHA-256 `b10424b0…`; the devnet build of the same commit (test mint, the deployer as builders' wallet)
-is the same size, and that is what devnet runs (`DEVNET.md`). Every figure below is computed from that size. The
+is the same size, and that is what devnet runs (`DEVNET.md`). A mainnet-defaults build of the shared tree of
+2026-12-12 05:26Z (the same command and toolchain, bb2) is 416,040 B, and every figure below is computed from that
+size. The
 program needs no heap
 (`no_allocator`), and the build reports no stack frame over 4 KB.
 
@@ -149,10 +151,13 @@ solana program deploy --url devnet --program-id ~/keys/sol-pqtlsn-program.json \
 Rent (mainnet's figures, with the whole table, are under "Mainnet" below; devnet charges the same 2,575 lamports
 a byte; a local `solana-test-validator` charges 5,080):
 - program data (the `.so` plus 45 bytes): refundable on close;
-- a request account (the head and opening state, about 2.2 KB for one query) and its 165-byte escrow:
+- a request account (the head, `request::HEAD_LEN`, then 1,120 bytes of queries, opening state and results for
+  one query and 844 more for each further query: 3,088 B for one query at today's 1,968-byte head, measured in the
+  e2e test on 2026-12-12) and its 165-byte
+  escrow:
   refunded to whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest`
   after settlement, which the requester may post at once (`pqtlsn-sol request close`; the example
-  consumer's `Close`) and anyone after `CLOSE_GRACE` (216,000 slots);
+  consumer's `Close`) and anyone after `CLOSE_GRACE` (576,000 slots, at least a day);
 - a seat (8,434 B at a seat process's key height 16, its leaf bitmap 8,192 of them; 22,047,150 lamports on mainnet,
   at the same 2,575 lamports a byte; a browser tab's seat, height 10, 370 B and 1,282,350): refunded whole to its owner by
   `CloseSeat`, which closes the account; the address never names another seat, since only the same contents give it
@@ -179,7 +184,7 @@ on devnet and on mainnet (ember's decision; "Mainnet" below says what that means
 ## Upgrading in place
 
 The program is upgradeable, on devnet and on mainnet (ember's decision). Every account type has one layout, named by
-its magic (`PQSLREQF` requests, `PQSLSEA2` seats, `PQSLATT3` attestation records): a build reads that layout and no
+its magic (`PQSLREQF` requests, `PQSLSEA2` seats, `PQSLATT4` attestation records): a build reads that layout and no
 other, and a layout change is a new magic that the next build alone reads. So an upgrade that changes a layout is a
 redeploy for what it changes: let what is in flight conclude and settle (stop creating requests one deadline before
 it), then upgrade; accounts of the old magic are no longer read by anything, the program and the readers of answers
@@ -225,7 +230,7 @@ which every client prints and which `--mainnet-public-and-upgradeable` acknowled
   other attestations. What a funded request stored (its fees, the builders' shares and wallet) binds honest
   upgrades only. An attestation names the program id, not the binary, so an upgrade keeps every attested seat.
 - the one public seat, an Intel TDX confidential VM ember operates: its attestation says which image it runs
-  (the measurement on the page) on a platform Intel's collateral rates; it sees the response, as a seat does.
+  (the image and platform on the page) on a machine Intel's collateral rates; it sees the response, as a seat does.
 - that seat's RPC provider, Helius, one provider: the seat trusts it for its view of the chain.
 - every response a request opens is public, on-chain, for good.
 
@@ -239,7 +244,7 @@ no second signature, the authority can deploy code that:
   attestations, buffers, collateral) to wherever it likes;
 - changes the mint or token program it assumes (and an honest upgrade to another mint freezes every escrow:
   "Upgrading in place"), the builders' rate and wallet for later requests, the attestation root, the accepted
-  measurements, and every rule a seat or a request is checked by;
+  images and platforms, and every rule a seat or a request is checked by;
 - so deceives any program that trusts this one's accounts, though it still cannot make a real Jorts or ML-DSA
   signature without the seat's key.
 
@@ -364,29 +369,29 @@ untried.
 
 | account | bytes | SOL | who pays, and when it comes back |
 |---|---:|---:|---|
-| ProgramData (the 382,768-byte `.so` + 45) | 382,813 | 0.986073075 | the deploy's fee payer; back if the program is closed |
-| deploy (and upgrade) write buffer | 382,805 | 0.986052475 | the fee payer, during the deploy only |
+| ProgramData (the 416,040-byte `.so` + 45) | 416,085 | 1.071748475 | the deploy's fee payer; back if the program is closed |
+| deploy (and upgrade) write buffer | 416,077 | 1.071727875 | the fee payer, during the deploy only |
 | program account | 36 | 0.000422300 | the fee payer, for good |
 | seat, keys of height 16 (a seat process's; height 10, a tab's: 370 B, 0.001282350) | 8,434 | 0.022047150 | its owner; back at `CloseSeat` |
 | Jorts key record (one per key a seat is created with or rotates to) | 8 | 0.000350200 | the creating or rotating payer, for good |
-| seat attestation record (`PQSLATT3`) | 512 | 0.001648000 | the seat's owner |
+| seat attestation record (`PQSLATT4`) | 528 | 0.001689200 | the seat's owner; back by `CloseAttestation` (anyone, once the seat is closed or expired; `seat close` sends it with `CloseSeat`) |
 | PCK CA record (one: the Platform or Processor CA) | 110 | 0.000612850 | whoever posts the collateral first |
 | CRL record (Intel's root CA, the PCK CA) | 3,842 each | 0.010222750 each | the same |
 | TCB info record (per FMSPC) | 3,395 | 0.009071725 | the same |
 | QE identity record | 430 | 0.001436850 | the same |
 | collateral buffer (the largest document) | 10,240 | 0.026697600 | its poster, while a document is posted |
-| request, one query | 2,168 | 0.005912200 | `CreateRequest`'s payer; back at `CloseRequest` |
-| request, eight queries | 8,072 | 0.021115000 | the same |
+| request, one query (1,968-byte head) | 3,088 | 0.008281200 | `CreateRequest`'s payer; back at `CloseRequest` |
+| request, eight queries | 8,992 | 0.023484000 | the same |
 | template buffer, a 16,391-byte template (the most) | 16,423 | 0.042618825 | the requester; back to the request's payer at `CloseRequest` |
 | request escrow (a Token-2022 account) | 165 | 0.000754475 | the same |
 | response buffer for a 16.5 kB response | 16,897 | 0.043839375 | the prover; back at `CloseBuffer` |
 | the builders' associated token account | 170 | 0.000767350 | once, by whoever creates it |
 
-**The owner funds**: 1.973 SOL in the fee payer for the deploy, of which 0.986495 stays locked in the program and
-0.986052 comes back when the buffer closes, plus about 0.002 SOL of fees and the priority fee; and for the public
+**The owner funds**: 2.144 SOL in the fee payer for the deploy, of which 1.072171 stays locked in the program and
+1.071728 comes back when the buffer closes, plus about 0.002 SOL of fees and the priority fee; and for the public
 seat 0.034 SOL locked (the seat, its attestation, one PCK CA, two CRLs, one TCB info, the QE identity: 34,494,700
 lamports) plus 0.027 SOL in flight while a collateral document is posted, plus transaction fees for every release
-and collateral refresh. Total locked about 1.021 SOL; about 2.04 SOL in hand on the day.
+and collateral refresh. Total locked about 1.106 SOL; about 2.21 SOL in hand on the day.
 
 ### Priority fees
 

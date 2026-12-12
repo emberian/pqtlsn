@@ -9,11 +9,15 @@ use pqtlsn_sol_wire::account::request as rq;
 
 /// Ask the chain for a value from a web page, as your own prover: create the request naming a
 /// seat, run the session with that seat in this process, commit the response, wait for the seat's
-/// release, open it on-chain and print the answer; then settle and close the request.
+/// release, open it on-chain and print the answer; then settle and close the request. The session
+/// is prepared with the first seat (a daemon the profile dials) while the request is created, and
+/// bound to it once it exists; a seat that prepares no session for this prover's key refuses that,
+/// and the session runs after the creation.
 ///
 /// The whole HTTP response becomes public on-chain when the seat releases: ask only for a page
-/// that carries nothing you would not publish. The server's name and key and the request's
-/// template are taken from the URL and the server itself.
+/// that carries nothing you would not publish; or seal it to a recipient (`--sealed-to`), and the
+/// program never reads it. The server's name and key and the request's template are taken from
+/// the URL and the server itself.
 #[derive(clap::Args)]
 pub struct Args {
     /// The `https://` URL to fetch; or several on one server (up to 32), asked in one session one
@@ -58,6 +62,12 @@ pub struct Args {
     /// it later with `pqtlsn-sol request close`.
     #[arg(long)]
     pub keep: bool,
+    /// Seal the answer to this recipient (a Solana address): the pad goes on-chain sealed to its
+    /// key, the program checks the seat's release and never reads the response, and only the
+    /// recipient reads it (`pqtlsn-sol unseal`). If it is this profile's key, `ask` unseals at
+    /// once; otherwise the request is settled and kept, its buffer left for the recipient.
+    #[arg(long, value_parser = |s: &str| crate::net::addr("--sealed-to", s), conflicts_with = "existing")]
+    pub sealed_to: Option<[u8; 32]>,
 }
 
 fn parse_spki(s: &str) -> Result<[u8; 32], String> {
@@ -84,7 +94,16 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         check: a.check.map(super::request::Check::policy),
         spki_sha256: a.spki,
         template,
+        // An existing request's answer is its account's.
+        sealed_to: match &existing {
+            Some((_, d)) if d[rq::ANSWER] == rq::ANSWER_SEALED => Some(key_at(d, rq::RECIPIENT)),
+            Some(_) => None,
+            None => a.sealed_to,
+        },
     };
+    if let Some(r) = &q.sealed_to {
+        answer::check_sealed_to(r, false)?;
+    }
     // Before anything is signed: the request's template is one the seats take (and, for an
     // existing request, the one it names), and this prover can reach one of its seats.
     q.template()?;
@@ -92,7 +111,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         let first = a.seats.first().cloned().unwrap_or_else(|| b58(&q.seats[0]));
         return Err(answer::tab_route(&first, !a.redact_headers.is_empty()));
     }
-    ctx.confirm(answer::PUBLIC_RESPONSE)?;
+    ctx.confirm(q.confirmation())?;
     // A new request's session is prepared with its first seat while the request is created: its
     // links, base OTs, preprocessing and key share need no request.
     let warm = if existing.is_none() { crate::warm::prepare_ahead(&ctx, &q, a.engine.engine(), out) } else { None };
@@ -119,16 +138,39 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     for (k, v) in ans.json().as_object().into_iter().flatten() {
         out.set(k, v.clone());
     }
+    // A sealed answer: concluded by the release, never opened. Its recipient reads it from the
+    // request and its buffer, before anyone closes them: at once if that is this key.
+    let sealed = ans.state == rq::SEALED;
+    let me = ctx.keypair()?;
+    let unsealed = match q.sealed_to {
+        Some(r) if sealed && r == me.address() => {
+            let u = super::unseal::unseal_at(&ctx, &req, &me.seed())?;
+            super::unseal::print(&req, &u, out);
+            true
+        }
+        Some(r) if sealed => {
+            out.note(format!(
+                "request {} is sealed to {}: it reads it with `pqtlsn-sol unseal {} --keypair <its keypair>` while the request's buffer exists (anyone may close it once the request is settled); kept, not closed",
+                b58(&req),
+                b58(&r),
+                b58(&req)
+            ));
+            false
+        }
+        _ => false,
+    };
+    // A sealed answer for another recipient is settled and kept, so its buffer outlives `ask`.
+    let keep = a.keep || (sealed && !unsealed);
     // The requester's last steps: the seat is paid, the escrow's rest and the rents come back.
     let finished = if ans.finished {
         Ok(Vec::new())
-    } else if a.keep {
-        crate::finish::settle_as(&ctx, &ctx.keypair()?, &req, false, out)
+    } else if keep {
+        crate::finish::settle_as(&ctx, &me, &req, false, out)
     } else {
         crate::finish::finish(&ctx, &req, out)
     };
     let (settled, closed) = match &finished {
-        Ok(_) => (true, !a.keep),
+        Ok(_) => (true, !keep),
         Err(e) => {
             out.note(format!("not settled: {e}"));
             (false, false)
@@ -167,7 +209,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
                 b58(&req)
             ));
         }
-    } else if ans.value().is_none() {
+    } else if ans.value().is_none() && !sealed {
         return Err(format!("request {} ended {}: the response gave no value (`pqtlsn-sol show {}` says why)", b58(&req), ans.state_name, b58(&req)));
     }
     Ok(())
@@ -225,5 +267,9 @@ mod tests {
         assert!(parse(&["--request", &r, "--seat", "mine"]).is_err());
         assert!(parse(&["--request", "not-an-address"]).is_err());
         assert!(parse(&["--spki", "00"]).is_err());
+        let to = crate::out::b58(&[7; 32]);
+        assert_eq!(parse(&["--sealed-to", &to]).unwrap().sealed_to, Some([7; 32]));
+        assert!(parse(&["--sealed-to", &to, "--request", &r]).is_err(), "an existing request's answer is its account's");
+        assert!(parse(&["--sealed-to", "nope"]).is_err());
     }
 }

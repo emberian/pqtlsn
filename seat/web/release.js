@@ -10,7 +10,9 @@ import { cat, key, le } from "./explorer/codec.js";
 import { COMPUTE_BUDGET } from "./solana.js";
 
 /** Request account offsets (`account::request`) and its query limit. */
-export const REQUEST = { N_QUERIES: 15, BUFFER: 408, MAX_QUERIES: 8 };
+export const REQUEST = { N_QUERIES: 15, BUFFER: 408, SUITE: 1102, MAX_QUERIES: 8 };
+/** `request::SUITE_AES_128_GCM`, `request::SUITE_CHACHA20_POLY1305`. */
+export const SUITE = { AES_128_GCM: 1, CHACHA20_POLY1305: 3 };
 /** `ix::RELEASE` and `ix::OPEN`, and `ix::RELEASE_LEN` (tag, masked secret, release token). */
 export const RELEASE = 49;
 export const OPEN = 25;
@@ -30,10 +32,18 @@ export function releaseAlone(release) {
   return [price(), release];
 }
 
-/** `ix::open_budget_after_release`: the bytes an Open opens beside the release's compute units. */
-export function openAfterRelease(nQueries) {
+/** `ix::opener_cu`: a ciphertext byte's compute units under the committed suite, and the opener's
+ *  units once a transaction. */
+export function openerCu(suite) {
+  return suite === SUITE.AES_128_GCM ? [96, 1830] : [72, 0];
+}
+
+/** `ix::open_budget_after_release`: the bytes an Open opens beside the release's compute units,
+ *  for a request of `nQueries` queries whose session ran `suite` (its SUITE byte). */
+export function openAfterRelease(nQueries, suite) {
   const n = Math.min(Math.max(nQueries, 1), REQUEST.MAX_QUERIES);
-  return Math.floor((OPEN_BUDGET * 89 - RELEASE_ROOM) / (72 + 17 * n)) & ~63;
+  const [perByte, fixed] = openerCu(suite);
+  return Math.floor((OPEN_BUDGET * 89 - RELEASE_ROOM - fixed) / (perByte + 17 * n)) & ~63;
 }
 
 /**
@@ -44,7 +54,7 @@ export function openAfterRelease(nQueries) {
  */
 export function releaseAndOpen(release, payer, request, account) {
   if (release.data.length !== RELEASE_LEN || release.data[0] !== RELEASE) return null;
-  if (!account || account.length < REQUEST.BUFFER + 32) return null;
+  if (!account || account.length <= REQUEST.SUITE) return null;
   const buffer = account.subarray(REQUEST.BUFFER, REQUEST.BUFFER + 32);
   if (buffer.every((b) => b === 0)) return null;
   const open = {
@@ -54,7 +64,7 @@ export function releaseAndOpen(release, payer, request, account) {
       { key: request, signer: false, writable: true },
       { key: buffer.slice(), signer: false, writable: false },
     ],
-    data: cat(Uint8Array.of(OPEN), le(openAfterRelease(account[REQUEST.N_QUERIES]), 4)),
+    data: cat(Uint8Array.of(OPEN), le(openAfterRelease(account[REQUEST.N_QUERIES], account[REQUEST.SUITE]), 4)),
   };
   return [price(), release, open];
 }

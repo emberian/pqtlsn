@@ -47,7 +47,14 @@ fn self_request(requester: [u8; 32]) -> Vec<u8> {
 fn dial_for(host: &relay_host::Host, dir: &std::path::Path, key: &Keypair) -> RelayDial {
     let reg = dir.join("relay.hex");
     std::fs::write(&reg, format!("{}\n", host.registration)).unwrap();
-    RelayDial { at: host.provers.to_string(), registration: reg, pairing: None, fragment_out: None, wait: Duration::from_secs(30), vouch: Some(vouch(key, REQUEST)) }
+    RelayDial {
+        at: host.provers.to_string(),
+        registration: reg,
+        pairing: None,
+        fragment_out: None,
+        wait: Duration::from_secs(30),
+        vouch: Some(vouch(key, REQUEST)),
+    }
 }
 
 #[test]

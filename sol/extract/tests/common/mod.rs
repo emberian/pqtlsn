@@ -171,7 +171,11 @@ pub fn split_check(q: &Query, resp: &[u8]) {
                         line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") && matches!(line.last(), Some(b' ' | b'\t'))
                     });
                     let whole = pqtlsn_tls::http::completeness(&resp[..n], "GET");
-                    assert!(cl_ows || matches!(whole, Ok(pqtlsn_tls::http::Completeness::Complete)), "the splitter's message is not whole ({whole:?}): {}", ctx());
+                    assert!(
+                        cl_ows || matches!(whole, Ok(pqtlsn_tls::http::Completeness::Complete)),
+                        "the splitter's message is not whole ({whole:?}): {}",
+                        ctx()
+                    );
                     tally(|t| t.framed_past_content += 1);
                 }
                 (None, Some(_)) => tally(|t| t.refused_after_content += 1),

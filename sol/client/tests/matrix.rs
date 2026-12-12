@@ -77,6 +77,16 @@ const REQUEST: &[u8] = b"GET /v1/price?symbol=DREGG HTTP/1.1\r\nHost: notary.tes
 /// A pool request: a stranger sends it, so nothing in it is private.
 const POOL_REQUEST: &[u8] = b"GET /v1/price?symbol=DREGG HTTP/1.1\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
 
+/// A sealed request's recipient: an ordinary Solana key pair (its seed fixed, so a run can open the
+/// box with it), named by its Ed25519 public key.
+fn recipient() -> Keypair {
+    Keypair::new_from_array([0x5e; 32])
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
 fn bearer(text: &[u8]) -> std::ops::Range<usize> {
     let at = text.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
     at..at + 32
@@ -161,6 +171,8 @@ struct World {
     nonce: u64,
     /// Every transaction sent, by label: a refusal is asserted to have sent none.
     sent: Vec<String>,
+    /// Every instruction's data sent, for the runs that assert a secret was never posted.
+    tx_data: Vec<Vec<u8>>,
     /// Why the last chain call of the session failed, for the report.
     errors: Vec<String>,
 }
@@ -214,6 +226,7 @@ impl World {
             v1,
             nonce: 0,
             sent: Vec::new(),
+            tx_data: Vec::new(),
             errors: Vec::new(),
         };
         let o = w.seat_owner.insecure_clone();
@@ -237,6 +250,7 @@ impl World {
             legacy_tx(&all, payer, extra, self.svm.latest_blockhash())
         };
         self.sent.push(label.to_string());
+        self.tx_data.extend(ixs.iter().map(|i| i.data.clone()));
         self.svm.send_transaction(tx).map(|_| ()).map_err(|e| format!("{label}: {:?} {}", e.err, e.meta.logs.join("\n")))
     }
 
@@ -280,10 +294,12 @@ impl World {
             prover_pay: r.prover_pay as u8,
             check: r.check as u8,
             engines: r.engines as u8,
+            answer: r.answer as u8,
+            recipient: if r.answer == policy::Answer::Sealed { recipient().pubkey() } else { [0; 32] },
             n_requests: 1,
             max_response_records: 0,
             max_response_bytes: 0,
-            prover: [0; 32],
+            provers: &[],
             spki_sha256: spki,
             server_name: support::HOST.as_bytes(),
             template: pqtlsn_tls::request::template_digest(&encoded),
@@ -387,8 +403,7 @@ impl Committer for Chain {
             statement: s.statement,
             endorsement: s.endorsement,
             records: &buf,
-            pad: s.pad,
-            salt: s.salt,
+            opening: s.opening,
             bond: w.bond(&s.request, &kp.address()),
         };
         let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + s.endorsement.len() + buf.len());
@@ -451,7 +466,7 @@ fn config(s: &table::Session, f: &Fixture, context: [u8; 32]) -> Config {
         table::Engine::Asymmetric => Engine::Asymmetric,
         table::Engine::Resumption => Engine::Resumption,
     };
-    cfg.release = table::Release::Deferred;
+    cfg.release = s.release;
     cfg.response_check = ResponseCheck::from_byte(s.check as u8).unwrap();
     cfg.context = context;
     assert_eq!(cfg.axes(), *s, "the configuration is the combination's");
@@ -499,7 +514,11 @@ fn run(c: &Combination) -> Result<Ran, String> {
 
     // The session: the table's verdict first, by the functions the parties themselves call.
     let context = session_context(&chain.cluster(), &req, &submitter.pubkey(), &seat_address);
-    let cfg = config(&s, &f, context);
+    let mut cfg = config(&s, &f, context);
+    // The request's count of requests and response limits, as a prover's client runs them
+    // (`Registration::configure`): the seat admits only a session that runs exactly those.
+    let account = chain.account(&req).map_err(|e| e.to_string())?.ok_or("no request account")?;
+    pqtlsn_sol_seat::chain::Registration::read(&account).ok_or("not a request account")?.configure(&mut cfg);
     cfg.check().map_err(|e| format!("Config::check refused a supported combination: {e}"))?;
     let journal = std::env::temp_dir().join(format!("pqtlsn-matrix-{}-{}.journal", std::process::id(), base58(&unique())));
     // A session bound by a message starts for no request, no server and no check: its bind gives
@@ -542,7 +561,9 @@ fn run(c: &Combination) -> Result<Ran, String> {
         // the request's first record, then the bind, where the seat admits the request account.
         use pqtlsn_tls::request::{encode_template, redact, template_digest};
         session.prepare_ahead().map_err(|e| format!("prepare ahead: {e}"))?;
-        session.garble_request(support::HOST, &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)]).map_err(|e| format!("garble-request: {e}"))?;
+        session
+            .garble_request(support::HOST, &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)])
+            .map_err(|e| format!("garble-request: {e}"))?;
         // Creating the request is the client's (a pool request's template buffer writes, then
         // CreateRequest); the prepared session itself sends nothing before its bind.
         if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request" && l != "write_template") || session.bound() {
@@ -564,7 +585,13 @@ fn run(c: &Combination) -> Result<Ran, String> {
     } else {
         session.prepare().map_err(|e| format!("prepare: {e}"))?;
     }
-    let (n, seen) = support::run_shaped(&mut session, pki, ServerFault::None, ServerShape::Bytes(RESPONSE), &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)]);
+    let (n, seen) = support::run_shaped(
+        &mut session,
+        pki,
+        ServerFault::None,
+        ServerShape::Bytes(RESPONSE),
+        &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)],
+    );
     let _ = std::fs::remove_file(&journal);
     let n = n.map_err(|e| format!("the session: {e}; chain: {:?}", chain.w.lock().unwrap().errors))?;
     // The server received the request asked, whoever sealed its tail, after one client
@@ -590,6 +617,10 @@ fn run(c: &Combination) -> Result<Ran, String> {
 
     let mut w = chain.w.lock().unwrap();
     let d = w.data(&req);
+    if r.answer == policy::Answer::Sealed {
+        drop(w);
+        return sealed_end(&chain, &req, &r, &n, digest, before);
+    }
     // The session ends with the seat's release of the masked secret on-chain (then anyone opens).
     if d[rq::STATE] != rq::RELEASED || d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32] != digest {
         return Err(format!("after the session the request is in state {} (RELEASED expected) or holds another statement", d[rq::STATE]));
@@ -604,7 +635,9 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let close = w.ix.close_seat(o.pubkey(), w.seat);
     w.send("close_seat", &[close], &o, &[])?;
     drop(w);
-    pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req).map_err(|e| format!("the receipt does not verify after its seat closed: {e}"))?;
+    pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req)
+        .map_err(|e| format!("the receipt does not verify after its seat closed: {e}"))?;
+    let mut w = chain.w.lock().unwrap();
     // Anyone opens.
     let payer = w.payer.insecure_clone();
     for _ in 0..64 {
@@ -613,7 +646,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
             break;
         }
         let buffer: Address = d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap();
-        let open = w.ix.open(payer.pubkey(), req, &d, buffer, pqtlsn_sol_client::open_budget(usize::from(d[rq::N_QUERIES])));
+        let open = w.ix.open(payer.pubkey(), req, &d, buffer, pqtlsn_sol_client::open_budget(d[rq::SUITE], usize::from(d[rq::N_QUERIES])));
         w.send("open", &[open], &payer, &[])?;
     }
     // The consumer's read: a FULFILLED request of this program, the policy it asked for, the
@@ -653,6 +686,68 @@ fn run(c: &Combination) -> Result<Ran, String> {
         return Err("the request account is still there after its close".into());
     }
     Ok(Ran { answer, paid })
+}
+
+/// The rest of a sealed request's run, after its session: the seat's release concluded it SEALED
+/// (no `Open`), no consumer reads an answer, the recipient's key opens the sealed pad and nobody
+/// else's, the pad xor the released masked secret opens the SATS commitment to the secret the
+/// response opens under, the pad and the secret are in no account and no transaction, `Settle`
+/// pays the seat at once, and the closes.
+fn sealed_end(chain: &Arc<Chain>, req: &Address, r: &Request, n: &pqtlsn_mpc::Notarized, digest: [u8; 32], before: [u64; 3]) -> Result<Ran, String> {
+    let mut w = chain.w.lock().unwrap();
+    let d = w.data(req);
+    if d[rq::STATE] != rq::SEALED || d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32] != digest {
+        return Err(format!("after the session the request is in state {} (SEALED expected) or holds another statement", d[rq::STATE]));
+    }
+    if w.posted("release") != 1 || w.posted("open") != 0 {
+        return Err(format!("the session sent {:?}", w.sent));
+    }
+    if account::answer(&d).is_some() {
+        return Err("a consumer reads an answer from a sealed request".into());
+    }
+    let arr = |o: usize| -> [u8; 32] { d[o..o + 32].try_into().unwrap() };
+    let instance = u64::from_le_bytes(d[rq::CREATED_SLOT..rq::CREATED_SLOT + 8].try_into().unwrap());
+    let boxed = &d[rq::SEALED_PAD..rq::SEALED_PAD + rq::SEALED_PAD_LEN];
+    let open_with = |seed: &[u8; 32]| pqtlsn_sol_seat::chain::open_sealed_pad(&w.program, req, instance, seed, &arr(rq::STATEMENT_DIGEST), boxed);
+    let seed = |k: &Keypair| -> [u8; 32] { k.to_bytes()[..32].try_into().unwrap() };
+    let pad = open_with(&seed(&recipient())).ok_or("the recipient does not open the sealed pad")?;
+    for other in [&w.requester, &w.payer, &w.seat_owner] {
+        if open_with(&seed(other)).is_some() {
+            return Err("another key opens the sealed pad".into());
+        }
+    }
+    let secret = pqtlsn_sol_wire::release::open(&pqtlsn_crypto::keccak::Keccak256, &arr(rq::MASKED), &pad, &arr(rq::SATS_COMMIT))
+        .ok_or("the sealed pad xor the released masked secret does not open the SATS commitment")?;
+    if secret[..] != n.release.server_application_traffic_secret[..] {
+        return Err("the unsealed secret is not the session's".into());
+    }
+    let buffer: Address = arr(rq::BUFFER);
+    let records = w.data(&buffer);
+    for (what, bytes) in [("request account", &d), ("buffer", &records)] {
+        if contains(bytes, &pad) || contains(bytes, &secret) {
+            return Err(format!("the pad or the secret is in the {what}"));
+        }
+    }
+    if w.tx_data.iter().any(|t| contains(t, &pad) || contains(t, &secret)) {
+        return Err("the pad or the secret is in a transaction".into());
+    }
+    let payer = w.payer.insecure_clone();
+    let settle = w.ix.settle(*req, w.seat, w.prover_token, w.requester_token, w.seat_token);
+    w.send("settle", &[settle], &payer, &[])?;
+    let after = [w.balance(&w.prover_token), w.balance(&w.seat_token), w.balance(&w.requester_token)];
+    let paid = [after[0] - before[0], after[1] - before[1], after[2].saturating_sub(before[2])];
+    if paid[0] != 0 || paid[1] != SEAT_FEE || w.balance(&w.builder_token) != rq::builder_share(SEAT_FEE) {
+        return Err(format!("settlement paid prover {} seat {}", paid[0], paid[1]));
+    }
+    let q = w.requester.insecure_clone();
+    let d = w.data(req);
+    let close = w.ix.close_settled(q.pubkey(), *req, &d, w.requester_token).ok_or("no close")?;
+    w.send("close", &close, &q, &[])?;
+    if !w.data(req).is_empty() {
+        return Err("the request account is still there after its close".into());
+    }
+    let _ = r;
+    Ok(Ran { answer: b"(sealed)".to_vec(), paid })
 }
 
 /// One refused combination: refused where the table says, by the function that party calls, with
@@ -768,10 +863,10 @@ fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>,
                 seats,
                 threshold,
                 transcript_id: [0x52; 32],
-                release: if s.release == table::Release::Deferred {
-                    Release::Deferred { pad_commit: [0x55; 32] }
-                } else {
-                    Release::Relayed { resp_commit: [0x57; 32] }
+                release: match s.release {
+                    table::Release::Deferred => Release::Deferred { pad_commit: [0x55; 32] },
+                    table::Release::Sealed => Release::Sealed { masked_commit: [0x55; 32] },
+                    table::Release::Relayed => Release::Relayed { resp_commit: [0x57; 32] },
                 },
             })
         }
@@ -814,8 +909,11 @@ fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>,
         statement: &st,
         endorsement: &endorsement,
         records: &[0; 64],
-        pad: [0; 32],
-        salt: [0; 32],
+        opening: if r.answer == policy::Answer::Sealed {
+            pqtlsn_sol_seat::commit::Opening::Sealed { sealed_pad: [0; rq::SEALED_PAD_LEN] }
+        } else {
+            pqtlsn_sol_seat::commit::Opening::Posted { pad: [0; 32], salt: [0; 32] }
+        },
         bond: w.bond(&req, &p.pubkey()),
     };
     let mut ixs = c.create_buffer(rent).to_vec();
@@ -861,7 +959,7 @@ fn apply(cfg: &mut Config, s: &table::Session) {
 
 fn name(c: &Combination) -> String {
     let (r, s, d) = (&c.request, &c.session, &c.deployment);
-    let r = format!("{}/{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name(), r.engines.name());
+    let r = format!("{}/{}/{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name(), r.engines.name(), r.answer.name());
     format!(
         "{r} | {} {} {} {} {} conn={} {} check={} bind={} | {} {} {}",
         s.engine.name(),

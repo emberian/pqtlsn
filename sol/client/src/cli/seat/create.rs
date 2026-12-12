@@ -4,7 +4,7 @@ use crate::ctx::{Ctx, Global};
 use crate::out::{b58, parse_dregg, Out};
 use crate::profile::{self, Res};
 use crate::seat_host::{keys_dir, Keys, LINK_SEED, RELEASE_SEED};
-use pqtlsn_cli::daemon::{Config, EngineName, Limits, PerProver};
+use pqtlsn_cli::daemon::{Config, EngineName, Limits, PerProver, PreparedLimits};
 use pqtlsn_cli::notarize::EngineChoice;
 use pqtlsn_crypto::hex;
 
@@ -76,7 +76,9 @@ pub const STOCK_FAILURE_WINDOW_S: u64 = 3_600;
 /// The daemon configuration `seat create` writes: listening on `listen`, serving `engines` and
 /// `servers` (`None`: the defaults), with the hello puzzle and a per-key failure budget on
 /// ([`STOCK_PUZZLE_BITS`], [`STOCK_FAILURES`]), so a stock seat bounds what provers that never
-/// commit cost it (each such session spends one of its key's endorsements).
+/// commit cost it (each such session spends one of its key's endorsements); and prepared sessions
+/// held for the provers the seat lists (`prover_accounts` in its entry), at the daemon's defaults
+/// (one at a time, for ten minutes), for no other key.
 #[must_use]
 pub fn stock_serve(listen: &str, engines: Option<Vec<EngineName>>, servers: Option<Vec<String>>) -> Config {
     Config {
@@ -91,6 +93,7 @@ pub fn stock_serve(listen: &str, engines: Option<Vec<EngineName>>, servers: Opti
         limits: Some(Limits {
             puzzle_bits: Some(STOCK_PUZZLE_BITS),
             per_prover: Some(PerProver { sessions: None, failures: Some(STOCK_FAILURES), window_s: Some(STOCK_FAILURE_WINDOW_S) }),
+            prepared: Some(PreparedLimits::default()),
             ..Limits::default()
         }),
         roster_file: None,
@@ -222,5 +225,11 @@ mod tests {
         assert_eq!(ledger.admit([1; 32], &budget, next), Err(&b"prover over its failure budget"[..]));
         assert!(ledger.admit([2; 32], &budget, next).is_ok(), "another key");
         assert!(ledger.admit([1; 32], &budget, t0 + budget.window + std::time::Duration::from_secs(1)).is_ok(), "the failures left the window");
+        // Prepared sessions at the daemon's defaults, for listed keys only (no puzzle of their own).
+        let p = built.limits.prepared.expect("prepared sessions held");
+        assert_eq!(
+            (p.per_key, p.max, p.ttl.as_secs(), p.puzzle_bits),
+            (pqtlsn_cli::daemon::PREPARED_PER_KEY, pqtlsn_cli::daemon::PREPARED_MAX, pqtlsn_cli::daemon::PREPARED_TTL_S, 0)
+        );
     }
 }

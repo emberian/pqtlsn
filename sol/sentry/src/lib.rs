@@ -993,7 +993,16 @@ pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, entries
             return Err(refuse::VALUE);
         }
     }
-    Ok(Batch { request, seat: ans.seat, counts_as, submitter, server_id: ans.server_id, requester: ans.requester, date: ans.date_unix, slot: ans.slot })
+    Ok(Batch {
+        request,
+        seat: ans.seat,
+        counts_as,
+        submitter,
+        server_id: ans.server_id,
+        requester: ans.requester,
+        date: ans.date_unix,
+        slot: ans.slot,
+    })
 }
 
 /// The range of list query `k` of a request's queries (`asked`, from its first on).

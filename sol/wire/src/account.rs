@@ -102,7 +102,9 @@ pub mod event {
         b[request::SEAT..request::SEAT + 32].copy_from_slice(&head[rq::SEAT..rq::SEAT + 32]);
         b[request::SUBMITTER..request::SUBMITTER + 32].copy_from_slice(&head[rq::SUBMITTER..rq::SUBMITTER + 32]);
         b[request::SLOT..request::SLOT + 8].copy_from_slice(&slot.to_le_bytes());
-        for (to, from) in [(request::STATEMENT_DIGEST, rq::STATEMENT_DIGEST), (request::RESP_COMMIT, rq::RESP_COMMIT), (request::SEAT_LINK_KEY, rq::SEAT_LINK_KEY)] {
+        for (to, from) in
+            [(request::STATEMENT_DIGEST, rq::STATEMENT_DIGEST), (request::RESP_COMMIT, rq::RESP_COMMIT), (request::SEAT_LINK_KEY, rq::SEAT_LINK_KEY)]
+        {
             b[to..to + 32].copy_from_slice(&head[from..from + 32]);
         }
         b[request::RESULT_KIND] = head[rq::RESULT_KIND];
@@ -408,6 +410,15 @@ pub mod request {
     /// back to the requester; the seat's fee to its owner (its release was honest work); in
     /// [`MODE_POOL`] the prover's bond ([`bond`]) to the requester.
     pub const FAULTED: u8 = 8;
+    /// A sealed answer ([`ANSWER_SEALED`]), concluded by the seat's release: its masked secret
+    /// opened the computation's commitment to it ([`MASKED_COMMIT`]) and is kept at [`MASKED`].
+    /// The program never reads the response: the prover sealed its pad to [`RECIPIENT`]
+    /// ([`SEALED_PAD`]), and only the recipient (or whoever it hands the pad to) opens the
+    /// committed records, off-chain, against [`SATS_COMMIT`]. Settles at once: the seat fee to the
+    /// seat's owner (its release was verified), the rest to the requester (a sealed answer is
+    /// self-proving: no prover fee, no bond). No consumer reads an answer from it
+    /// ([`super::answer`] is `None`).
+    pub const SEALED: u8 = 9;
 
     /// A state's name as the clients print it (`"?"` for a byte no state has).
     #[must_use]
@@ -421,6 +432,7 @@ pub mod request {
             NO_ANSWER => "NO_ANSWER",
             EXPIRED => "EXPIRED",
             FAULTED => "FAULTED",
+            SEALED => "SEALED",
             _ => "?",
         }
     }
@@ -650,7 +662,16 @@ pub mod request {
     /// How many provers a pool request lists ([`PROVERS`]), 0 to [`MAX_PROVERS`]; 0 in
     /// [`MODE_SELF`] (its requester commits).
     pub const N_PROVERS: usize = 682; // u8
-    // Bytes 683 to 705 are zero.
+    /// Who can read the answer, part of the request's policy, fixed at creation:
+    /// [`ANSWER_PUBLIC`] or [`ANSWER_SEALED`] ([`crate::policy::Answer`]).
+    pub const ANSWER: usize = 683; // u8
+    /// [`ANSWER`]: the prover posts its pad at `Commit`, and the program opens the response.
+    pub const ANSWER_PUBLIC: u8 = 0;
+    /// [`ANSWER`]: the prover seals its pad to [`RECIPIENT`] at `Commit` ([`SEALED_PAD`]); the
+    /// release is checked against [`MASKED_COMMIT`] and concludes [`SEALED`]. Self-proving only
+    /// ([`crate::policy::Rule::PoolSealed`]).
+    pub const ANSWER_SEALED: u8 = 1;
+    // Bytes 684 to 705 are zero.
     /// The serving seat's release lock ([`crate::release::lock`] of its release token), as its
     /// endorsement signed it, set at `Commit`; `Release` takes the token that opens it.
     pub const RELEASE_LOCK: usize = 706; // 32
@@ -747,9 +768,26 @@ pub mod request {
     /// the record closes once its seat is dead (`crate::attest::CLOSE_ATTESTATION`) and the
     /// request's answer stays accepted.
     pub const APPRAISAL: usize = 1264; // crate::attest::appraisal::LEN
+    /// A sealed request's recipient ([`ANSWER_SEALED`]), fixed at creation: an Ed25519 public key
+    /// (an ordinary Solana address), to whose Curve25519 form the prover seals its pad
+    /// ([`SEALED_PAD`]); zero for a public request.
+    pub const RECIPIENT: usize = APPRAISAL + crate::attest::appraisal::LEN; // 32
+    /// A sealed request's `Keccak-256("pqtlsn/masked" || masked)` from the statement
+    /// ([`pqtlsn_wire::statement::Release::Sealed`]), set at `Commit` (zeroed at `Reopen`):
+    /// `Release` takes the seat's masked secret only if it opens this.
+    pub const MASKED_COMMIT: usize = RECIPIENT + 32; // 32
+    /// A sealed request's released masked secret `SATS_0 xor pad`, set by `Release`: with the pad
+    /// from [`SEALED_PAD`] the recipient has `SATS_0`, and nobody else does.
+    pub const MASKED: usize = MASKED_COMMIT + 32; // 32
+    /// A sealed request's pad, sealed by the prover at `Commit` to [`RECIPIENT`]
+    /// ([`crate::release::sealed_pad_info`]; [`SEALED_PAD_LEN`] bytes: the ephemeral X25519 key,
+    /// the ciphertext and its tag); zeroed at `Reopen`. The program does not read it.
+    pub const SEALED_PAD: usize = MASKED + 32; // SEALED_PAD_LEN
+    /// Bytes of [`SEALED_PAD`]: HPKE's encapsulated key (32), the 32-byte pad and its tag (16).
+    pub const SEALED_PAD_LEN: usize = 80;
     /// The head is a multiple of 8 bytes, so the tail's opening state (`Extractor`) is 8-byte
     /// aligned in account data.
-    pub const HEAD_LEN: usize = APPRAISAL + crate::attest::appraisal::LEN;
+    pub const HEAD_LEN: usize = SEALED_PAD + SEALED_PAD_LEN;
 
     /// Most requests one session sends ([`N_REQUESTS`]).
     pub const MAX_REQUESTS: usize = pqtlsn_wire::records::MAX_REQUESTS;
@@ -1122,6 +1160,7 @@ impl Payout {
 /// | [`request::NO_ANSWER`] without it | requester | requester | prover |
 /// | [`request::FAULTED`] | requester | seat | requester |
 /// | [`request::RELEASED`], settled unopened | requester | seat | prover |
+/// | [`request::SEALED`] | requester | seat | prover |
 /// | [`request::EXPIRED`] | requester | requester | prover |
 ///
 /// [`request::OVER_LIMIT`] is an [`request::UNANSWERED`] outcome and pays as one. Each fee's
@@ -1142,8 +1181,7 @@ pub fn payout(data: &[u8], state: u8) -> Option<Payout> {
     // missing responses may be the prover's withheld requests, and paying the seat would charge
     // the requester for that.
     let incomplete = state == NO_ANSWER && u32_at(data, RESULT_CODE)? == INCOMPLETE;
-    let seat_paid =
-        state != EXPIRED && state != OPEN && state != COMMITTED && !incomplete && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
+    let seat_paid = state != EXPIRED && state != OPEN && state != COMMITTED && !incomplete && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
     let bond_back = if state == FAULTED { 0 } else { bond };
     let prover = (if prover_paid { f.prover } else { 0 }).checked_add(bond_back)?;
     let seat = if seat_paid { f.seat } else { 0 };
@@ -1455,9 +1493,18 @@ mod tests {
         r[request::RESULT_VALUE..request::RESULT_VALUE + 4].copy_from_slice(b"1234");
         let (b, len) = event::request_event(&r, event::CONCLUDED, &[9; 32], 77).unwrap();
         assert_eq!(len, ev::VALUE + 4);
-        assert_eq!((b[ev::KIND], b[ev::STATE], &b[ev::CODE..ev::CODE + 4], b[ev::RESPONSES]), (event::CONCLUDED, request::FULFILLED, &7u32.to_le_bytes()[..], 3));
-        assert_eq!((&b[ev::REQUEST..ev::REQUEST + 32], &b[ev::SEAT..ev::SEAT + 32], &b[ev::SUBMITTER..ev::SUBMITTER + 32]), (&[9u8; 32][..], &[5u8; 32][..], &[6u8; 32][..]));
-        assert_eq!((&b[ev::SLOT..ev::SLOT + 8], b[ev::RESULT_KIND], b[ev::RESULT_LEN], &b[ev::VALUE..len]), (&77u64.to_le_bytes()[..], 2, 4, &b"1234"[..]));
+        assert_eq!(
+            (b[ev::KIND], b[ev::STATE], &b[ev::CODE..ev::CODE + 4], b[ev::RESPONSES]),
+            (event::CONCLUDED, request::FULFILLED, &7u32.to_le_bytes()[..], 3)
+        );
+        assert_eq!(
+            (&b[ev::REQUEST..ev::REQUEST + 32], &b[ev::SEAT..ev::SEAT + 32], &b[ev::SUBMITTER..ev::SUBMITTER + 32]),
+            (&[9u8; 32][..], &[5u8; 32][..], &[6u8; 32][..])
+        );
+        assert_eq!(
+            (&b[ev::SLOT..ev::SLOT + 8], b[ev::RESULT_KIND], b[ev::RESULT_LEN], &b[ev::VALUE..len]),
+            (&77u64.to_le_bytes()[..], 2, 4, &b"1234"[..])
+        );
         r[request::RESULT_LEN] = 200;
         assert_eq!(event::request_event(&r, event::SETTLED, &[9; 32], 78).unwrap().1, ev::MAX_LEN, "a value is at most 128 bytes");
         assert!(event::request_event(&r[..request::HEAD_LEN - 1], event::SETTLED, &[9; 32], 78).is_none());
@@ -1640,7 +1687,7 @@ mod tests {
         // Which check bytes exist is the table's (`crate::policy::request`).
         use crate::policy::{request, Request};
         for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
-            assert_eq!(Request::of(MODE_SELF, SHAPE_JOINT, c, PAY_ON_ANSWER, ENGINES_ANY).map(|r| request(&r)), verdict, "check {c}");
+            assert_eq!(Request::of(MODE_SELF, SHAPE_JOINT, c, PAY_ON_ANSWER, ENGINES_ANY, ANSWER_PUBLIC).map(|r| request(&r)), verdict, "check {c}");
         }
         // A new state, after every state a reader knew.
         const { assert!(FAULTED > EXPIRED) };
@@ -1688,8 +1735,14 @@ mod tests {
         d[N_SEATS] = MAX_SEATS as u8 + 1;
         assert_eq!(seats(&d), None);
         const { assert!(SEATS + 32 * MAX_SEATS == URL && RELEASE_LOCK + 32 == BUILDER_WALLET && OPENED_SLOT + 8 == N_PROVERS) };
-        const { assert!(RESULT_VALUE + 128 == OPENED_SLOT && N_PROVERS + 24 == RELEASE_LOCK && BUFFER_LEN + 4 == RESULT_CODE && COMMIT_SLOT + 8 == PROVER_FEE) };
-        const { assert!(SEAT_LINK_KEY + 32 == PROVERS && PROVERS + 32 * MAX_PROVERS == HEAD_LEN) };
+        const {
+            assert!(
+                RESULT_VALUE + 128 == OPENED_SLOT && N_PROVERS + 24 == RELEASE_LOCK && BUFFER_LEN + 4 == RESULT_CODE && COMMIT_SLOT + 8 == PROVER_FEE
+            )
+        };
+        const { assert!(SEAT_LINK_KEY + 32 == PROVERS && PROVERS + 32 * MAX_PROVERS == APPRAISAL) };
+        const { assert!(MASKED_COMMIT == RECIPIENT + 32 && MASKED == MASKED_COMMIT + 32 && SEALED_PAD + SEALED_PAD_LEN == HEAD_LEN && HEAD_LEN % 8 == 0) };
+        const { assert!(SEALED_PAD_LEN == crate::release::MASKED_LEN + 48 && ANSWER == N_PROVERS + 1) };
     }
 
     /// Who may commit a request, at which slot ([`super::request::may_commit`]): the rule `Commit`

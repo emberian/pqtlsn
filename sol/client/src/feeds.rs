@@ -124,8 +124,8 @@ impl FeedsIx {
         self.ix(vec![ws(payer), w(self.topic(t)), r(crate::SYSTEM)], d)
     }
 
-    /// `Record` the reading `request` (of `seat`, whose attestation account is read beside it) into
-    /// its Latest, paying the bounty of each `(sponsorship, vault)` to `keeper_token`, the
+    /// `Record` the reading `request` (of `seat`, an attested one by the appraisal `Commit` copied
+    /// into the request) into its Latest, paying the bounty of each `(sponsorship, vault)` to `keeper_token`, the
     /// requester's DREGG account.
     #[must_use]
     pub fn record(
@@ -142,7 +142,6 @@ impl FeedsIx {
             w(topic),
             w(self.latest(&topic, &seat)),
             r(request),
-            r(crate::attest::attestation_address(&self.base, &seat)),
             w(keeper_token),
             r(self.mint),
             r(crate::TOKEN_2022),
@@ -187,7 +186,7 @@ impl FeedsIx {
         d.extend(amount.to_le_bytes());
         if !ix::Sponsor::parse(&d[1..]).is_some_and(|x| x.slots_ok()) {
             return Err(format!(
-                "the slots are refused: 1 to {} slots, at most one per pinned seat each listed, rate and cap above 0, and with no measurement listed at most the seats listed",
+                "the slots are refused: 1 to {} slots, at most one per pinned seat each listed, rate and cap above 0, and with no image listed at most the seats listed",
                 pqtlsn_feeds_read::MAX_SLOTS
             ));
         }
@@ -283,10 +282,10 @@ impl FeedsIx {
         self.ix(vec![ws(creator), w(self.tally(&creator, &topic, terms)), w(topic), r(crate::SYSTEM)], d)
     }
 
-    /// `Attest` the reading `request` (of `seat`, whose attestation account is read beside it).
+    /// `Attest` the reading `request` (an attested seat by the appraisal `Commit` copied into it).
     #[must_use]
-    pub fn attest(&self, payer: Address, tally: Address, topic: Address, request: Address, seat: Address) -> Instruction {
-        self.ix(vec![rs(payer), w(tally), r(topic), r(request), r(crate::attest::attestation_address(&self.base, &seat))], vec![ix::ATTEST])
+    pub fn attest(&self, payer: Address, tally: Address, topic: Address, request: Address) -> Instruction {
+        self.ix(vec![rs(payer), w(tally), r(topic), r(request)], vec![ix::ATTEST])
     }
 
     #[must_use]

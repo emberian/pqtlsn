@@ -25,12 +25,13 @@ export async function readSentry(rpc, program, S) {
 
 
 /** A stored reading: its request, the seat that served it (and, if that seat is attested, the
- *  measurement and Intel appraisal its record named when the reading was recorded), its prover
- *  (the request's submitter), the values. */
+ *  appraisal its answer was committed under: its image, its platform, its machine (the SHA-256 of
+ *  its PPID, what a seat accepted by its image counts as), all hex, and Intel's TCB status,
+ *  evaluation number and date), its prover (the request's submitter), the values. */
 export function readingOf(b, S) {
   const r = decode(S.reading, b);
   if (isZero(b.subarray(0, S.reading.len))) return null;
-  const attested = r.attested === 1 ? { measurement: hex(r.measurement), status: r.status, tcbEval: r.tcb_eval, tcbDate: i64(r.tcb_date) } : null;
+  const attested = r.attested === 1 ? { image: hex(r.image), platform: hex(r.platform), machine: hex(r.ppid_hash), status: r.status, tcbEval: r.tcb_eval, tcbDate: i64(r.tcb_date) } : null;
   return { request: addr(r.request), seat: addr(r.seat), prover: addr(r.submitter), attested, serverId: hex(r.server_id), checksum: hex(r.checksum), created: r.created, date: r.date, slot: r.slot, yanked: r.yanked === 1 };
 }
 
@@ -54,7 +55,7 @@ export function sentryOf(d, S) {
     source: s.SOURCE === S.consts.SOURCE_CRATES_IO ? "crates.io" : s.SOURCE === S.consts.SOURCE_OSV ? "OSV" : `source ${s.SOURCE}`,
     name: ascii(d.subarray(nameAt, idsAt)),
     spkis: Array.from({ length: s.N_KEYS }, (_, i) => hex(d.subarray(spkisAt + 32 * i, spkisAt + 32 * i + 32))),
-    seats: lists.seats, measurements: lists.measurements, provers: lists.provers, floors: lists.floors,
+    seats: lists.seats, images: lists.images, platforms: lists.platforms, provers: lists.provers, floors: lists.floors,
   };
 }
 

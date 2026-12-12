@@ -210,7 +210,7 @@ before any request exists and holds it, so a request it takes runs from its hand
 sessions        = 1         # held per seat and per count of requests; 0: none
 ttl_s           = 0         # the longest one is held; 0: the seat's own limit, less 30 s
 max_mb          = 4096      # memory of the held and preparing sessions together (each its session's booking)
-max_request_len = 1024      # the longest request record a held session covers; a longer one runs cold
+max_request_len = 768       # the longest request record a held session covers; a longer one runs cold
 requests        = [1]       # the counts of requests it prepares for
 group           = "hybrid"  # its key shares' group: hybrid (X25519MLKEM768), pure (MLKEM1024), mlkem768
 ```
@@ -272,11 +272,11 @@ kept secret without binding anything, for a page that carries them (the escrow p
 it: its ticket admits a link, not a session, since the session runs only with the link whose far end proves the
 seat account's link key.
 
-It serves through the endpoint a pool request that **names this prover** (`--prover`) and lists no seat the
+It serves through the endpoint a pool request that **lists this prover** (`--prover`) and lists no seat the
 profile has an entry for: the tab's holder was given this prover's registration, and the first seat the request
 lists is the one it waits for. It waits `wait_s` for the link whose far end proves that seat's key; a link from
 another tab, or from anyone holding the registration, is refused at its hello and it waits on. A request open to
-any prover is not served through a tab (no tab dials an unnamed prover).
+any prover is not served through a tab (no tab dials a prover a request does not list).
 
 The requester: `pqtlsn-sol request create <URL> --pool --seat <the tab's seat account> --prover <the pool
 prover> --prover-fee <DREGG>` (or the escrow page's "A seat in a browser tab, served by a pool prover"). The tab's
@@ -365,7 +365,8 @@ under the authenticated engine the seat releases alone.
 
 **Who a relay serves.** Anyone, with nobody enrolled: a prover is admitted by proving, over the relay's fresh
 challenge, that its Solana key may commit an OPEN request of the program before the request's deadline (the
-requester of a self request; the named prover, or anyone, for a pool request), with at least the relay's
+requester of a self request; for a pool request a prover it lists, one after the first once the first's window
+has passed, or anyone if it lists none), with at least the relay's
 `--min-fees` of prover and seat fee escrowed. The relay reads the request account from its own RPC endpoints, and
 reads it again every 15 seconds while the session runs: the session is cut when the request closes or another key
 commits it. An operator who wants a closed circle gives `--provers FILE` instead (the provers' ML-DSA-87 pins,

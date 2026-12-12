@@ -69,8 +69,9 @@ fn consts(v: &[(&str, u64)]) -> String {
 }
 
 /// A struct's fields found through its encoder: each `(name, type, encoding with that field set)`
-/// against the all-zero encoding; every byte must belong to exactly one field.
-fn derived(title: &str, base: &[u8], fields: Vec<(&str, &str, Vec<u8>)>) -> String {
+/// against the all-zero encoding; every byte must belong to exactly one field, or to a run of zero
+/// bytes the encoder always writes, named in `pads` by the field it follows (`(after, name)`).
+fn derived(title: &str, base: &[u8], fields: Vec<(&str, &str, Vec<u8>)>, pads: &[(&str, &str)]) -> String {
     let mut rows: Vec<(usize, usize, &str, &str)> = fields
         .iter()
         .map(|(n, t, e)| {
@@ -81,10 +82,19 @@ fn derived(title: &str, base: &[u8], fields: Vec<(&str, &str, Vec<u8>)>) -> Stri
         .collect();
     rows.sort_by_key(|r| r.0);
     let mut end = 0;
-    for (at, w, n, _) in &rows {
-        assert_eq!(*at, end, "{title}: {n} does not follow the field before it");
-        end = at + w;
+    let mut before = "";
+    let mut filled = Vec::with_capacity(rows.len());
+    for &(at, w, n, t) in &rows {
+        if at > end {
+            let pad = pads.iter().find(|(after, _)| *after == before).unwrap_or_else(|| panic!("{title}: {n} does not follow the field before it"));
+            assert!(base[end..at].iter().all(|&b| b == 0), "{title}: the bytes after {before} are not zero");
+            filled.push((end, at - end, pad.1, "zero"));
+        }
+        assert!(at >= end, "{title}: {n} overlaps the field before it");
+        filled.push((at, w, n, t));
+        (end, before) = (at + w, n);
     }
+    let rows = filled;
     // The last field may be narrower than its slot (a bool in a padded tail): the rest is unused.
     assert!(end <= base.len(), "{title}: fields run past the encoding");
     let f: Vec<String> = rows.iter().map(|(at, w, n, t)| format!("{{\"name\":{},\"at\":{at},\"len\":{w},\"ty\":{}}}", js(n), js(t))).collect();
@@ -120,13 +130,23 @@ fn sentry_tables() -> Vec<(String, String)> {
             ("date", "u64 (the server's Date, unix s)", reading(&|r| r.date = u64::MAX)),
             ("slot", "u64 (the request concluded)", reading(&|r| r.slot = u64::MAX)),
             ("yanked", "u8 (bool)", reading(&|r| r.yanked = true)),
-            ("attested", "u8 (1: the seat's attestation record named the five fields below when it was recorded)", reading(&|r| r.appraisal = None)),
+            (
+                "attested",
+                "u8 (1: the seat was attested; the fields below are the appraisal its answer was committed under)",
+                reading(&|r| r.appraisal = None),
+            ),
             ("status", "u8 (Intel TCB status: 0 UpToDate, 1 SWHardeningNeeded)", ap(&|a| a.status = 0xff)),
             ("tcb_eval", "u32 (Intel TCB evaluation number)", ap(&|a| a.tcb_eval = u32::MAX)),
             ("tcb_date", "i64 (TCB date, unix s)", ap(&|a| a.tcb_date = -1)),
-            ("measurement", "32 (what the attested seat runs)", ap(&|a| a.measurement = x)),
-            ("ppid_hash", "32 (the attested seat's platform: what it counts as where it was accepted by its measurement)", ap(&|a| a.ppid_hash = x)),
+            ("image", "32 (`binding::image`: what the seat image's build fixes)", ap(&|a| a.image = x)),
+            ("platform", "32 (`binding::platform`: the firmware, VM configuration and host TD settings it booted on)", ap(&|a| a.platform = x)),
+            (
+                "ppid_hash",
+                "32 (the attested seat's machine: SHA-256 of its PPID, what it counts as where it was accepted by its image)",
+                ap(&|a| a.ppid_hash = x),
+            ),
         ],
+        &[("status", "pad")],
     );
     let r = sentry::Reading::LEN;
     let reading_ty = "Reading";
@@ -134,7 +154,7 @@ fn sentry_tables() -> Vec<(String, String)> {
         (
             "sentry".into(),
             table(
-                "registry sentry (these fields, then NAME_LEN bytes of name at NAME, N_KEYS x 32 server ids, N_KEYS x 32 pinned keys (SHA-256 of each SPKI), then the accepted seats, measurements, floors and provers in the accept list's wire form, to the end)",
+                "registry sentry (these fields, then NAME_LEN bytes of name at NAME, N_KEYS x 32 server ids, N_KEYS x 32 pinned keys (SHA-256 of each SPKI), then the accepted seats, images, platforms, floors and provers in the accept list's wire form, to the end)",
                 &snt::MAGIC,
                 snt::NAME,
                 vec![
@@ -210,7 +230,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
         (
             "attestation".into(),
             table(
-                "lockfile attestation (head; then N_ENTRIES entries of the entry table, then HEAP_LEN bytes of names, then the accepted seats, measurements, floors and provers in the accept list's wire form, to the end)",
+                "lockfile attestation (head; then N_ENTRIES entries of the entry table, then HEAP_LEN bytes of names, then the accepted seats, images, platforms, floors and provers in the accept list's wire form, to the end)",
                 &L::MAGIC,
                 L::HEAD_LEN,
                 vec![
@@ -258,7 +278,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
         (
             "entry".into(),
             record(
-                "lockfile entry (at HEAD_LEN + index x (len + 32 x QUORUM)): these fields, then QUORUM x 32, what each counted seat counted as (a listed seat's address, an attested seat's platform PPID hash), COUNT of them set",
+                "lockfile entry (at HEAD_LEN + index x (len + 32 x QUORUM)): these fields, then QUORUM x 32, what each counted seat counted as (a listed seat's address, an attested seat's machine: its PPID hash), COUNT of them set",
                 E::COUNTED,
                 vec![
                     ("CHECKSUM", E::CHECKSUM, 32, "32 (SHA-256 of the .crate file)"),
@@ -315,7 +335,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("REQUESTER", 64, 32, "32 (address)"),
                     ("DATE", 96, 8, "u64 (unix s)"),
                     ("SLOT", 104, 8, "u64"),
-                    ("COUNTS_AS", 112, 32, "32 (the seat's address if listed, its platform PPID hash if attested)"),
+                    ("COUNTS_AS", 112, 32, "32 (the seat's address if listed, its machine (PPID hash) if attested)"),
                 ],
             ),
         ),
@@ -353,7 +373,7 @@ fn escrow_tables() -> Vec<(String, String)> {
         (
             "bet".into(),
             table(
-                "escrow bet, its fixed part: then KEYS (32 x N_KEYS), STRIKE (STRIKE_LEN), NAME (NAME_LEN) and the neutral lists in the accept wire form end the terms (TERMS to there never changes; TERMS_HASH is Keccak(TERMS_DOMAIN || those bytes)); with a measurement listed, ATT_LEN bytes follow: the platforms (PPID hashes) of the attested neutral seats for A (N_ATT_A used of MAX_NEUTRAL x 32), then for B",
+                "escrow bet, its fixed part: then KEYS (32 x N_KEYS), STRIKE (STRIKE_LEN), NAME (NAME_LEN) and the neutral lists in the accept wire form end the terms (TERMS to there never changes; TERMS_HASH is Keccak(TERMS_DOMAIN || those bytes)); with an image listed, ATT_LEN bytes follow: the machines (PPID hashes) of the attested neutral seats for A (N_ATT_A used of MAX_NEUTRAL x 32), then for B",
                 &B::MAGIC,
                 B::KEYS,
                 vec![

@@ -349,7 +349,7 @@ pub struct Attested {
     /// The test platform's file of TD registers and knobs (default its fw_cfg file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_td: Option<PathBuf>,
-    /// The seat key's lifetime in slots from boot.
+    /// The seat key's lifetime in slots from boot (default 17,280,000: at least 30 days).
     #[serde(default = "default_attested_expiry")]
     pub expiry_slots: u64,
 }
@@ -371,8 +371,11 @@ fn default_journal_dir() -> PathBuf {
     PathBuf::from("/var/lib/pqtlsn-seat")
 }
 
+/// An attested seat key's default lifetime: at least 30 days, slots counted at the fastest
+/// plausible slot (`pqtlsn_sol_wire::timing::lasting`), 17,280,000 (43 days at the 215 ms measured on
+/// mainnet-beta, 120 at the slowest 600 ms).
 const fn default_attested_expiry() -> u64 {
-    6_480_000
+    30 * pqtlsn_sol_wire::timing::DAY_SLOTS
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -426,7 +429,7 @@ pub struct Prover {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<ProverDirect>,
     /// The sessions it keeps prepared with its seats ahead of their requests.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ProverWarm::is_default")]
     pub warm: ProverWarm,
 }
 
@@ -494,6 +497,12 @@ impl Default for ProverWarm {
     }
 }
 
+impl ProverWarm {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The group of [`ProverWarm`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -524,8 +533,11 @@ const fn default_warm_max_mb() -> u64 {
     4096
 }
 
+/// A request record of up to 768 bytes (a GET with its headers): each byte of it costs a held
+/// session about 83 KiB at both ends, and at 768 a held session and three running ones fill the
+/// four places of the stock attested seat's memory.
 const fn default_warm_max_request_len() -> usize {
-    1024
+    768
 }
 
 fn default_warm_requests() -> Vec<u8> {

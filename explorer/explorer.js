@@ -2,7 +2,7 @@
 // words. Every DOM node is built with textContent (a server's bytes, a name in a request, a URL are
 // all someone else's), and nothing is fetched from another origin but the RPC endpoint.
 
-import { Layouts, STATEMENT_TABLES, hex, b58decode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key } from "./codec.js";
+import { Layouts, STATEMENT_TABLES, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key } from "./codec.js";
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
@@ -334,7 +334,10 @@ async function viewTx(out, sig) {
 function ixFields(d) {
   switch (d.name) {
     case "COMMIT": return [["statement digest", h("span", { class: "hash" }, hex(keccak256(d.statementBytes)), ` (Keccak-256 of its ${d.statementBytes.length} bytes)`)],
-      ["response commitment R", h("span", { class: "hash" }, hex(d.resp_commit))], ["pad", h("span", { class: "hash" }, hex(d.pad))], ["salt", h("span", { class: "hash" }, hex(d.salt))], ...statementRows(d.statement)];
+      ["response commitment R", h("span", { class: "hash" }, hex(d.resp_commit))],
+      ...(d.sealed ? [["sealed pad", h("span", { class: "hash" }, hex(d.sealed_pad)), h("span", { class: "dim" }, " (the prover's pad sealed to the request's recipient: only its key opens it; the program stores it unread)")]]
+        : [["pad", h("span", { class: "hash" }, hex(d.pad))], ["salt", h("span", { class: "hash" }, hex(d.salt))]]),
+      ...statementRows(d.statement)];
     case "WRITE": return [["offset", d.offset], ["bytes", d.bytes.length]];
     case "RELEASE": return [["masked secret", h("span", { class: "hash" }, hex(d.masked))], ["release token", h("span", { class: "hash" }, hex(d.token))]];
     case "OPEN": return [["budget", d.budget]];
@@ -343,7 +346,7 @@ function ixFields(d) {
   }
 }
 
-const KIND_WORDS = { 1: "shared handshake, relayed release", 2: "shared handshake, deferred release", 3: "partitioned resumption" };
+const KIND_WORDS = { 1: "shared handshake, relayed release", 2: "shared handshake, deferred release", 3: "partitioned resumption", 4: "shared handshake, sealed release" };
 const ENGINE_WORDS = { 1: "authenticated", 2: "asymmetric (garble-then-prove)" };
 
 /** The rows of a `pqtlsn/statement` (codec.js `statement`): the head every kind has, then the kind's part. */
@@ -355,7 +358,9 @@ function statementRows(s) {
     ["suite", `0x${s.suite.toString(16)}${s.suite >> 8 === 0x13 && SUITES[s.suite & 0xff] ? " " + SUITES[s.suite & 0xff].name : ""}`], ["group", `0x${s.group.toString(16)}`],
     ["time", when(Number(s.time_unix))], ["server id", h("span", { class: "hash" }, hex(s.server_id))], ["template", h("span", { class: "hash" }, hex(s.template))],
     ["secret commitment", h("span", { class: "hash" }, hex(s.sats_commit))],
-    ...(s.kind === k.SHARED_DEFERRED ? [["pad commitment", h("span", { class: "hash" }, hex(s.pad_commit))]] : [["response commitment", h("span", { class: "hash" }, hex(s.resp_commit))]]),
+    ...(s.kind === k.SHARED_DEFERRED ? [["pad commitment", h("span", { class: "hash" }, hex(s.pad_commit))]]
+      : s.kind === k.SHARED_SEALED ? [["masked-secret commitment", h("span", { class: "hash" }, hex(s.masked_commit)), h("span", { class: "dim" }, " (Keccak-256(\"pqtlsn/masked\" ‖ SATS_0 ⊕ pad), computed in the session: the seat's release is checked against it)")]]
+        : [["response commitment", h("span", { class: "hash" }, hex(s.resp_commit))]]),
     ...(s.kind === k.RESUMED ? [["notary position", s.position === ctx.L.L.statement_consts.POSITIONS.OFF_PATH ? "off the connection's path" : `${s.position}`]]
       : [["seats / threshold", `${s.seats} / ${s.threshold}`], ["engine", ENGINE_WORDS[s.engine] || `${s.engine}`], ["connection held by", s.binding === 0 ? "the prover" : `seat ${s.binding}`]]),
   ];
@@ -458,7 +463,18 @@ function combinationWords(H) {
   const row = combination(ctx.C, H);
   if (!row) return h("span", { class: "warn" }, "a policy the table of combinations does not have: no session serves it");
   if (row.refused) return h("span", { class: "warn" }, `refused by the table (${row.refused}): ${row.why}`);
-  return `${row.shape} request, check ${row.check}, engines ${row.allows}${row.default ? ` (the ${row.mode} default)` : ""}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
+  return `${row.shape} request, check ${row.check}, engines ${row.allows}${row.default ? ` (the ${row.mode} default)` : ""}, answer ${row.answer}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
+}
+
+/** The provers a pool request lists (32-byte keys) in words, as `request::commit_from` lets them
+ *  commit: the first at any slot before the deadline, the others from `from` (OPENED_SLOT +
+ *  PROVER_WINDOW_SLOTS); one listed, that prover's to the deadline; none, any prover's. */
+function proversWords(provers, from, opened) {
+  const why = h("span", { class: "dim" }, " (an application that accepts answers only from provers it lists checks the submitter against its list, so a request made for it lists provers it accepts)");
+  if (!provers.length) return [h("span", {}, "none listed: any prover may commit it, at any slot before the deadline")];
+  if (provers.length === 1) return [plainKey(provers[0]), " alone, at any slot before the deadline", why];
+  return [plainKey(provers[0]), " (first) at any slot; then ", provers.slice(1).map((b, i) => [i ? ", " : "", plainKey(b)]), " from ", slotWhen(from),
+    h("span", { class: "dim" }, ` (${opened} plus PROVER_WINDOW_SLOTS, ${ctx.L.L.request_consts.PROVER_WINDOW_SLOTS}: the first prover's window)`), why];
 }
 
 function requestFields(r, addr, resultsData) {
@@ -482,13 +498,15 @@ function requestFields(r, addr, resultsData) {
   const owed = (H.PROVER_FEE + H.SEAT_FEE + H.BUILDER_ON_PROVER + H.BUILDER_ON_SEAT);
   return h("div", {}, kv([
     ["state", h("b", {}, stateWords(H, L.L)), H.SETTLED ? h("span", { class: "dim" }, " · settled") : ""],
-    ["mode", H.MODE === M.SELF ? "self: the requester is its own prover" : "pool: any prover may commit it" + (isZero(H.PROVER) ? "" : " (one named prover)")],
+    ["mode", H.MODE === M.SELF ? "self: the requester is its own prover" : r.provers.length ? "pool: the provers it lists may commit it" : "pool: any prover may commit it"],
+    H.MODE === M.POOL ? ["provers", ...proversWords(r.provers, r.fallbacksFrom, H.ATTEMPT ? `the slot of its last Reopen (${H.OPENED_SLOT})` : `its creation's slot (${H.OPENED_SLOT})`)] : null,
     ["url", ascii(r.url) || "—"], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(H.SPKI_SHA256))], ["server id", h("span", { class: "hash" }, hex(H.SERVER_ID))],
     ["template", h("span", { class: "hash" }, hex(H.TEMPLATE)), H.MODE === M.POOL ? ` (${H.TEMPLATE_LEN} bytes in its template buffer, below)` : " (bytes not on-chain: a self request keeps its template)"],
     ["requester", plainKey(H.REQUESTER)], ["paid rent", plainKey(H.PAYER)], ["prover", plainKey(H.SUBMITTER)], ["serving seat", keyLink("seat", H.SEAT)],
     ["seats listed", r.seats.map((b, i) => [i ? ", " : "", keyLink("seat", b), r.struck.includes(b) ? h("span", { class: "bad" }, " (struck)") : ""]), r.seats.length > 1 ? h("span", { class: "dim" }, " (any one serves; an answer is as good as the weakest)") : "",
       r.struck.length ? h("span", { class: "dim" }, ` · a struck seat was silent after its endorsement of an earlier attempt, under the authenticated engine; no commitment naming it is taken here again${r.struck.length === r.seats.length ? ", and with every listed seat struck the request can only be settled, its amounts back" : ""}`) : ""],
     ["engines", H.ENGINES === L.L.engines.AUTHENTICATED_ONLY ? "the authenticated engine only: an asymmetric session is refused at the seat's hello and at Commit" : "any: the authenticated or the asymmetric engine"],
+    ["answer", H.ANSWER === L.L.answer.SEALED ? ["sealed to ", plainKey(H.RECIPIENT), h("span", { class: "dim" }, ": the prover seals its pad to this key's Curve25519 form at Commit, the seat's release is checked against the masked-secret commitment, and only this key reads the response")] : "public: the prover posts its pad and the program opens the response"],
     H.ATTEMPT ? ["attempt", `${H.ATTEMPT + 1}: ${H.ATTEMPT} earlier attempt${H.ATTEMPT === 1 ? " was" : "s were"} committed and reopened (below)`] : null,
     ["fees", `prover ${tokens(H.PROVER_FEE)}, seat ${tokens(H.SEAT_FEE)}`],
     ["builders' share", `${tokens(H.BUILDER_ON_PROVER)} with the prover's fee, ${tokens(H.BUILDER_ON_SEAT)} with the seat's (${L.L.request_consts.BUILDER_BPS / 100}% of each fee paid); escrowed in all ${tokens(owed)}`],
@@ -517,13 +535,15 @@ function createFields(c, g) {
   const prover = g.commit ? L.roles("COMMIT", g.commit.accounts).submitter : null;
   return h("div", {}, h("h3", {}, "As created (from CreateRequest), and who acted"), kv([
     ["server", ascii(d.server_name)], ["url", ascii(d.url)], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(d.spki_sha256))],
-    ["mode", d.mode === L.L.modes.SELF ? "self: the requester is its own prover" : "pool: any prover may commit it" + (isZero(d.prover) ? "" : " (one named prover)")],
+    ["mode", d.mode === L.L.modes.SELF ? "self: the requester is its own prover" : d.provers.length ? "pool: the provers it lists may commit it" : "pool: any prover may commit it"],
+    d.mode === L.L.modes.POOL ? ["provers", ...proversWords(d.provers, BigInt(c.slot) + BigInt(L.L.request_consts.PROVER_WINDOW_SLOTS), `its creation's slot (${c.slot}; a Reopen starts the window again)`)] : null,
     ["requester", h("span", { class: "addr" }, cr.requester || "—")], ["paid rent", h("span", { class: "addr" }, cr.payer || "—")],
     ["prover", prover ? h("span", { class: "addr" }, prover) : h("span", { class: "dim" }, "none committed")],
     ["serving seat", g.commit ? addrLink("seat", L.roles("COMMIT", g.commit.accounts).seat) : h("span", { class: "dim" }, "none: nothing committed")],
     ["seats listed", L.listedSeats(c.accounts, d).map((a, i) => [i ? ", " : "", addrLink("seat", a)])],
     ["fees", `prover ${tokens(d.prover_fee)}, seat ${tokens(d.seat_fee)}`], ["prover paid", d.prover_pay === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
     ["engines", d.engines === L.L.engines.AUTHENTICATED_ONLY ? "the authenticated engine only" : "any"],
+    ["answer", d.answer === L.L.answer.SEALED ? ["sealed to ", h("span", { class: "addr" }, b58encode(d.recipient))] : "public"],
     ["deadline", slotWhen(d.deadline_slot)],
     ["requests", `${d.n_requests}`], ["response limit", `${limitWords(d.max_response_records, L.L.request_consts.LARGEST_RECORDS, "records")}, ${limitWords(d.max_response_bytes, L.L.request_consts.MAX_BUFFER, "bytes")} of records`],
   ]), table(["#", "query"], d.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", {}, queryWords(qq))))));
@@ -616,6 +636,7 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
           r ? [". After that slot, before the deadline (", slotWhen(r.head.DEADLINE_SLOT), "), anyone may reopen the request for another attempt", asym ? "" : ", striking this seat from it"] : "", "."));
     return box;
   }
+  if (o.stage === "sealed") return sealedView(o, g, seatAddr, listed, endorsement, tx);
   const c = o.checks;
   box.append(trustLine(seatAddr, listed));
   box.append(h("ol", {},
@@ -695,6 +716,25 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
     h("div", { class: "dim" }, list ? `the stream of responses (${body.length} bytes of application data):` : `body (${body.length} bytes${http.decoded !== http.body ? ", de-chunked" : ""}):`), h("pre", {}, highlight(body, marks)));
   box.append(h("div", { class: "side" }, chainSide, serverSide));
   return box;
+}
+
+/** A sealed request's release: the checks that tie it to the statement the seat endorsed, as the
+ *  program made them at Release, and no plaintext: the pad that keys the records is sealed to the
+ *  recipient, and nothing here opens it. */
+function sealedView(o, g, seatAddr, listed, endorsement, tx) {
+  const c = o.checks, a = o.accountOk;
+  return h("div", {}, trustLine(seatAddr, listed), h("ol", {},
+    h("li", { class: "check" }, "The Commit (", tx(g.commit), ") carried the session's statement (kind 4, sealed release), committing to the server's secret, ", h("span", { class: "hash" }, hex(o.statement.sats_commit)),
+      ", and to the seat's masked secret, ", h("span", { class: "hash" }, hex(o.statement.masked_commit)), a ? [". Statement digest ", yes(a.stmt, "is the one the request account stores")] : "", "."),
+    endorsement(),
+    h("li", { class: "check" }, `Then ${o.buffer.records.length} bytes of TLS records${o.nRecords != null ? ` (${o.nRecords} records)` : ""}: R = Keccak-256(records) = `, h("span", { class: "hash" }, hex(c.R)), " ",
+      yes(c.rOk, "is the R the Commit carried"), a ? [" and ", yes(a.r, "the R the request account stores")] : "", "."),
+    h("li", { class: "check" }, "In the pad's place the Commit carried the pad sealed to ", o.recipient ? h("span", { class: "addr" }, b58encode(o.recipient)) : "the request's recipient", ": ",
+      h("span", { class: "hash" }, hex(o.sealedPad)), " (HPKE: X25519 to the recipient's Curve25519 key, HKDF-SHA256, ChaCha20-Poly1305). No pad is on-chain."),
+    h("li", { class: "check" }, "The seat released (", tx(g.release), ") its token ", h("span", { class: "hash" }, hex(g.release.d.token)), ": it ", yes(c.lockOk, "opens the lock its endorsement signed"),
+      "; and its masked secret ", h("span", { class: "hash" }, hex(g.release.d.masked)), ": Keccak-256(\"pqtlsn/masked\" ‖ masked) = ", h("span", { class: "hash" }, hex(c.maskedCommit)), " ",
+      yes(c.maskedOk, "opens the statement's masked-secret commitment, as the program checked before it concluded the request SEALED"), a ? [" ", yes(a.masked, "and is the masked secret the request account keeps")] : "", "."),
+  ), h("p", { class: "notice" }, "Sealed: the response is readable by the recipient alone. With the pad from the sealed box, masked ⊕ pad is the secret the statement commits to, and the recipient opens the records and runs the request's queries off-chain (pqtlsn-sol unseal). This page has no pad and decrypts nothing; the chain never read the response."));
 }
 
 /** The response limits the request declared and whether the committed records cross them (the

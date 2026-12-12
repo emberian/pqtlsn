@@ -25,7 +25,7 @@ use pqtlsn_sol_wire::attest::{self as wa, appraisal as ap, attestation as at};
 use pqtlsn_sol_wire::base58_32;
 
 /// The root every DCAP chain must end at, and its hash, which every attestation records
-/// (`attestation::ROOT`). A build with `attest-test-root` pins the test PKI's root instead: it
+/// (`appraisal::ROOT`). A build with `attest-test-root` pins the test PKI's root instead: it
 /// proves the plumbing, not a TEE (the test root's private key is in this repository).
 #[cfg(not(feature = "attest-test-root"))]
 const ROOT: [u8; 64] = pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY;

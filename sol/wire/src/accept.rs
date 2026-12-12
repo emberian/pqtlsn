@@ -47,12 +47,15 @@
 
 use crate::attest::{self, Attested};
 
-/// The most entries over the four lists. The bound is the transaction: the list an authority sends
-/// most often is the sentry's `SetTerms`, re-sent at every release and firmware roll, and with its
-/// largest other terms (eight pinned keys) and sixteen entries it is one legacy transaction
-/// (`sol/client`'s `max_lists_fit_one_legacy_transaction`). Instructions whose other terms are larger
-/// (an escrow bet's) take a v1 transaction, which every cluster the programs run on has.
-pub const MAX_LISTED: usize = 16;
+/// The most entries over the four lists: the most at which the list-changing instructions an
+/// authority sends are one legacy transaction (1,232 bytes) with their largest other terms and their
+/// compute limit and price instructions. The tightest is the sentry's `Init` (eight pinned keys, a
+/// 64-byte name): 634 + 32 bytes an entry, so 18 entries and not 19; its `SetTerms`, re-sent at
+/// every release and firmware roll (`pqtlsn-sol measurements follow`), is 66 bytes shorter
+/// (`sol/client/tests/releases.rs` `max_lists_fit_one_legacy_transaction`). Creations whose other
+/// terms are larger (an escrow bet's, a lockfile attestation's) take a v1 transaction (4,096 bytes)
+/// at their largest terms with or without lists.
+pub const MAX_LISTED: usize = 18;
 
 /// The most seats listed by address: applications index them in 8-bit maps (a feeds sponsorship's
 /// pinned slots, an escrow side's neutral seats).
@@ -352,10 +355,11 @@ mod tests {
         let (a, rest) = Accept::parse(&d).unwrap();
         assert_eq!((a.seats.len(), a.images.len(), a.platforms, a.floors, a.provers), (32, 64, &[5u8; 32][..], f, &[4u8; 32][..]));
         assert_eq!(rest.len(), 1024 - a.encoded_len());
-        let e: [[u8; 32]; 17] = core::array::from_fn(|i| [i as u8 + 1; 32]);
-        assert!(Accept::parse(&wire(&e[..4], &e[4..10], &e[10..16], f, &e[16..])).is_none(), "seventeen entries");
-        let (full, _) = Accept::parse(&wire(&e[..4], &e[4..10], &e[10..14], f, &e[14..16])).unwrap();
-        assert_eq!(full.encoded_len(), MAX_LEN, "sixteen entries are the longest form");
+        let e: [[u8; 32]; 19] = core::array::from_fn(|i| [i as u8 + 1; 32]);
+        assert!(Accept::parse(&wire(&e[..4], &e[4..11], &e[11..18], f, &e[18..])).is_none(), "nineteen entries");
+        let eighteen = wire(&e[..4], &e[4..11], &e[11..16], f, &e[16..18]);
+        let (full, _) = Accept::parse(&eighteen).unwrap();
+        assert_eq!(full.encoded_len(), MAX_LEN, "eighteen entries are the longest form");
         assert!(Accept::parse(&wire(&e[..9], &[], &[], f, &[])).is_none(), "nine seats");
         assert!(Accept::parse(&wire(&e[..8], &[], &[], f, &[])).is_some(), "eight seats");
         assert!(Accept::parse(&wire(&[], &[], &[], f, &[[4; 32]])).is_none(), "no seat and no image");
@@ -397,7 +401,11 @@ mod tests {
         assert_eq!(a.seat(&[9; 32], Some(&good)), Ok([0x99; 32]), "a seat nobody listed, by its image and platform: counts as its machine");
         assert_eq!(a.seat(&[9; 32], None), Err(Refusal::Seat));
         assert_eq!(a.seat(&[9; 32], Some(&Appraisal { image: other_img, ..good })), Err(Refusal::Image), "a listed platform, an unlisted image");
-        assert_eq!(a.seat(&[9; 32], Some(&Appraisal { platform: other_plat, ..good })), Err(Refusal::Platform), "a listed image, an unlisted platform");
+        assert_eq!(
+            a.seat(&[9; 32], Some(&Appraisal { platform: other_plat, ..good })),
+            Err(Refusal::Platform),
+            "a listed image, an unlisted platform"
+        );
         assert_eq!(a.seat(&[9; 32], Some(&Appraisal { image: plat, platform: img, ..good })), Err(Refusal::Image), "the lists are not one pool");
         for worse in [Appraisal { status: 1, ..good }, Appraisal { tcb_eval: 16, ..good }, Appraisal { tcb_date: 999, ..good }] {
             assert_eq!(a.seat(&[9; 32], Some(&worse)), Err(Refusal::Floor));
@@ -426,7 +434,11 @@ mod tests {
         let on = |ppid: u8| Appraisal { image: [7; 32], platform: [8; 32], ppid_hash: [ppid; 32], ..Appraisal::default() };
         let distinct = |seats: &[([u8; 32], Option<Appraisal>); 2]| {
             let ids = seats.map(|(s, ap)| a.seat(&s, ap.as_ref()).unwrap());
-            if ids[0] == ids[1] { 1 } else { 2 }
+            if ids[0] == ids[1] {
+                1
+            } else {
+                2
+            }
         };
         assert_eq!(distinct(&[([0x31; 32], Some(on(5))), ([0x32; 32], Some(on(5)))]), 1, "two identities of one machine");
         assert_eq!(distinct(&[([0x31; 32], Some(on(5))), ([0x32; 32], Some(on(6)))]), 2, "two machines");

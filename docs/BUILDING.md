@@ -188,7 +188,8 @@ expiry: the request returns every amount, and your program should too.
 ### Payouts on public data
 
 **Exists:** mode B. A request offers a prover fee; any prover may commit it (the first whole commitment wins), or
-only the prover it names (`pqtlsn-sol request create --prover NAME|ADDR`); the prover fee is paid when the server's
+only the up to four provers it lists, the first at once and the others once the first's window has passed
+(`pqtlsn-sol request create --prover NAME|ADDR`, repeated; `DESIGN.md` §2, "Who may commit it"); the prover fee is paid when the server's
 answer is opened (FULFILLED or UNANSWERED). A pool request is joint. The template is on-chain,
 so a prover knows what to fetch. Only a dated status 200 whose value is absent, `null` or of another type is a
 usable negative (`account::negative`). Prover automation is `pqtlsn-sol prover run` (watching for OPEN requests,
@@ -206,7 +207,7 @@ state is in program accounts with fixed layouts. Find them with `getProgramAccou
 the magic at offset 0 (`PQSLREQF` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: its owner, its open
-requests, the leaf bitmap (which leaves of its key a `Commit` took), expiry. Per request: state, fees, the named prover, the
+requests, the leaf bitmap (which leaves of its key a `Commit` took), expiry. Per request: state, fees, the listed provers and their window, the
 outcome code, the value and its time. **Missing:** request state changes are not logged as events, so history means
 reading transactions; closed accounts vanish, so an explorer must index before `CloseRequest`; nothing maps a
 seat's Jorts key to its operator.

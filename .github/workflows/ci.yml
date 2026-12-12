@@ -78,8 +78,8 @@ jobs:
         run: node --test seat/solana-rpc-429.test.mjs seat/solana-land.test.mjs seat/ring.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs seat/prover-link.test.mjs seat/serve-loop.test.mjs seat/local-relay.test.mjs seat/worker-link.test.mjs
       - name: pqtlsn-cli
         run: cargo test --locked -p pqtlsn-cli --lib --bins
-      - name: the seat image's release history (seat/image/RELEASES.json) is consistent
-        run: python3 seat/image/releases.py lint
+      - name: the seat image's release history (seat/image/RELEASES.json) checks from its evidence
+        run: python3 seat/image/releases.py lint && python3 seat/image/releases_test.py
       - name: two-party notarization against the offline server (the crate-level example)
         run: cargo run --locked -p pqtlsn-mpc --example notarize_offline
 

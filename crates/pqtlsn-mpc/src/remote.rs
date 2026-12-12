@@ -209,6 +209,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"prepared for a request", "a prepared session names no request, server or response check at its hello"),
     (b"too many prepared sessions", "the notary holds as many unbound sessions as it allows, for this prover's key or in all"),
     (b"malformed binding", "the notary could not read the binding"),
+    (b"limits beyond preparation", crate::session::LIMITS_BEYOND_PREPARATION),
     (b"bind refused", "the seat's own admission of the bound request refused it: the request changed, or the session prepared another"),
     (b"not bound", "the session is bound once, to the release order it was prepared under, before its handshake"),
     (crate::release::NOT_SERVED.name.as_bytes(), crate::release::NOT_SERVED.why),
@@ -752,7 +753,9 @@ pub fn prepare_prover_link(cfg: Config, link: Box<dyn Link>, identity: mldsa::Si
     connect_prover_on(prepared_config(cfg), FlightPolicy::web(String::new(), 0), LinkStream::new(link), identity, None, seat)
 }
 
-fn prepared_config(mut cfg: Config) -> Config {
+/// The configuration a prepared session's hello carries for `cfg`: bound by a message, with no
+/// context and no response check yet.
+pub(crate) fn prepared_config(mut cfg: Config) -> Config {
     cfg.bind = BindAt::Message;
     cfg.context = [0; 32];
     cfg.response_check = crate::session::ResponseCheck::Off;
@@ -1509,7 +1512,7 @@ fn serve_notary_on(
     // its size would still fit beside it; its bind moves the booking to the bound session's.
     let admitted = match admission {
         None => None,
-        Some(a) => match if late { a.admit_prepared(crate::daemon::prepared_memory(&cfg)) } else { a.admit(crate::daemon::session_memory(&cfg)) } {
+        Some(a) => match if late { a.admit_prepared(crate::daemon::session_memory(&cfg)) } else { a.admit(crate::daemon::session_memory(&cfg)) } {
             Ok(a) => Some(a),
             Err(why) => {
                 refuse(&mut stream, b"busy");
@@ -1548,14 +1551,10 @@ fn serve_notary_on(
             }
             let [binding, sig, proof] = split_blocks::<3>(args).ok_or(&b"malformed binding"[..])?;
             let binding = Binding::decode(binding).ok_or(&b"malformed binding"[..])?;
-            let mut bound = sp.cfg;
-            if binding.release != bound.release {
+            if binding.release != sp.cfg.release {
                 return Err(b"not bound");
             }
-            bound.context = binding.context;
-            bound.response_check = binding.response_check;
-            bound.max_response_records = binding.max_response_records;
-            bound.max_response_bytes = binding.max_response_bytes;
+            let bound = binding.bound_config(&sp.cfg).map_err(|_| &b"limits beyond preparation"[..])?;
             let policy = check_hello(notary, &bound, 1, &bind_key, &binding.server_name)?;
             let sid = binding.session_id(&sp.party.sid);
             if !mldsa::verify(&bind_key, &sid, BIND_CONTEXT, sig) {
@@ -2239,6 +2238,42 @@ mod tests {
             assert_ne!(o.session_id(&sid), base, "{o:?}");
         }
         assert_ne!(b.session_id(&[8; 32]), base, "another prepared session");
+    }
+
+    /// A bind gives a prepared session its response limits and the relay ceiling they need, as a
+    /// session bound at its hello for the same limits gets: a smaller ceiling than its hello's is
+    /// taken, a binding declaring no limit keeps the hello's, and limits that need more than the
+    /// hello carried (what its seat booked) are refused, with the seat's verdict for it.
+    #[test]
+    fn a_bind_takes_the_ceiling_of_its_limits_within_the_prepared_one() {
+        use crate::session::{response_ceiling, ResponseCheck, LIMITS_BEYOND_PREPARATION};
+        let mut prepared = prepared_config(asymmetric());
+        prepared.max_response_len = response_ceiling(256, 66_000);
+        let binding = |records: u32, bytes: u32| Binding {
+            context: [5; 32],
+            template: [6; 32],
+            release: prepared.release,
+            response_check: ResponseCheck::TagsAndClose,
+            max_response_records: records,
+            max_response_bytes: bytes,
+            server_name: "a.test".into(),
+        };
+        let small = binding(5, 5 * 1024).bound_config(&prepared).unwrap();
+        assert_eq!(
+            (small.max_response_len, small.max_response_records, small.max_response_bytes, small.context, small.response_check),
+            (response_ceiling(5, 5 * 1024), 5, 5 * 1024, [5; 32], ResponseCheck::TagsAndClose)
+        );
+        assert_eq!(
+            (small.requests, small.max_request_len, small.group),
+            (prepared.requests, prepared.max_request_len, prepared.group),
+            "the preparation's"
+        );
+        assert_eq!(binding(256, 66_000).bound_config(&prepared).unwrap().max_response_len, prepared.max_response_len);
+        assert_eq!(binding(u32::MAX, u32::MAX).bound_config(&prepared).unwrap().max_response_len, prepared.max_response_len, "no limit declared");
+        assert_eq!(binding(257, 66_000).bound_config(&prepared).err(), Some(LIMITS_BEYOND_PREPARATION));
+        assert_eq!(binding(256, 66_001).bound_config(&prepared).err(), Some(LIMITS_BEYOND_PREPARATION));
+        assert_eq!(binding(5, u32::MAX).bound_config(&prepared).err(), Some(LIMITS_BEYOND_PREPARATION), "one limit declared, the other unbounded");
+        assert_eq!(refusal_reason(b"limits beyond preparation"), LIMITS_BEYOND_PREPARATION);
     }
 
     /// Who may prepare. A seat that holds no prepared sessions refuses the hello; one that does

@@ -73,7 +73,10 @@ fn resumption_session(group: NamedGroup) {
     assert!(!v.peek_resistant() && v.response_bound);
     assert_eq!(v.response_plaintext.as_deref(), Some(RESPONSE));
     // The template the receipt carries is the one the seat signed, and frames the response.
-    assert_eq!((v.requests[0].method.as_str(), v.requests[0].template.as_slice()), ("GET", &pqtlsn_tls::request::redact(REQUEST, &[bearer_range()])[..]));
+    assert_eq!(
+        (v.requests[0].method.as_str(), v.requests[0].template.as_slice()),
+        ("GET", &pqtlsn_tls::request::redact(REQUEST, &[bearer_range()])[..])
+    );
     assert_eq!(v.http, Some(vec![pqtlsn_tls::http::Completeness::Complete]));
     assert!(session.parties[NOTARY].gtp.as_ref().unwrap().proven(), "the notary signed after the proof");
     assert_eq!(session.pool().1, 0, "no AND triples");

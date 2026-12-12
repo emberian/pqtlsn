@@ -102,18 +102,6 @@ fn check_seat(s: &AccountView) -> ProgramResult {
     Ok(())
 }
 
-/// The base program's attestation account of the seat of the request `r` (its bytes, or `None` if
-/// it does not exist): `record` must be at `["attest", seat]` of the base program, existing or not,
-/// so that nobody records an attested seat's reading with its appraisal left out.
-fn seat_record<'a>(r: &[u8], record: &'a AccountView) -> Result<Option<pinocchio::account::Ref<'a, [u8]>>, ProgramError> {
-    let seat = r.get(rq::SEAT..rq::SEAT + 32).ok_or(e(err::not_reading(1)))?;
-    let (at, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, seat], &BASE);
-    if record.address() != &at {
-        return Err(e(err::BAD_ADDRESS));
-    }
-    Ok(if record.owned_by(&BASE) { Some(record.try_borrow()?) } else { None })
-}
-
 /// Create the PDA `target` of `seeds || [bump]` (at most four seeds), owned by `owner`, with `len`
 /// bytes; returns the bump. Refused where any account exists (a tombstone included).
 fn create_pda(id: &Address, payer: &AccountView, target: &AccountView, seeds: &[&[u8]], len: usize, owner: &Address) -> Result<u8, ProgramError> {
@@ -295,22 +283,20 @@ struct Got {
     requester: [u8; 32],
 }
 
-/// The reading rule over the account `request` for the topic's terms, its seat's attestation read
-/// from `record` (the base program's account at `["attest", seat]`, existing or not).
-fn read(t: &TopicCopy, request: &AccountView, record: &AccountView, now: i64) -> Result<Got, ProgramError> {
+/// The reading rule over the account `request` for the topic's terms, an attested seat by the
+/// appraisal `Commit` copied into it.
+fn read(t: &TopicCopy, request: &AccountView, now: i64) -> Result<Got, ProgramError> {
     let ro = request.owner();
     let rd = request.try_borrow()?;
     if !rq::is_request(&rd) {
         return Err(e(err::not_reading(1)));
     }
-    let rec = seat_record(&rd, record)?;
     let r = pqtlsn_feeds_read::reading(
         &SolKeccak,
         BASE.as_array(),
         &pqtlsn_sol_wire::deployment::ATTEST_ROOT,
         &t.terms(),
         View { address: request.address().as_array(), owner: ro.as_array(), data: &rd },
-        rec.as_deref(),
         now,
     )
     .map_err(|n| e(err::not_reading(n)))?;
@@ -370,14 +356,14 @@ fn note_key(l: &mut [u8], spki: &[u8; 32], now: i64) -> ProgramResult {
 }
 
 fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    if !d.is_empty() || a.len() < 9 || !(a.len() - 9).is_multiple_of(2) || (a.len() - 9) / 2 > MAX_SEATS {
+    if !d.is_empty() || a.len() < 8 || !(a.len() - 8).is_multiple_of(2) || (a.len() - 8) / 2 > MAX_SEATS {
         return Err(if d.is_empty() { ProgramError::NotEnoughAccountKeys } else { BAD });
     }
-    let (fixed, pairs) = a.split_at_mut(9);
-    let [payer, topic, latest, request, record, keeper_token, mint, token, _system] = fixed else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let (fixed, pairs) = a.split_at_mut(8);
+    let [payer, topic, latest, request, keeper_token, mint, token, _system] = fixed else { return Err(ProgramError::NotEnoughAccountKeys) };
     let t = load_topic(id, topic)?;
     let (_, now) = chain::clock()?;
-    let got = read(&t, request, record, now)?;
+    let got = read(&t, request, now)?;
     let topic_addr = *topic.address().as_array();
     let seat_addr = got.seat;
     let update;
@@ -509,7 +495,8 @@ fn pay_bounty(
         // A reading the lists refuse is a wrong account: the Record fails. What they accept it as
         // is the machine that may hold one slot: a listed seat's address, an attested seat's
         // machine (its PPID hash).
-        let machine = sp::kept(&s).ok_or(e(err::BAD_MAGIC))?.answer(&got.seat, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
+        let machine =
+            sp::kept(&s).ok_or(e(err::BAD_MAGIC))?.answer(&got.seat, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
         // The slot this machine holds, or the ripest it may take over; none (every slot held by
         // another machine with a reading at least as new) pays nothing here: a lost race, not a
         // refusal.
@@ -760,7 +747,7 @@ fn create_tally(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
 }
 
 fn attest(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, tally, topic, request, record] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [payer, tally, topic, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
     if !d.is_empty() {
         return Err(BAD);
@@ -773,7 +760,7 @@ fn attest(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let t = load_topic(id, topic)?;
     let (slot, now) = chain::clock()?;
     // 2: a reading.
-    let got = read(&t, request, record, now)?;
+    let got = read(&t, request, now)?;
     let seat_addr = got.seat;
     let mut x = tally.try_borrow_mut()?;
     // 3: not before.
@@ -791,7 +778,8 @@ fn attest(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     // for one more.
     // Each machine once: what the lists accept the seat as (a listed seat's address, an attested
     // seat's machine, which every seat identity of one TDX host shares).
-    let machine = ta::kept(&x).ok_or(e(err::BAD_MAGIC))?.answer(&seat_addr, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
+    let machine =
+        ta::kept(&x).ok_or(e(err::BAD_MAGIC))?.answer(&seat_addr, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
     if pqtlsn_sol_wire::accept::listed(ta::counted(&x), &machine) {
         return Err(e(err::NOT_NEWER));
     }

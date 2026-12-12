@@ -25,17 +25,17 @@ refusals.words = {
   13: "SERVER: another server or an unpinned key", 14: "TEMPLATE: another request than the bet's", 15: "QUERY: another query than the bet's", 16: "NOT_PINNED: the request's seat is none of the bet's",
   17: "DATE: the server's Date is too old (more than the bet's skew) or ahead of the chain", 18: "PREMATURE: read before the bet's time", 19: "VALUE: not a value of the strike's kind", 20: "OWN_SEAT: a party's own seat never counts for that party",
   21: "DUPLICATE: this seat already said this side", 22: "LATE: no full window left before the expiry",
-  23: "MEASUREMENT: an attested seat running a measurement the bet does not list for its neutral seats", 24: "FLOOR: an attested seat appraised below the bet's floors",
+  23: "IMAGE: an attested seat whose image the bet does not list for its neutral seats", 24: "FLOOR: an attested seat appraised below the bet's floors",
   25: "PROVER: neutral evidence proved by a key the bet does not list", 26: "FULL: that side counts as many attested neutral seats as it holds",
+  27: "PLATFORM: an attested seat of a listed image, on a platform the bet does not list",
 };
 
-/** `Submit` of `request`'s reading to `bet`: the request's seat read from the chain, its
- *  attestation account passed beside it (an attested neutral seat is taken by what it records). */
+/** `Submit` of `request`'s reading to `bet`, once it is read from the chain as a request of
+ *  sol-pqtlsn (an attested neutral seat is taken by the appraisal `Commit` copied into it). */
 async function submitIx(bet, request) {
   const [acc] = await C.rpc.accounts([request]);
-  const at = L.request_head.fields.find((x) => x.name === "SEAT").at;
-  if (!acc || acc.owner !== C.programs.sol || acc.data.length < at + 32) throw new Error(`request ${request}: not a request of sol-pqtlsn ${C.programs.sol}`);
-  return eix.submit(signer.address, b58decode(bet), b58decode(request), acc.data.subarray(at, at + 32), b58decode(C.programs.sol));
+  if (!acc || acc.owner !== C.programs.sol || acc.data.length < L.request_consts.HEAD_LEN) throw new Error(`request ${request}: not a request of sol-pqtlsn ${C.programs.sol}`);
+  return eix.submit(signer.address, b58decode(bet), b58decode(request));
 }
 
 const seatWords = (b) => {
@@ -217,11 +217,14 @@ async function propose() {
     if (!ok) throw new Error(`seat ${seats[j]} is owned by ${o}: your own seat must be yours, theirs theirs, and a neutral seat neither's`);
   });
   const slot = BigInt(await slotNow(C.url));
-  // Times in slots (0.4 s each): the accept deadline, a window of 150 slots (≈ 1 min) after each
-  // reading, and an expiry one day past the time to read (so a reading has a day to come).
-  const toRead = BigInt(Math.max(0, t.notBefore - Math.floor(Date.now() / 1000))) * 5n / 2n;
-  const accept = slot + t.acceptSlots, window = 150n;
-  const expiry = (accept > slot + toRead ? accept : slot + toRead) + window + 216_000n;
+  // Times in slots, each that must last a time counted at the fastest plausible slot
+  // (`pqtlsn_sol_wire::timing::FASTEST_SLOT_MS`): the accept deadline, a window of at least a minute
+  // after each reading, and an expiry at least a day past the time to read (so a reading has a day
+  // to come, `timing::DAY_SLOTS`).
+  const lasting = (ms) => (BigInt(ms) + BigInt(L.timing.FASTEST_SLOT_MS) - 1n) / BigInt(L.timing.FASTEST_SLOT_MS);
+  const toRead = lasting(1000 * Math.max(0, t.notBefore - Math.floor(Date.now() / 1000)));
+  const accept = slot + t.acceptSlots, window = lasting(60_000);
+  const expiry = (accept > slot + toRead ? accept : slot + toRead) + window + BigInt(L.timing.DAY_SLOTS);
   const p = { partyB: t.partyB, id: slot, stakeA: t.stakeA, stakeB: t.stakeB, notBefore: t.notBefore, acceptDeadlineSlot: accept, windowSlots: window, expirySlot: expiry,
     maxSkewS: 600, rule: t.rule, q: t.q, nNeutral: t.neutral.length, nameOnly: t.nameOnly, keys: t.keys, strikeKind: TYPES[t.type], strike: t.strike, queryIndex: 0,
     template: t.tpl.digest, name: t.host, query: t.query };
@@ -344,7 +347,7 @@ async function renderBet(address, url, g = generation) {
       ["A", [addr(b.partyA), ` stakes ${tokens(b.stakeA)}`, role === "A" ? h("b", {}, " (you)") : ""]],
       ["B", [addr(b.partyB), ` stakes ${tokens(b.stakeB)}`, role === "B" ? h("b", {}, " (you)") : ""]],
       ["seats", [seatRow(b.seatA, 0), seatRow(b.seatB, 1), ...b.neutral.map((s, k) => seatRow(s, k + 2)),
-        ...b.measurements.map((m) => h("div", {}, `neutral: any attested seat running ${m.slice(0, 16)}… (TCB status at most ${b.floors.maxStatus}, evaluation at least ${b.floors.minTcbEval}), each counted as itself: one image, any number of machines, whoever runs them`)),
+        b.images.length ? h("div", {}, `neutral: any attested seat whose image is ${b.images.map((m) => `${m.slice(0, 16)}…`).join(" or ")}, on the platform ${b.platforms.map((m) => `${m.slice(0, 16)}…`).join(" or ")} (TCB status at most ${b.floors.maxStatus}, evaluation at least ${b.floors.minTcbEval}), each counted as its machine: any number of machines, whoever runs them`) : null,
         h("div", { class: "dim" }, b.provers.length ? `neutral evidence counts only from the provers ${b.provers.map(short).join(", ")}; evidence from a party's own seat needs no listed prover` : "neutral evidence from either party's own proving: as good as the neutral seat"),
         h("div", { class: "dim" }, `q = ${b.q}: neutral seats a side needs when no own seat speaks`)]],
       ["times", `accept by ${slotWhen(b.acceptDeadlineSlot, slot)}; a window of ${b.windowSlots} slots after each reading; expiry ${slotWhen(b.expirySlot, slot)}`],
@@ -472,9 +475,11 @@ function provePanel(bet, b, url, ready) {
   box.append(tabPoolCard(bet, b, checkUrl, ready));
   // (b) The project's devnet prover through the project's seat.
   const poolSeat = svc.seat && b.neutral.includes(svc.seat) && svc.seatServers?.includes(b.name);
+  const devAccepted = !b.provers.length || b.provers.includes(svc.prover);
   if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
-    h("p", { class: "notice" }, `A pool request naming the devnet prover daemon (${short(svc.prover)}) and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a bet that matters, the prover is you (below) and the seat is your opponent's own or a neutral one neither of you runs. It costs you only transaction fees and the request's rent, which this page returns by closing the request once the bet has its reading: the daemon and the seat charge nothing on devnet.`),
-    poolSeat ? h("button", { onclick: guard(() => poolProve(bet, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, devnet: true })), disabled: !ready }, "Ask the devnet prover") : h("p", { class: "dim" }, `Not for this bet: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
+    h("p", { class: "notice" }, `A pool request listing the devnet prover daemon (${short(svc.prover)}) first${b.provers.length > 1 ? ", the bet's other listed provers after it" : b.provers.length ? "" : ", alone (the bet takes neutral evidence from any prover)"}, and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a bet that matters, the prover is you (below) and the seat is your opponent's own or a neutral one neither of you runs. It costs you only transaction fees and the request's rent, which this page returns by closing the request once the bet has its reading: the daemon and the seat charge nothing on devnet.`),
+    poolSeat && devAccepted ? h("button", { onclick: guard(() => poolProve(bet, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, devnet: true })), disabled: !ready }, "Ask the devnet prover")
+      : h("p", { class: "dim" }, poolSeat ? `Not for this bet: its neutral evidence counts only from the provers it lists (${b.provers.map(short).join(", ")}), and the devnet prover is not one.` : `Not for this bet: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
   // (c) Your own prover through the bridge.
   const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the link pqtlsn-sol prover bridge printed (…#bridge=127.0.0.1:PORT&token=…)" });
   const seatSel = h("select", {}, [b.seatB, b.seatA, ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
@@ -531,7 +536,7 @@ function tabPoolCard(bet, b, checkUrl, ready) {
   for (const i of [proverIn, regIn]) i.oninput = showGive;
   showGive();
   return h("div", { class: "card" }, h("b", {}, "A seat in a browser tab, served by a pool prover"),
-    h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover daemon on bb2, its registration built into this page)" : ""}: the seat's tab dials the prover, which runs the session, commits the reading and is paid the prover fee. Nothing runs in the middle, and you need no prover of your own. Name your opponent's own seat when it serves (their reading against themselves decides at once), or a neutral one. The prover cannot forge a reading the seat helped open; the seat is what you trust.`),
+    h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover daemon on bb2, its registration built into this page)" : ""}: the seat's tab dials the prover, which runs the session, commits the reading and is paid the prover fee. Nothing runs in the middle, and you need no prover of your own. Name your opponent's own seat when it serves (their reading against themselves decides at once), or a neutral one. The prover cannot forge a reading the seat helped open; the seat is what you trust. The request lists that prover first, alone able to commit for ${L.request_consts.PROVER_WINDOW_SLOTS} slots; then the bet's other listed provers, the ones whose neutral evidence it takes, may (a bet listing none gets your prover alone, the request its to the deadline).`),
     h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "prover fee (DREGG) ", feeIn), h("label", {}, "seat fee (DREGG) ", seatFeeIn)),
     h("div", { class: "row" }, h("label", {}, "pool prover ", proverIn)), h("div", { class: "row" }, h("label", {}, "its registration ", regIn)),
     h("p", {}, "Give the seat's holder this registration, to paste into their seat tab (the page that made the seat, which holds its keys) and press Serve; that tab then serves whenever an open request lists the seat. Before the seat exists, the link below opens the seat page with it filled in:"), give,
@@ -541,15 +546,34 @@ function tabPoolCard(bet, b, checkUrl, ready) {
     }), disabled: !ready }, "Ask the pool prover through this seat"));
 }
 
-/** A pool request for the bet's question naming the one seat `o.seat` and the one prover `o.prover`
- *  that may commit it, with fees `o.proverFee` and `o.seatFee` (DREGG base units); `o.tab` (the
- *  prover's registration) when the seat is a tab that dials that prover. */
+/** The provers a pool request for bet `b` through `seat` lists, `chosen` first. A bet takes
+ *  neutral evidence only from the provers it lists (none listed: from anyone), and an application
+ *  that accepts answers only from provers it lists checks the submitter against its list, so the
+ *  request lists only provers the bet accepts: the chosen one (refused when the seat is neutral and
+ *  the bet does not list it), then up to MAX_PROVERS − 1 of the bet's other listed provers, which
+ *  may commit once the first one's window (PROVER_WINDOW_SLOTS) has passed. A bet listing none
+ *  gets the chosen prover alone: the request is that prover's to its deadline. */
+function requestProvers(b, seat, chosen) {
+  if (b.provers.length && b.neutral.includes(seat) && !b.provers.includes(chosen)) throw new Error(`the prover ${chosen} is not one the bet takes neutral evidence from (${b.provers.join(", ")}): its reading through a neutral seat would not count`);
+  return [chosen, ...b.provers.filter((p) => p !== chosen)].slice(0, L.request_consts.MAX_PROVERS);
+}
+
+/** The provers `list` (from `requestProvers`) of a request made at about `slot`, in words. */
+function proversWords(list, slot) {
+  if (list.length === 1) return `listing the prover ${list[0]} alone (the request is its to the deadline)`;
+  return `listing the prover ${list[0]} (first) and ${list.slice(1).join(", ")} (from slot ${slot + BigInt(L.request_consts.PROVER_WINDOW_SLOTS)} or a little later: ${L.request_consts.PROVER_WINDOW_SLOTS} slots after the request lands, should the first not have answered)`;
+}
+
+/** A pool request for the bet's question naming the one seat `o.seat` and the provers
+ *  `requestProvers` lists, `o.prover` first, with fees `o.proverFee` and `o.seatFee` (DREGG base
+ *  units); `o.tab` (the prover's registration) when the seat is a tab that dials that prover. */
 async function poolProve(bet, b, url, o) {
   const svc = C.services, key = flowKey(bet);
   if (pending.get(key)) throw new Error("a reading you asked for is not finished: resume it");
   if (!svc.builder) throw new Error("this page knows no builders' wallet on this cluster, which a request pays: make the request with pqtlsn-sol request create --pool");
   const spki = b.nameOnly ? (b.name === "crates.io" ? unhex((await cratesIoKeys())[0] || "") : null) : b.keys[0];
   if (!spki || spki.length !== 32) throw new Error("a pool request pins the server's key, and this bet names none this page knows");
+  const provers = requestProvers(b, o.seat, o.prover);
   const slot = BigInt(await slotNow(C.url));
   const tpl = getTemplate(url);
   const builderToken = await ata(svc.builder, C.mint);
@@ -560,7 +584,7 @@ async function poolProve(bet, b, url, o) {
   // and its builders' share, 0 here).
   const sol = { L, pda, program: C.programs.sol, mint: b58decode(C.mint), builderToken };
   const { ix, request } = await poolRequestIx(sol, signer.publicKey, reqTok, [b58decode(o.seat)],
-    { nonce: slot, proverFee: o.proverFee, seatFee: o.seatFee, deadlineSlot: slot + DEADLINE_SLOTS, check: L.check.TAGS, prover: o.prover, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
+    { nonce: slot, proverFee: o.proverFee, seatFee: o.seatFee, deadlineSlot: slot + DEADLINE_SLOTS, check: L.check.TAGS, provers, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
   const bps = BigInt(L.request_consts.BUILDER_BPS), fees = o.proverFee + o.seatFee + (o.proverFee * bps) / 10000n + (o.seatFee * bps) / 10000n;
   const r = b58encode(request);
   // The template goes on-chain first, in the requester's template buffer, which CreateRequest
@@ -570,7 +594,7 @@ async function poolProve(bet, b, url, o) {
   let p = null;
   try {
     await send(up.txs, {
-      spend: { tokens: fees, rentBytes: [10240, 165], words: `A pool request ${r} to sol-pqtlsn, naming ${o.devnet ? "the devnet prover and seat" : `the prover ${o.prover} and the seat ${o.seat}`}, prover fee ${tokens(o.proverFee)} and seat fee ${tokens(o.seatFee)} (with the builders' shares, ${tokens(fees)} from your DREGG account into the request's escrow, paid out as the request ends; an expired request returns them): first its template, ${tpl.encoded.length} bytes in a template buffer of yours, then the request. The rent of the three accounts (the request's counted here at the most a program may create in one call, 10 KiB) comes back when this page closes the request, once the bet has its reading.` },
+      spend: { tokens: fees, rentBytes: [10240, 165], words: `A pool request ${r} to sol-pqtlsn, ${proversWords(provers, slot)}${o.devnet ? " (the devnet prover daemon first)" : ""} and naming the seat ${o.seat}, prover fee ${tokens(o.proverFee)} and seat fee ${tokens(o.seatFee)} (with the builders' shares, ${tokens(fees)} from your DREGG account into the request's escrow, paid out as the request ends; an expired request returns them): first its template, ${tpl.encoded.length} bytes in a template buffer of yours, then the request. The rent of the three accounts (the request's counted here at the most a program may create in one call, 10 KiB) comes back when this page closes the request, once the bet has its reading.` },
       onSigned: (sigs, lastValid) => { p = { route: "pool", request: r, sig: sigs[sigs.length - 1], lastValid }; pending.set(key, p); blog(h("span", {}, "signed: the request's transaction ", txLink(p.sig))); },
     });
   } catch (e) {

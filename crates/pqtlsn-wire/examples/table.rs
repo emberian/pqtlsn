@@ -43,11 +43,12 @@ fn main() {
     let carried = |t: Transport| ok.iter().filter(|s| carried(s, t).is_ok()).count();
     let _ = write!(
         o,
-        "\n{} session configurations; the hello admits {} ({} of them deferred, {} resumption). Over TCP or in one process every\n\
+        "\n{} session configurations; the hello admits {} ({} of them deferred, {} sealed, {} resumption). Over TCP or in one process every\n\
          admitted session runs; over a relay, WebTransport or wss, {}.\n\n",
         Session::COUNT,
         ok.len(),
         ok.iter().filter(|s| s.release == Release::Deferred).count(),
+        ok.iter().filter(|s| s.release == Release::Sealed).count(),
         ok.iter().filter(|s| s.engine == Engine::Resumption).count(),
         carried(Transport::Relay),
     );

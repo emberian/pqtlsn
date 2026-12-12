@@ -126,7 +126,7 @@ pub struct Submission<'a> {
     pub request: [u8; 32],
     /// The serving seat: one of the request's seats, the one whose endorsement this is.
     pub seat: [u8; 32],
-    /// The session's statement (kind 2).
+    /// The session's statement (kind 2, or kind 4 for a sealed request).
     pub statement: &'a [u8; STATEMENT_LEN],
     /// The seat's endorsement as the buffer holds it: the release lock, the commit-by slot, then
     /// the seat's Jorts signature over [`Endorsement::digest`] ([`Endorsement::in_buffer`]).
@@ -137,9 +137,47 @@ pub struct Submission<'a> {
     pub endorsed: Endorsement,
     /// The response records as received.
     pub records: &'a [Vec<u8>],
-    /// The pad and salt that open the statement's [`pqtlsn_mpc::quorum::pad_commitment`].
-    pub pad: [u8; 32],
-    pub salt: [u8; 32],
+    /// The pad and salt that open the statement's [`pqtlsn_mpc::quorum::pad_commitment`], or for
+    /// a sealed request the pad sealed to its recipient ([`seal_pad`]).
+    pub opening: crate::commit::Opening,
+}
+
+/// The pad of a sealed request's session, sealed to the request's recipient `recipient` (an Ed25519
+/// public key: an ordinary Solana address) for the request `request` of `program` at its instance
+/// `instance`, bound to the statement whose digest is `statement_digest`
+/// (`pqtlsn_sol_wire::release::sealed_pad_info` and the digest as HPKE's info and aad,
+/// `pqtlsn_crypto::sealed`). `None` for a recipient that is no Ed25519 key with a secret (off the
+/// curve, of small order, outside the prime-order subgroup): a box to it would be lost.
+#[must_use]
+pub fn seal_pad(
+    program: &[u8; 32],
+    request: &[u8; 32],
+    instance: u64,
+    recipient: &[u8; 32],
+    statement_digest: &[u8; 32],
+    pad: &[u8; 32],
+) -> Option<[u8; request::SEALED_PAD_LEN]> {
+    let pk = pqtlsn_crypto::sealed::ed25519_public_to_x25519(recipient)?;
+    let info = pqtlsn_sol_wire::release::sealed_pad_info(program, request, instance);
+    pqtlsn_crypto::sealed::seal(&pk, &info, statement_digest, pad)?.try_into().ok()
+}
+
+/// The pad a sealed request's box holds, opened by its recipient: `seed` is the recipient's Ed25519
+/// seed (the first 32 bytes of a Solana keypair), converted to its X25519 secret
+/// ([`pqtlsn_crypto::sealed::ed25519_seed_to_x25519`]). `None` if the box is not one to this key for
+/// this request, instance and statement.
+#[must_use]
+pub fn open_sealed_pad(
+    program: &[u8; 32],
+    request: &[u8; 32],
+    instance: u64,
+    seed: &[u8; 32],
+    statement_digest: &[u8; 32],
+    sealed_pad: &[u8],
+) -> Option<[u8; 32]> {
+    let sk = pqtlsn_crypto::sealed::ed25519_seed_to_x25519(seed);
+    let info = pqtlsn_sol_wire::release::sealed_pad_info(program, request, instance);
+    pqtlsn_crypto::sealed::open(&sk, &info, statement_digest, sealed_pad)?.try_into().ok()
 }
 
 /// How the prover gets its commitment on-chain: as the submitter, upload the endorsement and the
@@ -250,6 +288,12 @@ pub struct Registration {
     pub n_requests: u8,
     pub max_response_records: u16,
     pub max_response_bytes: u32,
+    /// Who can read the answer ([`request::ANSWER`]), part of the policy: a sealed request is
+    /// served only by a sealed session, and its prover seals its pad to [`Self::recipient`].
+    pub answer: u8,
+    /// A sealed request's recipient ([`request::RECIPIENT`]), an Ed25519 public key; zero for a
+    /// public one.
+    pub recipient: [u8; 32],
 }
 
 /// The verdict a seat sends, and the reason both sides give, for a request account whose policy
@@ -301,6 +345,8 @@ impl Registration {
             n_requests: *b.get(request::N_REQUESTS)?,
             max_response_records: u16::from_le_bytes(at(b, request::MAX_RESPONSE_RECORDS)?),
             max_response_bytes: u32::from_le_bytes(at(b, request::MAX_RESPONSE_BYTES)?),
+            answer: *b.get(request::ANSWER)?,
+            recipient: at(b, request::RECIPIENT)?,
         })
     }
 
@@ -360,7 +406,7 @@ impl Registration {
     /// bytes no axis has, or a number of queries the program never takes.
     #[must_use]
     pub fn policy(&self) -> Option<policy::Request> {
-        let p = policy::Request::of(self.mode, self.shape, self.check, self.prover_pay, self.engines)?;
+        let p = policy::Request::of(self.mode, self.shape, self.check, self.prover_pay, self.engines, self.answer)?;
         (1..=request::MAX_QUERIES as u8).contains(&self.n_queries).then_some(p)
     }
 
@@ -397,11 +443,11 @@ impl Registration {
         self.state != request::OPEN && self.seat != [0; 32]
     }
 
-    /// The seat's release is on-chain: it alone moves a committed request on (to RELEASED), and
-    /// nothing else concludes it.
+    /// The seat's release is on-chain: it alone moves a committed request on (to RELEASED, or a
+    /// sealed one to SEALED), and nothing else concludes it.
     #[must_use]
     pub fn released(&self) -> bool {
-        (request::RELEASED..=request::NO_ANSWER).contains(&self.state) || self.state == request::FAULTED
+        (request::RELEASED..=request::NO_ANSWER).contains(&self.state) || matches!(self.state, request::FAULTED | request::SEALED)
     }
 }
 
@@ -649,8 +695,7 @@ impl DeferredSeat for ChainSeat {
         // size priced (R6).
         check_seat_fee(&reg, &self.fees).map_err(|_| verdict("seat fee too low"))?;
         // This seat's account holds its key, owner and link key, checked before any work (F7).
-        check_seat(&*self.view, &self.address, &*self.release_key, &self.owner, a.seat_key)
-            .map_err(|_| verdict("not the request's seat"))?;
+        check_seat(&*self.view, &self.address, &*self.release_key, &self.owner, a.seat_key).map_err(|_| verdict("not the request's seat"))?;
         // The requester's own key is always served; any other takes one of the request's slots.
         let slot = if block.submitter == reg.requester { None } else { Some(self.sessions.take(block.request).ok_or(verdict("request busy"))?) };
         let hold = ChainHold::new(self.clone(), block.request, (reg.instance, reg.attempt), block.submitter, a.seat_key.to_vec(), slot);
@@ -679,7 +724,13 @@ const TEMPLATE_OVERHEAD: usize = 8;
 /// The request account `account` names the template it was made for (and a pool request carries
 /// its bytes), and its policy takes the session: a session over any other request stops before a
 /// record is made.
-fn check_request(view: &dyn ChainView, account: &[u8; 32], cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<Registration> {
+fn check_request(
+    view: &dyn ChainView,
+    account: &[u8; 32],
+    cfg: &pqtlsn_mpc::session::Config,
+    template: &[u8; 32],
+    count: usize,
+) -> Result<Registration> {
     let reg = view
         .account(account)?
         .as_deref()
@@ -963,12 +1014,17 @@ impl DeferredProver for ChainProver {
     /// is still ahead of the cluster. A `Commit` that would fail on any of it never publishes the
     /// pad.
     fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: Option<&[u8; 32]>) -> Result<()> {
+        use pqtlsn_wire::statement::Kind;
         use pqtlsn_wire::Keccak;
-        let salt = salt.ok_or(MpcError::Refused("a sealed statement: this program commits deferred ones"))?;
+        // A deferred statement with its pad's salt (a public request), or a sealed one with none.
         let statement = pqtlsn_mpc::quorum::signed_part(message)
-            .filter(|s| pqtlsn_wire::statement::kind_of(s) == Some(pqtlsn_wire::statement::Kind::SharedDeferred))
+            .filter(|s| match pqtlsn_wire::statement::kind_of(s) {
+                Some(Kind::SharedDeferred) => salt.is_some(),
+                Some(Kind::SharedSealed) => salt.is_none(),
+                _ => false,
+            })
             .and_then(|s| <&[u8; STATEMENT_LEN]>::try_from(s).ok())
-            .ok_or(MpcError::Malformed("a deferred statement"))?;
+            .ok_or(MpcError::Malformed("a deferred or sealed statement"))?;
         let pad: [u8; 32] = pad.try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
         let endorsement: &[u8; ENDORSEMENT_LEN] = endorsement.try_into().map_err(|_| MpcError::Malformed("the seat's endorsement"))?;
         let parts = pqtlsn_sol_wire::release::endorsement_parts(endorsement).ok_or(MpcError::Malformed("the seat's endorsement"))?;
@@ -985,13 +1041,24 @@ impl DeferredProver for ChainProver {
         if reg.engines == request::ENGINES_AUTHENTICATED_ONLY && engine != pqtlsn_mpc::session::Engine::Authenticated {
             return Err(MpcError::Refused("the request allows only the authenticated engine"));
         }
+        let statement_digest = pqtlsn_crypto::keccak::Keccak256.hash(statement);
+        // The release commitment's opening, as the request's answer takes it (`POLICY`
+        // otherwise): a public request's pad and salt; a sealed one's pad sealed to its recipient.
+        let opening = match (salt, reg.answer) {
+            (Some(salt), request::ANSWER_PUBLIC) => crate::commit::Opening::Posted { pad, salt: *salt },
+            (None, request::ANSWER_SEALED) => crate::commit::Opening::Sealed {
+                sealed_pad: seal_pad(&self.view.cluster().program_id, &self.request, reg.instance, &reg.recipient, &statement_digest, &pad)
+                    .ok_or(MpcError::Refused("the request's recipient is no Ed25519 key a secret opens: its pad would be lost"))?,
+            },
+            _ => return Err(MpcError::Refused("the session's release order is not the one the request's answer takes")),
+        };
         let e = Endorsement {
             program_id: self.view.cluster().program_id,
             request: self.request,
             instance: reg.instance,
             attempt: reg.attempt,
             seat: self.seat,
-            statement_digest: pqtlsn_crypto::keccak::Keccak256.hash(statement),
+            statement_digest,
             resp_commit,
             lock: *parts.lock,
             commit_by: parts.commit_by,
@@ -1000,7 +1067,7 @@ impl DeferredProver for ChainProver {
         if !lands_before(self.view.slot()?, 0, e.commit_by) {
             return Err(MpcError::Refused("the seat's commit-by slot has passed: no commitment of its endorsement can land"));
         }
-        self.committer.commit(&Submission { request: self.request, seat: self.seat, statement, endorsement, endorsed: e, records, pad, salt: *salt })
+        self.committer.commit(&Submission { request: self.request, seat: self.seat, statement, endorsement, endorsed: e, records, opening })
     }
 
     fn verdicts(&self) -> &'static [Verdict] {
@@ -1409,8 +1476,9 @@ fn wait_committed_within(view: &dyn ChainView, e: &Endorsement, poll: Duration, 
 }
 
 /// Rounds that every wait for a commitment in this process together makes per poll interval:
-/// with more waits than this, each polls less often (one round every `poll * ceil(waits / 4)`), so
-/// the waits' load on the RPC stays one rate however many endorsed sessions wait. A seat's waits
+/// each wait makes one round every `poll * waits / 4`, so the waits' load on the RPC stays one
+/// rate however many endorsed sessions wait, and a lone wait sees its commitment within a quarter
+/// poll (125 ms at the stock 500 ms) instead of a whole one, on every request's path. A seat's waits
 /// are at most [`MAX_WAITS`] (it endorses no further session while that many run, plus the
 /// sessions it admitted that were already past that check): at the stock 500 ms poll a wait reads
 /// the chain at least every 128 s, inside the release window of 600 slots that starts at the
@@ -1426,6 +1494,10 @@ pub const WAIT_ROUNDS_PER_POLL: usize = 4;
 /// at most 953 s at the slowest slot), so a seat reaches it only past one endorsement a second.
 pub const MAX_WAITS: usize = 1_023;
 
+// The endorsement a hold hands the notary core fits what the core carries (its tallest, a key of
+// `jorts::MAX_HEIGHT`, zero-padded to one size: `release::ENDORSEMENT_LEN`).
+const _: () = assert!(pqtlsn_sol_wire::release::ENDORSEMENT_LEN <= pqtlsn_mpc::release::MAX_ENDORSEMENT);
+
 /// Waits for a commitment running in this process.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
@@ -1438,10 +1510,10 @@ impl Waiting {
         Self
     }
 
-    /// The pause after a round: `poll`, times the waits sharing [`WAIT_ROUNDS_PER_POLL`].
+    /// The pause after a round: `poll` times the waits running, over [`WAIT_ROUNDS_PER_POLL`].
     fn pace(&self, poll: Duration) -> Duration {
-        let shares = WAITING.load(Ordering::SeqCst).div_ceil(WAIT_ROUNDS_PER_POLL).max(1);
-        poll.saturating_mul(u32::try_from(shares).unwrap_or(u32::MAX))
+        let waits = WAITING.load(Ordering::SeqCst).max(1);
+        poll.saturating_mul(u32::try_from(waits).unwrap_or(u32::MAX)) / WAIT_ROUNDS_PER_POLL as u32
     }
 }
 
@@ -1779,12 +1851,14 @@ impl FakeChain {
             request::SATS_COMMIT,
             request::SEAT_OWNER,
             request::PAD,
+            request::MASKED_COMMIT,
             request::BUFFER,
             request::RELEASE_LOCK,
             request::SUBMITTER,
         ] {
             b[at..at + 32].fill(0);
         }
+        b[request::SEALED_PAD..request::SEALED_PAD + request::SEALED_PAD_LEN].fill(0);
         b[request::ENGINE] = 0;
         b[request::COMMIT_BY..request::COMMIT_BY + 8].fill(0);
         b[request::COMMIT_SLOT..request::COMMIT_SLOT + 8].fill(0);
@@ -1987,6 +2061,15 @@ impl FakeChain {
         self.post_commitment_under(e, pqtlsn_wire::statement::ENGINE_AUTHENTICATED, submitter, n_records, pad)
     }
 
+    /// A sealed request's commitment, as `Commit` records it beside the rest: the statement's
+    /// masked-secret commitment and the sealed pad.
+    pub fn post_sealed(&self, address: &[u8; 32], masked_commit: &[u8; 32], sealed_pad: &[u8; request::SEALED_PAD_LEN]) {
+        if let Some(b) = self.accounts.lock().unwrap().get_mut(address) {
+            b[request::MASKED_COMMIT..request::MASKED_COMMIT + 32].copy_from_slice(masked_commit);
+            b[request::SEALED_PAD..request::SEALED_PAD + request::SEALED_PAD_LEN].copy_from_slice(sealed_pad);
+        }
+    }
+
     /// The pad a commitment for `address` carried.
     pub fn pad(&self, address: &[u8; 32]) -> Option<[u8; 32]> {
         let accounts = self.accounts.lock().unwrap();
@@ -2058,9 +2141,21 @@ impl Committer for FakeCommitter {
         if statement.core().context != session_context(&chain.cluster, &s.request, &self.submitter, &s.seat) {
             return refused("the program refused the statement's context");
         }
-        if statement.pad_commit() != Some(pqtlsn_mpc::quorum::pad_commitment(&s.pad, &s.salt)) {
-            return refused("the program refused the pad");
-        }
+        // A public request's pad opens the pad commitment; a sealed one's statement is sealed and
+        // its box is stored unread.
+        let (pad, sealed) = match (&s.opening, reg.answer) {
+            (crate::commit::Opening::Posted { pad, salt }, request::ANSWER_PUBLIC) => {
+                if statement.pad_commit() != Some(pqtlsn_mpc::quorum::pad_commitment(pad, salt)) {
+                    return refused("the program refused the pad");
+                }
+                (*pad, None)
+            }
+            (crate::commit::Opening::Sealed { sealed_pad }, request::ANSWER_SEALED) => {
+                let Some(masked_commit) = statement.masked_commit() else { return refused("the program refused the statement: POLICY") };
+                ([0; 32], Some((masked_commit, *sealed_pad)))
+            }
+            _ => return refused("the program refused the commitment: POLICY"),
+        };
         let resp = pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[&s.records.concat()]);
         if resp != s.endorsed.resp_commit {
             return refused("the program refused the commitment: RESPONSE");
@@ -2086,8 +2181,11 @@ impl Committer for FakeCommitter {
             commit_by: parts.commit_by,
         };
         let leaf = check_endorsement(&**chain, &e, &parts).map_err(|_| MpcError::Refused("the program refused the seat's endorsement"))?;
-        if !chain.post_commitment_under(&e, shared.engine, &self.submitter, s.records.len() as u32, &s.pad) {
+        if !chain.post_commitment_under(&e, shared.engine, &self.submitter, s.records.len() as u32, &pad) {
             return refused("the program refused the commitment");
+        }
+        if let Some((masked_commit, sealed_pad)) = sealed {
+            chain.post_sealed(&s.request, &masked_commit, &sealed_pad);
         }
         if !*chain.never_finalize.lock().unwrap() {
             chain.edit(&s.seat, |b| b[st::LEAVES + leaf as usize / 8] |= 1 << (leaf % 8));
@@ -2113,7 +2211,20 @@ impl Releaser for FakeChain {
         {
             return Err(MpcError::Refused("the program refused the release"));
         }
-        self.accounts.lock().unwrap().get_mut(request).expect("read above")[request::STATE] = request::RELEASED;
+        // A sealed request: the masked secret must open its commitment, and that concludes it.
+        let mut accounts = self.accounts.lock().unwrap();
+        let b = accounts.get_mut(request).expect("read above");
+        if reg.answer == request::ANSWER_SEALED {
+            let masked_commit: [u8; 32] = b[request::MASKED_COMMIT..request::MASKED_COMMIT + 32].try_into().expect("32 bytes");
+            if !pqtlsn_sol_wire::release::opens_masked(&pqtlsn_crypto::keccak::Keccak256, masked, &masked_commit) {
+                return Err(MpcError::Refused("the program refused the release: SATS"));
+            }
+            b[request::MASKED..request::MASKED + 32].copy_from_slice(masked);
+            b[request::STATE] = request::SEALED;
+        } else {
+            b[request::STATE] = request::RELEASED;
+        }
+        drop(accounts);
         self.releases.lock().unwrap().push((*request, *masked, *token));
         Ok(())
     }
@@ -2367,7 +2478,9 @@ enum Got {
     Control,
     /// The end of the stream; `whole`: an answer delimited by the end may end here (the TLS
     /// stream ended with the server's `close_notify`, or a plain TCP stream ended).
-    End { whole: bool },
+    End {
+        whole: bool,
+    },
 }
 
 /// The answer to one request.
@@ -2536,10 +2649,7 @@ impl Conn {
             };
             if done {
                 let (head, length, keep) = framed.expect("framed");
-                let body = pqtlsn_tls::http::body(&buf, "POST")
-                    .ok()
-                    .flatten()
-                    .ok_or(Failure::Cut(MpcError::Malformed("validator RPC response")))?;
+                let body = pqtlsn_tls::http::body(&buf, "POST").ok().flatten().ok_or(Failure::Cut(MpcError::Malformed("validator RPC response")))?;
                 let head = String::from_utf8_lossy(&buf[..head - 4]).into_owned();
                 return Ok(Reply { head, body, keep: keep && ended.is_none() && !matches!(length, Length::ToEnd) });
             }
@@ -3475,8 +3585,7 @@ mod tests {
             endorsement: bytes.try_into().unwrap(),
             endorsed: endorsed(chain, m, &records(), bytes),
             records: &records(),
-            pad: PAD,
-            salt: SALT,
+            opening: crate::commit::Opening::Posted { pad: PAD, salt: SALT },
         };
         FakeCommitter { chain: chain.clone(), submitter: submitter() }.commit(&s)
     }
@@ -3498,7 +3607,7 @@ mod tests {
         assert_eq!(hold.endorse(&m, &records(), &MASKED).unwrap(), endorsement, "the same statement again: the same bytes");
         assert!(hold.endorse(&message(2), &records(), &MASKED).is_err(), "a second statement");
         assert_eq!(left(), 1024 - 1, "one leaf for the session");
-        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, Some(&SALT)).unwrap();
         hold.committed(&m).unwrap();
         hold.release(&m, &MASKED).unwrap();
         let posted = chain.releases.lock().unwrap().clone();
@@ -3547,7 +3656,7 @@ mod tests {
         let m = message(1);
         let endorsement = hold.endorse(&m, &records(), &MASKED).unwrap();
         assert_eq!(ext.key().remaining(), 1024 - 1);
-        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, Some(&SALT)).unwrap();
         hold.committed(&m).unwrap();
         hold.release(&m, &MASKED).unwrap();
         assert_eq!(chain.releases.lock().unwrap().len(), 1);
@@ -3679,7 +3788,7 @@ mod tests {
         let e = endorsed(&chain, &m, &records(), &endorsement);
         *chain.slot.lock().unwrap() = e.commit_by;
         assert!(hold.committed(&m).is_err());
-        assert!(prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, &SALT).is_err(), "the prover refuses first");
+        assert!(prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, Some(&SALT)).is_err(), "the prover refuses first");
         assert_eq!(commit_at_the_tip(&chain, &m, &endorsement), Err(MpcError::Refused("the program refused the commitment: LATE")));
         assert!(chain.pending.lock().unwrap().is_empty() && chain.releases.lock().unwrap().is_empty());
     }
@@ -3794,7 +3903,7 @@ mod tests {
         let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
         let m = message(1);
         let endorsement = hold.endorse(&m, &records(), &MASKED).unwrap();
-        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, Some(&SALT)).unwrap();
         (*flaky.fail.lock().unwrap(), *flaky.absent.lock().unwrap()) = (7, 3);
         hold.committed(&m).unwrap();
         (*flaky.fail.lock().unwrap(), *flaky.absent.lock().unwrap()) = (7, 3);
@@ -3854,7 +3963,7 @@ mod tests {
         // commit; the third request was committed by another session first.
         drop((seat, journal));
         for (request, m, bytes) in &sessions[..2] {
-            ChainProver { request: *request, ..prover(&chain, SUBMITTER_SEED) }.commit(m, bytes, &records(), &PAD, &SALT).unwrap();
+            ChainProver { request: *request, ..prover(&chain, SUBMITTER_SEED) }.commit(m, bytes, &records(), &PAD, Some(&SALT)).unwrap();
         }
         let other = Endorsement {
             program_id: program,
@@ -3909,7 +4018,7 @@ mod tests {
             std::thread::spawn(move || release_pending(&p, &*c, &*c, Duration::from_millis(1)))
         };
         std::thread::sleep(Duration::from_millis(20));
-        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         releasing.join().unwrap().unwrap();
         assert_eq!(chain.releases.lock().unwrap().len(), 1);
         // Another chain where the request is still open but its commit-by slot has passed at
@@ -3948,20 +4057,20 @@ mod tests {
             (&later[..], "another commit-by slot"),
             (&good[..good.len() - 1], "cut short"),
         ] {
-            assert!(p.commit(&m, bytes, &records(), &PAD, &SALT).is_err(), "{what}");
+            assert!(p.commit(&m, bytes, &records(), &PAD, Some(&SALT)).is_err(), "{what}");
         }
         let at_other_seat = ChainProver { seat: [0x77; 32], ..p.clone() };
-        assert!(at_other_seat.commit(&m, &good, &records(), &PAD, &SALT).is_err(), "named for another seat");
+        assert!(at_other_seat.commit(&m, &good, &records(), &PAD, Some(&SALT)).is_err(), "named for another seat");
         // Fix 3: records other than the ones the seat endorsed.
         let mut other_records = records();
         other_records[0][7] ^= 1;
-        assert!(p.commit(&m, &good, &other_records, &PAD, &SALT).is_err(), "other records than the endorsed");
+        assert!(p.commit(&m, &good, &other_records, &PAD, Some(&SALT)).is_err(), "other records than the endorsed");
         // The commit-by slot no longer ahead of the cluster's newest slot.
         *chain.slot.lock().unwrap() = e.commit_by - FINALITY_SLOTS;
-        assert!(p.commit(&m, &good, &records(), &PAD, &SALT).is_err(), "too late to land");
+        assert!(p.commit(&m, &good, &records(), &PAD, Some(&SALT)).is_err(), "too late to land");
         *chain.slot.lock().unwrap() = START;
         assert!(chain.pending.lock().unwrap().is_empty(), "nothing posted");
-        p.commit(&m, &good, &records(), &PAD, &SALT).unwrap();
+        p.commit(&m, &good, &records(), &PAD, Some(&SALT)).unwrap();
         assert!(chain.pending.lock().unwrap().len() == 1);
         // The leaf is now marked: the same endorsement is refused before anything is sent, and a
         // second session's commitment, valid or not, does not land.
@@ -3971,7 +4080,7 @@ mod tests {
         let m2 = message_by(2, &solana_address(&[0x66; 32]));
         let mut hold2 = seat.hold_for(ACCT, solana_address(&[0x66; 32]), LINK.to_vec());
         assert!(hold2.endorse(&m2, &records(), &MASKED).is_err(), "the request is committed: no second endorsement");
-        assert!(other.commit(&m2, &good, &records(), &PAD, &SALT).is_err());
+        assert!(other.commit(&m2, &good, &records(), &PAD, Some(&SALT)).is_err());
         assert_eq!(chain.pending.lock().unwrap().len(), 1);
     }
 
@@ -3986,7 +4095,7 @@ mod tests {
             let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
             let m = message(1);
             let endorsement = hold.endorse(&m, &records(), &MASKED).unwrap();
-            prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, &SALT).unwrap();
+            prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, Some(&SALT)).unwrap();
             hold.committed(&m).unwrap();
             let owner = if other_owner { [0xee; 32] } else { OWNER };
             let l: &[u8] = if other_link { b"another link key" } else { LINK };
@@ -3999,7 +4108,7 @@ mod tests {
         let m = message(1);
         let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
         let endorsement = hold.endorse(&m, &records(), &MASKED).unwrap();
-        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &endorsement, &records(), &PAD, Some(&SALT)).unwrap();
         *chain.slot.lock().unwrap() = endorsed(&chain, &m, &records(), &endorsement).commit_by;
         assert!(hold.committed(&m).is_err(), "posted, never finalized by the commit-by slot");
         // Committed by another session before this one's statement is ready: no endorsement, no leaf.
@@ -4244,7 +4353,7 @@ mod tests {
         let m = message_for(1, &ACCT, &submitter(), Engine::Authenticated);
         let mut silent = seat.hold_for(ACCT, submitter(), LINK.to_vec());
         let bytes = silent.endorse(&m, &records(), &MASKED).unwrap();
-        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         let commit_by = endorsed(&chain, &m, &records(), &bytes).commit_by;
         let end = request::release_end(commit_by);
         let reg = || Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
@@ -4277,7 +4386,7 @@ mod tests {
         );
         assert!(check_endorsement(&*chain, &Endorsement { attempt: 1, ..e_old }, &sig_old).is_err(), "nor does it verify for attempt 1");
         let p_old = at_seat(SEAT2, other);
-        assert!(p_old.commit(&m_old, &old, &full(), &PAD, &SALT).is_err(), "the prover refuses before it sends anything");
+        assert!(p_old.commit(&m_old, &old, &full(), &PAD, Some(&SALT)).is_err(), "the prover refuses before it sends anything");
         assert!(chain.pending.lock().unwrap().len() == 1, "nothing posted");
         let s_old = Submission {
             request: ACCT,
@@ -4286,8 +4395,7 @@ mod tests {
             endorsement: old.as_slice().try_into().unwrap(),
             endorsed: e_old,
             records: &full(),
-            pad: PAD,
-            salt: SALT,
+            opening: crate::commit::Opening::Posted { pad: PAD, salt: SALT },
         };
         assert_eq!(
             FakeCommitter { chain: chain.clone(), submitter: solana_address(&other) }.commit(&s_old),
@@ -4298,7 +4406,7 @@ mod tests {
         let m2 = message_to(4, &ACCT, &submitter(), &SEAT2, Engine::Authenticated);
         let mut hold2 = seat2.hold_for(ACCT, submitter(), LINK.to_vec());
         let b2 = hold2.endorse(&m2, &records(), &MASKED).unwrap();
-        at_seat(SEAT2, SUBMITTER_SEED).commit(&m2, &b2, &records(), &PAD, &SALT).unwrap();
+        at_seat(SEAT2, SUBMITTER_SEED).commit(&m2, &b2, &records(), &PAD, Some(&SALT)).unwrap();
         hold2.committed(&m2).unwrap();
         hold2.release(&m2, &MASKED).unwrap();
         assert_eq!((reg().state, reg().attempt, reg().seat), (request::RELEASED, 1, SEAT2));
@@ -4309,7 +4417,7 @@ mod tests {
         chain.set_self_mode(ACCT);
         let m = message_for(1, &ACCT, &submitter(), Engine::Asymmetric);
         let bytes = seat.hold_for(ACCT, submitter(), LINK.to_vec()).endorse(&m, &records(), &MASKED).unwrap();
-        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         *chain.slot.lock().unwrap() = request::release_end(endorsed(&chain, &m, &records(), &bytes).commit_by) + 1;
         assert!(chain.reopen(ACCT));
         let r = Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
@@ -4328,7 +4436,7 @@ mod tests {
         let (chain, seat) = seat_on_chain(jorts_seat());
         let m = message_for(1, &ACCT, &submitter(), Engine::Authenticated);
         let bytes = seat.hold_for(ACCT, submitter(), LINK.to_vec()).endorse(&m, &records(), &MASKED).unwrap();
-        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         let end = request::release_end(endorsed(&chain, &m, &records(), &bytes).commit_by);
         // The deadline falls inside the release window: at every slot at most one of the two acts.
         chain.edit(&ACCT, |b| b[request::DEADLINE_SLOT..request::DEADLINE_SLOT + 8].copy_from_slice(&(end - 10).to_le_bytes()));
@@ -4375,7 +4483,11 @@ mod tests {
             let c = Config { context: session_context(&chain.cluster, &request, &me, &SEAT), ..cfg };
             seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
         };
-        let fee_for = |template_len| Floors::SEAT.floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER }).total;
+        let fee_for = |template_len| {
+            Floors::SEAT
+                .floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER })
+                .total
+        };
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);
         chain.set_check([9; 32], request::CHECK_TAGS);
         chain.set_template_len([9; 32], 12_296);
@@ -4614,7 +4726,7 @@ mod tests {
         let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
         hold.backstop = Duration::from_millis(30);
         let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
-        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         let pass = recover(&journal, &*chain).unwrap();
         assert!(pass.owed.is_empty() && pass.forgotten == 0, "the live hold's session is the hold's");
         // The outage outlasts the hold's backstop: the hold ends having posted nothing.
@@ -4673,7 +4785,7 @@ mod tests {
         let (chain, seat) = seat_on_chain(jorts_seat());
         let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
         let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
-        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         let reg = wait_committed(&*chain, &endorsed(&chain, &m, &records(), &bytes), Duration::from_millis(1)).unwrap();
         let commitments = chain.pending.lock().unwrap().len();
         assert_eq!(commitments, 1);
@@ -4763,7 +4875,7 @@ mod tests {
         assert!(reads * 3 < alone, "{reads} account reads in {span:?}; each waiting alone would make {alone}");
         // One prover commits: its hold sees it and releases.
         let (request, m, bytes, waiting) = sessions.remove(0);
-        ChainProver { request, ..prover(&chain, SUBMITTER_SEED) }.commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+        ChainProver { request, ..prover(&chain, SUBMITTER_SEED) }.commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         waiting.join().unwrap().unwrap();
         assert_eq!(chain.releases.lock().unwrap().len(), 1);
         // The others' commit-by slot passes: every wait ends.
@@ -4796,7 +4908,7 @@ mod tests {
             let bytes = hold.endorse(&m, &records(), &MASKED).unwrap();
             lock_of.push(*pqtlsn_sol_wire::release::endorsement_parts(&bytes).unwrap().lock);
             if [0, 1, 3].contains(&i) {
-                ChainProver { request: *r, ..prover(&chain, SUBMITTER_SEED) }.commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();
+                ChainProver { request: *r, ..prover(&chain, SUBMITTER_SEED) }.commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
             }
             holds.push((hold, m));
         }

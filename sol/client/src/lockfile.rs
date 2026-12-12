@@ -183,7 +183,7 @@ pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
 pub struct Terms<'a> {
     pub subject: Address,
     pub quorum: u8,
-    /// The seats (by address and by measurement) and provers whose readings count, fixed here.
+    /// The seats (by address, and by image on a platform) and provers whose readings count, fixed here.
     pub lists: &'a crate::sentry::Lists,
     pub bounty: u64,
     pub deadline_slots: u64,
@@ -208,12 +208,11 @@ pub struct Watch {
 use crate::{r, rs, w};
 
 /// The instruction builders of one deployment of the attestation program, its escrows of the
-/// deployment's DREGG mint, reading seats of the base program `base`.
+/// deployment's DREGG mint.
 #[derive(Clone, Copy, Debug)]
 pub struct AttIx {
     pub program: Address,
     pub mint: Address,
-    pub base: Address,
 }
 
 impl AttIx {
@@ -287,16 +286,8 @@ impl AttIx {
     /// `Fill {index, at}` with response `at` of the open crates.io reading `request` under
     /// `sentry` (the attestation's), paying `requester_token` while OPEN.
     pub fn fill(&self, att: Address, sentry: Address, request: Address, requester_token: Address, index: u16, at: &crate::sentry::At) -> Instruction {
-        let accounts = vec![
-            w(att),
-            r(sentry),
-            r(request),
-            r(at.results),
-            w(self.escrow(&att)),
-            w(requester_token),
-            r(self.mint),
-            r(crate::TOKEN_2022),
-        ];
+        let accounts =
+            vec![w(att), r(sentry), r(request), r(at.results), w(self.escrow(&att)), w(requester_token), r(self.mint), r(crate::TOKEN_2022)];
         self.ix(accounts, [&[2u8][..], &index.to_le_bytes(), &at.bytes()].concat())
     }
 

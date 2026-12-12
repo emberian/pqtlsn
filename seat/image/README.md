@@ -64,17 +64,38 @@ It downloads the pins into `target/dl`, installs Rust into its own `target/rustu
 - `inputs.txt`: the commit, a digest of the source tree and of the recipe, the deployment, what the
   image's configuration pins (the pool; per deployment the program, genesis, RPC hosts, root hashes,
   identities and their ports), `rustc -vV`, the C compiler and the pins;
-- `measure.txt` / `measure.json`: `measure.py seat.efi`.
+- `measure.txt` / `measure.json`: `measure.py seat.efi`;
+- `gpt.bin`: the first 34 sectors of `mkdisk.py`'s boot disk, whose GPT TDVF measures into RTMR1.
 
 `SEAT_VARIANT=dev` builds the same recipe from the working tree into `target/out-dev/<name>`, for
 trying a change before it is committed; its `inputs.txt` names no commit and it is never published.
 
     seat/image/verify.sh <deployment> <commit>
 
-rebuilds a released image and compares it with `RELEASES.json`, the history of released images:
-each with its commit, its `seat.efi` hash, RTMR1 and RTMR2, and every measurement seen for it on
-real hardware with the quote, the event log and the cloud's launch endorsement as evidence
-(`releases.py`, whose `lint` checks that each listed measurement is the one its registers give).
+rebuilds a released image and compares it with `RELEASES.json` (`releases.py check`): the same
+`seat.efi`, RTMR2, and RTMR1, computed from the build's `gpt.bin` (the GPT of `mkdisk.py`'s disk)
+under the firmware events of every platform not withdrawn; it prints the image hash.
+
+`RELEASES.json` holds the two halves of measurement version 3 (`pqtlsn_attest::binding`):
+
+- **images**, one per deployment and commit: what a rebuild must give, RTMR1, RTMR2, RTMR3,
+  MRCONFIGID and MROWNERCONFIG (the last three zero), the image hash
+  `SHA-256("pqtlsn/image/v3" || RTMR1 || RTMR2 || RTMR3 || MRCONFIGID || MROWNERCONFIG)`, and the
+  quotes of boots of it;
+- **platforms**, one per machine type and firmware build seen on real hardware, whatever image it
+  ran: MRTD, RTMR0, TDATTRIBUTES, XFAM and the platform hash
+  `SHA-256("pqtlsn/platform/v3" || MRTD || RTMR0 || TDATTRIBUTES || XFAM)`, with the boot's quote,
+  its event log, Intel's collateral for its PCK platform and the time it was checked at, and
+  Google's launch endorsement of the firmware.
+
+A consumer accepts a seat whose image and platform are both listed and whose TCB meets Intel's
+floors. `releases.py lint` verifies every entry from its evidence: each quote's PCK chain up to
+Intel's SGX Root CA, the QE report and the TD report's signatures (in Python, apart from the Rust
+checker), the registers each entry states, each event log replayed to its quote's RTMR0-3, the
+collateral's signature, FMSPC and validity at the time named, the endorsement's MRTD. The TCB status against that collateral is
+`pqtlsn-sol measurements follow`'s (`pqtlsn_attest::host::check_quote`). Its tests:
+
+    python3 seat/image/releases_test.py
 
 Two builds of the same tree must print the same `SHA256SUMS`. If they do not, compare the first file
 that differs (`pqtlsn` before `initrd.cpio` before `seat.efi`) with `diffoscope`.
@@ -109,13 +130,13 @@ computes from the file alone:
 
 What it does not give is RTMR1, or an RTMR2 anyone has seen. On TDX, PCRs 2-6 share RTMR1, which also
 holds TDVF's own events (GPT, boot variables, separators). Those, and which RTMR2 model holds, come from
-one TDX boot's event log (CCEL). With MRTD and RTMR0 (the firmware and the VM's shape) they make the
-published tuple.
+one TDX boot's event log (CCEL): `eventlog.py rtmr1` and `predict` give RTMR1, the image hash and the
+platform hash (MRTD, RTMR0: the firmware and the VM's shape) from the image and a reference boot.
 
 Anything the host puts on the ESP besides this file changes RTMR2: under TDX without Secure Boot,
 systemd-stub takes a boot option's command line over the built-in one and measures it into PCR 12,
 and it measures add-ons, credentials and system extensions it finds next to the UKI. A seat booted
-like that does not match the published measurement; the host can stop a seat from attesting, not
+like that does not match the published image; the host can stop a seat from attesting, not
 make another one attest as this one. The stub ignores SMBIOS command-line extras in a confidential VM.
 
 ## A development boot (no attestation)
@@ -132,5 +153,5 @@ equal `measure.py`'s, and PCR 12 must be zero (no command line but the UKI's).
 - `deployments/mainnet` and `deployments/devnet-mainnet` have no mainnet program id until the program is deployed
   there; the build refuses them until then.
 - `RELEASES.json` lists the images of `cd508ea`, from before the image's description and its supervisor: no
-  image of this recipe is released yet, and each of its images has a new measurement.
+  image of this recipe is released yet, and each of its images has a new image hash.
 - The VM's clock is the host's (kvmclock/RTC); the seat bounds it by chain time (120 s).

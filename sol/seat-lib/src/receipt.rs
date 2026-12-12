@@ -100,9 +100,9 @@ pub fn seat_pins(seat_keys: &[Vec<u8>], link: &[u8; 32]) -> Result<Vec<[u8; 32]>
 pub fn verify_committed(receipt: &Receipt, cluster: &crate::chain::Cluster, request: &[u8; 32], c: &Committed) -> Result<Verified> {
     let m = SignedMessage::parse(&receipt.signed_message)?;
     let st = &m.statement;
-    if st.kind() != Kind::SharedDeferred {
+    if !matches!(st.kind(), Kind::SharedDeferred | Kind::SharedSealed) {
         return Err(MpcError::Refused(
-            "not a deferred receipt: a relayed or resumed statement binds its response itself, no request account to read",
+            "not a deferred or sealed receipt: a relayed or resumed statement binds its response itself, no request account to read",
         ));
     }
     if st.context != session_context(cluster, request, &c.submitter, &c.seat) {
@@ -111,7 +111,7 @@ pub fn verify_committed(receipt: &Receipt, cluster: &crate::chain::Cluster, requ
     if Some(c.statement_digest) != statement_digest(&receipt.signed_message) {
         return Err(MpcError::Refused("the request committed another statement"));
     }
-    if !matches!(c.state, rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED) {
+    if !matches!(c.state, rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::SEALED) {
         return Err(MpcError::Refused("the seat has not released the request (it is not past COMMITTED)"));
     }
     seat_pins(&receipt.seat_keys, &c.seat_link_key)?;

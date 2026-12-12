@@ -566,6 +566,18 @@ impl Party {
             macs[p] = take_u(&mut self.pre.cot_macs[p]);
             keys[p] = take_u(&mut self.pre.cot_keys[p]);
         }
+        if n == 2 {
+            // One peer: its pools already are the rows (one MAC and one key per bit), moved
+            // rather than copied into fresh vectors (and the copies wiped), which with a
+            // triple batch's millions of bits was a quarter of a gigabyte of writes.
+            let p = peers[0];
+            let (mut bits, mut macs, mut keys) = (std::mem::take(&mut raw[p]), std::mem::take(&mut macs[p]), std::mem::take(&mut keys[p]));
+            bits.truncate(m);
+            macs.truncate(m);
+            keys.truncate(m);
+            self.pre.made_abits += m as u64;
+            return Ok(AuthBits { w: 1, me, bits, macs, keys });
+        }
         let bits: Vec<u8> = raw[peers[0]].clone();
         if n > 2 {
             // Fix: tell every peer how this party's bits differ from the ones it holds MACs on.

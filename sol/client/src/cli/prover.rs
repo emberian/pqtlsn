@@ -44,6 +44,15 @@ pub enum Cmd {
     /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file
     /// that does not exist yet, funded.
     ///
+    /// It keeps sessions prepared ahead with each seat it dials over tcp (`[<profile>.prover.warm]`:
+    /// `sessions` per seat, default 1, 0 for none; `ttl_s`, default the seat's limit less 30 s;
+    /// `max_mb`, default 4096; `max_request_len`, default 768; `requests`, default [1]; `group`,
+    /// default hybrid): links, base OTs, preprocessing, key share and stages garbled ahead, made
+    /// before any request and bound to one it takes, which then runs from its handshake. A seat
+    /// prepares only for prover keys it lists (this prover's pin) or against its puzzle; until one
+    /// does, and for a request no held session fits, the session runs cold. One `warm:` line per
+    /// change.
+    ///
     /// With `[<profile>.prover.direct]` it also keeps an endpoint open that a seat in a browser tab
     /// dials (WebTransport, and wss beside it), and serves through it a pool request that names
     /// this prover and lists a seat the profile has no entry for (and none it has): it waits
@@ -346,7 +355,8 @@ fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (Strin
             max_request_len: w.max_request_len,
         })
         .collect();
-    let settings = crate::warm::Settings { sessions: w.sessions, ttl: (w.ttl_s > 0).then(|| Duration::from_secs(w.ttl_s)), max_mb: w.max_mb, classes };
+    let settings =
+        crate::warm::Settings { sessions: w.sessions, ttl: (w.ttl_s > 0).then(|| Duration::from_secs(w.ttl_s)), max_mb: w.max_mb, classes };
     let view: std::sync::Arc<dyn pqtlsn_sol_seat::chain::ChainView> = ctx.chain.clone();
     Some(crate::warm::Pool::resident(view, seed, dialed, settings))
 }
@@ -920,6 +930,7 @@ impl Prover<'_> {
             check: None,
             spki_sha256: Some(pinned),
             template: Some(key_at(&d, rq::TEMPLATE)),
+            sealed_to: None,
         };
         // A seat the profile has no entry for, and no attestation record naming where it answers,
         // is a tab that dials this prover's endpoint.
@@ -928,8 +939,16 @@ impl Prover<'_> {
             _ => None,
         };
         // Its settlement and its buffer's close ride with its last `Open` when they fit.
-        let outcome =
-            answer::attempt(ctx, request, &q, reach_by, pqtlsn_mpc::session::Engine::Authenticated, Some(crate::finish::Finish::Prover), self.warm.as_ref(), out);
+        let outcome = answer::attempt(
+            ctx,
+            request,
+            &q,
+            reach_by,
+            pqtlsn_mpc::session::Engine::Authenticated,
+            Some(crate::finish::Finish::Prover),
+            self.warm.as_ref(),
+            out,
+        );
         self.mine.entry(*request).or_insert(0);
         match outcome? {
             answer::Outcome::Lost { by } => Ok(json!({

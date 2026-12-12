@@ -9,7 +9,7 @@ use crate::out::Out;
 use crate::profile::Res;
 use pqtlsn_sol_seat::soltx::Address;
 
-mod attest;
+pub mod attest;
 mod create;
 mod manage;
 mod run;
@@ -38,8 +38,9 @@ pub enum Cmd {
     /// End a seat's key now (its owner): no release of it lands from this slot, and no consumer
     /// takes it again.
     Expire(manage::Target),
-    /// Close a seat's account (its owner, once no unsettled request names it), its whole rent back;
-    /// each request it released recorded its owner, who is still paid for them.
+    /// Close a seat's account (its owner, once no unsettled request names it), its whole rent back,
+    /// and an attested seat's record in the same transaction (its rent to the payer it names); each
+    /// request it released recorded its owner, who is still paid for them.
     Close(manage::Target),
     /// A seat's attestation in an Intel TDX trust domain: its quote, its registration, its record,
     /// and Intel's collateral the program checks it against.

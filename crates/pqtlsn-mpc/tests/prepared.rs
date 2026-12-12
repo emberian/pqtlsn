@@ -541,3 +541,141 @@ fn a_session_waiting_for_its_commitment_holds_no_daemon_slot() {
     assert!(seats.join().unwrap().iter().all(Result::is_ok));
     assert_eq!((admission.in_use(), admission.waiting()), ((0, 0), 0));
 }
+
+/// Item 1 (warm pool), the seat's half, over TCP under a daemon's admission: a prepared session is
+/// booked in the same budget as a running one, at what it holds until its bind
+/// (`daemon::prepared_memory`). With a budget of two and a half such sessions, one prepared session
+/// is held; a second is refused at its hello (it would leave no room for a running session), and a
+/// session bound at its hello is admitted in the place kept beside the prepared one and served to
+/// its release. A bind whose response limit needs more than the budget has left is refused and
+/// gives the booking back; a session prepared after it binds to a served request in its place and
+/// is released, its booking moved to the bound session's; one never bound gives its booking back at
+/// the seat's limit.
+#[test]
+fn a_seat_books_prepared_sessions_in_its_budget_and_keeps_a_place_for_a_running_one() {
+    use pqtlsn_mpc::daemon::{prepared_memory, Admission, DaemonConfig, Deadlines};
+    use pqtlsn_mpc::remote::{connect_prover_with, serve_notary_admitted};
+    let _g = serial();
+    // One stand-in server key for every session of the test, which the seat's policy trusts.
+    let (first, key_der) = common::server::pki_named(common::HOST);
+    let (root, leaf) = (first.root_der.clone(), first.leaf_der().to_vec());
+    let pki = || common::server::pki_from_der(root.clone(), leaf.clone(), &key_der);
+    let policy = common::policy(&root);
+    let ledger = Ledger::new(Duration::from_secs(60));
+    let (prepared_ctx, hello_ctx) = ([0xb1; 32], [0xb2; 32]);
+    ledger.open(prepared_ctx);
+    ledger.open(hello_ctx);
+    let prover_digest = pqtlsn_crypto::keccak::sha3_256(&prover_key().public_key());
+    let cfg = config(Engine::Asymmetric, Release::Deferred);
+    let one = prepared_memory(&pqtlsn_mpc::session::Config { bind: BindAt::Message, ..cfg });
+    // A seat daemon whose prepared sessions stay unbound for at most `ttl`, admitting within a
+    // budget of two and a half prepared sessions.
+    let start = |ttl: Duration| {
+        let notary_policy = policy.clone();
+        let notary = Arc::new(NotaryConfig {
+            policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+            engines: vec![Engine::Asymmetric],
+            identity: Arc::new(seat_link()),
+            limits: NotaryLimits {
+                deferred: Some(Arc::new(LedgerSeat { ledger: ledger.clone(), provers: Some(vec![prover_digest]) })),
+                prepared: Some(Prepared::new(2, 2, ttl)),
+                ..NotaryLimits::default()
+            },
+        });
+        let admission = Admission::new(4, one * 5 / 2);
+        let daemon = DaemonConfig { admission: admission.clone(), deadlines: Deadlines::default(), quorum: None };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for c in listener.incoming() {
+                let (notary, daemon) = (notary.clone(), daemon.clone());
+                std::thread::spawn(move || serve_notary_admitted(c.unwrap(), &notary, Some(&daemon), |_| {}));
+            }
+        });
+        (addr, admission)
+    };
+    let (addr, admission) = start(Duration::from_secs(600));
+    let seat = SeatKey::Keccak256({
+        use pqtlsn_wire::Keccak;
+        pqtlsn_crypto::keccak::Keccak256.hash(&seat_link().public_key())
+    });
+    let prepare_at = |addr: std::net::SocketAddr| prepare_prover(cfg, std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat);
+    let prepare = || prepare_at(addr);
+    let busy = "the notary is at its session cap or memory budget";
+    let settle = |admission: &Admission, want: (usize, usize)| {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while admission.in_use() != want && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(admission.in_use(), want);
+    };
+    let binding = |records: u32, bytes: u32| Binding {
+        context: prepared_ctx,
+        template: template_of(REQUEST),
+        release: Release::Deferred,
+        response_check: ResponseCheck::TagsAndClose,
+        max_response_records: records,
+        max_response_bytes: bytes,
+        server_name: common::HOST.into(),
+    };
+
+    // One prepared session, booked whole; a second would leave no running session room.
+    let mut held = prepare().unwrap();
+    held.prepare_ahead().unwrap();
+    assert_eq!((admission.in_use(), admission.prepared()), ((1, one), 1));
+    assert_eq!(refusal(prepare()), busy);
+    assert_eq!(admission.in_use(), (1, one), "the refused hello booked nothing");
+
+    // The control: a session bound at its hello is admitted beside it and released.
+    let mut running = connect_prover_with(
+        pqtlsn_mpc::session::Config { context: hello_ctx, ..cfg },
+        policy.clone(),
+        std::net::TcpStream::connect(addr).unwrap(),
+        prover_key(),
+        Some(ledger.prover()),
+        seat,
+    )
+    .unwrap();
+    running.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut running, pki(), ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(r.unwrap().release.server_application_traffic_secret, seen.sats);
+    assert!(ledger.entry(&hello_ctx).unwrap().release.is_some());
+    drop(running);
+    settle(&admission, (1, one));
+
+    // A bind whose response limit lets the check read a thousand records (within the relayed
+    // response the session was prepared for): more than the budget has left. Refused, and the
+    // session's end gives its booking back.
+    held.garble_request(common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]).unwrap();
+    assert_eq!(refusal(bind_prover(&mut held, &binding(1000, 1 << 20), policy.clone(), Some(ledger.prover()), seat)), busy);
+    drop(held);
+    settle(&admission, (0, 0));
+    assert_eq!(admission.prepared(), 0);
+
+    // Prepared again, bound to the served request with a limit the budget takes: its booking moves
+    // to the bound session's, and the session is released.
+    let mut bound = prepare().unwrap();
+    bound.prepare_ahead().unwrap();
+    bound.garble_request(common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]).unwrap();
+    bind_prover(&mut bound, &binding(3, 16 << 10), policy.clone(), Some(ledger.prover()), seat).unwrap();
+    assert_eq!(admission.prepared(), 0, "bound: a running session now");
+    let bound_cfg = binding(3, 16 << 10).bound_config(&pqtlsn_mpc::session::Config { bind: BindAt::Message, ..cfg }).unwrap();
+    let rebooked = pqtlsn_mpc::daemon::session_memory(&bound_cfg);
+    assert_ne!(rebooked, one, "the bound limits are not the prepared ones");
+    assert_eq!(admission.in_use(), (1, rebooked), "booked for the bound session, in place of the prepared booking");
+    let (r, seen) = run_against_test_server(&mut bound, pki(), ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(r.unwrap().release.server_application_traffic_secret, seen.sats);
+    assert!(ledger.entry(&prepared_ctx).unwrap().release.is_some());
+    drop(bound);
+    settle(&admission, (0, 0));
+
+    // Never bound, at a seat that holds a prepared session for two seconds: the seat drops it at
+    // its limit and its booking with it.
+    let (short, admission) = start(Duration::from_secs(2));
+    let mut idle = prepare_at(short).unwrap();
+    idle.prepare_ahead().unwrap();
+    assert_eq!((admission.in_use(), admission.prepared()), ((1, one), 1));
+    std::thread::sleep(Duration::from_secs(2));
+    settle(&admission, (0, 0));
+    assert_eq!(admission.prepared(), 0);
+}

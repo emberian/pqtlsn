@@ -23,20 +23,22 @@ const manifests = new Map();
 let generation = 0;
 
 refusals.words = {
-  1: "ACCOUNT: an account is not the one expected", 2: "TERMS: the terms are refused (at most 8 seats, measurements and provers together, at least one seat or measurement, quorum 1 to the listed seats or 8 with a measurement, a deadline, a watch pool needs a flag bounty and watch slots)",
+  1: "ACCOUNT: an account is not the one expected", 2: "TERMS: the terms are refused (at most 8 seats and 18 entries over seats, images, platforms and provers, at least one seat or image, images and platforms together or neither, quorum 1 to the listed seats or 8 with an image, a deadline, a watch pool needs a flag bounty and watch slots)",
   3: "STATE", 4: "NOT_PAYER", 5: "FULL", 6: "ORDER: an entry out of order or not a crates.io name and version", 7: "INDEX", 8: "SENTRY: the sentry, or the artifact, is not the attestation's sentry's",
   9: "SUBJECT: the artifact is of another crate and version, or holds no reading", 10: "SEAT: neither a listed seat nor an attested one",
-  11: "COUNTED: that seat already counted", 12: "NOT_WANTED", 13: "INCOMPLETE: not every entry posted", 14: "NOT_YET", 15: "TOKEN", 16: "PROGRAM: the subject is not an executable program, or its ProgramData is not its own", 17: "LATE",
+  11: "COUNTED: that seat, or another identity of its machine, already counted", 12: "NOT_WANTED", 13: "INCOMPLETE: not every entry posted", 14: "NOT_YET", 15: "TOKEN", 16: "PROGRAM: the subject is not an executable program, or its ProgramData is not its own", 17: "LATE",
   18: "NOTHING_NEW", 19: "KIND", 20: "EVIDENCE: the request is not a reading of this entry under the sentry's terms",
-  21: "MEASUREMENT: an attested seat running a measurement the attestation does not list", 22: "FLOOR: an attested seat appraised below the attestation's floors", 23: "PROVER: the reading's prover is not one the attestation lists",
+  21: "IMAGE: an attested seat whose image the attestation does not list", 22: "FLOOR: an attested seat appraised below the attestation's floors", 23: "PROVER: the reading's prover is not one the attestation lists",
+  24: "PLATFORM: an attested seat of a listed image, on a platform the attestation does not list",
 };
 
-/** Whether lists `t` (seats, measurements, floors, provers) accept reading `rd` (explorer/sentry.js
- *  readingOf): its seat listed, or attested with a listed measurement over the floors; its prover
- *  listed, if any is (pqtlsn_sol_wire::accept). */
+/** Whether lists `t` (seats, images, platforms, floors, provers) accept reading `rd`
+ *  (explorer/sentry.js readingOf): its seat listed, or attested with its image listed AND its
+ *  platform listed AND over the floors; its prover listed, if any is (pqtlsn_sol_wire::accept). */
 function accepts(t, rd) {
   const a = rd.attested, f = t.floors || {};
-  const seatOk = t.seats.includes(rd.seat) || (!!a && t.measurements.includes(a.measurement) && a.status <= (f.maxStatus ?? 1) && a.tcbEval >= (f.minTcbEval ?? 0) && a.tcbDate >= (f.minTcbDate ?? 0));
+  const seatOk = t.seats.includes(rd.seat) || (!!a && t.images.includes(a.image) && t.platforms.includes(a.platform)
+    && a.status <= (f.maxStatus ?? 1) && a.tcbEval >= (f.minTcbEval ?? 0) && a.tcbDate >= (f.minTcbDate ?? 0));
   return seatOk && (!t.provers.length || t.provers.includes(rd.prover));
 }
 
@@ -45,8 +47,9 @@ function accepts(t, rd) {
  *  vulnerability: its author withdrew the version, for whatever reason. */
 const flagWhy = (f) => (f.kind === "ADVISORY" ? `ADVISORY ${f.id || "(no id)"}: an advisory OSV lists for this version` : f.kind === "YANKED" ? "YANKED: its author withdrew this version from new resolution; crates.io records no reason, so none can be notarized (a yank is not itself a vulnerability)" : f.kind);
 
-/** How a reading's seat counts, in words: `listed`, or `attested <measurement>…`. */
-const howAccepted = (t, rd) => (t.seats.includes(rd.seat) ? "listed" : rd.attested ? `attested, running ${rd.attested.measurement.slice(0, 12)}…` : "not accepted");
+/** How a reading's seat counts, in words: `listed`, or attested, by its image and platform, as its
+ *  machine. */
+const howAccepted = (t, rd) => (t.seats.includes(rd.seat) ? "listed" : rd.attested ? `attested, image ${rd.attested.image.slice(0, 12)}… on platform ${rd.attested.platform.slice(0, 12)}…, as machine ${rd.attested.machine.slice(0, 12)}…` : "not accepted");
 
 /** The seats this site knows, in words (anything else is shown by address alone). */
 const seatLabel = () => (!C.custom && C.name === "devnet" && C.services.seat ? { [C.services.seat]: "the project's devnet seat, on ember's machine bb2" } : {});
@@ -62,11 +65,13 @@ async function main() {
   if (!C.programs.lockfile || !C.url) { st.set("No lockfile program on this cluster (or no endpoint): nothing to read."); return; }
   st.set("loading the layouts");
   ({ L, S } = await loadLayouts(manifest));
-  ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, base: C.programs.sol, pda });
+  ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, pda });
   await checkGenesis(C);
   await loadMint(C);
   $("seats").value = C.services.seat || "";
   $("osv").value = C.services.osvSentry || "";
+  // At least a day of slots (counted at the fastest plausible slot: pqtlsn_sol_wire::timing::DAY_SLOTS).
+  $("deadline").value = String(L.timing.DAY_SLOTS);
   $("look").onclick = () => { location.hash = `#program=${$("target").value.trim()}`; };
   window.addEventListener("hashchange", () => route());
   setupCreate();
@@ -180,8 +185,9 @@ async function renderAttestation(address, acc, slot) {
       sentryAcc ? h("span", { class: "dim" }, ` (${sentryD ? sentryWords(sentryD) : "not a sentry of this cluster's sentry program"})`) : h("span", { class: "bad" }, " (no such account)")]),
     L1("3. who counts", [`${a.quorum} distinct accepted seat${a.quorum > 1 ? "s" : ""} must agree per entry, fixed when it was created. Seats by address: `,
       a.seats.length ? a.seats.map((s, k) => [k ? ", " : "", h("a", { href: explorerLink(C, `seat/${s}`), class: "addr" }, s), seatLabel()[s] ? ` (${seatLabel()[s]})` : "", seatAccs[k] ? "" : h("span", { class: "dim" }, " (closed)")]) : "none",
-      a.measurements.length ? [". Any attested seat running ", a.measurements.map((m, k) => [k ? ", " : "", h("span", { class: "hash" }, m)]),
-        ` (Intel TCB ${a.floors.maxStatus === 0 ? "UpToDate" : "UpToDate or SWHardeningNeeded"}${a.floors.minTcbEval ? `, evaluation ${a.floors.minTcbEval} or later` : ""}): each such seat counts as one, whoever runs it, so this trusts every machine running that image`] : "",
+      a.images.length ? [". Any attested seat whose image is ", a.images.map((m, k) => [k ? " or " : "", h("span", { class: "hash" }, m)]),
+        ", on the platform ", a.platforms.map((m, k) => [k ? " or " : "", h("span", { class: "hash" }, m)]),
+        ` (Intel TCB ${a.floors.maxStatus === 0 ? "UpToDate" : "UpToDate or SWHardeningNeeded"}${a.floors.minTcbEval ? `, evaluation ${a.floors.minTcbEval} or later` : ""}): each such seat counts as its machine, whoever runs it, so this trusts every machine running a listed image on a listed platform`] : "",
       ". Provers: ", a.provers.length ? a.provers.map((p, k) => [k ? ", " : "", h("span", { class: "addr" }, p)]) : "anyone (a reading is then as good as its seat alone)"]),
     L1("4. state", h("b", { class: a.state === "COMPLETE" ? "ok" : a.state === "FAILED" ? "bad" : "warn" }, `${a.state}${a.state === "OPEN" ? `: ${a.present} of ${a.nEntries} entries present, waiting for keepers until ${slotWhen(a.deadlineSlot, slot)}` : ""}`)),
     L1("5. the owner's statement", a.authoritySigned
@@ -209,7 +215,7 @@ async function renderAttestation(address, acc, slot) {
   ]);
   const rows = a.entries.map((e, i) => {
     // The seats this entry counted (the program checked each against the lists when it counted).
-    const counted = e.counted.map((s) => h("div", {}, h("span", { class: "addr", title: s }, short(s)), h("span", { class: "dim" }, a.seats.includes(s) ? " (listed)" : " (an attested seat, by its measurement)")));
+    const counted = e.counted.map((s) => h("div", {}, h("span", { class: "addr", title: s }, short(s)), h("span", { class: "dim" }, a.seats.includes(s) ? " (listed)" : " (an attested seat, by its image and platform, as its machine)")));
     if (e.state === "WANTED") counted.push(h("div", { class: "dim" }, `${e.counted.length} of ${a.quorum} seats so far`));
     // The sentry's first and latest readings of the version: which seat served each, how this
     // attestation's lists take it, who proved it, and whether it names this entry's checksum.
@@ -251,7 +257,7 @@ async function renderAttestation(address, acc, slot) {
     h("h3", {}, "Attestation ", h("a", { href: link, class: "addr" }, address)),
     kv(checks), money,
     trust(a.seats, seatLabel()),
-    a.measurements.length ? h("p", { class: "notice" }, "This attestation also counts attested seats nobody named, by what they run: a seat whose Intel TDX quote the chain checked, running a listed measurement. Each counts as itself and is paid as itself; several may be one operator's. Seats accepted by measurement tolerate a fault of one machine, not a break of the TEE or of the image.") : null,
+    a.images.length ? h("p", { class: "notice" }, "This attestation also counts attested seats nobody named, by what they run: a seat whose Intel TDX quote the chain checked, running a listed image on a listed platform. Each counts as its machine (the PPID Intel's certificate names), so seat identities of one machine count once; several machines may be one operator's. Seats accepted by image tolerate a fault of one machine, not a break of the TEE, of the image or of a listed platform's firmware.") : null,
     h("h3", {}, `Entries (${a.posted} of ${a.nEntries} posted)`),
     table(["crate version", "state", "checksum (the lockfile's)", "the seats it counted", "the sentry's first and latest readings", "OSV", "flags"], rows),
     flags.length ? [h("h3", {}, "Flags"), flagRows] : null,
@@ -266,7 +272,7 @@ async function renderAttestation(address, acc, slot) {
 /** A sentry (`sentryOf`) in words. */
 function sentryWords(s) {
   const n = (k, one) => `${k} ${one}${k === 1 ? "" : "s"}`;
-  const who = `${n(s.seats.length, "seat")} by address${s.measurements.length ? `, attested seats running ${n(s.measurements.length, "measurement")}` : ""}, ${s.provers.length ? `${n(s.provers.length, "listed prover")}` : "any prover"}`;
+  const who = `${n(s.seats.length, "seat")} by address${s.images.length ? `, attested seats of ${n(s.images.length, "image")} on ${n(s.platforms.length, "platform")}` : ""}, ${s.provers.length ? `${n(s.provers.length, "listed prover")}` : "any prover"}`;
   return `${s.source} at ${s.name}, ${n(s.spkis.length, "pinned TLS key")}, ${who}, admin ${short(s.admin)}`;
 }
 
@@ -363,7 +369,7 @@ function setupCreate() {
   $("root").oninput = closeOver;
   $("manifests").onchange = () => takeManifests([...$("manifests").files]).catch((e) => $("manifest-summary").replaceChildren(h("p", { class: "bad" }, e.message)));
   $("subject").onchange = () => subjectInfo().catch((e) => $("subject-info").replaceChildren(h("p", { class: "bad" }, e.message)));
-  for (const id of ["seats", "measurements", "provers", "quorum", "bounty", "deadline", "osv"]) $(id).oninput = ready;
+  for (const id of ["seats", "images", "platforms", "provers", "quorum", "bounty", "deadline", "osv"]) $(id).oninput = ready;
   wallets().then((ws) => {
     $("wallet-list").replaceChildren(...(ws.length ? ws.map((w, i) => h("option", { value: String(i) }, w.name)) : [h("option", { value: "" }, "no Wallet Standard wallet found in this browser")]));
     $("connect").disabled = !ws.length;
@@ -405,19 +411,21 @@ async function subjectInfo() {
 
 function terms() {
   const list = (id) => $(id).value.split(",").map((s) => s.trim()).filter(Boolean);
-  const seats = list("seats"), measurements = list("measurements").map((m) => m.toLowerCase()), provers = list("provers");
+  const seats = list("seats"), provers = list("provers");
+  const images = list("images").map((m) => m.toLowerCase()), platforms = list("platforms").map((m) => m.toLowerCase());
   [...seats, ...provers].forEach((s) => { if (!isAddress(s)) throw new Error(`${s}: not an address`); });
-  measurements.forEach((m) => { if (!/^[0-9a-f]{64}$/.test(m)) throw new Error(`${m}: a measurement is 64 hex digits`); });
+  images.forEach((m) => { if (!/^[0-9a-f]{64}$/.test(m)) throw new Error(`${m}: an image is 64 hex digits`); });
+  platforms.forEach((m) => { if (!/^[0-9a-f]{64}$/.test(m)) throw new Error(`${m}: a platform is 64 hex digits`); });
   const floors = { maxStatus: 1, minTcbEval: 0, minTcbDate: 0 };
-  acceptWire({ seats, measurements, floors, provers });
+  acceptWire({ seats, images, platforms, floors, provers });
   const quorum = Number($("quorum").value);
-  const most = measurements.length ? S.lockfile.consts.MAX_QUORUM : seats.length;
-  if (!Number.isInteger(quorum) || quorum < 1 || quorum > most) throw new Error(`quorum: 1 to ${measurements.length ? `${most} (seats accepted by measurement are any number)` : "the number of seats"}`);
+  const most = images.length ? S.lockfile.consts.MAX_QUORUM : seats.length;
+  if (!Number.isInteger(quorum) || quorum < 1 || quorum > most) throw new Error(`quorum: 1 to ${images.length ? `${most} (machines accepted by image are any number)` : "the number of seats"}`);
   const deadlineSlots = BigInt($("deadline").value.trim());
   if (deadlineSlots <= 0n) throw new Error("a deadline of at least one slot");
   const osv = $("osv").value.trim();
   if (osv && !isAddress(osv)) throw new Error("the OSV sentry: an address, or nothing");
-  return { subject: subject.id, quorum, seats, measurements, floors, provers, bounty: units($("bounty").value), deadlineSlots, flagBounty: 0n, watchPool: 0n, watchSlots: 0n, osvSentry: osv || null };
+  return { subject: subject.id, quorum, seats, images, platforms, floors, provers, bounty: units($("bounty").value), deadlineSlots, flagBounty: 0n, watchPool: 0n, watchSlots: 0n, osvSentry: osv || null };
 }
 
 function ready() {
@@ -437,7 +445,7 @@ async function attest() {
   const t = terms();
   if (!C.services.sentryAdmin) throw new Error("this page knows no crates.io sentry on this cluster: attest with `pqtlsn-sol lockfile attest`");
   const sentry = b58encode((await pda([utf8("sentry"), b58decode(C.services.sentryAdmin)], C.programs.sentry))[0]);
-  const keeperServes = t.seats.includes(C.services.seat) || t.measurements.length > 0;
+  const keeperServes = t.seats.includes(C.services.seat) || t.images.length > 0;
   // One attestation per (program, lockfile, payer) in flight: a retry resumes it from the chain at
   // its first missing step, and never creates a second one while the first may still land.
   const key = `watchtower ${C.name} ${C.programs.lockfile} ${t.subject} ${lock.root} ${hex(entriesDigest(lock.entries))} ${signer.address}`;

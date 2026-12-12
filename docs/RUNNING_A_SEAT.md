@@ -98,7 +98,9 @@ The seat refuses, at the prover's hello and before any work, every request that 
 - a request account of the configured program, OPEN, before its deadline, for the submitter this hello names:
   after its ML-DSA signature and the puzzle, the prover's admission block names the request and the Solana key
   that will commit, signed by that key over the session id, and the seat checks the signature and that the
-  request allows the key (a self-proving request its requester; a pool request the prover it names, or any).
+  request allows the key at the seat's finalized slot (a self-proving request its requester; a pool request a
+  prover it lists, one after the first only once the first's window, `PROVER_WINDOW_SLOTS`, has passed; any key if
+  it lists none).
   The session's statement names that key and this seat, so no other key can commit it;
 - listing this seat (the seat account holds this seat's release key, its link key, and the profile's keypair as
   its owner): a seat serves only seat accounts its owner created;
@@ -142,27 +144,42 @@ The seat refuses, at the prover's hello and before any work, every request that 
   requester's own key is outside that bound and never refused by it, and is charged against the failure budget
   like any key.
 
-**Prepared sessions** (`limits.prepared`, off unless set). Most of a session does not depend on its request:
-links, base OTs, preprocessing, the joint key share and the garbled handshake stages (8.5 of 14.1 s under the
-asymmetric engine, 16.9 of 24 s under the authenticated one, measured between two data centers). With
-`"prepared": { "per_key": 1, "max": 2, "ttl_s": 600 }` your seat lets a prover make that part before its request
-exists and bind the session to the request in one message (`bind`) just before the handshake. At the bind the
+**Prepared sessions** (`limits.prepared`; `seat create` writes the table with its defaults: `per_key` 1, `max` 1,
+`ttl_s` 600). Most of a session does not depend on its request: links, base OTs, preprocessing, the joint key share
+and the garbled handshake stages (8.5 of 14.1 s under the asymmetric engine, 16.9 of 24 s under the authenticated one,
+measured between two data centers). Your seat lets a prover make that part before its request exists and bind the
+session to the request in one message (`bind`) just before the handshake: a prover's warm pool. At the bind the
 seat runs every check it runs at the hello of an ordinary session: the request is open, before its deadline
 and lists this seat, the submitter's signature (over the bound session id) and that the request allows it, your
 listed prover account, the shape and
 response check, your minimum fee, your seat account's key, owner and link key.
-- Who may prepare: a prover key you list (`serve.limits.provers` or `prover_accounts`). For keys you do not
-  list set `"puzzle_bits"` inside `prepared`; with neither, the configuration is refused.
-- What it costs you: each unbound session holds the memory of a whole session (it is admitted against
-  `memory_budget_mb` and `max_sessions` like any other) for a request that may never come. `per_key` bounds how
-  many sessions one prover key holds unbound at once, `max` how many all keys hold, and a session not bound
-  within `ttl_s` is dropped.
+- Who may prepare: a prover key you list (`serve.limits.provers` or `prover_accounts`); with neither list, nobody.
+  For keys you do not list, set `"puzzle_bits"` inside `prepared` (the seat images ask 22 bits, about 16 times the
+  hello's 18, roughly what preparing one costs your seat). Off by default: a prepared session holds a session's
+  memory for no request, and at 18 bits a stranger would pay a quarter of a second for each ten minutes of it.
+- What it costs you: memory, booked like a running session's. A prepared session is admitted against
+  `memory_budget_mb` and `max_sessions` at its hello for what it holds until its bind
+  (`pqtlsn_mpc::daemon::prepared_memory`: its preprocessing, with the response check's material for the
+  expected response; an authenticated one prepared for request records of 1 KiB and a 16 MiB response ceiling
+  is booked 1,444 MiB, for 768 B and the largest ceiling a request's limits need 1,389 MiB, an asymmetric one for
+  1 KiB 705 MiB), and only while a running session of its size would still be
+  admitted beside it, a place and its memory: prepared sessions never take your last place. `max` must be
+  below `max_sessions` and the budget must hold two of the least of them, or the configuration is refused. At
+  the bind its booking moves, in place, to what the bound request needs (its count of requests and its response
+  limit, as for a session bound at its hello); a bind your budget cannot take is refused "busy" and the session
+  ends. `per_key` bounds how many sessions one prover key holds unbound at once, `max` how many all keys hold,
+  and a session not bound within `ttl_s` is dropped, its booking with it.
 - These are caps on what is held at one time, not on how many sessions a key prepares over time: a bound or
   abandoned session frees its place at once. A listed prover can prepare, abandon and prepare again (drawing a
   fresh joint key share each time), or bind several sessions to one request, as fast as your other limits allow.
   If that rate matters to you, set `limits.per_prover`. It bounds a key's sessions per window (each prepare is
-  one), and counts as a failure of the key that prepared it a session never bound, or bound and ended without
-  a release. Under chain order a bound session counts against its submitter key instead.
+  one). A session never bound counts as a failure only of a key you do not list (one admitted against the
+  puzzle): a listed prover's warm pool lets sessions expire when no request comes, and you chose to hold them
+  for it. A bound session that ends without a release is a failure; under chain order it counts against its
+  submitter key instead.
+- A seat in a browser tab holds none. It serves one session per link with no admission beside it, and a tab's
+  WebAssembly memory peaks at about 1 GB per authenticated session and never shrinks: a session held for a
+  request that may not come would take the tab's only place.
 - Your seat sees the server name and the redacted request of a prepared session before its bind, even if the
   bind never comes (`docs/DESIGN.md` §7). Never the private bytes.
 - Nothing of a prepared session is written to disk, by the seat or by the prover: its key share and
@@ -185,7 +202,13 @@ One TCP port (`listen`). Before the prover has signed the session id with its ke
 nothing beyond the connection. At most 512 connections are open at once, at most 8 per source while still
 inside their hello deadline; the whole hello must finish within `deadlines_s.hello`, counted from the
 accept, however slowly the bytes arrive. Admitted sessions are capped by `max_sessions` and by
-`memory_budget_mb` (each session's memory is estimated from its configuration before it starts). Each
+`memory_budget_mb`: each session is booked before it starts for what a seat was measured to hold for its shape
+(`pqtlsn_mpc::daemon::session_memory`: its engine, count and length of requests and, under the response check,
+every record its response limit lets the check read), with 10% over the measurement and 128 MiB for what a prover
+can make the link hold ahead of the protocol (`pqtlsn_mpc::net::LINK_HOLD`: a 64 MiB backlog and one frame of up to
+64 MiB). An authenticated session for a short request is booked 1,052 MiB, 1,381 MiB with the response check and a
+response limit of 3 records, 47 MiB more for each record the limit allows past that; an asymmetric one 532 and
+610 MiB. Each
 phase runs under `deadlines_s.phase` plus a second for every `phase_rate` bytes it moves (bytes per second,
 default 250000, 2 Mbit/s): a large phase over a slow path (a browser seat's 37 MB authenticated preprocessing)
 is not cut while its bytes keep moving at that rate, and a stalled peer ends its session once the floor and
@@ -201,8 +224,8 @@ The seat releases after it reads the request COMMITTED with exactly the commitme
 the request, itself as the serving seat, the statement digest, `R`, the lock and the commit-by slot), from the
 profile's RPC endpoints (one, or several on distinct hosts: a read goes by the endpoints that answer it, any one of
 them suffices, and those that answer must agree), at `finalized` commitment on every
-cluster (local, devnet, mainnet, the browser seat, the attested image alike: about 13 s after the commitment
-lands). The profile's `commitment` is only what the seat's own transactions wait for. The
+cluster (local, devnet, mainnet, the browser seat, the attested image alike: 0 to 2 slots after the commitment
+lands on the clusters measured in 2026-12, at most `FINALITY_SLOTS`, 32, as the windows budget it). The profile's `commitment` is only what the seat's own transactions wait for. The
 seat trusts its RPC provider for its view of the chain; a dishonest provider is outside what this design defends
 against. The seat speaks TLS to an `https://` endpoint with pqtlsn's own client, which offers only
 `X25519MLKEM768` and ChaCha20-Poly1305: on 2026-12-10 the only keyless public devnet endpoint that accepted it was
@@ -282,7 +305,7 @@ Keep it on the seat's machine, owner-only, and never copy it anywhere less trust
 release, and open, every commitment not yet released. A seat that starts without it (lost, or a fresh machine)
 cannot release what it endorsed before, and under the authenticated engine each such commitment is logged against
 your seat after its release end, which strikes it from that request. To restart without that, stop admitting sessions and wait until the last
-endorsement's release end (its commit-by slot plus 600 slots) has passed.
+endorsement's release end (its commit-by slot plus `RELEASE_WINDOW_SLOTS`, 1,632 slots) has passed.
 
 If the leaf journal is lost or you cannot be sure it is the latest:
 1. stop the seat;
@@ -311,7 +334,7 @@ expire, and the ones it released before still settle to the owner.
 
 ## In a TEE: an attested seat (an option)
 
-Anyone with an Intel TDX confidential VM can serve as a seat a consumer accepts by measurement, with no registry and
+Anyone with an Intel TDX confidential VM can serve as a seat a consumer accepts by its image and platform, with no registry and
 nobody's permission: the seat makes its keys inside the trust domain and registers a quote that binds them. The
 recipe, what it costs, what the operator can and cannot do and what it does not prove are in
 [`RUNNING_AN_ATTESTED_SEAT.md`](RUNNING_AN_ATTESTED_SEAT.md); the design in [`DESIGN.md`](DESIGN.md) §11.

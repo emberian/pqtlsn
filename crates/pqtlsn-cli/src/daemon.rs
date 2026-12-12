@@ -315,16 +315,18 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
         // A prepared session is admitted only while a running one of its size still fits beside
         // it (`Admission::admit_prepared`): caps that could never allow that refuse here.
         if p.max >= max_sessions {
-            return Err(bad(&format!("limits.prepared.max {} must be below max_sessions {max_sessions}: prepared sessions never take every place", p.max)));
-        }
-        let largest = largest_prepared(&engines, limits.max_request_len);
-        if budget < 2 * largest {
             return Err(bad(&format!(
-                "limits.prepared: memory_budget_mb {} holds no prepared session beside a running one ({} MiB each, {} engine, max_request_len {})",
+                "limits.prepared.max {} must be below max_sessions {max_sessions}: prepared sessions never take every place",
+                p.max
+            )));
+        }
+        let least = least_prepared(&engines);
+        if budget < 2 * least {
+            return Err(bad(&format!(
+                "limits.prepared: memory_budget_mb {} holds no prepared session beside a running one (the least is {} MiB, {} engine)",
                 budget >> 20,
-                largest >> 20,
+                least >> 20,
                 if engines.contains(&Engine::Authenticated) { "authenticated" } else { "asymmetric" },
-                limits.max_request_len
             )));
         }
     }
@@ -355,16 +357,18 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
 /// Unbound prepared sessions one prover key may hold by default (`limits.prepared.per_key`).
 pub const PREPARED_PER_KEY: usize = 1;
 /// Unbound prepared sessions a daemon holds in all by default (`limits.prepared.max`): one, which
-/// the default 4 GiB budget holds beside two running sessions (each booked at
-/// `pqtlsn_mpc::daemon::session_memory`, an authenticated checked session about 1.2 GiB).
+/// the default 4 GiB budget holds beside a running session of its size for request records up to
+/// about 4 KiB (`pqtlsn_mpc::daemon::prepared_memory`: an authenticated session prepared for 1 KiB
+/// books 1,444 MiB).
 pub const PREPARED_MAX: usize = 1;
 /// How long a prepared session may stay unbound by default (`limits.prepared.ttl_s`), seconds.
 pub const PREPARED_TTL_S: u64 = 600;
 
-/// What the daemon books for the largest prepared session a prover may hold: one request of
-/// `max_request_len` bytes under deferred release (its preprocessing includes the response
-/// check's material, as every prepared session's does), on the costlier engine served.
-fn largest_prepared(engines: &[Engine], max_request_len: usize) -> usize {
+/// What the daemon books for the least prepared session a prover may hold until its bind: one
+/// request of one byte under deferred release (its preprocessing includes the response check's
+/// material, as every prepared session's does), on the costlier engine served. A budget below two
+/// of these never admits one (`pqtlsn_mpc::daemon::Admission::admit_prepared`).
+fn least_prepared(engines: &[Engine]) -> usize {
     let mut cfg = pqtlsn_mpc::session::Config::new(
         pqtlsn_crypto::tls13::NamedGroup::MlKem1024,
         pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256,
@@ -373,8 +377,8 @@ fn largest_prepared(engines: &[Engine], max_request_len: usize) -> usize {
     cfg.engine = if engines.contains(&Engine::Authenticated) { Engine::Authenticated } else { Engine::Asymmetric };
     cfg.release = pqtlsn_wire::table::Release::Deferred;
     cfg.bind = pqtlsn_mpc::session::BindAt::Message;
-    cfg.max_request_len = max_request_len;
-    pqtlsn_mpc::daemon::session_memory(&cfg)
+    cfg.max_request_len = 1;
+    pqtlsn_mpc::daemon::prepared_memory(&cfg)
 }
 
 /// The notary's key as `identity` names it.
@@ -461,7 +465,11 @@ mod tests {
     #[test]
     fn prepared_caps_leave_a_place_for_a_running_session() {
         let cfg = |extra: &str| -> Config {
-            toml::from_str(&format!("listen = \"127.0.0.1:0\"\n{extra}\n[identity]\nseed_file = \"/n.seed\"\n[limits]\nprovers = [\"{}\"]\n[limits.prepared]\n", "00".repeat(32))).unwrap()
+            toml::from_str(&format!(
+                "listen = \"127.0.0.1:0\"\n{extra}\n[identity]\nseed_file = \"/n.seed\"\n[limits]\nprovers = [\"{}\"]\n[limits.prepared]\n",
+                "00".repeat(32)
+            ))
+            .unwrap()
         };
         let checked = |c: Config| check(&c, &Hooks::default(), None).map(|b| b.limits.prepared.map(|p| (p.per_key, p.max)));
         assert_eq!(checked(cfg("")), Ok(Some((PREPARED_PER_KEY, PREPARED_MAX))));

@@ -3,8 +3,9 @@
 //!
 //! A topic is one question (a server, a request template, a query); each seat's latest reading of
 //! it is that seat's Latest. Sponsorships, tallies and readers each say whose readings they take
-//! (`pqtlsn_sol_wire::accept`: seats by address, or any attested seat whose record names a listed
-//! measurement over the floors; provers by key, or anyone): `--seat`, `--measurement`, `--prover`.
+//! (`pqtlsn_sol_wire::accept`: seats by address, or any attested seat of a listed image on a listed
+//! platform over the floors; provers by key, or anyone): `--seat`, `--image`, `--platform`,
+//! `--prover`.
 //! `keep` refreshes Latests by asking the question (one seat named, or up to four its sponsorships
 //! accept and would pay now, attested seats nobody listed among them), proved by the keeper's own key where
 //! the lists take it, else by a listed prover its pool request names, and records the answer
@@ -127,12 +128,12 @@ pub enum SponsorCmd {
 pub struct SponsorCreate {
     /// The topic's address.
     pub topic: String,
-    /// Whose refreshes are paid: seats by address, attested seats by measurement, provers. At
-    /// most 8 entries together.
+    /// Whose refreshes are paid: seats by address, attested seats by image and platform, provers.
+    /// At most 8 seats and 18 entries together. Fixed at creation.
     #[command(flatten)]
     pub accept: AcceptArgs,
     /// Slots, each with its own accrual and held by one machine at a time (an attested seat's
-    /// platform, any other seat's address; one operator's n TEE machines can hold n slots):
+    /// machine, any other seat's address; one operator's n TEE machines can hold n slots):
     /// usually your readers' k plus a margin. The most this sponsorship pays over T seconds is
     /// slots x (rate x T + cap).
     #[arg(long)]
@@ -225,18 +226,20 @@ pub struct TallyCreate {
     /// Seats that must agree for a contested value to stand.
     #[arg(long)]
     pub q: u8,
-    /// The most seats counted (2q must exceed it). Default: the seats listed, or 2q - 1 with a
-    /// --measurement.
+    /// The most seats counted (2q must exceed it). Default: the seats listed, or 2q - 1 with an
+    /// --image.
     #[arg(long)]
     pub slots: Option<u8>,
     /// Slots a proposal may be contested.
     #[arg(long, default_value_t = pqtlsn_feeds_read::MIN_WINDOW_SLOTS)]
     pub window_slots: u64,
-    /// Slots until the tally expires (default: the window and 216,000 more).
+    /// Slots until the tally expires (default: the window and a day more, `timing::DAY_SLOTS`,
+    /// 576,000).
     #[arg(long)]
     pub expiry_slots: Option<u64>,
-    /// Slots a final tally is kept before anyone may close it.
-    #[arg(long, default_value_t = 216_000)]
+    /// Slots a final tally is kept before anyone may close it (default: at least a day,
+    /// `timing::DAY_SLOTS`).
+    #[arg(long, default_value_t = pqtlsn_sol_wire::timing::DAY_SLOTS)]
     pub retain_slots: u64,
     /// A reading's `Date` must be at least this Unix time (default: the chain's clock now).
     #[arg(long)]
@@ -310,8 +313,9 @@ pub struct ReadArgs {
     /// A topic (repeat: several topics of one value, as from several servers).
     #[arg(long = "topic", required = true)]
     pub topics: Vec<String>,
-    /// Whose readings you take (seats one per operator you believe independent, or measurements:
-    /// every attested seat running the image counts as itself). Default: the profile's seats.
+    /// Whose readings you take (seats one per operator you believe independent, or images on
+    /// platforms: every attested machine running a listed image on a listed platform counts once).
+    /// Default: the profile's seats.
     #[command(flatten)]
     pub accept: AcceptArgs,
     /// Readings that must agree.
@@ -504,24 +508,24 @@ impl<'a> Feeds<'a> {
         Ok((key_at(&d, rq::SEAT), key_at(&d, rq::REQUESTER)))
     }
 
-    /// The lists `a` gives, the profile's seats when it names neither a seat nor a measurement.
+    /// The lists `a` gives, the profile's seats when it names neither a seat nor an image.
     fn lists(&self, a: &AcceptArgs) -> Res<Lists> {
         a.lists(self.ctx, || {
             let all: Vec<String> = self.ctx.profile.seats.iter().filter(|(_, s)| s.account.is_some()).map(|(n, _)| n.clone()).collect();
             if all.is_empty() {
-                return Err(format!("profile \"{}\" has no seats: name --seat or --measurement", self.ctx.name));
+                return Err(format!("profile \"{}\" has no seats: name --seat, or --image and --platform", self.ctx.name));
             }
             all.iter().map(|n| self.ctx.seat(n).map(|x| x.0)).collect()
         })
     }
 
     /// The Latests of `topics` a reader under `lists` may count: those of the listed seats, and, if
-    /// a measurement is listed, every Latest of each topic (one listing per topic: which seats ran
+    /// an image is listed, every Latest of each topic (one listing per topic: which seats ran
     /// the image is only known from the Latests themselves; `pqtlsn_feeds_read::agree` counts the
     /// ones the lists take).
     fn latests_of(&self, topics: &[Address], lists: &Lists) -> Res<Vec<Address>> {
         let mut all: Vec<Address> = topics.iter().flat_map(|t| lists.seats.iter().map(|s| self.f.latest(t, s))).collect();
-        if !lists.measurements.is_empty() {
+        if !lists.images.is_empty() {
             for t in topics {
                 let filters = json!([
                     {"dataSize": la::LEN},
@@ -687,13 +691,12 @@ impl<'a> Feeds<'a> {
                 let topic = addr("topic", &a.topic)?;
                 self.topic(&topic)?;
                 let lists = self.lists(&a.accept)?;
-                let slots =
-                    a.slots.unwrap_or(if lists.measurements.is_empty() { lists.seats.len() as u8 } else { (2 * a.q).saturating_sub(1).max(1) });
+                let slots = a.slots.unwrap_or(if lists.images.is_empty() { lists.seats.len() as u8 } else { (2 * a.q).saturating_sub(1).max(1) });
                 let (slot, now) = self.ctx.chain.clock()?;
                 let keys = a.keys.keys()?;
                 let expiry = a
                     .expiry_slots
-                    .map_or_else(|| a.window_slots.checked_add(216_000), Some)
+                    .map_or_else(|| a.window_slots.checked_add(pqtlsn_sol_wire::timing::DAY_SLOTS), Some)
                     .and_then(|e| slot.checked_add(e))
                     .ok_or("--expiry-slots (or --window-slots): past the last slot")?;
                 let terms = FeedsIx::tally_terms(
@@ -709,7 +712,7 @@ impl<'a> Feeds<'a> {
                 )?;
                 if !pqtlsn_feeds_read::ix::TallyTerms::parse(&terms).is_some_and(|t| t.counts()) {
                     return Err(format!(
-                        "the tally's terms are refused: 1 <= --k <= --q <= --slots ({slots}) <= 8 and 2 x --q > --slots; with no --measurement, --slots at most the seats listed; at most 4 --spki"
+                        "the tally's terms are refused: 1 <= --k <= --q <= --slots ({slots}) <= 8 and 2 x --q > --slots; with no --image, --slots at most the seats listed; at most 4 --spki"
                     ));
                 }
                 let t = self.f.tally(&me, &topic, &terms);
@@ -720,8 +723,8 @@ impl<'a> Feeds<'a> {
                 let t = addr("tally", &a.tally)?;
                 let d = self.data("tally", &t, &ta::MAGIC)?;
                 let req = addr("request", &a.request)?;
-                let (seat, _) = self.fulfilled(&req)?;
-                self.send("feeds_attest", &[self.f.attest(me, t, key_at(&d, ta::TOPIC), req, seat)], out)?;
+                self.fulfilled(&req)?;
+                self.send("feeds_attest", &[self.f.attest(me, t, key_at(&d, ta::TOPIC), req)], out)?;
                 self.print_tally(&t, out)
             }
             TallyCmd::Finalize(a) => {
@@ -994,7 +997,7 @@ impl Keeper for FeedKeeper<'_, '_> {
                 let mut c = crate::sentry::candidates(ctx, &accepts, &[])?;
                 if c.is_empty() {
                     return Err(
-                        "no seat the sponsorships accept can be asked now (none reachable, no live attested seat with a listed measurement)".into()
+                        "no seat the sponsorships accept can be asked now (none reachable, no live attested seat of a listed image on a listed platform)".into()
                     );
                 }
                 // Only seats a sponsorship would pay now (a slot their machine holds, or one it may
@@ -1026,6 +1029,7 @@ impl Keeper for FeedKeeper<'_, '_> {
             check: Some(probe.check()),
             spki_sha256: self.spki,
             template: Some(self.t.template_digest()),
+            sealed_to: None,
         };
         if who != Proving::Myself {
             crate::finish::sweep(ctx, out)?;
@@ -1058,7 +1062,7 @@ impl Keeper for FeedKeeper<'_, '_> {
             let bounty = self.feeds.record(&self.topic, &req, &ans.seat, &me, &paying, &mut scratch)?;
             let attested = match self.tally {
                 Some(t) => {
-                    self.feeds.send("feeds_attest", &[self.feeds.f.attest(me, t, self.topic, req, ans.seat)], &mut scratch)?;
+                    self.feeds.send("feeds_attest", &[self.feeds.f.attest(me, t, self.topic, req)], &mut scratch)?;
                     Some(tally_state(self.feeds.data("tally", &t, &ta::MAGIC)?[ta::STATE]))
                 }
                 None => None,
@@ -1092,12 +1096,10 @@ impl Keeper for FeedKeeper<'_, '_> {
     }
 }
 
-/// The appraisal the feeds program keeps with a reading of the request whose account is `d`,
-/// served by `seat`: its attestation record's, under the base program's root, if it has one.
-fn reading_appraisal(ctx: &Ctx, d: &[u8], seat: &Address) -> Res<Option<Appraisal>> {
-    let base = ctx.base();
-    let rec = ctx.chain.account(&crate::attest::attestation_address(&base, seat))?.filter(|a| a.owner == base);
-    Ok(rec.and_then(|r| Appraisal::of_answer(d, &r.data, &pqtlsn_sol_wire::deployment::attest_root(&base))))
+/// The appraisal the feeds program keeps with a reading of the request whose account is `d`: the
+/// one `Commit` copied into the request, under the base program's root, if its seat was attested.
+fn reading_appraisal(ctx: &Ctx, d: &[u8], _seat: &Address) -> Res<Option<Appraisal>> {
+    Ok(Appraisal::of_answer(d, &pqtlsn_sol_wire::deployment::attest_root(&ctx.base())))
 }
 
 /// Of `seats` (appraised `appraisals`), those a sponsorship of `sponsorships` (their accounts'
@@ -1213,9 +1215,7 @@ impl Source {
                 use pqtlsn_wire::Keccak;
                 pqtlsn_crypto::keccak::Keccak256.hashv(&[b"pqtlsn-feeds/k/salt", msg, &next.to_le_bytes()])[..20].try_into().expect("20")
             };
-            key.sign(leaf, msg, &salt)
-                .and_then(|s| s.try_into().ok())
-                .ok_or_else(|| "no signature under this leaf (grinding bound)".into())
+            key.sign(leaf, msg, &salt).and_then(|s| s.try_into().ok()).ok_or_else(|| "no signature under this leaf (grinding bound)".into())
         })
     }
 }
@@ -1291,16 +1291,18 @@ fn print_latest(at: &Address, d: &[u8], out: &mut Out) {
         "  prover {}{}",
         b58(&key_at(d, la::SUBMITTER)),
         appraisal.map_or_else(String::new, |a| format!(
-            "  seat attested, measurement {} (TCB status {}, evaluation {}), platform {}",
-            hex(&a.measurement),
+            "  seat attested, image {} on platform {} (TCB status {}, evaluation {}), machine {}",
+            hex(&a.image),
+            hex(&a.platform),
             a.status,
             a.tcb_eval,
             hex(&a.ppid_hash)
         ))
     ));
     out.set("prover", b58(&key_at(d, la::SUBMITTER)));
-    out.set("platform", appraisal.map(|a| hex(&a.ppid_hash)));
-    out.set("measurement", appraisal.map(|a| hex(&a.measurement)));
+    out.set("machine", appraisal.map(|a| hex(&a.ppid_hash)));
+    out.set("image", appraisal.map(|a| hex(&a.image)));
+    out.set("platform", appraisal.map(|a| hex(&a.platform)));
     out.set("kind", "latest");
     out.set("latest", b58(at));
     out.set("topic", b58(&key_at(d, la::TOPIC)));
@@ -1474,10 +1476,10 @@ mod tests {
     fn the_keeper_asks_seats_it_can_be_paid_for() {
         use pqtlsn_feeds_read::layout::sponsorship as sp;
         use pqtlsn_sol_wire::accept::Appraisal;
-        // Two slots by measurement 7, at rate 1, cap 1,000, both paid a reading of `now` by the
-        // platforms 0xa1 and 0xa2.
+        // Two slots by image 7 on platform 8, at rate 1, cap 1,000, both paid a reading of `now` by
+        // the machines 0xa1 and 0xa2.
         let now = 10_000i64;
-        let lists = pqtlsn_sol_wire::accept::Accept { measurements: &[7; 32], ..Default::default() };
+        let lists = pqtlsn_sol_wire::accept::Accept { images: &[7; 32], platforms: &[8; 32], ..Default::default() };
         let mut d = vec![0u8; sp::len(2, lists.encoded_len())];
         d[..8].copy_from_slice(&sp::MAGIC);
         d[sp::N_SLOTS] = 2;
@@ -1492,8 +1494,8 @@ mod tests {
         paid(&mut d, 0, [0xa1; 32], now);
         paid(&mut d, 1, [0xa2; 32], now);
         lists.write(&mut d[sp::slot_at(2)..]).unwrap();
-        let on = |platform: u8| Some(Appraisal { measurement: [7; 32], ppid_hash: [platform; 32], ..Appraisal::default() });
-        // Seat 1 on a new platform, seat 2 an identity of the holder 0xa1, seat 3 not attested.
+        let on = |machine: u8| Some(Appraisal { image: [7; 32], platform: [8; 32], ppid_hash: [machine; 32], ..Appraisal::default() });
+        // Seat 1 on a new machine, seat 2 an identity of the holder 0xa1, seat 3 not attested.
         let seats = [[1; 32], [2; 32], [3; 32]];
         let appraisals = [on(0xb1), on(0xa1), None];
         assert!(super::payable_first(&[d.clone()], &seats, &appraisals, now, false).is_empty(), "both slots paid this second's readings");

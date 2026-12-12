@@ -28,13 +28,13 @@ The source is a parameter of the sentry. Two are built:
 says crates.io sent these bytes for this GET at this `Date`."
 - crates.io is identified by its name and one of the server keys the creator pinned.
 - **Seats** are accepted by address, or by what they run: any attested seat (an Intel TDX seat whose quote the base
-  program checked, `docs/DESIGN.md`, "Attested seats") whose record names a measurement the terms list, appraised
-  at least as well as the terms' floors (Intel TCB status and evaluation number). A TD seat is a new address at
-  every boot; it is accepted by its measurement with no list edited. A reading keeps its attested seat's platform
-  (the PPID hash), and whoever counts readings counts what `pqtlsn_sol_wire::accept` makes of each seat: a listed
+  program checked, `docs/DESIGN.md`, "Attested seats") running an image the terms list on a platform the terms list,
+  appraised at least as well as the terms' floors (Intel TCB status, evaluation number and TCB date). A TD seat is a
+  new address at every boot; it is accepted by its image and platform with no list edited. A reading keeps the
+  appraisal its answer was committed under, its machine (the PPID hash) included, and whoever counts readings counts what `pqtlsn_sol_wire::accept` makes of each seat: a listed
   seat its address, an attested one its machine (several seat identities on one TDX host are one machine).
-  Listing a measurement trusts every machine running that image: it tolerates a fault of one machine, not a break
-  of the TEE or of the image, and one operator may run several such seats.
+  Listing an image trusts every machine running it on a listed platform: it tolerates a fault of one machine, not a
+  break of the TEE, of the image or of a listed platform's firmware, and one operator may run several such seats.
 - **Provers** are accepted by the request's submitter, if the terms list any. With none listed, anyone proves, the
   seat's operator included, and a reading is as good as its seat alone. Who must act together to forge, for each
   choice, is `docs/DESIGN.md`'s trust table.
@@ -88,9 +88,10 @@ as well should:
 - **A rollback.** crates.io's per-version document has no monotonic serial. Two readings can contradict each
   other only on fields that never change.
 - **That nothing happened.** No alarm says nothing beyond the readings recorded.
-- **More than its terms.** The creator (admin) pins the server keys, seats, measurements and provers and may
+- **More than its terms.** The creator (admin) pins the server keys, seats, images, platforms and provers and may
   replace them; a sentry is as good as those pins. A reading under an unpinned key is refused, not alarmed.
-  Removing a measurement or raising a floor (`SetTerms`) is the brake: new readings from those seats are refused,
+  Removing an image or a platform or raising a floor (`SetTerms`, which `pqtlsn-sol measurements follow` sends from
+  the published releases) is the brake: new readings from those seats are refused,
   and what was recorded stays.
 
 ## What a reading is
@@ -134,8 +135,9 @@ refuses, each with its own code:
 | 12 `SUBJECT` | `crate` or `num` is not the tracked one |
 | 14 `NO_CONTRADICTION` | `Contradict` was given two readings that agree |
 | 15 `TERMS` | malformed instruction data |
-| 16 `MEASUREMENT` | an attested seat running a measurement the terms do not list |
-| 17 `FLOOR` | an attested seat of a listed measurement, appraised below the floors |
+| 16 `IMAGE` | an attested seat running an image the terms do not list |
+| 20 `PLATFORM` | an attested seat of a listed image on a platform the terms do not list |
+| 17 `FLOOR` | an attested seat of a listed image on a listed platform, appraised below the floors |
 | 18 `PROVER` | the request's submitter is not a listed prover |
 
 `created_at` is compared as nanoseconds, so a change in the number of fraction digits is not a change of time.
@@ -143,9 +145,9 @@ refuses, each with its own code:
 **Accounts and instructions.**
 - **Sentry**, at `["sentry", creator]` (`PQRSNTR4`):
   - holds the source, `max_age_s`, and, each exactly its length: the server name, up to 8 pinned keys (with each
-    key's server id), the accepted seats, measurements (with floors) and provers (at most 8 together, in
+    key's server id), the accepted seats, images and platforms (with floors) and provers (at most 8 seats and 18 entries together, in
     `pqtlsn_sol_wire::accept`'s wire form, the account's last bytes); the base program is fixed at build. A head of
-    48 B, then the rest: 201 B for crates.io with one key, one seat and one measurement (847,175 lamports at
+    48 B, then the rest: 234 B for crates.io with one key, one seat, one image and one platform (932,150 lamports at
     mainnet's rent, 2,575 a byte with the 128-byte overhead);
   - `Init` creates it (the creator becomes admin); `SetTerms` (admin only, `[admin s w, sentry w, system]`)
     replaces the keys, lists and limit and resizes the account to them: the admin pays the rent of what it adds
@@ -162,13 +164,12 @@ refuses, each with its own code:
     latest, the yanked one moves to its own slot); the first alarm, both readings copied, the slot and who raised
     it (566 B). The instruction's caller pays the growth's rent. Its head says which slots it has
     (`LATEST_KEPT`, `FIRST_YANKED`, `ALARM`), and its length is exactly theirs.
-- **`Record {at}`** (anyone) `[caller s w, sentry, artifact w, request, seat_record, results, system]` compares a fresh reading
-  with the first one. It takes the base program's attestation account of the request's seat (`["attest", seat]`,
-  existing or not; any other address is refused), and keeps, with the reading, its seat, its prover and, for an
-  attested seat, the measurement, appraisal and platform its record named then (a record never names its TD worse
-  later).
-- **`Contradict {at_a, at_b}`** (anyone) `[caller s w, sentry, artifact w, request_a, request_b, seat_record_a,
-  seat_record_b, results_a, results_b, system]` takes any two readings of any age that still exist.
+- **`Record {at}`** (anyone) `[caller s w, sentry, artifact w, request, results, system]` compares a fresh reading
+  with the first one, and keeps, with the reading, its seat, its prover and, for an attested seat, the appraisal
+  `Commit` copied into the request (its image, platform, TCB appraisal and machine): the one the answer was committed
+  under, which stays when the request and the seat's record are closed.
+- **`Contradict {at_a, at_b}`** (anyone) `[caller s w, sentry, artifact w, request_a, request_b, results_a,
+  results_b, system]` takes any two readings of any age that still exist.
 
 Nothing is kept per seat. An application that counts seats' readings (the lockfile attestation's `Fill`) reads
 each request itself while it is open, before its requester closes it, or takes the artifact's first or latest
@@ -231,12 +232,12 @@ api.npmjs.org and crates.io) under the Mozilla roots.
 # The sentry: crates.io under the key it presents now, your seat, and any attested seat running the published
 # image (seat/image/RELEASES.json). Then the versions to watch.
 pqtlsn-sol sentry init --spki 3a5b815e6fb9e56becc5a41c6fd3820c92dc9f1667e5cc07d9847f60c2871030 --seat mine \
-  --measurement <the published measurement>
+  --image <a published image> --platform <a published platform>
 printf 'serde 1.0.215\nanyhow 1.0.93\nlog 0.4.10\n' > watch.list
 for c in serde:1.0.215 anyhow:1.0.93 log:0.4.10; do pqtlsn-sol sentry track ${c%%:*} ${c#*:}; done
 
 # The keeper: per line, create a request listing up to four seats the sentry accepts, at random (your listed
-# seats, and every live attested seat running a listed measurement, found by its record and reached at the
+# seats, and every live attested seat running a listed image on a listed platform, found by its record and reached at the
 # endpoint it names), run the session, Record, settle, close. --seat asks only that one.
 pqtlsn-sol sentry keep --list watch.list --rounds 1
 pqtlsn-sol sentry show log 0.4.10      # yanked, no alarm, the first reading's checksum, date and seat
@@ -304,8 +305,8 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 | wall time per reading | 7.2 to 7.8 s |
 | DREGG per reading | the seat fee, by default the seat's floor (a stock seat's for a checked request: 78 DREGG), to the seat's owner (nothing if you are the seat's owner), and the builders' fee on it, 5% (`docs/DESIGN.md` §4), escrowed with it and paid only if the seat is paid |
 | rent the keeper fronts per reading | the request, its escrow and the buffer (about 3 kB); all returned at `close-request` and `close-buffer` |
-| artifact | 1,056 B then. Now (`PQRSART5`) 319 B and the names: 331 B for serde 1.0.215, 1,181,925 lamports at mainnet's rent (2,575 a byte with the 128-byte overhead), the tracker's, kept; a second reading that becomes the latest adds 263 B (677,225 lamports), a yank neither the first nor the latest another 263 B, a first alarm 566 B, each the caller's |
-| sentry | 920 B then; now its name, keys and lists exactly: 201 B for crates.io, one key, a seat and a measurement (847,175 lamports), the creator's |
+| artifact | 1,056 B then. Now (`PQRSART5`) 353 B and the names: 365 B for serde 1.0.215, 1,269,475 lamports at mainnet's rent (2,575 a byte with the 128-byte overhead), the tracker's, kept; a second reading that becomes the latest adds 297 B (764,775 lamports), a yank neither the first nor the latest another 297 B, a first alarm 634 B, each the caller's |
+| sentry | 920 B then; now its name, keys and lists exactly: 234 B for crates.io, one key, a seat, an image and a platform (932,150 lamports), the creator's |
 | alarm paths | `Record` 16,048 to 16,237 CU, `Contradict` 30,203 CU, `Track` 5,873 to 7,398 CU then; `Record` 19,087 to 28,123 CU in LiteSVM now (the larger ones grow the artifact) |
 | program | 53,408 B (SBF v3) at the build measured; 59,728 B at `9846e74`; 68,424 B on 2026-12-12 (the OSV batch builders, the growth) |
 

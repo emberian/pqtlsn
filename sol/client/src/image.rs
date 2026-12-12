@@ -4,6 +4,7 @@
 //! ```toml
 //! max_sessions = 4             # sessions at once, every identity of the image together
 //! memory_budget_mb = 5632      # memory those sessions are admitted for, together
+//! max_prepared = 1             # of those, sessions prepared ahead and not yet bound (default 0)
 //!
 //! [[deployment]]
 //! profile = "devnet"           # a profile of profiles.toml with an attested seat entry `attested`
@@ -55,6 +56,12 @@ pub struct Image {
     /// The memory (MiB) the sessions of every identity together are admitted for: the VM's memory,
     /// less the kernel, the initrd and each identity's process.
     pub memory_budget_mb: u64,
+    /// Of `max_sessions`, how many may be prepared sessions not yet bound to a request, across
+    /// every identity (`pqtlsn_mpc::remote::Prepared`). Each holds its preprocessing's memory while
+    /// it waits, so it is a running place given up; the pool admits one only while a running session
+    /// of its size still fits beside it. Below `max_sessions`; default 0 (none).
+    #[serde(default)]
+    pub max_prepared: u32,
     #[serde(rename = "deployment")]
     pub deployments: Vec<Deployment>,
 }
@@ -130,6 +137,12 @@ impl Image {
         if self.max_sessions == 0 || self.memory_budget_mb == 0 {
             return Err("max_sessions and memory_budget_mb: the image's pool admits at least one session".into());
         }
+        if self.max_prepared > 0 && self.max_prepared >= self.max_sessions {
+            return Err(format!(
+                "max_prepared {} must be below max_sessions {}: prepared sessions never take every place",
+                self.max_prepared, self.max_sessions
+            ));
+        }
         Ok(())
     }
 
@@ -179,6 +192,13 @@ impl Image {
                     id.profile,
                     serve.memory_budget_mb.unwrap_or(4096),
                     self.memory_budget_mb
+                ));
+            }
+            let prepared = serve.limits.as_ref().and_then(|l| l.prepared.as_ref()).map(|p| p.max.unwrap_or(pqtlsn_cli::daemon::PREPARED_MAX));
+            if let Some(max) = prepared.filter(|m| *m > self.max_prepared as usize) {
+                return Err(format!(
+                    "deployment {}: serve.limits.prepared.max {max} is above the image's max_prepared {} (every identity's prepared sessions are the image's too)",
+                    id.profile, self.max_prepared
                 ));
             }
         }
@@ -251,14 +271,19 @@ pub struct Pool {
     dir: PathBuf,
     sessions: usize,
     units: usize,
+    /// `prepared-<k>` files: places for prepared sessions not yet bound ([`Image::max_prepared`]).
+    prepared: usize,
 }
 
 /// What a session holds of the [`Pool`]; dropping it gives it back.
 pub struct PoolHold {
+    pool: std::sync::Arc<Pool>,
     /// Its session place; none once it waits ([`PoolHold::keep`]).
     session: Option<File>,
     /// Its memory units.
     units: Vec<File>,
+    /// Its place among the prepared sessions until it is bound.
+    prepared: Option<File>,
 }
 
 impl PoolHold {
@@ -269,36 +294,83 @@ impl PoolHold {
         self.session = None;
         self.units.truncate(bytes.div_ceil(POOL_UNIT));
     }
+
+    /// The prepared session holding this place was bound to a request needing `bytes`
+    /// (`pqtlsn_mpc::daemon::Admitted::bind`): its prepared place goes back, and its memory units
+    /// become what `bytes` needs, the growth taken under the pool's lock or refused with nothing
+    /// changed.
+    pub fn bound(&mut self, bytes: usize) -> Result<(), &'static str> {
+        let want = bytes.div_ceil(POOL_UNIT).max(1);
+        if want > self.units.len() {
+            let _admit = self.pool.lock()?;
+            let more = self.pool.free_units(want - self.units.len());
+            if more.len() < want - self.units.len() {
+                return Err("the image's memory budget is spent (every identity's sessions together)");
+            }
+            self.units.extend(more);
+        }
+        self.units.truncate(want);
+        self.prepared = None;
+        Ok(())
+    }
+}
+
+impl pqtlsn_mpc::daemon::PoolPlace for PoolHold {
+    fn keep(&mut self, bytes: usize) {
+        PoolHold::keep(self, bytes);
+    }
+    fn bound(&mut self, bytes: usize) -> Result<(), &'static str> {
+        PoolHold::bound(self, bytes)
+    }
 }
 
 impl Pool {
-    fn shape(i: &Image) -> (usize, usize) {
+    fn shape(i: &Image) -> (usize, usize, usize) {
         let units = usize::try_from(i.memory_budget_mb).unwrap_or(usize::MAX).saturating_mul(1 << 20) / POOL_UNIT;
-        (i.max_sessions as usize, units.max(1))
+        (i.max_sessions as usize, units.max(1), i.max_prepared as usize)
     }
 
     /// Make the pool's files in `dir` (the supervisor, before it starts any identity).
     pub fn create(dir: &Path, image: &Image) -> Res<Self> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let (sessions, units) = Self::shape(image);
-        let names =
-            std::iter::once("admit".to_string()).chain((0..sessions).map(|i| format!("session-{i}"))).chain((0..units).map(|j| format!("mem-{j}")));
+        let (sessions, units, prepared) = Self::shape(image);
+        let names = std::iter::once("admit".to_string())
+            .chain((0..sessions).map(|i| format!("session-{i}")))
+            .chain((0..units).map(|j| format!("mem-{j}")))
+            .chain((0..prepared).map(|k| format!("prepared-{k}")));
         for n in names {
             let f = dir.join(n);
             File::create(&f).map_err(|e| format!("{}: {e}", f.display()))?;
         }
-        Ok(Self { dir: dir.to_path_buf(), sessions, units })
+        Ok(Self { dir: dir.to_path_buf(), sessions, units, prepared })
     }
 
     /// The pool the supervisor made in `dir` for `image` (an identity).
     pub fn open(dir: &Path, image: &Image) -> Res<Self> {
-        let (sessions, units) = Self::shape(image);
-        for f in [dir.join("admit"), dir.join(format!("session-{}", sessions - 1)), dir.join(format!("mem-{}", units - 1))] {
+        let (sessions, units, prepared) = Self::shape(image);
+        let last_prepared = prepared.checked_sub(1).map(|k| dir.join(format!("prepared-{k}")));
+        for f in [dir.join("admit"), dir.join(format!("session-{}", sessions - 1)), dir.join(format!("mem-{}", units - 1))]
+            .into_iter()
+            .chain(last_prepared)
+        {
             if !f.is_file() {
                 return Err(format!("{}: the image's session pool is not made (`seat supervise` makes it)", f.display()));
             }
         }
-        Ok(Self { dir: dir.to_path_buf(), sessions, units })
+        Ok(Self { dir: dir.to_path_buf(), sessions, units, prepared })
+    }
+
+    /// The pool's lock, held while places are taken: two identities taking at once never both fail
+    /// where one would have fitted.
+    fn lock(&self) -> Result<File, &'static str> {
+        let admit = File::open(self.dir.join("admit")).map_err(|_| "the image's session pool is unreadable")?;
+        admit.lock().map_err(|_| "the image's session pool is unreadable")?;
+        Ok(admit)
+    }
+
+    /// Up to `n` memory units nobody holds, taken (under [`Pool::lock`]).
+    fn free_units(&self, n: usize) -> Vec<File> {
+        (0..self.units).filter_map(|j| self.try_take(&format!("mem-{j}"))).take(n).collect()
     }
 
     /// `(sessions, MiB)` the pool holds in all.
@@ -312,30 +384,40 @@ impl Pool {
         f.try_lock().ok().map(|()| f)
     }
 
-    /// A place for a session admitted for `bytes`, or why there is none.
-    pub fn take(&self, bytes: usize) -> Result<PoolHold, &'static str> {
+    /// A place for a session admitted for `bytes`, or why there is none. A prepared session
+    /// (`prepared`) also takes a prepared place, and only while a running session of its size would
+    /// still be admitted beside it: a session place and `bytes` of memory left free.
+    pub fn take(self: &std::sync::Arc<Self>, bytes: usize, prepared: bool) -> Result<PoolHold, &'static str> {
         let want = bytes.div_ceil(POOL_UNIT).max(1);
         if want > self.units {
             return Err("the session needs more memory than the image's whole session pool");
         }
-        let admit = File::open(self.dir.join("admit")).map_err(|_| "the image's session pool is unreadable")?;
-        admit.lock().map_err(|_| "the image's session pool is unreadable")?;
+        let _admit = self.lock()?;
+        let prepared = if prepared {
+            Some(
+                (0..self.prepared)
+                    .find_map(|k| self.try_take(&format!("prepared-{k}")))
+                    .ok_or("the image holds as many prepared sessions as it allows")?,
+            )
+        } else {
+            None
+        };
         let session = (0..self.sessions)
             .find_map(|i| self.try_take(&format!("session-{i}")))
             .ok_or("the image is at its session cap (every identity's sessions together)")?;
-        let mut units = Vec::with_capacity(want);
-        for j in 0..self.units {
-            if units.len() == want {
-                break;
-            }
-            if let Some(f) = self.try_take(&format!("mem-{j}")) {
-                units.push(f);
-            }
-        }
+        let units = self.free_units(want);
         if units.len() < want {
             return Err("the image's memory budget is spent (every identity's sessions together)");
         }
-        Ok(PoolHold { session: Some(session), units })
+        if prepared.is_some() {
+            // What a running session of its size would take beside it, taken and given back
+            // under the lock.
+            let spare = (0..self.sessions).find_map(|i| self.try_take(&format!("session-{i}")));
+            if spare.is_none() || self.free_units(want).len() < want {
+                return Err("a prepared session would leave the image no place for a running one");
+            }
+        }
+        Ok(PoolHold { pool: self.clone(), session: Some(session), units, prepared })
     }
 }
 
@@ -397,39 +479,78 @@ identities = 2
     fn the_pool_caps_sessions_and_memory_across_holders() {
         let dir = scratch("caps");
         let image = Image::parse(TWO).unwrap();
-        let a = Pool::create(&dir, &image).unwrap();
-        let b = Pool::open(&dir, &image).unwrap();
+        let a = std::sync::Arc::new(Pool::create(&dir, &image).unwrap());
+        let b = std::sync::Arc::new(Pool::open(&dir, &image).unwrap());
         assert_eq!(a.size(), (3, 1024));
         let mb = |n: usize| n << 20;
-        let x = a.take(mb(300)).unwrap();
-        let y = b.take(mb(600)).unwrap();
+        let x = a.take(mb(300), false).unwrap();
+        let y = b.take(mb(600), false).unwrap();
         // 300 and 600 MiB are 5 and 10 of the 16 units of 64 MiB: 1 is left.
-        assert_eq!(b.take(mb(65)).err(), Some("the image's memory budget is spent (every identity's sessions together)"));
-        let z = a.take(mb(64)).unwrap();
-        assert_eq!(b.take(1).err(), Some("the image is at its session cap (every identity's sessions together)"));
+        assert_eq!(b.take(mb(65), false).err(), Some("the image's memory budget is spent (every identity's sessions together)"));
+        let z = a.take(mb(64), false).unwrap();
+        assert_eq!(b.take(1, false).err(), Some("the image is at its session cap (every identity's sessions together)"));
         drop(y);
-        let y2 = b.take(mb(600)).unwrap();
-        assert!(a.take(mb(2000)).err().unwrap().contains("whole session pool"));
+        let y2 = b.take(mb(600), false).unwrap();
+        assert!(a.take(mb(2000), false).err().unwrap().contains("whole session pool"));
         drop((x, y2, z));
-        let all = (0..3).map(|_| a.take(mb(64)).unwrap()).collect::<Vec<_>>();
+        let all = (0..3).map(|_| a.take(mb(64), false).unwrap()).collect::<Vec<_>>();
         assert_eq!(all.len(), 3);
         drop(all);
         // A session that waits for its commitment gives back its session place and the memory it
         // no longer needs, and keeps the rest.
-        let mut w = a.take(mb(600)).unwrap();
-        let _two = (0..2).map(|_| b.take(mb(64)).unwrap()).collect::<Vec<_>>();
-        assert!(b.take(1).is_err(), "three places held");
+        let mut w = a.take(mb(600), false).unwrap();
+        let _two = (0..2).map(|_| b.take(mb(64), false).unwrap()).collect::<Vec<_>>();
+        assert!(b.take(1, false).is_err(), "three places held");
         w.keep(mb(100));
         // 100 MiB kept is 2 units: of 16, 2 + 2 are held, 12 are free, and a session place.
-        let x = b.take(mb(64 * 12)).unwrap();
-        assert_eq!(b.take(1).err(), Some("the image is at its session cap (every identity's sessions together)"));
+        let x = b.take(mb(64 * 12), false).unwrap();
+        assert_eq!(b.take(1, false).err(), Some("the image is at its session cap (every identity's sessions together)"));
         drop(x);
-        assert_eq!(b.take(mb(64 * 13)).err(), Some("the image's memory budget is spent (every identity's sessions together)"));
+        assert_eq!(b.take(mb(64 * 13), false).err(), Some("the image's memory budget is spent (every identity's sessions together)"));
         w.keep(mb(500));
-        assert!(b.take(mb(64 * 12)).is_ok(), "keeping never grows: still 2 units");
+        assert!(b.take(mb(64 * 12), false).is_ok(), "keeping never grows: still 2 units");
         w.keep(0);
-        assert!(b.take(mb(64 * 14)).is_ok(), "keeping nothing gives everything back");
+        assert!(b.take(mb(64 * 14), false).is_ok(), "keeping nothing gives everything back");
         assert!(Pool::open(&scratch("none"), &image).err().unwrap().contains("not made"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Item 1 (warm pool) in a trust domain: a prepared session takes a prepared place, and only
+    /// while a running session of its size still fits beside it (a session place and its memory),
+    /// whichever identity asks; bound, its prepared place goes back and its memory becomes what the
+    /// bound session needs, a growth the pool cannot take refused with nothing taken.
+    #[test]
+    fn the_pool_keeps_a_running_place_beside_every_prepared_one() {
+        let dir = scratch("prepared");
+        let image = Image::parse(&TWO.replace("memory_budget_mb = 1024", "memory_budget_mb = 1024\nmax_prepared = 1")).unwrap();
+        let a = std::sync::Arc::new(Pool::create(&dir, &image).unwrap());
+        let b = std::sync::Arc::new(Pool::open(&dir, &image).unwrap());
+        let mb = |n: usize| n << 20;
+        let full = "the image holds as many prepared sessions as it allows";
+        let crowding = "a prepared session would leave the image no place for a running one";
+        // Of 3 places and 16 units of 64 MiB: a prepared 300 MiB (5 units) leaves room for another.
+        let p = a.take(mb(300), true).unwrap();
+        assert_eq!(b.take(mb(64), true).err(), Some(full));
+        let r = b.take(mb(300), false).unwrap();
+        drop(p);
+        // Beside the running 5 units, a prepared 7 would leave 4 for a running one of 7: refused;
+        // a prepared 4 leaves 7 free and a place.
+        assert_eq!(a.take(mb(400), true).err(), Some(crowding));
+        let mut q = a.take(mb(200), true).unwrap();
+        q.bound(mb(600)).unwrap();
+        // Bound: its prepared place is free, but two places are held, so no prepared one fits.
+        assert_eq!(b.take(mb(64), true).err(), Some(crowding));
+        drop((q, r));
+        // A bind whose growth the pool cannot take changes nothing.
+        let mut q = a.take(mb(200), true).unwrap();
+        let big = b.take(mb(64 * 11), false).unwrap();
+        assert_eq!(q.bound(mb(64 * 6)).err(), Some("the image's memory budget is spent (every identity's sessions together)"));
+        // The one unit left is free again: the refused bind gave back what it took to try.
+        let last = b.take(mb(64), false).unwrap();
+        drop((q, big, last));
+        assert!(Image::parse(&TWO.replace("memory_budget_mb = 1024", "memory_budget_mb = 1024\nmax_prepared = 3"))
+            .unwrap_err()
+            .contains("below max_sessions"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -442,14 +563,14 @@ identities = 2
         const CHILD: &str = "PQTLSN_POOL_TEST_CHILD";
         let image = Image::parse(TWO).unwrap();
         if let Some(dir) = std::env::var_os(CHILD) {
-            let p = Pool::open(Path::new(&dir), &image).unwrap();
-            let _held: Vec<_> = (0..3).map(|_| p.take(64 << 20).unwrap()).collect();
+            let p = std::sync::Arc::new(Pool::open(Path::new(&dir), &image).unwrap());
+            let _held: Vec<_> = (0..3).map(|_| p.take(64 << 20, false).unwrap()).collect();
             std::fs::write(Path::new(&dir).join("held"), b"").unwrap();
             std::thread::sleep(std::time::Duration::from_secs(120));
             return;
         }
         let dir = scratch("kill");
-        let pool = Pool::create(&dir, &image).unwrap();
+        let pool = std::sync::Arc::new(Pool::create(&dir, &image).unwrap());
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "image::tests::a_killed_holder_gives_its_places_back", "--test-threads", "1"])
             .env(CHILD, &dir)
@@ -461,10 +582,10 @@ identities = 2
             assert!(start.elapsed() < std::time::Duration::from_secs(60), "the child took no places");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert!(pool.take(1).is_err(), "every session place is the child's");
+        assert!(pool.take(1, false).is_err(), "every session place is the child's");
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(pool.take(1).is_ok(), "the kernel gave the dead child's places back");
+        assert!(pool.take(1, false).is_ok(), "the kernel gave the dead child's places back");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -67,6 +67,9 @@ fn b_key() -> JortsKey {
     JortsKey::generate([3; 32], [0x42; 20], 10)
 }
 
+/// The platform the attested seats here run on (`appraisal::PLATFORM`).
+const ON_PLATFORM: [u8; 32] = [0x7a; 32];
+
 struct World {
     svm: Svm,
     base: Address,
@@ -87,6 +90,8 @@ struct World {
     stranger: Address,
     nonce: u64,
     cu: Vec<(String, u64)>,
+    /// The appraisal of each attested seat, which `Commit` copies into its requests.
+    appraisals: std::collections::HashMap<Address, [u8; pqtlsn_sol_wire::attest::appraisal::LEN]>,
 }
 
 fn token_acct(svm: &mut Svm, owner: &Address, amount: u64) -> Address {
@@ -130,7 +135,7 @@ impl World {
             svm,
             base,
             ix,
-            esc: EscrowIx { program: esc, mint, base },
+            esc: EscrowIx { program: esc, mint },
             a,
             b,
             n,
@@ -143,6 +148,7 @@ impl World {
             stranger: [0; 32],
             nonce: 0,
             cu: Vec::new(),
+            appraisals: std::collections::HashMap::new(),
         };
         let (a, b, n) = (w.a.insecure_clone(), w.b.insecure_clone(), w.n.insecure_clone());
         w.old_b = w.seat(&b, &[0x0b; 40]);
@@ -244,7 +250,8 @@ impl World {
             template: template(),
             name: NAME,
             query,
-            measurements: &[],
+            images: &[],
+            platforms: &[],
             floors: pqtlsn_sol_wire::accept::Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 },
             provers: &[],
         }
@@ -298,6 +305,10 @@ impl World {
         d[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce);
         d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(requester.as_ref());
         d[rq::SEAT..rq::SEAT + 32].copy_from_slice(seat.as_ref());
+        // The appraisal `Commit` copies (zero for a seat that is not attested).
+        if let Some(a) = self.appraisals.get(seat) {
+            d[rq::APPRAISAL..rq::APPRAISAL + a.len()].copy_from_slice(a);
+        }
         d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32].copy_from_slice(&SPKI);
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&digest::server_id(&Keccak256, NAME, &SPKI).unwrap());
         d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&template());
@@ -318,27 +329,25 @@ impl World {
 
     fn submit(&mut self, bet: Address, req: Address) -> Result<u64, String> {
         let n = self.n.insecure_clone();
-        let seat: Address = self.data(&req)[rq::SEAT..rq::SEAT + 32].try_into().unwrap();
-        self.send("submit", &[self.esc.submit(n.pubkey(), bet, req, seat)], &n)
+        self.send("submit", &[self.esc.submit(n.pubkey(), bet, req)], &n)
     }
 
-    /// A seat nobody lists, attested: its attestation record placed at its address (TDX, running
-    /// `measurement` at evaluation `eval`, under Intel's root, the root of a base program at any id
-    /// but the test-root one).
-    fn attested_seat(&mut self, measurement: [u8; 32], eval: u32) -> Address {
-        use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
+    /// A seat nobody lists, attested: TDX, running `image` on [`ON_PLATFORM`] at evaluation
+    /// `eval`, under Intel's root (the root of a base program at any id but the test-root one), on
+    /// a machine of its own (its address stands for its PPID hash). Its requests carry that
+    /// appraisal, as `Commit` copies it (`rq::APPRAISAL`).
+    fn attested_seat(&mut self, image: [u8; 32], eval: u32) -> Address {
+        use pqtlsn_sol_wire::attest::{appraisal as ap, INTEL_ROOT, MEASUREMENT_VERSION, TEE_TDX};
         let seat = unique();
-        let (rec, bump) = soltx::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &seat], &self.base).unwrap();
-        let mut a = vec![0u8; at::LEN];
-        a[..8].copy_from_slice(&at::MAGIC);
-        a[at::SEAT..at::SEAT + 32].copy_from_slice(&seat);
-        a[at::PLATFORM] = PLATFORM_TDX;
-        a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
-        a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&measurement);
-        a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
-        a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
-        a[at::BUMP] = bump;
-        self.svm.set_account(rec, account(&self.base, 10_000_000, a)).unwrap();
+        let mut a = [0u8; ap::LEN];
+        a[ap::TEE] = TEE_TDX;
+        a[ap::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+        a[ap::IMAGE..ap::IMAGE + 32].copy_from_slice(&image);
+        a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(&ON_PLATFORM);
+        a[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+        a[ap::TCB_EVAL..ap::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+        a[ap::PPID_HASH..ap::PPID_HASH + 32].copy_from_slice(&seat);
+        self.appraisals.insert(seat, a);
         seat
     }
 
@@ -376,10 +385,12 @@ impl World {
             prover_pay: rq::PAY_ON_ANSWER,
             check: 0,
             engines: rq::ENGINES_ANY,
+            answer: 0,
+            recipient: [0; 32],
             n_requests: 1,
             max_response_records: 0,
             max_response_bytes: 0,
-            prover: [0; 32],
+            provers: &[],
             spki_sha256: SPKI,
             server_name: NAME,
             template: template(),
@@ -424,8 +435,7 @@ impl World {
             statement: &statement,
             endorsement: &endorsement,
             records: &buf,
-            pad: s.pad,
-            salt: s.salt,
+            opening: pqtlsn_sol_seat::commit::Opening::Posted { pad: s.pad, salt: s.salt },
             bond: None,
         };
         // The buffer, the writes and `Commit`, in the v1 transactions a client sends on a v1 cluster:
@@ -784,10 +794,10 @@ fn propose_refuses_terms_without_a_neutral_seat_or_out_of_shape() {
     let k = Bet::read(&d).unwrap();
     assert_eq!(pqtlsn_escrow::terms_hash(&Keccak256, &k), w.terms_hash(&ok));
     assert_eq!(k.query(), &qb[..]);
-    // Sized to its terms: one key, a 4-byte strike, a 15-byte name and one neutral seat make 631
+    // Sized to its terms: one key, a 4-byte strike, a 15-byte name and one neutral seat make 632
     // bytes, and the bet holds the rent of those alone.
-    assert_eq!(d.len(), 631);
-    assert_eq!(w.lamports(&ok), w.svm.minimum_balance_for_rent_exemption(631));
+    assert_eq!(d.len(), 632);
+    assert_eq!(w.lamports(&ok), w.svm.minimum_balance_for_rent_exemption(632));
 }
 
 #[test]
@@ -948,7 +958,7 @@ fn a_bet_runs_in_seven_transactions_and_its_rent_returns_at_settlement() {
     let finish = |w: &World| {
         let d = w.data(&req);
         vec![
-            w.esc.submit(a.pubkey(), bet, req, w.seat_b),
+            w.esc.submit(a.pubkey(), bet, req),
             w.ix.settle(req, w.seat_b, w.a_token, w.a_token, b_seat_token),
             w.ix.close_buffer_to(req, w.ix.pdas.buffer(&a.pubkey(), &req), a.pubkey()),
             w.ix.close_request(a.pubkey(), req, &d, w.a_token, a.pubkey()).unwrap(),
@@ -974,21 +984,21 @@ fn a_bet_runs_in_seven_transactions_and_its_rent_returns_at_settlement() {
     // submitted twice in one transaction with a settlement of a closed request lands nothing.
     let bet2 = w.active(2, 1, 1);
     let req2 = w.b_seat_reading(&a, 79);
-    let twice = [w.esc.submit(a.pubkey(), bet2, req2, w.seat_b), w.esc.submit(a.pubkey(), bet2, req2, w.seat_b)];
+    let twice = [w.esc.submit(a.pubkey(), bet2, req2), w.esc.submit(a.pubkey(), bet2, req2)];
     assert!(custom(&w.send("submit twice", &twice, &a).unwrap_err(), refuse::DUPLICATE));
     assert_eq!(w.data(&bet2)[B::STATE], state::ACTIVE, "nothing of a refused transaction landed");
 }
 
-/// A bet whose neutral side is a measurement: two TD seats nobody named, each running it, read the
-/// value for A; each counts as one neutral seat of its own, and at q = 2 the bet settles to A (row
-/// 3). A seat running another measurement, a seat below the floors, and the same seat twice are
-/// refused; a neutral reading from a prover the bet does not list is refused when it lists one.
+/// A bet whose neutral side is an image on a platform: two TD seats nobody named, each running it,
+/// read the value for A; each counts as one neutral seat of its own, and at q = 2 the bet settles to
+/// A (row 3). A seat running another image, the image on another platform, a seat below the floors,
+/// and the same seat twice are refused; a neutral reading from a prover the bet does not list is refused when it lists one.
 #[test]
 fn a_bet_with_an_attested_neutral_seat_settles() {
     let mut w = World::new();
     let m = [0x6d; 32];
     let (qb, keys) = (price_query().encode(), SPKI);
-    let p = Propose { measurements: &m, n_neutral: 0, ..w.terms(31, 2, 0, &qb, &keys) };
+    let p = Propose { images: &m, platforms: &ON_PLATFORM, n_neutral: 0, ..w.terms(31, 2, 0, &qb, &keys) };
     let seats = w.seats(0);
     let bet = w.propose_with(&p, &seats).unwrap();
     w.accept(bet).unwrap();
@@ -999,7 +1009,10 @@ fn a_bet_with_an_attested_neutral_seat_settles() {
     assert!(custom(&w.submit(bet, again).unwrap_err(), pqtlsn_escrow::refuse::DUPLICATE), "one seat counts once");
     let other = w.attested_seat([0x6e; 32], 17);
     let r = w.reading(&other, b"0.05");
-    assert!(custom(&w.submit(bet, r).unwrap_err(), pqtlsn_escrow::refuse::MEASUREMENT));
+    assert!(custom(&w.submit(bet, r).unwrap_err(), pqtlsn_escrow::refuse::IMAGE));
+    let elsewhere = w.attested_seat(m, 17);
+    let r = w.reading_with(&elsewhere, b"0.05", DATE, &|d| d[rq::APPRAISAL + pqtlsn_sol_wire::attest::appraisal::PLATFORM] ^= 1);
+    assert!(custom(&w.submit(bet, r).unwrap_err(), pqtlsn_escrow::refuse::PLATFORM), "the listed image on a platform the bet does not list");
     let low = w.attested_seat(m, 16);
     let r = w.reading(&low, b"0.05");
     assert!(custom(&w.submit(bet, r).unwrap_err(), pqtlsn_escrow::refuse::FLOOR));
@@ -1014,7 +1027,7 @@ fn a_bet_with_an_attested_neutral_seat_settles() {
 
     // A prover list: neutral evidence only from a listed prover.
     let listed = [0x77; 32];
-    let p = Propose { measurements: &m, n_neutral: 0, provers: &listed, ..w.terms(32, 1, 0, &qb, &keys) };
+    let p = Propose { images: &m, platforms: &ON_PLATFORM, n_neutral: 0, provers: &listed, ..w.terms(32, 1, 0, &qb, &keys) };
     let bet = w.propose_with(&p, &seats).unwrap();
     w.accept(bet).unwrap();
     let z = w.attested_seat(m, 17);

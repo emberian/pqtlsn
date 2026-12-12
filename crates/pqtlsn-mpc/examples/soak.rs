@@ -33,7 +33,8 @@ fn session(engine: Engine, daemon: &str, server_port: u16, root: &[u8]) -> Resul
     let mut s = connect_prover(cfg, common::policy(root), stream).map_err(|e| format!("{e:?}"))?;
     s.prepare().map_err(|e| format!("{e:?}"))?;
     let mut tls = std::net::TcpStream::connect(("127.0.0.1", server_port)).map_err(|e| e.to_string())?;
-    let n = notarize(&mut s, &mut tls, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&request, &[])], Timing::default()).map_err(|e| format!("{e:?}"))?;
+    let n = notarize(&mut s, &mut tls, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&request, &[])], Timing::default())
+        .map_err(|e| format!("{e:?}"))?;
     if n.release.signatures.is_empty() {
         return Err("no receipt".into());
     }

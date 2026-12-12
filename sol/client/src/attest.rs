@@ -411,10 +411,7 @@ pub fn post_plan(
                         Some(o) if o.this_update >= new.this_update => Some(format!("held CRL is as new (thisUpdate {})", o.this_update)),
                         // The root CRL is not held to an age (Intel issues it about yearly; its
                         // nextUpdate bounds it): a newer one is posted.
-                        Some(o)
-                            if i == 3
-                                && !refresh_due(o.this_update, now, new.serials().any(|s| !o.serials().any(|h| h == s)), refresh_age_s) =>
-                        {
+                        Some(o) if i == 3 && !refresh_due(o.this_update, now, new.serials().any(|s| !o.serials().any(|h| h == s)), refresh_age_s) => {
                             Some(format!("held CRL revokes the same and is {} h old (thisUpdate {})", (now - o.this_update) / 3600, o.this_update))
                         }
                         _ => None,

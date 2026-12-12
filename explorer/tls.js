@@ -315,6 +315,26 @@ export function findAll(hay, needle) {
   return out;
 }
 
+/** The checks that tie a sealed request's release to the statement the seat endorsed, with no
+ *  pad on-chain: `Keccak-256("pqtlsn/masked" ‖ masked)` opens the statement's `masked_commit`
+ *  (what the program's Release checked), the records' Keccak-256 is `R`, and the token opens the
+ *  lock. Nothing is decrypted: the pad is sealed to the request's recipient. */
+export function sealedChecks({ masked, token, lock, records, statement, respCommit, domains }) {
+  const D = (name) => new TextEncoder().encode(domains.find((d) => d.domain === name).domain);
+  const maskedCommit = keccak256(D("pqtlsn/masked"), masked);
+  const R = keccak256(records);
+  const lockDomain = new TextEncoder().encode(domains.find((d) => d.domain.startsWith("sol-pqtlsn/release-lock/")).domain);
+  const opens = keccak256(lockDomain, token);
+  return {
+    maskedCommit,
+    maskedOk: statement ? eq(maskedCommit, statement.masked_commit) : null,
+    R,
+    rOk: respCommit ? eq(R, respCommit) : null,
+    lock: opens,
+    lockOk: lock ? eq(opens, lock) : null,
+  };
+}
+
 /** The checks that tie a released request's public bytes to the statement the seat endorsed:
  *  `SATS_0 = masked xor pad` opens `sats_commit`, the pad and salt open `pad_commit`, the records'
  *  Keccak-256 is `R`, and the released token opens the lock the endorsement signed

@@ -327,6 +327,7 @@ fn spec(body: &Value, max_seat_fee: u64, direct: bool) -> Result<Spec, String> {
         check: None,
         spki_sha256: None,
         template: None,
+        sealed_to: None,
     };
     Ok(Spec { question, way, existing, no_settle: body.get("no_settle") == Some(&Value::Bool(true)) })
 }
@@ -703,6 +704,7 @@ mod tests {
                 check: policy::Check::Off,
                 prover_pay: policy::ProverPay::OnAnswer,
                 engines: policy::Engines::Any,
+                answer: policy::Answer::Public,
             }
         );
         assert_eq!(policy::request(&asked), Ok(()));

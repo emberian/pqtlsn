@@ -129,13 +129,14 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     });
     let seat = SeatKey::Keccak256(link_key_hash(&seat_link().public_key()));
     let prepare = || prepare_prover(config(engine, Release::Deferred), std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat).unwrap();
+    // The limits the request account declares (a request created declaring none has the largest).
     let binding = Binding {
         context: context(&SUBMITTER_SEED),
         template: template_of(REQUEST),
         release: Release::Deferred,
         response_check: ResponseCheck::Off,
-        max_response_records: u32::MAX,
-        max_response_bytes: u32::MAX,
+        max_response_records: u32::from(pqtlsn_sol_wire::account::request::LARGEST_RECORDS),
+        max_response_bytes: pqtlsn_sol_wire::account::request::MAX_BUFFER,
         server_name: common::HOST.into(),
     };
 
@@ -256,4 +257,121 @@ fn a_prepared_asymmetric_session_serves_a_request_made_after_it() {
 #[test]
 fn a_prepared_authenticated_session_serves_a_request_made_after_it() {
     a_prepared_session_serves_a_request_made_after_it(Engine::Authenticated);
+}
+
+/// Item 1 (warm pool) at a chain seat under its daemon's memory budget: a prepared session is
+/// booked at its hello (`daemon::prepared_memory`), a second one that would leave no room for a
+/// running session is refused, and at the bind the booking moves to what the binding's limits need,
+/// which the seat holds to the request account's. A request declaring 200 checked response records
+/// needs more than the budget has left: the bind is refused "busy" and the session gives its
+/// booking back. The same request declaring 3 records is bound by a session prepared in its place,
+/// which endorses and releases after the chain's commitment.
+#[test]
+fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
+    use pqtlsn_mpc::daemon::{prepared_memory, Admission, DaemonConfig, Deadlines};
+    use pqtlsn_mpc::remote::serve_notary_admitted;
+    use pqtlsn_mpc::session::BindAt;
+    use pqtlsn_sol_wire::account::request as rq;
+    let _g = serial();
+    let (pki, policy) = test_pki();
+    let chain = Arc::new(FakeChain::default());
+    let jorts = || JortsKey::generate([6; 32], [7; 20], 10);
+    let journal = std::env::temp_dir().join(format!("pqtlsn-prepared-budget-{}", std::process::id()));
+    let _ = std::fs::remove_file(&journal);
+    let prover_digest = pqtlsn_crypto::keccak::sha3_256(&prover_key().public_key());
+    let watch = ChainSeat {
+        kind: SeatKind::Daemon,
+        view: chain.clone(),
+        poll: Duration::from_millis(5),
+        releaser: chain.clone(),
+        journal: None,
+        address: SEAT,
+        owner: OWNER,
+        fees: Floors::NONE,
+        release_key: Arc::new(JortsSeat::new(jorts(), Some(&journal)).unwrap()),
+        prover_accounts: Some(vec![(prover_digest, solana(&SUBMITTER_SEED))]),
+        sessions: Sessions::default(),
+    };
+    let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana(&SUBMITTER_SEED) });
+    let prover: Arc<dyn pqtlsn_mpc::release::DeferredProver> =
+        Arc::new(ChainProver { view: chain.clone(), committer, submitter: SUBMITTER_SEED, request: ACCT, seat: SEAT });
+    let notary_policy = policy.clone();
+    let notary = Arc::new(NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![Engine::Asymmetric],
+        identity: Arc::new(seat_link()),
+        limits: NotaryLimits {
+            deferred: Some(Arc::new(watch)),
+            prepared: Some(Prepared::new(2, 2, Duration::from_secs(300))),
+            ..NotaryLimits::default()
+        },
+    });
+    let cfg = config(Engine::Asymmetric, Release::Deferred);
+    let one = prepared_memory(&cfg);
+    let admission = Admission::new(4, one * 5 / 2);
+    let daemon = DaemonConfig { admission: admission.clone(), deadlines: Deadlines::default(), quorum: None };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, ends) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for c in listener.incoming() {
+            let (notary, daemon, tx) = (notary.clone(), daemon.clone(), tx.clone());
+            std::thread::spawn(move || tx.send(serve_notary_admitted(c.unwrap(), &notary, Some(&daemon), |_| {}).map(|r| r.signed.is_some())));
+        }
+    });
+    let settle = |want: (usize, usize)| {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while admission.in_use() != want && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(admission.in_use(), want);
+    };
+    // The requester's own request (an asymmetric session serves only that), checked.
+    chain.add_seat(SEAT, OWNER, jorts().public_key(), 10, &seat_link().public_key());
+    chain.register(ACCT, solana(&SUBMITTER_SEED), 1_000, template_of(REQUEST));
+    chain.set_self_mode(ACCT);
+    chain.set_check(ACCT, rq::CHECK_TAGS | rq::CHECK_CLOSE);
+    let seat = SeatKey::Keccak256(link_key_hash(&seat_link().public_key()));
+    let busy = "the notary is at its session cap or memory budget";
+    let prepare = || {
+        let mut s = prepare_prover(cfg, std::net::TcpStream::connect(addr).unwrap(), prover_key(), seat)?;
+        s.prepare_ahead()?;
+        s.garble_request(common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])])?;
+        Ok::<_, MpcError>(s)
+    };
+    let binding = |records: u16, bytes: u32| Binding {
+        context: context(&SUBMITTER_SEED),
+        template: template_of(REQUEST),
+        release: Release::Deferred,
+        response_check: ResponseCheck::TagsAndClose,
+        max_response_records: u32::from(records),
+        max_response_bytes: bytes,
+        server_name: common::HOST.into(),
+    };
+
+    let mut held = prepare().unwrap();
+    assert_eq!((admission.in_use(), admission.prepared()), ((1, one), 1));
+    assert_eq!(refusal(prepare()), busy, "a second would leave no running session room");
+
+    // 200 records declared, as the request account says: refused at the bind, booking returned.
+    chain.set_limits(ACCT, 1, 200, 64 << 10);
+    assert_eq!(refusal(bind_prover(&mut held, &binding(200, 64 << 10), policy.clone(), Some(prover.clone()), seat)), busy);
+    drop(held);
+    settle((0, 0));
+    assert_eq!(chain.pending.lock().unwrap().len(), 0, "nothing endorsed");
+
+    // 3 records declared: bound in its place, booked for the bound session, released.
+    chain.set_limits(ACCT, 1, 3, 16 << 10);
+    let mut bound = prepare().unwrap();
+    bind_prover(&mut bound, &binding(3, 16 << 10), policy.clone(), Some(prover.clone()), seat).unwrap();
+    let bound_cfg = binding(3, 16 << 10).bound_config(&pqtlsn_mpc::session::Config { bind: BindAt::Message, ..cfg }).unwrap();
+    assert_eq!((admission.in_use(), admission.prepared()), ((1, pqtlsn_mpc::daemon::session_memory(&bound_cfg)), 0));
+    let (r, seen) = run_against_test_server(&mut bound, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    drop(bound);
+    let seat_ends: Vec<_> = ends.try_iter().collect();
+    let n = r.unwrap_or_else(|e| panic!("{e:?}; the seat's sessions ended {seat_ends:?}"));
+    assert_eq!(n.release.server_application_traffic_secret, seen.sats);
+    assert!(chain.pending.lock().unwrap().iter().any(|(a, _, released)| *a == ACCT && *released), "released after the commitment");
+    settle((0, 0));
+    let _ = std::fs::remove_file(&journal);
 }

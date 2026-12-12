@@ -463,6 +463,7 @@ mod program {
             check,
             account::request::PAY_ON_MATCH,
             super::ENGINES,
+            account::request::ANSWER_PUBLIC,
         );
         if !policy.is_some_and(|p| pqtlsn_sol_wire::policy::request(&p).is_ok()) {
             return Err(BAD);
@@ -543,6 +544,9 @@ mod program {
                 prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_MATCH,
                 check: c[L::CHECK],
                 engines: super::ENGINES,
+                // A public answer, which the consumer reads.
+                answer: pqtlsn_sol_wire::account::request::ANSWER_PUBLIC,
+                recipient: [0; 32],
                 // One request; no response limit declared (the largest, which its fees price).
                 n_requests: 1,
                 max_response_records: 0,
@@ -770,7 +774,9 @@ mod program {
         }
         let r = request.try_borrow()?;
         let bump = [*r.get(account::request::BUMP).ok_or(STATE)?];
-        if Address::create_program_address(&[account::REQUEST_SEED, consumer.address().as_ref(), &nonce, &bump], &BASE).ok().as_ref() != Some(request.address()) {
+        if Address::create_program_address(&[account::REQUEST_SEED, consumer.address().as_ref(), &nonce, &bump], &BASE).ok().as_ref()
+            != Some(request.address())
+        {
             return Err(STATE);
         }
         let ans = account::answer(&r).ok_or(ProgramError::Custom(1))?;
@@ -882,6 +888,8 @@ mod tests {
             prover_pay: rq::PAY_ON_MATCH,
             check: 0,
             engines: super::ENGINES,
+            answer: 0,
+            recipient: [0; 32],
             n_requests: 1,
             max_response_records: 0,
             max_response_bytes: 0,

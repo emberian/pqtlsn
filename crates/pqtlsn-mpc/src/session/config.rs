@@ -278,7 +278,35 @@ impl Binding {
         let b = self.encode();
         sha3_256_parts(&[b"pqtlsn/bind/v1", prepared, &(b.len() as u32).to_be_bytes(), &b])
     }
+
+    /// The configuration of a session prepared under `prepared` once bound here: its context,
+    /// response check and response limits, and the relay ceiling those limits need
+    /// ([`response_ceiling`]), as a session bound at its hello for the same limits runs. The ceiling
+    /// may not exceed the one the prepared session's hello carried, which is what its seat booked;
+    /// a binding that declares no limit (both `u32::MAX`) keeps that one. Every other value is the
+    /// preparation's.
+    ///
+    /// # Errors
+    ///
+    /// A binding whose limits need a larger ceiling than the prepared session carries.
+    pub fn bound_config(&self, prepared: &Config) -> core::result::Result<Config, &'static str> {
+        let mut cfg = *prepared;
+        cfg.context = self.context;
+        cfg.response_check = self.response_check;
+        cfg.max_response_records = self.max_response_records;
+        cfg.max_response_bytes = self.max_response_bytes;
+        let ceiling = response_ceiling(self.max_response_records, self.max_response_bytes);
+        if ceiling <= prepared.max_response_len {
+            cfg.max_response_len = ceiling;
+        } else if (self.max_response_records, self.max_response_bytes) != (u32::MAX, u32::MAX) {
+            return Err(LIMITS_BEYOND_PREPARATION);
+        }
+        Ok(cfg)
+    }
 }
+
+/// Why [`Binding::bound_config`] refuses a binding.
+pub const LIMITS_BEYOND_PREPARATION: &str = "the binding's response limits need more relayed response than the prepared session carries";
 
 /// The in-MPC response check a session runs ([`Config::response_check`]), as the request
 /// account's policy byte names it (bit 0: checked; bit 1: and a final `close_notify`).

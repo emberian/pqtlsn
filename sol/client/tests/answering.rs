@@ -46,8 +46,8 @@ use pqtlsn_cli::notarize::Request;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_sol_client::answer::{self, Outcome, Question};
 use pqtlsn_sol_client::ctx::{Ctx, Global};
-use pqtlsn_sol_client::out::Out;
 use pqtlsn_sol_client::finish::Finish;
+use pqtlsn_sol_client::out::Out;
 use pqtlsn_sol_client::{cli, profile, token, warm, DREGG_MINT_MAINNET, TOKEN_2022};
 use pqtlsn_sol_seat::chain::{base58, base58_decode};
 use pqtlsn_sol_seat::soltx::Keypair;
@@ -113,7 +113,8 @@ impl Metered {
             })
             .collect();
         let budget = pqtlsn_sol_seat::soltx::COMPUTE_BUDGET;
-        let set = all.iter().find(|i| i.program == budget && i.data.first() == Some(&2)).map(|i| u32::from_le_bytes(i.data[1..5].try_into().unwrap()));
+        let set =
+            all.iter().find(|i| i.program == budget && i.data.first() == Some(&2)).map(|i| u32::from_le_bytes(i.data[1..5].try_into().unwrap()));
         let limit = match &tx.message {
             VersionedMessage::V1(m) => m.config.compute_unit_limit.unwrap_or(0),
             _ => set.expect("a legacy transaction of the client asks a compute-unit limit"),
@@ -398,6 +399,9 @@ struct World {
     unclosed: u16,
     /// One that answers [`big_response`] (with `close_notify`).
     big: u16,
+    /// One that updates its keys halfway through [`RESPONSE`] (`support::server::Shape::Updated`:
+    /// the `KeyUpdate` alone in its record, the rest and `close_notify` under the next generation).
+    updated: u16,
     /// Stand-in servers that keep a connection alive for a list's requests, one key between them
     /// (`support::server::KeepAlive`, each answer three records naming its position): one answers
     /// every request; one closes (with `close_notify`) after two answers; one after one.
@@ -406,10 +410,11 @@ struct World {
     kept_one: u16,
 }
 
-/// A 16.5 kB answer of the same price ([`PRICE`] at `/data/price`): more than the seat's release
-/// opens with it, so a requester or prover opens the rest.
+/// A 15 kB answer of the same price ([`PRICE`] at `/data/price`), in one record (the stand-in
+/// server's largest): more than the 14,144 bytes the seat's release opens with it, so a requester
+/// or prover opens the rest.
 fn big_response() -> Vec<u8> {
-    let body = format!("{{\"data\":{{\"price\":12345,\"pad\":\"{}\"}}}}", "x".repeat(16_500));
+    let body = format!("{{\"data\":{{\"price\":12345,\"pad\":\"{}\"}}}}", "x".repeat(14_800));
     let head = format!(
         "HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -436,9 +441,35 @@ fn wait_listening(port: u16) {
 /// prover keys and receipts). A test's provers are its own, so a settlement of another test's
 /// request (the seats settle what they released, in the background) never moves the DREGG a test
 /// measures.
-const PARTIES: [&str; 27] = [
-    "seats", "req", "race1", "race2", "sitter", "honest", "withholder", "stock", "probe", "reopener", "big", "pool", "keeper", "named", "meter",
-    "meterp", "settler", "settlerp", "retiring", "tracker", "bigself", "bigreq", "bigprover", "batcher", "halfway", "warm", "warmself",
+const PARTIES: [&str; 28] = [
+    "seats",
+    "req",
+    "race1",
+    "race2",
+    "sitter",
+    "honest",
+    "withholder",
+    "stock",
+    "probe",
+    "reopener",
+    "big",
+    "pool",
+    "keeper",
+    "named",
+    "meter",
+    "meterp",
+    "settler",
+    "settlerp",
+    "retiring",
+    "tracker",
+    "bigself",
+    "bigreq",
+    "bigprover",
+    "batcher",
+    "halfway",
+    "warm",
+    "warmself",
+    "updater",
 ];
 
 /// The parties seat `w` lists (`prover_accounts`): it prepares sessions for their prover keys, and
@@ -487,6 +518,19 @@ fn world() -> &'static World {
             port
         };
         let (closing, unclosed, big) = (serve(true, false), serve(false, false), serve(true, true));
+        let updated = {
+            let (pki, _) = support::test_pki();
+            let root = dir.join("root-updated.der");
+            std::fs::write(&root, &pki.root_der).unwrap();
+            roots.push(root);
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let response: Arc<dyn Fn() -> Vec<u8> + Send + Sync> = Arc::new(|| RESPONSE.to_vec());
+            std::thread::spawn(move || {
+                support::server::serve_forever_updated(l, pki, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, response);
+            });
+            port
+        };
         let (one_key, key_der) = support::server::pki_named(support::HOST);
         let kept_root = dir.join("root-kept.der");
         std::fs::write(&kept_root, &one_key.root_der).unwrap();
@@ -520,7 +564,7 @@ fn world() -> &'static World {
         std::fs::write(&profiles, text).unwrap();
         let builder = pqtlsn_sol_wire::base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes());
         v.svm.lock().unwrap().set_account(pqtlsn_sol_client::associated_token(&builder, &DREGG_MINT_MAINNET), token_account(&builder, 0)).unwrap();
-        let mut w = World { v, profiles, seats: HashMap::new(), closing, unclosed, big, kept, kept_two, kept_one };
+        let mut w = World { v, profiles, seats: HashMap::new(), closing, unclosed, big, updated, kept, kept_two, kept_one };
         // The seats, made by `seat create`'s code in the "seats" profile; then every profile has
         // their entries (how a prover reaches them), the seats check servers under the test roots,
         // and `r` takes nothing it is offered here.
@@ -590,6 +634,7 @@ fn question(port: u16, seats: Vec<Address>, pool: bool, check: Option<Check>) ->
         check,
         spki_sha256: None,
         template: None,
+        sealed_to: None,
     }
 }
 
@@ -684,8 +729,7 @@ fn a_sitter_reserves_nothing() {
         statement: &statement,
         endorsement: &endorsement,
         records: &records,
-        pad: [0; 32],
-        salt: [0; 32],
+        opening: pqtlsn_sol_seat::commit::Opening::Posted { pad: [0; 32], salt: [0; 32] },
         bond: None,
     };
     let rent = c.chain.rent_exempt(rq::BUFFER_HEAD + endorsement.len() + records.len()).unwrap();
@@ -843,6 +887,24 @@ fn the_probe_chooses_the_check_by_the_servers_close_notify() {
     assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
 }
 
+/// Server `KeyUpdate` (BATCH_BUILD section 5): a checked (`tags+close`) pool request of the
+/// stand-in that updates its keys halfway through its answer is answered. The session's check
+/// opens the update's bit, derives the next secret and its keys in the computation and reads the
+/// rest from sequence number 0; the prover commits all five records (a ticket, the first half, the
+/// `KeyUpdate`, the rest, `close_notify`); `Open` on the program moves by the same rule and reads
+/// the price: FULFILLED.
+#[test]
+fn a_checked_request_of_a_server_that_updates_its_keys_mid_answer_is_answered() {
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let q = question(w.updated, vec![a], true, Some(Check::TagsAndClose));
+    let req = create(w, &q).request;
+    assert_eq!(rq::check(&w.v.data(&req).unwrap()), Some(rq::CHECK_TAGS | rq::CHECK_CLOSE));
+    let ans = answered(attempt(w, "updater", &req, &q).unwrap());
+    assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
+}
+
 /// Reopen (round 3): a checked pool request listing seats `a` and `b`. Seat `a` endorses the
 /// prover's session and its release never reaches the cluster; once the release end has passed,
 /// the prover's own attempt reopens the request (its bond back, `a` struck from it, the attempt
@@ -952,6 +1014,7 @@ fn a_twelve_kilobyte_pool_template_is_served() {
         check: None,
         spki_sha256: None,
         template: None,
+        sealed_to: None,
     };
     let ans = answered(attempt(w, "big", &req, &asked).unwrap());
     assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
@@ -1082,7 +1145,7 @@ fn a_pool_prover_serves_a_tab_seat_that_dials_its_endpoint() {
     assert!(!answer::has_way(&pool, &tab), "the pool prover has no way to dial the tab");
     let me = key(w, "pool").address();
     let mut q = question(w.closing, vec![tab], true, None);
-    q.pool.as_mut().unwrap().prover = Some(me);
+    q.pool.as_mut().unwrap().provers = vec![me];
     let req = create(w, &q).request;
     let d = w.v.data(&req).unwrap();
     assert_eq!(cli::prover::tab_seat(&HashMap::new(), true, &me, &d), Some(tab), "prover run takes the request through the tab");
@@ -1117,7 +1180,8 @@ fn a_pool_prover_serves_a_tab_seat_that_dials_its_endpoint() {
         let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let other = tempdir_in_target("impostor-journal");
         let impostor = dial().and_then(|l| {
-            let jorts = pqtlsn_sol_seat::release_key::JortsSeat::new(pqtlsn_sol_seat::release_key::jorts_key_from_seed(&[0x77; 32], 10), None).unwrap();
+            let jorts =
+                pqtlsn_sol_seat::release_key::JortsSeat::new(pqtlsn_sol_seat::release_key::jorts_key_from_seed(&[0x77; 32], 10), None).unwrap();
             let id = pqtlsn_crypto::mldsa::SigningKey::generate(&mut pqtlsn_crypto::rng::Prg::from_os());
             tab_seat_serves(Box::new(Counted { inner: l, got: got.clone() }), tab, Arc::new(id), Arc::new(jorts), &other)
         });
@@ -1126,7 +1190,9 @@ fn a_pool_prover_serves_a_tab_seat_that_dials_its_endpoint() {
         let served = dial().and_then(|l| tab_seat_serves(l, tab, Arc::new(keys.link_key()), Arc::new(keys.release_key().unwrap()), &keys_dir));
         (impostor, got.load(std::sync::atomic::Ordering::Relaxed), served)
     });
-    let ans = answered(answer::attempt(&pool, &req, &q, Some(direct.reach()), pqtlsn_mpc::session::Engine::Authenticated, None, None, &Out::new(true)).unwrap());
+    let ans = answered(
+        answer::attempt(&pool, &req, &q, Some(direct.reach()), pqtlsn_mpc::session::Engine::Authenticated, None, None, &Out::new(true)).unwrap(),
+    );
     let (impostor, heard, served) = tab_side.join().unwrap();
     assert!(impostor.is_err(), "the impostor got no session: {impostor:?}");
     assert!(heard > 0, "the prover took the impostor's link and spoke to it before refusing it");
@@ -1235,7 +1301,7 @@ fn a_relayed_tab_seat_reaches_a_mapped_prover_directly_or_through_the_relay() {
     for through_relay in [false, true] {
         let _ = std::fs::remove_file(dir.join("fragment"));
         let mut q = question(w.closing, vec![tab], true, None);
-        q.pool.as_mut().unwrap().prover = Some(me);
+        q.pool.as_mut().unwrap().provers = vec![me];
         let req = create(w, &q).request;
         let (fragment_file, keys_dir, link_key, release_key) = (dir.join("fragment"), keys_dir.clone(), keys.link_key(), keys.release_key().unwrap());
         let tab_side = std::thread::spawn(move || {
@@ -1286,28 +1352,29 @@ fn a_relayed_tab_seat_reaches_a_mapped_prover_directly_or_through_the_relay() {
 }
 
 /// A keeper with no prover of its own (`pqtlsn-sol lockfile keep` under lists naming provers):
-/// its pool request names one prover, whose session answers it as `prover run` does, while the
-/// keeper follows it ([`answer::awaited`]) to its conclusion and settles and closes it: the named
-/// prover is paid its fee, the seat's owner its fee, out of the keeper's escrow. A named prover that
-/// never commits is given up on once [`answer::PROVER_PATIENCE_SLOTS`] pass; the request waits for
-/// its deadline, and the keeper's sweep settles and closes it, all its escrow back.
+/// its pool request lists one prover, whose session answers it as `prover run` does, while the
+/// keeper follows it ([`answer::awaited`]) to its conclusion and settles and closes it: the listed
+/// prover is paid its fee, the seat's owner its fee, out of the keeper's escrow. A sole listed
+/// prover that never commits is given up on once its window ([`rq::PROVER_WINDOW_SLOTS`]) passes;
+/// the request waits for its deadline, and the keeper's sweep settles and closes it, all its escrow
+/// back. With a fallback listed after an absent first prover, the keeper waits on past the window,
+/// and the fallback, which starts only once the window has passed, answers it.
 #[test]
-fn a_keeper_follows_the_prover_it_named_and_an_absent_prover_costs_one_expiry() {
+fn a_keeper_follows_the_provers_it_listed_and_an_absent_prover_costs_one_window() {
     let w = world();
     let _g = support::serial();
     let a = w.seats["a"];
     let (kc, keeper, named, owner) = (ctx(w, "keeper"), key(w, "keeper").address(), key(w, "named").address(), key(w, "seats").address());
     let out = Out::new(true);
     let mut q = question(w.closing, vec![a], true, None);
-    q.pool = Some(answer::Pool { prover: Some(named), ..answer::Pool::default() });
+    q.pool = Some(answer::Pool { provers: vec![named], ..answer::Pool::default() });
     let (k0, n0, o0) = (w.v.dregg(&keeper), w.v.dregg(&named), w.v.dregg(&owner));
-    let made_at = kc.chain.slot().unwrap();
     let made = answer::create(&kc, &q, &out).unwrap();
     let req = made.request;
-    assert_eq!(at32(&w.v.data(&req).unwrap(), rq::PROVER), named, "the request names the prover");
-    // The named prover's session, on its own thread; the keeper follows the request meanwhile.
+    assert_eq!(rq::provers(&w.v.data(&req).unwrap()), Some(&[named][..]), "the request lists the prover");
+    // The listed prover's session, on its own thread; the keeper follows the request meanwhile.
     let prover = std::thread::spawn(move || attempt(world(), "named", &req, &question(world().closing, vec![a], true, None)));
-    let ans = answer::awaited(&kc, &req, made_at, &out).unwrap().expect("its prover committed it");
+    let ans = answer::awaited(&kc, &req, &out).unwrap().expect("its prover committed it");
     assert_eq!((ans.state, ans.submitter, ans.values[0].as_deref()), (rq::FULFILLED, named, Some(PRICE)));
     answered(prover.join().unwrap().unwrap());
     pqtlsn_sol_client::finish::finish(&kc, &req, &out).unwrap();
@@ -1317,20 +1384,34 @@ fn a_keeper_follows_the_prover_it_named_and_an_absent_prover_costs_one_expiry() 
     assert_eq!(w.v.dregg(&keeper), k0 - escrow, "the keeper paid both workers and their builders' shares");
     assert!(w.v.dregg(&owner) >= o0 + made.seat_fee, "the seat's owner its fee");
 
-    // A named prover that never runs: given up on after the patience, the request left to its
-    // deadline, then swept: settled (EXPIRED, nothing paid) and closed.
+    // A sole listed prover that never runs: given up on once its window has passed, the request
+    // left to its deadline, then swept: settled (EXPIRED, nothing paid) and closed.
     let absent = Keypair::from_seed(&[0x4b; 32]).address();
-    q.pool = Some(answer::Pool { prover: Some(absent), ..answer::Pool::default() });
+    q.pool = Some(answer::Pool { provers: vec![absent], ..answer::Pool::default() });
     let k1 = w.v.dregg(&keeper);
-    let made_at = kc.chain.slot().unwrap();
     let req = answer::create(&kc, &q, &out).unwrap().request;
-    w.v.warp(made_at + answer::PROVER_PATIENCE_SLOTS + 1);
-    assert!(answer::awaited(&kc, &req, made_at, &out).unwrap().is_none(), "no commitment in time");
+    let opened = u64::from_le_bytes(w.v.data(&req).unwrap()[rq::OPENED_SLOT..rq::OPENED_SLOT + 8].try_into().unwrap());
+    w.v.warp(opened + rq::PROVER_WINDOW_SLOTS);
+    assert!(answer::awaited(&kc, &req, &out).unwrap().is_none(), "no commitment within the window");
     let deadline = u64::from_le_bytes(w.v.data(&req).unwrap()[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
     w.v.warp(deadline + 1);
     assert_eq!(pqtlsn_sol_client::finish::sweep(&kc, &out).unwrap(), 1);
     assert!(w.v.data(&req).is_none(), "expired, settled and closed by the sweep");
     assert_eq!(w.v.dregg(&keeper), k1, "an absent prover cost the keeper nothing but the wait");
+
+    // The absent prover first, the present one after it: inside the window the fallback is
+    // refused before any session; past it, it answers while the keeper still follows.
+    q.pool = Some(answer::Pool { provers: vec![absent, named], ..answer::Pool::default() });
+    let req = answer::create(&kc, &q, &out).unwrap().request;
+    let early = attempt(world(), "named", &req, &question(world().closing, vec![a], true, None)).unwrap_err();
+    assert!(early.contains("may commit it from slot"), "the fallback inside the window: {early}");
+    let opened = u64::from_le_bytes(w.v.data(&req).unwrap()[rq::OPENED_SLOT..rq::OPENED_SLOT + 8].try_into().unwrap());
+    w.v.warp(opened + rq::PROVER_WINDOW_SLOTS);
+    let prover = std::thread::spawn(move || attempt(world(), "named", &req, &question(world().closing, vec![a], true, None)));
+    let ans = answer::awaited(&kc, &req, &out).unwrap().expect("the fallback committed it");
+    assert_eq!((ans.state, ans.submitter), (rq::FULFILLED, named));
+    answered(prover.join().unwrap().unwrap());
+    pqtlsn_sol_client::finish::finish(&kc, &req, &out).unwrap();
 }
 
 /// Item 3 of the waste audit: every transaction the client sends asks the compute units it needs,
@@ -1466,15 +1547,30 @@ fn a_keepers_track_and_record_ride_in_the_requests_own_transactions() {
     let made = answer::create(&kc, &q, &out).unwrap();
     answered(attempt(w, "tracker", &made.request, &q).unwrap());
     let n = landed();
-    let o = cli::sentry::settle(&kc, &made.request, &[("sentry_record", vec![six.record(me.address(), sentry, art, made.request, &pqtlsn_sol_client::sentry::At::of_single(&PROGRAM, &made.request, &w.v.data(&made.request).unwrap()).unwrap())])], &out).unwrap();
+    let o = cli::sentry::settle(
+        &kc,
+        &made.request,
+        &[(
+            "sentry_record",
+            vec![six.record(
+                me.address(),
+                sentry,
+                art,
+                made.request,
+                &pqtlsn_sol_client::sentry::At::of_single(&PROGRAM, &made.request, &w.v.data(&made.request).unwrap()).unwrap(),
+            )],
+        )],
+        &out,
+    )
+    .unwrap();
     assert!(o[0].starts_with("refused"), "{o:?}");
     assert_eq!(landed() - n, 1, "nothing of the refused transaction landed; the settlement went alone");
     assert!(w.v.data(&made.request).is_none(), "settled and closed all the same");
     assert_eq!(pqtlsn_registry_sentry::History::read(&w.v.data(&art).unwrap()).unwrap().count, 0, "nothing recorded");
 }
 
-/// Item 7 of the waste audit: the last `Open` of a large answer carries its finish. A 16.5 kB answer
-/// is more than the seat's release opens with it. Asked by a requester that is its own prover
+/// Item 7 of the waste audit: the last `Open` of a large answer carries its finish. A 15 kB answer is
+/// more than the seat's release opens with it. Asked by a requester that is its own prover
 /// (`pqtlsn-sol ask`, `answer::answer_and_finish`), its rest is opened by one transaction that also
 /// settles it and closes the buffer and the request; answered by a pool prover
 /// (`answer::attempt` with `Finish::Prover`), by one that also settles it and closes the prover's
@@ -1501,7 +1597,12 @@ fn the_last_open_of_a_large_answer_carries_its_finish() {
     let sc = ctx(w, "bigself");
     let req = answer::create(&sc, &q, &out).unwrap().request;
     let ans = answer::answer_and_finish(&sc, &req, &q, pqtlsn_mpc::session::Engine::Authenticated, &out).unwrap();
-    assert!(ans.finished, "settled and closed with the last Open");
+    assert!(
+        ans.finished,
+        "settled and closed with the last Open: {:?}; for the request: {:?}",
+        ans.landed.iter().map(|l| l.line()).collect::<Vec<_>>(),
+        tags_for(from, &req)
+    );
     assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)), "the answer, read from the simulated conclusion");
     assert!(w.v.data(&req).is_none() && w.v.data(&buffer(&key(w, "bigself").address(), &req)).is_none(), "the request and its buffer are closed");
     let opens: Vec<Vec<u8>> = tags_for(from, &req).into_iter().filter(|t| t.contains(&ix::OPEN)).collect();
@@ -1547,7 +1648,8 @@ fn batch_question(port: u16, seats: Vec<Address>, n: usize) -> Question {
         .collect();
     Question {
         requests,
-        query: pqtlsn_sol_client::question::pointer_query("/n", pqtlsn_sol_extract::TYPE_NUMBER, "application/json", 1 << 16, true)
+        // The keep-alive stand-ins send no `Date`.
+        query: pqtlsn_sol_client::question::pointer_query("/n", pqtlsn_sol_extract::TYPE_NUMBER, "application/json", 1 << 16, false)
             .unwrap()
             .encode()
             .to_vec(),
@@ -1559,6 +1661,7 @@ fn batch_question(port: u16, seats: Vec<Address>, n: usize) -> Question {
         check: None,
         spki_sha256: None,
         template: None,
+        sealed_to: None,
     }
 }
 
@@ -1583,7 +1686,11 @@ fn a_four_request_batch_is_answered_with_per_response_results() {
     assert_eq!(records, 4 * 3 + 1 + 2, "four answers of three records, the close_notify, and two more");
     assert!(bytes % 1024 == 0 && bytes < rq::MAX_BUFFER, "the probed bytes and half again, in KiB: {bytes}");
     let asked = Asked::of_request(&d).unwrap();
-    assert_eq!((made.seat_fee, made.prover_fee), (Floors::SEAT.floor(asked).total, Floors::PROVER.floor(asked).total), "priced for four and its limits");
+    assert_eq!(
+        (made.seat_fee, made.prover_fee),
+        (Floors::SEAT.floor(asked).total, Floors::PROVER.floor(asked).total),
+        "priced for four and its limits"
+    );
     // The control: another order is another list.
     let mut reordered = q.clone();
     reordered.requests.swap(1, 2);
@@ -1591,11 +1698,19 @@ fn a_four_request_batch_is_answered_with_per_response_results() {
     let refused = attempt(w, "batcher", &req, &reordered).unwrap_err();
     assert!(refused.contains("names the template"), "{refused}");
     let ans = answered(attempt(w, "batcher", &req, &q).unwrap());
-    assert_eq!(ans.state, rq::FULFILLED, "{}", ans.state_name);
+    let concluded = |d: Option<Vec<u8>>| {
+        d.map(|d| {
+            let code = u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap());
+            format!("code {code:#x}, query {}, response {}, responses {}", d[rq::RESULT_QUERY], d[rq::RESULT_RESPONSE], d[rq::RESPONSES])
+        })
+    };
+    assert_eq!(ans.state, rq::FULFILLED, "{}: {:?}", ans.state_name, concluded(w.v.data(&req)));
     let values: Vec<Option<String>> = ans.responses.iter().map(|r| r.as_ref().map(|r| String::from_utf8(r.values[0].clone()).unwrap())).collect();
     assert_eq!(values, [Some("0".into()), Some("1".into()), Some("2".into()), Some("3".into())], "each response its own value, in order");
-    if let Some(d) = w.v.data(&req) {
-        let results = w.v.data(&pqtlsn_sol_client::Ix::new(PROGRAM, DREGG_MINT_MAINNET, [0; 32]).pdas.results(&at32(&d, rq::REQUESTER), &req)).unwrap();
+    {
+        let d = w.v.data(&req).expect("the request, open until its requester closes it");
+        let results =
+            w.v.data(&pqtlsn_sol_client::Ix::new(PROGRAM, DREGG_MINT_MAINNET, [0; 32]).pdas.results(&at32(&d, rq::REQUESTER), &req)).unwrap();
         for i in 0..4 {
             let r = pqtlsn_sol_wire::account::response(&d, &req, &results, i).expect("a whole response");
             assert_eq!(r.value(0).unwrap().value, i.to_string().as_bytes());
@@ -1679,10 +1794,8 @@ fn a_prover_that_sends_two_of_four_is_incomplete_and_unpaid() {
     let have: Vec<bool> = ans.responses.iter().map(Option::is_some).collect();
     assert_eq!(have, [true, true, false, false], "the two whole responses stand");
     pqtlsn_sol_client::finish::settle_as(&ctx(w, "halfway"), &key(w, "halfway"), &req, false, &Out::new(true)).ok();
-    let d = w.v.data(&req);
-    if let Some(d) = &d {
-        assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), rq::INCOMPLETE);
-    }
+    let d = w.v.data(&req).expect("settled, not closed");
+    assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), rq::INCOMPLETE);
     assert_eq!(w.v.dregg(&prover), before, "the prover: its bond back, no fee");
     pqtlsn_sol_client::finish::finish(&ctx(w, "req"), &req, &Out::new(true)).ok();
     assert_eq!(w.v.dregg(&requester), paid_before, "the requester: its escrow back whole, the seat unpaid");
@@ -1775,7 +1888,8 @@ fn a_warm_pool_serves_a_pool_request_made_after_its_session() {
     let q = question(w.closing, vec![seat], true, None);
     let req = create(w, &q).request;
     let out = Out::new(true);
-    let ans = answered(answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &out).unwrap());
+    let ans =
+        answered(answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &out).unwrap());
     assert!(ans.prepared, "the answer ran on the prepared session");
     assert_eq!((ans.state, ans.values[0].as_deref(), ans.seat), (rq::FULFILLED, Some(PRICE), seat));
     assert_eq!(at32(&w.v.data(&req).unwrap(), rq::SUBMITTER), key(w, "warm").address());
@@ -1805,7 +1919,9 @@ fn a_held_session_is_bound_only_for_its_seat_and_the_link_key_it_proved() {
     // Seat `a` only: cold, and the session with `w` stays held.
     let q = question(w.closing, vec![a], true, None);
     let req = create(w, &q).request;
-    let ans = answered(answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &Out::new(true)).unwrap());
+    let ans = answered(
+        answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &Out::new(true)).unwrap(),
+    );
     assert!(!ans.prepared, "a request through `a` never runs on a session prepared with `w`");
     assert_eq!((ans.state, ans.seat), (rq::FULFILLED, a));
     assert_eq!(held(&pool, seat), 1, "the session with `w` is still held");
@@ -1839,6 +1955,28 @@ fn a_held_session_is_dropped_when_its_time_runs_out_and_prepared_again() {
     let then = events_until(&pool, 300, |e| matches!(e, warm::Event::Expired { seat: s } if *s == seat));
     assert!(then.iter().all(|e| !matches!(e, warm::Event::Ready { .. })), "nothing prepared while one is held: {then:?}");
     events_until(&pool, 300, ready(seat));
+}
+
+/// A held session made its key share in one group: a request whose server completes no handshake
+/// in that group (the stand-in servers take X25519MLKEM768 only, the pool holds an MLKEM1024
+/// session) runs on a cold session in the group its probe chose, and the held session stays held.
+#[test]
+fn a_request_whose_server_takes_another_group_than_the_held_session_runs_cold() {
+    let w = world();
+    let _g = support::serial();
+    let seat = w.seats["w"];
+    let mut settings = warm_settings(None);
+    settings.classes[0].group = NamedGroup::MlKem1024;
+    let pool = warm_pool(w, "warm", &[("w", None)], settings);
+    events_until(&pool, 300, ready(seat));
+    let q = question(w.closing, vec![seat], true, None);
+    let req = create(w, &q).request;
+    let ans = answered(
+        answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &Out::new(true)).unwrap(),
+    );
+    assert!(!ans.prepared, "the MLKEM1024 session was not bound to a request its server cannot take");
+    assert_eq!((ans.state, ans.values[0].as_deref(), ans.seat), (rq::FULFILLED, Some(PRICE), seat));
+    assert_eq!(held(&pool, seat), 1, "the held session is untouched");
 }
 
 /// A TCP relay to `port` whose connections `cut` closes, as a NAT dropping an idle mapping or a
@@ -1877,7 +2015,9 @@ fn a_held_session_whose_link_died_is_not_bound_and_the_request_runs_cold() {
     }
     let q = question(w.closing, vec![seat], true, None);
     let req = create(w, &q).request;
-    let ans = answered(answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &Out::new(true)).unwrap());
+    let ans = answered(
+        answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &Out::new(true)).unwrap(),
+    );
     assert!(!ans.prepared, "the dead session was not the answer's");
     assert_eq!((ans.state, ans.values[0].as_deref(), ans.seat), (rq::FULFILLED, Some(PRICE), seat));
 }

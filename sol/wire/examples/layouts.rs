@@ -192,7 +192,7 @@ fn statement(out: &mut String) {
     let tag = String::from_utf8_lossy(&TAG).into_owned();
     let known: &[(&str, usize, usize, &str)] = &[("tag", 0, 16, "16"), ("version", 16, 1, "u8 (1)")];
 
-    // Kinds 1 and 2: the kind byte is the release's, the last field its commitment.
+    // Kinds 1, 2 and 4: the kind byte is the release's, the last field its commitment.
     let base = Statement::Shared(ZERO_SHARED).to_bytes().to_vec();
     let one = |g: &dyn Fn(&mut Shared)| {
         let mut s = ZERO_SHARED;
@@ -202,23 +202,25 @@ fn statement(out: &mut String) {
     let x = [0xff; 32];
     let mut fields = core_fields(&|core| Statement::Shared(Shared { core, ..ZERO_SHARED }));
     fields.extend([
-        ("kind", "u8 (1 relayed, 2 deferred)", one(&|s| s.release = Release::Relayed { resp_commit: [0; 32] })),
+        ("kind", "u8 (1 relayed, 2 deferred, 4 sealed)", one(&|s| s.release = Release::Relayed { resp_commit: [0; 32] })),
         ("engine", "u8 (1 authenticated, 2 asymmetric)", one(&|s| s.engine = u8::MAX)),
         ("binding", "u8 (0 prover held the connection, k seat k)", one(&|s| s.binding = u8::MAX)),
         ("split", "u8 (0 joint)", one(&|s| s.split = u8::MAX)),
         ("seats", "u8 (N)", one(&|s| s.seats = u8::MAX)),
         ("threshold", "u8 (t)", one(&|s| s.threshold = u8::MAX)),
         ("transcript_id", "32", one(&|s| s.transcript_id = x)),
-        ("pad_commit", "32 (kind 2; kind 1: `resp_commit`)", one(&|s| s.release = Release::Deferred { pad_commit: x })),
+        ("pad_commit", "32 (kind 2; kind 1: `resp_commit`; kind 4: `masked_commit`)", one(&|s| s.release = Release::Deferred { pad_commit: x })),
     ]);
     let intro = format!(
         "`pqtlsn_wire::statement::Statement`, the notary's statement, tag `{tag}`, version 1. The seats sign these bytes with \
-         ML-DSA-87 under the context `{}`. Kind 1 (relayed release) and kind 2 (deferred release) share this layout; at most \
-         {MAX_SEATS} seats, one under deferred release. The program takes kind 2 only (`Commit`), and names it by its \
-         Keccak-256 (`statement_digest`, inside the seat's endorsement).",
+         ML-DSA-87 under the context `{}`. Kind 1 (relayed release), kind 2 (deferred release) and kind 4 (sealed release: \
+         the last field is `Keccak-256(\"pqtlsn/masked\" || masked)`, the seat's masked secret committed in the computation) \
+         share this layout; at most {MAX_SEATS} seats, one under deferred and sealed release. The program takes kind 2 for a \
+         public request and kind 4 for a sealed one (`Commit`), and names it by its Keccak-256 (`statement_digest`, inside \
+         the seat's endorsement).",
         String::from_utf8_lossy(MLDSA_CONTEXT)
     );
-    derived(out, "Statement `pqtlsn/statement` kinds 1 and 2", &intro, &base, &fields, known);
+    derived(out, "Statement `pqtlsn/statement` kinds 1, 2 and 4", &intro, &base, &fields, known);
     assert_eq!(base.len(), SHARED_LEN);
 
     // Kind 3.
@@ -385,7 +387,7 @@ fn endorsement(out: &mut String) {
 }
 
 /// The request's states, by name.
-const STATES: [(&str, u8); 8] = [
+const STATES: [(&str, u8); 9] = [
     ("OPEN", rq::OPEN),
     ("COMMITTED", rq::COMMITTED),
     ("RELEASED", rq::RELEASED),
@@ -394,6 +396,7 @@ const STATES: [(&str, u8); 8] = [
     ("NO_ANSWER", rq::NO_ANSWER),
     ("EXPIRED", rq::EXPIRED),
     ("FAULTED", rq::FAULTED),
+    ("SEALED", rq::SEALED),
 ];
 
 /// Every instruction tag, by name.
@@ -414,12 +417,17 @@ const TAGS: [(&str, u8); 13] = [
 ];
 
 /// The hash domains and what each is for.
-const DOMAINS: [(&[u8], &str); 16] = [
+const DOMAINS: [(&[u8], &str); 18] = [
     (digest::SERVER_DOMAIN, "`digest::server_id`: the server's name and key"),
     (digest::TEMPLATE_DOMAIN, "`digest::template_digest`: the request template"),
     (digest::TRANSCRIPT_DOMAIN, "`digest::transcript_id`"),
     (digest::SATS_DOMAIN, "`digest::sats_commitment`: the server traffic secret"),
     (digest::PAD_DOMAIN, "`digest::pad_commitment`: the prover's pad"),
+    (digest::MASKED_DOMAIN, "`digest::masked_commitment`: the seat's masked secret of a sealed answer"),
+    (
+        pqtlsn_sol_wire::release::SEALED_PAD_DOMAIN,
+        "`release::sealed_pad_info`: the HPKE info of a sealed answer's pad (with program, request, instance)",
+    ),
     (digest::SEAT_KEYS_DOMAIN, "`digest::seat_keys`: the seats' ML-DSA-87 keys"),
     (digest::SHARES_DOMAIN, "`digest::share_root`"),
     (records::RESPONSE_DOMAIN, "response records commitment"),
@@ -494,6 +502,69 @@ fn accounts(out: &mut String) {
         ],
         st::LEAVES,
     );
+    {
+        use pqtlsn_sol_wire::attest::{appraisal as ap, attestation as at};
+        fixed(
+            out,
+            "Attestation record",
+            &format!(
+                "`pqtlsn_sol_wire::attest::attestation`, magic `{}`, at `[\"{}\", seat]` (its canonical bump, `BUMP`): what the \
+                 program found when it last checked a TDX quote of the seat, made at the seat's first registration (its rent \
+                 paid by the owner, `PAYER`) and closed by `CloseAttestation` once the seat can never commit or release again \
+                 (closed, or its expiry passed), its rent to `PAYER`. `APPRAISAL` is what a consumer decides on (table \
+                 \"Appraisal\"): `Commit` copies it into the request (`APPRAISAL` of the request head), and consumers read that \
+                 copy (`attest::attested_answer`).",
+                String::from_utf8_lossy(&at::MAGIC),
+                String::from_utf8_lossy(pqtlsn_sol_wire::attest::ATTEST_SEED),
+            ),
+            vec![
+                f("MAGIC", 0, 8, "8"),
+                f("SEAT", at::SEAT, 32, "32"),
+                f("PK", at::PK, 40, "40 (the Jorts key the quote bound)"),
+                f("PAYER", at::PAYER, 32, "32 (who paid the rent; gets it back at `CloseAttestation`)"),
+                f("LINK_KEY_HASH", at::LINK_KEY_HASH, 32, "32 (Keccak-256)"),
+                f("SLOT", at::SLOT, 8, "u64 (the last registration)"),
+                f("VALID_UNTIL", at::VALID_UNTIL, 8, "i64 (Unix seconds)"),
+                f("QUOTE_SLOT", at::QUOTE_SLOT, 8, "u64 (the slot whose hash the quote bound)"),
+                f("COLLATERAL_ISSUED", at::COLLATERAL_ISSUED, 8, "i64 (Unix seconds)"),
+                f("QUOTE_DIGEST", at::QUOTE_DIGEST, 32, "32 (SHA-256 of the quote's signed bytes)"),
+                f("ENDPOINT", at::ENDPOINT, 64, "64 (`host:port`, zero-padded; a hint, not attested)"),
+                f("BUMP", at::BUMP, 1, "u8"),
+                f("APPRAISAL", at::APPRAISAL, ap::LEN, "the appraisal (table \"Appraisal\")"),
+            ],
+            at::LEN,
+        );
+        fixed(
+            out,
+            "Appraisal",
+            "`pqtlsn_sol_wire::attest::appraisal`, at offsets from its start: in an attestation record at its `APPRAISAL`, \
+             and in a request at its `APPRAISAL`, where `Commit` copies the serving seat's (all zero for a seat that is not \
+             attested; `Reopen` zeroes it). A consumer takes it under the root it names, of the image and platform \
+             definitions `MEASUREMENT_VERSION`.",
+            vec![
+                f("TEE", ap::TEE, 1, "u8 (1 Intel TDX; 0 none)"),
+                f("EVIDENCE", ap::EVIDENCE, 1, "u8 (1 TDX DCAP quote, ECDSA P-256)"),
+                f("ALGORITHM", ap::ALGORITHM, 1, "u8 (1 ECDSA P-256 with SHA-256)"),
+                f("STATUS", ap::STATUS, 1, "u8 (0 UpToDate, 1 SWHardeningNeeded)"),
+                f("MEASUREMENT_VERSION", ap::MEASUREMENT_VERSION, 1, "u8"),
+                f("PCK_CA", ap::PCK_CA, 1, "u8 (1 Platform, 2 Processor)"),
+                f("SGX_TYPE", ap::SGX_TYPE, 1, "u8"),
+                f("PLATFORM_FLAGS", ap::PLATFORM_FLAGS, 1, "u8"),
+                f("TCB_DATE", ap::TCB_DATE, 8, "i64 (Unix seconds)"),
+                f("UNIX", ap::UNIX, 8, "i64 (Unix seconds: the registration)"),
+                f("TCB_EVAL", ap::TCB_EVAL, 4, "u32"),
+                f("FMSPC", ap::FMSPC, 6, "6"),
+                f("N_ADVISORIES", ap::N_ADVISORIES, 1, "u8 (count; 0x80: incomplete)"),
+                f("IMAGE", ap::IMAGE, 32, "32 (`binding::image`)"),
+                f("PLATFORM", ap::PLATFORM, 32, "32 (`binding::platform`)"),
+                f("ROOT", ap::ROOT, 32, "32 (SHA-256 of the root key)"),
+                f("PPID_HASH", ap::PPID_HASH, 32, "32 (the machine)"),
+                f("MROWNER", ap::MROWNER, 48, "48 (host-set)"),
+                f("ADVISORIES", ap::ADVISORIES, 2 * ap::MAX_ADVISORIES, "16 x u16 (`n` of `INTEL-SA-n`)"),
+            ],
+            ap::LEN,
+        );
+    }
     fixed(
         out,
         "Request head",
@@ -545,9 +616,20 @@ fn accounts(out: &mut String) {
             f("COMMIT_SLOT", rq::COMMIT_SLOT, 8, "u64"),
             f("PROVER_FEE", rq::PROVER_FEE, 8, "u64"),
             f("SETTLE_SLOT", rq::SETTLE_SLOT, 8, "u64"),
-            f("OPENED_SLOT", rq::OPENED_SLOT, 8, "u64 (slot: the creation's, then each Reopen's; the first listed prover's window runs PROVER_WINDOW_SLOTS from it)"),
+            f(
+                "OPENED_SLOT",
+                rq::OPENED_SLOT,
+                8,
+                "u64 (slot: the creation's, then each Reopen's; the first listed prover's window runs PROVER_WINDOW_SLOTS from it)",
+            ),
             f("N_PROVERS", rq::N_PROVERS, 1, "u8 (0 to MAX_PROVERS; 0: any prover)"),
-            f("PROVERS", rq::PROVERS, 32 * rq::MAX_PROVERS, "N_PROVERS x 32, then zeros (the first commits at any slot, the others from OPENED_SLOT + PROVER_WINDOW_SLOTS)"),
+            f("ANSWER", rq::ANSWER, 1, "u8 (0 public, 1 sealed to RECIPIENT)"),
+            f(
+                "PROVERS",
+                rq::PROVERS,
+                32 * rq::MAX_PROVERS,
+                "N_PROVERS x 32, then zeros (the first commits at any slot, the others from OPENED_SLOT + PROVER_WINDOW_SLOTS)",
+            ),
             f("RELEASE_LOCK", rq::RELEASE_LOCK, 32, "32 (the serving seat's release lock)"),
             f("ENGINES", rq::ENGINES, 1, "u8 (0 any engine, 1 authenticated only)"),
             f("STRUCK", rq::STRUCK, 1, "u8 (bit i: SEATS[i] struck)"),
@@ -561,6 +643,21 @@ fn accounts(out: &mut String) {
             f("RESULT_RESPONSE", rq::RESULT_RESPONSE, 1, "u8 (UNANSWERED: the response that did not match)"),
             f("SUITE", rq::SUITE, 1, "u8 (the committed session's suite: 1 TLS_AES_128_GCM_SHA256, 3 TLS_CHACHA20_POLY1305_SHA256)"),
             f("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32, "32 (the serving seat's link-key hash, recorded at Commit)"),
+            f(
+                "APPRAISAL",
+                rq::APPRAISAL,
+                pqtlsn_sol_wire::attest::appraisal::LEN,
+                "the serving seat's appraisal as `Commit` copied it from its record (table \"Appraisal\"; zero: not attested)",
+            ),
+            f("RECIPIENT", rq::RECIPIENT, 32, "32 (a sealed request's recipient, an Ed25519 key; zero: public)"),
+            f("MASKED_COMMIT", rq::MASKED_COMMIT, 32, "32 (sealed: the statement's masked-secret commitment, set at Commit)"),
+            f("MASKED", rq::MASKED, 32, "32 (sealed: the seat's released masked secret, set at Release)"),
+            f(
+                "SEALED_PAD",
+                rq::SEALED_PAD,
+                rq::SEALED_PAD_LEN,
+                "80 (sealed: the pad sealed to RECIPIENT, HPKE enc || ciphertext || tag; not read by the program)",
+            ),
             f("SEATS", rq::SEATS, 32 * rq::MAX_SEATS, "N_SEATS x 32, then zeros"),
             f("URL_LEN", rq::URL_LEN, 2, "u16"),
             f("URL", rq::URL, rq::MAX_URL, "bytes"),
@@ -582,7 +679,7 @@ fn accounts(out: &mut String) {
             f("BUFFER_LEN", rq::BUFFER_LEN, 4, "u32"),
             f("RESULTS", rq::RESULTS, 4, "u32 (offset)"),
             f("PAYER", rq::PAYER, 32, "32"),
-            f("PAD", rq::PAD, 32, "32"),
+            f("PAD", rq::PAD, 32, "32 (public: the prover's pad, posted at Commit; zero for a sealed request)"),
             f("BUFFER", rq::BUFFER, 32, "32 (address)"),
         ],
         rq::HEAD_LEN,
@@ -601,7 +698,8 @@ fn accounts(out: &mut String) {
          a FAULTED request: `record << 8 | kind`, kind bad tag {}, padded {}, content type {}, alert {}, after close_notify {}, \
          no close_notify {}. Of an UNANSWERED request whose records crossed its response limit before its last response \
          ended: {} (`OVER_LIMIT`). Of a NO_ANSWER request of several requests whose stream ended cleanly after fewer whole \
-         responses than requests: {} (`INCOMPLETE`, which pays nobody).\n\n\
+         responses than requests: {} (`INCOMPLETE`, which pays nobody). SEALED is a sealed request (`ANSWER` 1) concluded \
+         by its seat's release against `MASKED_COMMIT`: never opened, settled at once.\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (any prover the request allows commits it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::EXPIRED_UNCOMMITTED,
         rq::EXPIRED_SEAT_SILENT,
@@ -705,6 +803,23 @@ fn instructions(out: &mut String) {
         ],
         &[("tag", 0, 1, "u8")],
     );
+    let z80 = [0u8; rq::SEALED_PAD_LEN];
+    let base = enc(&|o| ix::commit_sealed(o, &st, &z80, &z32));
+    assert_eq!(base.len(), ix::COMMIT_SEALED_LEN);
+    derived(
+        out,
+        "`COMMIT` data of a sealed request",
+        "`ix::commit_sealed`: a kind-4 statement (355 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE \
+         base mode, X25519, HKDF-SHA256, ChaCha20-Poly1305: `enc || ciphertext || tag`, under `release::sealed_pad_info` and \
+         the statement digest; the program stores it and never reads it), and `R`. No pad is posted.",
+        &base,
+        &[
+            ("statement", "355 (`pqtlsn/statement` kind 4)", enc(&|o| ix::commit_sealed(o, &[0xff; SHARED_LEN], &z80, &z32))),
+            ("sealed_pad", "80", enc(&|o| ix::commit_sealed(o, &st, &[0xff; rq::SEALED_PAD_LEN], &z32))),
+            ("resp_commit", "32 (R: Keccak-256 of the records)", enc(&|o| ix::commit_sealed(o, &st, &z80, &x32))),
+        ],
+        &[("tag", 0, 1, "u8")],
+    );
 
     // WRITE, with eight bytes.
     let base = enc(&|o| ix::write(o, 0, &[0; 8]));
@@ -725,7 +840,8 @@ fn instructions(out: &mut String) {
     derived(
         out,
         "`RELEASE` data",
-        "`ix::release`: the seat's masked secret and the token that opens the release lock its endorsement signed.",
+        "`ix::release`: the seat's masked secret and the token that opens the release lock its endorsement signed. A public \
+         request takes it when `masked xor PAD` opens `SATS_COMMIT`; a sealed one when it opens `MASKED_COMMIT`.",
         &base,
         &[("masked", "32", ix::release(&x32, &z32).to_vec()), ("token", "32", ix::release(&z32, &x32).to_vec())],
         &[("tag", 0, 1, "u8")],
@@ -755,6 +871,8 @@ fn create_request(out: &mut String) {
         prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_ANSWER,
         check: 0,
         engines: 0,
+        answer: 0,
+        recipient: [0; 32],
         n_requests: 0,
         max_response_records: 0,
         max_response_bytes: 0,
@@ -789,11 +907,13 @@ fn create_request(out: &mut String) {
         ("prover_pay", "u8", enc(&ix::CreateRequest { prover_pay: u8::MAX, ..c }), &[]),
         ("check", "u8", enc(&ix::CreateRequest { check: u8::MAX, ..c }), &[]),
         ("engines", "u8", enc(&ix::CreateRequest { engines: u8::MAX, ..c }), &[]),
+        ("answer", "u8", enc(&ix::CreateRequest { answer: u8::MAX, ..c }), &[]),
         ("n_requests", "u8", enc(&ix::CreateRequest { n_requests: u8::MAX, ..c }), &[]),
         ("max_response_records", "u16", enc(&ix::CreateRequest { max_response_records: u16::MAX, ..c }), &[]),
         ("max_response_bytes", "u32", enc(&ix::CreateRequest { max_response_bytes: u32::MAX, ..c }), &[]),
         ("n_provers", "u8", enc(&ix::CreateRequest { provers: &[[0; 32]; 2], ..c }), &[]),
         ("provers", "n_provers x 32", enc(&ix::CreateRequest { provers: &[[0xff; 32]], ..c }), &[]),
+        ("recipient", "32", enc(&ix::CreateRequest { recipient: [0xff; 32], ..c }), &["n_provers"]),
         ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &["n_provers"]),
         ("name_len", "u8", enc(&ix::CreateRequest { server_name: b"abcd", ..c }), &["n_provers"]),
         ("name", "name_len", enc(&ix::CreateRequest { server_name: &n2, ..c }), &["n_provers"]),
@@ -826,7 +946,8 @@ fn create_request(out: &mut String) {
         let o = base.iter().zip(&e).position(|(a, b)| a != b).expect("the field changed no byte");
         let fixed = o - before.iter().map(|v| sample(v)).sum::<usize>();
         let after: Vec<String> = before.iter().map(|v| js(v)).collect();
-        let at = if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.iter().map(shown).collect::<Vec<_>>().join(" + ")) };
+        let at =
+            if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.iter().map(shown).collect::<Vec<_>>().join(" + ")) };
         let w = match ty {
             "u64" => "8".to_string(),
             "u32" => "4".to_string(),
@@ -851,7 +972,7 @@ fn create_request(out: &mut String) {
 }
 
 /// The sizes and limits, by name, with a note.
-const LIMITS: [(&str, &str, u64); 33] = [
+const LIMITS: [(&str, &str, u64); 35] = [
     ("statement::SHARED_LEN", " (kinds 1 and 2)", SHARED_LEN as u64),
     ("statement::RESUMED_LEN", " (kind 3)", RESUMED_LEN as u64),
     ("statement::MAX_SEATS", "", MAX_SEATS as u64),
@@ -865,6 +986,8 @@ const LIMITS: [(&str, &str, u64); 33] = [
     ("release::TOKEN_LEN", "", TOKEN_LEN as u64),
     ("release::ENDORSEMENT_LEN", " (lock, commit-by slot and signature, in the buffer)", ENDORSEMENT_LEN as u64),
     ("ix::COMMIT_LEN", "", ix::COMMIT_LEN as u64),
+    ("ix::COMMIT_SEALED_LEN", " (a sealed request's: the pad sealed in the pad and salt's place)", ix::COMMIT_SEALED_LEN as u64),
+    ("request::SEALED_PAD_LEN", "", rq::SEALED_PAD_LEN as u64),
     ("ix::RELEASE_LEN", "", ix::RELEASE_LEN as u64),
     ("request::MAX_TEMPLATE", "", rq::MAX_TEMPLATE as u64),
     ("request::MAX_URL", "", rq::MAX_URL as u64),
@@ -910,12 +1033,7 @@ fn json_extra() {
     let s8 = |m: &[u8; 8]| js(&String::from_utf8_lossy(m));
     json_member(
         "magic",
-        format!(
-            "{{\"seat\":{},\"request\":{},\"key\":{}}}",
-            s8(&st::MAGIC),
-            s8(&rq::MAGIC),
-            s8(&pqtlsn_sol_wire::account::key::MAGIC)
-        ),
+        format!("{{\"seat\":{},\"request\":{},\"key\":{}}}", s8(&st::MAGIC), s8(&rq::MAGIC), s8(&pqtlsn_sol_wire::account::key::MAGIC)),
     );
     json_member(
         "seat_consts",
@@ -996,6 +1114,7 @@ fn json_extra() {
             json_ints(&[
                 ("SHARED_RELAYED", Kind::SharedRelayed as u8),
                 ("SHARED_DEFERRED", Kind::SharedDeferred as u8),
+                ("SHARED_SEALED", Kind::SharedSealed as u8),
                 ("RESUMED", Kind::Resumed as u8)
             ]),
             json_ints(&[("OFF_PATH", NotaryPosition::OffPath as u8)]),
@@ -1012,6 +1131,7 @@ fn json_extra() {
     json_member("prover_pay", json_ints(&[("ON_ANSWER", rq::PAY_ON_ANSWER), ("ON_MATCH", rq::PAY_ON_MATCH)]));
     json_member("check", json_ints(&[("TAGS", rq::CHECK_TAGS), ("CLOSE", rq::CHECK_CLOSE)]));
     json_member("engines", json_ints(&[("ANY", rq::ENGINES_ANY), ("AUTHENTICATED_ONLY", rq::ENGINES_AUTHENTICATED_ONLY)]));
+    json_member("answer", json_ints(&[("PUBLIC", rq::ANSWER_PUBLIC), ("SEALED", rq::ANSWER_SEALED)]));
     json_member(
         "faulted",
         json_ints(&[

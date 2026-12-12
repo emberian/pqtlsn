@@ -7,6 +7,9 @@ use crate::record::RecordOpen;
 
 /// What opens records under one traffic key. Not stored: built again where it is needed (the
 /// AES-128-GCM form costs about 1,900 CU: the key expansion, `H` and its tables).
+/// The AES-128-GCM variant is 688 bytes and the ChaCha20 one 32; with no heap there is nothing to
+/// box it in, and one lives on the stack of the call that opens records.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordKey {
     /// `TLS_CHACHA20_POLY1305_SHA256`.

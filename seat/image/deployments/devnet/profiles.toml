@@ -22,7 +22,7 @@ rpc_roots = ["/etc/pqtlsn-sol/rpc-roots/isrg-root-x1.der", "/etc/pqtlsn-sol/rpc-
 host_input = ["gce-metadata:pqtlsn-host", "fw_cfg:opt/pqtlsn/host"]
 journal_dir = "/var/lib/pqtlsn-seat"
 quote_device = "tsm"
-expiry_slots = 6480000
+expiry_slots = 17280000
 
 [devnet.seats.attested.serve]
 listen = "0.0.0.0:47910"
@@ -38,3 +38,8 @@ idle = 60
 
 [devnet.seats.attested.serve.limits]
 puzzle_bits = 18
+# Sessions prepared before their request, for any prover key against a puzzle of 22 bits (about 16
+# times the hello's, roughly the seat's own work to prepare one): the image lists no prover.
+[devnet.seats.attested.serve.limits.prepared]
+max = 1
+puzzle_bits = 22

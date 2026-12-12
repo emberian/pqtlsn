@@ -52,6 +52,16 @@ pub fn cu_limit(units: u64) -> u32 {
 pub const LOADED_ACCOUNTS_LIMIT: u32 = 64 * 1024 * 1024;
 /// How often [`RpcChain::submit`] sends a transaction again while it has not landed.
 pub const RESEND_EVERY: Duration = Duration::from_secs(8);
+/// [`RpcChain::submit`]'s first pause between status reads; each later pause is a fifth longer,
+/// up to [`STATUS_POLL_MAX`]. A transaction lands in about one slot (215-290 ms measured on
+/// mainnet, devnet and a local validator), so a flat 500 ms poll held every confirmation to at
+/// least 500 ms; this reads at 0, 0.15, 0.33, 0.55, 0.81, 1.12, 1.49, 1.94 s and then every
+/// 0.5 s: a landing in the first slot is seen at 0.33 s on average instead of 0.50, for one
+/// status read more (simulated over landings uniform in 0.20-0.32 s; 0.73 s instead of 0.93 for
+/// landings in 0.45-0.80 s, for two more).
+pub const STATUS_POLL_FIRST: Duration = Duration::from_millis(150);
+/// The longest pause between [`RpcChain::submit`]'s status reads.
+pub const STATUS_POLL_MAX: Duration = Duration::from_millis(500);
 /// How long [`RpcChain::submit`] waits for a landing: past this the blockhash (about 150 slots,
 /// some 60 s) has expired, so the transaction never lands.
 pub const SUBMIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -335,12 +345,8 @@ impl V1Config {
 
     /// [`CU_MAX`] and [`LOADED_ACCOUNTS_LIMIT`]: a simulation's, and a size estimate's (the
     /// limit's value does not change the size).
-    pub const DEFAULT: Self = Self {
-        priority_fee: None,
-        compute_unit_limit: Some(CU_MAX),
-        loaded_accounts_data_size_limit: Some(LOADED_ACCOUNTS_LIMIT),
-        heap_size: None,
-    };
+    pub const DEFAULT: Self =
+        Self { priority_fee: None, compute_unit_limit: Some(CU_MAX), loaded_accounts_data_size_limit: Some(LOADED_ACCOUNTS_LIMIT), heap_size: None };
 }
 
 /// The v1 message of `ixs` paid by `payer`, version byte included, as signed.
@@ -617,6 +623,7 @@ impl RpcChain {
             Err(e) => return Err(e),
         }
         let mut sent = Instant::now();
+        let mut pause = STATUS_POLL_FIRST;
         loop {
             // A read with no answer counts as pending.
             let st = self.signature_statuses(&tx.signature).unwrap_or_else(|_| vec![Status::Pending]);
@@ -637,7 +644,8 @@ impl RpcChain {
                 let _ = self.send_transaction(tx);
                 sent = Instant::now();
             }
-            sleep(Duration::from_millis(500));
+            sleep(pause);
+            pause = (pause * 6 / 5).min(STATUS_POLL_MAX);
         }
     }
 }
@@ -731,7 +739,8 @@ mod tests {
         assert_eq!(cu_limit(0), 1_000);
         assert_eq!(cu_limit(28_439), 32_282);
         assert_eq!(cu_limit(1_200_000), 1_321_000);
-        assert_eq!(cu_limit(1_269_722), CU_MAX);
+        assert_eq!(cu_limit(1_269_722), 1_397_694, "the largest Open measured, under the most");
+        assert_eq!(cu_limit(1_272_000), CU_MAX);
         assert_eq!(cu_limit(u64::MAX), CU_MAX);
     }
 

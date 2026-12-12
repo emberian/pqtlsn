@@ -350,10 +350,12 @@ impl World {
             prover_pay: rq::PAY_ON_ANSWER,
             check: 0,
             engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
+            answer: 0,
+            recipient: [0; 32],
             n_requests: 1,
             max_response_records: 0,
             max_response_bytes: 0,
-            prover: [0; 32],
+            provers: &[],
             spki_sha256: SPKI,
             server_name: SERVER_NAME,
             template: template(),
@@ -457,8 +459,7 @@ impl World {
             statement,
             endorsement,
             records,
-            pad: s.pad,
-            salt: s.salt,
+            opening: pqtlsn_sol_seat::commit::Opening::Posted { pad: s.pad, salt: s.salt },
             bond,
         }
     }
@@ -619,7 +620,7 @@ impl World {
                 req,
                 &self.data(&req),
                 self.buffer_of(req),
-                pqtlsn_sol_client::open_budget(usize::from(self.data(&req)[rq::N_QUERIES])),
+                pqtlsn_sol_client::open_budget(self.data(&req)[rq::SUITE], usize::from(self.data(&req)[rq::N_QUERIES])),
             );
             self.send("open", &[ix], &[])?;
             n += 1;
@@ -711,6 +712,11 @@ fn http(body: &str) -> Vec<u8> {
 }
 
 /// A JSON body of about `n` bytes with `data.price` in it.
+/// `SATS_(n+1)` from `SATS_n` (RFC 8446 section 7.2).
+fn next_secret(s: &[u8; 32]) -> [u8; 32] {
+    pqtlsn_crypto::kdf::hkdf_expand_label(pqtlsn_crypto::kdf::HashAlg::Sha256, s, "traffic upd", &[], 32).try_into().unwrap()
+}
+
 fn body_of(n: usize) -> String {
     let mut s = String::from("{\"meta\":{\"note\":\"");
     while s.len() + 60 < n {
@@ -960,7 +966,10 @@ fn the_upload_is_the_commitment_taken_once_whole_and_opened_by_anyone() {
     assert!(w.send("write", &[c.write(ix::WRITE_RECORDS, &bad[..10])], &[&p]).is_err(), "a write after the commitment");
     let e = w.send("commit again", &[c.commit()], &[&p]).unwrap_err();
     assert!(e.contains("Custom(1)"), "committed once: {e}");
-    assert!(w.send("open", &[w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), OPEN_BUDGET)], &[]).is_err(), "nothing opens before the secret");
+    assert!(
+        w.send("open", &[w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), OPEN_BUDGET)], &[]).is_err(),
+        "nothing opens before the secret"
+    );
     w.release(req, &s).unwrap();
     assert_eq!(w.state(&req), rq::RELEASED);
     // A stranger opens it, paying its own transactions, a little at a time.
@@ -1274,7 +1283,7 @@ fn commit_refusals() {
     let p = w.prover.insecure_clone();
     let c = w.commitment(req, &p, &good, &statement, &endorsement, &buf);
     for (what, pad, salt) in [("another pad", [1; 32], good.salt), ("another salt", good.pad, [2; 32])] {
-        let e = w.upload(&Commitment { pad, salt, ..c }, &p).unwrap_err();
+        let e = w.upload(&Commitment { opening: pqtlsn_sol_seat::commit::Opening::Posted { pad, salt }, ..c }, &p).unwrap_err();
         assert!(e.contains("Custom(21)"), "{what}: {e}");
         assert_eq!(w.state(&req), rq::OPEN, "{what}: nothing committed");
     }
@@ -1911,7 +1920,8 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     // `Use` alone, anyone's, on the answer placed back at addresses the consumer reads: it finds
     // its request by the bump the request stores.
     let place = |w: &mut World, nonce: u64, f: &dyn Fn(&mut Vec<u8>)| {
-        let (at, bump) = soltx::find_program_address(&[pqtlsn_sol_wire::account::REQUEST_SEED, consumer.as_ref(), &nonce.to_le_bytes()], &w.program).unwrap();
+        let (at, bump) =
+            soltx::find_program_address(&[pqtlsn_sol_wire::account::REQUEST_SEED, consumer.as_ref(), &nonce.to_le_bytes()], &w.program).unwrap();
         let mut a = fulfilled.clone();
         a.data[rq::BUMP] = bump;
         a.data[rq::NONCE..rq::NONCE + 8].copy_from_slice(&nonce.to_le_bytes());
@@ -2008,11 +2018,17 @@ fn consumer_close_returns_the_consumer_and_its_policy_rent_to_the_admin() {
     init.extend((url.len() as u16).to_le_bytes());
     init.extend(url);
     init.extend(price_query().encode());
-    let accounts = vec![AccountMeta::writable_signer(p), AccountMeta::writable(cix.account()), AccountMeta::readonly(pqtlsn_sol_client::SYSTEM), AccountMeta::readonly(pd)];
+    let accounts = vec![
+        AccountMeta::writable_signer(p),
+        AccountMeta::writable(cix.account()),
+        AccountMeta::readonly(pqtlsn_sol_client::SYSTEM),
+        AccountMeta::readonly(pd),
+    ];
     w.send("consumer_init", &[Instruction { program: consumer_prog, accounts, data: init }], &[]).unwrap();
     let want = AttestWant {
         root: [7; 32],
-        measurements: &[[1; 32]],
+        images: &[[1; 32]],
+        platforms: &[[2; 32]],
         min_tcb_date: 0,
         up_to_date_only: false,
         min_tcb_eval: 0,
@@ -2024,7 +2040,12 @@ fn consumer_close_returns_the_consumer_and_its_policy_rent_to_the_admin() {
     };
     let mut body = [0u8; P::INIT_MAX];
     let n = P::init_data(&want, &mut body).unwrap();
-    let accounts = vec![AccountMeta::writable_signer(p), AccountMeta::writable(cix.policy()), AccountMeta::readonly(pqtlsn_sol_client::SYSTEM), AccountMeta::readonly(pd)];
+    let accounts = vec![
+        AccountMeta::writable_signer(p),
+        AccountMeta::writable(cix.policy()),
+        AccountMeta::readonly(pqtlsn_sol_client::SYSTEM),
+        AccountMeta::readonly(pd),
+    ];
     w.send("consumer_init_attested", &[Instruction { program: consumer_prog, accounts, data: [&[4u8][..], &body[..n]].concat() }], &[]).unwrap();
     let (c, pol) = (w.lamports(&cix.account()), w.lamports(&cix.policy()));
     assert_eq!((w.data(&cix.account()).len(), w.data(&cix.policy()).len()), (L::LEN, P::LEN));
@@ -2059,7 +2080,8 @@ fn consumer_attested_policy_is_created_at_a_prefunded_address() {
     w.svm.airdrop(&policy, 1_000_000).unwrap();
     let want = AttestWant {
         root: [7; 32],
-        measurements: &[[1; 32]],
+        images: &[[1; 32]],
+        platforms: &[[2; 32]],
         min_tcb_date: 0,
         up_to_date_only: false,
         min_tcb_eval: 0,
@@ -2225,7 +2247,7 @@ fn a_seat_closes_at_once_and_what_named_it_settles_or_expires() {
 }
 
 /// Design row 5 (mode A, D4): a requester that is its own prover creates its request with no prover
-/// fee or named prover. Only it commits, and settlement pays the seat and nothing else.
+/// fee and no listed prover. Only it commits, and settlement pays the seat and nothing else.
 #[test]
 fn a_self_proving_request_is_committed_by_its_requester_alone_and_pays_only_the_seat() {
     let mut w = World::new();
@@ -2233,7 +2255,7 @@ fn a_self_proving_request_is_committed_by_its_requester_alone_and_pays_only_the_
     // Terms that do not fit the mode are refused.
     for (what, f) in [
         ("a prover fee", &(|t: &mut pqtlsn_sol_wire::ix::CreateRequest| t.prover_fee = 1) as &dyn Fn(&mut pqtlsn_sol_wire::ix::CreateRequest)),
-        ("a named prover", &|t| t.prover = [7; 32]),
+        ("a listed prover", &|t| t.provers = &[[7; 32]]),
         ("a prover paid only on a match", &|t| t.prover_pay = rq::PAY_ON_MATCH),
     ] {
         let mut t = pqtlsn_sol_wire::ix::CreateRequest {
@@ -2251,7 +2273,8 @@ fn a_self_proving_request_is_committed_by_its_requester_alone_and_pays_only_the_
     assert_eq!(br - w.balance(&w.requester_token), SEAT_FEE + BUILDER_ON_SEAT, "the seat fee and its builders' share only");
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::MODE]), (rq::OPEN, rq::MODE_SELF));
-    assert!(rq::may_commit(&d, &w.requester.pubkey()) && !rq::may_commit(&d, &w.prover.pubkey()));
+    let now = w.now().0;
+    assert!(rq::may_commit(&d, &w.requester.pubkey(), now) && !rq::may_commit(&d, &w.prover.pubkey(), now));
     assert_eq!(d[rq::TEMPLATE_LEN..rq::TEMPLATE_LEN + 2], [0, 0], "mode A keeps its template to itself: no template buffer");
     let sats = [0x64; 32];
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats);
@@ -2337,7 +2360,11 @@ fn a_seat_account_names_its_link_key() {
     assert_eq!(w.data(&w.seat).len(), st::len(10));
     assert_eq!(st::link_key(&w.data(&w.seat)), Some(LINK_KEY));
     let other = [0x2d; 32];
-    assert_ne!(w.ix.pdas.seat(&owner.pubkey(), &GENESIS, &seat_key().public_key(), 10, SEAT_EXPIRY, &other), w.seat, "another link key, another seat");
+    assert_ne!(
+        w.ix.pdas.seat(&owner.pubkey(), &GENESIS, &seat_key().public_key(), 10, SEAT_EXPIRY, &other),
+        w.seat,
+        "another link key, another seat"
+    );
     let mut short = w.ix.create_seat(owner.pubkey(), &GENESIS, &other_key().public_key(), 10, SEAT_EXPIRY, &other);
     short.data.truncate(1 + 80);
     assert!(w.send("no_link_key", &[short], &[&owner]).is_err());
@@ -2570,7 +2597,8 @@ fn opening_eight_queries_fits_each_transaction_and_is_measured() {
         w.release(req, &s).unwrap();
         let (mut txs, mut total, mut most) = (0, 0u64, 0u64);
         while w.state(&req) == rq::RELEASED {
-            let ix = w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), pqtlsn_sol_client::open_budget(n));
+            let ix =
+                w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), pqtlsn_sol_client::open_budget(rq::SUITE_CHACHA20_POLY1305, n));
             let cu = w.send("open", &[ix], &[]).unwrap();
             (txs, total, most) = (txs + 1, total + cu, most.max(cu));
             assert!(txs < 64);
@@ -2670,11 +2698,11 @@ fn a_commitment_on_the_deadline_slot_is_refused() {
     }
 }
 
-/// C8 and the named prover: a pool request is joint (a tail lets its prover, a stranger, choose
-/// the question's body), and a pool request that names a prover is committed by that key alone; a
-/// self-proving request names none.
+/// C8 and the listed prover: a pool request is joint (a tail lets its prover, a stranger, choose
+/// the question's body), and a pool request that lists one prover is committed by that key alone;
+/// a self-proving request lists none.
 #[test]
-fn a_pool_request_is_joint_and_only_its_named_prover_commits_it() {
+fn a_pool_request_is_joint_and_only_its_listed_prover_commits_it() {
     let mut w = World::new();
     let q = price_query().encode();
     // A tail shape is the mode's refusal (MODE, 24); a shape no axis has, the policy's (POLICY, 26).
@@ -2685,9 +2713,10 @@ fn a_pool_request_is_joint_and_only_its_named_prover_commits_it() {
     }
     let named = Keypair::new();
     w.svm.airdrop(&named.pubkey(), 1_000_000_000).unwrap();
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover: named.pubkey(), ..w.pool_terms(210, &q, DEADLINE_IN) };
+    let listed = [named.pubkey()];
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { provers: &listed, ..w.pool_terms(210, &q, DEADLINE_IN) };
     let req = w.create(&terms).unwrap();
-    assert_eq!(w.data(&req)[rq::PROVER..rq::PROVER + 32], named.pubkey());
+    assert_eq!(rq::provers(&w.data(&req)), Some(&listed[..]));
     let sats = [0x2a; 32];
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":4}}")), &sats);
     let s = canned::session(&w.context(req), sats, [0x2a; 32], records.clone());
@@ -2859,7 +2888,7 @@ fn a_largest_record_opens_within_the_cap_whatever_the_queries() {
         assert_eq!(largest, pqtlsn_wire::records::MAX_PAYLOAD, "the largest record a commitment takes");
         w.commit(req, &s).unwrap();
         w.release(req, &s).unwrap();
-        let budget = budget.unwrap_or_else(|| pqtlsn_sol_client::open_budget(n));
+        let budget = budget.unwrap_or_else(|| pqtlsn_sol_client::open_budget(rq::SUITE_CHACHA20_POLY1305, n));
         let (mut txs, mut most) = (0, 0u64);
         while w.state(&req) == rq::RELEASED {
             let ix = w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), budget);
@@ -3208,7 +3237,8 @@ fn a_fulfilled_request_is_a_feeds_reading_and_earns_its_bounty() {
     let funder_token = token_acct(&mut w.svm, &funder.pubkey(), 1_000_000);
     let seat = w.seat;
     let lists = pqtlsn_sol_client::sentry::Lists { seats: vec![seat], ..Default::default() };
-    w.send("feeds sponsor", &[f.sponsor(funder.pubkey(), t, funder_token, 1, 10, 5_000, 1, &[seat], &lists, 1_000_000).unwrap()], &[&funder]).unwrap();
+    w.send("feeds sponsor", &[f.sponsor(funder.pubkey(), t, funder_token, 1, 10, 5_000, 1, &[seat], &lists, 1_000_000).unwrap()], &[&funder])
+        .unwrap();
     let sponsorship = f.sponsorship(&t, &funder.pubkey(), 1);
     let req = happy(&mut w, 1, &canned::Spec::new(&http(&body_of(300))));
     let mut clock: solana_clock::Clock = w.svm.get_sysvar();
@@ -3445,8 +3475,12 @@ fn a_commitment_names_its_records_so_a_dropped_write_is_refused_not_committed() 
 /// refuses (a bad tag, a fatal alert, padding, a record after `close_notify`, under `CHECK_CLOSE`
 /// no `close_notify`) is FAULTED: the prover fee and the bond to the requester, the seat paid for
 /// its release, so the requester recovers everything it escrowed. What the server itself sent behind
-/// valid tags (a malformed handshake message, records after its `KeyUpdate`) and a truncation
-/// without `CHECK_CLOSE` stay NO_ANSWER, the bond back to the prover; so does every other outcome.
+/// valid tags (a malformed handshake message, records after a `KeyUpdate` the rule does not follow)
+/// and a truncation without `CHECK_CLOSE` stay NO_ANSWER, the bond back to the prover; so does every
+/// other outcome. A `KeyUpdate` alone in its record is followed on both sides (the check opened its
+/// bit): the rest under the next secret is answered; the rest under the old key, a forged update
+/// (one byte more in its record) followed by records under the next key, or a padded update, are
+/// what the check refused, FAULTED when committed.
 #[test]
 fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
     use pqtlsn_wire::check::{AFTER_CLOSE, ALERT, BAD_TAG, NO_CLOSE, PADDED};
@@ -3457,7 +3491,7 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
     let closed = canned::Spec { close_notify: true, ..spec.clone() };
     use canned::seal;
     type Records = fn(&canned::Spec, &canned::Spec, &[u8; 32]) -> Vec<Vec<u8>>;
-    let cases: [(&str, u8, Records, u8, u32); 10] = [
+    let cases: [(&str, u8, Records, u8, u32); 14] = [
         ("honest, through close_notify", both, |_, c, s| canned::records(c, s), rq::FULFILLED, 0),
         (
             "a flipped tag bit",
@@ -3504,11 +3538,71 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
             0x100 | 4,
         ),
         (
-            "a KeyUpdate, then records under the old key",
+            "a KeyUpdate alone in its record, the rest under the next secret",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                let s1 = next_secret(s);
+                vec![
+                    seal(s, 0, &body[..20], 23, 0),
+                    seal(s, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s1, 0, &body[20..], 23, 0),
+                    seal(&s1, 1, &[1, 0], 21, 0),
+                ]
+            },
+            rq::FULFILLED,
+            0,
+        ),
+        (
+            "a KeyUpdate alone in its record, then records under the old key",
             both,
             |_, _, s| {
                 let body = http("{\"data\":{\"price\":3}}");
                 vec![seal(s, 0, &body[..20], 23, 0), seal(s, 1, &[24, 0, 0, 1, 0], 22, 0), seal(s, 2, &body[20..], 23, 0), seal(s, 3, &[1, 0], 21, 0)]
+            },
+            rq::FAULTED,
+            2 << 8 | BAD_TAG,
+        ),
+        (
+            "a KeyUpdate and one more byte in its record, the rest under the next secret",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                let s1 = next_secret(s);
+                vec![
+                    seal(s, 0, &body[..20], 23, 0),
+                    seal(s, 1, &[24, 0, 0, 1, 0, 0x41], 22, 0),
+                    seal(&s1, 0, &body[20..], 23, 0),
+                    seal(&s1, 1, &[1, 0], 21, 0),
+                ]
+            },
+            rq::FAULTED,
+            2 << 8 | BAD_TAG,
+        ),
+        (
+            "a padded KeyUpdate, the rest under the next secret",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                let s1 = next_secret(s);
+                vec![
+                    seal(s, 0, &body[..20], 23, 0),
+                    seal(s, 1, &[24, 0, 0, 1, 0], 22, 1),
+                    seal(&s1, 0, &body[20..], 23, 0),
+                    seal(&s1, 1, &[1, 0], 21, 0),
+                ]
+            },
+            rq::FAULTED,
+            1 << 8 | PADDED,
+        ),
+        (
+            "a ticket and a KeyUpdate in one record, then records under the old key",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                let mut shared = canned::ticket(1);
+                shared.extend_from_slice(&[24, 0, 0, 1, 0]);
+                vec![seal(s, 0, &body[..20], 23, 0), seal(s, 1, &shared, 22, 0), seal(s, 2, &body[20..], 23, 0), seal(s, 3, &[1, 0], 21, 0)]
             },
             rq::NO_ANSWER,
             // `open::fault::STALE_KEY`: the server's, not the prover's.
@@ -3552,6 +3646,42 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
             assert_eq!(paid[1], ESCROWED + BOND - SEAT_FEE - BUILDER_ON_SEAT, "{what}: the requester made whole");
         }
     }
+}
+
+/// Server `KeyUpdate` on-chain, what following one costs: one checked request answered by each of
+/// two streams of the same record lengths, one with a `KeyUpdate` alone in its record and the rest
+/// under the next secret, the other with a six-byte ticket in its place and the rest under the same
+/// secret. Both are FULFILLED with the same value; the difference in `Open`'s compute units is the
+/// update (the next secret, then its key and IV: three HKDF-Expand-Label).
+#[test]
+fn following_a_server_key_update_on_chain_costs_three_expand_labels() {
+    let mut w = World::new();
+    let both = rq::CHECK_TAGS | rq::CHECK_CLOSE;
+    let body = http("{\"data\":{\"price\":3}}");
+    let mut cu = Vec::new();
+    for (i, update) in [false, true].into_iter().enumerate() {
+        let nonce = 480 + i as u64;
+        let req = w.create_checked(nonce, &price_query(), both, rq::PAY_ON_ANSWER);
+        let sats = [0x6c ^ i as u8; 32];
+        let (middle, rest): (&[u8], [u8; 32]) = if update { (&[24, 0, 0, 1, 0], next_secret(&sats)) } else { (&[4, 0, 0, 1, 0], sats) };
+        let from = u64::from(!update) * 2;
+        let recs = vec![
+            canned::seal(&sats, 0, &body[..20], 23, 0),
+            canned::seal(&sats, 1, middle, 22, 0),
+            canned::seal(&rest, from, &body[20..], 23, 0),
+            canned::seal(&rest, from + 1, &[1, 0], 21, 0),
+        ];
+        let s = canned::session(&w.context(req), sats, [nonce as u8; 32], recs);
+        w.commit(req, &s).unwrap();
+        w.release(req, &s).unwrap();
+        let before = w.meter.rows.len();
+        assert_eq!(w.open(req).unwrap(), 1, "update {update}: one Open");
+        let d = w.data(&req);
+        assert_eq!((d[rq::STATE], result_code(&d)), (rq::FULFILLED, 0), "update {update}");
+        cu.push(w.meter.rows[before..].iter().filter(|r| r.0.starts_with("open")).map(|r| r.1).sum::<u64>());
+    }
+    println!("KEYUPDATE Open: {} CU without, {} CU with one followed update (+{})", cu[0], cu[1], cu[1] - cu[0]);
+    assert!(cu[1] > cu[0], "the update costs something: {cu:?}");
 }
 
 /// The bond on the outcomes nobody but the chain's clock reaches: back to whoever posted it, every
@@ -3876,7 +4006,7 @@ fn the_release_carries_the_first_open() {
             assert!(w.send("release+open", &pair(&w, &wrong), &[]).is_err(), "{what}: a wrong release");
             assert_eq!(w.state(&req), rq::COMMITTED, "{what}: nothing of a refused pair landed");
             let cu = w.send("release+open", &both, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let whole = s.buffer().len() <= open_budget_after_release(1) as usize;
+            let whole = s.buffer().len() <= open_budget_after_release(rq::SUITE_CHACHA20_POLY1305, 1) as usize;
             assert_eq!(w.state(&req), if whole { rq::FULFILLED } else { rq::RELEASED }, "{what}: {cu} CU");
             assert_eq!(w.open(req).unwrap() == 0, whole, "{what}: opens after the seat's transaction");
             // The same response through the separate steps, as another request.
@@ -3886,142 +4016,4 @@ fn the_release_carries_the_first_open() {
             println!("{what}: release+open {cu} CU, buffer {} B", s.buffer().len());
         }
     }
-}
-
-/// A self-proving request of `queries` whose session ran `suite` (the statement's code point):
-/// committed and released through the world's seat, the response `records` under `sats`.
-fn released_under(w: &mut World, nonce: u64, queries: &[Query], suite: canned::Suite, records: Vec<Vec<u8>>, sats: [u8; 32]) -> Address {
-    let qs: Vec<u8> = queries.iter().flat_map(|q| q.encode()).collect();
-    let terms = pqtlsn_sol_wire::ix::CreateRequest {
-        prover_fee: 0,
-        mode: rq::MODE_SELF,
-        shape: rq::SHAPE_JOINT,
-        engines: rq::ENGINES_ANY,
-        check: 0,
-        ..w.pool_terms(nonce, &qs, DEADLINE_IN)
-    };
-    let req = w.create(&terms).unwrap();
-    let mut s = canned::session(&w.context_of(req, w.requester.pubkey()), sats, [nonce as u8; 32], records);
-    s.statement.core.suite = suite.id();
-    let r = w.requester.insecure_clone();
-    w.commit_by(req, &s, &r).unwrap();
-    assert_eq!(w.data(&req)[rq::SUITE], suite as u8, "Commit records the statement's suite");
-    w.release(req, &s).unwrap();
-    req
-}
-
-/// `TLS_AES_128_GCM_SHA256` on-chain, measured against `TLS_CHACHA20_POLY1305_SHA256` on the same
-/// 16.5 kB response (and a record of the largest size a commitment takes): the compute units of
-/// each `Open` at fixed budgets give each suite's units a byte and a transaction's fixed part; at
-/// the budget the client asks for the suite and query count (`ix::open_budget`) every transaction
-/// stays under the cap, and the answer is the same under both suites.
-#[test]
-fn aes128_gcm_opens_within_the_cap_and_is_measured() {
-    use canned::Suite;
-    let symbol =
-        Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"symbol")], pqtlsn_sol_extract::TYPE_STRING, 1 << 20, false).unwrap();
-    let mut rows = Vec::new();
-    let mut nonce = 600;
-    for suite in [Suite::ChaCha20Poly1305Sha256, Suite::Aes128GcmSha256] {
-        for n in [1usize, 8] {
-            let queries: Vec<Query> = (0..n).map(|k| if k % 2 == 0 { price_query() } else { symbol }).collect();
-            // Units of the `Open`s that opened a whole budget, at two budgets: the slope is a
-            // byte's units, the rest a transaction's fixed part.
-            let mut at = Vec::new();
-            for budget in [2048u32, 6144] {
-                let mut w = World::new();
-                w.v1 = true;
-                let sats = [0x61; 32];
-                let mut spec = canned::Spec::new(&http(&body_of(16_500)));
-                spec.suite = suite;
-                nonce += 1;
-                let req = released_under(&mut w, nonce, &queries, suite, canned::records(&spec, &sats), sats);
-                let mut full = Vec::new();
-                while w.state(&req) == rq::RELEASED {
-                    let before = w.data(&req);
-                    let ix = w.ix.open(w.payer.pubkey(), req, &before, w.buffer_of(req), budget);
-                    let cu = w.send("open", &[ix], &[]).unwrap();
-                    if w.state(&req) == rq::RELEASED {
-                        full.push(cu);
-                    }
-                    assert!(full.len() < 64);
-                }
-                assert_eq!(w.state(&req), rq::FULFILLED, "{suite:?} {n} queries, budget {budget}");
-                full.sort_unstable();
-                at.push((budget, full[full.len() / 2]));
-            }
-            let per_byte = (at[1].1 - at[0].1) as f64 / f64::from(at[1].0 - at[0].0);
-            let fixed = at[0].1 as f64 - per_byte * f64::from(at[0].0);
-            // At the client's budget for this suite and query count.
-            let mut w = World::new();
-            w.v1 = true;
-            let sats = [0x62; 32];
-            let mut spec = canned::Spec::new(&http(&body_of(16_500)));
-            spec.suite = suite;
-            nonce += 1;
-            let req = released_under(&mut w, nonce, &queries, suite, canned::records(&spec, &sats), sats);
-            let budget = pqtlsn_sol_client::open_budget(suite as u8, n);
-            let (mut txs, mut most) = (0, 0u64);
-            while w.state(&req) == rq::RELEASED {
-                let ix = w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), budget);
-                let cu = w.send("open", &[ix], &[]).unwrap();
-                (txs, most) = (txs + 1, most.max(cu));
-                assert!(txs < 64);
-            }
-            assert_eq!(w.state(&req), rq::FULFILLED);
-            assert!(most <= 1_400_000, "{suite:?} {n} queries: {most} CU at the client's budget {budget}");
-            rows.push(format!(
-                "{} {n} queries: {per_byte:.1} CU a byte, {fixed:.0} CU a transaction (Opens at {:?}); at the budget {budget} B: {txs} open tx, max {most} CU",
-                suite.name(),
-                at
-            ));
-            // The largest record a commitment takes opens within the cap at the client's budget.
-            let mut w = World::new();
-            w.v1 = true;
-            let mut spec = canned::Spec::new(&http(&body_of(16_500)));
-            spec.suite = suite;
-            spec.padding = (1 << 14) + 256 - (1 << 14) - 1 - 16;
-            nonce += 1;
-            let req = released_under(&mut w, nonce, &queries, suite, canned::records(&spec, &sats), sats);
-            let mut largest = 0u64;
-            while w.state(&req) == rq::RELEASED {
-                let ix = w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), budget);
-                largest = largest.max(w.send("open", &[ix], &[]).unwrap());
-            }
-            assert_eq!(w.state(&req), rq::FULFILLED);
-            assert!(largest <= 1_400_000, "{suite:?} {n} queries, largest record: {largest} CU");
-        }
-    }
-    eprintln!("{}", rows.join("\n"));
-}
-
-/// A pool request is never committed under AES-128-GCM (`policy::Rule::PoolSuite`), nor any
-/// request under AES-256-GCM (`ChainSuite`): the statement's suite is checked at `Commit` as the
-/// seat checked it at its hello.
-#[test]
-fn commit_refuses_an_aes_session_for_a_pool_request_and_aes_256_for_any() {
-    let mut w = World::new();
-    let sats = [0x63; 32];
-    let mut spec = canned::Spec::new(&http("{\"data\":{\"price\":5}}"));
-    spec.suite = canned::Suite::Aes128GcmSha256;
-    let req = w.create_request_with(640, &price_query(), DEADLINE_IN);
-    let mut s = canned::session(&w.context(req), sats, [0x63; 32], canned::records(&spec, &sats));
-    s.statement.core.suite = canned::Suite::Aes128GcmSha256.id();
-    assert!(w.commit(req, &s).is_err(), "a pool request under AES-128-GCM");
-    assert_eq!(w.state(&req), rq::OPEN);
-    // The control: the same pool request committed under ChaCha20-Poly1305.
-    let s = canned::session(&w.context(req), sats, [0x64; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats));
-    w.commit(req, &s).unwrap();
-    let qs = price_query().encode();
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee: 0, mode: rq::MODE_SELF, shape: rq::SHAPE_JOINT, engines: rq::ENGINES_ANY, check: 0, ..w.pool_terms(641, &qs, DEADLINE_IN) };
-    let req = w.create(&terms).unwrap();
-    let mut s = canned::session(&w.context_of(req, w.requester.pubkey()), sats, [0x65; 32], canned::records(&spec, &sats));
-    s.statement.core.suite = canned::Suite::Aes256GcmSha384.id();
-    let r = w.requester.insecure_clone();
-    assert!(w.commit_by(req, &s, &r).is_err(), "AES-256-GCM, which the program does not open");
-    s.statement.core.suite = canned::Suite::Aes128GcmSha256.id();
-    w.commit_by(req, &s, &r).unwrap();
-    w.release(req, &s).unwrap();
-    w.open(req).unwrap();
-    assert_eq!(w.state(&req), rq::FULFILLED, "a self-proving request under AES-128-GCM");
 }

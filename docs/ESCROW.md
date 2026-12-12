@@ -26,8 +26,8 @@ liked.
 vault `["bvault", bet]` (a Token-2022 account of the pinned DREGG mint, the bet its authority). The
 bet holds every term, and nothing changes them after `Propose`. It is sized to them (`PQESBET4`): 532 bytes of head and
 fixed terms, then the keys, the strike, the server name and the neutral lists in `pqtlsn_sol_wire::accept`'s wire form,
-which end the terms, then 512 bytes of attested evidence only when a measurement is listed. A bet of one key, a 4-byte
-strike, a 15-byte name and one neutral seat is 631 bytes (1,954,425 lamports at mainnet's rent; the fixed layout it
+which end the terms, then 512 bytes of attested evidence only when an image is listed. A bet of one key, a 4-byte
+strike, a 15-byte name and one neutral seat is 632 bytes (1,957,000 lamports at mainnet's rent; the fixed layout it
 replaces was 2,344 bytes, 6,365,400 lamports):
 
 - **the question**: the server's name, its pinned keys (SHA-256 of the SubjectPublicKeyInfo, one to
@@ -39,9 +39,9 @@ replaces was 2,344 bytes, 6,365,400 lamports):
 - **the rule and strike**: GE, GT, LE, LT (an exact decimal comparison at scale 18) or EQ (the value's
   bytes); true favours A;
 - **the seats**: A's own seat (index 0), B's own seat (index 1), and the neutral side by
-  `pqtlsn_sol_wire::accept`'s rule: neutral seats listed by address (2 to 9), and measurements, any
-  attested seat whose record names one over the bet's floors (TCB status, evaluation, TCB date) being a
-  neutral seat nobody had to name, each counting as its machine (its platform's PPID hash: several seat
+  `pqtlsn_sol_wire::accept`'s rule: neutral seats listed by address (2 to 9), and images and platforms, any
+  attested seat running a listed image on a listed platform over the bet's floors (TCB status, evaluation, TCB
+  date) being a neutral seat nobody had to name, each counting as its machine (its PPID hash: several seat
   identities on one TDX host are one neutral seat); with `q`, the number of neutral seats a side
   needs; and the provers neutral evidence must come from (none: either party's own proving);
 - **the time**: the accept deadline, the window, the expiry (all slots);
@@ -49,8 +49,9 @@ replaces was 2,344 bytes, 6,365,400 lamports):
 
 `Propose` checks each seat against its account: a live seat of the base program, at the seat address
 of the digest it stores. A's own seat must be owned by A, B's by B, and every neutral seat by neither.
-No seat appears twice; at most 8 neutral seats, measurements and provers together, none twice, at least
-one neutral seat or measurement; `1 <= q <=` the neutral seats listed (8 with a measurement listed:
+No seat appears twice; at most 8 neutral seats and 18 entries over neutral seats, images, platforms and provers,
+none twice, images and platforms together, at least one neutral seat or image; `1 <= q <=` the neutral seats listed
+(8 with an image listed:
 attested seats are any number); A is not B, the strike is one the rule reads,
 the query is one the base program's own validator takes in a request (`Query::decode`) and its result
 is of the strike's kind, and the expiry leaves a full window after the accept deadline. A bet no request
@@ -58,7 +59,7 @@ can ever answer is refused before it takes A's stake.
 
 `Accept` (party B, who deposits `stake_b`) names the bet's `terms_hash`
 (`Keccak("pqtlsn-escrow/terms/v1" || every term)`). B's signature is therefore on every term,
-including its own seat, the neutral seats, measurements, floors and provers, `q` and the keys, and on
+including its own seat, the neutral seats, images, platforms, floors and provers, `q` and the keys, and on
 no other bet that might later stand at the same address (the hash covers the terms, from `TERMS` to the end of the
 lists; the head before them and the attested evidence after them change).
 
@@ -73,11 +74,9 @@ add nothing: a party never proves for the other.
 
 ## Evidence
 
-`Submit` (anyone) takes one sol-pqtlsn request account and the base program's attestation account of
-its seat (`["attest", seat]`). The attestation account is read only for a seat the bet does not list, which counts
-only by what its record says: it must be the base program's record at the seat's attestation address, checked with
-one `create_program_address` by the bump the record stores (another address is `ACCOUNT`); without one that seat is
-`NOT_PINNED`. A listed seat counts by its address, and any account stands in for its record. The reading counts as a
+`Submit` (anyone) takes one sol-pqtlsn request account. A seat the bet does not list counts only by the appraisal
+`Commit` copied into the request from its record (`APPRAISAL`); with none that seat is `NOT_PINNED`. A listed seat
+counts by its address. The reading counts as a
 reading of the bet's question when (FEEDS.md §0.1, with the bet's own terms):
 
 | Check | Refusal |
@@ -88,7 +87,7 @@ reading of the bet's question when (FEEDS.md §0.1, with the bet's own terms):
 | `server_id(name, the request's key)` is the request's, and the key is pinned (unless `name_only`) | `SERVER` (13) |
 | the template digest | `TEMPLATE` (14) |
 | the query bytes at the bet's query index | `QUERY` (15) |
-| the request's serving seat is one of the bet's listed seats, or an attested seat whose record names a listed measurement | `NOT_PINNED` (16), `MEASUREMENT` (23) |
+| the request's serving seat is one of the bet's listed seats, or an attested seat whose appraisal (the request's copy) names a listed image on a listed platform | `NOT_PINNED` (16), `IMAGE` (23), `PLATFORM` (27) |
 | an attested neutral seat appraised at least at the floors | `FLOOR` (24) |
 | neutral evidence (listed or attested) proved by a listed prover, if any is listed | `PROVER` (25) |
 | a server `Date`, at most `max_skew_s` old and at most 60 s ahead of the chain clock | `DATE` (17) |
@@ -160,7 +159,8 @@ escrow charges nothing on the stakes.
    `max_skew_s` of the server's `Date`. If B's seat does not serve, the same with a neutral seat.
    When B's seat is a browser tab and A's prover has no public address (a laptop behind a home router), the
    reading is public, so A needs neither a prover nor a relay: A makes a pool request listing B's seat alone and
-   naming a pool prover with a public address, paid the prover fee (`pqtlsn-sol request create <URL> --pool
+   listing a pool prover with a public address first (and, where the bet lists provers, up to three more of them
+   as fallbacks after its window), paid the prover fee (`pqtlsn-sol request create <URL> --pool
    --seat <B's seat> --prover <it> --prover-fee <DREGG>`, then `escrow submit`; or the escrow page's "A seat in a
    browser tab, served by a pool prover", which on devnet names the project's prover and carries its
    registration). B pastes that prover's registration into the seat tab and presses Serve; the tab dials the
@@ -245,11 +245,11 @@ escrow charges nothing on the stakes.
   seat: the evidence stands, and an opposing reading from A's seat makes it row 2.
   `a_bet_runs_in_seven_transactions_and_its_rent_returns_at_settlement`: the seven transactions above, A's rent back at
   settlement, and a refused part of a transaction landing nothing.
-  `a_bet_with_an_attested_neutral_seat_settles`: a bet whose neutral side is a measurement; two TD seats
+  `a_bet_with_an_attested_neutral_seat_settles`: a bet whose neutral side is an image on a platform; two TD seats
   nobody named, each read through its attestation record, count as two neutral seats and settle it to A
-  (row 3); another measurement, a seat below the floors and the same seat twice are refused; with a prover
+  (row 3); another image, another platform, a seat below the floors and the same seat twice are refused; with a prover
   list, neutral evidence from another prover is refused. The library's
-  `an_attested_neutral_seat_counts_by_its_measurement_and_neutral_evidence_by_a_listed_prover` covers each
+  `an_attested_neutral_seat_counts_by_its_image_and_platform_and_neutral_evidence_by_a_listed_prover` covers each
   refusal and the own-seat base case (no prover list).
 - `node seat/run-escrow.mjs --dir <d> --site <site>`: a local validator, two keys, B's seat in a headless
   browser tab, A proving a live public API value with the native prover.

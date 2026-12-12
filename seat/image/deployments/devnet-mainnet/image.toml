@@ -5,9 +5,13 @@
 # of them on the cluster it registered on (docs/RUNNING_AN_ATTESTED_SEAT.md, "Several identities in one
 # TD"). The pool is what their sessions draw from together, sized for c4-standard-2 (2 vCPUs, 7 GB); each
 # identity's own cap (3 sessions, 4,096 MB) leaves the other cluster room for one authenticated session
-# (1,447 MB as the daemon admits one for a short request).
+# (1,381 MiB as the daemon admits one checked, for a short request and a response limit of 3 records).
 max_sessions = 4
 memory_budget_mb = 5632
+# One of those places may hold a session a prover prepared before its request (its warm pool): booked
+# for its whole preparation and admitted only while a running session of its size still fits beside it,
+# so while it waits the VM serves one running session fewer (docs/RUNNING_AN_ATTESTED_SEAT.md).
+max_prepared = 1
 
 [[deployment]]
 profile = "devnet"

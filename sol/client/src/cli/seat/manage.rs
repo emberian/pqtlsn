@@ -187,7 +187,17 @@ pub fn close(g: &Global, t: Target, out: &mut Out) -> Res<()> {
     ctx.confirm(&format!("Close seat {}? Its address is never a seat again; its rent comes back to you.", b58(&seat)))?;
     let payer = ctx.keypair()?;
     let ix = ctx.ix()?;
-    let landed = ctx.chain.send("close_seat", &[ix.close_seat(payer.address(), seat)], &[&payer])?;
+    // An attested seat's record closes in the same transaction, once the seat is closed: its rent
+    // back to the payer it names.
+    let base = ctx.base();
+    let record = ctx.chain.account(&crate::attest::attestation_address(&base, &seat))?.filter(|a| a.owner == base);
+    let mut ixs = vec![ix.close_seat(payer.address(), seat)];
+    if let Some(r) = record.as_ref().filter(|r| pqtlsn_sol_wire::attest::record_appraisal(&r.data).is_some()) {
+        let at = pqtlsn_sol_wire::attest::attestation::PAYER;
+        let to: Address = r.data[at..at + 32].try_into().expect("32");
+        ixs.push(crate::attest::close_attestation(&base, &seat, &to));
+    }
+    let landed = ctx.chain.send("close_seat", &ixs, &[&payer])?;
     out.note(landed.line());
     let name = ctx.profile.seats.iter().find(|(_, s)| s.account.as_deref() == Some(b58(&seat).as_str())).map(|(n, _)| n.clone());
     if let Some(n) = &name {

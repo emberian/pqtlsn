@@ -175,8 +175,8 @@ const HALF_P_MINUS_1: [u64; 4] = [0xffff_ffff_ffff_fff6, u64::MAX, u64::MAX, 0x3
 
 /// `l = 2^252 + 27742317777372353535851937790883648493`, little-endian: the order of the base point.
 const GROUP_ORDER: [u8; 32] = [
-    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
 ];
 
 /// The Curve25519 (X25519) public key of the Ed25519 public key `pk`: `u = (1 + y) / (1 - y)`.
@@ -277,7 +277,11 @@ mod tests {
         assert_eq!(hex(&ed25519_public_to_x25519(&ed_pk).unwrap()), "f1814f0e8ff1043d8a44d25babff3cedcae6c22c3edaa48f857ae70de2baae50");
         assert_eq!(hex(&ed25519_seed_to_x25519(&seed)), "8052030376d47112be7f73ed7a019293dd12ad910b654455798b4667d73de166");
         assert_eq!(x25519_base(&ed25519_seed_to_x25519(&seed)), ed25519_public_to_x25519(&ed_pk).unwrap());
-        for refused in ["0000000000000000000000000000000000000000000000000000000000000000", "0200000000000000000000000000000000000000000000000000000000000000", "0500000000000000000000000000000000000000000000000000000000000000"] {
+        for refused in [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0200000000000000000000000000000000000000000000000000000000000000",
+            "0500000000000000000000000000000000000000000000000000000000000000",
+        ] {
             assert_eq!(ed25519_public_to_x25519(&a32(refused)), None, "{refused}");
         }
         // The identity (y = 1), the point of order two (y = -1), and a y at or above p.

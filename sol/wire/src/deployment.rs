@@ -36,10 +36,10 @@ pub const DEFAULT_BASE_PROGRAM: &str = {
     }
 };
 
-/// The root an attestation record of the base program `program` was verified under
-/// ([`crate::attest::attestation::ROOT`]): the test PKI's at [`cluster::TEST_ROOT_PROGRAM`], the
+/// The root an appraisal of the base program `program` was verified under
+/// ([`crate::attest::appraisal::ROOT`]): the test PKI's at [`cluster::TEST_ROOT_PROGRAM`], the
 /// one id a program built with `attest-test-root` serves, and Intel's at any other. An application
-/// that takes answers by measurement reads records under this root and no other.
+/// that takes answers by image and platform reads appraisals under this root and no other.
 #[must_use]
 pub const fn attest_root(program: &[u8; 32]) -> [u8; 32] {
     let test = base58_32(cluster::TEST_ROOT_PROGRAM.as_bytes());

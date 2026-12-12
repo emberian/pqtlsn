@@ -123,7 +123,10 @@ fn igd(cfg: Igd) -> (SocketAddr, Log) {
                 req.extend_from_slice(&b[..n]);
                 let t = String::from_utf8_lossy(&req).to_string();
                 if let Some(h) = t.find("\r\n\r\n") {
-                    let len = t[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    let len = t[..h]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
                     if req.len() >= h + 4 + len {
                         break;
                     }
@@ -138,7 +141,13 @@ fn igd(cfg: Igd) -> (SocketAddr, Log) {
                 (200, format!("<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>{}</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>", cfg2.external))
             } else if t.contains("#AddPortMapping") {
                 let port: u16 = field("NewExternalPort").parse().unwrap();
-                l2.lock().unwrap().push(format!("add {} {} {} -> {}", field("NewProtocol"), port, field("NewInternalClient"), field("NewInternalPort")));
+                l2.lock().unwrap().push(format!(
+                    "add {} {} {} -> {}",
+                    field("NewProtocol"),
+                    port,
+                    field("NewInternalClient"),
+                    field("NewInternalPort")
+                ));
                 if cfg2.taken.contains(&port) {
                     (500, "<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>718</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>".to_string())
                 } else {
@@ -151,7 +160,8 @@ fn igd(cfg: Igd) -> (SocketAddr, Log) {
                 (404, String::new())
             };
             // Chunked, as many devices answer.
-            let _ = write!(c, "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+            let _ =
+                write!(c, "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
         }
     });
     let ssdp = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -161,7 +171,10 @@ fn igd(cfg: Igd) -> (SocketAddr, Log) {
         let mut b = [0u8; 2048];
         while let Ok((n, from)) = ssdp.recv_from(&mut b) {
             if String::from_utf8_lossy(&b[..n]).starts_with("M-SEARCH") {
-                let _ = ssdp.send_to(format!("HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: {location}\r\n\r\n").as_bytes(), from);
+                let _ = ssdp.send_to(
+                    format!("HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: {location}\r\n\r\n").as_bytes(),
+                    from,
+                );
             }
         }
     });
@@ -240,7 +253,8 @@ fn upnp_is_tried_after_pcp_and_takes_the_next_free_port() {
 /// followed, and nothing is asked of that host.
 #[test]
 fn upnp_follows_no_answer_to_another_host() {
-    let (ssdp, log) = igd(Igd { location: Some("http://198.51.100.20:80/desc.xml".into()), control: "/c".into(), external: ip("203.0.113.9"), taken: vec![] });
+    let (ssdp, log) =
+        igd(Igd { location: Some("http://198.51.100.20:80/desc.xml".into()), control: "/c".into(), external: ip("203.0.113.9"), taken: vec![] });
     let e = map(&Gateway { pmp: None, ssdp: Some(ssdp) }, Protocol::Tcp, HERE, 8443).unwrap_err();
     assert!(e.contains("LOCATION elsewhere"), "{e}");
     assert!(lines(&log).is_empty());

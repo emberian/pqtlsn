@@ -17,20 +17,20 @@ and is not here. An application that orders the release itself adds a table of i
 | `Parties` | one-seat, quorum |
 | `Split` | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask |
 | `Binding` | prover, seat |
-| `Release` | relayed, deferred |
+| `Release` | relayed, deferred, sealed |
 | `Check` | off, tags, tags+close |
 | `BindAt` | hello, message |
 | `Transport` | in-process, tcp, relay, webtransport, wss |
 
-6480 session configurations; the hello admits 393 (156 of them deferred, 3 resumption). Over TCP or in one process every
-admitted session runs; over a relay, WebTransport or wss, 267.
+9720 session configurations; the hello admits 549 (156 of them deferred, 156 sealed, 3 resumption). Over TCP or in one process every
+admitted session runs; over a relay, WebTransport or wss, 423.
 
 ## What each engine runs
 
 | engine | seats | splits | binding | release | check | bound at |
 |---|---|---|---|---|---|---|
-| authenticated | one-seat, quorum | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask | prover, seat | relayed, deferred | off, tags, tags+close | hello, message |
-| asymmetric | one-seat | joint, prover-tail, prover-tail+ask | prover, seat | relayed, deferred | off, tags, tags+close | hello, message |
+| authenticated | one-seat, quorum | joint, seat-tail, seat-tail+ask, prover-tail, prover-tail+ask | prover, seat | relayed, deferred, sealed | off, tags, tags+close | hello, message |
+| asymmetric | one-seat | joint, prover-tail, prover-tail+ask | prover, seat | relayed, deferred, sealed | off, tags, tags+close | hello, message |
 | resumption | one-seat | joint | prover | relayed | off | hello |
 
 ## Every refusal

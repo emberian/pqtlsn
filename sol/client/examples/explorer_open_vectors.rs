@@ -17,8 +17,8 @@ mod open_concludes;
 
 use pqtlsn_crypto::hex;
 use pqtlsn_sbf_crypto::hkdf;
-use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_client::canned::{self, Suite};
+use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER, TYPE_STRING};
 use pqtlsn_sol_program::open::{OpenState, Outcome, Progress, Put, Readers};
 use pqtlsn_sol_wire::account::request::{CHECK_CLOSE, CHECK_TAGS};
 
@@ -53,8 +53,12 @@ const MAX_BUFFER: usize = 2500;
 /// too).
 fn message(kind: u64) -> Vec<u8> {
     let json = |status: &str, body: &str| {
-        format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nDate: Wed, 09 Dec 2026 12:00:0{} GMT\r\n\r\n{body}", body.len(), body.len() % 10)
-            .into_bytes()
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nDate: Wed, 09 Dec 2026 12:00:0{} GMT\r\n\r\n{body}",
+            body.len(),
+            body.len() % 10
+        )
+        .into_bytes()
     };
     match kind {
         0 => json("200 OK", "{\"data\":{\"price\":42}}"),
@@ -71,7 +75,16 @@ fn message(kind: u64) -> Vec<u8> {
 /// it passed on for each response it read whole (the last write of each, as the accounts keep).
 #[allow(clippy::type_complexity)]
 #[allow(clippy::too_many_arguments)]
-fn open(secret: &[u8; 32], suite: Suite, buf: &[u8], n: u32, check: u8, qs: &[Query], requests: u32, over: bool) -> (Outcome, u32, Vec<serde_json::Value>) {
+fn open(
+    secret: &[u8; 32],
+    suite: Suite,
+    buf: &[u8],
+    n: u32,
+    check: u8,
+    qs: &[Query],
+    requests: u32,
+    over: bool,
+) -> (Outcome, u32, Vec<serde_json::Value>) {
     let (mut ext, mut spec) = (vec![Extractor::new(); qs.len()], vec![Extractor::new(); qs.len()]);
     let mut x = Readers { queries: qs, ext: &mut ext, spec: &mut spec, requests };
     let mut st = OpenState::read(&vec![0u8; core::mem::size_of::<OpenState>()]).unwrap();
@@ -124,7 +137,9 @@ fn main() {
         let (outcome, whole, entries) = open(&secret, suite, buf, n, check, qs, requests, over);
         let (state, code, query, response, date) = match outcome {
             Outcome::Fulfilled { date_unix } => ("FULFILLED", 0, None, None, Some(date_unix.to_string())),
-            Outcome::Unanswered { code, query, response, date_unix, .. } => ("UNANSWERED", code, Some(query), Some(response), Some(date_unix.to_string())),
+            Outcome::Unanswered { code, query, response, date_unix, .. } => {
+                ("UNANSWERED", code, Some(query), Some(response), Some(date_unix.to_string()))
+            }
             Outcome::NoAnswer(code) => ("NO_ANSWER", code, None, None, None),
             Outcome::Faulted(code) => ("FAULTED", code, None, None, None),
         };
@@ -165,9 +180,16 @@ fn main() {
     while made < LIST_CASES {
         let sats: [u8; 32] = core::array::from_fn(|_| pick(256) as u8);
         let requests = 2 + pick(3) as u32;
-        // Mostly answered responses, so that some lists are fulfilled.
-        let mut stream: Vec<u8> = (0..pick(u64::from(requests) + 2)).flat_map(|_| message(if pick(2) == 0 { 0 } else { pick(7) })).collect();
-        match pick(4) {
+        // Half the lists are answered whole (every response read by the first query, a server's
+        // close_notify, no padding), so that lists are fulfilled under every check; the rest mix
+        // any response, cut or followed by bytes.
+        let clean = made % 2 == 0;
+        let mut stream: Vec<u8> = if clean {
+            (0..requests).flat_map(|_| message(if pick(2) == 0 { 0 } else { 2 })).collect()
+        } else {
+            (0..pick(u64::from(requests) + 2)).flat_map(|_| message(if pick(2) == 0 { 0 } else { pick(7) })).collect()
+        };
+        match if clean { 3 } else { pick(4) } {
             0 if !stream.is_empty() => stream.truncate(pick(stream.len() as u64) as usize),
             1 => stream.extend_from_slice(b"HTTP/1.1 2"),
             _ => {}
@@ -177,18 +199,34 @@ fn main() {
         }
         let mut spec = canned::Spec::new(&stream);
         spec.record_size = 1 + pick(300) as usize;
-        spec.padding = pick(8) as usize;
+        spec.padding = if clean { 0 } else { pick(8) as usize };
         spec.tickets = pick(2) as usize;
-        spec.close_notify = pick(3) != 0;
+        spec.close_notify = clean || pick(3) != 0;
         spec.suite = suite_of(made);
         let buf: Vec<u8> = canned::records(&spec, &sats).concat();
         if buf.len() > MAX_BUFFER {
             continue;
         }
         let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][made % 3];
-        let qs: Vec<Query> = (0..1 + pick(3) as usize).map(|k| queries[if k == 0 { 0 } else { pick(4) as usize }]).collect();
-        case(sats, spec.suite, &buf, check, &qs, requests, pick(4) == 0);
+        let n_q = if clean { 1 } else { 1 + pick(3) as usize };
+        let qs: Vec<Query> = (0..n_q).map(|k| queries[if k == 0 { 0 } else { pick(4) as usize }]).collect();
+        case(sats, spec.suite, &buf, check, &qs, requests, !clean && pick(4) == 0);
         made += 1;
+    }
+    // Whole answers under AES-128-GCM as servers send them (fragmented, padded, after tickets,
+    // across a KeyUpdate, ending in close_notify or not): a fulfilment under that suite is rare
+    // among the random cases above, and the explorer must reach this one too.
+    let answer = message(0);
+    for (record_size, padding, tickets, key_update_after, close_notify) in
+        [(1 << 14, 0, 0, None, false), (17, 3, 1, Some(2), true), (40, 0, 2, Some(1), false)]
+    {
+        let mut spec = canned::Spec::new(&answer);
+        (spec.record_size, spec.padding, spec.tickets, spec.key_update_after, spec.close_notify) =
+            (record_size, padding, tickets, key_update_after, close_notify);
+        spec.suite = Suite::Aes128GcmSha256;
+        let sats: [u8; 32] = core::array::from_fn(|_| pick(256) as u8);
+        let buf: Vec<u8> = canned::records(&spec, &sats).concat();
+        case(sats, spec.suite, &buf, 0, &queries[..1], 1, false);
     }
     println!("{}", serde_json::to_string(&out).unwrap());
 }

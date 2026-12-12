@@ -6,13 +6,11 @@ use pqtlsn_escrow::layout::{bet as B, vault as V};
 use pqtlsn_escrow::{rule, Propose};
 use pqtlsn_sol_seat::soltx::{Address, Instruction};
 
-/// The escrow program's PDAs and instructions, its vaults of the deployment's DREGG mint, reading
-/// the base program `base` (whose attestation accounts evidence takes).
+/// The escrow program's PDAs and instructions, its vaults of the deployment's DREGG mint.
 #[derive(Clone, Copy, Debug)]
 pub struct EscrowIx {
     pub program: Address,
     pub mint: Address,
-    pub base: Address,
 }
 
 impl EscrowIx {
@@ -54,12 +52,11 @@ impl EscrowIx {
         self.close_like(2, payer, bet, a_token, party_a)
     }
 
-    /// `Submit` the reading `request`, served by `seat` (its attestation account beside it, which the
-    /// program reads for a seat the bet does not list).
+    /// `Submit` the reading `request` (a seat the bet does not list counts by the appraisal
+    /// `Commit` copied into it).
     #[must_use]
-    pub fn submit(&self, payer: Address, bet: Address, request: Address, seat: Address) -> Instruction {
-        let record = crate::attest::attestation_address(&self.base, &seat);
-        Instruction { program: self.program, accounts: vec![rs(payer), w(bet), r(request), r(record)], data: vec![3] }
+    pub fn submit(&self, payer: Address, bet: Address, request: Address) -> Instruction {
+        Instruction { program: self.program, accounts: vec![rs(payer), w(bet), r(request)], data: vec![3] }
     }
 
     #[must_use]

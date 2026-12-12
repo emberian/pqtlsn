@@ -190,9 +190,14 @@ fn fill(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let a = att.try_borrow()?;
         let c = sentry.try_borrow()?;
         let s = sentry_view(&c)?;
-        let template =
-            pqtlsn_registry_sentry::template_digest(&SolKeccak, pqtlsn_registry_sentry::SOURCE_CRATES_IO, s.name(), krate.as_slice(), version.as_slice())
-                .ok_or(no(refuse::EVIDENCE))?;
+        let template = pqtlsn_registry_sentry::template_digest(
+            &SolKeccak,
+            pqtlsn_registry_sentry::SOURCE_CRATES_IO,
+            s.name(),
+            krate.as_slice(),
+            version.as_slice(),
+        )
+        .ok_or(no(refuse::EVIDENCE))?;
         let terms = pqtlsn_registry_sentry::Terms {
             source: pqtlsn_registry_sentry::SOURCE_CRATES_IO,
             server_ids: s.server_ids(),

@@ -111,7 +111,7 @@ fn check(g: &Global, image: &Image, root: &Path, out: &mut Out) -> Res<()> {
         deployments.insert(d.profile.clone(), view.into());
     }
     let line = serde_json::json!({
-        "pool": {"max_sessions": image.max_sessions, "memory_budget_mb": image.memory_budget_mb},
+        "pool": {"max_sessions": image.max_sessions, "memory_budget_mb": image.memory_budget_mb, "max_prepared": image.max_prepared},
         "deployments": deployments,
     });
     out.line(line.to_string());
@@ -297,7 +297,7 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
     let console = Console(Arc::new(Mutex::new(())));
     let (sessions, mib) = pool.size();
     // The VM's memory, beside the pool sized for it: a VM smaller than the image's pool is a VM the
-    // pool overcommits (its measurement differs too: RTMR0 names the machine type).
+    // pool overcommits (its platform differs too: RTMR0 names the machine type).
     let total = mem_total_mib();
     let fits = total.map_or_else(
         || "unknown".to_string(),
@@ -378,9 +378,10 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
         let (again, quick) = next(&e, ran, p.quick);
         p.quick = quick;
         let (why, action) = match (&e, again) {
-            (Ended::KeySpent, _) => {
-                ("its key serves no more (spent, or near its expiry) and its sessions ended".to_string(), "a successor with a fresh key starts now".to_string())
-            }
+            (Ended::KeySpent, _) => (
+                "its key serves no more (spent, or near its expiry) and its sessions ended".to_string(),
+                "a successor with a fresh key starts now".to_string(),
+            ),
             (Ended::NotRun, _) => ("the host's input names no identity of this deployment".into(), "not started again this boot".into()),
             (Ended::Crashed(how), Some(w)) => (format!("crashed ({how})"), format!("a successor with a fresh key starts in {} s", w.as_secs())),
             (Ended::Crashed(how), None) => (format!("crashed ({how})"), format!("{quick} quick crashes in a row: this place stays empty this boot")),
@@ -512,6 +513,11 @@ mod tests {
             assert!(wrong(&|s| s.attested.as_mut().unwrap().rpc_roots = vec!["/etc/pqtlsn-sol/rpc-roots/none.der".into()]).contains("none.der"));
             assert!(wrong(&|s| s.keys = Some("/k".into())).contains("makes its keys at boot"));
             assert!(wrong(&|s| s.serve.as_mut().unwrap().max_sessions = Some(image.max_sessions + 1)).contains("above the image's"));
+            let more_prepared = |s: &mut crate::profile::Seat| {
+                let limits = s.serve.as_mut().unwrap().limits.get_or_insert_with(Default::default);
+                limits.prepared = Some(pqtlsn_cli::daemon::PreparedLimits { max: Some(image.max_prepared as usize + 1), ..Default::default() });
+            };
+            assert!(wrong(&more_prepared).contains("above the image's max_prepared"));
             assert!(wrong(&|s| s.serve.as_mut().unwrap().listen = "0.0.0.0:0".into()).contains("a port it names"));
             // An image that runs an identity of a profile the file lacks, or two on one port.
             let with_image = |t: &str| {

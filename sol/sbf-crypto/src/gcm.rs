@@ -61,7 +61,8 @@ fn words(b: &[u8; 16]) -> (u64, u64) {
 
 impl GcmRecordOpen {
     /// A state that opens nothing (every field zero), for a slot not in use.
-    pub const ZERO: Self = Self { ctr: Ctr { p0: 0, p1: 0, k3: 0 }, mask: [0; 2], y: [0; 2], ct_len: 0, aad_len: 0, counter: 0, pos: 0, ks: [0; 16], buf: [0; 16] };
+    pub const ZERO: Self =
+        Self { ctr: Ctr { p0: 0, p1: 0, k3: 0 }, mask: [0; 2], y: [0; 2], ct_len: 0, aad_len: 0, counter: 0, pos: 0, ks: [0; 16], buf: [0; 16] };
 
     /// Start record `seq` with the 5-byte record header (the AEAD's additional data).
     #[must_use]

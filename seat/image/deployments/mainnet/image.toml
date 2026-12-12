@@ -5,6 +5,10 @@
 # 1.4 GB for the kernel, the initrd and the identities' processes.
 max_sessions = 4
 memory_budget_mb = 5632
+# One of those places may hold a session a prover prepared before its request (its warm pool): booked
+# for its whole preparation and admitted only while a running session of its size still fits beside it,
+# so while it waits the VM serves one running session fewer (docs/RUNNING_AN_ATTESTED_SEAT.md).
+max_prepared = 1
 
 [[deployment]]
 profile = "mainnet"

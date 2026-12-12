@@ -2,11 +2,11 @@
 //! sol-pqtlsn for a price by CPI under terms its upgrade authority fixed once, and takes the answer
 //! of a seat it trusts (`use`) or of any seat attested under its policy (`use-attested`).
 
+use crate::consumer::ConsumerIx;
 use crate::ctx::{App, Ctx, Global};
 use crate::out::{b58, dregg, iso_date, parse_dregg, Out};
 use crate::profile::Res;
 use crate::question::{QueryArgs, RequestArgs};
-use crate::consumer::ConsumerIx;
 use crate::{r, w, ws, SYSTEM, TOKEN_2022};
 use pqtlsn_crypto::hex;
 use pqtlsn_sol_consumer::attested_policy as P;
@@ -34,7 +34,11 @@ pub enum Cmd {
     /// answer is taken (Intel TDX).
     InitAttested(Policy),
     /// As the upgrade authority: replace the whole attested policy (every option given again).
+    /// `pqtlsn-sol measurements follow` replaces only its images and platforms, from the published
+    /// releases.
     SetAttested(Policy),
+    /// The attested policy as the account holds it.
+    ShowAttested,
     /// Anyone: the consumer takes the answer of request `(consumer, NONCE)` if its seat is
     /// attested under the policy (as its admin, then settled and closed in the same transaction,
     /// as `use`).
@@ -116,11 +120,16 @@ pub enum Root {
 pub struct Policy {
     #[arg(long, value_enum)]
     pub root: Root,
-    /// An accepted measurement (hex, 32 bytes; repeat, 1 to 4).
-    #[arg(long = "measurement", required = true)]
-    pub measurements: Vec<String>,
-    /// The oldest TCB date accepted (Unix seconds).
-    #[arg(long, default_value_t = 0)]
+    /// An accepted image (hex, 32 bytes, `seat/image/RELEASES.json`'s `images[].image`; repeat, 1
+    /// to 4).
+    #[arg(long = "image", required = true)]
+    pub images: Vec<String>,
+    /// A platform an image is accepted on (hex, 32 bytes, `RELEASES.json`'s
+    /// `platforms[].platform`: a firmware build on a machine type; repeat, 1 to 4).
+    #[arg(long = "platform", required = true)]
+    pub platforms: Vec<String>,
+    /// The oldest TCB date accepted (YYYY-MM-DD or Unix seconds).
+    #[arg(long, value_parser = crate::cli::parse_date, default_value = "0")]
     pub min_tcb_date: i64,
     /// Require Intel's UpToDate (otherwise SWHardeningNeeded passes too).
     #[arg(long)]
@@ -156,6 +165,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         Cmd::CloseConsumer => k.close_consumer(out),
         Cmd::InitAttested(p) => k.policy(&p, false, out),
         Cmd::SetAttested(p) => k.policy(&p, true, out),
+        Cmd::ShowAttested => k.show_policy(out),
         Cmd::UseAttested(a) => k.use_(&a, true, out),
     }
 }
@@ -305,7 +315,11 @@ impl<'a> Consumer<'a> {
             // before its `CreateRequest`.
             w(self.ix.pdas.template(&self.account, &req)),
         ];
-        ixs.push(Instruction { program: self.program, accounts, data: [&[1u8][..], &a.nonce.to_le_bytes(), &[bumps.request, bumps.escrow]].concat() });
+        ixs.push(Instruction {
+            program: self.program,
+            accounts,
+            data: [&[1u8][..], &a.nonce.to_le_bytes(), &[bumps.request, bumps.escrow]].concat(),
+        });
         out.note(cost);
         self.ctx.confirm(&format!("The consumer escrows {} DREGG from its account {} for request {}?", dregg(total), b58(&token), b58(&req)))?;
         self.send("consumer_ask", &ixs, out)?;
@@ -386,7 +400,8 @@ impl<'a> Consumer<'a> {
         }
         let me = self.ctx.keypair()?.address();
         let policy = crate::pda(&[P::SEED], &self.program);
-        let ms: Vec<[u8; 32]> = hexes("measurement", &p.measurements)?;
+        let images: Vec<[u8; 32]> = hexes("image", &p.images)?;
+        let platforms: Vec<[u8; 32]> = hexes("platform", &p.platforms)?;
         let fmspcs: Vec<[u8; 6]> = hexes("fmspc", &p.fmspcs)?;
         let ppids: Vec<[u8; 32]> = hexes("ppid-hash", &p.ppid_hashes)?;
         let mrowners: Vec<[u8; 48]> = hexes("mrowner", &p.mrowners)?;
@@ -395,7 +410,8 @@ impl<'a> Consumer<'a> {
                 Root::Intel => pqtlsn_sol_wire::attest::INTEL_ROOT,
                 Root::Test => pqtlsn_sol_wire::attest::TEST_ROOT,
             },
-            measurements: &ms,
+            images: &images,
+            platforms: &platforms,
             min_tcb_date: p.min_tcb_date,
             up_to_date_only: p.up_to_date_only,
             min_tcb_eval: p.min_tcb_eval,
@@ -405,25 +421,25 @@ impl<'a> Consumer<'a> {
             mrowners: &mrowners,
             classical_until: p.classical_until.unwrap_or(i64::MAX),
         };
-        let mut body = [0u8; P::INIT_MAX];
-        let n = P::init_data(&want, &mut body).ok_or(format!(
-            "the policy holds 1 to {} measurements, at most {} advisories and at most {} each of FMSPCs, PPID hashes and MROWNERs",
-            P::MAX_MEASUREMENTS,
+        let ix = self.cix().attested_policy(me, &want, set).ok_or(format!(
+            "the policy holds 1 to {} images and 1 to {} platforms, at most {} advisories and at most {} each of FMSPCs, PPID hashes and MROWNERs",
+            P::MAX_IMAGES,
+            P::MAX_PLATFORMS,
             P::MAX_ADVISORIES,
             P::MAX_PINS
         ))?;
-        let data = [&[if set { 6u8 } else { 4 }][..], &body[..n]].concat();
-        let mut accounts = vec![ws(me), w(policy), r(SYSTEM), r(crate::program_data(&self.program))];
-        if set {
-            accounts.remove(2);
-        }
-        self.send(
-            if set { "consumer_set_attested" } else { "consumer_init_attested" },
-            &[Instruction { program: self.program, accounts, data }],
-            out,
-        )?;
-        out.line(format!("attested policy {} ({} measurement(s))", b58(&policy), ms.len()));
+        self.send(if set { "consumer_set_attested" } else { "consumer_init_attested" }, &[ix], out)?;
+        out.line(format!("attested policy {} ({} image(s) on {} platform(s))", b58(&policy), images.len(), platforms.len()));
         out.set("policy", b58(&policy));
+        Ok(())
+    }
+
+    fn show_policy(&self, out: &mut Out) -> Res<()> {
+        let at = self.cix().policy();
+        let d = self.ctx.chain.owned("attested policy", &at, &self.program)?;
+        if !describe_policy(&at, &d, out) {
+            return Err(format!("{} is an account of the consumer program, not its attested policy", b58(&at)));
+        }
         Ok(())
     }
 
@@ -470,11 +486,45 @@ fn print_consumer(at: &Address, d: &[u8], out: &mut Out) {
     out.set("price_slot", slot);
 }
 
-/// Print the account at `address` if it is the consumer's (by its magic); false if not.
+/// Print the attested policy at `at` (its bytes `d`); false if it is not one.
+fn describe_policy(at: &Address, d: &[u8], out: &mut Out) -> bool {
+    let Some(p) = P::Policy::read(d) else { return false };
+    let w = p.want();
+    let hexes = |l: &[[u8; 32]]| l.iter().map(|x| hex(x)).collect::<Vec<_>>();
+    let root = match w.root {
+        r if r == pqtlsn_sol_wire::attest::INTEL_ROOT => "intel",
+        r if r == pqtlsn_sol_wire::attest::TEST_ROOT => "test",
+        _ => "other",
+    };
+    out.line(format!("attested policy {} (root {root})", b58(at)));
+    out.line(format!("  images: {}", hexes(w.images).join(" ")));
+    out.line(format!("  platforms: {}", hexes(w.platforms).join(" ")));
+    out.line(format!(
+        "  TCB {}, date >= {}, evaluation >= {}; classical attestation until {}",
+        if w.up_to_date_only { "UpToDate" } else { "UpToDate or SWHardeningNeeded" },
+        iso_date(w.min_tcb_date.max(0) as u64),
+        w.min_tcb_eval,
+        if w.classical_until == i64::MAX { "always".to_string() } else { iso_date(w.classical_until.max(0) as u64) }
+    ));
+    out.set("kind", "attested_policy");
+    out.set("policy", b58(at));
+    out.set("root", root);
+    out.set("images", hexes(w.images));
+    out.set("platforms", hexes(w.platforms));
+    out.set("min_tcb_date", w.min_tcb_date);
+    out.set("min_tcb_eval", w.min_tcb_eval);
+    out.set("up_to_date_only", w.up_to_date_only);
+    out.set("refused_advisories", w.refused_advisories.to_vec());
+    out.set("classical_until", w.classical_until);
+    true
+}
+
+/// Print the account at `address` if it is the consumer's or its attested policy (by its magic);
+/// false if not.
 pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res<bool> {
     if data.len() == L::LEN && data[..8] == L::MAGIC {
         print_consumer(address, data, out);
         return Ok(true);
     }
-    Ok(false)
+    Ok(describe_policy(address, data, out))
 }

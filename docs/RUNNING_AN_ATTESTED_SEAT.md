@@ -1,7 +1,8 @@
 # Running an attested seat
 
 From "I have an Intel TDX VM" to "my seat is registered and serving". An attested seat is a seat whose keys were made
-inside a measured trust domain: a consumer program can accept it by **what it runs** (its measurement) instead of
+inside a measured trust domain: a consumer program can accept it by **what it runs** (its image, on a platform it
+lists) instead of
 by **who it is** (its key). It is an option a consumer chooses, never the default. Read [`DESIGN.md`](DESIGN.md) §11
 first; the plain seat is [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md).
 
@@ -11,7 +12,7 @@ first; the plain seat is [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md).
 - A Solana key that will own the seat, with a little SOL (rent for the seat and its attestation account, fees).
 - The published seat image `seat.efi` and its release manifest, or this repository to rebuild it
   (`seat/image/README.md`): a reproducible build, so you can check that the file you boot is the one whose
-  measurement consumers list.
+  image consumers list.
 
 ## What the seat does when it boots
 
@@ -40,14 +41,15 @@ TD", below). Inside the trust domain each identity:
    two days after its registration, so the seat registers a fresh quote every 12 hours. An attested seat's
    endorsement is taken at `Commit` only while a registration of it counts (the seat account's `ATTESTED_UNTIL`).
    `Release` does not read the registration: a commitment taken in time is released, and paid, after a lapse too;
-6. prints the quote, the firmware's event log, the seat address, the measurement and each registration on the
+6. prints the quote, the firmware's event log, the seat address, the image and platform hashes and each registration on the
    serial console;
 7. serves, endorses each session's statement and posts its own releases from inside. Its key (65,536 leaves, made at
    boot while the seat reads the host's input and the chain: 8.5 s on two cores of an M2 Max, about 13 s estimated
    on a 2-vCPU TD; the `jorts_key` line prints the time) endorses 65,535 sessions and is
    never rotated: a session is admitted only while a leaf is left for it and for every session
    already admitted, and only while its release can land before the key's expiry slot (the image's
-   `expiry_slots`, 6,480,000 slots after boot). When the last leaf is signed, or the expiry is 26,792 slots away
+   `expiry_slots`, 17,280,000 slots after boot: at least 30 days, slots counted at the fastest plausible 150 ms;
+   43 days at the 215 ms measured on mainnet-beta). When the last leaf is signed, or the expiry is 27,251 slots away
    (`expiry_margin_slots`: an hour's session counted at the fastest slot, the longest commit window, the finalized
    lag and the release window), the seat admits nothing
    more, finishes the releases in flight, and exits. The supervisor starts a successor in its place: a new identity
@@ -78,7 +80,7 @@ with its port plus `k`: map the VM's ports one to one (on Google Cloud they are;
 
 | Input | A host that substitutes it can | Needed for the seat's safety? |
 |---|---|---|
-| `owner`: the owner's keypair, or its address alone | make another key the seat's owner: that key receives the seat's fees and may close or expire the seat, which stops its releases and leaves the answers it gave attested | no: a consumer accepts an answer by its seat's measurement and attested key, never by its owner |
+| `owner`: the owner's keypair, or its address alone | make another key the seat's owner: that key receives the seat's fees and may close or expire the seat, which stops its releases and leaves the answers it gave attested | no: a consumer accepts an answer by its seat's image, platform and attested key, never by its owner |
 | `payer`: a keypair that pays transaction fees | pay from another account, or from an empty one: releases do not land (liveness) | no |
 | `rpc_key`: the RPC provider's API key, put where an endpoint in the image says `{rpc_key}` | use another account at the **same** provider (the host name and the roots are in the image; the key is letters, digits, `-` and `_`, in the path or query only), or a refused one: the seat reads nothing (liveness) | no |
 | `endpoint`: the `host:port` hint in the attestation account | advertise another address; whoever answers there must still hold the attested link key | no |
@@ -99,7 +101,7 @@ the attestation of an answer the seat released. With the address alone the keypa
 prints its quote with the `pqtlsn-sol seat attest register` command for it, a new quote every 150 s until the
 attestation shows on chain, and you run that command within 150 s of the quote it names (a quote registers only
 while its slot hash is recent). That is the only time the owner signs: the program takes a renewal from any signer
-when the fresh quote gives what the record already holds (the same measurement, platform, link key, root and
+when the fresh quote gives what the record already holds (the same image, platform, machine, link key, root and
 endpoint), so the seat renews every 12 hours with its fee payer alone. Every identity is a seat of its own, so with
 the address alone each one needs you once: each identity at boot, and each successor (after a key's expiry
 nears, its 65,535 endorsements, or a crash), prints its command and waits for you. With the keypair in the TD they register
@@ -111,6 +113,7 @@ One VM can serve several deployments and several seat keys of each. The image's 
 
     max_sessions = 4             # the pool: sessions at once, every identity together
     memory_budget_mb = 5632      # and the memory they are admitted for, together
+    max_prepared = 1             # of those places, one may hold a session prepared ahead
     [[deployment]]
     profile = "devnet"           # a profile of profiles.toml, its seat entry `attested`
     identities = 1
@@ -138,35 +141,49 @@ One VM can serve several deployments and several seat keys of each. The image's 
 - **Sessions share the VM.** Every session is admitted twice: under its identity's own caps (the seat entry's
   `serve.max_sessions` and `memory_budget_mb`) and under the image's pool, which every identity shares (a lock file
   for each session place and each 64 MiB in guest memory, so an identity that crashes gives its places back with
-  its process). A session is admitted for what `pqtlsn_mpc::daemon::session_memory` estimates of it (the engine, the
-  request's length, the link's 256 MiB backlog, the response check). The images we ship are sized for the cheapest
-  TDX shape, `c4-standard-2` (2 vCPUs, 7 GB; the shape of our real quotes): a pool of 4 sessions and 5,632 MiB, the
-  VM's memory less about 1.5 GiB for the kernel, the initrd and the identities' processes (the supervisor's `image`
-  line prints the VM's memory beside the pool). The daemon admitted each authenticated session of our end-to-end
-  run (a request of some hundred bytes) for 1,447 MiB, and the same estimate gives an asymmetric one about
-  830 MiB, so that VM carries 3 authenticated sessions or 4 asymmetric ones at once, over every identity together.
+  its process). A session is admitted for what `pqtlsn_mpc::daemon::session_memory` books for it: what a seat was
+  measured to hold for its shape (its engine, its count and length of requests and, under the response check,
+  every record its response limit lets the check read), 10% over that, and 128 MiB for what a prover can make the
+  link hold (`docs/RUNNING_A_SEAT.md`). The images we ship are sized for the cheapest
+  TDX shape, `c4-standard-2` (2 vCPUs, 7 GB; the shape of our real quotes): a pool of 4 sessions and 5,632 MiB (88
+  places of 64 MiB), the VM's memory less about 1.5 GiB for the kernel, the initrd and the identities' processes
+  (the supervisor's `image` line prints the VM's memory beside the pool). An authenticated session for a short
+  request is booked 1,381 MiB with the response check and a response limit of 3 records (22 places) and 1,484 MiB
+  with a limit of 5 (24), 1,052 MiB without the check; an asymmetric one 610 MiB checked, 532 MiB not. So that VM
+  carries 4 checked authenticated sessions at a limit of 3 records, 3 at a limit of 5, and 4 of any other kind
+  (the pool's cap; by memory 5 unchecked authenticated, 8 to 9 asymmetric), over every identity together. A
+  response limit costs 47 MiB a record past 3 per request (authenticated, 19 asymmetric), so the VM admits no
+  authenticated checked session whose limit passes about 80 records.
+- **One prepared session per VM.** `max_prepared = 1` in `image.toml` lets one place of the pool hold a session a
+  prover prepared before its request (its warm pool), for any prover key against a 22-bit puzzle (each identity's
+  `serve.limits.prepared`: the image lists no prover). It is booked for what it holds until its bind (1,389 to
+  1,444 MiB for an authenticated one, by the request length and response ceiling the prover prepared for), and the
+  pool admits it only while a running session of its size still fits beside it. While it waits the VM gives up one
+  of its 4 running places (two, for a session prepared for 1 KiB requests with a 16 MiB response ceiling: 23
+  places, which leave 65 for checked sessions of 22). Once bound, it is that request's running session.
   In `devnet-mainnet` each identity may take 3 sessions and 4,096 MiB, so one busy cluster leaves the other room
   for an authenticated session.
-- **What consumers see.** One measurement covers every identity of the image: each registers it, and a consumer
-  that lists it accepts each of them, on the cluster where that identity registered. A successor is a new seat
-  address under the same measurement, with its own attestation account; the old seat's record stays (the answers
-  it released stay attested), its key has nothing left to endorse, and its registration lapses two days after its
-  last renewal. Provers and keepers find the current seats as they find any attested seat: the attestation records
-  of the measurement (`getProgramAccounts`, memcmp 0 = `PQSLATT3`, memcmp 88 = the measurement), each checked with
+- **What consumers see.** One image covers every identity of the image: each registers it, and a consumer that
+  lists it (and the platform) accepts each of them, on the cluster where that identity registered. A successor is a
+  new seat address of the same image, with its own attestation account; the answers the old seat released stay
+  attested (each request carries the appraisal `Commit` copied into it), its key has nothing left to endorse, and
+  its record closes with it. Provers and keepers find the current seats as they find any attested seat: the
+  attestation records of the image (`getProgramAccounts`, memcmp 0 = `PQSLATT4`, memcmp 320 = the image, 352 = the
+  platform), each checked with
   `attested_seat` (live, registered now), each naming its seat, its link key hash and its `host:port` hint. A prover
   that reaches an old seat's port finds its successor there, whose link key is not the one the old seat's account
   names, and leaves at the hello.
 - **An image that serves both clusters is not the mainnet image.** The description and both profiles are in the
-  measured initrd, so `devnet-mainnet` has its own measurement, other than `mainnet`'s, and a mainnet consumer that
+  measured initrd, so `devnet-mainnet` has its own image hash, other than `mainnet`'s, and a mainnet consumer that
   lists it accepts a TD that also serves devnet. **The identities share one TD: one kernel and one copy of the seat
   binary, so a flaw in either that one identity's sessions can reach exposes every identity's keys, mainnet's to
   an attacker who only ever spoke to the devnet seat.** And every change to the devnet profile (devnet's program
-  was redeployed at new ids on 2026-12-11; a new devnet provider) is a new image, a new measurement, and a list entry
+  was redeployed at new ids on 2026-12-11; a new devnet provider) is a new image, a new image hash, and an image entry
   every mainnet consumer must add.
 
 What to ship: for mainnet consumers, `mainnet` (one deployment; set its `identities = 2` to run two keys at once
 without a second VM), and devnet on its own VM, a Spot one if cost matters. `devnet-mainnet` serves both from one
-`c4-standard-2` (about $71 a month, against $113 to $142 for two), and its measurement is what mainnet consumers
+`c4-standard-2` (about $71 a month, against $113 to $142 for two), and its image is what mainnet consumers
 then list, with both costs above.
 
 ## The steps
@@ -196,8 +213,9 @@ then list, with both costs above.
    `show` reads the seat and attestation accounts and says whether the seat is attested now (`attested_seat`, the
    check of whoever chooses a seat to ask); `verify` checks
    the quote off-chain with the same checker the program uses (`pqtlsn-attest`).
-4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT3",
-   memcmp 88 = <measurement>)` (`pqtlsn_sol_wire::attest::attestation`: 512 bytes, the measurement at 88). Each attestation names its seat, its `host:port` hint (not attested) and the hash of
+4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT4",
+   memcmp 320 = <image>)` (`pqtlsn_sol_wire::attest::attestation`: 528 bytes, its appraisal at 280, the image at 40
+   and the platform at 72 of it). Each attestation names its seat, its `host:port` hint (not attested) and the hash of
    its link key (attested): whoever answers at the hint proves itself with that key.
 - **A reboot is a new key, and so a new seat**, for every identity. Register again; the supervisor of the new boot
   closes the old seats (those registered with this boot's endpoints before it began) once nothing they endorsed can
@@ -209,7 +227,7 @@ then list, with both costs above.
   if its prover commits it (before the commit-by slot the seat signed), the seat is not paid for it, and after
   its release end the request reopens for another attempt or expires; under the authenticated engine the silence is
   logged against the old seat (`pqtlsn/silent`) and strikes it from that request (`DESIGN.md` §5). Before a restart you plan, stop admitting sessions and wait until the last
-  endorsement's release end (its commit-by slot plus 600 slots) has passed. An unplanned restart (a host's, or the
+  endorsement's release end (its commit-by slot plus `RELEASE_WINDOW_SLOTS`, 1,632 slots) has passed. An unplanned restart (a host's, or the
   cloud's maintenance) does the same to whatever was in flight, and the log names the seat. An identity that
   crashes is not a reboot: its journal is still in the TD's memory, and its successor releases what it owed.
 
@@ -220,7 +238,7 @@ cheapest is **`c4-standard-2`** (2 vCPUs, 7 GB); `c3-standard-4` is the smallest
 and no live migration (`--maintenance-policy TERMINATE`). Zones run out: on 2026-12-10 between 23:25 and 23:52 UTC a
 `c4-standard-2` TDX VM could be created in us-central1-b, us-east4-c, europe-west4-a, europe-west4-b,
 asia-southeast1-a and asia-southeast1-b, and not in us-central1-a/-c/-f, us-east1-b/-c/-d or us-east4-a/-b (resource
-pool exhausted); `c3-standard-4` in us-central1-a and -b. Pick the shape first: it is part of the measurement.
+pool exhausted); `c3-standard-4` in us-central1-a and -b. Pick the shape first: it is part of the platform.
 
     SEAT_DEPLOYMENT=<name> seat/image/build.sh                 # seat/image/target/out/<name>/seat.efi + measure.json
     seat/image/mkdisk.py seat/image/target/out/<name>/seat.efi disk.raw --gpt-only gpt.bin
@@ -241,35 +259,56 @@ of our runs did exactly that and reported another RTMR0 and RTMR1). Boot nothing
 the UKI (a boot option with its own command line, add-ons) is measured too, so the seat no longer matches. A host
 can stop a seat from attesting; it cannot make other code attest as this one.
 
-## The measurement
+## The image and the platform
 
-`MEASUREMENT = SHA-256("pqtlsn/measurement/v2" ‖ MRTD ‖ RTMR0 ‖ RTMR1 ‖ RTMR2 ‖ RTMR3 ‖ MRCONFIGID ‖ MROWNERCONFIG ‖
-TDATTRIBUTES ‖ XFAM)` (version 2, `pqtlsn_attest::binding::measurement`), stored in the attestation account. RTMR3,
-MRCONFIGID, MROWNERCONFIG, TDATTRIBUTES and XFAM are the host's and the firmware's settings, the same for every boot of
-one platform; they are in the measurement so that no setting of them goes unpinned. What each register holds
-was settled on real hardware (next section), from the TD's own event log, which the seat prints at boot (the
-`event_log` line, the ACPI CCEL log; `seat/image/eventlog.py log boot.log --quote quote.bin` replays it into the
-registers and compares them with the quote):
+A seat is measured by two hashes (`pqtlsn_attest::binding`, version 3), both stored in its attestation account and
+copied into every request it commits:
 
-| Register | Holds | Depends on | Known from |
-|---|---|---|---|
-| MRTD | the TD firmware (Google's TDVF build) | the host's firmware build: **two builds were live on 2026-12-10**, and Google changes it without notice | a real boot only |
-| RTMR0 | the firmware's configuration, the Secure Boot variables (PK, KEK, db, dbx), the ACPI tables, the UEFI boot variables | the machine type (ACPI: vCPUs, memory) and the firmware build; **not** the zone, nor the image | a real boot only |
-| RTMR1 | "Calling EFI Application", the GPT of the boot disk, the UKI's and the kernel's Authenticode, ExitBootServices | the disk (`mkdisk.py`) and the image | `eventlog.py rtmr1`, from the image and any one reference log |
-| RTMR2 | systemd-stub's measurements of the UKI's sections (`.linux`, `.cmdline`, `.initrd`, `.uname`, `.sbat`) | the image only | `measure.py` ("TD with vTPM" model) |
-| RTMR3, MRCONFIGID, MROWNERCONFIG, TDATTRIBUTES, XFAM | what runs after boot may extend (the seat extends nothing), and the host's launch settings (a debug TD is a TDATTRIBUTES bit; XFAM follows the processors) | the platform | a real boot only |
+- `IMAGE = SHA-256("pqtlsn/image/v3" ‖ RTMR1 ‖ RTMR2 ‖ RTMR3 ‖ MRCONFIGID ‖ MROWNERCONFIG)`: everything the image's build
+  fixes. It is the same on every platform, and it is computed from the build alone (`measure.py`, `eventlog.py
+  rtmr1`). RTMR3 is zero because the seat extends nothing after boot, and MRCONFIGID and MROWNERCONFIG are zero
+  because a seat is launched without them: a TD that extended RTMR3, or was launched with either set, is another image.
+- `PLATFORM = SHA-256("pqtlsn/platform/v3" ‖ MRTD ‖ RTMR0 ‖ TDATTRIBUTES ‖ XFAM)`: the firmware, the VM's
+  configuration and ACPI tables, and the host's TD settings. Only a boot shows it.
 
-So a consumer pins a **list**: one measurement per (firmware build, machine type) for each image. The image's part is
-computed from the file; the platform's part (MRTD, RTMR0) is published from real boots, with the quote and the
-event log as evidence (`seat/image/gcp-2026-12-10/`). `eventlog.py predict <reference quote> <reference log> gpt.bin
-measure.json` prints the measurement a new image will report on the platform of a reference boot, so a new release's
-list is computed without booting it; one boot of the release then confirms it.
+A consumer accepts a seat iff its image is on its list of images **and** its platform is on its list of platforms
+**and** Intel's appraisal of the machine meets its floors. Lists grow as images + platforms: a release adds one image
+entry for every platform, and a firmware roll adds one platform entry for every image.
 
-**When Google rolls its firmware** (a new MRTD and RTMR0), seats booted on the new build report a measurement no
-consumer lists yet. The order that keeps seats serving: boot one seat on the new build, publish its quote and event
-log and the new list entry, consumers add the entry, and only then do operators reboot their seats (a running seat
-keeps its attestation; only a reboot measures again). A consumer that pins only today's entry stops accepting new
-seats on the day of a roll, never accepts a wrong one.
+**What a platform entry vouches for.** That a genuine Intel TDX module ran a TD whose firmware is that MRTD (Google's
+TDVF build, by Google's endorsement), configured and given the ACPI tables that RTMR0 records (the cloud's ordinary
+ones for that machine type), with those TD attributes and that XFAM. There is no "any platform": MRTD is the firmware,
+and the firmware itself extends RTMR1 and RTMR2 while it boots, so with any MRTD a host's own firmware writes our
+image's values while booting other code, and the image pin proves nothing; RTMR0 (the host's ACPI tables, whose AML
+runs in the guest kernel) would be unpinned too. Intel's TCB floors cover the TDX module, the CPU's microcode and the
+quoting enclave, never the firmware: "any platform with TCB floors" is any TD the host wants to run.
+
+What each register holds was settled on real hardware (below), from the TD's own event log, which the seat prints at
+boot (the `event_log` line, the ACPI CCEL log; `seat/image/eventlog.py log boot.log --quote quote.bin` replays it
+into the registers and compares them with the quote):
+
+| Register | Holds | Depends on | In | Known from |
+|---|---|---|---|---|
+| MRTD | the TD firmware (Google's TDVF build) | the host's firmware build: **two builds were live on 2026-12-10**, and Google changes it without notice | platform | a real boot only |
+| RTMR0 | the firmware's configuration, the Secure Boot variables (PK, KEK, db, dbx), the ACPI tables, the UEFI boot variables | the machine type (ACPI: vCPUs, memory) and the firmware build; **not** the zone, nor the image | platform | a real boot only |
+| TDATTRIBUTES, XFAM | the host's launch settings (a debug TD is a TDATTRIBUTES bit, refused by the checker; XFAM follows the processors) | the host | platform | a real boot only |
+| RTMR1 | "Calling EFI Application", the GPT of the boot disk, the UKI's and the kernel's Authenticode, ExitBootServices | the disk (`mkdisk.py`) and the image; the firmware's four fixed events were equal on both builds seen | image | `eventlog.py rtmr1`, from the image and any one reference log |
+| RTMR2 | systemd-stub's measurements of the UKI's sections (`.linux`, `.cmdline`, `.initrd`, `.uname`, `.sbat`) | the image only | image | `measure.py` ("TD with vTPM" model) |
+| RTMR3, MRCONFIGID, MROWNERCONFIG | what runs after boot may extend (the seat extends nothing), and two values a launcher may set (a seat is launched without them) | nothing: zero | image | the image |
+
+`seat/image/RELEASES.json` publishes both kinds of entry, each with what checks it ("Rebuild the image and compare"):
+an image entry is checked by rebuilding its commit; a platform entry by its evidence, the Intel-signed quote of one
+boot, the event log that replays to it, Intel's collateral for the machine at the time named, and Google's launch
+endorsement of the MRTD. `eventlog.py predict <reference quote> <reference log> gpt.bin measure.json` prints the image
+and platform hashes a new image reports on the platform of a reference boot; with the split, a new release's image
+hash is the same on every listed platform, and one boot of the release confirms it.
+
+**When Google rolls its firmware** (a new MRTD and RTMR0), seats booted on the new build report a platform no
+consumer lists yet. The order that keeps seats serving: boot one seat on the new build, publish its platform entry
+with its evidence, consumers add the platform (one entry, whatever images they list: `pqtlsn-sol measurements
+follow`), and only then do operators reboot their seats (a running seat keeps its attestation; only a reboot
+measures again). A consumer that lists only today's platforms stops accepting new seats on the day of a roll, and
+never accepts a wrong one.
 
 ## What the operator can and cannot do
 
@@ -279,14 +318,14 @@ seats on the day of a roll, never accepts a wrong one.
 | hand it an old disk or journal | do anything with it: there is nothing on disk, and a key never outlives the boot that made it |
 | intercept its RPC traffic | be believed without a certificate for the provider's name under the roots pinned in the image |
 | close the seat, collect its fees, change its endpoint hint (the owner key) | make the seat sign for anything else, or move its attestation to another key |
-| boot other code, another command line, extra files on the ESP, a debug TD, another machine type | make any of them attest as this image: each reports another measurement or is refused (`seat/image/e2e`, cases `cmdline`, `esp`, `debug`, `measurement`) |
+| boot other code, another command line, extra files on the ESP, a debug TD, another machine type | make any of them attest as this image on a listed platform: each reports another image or platform, or is refused (`seat/image/e2e`, cases `cmdline`, `esp`, `debug`, `measurement`) |
 
 ### The seat's view of the chain
 
 The seat reads the chain from the one RPC provider its image names; the public mainnet seat names Helius
 (`mainnet.helius-rpc.com`), under Let's Encrypt's two ISRG roots, so a host on its network path is believed only with
 a certificate for that name from those roots. If the provider changes certificate authority, the seat can no longer
-read the chain and stops serving until a new image (a new measurement) pins the new roots.
+read the chain and stops serving until a new image (a new image hash) pins the new roots.
 
 ## The operator's procedures
 
@@ -304,14 +343,14 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
    expiry) and for a 5,000-lamport fee per release, plus the priority fee the
    image sets.
 3. Post collateral for your platform if it is missing or old (next procedure).
-4. Create the instance with the machine type the measurement names and the metadata attribute `pqtlsn-host` holding
+4. Create the instance with a machine type a published platform names and the metadata attribute `pqtlsn-host` holding
    the JSON above, and open each identity's port in the firewall. Read the serial console: the supervisor's `image`
    (`pool_fits` should say `yes`) and `identity_started`, then for each identity `chain_view`, `keys`, `host_input`
    (it shows addresses and whether a key was given, never a key), `clock`, `quote`, `event_log`, `seat`,
    `registered`.
-5. Check from another machine: `pqtlsn-sol seat attest show <the seat>`, and that the
-   measurement on the `quote` line is on the published list. If it is not, the cloud's firmware has changed: do "a
-   firmware roll" before anything else.
+5. Check from another machine: `pqtlsn-sol seat attest show <the seat>`, and that the image and the platform on the
+   `quote` line are published (`pqtlsn-sol measurements check`). If the platform is not, the cloud's firmware has
+   changed: do "a firmware roll" before anything else.
 6. `register_refused` repeats every 20 s with the program's reason until the cause is fixed (collateral missing or
    older than the program accepts; a TCB status worse than accepted; a payer without funds).
 
@@ -347,45 +386,56 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 ### A firmware roll by the cloud
 
 Google changes the TD firmware without notice. MRTD names the firmware build and RTMR0 the machine type under it, so
-a roll gives every seat that **boots** afterwards a measurement no consumer lists. On 2026-12-10 two builds were live
+a roll gives every seat that **boots** afterwards a platform no consumer lists. On 2026-12-10 two builds were live
 at once for one machine type, in different zones. A running seat keeps its registers; but TDX VMs cannot be
 live-migrated, so host maintenance stops and restarts the instance, and a restart is a new boot, a new key, a new
 seat, and possibly the new firmware.
 
-- **One fixed machine type and zone per seat**, named in each list entry: `<deployment>/<machine type>/<first 8
-  hex digits of MRTD>`. Do not resize; another shape is another measurement.
-- **Watch.** Weekly, and before any restart you plan, boot a second instance of the same image, machine type and
-  zone for a few minutes with a throwaway owner key and read its `quote` line. If its measurement is listed, nothing
-  has changed.
-- **If it is new**, publish before any production seat restarts: add an entry to `seat/image/RELEASES.json` with
-  the registers, and beside it the evidence: the quote, the event log (`eventlog.py log serial.log --quote
-  quote.bin` must replay to the quote's RTMR0..2), and Google's signed launch endorsement for the MRTD
+- **One fixed machine type per seat**, named in each platform entry: `<machine type>/<first 8 hex digits of
+  MRTD>`. Do not resize; another shape is another platform.
+- **Watch.** Weekly, and before any restart you plan, boot a second instance of the same image and machine type for a
+  few minutes with a throwaway owner key and read its `quote` line. If its platform is published, nothing has
+  changed.
+- **If it is new**, publish before any production seat restarts: add one platform entry to
+  `seat/image/RELEASES.json` (whatever images are listed), its registers and platform hash, and beside it the evidence
+  under `seat/image/gcp-<date>/`: the quote; the event log (it must replay to the quote's RTMR0 to RTMR3); Intel's
+  collateral for the machine's FMSPC (`pqtlsn-sol seat attest collateral fetch --quote quote.bin --out
+  collateral.json`) and the Unix time the entry is checked at (`checked_at`, within 7 days of the collateral's
+  issue); and Google's signed launch endorsement for the MRTD
   (`https://storage.googleapis.com/gce_tcb_integrity/ovmf_x64_csm/tdx/<MRTD hex>.binarypb`, verified with Google's
-  `gce-tcb-verifier` under `GCE-cc-tcb-root_1.crt`), which shows the MRTD is a firmware Google built, for that RAM
-  size. An MRTD with no endorsement is not added.
-- **Consumers add the entry** to their own list (a transaction by each consumer's authority; nobody can do it for
-  them; for the example consumer, `pqtlsn-sol consumer set-attested` with the old and the new measurement as
-  `--measurement` (repeated) and every other flag given again: it replaces the whole policy, and a flag left out takes its
-  default). Until a consumer has, it does not accept seats on the new firmware: they go unused, never wrongly accepted.
-- **An unplanned restart onto unlisted firmware** therefore takes the public seat out of use for each consumer until
-  that consumer adds the entry. Publish the entry the same day; say on the page that the seat is waiting.
+  `gce-tcb-verifier` under `GCE-cc-tcb-root_1.crt`), which shows the MRTD is a firmware Google built. An MRTD with no
+  endorsement is not added. `python3 seat/image/releases.py lint` checks the entry from its evidence (Intel's
+  signature chain over the quote, the log replay, the collateral's FMSPC and dates, the endorsement naming the MRTD);
+  `pqtlsn-sol measurements check` checks it again in Rust, Intel's full verification of the quote against the
+  collateral at `checked_at` included.
+- **Consumers add the platform** to their own lists: a transaction by each application's authority; nobody can do
+  it for them. `pqtlsn-sol measurements follow --deployment <name>` reads `RELEASES.json`, checks every entry from
+  its evidence itself, and for every application your keypair administers (the example consumer's policy, your
+  sentry) prints the new images and platforms; with `--send` it sends one transaction for each, everything else the
+  application holds kept. Lists fixed at creation (a lockfile attestation, an escrow bet, a feeds tally or
+  sponsorship) are reported, not touched: a new one takes the new platform. Until a consumer has acted, it does not
+  accept seats on the new firmware: they go unused, never wrongly accepted.
+- **An unplanned restart onto an unlisted platform** therefore takes the public seat out of use for each consumer
+  until that consumer adds the platform. Publish the entry the same day; say on the page that the seat is waiting.
 
 ### Disclosure day
 
 When a break of TDX, of this image, or of a firmware build becomes public, **nobody can halt admission**: the
-program has no registry and no key that removes a measurement, by design. The lever is each consumer's own list.
+program has no registry and no key that removes an image or a platform, by design. The lever is each consumer's own
+lists.
 
-- **A consumer** drops the affected measurements from its list, or raises its floor: require `UpToDate`, a later
-  least TCB date or evaluation number (once Intel has published the fixed level), the advisory's number refused.
-  It is one transaction by the consumer's authority (for the example consumer, `pqtlsn-sol
-  consumer set-attested` with `--measurement`, `--up-to-date-only`, `--min-tcb-date`, `--min-tcb-eval`,
-  `--refuse-advisory`; the whole policy is replaced, so give every flag again). The list and the floors judge the
-  answers a seat already released as well as new ones: they are the only thing that refuses a past answer. A
-  consumer that cannot move quickly should not accept seats by measurement alone.
+- **A consumer** drops the affected images or platforms from its lists, or raises its floor: require `UpToDate`, a
+  later least TCB date or evaluation number (once Intel has published the fixed level), the advisory's number
+  refused. It is one transaction by the consumer's authority: `pqtlsn-sol measurements follow --send` once the
+  entries are marked withdrawn, or for the example consumer `pqtlsn-sol consumer set-attested` with `--image`,
+  `--platform`, `--up-to-date-only`, `--min-tcb-date`, `--min-tcb-eval`, `--refuse-advisory` (the whole policy is
+  replaced, so give every flag again); the sentry and the apps' CLIs take `--min-tcb-date` and `--min-tcb-eval` too.
+  The lists and the floors judge the answers a seat already released as well as new ones: they are the only thing
+  that refuses a past answer. A consumer that cannot move quickly should not accept seats by image alone.
 - **We** mark the entries `withdrawn` in `seat/image/RELEASES.json` with the date and the reason, publish a
   security advisory on the repository, and put the same sentence at the top of the page (`sol/prove/`). Those three
   places are where a consumer looks. We expire our own seat (`pqtlsn-sol seat expire`), which stops it from
-  releasing anything more; other operators' seats under the same measurement are theirs to stop. Expiring a seat
+  releasing anything more; other operators' seats of the same image are theirs to stop. Expiring a seat
   does not un-accept the answers it already released: an answer is attested by its commitment, and afterwards only
   a consumer's own list and floors refuse it.
 - **An attestation lapses by itself two days after its last registration**, and a registration needs collateral at
@@ -398,17 +448,19 @@ program has no registry and no key that removes a measurement, by design. The le
 While the TD runs, the supervisor closes every seat an identity leaves behind (a spent key, a key near its expiry,
 a crash) and, at boot, those of the previous boot (registered with one of this boot's endpoints before it began;
 with no endpoint hint it cannot tell boots apart and leaves them to you): each once no request committed with it is
-still inside its release window, `CloseSeat` signed by the owner's keypair from the host's input (`seat_closed` on
-the console, its rent back to the owner). With the owner's address only, it prints `seat_close_outside` with the
-command for you to run. When you stop an instance for good, its keys are gone with its memory, and nothing can sign
+still inside its release window, `CloseSeat` signed by the owner's keypair from the host's input, and the seat's
+attestation record's `CloseAttestation` in the same transaction (`seat_closed` on the console, both rents back to
+the owner). With the owner's address only, it prints `seat_close_outside` with the command for you to run, and
+closes the record (no signature needed) once the seat is gone. When you stop an instance for good, its keys are gone with its memory, and nothing can sign
 as any of its seats again; with each deployment's owner key, for every seat the console's `seat` lines name that is
 not closed yet, `pqtlsn-sol seat expire <seat>` (if it should end before its expiry slot) and
-`pqtlsn-sol seat close <seat>`. Retiring a seat does not touch the answers it gave: a consumer that accepts by
-measurement reads the request and the seat's attestation account, which stays, and takes them as before. Closing
-returns the seat account's whole rent (847,175 lamports at mainnet's rent). What stays for good: the key record (it is what stops a key from ever being
-registered twice, and so a closed seat's address from naming a seat again) and the attestation account, which has
-no close instruction: about 2.00 million lamports per retired seat at mainnet's rent on 2026-12-10 (key record
-350,200, attestation 1,648,000). Delete the instance, its disk and the
+`pqtlsn-sol seat close <seat>`, which closes its attestation record in the same transaction. Retiring a seat does
+not touch the answers it gave: a consumer that accepts by image reads the appraisal `Commit` copied into each
+request, and takes them as before. Closing returns the seat account's whole rent (847,175 lamports at mainnet's rent)
+and the record's (1,689,200). A record whose seat expired, or was closed without it, is closed by anyone with
+`pqtlsn-sol seat attest close <seat>`, its rent to the payer it names. What stays for good is the key record (350,200
+lamports: it is what stops a key from ever being registered twice, and so a closed seat's address from naming a seat
+again). Delete the instance, its disk and the
 `pqtlsn-host` metadata, and stop funding the payer.
 
 ## Rebuild the image and compare
@@ -419,13 +471,23 @@ No cloud account is needed to check that a published image is this source:
     seat/image/verify.sh <deployment> <commit>
 
 on any x86_64 Linux machine with `git`, `python3`, `curl`, `ar`, `tar`, `xz` and `rustup`. It builds the image from
-that commit's export and nothing else (`build.sh`), and compares `seat.efi`'s SHA-256 and the image's own registers
-with the entry of `seat/image/RELEASES.json` for that deployment and commit. `RELEASES.json` is the history: every
-released image with its commit, its `seat.efi` hash, RTMR1 and RTMR2 (which the image and its disk determine), and
-one entry per (machine type, firmware build) with MRTD, RTMR0, the measurement, the date first seen, and the files
-of evidence. What a rebuild cannot give is MRTD and RTMR0: they are Google's firmware and its description of the
-machine. For those the evidence is the Intel-signed quote, the event log that replays to it, and Google's launch
-endorsement.
+that commit's export and nothing else (`build.sh`), and compares `seat.efi`'s SHA-256, RTMR2, and RTMR1 (from the
+build's own GPT and the firmware events of every listed platform's event log) with the image entry of
+`seat/image/RELEASES.json` for that deployment and commit, and prints the image hash. `RELEASES.json` (format 3) is
+the history, in two lists:
+
+- **images**: every released image with its deployment, commit and date, its `seat.efi` hash, its RTMR1, RTMR2, RTMR3,
+  MRCONFIGID and MROWNERCONFIG, its image hash, and the quotes of boots of it, if any (`seen`);
+- **platforms**: every (machine type, firmware build) seen, with MRTD, RTMR0, TDATTRIBUTES, XFAM, the platform hash,
+  the date first seen, and its evidence (quote, event log, Intel's collateral and the time it is checked at, Google's
+  launch endorsement).
+
+An entry is marked `withdrawn` (a date and a reason) when it must no longer be accepted. What a rebuild cannot give
+is a platform: it is Google's firmware and its description of the machine. For those the evidence is the
+Intel-signed quote, the event log that replays to it, and Google's launch endorsement, and nobody needs to sign the
+file for a platform entry to be believed: `releases.py lint` and `pqtlsn-sol measurements check` check every entry
+from its evidence. The one statement the file makes that its evidence cannot is "this commit is a release", which is
+the repository's.
 
 ## What it costs, and what it earns (2026-12-10)
 
@@ -443,7 +505,7 @@ surcharge, "applies to Intel TDX VM instances on the C3 machine series"); base p
 updated 2026-12-06. Add a 10 GB balanced boot disk (about $1/month) and egress.
 
 On Solana: the seat, its key record and the attestation account cost rent, of which closing the seat returns
-the seat account's ("Retiring a seat"); each release and settlement costs a transaction fee. Posting collateral costs rent for the held items
+the seat account's and the attestation account's ("Retiring a seat"); each release and settlement costs a transaction fee. Posting collateral costs rent for the held items
 (once per item; replacements reuse the account) and fees.
 
 **Earnings.** The seat fee of each request it releases (but a NO_ANSWER of a request without the response check,
@@ -459,12 +521,12 @@ certificate itself checked under Intel's root key, which is a constant of the pr
 on Intel's revocation lists as posted; the quoting enclave against Intel's QE identity; the platform's and the TDX
 module's TCB level against Intel's TCB info, with the status and its date recorded; that the TD is not a debug TD;
 that the quote binds this program, this cluster, this seat's key, its link key and a slot hash the cluster still
-holds; that the collateral is recent. It records the measurement; it does not judge it.
+holds; that the collateral is recent. It records the image and the platform; it does not judge them.
 
 **What a consumer program checks when it accepts an answer** (`sol/consumer/src/attested.rs`,
-`pqtlsn_sol_wire::attest::attested_answer`): that the request was released, that the attestation account is the
-record of the request's seat, made under Intel's root, and its own policy: the measurements it lists, the TCB status
-and least TCB date it wants. It reads no seat account and no clock, because the program already made sure of the
+`pqtlsn_sol_wire::attest::attested_answer`): that the request was released, that the appraisal `Commit` copied into
+it from its seat's record was made under Intel's root, and its own policy: the images and platforms it lists, the
+TCB status and least TCB date it wants. It reads no record, no seat account and no clock, because the program already made sure of the
 rest when the commitment landed: a seat is attested only if it never rotated and its key never endorsed a
 commitment before, an attested seat never rotates, its endorsement is taken at `Commit` only while a registration
 of it counts, and nobody, its owner included, makes its record name another TD. So the answer
@@ -474,8 +536,9 @@ instead that it is attested now (`attested_seat`).
 **What nobody checks on-chain:** that the measured image is right; where the machine is or who can touch it; that
 the RPC provider tells the seat the truth; that Intel's keys, firmware and judgement are sound.
 
-So an accepted answer says: *Intel said, at most two days before this answer was committed, that a platform it
-considered current ran this measured image, which made the key that endorsed the statement and its records.* It is
+So an accepted answer says: *Intel said, at most two days before this answer was committed, that a machine it
+considered current ran this image on this platform, and the image made the key that endorsed the statement and its
+records.* It is
 a fact about the commitment, so it does not expire and the seat's owner cannot take it back. Read these beside it:
 
 - **Admission is classical.** It rests on Intel's ECDSA P-256 signatures. P-256 is not post-quantum, and it is below
@@ -488,14 +551,15 @@ a fact about the commitment, so it does not expire and the seat's owner cannot t
   2025) broke TDX and SEV-SNP memory protection and extracted attestation keys with hardware costing under a
   thousand dollars; a quote made with an extracted key verifies as `UpToDate`. Intel treats this as out of scope.
   Attestation says what runs, not where or in whose hands. **A consumer should pin where a seat runs** as well as
-  what it runs: accept only measurements whose MRTD is a cloud's endorsed firmware (the list says which), and know
+  what it runs: accept only platforms whose MRTD is a cloud's endorsed firmware (every published platform entry
+  carries the endorsement), and know
   that this still trusts the cloud's staff and the cloud's word that the machine is theirs. Anyone with a TDX
   machine on a bench and an interposer can be "a seat running this image" that signs what it likes. The program
   cannot tell, and this design has no registry that could.
-- **For a seat accepted by measurement alone, the TEE is the whole answer to whether that seat leaks or withholds
-  its share.** The MPC protocol protects the prover's secrets from the seat and the transcript's truth from the
-  prover; it does not make a seat honest. A named seat answers with its operator's name. A seat accepted only for
-  its measurement answers with TDX, the image, the cloud, and nothing else. This is an option a consumer chooses,
+- **For a seat accepted by image alone, the TEE is the whole answer to whether that seat leaks or withholds its
+  share.** The MPC protocol protects the prover's secrets from the seat and the transcript's truth from the prover;
+  it does not make a seat honest. A named seat answers with its operator's name. A seat accepted only for its image
+  and platform answers with TDX, the image, the cloud's firmware, and nothing else. This is an option a consumer chooses,
   stronger than one operator's word and weaker than cryptographic soundness.
 - **You trust Intel**, who signs every link and judges every TCB status, and **the cloud's firmware** (MRTD), which
   measures everything after it. Intel's default TCB data can trail its newest by a year.
@@ -507,7 +571,7 @@ a fact about the commitment, so it does not expire and the seat's owner cannot t
   releases for two days on one registration; collateral may be 7 days old. A revocation Intel published and nobody
   posted is not seen until the older collateral ages out. And an answer released before a break was known stays
   attested afterwards: a consumer's list and floors are what refuse it.
-- **A measurement pins bugs as faithfully as code**, and names configuration as well as code. It means something
+- **An image hash pins bugs as faithfully as code**, and names configuration as well as code. It means something
   only because others can rebuild the image to the same hash ("Rebuild the image and compare").
 - **It does not make one operator into many.** Two attested seats in one cloud account are one cloud account, and
   every TDX seat anywhere shares one vendor.
@@ -551,7 +615,7 @@ transaction's budget (about 43 million CU per signature in a program), so no sea
 
 `--features attest-test-root` builds the program with a **test** root in place of Intel's. Its private key is in this
 repository, so a seat it accepts proves the plumbing, never a TEE. Such a build serves attested seats at one program
-id named when it was built, records the test root in every attestation it writes (`attestation.ROOT`), and every
+id named when it was built, records the test root in every attestation it writes (`appraisal.ROOT`), and every
 consumer names the root it accepts (`attested_answer(..., &INTEL_ROOT)`), so its records can never be read as Intel's
 (`sol/DEPLOY.md`). It is how the whole flow runs end to end without TDX hardware: `seat/image/e2e/`.
 
@@ -561,17 +625,22 @@ A seat image built from this tree booted on Google Cloud TDX VMs, took real Inte
 over its own keys, and printed its event log. The image: `seat/image/build.sh` (release variant) with
 `rootfs/etc/pqtlsn-seat.json` (the configuration file of the time) set to devnet (program `6XuB9Bsd…d55u`, genesis `EtWTRABZ…rZBG`, endpoints
 `api.devnet.solana.com` and `api.devnet.sonic.game`), `seat.efi` `d6a920bf20162fff4001e89b0f85cdc793bfc1577195451e2dff64d98d818344`
-(its `measure.json` is in `seat/image/gcp-2026-12-10/`). It was a test of the platform, not a release: the
-release's image differs (its configuration and daemon), so its list is computed with `eventlog.py predict` from the
-evidence below and confirmed by its first boot.
+(its `measure.json` is in `seat/image/gcp-2026-12-10/`). It was a test of the platforms, not a release: its image
+is not published, and the platforms it booted on are (`RELEASES.json`'s platform entries carry these quotes as their
+evidence).
 
-| Machine type | Zones booted | MRTD | RTMR0 | Measurement of this image (version 2, from its quote) |
-|---|---|---|---|---|
-| c3-standard-4 | us-central1-a, us-central1-b | `f21e6b48…31e5d3` | `48ab35e1…2f9693` | `4ec337ff…e0d90d0` |
-| c4-standard-2 | us-central1-b, europe-west4-a, asia-southeast1-a | `f21e6b48…31e5d3` | `f02b427b…30eea4` | `c126c725…4bd8eb8` |
-| c4-standard-2 | us-east4-c, europe-west4-b | `8fd75eca…8912c5` (another TDVF build) | `d694f969…f1ed3b` | `3f64400d…56cd137` |
+| Machine type | Zones booted | MRTD | RTMR0 | Platform (from its quote) | Image (from its quote) |
+|---|---|---|---|---|---|
+| c3-standard-4 | us-central1-a, us-central1-b | `f21e6b48…31e5d3` | `48ab35e1…2f9693` | `c650051e…15be6542` | `34d86d70…57831145` |
+| c4-standard-2 | us-central1-b, europe-west4-a, asia-southeast1-a | `f21e6b48…31e5d3` | `f02b427b…30eea4` | `4b804665…340979c4` | `34d86d70…57831145` |
+| c4-standard-2 | us-east4-c, europe-west4-b | `8fd75eca…8912c5` (another TDVF build) | `d694f969…f1ed3b` | `4b2fa09f…5b813ff22e` | `34d86d70…57831145` |
 
-On these quotes RTMR3, MRCONFIGID and MROWNERCONFIG are zero; TDATTRIBUTES and XFAM are in the quote files.
+One image on three platforms: the image hash is the same on each (`sol/attest/tests/real_quotes.rs`,
+`gcp_quotes_split_into_image_and_platform`). On these quotes RTMR3, MRCONFIGID and MROWNERCONFIG are zero;
+TDATTRIBUTES (`0000001000000000`, SEPT_VE_DISABLE only) and XFAM (`e702060000000000`) are equal on all three. On
+2026-12-12 every one of them passes Intel's verification against Intel's collateral of that day (`early`, evaluation
+22: `UpToDate`, TCB date 2026-08-12; `seat/image/gcp-2026-12-12/`), and Google's launch endorsements of both MRTDs
+name them.
 
 Full values: the quotes and event logs in `seat/image/gcp-2026-12-10/`
 (`eventlog.py log <file>.ccel --quote <file>.quote`). In every boot RTMR1 was `be43d874…7474cdc`, which
@@ -591,7 +660,7 @@ What was checked with those quotes:
   collateral fetched from PCS that hour (both CAs, both CRLs, the QE identity, and the 7,798-byte TCB info through
   the buffer: 3 writes and 12 verifying transactions, 10.66M CU), then registered in one 3,579-byte transaction at
   59,865 CU. The attestation account holds status `UpToDate`, FMSPC `00806f050000`, TCB date 2025-08-13, Intel's
-  root, and the seat's key, link-key hash, measurement (`94da64a1…`, version 1, as the program then defined it) and quote digest exactly as the seat printed
+  root, and the seat's key, link-key hash, measurement (`94da64a1…`, version 1, the one hash of all registers the program then recorded) and quote digest exactly as the seat printed
   them. The same quote offered for another key was refused before any transaction (the binding).
 - **The seat's own chain view inside the TD**: it read devnet over TLS (X25519MLKEM768) from inside, checked the
   genesis, and its clock guard saw 1 s of skew against chain time.
@@ -605,22 +674,19 @@ ISRG Root X1 and X2 pinned, the key from the host), `seat.efi` `42b60edd…6512c
 providers), `seat.efi` `a987aca1…7d84867`. A second build of `devnet` by `verify.sh` (a fresh clone at the commit, a
 cold Cargo target, another path, hours later) gave the same `seat.efi`.
 
-Before any boot, `eventlog.py predict` gave each image's measurement on the three platforms above from their
-quotes and event logs:
-
-| Platform | `devnet` | `devnet-public` |
-|---|---|---|
-| c4-standard-2, MRTD `f21e6b48…` | `8e988dac…a5594210` | `b5efe134…7fb86b55` |
-| c3-standard-4, MRTD `f21e6b48…` | `61b0320e…31912cc0` | `25493ca9…b462a635` |
-| c4-standard-2, MRTD `8fd75eca…` | `4ec21916…053fb746` | `1199cc70…1c795baf` |
+Before any boot, `measure.py` and `eventlog.py rtmr1` (from `mkdisk.py`'s GPT and the firmware events of the
+logs above) gave each image's registers, so its image hash: `devnet` `e093b1b8…cc2580e5`, `devnet-public`
+`6f96088c…7db674c8`, the same on all three platforms above.
 
 Then `devnet-public` booted on a c4-standard-2 TDX VM in europe-west4-a from a disk `mkdisk.py` made, with a
-throwaway owner address and fee payer as its host input, and quoted `b5efe134…7fb86b55`, the predicted value.
-Its event log replays to the quote's RTMR0 to RTMR3, and Google's launch endorsement for its MRTD verifies under
-`GCE-cc-tcb-root_1` (`gcetcbendorsement verify`) and names that MRTD. The quote and log are in
-`seat/image/gcp-2026-12-11/`, and the platform is the first in `RELEASES.json`. The `devnet` image was not booted on
-hardware: it reads the chain only with an RPC key, and none was at hand. Its measurement is the prediction above,
-made the same way as the one this boot confirmed.
+throwaway owner address and fee payer as its host input, and quoted image `6f96088c…7db674c8` on platform
+`4b804665…340979c4`: the predicted image, on the platform the 2026-12-10 boot of another image had shown (RTMR0
+`f02b427b…` both times: RTMR0 does not depend on the image). Its event log replays to the quote's RTMR0 to RTMR3, and
+Google's launch endorsement for its MRTD verifies under `GCE-cc-tcb-root_1` (`gcetcbendorsement verify`) and names
+that MRTD. The quote and log are in `seat/image/gcp-2026-12-11/`; the quote is the `devnet-public` image entry's
+`seen` boot and the evidence of the platform `c4-standard-2/f21e6b48` in `RELEASES.json`. The `devnet` image was not
+booted on hardware: it reads the chain only with an RPC key, and none was at hand. Its image hash is computed from its
+build, as `devnet-public`'s was before its boot confirmed it.
 
 A disk from `mkdisk.py` as it was before this run did not boot. Its FAT32 had 32,768 clusters, fewer than FAT32's
 minimum of 65,525, so TDVF read it as FAT16 and found no `BOOTX64.EFI`. `mkdisk.py` now uses one sector per cluster

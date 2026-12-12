@@ -66,6 +66,11 @@ pub struct CreateArgs {
     /// A request any prover may answer (the default is self-proving: you are its prover).
     #[arg(long)]
     pub pool: bool,
+    /// Seal the answer to this recipient (a Solana address): the pad is sealed to its key, the
+    /// program never reads the response, and only the recipient reads it (`pqtlsn-sol unseal`).
+    /// Self-proving only.
+    #[arg(long, value_parser = |s: &str| crate::net::addr("--sealed-to", s), conflicts_with = "pool")]
+    pub sealed_to: Option<[u8; 32]>,
     /// The prover's fee, DREGG (a pool request; default the stock prover floor for this request:
     /// 69, 80 under the check, plus 4.2 a started KiB of template, and the batch and response terms).
     #[arg(long, value_parser = crate::out::parse_dregg)]
@@ -202,10 +207,14 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
         check: a.check.map(Check::policy),
         spki_sha256: None,
         template: None,
+        sealed_to: a.sealed_to,
     };
-    // Before anything is signed, as `ask` does: the template is one the seats take, and the user
-    // agreed that the response is published.
+    // Before anything is signed, as `ask` does: the template is one the seats take, a sealed
+    // request's recipient is a key, and the user agreed to who reads the response.
     q.template()?;
+    if let Some(r) = &q.sealed_to {
+        crate::answer::check_sealed_to(r, a.pool)?;
+    }
     // A seat this profile has no address for may be a tab, which dials one prover: of a pool
     // request, its first listed prover.
     let tabs: Vec<String> = seats.iter().filter(|s| !crate::answer::has_way(ctx, s)).map(b58).collect();
@@ -223,7 +232,7 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
             (false, _) => out.note(crate::answer::tab_route(&tabs[0], false)),
         }
     }
-    ctx.confirm(crate::answer::PUBLIC_RESPONSE)?;
+    ctx.confirm(q.confirmation())?;
     let made = crate::answer::create(ctx, &q, out)?;
     let fees = if a.pool {
         format!("prover {} DREGG, seat {} DREGG", dregg(made.prover_fee), dregg(made.seat_fee))
