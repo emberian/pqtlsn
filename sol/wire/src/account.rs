@@ -1796,7 +1796,11 @@ mod tests {
         // Which check bytes exist is the table's (`crate::policy::request`).
         use crate::policy::{request, Request};
         for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
-            assert_eq!(Request::of(MODE_SELF, c, PAY_ON_ANSWER, ENGINES_ANY, ANSWER_PUBLIC, SUITE_CHACHA20_POLY1305).map(|r| request(&r)), verdict, "check {c}");
+            assert_eq!(
+                Request::of(MODE_SELF, c, PAY_ON_ANSWER, ENGINES_ANY, ANSWER_PUBLIC, SUITE_CHACHA20_POLY1305).map(|r| request(&r)),
+                verdict,
+                "check {c}"
+            );
         }
         // A new state, after every state a reader knew.
         const { assert!(FAULTED > EXPIRED) };

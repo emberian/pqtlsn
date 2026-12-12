@@ -219,9 +219,14 @@ impl Asked {
     #[must_use]
     pub const fn of_terms(c: &crate::ix::CreateRequest<'_>, template_len: usize) -> Option<Self> {
         match c.limits() {
-            Some((max_records, max_bytes)) => {
-                Some(Self { template_len, checked: c.check & request::CHECK_TAGS != 0, requests: c.n_requests, max_records, max_bytes, suite: c.suite })
-            }
+            Some((max_records, max_bytes)) => Some(Self {
+                template_len,
+                checked: c.check & request::CHECK_TAGS != 0,
+                requests: c.n_requests,
+                max_records,
+                max_bytes,
+                suite: c.suite,
+            }),
             None => None,
         }
     }
@@ -417,8 +422,8 @@ pub mod cost {
     /// SOL a KiB of response costs to open, lamports: its [`OPEN_CU_PER_BYTE`] units at the priority
     /// fee and its share of the `Open`s' signatures at [`OPEN_TX_CU`] units each (10,240 + 3,850).
     /// On both parties' floors (the seat may have to open what nobody else does).
-    pub const OPEN_LAMPORTS_PER_KIB: u64 = 1024 * OPEN_CU_PER_BYTE * PRIORITY_MICROLAMPORTS_PER_CU / 1_000_000
-        + (1024 * OPEN_CU_PER_BYTE * BASE_FEE_LAMPORTS).div_ceil(OPEN_TX_CU);
+    pub const OPEN_LAMPORTS_PER_KIB: u64 =
+        1024 * OPEN_CU_PER_BYTE * PRIORITY_MICROLAMPORTS_PER_CU / 1_000_000 + (1024 * OPEN_CU_PER_BYTE * BASE_FEE_LAMPORTS).div_ceil(OPEN_TX_CU);
     /// A prover's SOL to upload a KiB of response: 5,000 lamports a v1 transaction of about 3.9 kB
     /// of writes.
     pub const UPLOAD_LAMPORTS_PER_KIB: u64 = 1024 * BASE_FEE_LAMPORTS / 3_900;
@@ -540,10 +545,7 @@ pub mod cost {
             base,
             per_kb,
             per_request: m.per_request,
-            by_suite: [
-                SuiteFloors { checked: base + (c.checked - m.base), ..c },
-                SuiteFloors { checked: base + (a.checked - m.base), ..a },
-            ],
+            by_suite: [SuiteFloors { checked: base + (c.checked - m.base), ..c }, SuiteFloors { checked: base + (a.checked - m.base), ..a }],
         }
     }
 
@@ -638,11 +640,21 @@ mod tests {
         );
         assert_eq!(
             ms,
-            Floors { base: d(30, 0), per_kb: d(4, 10), per_request: d(3, 90), by_suite: [terms(d(71, 0), d(3, 30), d(6, 50)), terms(d(49, 0), 89_000, d(6, 50))] }
+            Floors {
+                base: d(30, 0),
+                per_kb: d(4, 10),
+                per_request: d(3, 90),
+                by_suite: [terms(d(71, 0), d(3, 30), d(6, 50)), terms(d(49, 0), 89_000, d(6, 50))]
+            }
         );
         assert_eq!(
             mp,
-            Floors { base: d(34, 0), per_kb: d(4, 10), per_request: d(3, 90), by_suite: [terms(d(75, 0), d(3, 30), d(7, 10)), terms(d(53, 0), 89_000, d(7, 10))] }
+            Floors {
+                base: d(34, 0),
+                per_kb: d(4, 10),
+                per_request: d(3, 90),
+                by_suite: [terms(d(75, 0), d(3, 30), d(7, 10)), terms(d(53, 0), 89_000, d(7, 10))]
+            }
         );
         assert_eq!(cost::flow_lamports(&cost::SEAT.flow), 5_000 + 2_000 + 341);
         assert_eq!(cost::flow_lamports(&cost::PROVER.flow), 15_000 + 2_000 + 35);
@@ -806,8 +818,17 @@ mod tests {
     fn a_checked_floor_covers_its_records_and_two_followed_key_updates() {
         assert_eq!(MAX_FOLLOWED_KEY_UPDATES, 2);
         for i in 0..2 {
-            assert_eq!((cost::allowance_kb(true, i), cost::allowance_kb(false, i)), ((7 + 1 - 3) * PER_RESPONSE_RECORD_KB[i] + 20 * PER_RESPONSE_KIB_KB[0], 20 * PER_RESPONSE_KIB_KB[0]));
-            const { assert!(PER_RESPONSE_RECORD_KB[1] < PER_RESPONSE_RECORD_KB[0] && PER_RESPONSE_KIB_KB[1] < PER_RESPONSE_KIB_KB[0] && KEY_UPDATE_KB[1] < KEY_UPDATE_KB[0]) };
+            assert_eq!(
+                (cost::allowance_kb(true, i), cost::allowance_kb(false, i)),
+                ((7 + 1 - 3) * PER_RESPONSE_RECORD_KB[i] + 20 * PER_RESPONSE_KIB_KB[0], 20 * PER_RESPONSE_KIB_KB[0])
+            );
+            const {
+                assert!(
+                    PER_RESPONSE_RECORD_KB[1] < PER_RESPONSE_RECORD_KB[0]
+                        && PER_RESPONSE_KIB_KB[1] < PER_RESPONSE_KIB_KB[0]
+                        && KEY_UPDATE_KB[1] < KEY_UPDATE_KB[0]
+                )
+            };
             let two = MAX_FOLLOWED_KEY_UPDATES as u64 * KEY_UPDATE_KB[i];
             for (p, f) in [(cost::SEAT, Floors::SEAT), (cost::PROVER, Floors::PROVER)] {
                 let flow = cost::flow_lamports(&p.flow);

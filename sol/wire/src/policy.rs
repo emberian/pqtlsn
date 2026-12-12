@@ -759,7 +759,11 @@ mod tests {
         let pool_aes = Request { check: Check::TagsAndClose, suite: Suite::Aes128GcmSha256, ..pool };
         let aes = Session::all().find(|s| serve(&pool_aes, s).is_ok()).unwrap();
         assert_eq!(aes.suite, Suite::Aes128GcmSha256);
-        assert_eq!(serve(&pool_aes, &Session { suite: Suite::ChaCha20Poly1305Sha256, ..aes }), Err(Refusal::Sol(Rule::DeclaredSuite)), "a session under the other suite");
+        assert_eq!(
+            serve(&pool_aes, &Session { suite: Suite::ChaCha20Poly1305Sha256, ..aes }),
+            Err(Refusal::Sol(Rule::DeclaredSuite)),
+            "a session under the other suite"
+        );
         assert_eq!(serve(&Request { suite: Suite::ChaCha20Poly1305Sha256, ..pool_aes }, &aes), Err(Refusal::Sol(Rule::DeclaredSuite)));
         assert_eq!(request(&Request { suite: Suite::Aes256GcmSha384, ..pool_aes }), Err(Rule::ChainSuite), "the program opens no AES-256-GCM");
         assert!(Session::all().filter(|s| serve(&auth, s).is_ok()).all(|s| s.engine == Engine::Authenticated));

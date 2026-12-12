@@ -2041,9 +2041,7 @@ fn a_reopen_undoes_every_byte_the_commit_wrote() {
     let before = w.data(&req);
     w.serve(0, &p, &req, &s, true).unwrap();
     let committed = w.data(&req);
-    for (what, at, n) in
-        [("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32), ("OVER", rq::OVER, 1), ("APPRAISAL", rq::APPRAISAL, wa::appraisal::LEN)]
-    {
+    for (what, at, n) in [("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32), ("OVER", rq::OVER, 1), ("APPRAISAL", rq::APPRAISAL, wa::appraisal::LEN)] {
         assert!(committed[at..at + n].iter().any(|x| *x != 0), "{what} is set by this Commit");
     }
     w.past_release_end(&req);
@@ -3790,7 +3788,8 @@ fn a_record_s_open_cost_is_measured() {
             let mut at = Vec::new();
             for size in [usize::MAX, 24] {
                 nonce += 1;
-                let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, suite: suite as u8, ..w.terms(nonce) }).unwrap();
+                let req =
+                    w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, suite: suite as u8, ..w.terms(nonce) }).unwrap();
                 let s = under_suite(
                     w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |sats| {
                         body.chunks(size.min(body.len()))
@@ -3852,7 +3851,11 @@ fn commit_takes_aes_128_for_a_pool_request_and_refuses_aes_256_for_any() {
     assert_eq!(code(w.serve(0, &p, &wrong, &s, false)), err::STATEMENT, "a ChaCha20-Poly1305 statement for a request declaring AES-128-GCM");
     let declared_chacha = w.create(&Terms { check: CHECKED_CLOSE, ..w.terms(658) }).unwrap();
     let s = under_suite(w.session(&declared_chacha, &pk, &a, ENGINE_AUTHENTICATED, 64, closed), 0x1301);
-    assert_eq!(code(w.serve(0, &p, &declared_chacha, &s, false)), err::STATEMENT, "an AES-128-GCM statement for a request declaring ChaCha20-Poly1305");
+    assert_eq!(
+        code(w.serve(0, &p, &declared_chacha, &s, false)),
+        err::STATEMENT,
+        "an AES-128-GCM statement for a request declaring ChaCha20-Poly1305"
+    );
     let req = w.create(&Terms { check: CHECKED_CLOSE, suite: aes, ..w.terms(660) }).unwrap();
     assert_eq!(w.data(&req)[rq::SUITE], aes, "CreateRequest records the declared suite");
     let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 66, closed), 0x1301);

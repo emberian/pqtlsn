@@ -658,7 +658,22 @@ impl Registrar {
         log: Log,
     ) -> Self {
         let attestation = attestation_address(&ix.pdas.program, &seat);
-        Self { ix, genesis, pk, link_key_hash, expiry, seat, attestation, chain, device, owner, payer, endpoint, valid_until: Arc::new(AtomicI64::new(0)), log }
+        Self {
+            ix,
+            genesis,
+            pk,
+            link_key_hash,
+            expiry,
+            seat,
+            attestation,
+            chain,
+            device,
+            owner,
+            payer,
+            endpoint,
+            valid_until: Arc::new(AtomicI64::new(0)),
+            log,
+        }
     }
 
     /// The `VALID_UNTIL` of the last registration this registrar saw land (0 before the first).
@@ -1195,8 +1210,20 @@ impl Seat {
             &[("seat", base58(&seat)), ("owner", base58(&owner)), ("payer", base58(&host.payer.address())), ("expiry_slot", expiry.to_string())],
         );
         let payer = Arc::new(host.payer);
-        let registrar =
-            Registrar::new(ix, plan.genesis, pk, link_key_hash, expiry, seat, chain.clone(), plan.device, host.owner, payer.clone(), host.endpoint, log.clone());
+        let registrar = Registrar::new(
+            ix,
+            plan.genesis,
+            pk,
+            link_key_hash,
+            expiry,
+            seat,
+            chain.clone(),
+            plan.device,
+            host.owner,
+            payer.clone(),
+            host.endpoint,
+            log.clone(),
+        );
         let valid_until = registrar.valid_until.clone();
         registrar.until_registered();
         #[cfg(feature = "test-quote-device")]

@@ -123,8 +123,6 @@ pub const KEEP_MAX_EVERY_S: u64 = (pqtlsn_attest::MAX_COLLATERAL_AGE_S - attest:
 pub const KEEP_EVERY_S: u64 = 43_200;
 const _: () = assert!(KEEP_MAX_EVERY_S == 345_600 && KEEP_EVERY_S < KEEP_MAX_EVERY_S);
 
-
-
 /// The first wait after a round that could not fetch or post, doubling to [`RETRY_MAX`].
 pub const RETRY_FIRST: Duration = Duration::from_secs(60);
 /// The longest wait between two tries while fetching or posting fails.
@@ -228,7 +226,12 @@ impl Upkeep {
                 say(
                     log,
                     "collateral_kept",
-                    &[("fmspc", pqtlsn_crypto::hex(&fmspc)), ("ca", ca.name().into()), ("posted", n.to_string()), ("next_round_unix", self.next.to_string())],
+                    &[
+                        ("fmspc", pqtlsn_crypto::hex(&fmspc)),
+                        ("ca", ca.name().into()),
+                        ("posted", n.to_string()),
+                        ("next_round_unix", self.next.to_string()),
+                    ],
                 );
                 Round::Posted(n)
             }

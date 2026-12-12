@@ -4299,7 +4299,11 @@ mod tests {
         assert_eq!(listed.prepares_for(&prover_key), Some(true));
         assert_eq!(listed.prepares_for(&[3; 32]), Some(false));
         let aes = Config { suite: CipherSuite::Aes128GcmSha256, ..cfg };
-        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Err("DeclaredSuite"), "a request declaring ChaCha20-Poly1305, an AES-128-GCM session");
+        assert_eq!(
+            admit_with(&seat, &block, ok, &prover_key, aes),
+            Err("DeclaredSuite"),
+            "a request declaring ChaCha20-Poly1305, an AES-128-GCM session"
+        );
         chain.set_suite([9; 32], request::SUITE_AES_128_GCM);
         assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Ok(Some(mine)), "a pool request declaring AES-128-GCM, under it");
         let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, ..cfg };
@@ -4565,7 +4569,14 @@ mod tests {
         };
         let fee_for = |template_len| {
             Floors::SEAT
-                .floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER, suite: request::SUITE_CHACHA20_POLY1305 })
+                .floor(Asked {
+                    template_len,
+                    checked: true,
+                    requests: 1,
+                    max_records: request::LARGEST_RECORDS,
+                    max_bytes: request::MAX_BUFFER,
+                    suite: request::SUITE_CHACHA20_POLY1305,
+                })
                 .total
         };
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);
@@ -4604,7 +4615,11 @@ mod tests {
             let block = Block { request, submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
             seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
         };
-        let floor = |max_records, max_bytes| Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes, suite: request::SUITE_CHACHA20_POLY1305 }).total;
+        let floor = |max_records, max_bytes| {
+            Floors::SEAT
+                .floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes, suite: request::SUITE_CHACHA20_POLY1305 })
+                .total
+        };
         let fee = floor(14, 16 * 1024);
         assert!(fee > Floors::SEAT.floor(Asked::plain(true)).total, "the batch and its limits are priced above one plain request");
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);

@@ -190,7 +190,14 @@ impl Run {
     }
 
     fn closer(&self, endpoints: &[&str]) -> Closer {
-        Closer::new(self.chain.clone(), self.ix, Owner::Key(owner_key()), Keypair::from_seed(&[0x22; 32]), endpoints.iter().map(|e| (*e).to_string()).collect(), self.log.clone())
+        Closer::new(
+            self.chain.clone(),
+            self.ix,
+            Owner::Key(owner_key()),
+            Keypair::from_seed(&[0x22; 32]),
+            endpoints.iter().map(|e| (*e).to_string()).collect(),
+            self.log.clone(),
+        )
     }
 
     fn seat_data(&self, seat: &Address) -> Option<Vec<u8>> {
@@ -254,7 +261,18 @@ fn kind(m: &common::rpc::Metered) -> &'static str {
     let tags: Vec<u8> = m.ixs.iter().filter_map(|i| i.data.first().copied()).collect();
     if tags.contains(&wa::REGISTER_ATTESTED_SEAT) {
         "registration"
-    } else if tags.iter().any(|t| [wa::POST_TDX_CA, wa::POST_TDX_CRL, wa::POST_TDX_TCB_INFO, wa::POST_TDX_QE_IDENTITY, wa::TDX_BUFFER_WRITE, wa::TDX_BUFFER_POST, wa::TDX_BUFFER_CLOSE].contains(t)) {
+    } else if tags.iter().any(|t| {
+        [
+            wa::POST_TDX_CA,
+            wa::POST_TDX_CRL,
+            wa::POST_TDX_TCB_INFO,
+            wa::POST_TDX_QE_IDENTITY,
+            wa::TDX_BUFFER_WRITE,
+            wa::TDX_BUFFER_POST,
+            wa::TDX_BUFFER_CLOSE,
+        ]
+        .contains(t)
+    }) {
         "collateral"
     } else {
         "close"
@@ -383,10 +401,18 @@ fn an_attested_seat_stays_registered_with_nobody_at_the_keyboard() {
         (t.len(), t.iter().map(|m| u64::from(m.limit)).sum::<u64>(), t.iter().map(|m| m.used).sum::<u64>())
     };
     let (reg, col) = (per("registration"), per("collateral"));
-    println!("steady hours 12-84 (72 h): registrations {} tx ({} CU asked, {} used); collateral {} tx ({} CU asked, {} used)", reg.0, reg.1, reg.2, col.0, col.1, col.2);
+    println!(
+        "steady hours 12-84 (72 h): registrations {} tx ({} CU asked, {} used); collateral {} tx ({} CU asked, {} used)",
+        reg.0, reg.1, reg.2, col.0, col.1, col.2
+    );
     println!("fetches {}, backoff waits {backoff:?}", fetches.lock().unwrap());
     println!("hours without a registration after a boot: {refused_after_boot:?}");
-    println!("events: collateral_kept {}, collateral_unfetched {}, seat_closed {}", run.count("collateral_kept"), run.count("collateral_unfetched"), run.count("seat_closed"));
+    println!(
+        "events: collateral_kept {}, collateral_unfetched {}, seat_closed {}",
+        run.count("collateral_kept"),
+        run.count("collateral_unfetched"),
+        run.count("seat_closed")
+    );
     for (t, e) in &refusals {
         println!("refused at day {:.2}: {e}", (t - T0) as f64 / DAY as f64);
     }

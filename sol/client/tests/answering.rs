@@ -657,7 +657,10 @@ fn a_checked_request_of_the_largest_limit_is_priced_for_it_and_served_by_a_stock
     let asked = Asked::of_request(&d).unwrap();
     assert_eq!((asked.checked, asked.max_records, asked.max_bytes), (true, rq::LARGEST_RECORDS, rq::MAX_BUFFER));
     assert_eq!((made.seat_fee, made.prover_fee), (Floors::SEAT.floor(asked).total, Floors::PROVER.floor(asked).total));
-    assert!(made.seat_fee > Floors::SEAT.floor(Asked { max_records: rq::default_limits(1).0, max_bytes: rq::default_limits(1).1, ..asked }).total, "priced above the default limits");
+    assert!(
+        made.seat_fee > Floors::SEAT.floor(Asked { max_records: rq::default_limits(1).0, max_bytes: rq::default_limits(1).1, ..asked }).total,
+        "priced above the default limits"
+    );
     let ans = answered(attempt(w, "stock", &made.request, &q).unwrap());
     assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
     pqtlsn_sol_client::finish::settle_as(&ctx(w, "stock"), &key(w, "stock"), &made.request, false, &Out::new(true)).unwrap();
@@ -733,9 +736,17 @@ fn a_checked_pool_request_of_a_server_that_refuses_chacha20_is_answered_under_ae
     let probed = answer::probe(&question(w.aes, vec![], true, None).requests, &roots, true).unwrap();
     assert_eq!((probed.suite, probed.check()), (Suite::Aes128GcmSha256, Check::TagsAndClose));
     let closing = answer::probe(&question(w.closing, vec![], true, None).requests, &roots, true).unwrap();
-    assert_eq!(closing.suite, Suite::ChaCha20Poly1305Sha256, "a checked request's probe offers AES-128-GCM first; this server completes only ChaCha20-Poly1305");
+    assert_eq!(
+        closing.suite,
+        Suite::ChaCha20Poly1305Sha256,
+        "a checked request's probe offers AES-128-GCM first; this server completes only ChaCha20-Poly1305"
+    );
     let unchecked = answer::probe(&question(w.aes, vec![], true, None).requests, &roots, false).unwrap();
-    assert_eq!(unchecked.suite, Suite::Aes128GcmSha256, "an unchecked request's probe offers ChaCha20-Poly1305 first; this server completes only AES-128-GCM");
+    assert_eq!(
+        unchecked.suite,
+        Suite::Aes128GcmSha256,
+        "an unchecked request's probe offers ChaCha20-Poly1305 first; this server completes only AES-128-GCM"
+    );
     let q = question(w.aes, vec![a], true, None);
     let made = create(w, &q);
     let req = made.request;

@@ -1586,7 +1586,8 @@ fn session(
     // The session runs the suite the request declares (`policy::Rule::DeclaredSuite`): the only
     // one offered to the server, and the only one a prepared session is taken for.
     let declared = reg.cipher_suite().ok_or("the request declares a suite this build does not know")?;
-    let suite = if declared == pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256 { notarize::SuiteChoice::Aes128 } else { notarize::SuiteChoice::Chacha20 };
+    let suite =
+        if declared == pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256 { notarize::SuiteChoice::Aes128 } else { notarize::SuiteChoice::Chacha20 };
     let options = Options {
         engine,
         suite,
@@ -1598,7 +1599,8 @@ fn session(
     if let (Reach::Tcp(at), Some(pool)) = (&reach, warm) {
         let fits = |had: &pqtlsn_mpc::session::Config| {
             had.suite == declared
-                && notarize::session_config(&q.requests, had.group, had.suite, had.mode, &options).is_ok_and(|want| notarize::prepared_fits(had, &want))
+                && notarize::session_config(&q.requests, had.group, had.suite, had.mode, &options)
+                    .is_ok_and(|want| notarize::prepared_fits(had, &want))
         };
         let taken = pool.take(seat, &link, q.server(), &options.roots, WARM_WAIT, fits);
         for e in pool.events() {

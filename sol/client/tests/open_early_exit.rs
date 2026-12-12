@@ -109,6 +109,7 @@ struct Run {
     unread: u32,
 }
 
+#[allow(clippy::too_many_arguments)] // `OpenState::open`'s inputs, one each
 fn open(buf: &[u8], secret: &[u8; 32], suite: u8, queries: &[Query], requests: u32, check: u8, over: bool, rng: &mut Rng) -> Run {
     let n = tile(buf).expect("a generated buffer tiles");
     let (mut ext, mut spec) = (vec![Extractor::new(); queries.len()], vec![Extractor::new(); queries.len()]);

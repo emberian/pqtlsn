@@ -385,7 +385,8 @@ pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine:
     // The suite the request will declare: the first of `answer::chain_suites` (a checked request's
     // order) the server completes.
     let (group, suite) = crate::answer::chain_suites(true).iter().find_map(|s| {
-        let choice = if *s == CipherSuite::Aes128GcmSha256 { pqtlsn_cli::notarize::SuiteChoice::Aes128 } else { pqtlsn_cli::notarize::SuiteChoice::Chacha20 };
+        let choice =
+            if *s == CipherSuite::Aes128GcmSha256 { pqtlsn_cli::notarize::SuiteChoice::Aes128 } else { pqtlsn_cli::notarize::SuiteChoice::Chacha20 };
         pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, choice, &roots).ok()
     })?;
     let list = pqtlsn_cli::notarize::mpc_requests(&q.requests).ok()?;

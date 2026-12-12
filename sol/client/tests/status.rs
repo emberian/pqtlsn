@@ -67,7 +67,12 @@ impl T {
 
     fn set_dregg(&self, owner: &Address, amount: u64) {
         let at = pqtlsn_sol_client::associated_token(owner, &DREGG_MINT_MAINNET);
-        self.v.svm.lock().unwrap().set_account(at, account(&TOKEN_2022, 2_000_000, token::associated_account(&DREGG_MINT_MAINNET, owner, amount))).unwrap();
+        self.v
+            .svm
+            .lock()
+            .unwrap()
+            .set_account(at, account(&TOKEN_2022, 2_000_000, token::associated_account(&DREGG_MINT_MAINNET, owner, amount)))
+            .unwrap();
     }
 
     /// The profile `p` of this test's cluster, with `[status]` `watch` and seats `seats` (name,
@@ -102,7 +107,11 @@ impl T {
     }
 
     fn look(&self, ctx: &Ctx) -> Report {
-        status::gather(ctx, &ctx.profile.status.clone().unwrap_or_default(), &Opts { probe: true, probe_timeout: Duration::from_secs(2), history: true })
+        status::gather(
+            ctx,
+            &ctx.profile.status.clone().unwrap_or_default(),
+            &Opts { probe: true, probe_timeout: Duration::from_secs(2), history: true },
+        )
     }
 
     /// [`T::look`] without dialing the seats (their endpoints here are names nothing resolves).
@@ -283,7 +292,9 @@ fn plain_seat_conditions() {
     let r = t.look(&ctx);
     assert_eq!(codes(&r, Level::Fail), ["seat_expired", "seat_key_spent", "seat_missing"], "{:#?}", r.findings);
     assert_eq!(codes(&r, Level::Warn), ["seat_expiring", "seat_leaves_low"], "{:#?}", r.findings);
-    for (s, code) in [(missing, "seat_missing"), (expired, "seat_expired"), (spent, "seat_key_spent"), (expiring, "seat_expiring"), (low, "seat_leaves_low")] {
+    for (s, code) in
+        [(missing, "seat_missing"), (expired, "seat_expired"), (spent, "seat_key_spent"), (expiring, "seat_expiring"), (low, "seat_leaves_low")]
+    {
         assert!(r.findings.iter().any(|f| f.code == code && f.subject.contains(&base58(&s))), "{code}");
     }
     assert_eq!(r.verdict(), Level::Fail);
@@ -371,7 +382,8 @@ fn request_conditions() {
     let wallet = unique();
     t.set_lamports(wallet, 1_000_000_000);
     let end_ago = |slots: u64| SLOT - slots - rq::RELEASE_WINDOW_SLOTS;
-    let (unreleased, mine, unopened, unopened_long, struck, struck_old, fine) = (unique(), unique(), unique(), unique(), unique(), unique(), unique());
+    let (unreleased, mine, unopened, unopened_long, struck, struck_old, fine) =
+        (unique(), unique(), unique(), unique(), unique(), unique(), unique());
     t.set(unreleased, request(rq::COMMITTED, s, &[s], 0, end_ago(10), SLOT - 5_000, unique()));
     t.set(mine, request(rq::COMMITTED, other, &[other], 0, end_ago(10), SLOT - 5_000, wallet));
     t.set(unopened, request(rq::RELEASED, s, &[s], 0, end_ago(status::STUCK_SLOTS + 1), SLOT - 5_000, unique()));
@@ -381,10 +393,14 @@ fn request_conditions() {
     // Inside every bound: committed with its release window open, released within the stuck bound.
     t.set(fine, request(rq::RELEASED, s, &[s], 0, end_ago(status::STUCK_SLOTS - 1), SLOT - 5_000, unique()));
     t.set(unique(), request(rq::COMMITTED, s, &[s], 0, SLOT, SLOT - 100, unique()));
-    let w = Watch { wallets: vec![WalletWatch { name: "requester".into(), address: base58(&wallet), min_sol: 0.05, min_dregg: 0.0 }], ..Watch::default() };
+    let w = Watch {
+        wallets: vec![WalletWatch { name: "requester".into(), address: base58(&wallet), min_sol: 0.05, min_dregg: 0.0 }],
+        ..Watch::default()
+    };
     let ctx = t.ctx(&w, &[("s", s, None)]);
     let r = t.look(&ctx);
-    let about = |code: &str, level: Level, a: &Address| r.findings.iter().any(|f| f.code == code && f.level == level && f.subject.contains(&base58(a)));
+    let about =
+        |code: &str, level: Level, a: &Address| r.findings.iter().any(|f| f.code == code && f.level == level && f.subject.contains(&base58(a)));
     assert!(about("request_unreleased", Level::Fail, &unreleased));
     assert!(about("request_unreleased", Level::Warn, &mine));
     assert!(about("request_unopened", Level::Warn, &unopened));
@@ -572,7 +588,8 @@ fn on_change_runs_the_command_with_the_json() {
     let t = t("notify");
     let wallet = unique();
     t.set_lamports(wallet, 30_000_000);
-    let w = Watch { wallets: vec![WalletWatch { name: "payer".into(), address: base58(&wallet), min_sol: 0.05, min_dregg: 0.0 }], ..Watch::default() };
+    let w =
+        Watch { wallets: vec![WalletWatch { name: "payer".into(), address: base58(&wallet), min_sol: 0.05, min_dregg: 0.0 }], ..Watch::default() };
     let ctx = t.ctx(&w, &[]);
     let r = t.look(&ctx);
     let out = t.dir.join("notified");

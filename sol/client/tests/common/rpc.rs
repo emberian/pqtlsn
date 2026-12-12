@@ -180,8 +180,11 @@ impl Validator {
             let feature = |s: &str| base58_decode(s).and_then(|b| <[u8; 32]>::try_from(b).ok()).expect("an address");
             let mut active = vec![1u8];
             active.extend(0u64.to_le_bytes());
-            svm.set_account(feature("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL"), account(&feature("Feature111111111111111111111111111111111111"), 1_000_000, active))
-                .unwrap();
+            svm.set_account(
+                feature("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL"),
+                account(&feature("Feature111111111111111111111111111111111111"), 1_000_000, active),
+            )
+            .unwrap();
         }
         // A statement's time is the session's wall clock; the program takes it within 300 s of
         // the chain's.
@@ -234,11 +237,9 @@ impl Validator {
                 .any(|i| raw(&keys[usize::from(i.program_id_index)]) == PROGRAM && i.data.first() == Some(&pqtlsn_sol_wire::ix::OPEN))
     }
 
-
     pub fn data(&self, a: &Address) -> Option<Vec<u8>> {
         self.svm.lock().unwrap().get_account(a).map(|a| a.data)
     }
-
 
     /// The RPC endpoint, `http://127.0.0.1:<port>`, with its websocket on the next port.
     pub fn serve(self: &Arc<Self>) -> String {
@@ -507,4 +508,3 @@ impl Validator {
         })
     }
 }
-

@@ -1089,13 +1089,7 @@ fn json_extra() {
                 )
             })
             .collect();
-        format!(
-            "{{\"BASE\":{},\"PER_KB\":{},\"PER_REQUEST\":{},\"BY_SUITE\":{{{}}}}}",
-            f.base,
-            f.per_kb,
-            f.per_request,
-            by_suite.join(",")
-        )
+        format!("{{\"BASE\":{},\"PER_KB\":{},\"PER_REQUEST\":{},\"BY_SUITE\":{{{}}}}}", f.base, f.per_kb, f.per_request, by_suite.join(","))
     };
     json_member(
         "fees",

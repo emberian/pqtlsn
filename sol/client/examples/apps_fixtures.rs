@@ -450,21 +450,30 @@ fn main() {
             [(n, 1u8, records, bytes), (n, 1, 0, 0), (n, 4, 20, 30_000), (n, 32, 3, 5 * 1024)]
         })
         .flat_map(|(n, requests, records, bytes)| {
-            [false, true].into_iter().flat_map(move |checked| pqtlsn_sol_wire::fees::SUITES.map(move |suite| (n, requests, records, bytes, checked, suite)))
+            [false, true]
+                .into_iter()
+                .flat_map(move |checked| pqtlsn_sol_wire::fees::SUITES.map(move |suite| (n, requests, records, bytes, checked, suite)))
         })
         .map(|(n, requests, records, bytes, checked, suite)| {
-            {
-                let asked = pqtlsn_sol_wire::fees::Asked {
-                    template_len: n,
-                    checked,
-                    requests,
-                    max_records: if records == 0 { rq::LARGEST_RECORDS } else { records },
-                    max_bytes: if bytes == 0 { rq::MAX_BUFFER } else { bytes },
-                    suite,
-                };
-                let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
-                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes, suite])
-            }
+            let asked = pqtlsn_sol_wire::fees::Asked {
+                template_len: n,
+                checked,
+                requests,
+                max_records: if records == 0 { rq::LARGEST_RECORDS } else { records },
+                max_bytes: if bytes == 0 { rq::MAX_BUFFER } else { bytes },
+                suite,
+            };
+            let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
+            serde_json::json!([
+                n,
+                checked,
+                seat.total.to_string(),
+                prover.expect("a pool request's").total.to_string(),
+                requests,
+                records,
+                bytes,
+                suite
+            ])
         })
         .collect();
     let pool = serde_json::json!({

@@ -362,12 +362,20 @@ pub fn seat_findings(s: &SeatState, role: Role, req: &SeatRequests, now: &Now, p
             f.push(warn(
                 "seat_expiring",
                 &subject,
-                format!("its key expires at slot {} (in {slots_left} slots, at least {})", s.expiry, span((slots_left * timing::FASTEST_SLOT_MS / 1000) as i64)),
+                format!(
+                    "its key expires at slot {} (in {slots_left} slots, at least {})",
+                    s.expiry,
+                    span((slots_left * timing::FASTEST_SLOT_MS / 1000) as i64)
+                ),
             ));
         }
         if left == 0 {
             let detail = format!("all {} leaves of its key are taken", s.leaves());
-            f.push(if s.attested() { warn("seat_key_spent", &subject, detail + "; its supervisor starts a successor") } else { fail("seat_key_spent", &subject, detail) });
+            f.push(if s.attested() {
+                warn("seat_key_spent", &subject, detail + "; its supervisor starts a successor")
+            } else {
+                fail("seat_key_spent", &subject, detail)
+            });
         } else if !s.attested() && left * 10 < s.leaves() {
             f.push(warn("seat_leaves_low", &subject, format!("{left} of {} leaves left", s.leaves())));
         }
@@ -377,13 +385,21 @@ pub fn seat_findings(s: &SeatState, role: Role, req: &SeatRequests, now: &Now, p
                 f.push(fail(
                     "seat_attestation_lapsed",
                     &subject,
-                    format!("its attestation lapsed at {} ({}): no Commit takes its endorsement until a registration lands", iso(until), span(until - now.unix)),
+                    format!(
+                        "its attestation lapsed at {} ({}): no Commit takes its endorsement until a registration lands",
+                        iso(until),
+                        span(until - now.unix)
+                    ),
                 ));
             } else if until - now.unix < ATTESTED_WARN_S {
                 f.push(warn(
                     "seat_attestation_short",
                     &subject,
-                    format!("its attestation counts until {} ({} left); renewals every 12 h leave about 36 h: a renewal has not landed", iso(until), span(until - now.unix)),
+                    format!(
+                        "its attestation counts until {} ({} left); renewals every 12 h leave about 36 h: a renewal has not landed",
+                        iso(until),
+                        span(until - now.unix)
+                    ),
                 ));
             }
         }
@@ -462,13 +478,18 @@ pub fn roles(seats: &[SeatState]) -> Vec<Role> {
 /// registration that counts.
 #[must_use]
 pub fn owner_findings(owner: &Address, seats: &[SeatState], roles: &[Role], now: &Now) -> Vec<Finding> {
-    let serving = seats.iter().zip(roles).any(|(s, r)| {
-        s.owner == *owner && *r == Role::Current && now.slot <= s.expiry && (!s.attested() || i64::from(s.attested_until) > now.unix)
-    });
+    let serving = seats
+        .iter()
+        .zip(roles)
+        .any(|(s, r)| s.owner == *owner && *r == Role::Current && now.slot <= s.expiry && (!s.attested() || i64::from(s.attested_until) > now.unix));
     if serving {
         Vec::new()
     } else {
-        vec![fail("owner_no_live_seat", format!("owner {}", base58(owner)), "no seat of this owner can serve now (none, all expired, or every attestation lapsed)")]
+        vec![fail(
+            "owner_no_live_seat",
+            format!("owner {}", base58(owner)),
+            "no seat of this owner can serve now (none, all expired, or every attestation lapsed)",
+        )]
     }
 }
 
@@ -489,15 +510,7 @@ pub struct Requests {
 
 /// One request head (the first [`REQUEST_SLICE`] bytes), against the watched seats and
 /// requesters: stuck findings and per-seat facts into `out`.
-pub fn request_findings(
-    address: &Address,
-    d: &[u8],
-    now: &Now,
-    stuck_slots: u64,
-    seats: &[Address],
-    requesters: &[Address],
-    out: &mut Requests,
-) {
+pub fn request_findings(address: &Address, d: &[u8], now: &Now, stuck_slots: u64, seats: &[Address], requesters: &[Address], out: &mut Requests) {
     if d.len() < REQUEST_SLICE || d[..8] != rq::MAGIC {
         return;
     }
@@ -526,7 +539,8 @@ pub fn request_findings(
         }
         if now.slot > end && ours {
             let subject = format!("request {}", base58(address));
-            let detail = format!("COMMITTED and not released by its release end, slot {end} ({} slots ago); seat {}", now.slot - end, base58(&serving));
+            let detail =
+                format!("COMMITTED and not released by its release end, slot {end} ({} slots ago); seat {}", now.slot - end, base58(&serving));
             out.findings.push(if ours_seat { fail("request_unreleased", subject, detail) } else { warn("request_unreleased", subject, detail) });
             out.stuck.push(json!({"request": base58(address), "state": "COMMITTED", "release_end": end, "seat": base58(&serving)}));
         }
@@ -539,7 +553,11 @@ pub fn request_findings(
             "RELEASED and not opened to its conclusion {past} slots after its release end (slot {end}); at slot {settles_unopened} it settles unopened and pays nobody; `pqtlsn-sol request open {}` finishes it",
             base58(address)
         );
-        out.findings.push(if past > rq::OPEN_GRACE / 2 { fail("request_unopened", subject, detail) } else { warn("request_unopened", subject, detail) });
+        out.findings.push(if past > rq::OPEN_GRACE / 2 {
+            fail("request_unopened", subject, detail)
+        } else {
+            warn("request_unopened", subject, detail)
+        });
         out.stuck.push(json!({"request": base58(address), "state": "RELEASED", "release_end": end, "seat": base58(&serving)}));
     }
 }
@@ -603,7 +621,12 @@ pub fn collateral_findings(docs: &[Doc], now: &Now) -> (Value, Vec<Finding>) {
                 f.push(fail(
                     "collateral_stale",
                     &subject,
-                    format!("issued {} ({} old), over the program's {} days: every registration on this platform is refused", iso(issued), span(age), max_age / 86_400),
+                    format!(
+                        "issued {} ({} old), over the program's {} days: every registration on this platform is refused",
+                        iso(issued),
+                        span(age),
+                        max_age / 86_400
+                    ),
                 ));
             } else if age > collateral_due_age() {
                 f.push(warn(
@@ -728,7 +751,11 @@ pub fn wallet_findings(w: &WalletWatch, lamports: u64, dregg: Option<u64>) -> (V
         f.push(warn("wallet_low", &subject, format!("{sol:.4} SOL, under its floor {} SOL", w.min_sol)));
     }
     if min_dregg > 0 && dregg.unwrap_or(0) < min_dregg {
-        f.push(warn("wallet_low_dregg", &subject, format!("{} DREGG, under its floor {}", crate::out::dregg(dregg.unwrap_or(0)), crate::out::dregg(min_dregg))));
+        f.push(warn(
+            "wallet_low_dregg",
+            &subject,
+            format!("{} DREGG, under its floor {}", crate::out::dregg(dregg.unwrap_or(0)), crate::out::dregg(min_dregg)),
+        ));
     }
     (json!({"name": w.name, "address": w.address, "lamports": lamports, "dregg": dregg, "min_sol": w.min_sol, "min_dregg": w.min_dregg}), f)
 }
@@ -787,7 +814,9 @@ pub fn daemon_findings(d: &DaemonWatch, seen: &DaemonSeen, now: i64) -> (Value, 
         if d.kind != DaemonKind::Relay {
             let errors: Vec<&Value> = lines
                 .iter()
-                .filter(|v| recent(v) && (v.get("error").is_some_and(|e| !e.is_null()) || v["ev"].as_str().is_some_and(|e| ERROR_EVENTS.contains(&e))))
+                .filter(|v| {
+                    recent(v) && (v.get("error").is_some_and(|e| !e.is_null()) || v["ev"].as_str().is_some_and(|e| ERROR_EVENTS.contains(&e)))
+                })
                 .collect();
             if let Some(last) = errors.last() {
                 let what = last["ev"].as_str().or(last["event"].as_str()).unwrap_or("error");
@@ -837,9 +866,10 @@ pub fn relay_findings(subject: &str, lines: &[Value], now: i64) -> (Value, Vec<F
 pub fn look_at(d: &DaemonWatch) -> DaemonSeen {
     let mut seen = DaemonSeen::default();
     if let Some(p) = &d.pid_file {
-        match std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display())).and_then(|t| {
-            t.trim().parse::<u32>().map_err(|_| format!("{}: not a PID", p.display()))
-        }) {
+        match std::fs::read_to_string(p)
+            .map_err(|e| format!("{}: {e}", p.display()))
+            .and_then(|t| t.trim().parse::<u32>().map_err(|_| format!("{}: not a PID", p.display())))
+        {
             Ok(pid) => seen.pid = Some((pid, command_line(pid))),
             Err(e) => seen.pid_error = Some(e),
         }
@@ -1007,11 +1037,7 @@ impl Report {
                 w["dregg"].as_u64().map_or(String::new(), |d| format!("  {} DREGG", crate::out::dregg(d)))
             ));
         }
-        l.push(format!(
-            "requests  {} read, {} stuck",
-            self.requests["seen"],
-            self.requests["stuck"].as_array().map_or(0, Vec::len)
-        ));
+        l.push(format!("requests  {} read, {} stuck", self.requests["seen"], self.requests["stuck"].as_array().map_or(0, Vec::len)));
         for d in &self.daemons {
             l.push(format!(
                 "daemon {} ({})  {}{}",
@@ -1208,7 +1234,11 @@ fn chain_part(ctx: &Ctx, w: &Watch, o: &Opts, r: &mut Report) -> Res<()> {
         let att = att.filter(|x| x.owner == program).map(|x| x.data);
         match data.as_deref().and_then(|d| SeatState::of(*a, name.clone(), d, att.as_deref(), tcp.clone())) {
             Some(s) => seats.push(s),
-            None => r.findings.push(fail("seat_missing", format!("seat {} ({name})", base58(a)), "no seat account there (closed, never created, or another cluster)")),
+            None => r.findings.push(fail(
+                "seat_missing",
+                format!("seat {} ({name})", base58(a)),
+                "no seat account there (closed, never created, or another cluster)",
+            )),
         }
     }
     // Requests: every request head of the program, once.
