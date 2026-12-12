@@ -50,6 +50,35 @@ opt-level = 3
 # machine, not the network, would set the pace of every transport test.
 [profile.dev.package.quinn-proto]
 opt-level = 3
+# pqtlsn-crypto's hashes, ciphers and fields are RustCrypto's crates, compiled at their own
+# opt-level: optimised with it, or the session's PRG, GHASH/POLYVAL and MAC hashing run unoptimised
+# (sol/Cargo.toml: a height-16 Jorts key took 25 minutes). `test` inherits these.
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.cshake]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.hkdf]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
 
 [profile.release]
 overflow-checks = true

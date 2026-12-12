@@ -2947,10 +2947,13 @@ fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
     w.upload_template(&req, &list_of(&three.texts)).unwrap();
     w.make_results(&req, rq::results_len(4, 1)).unwrap();
     let mut four = w.create_ix(&three);
-    // The tag, the bumps, four u64s, the five policy bytes (the answer the fifth): the request count.
-    let at = 1 + 2 + 32 + 5;
-    assert_eq!(four.data[at], 3);
-    four.data[at] = 4;
+    // The same terms with a request count of four, re-encoded by the wire crate's own encoder.
+    let (mut terms, bumps) = ix::CreateRequest::parse(&four.data[1..]).unwrap();
+    assert_eq!(terms.n_requests, 3);
+    terms.n_requests = 4;
+    let mut data = vec![0; terms.len()];
+    assert_eq!(terms.encode(bumps, &mut data), Some(data.len()));
+    four.data = data;
     assert_eq!(code(w.send(&[four], &[&me])), err::TEMPLATE, "a list of three for a request of four");
     // A HEAD among them: refused.
     assert_eq!(code(w.create(&Terms { texts: vec![BATCH[0], HEAD, BATCH[3]], ..w.batch_terms(462, 3) })), err::TEMPLATE);

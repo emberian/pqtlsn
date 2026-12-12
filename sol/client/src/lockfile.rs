@@ -513,12 +513,12 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
 
     /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
     /// default: its share of one checked batch request of 12 readings (the batch a stock seat admits,
-    /// `cli::sentry::stock_batch`) of 3,028 bytes, five queries, each term of the floor written out
-    /// here (the checked session, 11 more requests, the 35 records beyond the allowance checked and
-    /// opened, the 60 started KiB beyond it of the largest limit and its crossing record, four more
-    /// queries over the KiB an `Open` budgets), with the builders' 5%: at the stock floors 232.68
-    /// DREGG proving itself, 19.39 a reading; with a prover named, the prover's fee and the
-    /// template list's bytes too, 664.1565 DREGG, 55.346375 a reading.
+    /// `cli::sentry::stock_batch`), declaring ChaCha20-Poly1305, each term of the floor written out
+    /// here (the checked session, 11 more requests, the 31 records beyond the allowance checked,
+    /// the 57 started KiB beyond it of the largest limit and its crossing record, their traffic and
+    /// opening), with the builders' 5%: at the stock floors 654.885 DREGG proving itself, 54.57375
+    /// a reading; with a prover named, the prover's fee and the template list's 7 started KiB too,
+    /// 1,409.52 DREGG, 117.46 a reading.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
         use pqtlsn_sol_wire::account::request as rq;
@@ -542,6 +542,9 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
         let len = n * (pqtlsn_registry_sentry::MAX_REQUEST as u64 + 8);
         assert_eq!(default_bounty(&named), share(floor(Floors::PROVER, len), floor(Floors::SEAT, len)));
         assert!(default_bounty(&named) > default_bounty(&crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }));
+        assert_eq!((records - ALLOWANCE_RECORDS, kib - ALLOWANCE_KIB, len.div_ceil(KIB)), (31, 57, 7));
+        let seat_only = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };
+        assert_eq!((default_bounty(&seat_only), default_bounty(&named)), (54_573_750, 117_460_000), "the numbers the CLI help and docs cite");
     }
 
     #[test]

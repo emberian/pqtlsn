@@ -74,12 +74,13 @@ pub struct CreateArgs {
     #[arg(long, value_parser = |s: &str| crate::net::addr("--sealed-to", s), conflicts_with = "pool")]
     pub sealed_to: Option<[u8; 32]>,
     /// The prover's fee, DREGG (a pool request; default the stock prover floor for this request:
-    /// 69, 80 under the check, plus 4.2 a started KiB of template, and the batch and response terms).
+    /// 69, under the check 110 (88 declaring AES-128-GCM), plus 4.2 a started KiB of template, and the
+    /// batch and response terms).
     #[arg(long, value_parser = crate::out::parse_dregg)]
     pub prover_fee: Option<u64>,
     /// The seat's fee, DREGG (default the highest floor among the listed seats for this request:
-    /// a seat's profile entry, else the stock 67, 78 under the check, plus 4.2 a started KiB of a
-    /// pool request's template, and the batch and response terms).
+    /// a seat's profile entry, else the stock 67, under the check 108 (86 declaring AES-128-GCM), plus
+    /// 4.2 a started KiB of a pool request's template, and the batch and response terms).
     #[arg(long, value_parser = crate::out::parse_dregg)]
     pub seat_fee: Option<u64>,
     /// A prover that may commit it (a name in the profile's provers, or an address). Repeat for up

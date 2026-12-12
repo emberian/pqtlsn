@@ -117,21 +117,22 @@ cat "$W/d.create.err"
 POOL=$(field "$W/d.create.json" request)
 CHECK=$(field "$W/d.create.json" check)
 case "$CHECK" in tags|tags+close) ;; *) fail "(d) a pool request made with the defaults is checked, not $CHECK" ;; esac
-# $CHECK is a name, not a pattern: its + is literal.
-expect "$W/d.create.err" "ended its answer to this request (with|without) close_notify: the response check is ${CHECK//+/\\+}$"
-expect "$W/d.create.err" '^fees for a [0-9]+ B template, checked: seat 480 DREGG \(min_fee_checked 430 \+ 1 started KiB of template × min_fee_per_kb 50\); prover 3,230 DREGG \(min_fee_checked 2,900 \+ 1 started KiB of template × min_fee_per_kb 330\)$'
+expect "$W/d.create.err" "answered 1 request under TLS_(AES_128_GCM|CHACHA20_POLY1305)_SHA256 in [0-9]+ records, [0-9]+ B, (ending with|ending without) close_notify"
+# The stock floors under the check, of the suite the probe chose (AES-128-GCM where the server
+# completes it: seat 86, prover 88; else ChaCha20-Poly1305: 108, 110), and 4.2 for the template's KiB.
+expect "$W/d.create.err" '^fees for 1 request, a [0-9]+ B template, checked: seat (90\.2 DREGG \(min_fee_checked_aes128 86|112\.2 DREGG \(min_fee_checked 108) \+ 1 started KiB of template × min_fee_per_kb 4\.2\); prover (92\.2 DREGG \(min_fee_checked_aes128 88|114\.2 DREGG \(min_fee_checked 110) \+ 1 started KiB of template × min_fee_per_kb 4\.2\)$'
 # A fresh prover key holds no DREGG: it passes the request over (its commitment posts a bond)
 # rather than spend a session it could not commit.
 "$S" --keypair "$W/prover.json" prover run --rounds 1 >"$W/d.fresh" 2>&1 || true
 cat "$W/d.fresh"
 expect "$W/d.fresh" "$POOL  passed over: its commitment posts a bond of"
-# The payer's daemon, priced above the fee under the check (min_fee_checked), passes it over too.
+# The payer's daemon, priced above the fee under the check (both suites' checked floors), passes it over too.
 cp "$PQTLSN_SOL_HOME/profiles.toml" "$W/profiles.saved"
-printf '\n[local.prover]\nmin_fee_checked = 5000000000\n' >>"$PQTLSN_SOL_HOME/profiles.toml"
+printf '\n[local.prover]\nmin_fee_checked = 5000000000\nmin_fee_checked_aes128 = 5000000000\n' >>"$PQTLSN_SOL_HOME/profiles.toml"
 "$S" prover run --rounds 1 >"$W/d.priced" 2>&1 || true
 cat "$W/d.priced"
-expect "$W/d.priced" "$POOL  passed over: prover fee 3,230 DREGG below 5,330 DREGG \\(min_fee_checked 5,000 \\+ 1 started KiB"
-# The stock daemon (no [prover] section: the stock floors, a bond up to 1,500 DREGG) answers it at
+expect "$W/d.priced" "$POOL  passed over: prover fee (92\\.2|114\\.2) DREGG below 5,004\\.2 DREGG \\(min_fee_checked(_aes128)? 5,000 \\+ 1 started KiB"
+# The stock daemon (no [prover] section: the stock floors, a bond up to 395.64 DREGG) answers it at
 # the fee the client offered by default; its bond comes back at the settlement.
 cp "$W/profiles.saved" "$PQTLSN_SOL_HOME/profiles.toml"
 "$S" prover run --rounds 6 --every-s 3 | tee "$W/d.prover"

@@ -268,9 +268,9 @@ pub struct RequestBumps {
 
 /// [`CREATE_REQUEST`] data after the tag: [`RequestBumps`] `(request u8, escrow u8)`, then the
 /// terms, `nonce u64, prover_fee u64, seat_fee u64, deadline_slot u64, mode u8,
-/// prover_pay u8, check u8, engines u8, n_requests u8, max_response_records u16,
-/// max_response_bytes u32, n_provers u8, provers (32 each), spki_sha256 (32), name_len u8, name,
-/// template (32), url_len u16, url, query` (the query's bytes are the rest:
+/// prover_pay u8, check u8, engines u8, answer u8, suite u8, n_requests u8, max_response_records u16,
+/// max_response_bytes u32, n_provers u8, provers (32 each), recipient (32), spki_sha256 (32),
+/// name_len u8, name, template (32), url_len u16, url, query` (the query's bytes are the rest:
 /// `pqtlsn_sol_extract::Query`).
 ///
 /// In [`crate::account::request::MODE_SELF`] the prover fee is zero, no prover is listed and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own

@@ -82,7 +82,7 @@ pub struct AttestArgs {
     pub quorum: u8,
     /// DREGG paid for each reading that counts. Default: what a keeper pays out for the reading at
     /// the stock fees, its share of a checked batch of the 12 readings a stock seat admits
-    /// (`lockfile::default_bounty`: 19.39 DREGG with no prover listed, 55.346375 with the seat's and
+    /// (`lockfile::default_bounty`: 54.57375 DREGG with no prover listed, 117.46 with the seat's and
     /// a named prover's fees when provers are listed), so a keeper never loses by default.
     #[arg(long, value_parser = parse_dregg)]
     pub bounty: Option<u64>,

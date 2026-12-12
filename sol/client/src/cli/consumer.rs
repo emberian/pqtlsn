@@ -63,11 +63,12 @@ pub struct InitArgs {
     #[arg(long)]
     pub spki: Option<String>,
     /// The prover fee of each request, DREGG (default the stock prover floor for its template and
-    /// check: 69, 80 under the check, plus 4.2 a started KiB of template).
+    /// check: 69, under the check 110 (88 declaring AES-128-GCM), plus 4.2 a started KiB of template).
     #[arg(long, value_parser = parse_dregg)]
     pub prover_fee: Option<u64>,
     /// The seat fee of each request, DREGG (default the trusted seat's floor for its template and
-    /// check: its profile entry's, else the stock 67, 78 under the check, plus 4.2 a started KiB).
+    /// check: its profile entry's, else the stock 67, under the check 108 (86 declaring
+    /// AES-128-GCM), plus 4.2 a started KiB).
     #[arg(long, value_parser = parse_dregg)]
     pub seat_fee: Option<u64>,
     /// Slots from a request's creation to its deadline (default: three attempts, as every

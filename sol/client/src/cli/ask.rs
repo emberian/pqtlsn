@@ -39,7 +39,7 @@ pub struct Args {
     #[arg(long = "redact-header")]
     pub redact_headers: Vec<String>,
     /// The seat fee in DREGG (default: the highest floor among the listed seats for this request,
-    /// a seat's profile entry, else the stock 67, 78 under the check).
+    /// a seat's profile entry, else the stock 67, under the check 108, or 86 declaring AES-128-GCM).
     #[arg(long, value_parser = parse_dregg, conflicts_with = "existing")]
     pub seat_fee: Option<u64>,
     /// The response check the request demands: the records' tags (and with `tags-close` the

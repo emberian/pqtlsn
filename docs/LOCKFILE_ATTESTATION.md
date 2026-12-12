@@ -433,8 +433,8 @@ SUBJECT=<the consumer program local up printed>
 # seat running that image on that platform (seat/image/RELEASES.json lists the published ones). The lists are fixed
 # at Create: `pqtlsn-sol measurements follow` reports an attestation that misses a new release, never changes it.
 # The bounty per reading defaults to what a keeper pays out for it at the stock fees (lockfile::default_bounty:
-# its share of a checked batch of 12 readings, the batch a stock seat admits: 19.39 DREGG self-proved; with --prover
-# listed, a listed prover's fee and the seat's for a pool request, 55.346375 DREGG), so a keeper never loses by default. --bounty sets another.
+# its share of a checked batch of 12 readings, the batch a stock seat admits: 54.57375 DREGG self-proved; with --prover
+# listed, a listed prover's fee and the seat's for a pool request, 117.46 DREGG), so a keeper never loses by default. --bounty sets another.
 # The closure of --package (default: the lockfile's only path package), its members' Cargo.toml read beside it.
 pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile Cargo.lock --package pqtlsn-sol-consumer --seat mine --quorum 1 --as-authority
 # A keeper with its own key and DREGG reads each wanted entry, asking up to four seats the attestation and its
@@ -550,7 +550,7 @@ overhead, `getMinimumBalanceForRentExemption`, 2026-12-12):
 |---|---|---|---|
 | a notarized crates.io session | 6.5 to 9.4 s; 4 keeper transactions for a 3-kB response (create_request carrying `Track` for a new artifact, the commitment and buffer writes in 2, and one settlement carrying `Record`, `Fill` and a yank's flag before settle, close_buffer and close_request) and the seat's release, which carries the first open; 0.71 to 1.07 M CU, the open most of it | | |
 | seat fee and the builders' 5 % | 81.9 DREGG at the stock checked floor (`fees::Floors::SEAT`) | keeper, to the seat's owner and the builders | |
-| bounty | by default the keeper's share of a stock seat's batch of 12, 19.39 DREGG (`lockfile::default_bounty`) | payer, to the reading's requester | |
+| bounty | by default the keeper's share of a stock seat's batch of 12, 54.57375 DREGG (`lockfile::default_bounty`) | payer, to the reading's requester | |
 | artifact | 319 B and the names: 331 B for serde 1.0.215, 1,181,925 lamports | the first tracker | no: shared by every later reading of the version |
 | the latest reading's slot, once a second reading is the latest | 263 B, 677,225 lamports | `Record`'s caller | no |
 | a yank's slot, only for a yanked reading neither the first nor the latest | 263 B, 677,225 lamports | `Record`'s caller | no |

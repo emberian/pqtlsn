@@ -49,6 +49,36 @@ opt-level = 3
 opt-level = 3
 [profile.test.package.pqtlsn-tls]
 opt-level = 3
+# pqtlsn-crypto's hashes, ciphers and fields are RustCrypto's crates now, compiled at their own
+# opt-level: unoptimised, a seat's height-16 Jorts key (`seat create`, 67M Keccak-256 calls, every
+# seat of client/tests/answering.rs's world) takes about 25 minutes on 20 threads instead of
+# seconds, and a session's PRG, GHASH/POLYVAL and MAC hashing slow with it. `test` inherits these.
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.cshake]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.hkdf]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
 
 # The browser seat's published bytes (seat/build.sh): one codegen unit, whole-program LTO, no
 # unwinding tables (wasm32-unknown-unknown cannot unwind), nothing but code and data.

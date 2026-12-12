@@ -543,6 +543,21 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
 /// depend on the request (the registry sentry's `Track` of the artifact the reading is for). A
 /// refused `lead` refuses that transaction, and nothing of it lands.
 pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> Res<Made> {
+    make(ctx, q, lead, None, out)
+}
+
+/// [`create`] without the probe: the request declares `suite`, the server key `q` names (it must
+/// name one) and its check and limits as named (unchecked and the default limits if not), and
+/// nothing goes to the server first. What a requester whose client skips or races the probe makes,
+/// which the program cannot tell from any other request: a server may answer the probe well and
+/// the session badly, and then only the session's own rules stand between it and a commitment.
+pub fn create_declared(ctx: &Ctx, q: &Question, suite: pqtlsn_wire::table::Suite, out: &Out) -> Res<Made> {
+    make(ctx, q, &[], Some(suite), out)
+}
+
+/// [`create_with`], under `declared` without the probe ([`create_declared`]) or, `None`, under the
+/// suite the probe completes.
+fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_wire::table::Suite>, out: &Out) -> Res<Made> {
     if q.seats.is_empty() || q.seats.len() > rq::MAX_SEATS {
         return Err(format!("a request lists 1 to {} seats, not {}", rq::MAX_SEATS, q.seats.len()));
     }
@@ -586,12 +601,14 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
     let url = q.url();
     let host = &q.server().host;
     let n_requests = q.n_requests();
-    // The requests go to the server in the clear first, as the session will send them: the suite
-    // the request declares is the first the server completes ([`chain_suites`]: AES-128-GCM first
+    // Unless the suite is declared ([`create_declared`]), the requests go to the server in the
+    // clear first, as the session will send them: the suite the request declares is the first the server completes ([`chain_suites`]: AES-128-GCM first
     // for a checked request), its check and limits (unless named) come from what it answers, and
     // a list must be answered whole on one connection.
     let checked = q.check.map_or(q.pool.is_some(), |c| c != Check::Off);
-    let probed = {
+    let (suite, probed) = if let Some(s) = declared {
+        (s, None)
+    } else {
         let p = probe_list(&q.requests, &server_roots(ctx)?, checked)?;
         out.note(format!(
             "{host} answered {} request{} under {} in {} records, {} B, ending {}",
@@ -602,13 +619,12 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
             p.bytes,
             if p.close_notify { "with close_notify" } else { "without close_notify" },
         ));
-        Some(p)
+        (p.suite, Some(p))
     };
-    let suite = probed.map_or(pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256, |p| p.suite);
     let spki = match (q.spki_sha256, probed) {
         (Some(s), _) => s,
         (None, Some(p)) => p.spki,
-        (None, None) => server_key_at(q.server(), &server_roots(ctx)?)?,
+        (None, None) => return Err(format!("a request made without the probe names {host}'s key (its SPKI SHA-256)")),
     };
     let check = match (q.check, &q.pool, probed) {
         (Some(c), _, _) => c,
@@ -1700,6 +1716,24 @@ pub fn released_secret(d: &[u8]) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fee breakdown names the profile keys the floor was read from: a request declaring
+    /// AES-128-GCM is priced by the `_aes128` check terms and says so; one declaring
+    /// ChaCha20-Poly1305, or unchecked, by the plain keys.
+    #[test]
+    fn a_floor_line_names_the_keys_of_the_declared_suite() {
+        let big = Asked { template_len: 120, max_records: 9, max_bytes: 10 * 1024, ..Asked::plain(true) };
+        let aes = floor_line(&Floors::SEAT.floor(Asked { suite: rq::SUITE_AES_128_GCM, ..big }));
+        assert_eq!(
+            aes,
+            "103.378 DREGG (min_fee_checked_aes128 86 + 1 started KiB of template × min_fee_per_kb 4.2 + 2 more response records × \
+             min_fee_per_response_record_aes128 0.089 + 2 more KiB of response × min_fee_per_response_kb_aes128 6.5)"
+        );
+        let chacha = floor_line(&Floors::SEAT.floor(big));
+        assert!(chacha.starts_with("131.8 DREGG (min_fee_checked 108 + ") && !chacha.contains("aes128"), "{chacha}");
+        let unchecked = floor_line(&Floors::SEAT.floor(Asked { checked: false, suite: rq::SUITE_AES_128_GCM, ..big }));
+        assert!(unchecked.starts_with("84.2 DREGG (min_fee 67 + ") && unchecked.ends_with("min_fee_per_response_kb_aes128 6.5)"), "{unchecked}");
+    }
 
     /// A request declares by default what its probe saw, the records and two more and the bytes
     /// and half again in KiB; a keeper's batch scales a probe of two of its requests to the batch,

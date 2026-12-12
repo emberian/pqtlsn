@@ -121,6 +121,8 @@ struct World {
     aes: u16,
     aes_updated: u16,
     aes_stale: u16,
+    /// The SPKI SHA-256 of `aes_stale`'s key: what a request made without the probe pins.
+    aes_stale_spki: [u8; 32],
     /// Stand-ins for api.weather.gov and crates.io (one key between them), serving bodies captured
     /// from them with a `Date` of the moment they answer: KSEA's 23:53Z observation of 2026-12-10
     /// ([`KSEA_RAIN`]) and of 2026-12-11 ([`KSEA_DRY`]), and serde 1.0.219 ([`SERDE_1_0_219`]).
@@ -284,14 +286,15 @@ fn world() -> &'static World {
             let root = dir.join(format!("root-aes-{name}.der"));
             std::fs::write(&root, &pki.root_der).unwrap();
             roots.push(root);
+            let spki = pqtlsn_tls::webpki::leaf_spki_sha256(pki.leaf_der()).unwrap();
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = l.local_addr().unwrap().port();
             std::thread::spawn(move || support::server::serve_forever_shaped(l, pki, NamedGroup::X25519MlKem768, CipherSuite::Aes128GcmSha256, shape));
-            port
+            (port, spki)
         };
-        let aes = aes_only("closing", support::server::Shape::Bytes(RESPONSE));
-        let aes_updated = aes_only("updated", support::server::Shape::Updated { http: RESPONSE, updates: 1, stale: false });
-        let aes_stale = aes_only("stale", support::server::Shape::Updated { http: RESPONSE, updates: 1, stale: true });
+        let (aes, _) = aes_only("closing", support::server::Shape::Bytes(RESPONSE));
+        let (aes_updated, _) = aes_only("updated", support::server::Shape::Updated { http: RESPONSE, updates: 1, stale: false });
+        let (aes_stale, aes_stale_spki) = aes_only("stale", support::server::Shape::Updated { http: RESPONSE, updates: 1, stale: true });
         // The conditional payments' hosts (`a_weather_refund_*`, `a_release_bounty_*`).
         let (pay_pki, pay_key) = support::server::pki_named(support::HOST);
         let pay_root = dir.join("root-payments.der");
@@ -328,7 +331,7 @@ fn world() -> &'static World {
         std::fs::write(&profiles, text).unwrap();
         let builder = pqtlsn_sol_wire::base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes());
         v.svm.lock().unwrap().set_account(pqtlsn_sol_client::associated_token(&builder, &DREGG_MINT_MAINNET), token_account(&builder, 0)).unwrap();
-        let mut w = World { v, profiles, seats: HashMap::new(), closing, unclosed, big, updated, kept, kept_two, kept_one, aes, aes_updated, aes_stale, rain, dry, crate_version };
+        let mut w = World { v, profiles, seats: HashMap::new(), closing, unclosed, big, updated, kept, kept_two, kept_one, aes, aes_updated, aes_stale, aes_stale_spki, rain, dry, crate_version };
         // The seats, made by `seat create`'s code in the "seats" profile; then every profile has
         // their entries (how a prover reaches them), the seats check servers under the test roots,
         // and `r` takes nothing it is offered here.
@@ -769,10 +772,13 @@ fn a_checked_pool_request_of_a_server_that_refuses_chacha20_is_answered_under_ae
 
 /// The attack of `sol/program/src/open.rs`'s module doc under AES-128-GCM, end to end: the AES-only
 /// stand-in sends a `KeyUpdate` alone in its record and seals the rest under the old key, numbered
-/// on. The check, moving at the update by the commit rule, fails the record after it, so the honest
-/// prover commits nothing (the seat endorses only the prefix the rule admitted): its attempt ends in
-/// error, the request stays OPEN, and nothing of the prover's DREGG moved (no bond posted, so none
-/// at risk). A prover that commits such a record is FAULTED (`e2e.rs`,
+/// on. The requester's client refuses to make a request of it: its probe reads the answer as the
+/// session will. A requester that skipped or raced the probe (a server may answer the probe well
+/// and the session badly) makes the request anyway, declaring AES-128-GCM and the server's key;
+/// then the session's check, moving at the update by the commit rule, fails the record after it,
+/// so the honest prover commits nothing (the seat endorses only the prefix the rule admitted): its
+/// attempt ends in error, the request stays OPEN, and nothing of the prover's DREGG moved (no bond
+/// posted, so none at risk). A prover that commits such a record is FAULTED (`e2e.rs`,
 /// `a_checked_request_faults_only_what_the_prover_committed_against_its_check`, under both suites);
 /// here no honest party ever reaches that.
 #[test]
@@ -781,10 +787,15 @@ fn an_aes_server_sealing_past_its_key_update_under_the_old_key_is_never_committe
     let _g = support::serial();
     let a = w.seats["a"];
     let q = question(w.aes_stale, vec![a], true, Some(Check::TagsAndClose));
-    let req = create(w, &q).request;
+    let refused = answer::create(&ctx(w, "req"), &q, &Out::new(true)).map(|_| ()).unwrap_err();
+    assert!(refused.contains("TLS_AES_128_GCM_SHA256: refused: a committed response record does not decrypt"), "the probe refuses it: {refused}");
+    let q = Question { spki_sha256: Some(w.aes_stale_spki), ..q };
+    let req = answer::create_declared(&ctx(w, "req"), &q, pqtlsn_wire::table::Suite::Aes128GcmSha256, &Out::new(true)).unwrap().request;
+    assert_eq!(w.v.data(&req).unwrap()[rq::SUITE], rq::SUITE_AES_128_GCM);
     let me = key(w, "aesstale").address();
     let before = w.v.dregg(&me);
     let why = attempt(w, "aesstale", &req, &q).map(|_| ()).unwrap_err();
+    eprintln!("HANG-LANE why: {why}");
     let d = w.v.data(&req).unwrap();
     assert_eq!(d[rq::STATE], rq::OPEN, "nothing committed: {why}");
     assert!(w.v.data(&buffer(&me, &req)).is_none(), "no upload left behind");

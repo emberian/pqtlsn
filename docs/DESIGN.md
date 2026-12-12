@@ -1041,10 +1041,10 @@ or read:
 | opening | 1,000 CU a byte whatever the suite, queries and records, `Open`s of 1,330,000 CU a signature: 14,090 lamports a KiB | the same | 13% above the costliest body measured: arrays nested 30 deep, AES-128-GCM, eight queries, 884.1 CU a byte over whole `Open`s (the same body with one query 200.0, crates.io-shaped 131.8 and 530.3; LiteSVM, `attribution.rs`, `the_client_s_simulated_budget_opens_any_response_under_the_cap`); a record's own 8,443 CU over its least 22 bytes is 384 a byte |
 | margin | 50% | 50% | **assumption** |
 | ***Per-session cost, USD*** (the baseline and the traffic of the 20 KiB of allowance past the expected response) | | | |
-| egress (72 MB sent) | 0.00866 | 0.00866 | |
+| egress (72 MB sent) | 0.00864 | 0.00864 | |
 | machine | 0.00010 | 0.00010 | |
 | Solana | 0.00110 | 0.00256 | |
-| total | 0.00986 | 0.01132 | |
+| total | 0.00984 | 0.01130 | |
 | ***Check terms by declared suite*** (`two_party.rs` `checked_fee_terms_under_both_suites`, bb2, whole two-party sessions, `tags+close`; ChaCha20-Poly1305 / AES-128-GCM) | | | |
 | a further response record of an answer | 18,070 / 486 kB | the same | 13 records against 5 of the same bytes (the 12,600 kB before came from batch sessions, records spread across answers) |
 | a further KiB under the check | 604 / 419 kB | the same | a 32,000-byte answer against a short one, two records each |
@@ -1074,7 +1074,7 @@ of a stock seat's floor for the longest checked template with the default limits
 costlier), 395.64 DREGG. At the stock floors a single request of the default limits pays 67 / 69 DREGG unchecked;
 checked, 108 / 110 declaring ChaCha20-Poly1305 and 86 / 88 declaring AES-128-GCM; the largest request (32 requests,
 256 records, `MAX_BUFFER`, the longest template, checked) 1,689.90 to a seat and 1,726.10 to a prover under
-ChaCha20-Poly1305, 868.36 and 904.56 under AES-128-GCM.
+ChaCha20-Poly1305, 868.361 and 904.561 under AES-128-GCM.
 
 ## 11. Attacks, and what stops each
 

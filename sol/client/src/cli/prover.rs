@@ -285,13 +285,14 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
     let seed = answer::prover_seed(&ctx, out)?;
     let pin = answer::prover_pin(&seed);
     out.note(format!(
-        "prover {} (key pin {}) answers {}{} for at least {} DREGG ({} under the check, with a bond up to {} DREGG), plus {} DREGG a started KiB of template, through {}; paid into {}",
+        "prover {} (key pin {}) answers {}{} for at least {} DREGG (under the check {} declaring ChaCha20-Poly1305, {} declaring AES-128-GCM, with a bond up to {} DREGG), plus {} DREGG a started KiB of template, through {}; paid into {}",
         b58(&me),
         pqtlsn_crypto::hex(&pin),
         cfg.servers.as_ref().map_or_else(|| "any server".to_string(), |s| s.join(", ")),
         if only.is_empty() { String::new() } else { format!(" (request {} only)", only.iter().map(b58).collect::<Vec<_>>().join(", ")) },
         dregg(cfg.min_fee),
         dregg(cfg.min_fee.max(cfg.min_fee_checked)),
+        dregg(cfg.min_fee.max(cfg.min_fee_checked_aes128)),
         dregg(cfg.max_bond),
         dregg(cfg.min_fee_per_kb),
         names.iter().cloned().chain(direct.as_ref().map(|d| format!("tabs that dial {}", d.at))).collect::<Vec<_>>().join(", "),
