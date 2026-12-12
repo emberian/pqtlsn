@@ -5,12 +5,13 @@
 // The page in headless Chromium (Playwright from ~/tools/playwright, never installed here). The
 // replayed run answers each RPC call from a recording of what the page asked devnet, so it checks
 // the whole page, decryption included, on the chain's real bytes; an unrecorded call fails it.
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { serve } from "./serve.mjs";
+import { readTape, stamped } from "./tape.mjs";
 
 const PW = process.env.PLAYWRIGHT || join(homedir(), "tools/playwright/node_modules/playwright/index.mjs");
 const LIVE = !!process.env.EXPLORER_LIVE || !!process.env.EXPLORER_RECORD;
@@ -26,17 +27,37 @@ const CLOSED = { request: "GBZvKRC6Mpn12GoRapJQ7x4yAAPqybpvQrDnYTnfiqnS", tape: 
 
 const idle = () => document.body.dataset.done === "1";
 
+// A replay runs only from a recording of the devnet deployment clusters.js names (tape.mjs); a
+// test whose recording is missing or of another deployment is skipped, its reason naming the file.
+const noTape = (name) => !LIVE && readTape(new URL(name, import.meta.url), "EXPLORER_RECORD=1 node --test explorer/test/page.test.mjs").skip;
+
+// Every browser and server a test opened, closed after the file however its test ended (a test
+// that times out or throws leaves nothing running to hold the process open).
+const open_ = new Set();
+after(async () => { for (const close of open_) await close(); });
+
 async function open(route, tapeName, edit = null, query = "cluster=devnet") {
   const { chromium } = await import(PW);
   const srv = await serve();
   const browser = await chromium.launch();
+  const close = async () => { open_.delete(close); await browser.close(); srv.close(); };
+  open_.add(close);
+  try {
+    return await load(browser, route, tapeName, edit, query, srv, close);
+  } catch (e) {
+    await close();
+    throw e;
+  }
+}
+
+async function load(browser, route, tapeName, edit, query, srv, close) {
   const page = await browser.newPage();
   const errors = [];
   // A live endpoint's HTTP 429 is logged by the browser and asked again by the page: not an error.
   page.on("console", (m) => { if (m.type() === "error" && !(LIVE && /status of 429/.test(m.text()))) errors.push(m.text()); });
   page.on("pageerror", (e) => errors.push(e.message));
   const tapePath = tapeName && new URL(tapeName, import.meta.url);
-  const tape = !LIVE && tapePath && existsSync(tapePath) ? JSON.parse(readFileSync(tapePath)) : {};
+  const tape = !LIVE && tapePath ? readTape(tapePath).tape : {};
   if (edit) edit(tape);
   const recorded = {};
   const unrecorded = [];
@@ -60,9 +81,8 @@ async function open(route, tapeName, edit = null, query = "cluster=devnet") {
   await page.waitForFunction(idle, null, { timeout: LIVE ? 240000 : 60000 });
   const text = await page.textContent("main");
   const done = async () => {
-    if (RECORD && tapePath) writeFileSync(tapePath, JSON.stringify(recorded, null, 0) + "\n");
-    await browser.close();
-    srv.close();
+    if (RECORD && tapePath) writeFileSync(tapePath, JSON.stringify(stamped(recorded), null, 0) + "\n");
+    await close();
   };
   // The signatures the page was given for an address (from the recording, or live): a request's
   // budget is counted against the transactions it has.
@@ -81,7 +101,7 @@ const BUDGET = {
   request: (txs) => 5 + txs,
 };
 
-test("a cold load of the overview stays within its call budget, and a reload asks almost nothing", { skip: NO_PW, timeout: 300000 }, async () => {
+test("a cold load of the overview stays within its call budget, and a reload asks almost nothing", { skip: NO_PW || noTape("devnet-overview.json"), timeout: 300000 }, async () => {
   const { page, text, errors, unrecorded, calls, done } = await open("", "devnet-overview.json");
   try {
     assert.deepEqual(unrecorded, []);
@@ -100,7 +120,7 @@ test("a cold load of the overview stays within its call budget, and a reload ask
   }
 });
 
-test("a closed devnet request's response is opened from its transactions, every check passing", { skip: NO_PW, timeout: 300000 }, async () => {
+test("a closed devnet request's response is opened from its transactions, every check passing", { skip: NO_PW || noTape(CLOSED.tape), timeout: 300000 }, async () => {
   const { page, text, errors, unrecorded, calls, sigsOf, done } = await open(`request/${CLOSED.request}`, CLOSED.tape);
   try {
     assert.deepEqual(unrecorded, [], "every RPC call is in the recording");
@@ -128,7 +148,7 @@ test("a closed devnet request's response is opened from its transactions, every 
   }
 });
 
-test("the same request with one ciphertext byte changed in its Write fails its tag and R, and the seat's endorsement of the Commit's R still verifies", { skip: NO_PW || (LIVE && "replay only"), timeout: 120000 }, async () => {
+test("the same request with one ciphertext byte changed in its Write fails its tag and R, and the seat's endorsement of the Commit's R still verifies", { skip: NO_PW || (LIVE && "replay only") || noTape(CLOSED.tape), timeout: 120000 }, async () => {
   const { b58decode, b58encode } = await import("../codec.js");
   const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
   // A byte inside record 0's ciphertext: past the endorsement and the record's 5-byte header.
@@ -164,7 +184,7 @@ test("the same request with one ciphertext byte changed in its Write fails its t
 // stored is in the response decrypted from the chain. Cargo's own index gives the same checksum.
 const ANYHOW = { request: "EBedZHYvjTmXiwf5gVLRoDjHeXP73ugWJjrGRdmGGGqY", tape: "devnet-EBedZHYv.json", checksum: "4c95c10ba0b00a02636238b814946408b1322d5ac4760326e6fb8ec956d85775" };
 
-test("a sentry reading's request opens to crates.io's document holding the checksum the sentry stored", { skip: NO_PW, timeout: 300000 }, async () => {
+test("a sentry reading's request opens to crates.io's document holding the checksum the sentry stored", { skip: NO_PW || noTape(ANYHOW.tape), timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`request/${ANYHOW.request}`, ANYHOW.tape);
   try {
     assert.deepEqual(unrecorded, []);
@@ -180,7 +200,7 @@ test("a sentry reading's request opens to crates.io's document holding the check
   }
 });
 
-test("the devnet sentry's artifacts decode: checksums, a yank, the seat each reading is as good as", { skip: NO_PW, timeout: 300000 }, async () => {
+test("the devnet sentry's artifacts decode: checksums, a yank, the seat each reading is as good as", { skip: NO_PW || noTape("devnet-sentry.json"), timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open("sentry", "devnet-sentry.json");
   try {
     assert.deepEqual(unrecorded, []);
@@ -203,7 +223,7 @@ const POOL = { request: "4n9j9iPJWoY37QdwyGUJPp5MavrmSDeFBRSXXrLADgXN", tape: "d
 const WASM_BUILT = existsSync(new URL("../pqtlsn_extract.wasm", import.meta.url));
 if (!WASM_BUILT && process.env.PQTLSN_NO_SKIP) throw new Error("PQTLSN_NO_SKIP: explorer/pqtlsn_extract.wasm not built (seat/build.sh)");
 
-test("a closed request's query is answered by the program's own extractor on the decrypted response", { skip: NO_PW || (!WASM_BUILT && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)"), timeout: 300000 }, async () => {
+test("a closed request's query is answered by the program's own extractor on the decrypted response", { skip: NO_PW || (!WASM_BUILT && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)") || noTape(POOL.tape), timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`request/${POOL.request}`, POOL.tape);
   try {
     assert.deepEqual(unrecorded, []);
@@ -229,7 +249,7 @@ test("a closed request's query is answered by the program's own extractor on the
 // transactions carry.
 const SILENT = { seat: "Aa4wigmJRvGZFSyyhJGQfqBNSXqSgVrEPdNtuZJ2ds7y", request: "7m6CuGFzDtuBv2d2aAKchVz2gXfifrBAsCkB6CPPaheS", tape: "devnet-Aa4wigmJ.json" };
 
-test("a seat's silence is told from the ledger: a commitment it endorsed and never released, logged at Settle", { skip: NO_PW, timeout: 300000 }, async () => {
+test("a seat's silence is told from the ledger: a commitment it endorsed and never released, logged at Settle", { skip: NO_PW || noTape(SILENT.tape), timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`seat/${SILENT.seat}`, SILENT.tape);
   try {
     assert.deepEqual(unrecorded, []);
@@ -261,7 +281,7 @@ test("live: the overview reads devnet and every current-layout fulfilled request
   }
 });
 
-test("a devnet link naming other program ids reads devnet's own, and says it ignored them", { skip: NO_PW || (LIVE && "replay only"), timeout: 120000 }, async () => {
+test("a devnet link naming other program ids reads devnet's own, and says it ignored them", { skip: NO_PW || (LIVE && "replay only") || noTape(CLOSED.tape), timeout: 120000 }, async () => {
   const attacker = "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR"; // any other address
   const { page, text, unrecorded, done } = await open(`request/${CLOSED.request}`, CLOSED.tape, null, `cluster=devnet&program=${attacker}&sol=${attacker}&sentry=${attacker}`);
   try {

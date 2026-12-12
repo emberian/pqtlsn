@@ -20,12 +20,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..", "..");
 const { b58encode: b58 } = await import(pathToFileURL(join(root, "explorer", "codec.js")).href);
+const { readTape, stamped } = await import(pathToFileURL(join(root, "explorer", "test", "tape.mjs")).href);
 const { readKeypair, freshKeypair, injectWallet: injectNodeWallet, confirmSummaries } = await import(pathToFileURL(join(root, "seat", "node-key.mjs")).href);
 const PW = process.env.PLAYWRIGHT || join(homedir(), "tools/playwright/node_modules/playwright/index.mjs");
 const NO_PW = !existsSync(PW) && `no Playwright at ${PW} (set PLAYWRIGHT)`;
 // Without Playwright the page tests are skipped; under PQTLSN_NO_SKIP (CI) that fails.
 if (NO_PW && process.env.PQTLSN_NO_SKIP) throw new Error(`PQTLSN_NO_SKIP: ${NO_PW}`);
 const RECORD = !!process.env.APPS_RECORD, WRITE = !!process.env.APPS_LIVE_WRITE;
+// A replay runs only from a recording of the devnet deployment explorer/clusters.js names
+// (explorer/test/tape.mjs); a missing recording or one of another deployment skips its test by name.
+const noTape = (tape) => !(RECORD || WRITE) && readTape(join(here, `${tape}.json`), "APPS_RECORD=1 node --test sol/apps/test/pages.test.mjs").skip;
 const RPC = "https://api.devnet.solana.com";
 // The devnet attestation of sol/DEVNET.md ("A lockfile attestation, filled by a keeper and then
 // flagged"): subject 9JNNrMfs…, 12 crates.io entries, log 0.4.10 yanked, time 0.3.36 with an advisory.
@@ -69,7 +73,7 @@ async function open(browser, path, tape, { edit = null, missing = null, live = R
   page.on("console", (m) => { if (m.type() === "error" && !/status of 429/.test(m.text())) errors.push(m.text()); });
   const tapePath = tape && join(here, `${tape}.json`);
   const recorded = {}, calls = {};
-  const replay = !live && tapePath && existsSync(tapePath) ? JSON.parse(readFileSync(tapePath, "utf8")) : {};
+  const replay = !live && tapePath ? readTape(tapePath).tape : {};
   await page.route(`${RPC}/**`, async (r) => r.fallback());
   await page.route(RPC, async (r) => {
     const body = JSON.parse(r.request().postData());
@@ -93,12 +97,12 @@ async function open(browser, path, tape, { edit = null, missing = null, live = R
     const result = edit ? edit(body.method, body.params, structuredClone(replay[k])) : replay[k];
     return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ jsonrpc: "2.0", id: body.id, result }) });
   });
-  return { ctx, page, errors, calls, save: () => { if (RECORD && tapePath) writeFileSync(tapePath, JSON.stringify(recorded) + "\n"); } };
+  return { ctx, page, errors, calls, save: () => { if (RECORD && tapePath) writeFileSync(tapePath, JSON.stringify(stamped(recorded)) + "\n"); } };
 }
 
 const text = (page, sel) => page.locator(sel).innerText();
 
-test("watchtower: the devnet attestation, every reader check made in the browser, within its RPC budget", { skip: NO_PW || (WRITE && "write run"), timeout: 300000 }, async () => {
+test("watchtower: the devnet attestation, every reader check made in the browser, within its RPC budget", { skip: NO_PW || (WRITE && "write run") || noTape("tape-watchtower"), timeout: 300000 }, async () => {
   const { chromium } = await import(PW);
   const browser = await chromium.launch();
   try {
@@ -121,7 +125,7 @@ test("watchtower: the devnet attestation, every reader check made in the browser
   } finally { await browser.close(); }
 });
 
-test("watchtower: one changed byte of a posted checksum fails the digest and that entry's reading", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+test("watchtower: one changed byte of a posted checksum fails the digest and that entry's reading", { skip: NO_PW || ((RECORD || WRITE) && "replay only") || noTape("tape-watchtower"), timeout: 120000 }, async () => {
   const { chromium } = await import(PW);
   const browser = await chromium.launch();
   try {
@@ -245,7 +249,7 @@ const ATTACKER_ADMIN = b58(new Uint8Array(32).fill(9));
 const noAccounts = (method, params) => (method === "getMultipleAccounts" ? { context: { slot: 400000000 }, value: params[0].map(() => null) } : undefined);
 const badgeAlt = (page) => page.locator(`#att-${ATTESTATION} img`).getAttribute("alt");
 
-test("watchtower: a link's lockfile=, seat= and sentryAdmin= change nothing; the page names them as ignored", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+test("watchtower: a link's lockfile=, seat= and sentryAdmin= change nothing; the page names them as ignored", { skip: NO_PW || ((RECORD || WRITE) && "replay only") || noTape("tape-watchtower"), timeout: 120000 }, async () => {
   const { chromium } = await import(PW);
   const browser = await chromium.launch();
   try {
@@ -262,7 +266,7 @@ test("watchtower: a link's lockfile=, seat= and sentryAdmin= change nothing; the
   } finally { await browser.close(); }
 });
 
-test("watchtower: an attestation naming another seat and sentry gets no project label, however the link names them; its badge is red", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+test("watchtower: an attestation naming another seat and sentry gets no project label, however the link names them; its badge is red", { skip: NO_PW || ((RECORD || WRITE) && "replay only") || noTape("tape-watchtower"), timeout: 120000 }, async () => {
   const { chromium } = await import(PW);
   await up();
   const { b58decode } = await import(pathToFileURL(join(site, "sol", "explorer", "codec.js")).href);
@@ -291,7 +295,7 @@ test("watchtower: an attestation naming another seat and sentry gets no project 
   } finally { await browser.close(); }
 });
 
-test("watchtower: a program redeployed since its attestation fails check 6, and the badge says so in red", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+test("watchtower: a program redeployed since its attestation fails check 6, and the badge says so in red", { skip: NO_PW || ((RECORD || WRITE) && "replay only") || noTape("tape-watchtower"), timeout: 120000 }, async () => {
   const { chromium } = await import(PW);
   const browser = await chromium.launch();
   try {
