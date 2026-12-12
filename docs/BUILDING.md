@@ -112,13 +112,13 @@ feeds programs deployed beside these):
 | registry sentry | `7zpU9d9rzAL6kjNGETQzRMHEgrW9FaH6bw2n5r5dEG64` |
 | DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
-| a demo seat you may use | `HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX` at `2.31.77.40:47910` (TCP) |
+| a demo seat you may use | `ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL` at `2.31.77.40:47910` (TCP) |
 
 The demo seat is a `pqtlsn-sol seat run` on one of our build machines. **There is no promise of uptime**: it may be
-stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address), and it
-serves only `api.kraken.com`, `api.npmjs.org`, `crates.io`, `pq.cloudflareresearch.com` and `api.osv.dev`, at most
-two sessions at once, for a seat fee of 0. Whatever it sees is what any seat sees (DESIGN.md); the response of a
-request you make becomes public on-chain.
+stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address). It
+serves any host, at most four sessions at once, for the stock seat fee (67 test DREGG, 91 under the response check,
+more for longer templates, more requests or larger response limits: `ask` prints the sum before it signs). Whatever
+it sees is what any seat sees (DESIGN.md); the response of a request you make becomes public on-chain.
 
 A self request against it, as a stranger to this project would make it:
 
@@ -132,14 +132,15 @@ pqtlsn-sol init --cluster devnet --keypair me.json
 # The demo seat goes into the profile: its account and where it listens.
 cat >> "$PQTLSN_SOL_HOME/profiles.toml" <<'END'
 [devnet.seats.demo]
-account = "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX"
+account = "ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL"
 tcp = "2.31.77.40:47910"
 END
-pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat demo --seat-fee 0
+pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat demo
 ```
 
-A seat fee of 0 escrows nothing and an empty token account is enough; the test mint has no mint authority, so
-test DREGG comes only from someone who holds it. To run your own seat or prover on devnet instead, follow
+The seat fee is escrowed from your DREGG account when the request is created and paid to the seat's owner at
+settlement (with the builders' 5% beside it). The test mint has no mint authority, so test DREGG comes only from
+someone who holds it: the deployer above holds most of it; ask for some in an issue. To run your own seat or prover on devnet instead, follow
 [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md) and [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) with the profile
 `init --cluster devnet` wrote; `sol/DEVNET.md` lists the configurations of the seats and the prover that ran there.
 

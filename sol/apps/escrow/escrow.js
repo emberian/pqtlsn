@@ -474,7 +474,7 @@ function provePanel(bet, b, url, ready) {
   box.append(h("label", {}, "The bet's URL ", urlIn));
   box.append(tabPoolCard(bet, b, checkUrl, ready));
   // (b) The project's devnet prover through the project's seat.
-  const poolSeat = svc.seat && b.neutral.includes(svc.seat) && svc.seatServers?.includes(b.name);
+  const poolSeat = svc.seat && b.neutral.includes(svc.seat) && (svc.seatServers == null || svc.seatServers.includes(b.name));
   const devAccepted = !b.provers.length || b.provers.includes(svc.prover);
   if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
     h("p", { class: "notice" }, `A pool request listing the devnet prover daemon (${short(svc.prover)}) first${b.provers.length > 1 ? ", the bet's other listed provers after it" : b.provers.length ? "" : ", alone (the bet takes neutral evidence from any prover)"}, and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a bet that matters, the prover is you (below) and the seat is your opponent's own or a neutral one neither of you runs. It costs you only transaction fees and the request's rent, which this page returns by closing the request once the bet has its reading: the daemon and the seat charge nothing on devnet.`),

@@ -58,241 +58,256 @@ escrow `9CreYT4P…`, the lockfile attestation `EhMf6ETR…`, the feeds `8UdzXae
 ## Seats, a prover, a keeper and a relay that stay up
 
 Each was set up as `docs/RUNNING_A_SEAT.md` and `docs/RUNNING_A_PROVER.md` give it: `pqtlsn-sol init --cluster devnet
---keypair <its key>` (the profile names every program of the table above), then `seat create` / `seat run` or
-`prover run`, now with the binaries of `31013b6` (the commit the site is published from), built on bb2 from an export
-(`pqtlsn` `30148390…`, `pqtlsn-sol` `d2324866…`) and copied to persvati; the runs below used `210d2ed`'s and `13b23d5`'s. Each runs detached under `swarm-build`'s cgroup with a
-PID file; each directory's `start.sh` refuses to start a second copy. The Solana keys are the previous deployment's
-(made on their own machines, funded from the deployer); the seat seeds are new, made by `seat create`.
+--keypair <its key>` (with `--base` and the application ids before the cluster table named them), then `seat create`
+/ `seat run`, `prover run` or `relay`, now with the binaries of `18f6548` (`16cd32e` with the cluster table naming
+these ids; built on bb2 from an export, `pqtlsn` `e3d171da…`, `pqtlsn-sol` `ad3f8ebb…`, and copied to persvati).
+Each runs detached under `swarm-build`'s cgroup with a PID file; each directory's `start.sh` refuses to start a
+second copy, and reads the binary directory from the file `bin` beside it. The Solana keys are the previous
+deployments' (made on their own machines, funded from the deployer); the seat seeds are new, made by `seat create`
+(a height-16 Jorts key: 3.2 s on bb2's 32 threads).
 
 | | account | key (pays, is paid) | reached at | directory | stop |
 |---|---|---|---|---|---|
-| bb2 seat | [`HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX`](https://explorer.solana.com/address/HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX?cluster=devnet) (link key pin `b8844c10…`) | `4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo` | TCP `2.31.77.40:47910` | `/home/build/pqtlsn-devnet2/seat/` (profile in `home/`, seeds in `home/devnet/seat-bb2/`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet2/seat/seat.pid)'` |
-| persvati seat | [`BSd6EHqcXTm5EnXg9bbukdExbNbdbCvypQGxwmwkGM4w`](https://explorer.solana.com/address/BSd6EHqcXTm5EnXg9bbukdExbNbdbCvypQGxwmwkGM4w?cluster=devnet) (link key pin `041005a4…`) | `CKtGjWedZHfF2wbHYjog1eWTbWQsMwFqawmZqdnm4yRu` | TCP `192.168.50.120:47910` (home LAN only) | `/home/ember/mdpool/pqtlsn/devnet2/seat/` | `ssh persvati-lan 'kill $(cat /home/ember/mdpool/pqtlsn/devnet2/seat/seat.pid)'` |
-| bb2 prover (`prover run`) | prover `9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn` (ML-DSA pin `b699e1f5…`) | itself | dials out only; its one seat is bb2's at `127.0.0.1:47910` | `/home/build/pqtlsn-devnet2/prover/` | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet2/prover/prover.pid)'` |
-| bb2 keeper | `8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU` | itself | dials the bb2 seat at `127.0.0.1:47910` | `/home/build/pqtlsn-devnet2/keeper/` (`keeper-loop.sh`, `keeper.out`) | `ssh bb2 'kill -- -$(cat /home/build/pqtlsn-devnet2/keeper/keeper.pid)'` (the loop and a pass in flight) |
-| bb2 relay (`pqtlsn relay`) | | | WebTransport UDP `2.31.77.40:47971`, provers TCP `2.31.77.40:47972` | `/home/build/pqtlsn-devnet2/relay/` (`registration.hex`, `provers`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet2/relay/relay.pid)'` |
+| bb2 seat | [`ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL`](https://explorer.solana.com/address/ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL?cluster=devnet) (link key pin `5f1e1a63…`) | `4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo` | TCP `2.31.77.40:47910` | `/home/build/pqtlsn-devnet3/seat/` (profile in `home/`, seeds in `home/devnet/seat-bb2/`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet3/seat/seat.pid)'` |
+| persvati seat | [`H6VHktD2Mz46pv7Khi74txFzkSe7HjAjoz45bH5sV8oA`](https://explorer.solana.com/address/H6VHktD2Mz46pv7Khi74txFzkSe7HjAjoz45bH5sV8oA?cluster=devnet) (link key pin `d3da8db5…`) | `CKtGjWedZHfF2wbHYjog1eWTbWQsMwFqawmZqdnm4yRu` | TCP `192.168.50.120:47920` (home LAN only) | `/home/ember/mdpool/pqtlsn/devnet3/seat/` | `ssh persvati-lan 'kill $(cat /home/ember/mdpool/pqtlsn/devnet3/seat/seat.pid)'` |
+| bb2 pool prover (`prover run`) | prover `9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn` (ML-DSA pin `b699e1f5…`) | itself | dials its seat (bb2's, `127.0.0.1:47910`); tabs dial its direct endpoint, WebTransport UDP `2.31.77.40:47930` | `/home/build/pqtlsn-devnet3/prover/` (registration in `home/devnet/prover-direct/registration.hex`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet3/prover/prover.pid)'` |
+| bb2 keeper | `8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU` | itself | dials the bb2 seat at `127.0.0.1:47910` | `/home/build/pqtlsn-devnet3/keeper/` (`keeper-loop.sh`, `keeper.out`) | `ssh bb2 'kill -- -$(cat /home/build/pqtlsn-devnet3/keeper/keeper.pid)'` (the loop and a pass in flight) |
+| bb2 relay (`pqtlsn-sol relay`, open admission) | | | WebTransport UDP and provers TCP, both `2.31.77.40:47970` | `/home/build/pqtlsn-devnet3/relay/` (`home/devnet/relay/registration.hex`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet3/relay/relay.pid)'` |
 
 Before stopping one, check that its PID file still names it: `tr '\0' ' ' < /proc/$(cat <pid file>)/cmdline` shows
-`pqtlsn-sol seat run bb2` (or `seat run persvati`, `prover run`, `sh …/keeper-loop.sh`, `pqtlsn relay …`). Never start
-a second `seat run` on a seat's keys or restore its journal (`docs/RUNNING_A_SEAT.md`).
+`pqtlsn-sol seat run bb2` (or `seat run persvati`, `prover run`, `sh …/keeper-loop.sh`, `pqtlsn-sol … relay …`).
+Never start a second `seat run` on a seat's keys or restore its journal (`docs/RUNNING_A_SEAT.md`).
 
-- The seats serve `api.kraken.com`, `api.npmjs.org`, `crates.io`, `pq.cloudflareresearch.com` (bb2's also
-  `api.osv.dev`, `api.moonshot.ai` and `api.kimi.com`), both engines, `min_fee` 0, at most 2 sessions at once on bb2 and 1 on persvati, a 120 s phase
-  deadline, and read the chain at `confirmed` from api.devnet.solana.com. `seat run` posts each release and settles
-  what the seat is owed itself. Created by `seat create` ([SWm1s1vy…](https://explorer.solana.com/tx/SWm1s1vyDoFJMKK3W8i6i77dVWaZyhzenuZQGhC8CNSMD9ZKTsGosXqtu9NH1e9wChaYk5hAxhkj6sW5X9ZnHrb?cluster=devnet), 16,529 CU;
-  [3vsxLDKJ…](https://explorer.solana.com/tx/3vsxLDKJkRwGXn7BB7GUrYoxUHZD5k6PmiwhYDQ8VXEHUyHErkZckqnQS5z1oZ4ENHi2dFV6SXujiGVDZ65s5V8A?cluster=devnet), 15,029 CU), release keys good for 10,000,000 slots.
-- The prover's profile section: `min_fee` 0, `max_bond` 400 DREGG, servers `api.kraken.com`, `api.npmjs.org`,
-  `crates.io`, seats `["bb2"]`, `poll_s` 20: it claims pool requests naming it or no prover, those under the response
-  check included (their bond is the seat fee and its builders' share).
-- The keeper is a shell loop (`keeper-loop.sh`, 6 GB cap): each pass `pqtlsn-sol lockfile keep --rounds 1` (every
-  OPEN attestation that accepts the bb2 seat: a notarized crates.io reading per entry, counted, the bounty to the
-  keeper) and every tenth `pqtlsn-sol lockfile watch --rounds 1` (crates.io's index and OSV polled with ordinary
-  HTTP; a yank or advisory an attestation lacks gets one notarized reading, then `Flag`), then 60 s of sleep. The
-  demo pages name it (`sol/apps/lib/chain.js`, `SERVICES.devnet`).
-- The relay lists one prover key, the Mac's (pin `94f66c71…`), and carries a browser seat's sealed session to it
-  unread.
-
-The two registry sentries (`pqtlsn-sol sentry init`): crates.io's `3fRxDawEeE2YCiXByp4CSDaeCSVoHa6us1GhADNySFCj`
-(admin the deployer; seats bb2 and persvati; key `3a5b815e…`) and OSV's `DfMuQqXhZccoqQsKhe5bTpS4C4ZSRp72pM9SDwPCjkvz`
-(admin `GjjDQQBwbvF2DRgD4Zz7MuWG9GY5oWTBuAbX1hyH7J3z`; seat bb2; key `876bcc26…`).
+- The seats serve any host (`serve.servers` unset), both engines, at the stock fees `seat create` writes (67 DREGG,
+  91 under the response check, and the per-KiB, per-request and per-record terms), at most 4 sessions and 8,000 MB on
+  bb2 and 3 and 6,000 MB on persvati. bb2's seat holds one session a prover prepared ahead, for any key against a
+  22-bit puzzle (`limits.prepared.puzzle_bits`).
+- The prover's profile section: the stock prover fees (69 DREGG, 93 under the check, 4.2 a started KiB of
+  template), `max_bond` the stock 377.79 DREGG, servers `api.kraken.com`, `api.npmjs.org`, `crates.io`,
+  `api.osv.dev`, `pq.cloudflareresearch.com`, seats `["bb2"]`, `poll_s` 10; `[prover.warm]` one session prepared
+  ahead with bb2 for one request of up to 768 B (authenticated, X25519MLKEM768, held up to 565 s and prepared again);
+  `[prover.direct]` bound on `0.0.0.0:47930`, published as `2.31.77.40:47930` (`wait_s` 90). Its registrations for
+  the coming fifteen epochs are in `sol/apps/lib/chain.js` (`SERVICES.devnet.proverDirect`).
+- The keeper is a shell loop (`keeper-loop.sh`, 6 GB cap): each pass `pqtlsn-sol lockfile keep --rounds 1` and every
+  tenth `pqtlsn-sol lockfile watch --rounds 1`, then 60 s of sleep.
+- The relay admits any prover that proves its key may commit an OPEN request of the program (no list), with the
+  default bounds (32 sessions, 256 MiB a session, 4 GiB of egress a UTC day).
 
 ## Runs
 
-From the Mac (binaries of `210d2ed`, a profile made by `init --cluster devnet` for a fresh key,
-`Fs5knj6EZLoAUjMnsywPVb8jXedBgwJf9MArHY9MJ1pS`, funded from the deployer with 0.5 SOL and 20,000 test DREGG), api.kraken.com
-`/0/public/Time`, `/result/unixtime`, the authenticated engine unless said. Since the split a response's buffer
-creation, `Commit`, its one `Write` and `Seal` go in one v1 transaction and the seat's `Release` carries the first
-`Open`.
+Every run below used the binaries of `16cd32e` or `18f6548` (the same but for the cluster table), from a Mac on a
+home uplink (requester `Fs5knj6EZLoAUjMnsywPVb8jXedBgwJf9MArHY9MJ1pS`) unless it says otherwise, against the seats
+above. CU and fees are the transactions' own (`getTransaction`).
 
-### A stranger's self request, as `docs/BUILDING.md` gives it
+### A self request through the bb2 seat, at the stock fee
 
-`init`, the demo seat appended to the profile, then `pqtlsn-sol ask … --seat demo --seat-fee 0` (with `--yes` for the
-script): request [`GBZvKRC6Mpn12GoRapJQ7x4yAAPqybpvQrDnYTnfiqnS`](https://explorer.solana.com/address/GBZvKRC6Mpn12GoRapJQ7x4yAAPqybpvQrDnYTnfiqnS?cluster=devnet), FULFILLED `1797009570`, session 58.0 s from the home
-uplink to bb2, 64 s in all; settled and closed in one transaction.
+`ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat bb2`: request
+[`7YbdQ6nV8CcWacV2heAK4VW92bJcMqgEamPCt4y7r1nA`](https://explorer.solana.com/address/7YbdQ6nV8CcWacV2heAK4VW92bJcMqgEamPCt4y7r1nA?cluster=devnet), seat fee 67 DREGG, FULFILLED (`1797094418`), session 90.9 s
+(authenticated, cold, over the WAN), settled and closed.
 
 | step | CU | fee (lamports) | tx | transaction |
 |---|---:|---:|---|---|
-| create_request | 16,591 | 5,000 | legacy | [nEdoBh79…](https://explorer.solana.com/tx/nEdoBh79kyJwjhc8F3XqbSTYMe71D8mw6Pa7f2e7uYYPgAG7FR29xDvCscEfxWFm121TVaSGR6RTveupnNR2L4h?cluster=devnet) |
-| system + system + commit + write + seal | 15,036 | 5,000 | v1 | [2Yk2dfSK…](https://explorer.solana.com/tx/2Yk2dfSKdga4L1hJ3irdWYLMdKBZKGSXty8ktHwnrMHoheSYEnyKyUKnfQATtdWPtUyB93eRbY2AL5nRboh1HKLx?cluster=devnet) |
-| release + open | 251,453 | 5,000 | legacy | [388SJZBk…](https://explorer.solana.com/tx/388SJZBkbVMah8fJmCrbVeCf3gXKw2xn7HXTTEB7xqwczYDttAgAhodH8PwKyY9mAjPjne49RwgQBT5ehZjAbnt3?cluster=devnet) |
-| settle + close_buffer + close_request | 9,841 | 5,000 | legacy | [PT8g3C2m…](https://explorer.solana.com/tx/PT8g3C2mE7JwuGVhc4gNXe86veJBWArvWHrLLxCj2XcyosahbdorTzZfDmKPhKRakjB9D6mH7AYvStTUWErxHhm?cluster=devnet) |
+| create_request | 19,484 | 5,000 | legacy | [2JJTYJxX…](https://explorer.solana.com/tx/2JJTYJxXcc1BmvXrYhB1QQ2RtE6bLpixYqp3hBV2GxrWa7o5WbiJuW9KSZvSzaurghbx19Z3EaPya422r983q4ch?cluster=devnet) |
+| system + system + write + commit | 71,508 | 5,000 | v1 | [4HRpX73h…](https://explorer.solana.com/tx/4HRpX73hWvuph6qyhzy4gQFtaDsG1D9ncUL39jPdjwZoHwb7dR9Xo563wcURoCiyXHkessj7scx27sBkutivBCrc?cluster=devnet) |
+| release + open | 212,287 | 7,346 | legacy | [59C72xWn…](https://explorer.solana.com/tx/59C72xWnfsZGgW2fMQcEnPQFFd4es3PimiFXFhHx5fGGHwF12MrH4WNg9sGpCfqUvuPQpeEcH7xrfRYDhXGVRfFd?cluster=devnet) |
+| settle + close_buffer + close_request | 19,925 | 5,000 | legacy | [4LFJMbCd…](https://explorer.solana.com/tx/4LFJMbCdwC82h8WpuwUjyggxB7xLXuQc5zi2LsidYUvfmzHCFYgMixEDwwU73SV1wP3iXw9YTKGVELkMoQJuKJ6B?cluster=devnet) |
+
+### A pool request under the response check, served by the prover from a session prepared ahead
+
+`request create https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --pool --seat bb2
+--prover 9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn` with every other term its default: the response check
+`tags+close`, the response limit from the probe (6 records, 3,072 B), the stock fees (prover 104.55 DREGG, seat
+102.1 DREGG, builders 10.3325: 216.9825 escrowed), the template in its template buffer. Request
+[`GQXbEW5idd1paZeB3Bv9AH5P4fRoPujQhxXX3PRofrZj`](https://explorer.solana.com/address/GQXbEW5idd1paZeB3Bv9AH5P4fRoPujQhxXX3PRofrZj?cluster=devnet): the prover bound a session it had prepared 505 s earlier, ran
+24.4 s from the bind, posted its bond (107.205 DREGG), and the request was FULFILLED (`1797094501`) 33 s after its
+creation landed; the prover settled (its fee and its bond back) and closed its buffer, the requester closed the
+request.
+
+| step | CU | fee (lamports) | tx | transaction |
+|---|---:|---:|---|---|
+| system + system + write + create_request | 23,117 | 5,000 | legacy | [4GpPkdPP…](https://explorer.solana.com/tx/4GpPkdPPpUp1cYUCokF5HWJugFBhRcfV8EV5P8J2yBZopisUpfZRdBJuAmN2TsqMcXgQ4eQJNMNn67QfEhSD3vFy?cluster=devnet) |
+| system + system + write + commit | 77,221 | 5,000 | v1 | [4caCaAZ3…](https://explorer.solana.com/tx/4caCaAZ3ZjLEwPpiSmeS8eMwnLEJUkBqoFdj1nYToSzSn13NhgBww5Fu2yspNmBnzZLnq6ehqhiJneSAjotW35TM?cluster=devnet) |
+| release + open | 212,066 | 7,343 | legacy | [R5Lff2Ha…](https://explorer.solana.com/tx/R5Lff2Haxu9r8k8BJGFWzb6gi1dihoFf91PYyxyGXicThcWuvpXgWUTDp4iWbp4VtQocJzotFh591zFhM57chqr?cluster=devnet) |
+| settle | 17,255 | 5,000 | legacy | [3BfXfRtC…](https://explorer.solana.com/tx/3BfXfRtCso562cj4T2A8zyxV9Zuu3kqAu8fAKmHH4EYC8GfScDD3FjuNrU674mGazhv7NRpMGTBZLJfdtJ6LamtS?cluster=devnet) |
+| close_buffer | 2,183 | 5,000 | legacy | [2hENyjda…](https://explorer.solana.com/tx/2hENyjdaGKsPHCSSJSrf8aMWHY7vsEz6LFhgHLNuQmN8NAzGJZoHfhnHrvUyPSFCwRxavDz15BEAA7THdrAu9aT?cluster=devnet) |
+| close_request | 5,756 | 5,000 | legacy | [3tjcdj7j…](https://explorer.solana.com/tx/3tjcdj7jecELnqCwP1XVdhTKuUECHVG9XhDTNuQ55TUDRSwWm6VEyJpDrZnA8NTAEhRd3QemmSC6gi4habJGwY8Q?cluster=devnet) |
+
+### Four requests in one session
+
+`ask https://api.npmjs.org/downloads/point/last-day/{react,vue,svelte,lodash} --pointer /downloads --type number
+--seat bb2`: request [`2p68mqhThg2ELYCYGZNjLWXLNMhDKhSoh5hBBdKaBr4k`](https://explorer.solana.com/address/2p68mqhThg2ELYCYGZNjLWXLNMhDKhSoh5hBBdKaBr4k?cluster=devnet), its results account (responses 2 to 4)
+beside it; seat fee 79.18 DREGG (67 + 3 × 3.9 for the further requests + 4 KiB × 0.12 of response); session 138.7 s;
+FULFILLED with the four counts (44,444,129, 4,355,111, 1,737,669, 33,782,835), settled and closed.
+
+| step | CU | fee (lamports) | tx | transaction |
+|---|---:|---:|---|---|
+| system + system + create_request | 20,896 | 5,000 | legacy | [2P1TCPrx…](https://explorer.solana.com/tx/2P1TCPrx1aJZ2jjVcVPUKqUSsbFg2DRWJQcNLwXayo45g6xm2AN4uT8CFYDgMQWuyKRdHuxq1GHYc6ZjQpi9nfdf?cluster=devnet) |
+| system + system + write | 1,357 | 5,000 | v1 | [2cRYCncp…](https://explorer.solana.com/tx/2cRYCncpEAz4WggRoVNWSXReRCynivMk5hZY4e3UNq7SHTXaJnJESZ6gwmCX3DY4JJoojEVh6sknGiPN6PEHtJCF?cluster=devnet) |
+| write + commit | 73,428 | 5,000 | v1 | [4umUgih7…](https://explorer.solana.com/tx/4umUgih736uQ3HDDC6gqn2BjkLNKkTcc8srUy2wxkP8Hn3XCoaR9sSP6rP8iyHz3ACB2CL33inH5XduxU9hVmrgt?cluster=devnet) |
+| release + open | 719,807 | 12,928 | legacy | [5AWg8ggA…](https://explorer.solana.com/tx/5AWg8ggAgJGiU2fjqcM1NvY7acidJwNWsZ2mUbAoNASwYCgvgpJbkfipqm6zpj3dw2Wg3EkyUEvspqbnVpagedLP?cluster=devnet) |
+| settle + close_buffer + close_request | 20,815 | 5,000 | legacy | [utmb7Tmf…](https://explorer.solana.com/tx/utmb7TmfdwJiZR6QJaSjMztkWMSLfqGMLsDhTmmqAmj4KKyGYoDFSd6CKVpkhcxVUL8nusPMmSzJkm4JZ5D39X9?cluster=devnet) |
+
+The same with four crates.io version documents (`/version/checksum`, 14 records, 12,129 B) committed and was
+released, and then no `Open` could land: request [`gmrZeiyCMbg1EB6LCM791bqvJWdUnQA1CD7NpsuzUnc`](https://explorer.solana.com/address/gmrZeiyCMbg1EB6LCM791bqvJWdUnQA1CD7NpsuzUnc?cluster=devnet). The client
+asks `open_budget` (14,336 B for ChaCha20 and one query, budgeted at 89 CU a byte), and on those bytes the program
+spends about 98 to 100 CU a byte (simulated: 4,096 B 371,528 CU, 8,192 B 797,449 CU, 12,288 B 1,228,269 CU), so the
+first `Open` runs out of its 1.4M CU. The client of the next build sizes each `Open` by simulation; the request
+expires with its escrow back to the requester.
+
+### A sealed answer
+
+`ask … --seat bb2 --sealed-to HM8CD5KYq5KnrPz3jRA4nY3UubAWMpjWyKyfbV7rTHS1` created a sealed request
+([`GYbHBRMuckWBoLH3h1L9GNxzzRAYfaTrBXT1EF3f58cZ`](https://explorer.solana.com/address/GYbHBRMuckWBoLH3h1L9GNxzzRAYfaTrBXT1EF3f58cZ?cluster=devnet)), and the seat refused the session at its hello
+(`AnswerRelease`: the prover offered a deferred release, not a sealed one): the client of `16cd32e` never runs a
+sealed release. The next build's does; the request expired unanswered, its escrow back to the requester.
+
+### AES-128-GCM
+
+`ask https://api.census.gov/data/2020/dec/pl/variables/NAME.json --pointer /label --type string --seat bb2`:
+api.census.gov answered under `TLS_AES_128_GCM_SHA256` (4 records, 2,263 B); request
+[`FDq3vzhGxmmxGfQnV7t3BfqPEp43gxFyHuMdLf887vDY`](https://explorer.solana.com/address/FDq3vzhGxmmxGfQnV7t3BfqPEp43gxFyHuMdLf887vDY?cluster=devnet), session 85.6 s, FULFILLED (`Geographic Area Name`), opened
+on-chain with AES-128-GCM in the transaction of the seat's release, settled and closed.
+
+| step | CU | fee (lamports) | tx | transaction |
+|---|---:|---:|---|---|
+| create_request | 19,500 | 5,000 | legacy | [2i88krTN…](https://explorer.solana.com/tx/2i88krTNsxqVd1GZdPGxxXxnnH5R1nLMiqqyV9rLMjF54cadupSsoov7idKvLeVJJ6rdqpyX8zwYofYxWQudXeEs?cluster=devnet) |
+| system + system + write | 1,356 | 5,000 | v1 | [avy9uF8k…](https://explorer.solana.com/tx/avy9uF8k52KxJMC6tZQZQLTyGyrwWighdcyjyFpb2pWLXYMfWfzw68Pwd5uCZvryjr9vZqAcuJ3gWFQXB2cBHz3?cluster=devnet) |
+| commit | 70,486 | 5,000 | v1 | [2r25zTKM…](https://explorer.solana.com/tx/2r25zTKMtEMpZZccTF69hoJwCzi7YkwbLbSnzz79fqSeF2vPshpZ92TV1E95a7Q3wq3WrLASPZi2Ws1P3vTfBdxS?cluster=devnet) |
+| release + open | 312,785 | 8,451 | legacy | [5EMnyvQT…](https://explorer.solana.com/tx/5EMnyvQT17bVuvbxnfmqK8p67ZkjpzvdTp5LiZ19nNiYYhrekCmNx481H4f2yqs9zQ6pTMzvGMgbFi72mEC8zJEs?cluster=devnet) |
+| settle + close_buffer + close_request | 19,935 | 5,000 | legacy | [4KdHTjPp…](https://explorer.solana.com/tx/4KdHTjPpp7zLwU3ti7JUYihVavWhPWQajBtEhQ5R28TAo8XTxqWBgXHgZaWZYyKH6F8uDnnmPuoe1PjqrjUuPW9?cluster=devnet) |
+
+### A silent seat, and the reopen that went around it
+
+A seat whose owner held no SOL (`41jAqfgC7a82qBRpZG8WJCdfmizSKTx91FYM2nyMtgNZ`, owner
+`3k4N6B2kV9v1FmQtzoiydsiRpgf5CsJY12Kr8zjQTdNW`, on the Mac): it endorsed and could not post its release
+(`InvalidAccountForFee`). `ask … --seat silent --seat bb2` committed through it, waited for the release end, reopened
+the request (the silent seat struck from it under the authenticated engine; the `Reopen` logs `pqtlsn/silent` with the
+seat's key), closed the first upload's buffer, and answered through bb2: request
+[`26Mz4Y5Boor2EPRLkcCPM5wCV8sGsyrymanTKCKUXYht`](https://explorer.solana.com/address/26Mz4Y5Boor2EPRLkcCPM5wCV8sGsyrymanTKCKUXYht?cluster=devnet), FULFILLED, settled and closed. The silent seat was closed after.
+
+| step | CU | fee (lamports) | tx | transaction |
+|---|---:|---:|---|---|
+| create_request | 19,698 | 5,000 | legacy | [66xL3js7…](https://explorer.solana.com/tx/66xL3js7AvEiyLijpEoAia3etVPCiyNdoC9YnN9PKyEkHr7y5JU8PTjFTNopiykupshctvYZKHFvkDvJBotm9Kzs?cluster=devnet) |
+| system + system + write + commit | 71,508 | 5,000 | v1 | [4r7Dmjnj…](https://explorer.solana.com/tx/4r7DmjnjoT8cRBHGBo5aRaaLitPTXUWrQCzxitbk2FFEBVTmKeqvNQ6u7bxZHngbTGFNX6a9jsrj992KFQYBebpR?cluster=devnet) |
+| reopen | 1,448 | 5,000 | legacy | [22tzbqMY…](https://explorer.solana.com/tx/22tzbqMYZMpKr4uEnHuCoqeoXtJpruhFy8SxPshd1yaNFLR2FwQNfZVyjL8wFHMCGbjeMzEv5Xna2scwb3my7C16?cluster=devnet) |
+| close_buffer | 2,171 | 5,000 | legacy | [44vK69em…](https://explorer.solana.com/tx/44vK69emMjGUZMYmR3kJso7dExm22wipZTCebX5q4JJXEPAo7MFvFU4tmFdDDRQWDvd7FHFZY1Fkb9dFRKYwAHKF?cluster=devnet) |
+| system + system + write + commit | 71,521 | 5,000 | v1 | [33B8kVJL…](https://explorer.solana.com/tx/33B8kVJLMM2uuZHXeqnoxfZpTbtr1xJMQNDcJ4D5eF79XNhH27SXrx2BQw4Lqafcxyjn2qYiA4CePtmkBAn8KpDS?cluster=devnet) |
+| release + open | 212,240 | 7,345 | legacy | [4daR6GWN…](https://explorer.solana.com/tx/4daR6GWNX7Za4FWz8D8W2ovWs4Zoa1wj1zPwwY9diiMJACfBkyBwKVu4AAXNj6MHYqCUkuuQbuYniRjRQnnajZY7?cluster=devnet) |
+| settle + close_buffer + close_request | 19,925 | 5,000 | legacy | [5HcijLGZ…](https://explorer.solana.com/tx/5HcijLGZiUjiASoMKs9G6L5LytykRW2NFkaZPjMG4wT52MQFsXHDbyNJwHyNZtgqw1xoHgxsYMa3fNrVTiRKokG2?cluster=devnet) |
+
+A second silent seat (`CkeQGbjeKxsfYDvZ2rHs37hRwtrEdKj1sfvA4T3fWRCh`) with a request of a short deadline
+(`request create … --deadline-slots 2600`, then `ask --request`, stopped after its `Commit`) shows the other ending:
+nobody reopened, and the `Settle` after the deadline concluded [`U7BkGvHsSxyH43WR3Cgx2QS98jrd76APDHDL97PS69C`](https://explorer.solana.com/address/U7BkGvHsSxyH43WR3Cgx2QS98jrd76APDHDL97PS69C?cluster=devnet)
+EXPIRED (code 2), the silence logged against the seat (the explorer's seat page reads it from that transaction).
+
+| step | CU | fee (lamports) | tx | transaction |
+|---|---:|---:|---|---|
+| create_request | 19,484 | 5,000 | legacy | [4oqSmyUM…](https://explorer.solana.com/tx/4oqSmyUM1J87wWCpT4XFPs7AR7scDF5wBvz23MY4bCcMFCpgs1K8JVmmdkmy7nzFe5JVBWLWKfj4g1X2kZYZNUTo?cluster=devnet) |
+| system + system + write + commit | 71,508 | 5,000 | v1 | [4ps8pigX…](https://explorer.solana.com/tx/4ps8pigXkt6vd6Qiy1K34bTUtRMSGgir5EdzpEnLgNXrXQERrs5AUd4ULUtWLGsJCUHXrzDHaMhZNg1mHnfxHy6M?cluster=devnet) |
+| settle | 9,608 | 5,000 | legacy | [67NxGFT2…](https://explorer.solana.com/tx/67NxGFT2mC7XDKpBXv8nDG1pYBJrHUbXJr8RcyHD8n2xZA9CbCstM3SsHXAW2d1Xa7BBmLvitr8rQZLSgDjjnmeK?cluster=devnet) |
+| close_buffer + close_request | 6,902 | 5,000 | legacy | [671dVQK5…](https://explorer.solana.com/tx/671dVQK5jC98CvzPWymWR9aNQbFzR5DVSFoq4cTNi9PhrNFbd1nLUo636WKwAojVT6v64gGsJQzj3w8ecPsRVmD5?cluster=devnet) |
+
+### A seat expiring
+
+`seat create --name short … --expiry-slots 400` (party B's key, `HM8CD5KYq5KnrPz3jRA4nY3UubAWMpjWyKyfbV7rTHS1`):
+seat [`Giz2gMHVhtNsRkJpsvGa3CVWycWL9xeHhPTWAicee2gR`](https://explorer.solana.com/address/Giz2gMHVhtNsRkJpsvGa3CVWycWL9xeHhPTWAicee2gR?cluster=devnet), its key good until slot 532,333,561. After that slot `show`
+said EXPIRED and `ask … --seat short` was refused at `CreateRequest` (`SEAT_EXPIRED`, in simulation: nothing
+landed). The owner closed it.
+
+| step | CU | fee (lamports) | tx | transaction |
+|---|---:|---:|---|---|
+| create_seat | 9,106 | 5,000 | legacy | [247mRw8u…](https://explorer.solana.com/tx/247mRw8u31q8mnUrTcWKTHZU4mw9L2smVqMmFDNMcFEcvKtwwHwnWPBVBUDkAs1uvUb9bf8btf69PXfvNQRPLS9V?cluster=devnet) |
+| close_seat | 376 | 5,000 | legacy | [25Hcwmxb…](https://explorer.solana.com/tx/25HcwmxbcyQeJc8NAGQjs5ucVUCVfKQjiYV8eXEMZMidT9PzrqS9ZiiPAXFLWDy8n8ddeu5bfA1L4jTnLmrdRqYT?cluster=devnet) |
 
 ### A fulfilled request left unclosed, for the explorer
 
-`ask … --seat demo --seat-fee 300 --keep`: [`AnNiipBUkMAtTAVVzCbVRSMrgEcmQ6RzRyXRnhdd6gbu`](https://explorer.solana.com/address/AnNiipBUkMAtTAVVzCbVRSMrgEcmQ6RzRyXRnhdd6gbu?cluster=devnet), FULFILLED `1797010982`,
-session 39.7 s, settled (the seat's owner +300 DREGG) and **deliberately not closed**; anyone may close it after
-`CLOSE_GRACE`.
+`ask … --seat bb2 --keep`: [`2rttuTgio8SGByYUcuTeymjDRNQaESahvamT6LgjvDxh`](https://explorer.solana.com/address/2rttuTgio8SGByYUcuTeymjDRNQaESahvamT6LgjvDxh?cluster=devnet), FULFILLED (`1797096010`) and settled,
+left open (its rent stays the requester's until it is closed).
+
+### The escrow: a bet between two keys, one party's seat in a browser tab through the relay
+
+Party A the Mac's key, party B `HM8CD5KYq5KnrPz3jRA4nY3UubAWMpjWyKyfbV7rTHS1`; B's own seat was the seat page of
+the site built from `18f6548`, in headless Chromium on the Mac, B's key its Wallet Standard wallet (the tab signed its
+`CreateSeat`, `Release` and `CloseSeat`): seat [`ZWtjtSZUJP27MNbcLBVnib661FHvxh91duCJKxChqub`](https://explorer.solana.com/address/ZWtjtSZUJP27MNbcLBVnib661FHvxh91duCJKxChqub?cluster=devnet). A's own seat was
+made and never ran; the neutral seat was bb2's. The question: api.kraken.com `/0/public/Time`, A wins if
+`/result/unixtime` ≥ the strike (30 s before the proposal), stakes 40 and 60 DREGG. A proposed, B accepted by the terms
+hash, and A's `escrow ask --seat <B's tab seat>` (the authenticated engine, the response check `tags+close`) reached the
+tab through the bb2 relay: the tab was handed the fragment the prover wrote and dialed the relay; session 276.6 s;
+request [`2oEgn8uihGKYaBaiPbJ2coHKMrdBb6P2SXP9nhwM35nJ`](https://explorer.solana.com/address/2oEgn8uihGKYaBaiPbJ2coHKMrdBb6P2SXP9nhwM35nJ?cluster=devnet) FULFILLED and submitted as evidence in the transaction
+that settled and closed it. After the 25-slot window the bet [`89xfoSGuQ78AQZWkT3c6TSz8TYTncbdWUVzmuoYC8sFH`](https://explorer.solana.com/address/89xfoSGuQ78AQZWkT3c6TSz8TYTncbdWUVzmuoYC8sFH?cluster=devnet)
+settled by row 1 (B's own seat said A) and closed in one transaction.
 
 | step | CU | fee (lamports) | tx | transaction |
 |---|---:|---:|---|---|
-| create_request | 19,027 | 5,000 | legacy | [4Qkyz7PK…](https://explorer.solana.com/tx/4Qkyz7PKaMFCKrx5WTCVrfVz2KjNZw7C9kGdv3TPdF6cEegBTAK8EysMSKorLFPuSyUS3Fr4rToJcmznZ67NniDm?cluster=devnet) |
-| system + system + commit + write + seal | 15,023 | 5,000 | v1 | [RGsbznRw…](https://explorer.solana.com/tx/RGsbznRwSXYAZWd9QG9ErnEssygvDg3KXpmdR4dcUMN8v3aDR3x1X6hTJR691rTeUX3fkB3nYKJDScfWJuQBWWX?cluster=devnet) |
-| release + open | 251,391 | 5,000 | legacy | [5yhZNW9m…](https://explorer.solana.com/tx/5yhZNW9mYd9VLLeEe9f3JKXKjBsf85E5Msy995acK43iYAotnifwk7ipj7hHTRjNjaASUX5hm1RLLDXntLvdCMys?cluster=devnet) |
-| settle | 12,537 | 5,000 | legacy | [3sG9uksD…](https://explorer.solana.com/tx/3sG9uksDoPmULVfKmAdjNeG58LYkiQz8LKBmqo91LxX2agTT6DbfhRZi2pJYYsd82zrydncrMMyoGjxf8KhGXwyS?cluster=devnet) |
-
-### A pool request served by the prover
-
-`pqtlsn-sol request create … --pool --prover-fee 2000 --seat-fee 300 --seat demo --prover 9jCYhUZS…`: request
-[`4n9j9iPJWoY37QdwyGUJPp5MavrmSDeFBRSXXrLADgXN`](https://explorer.solana.com/address/4n9j9iPJWoY37QdwyGUJPp5MavrmSDeFBRSXXrLADgXN?cluster=devnet), 2,415 DREGG escrowed (2,000 + 300 + the builders' 115). The prover
-claimed it on its next poll, ran the session with the bb2 seat over loopback (18.0 s), FULFILLED `1797009682`, settled
-(prover +2,000, the seat's owner +300, builders +115) and closed its buffer, 21.7 s from claim to settlement; the
-requester closed the request.
+| escrow propose | 35,063 | 5,000 | legacy | [2zNKSTPQ…](https://explorer.solana.com/tx/2zNKSTPQK9dNTCDxTnmYQEtvNudfUoFZibLgqpSANexrDapUK1k235QtFxhKbYU7dRMa7xNVcEnekYafZwth2vj1?cluster=devnet) |
+| escrow accept | 6,865 | 5,000 | legacy | [492B1E4e…](https://explorer.solana.com/tx/492B1E4eRFXP1otNWnqjMzcQgSw39wqbWjXVjmd9Ms42c3ZNqwNPnSrWMW7mBgQSQQDPj4ZpCk1HbMK5t46ELYVr?cluster=devnet) |
+| escrow submit + settle + close_buffer + close_request | 39,246 | 5,000 | legacy | [5aU9RnuE…](https://explorer.solana.com/tx/5aU9RnuErBQ1EVZ4CstKznqPHftA3aF6S1tXuaoVqb6mPW2ZkMq7cBE4zQPcMSNNCo7uHavcqeJD6f3KTzNTMty7?cluster=devnet) |
+| escrow settle + escrow close | 13,286 | 5,000 | legacy | [5n7W9CDm…](https://explorer.solana.com/tx/5n7W9CDmjHuuMBwbZtYh8KFVaiorbYtHJMZu5jn7PEB4XgMbfpTuvTKFcdFjjbvaHRdvZW5Q68s3o4JEv8jF6j59?cluster=devnet) |
 
 | step | CU | fee (lamports) | tx | transaction |
 |---|---:|---:|---|---|
-| create_request | 28,209 | 5,000 | legacy | [5UxM7D4Q…](https://explorer.solana.com/tx/5UxM7D4QWuvx2ShKtpFgcvoKH8HLLCidqotp7dEHDfeHP82Fn7Qxu9WUzvGyr955WSgWFHJhxG3r857pRze3qAWq?cluster=devnet) |
-| claim | 723 | 5,000 | legacy | [2m74ms91…](https://explorer.solana.com/tx/2m74ms91dmz7GSfDn2vpYbV65JoNjTP2fgUd5WtBiyRKSpd11ACnfAD3VYH42we5RnwTfYoRd65prVJ5Pg7zLoVr?cluster=devnet) |
-| system + system + commit + write + seal | 15,046 | 5,000 | v1 | [5WQ8LfxR…](https://explorer.solana.com/tx/5WQ8LfxRnsYpuMn1n2WdgEWgxHv9Ca3PRsjXxkzCpKLzRdFBCN256zs5siFrEkGkEZABdCAE8XbZoZfKAoTPDP7G?cluster=devnet) |
-| release + open | 251,432 | 5,000 | legacy | [2MJaiFuT…](https://explorer.solana.com/tx/2MJaiFuTcGfmMTJjuhnfDPHrcLPqYQxkxibGPQwqVU4Ca8yNCvJZrK1bfnWBBUZ1q4uowWCZ5RwSMtixgg8AqCSh?cluster=devnet) |
-| settle | 16,609 | 5,000 | legacy | [3X8pdTwm…](https://explorer.solana.com/tx/3X8pdTwmULmKJWWeKj6ZCv2kNxLHEb3syXz2SGcgFMJHkMGTNqvQ85F6fN7UfRJwFQgkhiqx42tXnoGTVuqEwcyj?cluster=devnet) |
-| close_buffer | 968 | 5,000 | legacy | [3iy2pQg6…](https://explorer.solana.com/tx/3iy2pQg6CbrKLV4rdbYyhZA7iTzSe28uSWH7QZKDeQ9o6noQ8mcc3663TQLh2dkMhbJYJtJmWb1mac9MLRAHjki2?cluster=devnet) |
-| close_request | 4,814 | 5,000 | legacy | [4jtN8LmE…](https://explorer.solana.com/tx/4jtN8LmE69RNNHKchUFoWJxkpeJfE5v4ej4p4a6zAQiaaDF5a8wsxsbfrgJgrCmtwke6M51FN39A6FCYzRCbALZu?cluster=devnet) |
+| create_request | 19,484 | 5,000 | legacy | [sh9QHEpo…](https://explorer.solana.com/tx/sh9QHEpoE1cBT8Qjpsg6A7yfUW8HGtELkpSmHWjkWkSUpYNPJyXNDegWezw51RzjHtb6adrp8JLX1Kt8fZBk4nE?cluster=devnet) |
+| system + system + write + commit | 70,801 | 5,000 | v1 | [3PKXt7ps…](https://explorer.solana.com/tx/3PKXt7psBTguvaeGruQjb2Phdo3ANSGEsKuoFxcxskiUkeBwphvM6LHXh5JxYm5tkxSySaXCGRVyBpWm3uTRLWht?cluster=devnet) |
+| release + open | 212,303 | 7,346 | legacy | [5A4buuDa…](https://explorer.solana.com/tx/5A4buuDa1siG1zpCESXuCD3YqybNGsfqg1fj31MXPCUuLpgws8RVkbNCyUqXxuAGctjZgVHmKsvHnBF8LXoZC41k?cluster=devnet) |
+| escrow submit + settle + close_buffer + close_request | 39,246 | 5,000 | legacy | [5aU9RnuE…](https://explorer.solana.com/tx/5aU9RnuErBQ1EVZ4CstKznqPHftA3aF6S1tXuaoVqb6mPW2ZkMq7cBE4zQPcMSNNCo7uHavcqeJD6f3KTzNTMty7?cluster=devnet) |
 
-### A pool request under the response check, with its bond
+### The registry sentry and a lockfile attestation, flagged by the keeper
 
-The same with `--check tags-close`: request [`Hz68rHkzBKXEw2cuQENDQ4oRNaELvtXoE9nrz71UT9Na`](https://explorer.solana.com/address/Hz68rHkzBKXEw2cuQENDQ4oRNaELvtXoE9nrz71UT9Na?cluster=devnet). The prover's `Claim` posted the
-315 DREGG bond (the seat fee and its builders' share; 6,433 CU against 723 without a bond), the session ran the check,
-FULFILLED `1797009764`, settled with the bond back to the prover, buffer and request closed. The second `settle` is the
-bb2 seat's own, sent after the prover's had landed: refused (`Custom(1)`, WRONG_STATE), its 5,000 lamports paid by
-the seat's owner.
-
-| step | CU | fee (lamports) | tx | transaction |
-|---|---:|---:|---|---|
-| create_request | 22,208 | 5,000 | legacy | [64Bom2rU…](https://explorer.solana.com/tx/64Bom2rUM8N52ZJqn1h2Pk9FFFdfE3ZHGAKiGgNwX5AVi2a6Eq4XwTFbkMyM4zDvFWZ2v64jwJyqAEwJGfjz4YiW?cluster=devnet) |
-| claim | 6,433 | 5,000 | legacy | [39pjxWtH…](https://explorer.solana.com/tx/39pjxWtHWhYLxmfL8MNtaVzZBQm1gWBf4QxQifDwX2JiQAJ3JTH5MiC9uNstviqoy9paFLptnrFMrCDBTR4n36L4?cluster=devnet) |
-| system + system + commit + write + seal | 15,055 | 5,000 | v1 | [2TgfzVmh…](https://explorer.solana.com/tx/2TgfzVmhKBhtyU4tAmHozSQAdaJeezdwtei9SPnhZWsSS3Ki5vkSiTyAr5CGW5a3m8fZSswj7Y5hqoGPqDVNyP2k?cluster=devnet) |
-| release + open | 251,436 | 5,000 | legacy | [3rsC7J7e…](https://explorer.solana.com/tx/3rsC7J7ePweiwLWFsHuodKyPMbp9UFyb7URHXxE8HmdGnYXbDomcnSAfk944HG5FQHo8bMTBvFyJpZF6hMcwysn?cluster=devnet) |
-| settle | 16,653 | 5,000 | legacy | [4ortQ5zv…](https://explorer.solana.com/tx/4ortQ5zvqnP4pfKkFcrtxgKu9m7TEabLDuXvjEtFEhWCMgWaKAVaCrZWGwyRVwMr6vhE1cnq9MP1TV8VSrp7QNzG?cluster=devnet) |
-| settle (failed: {"InstructionError": [1, {"Custom": 1}]}) | 2,493 | 5,000 | legacy | [4mJeFTKa…](https://explorer.solana.com/tx/4mJeFTKa2C9Lmmq7PPACpmV36DpGbviK4FZ8QRQkamayWueCL8s7xeVttiAEc4FvAtoqkULLCaPU7pncHmmn5Zxi?cluster=devnet) |
-| close_buffer | 968 | 5,000 | legacy | [462kKLCT…](https://explorer.solana.com/tx/462kKLCT5oQmjRtSUwqqsUDX2gaaEtkgLuroMtLy91h3WDqWVkcPmMCEBPvLKJ4hTM3ETWuVaGPyk9UhBrjWsQ3y?cluster=devnet) |
-| close_request | 4,814 | 5,000 | legacy | [BEEPU3vP…](https://explorer.solana.com/tx/BEEPU3vPh43MoWqLSgs1UG6xYY1VANz4bZsrbqoSkSkv5SEzktQuB5qNyfbqdiuEZygSygc2MkTpx4c883yQbS3?cluster=devnet) |
-
-### A seat in a browser tab, through the relay on bb2
-
-The seat page of `210d2ed`, served from a local build of the site (`seat/site.mjs`) in headless Chromium on the Mac,
-`?chain=1&cluster=devnet`, a key of its own as the tab's wallet; the prover is the Mac's `pqtlsn-sol`, which has no
-public address: both dial the relay on bb2, the tab over WebTransport. The page fragment is the one `ask` writes beside
-the profile (`docs/RUNNING_A_PROVER.md`, "The relay").
-
-- Under the **asymmetric** engine (`ask --engine asymmetric`): request `FetSAmyFt2QEtmWtZwQJEWiK3h1AGQYxKkzRDHHQyYdL`,
-  FULFILLED `1797010679`, session 32.0 s; the tab sent its own `CreateSeat`, `Release` and `CloseSeat`.
-- Under the **authenticated** engine (`ask`'s default, and the only one `escrow ask` ran at `210d2ed`): requests
-  `4Rfs72VRew9JpYrEPHgbwYSDQoBdCiGzjbLMGKXNaspw` and `HsAX435VreqBk5UGg5DjU2p3hYbXAVYf4NU5hR4pnKHc` concluded
-  **NO_ANSWER**. The tab's uplink is a home connection, and it sent 11.4 MB in the handshake phase (9.0 s),
-  10.6 MB deriving the application keys (7.0 s) and 5.2 MB encrypting the request (6.5 s): api.kraken.com had sent
-  its NewSessionTicket and `close_notify` before the request arrived, and the prover committed those two records,
-  which carry no HTTP response (the explorer shows them). Both requests settled with the seat fee back to the
-  requester. Those seats ran an authenticated engine that garbled its stages only once their inputs existed. It now
-  garbles the handshake, application-key and first request stages before the `ClientHello`: through the same relay
-  a tab then sends 4.4 MB in 10.2 s and 11.4 s after the ServerHello, and api.kraken.com answers (two off-chain runs,
-  2026-12-11; the same tab and relay without that change: 26.1 MB in 19.1 s and 26.6 s, closed by the server).
-
-### The escrow: a bet between two keys, one party's seat in a browser tab
-
-`node ~/jobs/pqtlsn-devnet/scripts/escrow-devnet2.mjs`, derived from `seat/run-escrow.mjs`: party A is the Mac's key,
-party B a second key (`HM8CD5KYq5KnrPz3jRA4nY3UubAWMpjWyKyfbV7rTHS1`, 0.2 SOL and 3,000 test DREGG from the deployer).
-B's own seat is the seat page in a headless tab with B's key as its wallet ([`hZKKBoA7beKa3JzEu2n4GSoRk66jtQXaGrGGYiFS8kU`](https://explorer.solana.com/address/hZKKBoA7beKa3JzEu2n4GSoRk66jtQXaGrGGYiFS8kU?cluster=devnet)),
-A's own seat `66ZvZKBVn3uBGWq6PoisSAtabSkwhSaimyGyWaVvGNY1` (made with `seat create`, never run), the neutral seat
-bb2's. A proposed "Kraken's server clock, read after `not_before`, is at least `not_before`" (GE), 40 against 60
-DREGG; B read the bet with `escrow show --url` and accepted by its terms hash. A asked through B's tab seat, through
-the relay (`ask --engine asymmetric --keep`, session 35.1 s, request [`6Xb6k898BbXemACBrJ9sexwQEE8iv18WfiCso8BbnebP`](https://explorer.solana.com/address/6Xb6k898BbXemACBrJ9sexwQEE8iv18WfiCso8BbnebP?cluster=devnet),
-FULFILLED) and submitted it (`escrow submit`): B's own seat said A. After the 25-slot window B settled: row 1, A paid
-both stakes; B's seat earned its 300 DREGG seat fee; the bet and the request closed, the tab closed its seat. Bet
-[`YtU9QMC5Zxq4BeNWzN3HQjUf9Y5GgFYxmETGqWBGyiD`](https://explorer.solana.com/address/YtU9QMC5Zxq4BeNWzN3HQjUf9Y5GgFYxmETGqWBGyiD?cluster=devnet):
+- Sentries: crates.io [`4EVNeDf4CqprHncB3vzhg64Mo3zwmRJEE3vFeuTVsTwE`](https://explorer.solana.com/address/4EVNeDf4CqprHncB3vzhg64Mo3zwmRJEE3vFeuTVsTwE?cluster=devnet) (admin the deployer, the bb2 seat,
+  crates.io's key `3a5b815e…`) and OSV [`3CBkpgD2NKXEob7Yd5GGQZ7gJPhRKUmY2kNUsV9XQnMU`](https://explorer.solana.com/address/3CBkpgD2NKXEob7Yd5GGQZ7gJPhRKUmY2kNUsV9XQnMU?cluster=devnet) (admin
+  `GjjDQQBwbvF2DRgD4Zz7MuWG9GY5oWTBuAbX1hyH7J3z`, api.osv.dev's key `876bcc26…`).
+- The subject: `9JNNrMfsoYrPS7sKfH1zHfbXfm57BKiP6gqvYH5gxXWz`, a tiny program the deployer upgrades, whose
+  Cargo.lock pins `log 0.4.10` (yanked) and `time 0.3.36` (OSV: GHSA-r6v5-fh4h-64xc): 12 crates.io entries in the
+  closure of its package.
+- `lockfile attest --as-authority --seat bb2 --quorum 1 --flag-bounty 400 --watch-pool 2000 --watch-slots 1000000
+  --osv-sentry …` made [`F5v7BnoTAMYU9y85S2DXrxPvueyEa4tiBiMKH8EyyyVz`](https://explorer.solana.com/address/F5v7BnoTAMYU9y85S2DXrxPvueyEa4tiBiMKH8EyyyVz?cluster=devnet) (bounty 15.94 DREGG a reading, the
+  stock default). The keeper's `lockfile watch` flagged it at once: YANKED `log 0.4.10` (request
+  [`HdQUeXQocgv5c6EhPHRVz2nN3dYbFZf4ABGkeQ8vXTqW`](https://explorer.solana.com/address/HdQUeXQocgv5c6EhPHRVz2nN3dYbFZf4ABGkeQ8vXTqW?cluster=devnet), crates.io) and, from one OSV batch session over its 12
+  entries, `Sweep` and ADVISORY `time 0.3.36` (request [`AnE4nTqCmBsQbch89Qb8h9zoSfiZGBD1P16cf7GTt9Zr`](https://explorer.solana.com/address/AnE4nTqCmBsQbch89Qb8h9zoSfiZGBD1P16cf7GTt9Zr?cluster=devnet)).
+- Its `lockfile keep` could not read a batch with the client of `16cd32e`: before any request it found the list's
+  template digest other than the one it expected and stopped ("its headers or body differ from the ones the account
+  was made with"); the next build's keeper reads it. The attestation stays OPEN until its deadline, when its bounty
+  can be reclaimed.
+- The entries were then read one by one (`sentry request <crate> <version> --seat bb2`, the keeper's key, 11
+  readings and the yank's), and a second `lockfile attest` of the same lockfile counted all 12 readings while posting:
+  [`BYDMR2owjHQtiJepexptHHbhEC8UeU8wjzzW7cTUzvj6`](https://explorer.solana.com/address/BYDMR2owjHQtiJepexptHHbhEC8UeU8wjzzW7cTUzvj6?cluster=devnet) COMPLETE at its `Seal`, its deposit only the watch pool. The
+  keeper's next watch swept it with OSV and flagged ADVISORY `time 0.3.36` (request
+  [`6smEd2f7faRfqj9KdLgRhD6jQVt23vPoNjt7cWaBmcqx`](https://explorer.solana.com/address/6smEd2f7faRfqj9KdLgRhD6jQVt23vPoNjt7cWaBmcqx?cluster=devnet)); its YANKED flag came with the sentry's reading. This is the
+  watchtower page's attestation (`sol/apps/test/tape-watchtower.json`).
 
 | step | CU | fee (lamports) | tx | transaction |
 |---|---:|---:|---|---|
-| escrow propose | 32,730 | 5,000 | legacy | [RBjaCgkm…](https://explorer.solana.com/tx/RBjaCgkmENqQ1AicwaCJLGe77PkVtQ2fUWGYn3CSv3UkySoRYuhAMU6JE686AJQpj3kcExqHL2K5Q5VXLx272Hb?cluster=devnet) |
-| escrow accept | 6,751 | 5,000 | legacy | [5sUhrAzy…](https://explorer.solana.com/tx/5sUhrAzyrT6vcyPGcCv4okJ9kCJBohAVAxqaUGeYwgosgw9uK8BYb5NPBXgtDpq6NQdoeRhMWiQrdsY5jVKhErZW?cluster=devnet) |
-| escrow submit | 19,291 | 5,000 | legacy | [83mzEQk9…](https://explorer.solana.com/tx/83mzEQk9jdxEBg7nVZ97CRmrGfvm58Jtw1z1ywDVxGz6Md95mWSgRPyPsk6tAYnoTVXBiAViFAnXUwaJndFBVLR?cluster=devnet) |
-| escrow settle | 7,338 | 5,000 | legacy | [2sqwruwD…](https://explorer.solana.com/tx/2sqwruwDkEMPyK1Rj7W7M4QzKheeyFB9utUeMrkCQqou6g5UTPvKW4wS5j6yg7GC77q5up6Vf25jd89NFfJbMfiD?cluster=devnet) |
-| escrow close | 5,907 | 5,000 | legacy | [uoVHK65x…](https://explorer.solana.com/tx/uoVHK65xgii76unBE2TdVQroVtNifvPqxgPPZqcvSSZjAHe7AD9jc5oCnYyJw6HNSuYW2SxiqEpqCVLt6FenWAR?cluster=devnet) |
+| system + lockfile create | 15,908 | 10,000 | legacy | [EHs3pzcH…](https://explorer.solana.com/tx/EHs3pzcH6tTwP8mcfNCpZ242v9CMvsA42Qci1bBoPAAm71wscArrCt7rAx2ke1NmmqM2tMRUw8moDbkVvkZL7Jz?cluster=devnet) |
+| lockfile post | 10,938 | 5,000 | legacy | [3q3AHYRG…](https://explorer.solana.com/tx/3q3AHYRGwAzRMPwUTfA3gg6QR5nefCQFUC9yRvomxDg7SLLKeQRWpzJhEAH5a8qZnSLkB698Rc9s1nTJdZckzABA?cluster=devnet) |
+| lockfile 8 + lockfile 8 + lockfile 8 + lockfile 8 + lockfile 8 + lockfile 8 + lockfile 8 + lockfile 8 | 12,229 | 5,000 | legacy | [f5pGNYX8…](https://explorer.solana.com/tx/f5pGNYX8EWoQkvQpXcWAQEnvKsL5sf2oYzgS2udrSqjyeU3XQvSs779rp3d3B51szgq5F27tMaESGNYqdedQbZF?cluster=devnet) |
+| lockfile 8 + lockfile 8 + lockfile 8 + lockfile 8 | 6,190 | 5,000 | legacy | [5RtC3gBL…](https://explorer.solana.com/tx/5RtC3gBLW4AytjrH5ifznzBpxn5jg7UGnzu3t2KnTegAwbBL8z8KpTRisKZanAfsSXoWhzFFHCd4xxkih6cknjFM?cluster=devnet) |
+| lockfile seal | 7,478 | 5,000 | legacy | [4QHvnCve…](https://explorer.solana.com/tx/4QHvnCveKpJB7r8fk2eScAKhRhvpbfnZHbsWzFR8SmsddGs9EKjieuXadWbK9iuhXFx8SFfc6GaUVj8SQJiYx5jH?cluster=devnet) |
+| lockfile flag | 31,564 | 5,000 | legacy | [BJcYZn9A…](https://explorer.solana.com/tx/BJcYZn9AsqMGqKgyYkLet7CmSxhnSQa9TBMnWciWnsrvgUCrgBPr6zy8Jriwtp29t7ZfbGPniE35dgmJWyKasJR?cluster=devnet) |
+| lockfile 7 | 23,987 | 5,000 | legacy | [61UJteQz…](https://explorer.solana.com/tx/61UJteQzpA8GtP94Z1KWCR6vtpdQkShYDmMVNr75nxVLUeP1BJwXq55SMsfDXuSVeu6GWikto4NTupRwfSpHhdU1?cluster=devnet) |
+| lockfile flag | 34,374 | 5,000 | legacy | [jABfNhKm…](https://explorer.solana.com/tx/jABfNhKm6PdH5nks6iCA2gZA8TpwfTo1pvMG5aywdAL9kXD1y8LswHtyCmCNfQrYZJ8ZktHABU8we3X5inmK3fp?cluster=devnet) |
+
+### A feeds topic, a sponsorship of two slots, and a read with k = 2
+
+Topic [`4YvAq7GKXw8cCP876hQAc2ydgLdPpBBxRdgTGRkc6L8H`](https://explorer.solana.com/address/4YvAq7GKXw8cCP876hQAc2ydgLdPpBBxRdgTGRkc6L8H?cluster=devnet) (api.kraken.com `/result/unixtime`); sponsorship
+[`BnypRRcWRr1oDfEg8YyyBxt3q3TvapmfknQzTuwUbgdK`](https://explorer.solana.com/address/BnypRRcWRr1oDfEg8YyyBxt3q3TvapmfknQzTuwUbgdK?cluster=devnet): `--seat bb2 --seat persvati --slots 2 --rate 1 --cap 100
+--amount 1000`. `feeds keep <topic> --sponsorship … --seat persvati` and then `--seat bb2` each recorded a reading and
+were paid the 100-DREGG cap: requests [`DKMP3yxgJMNnsFAks7aEo7mp1BtCKzYVGHZ5jeSyzJx9`](https://explorer.solana.com/address/DKMP3yxgJMNnsFAks7aEo7mp1BtCKzYVGHZ5jeSyzJx9?cluster=devnet) (persvati, `1797095625`,
+112.2 s over the LAN) and [`DTsJNm2SkmLRrnqEh388fS2sWEWiFyDrhMK8opQTDfyv`](https://explorer.solana.com/address/DTsJNm2SkmLRrnqEh388fS2sWEWiFyDrhMK8opQTDfyv?cluster=devnet) (bb2, `1797095787`). `feeds read --topic
+… --k 2 --median 0 --spki 934f7519… --seat bb2 --seat persvati` gave `1797095625` (the lower median of the two).
 
 | step | CU | fee (lamports) | tx | transaction |
 |---|---:|---:|---|---|
-| create_request | 19,027 | 5,000 | legacy | [29kB1Xrs…](https://explorer.solana.com/tx/29kB1XrsrjubCTHrN34hWgSqTmELuB3BGFQUU1yA7qkao1iWVDbrfSFkWTXgMVE5UqNc92MNaCxmH7CVAF5LDbMi?cluster=devnet) |
-| system + system + commit + write + seal | 15,049 | 5,000 | v1 | [edqMJjmX…](https://explorer.solana.com/tx/edqMJjmXCkVGmsUqSQXD5SaPXBGU2vM8K42hUe3FhvdKvcxgQ5jyzUsTt9V4LAaiQ21a2feNMcn8UXQ9LiPmN36?cluster=devnet) |
-| release + open | 251,419 | 5,000 | legacy | [3FSjsBLF…](https://explorer.solana.com/tx/3FSjsBLFfTPJcFXuVGdNBsLR3U8j9nu85qcKokCZb87p8LowVErnG9ykG3EJBMN3nZfF9o92mTBLxFLTqNakGNPw?cluster=devnet) |
-| settle | 12,537 | 5,000 | legacy | [Wc8ig6Tm…](https://explorer.solana.com/tx/Wc8ig6TmHxTmYfYb6bZJPJeY4Xsn6Vj6D61DHoisQX6dYicYAy4mXiJsQDj7fSzCVegX1uY3u4HFJ4VYeDxCjpD?cluster=devnet) |
-| escrow submit | 19,291 | 5,000 | legacy | [83mzEQk9…](https://explorer.solana.com/tx/83mzEQk9jdxEBg7nVZ97CRmrGfvm58Jtw1z1ywDVxGz6Md95mWSgRPyPsk6tAYnoTVXBiAViFAnXUwaJndFBVLR?cluster=devnet) |
-| close_buffer + close_request | 5,632 | 5,000 | legacy | [5pHeLieT…](https://explorer.solana.com/tx/5pHeLieTgmxn14Z3dHthKug32EqYZTWEYEhP3YPeAuNNar7BaB8CWpgGmsxuTYBsJWCmZDnj7fwB8MM9go2m5YH5?cluster=devnet) |
+| feeds sponsor | 17,648 | 5,000 | legacy | [4jY63Qhp…](https://explorer.solana.com/tx/4jY63QhpxbGtbyrHNuwxTVv2yZqM4WApxSex4mRedo4on6SF7cpNp7JLpjwmCm6e8v6jox1uuz3Q9FADeUnae3Vv?cluster=devnet) |
+| feeds record | 13,811 | 5,000 | legacy | [3QE4uY1Q…](https://explorer.solana.com/tx/3QE4uY1Q54NY7MM3X4th8joCDJr3Mokg7ffMZ1MSSfSRTkF3ykdpgEZNa1W7TP8e2nokboPoK41NTs19m3NcWBwC?cluster=devnet) |
+| feeds record | 13,761 | 5,000 | legacy | [4onv5Shz…](https://explorer.solana.com/tx/4onv5ShzPrSbuPXY6oiQU1YDsya4gtkoS4bt96sqhJK3sPfBjGxhVfyRbvRMDH4yAmjmruau2i9hn42AMDCZtQJL?cluster=devnet) |
 
-An earlier bet, `FJz7AKU6m1WD7KvanKJ95wW4qAWfMhGBn4UwjHMhDWGp`, was accepted but its question asked under the
-authenticated engine (NO_ANSWER, above), and its tab seat went with its browser: it refunds both stakes at its
-expiry.
+### The explorer's and the watchtower's recordings
 
-### The registry sentry and a lockfile attestation, filled and flagged by the keeper
-
-The subject is `9JNNrMfsoYrPS7sKfH1zHfbXfm57BKiP6gqvYH5gxXWz`, a tiny program the deployer deployed on 2026-12-10
-whose `Cargo.lock` pins a yanked crate (`log 0.4.10`) and one with OSV advisories (`time 0.3.36`). The deployer, its
-upgrade authority, attested it: `pqtlsn-sol --keypair <deployer> lockfile attest --subject 9JNNrMfs… --lockfile
-Cargo.lock --seat <bb2> --admin <deployer> --osv-sentry DfMuQqXh… --as-authority --watch-pool 2000 --watch-slots 432000`,
-12 crates.io entries, 6,800 DREGG deposited (12 readings at 400, the watch pool 2,000): attestation
-[`78rmrWkRuoRi5m7sbnna6BFWAjVFRUUJbzdcLHMiUrrV`](https://explorer.solana.com/address/78rmrWkRuoRi5m7sbnna6BFWAjVFRUUJbzdcLHMiUrrV?cluster=devnet). The keeper read all twelve through the bb2 seat (20 to 40 s each) and
-filled them: COMPLETE. Its first `watch` round flagged `log 0.4.10` YANKED (a notarized crates.io reading, then
-`Flag`).
-
-| step | CU | fee (lamports) | tx | transaction |
-|---|---:|---:|---|---|
-| system + lockfile create | 15,888 | 10,000 | legacy | [2kkJkT4i…](https://explorer.solana.com/tx/2kkJkT4im6don4wXajzi9VUR1ekamXcS1K7Y1faHTSpWSaXFEEE2dWGkJGaKvWjdWXaV1nzndkRrofuvqQL2JdCa?cluster=devnet) |
-| lockfile post | 8,897 | 5,000 | legacy | [2dXRYJ2V…](https://explorer.solana.com/tx/2dXRYJ2VonpmiJDp8PyiUfz7Cv5i3r4Hj4JLYmBA45JzafeSmSFV8J9XnmbyVDxzkb7HQqUo2EmopKbRaCUudjEo?cluster=devnet) |
-| lockfile seal | 6,970 | 5,000 | legacy | [3cBpGKRq…](https://explorer.solana.com/tx/3cBpGKRqzT4Uo5qPd26tbD2bMFSaaV7rADXHW9joBAfxuAt1c1qVRfSSwdB5w7h8Gyf6DrDsX6HtfSTJTViArkhJ?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [5cZcMdog…](https://explorer.solana.com/tx/5cZcMdog1WbNEUg868nbhdDKzsVsibCWbNkp5PjrFR1ubi1rM9VqXVoyfkJo2eJCWZAFqkL6AzxwFuGyVjp5NEHr?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [5UpGtL1G…](https://explorer.solana.com/tx/5UpGtL1GJQupeb2EtJLKYmu48MS43sXiCbxAA5seShGzfJrerJYQJkuaTfXeKnmYujA4gVnvvFaYdPTQor7VhnWi?cluster=devnet) |
-| lockfile fill | 6,822 | 5,000 | legacy | [5w83NXQP…](https://explorer.solana.com/tx/5w83NXQPJzmbYHwd2Mk7HqPZa8rjzWExTPzmxCxsmFsf1hi95GmFBd7QpReizBm4kj6AgKVDcqrGP4MzFoftoceS?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [sRUWYBd6…](https://explorer.solana.com/tx/sRUWYBd6YoM84gPH3AXsHw99NtCY3m464G5QDb4Hi3VKvgsXsWkfdn5EfgPsTu7mB81SpbEHxcVi8LpxuzP89FW?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [uq7Je94v…](https://explorer.solana.com/tx/uq7Je94vNY4GFmDNugENpNkkgRsHyWB4YiT32PtHH19Awuq1wrYdcmJn1sNnEGyQ6Vc2r3G7GE5HqHpwne3ZCuu?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [5dBcHCKi…](https://explorer.solana.com/tx/5dBcHCKiLy2WfcjBPvEJZAp42GaVoduLz4gnsCRmhfQYJH1Dg9tMd5nTGRkkGT65FSDVz1w5pWMHN4kBARv2iHb1?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [2y7kadHz…](https://explorer.solana.com/tx/2y7kadHzzCcLMuXNtM3uZYp1Sbk4FMRLB6fvrKJa8HdoP7fRfDUrr68BNYGJKC5mdSeBJBSMAMBDt4zy2wNTUnjq?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [5Vgpwzyy…](https://explorer.solana.com/tx/5VgpwzyytFsMUpGiy4BuPkMk27vWHEpmrPYhnD5NYVoSaAQtPWnhNJcGTVdNGD4teDxzPpPmJhumPwCa1C8fc489?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [5qwKtsfN…](https://explorer.solana.com/tx/5qwKtsfNaxScr1YcKSQdzLcf1ZrSEcSrWCj8YmEXQ78cnK9SKttC76G8MR9jHN8EggxEDLMmVY5xw7bTHHvANADD?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [2svFpThz…](https://explorer.solana.com/tx/2svFpThzZNxbgwaB2wdJa6wayc3Cq9rG3D954Hai9vsYBz5N24s46HH4s1majG1PBQaWWtcWLACmuoJsXPwEcVM3?cluster=devnet) |
-| lockfile fill | 6,823 | 5,000 | legacy | [4RabV96S…](https://explorer.solana.com/tx/4RabV96STndYxWL6oYkGRjbtM3c1RPHwj9K8oLR5bVTciSgFtZPWMJ59Y4HYmEUa8aDvHgMxierT4wEMAYqsxEQ8?cluster=devnet) |
-| lockfile fill | 6,825 | 5,000 | legacy | [26WDzVhq…](https://explorer.solana.com/tx/26WDzVhqYiPZiJX6K6tHK3JBywPAKrWAtGK3Ayiv8M52AiusAL7UAHwgC4Hy53JcfY18Fukyf2sirojHS5dDycCa?cluster=devnet) |
-| lockfile flag | 31,487 | 5,000 | legacy | [4xEx7bm9…](https://explorer.solana.com/tx/4xEx7bm9coeLF98Yen9W4WpZ1YvFPxGnpsELo7FXz5SgubJfcr8oPUaUgjStVjS3scbHp87GdaC3PVd1QmuHvs44?cluster=devnet) |
-| lockfile flag | 21,600 | 5,000 | legacy | [3S9BDncZ…](https://explorer.solana.com/tx/3S9BDncZwBMrtKXCVqimL5EkQUN4hvBeTRwfYhJBkXK1uh1Bkx2TZTr1yr73G9YGu6VDed5J8hijkabfALfvbR9u?cluster=devnet) |
-
-The advisory flag came from the keeper's first `watch` round on `13b23d5`'s binaries: before it, `lockfile watch` asked the OSV sentry to `Track` the version, which the registry sentry refuses on an OSV sentry by design (`TERMS`), so no advisory could be flagged. Then a notarized OSV reading of `time 0.3.36` (request `EmRfwcALFipamriqDSJvktJwQKrxmJysSNseDKg44eAV`, FULFILLED) and `Flag` ([3S9BDncZ…](https://explorer.solana.com/tx/3S9BDncZwBMrtKXCVqimL5EkQUN4hvBeTRwfYhJBkXK1uh1Bkx2TZTr1yr73G9YGu6VDed5J8hijkabfALfvbR9u?cluster=devnet), 21,600 CU): `lockfile status` reads YANKED `log 0.4.10` and ADVISORY `time 0.3.36` GHSA-r6v5-fh4h-64xc, both confirmed.
-
-A crates.io reading kept for the explorer: `anyhow 1.0.93` (`sentry request`, from the keeper's profile), request
-`EBedZHYvjTmXiwf5gVLRoDjHeXP73ugWJjrGRdmGGGqY`, FULFILLED, recorded under the crates.io sentry, closed.
-
-### A feeds topic, a sponsorship, and a read with k = 2
-
-Topic [`qXDEXwApqc94CgwXRv5HLUDhaLTDAtLU9tUfmaSq5Tx`](https://explorer.solana.com/address/qXDEXwApqc94CgwXRv5HLUDhaLTDAtLU9tUfmaSq5Tx?cluster=devnet) (`feeds topic create https://api.kraken.com/0/public/Time --pointer
-/result/unixtime`), sponsorship [`5NPQTjfZeGxw3uHcjiEcJGyiJPGuAzngJF19FFbKLeJr`](https://explorer.solana.com/address/5NPQTjfZeGxw3uHcjiEcJGyiJPGuAzngJF19FFbKLeJr?cluster=devnet) of the two seats (1 DREGG a second,
-at most 100 a refresh, 1,000 deposited). One `feeds keep --rounds 1` from the Mac through each seat: persvati's over
-the LAN (session 31.0 s, `1797009978`, bounty 43 DREGG) and bb2's (65.2 s, `1797010054`, bounty 100). Then
-
-```sh
-pqtlsn-sol feeds read --topic qXDEXwAp… --seat HvosLijb… --seat BSd6EHqc… --k 2 --median 0 --max-spread 600 --spki 934f7519…
-1797009978  (the median of 2 readings, the oldest dated 2026-12-11T17:26:18Z)
-```
-
-and the same without `--median` is refused, the two readings being 76 s apart.
-
-| step | CU | fee (lamports) | tx | transaction |
-|---|---:|---:|---|---|
-| feeds sponsor | 16,627 | 5,000 | legacy | [2PMGWgkT…](https://explorer.solana.com/tx/2PMGWgkT6AupzamRGcFCDG5uZqiT92ugdeZ4ZdHReMSzkfqZtMhjNHLGs5h9AaSEr4CUcQiKAEcXtouXZouxV3JP?cluster=devnet) |
-| feeds record | 14,786 | 5,000 | legacy | [5WcVAgdt…](https://explorer.solana.com/tx/5WcVAgdtyecTRx8NWhkhKuQzxPUWNoXV1cxcW3txPAJEppK6B5D7ZUm6ufRfYg61nBTjYu3uRXbVrprvthvKxtVg?cluster=devnet) |
-| feeds record | 11,764 | 5,000 | legacy | [5pPCsw8i…](https://explorer.solana.com/tx/5pPCsw8iQGKwNYwoQs2u9gwNrARfSs1bX9GTXFUM5D1NuNdJVxSTH1uYq4DsRSTdKhNq8nktpexBMC6pvVeYWbAV?cluster=devnet) |
-
-### A seat that stays silent
-
-A seat whose owner cannot pay for its release: `seat create` from a fresh key, then all of that key's SOL sent
-away, then `seat run` on the Mac. `ask --seat silent` ran its session, committed and sealed
-(request `7m6CuGFzDtuBv2d2aAKchVz2gXfifrBAsCkB6CPPaheS`); every release the seat signed was refused by the cluster
-(`InvalidAccountForFee`) and the prover gave up after 300 s. After the deadline `request settle` concluded it EXPIRED,
-code 2 (the seat silent), and the request closed; the seat was then funded and closed by its owner, leaving the
-tombstone at [`Aa4wigmJRvGZFSyyhJGQfqBNSXqSgVrEPdNtuZJ2ds7y`](https://explorer.solana.com/address/Aa4wigmJRvGZFSyyhJGQfqBNSXqSgVrEPdNtuZJ2ds7y?cluster=devnet). The explorer tells this silence from a request never
-sealed by reading the request's own transactions.
-
-### The explorer's recordings
-
-`explorer/test/devnet-*.json` were recorded from these accounts (`EXPLORER_RECORD=1 node --test
-explorer/test/page.test.mjs`, 7 passing live, 2026-12-11): the overview, the closed request `GBZvKRC6…`, the anyhow
-reading `EBedZHYv…`, the crates.io sentry's artifacts (`anyhow 1.0.93`, the twelve entries, `log 0.4.10` yanked), the
-pool request `4n9j9iPJ…` and the silent seat `Aa4wigmJ…`; replayed offline, 8 pass.
+`EXPLORER_RECORD=1 node --test explorer/test/page.test.mjs` recorded `explorer/test/devnet-{overview,sentry,
+7YbdQ6nV,8KrRydcJ,GQXbEW5i,CkeQGbje}.json` from the runs above (the closed self request, crates.io's document for
+anyhow 1.0.93 read for the sentry, the pool request, the expired request's silent seat); the replay passes 8 of 8 and
+the live run 9 of 9. `APPS_RECORD=1 node --test sol/apps/test/pages.test.mjs` recorded `tape-watchtower.json` from
+`BYDMR2ow…`; the replay passes 18 (2 need live writes).
 
 ## What devnet does differently from the local validator
 
@@ -311,18 +326,24 @@ pool request `4n9j9iPJ…` and the silent seat `Aa4wigmJ…`; replayed offline, 
   extend by `max(10240, growth)` and deploy with `--no-auto-extend`. Send a deploy's writes the CLI's default way:
   with `--use-rpc` the writes of a 400 kB program go one by one through api.devnet.solana.com and meet its rate
   limit.
-- **Sessions over a WAN.** Preprocessing (31.7 MB to the seat for the authenticated engine) takes 2 s between two
-  processes on one machine and 35 to 50 s over a home uplink: a 60 s phase deadline is too short there.
+- **Sessions over a WAN.** A cold authenticated session from the Mac took 77 to 166 s here (90.9 s for a plain
+  self request, 276.6 s through the relay to a tab), against 20 to 60 s for the keeper on bb2 itself; a session
+  prepared ahead ran 24.4 s from its bind.
 - **Rent.** 2,575 lamports a byte with the 128-byte overhead, as mainnet-beta (a local `solana-test-validator`:
   5,080).
 
 ## What it cost
 
-The `pqtlsn-deploy-2` lane began with the deployer at 84.794013771 SOL and 930,000 test DREGG. Closing the six old
-programs returned 1.995764050 SOL (86.789747821); deploying the six new ones took 1.919229050 SOL (84.870518771), of
-which 1.912890250 SOL is their rent, held while they stay deployed. At the end of these runs the deployer holds
-84.157252671 SOL and 900,715 test DREGG: 0.637 SOL net, of which the funding of the Mac's requester (0.5 SOL, 20,000
-DREGG), party B (0.2 SOL, 3,000 DREGG) and the silent seat's owner (0.013 SOL, 0.0096 of it sent back), and the rest the
-two sentries', the attestation's and the token accounts' rent and transaction fees; the attestation took 6,800 DREGG
-(4,800 paid to the keeper for its readings, 2,000 the watch pool). The keys the daemons run with are the previous
-deployment's, already funded: the bb2 seat's owner holds 0.195 SOL, persvati's 0.196, the prover 0.500, the keeper 0.357.
+The `pqtlsn-deploy-2` lane began this deployment with the deployer at 84.108002071 SOL and 900,830 test DREGG.
+Closing the six programs of the deployment before returned 1.911850850 SOL (86.019852921); deploying the six new ones
+took 2.262209850 SOL (83.757643071), of which 2.255221050 SOL is their rent, held while they stay deployed. The
+deployer then funded the role keys (2.006 SOL in all: 0.3 each to the two seat owners and the prover, 0.15 to the
+keeper, 0.5 to the requester, 0.2 to party B, 0.05 to the OSV sentry's admin and 0.206 to the silent seats' owner, of
+which 0.105 came back) and paid the two attestations' deposits, ending at 81.921248746 SOL and 896,765.2555 DREGG.
+
+Over every key this deployment used (the deployer, the seat owners, the prover, the keeper, the requester, party B,
+the OSV admin, the silent seats' owner), SOL went from 86.053868 to 85.518241: 0.535627 SOL, of which 0.343370 is the
+programs' rent beyond what the old ones returned and the rest the rent still held by the seats, sentries, artifacts,
+attestations, topic, sponsorship and the kept request, and the transaction fees. Test DREGG only moved between these
+keys and the builders' wallet (the deployer), but for what the two attestations, the topic's sponsorship and the open
+requests still hold.

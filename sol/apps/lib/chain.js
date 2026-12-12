@@ -14,26 +14,43 @@ import { money, tokens } from "./ui.js";
  *  stay up", and the keeper). They change when devnet is redeployed; the page is republished then. */
 export const SERVICES = {
   devnet: {
-    // The bb2 seat: serves api.kraken.com, api.npmjs.org, crates.io, pq.cloudflareresearch.com,
-    // api.osv.dev; seat fee 0. Run by the project (ember's machine).
-    seat: "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX",
+    // The bb2 seat: serves any host (its `serve.servers` unset), at the stock seat fees (67 DREGG,
+    // 91 under the check). Run by the project (ember's machine).
+    seat: "ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL",
     seatTcp: "2.31.77.40:47910",
-    seatServers: ["api.kraken.com", "api.npmjs.org", "crates.io", "pq.cloudflareresearch.com", "api.osv.dev"],
-    // The pool prover daemon on bb2: answers and commits pool requests naming it (or no prover) for those
-    // servers, through the bb2 seat; prover fee 0.
+    // null: any host.
+    seatServers: null,
+    // The pool prover daemon on bb2: answers and commits pool requests naming it (or no prover) for
+    // api.kraken.com, api.npmjs.org, crates.io, api.osv.dev and pq.cloudflareresearch.com through the
+    // bb2 seat, at the stock prover fees (69 DREGG, 93 under the check), with a session prepared ahead.
     prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn",
     // That prover's endpoint for seats in browser tabs (`[prover.direct]`, docs/RUNNING_A_PROVER.md):
     // { registrations: { <epoch>: "<link>", ... } }, the links `pqtlsn-sol prover registration
     // --epochs 15 --json` prints (one a certificate epoch of six days: the registration's hex, or with
-    // a wss listener `direct=<hex>&wss=<its URL>`; the page takes the current epoch's). Null until it
-    // runs one.
-    proverDirect: null,
+    // a wss listener `direct=<hex>&wss=<its URL>`; the page takes the current epoch's). UDP 2.31.77.40:47930.
+    proverDirect: { registrations: {
+      3466: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a6312976320cf63970193e0eaba58fa83ec3e8d5361ac7206e5f872423bbdb79abdb9f2b47eb55623849da9729964343ba8a399baed2f6790d3970956eafc2eec6f2f",
+      3467: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a6312f2b47eb55623849da9729964343ba8a399baed2f6790d3970956eafc2eec6f2f8d570b795b976a2e67ca8b3172d4801160856d69815df7352dea0ac3b398e9c9",
+      3468: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a63128d570b795b976a2e67ca8b3172d4801160856d69815df7352dea0ac3b398e9c946e3c3e81931efa22f2ba5f28f94092a17fcbd1a32a047804d4c9897fba3316d",
+      3469: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a631246e3c3e81931efa22f2ba5f28f94092a17fcbd1a32a047804d4c9897fba3316db16187d6215232a9d3504c4b87b15fac97a0b70d1fb519178470ec2e108f284a",
+      3470: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a6312b16187d6215232a9d3504c4b87b15fac97a0b70d1fb519178470ec2e108f284a9d4a43b9f103e05fd78a394086f91f00b102d6538e9e1cd81b3424bde8f4740b",
+      3471: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a63129d4a43b9f103e05fd78a394086f91f00b102d6538e9e1cd81b3424bde8f4740b3ebdd00ced3b0287be1c21d44691cd16eb8c6493637bcb190b0b17b5913432cd",
+      3472: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a63123ebdd00ced3b0287be1c21d44691cd16eb8c6493637bcb190b0b17b5913432cd24c260b34d9d6a60e61c50816b14c0ab44a3346e4c7a73f39688a919fa821389",
+      3473: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a631224c260b34d9d6a60e61c50816b14c0ab44a3346e4c7a73f39688a919fa821389bd915628b49e5bcdc1974611147ec1b225cb56f8ae693c263756f7e341311c12",
+      3474: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a6312bd915628b49e5bcdc1974611147ec1b225cb56f8ae693c263756f7e341311c12bae9c42b1f49cf0781983dc4b0e258fb35efbf6a1d1be38f31f584c8a7be2a4c",
+      3475: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a6312bae9c42b1f49cf0781983dc4b0e258fb35efbf6a1d1be38f31f584c8a7be2a4c423794d94ac757fc654a4e3e59dfbdc071a4afc03356d1f2d12aa1253dff6f60",
+      3476: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a6312423794d94ac757fc654a4e3e59dfbdc071a4afc03356d1f2d12aa1253dff6f606afe4d342e28e00aef77ec70d6f3cefd4b7f4d238eada023f832d11362c30e92",
+      3477: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a63126afe4d342e28e00aef77ec70d6f3cefd4b7f4d238eada023f832d11362c30e9238c3a4f658ad92cefd39a74615d51adcdfd74596832365d09c1b0801adaba277",
+      3478: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a631238c3a4f658ad92cefd39a74615d51adcdfd74596832365d09c1b0801adaba2770dffc9d81708b5955181767bf16d4fa68bbb2f768799fa2a538623dc2c8caea9",
+      3479: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a63120dffc9d81708b5955181767bf16d4fa68bbb2f768799fa2a538623dc2c8caea92661266d89d5bb960e8a7abaa0d37fdb62c5886946b46721e2208d2bb506ef00",
+      3480: "021f4d28bb3ab3ed5bbf2cc38963445d0df90d5a63122661266d89d5bb960e8a7abaa0d37fdb62c5886946b46721e2208d2bb506ef006523a7a0c7917ae32c88b1a3d8434ffe602b676751b5ee4136baf3e8e95134af",
+    } },
     // The keeper on bb2: fills every OPEN attestation that accepts the bb2 seat and names the
     // crates.io sentry below, and flags yanks and advisories (`pqtlsn-sol lockfile keep` and `lockfile watch`).
     keeper: "8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU",
     // The crates.io sentry's admin (the deployer): the sentry is ["sentry", admin].
     sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
-    osvSentry: "DfMuQqXhZccoqQsKhe5bTpS4C4ZSRp72pM9SDwPCjkvz",
+    osvSentry: "3CBkpgD2NKXEob7Yd5GGQZ7gJPhRKUmY2kNUsV9XQnMU",
     // The builders' wallet these devnet builds pay (SOL_PQTLSN_BUILDER).
     builder: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
     // The test-DREGG drip (sol/apps/drip.mjs on bb2): 0.001 SOL sent to it earns 1,000 test DREGG,
