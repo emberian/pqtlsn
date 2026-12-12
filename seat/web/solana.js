@@ -309,7 +309,7 @@ export async function summarize({ known, custom = false, where = "this page's" }
     const programs = [], writable = new Set(), signers = new Set([me]);
     for (const ix of ixs) {
       const p = b58encode(ix.program);
-      if (!known[p]) throw new Error(`transaction ${i + 1} names program ${p}, which is not one of ${where}: refusing to ask your wallet to sign it`);
+      if (!known[p]) throw new Error(`transaction ${i + 1} names program ${p}, not ${where}: nothing was signed`);
       if (!programs.includes(p)) programs.push(p);
       for (const k of ix.keys) {
         const a = b58encode(k.key);
@@ -344,14 +344,15 @@ export function confirmSigning(summary, { tokens = (n) => `${n} base units`, tit
     let done = false;
     const end = (ok) => { if (done) return; done = true; if (d.open) d.close(); d.remove(); if (ok) resolve(); else reject(new Error("you declined: nothing was signed")); };
     const d = el("dialog", { id: "sign-summary", class: summary.custom ? "custom" : "" },
-      el("h3", {}, title || `Your wallet will be asked to sign ${n} transaction${n > 1 ? "s" : ""}`),
-      summary.custom ? el("p", { class: "bad" }, "CUSTOM DEPLOYMENT: these programs were entered in this tab and are not the project's. Whatever they do with your signature is theirs to decide.") : null,
+      el("h3", {}, title || `Your wallet will sign ${n} transaction${n > 1 ? "s" : ""}`),
+      summary.custom ? el("p", { class: "bad" }, "CUSTOM DEPLOYMENT: programs entered in this tab, not the project's. What they do with your signature is theirs to decide.") : null,
       summary.words ? el("p", {}, summary.words) : null,
       summary.txs.map((t, i) => el("div", { class: "card" }, el("b", {}, n > 1 ? `Transaction ${i + 1}` : "The transaction"),
         el("div", {}, "programs: ", t.programs.map((p) => el("div", {}, el("span", { class: "addr" }, p.id), ` (${p.words})`))),
         el("div", {}, "your accounts it may change: ", t.writable.map((w) => el("div", {}, el("span", { class: "addr" }, w.address), ` (${w.words})`))))),
       el("p", {}, el("b", {}, `The most that can leave you: ${most || `${summary.tokens ? `${tokens(summary.tokens)} and ` : ""}${sol(summary.lamports)}`}`),
-        most ? "" : summary.custom ? " (as far as this page can tell: a program it does not know may take more)" : " (fees, rent and transfers counted from the instructions and the programs this page knows)"),
+        most ? "" : summary.custom ? " (as far as this page can tell: an unknown program may take more)" : " (fees, rent and transfers, counted from the instructions)"),
+      el("p", {}, "Everything a transaction carries becomes public on-chain."),
       el("button", { id: "sign-ok", class: "go", onclick: () => end(true) }, "Ask my wallet to sign"), " ",
       el("button", { id: "sign-cancel", onclick: () => end(false) }, "Cancel"));
     // Escape fires `cancel` and then closes the dialog: both are a refusal, never a pending action.
@@ -425,7 +426,7 @@ export async function sendAll(url, signer, txIxs, { scope, spend, review = null,
     let tx = fromSigner[i];
     if (extra[i]?.length) {
       const { n, sigAt, message, keys } = parseTx(tx);
-      if (!eq(message, unsigned[i].message)) throw new Error(`the wallet changed transaction ${i + 1} before signing it: this page's own key signs only what it built and showed you, so nothing was sent`);
+      if (!eq(message, unsigned[i].message)) throw new Error(`the wallet changed transaction ${i + 1} before signing it. This page's key signs only what it showed you: nothing was sent`);
       tx = new Uint8Array(tx);
       for (const k of extra[i]) {
         const at = keys.indexOf(k.address);

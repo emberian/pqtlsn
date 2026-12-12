@@ -14,7 +14,7 @@ export const CLUSTERS = {
     // answered), and the site ships no provider key. The visitor's own endpoint is kept in their
     // browser (`saveRpc`).
     rpc: "",
-    rpcNote: "Solana's public mainnet endpoint refuses requests from web pages: enter your own endpoint (a provider's URL that serves browsers); it is kept in this browser only.",
+    rpcNote: "Solana's public mainnet endpoint refuses requests from web pages: enter your own endpoint. It stays in this browser.",
     genesis: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
     wallet: "solana:mainnet",
     // Once a program is deployed here, the seat page sends only after the visitor accepts this (the
