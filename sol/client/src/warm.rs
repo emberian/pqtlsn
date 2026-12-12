@@ -361,12 +361,19 @@ impl Pool {
 }
 
 /// A session of `engine` with the first seat of `q`, prepared on a thread of its own while the
-/// request is created ([`Pool::one`]), when that seat is a daemon this profile dials
-/// and its account names a link key; its group and suite are the ones a cold session would choose
+/// request is created ([`Pool::one`]), for a request under the response check whose first seat is
+/// a daemon this profile dials and whose account names a link key; its group and suite are the ones a cold session would choose
 /// (one probe handshake with the server, which the session then does not repeat). A seat that
 /// prepares no session for this prover's key refuses it, and the session runs cold after the
 /// request is created, as it would have.
 pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine: pqtlsn_mpc::session::Engine, out: &crate::out::Out) -> Option<Pool> {
+    // A prepared session makes the response check's material whatever its bind turns out to ask
+    // (`pqtlsn_mpc::session::may_check_response`), about 21 MB more each way than an unchecked
+    // session makes: over a WAN that costs more than the creation it overlaps saves (measured, the
+    // `docs/RUNNING_A_PROVER.md` table). So only a request under the check is prepared ahead.
+    if !q.check.is_some_and(|c| c.covers(pqtlsn_sol_wire::policy::Check::Tags)) {
+        return None;
+    }
     let seat = q.seats[0];
     let crate::answer::Reach::Tcp(tcp) = crate::answer::reach(ctx, &seat).ok()? else { return None };
     let roots = crate::answer::server_roots(ctx).ok()?;

@@ -2029,8 +2029,9 @@ fn a_held_session_whose_link_died_is_not_bound_and_the_request_runs_cold() {
     assert_eq!((ans.state, ans.values[0].as_deref(), ans.seat), (rq::FULFILLED, Some(PRICE), seat));
 }
 
-/// `ask`'s session for a new self-proving request is prepared while the request is created
-/// (`warm::prepare_ahead`) and runs from its bind once the request exists.
+/// `ask`'s session for a new self-proving request under the response check is prepared while the
+/// request is created (`warm::prepare_ahead`) and runs from its bind once the request exists; an
+/// unchecked one is not prepared ahead (a prepared session makes the check's material anyway).
 #[test]
 fn a_self_request_runs_on_the_session_prepared_while_it_was_created() {
     let w = world();
@@ -2038,7 +2039,9 @@ fn a_self_request_runs_on_the_session_prepared_while_it_was_created() {
     let seat = w.seats["w"];
     let c = ctx(w, "warmself");
     let out = Out::new(true);
-    let q = question(w.closing, vec![seat], false, None);
+    let unchecked = question(w.closing, vec![seat], false, None);
+    assert!(warm::prepare_ahead(&c, &unchecked, pqtlsn_mpc::session::Engine::Authenticated, &out).is_none());
+    let q = question(w.closing, vec![seat], false, Some(Check::TagsAndClose));
     let pool = warm::prepare_ahead(&c, &q, pqtlsn_mpc::session::Engine::Authenticated, &out).expect("a daemon seat it dials");
     let req = answer::create(&c, &q, &out).unwrap().request;
     let ans = answer::attempt(&c, &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, Some(Finish::Requester), Some(&pool), &out)

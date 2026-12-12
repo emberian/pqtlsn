@@ -9,10 +9,10 @@ use pqtlsn_sol_wire::account::request as rq;
 
 /// Ask the chain for a value from a web page, as your own prover: create the request naming a
 /// seat, run the session with that seat in this process, commit the response, wait for the seat's
-/// release, open it on-chain and print the answer; then settle and close the request. The session
-/// is prepared with the first seat (a daemon the profile dials) while the request is created, and
-/// bound to it once it exists; a seat that prepares no session for this prover's key refuses that,
-/// and the session runs after the creation.
+/// release, open it on-chain and print the answer; then settle and close the request. Under the
+/// response check the session is prepared with the first seat (a daemon the profile dials) while
+/// the request is created, and bound to it once it exists; a seat that prepares no session for this
+/// prover's key refuses that, and the session runs after the creation.
 ///
 /// The whole HTTP response becomes public on-chain when the seat releases: ask only for a page
 /// that carries nothing you would not publish; or seal it to a recipient (`--sealed-to`), and the
