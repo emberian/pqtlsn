@@ -49,7 +49,7 @@ struct Trusting;
 struct TrustingHold(Option<(u32, u32)>);
 
 impl DeferredSeat for Trusting {
-    fn admit(&self, _: &pqtlsn_mpc::release::Admission<'_>) -> Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
+    fn admit(&self, _: &pqtlsn_mpc::release::Admission<'_>) -> Result<(Box<dyn SeatHold>, Option<[u8; 32]>), pqtlsn_mpc::release::Refusal> {
         Ok((Box::new(TrustingHold(None)), None))
     }
     fn prepares_for(&self, _: &[u8; 32]) -> Option<bool> {

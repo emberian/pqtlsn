@@ -423,7 +423,7 @@ impl SessionParty {
         let prover_key = pqtlsn_crypto::keccak::sha3_256(&self.roster[0]);
         let seat_key = self.identity.public_key();
         let a = crate::release::Admission { cfg, sid, prover_key: &prover_key, seat_key: &seat_key, proof: &self.admission_proof };
-        let (hold, _) = seat.admit(&a).map_err(|v| MpcError::Refused(v.why))?;
+        let (hold, _) = seat.admit(&a).map_err(|r| crate::remote::refusal_error(&r))?;
         self.hold = Some(hold);
         Ok(())
     }

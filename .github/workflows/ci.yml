@@ -234,6 +234,8 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: every Lean name README.md, docs/DESIGN.md and lean-games/README.md cite is one an axioms file prints (ci/lean_citations.py)
         run: python3 ci/lean_citations.py README.md docs/DESIGN.md lean-games/README.md
+      - name: README.md cites every emitted stage program's theorem, quotes the decryption-failure bounds as proved and names the CI cases (ci/readme_proofs.py)
+        run: python3 ci/readme_proofs.py
       - name: lake build, and only the standard axioms under every theorem the emitter names
         working-directory: lean
         run: |

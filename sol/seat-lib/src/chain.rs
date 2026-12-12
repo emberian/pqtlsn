@@ -50,7 +50,7 @@ use crate::release_key::{Journal, Journaled, ReleaseJournal, ReleaseKey};
 use pqtlsn_crypto::platform::{sleep, Duration, Instant};
 use pqtlsn_mpc::error::{MpcError, Result};
 pub use pqtlsn_mpc::release::OTHER_COMMITMENT;
-use pqtlsn_mpc::release::{Admission, DeferredProver, DeferredSeat, SeatHold, Verdict};
+use pqtlsn_mpc::release::{Admission, DeferredProver, DeferredSeat, Refusal, SeatHold, Verdict};
 use pqtlsn_sol_wire::account::request;
 use pqtlsn_sol_wire::context::SUBMITTER_DOMAIN;
 use pqtlsn_sol_wire::fees::{Asked, Floors};
@@ -490,7 +490,7 @@ pub fn configure(cfg: &mut pqtlsn_mpc::session::Config, n_requests: u8, max_resp
 }
 
 /// The verdicts a chain seat sends of its own, before sol-pqtlsn's rules ([`policy::Rule`]).
-const OWN_VERDICTS: [Verdict; 14] = [
+const OWN_VERDICTS: [Verdict; 15] = [
     Verdict { name: UNKNOWN_POLICY.0, why: UNKNOWN_POLICY.1 },
     Verdict { name: "request not open", why: "the request account is not open before its deadline on the chain the notary watches" },
     Verdict { name: "seat not listed", why: "the request does not list this notary's seat" },
@@ -529,7 +529,15 @@ const OWN_VERDICTS: [Verdict; 14] = [
         name: "request busy",
         why: "the notary runs as many sessions for this request at once as it serves; the requester's own key is always served",
     },
+    Verdict {
+        name: REQUEST_ENDORSED,
+        why: "the notary endorsed another session of this request and waits for its commitment: it serves the request again from the slot the refusal names (that endorsement's commit-by slot), or at once if the request reopens; the request's other seats are not held by it, and its requester's own key is always served",
+    },
 ];
+
+/// The verdict of a session refused because this seat's endorsement of another session of its
+/// request is outstanding ([`Sessions`]): sent with the slot to come back at.
+pub const REQUEST_ENDORSED: &str = "request endorsed";
 
 /// Every verdict a chain seat's admission sends besides the notary's own table's: its own, then
 /// sol-pqtlsn's rules ([`policy::Rule`], name and message the rule's).
@@ -584,28 +592,187 @@ pub fn submitter_proven(submitter: &[u8; 32], sid: &[u8; 32], sig: &[u8]) -> boo
 /// is charged to the daemon's per-key failure budget ([`pqtlsn_mpc::remote::ProverBudget`]).
 pub const MAX_SESSIONS_PER_REQUEST: usize = 2;
 
-/// The sessions a seat process runs per request, outside its requester's own (in memory: one per
-/// seat process, shared by every clone of its [`ChainSeat`]).
+/// Hello puzzle bits the second session for one request pays beyond the seat's own
+/// ([`pqtlsn_mpc::release::SeatHold::extra_puzzle_bits`]), while another non-requester session for
+/// it runs: three, eight times the seat's puzzle. Measured: a stock 18-bit puzzle takes 0.25 s of a
+/// prover's CPU (`docs/RUNNING_A_SEAT.md`, and `solve_puzzle` measured again for this bound, see
+/// [`crate::chain`]'s tests), so 21 bits average 2 s for an honest racer; the solving time is
+/// exponential, and its 99th percentile (4.6 times the mean, 9.2 s) still fits the seat's whole
+/// 20 s hello beside the admission's chain reads. Four bits would put that percentile at 18 s, past
+/// what the hello leaves; a prover refuses more than `pqtlsn_mpc::remote::MAX_PUZZLE_BITS` (24) in
+/// all, and the increment stops there.
+pub const CONCURRENT_PUZZLE_BITS: u8 = 3;
+
+/// What a seat process holds per request, outside its requester's own sessions (in memory: one per
+/// seat process, shared by every clone of its [`ChainSeat`]): the sessions it runs up to their
+/// endorsement ([`MAX_SESSIONS_PER_REQUEST`]), and its one outstanding endorsement.
+///
+/// **One outstanding endorsement per request per seat.** A request pays its seat one fee, and every
+/// endorsement spends one of the seat's 65,536 Jorts leaves. Once this seat has endorsed a session
+/// for request R (instance i, attempt n, commit-by slot c), it admits no other non-requester
+/// session for R, at the hello or a bind, until that endorsement is resolved, and it endorses no
+/// other: its MPC work is bounded with its leaves. Each case of the lifecycle:
+///
+/// * **Resolved by a commitment**: R reads as committed, and the usual rule refuses every session
+///   (`request not open`); once released, the request concludes.
+/// * **Resolved by the clock**: from a finalized slot at or past c nothing can commit the
+///   endorsement, and the next session for R is admitted as before.
+/// * **Resolved by a reopen or a new instance**: the request read at the hello is attempt n + 1 (a
+///   reopen) or another instance (closed and made again): the record is stale, and the session is
+///   admitted.
+/// * **The requester** is exempt as today: its own key is admitted and endorsed whatever is
+///   outstanding (provers cannot keep it from answering its own request). Its endorsement is
+///   recorded like any other, so it holds out provers in its turn.
+/// * **Two provers racing before any endorsement**: both may be admitted, up to
+///   [`MAX_SESSIONS_PER_REQUEST`] (the second paying [`CONCURRENT_PUZZLE_BITS`] more at its hello).
+///   Only the first to reach the endorsement step is endorsed: the check and the record are one
+///   step under this lock, before the journal and before the key signs. The other's endorsement
+///   step ends its session with [`REQUEST_ENDORSED`] and the slot c in place of an endorsement (a
+///   tagged frame the prover reads, `pqtlsn_mpc::quorum`), with no leaf spent, and it is not
+///   counted against its key's failure budget.
+/// * **A prover that endorses and stalls**: every other prover is refused at its hello with
+///   [`REQUEST_ENDORSED`] and the slot c, at this seat only, for at most one commit window
+///   ([`commit_window`] of its response: 291 slots, about 62 s on mainnet-beta, for one small
+///   record; [`request::MAX_COMMIT_WINDOW_SLOTS`] for the largest buffer). The request's other
+///   listed seats are not held. A key that endorses and stalls again must win the next race at c
+///   with a whole session; each time it costs that key a session and its failure budget a failure.
+/// * **A restart**: the record is each endorsement's journal line ([`Journal`], written before the
+///   key signs, read back at start and kept until nothing can release it): a seat process reads its
+///   journal into this book before its first admission, so the bound survives a restart wherever
+///   the seat's releases do. A seat without a journal (tests) loses it with its sessions.
+/// * **Prepared (warm) sessions** are admitted for a request at their bind, by the same
+///   [`ChainSeat::admit`]: the same refusal, the same harder puzzle (on top of what their hello
+///   paid), the same endorsement step.
+/// * **Batches and sealed requests** are one request account each: one endorsement for the whole
+///   batch, and a sealed answer's endorsement is recorded as any other.
+///
+/// Over a request's life L slots (from its first endorsement to its deadline), with no commitment,
+/// a seat therefore spends at most `1 + L / W` leaves on it, W the commit window of its smallest
+/// response ([`max_endorsements`]), and runs at most [`MAX_SESSIONS_PER_REQUEST`] sessions per
+/// endorsement.
 #[derive(Clone, Debug, Default)]
-pub struct Sessions(Arc<Mutex<HashMap<[u8; 32], usize>>>);
+pub struct Sessions(Arc<Mutex<Book>>);
+
+/// What [`Sessions`] keeps.
+#[derive(Debug, Default)]
+struct Book {
+    /// Non-requester sessions running per request, up to their endorsement.
+    running: HashMap<[u8; 32], usize>,
+    /// The latest endorsement per request.
+    endorsed: HashMap<[u8; 32], Outstanding>,
+    /// Whether the journal's endorsements were read in ([`Sessions::seed`]).
+    seeded: bool,
+}
+
+/// One endorsement's place in the book: the request's instance and attempt it named, its
+/// commit-by slot and its release lock (which names it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Outstanding {
+    at: (u64, u32),
+    commit_by: u64,
+    lock: [u8; 32],
+}
+
+impl Book {
+    /// The commit-by slot of an endorsement for `request` at `at` that a finalized slot `finalized`
+    /// has not passed (`None` for `finalized` unknown: any endorsement at `at`).
+    fn outstanding(&self, request: &[u8; 32], at: (u64, u32), finalized: Option<u64>) -> Option<u64> {
+        self.endorsed.get(request).filter(|o| o.at == at && finalized.is_none_or(|f| f < o.commit_by)).map(|o| o.commit_by)
+    }
+
+    /// Keep `o` as `request`'s endorsement, unless one of the same instance and attempt reaches
+    /// later (a requester's endorsement beside a prover's).
+    fn note(&mut self, request: [u8; 32], o: Outstanding) {
+        match self.endorsed.get(&request) {
+            Some(prev) if prev.at == o.at && prev.commit_by > o.commit_by => {}
+            Some(prev) if prev.at > o.at => {}
+            _ => {
+                self.endorsed.insert(request, o);
+            }
+        }
+    }
+}
 
 impl Sessions {
-    /// A slot for one more session for `request`, if fewer than [`MAX_SESSIONS_PER_REQUEST`] run.
-    fn take(&self, request: [u8; 32]) -> Option<Slot> {
-        let mut m = self.0.lock().ok()?;
-        let n = m.entry(request).or_default();
+    /// Read the endorsements of `journal` into the book, once per seat process: what a restart
+    /// keeps of the outstanding endorsements.
+    fn seed(&self, journal: Option<&dyn Journal>) {
+        let Ok(mut b) = self.0.lock() else { return };
+        if std::mem::replace(&mut b.seeded, true) {
+            return;
+        }
+        for j in journal.map(Journal::entries).unwrap_or_default() {
+            let e = j.endorsement;
+            b.note(e.request, Outstanding { at: (e.instance, e.attempt), commit_by: e.commit_by, lock: e.lock });
+        }
+    }
+
+    /// A slot for one more session for `request`, if fewer than [`MAX_SESSIONS_PER_REQUEST`] run,
+    /// with how many ran before it.
+    fn take(&self, request: [u8; 32]) -> Option<(Slot, usize)> {
+        let mut b = self.0.lock().ok()?;
+        let n = b.running.entry(request).or_default();
         if *n >= MAX_SESSIONS_PER_REQUEST {
             return None;
         }
         *n += 1;
-        Some(Slot { sessions: self.clone(), request })
+        Some((Slot { sessions: self.clone(), request }, *n - 1))
     }
 
     /// Sessions running for `request` that count against the bound.
     #[must_use]
     pub fn running(&self, request: &[u8; 32]) -> usize {
-        self.0.lock().map_or(0, |m| m.get(request).copied().unwrap_or(0))
+        self.0.lock().map_or(0, |b| b.running.get(request).copied().unwrap_or(0))
     }
+
+    /// The commit-by slot of this seat's endorsement for `request` at its instance and attempt
+    /// `at`, if it has one that a finalized slot `finalized` has not passed (`None`: unknown).
+    #[must_use]
+    pub fn endorsed(&self, request: &[u8; 32], at: (u64, u32), finalized: Option<u64>) -> Option<u64> {
+        self.0.lock().ok().and_then(|b| b.outstanding(request, at, finalized))
+    }
+
+    /// Record the endorsement about to be signed for `request` (`o`, at finalized slot `finalized`),
+    /// or the commit-by slot of the outstanding one that refuses it; `exempt` (the requester's own
+    /// session) is never refused. Returns what the book held before, for [`Sessions::unreserve`].
+    fn reserve(&self, request: [u8; 32], o: Outstanding, finalized: u64, exempt: bool) -> std::result::Result<Option<Outstanding>, u64> {
+        let mut b = self.0.lock().map_err(|_| o.commit_by)?;
+        if let Some(until) = b.outstanding(&request, o.at, Some(finalized)).filter(|_| !exempt) {
+            return Err(until);
+        }
+        let prev = b.endorsed.get(&request).copied();
+        b.note(request, o);
+        Ok(prev)
+    }
+
+    /// Undo [`Sessions::reserve`] of the endorsement with lock `lock`, whose signature never came to
+    /// exist: the book holds `prev` again, unless another endorsement took the place since.
+    fn unreserve(&self, request: [u8; 32], lock: &[u8; 32], prev: Option<Outstanding>) {
+        if let Ok(mut b) = self.0.lock() {
+            if b.endorsed.get(&request).is_some_and(|o| o.lock == *lock) {
+                match prev {
+                    Some(p) => b.endorsed.insert(request, p),
+                    None => b.endorsed.remove(&request),
+                };
+            }
+        }
+    }
+}
+
+/// The most endorsements a seat makes for one attempt of one request whose first endorsement is at
+/// finalized slot `first` and whose deadline is `deadline`, when no commitment lands and every
+/// response is `records_len` bytes ([`Sessions`]): each endorsement's commit-by slot is
+/// `min(f + commit_window(records_len), deadline)` for the finalized slot f it is signed at, the next
+/// comes only at a finalized slot at or past it, and none is signed once the commit-by slot would be
+/// the deadline with no slot left to land in ([`commit_by`]).
+#[must_use]
+pub fn max_endorsements(first: u64, deadline: u64, records_len: usize) -> u64 {
+    let (mut f, mut n) = (first, 0);
+    while let Ok(by) = commit_by(f, deadline, records_len) {
+        n += 1;
+        f = by;
+    }
+    n
 }
 
 /// One session's place in [`Sessions`]: freed when its hold endorses or drops.
@@ -616,11 +783,11 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Ok(mut m) = self.sessions.0.lock() {
-            if let Some(n) = m.get_mut(&self.request) {
+        if let Ok(mut b) = self.sessions.0.lock() {
+            if let Some(n) = b.running.get_mut(&self.request) {
                 *n -= 1;
                 if *n == 0 {
-                    m.remove(&self.request);
+                    b.running.remove(&self.request);
                 }
             }
         }
@@ -661,7 +828,8 @@ pub struct ChainSeat {
     /// prover's ML-DSA-87 key (which the hello proves) and the Solana key it commits with (which
     /// the admission names and proves). Prepared sessions are then held for listed keys only.
     pub prover_accounts: Option<Vec<([u8; 32], [u8; 32])>>,
-    /// The sessions this seat process runs per request ([`MAX_SESSIONS_PER_REQUEST`]).
+    /// The sessions this seat process runs per request ([`MAX_SESSIONS_PER_REQUEST`]) and its one
+    /// outstanding endorsement per request ([`Sessions`]).
     pub sessions: Sessions,
 }
 
@@ -681,13 +849,15 @@ impl ChainSeat {
     /// links.
     #[cfg(test)]
     pub(crate) fn hold_for(&self, request: [u8; 32], submitter: [u8; 32], link_key: Vec<u8>) -> ChainHold {
-        let reg = read_request(&*self.view, &request).expect("the test's request account");
-        ChainHold::new(self.clone(), request, reg, submitter, link_key, None)
+        let reg = self.view.account(&request).ok().flatten().as_deref().and_then(Registration::read).expect("the test's request account");
+        ChainHold::new(self.clone(), request, reg, submitter, link_key, None, 0)
     }
 }
 
 impl DeferredSeat for ChainSeat {
-    fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
+    fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Refusal> {
+        // What a restart kept of this seat's outstanding endorsements, read in before the first.
+        self.sessions.seed(self.journal.as_deref());
         let block = pqtlsn_sol_wire::context::Admission::from_bytes(a.proof).ok_or(verdict("submitter not proven"))?;
         let reg = check_registered(&*self.view, &block.request, &self.address, &block.submitter).map_err(|e| match e {
             NotServable::NotListed { .. } => verdict("seat not listed"),
@@ -697,16 +867,16 @@ impl DeferredSeat for ChainSeat {
             _ => verdict("request not open"),
         })?;
         if !submitter_proven(&block.submitter, a.sid, &block.submitter_sig) {
-            return Err(verdict("submitter not proven"));
+            return Err(verdict("submitter not proven").into());
         }
         // The context the session signs is this seat's program and cluster, the request it read,
         // the submitter and this seat: what `Commit` requires of the statement.
         if session_context(&self.view.cluster(), &block.request, &block.submitter, &self.address) != a.cfg.context {
-            return Err(verdict("context not the request's"));
+            return Err(verdict("context not the request's").into());
         }
         if let Some(accounts) = &self.prover_accounts {
             if !accounts.iter().any(|(k, sol)| k == a.prover_key && *sol == block.submitter) {
-                return Err(verdict("prover not the request's submitter"));
+                return Err(verdict("prover not the request's submitter").into());
             }
         }
         // The requester's policy and this session, by the table every component shares
@@ -714,28 +884,42 @@ impl DeferredSeat for ChainSeat {
         // deployments this seat's kind serves: the verdict is the name of the rule that refuses.
         // An asymmetric session for a request that allows only the authenticated engine stops
         // here (`EngineNotAllowed`): no leaf, no slot, nothing charged to the submitter's key.
-        reg.verdict(a.cfg).map_err(|(name, why)| Verdict { name, why })?;
-        policy::seat_serves(&a.cfg.axes(), self.kind).map_err(|r| Verdict { name: r.name(), why: r.why() })?;
+        reg.verdict(a.cfg).map_err(|(name, why)| Refusal::from(Verdict { name, why }))?;
+        policy::seat_serves(&a.cfg.axes(), self.kind).map_err(|r| Refusal::from(Verdict { name: r.name(), why: r.why() }))?;
         // A pool request's template is one record of at most the session's `max_request_len`,
         // which the hello already held to this notary's limit: a longer one is refused here, not
         // after the preprocessing (its encoding is the text and 8 bytes).
         let n = usize::from(reg.n_requests.max(1));
         if usize::from(reg.template_len).saturating_sub(TEMPLATE_OVERHEAD * n) > a.cfg.max_request_len * n {
-            return Err(verdict("template too long"));
+            return Err(verdict("template too long").into());
         }
         // A session bound at its hello runs the request's count and limits from the start; a
         // prepared one adopts them at its binding, where `SeatHold::request` holds it to them.
         if a.cfg.bind == pqtlsn_mpc::session::BindAt::Hello && !reg.runs(a.cfg) {
-            return Err(verdict("limits not the request's"));
+            return Err(verdict("limits not the request's").into());
         }
         // The seat fee the request pays is at least the least this seat works for, the template's
         // size priced (R6).
         check_seat_fee(&reg, &self.fees).map_err(|_| verdict("seat fee too low"))?;
         // This seat's account holds its key, owner and link key, checked before any work (F7).
         check_seat(&*self.view, &self.address, &*self.release_key, &self.owner, a.seat_key).map_err(|_| verdict("not the request's seat"))?;
-        // The requester's own key is always served; any other takes one of the request's slots.
-        let slot = if block.submitter == reg.requester { None } else { Some(self.sessions.take(block.request).ok_or(verdict("request busy"))?) };
-        let hold = ChainHold::new(self.clone(), block.request, reg, block.submitter, a.seat_key.to_vec(), slot);
+        // The requester's own key is always served. Any other is refused while this seat's
+        // endorsement of another session of this attempt is outstanding ([`Sessions`]): until its
+        // commit-by slot, which the refusal names (a failed read of the slot refuses with it too).
+        // Otherwise it takes one of the request's slots, and the second pays a harder puzzle.
+        let (slot, extra_bits) = if block.submitter == reg.requester {
+            (None, 0)
+        } else {
+            let at = (reg.instance, reg.attempt);
+            if let Some(until) = self.sessions.endorsed(&block.request, at, None) {
+                if !self.view.slot().is_ok_and(|f| f >= until) {
+                    return Err(Refusal { verdict: verdict(REQUEST_ENDORSED), until: Some(until) });
+                }
+            }
+            let (slot, before) = self.sessions.take(block.request).ok_or(verdict("request busy"))?;
+            (Some(slot), if before > 0 { CONCURRENT_PUZZLE_BITS } else { 0 })
+        };
+        let hold = ChainHold::new(self.clone(), block.request, reg, block.submitter, a.seat_key.to_vec(), slot, extra_bits);
         Ok((Box::new(hold), Some(block.submitter)))
     }
 
@@ -785,10 +969,6 @@ fn session_fits(reg: &Registration, cfg: &pqtlsn_mpc::session::Config, template:
 
 const NOT_A_REQUEST: &str = "the session's request is not a request account of the program";
 
-/// The request account `account` as a [`Registration`], read now.
-fn read_request(view: &dyn ChainView, account: &[u8; 32]) -> Result<Registration> {
-    view.account(account)?.as_deref().and_then(Registration::read).ok_or(MpcError::Refused(NOT_A_REQUEST))
-}
 
 /// One admitted chain-ordered session at a [`ChainSeat`].
 pub(crate) struct ChainHold {
@@ -817,6 +997,9 @@ pub(crate) struct ChainHold {
     /// This session's place in the request's bound until it endorses; none for the requester's
     /// own.
     slot: Option<Slot>,
+    /// The hello puzzle bits it pays beyond the seat's own: [`CONCURRENT_PUZZLE_BITS`] for the
+    /// second non-requester session of a request, else none.
+    extra_bits: u8,
     /// This process's claim on posting the release of the token's lock, from the endorsement until
     /// the hold drops ([`ReleaseClaim`]): [`recover`] leaves the session to the hold meanwhile.
     claim: Option<ReleaseClaim>,
@@ -826,7 +1009,7 @@ pub(crate) struct ChainHold {
 }
 
 impl ChainHold {
-    fn new(seat: ChainSeat, request: [u8; 32], admitted: Registration, submitter: [u8; 32], link_key: Vec<u8>, slot: Option<Slot>) -> Self {
+    fn new(seat: ChainSeat, request: [u8; 32], admitted: Registration, submitter: [u8; 32], link_key: Vec<u8>, slot: Option<Slot>, extra_bits: u8) -> Self {
         Self {
             seat,
             request,
@@ -840,6 +1023,7 @@ impl ChainHold {
             committed: None,
             released: false,
             slot,
+            extra_bits,
             claim: None,
             backstop: hold_wait(),
         }
@@ -867,8 +1051,13 @@ impl SeatHold for ChainHold {
     /// `min(finalized slot + commit_window(the records' size), deadline)`. Then a fresh token,
     /// journaled with the masked secret and everything the endorsement names before the key signs
     /// ([`Journal`]), and the key's signature ([`Endorsement::in_buffer`]). The same
-    /// statement again gets the same bytes; another is refused. The session's slot in the
-    /// request's bound frees here.
+    /// statement again gets the same bytes; another is refused. Before the journal and the
+    /// signature, the endorsement takes the request's one outstanding place at this seat
+    /// ([`Sessions`]): if another session's endorsement of this attempt holds it (and its commit-by
+    /// slot has not passed at the finalized slot read here), this one is refused with
+    /// [`REQUEST_ENDORSED`] and that slot ([`MpcError::RefusedUntil`]), and no leaf is spent; the
+    /// requester's own session is never refused so. The session's slot in the request's bound
+    /// frees here.
     fn endorse(&mut self, message: &[u8], records: &[Vec<u8>], masked: &[u8]) -> Result<Vec<u8>> {
         use pqtlsn_sol_wire::release::{lock, MASKED_LEN, TOKEN_LEN};
         let digest = statement_digest(message)?;
@@ -892,7 +1081,8 @@ impl SeatHold for ChainHold {
             return Err(MpcError::Refused("the request was reopened, or made again, since this session was admitted"));
         }
         check_seat(&*s.view, &s.address, &*s.release_key, &s.owner, &self.link_key)?;
-        let commit_by = commit_by(s.view.slot()?, reg.deadline_slot, records.iter().map(Vec::len).sum())?;
+        let finalized = s.view.slot()?;
+        let commit_by = commit_by(finalized, reg.deadline_slot, records.iter().map(Vec::len).sum())?;
         if seat_expiry(&*s.view, &s.address)? < request::release_end(commit_by) {
             return Err(MpcError::Refused("this seat's key expires before the release window of a commitment now ends: rotate it"));
         }
@@ -924,15 +1114,31 @@ impl SeatHold for ChainHold {
         let pqtlsn_wire::statement::Statement::Shared(shared) = &st else {
             return Err(MpcError::Refused("an endorsement is for a deferred statement only"));
         };
+        // The request's one outstanding endorsement at this seat, taken before anything is
+        // journaled or signed: the loser of a race ends here with the slot to come back at.
+        s.sessions.seed(s.journal.as_deref());
+        let place = Outstanding { at: (reg.instance, reg.attempt), commit_by, lock };
+        let prev = s
+            .sessions
+            .reserve(self.request, place, finalized, self.submitter == self.admitted.requester)
+            .map_err(|until| MpcError::RefusedUntil { verdict: verdict(REQUEST_ENDORSED), until })?;
         // The token and the masked secret are on disk before any signature over the lock exists:
         // a restart after the prover's commitment still releases it.
-        if let Some(j) = &s.journal {
-            j.record(&Journaled { endorsement: e, engine: shared.engine, token: **token, masked })?;
-        }
-        let sig = s.release_key.endorse(message, &self.submitter, &e)?;
-        if sig.len() != pqtlsn_sol_wire::jorts::sig_len(s.release_key.height()) {
-            return Err(MpcError::Malformed("endorsement signature"));
-        }
+        let signed = s
+            .journal
+            .as_ref()
+            .map_or(Ok(()), |j| j.record(&Journaled { endorsement: e, engine: shared.engine, token: **token, masked }))
+            .and_then(|()| s.release_key.endorse(message, &self.submitter, &e))
+            .and_then(|sig| {
+                if sig.len() == pqtlsn_sol_wire::jorts::sig_len(s.release_key.height()) {
+                    Ok(sig)
+                } else {
+                    Err(MpcError::Malformed("endorsement signature"))
+                }
+            });
+        // No signature: the place is given back (a journaled line still holds it after a restart
+        // until its commit-by slot, the cautious side).
+        let sig = signed.inspect_err(|_| s.sessions.unreserve(self.request, &lock, prev))?;
         let bytes = e.in_buffer(&sig).ok_or(MpcError::Malformed("endorsement signature"))?.to_vec();
         self.endorsed = Some((e, bytes.clone()));
         // From here the session costs the seat a wait on the chain, not work.
@@ -1002,6 +1208,10 @@ impl SeatHold for ChainHold {
     fn wait(&self) -> Duration {
         hold_wait()
     }
+
+    fn extra_puzzle_bits(&self) -> u8 {
+        self.extra_bits
+    }
 }
 
 /// The prover's side of chain-ordered release ([`DeferredProver`]): as the submitter (Solana seed
@@ -1022,6 +1232,9 @@ pub struct ChainProver {
     /// the address it read: the request stage holds the session to it ([`session_fits`]) without a
     /// read of its own.
     admitted: Arc<Mutex<Option<([u8; 32], Option<Registration>)>>>,
+    /// The finalized slot from which the seat serves the request again, if it refused this prover's
+    /// last session with [`REQUEST_ENDORSED`] (its endorsement of another session outstanding).
+    come_back: Arc<Mutex<Option<u64>>>,
 }
 
 impl ChainProver {
@@ -1029,7 +1242,15 @@ impl ChainProver {
     /// `submitter` through `committer`.
     #[must_use]
     pub fn new(view: Arc<dyn ChainView>, committer: Arc<dyn Committer>, submitter: [u8; 32], request: [u8; 32], seat: [u8; 32]) -> Self {
-        Self { view, committer, submitter, request, seat, admitted: Arc::default() }
+        Self { view, committer, submitter, request, seat, admitted: Arc::default(), come_back: Arc::default() }
+    }
+
+    /// The finalized slot from which the seat serves the request again, if it refused a session of
+    /// this prover (or of a clone of it) because its endorsement of another session is outstanding
+    /// ([`REQUEST_ENDORSED`]): when a prover's back-off comes back, instead of a guess.
+    #[must_use]
+    pub fn come_back(&self) -> Option<u64> {
+        self.come_back.lock().ok().and_then(|c| *c)
     }
 
     /// The context of this prover's session ([`session_context`] of its view's program and
@@ -1136,6 +1357,14 @@ impl DeferredProver for ChainProver {
 
     fn verdicts(&self) -> &'static [Verdict] {
         VERDICTS
+    }
+
+    fn refused_until(&self, verdict: &Verdict, until: u64) {
+        if verdict.name == REQUEST_ENDORSED {
+            if let Ok(mut c) = self.come_back.lock() {
+                *c = Some(until);
+            }
+        }
     }
 }
 
@@ -3799,6 +4028,10 @@ mod tests {
         assert!(seat.hold_for(ACCT, submitter(), LINK.to_vec()).endorse(&message(3), &records(), &MASKED).is_err(), "key expires in the window");
         assert_eq!(key.remaining(), 1024 - 1, "only the first endorsement spent a leaf");
         chain.edit(&SEAT, |b| b[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&(short + 1).to_le_bytes()));
+        // The request made again keeps its instance on this fake chain (its slot has not moved),
+        // so this seat's book still holds the first endorsement (`Sessions`): a seat process whose
+        // book starts afresh shows the key's rule alone.
+        let seat = ChainSeat { sessions: Sessions::default(), ..seat };
         assert!(seat.hold_for(ACCT, submitter(), LINK.to_vec()).endorse(&message(4), &records(), &MASKED).is_ok(), "key lives through the window");
     }
 
@@ -4255,7 +4488,7 @@ mod tests {
         let ctx = |request: [u8; 32], submitter: [u8; 32]| session_context(&cluster, &request, &submitter, &SEAT);
         let admit_with = |s: &ChainSeat, proof: &[u8], context: [u8; 32], prover: &[u8; 32], cfg: Config| {
             let c = Config { context, ..cfg };
-            s.admit(&Admission { cfg: &c, sid: &sid, prover_key: prover, seat_key: LINK, proof }).map(|(_, charged)| charged).map_err(|v| v.name)
+            s.admit(&Admission { cfg: &c, sid: &sid, prover_key: prover, seat_key: LINK, proof }).map(|(_, charged)| charged).map_err(|v| v.verdict.name)
         };
         let admit = |s: &ChainSeat, request: [u8; 32], seed: &[u8; 32]| {
             let sub = solana_address(seed);
@@ -4395,7 +4628,7 @@ mod tests {
             let sub = solana_address(&seed);
             let c = Config { context: session_context(&chain.cluster, &request, &sub, &SEAT), ..cfg };
             let block = Block { request, submitter: sub, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
-            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|(h, _)| h).map_err(|v| v.name)
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|(h, _)| h).map_err(|v| v.verdict.name)
         };
         let sitters: Vec<_> = (0..MAX_SESSIONS_PER_REQUEST as u8).map(|i| admit(ACCT, [0x20 + i; 32]).unwrap()).collect();
         assert_eq!(seat.sessions.running(&ACCT), MAX_SESSIONS_PER_REQUEST);
@@ -4407,13 +4640,157 @@ mod tests {
         // The first sitter's session reaches its endorsement and waits for a commitment it will
         // never post: its slot is free, the hold still there.
         let mut endorsed = sitters.next().unwrap();
-        endorsed.endorse(&message_by(0x20, &solana_address(&[0x20; 32])), &records(), &MASKED).unwrap();
+        let bytes = endorsed.endorse(&message_by(0x20, &solana_address(&[0x20; 32])), &records(), &MASKED).unwrap();
         assert_eq!(seat.sessions.running(&ACCT), MAX_SESSIONS_PER_REQUEST - 1, "the endorsed session's slot is free");
-        let third = admit(ACCT, [0x30; 32]).expect("a stranger is served while the sitter waits");
+        // While its endorsement is outstanding no stranger is admitted (`Sessions`); from its
+        // commit-by slot on, the request's slots are open again.
+        let commit_by = pqtlsn_sol_wire::release::endorsement_parts(&bytes).unwrap().commit_by;
+        assert_eq!(admit(ACCT, [0x30; 32]).err(), Some(REQUEST_ENDORSED));
+        *chain.slot.lock().unwrap() = commit_by;
+        let third = admit(ACCT, [0x30; 32]).expect("a stranger is served once the sitter's window passed");
         assert_eq!(admit(ACCT, [0x31; 32]).err(), Some("request busy"));
         drop(sitters.next());
         assert!(admit(ACCT, [0x31; 32]).is_ok(), "a slot frees when its hold drops");
         drop((endorsed, third, requester));
+    }
+
+    /// E2-2's bound, case by case (`Sessions`): one outstanding endorsement per request at a seat.
+    /// Two provers admitted before any endorsement race; the first to the endorsement step is
+    /// endorsed with one leaf, the second refused there with the first's commit-by slot and no leaf,
+    /// and the second admitted paid the harder puzzle. While the endorsement is outstanding a third
+    /// prover is refused at its hello with that slot, at this seat only, and the requester is
+    /// served and endorsed; at the commit-by slot a prover is admitted again. A restarted seat
+    /// reads the bound back from its journal; a reopened attempt clears it; a committed request is
+    /// refused by the usual rule.
+    #[test]
+    fn a_seat_holds_one_outstanding_endorsement_per_request() {
+        use crate::release_key::ReleaseJournal;
+        use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+        use pqtlsn_mpc::release::{Admission, DeferredSeat};
+        use pqtlsn_mpc::session::{Config, Mode};
+        use pqtlsn_sol_wire::context::Admission as Block;
+        const SEAT2: [u8; 32] = [0x5e; 32];
+        let dir = std::env::temp_dir().join(format!("pqtlsn-bound-{}-{:x}", std::process::id(), pqtlsn_crypto::rng::os_seed()[0]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = jorts_seat();
+        let (chain, seat) = seat_on_chain(key.clone());
+        let journal = Arc::new(ReleaseJournal::open(&ReleaseJournal::path_in(&dir, &SEAT), &chain.cluster.program_id, &SEAT).unwrap());
+        let seat = ChainSeat { journal: Some(journal.clone()), ..seat };
+        let key2 = Arc::new(crate::release_key::JortsSeat::new(crate::jorts::JortsKey::generate([0x35; 32], [3; 20], 10), None).unwrap());
+        chain.add_seat(SEAT2, OWNER, key2.public_key(), key2.height(), LINK);
+        chain.set_seats(ACCT, &[SEAT, SEAT2]);
+        let seat2 = ChainSeat { address: SEAT2, release_key: key2, sessions: Sessions::default(), journal: None, ..seat.clone() };
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        runs_registered(&mut cfg);
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
+        let admit_at = |s: &ChainSeat, seed: [u8; 32]| {
+            let sid = [seed[0]; 32];
+            let sub = solana_address(&seed);
+            let c = Config { context: session_context(&chain.cluster, &ACCT, &sub, &s.address), ..cfg };
+            let block = Block { request: ACCT, submitter: sub, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
+            s.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|(h, _)| h)
+        };
+        let admit = |seed: [u8; 32]| admit_at(&seat, seed);
+        let endorse = |h: &mut Box<dyn SeatHold>, seed: [u8; 32]| h.endorse(&message_by(seed[0], &solana_address(&seed)), &records(), &MASKED);
+        let refused_until = |r: std::result::Result<Box<dyn SeatHold>, Refusal>| match r {
+            Err(Refusal { verdict, until: Some(until) }) if verdict.name == REQUEST_ENDORSED => until,
+            Err(r) => panic!("refused otherwise: {r:?}"),
+            Ok(_) => panic!("admitted"),
+        };
+        let left = || key.remaining();
+        let before = left();
+        // The race: both admitted, the second at the harder puzzle; the first to endorse wins.
+        let (p1, p2, p3, p4) = ([0x41; 32], [0x42; 32], [0x43; 32], [0x44; 32]);
+        let mut h1 = admit(p1).unwrap();
+        let mut h2 = admit(p2).unwrap();
+        assert_eq!((h1.extra_puzzle_bits(), h2.extra_puzzle_bits()), (0, CONCURRENT_PUZZLE_BITS), "the second concurrent session pays more");
+        let won = endorse(&mut h1, p1).unwrap();
+        let commit_by = pqtlsn_sol_wire::release::endorsement_parts(&won).unwrap().commit_by;
+        assert_eq!(commit_by, START + commit_window(22));
+        match endorse(&mut h2, p2) {
+            Err(MpcError::RefusedUntil { verdict, until }) => assert_eq!((verdict.name, until), (REQUEST_ENDORSED, commit_by)),
+            other => panic!("the race's loser is refused with the winner's commit-by slot: {other:?}"),
+        }
+        assert_eq!(before - left(), 1, "one leaf: the loser's refusal is before the key signs");
+        assert_eq!(journal.entries().len(), 1, "one endorsement journaled");
+        drop(h2);
+        // The stall: a third prover is refused at its hello with the slot, at this seat only.
+        assert_eq!(refused_until(admit(p3)), commit_by);
+        assert!(admit_at(&seat2, p3).is_ok(), "the request's other seat is not held");
+        let requester = admit(REQUESTER_SEED).expect("the requester is always served");
+        let mut requester = requester;
+        endorse(&mut requester, REQUESTER_SEED).expect("and endorsed");
+        assert_eq!(before - left(), 2);
+        *chain.slot.lock().unwrap() = commit_by - 1;
+        assert_eq!(refused_until(admit(p3)), commit_by, "until the commit-by slot");
+        // The window passed without a commitment: the next prover is admitted and endorsed (the
+        // requester's endorsement, signed at START, reaches the same slot).
+        *chain.slot.lock().unwrap() = commit_by;
+        let mut h3 = admit(p3).expect("served at the commit-by slot");
+        let third = endorse(&mut h3, p3).unwrap();
+        let commit_by3 = pqtlsn_sol_wire::release::endorsement_parts(&third).unwrap().commit_by;
+        assert_eq!(commit_by3, commit_by + commit_window(22));
+        // A restart: a seat process with a fresh book reads the bound back from its journal.
+        let restarted = ChainSeat { sessions: Sessions::default(), ..seat.clone() };
+        assert_eq!(refused_until(admit_at(&restarted, p4)), commit_by3, "the journal keeps the bound across a restart");
+        // A reopened attempt is a new one: the record of attempt 0 holds nothing.
+        chain.edit(&ACCT, |b| b[request::ATTEMPT..request::ATTEMPT + 4].copy_from_slice(&1u32.to_le_bytes()));
+        assert!(admit_at(&restarted, p4).is_ok(), "attempt 1 is admitted");
+        chain.edit(&ACCT, |b| b[request::ATTEMPT..request::ATTEMPT + 4].copy_from_slice(&0u32.to_le_bytes()));
+        // Committed: the usual rule.
+        chain.set_state(ACCT, request::COMMITTED);
+        assert_eq!(admit(p4).err().map(|r| r.verdict.name), Some("request not open"));
+        assert!(seat.verdicts().iter().any(|v| v.name == REQUEST_ENDORSED));
+        drop((h1, h3, requester));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bound over a request's life: a griefer with a fresh key for every session, which never
+    /// commits, gets at most [`max_endorsements`] endorsements (leaves) of one request at a seat, 1
+    /// plus the request's remaining life over one commit window; its other sessions are refused at
+    /// the hello, and none of its sessions is refused at the endorsement step.
+    #[test]
+    fn a_griefer_that_never_commits_spends_at_most_one_leaf_per_commit_window() {
+        use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+        use pqtlsn_mpc::release::{Admission, DeferredSeat};
+        use pqtlsn_mpc::session::{Config, Mode};
+        use pqtlsn_sol_wire::context::Admission as Block;
+        let key = jorts_seat();
+        let (chain, seat) = seat_on_chain(key.clone());
+        let deadline = START + 3 * commit_window(22) + 100;
+        chain.register([0x0d; 32], solana_address(&REQUESTER_SEED), deadline, [0; 32]);
+        let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        runs_registered(&mut cfg);
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
+        let bound = max_endorsements(START, deadline, 22);
+        assert_eq!(bound, 4, "three whole windows and one cut at the deadline");
+        let (before, mut refused, mut endorsed) = (key.remaining(), 0, 0);
+        for i in 0..200u32 {
+            let slot = *chain.slot.lock().unwrap();
+            if slot >= deadline {
+                break;
+            }
+            let seed = pqtlsn_crypto::keccak::sha3_256(&i.to_le_bytes());
+            let (sid, sub) = ([seed[0]; 32], solana_address(&seed));
+            let c = Config { context: session_context(&chain.cluster, &[0x0d; 32], &sub, &SEAT), ..cfg };
+            let block = Block { request: [0x0d; 32], submitter: sub, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
+            match seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }) {
+                Ok((mut h, _)) => match h.endorse(&message_for(seed[0], &[0x0d; 32], &sub, pqtlsn_mpc::session::Engine::Authenticated), &records(), &MASKED) {
+                    Ok(_) => endorsed += 1,
+                    Err(MpcError::RefusedUntil { .. }) => panic!("a lone session is never refused at its endorsement"),
+                    // The deadline leaves no slot to land in: no endorsement, no leaf.
+                    Err(_) => {}
+                },
+                Err(Refusal { until: Some(until), .. }) => {
+                    refused += 1;
+                    // The griefer comes back exactly when told, at once.
+                    *chain.slot.lock().unwrap() = until;
+                }
+                Err(r) => panic!("{r:?}"),
+            }
+        }
+        assert_eq!((endorsed, before - key.remaining()), (bound, bound as u32), "one leaf per endorsement, at most the bound");
+        assert!(refused >= bound - 1);
     }
 
     /// Round 3, reopen as the seat sees it. A request listing two seats is committed under the
@@ -4592,7 +4969,7 @@ mod tests {
         let admit = |request: [u8; 32]| {
             let block = Block { request, submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
             let c = Config { context: session_context(&chain.cluster, &request, &me, &SEAT), ..cfg };
-            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.verdict.name)
         };
         let fee_for = |template_len| {
             Floors::SEAT
@@ -4640,7 +5017,7 @@ mod tests {
             c.context = session_context(&chain.cluster, &request, &me, &SEAT);
             chain.configure(&request, &mut c);
             let block = Block { request, submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
-            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.verdict.name)
         };
         let floor = |max_records, max_bytes| {
             Floors::SEAT

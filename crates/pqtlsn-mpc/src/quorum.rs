@@ -232,6 +232,13 @@ pub fn record_root(i: u32, record: &[u8]) -> Option<[u8; 32]> {
     pqtlsn_wire::records::record_root(&Keccak256, i, record).ok()
 }
 
+/// The first byte of a deferred session's endorsement frame, seat to prover: the application's
+/// endorsement follows ([`crate::release::SeatHold::endorse`]).
+const ENDORSED: u8 = 0;
+/// The first byte of a deferred session's endorsement frame that refuses instead: a verdict block
+/// follows ([`crate::remote::refusal_block`]), and the session ends with no endorsement.
+const REFUSED: u8 = 1;
+
 /// Records framed for a relay: each a four-byte big-endian length, then the record.
 #[must_use]
 pub fn frame_records(records: &[Vec<u8>]) -> Vec<u8> {
@@ -642,11 +649,13 @@ impl SessionParty {
                     }
                 }
                 self.party.net.send(1, frame_records(&shown))?;
-                let endorsement = self.party.net.recv(1)?;
-                if endorsement.len() > crate::release::MAX_ENDORSEMENT {
-                    return Err(MpcError::Malformed("endorsement"));
-                }
-                prover.commit(&message, &endorsement, records, pad, salt.as_ref())?;
+                let frame = self.party.net.recv(1)?;
+                let endorsement = match frame.split_first() {
+                    Some((&ENDORSED, e)) if e.len() <= crate::release::MAX_ENDORSEMENT => e,
+                    Some((&REFUSED, block)) => return Err(crate::remote::refused(block, prover.verdicts(), Some(&*prover))),
+                    _ => return Err(MpcError::Malformed("endorsement")),
+                };
+                prover.commit(&message, endorsement, records, pad, salt.as_ref())?;
             }
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
@@ -811,11 +820,25 @@ impl SessionParty {
                 if !hold.response_admissible(&records) {
                     return Err(MpcError::Refused("a response the application would not commit"));
                 }
-                let endorsement = hold.endorse(&stmt_bytes, &records, &masked)?;
+                // An application that refuses until a point (another session's endorsement is
+                // outstanding) says so in place of the endorsement, and the session ends here: no
+                // signature exists for it. Any other refusal ends the session as before.
+                let endorsement = match hold.endorse(&stmt_bytes, &records, &masked) {
+                    Ok(e) => e,
+                    Err(e @ MpcError::RefusedUntil { verdict, until }) => {
+                        let block = crate::remote::refusal_block(&crate::release::Refusal { verdict, until: Some(until) });
+                        let _ = self.party.net.send(0, [&[REFUSED][..], &block].concat());
+                        // Not a failure of the key the session is charged to: another session of
+                        // the request holds the seat's one endorsement for it.
+                        self.superseded = true;
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if endorsement.len() > crate::release::MAX_ENDORSEMENT {
                     return Err(MpcError::Protocol("the application's endorsement is longer than MAX_ENDORSEMENT"));
                 }
-                self.party.net.send(0, endorsement)?;
+                self.party.net.send(0, [&[ENDORSED][..], &endorsement].concat())?;
                 // What follows is a wait on the application: the computation's state and the
                 // daemon's place are not held through it.
                 self.endorsed();
@@ -1207,7 +1230,7 @@ mod tests {
         let cfg = s.parties[1].cfg;
         let admit = |context: [u8; 32], proof: &[u8]| {
             let c = Config { context, ..cfg };
-            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[0; 32], seat_key: &[], proof }).map(|_| ()).map_err(|v| v.name)
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[0; 32], seat_key: &[], proof }).map(|_| ()).map_err(|v| v.verdict.name)
         };
         assert_eq!(admit([0xad; 32], &Ledger::admission(&[0xad; 32], &sid)), Err("context not open"), "a wrong context");
         assert_eq!(admit(ACCT, &Ledger::admission(&ACCT, &[0x52; 32])), Err("admission not proven"), "another session's block");

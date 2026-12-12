@@ -9,10 +9,11 @@
 //! versions every round. A reading asks up to four seats the terms accept in a random order (any of
 //! them may serve it: the listed seats you reach, and every live attested seat of a listed image on
 //! a listed platform, found by its record). It is proved in this process by your own key when the terms
-//! accept it (no prover listed, or yours is); otherwise it is a pool request naming one listed
-//! prover at random, whose daemon answers it for the prover fee while this process follows it (a
-//! prover that does not commit within about two minutes is passed over for an hour, the request
-//! left to expire). It is recorded in the version's artifact; whatever else reads it (a lockfile
+//! accept it (no prover listed, or yours is); otherwise it is a pool request listing up to four
+//! provers the terms accept, the one whose last `Commit` is the latest first and the others as its
+//! fallbacks (`sentry::proving`), whose daemons answer it for the prover fee while this process
+//! follows it (a first prover that does not commit within its window, about two minutes, is passed
+//! over by this process for an hour; a request no listed prover commits is left to expire). It is recorded in the version's artifact; whatever else reads it (a lockfile
 //! attestation's `Fill`) does so while it is open; the request is then settled and closed. An OSV
 //! sentry's readings are batches of a lockfile attestation's entries (`lockfile watch`).
 
@@ -1215,13 +1216,14 @@ pub fn plan(
 /// under sentry `s`, one request each in one session (the request lists the seats; the first that
 /// serves a session is the readings' seat), proved by `who`: the artifacts tracked first if new
 /// (one in the request's creating transaction, more in their own), the request created and
-/// answered in this process (self-proving) or by the prover it names (a pool request this key
+/// answered in this process (self-proving) or by a prover it lists (a pool request this key
 /// follows to its conclusion, [`answer::awaited`]), or `held`, this key's own request of the same
 /// readings still open ([`Held`]), answered again; `then` run while it is open, then each response
 /// read whole recorded in its artifact, what `then` adds, and the request's settlement and close
 /// ([`settle`]). A response not read whole (a cut, an over-limit stream) records nothing: the
-/// keeper asks for it again. A named prover that does not commit in time is passed over by this
-/// process for an hour, and its request left to expire ([`crate::finish::sweep`]). The row: `line`
+/// keeper asks for it again. A first-listed prover that does not commit within its window is
+/// passed over by this process for an hour ([`crate::sentry::avoid`]), and a request no listed
+/// prover commits is left to expire ([`crate::finish::sweep`]). The row: `line`
 /// (prose), request, its seat and prover, state, values, the records' outcomes.
 #[allow(clippy::too_many_arguments)]
 pub fn read_checksums(

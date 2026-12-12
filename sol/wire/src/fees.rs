@@ -467,8 +467,8 @@ pub mod cost {
     /// shape (docs/RUNNING_AN_ATTESTED_SEAT.md), carrying 3 authenticated sessions (its 5,632 MiB
     /// pool at 1,447 MiB a session); one transaction, its release with the first `Open`, asking
     /// 200,000 compute units (the two measure 60k to 180k for a small response, and the client
-    /// asks its simulated units with a margin); a key record's rent (350,200 lamports) for every
-    /// 1,024 endorsements its key signs; and the `Open`s after its first, which it sends when
+    /// asks its simulated units with a margin); a key record's rent (350,200 lamports) over 1,024 endorsements (a tab's
+    /// whole key; a seat process's has 65,536 leaves, so this overstates its share); and the `Open`s after its first, which it sends when
     /// nobody else has (an unopened release pays it nothing): a further KiB of response costs it
     /// the opening ([`OPEN_LAMPORTS_PER_KIB`]), not the upload.
     pub const SEAT: Party = Party {

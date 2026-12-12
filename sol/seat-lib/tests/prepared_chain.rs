@@ -293,8 +293,7 @@ fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
         sessions: Sessions::default(),
     };
     let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana(&SUBMITTER_SEED) });
-    let prover: Arc<dyn pqtlsn_mpc::release::DeferredProver> =
-        Arc::new(ChainProver::new(chain.clone(), committer, SUBMITTER_SEED, ACCT, SEAT));
+    let prover: Arc<dyn pqtlsn_mpc::release::DeferredProver> = Arc::new(ChainProver::new(chain.clone(), committer, SUBMITTER_SEED, ACCT, SEAT));
     let notary_policy = policy.clone();
     let notary = Arc::new(NotaryConfig {
         policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),

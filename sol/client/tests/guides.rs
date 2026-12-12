@@ -37,8 +37,11 @@ fn at<'a>(t: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {
     rest.iter().try_fold(t.get(*first)?, |v, k| v.get(k))
 }
 
+/// Seat entries (line, name, table) and prover sections (line, table) of a guide.
+type Entries = (Vec<(usize, String, toml::Table)>, Vec<(usize, toml::Table)>);
+
 /// The seat entries and the prover section of every TOML block of a guide.
-fn entries(text: &str) -> (Vec<(usize, String, toml::Table)>, Vec<(usize, toml::Table)>) {
+fn entries(text: &str) -> Entries {
     let (mut seats, mut provers) = (Vec::new(), Vec::new());
     for (line, t) in toml_blocks(text) {
         for (cluster, v) in &t {
@@ -171,7 +174,12 @@ fn the_docs_quote_the_seat_key_the_seat_account_and_the_opening_rate_the_code_ha
     let key = line_of(&doc("docs/RUNNING_A_SEAT.md"), "| Jorts Everyday80 release key");
     assert!(key.contains(&format!("a key of height {h} has {} one-time leaves", jorts::leaves(h))), "RUNNING_A_SEAT.md: {key}");
     let design = doc("docs/DESIGN.md").replace(',', "");
-    let sizes = format!("A seat account is `seat::len(HEIGHT)` bytes: {} at a seat process's height {h}, {} at a tab's {TAB_HEIGHT}", seat::len(h), seat::len(TAB_HEIGHT));
+    let sizes = format!(
+        "A seat account is `seat::len(HEIGHT)` bytes: {} at a seat process's height {h}, {} at a tab's {TAB_HEIGHT}",
+        seat::len(h),
+        seat::len(TAB_HEIGHT)
+    )
+    .replace(',', "");
     assert!(design.contains(&sizes), "DESIGN.md: {sizes:?}");
     let opening = line_of(&doc("docs/DESIGN.md"), "| opening |");
     assert!(opening.contains(&format!(": {OPEN_LAMPORTS_PER_KIB} lamports a KiB |")), "DESIGN.md §10's opening row: {opening}");

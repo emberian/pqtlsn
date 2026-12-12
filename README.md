@@ -261,9 +261,9 @@ above can require a session to be registered in advance.
     SHA-256 and SHA-384 (`hybrid_eval`, `hybrid384_eval`; the X25519 output enters these as additive shares the
     program sums mod `2^255 - 19`, and the multiplication that makes the shares is Rust); the application stage
     (`appStage_eval`, `app384_eval`) and its commitment to `SATS` (`satsCommit_eval`); the key update
-    (`keyUpdate_eval`, `keyUpdate384_eval`); the transcript comparison (`differ_eval`); the masked release, the
-    pad commitment and the sealed release's commitment to the masked secret (`mask_eval`, `padCommit_eval`,
-    `maskedCommit_eval`); the request tag's verdict (`PqTlsn.Circuit.RequestTag.reqTag_eval`: the pass bit,
+    (`keyUpdate_eval`, `keyUpdate384_eval`); the transcript comparison (`differ_eval`); the release of
+    `SATS_0 xor pad`, whole to one seat (`mask_eval`) and as Shamir shares to several (`release_eval`); the pad
+    commitment and the sealed release's commitment to the masked secret (`padCommit_eval`, `maskedCommit_eval`); the request tag's verdict (`PqTlsn.Circuit.RequestTag.reqTag_eval`: the pass bit,
     and the tag gated by it, for two to five parties); the traffic keys of the response check
     (`trafficKeys_eval`); the Ticket to Hide stages (`outer_eval`, `inner_eval`).
   - The response check under `TLS_CHACHA20_POLY1305_SHA256` (`PqTlsn.Circuit.RespCheck`): per record,

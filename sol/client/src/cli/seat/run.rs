@@ -286,8 +286,8 @@ fn run_attested(g: &Global, ctx: Ctx, name: &str, id: &image::Identity, image_fi
 pub(super) struct Unbooted;
 
 impl DeferredSeat for Unbooted {
-    fn admit(&self, _: &Admission<'_>) -> Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
-        Err(Verdict { name: "NotBooted", why: "a check of an image serves nothing" })
+    fn admit(&self, _: &Admission<'_>) -> Result<(Box<dyn SeatHold>, Option<[u8; 32]>), pqtlsn_mpc::release::Refusal> {
+        Err(Verdict { name: "NotBooted", why: "a check of an image serves nothing" }.into())
     }
     fn prepares_for(&self, _: &[u8; 32]) -> Option<bool> {
         Some(false)

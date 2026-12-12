@@ -88,8 +88,12 @@ fn decode_request(b: &[u8]) -> Result<Vec<pqtlsn_tls::request::Request>> {
     pqtlsn_tls::request::decode_templates(b).map_err(|_| MpcError::Malformed("request arguments"))
 }
 
-/// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 15;
+/// Version of the configuration bytes in a hello ([`encode_config`]): the version of the hello
+/// itself too. 16: a seat's verdict may carry the point its application serves the session again
+/// from ([`crate::release::Refusal`]), its application may ask a harder puzzle once the admission
+/// names what the session is for ([`HARDER_PUZZLE`]), and a deferred endorsement goes in a tagged
+/// frame that may hold such a refusal instead ([`crate::quorum`]).
+pub const CONFIG_VERSION: u8 = 16;
 
 /// Length of [`encode_config`]'s output.
 pub const CONFIG_LEN: usize = 64;
@@ -238,6 +242,61 @@ pub(crate) fn refusal_reason_with(verdict: &[u8], app: &[crate::release::Verdict
         return v.why;
     }
     REFUSALS.iter().find(|(v, _)| *v == verdict).map_or("the notary refused with a verdict this prover does not know", |(_, why)| why)
+}
+
+/// What a seat sends in place of `go` (or of `bound` at a bind) when its application asks the
+/// session to pay a harder hello puzzle before it is served ([`SeatHold::extra_puzzle_bits`]): this,
+/// then the bits, one byte. The prover solves the hello puzzle at those bits over the same session
+/// id (the bound one at a bind) and sends the solution; the seat then answers as it would have.
+pub(crate) const HARDER_PUZZLE: &[u8] = b"harder puzzle";
+
+/// The verdict block of an application's refusal `r`: the verdict's name, and for a refusal that
+/// lasts until a point, a zero byte and that point (eight bytes, little-endian).
+pub(crate) fn refusal_block(r: &crate::release::Refusal) -> Vec<u8> {
+    let mut b = r.verdict.name.as_bytes().to_vec();
+    if let Some(until) = r.until {
+        b.push(0);
+        b.extend_from_slice(&until.to_le_bytes());
+    }
+    b
+}
+
+/// The error for the verdict block `block` (`app`: the application's verdicts): a refusal until a
+/// point ([`refusal_block`]) is [`MpcError::RefusedUntil`], and `prover`, if given, is told of it
+/// ([`DeferredProver::refused_until`]); any other verdict is [`MpcError::Refused`] with its reason.
+pub(crate) fn refused(block: &[u8], app: &[crate::release::Verdict], prover: Option<&dyn DeferredProver>) -> MpcError {
+    if let Some(at) = block.iter().position(|b| *b == 0) {
+        let found = app.iter().find(|v| v.name.as_bytes() == &block[..at]);
+        if let (Some(verdict), Ok(until)) = (found, <[u8; 8]>::try_from(&block[at + 1..])) {
+            let until = u64::from_le_bytes(until);
+            if let Some(p) = prover {
+                p.refused_until(verdict, until);
+            }
+            return MpcError::RefusedUntil { verdict: *verdict, until };
+        }
+    }
+    MpcError::Refused(refusal_reason_with(block, app))
+}
+
+/// The seat's own error for its application's refusal `r`.
+pub(crate) fn refusal_error(r: &crate::release::Refusal) -> MpcError {
+    r.until.map_or(MpcError::Refused(r.verdict.why), |until| MpcError::RefusedUntil { verdict: r.verdict, until })
+}
+
+/// The bits of the harder puzzle a seat asks of a session `hold` admitted, after it paid `paid`
+/// ([`HARDER_PUZZLE`]); `None` when what it paid is already enough (or already the prover's limit).
+fn harder_bits(paid: u8, hold: Option<&dyn SeatHold>) -> Option<u8> {
+    let bits = paid.saturating_add(hold.map_or(0, SeatHold::extra_puzzle_bits)).min(MAX_PUZZLE_BITS);
+    (bits > paid).then_some(bits)
+}
+
+/// The bits of a [`HARDER_PUZZLE`] reply, if `verdict` is one, held to the prover's limit.
+fn harder_asked(verdict: &[u8]) -> Result<Option<u8>> {
+    match verdict.strip_prefix(HARDER_PUZZLE) {
+        Some([bits]) if *bits > MAX_PUZZLE_BITS => Err(MpcError::Refused("the notary asks for a puzzle beyond the prover's limit")),
+        Some([bits]) => Ok(Some(*bits)),
+        _ => Ok(None),
+    }
 }
 
 /// The connection a notary's hello runs on before it becomes a [`Net`]: a TCP socket, or a
@@ -409,7 +468,7 @@ impl Drop for LinkStream {
 /// Send a refusal `verdict` and close without racing it: shut the write side, then read what the
 /// peer still sends (for at most two seconds and 1 MiB). Closing a socket with unread bytes in it
 /// sends a reset, which can discard the verdict before the peer reads it.
-pub(crate) fn refuse(stream: &mut impl Conn, verdict: &'static [u8]) {
+pub(crate) fn refuse(stream: &mut impl Conn, verdict: &[u8]) {
     let _ = write_block(stream, verdict);
     stream.shutdown_write();
     let until = Instant::now() + Duration::from_secs(2);
@@ -710,9 +769,14 @@ fn connect_prover_within(
         }
         write_block(&mut stream, &block)?;
     }
-    let verdict = read_block(&mut stream, 256)?;
+    let mut verdict = read_block(&mut stream, 256)?;
+    // A harder puzzle, if the seat's application asks one now that it knows the session's request.
+    if let Some(bits) = harder_asked(&verdict)? {
+        write_block(&mut stream, &crate::daemon::solve_puzzle(&sid, bits).to_le_bytes())?;
+        verdict = read_block(&mut stream, 256)?;
+    }
     if verdict != b"go" {
-        return Err(MpcError::Refused(refusal_reason_with(&verdict, app)));
+        return Err(refused(&verdict, app, deferred.as_deref()));
     }
     // A prepared session: how long the seat holds it unbound.
     let unbound_until = if late {
@@ -811,10 +875,15 @@ pub fn bind_prover(
         args.extend_from_slice(b);
     }
     session.bind_phase(&args, binding, policy)?;
-    let verdict = session.parties[0].party.net.recv(1)?;
+    let net = &mut session.parties[0].party.net;
+    let mut verdict = net.recv(1)?;
+    if let Some(bits) = harder_asked(&verdict)? {
+        net.send(1, crate::daemon::solve_puzzle(&sid, bits).to_le_bytes().to_vec())?;
+        verdict = net.recv(1)?;
+    }
     if verdict != b"bound" {
-        let app = session.parties[0].prover.as_ref().map_or(&[][..], |d| d.verdicts());
-        return Err(MpcError::Refused(refusal_reason_with(&verdict, app)));
+        let p = &session.parties[0];
+        return Err(refused(&verdict, p.prover.as_ref().map_or(&[][..], |d| d.verdicts()), p.prover.as_deref()));
     }
     Ok(())
 }
@@ -1348,14 +1417,14 @@ pub(crate) fn admit_deferred(
     sid: &[u8; 32],
     prover: &[u8; 32],
     proof: &[u8],
-) -> std::result::Result<Option<(Box<dyn SeatHold>, Option<[u8; 32]>)>, &'static [u8]> {
+) -> std::result::Result<Option<(Box<dyn SeatHold>, Option<[u8; 32]>)>, crate::release::Refusal> {
     if !cfg.release.deferred() {
         return Ok(None);
     }
-    let deferred = notary.limits.deferred.as_ref().ok_or(crate::release::NOT_SERVED.name.as_bytes())?;
+    let deferred = notary.limits.deferred.as_ref().ok_or(crate::release::Refusal::from(crate::release::NOT_SERVED))?;
     let seat_key = notary.identity.public_key();
     let a = Admission { cfg, sid, prover_key: prover, seat_key: &seat_key, proof };
-    deferred.admit(&a).map(Some).map_err(|v| v.name.as_bytes())
+    deferred.admit(&a).map(Some)
 }
 
 /// What one notarized session did at the notary.
@@ -1480,11 +1549,22 @@ fn serve_notary_on(
     let (hold, charged) = match if late { Ok(None) } else { admit_deferred(notary, &cfg, &sid, &prover_digest, &proof) } {
         Ok(Some((hold, charged))) => (Some(hold), charged),
         Ok(None) => (None, None),
-        Err(verdict) => {
-            refuse(&mut stream, verdict);
-            return Err(MpcError::Refused(refusal_reason_with(verdict, notary.limits.deferred.as_ref().map_or(&[], |d| d.verdicts()))));
+        Err(r) => {
+            refuse(&mut stream, &refusal_block(&r));
+            return Err(refusal_error(&r));
         }
     };
+    // A session its application makes dearer (another for the same thing runs): the harder
+    // puzzle, over the same session id, before anything is allocated for it.
+    if let Some(bits) = harder_bits(puzzle_bits, hold.as_deref()) {
+        write_block(&mut stream, &[HARDER_PUZZLE, &[bits]].concat())?;
+        let solution = read_block(&mut stream, 8)?;
+        let solution = u64::from_le_bytes(solution.as_slice().try_into().map_err(|_| MpcError::Malformed("puzzle solution"))?);
+        if !crate::daemon::puzzle_ok(&sid, bits, solution) {
+            refuse(&mut stream, b"puzzle unsolved");
+            return Err(MpcError::Refused(refusal_reason(b"puzzle unsolved")));
+        }
+    }
     // A prepared session's place among the unbound, until it is bound or ends.
     let mut slot = match notary.limits.prepared.as_ref().filter(|_| late) {
         None => None,
@@ -1553,40 +1633,53 @@ fn serve_notary_on(
     // above for a session bound here, by the same functions; then the verdict.
     let mut bound_entry: Option<LedgerEntry> = None;
     let mut bind = |sp: &mut SessionParty, args: &[u8]| -> Result<()> {
-        let mut check = || -> std::result::Result<(), &'static [u8]> {
+        // The verdict block that refuses the bind ([`refusal_block`] for its application's).
+        let mut check = || -> std::result::Result<(), Vec<u8>> {
             if sp.bound() {
-                return Err(b"not bound");
+                return Err(b"not bound".to_vec());
             }
             let [binding, sig, proof] = split_blocks::<3>(args).ok_or(&b"malformed binding"[..])?;
             let binding = Binding::decode(binding).ok_or(&b"malformed binding"[..])?;
             if binding.release != sp.cfg.release {
-                return Err(b"not bound");
+                return Err(b"not bound".to_vec());
             }
             let bound = binding.bound_config(&sp.cfg).map_err(|_| &b"limits beyond preparation"[..])?;
             let policy = check_hello(notary, &bound, 1, &bind_key, &binding.server_name)?;
             let sid = binding.session_id(&sp.party.sid);
             if !mldsa::verify(&bind_key, &sid, BIND_CONTEXT, sig) {
-                return Err(b"bad signature");
+                return Err(b"bad signature".to_vec());
             }
             if proof.len() > crate::release::MAX_ADMISSION {
-                return Err(b"admission malformed");
+                return Err(b"admission malformed".to_vec());
             }
             // Its booking moves to what the bound session needs (its count of requests and response
             // limit), in place, or the bind is refused as a hello would be, before the application
             // is asked.
             if let Some(place) = sp.place.as_mut() {
                 if let Some(verdict) = place.never_admits(&bound) {
-                    return Err(verdict);
+                    return Err(verdict.to_vec());
                 }
                 place.bind(crate::daemon::session_memory(&bound)).map_err(|_| &b"busy"[..])?;
             }
-            if let Some((hold, charged)) = admit_deferred(notary, &bound, &sid, &prover_digest, proof)? {
+            if let Some((hold, charged)) = admit_deferred(notary, &bound, &sid, &prover_digest, proof).map_err(|r| refusal_block(&r))? {
+                // A session its application makes dearer: the harder puzzle over the bound session
+                // id, on top of what its hello paid, before it is served.
+                if let Some(bits) = harder_bits(puzzle_bits, Some(&*hold)) {
+                    let unsolved = || b"puzzle unsolved".to_vec();
+                    sp.party.net.send(0, [HARDER_PUZZLE, &[bits]].concat()).map_err(|_| unsolved())?;
+                    let solution = sp.party.net.recv(0).map_err(|_| unsolved())?;
+                    let solution = <[u8; 8]>::try_from(solution.as_slice()).map_err(|_| unsolved())?;
+                    if !crate::daemon::puzzle_ok(&sid, bits, u64::from_le_bytes(solution)) {
+                        return Err(unsolved());
+                    }
+                }
                 if let (Some(key), Some((budget, ledger))) = (charged, &notary.limits.per_prover) {
                     bound_entry = Some(LedgerEntry::admit(ledger, budget, key)?);
                 }
                 sp.set_hold(hold);
             }
-            sp.bind(&binding, policy).map_err(|_| &b"bind refused"[..])
+            sp.bind(&binding, policy).map_err(|_| &b"bind refused"[..])?;
+            Ok(())
         };
         match check() {
             Ok(()) => {
@@ -1595,8 +1688,8 @@ fn serve_notary_on(
                 sp.party.net.send(0, b"bound".to_vec())
             }
             Err(verdict) => {
-                let _ = sp.party.net.send(0, verdict.to_vec());
-                Err(MpcError::Refused(refusal_reason_with(verdict, notary.limits.deferred.as_ref().map_or(&[], |d| d.verdicts()))))
+                let _ = sp.party.net.send(0, verdict.clone());
+                Err(refused(&verdict, notary.limits.deferred.as_ref().map_or(&[], |d| d.verdicts()), None))
             }
         }
     };
@@ -1890,7 +1983,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         struct Counting(LedgerSeat, AtomicUsize);
         impl DeferredSeat for Counting {
-            fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), Verdict> {
+            fn admit(&self, a: &Admission<'_>) -> std::result::Result<(Box<dyn SeatHold>, Option<[u8; 32]>), crate::release::Refusal> {
                 self.1.fetch_add(1, SeqCst);
                 self.0.admit(a)
             }

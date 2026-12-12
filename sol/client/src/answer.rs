@@ -1373,6 +1373,11 @@ pub enum Outcome {
     /// Another key's commitment is the request's (`by`): nothing of this key's moved, and its
     /// upload, if it made one, is closed.
     Lost { by: Address },
+    /// No seat served it now, and one said when it will: its endorsement of another session of
+    /// the request is outstanding until the finalized slot `until`
+    /// ([`chain::REQUEST_ENDORSED`]), after which a session may be admitted again. Nothing of this
+    /// key's moved; `why` is every seat's refusal.
+    Later { until: u64, why: String },
 }
 
 impl Outcome {
@@ -1382,6 +1387,7 @@ impl Outcome {
         match self {
             Self::Answered(a) => Ok(*a),
             Self::Lost { by } => Err(format!("request {}: {} committed it first", b58(request), b58(&by))),
+            Self::Later { why, .. } => Err(why),
         }
     }
 }
@@ -1422,6 +1428,11 @@ fn key_at(d: &[u8], at: usize) -> Address {
 /// one attempt, and the next is tried. Once a commitment is the request's, the outcome is read:
 /// this key's is answered (the release waited for and the response opened); another key's is
 /// [`Outcome::Lost`], this key's buffer for the request closed (its rent back).
+///
+/// A seat whose endorsement of another session of the request is outstanding refuses with the
+/// slot it serves the request again from ([`chain::REQUEST_ENDORSED`]); when no seat committed and
+/// one said so, the outcome is [`Outcome::Later`] at the earliest such slot, for the caller's
+/// back-off.
 ///
 /// A commitment whose seat does not release by its release end is not an end: before the
 /// deadline the request is reopened (this key sends `Reopen` for its own commitment; anyone may),
@@ -1468,6 +1479,8 @@ pub fn attempt(
     }
     let mut reach_by = reach_by;
     let mut failed = Vec::new();
+    // The earliest slot a seat that refused said it serves the request again from.
+    let mut later: Option<u64> = None;
     loop {
         let d = finish::request(ctx, request)?;
         if d[rq::STATE] != rq::OPEN {
@@ -1511,9 +1524,11 @@ pub fn attempt(
                     }
                 },
             };
-            let after = match session(ctx, &payer, request, seat, q, reach, engine, warm, out) {
+            let mut back = None;
+            let after = match session(ctx, &payer, request, seat, q, reach, engine, warm, &mut back, out) {
                 Ok(done) => committed(ctx, &payer, request, Some(done), finish, out)?,
                 Err(e) => {
+                    later = back.map(|b| later.map_or(b, |l| l.min(b))).or(later);
                     let d = finish::request(ctx, request)?;
                     if d[rq::STATE] == rq::OPEN {
                         out.note(format!("seat {}: {e}", b58(seat)));
@@ -1536,7 +1551,11 @@ pub fn attempt(
         }
     }
     close_my_buffer(ctx, &payer, request, out)?;
-    Err(format!("request {}: no session committed it: {}", b58(request), failed.join("; ")))
+    let why = format!("request {}: no session committed it: {}", b58(request), failed.join("; "));
+    match later {
+        Some(until) => Ok(Outcome::Later { until, why }),
+        None => Err(why),
+    }
 }
 
 fn u64_at(d: &[u8], at: usize) -> u64 {
@@ -1716,7 +1735,9 @@ fn close_my_buffer(ctx: &Ctx, payer: &Keypair, request: &Address, out: &Out) -> 
 /// `engine`: the hello, the computation, the seat's endorsement and this key's commitment. A seat
 /// daemon with a session `warm` holds for it, prepared with the link key the seat's account names
 /// now and fitting the request, runs that one from its bind; if the seat refuses the bind, the
-/// session is over at both ends and a cold one runs in its place.
+/// session is over at both ends and a cold one runs in its place. A seat that refuses the session
+/// because its endorsement of another session of the request is outstanding leaves in `back` the
+/// slot it serves the request again from ([`chain::ChainProver::come_back`]).
 #[allow(clippy::too_many_arguments)]
 fn session(
     ctx: &Ctx,
@@ -1727,6 +1748,7 @@ fn session(
     mut reach: Reach,
     engine: pqtlsn_mpc::session::Engine,
     warm: Option<&crate::warm::Pool>,
+    back: &mut Option<u64>,
     out: &Out,
 ) -> Res<Done> {
     let me = payer.address();
@@ -1750,6 +1772,8 @@ fn session(
     };
     let view: Arc<dyn ChainView> = ctx.chain.clone();
     let prover = chain::ChainProver::new(view, Arc::new(committer), payer.seed(), *request, *seat);
+    // Its clone shares what the seat says of when to come back.
+    let told = prover.clone();
     let d = pqtlsn_mpc::daemon::Deadlines::default();
     let deferred = Deferred {
         context: prover.context(),
@@ -1798,8 +1822,13 @@ fn session(
             let started = Instant::now();
             match notarize::bind_prepared(&taken.prepared, &q.requests, &options) {
                 Ok(()) => {
-                    let session = notarize::notarize(&q.requests, Notary::Prepared(&taken.prepared), &options)?;
+                    let session = notarize::notarize(&q.requests, Notary::Prepared(&taken.prepared), &options).inspect_err(|_| *back = told.come_back())?;
                     return Ok(Done { session, session_s: started.elapsed().as_secs_f64(), prepared: true });
+                }
+                // Refused until a slot: a cold session now would be refused the same way.
+                Err(e) if told.come_back().is_some() => {
+                    *back = told.come_back();
+                    return Err(e);
                 }
                 Err(e) => out.note(format!("seat {}: the prepared session was not bound ({e}); a cold session instead", b58(seat))),
             }
@@ -1852,7 +1881,7 @@ fn session(
         }
     };
     let started = Instant::now();
-    let session = notarize::notarize(&q.requests, notary, &options)?;
+    let session = notarize::notarize(&q.requests, notary, &options).inspect_err(|_| *back = told.come_back())?;
     Ok(Done { session, session_s: started.elapsed().as_secs_f64(), prepared: false })
 }
 

@@ -235,7 +235,16 @@ max_mb          = 4096      # memory of the held and preparing sessions together
 max_request_len = 768       # the longest request record a held session covers; a longer one runs cold
 requests        = [1]       # the counts of requests it prepares for
 group           = "hybrid"  # its key shares' group: hybrid (X25519MLKEM768), pure (MLKEM1024), mlkem768
+suites          = ["aes128", "chacha20"]  # its sessions' suites, held in this order
 ```
+
+With each seat the pool holds a later suite only while every earlier one is held, one preparation with a seat at a
+time: a checked pool request declares AES-128-GCM wherever its server completes it, so that one comes first, and a
+ChaCha20-Poly1305 request (a server without AES-128-GCM, or `--suite chacha20`) finds its session where the seat
+holds two for this key. A held session books 1,389 MiB in either suite (768-byte records, `prepared_memory`), so
+both together are 2,778 MiB of `max_mb`'s 4,096 here, and as much again at the seat. A stock seat holds one prepared
+session per prover key (`per_key` 1): it refuses the second suite, which then rests (30 s doubling to ten minutes)
+while the first is prepared again whenever a request takes it.
 
 A seat prepares sessions only for prover keys it lists (`prover_accounts`, with this prover's pin) or against
 its puzzle (RUNNING_A_SEAT.md, "Prepared sessions"). One that refuses is asked again after 30 s, doubled after each
