@@ -164,8 +164,22 @@ export async function rpc(url, method, params = []) {
   }
   if (!res.ok) throw new Error(`${url} ${method}: HTTP ${res.status}`);
   const j = await res.json();
-  if (j.error) throw new Error(`${url} ${method}: ${j.error.message}`);
+  if (j.error) throw new RpcError(url, method, j.error);
   return j.result;
+}
+
+/** A JSON-RPC error answer, whole: who answered what (`url`, `method`), its `code` and `rpcMessage`,
+ *  and, for a failed preflight, the simulated transaction's `err` and program `logs` from its
+ *  `data`; its message says all of it (`refusalText`), so a refused send is explained by the
+ *  program's own error and the line it logged, never by the RPC's summary alone. */
+export class RpcError extends Error {
+  constructor(url, method, error) {
+    const data = error && typeof error.data === "object" && error.data !== null ? error.data : {};
+    const err = data.err ?? null;
+    const logs = Array.isArray(data.logs) ? data.logs : [];
+    super(`${url} ${method}: JSON-RPC ${error?.code} ${error?.message}${err !== null ? `: ${refusalText(err, logs)}` : ""}`);
+    Object.assign(this, { url, method, code: error?.code, rpcMessage: String(error?.message ?? ""), err, logs });
+  }
 }
 
 export async function accountData(url, address, commitment = "confirmed") {
@@ -273,8 +287,7 @@ export async function rightSized(url, payer, ixs, index = 0) {
   const tx = transaction(message, signers.map(() => new Uint8Array(64)));
   const { value } = await rpc(url, "simulateTransaction", [b64encode(tx), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }]);
   if (value.err) {
-    const said = (value.logs || []).filter((l) => l.startsWith("Program log: ")).pop();
-    throw new SendError(`transaction ${index + 1} was refused in simulation: ${JSON.stringify(value.err)}${refusalWords(value.err)}${said ? ` (its log: ${said.slice(13)})` : ""}`, { sig: null, index, outcome: "failed" });
+    throw new SendError(`transaction ${index + 1} was refused in simulation: ${refusalText(value.err, value.logs)}`, { sig: null, index, outcome: "failed" });
   }
   return withUnitLimit(ixs, cuLimit(Number(value.unitsConsumed)));
 }
@@ -374,10 +387,11 @@ function refusalWords(err) {
   const c = err?.InstructionError?.[1]?.Custom;
   return c != null && refusals.words[c] ? ` (code ${c}: ${refusals.words[c]})` : "";
 }
-/** The program error a preflight refusal names, when it names one (`custom program error: 0x..`). */
-function simulatedErr(e) {
-  const m = /custom program error: 0x([0-9a-f]+)/i.exec(String(e?.message || ""));
-  return m ? { InstructionError: [0, { Custom: parseInt(m[1], 16) }] } : null;
+/** A transaction error as the chain gave it (`{"InstructionError":[0,{"Custom":6}]}`), the page's
+ *  words for its code, and the last line a program logged. */
+function refusalText(err, logs = []) {
+  const said = (logs || []).filter((l) => typeof l === "string" && l.startsWith("Program log: ")).pop();
+  return `${JSON.stringify(err)}${refusalWords(err)}${said ? ` (its log: ${said.slice(13)})` : ""}`;
 }
 
 /**
@@ -447,8 +461,10 @@ export async function land(url, tx, sig, index, lastValid, pollMs, giveUpMs = 18
     try { await rpc(url, "sendTransaction", [b64, { encoding: "base64", preflightCommitment: "confirmed" }]); return null; } catch (e) { return e; }
   };
   const first = await sendOnce();
-  if (first && /simulation failed|blockhash not found/i.test(first.message)) {
-    throw new SendError(`${sig} was refused before it could land: ${first.message}${refusalWords(simulatedErr(first))}`, { sig, index, outcome: "failed" });
+  // A refusal carries the simulated transaction's error (a failed preflight, an unknown blockhash);
+  // its message has the code, the program's error and its log line (`RpcError`).
+  if (first instanceof RpcError && (first.err !== null || /simulation failed|blockhash not found/i.test(first.rpcMessage))) {
+    throw new SendError(`${sig} was refused before it could land: ${first.message}`, { sig, index, outcome: "failed" });
   }
   // Polled every `pollMs` (2 s by default, not the 0.4 s of a CLI): a public endpoint limits each address.
   for (let t0 = Date.now(), k = 0; ; k++) {
@@ -487,7 +503,7 @@ function fateOf(st) {
 /** `fateOf` for `land`: true when landed, a SendError of outcome "failed" when failed. */
 function settled(st, sig, index) {
   const f = fateOf(st);
-  if (f === "failed") throw new SendError(`${sig} failed: ${JSON.stringify(st.err)}${refusalWords(st.err)}`, { sig, index, outcome: "failed" });
+  if (f === "failed") throw new SendError(`${sig} failed: ${refusalText(st.err)}`, { sig, index, outcome: "failed" });
   return f === "landed";
 }
 

@@ -62,6 +62,27 @@ impl Record {
         }
     }
 
+    /// Authenticate the next `ct.len()` ciphertext bytes without decrypting them, leaving the
+    /// state [`Self::update`] of the same bytes would: the record's tag still covers every byte,
+    /// and an `update` after it decrypts from where it ends.
+    pub fn absorb(&mut self, k: &RecordKey, ct: &[u8]) {
+        match k {
+            RecordKey::ChaCha20Poly1305(_) => self.chacha.absorb(ct),
+            RecordKey::Aes128Gcm(g) => self.gcm.absorb(g, ct),
+        }
+    }
+
+    /// Decrypt `ct`, the record's ciphertext from byte `at` on, into `out[..ct.len()]`, the state
+    /// unchanged and nothing authenticated (whether the bytes count is the record's tag's, at its
+    /// end). Returns `false` (and does nothing) if `out` is shorter than `ct`.
+    #[must_use]
+    pub fn peek(&self, k: &RecordKey, at: u64, ct: &[u8], out: &mut [u8]) -> bool {
+        match k {
+            RecordKey::ChaCha20Poly1305(_) => self.chacha.peek(at, ct, out),
+            RecordKey::Aes128Gcm(g) => self.gcm.peek(g, at, ct, out),
+        }
+    }
+
     /// Whether `tag` is the record's tag over everything absorbed.
     #[must_use]
     pub fn finish(self, k: &RecordKey, tag: &[u8; 16]) -> bool {

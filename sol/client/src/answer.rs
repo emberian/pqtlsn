@@ -233,7 +233,7 @@ pub fn server_key(ctx: &Ctx, url: &str) -> Res<[u8; 32]> {
     server_key_at(&notarize::parse_https_url(url)?, &server_roots(ctx)?)
 }
 
-/// Of the keys `accepted` (a sentry's, a bet's), the one a request of `url` pins: the only one,
+/// Of the keys `accepted` (a sentry's, a payment's), the one a request of `url` pins: the only one,
 /// else the one its server presents now ([`server_key_at`] under the profile's roots); an error if it presents none of them,
 /// since a request pinning another accepted key could not be answered.
 pub fn presented_key(ctx: &Ctx, url: &notarize::HttpsUrl, accepted: &[[u8; 32]]) -> Res<[u8; 32]> {
@@ -425,6 +425,28 @@ pub fn keeper_probe(ctx: &Ctx, requests: &[Request], out: &Out) -> Res<Probe> {
     Ok(p)
 }
 
+/// The configuration of [`attempt`]'s session for a request of `requests` (to one server)
+/// declaring `limits` under `check`: two parties, the authenticated engine, deferred release, the
+/// requests' count and longest record ([`notarize::session_config`]), and the request's limits with
+/// the relay ceiling they need ([`chain::configure`]). What its seat admits it by.
+pub fn session_for(requests: &[Request], limits: Limits, check: Check) -> Res<pqtlsn_mpc::session::Config> {
+    use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+    let o = Options { engine: pqtlsn_mpc::session::Engine::Authenticated, ..Options::default() };
+    let mut cfg = notarize::session_config(requests, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, o.mode, &o)?;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.response_check = pqtlsn_mpc::session::ResponseCheck::from_byte(check as u8).ok_or("a response check this build does not know")?;
+    let n = cfg.requests;
+    chain::configure(&mut cfg, n, limits.records, limits.bytes);
+    Ok(cfg)
+}
+
+/// The memory a seat books for that session ([`session_for`]): `pqtlsn_mpc::daemon::session_memory`,
+/// what its admission and its "never fits" refusal go by. What a keeper sizes a batch by against a
+/// seat's budget (`cli::sentry::batch_size`).
+pub fn booking(requests: &[Request], limits: Limits, check: Check) -> Res<usize> {
+    Ok(pqtlsn_mpc::daemon::session_memory(&session_for(requests, limits, check)?))
+}
+
 /// A request made.
 #[derive(Clone, Debug)]
 pub struct Made {
@@ -581,13 +603,6 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
     }
     let policy = q.policy(check);
     policy::request(&policy).map_err(|rule| rule.why().to_string())?;
-    // A server that completes no ChaCha20 handshake is answered under AES-128-GCM, which no pool
-    // request's session runs: refused before anything is funded.
-    if let (Mode::Pool, Some(p)) = (policy.mode, probed) {
-        if p.suite != pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256 {
-            return Err(format!("{host} refuses TLS_CHACHA20_POLY1305_SHA256: {}", policy::Rule::PoolSuite.why()));
-        }
-    }
     let pool = q.pool.as_ref();
     let (slot, _) = ctx.chain.clock()?;
     let stored = |declared: u32, largest: u32| if declared == 0 { largest } else { declared };
@@ -698,7 +713,7 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
                 // rent back.
                 let gone = ctx.chain.account(&ix.pdas.template(&me, &request)).ok().flatten().is_none()
                     || ctx.chain.send("close_template", &[ix.close_template(me, request)], &[&payer]).is_ok();
-                return Err(if gone { e } else { format!("{e}; its template buffer {} is left open", b58(&ix.pdas.template(&me, &request))) });
+                return Err(if gone { e.into() } else { format!("{e}; its template buffer {} is left open", b58(&ix.pdas.template(&me, &request))) });
             }
         }
     }
@@ -1044,7 +1059,14 @@ pub fn answer_and_finish(ctx: &Ctx, request: &Address, q: &Question, engine: pqt
 pub fn awaited(ctx: &Ctx, request: &Address, out: &Out) -> Res<Option<Answer>> {
     let payer = ctx.keypair()?;
     let mut said = false;
+    // Its prover's commitment, its seat's release and every other write wake the next look; the
+    // poll stays for the slots passing (a deadline, the first prover's window) and for whenever the
+    // RPC's websocket is not there.
+    let watch = pqtlsn_sol_seat::subscribe::Subscription::account(ctx.chain.rpc(), request, &format!("request {}", b58(request)));
     loop {
+        for e in watch.events() {
+            out.note(e);
+        }
         let d = finish::request(ctx, request)?;
         let slot = ctx.chain.slot()?;
         let deadline = u64_at(&d, rq::DEADLINE_SLOT);
@@ -1101,9 +1123,14 @@ pub fn awaited(ctx: &Ctx, request: &Address, out: &Out) -> Res<Option<Answer>> {
             out.note(format!("request {}: waiting for {} to answer it", b58(request), provers_line(&d)));
             said = true;
         }
-        std::thread::sleep(Duration::from_secs(1));
+        watch.wait(if watch.live() { AWAIT_POLL_LIVE } else { AWAIT_POLL });
     }
 }
+
+/// How often [`awaited`] looks at a request it waits on with no subscription to wake it, and with
+/// one (then only for the slots passing).
+const AWAIT_POLL: Duration = Duration::from_secs(1);
+const AWAIT_POLL_LIVE: Duration = Duration::from_secs(5);
 
 /// Who may commit a pool request, in words: "any prover", "its prover X", or "its prover X, then
 /// Y and Z from slot N".

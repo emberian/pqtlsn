@@ -188,6 +188,12 @@ pub const RESPONSE_LIMIT_BEYOND_MEMORY: &[u8] = b"response limit beyond the memo
 /// The verdict for a session larger than a notary's whole memory budget whatever its response
 /// limit: its requests and their length.
 pub const SESSION_BEYOND_MEMORY: &[u8] = b"session beyond the memory budget";
+/// The reason a prover gives for [`RESPONSE_LIMIT_BEYOND_MEMORY`] (its error's text): what a client
+/// that sized a session by a budget it assumed recognizes, to ask a smaller one.
+pub const RESPONSE_LIMIT_BEYOND_MEMORY_WHY: &str =
+    "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits";
+/// The reason a prover gives for [`SESSION_BEYOND_MEMORY`].
+pub const SESSION_BEYOND_MEMORY_WHY: &str = "the notary's whole memory budget holds no session of this many requests and this request length";
 
 /// Why a session `cfg` is never admitted within `budget` bytes, however little else runs:
 /// [`RESPONSE_LIMIT_BEYOND_MEMORY`] when its declared response limit is what puts its booking

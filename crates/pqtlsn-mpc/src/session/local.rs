@@ -466,6 +466,10 @@ impl HandshakeEngine for Session {
         self.parties[0].cfg.release
     }
 
+    fn response_check(&self) -> table::Check {
+        self.parties[0].cfg.axes().check
+    }
+
     fn request_commitment(&self) -> [u8; 32] {
         self.parties[0].request_commit().unwrap_or_default()
     }

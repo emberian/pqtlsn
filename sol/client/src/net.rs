@@ -10,6 +10,7 @@
 
 use crate::errors::Program;
 use crate::profile::{ClusterName, Profile, Res};
+use pqtlsn_mpc::error::RpcRefusal;
 use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainView, Cluster, RpcChain};
 use pqtlsn_sol_seat::soltx::{self, Address, Instruction, Keypair, Signed, TxError, V1Config};
 use serde_json::{json, Value};
@@ -54,6 +55,39 @@ impl Landed {
     #[must_use]
     pub fn json(&self) -> Value {
         json!({"what": self.what, "signature": base58(&self.signature), "bytes": self.bytes, "format": self.format, "cu": self.cu, "cu_limit": self.limit, "secs": self.secs})
+    }
+}
+
+/// A send that did not land: its cause in words ("`what`: …", [`explain`]), and the chain's error
+/// when the transaction was refused or failed, for a caller that passes the RPC's refusal on whole
+/// (a seat's release: `TxError::into_mpc`). It is the words wherever a message is wanted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendError {
+    pub words: String,
+    pub cause: Option<TxError>,
+}
+
+impl SendError {
+    fn of(what: &str, e: TxError, ixs: &[Instruction], payer: &Address, programs: &[(Address, Program)]) -> Self {
+        Self { words: format!("{what}: {}", explain(&e, ixs, payer, programs)), cause: Some(e) }
+    }
+}
+
+impl core::fmt::Display for SendError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl From<String> for SendError {
+    fn from(words: String) -> Self {
+        Self { words, cause: None }
+    }
+}
+
+impl From<SendError> for String {
+    fn from(e: SendError) -> Self {
+        e.words
     }
 }
 
@@ -289,21 +323,21 @@ impl Chain {
     /// one RPC call a transaction, and each send here waits for the one before it to land, so the
     /// simulation sees the state the transaction meets. A transaction the simulation refuses is
     /// reported as a preflight refusal is, and nothing is sent.
-    pub fn send(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair]) -> Res<Landed> {
+    pub fn send(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair]) -> Result<Landed, SendError> {
         self.send_priced(what, ixs, signers, self.priority_fee)
     }
 
     /// [`Chain::send`] offering `priority_fee` micro-lamports a compute unit instead of the
     /// profile's: a transaction that must land inside a window (a seat's release).
-    pub fn send_priced(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair], priority_fee: u64) -> Res<Landed> {
+    pub fn send_priced(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair], priority_fee: u64) -> Result<Landed, SendError> {
         self.check()?;
         let start = Instant::now();
         let blockhash = self.rpc.latest_blockhash().map_err(|e| format!("{what}: {e}"))?;
-        let refused = |e: &TxError| format!("{what}: {}", explain(e, ixs, &signers[0].address(), &self.programs));
+        let refused = |e: TxError| SendError::of(what, e, ixs, &signers[0].address(), &self.programs);
         let (probe, _) = transaction(ixs, signers, &blockhash, priority_fee, soltx::CU_MAX, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
-        let limit = soltx::cu_limit(self.rpc.simulate(&probe).map_err(|e| refused(&e))?);
+        let limit = soltx::cu_limit(self.rpc.simulate(&probe).map_err(refused)?);
         let (tx, format) = transaction(ixs, signers, &blockhash, priority_fee, limit, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
-        self.rpc.submit(&tx, soltx::SUBMIT_TIMEOUT).map_err(|e| refused(&e))?;
+        self.rpc.submit(&tx, soltx::SUBMIT_TIMEOUT).map_err(refused)?;
         let got = self
             .call(
                 "getTransaction",
@@ -331,19 +365,7 @@ impl Chain {
         self.check()?;
         let blockhash = self.rpc.latest_blockhash().map_err(|e| e.to_string())?;
         let (tx, _) = transaction(ixs, signers, &blockhash, 0, soltx::CU_MAX, || self.v1())?;
-        let keys: Vec<String> = addrs.iter().map(|a| base58(a)).collect();
-        let r = self.call(
-            "simulateTransaction",
-            json!([pqtlsn_crypto::base64(&tx.bytes), {
-                "encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true, "commitment": self.commitment(),
-                "accounts": {"encoding": "base64", "addresses": keys}
-            }]),
-        )?;
-        let v = &r["value"];
-        if !v["err"].is_null() {
-            let refused = TxError::Rpc(format!("simulateTransaction: {}", json!({"err": v["err"], "logs": v["logs"]})));
-            return Err(explain(&refused, ixs, &signers[0].address(), &self.programs));
-        }
+        let v = self.rpc.simulation(&tx, addrs).map_err(|e| explain(&e, ixs, &signers[0].address(), &self.programs))?;
         let list = v["accounts"].as_array().filter(|l| l.len() == addrs.len()).ok_or("simulateTransaction: not one account an address")?;
         list.iter()
             .map(|a| {
@@ -431,42 +453,17 @@ pub fn transaction(
 #[must_use]
 pub fn explain(e: &TxError, ixs: &[Instruction], payer: &Address, programs: &[(Address, Program)]) -> String {
     match e {
-        TxError::Rpc(m) | TxError::Failed(m) => explain_err(m, ixs, payer, programs).unwrap_or_else(|| e.to_string()),
+        TxError::Rpc(r) | TxError::Failed(r) => explain_refusal(r, ixs, payer, programs).unwrap_or_else(|| e.to_string()),
         _ => e.to_string(),
     }
 }
 
-/// The JSON-RPC error (or the failed status) in `m`: its `err` and the program logs it carries.
-fn parts(m: &str) -> (Value, Vec<String>) {
-    let json = m.find('{').and_then(|at| serde_json::from_str::<Value>(&m[at..]).ok());
-    let Some(v) = json else { return (Value::String(m.to_string()), Vec::new()) };
-    let data = if v.get("data").is_some() { &v["data"] } else { &v };
-    let err = if data.get("err").is_some() { data["err"].clone() } else { data.clone() };
-    let logs = data["logs"].as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    (err, logs)
-}
-
-/// The parts of a `Program data:` log line (base64, space-separated) as text joined by `: `, when
-/// every part is printable UTF-8.
-fn data_text(parts: &str) -> Option<String> {
-    parts
-        .split_whitespace()
-        .map(|b| pqtlsn_crypto::base64_decode(b.as_bytes()).and_then(|d| String::from_utf8(d).ok()).filter(|t| t.chars().all(|c| !c.is_control())))
-        .collect::<Option<Vec<_>>>()
-        .map(|v| v.join(": "))
-}
-
-fn explain_err(m: &str, ixs: &[Instruction], payer: &Address, programs: &[(Address, Program)]) -> Option<String> {
-    let (err, logs) = parts(m);
-    // The last line the failing program logged, which often names the account or the check: a
-    // `msg!` line, or an event (`sol_log_data`, base64 parts) whose parts are text, as the
-    // program's attestation refusals are ("attestation refused: <why>").
-    let said = logs
-        .iter()
-        .rev()
-        .find_map(|l| l.strip_prefix("Program log: ").map(str::to_string).or_else(|| l.strip_prefix("Program data: ").and_then(data_text)))
-        .map(|l| format!(" (its log: {l})"))
-        .unwrap_or_default();
+fn explain_refusal(r: &RpcRefusal, ixs: &[Instruction], payer: &Address, programs: &[(Address, Program)]) -> Option<String> {
+    let err: Value = serde_json::from_str(r.err.as_deref()?).ok()?;
+    let logs = &r.logs;
+    // The last line the failing program logged, which often names the account or the check
+    // (`RpcRefusal::said`: a `msg!` line, or a text event as the attestation refusals are).
+    let said = r.said().map(|l| format!(" (its log: {l})")).unwrap_or_default();
     if let Some(s) = err.as_str() {
         return match s {
             "AccountNotFound" => {
@@ -524,19 +521,17 @@ mod tests {
     /// A program's text event (`sol_log_data`) is read back as its words; a binary one is not.
     #[test]
     fn a_text_event_names_the_refusal() {
+        let said = |line: &str| RpcRefusal { logs: vec![line.to_string()], ..RpcRefusal::default() }.said();
         assert_eq!(
-            data_text("YXR0ZXN0YXRpb24gcmVmdXNlZA== dGhlIHF1b3RlOiBSRVBPUlREQVRB").as_deref(),
+            said("Program data: YXR0ZXN0YXRpb24gcmVmdXNlZA== dGhlIHF1b3RlOiBSRVBPUlREQVRB").as_deref(),
             Some("attestation refused: the quote: REPORTDATA")
         );
-        assert_eq!(data_text("YXR0ZXN0YXRpb24gcmVmdXNlZA== AAEC/w=="), None);
+        assert_eq!(said("Program data: YXR0ZXN0YXRpb24gcmVmdXNlZA== AAEC/w=="), None);
     }
 
     fn preflight(err: &str, logs: &[&str]) -> TxError {
-        let logs: Vec<String> = logs.iter().map(|l| format!("\"{l}\"")).collect();
-        TxError::Rpc(format!(
-            "127.0.0.1:8899 sendTransaction: {{\"code\":-32002,\"message\":\"Transaction simulation failed\",\"data\":{{\"err\":{err},\"logs\":[{}]}}}}",
-            logs.join(",")
-        ))
+        let reply = json!({"code": -32002, "message": "Transaction simulation failed", "data": {"err": serde_json::from_str::<Value>(err).unwrap(), "logs": logs}});
+        TxError::Rpc(Box::new(soltx::refusal("127.0.0.1:8899", "sendTransaction", &reply).unwrap()))
     }
 
     /// A refusal is named by the failing program's own error table, with the last line it logged;

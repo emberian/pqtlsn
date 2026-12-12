@@ -11,10 +11,38 @@ import { b64decode, b58encode } from "./codec.js";
 
 const READS = new Set([
   "getAccountInfo", "getMultipleAccounts", "getProgramAccounts", "getSignaturesForAddress", "getTransaction",
-  "getSlot", "getGenesisHash", "getBlockTime", "getEpochInfo", "getVersion",
+  "getSlot", "getGenesisHash", "getBlockTime", "getEpochInfo", "getVersion", "getRecentPerformanceSamples",
 ]);
-const SLOT_MS = 400;
 const BATCH = 100;
+// The performance samples read for the slot time: the last ten (a validator samples once a minute),
+// kept until the chain has moved 3,000 slots past them (minutes at any slot time measured).
+const SAMPLES = 10;
+const SAMPLES_AGE_SLOTS = 3000;
+
+/** The milliseconds a slot takes, from a `getRecentPerformanceSamples` answer: the samples'
+ *  periods over the slots they counted. Null when they count none (no answer, an endpoint that
+ *  keeps no samples, a validator just started), and a sample with no slots or no period is left
+ *  out rather than read as an instant or an endless slot. */
+export function slotMsOfSamples(samples) {
+  let slots = 0, secs = 0;
+  for (const x of Array.isArray(samples) ? samples : []) {
+    const n = Number(x?.numSlots), p = Number(x?.samplePeriodSecs);
+    if (Number.isFinite(n) && Number.isFinite(p) && n > 0 && p > 0) { slots += n; secs += p; }
+  }
+  return slots ? (secs * 1000) / slots : null;
+}
+
+/** A slot in words beside the chain's slot `now`, read at `at` (ms since the epoch), at `slotMs` a
+ *  slot: "slot 9 (≈ in 3 min)", "slot 9 (≈ 2.0 h ago)". Without `now` or a slot time, the slot
+ *  alone; "—" for none. */
+export function slotWords(slot, { now, at = null, slotMs, clock = Date.now() } = {}) {
+  const s = Number(slot);
+  if (!s) return "—";
+  if (!now || !(slotMs > 0)) return `slot ${s}`;
+  const dt = Math.trunc(((s - Number(now)) * slotMs - (at == null ? 0 : clock - at)) / 1000), a = Math.abs(dt);
+  const span = a < 120 ? `${a} s` : a < 7200 ? `${(a / 60) | 0} min` : a < 172800 ? `${(a / 3600).toFixed(1)} h` : `${(a / 86400).toFixed(1)} days`;
+  return `slot ${s} (≈ ${dt >= 0 ? "in " + span : span + " ago"})`;
+}
 
 /** sessionStorage, or nothing (Node, a sandboxed frame, a full quota). */
 function store() {
@@ -42,6 +70,29 @@ export class Rpc {
     // The last slot learned (from getSlot or an answer's context) and when: the chain's slot now is
     // estimated from it, so freshness costs no call.
     this.known = this.load("known") || null;
+    // The cluster's slot time (ms): none until the page gives the generated one (`useTiming`), then
+    // the cluster's own once its performance samples are read (`slotTime`). No slot is estimated
+    // before there is one.
+    this.slotMs = null;
+    this.slotMeasured = false;
+  }
+
+  /** The slot time to estimate with until the cluster's own is read: layouts.json's `timing`
+   *  (`pqtlsn_sol_wire::timing::TYPICAL_SLOT_MS`). */
+  useTiming(timing) {
+    const ms = Number(timing?.TYPICAL_SLOT_MS);
+    if (!(ms > 0)) throw new Error("layouts.json gives no timing.TYPICAL_SLOT_MS");
+    if (!this.slotMeasured) this.slotMs = ms;
+  }
+
+  /** The cluster's slot time (ms): from its recent performance samples (one read, cached like any
+   *  other), else the one `useTiming` gave (an endpoint that refuses the read or keeps no samples). */
+  async slotTime() {
+    try {
+      const ms = slotMsOfSamples(await this.call("getRecentPerformanceSamples", [SAMPLES], { maxAgeSlots: SAMPLES_AGE_SLOTS }));
+      if (ms) { this.slotMs = ms; this.slotMeasured = true; }
+    } catch { /* the generated slot time stands */ }
+    return this.slotMs;
   }
 
   // -- the cache -------------------------------------------------------------------------------
@@ -62,10 +113,11 @@ export class Rpc {
     this.known = { slot, at: Date.now() };
     this.save("known", this.known);
   }
-  /** The chain's slot now, estimated from the last slot learned; null before any. */
+  /** The chain's slot now, estimated from the last slot learned at the slot time; null before
+   *  either is known. */
   slotNow() {
-    if (!this.known) return null;
-    return this.known.slot + Math.floor((Date.now() - this.known.at) / SLOT_MS);
+    if (!this.known || !this.slotMs) return null;
+    return this.known.slot + Math.floor((Date.now() - this.known.at) / this.slotMs);
   }
   fresh(e, maxAgeSlots) {
     if (!e) return false;
@@ -146,7 +198,7 @@ export class Rpc {
 
   /** The chain's slot: estimated from one learned within the last minute, else asked. */
   async slot() {
-    if (this.known && Date.now() - this.known.at < 60000) return this.slotNow();
+    if (this.known && this.slotMs && Date.now() - this.known.at < 60000) return this.slotNow();
     const s = await this.call("getSlot", [{ commitment: "confirmed" }], { maxAgeSlots: 0, slotOf: (v) => v });
     return s;
   }

@@ -368,10 +368,7 @@ impl Registration {
     /// ceiling those limits need ([`pqtlsn_mpc::session::response_ceiling`]). What a prover's session for it runs with,
     /// and what [`Self::runs`] holds a seat's session to.
     pub fn configure(&self, cfg: &mut pqtlsn_mpc::session::Config) {
-        cfg.requests = self.n_requests;
-        cfg.max_response_records = u32::from(self.max_response_records);
-        cfg.max_response_bytes = self.max_response_bytes;
-        cfg.max_response_len = pqtlsn_mpc::session::response_ceiling(u32::from(self.max_response_records), self.max_response_bytes);
+        configure(cfg, self.n_requests, self.max_response_records, self.max_response_bytes);
     }
 
     /// Whether a session under `cfg` runs exactly this request's count of requests and response
@@ -450,6 +447,18 @@ impl Registration {
     pub fn released(&self) -> bool {
         (request::RELEASED..=request::NO_ANSWER).contains(&self.state) || matches!(self.state, request::FAULTED | request::SEALED)
     }
+}
+
+/// Set `cfg` to run a request of `n_requests` requests declaring the response limits
+/// `max_response_records` and `max_response_bytes`, with the relay ceiling those limits need
+/// ([`pqtlsn_mpc::session::response_ceiling`]): [`Registration::configure`] of such a request, and
+/// what a client that has not made the request yet sizes its session by (a keeper's batch, by the
+/// memory a seat books for it, `pqtlsn_mpc::daemon::session_memory`).
+pub fn configure(cfg: &mut pqtlsn_mpc::session::Config, n_requests: u8, max_response_records: u16, max_response_bytes: u32) {
+    cfg.requests = n_requests;
+    cfg.max_response_records = u32::from(max_response_records);
+    cfg.max_response_bytes = max_response_bytes;
+    cfg.max_response_len = pqtlsn_mpc::session::response_ceiling(u32::from(max_response_records), max_response_bytes);
 }
 
 /// The verdicts a chain seat sends of its own, before sol-pqtlsn's rules ([`policy::Rule`]).
@@ -2466,14 +2475,14 @@ fn kept_put(e: &Endpoint, conn: Conn) {
 
 /// One connection to an RPC endpoint: plain TCP to a loopback validator, or pqtlsn's TLS 1.3.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-enum Conn {
+pub(crate) enum Conn {
     Plain(std::net::TcpStream),
     Tls(Box<pqtlsn_mpc::plain::Connection>),
 }
 
 /// What a read on a [`Conn`] gave.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-enum Got {
+pub(crate) enum Got {
     Bytes(Vec<u8>),
     /// A TLS record that carried no answer bytes (a `NewSessionTicket`, a `KeyUpdate`).
     Control,
@@ -2525,7 +2534,7 @@ enum Length {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Conn {
-    fn open(e: &Endpoint) -> Result<Self> {
+    pub(crate) fn open(e: &Endpoint) -> Result<Self> {
         let io = |_| MpcError::Protocol("validator RPC");
         let stream = match e {
             Endpoint::Loopback(addr) => std::net::TcpStream::connect(addr.as_str()),
@@ -2548,14 +2557,14 @@ impl Conn {
         }
     }
 
-    fn socket(&self) -> &std::net::TcpStream {
+    pub(crate) fn socket(&self) -> &std::net::TcpStream {
         match self {
             Self::Plain(s) => s,
             Self::Tls(t) => t.stream(),
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<()> {
         use std::io::Write;
         match self {
             Self::Plain(s) => s.write_all(bytes).map_err(|_| MpcError::Protocol("validator RPC")),
@@ -2563,7 +2572,7 @@ impl Conn {
         }
     }
 
-    fn read(&mut self) -> Result<Got> {
+    pub(crate) fn read(&mut self) -> Result<Got> {
         use pqtlsn_mpc::plain::Received;
         use std::io::Read;
         match self {
@@ -3047,16 +3056,17 @@ mod tests {
             assert_eq!(reg(check).allows(&c), ok, "request check {check}, session {run:?}");
             // A refusal names the response check, not the shape the session does have.
             assert_eq!(rule(&reg(check), &c), (!ok).then_some("CheckNotRun"));
-            // The program opens ChaCha20-Poly1305 and AES-128-GCM; AES-128-GCM serves a
-            // self-proving request (a pool request may demand the check, which reads ChaCha20
-            // records only), and AES-256-GCM nothing.
-            let aes = Config { suite: CipherSuite::Aes128GcmSha256, response_check: ResponseCheck::Off, ..c };
-            assert_eq!(rule(&reg(0), &aes), Some("PoolSuite"), "a pool request under AES-128-GCM");
-            let mut own = reg(0);
+            // The program opens ChaCha20-Poly1305 and AES-128-GCM and the check reads both: a pool
+            // request, checked or not, is served under AES-128-GCM exactly as under
+            // ChaCha20-Poly1305, and a self-proving one too; AES-256-GCM serves nothing.
+            let aes = Config { suite: CipherSuite::Aes128GcmSha256, ..c };
+            assert_eq!(rule(&reg(check), &aes), rule(&reg(check), &c), "a pool request checked {check} under AES-128-GCM, session {run:?}");
+            assert_eq!(reg(check).allows(&aes), ok);
+            let mut own = reg(check);
             own.mode = request::MODE_SELF;
             own.engines = request::ENGINES_ANY;
-            assert_eq!(rule(&own, &aes), None, "a self-proving request under AES-128-GCM");
-            let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, ..aes };
+            assert_eq!(rule(&own, &aes), (!ok).then_some("CheckNotRun"), "a self-proving request under AES-128-GCM");
+            let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, response_check: ResponseCheck::Off, ..c };
             assert_eq!(rule(&own, &aes256), Some("ChainSuite"), "an AES-256 session can never be committed");
         }
         assert_eq!(
@@ -4228,7 +4238,7 @@ mod tests {
         assert_eq!(listed.prepares_for(&prover_key), Some(true));
         assert_eq!(listed.prepares_for(&[3; 32]), Some(false));
         let aes = Config { suite: CipherSuite::Aes128GcmSha256, ..cfg };
-        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Err("PoolSuite"), "a pool request under AES-128-GCM");
+        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Ok(Some(mine)), "a pool request under AES-128-GCM");
         let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, ..cfg };
         assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes256), Err("ChainSuite"), "a session the table never serves");
         // Round 3: a template longer than the session's request is refused at the hello (its
@@ -4254,7 +4264,6 @@ mod tests {
             "request busy",
             "context not the request's",
             "ChainSuite",
-            "PoolSuite",
             "ShapeMismatch",
             "EngineNotAllowed",
         ] {

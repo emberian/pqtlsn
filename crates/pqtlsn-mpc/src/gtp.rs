@@ -420,6 +420,14 @@ impl Gtp {
         self.fault_stage = stage;
     }
 
+    /// The index the next stage this side sets up takes: what [`Gtp::inject_fault`] names to hit
+    /// it. For tests.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[must_use]
+    pub fn next_stage_index(&self) -> usize {
+        self.records.len() + self.pending.len()
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self {

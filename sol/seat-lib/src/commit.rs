@@ -392,11 +392,15 @@ enum Pass {
     Again(MpcError),
 }
 
+/// A landed transaction that failed is final; anything else (a refused send or preflight, which
+/// may have met a state an earlier transaction of the upload had not yet reached at its
+/// commitment; no answer; no landing in time) is worth another pass. Either way the RPC's own
+/// words ride along ([`TxError::into_mpc`]): the prover reports the code, the message, the program's
+/// error and its log line, not only that a transaction did not land.
 fn pass_error(e: TxError) -> Pass {
     match e {
-        TxError::Failed(_) => Pass::Final(MpcError::Refused("the program refused a commitment transaction")),
-        TxError::Chain(e) => Pass::Again(e),
-        _ => Pass::Again(MpcError::Refused("a commitment transaction did not land")),
+        TxError::Failed(_) => Pass::Final(e.into_mpc("the program refused a commitment transaction")),
+        _ => Pass::Again(e.into_mpc("a commitment transaction did not land")),
     }
 }
 
@@ -517,6 +521,27 @@ mod tests {
         assert_eq!(commit_window(rq::MAX_COMMITTED as usize), rq::MAX_COMMIT_WINDOW_SLOTS);
         // A posted release is posted again only after the finalized lag could have shown it.
         assert!(crate::chain::REPOST_AFTER.as_millis() >= u128::from(pqtlsn_sol_wire::timing::at_most_ms(FINALITY_SLOTS)));
+    }
+
+    /// The prover's message for a commitment transaction the RPC refused names what the RPC said
+    /// (the code, the message, the program's error and its log line), and a landed failure does
+    /// too, final; never only that the transaction did not land.
+    #[test]
+    fn a_refused_commitment_transaction_says_what_the_rpc_said() {
+        let reply: serde_json::Value = serde_json::from_str(soltx::tests::PREFLIGHT_REFUSAL).unwrap();
+        let refused = soltx::refusal("127.0.0.1:8899", "sendTransaction", &reply["error"]).unwrap();
+        let Pass::Again(e) = pass_error(TxError::Rpc(Box::new(refused.clone()))) else { panic!("a refused send is worth another pass") };
+        let shown = e.to_string();
+        for part in
+            ["127.0.0.1:8899 sendTransaction: JSON-RPC -32002", "the program's error 27", "its log: commit: the seat's commit-by slot has passed"]
+        {
+            assert!(shown.contains(part), "{part:?} in {shown}");
+        }
+        assert_eq!(e, MpcError::Rpc { what: "a commitment transaction did not land", refusal: Box::new(refused.clone()) });
+        let Pass::Final(e) = pass_error(TxError::Failed(Box::new(refused.clone()))) else { panic!("a landed failure is final") };
+        assert_eq!(e, MpcError::Rpc { what: "the program refused a commitment transaction", refusal: Box::new(refused) });
+        let Pass::Again(e) = pass_error(TxError::Timeout("x".into())) else { panic!("no landing in time is worth another pass") };
+        assert_eq!(e, MpcError::Refused("a commitment transaction did not land"));
     }
 
     /// Audit #16: a v1 commitment offers the profile's priority fee as a legacy one does, priced

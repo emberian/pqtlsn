@@ -435,12 +435,12 @@ pub(super) fn record_stages(cfg: &Config, seq: u64, inner: &[u8], classes: &[Byt
 }
 
 /// Whether a session made under `cfg` runs the response check ([`crate::respcheck`]): a
-/// two-party deferred ChaCha20-Poly1305 session whose configuration asks for it, or a prepared
-/// one ([`BindAt::Message`]), which learns at its bind whether it does.
+/// two-party deferred ChaCha20-Poly1305 or AES-128-GCM session whose configuration asks for it,
+/// or a prepared one ([`BindAt::Message`]), which learns at its bind whether it does.
 pub(crate) fn may_check_response(cfg: &Config) -> bool {
     cfg.release.deferred()
         && cfg.computing() == 2
-        && cfg.suite == CipherSuite::ChaCha20Poly1305Sha256
+        && matches!(cfg.suite, CipherSuite::ChaCha20Poly1305Sha256 | CipherSuite::Aes128GcmSha256)
         && (cfg.response_check != ResponseCheck::Off || cfg.bind == BindAt::Message)
 }
 
@@ -474,7 +474,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     }
     if may_check_response(cfg) {
         let expected: Vec<usize> = pqtlsn_wire::records::EXPECTED_RESPONSE.repeat(requests);
-        let (check, products) = crate::respcheck::sizing(&expected);
+        let (check, products) = crate::respcheck::sizing(cfg.suite, &expected);
         stages.extend(check);
         abits += 130 * products;
     }

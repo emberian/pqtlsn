@@ -375,11 +375,7 @@ fn pow(x: u128, mut e: u64) -> u128 {
 
 /// `sum_g chi^(g + 1) v[g]` by Horner's rule.
 fn poly_hash(v: &[u128], chi: u128) -> u128 {
-    let mut acc = 0u128;
-    for x in v.iter().rev() {
-        acc = gf128::mul(acc ^ x, chi);
-    }
-    acc
+    gf128::powers_dot(v, chi)
 }
 
 /// [`poly_hash`] split over threads: chunk `[s, e)` contributes `chi^s * poly_hash(v[s..e])`.

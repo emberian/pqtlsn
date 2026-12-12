@@ -167,6 +167,302 @@ fn evidence_files_that_do_not_give_the_entry_refuse_the_file() {
     refused(c.load_with(|_| {}), "devnet-public");
 }
 
+/// A throwaway RSA-2048 key (made by `seat/image/releases_test.py`'s `Rsa(1)`): modulus and private
+/// exponent, public exponent 65537. It signs as root and as signer in the tests below.
+const TEST_N: &[&str] = &[
+    "c9efd5e2bf12d5a2a65a064b1b15feb220108848375176cb7f3f59a5c11e5254e5071fa8f5ff32880242d67bf454573d",
+    "ee08345bed1cc3a313625db8c4da7f01c6da73d0b003e0fe15f0f460feba0370ebf004862773852055869666e17b099a",
+    "c1a57a80d312522cd9f27d72feec3f237b3041f4b57edc418ad5ea42bf3fbcbd810f07e4b7c0360cc5b3f47497f33e0c",
+    "014167d279e74da4d40572b18d0dff0aede1df80e654fd87d42a20b98ea2b56ade2e2db58a80345f37f6d11186bf81fc",
+    "5053adf42c45f8dd56968ffd0bfc31f4a95349a84079e02d0b9390defa2849183236d837727f007a667e87e86aa63bf2",
+    "1ad4b588cebb8029b5dc337205cbadf1",
+];
+const TEST_D: &[&str] = &[
+    "6de18863ea8ec81aca24205a8bf18af6c805d6f25ccf8231b71af4a002168abc5127702dd335bafc5126a76929891f33",
+    "beab4e3a5b2a94b5cedd6e9c14d9c3d466ad05ea1f6cece7b56eb8bb72c02b112e011ba518207ee71a42b2e2667d39bb",
+    "b0f5675464060b1b06b93153faacf8aa48e4f86ebcb7bc081a10ce78e5723c33764e9ec851983c6d389633e9c9aaa265",
+    "75f03aba8cda18b3d8a9c907b94ea1a85a0c9599cf39a433b33061b6294f0ec64c52d30b1849d1b72d54b38fed2b9d64",
+    "c8da60cf58d4fb1454477edd183a83b253e18df92e2a3fcbb525c1a6aac512f6dfc58328c2890e6ce53e1a2f374f0bd9",
+    "bd3b546f5ce4edd3293a233e7969b8e5",
+];
+
+mod tamper {
+    //! Google's launch endorsements, rebuilt: protobuf and DER written back, certificates and
+    //! goldens signed again (RSASSA-PSS/SHA-256, salt 32, RFC 8017 9.1.1) under [`super::TEST_N`].
+    use pqtlsn_crypto::sha2::sha256;
+    use rsa::BigUint;
+
+    pub type Fields = Vec<(u64, u8, Vec<u8>)>;
+
+    fn varint(b: &[u8], i: &mut usize) -> u64 {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let c = b[*i];
+            *i += 1;
+            v |= u64::from(c & 0x7f) << shift;
+            if c & 0x80 == 0 {
+                break;
+            }
+        }
+        v
+    }
+
+    fn put_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            out.push((v as u8 & 0x7f) | if v > 0x7f { 0x80 } else { 0 });
+            v >>= 7;
+            if v == 0 {
+                return;
+            }
+        }
+    }
+
+    /// The fields of a well-formed message: (number, wire type, the bytes after the key).
+    pub fn decode(b: &[u8]) -> Fields {
+        let (mut i, mut out) = (0, Vec::new());
+        while i < b.len() {
+            let key = varint(b, &mut i);
+            let start = i;
+            let v = match key & 7 {
+                0 => {
+                    varint(b, &mut i);
+                    b[start..i].to_vec()
+                }
+                1 => {
+                    i += 8;
+                    b[start..i].to_vec()
+                }
+                5 => {
+                    i += 4;
+                    b[start..i].to_vec()
+                }
+                _ => {
+                    let n = varint(b, &mut i) as usize;
+                    i += n;
+                    b[i - n..i].to_vec()
+                }
+            };
+            out.push((key >> 3, (key & 7) as u8, v));
+        }
+        out
+    }
+
+    pub fn encode(f: &Fields) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (n, w, v) in f {
+            put_varint(n << 3 | u64::from(*w), &mut out);
+            if *w == 2 {
+                put_varint(v.len() as u64, &mut out);
+            }
+            out.extend(v);
+        }
+        out
+    }
+
+    pub fn get(f: &Fields, n: u64) -> Vec<u8> {
+        f.iter().find(|x| x.0 == n).expect("field").2.clone()
+    }
+
+    /// `f` with field `n` set to `v` (length-delimited), or dropped if `v` is `None`.
+    pub fn set(f: &Fields, n: u64, v: Option<Vec<u8>>) -> Fields {
+        f.iter().filter_map(|x| if x.0 != n { Some(x.clone()) } else { v.clone().map(|v| (n, 2, v)) }).collect()
+    }
+
+    /// The endorsement `e` as (top-level fields, golden fields).
+    pub fn split(e: &[u8]) -> (Fields, Fields) {
+        let top = decode(e);
+        let golden = decode(&get(&top, 1));
+        (top, golden)
+    }
+
+    pub fn join(golden: &Fields, signature: Vec<u8>) -> Vec<u8> {
+        encode(&vec![(1, 2, encode(golden)), (2, 2, signature)])
+    }
+
+    fn der(tag: u8, c: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let n = c.len();
+        if n < 0x80 {
+            out.push(n as u8);
+        } else {
+            let len = n.to_be_bytes().iter().copied().skip_while(|&x| x == 0).collect::<Vec<_>>();
+            out.push(0x80 | len.len() as u8);
+            out.extend(len);
+        }
+        out.extend(c);
+        out
+    }
+
+    /// The elements of a constructed TLV's contents, each with its header.
+    fn elements(tlv: &[u8]) -> Vec<&[u8]> {
+        let one = |b: &[u8]| -> (usize, usize) {
+            let l0 = b[1] as usize;
+            if l0 < 0x80 {
+                (2, l0)
+            } else {
+                let k = l0 & 0x7f;
+                (2 + k, b[2..2 + k].iter().fold(0, |a, &x| a << 8 | x as usize))
+            }
+        };
+        let (h, n) = one(tlv);
+        let (mut rest, mut out) = (&tlv[h..h + n], Vec::new());
+        while !rest.is_empty() {
+            let (h, n) = one(rest);
+            out.push(&rest[..h + n]);
+            rest = &rest[h + n..];
+        }
+        out
+    }
+
+    pub struct Key {
+        n: BigUint,
+        d: BigUint,
+        salt: u8,
+    }
+
+    impl Key {
+        pub fn test() -> Self {
+            let big = |s: &[&str]| BigUint::parse_bytes(s.concat().as_bytes(), 16).expect("hex");
+            Self { n: big(super::TEST_N), d: big(super::TEST_D), salt: 0 }
+        }
+
+        fn spki(&self) -> Vec<u8> {
+            let int = |b: Vec<u8>| der(0x02, &[if b[0] & 0x80 != 0 { vec![0] } else { vec![] }, b].concat());
+            let alg = der(0x30, &[der(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]), der(0x05, &[])].concat());
+            let rsa = der(0x30, &[int(self.n.to_bytes_be()), int(vec![1, 0, 1])].concat());
+            der(0x30, &[alg, der(0x03, &[vec![0], rsa].concat())].concat())
+        }
+
+        pub fn sign(&mut self, msg: &[u8]) -> Vec<u8> {
+            self.salt += 1;
+            let salt = [self.salt; 32];
+            let em_bits = self.n.bits() - 1;
+            let em_len = em_bits.div_ceil(8);
+            let h = sha256(&[&[0u8; 8][..], &sha256(msg), &salt].concat());
+            let mut db = vec![0u8; em_len - 66];
+            db.push(1);
+            db.extend(salt);
+            let mask: Vec<u8> = (0u32..).flat_map(|i| sha256(&[&h[..], &i.to_be_bytes()].concat())).take(db.len()).collect();
+            db.iter_mut().zip(mask).for_each(|(a, m)| *a ^= m);
+            db[0] &= 0xff >> (8 * em_len - em_bits);
+            let em = BigUint::from_bytes_be(&[db, h.to_vec(), vec![0xbc]].concat());
+            let s = em.modpow(&self.d, &self.n).to_bytes_be();
+            [vec![0; self.n.bits().div_ceil(8) - s.len()], s].concat()
+        }
+
+        /// `cert` with this key in place of its own, signed by `signer`.
+        pub fn recertify(&self, cert: &[u8], signer: &mut Key) -> Vec<u8> {
+            let top = elements(cert);
+            let mut tbs: Vec<Vec<u8>> = elements(top[0]).into_iter().map(<[u8]>::to_vec).collect();
+            tbs[6] = self.spki();
+            let tbs = der(0x30, &tbs.concat());
+            let sig = signer.sign(&tbs);
+            der(0x30, &[tbs.clone(), top[1].to_vec(), der(0x03, &[vec![0], sig].concat())].concat())
+        }
+    }
+}
+
+const F21E: &str = "gcp-2026-12-12/tdvf-f21e6b48.binarypb";
+const F21E_PLATFORM: usize = 0;
+const CHECKED_AT: i64 = 1_797_049_768;
+
+fn mrtd_of(d: &Value, platform: usize) -> [u8; 48] {
+    pqtlsn_crypto::parse_hex_array(d["platforms"][platform]["mrtd"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn google_signs_each_published_endorsement_for_its_mrtd() {
+    use pqtlsn_sol_client::endorsement::check;
+    let c = Copy::new("endorsed");
+    let d = c.doc();
+    for (p, f) in [(0, F21E), (1, "gcp-2026-12-12/tdvf-8fd75eca.binarypb"), (2, F21E)] {
+        let e = std::fs::read(image_dir().join(f)).unwrap();
+        assert_eq!(check(&e, &mrtd_of(&d, p), CHECKED_AT), Ok(()), "{f}");
+        let other = if f == F21E { 1 } else { 0 };
+        assert!(check(&e, &mrtd_of(&d, other), CHECKED_AT).unwrap_err().contains("do not include the MRTD"), "{f} for another MRTD");
+    }
+    // The signer certificate of the f21e6b48 endorsement is valid from 2026-07-07T20:00:42Z.
+    let e = std::fs::read(image_dir().join(F21E)).unwrap();
+    assert_eq!(check(&e, &mrtd_of(&d, 0), 1_783_454_442), Ok(()));
+    assert!(check(&e, &mrtd_of(&d, 0), 1_783_454_441).unwrap_err().contains("not valid at"));
+}
+
+/// The release file loaded with the f21e6b48 endorsement replaced by what `make` builds from the
+/// original's top-level and golden fields (in a copy of its own, `tag`).
+fn with_endorsement(tag: &str, make: impl FnOnce(&tamper::Fields, &tamper::Fields) -> Vec<u8>) -> Result<Releases, String> {
+    let c = Copy::new(tag);
+    let (top, golden) = tamper::split(&std::fs::read(image_dir().join(F21E)).unwrap());
+    std::fs::write(c.0.join(F21E), make(&top, &golden)).unwrap();
+    c.load_with(|_| {})
+}
+
+#[test]
+fn an_endorsement_decoded_and_encoded_again_still_checks() {
+    // The control for the tests below: their protobuf writer gives the same bytes.
+    use tamper::*;
+    let original = std::fs::read(image_dir().join(F21E)).unwrap();
+    let (top, golden) = split(&original);
+    assert_eq!(join(&golden, get(&top, 2)), original);
+    assert!(with_endorsement("endorsement-same", |top, golden| join(golden, get(top, 2))).is_ok());
+}
+
+#[test]
+fn an_endorsement_resigned_under_another_root_refuses_the_file() {
+    // A root with Google's root's name, a signer it certifies, the golden signed by that signer.
+    // Under its own root it is a good endorsement; under Google's it is not.
+    use tamper::*;
+    let mrtd = mrtd_of(&Copy::new("endorsement-mrtd").doc(), F21E_PLATFORM);
+    let mut k = Key::test();
+    let root = Key::test().recertify(pqtlsn_sol_client::endorsement::GCE_TCB_ROOT, &mut k);
+    let (_, golden) = split(&std::fs::read(image_dir().join(F21E)).unwrap());
+    let resigned = set(&golden, 4, Some(Key::test().recertify(&get(&golden, 4), &mut k)));
+    let e = join(&resigned, k.sign(&encode(&resigned)));
+    assert_eq!(pqtlsn_sol_client::endorsement::check_under(&root, &e, &mrtd, CHECKED_AT), Ok(()));
+    refused(with_endorsement("endorsement-resigned", |_, _| e), "not signed by Google's root");
+}
+
+#[test]
+fn a_genuine_endorsement_of_another_firmware_with_this_mrtd_written_in_refuses_the_file() {
+    use tamper::*;
+    let d = Copy::new("endorsement-mrtds").doc();
+    let (mine, theirs) = (mrtd_of(&d, F21E_PLATFORM), mrtd_of(&d, 1));
+    let (top, _) = split(&std::fs::read(image_dir().join("gcp-2026-12-12/tdvf-8fd75eca.binarypb")).unwrap());
+    let g = get(&top, 1);
+    let at = g.windows(48).position(|w| w == theirs).unwrap();
+    let rewritten = [&g[..at], &mine[..], &g[at + 48..]].concat();
+    let e = encode(&vec![(1, 2, rewritten), (2, 2, get(&top, 2))]);
+    refused(with_endorsement("endorsement-rewritten", |_, _| e), "signature does not verify under the signer certificate");
+}
+
+#[test]
+fn an_endorsement_without_its_signer_certificate_refuses_the_file() {
+    use tamper::*;
+    refused(with_endorsement("endorsement-nocert", |top, golden| join(&set(golden, 4, None), get(top, 2))), "no signer certificate");
+}
+
+#[test]
+fn an_endorsement_with_the_root_in_its_signers_place_refuses_the_file() {
+    // Google's own root, self-signed, passes as a certificate; the golden is not signed by its key.
+    use tamper::*;
+    let root = pqtlsn_sol_client::endorsement::GCE_TCB_ROOT.to_vec();
+    refused(
+        with_endorsement("endorsement-rootcert", |top, golden| join(&set(golden, 4, Some(root)), get(top, 2))),
+        "signature does not verify under the signer certificate",
+    );
+}
+
+#[test]
+fn an_endorsement_whose_signer_certificate_is_cut_short_refuses_the_file() {
+    use tamper::*;
+    refused(
+        with_endorsement("endorsement-short", |top, golden| {
+            let cert = get(golden, 4);
+            join(&set(golden, 4, Some(cert[..cert.len() - 40].to_vec())), get(top, 2))
+        }),
+        "certificate: DER",
+    );
+}
+
 /// `accept::MAX_LISTED` is what fits a legacy transaction: the sentry's `Init` with its largest
 /// other terms (eight pinned keys, a 64-byte name), its compute limit and price instructions and 18
 /// entries is one legacy transaction, with 19 it is not; its `SetTerms` (re-sent at each release and

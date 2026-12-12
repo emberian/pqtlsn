@@ -51,7 +51,7 @@ pub enum Cmd {
     /// Ask the chain for a value from a web page, as your own prover: create the request, run the
     /// session with the seat, commit, open, settle and close.
     Ask(ask::Args),
-    /// Show any sol-pqtlsn account (a request, a seat, a bet, a topic, an attestation), recognised
+    /// Show any sol-pqtlsn account (a request, a seat, a payment, a topic, an attestation), recognised
     /// by its layout.
     Show(show::Args),
     /// Verify a receipt: the notary's checks, then the chain's binding of the response.
@@ -71,7 +71,7 @@ pub enum Cmd {
     /// A relay for provers without a public address, for anyone: it admits a prover that proves
     /// its key may commit an OPEN request (or, with `--provers`, the provers a file lists).
     Relay(relay::Args),
-    /// Two-sided bets settled by a web value.
+    /// Conditional payments: released to a payee if a web value meets a condition by a deadline, refunded otherwise.
     #[command(subcommand)]
     Escrow(escrow::Cmd),
     /// Feeds: topics, sponsorships, readings.

@@ -9,8 +9,10 @@
 //!   otherwise and once the request may settle (its bond comes back with it), and closes its
 //!   buffer (its rent); an upload no commitment took (another prover's landed first, or the
 //!   attempt it committed was reopened) it closes at once;
-//! - the seat (`pqtlsn-sol seat run`): for a request it released, it settles once the request may
-//!   settle, which pays its fee;
+//! - the seat (`pqtlsn-sol seat run`): for a request it released, it opens the response to its
+//!   conclusion if nobody has (a released request settled unopened pays nobody, the seat
+//!   included: docs/DESIGN.md §4), within its SOL budget ([`open_cost`]), then settles once the
+//!   request may settle, which pays its fee;
 //! - the requester closes the request itself (`ask`, `request close`): that rent is its payer's.
 //!
 //! [`chore`] is the rule, a function of the account alone; the keepers run it on every round.
@@ -107,8 +109,11 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
             rq::NO_ANSWER if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS == 0 => Chore::Done,
             // A sealed answer is concluded by the release itself: settled at once.
             rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED | rq::SEALED => Chore::Settle,
-            rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
-            rq::RELEASED => Chore::Wait,
+            // Released and not yet opened to its end: only an opened outcome pays the seat, so it
+            // opens (its daemon after the prover had its turn, `seat_host::settle_round`); past
+            // the open grace a settlement pays it nothing, and the prover and requester settle.
+            rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Done,
+            rq::RELEASED => Chore::Open,
             // Its release may still be landing until the release window ends; after it, nothing is
             // owed to it.
             rq::COMMITTED if slot <= release_end => Chore::Wait,
@@ -240,6 +245,27 @@ pub fn work_left(d: &[u8], records: &[u8]) -> Option<u32> {
         at += 5 + len;
     }
     u32::try_from(work).ok()
+}
+
+/// The SOL a seat's daemon spends at most opening one released request to its conclusion, unless
+/// its profile says otherwise (`seats.<name>.open_lamports`): 0.001 SOL, which covers the largest
+/// request the program admits ([`rq::MAX_COMMITTED`] bytes in 257 records, eight queries,
+/// AES-128-GCM: 28 `Open`s) at 10,000 micro-lamports a compute unit, the mainnet image's priority
+/// fee, with room (`the_seat_s_budget_opens_the_largest_request`).
+pub const SEAT_OPEN_LAMPORTS: u64 = 1_000_000;
+
+/// The `Open`s the rest of the released request at `d` takes (its buffer's records being
+/// `records`, from `rq::BUFFER_RECORDS`: [`work_left`] over [`crate::open_budget`]) and what they
+/// cost at most, lamports, at `priority_fee` micro-lamports a compute unit: one signature each and
+/// a whole transaction's units ([`pqtlsn_sol_seat::soltx::CU_MAX`]), whatever the simulation then
+/// asks. What the seat's daemon weighs against its budget before it opens
+/// (`seat_host::settle_round`). `None` if the open state or the records do not read.
+#[must_use]
+pub fn open_cost(d: &[u8], records: &[u8], priority_fee: u64) -> Option<(u32, u64)> {
+    let budget = crate::open_budget(*d.get(rq::SUITE)?, usize::from(*d.get(rq::N_QUERIES)?)).max(1);
+    let opens = work_left(d, records)?.div_ceil(budget);
+    let units = u64::from(pqtlsn_sol_seat::soltx::CU_MAX).saturating_mul(priority_fee).div_ceil(1_000_000);
+    Some((opens, u64::from(opens).saturating_mul(pqtlsn_sol_wire::fees::cost::BASE_FEE_LAMPORTS.saturating_add(units))))
 }
 
 /// Whose finish rides with a request's last `Open` ([`open_finishing`]).
@@ -388,7 +414,7 @@ pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish,
             }
             // Another `Open` (anyone may send one) landed first: as the request now stands.
             Err(e) if request(ctx, req).is_ok_and(|now| now != d) => out.note(format!("request {}: {e}; reading it again", b58(req))),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -649,6 +675,30 @@ mod tests {
         d
     }
 
+    /// The seat's budget opens the largest request the program admits at the mainnet image's
+    /// priority fee, and `open_cost` counts a fresh request's `Open`s as `work_left` over the
+    /// budget: three 16 KiB records under ChaCha20-Poly1305 with one query.
+    #[test]
+    fn the_seat_s_budget_opens_the_largest_request() {
+        use pqtlsn_sol_wire::account::request::{LARGEST_RECORDS, MAX_COMMITTED, SUITE_AES_128_GCM, SUITE_CHACHA20_POLY1305};
+        let per = pqtlsn_sol_wire::fees::cost::BASE_FEE_LAMPORTS + u64::from(pqtlsn_sol_seat::soltx::CU_MAX) * 10_000 / 1_000_000;
+        let work = u64::from(MAX_COMMITTED) + (u64::from(LARGEST_RECORDS) + 1) * pqtlsn_sol_program::open::RECORD_COST as u64;
+        let opens = work.div_ceil(u64::from(crate::open_budget(SUITE_AES_128_GCM, rq::MAX_QUERIES)));
+        assert!(opens * per <= SEAT_OPEN_LAMPORTS, "{opens} Opens at {per} lamports");
+        let mut d = vec![0u8; pqtlsn_sol_program::tail::len(1, 1)];
+        d[..8].copy_from_slice(&rq::MAGIC);
+        (d[rq::N_QUERIES], d[rq::N_REQUESTS], d[rq::SUITE]) = (1, 1, SUITE_CHACHA20_POLY1305);
+        d[rq::N_RECORDS..rq::N_RECORDS + 4].copy_from_slice(&3u32.to_le_bytes());
+        let len = 16_400usize;
+        let one = [&[0x17, 3, 3][..], &(len as u16).to_be_bytes(), &vec![0u8; len]].concat();
+        let records = one.repeat(3);
+        let want = (3 * (pqtlsn_sol_program::open::RECORD_COST + len - 16)) as u32;
+        assert_eq!(work_left(&d, &records), Some(want));
+        let n = want.div_ceil(crate::open_budget(SUITE_CHACHA20_POLY1305, 1));
+        assert_eq!(open_cost(&d, &records, 10_000), Some((n, u64::from(n) * per)));
+        assert_eq!(open_cost(&d, &records, 0), Some((n, u64::from(n) * 5_000)), "no priority fee: the signatures");
+    }
+
     /// A sealed answer is concluded by its release: nothing to open, settled at once by its prover
     /// and its seat, and `settles_from` says now.
     #[test]
@@ -680,9 +730,11 @@ mod tests {
         let mut checked = request(rq::NO_ANSWER);
         checked[rq::CHECK] = rq::CHECK_TAGS;
         assert_eq!(chore(Role::Seat, &ME, Some(&checked), 500, false), Settle);
-        assert_eq!((p(rq::RELEASED, 500, true), s(rq::RELEASED, 500)), (Open, Wait));
-        assert_eq!((p(rq::RELEASED, grace, true), s(rq::RELEASED, grace)), (Open, Wait));
-        assert_eq!((p(rq::RELEASED, grace + 1, true), s(rq::RELEASED, grace + 1)), (Settle, Settle));
+        // Released: both open (an unopened release pays the seat nothing); past the grace the
+        // prover settles for its bond, and the seat has nothing left to gain.
+        assert_eq!((p(rq::RELEASED, 500, true), s(rq::RELEASED, 500)), (Open, Open));
+        assert_eq!((p(rq::RELEASED, grace, true), s(rq::RELEASED, grace)), (Open, Open));
+        assert_eq!((p(rq::RELEASED, grace + 1, true), s(rq::RELEASED, grace + 1)), (Settle, Done));
         assert_eq!(p(rq::COMMITTED, end, true), Wait, "the release lands through the release end");
         // Past the release end, Reopen until the deadline, Settle from it: never both.
         let mut short = request(rq::COMMITTED);

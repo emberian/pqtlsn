@@ -796,7 +796,7 @@ fn check_statement<'s>(
         }
         let about_the_policy = match refusal {
             Refusal::Sol(rule) => {
-                matches!(rule, policy::Rule::ShapeMismatch | policy::Rule::CheckNotRun | policy::Rule::PoolSuite | policy::Rule::AnswerRelease)
+                matches!(rule, policy::Rule::ShapeMismatch | policy::Rule::CheckNotRun | policy::Rule::AnswerRelease)
                     || matches!(rule.at(), policy::At::Create)
             }
             Refusal::Notary(rule) => matches!(rule, table::Rule::CheckAsksServer),
@@ -1234,13 +1234,13 @@ fn put(head: &mut [u8], rows: &mut [u8], entries: &mut [u8], results: &mut [u8],
                 put_row(row, &result);
             }
         }
-        Put::Entry { response, code, query, date_unix } => {
+        Put::Entry { response, code, query, date_unix, first_match } => {
             let at = response as usize * rq::ENTRY_LEN;
             if let Some(e) = entries.get_mut(at..at + rq::ENTRY_LEN) {
                 e.fill(0);
                 e[rq::ENTRY_CODE..rq::ENTRY_CODE + 4].copy_from_slice(&code.to_le_bytes());
                 e[rq::ENTRY_QUERY] = query;
-                e[rq::ENTRY_FLAGS] = rq::ENTRY_WHOLE;
+                e[rq::ENTRY_FLAGS] = rq::ENTRY_WHOLE | if first_match { rq::ENTRY_FIRST_MATCH } else { 0 };
                 e[rq::ENTRY_DATE..rq::ENTRY_DATE + 8].copy_from_slice(&date_unix.to_le_bytes());
             }
         }
@@ -1267,7 +1267,7 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let budget = u32::from_le_bytes(ix_arr(d, 0)?);
     let (slot, _) = chain::clock()?;
     let mut r = req.try_borrow_mut()?;
-    // A released request settled unopened (after `OPEN_GRACE`) stays so: its fees are paid out.
+    // A released request settled unopened (after `OPEN_GRACE`) stays so: its escrow went back.
     if r[rq::STATE] != rq::RELEASED || r[rq::SETTLED] != 0 {
         return Err(e(err::WRONG_STATE));
     }
@@ -1348,7 +1348,7 @@ fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses:
         let from = rq::RESULTS_HEAD + whole.saturating_sub(1) * usize::from(r[rq::N_QUERIES]) * rq::RESULT_ROW_LEN;
         results.get_mut(from..).ok_or(STATE)?.fill(0);
     }
-    {
+    let first_match = {
         let Tail { head, rows, entries, .. } = tail_mut(r)?;
         entries.get_mut(whole * rq::ENTRY_LEN..).ok_or(STATE)?.fill(0);
         if whole == 0 {
@@ -1356,7 +1356,10 @@ fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses:
             head[rq::RESULT_VALUE..rq::RESULT_VALUE + 128].fill(0);
             rows.fill(0);
         }
-    }
+        // Whether a response that counts took a value at its first occurrence.
+        entries.chunks_exact(rq::ENTRY_LEN).take(whole).any(|e| e[rq::ENTRY_FLAGS] & rq::ENTRY_FIRST_MATCH != 0)
+    };
+    r[rq::FIRST_MATCH] = u8::from(first_match);
     match outcome {
         // Each response's values are already in place (`put`).
         Outcome::Fulfilled { date_unix } => {
@@ -1397,8 +1400,9 @@ fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses:
 /// Pay out the escrow for the request's outcome once nothing can change it: [`payout`] of the
 /// outcome, the one table of who is paid what (no escrowed amount goes from one party to another
 /// unless only that party's deviation reaches the outcome, design §1, §2.4). The seat is paid
-/// whenever its release landed but for NO_ANSWER without the response check, the outcome the chain
-/// cannot attribute among the server, the path and the seat; the prover's bond (posted at
+/// when its release landed and the request concluded, but for NO_ANSWER without the response check,
+/// the outcome the chain cannot attribute among the server, the path and the seat, and for
+/// INCOMPLETE; the prover's bond (posted at
 /// `Commit` of a checked pool request) goes to the requester only on [`rq::FAULTED`], which nobody
 /// but the submitter can reach. If the builders' account no longer takes a plain transfer (its
 /// owner closed it or changed it), its share goes to the requester, so it never holds a settlement
@@ -1422,9 +1426,12 @@ fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses:
 ///
 /// A concluded request was concluded by the seat's release, so it settles at once and the seat's
 /// owner is paid. A [`rq::RELEASED`] request waits for anyone to open its committed buffer to the
-/// end, until [`rq::OPEN_GRACE`] past its release end: then it settles unopened, the seat paid for
-/// its release, the prover fee back to the requester (no outcome was reached, and anyone, the
-/// prover included, could have opened it).
+/// end, until [`rq::OPEN_GRACE`] past its release end: then it settles unopened and pays nobody,
+/// both fees back to the requester and the bond to the prover. No outcome was computed, and the
+/// party paid for one always could have: the seat's release carries the first `Open`, anyone sends
+/// the rest, and nothing closes the buffer or the results account before settlement. So the seat,
+/// paid for every concluded outcome but those that pay nobody, opens what pays it; the prover what
+/// pays it.
 ///
 /// Every settlement logs the request's [`event::SETTLED`] event ([`request_event`]), its state and
 /// result code as settled.
@@ -1489,7 +1496,8 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
                 // window and the window counted from that slot.
                 expired = if r[rq::ENGINE] == ENGINE_AUTHENTICATED { rq::EXPIRED_SEAT_SILENT } else { rq::EXPIRED_UNRELEASED };
             }
-            // Released: anyone opens the committed buffer to its conclusion first, for a grace.
+            // Released: anyone opens the committed buffer to its conclusion first, for a grace;
+            // after it, unopened, nobody is paid (`payout` of RELEASED).
             rq::RELEASED => {
                 if slot <= release_end.saturating_add(rq::OPEN_GRACE) {
                     return Err(e(err::TOO_EARLY));

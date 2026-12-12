@@ -16,6 +16,14 @@ pub const EXTRACT_JSON: u8 = 1;
 /// valid JSON value, under every rule of [`EXTRACT_JSON`].
 pub const EXTRACT_EACH: u8 = 2;
 
+/// [`Query::whole`]: read the whole body before the value counts. A JSON query's value then counts
+/// only if the body is exactly one valid JSON value in which the path selects it once (a second
+/// occurrence is [`crate::Error::DuplicateTarget`] or [`crate::Error::DuplicateKeyOnPath`]); without
+/// it the value counts at its first occurrence, and nothing after it is parsed (the framing still
+/// is: the message must end where its `Content-Length` or its last chunk says, within `max_body`).
+/// A byte range reads the same either way.
+pub const WHOLE: u8 = 1;
+
 /// Output kind of a byte-range extraction.
 pub const TYPE_RAW: u8 = 0;
 /// A JSON string; the value is the raw bytes between the quotes, escapes left as written.
@@ -61,7 +69,7 @@ pub enum Seg<'a> {
 /// | 36 | 1 | `require_date` |
 /// | 37 | 1 | `ctype_len` |
 /// | 38 | 1 | `nseg` |
-/// | 39 | 1 | `reserved` (0) |
+/// | 39 | 1 | `whole` (0 or [`WHOLE`]) |
 /// | 40 | 6 | `seg_kind[6]` |
 /// | 46 | 6 | `seg_end[6]` (end offset of each key in `path`) |
 /// | 52 | 48 | `ctype` |
@@ -80,7 +88,10 @@ pub struct Query {
     pub require_date: u8,
     pub ctype_len: u8,
     pub nseg: u8,
-    pub reserved: u8,
+    /// [`WHOLE`]: the response's body is read to its end before the value counts. 0 (every query
+    /// a builder here makes): the value counts at its first occurrence, the rest of the body
+    /// counted but not parsed ([`crate::Extractor::skimming`]).
+    pub whole: u8,
     pub seg_kind: [u8; MAX_SEGS],
     pub seg_end: [u8; MAX_SEGS],
     pub ctype: [u8; MAX_CTYPE],
@@ -113,7 +124,7 @@ impl Query {
             require_date: 0,
             ctype_len: 0,
             nseg: 0,
-            reserved: 0,
+            whole: 0,
             seg_kind: [0; MAX_SEGS],
             seg_end: [0; MAX_SEGS],
             ctype: [0; MAX_CTYPE],
@@ -206,6 +217,13 @@ impl Query {
         Ok(q)
     }
 
+    /// The same query, read to the end of the body before its value counts ([`WHOLE`]).
+    #[must_use]
+    pub const fn read_whole(mut self) -> Query {
+        self.whole = WHOLE;
+        self
+    }
+
     /// The required media type prefix.
     pub fn content_type(&self) -> &[u8] {
         self.ctype.get(..usize::from(self.ctype_len)).unwrap_or(&[])
@@ -242,7 +260,7 @@ impl Query {
     pub fn validate(&self) -> Result<(), Error> {
         let bad = Err(Error::InvalidQuery);
         let ctl = usize::from(self.ctype_len);
-        if self.reserved != 0 || self.require_date > 1 || ctl == 0 || ctl > MAX_CTYPE {
+        if self.whole > WHOLE || self.require_date > 1 || ctl == 0 || ctl > MAX_CTYPE {
             return bad;
         }
         let (used, unused) = self.ctype.split_at_checked(ctl).ok_or(Error::InvalidQuery)?;
@@ -331,7 +349,7 @@ impl Query {
             w.put(&ix.to_le_bytes());
         }
         w.put(&self.range_len.to_le_bytes());
-        w.put(&[self.extract_kind, self.expected_type, self.require_date, self.ctype_len, self.nseg, self.reserved]);
+        w.put(&[self.extract_kind, self.expected_type, self.require_date, self.ctype_len, self.nseg, self.whole]);
         w.put(&self.seg_kind);
         w.put(&self.seg_end);
         w.put(&self.ctype);
@@ -353,7 +371,7 @@ impl Query {
         }
         q.range_len = u16::from_le_bytes(r.take());
         let [a, b, c, d, e, f] = r.take::<6>();
-        (q.extract_kind, q.expected_type, q.require_date, q.ctype_len, q.nseg, q.reserved) = (a, b, c, d, e, f);
+        (q.extract_kind, q.expected_type, q.require_date, q.ctype_len, q.nseg, q.whole) = (a, b, c, d, e, f);
         q.seg_kind = r.take();
         q.seg_end = r.take();
         q.ctype = r.take();

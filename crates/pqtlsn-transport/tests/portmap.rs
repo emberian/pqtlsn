@@ -28,11 +28,14 @@ fn logged(l: &Log, want: &str) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 enum Speaks {
     Pcp,
+    /// PCP, but a removal (lifetime 0) is logged and never answered.
+    PcpDeafToRemoval,
     NatPmp,
 }
 
 /// A router's PCP / NAT-PMP server on loopback: it grants `lifetime_s` at most, maps to
-/// `external`, and logs `map <proto> <internal> <external port> <lifetime>` (lifetime 0: a removal).
+/// `external`, and logs `map <proto> <internal> <external port> <lifetime>` (lifetime 0: a removal),
+/// with PCP's nonce in hex.
 fn router(speaks: Speaks, external: Ipv4Addr, lifetime_s: u32) -> (SocketAddr, Log) {
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     let at = s.local_addr().unwrap();
@@ -44,14 +47,18 @@ fn router(speaks: Speaks, external: Ipv4Addr, lifetime_s: u32) -> (SocketAddr, L
             let r = &b[..n];
             let reply = match (speaks, r[0]) {
                 (Speaks::NatPmp, 2) => vec![0, 0x80 | r[1], 0, 1, 0, 0, 0, 9],
-                (Speaks::Pcp, 2) if n == 60 && r[1] == 1 => {
+                (Speaks::Pcp | Speaks::PcpDeafToRemoval, 2) if n == 60 && r[1] == 1 => {
                     let requested = u32::from_be_bytes(r[4..8].try_into().unwrap());
                     let client = Ipv6Addr::from(<[u8; 16]>::try_from(&r[8..24]).unwrap());
                     let ok = client.to_ipv4_mapped().map(IpAddr::V4) == Some(from.ip());
                     let (internal, suggested) = (u16::from_be_bytes([r[40], r[41]]), u16::from_be_bytes([r[42], r[43]]));
                     let granted = requested.min(lifetime_s);
                     let proto = if r[36] == 17 { "udp" } else { "tcp" };
-                    l2.lock().unwrap().push(format!("map {proto} {internal} {suggested} {granted} nonce {:02x}", r[24]));
+                    let nonce: String = r[24..36].iter().map(|b| format!("{b:02x}")).collect();
+                    l2.lock().unwrap().push(format!("map {proto} {internal} {suggested} {granted} nonce {nonce}"));
+                    if granted == 0 && speaks == Speaks::PcpDeafToRemoval {
+                        continue;
+                    }
                     let mut o = vec![2, 0x81, 0, if ok { 0 } else { 12 }];
                     o.extend_from_slice(&granted.to_be_bytes());
                     o.extend_from_slice(&[0; 16]);
@@ -267,4 +274,114 @@ fn upnp_follows_no_answer_to_another_host() {
     let e = map(&Gateway { pmp: None, ssdp: Some(ssdp) }, Protocol::Tcp, HERE, 8443).unwrap_err();
     assert!(e.contains("another NAT"), "{e}");
     assert!(!lines(&log).iter().any(|x| x.starts_with("add")));
+}
+
+/// The router this process maps through when it runs as [`a_child_holding_a_mapping`].
+const CHILD_ROUTER: &str = "PQTLSN_PORTMAP_TEST_CHILD_ROUTER";
+
+/// Not a test of its own: run by the signal tests as a child process (this test binary, this test
+/// only, with [`CHILD_ROUTER`] set), it maps a port through that router, says so on stdout, and
+/// waits to be signalled. Without the variable it does nothing.
+#[test]
+fn a_child_holding_a_mapping() {
+    let Ok(at) = std::env::var(CHILD_ROUTER) else { return };
+    let lease = map(&Gateway { pmp: Some(at.parse().unwrap()), ssdp: None }, Protocol::Udp, HERE, 4433).unwrap();
+    // On a line of its own: libtest may have written the test's name without a newline.
+    println!("\nholding a mapping at {}", lease.external());
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+    // Not reached when a signal ends the process; a clean end would remove it by dropping.
+    drop(lease);
+}
+
+#[cfg(unix)]
+mod signals {
+    use super::*;
+    use std::io::BufRead;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Command, Stdio};
+
+    /// This test binary run as [`a_child_holding_a_mapping`] against the router at `at`, once it
+    /// holds its mapping.
+    fn holder(at: SocketAddr) -> Child {
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_child_holding_a_mapping", "--nocapture", "--test-threads", "1"])
+            .env(CHILD_ROUTER, at.to_string())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(c.stdout.take().unwrap());
+        for l in out.lines() {
+            if l.unwrap().starts_with("holding a mapping at ") {
+                return c;
+            }
+        }
+        panic!("the child ended without mapping: {:?}", c.wait());
+    }
+
+    fn signal(c: &Child, sig: i32) {
+        // By the PID of the child this test started.
+        assert_eq!(unsafe { libc::kill(i32::try_from(c.id()).unwrap(), sig) }, 0);
+    }
+
+    /// How the child ended, within `limit`; it is killed (by its PID) and the test fails if not.
+    fn ended(c: &mut Child, limit: Duration) -> std::process::ExitStatus {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if let Some(s) = c.try_wait().unwrap() {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = c.kill();
+        panic!("the child did not end within {limit:?}");
+    }
+
+    /// The nonce of the mapping the router logged first.
+    fn made(log: &Log) -> String {
+        let l = lines(log);
+        assert!(l.first().is_some_and(|m| m.starts_with("map udp 4433 4433 7200 nonce ")), "{l:?}");
+        l[0].rsplit(' ').next().unwrap().to_string()
+    }
+
+    /// A prover holding a mapping and ended by SIGTERM, SIGINT or SIGHUP asks the router to remove
+    /// it (PCP lifetime 0, under the mapping's own nonce) before it exits, and still dies of the
+    /// signal.
+    #[test]
+    fn a_signal_removes_the_mapping_before_exit() {
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let (at, log) = router(Speaks::Pcp, ip("203.0.113.7"), 7200);
+            let mut child = holder(at);
+            let nonce = made(&log);
+            signal(&child, sig);
+            assert_eq!(ended(&mut child, Duration::from_secs(5)).signal(), Some(sig));
+            assert!(lines(&log).contains(&format!("map udp 4433 4433 0 nonce {nonce}")), "signal {sig}: {:?}", lines(&log));
+        }
+    }
+
+    /// A router that does not answer the removal holds the exit up to `SIGNAL_CLEANUP` and no
+    /// longer; a second signal meanwhile ends the process at once.
+    #[test]
+    fn a_silent_router_delays_the_exit_a_bounded_time_and_a_second_signal_none() {
+        use pqtlsn_transport::portmap::SIGNAL_CLEANUP;
+        let (at, log) = router(Speaks::PcpDeafToRemoval, ip("203.0.113.7"), 7200);
+        let mut child = holder(at);
+        let nonce = made(&log);
+        let t = Instant::now();
+        signal(&child, libc::SIGTERM);
+        let s = ended(&mut child, SIGNAL_CLEANUP + Duration::from_secs(3));
+        assert_eq!(s.signal(), Some(libc::SIGTERM));
+        assert!(t.elapsed() >= SIGNAL_CLEANUP && t.elapsed() < SIGNAL_CLEANUP + Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(lines(&log).contains(&format!("map udp 4433 4433 0 nonce {nonce}")), "{:?}", lines(&log));
+
+        let (at, log) = router(Speaks::PcpDeafToRemoval, ip("203.0.113.7"), 7200);
+        let mut child = holder(at);
+        let nonce = made(&log);
+        signal(&child, libc::SIGTERM);
+        assert!(logged(&log, &format!("map udp 4433 4433 0 nonce {nonce}")), "the removal is under way: {:?}", lines(&log));
+        let t = Instant::now();
+        signal(&child, libc::SIGINT);
+        assert_eq!(ended(&mut child, Duration::from_secs(2)).signal(), Some(libc::SIGINT));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
 }

@@ -6,7 +6,7 @@
 // ../lib/lockfile.js, checked against the Rust client.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
+import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
 import { readLock, pathPackages, manifestName, advisorySummary, entriesDigest, postBatches, postRoom, accountLen as attestationLen, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
 import { decode, owned, b58encode, b58decode, b64decode, hex, eq, utf8, isAddress, acceptWire } from "../explorer/codec.js";
 import { artifactOf, sentryOf } from "../explorer/sentry.js";
@@ -68,6 +68,7 @@ async function main() {
   ix = new AttIx({ program: C.programs.lockfile, mint: C.mint, pda });
   await checkGenesis(C);
   await loadMint(C);
+  await loadSlotTime(C, L);
   $("seats").value = C.services.seat || "";
   $("osv").value = C.services.osvSentry || "";
   // At least a day of slots (counted at the fastest plausible slot: pqtlsn_sol_wire::timing::DAY_SLOTS).

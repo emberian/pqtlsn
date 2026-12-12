@@ -50,40 +50,35 @@ impl PBit {
     }
 }
 
-/// Width of the precomputed power table of [`Fold`].
+/// Terms per block of [`Fold`].
 const BLOCK: usize = 64;
 
-/// `sum_i x_i chi^i` (`i` from 1) over a stream of terms. Powers `chi^1 .. chi^64` are
-/// precomputed; each term costs one carry-less product into an unreduced block accumulator, and
-/// each block of 64 terms one reduction and one multiplication by `chi^(64 j)`.
+/// `sum_i x_i chi^i` (`i` from 1) over a stream of terms. A block of 64 terms is summed by
+/// Horner's rule ([`gf128::Horner`], carry-less multiply instructions where the CPU has them) and
+/// multiplied once by `chi^(64 j)` for block `j`.
 struct Fold {
-    powers: [u128; BLOCK],
+    terms: [u128; BLOCK],
+    horner: gf128::Horner,
     /// `chi^(64 j)` for the current block `j`.
     block_power: u128,
     chi64: u128,
     k: usize,
-    lo: u128,
-    hi: u128,
     total: u128,
 }
 
 impl Fold {
     fn new(chi: u128) -> Self {
-        let mut powers = [0u128; BLOCK];
-        let mut p = chi;
-        for x in &mut powers {
-            *x = p;
-            p = gf128::mul(p, chi);
+        let mut chi64 = chi;
+        for _ in 0..6 {
+            chi64 = gf128::mul(chi64, chi64);
         }
-        Self { chi64: powers[BLOCK - 1], powers, block_power: 1, k: 0, lo: 0, hi: 0, total: 0 }
+        Self { terms: [0; BLOCK], horner: gf128::Horner::new(chi), chi64, block_power: 1, k: 0, total: 0 }
     }
 
-    /// The power of the next term, `chi^(64 j + k + 1)` up to the block factor.
+    /// Add `x` to the current term, `chi^(64 j + k + 1)` up to the block factor.
     #[inline(always)]
     fn add(&mut self, x: u128) {
-        let (l, h) = gf128::clmul(x, self.powers[self.k]);
-        self.lo ^= l;
-        self.hi ^= h;
+        self.terms[self.k] ^= x;
     }
 
     /// Advance to the next term.
@@ -97,10 +92,13 @@ impl Fold {
         }
     }
 
+    /// `total += block_power * sum_k terms[k] chi^(k + 1)`; the terms restart at zero.
     fn flush(&mut self) {
-        self.total ^= gf128::mul(gf128::reduce(self.lo, self.hi), self.block_power);
-        self.lo = 0;
-        self.hi = 0;
+        for x in self.terms.iter().rev() {
+            self.horner.absorb(*x);
+        }
+        self.total ^= gf128::mul(self.horner.take(), self.block_power);
+        self.terms = [0; BLOCK];
     }
 
     fn value(mut self) -> u128 {

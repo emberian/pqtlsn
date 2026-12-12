@@ -80,3 +80,5 @@ solana-transaction-error = "~3.4.0"
 pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
 pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 pqtlsn-test-support = { path = "../../crates/pqtlsn-test-support" }
+# `tests/releases.rs`: launch endorsements signed again under a throwaway RSA key (its BigUint), as pqtlsn-tls takes it.
+rsa = { version = "0.9", default-features = false, features = ["u64_digit"] }

@@ -150,6 +150,71 @@ impl GcmRecordOpen {
         }
     }
 
+    /// Authenticate the next `ct.len()` ciphertext bytes without decrypting them: afterwards the
+    /// state is the one [`Self::update`] of the same bytes leaves (the keystream block of a piece
+    /// that ends inside one is made, so the next `update` continues from it).
+    pub fn absorb(&mut self, k: &GcmKey, ct: &[u8]) {
+        self.ct_len = self.ct_len.wrapping_add(ct.len() as u64);
+        let mut ct = ct;
+        let pos = (self.pos & 15) as usize;
+        if pos != 0 {
+            let take = core::cmp::min(16 - pos, ct.len());
+            let (c, rest) = ct.split_at(take);
+            self.buf[pos..pos + take].copy_from_slice(c);
+            ct = rest;
+            if pos + take == 16 {
+                self.absorb_buf(k);
+            } else {
+                self.pos = (pos + take) as u32;
+            }
+        }
+        if self.pos == 0 {
+            while let Some((c, rest)) = ct.split_first_chunk::<16>() {
+                let (c0, c1) = words(c);
+                let (y0, y1) = k.g.mul(self.y[0] ^ c0.swap_bytes(), self.y[1] ^ c1.swap_bytes());
+                self.y = [y0, y1];
+                ct = rest;
+            }
+            if !ct.is_empty() {
+                self.buf[..ct.len()].copy_from_slice(ct);
+                self.pos = ct.len() as u32;
+            }
+        }
+        // Keystream blocks are numbered from 2; `counter` is the next one to make, and a block
+        // part-used has its keystream in `ks`.
+        let done = (self.ct_len / 16) as u32;
+        self.counter = done.wrapping_add(2);
+        if self.pos != 0 {
+            let (k0, k1) = self.ctr.block(&k.rk, self.counter);
+            self.counter = self.counter.wrapping_add(1);
+            self.ks[..8].copy_from_slice(&k0.to_le_bytes());
+            self.ks[8..].copy_from_slice(&k1.to_le_bytes());
+        }
+    }
+
+    /// Decrypt `ct`, the record's ciphertext from byte `at` on, into `out[..ct.len()]`, leaving
+    /// the state as it is: nothing is authenticated (the record's tag, at its end, says whether
+    /// these bytes count). Returns `false` (and does nothing) if `out` is shorter than `ct`.
+    #[must_use]
+    pub fn peek(&self, k: &GcmKey, at: u64, ct: &[u8], out: &mut [u8]) -> bool {
+        if out.len() < ct.len() {
+            return false;
+        }
+        let mut ks = [0u8; 16];
+        let mut made = u64::MAX;
+        for (i, (o, c)) in out.iter_mut().zip(ct.iter()).enumerate() {
+            let p = at.wrapping_add(i as u64);
+            if p / 16 != made {
+                made = p / 16;
+                let (k0, k1) = self.ctr.block(&k.rk, (made as u32).wrapping_add(2));
+                ks[..8].copy_from_slice(&k0.to_le_bytes());
+                ks[8..].copy_from_slice(&k1.to_le_bytes());
+            }
+            *o = c ^ ks[(p % 16) as usize];
+        }
+        true
+    }
+
     #[inline(always)]
     fn absorb_buf(&mut self, k: &GcmKey) {
         let (c0, c1) = words(&self.buf);

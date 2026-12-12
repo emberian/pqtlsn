@@ -51,6 +51,11 @@ pub trait Keeper {
     fn instead_of_failed(&mut self) -> Option<Self::Entry> {
         None
     }
+    /// Wait up to `d` before the next round. A keeper that a subscription tells of new work (a
+    /// pool prover, of a request opened) ends the wait when it comes; the default waits it all.
+    fn idle(&mut self, d: Duration, _out: &Out) {
+        std::thread::sleep(d);
+    }
 }
 
 /// Run `k` for `a.rounds` rounds (or until stopped, or until idle where the keeper says so). A
@@ -133,7 +138,7 @@ pub fn run<K: Keeper>(k: &mut K, a: &KeepArgs, out: &mut Out) -> Res<()> {
             return Ok(());
         }
         if let Some(rest) = every.checked_sub(start.elapsed()) {
-            std::thread::sleep(rest);
+            k.idle(rest, out);
         }
     }
 }

@@ -1,4 +1,8 @@
-//! X25519 (RFC 7748) and the Montgomery ladder on Curve25519, `v^2 = u^3 + 486662 u^2 + u`.
+//! X25519 (RFC 7748) from `curve25519-dalek`, and the projective Montgomery ladder on Curve25519,
+//! `v^2 = u^3 + 486662 u^2 + u`, whose `(X:Z)` pairs [`crate::wei25519`] recovers `y` from (the
+//! crate keeps its ladder internal).
+
+use curve25519_dalek::montgomery::MontgomeryPoint;
 
 use crate::field::Fe25519;
 use zeroize::Zeroize;
@@ -58,28 +62,16 @@ fn cswap(choice: bool, a: &mut Fe25519, b: &mut Fe25519) {
     *b = nb;
 }
 
-/// RFC 7748 X25519: the scalar is clamped and the top bit of `u` is ignored.
+/// RFC 7748 X25519: the scalar is clamped and the top bit of `u` is ignored (`curve25519-dalek`).
 #[must_use]
 pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
-    let mut k = *scalar;
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
-    let mut ub = *u;
-    ub[31] &= 127;
-    let ((mut x2, mut z2), (mut x3, mut z3)) = ladder(&k, &Fe25519::from_bytes_le(&ub));
-    let out = x2.mul(&z2.invert()).to_bytes_le();
-    k.zeroize();
-    for t in [&mut x2, &mut z2, &mut x3, &mut z3] {
-        t.zeroize();
-    }
-    out
+    MontgomeryPoint(*u).mul_clamped(*scalar).to_bytes()
 }
 
 /// X25519 with the base point `u = 9`.
 #[must_use]
 pub fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
-    x25519(scalar, &BASEPOINT_U)
+    MontgomeryPoint::mul_base_clamped(*scalar).to_bytes()
 }
 
 #[cfg(test)]
@@ -152,5 +144,62 @@ mod tests {
         let (zero, one) = ladder(&scalar(0), &u);
         assert!(zero.1.is_zero());
         assert_eq!(affine(one), u);
+    }
+
+    /// The hand-written X25519 over [`ladder`] that `curve25519-dalek` replaced, kept only until the
+    /// differential test below has run.
+    mod hand {
+        use super::super::*;
+        use zeroize::Zeroize;
+
+        /// RFC 7748 X25519: the scalar is clamped and the top bit of `u` is ignored.
+        #[must_use]
+        pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+            let mut k = *scalar;
+            k[0] &= 248;
+            k[31] &= 127;
+            k[31] |= 64;
+            let mut ub = *u;
+            ub[31] &= 127;
+            let ((mut x2, mut z2), (mut x3, mut z3)) = ladder(&k, &Fe25519::from_bytes_le(&ub));
+            let out = x2.mul(&z2.invert()).to_bytes_le();
+            k.zeroize();
+            for t in [&mut x2, &mut z2, &mut x3, &mut z3] {
+                t.zeroize();
+            }
+            out
+        }
+
+        /// X25519 with the base point `u = 9`.
+        #[must_use]
+        pub fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
+            x25519(scalar, &BASEPOINT_U)
+        }
+    }
+
+    /// `curve25519-dalek` against the replaced X25519: random scalars against random 32-byte `u`
+    /// (top bit set half the time, so masking is exercised; values at and above `p`; the small-order
+    /// points), and the base-point form.
+    #[test]
+    fn differential_against_the_replaced_implementation() {
+        let mut prg = crate::rng::Prg::new(&[0x25; 32], 19);
+        let mut us: Vec<[u8; 32]> = (0..3000).map(|_| prg.bytes(32).try_into().unwrap()).collect();
+        let mut p = [0xffu8; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+        for d in 0..20u8 {
+            let mut v = p;
+            v[0] = v[0].wrapping_add(d);
+            us.push(v);
+        }
+        for small in [0u64, 1] {
+            us.push(Fe25519::from_u64(small).to_bytes_le());
+        }
+        us.push(Fe25519::from_u64(1).neg().to_bytes_le());
+        for u in &us {
+            let k: [u8; 32] = prg.bytes(32).try_into().unwrap();
+            assert_eq!(x25519(&k, u), hand::x25519(&k, u), "{}", hex(u));
+            assert_eq!(x25519_base(&k), hand::x25519(&k, &BASEPOINT_U));
+        }
     }
 }

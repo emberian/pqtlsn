@@ -806,7 +806,7 @@ impl World {
             if self.state(req) != rq::RELEASED {
                 return;
             }
-            let ixn = self.open_ix(req, ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 1));
+            let ixn = self.open_ix(req, ix::open_budget(self.data(req)[rq::SUITE], 1));
             self.send(&[ixn], &[]).unwrap();
         }
         panic!("open did not conclude");
@@ -3453,6 +3453,81 @@ fn aes128_gcm_opens_within_the_cap_and_is_measured() {
     eprintln!("{}", rows.join("\n"));
 }
 
+/// The early exit (`OpenState::open`): a 16.5 kB response whose value is in its first kB, read with
+/// one and with eight queries under both suites, against the same bytes with the value at the end
+/// (`body_of`: every byte read, as before the early exit). At the client's budget
+/// (`ix::open_budget`) the value-first response takes fewer `Open`s and fewer units, every `Open`
+/// stays under the 1.4M cap, and the value and outcome are the same as for the value-last one.
+/// Then the units an only-authenticated byte costs: one `Open` of a value-first response of 8.5 kB
+/// against one of 16.5 kB, the difference over the bytes between, which `ix::absorb_cu` must not be
+/// below (the budget charges such a byte that much). Prints the table.
+#[test]
+fn an_early_value_opens_in_fewer_transactions_and_is_measured() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    // `data.price` first, then the filler: the value ends within the first 60 bytes of the body.
+    let value_first = |n: usize| {
+        let mut s = String::from("{\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421},\"meta\":{\"note\":\"");
+        while s.len() + 10 < n {
+            s.push_str("filler ");
+        }
+        s.push_str("\"}}");
+        http(&s)
+    };
+    let mut nonce = 690u64;
+    let mut serve = |w: &mut World, suite: u16, n: usize, body: &[u8]| -> Address {
+        nonce += 1;
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, ..w.terms(nonce) }).unwrap();
+        let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records_in(suite, s, body, 0)), suite);
+        w.serve(0, &me, &req, &s, false).unwrap();
+        w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        req
+    };
+    let mut rows = Vec::new();
+    for suite in [0x1303u16, 0x1301] {
+        for n in [1usize, 8] {
+            let budget = ix::open_budget(suite as u8, n);
+            let mut runs = Vec::new();
+            for (what, body) in [("value last", http(&body_of(16_500))), ("value first", value_first(16_500))] {
+                let req = serve(&mut w, suite, n, &body);
+                let (mut txs, mut total, mut top) = (0usize, 0u64, 0u64);
+                while w.state(&req) == rq::RELEASED {
+                    let cu = w.send(&[w.open_ix(&req, budget)], &[]).unwrap();
+                    (txs, total, top) = (txs + 1, total + cu, top.max(cu));
+                    assert!(txs < 64);
+                }
+                let d = w.data(&req);
+                assert_eq!(d[rq::STATE], rq::FULFILLED, "{what}, suite {suite:#x}, {n} queries");
+                assert_eq!(&d[rq::RESULT_VALUE..rq::RESULT_VALUE + 6], b"0.0421");
+                assert!(top <= 1_400_000, "{what}, suite {suite:#x}, {n} queries: {top} CU at the client's budget {budget}");
+                // The value first: a first match; the value last: a value the query had only at
+                // the body's last bytes (`}}`, skimmed), a first match too, with nothing skipped.
+                assert_eq!(d[rq::FIRST_MATCH], 1, "{what}");
+                runs.push((what, body.len(), txs, total, top));
+            }
+            assert!(runs[1].2 < runs[0].2 && runs[1].3 * 3 < runs[0].3, "suite {suite:#x}, {n} queries: the early exit saves: {runs:?}");
+            // The units of an only-authenticated byte: one `Open` of each length, the value first.
+            let one = |w: &mut World, len: usize| {
+                let req = serve(w, suite, n, &value_first(len));
+                let cu = w.send(&[w.open_ix(&req, u32::MAX)], &[]).unwrap();
+                assert_eq!(w.state(&req), rq::FULFILLED, "one Open of a value-first response of {len} B concludes");
+                cu
+            };
+            let (short, long) = (one(&mut w, 8_500), one(&mut w, 16_500));
+            let absorb = (long - short) as f64 / 8_000.0;
+            assert!(
+                f64::from(ix::absorb_cu(suite as u8)) >= absorb,
+                "suite {suite:#x}, {n} queries: {absorb:.1} CU an authenticated byte above ix::absorb_cu"
+            );
+            rows.push(format!(
+                "suite {suite:#06x}, {n} queries, 16.5 kB at ix::open_budget = {budget} B: (case, bytes, Opens, CU in all, most CU) {runs:?}; an authenticated byte {absorb:.1} CU (one Open: 8.5 kB {short}, 16.5 kB {long})"
+            ));
+        }
+    }
+    eprintln!("{}", rows.join("\n"));
+}
+
 /// Review F10: the opener's per-record cost against the budget. A response cut into 1- and 2-byte
 /// application-data records, as many as the record limit allows (256), read with eight queries,
 /// under both suites: every `Open` at the client's budget (`ix::open_budget`) stays under the
@@ -3561,29 +3636,55 @@ fn a_record_s_open_cost_is_measured() {
     eprintln!("{}", rows.join("\n"));
 }
 
-/// A pool request is never committed under AES-128-GCM (`policy::Rule::PoolSuite`: `err::POLICY`),
-/// nor any request under AES-256-GCM (`ChainSuite`: `err::STATEMENT`): `Commit` checks the
-/// statement's suite as the seat checked the session's at its hello. The controls: the pool request
-/// under ChaCha20-Poly1305, a self-proving request under AES-128-GCM, answered.
+/// A pool request is committed under AES-128-GCM as under ChaCha20-Poly1305, checked or not (the
+/// response check reads both suites, `table::Rule::CheckProfile`); no request under AES-256-GCM
+/// (`ChainSuite`: `err::STATEMENT`): `Commit` checks the statement's suite as the seat checked the
+/// session's at its hello. Under the check (tags and the close), an honest AES-128-GCM stream through
+/// its `close_notify` is FULFILLED, both workers paid and the bond back; the same stream with one GHASH
+/// tag bit flipped in its first record is the commit rule's BAD_TAG there, FAULTED, the prover fee
+/// and the bond to the requester; unchecked, a pool request under AES-128-GCM is answered. The
+/// control: a self-proving request under AES-128-GCM, answered; AES-256-GCM refused for it.
 #[test]
-fn commit_refuses_aes_for_a_pool_request_and_aes_256_for_any() {
+fn commit_takes_aes_128_for_a_pool_request_and_refuses_aes_256_for_any() {
+    use pqtlsn_wire::check::BAD_TAG;
     let mut w = World::new(1);
     let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
     let pk = p.pubkey();
     let small = http("{\"data\":{\"price\":42}}");
-    let req = w.create(&w.terms(660)).unwrap();
-    let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 66, |s| records_in(0x1301, s, &small, 0)), 0x1301);
-    assert_eq!(code(w.serve(0, &p, &req, &s, true)), err::POLICY, "a pool request under AES-128-GCM");
-    assert_eq!(w.state(&req), rq::OPEN);
-    let req = w.create(&w.terms(661)).unwrap();
-    let s = w.honest(&req, &pk, &a, 67, false);
-    w.serve(0, &p, &req, &s, true).unwrap();
+    let closed = |s: &[u8; 32]| {
+        let mut r = records_in(0x1301, s, &small, 0);
+        r.push(seal_inner(0x1301, s, r.len() as u64, &[1, 0, 21]));
+        r
+    };
+    let req = w.create(&Terms { check: CHECKED_CLOSE, ..w.terms(660) }).unwrap();
+    let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 66, closed), 0x1301);
+    w.serve_and_open(&p, &req, &s);
+    assert_eq!(w.data(&req)[rq::SUITE], rq::SUITE_AES_128_GCM, "Commit records the statement's suite");
+    assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::FULFILLED, 0), "a checked pool request under AES-128-GCM");
+    assert_eq!(w.settle_books(&req, &a, &pk), [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
+    let req = w.create(&Terms { check: CHECKED_CLOSE, ..w.terms(661) }).unwrap();
+    let flipped = |s: &[u8; 32]| {
+        let mut r = closed(s);
+        let n = r[0].len();
+        r[0][n - 1] ^= 0x80;
+        r
+    };
+    let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 67, flipped), 0x1301);
+    w.serve_and_open(&p, &req, &s);
+    assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::FAULTED, BAD_TAG), "a committed record whose GHASH tag fails");
+    assert_eq!(w.settle_books(&req, &a, &pk), [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT]);
+    let req = w.create(&w.terms(662)).unwrap();
+    let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 68, |s| records_in(0x1301, s, &small, 0)), 0x1301);
+    w.serve(0, &p, &req, &s, false).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    assert_eq!(w.state(&req), rq::FULFILLED, "an unchecked pool request under AES-128-GCM");
     let me = w.requester.insecure_clone();
-    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(662) }).unwrap();
-    let s = w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 68, |s| records_in(0x1301, s, &small, 0));
-    assert_eq!(code(w.serve(0, &me, &req, &under_suite(s.clone(), 0x1302), false)), err::STATEMENT, "AES-256-GCM, which the program does not open");
     let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(663) }).unwrap();
-    let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 69, |s| records_in(0x1301, s, &small, 0)), 0x1301);
+    let s = w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 69, |s| records_in(0x1301, s, &small, 0));
+    assert_eq!(code(w.serve(0, &me, &req, &under_suite(s.clone(), 0x1302), false)), err::STATEMENT, "AES-256-GCM, which the program does not open");
+    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(664) }).unwrap();
+    let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 70, |s| records_in(0x1301, s, &small, 0)), 0x1301);
     w.serve(0, &me, &req, &s, false).unwrap();
     w.release(&req, &a, &s.masked(), &s.token).unwrap();
     w.open(&req);

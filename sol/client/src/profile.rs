@@ -172,14 +172,21 @@ pub struct Seat {
     #[serde(default = "seat_per_response_kb", skip_serializing_if = "is_seat_per_response_kb")]
     pub min_fee_per_response_kb: u64,
     /// Added for each record the declared response limit allows beyond the allowance, with the
-    /// check or without: opening it on-chain (the stock seat's is 0: the `Open`s after its release
-    /// are the prover's).
+    /// check or without: opening it on-chain (the seat may have to open the whole response itself:
+    /// a released request nobody opens pays nobody).
     #[serde(default = "seat_per_opened_record", skip_serializing_if = "is_seat_per_opened_record")]
     pub min_fee_per_opened_record: u64,
     /// Added for each query after the first, for each started KiB an `Open` budgets for the
-    /// request (`pqtlsn_sol_wire::fees::Asked::open_kib`; the stock seat's is 0).
+    /// request (`pqtlsn_sol_wire::fees::Asked::open_kib`).
     #[serde(default = "seat_per_query_kb", skip_serializing_if = "is_seat_per_query_kb")]
     pub min_fee_per_query_kb: u64,
+    /// The most SOL (lamports) `seat run` spends opening one released request to its conclusion
+    /// when nobody else has (an unopened release pays the seat nothing,
+    /// `crate::finish::open_cost` prices the rest before it starts): the default,
+    /// [`crate::finish::SEAT_OPEN_LAMPORTS`], covers the largest request the program admits at
+    /// the mainnet image's priority fee; 0 never opens.
+    #[serde(default = "seat_open_lamports", skip_serializing_if = "is_seat_open_lamports")]
+    pub open_lamports: u64,
     /// The notary daemon's configuration for `seat run` (the same type `pqtlsn notary serve
     /// --config` reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +219,7 @@ impl Default for Seat {
             min_fee_per_response_kb: Floors::SEAT.per_response_kb,
             min_fee_per_opened_record: Floors::SEAT.per_opened_record,
             min_fee_per_query_kb: Floors::SEAT.per_query_kb,
+            open_lamports: seat_open_lamports(),
             serve: None,
             prover_accounts: BTreeMap::new(),
             attested: None,
@@ -313,6 +321,13 @@ const fn seat_per_query_kb() -> u64 {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_seat_per_query_kb(v: &u64) -> bool {
     *v == Floors::SEAT.per_query_kb
+}
+const fn seat_open_lamports() -> u64 {
+    crate::finish::SEAT_OPEN_LAMPORTS
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_open_lamports(v: &u64) -> bool {
+    *v == crate::finish::SEAT_OPEN_LAMPORTS
 }
 const fn prover_per_opened_record() -> u64 {
     Floors::PROVER.per_opened_record
@@ -677,7 +692,7 @@ const fn default_direct_wait_s() -> u64 {
 }
 
 /// The default `max_bond`: the bond (a seat fee and its 5% builders' share) of a stock seat's floor
-/// for the longest checked template with the default limits (377.79 DREGG), so the stock daemon
+/// for the longest checked template with the default limits (378.84 DREGG), so the stock daemon
 /// serves every such request a client prices for stock seats; an honest prover's bond comes back
 /// on every outcome but FAULTED.
 const fn default_max_bond() -> u64 {

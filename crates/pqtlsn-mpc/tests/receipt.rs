@@ -14,7 +14,7 @@ use pqtlsn_mpc::clear::ClearEngine;
 use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::notarize::Notarized;
 use pqtlsn_mpc::quorum::{sats_commitment, signed_message, Part, SeatSignature};
-use pqtlsn_mpc::receipt::{Attested, Hellos, Receipt};
+use pqtlsn_mpc::receipt::{Attested, Check, Hellos, Receipt};
 use pqtlsn_mpc::session::Engine;
 use pqtlsn_tls::http::Completeness;
 use pqtlsn_wire::statement::{Kind, NotaryPosition, Release, MLDSA_CONTEXT};
@@ -288,12 +288,12 @@ fn a_deferred_receipt_opens_only_records_bound_by_the_applications_commitment() 
     let v = r.verify().unwrap();
     assert!(!v.response_bound && v.response_plaintext.is_none(), "unbound: nothing opened");
     assert_eq!(v.statement.pad_commit(), Some([0x9d; 32]));
-    let v = r.verify_committed(sealed).unwrap();
+    let v = r.verify_committed(sealed, Check::Off).unwrap();
     assert!(v.response_bound);
     assert!(v.response_plaintext.unwrap().ends_with(RESPONSE.split(|b| *b == b'\n').next_back().unwrap()));
     // The record tree's root is not the application's commitment.
     let tree = response_commitment(&pqtlsn_mpc::clear::CLEAR_SID, &r.response_records).unwrap();
-    assert!(r.verify_committed(tree).is_err(), "the record tree is not the commitment");
+    assert!(r.verify_committed(tree, Check::Off).is_err(), "the record tree is not the commitment");
     // Records anyone holding the secret seals: refused against the application's commitment, opened by
     // nothing without it.
     let sats = r.disclosed_sats.clone().unwrap();
@@ -305,7 +305,7 @@ fn a_deferred_receipt_opens_only_records_bound_by_the_applications_commitment() 
     rec.extend(pqtlsn_crypto::aead::chacha20_poly1305_seal(&key.try_into().unwrap(), &pqtlsn_crypto::tls13::record_nonce(&iv, 0), &header, &inner));
     let mut forged = r.clone();
     forged.response_records = vec![rec];
-    assert!(forged.verify_committed(sealed).is_err(), "not the sealed records");
+    assert!(forged.verify_committed(sealed, Check::Off).is_err(), "not the sealed records");
     let v = forged.verify().unwrap();
     assert!(!v.response_bound && v.response_plaintext.is_none(), "the forged plaintext is never returned");
 }

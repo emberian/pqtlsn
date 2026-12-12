@@ -70,6 +70,141 @@ pub fn inner_product(a: &[u128], b: &[u128]) -> u128 {
     reduce(lo, hi)
 }
 
+/// `x^-1`: `x (x^127 + x^6 + x + 1) = x^128 + x^7 + x^2 + x = 1`.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+const X_INV: u128 = (1 << 127) | (1 << 6) | (1 << 1) | 1;
+
+/// `b x^-1`, without a branch on `b`.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn div_x(b: u128) -> u128 {
+    (b >> 1) ^ (X_INV & 0u128.wrapping_sub(b & 1))
+}
+
+/// Horner's rule over a stream: `acc <- (acc + x) chi` per absorbed `x`, so after `x_1 .. x_n`
+/// the value is `sum_j x_j chi^(n - j + 1)`.
+///
+/// On x86, x86_64 and aarch64 this is POLYVAL (RFC 8452) from RustCrypto's `polyval`, which runs
+/// CLMUL / PMULL when the CPU has them and its constant-time portable multiply otherwise.
+/// POLYVAL's field is this one with the bits of every element reversed: for `a' = rev(a) =
+/// x^127 a(1/x)` the modulus becomes its reciprocal `x^128 + x^127 + x^126 + x^121 + 1`, and
+/// `(a b)' = a' b' x^-127`. POLYVAL's product is `dot(a', b') = a' b' x^-128`, so `(a b)' =
+/// dot(a', (b x^-1)')`: the key is `rev(chi x^-1)`, each block `rev(x)` (little-endian bytes,
+/// POLYVAL's order), and the hash `rev(acc)`. Elsewhere it is [`mul`] one term at a time.
+#[derive(Debug)]
+pub struct Horner(imp::Horner);
+
+impl Horner {
+    /// An empty accumulator with multiplier `chi`.
+    #[must_use]
+    pub fn new(chi: u128) -> Self {
+        Self(imp::Horner::new(chi))
+    }
+
+    /// `acc <- (acc + x) chi`.
+    #[inline]
+    pub fn absorb(&mut self, x: u128) {
+        self.0.absorb(x);
+    }
+
+    /// The accumulated value; the accumulator restarts from zero with the same `chi`.
+    #[must_use]
+    pub fn take(&mut self) -> u128 {
+        self.0.take()
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+mod imp {
+    use polyval::universal_hash::{UhfBackend, UniversalHash as _};
+    use polyval::{Block, ParBlocks, Polyval};
+    use zeroize::Zeroize;
+
+    fn block(x: u128) -> Block {
+        x.reverse_bits().to_le_bytes().into()
+    }
+
+    /// POLYVAL keyed with `rev(chi x^-1)`; up to four reversed blocks wait for one aggregated
+    /// four-block step.
+    pub(super) struct Horner {
+        state: Polyval,
+        pending: [u128; 4],
+        n: usize,
+    }
+
+    impl core::fmt::Debug for Horner {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Horner").finish_non_exhaustive()
+        }
+    }
+
+    impl Horner {
+        pub(super) fn new(chi: u128) -> Self {
+            Self { state: Polyval::new(&block(super::div_x(chi))), pending: [0; 4], n: 0 }
+        }
+
+        #[inline]
+        pub(super) fn absorb(&mut self, x: u128) {
+            self.pending[self.n] = x;
+            self.n += 1;
+            if self.n == 4 {
+                let blocks: ParBlocks = self.pending.map(block).into();
+                self.state.proc_par_blocks(&blocks);
+                self.n = 0;
+            }
+        }
+
+        pub(super) fn take(&mut self) -> u128 {
+            for x in &self.pending[..self.n] {
+                self.state.proc_block(&block(*x));
+            }
+            self.n = 0;
+            let tag: [u8; 16] = self.state.finalize_reset().into();
+            u128::from_le_bytes(tag).reverse_bits()
+        }
+    }
+
+    impl Drop for Horner {
+        fn drop(&mut self) {
+            self.pending.zeroize();
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+mod imp {
+    #[derive(Debug)]
+    pub(super) struct Horner {
+        chi: u128,
+        acc: u128,
+    }
+
+    impl Horner {
+        pub(super) fn new(chi: u128) -> Self {
+            Self { chi, acc: 0 }
+        }
+
+        #[inline]
+        pub(super) fn absorb(&mut self, x: u128) {
+            self.acc = super::mul(self.acc ^ x, self.chi);
+        }
+
+        pub(super) fn take(&mut self) -> u128 {
+            core::mem::take(&mut self.acc)
+        }
+    }
+}
+
+/// `sum_g chi^(g + 1) v[g]`: [`Horner`] over `v` from its last element.
+#[must_use]
+pub fn powers_dot(v: &[u128], chi: u128) -> u128 {
+    let mut h = Horner::new(chi);
+    for x in v.iter().rev() {
+        h.absorb(*x);
+    }
+    h.take()
+}
+
 /// GHASH multiplication: the operands are big-endian blocks whose most significant bit is the
 /// coefficient of `x^0` (NIST SP 800-38D).
 #[inline]
@@ -106,6 +241,63 @@ mod tests {
         assert_eq!(mul(u128::MAX, u128::MAX), slow(u128::MAX, u128::MAX));
         assert_eq!(mul(1, y), y);
         assert_eq!(inner_product(&[x, y, 7], &[y, x, 9]), slow(7, 9));
+    }
+
+    /// xorshift128+ over two words: test inputs only.
+    fn rng(s: &mut (u64, u64)) -> u128 {
+        let mut word = || {
+            let (mut a, b) = *s;
+            a ^= a << 23;
+            a ^= a >> 17;
+            a ^= b ^ (b >> 26);
+            *s = (b, a);
+            a.wrapping_add(b)
+        };
+        (u128::from(word()) << 64) | u128::from(word())
+    }
+
+    const EDGES: [u128; 10] = [0, 1, 2, 3, 1 << 127, 1 << 64, (1 << 64) - 1, u128::MAX, X_INV, 0x87];
+
+    /// One absorbed term is one product: the bit-reversal mapping onto POLYVAL (and the `x^-1`
+    /// in its key) against the portable multiply, on edge and random operands.
+    #[test]
+    fn horner_single_term_is_mul() {
+        let mut s = (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9);
+        let mut pairs: Vec<(u128, u128)> = EDGES.iter().flat_map(|a| EDGES.iter().map(move |b| (*a, *b))).collect();
+        pairs.extend((0..100_000).map(|_| (rng(&mut s), rng(&mut s))));
+        pairs.extend((0..128).flat_map(|i| (0..128).step_by(9).map(move |j| (1u128 << i, 1u128 << j))));
+        for (a, b) in pairs {
+            let mut h = Horner::new(b);
+            h.absorb(a);
+            assert_eq!(h.take(), mul(a, b), "{a:#x} * {b:#x}");
+        }
+        assert_eq!(div_x(1), X_INV);
+        assert_eq!(mul(div_x(0x1234_5678), 2), 0x1234_5678);
+    }
+
+    /// Streams of every length around the four-block step, `take` restarting the accumulator,
+    /// and [`powers_dot`] against one power at a time.
+    #[test]
+    fn horner_streams_match_one_term_at_a_time() {
+        let mut s = (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+        let chis: Vec<u128> = EDGES.into_iter().chain((0..6).map(|_| rng(&mut s))).collect();
+        for chi in chis {
+            let mut h = Horner::new(chi);
+            for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 64, 65, 257] {
+                let v: Vec<u128> = (0..n).map(|i| if i % 5 == 0 { EDGES[i % EDGES.len()] } else { rng(&mut s) }).collect();
+                let want = v.iter().fold(0u128, |acc, x| slow(acc ^ x, chi));
+                for x in &v {
+                    h.absorb(*x);
+                }
+                assert_eq!(h.take(), want, "n = {n}, chi = {chi:#x}");
+                let (mut direct, mut p) = (0u128, chi);
+                for x in &v {
+                    direct ^= slow(*x, p);
+                    p = slow(p, chi);
+                }
+                assert_eq!(powers_dot(&v, chi), direct, "n = {n}, chi = {chi:#x}");
+            }
+        }
     }
 
     #[test]

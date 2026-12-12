@@ -148,6 +148,42 @@ impl Splitter {
         }
     }
 
+    /// Body bytes the current run of body data still holds (the rest of a `Content-Length` body or
+    /// of a chunk), when the splitter is in one; `None` otherwise.
+    pub fn in_body_data(&self) -> Option<u64> {
+        (self.err == 0 && matches!(self.phase, P_BODY_CL | P_CHUNK_DATA)).then_some(self.remaining)
+    }
+
+    /// Take the next `n` bytes of the stream without seeing them, where nothing of them but their
+    /// count decides anything: inside a run of body data ([`Splitter::in_body_data`] at least
+    /// `n`), as [`Splitter::feed`] counts them, `Ok(true)` when the message ends with the last of
+    /// them; after [`Splitter::stop`], [`Error::TrailingBytes`] as `feed` of any byte. Anything else
+    /// is [`Error::CorruptState`], recorded; an error already recorded is returned.
+    pub fn skip(&mut self, n: u64) -> Result<bool, Error> {
+        if let Some(e) = self.error() {
+            return Err(e);
+        }
+        if n == 0 {
+            return self.fail(Error::CorruptState);
+        }
+        match self.phase {
+            P_STOPPED => self.fail(Error::TrailingBytes),
+            P_BODY_CL | P_CHUNK_DATA if n <= self.remaining => {
+                self.remaining = self.remaining.wrapping_sub(n);
+                if self.remaining != 0 {
+                    return Ok(false);
+                }
+                if self.phase == P_BODY_CL {
+                    self.end_message(0);
+                    return Ok(true);
+                }
+                self.phase = P_CHUNK_DATA_CR;
+                Ok(false)
+            }
+            _ => self.fail(Error::CorruptState),
+        }
+    }
+
     fn fail<T>(&mut self, e: Error) -> Result<T, Error> {
         self.err = e.code();
         Err(e)

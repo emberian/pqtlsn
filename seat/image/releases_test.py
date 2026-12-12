@@ -9,6 +9,7 @@ Tampering happens on copies in a temporary directory. No dependencies beyond Pyt
 import base64
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -239,7 +240,7 @@ class Platforms(Tree):
     def test_launch_endorsement_of_another_firmware(self):
         p = self.platform(self.NAME)
         p["evidence"]["launch_endorsement"] = "gcp-2026-12-12/tdvf-8fd75eca.binarypb"
-        self.assertRefused(self.only(platforms=[p]), "does not name the MRTD")
+        self.assertRefused(self.only(platforms=[p]), "signed measurements do not include the MRTD")
 
     def test_listed_twice(self):
         p = self.platform(self.NAME)
@@ -247,6 +248,207 @@ class Platforms(Tree):
         twin = copy.deepcopy(p)
         twin["name"] = "c4-standard-2/twin"
         self.assertRefused(self.only(platforms=[p, twin]), f"platform {p['platform']} listed twice")
+
+
+def pb_varint(v):
+    out = bytearray()
+    while True:
+        out.append((v & 0x7F) | (0x80 if v > 0x7F else 0))
+        v >>= 7
+        if not v:
+            return bytes(out)
+
+
+def pb_encode(fields):
+    """`releases.protobuf_fields`' output encoded again."""
+    out = b""
+    for n, w, v in fields:
+        out += pb_varint(n << 3 | w)
+        out += pb_varint(v) if w == 0 else (pb_varint(len(v)) + v if w == 2 else v)
+    return out
+
+
+def pb_replace(fields, number, value):
+    """`fields` with field `number` (length-delimited) set to `value`, or dropped if `value` is None."""
+    return [(n, w, value if n == number else v) for n, w, v in fields if n != number or value is not None]
+
+
+def der(tag, content):
+    n = len(content)
+    size = bytes([n]) if n < 0x80 else bytes([0x80 | ((n.bit_length() + 7) // 8)]) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag]) + size + content
+
+
+def der_int(v):
+    return der(0x02, v.to_bytes(v.bit_length() // 8 + 1, "big"))
+
+
+class Rsa:
+    """A throwaway RSA key, made deterministically from `seed`, signing RSASSA-PSS/SHA-256 with a 32-byte salt."""
+
+    def __init__(self, seed, bits=2048):
+        import random
+        rng = random.Random(seed)
+
+        def prime(b):
+            small = [p for p in range(3, 2000, 2) if all(p % q for q in range(3, int(p ** 0.5) + 1, 2))]
+            while True:
+                c = rng.getrandbits(b) | (3 << (b - 2)) | 1
+                if any(c % p == 0 for p in small) or not all(self._mr(c, rng.randrange(2, c - 1)) for _ in range(24)):
+                    continue
+                return c
+
+        self.e = 65537
+        while True:
+            p, q = prime(bits // 2), prime(bits // 2)
+            phi = (p - 1) * (q - 1)
+            if p != q and phi % self.e:
+                break
+        self.n, self.d = p * q, pow(self.e, -1, phi)
+        self.rng = rng
+
+    @staticmethod
+    def _mr(n, a):
+        d, r = n - 1, 0
+        while d % 2 == 0:
+            d, r = d // 2, r + 1
+        x = pow(a, d, n)
+        if x in (1, n - 1):
+            return True
+        for _ in range(r - 1):
+            x = x * x % n
+            if x == n - 1:
+                return True
+        return False
+
+    def spki(self):
+        alg = der(0x30, der(0x06, releases.OID_RSA_ENCRYPTION) + der(0x05, b""))
+        return der(0x30, alg + der(0x03, b"\x00" + der(0x30, der_int(self.n) + der_int(self.e))))
+
+    def sign(self, msg):
+        """RFC 8017 9.1.1 EMSA-PSS-ENCODE, then RSASP1."""
+        em_bits = self.n.bit_length() - 1
+        em_len = (em_bits + 7) // 8
+        salt = bytes(self.rng.getrandbits(8) for _ in range(32))
+        h = hashlib.sha256(bytes(8) + hashlib.sha256(msg).digest() + salt).digest()
+        db = bytes(em_len - 32 - 32 - 2) + b"\x01" + salt
+        masked = bytearray(a ^ b for a, b in zip(db, releases.mgf1_sha256(h, len(db))))
+        masked[0] &= 0xFF >> (8 * em_len - em_bits)
+        em = int.from_bytes(bytes(masked) + h + b"\xbc", "big")
+        return pow(em, self.d, self.n).to_bytes((self.n.bit_length() + 7) // 8, "big")
+
+
+def recertify(cert_der, key, signer):
+    """`cert_der` with its subjectPublicKeyInfo replaced by `key`'s, signed again by `signer`."""
+    top = releases.tlv(cert_der, 0)
+    tbs, alg, _ = releases.items(cert_der, top[2], top[3])
+    f = releases.items(cert_der, tbs[2], tbs[3])
+    parts = [cert_der[t[1]:t[3]] for t in f]
+    parts[6] = key.spki()
+    new_tbs = der(0x30, b"".join(parts))
+    return der(0x30, new_tbs + cert_der[alg[1]:alg[3]] + der(0x03, b"\x00" + signer.sign(new_tbs)))
+
+
+class Endorsements(Tree):
+    """Google's launch endorsement: its signature chain to the pinned root and its signed MRTDs."""
+
+    NAME = "c4-standard-2/f21e6b48"
+    FILE = "gcp-2026-12-12/tdvf-f21e6b48.binarypb"
+    AT = 1797049768
+
+    def parts(self, f=None):
+        top = releases.protobuf_fields(read(self.path(f or self.FILE)), "test")
+        golden = releases.protobuf_fields(releases.protobuf_bytes(top, 1, "test"), "test")
+        return top, golden
+
+    def write(self, golden, signature, f=None):
+        with open(self.path(f or self.FILE), "wb") as out:
+            out.write(pb_encode([(1, 2, pb_encode(golden)), (2, 2, signature)]))
+
+    def mrtd(self):
+        return bytes.fromhex(self.platform(self.NAME)["mrtd"])
+
+    def test_rebuilt_unchanged_still_passes(self):
+        # The control for the tests below: decoding and encoding the endorsement again changes nothing.
+        top, golden = self.parts()
+        self.write(golden, releases.protobuf_bytes(top, 2, "test"))
+        self.assertEqual(read(self.path(self.FILE)), read(os.path.join(HERE, self.FILE)))
+        self.assertEqual(self.lint(self.only(platforms=[self.platform(self.NAME)])), [])
+
+    def test_resigned_under_another_root(self):
+        # Another root with Google's root's name, a signer it certifies, the same golden signed by that signer.
+        root_key, signer_key = Rsa(1), Rsa(2)
+        _, golden = self.parts()
+        root = recertify(releases.gce_tcb_root(), root_key, root_key)
+        cert = recertify(releases.protobuf_bytes(golden, 4, "test"), signer_key, root_key)
+        golden = pb_replace(golden, 4, cert)
+        self.write(golden, signer_key.sign(pb_encode(golden)))
+        data = read(self.path(self.FILE))
+        releases.check_launch_endorsement(data, self.mrtd(), self.AT, root_der=root)  # a good endorsement under its own root
+        self.assertRefused(self.only(platforms=[self.platform(self.NAME)]), "not signed by Google's root")
+
+    def test_golden_resigned_under_another_key_with_googles_certificate(self):
+        top, golden = self.parts()
+        self.write(golden, Rsa(3, 4096).sign(releases.protobuf_bytes(top, 1, "test")))
+        self.assertRefused(self.only(platforms=[self.platform(self.NAME)]), "signature does not verify under the signer certificate")
+
+    def test_genuine_endorsement_of_another_firmware_with_this_mrtd_written_in(self):
+        other = "gcp-2026-12-12/tdvf-8fd75eca.binarypb"
+        top, golden = self.parts(other)
+        theirs = bytes.fromhex(self.platform("c4-standard-2/8fd75eca")["mrtd"])
+        g = releases.protobuf_bytes(top, 1, "test")
+        self.assertEqual(g.count(theirs), 1)
+        with open(self.path(other), "wb") as out:
+            out.write(pb_encode([(1, 2, g.replace(theirs, self.mrtd())), (2, 2, releases.protobuf_bytes(top, 2, "test"))]))
+        p = self.platform(self.NAME)
+        p["evidence"]["launch_endorsement"] = other
+        self.assertRefused(self.only(platforms=[p]), "signature does not verify under the signer certificate")
+
+    def test_chain_without_its_signer_certificate(self):
+        top, golden = self.parts()
+        self.write(pb_replace(golden, 4, None), releases.protobuf_bytes(top, 2, "test"))
+        self.assertRefused(self.only(platforms=[self.platform(self.NAME)]), "no signer certificate")
+
+    def test_chain_cut_to_the_root(self):
+        # The root itself in the signer's place: it is Google's, but the golden is not signed by the root's key.
+        top, golden = self.parts()
+        self.write(pb_replace(golden, 4, releases.gce_tcb_root()), releases.protobuf_bytes(top, 2, "test"))
+        self.assertRefused(self.only(platforms=[self.platform(self.NAME)]), "signature does not verify under the signer certificate")
+
+    def test_signer_certificate_cut_short(self):
+        top, golden = self.parts()
+        cert = releases.protobuf_bytes(golden, 4, "test")
+        self.write(pb_replace(golden, 4, cert[:-40]), releases.protobuf_bytes(top, 2, "test"))
+        self.assertRefused(self.only(platforms=[self.platform(self.NAME)]), "DER")
+
+    def test_signer_certificate_not_yet_valid(self):
+        data = read(os.path.join(HERE, self.FILE))
+        _, golden = self.parts()
+        start = releases.RsaPssCert(releases.protobuf_bytes(golden, 4, "test")).not_before
+        releases.check_launch_endorsement(data, self.mrtd(), start)
+        with self.assertRaisesRegex(releases.Refused, "not valid at"):
+            releases.check_launch_endorsement(data, self.mrtd(), start - 1)
+
+    def test_root_file_other_than_the_pinned_one(self):
+        f = self.path("root.crt")
+        root = bytearray(releases.gce_tcb_root())
+        root[-1] ^= 1
+        with open(f, "wb") as out:
+            out.write(root)
+        pinned, releases.GCE_TCB_ROOT_FILE = releases.GCE_TCB_ROOT_FILE, f
+        try:
+            self.assertRefused(self.only(platforms=[self.platform(self.NAME)]), "is not the pinned GCE-cc-tcb-root_1")
+        finally:
+            releases.GCE_TCB_ROOT_FILE = pinned
+
+    def test_pss_verifier_refuses_a_flipped_bit(self):
+        top, golden = self.parts()
+        cert = releases.RsaPssCert(releases.protobuf_bytes(golden, 4, "test"))
+        g, sig = releases.protobuf_bytes(top, 1, "test"), releases.protobuf_bytes(top, 2, "test")
+        self.assertTrue(releases.rsa_pss_sha256_verify(cert.n, cert.e, g, sig))
+        self.assertFalse(releases.rsa_pss_sha256_verify(cert.n, cert.e, g[:-1] + bytes([g[-1] ^ 1]), sig))
+        self.assertFalse(releases.rsa_pss_sha256_verify(cert.n, cert.e, g, sig[:-1] + bytes([sig[-1] ^ 1])))
+        self.assertFalse(releases.rsa_pss_sha256_verify(cert.n, cert.e, g, sig[1:]))
 
 
 class Images(Tree):

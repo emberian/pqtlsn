@@ -5,7 +5,7 @@
 import { Layouts, STATEMENT_TABLES, hex, b58decode, b58encode, ascii, eq, isZero, decodeTemplate, combination, addressOrNone as key } from "./codec.js";
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
-import { Rpc, programInstructions } from "./rpc.js";
+import { Rpc, programInstructions, slotWords } from "./rpc.js";
 import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, silentEvents, requestEvents } from "./history.js";
 import { findAll, chainOutcome, SUITES } from "./tls.js";
 import { CLUSTERS, PROGRAMS } from "./clusters.js";
@@ -92,14 +92,10 @@ function tokens(n) {
   const frac = (big % d).toString().padStart(Number(ctx.cluster.decimals || 6), "0").replace(/0+$/, "");
   return `${big / d}${frac ? "." + frac : ""} DREGG`;
 }
+/** A slot, and how far from now at the cluster's slot time (rpc.js `slotTime`). */
 function slotWhen(slot) {
-  const s = Number(slot);
-  if (!s) return h("span", { class: "dim" }, "—");
-  if (!ctx.slot) return `slot ${s}`;
-  const dt = ((s - ctx.slot) * 0.4 + (ctx.slotAt - Date.now()) / 1000) | 0;
-  const abs = Math.abs(dt);
-  const span = abs < 120 ? `${abs} s` : abs < 7200 ? `${(abs / 60) | 0} min` : abs < 172800 ? `${(abs / 3600).toFixed(1)} h` : `${(abs / 86400).toFixed(1)} days`;
-  return `slot ${s} (≈ ${dt >= 0 ? "in " + span : span + " ago"})`;
+  if (!Number(slot)) return h("span", { class: "dim" }, "—");
+  return slotWords(slot, { now: ctx.slot, at: ctx.slotAt, slotMs: ctx.rpc.slotMs });
 }
 const when = (t) => (t ? new Date(t * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC") : "—");
 const yes = (ok, what) => h("span", { class: ok ? "ok" : ok === false ? "bad" : "dim" }, ok ? `✓ ${what}` : ok === false ? `✗ ${what}` : `· ${what}`);
@@ -142,6 +138,7 @@ const PAGE = 25;
 const nextPage = (route, at, total) => (at + PAGE < total ? h("p", {}, link(route, `next ${Math.min(PAGE, total - at - PAGE)} of ${total} →`)) : null);
 
 async function slotNow() {
+  await ctx.rpc.slotTime();
   try { ctx.slot = await ctx.rpc.slot(); ctx.slotAt = Date.now(); } catch { /* shown as slots */ }
 }
 
@@ -195,6 +192,7 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
     ["RPC", ctx.rpc.url],
     ["genesis", h("span", { class: "addr" }, genesis), c.genesis ? [" ", yes(genesis === c.genesis, genesis === c.genesis ? `is ${c.name}'s` : `is not ${c.name}'s (${c.genesis})`)] : ""],
     ["slot", ctx.slot ?? "—"],
+    ["slot time", `${Math.round(ctx.rpc.slotMs)} ms `, h("span", { class: "dim" }, ctx.rpc.slotMeasured ? "(the cluster's recent performance samples)" : "(not read from the cluster: the typical slot time pqtlsn-sol-wire's timing gives)")],
     ["sol-pqtlsn", h("span", { class: "addr" }, P())],
   ]));
   show();
@@ -1011,6 +1009,7 @@ async function main() {
   status("loading layouts");
   const res = await fetch("layouts.json");
   ctx.L = new Layouts(await res.json());
+  ctx.rpc.useTiming(ctx.L.L.timing);
   ctx.S = await (await fetch("layouts-sol.json")).json();
   ctx.C = await (await fetch("combos.json")).json();
   ctx.X = await fetch("pqtlsn_extract.wasm").then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status)))).then(extractor).catch(() => null);

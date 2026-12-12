@@ -90,6 +90,47 @@ impl RecordOpen {
         true
     }
 
+    /// Authenticate the next `ct.len()` ciphertext bytes without decrypting them: afterwards the
+    /// state is the one [`Self::update`] of the same bytes leaves (the keystream block of a piece
+    /// that ends inside one is made, so the next `update` continues from it).
+    pub fn absorb(&mut self, ct: &[u8]) {
+        self.poly.update(ct);
+        self.ct_len = self.ct_len.wrapping_add(ct.len() as u64);
+        // Blocks 1.. are the keystream; `counter` is the last one made, `ks_pos` how much of it
+        // is used (64: none left).
+        let done = self.ct_len / 64;
+        let pos = (self.ct_len % 64) as u32;
+        if pos == 0 {
+            self.counter = done as u32;
+            self.ks_pos = 64;
+        } else {
+            self.counter = (done as u32).wrapping_add(1);
+            chacha20::block(&self.key, self.counter, &mut self.ks);
+            self.ks_pos = pos;
+        }
+    }
+
+    /// Decrypt `ct`, the record's ciphertext from byte `at` on, into `out[..ct.len()]`, leaving
+    /// the state as it is: nothing is authenticated (the record's tag, at its end, says whether
+    /// these bytes count). Returns `false` (and does nothing) if `out` is shorter than `ct`.
+    #[must_use]
+    pub fn peek(&self, at: u64, ct: &[u8], out: &mut [u8]) -> bool {
+        if out.len() < ct.len() {
+            return false;
+        }
+        let mut ks = [0u8; 64];
+        let mut made = u64::MAX;
+        for (i, (o, c)) in out.iter_mut().zip(ct.iter()).enumerate() {
+            let p = at.wrapping_add(i as u64);
+            if p / 64 != made {
+                made = p / 64;
+                chacha20::block(&self.key, (made as u32).wrapping_add(1), &mut ks);
+            }
+            *o = c ^ ks[(p % 64) as usize];
+        }
+        true
+    }
+
     /// Ciphertext bytes absorbed so far.
     #[must_use]
     pub fn ct_len(&self) -> u64 {

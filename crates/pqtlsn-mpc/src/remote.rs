@@ -205,11 +205,8 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"bad signature", "the notary refused the prover's signature on the session id"),
     (b"puzzle unsolved", "the prover did not solve the hello puzzle"),
     (b"busy", "the notary is at its session cap or memory budget"),
-    (
-        crate::daemon::RESPONSE_LIMIT_BEYOND_MEMORY,
-        "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits",
-    ),
-    (crate::daemon::SESSION_BEYOND_MEMORY, "the notary's whole memory budget holds no session of this many requests and this request length"),
+    (crate::daemon::RESPONSE_LIMIT_BEYOND_MEMORY, crate::daemon::RESPONSE_LIMIT_BEYOND_MEMORY_WHY),
+    (crate::daemon::SESSION_BEYOND_MEMORY, crate::daemon::SESSION_BEYOND_MEMORY_WHY),
     (b"prepare not served", "the notary prepares sessions only for prover keys it lists, or against the puzzle its operator set for them"),
     (b"prepared for a request", "a prepared session names no request, server or response check at its hello"),
     (b"too many prepared sessions", "the notary holds as many unbound sessions as it allows, for this prover's key or in all"),

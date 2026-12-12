@@ -189,7 +189,7 @@ impl Releaser for TxReleaser {
                         say(&self.log, "release_posted", &[("request", base58(request)), ("tx", l.line()), ("signature", base58(&l.signature))]);
                         return Ok(());
                     }
-                    Err(e) => say(&self.log, "release_open_refused", &[("request", base58(request)), ("error", e)]),
+                    Err(e) => say(&self.log, "release_open_refused", &release_failure(request, &e)),
                 }
             }
         }
@@ -199,11 +199,26 @@ impl Releaser for TxReleaser {
                 Ok(())
             }
             Err(e) => {
-                say(&self.log, "release_failed", &[("request", base58(request)), ("error", e)]);
-                Err(MpcError::Protocol("posting the release (the seat's log names the cause)"))
+                say(&self.log, "release_failed", &release_failure(request, &e));
+                // The RPC's refusal, whole, when the chain refused it; otherwise (the endpoint
+                // serves another cluster, the transaction does not build) the log has the words.
+                Err(match e.cause {
+                    Some(cause) => cause.into_mpc("posting the seat's release"),
+                    None => MpcError::Protocol("posting the release (the seat's log names the cause)"),
+                })
             }
         }
     }
+}
+
+/// A failed release's log fields: the request, the cause in words, and, when the chain refused or
+/// failed it, the RPC's own words (its code and message, the program's error number and log line).
+fn release_failure(request: &[u8; 32], e: &crate::net::SendError) -> Vec<(&'static str, String)> {
+    let mut fields = vec![("request", base58(request)), ("error", e.words.clone())];
+    if let Some(pqtlsn_sol_seat::soltx::TxError::Rpc(r) | pqtlsn_sol_seat::soltx::TxError::Failed(r)) = &e.cause {
+        fields.push(("rpc", r.to_string()));
+    }
+    fields
 }
 
 /// The release journal of the seat account `seat` in its keys directory `dir`, opened (made the
@@ -278,50 +293,180 @@ pub fn unsettled_requests(chain: &Chain, seat: &Address) -> Res<Vec<(Address, Ve
     chain.program_accounts(&chain.base_program(), filters)
 }
 
-/// The seat's settler, for the life of `seat run`: every [`SETTLE_EVERY`] it reads the requests
-/// that name this seat and are not settled, and settles each one that owes the seat its fee and
-/// was already so a round before (the requester and the prover settle first) once the program
-/// takes the settlement (`crate::finish::chore` for the seat), paid by `payer`. One
-/// line per settlement, or per failure with its cause.
-pub fn settle_loop(ctx: &crate::ctx::Ctx, seat: &Address, payer: &Keypair, log: &Log) -> ! {
+/// The seat's settler, for the life of `seat run`: every [`SETTLE_EVERY`] a [`settle_round`], paid
+/// by `payer`, opening a released request for at most `open_lamports` (the seat entry's
+/// `open_lamports`). One line per action, or per failure with its cause.
+pub fn settle_loop(ctx: &crate::ctx::Ctx, seat: &Address, payer: &Keypair, open_lamports: u64, log: &Log) -> ! {
+    let mut waiting: HashSet<Address> = HashSet::new();
+    loop {
+        waiting = settle_round(ctx, seat, payer, open_lamports, &waiting, log);
+        std::thread::sleep(SETTLE_EVERY);
+    }
+}
+
+/// One round of the seat's settler: it reads the requests that name `seat` and are not settled,
+/// and for each that owes the seat something (`crate::finish::chore` for the seat) and was already
+/// so on the round before (`waiting`: the requester and the prover act first, so the seat does not
+/// race their transactions and pay for ones that fail, devnet 2026-12-11):
+///
+/// * a released request nobody has opened to its end is opened to its conclusion, `payer` paying,
+///   when what the rest costs at most ([`crate::finish::open_cost`] at the profile's priority fee)
+///   is within `open_lamports`; otherwise it is left (logged once a round), and settles after the
+///   open grace paying nobody (docs/DESIGN.md §4: an unopened release pays the seat nothing). The
+///   seat opens without first computing the outcome: the program decides it, and an outcome that
+///   pays the seat nothing (NO_ANSWER without the check, INCOMPLETE) costs at most the same budget;
+/// * a concluded one it is owed a fee by is settled.
+///
+/// Returns the requests to act on next round.
+pub fn settle_round(
+    ctx: &crate::ctx::Ctx,
+    seat: &Address,
+    payer: &Keypair,
+    open_lamports: u64,
+    waiting: &HashSet<Address>,
+    log: &Log,
+) -> HashSet<Address> {
     use crate::finish::{chore, Chore, Role};
     // The seat's own role ignores whose key reads it; the payer stands in.
     let me = payer.address();
     // Its progress notes go to stderr with the log; the outcome is the log line.
     let quiet = crate::out::Out::new(true);
-    // The requester and the prover settle at once; the seat is the backstop. It settles a request
-    // only on the second round it finds it settleable and unsettled, a round after the others had
-    // their turn, so it does not race their Settle and pay for one that fails (devnet, 2026-12-11).
-    let mut waiting: HashSet<Address> = HashSet::new();
-    loop {
-        let round = ctx.chain.slot().and_then(|slot| unsettled_requests(&ctx.chain, seat).map(|r| (slot, r)));
-        match round {
-            Err(e) => say(log, "settle_unread", &[("error", e)]),
-            Ok((slot, requests)) => {
-                let mut next = HashSet::new();
-                for (req, d) in requests {
-                    if chore(Role::Seat, &me, Some(&d), slot, false) != Chore::Settle {
-                        continue;
-                    }
-                    if !waiting.contains(&req) {
-                        next.insert(req);
-                        continue;
-                    }
-                    match crate::finish::settle_as(ctx, payer, &req, false, &quiet) {
-                        Ok(l) => say(
-                            log,
-                            "settled",
-                            &[("request", base58(&req)), ("tx", l.iter().map(crate::net::Landed::line).collect::<Vec<_>>().join("; "))],
-                        ),
-                        Err(e) => {
-                            say(log, "settle_failed", &[("request", base58(&req)), ("error", e)]);
-                            next.insert(req);
-                        }
-                    }
+    let mut next = HashSet::new();
+    let (slot, requests) = match ctx.chain.slot().and_then(|slot| unsettled_requests(&ctx.chain, seat).map(|r| (slot, r))) {
+        Ok(r) => r,
+        Err(e) => {
+            say(log, "settle_unread", &[("error", e)]);
+            return waiting.clone();
+        }
+    };
+    for (req, d) in requests {
+        let todo = chore(Role::Seat, &me, Some(&d), slot, false);
+        if !matches!(todo, Chore::Settle | Chore::Open) {
+            continue;
+        }
+        if !waiting.contains(&req) {
+            next.insert(req);
+            continue;
+        }
+        let lines = |l: &[crate::net::Landed]| l.iter().map(crate::net::Landed::line).collect::<Vec<_>>().join("; ");
+        if todo == Chore::Open {
+            match open_within(ctx, payer, &req, &d, open_lamports, &quiet) {
+                Ok(Ok(l)) => say(log, "opened", &[("request", base58(&req)), ("tx", lines(&l))]),
+                Ok(Err((opens, lamports))) => {
+                    say(
+                        log,
+                        "open_over_budget",
+                        &[
+                            ("request", base58(&req)),
+                            ("opens", opens.to_string()),
+                            ("lamports", lamports.to_string()),
+                            ("open_lamports", open_lamports.to_string()),
+                        ],
+                    );
+                    next.insert(req);
                 }
-                waiting = next;
+                Err(e) => {
+                    say(log, "open_failed", &[("request", base58(&req)), ("error", e)]);
+                    next.insert(req);
+                }
+            }
+            continue;
+        }
+        match crate::finish::settle_as(ctx, payer, &req, false, &quiet) {
+            Ok(l) => say(log, "settled", &[("request", base58(&req)), ("tx", lines(&l))]),
+            Err(e) => {
+                say(log, "settle_failed", &[("request", base58(&req)), ("error", e)]);
+                next.insert(req);
             }
         }
-        std::thread::sleep(SETTLE_EVERY);
+    }
+    next
+}
+
+/// Open the released request `req` (its account `d`) to its conclusion if the rest costs at most
+/// `open_lamports` ([`crate::finish::open_cost`] at the profile's priority fee): `Ok(Ok(landed))`
+/// once opened, `Ok(Err((opens, lamports)))` when over budget (nothing sent).
+pub fn open_within(
+    ctx: &crate::ctx::Ctx,
+    payer: &Keypair,
+    req: &Address,
+    d: &[u8],
+    open_lamports: u64,
+    out: &crate::out::Out,
+) -> Res<Result<Vec<crate::net::Landed>, (u32, u64)>> {
+    let buffer: Address = d.get(rq::BUFFER..rq::BUFFER + 32).and_then(|b| b.try_into().ok()).ok_or("a request account too short")?;
+    let records = ctx.chain.owned("buffer", &buffer, &ctx.base())?;
+    let (opens, lamports) = records
+        .get(rq::BUFFER_RECORDS..)
+        .and_then(|r| crate::finish::open_cost(d, r, ctx.chain.priority_fee()))
+        .ok_or_else(|| format!("request {}: its open state or its buffer does not read", base58(req)))?;
+    if lamports > open_lamports {
+        return Ok(Err((opens, lamports)));
+    }
+    crate::finish::open(ctx, payer, req, Duration::ZERO, out).map(Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A seat whose release the RPC refuses logs the RPC's own words (the program's error number
+    /// and the line it logged) and returns them whole, not a pointer to its log.
+    #[test]
+    fn a_refused_release_carries_the_rpcs_words() {
+        use std::io::{Read, Write};
+        let genesis = base58(&[9; 32]);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let g = genesis.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while !String::from_utf8_lossy(&req).contains("\"jsonrpc\"") || !req.ends_with(b"}") {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req);
+                let result = if req.contains("getGenesisHash") {
+                    format!("\"{g}\"")
+                } else if req.contains("getLatestBlockhash") {
+                    format!("{{\"value\":{{\"blockhash\":\"{}\",\"lastValidBlockHeight\":9}}}}", base58(&[3; 32]))
+                } else if req.contains("simulateTransaction") {
+                    r#"{"value":{"err":{"InstructionError":[0,{"Custom":6}]},"logs":["Program log: release: the release window has passed"],"unitsConsumed":700}}"#.into()
+                } else {
+                    r#"{"value":null}"#.into()
+                };
+                let body = format!("{{\"jsonrpc\":\"2.0\",\"result\":{result},\"id\":1}}");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let a = |n: u8| base58(&[n; 32]);
+        let toml = format!(
+            "cluster = \"local\"\nrpc = [\"http://127.0.0.1:{port}\"]\ngenesis = \"{genesis}\"\ncommitment = \"confirmed\"\nmint = \"{}\"\nbuilder = \"{}\"\nprograms = {{ base = \"{}\" }}\n",
+            a(4),
+            a(5),
+            a(6)
+        );
+        let profile: profile::Profile = toml::from_str(&toml).unwrap();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = lines.clone();
+        let log: Log = Arc::new(move |line: &str| seen.lock().unwrap().push(line.to_string()));
+        let releaser =
+            TxReleaser::new(Arc::new(Chain::new(&profile).unwrap()), Arc::new(Keypair::from_seed(&[7; 32])), [4; 32], [5; 32], [8; 32], log);
+        let err = releaser.release(&[1; 32], &[2; 32], &[3; 32]).unwrap_err();
+        let MpcError::Rpc { what, refusal } = &err else { panic!("the RPC's refusal, whole: {err}") };
+        assert_eq!(
+            (*what, refusal.method.as_str(), refusal.instruction, refusal.custom),
+            ("posting the seat's release", "simulateTransaction", Some(0), Some(6))
+        );
+        let logged = lines.lock().unwrap().join("\n");
+        assert!(logged.contains("release_failed"), "{logged}");
+        for part in ["the program's error 6", "its log: release: the release window has passed"] {
+            assert!(logged.contains(part), "{part:?} in the seat's log: {logged}");
+            assert!(err.to_string().contains(part), "{part:?} in {err}");
+        }
     }
 }

@@ -607,10 +607,10 @@ fn test_pki_a_revoked_tcb_signer_ends_its_collateral() {
     // The QE identity is still the revoked signer's: no registration yet.
     assert_refused(w.send("Register (QE identity's signer revoked)", &register(&w)), "revoked");
     w.send("PostTdxQeIdentity (lower number, held signer revoked)", &qe2).unwrap_or_else(|(_, e)| panic!("{e}"));
-    // With both replaced a seat registers again, and its record carries the lower number. Not the
-    // seat registered under the revoked signer's documents: its record holds their number, and a
-    // renewal never lowers it, so that seat ends with its registration and a new one is made.
-    assert_refused(w.send("Register (the earlier seat, under a lower number)", &register(&w)), "the appraisal is worse than the record's");
+    // With both replaced a seat registers again, and its record carries the lower number: the seat
+    // registered under the revoked signer's documents renews under the replacement's (a renewal
+    // writes the evaluation it was checked against), and so does a new one.
+    w.send("Renew (the earlier seat, under a lower number)", &register(&w)).unwrap_or_else(|(_, e)| panic!("{e}"));
     let pk2 = [0x63u8; 40];
     let (quote3, _) = w.quote(&pk2, &link, NEWEST_SLOT, &second);
     let seat2 = w.seat(&pk2, &link);
@@ -689,8 +689,8 @@ fn test_pki_collateral_older_than_seven_days_is_refused() {
 }
 
 /// Renewal: anyone may send fresh evidence of the same TD for a seat that is registered. Which TD
-/// the record names is fixed at its creation for everyone, its owner included, and a renewal does
-/// not make its appraisal worse; only the owner moves the endpoint hint.
+/// the record names is fixed at its creation for everyone, its owner included; a renewal writes
+/// the fresh appraisal, worse than the record's or not; only the owner moves the endpoint hint.
 #[test]
 fn test_pki_anyone_renews_and_nobody_changes_the_td_the_record_names() {
     let (mut w, spec) = test_world();
@@ -767,7 +767,6 @@ fn test_pki_anyone_renews_and_nobody_changes_the_td_the_record_names() {
     assert_eq!(moved[..at::SLOT], renewed[..at::SLOT], "what the record says of the TD is as it was");
 
     // Intel's next evaluation, posted by anyone: the same TD renews under it, and the record says so.
-    const WORSE: &str = "the appraisal is worse than the record's";
     let next = test_pki::Spec { eval: spec.eval + 1, issued: spec.issued + DAY + 3_600, ..spec.clone() };
     let (q, c) = w.quote(&pk, &link, NEWEST_SLOT, &next);
     w.post_all(&q, &c, &TEST_ROOT);
@@ -775,19 +774,83 @@ fn test_pki_anyone_renews_and_nobody_changes_the_td_the_record_names() {
     w.send_as("Renew (a stranger, the next evaluation)", &ixs, &stranger).unwrap_or_else(|(_, e)| panic!("{e}"));
     let under_next = w.attestation(&seat);
     assert_eq!(u32::from_le_bytes(under_next[at::APPRAISAL + ap::TCB_EVAL..at::APPRAISAL + ap::TCB_EVAL + 4].try_into().unwrap()), spec.eval + 1);
-    // A renewal never makes the appraisal worse. The same TD matched to an older TCB level (as a
-    // host could have it quoted), and the same TD once Intel rates its level worse: neither
-    // renews, for the owner either, and the record stays as it was.
-    for (what, worse) in [
-        ("an older TCB date", test_pki::Spec { level_date: "2023-11-14T00:00:00Z", issued: next.issued + 3_600, ..next.clone() }),
-        ("a worse status", test_pki::Spec { status: "SWHardeningNeeded", issued: next.issued + 7_200, ..next.clone() }),
+    // A renewal says what the platform is now, worse or not. The same TD matched to an older TCB
+    // level (as a host could have it quoted), then once Intel rates its level worse: each renews,
+    // the owner's or a stranger's, and the record says so; which TD it names does not move.
+    for (what, worse, by) in [
+        ("an older TCB date", test_pki::Spec { level_date: "2023-11-14T00:00:00Z", issued: next.issued + 3_600, ..next.clone() }, &stranger),
+        ("a worse status", test_pki::Spec { status: "SWHardeningNeeded", issued: next.issued + 7_200, ..next.clone() }, &w.owner.insecure_clone()),
     ] {
         let (q, c) = w.quote(&pk, &link, NEWEST_SLOT, &worse);
         w.post_all(&q, &c, &TEST_ROOT);
-        let ixs = w.register(&owner, &seat, &q, &link, b"elsewhere.example:1", NEWEST_SLOT);
-        assert_refused(w.send(&format!("Renew (the owner, {what})"), &ixs), WORSE);
-        assert_eq!(w.attestation(&seat), under_next, "{what}");
+        let ixs = w.register(&by.pubkey(), &seat, &q, &link, b"elsewhere.example:1", NEWEST_SLOT);
+        w.send_as(&format!("Renew ({what})"), &ixs, by).unwrap_or_else(|(_, e)| panic!("{what}: {e}"));
+        let now = w.attestation(&seat);
+        assert_eq!(now[..at::SLOT], under_next[..at::SLOT], "{what}: the TD the record names");
+        assert_eq!(now[at::ENDPOINT..at::ENDPOINT + 64], under_next[at::ENDPOINT..at::ENDPOINT + 64], "{what}: the owner's endpoint");
+        if worse.status == "SWHardeningNeeded" {
+            assert_eq!(now[at::APPRAISAL + ap::STATUS], pqtlsn_attest::STATUS_SW_HARDENING_NEEDED, "{what}");
+        } else {
+            let date = |d: &[u8]| i64::from_le_bytes(d[at::APPRAISAL + ap::TCB_DATE..at::APPRAISAL + ap::TCB_DATE + 8].try_into().unwrap());
+            assert!(date(&now) < date(&under_next), "{what}: the older date is the record's");
+        }
     }
+    w.print();
+}
+
+/// A seat whose platform status slipped renews honestly, and the consumers' floors decide its
+/// answers from then on: a renewal under a worse status is taken, the next commitment carries that
+/// appraisal and a consumer that takes only `UpToDate` refuses its answer, while the answer
+/// committed before the renewal keeps the appraisal it was taken under and that consumer still
+/// takes it.
+#[test]
+fn test_pki_a_renewal_under_a_worse_status_moves_the_next_answers_only() {
+    let (mut w, spec) = test_world();
+    let (m, platform) = measured(&spec);
+    let c = w.consumer(&[m], &[platform]);
+    w.set_policy_up_to_date_only(&c, &[m], &[platform]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let link = [0x2c; 32];
+    let seat = w.attested_seat(td_key(), &link, &spec);
+    assert_eq!(w.attestation(&seat)[at::APPRAISAL + ap::STATUS], pqtlsn_attest::STATUS_UP_TO_DATE);
+
+    // An answer committed while the platform is up to date: the consumer takes it.
+    let (req1, s1) = w.committed(&c, 1, &seat, td_key(), 1);
+    w.release(req1, &seat, &s1).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.open(req1);
+    w.use_attested(&c, 1).unwrap_or_else(|(_, e)| panic!("an up-to-date answer: {e}"));
+
+    // Intel now rates the platform's level worse; a fresh quote of the same TD renews under it.
+    let worse = test_pki::Spec { status: "SWHardeningNeeded", issued: spec.issued + 3_600, ..spec.clone() };
+    w.set_clock(SLOT, w.now() + 7_200);
+    let (q, collateral) = w.quote(&td_key().public_key(), &link, NEWEST_SLOT, &worse);
+    w.post_all(&q, &collateral, &TEST_ROOT);
+    w.renew(&seat, td_key(), &link, &worse).unwrap_or_else(|(_, e)| panic!("a renewal under a worse status: {e}"));
+    assert_eq!(w.attestation(&seat)[at::APPRAISAL + ap::STATUS], pqtlsn_attest::STATUS_SW_HARDENING_NEEDED);
+
+    // The next answer is committed under the new appraisal, and the consumer's floor refuses it.
+    let (req2, s2) = w.committed(&c, 2, &seat, td_key(), 2);
+    w.release(req2, &seat, &s2).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.open(req2);
+    assert_eq!(w.data(&req2)[rq::STATE], rq::FULFILLED);
+    assert_custom(w.use_attested(&c, 2), 10 + pqtlsn_sol_consumer::attested::Refusal::Tcb as u32, "an answer under the slipped status");
+
+    // The answer committed before the renewal keeps its own copy: the same floor takes it.
+    let strict = pqtlsn_sol_consumer::attested::AttestWant {
+        root: wa::TEST_ROOT,
+        images: &[m],
+        platforms: &[platform],
+        min_tcb_date: 0,
+        up_to_date_only: true,
+        min_tcb_eval: 0,
+        refused_advisories: &[],
+        fmspcs: &[],
+        ppid_hashes: &[],
+        mrowners: &[],
+        classical_until: i64::MAX,
+    };
+    let (d1, d2) = (w.data(&req1), w.data(&req2));
+    assert_eq!(pqtlsn_sol_consumer::attested::check_attested(&d1, &strict).map(|a| a.status), Ok(pqtlsn_attest::STATUS_UP_TO_DATE));
+    assert_eq!(pqtlsn_sol_consumer::attested::check_attested(&d2, &strict).map(|a| a.status), Err(pqtlsn_sol_consumer::attested::Refusal::Tcb));
     w.print();
 }
 
@@ -1150,13 +1213,29 @@ impl W {
     /// replaces it whole (`SetAttested`): `images` on `platforms` under the test root, nothing
     /// else asked.
     fn set_policy(&mut self, c: &Consumer, images: &[[u8; 32]], platforms: &[[u8; 32]], set: bool) -> Result<u64, (u64, String)> {
+        self.set_policy_with(c, images, platforms, set, false)
+    }
+
+    /// [`Self::set_policy`] replacing the policy with one that takes `UpToDate` platforms only.
+    fn set_policy_up_to_date_only(&mut self, c: &Consumer, images: &[[u8; 32]], platforms: &[[u8; 32]]) -> Result<u64, (u64, String)> {
+        self.set_policy_with(c, images, platforms, true, true)
+    }
+
+    fn set_policy_with(
+        &mut self,
+        c: &Consumer,
+        images: &[[u8; 32]],
+        platforms: &[[u8; 32]],
+        set: bool,
+        up_to_date_only: bool,
+    ) -> Result<u64, (u64, String)> {
         use pqtlsn_sol_consumer::{attested::AttestWant, attested_policy as P};
         let want = AttestWant {
             root: wa::TEST_ROOT,
             images,
             platforms,
             min_tcb_date: 0,
-            up_to_date_only: false,
+            up_to_date_only,
             min_tcb_eval: 0,
             refused_advisories: &[],
             fmspcs: &[],

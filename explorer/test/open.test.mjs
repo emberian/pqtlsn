@@ -47,7 +47,7 @@ test("the explorer reaches the program's own outcome on every generated buffer",
     // Each response read whole: its entry and every query's result, as the program wrote them.
     if (walk) {
       assert.equal(walk.whole, c.responses, `${at}: responses read whole`);
-      assert.deepEqual(walk.messages.filter((m) => m.whole).map((m) => ({ code: m.code, query: m.query, date: String(m.date), values: m.values.map((v) => [v.code, v.kind, Buffer.from(v.value).toString("hex")]) })), c.entries, `${at}: entries`);
+      assert.deepEqual(walk.messages.filter((m) => m.whole).map((m) => ({ code: m.code, query: m.query, date: String(m.date), first_match: m.firstMatch, values: m.values.map((v) => [v.code, v.kind, Buffer.from(v.value).toString("hex")]) })), c.entries, `${at}: entries`);
     }
     seen[want.state] = (seen[want.state] || 0) + 1;
     if (c.suite === 0x01) seen[`AES-128-GCM ${want.state}`] = 1;

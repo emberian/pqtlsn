@@ -15,6 +15,7 @@ pub mod cli;
 pub mod closure;
 pub mod consumer;
 pub mod ctx;
+pub mod endorsement;
 pub mod errors;
 pub mod escrow;
 pub mod feeds;

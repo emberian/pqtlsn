@@ -466,13 +466,10 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         if !same_td {
             return Err(refused(pqtlsn_attest::Error::Mismatch("the evidence is not of the TD the record names")));
         }
-        // Nor does a renewal make the appraisal worse: the same TD quoted under an older TCB
-        // level, or rated worse by newer collateral, does not renew (a new seat is registered for
-        // it).
-        let held_date = i64::from_le_bytes(ap[ap::TCB_DATE..ap::TCB_DATE + 8].try_into().map_err(|_| STATE)?);
-        if r.status > ap[ap::STATUS] || r.tcb_date < held_date || r.tcb_eval < rd_u32(ap, ap::TCB_EVAL)? {
-            return Err(refused(pqtlsn_attest::Error::Tcb("the appraisal is worse than the record's")));
-        }
+        // The appraisal is the fresh evidence's, worse than the record's or not (a platform whose
+        // status slipped renews honestly): `Commit` copies the appraisal into each request it
+        // takes, so an answer already given keeps the one it was taken under, and every consumer's
+        // own floor decides about the answers after (`pqtlsn_sol_wire::attest::attested_answer`).
         // Anyone may renew: nothing in a renewal is the sender's to choose, but the endpoint
         // hint, which is the owner's.
         if !by_owner && h[at::ENDPOINT..at::ENDPOINT + 64] != *p.endpoint {

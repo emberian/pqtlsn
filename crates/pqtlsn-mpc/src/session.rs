@@ -225,6 +225,11 @@ pub trait HandshakeEngine {
     fn release_order(&self) -> table::Release {
         table::Release::Relayed
     }
+    /// The response check the session ran ([`Config::response_check`]): which rule the driver
+    /// reads the released records by ([`crate::notarize::open_response`]).
+    fn response_check(&self) -> table::Check {
+        table::Check::Off
+    }
     /// Under deferred release, [`crate::quorum::pad_commitment`] as the application stage output
     /// it.
     fn pad_commitment(&self) -> Option<[u8; 32]> {

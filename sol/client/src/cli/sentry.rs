@@ -30,6 +30,7 @@ use pqtlsn_sol_wire::accept::Floors;
 use pqtlsn_sol_wire::account::request as rq;
 use reg::layout::artifact as A;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -262,6 +263,8 @@ pub struct KeepList {
     #[command(flatten)]
     pub which: Which,
     #[command(flatten)]
+    pub memory: SeatMemory,
+    #[command(flatten)]
     pub keep: KeepArgs,
 }
 
@@ -344,7 +347,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
                     _ => return Err(format!("--list {} line {n}: `crate version`, not {line:?}", a.list.display())),
                 }
             }
-            keeper::run(&mut ListKeeper { ctx: &ctx, sentry: s, seat, list }, &a.keep, out)
+            keeper::run(&mut ListKeeper { ctx: &ctx, sentry: s, seat, list, budgets: Budgets::new(a.memory) }, &a.keep, out)
         }
     }
 }
@@ -509,11 +512,7 @@ impl Sentry {
                 b58(&self.at)
             ));
         }
-        let name = String::from_utf8_lossy(self.name()).into_owned();
-        let requests = names
-            .iter()
-            .map(|(krate, version)| pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{krate}/{version}")))
-            .collect::<Result<Vec<_>, _>>()?;
+        let requests = self.version_requests(names)?;
         let digests = names.iter().map(|(k, v)| self.template(k, v)).collect::<Res<Vec<_>>>()?;
         let queries = reg::queries(reg::SOURCE_CRATES_IO).ok_or("a sentry of an unknown source")?;
         let template = pqtlsn_tls::request::requests_digest(&digests);
@@ -592,14 +591,58 @@ impl Sentry {
         Ok(art)
     }
 
-    /// How many crates.io readings one session of this sentry's keeper asks: [`checksum_batch`] of
-    /// the bytes a response took in the registry's probe ([`answer::keeper_probe`], made with the
-    /// versions `first` names twice, as a batch is sent).
-    pub fn batch_size(&self, ctx: &Ctx, first: &(String, String), out: &Out) -> Res<usize> {
+    /// The crates.io requests that read `names` ((crate, version)), one each, in order.
+    fn version_requests(&self, names: &[(String, String)]) -> Res<Vec<pqtlsn_cli::notarize::Request>> {
         let name = String::from_utf8_lossy(self.name()).into_owned();
-        let r = pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{}/{}", first.0, first.1))?;
-        let p = answer::keeper_probe(ctx, &[r.clone(), r], out)?;
-        Ok(checksum_batch(p.bytes.div_ceil(p.responses.max(1))))
+        Ok(names
+            .iter()
+            .map(|(krate, version)| pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{krate}/{version}")))
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// The registry's probe a keeper's readings go by ([`answer::keeper_probe`], made with the
+    /// version `first` names twice, as a batch is sent, and kept for the process).
+    fn version_probe(&self, ctx: &Ctx, first: &(String, String), out: &Out) -> Res<answer::Probe> {
+        let r = self.version_requests(std::slice::from_ref(first))?.remove(0);
+        answer::keeper_probe(ctx, &[r.clone(), r], out)
+    }
+
+    /// The memory a seat books for one session reading `names` (1 to `MAX_REQUESTS`) as
+    /// [`Self::question`] asks them: under the probe's check and the limits it declares for that
+    /// many ([`answer::booking`]).
+    pub fn booking(&self, ctx: &Ctx, names: &[(String, String)], out: &Out) -> Res<usize> {
+        let p = self.version_probe(ctx, &names[0], out)?;
+        answer::booking(&self.version_requests(names)?, p.limits_for(names.len()), p.check())
+    }
+
+    /// How many of `names` (crates.io readings, in order) the next session of this sentry's keeper
+    /// asks of a seat admitting `budget` bytes ([`batch_size`] under the registry's probe).
+    pub fn batch_size(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, out: &Out) -> Res<usize> {
+        let Some(first) = names.first() else { return Ok(0) };
+        let p = self.version_probe(ctx, first, out)?;
+        let requests = self.version_requests(names)?;
+        batch_size(&p, &requests, budget)?.ok_or_else(|| {
+            format!(
+                "a session reading {} {} books {} MiB, more than the {} MiB of the seat asked (--seat-memory-mib, or the profile's serve.memory_budget_mb for it)",
+                first.0,
+                first.1,
+                answer::booking(&requests[..1], p.limits_for(1), p.check()).unwrap_or(0) >> 20,
+                budget >> 20
+            )
+        })
+    }
+
+    /// `names` cut into the batches [`Self::batch_size`] makes, in order, for a seat admitting
+    /// `budget` bytes.
+    pub fn batches(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, out: &Out) -> Res<Vec<std::ops::Range<usize>>> {
+        let mut at = 0;
+        let mut out_batches = Vec::new();
+        while at < names.len() {
+            let n = self.batch_size(ctx, &names[at..], budget, out)?;
+            out_batches.push(at..at + n);
+            at += n;
+        }
+        Ok(out_batches)
     }
 
     /// The artifact of (crate, version), and the `Track` that creates it if it does not exist yet
@@ -700,12 +743,108 @@ pub fn nothing(_: &Read<'_>, _: &Out) -> Res<After> {
 /// the keeper's own says otherwise (the default bounty).
 pub const VERSION_RESPONSE: usize = 3_028;
 
-/// How many crates.io readings one session asks when a response takes `per_response` bytes of
+/// The most crates.io readings one session asks when a response takes `per_response` bytes of
 /// records: as many as the largest response limit holds ([`rq::MAX_BUFFER`]), at most
-/// `MAX_REQUESTS`. At the 2,970 to 3,028 bytes a version document took on 2026-12-12, 21.
+/// `MAX_REQUESTS`. At the 2,970 to 3,028 bytes a version document took on 2026-12-12, 21; the seat
+/// asked admits fewer unless its budget holds them ([`Sentry::batch_size`]).
 #[must_use]
 pub fn checksum_batch(per_response: usize) -> usize {
     (rq::MAX_BUFFER as usize / per_response.max(1)).clamp(1, pqtlsn_tls::request::MAX_REQUESTS)
+}
+
+/// How many of `requests` (readings of one server, in order) one session asks of a seat admitting
+/// `budget` bytes, the server probed `p`: at most [`checksum_batch`] of the bytes a response took in
+/// the probe (as many as the largest response limit holds), and of those the most whose session the
+/// seat takes ([`answer::booking`] under the probe's check and the limits it declares for that
+/// many, [`answer::Probe::limits_for`]: the seat's own rule). Of crates.io's version documents, 12
+/// at a stock seat's 4,096 MiB, and 21 at 6,144 MiB. `None` when not even one fits.
+pub fn batch_size(p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request], budget: usize) -> Res<Option<usize>> {
+    let most = checksum_batch(p.bytes.div_ceil(p.responses.max(1))).min(requests.len());
+    for n in (1..=most).rev() {
+        if answer::booking(&requests[..n], p.limits_for(n), p.check())? <= budget {
+            return Ok(Some(n));
+        }
+    }
+    Ok(None)
+}
+
+/// `--seat-memory-mib`: the budget a keeper sizes its batches by for a seat whose budget it does not
+/// know.
+#[derive(clap::Args, Clone, Copy, Debug)]
+pub struct SeatMemory {
+    /// The memory budget (MiB) of a seat this profile does not run: a keeper's batch is as many
+    /// readings as one session of such a seat admits (`pqtlsn_mpc::daemon::session_memory`, the
+    /// seat's own rule). A seat the profile runs is sized by its `serve.memory_budget_mb`; a seat
+    /// that refuses a batch as never fitting its budget is asked smaller ones from then on.
+    #[arg(long, default_value_t = pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB, value_parser = clap::value_parser!(u64).range(1..))]
+    pub seat_memory_mib: u64,
+}
+
+/// The memory budgets of the seats a keeper asks, as it knows them: a seat publishes none, so it is
+/// the profile's `serve.memory_budget_mb` for a seat this operator runs, else the keeper's
+/// `--seat-memory-mib` (a stock seat's by default), and below the least booking a seat refused as
+/// never fitting.
+#[derive(Clone, Debug)]
+pub struct Budgets {
+    assumed: usize,
+    /// Seats that refused a session as never fitting their budget, with the least booking refused.
+    refused: HashMap<Address, usize>,
+}
+
+impl Budgets {
+    #[must_use]
+    pub fn new(m: SeatMemory) -> Self {
+        Self { assumed: usize::try_from(m.seat_memory_mib).unwrap_or(usize::MAX).saturating_mul(1 << 20), refused: HashMap::new() }
+    }
+
+    /// Bytes `seat` admits a session of, as far as this keeper knows.
+    #[must_use]
+    pub fn of(&self, ctx: &Ctx, seat: &Address) -> usize {
+        let named = answer::seat_entry(ctx, seat)
+            .and_then(|(_, e)| e.serve.as_ref())
+            .map(|s| usize::try_from(s.memory_budget_mb.unwrap_or(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB)).unwrap_or(usize::MAX) << 20);
+        let known = named.unwrap_or(self.assumed);
+        self.refused.get(seat).map_or(known, |&b| known.min(b - 1))
+    }
+
+    /// The least of `seats`' budgets: any of them may serve a request that lists them all, so its
+    /// session must fit each. With no seat, the assumed one.
+    #[must_use]
+    pub fn least(&self, ctx: &Ctx, seats: &[Address]) -> usize {
+        seats.iter().map(|s| self.of(ctx, s)).min().unwrap_or(self.assumed)
+    }
+
+    /// The seats of `seats` whose budget admits a session of `booked` bytes.
+    #[must_use]
+    pub fn admitting(&self, ctx: &Ctx, seats: &[Address], booked: usize) -> Vec<Address> {
+        seats.iter().copied().filter(|s| self.of(ctx, s) >= booked).collect()
+    }
+
+    /// Learn from `error`, a failed request's (its per-seat causes `seat <address>: ...`, as
+    /// [`answer::attempt`] gives them) which of `seats` refused a session of `booked` bytes as
+    /// never fitting its budget (`pqtlsn_mpc::daemon::SESSION_BEYOND_MEMORY` or
+    /// `RESPONSE_LIMIT_BEYOND_MEMORY`); a refusal naming no seat is every seat's. The seats learned.
+    pub fn refused(&mut self, error: &str, seats: &[Address], booked: usize) -> Vec<Address> {
+        use pqtlsn_mpc::daemon::{RESPONSE_LIMIT_BEYOND_MEMORY_WHY, SESSION_BEYOND_MEMORY_WHY};
+        let never = |t: &str| t.contains(SESSION_BEYOND_MEMORY_WHY) || t.contains(RESPONSE_LIMIT_BEYOND_MEMORY_WHY);
+        if !never(error) {
+            return Vec::new();
+        }
+        let cause = |s: &Address| {
+            let tag = format!("seat {}: ", b58(s));
+            let at = error.find(&tag)? + tag.len();
+            let rest = &error[at..];
+            Some(&rest[..rest.find("; seat ").unwrap_or(rest.len())])
+        };
+        let named: Vec<Address> = seats.iter().copied().filter(|s| cause(s).is_some()).collect();
+        let learned: Vec<Address> =
+            if named.is_empty() { seats.to_vec() } else { named.into_iter().filter(|s| cause(s).is_some_and(never)).collect() };
+        for s in &learned {
+            let b = self.refused.entry(*s).or_insert(booked);
+            *b = (*b).min(booked);
+        }
+        learned
+    }
 }
 
 /// The crates.io readings of `names` (1 to `MAX_REQUESTS` (crate, version)) from any of `seats`
@@ -877,12 +1016,24 @@ fn asked(
 
 /// `sentry keep`: every listed version, every round, of the seat named or of seats the sentry
 /// accepts, chosen afresh for each session; the versions read in batches of as many as one
-/// session's buffer holds ([`checksum_batch`], sized by the registry's probe).
+/// session's buffer holds ([`checksum_batch`], sized by the registry's probe) and the seats asked
+/// admit ([`Sentry::batch_size`]).
 struct ListKeeper<'a> {
     ctx: &'a Ctx,
     sentry: Sentry,
     seat: Option<Address>,
     list: Vec<(String, String)>,
+    budgets: Budgets,
+}
+
+impl ListKeeper<'_> {
+    /// The seats a session is asked of now: the one named, or those the sentry accepts.
+    fn seats(&self) -> Res<Vec<Address>> {
+        match self.seat {
+            Some(s) => Ok(vec![s]),
+            None => self.sentry.seats_to_ask(self.ctx, None, &[]),
+        }
+    }
 }
 
 impl Keeper for ListKeeper<'_> {
@@ -894,9 +1045,11 @@ impl Keeper for ListKeeper<'_> {
     const ENTRY_GAP: Duration = Duration::from_secs(1);
 
     fn wanted(&mut self, out: &Out) -> Res<Vec<Vec<(String, String)>>> {
-        let Some(first) = self.list.first() else { return Ok(Vec::new()) };
-        let n = self.sentry.batch_size(self.ctx, first, out)?;
-        Ok(self.list.chunks(n).map(<[_]>::to_vec).collect())
+        if self.list.is_empty() {
+            return Ok(Vec::new());
+        }
+        let budget = self.budgets.least(self.ctx, &self.seats()?);
+        Ok(self.sentry.batches(self.ctx, &self.list, budget, out)?.into_iter().map(|r| self.list[r].to_vec()).collect())
     }
 
     fn label(&self, names: &Vec<(String, String)>) -> String {
@@ -904,14 +1057,41 @@ impl Keeper for ListKeeper<'_> {
     }
 
     fn work(&mut self, names: Vec<(String, String)>, out: &Out) -> Res<Value> {
-        let seats = match self.seat {
-            Some(s) => vec![s],
-            None => self.sentry.seats_to_ask(self.ctx, None, &[])?,
-        };
+        let (seats, booked) = admitting(self.ctx, &self.budgets, &self.sentry, &names, self.seats()?, out)?;
         let l = self.sentry.lists().flat();
         let who = crate::sentry::proving(&self.ctx.keypair()?.address(), &[l.accept()], &|p: &Address| crate::sentry::last_commit_slot(self.ctx, p))?;
         read_checksums(self.ctx, &self.sentry, &names, &seats, &who, &mut nothing, out)
+            .map_err(|e| learned(&mut self.budgets, e, &seats, booked, out))
     }
+}
+
+/// Of `seats` (chosen for a batch of `names` since the round sized it), those whose budget admits the
+/// batch's session ([`Budgets::admitting`]), with its booking: a seat that would refuse it as never
+/// fitting is not listed. None left is an error, and the next round sizes its batches for them.
+pub fn admitting(ctx: &Ctx, budgets: &Budgets, s: &Sentry, names: &[(String, String)], seats: Vec<Address>, out: &Out) -> Res<(Vec<Address>, usize)> {
+    let booked = s.booking(ctx, names, out)?;
+    let fit = budgets.admitting(ctx, &seats, booked);
+    if fit.is_empty() {
+        return Err(format!(
+            "no seat asked admits this batch's session ({} MiB; the least budget among them {} MiB): the next round's batches are sized for them",
+            booked >> 20,
+            budgets.least(ctx, &seats) >> 20
+        ));
+    }
+    Ok((fit, booked))
+}
+
+/// A batch's failure `e`, from which `budgets` learns the seats of `seats` that refused its session
+/// of `booked` bytes as never fitting (said, and the next round's batches to them smaller).
+pub fn learned(budgets: &mut Budgets, e: String, seats: &[Address], booked: usize, out: &Out) -> String {
+    for s in budgets.refused(&e, seats, booked) {
+        out.note(format!(
+            "seat {} refused a session of {} MiB as beyond its whole memory budget: its batches are sized below that from now on",
+            b58(&s),
+            booked >> 20
+        ));
+    }
+    e
 }
 
 /// A batch's name in a keeper's row: `itoa 1.0.19` for one, `itoa 1.0.19 and 20 more` for more.

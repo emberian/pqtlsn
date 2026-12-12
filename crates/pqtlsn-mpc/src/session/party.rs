@@ -109,6 +109,19 @@ pub struct SessionParty {
     /// Seat under a daemon: this session's admission ([`crate::daemon::Admitted`]), given back in
     /// part once a deferred session endorsed ([`SessionParty::endorsed`]).
     pub(crate) place: Option<crate::daemon::Admitted>,
+    /// The stages of the response check run so far, and a deviation armed for one of them
+    /// ([`SessionParty::inject_check_fault`], tests only).
+    pub(super) check_stages: usize,
+    pub(super) check_fault: Option<(CheckFault, usize)>,
+}
+
+/// A deviation for one stage of the response check ([`SessionParty::inject_check_fault`]): a
+/// party fault of the authenticated engine or a garble-then-prove fault of the asymmetric one,
+/// taken up at that stage and dropped after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckFault {
+    Authenticated(Fault),
+    Asymmetric(crate::gtp::GtpFault),
 }
 
 /// Stages prepared before the `ClientHello`: the handshake and application stages garbled (two
@@ -146,7 +159,25 @@ impl crate::respcheck::Engine for SessionParty {
         &mut self.party
     }
     fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
-        self.run_stage(stage, inputs)
+        let at = self.check_stages;
+        self.check_stages += 1;
+        let armed = self.check_fault.filter(|(_, s)| *s == at).map(|(f, _)| f);
+        #[cfg(any(test, feature = "fault-injection"))]
+        match armed {
+            Some(CheckFault::Authenticated(f)) => self.party.inject_fault(f),
+            Some(CheckFault::Asymmetric(f)) => {
+                if let Some(g) = self.gtp.as_mut() {
+                    let next = g.next_stage_index();
+                    g.inject_fault(f, next);
+                }
+            }
+            None => {}
+        }
+        let out = self.run_stage(stage, inputs);
+        if armed.is_some() {
+            self.party.fault = Fault::None;
+        }
+        out
     }
 }
 
@@ -229,6 +260,8 @@ impl SessionParty {
             bound: cfg.bind == BindAt::Hello,
             bound_template: None,
             place: None,
+            check_stages: 0,
+            check_fault: None,
         }
     }
 
@@ -355,6 +388,13 @@ impl SessionParty {
     /// Prover, deferred release: how it commits the response and opens its pad to it.
     pub fn set_deferred_prover(&mut self, prover: Arc<dyn crate::release::DeferredProver>) {
         self.prover = Some(prover);
+    }
+
+    /// Make this party deviate as `fault` says in stage `stage` of the response check (counted from
+    /// its first, the server-key stage) and in no other. For tests.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn inject_check_fault(&mut self, fault: CheckFault, stage: usize) {
+        self.check_fault = Some((fault, stage));
     }
 
     /// Seat in the prover's process, deferred release: the rule it admits a session by.
@@ -947,8 +987,8 @@ impl SessionParty {
     }
 
     /// The in-MPC response check ([`crate::respcheck`]) of a two-party, deferred
-    /// ChaCha20-Poly1305 session, before the prover commits: the prover shows the seat the server's
-    /// records (`records`, from sequence number 0 under `SATS_0`; the seat passes `None`), the
+    /// ChaCha20-Poly1305 or AES-128-GCM session, before the prover commits: the prover shows the
+    /// seat the server's records (`records`, from sequence number 0 under `SATS_0`; the seat passes `None`), the
     /// server key and IV are derived from the kept `SATS_0` (and from each next secret after a
     /// server `KeyUpdate` the commit rule follows), and both learn per record whether its tag is
     /// correct and, if so, its last plaintext byte, for a 3-byte inner plaintext its alert bytes,
@@ -959,8 +999,8 @@ impl SessionParty {
         if !self.cfg.release.deferred() || self.party.n() != 2 {
             return Err(MpcError::Protocol("the response check runs in a two-party deferred session"));
         }
-        if self.cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
-            return Err(MpcError::Protocol("the response check is built for ChaCha20-Poly1305"));
+        if self.cfg.suite == CipherSuite::Aes256GcmSha384 {
+            return Err(MpcError::Protocol(crate::respcheck::NOT_CHECKED));
         }
         let sats = self.sats_wires.clone().ok_or(MpcError::Protocol("application keys first"))?;
         // Once: a second run would draw fresh challenges against the same record keys, which the
@@ -998,7 +1038,7 @@ impl SessionParty {
         if self.party.me() != 0 && !self.hold.as_ref().is_some_and(|h| h.response_admissible(&recs)) {
             return Err(MpcError::Refused("a response the application would not commit"));
         }
-        let verdicts = crate::respcheck::check(self, &sats, &recs)?;
+        let verdicts = crate::respcheck::check(self, self.cfg.suite, &sats, &recs)?;
         Ok((recs, verdicts))
     }
 

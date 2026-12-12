@@ -50,7 +50,7 @@ pub use date::{parse_imf_fixdate, IMF_FIXDATE_LEN};
 pub use error::Error;
 pub use query::{
     Query, Seg, EXTRACT_EACH, EXTRACT_JSON, EXTRACT_RANGE, SEG_EACH, SEG_INDEX, SEG_KEY, TYPE_BOOL, TYPE_LIST, TYPE_NULL, TYPE_NUMBER, TYPE_RAW,
-    TYPE_STRING,
+    TYPE_STRING, WHOLE,
 };
 pub use split::Splitter;
 
@@ -248,7 +248,9 @@ pub struct Extractor {
     pub item: u8,
     /// A list query: whether its array is open or closed ([`EACH_OPEN`], [`EACH_CLOSED`]).
     pub each: u8,
-    pub reserved: u8,
+    /// 1 once the query has its value and does not read the whole body ([`Query::whole`] 0): the
+    /// rest of the body is counted, not parsed ([`Extractor::skimming`]).
+    pub skim: u8,
     pub date_buf: [u8; IMF_FIXDATE_LEN],
     pub out: [u8; MAX_VALUE],
 }
@@ -416,7 +418,7 @@ impl Extractor {
             out_len: 0,
             item: 0,
             each: 0,
-            reserved: 0,
+            skim: 0,
             date_buf: [0; IMF_FIXDATE_LEN],
             out: [0; MAX_VALUE],
         }
@@ -461,6 +463,37 @@ impl Extractor {
             0 => None,
             c => Some(Error::from_code(c).unwrap_or(Error::CorruptState)),
         }
+    }
+
+    /// Whether the query has its value and the rest of the body is counted, not parsed: its value
+    /// was taken at its first occurrence ([`Query::whole`] 0), and nothing after it is read but the
+    /// message's framing (chunk sizes and their line ends, the `Content-Length`, `max_body`), which
+    /// still decides whether the response is whole. No error is recorded.
+    pub fn skimming(&self) -> bool {
+        self.err == 0 && self.skim != 0
+    }
+
+    /// Body bytes the current run of body data still holds (the rest of a `Content-Length` body, or
+    /// of a chunk), when the extractor is in one; `None` otherwise.
+    pub fn in_body_data(&self) -> Option<u64> {
+        (self.err == 0 && matches!(self.phase, P_BODY_CL | P_CHUNK_DATA)).then_some(self.remaining)
+    }
+
+    /// Take the next `n` body bytes without seeing them: what [`Extractor::feed`] does with them
+    /// while [`Extractor::skimming`] in a run of body data ([`Extractor::in_body_data`] at least
+    /// `n`), which reads nothing of them but their count. Anything else is
+    /// [`Error::CorruptState`], recorded; an error already recorded is returned.
+    pub fn skip(&mut self, n: u64) -> Result<(), Error> {
+        self.sticky()?;
+        if self.skim == 0 || !matches!(self.phase, P_BODY_CL | P_CHUNK_DATA) || n == 0 || n > self.remaining {
+            return self.fail(Error::CorruptState);
+        }
+        self.remaining = self.remaining.wrapping_sub(n);
+        if self.remaining == 0 {
+            self.phase = if self.phase == P_BODY_CL { P_DONE } else { P_CHUNK_DATA_CR };
+        }
+        self.body_len = self.body_len.saturating_add(n);
+        Ok(())
     }
 
     /// Whether the message has ended (every further byte is [`Error::TrailingBytes`]) with no
@@ -514,7 +547,11 @@ impl Extractor {
                     if self.remaining == 0 {
                         self.phase = if self.phase == P_BODY_CL { P_DONE } else { P_CHUNK_DATA_CR };
                     }
-                    self.body_run(q, run)?;
+                    if self.skim != 0 {
+                        self.body_len = self.body_len.saturating_add(n as u64);
+                    } else {
+                        self.body_run(q, run)?;
+                    }
                     bytes = after;
                     continue;
                 }
@@ -582,11 +619,14 @@ impl Extractor {
             return Err(Error::Truncated);
         }
         if q.extract_kind == EXTRACT_JSON || q.extract_kind == EXTRACT_EACH {
-            if self.jstate == J_NUM {
-                self.end_number()?;
-            }
-            if self.jstate != J_END {
-                return Err(Error::JsonIncomplete);
+            // A query that took its value at its first occurrence parsed nothing after it.
+            if self.skim == 0 {
+                if self.jstate == J_NUM {
+                    self.end_number()?;
+                }
+                if self.jstate != J_END {
+                    return Err(Error::JsonIncomplete);
+                }
             }
             if q.extract_kind == EXTRACT_EACH {
                 if self.each != EACH_CLOSED {
@@ -997,6 +1037,9 @@ impl Extractor {
             let src = run.get(s0..s1).ok_or(Error::InvalidQuery)?;
             self.out.get_mut(d0..d1).ok_or(Error::InvalidQuery)?.copy_from_slice(src);
         }
+        if q.whole == 0 && self.body_len >= end {
+            self.skim = 1;
+        }
         Ok(())
     }
 
@@ -1037,11 +1080,28 @@ impl Extractor {
             if n == 0 {
                 self.json_byte(q, b)?;
                 i = i.wrapping_add(1);
+                // A value completes only at a byte taken one at a time. Its first occurrence is
+                // the answer unless the query reads the whole body: the rest is counted, not
+                // parsed (the run's bytes are already in `body_len`).
+                if q.whole == 0 && self.has_value(q) {
+                    self.skim = 1;
+                    return Ok(());
+                }
             } else {
                 i = i.wrapping_add(n);
             }
         }
         Ok(())
+    }
+
+    /// Whether the JSON target is complete: a scalar query's one value taken, a list query's array
+    /// closed.
+    fn has_value(&self, q: &Query) -> bool {
+        if q.extract_kind == EXTRACT_EACH {
+            self.each == EACH_CLOSED
+        } else {
+            self.found == 1 && self.capture == CAP_DONE
+        }
     }
 
     // ---------------------------------------------------------------- JSON

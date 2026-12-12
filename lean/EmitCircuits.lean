@@ -20,6 +20,7 @@ import PqTlsn.Circuit.Hybrid384
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.Gf128
 import PqTlsn.Circuit.Agree
+import PqTlsn.Circuit.GcmCheck
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Circuit.Text
 
@@ -68,7 +69,8 @@ def artifacts : List (String × Circuit × String) :=
    ("aes256_expand", PqTlsn.Circuit.Aes.expandCircuit 8 14, "PqTlsn.Circuit.Aes.expand_circuit_eval"),
    ("aes128_cipher", PqTlsn.Circuit.Aes.cipherCircuit 10, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
    ("aes256_cipher", PqTlsn.Circuit.Aes.cipherCircuit 14, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
-   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval")]
+   ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval"),
+   ("gcm_tail", PqTlsn.Circuit.GcmCheck.tailCircuit, "PqTlsn.Circuit.GcmCheck.gcm_tail_eval")]
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/
 def programs : List (String × Prog × String) :=
@@ -89,7 +91,13 @@ def programs : List (String × Prog × String) :=
    ("tth_outer_sha256", PqTlsn.Circuit.Resumption.outerProg, "PqTlsn.Circuit.Resumption.outer_eval"),
    ("tth_inner_hs_sha256", PqTlsn.Circuit.Resumption.innerHsProg, "PqTlsn.Circuit.Resumption.inner_eval"),
    ("tth_inner_ap_sha256", PqTlsn.Circuit.Resumption.innerApProg, "PqTlsn.Circuit.Resumption.inner_eval"),
-   ("traffic_keys_sha256", PqTlsn.Circuit.Resumption.trafficKeysProg, "PqTlsn.Circuit.Resumption.trafficKeys_eval")] ++
+   ("traffic_keys_sha256", PqTlsn.Circuit.Resumption.trafficKeysProg 32, "PqTlsn.Circuit.Resumption.trafficKeys_eval"),
+   ("traffic_keys_sha256_k16", PqTlsn.Circuit.Resumption.trafficKeysProg 16, "PqTlsn.Circuit.Resumption.trafficKeys_eval")] ++
+  -- The response check under TLS_AES_128_GCM_SHA256: per key generation, then per record by the
+  -- capacity of its GHASH input (K G blocks).
+  ([8, 32].map fun k => (s!"gcm_key_k{k}", PqTlsn.Circuit.GcmCheck.keyProg k, "PqTlsn.Circuit.GcmCheck.gcm_key_eval")) ++
+  ([(8, 1), (8, 2), (8, 4), (8, 8), (32, 1), (32, 2), (32, 4), (32, 8), (32, 16), (32, 33)].map fun (k, g) =>
+    (s!"gcm_record_k{k}_g{g}", PqTlsn.Circuit.GcmCheck.recordProg k g, "PqTlsn.Circuit.GcmCheck.gcm_record_eval")) ++
   -- The request record's tag, released only on a checked Poly1305 ladder, for two to five parties.
   ([2, 3, 4, 5].map fun n => (s!"req_tag_n{n}", PqTlsn.Circuit.RequestTag.reqProg n,
     "PqTlsn.Circuit.RequestTag.reqTag_eval")) ++

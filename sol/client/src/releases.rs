@@ -14,9 +14,9 @@
 //!   and their hash (`binding::platform`), with the evidence of one boot: its quote, checked here
 //!   against Intel's collateral at the time the entry names (`pqtlsn_attest::host::check_quote`:
 //!   the PCK chain to Intel's root, the CRLs, the QE identity, the machine's TCB level); the TD's
-//!   boot event log, replayed here to the quote's four RTMRs; and the cloud's endorsement of the
-//!   firmware, which must name the MRTD (its signature is the cloud's, checked by the cloud's own
-//!   tool, `gce-tcb-verifier`).
+//!   boot event log, replayed here to the quote's four RTMRs; and Google's launch endorsement of the
+//!   firmware ([`crate::endorsement`]): signed under a certificate Google's pinned root signed,
+//!   valid at the entry's `checked_at`, its signed TDX measurements including the MRTD.
 //!
 //! What a platform entry vouches for: that a genuine Intel TDX module ran a TD whose firmware is
 //! that MRTD (Google's TDVF build, by its endorsement), configured and given ACPI tables as that
@@ -268,9 +268,7 @@ fn platform(dir: &Path, v: &Value) -> Res<Platform> {
         }
     }
     let endorsement = read(dir, &text(ev, "launch_endorsement", &what)?, &what)?;
-    if !endorsement.windows(48).any(|w| w == mrtd) {
-        return Err(format!("{what}: the launch endorsement does not name its MRTD"));
-    }
+    crate::endorsement::check(&endorsement, &mrtd, at).map_err(|e| format!("{what}: launch endorsement: {e}"))?;
     Ok(Platform {
         withdrawn: withdrawn(v, &first_seen, &what)?,
         name,

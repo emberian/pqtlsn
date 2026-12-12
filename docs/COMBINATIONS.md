@@ -22,8 +22,8 @@ and is not here. An application that orders the release itself adds a table of i
 | `BindAt` | hello, message |
 | `Transport` | in-process, tcp, relay, webtransport, wss |
 
-9720 session configurations; the hello admits 549 (156 of them deferred, 156 sealed, 3 resumption). Over TCP or in one process every
-admitted session runs; over a relay, WebTransport or wss, 423.
+9720 session configurations; the hello admits 645 (204 of them deferred, 204 sealed, 3 resumption). Over TCP or in one process every
+admitted session runs; over a relay, WebTransport or wss, 519.
 
 ## What each engine runs
 
@@ -47,7 +47,7 @@ A session not admitted is refused by the first of these that applies.
 | `DeferredOneSeat` | seat | deferred release has one seat: Mode::TwoParty |
 | `DeferredEngine` | seat | deferred release needs the authenticated or the asymmetric engine |
 | `DeferredBinding` | seat | deferred release needs the request made by the computation, or a prover-held tail, sent by the prover |
-| `CheckProfile` | seat | the response check runs in a deferred TLS_CHACHA20_POLY1305_SHA256 session |
+| `CheckProfile` | seat | the response check runs in a deferred TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256 session, never TLS_AES_256_GCM_SHA384 |
 | `CheckAsksServer` | seat | the response check reads under the first application secret: a split that asks the server to update its keys could never commit |
 | `PreparedOneSeat` | seat | a session bound by a message has one seat: Mode::TwoParty |
 | `PreparedResumption` | seat | the resumption engine fetches its ticket from the server before key generation: it binds at the hello |

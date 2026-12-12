@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-const { land, signatureFate, SendError } = await import(new URL("./web/solana.js", import.meta.url));
+const { land, signatureFate, SendError, RpcError, refusals } = await import(new URL("./web/solana.js", import.meta.url));
 
 const LAST_VALID = 1000;
 /** `fetch` for a cluster where the transaction has no status while its blockhash is valid, then the
@@ -58,4 +58,26 @@ test("signatureFate: a status only processed has not landed; past the blockhash 
     cluster(() => st);
     assert.equal(await signatureFate("http://cluster.invalid/", "sig", LAST_VALID), want, JSON.stringify(st));
   }
+});
+
+test("a send the RPC refuses is explained by its own words: code, message, the program's error and its log line", async () => {
+  refusals.words[27] = "the seat's commit-by slot has passed";
+  const error = {
+    code: -32002,
+    message: "Transaction simulation failed: Error processing Instruction 1: custom program error: 0x1b",
+    data: { err: { InstructionError: [1, { Custom: 27 }] }, logs: ["Program 9dYc invoke [1]", "Program log: commit: too late", "Program 9dYc failed: custom program error: 0x1b"] },
+  };
+  globalThis.fetch = async (_url, { body }) => {
+    const { id, method } = JSON.parse(body);
+    if (method !== "sendTransaction") throw new Error(`unexpected ${method}`);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id, error }), { headers: { "content-type": "application/json" } });
+  };
+  const e = await go().then(() => null, (x) => x);
+  assert.ok(e instanceof SendError && e.outcome === "failed", String(e));
+  for (const part of ["JSON-RPC -32002 Transaction simulation failed", '{"InstructionError":[1,{"Custom":27}]}', "(code 27: the seat's commit-by slot has passed)", "(its log: commit: too late)"]) {
+    assert.ok(e.message.includes(part), `${part} in ${e.message}`);
+  }
+  const r = new RpcError("u", "sendTransaction", error);
+  assert.deepEqual([r.code, r.err, r.logs.length], [-32002, { InstructionError: [1, { Custom: 27 }] }, 3]);
+  delete refusals.words[27];
 });

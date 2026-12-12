@@ -378,10 +378,11 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
   largest commit window (888 slots and the finalized lag, about 552 s) before the lapse, the seat admits no session, and it
   admits again once a registration lands: collateral posted, renewal retried every 20 s. The answers committed
   before the lapse stay attested.
-- **A renewal never makes the record worse.** The program takes a renewal only from the TD the record names, and
-  only with an appraisal no worse than the record's (a status no higher, a TCB date and an evaluation number no
-  lower). If Intel comes to rate the platform worse while still accepting it, the running seat cannot renew: its
-  registration lapses, and you boot a new seat, whose own record says the new rating.
+- **A renewal says what the platform is now.** The program takes a renewal only from the TD the record names, and
+  writes the fresh appraisal whatever it is: if Intel comes to rate the platform worse while still accepting it, the
+  running seat renews under the new rating. Every `Commit` copies the appraisal into its request, so an answer given
+  before the renewal keeps the rating it was taken under, and each consumer's own floors (status, TCB date,
+  evaluation number) decide whether it takes the answers after.
 
 ### A firmware roll by the cloud
 
@@ -405,7 +406,8 @@ seat, and possibly the new firmware.
   (`https://storage.googleapis.com/gce_tcb_integrity/ovmf_x64_csm/tdx/<MRTD hex>.binarypb`, verified with Google's
   `gce-tcb-verifier` under `GCE-cc-tcb-root_1.crt`), which shows the MRTD is a firmware Google built. An MRTD with no
   endorsement is not added. `python3 seat/image/releases.py lint` checks the entry from its evidence (Intel's
-  signature chain over the quote, the log replay, the collateral's FMSPC and dates, the endorsement naming the MRTD);
+  signature chain over the quote, the log replay, the collateral's FMSPC and dates, the endorsement's signature chain to
+  Google's pinned `GCE-cc-tcb-root_1` and its signed MRTD);
   `pqtlsn-sol measurements check` checks it again in Rust, Intel's full verification of the quote against the
   collateral at `checked_at` included.
 - **Consumers add the platform** to their own lists: a transaction by each application's authority; nobody can do

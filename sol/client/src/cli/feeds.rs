@@ -1018,6 +1018,26 @@ impl Keeper for FeedKeeper<'_, '_> {
                 c
             }
         };
+        // Another keeper's request of this topic in flight refreshes a slot before this keeper's
+        // reading could: with every slot this keeper could be paid from taken so, the round asks
+        // nothing (a tally wants the reading anyway).
+        if self.tally.is_none() && !self.sponsorships.is_empty() {
+            let flights = in_flight(ctx, &self.t, &me)?;
+            if !flights.is_empty() {
+                let (_, now) = ctx.chain.clock()?;
+                let mine: Vec<(Address, Option<Appraisal>)> = seats.iter().copied().zip(appraisals_now(ctx, &seats)?).collect();
+                let theirs: Vec<Vec<(Address, Option<Appraisal>)>> =
+                    flights.iter().map(|f| Ok(f.seats.iter().copied().zip(appraisals_now(ctx, &f.seats)?).collect())).collect::<Res<_>>()?;
+                if !pays_uncovered(&datas[..self.sponsorships.len()], &theirs, &mine, now) {
+                    let list: Vec<String> = flights.iter().map(|f| b58(&f.request)).collect();
+                    return Ok(json!({
+                        "line": format!("nothing asked: {} in flight ({}) refresh{} every slot this keeper could be paid from first", if list.len() == 1 { "a request" } else { "requests" }, list.join(", "), if list.len() == 1 { "es" } else { "" }),
+                        "state": "IN_FLIGHT",
+                        "in_flight": list,
+                    }));
+                }
+            }
+        }
         let who = crate::sentry::proving(&me, &accepts, &|p: &Address| crate::sentry::last_commit_slot(ctx, p))?;
         let request = pqtlsn_cli::notarize::Request::get(&self.url)?;
         let probe = answer::keeper_probe(ctx, std::slice::from_ref(&request), out)?;
@@ -1103,6 +1123,123 @@ impl Keeper for FeedKeeper<'_, '_> {
 /// one `Commit` copied into the request, under the base program's root, if its seat was attested.
 fn reading_appraisal(ctx: &Ctx, d: &[u8], _seat: &Address) -> Res<Option<Appraisal>> {
     Ok(Appraisal::of_answer(d, &pqtlsn_sol_wire::deployment::attest_root(&ctx.base())))
+}
+
+/// Another keeper's base request of a topic in flight: its address and the seats that may serve it.
+pub struct Flight {
+    pub request: Address,
+    pub seats: Vec<Address>,
+}
+
+/// The base requests of topic `t` in flight that a keeper (`me`) stands down for, oldest first:
+/// listed by one `getProgramAccounts` (the request magic and the topic's template digest, the one
+/// memcmp a request's layout makes cheap; the state is read from what it returns), and counted
+/// only when its conclusion would be a reading of the topic that a seat would serve now:
+/// - it asks the topic's question (`pqtlsn_feeds_read::reading::asks`: server, template, query,
+///   joint) and is not `me`'s;
+/// - OPEN, younger than one session from its opening (`answer::session_slots`, and for a pool
+///   request the first prover's window before it, [`rq::PROVER_WINDOW_SLOTS`]): an honest
+///   refresh is committed by then; or COMMITTED (a seat endorsed a real session), before its
+///   release end; before its deadline either way;
+/// - its escrow covers a floor: the seat fee at least the lowest floor among its listed seats (a
+///   seat's profile entry, else the stock one), and a pool request's prover fee the stock prover
+///   floor. A request no seat (or no prover) would take never refreshes anything.
+///
+/// The bounds are what keep a decoy from silencing honest keepers cheaply (`docs/FEEDS.md` §3.1):
+/// a decoy must be remade every session, escrowing real fees, and a pool decoy whose fees a prover
+/// takes is a real refresh.
+pub fn in_flight(ctx: &Ctx, t: &Topic, me: &Address) -> Res<Vec<Flight>> {
+    let base = ctx.base();
+    let filters = json!([
+        {"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&rq::MAGIC)}},
+        {"memcmp": {"offset": rq::TEMPLATE, "bytes": b58(&t.template_digest())}},
+    ]);
+    let slot = ctx.chain.slot()?;
+    let terms = t.terms();
+    let mut found: Vec<(u64, Flight)> = Vec::new();
+    for (at, d) in ctx.chain.program_accounts(&base, filters)? {
+        let view = pqtlsn_feeds_read::reading::View { address: &at, owner: &base, data: &d };
+        if pqtlsn_feeds_read::reading::asks(&pqtlsn_crypto::keccak::Keccak256, &base, &terms, view).is_err() || key_at(&d, rq::REQUESTER) == *me {
+            continue;
+        }
+        let pool = d[rq::MODE] == rq::MODE_POOL;
+        let opened = u64_at(&d, rq::OPENED_SLOT).max(u64_at(&d, rq::CREATED_SLOT));
+        let young = match d[rq::STATE] {
+            rq::OPEN => slot < opened + answer::session_slots(d[rq::N_REQUESTS]) + if pool { rq::PROVER_WINDOW_SLOTS } else { 0 },
+            rq::COMMITTED => slot <= rq::release_end(u64_at(&d, rq::COMMIT_BY)),
+            _ => false,
+        };
+        if !young || slot >= u64_at(&d, rq::DEADLINE_SLOT) {
+            continue;
+        }
+        let Some(asked) = pqtlsn_sol_wire::fees::Asked::of_request(&d) else { continue };
+        let seats: Vec<Address> = if d[rq::STATE] == rq::COMMITTED {
+            vec![key_at(&d, rq::SEAT)]
+        } else {
+            rq::seats(&d).unwrap_or_default().iter().copied().filter(|s| !rq::struck(&d, s)).collect()
+        };
+        let floor = seats
+            .iter()
+            .map(|s| answer::seat_entry(ctx, s).map_or(pqtlsn_sol_wire::fees::Floors::SEAT, |(_, e)| e.floors()).floor(asked).total)
+            .min()
+            .unwrap_or(u64::MAX);
+        let prover_ok = !pool || u64_at(&d, rq::PROVER_FEE) >= pqtlsn_sol_wire::fees::Floors::PROVER.floor(asked).total;
+        if seats.is_empty() || u64_at(&d, rq::SEAT_FEE) < floor || !prover_ok {
+            continue;
+        }
+        found.push((opened, Flight { request: at, seats }));
+    }
+    found.sort_by_key(|(opened, f)| (*opened, f.request));
+    Ok(found.into_iter().map(|(_, f)| f).collect())
+}
+
+/// Whether a reading by one of `mine` (seats with their appraisals) would be paid by a sponsorship
+/// of `sponsorships` (accounts' bytes) from a slot that no request in flight (`flights`, each its
+/// seats, oldest first) refreshes first. Each flight is played on a copy of each sponsorship as its
+/// `Record` would land now ([`sp::choose`] for a reading dated now): it takes a slot only when every
+/// seat it lists would take the same one (which serves it is not known yet); a flight that could go
+/// to more than one slot takes none, so a keeper stands down only for slots surely taken. `false`:
+/// every slot this keeper could be paid from is one a flight takes first, and its session would
+/// lose the race.
+#[must_use]
+pub fn pays_uncovered(
+    sponsorships: &[Vec<u8>],
+    flights: &[Vec<(Address, Option<Appraisal>)>],
+    mine: &[(Address, Option<Appraisal>)],
+    now: i64,
+) -> bool {
+    let date = u64::try_from(now).unwrap_or(0);
+    sponsorships.iter().any(|d| {
+        let mut d = d.clone();
+        let mut taken = Vec::new();
+        for f in flights {
+            let chosen: Vec<Option<(usize, [u8; 32])>> = f
+                .iter()
+                .map(|(s, a)| {
+                    let m = sp::accept(&d).and_then(|l| l.seat(s, a.as_ref()).ok())?;
+                    sp::choose(&d, s, &m, date, now).map(|i| (i, m))
+                })
+                .collect();
+            let Some(Some((i, m))) = chosen.first().copied() else { continue };
+            if chosen.iter().all(|c| c.is_some_and(|(j, _)| j == i)) {
+                // The slot as the flight's `Record` leaves it: refreshed now, by its machine when
+                // every seat it lists is that one machine.
+                let same = chosen.iter().all(|c| c.is_some_and(|(_, n)| n == m));
+                let at = sp::slot_at(i);
+                if sp::slot(&d, i).is_some_and(|s| !s.pinned) {
+                    d[at + sp::S_MACHINE..at + sp::S_MACHINE + 32].copy_from_slice(if same { &m } else { &[0xff; 32] });
+                }
+                d[at + sp::S_LAST_PAID..at + sp::S_LAST_PAID + 8].copy_from_slice(&now.to_le_bytes());
+                d[at + sp::S_BANKED..at + sp::S_BANKED + 8].copy_from_slice(&0u64.to_le_bytes());
+                d[at + sp::S_PAID_DATE..at + sp::S_PAID_DATE + 8].copy_from_slice(&date.to_le_bytes());
+                taken.push(i);
+            }
+        }
+        mine.iter().any(|(s, a)| {
+            let m = sp::accept(&d).and_then(|l| l.seat(s, a.as_ref()).ok());
+            m.and_then(|m| sp::choose(&d, s, &m, date + 1, now)).is_some_and(|i| !taken.contains(&i))
+        })
+    })
 }
 
 /// Of `seats` (appraised `appraisals`), those a sponsorship of `sponsorships` (their accounts'
@@ -1511,6 +1648,66 @@ mod tests {
         paid(&mut e, 1, [0xb1; 32], now + 1);
         paid(&mut e, 0, [0xa1; 32], now - 5);
         assert_eq!(super::payable_first(&[d, e], &seats, &appraisals, now + 1, false), [[2; 32], [1; 32]], "paid by both, then by one");
+    }
+
+    /// A keeper stands down only for slots a request in flight surely takes first: a flight whose
+    /// one seat (or whose seats all) would take the slot this keeper would be paid from covers it; a
+    /// flight that could land in either of two slots covers neither; a slot of the keeper's own
+    /// machine that no flight takes still pays it.
+    #[test]
+    fn a_keeper_stands_down_only_for_slots_a_flight_surely_takes() {
+        use pqtlsn_feeds_read::layout::sponsorship as sp;
+        use pqtlsn_sol_wire::accept::Appraisal;
+        let now = 10_000i64;
+        let lists = pqtlsn_sol_wire::accept::Accept { images: &[7; 32], platforms: &[8; 32], ..Default::default() };
+        let sponsorship = |n: usize| {
+            let mut d = vec![0u8; sp::len(n, lists.encoded_len())];
+            d[..8].copy_from_slice(&sp::MAGIC);
+            d[sp::N_SLOTS] = n as u8;
+            d[sp::RATE..sp::RATE + 8].copy_from_slice(&1u64.to_le_bytes());
+            d[sp::CAP..sp::CAP + 8].copy_from_slice(&1_000u64.to_le_bytes());
+            for i in 0..n {
+                let at = sp::slot_at(i);
+                d[at + sp::S_LAST_PAID..at + sp::S_LAST_PAID + 8].copy_from_slice(&(now - 600).to_le_bytes());
+            }
+            lists.write(&mut d[sp::slot_at(n)..]).unwrap();
+            d
+        };
+        let on = |machine: u8| Some(Appraisal { image: [7; 32], platform: [8; 32], ppid_hash: [machine; 32], ..Appraisal::default() });
+        let seat = |n: u8, machine: u8| ([n; 32], on(machine));
+        let mine = [seat(1, 0xa1)];
+
+        // One empty slot: another machine's request in flight takes it first.
+        let one = sponsorship(1);
+        assert!(super::pays_uncovered(std::slice::from_ref(&one), &[], &mine, now), "nothing in flight");
+        assert!(!super::pays_uncovered(std::slice::from_ref(&one), &[vec![seat(2, 0xb2)]], &mine, now), "the one slot is taken first");
+        // A flight of another identity of the keeper's own machine takes the same slot.
+        assert!(!super::pays_uncovered(std::slice::from_ref(&one), &[vec![seat(3, 0xa1)]], &mine, now));
+
+        // Two slots: a flight takes the ripest, the keeper's reading would take the other.
+        let two = sponsorship(2);
+        assert!(super::pays_uncovered(std::slice::from_ref(&two), &[vec![seat(2, 0xb2)]], &mine, now));
+        // Two flights take both.
+        assert!(!super::pays_uncovered(std::slice::from_ref(&two), &[vec![seat(2, 0xb2)], vec![seat(4, 0xb4)]], &mine, now));
+        // The keeper's machine holds slot 1, refreshed long ago: a flight of another machine that
+        // holds slot 0 takes slot 0, and slot 1 still pays the keeper.
+        let mut held = two.clone();
+        for (i, m) in [(0usize, 0xb2u8), (1, 0xa1)] {
+            let at = sp::slot_at(i);
+            held[at + sp::S_MACHINE..at + sp::S_MACHINE + 32].copy_from_slice(&[m; 32]);
+            held[at + sp::S_PAID_DATE..at + sp::S_PAID_DATE + 8].copy_from_slice(&((now - 600) as u64).to_le_bytes());
+        }
+        assert!(super::pays_uncovered(std::slice::from_ref(&held), &[vec![seat(2, 0xb2)], vec![seat(4, 0xb2)]], &mine, now));
+        assert!(
+            !super::pays_uncovered(std::slice::from_ref(&held), &[vec![seat(5, 0xa1)]], &mine, now),
+            "an identity of its machine refreshes its slot"
+        );
+        // A flight listing a seat of each holder could land in either slot: it takes neither.
+        assert!(super::pays_uncovered(std::slice::from_ref(&held), &[vec![seat(2, 0xb2), seat(5, 0xa1)]], &mine, now));
+        // A seat no list accepts takes nothing.
+        assert!(super::pays_uncovered(std::slice::from_ref(&one), &[vec![([9; 32], None)]], &mine, now));
+        // Of two sponsorships, one with a slot left is enough.
+        assert!(super::pays_uncovered(&[one.clone(), two.clone()], &[vec![seat(2, 0xb2)]], &mine, now));
     }
 
     #[test]

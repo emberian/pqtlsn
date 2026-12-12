@@ -10,7 +10,7 @@ use pqtlsn_sol_seat::soltx::Address;
 use pqtlsn_sol_wire::account::{request as rq, seat as st};
 use serde_json::json;
 
-/// Show an account: a request, a seat, a bet, a topic, an attestation, a sentry record, a
+/// Show an account: a request, a seat, a payment, a topic, an attestation, a sentry record, a
 /// consumer; whatever the address holds, decoded.
 #[derive(clap::Args)]
 pub struct Args {

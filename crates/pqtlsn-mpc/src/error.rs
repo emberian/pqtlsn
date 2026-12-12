@@ -55,6 +55,83 @@ pub enum MpcError {
     Io { what: &'static str, kind: std::io::ErrorKind, error: String },
     /// The notary's signer process refused, in its own words.
     Signer(String),
+    /// A Solana RPC refused a transaction, or reported it failed: what was being sent, and the
+    /// RPC's own words for why.
+    Rpc { what: &'static str, refusal: Box<RpcRefusal> },
+}
+
+/// A Solana RPC's refusal of a transaction, as the RPC gave it: a JSON-RPC error answering a send
+/// (a failed preflight carries the simulated transaction's error and program logs in its `data`),
+/// a simulation that reports an error, or a signature status that reports the landed transaction
+/// failed. `pqtlsn_sol_seat::soltx::refusal` reads one from the RPC's JSON.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct RpcRefusal {
+    /// The endpoint that said it.
+    pub host: String,
+    /// The JSON-RPC method that was answered (`sendTransaction`, `simulateTransaction`,
+    /// `getSignatureStatuses`).
+    pub method: String,
+    /// The JSON-RPC error code (-32002 for a failed preflight); `None` when the call itself
+    /// succeeded and its result reports the transaction's error.
+    pub code: Option<i64>,
+    /// The JSON-RPC error message; empty when there was no JSON-RPC error.
+    pub message: String,
+    /// The transaction's error as the RPC's JSON gave it (`{"InstructionError":[0,{"Custom":3}]}`,
+    /// `"BlockhashNotFound"`), when the transaction was simulated or executed.
+    pub err: Option<String>,
+    /// The instruction that failed (`InstructionError`'s index).
+    pub instruction: Option<u8>,
+    /// The failing program's own error number (`InstructionError`'s `Custom`).
+    pub custom: Option<u32>,
+    /// The program logs of the simulation or execution, in order.
+    pub logs: Vec<String>,
+}
+
+impl RpcRefusal {
+    /// The line that explains the refusal: the last line a program logged (`Program log: …`), or
+    /// the last event (`Program data: …`, base64 parts) whose every part is printable text, as
+    /// the program's attestation refusals are; the parts joined by `: `.
+    #[must_use]
+    pub fn said(&self) -> Option<String> {
+        self.logs
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("Program log: ").map(str::to_string).or_else(|| l.strip_prefix("Program data: ").and_then(data_text)))
+    }
+}
+
+/// The parts of a `Program data:` log line (base64, space-separated) as text joined by `: `, when
+/// every part is printable UTF-8.
+fn data_text(parts: &str) -> Option<String> {
+    parts
+        .split_whitespace()
+        .map(|b| pqtlsn_crypto::base64_decode(b.as_bytes()).and_then(|d| String::from_utf8(d).ok()).filter(|t| t.chars().all(|c| !c.is_control())))
+        .collect::<Option<Vec<_>>>()
+        .map(|v| v.join(": "))
+}
+
+/// `host method: JSON-RPC <code> <message>; instruction <i> failed with the program's error <n>
+/// (<err>); its log: <line>`, each part only when the RPC gave it.
+impl core::fmt::Display for RpcRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}:", self.host, self.method)?;
+        let mut sep = " ";
+        if let Some(code) = self.code {
+            write!(f, " JSON-RPC {code} {}", self.message)?;
+            sep = "; ";
+        }
+        match (self.instruction, self.custom, &self.err) {
+            (Some(i), Some(n), Some(err)) => write!(f, "{sep}instruction {i} failed with the program's error {n} ({err})")?,
+            (Some(i), None, Some(err)) => write!(f, "{sep}instruction {i} failed ({err})")?,
+            (_, _, Some(err)) => write!(f, "{sep}transaction error {err}")?,
+            (_, _, None) if self.code.is_none() => write!(f, "{sep}refused")?,
+            _ => {}
+        }
+        if let Some(line) = self.said() {
+            write!(f, "; its log: {line}")?;
+        }
+        Ok(())
+    }
 }
 
 impl MpcError {
@@ -78,6 +155,7 @@ impl core::fmt::Display for MpcError {
             Self::Tls(m) => write!(f, "TLS: {m}"),
             Self::Io { what, error, .. } => write!(f, "{what}: {error}"),
             Self::Signer(m) => write!(f, "the signer refused: {m}"),
+            Self::Rpc { what, refusal } => write!(f, "{what}: {refusal}"),
         }
     }
 }

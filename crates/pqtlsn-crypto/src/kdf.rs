@@ -2,7 +2,8 @@
 //! over SHA-256 and SHA-384.
 
 use crate::sha2::{Sha256, Sha384};
-use zeroize::Zeroize;
+use hkdf::Hkdf;
+use hmac::{KeyInit, Mac};
 
 /// The hash of a TLS 1.3 cipher suite.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -84,53 +85,46 @@ impl Transcript {
     }
 }
 
-/// `HMAC(key, parts[0] || parts[1] || ...)`.
+/// `HMAC(key, parts[0] || parts[1] || ...)` (RustCrypto `hmac`).
 #[must_use]
 pub fn hmac(alg: HashAlg, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
-    let bl = alg.block_len();
-    let mut k = vec![0u8; bl];
-    if key.len() > bl {
-        let d = alg.hash(key);
-        k[..d.len()].copy_from_slice(&d);
-    } else {
-        k[..key.len()].copy_from_slice(key);
+    fn run<D: hmac::digest::block_api::EagerHash>(key: &[u8], parts: &[&[u8]]) -> Vec<u8>
+    where
+        hmac::Hmac<D>: KeyInit + Mac,
+    {
+        let mut m = <hmac::Hmac<D> as KeyInit>::new_from_slice(key).expect("HMAC takes a key of any length");
+        for p in parts {
+            m.update(p);
+        }
+        m.finalize().into_bytes().to_vec()
     }
-    let mut ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
-    let mut opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-    let mut inner = Transcript::new(alg);
-    inner.update(&ipad);
-    for p in parts {
-        inner.update(p);
+    match alg {
+        HashAlg::Sha256 => run::<sha2::Sha256>(key, parts),
+        HashAlg::Sha384 => run::<sha2::Sha384>(key, parts),
     }
-    let mut ih = inner.finalize();
-    let out = alg.hash_parts(&[&opad, &ih]);
-    k.zeroize();
-    ipad.zeroize();
-    opad.zeroize();
-    ih.zeroize();
-    out
 }
 
-/// `HKDF-Extract(salt, ikm)`.
+/// `HKDF-Extract(salt, ikm)` (RustCrypto `hkdf`).
 #[must_use]
 pub fn hkdf_extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
-    hmac(alg, salt, &[ikm])
+    match alg {
+        HashAlg::Sha256 => Hkdf::<sha2::Sha256>::extract(Some(salt), ikm).0.to_vec(),
+        HashAlg::Sha384 => Hkdf::<sha2::Sha384>::extract(Some(salt), ikm).0.to_vec(),
+    }
 }
 
-/// `HKDF-Expand(prk, info, len)`.
+/// `HKDF-Expand(prk, info, len)` (RustCrypto `hkdf`). Panics when `prk` is shorter than the hash
+/// (RFC 5869 section 2.3 requires at least one hash length; every PRK here is an extract output or
+/// a TLS 1.3 secret) or `len` exceeds `255` hash lengths.
 #[must_use]
 pub fn hkdf_expand(alg: HashAlg, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
-    assert!(len <= 255 * alg.out_len());
-    let mut out = Vec::with_capacity(len);
-    let mut t: Vec<u8> = Vec::new();
-    let mut counter = 1u8;
-    while out.len() < len {
-        t = hmac(alg, prk, &[&t, info, &[counter]]);
-        let n = (len - out.len()).min(t.len());
-        out.extend_from_slice(&t[..n]);
-        counter = counter.wrapping_add(1);
+    const SHORT: &str = "an HKDF PRK is at least one hash long";
+    const LONG: &str = "HKDF-Expand gives at most 255 hash lengths";
+    let mut out = vec![0u8; len];
+    match alg {
+        HashAlg::Sha256 => Hkdf::<sha2::Sha256>::from_prk(prk).expect(SHORT).expand(info, &mut out).expect(LONG),
+        HashAlg::Sha384 => Hkdf::<sha2::Sha384>::from_prk(prk).expect(SHORT).expand(info, &mut out).expect(LONG),
     }
-    t.zeroize();
     out
 }
 
@@ -196,5 +190,91 @@ mod tests {
             hex(&hkdf_expand(HashAlg::Sha256, &prk, &info, 42)),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         );
+    }
+
+    /// The hand-written HMAC and HKDF this module replaced, kept only until the differential test
+    /// below has run.
+    mod hand {
+        use super::super::{HashAlg, Transcript};
+        use zeroize::Zeroize;
+
+        /// `HMAC(key, parts[0] || parts[1] || ...)`.
+        #[must_use]
+        pub fn hmac(alg: HashAlg, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+            let bl = alg.block_len();
+            let mut k = vec![0u8; bl];
+            if key.len() > bl {
+                let d = alg.hash(key);
+                k[..d.len()].copy_from_slice(&d);
+            } else {
+                k[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+            let mut opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+            let mut inner = Transcript::new(alg);
+            inner.update(&ipad);
+            for p in parts {
+                inner.update(p);
+            }
+            let mut ih = inner.finalize();
+            let out = alg.hash_parts(&[&opad, &ih]);
+            k.zeroize();
+            ipad.zeroize();
+            opad.zeroize();
+            ih.zeroize();
+            out
+        }
+
+        /// `HKDF-Extract(salt, ikm)`.
+        #[must_use]
+        pub fn hkdf_extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+            hmac(alg, salt, &[ikm])
+        }
+
+        /// `HKDF-Expand(prk, info, len)`.
+        #[must_use]
+        pub fn hkdf_expand(alg: HashAlg, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+            assert!(len <= 255 * alg.out_len());
+            let mut out = Vec::with_capacity(len);
+            let mut t: Vec<u8> = Vec::new();
+            let mut counter = 1u8;
+            while out.len() < len {
+                t = hmac(alg, prk, &[&t, info, &[counter]]);
+                let n = (len - out.len()).min(t.len());
+                out.extend_from_slice(&t[..n]);
+                counter = counter.wrapping_add(1);
+            }
+            t.zeroize();
+            out
+        }
+    }
+
+    /// The crates against the hand-written HMAC / HKDF they replaced: keys of every length around
+    /// both block sizes, random messages split into random parts, extract with empty and random
+    /// salts, expand to every length up to 3 hash outputs.
+    #[test]
+    fn differential_against_the_replaced_implementation() {
+        let mut prg = crate::rng::Prg::new(&[0x6b; 32], 9);
+        for alg in [HashAlg::Sha256, HashAlg::Sha384] {
+            for klen in 0..=200usize {
+                let key = prg.bytes(klen);
+                let msg = {
+                    let n = prg.below(300) as usize;
+                    prg.bytes(n)
+                };
+                let cut = prg.below(msg.len() as u64 + 1) as usize;
+                let parts: [&[u8]; 3] = [&msg[..cut], b"", &msg[cut..]];
+                assert_eq!(hmac(alg, &key, &parts), hand::hmac(alg, &key, &parts), "{alg:?} {klen}");
+                assert_eq!(hkdf_extract(alg, &key, &msg), hand::hkdf_extract(alg, &key, &msg));
+            }
+            let prk = hkdf_extract(alg, b"", &prg.bytes(32));
+            for len in 0..=3 * alg.out_len() {
+                let info = {
+                    let n = prg.below(80) as usize;
+                    prg.bytes(n)
+                };
+                assert_eq!(hkdf_expand(alg, &prk, &info, len), hand::hkdf_expand(alg, &prk, &info, len), "{alg:?} {len}");
+            }
+        }
     }
 }

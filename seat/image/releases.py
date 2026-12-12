@@ -50,7 +50,8 @@ What lint verifies, trusting nothing the file states:
     its platform hash, recomputed; its event log replays (eventlog.py) to the quote's RTMR0, RTMR1, RTMR2 and RTMR3;
     its collateral is dcap-qvl JSON whose tcb_info is signed by a certificate Intel's SGX Root CA signed and names
     the FMSPC of the quote's PCK certificate, and `checked_at` lies within that tcb_info's issueDate..nextUpdate;
-    its launch endorsement holds the MRTD.
+    its launch endorsement is Google's for the MRTD: signed by a certificate Google's pinned root signed, valid at
+    `checked_at`, its signed TDX measurements including the MRTD (the rule above check_launch_endorsement).
   - the quote check, an implementation apart from the Rust checker: the PCK chain is a leaf, a CA and Intel's SGX
     Root CA (the key pinned below), each certificate signed by the next; the QE report signed by the PCK key, binding
     the attestation key (REPORTDATA = SHA-256(attestation key || QE auth data) || 32 zero bytes), Intel's TD QE
@@ -59,8 +60,8 @@ What lint verifies, trusting nothing the file states:
     a date not before the entry's own and a reason.
 
 What it leaves to the Rust tool: the TCB status, the QE identity and revocation, judged against the collateral at
-`checked_at` (`pqtlsn-sol measurements follow`, which runs pqtlsn_attest::host::check_quote then), and the Google
-signature on the launch endorsement (gce-tcb-verifier). No dependencies beyond Python 3.
+`checked_at` (`pqtlsn-sol measurements follow`, which runs pqtlsn_attest::host::check_quote then). No dependencies
+beyond Python 3.
 """
 import base64
 import datetime
@@ -296,6 +297,241 @@ def chain_to_intel(certs, what):
             raise Refused(f"{what}: a certificate's issuer is not the next one's subject")
         if not child.signed_by(parent.key):
             raise Refused(f"{what}: a certificate's signature does not verify under the next one's key")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Google's launch endorsement of a firmware (gce-tcb-verifier, proto/endorsement.proto), the same rule as
+# sol/client/src/endorsement.rs.
+#
+# An endorsement vouches for MRTD m at time t iff
+#   - it is protobuf: VMLaunchEndorsement holds serialized_uefi_golden (1) and signature (2), each exactly once; the
+#     golden (VMGoldenMeasurement) holds cert (4) and tdx (8) exactly once; tdx (VMTdx) holds measurements (2), each
+#     holding mrtd (3) at most once. Other fields of the wire types 0, 1, 2 and 5 are skipped.
+#   - cert is an X.509 v3 certificate whose signature algorithm, inside and outside the signed part, is exactly
+#     RSASSA-PSS with SHA-256, MGF1-SHA-256 and a 32-byte salt; its issuer is the pinned root's subject, byte for byte;
+#     its signature verifies under the root's key; t lies in its validity and in the root's; its key is rsaEncryption
+#     with a modulus of 2048 to 8192 bits and an odd exponent of 3 to 2^33 - 1.
+#   - signature is RSASSA-PSS/SHA-256 (salt 32) over the golden's bytes under cert's key, exactly the modulus' length.
+#   - one of tdx's measurements has mrtd m.
+# The golden's ca_bundle is not read: the root is Google's published one, pinned below, never one the endorsement
+# brings.
+
+# Google's root for these endorsements, as served on 2026-12-12 (fetched once, 16:43:35Z) from
+# https://pki.goog/cloud_integrity/GCE-cc-tcb-root_1.crt (gce-tcb-verifier's gcetcbendorsement.DefaultRootURL), DER,
+# identical to the ca_bundle of both endorsements in gcp-2026-12-12/. CN=GCE-cc-tcb-root, serial 1, RSA-4096,
+# 2023-10-16 to 2048-10-15.
+GCE_TCB_ROOT_FILE = os.path.join(HERE, "gce-cc-tcb-root_1.crt")
+GCE_TCB_ROOT_SHA256 = "e876bc6978bf4f3da445f98a0a82363c8c0bae5a1fc033c6df65846a6cb0f18c"
+
+OID_RSA_ENCRYPTION = oid("1.2.840.113549.1.1.1")
+# AlgorithmIdentifier { id-RSASSA-PSS, { sha256, mgf1(sha256), saltLength 32 } }, the one encoding accepted.
+RSA_PSS_SHA256_ALG = bytes.fromhex(
+    "3041" "06092a864886f70d01010a" "3034"
+    "a00f" "300d06096086480165030402010500"
+    "a11c" "301a06092a864886f70d010108" "300d06096086480165030402010500"
+    "a203" "020120")
+
+
+def x509_time(der, t):
+    """Unix seconds of an X.509 Time (UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ)."""
+    s = der[t[2]:t[3]].decode("ascii", "replace")
+    try:
+        if t[0] == 0x17 and len(s) == 13:
+            yy = int(s[:2])
+            s = ("20" if yy < 50 else "19") + s
+        elif t[0] != 0x18 or len(s) != 15:
+            raise ValueError
+        d = datetime.datetime.strptime(s, "%Y%m%d%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        raise Refused("certificate: a validity time") from None
+    return int(d.timestamp())
+
+
+def mgf1_sha256(seed, n):
+    out = b""
+    for i in range((n + 31) // 32):
+        out += hashlib.sha256(seed + i.to_bytes(4, "big")).digest()
+    return out[:n]
+
+
+def rsa_pss_sha256_verify(n, e, msg, sig):
+    """Whether `sig` is RSASSA-PSS (RFC 8017 9.1.2: SHA-256, MGF1-SHA-256, salt 32) of `msg` under (n, e)."""
+    k = (n.bit_length() + 7) // 8
+    if len(sig) != k or int.from_bytes(sig, "big") >= n:
+        return False
+    em_bits = n.bit_length() - 1
+    em_len = (em_bits + 7) // 8
+    em = pow(int.from_bytes(sig, "big"), e, n).to_bytes(k, "big")
+    if em[:k - em_len] != bytes(k - em_len):
+        return False
+    em = em[k - em_len:]
+    h_len = s_len = 32
+    if em_len < h_len + s_len + 2 or em[-1] != 0xBC:
+        return False
+    masked, h = em[:em_len - h_len - 1], em[em_len - h_len - 1:-1]
+    top = 8 * em_len - em_bits
+    if top and masked[0] >> (8 - top):
+        return False
+    db = bytearray(a ^ b for a, b in zip(masked, mgf1_sha256(h, len(masked))))
+    if top:
+        db[0] &= 0xFF >> top
+    pad = em_len - h_len - s_len - 2
+    if db[:pad] != bytes(pad) or db[pad] != 1:
+        return False
+    salt = bytes(db[pad + 1:])
+    return hashlib.sha256(bytes(8) + hashlib.sha256(msg).digest() + salt).digest() == h
+
+
+class RsaPssCert:
+    """An X.509 v3 certificate signed with RSASSA-PSS/SHA-256 (salt 32) and holding an RSA key."""
+
+    def __init__(self, der):
+        top = expect(tlv(der, 0), 0x30, "Certificate")
+        if top[3] != len(der):
+            raise Refused("certificate: bytes after it")
+        parts = items(der, top[2], top[3])
+        if len(parts) != 3:
+            raise Refused("certificate: not tbsCertificate, signatureAlgorithm, signatureValue")
+        tbs, alg, sig = parts
+        self.tbs = der[expect(tbs, 0x30, "tbsCertificate")[1]:tbs[3]]
+        if der[alg[1]:alg[3]] != RSA_PSS_SHA256_ALG:
+            raise Refused("certificate: not signed with RSASSA-PSS/SHA-256, salt 32")
+        expect(sig, 0x03, "signatureValue")
+        if der[sig[2]] != 0:
+            raise Refused("certificate: signature BIT STRING has unused bits")
+        self.sig = der[sig[2] + 1:sig[3]]
+        f = items(der, tbs[2], tbs[3])
+        if len(f) < 7 or f[0][0] != 0xA0 or der[f[0][2]:f[0][3]] != b"\x02\x01\x02":
+            raise Refused("certificate: not X.509 v3")
+        _version, serial, inner_alg, issuer, validity, subject, spki = f[:7]
+        expect(serial, 0x02, "serialNumber")
+        if der[inner_alg[1]:inner_alg[3]] != RSA_PSS_SHA256_ALG:
+            raise Refused("certificate: tbsCertificate names another signature algorithm")
+        self.issuer = der[expect(issuer, 0x30, "issuer")[1]:issuer[3]]
+        self.subject = der[expect(subject, 0x30, "subject")[1]:subject[3]]
+        times = items(der, *expect(validity, 0x30, "Validity")[2:])
+        if len(times) != 2:
+            raise Refused("certificate: validity is not two times")
+        self.not_before, self.not_after = x509_time(der, times[0]), x509_time(der, times[1])
+        ka, kb = items(der, *expect(spki, 0x30, "subjectPublicKeyInfo")[2:])
+        ids = items(der, *expect(ka, 0x30, "AlgorithmIdentifier")[2:])
+        if [(t[0], der[t[2]:t[3]]) for t in ids] != [(0x06, OID_RSA_ENCRYPTION), (0x05, b"")]:
+            raise Refused("certificate: not an RSA key")
+        expect(kb, 0x03, "subjectPublicKey")
+        if der[kb[2]] != 0:
+            raise Refused("certificate: key BIT STRING has unused bits")
+        rsa = expect(tlv(der, kb[2] + 1, kb[3]), 0x30, "RSAPublicKey")
+        ne = items(der, rsa[2], rsa[3])
+        if rsa[3] != kb[3] or len(ne) != 2:
+            raise Refused("certificate: RSAPublicKey is not two INTEGERs")
+        self.n, self.e = der_uint(der, ne[0]), der_uint(der, ne[1])
+        if not 2048 <= self.n.bit_length() <= 8192 or not (self.e % 2 == 1 and 3 <= self.e < 2**33):
+            raise Refused("certificate: an RSA key outside 2048-8192 bits or an exponent outside 3..2^33")
+
+    def signed_by(self, key):
+        return rsa_pss_sha256_verify(key.n, key.e, self.tbs, self.sig)
+
+    def valid_at(self, t):
+        return self.not_before <= t <= self.not_after
+
+
+def protobuf_fields(b, what):
+    """The fields of the protobuf message `b`, in order: (number, wire type, value) with a varint as an int and a
+    length-delimited field as bytes; fixed32/fixed64 as bytes. Groups and truncation are refused."""
+    out, i = [], 0
+
+    def varint():
+        nonlocal i
+        v = shift = 0
+        while True:
+            if i >= len(b) or shift > 63:
+                raise Refused(f"{what}: a truncated varint")
+            c = b[i]
+            i += 1
+            v |= (c & 0x7F) << shift
+            shift += 7
+            if not c & 0x80:
+                if v >> 64:
+                    raise Refused(f"{what}: a varint past 64 bits")
+                return v
+
+    while i < len(b):
+        key = varint()
+        number, wire = key >> 3, key & 7
+        if number == 0:
+            raise Refused(f"{what}: field number 0")
+        if wire == 0:
+            out.append((number, wire, varint()))
+        elif wire in (1, 5):
+            size = 8 if wire == 1 else 4
+            if i + size > len(b):
+                raise Refused(f"{what}: truncated")
+            out.append((number, wire, b[i:i + size]))
+            i += size
+        elif wire == 2:
+            size = varint()
+            if i + size > len(b):
+                raise Refused(f"{what}: a field runs past the message")
+            out.append((number, wire, b[i:i + size]))
+            i += size
+        else:
+            raise Refused(f"{what}: wire type {wire}")
+    return out
+
+
+def protobuf_bytes(fields, number, what, required=True):
+    """The one length-delimited field `number` of `fields` (None if absent and not `required`)."""
+    found = [v for n, w, v in fields if n == number]
+    if len(found) > 1:
+        raise Refused(f"{what}: field {number} more than once")
+    if not found:
+        if required:
+            raise Refused(f"{what}: no field {number}")
+        return None
+    if not isinstance(found[0], bytes) or [w for n, w, _ in fields if n == number] != [2]:
+        raise Refused(f"{what}: field {number} is not length-delimited")
+    return found[0]
+
+
+def gce_tcb_root():
+    """Google's pinned root (the file beside this one, its SHA-256 checked)."""
+    der = read(GCE_TCB_ROOT_FILE)
+    if hashlib.sha256(der).hexdigest() != GCE_TCB_ROOT_SHA256:
+        raise Refused(f"{GCE_TCB_ROOT_FILE} is not the pinned GCE-cc-tcb-root_1")
+    return der
+
+
+def check_launch_endorsement(data, mrtd, t, root_der=None):
+    """That the launch endorsement `data` vouches for `mrtd` (48 bytes) at Unix time `t` under Google's root (the rule
+    above); Refused otherwise. `root_der` is for tests: another root to check the same rule against."""
+    root = RsaPssCert(gce_tcb_root() if root_der is None else root_der)
+    top = protobuf_fields(data, "endorsement")
+    golden_bytes = protobuf_bytes(top, 1, "endorsement")
+    signature = protobuf_bytes(top, 2, "endorsement")
+    golden = protobuf_fields(golden_bytes, "endorsement golden")
+    cert_der = protobuf_bytes(golden, 4, "endorsement golden", required=False)
+    if not cert_der:
+        raise Refused("endorsement: no signer certificate")
+    cert = RsaPssCert(cert_der)
+    if cert.issuer != root.subject:
+        raise Refused("endorsement: the signer certificate's issuer is not Google's root")
+    if not cert.signed_by(root):
+        raise Refused("endorsement: the signer certificate is not signed by Google's root")
+    if not (cert.valid_at(t) and root.valid_at(t)):
+        raise Refused(f"endorsement: the signer certificate or the root is not valid at {t}")
+    if not rsa_pss_sha256_verify(cert.n, cert.e, golden_bytes, signature):
+        raise Refused("endorsement: its signature does not verify under the signer certificate")
+    tdx = protobuf_fields(protobuf_bytes(golden, 8, "endorsement golden"), "endorsement tdx")
+    mrtds = []
+    for n, w, v in tdx:
+        if n == 2:
+            if w != 2:
+                raise Refused("endorsement tdx: a measurement is not a message")
+            m = protobuf_bytes(protobuf_fields(v, "endorsement measurement"), 3, "endorsement measurement", required=False)
+            if m is not None:
+                mrtds.append(m)
+    if mrtd not in mrtds:
+        raise Refused("endorsement: Google's signed measurements do not include the MRTD")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -564,8 +800,10 @@ def lint_platform(e, base):
             bad.append(f"evidence.checked_at {ev['checked_at']} is outside the tcb_info's {issued}..{next_update}")
     except Refused as x:
         bad.append(f"evidence.collateral: {x}")
-    if bytes.fromhex(e["mrtd"]) not in read(paths["launch_endorsement"]):
-        bad.append("evidence.launch_endorsement does not name the MRTD")
+    try:
+        check_launch_endorsement(read(paths["launch_endorsement"]), bytes.fromhex(e["mrtd"]), ev["checked_at"])
+    except Refused as x:
+        bad.append(f"evidence.launch_endorsement: {x}")
     return bad
 
 

@@ -17,7 +17,8 @@
 //!     more for a response the stream began and did not end), `split_err u8` (the splitter's first
 //!     error code, 0 none), `at_boundary u8` (the stream ends between two responses), 6 zero bytes;
 //!   - per message, [`MESSAGE_LEN`] bytes: the program's entry (`code u32` of its first query
-//!     that did not match, `query u8`, `flags u8` bit 0 the response was read to its end), but with
+//!     that did not match, `query u8`, `flags u8` bit 0 the response was read to its end, bit 1 a
+//!     query took its value at its first occurrence), but with
 //!     the status its query 0's extractor read in the entry's zero `u16`, then `date_unix u64`;
 //!     then for each query a result row as the program stores one (`code u32, kind u8, len u8,
 //!     zero u16, value [128]`). A message not read to its end has each query's `finish` there, as
@@ -26,7 +27,7 @@
 
 use core::cell::UnsafeCell;
 use pqtlsn_sol_extract::{Error, Extractor, Query, Splitter};
-use pqtlsn_sol_wire::account::request::{ENTRY_LEN, ENTRY_WHOLE, MAX_REQUESTS, RESULT_ROW_LEN};
+use pqtlsn_sol_wire::account::request::{ENTRY_FIRST_MATCH, ENTRY_LEN, ENTRY_WHOLE, MAX_REQUESTS, RESULT_ROW_LEN};
 
 pub use pqtlsn_sol_wire::account::request::MAX_QUERIES;
 
@@ -159,7 +160,9 @@ fn put_message(out: &mut [u8; OUTPUT_LEN], i: usize, queries: &[Query], ext: &mu
     let (status, date) = ext.first().map_or((0, 0), |e| (e.status, e.date_unix));
     m[..4].copy_from_slice(&code.to_le_bytes());
     m[4] = query;
-    m[5] = if whole { ENTRY_WHOLE } else { 0 };
+    // As the program's entry: a response read whole in which a query took its value at its first
+    // occurrence (the extractor skimmed the rest of its body).
+    m[5] = if whole { ENTRY_WHOLE | if ext.iter().any(|e| e.skim != 0) { ENTRY_FIRST_MATCH } else { 0 } } else { 0 };
     m[6..8].copy_from_slice(&status.to_le_bytes());
     m[8..16].copy_from_slice(&date.to_le_bytes());
 }

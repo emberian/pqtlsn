@@ -306,7 +306,7 @@ export class Layouts {
       const at = h.RESULTS + (Math.max(n, 1) - 1) * c.RESULT_ROW_LEN + i * c.ENTRY_LEN;
       if (!h.RESULTS || at + c.ENTRY_LEN > data.length) break;
       const e = data.subarray(at, at + c.ENTRY_LEN);
-      entries.push({ code: uint(e, 0, 4), query: e[4], whole: (e[5] & 1) === 1, date: uint(e, 8, 8) });
+      entries.push({ code: uint(e, 0, 4), query: e[4], whole: (e[5] & 1) === 1, firstMatch: (e[5] & 2) === 2, date: uint(e, 8, 8) });
     }
     const url = h.URL.slice(0, Math.min(h.URL_LEN, h.URL.length));
     // The seats it lists (N_SEATS of the MAX_SEATS slots at SEATS); the serving one is SEAT, zero

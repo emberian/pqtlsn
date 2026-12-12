@@ -147,7 +147,9 @@ pub fn unseal(program: &[u8; 32], request: &[u8; 32], data: &[u8], records: &[u8
         _ => return Err(UnsealError::Malformed("a suite the program does not open")),
     };
     let list = split(records);
-    let opened = pqtlsn_mpc::notarize::decrypt_response(suite, &secret, &list).ok();
+    // Read by the request's response check, as `open_as_the_program` read it.
+    let check = pqtlsn_wire::table::Check::from_byte(data[rq::CHECK]).ok_or(UnsealError::Malformed("a response check the program does not run"))?;
+    let opened = pqtlsn_mpc::notarize::decrypt_response(suite, &secret, &list, check).ok();
     Ok(Unsealed {
         secret,
         outcome,

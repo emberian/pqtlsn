@@ -1,11 +1,11 @@
-//! AES-GCM (NIST SP 800-38D) with 128- and 256-bit keys and 96-bit nonces, and the counter-block and GHASH-input
-//! helpers the MPC engine evaluates on shares.
+//! AES-GCM (NIST SP 800-38D) with 128- and 256-bit keys and 96-bit nonces, from RustCrypto
+//! `aes-gcm` and `ghash`, and the counter-block and GHASH-input layouts the MPC engine evaluates on
+//! shares.
 
-use crate::aes::Aes;
-use crate::ct::ct_eq;
-use crate::gf128::mul_gcm;
-use zeroize::Zeroize;
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use ghash::universal_hash::UniversalHash;
 
+#[cfg(test)]
 const TAG_LEN: usize = 16;
 
 /// J0-style counter block: `nonce || be32(counter)`. (Counter 1 is the tag mask block, 2.. are
@@ -37,51 +37,27 @@ pub fn ghash_blocks(aad: &[u8], ciphertext: &[u8]) -> Vec<[u8; 16]> {
     out
 }
 
-/// `GHASH_H` over `ghash_blocks(aad, ciphertext)` (Horner: `y = (y ^ block) * H`).
+/// `GHASH_H` over `ghash_blocks(aad, ciphertext)` (Horner: `y = (y ^ block) * H`), by `ghash`.
 #[must_use]
 pub fn ghash(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    ghash_u128(u128::from_be_bytes(*h), aad, ciphertext).to_be_bytes()
+    let mut g = ghash::GHash::new(&ghash::Key::from(*h));
+    g.update_padded(aad);
+    g.update_padded(ciphertext);
+    let mut lens = [0u8; 16];
+    lens[..8].copy_from_slice(&(8 * aad.len() as u64).to_be_bytes());
+    lens[8..].copy_from_slice(&(8 * ciphertext.len() as u64).to_be_bytes());
+    g.update(&[ghash::Block::from(lens)]);
+    g.finalize().into()
 }
 
-/// [`ghash`] folding the blocks as it reads them: no copy of the input is made.
-fn ghash_u128(h: u128, aad: &[u8], ciphertext: &[u8]) -> u128 {
-    let mut y = 0u128;
-    for part in [aad, ciphertext] {
-        for chunk in part.chunks(16) {
-            let mut b = [0u8; 16];
-            b[..chunk.len()].copy_from_slice(chunk);
-            y = mul_gcm(y ^ u128::from_be_bytes(b), h);
-        }
-    }
-    let lens = (u128::from(8 * aad.len() as u64) << 64) | u128::from(8 * ciphertext.len() as u64);
-    mul_gcm(y ^ lens, h)
+enum Cipher {
+    Aes128(aes_gcm::Aes128Gcm),
+    Aes256(aes_gcm::Aes256Gcm),
 }
 
-/// XOR the CTR keystream (counter blocks 2..) into `data`.
-fn ctr_xor(aes: &Aes, nonce: &[u8; 12], data: &mut [u8]) {
-    let mut counter = 2u32;
-    for chunk in data.chunks_mut(16) {
-        let mut ks = aes.encrypt_block(&counter_block(nonce, counter));
-        for (d, k) in chunk.iter_mut().zip(ks.iter()) {
-            *d ^= k;
-        }
-        ks.zeroize();
-        counter = counter.wrapping_add(1);
-    }
-}
-
-/// AES-GCM under one key: the expanded key and `H = AES_K(0)` made once, for every message sealed
-/// or opened under it (a TLS connection's records), both wiped on drop.
-pub struct AesGcm {
-    aes: Aes,
-    h: u128,
-}
-
-impl Drop for AesGcm {
-    fn drop(&mut self) {
-        self.h.zeroize();
-    }
-}
+/// AES-GCM under one key: the expanded key and `H` made once, for every message sealed or opened
+/// under it (a TLS connection's records), wiped on drop.
+pub struct AesGcm(Cipher);
 
 impl AesGcm {
     /// # Panics
@@ -89,47 +65,41 @@ impl AesGcm {
     /// On a key that is not 16 or 32 bytes.
     #[must_use]
     pub fn new(key: &[u8]) -> Self {
-        let aes = Aes::new(key);
-        let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
-        Self { aes, h }
-    }
-
-    /// `GHASH_H(aad, ciphertext) ^ AES_K(nonce || 1)`.
-    fn tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-        let mut mask = self.aes.encrypt_block(&counter_block(nonce, 1));
-        let t = (ghash_u128(self.h, aad, ciphertext) ^ u128::from_be_bytes(mask)).to_be_bytes();
-        mask.zeroize();
-        t
+        Self(match key.len() {
+            16 => Cipher::Aes128(aes_gcm::Aes128Gcm::new_from_slice(key).expect("16 bytes")),
+            32 => Cipher::Aes256(aes_gcm::Aes256Gcm::new_from_slice(key).expect("32 bytes")),
+            n => panic!("an AES key is 16 or 32 bytes, not {n}"),
+        })
     }
 
     /// `ciphertext || 16-byte tag`.
     #[must_use]
     pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
-        out.extend_from_slice(plaintext);
-        ctr_xor(&self.aes, nonce, &mut out);
-        let t = self.tag(nonce, aad, &out);
-        out.extend_from_slice(&t);
-        out
+        let (n, p) = (&(*nonce).into(), Payload { msg: plaintext, aad });
+        match &self.0 {
+            Cipher::Aes128(c) => c.encrypt(n, p),
+            Cipher::Aes256(c) => c.encrypt(n, p),
+        }
+        .expect("a TLS record is far below GCM's length limit")
     }
 
     /// `None` on a bad tag (constant-time compare) or input shorter than a tag.
     #[must_use]
     pub fn open(&self, nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
-        let ct_len = ciphertext_and_tag.len().checked_sub(TAG_LEN)?;
-        let (ct, received) = ciphertext_and_tag.split_at(ct_len);
-        if !ct_eq(&self.tag(nonce, aad, ct), received) {
-            return None;
+        let (n, p) = (&(*nonce).into(), Payload { msg: ciphertext_and_tag, aad });
+        match &self.0 {
+            Cipher::Aes128(c) => c.decrypt(n, p),
+            Cipher::Aes256(c) => c.decrypt(n, p),
         }
-        let mut out = ct.to_vec();
-        ctr_xor(&self.aes, nonce, &mut out);
-        Some(out)
+        .ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aes::Aes;
+    use crate::gf128::mul_gcm;
     use crate::{hex, unhex};
 
     /// Audit N7: one keyed context over many messages gives the bytes a fresh context gives each,
@@ -236,5 +206,139 @@ mod tests {
         assert_eq!(AesGcm::new(&key).open(&iv, &aad, &sealed[..n - 1]), None);
         assert_eq!(AesGcm::new(&key).open(&iv, &aad, &sealed[..TAG_LEN - 1]), None);
         assert_eq!(AesGcm::new(&key).open(&iv, &aad, &sealed), Some(pt));
+    }
+
+    /// The hand-written GHASH and GCM the crates replaced (over the crate AES), kept only until the
+    /// differential test below has run.
+    #[allow(dead_code)]
+    mod hand {
+        use super::super::counter_block;
+        use crate::aes::Aes;
+        use crate::ct::ct_eq;
+        use crate::gf128::mul_gcm;
+        use zeroize::Zeroize;
+        const TAG_LEN: usize = 16;
+
+        /// `GHASH_H` over `ghash_blocks(aad, ciphertext)` (Horner: `y = (y ^ block) * H`).
+        #[must_use]
+        pub fn ghash(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+            ghash_u128(u128::from_be_bytes(*h), aad, ciphertext).to_be_bytes()
+        }
+
+        /// [`ghash`] folding the blocks as it reads them: no copy of the input is made.
+        fn ghash_u128(h: u128, aad: &[u8], ciphertext: &[u8]) -> u128 {
+            let mut y = 0u128;
+            for part in [aad, ciphertext] {
+                for chunk in part.chunks(16) {
+                    let mut b = [0u8; 16];
+                    b[..chunk.len()].copy_from_slice(chunk);
+                    y = mul_gcm(y ^ u128::from_be_bytes(b), h);
+                }
+            }
+            let lens = (u128::from(8 * aad.len() as u64) << 64) | u128::from(8 * ciphertext.len() as u64);
+            mul_gcm(y ^ lens, h)
+        }
+
+        /// XOR the CTR keystream (counter blocks 2..) into `data`.
+        fn ctr_xor(aes: &Aes, nonce: &[u8; 12], data: &mut [u8]) {
+            let mut counter = 2u32;
+            for chunk in data.chunks_mut(16) {
+                let mut ks = aes.encrypt_block(&counter_block(nonce, counter));
+                for (d, k) in chunk.iter_mut().zip(ks.iter()) {
+                    *d ^= k;
+                }
+                ks.zeroize();
+                counter = counter.wrapping_add(1);
+            }
+        }
+
+        /// AES-GCM under one key: the expanded key and `H = AES_K(0)` made once, for every message sealed
+        /// or opened under it (a TLS connection's records), both wiped on drop.
+        pub struct AesGcm {
+            aes: Aes,
+            h: u128,
+        }
+
+        impl Drop for AesGcm {
+            fn drop(&mut self) {
+                self.h.zeroize();
+            }
+        }
+
+        impl AesGcm {
+            /// # Panics
+            ///
+            /// On a key that is not 16 or 32 bytes.
+            #[must_use]
+            pub fn new(key: &[u8]) -> Self {
+                let aes = Aes::new(key);
+                let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+                Self { aes, h }
+            }
+
+            /// `GHASH_H(aad, ciphertext) ^ AES_K(nonce || 1)`.
+            fn tag(&self, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+                let mut mask = self.aes.encrypt_block(&counter_block(nonce, 1));
+                let t = (ghash_u128(self.h, aad, ciphertext) ^ u128::from_be_bytes(mask)).to_be_bytes();
+                mask.zeroize();
+                t
+            }
+
+            /// `ciphertext || 16-byte tag`.
+            #[must_use]
+            pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+                let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
+                out.extend_from_slice(plaintext);
+                ctr_xor(&self.aes, nonce, &mut out);
+                let t = self.tag(nonce, aad, &out);
+                out.extend_from_slice(&t);
+                out
+            }
+
+            /// `None` on a bad tag (constant-time compare) or input shorter than a tag.
+            #[must_use]
+            pub fn open(&self, nonce: &[u8; 12], aad: &[u8], ciphertext_and_tag: &[u8]) -> Option<Vec<u8>> {
+                let ct_len = ciphertext_and_tag.len().checked_sub(TAG_LEN)?;
+                let (ct, received) = ciphertext_and_tag.split_at(ct_len);
+                if !ct_eq(&self.tag(nonce, aad, ct), received) {
+                    return None;
+                }
+                let mut out = ct.to_vec();
+                ctr_xor(&self.aes, nonce, &mut out);
+                Some(out)
+            }
+        }
+    }
+
+    /// The crates against the replaced GCM: both key sizes, every length 0 ..= 70 and some longer,
+    /// random AAD; seal equal, each opens the other's, a flipped byte refused by both; GHASH on
+    /// random `H`.
+    #[test]
+    fn differential_against_the_replaced_implementation() {
+        let mut prg = crate::rng::Prg::new(&[0x6c; 32], 31);
+        for i in 0..400usize {
+            let key = prg.bytes(if i % 2 == 0 { 16 } else { 32 });
+            let (new, old) = (AesGcm::new(&key), hand::AesGcm::new(&key));
+            let nonce: [u8; 12] = prg.bytes(12).try_into().unwrap();
+            let aad = {
+                let n = prg.below(40) as usize;
+                prg.bytes(n)
+            };
+            let pt = {
+                let n = if i < 280 { i / 4 } else { prg.below(3000) as usize };
+                prg.bytes(n)
+            };
+            let sealed = new.seal(&nonce, &aad, &pt);
+            assert_eq!(sealed, old.seal(&nonce, &aad, &pt), "{i}");
+            assert_eq!(old.open(&nonce, &aad, &sealed).as_deref(), Some(&pt[..]));
+            assert_eq!(new.open(&nonce, &aad, &sealed).as_deref(), Some(&pt[..]));
+            let mut bad = sealed.clone();
+            let (at, bit) = (prg.below(bad.len() as u64) as usize, prg.below(8));
+            bad[at] ^= 1 << bit;
+            assert_eq!(new.open(&nonce, &aad, &bad), None);
+            assert_eq!(old.open(&nonce, &aad, &bad), None);
+            let h: [u8; 16] = prg.bytes(16).try_into().unwrap();
+            assert_eq!(ghash(&h, &aad, &pt), hand::ghash(&h, &aad, &pt));
+        }
     }
 }

@@ -5,6 +5,9 @@
 //! [`map`] asks for one port (the WebTransport endpoint's UDP port, or a wss listener's TCP port)
 //! and returns a [`Lease`]: the public address and port that go in the registration (or the wss
 //! URL), renewed by a thread of its own at half its lifetime and removed when the lease is dropped.
+//! A process that holds a lease and is ended by SIGINT, SIGTERM or SIGHUP removes its mappings
+//! first (each by the same request that made it: PCP's with its own nonce), waiting at most
+//! [`SIGNAL_CLEANUP`] for the router, then dies of the signal; a second signal ends it at once.
 //! A mapping whose public side is not a public address (the router is itself behind a
 //! carrier-grade or a second NAT) is removed again and refused: a tab could not reach it.
 //!
@@ -43,6 +46,8 @@ const HTTP_MAX: usize = 128 * 1024;
 const UDP_TRIES: u32 = 4;
 /// What a mapping is called in a UPnP router's table.
 const DESCRIPTION: &str = "pqtlsn prover";
+/// How long a process ended by a signal waits for the router to remove its mappings.
+pub const SIGNAL_CLEANUP: Duration = Duration::from_secs(3);
 
 /// The transport protocol of a mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +217,8 @@ pub struct Lease {
     internal: u16,
     state: Arc<(Mutex<State>, Condvar)>,
     thread: Option<JoinHandle<()>>,
+    /// Its entry among the mappings removed when a signal ends the process.
+    live: u64,
 }
 
 impl Lease {
@@ -251,6 +258,8 @@ impl Drop for Lease {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // Only now, removed: a signal while the thread removes it asks the router once more.
+        on_signal::forget(self.live);
     }
 }
 
@@ -258,6 +267,7 @@ impl Drop for Lease {
 /// unspecified) to a public address through `gw`: PCP, then NAT-PMP, then UPnP-IGD. The lease, or
 /// why each way failed.
 pub fn map(gw: &Gateway, protocol: Protocol, bind_ip: IpAddr, internal: u16) -> Result<Lease, String> {
+    on_signal::watch().map_err(|e| format!("cannot watch for the signals that end this process (to remove a mapping first): {e}"))?;
     let mut why = Vec::new();
     if let Some(server) = gw.pmp {
         match map_pcp_or_pmp(server, protocol, bind_ip, internal) {
@@ -278,9 +288,134 @@ pub fn map(gw: &Gateway, protocol: Protocol, bind_ip: IpAddr, internal: u16) -> 
 
 fn lease(method: Method, way: Way, protocol: Protocol, internal: u16, g: Granted) -> Lease {
     let state = Arc::new((Mutex::new(State { external: g.external, error: None, stop: false }), Condvar::new()));
+    let live = on_signal::remember(way.clone(), protocol, internal, state.clone());
     let s = state.clone();
     let thread = std::thread::Builder::new().name("pqtlsn-portmap".into()).spawn(move || keep(&s, &way, protocol, internal, g)).ok();
-    Lease { method, protocol, internal, state, thread }
+    Lease { method, protocol, internal, state, thread, live }
+}
+
+/// The mappings this process holds, removed when SIGINT, SIGTERM or SIGHUP ends it: a prover that
+/// opted in to mapping and is stopped by Ctrl-C (or by its service manager) would otherwise leave
+/// the router forwarding to it for the rest of the lease ([`LIFETIME`], two hours).
+///
+/// The signals are taken by a thread of its own ([`watch`], started by the first [`map`]): it asks
+/// the router to remove every live mapping, each on a thread of its own and by the request that
+/// made it, waits at most [`SIGNAL_CLEANUP`] for the answers, and then ends the process by the
+/// signal's default action (so its parent sees it die of that signal, as before). A second signal
+/// meanwhile runs the default action at once. A signal this process inherited as ignored (`nohup`,
+/// a shell's background job) stays ignored.
+mod on_signal {
+    use super::{remove, Protocol, State, Way, SIGNAL_CLEANUP};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::Instant;
+
+    struct Live {
+        id: u64,
+        way: Way,
+        protocol: Protocol,
+        internal: u16,
+        state: Arc<(Mutex<State>, Condvar)>,
+    }
+
+    static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn live() -> std::sync::MutexGuard<'static, Vec<Live>> {
+        LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn remember(way: Way, protocol: Protocol, internal: u16, state: Arc<(Mutex<State>, Condvar)>) -> u64 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        live().push(Live { id, way, protocol, internal, state });
+        id
+    }
+
+    pub(super) fn forget(id: u64) {
+        live().retain(|l| l.id != id);
+    }
+
+    /// Ask the router to remove every live mapping, each on a thread of its own, and wait at most
+    /// [`SIGNAL_CLEANUP`]: how many it confirmed removed, of how many.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn remove_all() -> (usize, usize) {
+        let all: Vec<(Way, Protocol, u16, u16)> = live()
+            .iter()
+            .map(|l| (l.way.clone(), l.protocol, l.internal, l.state.0.lock().unwrap_or_else(PoisonError::into_inner).external.port()))
+            .collect();
+        let n = all.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (way, protocol, internal, port) in all {
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new().name("pqtlsn-portmap-exit".into()).spawn(move || {
+                let _ = tx.send(remove(&way, protocol, internal, port).is_ok());
+            });
+        }
+        drop(tx);
+        let until = Instant::now() + SIGNAL_CLEANUP;
+        let mut removed = 0;
+        for _ in 0..n {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(ok) => removed += usize::from(ok),
+                Err(_) => break,
+            }
+        }
+        (removed, n)
+    }
+
+    /// Start taking the signals, once per process; the first call's outcome every time.
+    #[cfg(unix)]
+    pub(super) fn watch() -> std::io::Result<()> {
+        static WATCHING: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        WATCHING.get_or_init(|| start().map_err(|e| e.to_string())).clone().map_err(std::io::Error::other)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn watch() -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn start() -> std::io::Result<()> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        use std::sync::atomic::AtomicBool;
+        let taken: Vec<i32> = [SIGINT, SIGTERM, SIGHUP].into_iter().filter(|s| !ignored(*s)).collect();
+        if taken.is_empty() {
+            return Ok(());
+        }
+        let caught = Arc::new(AtomicBool::new(false));
+        for &sig in &taken {
+            // In this order in the handler: a signal after the first runs its default action at
+            // once, before the flag the first one set is looked at again.
+            signal_hook::flag::register_conditional_default(sig, caught.clone())?;
+            signal_hook::flag::register(sig, caught.clone())?;
+        }
+        let mut signals = signal_hook::iterator::Signals::new(&taken)?;
+        std::thread::Builder::new().name("pqtlsn-portmap-signals".into()).spawn(move || {
+            let Some(sig) = signals.forever().next() else { return };
+            let (removed, n) = remove_all();
+            if n > 0 {
+                let name = signal_hook::low_level::signal_name(sig).unwrap_or("a signal");
+                eprintln!("{name}: the router removed {removed} of this host's {n} port mappings; exiting");
+            }
+            let _ = signal_hook::low_level::emulate_default_handler(sig);
+            // The default action of these three ends the process; should it not have:
+            signal_hook::low_level::exit(128 + sig);
+        })?;
+        Ok(())
+    }
+
+    /// Whether `sig` is ignored now: as this process inherited it (`nohup`, or a shell's
+    /// background job for SIGINT), since nothing here ignores a signal.
+    #[cfg(unix)]
+    fn ignored(sig: i32) -> bool {
+        let mut old = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+        // SAFETY: with a null new action, sigaction(2) only writes the current one into `old`,
+        // a zeroed (valid) `struct sigaction` this frame owns.
+        let r = unsafe { libc::sigaction(sig, std::ptr::null(), old.as_mut_ptr()) };
+        // SAFETY: zero-initialised and, on success, written by the kernel: a valid value either way.
+        r == 0 && unsafe { old.assume_init() }.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// The lease's thread: renew at half the granted lifetime (a permanent UPnP mapping is never
@@ -372,6 +507,7 @@ fn exchange(server: SocketAddr, req: &[u8], mut accept: impl FnMut(&[u8]) -> Opt
                     None => {}
                 },
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 // An ICMP port unreachable: nothing listens there.
                 Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
                     return Err(err(ErrorKind::ConnectionRefused, "nothing answers on its port 5351"))

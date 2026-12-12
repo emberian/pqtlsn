@@ -81,6 +81,14 @@ impl RecordKeys {
 
     /// Open record number `seq`: its content and inner content type.
     pub fn open(&self, seq: u64, record: &Record) -> Result<(Vec<u8>, u8)> {
+        let inner = self.open_inner(seq, record)?;
+        split_inner_plaintext(&inner).map(|(c, t)| (c.to_vec(), t))
+    }
+
+    /// Open record number `seq` to its whole authenticated `TLSInnerPlaintext` (content, type,
+    /// padding), for a reader that judges the record by those bytes as they are
+    /// (`pqtlsn_wire::check::step`: a padded record's last byte is zero).
+    pub fn open_inner(&self, seq: u64, record: &Record) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         if record.header.content_type != CONTENT_APPLICATION_DATA {
             return wire("expected a protected (application_data) record");
         }
@@ -92,13 +100,10 @@ impl RecordKeys {
         if record.payload.len() < aead::TAG_LEN {
             return wire("protected record shorter than its tag");
         }
-        let mut inner = self
-            .key
+        self.key
             .open(&tls13::record_nonce(&self.iv, seq), &record.header.encode(), &record.payload)
-            .ok_or_else(|| Error::Crypto("record authentication failed".into()))?;
-        let opened = split_inner_plaintext(&inner).map(|(c, t)| (c.to_vec(), t));
-        inner.zeroize();
-        opened
+            .map(zeroize::Zeroizing::new)
+            .ok_or_else(|| Error::Crypto("record authentication failed".into()))
     }
 }
 

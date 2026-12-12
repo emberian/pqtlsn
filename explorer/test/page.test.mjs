@@ -93,12 +93,14 @@ async function load(browser, route, tapeName, edit, query, srv, close) {
 // What the page may ask the endpoint (a public one limits each address; ember saw the explorer
 // hammer api.devnet.solana.com into HTTP 429 on a cold load: 64 calls in a minute, 34 refused).
 const BUDGET = {
-  // the genesis hash, the slot, one getProgramAccounts sliced to the magic (the list without the
-  // bodies), one getMultipleAccounts for the requests on screen and one for the seats.
-  overview: 5,
+  // the genesis hash, the slot, the slot time (getRecentPerformanceSamples), one getProgramAccounts
+  // sliced to the magic (the list without the bodies), one getMultipleAccounts for the requests on
+  // screen and one for the seats.
+  overview: 6,
   // the request and its seat (getMultipleAccounts each), its signatures (one page), one
-  // getTransaction per transaction it has, the sentry's accounts (one getProgramAccounts), the slot.
-  request: (txs) => 5 + txs,
+  // getTransaction per transaction it has, the sentry's accounts (one getProgramAccounts), the slot
+  // and the slot time.
+  request: (txs) => 6 + txs,
 };
 
 test("a cold load of the overview stays within its call budget, and a reload asks almost nothing", { skip: NO_PW || noTape("devnet-overview.json"), timeout: 300000 }, async () => {
@@ -287,7 +289,7 @@ test("a devnet link naming other program ids reads devnet's own, and says it ign
   try {
     assert.deepEqual(unrecorded, [], "every call names devnet's own programs (the recording has no other)");
     assert.match(text, /✓ opens the secret commitment the seat signed/);
-    assert.equal(await page.inputValue("#program"), "GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3");
+    assert.equal(await page.inputValue("#program"), "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo");
     assert.match(await page.textContent("#cluster-note"), /This link tried to set program=, sol=, sentry=: ignored/);
   } finally { await done(); }
 });

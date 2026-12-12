@@ -38,7 +38,7 @@ export async function extractor(bytes) {
           const r = m + ENTRY_LEN + k * ROW_LEN;
           return { code: dv.getUint32(r, true), kind: out[at + r + 4], value: out.slice(at + r + 8, at + r + 8 + out[at + r + 5]) };
         });
-        messages.push({ i, whole: (out[at + m + 5] & 1) === 1, code: dv.getUint32(m, true), query: out[at + m + 4], status: dv.getUint16(m + 6, true), date: dv.getBigUint64(m + 8, true), values });
+        messages.push({ i, whole: (out[at + m + 5] & 1) === 1, firstMatch: (out[at + m + 5] & 2) === 2, code: dv.getUint32(m, true), query: out[at + m + 4], status: dv.getUint16(m + 6, true), date: dv.getBigUint64(m + 8, true), values });
       }
       return { code: 0, whole: dv.getUint32(0, true), splitError: out[at + 8], atBoundary: out[at + 9] === 1, messages };
     },

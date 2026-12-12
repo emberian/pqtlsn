@@ -125,8 +125,8 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         hex(&pqtlsn_crypto::keccak::sha3_256(&identity.public_key()))
     ));
     let settler = {
-        let (ctx, payer) = (ctx.clone(), payer.clone());
-        Box::new(move |log: daemon::Log| crate::seat_host::settle_loop(&ctx, &seat, &payer, &log)) as Work
+        let (ctx, payer, open_lamports) = (ctx.clone(), payer.clone(), s.open_lamports);
+        Box::new(move |log: daemon::Log| crate::seat_host::settle_loop(&ctx, &seat, &payer, open_lamports, &log)) as Work
     };
     let _relay = crate::cli::relay::beside(&ctx, &a.relay, crate::relay::Conflicts { seats: vec![seat], prover: None }, out)?;
     let hooks = Hooks {
@@ -237,6 +237,7 @@ fn run_attested(g: &Global, ctx: Ctx, name: &str, id: &image::Identity, image_fi
     }
     let mut ctx = super::supervise::identity_ctx(g, id)?;
     let plan = attested_seat::Plan::of(&ctx.profile, name, None)?;
+    let open_lamports = ctx.profile.seats.get(name).map_or(crate::finish::SEAT_OPEN_LAMPORTS, |s| s.open_lamports);
     let pool = Arc::new(image::Pool::open(Path::new(image::POOL_DIR), &image)?);
     let log = log_of(&plan.serve)?;
     let (serve, fees, prover_accounts) = (plan.serve.clone(), plan.fees, plan.prover_accounts.clone());
@@ -249,7 +250,7 @@ fn run_attested(g: &Global, ctx: Ctx, name: &str, id: &image::Identity, image_fi
     let clock = seat.clock.clone();
     let ctx = Arc::new(ctx);
     let (address, payer) = (seat.seat, seat.payer.clone());
-    let settler: Work = Box::new(move |log: daemon::Log| crate::seat_host::settle_loop(&ctx, &address, &payer, &log));
+    let settler: Work = Box::new(move |log: daemon::Log| crate::seat_host::settle_loop(&ctx, &address, &payer, open_lamports, &log));
     let mut background = vec![("settler".to_string(), settler), ("recovery".to_string(), seat.recovery(POLL))];
     if let Some(r) = seat.renewals() {
         background.push(("attestation".into(), r));

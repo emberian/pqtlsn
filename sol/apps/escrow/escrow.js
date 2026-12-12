@@ -5,7 +5,7 @@
 // in the link (#bet=…&url=…); everything else is read from the chain and checked here.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, busy } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
+import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
 import { EscrowIx, betLen, decodeBet, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, DEADLINE_SLOTS, defaultFees, settleIx, reopenIx, closeSettledIxs, createSeatIx, liveSeatOwner, RULES, RULE_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
 import { Layouts, owned, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8, decode, seatLen } from "../explorer/codec.js";
 import { SendError, pending, signatureFate, refusals, pda, ata, createAtaIx, transferIx, balance, rentFor, fitsLegacy, slot as slotNow, TOKEN_2022 } from "../solana.js";
@@ -59,6 +59,7 @@ async function main() {
   eix = new EscrowIx({ program: C.programs.escrow, mint: C.mint, pda });
   genesisSeen = await checkGenesis(C);
   await loadMint(C);
+  await loadSlotTime(C, L);
   setupWallet();
   setupPropose();
   window.addEventListener("hashchange", route);

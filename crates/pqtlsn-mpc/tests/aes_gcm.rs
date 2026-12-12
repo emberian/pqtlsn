@@ -40,7 +40,7 @@ fn run(group: NamedGroup, suite: CipherSuite, mode: Mode, engine: Engine) {
     assert_eq!(seen.request, REQUEST);
     assert!(seen.client_finished_ok);
     assert_eq!(n.response_plaintext, RESPONSE);
-    assert_eq!(decrypt_response(suite, &seen.sats, &n.response_records).unwrap().plaintext, RESPONSE);
+    assert_eq!(decrypt_response(suite, &seen.sats, &n.response_records, pqtlsn_wire::table::Check::Off).unwrap().plaintext, RESPONSE);
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     // What the seats checked and signed: the template, zeros in the hole.
     let (template, holes) = decode_template(&n.request_template).unwrap();

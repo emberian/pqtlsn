@@ -171,7 +171,9 @@ response check, your minimum fee, your seat account's key, owner and link key.
   the bind its booking moves, in place, to what the bound request needs (its count of requests and its response
   limit, as for a session bound at its hello); a bind your budget cannot take is refused "busy" and the session
   ends. `per_key` bounds how many sessions one prover key holds unbound at once, `max` how many all keys hold,
-  and a session not bound within `ttl_s` is dropped, its booking with it.
+  and a session not bound within `ttl_s` is dropped, its booking with it. `ttl_s` counts from the hello, so it
+  includes the preparation itself: lowering it toward a minute drops provers on slow links (preparing took about
+  36 s from a home uplink).
 - These are caps on what is held at one time, not on how many sessions a key prepares over time: a bound or
   abandoned session frees its place at once. A listed prover can prepare, abandon and prepare again (drawing a
   fresh joint key share each time), or bind several sessions to one request, as fast as your other limits allow.

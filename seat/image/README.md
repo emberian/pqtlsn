@@ -92,7 +92,11 @@ A consumer accepts a seat whose image and platform are both listed and whose TCB
 floors. `releases.py lint` verifies every entry from its evidence: each quote's PCK chain up to
 Intel's SGX Root CA, the QE report and the TD report's signatures (in Python, apart from the Rust
 checker), the registers each entry states, each event log replayed to its quote's RTMR0-3, the
-collateral's signature, FMSPC and validity at the time named, the endorsement's MRTD. The TCB status against that collateral is
+collateral's signature, FMSPC and validity at the time named, and Google's launch endorsement: signed under a
+certificate that Google's root signed (`gce-cc-tcb-root_1.crt`, fetched once from
+`https://pki.goog/cloud_integrity/GCE-cc-tcb-root_1.crt` on 2026-12-12, SHA-256 `e876bc69…6cb0f18c`, pinned in
+`releases.py` and `sol/client/src/endorsement.rs`), valid at the time named, its signed TDX measurements including the
+MRTD. The TCB status against that collateral is
 `pqtlsn-sol measurements follow`'s (`pqtlsn_attest::host::check_quote`). Its tests:
 
     python3 seat/image/releases_test.py

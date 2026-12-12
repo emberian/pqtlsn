@@ -121,7 +121,8 @@ test("watchtower: the devnet attestation, every reader check made in the browser
     assert.match(t, /OSV: \d+ of 12 entries read, \d+ with an advisory/);
     assert.equal((t.match(/✓ Hvos…/g) || []).length, 12, "each of the 12 entries read by the bb2 seat with the lockfile's checksum");
     const n = Object.values(calls).reduce((a, b) => a + b, 0);
-    assert.ok(n <= 9, `at most 9 RPC calls for a 12-entry attestation, made ${n}: ${JSON.stringify(calls)}`);
+    // The page's reads, and one for the cluster's slot time (getRecentPerformanceSamples).
+    assert.ok(n <= 10, `at most 10 RPC calls for a 12-entry attestation, made ${n}: ${JSON.stringify(calls)}`);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -131,7 +132,7 @@ test("watchtower: one changed byte of a posted checksum fails the digest and tha
   const browser = await chromium.launch();
   try {
     const flip = (method, params, result) => {
-      if (method !== "getProgramAccounts" || params[0] !== "EhMf6ETRKGwFQQaQGwjej6uYibcXzfhbHfkzuGTmSkuZ" || !JSON.stringify(params).includes(SUBJECT)) return result;
+      if (method !== "getProgramAccounts" || params[0] !== "5vxpm1W22NVMrDiBfbtvswNUsq6H5iAqxbJiL1bnmWva" || !JSON.stringify(params).includes(SUBJECT)) return result;
       const list = Array.isArray(result) ? result : result.value;
       for (const a of list) {
         const d = Buffer.from(a.account.data[0], "base64");
@@ -260,7 +261,7 @@ test("watchtower: a link's lockfile=, seat= and sentryAdmin= change nothing; the
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
     assert.match(await text(page, "#cluster-notice"), /This link tried to set sentry=, lockfile=, seat=, sentryAdmin=: ignored/);
     const t = await text(page, `#att-${ATTESTATION}`);
-    assert.match(t, /an account of the lockfile attestation program EhMf6ETRKGwFQQaQGwjej6uYibcXzfhbHfkzuGTmSkuZ/);
+    assert.match(t, /an account of the lockfile attestation program 5vxpm1W22NVMrDiBfbtvswNUsq6H5iAqxbJiL1bnmWva/);
     assert.doesNotMatch(t, new RegExp(ATTACKER));
     assert.match(t, /the crates\.io sentry this site knows/);
     assert.deepEqual(errors, []);
@@ -345,7 +346,7 @@ test("escrow: a devnet link naming another escrow program shows the attacker's b
     const { page, errors, calls } = await open(browser, "", null, { live: false, missing: lies });
     await page.goto(`${base}/sol/escrow/?cluster=devnet&escrow=${ATTACKER}&mint=${ATTACKER}#bet=${ATTACKER_SEAT}`);
     await page.locator("#view h2", { hasText: "No such bet" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}; status: ${await text(page, "#status")}; calls ${JSON.stringify(calls)}; ${errors.join(" | ")}`); });
-    assert.match(await text(page, "#view"), /is not a bet of the escrow program 9CreYT4P5YfS8HXpJ8AdqL1ppJdRrY1gNtw7eMMWcSCn on devnet/);
+    assert.match(await text(page, "#view"), /is not a bet of the escrow program BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5 on devnet/);
     assert.equal(await page.locator("#actions button").count(), 0);
   } finally { await browser.close(); }
 });
@@ -378,7 +379,7 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
   const browser = await chromium.launch();
   try {
     const { page } = await open(browser, "", null, { live: false });
-    for (const [query, want] of [[`cluster=devnet&program=${ATTACKER}`, "GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3"], [`cluster=custom&rpc=127.0.0.1:1&program=${ATTACKER}`, ""], [`rpc=127.0.0.1:1&program=${ATTACKER}`, ""]]) {
+    for (const [query, want] of [[`cluster=devnet&program=${ATTACKER}`, "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo"], [`cluster=custom&rpc=127.0.0.1:1&program=${ATTACKER}`, ""], [`rpc=127.0.0.1:1&program=${ATTACKER}`, ""]]) {
       await page.goto(`${base}/sol/?chain=1&signer=throwaway&${query}`);
       await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
       assert.equal(await page.locator("#program").inputValue(), want, query);
@@ -402,8 +403,8 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
 // transaction the page sends (its instructions decoded); a fake `pqtlsn-sol prover bridge` answers the page's
 // fetches. The wallets are throwaway Ed25519 keys made here.
 
-const DEV = { sol: "GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3", escrow: "9CreYT4P5YfS8HXpJ8AdqL1ppJdRrY1gNtw7eMMWcSCn", sentry: "8czGNUzYQ53r2rsqxH7sAMrnjktgZwbLPrKPXvLAyV2s",
-  lockfile: "EhMf6ETRKGwFQQaQGwjej6uYibcXzfhbHfkzuGTmSkuZ", mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+const DEV = { sol: "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo", escrow: "BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5", sentry: "7zpU9d9rzAL6kjNGETQzRMHEgrW9FaH6bw2n5r5dEG64",
+  lockfile: "5vxpm1W22NVMrDiBfbtvswNUsq6H5iAqxbJiL1bnmWva", mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
   seat: "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
 const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", LOADER = "BPFLoaderUpgradeab1e11111111111111111111111", SYSTEM = "11111111111111111111111111111111";
 const SLOT = 400_000_000;
@@ -480,6 +481,8 @@ function fakeDevnet(M, accounts, { onSend = () => {} } = {}) {
       case "getMinimumBalanceForRentExemption": return 1_000_000;
       case "getLatestBlockhash": return { context: { slot: SLOT }, value: { blockhash: b58(new Uint8Array(32).fill(3)), lastValidBlockHeight: 1000 } };
       case "getBlockHeight": return 900;
+      // A minute a sample at devnet's measured 240 ms a slot (sol/wire/src/timing.rs).
+      case "getRecentPerformanceSamples": return Array.from({ length: params[0] }, (_, i) => ({ slot: SLOT - 250 * i, numSlots: 250, numTransactions: 1000, numNonVoteTransactions: 100, samplePeriodSecs: 60 }));
       case "getSignatureStatuses": return { context: { slot: SLOT }, value: params[0].map(() => ({ slot: SLOT, confirmations: 1, err: null, confirmationStatus: "confirmed" })) };
       case "sendTransaction": {
         const ixs = txInstructions(params[0], M);
@@ -559,6 +562,9 @@ test("escrow: Accept is offered only for a bet whose evidence and query this pag
       await page.locator("#actions > *").first().waitFor();
       const t = await text(page, "#view");
       assert.match(t, words, label);
+      // 300,000 slots to the expiry at the cluster's sampled 240 ms (fakeDevnet): 20.0 h (19.2 h at the
+      // generated typical slot time, 33.3 h at the 400 ms the page once wrote in).
+      assert.match(t, /expiry slot 400300000 \(≈ in 20\.0 h\)/, label);
       assert.equal(await page.locator("#actions button", { hasText: "Accept" }).count(), accept ? 1 : 0, `${label}: ${await text(page, "#actions")}`);
     }
     assert.deepEqual(errors, []);

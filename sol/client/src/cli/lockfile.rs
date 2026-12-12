@@ -17,7 +17,8 @@
 //! `--subject` is always the attested program.
 
 use crate::cli::sentry::{
-    batch_label, print_lists, read_batch, read_checksums, response_at, seat_or_only, send, AcceptArgs, After, Read, Sentry, Which,
+    admitting, batch_label, learned, print_lists, read_batch, read_checksums, response_at, seat_or_only, send, AcceptArgs, After, Budgets, Read,
+    SeatMemory, Sentry, Which,
 };
 use crate::ctx::{App, Ctx, Global};
 use crate::keeper::{self, KeepArgs, Keeper};
@@ -171,6 +172,8 @@ pub struct KeepWanted {
     #[arg(long)]
     pub forever: bool,
     #[command(flatten)]
+    pub memory: SeatMemory,
+    #[command(flatten)]
     pub keep: KeepArgs,
 }
 
@@ -242,7 +245,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         Cmd::Keep(a) => {
             let subject = a.subject.as_deref().map(|s| crate::net::addr("--subject", s)).transpose()?;
             let seat = a.seat.as_deref().map(|n| ctx.seat(n).map(|x| x.0)).transpose()?;
-            keeper::run(&mut WantedKeeper { w: &w, seat, subject, forever: a.forever }, &a.keep, out)
+            keeper::run(&mut WantedKeeper { w: &w, seat, subject, forever: a.forever, budgets: Budgets::new(a.memory) }, &a.keep, out)
         }
         Cmd::Watch(a) => w.watch(&a, out),
         Cmd::Flag(a) => w.flag(&a, out),
@@ -840,6 +843,24 @@ struct WantedKeeper<'a, 'b> {
     seat: Option<Address>,
     subject: Option<Address>,
     forever: bool,
+    budgets: Budgets,
+}
+
+impl WantedKeeper<'_, '_> {
+    /// The seats a reading of attestation `att` (bytes `d`) by `sentry` that excludes `exclude` is
+    /// asked of now: the one named, or up to four the attestation and its sentry accept.
+    fn seats(&self, d: &[u8], sentry: &Sentry, exclude: &[[u8; 32]]) -> Res<Vec<Address>> {
+        if let Some(s) = self.seat {
+            return Ok(vec![s]);
+        }
+        let theirs = sentry.lists();
+        let mut c = crate::sentry::candidates(self.w.ctx, &[View(d).accept(), theirs.flat().accept()], exclude)?;
+        c.truncate(rq::MAX_SEATS);
+        if c.is_empty() {
+            return Err("no seat the attestation and its sentry accept can be asked now (none reachable, no live attested seat of a listed image on a listed platform)".into());
+        }
+        Ok(c)
+    }
 }
 
 /// An entry wanted.
@@ -855,7 +876,7 @@ struct Wanted {
 
 impl Keeper for WantedKeeper<'_, '_> {
     /// A batch of wanted entries of one attestation that need readings from the same seats, as
-    /// many as one session reads ([`Sentry::batch_size`]).
+    /// many as one session reads and the seats it would ask admit ([`Sentry::batch_size`]).
     type Entry = Vec<Wanted>;
     const ENTRY_GAP: Duration = Duration::from_secs(1);
 
@@ -900,10 +921,12 @@ impl Keeper for WantedKeeper<'_, '_> {
         let mut out_batches = Vec::new();
         for b in batches {
             let sentry = Sentry::at(ctx, self.w.sentries, b[0].sentry)?;
-            let n = sentry.batch_size(ctx, &(b[0].krate.clone(), b[0].version.clone()), out)?;
-            let mut b = b.into_iter().peekable();
-            while b.peek().is_some() {
-                out_batches.push(b.by_ref().take(n).collect());
+            let d = self.w.attestation(&b[0].attestation)?;
+            let budget = self.budgets.least(ctx, &self.seats(&d, &sentry, &b[0].exclude)?);
+            let names: Vec<(String, String)> = b.iter().map(|e| (e.krate.clone(), e.version.clone())).collect();
+            let mut b = b.into_iter();
+            for r in sentry.batches(ctx, &names, budget, out)? {
+                out_batches.push(b.by_ref().take(r.len()).collect());
             }
         }
         Ok(out_batches)
@@ -920,17 +943,8 @@ impl Keeper for WantedKeeper<'_, '_> {
         let d = self.w.attestation(&e.attestation)?;
         let (mine, theirs) = (View(&d).accept(), sentry.lists());
         let theirs = theirs.flat();
-        let seats = match self.seat {
-            Some(s) => vec![s],
-            None => {
-                let mut c = crate::sentry::candidates(ctx, &[mine, theirs.accept()], &e.exclude)?;
-                c.truncate(rq::MAX_SEATS);
-                if c.is_empty() {
-                    return Err("no seat the attestation and its sentry accept can be asked now (none reachable, no live attested seat of a listed image on a listed platform)".into());
-                }
-                c
-            }
-        };
+        let names: Vec<(String, String)> = batch.iter().map(|x| (x.krate.clone(), x.version.clone())).collect();
+        let (seats, booked) = admitting(ctx, &self.budgets, &sentry, &names, self.seats(&d, &sentry, &e.exclude)?, out)?;
         let me = ctx.keypair()?.address();
         let who = crate::sentry::proving(&me, &[mine, theirs.accept()], &|p: &Address| crate::sentry::last_commit_slot(ctx, p))?;
         let w = self.w;
@@ -964,8 +978,8 @@ impl Keeper for WantedKeeper<'_, '_> {
             }
             Ok(After { parts, value: Value::Null })
         };
-        let names: Vec<(String, String)> = batch.iter().map(|x| (x.krate.clone(), x.version.clone())).collect();
-        let mut row = read_checksums(ctx, &sentry, &names, &seats, &who, &mut then, out)?;
+        let mut row =
+            read_checksums(ctx, &sentry, &names, &seats, &who, &mut then, out).map_err(|e| learned(&mut self.budgets, e, &seats, booked, out))?;
         row["attestation"] = b58(&att).into();
         let d = self.w.attestation(&att)?;
         let v = View(&d);

@@ -2761,10 +2761,10 @@ fn a_pool_request_is_joint_and_only_its_listed_prover_commits_it() {
     assert_eq!(w.balance(&w.ix.pdas.escrow(&req)), ESCROWED);
 }
 
-/// docs/DESIGN.md §2 (RELEASED): a released request that nobody opens settles after `OPEN_GRACE` past its
-/// release end: the seat, whose release is on-chain, is paid; the prover fee goes back to the
-/// requester (no outcome was reached, and anyone could have opened it); nothing opens it after.
-/// Before then it does not settle.
+/// docs/DESIGN.md §2, §4 (RELEASED): a released request that nobody opens settles after `OPEN_GRACE` past
+/// its release end and pays nobody: no outcome was computed, so both fees and both builders' shares
+/// go back to the requester (the seat, which could always have opened, is not paid for silence);
+/// nothing opens it after. Before then it does not settle.
 #[test]
 fn a_released_request_nobody_opens_settles_after_the_open_grace() {
     let mut w = World::new();
@@ -2777,9 +2777,9 @@ fn a_released_request_nobody_opens_settles_after_the_open_grace() {
     let (bp, br, bs, bb) = (w.balance(&w.prover_token), w.balance(&w.requester_token), w.earned(), w.built());
     w.settle(req).unwrap();
     assert_eq!(w.balance(&w.prover_token), bp, "no outcome: no prover fee");
-    assert_eq!(w.balance(&w.requester_token) - br, PROVER_FEE + BUILDER_ON_PROVER, "the prover fee back to the requester, and its share");
-    assert_eq!(w.earned() - bs, SEAT_FEE, "the seat released: paid");
-    assert_eq!(w.built() - bb, BUILDER_ON_SEAT, "the builders' share of the seat fee");
+    assert_eq!(w.balance(&w.requester_token) - br, ESCROWED, "no outcome: every fee and share back to the requester");
+    assert_eq!(w.earned(), bs, "unopened: the seat is not paid");
+    assert_eq!(w.built(), bb, "no fee paid: no builders' share");
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::RELEASED, 1), "settled unopened");
     let e = w.send("open", &[w.ix.open(w.payer.pubkey(), req, &w.data(&req), w.buffer_of(req), OPEN_BUDGET)], &[]).unwrap_err();
@@ -2787,6 +2787,45 @@ fn a_released_request_nobody_opens_settles_after_the_open_grace() {
     w.send("close_buffer", &[w.ix.close_buffer_to(req, w.buffer_of(req), w.prover.pubkey())], &[]).unwrap();
     let r = w.requester.insecure_clone();
     w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), w.requester_token, w.payer.pubkey()).unwrap()], &[&r]).unwrap();
+}
+
+/// docs/DESIGN.md §4 ("An unopened release pays nobody"): the duty to open lands on the seat, and nobody
+/// can stop it. A 32 KiB response: the seat's release carries the first `Open`, which leaves it
+/// RELEASED. Up to the last slot of the open grace the requester's `CloseRequest`, the prover's
+/// `CloseBuffer` and anyone's `Settle` are refused and the buffer stays whole; then the seat's own
+/// `Open`s (several transactions) conclude it FULFILLED, and settling pays the seat its fee.
+#[test]
+fn nobody_stops_the_seat_opening_its_release_to_the_conclusion() {
+    let mut w = World::new();
+    let spec = canned::Spec::new(&http(&body_of(32 * 1024)));
+    let req = w.create_request(77, &price_query());
+    let sats = [0x2b; 32];
+    let s = canned::session(&w.context(req), sats, [77; 32], canned::records(&spec, &sats));
+    w.commit(req, &s).unwrap();
+    let me = w.payer.pubkey();
+    let both = w.ix.release_and_open(me, req, w.seat, &s.masked(), &s.token, &w.data(&req)).expect("a committed request names its buffer");
+    w.send("release+open", &both, &[]).unwrap();
+    assert_eq!(w.state(&req), rq::RELEASED, "the release's Open does not conclude 32 KiB");
+    let (buffer, records) = (w.buffer_of(req), w.data(&w.buffer_of(req)));
+    // The last slot of the grace: nothing anyone sends ends the seat's chance to open.
+    w.warp(w.release_end(&req) + rq::OPEN_GRACE);
+    let r = w.requester.insecure_clone();
+    let close = w.ix.close_request(r.pubkey(), req, &w.data(&req), w.requester_token, w.payer.pubkey()).unwrap();
+    let e = w.send("close", &[close], &[&r]).unwrap_err();
+    assert!(e.contains("Custom(1)"), "the requester closes nothing unsettled: {e}");
+    let p = w.prover.insecure_clone();
+    let e = w.send("close_buffer", &[w.ix.close_buffer(req, p.pubkey())], &[&p]).unwrap_err();
+    assert!(e.contains("Custom(1)"), "the prover keeps no rent of a buffer its request holds: {e}");
+    let e = w.settle(req).unwrap_err();
+    assert!(e.contains("Custom(13)"), "inside the open grace nobody settles: {e}");
+    assert_eq!((w.state(&req), w.data(&buffer)), (rq::RELEASED, records), "released, its buffer whole");
+    // The seat opens the rest (any payer: the program reads nothing of who sends an `Open`).
+    let earned = w.earned();
+    let n = w.open(req).unwrap();
+    assert!(n >= 2, "the rest takes several transactions: {n}");
+    assert_eq!(w.state(&req), rq::FULFILLED);
+    w.settle(req).unwrap();
+    assert_eq!(w.earned() - earned, SEAT_FEE, "opened to its conclusion: the seat is paid");
 }
 
 /// docs/DESIGN.md §2 (flow step 9): after `CLOSE_GRACE` past its settlement anyone closes a request, unsigned:
@@ -3812,7 +3851,7 @@ fn the_bond_returns_on_expiry_and_unopened_settlement_and_a_second_commitment_po
     assert_eq!(result_code(&w.data(&req)), rq::EXPIRED_SEAT_SILENT);
     assert_eq!(paid, [BOND, ESCROWED, 0, 0], "the seat silent");
 
-    // Released, opened by nobody within the grace: the seat paid, the prover fee and bond back.
+    // Released, opened by nobody within the grace: nobody paid; the bond back to the prover.
     let req = w.create_checked(502, &price_query(), both, rq::PAY_ON_ANSWER);
     let sats = [0xd2; 32];
     let s = canned::session(&w.context(req), sats, [2; 32], canned::records(&spec, &sats));
@@ -3824,7 +3863,7 @@ fn the_bond_returns_on_expiry_and_unopened_settlement_and_a_second_commitment_po
         w.settle(req).unwrap();
     });
     assert_eq!(w.state(&req), rq::RELEASED);
-    assert_eq!(paid, [BOND, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT], "released, unopened");
+    assert_eq!(paid, [BOND, ESCROWED, 0, 0], "released, unopened");
 
     // The race: the world's prover commits (its bond in); a second prover's whole commitment of
     // its own session, with its own endorsement, is refused, and nothing of its moves.

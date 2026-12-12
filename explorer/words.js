@@ -47,7 +47,9 @@ export function stateWords(h, L) {
   switch (h.STATE) {
     case S.OPEN: return `${h.ATTEMPT ? `open again, attempt ${h.ATTEMPT + 1} (an earlier commitment's seat did not release, and it was reopened)` : "open"}: ${self ? "its requester proves it itself" : "waiting for a prover's commitment (the first whole one is taken)"}`;
     case S.COMMITTED: return `committed: the response and the seat's endorsement are on-chain; waiting for the seat's release${h.COMMIT_BY != null ? `, which can land until slot ${releaseEnd(h.COMMIT_BY, L)}; after it, before the deadline, anyone may reopen the request` : ""}`;
-    case S.RELEASED: return "released: the seat released the key; anyone may open the response";
+    case S.RELEASED: return h.SETTLED
+      ? "released, settled unopened: nobody opened the response within the open grace, so no outcome was computed and nobody was paid (both fees back to the requester, a bond to the prover)"
+      : "released: the seat released the key; anyone may open the response (the seat, paid only for a concluded outcome, opens it; settled unopened after the open grace, it pays nobody)";
     case S.FULFILLED: return "fulfilled: the server's response answered every query";
     case S.UNANSWERED: return "unanswered: the server answered, but not the question asked";
     case S.NO_ANSWER: return h.RESULT_CODE === L.request_consts?.INCOMPLETE ? "no answer: fewer whole HTTP responses than requests" : "no answer: the records carry no HTTP response";

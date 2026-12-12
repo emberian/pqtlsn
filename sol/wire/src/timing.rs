@@ -31,6 +31,13 @@ pub const FASTEST_SLOT_MS: u64 = 150;
 /// fall behind stretches its slots, and a time that is too short here refuses honest work.
 pub const SLOWEST_SLOT_MS: u64 = 600;
 
+/// The slot time a page shows a count of slots at ("≈ in 4 min") before it has read the cluster's
+/// own from its recent performance samples: 230 ms, within 10% of every cluster measured
+/// (mainnet-beta 211-217 ms, devnet 238-243 ms). Nothing counts with it: a window or a wait is
+/// counted at [`FASTEST_SLOT_MS`] or [`SLOWEST_SLOT_MS`]; this only turns slots into the times
+/// people read.
+pub const TYPICAL_SLOT_MS: u64 = 230;
+
 /// How far a finalized read trails the cluster's newest slot, at most, wherever a count of slots
 /// budgets for it: 32, the root depth of the vote-lockout rule (a slot is rooted 31 votes after
 /// it), which a cluster finalizing by lockouts shows, and 16 times the 0-2 slots measured on the
@@ -114,6 +121,16 @@ mod tests {
         // At the measured slot times, in seconds: the prover's window, the release window, a day.
         let secs = |slots: u64, ms: u64| slots * ms / 1000;
         assert_eq!((secs(rq::PROVER_WINDOW_SLOTS, 215), secs(rq::RELEASE_WINDOW_SLOTS, 215), secs(DAY_SLOTS, 215)), (133, 350, 123_840));
+    }
+
+    /// The slot time the pages show is a measured one to within 10%, and between the two bounds
+    /// everything is counted at.
+    #[test]
+    fn the_shown_slot_time_is_within_a_tenth_of_every_measured_one() {
+        const { assert!(FASTEST_SLOT_MS < TYPICAL_SLOT_MS && TYPICAL_SLOT_MS < SLOWEST_SLOT_MS) };
+        for measured in [211, 217, 238, 243] {
+            assert!(TYPICAL_SLOT_MS.abs_diff(measured) * 10 <= measured, "{TYPICAL_SLOT_MS} ms against {measured} ms");
+        }
     }
 
     #[test]

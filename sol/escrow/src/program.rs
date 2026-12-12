@@ -1,8 +1,8 @@
 //! The entrypoint: account checks, token movements and the seven instructions over the crate's
 //! pure rules.
 
-use crate::layout::{bet as B, vault as V};
-use crate::{refuse, state, Bet, Propose, Side, Winner};
+use crate::layout::{payment as P, vault as V};
+use crate::{refuse, row, state, Payment, Propose};
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
@@ -19,14 +19,14 @@ pinocchio::no_allocator!();
 #[cfg(not(feature = "no-entrypoint"))]
 pinocchio::program_entrypoint!(process, 18);
 
-/// The sol-pqtlsn deployment whose seats a bet pins and whose requests are evidence.
+/// The sol-pqtlsn deployment whose seats a payment pins and whose requests are evidence.
 const BASE: Address = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
 
 const fn no(code: u32) -> ProgramError {
     ProgramError::Custom(code)
 }
 
-/// The event tag of every log (`sol_log_data`): `[TAG, kind, bet (32), ...]`.
+/// The event tag of every log (`sol_log_data`): `[TAG, kind, payment (32), ...]`.
 const EVENT: &[u8] = b"pqtlsn-escrow";
 const EV_PROPOSED: u8 = 0;
 const EV_ACCEPTED: u8 = 1;
@@ -65,6 +65,11 @@ fn empty(d: &[u8]) -> ProgramResult {
     }
 }
 
+/// The chain clock's Unix seconds (0 before the epoch, which no deadline precedes).
+fn now() -> Result<u64, ProgramError> {
+    Ok(u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0))
+}
+
 /// Create `acc` at the PDA `seeds ++ [bump]` of this program, owned by `owner`, with `len` bytes,
 /// `payer` paying; lamports sent to the address beforehand do not block it.
 fn create_pda(id: &Address, payer: &AccountView, acc: &AccountView, seeds: &[&[u8]], len: usize, owner: &Address) -> Result<u8, ProgramError> {
@@ -91,43 +96,48 @@ fn create_pda(id: &Address, payer: &AccountView, acc: &AccountView, seeds: &[&[u
     Ok(bump)
 }
 
-/// The bet is this program's (its bytes are read by [`read`]).
-fn bet_ok(id: &Address, bet: &AccountView) -> ProgramResult {
-    if !bet.owned_by(id) {
+/// The payment is this program's (its bytes are read by [`read`]).
+fn payment_ok(id: &Address, pay: &AccountView) -> ProgramResult {
+    if !pay.owned_by(id) {
         return Err(no(refuse::ACCOUNT));
     }
     Ok(())
 }
 
-/// A bet's fields from its bytes, which this program wrote: a bet's magic, and the length its
-/// terms say ([`Bet::kept`]).
-fn read(d: &[u8]) -> Result<Bet<'_>, ProgramError> {
-    Bet::kept(d).ok_or(no(refuse::ACCOUNT))
+/// A payment's fields from its bytes, which this program wrote: a payment's magic, and the length
+/// its terms say ([`Payment::kept`]).
+fn read(d: &[u8]) -> Result<Payment<'_>, ProgramError> {
+    Payment::kept(d).ok_or(no(refuse::ACCOUNT))
 }
 
-/// The bet's signer seeds' parts: party A, party B, id and bump.
-struct BetSeeds {
-    a: [u8; 32],
-    b: [u8; 32],
+/// The payment's signer seeds' parts: payer, payee, id and bump.
+struct PaymentSeeds {
+    payer: [u8; 32],
+    payee: [u8; 32],
     id: [u8; 8],
     bump: [u8; 1],
 }
 
-impl BetSeeds {
-    fn of(bet: &AccountView) -> Result<Self, ProgramError> {
-        let d = bet.try_borrow()?;
+impl PaymentSeeds {
+    fn of(pay: &AccountView) -> Result<Self, ProgramError> {
+        let d = pay.try_borrow()?;
         let f = |at: usize| d.get(at..at + 32).and_then(|s| s.try_into().ok()).ok_or(no(refuse::ACCOUNT));
-        Ok(Self { a: f(B::PARTY_A)?, b: f(B::PARTY_B)?, id: d[B::ID..B::ID + 8].try_into().map_err(|_| no(refuse::ACCOUNT))?, bump: [d[B::BUMP]] })
+        Ok(Self {
+            payer: f(P::PAYER)?,
+            payee: f(P::PAYEE)?,
+            id: d[P::ID..P::ID + 8].try_into().map_err(|_| no(refuse::ACCOUNT))?,
+            bump: [d[P::BUMP]],
+        })
     }
     fn seeds(&self) -> [Seed<'_>; 5] {
-        [Seed::from(B::SEED), Seed::from(&self.a[..]), Seed::from(&self.b[..]), Seed::from(&self.id[..]), Seed::from(&self.bump[..])]
+        [Seed::from(P::SEED), Seed::from(&self.payer[..]), Seed::from(&self.payee[..]), Seed::from(&self.id[..]), Seed::from(&self.bump[..])]
     }
 }
 
-/// The vault is the bet's, at `["bvault", bet, bump]`.
-fn vault_ok(id: &Address, bet: &AccountView, vault: &AccountView) -> ProgramResult {
-    let bump = bet.try_borrow()?[B::VAULT_BUMP];
-    let at = Address::create_program_address(&[V::SEED, bet.address().as_ref(), &[bump]], id).map_err(|_| no(refuse::ACCOUNT))?;
+/// The vault is the payment's, at `["pvault", payment, bump]`.
+fn vault_ok(id: &Address, pay: &AccountView, vault: &AccountView) -> ProgramResult {
+    let bump = pay.try_borrow()?[P::VAULT_BUMP];
+    let at = Address::create_program_address(&[V::SEED, pay.address().as_ref(), &[bump]], id).map_err(|_| no(refuse::ACCOUNT))?;
     if vault.address() != &at || !vault.owned_by(&dregg::TOKEN_2022) {
         return Err(no(refuse::ACCOUNT));
     }
@@ -159,22 +169,18 @@ fn seat_owner(s: &AccountView) -> Result<[u8; 32], ProgramError> {
 }
 
 fn propose(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [party_a, bet, vault, a_token, mint, token, _system, seats @ ..] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(party_a)?;
+    let [payer, pay, vault, payer_token, mint, token, _system, seats @ ..] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(payer)?;
     let p = Propose::parse(d).ok_or(no(refuse::TERMS))?;
-    let pa = *party_a.address().as_array();
-    if !p.valid(&pa) || seats.len() != 2 + usize::from(p.n_neutral) {
+    let me = *payer.address().as_array();
+    if !p.valid(&me) || seats.len() != p.n_seats() {
         return Err(no(refuse::TERMS));
     }
-    let mut pinned = [[0u8; 32]; 2 + crate::MAX_NEUTRAL];
+    let mut pinned = [[0u8; 32]; 1 + crate::MAX_NEUTRAL];
     for (j, s) in seats.iter().enumerate() {
         let owner = seat_owner(s)?;
-        // Each party's own seat is owned by that party; a neutral seat by neither.
-        let ok = match j {
-            crate::SEAT_A => owner == pa,
-            crate::SEAT_B => owner == p.party_b,
-            _ => owner != pa && owner != p.party_b,
-        };
+        // The payer's own seat is the payer's; a neutral seat is neither party's.
+        let ok = if j == 0 && p.own_seat { owner == me } else { owner != me && owner != p.payee };
         let addr = *s.address().as_array();
         if !ok || pinned[..j].contains(&addr) {
             return Err(no(refuse::SEAT));
@@ -183,58 +189,60 @@ fn propose(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let dec = dregg::dregg_decimals(mint)?;
     let idb = p.id.to_le_bytes();
-    let bump = create_pda(id, party_a, bet, &[B::SEED, &pa, &p.party_b, &idb], p.bet_len(), id)?;
-    let vbump = create_pda(id, party_a, vault, &[V::SEED, bet.address().as_ref()], dregg::TOKEN_ACCOUNT_LEN, &dregg::TOKEN_2022)?;
-    dregg::init_token_account(token, vault, mint, bet.address())?;
-    dregg::transfer(token, a_token, mint, vault, party_a, p.stake_a, dec, &[])?;
-    let mut b = bet.try_borrow_mut()?;
-    b[..8].copy_from_slice(&B::MAGIC);
-    b[B::BUMP] = bump;
-    b[B::VAULT_BUMP] = vbump;
-    b[B::STATE] = state::PROPOSED;
-    p.write(&SolKeccak, BASE.as_array(), &pa, &pinned[..seats.len()], &mut b).ok_or(no(refuse::TERMS))?;
-    let th: [u8; 32] = b[B::TERMS_HASH..B::TERMS_HASH + 32].try_into().map_err(|_| no(refuse::TERMS))?;
+    let bump = create_pda(id, payer, pay, &[P::SEED, &me, &p.payee, &idb], p.payment_len(), id)?;
+    let vbump = create_pda(id, payer, vault, &[V::SEED, pay.address().as_ref()], dregg::TOKEN_ACCOUNT_LEN, &dregg::TOKEN_2022)?;
+    dregg::init_token_account(token, vault, mint, pay.address())?;
+    dregg::transfer(token, payer_token, mint, vault, payer, p.amount, dec, &[])?;
+    let mut b = pay.try_borrow_mut()?;
+    b[..8].copy_from_slice(&P::MAGIC);
+    b[P::BUMP] = bump;
+    b[P::VAULT_BUMP] = vbump;
+    b[P::STATE] = state::PROPOSED;
+    p.write(&SolKeccak, BASE.as_array(), &me, &pinned[..seats.len()], &mut b).ok_or(no(refuse::TERMS))?;
+    let th: [u8; 32] = b[P::TERMS_HASH..P::TERMS_HASH + 32].try_into().map_err(|_| no(refuse::TERMS))?;
     drop(b);
-    chain::log_data(&[EVENT, &[EV_PROPOSED], bet.address().as_ref(), &th]);
+    chain::log_data(&[EVENT, &[EV_PROPOSED], pay.address().as_ref(), &th]);
     Ok(())
 }
 
 fn accept(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [party_b, bet, vault, b_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(party_b)?;
-    bet_ok(id, bet)?;
-    vault_ok(id, bet, vault)?;
-    let (slot, _) = chain::clock()?;
-    let stake_b = {
-        let b = bet.try_borrow()?;
+    let [payee, pay, vault, payee_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(payee)?;
+    payment_ok(id, pay)?;
+    vault_ok(id, pay, vault)?;
+    let t = now()?;
+    let deposit = {
+        let b = pay.try_borrow()?;
         let k = read(&b)?;
-        if k.key(B::PARTY_B) != *party_b.address().as_array() {
+        if k.key(P::PAYEE) != *payee.address().as_array() {
             return Err(no(refuse::PARTY));
         }
-        if d != &b[B::TERMS_HASH..B::TERMS_HASH + 32] {
+        if d != &b[P::TERMS_HASH..P::TERMS_HASH + 32] {
             return Err(no(refuse::TERMS_HASH));
         }
-        if k.state() != state::PROPOSED || slot > k.u64(B::ACCEPT_DEADLINE_SLOT) {
+        if k.state() != state::PROPOSED || t > k.u64(P::ACCEPT_BY) {
             return Err(no(refuse::STATE));
         }
-        k.u64(B::STAKE_B)
+        k.u64(P::PAYEE_DEPOSIT)
     };
-    let dec = dregg::dregg_decimals(mint)?;
-    dregg::transfer(token, b_token, mint, vault, party_b, stake_b, dec, &[])?;
-    bet.try_borrow_mut()?[B::STATE] = state::ACTIVE;
-    chain::log_data(&[EVENT, &[EV_ACCEPTED], bet.address().as_ref()]);
+    // A pure bounty or refund takes nothing from the payee (who may hold no DREGG yet).
+    if deposit > 0 {
+        let dec = dregg::dregg_decimals(mint)?;
+        dregg::transfer(token, payee_token, mint, vault, payee, deposit, dec, &[])?;
+    }
+    pay.try_borrow_mut()?[P::STATE] = state::ACTIVE;
+    chain::log_data(&[EVENT, &[EV_ACCEPTED], pay.address().as_ref()]);
     Ok(())
 }
 
 fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, bet, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(payer)?;
+    let [any, pay, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(any)?;
     empty(d)?;
-    bet_ok(id, bet)?;
-    let c = Clock::get()?;
-    let now = u64::try_from(c.unix_timestamp).unwrap_or(0);
+    payment_ok(id, pay)?;
+    let t = now()?;
     let e = {
-        let b = bet.try_borrow()?;
+        let b = pay.try_borrow()?;
         let k = read(&b)?;
         // R1: a request of the base program, at the request address of the requester and nonce it
         // records, with the bump it stores: no other account of that program is taken.
@@ -254,147 +262,117 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if &at != request.address() {
             return Err(no(refuse::NOT_REQUEST));
         }
-        // A seat the bet does not list counts by the appraisal `Commit` copied into the request.
-        crate::evidence(&SolKeccak, &k, &r, &pqtlsn_sol_wire::deployment::ATTEST_ROOT, now).map_err(no)?
+        // A seat the payment does not list counts by the appraisal `Commit` copied into the request.
+        crate::evidence(&SolKeccak, &k, &r, &pqtlsn_sol_wire::deployment::ATTEST_ROOT, t).map_err(no)?
     };
-    crate::take(&mut bet.try_borrow_mut()?, &e, c.slot).map_err(no)?;
-    let side = [match e.side {
-        Side::A => 1u8,
-        Side::B => 2,
-    }];
-    // The seat's index among the bet's, or 0xff for an attested neutral seat nobody listed.
+    crate::take(&mut pay.try_borrow_mut()?, &e).map_err(no)?;
+    // The seat's index among the payment's, or 0xff for an attested neutral seat nobody listed.
     let index = [match e.who {
         crate::Who::Seat(i) => i as u8,
         crate::Who::Attested(_) => 0xff,
     }];
-    chain::log_data(&[EVENT, &[EV_EVIDENCE], bet.address().as_ref(), request.address().as_ref(), &index, &side]);
+    chain::log_data(&[EVENT, &[EV_EVIDENCE], pay.address().as_ref(), request.address().as_ref(), &index]);
     Ok(())
 }
 
-/// Pay the whole vault to `to` (a DREGG account of `owner`), or `first` of it to `to` and the rest
-/// to `rest`; returns what was paid.
-#[allow(clippy::too_many_arguments)]
-fn pay(
-    bet: &AccountView,
-    vault: &AccountView,
-    mint: &AccountView,
-    token: &AccountView,
-    to: &AccountView,
-    first: Option<u64>,
-    rest: Option<&AccountView>,
-) -> ProgramResult {
-    let s = BetSeeds::of(bet)?;
+/// Pay the whole vault to `to` (a DREGG account of whoever is paid).
+fn pay_all(pay: &AccountView, vault: &AccountView, mint: &AccountView, token: &AccountView, to: &AccountView) -> ProgramResult {
+    let s = PaymentSeeds::of(pay)?;
     let seeds = s.seeds();
     let signer = [Signer::from(&seeds[..])];
     let dec = dregg::dregg_decimals(mint)?;
-    let have = amount(vault)?;
-    let x = first.map_or(have, |f| f.min(have));
-    dregg::transfer(token, vault, mint, to, bet, x, dec, &signer)?;
-    if let Some(r) = rest {
-        dregg::transfer(token, vault, mint, r, bet, have - x, dec, &signer)?;
-    }
-    Ok(())
+    dregg::transfer(token, vault, mint, to, pay, amount(vault)?, dec, &signer)
 }
 
-fn finish(bet: &mut AccountView, row: u8, w: Winner, slot: u64) -> ProgramResult {
-    let mut b = bet.try_borrow_mut()?;
-    b[B::STATE] = if w == Winner::Refund { state::REFUNDED } else { state::SETTLED };
-    b[B::ROW] = row;
-    b[B::WINNER] = w as u8;
-    b[B::SETTLE_SLOT..B::SETTLE_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+fn finish(pay: &mut AccountView, row: u8, release: bool, t: u64) -> ProgramResult {
+    let mut b = pay.try_borrow_mut()?;
+    b[P::STATE] = if release { state::RELEASED } else { state::REFUNDED };
+    b[P::ROW] = row;
+    b[P::SETTLED_AT..P::SETTLED_AT + 8].copy_from_slice(&t.to_le_bytes());
     Ok(())
 }
 
 fn concede(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [loser, bet, vault, winner_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(loser)?;
+    let [party, pay, vault, to_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(party)?;
     empty(d)?;
-    bet_ok(id, bet)?;
-    vault_ok(id, bet, vault)?;
-    let (winner, w) = {
-        let b = bet.try_borrow()?;
+    payment_ok(id, pay)?;
+    vault_ok(id, pay, vault)?;
+    let (to, release) = {
+        let b = pay.try_borrow()?;
         let k = read(&b)?;
-        if k.state() != state::ACTIVE && k.state() != state::WINDOW {
+        if k.state() != state::ACTIVE {
             return Err(no(refuse::STATE));
         }
-        let me = *loser.address().as_array();
-        if me == k.key(B::PARTY_A) {
-            (k.key(B::PARTY_B), Winner::B)
-        } else if me == k.key(B::PARTY_B) {
-            (k.key(B::PARTY_A), Winner::A)
+        let me = *party.address().as_array();
+        if me == k.key(P::PAYER) {
+            (k.key(P::PAYEE), true)
+        } else if me == k.key(P::PAYEE) {
+            (k.key(P::PAYER), false)
         } else {
             return Err(no(refuse::PARTY));
         }
     };
-    dregg::token_account(winner_token, Some(&winner))?;
-    pay(bet, vault, mint, token, winner_token, None, None)?;
-    let (slot, _) = chain::clock()?;
-    finish(bet, 0, w, slot)?;
-    chain::log_data(&[EVENT, &[EV_CONCEDED], bet.address().as_ref(), &[0, w as u8]]);
+    dregg::token_account(to_token, Some(&to))?;
+    pay_all(pay, vault, mint, token, to_token)?;
+    finish(pay, row::CONCEDED, release, now()?)?;
+    chain::log_data(&[EVENT, &[EV_CONCEDED], pay.address().as_ref(), &[row::CONCEDED, u8::from(release)]]);
     Ok(())
 }
 
 fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, bet, vault, a_token, b_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(payer)?;
+    let [any, pay, vault, to_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(any)?;
     empty(d)?;
-    bet_ok(id, bet)?;
-    vault_ok(id, bet, vault)?;
-    let (slot, _) = chain::clock()?;
-    let (o, stake_b) = {
-        let b = bet.try_borrow()?;
+    payment_ok(id, pay)?;
+    vault_ok(id, pay, vault)?;
+    let t = now()?;
+    let (row, release) = {
+        let b = pay.try_borrow()?;
         let k = read(&b)?;
-        if !crate::settleable(&b, slot) {
-            return Err(no(refuse::STATE));
-        }
-        dregg::token_account(a_token, Some(&k.key(B::PARTY_A)))?;
-        dregg::token_account(b_token, Some(&k.key(B::PARTY_B)))?;
-        (crate::outcome(k.for_a(), k.for_b(), b[B::N_ATT_A], b[B::N_ATT_B], b[B::Q]), k.u64(B::STAKE_B))
+        let s = crate::settlement(&k, t).ok_or(no(refuse::STATE))?;
+        dregg::token_account(to_token, Some(&k.key(if s.1 { P::PAYEE } else { P::PAYER })))?;
+        s
     };
-    match o.winner {
-        Winner::A => pay(bet, vault, mint, token, a_token, None, None)?,
-        Winner::B => pay(bet, vault, mint, token, b_token, None, None)?,
-        // B its stake, A the rest: its stake (and anything else sent to the vault).
-        Winner::Refund => pay(bet, vault, mint, token, b_token, Some(stake_b), Some(a_token))?,
-    }
-    finish(bet, o.row, o.winner, slot)?;
-    chain::log_data(&[EVENT, &[EV_SETTLED], bet.address().as_ref(), &[o.row, o.winner as u8]]);
+    pay_all(pay, vault, mint, token, to_token)?;
+    finish(pay, row, release, t)?;
+    chain::log_data(&[EVENT, &[EV_SETTLED], pay.address().as_ref(), &[row, u8::from(release)]]);
     Ok(())
 }
 
-/// `CancelUnaccepted` (`cancel`: PROPOSED past the accept deadline) or `Close` (SETTLED or
-/// REFUNDED): whatever the vault holds to A's token account, the vault and the bet closed, their
-/// rent to A.
+/// `Cancel` (`cancel`: PROPOSED past `accept_by`) or `Close` (RELEASED or REFUNDED): whatever the
+/// vault holds to the payer's token account, the vault and the payment closed, their rent to the
+/// payer, who paid it.
 fn close(id: &Address, a: &mut [AccountView], d: &[u8], cancel: bool) -> ProgramResult {
-    let [payer, bet, vault, a_token, mint, token, party_a] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-    signer(payer)?;
+    let [any, pay, vault, payer_token, mint, token, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    signer(any)?;
     empty(d)?;
-    bet_ok(id, bet)?;
-    vault_ok(id, bet, vault)?;
-    let (slot, _) = chain::clock()?;
+    payment_ok(id, pay)?;
+    vault_ok(id, pay, vault)?;
+    let t = now()?;
     {
-        let b = bet.try_borrow()?;
+        let b = pay.try_borrow()?;
         let k = read(&b)?;
         let ok = if cancel {
-            k.state() == state::PROPOSED && slot > k.u64(B::ACCEPT_DEADLINE_SLOT)
+            k.state() == state::PROPOSED && t > k.u64(P::ACCEPT_BY)
         } else {
-            k.state() == state::SETTLED || k.state() == state::REFUNDED
+            k.state() == state::RELEASED || k.state() == state::REFUNDED
         };
         if !ok {
             return Err(no(refuse::STATE));
         }
-        if party_a.address().as_array() != &k.key(B::PARTY_A) {
+        if payer.address().as_array() != &k.key(P::PAYER) {
             return Err(no(refuse::PARTY));
         }
-        dregg::token_account(a_token, Some(&k.key(B::PARTY_A)))?;
+        dregg::token_account(payer_token, Some(&k.key(P::PAYER)))?;
     }
-    pay(bet, vault, mint, token, a_token, None, None)?;
-    let s = BetSeeds::of(bet)?;
+    pay_all(pay, vault, mint, token, payer_token)?;
+    let s = PaymentSeeds::of(pay)?;
     let seeds = s.seeds();
-    dregg::close_token_account(token, vault, party_a, bet, &[Signer::from(&seeds[..])])?;
-    chain::log_data(&[EVENT, &[EV_CLOSED], bet.address().as_ref(), &[u8::from(cancel)]]);
-    let lamports = bet.lamports();
-    party_a.set_lamports(party_a.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
-    bet.set_lamports(0);
-    bet.close()
+    dregg::close_token_account(token, vault, payer, pay, &[Signer::from(&seeds[..])])?;
+    chain::log_data(&[EVENT, &[EV_CLOSED], pay.address().as_ref(), &[u8::from(cancel)]]);
+    let lamports = pay.lamports();
+    payer.set_lamports(payer.lamports().checked_add(lamports).ok_or(ProgramError::ArithmeticOverflow)?);
+    pay.set_lamports(0);
+    pay.close()
 }

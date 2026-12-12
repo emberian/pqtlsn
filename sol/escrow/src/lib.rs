@@ -1,53 +1,58 @@
-//! A two-sided escrow on a web value read through sol-pqtlsn (`docs/ESCROW.md`).
+//! Conditional payments on a web value read through sol-pqtlsn (`docs/ESCROW.md`).
 //!
-//! Two named parties stake DREGG on one question: a value a server returns (its name and pinned
-//! keys, the request template, the query, and the earliest server `Date` that counts), and a rule
-//! that maps the value to a winner. Evidence is a FULFILLED sol-pqtlsn request answering that
-//! question, read from the request account the base program wrote; it counts once per (seat,
-//! side), and only from a seat the bet accepts: each party's own seat, and neutral seats by
-//! `pqtlsn_sol_wire::accept`'s rule (listed by address, owned by neither party, or any attested
-//! seat of a listed image on a listed platform meeting the floors; through a listed prover if the
-//! bet lists any). A listed seat counts as its address; an attested neutral seat as its machine
-//! (its PPID hash), so several seat identities on one TDX host are one neutral seat. A party's own seat never counts for that party, and the
-//! opponent's own seat outranks the neutral seats ([`outcome`]).
+//! The payer locks DREGG for a payee. It is **released** to the payee if a web resource says what
+//! the condition asks (a value a server returns, under its name and pinned keys, for the request
+//! template and the query, compared with a target) in a reading whose server `Date` lies between
+//! `not_before` and `deadline`; it is **refunded** to the payer otherwise. The payee may lock a
+//! deposit of its own (zero for a pure bounty or refund): released with the payment, forfeited to the
+//! payer on a refund. Every outcome is one of the two, the whole vault to one party.
 //!
-//! **Provers.** A party proving for itself through the opponent's own seat is the base case and
-//! takes no list: that seat's operator is the one party with every reason not to help forge a
-//! reading for the other, so a forgery takes both parties. The only evidence a prover changes is
-//! a neutral seat's, where both sides face the same question (a neutral seat with a colluding
-//! prover), so the bet holds one prover list for neutral evidence, signed by both: empty, a party
-//! proves its own neutral evidence (the reading is as good as the neutral seat); listed, a forgery
-//! through a neutral seat also takes a listed prover (with an attested neutral seat: a break of the
-//! TEE and a listed prover). Lists per side would add nothing: a party never proves for the other.
+//! **Evidence.** A reading is a FULFILLED sol-pqtlsn request answering the payment's question, read
+//! from the request account the base program wrote, and it counts only if its value meets the
+//! condition: a payment says "released if the resource says X by the deadline", and no reading of
+//! not-X refutes a reading of X (the resource may have said X at another moment), so the refund is
+//! the absence of a release by the deadline and nobody proves it. A reading counts once per seat, and
+//! only from a seat the payment takes: the payer's own seat (if the terms name one), or a neutral
+//! seat by `pqtlsn_sol_wire::accept`'s rule (listed by address and owned by neither party, or any
+//! attested seat of a listed image on a listed platform meeting the floors, counted as its machine,
+//! its PPID hash; through a listed prover if the terms list any). The payee's own seat never counts.
+//!
+//! **Whose readings release.** The payee proving through the payer's own seat is the base case and
+//! takes no prover list: that seat's operator is the one party with every reason not to help forge a
+//! release, so one such reading releases ([`settlement`] row 1). A neutral seat is one both parties
+//! signed for, so `q` of them release (row 2); a forgery through a neutral seat takes that seat and
+//! (with a prover list) a listed prover, or for an attested seat a break of the TEE. The payer writes
+//! the neutral terms, so they are its defence; the payee reads them before it accepts, and they are
+//! its way to a release when the payer's seat stays silent (Propose refuses terms with no neutral seat
+//! and no image).
+//!
+//! **Times** (Unix seconds, the chain clock): the payee accepts by `accept_by`; a reading counts if its
+//! `Date` is in `[not_before, deadline]` and it is submitted within `max_skew_s` of that `Date`; the
+//! refund comes after `deadline + max_skew_s`, when no reading dated by the deadline can still be
+//! submitted, so a refund never races a release. A release comes as soon as the evidence holds.
 //!
 //! The base program is the one sol-pqtlsn deployment this build reads
-//! ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`], fixed at build): a bet does not name one, so
-//! no party can propose a bet whose "requests" and "seats" are accounts of a program it wrote
-//! itself.
+//! ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`], fixed at build): a payment does not name one, so
+//! no party can propose terms whose "requests" and "seats" are accounts of a program it wrote.
 //!
-//! Nothing here holds authority over the base program, and nothing moves but the two stakes, under
-//! the terms both parties signed (party A by `Propose`, party B by `Accept`, which names the hash
-//! of those terms). An outcome the chain cannot attribute returns each party its stake.
-//!
-//! Instructions (`tag u8` first; the account lists are fixed, the neutral seats last where they
-//! appear):
-//! * 0 `Propose` [`Propose`] `[party_a s w, bet w, vault w, a_token w, mint, token_program,
-//!   system, seat_a, seat_b, neutral x n]`: the bet `["bet", party_a, party_b, id]` and its vault
-//!   `["bvault", bet]`; deposits `stake_a`.
-//! * 1 `Accept {terms_hash (32)}` `[party_b s, bet w, vault w, b_token w, mint, token_program]`:
-//!   deposits `stake_b`, before the accept deadline.
-//! * 2 `CancelUnaccepted {}` `[payer s, bet w, vault w, a_token w, mint, token_program, party_a w]`,
-//!   anyone after the accept deadline: A's stake back, both accounts closed, their rent to A.
-//! * 3 `Submit {}` `[payer s, bet w, request]`, anyone: one reading as evidence ([`evidence`],
-//!   [`take`]); a seat the bet does not list counts by the appraisal `Commit` copied into the
-//!   request.
-//! * 4 `Concede {}` `[loser s, bet w, vault w, winner_token w, mint, token_program]`: both stakes to
-//!   the other party at once.
-//! * 5 `Settle {}` `[payer s, bet w, vault w, a_token w, b_token w, mint, token_program]`, anyone
-//!   after the window (or the expiry with no evidence): [`outcome`].
-//! * 6 `Close {}` `[payer s, bet w, vault w, a_token w, mint, token_program, party_a w]`, anyone once
-//!   settled: rent to A (and anything sent to the vault after settlement, which is nobody's stake,
-//!   to A's token account).
+//! Instructions (`tag u8` first; the account lists are fixed, the seats last where they appear):
+//! * 0 `Propose` [`Propose`] `[payer s w, payment w, vault w, payer_token w, mint, token_program,
+//!   system, (payer's seat), neutral x n]`: the payment `["payment", payer, payee, id]` and its vault
+//!   `["pvault", payment]`; deposits `amount`.
+//! * 1 `Accept {terms_hash (32)}` `[payee s, payment w, vault w, payee_token w, mint, token_program]`:
+//!   deposits `payee_deposit` (nothing moves when it is zero), by `accept_by`.
+//! * 2 `Cancel {}` `[any s, payment w, vault w, payer_token w, mint, token_program, payer w]`, anyone
+//!   after `accept_by` while unaccepted: the amount back, both accounts closed, their rent to the payer.
+//! * 3 `Submit {}` `[any s, payment w, request]`, anyone: one reading meeting the condition
+//!   ([`evidence`], [`take`]); a seat the terms do not list counts by the appraisal `Commit` copied
+//!   into the request.
+//! * 4 `Concede {}` `[party s, payment w, vault w, to_token w, mint, token_program]`: the payer
+//!   releases now (`to_token` the payee's), the payee refunds now (`to_token` the payer's).
+//! * 5 `Settle {}` `[any s, payment w, vault w, to_token w, mint, token_program]`, anyone:
+//!   [`settlement`]; `to_token` is a DREGG account of whoever it pays.
+//! * 6 `Close {}` `[any s, payment w, vault w, payer_token w, mint, token_program, payer w]`, anyone
+//!   once settled: rent to the payer (and anything sent to the vault after settlement, which is
+//!   nobody's deposit, to the payer's token account).
 #![cfg_attr(target_os = "solana", no_std)]
 
 use pqtlsn_sol_extract::{Query, EXTRACT_EACH, EXTRACT_JSON, TYPE_LIST, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
@@ -57,151 +62,144 @@ use pqtlsn_wire::{digest, Keccak};
 
 /// A reading's `Date` at most this far ahead of the chain clock (FEEDS.md §0.1, R10).
 pub const FUTURE_S: u64 = 60;
-/// Neutral seats listed by address (`pqtlsn_sol_wire::accept::MAX_SEATS`: bits 2 to 9 of a side's
-/// map), and attested neutral seats counted per side. The neutral lists hold at most
+/// Neutral seats listed by address (`pqtlsn_sol_wire::accept::MAX_SEATS`: bits 1 to 8 of the
+/// evidence map), and attested neutral seats counted. The neutral lists hold at most
 /// `pqtlsn_sol_wire::accept::MAX_LISTED` entries over seats, images, platforms and provers.
 pub const MAX_NEUTRAL: usize = pqtlsn_sol_wire::accept::MAX_SEATS;
 pub const MAX_KEYS: usize = 4;
-pub const MAX_STRIKE: usize = 128;
+pub const MAX_TARGET: usize = 128;
 pub const MAX_NAME: usize = rq::MAX_SERVER_NAME;
-/// Seat indices: 0 is A's own seat, 1 is B's own seat, 2.. the neutral seats.
-pub const SEAT_A: usize = 0;
-pub const SEAT_B: usize = 1;
-/// The bits of the neutral seats in a side's bitmap.
-pub const NEUTRAL_BITS: u16 = 0b11_1111_1100;
+/// Seat indices: 0 is the payer's own seat, `1 + k` the neutral seat `k`.
+pub const PAYER_SEAT: usize = 0;
+/// The bits of the neutral seats in the evidence map.
+pub const NEUTRAL_BITS: u16 = 0b1_1111_1110;
 
-/// Domain of [`topic_id`]: the feeds program's (FEEDS.md §1.1), so a bet's question and a feeds
+/// Domain of [`topic_id`]: the feeds program's (FEEDS.md §1.1), so a payment's question and a feeds
 /// topic of the same terms have one identifier.
 pub const TOPIC_DOMAIN: &[u8] = b"pqtlsn-feeds/topic/v1";
-/// Domain of a bet's [`terms_hash`].
-pub const TERMS_DOMAIN: &[u8] = b"pqtlsn-escrow/terms/v1";
+/// Domain of a payment's [`terms_hash`].
+pub const TERMS_DOMAIN: &[u8] = b"pqtlsn-escrow/payment/v1";
 
-/// The rule that maps a value to a side. A decimal rule compares the value with the strike, both
-/// read by [`decimal_e18`]; true favours A.
-pub mod rule {
+/// How the condition compares the value with the target. A decimal condition reads both by
+/// [`decimal_e18`].
+pub mod condition {
     pub const GE: u8 = 1;
     pub const GT: u8 = 2;
     pub const LE: u8 = 3;
     pub const LT: u8 = 4;
-    /// The value's bytes equal the strike's (and its kind the strike's): A; any other value: B.
+    /// The value's bytes equal the target's (and its kind the payment's).
     pub const EQ: u8 = 5;
 }
 
-/// A bet's state.
+/// A payment's state.
 pub mod state {
-    /// Proposed by A, its stake deposited; B has not accepted.
+    /// Proposed by the payer, its amount deposited; the payee has not accepted.
     pub const PROPOSED: u8 = 0;
-    /// Both stakes deposited, no evidence yet.
+    /// Accepted: readings are taken until it is settled.
     pub const ACTIVE: u8 = 1;
-    /// Some evidence: the window runs to `WINDOW_END_SLOT`, and every new bit extends it.
-    pub const WINDOW: u8 = 2;
-    /// Paid to the winner.
-    pub const SETTLED: u8 = 3;
-    /// Each party's stake returned.
-    pub const REFUNDED: u8 = 4;
+    /// The vault paid to the payee.
+    pub const RELEASED: u8 = 2;
+    /// The vault paid to the payer.
+    pub const REFUNDED: u8 = 3;
 }
 
-/// Who a settlement paid ([`layout::bet::WINNER`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Winner {
-    A = 1,
-    B = 2,
-    /// Each party its own stake.
-    Refund = 3,
-}
-
-/// Which party a value favours.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    A,
-    B,
+/// How a settled payment was settled ([`layout::payment::ROW`]).
+pub mod row {
+    /// A party conceded: the payer released, or the payee refunded.
+    pub const CONCEDED: u8 = 0;
+    /// The payer's own seat read the condition met: released.
+    pub const PAYER_SEAT: u8 = 1;
+    /// `q` neutral seats read the condition met: released.
+    pub const NEUTRAL: u8 = 2;
+    /// No release by `deadline + max_skew_s`: refunded.
+    pub const DEADLINE: u8 = 3;
 }
 
 /// Account layouts. Every account opens with an 8-byte magic whose last byte is its version.
 pub mod layout {
-    /// A bet, sized to its terms. Its head ([`bet::TERMS`] bytes) and its attested evidence (from
-    /// the end of the terms) change; the terms between never do, and [`bet::TERMS_HASH`] is
+    /// A payment, sized to its terms. Its head ([`payment::TERMS`] bytes) and its attested evidence
+    /// (from the end of the terms) change; the terms between never do, and [`payment::TERMS_HASH`] is
     /// [`crate::terms_hash`] of them, which `Accept` must name. The terms are the fixed fields from
-    /// [`bet::TERMS`] to [`bet::KEYS`], then the server keys (`32 x N_KEYS`), the strike
-    /// (`STRIKE_LEN` bytes), the server name (`NAME_LEN` bytes) and the neutral side's lists in
+    /// [`payment::TERMS`] to [`payment::KEYS`], then the server keys (`32 x N_KEYS`), the target
+    /// (`TARGET_LEN` bytes), the server name (`NAME_LEN` bytes) and the neutral lists in
     /// `pqtlsn_sol_wire::accept`'s wire form (the neutral seats listed by address, the images,
     /// platforms and floors an attested neutral seat is taken by, the provers neutral evidence must
-    /// come from), which end them. A bet that lists an image then holds the attested neutral seats
-    /// counted for A and for B ([`bet::ATT_LEN`]); one that lists none ends with its terms.
-    /// [`crate::Bet::read`] finds every part.
-    pub mod bet {
-        pub const MAGIC: [u8; 8] = *b"PQESBET4";
-        pub const SEED: &[u8] = b"bet";
+    /// come from), which end them. A payment that lists an image then holds the machines of the
+    /// attested neutral seats counted ([`payment::ATT_LEN`]); one that lists none ends with its
+    /// terms. [`crate::Payment::read`] finds every part.
+    pub mod payment {
+        pub const MAGIC: [u8; 8] = *b"PQESPAY1";
+        pub const SEED: &[u8] = b"payment";
         pub const BUMP: usize = 8; // u8
         pub const VAULT_BUMP: usize = 9; // u8
         /// [`crate::state`].
         pub const STATE: usize = 10; // u8
-        /// The row of the settlement table that settled it ([`crate::Outcome::row`]; 0 for a
-        /// concession), 0xff before.
+        /// [`crate::row`]: how it was settled, 0xff before.
         pub const ROW: usize = 11; // u8
-        /// [`crate::Winner`] as a byte, 0 before.
-        pub const WINNER: usize = 12; // u8
-        /// Attested neutral seats counted for A and for B ([`crate::Bet::attested`]).
-        pub const N_ATT_A: usize = 13; // u8
-        pub const N_ATT_B: usize = 14; // u8
-        /// One bit per listed seat index ([`crate::SEAT_A`], [`crate::SEAT_B`], neutral `2 + k`):
-        /// evidence for A, and for B (attested neutral seats are counted apart).
-        pub const FOR_A: usize = 16; // u16
-        pub const FOR_B: usize = 18; // u16
-        /// How many readings were taken (each sets one new bit).
-        pub const N_EVIDENCE: usize = 20; // u16
-        pub const WINDOW_END_SLOT: usize = 24; // u64
-        pub const SETTLE_SLOT: usize = 32; // u64
-        pub const TERMS_HASH: usize = 40; // 32
+        /// Attested neutral seats counted ([`crate::Payment::attested`]).
+        pub const N_ATT: usize = 12; // u8
+        /// One bit per listed seat index ([`crate::PAYER_SEAT`], neutral `1 + k`) that read the
+        /// condition met (attested neutral seats are counted apart).
+        pub const EVIDENCE: usize = 16; // u16
+        /// The chain clock (Unix seconds) at settlement.
+        pub const SETTLED_AT: usize = 24; // u64
+        pub const TERMS_HASH: usize = 32; // 32
         /// Where the terms begin.
-        pub const TERMS: usize = 72;
-        pub const PARTY_A: usize = 72; // 32
-        pub const PARTY_B: usize = 104; // 32
-        pub const ID: usize = 136; // u64
-        pub const STAKE_A: usize = 144; // u64
-        pub const STAKE_B: usize = 152; // u64
-        /// Unix seconds: a reading's server `Date` must be at least this.
-        pub const NOT_BEFORE: usize = 160; // u64
-        pub const ACCEPT_DEADLINE_SLOT: usize = 168; // u64
-        pub const WINDOW_SLOTS: usize = 176; // u64
-        pub const EXPIRY_SLOT: usize = 184; // u64
+        pub const TERMS: usize = 64;
+        pub const PAYER: usize = 64; // 32
+        pub const PAYEE: usize = 96; // 32
+        pub const ID: usize = 128; // u64
+        /// The payer's deposit: what is paid.
+        pub const AMOUNT: usize = 136; // u64
+        /// The payee's deposit: released with the amount, forfeited on a refund.
+        pub const PAYEE_DEPOSIT: usize = 144; // u64
+        /// Unix seconds: a reading's server `Date` must be at least this,
+        pub const NOT_BEFORE: usize = 152; // u64
+        /// and at most this.
+        pub const DEADLINE: usize = 160; // u64
+        /// Unix seconds: the payee accepts by this.
+        pub const ACCEPT_BY: usize = 168; // u64
         /// A reading's `Date` at most this many seconds before the chain clock at `Submit`.
-        pub const MAX_SKEW_S: usize = 192; // u32
-        pub const RULE: usize = 196; // u8
-        /// Neutral seats needed for a side with no contradiction ([`crate::outcome`]).
-        pub const Q: usize = 197; // u8
-        pub const N_KEYS: usize = 198; // u8
-        /// 1: any server key (the name alone); 0: the key must be one of the bet's keys.
-        pub const NAME_ONLY: usize = 199; // u8
-        /// The value's JSON kind (`pqtlsn_sol_extract::TYPE_*`) the rule reads.
-        pub const STRIKE_KIND: usize = 200; // u8
-        pub const STRIKE_LEN: usize = 201; // u8
+        pub const MAX_SKEW_S: usize = 176; // u32
+        /// [`crate::condition`].
+        pub const CONDITION: usize = 180; // u8
+        /// Neutral seats whose readings release ([`crate::settlement`]).
+        pub const Q: usize = 181; // u8
+        pub const N_KEYS: usize = 182; // u8
+        /// 1: any server key (the name alone); 0: the key must be one of the payment's keys.
+        pub const NAME_ONLY: usize = 183; // u8
+        /// The value's JSON kind (`pqtlsn_sol_extract::TYPE_*`) the condition reads.
+        pub const VALUE_KIND: usize = 184; // u8
+        pub const TARGET_LEN: usize = 185; // u8
         /// Which of the request's queries is the question's.
-        pub const QUERY_INDEX: usize = 202; // u8
-        pub const NAME_LEN: usize = 203; // u8, then 4 bytes zero
+        pub const QUERY_INDEX: usize = 186; // u8
+        pub const NAME_LEN: usize = 187; // u8
+        /// 1: [`SEAT`] is the payer's own seat; 0: the terms name none ([`SEAT`] zero). Then 3
+        /// bytes zero.
+        pub const OWN_SEAT: usize = 188; // u8
         /// [`crate::topic_id`] of the question under the base program
         /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]), for display and for a feeds topic of
         /// the same terms.
-        pub const TOPIC_ID: usize = 208; // 32
+        pub const TOPIC_ID: usize = 192; // 32
         /// `pqtlsn_wire::digest::template_digest` of the request the server is sent.
-        pub const TEMPLATE: usize = 240; // 32
-        pub const SEAT_A: usize = 272; // 32
-        pub const SEAT_B: usize = 304; // 32
+        pub const TEMPLATE: usize = 224; // 32
+        /// The payer's own seat (with [`OWN_SEAT`]).
+        pub const SEAT: usize = 256; // 32
         /// The query's bytes (`pqtlsn_sol_extract::Query`), as a request stores them.
-        pub const QUERY: usize = 336; // QUERY_SIZE
+        pub const QUERY: usize = 288; // QUERY_SIZE
         /// Where the terms of variable length begin: SHA-256 of the server keys'
-        /// SubjectPublicKeyInfo (`32 x N_KEYS`), then the strike, the name and the lists.
+        /// SubjectPublicKeyInfo (`32 x N_KEYS`), then the target, the name and the lists.
         pub const KEYS: usize = QUERY + pqtlsn_sol_wire::account::request::QUERY_SIZE;
-        /// The attested evidence after the terms of a bet that lists an image: the machines (PPID
-        /// hashes) of the attested neutral seats counted for A ([`N_ATT_A`] used), then for B,
-        /// [`crate::MAX_NEUTRAL`] x 32 each.
-        pub const ATT_LEN: usize = 2 * 32 * crate::MAX_NEUTRAL;
-        const _: () = assert!(KEYS == 532);
+        /// The attested evidence after the terms of a payment that lists an image: the machines
+        /// (PPID hashes) of the attested neutral seats counted ([`N_ATT`] used),
+        /// [`crate::MAX_NEUTRAL`] x 32.
+        pub const ATT_LEN: usize = 32 * crate::MAX_NEUTRAL;
+        const _: () = assert!(KEYS == 484);
     }
 
-    /// The bet's DREGG account (Token-2022, the bet its authority).
+    /// The payment's DREGG account (Token-2022, the payment its authority).
     pub mod vault {
-        pub const SEED: &[u8] = b"bvault";
+        pub const SEED: &[u8] = b"pvault";
     }
 }
 
@@ -209,14 +207,14 @@ pub mod layout {
 pub mod refuse {
     /// Malformed instruction data or terms.
     pub const TERMS: u32 = 1;
-    /// An account is not what the instruction names (owner, magic, address, bet).
+    /// An account is not what the instruction names (owner, magic, address, payment).
     pub const ACCOUNT: u32 = 2;
-    /// The bet is not in a state that takes this instruction, or its time has not come or passed.
+    /// The payment is not in a state that takes this instruction, or its time has not come or passed.
     pub const STATE: u32 = 3;
     /// A seat is not a seat of the base program
-    /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]), or not owned by whom the bet says.
+    /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]), or not owned by whom the terms say.
     pub const SEAT: u32 = 4;
-    /// `Accept` named other terms than the bet's.
+    /// `Accept` named other terms than the payment's.
     pub const TERMS_HASH: u32 = 5;
     /// The signer is not the party the instruction needs.
     pub const PARTY: u32 = 6;
@@ -226,34 +224,34 @@ pub mod refuse {
     pub const NOT_FULFILLED: u32 = 11;
     /// Not a joint request (R8).
     pub const POLICY: u32 = 12;
-    /// Another server name, or a key the bet does not pin (R3, keys).
+    /// Another server name, or a key the payment does not pin (R3, keys).
     pub const SERVER: u32 = 13;
     pub const TEMPLATE: u32 = 14;
     /// Another query, or another query index (R5).
     pub const QUERY: u32 = 15;
-    /// The request's seat is none of the bet's (R6).
+    /// The request's seat is none of the payment's (R6).
     pub const NOT_PINNED: u32 = 16;
     /// No `Date`, one older than `max_skew_s`, one more than [`crate::FUTURE_S`] ahead (R9, R10).
     pub const DATE: u32 = 17;
-    /// A `Date` before the bet's `not_before`.
+    /// A `Date` before the payment's `not_before`.
     pub const PREMATURE: u32 = 18;
-    /// A value of another kind than the strike's, or one the rule cannot read.
+    /// A value of another kind than the payment's, or one the condition cannot read.
     pub const VALUE: u32 = 19;
-    /// A party's own seat vouching for that party: worth nothing.
-    pub const OWN_SEAT: u32 = 20;
-    /// This (seat, side) is already recorded.
+    /// A value that does not meet the condition: no evidence of anything.
+    pub const NOT_MET: u32 = 20;
+    /// This seat (or attested machine) is already recorded.
     pub const DUPLICATE: u32 = 21;
-    /// Evidence too late for a full window before expiry.
+    /// A `Date` after the payment's deadline.
     pub const LATE: u32 = 22;
-    /// An attested seat whose image the bet does not list for its neutral seats.
+    /// An attested seat whose image the payment does not list for its neutral seats.
     pub const IMAGE: u32 = 23;
-    /// An attested seat of a listed image on a platform the bet does not list.
+    /// An attested seat of a listed image on a platform the payment does not list.
     pub const PLATFORM: u32 = 27;
-    /// An attested seat of a listed image on a listed platform, appraised below the bet's floors.
+    /// An attested seat of a listed image on a listed platform, appraised below the payment's floors.
     pub const FLOOR: u32 = 24;
-    /// Neutral evidence whose prover (its request's submitter) the bet does not list.
+    /// Neutral evidence whose prover (its request's submitter) the payment does not list.
     pub const PROVER: u32 = 25;
-    /// A side already counts as many attested neutral seats as it holds.
+    /// As many attested neutral seats are counted as the payment holds.
     pub const FULL: u32 = 26;
 }
 
@@ -273,7 +271,7 @@ pub const fn refusal(r: Refusal) -> u32 {
 /// exponent: an optional `-`, an integer part with no leading zero (at most 20 digits), and at
 /// most 18 fraction digits. Anything else (`1e3`, `+1`, `.5`, `01`, `1.`, a 19th fraction digit) is
 /// `None`, so two values compare exactly or not at all. A JSON string holding such a number (as
-/// many price APIs send) reads the same.
+/// many APIs send) reads the same.
 #[must_use]
 pub fn decimal_e18(v: &[u8]) -> Option<i128> {
     let (neg, rest) = match v {
@@ -302,38 +300,41 @@ pub fn decimal_e18(v: &[u8]) -> Option<i128> {
     Some(if neg { -x } else { x })
 }
 
-/// Whether `rule` reads values of `strike_kind` against `strike`: a decimal rule takes a JSON
-/// number or string and a strike [`decimal_e18`] reads; [`rule::EQ`] any kind and any strike.
+/// Whether condition `c` reads values of `value_kind` against `target`: a decimal condition takes a
+/// JSON number or string and a target [`decimal_e18`] reads; [`condition::EQ`] any kind and any
+/// target.
 #[must_use]
-pub fn rule_valid(rule: u8, strike_kind: u8, strike: &[u8]) -> bool {
-    match rule {
-        rule::GE | rule::GT | rule::LE | rule::LT => (strike_kind == TYPE_NUMBER || strike_kind == TYPE_STRING) && decimal_e18(strike).is_some(),
-        rule::EQ => strike.len() <= MAX_STRIKE && strike_kind <= pqtlsn_sol_extract::TYPE_NULL,
+pub fn condition_valid(c: u8, value_kind: u8, target: &[u8]) -> bool {
+    match c {
+        condition::GE | condition::GT | condition::LE | condition::LT => {
+            (value_kind == TYPE_NUMBER || value_kind == TYPE_STRING) && decimal_e18(target).is_some()
+        }
+        condition::EQ => target.len() <= MAX_TARGET && value_kind <= pqtlsn_sol_extract::TYPE_NULL,
         _ => false,
     }
 }
 
-/// The side a value of `kind` favours under the rule; `None` for a value of another kind than the
-/// strike's or one a decimal rule cannot read (such a reading is evidence of nothing).
+/// Whether a value of `kind` meets condition `c` against `target`; `None` for a value of another
+/// kind than the payment's or one a decimal condition cannot read (such a reading is evidence of
+/// nothing).
 #[must_use]
-pub fn side(rule: u8, strike_kind: u8, strike: &[u8], kind: u8, value: &[u8]) -> Option<Side> {
-    if kind != strike_kind {
+pub fn meets(c: u8, value_kind: u8, target: &[u8], kind: u8, value: &[u8]) -> Option<bool> {
+    if kind != value_kind {
         return None;
     }
-    let a = match rule {
-        rule::EQ => value == strike,
-        r => {
-            let (v, s) = (decimal_e18(value)?, decimal_e18(strike)?);
-            match r {
-                rule::GE => v >= s,
-                rule::GT => v > s,
-                rule::LE => v <= s,
-                rule::LT => v < s,
+    Some(match c {
+        condition::EQ => value == target,
+        c => {
+            let (v, t) = (decimal_e18(value)?, decimal_e18(target)?);
+            match c {
+                condition::GE => v >= t,
+                condition::GT => v > t,
+                condition::LE => v <= t,
+                condition::LT => v < t,
                 _ => return None,
             }
         }
-    };
-    Some(if a { Side::A } else { Side::B })
+    })
 }
 
 /// `Keccak(TOPIC_DOMAIN || base_program || name_len u8 || name || template || query_index u8 ||
@@ -365,50 +366,43 @@ pub fn result_kind(q: &Query) -> u8 {
     }
 }
 
-/// `Keccak(TERMS_DOMAIN || terms)` ([`Bet::terms`]): what B's `Accept` names, so B's signature is
-/// on every term, and on no other bet that might later stand at the same address.
+/// `Keccak(TERMS_DOMAIN || terms)` ([`Payment::terms`]): what the payee's `Accept` names, so its
+/// signature is on every term, and on no other payment that might later stand at the same address.
 #[must_use]
-pub fn terms_hash<H: Keccak>(h: &H, bet: &Bet<'_>) -> [u8; 32] {
-    h.hashv(&[TERMS_DOMAIN, bet.terms()])
+pub fn terms_hash<H: Keccak>(h: &H, p: &Payment<'_>) -> [u8; 32] {
+    h.hashv(&[TERMS_DOMAIN, p.terms()])
 }
 
-/// The row of the settlement table and who is paid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Outcome {
-    pub row: u8,
-    pub winner: Winner,
+/// The row that releases on this evidence, if any: [`row::PAYER_SEAT`] when the payer's own seat
+/// read the condition met (bit [`PAYER_SEAT`] of `evidence`), else [`row::NEUTRAL`] when at least
+/// `q` neutral seats did (the neutral bits and the attested machines `n_att`, each seat once).
+#[must_use]
+pub fn released(evidence: u16, n_att: u8, q: u8) -> Option<u8> {
+    let neutral = (evidence & NEUTRAL_BITS).count_ones() + u32::from(n_att);
+    if evidence & (1 << PAYER_SEAT) != 0 {
+        Some(row::PAYER_SEAT)
+    } else if q >= 1 && neutral >= u32::from(q) {
+        Some(row::NEUTRAL)
+    } else {
+        None
+    }
 }
 
-/// The settlement table (docs/ESCROW.md) over the evidence when the window closes or the bet
-/// expires. `O(A)` is B's own seat favouring A (bit 1 of `for_a`), `O(B)` A's own seat favouring B
-/// (bit 0 of `for_b`); `N(X)` counts the neutral seats favouring X: the neutral bits in X's bitmap
-/// and the attested neutral seats counted for X (`att_a`, `att_b`), each seat once.
-/// * 1: `O(X)` and not `O(Y)`: X, whatever the neutral seats say;
-/// * 2: `O(A)` and `O(B)`: refund;
-/// * 3: neither `O`, `N(X) >= q`, `N(Y) = 0`: X;
-/// * 4: neither `O`, `N(A) > 0` and `N(B) > 0`: refund;
-/// * 5: neither `O`, `0 < N(X) < q`, `N(Y) = 0`: refund;
-/// * 6: no evidence: refund.
-///
-/// (Row 0 is a concession, which never reaches here.)
+/// How an ACTIVE payment settles at chain time `now`: `(row, true)` for a release (its evidence
+/// holds, whenever), `(row::DEADLINE, false)` for a refund (no release, and `now` is past
+/// `deadline + max_skew_s`, when no reading dated by the deadline can still be submitted); `None`
+/// while neither holds, or for a payment that is not ACTIVE.
 #[must_use]
-pub fn outcome(for_a: u16, for_b: u16, att_a: u8, att_b: u8, q: u8) -> Outcome {
-    let o_a = for_a & (1 << SEAT_B) != 0;
-    let o_b = for_b & (1 << SEAT_A) != 0;
-    let n_a = (for_a & NEUTRAL_BITS).count_ones() + u32::from(att_a);
-    let n_b = (for_b & NEUTRAL_BITS).count_ones() + u32::from(att_b);
-    let q = u32::from(q);
-    let (row, winner) = match (o_a, o_b) {
-        (true, false) => (1, Winner::A),
-        (false, true) => (1, Winner::B),
-        (true, true) => (2, Winner::Refund),
-        (false, false) if n_a > 0 && n_b > 0 => (4, Winner::Refund),
-        (false, false) if n_a >= q && n_a > 0 => (3, Winner::A),
-        (false, false) if n_b >= q && n_b > 0 => (3, Winner::B),
-        (false, false) if n_a > 0 || n_b > 0 => (5, Winner::Refund),
-        (false, false) => (6, Winner::Refund),
-    };
-    Outcome { row, winner }
+pub fn settlement(p: &Payment<'_>, now: u64) -> Option<(u8, bool)> {
+    use layout::payment as P;
+    let d = p.bytes();
+    if d[P::STATE] != state::ACTIVE {
+        return None;
+    }
+    if let Some(r) = released(p.evidence(), d[P::N_ATT], d[P::Q]) {
+        return Some((r, true));
+    }
+    (now > p.refund_after()).then_some((row::DEADLINE, false))
 }
 
 #[inline]
@@ -421,60 +415,60 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
     b.get(at..at + 2).and_then(|s| s.try_into().ok()).map_or(0, u16::from_le_bytes)
 }
 
-/// A bet's fields, read from its bytes ([`Bet::read`]).
+/// A payment's fields, read from its bytes ([`Payment::read`]).
 #[derive(Clone, Copy, Debug)]
-pub struct Bet<'a> {
+pub struct Payment<'a> {
     d: &'a [u8],
     neutral: Accept<'a>,
     /// Where the terms end (the lists' last byte, plus one).
     terms_end: usize,
 }
 
-/// How a bet's lists are read from the bytes after its keys: the lists, and the bytes after them.
+/// How a payment's lists are read from the bytes after its name: the lists, and the bytes after them.
 type Lists<'a> = fn(&'a [u8]) -> Option<(Accept<'a>, &'a [u8])>;
 
-impl<'a> Bet<'a> {
-    /// The bet in `d`: its magic, terms within their limits, valid neutral lists after them
+impl<'a> Payment<'a> {
+    /// The payment in `d`: its magic, terms within their limits, valid neutral lists after them
     /// (`pqtlsn_sol_wire::accept::Accept::parse`), then exactly the attested evidence those lists
-    /// call for ([`layout::bet::ATT_LEN`] with an image listed, nothing without). `None` for
+    /// call for ([`layout::payment::ATT_LEN`] with an image listed, nothing without). `None` for
     /// any other bytes.
     #[must_use]
     pub fn read(d: &'a [u8]) -> Option<Self> {
         Self::shaped(d, Accept::parse)
     }
 
-    /// [`Self::read`] as the escrow program reads a bet it wrote: the lists split by their counts,
-    /// the rules `Propose` applied to them not checked again (`Accept::split`).
+    /// [`Self::read`] as the escrow program reads a payment it wrote: the lists split by their
+    /// counts, the rules `Propose` applied to them not checked again (`Accept::split`).
     #[must_use]
     pub fn kept(d: &'a [u8]) -> Option<Self> {
         Self::shaped(d, Accept::split)
     }
 
     fn shaped(d: &'a [u8], lists: Lists<'a>) -> Option<Self> {
-        use layout::bet as B;
-        if d.get(..8)? != B::MAGIC || d.len() < B::KEYS {
+        use layout::payment as P;
+        if d.get(..8)? != P::MAGIC || d.len() < P::KEYS {
             return None;
         }
-        let (n_keys, strike, name) = (usize::from(d[B::N_KEYS]), usize::from(d[B::STRIKE_LEN]), usize::from(d[B::NAME_LEN]));
-        if n_keys > MAX_KEYS || strike > MAX_STRIKE {
+        let (n_keys, target, name) = (usize::from(d[P::N_KEYS]), usize::from(d[P::TARGET_LEN]), usize::from(d[P::NAME_LEN]));
+        if n_keys > MAX_KEYS || target > MAX_TARGET || d[P::OWN_SEAT] > 1 {
             return None;
         }
-        let (neutral, rest) = lists(d.get(B::KEYS + 32 * n_keys + strike + name..)?)?;
+        let (neutral, rest) = lists(d.get(P::KEYS + 32 * n_keys + target + name..)?)?;
         (rest.len() == att_len(&neutral)).then_some(Self { d, neutral, terms_end: d.len() - rest.len() })
     }
-    /// The bet's bytes.
+    /// The payment's bytes.
     #[must_use]
     pub fn bytes(&self) -> &'a [u8] {
         self.d
     }
-    /// The terms, [`layout::bet::TERMS`] to their end: what [`terms_hash`] covers.
+    /// The terms, [`layout::payment::TERMS`] to their end: what [`terms_hash`] covers.
     #[must_use]
     pub fn terms(&self) -> &'a [u8] {
-        &self.d[layout::bet::TERMS..self.terms_end]
+        &self.d[layout::payment::TERMS..self.terms_end]
     }
     #[must_use]
     pub fn state(&self) -> u8 {
-        self.d[layout::bet::STATE]
+        self.d[layout::payment::STATE]
     }
     #[must_use]
     pub fn u64(&self, at: usize) -> u64 {
@@ -485,53 +479,63 @@ impl<'a> Bet<'a> {
         self.d[at..at + 32].try_into().unwrap_or([0; 32])
     }
     #[must_use]
-    pub fn for_a(&self) -> u16 {
-        u16_at(self.d, layout::bet::FOR_A)
+    pub fn max_skew_s(&self) -> u32 {
+        let at = layout::payment::MAX_SKEW_S;
+        u32::from_le_bytes(self.d[at..at + 4].try_into().unwrap_or([0; 4]))
     }
+    /// The chain time after which an unreleased payment refunds: `deadline + max_skew_s`.
     #[must_use]
-    pub fn for_b(&self) -> u16 {
-        u16_at(self.d, layout::bet::FOR_B)
+    pub fn refund_after(&self) -> u64 {
+        self.u64(layout::payment::DEADLINE).saturating_add(u64::from(self.max_skew_s()))
+    }
+    /// The bits of the listed seats that read the condition met.
+    #[must_use]
+    pub fn evidence(&self) -> u16 {
+        u16_at(self.d, layout::payment::EVIDENCE)
+    }
+    /// Whether the terms name the payer's own seat.
+    #[must_use]
+    pub fn has_seat(&self) -> bool {
+        self.d[layout::payment::OWN_SEAT] == 1
     }
     /// Neutral seats listed by address.
     #[must_use]
     pub fn n_neutral(&self) -> usize {
         self.neutral.seats.len() / 32
     }
-    /// The seat at index `j` ([`SEAT_A`], [`SEAT_B`], then the neutral ones).
+    /// The seat at index `j` ([`PAYER_SEAT`] if the terms name it, then the neutral ones).
     #[must_use]
     pub fn seat(&self, j: usize) -> Option<[u8; 32]> {
-        use layout::bet as B;
         match j {
-            SEAT_A => Some(self.key(B::SEAT_A)),
-            SEAT_B => Some(self.key(B::SEAT_B)),
-            k => self.neutral.seats.chunks_exact(32).nth(k - 2).and_then(|s| s.try_into().ok()),
+            PAYER_SEAT => self.has_seat().then(|| self.key(layout::payment::SEAT)),
+            k => self.neutral.seats.chunks_exact(32).nth(k - 1).and_then(|s| s.try_into().ok()),
         }
     }
-    /// The index of `seat` among the bet's seats.
+    /// The index of `seat` among the payment's seats.
     #[must_use]
     pub fn seat_index(&self, seat: &[u8; 32]) -> Option<usize> {
-        (0..2 + self.n_neutral()).find(|&j| self.seat(j).as_ref() == Some(seat))
+        (0..1 + self.n_neutral()).find(|&j| self.seat(j).as_ref() == Some(seat))
     }
     /// SHA-256 of the server keys a reading may be under, 32 bytes each.
     #[must_use]
     pub fn keys(&self) -> &'a [u8] {
-        use layout::bet as B;
-        &self.d[B::KEYS..B::KEYS + 32 * usize::from(self.d[B::N_KEYS])]
+        use layout::payment as P;
+        &self.d[P::KEYS..P::KEYS + 32 * usize::from(self.d[P::N_KEYS])]
     }
     #[must_use]
-    pub fn strike(&self) -> &'a [u8] {
-        let at = layout::bet::KEYS + self.keys().len();
-        &self.d[at..at + usize::from(self.d[layout::bet::STRIKE_LEN])]
+    pub fn target(&self) -> &'a [u8] {
+        let at = layout::payment::KEYS + self.keys().len();
+        &self.d[at..at + usize::from(self.d[layout::payment::TARGET_LEN])]
     }
     #[must_use]
     pub fn name(&self) -> &'a [u8] {
-        let at = layout::bet::KEYS + self.keys().len() + self.strike().len();
-        &self.d[at..at + usize::from(self.d[layout::bet::NAME_LEN])]
+        let at = layout::payment::KEYS + self.keys().len() + self.target().len();
+        &self.d[at..at + usize::from(self.d[layout::payment::NAME_LEN])]
     }
     #[must_use]
     pub fn query(&self) -> &'a [u8] {
-        use layout::bet as B;
-        &self.d[B::QUERY..B::KEYS]
+        use layout::payment as P;
+        &self.d[P::QUERY..P::KEYS]
     }
     /// The neutral side's lists: the neutral seats listed by address, the images, platforms and
     /// floors an attested neutral seat is taken by, the provers neutral evidence must come from.
@@ -539,204 +543,179 @@ impl<'a> Bet<'a> {
     pub fn neutral(&self) -> Accept<'a> {
         self.neutral
     }
-    /// Where the attested neutral seats counted for `side` are kept (a bet that lists no image
-    /// keeps none: `None`).
+    /// Where the attested neutral seats counted are kept (a payment that lists no image keeps none:
+    /// `None`).
     #[must_use]
-    pub fn attested_at(&self, side: Side) -> Option<usize> {
-        (!self.neutral.images.is_empty()).then(|| self.terms_end + if side == Side::A { 0 } else { 32 * MAX_NEUTRAL })
+    pub fn attested_at(&self) -> Option<usize> {
+        (!self.neutral.images.is_empty()).then_some(self.terms_end)
     }
-    /// The machines (PPID hashes) of the attested neutral seats counted for `side`, 32 bytes each.
+    /// The machines (PPID hashes) of the attested neutral seats counted, 32 bytes each.
     #[must_use]
-    pub fn attested(&self, side: Side) -> &'a [u8] {
-        use layout::bet as B;
-        let n = usize::from(self.d[if side == Side::A { B::N_ATT_A } else { B::N_ATT_B }]).min(MAX_NEUTRAL);
-        self.attested_at(side).map_or(&[], |at| &self.d[at..at + 32 * n])
+    pub fn attested(&self) -> &'a [u8] {
+        let n = usize::from(self.d[layout::payment::N_ATT]).min(MAX_NEUTRAL);
+        self.attested_at().map_or(&[], |at| &self.d[at..at + 32 * n])
     }
-    /// Whether `spki` is a key the bet takes.
+    /// Whether `spki` is a key the payment takes.
     #[must_use]
     pub fn key_pinned(&self, spki: &[u8; 32]) -> bool {
-        self.d[layout::bet::NAME_ONLY] != 0 || pqtlsn_sol_wire::accept::listed(self.keys(), spki)
+        self.d[layout::payment::NAME_ONLY] != 0 || pqtlsn_sol_wire::accept::listed(self.keys(), spki)
     }
 }
 
-/// The attested evidence a bet with `neutral` lists holds after its terms.
+/// The attested evidence a payment with `neutral` lists holds after its terms.
 #[must_use]
 pub const fn att_len(neutral: &Accept<'_>) -> usize {
     if neutral.images.is_empty() {
         0
     } else {
-        layout::bet::ATT_LEN
+        layout::payment::ATT_LEN
     }
 }
 
-/// Which seat a reading is from, as the bet counts it.
+/// Which seat a reading is from, as the payment counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
-    /// A seat the bet lists: its index ([`SEAT_A`], [`SEAT_B`], neutral `2 + k`).
+    /// A seat the payment lists: its index ([`PAYER_SEAT`], neutral `1 + k`).
     Seat(usize),
     /// An attested neutral seat nobody listed, accepted by its image and platform: its machine
     /// (PPID hash), which every seat identity of one TDX host shares.
     Attested([u8; 32]),
 }
 
-/// What one reading is evidence of: which seat, and the side.
+/// What one reading is evidence of: which seat read the condition met, and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Evidence {
     pub who: Who,
-    pub side: Side,
     pub date: u64,
 }
 
-/// Whether request account bytes `req` are a reading of the bet's question (FEEDS.md §0.1, with the
-/// bet's terms), and what it is evidence of. The caller checked R1: the account is
-/// [`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]'s, at the request address of the requester and
-/// nonce it records. An attested seat's appraisal is the one `Commit` copied into the request,
-/// read under `root`. A seat the bet lists is
-/// identified by its address alone: the bet pinned it, after checking it was a seat of the base
-/// program owned by whom the bet says, and a seat's address never names another seat, so a seat
-/// closed since cannot void what it signed. Any other seat counts only as an attested neutral seat
-/// of a listed image on a listed platform over the floors, and as its machine: one machine counts
-/// once. Neutral evidence (listed or attested) takes a listed
-/// prover if the bet lists any; a party's own seat takes no prover list (module docs).
+/// Whether request account bytes `req` are a reading of the payment's question that meets its
+/// condition (FEEDS.md §0.1, with the payment's terms), and from which seat. The caller checked R1:
+/// the account is [`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]'s, at the request address of the
+/// requester and nonce it records. An attested seat's appraisal is the one `Commit` copied into the
+/// request, read under `root`. A seat the payment lists is identified by its address alone: the
+/// payment pinned it, after checking it was a seat of the base program owned by whom the terms say,
+/// and a seat's address never names another seat, so a seat closed since cannot void what it signed.
+/// Any other seat counts only as an attested neutral seat of a listed image on a listed platform
+/// over the floors, and as its machine. Neutral evidence (listed or attested) takes a listed prover
+/// if the payment lists any; the payer's own seat takes no prover list (module docs).
 ///
 /// # Errors
 /// The [`refuse`] code of the first check that fails.
-pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], root: &[u8; 32], now: u64) -> Result<Evidence, u32> {
-    use layout::bet as B;
+pub fn evidence<H: Keccak>(h: &H, p: &Payment<'_>, req: &[u8], root: &[u8; 32], now: u64) -> Result<Evidence, u32> {
+    use layout::payment as P;
     let ans = account::answer(req).ok_or(refuse::NOT_FULFILLED)?;
     if ans.shape != rq::SHAPE_JOINT {
         return Err(refuse::POLICY);
     }
     let spki: [u8; 32] = req.get(rq::SPKI_SHA256..rq::SPKI_SHA256 + 32).and_then(|s| s.try_into().ok()).ok_or(refuse::NOT_REQUEST)?;
-    if digest::server_id(h, bet.name(), &spki) != Some(ans.server_id) || !bet.key_pinned(&spki) {
+    if digest::server_id(h, p.name(), &spki) != Some(ans.server_id) || !p.key_pinned(&spki) {
         return Err(refuse::SERVER);
     }
-    if ans.template != bet.key(B::TEMPLATE) {
+    if ans.template != p.key(P::TEMPLATE) {
         return Err(refuse::TEMPLATE);
     }
-    let qi = usize::from(bet.bytes()[B::QUERY_INDEX]);
-    if qi >= usize::from(ans.n_queries) || ans.query.get(qi * rq::QUERY_STRIDE..qi * rq::QUERY_STRIDE + rq::QUERY_SIZE) != Some(bet.query()) {
+    let d = p.bytes();
+    let qi = usize::from(d[P::QUERY_INDEX]);
+    if qi >= usize::from(ans.n_queries) || ans.query.get(qi * rq::QUERY_STRIDE..qi * rq::QUERY_STRIDE + rq::QUERY_SIZE) != Some(p.query()) {
         return Err(refuse::QUERY);
     }
     let submitter: [u8; 32] = req.get(rq::SUBMITTER..rq::SUBMITTER + 32).and_then(|s| s.try_into().ok()).ok_or(refuse::NOT_REQUEST)?;
-    let who = match bet.seat_index(&ans.seat) {
-        Some(j @ (SEAT_A | SEAT_B)) => Who::Seat(j),
+    let who = match p.seat_index(&ans.seat) {
+        Some(PAYER_SEAT) => Who::Seat(PAYER_SEAT),
         Some(j) => {
-            bet.neutral().prover(&submitter).map_err(refusal)?;
+            p.neutral().prover(&submitter).map_err(refusal)?;
             Who::Seat(j)
         }
         None => {
             let appraisal = Appraisal::of_answer(req, root);
-            Who::Attested(bet.neutral().answer(&ans.seat, &submitter, appraisal.as_ref()).map_err(refusal)?)
+            Who::Attested(p.neutral().answer(&ans.seat, &submitter, appraisal.as_ref()).map_err(refusal)?)
         }
     };
     let date = ans.date_unix;
-    let max_skew = u64::from(u32::from_le_bytes(bet.bytes()[B::MAX_SKEW_S..B::MAX_SKEW_S + 4].try_into().unwrap_or([0; 4])));
-    if date == 0 || date > now.saturating_add(FUTURE_S) || now.saturating_sub(date) > max_skew {
+    if date == 0 || date > now.saturating_add(FUTURE_S) || now.saturating_sub(date) > u64::from(p.max_skew_s()) {
         return Err(refuse::DATE);
     }
-    if date < bet.u64(B::NOT_BEFORE) {
+    if date < p.u64(P::NOT_BEFORE) {
         return Err(refuse::PREMATURE);
     }
-    let r = account::result(req, qi).filter(|r| r.code == 0).ok_or(refuse::NOT_FULFILLED)?;
-    let side = side(bet.bytes()[B::RULE], bet.bytes()[B::STRIKE_KIND], bet.strike(), r.kind, r.value).ok_or(refuse::VALUE)?;
-    if (who == Who::Seat(SEAT_A) && side == Side::A) || (who == Who::Seat(SEAT_B) && side == Side::B) {
-        return Err(refuse::OWN_SEAT);
+    if date > p.u64(P::DEADLINE) {
+        return Err(refuse::LATE);
     }
-    Ok(Evidence { who, side, date })
+    let r = account::result(req, qi).filter(|r| r.code == 0).ok_or(refuse::NOT_FULFILLED)?;
+    if !meets(d[P::CONDITION], d[P::VALUE_KIND], p.target(), r.kind, r.value).ok_or(refuse::VALUE)? {
+        return Err(refuse::NOT_MET);
+    }
+    Ok(Evidence { who, date })
 }
 
-/// Record evidence `e` in bet bytes `bet` at `slot`: the bet is ACTIVE or in its WINDOW, a full
-/// window still fits before expiry, and the (seat, side) is new (a listed seat's bit, or an
-/// attested seat's machine in the side's list, which holds [`MAX_NEUTRAL`]). The first evidence
-/// opens the window; every later one extends it to a full window from now.
+/// Record evidence `e` in payment bytes `pay`: the payment is ACTIVE and the seat new (a listed
+/// seat's bit, or an attested seat's machine in the list, which holds [`MAX_NEUTRAL`]).
 ///
 /// # Errors
-/// [`refuse::STATE`], [`refuse::LATE`], [`refuse::DUPLICATE`] or [`refuse::FULL`].
-pub fn take(bet: &mut [u8], e: &Evidence, slot: u64) -> Result<(), u32> {
-    use layout::bet as B;
+/// [`refuse::STATE`], [`refuse::DUPLICATE`] or [`refuse::FULL`].
+pub fn take(pay: &mut [u8], e: &Evidence) -> Result<(), u32> {
+    use layout::payment as P;
     // Where an attested seat would go, and whether it is there already.
     let att = match e.who {
         Who::Attested(machine) => {
-            let k = Bet::kept(bet).ok_or(refuse::ACCOUNT)?;
-            Some((k.attested_at(e.side).ok_or(refuse::FULL)?, pqtlsn_sol_wire::accept::listed(k.attested(e.side), &machine)))
+            let k = Payment::kept(pay).ok_or(refuse::ACCOUNT)?;
+            Some((k.attested_at().ok_or(refuse::FULL)?, pqtlsn_sol_wire::accept::listed(k.attested(), &machine)))
         }
         Who::Seat(_) => None,
     };
-    let st = bet[B::STATE];
-    if st != state::ACTIVE && st != state::WINDOW {
+    if pay[P::STATE] != state::ACTIVE {
         return Err(refuse::STATE);
-    }
-    let window = u64_at(bet, B::WINDOW_SLOTS);
-    if slot.checked_add(window).is_none_or(|end| end > u64_at(bet, B::EXPIRY_SLOT)) {
-        return Err(refuse::LATE);
     }
     match e.who {
         Who::Seat(index) => {
-            let at = if e.side == Side::A { B::FOR_A } else { B::FOR_B };
-            let bits = u16_at(bet, at);
+            let bits = u16_at(pay, P::EVIDENCE);
             let bit = 1u16 << index;
             if bits & bit != 0 {
                 return Err(refuse::DUPLICATE);
             }
-            bet[at..at + 2].copy_from_slice(&(bits | bit).to_le_bytes());
+            pay[P::EVIDENCE..P::EVIDENCE + 2].copy_from_slice(&(bits | bit).to_le_bytes());
         }
         Who::Attested(machine) => {
             let (list, seen) = att.ok_or(refuse::FULL)?;
             if seen {
                 return Err(refuse::DUPLICATE);
             }
-            let n_at = if e.side == Side::A { B::N_ATT_A } else { B::N_ATT_B };
-            let n = usize::from(bet[n_at]);
+            let n = usize::from(pay[P::N_ATT]);
             if n >= MAX_NEUTRAL {
                 return Err(refuse::FULL);
             }
-            bet[list + 32 * n..list + 32 * n + 32].copy_from_slice(&machine);
-            bet[n_at] = (n + 1) as u8;
+            pay[list + 32 * n..list + 32 * n + 32].copy_from_slice(&machine);
+            pay[P::N_ATT] = (n + 1) as u8;
         }
     }
-    let n = u16_at(bet, B::N_EVIDENCE).saturating_add(1);
-    bet[B::N_EVIDENCE..B::N_EVIDENCE + 2].copy_from_slice(&n.to_le_bytes());
-    let end = slot + window;
-    let old = if st == state::WINDOW { u64_at(bet, B::WINDOW_END_SLOT) } else { 0 };
-    bet[B::WINDOW_END_SLOT..B::WINDOW_END_SLOT + 8].copy_from_slice(&end.max(old).to_le_bytes());
-    bet[B::STATE] = state::WINDOW;
     Ok(())
 }
 
-/// Whether a bet in `st` may be settled at `slot`: in its window once the window is over, or
-/// ACTIVE (no evidence) once it expired.
-#[must_use]
-pub fn settleable(bet: &[u8], slot: u64) -> bool {
-    use layout::bet as B;
-    match bet[B::STATE] {
-        state::WINDOW => slot > u64_at(bet, B::WINDOW_END_SLOT),
-        state::ACTIVE => slot > u64_at(bet, B::EXPIRY_SLOT),
-        _ => false,
-    }
-}
-
-/// `Propose`'s data after the tag. The neutral seats are the instruction's last accounts, and
-/// party A is its signer.
+/// `Propose`'s data after the tag. The seats are the instruction's last accounts (the payer's own
+/// first, if `own_seat`), and the payer is its signer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Propose<'a> {
-    pub party_b: [u8; 32],
+    pub payee: [u8; 32],
     pub id: u64,
-    pub stake_a: u64,
-    pub stake_b: u64,
+    /// What the payer deposits and the payee is paid.
+    pub amount: u64,
+    /// What the payee deposits at `Accept` (zero: nothing).
+    pub payee_deposit: u64,
     pub not_before: u64,
-    pub accept_deadline_slot: u64,
-    pub window_slots: u64,
-    pub expiry_slot: u64,
+    pub deadline: u64,
+    pub accept_by: u64,
     pub max_skew_s: u32,
-    pub rule: u8,
+    pub condition: u8,
     pub q: u8,
     pub n_neutral: u8,
+    /// The first seat account is the payer's own seat.
+    pub own_seat: bool,
     pub name_only: bool,
     /// `n_keys x 32` bytes.
     pub keys: &'a [u8],
-    pub strike_kind: u8,
-    pub strike: &'a [u8],
+    pub value_kind: u8,
+    pub target: &'a [u8],
     pub query_index: u8,
     pub template: [u8; 32],
     pub name: &'a [u8],
@@ -777,24 +756,24 @@ impl<'a> Cursor<'a> {
 impl<'a> Propose<'a> {
     /// The most bytes [`Propose::encode`] writes.
     pub const MAX_LEN: usize =
-        32 + 8 * 7 + 4 + 5 + 32 * MAX_KEYS + 2 + MAX_STRIKE + 1 + 32 + 1 + MAX_NAME + rq::QUERY_SIZE + 3 + Floors::LEN + 32 * MAX_LISTED;
+        32 + 8 * 6 + 4 + 6 + 32 * MAX_KEYS + 2 + MAX_TARGET + 1 + 32 + 1 + MAX_NAME + rq::QUERY_SIZE + 3 + Floors::LEN + 32 * MAX_LISTED;
 
     /// Parse; `None` for malformed data or bytes left over.
     #[must_use]
     pub fn parse(d: &'a [u8]) -> Option<Self> {
         let mut c = Cursor(d);
-        let party_b = c.key()?;
-        let (id, stake_a, stake_b, not_before) = (c.u64()?, c.u64()?, c.u64()?, c.u64()?);
-        let (accept_deadline_slot, window_slots, expiry_slot) = (c.u64()?, c.u64()?, c.u64()?);
+        let payee = c.key()?;
+        let (id, amount, payee_deposit) = (c.u64()?, c.u64()?, c.u64()?);
+        let (not_before, deadline, accept_by) = (c.u64()?, c.u64()?, c.u64()?);
         let max_skew_s = c.u32()?;
-        let (rule, q, n_neutral, name_only, n_keys) = (c.u8()?, c.u8()?, c.u8()?, c.u8()?, c.u8()?);
-        if name_only > 1 || usize::from(n_keys) > MAX_KEYS {
+        let (condition, q, n_neutral, own_seat, name_only, n_keys) = (c.u8()?, c.u8()?, c.u8()?, c.u8()?, c.u8()?, c.u8()?);
+        if own_seat > 1 || name_only > 1 || usize::from(n_keys) > MAX_KEYS {
             return None;
         }
         let keys = c.take(32 * usize::from(n_keys))?;
-        let strike_kind = c.u8()?;
+        let value_kind = c.u8()?;
         let n = usize::from(c.u8()?);
-        let strike = c.take(n)?;
+        let target = c.take(n)?;
         let query_index = c.u8()?;
         let template = c.key()?;
         let n = usize::from(c.u8()?);
@@ -811,22 +790,22 @@ impl<'a> Propose<'a> {
             return None;
         }
         Some(Self {
-            party_b,
+            payee,
             id,
-            stake_a,
-            stake_b,
+            amount,
+            payee_deposit,
             not_before,
-            accept_deadline_slot,
-            window_slots,
-            expiry_slot,
+            deadline,
+            accept_by,
             max_skew_s,
-            rule,
+            condition,
             q,
             n_neutral,
+            own_seat: own_seat == 1,
             name_only: name_only == 1,
             keys,
-            strike_kind,
-            strike,
+            value_kind,
+            target,
             query_index,
             template,
             name,
@@ -843,7 +822,7 @@ impl<'a> Propose<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         if !self.keys.len().is_multiple_of(32)
             || self.keys.len() > 32 * MAX_KEYS
-            || self.strike.len() > MAX_STRIKE
+            || self.target.len() > MAX_TARGET
             || self.name.len() > MAX_NAME
             || !self.images.len().is_multiple_of(32)
             || !self.platforms.len().is_multiple_of(32)
@@ -858,15 +837,15 @@ impl<'a> Propose<'a> {
             at += b.len();
             Some(())
         };
-        put(&self.party_b)?;
-        for v in [self.id, self.stake_a, self.stake_b, self.not_before, self.accept_deadline_slot, self.window_slots, self.expiry_slot] {
+        put(&self.payee)?;
+        for v in [self.id, self.amount, self.payee_deposit, self.not_before, self.deadline, self.accept_by] {
             put(&v.to_le_bytes())?;
         }
         put(&self.max_skew_s.to_le_bytes())?;
-        put(&[self.rule, self.q, self.n_neutral, u8::from(self.name_only), (self.keys.len() / 32) as u8])?;
+        put(&[self.condition, self.q, self.n_neutral, u8::from(self.own_seat), u8::from(self.name_only), (self.keys.len() / 32) as u8])?;
         put(self.keys)?;
-        put(&[self.strike_kind, self.strike.len() as u8])?;
-        put(self.strike)?;
+        put(&[self.value_kind, self.target.len() as u8])?;
+        put(self.target)?;
         put(&[self.query_index])?;
         put(&self.template)?;
         put(&[self.name.len() as u8])?;
@@ -882,26 +861,34 @@ impl<'a> Propose<'a> {
         Some(at)
     }
 
-    /// The checks on the terms alone (the seats are checked against their accounts by the
-    /// program): two parties, a rule the strike fits; the neutral lists as
-    /// `pqtlsn_sol_wire::accept` takes them (at most [`MAX_NEUTRAL`] neutral seats and
-    /// `MAX_LISTED` entries over the neutral seats, images, platforms and provers, none twice,
-    /// images and platforms both listed or neither, at least one neutral seat or image) and `1 <= q
-    /// <=` the neutral seats listed, or [`MAX_NEUTRAL`] with an image listed (attested seats are any
-    /// number);
-    /// key pins or `name_only`, a server name, a query index a request can have, a query the base
-    /// program would take in a request (its own validator, [`Query::decode`]) whose result is of
-    /// the strike's kind, a window, and an expiry after the accept deadline and a full window. A bet
-    /// no request can ever answer is refused before it takes a stake.
+    /// The seat accounts `Propose` takes: the payer's own seat if the terms name one, then the
+    /// neutral seats.
     #[must_use]
-    pub fn valid(&self, party_a: &[u8; 32]) -> bool {
+    pub fn n_seats(&self) -> usize {
+        usize::from(self.own_seat) + usize::from(self.n_neutral)
+    }
+
+    /// The checks on the terms alone (the seats are checked against their accounts by the program):
+    /// two parties and an amount; a condition the target fits; the neutral lists as
+    /// `pqtlsn_sol_wire::accept` takes them (at most [`MAX_NEUTRAL`] neutral seats and `MAX_LISTED`
+    /// entries over the neutral seats, images, platforms and provers, none twice, images and
+    /// platforms both listed or neither, at least one neutral seat or image: the payee's way to a
+    /// release when the payer's seat stays silent) and `1 <= q <=` the neutral seats listed, or
+    /// [`MAX_NEUTRAL`] with an image listed (attested seats are any number); key pins or
+    /// `name_only`, a server name, a query index a request can have, a query the base program would
+    /// take in a request (its own validator, [`Query::decode`]) whose result is of the payment's kind;
+    /// `not_before <= deadline`, `accept_by <= deadline`, and a refund time that does not overflow.
+    /// A payment no request can ever release is refused before it takes the amount.
+    #[must_use]
+    pub fn valid(&self, payer: &[u8; 32]) -> bool {
         let n_keys = self.keys.len() / 32;
         let (n_i, n_p) = (self.images.len() / 32, self.platforms.len() / 32);
         let reach = if n_i == 0 { usize::from(self.n_neutral) } else { MAX_NEUTRAL };
         let n_lists = usize::from(self.n_neutral) + n_i + n_p + self.provers.len() / 32;
-        *party_a != self.party_b
-            && rule_valid(self.rule, self.strike_kind, self.strike)
-            && Query::decode(self.query).is_ok_and(|q| result_kind(&q) == self.strike_kind)
+        *payer != self.payee
+            && self.amount >= 1
+            && condition_valid(self.condition, self.value_kind, self.target)
+            && Query::decode(self.query).is_ok_and(|q| result_kind(&q) == self.value_kind)
             && self.q >= 1
             && usize::from(self.q) <= reach
             && usize::from(self.n_neutral) + n_i >= 1
@@ -914,78 +901,83 @@ impl<'a> Propose<'a> {
             && (self.name_only || n_keys >= 1)
             && !self.name.is_empty()
             && usize::from(self.query_index) < rq::MAX_QUERIES
-            && self.window_slots >= 1
-            && self.accept_deadline_slot.checked_add(self.window_slots).is_some_and(|t| self.expiry_slot > t)
+            && self.not_before <= self.deadline
+            && self.accept_by <= self.deadline
+            && self.deadline.checked_add(u64::from(self.max_skew_s)).is_some()
     }
 
-    /// The neutral seats `neutral` (32 bytes each) and the lists the terms carry, as the bet keeps
+    /// The neutral seats `neutral` (32 bytes each) and the lists the terms carry, as the payment keeps
     /// them.
     #[must_use]
     pub fn lists(&self, neutral: &'a [u8]) -> Accept<'a> {
         Accept { seats: neutral, images: self.images, platforms: self.platforms, floors: self.floors, provers: self.provers }
     }
 
-    /// The bytes of the bet these terms make with `n_neutral` neutral seats ([`Bet::read`]).
+    /// The bytes of the payment these terms make with `n_neutral` neutral seats ([`Payment::read`]).
     #[must_use]
-    pub fn bet_len(&self) -> usize {
+    pub fn payment_len(&self) -> usize {
         let lists = self.lists(&[]).encoded_len() + 32 * usize::from(self.n_neutral);
-        layout::bet::KEYS + self.keys.len() + self.strike.len() + self.name.len() + lists + att_len(&self.lists(&[]))
+        layout::payment::KEYS + self.keys.len() + self.target.len() + self.name.len() + lists + att_len(&self.lists(&[]))
     }
 
-    /// Write the terms into a new bet's bytes, [`Self::bet_len`] of them (the head is the
-    /// program's): `seats` are A's own seat, B's own seat, then the neutral ones; `base` is the base
-    /// program the bet's topic is read from. Then the terms hash, of the terms as written.
-    pub fn write<H: Keccak>(&self, h: &H, base: &[u8; 32], party_a: &[u8; 32], seats: &[[u8; 32]], bet: &mut [u8]) -> Option<()> {
-        use layout::bet as B;
+    /// Write the terms into a new payment's bytes, [`Self::payment_len`] of them (the head is the
+    /// program's): `seats` are the payer's own seat (if `own_seat`), then the neutral ones; `base` is
+    /// the base program the payment's topic is read from. Then the terms hash, of the terms as written.
+    pub fn write<H: Keccak>(&self, h: &H, base: &[u8; 32], payer: &[u8; 32], seats: &[[u8; 32]], pay: &mut [u8]) -> Option<()> {
+        use layout::payment as P;
         let put = |b: &mut [u8], at: usize, v: &[u8]| -> Option<()> {
             b.get_mut(at..at + v.len())?.copy_from_slice(v);
             Some(())
         };
-        if bet.len() != self.bet_len() || seats.len() != 2 + usize::from(self.n_neutral) {
+        if pay.len() != self.payment_len() || seats.len() != self.n_seats() {
             return None;
         }
-        put(bet, B::PARTY_A, party_a)?;
-        put(bet, B::PARTY_B, &self.party_b)?;
+        put(pay, P::PAYER, payer)?;
+        put(pay, P::PAYEE, &self.payee)?;
         for (at, v) in [
-            (B::ID, self.id),
-            (B::STAKE_A, self.stake_a),
-            (B::STAKE_B, self.stake_b),
-            (B::NOT_BEFORE, self.not_before),
-            (B::ACCEPT_DEADLINE_SLOT, self.accept_deadline_slot),
-            (B::WINDOW_SLOTS, self.window_slots),
-            (B::EXPIRY_SLOT, self.expiry_slot),
+            (P::ID, self.id),
+            (P::AMOUNT, self.amount),
+            (P::PAYEE_DEPOSIT, self.payee_deposit),
+            (P::NOT_BEFORE, self.not_before),
+            (P::DEADLINE, self.deadline),
+            (P::ACCEPT_BY, self.accept_by),
         ] {
-            put(bet, at, &v.to_le_bytes())?;
+            put(pay, at, &v.to_le_bytes())?;
         }
-        put(bet, B::MAX_SKEW_S, &self.max_skew_s.to_le_bytes())?;
+        put(pay, P::MAX_SKEW_S, &self.max_skew_s.to_le_bytes())?;
         put(
-            bet,
-            B::RULE,
+            pay,
+            P::CONDITION,
             &[
-                self.rule,
+                self.condition,
                 self.q,
                 (self.keys.len() / 32) as u8,
                 u8::from(self.name_only),
-                self.strike_kind,
-                self.strike.len() as u8,
+                self.value_kind,
+                self.target.len() as u8,
                 self.query_index,
                 self.name.len() as u8,
+                u8::from(self.own_seat),
             ],
         )?;
-        put(bet, B::TOPIC_ID, &topic_id(h, base, self.name, &self.template, self.query_index, self.query, self.max_skew_s))?;
-        put(bet, B::TEMPLATE, &self.template)?;
-        put(bet, B::SEAT_A, &seats[0])?;
-        put(bet, B::SEAT_B, &seats[1])?;
-        put(bet, B::QUERY, self.query)?;
-        let mut at = B::KEYS;
-        for v in [self.keys, self.strike, self.name] {
-            put(bet, at, v)?;
+        put(pay, P::TOPIC_ID, &topic_id(h, base, self.name, &self.template, self.query_index, self.query, self.max_skew_s))?;
+        put(pay, P::TEMPLATE, &self.template)?;
+        let neutral = if self.own_seat {
+            put(pay, P::SEAT, &seats[0])?;
+            &seats[1..]
+        } else {
+            seats
+        };
+        put(pay, P::QUERY, self.query)?;
+        let mut at = P::KEYS;
+        for v in [self.keys, self.target, self.name] {
+            put(pay, at, v)?;
             at += v.len();
         }
-        self.lists(seats[2..].as_flattened()).write(bet.get_mut(at..)?)?;
-        let th = terms_hash(h, &Bet::kept(bet)?);
-        put(bet, B::TERMS_HASH, &th)?;
-        bet[B::ROW] = 0xff;
+        self.lists(neutral.as_flattened()).write(pay.get_mut(at..)?)?;
+        let th = terms_hash(h, &Payment::kept(pay)?);
+        put(pay, P::TERMS_HASH, &th)?;
+        pay[P::ROW] = 0xff;
         Some(())
     }
 }

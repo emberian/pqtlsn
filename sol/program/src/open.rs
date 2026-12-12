@@ -64,6 +64,7 @@ use pqtlsn_sbf_crypto::aead::{Record, RecordKey};
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Query, Splitter};
 use pqtlsn_sol_wire::account::request::{CHECK_TAGS, INCOMPLETE, OVER_LIMIT, SUITE_AES_128_GCM, SUITE_CHACHA20_POLY1305};
+use pqtlsn_sol_wire::ix::{absorb_cu, opener_cu, QUERY_CU};
 use pqtlsn_wire::check as commit_rule;
 
 /// Most queries one request asks of its response.
@@ -105,8 +106,10 @@ pub enum Put<'a> {
     /// Query `k`'s result in response `response`.
     Query { response: u32, k: usize, result: QueryResult<'a> },
     /// Response `response` was read to its end: the code of its first query that did not match (0
-    /// when every one did), that query, and the server's `Date` on it (0 without one).
-    Entry { response: u32, code: u32, query: u8, date_unix: u64 },
+    /// when every one did), that query, the server's `Date` on it (0 without one), and whether a
+    /// query took its value at its first occurrence and parsed nothing after it
+    /// (`pqtlsn_sol_extract::Extractor::skimming`).
+    Entry { response: u32, code: u32, query: u8, date_unix: u64, first_match: bool },
 }
 
 /// What the responses read so far say of the request: response 0's `Date`, and the first response
@@ -270,6 +273,20 @@ pub struct OpenState {
     pub offset: u32,
     /// The end of the open record's ciphertext in the buffer (its tag follows); 0 with none open.
     pub record_end: u32,
+    /// The start of the open record's ciphertext in the buffer (after its header).
+    pub record_start: u32,
+    /// The buffer offset of the open record's content type byte, read from the record's last
+    /// bytes ([`Self::probe`]) once nothing reads its next content bytes; valid under
+    /// [`PROBE_DIRECT`].
+    pub content_end: u32,
+    /// Whether the open record was probed: 0 not yet, [`PROBE_OPENED`] (read byte by byte as ever),
+    /// [`PROBE_DIRECT`] (application data whose content ends at [`Self::content_end`]: its content
+    /// bytes are passed on as they are, no byte held back, and those nothing reads are only
+    /// authenticated).
+    pub probe: u32,
+    /// Ciphertext bytes so far that were authenticated and never decrypted: content nothing read
+    /// ([`OpenState::unread`]) and the type byte and padding of a [`PROBE_DIRECT`] record.
+    pub unread_bytes: u32,
     /// Records opened to their end.
     pub records: u32,
     /// The commit rule's state over the records so far ([`pqtlsn_wire::check::step`], the rule
@@ -283,6 +300,15 @@ pub struct OpenState {
     pub verdict: Verdict,
     pub verdict_spec: Verdict,
 }
+
+/// [`OpenState::probe`]: the record's last bytes did not say it is application data whose
+/// content the opener has not passed yet; it is opened byte by byte.
+pub const PROBE_OPENED: u32 = 1;
+/// [`OpenState::probe`]: application data, its content type byte at [`OpenState::content_end`].
+pub const PROBE_DIRECT: u32 = 2;
+/// How many of a record's last plaintext bytes [`OpenState::probe`] reads for its content type: a
+/// record padded with more zeros than this is opened byte by byte.
+pub const PROBE_BYTES: u32 = 64;
 
 /// What a record costs in [`OpenState::open`]'s budget besides its ciphertext bytes
 /// ([`pqtlsn_sol_wire::ix::RECORD_COST`]).
@@ -340,6 +366,7 @@ impl OpenState {
         self.alert_code = 0;
         self.record = Record::ZERO;
         (self.offset, self.record_end, self.records, self.rule) = (0, 0, 0, 0);
+        (self.record_start, self.content_end, self.probe, self.unread_bytes) = (0, 0, 0, 0);
         self.framer = Framer::default();
         self.framer_spec = Framer::default();
         self.split = Splitter::new();
@@ -452,7 +479,8 @@ impl OpenState {
         // as every other did.
         let (date_unix, status) = x.spec.first().map_or((0, 0), |e| (e.date_unix, e.status));
         let (code, query) = first.unwrap_or((0, 0));
-        put(Put::Entry { response, code, query, date_unix });
+        let first_match = x.spec.iter().any(|e| e.skim != 0);
+        put(Put::Entry { response, code, query, date_unix, first_match });
         let v = &mut self.verdict_spec;
         if response == 0 {
             v.date0 = date_unix;
@@ -600,11 +628,83 @@ impl OpenState {
         false
     }
 
+    /// How many of the open record's next content bytes nothing reads, by the readers' state through
+    /// the bytes passed on so far (the speculative one): what only their count decides. All of them
+    /// when nothing reads content at all (the TLS layer faulted or closed, the splitter refused or
+    /// stopped: a byte after the last response is `TrailingBytes` whatever it is). Inside a run of
+    /// body data, the rest of the run when every query of the response either holds its value at
+    /// its first occurrence ([`Extractor::skimming`]: the rest of the body is counted, not parsed)
+    /// or has failed (it reads nothing more). Otherwise none.
+    #[must_use]
+    pub fn unread(&self, x: &Readers<'_>) -> u64 {
+        if self.fault != 0 || self.closed != 0 || self.split_spec.err != 0 || self.split_spec.stopped() {
+            return u64::MAX;
+        }
+        let Some(mut n) = self.split_spec.in_body_data() else { return 0 };
+        for e in x.spec.iter() {
+            if e.err != 0 {
+                continue;
+            }
+            match e.in_body_data() {
+                Some(r) if e.skimming() => n = n.min(r),
+                _ => return 0,
+            }
+        }
+        n
+    }
+
+    /// Pass on `n` content bytes of the open record unseen, `n` at most [`Self::unread`]: what
+    /// [`Self::emit`] would make of them, for the readers that would read them at all.
+    fn skip_content<P: FnMut(Put<'_>)>(&mut self, x: &mut Readers<'_>, n: u64, put: &mut P) {
+        if self.fault != 0 || self.closed != 0 || self.split_spec.err != 0 {
+            return;
+        }
+        // After the last response: `TrailingBytes`, recorded as `feed` records it.
+        if self.split_spec.stopped() {
+            let _ = self.split_spec.skip(n);
+            return;
+        }
+        let ended = self.split_spec.skip(n) == Ok(true);
+        for e in x.spec.iter_mut() {
+            if e.err == 0 {
+                let _ = e.skip(n);
+            }
+        }
+        if ended {
+            self.end_response(x, put);
+        }
+    }
+
+    /// The open record's content type and the buffer offset of its type byte, from its last
+    /// [`PROBE_BYTES`] plaintext bytes, decrypted where they lie ([`Record::peek`]); `None` when they
+    /// are all zero (padding).
+    fn read_type(&self, rk: &RecordKey, buf: &[u8]) -> Option<(u8, u32)> {
+        let m = (self.record_end - self.record_start).min(PROBE_BYTES);
+        let ct = buf.get((self.record_end - m) as usize..self.record_end as usize)?;
+        let mut pt = [0u8; PROBE_BYTES as usize];
+        let out = pt.get_mut(..m as usize)?;
+        if !self.record.peek(rk, u64::from(self.record_end - m - self.record_start), ct, out) {
+            return None;
+        }
+        let j = out.iter().rposition(|&b| b != 0)?;
+        Some((out[j], self.record_end - m + j as u32))
+    }
+
     /// Open the next `budget` ciphertext bytes of `buf`, the committed records of `n_records`
-    /// records (`pqtlsn_wire::records::tile` held at `Commit`), from where the last call stopped: whole
-    /// 64-byte chunks of the open record, at least one, each record's tag taken at its end;
-    /// concludes after the last record. An error leaves nothing changed that the caller keeps (the
-    /// transaction fails).
+    /// records (`pqtlsn_wire::records::tile` held at `Commit`), from where the last call stopped: the
+    /// open record's ciphertext in pieces of at most 64 bytes, at least one, each record's tag taken
+    /// at its end; concludes after the last record. An error leaves nothing changed that the caller
+    /// keeps (the transaction fails).
+    ///
+    /// **Early exit.** Content bytes nothing reads ([`Self::unread`]: a response whose every query
+    /// took its value at its first occurrence, inside a run of its body data; anything after the
+    /// splitter or the TLS layer stopped reading) are authenticated and never decrypted, once the
+    /// record's last bytes say it is application data ([`Self::read_type`], [`PROBE_DIRECT`]): its
+    /// tag still covers every byte, its content type and padding are the ones read there, and each
+    /// skipped byte is passed on by its count alone. Every decision is the one byte-by-byte opening
+    /// makes; only what a query parses after its value differs, which is the query's choice
+    /// (`pqtlsn_sol_extract::WHOLE`). An authenticated byte costs [`absorb_cu`] of the budget's
+    /// rate a byte ([`opener_cu`] and [`QUERY_CU`] for each query).
     ///
     /// As each response ends its queries' results and its entry go to `put` ([`Put`]), query 0
     /// first. `check` is the request's `account::request::CHECK`: under `CHECK_TAGS` a record the
@@ -625,6 +725,10 @@ impl OpenState {
         let mut left = budget.max(1) as usize;
         let mut chunk = [0u8; 64];
         let mut progressed = false;
+        // The budget's rate a byte decrypted and read, and a byte only authenticated.
+        let suite = self.suite as u8;
+        let full = u64::from(opener_cu(suite).0 + QUERY_CU * x.queries.len() as u32);
+        let absorb = u64::from(absorb_cu(suite));
         // Made again after a `KeyUpdate` changes the key.
         let mut rk = self.record_key();
         let mut keyed = self.key;
@@ -661,28 +765,98 @@ impl OpenState {
                 self.split_spec = self.split;
                 self.verdict_spec = self.verdict;
                 self.offset = (at + 5) as u32;
+                self.record_start = self.offset;
                 self.record_end = (end - 16) as u32;
+                self.probe = 0;
                 continue;
             }
             if left == 0 {
                 return Ok(Progress::More);
             }
-            let n = ((self.record_end - self.offset) as usize).min(64);
-            let c = buf.get(at..at + n).ok_or(OpenError::ChunkLength)?;
-            // After a fault too: the commit rule reads every record.
-            let out = &mut chunk[..n];
-            if !self.record.update(&rk, c, out) {
-                return Err(OpenError::ChunkLength);
+            // Once nothing reads the next content bytes, the record's last bytes say whether it is
+            // application data whose content is still to come; read once a record.
+            if self.probe == 0 && self.unread(x) > 0 {
+                left = left.saturating_sub(PROBE_BYTES as usize);
+                self.probe = match self.read_type(&rk, buf) {
+                    Some((APPLICATION_DATA, end)) if self.offset <= end => {
+                        // Everything before the offset is content: what was held back as a
+                        // possible type byte and padding goes on now.
+                        if self.have_last != 0 {
+                            let last = [self.pending_last];
+                            self.emit(x, &last, &mut put);
+                        }
+                        let z = self.pending_zeros;
+                        self.emit_zeros(x, z, &mut put);
+                        (self.have_last, self.pending_zeros) = (0, 0);
+                        self.content_end = end;
+                        PROBE_DIRECT
+                    }
+                    _ => PROBE_OPENED,
+                };
             }
-            let pt = chunk;
-            self.plaintext(x, &pt[..n], &mut put);
-            self.offset += n as u32;
-            left = left.saturating_sub(n);
-            progressed = true;
+            if self.probe == PROBE_DIRECT {
+                let skip = if self.offset >= self.content_end {
+                    // The type byte and the padding after it: known, only authenticated.
+                    u64::from(self.record_end - self.offset)
+                } else {
+                    let unread = self.unread(x).min(u64::from(self.content_end - self.offset));
+                    // The content up to the type byte unread: the type byte and padding with it.
+                    if unread == u64::from(self.content_end - self.offset) {
+                        u64::from(self.record_end - self.offset)
+                    } else {
+                        unread
+                    }
+                };
+                if skip > 0 {
+                    // As much as the budget's rest pays for, at least a byte.
+                    let n = skip.min((left as u64 * full / absorb.max(1)).max(1));
+                    let c = buf.get(at..at + n as usize).ok_or(OpenError::ChunkLength)?;
+                    self.record.absorb(&rk, c);
+                    let content = n.min(u64::from(self.content_end.saturating_sub(self.offset)));
+                    if content > 0 {
+                        self.skip_content(x, content, &mut put);
+                    }
+                    self.offset += n as u32;
+                    self.unread_bytes = self.unread_bytes.saturating_add(n as u32);
+                    left = left.saturating_sub((n * absorb).div_ceil(full) as usize);
+                } else {
+                    // Content a reader reads: decrypted and passed on as it is (no byte held
+                    // back: the type byte is known to be after it).
+                    let n = ((self.content_end - self.offset) as usize).min(64);
+                    let c = buf.get(at..at + n).ok_or(OpenError::ChunkLength)?;
+                    if !self.record.update(&rk, c, &mut chunk[..n]) {
+                        return Err(OpenError::ChunkLength);
+                    }
+                    let pt = chunk;
+                    self.emit(x, &pt[..n], &mut put);
+                    self.offset += n as u32;
+                    left = left.saturating_sub(n);
+                }
+                progressed = true;
+                if self.offset == self.record_end {
+                    // What byte-by-byte opening would hold at the record's end.
+                    (self.have_last, self.pending_last) = (1, APPLICATION_DATA);
+                    self.pending_zeros = self.record_end - self.content_end - 1;
+                }
+            } else {
+                let n = ((self.record_end - self.offset) as usize).min(64);
+                let c = buf.get(at..at + n).ok_or(OpenError::ChunkLength)?;
+                // After a fault too: the commit rule reads every record.
+                let out = &mut chunk[..n];
+                if !self.record.update(&rk, c, out) {
+                    return Err(OpenError::ChunkLength);
+                }
+                let pt = chunk;
+                self.plaintext(x, &pt[..n], &mut put);
+                self.offset += n as u32;
+                left = left.saturating_sub(n);
+                progressed = true;
+            }
             if self.offset == self.record_end {
                 self.end_record(sha, x, check, &rk);
                 self.offset += 16;
                 self.record_end = 0;
+                self.probe = 0;
                 self.records += 1;
                 if self.records == n_records {
                     return Ok(Progress::Done(self.conclude(x, check, over)));

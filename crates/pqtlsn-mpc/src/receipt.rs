@@ -125,6 +125,7 @@ use pqtlsn_tls::request::{check_templates, ByteClass};
 use pqtlsn_tls::webpki::{verify_chain, CertificateChainReport, P256CaPolicy, Roots};
 use pqtlsn_tls::wire::{parse_client_hello_body, parse_handshake_message, HS_CLIENT_HELLO};
 use pqtlsn_wire::statement::{Kind, NotaryPosition, Release as Commitment};
+pub use pqtlsn_wire::table::Check;
 use std::ops::Range;
 
 const MAGIC: &[u8; 16] = b"pqtlsn-receipt/5";
@@ -387,15 +388,19 @@ impl Receipt {
     /// [`Receipt::verify`] for a deferred receipt (kind 2) whose response commitment the
     /// application fixed: `resp_commit`, as [`crate::quorum::deferred_response_commitment`]
     /// computes it over the response records. The carried records must have it, and the response
-    /// is then bound ([`Verified::response_bound`]). The caller has checked where the commitment
-    /// came from: a receipt cannot vouch for it.
-    pub fn verify_committed(&self, resp_commit: [u8; 32]) -> Result<Verified> {
-        self.verify_bound(Some(resp_commit))
+    /// is then bound ([`Verified::response_bound`]). `check` is the response check the
+    /// application demanded of the session (a chain request's `account::request::CHECK`), which
+    /// the statement does not name: a disclosed response is read by the rule the application reads
+    /// it by ([`crate::notarize::open_response`]), so a receipt opens to the bytes, and stops where
+    /// the application's own opening stops. The caller has checked where the commitment and the
+    /// check came from: a receipt cannot vouch for either.
+    pub fn verify_committed(&self, resp_commit: [u8; 32], check: Check) -> Result<Verified> {
+        self.verify_bound(Some((resp_commit, check)))
     }
 
     /// [`Receipt::verify`] with, for a deferred receipt, the commitment the application fixed,
-    /// which the carried records must have ([`Receipt::verify_committed`]).
-    fn verify_bound(&self, app_commit: Option<[u8; 32]>) -> Result<Verified> {
+    /// which the carried records must have, and the check it demanded ([`Receipt::verify_committed`]).
+    fn verify_bound(&self, app: Option<([u8; 32], Check)>) -> Result<Verified> {
         let m = SignedMessage::parse(&self.signed_message)?;
         let st = &m.statement;
         if self.seat_keys.len() != m.seats {
@@ -469,7 +474,7 @@ impl Receipt {
         // Every record's own root and the stream's commitment, from one pass over the records.
         let (response, response_roots) =
             response_commitment_and_roots(&m.sid, &self.response_records).ok_or(refused("a response record is not a protected record"))?;
-        let bound = match (&st.part, app_commit) {
+        let bound = match (&st.part, app.map(|(c, _)| c)) {
             (Part::Shared { release: Commitment::Relayed { resp_commit }, .. } | Part::Resumed { resp_commit, .. }, _)
                 if response != *resp_commit =>
             {
@@ -489,8 +494,14 @@ impl Receipt {
                 if sats_commitment(sats) != st.sats_commitment {
                     return Err(refused("the disclosed secret is not the one the seats committed to"));
                 }
-                // Records nothing binds open to whatever their maker sealed: none are opened.
-                bound.then(|| decrypt_response(st.suite, sats, &self.response_records)).transpose()?
+                // Records nothing binds open to whatever their maker sealed: none are opened. A
+                // relayed or resumed session ran no check (its release order admits none,
+                // `pqtlsn_wire::table::Rule::CheckProfile`); a deferred one ran the application's.
+                let check = match (&st.part, app) {
+                    (Part::Shared { release: Commitment::Deferred { .. } | Commitment::Sealed { .. }, .. }, Some((_, check))) => check,
+                    _ => Check::Off,
+                };
+                bound.then(|| decrypt_response(st.suite, sats, &self.response_records, check)).transpose()?
             }
             None => None,
         };

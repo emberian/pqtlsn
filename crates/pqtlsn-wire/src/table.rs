@@ -338,7 +338,10 @@ rules! {
     /// A resumed statement has no deferred form.
     DeferredEngine: Seat => "deferred release needs the authenticated or the asymmetric engine",
     DeferredBinding: Seat => "deferred release needs the request made by the computation, or a prover-held tail, sent by the prover",
-    CheckProfile: Seat => "the response check runs in a deferred TLS_CHACHA20_POLY1305_SHA256 session",
+    /// The check reads records under ChaCha20-Poly1305 (the Poly1305 tag) or AES-128-GCM (the GHASH
+    /// tag) from `SATS_0` of a SHA-256 suite, with the prover and one seat: not AES-256-GCM, whose
+    /// SHA-384 key schedule and 48-byte secret it does not derive.
+    CheckProfile: Seat => "the response check runs in a deferred TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256 session, never TLS_AES_256_GCM_SHA384",
     /// The check reads every record under the first application secret; a server that honours the
     /// ask answers under the next.
     CheckAsksServer: Seat => "the response check reads under the first application secret: a split that asks the server to update its keys could never commit",
@@ -355,6 +358,7 @@ rules! {
 pub const fn session(s: &Session) -> Result<(), Rule> {
     let two = matches!(s.parties, Parties::TwoParty);
     let chacha = matches!(s.suite, Suite::ChaCha20Poly1305Sha256);
+    let checked_suite = matches!(s.suite, Suite::ChaCha20Poly1305Sha256 | Suite::Aes128GcmSha256);
     let seat_holds = matches!(s.binding, Binding::Seat);
     let resumption = matches!(s.engine, Engine::Resumption);
     if matches!(s.split, Split::SeatTail | Split::SeatTailAsk) {
@@ -389,7 +393,7 @@ pub const fn session(s: &Session) -> Result<(), Rule> {
         }
     }
     if !matches!(s.check, Check::Off) {
-        if !deferred || !chacha {
+        if !deferred || !checked_suite {
             return Err(Rule::CheckProfile);
         }
         if s.split.asks() {
@@ -526,10 +530,17 @@ mod tests {
             && s.binding == Binding::Prover
             && matches!(s.engine, Engine::Authenticated | Engine::Asymmetric)
             && matches!(s.split, Split::Joint | Split::ProverTail | Split::ProverTailAsk)));
-        // A check runs only deferred, over ChaCha20.
-        assert!(Session::all()
-            .filter(|s| s.check != Check::Off && session(s).is_ok())
-            .all(|s| s.release.deferred() && s.suite == Suite::ChaCha20Poly1305Sha256));
+        // A check runs only deferred, over ChaCha20-Poly1305 or AES-128-GCM, and under each of
+        // those two exactly the sessions it runs under the other: never under AES-256-GCM.
+        let checked = |suite: Suite| ok(&|s| s.check != Check::Off && s.suite == suite);
+        assert!(Session::all().filter(|s| s.check != Check::Off && session(s).is_ok()).all(|s| s.release.deferred()));
+        assert_eq!(checked(Suite::Aes128GcmSha256), checked(Suite::ChaCha20Poly1305Sha256));
+        assert!(checked(Suite::ChaCha20Poly1305Sha256) > 0);
+        assert_eq!(checked(Suite::Aes256GcmSha384), 0);
+        for s in Session::all().filter(|s| s.check != Check::Off && s.suite == Suite::ChaCha20Poly1305Sha256 && session(s).is_ok()) {
+            assert_eq!(session(&Session { suite: Suite::Aes128GcmSha256, ..s }), Ok(()), "{s:?} under AES-128-GCM");
+            assert_eq!(session(&Session { suite: Suite::Aes256GcmSha384, ..s }), Err(Rule::CheckProfile), "{s:?} under AES-256-GCM");
+        }
         // Sealed release takes exactly the sessions deferred release takes.
         assert_eq!(ok(&|s| s.release == Release::Sealed), ok(&|s| s.release == Release::Deferred));
     }

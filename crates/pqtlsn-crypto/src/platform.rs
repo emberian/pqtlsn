@@ -32,11 +32,14 @@ pub fn sleep(d: Duration) {
     std::thread::sleep(d);
 }
 
-/// Worker threads this process can run at once.
+/// Worker threads this process can run at once, read once: on Linux the standard library asks the
+/// scheduler for the affinity mask and parses the cgroup's CPU quota files on every call (about
+/// 5 µs, paid by every sealed link frame).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[must_use]
 pub fn parallelism() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    static P: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 }
 
 /// `work` on every item, each on its own scoped thread when there are several, and their results

@@ -1,5 +1,6 @@
 //! Randomness: the operating system's generator and a ChaCha20 stream expander.
 
+#[cfg(any(test, not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))))]
 use crate::chacha20;
 use zeroize::Zeroize;
 
@@ -17,16 +18,75 @@ pub fn os_seed() -> [u8; 32] {
     s
 }
 
+/// The keystream of ChaCha20 with a 64-bit block counter (words 12, 13) and a 64-bit nonce
+/// (words 14, 15): Bernstein's original layout, RustCrypto's `ChaCha20Legacy` on x86, x86_64 and
+/// aarch64 (vector backends), [`chacha20`]'s rounds elsewhere.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+struct Stream(::chacha20::ChaCha20Legacy);
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl Stream {
+    fn new(key: &[u8; 32], nonce: u64) -> Self {
+        use ::chacha20::cipher::KeyIvInit as _;
+        Self(::chacha20::ChaCha20Legacy::new(key.into(), &nonce.to_le_bytes().into()))
+    }
+
+    /// The next `out.len()` keystream bytes (any length; the stream resumes where it stopped).
+    fn write(&mut self, out: &mut [u8]) {
+        use ::chacha20::cipher::StreamCipher as _;
+        self.0.write_keystream(out);
+    }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+struct Stream {
+    state: [u32; 16],
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+impl Stream {
+    fn new(key: &[u8; 32], nonce: u64) -> Self {
+        let mut n = [0u8; 12];
+        n[4..].copy_from_slice(&nonce.to_le_bytes());
+        let mut state = chacha20::init_state(key, 0, &n);
+        state[13] = 0;
+        Self { state }
+    }
+
+    /// The next `out.len()` keystream bytes; `out.len()` is a multiple of 64 here.
+    fn write(&mut self, out: &mut [u8]) {
+        debug_assert_eq!(out.len() % 64, 0);
+        for chunk in out.chunks_mut(64) {
+            let mut ks = chacha20::words_to_bytes(&chacha20::block_words(&self.state));
+            chunk.copy_from_slice(&ks);
+            ks.zeroize();
+            self.state[12] = self.state[12].wrapping_add(1);
+            if self.state[12] == 0 {
+                self.state[13] = self.state[13].wrapping_add(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.state.zeroize();
+    }
+}
+
+/// Bytes [`Prg`] generates ahead: four blocks, one step of the vector backends.
+const AHEAD: usize = 256;
+
 /// A ChaCha20 keystream used as a pseudorandom generator: seeded once, read forever (2^64 blocks).
 pub struct Prg {
-    state: [u32; 16],
-    buf: [u8; 64],
+    stream: Stream,
+    buf: [u8; AHEAD],
     pos: usize,
 }
 
 impl Drop for Prg {
     fn drop(&mut self) {
-        self.state.zeroize();
         self.buf.zeroize();
     }
 }
@@ -35,11 +95,7 @@ impl Prg {
     /// A generator keyed by `seed` with a 64-bit `stream` identifier for domain separation.
     #[must_use]
     pub fn new(seed: &[u8; 32], stream: u64) -> Self {
-        let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&stream.to_le_bytes());
-        let mut state = chacha20::init_state(seed, 0, &nonce);
-        state[13] = 0; // words 12 and 13 form a 64-bit block counter
-        Self { state, buf: [0; 64], pos: 64 }
+        Self { stream: Stream::new(seed, stream), buf: [0; AHEAD], pos: AHEAD }
     }
 
     /// A generator keyed by fresh operating-system randomness.
@@ -62,27 +118,23 @@ impl Prg {
         p
     }
 
-    #[inline]
-    fn refill(&mut self) {
-        self.buf = chacha20::words_to_bytes(&chacha20::block_words(&self.state));
-        self.state[12] = self.state[12].wrapping_add(1);
-        if self.state[12] == 0 {
-            self.state[13] = self.state[13].wrapping_add(1);
-        }
-        self.pos = 0;
-    }
-
-    /// Fill `out` with the next bytes of the stream.
+    /// Fill `out` with the next bytes of the stream: what is left of the buffered block run first,
+    /// then whole runs straight into `out`, then the tail through the buffer.
     pub fn fill(&mut self, out: &mut [u8]) {
-        let mut done = 0;
-        while done < out.len() {
-            if self.pos == 64 {
-                self.refill();
-            }
-            let n = (64 - self.pos).min(out.len() - done);
-            out[done..done + n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-            self.pos += n;
-            done += n;
+        let n = (AHEAD - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        let rest = &mut out[n..];
+        if rest.is_empty() {
+            return;
+        }
+        let direct = rest.len() / AHEAD * AHEAD;
+        self.stream.write(&mut rest[..direct]);
+        let tail = &mut rest[direct..];
+        if !tail.is_empty() {
+            self.stream.write(&mut self.buf);
+            tail.copy_from_slice(&self.buf[..tail.len()]);
+            self.pos = tail.len();
         }
     }
 
@@ -152,6 +204,23 @@ mod tests {
         parts.extend(b.bytes(169));
         assert_eq!(whole, parts);
         assert_ne!(whole, Prg::new(&seed, 2).bytes(300));
+        // The stream is ChaCha20's block function on (seed, 64-bit counter, 64-bit stream id),
+        // however it is read.
+        let mut c = Prg::new(&seed, 1);
+        let mut mixed = Vec::new();
+        for n in [16usize, 300, 7, 512, 1, 1000, 255, 256, 3] {
+            mixed.extend(c.bytes(n));
+        }
+        let mut want = Vec::new();
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&1u64.to_le_bytes());
+        let mut st = chacha20::init_state(&seed, 0, &nonce);
+        st[13] = 0;
+        while want.len() < mixed.len() {
+            want.extend_from_slice(&chacha20::words_to_bytes(&chacha20::block_words(&st)));
+            st[12] += 1;
+        }
+        assert_eq!(mixed, want[..mixed.len()]);
         let mut p = Prg::from_os();
         for _ in 0..1000 {
             assert!(p.below(7) < 7);

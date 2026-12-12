@@ -23,7 +23,7 @@
 use crate::chain::{base58, base58_decode, Commitment, Endpoint, RpcChain};
 use pqtlsn_crypto::base64;
 use pqtlsn_crypto::platform::{sleep, Duration, Instant};
-use pqtlsn_mpc::error::MpcError;
+use pqtlsn_mpc::error::{MpcError, RpcRefusal};
 use std::collections::BTreeMap;
 
 /// A Solana address (public key or program id).
@@ -111,10 +111,11 @@ pub enum TxError {
     Io(String),
     /// Reading the chain failed (transport, TLS, a malformed answer).
     Chain(MpcError),
-    /// An RPC answered with a JSON-RPC error (preflight refusals carry the program's logs).
-    Rpc(String),
-    /// Every endpoint reports that the transaction landed and failed.
-    Failed(String),
+    /// An RPC answered with a JSON-RPC error (a failed preflight carries the simulated error and
+    /// the program's logs), or a simulation reported the transaction's error ([`refusal`]).
+    Rpc(Box<RpcRefusal>),
+    /// Every endpoint reports that the transaction landed and failed (the first endpoint's status).
+    Failed(Box<RpcRefusal>),
     /// The endpoints did not all report a landing in time.
     Timeout(String),
 }
@@ -125,8 +126,8 @@ impl core::fmt::Display for TxError {
             Self::Build(m) => write!(f, "transaction: {m}"),
             Self::Io(m) => f.write_str(m),
             Self::Chain(e) => write!(f, "chain: {e}"),
-            Self::Rpc(m) => write!(f, "RPC error: {m}"),
-            Self::Failed(m) => write!(f, "transaction failed: {m}"),
+            Self::Rpc(r) => write!(f, "RPC error: {r}"),
+            Self::Failed(r) => write!(f, "transaction failed: {r}"),
             Self::Timeout(m) => write!(f, "transaction not landed: {m}"),
         }
     }
@@ -138,6 +139,57 @@ impl From<MpcError> for TxError {
     fn from(e: MpcError) -> Self {
         Self::Chain(e)
     }
+}
+
+impl TxError {
+    /// This error as the session code's [`MpcError`], `what` naming what was being sent: an RPC's
+    /// refusal or a reported failure is carried whole ([`MpcError::Rpc`]), so the prover's and the
+    /// seat's messages say what the RPC said.
+    #[must_use]
+    pub fn into_mpc(self, what: &'static str) -> MpcError {
+        match self {
+            Self::Chain(e) => e,
+            Self::Rpc(r) | Self::Failed(r) => MpcError::Rpc { what, refusal: r },
+            Self::Build(m) => MpcError::Protocol(m),
+            Self::Io(error) => MpcError::Io { what, kind: std::io::ErrorKind::Other, error },
+            Self::Timeout(_) => MpcError::Refused(what),
+        }
+    }
+}
+
+/// The refusal one RPC answer reports, read from `reply`: a JSON-RPC `error` object (its `code`
+/// and `message`, and the simulated transaction's `err` and `logs` in its `data`, as a failed
+/// preflight has them), or a transaction outcome a successful answer holds (`result.value` of
+/// `simulateTransaction`, `result.value[0]` of `getSignatureStatuses`: its `err` and `logs`).
+/// `host` and `method` say who answered what. `None` when `reply` reports neither a JSON-RPC
+/// error nor a transaction error.
+#[must_use]
+pub fn refusal(host: &str, method: &str, reply: &serde_json::Value) -> Option<RpcRefusal> {
+    let code = reply.get("code").and_then(serde_json::Value::as_i64);
+    let message = reply.get("message").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let outcome = reply.get("data").filter(|d| d.is_object()).unwrap_or(reply);
+    let err = outcome.get("err").filter(|e| !e.is_null());
+    if code.is_none() && message.is_empty() && err.is_none() {
+        return None;
+    }
+    let failed = err.and_then(|e| e.get("InstructionError")).and_then(serde_json::Value::as_array);
+    let instruction = failed.and_then(|f| f.first()).and_then(serde_json::Value::as_u64).and_then(|i| u8::try_from(i).ok());
+    let custom = failed.and_then(|f| f.get(1)).and_then(|w| w.get("Custom")).and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let logs = outcome
+        .get("logs")
+        .and_then(serde_json::Value::as_array)
+        .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Some(RpcRefusal {
+        host: host.to_string(),
+        method: method.to_string(),
+        code,
+        message,
+        err: err.map(ToString::to_string),
+        instruction,
+        custom,
+        logs,
+    })
 }
 
 pub type TxResult<T> = core::result::Result<T, TxError>;
@@ -482,15 +534,17 @@ pub enum Status {
     Pending,
     /// Landed at the commitment asked, without error.
     Landed,
-    /// Landed with this error (the JSON of `err`).
-    Failed(String),
+    /// Landed with this error ([`refusal`] of the status).
+    Failed(RpcRefusal),
 }
 
 fn rpc_call(e: &Endpoint, method: &str, params: serde_json::Value) -> TxResult<serde_json::Value> {
     let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
     let v: serde_json::Value = serde_json::from_str(&e.call(&body)?).map_err(|_| MpcError::Malformed("RPC answer is not JSON"))?;
     if let Some(err) = v.get("error") {
-        return Err(TxError::Rpc(format!("{} {method}: {err}", e.host())));
+        let host = e.host();
+        let unknown = || RpcRefusal { host: host.to_string(), method: method.to_string(), message: err.to_string(), ..RpcRefusal::default() };
+        return Err(TxError::Rpc(Box::new(refusal(&host, method, err).unwrap_or_else(unknown))));
     }
     v.get("result").cloned().ok_or(TxError::Chain(MpcError::Malformed("RPC answer without a result")))
 }
@@ -564,24 +618,34 @@ impl RpcChain {
         Err(first_err.unwrap_or(TxError::Build("no RPC endpoint")))
     }
 
-    /// The compute units `tx` uses, simulated by the first endpoint that answers, at the view's
-    /// commitment, its signatures not checked (`simulateTransaction`). A transaction the
-    /// simulation refuses is a [`TxError::Rpc`] carrying the error and the program logs as a
-    /// preflight refusal does (`{"err": …, "logs": […]}`), so it is explained the same way.
+    /// The compute units `tx` uses, simulated ([`RpcChain::simulation`]).
     pub fn simulate(&self, tx: &Signed) -> TxResult<u64> {
-        let params = serde_json::json!([base64(&tx.bytes), {
+        self.simulation(tx, &[])?["unitsConsumed"].as_u64().ok_or(TxError::Chain(MpcError::Malformed("simulateTransaction: no unitsConsumed")))
+    }
+
+    /// `tx` simulated by the first endpoint that answers, at the view's commitment, its signatures
+    /// not checked (`simulateTransaction`), with the accounts at `accounts` as it would leave them
+    /// (base64; none asked when empty): the answer's `value` (`unitsConsumed`, `accounts`, `logs`).
+    /// A transaction the simulation refuses is a [`TxError::Rpc`] carrying the error and the
+    /// program logs ([`refusal`]), as a preflight refusal does.
+    pub fn simulation(&self, tx: &Signed, accounts: &[Address]) -> TxResult<serde_json::Value> {
+        let mut config = serde_json::json!({
             "encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true, "commitment": self.commitment().rpc()
-        }]);
+        });
+        if !accounts.is_empty() {
+            let keys: Vec<String> = accounts.iter().map(|a| base58(a)).collect();
+            config["accounts"] = serde_json::json!({"encoding": "base64", "addresses": keys});
+        }
+        let params = serde_json::json!([base64(&tx.bytes), config]);
         let mut last = TxError::Build("no RPC endpoint");
         for e in self.endpoints() {
             match rpc_call(e, "simulateTransaction", params.clone()) {
                 Ok(r) => {
                     let v = &r["value"];
-                    if !v["err"].is_null() {
-                        let refused = serde_json::json!({"err": v["err"], "logs": v["logs"]});
-                        return Err(TxError::Rpc(format!("{} simulateTransaction: {refused}", e.host())));
+                    if let Some(refused) = refusal(&e.host(), "simulateTransaction", v) {
+                        return Err(TxError::Rpc(Box::new(refused)));
                     }
-                    return v["unitsConsumed"].as_u64().ok_or(TxError::Chain(MpcError::Malformed("simulateTransaction: no unitsConsumed")));
+                    return Ok(v.clone());
                 }
                 Err(err) => last = err,
             }
@@ -606,7 +670,7 @@ impl RpcChain {
                 if !reached {
                     return Ok(Status::Pending);
                 }
-                Ok(if st["err"].is_null() { Status::Landed } else { Status::Failed(st["err"].to_string()) })
+                Ok(refusal(&e.host(), "getSignatureStatuses", st).map_or(Status::Landed, Status::Failed))
             })
             .collect()
     }
@@ -630,9 +694,10 @@ impl RpcChain {
             if st.iter().all(|s| *s == Status::Landed) {
                 return Ok(());
             }
-            if let Some(Status::Failed(why)) = st.first() {
-                if st.iter().all(|s| *s == st[0]) {
-                    return Err(TxError::Failed(why.clone()));
+            // Failed, when every endpoint reports the same error (their hosts differ).
+            if let Some(Status::Failed(first)) = st.first() {
+                if st.iter().all(|s| matches!(s, Status::Failed(r) if r.err == first.err)) {
+                    return Err(TxError::Failed(Box::new(first.clone())));
                 }
             }
             if start.elapsed() > timeout {
@@ -651,7 +716,7 @@ impl RpcChain {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -730,6 +795,75 @@ mod tests {
         let chain = crate::chain::RpcChain::new(crate::chain::Cluster::default(), &[addr.as_str()], crate::chain::Commitment::Finalized).unwrap();
         let tx = Signed { bytes: vec![1; 100], signature: [7; 64] };
         assert_eq!(chain.submit(&tx, Duration::from_secs(20)), Ok(()));
+    }
+
+    /// A failed preflight as Agave answers `sendTransaction` (a commit refused by the program's
+    /// custom error 27), recorded shape.
+    pub(crate) const PREFLIGHT_REFUSAL: &str = r#"{"jsonrpc":"2.0","error":{"code":-32002,"message":"Transaction simulation failed: Error processing Instruction 0: custom program error: 0x1b","data":{"accounts":null,"err":{"InstructionError":[0,{"Custom":27}]},"innerInstructions":null,"logs":["Program 9dYc invoke [1]","Program log: commit: the seat's commit-by slot has passed","Program 9dYc consumed 5021 of 200000 compute units","Program 9dYc failed: custom program error: 0x1b"],"replacementBlockhash":null,"returnData":null,"unitsConsumed":5021}},"id":1}"#;
+
+    /// A local endpoint answering each JSON-RPC request body with `answer(body)` (`None`: the
+    /// connection drops unanswered); its address.
+    fn fake_rpc(answer: impl Fn(&str) -> Option<String> + Send + 'static) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while !String::from_utf8_lossy(&req).contains("\"jsonrpc\"") || !req.ends_with(b"}") {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                if let Some(body) = answer(&String::from_utf8_lossy(&req)) {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        addr
+    }
+
+    /// A send the RPC refuses is the RPC's refusal, whole: the JSON-RPC code and message, the
+    /// failing instruction, the program's error number and the line it logged, from the wire
+    /// through [`RpcChain::submit`]; and so is a simulation's refusal and a landed failure.
+    #[test]
+    fn a_refusal_carries_the_rpcs_words() {
+        let addr = fake_rpc(|req| {
+            Some(if req.contains("sendTransaction") {
+                PREFLIGHT_REFUSAL.to_string()
+            } else if req.contains("simulateTransaction") {
+                r#"{"jsonrpc":"2.0","result":{"context":{"slot":9},"value":{"err":{"InstructionError":[1,{"Custom":4}]},"logs":["Program log: write: the buffer is not this request's"],"unitsConsumed":900}},"id":1}"#.into()
+            } else {
+                r#"{"jsonrpc":"2.0","result":{"value":[{"err":{"InstructionError":[0,"MissingRequiredSignature"]},"confirmationStatus":"finalized"}]},"id":1}"#.into()
+            })
+        });
+        let chain = crate::chain::RpcChain::new(crate::chain::Cluster::default(), &[addr.as_str()], crate::chain::Commitment::Finalized).unwrap();
+        let tx = Signed { bytes: vec![1; 100], signature: [7; 64] };
+        let Err(TxError::Rpc(r)) = chain.submit(&tx, Duration::from_secs(20)) else { panic!("a refused send is the RPC's refusal") };
+        assert_eq!((r.method.as_str(), r.code, r.instruction, r.custom), ("sendTransaction", Some(-32002), Some(0), Some(27)));
+        assert!(r.message.starts_with("Transaction simulation failed"), "{}", r.message);
+        assert_eq!(r.said().as_deref(), Some("commit: the seat's commit-by slot has passed"));
+        let shown = TxError::Rpc(r).into_mpc("a commitment transaction did not land").to_string();
+        for part in [
+            "a commitment transaction did not land: ",
+            "sendTransaction: JSON-RPC -32002 Transaction simulation failed",
+            "instruction 0 failed with the program's error 27",
+            "its log: commit: the seat's commit-by slot has passed",
+        ] {
+            assert!(shown.contains(part), "{part:?} in {shown}");
+        }
+        let Err(TxError::Rpc(r)) = chain.simulate(&tx) else { panic!("a refused simulation is the RPC's refusal") };
+        assert_eq!((r.method.as_str(), r.code, r.instruction, r.custom), ("simulateTransaction", None, Some(1), Some(4)));
+        assert_eq!(r.said().as_deref(), Some("write: the buffer is not this request's"));
+        let statuses = chain.signature_statuses(&tx.signature);
+        let Ok([Status::Failed(r)]) = statuses.as_deref() else { panic!("a landed failure") };
+        assert_eq!((r.instruction, r.custom, r.err.as_deref()), (Some(0), None, Some(r#"{"InstructionError":[0,"MissingRequiredSignature"]}"#)));
+        // A JSON-RPC error that is not about the transaction, and a reply that reports nothing.
+        let behind = refusal("h", "getLatestBlockhash", &serde_json::json!({"code": -32005, "message": "Node is behind by 42 slots"})).unwrap();
+        assert_eq!(behind.to_string(), "h getLatestBlockhash: JSON-RPC -32005 Node is behind by 42 slots");
+        assert_eq!(refusal("h", "simulateTransaction", &serde_json::json!({"err": null, "logs": [], "unitsConsumed": 5})), None);
     }
 
     /// The units asked are the simulated ones and a margin that grows with them, never past the

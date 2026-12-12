@@ -8,6 +8,7 @@ use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
+use pqtlsn_wire::table::Check;
 
 /// What the seats are shown: a bearer token hidden behind 40 private bytes.
 const TEMPLATE: &[u8] =
@@ -150,13 +151,53 @@ fn a_server_key_update_is_followed_and_nothing_else_is_skipped() {
         rec(&k1, 0, CONTENT_APPLICATION_DATA, b"\r\n"),
         rec(&k1, 1, CONTENT_ALERT, &[1, 0]),
     ];
-    let opened = decrypt_response(suite, &s0, &records).unwrap();
-    assert_eq!(opened.plaintext, b"HTTP/1.1 200 OK\r\n\r\n");
-    assert!(opened.close_notify);
-    // Other post-handshake messages, and a KeyUpdate sharing its record, are refused.
-    let cert_request = [13u8, 0, 0, 0];
-    assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &cert_request)]).is_err());
-    assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &[&update[..], &ticket[..]].concat())]).is_err());
+    for check in [Check::Off, Check::Tags] {
+        let opened = decrypt_response(suite, &s0, &records, check).unwrap();
+        assert_eq!(opened.plaintext, b"HTTP/1.1 200 OK\r\n\r\n");
+        assert!(opened.close_notify);
+        // Other post-handshake messages, and a KeyUpdate sharing its record, are refused.
+        let cert_request = [13u8, 0, 0, 0];
+        assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &cert_request)], check).is_err());
+        assert!(decrypt_response(suite, &s0, &[rec(&k0, 0, CONTENT_HANDSHAKE, &[&update[..], &ticket[..]].concat())], check).is_err());
+    }
+}
+
+/// Under the response check a receipt follows a server `KeyUpdate` by the commit rule
+/// (`pqtlsn_wire::check`), as the check and the chain's `Open` do, never by handshake framing: a
+/// `KeyUpdate` after a ticket in one record, or split across two records, is framed but not
+/// followed, so reading stops at the record after it; a lone 27-byte `KeyUpdate` record that
+/// framing reads as the tail of a ticket split across records is followed, and what the server
+/// sealed under the next key opens. The control is the same streams without the check (RFC 8446
+/// framing), which reads each of them the other way.
+#[test]
+fn a_checked_receipt_follows_key_updates_by_the_commit_rule_alone() {
+    use pqtlsn_crypto::kdf::hkdf_expand_label;
+    use pqtlsn_mpc::notarize::{open_response, Stopped};
+    use pqtlsn_tls::record::RecordKeys;
+    use pqtlsn_tls::wire::{CONTENT_APPLICATION_DATA as DATA, CONTENT_HANDSHAKE as HS};
+    let suite = CipherSuite::ChaCha20Poly1305Sha256;
+    let s0 = vec![0x22; 32];
+    let s1 = hkdf_expand_label(suite.hash(), &s0, "traffic upd", b"", 32);
+    let (k0, k1) = (RecordKeys::new(suite, &s0), RecordKeys::new(suite, &s1));
+    let rec = |k: &RecordKeys, seq, ty, c: &[u8]| k.seal(seq, ty, c).unwrap().encode();
+    let update = [24u8, 0, 0, 1, 0];
+    let stopped_at = |r: Result<_, Stopped>| r.err().map(|s| s.record);
+    // A ticket then a KeyUpdate in one record: framing follows, the rule does not.
+    let shared = |next: &RecordKeys, seq| vec![rec(&k0, 0, HS, &[&[4u8, 0, 0, 1, 7][..], &update[..]].concat()), rec(next, seq, DATA, b"after")];
+    assert_eq!(open_response(suite, &s0, &shared(&k1, 0), Check::Off).unwrap().plaintext, b"after");
+    assert_eq!(stopped_at(open_response(suite, &s0, &shared(&k1, 0), Check::Tags)), Some(1), "sealed under the next key: its tag fails");
+    assert_eq!(stopped_at(open_response(suite, &s0, &shared(&k0, 1), Check::Tags)), Some(1), "sealed under the old key: STALE_KEY");
+    // A KeyUpdate split across two records: framing follows, the rule does not.
+    let split = vec![rec(&k0, 0, HS, &update[..2]), rec(&k0, 1, HS, &update[2..]), rec(&k1, 0, DATA, b"after")];
+    assert_eq!(open_response(suite, &s0, &split, Check::Off).unwrap().plaintext, b"after");
+    assert_eq!(stopped_at(open_response(suite, &s0, &split, Check::Tags)), Some(2));
+    // A ticket whose header claims five body bytes, its body split so that the second record is
+    // exactly a lone KeyUpdate's inner plaintext: framing reads it as the ticket's tail and keeps
+    // the key; the rule follows it.
+    let hidden = |next: &RecordKeys, seq| vec![rec(&k0, 0, HS, &[4u8, 0, 0, 5]), rec(&k0, 1, HS, &update), rec(next, seq, DATA, b"after")];
+    assert_eq!(open_response(suite, &s0, &hidden(&k1, 0), Check::Tags).unwrap().plaintext, b"after");
+    assert_eq!(stopped_at(open_response(suite, &s0, &hidden(&k1, 0), Check::Off)), Some(2), "framing: under the old key the tag fails");
+    assert_eq!(open_response(suite, &s0, &hidden(&k0, 2), Check::Off).unwrap().plaintext, b"after");
 }
 
 /// Hypothesis 7, measurement: one authenticated two-party session at `rho` 40 and 64

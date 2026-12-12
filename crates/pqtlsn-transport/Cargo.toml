@@ -34,6 +34,12 @@ time = { version = "0.3", default-features = false }
 # for the UDP driver and the wss I/O thread, without unsafe code here.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "net", "event"] }
+# A router port mapping is removed when SIGINT, SIGTERM or SIGHUP ends the process (src/portmap.rs):
+# the signals are taken on a thread of its own, and a second one ends the process at once.
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+# Only to ask whether a signal was inherited as ignored (sigaction(2) with no new action), which
+# signal-hook does not tell: such a signal stays ignored.
+libc = "0.2"
 
 [dev-dependencies]
 # tests/session.rs runs a whole notarized session over each transport against the offline test

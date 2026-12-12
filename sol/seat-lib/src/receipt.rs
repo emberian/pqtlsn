@@ -9,6 +9,7 @@ use pqtlsn_mpc::quorum::{statement_digest, SignedMessage};
 use pqtlsn_mpc::receipt::{Receipt, Verified};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_wire::statement::Kind;
+use pqtlsn_wire::table::Check;
 
 /// What a request's commitment recorded, as a receipt of it is checked against: from the request
 /// account while it lives ([`Committed::of_account`]), or after `CloseRequest` from the
@@ -24,6 +25,9 @@ pub struct Committed {
     pub seat_link_key: [u8; 32],
     /// The request's state.
     pub state: u8,
+    /// The response check the request demanded (`account::request::CHECK`), which the statement
+    /// does not name: the rule its disclosed response is read by, as `Open` read it.
+    pub check: Check,
 }
 
 impl Committed {
@@ -40,6 +44,7 @@ impl Committed {
             resp_commit: at(rq::RESP_COMMIT),
             seat_link_key: at(rq::SEAT_LINK_KEY),
             state: data[rq::STATE],
+            check: Check::from_byte(data[rq::CHECK]).ok_or(MpcError::Refused("the request account demands no response check the notary runs"))?,
         })
     }
 
@@ -59,6 +64,7 @@ impl Committed {
             resp_commit: at(ev::RESP_COMMIT),
             seat_link_key: at(ev::SEAT_LINK_KEY),
             state: body[ev::STATE],
+            check: Check::from_byte(body[ev::CHECK])?,
         })
     }
 }
@@ -90,7 +96,7 @@ pub fn seat_pins(seat_keys: &[Vec<u8>], link: &[u8; 32]) -> Result<Vec<[u8; 32]>
 /// `request`, the request's submitter and its serving seat ([`session_context`]); the commitment
 /// recorded this statement's digest and the request is past COMMITTED (the seat released); the
 /// records it carries are the buffer sealed there; and the response it discloses opens under the
-/// secret it discloses.
+/// secret it discloses, read by the response check the request demanded, as `Open` read it.
 ///
 /// *It assumes:* that `c` is what the chain holds (read through the verifier's own endpoints).
 ///
@@ -115,7 +121,7 @@ pub fn verify_committed(receipt: &Receipt, cluster: &crate::chain::Cluster, requ
         return Err(MpcError::Refused("the seat has not released the request (it is not past COMMITTED)"));
     }
     seat_pins(&receipt.seat_keys, &c.seat_link_key)?;
-    receipt.verify_committed(c.resp_commit)
+    receipt.verify_committed(c.resp_commit, c.check)
 }
 
 /// [`verify_committed`] against the request account `view` reads.
@@ -148,13 +154,14 @@ mod tests {
         let mut d = vec![0u8; rq::HEAD_LEN];
         d[..8].copy_from_slice(&rq::MAGIC);
         d[rq::STATE] = rq::FULFILLED;
+        d[rq::CHECK] = rq::CHECK_TAGS | rq::CHECK_CLOSE;
         for (at, b) in [(rq::SEAT, 1), (rq::SUBMITTER, 2), (rq::STATEMENT_DIGEST, 3), (rq::RESP_COMMIT, 4), (rq::SEAT_LINK_KEY, 5)] {
             d[at..at + 32].fill(b);
         }
         let from_account = Committed::of_account(&d).unwrap();
         let (body, len) = event::request_event(&d, event::SETTLED, &[9; 32], 1).unwrap();
         assert_eq!(Committed::of_event(&body[..len], &[9; 32]), Some(from_account));
-        assert_eq!(from_account.seat_link_key, [5; 32]);
+        assert_eq!((from_account.seat_link_key, from_account.check), ([5; 32], Check::TagsAndClose));
         assert_eq!(Committed::of_event(&body[..len], &[8; 32]), None);
     }
 }

@@ -95,7 +95,29 @@ pub fn words_to_bytes(w: &[u32; 16]) -> [u8; 64] {
 }
 
 /// XOR the keystream starting at block `counter` into `data`.
+///
+/// On x86, x86_64 and aarch64 this is RustCrypto's `chacha20` (four or eight blocks per step in
+/// vector registers); elsewhere the rounds above, one block at a time.
+///
+/// # Panics
+///
+/// If the keystream would run past block `2^32 - 1`, RFC 8439's limit for one nonce.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn xor_keystream(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    use ::chacha20::cipher::{KeyIvInit as _, StreamCipher as _, StreamCipherSeek as _};
+    let mut c = ::chacha20::ChaCha20::new(key.into(), nonce.into());
+    c.seek(u64::from(counter) * 64);
+    c.apply_keystream(data);
+}
+
+/// XOR the keystream starting at block `counter` into `data`.
+///
+/// # Panics
+///
+/// If the keystream would run past block `2^32 - 1`, RFC 8439's limit for one nonce.
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn xor_keystream(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    assert!(data.len().div_ceil(64) as u64 <= (1u64 << 32) - u64::from(counter), "ChaCha20 block counter overflow");
     let mut st = init_state(key, counter, nonce);
     for chunk in data.chunks_mut(64) {
         let ks = words_to_bytes(&block_words(&st));
@@ -121,6 +143,27 @@ mod tests {
             "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e\
              d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
         );
+    }
+
+    /// The keystream against the rounds above one block at a time, for every length around the
+    /// vector backends' four- and eight-block steps and from a counter other than 1.
+    #[test]
+    fn keystream_matches_the_block_function() {
+        let key: [u8; 32] = core::array::from_fn(|i| (7 * i + 3) as u8);
+        let nonce: [u8; 12] = core::array::from_fn(|i| (11 * i + 5) as u8);
+        for counter in [0u32, 1, 9, 0xffff_ff00] {
+            for len in [0usize, 1, 63, 64, 65, 255, 256, 257, 511, 512, 513, 1500, 4096 + 17] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
+                let mut want = data.clone();
+                for (b, chunk) in want.chunks_mut(64).enumerate() {
+                    let ks = block(&key, counter.wrapping_add(b as u32), &nonce);
+                    chunk.iter_mut().zip(ks).for_each(|(d, k)| *d ^= k);
+                }
+                let mut got = data;
+                xor_keystream(&key, counter, &nonce, &mut got);
+                assert_eq!(got, want, "counter {counter}, {len} bytes");
+            }
+        }
     }
 
     #[test]

@@ -34,6 +34,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The memory budget of a daemon whose configuration names none (MiB): the stock seat's. A client
+/// that does not know a seat's own budget sizes what it asks of it by this (a keeper's batch).
+pub const DEFAULT_MEMORY_BUDGET_MB: u64 = 4096;
+
 /// The daemon's configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +59,8 @@ pub struct Config {
     pub roots: Option<RootsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sessions: Option<u32>,
+    /// The memory the daemon's sessions are admitted for, together (MiB; absent:
+    /// [`DEFAULT_MEMORY_BUDGET_MB`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_budget_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,7 +315,7 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
         phase_rate: d.phase_rate.unwrap_or(250_000),
         idle: Duration::from_secs(d.idle.unwrap_or(60)),
     };
-    let budget = usize::try_from(cfg.memory_budget_mb.unwrap_or(4096)).map_err(|_| bad("memory_budget_mb"))? << 20;
+    let budget = usize::try_from(cfg.memory_budget_mb.unwrap_or(DEFAULT_MEMORY_BUDGET_MB)).map_err(|_| bad("memory_budget_mb"))? << 20;
     let max_sessions = cfg.max_sessions.unwrap_or(4) as usize;
     if let Some(p) = &limits.prepared {
         // A prepared session is admitted only while a running one of its size still fits beside

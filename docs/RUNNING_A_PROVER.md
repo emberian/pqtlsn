@@ -191,7 +191,7 @@ request), closes that attempt's buffer, and may answer the request again with an
 min_fee         = 69000000       # DREGG base units: the least prover fee it serves for
 min_fee_checked = 93000000       # under the response check, the greater of this and min_fee
 min_fee_per_kb  = 4200000        # added for each started kilobyte of the request's template
-max_bond        = 377790000      # the largest bond it posts with a commitment (default 377.79 DREGG)
+max_bond        = 378840000      # the largest bond it posts with a commitment (default 378.84 DREGG)
 servers  = ["api.kraken.com"]    # absent: any its seats serve
 seats    = ["bb2"]               # names in [devnet.seats]; absent: every seat with a way to reach it
 poll_s   = 10
@@ -262,7 +262,7 @@ kilobyte of its template and the terms for its requests, response limits, record
 only (the requester chose it; the session then dials the addresses checked, never the name again), has a template
 (read from its template buffer, DESIGN.md §2) that is exactly the plain GET of its URL, and lists a seat in `seats`. A request under the response check
 (`CHECK`, DESIGN.md §5; the default for pool requests) is served only if its bond (its seat fee and the builders'
-share on it) is at most `max_bond` (default 377.79 DREGG: a stock seat's for the longest checked template). The session runs the check the request demands, the
+share on it) is at most `max_bond` (default 378.84 DREGG: a stock seat's for the longest checked template). The session runs the check the request demands, the
 prover commits only what its commit rule admits, and the `Commit` posts the bond from the keypair's associated
 DREGG account; the bond comes back on every outcome but FAULTED, which only a commitment the check refused reaches.
 The listing only says where to look: every request is read back (from the first RPC endpoint that answers, as every

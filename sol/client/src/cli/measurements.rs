@@ -12,7 +12,7 @@
 //! * your registry sentry (`SetTerms` of `["sentry", you]`), when it already takes seats by image.
 //!
 //! Lists fixed at creation are reported, not touched: lockfile attestations you paid for, escrow
-//! bets you are a party to, feeds tallies you created and sponsorships you fund (a sponsorship's
+//! payments you are a party to, feeds tallies you created and sponsorships you fund (a sponsorship's
 //! `SetTerms` changes its rate and cap only). Each needs a new instance to take a new image or
 //! platform. Without `--send`, nothing is sent: what each transaction would change is printed.
 
@@ -181,10 +181,10 @@ fn fixed(ctx: &Ctx, me: &Address, images: &[[u8; 32]], platforms: &[[u8; 32]]) -
         }),
         (
             App::Escrow,
-            "escrow bet",
-            pqtlsn_escrow::layout::bet::MAGIC,
-            &[pqtlsn_escrow::layout::bet::PARTY_A, pqtlsn_escrow::layout::bet::PARTY_B],
-            |d| pqtlsn_escrow::Bet::read(d).map(|b| b.neutral()),
+            "escrow payment",
+            pqtlsn_escrow::layout::payment::MAGIC,
+            &[pqtlsn_escrow::layout::payment::PAYER, pqtlsn_escrow::layout::payment::PAYEE],
+            |d| pqtlsn_escrow::Payment::read(d).map(|p| p.neutral()),
         ),
         (
             App::Feeds,

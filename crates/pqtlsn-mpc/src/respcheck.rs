@@ -138,10 +138,11 @@ use crate::error::{MpcError, Result};
 use crate::gadgets;
 use crate::garble::{Handle, Output, Stage, StageResult};
 use crate::party::Party;
-use crate::xorand::Artifact;
+use crate::xorand::{Artifact, Program};
 use pqtlsn_crypto::aead::chacha20_poly1305_mac_data;
 use pqtlsn_crypto::field::Fe1305;
 use pqtlsn_crypto::keccak::sha3_256_parts;
+use pqtlsn_crypto::tls13::CipherSuite;
 use pqtlsn_crypto::{poly1305, tls13};
 
 /// Runs a stage on whichever engine the session uses, and lends its party.
@@ -249,23 +250,41 @@ pub fn key_blocks_stage(key_iv: &[Handle], generation: u32, first_seq: u64, cts:
     Stage { id, circuit: b.finish(), carried: key_iv.to_vec(), outputs, keep }
 }
 
-/// The server write key and IV from the kept `SATS_n` of a SHA-256 suite (256 handles), `n` the
-/// generation: `traffic_keys_sha256` (theorem `PqTlsn.Circuit.Resumption.trafficKeys_eval`), kept
-/// as `key ‖ iv` (352 handles) for [`check_segment`]. Opens nothing.
-pub fn server_keys_stage(sats: &[Handle], generation: u32) -> Result<Stage> {
+/// The record-layer AEADs the check reads: the suites a checked session may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aead {
+    ChaCha20Poly1305,
+    Aes128Gcm,
+}
+
+fn aead(suite: CipherSuite) -> Result<Aead> {
+    match suite {
+        CipherSuite::ChaCha20Poly1305Sha256 => Ok(Aead::ChaCha20Poly1305),
+        CipherSuite::Aes128GcmSha256 => Ok(Aead::Aes128Gcm),
+        CipherSuite::Aes256GcmSha384 => Err(MpcError::Protocol(NOT_CHECKED)),
+    }
+}
+
+/// Why a suite gets no response check: `TLS_AES_256_GCM_SHA384` (no emitted program reads it).
+pub const NOT_CHECKED: &str = "the response check runs under TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256";
+
+/// The server write key and IV from the kept `SATS_n` of `suite` (256 handles), `n` the
+/// generation, kept as `key ‖ iv`. ChaCha20-Poly1305: `traffic_keys_sha256` (theorem
+/// `PqTlsn.Circuit.Resumption.trafficKeys_eval`), 352 handles for [`check_segment`].
+/// AES-128-GCM: `traffic_keys_sha256_k16` (the same theorem at `kl = 16`), 224 handles for
+/// [`gcm_check_segment`]. Opens nothing.
+pub fn server_keys_stage(suite: CipherSuite, sats: &[Handle], generation: u32) -> Result<Stage> {
     if sats.len() != 256 {
         return Err(MpcError::Protocol("the response check carries SATS_0 of a SHA-256 suite"));
     }
+    let (program, label): (Program, &[u8]) = match aead(suite)? {
+        Aead::ChaCha20Poly1305 => (Program::TrafficKeysSha256, b"pqtlsn/respcheck/server-keys"),
+        Aead::Aes128Gcm => (Program::TrafficKeysSha256K16, b"pqtlsn/respcheck/gcm-server-keys"),
+    };
     let mut b = Builder::new();
     let s = b.carried(256);
-    let keep = crate::xorand::Program::TrafficKeysSha256.prog().instantiate(&mut b, &s);
-    Ok(Stage {
-        id: sha3_256_parts(&[b"pqtlsn/respcheck/server-keys", &generation.to_be_bytes()]),
-        circuit: b.finish(),
-        carried: sats.to_vec(),
-        outputs: vec![],
-        keep,
-    })
+    let keep = program.prog().instantiate(&mut b, &s);
+    Ok(Stage { id: sha3_256_parts(&[label, &generation.to_be_bytes()]), circuit: b.finish(), carried: sats.to_vec(), outputs: vec![], keep })
 }
 
 /// `SATS_(n+1) = HKDF-Expand-Label(SATS_n, "traffic upd", "", 32)` from the kept `SATS_n` (256
@@ -438,18 +457,25 @@ pub(crate) struct Rig {
 }
 
 /// Check a whole response (`records`, each `17 03 03 ‖ len ‖ ct ‖ tag`, from sequence number 0 under
-/// `SATS_0`) from the kept `SATS_0` (`sats`, 256 handles), segment by segment (module
-/// documentation): the verdict of every record, under the generation and sequence number the
-/// commit rule puts it at. Both parties pass the same records (the caller has the prover show them
-/// to the seat); a disagreement aborts at a segment's first stage, whose id binds the ciphertext.
-pub fn check<E: Engine>(e: &mut E, sats: &[Handle], records: &[Vec<u8>]) -> Result<Vec<Verdict>> {
+/// `SATS_0`) of a session under `suite` from the kept `SATS_0` (`sats`, 256 handles), segment by
+/// segment (module documentation): the verdict of every record, under the generation and
+/// sequence number the commit rule puts it at. Both parties pass the same records (the caller has
+/// the prover show them to the seat); a disagreement aborts at the first stage of a segment whose
+/// id binds the records. `TLS_AES_256_GCM_SHA384` is refused ([`NOT_CHECKED`]).
+pub fn check<E: Engine>(e: &mut E, suite: CipherSuite, sats: &[Handle], records: &[Vec<u8>]) -> Result<Vec<Verdict>> {
+    let aead = aead(suite)?;
     let mut secret = sats.to_vec();
     let mut generation = 0u32;
-    let mut key_iv = e.run(&server_keys_stage(&secret, generation)?, &[])?.kept;
+    let mut key_iv = e.run(&server_keys_stage(suite, &secret, generation)?, &[])?.kept;
+    // AES-128-GCM: the key stages run under this generation's key, by their count of powers.
+    let mut gcm_keys = GcmKeys::default();
     let (mut rule, mut first_seq) = (0u32, 0u64);
     let mut verdicts = Vec::with_capacity(records.len());
     for seg in segments(records) {
-        let v = check_segment(e, &key_iv, &records[seg.clone()], generation, first_seq)?;
+        let v = match aead {
+            Aead::ChaCha20Poly1305 => check_segment(e, &key_iv, &records[seg.clone()], generation, first_seq)?,
+            Aead::Aes128Gcm => gcm_check_segment(e, &key_iv, &mut gcm_keys, &records[seg.clone()], generation, first_seq)?,
+        };
         for (i, x) in seg.clone().zip(&v) {
             rule = judge(rule, i, &records[i], x);
         }
@@ -457,7 +483,8 @@ pub fn check<E: Engine>(e: &mut E, sats: &[Handle], records: &[Vec<u8>]) -> Resu
         if pqtlsn_wire::check::updates(rule) {
             secret = e.run(&next_secret_stage(&secret, generation)?, &[])?.kept;
             generation += 1;
-            key_iv = e.run(&server_keys_stage(&secret, generation)?, &[])?.kept;
+            key_iv = e.run(&server_keys_stage(suite, &secret, generation)?, &[])?.kept;
+            gcm_keys = GcmKeys::default();
             first_seq = 0;
         } else {
             first_seq += seg.len() as u64;
@@ -746,18 +773,192 @@ fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_
     }
 }
 
+/// The key stages a check under AES-128-GCM ran under the current key generation: the kept round
+/// keys and powers of `H` ([`gcm_key_stage`]) by their count `K`, each run once per generation.
+#[derive(Default)]
+pub struct GcmKeys(Vec<(usize, Vec<Handle>)>);
+
+/// The GHASH blocks of a TLS 1.3 record whose ciphertext (the inner plaintext) has `l` bytes: the
+/// 5-byte header as AAD (one block), the ciphertext, the lengths block.
+#[must_use]
+pub fn gcm_blocks(l: usize) -> usize {
+    2 + l.div_ceil(16)
+}
+
+/// Secret `GF(2^128)` products a segment of records of `ms` GHASH blocks spends with `k` powers:
+/// the odd powers `H^3 .. H^(k-1)` of the key stage and each record's Horner steps
+/// (`ceil(m / k) - 1`; a product with a public block costs none). `None` when a record has more
+/// blocks than the largest emitted class for `k` holds.
+#[must_use]
+pub fn gcm_products(ms: &[usize], k: usize) -> Option<usize> {
+    let (_, groups) = Program::GCM_RECORD_GROUPS.iter().find(|(kk, _)| *kk == k)?;
+    let most = k * groups.last()?;
+    ms.iter().try_fold((k - 1) / 2, |acc, m| (*m <= most).then(|| acc + m.div_ceil(k) - 1))
+}
+
+/// The count of powers `K` of a segment whose records have `ms` GHASH blocks: of the emitted ones
+/// (8, 32), the one that spends the fewest products ([`gcm_products`]), 8 on a tie. Both parties
+/// derive it from the public record lengths. A record no class holds (more than 1,056 blocks,
+/// past any TLS 1.3 record) is refused.
+pub fn gcm_powers(ms: &[usize]) -> Result<usize> {
+    Program::GCM_RECORD_GROUPS
+        .iter()
+        .filter_map(|(k, _)| gcm_products(ms, *k).map(|p| (p, *k)))
+        .min()
+        .map(|(_, k)| k)
+        .ok_or(MpcError::Malformed("a response record longer than a TLS 1.3 record"))
+}
+
+/// The record verdict program for a record of `m` GHASH blocks under `k` powers: the smallest
+/// emitted group count `G` with `k G >= m`.
+fn gcm_class(k: usize, m: usize) -> Result<(usize, Program)> {
+    let (_, groups) = Program::GCM_RECORD_GROUPS.iter().find(|(kk, _)| *kk == k).ok_or(MpcError::Protocol("no such GCM key stage"))?;
+    let g = *groups.iter().find(|g| k * **g >= m).ok_or(MpcError::Malformed("a response record longer than a TLS 1.3 record"))?;
+    Ok((g, Program::gcm_record(k, g).ok_or(MpcError::Protocol("no such GCM record program"))?))
+}
+
+/// AES-128-GCM, once per key generation and count of powers `k`: from the carried server write key
+/// (128 handles) the round keys and `H^1 .. H^k`, `H = AES_K(0^128)` (the Lean-emitted
+/// `gcm_key_k{k}`, theorem `PqTlsn.Circuit.GcmCheck.gcm_key_eval`), kept (`1408 + 128 k`
+/// handles). Opens nothing.
+pub fn gcm_key_stage(key: &[Handle], generation: u32, k: usize) -> Result<Stage> {
+    if key.len() != 128 {
+        return Err(MpcError::Protocol("the AES-128-GCM check carries a 128-bit server key"));
+    }
+    let program = Program::gcm_key(k).ok_or(MpcError::Protocol("no such GCM key stage"))?;
+    let mut b = Builder::new();
+    let x = b.carried(128);
+    let keep = program.prog().instantiate(&mut b, &x);
+    Ok(Stage {
+        id: sha3_256_parts(&[b"pqtlsn/respcheck/gcm-key", &generation.to_be_bytes(), &(k as u64).to_be_bytes()]),
+        circuit: b.finish(),
+        carried: key.to_vec(),
+        outputs: vec![],
+        keep,
+    })
+}
+
+/// The public inputs of `recordProg k g` for `record` (`17 03 03 ‖ len ‖ ct ‖ tag`) at sequence
+/// number `seq`, as `PqTlsn.Circuit.GcmCheck.recordInput` lays them out from `pubBase k` on:
+/// `[seq]64`, `[2 + (l - 1) / 16]32` (the counter of the last ciphertext block), the one-hot of
+/// `(l - 1) mod 16`, `l = 3`, `l = 6`, the received tag, and the record's GHASH blocks (header,
+/// ciphertext, lengths) reversed in `k g` slots of 128 bits, zero past them; `l` the ciphertext's
+/// length. Every bit a constant.
+pub fn gcm_record_public(k: usize, g: usize, seq: u64, record: &[u8]) -> Result<Vec<Bit>> {
+    let (ct, tag) = split(record)?;
+    let l = ct.len();
+    let blocks = pqtlsn_crypto::gcm::ghash_blocks(&record[..5], ct);
+    if blocks.len() > k * g {
+        return Err(MpcError::Protocol("a GCM record past its program's slots"));
+    }
+    let mut x = Vec::with_capacity(242 + 128 * k * g);
+    x.extend(const_bytes(&seq.to_be_bytes()));
+    x.extend(const_bytes(&u32::try_from(2 + (l - 1) / 16).map_err(|_| MpcError::Malformed("a response record"))?.to_be_bytes()));
+    x.extend((0..16).map(|o| Bit::Const(o == (l - 1) % 16)));
+    x.push(Bit::Const(l == 3));
+    x.push(Bit::Const(l == KEY_UPDATE_LEN));
+    x.extend(const_bytes(tag));
+    for blk in blocks.iter().rev() {
+        x.extend(const_bytes(blk));
+    }
+    x.resize(242 + 128 * k * g, Bit::ZERO);
+    Ok(x)
+}
+
+/// AES-128-GCM, every record of a segment in one stage: record `i` is sequence number
+/// `first_seq + i` of generation `generation`. Carries the key stage's round keys and powers
+/// (`powers`, `1408 + 128 k`) and the server IV (`iv`, 96); per record the emitted
+/// `gcm_record_k{k}_g{G}` (theorem `PqTlsn.Circuit.GcmCheck.gcm_record_eval`) on them and the
+/// record's public layout ([`gcm_record_public`]), its 26 bits output to both parties: `pass`,
+/// gated by it the last inner-plaintext byte, for `l = 3` the first two, and whether a 6-byte
+/// inner plaintext is one `KeyUpdate`. The id names the whole records: the tags enter the
+/// verdict as public constants, which the engines' shape check does not compare.
+pub fn gcm_record_stage(powers: &[Handle], iv: &[Handle], k: usize, generation: u32, first_seq: u64, records: &[Vec<u8>]) -> Result<Stage> {
+    if powers.len() != 1408 + 128 * k || iv.len() != 96 {
+        return Err(MpcError::Protocol("the AES-128-GCM check carries the round keys, the powers of H and the IV"));
+    }
+    let mut b = Builder::new();
+    let kept = b.carried(powers.len());
+    let ivw = b.carried(96);
+    let mut carried = powers.to_vec();
+    carried.extend_from_slice(iv);
+    let mut id: Vec<Vec<u8>> = vec![
+        b"pqtlsn/respcheck/gcm-record".to_vec(),
+        generation.to_be_bytes().to_vec(),
+        first_seq.to_be_bytes().to_vec(),
+        (k as u64).to_be_bytes().to_vec(),
+        (records.len() as u64).to_be_bytes().to_vec(),
+    ];
+    let mut outputs = Vec::with_capacity(records.len());
+    for (i, rec) in records.iter().enumerate() {
+        let (ct, _) = split(rec)?;
+        let (g, program) = gcm_class(k, gcm_blocks(ct.len()))?;
+        let mut x = kept[..1408].to_vec();
+        x.extend_from_slice(&ivw);
+        x.extend_from_slice(&kept[1408..]);
+        x.extend(gcm_record_public(k, g, first_seq + i as u64, rec)?);
+        outputs.push(Output { bits: program.prog().instantiate(&mut b, &x), to: vec![0, 1] });
+        id.push((rec.len() as u64).to_be_bytes().to_vec());
+        id.push(rec.clone());
+    }
+    let id = sha3_256_parts(&id.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    Ok(Stage { id, circuit: b.finish(), carried, outputs, keep: vec![] })
+}
+
+/// AES-128-GCM, one segment: `records` at sequence numbers from `first_seq` of generation
+/// `generation`, under the carried server `key ‖ iv` (224 handles), each record's verdict. The key
+/// stage for the segment's count of powers ([`gcm_powers`]) runs once per generation (`keys`).
+pub fn gcm_check_segment<E: Engine>(
+    e: &mut E,
+    key_iv: &[Handle],
+    keys: &mut GcmKeys,
+    records: &[Vec<u8>],
+    generation: u32,
+    first_seq: u64,
+) -> Result<Vec<Verdict>> {
+    if e.party().n() != 2 {
+        return Err(MpcError::Protocol("the response check is two-party"));
+    }
+    if key_iv.len() != 224 {
+        return Err(MpcError::Protocol("the AES-128-GCM check carries the server key and IV"));
+    }
+    let ms: Vec<usize> = records.iter().map(|r| split(r).map(|(ct, _)| gcm_blocks(ct.len()))).collect::<Result<_>>()?;
+    let k = gcm_powers(&ms)?;
+    let powers = match keys.0.iter().find(|(kk, _)| *kk == k) {
+        Some((_, h)) => h.clone(),
+        None => {
+            let h = e.run(&gcm_key_stage(&key_iv[..128], generation, k)?, &[])?.kept;
+            keys.0.push((k, h.clone()));
+            h
+        }
+    };
+    let out = e.run(&gcm_record_stage(&powers, &key_iv[128..], k, generation, first_seq, records)?, &[])?;
+    out.outputs
+        .iter()
+        .map(|o| {
+            let v = o.as_ref().ok_or(MpcError::Protocol("a verdict"))?;
+            if v.len() != 26 {
+                return Err(MpcError::Malformed("a verdict"));
+            }
+            let al = from_bits(&v[9..25]);
+            Ok(Verdict { pass: v[0] == 1, last: from_bits(&v[1..9])[0], alert: [al[0], al[1]], key_update: v[25] == 1 })
+        })
+        .collect()
+}
+
 /// What the check costs a session whose response has inner plaintexts of `inner` bytes, record
 /// by record (a checked session's preprocessing is made for
 /// [`pqtlsn_wire::records::EXPECTED_RESPONSE`] per request; a response with more or longer records
 /// makes the rest of its material on demand, and so does a server `KeyUpdate` the check follows:
 /// no server measured sends one, so no session's preprocessing is made for the
 /// [`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`] it may follow, which the fee prices and the
-/// seat books instead): every stage it evaluates, the server-key stage and each segment's
-/// ([`segments`]), built on placeholder handles and challenges (the gate count moves slightly with
-/// the challenges' constant bits), and the number of `F_p` products of its ladders and commitments
-/// (each takes 130 authenticated bits of OT).
+/// seat books instead): every stage it evaluates under `suite`, the server-key stage and each
+/// segment's ([`segments`]), built on placeholder handles (and, under ChaCha20-Poly1305,
+/// challenges: the gate count moves slightly with their constant bits), and the number of `F_p`
+/// products of its ladders and commitments (each takes 130 authenticated bits of OT; none under
+/// AES-128-GCM). Empty for a suite the check refuses.
 #[must_use]
-pub fn sizing(inner: &[usize]) -> (Vec<Stage>, usize) {
+pub fn sizing(suite: CipherSuite, inner: &[usize]) -> (Vec<Stage>, usize) {
     let mut prg = pqtlsn_crypto::rng::Prg::new(&[0x5a; 32], 0);
     let records: Vec<Vec<u8>> = inner
         .iter()
@@ -769,7 +970,21 @@ pub fn sizing(inner: &[usize]) -> (Vec<Stage>, usize) {
         })
         .collect();
     let parsed: Vec<(&[u8], &[u8])> = records.iter().map(|r| split(r).expect("a sizing record")).collect();
-    let mut stages = vec![server_keys_stage(&[0; 256], 0).expect("256 handles")];
+    let Ok(server_keys) = server_keys_stage(suite, &[0; 256], 0) else { return (Vec::new(), 0) };
+    let mut stages = vec![server_keys];
+    if suite == CipherSuite::Aes128GcmSha256 {
+        let mut keyed: Vec<usize> = Vec::new();
+        for seg in segments(&records) {
+            let ms: Vec<usize> = parsed[seg.clone()].iter().map(|(ct, _)| gcm_blocks(ct.len())).collect();
+            let Ok(k) = gcm_powers(&ms) else { continue };
+            if !keyed.contains(&k) {
+                keyed.push(k);
+                stages.push(gcm_key_stage(&[0; 128], 0, k).expect("128 handles"));
+            }
+            stages.push(gcm_record_stage(&vec![0; 1408 + 128 * k], &[0; 96], k, 0, seg.start as u64, &records[seg]).expect("sized records"));
+        }
+        return (stages, 0);
+    }
     for seg in segments(&records) {
         let cts: Vec<&[u8]> = parsed[seg.clone()].iter().map(|(ct, _)| *ct).collect();
         let tags: Vec<&[u8]> = parsed[seg.clone()].iter().map(|(_, t)| *t).collect();
@@ -1015,7 +1230,9 @@ mod tests {
         for (alert, closes) in [([1u8, 0u8], true), ([2, 0], true), ([1, 1], false), ([2, 40], false)] {
             let data = k.seal(0, 23, b"x").unwrap().encode();
             let last = k.seal(1, 21, &alert).unwrap().encode();
-            let opened = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()]).unwrap();
+            let opened = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()], pqtlsn_wire::table::Check::Off).unwrap();
+            // Under the check the receipt reads by the rule: an alert other than close_notify stops it.
+            let checked = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()], pqtlsn_wire::table::Check::TagsAndClose);
             let rule = commit_rule(
                 &[data, last],
                 &[Verdict { pass: true, last: 23, alert: [0, 0], key_update: false }, Verdict { pass: true, last: 21, alert, key_update: false }],
@@ -1023,6 +1240,7 @@ mod tests {
                 NONE,
             );
             assert_eq!((opened.close_notify, rule.is_ok()), (closes, closes), "{alert:?}");
+            assert_eq!(checked.map(|o| o.close_notify).ok(), closes.then_some(true), "{alert:?}");
         }
     }
 
@@ -1631,7 +1849,7 @@ mod cost {
             b.finish().ands
         };
         let key_block = key_blocks_stage(&vec![0; 352], 0, 0, &[&[0u8; 331]]).circuit.ands;
-        let server_keys = server_keys_stage(&vec![0; 256], 0).unwrap().circuit.ands;
+        let server_keys = server_keys_stage(CipherSuite::ChaCha20Poly1305Sha256, &vec![0; 256], 0).unwrap().circuit.ands;
         // resp_record: six shares, r (carried), s, then the tag (constant) and two challenges.
         let record = {
             let mut b = Builder::new();

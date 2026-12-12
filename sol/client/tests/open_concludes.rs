@@ -9,7 +9,9 @@
 //! it (`pqtlsn_mpc::respcheck::Verdict`: the tag under the key of its generation at its sequence
 //! number there, the last inner-plaintext byte, a 3-byte alert's description, whether it is one
 //! `KeyUpdate`), moving to the server's next secret exactly where the rule says, so a prefix the
-//! rule admits never faults, and a stream it refuses faults with the rule's own code.
+//! rule admits never faults, and a stream it refuses faults with the rule's own code. The check
+//! reads both suites the program opens (`table::Rule::CheckProfile`): the Poly1305 tag under
+//! ChaCha20-Poly1305, the GHASH tag under AES-128-GCM; every property here holds under each.
 
 use pqtlsn_crypto::{aead, tls13};
 use pqtlsn_crypto::{kdf::HashAlg, sha2};
@@ -18,6 +20,15 @@ use pqtlsn_sol_client::canned::{self, Suite};
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_program::open::{fault, OpenState, Outcome, Progress, Put, Readers};
 use pqtlsn_sol_wire::account::request::{CHECK_CLOSE, CHECK_TAGS, SUITE_AES_128_GCM, SUITE_CHACHA20_POLY1305};
+
+/// The suites the response check reads (`table::Rule::CheckProfile`), each with the byte `Commit`
+/// writes for it (`account::request::SUITE`).
+const CHECKED_SUITES: [(Suite, u8); 2] = [(Suite::ChaCha20Poly1305Sha256, SUITE_CHACHA20_POLY1305), (Suite::Aes128GcmSha256, SUITE_AES_128_GCM)];
+
+/// The byte `Commit` writes for `suite`.
+fn suite_byte(suite: Suite) -> u8 {
+    CHECKED_SUITES.iter().find(|(s, _)| *s == suite).expect("a suite the check reads").1
+}
 use pqtlsn_wire::check::{self as commit_rule, CLOSED};
 use pqtlsn_wire::records::{tile, MAX_PAYLOAD};
 
@@ -155,15 +166,16 @@ pub(crate) fn records(rng: &mut Rng, sats: &[u8; 32], suite: Suite) -> Vec<Vec<u
 /// (`check::MAX_FOLLOWED_KEY_UPDATES`) come up: 2 to 13 records, each a lone `KeyUpdate` (any
 /// `request_update`, the valid two most often) with a chance of two in five, after which the server
 /// moves to its next secret three times in four (TLS) or stays; otherwise a piece of the answer, a
-/// ticket, a `close_notify` or a record under another key. ChaCha20-Poly1305, as the check reads.
-fn updating_records(rng: &mut Rng, sats: &[u8; 32]) -> Vec<Vec<u8>> {
+/// ticket, a `close_notify` or a record under another key. Every record sealed under `suite`.
+fn updating_records(rng: &mut Rng, sats: &[u8; 32], suite: Suite) -> Vec<Vec<u8>> {
+    let seal = |secret: &[u8], seq, content: &[u8], ctype| canned::seal_with(suite, secret, seq, content, ctype, 0);
     let resp = http("{\"data\":{\"price\":42}}");
     let (mut secret, mut seq, mut at) = (sats.to_vec(), 0u64, 0usize);
     let mut out = Vec::new();
     for _ in 0..2 + rng.below(12) {
         let rec = match rng.below(10) {
             0..=3 => {
-                let r = canned::seal(&secret, seq, &[24, 0, 0, 1, [0, 1, 0, 1, 2][rng.below(5) as usize]], 22, 0);
+                let r = seal(&secret, seq, &[24, 0, 0, 1, [0, 1, 0, 1, 2][rng.below(5) as usize]], 22);
                 if rng.below(4) != 0 {
                     secret = pqtlsn_crypto::kdf::hkdf_expand_label(HashAlg::Sha256, &secret, "traffic upd", &[], 32);
                     seq = 0;
@@ -177,11 +189,11 @@ fn updating_records(rng: &mut Rng, sats: &[u8; 32]) -> Vec<Vec<u8>> {
                 let take = (1 + rng.below(30) as usize).min(resp.len() - at.min(resp.len())).max(1);
                 let piece = if at < resp.len() { resp[at..at + take].to_vec() } else { b"x".to_vec() };
                 at = (at + take).min(resp.len());
-                canned::seal(&secret, seq, &piece, 23, 0)
+                seal(&secret, seq, &piece, 23)
             }
-            8 => canned::seal(&secret, seq, &canned::ticket(rng.next() as u8), 22, 0),
-            _ if rng.below(2) == 0 => canned::seal(&secret, seq, &[1, 0], 21, 0),
-            _ => canned::seal(&rng.vec(32), seq, b"elsewhere", 23, 0),
+            8 => seal(&secret, seq, &canned::ticket(rng.next() as u8), 22),
+            _ if rng.below(2) == 0 => seal(&secret, seq, &[1, 0], 21),
+            _ => seal(&rng.vec(32), seq, b"elsewhere", 23),
         };
         seq += 1;
         out.push(rec);
@@ -269,30 +281,40 @@ fn next(secret: &[u8; 32]) -> [u8; 32] {
     pqtlsn_crypto::kdf::hkdf_expand_label(HashAlg::Sha256, secret, "traffic upd", &[], 32).try_into().unwrap()
 }
 
-/// Each record as the response check reads it (`respcheck::check`): from `SATS_0`, each record
-/// under its generation's key at its sequence number there, moving to the next secret where the
-/// commit rule says (`check::updates`); and the secret the check ends on.
-fn check_view(recs: &[Vec<u8>], sats: &[u8; 32]) -> (Vec<View>, [u8; 32]) {
-    let keys = |s: &[u8; 32]| {
-        let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, s, 32);
-        (<[u8; 32]>::try_from(key).unwrap(), iv)
+/// One record as the response check reads it (`respcheck`'s verdict for one record): under
+/// `suite`'s write key and IV of the server traffic secret `secret` (`tls13::traffic_keys` of 32
+/// bytes for ChaCha20-Poly1305, 16 for AES-128-GCM) at sequence number `seq`, its header the
+/// associated data. The native model of the computation, from `pqtlsn-crypto`'s AEADs (not the
+/// program's): the one function a test swaps for the verdict bits the emitted programs compute.
+fn checked_record(suite: Suite, secret: &[u8; 32], seq: u64, rec: &[u8]) -> View {
+    let alg = match suite {
+        Suite::ChaCha20Poly1305Sha256 => aead::AeadAlg::ChaCha20Poly1305,
+        Suite::Aes128GcmSha256 => aead::AeadAlg::Aes128Gcm,
+        Suite::Aes256GcmSha384 => panic!("the check reads no SHA-384 suite"),
     };
+    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, secret, alg.key_len());
+    match aead::open(alg, &key, &tls13::record_nonce(&iv, seq), &rec[..5], &rec[5..]) {
+        Some(inner) => {
+            let last = *inner.last().unwrap();
+            (true, last, last == 21 && inner.len() == 3 && inner[1] == 0, commit_rule::key_update(&inner))
+        }
+        None => (false, 0, false, false),
+    }
+}
+
+/// Each record as the response check reads it (`respcheck::check`) under `suite`: from `SATS_0`,
+/// each record under its generation's key at its sequence number there ([`checked_record`]),
+/// moving to the next secret where the commit rule says (`check::updates`); and the secret the
+/// check ends on.
+fn check_view(suite: Suite, recs: &[Vec<u8>], sats: &[u8; 32]) -> (Vec<View>, [u8; 32]) {
     let mut secret = *sats;
-    let (mut key, mut iv) = keys(&secret);
     let (mut seq, mut rule) = (0u64, 0u32);
     let mut out = Vec::with_capacity(recs.len());
     for (i, r) in recs.iter().enumerate() {
-        let v = match aead::chacha20_poly1305_open(&key, &tls13::record_nonce(&iv, seq), &r[..5], &r[5..]) {
-            Some(inner) => {
-                let last = *inner.last().unwrap();
-                (true, last, last == 21 && inner.len() == 3 && inner[1] == 0, commit_rule::key_update(&inner))
-            }
-            None => (false, 0, false, false),
-        };
+        let v = checked_record(suite, &secret, seq, r);
         rule = commit_rule::step(rule, i as u32, v.0, v.1, v.2, v.3);
         if commit_rule::updates(rule) {
             secret = next(&secret);
-            (key, iv) = keys(&secret);
             seq = 0;
         } else {
             seq += 1;
@@ -302,9 +324,9 @@ fn check_view(recs: &[Vec<u8>], sats: &[u8; 32]) -> (Vec<View>, [u8; 32]) {
     (out, secret)
 }
 
-/// Open `recs` (released under `sats`) to the end under `check`; also the secret the opening ends
-/// on (moved by every `KeyUpdate` it followed).
-fn open_all(recs: &[Vec<u8>], sats: &[u8; 32], check: u8) -> (Outcome, [u8; 32]) {
+/// Open `recs` (a session under `suite`, released under `sats`) to the end under `check`; also the
+/// secret the opening ends on (moved by every `KeyUpdate` it followed).
+fn open_all(suite: Suite, recs: &[Vec<u8>], sats: &[u8; 32], check: u8) -> (Outcome, [u8; 32]) {
     let q = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 1 << 20, false).unwrap();
     let buf: Vec<u8> = recs.concat();
     let n = tile(&buf).unwrap();
@@ -312,7 +334,7 @@ fn open_all(recs: &[Vec<u8>], sats: &[u8; 32], check: u8) -> (Outcome, [u8; 32])
     let queries = [q];
     let (mut ext, mut spec) = ([Extractor::new()], [Extractor::new()]);
     let mut x = Readers { queries: &queries, ext: &mut ext, spec: &mut spec, requests: 1 };
-    assert!(st.reveal(&HostSha, &mut x, sats, SUITE_CHACHA20_POLY1305));
+    assert!(st.reveal(&HostSha, &mut x, sats, suite_byte(suite)));
     loop {
         if let Progress::Done(o) = st.open(&HostSha, &mut x, &buf, n, 4096, check, false, |_| {}).unwrap() {
             return (o, st.secret);
@@ -351,44 +373,58 @@ fn faulted(o: Outcome) -> Option<u32> {
 #[test]
 fn the_chain_judges_committed_records_as_the_check_read_them() {
     let mut rng = Rng(0x5851_f42d_4c95_7f2d);
-    let (mut honest, mut faults, mut followed, mut updated, mut capped) = (0, 0, 0, 0, 0);
-    for case in 0..600 {
+    // Per suite (`CHECKED_SUITES` order): honest commitments, faults, KeyUpdates followed under the
+    // check and without it, streams past the cap.
+    let (mut honest, mut faults, mut followed, mut updated, mut capped) = ([0; 2], [0; 2], [0; 2], [0; 2], [0; 2]);
+    for case in 0..1200 {
         let sats: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
-        // The check reads ChaCha20-Poly1305 records only (`table::Rule::CheckProfile`). Every
-        // eighth case a server that updates its keys often.
-        let recs = if case % 8 == 7 { updating_records(&mut rng, &sats) } else { records(&mut rng, &sats, Suite::ChaCha20Poly1305Sha256) };
+        // The check reads both suites the program opens (`table::Rule::CheckProfile`): eight cases
+        // under one, eight under the other, so each suite meets both checks and the servers that
+        // update their keys often (every eighth case).
+        let at = (case / 8) % 2;
+        let suite = CHECKED_SUITES[at].0;
+        let recs = if case % 8 == 7 { updating_records(&mut rng, &sats, suite) } else { records(&mut rng, &sats, suite) };
         let check = if case % 2 == 0 { CHECK_TAGS } else { CHECK_TAGS | CHECK_CLOSE };
-        let (view, check_secret) = check_view(&recs, &sats);
+        let (view, check_secret) = check_view(suite, &recs, &sats);
         // Streams with a lone KeyUpdate the rule admits past its cap, which it does not follow.
-        capped += usize::from(view.iter().filter(|v| v.0 && v.1 == 22 && v.3).count() > commit_rule::MAX_FOLLOWED_KEY_UPDATES as usize);
+        capped[at] += usize::from(view.iter().filter(|v| v.0 && v.1 == 22 && v.3).count() > commit_rule::MAX_FOLLOWED_KEY_UPDATES as usize);
         // What the honest prover commits is never a fault, whatever else the chain concludes.
         if let Some(k) = honest_prefix(&view, check).filter(|&k| k > 0) {
-            let (o, _) = open_all(&recs[..k], &sats, check);
-            assert!(!matches!(o, Outcome::Faulted(_)), "case {case}: an honest commitment of {k} records faulted: {o:?}");
-            honest += 1;
+            let (o, _) = open_all(suite, &recs[..k], &sats, check);
+            assert!(!matches!(o, Outcome::Faulted(_)), "case {case}, {suite:?}: an honest commitment of {k} records faulted: {o:?}");
+            honest[at] += 1;
         }
         // The whole stream, KeyUpdates and all: the chain's fault is exactly the rule's verdict
         // on the check's view, and the chain ends on the check's key.
         let want = commit_rule::verdict(rule_of(&view), view.len() as u32, check, false);
-        let (o, chain_secret) = open_all(&recs, &sats, check);
-        assert_eq!(chain_secret, check_secret, "case {case}: the chain and the check moved apart");
-        assert_eq!(faulted(o), want, "case {case}: the rule says {want:?} and the chain concluded {o:?}");
-        faults += usize::from(want.is_some());
-        followed += usize::from(check_secret != sats);
+        let (o, chain_secret) = open_all(suite, &recs, &sats, check);
+        assert_eq!(chain_secret, check_secret, "case {case}, {suite:?}: the chain and the check moved apart");
+        assert_eq!(faulted(o), want, "case {case}, {suite:?}: the rule says {want:?} and the chain concluded {o:?}");
+        faults[at] += usize::from(want.is_some());
+        followed[at] += usize::from(check_secret != sats);
         // Without the check the chain follows a KeyUpdate as the framer reads it, and faults nobody.
-        let (o, plain_secret) = open_all(&recs, &sats, 0);
-        assert!(!matches!(o, Outcome::Faulted(_)), "case {case}: a fault without the check");
-        updated += usize::from(plain_secret != sats);
+        let (o, plain_secret) = open_all(suite, &recs, &sats, 0);
+        assert!(!matches!(o, Outcome::Faulted(_)), "case {case}, {suite:?}: a fault without the check");
+        updated[at] += usize::from(plain_secret != sats);
     }
-    assert!(
-        honest > 0 && faults > 0 && followed > 0 && updated > 0 && capped > 0,
-        "honest {honest}, faulted {faults}, KeyUpdates followed under the check {followed}, without it {updated}, past the cap {capped}"
-    );
+    for (at, (suite, _)) in CHECKED_SUITES.iter().enumerate() {
+        assert!(
+            honest[at] > 0 && faults[at] > 0 && followed[at] > 0 && updated[at] > 0 && capped[at] > 0,
+            "{suite:?}: honest {}, faulted {}, KeyUpdates followed under the check {}, without it {}, past the cap {}",
+            honest[at],
+            faults[at],
+            followed[at],
+            updated[at],
+            capped[at]
+        );
+    }
 }
 
-/// A whole response after a genuine server `KeyUpdate`, sealed by `canned` (`secret` advances).
-fn updated_stream(sats: &[u8; 32], close_notify: bool) -> Vec<Vec<u8>> {
+/// A whole response under `suite` after a genuine server `KeyUpdate`, sealed by `canned` (`secret`
+/// advances).
+fn updated_stream(suite: Suite, sats: &[u8; 32], close_notify: bool) -> Vec<Vec<u8>> {
     let mut spec = canned::Spec::new(&http("{\"data\":{\"price\":42}}"));
+    spec.suite = suite;
     spec.record_size = 40;
     spec.key_update_after = Some(1);
     spec.close_notify = close_notify;
@@ -400,37 +436,40 @@ fn updated_stream(sats: &[u8; 32], close_notify: bool) -> Vec<Vec<u8>> {
 /// prover commits them and the chain, moving by the same rule, answers under either check (without
 /// `close_notify`, `CHECK_CLOSE` refuses at the last record, as for any stream). Controls, each
 /// the rule's own code at the record it names: a bit flipped in the record after the update
-/// (BAD_TAG there); the stream cut right after the update (only `CHECK_CLOSE` refuses it).
+/// (BAD_TAG there); the stream cut right after the update (only `CHECK_CLOSE` refuses it). Under
+/// both suites the check reads.
 #[test]
 fn under_the_check_a_server_key_update_alone_in_its_record_is_followed_and_answered() {
     use pqtlsn_wire::check::{BAD_TAG, NO_CLOSE};
     let sats = [7u8; 32];
     let ku = 1;
-    for close in [true, false] {
-        let recs = updated_stream(&sats, close);
-        // Record 0 is the first piece, record 1 the KeyUpdate, record 2 the first under SATS_1.
-        assert_eq!(recs[ku].len(), 27);
-        let (view, after) = check_view(&recs, &sats);
-        assert!(view[ku].3 && view[ku + 1].0, "the check sees the update and passes the record after it");
-        assert_eq!(after, next(&sats));
-        assert!(matches!(open_all(&recs, &sats, 0).0, Outcome::Fulfilled { .. }));
-        for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
-            let (o, at) = open_all(&recs, &sats, check);
-            assert_eq!(at, after, "close_notify {close}, check {check}: the chain moved as the check did");
-            if close || check & CHECK_CLOSE == 0 {
-                assert_eq!(honest_prefix(&view, check), Some(recs.len()));
-                assert!(matches!(o, Outcome::Fulfilled { .. }), "close_notify {close}, check {check}: {o:?}");
-            } else {
-                assert_eq!(honest_prefix(&view, check), None);
-                assert_eq!(o, Outcome::Faulted(NO_CLOSE | (recs.len() as u32 - 1) << 8));
+    for (suite, _) in CHECKED_SUITES {
+        for close in [true, false] {
+            let recs = updated_stream(suite, &sats, close);
+            // Record 0 is the first piece, record 1 the KeyUpdate, record 2 the first under SATS_1.
+            assert_eq!(recs[ku].len(), 27);
+            let (view, after) = check_view(suite, &recs, &sats);
+            assert!(view[ku].3 && view[ku + 1].0, "{suite:?}: the check sees the update and passes the record after it");
+            assert_eq!(after, next(&sats));
+            assert!(matches!(open_all(suite, &recs, &sats, 0).0, Outcome::Fulfilled { .. }));
+            for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+                let (o, at) = open_all(suite, &recs, &sats, check);
+                assert_eq!(at, after, "{suite:?}, close_notify {close}, check {check}: the chain moved as the check did");
+                if close || check & CHECK_CLOSE == 0 {
+                    assert_eq!(honest_prefix(&view, check), Some(recs.len()));
+                    assert!(matches!(o, Outcome::Fulfilled { .. }), "{suite:?}, close_notify {close}, check {check}: {o:?}");
+                } else {
+                    assert_eq!(honest_prefix(&view, check), None);
+                    assert_eq!(o, Outcome::Faulted(NO_CLOSE | (recs.len() as u32 - 1) << 8));
+                }
+                let mut flipped = recs.clone();
+                flipped[ku + 1][7] ^= 1;
+                assert_eq!(honest_prefix(&check_view(suite, &flipped, &sats).0, check), None);
+                assert_eq!(open_all(suite, &flipped, &sats, check).0, Outcome::Faulted(BAD_TAG | (ku as u32 + 1) << 8));
+                let cut = &recs[..ku + 1];
+                let want = (check & CHECK_CLOSE != 0).then_some(NO_CLOSE | (ku as u32) << 8);
+                assert_eq!(faulted(open_all(suite, cut, &sats, check).0), want, "{suite:?}: truncated after the update, check {check}");
             }
-            let mut flipped = recs.clone();
-            flipped[ku + 1][7] ^= 1;
-            assert_eq!(honest_prefix(&check_view(&flipped, &sats).0, check), None);
-            assert_eq!(open_all(&flipped, &sats, check).0, Outcome::Faulted(BAD_TAG | (ku as u32 + 1) << 8));
-            let cut = &recs[..ku + 1];
-            let want = (check & CHECK_CLOSE != 0).then_some(NO_CLOSE | (ku as u32) << 8);
-            assert_eq!(faulted(open_all(cut, &sats, check).0), want, "truncated after the update, check {check}");
         }
     }
 }
@@ -443,54 +482,48 @@ fn under_the_check_a_server_key_update_alone_in_its_record_is_followed_and_answe
 /// record), then records under the old key: the check, not moving, passes them, the honest prover
 /// commits, and the chain, not moving either, faults nobody and takes no answer from records a TLS
 /// client would have refused (`STALE_KEY`, NO_ANSWER); the same records under the next key fail in
-/// the check (no commitment) and fault a prover that commits them.
+/// the check (no commitment) and fault a prover that commits them. Under both suites the check
+/// reads.
 #[test]
 fn a_server_sealing_past_its_key_update_under_the_old_key_faults_nobody_honest() {
     use pqtlsn_wire::check::BAD_TAG;
     let sats = [9u8; 32];
     let body = http("{\"data\":{\"price\":42}}");
     let (a, b) = body.split_at(20);
-    let recs = vec![
-        canned::seal(&sats, 0, a, 23, 0),
-        canned::seal(&sats, 1, &[24, 0, 0, 1, 0], 22, 0),
-        canned::seal(&sats, 2, b, 23, 0),
-        canned::seal(&sats, 3, &[1, 0], 21, 0),
-    ];
-    let (view, _) = check_view(&recs, &sats);
-    for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
-        assert_eq!(honest_prefix(&view, check), None, "the honest prover does not commit");
-        assert_eq!(open_all(&recs, &sats, check).0, Outcome::Faulted(BAD_TAG | 2 << 8), "check {check}");
-    }
-    // The answer whole before the update, the update last: the update itself is no fault.
-    let body_whole = [recs[0].clone(), canned::seal(&sats, 1, b, 23, 0), canned::seal(&sats, 2, &[24, 0, 0, 1, 0], 22, 0)];
-    assert!(matches!(open_all(&body_whole, &sats, CHECK_TAGS).0, Outcome::Fulfilled { .. }));
-    // Without the check the chain follows the update and the record after it fails: nobody's fault.
-    assert!(matches!(open_all(&recs, &sats, 0).0, Outcome::NoAnswer(_)));
+    for (suite, _) in CHECKED_SUITES {
+        let seal = |secret: &[u8; 32], seq, content: &[u8], ctype| canned::seal_with(suite, secret, seq, content, ctype, 0);
+        let recs = vec![seal(&sats, 0, a, 23), seal(&sats, 1, &[24, 0, 0, 1, 0], 22), seal(&sats, 2, b, 23), seal(&sats, 3, &[1, 0], 21)];
+        let (view, _) = check_view(suite, &recs, &sats);
+        for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+            assert_eq!(honest_prefix(&view, check), None, "{suite:?}: the honest prover does not commit");
+            assert_eq!(open_all(suite, &recs, &sats, check).0, Outcome::Faulted(BAD_TAG | 2 << 8), "{suite:?}, check {check}");
+        }
+        // The answer whole before the update, the update last: the update itself is no fault.
+        let body_whole = [recs[0].clone(), seal(&sats, 1, b, 23), seal(&sats, 2, &[24, 0, 0, 1, 0], 22)];
+        assert!(matches!(open_all(suite, &body_whole, &sats, CHECK_TAGS).0, Outcome::Fulfilled { .. }), "{suite:?}");
+        // Without the check the chain follows the update and the record after it fails: nobody's fault.
+        assert!(matches!(open_all(suite, &recs, &sats, 0).0, Outcome::NoAnswer(_)), "{suite:?}");
 
-    // A ticket and a KeyUpdate in one record: not followed by either side.
-    let mut shared = canned::ticket(3);
-    shared.extend_from_slice(&[24, 0, 0, 1, 0]);
-    let stale = vec![
-        canned::seal(&sats, 0, a, 23, 0),
-        canned::seal(&sats, 1, &shared, 22, 0),
-        canned::seal(&sats, 2, b, 23, 0),
-        canned::seal(&sats, 3, &[1, 0], 21, 0),
-    ];
-    let (view, after) = check_view(&stale, &sats);
-    assert!(!view[1].3 && after == sats, "the check does not move");
-    for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
-        assert_eq!(honest_prefix(&view, check), Some(4));
-        let (o, at) = open_all(&stale, &sats, check);
-        assert_eq!((o, at), (Outcome::NoAnswer(0x100 | fault::STALE_KEY), sats), "check {check}");
+        // A ticket and a KeyUpdate in one record: not followed by either side.
+        let mut shared = canned::ticket(3);
+        shared.extend_from_slice(&[24, 0, 0, 1, 0]);
+        let stale = vec![seal(&sats, 0, a, 23), seal(&sats, 1, &shared, 22), seal(&sats, 2, b, 23), seal(&sats, 3, &[1, 0], 21)];
+        let (view, after) = check_view(suite, &stale, &sats);
+        assert!(!view[1].3 && after == sats, "{suite:?}: the check does not move");
+        for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+            assert_eq!(honest_prefix(&view, check), Some(4));
+            let (o, at) = open_all(suite, &stale, &sats, check);
+            assert_eq!((o, at), (Outcome::NoAnswer(0x100 | fault::STALE_KEY), sats), "{suite:?}, check {check}");
+        }
+        let s1 = next(&sats);
+        let moved = vec![stale[0].clone(), stale[1].clone(), seal(&s1, 0, b, 23), seal(&s1, 1, &[1, 0], 21)];
+        let (view, _) = check_view(suite, &moved, &sats);
+        for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+            assert_eq!(honest_prefix(&view, check), None);
+            assert_eq!(open_all(suite, &moved, &sats, check).0, Outcome::Faulted(BAD_TAG | 2 << 8), "{suite:?}");
+        }
+        assert!(matches!(open_all(suite, &moved, &sats, 0).0, Outcome::Fulfilled { .. }), "{suite:?}: without the check the framer follows it");
     }
-    let s1 = next(&sats);
-    let moved = vec![stale[0].clone(), stale[1].clone(), canned::seal(&s1, 0, b, 23, 0), canned::seal(&s1, 1, &[1, 0], 21, 0)];
-    let (view, _) = check_view(&moved, &sats);
-    for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
-        assert_eq!(honest_prefix(&view, check), None);
-        assert_eq!(open_all(&moved, &sats, check).0, Outcome::Faulted(BAD_TAG | 2 << 8));
-    }
-    assert!(matches!(open_all(&moved, &sats, 0).0, Outcome::Fulfilled { .. }), "without the check the framer follows it");
 }
 
 /// Review W4 F1, the cap: a server that sends three lone `KeyUpdate`s, each between pieces of its
@@ -506,59 +539,63 @@ fn a_server_sealing_past_its_key_update_under_the_old_key_faults_nobody_honest()
 ///   third update either, takes no answer from records a TLS client would have read under the next
 ///   key: `STALE_KEY`, NO_ANSWER, nobody FAULTED. An honest prover is never faulted by the cap.
 ///
-/// The control: two updates, as TLS specifies, followed and answered.
+/// The control: two updates, as TLS specifies, followed and answered. Under both suites the check
+/// reads.
 #[test]
 fn a_third_server_key_update_is_not_followed_and_faults_only_a_knowing_commitment() {
     use pqtlsn_wire::check::{BAD_TAG, MAX_FOLLOWED_KEY_UPDATES};
     assert_eq!(MAX_FOLLOWED_KEY_UPDATES, 2);
     let sats = [0x33u8; 32];
     let body = http("{\"data\":{\"price\":42}}");
-    // The answer in `updates + 1` pieces under SATS_0, SATS_1, ..., a lone KeyUpdate between each
-    // two; with `stale` the last piece and the close_notify stay under the generation before the
-    // last update, numbered on.
-    let stream = |updates: usize, stale: bool| {
-        let mut secret = sats;
-        let mut out = Vec::new();
-        let n = updates + 1;
-        let pieces: Vec<&[u8]> = (0..n).map(|i| &body[body.len() * i / n..body.len() * (i + 1) / n]).collect();
-        for (i, p) in pieces.iter().enumerate() {
-            if i > 0 {
-                out.push(canned::seal(&secret, 1, &[24, 0, 0, 1, 0], 22, 0));
-                if !(stale && i == updates) {
-                    secret = next(&secret);
+    for (suite, _) in CHECKED_SUITES {
+        let seal = |secret: &[u8; 32], seq, content: &[u8], ctype| canned::seal_with(suite, secret, seq, content, ctype, 0);
+        // The answer in `updates + 1` pieces under SATS_0, SATS_1, ..., a lone KeyUpdate between each
+        // two; with `stale` the last piece and the close_notify stay under the generation before the
+        // last update, numbered on.
+        let stream = |updates: usize, stale: bool| {
+            let mut secret = sats;
+            let mut out = Vec::new();
+            let n = updates + 1;
+            let pieces: Vec<&[u8]> = (0..n).map(|i| &body[body.len() * i / n..body.len() * (i + 1) / n]).collect();
+            for (i, p) in pieces.iter().enumerate() {
+                if i > 0 {
+                    out.push(seal(&secret, 1, &[24, 0, 0, 1, 0], 22));
+                    if !(stale && i == updates) {
+                        secret = next(&secret);
+                    }
                 }
+                let seq = if stale && i == updates { 2 } else { 0 };
+                out.push(seal(&secret, seq, p, 23));
             }
-            let seq = if stale && i == updates { 2 } else { 0 };
-            out.push(canned::seal(&secret, seq, p, 23, 0));
+            let seq = if stale { 3 } else { 1 };
+            out.push(seal(&secret, seq, &[1, 0], 21));
+            out
+        };
+        let s2 = next(&next(&sats));
+        for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+            // Two updates: followed both times, answered.
+            let two = stream(2, false);
+            let (view, after) = check_view(suite, &two, &sats);
+            assert_eq!((honest_prefix(&view, check), after), (Some(two.len()), s2));
+            let (o, at) = open_all(suite, &two, &sats, check);
+            assert!(matches!(o, Outcome::Fulfilled { .. }) && at == s2, "{suite:?}: two updates, check {check}: {o:?}");
+            // Three, as TLS specifies: record 6 (the piece after the third update) fails.
+            let three = stream(3, false);
+            let (view, after) = check_view(suite, &three, &sats);
+            assert!(view[5].3 && !view[6].0, "{suite:?}: the check sees the third update and fails the record after it");
+            assert_eq!((honest_prefix(&view, check), after), (None, s2), "{suite:?}: the honest prover commits nothing");
+            let (o, at) = open_all(suite, &three, &sats, check);
+            assert_eq!((o, at), (Outcome::Faulted(BAD_TAG | 6 << 8), s2), "{suite:?}: a knowing commitment, check {check}");
+            // Three, the server staying on SATS_2 after the third: committed, nobody's fault.
+            let stale = stream(3, true);
+            let (view, after) = check_view(suite, &stale, &sats);
+            assert_eq!((honest_prefix(&view, check), after), (Some(stale.len()), s2));
+            let (o, at) = open_all(suite, &stale, &sats, check);
+            assert_eq!((o, at), (Outcome::NoAnswer(0x100 | fault::STALE_KEY), s2), "{suite:?}, check {check}");
         }
-        let seq = if stale { 3 } else { 1 };
-        out.push(canned::seal(&secret, seq, &[1, 0], 21, 0));
-        out
-    };
-    let s2 = next(&next(&sats));
-    for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
-        // Two updates: followed both times, answered.
-        let two = stream(2, false);
-        let (view, after) = check_view(&two, &sats);
-        assert_eq!((honest_prefix(&view, check), after), (Some(two.len()), s2));
-        let (o, at) = open_all(&two, &sats, check);
-        assert!(matches!(o, Outcome::Fulfilled { .. }) && at == s2, "two updates, check {check}: {o:?}");
-        // Three, as TLS specifies: record 6 (the piece after the third update) fails.
-        let three = stream(3, false);
-        let (view, after) = check_view(&three, &sats);
-        assert!(view[5].3 && !view[6].0, "the check sees the third update and fails the record after it");
-        assert_eq!((honest_prefix(&view, check), after), (None, s2), "the honest prover commits nothing");
-        let (o, at) = open_all(&three, &sats, check);
-        assert_eq!((o, at), (Outcome::Faulted(BAD_TAG | 6 << 8), s2), "a knowing commitment, check {check}");
-        // Three, the server staying on SATS_2 after the third: committed, nobody's fault.
-        let stale = stream(3, true);
-        let (view, after) = check_view(&stale, &sats);
-        assert_eq!((honest_prefix(&view, check), after), (Some(stale.len()), s2));
-        let (o, at) = open_all(&stale, &sats, check);
-        assert_eq!((o, at), (Outcome::NoAnswer(0x100 | fault::STALE_KEY), s2), "check {check}");
+        // Without the check the chain follows every update as the framer reads it: the TLS stream answers.
+        assert!(matches!(open_all(suite, &stream(3, false), &sats, 0).0, Outcome::Fulfilled { .. }), "{suite:?}");
     }
-    // Without the check the chain follows every update as the framer reads it: the TLS stream answers.
-    assert!(matches!(open_all(&stream(3, false), &sats, 0).0, Outcome::Fulfilled { .. }));
 }
 
 /// A forged "KeyUpdate": a record that is not exactly the message (the message and one more byte;
@@ -566,7 +603,8 @@ fn a_third_server_key_update_is_not_followed_and_faults_only_a_knowing_commitmen
 /// if it were one. The rule does not move (the check opens 0 for it): the record after it fails in
 /// the check, the honest prover commits nothing, and a prover that commits is FAULTED by the rule
 /// at the first record it refuses (the padded one at itself, the others at the next record). The
-/// control: the lone message in the same place is followed and answered.
+/// control: the lone message in the same place is followed and answered. Under both suites the
+/// check reads.
 #[test]
 fn a_forged_key_update_moves_neither_side_and_faults_only_a_knowing_commitment() {
     use pqtlsn_wire::check::{BAD_TAG, PADDED};
@@ -574,30 +612,32 @@ fn a_forged_key_update_moves_neither_side_and_faults_only_a_knowing_commitment()
     let s1 = next(&sats);
     let body = http("{\"data\":{\"price\":42}}");
     let (a, b) = body.split_at(20);
-    let stream = |content: &[u8], padding: usize| {
-        vec![
-            canned::seal(&sats, 0, a, 23, 0),
-            canned::seal(&sats, 1, content, 22, padding),
-            canned::seal(&s1, 0, b, 23, 0),
-            canned::seal(&s1, 1, &[1, 0], 21, 0),
-        ]
-    };
-    let control = stream(&[24, 0, 0, 1, 1], 0);
-    let (view, _) = check_view(&control, &sats);
-    assert_eq!(honest_prefix(&view, CHECK_TAGS | CHECK_CLOSE), Some(4));
-    assert!(matches!(open_all(&control, &sats, CHECK_TAGS | CHECK_CLOSE).0, Outcome::Fulfilled { .. }));
-    for (what, content, padding, want) in [
-        ("the message and one more byte", &[24u8, 0, 0, 1, 0, 0x41][..], 0, BAD_TAG | 2 << 8),
-        ("the message padded", &[24, 0, 0, 1, 0][..], 1, PADDED | 1 << 8),
-        ("request_update 2", &[24, 0, 0, 1, 2][..], 0, BAD_TAG | 2 << 8),
-    ] {
-        let recs = stream(content, padding);
-        let (view, after) = check_view(&recs, &sats);
-        assert!(!view[1].3 && after == sats, "{what}: the check does not move");
-        for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
-            assert_eq!(honest_prefix(&view, check), None, "{what}");
-            let (o, at) = open_all(&recs, &sats, check);
-            assert_eq!((o, at), (Outcome::Faulted(want), sats), "{what}, check {check}");
+    for (suite, _) in CHECKED_SUITES {
+        let stream = |content: &[u8], padding: usize| {
+            vec![
+                canned::seal_with(suite, &sats, 0, a, 23, 0),
+                canned::seal_with(suite, &sats, 1, content, 22, padding),
+                canned::seal_with(suite, &s1, 0, b, 23, 0),
+                canned::seal_with(suite, &s1, 1, &[1, 0], 21, 0),
+            ]
+        };
+        let control = stream(&[24, 0, 0, 1, 1], 0);
+        let (view, _) = check_view(suite, &control, &sats);
+        assert_eq!(honest_prefix(&view, CHECK_TAGS | CHECK_CLOSE), Some(4));
+        assert!(matches!(open_all(suite, &control, &sats, CHECK_TAGS | CHECK_CLOSE).0, Outcome::Fulfilled { .. }), "{suite:?}");
+        for (what, content, padding, want) in [
+            ("the message and one more byte", &[24u8, 0, 0, 1, 0, 0x41][..], 0, BAD_TAG | 2 << 8),
+            ("the message padded", &[24, 0, 0, 1, 0][..], 1, PADDED | 1 << 8),
+            ("request_update 2", &[24, 0, 0, 1, 2][..], 0, BAD_TAG | 2 << 8),
+        ] {
+            let recs = stream(content, padding);
+            let (view, after) = check_view(suite, &recs, &sats);
+            assert!(!view[1].3 && after == sats, "{suite:?}, {what}: the check does not move");
+            for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+                assert_eq!(honest_prefix(&view, check), None, "{suite:?}, {what}");
+                let (o, at) = open_all(suite, &recs, &sats, check);
+                assert_eq!((o, at), (Outcome::Faulted(want), sats), "{suite:?}, {what}, check {check}");
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 // DOM helpers for the demo pages. Every node is built with textContent: names in a lockfile, a
 // server's bytes, an address in the URL are all someone else's.
 
+import { slotWords } from "../explorer/rpc.js";
+
 export const $ = (id) => document.getElementById(id);
 
 /** An element: `attrs` may hold class, href, title, id, and any attribute; children are strings,
@@ -64,14 +66,13 @@ export function units(s, decimals = money.decimals) {
 }
 
 export const when = (t) => (t ? new Date(t * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC") : "—");
-export function slotWhen(slot, now) {
-  const s = Number(slot);
-  if (!s) return "—";
-  if (!now) return `slot ${s}`;
-  const dt = Math.round((s - now) * 0.4), a = Math.abs(dt);
-  const span = a < 120 ? `${a} s` : a < 7200 ? `${(a / 60) | 0} min` : a < 172800 ? `${(a / 3600).toFixed(1)} h` : `${(a / 86400).toFixed(1)} days`;
-  return `slot ${s} (≈ ${dt >= 0 ? "in " + span : span + " ago"})`;
-}
+/** The cluster's slot time in ms (`chain.js` `loadSlotTime`, at the page's start: the cluster's
+ *  recent performance samples, else the generated typical one). Until it is read a slot is shown
+ *  as a slot, with no time. */
+export const clock = { slotMs: null };
+
+/** A slot, and how far it is from the slot `now`. */
+export const slotWhen = (slot, now) => slotWords(slot, { now, slotMs: clock.slotMs });
 
 /** The one line every value carries: who vouched for it, and what that means. */
 export function trust(seats, labels = {}) {

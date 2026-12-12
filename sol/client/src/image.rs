@@ -186,11 +186,11 @@ impl Image {
                     self.max_sessions
                 ));
             }
-            if serve.memory_budget_mb.unwrap_or(4096) > self.memory_budget_mb {
+            if serve.memory_budget_mb.unwrap_or(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB) > self.memory_budget_mb {
                 return Err(format!(
                     "deployment {}: serve.memory_budget_mb {} is above the image's {}",
                     id.profile,
-                    serve.memory_budget_mb.unwrap_or(4096),
+                    serve.memory_budget_mb.unwrap_or(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB),
                     self.memory_budget_mb
                 ));
             }

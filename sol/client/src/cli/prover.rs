@@ -38,7 +38,7 @@ pub enum Cmd {
     /// `max_bond` (DREGG base units), `servers` (absent: any), `seats` (names in the profile;
     /// absent: every seat it can reach), `poll_s`. Without that section: the stock floors (69
     /// DREGG a session, 93 under the check, 4.2 a started KiB of template, and the batch,
-    /// response, record and query terms: `pqtlsn_sol_wire::fees`), a bond up to 377.79 DREGG, every seat. A listed seat the profile has no entry for is reached where its
+    /// response, record and query terms: `pqtlsn_sol_wire::fees`), a bond up to 378.84 DREGG, every seat. A listed seat the profile has no entry for is reached where its
     /// attestation record says it answers, if it is an attested seat (an application's keeper names
     /// a listed prover and lists TD seats nobody named): its link key is still the seat account's.
     /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file
@@ -314,6 +314,14 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
     });
     let _relay = super::relay::beside(&ctx, &a.relay, crate::relay::Conflicts { seats: Vec::new(), prover: Some(me) }, out)?;
     let keep = KeepArgs { rounds: a.keep.rounds, every_s: a.keep.every_s.or(Some(cfg.poll_s)) };
+    // A request that opens (or reopens) wakes the next round at once; the poll stays, for the
+    // chores and for whenever the RPC's websocket is not there.
+    let watch = pqtlsn_sol_seat::subscribe::Subscription::program(
+        ctx.chain.rpc(),
+        &ctx.base(),
+        memcmp(&[(rq::STATE, &[rq::OPEN]), (rq::MODE, &[rq::MODE_POOL])]),
+        "the program's open pool requests",
+    );
     let mut p = Prover {
         ctx: &ctx,
         kp,
@@ -330,6 +338,8 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
         alternates: std::collections::VecDeque::new(),
         answer_failed: false,
         warm,
+        watch,
+        woken: None,
     };
     keeper::run(&mut p, &keep, out)
 }
@@ -422,7 +432,15 @@ struct Prover<'a> {
     answer_failed: bool,
     /// The sessions it keeps prepared with its seats (`[prover.warm]`).
     warm: Option<crate::warm::Pool>,
+    /// Its wake-up when a pool request opens or reopens (`programSubscribe`).
+    watch: pqtlsn_sol_seat::subscribe::Subscription,
+    /// When the last wait ended on a notification: wake-ups come at most one a [`WAKE_GAP`].
+    woken: Option<Instant>,
 }
+
+/// The least time between two rounds a notification starts: however many requests open at once
+/// (or however often a hostile requester writes one), the prover's own reads stay paced.
+const WAKE_GAP: Duration = Duration::from_secs(1);
 
 /// The endpoint `prover run` keeps open for seats in browser tabs, and where its registration is
 /// kept for its operator to publish.
@@ -644,12 +662,17 @@ impl Prover<'_> {
     /// The program's requests in `filters` (getProgramAccounts memcmp filters): discovery only,
     /// each read back before it is acted on.
     fn list(&self, filters: &[(usize, &[u8])]) -> Res<Vec<(Address, Vec<u8>)>> {
-        let f: Vec<Value> = std::iter::once((0, &rq::MAGIC[..]))
-            .chain(filters.iter().copied())
-            .map(|(offset, bytes)| json!({"memcmp": {"offset": offset, "bytes": b58_any(bytes)}}))
-            .collect();
-        self.ctx.chain.program_accounts(&self.ctx.base(), Value::Array(f))
+        self.ctx.chain.program_accounts(&self.ctx.base(), memcmp(filters))
     }
+}
+
+/// The memcmp filters (JSON) of the program's request accounts with `filters` (offset, bytes): the
+/// request magic first. What discovery lists and what its subscription wakes on.
+fn memcmp(filters: &[(usize, &[u8])]) -> Value {
+    std::iter::once((0, &rq::MAGIC[..]))
+        .chain(filters.iter().copied())
+        .map(|(offset, bytes)| json!({"memcmp": {"offset": offset, "bytes": b58_any(bytes)}}))
+        .collect()
 }
 
 /// Bytes as base58 (a memcmp filter's).
@@ -665,6 +688,9 @@ impl Keeper for Prover<'_> {
     /// row of its own ([`Entry::Failed`]) and never hides the chores already found.
     fn wanted(&mut self, out: &Out) -> Res<Vec<Entry>> {
         let mut wanted = Vec::new();
+        for e in self.watch.events() {
+            out.note(e);
+        }
         if let Some(w) = &self.warm {
             for e in w.events() {
                 out.note(e.line());
@@ -823,6 +849,20 @@ impl Keeper for Prover<'_> {
         self.alternates = answers.collect();
         self.answer_failed = false;
         Ok(wanted)
+    }
+
+    /// Until the next poll, or until a pool request opens or reopens (a notification of its
+    /// subscription, the first since the last round included), at most one a [`WAKE_GAP`].
+    fn idle(&mut self, d: Duration, out: &Out) {
+        let end = Instant::now() + d;
+        if let Some(gap) = self.woken.and_then(|t| WAKE_GAP.checked_sub(t.elapsed())) {
+            std::thread::sleep(gap.min(d));
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        self.woken = (self.watch.wait(left) == pqtlsn_sol_seat::subscribe::Woken::Notified).then(Instant::now);
+        if self.woken.is_some() {
+            out.note("a pool request opened or changed: looking now");
+        }
     }
 
     fn instead_of_failed(&mut self) -> Option<Entry> {

@@ -1,5 +1,5 @@
 use super::*;
-use layout::bet as B;
+use layout::payment as P;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_extract::{Seg, TYPE_BOOL};
 
@@ -38,70 +38,55 @@ fn decimals_read_exactly_at_scale_18_or_not_at_all() {
 }
 
 #[test]
-fn each_rule_maps_a_value_to_a_side() {
+fn each_condition_reads_a_value_against_its_target() {
     let n = TYPE_NUMBER;
-    assert_eq!(side(rule::GE, n, b"100", n, b"100"), Some(Side::A));
-    assert_eq!(side(rule::GE, n, b"100", n, b"99.999"), Some(Side::B));
-    assert_eq!(side(rule::GT, n, b"100", n, b"100"), Some(Side::B));
-    assert_eq!(side(rule::GT, n, b"100", n, b"100.000000000000000001"), Some(Side::A));
-    assert_eq!(side(rule::LE, n, b"-1", n, b"-1.0"), Some(Side::A));
-    assert_eq!(side(rule::LT, n, b"-1", n, b"-1.0"), Some(Side::B));
-    // A string holding a number reads as one, under a string strike.
-    assert_eq!(side(rule::GE, TYPE_STRING, b"97000", TYPE_STRING, b"97000.12"), Some(Side::A));
-    // Another kind than the strike's, or a value a decimal rule cannot read, is evidence of nothing.
-    assert_eq!(side(rule::GE, n, b"100", TYPE_STRING, b"100"), None);
-    assert_eq!(side(rule::GE, n, b"100", n, b"1e3"), None);
-    assert_eq!(side(rule::EQ, TYPE_BOOL, b"true", TYPE_BOOL, b"true"), Some(Side::A));
-    assert_eq!(side(rule::EQ, TYPE_BOOL, b"true", TYPE_BOOL, b"false"), Some(Side::B));
-    assert_eq!(side(rule::EQ, TYPE_STRING, b"yes", TYPE_STRING, b"yes "), Some(Side::B));
-    assert_eq!(side(9, n, b"1", n, b"1"), None);
-    assert!(!rule_valid(rule::GE, TYPE_BOOL, b"1"));
-    assert!(!rule_valid(rule::GE, n, b"1e3"));
-    assert!(!rule_valid(0, n, b"1"));
-    assert!(rule_valid(rule::EQ, TYPE_BOOL, b"true"));
+    assert_eq!(meets(condition::GE, n, b"100", n, b"100"), Some(true));
+    assert_eq!(meets(condition::GE, n, b"100", n, b"99.999"), Some(false));
+    assert_eq!(meets(condition::GT, n, b"100", n, b"100"), Some(false));
+    assert_eq!(meets(condition::GT, n, b"100", n, b"100.000000000000000001"), Some(true));
+    assert_eq!(meets(condition::LE, n, b"-1", n, b"-1.0"), Some(true));
+    assert_eq!(meets(condition::LT, n, b"-1", n, b"-1.0"), Some(false));
+    // The weather refund's threshold: 6-hour precipitation above 2.5 mm.
+    assert_eq!(meets(condition::GT, n, b"2.5", n, b"3.3"), Some(true));
+    assert_eq!(meets(condition::GT, n, b"2.5", n, b"2.5"), Some(false));
+    // A string holding a number reads as one, under a string kind.
+    assert_eq!(meets(condition::GE, TYPE_STRING, b"97000", TYPE_STRING, b"97000.12"), Some(true));
+    // Another kind than the payment's (the weather API's `null` for no rain reported), or a value a
+    // decimal condition cannot read, is evidence of nothing.
+    assert_eq!(meets(condition::GT, n, b"2.5", pqtlsn_sol_extract::TYPE_NULL, b"null"), None);
+    assert_eq!(meets(condition::GE, n, b"100", TYPE_STRING, b"100"), None);
+    assert_eq!(meets(condition::GE, n, b"100", n, b"1e3"), None);
+    // The release bounty: a version published and not yanked.
+    assert_eq!(meets(condition::EQ, TYPE_BOOL, b"false", TYPE_BOOL, b"false"), Some(true));
+    assert_eq!(meets(condition::EQ, TYPE_BOOL, b"false", TYPE_BOOL, b"true"), Some(false));
+    assert_eq!(meets(condition::EQ, TYPE_STRING, b"yes", TYPE_STRING, b"yes "), Some(false));
+    assert_eq!(meets(9, n, b"1", n, b"1"), None);
+    assert!(!condition_valid(condition::GE, TYPE_BOOL, b"1"));
+    assert!(!condition_valid(condition::GE, n, b"1e3"));
+    assert!(!condition_valid(0, n, b"1"));
+    assert!(condition_valid(condition::EQ, TYPE_BOOL, b"false"));
 }
 
 /// Neutral seat `k` (0-based) as a bit.
 const fn nb(k: u16) -> u16 {
-    1 << (2 + k)
+    1 << (1 + k)
 }
-const O_A: u16 = 1 << SEAT_B; // in for_a: B's own seat says A
-const O_B: u16 = 1 << SEAT_A; // in for_b: A's own seat says B
+const OWN: u16 = 1 << PAYER_SEAT;
 
 #[test]
-fn every_row_of_the_settlement_table() {
-    let o = |fa, fb, q| {
-        let o = outcome(fa, fb, 0, 0, q);
-        (o.row, o.winner)
-    };
-    // Row 1: the opponent's own seat outranks any neutral seats.
-    assert_eq!(o(O_A, 0, 1), (1, Winner::A));
-    assert_eq!(o(O_A, nb(0) | nb(1) | nb(2), 2), (1, Winner::A));
-    assert_eq!(o(0, O_B, 1), (1, Winner::B));
-    assert_eq!(o(nb(0) | nb(7), O_B, 1), (1, Winner::B));
-    // Row 2: each opponent's seat for the other side: contested.
-    assert_eq!(o(O_A, O_B, 1), (2, Winner::Refund));
-    assert_eq!(o(O_A | nb(0), O_B, 1), (2, Winner::Refund));
-    // Row 3: q neutral seats, none against.
-    assert_eq!(o(nb(0), 0, 1), (3, Winner::A));
-    assert_eq!(o(0, nb(3) | nb(5), 2), (3, Winner::B));
-    // Row 4: neutral seats on both sides.
-    assert_eq!(o(nb(0) | nb(1), nb(2), 1), (4, Winner::Refund));
-    // Row 5: fewer than q.
-    assert_eq!(o(nb(0), 0, 2), (5, Winner::Refund));
-    assert_eq!(o(0, nb(0) | nb(1), 3), (5, Winner::Refund));
-    // Row 6: nothing.
-    assert_eq!(o(0, 0, 1), (6, Winner::Refund));
-    // Attested neutral seats count as neutral seats, each machine once (`take` keeps machines).
-    let w = |fa, fb, aa, ab, q| {
-        let o = outcome(fa, fb, aa, ab, q);
-        (o.row, o.winner)
-    };
-    assert_eq!(w(0, 0, 2, 0, 2), (3, Winner::A), "two attested seats for A");
-    assert_eq!(w(nb(0), 0, 1, 0, 2), (3, Winner::A), "a listed and an attested seat");
-    assert_eq!(w(0, 0, 1, 0, 2), (5, Winner::Refund));
-    assert_eq!(w(0, 0, 2, 1, 1), (4, Winner::Refund), "an attested seat against");
-    assert_eq!(w(O_A, 0, 0, 3, 1), (1, Winner::A), "the opponent's own seat still outranks them");
+fn a_release_takes_the_payers_seat_or_q_neutral_seats() {
+    // Row 1: the payer's own seat, whatever q.
+    assert_eq!(released(OWN, 0, 3), Some(row::PAYER_SEAT));
+    assert_eq!(released(OWN | nb(0), 0, 1), Some(row::PAYER_SEAT));
+    // Row 2: q neutral seats, listed and attested, each once.
+    assert_eq!(released(nb(0), 0, 1), Some(row::NEUTRAL));
+    assert_eq!(released(nb(3) | nb(7), 0, 2), Some(row::NEUTRAL));
+    assert_eq!(released(nb(0), 1, 2), Some(row::NEUTRAL), "a listed and an attested seat");
+    assert_eq!(released(0, 2, 2), Some(row::NEUTRAL), "two attested machines");
+    // Fewer than q: nothing yet (a refund once the deadline has passed).
+    assert_eq!(released(nb(0), 0, 2), None);
+    assert_eq!(released(0, 1, 2), None);
+    assert_eq!(released(0, 0, 1), None);
 }
 
 fn query() -> [u8; rq::QUERY_SIZE] {
@@ -110,22 +95,22 @@ fn query() -> [u8; rq::QUERY_SIZE] {
 
 fn propose<'a>(keys: &'a [u8], q: &'a [u8]) -> Propose<'a> {
     Propose {
-        party_b: [0xbb; 32],
+        payee: [0xbb; 32],
         id: 7,
-        stake_a: 1_000,
-        stake_b: 3_000,
+        amount: 1_000,
+        payee_deposit: 3_000,
         not_before: 1_800_000_000,
-        accept_deadline_slot: 100,
-        window_slots: 50,
-        expiry_slot: 1_000,
+        deadline: 1_800_086_400,
+        accept_by: 1_799_990_000,
         max_skew_s: 600,
-        rule: rule::GE,
+        condition: condition::GE,
         q: 1,
         n_neutral: 2,
+        own_seat: true,
         name_only: false,
         keys,
-        strike_kind: TYPE_NUMBER,
-        strike: b"97000",
+        value_kind: TYPE_NUMBER,
+        target: b"97000",
         query_index: 1,
         template: [0x7e; 32],
         name: b"api.example.com",
@@ -151,14 +136,21 @@ fn propose_round_trips_and_refuses_bad_terms() {
     assert_eq!(Propose::parse(&long), None, "a trailing byte");
     let a = [0xaa; 32];
     assert!(p.valid(&a));
-    assert!(!p.valid(&p.party_b), "A and B are one key");
+    assert!(Propose { own_seat: false, ..p }.valid(&a), "the payer's own seat is optional");
+    assert!(Propose { payee_deposit: 0, ..p }.valid(&a), "a pure bounty");
+    assert!(!p.valid(&p.payee), "the payer and the payee are one key");
+    assert!(!Propose { amount: 0, ..p }.valid(&a), "a payment of nothing");
     assert!(!Propose { q: 0, ..p }.valid(&a), "q = 0");
     assert!(!Propose { n_neutral: 0, q: 0, ..p }.valid(&a), "no neutral seat");
     assert!(!Propose { q: 3, ..p }.valid(&a), "q above the neutral seats");
     assert!(!Propose { n_neutral: 9, q: 1, ..p }.valid(&a), "more than eight neutral seats");
+    assert!(!Propose { not_before: p.deadline + 1, ..p }.valid(&a), "a reading window that ends before it starts");
+    assert!(Propose { not_before: p.deadline, ..p }.valid(&a), "a window of one second");
+    assert!(!Propose { accept_by: p.deadline + 1, ..p }.valid(&a), "accepted after the deadline");
+    assert!(!Propose { deadline: u64::MAX, ..p }.valid(&a), "a refund time past the clock's end");
     // A neutral image on a platform: attested seats are any number, so q may exceed the listed
     // seats.
-    let (m, pl) = (M, P);
+    let (m, pl) = (M, P_);
     assert!(Propose { images: &m, platforms: &pl, q: 3, ..p }.valid(&a));
     assert!(Propose { images: &m, platforms: &pl, n_neutral: 0, q: 1, ..p }.valid(&a), "an image on a platform alone");
     assert!(!Propose { images: &m, ..p }.valid(&a), "an image on no platform");
@@ -171,17 +163,15 @@ fn propose_round_trips_and_refuses_bad_terms() {
     let mut mp = [0u8; 64];
     mp[32] = 1;
     let pr = [0x99; 32];
-    let p2 = Propose { images: &mp, platforms: &pl, provers: &pr, ..p };
+    let p2 = Propose { images: &mp, platforms: &pl, provers: &pr, own_seat: false, ..p };
     let n = p2.encode(&mut buf).unwrap();
     assert_eq!(Propose::parse(&buf[..n]), Some(p2), "the neutral lists round-trip");
     assert!(!Propose { keys: &[], ..p }.valid(&a), "no key and not name_only");
     assert!(Propose { keys: &[], name_only: true, ..p }.valid(&a));
-    assert!(!Propose { expiry_slot: 150, ..p }.valid(&a), "no full window after the accept deadline");
-    assert!(!Propose { window_slots: 0, ..p }.valid(&a));
-    assert!(!Propose { strike: b"1e5", ..p }.valid(&a));
+    assert!(!Propose { target: b"1e5", ..p }.valid(&a));
     assert!(!Propose { name: b"", ..p }.valid(&a));
     // A query the base program would refuse in a request, or one whose answer is never of the
-    // strike's kind: no request can ever answer the bet, so it is refused before it takes a stake.
+    // payment's kind: no request can ever release it, so it is refused before it takes the amount.
     let junk: [u8; rq::QUERY_SIZE] = core::array::from_fn(|i| i as u8);
     assert!(!Propose { query: &junk, ..p }.valid(&a), "not a query");
     let mut quote = q;
@@ -190,89 +180,108 @@ fn propose_round_trips_and_refuses_bad_terms() {
     let mut slack = q;
     slack[195] = 1;
     assert!(!Propose { query: &slack, ..p }.valid(&a), "a nonzero unused byte");
-    assert!(!Propose { strike_kind: TYPE_STRING, ..p }.valid(&a), "a number query, a string strike");
+    assert!(!Propose { value_kind: TYPE_STRING, ..p }.valid(&a), "a number query, a string kind");
     let s = Query::json(b"application/json", &[Seg::Key(b"price")], TYPE_STRING, 1 << 16, false).unwrap().encode();
-    assert!(Propose { query: &s, strike_kind: TYPE_STRING, ..p }.valid(&a), "a decimal in a JSON string");
+    assert!(Propose { query: &s, value_kind: TYPE_STRING, ..p }.valid(&a), "a decimal in a JSON string");
+    // The flag bytes are 0 or 1.
+    let n = p.encode(&mut buf).unwrap();
+    let mut bad = buf[..n].to_vec();
+    let flags = 32 + 8 * 6 + 4 + 3;
+    bad[flags] = 2;
+    assert_eq!(Propose::parse(&bad), None, "own_seat 2");
 }
 
-/// The image, the platform and the prover [`bet`]'s neutral side lists.
+/// The image, the platform and the prover [`payment`]'s neutral side lists.
 const M: [u8; 32] = [0x6d; 32];
-const P: [u8; 32] = [0x7d; 32];
+const P_: [u8; 32] = [0x7d; 32];
 const PR: [u8; 32] = [0x99; 32];
 
-/// A bet written by [`Propose::write`] from `p` and its seats, its magic first.
+/// A payment written by [`Propose::write`] from `p` and its seats, its magic first.
 fn written(p: &Propose<'_>, seats: &[[u8; 32]]) -> Vec<u8> {
-    let mut b = vec![0u8; p.bet_len()];
-    b[..8].copy_from_slice(&B::MAGIC);
+    let mut b = vec![0u8; p.payment_len()];
+    b[..8].copy_from_slice(&P::MAGIC);
     p.write(&Keccak256, &[0x9d; 32], &[0xaa; 32], seats, &mut b).unwrap();
     b
 }
 
-/// A bet of two neutral seats and an image on a platform written by [`Propose::write`], ACTIVE.
-fn bet() -> Vec<u8> {
+/// A payment naming the payer's seat, two neutral seats and an image on a platform, ACTIVE.
+fn payment() -> Vec<u8> {
     let (q, keys) = (query(), [0x5a; 32]);
-    let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32], [0xc1; 32]];
-    let mut b = written(&Propose { images: &M, platforms: &P, ..propose(&keys, &q) }, &seats);
-    b[B::STATE] = state::ACTIVE;
+    let seats = [[0xa0; 32], [0xc0; 32], [0xc1; 32]];
+    let mut b = written(&Propose { images: &M, platforms: &P_, ..propose(&keys, &q) }, &seats);
+    b[P::STATE] = state::ACTIVE;
     b
 }
 
-/// A bet is as long as its terms (and, with an image listed, the attested evidence): the typical
-/// bet of one key, a short strike and name and one neutral seat is 632 bytes, and a bet
-/// read from bytes of any other length, or of lists the rules refuse, is no bet.
+/// A payment is as long as its terms (and, with an image listed, the attested evidence): the
+/// typical payment of one key, a short target and name and one neutral seat is 584 bytes, and a
+/// payment read from bytes of any other length, or of lists the rules refuse, is no payment.
 #[test]
-fn a_bet_is_sized_to_its_terms_and_read_back_whole() {
+fn a_payment_is_sized_to_its_terms_and_read_back_whole() {
     let (q, keys) = (query(), [0x5a; 32]);
-    let one = Propose { n_neutral: 1, strike: b"0.04", ..propose(&keys, &q) };
-    let b = written(&one, &[[0xa0; 32], [0xb0; 32], [0xc0; 32]]);
-    assert_eq!(b.len(), B::KEYS + 32 + 4 + 15 + (4 + 32 + Floors::LEN));
-    assert_eq!(b.len(), 632);
-    let k = Bet::read(&b).unwrap();
-    assert_eq!((k.keys(), k.strike(), k.name(), k.query()), (&keys[..], &b"0.04"[..], &b"api.example.com"[..], &q[..]));
-    assert_eq!((k.n_neutral(), k.seat(2), k.attested(Side::A), k.attested_at(Side::A)), (1, Some([0xc0; 32]), &[][..], None));
-    assert_eq!(k.terms().len(), b.len() - B::TERMS, "no image: the terms end the bet");
+    let one = Propose { n_neutral: 1, target: b"0.04", ..propose(&keys, &q) };
+    let b = written(&one, &[[0xa0; 32], [0xc0; 32]]);
+    assert_eq!(b.len(), P::KEYS + 32 + 4 + 15 + (4 + 32 + Floors::LEN));
+    assert_eq!(b.len(), 584);
+    let k = Payment::read(&b).unwrap();
+    assert_eq!((k.keys(), k.target(), k.name(), k.query()), (&keys[..], &b"0.04"[..], &b"api.example.com"[..], &q[..]));
+    assert_eq!((k.n_neutral(), k.seat(0), k.seat(1), k.attested(), k.attested_at()), (1, Some([0xa0; 32]), Some([0xc0; 32]), &[][..], None));
+    assert_eq!(k.terms().len(), b.len() - P::TERMS, "no image: the terms end the payment");
     let mut long = b.clone();
     long.push(0);
-    assert!(Bet::read(&long).is_none() && Bet::read(&b[..b.len() - 1]).is_none(), "a byte more or less");
-    // An image listed: the attested evidence of both sides follows the terms.
-    let with_m = written(&Propose { images: &M, platforms: &P, ..one }, &[[0xa0; 32], [0xb0; 32], [0xc0; 32]]);
-    assert_eq!(with_m.len(), b.len() + 64 + B::ATT_LEN);
-    let k = Bet::read(&with_m).unwrap();
-    assert_eq!(k.attested_at(Side::B), Some(with_m.len() - 32 * MAX_NEUTRAL));
-    assert!(Bet::read(&with_m[..with_m.len() - B::ATT_LEN]).is_none(), "the evidence cut off");
-    // The longest terms Propose takes still make a bet the program can read.
-    let (k4, name, strike) = ([0x5a; 128], [b'n'; MAX_NAME], [b'1'; 20]);
+    assert!(Payment::read(&long).is_none() && Payment::read(&b[..b.len() - 1]).is_none(), "a byte more or less");
+    // No seat of the payer's: index 0 names nothing, and a request through the zero address is
+    // none of its seats.
+    let bare = written(&Propose { own_seat: false, ..one }, &[[0xc0; 32]]);
+    let k = Payment::read(&bare).unwrap();
+    assert_eq!(
+        (k.has_seat(), k.seat(0), k.seat(1), k.seat_index(&[0; 32]), k.seat_index(&[0xc0; 32])),
+        (false, None, Some([0xc0; 32]), None, Some(1))
+    );
+    // An image listed: the attested evidence follows the terms.
+    let with_m = written(&Propose { images: &M, platforms: &P_, ..one }, &[[0xa0; 32], [0xc0; 32]]);
+    assert_eq!(with_m.len(), b.len() + 64 + P::ATT_LEN);
+    let k = Payment::read(&with_m).unwrap();
+    assert_eq!(k.attested_at(), Some(with_m.len() - P::ATT_LEN));
+    assert!(Payment::read(&with_m[..with_m.len() - P::ATT_LEN]).is_none(), "the evidence cut off");
+    // The longest terms Propose takes still make a payment the program can read.
+    let (k4, name, target) = ([0x5a; 128], [b'n'; MAX_NAME], [b'1'; 20]);
     let (ims, pls): (Vec<u8>, Vec<u8>) = ((0..5u8).flat_map(|i| [0x60 + i; 32]).collect(), (0..5u8).flat_map(|i| [0x70 + i; 32]).collect());
-    let big = Propose { keys: &k4, name: &name, strike: &strike, n_neutral: 8, images: &ims, platforms: &pls, ..propose(&keys, &q) };
-    let seats: Vec<[u8; 32]> = (0..10u8).map(|i| [0xa0 + i; 32]).collect();
+    let big = Propose { keys: &k4, name: &name, target: &target, n_neutral: 8, images: &ims, platforms: &pls, ..propose(&keys, &q) };
+    let seats: Vec<[u8; 32]> = (0..9u8).map(|i| [0xa0 + i; 32]).collect();
     let b = written(&big, &seats);
-    assert_eq!(b.len(), B::KEYS + 128 + 20 + MAX_NAME + pqtlsn_sol_wire::accept::MAX_LEN + B::ATT_LEN);
-    assert!(Bet::read(&b).is_some());
+    assert_eq!(b.len(), P::KEYS + 128 + 20 + MAX_NAME + pqtlsn_sol_wire::accept::MAX_LEN + P::ATT_LEN);
+    assert!(Payment::read(&b).is_some());
 }
 
 #[test]
 fn the_terms_hash_covers_every_term_and_nothing_else() {
     let (q, keys) = (query(), [0x5a; 32]);
-    let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32], [0xc1; 32]];
-    let b = written(&Propose { images: &M, platforms: &P, provers: &PR, ..propose(&keys, &q) }, &seats);
-    let th: [u8; 32] = b[B::TERMS_HASH..B::TERMS_HASH + 32].try_into().unwrap();
-    let k = Bet::read(&b).unwrap();
+    let seats = [[0xa0; 32], [0xc0; 32], [0xc1; 32]];
+    let b = written(&Propose { images: &M, platforms: &P_, provers: &PR, ..propose(&keys, &q) }, &seats);
+    let th: [u8; 32] = b[P::TERMS_HASH..P::TERMS_HASH + 32].try_into().unwrap();
+    let k = Payment::read(&b).unwrap();
     assert_eq!(terms_hash(&Keccak256, &k), th);
-    let end = B::TERMS + k.terms().len();
+    let end = P::TERMS + k.terms().len();
     let lists = end - k.neutral().encoded_len();
-    // Every byte of the keys, the strike, the name and the lists, and the fixed terms.
-    let strike = B::KEYS + 32;
+    // Every byte of the keys, the target, the name and the lists, and the fixed terms.
+    let target = P::KEYS + 32;
     // In the lists: a seat, the image, the platform, the floors.
     let (seat_b, image_b, platform_b, floors_b) = (lists + 1 + 33, lists + 1 + 64 + 1 + 2, lists + 2 + 64 + 32 + 1 + 3, lists + 3 + 64 + 64 + 1);
     for at in [
-        B::PARTY_B,
-        B::STAKE_B + 7,
-        B::NOT_BEFORE,
-        B::Q,
-        B::QUERY + 195,
-        B::KEYS,
-        strike,
-        strike + 5 + 3,
+        P::PAYEE,
+        P::AMOUNT + 7,
+        P::PAYEE_DEPOSIT,
+        P::NOT_BEFORE,
+        P::DEADLINE + 2,
+        P::ACCEPT_BY,
+        P::CONDITION,
+        P::Q,
+        P::SEAT + 31,
+        P::QUERY + 195,
+        P::KEYS,
+        target,
+        target + 5 + 3,
         seat_b,
         image_b,
         platform_b,
@@ -281,59 +290,59 @@ fn the_terms_hash_covers_every_term_and_nothing_else() {
     ] {
         let mut c = b.clone();
         c[at] ^= 1;
-        assert_ne!(terms_hash(&Keccak256, &Bet::read(&c).unwrap()), th, "offset {at}");
+        assert_ne!(terms_hash(&Keccak256, &Payment::read(&c).unwrap()), th, "offset {at}");
     }
     let mut c = b.clone();
-    c[B::STATE] = state::WINDOW;
-    c[B::FOR_A] = 4;
-    c[B::N_ATT_A] = 1;
-    c[end + 32 * MAX_NEUTRAL + 7] = 9;
-    assert_eq!(terms_hash(&Keccak256, &Bet::read(&c).unwrap()), th, "the head and the evidence are not terms");
-    assert_eq!((k.seat_index(&[0xb0; 32]), k.seat_index(&[0xc1; 32]), k.seat_index(&[0xc2; 32])), (Some(1), Some(3), None));
-    assert_eq!(k.seat(4), None);
-    assert_eq!((k.neutral().images, k.neutral().platforms, k.neutral().provers), (&M[..], &P[..], &PR[..]));
-    assert_eq!(b[B::ROW], 0xff);
+    c[P::STATE] = state::RELEASED;
+    c[P::EVIDENCE] = 4;
+    c[P::N_ATT] = 1;
+    c[P::ROW] = 1;
+    c[end + 7] = 9;
+    assert_eq!(terms_hash(&Keccak256, &Payment::read(&c).unwrap()), th, "the head and the evidence are not terms");
+    assert_eq!((k.seat_index(&[0xa0; 32]), k.seat_index(&[0xc1; 32]), k.seat_index(&[0xc2; 32])), (Some(0), Some(2), None));
+    assert_eq!(k.seat(3), None);
+    assert_eq!((k.neutral().images, k.neutral().platforms, k.neutral().provers), (&M[..], &P_[..], &PR[..]));
+    assert_eq!(b[P::ROW], 0xff);
 }
 
 #[test]
-fn evidence_counts_once_per_seat_and_side_and_extends_the_window() {
-    let mut b = bet();
-    let e = |index, side| Evidence { who: Who::Seat(index), side, date: 0 };
-    take(&mut b, &e(2, Side::A), 200).unwrap();
-    assert_eq!((b[B::STATE], Bet::read(&b).unwrap().u64(B::WINDOW_END_SLOT)), (state::WINDOW, 250));
-    assert_eq!(take(&mut b, &e(2, Side::A), 210), Err(refuse::DUPLICATE));
-    // Eleven readings from one seat leave one bit; the other side's is still free.
-    for s in 0..10 {
-        assert_eq!(take(&mut b, &e(2, Side::A), 211 + s), Err(refuse::DUPLICATE));
-    }
-    take(&mut b, &e(3, Side::B), 240).unwrap();
-    assert_eq!(Bet::read(&b).unwrap().u64(B::WINDOW_END_SLOT), 290, "a later bit opens a full window from itself");
-    take(&mut b, &e(2, Side::B), 220).unwrap();
-    assert_eq!(Bet::read(&b).unwrap().u64(B::WINDOW_END_SLOT), 290, "never shortened");
-    assert_eq!((Bet::read(&b).unwrap().for_a(), Bet::read(&b).unwrap().for_b()), (nb(0), nb(0) | nb(1)));
-    assert_eq!(take(&mut b, &e(1, Side::A), 951), Err(refuse::LATE));
-    take(&mut b, &e(1, Side::A), 950).unwrap();
-    assert!(!settleable(&b, 1_000) && settleable(&b, 1_001));
-    let mut p = bet();
-    p[B::STATE] = state::PROPOSED;
-    assert_eq!(take(&mut p, &e(2, Side::A), 200), Err(refuse::STATE));
-    let a = bet();
-    assert!(!settleable(&a, 1_000) && settleable(&a, 1_001), "no evidence: after expiry");
-    // Attested neutral seats: by machine, once per side, at most MAX_NEUTRAL a side.
-    let mut c = bet();
-    let at = |s: u8, side| Evidence { who: Who::Attested([s; 32]), side, date: 0 };
-    take(&mut c, &at(1, Side::A), 200).unwrap();
-    assert_eq!(take(&mut c, &at(1, Side::A), 201), Err(refuse::DUPLICATE));
-    take(&mut c, &at(1, Side::B), 201).unwrap();
+fn evidence_counts_once_per_seat_and_settles_as_soon_as_it_releases() {
+    let mut b = payment();
+    let e = |index| Evidence { who: Who::Seat(index), date: 0 };
+    // q = 1, the deadline far away: nothing to settle yet.
+    let refund_at = Payment::read(&b).unwrap().refund_after();
+    assert_eq!(settlement(&Payment::read(&b).unwrap(), refund_at), None, "not before deadline + skew");
+    assert_eq!(settlement(&Payment::read(&b).unwrap(), refund_at + 1), Some((row::DEADLINE, false)), "the refund after it");
+    take(&mut b, &e(1)).unwrap();
+    assert_eq!(take(&mut b, &e(1)), Err(refuse::DUPLICATE));
+    assert_eq!(settlement(&Payment::read(&b).unwrap(), 0), Some((row::NEUTRAL, true)), "released at once, at any time");
+    take(&mut b, &e(PAYER_SEAT)).unwrap();
+    assert_eq!(settlement(&Payment::read(&b).unwrap(), refund_at + 1), Some((row::PAYER_SEAT, true)), "a release outranks the deadline");
+    assert_eq!(Payment::read(&b).unwrap().evidence(), OWN | nb(0));
+    let mut p = payment();
+    p[P::STATE] = state::PROPOSED;
+    assert_eq!(take(&mut p, &e(1)), Err(refuse::STATE));
+    assert_eq!(settlement(&Payment::read(&p).unwrap(), u64::MAX), None, "an unaccepted payment never settles");
+    p[P::STATE] = state::RELEASED;
+    assert_eq!(take(&mut p, &e(1)), Err(refuse::STATE));
+    assert_eq!(settlement(&Payment::read(&p).unwrap(), u64::MAX), None, "a settled one never again");
+    // Attested neutral seats: by machine, once, at most MAX_NEUTRAL.
+    let mut c = payment();
+    c[P::Q] = 2;
+    let at = |s: u8| Evidence { who: Who::Attested([s; 32]), date: 0 };
+    take(&mut c, &at(1)).unwrap();
+    assert_eq!(take(&mut c, &at(1)), Err(refuse::DUPLICATE));
+    assert_eq!(settlement(&Payment::read(&c).unwrap(), 0), None, "one machine of two");
     for s in 2..=MAX_NEUTRAL as u8 {
-        take(&mut c, &at(s, Side::A), 202).unwrap();
+        take(&mut c, &at(s)).unwrap();
     }
-    assert_eq!(take(&mut c, &at(99, Side::A), 203), Err(refuse::FULL));
-    assert_eq!((Bet::read(&c).unwrap().attested(Side::A).len() / 32, Bet::read(&c).unwrap().attested(Side::B)), (MAX_NEUTRAL, &[1u8; 32][..]));
+    assert_eq!(take(&mut c, &at(99)), Err(refuse::FULL));
+    assert_eq!(Payment::read(&c).unwrap().attested().len() / 32, MAX_NEUTRAL);
+    assert_eq!(settlement(&Payment::read(&c).unwrap(), 0), Some((row::NEUTRAL, true)));
 }
 
-/// A FULFILLED request account answering the bet's question through `seat`, with `value` at the
-/// bet's query index (1 of 2) and the server's `date`.
+/// A FULFILLED request account answering the payment's question through `seat`, with `value` at
+/// the payment's query index (1 of 2) and the server's `date`.
 fn request(seat: [u8; 32], value: &[u8], kind: u8, date: u64) -> Vec<u8> {
     let mut d = vec![0u8; rq::QUERY + 2 * rq::QUERY_STRIDE + rq::RESULT_ROW_LEN];
     d[..8].copy_from_slice(&rq::MAGIC);
@@ -355,27 +364,31 @@ fn request(seat: [u8; 32], value: &[u8], kind: u8, date: u64) -> Vec<u8> {
 }
 
 #[test]
-fn a_reading_is_evidence_only_of_the_bets_question_from_its_seats() {
-    let b = bet();
-    let k = Bet::read(&b).unwrap();
+fn a_reading_is_evidence_only_of_the_payments_question_meeting_its_condition_from_its_seats() {
+    let b = payment();
+    let k = Payment::read(&b).unwrap();
     let now = 1_800_000_100;
     let ev = |r: &[u8]| evidence(&Keccak256, &k, r, &[0; 32], now);
-    assert_eq!(ev(&request([0xc0; 32], b"97000.5", TYPE_NUMBER, now - 10)), Ok(Evidence { who: Who::Seat(2), side: Side::A, date: now - 10 }));
-    assert_eq!(ev(&request([0xc1; 32], b"96999", TYPE_NUMBER, now)).map(|e| (e.who, e.side)), Ok((Who::Seat(3), Side::B)));
-    // B's own seat says A, A's own seat says B: both are evidence.
-    assert_eq!(ev(&request([0xb0; 32], b"97000", TYPE_NUMBER, now)).map(|e| (e.who, e.side)), Ok((Who::Seat(1), Side::A)));
-    assert_eq!(ev(&request([0xa0; 32], b"1", TYPE_NUMBER, now)).map(|e| (e.who, e.side)), Ok((Who::Seat(0), Side::B)));
-    // A party's own seat for that party is refused.
-    assert_eq!(ev(&request([0xa0; 32], b"97000", TYPE_NUMBER, now)), Err(refuse::OWN_SEAT));
-    assert_eq!(ev(&request([0xb0; 32], b"1", TYPE_NUMBER, now)), Err(refuse::OWN_SEAT));
-    // A seat the bet does not pin.
-    assert_eq!(ev(&request([0xb1; 32], b"1", TYPE_NUMBER, now)), Err(refuse::NOT_PINNED));
-    // Before not_before; too old; too far ahead; no Date.
-    assert_eq!(ev(&request([0xc0; 32], b"1", TYPE_NUMBER, 1_799_999_999)), Err(refuse::PREMATURE));
-    assert_eq!(ev(&request([0xc0; 32], b"1", TYPE_NUMBER, now - 601)), Err(refuse::DATE));
-    assert_eq!(ev(&request([0xc0; 32], b"1", TYPE_NUMBER, now + 61)), Err(refuse::DATE));
-    assert_eq!(ev(&request([0xc0; 32], b"1", TYPE_NUMBER, 0)), Err(refuse::DATE));
-    // A value of another kind, or one the rule cannot read.
+    assert_eq!(ev(&request([0xc0; 32], b"97000.5", TYPE_NUMBER, now - 10)), Ok(Evidence { who: Who::Seat(1), date: now - 10 }));
+    assert_eq!(ev(&request([0xc1; 32], b"97000", TYPE_NUMBER, now)).map(|e| e.who), Ok(Who::Seat(2)));
+    // The payer's own seat says the condition is met: the base case.
+    assert_eq!(ev(&request([0xa0; 32], b"97000", TYPE_NUMBER, now)).map(|e| e.who), Ok(Who::Seat(PAYER_SEAT)));
+    // A reading that does not meet the condition is evidence of nothing, from any seat: the payer's
+    // "not yet" takes nothing away.
+    assert_eq!(ev(&request([0xa0; 32], b"96999", TYPE_NUMBER, now)), Err(refuse::NOT_MET));
+    assert_eq!(ev(&request([0xc0; 32], b"1", TYPE_NUMBER, now)), Err(refuse::NOT_MET));
+    // A seat the payment does not pin (the payee's own, say).
+    assert_eq!(ev(&request([0xb0; 32], b"97000", TYPE_NUMBER, now)), Err(refuse::NOT_PINNED));
+    // Before not_before; too old; too far ahead; no Date; after the deadline.
+    assert_eq!(ev(&request([0xc0; 32], b"97000", TYPE_NUMBER, 1_799_999_999)), Err(refuse::PREMATURE));
+    assert_eq!(ev(&request([0xc0; 32], b"97000", TYPE_NUMBER, now - 601)), Err(refuse::DATE));
+    assert_eq!(ev(&request([0xc0; 32], b"97000", TYPE_NUMBER, now + 61)), Err(refuse::DATE));
+    assert_eq!(ev(&request([0xc0; 32], b"97000", TYPE_NUMBER, 0)), Err(refuse::DATE));
+    let deadline = k.u64(P::DEADLINE);
+    let late = |date| evidence(&Keccak256, &k, &request([0xc0; 32], b"97000", TYPE_NUMBER, date), &[0; 32], date + 5);
+    assert_eq!(late(deadline).map(|e| e.who), Ok(Who::Seat(1)), "dated at the deadline");
+    assert_eq!(late(deadline + 1), Err(refuse::LATE), "a second after it");
+    // A value of another kind, or one the condition cannot read.
     assert_eq!(ev(&request([0xc0; 32], b"97000", TYPE_STRING, now)), Err(refuse::VALUE));
     assert_eq!(ev(&request([0xc0; 32], b"9.7e4", TYPE_NUMBER, now)), Err(refuse::VALUE));
     let good = request([0xc0; 32], b"97000", TYPE_NUMBER, now);
@@ -400,10 +413,16 @@ fn a_reading_is_evidence_only_of_the_bets_question_from_its_seats() {
     assert_eq!(bent(&|r| r[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE));
     assert_eq!(bent(&|r| r[rq::QUERY + rq::QUERY_STRIDE + 9] ^= 1), Err(refuse::QUERY));
     assert_eq!(bent(&|r| r[rq::N_QUERIES] = 1), Err(refuse::QUERY), "the query index past the request's queries");
+    // With no seat of the payer's named, a request through the zero address is no seat of it.
+    let (q, keys) = (query(), [0x5a; 32]);
+    let bare = written(&Propose { own_seat: false, n_neutral: 1, ..propose(&keys, &q) }, &[[0xc0; 32]]);
+    let kb = Payment::read(&bare).unwrap();
+    assert_eq!(evidence(&Keccak256, &kb, &request([0; 32], b"97000", TYPE_NUMBER, now), &[0; 32], now), Err(refuse::NOT_PINNED));
+    assert_eq!(evidence(&Keccak256, &kb, &request([0xc0; 32], b"97000", TYPE_NUMBER, now), &[0; 32], now).map(|e| e.who), Ok(Who::Seat(1)));
 }
 
 /// The request `r` as `Commit` leaves it for a seat attested under Intel's root running `image` on
-/// [`P`] at evaluation `eval`, on a machine of its own (PPID hash: the seat's address xor 0x0f).
+/// [`P_`] at evaluation `eval`, on a machine of its own (PPID hash: the seat's address xor 0x0f).
 fn appraised(r: &[u8], image: [u8; 32], eval: u32) -> Vec<u8> {
     let seat: [u8; 32] = r[rq::SEAT..rq::SEAT + 32].try_into().unwrap();
     appraised_on(r, seat.map(|b| b ^ 0x0f), image, eval)
@@ -418,22 +437,22 @@ fn appraised_on(r: &[u8], ppid_hash: [u8; 32], image: [u8; 32], eval: u32) -> Ve
     a[ap::TEE] = TEE_TDX;
     a[ap::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
     a[ap::IMAGE..ap::IMAGE + 32].copy_from_slice(&image);
-    a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(&P);
+    a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(&P_);
     a[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
     a[ap::TCB_EVAL..ap::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
     r
 }
 
 /// A neutral seat may be an attested seat nobody listed, by its image on a listed platform over the
-/// floors; with a prover list, neutral evidence (listed or attested) takes a listed prover, while a
-/// party's own seat takes none.
+/// floors; with a prover list, neutral evidence (listed or attested) takes a listed prover, while the
+/// payer's own seat takes none.
 #[test]
 fn an_attested_neutral_seat_counts_by_its_image_and_platform_and_neutral_evidence_by_a_listed_prover() {
     use pqtlsn_sol_wire::attest::{appraisal as ap, INTEL_ROOT};
     let (q, keys, m, pr) = (query(), [0x5a; 32], M, PR);
-    let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32]];
-    let b = written(&Propose { n_neutral: 1, images: &m, platforms: &P, provers: &pr, ..propose(&keys, &q) }, &seats);
-    let k = Bet::read(&b).unwrap();
+    let seats = [[0xa0; 32], [0xc0; 32]];
+    let b = written(&Propose { n_neutral: 1, images: &m, platforms: &P_, provers: &pr, ..propose(&keys, &q) }, &seats);
+    let k = Payment::read(&b).unwrap();
     let now = 1_800_000_100;
     let by = |seat: [u8; 32], prover: [u8; 32], value: &[u8]| {
         let mut r = request(seat, value, TYPE_NUMBER, now);
@@ -441,9 +460,9 @@ fn an_attested_neutral_seat_counts_by_its_image_and_platform_and_neutral_evidenc
         r
     };
     let td = [0xd0; 32];
-    let ev = |r: &[u8]| evidence(&Keccak256, &k, r, &INTEL_ROOT, now).map(|e| (e.who, e.side));
-    assert_eq!(ev(&appraised(&by(td, pr, b"97000"), m, 17)), Ok((Who::Attested(td.map(|x| x ^ 0x0f)), Side::A)), "nobody listed it: its machine");
-    assert_eq!(ev(&by(td, pr, b"97000")), Err(refuse::NOT_PINNED), "not attested: no seat of the bet's");
+    let ev = |r: &[u8]| evidence(&Keccak256, &k, r, &INTEL_ROOT, now).map(|e| e.who);
+    assert_eq!(ev(&appraised(&by(td, pr, b"97000"), m, 17)), Ok(Who::Attested(td.map(|x| x ^ 0x0f))), "nobody listed it: its machine");
+    assert_eq!(ev(&by(td, pr, b"97000")), Err(refuse::NOT_PINNED), "not attested: no seat of the payment's");
     assert_eq!(ev(&appraised(&by(td, pr, b"97000"), [0x6e; 32], 17)), Err(refuse::IMAGE));
     let mut elsewhere = appraised(&by(td, pr, b"97000"), m, 17);
     elsewhere[rq::APPRAISAL + ap::PLATFORM] ^= 1;
@@ -451,36 +470,33 @@ fn an_attested_neutral_seat_counts_by_its_image_and_platform_and_neutral_evidenc
     assert_eq!(ev(&appraised(&by(td, pr, b"97000"), m, 16)), Err(refuse::FLOOR));
     assert_eq!(ev(&appraised(&by(td, [0x98; 32], b"97000"), m, 17)), Err(refuse::PROVER), "an attested neutral seat, another prover");
     assert_eq!(ev(&by([0xc0; 32], [0x98; 32], b"97000")), Err(refuse::PROVER), "a listed neutral seat, another prover");
-    assert_eq!(ev(&by([0xc0; 32], pr, b"97000")), Ok((Who::Seat(2), Side::A)));
-    // The opponent's own seat: whoever proves (the party itself, the base case).
-    assert_eq!(ev(&by([0xb0; 32], [0x98; 32], b"97000")), Ok((Who::Seat(1), Side::A)));
+    assert_eq!(ev(&by([0xc0; 32], pr, b"97000")), Ok(Who::Seat(1)));
+    // The payer's own seat: whoever proves (the payee itself, the base case).
+    assert_eq!(ev(&by([0xa0; 32], [0x98; 32], b"97000")), Ok(Who::Seat(PAYER_SEAT)));
 }
 
 /// Two seat identities of one TDX host (one PPID) are one attested neutral seat: they do not make
-/// two neutral seats for a side (a q of 2 refunds), two machines do (a q of 2 pays).
+/// two neutral seats (a q of 2 does not release), two machines do (a q of 2 releases).
 #[test]
 fn two_identities_of_one_machine_are_one_neutral_seat() {
     use pqtlsn_sol_wire::attest::INTEL_ROOT;
     let (q, keys, m) = (query(), [0x5a; 32], M);
-    let seats = [[0xa0; 32], [0xb0; 32]];
-    let b = written(&Propose { n_neutral: 0, q: 2, images: &m, platforms: &P, provers: &[], ..propose(&keys, &q) }, &seats);
+    let b = written(&Propose { n_neutral: 0, q: 2, own_seat: false, images: &m, platforms: &P_, provers: &[], ..propose(&keys, &q) }, &[]);
     let now = 1_800_000_100;
     let host = [0x77; 32];
-    let submit = |b: &mut Vec<u8>, seat: [u8; 32], ppid: [u8; 32], slot: u64| {
+    let submit = |b: &mut Vec<u8>, seat: [u8; 32], ppid: [u8; 32]| {
         let r = appraised_on(&request(seat, b"97000", TYPE_NUMBER, now), ppid, m, 17);
-        let e = evidence(&Keccak256, &Bet::read(b).unwrap(), &r, &INTEL_ROOT, now).unwrap();
-        take(b, &e, slot)
+        let e = evidence(&Keccak256, &Payment::read(b).unwrap(), &r, &INTEL_ROOT, now).unwrap();
+        take(b, &e)
     };
     let mut one = b.clone();
-    one[B::STATE] = state::ACTIVE;
-    submit(&mut one, [0xd0; 32], host, 200).unwrap();
-    assert_eq!(submit(&mut one, [0xd1; 32], host, 201), Err(refuse::DUPLICATE), "another identity of the same host");
-    let k = Bet::read(&one).unwrap();
-    assert_eq!(outcome(0, 0, one[B::N_ATT_A], one[B::N_ATT_B], k.bytes()[B::Q]).winner, Winner::Refund, "one machine of two: refund");
+    one[P::STATE] = state::ACTIVE;
+    submit(&mut one, [0xd0; 32], host).unwrap();
+    assert_eq!(submit(&mut one, [0xd1; 32], host), Err(refuse::DUPLICATE), "another identity of the same host");
+    assert_eq!(settlement(&Payment::read(&one).unwrap(), now), None, "one machine of two: not released");
     let mut two = b.clone();
-    two[B::STATE] = state::ACTIVE;
-    submit(&mut two, [0xd0; 32], host, 200).unwrap();
-    submit(&mut two, [0xd1; 32], [0x78; 32], 201).unwrap();
-    let k = Bet::read(&two).unwrap();
-    assert_eq!(outcome(0, 0, two[B::N_ATT_A], two[B::N_ATT_B], k.bytes()[B::Q]).winner, Winner::A, "two machines: A");
+    two[P::STATE] = state::ACTIVE;
+    submit(&mut two, [0xd0; 32], host).unwrap();
+    submit(&mut two, [0xd1; 32], [0x78; 32]).unwrap();
+    assert_eq!(settlement(&Payment::read(&two).unwrap(), now), Some((row::NEUTRAL, true)), "two machines: released");
 }

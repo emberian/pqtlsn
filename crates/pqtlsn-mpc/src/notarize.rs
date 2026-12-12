@@ -77,6 +77,7 @@ pub use pqtlsn_tls::request::Request;
 use pqtlsn_tls::wire::*;
 use pqtlsn_wire::records::Over;
 use pqtlsn_wire::statement::NotaryPosition;
+use pqtlsn_wire::table::Check;
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -365,7 +366,7 @@ fn drive(
         part,
     };
     let release = engine.commit_and_release(&statement)?;
-    let opened = decrypt_response(suite, &release.server_application_traffic_secret, &response_records)?;
+    let opened = decrypt_response(suite, &release.server_application_traffic_secret, &response_records, engine.response_check())?;
     Ok(Notarized {
         client_hello,
         server_hello,
@@ -482,58 +483,188 @@ pub struct OpenedResponse {
     pub close_notify: bool,
 }
 
-/// Decrypt committed server application records with the released secret. Records are numbered
-/// from 0 under `SATS_0`; every record must open. Application data is concatenated. Post-handshake
-/// messages: `NewSessionTicket` is skipped (resumption needs the resumption secret, which is never
-/// derived); `KeyUpdate` moves to `SATS_(i+1) = HKDF-Expand-Label(SATS_i, "traffic upd", "", Hl)`
-/// with numbering from 0 (RFC 8446 sections 4.6.3, 7.2), and must end its record (section 5.1);
-/// anything else is refused. An alert must be the last record.
-pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>]) -> Result<OpenedResponse> {
+/// Where [`open_response`] stopped reading: the record (the record count for a stream that ends
+/// inside a post-handshake message) and why. Nothing from that record on is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    pub record: usize,
+    pub error: MpcError,
+}
+
+/// [`open_response`], failing where it stops.
+///
+/// # Errors
+///
+/// [`Stopped::error`] of the record where reading stops.
+pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], check: Check) -> Result<OpenedResponse> {
+    open_response(suite, sats, records, check).map_err(|s| s.error)
+}
+
+/// Read committed server application records with the released secret, as the chain's `Open`
+/// reads them (`pqtlsn_sol_program::open`) for a request demanding the response check `check`.
+/// Records are numbered from 0 under `SATS_0`; every record must open; application data is
+/// concatenated. Post-handshake messages are framed across records by RFC 8446 section 4: a
+/// `NewSessionTicket` is skipped (resumption needs the resumption secret, which is never derived),
+/// a `KeyUpdate` (`request_update` 0 or 1) must end its record (section 5.1), any other message is
+/// refused as soon as its header is read. An alert is two bytes and nothing follows it.
+///
+/// Where the server's next traffic secret applies (`SATS_(i+1) = HKDF-Expand-Label(SATS_i,
+/// "traffic upd", "", Hl)`, numbered from 0, sections 4.6.3 and 7.2) depends on the session:
+///
+/// * Under the response check ([`Check::Tags`], [`Check::TagsAndClose`]) by the commit rule alone
+///   ([`pqtlsn_wire::check::step`], [`pqtlsn_wire::check::updates`]), which the check, the prover
+///   and the chain apply: after a record whose whole inner plaintext is one `KeyUpdate`, at most
+///   [`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`] times, whatever the framing says. A framed
+///   `KeyUpdate` the rule does not follow (after a ticket in its record, split across records, or
+///   past the count) leaves the key; the record after it is where reading stops (the chain's
+///   `STALE_KEY`, or the rule's refusal of its tag). A record the rule refuses (a failed tag,
+///   padding, an alert other than `close_notify`, anything after one) stops reading too.
+/// * Without it ([`Check::Off`]: every relayed and resumed session, whose release order admits no
+///   check, `pqtlsn_wire::table::Rule::CheckProfile`; and a deferred session whose application
+///   demanded none) by RFC 8446 framing: after every `KeyUpdate` message. The chain reads an
+///   unchecked request's records the same way, so the session's own reading, the receipt's and the
+///   chain's agree; and with no check nobody judged the records before the commitment, so the only
+///   rule a reader can stand behind is the protocol's.
+///
+/// `check` is not in the statement: it is the application's (a chain request's
+/// `account::request::CHECK`), read where its commitment is read.
+///
+/// # Errors
+///
+/// Where reading stops ([`Stopped`]).
+pub fn open_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], check: Check) -> std::result::Result<OpenedResponse, Stopped> {
+    use pqtlsn_wire::check as rule;
+    let checked = check != Check::Off;
     let hl = suite.hash().out_len();
     if sats.len() != hl {
-        return Err(MpcError::Malformed("server application traffic secret"));
+        return Err(Stopped { record: 0, error: MpcError::Malformed("server application traffic secret") });
     }
     let mut secret = zeroize::Zeroizing::new(sats.to_vec());
     let mut keys = RecordKeys::new(suite, &secret);
     let mut seq = 0u64;
-    let mut handshake = HandshakeReassembler::default();
+    let mut framer = PostHandshake::default();
+    let (mut state, mut stale, mut closed, mut close_notify) = (0u32, false, false, false);
     let mut plaintext = Vec::new();
-    let mut close_notify = false;
     for (i, raw) in records.iter().enumerate() {
-        let record = parse_record(raw).map_err(tls)?;
-        let (content, ty) = keys.open(seq, &record).map_err(|_| MpcError::Refused("a committed response record does not decrypt"))?;
-        seq += 1;
-        if ty != CONTENT_HANDSHAKE && handshake.buffered_bytes() != 0 {
-            return Err(MpcError::Malformed("a record inside a split post-handshake message"));
+        let stop = |error| Err(Stopped { record: i, error });
+        let inner = parse_record(raw).and_then(|r| keys.open_inner(seq, &r)).ok();
+        let tag_ok = inner.is_some();
+        let inner = inner.unwrap_or_default();
+        let last = inner.last().copied().unwrap_or(0);
+        state = rule::step(
+            state,
+            u32::try_from(i).unwrap_or(u32::MAX),
+            tag_ok,
+            last,
+            inner.len() == 3 && rule::close_notify(&inner[..2]),
+            tag_ok && rule::key_update(&inner),
+        );
+        if checked && rule::refusal(state) != 0 {
+            return stop(MpcError::Refused(match rule::refusal(state) {
+                rule::BAD_TAG => "a committed response record does not decrypt",
+                rule::PADDED => "a committed response record is padded, which the response check refuses",
+                rule::ALERT => "a committed response record is an alert other than close_notify, which the response check refuses",
+                rule::AFTER_CLOSE => "a committed response record follows the close_notify",
+                _ => "a committed response record has a content type the response check refuses",
+            }));
         }
+        if !tag_ok {
+            return stop(MpcError::Refused("a committed response record does not decrypt"));
+        }
+        if closed {
+            return stop(MpcError::Malformed("records after an alert"));
+        }
+        if stale {
+            return stop(MpcError::Refused(
+                "a record after a server KeyUpdate the commit rule does not follow, under the key before it: the server sealed it against RFC 8446",
+            ));
+        }
+        let Ok((content, ty)) = split_inner_plaintext(&inner) else {
+            return stop(MpcError::Malformed("a response record has no content type"));
+        };
+        if ty != CONTENT_HANDSHAKE && framer.mid_message() {
+            return stop(MpcError::Malformed("a record inside a split post-handshake message"));
+        }
+        let mut framed_update = false;
         match ty {
-            CONTENT_APPLICATION_DATA => plaintext.extend_from_slice(&content),
+            CONTENT_APPLICATION_DATA => plaintext.extend_from_slice(content),
             CONTENT_HANDSHAKE => {
-                handshake.push(&content);
-                while let Some(m) = handshake.pop() {
-                    match m[0] {
-                        HS_NEW_SESSION_TICKET => {}
-                        HS_KEY_UPDATE => {
-                            if m.len() != 5 || m[4] > 1 || handshake.buffered_bytes() != 0 {
-                                return Err(MpcError::Malformed("KeyUpdate"));
-                            }
-                            secret = zeroize::Zeroizing::new(pqtlsn_crypto::kdf::hkdf_expand_label(suite.hash(), &secret, "traffic upd", b"", hl));
-                            keys = RecordKeys::new(suite, &secret);
-                            seq = 0;
-                        }
-                        _ => return Err(MpcError::Malformed("a post-handshake message other than NewSessionTicket or KeyUpdate")),
-                    }
+                if let Err(why) = framer.feed(content) {
+                    return stop(MpcError::Malformed(why));
                 }
+                framed_update = std::mem::take(&mut framer.key_update);
             }
-            CONTENT_ALERT if i + 1 == records.len() => close_notify = pqtlsn_wire::check::close_notify(&content),
-            CONTENT_ALERT => return Err(MpcError::Malformed("records after an alert")),
-            _ => return Err(MpcError::Malformed("response record type")),
+            CONTENT_ALERT if content.len() == 2 => (closed, close_notify) = (true, rule::close_notify(content)),
+            CONTENT_ALERT => return stop(MpcError::Malformed("an alert that is not two bytes")),
+            _ => return stop(MpcError::Malformed("response record type")),
+        }
+        let update = if checked { rule::updates(state) } else { framed_update };
+        // Under the check a framed `KeyUpdate` the rule does not follow leaves the key; the server
+        // sealed what follows under the next one, which nobody reads.
+        stale = checked && framed_update && !update;
+        if update {
+            secret = zeroize::Zeroizing::new(pqtlsn_crypto::kdf::hkdf_expand_label(suite.hash(), &secret, "traffic upd", b"", hl));
+            keys = RecordKeys::new(suite, &secret);
+            seq = 0;
+        } else {
+            seq += 1;
         }
     }
-    if handshake.buffered_bytes() != 0 {
-        return Err(MpcError::Malformed("a post-handshake message cut short"));
+    if framer.mid_message() {
+        return Err(Stopped { record: records.len(), error: MpcError::Malformed("a post-handshake message cut short") });
     }
     Ok(OpenedResponse { plaintext, close_notify })
+}
+
+/// Post-handshake messages framed across records, byte by byte (RFC 8446 section 4): each one's
+/// type and length are judged as soon as its header is read, so nothing is buffered.
+#[derive(Default)]
+struct PostHandshake {
+    header: [u8; 4],
+    header_len: usize,
+    /// Body bytes still owed.
+    need: u32,
+    /// A `KeyUpdate` ended in the record being fed.
+    key_update: bool,
+}
+
+impl PostHandshake {
+    fn feed(&mut self, mut b: &[u8]) -> std::result::Result<(), &'static str> {
+        while let Some(&first) = b.first() {
+            if self.key_update {
+                return Err("a KeyUpdate does not end its record");
+            }
+            if self.header_len < 4 {
+                self.header[self.header_len] = first;
+                self.header_len += 1;
+                b = &b[1..];
+                if self.header_len == 4 {
+                    self.need = u32::from_be_bytes([0, self.header[1], self.header[2], self.header[3]]);
+                    match (self.header[0], self.need) {
+                        (HS_NEW_SESSION_TICKET, 1..) | (HS_KEY_UPDATE, 1) => {}
+                        (HS_NEW_SESSION_TICKET | HS_KEY_UPDATE, _) => return Err("a post-handshake message of a length its type cannot have"),
+                        _ => return Err("a post-handshake message other than NewSessionTicket or KeyUpdate"),
+                    }
+                }
+                continue;
+            }
+            let take = b.len().min(self.need as usize);
+            if self.header[0] == HS_KEY_UPDATE && first > 1 {
+                return Err("a KeyUpdate whose request_update is neither 0 nor 1");
+            }
+            self.need -= take as u32;
+            b = &b[take..];
+            if self.need == 0 {
+                self.key_update = self.header[0] == HS_KEY_UPDATE;
+                self.header_len = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn mid_message(&self) -> bool {
+        self.header_len != 0
+    }
 }
 
 #[cfg(test)]

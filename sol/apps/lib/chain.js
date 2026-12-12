@@ -8,7 +8,7 @@ import { Rpc } from "../explorer/rpc.js";
 import { b58encode, b64decode, hex, isAddress } from "../explorer/codec.js";
 import { sha256 } from "../explorer/crypto.js";
 import { ata, sendAll as send, walletStandardWallets, walletSigner, SYSTEM, ATA_PROGRAM, TOKEN_2022 } from "../solana.js";
-import { money, tokens } from "./ui.js";
+import { money, tokens, clock } from "./ui.js";
 
 /** The services this project runs on devnet for the demos (sol/DEVNET.md, "Seats and a prover that
  *  stay up", and the keeper). They change when devnet is redeployed; the page is republished then. */
@@ -185,6 +185,14 @@ export async function loadMint(cluster) {
   if (!m || m.owner !== TOKEN_2022 || m.data.length < 82 || m.data[45] !== 1) throw new Error(`${cluster.mint} is not an initialized Token-2022 mint on this endpoint`);
   money.decimals = m.data[44];
   return m.data[44];
+}
+
+/** The cluster's slot time, for the times the page shows beside slots (`ui.js` `slotWhen`): read
+ *  from its recent performance samples, else layouts.json's generated typical slot time. */
+export async function loadSlotTime(cluster, L) {
+  cluster.rpc.useTiming(L.timing);
+  clock.slotMs = await cluster.rpc.slotTime();
+  return clock.slotMs;
 }
 
 /** The generated layouts, each checked against the SHA-256 the page's manifest lists for it

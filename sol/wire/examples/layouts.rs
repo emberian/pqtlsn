@@ -573,7 +573,7 @@ fn accounts(out: &mut String) {
              (`pqtlsn_sol_extract::Query`, {} bytes each, at most {}) at `QUERY` = {}, then the program's own state \
              (the open's progress, the splitter and the queries' extractors, `pqtlsn_sol_program::tail`), the result \
              rows of response 0's queries 1.. at `RESULTS` ({} bytes each: code u32, kind u8, length u8, value at 8), then \
-             `N_REQUESTS` entries of {} bytes (code u32 at {}, query u8 at {}, flags u8 at {} (bit 0: read whole), date u64 at {}). \
+             `N_REQUESTS` entries of {} bytes (code u32 at {}, query u8 at {}, flags u8 at {} (bit 0: read whole; bit 1: a value taken at its first occurrence, the rest of the body not parsed), date u64 at {}). \
              The rows of responses 1.. of a request of several are in its results account (`results_seed`: {} bytes naming \
              the request, then `N_QUERIES` rows per response). A pool request's template list is in its template buffer \
              (`TEMPLATE_LEN` bytes, at most {}).",
@@ -616,20 +616,11 @@ fn accounts(out: &mut String) {
             f("COMMIT_SLOT", rq::COMMIT_SLOT, 8, "u64"),
             f("PROVER_FEE", rq::PROVER_FEE, 8, "u64"),
             f("SETTLE_SLOT", rq::SETTLE_SLOT, 8, "u64"),
-            f(
-                "OPENED_SLOT",
-                rq::OPENED_SLOT,
-                8,
-                "u64 (slot: the creation's, then each Reopen's; the first listed prover's window runs PROVER_WINDOW_SLOTS from it)",
-            ),
+            f("OPENED_SLOT", rq::OPENED_SLOT, 8, "u64 (slot: the creation's, then each Reopen's; the first listed prover's window runs PROVER_WINDOW_SLOTS from it)"),
             f("N_PROVERS", rq::N_PROVERS, 1, "u8 (0 to MAX_PROVERS; 0: any prover)"),
             f("ANSWER", rq::ANSWER, 1, "u8 (0 public, 1 sealed to RECIPIENT)"),
-            f(
-                "PROVERS",
-                rq::PROVERS,
-                32 * rq::MAX_PROVERS,
-                "N_PROVERS x 32, then zeros (the first commits at any slot, the others from OPENED_SLOT + PROVER_WINDOW_SLOTS)",
-            ),
+            f("FIRST_MATCH", rq::FIRST_MATCH, 1, "u8 (1: the conclusion took a value at its first occurrence, the rest of its body not parsed)"),
+            f("PROVERS", rq::PROVERS, 32 * rq::MAX_PROVERS, "N_PROVERS x 32, then zeros (the first commits at any slot, the others from OPENED_SLOT + PROVER_WINDOW_SLOTS)"),
             f("RELEASE_LOCK", rq::RELEASE_LOCK, 32, "32 (the serving seat's release lock)"),
             f("ENGINES", rq::ENGINES, 1, "u8 (0 any engine, 1 authenticated only)"),
             f("STRUCK", rq::STRUCK, 1, "u8 (bit i: SEATS[i] struck)"),
@@ -643,21 +634,11 @@ fn accounts(out: &mut String) {
             f("RESULT_RESPONSE", rq::RESULT_RESPONSE, 1, "u8 (UNANSWERED: the response that did not match)"),
             f("SUITE", rq::SUITE, 1, "u8 (the committed session's suite: 1 TLS_AES_128_GCM_SHA256, 3 TLS_CHACHA20_POLY1305_SHA256)"),
             f("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32, "32 (the serving seat's link-key hash, recorded at Commit)"),
-            f(
-                "APPRAISAL",
-                rq::APPRAISAL,
-                pqtlsn_sol_wire::attest::appraisal::LEN,
-                "the serving seat's appraisal as `Commit` copied it from its record (table \"Appraisal\"; zero: not attested)",
-            ),
+            f("APPRAISAL", rq::APPRAISAL, pqtlsn_sol_wire::attest::appraisal::LEN, "the serving seat's appraisal as `Commit` copied it from its record (table \"Appraisal\"; zero: not attested)"),
             f("RECIPIENT", rq::RECIPIENT, 32, "32 (a sealed request's recipient, an Ed25519 key; zero: public)"),
             f("MASKED_COMMIT", rq::MASKED_COMMIT, 32, "32 (sealed: the statement's masked-secret commitment, set at Commit)"),
             f("MASKED", rq::MASKED, 32, "32 (sealed: the seat's released masked secret, set at Release)"),
-            f(
-                "SEALED_PAD",
-                rq::SEALED_PAD,
-                rq::SEALED_PAD_LEN,
-                "80 (sealed: the pad sealed to RECIPIENT, HPKE enc || ciphertext || tag; not read by the program)",
-            ),
+            f("SEALED_PAD", rq::SEALED_PAD, rq::SEALED_PAD_LEN, "80 (sealed: the pad sealed to RECIPIENT, HPKE enc || ciphertext || tag; not read by the program)"),
             f("SEATS", rq::SEATS, 32 * rq::MAX_SEATS, "N_SEATS x 32, then zeros"),
             f("URL_LEN", rq::URL_LEN, 2, "u16"),
             f("URL", rq::URL, rq::MAX_URL, "bytes"),
@@ -734,7 +715,7 @@ fn accounts(out: &mut String) {
         &format!(
             "`sol_log_data` with `[\"{}\", body]` when an `Open` concludes a request (kind concluded {}) and when `Settle` pays it \
              out (kind settled {}): the request's state, result code and responses read whole as the instruction left them, its serving \
-             seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), and response 0's query 0 (`RESULT_LEN` bytes of \
+             seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), the response check it demanded, and response 0's query 0 (`RESULT_LEN` bytes of \
              `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).",
             String::from_utf8_lossy(event::REQUEST_TAG),
             event::CONCLUDED,
@@ -752,6 +733,7 @@ fn accounts(out: &mut String) {
             f("STATEMENT_DIGEST", ev::STATEMENT_DIGEST, 32, "32"),
             f("RESP_COMMIT", ev::RESP_COMMIT, 32, "32"),
             f("SEAT_LINK_KEY", ev::SEAT_LINK_KEY, 32, "32"),
+            f("CHECK", ev::CHECK, 1, "u8"),
             f("RESULT_KIND", ev::RESULT_KIND, 1, "u8"),
             f("RESULT_LEN", ev::RESULT_LEN, 1, "u8"),
             f("VALUE", ev::VALUE, 128, "bytes"),
@@ -971,7 +953,7 @@ fn create_request(out: &mut String) {
 }
 
 /// The sizes and limits, by name, with a note.
-const LIMITS: [(&str, &str, u64); 35] = [
+const LIMITS: [(&str, &str, u64); 36] = [
     ("statement::SHARED_LEN", " (kinds 1 and 2)", SHARED_LEN as u64),
     ("statement::RESUMED_LEN", " (kind 3)", RESUMED_LEN as u64),
     ("statement::MAX_SEATS", "", MAX_SEATS as u64),
@@ -1003,6 +985,7 @@ const LIMITS: [(&str, &str, u64); 35] = [
     ("request::BUILDER_BPS", " (the builders' share of each fee paid, basis points)", rq::BUILDER_BPS),
     ("timing::FASTEST_SLOT_MS", " (ms: every count of slots that must last a time is counted at it)", pqtlsn_sol_wire::timing::FASTEST_SLOT_MS),
     ("timing::SLOWEST_SLOT_MS", " (ms: every time computed from slots that must not be exceeded)", pqtlsn_sol_wire::timing::SLOWEST_SLOT_MS),
+    ("timing::TYPICAL_SLOT_MS", " (ms: the slot time pages show before they read the cluster's)", pqtlsn_sol_wire::timing::TYPICAL_SLOT_MS),
     ("timing::FINALITY_SLOTS", " (how far finalized trails the newest slot, at most)", pqtlsn_sol_wire::timing::FINALITY_SLOTS),
     ("timing::DAY_SLOTS", " (slots that last at least a day)", pqtlsn_sol_wire::timing::DAY_SLOTS),
     ("records::CHUNK", "", records::CHUNK as u64),
@@ -1080,6 +1063,7 @@ fn json_extra() {
         json_ints(&[
             ("FASTEST_SLOT_MS", pqtlsn_sol_wire::timing::FASTEST_SLOT_MS),
             ("SLOWEST_SLOT_MS", pqtlsn_sol_wire::timing::SLOWEST_SLOT_MS),
+            ("TYPICAL_SLOT_MS", pqtlsn_sol_wire::timing::TYPICAL_SLOT_MS),
             ("FINALITY_SLOTS", pqtlsn_sol_wire::timing::FINALITY_SLOTS),
             ("DAY_SLOTS", pqtlsn_sol_wire::timing::DAY_SLOTS),
         ]),
@@ -1187,6 +1171,7 @@ fn json_extra() {
                     ("STATEMENT_DIGEST", ev::STATEMENT_DIGEST),
                     ("RESP_COMMIT", ev::RESP_COMMIT),
                     ("SEAT_LINK_KEY", ev::SEAT_LINK_KEY),
+                    ("CHECK", ev::CHECK),
                     ("RESULT_KIND", ev::RESULT_KIND),
                     ("RESULT_LEN", ev::RESULT_LEN),
                     ("VALUE", ev::VALUE),

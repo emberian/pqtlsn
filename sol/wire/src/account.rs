@@ -77,10 +77,14 @@ pub mod event {
         pub const STATEMENT_DIGEST: usize = 111; // 32
         pub const RESP_COMMIT: usize = 143; // 32
         pub const SEAT_LINK_KEY: usize = 175; // 32
+        /// The response check the request demanded (`account::request::CHECK`): with the
+        /// commitment, how a receipt of a closed request reads its disclosed response
+        /// (`pqtlsn_mpc::notarize::open_response`), as `Open` read it.
+        pub const CHECK: usize = 207; // u8
         /// Response 0's query 0: its kind, its length (at most 128) and its bytes.
-        pub const RESULT_KIND: usize = 207; // u8
-        pub const RESULT_LEN: usize = 208; // u8
-        pub const VALUE: usize = 209;
+        pub const RESULT_KIND: usize = 208; // u8
+        pub const RESULT_LEN: usize = 209; // u8
+        pub const VALUE: usize = 210;
         /// The longest body.
         pub const MAX_LEN: usize = VALUE + 128;
     }
@@ -107,6 +111,7 @@ pub mod event {
         {
             b[to..to + 32].copy_from_slice(&head[from..from + 32]);
         }
+        b[request::CHECK] = head[rq::CHECK];
         b[request::RESULT_KIND] = head[rq::RESULT_KIND];
         b[request::RESULT_LEN] = len as u8;
         b[request::VALUE..request::VALUE + len].copy_from_slice(&head[rq::RESULT_VALUE..rq::RESULT_VALUE + len]);
@@ -360,8 +365,11 @@ pub mod request {
     pub const COMMITTED: u8 = 2;
     /// The seat's masked secret, xor the pad, is the traffic secret the statement commits to;
     /// anyone opens the sealed buffer (`Open`), from record 0. Settled unopened after
-    /// [`OPEN_GRACE`] past [`release_end`]: the seat fee to the seat's owner, the prover fee back
-    /// to the requester (no outcome was reached, and anyone could have opened it).
+    /// [`OPEN_GRACE`] past [`release_end`]: both fees back to the requester and the bond to the
+    /// prover. Nobody is paid for an outcome the chain never computed; the seat, which can always
+    /// open (its release carries the first `Open`, and nothing anyone does closes the buffer before
+    /// settlement) and is paid for every concluded outcome but those that pay nobody, opens what pays
+    /// it.
     pub const RELEASED: u8 = 3;
     /// The response opened, framed and matched the query: the result is set. Prover fee to the
     /// prover.
@@ -479,7 +487,7 @@ pub mod request {
     /// while slots average at most [`crate::timing::SLOWEST_SLOT_MS`].
     pub const STATEMENT_SKEW: u64 = pqtlsn_wire::statement::STATEMENT_TIME_SKEW + crate::timing::at_most_ms(MAX_COMMIT_WINDOW_SLOTS).div_ceil(1000);
     /// Slots after [`release_end`] in which anyone may open a [`RELEASED`] request before it may
-    /// be settled unopened: at least a day ([`crate::timing::DAY_SLOTS`]).
+    /// be settled unopened, paying nobody: at least a day ([`crate::timing::DAY_SLOTS`]).
     pub const OPEN_GRACE: u64 = 576_000;
     /// Slots after `Settle` ([`SETTLE_SLOT`]) after which anyone may close the request (its rent
     /// to [`PAYER`] all the same); its requester may close it at once. The grace leaves time for
@@ -671,7 +679,16 @@ pub mod request {
     /// release is checked against [`MASKED_COMMIT`] and concludes [`SEALED`]. Self-proving only
     /// ([`crate::policy::Rule::PoolSealed`]).
     pub const ANSWER_SEALED: u8 = 1;
-    // Bytes 684 to 705 are zero.
+    /// 1 when the conclusion took a value at its first occurrence: in a response read whole (one
+    /// of the first [`RESPONSES`]), a query that does not read the whole body
+    /// (`pqtlsn_sol_extract::Query::whole` 0) had its value before the body ended, and `Open` parsed
+    /// nothing of the body after it but its framing (the entry's [`ENTRY_FIRST_MATCH`]). Its
+    /// meaning: "the first occurrence; the rest not parsed": a body with a second occurrence of the
+    /// selected key, or one that is not a single JSON value after the value, reads the same as one
+    /// without. Set at the conclusion; 0 before it, and for a request whose queries each read the
+    /// whole body.
+    pub const FIRST_MATCH: usize = 684; // u8
+                                        // Bytes 685 to 705 are zero.
     /// The serving seat's release lock ([`crate::release::lock`] of its release token), as its
     /// endorsement signed it, set at `Commit`; `Release` takes the token that opens it.
     pub const RELEASE_LOCK: usize = 706; // 32
@@ -1129,6 +1146,9 @@ pub mod request {
     pub const ENTRY_DATE: usize = 8; // u64
     /// [`ENTRY_FLAGS`] bit: the response was read to its end, a whole HTTP message.
     pub const ENTRY_WHOLE: u8 = 1;
+    /// [`ENTRY_FLAGS`] bit: a query took its value at its first occurrence in this response and
+    /// parsed nothing of the body after it but its framing ([`FIRST_MATCH`]).
+    pub const ENTRY_FIRST_MATCH: u8 = 2;
 
     /// Where the result rows of response 0 are: its query 0 in the head ([`RESULT_KIND`],
     /// [`RESULT_LEN`], [`RESULT_VALUE`]), its queries `1..` in the rows at [`RESULTS`]. Those of
@@ -1157,8 +1177,9 @@ pub struct Payout {
     /// To the submitter's DREGG account: the prover fee if the prover is paid, and its bond back
     /// on every outcome but [`request::FAULTED`].
     pub prover: u64,
-    /// To the serving seat's owner: the seat fee, whenever its release landed (but NO_ANSWER
-    /// without the response check).
+    /// To the serving seat's owner: the seat fee, when its release landed and the request
+    /// concluded (but NO_ANSWER without the response check, and INCOMPLETE); never for a released
+    /// request settled unopened.
     pub seat: u64,
     /// To the builders: the share of each fee paid to its worker.
     pub builders: u64,
@@ -1189,7 +1210,7 @@ impl Payout {
 /// | [`request::NO_ANSWER`] otherwise under [`request::CHECK_TAGS`] | requester | seat | prover |
 /// | [`request::NO_ANSWER`] without it | requester | requester | prover |
 /// | [`request::FAULTED`] | requester | seat | requester |
-/// | [`request::RELEASED`], settled unopened | requester | seat | prover |
+/// | [`request::RELEASED`], settled unopened | requester | requester | prover |
 /// | [`request::SEALED`] | requester | seat | prover |
 /// | [`request::EXPIRED`] | requester | requester | prover |
 ///
@@ -1209,9 +1230,11 @@ pub fn payout(data: &[u8], state: u8) -> Option<Payout> {
     // Every outcome but expiry was reached by the seat's release; NO_ANSWER without the check is
     // the one the chain cannot attribute, so it pays nobody. Nor does INCOMPLETE under it: the
     // missing responses may be the prover's withheld requests, and paying the seat would charge
-    // the requester for that.
+    // the requester for that. Nor does a released request settled unopened: no outcome was
+    // computed, and the seat, which can always open, opens what pays it.
     let incomplete = state == NO_ANSWER && u32_at(data, RESULT_CODE)? == INCOMPLETE;
-    let seat_paid = state != EXPIRED && state != OPEN && state != COMMITTED && !incomplete && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
+    let concluded = !matches!(state, EXPIRED | OPEN | COMMITTED | RELEASED);
+    let seat_paid = concluded && !incomplete && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
     let bond_back = if state == FAULTED { 0 } else { bond };
     let prover = (if prover_paid { f.prover } else { 0 }).checked_add(bond_back)?;
     let seat = if seat_paid { f.seat } else { 0 };
@@ -1294,6 +1317,11 @@ pub struct Answer<'a> {
     /// How many requests the session sent ([`request::N_REQUESTS`]); every response matched every
     /// query. The value, the date and [`result`] are response 0's; [`response`] reads each.
     pub n_requests: u8,
+    /// [`request::FIRST_MATCH`]: a value was taken at its first occurrence, the rest of its body
+    /// not parsed. A consumer that needs a duplicated key, or a body that is not one JSON value
+    /// after the value, refused asks queries that read the whole body
+    /// (`pqtlsn_sol_extract::Query::whole`), which it finds in [`Answer::query`]: then this is false.
+    pub first_match: bool,
     pub date_unix: u64,
     pub kind: u8,
     pub value: &'a [u8],
@@ -1340,6 +1368,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         query: data.get(QUERY..)?,
         n_queries: *data.get(N_QUERIES)?,
         n_requests: *data.get(N_REQUESTS)?,
+        first_match: *data.get(FIRST_MATCH)? != 0,
         date_unix: u64_at(data, RESULT_DATE)?,
         kind: *data.get(RESULT_KIND)?,
         value: data.get(RESULT_VALUE..RESULT_VALUE + len.min(128))?,
@@ -1450,6 +1479,9 @@ pub struct Response<'a> {
     pub date_unix: u64,
     /// The slot at which the request concluded.
     pub slot: u64,
+    /// A query took its value at its first occurrence in this response, the rest of the body not
+    /// parsed ([`request::ENTRY_FIRST_MATCH`]).
+    pub first_match: bool,
     data: &'a [u8],
     results: &'a [u8],
 }
@@ -1530,7 +1562,14 @@ pub fn response<'a, H: Sha256>(
     if entry[ENTRY_FLAGS] & ENTRY_WHOLE == 0 || u32_at(entry, ENTRY_CODE)? != 0 {
         return None;
     }
-    Some(Response { index: u8::try_from(i).ok()?, date_unix: u64_at(entry, ENTRY_DATE)?, slot: u64_at(data, RESULT_SLOT)?, data, results })
+    Some(Response {
+        index: u8::try_from(i).ok()?,
+        date_unix: u64_at(entry, ENTRY_DATE)?,
+        slot: u64_at(data, RESULT_SLOT)?,
+        first_match: entry[ENTRY_FLAGS] & ENTRY_FIRST_MATCH != 0,
+        data,
+        results,
+    })
 }
 
 #[inline]
@@ -1893,8 +1932,9 @@ mod tests {
     }
 
     /// Settlement pays the escrow out whole, by the table of [`super::payout`]: the bond back on
-    /// every outcome but FAULTED, the seat paid whenever its release landed but for NO_ANSWER
-    /// unchecked, nobody but the requester on expiry.
+    /// every outcome but FAULTED, the seat paid when its release landed and the request concluded
+    /// but for NO_ANSWER unchecked, nobody but the requester on expiry or for a release settled
+    /// unopened.
     #[test]
     fn the_payout_pays_the_escrow_out_by_the_outcome() {
         use super::request::*;
@@ -1914,7 +1954,8 @@ mod tests {
         assert_eq!(payout(&d, FULFILLED), p(pf + bond, sf, bp + bs, 0));
         assert_eq!(payout(&d, FAULTED), p(0, sf, bs, pf + bp + bond));
         assert_eq!(payout(&d, NO_ANSWER), p(bond, sf, bs, pf + bp));
-        assert_eq!(payout(&d, RELEASED), p(bond, sf, bs, pf + bp));
+        // Released and never opened: nothing was computed, so nobody is paid; the bond back.
+        assert_eq!(payout(&d, RELEASED), p(bond, 0, 0, pf + sf + bp + bs));
         assert_eq!(payout(&d, EXPIRED), p(bond, 0, 0, pf + sf + bp + bs));
         d[PROVER_PAY] = PAY_ON_MATCH;
         assert_eq!(payout(&d, UNANSWERED), p(bond, sf, bs, pf + bp));

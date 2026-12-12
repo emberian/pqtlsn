@@ -54,7 +54,10 @@
 //!   `tags+close`); a prover's further KiB of response also carries the SOL of uploading and
 //!   opening it ([`cost::PROVER_LAMPORTS_PER_RESPONSE_KIB`]), a further record the SOL of opening
 //!   it ([`cost::PROVER_LAMPORTS_PER_RECORD`]), a further query the SOL of reading every byte once
-//!   more ([`cost::PROVER_LAMPORTS_PER_QUERY_KIB`]).
+//!   more ([`cost::PROVER_LAMPORTS_PER_QUERY_KIB`]). A seat's carry the same opening (not the
+//!   upload): a released request nobody opens settles paying nobody (docs/DESIGN.md §4), so the
+//!   seat may have to open the whole response itself, the allowance's KiB past the expected
+//!   response included.
 //!
 //! What the floors leave out, and why:
 //! - The engine. The per-KiB term prices pool templates only, and a pool request allows only the
@@ -62,9 +65,6 @@
 //!   authenticated rate is the rate.
 //! - A machine's idle hours. A floor prices the share of a machine a session occupies while it
 //!   runs; an operator whose machine waits for work most of the day prices that in its own floors.
-//! - The seat's chain work past its release. The seat sends one transaction, its release with the
-//!   first `Open`, whatever the request asks; the prover (or anyone) sends the `Open`s after it, so
-//!   the record and query terms are the prover's, and the stock seat's are zero.
 
 use crate::account::request;
 pub use pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES;
@@ -275,8 +275,8 @@ impl Floors {
     /// A seat's stock floors, the owner's choice above the modeled cost ([`cost::stock`] of
     /// [`cost::SEAT`]; `the_stock_floors_are_the_cost_model_at_its_prices` pins every number):
     /// 67 DREGG a session, the model's check surcharge on top under the check, 4.2 a started KiB of
-    /// template, and the model's further request, response record and KiB of response; nothing a
-    /// record opened or a query (its one transaction is the same whatever the request asks).
+    /// template, and the model's further request, response record, KiB of response, record opened
+    /// and query (the seat may have to open the whole response itself).
     pub const SEAT: Self = cost::stock(&cost::SEAT, 67 * DREGG, 4_200_000);
     /// A prover's stock floors, the owner's choice above the modeled cost ([`cost::stock`] of
     /// [`cost::PROVER`]): 69 DREGG a session, the model's check surcharge on top under the check,
@@ -487,12 +487,21 @@ pub mod cost {
     /// shape (docs/RUNNING_AN_ATTESTED_SEAT.md), carrying 3 authenticated sessions (its 5,632 MiB
     /// pool at 1,447 MiB a session); one transaction, its release with the first `Open`, asking
     /// 200,000 compute units (the two measure 60k to 180k for a small response, and the client
-    /// asks its simulated units with a margin), whatever the request asks: the `Open`s after it
-    /// are the prover's; a key record's rent (350,200 lamports) for every 1,024 endorsements its
-    /// key signs.
+    /// asks its simulated units with a margin); a key record's rent (350,200 lamports) for every
+    /// 1,024 endorsements its key signs; and the `Open`s after its first, which it sends when
+    /// nobody else has (an unopened release pays it nothing): a further KiB of response, record or
+    /// query costs it the prover's opening of it, not the upload.
     pub const SEAT: Party = Party {
         machine: Machine { micro_usd_per_hour: 96_900, sessions: 3 },
-        flow: Flow { transactions: 1, cu: 200_000, rent_left: 350_200 / 1_024, rent_held: 0, per_response_kib: 0, per_record: 0, per_query_kib: 0 },
+        flow: Flow {
+            transactions: 1,
+            cu: 200_000,
+            rent_left: 350_200 / 1_024,
+            rent_held: 0,
+            per_response_kib: open_lamports_per_kib(1),
+            per_record: PROVER_LAMPORTS_PER_RECORD,
+            per_query_kib: PROVER_LAMPORTS_PER_QUERY_KIB,
+        },
     };
 
     /// A prover: about 2 GB for an authenticated session, GCP `e2-medium` (2 shared vCPUs, 4 GB)
@@ -611,13 +620,14 @@ mod tests {
     /// One term recomputed by hand: a seat's session is the baseline's 132 MB and the 17 KiB of
     /// allowance past the expected response (10.54 MB), half of it sent at $0.12 a GB
     /// ($0.008552), a third of a $0.0969-an-hour machine for 10.8 s ($0.0000969), and 7,341
-    /// lamports at $150 a SOL ($0.00110): $0.00975, $0.01462 with the margin, 29.2 DREGG at
-    /// $0.000500 a DREGG, 30 at two figures rounded up.
+    /// lamports of its own flow and 27,931 of opening the 17 KiB at one query (1,643 a KiB) at $150
+    /// a SOL ($0.00529): $0.01394, $0.02091 with the margin, 41.8 DREGG at $0.000500 a DREGG, 42 at
+    /// two figures rounded up.
     #[test]
     fn the_stock_floors_are_the_cost_model_at_its_prices() {
         assert_eq!(
             Floors::SEAT,
-            Floors { base: d(67, 0), checked: d(91, 0), per_kb: d(4, 20), ..cost::floors(&cost::SEAT) },
+            Floors { base: d(67, 0), checked: d(92, 0), per_kb: d(4, 20), ..cost::floors(&cost::SEAT) },
             "the owner's seat floors"
         );
         assert_eq!(
@@ -628,14 +638,14 @@ mod tests {
         assert_eq!(
             cost::floors(&cost::SEAT),
             Floors {
-                base: d(30, 0),
-                checked: d(54, 0),
+                base: d(42, 0),
+                checked: d(67, 0),
                 per_kb: d(4, 10),
                 per_request: d(3, 90),
                 per_response_record: d(2, 30),
-                per_response_kb: d(0, 12),
-                per_opened_record: 0,
-                per_query_kb: 0,
+                per_response_kb: d(0, 86),
+                per_opened_record: d(0, 15),
+                per_query_kb: d(0, 11),
             }
         );
         assert_eq!(
@@ -664,12 +674,18 @@ mod tests {
         // A record: ChaCha20-Poly1305's 8,443 CU at eight queries (the costlier suite a record) at
         // the priority fee, and 256 of an `Open`'s 5,440 bytes of a signature.
         assert_eq!(cost::PROVER_LAMPORTS_PER_RECORD, 84 + 236);
-        let (kb, sol) = ((ALLOWANCE_KIB - EXPECTED_KIB) * PER_RESPONSE_KIB_KB, 0);
+        // The seat opens as the prover does, without the upload.
+        assert_eq!(
+            (cost::SEAT.flow.per_response_kib, cost::SEAT.flow.per_record, cost::SEAT.flow.per_query_kib),
+            (1_189 + 454, cost::PROVER_LAMPORTS_PER_RECORD, cost::PROVER_LAMPORTS_PER_QUERY_KIB)
+        );
+        let (kb, sol) = ((ALLOWANCE_KIB - EXPECTED_KIB) * PER_RESPONSE_KIB_KB, (ALLOWANCE_KIB - EXPECTED_KIB) * cost::SEAT.flow.per_response_kib);
+        assert_eq!(sol, 27_931);
         let seat_session = cost::nano_usd(&cost::SEAT, cost::SESSION_KB + kb, cost::flow_lamports(&cost::SEAT.flow) + sol);
-        assert_eq!(seat_session, 8_552_400 + 96_882 + 1_101_150);
-        // 29.24 DREGG before rounding: $0.0146 at $0.000500085 a DREGG.
+        assert_eq!(seat_session, 8_552_400 + 96_882 + 5_290_800);
+        // 41.81 DREGG before rounding: $0.0209 at $0.000500085 a DREGG.
         let raw = seat_session * 150 / 100 * u128::from(cost::DREGG_SUPPLY) * u128::from(DREGG) / (u128::from(cost::MCAP_USD) * 1_000_000_000);
-        assert_eq!(raw / 10_000, 2_924);
+        assert_eq!(raw / 10_000, 4_181);
         // Rounding is up, to two significant figures.
         assert_eq!([cost::dregg(0), cost::dregg(1)], [0, 1]);
     }
@@ -768,7 +784,7 @@ mod tests {
             let undeclared = f.floor(largest).total;
             let kib = (66_580u64 + 16_645).div_ceil(1024) - 22;
             assert_eq!(undeclared - declared, (256 - 3) * (f.per_response_record + f.per_opened_record) + kib * f.per_response_kb);
-            // Far above: at the stock floors about seven times (seat 680 against 91 DREGG).
+            // Far above: at the stock floors about eight times (seat 765 against 92 DREGG).
             assert!(undeclared > 5 * declared, "{f:?}");
         }
     }

@@ -1,12 +1,12 @@
 //! Cases for the demo pages' encoders (`sol/apps/lib/`, tested by `sol/apps/test/encode.test.mjs`):
-//! what the Rust clients build for a lockfile attestation, an escrow bet and a pool request, from
+//! what the Rust clients build for a lockfile attestation, an escrow payment and a pool request, from
 //! fixed inputs. The pages build every instruction in JavaScript; each must equal these bytes.
 //!
 //!   cd sol && cargo run -q -p pqtlsn-sol-client --example apps_fixtures > apps/test/fixtures.json
 
 use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
-use pqtlsn_escrow::{rule, Propose};
+use pqtlsn_escrow::{condition, Propose};
 use pqtlsn_sol_client::escrow::EscrowIx;
 use pqtlsn_sol_client::lockfile::{self as lf, AttIx};
 use pqtlsn_sol_client::question::pointer_query as query;
@@ -311,13 +311,13 @@ fn main() {
     lockfile["platforms"] = serde_json::json!([hex(&[0x70; 32])]);
 
     // --- the escrow --------------------------------------------------------------------------
-    let (party_a, party_b, base) = (addr(11), addr(12), addr(13));
+    let (payer, payee, base) = (addr(11), addr(12), addr(13));
     let eix = EscrowIx { program: addr(10), mint };
     // The neutral side: two seats by address, any attested seat of one image on one platform over
-    // the floors, and one prover neutral evidence must come from.
+    // the floors, and one prover neutral readings must come from; the payer's own seat first.
     let (image, platform, eprover) = ([0x6d; 32], [0x70; 32], addr(20));
-    let eseats = [addr(14), addr(15), addr(16), addr(17)];
-    let q_num = query("/result/unixtime", TYPE_NUMBER, "application/json", 1 << 16, true).expect("query").encode();
+    let eseats = [addr(14), addr(16), addr(17)];
+    let q_num = query("/properties/precipitationLast6Hours/value", TYPE_NUMBER, "application/geo+json", 1 << 16, true).expect("query").encode();
     let q_str = query("/a/0/b-c", TYPE_STRING, "application/json", 4096, true).expect("query").encode();
     // Typed segments no JSON-pointer text writes (review F2): a key with a slash, a key that is
     // digits, and both beside an index.
@@ -332,58 +332,67 @@ fn main() {
     let keys = [[0x11u8; 32], [0x22u8; 32]].concat();
     let template = pqtlsn_wire::digest::template_digest(&Keccak256, b"\x00\x00\x00\x01X\x00\x00\x00\x00");
     let p = Propose {
-        party_b,
+        payee,
         id: 77,
-        stake_a: 40_000_000,
-        stake_b: 60_000_000,
-        not_before: 1_796_900_000,
-        accept_deadline_slot: 1_000,
-        window_slots: 25,
-        expiry_slot: 5_000,
+        amount: 40_000_000,
+        payee_deposit: 6_000_000,
+        not_before: 1_796_946_780,
+        deadline: 1_797_205_980,
+        accept_by: 1_796_900_000,
         max_skew_s: 600,
-        rule: rule::GE,
+        condition: condition::GT,
         q: 1,
         n_neutral: 2,
+        own_seat: true,
         name_only: false,
         keys: &keys,
-        strike_kind: TYPE_NUMBER,
-        strike: b"1796899999.5",
+        value_kind: TYPE_NUMBER,
+        target: b"2.5",
         query_index: 0,
         template,
-        name: b"api.kraken.com",
+        name: b"api.weather.gov",
         query: &q_num,
         images: &image,
         platforms: &platform,
         floors: pqtlsn_sol_wire::accept::Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 1_700_000_000 },
         provers: &eprover,
     };
-    assert!(p.valid(&party_a), "the fixture's terms are valid");
-    let a_token = associated_token(&party_a, &mint);
-    let propose = eix.propose(party_a, a_token, &eseats, &p);
-    let mut bet = vec![0u8; p.bet_len()];
-    bet[..8].copy_from_slice(&pqtlsn_escrow::layout::bet::MAGIC);
-    p.write(&Keccak256, &base, &party_a, &eseats, &mut bet).expect("write");
-    let bet_addr = eix.bet(&party_a, &party_b, 77);
-    let b_token = associated_token(&party_b, &mint);
-    let th = pqtlsn_escrow::terms_hash(&Keccak256, &pqtlsn_escrow::Bet::read(&bet).expect("a bet"));
+    assert!(p.valid(&payer), "the fixture's terms are valid");
+    let payer_token = associated_token(&payer, &mint);
+    let written = |p: &Propose<'_>, seats: &[Address]| {
+        let mut d = vec![0u8; p.payment_len()];
+        d[..8].copy_from_slice(&pqtlsn_escrow::layout::payment::MAGIC);
+        p.write(&Keccak256, &base, &payer, seats, &mut d).expect("write");
+        d
+    };
+    let account = written(&p, &eseats);
+    // A pure payment naming no seat of the payer's: one neutral seat, nothing else listed.
+    let bare = Propose { id: 78, payee_deposit: 0, own_seat: false, n_neutral: 1, images: &[], platforms: &[], provers: &[], ..p };
+    assert!(bare.valid(&payer), "the bare fixture's terms are valid");
+    let bare_account = written(&bare, &eseats[1..2]);
+    let pay_addr = eix.payment(&payer, &payee, 77);
+    let payee_token = associated_token(&payee, &mint);
+    let th = pqtlsn_escrow::terms_hash(&Keccak256, &pqtlsn_escrow::Payment::read(&account).expect("a payment"));
     let escrow = serde_json::json!({
-        "program": b(&eix.program), "party_a": b(&party_a), "party_b": b(&party_b),
+        "program": b(&eix.program), "payer": b(&payer), "payee": b(&payee),
         "seats": eseats.iter().map(b).collect::<Vec<_>>(),
         "keys": hex(&keys), "template": hex(&template), "id": "77",
         "query_number": hex(&q_num), "query_string": hex(&q_str), "query_typed": q_typed,
-        "propose": ix_json(&propose),
-        "bet_address": b(&bet_addr), "vault": b(&eix.vault(&bet_addr)),
-        "bet_account": hex(&bet),
-        "neutral_image": hex(&image), "neutral_platform": hex(&platform), "neutral_prover": b(&eprover), "bet_base": b(&base),
+        "propose": ix_json(&eix.propose(payer, payer_token, &eseats, &p)),
+        "propose_bare": ix_json(&eix.propose(payer, payer_token, &eseats[1..2], &bare)),
+        "payment_address": b(&pay_addr), "vault": b(&eix.vault(&pay_addr)),
+        "payment_account": hex(&account), "bare_account": hex(&bare_account), "bare_address": b(&eix.payment(&payer, &payee, 78)),
+        "neutral_image": hex(&image), "neutral_platform": hex(&platform), "neutral_prover": b(&eprover), "payment_base": b(&base),
         "terms_hash": hex(&th),
-        "topic_id": hex(&bet[pqtlsn_escrow::layout::bet::TOPIC_ID..pqtlsn_escrow::layout::bet::TOPIC_ID + 32]),
-        "accept": ix_json(&eix.accept(party_b, bet_addr, b_token, &th)),
-        "submit": ix_json(&eix.submit(party_b, bet_addr, addr(18))),
-        "concede": ix_json(&eix.concede(party_b, bet_addr, a_token)),
-        "settle": ix_json(&eix.settle(party_b, bet_addr, a_token, b_token)),
-        "cancel": ix_json(&eix.cancel(party_b, bet_addr, a_token, party_a)),
-        "close": ix_json(&eix.close(party_b, bet_addr, a_token, party_a)),
-        "settle_and_close": eix.settle_and_close(party_b, bet_addr, a_token, b_token, party_a).iter().map(ix_json).collect::<Vec<_>>(),
+        "topic_id": hex(&account[pqtlsn_escrow::layout::payment::TOPIC_ID..pqtlsn_escrow::layout::payment::TOPIC_ID + 32]),
+        "accept": ix_json(&eix.accept(payee, pay_addr, payee_token, &th)),
+        "submit": ix_json(&eix.submit(payee, pay_addr, addr(18))),
+        "release": ix_json(&eix.concede(payer, pay_addr, payee_token)),
+        "refund": ix_json(&eix.concede(payee, pay_addr, payer_token)),
+        "settle": ix_json(&eix.settle(payee, pay_addr, payee_token)),
+        "cancel": ix_json(&eix.cancel(payee, pay_addr, payer_token, payer)),
+        "close": ix_json(&eix.close(payee, pay_addr, payer_token, payer)),
+        "settle_and_close": eix.settle_and_close(payee, pay_addr, payee_token, payer_token, payer).iter().map(ix_json).collect::<Vec<_>>(),
     });
 
     // --- a pool request (the base program) ---------------------------------------------------
@@ -486,11 +495,6 @@ fn main() {
         "default_fees": default_fees,
         "builder_token": b(&bix.builder_token()),
         "create_builder_token": ix_json(&bix.create_builder_token(requester)),
-        // A seat whose key nobody holds (the escrow page's placeholder own seat), of height 1: it
-        // never signs, so the smallest bitmap (and rent) will do.
-        "create_seat": ix_json(&bix.create_seat(requester, &[0x44; 32], &[0x55; 40], 1, 777_777, &[0x66; 32])),
-        "seat_address": b(&bix.pdas.seat(&requester, &[0x44; 32], &[0x55; 40], 1, 777_777, &[0x66; 32])),
-        "genesis": hex(&[0x44; 32]), "pk": hex(&[0x55; 40]), "height": 1, "expiry": "777777",
     });
 
     let out = serde_json::json!({

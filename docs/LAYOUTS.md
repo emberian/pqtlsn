@@ -477,6 +477,7 @@ Length: 65 bytes.
 | `request::BUILDER_BPS` (the builders' share of each fee paid, basis points) | 500 |
 | `timing::FASTEST_SLOT_MS` (ms: every count of slots that must last a time is counted at it) | 150 |
 | `timing::SLOWEST_SLOT_MS` (ms: every time computed from slots that must not be exceeded) | 600 |
+| `timing::TYPICAL_SLOT_MS` (ms: the slot time pages show before they read the cluster's) | 230 |
 | `timing::FINALITY_SLOTS` (how far finalized trails the newest slot, at most) | 32 |
 | `timing::DAY_SLOTS` (slots that last at least a day) | 576000 |
 | `records::CHUNK` | 64 |

@@ -572,10 +572,29 @@ pub const fn opener_cu(suite: u8) -> (u32, u32) {
     }
 }
 
+/// What a byte costs each query's extractor in an `Open`, compute units (measured, LiteSVM, 16.5 kB
+/// fixture): the share of a byte's units that grows with the request's queries.
+pub const QUERY_CU: u32 = 17;
+
+/// What a ciphertext byte costs an `Open` that only authenticates it (Poly1305, or GHASH, over a
+/// byte no reader reads: the early exit, `sol/program`'s `OpenState::open`), compute units, under
+/// the committed session's suite ([`crate::account::request::SUITE`]). The budget charges such a
+/// byte this much of a read byte's units ([`opener_cu`] and [`QUERY_CU`] for each query).
+#[must_use]
+pub const fn absorb_cu(suite: u8) -> u32 {
+    if suite == crate::account::request::SUITE_AES_128_GCM {
+        40
+    } else {
+        14
+    }
+}
+
 /// [`OPEN_BUDGET`] for a request of `n_queries` queries, each fed every byte, whose session ran
 /// `suite` ([`crate::account::request::SUITE`]): opening costs the opener's units a byte
-/// ([`opener_cu`]) plus 17 a byte for each query (measured, LiteSVM, 16.5 kB fixture), so the
-/// bytes one transaction opens are [`OPEN_CU`] over that, in whole 64-byte chunks.
+/// ([`opener_cu`]) plus [`QUERY_CU`] a byte for each query, so the bytes one transaction opens are
+/// [`OPEN_CU`] over that, in whole 64-byte chunks. A byte no reader reads costs less
+/// ([`absorb_cu`]), and the program charges it so: a response whose queries take their values
+/// early opens in fewer transactions than this count says.
 #[must_use]
 pub const fn open_budget(suite: u8, n_queries: usize) -> u32 {
     open_budget_beside(suite, n_queries, 0)
@@ -607,7 +626,7 @@ pub const fn open_budget_beside(suite: u8, n_queries: usize, room: u32) -> u32 {
         n_queries
     }) as u32;
     let (per_byte, fixed) = opener_cu(suite);
-    ((OPEN_CU - room - fixed) / (per_byte + 17 * n)) & !63
+    ((OPEN_CU - room - fixed) / (per_byte + QUERY_CU * n)) & !63
 }
 
 #[cfg(test)]

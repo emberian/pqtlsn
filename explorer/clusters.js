@@ -32,12 +32,12 @@ export const CLUSTERS = {
     mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB",
     decimals: 6,
     programs: {
-      sol: "GV2fcXGfYYjG7nfPVyQz5EHHRdMXstRqwWJTjTEkZjA3",
-      consumer: "374e1gCyAinvbpPhpMGrumoSJvbbnxEDQjnoxK3ph7hp",
-      sentry: "8czGNUzYQ53r2rsqxH7sAMrnjktgZwbLPrKPXvLAyV2s",
-      escrow: "9CreYT4P5YfS8HXpJ8AdqL1ppJdRrY1gNtw7eMMWcSCn",
-      lockfile: "EhMf6ETRKGwFQQaQGwjej6uYibcXzfhbHfkzuGTmSkuZ",
-      feeds: "8UdzXae5LMW5e8bcgFYCtCXhCVGDCpXCBW3XeEf2CQMz",
+      sol: "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo",
+      consumer: "E167DTttZqjRtA3JoDbiEkGAJxWDY7p4Le617rsF4rb6",
+      sentry: "7zpU9d9rzAL6kjNGETQzRMHEgrW9FaH6bw2n5r5dEG64",
+      escrow: "BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5",
+      lockfile: "5vxpm1W22NVMrDiBfbtvswNUsq6H5iAqxbJiL1bnmWva",
+      feeds: "4HRAKNEJkThqGALMzhMGhZ5nQVRyBYYb63F9E2MyVpU9",
     },
   },
   localnet: {

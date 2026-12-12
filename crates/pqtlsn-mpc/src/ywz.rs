@@ -574,7 +574,7 @@ impl Party {
         // garbler hashes its MACs under the evaluator's key on its share of t_g, the evaluator the
         // matching keys and its own share; the hashes sum to zero.
         if !evaluator {
-            let mut z = 0u128;
+            let mut z = gf128::Horner::new(chi);
             let mut g_idx = 0usize;
             for gate in &c.gates {
                 let Gate::And { a, b, out } = *gate else { continue };
@@ -586,12 +586,12 @@ impl Party {
                 if lam[b] == 1 {
                     m ^= masks.mac(a, 0);
                 }
-                z = gf128::mul(z ^ m, chi);
+                z.absorb(m);
                 g_idx += 1;
             }
-            self.net.send(0, z.to_le_bytes().to_vec())?;
+            self.net.send(0, z.take().to_le_bytes().to_vec())?;
         } else {
-            let mut z = 0u128;
+            let mut horner = gf128::Horner::new(chi);
             let mut g_idx = 0usize;
             for gate in &c.gates {
                 let Gate::And { a, b, out } = *gate else { continue };
@@ -615,9 +615,10 @@ impl Party {
                     t ^= masks.bits[a];
                 }
                 // M_0[t^0] = the keys on the garblers' shares ^ t^0 Delta_0.
-                z = gf128::mul(z ^ k ^ (delta & mask128(t == 1)), chi);
+                horner.absorb(k ^ (delta & mask128(t == 1)));
                 g_idx += 1;
             }
+            let mut z = horner.take();
             for g in 1..n {
                 let m = self.net.recv(g)?;
                 z ^= u128::from_le_bytes(m.as_slice().try_into().map_err(|_| MpcError::Malformed("check value"))?);

@@ -226,7 +226,7 @@ pad too; the buffer is then still the submitter's alone, holding the records it 
 |---|---|
 | OPEN | waiting for a commitment (`ATTEMPT` counts the reopens before it) |
 | COMMITTED | statement, endorsement, records and pad fixed; the serving seat releases, or after `release_end` it reopens |
-| RELEASED | secret recovered; anyone opens. After `release_end + OPEN_GRACE` (576,000 slots, at least a day) it settles unopened, paying the seat and returning the prover fee; nothing opens it after. |
+| RELEASED | secret recovered; anyone opens (the seat's release carries the first `Open`; the seat's daemon opens the rest of what pays it). After `release_end + OPEN_GRACE` (576,000 slots, at least a day) it settles unopened, paying nobody: both fees back to the requester, a bond to the prover; nothing opens it after. |
 | FULFILLED | a whole HTTP response, and every query matched |
 | UNANSWERED | a whole HTTP response that some query does not match. The first failing query (`RESULT_QUERY`), its code and the response's `Date` (`RESULT_DATE`, or 0) are recorded. |
 | NO_ANSWER | no HTTP response: a bad tag, truncation, a fatal alert, a malformed TLS layer; also a 408 under a tail shape. Under the response check, only what the server itself sent behind valid tags and, without `CHECK_CLOSE`, a truncation. |
@@ -448,7 +448,7 @@ under the response check (0 otherwise, and in mode A, where also `P = 0`). What 
 | NO_ANSWER, under the response check | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
 | NO_ANSWER `INCOMPLETE` (a list: fewer whole responses than requests, the stream ending cleanly) | `X` | 0 | 0 | `E` | `E + X` |
 | NO_ANSWER, without it | 0 (`X` is 0) | 0 | 0 | `E` | `E` |
-| RELEASED, never opened, after `OPEN_GRACE` | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
+| RELEASED, never opened, after `OPEN_GRACE` | `X` | 0 | 0 | `E` | `E + X` |
 | SEALED (self-proving: `P = 0`, `X = 0`) | 0 | `S` | `Bs` | 0 | `E` |
 | FAULTED | 0 | `S` | `Bs` | `P + Bp + X` | `E + X` |
 | EXPIRED, uncommitted | 0 (no bond was posted) | 0 | 0 | `E` | `E` |
@@ -459,6 +459,16 @@ under the response check (0 otherwise, and in mode A, where also `P = 0`). What 
 A builders' term the builders' account cannot take (closed, frozen, memo-gated) goes to the requester instead; a
 requester's term its account cannot take stays in the escrow for `CloseRequest`, which sweeps whatever the escrow
 holds (donations included) to the requester.
+
+**An unopened release pays nobody.** A released request whose response nobody opens settles after `OPEN_GRACE` with
+no outcome, and nobody is paid for an outcome the chain never computed: the same records, opened, could conclude
+NO_ANSWER `INCOMPLETE` (or unchecked) and pay the seat nothing, so paying it for silence would charge the requester for
+a non-answer. The duty to open lands on whoever an outcome pays, and the seat always can: its release carries the
+first `Open`, anyone sends the rest, and nothing closes the buffer or a batch's results account before settlement
+(`CloseBuffer` and `CloseRequest` wait for it). The prover opens what pays it (FULFILLED, UNANSWERED under
+`PAY_ON_ANSWER`); the stock seat opens the rest to the conclusion within its SOL budget (`open_lamports`,
+[RUNNING_A_SEAT](RUNNING_A_SEAT.md)), the second time it finds the request still released (the prover had its turn),
+and its floor carries the opening of what the request's limits allow. SEALED is concluded by the release itself.
 
 **When the prover is paid.** UNANSWERED is a whole, authentic HTTP response that does not match: a dated absence,
 but also a 403, a 429, a 5xx or a challenge page, which a prover at a bad vantage point can produce. The chain sees
@@ -827,15 +837,15 @@ readers.
   registration is the owner's, and only of a seat that never rotated and whose key no `Commit` took a leaf of; from
   then on the seat never rotates. It registers a fresh quote before the two days end, with a key that holds no
   authority: anyone may renew a record with fresh evidence of the same TD. Which TD a record names (key, image,
-  platform, link key, root, TEE, PPID hash, `MROWNER`) is fixed at its creation for everyone, the owner included, and a
-  renewal never makes its appraisal worse (status, TCB date, evaluation number); only the owner moves the endpoint
-  hint. So a seat on a platform Intel no longer accepts stops serving within 9 days at worst (7 for the collateral, 2
+  platform, link key, root, TEE, PPID hash, `MROWNER`) is fixed at its creation for everyone, the owner included; a
+  renewal writes the fresh appraisal, worse than the record's or not (a platform whose status slipped renews
+  honestly, and the consumers' floors decide its answers from then on); only the owner moves the endpoint hint. So a seat on a platform Intel no longer accepts stops serving within 9 days at worst (7 for the collateral, 2
   for the registration).
 - `Commit` of an attested seat copies its record's appraisal into the request (`APPRAISAL`, 248 bytes; zero for a seat
   that is not attested; `Reopen` zeroes it with the rest of the commitment). A consumer reads that copy with
   `attested_answer` beside the `Answer`, with no record, no seat account and no clock: by the rules above every answer
   of an attested seat was endorsed by the recorded key, and committed while a registration counted, and the copy is
-  the appraisal it was committed under (a renewal may improve the record afterwards, never the copy), so whether an
+  the appraisal it was committed under (a renewal may change the record afterwards, never the copy), so whether an
   answer is attested is fixed at its `Commit`. The seat's owner expiring or closing the seat afterwards, its
   registration lapsing or its record closing changes nothing, and an attested answer does not expire; what refuses a
   past answer is the consumer's own policy (an image or a platform dropped, a floor raised). An application that keeps
@@ -943,15 +953,16 @@ request's response limits allow beyond what a single request of the default limi
 can commit (the byte limit and the crossing record, the bytes the seat books), and for each query after the first a
 KiB of what an `Open` budgets (those bytes and 256 a record) (`pqtlsn_sol_wire::fees`: the seat's hello, the prover
 daemon, and the fees a client and the escrow page offer by default all use that one rule). The record and query terms
-are the prover's: the seat sends one transaction, its release with the first `Open`, whatever the request asks. A floor is paid only for a release, so it prices honest work
+are both parties': the seat may have to open the whole response itself (an unopened release pays nobody, §4), so its
+floor prices that opening too. A floor is paid only for a release, so it prices honest work
 across requests; a failed session is paid by nobody, whoever caused it (an expired request returns every fee to its
 requester), and admission bounds those (§5).
 
 The stock floors, which a profile that names none gets, are the owner's: a session floor of 67 DREGG for a seat
 and 69 for a prover, and 4.2 a started KiB of template for both (2026-12-12). They sit above what a cost model
 gives (`pqtlsn_sol_wire::fees::cost`, below), which is their justification; the checked floors add the model's
-check surcharge to them (24 DREGG for each party, the check and the two server `KeyUpdate`s it may follow: 91 and
-93), and the batch, response, record and query terms are the model's.
+check surcharge to them (25 DREGG for a seat and 24 for a prover, the check and the two server `KeyUpdate`s it may
+follow, apart only by rounding: 92 and 93), and the batch, response, record and query terms are the model's.
 `Floors::SEAT` and `Floors::PROVER` are made by `cost::stock`, which refuses at compile time a choice below the
 modeled cost. The model: each party's cost of a term in USD (the traffic it sends at an egress price, the share of its machine the session
 occupies while it runs, and for a session term its Solana transactions and rent), plus a margin, in DREGG at an
@@ -967,29 +978,29 @@ or read:
 | egress | $0.12 a GB, half the session's traffic sent | the same | **assumptions**: GCP premium-tier list price; the two parties send about the same; ingress is free |
 | machine | `c4-standard-2` TDX, $0.0969 an hour, 3 sessions at once | `e2-medium`, $0.03351 an hour, 1 session | GCP on demand, us-central1 ([RUNNING_AN_ATTESTED_SEAT](RUNNING_AN_ATTESTED_SEAT.md)); the prover's machine is an **assumption** (any with 2 GB) |
 | time | 10 s a baseline session, in proportion to traffic | the same | devnet readings 6.5 to 9.4 s (5.3 to 5.5 s in one process) |
-| Solana, per request | 1 transaction (release and first `Open`), 200,000 CU; a key record's rent over its 1,024 endorsements: 7,341 lamports | 3 transactions (upload with `Commit`, `Settle`, `CloseBuffer`), 200,000 CU; a small response buffer's 4,441,875 lamports held an hour at 7% a year (**assumption**): 17,035 lamports; and the `Open`s after the seat's first | 5,000 lamports a signature, 10,000 micro-lamports a CU asked (the seat's least, §3) |
-| opening | none past its release | AES-128-GCM (the costlier a byte) 116.2 CU a byte with one query, 230.9 with eight, linear between; ChaCha20-Poly1305 (the costlier a record) 8,443 CU a record at eight queries; `Open`s of 11,264 bytes (one query) to 5,440 (eight) a signature | LiteSVM, `attribution.rs` (`aes128_gcm_opens_within_the_cap_and_is_measured`, `a_record_s_open_cost_is_measured`) |
+| Solana, per request | 1 transaction (release and first `Open`), 200,000 CU; a key record's rent over its 1,024 endorsements: 7,341 lamports; and the `Open`s after its first when nobody else opens (an unopened release pays it nothing, §4) | 3 transactions (upload with `Commit`, `Settle`, `CloseBuffer`), 200,000 CU; a small response buffer's 4,441,875 lamports held an hour at 7% a year (**assumption**): 17,035 lamports; and the `Open`s after the seat's first | 5,000 lamports a signature, 10,000 micro-lamports a CU asked (the seat's least, §3) |
+| opening | the prover's rates (it may open the whole response itself) | AES-128-GCM (the costlier a byte) 116.2 CU a byte with one query, 230.9 with eight, linear between; ChaCha20-Poly1305 (the costlier a record) 8,443 CU a record at eight queries; `Open`s of 11,264 bytes (one query) to 5,440 (eight) a signature | LiteSVM, `attribution.rs` (`aes128_gcm_opens_within_the_cap_and_is_measured`, `a_record_s_open_cost_is_measured`) |
 | margin | 50% | 50% | **assumption** |
 | ***Per-session cost, USD*** (the baseline and the 17 KiB of allowance past the expected response) | | | |
 | egress (71 MB sent) | 0.00855 | 0.00855 | |
 | machine | 0.00010 | 0.00010 | |
-| Solana | 0.00110 | 0.01009 | the prover's upload and opening of the 17 KiB too |
-| total | 0.00975 | 0.01874 | |
+| Solana | 0.00529 | 0.01009 | the opening of the 17 KiB too (27,931 lamports), and the prover's upload of it |
+| total | 0.01394 | 0.01874 | |
 | ***Modeled floors, DREGG*** (cost × 1.5, rounded up to two significant figures) | | | |
-| session (132 MB, study §2.1, and 17 KiB past the expected response at the KiB rate) | 30 | 57 | |
-| under the check (191 MB, study §2.1; the same 17 KiB; two followed server `KeyUpdate`s, 38.3 MB each, measured) | 54 | 81 | |
+| session (132 MB, study §2.1, and 17 KiB past the expected response at the KiB rate) | 42 | 57 | |
+| under the check (191 MB, study §2.1; the same 17 KiB; two followed server `KeyUpdate`s, 38.3 MB each, measured) | 67 | 81 | |
 | a started KiB of template (22 MB: 5.7 MB online and 16 MB offline a kB, LR §3) | 4.1 | 4.1 | |
 | a further request of a batch (21.3 MB, measured) | 3.9 | 3.9 | |
 | a further response record under the check (12.6 MB, measured) | 2.3 | 2.3 | |
-| a further KiB a prover can commit (0.62 MB, measured; for a prover also its upload and opening with one query, 2,955 lamports) | 0.12 | 1.5 | |
-| a further record opened (for a prover 320 lamports: its units at eight queries and 256 bytes of an `Open`) | 0 | 0.15 | |
-| a further query, a KiB an `Open` budgets (for a prover 238 lamports: its units and signatures, eight queries less one, over seven) | 0 | 0.11 | |
+| a further KiB a prover can commit (0.62 MB, measured; its opening with one query, 1,643 lamports, and for a prover also its upload: 2,955) | 0.86 | 1.5 | |
+| a further record opened (320 lamports: its units at eight queries and 256 bytes of an `Open`) | 0.15 | 0.15 | |
+| a further query, a KiB an `Open` budgets (238 lamports: its units and signatures, eight queries less one, over seven) | 0.11 | 0.11 | |
 | ***Stock floors, DREGG*** (the owner's session and template floors; the rest as modeled) | | | |
-| session | **67** | **69** | the owner's choice, above 30 and 57 |
-| under the check | 91 | 93 | the session floor plus the model's 24 |
+| session | **67** | **69** | the owner's choice, above 42 and 57 |
+| under the check | 92 | 93 | the session floor plus the model's 25 and 24 |
 | a started KiB of template | **4.2** | **4.2** | the owner's choice, above 4.1 |
-| a further request, response record, KiB | 3.9, 2.3, 0.12 | 3.9, 2.3, 1.5 | as modeled |
-| a further record opened, query KiB | 0, 0 | 0.15, 0.11 | as modeled |
+| a further request, response record, KiB | 3.9, 2.3, 0.86 | 3.9, 2.3, 1.5 | as modeled |
+| a further record opened, query KiB | 0.15, 0.11 | 0.15, 0.11 | as modeled |
 
 The session's traffic is the baseline: two parties, the authenticated engine, a plain GET and a three-record
 response, with base OT and preprocessing (`RESPONSE_CHECK_STUDY_2026-12-11.md` §2.1). Egress is most of every
@@ -997,9 +1008,9 @@ term, so the floors move almost in proportion to the egress price and inversely 
 session terms only. The engine has no term: only pool templates are priced per KiB, and a pool request allows only
 the authenticated engine. A machine's idle hours are not in a floor: an operator whose machine waits for work most of
 the day prices that in its own floors. The builders' share stays 5% on top (§4). The default `max_bond` is the bond
-of a stock seat's floor for the longest checked template with the default limits, 377.79 DREGG. At the stock floors a
-single request of the default limits and one query pays 67 / 69 DREGG (91 / 93 checked); the largest request (32
-requests, 256 records, `MAX_BUFFER`, eight queries, the longest template, checked) 1,069.80 to a seat and 1,304.97 to a
+of a stock seat's floor for the longest checked template with the default limits, 378.84 DREGG. At the stock floors a
+single request of the default limits and one query pays 67 / 69 DREGG (92 / 93 checked); the largest request (32
+requests, 256 records, `MAX_BUFFER`, eight queries, the longest template, checked) 1,265.57 to a seat and 1,304.97 to a
 prover.
 
 ## 11. Attacks, and what stops each
@@ -1035,7 +1046,7 @@ programs built on the base state their own rules in their documents (§9).
 | A consumer reads matched rows of an UNANSWERED request as values | `account::result` returns rows only for FULFILLED | §2 |
 | A stale answer replayed to a consumer | The example consumer refuses an answer no newer than the last it used | `sol/consumer/src/lib.rs` |
 | A commitment at the deadline slot | `Commit` requires `slot < commit_by ≤ deadline` | §2 |
-| A RELEASED request nobody opens; a settled request nobody closes | Settlement after `OPEN_GRACE`; anyone closes after `CLOSE_GRACE` | §2; `a_released_request_nobody_opens_settles_after_the_open_grace`, `anyone_closes_a_settled_request_after_the_close_grace` |
+| A RELEASED request nobody opens; a settled request nobody closes | Settlement after `OPEN_GRACE`, paying nobody (the seat, which always can, opens what pays it); anyone closes after `CLOSE_GRACE` | §2; `a_released_request_nobody_opens_settles_after_the_open_grace`, `anyone_closes_a_settled_request_after_the_close_grace` |
 | A seat closed and re-created at its address with another key, or with the same contents | Content address; the first key's record (`KEY_USED`) | §2; `a_closed_seat_cannot_come_back_at_its_address` |
 | A third party creates a seat account naming another's seat keys | A seat serves only seat accounts its owner made; a Jorts key is accepted once in the program's life | §2 |
 | A seat that refuses or stalls a request | With several listed seats another serves; with one the request expires and every amount returns | §2 |

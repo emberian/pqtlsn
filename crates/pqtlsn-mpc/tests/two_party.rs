@@ -420,9 +420,13 @@ fn a_checked_session_follows_a_server_key_update_and_commits_the_answer() {
         assert_eq!(committed.len(), 5, "{engine:?}: a ticket, the first half, the KeyUpdate, the rest, close_notify");
         assert_eq!(committed[2].len(), 27, "the KeyUpdate alone in its record");
         assert_eq!(n.response_records, committed);
-        let opened =
-            pqtlsn_mpc::notarize::decrypt_response(CipherSuite::ChaCha20Poly1305Sha256, &n.release.server_application_traffic_secret, &committed)
-                .unwrap();
+        let opened = pqtlsn_mpc::notarize::decrypt_response(
+            CipherSuite::ChaCha20Poly1305Sha256,
+            &n.release.server_application_traffic_secret,
+            &committed,
+            pqtlsn_wire::table::Check::TagsAndClose,
+        )
+        .unwrap();
         assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
         println!(
             "KEYUPDATE {engine:?}: no update {plain_ands} AND, response phase {plain_rounds} rounds; one update {ands} AND (+{}), {rounds} rounds",
@@ -459,9 +463,13 @@ fn a_checked_session_follows_two_server_key_updates_and_not_a_third() {
         let n = r.unwrap_or_else(|e| panic!("{engine:?}, two updates: {e:?}"));
         let committed = committed.expect("two updates: committed");
         assert_eq!(committed.len(), 7, "{engine:?}: a ticket, three pieces, two KeyUpdates, close_notify");
-        let opened =
-            pqtlsn_mpc::notarize::decrypt_response(CipherSuite::ChaCha20Poly1305Sha256, &n.release.server_application_traffic_secret, &committed)
-                .unwrap();
+        let opened = pqtlsn_mpc::notarize::decrypt_response(
+            CipherSuite::ChaCha20Poly1305Sha256,
+            &n.release.server_application_traffic_secret,
+            &committed,
+            pqtlsn_wire::table::Check::TagsAndClose,
+        )
+        .unwrap();
         assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
         println!(
             "KEYUPDATE2 {engine:?}: five pieces {plain_bytes} B, {plain_ands} AND, {plain_rounds} rounds; two updates {bytes} B (+{}), {ands} AND (+{}), {rounds} rounds (+{})",

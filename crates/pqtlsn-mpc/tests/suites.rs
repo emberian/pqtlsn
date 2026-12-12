@@ -97,7 +97,7 @@ fn clear_engine_matches_the_server_for_all_groups_and_suites() {
             assert_eq!(seen.request, REQUEST);
             assert!(seen.client_finished_ok);
             assert_eq!(n.response_plaintext, RESPONSE);
-            assert_eq!(decrypt_response(suite, &seen.sats, &n.response_records).unwrap().plaintext, RESPONSE);
+            assert_eq!(decrypt_response(suite, &seen.sats, &n.response_records, pqtlsn_wire::table::Check::Off).unwrap().plaintext, RESPONSE);
             assert!(n.response_close_notify);
         }
     }

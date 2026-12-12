@@ -461,10 +461,19 @@ pub enum Artifact {
     /// Theorem `PqTlsn.Circuit.Gf128.gf128_circuit_eval` (Karatsuba to single bits). 2,187 AND,
     /// none when one operand is public.
     Gf128Mul,
+    /// The tail of the response check's AES-128-GCM record verdict (`crate::respcheck`): inputs
+    /// the GHASH value `s` (coefficients) at 0, `E_K(J0)` at 128, the received tag at 256, the
+    /// keystream block of the last ciphertext block at 384, that block zero-padded at 512 (these
+    /// four in byte order), a one-hot byte position at 640 (16 bits), the public flags `l = 3` at
+    /// 656 and `l = 6` at 657; outputs `ok` (the tag `toBlock s ⊕ E_K(J0)` equals the received
+    /// one), the decrypted byte at the position (8), the first two decrypted bytes gated by
+    /// `l = 3` (16) and the first five gated by `l = 6` (40). Theorem
+    /// `PqTlsn.Circuit.GcmCheck.gcm_tail_eval`. Called by the `gcm_record_*` programs.
+    GcmTail,
 }
 
 impl Artifact {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -494,6 +503,7 @@ impl Artifact {
         Self::Aes128Cipher,
         Self::Aes256Cipher,
         Self::Gf128Mul,
+        Self::GcmTail,
     ];
 
     /// The decode circuit for `parties` shares rounded to `bits` bits, if one is emitted.
@@ -541,6 +551,7 @@ impl Artifact {
             Self::Aes128Cipher => "aes128_cipher",
             Self::Aes256Cipher => "aes256_cipher",
             Self::Gf128Mul => "gf128_mul",
+            Self::GcmTail => "gcm_tail",
         }
     }
 
@@ -577,6 +588,7 @@ impl Artifact {
             Self::Aes128Cipher => include_str!("../artifacts/aes128_cipher.xorand"),
             Self::Aes256Cipher => include_str!("../artifacts/aes256_cipher.xorand"),
             Self::Gf128Mul => include_str!("../artifacts/gf128_mul.xorand"),
+            Self::GcmTail => include_str!("../artifacts/gcm_tail.xorand"),
         }
     }
 
@@ -804,10 +816,50 @@ pub enum Program {
     ReqTagN4,
     /// 5 parties.
     ReqTagN5,
+    /// As [`Program::TrafficKeysSha256`] with a 16-byte key (`TLS_AES_128_GCM_SHA256`): from a
+    /// traffic secret (32 bytes), `HKDF-Expand-Label(s, "key", "", 16) ‖ HKDF-Expand-Label(s, "iv",
+    /// "", 12)`, the response check's server write key and IV from `SATS_n`. Theorem
+    /// `PqTlsn.Circuit.Resumption.trafficKeys_eval` at `kl = 16`.
+    TrafficKeysSha256K16,
+    /// The response check's AES-128-GCM key stage (`keyProg 8`): input the AES-128 key (16
+    /// bytes); outputs the round keys (1408 bits, [`Artifact::Aes128Expand`]'s order) and
+    /// `H^1 .. H^8` for `H = AES_K(0^128)`, 128 coefficients each (`x^c` at `c`). Theorem
+    /// `PqTlsn.Circuit.GcmCheck.gcm_key_eval`.
+    GcmKeyK8,
+    /// As [`Program::GcmKeyK8`] with `H^1 .. H^32` (`keyProg 32`).
+    GcmKeyK32,
+    /// The response check's verdict on one AES-128-GCM record of at most `K G = 8` GHASH blocks
+    /// (`recordProg 8 1`): inputs the round keys (1408), the IV (96, byte order), `H^1 .. H^8`
+    /// (128 coefficients each), then at `b = 1504 + 128 K` the record's public layout
+    /// (`PqTlsn.Circuit.GcmCheck.recordInput`: `[seq]64`, the last block's counter, the one-hot
+    /// of `(l - 1) mod 16`, `l = 3`, `l = 6`, the received tag, the GHASH blocks reversed in `K G`
+    /// slots); outputs `pass`, then gated by it the last inner-plaintext byte (8), for `l = 3` the
+    /// first two (16), and whether a 6-byte inner plaintext is one `KeyUpdate` (1). Theorem
+    /// `PqTlsn.Circuit.GcmCheck.gcm_record_eval`.
+    GcmRecordK8G1,
+    /// `recordProg 8 2`: at most 16 GHASH blocks.
+    GcmRecordK8G2,
+    /// `recordProg 8 4`: at most 32 GHASH blocks.
+    GcmRecordK8G4,
+    /// `recordProg 8 8`: at most 64 GHASH blocks.
+    GcmRecordK8G8,
+    /// `recordProg 32 1`: at most 32 GHASH blocks, with `H^1 .. H^32`.
+    GcmRecordK32G1,
+    /// `recordProg 32 2`: at most 64 GHASH blocks.
+    GcmRecordK32G2,
+    /// `recordProg 32 4`: at most 128 GHASH blocks.
+    GcmRecordK32G4,
+    /// `recordProg 32 8`: at most 256 GHASH blocks.
+    GcmRecordK32G8,
+    /// `recordProg 32 16`: at most 512 GHASH blocks.
+    GcmRecordK32G16,
+    /// `recordProg 32 33`: at most 1,056 GHASH blocks, a TLS 1.3 record's most (`2^14 + 256`
+    /// bytes of ciphertext, 1,042 blocks).
+    GcmRecordK32G33,
 }
 
 impl Program {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 53] = [
         Self::HandshakeN2K6,
         Self::HandshakeN3K6,
         Self::HandshakeN4K7,
@@ -848,7 +900,52 @@ impl Program {
         Self::ReqTagN3,
         Self::ReqTagN4,
         Self::ReqTagN5,
+        Self::TrafficKeysSha256K16,
+        Self::GcmKeyK8,
+        Self::GcmKeyK32,
+        Self::GcmRecordK8G1,
+        Self::GcmRecordK8G2,
+        Self::GcmRecordK8G4,
+        Self::GcmRecordK8G8,
+        Self::GcmRecordK32G1,
+        Self::GcmRecordK32G2,
+        Self::GcmRecordK32G4,
+        Self::GcmRecordK32G8,
+        Self::GcmRecordK32G16,
+        Self::GcmRecordK32G33,
     ];
+
+    /// The response check's AES-128-GCM key stage with `H^1 .. H^k`, if one is emitted.
+    #[must_use]
+    pub fn gcm_key(k: usize) -> Option<Self> {
+        match k {
+            8 => Some(Self::GcmKeyK8),
+            32 => Some(Self::GcmKeyK32),
+            _ => None,
+        }
+    }
+
+    /// The response check's AES-128-GCM record verdict for `k` powers and `g` groups, if one is
+    /// emitted ([`Program::GCM_RECORD_GROUPS`]).
+    #[must_use]
+    pub fn gcm_record(k: usize, g: usize) -> Option<Self> {
+        match (k, g) {
+            (8, 1) => Some(Self::GcmRecordK8G1),
+            (8, 2) => Some(Self::GcmRecordK8G2),
+            (8, 4) => Some(Self::GcmRecordK8G4),
+            (8, 8) => Some(Self::GcmRecordK8G8),
+            (32, 1) => Some(Self::GcmRecordK32G1),
+            (32, 2) => Some(Self::GcmRecordK32G2),
+            (32, 4) => Some(Self::GcmRecordK32G4),
+            (32, 8) => Some(Self::GcmRecordK32G8),
+            (32, 16) => Some(Self::GcmRecordK32G16),
+            (32, 33) => Some(Self::GcmRecordK32G33),
+            _ => None,
+        }
+    }
+
+    /// The emitted `(K, G)` classes of the AES-128-GCM record verdict, by `K`, `G` ascending.
+    pub const GCM_RECORD_GROUPS: [(usize, &'static [usize]); 2] = [(8, &[1, 2, 4, 8]), (32, &[1, 2, 4, 8, 16, 33])];
 
     /// The ML-KEM handshake program for SHA-384 suites, `parties` shares rounded to `bits` bits.
     #[must_use]
@@ -942,6 +1039,19 @@ impl Program {
             Self::ReqTagN3 => "req_tag_n3",
             Self::ReqTagN4 => "req_tag_n4",
             Self::ReqTagN5 => "req_tag_n5",
+            Self::TrafficKeysSha256K16 => "traffic_keys_sha256_k16",
+            Self::GcmKeyK8 => "gcm_key_k8",
+            Self::GcmKeyK32 => "gcm_key_k32",
+            Self::GcmRecordK8G1 => "gcm_record_k8_g1",
+            Self::GcmRecordK8G2 => "gcm_record_k8_g2",
+            Self::GcmRecordK8G4 => "gcm_record_k8_g4",
+            Self::GcmRecordK8G8 => "gcm_record_k8_g8",
+            Self::GcmRecordK32G1 => "gcm_record_k32_g1",
+            Self::GcmRecordK32G2 => "gcm_record_k32_g2",
+            Self::GcmRecordK32G4 => "gcm_record_k32_g4",
+            Self::GcmRecordK32G8 => "gcm_record_k32_g8",
+            Self::GcmRecordK32G16 => "gcm_record_k32_g16",
+            Self::GcmRecordK32G33 => "gcm_record_k32_g33",
         }
     }
 
@@ -988,6 +1098,19 @@ impl Program {
             Self::ReqTagN3 => include_str!("../artifacts/req_tag_n3.prog"),
             Self::ReqTagN4 => include_str!("../artifacts/req_tag_n4.prog"),
             Self::ReqTagN5 => include_str!("../artifacts/req_tag_n5.prog"),
+            Self::TrafficKeysSha256K16 => include_str!("../artifacts/traffic_keys_sha256_k16.prog"),
+            Self::GcmKeyK8 => include_str!("../artifacts/gcm_key_k8.prog"),
+            Self::GcmKeyK32 => include_str!("../artifacts/gcm_key_k32.prog"),
+            Self::GcmRecordK8G1 => include_str!("../artifacts/gcm_record_k8_g1.prog"),
+            Self::GcmRecordK8G2 => include_str!("../artifacts/gcm_record_k8_g2.prog"),
+            Self::GcmRecordK8G4 => include_str!("../artifacts/gcm_record_k8_g4.prog"),
+            Self::GcmRecordK8G8 => include_str!("../artifacts/gcm_record_k8_g8.prog"),
+            Self::GcmRecordK32G1 => include_str!("../artifacts/gcm_record_k32_g1.prog"),
+            Self::GcmRecordK32G2 => include_str!("../artifacts/gcm_record_k32_g2.prog"),
+            Self::GcmRecordK32G4 => include_str!("../artifacts/gcm_record_k32_g4.prog"),
+            Self::GcmRecordK32G8 => include_str!("../artifacts/gcm_record_k32_g8.prog"),
+            Self::GcmRecordK32G16 => include_str!("../artifacts/gcm_record_k32_g16.prog"),
+            Self::GcmRecordK32G33 => include_str!("../artifacts/gcm_record_k32_g33.prog"),
         }
     }
 

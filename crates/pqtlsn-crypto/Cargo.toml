@@ -16,9 +16,33 @@ getrandom = { workspace = true }
 fips204 = { workspace = true }
 # Fixed-key AES for the garbling hash (ot::aes_hash): ARMv8 / AES-NI instructions behind a safe API,
 # constant-time bitsliced fallback. RustCrypto, no further dependencies of note.
-aes = "0.9"
+aes = { version = "=0.9.4", features = ["zeroize"] }
+# The standard primitives, RustCrypto's 2025-26 generation (digest 0.11 / cipher 0.5, as aes, polyval
+# and chacha20 here): portable safe Rust with SHA-NI / ARMv8 SHA2+SHA3 / AES-NI / CLMUL backends picked
+# at run time. Our modules keep only the internals the MPC needs (compression functions, HMAC chaining
+# states, the Montgomery ladder, GHASH block layout).
+sha2 = { version = "=0.11.3", default-features = false, features = ["zeroize"] }
+sha3 = { version = "=0.12.0", default-features = false, features = ["zeroize"] }
+shake = { version = "=0.1.0", default-features = false, features = ["zeroize"] }
+keccak = "=0.2.3"
+hmac = { version = "=0.13.0", features = ["zeroize"] }
+hkdf = "=0.13.0"
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+ghash = { version = "=0.6.0", features = ["zeroize"] }
+curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+# HPKE (RFC 9180) for the sealed box: DHKEM(X25519, HKDF-SHA256) + ChaCha20Poly1305 only.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "chacha", "hkdfsha2"] }
 # The notary's byte layouts; this crate supplies their host Keccak-256.
 pqtlsn-wire = { path = "../pqtlsn-wire" }
+
+# POLYVAL (RFC 8452), whose field is gf128's with every element's bits reversed: CLMUL / PMULL behind a
+# safe API with runtime detection, constant-time portable fallback (gf128::Horner). Other targets
+# (wasm, SBF) keep gf128's own multiply.
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+polyval = { version = "=0.7.3", features = ["zeroize"] }
+# ChaCha20 (RFC 8439) and its 64-bit-counter original for rng::Prg, with AVX2 / SSE2 / NEON backends
+# picked at run time (x86) or compile time (aarch64). Other targets keep chacha20.rs's own rounds.
+chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "legacy", "zeroize"] }
 
 # A seat in a browser tab: the clocks and randomness the host page supplies (src/platform.rs).
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

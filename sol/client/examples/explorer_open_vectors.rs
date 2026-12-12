@@ -89,12 +89,12 @@ fn open(
     let mut x = Readers { queries: qs, ext: &mut ext, spec: &mut spec, requests };
     let mut st = OpenState::read(&vec![0u8; core::mem::size_of::<OpenState>()]).unwrap();
     assert!(st.reveal(&HostSha, &mut x, secret, suite as u8));
-    let mut entries: Vec<Option<(u32, u8, u64)>> = vec![None; requests as usize];
+    let mut entries: Vec<Option<(u32, u8, u64, bool)>> = vec![None; requests as usize];
     let mut values: Vec<Vec<(u32, u8, Vec<u8>)>> = vec![vec![(0, 0, Vec::new()); qs.len()]; requests as usize];
     let outcome = loop {
         let put = |p: Put<'_>| match p {
             Put::Query { response, k, result } => values[response as usize][k] = (result.code, result.kind, result.value.to_vec()),
-            Put::Entry { response, code, query, date_unix } => entries[response as usize] = Some((code, query, date_unix)),
+            Put::Entry { response, code, query, date_unix, first_match } => entries[response as usize] = Some((code, query, date_unix, first_match)),
         };
         match st.open(&HostSha, &mut x, buf, n, u32::MAX, check, over, put) {
             Ok(Progress::Done(o)) => break o,
@@ -105,9 +105,9 @@ fn open(
     let whole = st.responses();
     let read = (0..whole as usize)
         .map(|i| {
-            let (code, query, date) = entries[i].expect("a response read whole has its entry");
+            let (code, query, date, first_match) = entries[i].expect("a response read whole has its entry");
             serde_json::json!({
-                "code": code, "query": query, "date": date.to_string(),
+                "code": code, "query": query, "date": date.to_string(), "first_match": first_match,
                 "values": values[i].iter().map(|(c, k, v)| serde_json::json!([c, k, hex(v)])).collect::<Vec<_>>(),
             })
         })

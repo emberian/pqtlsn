@@ -282,3 +282,60 @@ fn either_suite_through_the_aead_interface() {
         assert!(!r.finish(&kg, tag.try_into().unwrap()));
     }
 }
+
+/// `absorb` (authenticate without decrypting) and `peek` (decrypt anywhere, the state untouched),
+/// under either suite: a record taken in random pieces, each piece decrypted or only absorbed, then
+/// finished, decrypts every decrypted piece as the reference sealed it and agrees with the reference
+/// on the tag, a flipped bit in an absorbed piece included; `peek` of any range is the reference's
+/// plaintext there, from any state.
+#[test]
+fn absorbed_pieces_count_toward_the_tag_and_peeks_read_any_range() {
+    let mut rng = Rng(41);
+    for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 129, 1000, 4097, 16_384] {
+        let inner = rng.vec(len);
+        let iv = rng.bytes::<12>();
+        let seq = rng.next() % 9;
+        let key16 = rng.bytes::<16>();
+        let key32 = rng.bytes::<32>();
+        let (header, gct, gtag) = seal_record(&key16, &iv, seq, &inner);
+        let sealed = pqtlsn_crypto::aead::chacha20_poly1305_seal(&key32, &tls13::record_nonce(&iv, seq), &tls13::record_aad(len + 16), &inner);
+        let (cct, ctag) = sealed.split_at(len);
+        let cases =
+            [(RecordKey::aes128_gcm(&key16), gct.clone(), gtag), (RecordKey::chacha20_poly1305(&key32), cct.to_vec(), ctag.try_into().unwrap())];
+        for (k, ct, tag) in cases {
+            for round in 0..6 {
+                let flip = round == 5 && len > 0;
+                let mut ct = ct.clone();
+                let mut r = Record::begin(&k, &iv, seq, &header);
+                let mut at = 0;
+                let mut flipped = false;
+                while at < ct.len() {
+                    let take = (1 + (rng.next() % 150) as usize).min(ct.len() - at);
+                    // A peek of a random range, before the piece, changes nothing.
+                    let (a, b) = (rng.next() as usize % ct.len(), rng.next() as usize % ct.len());
+                    let (a, b) = (a.min(b), a.max(b) + 1);
+                    let mut seen = vec![0u8; b - a];
+                    assert!(r.peek(&k, a as u64, &ct[a..b], &mut seen));
+                    if !flipped {
+                        assert_eq!(seen, inner[a..b], "len {len} peek {a}..{b}");
+                    }
+                    if rng.next() % 2 == 0 {
+                        if flip && !flipped {
+                            ct[at] ^= 0x40;
+                            flipped = true;
+                        }
+                        r.absorb(&k, &ct[at..at + take]);
+                    } else {
+                        let mut pt = vec![0u8; take];
+                        assert!(r.update(&k, &ct[at..at + take], &mut pt));
+                        if !flipped {
+                            assert_eq!(pt, inner[at..at + take], "len {len} piece at {at}");
+                        }
+                    }
+                    at += take;
+                }
+                assert_eq!(r.finish(&k, &tag), !flipped, "len {len} round {round}: the tag covers the absorbed bytes");
+            }
+        }
+    }
+}
