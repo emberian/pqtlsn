@@ -1170,10 +1170,10 @@ mod tests {
         let pricey = profile::Prover { min_fee_checked: 101, ..cfg() };
         assert!(servable(&pricey, &s, &me, &checked, Some(&tpl), 10).unwrap_err().contains("min_fee_checked"));
         assert!(servable(&pricey, &s, &me, &ok, Some(&tpl), 10).is_ok(), "min_fee_checked does not price an unchecked request");
-        // The table judges the policy: a pool request with a tail is the program's refusal.
-        let mut tail = ok;
-        tail[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL;
-        assert_eq!(servable(&c, &s, &me, &tail, Some(&tpl), 10).unwrap_err(), policy::Rule::PoolTail.why());
+        // The table judges the policy: a pool request allowing either engine is the program's refusal.
+        let mut any = ok;
+        any[rq::ENGINES] = rq::ENGINES_ANY;
+        assert_eq!(servable(&c, &s, &me, &any, Some(&tpl), 10).unwrap_err(), policy::Rule::PoolAnyEngine.why());
         for r in policy::Request::all().filter(|r| r.mode == policy::Mode::Pool && policy::request(r).is_ok()) {
             for kind in [policy::SeatKind::Daemon, policy::SeatKind::Browser] {
                 assert!(policy::servable_by(&r, ENGINE, kind), "{r:?} over a {} seat: never served", kind.name());

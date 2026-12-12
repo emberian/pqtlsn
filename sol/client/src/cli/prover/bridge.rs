@@ -700,7 +700,6 @@ mod tests {
             asked,
             policy::Request {
                 mode: policy::Mode::SelfProving,
-                shape: policy::Shape::Joint,
                 check: policy::Check::Off,
                 prover_pay: policy::ProverPay::OnAnswer,
                 engines: policy::Engines::Any,

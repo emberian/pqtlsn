@@ -659,7 +659,6 @@ mod tests {
             seat_fee: 1,
             deadline_slot: 9,
             mode: request::MODE_POOL,
-            shape: request::SHAPE_JOINT,
             prover_pay: 0,
             check: 0,
             engines: request::ENGINES_AUTHENTICATED_ONLY,

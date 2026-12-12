@@ -21,7 +21,7 @@ use pqtlsn_sol_seat::chain::{self, ChainView};
 use pqtlsn_sol_seat::soltx::{Address, Instruction, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::fees::{Asked, Floor, Floors};
-use pqtlsn_sol_wire::policy::{self, Check, Engines, Mode, ProverPay, Shape};
+use pqtlsn_sol_wire::policy::{self, Check, Engines, Mode, ProverPay};
 use pqtlsn_sol_wire::timing;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -148,7 +148,6 @@ impl Question {
         let mode = if self.pool.is_some() { Mode::Pool } else { Mode::SelfProving };
         policy::Request {
             mode,
-            shape: Shape::Joint,
             check,
             prover_pay: if self.pool.as_ref().is_some_and(|p| p.pay_on_match) { ProverPay::OnMatch } else { ProverPay::OnAnswer },
             engines: Engines::default_for(mode),
@@ -646,7 +645,6 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
             .checked_add(q.deadline_slots.unwrap_or_else(|| deadline_slots(n_requests, limits.bytes)))
             .ok_or("--deadline-slots: past the last slot")?,
         mode: policy.mode as u8,
-        shape: rq::SHAPE_JOINT,
         prover_pay: policy.prover_pay as u8,
         check: check as u8,
         engines: policy.engines as u8,

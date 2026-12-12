@@ -507,6 +507,11 @@ verified with three signatures against the threshold of two. Bytes are those of 
   it adds no passively secure leg. Its tag is a Lean program whose theorem is SP 800-38D's tag given `H` and
   `E_K(J0)` (`gcm_tag_eval`); the counter blocks and the XOR with the plaintext are composed in Rust and tested
   against NIST vectors, not proved.
+- The response check runs under `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` (not AES-256-GCM).
+  Under AES-128-GCM it is a fraction of the ChaCha20 check's gates and traffic, but its GHASH costs about 8,900 XOR
+  gates a ciphertext block, which a seat under the asymmetric engine holds until the session's proof: about 15 KiB a
+  response byte (788 MiB against ChaCha20's 368 for a 32 kB answer), booked by the seat; under the authenticated
+  engine a full record is one stage and the peak stays below ChaCha20's.
 - A notarized exchange with a valid credential, and so a notarized successful API response, has not been
   run yet.
 - The proved probability that an honest ciphertext fails to decode on shares is `2^-75` for ML-KEM-768 with two

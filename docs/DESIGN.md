@@ -572,6 +572,16 @@ refuses to make a request of a list the server did not answer whole on one conne
 The apps' keepers prove their own requests and probe once per server and keep the result. `pqtlsn-sol ask` and
 a plain self request have no check unless asked; `--check none|tags|tags-close` overrides any default.
 
+Under AES-128-GCM (bb2, 2026-12-12, `respcheck` `gcm_and_chacha_rounds_and_bytes`, `two_party.rs`
+`checked_fee_terms_under_both_suites`) a record costs 10,391 AND gates for `close_notify`, 14,749 for 331 bytes, 27,871
+for 4 KiB and 80,359 for 16 KiB (1.7, 2.4, 4.9 and 13.5 MB and 15 to 23 rounds under the authenticated engine) against
+113,000 to 115,000 under ChaCha20-Poly1305 (18.7 to 28.0 MB, 53 to 73 rounds), plus once per key generation the server
+keys (119,135 AND) and the key stage (12,961 or 39,205); a whole checked seven-record session is 147.9 MB against
+235.8. Its GHASH multiplies each public block by a power of `H` with no AND gate but about 8,900 XOR gates, which a seat
+holds while the stage runs: under the authenticated engine a 16 KiB record is a stage of its own and the seat's peak
+stays below ChaCha20's (911 MiB against 1,012 for two 16,000-byte records), under the asymmetric engine, which keeps
+every stage until its proof, about 15 KiB a response byte (788 MiB against 368), which `daemon::session_memory` books.
+
 Its cost, measured in process (`pqtlsn_mpc` `tests/two_party.rs` `a_checked_session`, `respcheck::tests::rounds_and_bytes`):
 the response phase of a whole session with three records under `tags+close` is 13.5 MB online in 36 rounds under the
 authenticated engine and 10.2 MB in 26 rounds under the asymmetric one. The check's triples are made in

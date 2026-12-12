@@ -337,18 +337,22 @@ test("a request by its requester and nonce: its address is derived (no listing) 
   const both = (tape) => Object.assign(tape, readTape(new URL("devnet-overview.json", import.meta.url)).tape, readTape(new URL(CLOSED.tape, import.meta.url)).tape);
   const { page, done } = await open("", null, both);
   try {
-    // The closed request's CreateRequest names its requester and nonce; the page derives the address from them.
+    // The closed request's CreateRequest carries its nonce and names its requester (the recording's
+    // bytes, decoded as the page decodes them); the page is given those two and derives the address.
     const tape = readTape(new URL(CLOSED.tape, import.meta.url)).tape;
-    const { requestAddress } = await import("../codec.js");
+    const { Layouts, b58decode: dec } = await import("../codec.js");
+    const { programInstructions } = await import("../rpc.js");
     const { CLUSTERS: C } = await import("../clusters.js");
+    const L = new Layouts(JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url), "utf8")));
     let found = null;
     for (const [k, v] of Object.entries(tape)) {
       if (!k.startsWith("getTransaction") || !v) continue;
-      const keys = v.transaction.message.accountKeys;
-      for (const signer of keys.slice(0, v.transaction.message.header.numRequiredSignatures)) for (let nonce = 0; nonce < 64 && !found; nonce++) if (requestAddress(C.devnet.programs.sol, signer, nonce) === CLOSED.request) found = { signer, nonce };
-      if (found) break;
+      for (const ix of programInstructions(v, C.devnet.programs.sol, dec)) {
+        const d = L.ixData(ix.data);
+        if (d.name === "CREATE_REQUEST" && L.roles(d.name, ix.accounts, d).request === CLOSED.request) found = { signer: L.roles(d.name, ix.accounts, d).requester, nonce: d.nonce };
+      }
     }
-    assert.ok(found, "the requester and nonce of the recorded request");
+    assert.ok(found?.signer, "the requester and nonce of the recorded request");
     const inputs = page.locator("#lookup input");
     await inputs.nth(1).fill(found.signer);
     await inputs.nth(2).fill(String(found.nonce));
