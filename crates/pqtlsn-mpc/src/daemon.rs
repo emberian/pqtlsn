@@ -54,11 +54,15 @@ pub const DEFAULT_PER_SOURCE: usize = 8;
 /// of the resident high-water mark's growth over the process before the session and the heap's
 /// peak. Authenticated: 832 MiB (835.9 and 832.7 resident, two runs, less 4.0 before), 1,084 MiB
 /// checked (1,087.6 and 1,087.8), 1,678 MiB checked with four requests, 1,097 MiB unchecked with
-/// four; checked with 17, 32, 64 and 128 response records 1,197, 1,649, 3,158 and 6,148 MiB (heap
-/// above resident from 32 records). Asymmetric: 359 MiB (363.0 and 354.9), 411 MiB checked (414.7
-/// and 414.6), 626 MiB checked with four requests; checked with 17, 64 and 128 records 649, 1,420
-/// and 2,643 MiB. Checked with request records of 4,096 and 16,383 bytes: authenticated 1,369 and
-/// 2,399 MiB, asymmetric (16,383) 1,751 MiB (heap; 1,257 resident).
+/// four. Asymmetric: 359 MiB (363.0 and 354.9). Checked with
+/// request records of 4,096 and 16,383 bytes: authenticated 1,369 and 2,399 MiB, asymmetric
+/// (16,383) 1,751 MiB (heap; 1,257 resident). The response check read in segments of at most
+/// [`crate::respcheck::SEGMENT_RECORDS`] records (bb2, the same day, later tree): four requests
+/// checked, authenticated 1,677 MiB, asymmetric 598; one request checked with 4,
+/// 17, 33, 64, 129 and 256 response records: authenticated 1,071, 1,233, 1,217, 1,224, 1,268 and
+/// 1,290 MiB (resident; the last of 60 kB answers); asymmetric 454, 630, 766, 1,117, 1,868 and
+/// 3,471 MiB (heap from 129). Read in one run the authenticated engine had held every record's
+/// material at once: 1,649, 3,158 and 6,148 MiB for 32, 64 and 128 records.
 struct Peak {
     /// One request, no response check.
     base: usize,
@@ -69,10 +73,18 @@ struct Peak {
     check: usize,
     /// The same for each request after the first.
     check_per_request: usize,
-    /// Each checked response record past the expected response: its material made on demand, and
-    /// its share of the check's stages. The steepest step measured: from 64 to 128 records (from 4
-    /// to 17 records each costs less, the preprocessed pool covering part of it).
+    /// Each checked response record past the expected response that the engine holds at once: its
+    /// material made on demand, and its share of the check's stages.
     per_record: usize,
+    /// How many of those records the engine holds at once: the authenticated engine one segment of
+    /// the check ([`crate::respcheck::SEGMENT_RECORDS`]: a segment's material is spent before the
+    /// next is made), the asymmetric one every record (it proves everything the seat evaluated at
+    /// the end of the session, so each stage's material stays until then).
+    held: usize,
+    /// Each record read past those: what the check keeps of it to the end (its key block's kept
+    /// wires and its verdict). Measured 0.24 MiB a record, authenticated, from 17 to 256 records
+    /// (1,233 to 1,290 MiB); booked at twice that.
+    per_kept: usize,
     /// Each byte of request record (`max_request_len`, per request): from 96 to 16,383 bytes,
     /// 1,315 MiB authenticated and 1,340 MiB asymmetric.
     per_byte: usize,
@@ -82,15 +94,31 @@ const MIB: usize = 1 << 20;
 
 const fn peak(engine: Engine) -> Peak {
     match engine {
-        // Four requests checked: 626 = 411 + 3 x 72 (no unchecked run of four: all of it is booked
-        // per request, check or not).
-        Engine::Asymmetric => {
-            Peak { base: 359 * MIB, per_request: 72 * MIB, check: 52 * MIB, check_per_request: 0, per_record: 19 * MIB, per_byte: 84 << 10 }
-        }
-        // 1,097 = 832 + 3 x 89 unchecked; 1,678 = 1,084 + 3 x (89 + 109) checked.
-        _ => {
-            Peak { base: 832 * MIB, per_request: 89 * MIB, check: 252 * MIB, check_per_request: 109 * MIB, per_record: 47 * MIB, per_byte: 83 << 10 }
-        }
+        // Four requests checked: 598 = 454 + 3 x 48 (no unchecked run of four: all of it is booked
+        // per request, check or not). The check 454 - 359 at four records; each record past them
+        // the steepest step measured, from 4 to 17 records (13.5 MiB; 8.5 to 12.6 past that).
+        Engine::Asymmetric => Peak {
+            base: 359 * MIB,
+            per_request: 48 * MIB,
+            check: 95 * MIB,
+            check_per_request: 0,
+            per_record: 14 * MIB,
+            held: usize::MAX,
+            per_kept: 0,
+            per_byte: 84 << 10,
+        },
+        // 1,097 = 832 + 3 x 89 unchecked; 1,678 = 1,084 + 3 x (89 + 109) checked. Each record made
+        // on demand within a segment: from 4 to 17 records, 12.4 MiB a record.
+        _ => Peak {
+            base: 832 * MIB,
+            per_request: 89 * MIB,
+            check: 252 * MIB,
+            check_per_request: 109 * MIB,
+            per_record: 13 * MIB,
+            held: crate::respcheck::SEGMENT_RECORDS,
+            per_kept: 512 << 10,
+            per_byte: 83 << 10,
+        },
     }
 }
 
@@ -108,8 +136,9 @@ const MIN_RELAYED_RECORD: usize = 4 + 5 + 17;
 /// ([`crate::session::may_check_response`]: a checked session, and every prepared one) and, when
 /// the check runs ([`Config::response_check`]), the material made on demand for the records its
 /// response limit lets it read past the expected response ([`Config::max_response_records`] and
-/// one more, at most what [`Config::max_response_len`] carries), at most one segment's
-/// ([`crate::respcheck::SEGMENT_RECORDS`]: the check holds one segment's at a time); with
+/// one more, at most what [`Config::max_response_len`] carries), as many as its engine holds at
+/// once (the authenticated engine one segment's, [`crate::respcheck::SEGMENT_RECORDS`], and what
+/// the check keeps of each record past them); with
 /// [`MARGIN_PCT`]; times the peers its authenticated bits are MAC'd to; plus what a peer can make
 /// each link hold ([`crate::net::LINK_HOLD`]) and the relayed response held twice (the frame as
 /// received and its records unframed). A prepared session's hello names no check, so it is booked
@@ -127,8 +156,9 @@ pub fn session_memory(cfg: &Config) -> usize {
         let expected = requests * pqtlsn_wire::records::EXPECTED_RESPONSE.len();
         let limit = usize::try_from(cfg.max_response_records).unwrap_or(usize::MAX).saturating_add(1);
         let records = limit.min(cfg.max_response_len / MIN_RELAYED_RECORD);
-        let on_demand = records.saturating_sub(expected).min(crate::respcheck::SEGMENT_RECORDS);
-        session = session.saturating_add(p.per_record.saturating_mul(on_demand));
+        let past = records.saturating_sub(expected);
+        let held = past.min(p.held);
+        session = session.saturating_add(p.per_record.saturating_mul(held)).saturating_add(p.per_kept.saturating_mul(past - held));
     }
     let session = session.saturating_mul(100 + MARGIN_PCT) / 100;
     // A seat's state grows with the number of peers its authenticated bits are MAC'd to: every
@@ -907,30 +937,33 @@ mod tests {
     /// peer can make the link hold ([`crate::net::LINK_HOLD`]) and the relayed response twice. Each
     /// shape measured on bb2 (2026-12-12, `examples/party_heap.rs`: engine, check, requests,
     /// response records read, the seat's peak in MiB) is booked at its peak and 10% at least, and
-    /// at most a tolerance above that (10% for the shapes the constants are read from, up to 50% for
+    /// at most a tolerance above that (10% for the shapes the constants are read from, up to 20% for
     /// the record counts the steepest step stands for): a constant moved away from its measurement
-    /// fails here. A
-    /// prepared session is booked at its expected response; a checked session whose response limit
-    /// is unbounded is booked for one segment of the check
-    /// ([`crate::respcheck::SEGMENT_RECORDS`]).
+    /// fails here. A prepared session is booked at its expected response. A checked authenticated
+    /// session is booked one segment of the check ([`crate::respcheck::SEGMENT_RECORDS`]) and
+    /// what it keeps of each record past it: the largest record limit the chain allows books under
+    /// 1.7 GiB (128 MiB of it the link's hold), and no record limit at all more than any seat holds.
     #[test]
     fn bookings_are_the_measured_peaks_with_their_margin() {
         use crate::session::ResponseCheck;
-        const MEASURED: [(Engine, bool, u8, u32, usize, usize, usize); 17] = [
+        const MEASURED: [(Engine, bool, u8, u32, usize, usize, usize); 20] = [
             (Engine::Authenticated, false, 1, 4, 96, 832, 10),
             (Engine::Authenticated, true, 1, 4, 96, 1084, 10),
             (Engine::Authenticated, false, 4, 13, 96, 1097, 10),
-            (Engine::Authenticated, true, 4, 13, 96, 1678, 10),
-            (Engine::Authenticated, true, 1, 17, 96, 1197, 50),
-            (Engine::Authenticated, true, 1, 32, 96, 1649, 50),
-            (Engine::Authenticated, true, 1, 64, 96, 3158, 30),
-            (Engine::Authenticated, true, 1, 128, 96, 6148, 20),
+            (Engine::Authenticated, true, 4, 13, 96, 1677, 10),
+            (Engine::Authenticated, true, 1, 17, 96, 1233, 10),
+            (Engine::Authenticated, true, 1, 33, 96, 1217, 10),
+            (Engine::Authenticated, true, 1, 64, 96, 1224, 10),
+            (Engine::Authenticated, true, 1, 129, 96, 1268, 10),
+            (Engine::Authenticated, true, 1, 256, 96, 1290, 10),
             (Engine::Asymmetric, false, 1, 4, 96, 359, 10),
-            (Engine::Asymmetric, true, 1, 4, 96, 411, 10),
-            (Engine::Asymmetric, true, 4, 13, 96, 626, 10),
-            (Engine::Asymmetric, true, 1, 17, 96, 649, 10),
-            (Engine::Asymmetric, true, 1, 64, 96, 1420, 15),
-            (Engine::Asymmetric, true, 1, 128, 96, 2643, 10),
+            (Engine::Asymmetric, true, 1, 4, 96, 454, 10),
+            (Engine::Asymmetric, true, 4, 13, 96, 598, 10),
+            (Engine::Asymmetric, true, 1, 17, 96, 630, 10),
+            (Engine::Asymmetric, true, 1, 33, 96, 766, 20),
+            (Engine::Asymmetric, true, 1, 64, 96, 1117, 20),
+            (Engine::Asymmetric, true, 1, 129, 96, 1868, 20),
+            (Engine::Asymmetric, true, 1, 256, 96, 3471, 20),
             (Engine::Authenticated, true, 1, 4, 4096, 1369, 10),
             (Engine::Authenticated, true, 1, 4, 16383, 2399, 10),
             (Engine::Asymmetric, true, 1, 4, 16383, 1751, 10),
@@ -960,12 +993,16 @@ mod tests {
         let unchecked = Config { response_check: ResponseCheck::Off, release: pqtlsn_wire::table::Release::Relayed, ..open };
         let check = 252 * MIB * 110 / 100;
         assert!(prepared_memory(&open).abs_diff(session_memory(&unchecked) + check) <= 1, "the expected response's material and nothing per record");
-        // A checked session's booking stops growing at one segment of records made on demand:
-        // no record limit at all books what a limit of the expected response and a segment does.
+        // Records made on demand cost their material up to a segment, then what is kept of each.
         let segment = (pqtlsn_wire::records::EXPECTED_RESPONSE.len() + crate::respcheck::SEGMENT_RECORDS) as u32;
-        let at = |records: u32| session_memory(&Config { max_response_records: records, ..open });
-        assert_eq!(at(u32::MAX), at(segment - 1), "an unbounded limit books one segment");
-        assert!(at(segment - 2) < at(segment - 1), "below a segment, each record is booked");
+        let at = |records: u32| {
+            let cfg = Config { max_response_records: records, max_response_len: crate::session::response_ceiling(records, 66_580), ..open };
+            session_memory(&cfg) - 2 * cfg.max_response_len
+        };
+        assert!((at(segment - 1) - at(segment - 2)).abs_diff(13 * MIB * 110 / 100) <= 1, "within a segment, a record's material");
+        assert!((at(segment + 1) - at(segment)).abs_diff((512 << 10) * 110 / 100) <= 1, "past it, what is kept of a record");
+        assert!(at(256) < 1_700 * MIB, "the largest record limit: {} MiB", at(256) / MIB);
+        assert!(session_memory(&open) > 64 << 30, "no record limit at all: more than any seat holds");
     }
 
     /// A session no idle notary of this budget admits is refused for good and told why: for its

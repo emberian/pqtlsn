@@ -118,8 +118,8 @@ The seat refuses, at the prover's hello and before any work, every request that 
 - a seat fee of at least `min_fee` (DREGG base units), under the response check at least the greater of it and
   `min_fee_checked`, plus `min_fee_per_kb` for each started kilobyte of the template
   (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`), plus the list's and the response limits' terms
-  (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`; a request that declares no limit
-  is priced as the largest). Left out, they are the stock floors, 67, 78 and
+  (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`; a client declares the limits its
+  probe of the server saw, or 3 records and 5 KiB a request, which the session floor covers). Left out, they are the stock floors, 67, 78 and
   4.2 DREGG: the owner's, set above what a session, a checked session and a kilobyte of request cost a seat by the
   cost model of DESIGN.md §10, "Fees" (28, 39 and 4.1 at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a
   $500,000 cap, a 50% margin),
@@ -204,11 +204,14 @@ inside their hello deadline; the whole hello must finish within `deadlines_s.hel
 accept, however slowly the bytes arrive. Admitted sessions are capped by `max_sessions` and by
 `memory_budget_mb`: each session is booked before it starts for what a seat was measured to hold for its shape
 (`pqtlsn_mpc::daemon::session_memory`: its engine, count and length of requests and, under the response check,
-every record its response limit lets the check read), with 10% over the measurement and 128 MiB for what a prover
-can make the link hold ahead of the protocol (`pqtlsn_mpc::net::LINK_HOLD`: a 64 MiB backlog and one frame of up to
-64 MiB). An authenticated session for a short request is booked 1,052 MiB, 1,381 MiB with the response check and a
-response limit of 3 records, 47 MiB more for each record the limit allows past that; an asymmetric one 532 and
-610 MiB. Each
+the records its response limit lets the check read, of which the authenticated engine holds one segment of 16 at a
+time), with 10% over the measurement and 128 MiB for what a prover can make the link hold ahead of the protocol
+(`pqtlsn_mpc::net::LINK_HOLD`: a 64 MiB backlog and one frame of up to 64 MiB). An authenticated session for a short
+request is booked 1,052 MiB, 1,343 MiB with the response check and a response limit of 3 records, 14 MiB more for
+each record up to 19 and half a MiB for each past that: 1,689 MiB at the largest limit (256 records). An asymmetric
+one is booked 532 and 652 MiB, and 15 MiB more for every record (that engine holds all of them to its closing
+proof), so a stock seat's 4,096 MiB refuses an asymmetric checked session past about 225 records, naming the
+limit. Each
 phase runs under `deadlines_s.phase` plus a second for every `phase_rate` bytes it moves (bytes per second,
 default 250000, 2 Mbit/s): a large phase over a slow path (a browser seat's 37 MB authenticated preprocessing)
 is not cut while its bytes keep moving at that rate, and a stalled peer ends its session once the floor and

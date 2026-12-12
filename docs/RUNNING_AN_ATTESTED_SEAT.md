@@ -143,17 +143,17 @@ One VM can serve several deployments and several seat keys of each. The image's 
   for each session place and each 64 MiB in guest memory, so an identity that crashes gives its places back with
   its process). A session is admitted for what `pqtlsn_mpc::daemon::session_memory` books for it: what a seat was
   measured to hold for its shape (its engine, its count and length of requests and, under the response check,
-  every record its response limit lets the check read), 10% over that, and 128 MiB for what a prover can make the
+  the records its response limit lets the check read), 10% over that, and 128 MiB for what a prover can make the
   link hold (`docs/RUNNING_A_SEAT.md`). The images we ship are sized for the cheapest
   TDX shape, `c4-standard-2` (2 vCPUs, 7 GB; the shape of our real quotes): a pool of 4 sessions and 5,632 MiB (88
   places of 64 MiB), the VM's memory less about 1.5 GiB for the kernel, the initrd and the identities' processes
   (the supervisor's `image` line prints the VM's memory beside the pool). An authenticated session for a short
-  request is booked 1,381 MiB with the response check and a response limit of 3 records (22 places) and 1,484 MiB
-  with a limit of 5 (24), 1,052 MiB without the check; an asymmetric one 610 MiB checked, 532 MiB not. So that VM
-  carries 4 checked authenticated sessions at a limit of 3 records, 3 at a limit of 5, and 4 of any other kind
-  (the pool's cap; by memory 5 unchecked authenticated, 8 to 9 asymmetric), over every identity together. A
-  response limit costs 47 MiB a record past 3 per request (authenticated, 19 asymmetric), so the VM admits no
-  authenticated checked session whose limit passes about 80 records.
+  request is booked 1,343 MiB with the response check and a response limit of 3 records (21 places), 1,372 MiB
+  with a limit of 5 (22) and 1,689 MiB at the largest, 256 records (27), 1,052 MiB without the check; an asymmetric
+  one 652 MiB checked, 532 MiB not. So that VM carries 4 checked authenticated sessions at a small limit, 3 at the
+  largest, and 4 of any other kind (the pool's cap; by memory 5 unchecked authenticated, 8 to 9 asymmetric), over
+  every identity together. A response limit costs an authenticated session 14 MiB a record past 3 per request up to
+  one segment of the check (16 records) and half a MiB a record past that, an asymmetric one 15 MiB a record.
 - **One prepared session per VM.** `max_prepared = 1` in `image.toml` lets one place of the pool hold a session a
   prover prepared before its request (its warm pool), for any prover key against a 22-bit puzzle (each identity's
   `serve.limits.prepared`: the image lists no prover). It is booked for what it holds until its bind (1,389 to

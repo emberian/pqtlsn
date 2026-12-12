@@ -183,7 +183,7 @@ credential stays in the requester's process, a private part of its request recor
 
 | # | Who | What | State after |
 |---|---|---|---|
-| 1 | requester | `CreateRequest`: the server name and SHA-256 of its key (the program computes `server_id`); the template digest (in pool mode the template buffer, written first); the count of requests (`N_REQUESTS`) and the response limits it declares (`MAX_RESPONSE_RECORDS`, `MAX_RESPONSE_BYTES`; 0 is stored as the largest, 256 records and `MAX_BUFFER`); for a list, its results account (made zeroed by the requester first, `results_seed`); URL; one to eight queries, which read every response; the policy, with the engines it accepts (§6); prover fee; seat fee; deadline; the named prover (pool, optional); one to four seats. It escrows both fees and the builders' 5% of each (§4). | OPEN |
+| 1 | requester | `CreateRequest`: the server name and SHA-256 of its key (the program computes `server_id`); the template digest (in pool mode the template buffer, written first); the count of requests (`N_REQUESTS`) and the response limits it declares (`MAX_RESPONSE_RECORDS`, `MAX_RESPONSE_BYTES`: from the client's probe of the server, else the expected response, 3 records and 5 KiB a request, `request::default_limits`; a larger limit is asked for and priced; 0, which no client of ours sends, is stored as the largest, 256 records and `MAX_BUFFER`); for a list, its results account (made zeroed by the requester first, `results_seed`); URL; one to eight queries, which read every response; the policy, with the engines it accepts (§6); prover fee; seat fee; deadline; the named prover (pool, optional); one to four seats. It escrows both fees and the builders' 5% of each (§4). | OPEN |
 | 2 | prover ↔ seat | Links under ML-KEM-1024 and ML-DSA-87. The prover runs only with the link key the seat's account names, read before it connects. The hello carries the admission block `request ‖ submitter ‖ signature`: the submitter's Ed25519 signature over the session id, which names the request, the submitter and the seat through the context. Before anything is allocated the seat checks that the request is OPEN and before its deadline, lists this seat, allows the submitter (`account::request::may_commit`), has a policy it implements with an engine the request accepts, has not struck this seat (`STRUCK`), and pays at least its floor for its count and limits; that a session bound at its hello runs the request's count of requests and response limits, with the relay ceiling those need (`Registration::runs`; a prepared session is held to them at its binding, where the count of request records it will make must be the list's); and that its seat account holds its key and owner and names its link key. It admits the requester's own key first, bounds concurrent sessions per request, and charges failures to the submitter key (`docs/RUNNING_A_SEAT.md`). | OPEN |
 | 3 | prover + seat | The session (§1), with the response check under `CHECK` (§5). | OPEN |
 | 4 | seat | Endorses the statement and the records it holds (§3): draws a release token, sets its commit-by slot, journals the endorsement with the token and its masked secret, synced, then hands the prover the lock, the commit-by slot and its Jorts signature. | OPEN |
@@ -538,14 +538,18 @@ bind a ciphertext to one key (`sol/program/src/open.rs`, `sol/client/tests/open_
 request (its requests sent in the clear as the session will send them, one a second on one connection) whether the
 server ended its answer with `close_notify`: then `tags+close`, otherwise `tags`. The same probe sets the limits the
 request declares (the records it saw and two more, its bytes and half again, rounded up to a KiB), and the client
-refuses to make a request of a list the server did not answer whole on one connection. The consumer's asks are pool requests and decided the same way.
+refuses to make a request of a list the server did not answer whole on one connection. The consumer's asks are pool requests and decided the same way: its `init` probes once and pins the check and the limits every ask declares (`Init` refuses a limit of 0).
 The apps' keepers prove their own requests and probe once per server and keep the result. `pqtlsn-sol ask` and
 a plain self request have no check unless asked; `--check none|tags|tags-close` overrides any default.
 
 Its cost, measured in process (`pqtlsn_mpc` `tests/two_party.rs` `a_checked_session`, `respcheck::tests::rounds_and_bytes`):
 the response phase of a whole session with three records under `tags+close` is 13.5 MB online in 36 rounds under the
 authenticated engine and 10.2 MB in 26 rounds under the asymmetric one. The check's triples are made in
-preprocessing, sized for an expected response of up to 3 records and 4,096 bytes (`respcheck::EXPECTED_RESPONSE`).
+preprocessing, sized for an expected response of up to 3 records and 4,096 bytes (`pqtlsn_wire::records::EXPECTED_RESPONSE`).
+The check reads at most 16 records in one run (`respcheck::SEGMENT_RECORDS`, one more run, with its own coins, MAC
+check and rounds, for every 16 records past them), and a run's stages hold the material of every record they read
+at once, so under the authenticated engine a seat holds one segment's material whatever the response limit: about
+1.2 GiB at its peak from 17 to 256 records, against 6.1 GiB for 128 records read in one run.
 The check's rounds grow with the record count under the authenticated engine (59, 73, 85 and 107 for 1, 3, 4 and
 6 records) and stay at 30 under the asymmetric one for up to six small records (46 with two 16 KiB records). A prover and a seat price it with a separate floor for checked requests (`min_fee_checked`).
 
@@ -905,6 +909,9 @@ Each reads answers of the base program and adds its own rule.
 
 - **Responses:** at most the request's declared limits, in records and in bytes of records as the buffer holds them
   (at most 256 records and `MAX_BUFFER`, four 16 KiB records with overhead), and the one record that crosses them.
+  A client declares what its probe of the server saw (the records and two more, the bytes and half again), or where
+  nothing measured the server the expected response, 3 records and 5 KiB a request, which a single request's session
+  floor covers; a stock seat books every limit, the largest included, under the authenticated engine (§5).
   A full buffer's rent is about 0.174 SOL at mainnet's 2,575 lamports a byte, returned at `CloseBuffer`. One session
   of 22 crates.io readings moved 1,495 MB in 33.8 s, 65 to 67 % less than 22 checked sessions
   (`BATCH_BUILD_2026-12-12.md` §3). Only

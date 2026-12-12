@@ -870,15 +870,15 @@ fn a_checked_pool_request_made_with_defaults_is_served_by_the_stock_daemon() {
 }
 
 /// Seat `m`'s memory budget, MiB: a checked one-request session of a response limit of a few
-/// records books about 1.4 GiB, one of the largest limit (one segment of the check's records made
-/// on demand) about 2.1 GiB (`pqtlsn_mpc::daemon::session_memory`).
-const SMALL_SEAT_MIB: u64 = 1_800;
+/// records books about 1.36 GiB, one of the largest limit (one segment of the check's records made
+/// on demand, and what it keeps of the rest) about 1.65 GiB (`pqtlsn_mpc::daemon::session_memory`).
+const SMALL_SEAT_MIB: u64 = 1_500;
 
 /// A checked pool request of the largest response limit, what a request that declares none is
 /// stored with (256 records, `MAX_BUFFER` bytes), is priced by the formula for that limit and is
 /// served by the stock seat: the seat books one segment of the check, not every record the limit
 /// allows (it booked about 14 GiB for this request, which every stock seat refused at the hello
-/// as "busy"). The control: the same request through seat `m`, whose memory holds a small limit's
+/// as "busy"; now about 1.65 GiB). The control: the same request through seat `m`, whose memory holds a small limit's
 /// session and not this one, is refused at the hello for its response limit, not as busy, and
 /// the prover says so.
 #[test]

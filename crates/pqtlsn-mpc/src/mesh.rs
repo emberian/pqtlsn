@@ -375,6 +375,10 @@ pub fn serve_seat(stream: TcpStream, notary: &NotaryConfig, daemon: &DaemonConfi
             }
         },
     };
+    if let Some(verdict) = daemon.admission.never_admits(&cfg) {
+        refuse(&mut stream, verdict);
+        return Err(MpcError::Refused(refusal_reason(verdict)));
+    }
     let _admitted = match daemon.admission.admit(crate::daemon::session_memory(&cfg)) {
         Ok(a) => a,
         Err(why) => {
