@@ -13,8 +13,10 @@ runs) says what this provider does:
                        comes back with a statement digest nobody committed (0x66 * 32): a forged
                        commitment;
   {"mode": "mitm"}     present --rogue-cert, a certificate under a CA the seat does not pin (the
-                       host intercepting TLS); calls are forwarded, but a pinned client never gets
-                       that far;
+                       host intercepting TLS); a connection made before, under the honest
+                       certificate, is reset at its next call (the host cannot enter a TLS session,
+                       but it can end one), so every call meets the interception; calls over the
+                       rogue certificate are forwarded, but a pinned client never gets that far;
   {"mode": "collude", "fork": "http://127.0.0.1:PORT"}
                        the host owns this provider and shows a whole consistent false chain: every
                        call is answered by the host's own validator ("fork", with the same program,
@@ -125,6 +127,11 @@ def main():
             c = control()
             mode = c.get("mode", "honest")
             if mode == "down":
+                self.close_connection = True
+                return
+            if mode == "mitm" and not a.plain and self.connection.context is not rogue_ctx:
+                # A keep-alive connection from before the interception: reset it.
+                log(mode=mode, method="-", reset="a connection made under the honest certificate")
                 self.close_connection = True
                 return
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
