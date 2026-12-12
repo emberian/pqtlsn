@@ -10,6 +10,7 @@ use pqtlsn_mpc::error::Result as MpcResult;
 use pqtlsn_mpc::notarize::{notarize, notarize_resumed, Notarized, Timing};
 use pqtlsn_mpc::session::HandshakeEngine;
 use pqtlsn_tls::flight::FlightPolicy;
+pub use pqtlsn_tls::request::Request;
 use pqtlsn_tls::webpki::{P256CaPolicy, Roots};
 use server::{Seen, ServerFault};
 use std::sync::{Mutex, MutexGuard};
@@ -95,24 +96,47 @@ pub fn run_against_test_server(
     request: &[u8],
     private: &[std::ops::Range<usize>],
 ) -> (MpcResult<Notarized>, Seen) {
-    run_shaped(engine, pki, fault, server::Shape::Fixed, request, private)
+    run_shaped(engine, pki, fault, server::Shape::Fixed, &[Request::new(request, private)])
 }
 
-/// [`run_against_test_server`] with a chosen response shape.
+/// A session of `requests` against a fresh test server answering in `shape`.
 pub fn run_shaped(
     engine: &mut dyn HandshakeEngine,
     pki: server::TestPki,
     fault: ServerFault,
     shape: server::Shape<'static>,
-    request: &[u8],
-    private: &[std::ops::Range<usize>],
+    requests: &[Request],
+) -> (MpcResult<Notarized>, Seen) {
+    run_timed(engine, pki, fault, shape, requests, Timing::default())
+}
+
+/// [`run_shaped`] with the driver's `timing`.
+pub fn run_timed(
+    engine: &mut dyn HandshakeEngine,
+    pki: server::TestPki,
+    fault: ServerFault,
+    shape: server::Shape<'static>,
+    requests: &[Request],
+    timing: Timing,
 ) -> (MpcResult<Notarized>, Seen) {
     let (port, server) = server::serve_shaped(pki, engine.group(), engine.suite(), fault, shape);
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    let r = notarize(engine, &mut stream, HOST, request, private, Timing::default());
+    let r = notarize(engine, &mut stream, HOST, requests, timing);
     drop(stream);
     (r, server.join().unwrap())
+}
+
+/// `n` GETs of `/item/<i>` for the test host: every one but the last without a `Connection`
+/// header, the last with `Connection: close` ([`pqtlsn_tls::request::check_requests`]).
+#[must_use]
+pub fn gets(n: usize) -> Vec<Request> {
+    (0..n)
+        .map(|i| {
+            let connection = if i + 1 == n { "Connection: close\r\n" } else { "" };
+            Request::new(format!("GET /item/{i} HTTP/1.1\r\nHost: {HOST}\r\nUser-Agent: pqtlsn/0.1\r\n{connection}\r\n").as_bytes(), &[])
+        })
+        .collect()
 }
 
 /// [`run_shaped`] with seat `wire` holding the server connection through its own relay
@@ -133,7 +157,7 @@ pub fn run_relayed(
     session.parties[wire].wire_log = Some(log);
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    let r = notarize(session, &mut stream, HOST, request, private, Timing::default());
+    let r = notarize(session, &mut stream, HOST, &[Request::new(request, private)], Timing::default());
     drop(stream);
     let seen = server.join().unwrap();
     let _ = relay.join();
@@ -152,7 +176,7 @@ pub fn run_resumption(
     let (port, server) = server::serve_resumption(pki, engine.group(), engine.suite(), fault);
     let mut ticket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut connect = || std::net::TcpStream::connect(("127.0.0.1", port));
-    let r = notarize_resumed(engine, &mut ticket, &mut connect, HOST, request, private, Timing::default());
+    let r = notarize_resumed(engine, &mut ticket, &mut connect, HOST, &[Request::new(request, private)], Timing::default());
     drop(ticket);
     (r, server.join().unwrap())
 }

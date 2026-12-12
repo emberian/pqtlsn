@@ -50,7 +50,32 @@ use pqtlsn_crypto::gf128;
 use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::ot::aes_hash::GarbleHash;
+use pqtlsn_crypto::platform;
 use pqtlsn_crypto::rng::Prg;
+
+/// Items per worker for a loop over `len` independent items in a party of `n`: the machine's
+/// cores shared among the parties of this process, as the Ferret iterations share them, and no
+/// split below a few thousand items, where a thread costs more than it saves. A multiple of 8
+/// (the hash batches). Results never depend on it.
+fn worker_span(len: usize, n: usize) -> usize {
+    const MIN: usize = 1 << 13;
+    let threads = (platform::parallelism() / n).max(1);
+    len.div_ceil(threads).max(MIN).next_multiple_of(8)
+}
+
+/// Rows `from..` of `dst` (shares of a party of `n`), each set by `f(row, bit, macs, keys)` from
+/// zero, split over workers ([`worker_span`]).
+fn par_rows(dst: &mut AuthBits, from: usize, n: usize, f: impl Fn(usize, &mut u8, &mut [u128], &mut [u128]) + Sync) {
+    let w = n - 1;
+    let span = worker_span(dst.len() - from, n);
+    let (bits, macs, keys) = (&mut dst.bits[from..], &mut dst.macs[from * w..], &mut dst.keys[from * w..]);
+    let f = &f;
+    platform::each(bits.chunks_mut(span).zip(macs.chunks_mut(span * w)).zip(keys.chunks_mut(span * w)).enumerate(), |(ci, ((b, m), k))| {
+        for (j, ((bit, mm), kk)) in b.iter_mut().zip(m.chunks_mut(w)).zip(k.chunks_mut(w)).enumerate() {
+            f(from + ci * span + j, bit, mm, kk);
+        }
+    });
+}
 
 /// Default statistical security parameter of the bucketing ([`crate::session::Config::rho`]).
 pub const RHO: u32 = 40;
@@ -241,20 +266,34 @@ impl Party {
             GarbleHash::new(u128::from_le_bytes(k[..16].try_into().unwrap()))
         };
         let (h_me, h_peer) = (hs(me), hs(o));
+        let span = worker_span(l, self.n());
         let mut c_mine = vec![0u128; l];
         let mut h_key = vec![0u128; l];
-        let mut msg = Vec::with_capacity(16 * l);
-        for t in 0..l {
-            let c = (delta & mask128(y.bits[t] == 1)) ^ y.key(t, o) ^ y.mac(t, o);
-            let k = x.key(t, o);
-            let [h0, h1] = h_me.hash_n([k, k ^ delta], [t as u64, t as u64]);
-            let mut g = h0 ^ h1 ^ c;
-            if self.fault == Fault::LeakyAndG && t == 0 {
-                g ^= 1 << 64;
+        let mut msg = vec![0u8; 16 * l];
+        let (xr, yr, hm) = (&x, &y, &h_me);
+        platform::each(c_mine.chunks_mut(span).zip(h_key.chunks_mut(span)).zip(msg.chunks_mut(16 * span)).enumerate(), |(ci, ((cm, hk), m))| {
+            // Four triples (eight blocks) per pass through the cipher's pipeline.
+            for (bi, ((cm, hk), m)) in cm.chunks_mut(4).zip(hk.chunks_mut(4)).zip(m.chunks_mut(64)).enumerate() {
+                let t0 = ci * span + 4 * bi;
+                let w = cm.len();
+                let mut ks = [0u128; 8];
+                let mut ix = [0u64; 8];
+                for j in 0..w {
+                    let t = t0 + j;
+                    cm[j] = (delta & mask128(yr.bits[t] == 1)) ^ yr.key(t, o) ^ yr.mac(t, o);
+                    let k = xr.key(t, o);
+                    (ks[2 * j], ks[2 * j + 1]) = (k, k ^ delta);
+                    (ix[2 * j], ix[2 * j + 1]) = (t as u64, t as u64);
+                }
+                let h = hm.hash_n(ks, ix);
+                for j in 0..w {
+                    hk[j] = h[2 * j];
+                    m[16 * j..16 * j + 16].copy_from_slice(&(h[2 * j] ^ h[2 * j + 1] ^ cm[j]).to_le_bytes());
+                }
             }
-            c_mine[t] = c;
-            h_key[t] = h0;
-            msg.extend_from_slice(&g.to_le_bytes());
+        });
+        if self.fault == Fault::LeakyAndG && l > 0 {
+            msg[8] ^= 1; // g_0 ^= 1 << 64
         }
         self.net.send(o, msg)?;
         let theirs = bytes_to_u128s(&self.net.recv(o)?)?;
@@ -264,12 +303,26 @@ impl Party {
         // E_P = x_P G_Q xor H(M_P[x_P]) xor x_P C_P;  S_P = H(K_P[x_Q]) xor E_P xor (z_P Delta_P xor K_P[z_Q] xor M_P[z_P]).
         let mut s_val = vec![0u128; l];
         let mut low = vec![0u8; l];
-        for t in 0..l {
-            let xm = mask128(x.bits[t] == 1);
-            let e = (xm & (theirs[t] ^ c_mine[t])) ^ h_peer.hash(x.mac(t, o), t as u64);
-            s_val[t] = h_key[t] ^ e ^ (delta & mask128(z.bits[t] == 1)) ^ z.key(t, o) ^ z.mac(t, o);
-            low[t] = (s_val[t] & 1) as u8;
-        }
+        let (zr, hp, theirs, c_mine, h_key) = (&z, &h_peer, &theirs, &c_mine, &h_key);
+        platform::each(s_val.chunks_mut(span).zip(low.chunks_mut(span)).enumerate(), |(ci, (sv, lo))| {
+            for (bi, (sv, lo)) in sv.chunks_mut(8).zip(lo.chunks_mut(8)).enumerate() {
+                let t0 = ci * span + 8 * bi;
+                let w = sv.len();
+                let mut ms = [0u128; 8];
+                let mut ix = [0u64; 8];
+                for j in 0..w {
+                    (ms[j], ix[j]) = (xr.mac(t0 + j, o), (t0 + j) as u64);
+                }
+                let h = hp.hash_n(ms, ix);
+                for j in 0..w {
+                    let t = t0 + j;
+                    let xm = mask128(xr.bits[t] == 1);
+                    let e = (xm & (theirs[t] ^ c_mine[t])) ^ h[j];
+                    sv[j] = h_key[t] ^ e ^ (delta & mask128(zr.bits[t] == 1)) ^ zr.key(t, o) ^ zr.mac(t, o);
+                    lo[j] = (sv[j] & 1) as u8;
+                }
+            }
+        });
         if self.fault == Fault::TripleShare {
             low[0] ^= 1;
         }
@@ -335,15 +388,18 @@ impl Party {
         }
         // d_k = y_0 xor y_k for every non-leading member of every bucket.
         let (n, me) = (self.n(), self.me());
+        let w = n - 1;
         let mut dvals = AuthBits::zeros(n, me, count * (b - 1));
-        for g in 0..count {
-            let lead = perm[g * b] as usize;
-            for k in 1..b {
-                let idx = g * (b - 1) + k - 1;
-                dvals.set_row(idx, &y, lead);
-                dvals.xor_row(idx, &y, perm[g * b + k] as usize);
+        let (perm, yr) = (&perm, &y);
+        par_rows(&mut dvals, 0, n, |idx, bit, macs, keys| {
+            let (g, k) = (idx / (b - 1), idx % (b - 1) + 1);
+            let (lead, other) = (perm[g * b] as usize, perm[g * b + k] as usize);
+            *bit = yr.bits[lead] ^ yr.bits[other];
+            for s in 0..w {
+                macs[s] = yr.macs[lead * w + s] ^ yr.macs[other * w + s];
+                keys[s] = yr.keys[lead * w + s] ^ yr.keys[other * w + s];
             }
-        }
+        });
         // The bucket openings travel with the check commitment; nothing is used before the
         // check value has been opened and found to be zero.
         self.open_send(&dvals)?;
@@ -362,21 +418,51 @@ impl Party {
         } else {
             self.open_recv(&dvals)?
         };
+        // Bucket g: x = x[lead] xor the members' x, y = y[lead], z = z[lead] xor the members' z
+        // and, where the opened d_k is set, their x.
         let start = self.pre.triples[0].len();
-        for g in 0..count {
-            let lead = perm[g * b] as usize;
-            self.pre.triples[0].push_row(&x, lead);
-            self.pre.triples[1].push_row(&y, lead);
-            self.pre.triples[2].push_row(&z, lead);
-            for k in 1..b {
+        for t in &mut self.pre.triples {
+            t.bits.resize(start + count, 0);
+            t.macs.resize((start + count) * w, 0);
+            t.keys.resize((start + count) * w, 0);
+        }
+        let [tx, ty, tz] = &mut self.pre.triples;
+        let (xr, zr, d) = (&x, &z, &d);
+        par_rows(ty, start, n, |row, bit, macs, keys| {
+            let lead = perm[(row - start) * b] as usize;
+            *bit = yr.bits[lead];
+            macs.copy_from_slice(&yr.macs[lead * w..(lead + 1) * w]);
+            keys.copy_from_slice(&yr.keys[lead * w..(lead + 1) * w]);
+        });
+        par_rows(tx, start, n, |row, bit, macs, keys| {
+            let g = row - start;
+            for k in 0..b {
                 let m = perm[g * b + k] as usize;
-                self.pre.triples[0].xor_row(start + g, &x, m);
-                self.pre.triples[2].xor_row(start + g, &z, m);
-                if d[g * (b - 1) + k - 1] == 1 {
-                    self.pre.triples[2].xor_row(start + g, &x, m);
+                *bit ^= xr.bits[m];
+                for s in 0..w {
+                    macs[s] ^= xr.macs[m * w + s];
+                    keys[s] ^= xr.keys[m * w + s];
                 }
             }
-        }
+        });
+        par_rows(tz, start, n, |row, bit, macs, keys| {
+            let g = row - start;
+            for k in 0..b {
+                let m = perm[g * b + k] as usize;
+                *bit ^= zr.bits[m];
+                for s in 0..w {
+                    macs[s] ^= zr.macs[m * w + s];
+                    keys[s] ^= zr.keys[m * w + s];
+                }
+                if k > 0 && d[g * (b - 1) + k - 1] == 1 {
+                    *bit ^= xr.bits[m];
+                    for s in 0..w {
+                        macs[s] ^= xr.macs[m * w + s];
+                        keys[s] ^= xr.keys[m * w + s];
+                    }
+                }
+            }
+        });
         self.pre.made_triples += count as u64;
         Ok(())
     }

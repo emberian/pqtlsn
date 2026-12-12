@@ -7,6 +7,8 @@ use crate::Keccak;
 pub const SATS_DOMAIN: &[u8] = b"pqtlsn/sats";
 /// Domain of [`pad_commitment`].
 pub const PAD_DOMAIN: &[u8] = b"pqtlsn/pad";
+/// Domain of [`masked_commitment`].
+pub const MASKED_DOMAIN: &[u8] = b"pqtlsn/masked";
 /// Domain of [`seat_keys`].
 pub const SEAT_KEYS_DOMAIN: &[u8] = b"pqtlsn/seat-keys";
 /// Domain of [`server_id`].
@@ -37,6 +39,18 @@ pub fn sats_commitment<H: Keccak>(h: &H, sats: &[u8]) -> [u8; 32] {
 #[must_use]
 pub fn pad_commitment<H: Keccak>(h: &H, pad: &[u8], salt: &[u8; 32]) -> [u8; 32] {
     h.hashv(&[PAD_DOMAIN, pad, salt])
+}
+
+/// `Keccak-256("pqtlsn/masked" || masked)`: under sealed release, the commitment to the one seat's
+/// release `masked = SATS_0 xor pad` (the hash length), computed in the MPC on the release's own
+/// output wires (`PqTlsn.Circuit.Release.maskedCommit_eval`) and carried in the statement in the
+/// pad commitment's place. The prover never posts its pad; the program takes the seat's `masked`
+/// only if it opens this commitment, and a recipient holding the pad recovers `SATS_0` as
+/// `masked xor pad`, which then opens [`sats_commitment`] exactly when the pad is the
+/// computation's.
+#[must_use]
+pub fn masked_commitment<H: Keccak>(h: &H, masked: &[u8]) -> [u8; 32] {
+    h.hashv(&[MASKED_DOMAIN, masked])
 }
 
 /// `Keccak-256("pqtlsn/seat-keys" || d_1 || .. || d_N)` over each seat's key digest
@@ -72,6 +86,33 @@ pub fn server_id<H: Keccak>(h: &H, server_name: &[u8], spki_sha256: &[u8; 32]) -
 #[must_use]
 pub fn template_digest<H: Keccak>(h: &H, encoded: &[u8]) -> [u8; 32] {
     h.hashv(&[TEMPLATE_DOMAIN, encoded])
+}
+
+/// Domain of [`requests_digest`] for a list of more than one request.
+pub const REQUEST_LIST_DOMAIN: &[u8] = b"pqtlsn/request-list";
+
+/// The digest of a session's list of requests from their [`template_digest`]s, in order: for one
+/// request its own digest; for `N` from 2 to [`crate::records::MAX_REQUESTS`],
+/// `Keccak-256("pqtlsn/request-list" || u32 N (BE) || d_1 || .. || d_N)`. What the statement's
+/// `template` field, a request account's template and every consumer's template check hold.
+/// `None` for no digest or more than `MAX_REQUESTS`.
+#[must_use]
+pub fn requests_digest<H: Keccak>(h: &H, digests: &[[u8; 32]]) -> Option<[u8; 32]> {
+    match digests {
+        [] => None,
+        [one] => Some(*one),
+        _ if digests.len() > crate::records::MAX_REQUESTS => None,
+        _ => {
+            let n = (digests.len() as u32).to_be_bytes();
+            let mut parts: [&[u8]; 2 + crate::records::MAX_REQUESTS] = [&[]; 2 + crate::records::MAX_REQUESTS];
+            parts[0] = REQUEST_LIST_DOMAIN;
+            parts[1] = &n;
+            for (p, d) in parts[2..].iter_mut().zip(digests) {
+                *p = d;
+            }
+            Some(h.hashv(&parts[..2 + digests.len()]))
+        }
+    }
 }
 
 /// `Keccak-256("pqtlsn/transcript" || hello_hash || handshake_hash || SHTS)`, the three values each
@@ -127,5 +168,18 @@ mod tests {
         assert_ne!(t, transcript_id(&H, &[2; 32], &[1; 32], &[3; 32]).unwrap());
         assert_ne!(share_root(&H, &[[1; 32], [2; 32]]), share_root(&H, &[[2; 32], [1; 32]]));
         assert_eq!(share_root(&H, &[[1; 32]]), H.hashv(&[SHARES_DOMAIN, &[1; 32]]));
+    }
+
+    #[test]
+    fn a_list_digest_binds_count_and_order_and_a_list_of_one_is_its_request() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(requests_digest(&H, &[a]), Some(a));
+        let ab = requests_digest(&H, &[a, b]).unwrap();
+        assert_eq!(ab, H.hashv(&[REQUEST_LIST_DOMAIN, &2u32.to_be_bytes(), &a, &b]));
+        assert_ne!(Some(ab), requests_digest(&H, &[b, a]));
+        assert_ne!(Some(ab), requests_digest(&H, &[a, b, b]));
+        assert_eq!(requests_digest(&H, &[]), None);
+        assert!(requests_digest(&H, &[a; crate::records::MAX_REQUESTS]).is_some());
+        assert_eq!(requests_digest(&H, &[a; crate::records::MAX_REQUESTS + 1]), None);
     }
 }

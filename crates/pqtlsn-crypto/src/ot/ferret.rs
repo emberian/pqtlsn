@@ -484,6 +484,11 @@ fn garble_tree(nodes: &mut [u128], msg: &mut [u8], seed: u128, lvl: &[u128], del
 fn eval_tree(nodes: &mut [u128], m: &[u8], bits: &[u8], macs: &[u128], iter: u64, t: u64, tree: usize) -> u32 {
     let h = bits.len();
     let g = ggm_hash(iter);
+    // The root is unknown here and stays 0, but write it before the first read: a read is this
+    // fresh buffer's first touch otherwise, which maps the kernel's huge zero page over the whole
+    // 2 MiB region, and then every 4 KiB page the trees write costs a TLB shootdown on every core
+    // running a worker (measured: 15% of a session's cycles).
+    nodes[0] = 0;
     let mut path = 0usize; // index of the punctured node at the current level
     let mut parents = Vec::with_capacity(nodes.len() / 2);
     for level in 1..=h {

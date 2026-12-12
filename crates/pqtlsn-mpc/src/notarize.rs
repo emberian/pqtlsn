@@ -11,8 +11,10 @@
 //!    ([`FlightReader`]), to the engine, which relays exactly those records to every party, and
 //!    every party verifies them itself;
 //! 4. the client `Finished` under `CHTS`; application keys inside the engine;
-//! 5. the request record from the engine; the response records read until the server closes,
-//!    committed through the engine before anyone can read them;
+//! 5. the request records from the engine, one per request of the session's list, each sent
+//!    [`Timing::request_gap`] after the one before (records 2..N are made while the first
+//!    response is in flight); the response records read until the server closes, committed
+//!    through the engine before anyone can read them;
 //! 6. the statement, the quorum's signatures, the released `SATS_0`, and only then decryption.
 //!
 //! # Where the server flight ends, and why `SHTS` may open before it arrives
@@ -56,9 +58,13 @@
 //! A failed attempt still consumes the key share at every party, as any failure after the
 //! decapsulation does.
 //!
-//! The response has no such marker either: it is read until the server closes (the request says
-//! `Connection: close`) or falls silent for [`Timing::response_idle`]. Ending early commits to a
-//! truncated response; it does not fail the session.
+//! The response has no such marker either: it is read until the server closes (the last request
+//! says `Connection: close`), falls silent for [`Timing::response_idle`] after the last request was
+//! sent, or sends the record that crosses the session's response limit
+//! ([`HandshakeEngine::response_limit`], [`pqtlsn_wire::records::over_limit`]), which is kept and
+//! read no further. Ending early commits to a truncated response; it does not fail the session.
+//! Nothing is pipelined on purpose: a server answers in order whatever arrives, and only the
+//! chain, after the release, splits the answers ([`pqtlsn_tls::http::completeness_each`]).
 
 use crate::error::{MpcError, Result};
 use crate::quorum::{Part, Release, Statement};
@@ -67,11 +73,12 @@ use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite};
 use pqtlsn_tls::flight::{build_client_hello, build_resumption_client_hello, FlightReader};
 use pqtlsn_tls::record::{parse_record, read_record, write_plain_record, RecordKeys};
+pub use pqtlsn_tls::request::Request;
 use pqtlsn_tls::wire::*;
+use pqtlsn_wire::records::Over;
 use pqtlsn_wire::statement::NotaryPosition;
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
-use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Read timeouts of the driver.
@@ -80,13 +87,17 @@ pub struct Timing {
     /// Waiting for the server's next byte during the handshake, and for the first byte of the
     /// response.
     pub first_byte: Duration,
-    /// Silence after which the response is taken to be complete (if the server does not close).
+    /// Silence after the last request was sent after which the response is taken to be
+    /// complete (if the server does not close).
     pub response_idle: Duration,
+    /// The least time between one request record and the next (a server's rate rule, such as
+    /// one request a second).
+    pub request_gap: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { first_byte: Duration::from_secs(20), response_idle: Duration::from_secs(3) }
+        Self { first_byte: Duration::from_secs(20), response_idle: Duration::from_secs(3), request_gap: Duration::from_secs(1) }
     }
 }
 
@@ -100,11 +111,14 @@ pub struct Notarized {
     /// The encrypted flight records as received and relayed.
     pub flight_records: Vec<Vec<u8>>,
     pub request_records: Vec<Vec<u8>>,
-    /// The request as every party checked it ([`pqtlsn_tls::request::encode_template`]: the
-    /// plaintext with the private bytes zeroed, and the private ranges); its digest is the
+    /// The requests as every party checked them ([`pqtlsn_tls::request::encode_templates`]: each
+    /// plaintext with the private bytes zeroed, and its private ranges); their digest is the
     /// statement's `request_template`.
     pub request_template: Vec<u8>,
     pub response_records: Vec<Vec<u8>>,
+    /// Where the response records stand against the session's response limit: `Crossed` when
+    /// the server sent more and the read stopped at the crossing record.
+    pub response_over: Over,
     pub statement: Statement,
     pub release: Release,
     /// The server's application data, decrypted after the release.
@@ -126,8 +140,8 @@ pub struct Windows {
     /// opening CHTS and SHTS), reading the server flight, and its relay and verification by
     /// every party.
     pub handshake: Duration,
-    /// Client `Finished` written to the request record written: the server's wait for the first
-    /// application data (the application keys and the request stage).
+    /// Client `Finished` written to the first request record written: the server's wait for the
+    /// first application data (the application keys and the request stage).
     pub request: Duration,
 }
 
@@ -172,16 +186,17 @@ fn more_within(stream: &TcpStream, wait: Duration, restore: Duration) -> Result<
     }
 }
 
-/// Run one notarized request. `private` ranges of `request` never leave the prover in the clear.
+/// Run one notarized session of `requests` (one, or a list on one connection,
+/// [`pqtlsn_tls::request::check_requests`]). The private ranges of each request never leave the
+/// prover in the clear.
 pub fn notarize(
     engine: &mut dyn HandshakeEngine,
     stream: &mut TcpStream,
     server_name: &str,
-    request: &[u8],
-    private: &[Range<usize>],
+    requests: &[Request],
     timing: Timing,
 ) -> Result<Notarized> {
-    drive(engine, &mut || stream.try_clone().map_err(io), server_name, request, private, timing, None)
+    drive(engine, &mut || stream.try_clone().map_err(io), server_name, requests, timing, None)
 }
 
 /// [`notarize`], opening the connection to the server with `connect` only once the key share
@@ -192,11 +207,10 @@ pub fn notarize_connecting(
     engine: &mut dyn HandshakeEngine,
     connect: &mut dyn FnMut() -> std::io::Result<TcpStream>,
     server_name: &str,
-    request: &[u8],
-    private: &[Range<usize>],
+    requests: &[Request],
     timing: Timing,
 ) -> Result<Notarized> {
-    drive(engine, &mut || connect().map_err(io), server_name, request, private, timing, None)
+    drive(engine, &mut || connect().map_err(io), server_name, requests, timing, None)
 }
 
 /// Run one notarized request as a TLS 1.3 session resumption: the resumption engine
@@ -213,13 +227,12 @@ pub fn notarize_resumed(
     ticket_stream: &mut TcpStream,
     connect: &mut dyn FnMut() -> std::io::Result<TcpStream>,
     server_name: &str,
-    request: &[u8],
-    private: &[Range<usize>],
+    requests: &[Request],
     timing: Timing,
 ) -> Result<Notarized> {
     ticket_stream.set_read_timeout(Some(timing.first_byte)).map_err(io)?;
     let resumption = engine.ticket(ticket_stream)?.ok_or(MpcError::Protocol("this engine does not resume a ticket"))?;
-    drive(engine, &mut || connect().map_err(io), server_name, request, private, timing, Some(resumption))
+    drive(engine, &mut || connect().map_err(io), server_name, requests, timing, Some(resumption))
 }
 
 /// One notarized connection: the key share, then `open` for the socket, then the exchange.
@@ -227,11 +240,13 @@ fn drive(
     engine: &mut dyn HandshakeEngine,
     open: &mut dyn FnMut() -> Result<TcpStream>,
     server_name: &str,
-    request: &[u8],
-    private: &[Range<usize>],
+    requests: &[Request],
     timing: Timing,
     resumption: Option<crate::resumption::Resumption>,
 ) -> Result<Notarized> {
+    if requests.is_empty() {
+        return Err(MpcError::Protocol("a session sends at least one request"));
+    }
     let (group, suite) = (engine.group(), engine.suite());
     let mut prg = Prg::from_os();
     let random: [u8; 32] = prg.seed();
@@ -249,7 +264,7 @@ fn drive(
     write_plain_record(stream, CONTENT_HANDSHAKE, &client_hello).map_err(tls)?;
     let hello_sent = Instant::now();
     // While the ServerHello is on its way: what of the request needs no key yet.
-    engine.prepare_request(server_name, request, private)?;
+    engine.prepare_request(server_name, requests)?;
 
     let mut clear = HandshakeReassembler::default();
     let server_hello = loop {
@@ -295,41 +310,28 @@ fn drive(
     let finished_sent = Instant::now();
 
     let sats_commitment = engine.application_keys()?;
-    let request_records = engine.encrypt_request(request, private)?;
-    // A server may answer and close before it has read the whole request (an authentication
-    // failure decided from the header section): what it sent is still read below.
-    match stream.write_all(&request_records.concat()) {
-        Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {}
-        r => r.map_err(io)?,
-    }
-    let windows = Windows { hello: hello_received - hello_sent, handshake: finished_sent - hello_received, request: Instant::now() - finished_sent };
-
-    // The response, as ciphertext, until the server closes or falls silent. Only protected
-    // records belong to it; anything else (a plaintext alert) ends it.
-    // At most the session's `max_response_len`, as relayed: a longer response fails the session
-    // rather than being cut and committed as if the server had stopped there.
-    let mut response_records = Vec::new();
-    let (mut response_len, max_response_len) = (0, engine.max_response_len());
-    if more_within(stream, timing.first_byte, timing.first_byte)? {
-        loop {
-            match read_record(stream) {
-                Ok(r) if r.header.content_type == CONTENT_APPLICATION_DATA => {
-                    let r = r.encode();
-                    response_len += 4 + r.len();
-                    if response_len > max_response_len {
-                        return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
-                    }
-                    response_records.push(r);
-                }
-                Ok(_) => break,
-                Err(pqtlsn_tls::Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(tls(e)),
-            }
-            if !more_within(stream, timing.response_idle, timing.first_byte)? {
-                break;
-            }
+    let mut request_records = engine.encrypt_request(requests)?;
+    let mut writing = send(stream, &request_records.concat())?;
+    let mut sent = Instant::now();
+    let windows = Windows { hello: hello_received - hello_sent, handshake: finished_sent - hello_received, request: sent - finished_sent };
+    let mut read = ResponseRead::new(engine.max_response_len(), engine.response_limit());
+    // The later requests: each made while the answers to the earlier ones arrive, and sent on the
+    // clock. What arrived meanwhile is read before each write, so that a server that has closed
+    // is seen (and no write provokes a reset that could discard bytes not yet read). Every record
+    // is made even when no more are sent: the seat counts them.
+    for _ in 1..requests.len() {
+        let record = engine.next_request()?;
+        let due = sent + timing.request_gap;
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        read.available(stream, timing)?;
+        if writing && !read.ended {
+            writing = send(stream, &record)?;
+            sent = Instant::now();
         }
+        request_records.push(record);
     }
+    read.rest(stream, timing)?;
+    let ResponseRead { records: response_records, over: response_over, .. } = read;
     let resp_commit = engine.response(&response_records)?;
     // A resumption's seats never hold the transcript: its statement has none (kind 3).
     let part = match (&resumption, engine.release_order()) {
@@ -343,6 +345,9 @@ fn drive(
                 pqtlsn_wire::table::Release::Deferred => {
                     pqtlsn_wire::statement::Release::Deferred { pad_commit: engine.pad_commitment().ok_or(MpcError::Protocol("no pad commitment"))? }
                 }
+                pqtlsn_wire::table::Release::Sealed => pqtlsn_wire::statement::Release::Sealed {
+                    masked_commit: engine.masked_commitment().ok_or(MpcError::Protocol("no masked-secret commitment"))?,
+                },
             },
         },
     };
@@ -368,14 +373,102 @@ fn drive(
         flight,
         flight_records,
         request_records,
-        request_template: pqtlsn_tls::request::encode_template(&pqtlsn_tls::request::redact(request, private), private),
+        request_template: pqtlsn_tls::request::encode_templates(requests),
         response_records,
+        response_over,
         statement,
         release,
         response_plaintext: opened.plaintext,
         response_close_notify: opened.close_notify,
         windows,
     })
+}
+
+/// Write request bytes to the server: `Ok(false)` when it has closed the connection (a server may
+/// answer and close before it has read every request, an authentication failure decided from a
+/// header section, say: what it sent is still read).
+fn send(stream: &mut TcpStream, bytes: &[u8]) -> Result<bool> {
+    match stream.write_all(bytes) {
+        Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => Ok(false),
+        r => r.map(|()| true).map_err(io),
+    }
+}
+
+/// The response as the prover reads it: protected records until the server closes or sends
+/// anything else, or the record that crosses the session's response limit.
+struct ResponseRead {
+    records: Vec<Vec<u8>>,
+    /// Bytes as relayed ([`crate::quorum::frame_records`]), against `max_len`: a longer response
+    /// fails the session rather than being cut and committed as if the server had stopped there.
+    relayed: usize,
+    max_len: usize,
+    limit: (u32, u32),
+    over: Over,
+    /// The read is over: the server closed or sent a record that is not application data, or a
+    /// record crossed the limit.
+    ended: bool,
+}
+
+impl ResponseRead {
+    fn new(max_len: usize, limit: (u32, u32)) -> Self {
+        Self { records: Vec::new(), relayed: 0, max_len, limit, over: Over::Within, ended: false }
+    }
+
+    /// Read one record (a byte of it has arrived).
+    fn one(&mut self, stream: &mut TcpStream) -> Result<()> {
+        match read_record(stream) {
+            Ok(r) if r.header.content_type == CONTENT_APPLICATION_DATA => {
+                let r = r.encode();
+                self.relayed += 4 + r.len();
+                if self.relayed > self.max_len {
+                    return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
+                }
+                self.records.push(r);
+                self.over = pqtlsn_wire::records::over_limit(self.records.iter().map(Vec::len), self.limit.0, self.limit.1);
+                self.ended = self.over != Over::Within;
+            }
+            Ok(_) => self.ended = true,
+            Err(pqtlsn_tls::Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => self.ended = true,
+            Err(e) => return Err(tls(e)),
+        }
+        Ok(())
+    }
+
+    /// Whatever has arrived by now, without waiting for more.
+    fn available(&mut self, stream: &mut TcpStream, timing: Timing) -> Result<()> {
+        while !self.ended && more_within(stream, Duration::from_millis(1), timing.first_byte)? {
+            self.one(stream)?;
+        }
+        if !self.ended && closed(stream)? {
+            self.ended = true;
+        }
+        Ok(())
+    }
+
+    /// After the last request: the first byte within [`Timing::first_byte`] if none came yet, then
+    /// records until silence of [`Timing::response_idle`], the server's close or the limit.
+    fn rest(&mut self, stream: &mut TcpStream, timing: Timing) -> Result<()> {
+        let mut wait = if self.records.is_empty() { timing.first_byte } else { timing.response_idle };
+        while !self.ended && more_within(stream, wait, timing.first_byte)? {
+            self.one(stream)?;
+            wait = timing.response_idle;
+        }
+        Ok(())
+    }
+}
+
+/// Whether the server has closed its end (a read would return end of stream now).
+fn closed(stream: &TcpStream) -> Result<bool> {
+    stream.set_nonblocking(true).map_err(io)?;
+    let mut b = [0u8; 1];
+    let r = stream.peek(&mut b);
+    stream.set_nonblocking(false).map_err(io)?;
+    match r {
+        Ok(0) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(io(e)),
+    }
 }
 
 /// The committed response records, opened.

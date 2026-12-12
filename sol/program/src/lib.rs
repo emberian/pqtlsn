@@ -12,7 +12,8 @@ pub mod open;
 
 /// The request account past its head (`pqtlsn_sol_wire::account::request::HEAD_LEN`): the
 /// program's own state, laid out here for clients that resume an opening. Its length depends on
-/// the number of queries `n` (`request::N_QUERIES`, 1 to `request::MAX_QUERIES`).
+/// the number of queries `n` (`request::N_QUERIES`, 1 to `request::MAX_QUERIES`) and of requests
+/// `r` (`request::N_REQUESTS`, 1 to `request::MAX_REQUESTS`).
 pub mod tail {
     use crate::open::OpenState;
     use pqtlsn_sol_extract::{Extractor, Query};
@@ -39,23 +40,40 @@ pub mod tail {
     pub const fn readers(n: usize) -> usize {
         open(n) + core::mem::size_of::<OpenState>()
     }
-    /// Result rows of queries `1..n` (`request::RESULTS` holds this offset).
+    /// Result rows of queries `1..n` of response 0 (`request::RESULTS` holds this offset).
     #[must_use]
     pub const fn results(n: usize) -> usize {
         readers(n) + 2 * n * EXT
     }
-    /// The request account's length: its head and this tail.
+    /// Each response's entry (`request::ENTRY_LEN` bytes each), after the rows.
     #[must_use]
-    pub const fn len(n: usize) -> usize {
+    pub const fn entries(n: usize) -> usize {
         results(n) + (n - 1) * rq::RESULT_ROW_LEN
     }
+    /// The request account's length for `n` queries and `r` requests: its head and this tail.
+    #[must_use]
+    pub const fn len(n: usize, r: usize) -> usize {
+        entries(n) + r * rq::ENTRY_LEN
+    }
     const _: () = assert!(QUERY.is_multiple_of(8) && open(1).is_multiple_of(8) && core::mem::align_of::<OpenState>() <= 8);
+    /// `CreateRequest` makes the request account by a `CreateAccount` it invokes, and a program makes
+    /// at most 10,240 bytes of an account in one instruction (`tests/account_size.rs`): the largest
+    /// request, every query and every request, fits.
+    pub const LARGEST: usize = len(rq::MAX_QUERIES, rq::MAX_REQUESTS);
+    const _: () = assert!(LARGEST <= 10_240);
 
     /// The number of queries of a request account; `None` outside 1 to `MAX_QUERIES`.
     #[must_use]
     pub fn n_queries(r: &[u8]) -> Option<usize> {
         let n = usize::from(*r.get(rq::N_QUERIES)?);
         (1..=rq::MAX_QUERIES).contains(&n).then_some(n)
+    }
+
+    /// The number of requests of a request account; `None` outside 1 to `MAX_REQUESTS`.
+    #[must_use]
+    pub fn n_requests(r: &[u8]) -> Option<usize> {
+        let n = usize::from(*r.get(rq::N_REQUESTS)?);
+        (1..=rq::MAX_REQUESTS).contains(&n).then_some(n)
     }
 }
 

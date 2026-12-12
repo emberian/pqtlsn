@@ -590,13 +590,13 @@ impl DeferredProver for Deviating {
     fn admission(&self, cfg: &Config, sid: &[u8; 32]) -> pqtlsn_mpc::error::Result<Vec<u8>> {
         self.ledger.prover().admission(cfg, sid)
     }
-    fn request(&self, _cfg: &Config, _template: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+    fn request(&self, _cfg: &Config, _template: &[u8; 32], _count: usize) -> pqtlsn_mpc::error::Result<()> {
         Ok(())
     }
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         !records.is_empty()
     }
-    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: Option<&[u8; 32]>) -> pqtlsn_mpc::error::Result<()> {
         if self.withhold {
             return Ok(());
         }

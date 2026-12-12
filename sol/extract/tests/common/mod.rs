@@ -14,9 +14,175 @@ pub fn price_q() -> Query {
 }
 
 pub fn run(q: &Query, resp: &[u8]) -> Result<Output, Error> {
+    split_check(q, resp);
     let mut x = Extractor::new();
     x.feed(q, resp)?;
     x.finish(q)
+}
+
+/// How the splitter and the extractor stood on one response ([`split_check`]), counted per thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SplitTally {
+    /// The extractor reached the end of the message: the splitter ended it at the same byte.
+    pub same_end: usize,
+    /// The extractor's framing refused a byte: the splitter refused the same byte, same code.
+    pub same_refusal: usize,
+    /// The extractor refused for the response's content (status, content type, date, size,
+    /// JSON): the splitter framed on, to the message's end or to a framing refusal of its own.
+    pub framed_past_content: usize,
+    /// The splitter refused where the extractor had already refused for content.
+    pub refused_after_content: usize,
+    /// The message never ended (cut): neither refused, the splitter mid-message.
+    pub both_mid_message: usize,
+    /// The extractor reached the end and refused a later byte (`TrailingBytes`): the splitter
+    /// ended the message at the same byte and read the rest as the next message's start.
+    pub trailing: usize,
+}
+
+thread_local! {
+    pub static TALLY: std::cell::Cell<SplitTally> = std::cell::Cell::new(SplitTally::default());
+}
+
+fn tally(f: impl FnOnce(&mut SplitTally)) {
+    TALLY.with(|t| {
+        let mut v = t.get();
+        f(&mut v);
+        t.set(v);
+    });
+}
+
+/// The extractor's refusals of the framing, which the splitter makes too. Every other refusal is
+/// of the response's content, which the splitter does not read; `BadStatus` and `BodyTooLarge`
+/// are either (a 1xx or a length past `u32::MAX` is framing; a 404 or a body past `max_body` is
+/// content), and the splitter's verdict on them is checked for what it is.
+pub fn framing(e: Error) -> bool {
+    use Error::*;
+    matches!(
+        e,
+        BadStatusLine
+            | BadVersion
+            | BadReason
+            | BareLf
+            | BareCr
+            | ObsFold
+            | BadHeaderName
+            | BadHeaderValue
+            | LineTooLong
+            | TooManyHeaders
+            | BadContentLength
+            | DuplicateContentLength
+            | BadTransferEncoding
+            | DuplicateTransferEncoding
+            | ContentLengthAndTransferEncoding
+            | CloseDelimited
+            | BadChunkSize
+            | ChunkExtension
+            | BadChunkTerminator
+            | Trailers
+    )
+}
+
+/// The splitter against the extractor on `resp`, both fed a byte at a time (so each verdict is
+/// placed at its byte), and the splitter fed `resp` whole and at every cut of a few: wherever the
+/// extractor reaches the end of the message, the splitter ends it at the same byte; wherever the
+/// extractor's framing refuses a byte, the splitter refuses that byte with the same code; the
+/// splitter never refuses a byte before the extractor has refused one; and where the extractor
+/// refused for content, the message the splitter ends is one `pqtlsn_tls::http` calls whole.
+pub fn split_check(q: &Query, resp: &[u8]) {
+    // The extractor: the byte after which its message is done, its first refusal and where.
+    let mut x = Extractor::new();
+    let (mut done, mut xerr) = (None, None);
+    for (i, b) in resp.iter().enumerate() {
+        if let Err(e) = x.feed(q, std::slice::from_ref(b)) {
+            xerr = Some((i, e));
+            break;
+        }
+        if done.is_none() && x.done() {
+            done = Some(i + 1);
+        }
+    }
+    // The splitter, the same way: the first message's end, or its refusal.
+    let mut s = Splitter::new();
+    let (mut end, mut serr) = (None, None);
+    for (i, b) in resp.iter().enumerate() {
+        match s.feed(std::slice::from_ref(b)) {
+            Ok(Some(1)) => {
+                end = Some(i + 1);
+                break;
+            }
+            Ok(Some(n)) => panic!("one byte fed, {n} consumed"),
+            Ok(None) => {}
+            Err(e) => {
+                serr = Some((i, e));
+                break;
+            }
+        }
+    }
+    // Whole, and in pieces: the same first message.
+    let whole = Splitter::new().feed(resp);
+    match (end, serr) {
+        (Some(n), _) => assert_eq!(whole, Ok(Some(n)), "whole feed: {}", String::from_utf8_lossy(resp)),
+        (None, Some((_, e))) => assert_eq!(whole, Err(e), "whole feed: {}", String::from_utf8_lossy(resp)),
+        (None, None) => assert_eq!(whole, Ok(None)),
+    }
+    for cut in [1, 7, resp.len() / 2] {
+        let mut p = Splitter::new();
+        let first = p.feed(&resp[..cut.min(resp.len())]);
+        let got = match first {
+            Ok(None) => p.feed(&resp[cut.min(resp.len())..]).map(|o| o.map(|n| n + cut.min(resp.len()))),
+            other => other,
+        };
+        assert_eq!(got, whole, "cut at {cut}: {}", String::from_utf8_lossy(resp));
+    }
+    let ctx = || String::from_utf8_lossy(resp).into_owned();
+    // The splitter refuses nothing the extractor has not refused already.
+    if let Some((j, e)) = serr {
+        let (i, xe) = xerr.unwrap_or_else(|| panic!("the splitter refused byte {j} ({e:?}) and the extractor nothing: {}", ctx()));
+        assert!(i <= j, "the splitter refused byte {j} ({e:?}) before the extractor's {i} ({xe:?}): {}", ctx());
+    }
+    match (done, xerr) {
+        (Some(k), Some((i, Error::TrailingBytes))) => {
+            assert_eq!((end, i), (Some(k), k), "{}", ctx());
+            tally(|t| t.trailing += 1);
+        }
+        (Some(k), None) => {
+            assert_eq!(end, Some(k), "the extractor's message ends after byte {k}: {}", ctx());
+            tally(|t| t.same_end += 1);
+        }
+        (Some(k), Some((i, e))) => panic!("the extractor ended at {k} and refused byte {i} with {e:?}"),
+        (None, Some((i, e))) if framing(e) || (e == Error::BodyTooLarge && serr.is_some_and(|(j, _)| j == i)) => {
+            assert_eq!(serr, Some((i, e)), "the extractor's framing refused byte {i}: {}", ctx());
+            tally(|t| t.same_refusal += 1);
+        }
+        (None, Some((_, Error::BadStatus))) if serr.is_some_and(|(_, se)| se == Error::BadStatus) => {
+            // A 1xx, or a status outside 100 to 599: refused by both at the status's last digit.
+            let (j, _) = serr.unwrap();
+            assert!(resp.get(9).is_some_and(|d| *d == b'1' || *d == b'0' || *d > b'5') && j == 11, "{}", ctx());
+            tally(|t| t.same_refusal += 1);
+        }
+        (None, Some(_)) => {
+            match (end, serr) {
+                (Some(n), _) => {
+                    // The one known disagreement (as in the fuzz target): a Content-Length value
+                    // with trailing whitespace, which RFC 9110 allows and `pqtlsn_tls::http` refuses.
+                    let head_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(resp.len());
+                    let cl_ows = resp[..head_end].split(|&c| c == b'\n').any(|line| {
+                        let line = line.strip_suffix(b"\r").unwrap_or(line);
+                        line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") && matches!(line.last(), Some(b' ' | b'\t'))
+                    });
+                    let whole = pqtlsn_tls::http::completeness(&resp[..n], "GET");
+                    assert!(cl_ows || matches!(whole, Ok(pqtlsn_tls::http::Completeness::Complete)), "the splitter's message is not whole ({whole:?}): {}", ctx());
+                    tally(|t| t.framed_past_content += 1);
+                }
+                (None, Some(_)) => tally(|t| t.refused_after_content += 1),
+                (None, None) => tally(|t| t.framed_past_content += 1),
+            }
+        }
+        (None, None) => {
+            assert_eq!((end, serr), (None, None), "neither ended: {}", ctx());
+            tally(|t| t.both_mid_message += 1);
+        }
+    }
 }
 
 /// Run with the response split at the sorted positions `cuts`, the way the program does: the

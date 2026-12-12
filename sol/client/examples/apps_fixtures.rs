@@ -102,7 +102,7 @@ fn main() {
     // --- the lockfile attestation -------------------------------------------------------------
     let manifests = std::collections::HashMap::from([("demo".to_string(), MANIFEST.to_string())]);
     let lock = lf::of_text(LOCK, "demo", &manifests).expect("the fixture lockfile's closure");
-    let lix = AttIx { program: addr(1), mint, base: addr(10) };
+    let lix = AttIx { program: addr(1), mint };
     let (payer, att, sentry, subject, seat_a, seat_b) = (addr(2), addr(3), addr(4), addr(5), addr(6), addr(7));
     let seats = [seat_a, seat_b];
     let lists = pqtlsn_sol_client::sentry::Lists {
@@ -123,6 +123,16 @@ fn main() {
         lix.create(payer, att, sentry, pqtlsn_sol_client::program_data(&subject), Some(payer), &terms, &lock).expect("the lists are accepted");
     let posts: Vec<serde_json::Value> = lock.post_batches(900).iter().map(|b| ix_json(&lix.post(payer, att, b))).collect();
     let posts_small: Vec<String> = lock.post_batches(60).iter().map(|b| hex(b)).collect();
+    // The room of one `Post` transaction (`lf::post_room`): legacy, as the watchtower page sends,
+    // and v1, as the CLI sends where the cluster takes it; and the batches of the `sol` workspace's
+    // own closure of `pqtlsn-sol-client` under each (checksums do not change a batch's size).
+    let room = |v1: bool| {
+        let kp = pqtlsn_sol_seat::soltx::Keypair::from_seed(&[0x2a; 32]);
+        lf::post_room(|n| pqtlsn_sol_client::net::transaction(&[lix.post(kp.address(), att, &vec![0; n])], &[&kp], &[0; 32], 0, pqtlsn_sol_seat::soltx::CU_MAX, || Ok(v1)).is_ok())
+    };
+    let (room_legacy, room_v1) = (room(false), room(true));
+    let closure = lf::read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock"), "pqtlsn-sol-client").expect("the sol workspace's closure");
+    let closure_names: Vec<serde_json::Value> = closure.entries.iter().map(|e| serde_json::json!([e.krate, e.version])).collect();
     let sentry_program = addr(9);
     let e0 = &lock.entries[0];
     let artifact = lf::artifact(&sentry_program, &sentry, &e0.krate, &e0.version);
@@ -130,7 +140,7 @@ fn main() {
     // terms, the lock posted and sealed, its first entry counted from `seat_a` (listed) and from an
     // attested seat nobody listed, then flagged yanked by that seat, and every entry swept by an OSV
     // batch reading naming an advisory for the second; the two readings; the artifact of the first
-    // entry with both readings, the second yanked.
+    // entry with both readings, the second yanked (and the latest: marked, not copied).
     let attested = addr(12);
     let reading_of = |seat: Address, appraisal, yanked| pqtlsn_registry_sentry::Reading {
         request: addr(13),
@@ -146,7 +156,7 @@ fn main() {
     };
     let ap = pqtlsn_sol_wire::accept::Appraisal { measurement: [0x6d; 32], tcb_date: 1_700_000_000, tcb_eval: 17, status: 0 };
     let (sr_listed, sr_attested) = (reading_of(seat_a, None, false), reading_of(attested, Some(ap), true));
-    let mut account = vec![0u8; AttIx::account_len(&lock, 2)];
+    let mut account = vec![0u8; AttIx::account_len(&lock, 2, &lists).expect("the lists are accepted")];
     let t = pqtlsn_lockfile_attestation::Terms::parse(&create.data[1..]).expect("the create data parses");
     t.write(&mut account, &payer, &sentry, &sentry_program, &payer, true, 77, 254, 1_000).expect("a fresh head");
     for b in lock.post_batches(900) {
@@ -172,7 +182,7 @@ fn main() {
     let artifact_account = {
         use pqtlsn_registry_sentry::layout::artifact as A;
         let names = e0.krate.len() + e0.version.len();
-        let mut d = vec![0u8; A::need(names, true, false)];
+        let mut d = vec![0u8; A::len(names)];
         d[..8].copy_from_slice(&A::MAGIC);
         d[A::SENTRY..A::SENTRY + 32].copy_from_slice(&sentry);
         d[A::CRATE_LEN] = e0.krate.len() as u8;
@@ -181,7 +191,30 @@ fn main() {
         let mut h = pqtlsn_registry_sentry::History::default();
         h.take(&sr_listed);
         h.take(&pqtlsn_registry_sentry::Reading { date: sr_attested.date + 10, ..sr_attested });
-        h.write(&mut d).expect("the yank's slot is there");
+        d.resize(h.need(&d, false).expect("an artifact"), 0);
+        h.write(&mut d).expect("grown to what it needs");
+        d
+    };
+    // The sentry the attestation reads through, as `Init` leaves it: crates.io, one key, the
+    // attestation's lists (checked by the sentry crate's own reader).
+    let sentry_spki = [0x3a; 32];
+    let sentry_account = {
+        use pqtlsn_registry_sentry::layout::sentry as S;
+        let host = b"crates.io";
+        let wire = lists.wire().expect("the lists are accepted");
+        let mut d = vec![0u8; S::len(host.len(), 1, wire.len())];
+        d[..8].copy_from_slice(&S::MAGIC);
+        d[S::ADMIN..S::ADMIN + 32].copy_from_slice(&payer);
+        d[S::MAX_AGE..S::MAX_AGE + 4].copy_from_slice(&3600u32.to_le_bytes());
+        d[S::SOURCE] = pqtlsn_registry_sentry::SOURCE_CRATES_IO;
+        d[S::N_KEYS] = 1;
+        d[S::NAME_LEN] = host.len() as u8;
+        d[S::NAME..S::NAME + host.len()].copy_from_slice(host);
+        let sid = pqtlsn_wire::digest::server_id(&Keccak256, host, &sentry_spki).expect("a server id");
+        d[S::server_ids_at(host.len())..S::spkis_at(host.len(), 1)].copy_from_slice(&sid);
+        d[S::spkis_at(host.len(), 1)..S::accept_at(host.len(), 1)].copy_from_slice(&sentry_spki);
+        d[S::accept_at(host.len(), 1)..].copy_from_slice(&wire);
+        assert!(pqtlsn_registry_sentry::SentryView::new(&d).is_some(), "a sentry the program reads");
         d
     };
     let mut lockfile = serde_json::json!({
@@ -195,7 +228,7 @@ fn main() {
         "sha256": hex(&lock.sha256),
         "digest": hex(&lock.digest()),
         "heap_len": lock.heap_len(),
-        "account_len": AttIx::account_len(&lock, 2),
+        "account_len": AttIx::account_len(&lock, 2, &lists).expect("the lists are accepted"),
         "program": b(&lix.program), "payer": b(&payer), "attestation": b(&att), "sentry": b(&sentry),
         "subject": b(&subject), "seats": seats.iter().map(b).collect::<Vec<_>>(), "osv_sentry": b(&addr(8)),
         "measurements": [hex(&[0x6d; 32])], "provers": [b(&addr(11))], "floors": {"max_status": 1, "min_tcb_eval": 17, "min_tcb_date": 0},
@@ -206,9 +239,15 @@ fn main() {
         "create": ix_json(&create),
         "post": posts,
         "post_batches_60": posts_small,
-        "fill": ix_json(&lix.fill(att, sentry, addr(13), seat_a, associated_token(&payer, &mint), 1)),
+        "post_room_legacy": room_legacy,
+        "post_room_v1": room_v1,
+        "closure": closure_names,
+        "closure_posts_legacy": closure.post_batches(room_legacy).len(),
+        "closure_posts_v1": closure.post_batches(room_v1).len(),
+        "closure_posts_900": closure.post_batches(900).len(),
+        "fill": ix_json(&lix.fill(att, sentry, addr(13), associated_token(&payer, &mint), 1, &pqtlsn_sol_client::sentry::At { index: 1, digests: vec![[0x31; 32], [0x32; 32]], results: addr(16) })),
         "reuse": ix_json(&lix.reuse(att, artifact, 1, true)),
-        "sweep": ix_json(&lix.sweep(payer, att, addr(8), addr(15), seat_a, 0, 2)),
+        "sweep": ix_json(&lix.sweep(payer, att, addr(8), addr(15), 0, 2)),
         "seal": ix_json(&lix.seal(payer, att, associated_token(&payer, &mint))),
         "reclaim": ix_json(&lix.reclaim(att, associated_token(&payer, &mint))),
         "close": ix_json(&lix.close(payer, att, associated_token(&payer, &mint))),
@@ -229,6 +268,8 @@ fn main() {
         ("reading_listed", hex(&sr_listed.to_bytes())),
         ("reading_attested", hex(&sr_attested.to_bytes())),
         ("artifact_account", hex(&artifact_account)),
+        ("sentry_account", hex(&sentry_account)),
+        ("sentry_spki", hex(&sentry_spki)),
     ] {
         lockfile[k] = v.into();
     }
@@ -282,11 +323,12 @@ fn main() {
     assert!(p.valid(&party_a), "the fixture's terms are valid");
     let a_token = associated_token(&party_a, &mint);
     let propose = eix.propose(party_a, a_token, &eseats, &p);
-    let mut bet = vec![0u8; pqtlsn_escrow::layout::bet::LEN];
+    let mut bet = vec![0u8; p.bet_len()];
+    bet[..8].copy_from_slice(&pqtlsn_escrow::layout::bet::MAGIC);
     p.write(&Keccak256, &base, &party_a, &eseats, &mut bet).expect("write");
     let bet_addr = eix.bet(&party_a, &party_b, 77);
     let b_token = associated_token(&party_b, &mint);
-    let th = pqtlsn_escrow::terms_hash(&Keccak256, &bet).expect("terms hash");
+    let th = pqtlsn_escrow::terms_hash(&Keccak256, &pqtlsn_escrow::Bet::read(&bet).expect("a bet"));
     let escrow = serde_json::json!({
         "program": b(&eix.program), "party_a": b(&party_a), "party_b": b(&party_b),
         "seats": eseats.iter().map(b).collect::<Vec<_>>(),
@@ -294,7 +336,7 @@ fn main() {
         "query_number": hex(&q_num), "query_string": hex(&q_str), "query_typed": q_typed,
         "propose": ix_json(&propose),
         "bet_address": b(&bet_addr), "vault": b(&eix.vault(&bet_addr)),
-        "bet_terms": hex(&bet[pqtlsn_escrow::layout::bet::TERMS..pqtlsn_escrow::layout::bet::TERMS_END]),
+        "bet_account": hex(&bet),
         "neutral_measurement": hex(&measurement), "neutral_prover": b(&eprover), "bet_base": b(&base),
         "terms_hash": hex(&th),
         "topic_id": hex(&bet[pqtlsn_escrow::layout::bet::TOPIC_ID..pqtlsn_escrow::layout::bet::TOPIC_ID + 32]),
@@ -304,6 +346,7 @@ fn main() {
         "settle": ix_json(&eix.settle(party_b, bet_addr, a_token, b_token)),
         "cancel": ix_json(&eix.cancel(party_b, bet_addr, a_token, party_a)),
         "close": ix_json(&eix.close(party_b, bet_addr, a_token, party_a)),
+        "settle_and_close": eix.settle_and_close(party_b, bet_addr, a_token, b_token, party_a).iter().map(ix_json).collect::<Vec<_>>(),
     });
 
     // --- a pool request (the base program) ---------------------------------------------------
@@ -321,6 +364,9 @@ fn main() {
         prover_pay: rq::PAY_ON_ANSWER,
         check: rq::CHECK_TAGS,
         engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
+        n_requests: 1,
+        max_response_records: 0,
+        max_response_bytes: 0,
         prover: addr(21),
         spki_sha256: [0x33; 32],
         server_name: b"api.kraken.com",
@@ -344,13 +390,23 @@ fn main() {
         "close_by_requester": bix.close_settled(requester, req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
         "close_by_stranger": bix.close_settled(addr(28), req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
     });
+    // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit]: the page's
+    // own requests (one request, no limit declared: the largest, as the program stores it), and
+    // lists with declared limits.
     let default_fees: Vec<serde_json::Value> = [0usize, 120, 1024, 1025, 12_296, rq::MAX_TEMPLATE]
         .iter()
-        .flat_map(|&n| {
+        .flat_map(|&n| [(n, 1u8, 0u16, 0u32), (n, 4, 20, 30_000), (n, 32, 3, 5 * 1024)])
+        .flat_map(|(n, requests, records, bytes)| {
             [false, true].map(|checked| {
-                let asked = pqtlsn_sol_wire::fees::Asked { template_len: n, checked };
+                let asked = pqtlsn_sol_wire::fees::Asked {
+                    template_len: n,
+                    checked,
+                    requests,
+                    max_records: if records == 0 { rq::LARGEST_RECORDS } else { records },
+                    max_bytes: if bytes == 0 { rq::MAX_BUFFER } else { bytes },
+                };
                 let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
-                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string()])
+                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes])
             })
         })
         .collect();
@@ -371,16 +427,17 @@ fn main() {
         "template_bytes": hex(b"\x00\x00\x00\x01X\x00\x00\x00\x00"), "template_rent": "2000000",
         "close_template": ix_json(&bix.close_template(requester, req)),
         // The escrow page's pool request deadline: the client's default.
-        "deadline_slots": pqtlsn_sol_client::answer::deadline_slots().to_string(),
+        "deadline_slots": pqtlsn_sol_client::answer::deadline_slots(1, 0).to_string(),
         // The fees the escrow page offers by default, as the client does for a seat it knows no
         // floors of (`answer::default_fees`): [template bytes, checked, seat fee, prover fee].
         "default_fees": default_fees,
         "builder_token": b(&bix.builder_token()),
         "create_builder_token": ix_json(&bix.create_builder_token(requester)),
-        // A seat whose key nobody holds (the escrow page's placeholder own seat).
-        "create_seat": ix_json(&bix.create_seat(requester, &[0x44; 32], &[0x55; 40], 777_777, &[0x66; 32])),
-        "seat_address": b(&bix.pdas.seat(&requester, &[0x44; 32], &[0x55; 40], 777_777, &[0x66; 32])),
-        "genesis": hex(&[0x44; 32]), "pk": hex(&[0x55; 40]), "expiry": "777777",
+        // A seat whose key nobody holds (the escrow page's placeholder own seat), of height 1: it
+        // never signs, so the smallest bitmap (and rent) will do.
+        "create_seat": ix_json(&bix.create_seat(requester, &[0x44; 32], &[0x55; 40], 1, 777_777, &[0x66; 32])),
+        "seat_address": b(&bix.pdas.seat(&requester, &[0x44; 32], &[0x55; 40], 1, 777_777, &[0x66; 32])),
+        "genesis": hex(&[0x44; 32]), "pk": hex(&[0x55; 40]), "height": 1, "expiry": "777777",
     });
 
     let out = serde_json::json!({

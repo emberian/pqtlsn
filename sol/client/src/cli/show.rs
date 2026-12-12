@@ -38,7 +38,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         if rq::is_request(&acc.data) {
             return request(&ctx, &address, &acc.data, out);
         }
-        if acc.data.get(..8) == Some(&st::MAGIC[..]) || acc.data.get(..8) == Some(&st::CLOSED_MAGIC[..]) {
+        if st::height_of(&acc.data).is_some() {
             return seat(&ctx, &address, &acc.data, out);
         }
         if super::seat::describe(&ctx, &address, &acc.data, out)? {
@@ -170,12 +170,17 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     let serving = arr32(d, rq::SEAT);
     let seats: Vec<String> =
         listed.iter().map(|s| if rq::struck(d, s) { format!("{} (struck)", seat_label(ctx, s)) } else { seat_label(ctx, s) }).collect();
-    let served = if serving == [0; 32] { String::new() } else { format!("   served by {}", seat_label(ctx, &serving)) };
+    let served = if serving == [0; 32] {
+        String::new()
+    } else {
+        format!("   served by {} (owner {}, paid the seat fee)", seat_label(ctx, &serving), b58(&arr32(d, rq::SEAT_OWNER)))
+    };
     out.line(format!("  seats   {}   {mode}{served}", seats.join(" or ")));
     out.set("seats", listed.iter().map(b58).collect::<Vec<_>>());
     out.set("struck", listed.iter().filter(|s| rq::struck(d, s)).map(b58).collect::<Vec<_>>());
     if serving != [0; 32] {
         out.set("seat", b58(&serving));
+        out.set("seat_owner", b58(&arr32(d, rq::SEAT_OWNER)));
     }
     // The engines the request allows, and what a missing release then means.
     let attempt = u32_at(d, rq::ATTEMPT);
@@ -211,6 +216,14 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
             None => out.line(format!("  sends   (its template buffer {} holds no template that checks)", b58(&buffer))),
         }
         out.set("template_buffer", b58(&buffer));
+        // Who may commit it, and from which slot each.
+        let provers = rq::provers(d).unwrap_or(&[]);
+        out.line(format!("  provers {}", crate::answer::provers_line(d)));
+        out.set("provers", provers.iter().map(|p| b58(p)).collect::<Vec<_>>());
+        out.set("opened_slot", u64_at(d, rq::OPENED_SLOT));
+        if provers.len() > 1 {
+            out.set("fallbacks_from_slot", u64_at(d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS));
+        }
     }
     let submitter = arr32(d, rq::SUBMITTER);
     if submitter != [0; 32] {
@@ -260,16 +273,11 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
 
 fn seat(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     out.set("kind", "seat");
-    if d.get(..8) == Some(&st::CLOSED_MAGIC[..]) {
-        let owner = st::owner(d).unwrap_or([0; 32]);
-        out.line(format!("seat {} CLOSED (owner {})", b58(address), b58(&owner)));
-        out.set("state", "CLOSED");
-        out.set("seat_owner", b58(&owner));
-        return Ok(());
-    }
     let owner = arr32(d, st::OWNER);
     let expiry = u64_at(d, st::EXPIRY);
-    let leaves = d.get(st::LEAVES..st::LEAVES + 128).map_or(0, |b| b.iter().map(|x| x.count_zeros()).sum::<u32>());
+    let height = st::height_of(d).ok_or("not a seat account")?;
+    let used = st::leaves_used(d).unwrap_or(0);
+    let leaves = pqtlsn_sol_wire::jorts::leaves(height) as u32;
     let attested = u32_at(d, st::ATTESTED_UNTIL);
     let link = arr32(d, st::LINK_KEY);
     // As the program decides (`seat_live`): live through its expiry slot.
@@ -278,8 +286,9 @@ fn seat(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     out.line(format!("seat {} {state}", seat_label(ctx, address)));
     out.line(format!("  owner   {}", b58(&owner)));
     out.line(format!(
-        "  key     epoch {}, {leaves} of 1,024 leaves unused (a committed endorsement or a rotation spends one), expires at slot {expiry}",
-        u32_at(d, st::EPOCH)
+        "  key     epoch {}, height {height}: {used} of its {} leaves taken by commitments (an endorsement no prover committed is spent too, in the seat's journal), expires at slot {expiry}",
+        u32_at(d, st::EPOCH),
+        super::seat::count(u64::from(leaves))
     ));
     out.line(format!("  link    {} (Keccak-256 of its ML-DSA-87 key)", pqtlsn_crypto::hex(&link)));
     if attested != 0 {
@@ -293,7 +302,8 @@ fn seat(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     out.set("state", state);
     out.set("seat_owner", b58(&owner));
     out.set("epoch", u32_at(d, st::EPOCH));
-    out.set("leaves_unused", leaves);
+    out.set("height", height);
+    out.set("leaves_committed", used);
     out.set("expiry_slot", expiry);
     out.set("link_key_hash", pqtlsn_crypto::hex(&link));
     out.set("attested_until", attested);

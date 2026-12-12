@@ -401,7 +401,7 @@ impl Party {
                     table[1 + row * row_bytes + 16 * s] ^= 1;
                 }
             }
-            self.net.send(0, table)?;
+            self.net.send_chunked(0, &table)?;
         }
         let masked_in = self.net.recv_broadcasts()?;
         // Masked value of every private input wire, as broadcast by its owner.
@@ -435,10 +435,8 @@ impl Party {
         if evaluator {
             let mut tables: Vec<Vec<u8>> = vec![Vec::new(); n];
             for g in 1..n {
-                tables[g] = self.net.recv(g)?;
-                if tables[g].len() != c.ands * gate_bytes {
-                    return Err(MpcError::Malformed("garbled table"));
-                }
+                // In pieces: a stage's table grows with it past any frame a link carries.
+                tables[g] = self.net.recv_chunked(g, c.ands * gate_bytes)?;
             }
             for g in 1..n {
                 let msg = self.net.recv(g)?;

@@ -2,7 +2,8 @@
 //!
 //! Under [`pqtlsn_wire::table::Release::Relayed`] the seats sign the statement and hand their
 //! shares to the prover ([`crate::quorum`]); nothing here is used. Under deferred release
-//! ([`pqtlsn_wire::table::Release::Deferred`], the statement's kind 2) an application fixes the
+//! ([`pqtlsn_wire::table::Release::Deferred`], the statement's kind 2, and
+//! [`pqtlsn_wire::table::Release::Sealed`], kind 4, whose prover keeps its pad) an application fixes the
 //! response commitment somewhere the seat can read it, and the seat releases its share there
 //! instead: the notary knows that only as the hooks this module names. A seat holds a [`DeferredSeat`] (one per seat process:
 //! [`crate::remote::NotaryLimits::deferred`], or [`crate::session::SessionParty::set_deferred_seat`]
@@ -87,8 +88,10 @@ pub trait DeferredSeat: Send + Sync {
 
 /// One admitted session at a seat, from admission to release.
 pub trait SeatHold: Send {
-    /// The request about to be encrypted: the last refusal before a record exists.
-    fn request(&mut self, cfg: &Config, template: &[u8; 32]) -> Result<()>;
+    /// The list of requests about to be encrypted, by its digest
+    /// ([`pqtlsn_tls::request::requests_digest`]) and its `count` of requests (one record each
+    /// under a joint request): the last refusal before a record exists.
+    fn request(&mut self, cfg: &Config, template: &[u8; 32], count: usize) -> Result<()>;
     /// Whether these response records could be committed at all (asked before the response check
     /// works on them).
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool;
@@ -117,15 +120,18 @@ pub trait SeatHold: Send {
 pub trait DeferredProver: Send + Sync {
     /// The block for the hello (or the bind) of session `sid`.
     fn admission(&self, cfg: &Config, sid: &[u8; 32]) -> Result<Vec<u8>>;
-    /// The request about to be encrypted, as [`SeatHold::request`].
-    fn request(&self, cfg: &Config, template: &[u8; 32]) -> Result<()>;
+    /// The list of requests about to be encrypted, as [`SeatHold::request`].
+    fn request(&self, cfg: &Config, template: &[u8; 32], count: usize) -> Result<()>;
     /// As [`SeatHold::response_admissible`].
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool;
-    /// Fix the commitment to `records` for the statement message `message` and open the pad to
-    /// it (`pad`, `salt` open the statement's pad commitment, [`crate::quorum::pad_commitment`]);
-    /// return once the seat can see it. `endorsement` is what the seat's [`SeatHold::endorse`]
-    /// returned for `message`: the session calls this only with it.
-    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()>;
+    /// Fix the commitment to `records` for the statement message `message`; return once the seat
+    /// can see it. Under deferred release (the statement's kind 2) the pad is opened to the
+    /// commitment (`pad`, `salt` open the statement's pad commitment,
+    /// [`crate::quorum::pad_commitment`]). Under sealed release (kind 4) `salt` is `None`: the
+    /// statement commits to the seat's masked secret instead, and `pad` is the prover's alone, to
+    /// hand to whom it chooses (a sealed answer's recipient), never to post. `endorsement` is what
+    /// the seat's [`SeatHold::endorse`] returned for `message`: the session calls this only with it.
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: Option<&[u8; 32]>) -> Result<()>;
     /// The verdicts of the seats this prover's application admits at (as
     /// [`DeferredSeat::verdicts`]), for its report of a refusal.
     fn verdicts(&self) -> &'static [Verdict];
@@ -236,7 +242,7 @@ impl DeferredSeat for LedgerSeat {
         if self.provers.as_ref().is_some_and(|p| !p.contains(a.prover_key)) {
             return Err(LEDGER_VERDICTS[2]);
         }
-        Ok((Box::new(LedgerHold { ledger: self.ledger.clone(), context, endorsed: None, committed: None, released: false }), None))
+        Ok((Box::new(LedgerHold { ledger: self.ledger.clone(), context, limit: None, endorsed: None, committed: None, released: false }), None))
     }
 
     fn prepares_for(&self, prover_key: &[u8; 32]) -> Option<bool> {
@@ -252,18 +258,24 @@ impl DeferredSeat for LedgerSeat {
 struct LedgerHold {
     ledger: Arc<Ledger>,
     context: [u8; 32],
+    /// The session's response limit, from its configuration at the request.
+    limit: Option<(u32, u32)>,
     endorsed: Option<[u8; 32]>,
     committed: Option<[u8; 32]>,
     released: bool,
 }
 
 impl SeatHold for LedgerHold {
-    fn request(&mut self, _cfg: &Config, _template: &[u8; 32]) -> Result<()> {
+    fn request(&mut self, cfg: &Config, _template: &[u8; 32], _count: usize) -> Result<()> {
+        self.limit = Some((cfg.max_response_records, cfg.max_response_bytes));
         Ok(())
     }
 
+    /// Records the ledger would commit: some, and none after the one that crosses the limit.
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
+        let (max_records, max_bytes) = self.limit.unwrap_or((u32::MAX, u32::MAX));
         !records.is_empty()
+            && pqtlsn_wire::records::over_limit(records.iter().map(Vec::len), max_records, max_bytes) != pqtlsn_wire::records::Over::Past
     }
 
     fn endorse(&mut self, message: &[u8], records: &[Vec<u8>], _masked: &[u8]) -> Result<Vec<u8>> {
@@ -326,7 +338,7 @@ impl DeferredProver for LedgerProver {
         Ok(Ledger::admission(&cfg.context, sid).to_vec())
     }
 
-    fn request(&self, _cfg: &Config, _template: &[u8; 32]) -> Result<()> {
+    fn request(&self, _cfg: &Config, _template: &[u8; 32], _count: usize) -> Result<()> {
         Ok(())
     }
 
@@ -334,10 +346,13 @@ impl DeferredProver for LedgerProver {
         !records.is_empty()
     }
 
-    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()> {
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: Option<&[u8; 32]>) -> Result<()> {
         let m = crate::quorum::SignedMessage::parse(message)?;
-        if m.statement.pad_commit() != Some(crate::quorum::pad_commitment(pad, salt)) {
-            return Err(MpcError::Refused("the pad does not open the statement's pad commitment"));
+        match (salt, m.statement.masked_commit()) {
+            (Some(salt), None) if m.statement.pad_commit() == Some(crate::quorum::pad_commitment(pad, salt)) => {}
+            // Sealed: the ledger keeps the pad as the prover's own record; nothing opens it here.
+            (None, Some(_)) => {}
+            _ => return Err(MpcError::Refused("the pad does not open the statement's pad commitment")),
         }
         let digest = statement_digest(message)?;
         let resp = crate::quorum::deferred_response_commitment(records).ok_or(MpcError::Malformed("a response the ledger would not commit"))?;

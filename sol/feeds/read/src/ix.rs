@@ -37,12 +37,14 @@ pub mod err {
     /// A key topic's Latest does not carry the root, or the Latests disagree.
     pub const KEY: u32 = 14;
     /// The seats behind a signed value's Latests declared different clusters (genesis hashes), or
-    /// one is no live seat (a closed seat's tombstone declares none).
+    /// one is no live seat (a closed seat has no account, and declares none).
     pub const GENESIS: u32 = 15;
-    /// An attested seat whose measurement the lists do not name (a seat with no attestation, not
-    /// listed by address, is [`NOT_LISTED`]).
-    pub const MEASUREMENT: u32 = 16;
-    /// An attested seat of a listed measurement, appraised below the floors.
+    /// An attested seat whose image the lists do not name (a seat with no attestation, not listed
+    /// by address, is [`NOT_LISTED`]).
+    pub const IMAGE: u32 = 16;
+    /// An attested seat of a listed image on a platform the lists do not name.
+    pub const PLATFORM: u32 = 20;
+    /// An attested seat of a listed image on a listed platform, appraised below the floors.
     pub const FLOOR: u32 = 17;
     /// The reading's prover (its request's submitter) is not one the lists name.
     pub const PROVER: u32 = 18;
@@ -55,7 +57,8 @@ pub mod err {
         use pqtlsn_sol_wire::accept::Refusal;
         match r {
             Refusal::Seat => NOT_LISTED,
-            Refusal::Measurement => MEASUREMENT,
+            Refusal::Image => IMAGE,
+            Refusal::Platform => PLATFORM,
             Refusal::Floor => FLOOR,
             Refusal::Prover => PROVER,
         }
@@ -103,13 +106,16 @@ impl<'a> CreateTopic<'a> {
     }
 }
 
-/// `Sponsor`: `id u64, rate u64, cap u64, accept (pqtlsn_sol_wire::accept's wire form: the seats,
-/// measurements, floors and provers it pays for), amount u64`.
+/// `Sponsor`: `id u64, rate u64, cap u64, n_slots u8, pins u8, accept (pqtlsn_sol_wire::accept's
+/// wire form: the seats, images, platforms, floors and provers whose refreshes it pays), amount u64`.
+/// `pins` is a bitmap over the listed seats: bit `i` pins a slot to seat `i`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sponsor<'a> {
     pub id: u64,
     pub rate: u64,
     pub cap: u64,
+    pub n_slots: u8,
+    pub pins: u8,
     pub accept: Accept<'a>,
     pub amount: u64,
 }
@@ -117,8 +123,30 @@ pub struct Sponsor<'a> {
 impl<'a> Sponsor<'a> {
     #[must_use]
     pub fn parse(d: &'a [u8]) -> Option<Self> {
-        let (accept, rest) = Accept::parse(d.get(24..)?)?;
-        (rest.len() == 8).then_some(Self { id: u64_at(d, 0)?, rate: u64_at(d, 8)?, cap: u64_at(d, 16)?, accept, amount: u64_at(rest, 0)? })
+        let (accept, rest) = Accept::parse(d.get(26..)?)?;
+        (rest.len() == 8).then_some(Self {
+            id: u64_at(d, 0)?,
+            rate: u64_at(d, 8)?,
+            cap: u64_at(d, 16)?,
+            n_slots: d[24],
+            pins: d[25],
+            accept,
+            amount: u64_at(rest, 0)?,
+        })
+    }
+
+    /// The slot rule: `1 <= n_slots <= MAX_SLOTS`; pins only over listed seats, at most `n_slots`
+    /// of them; with no image listed, `n_slots` at most the seats listed (no other seat can
+    /// hold a slot); `rate` and `cap` above 0.
+    #[must_use]
+    pub fn slots_ok(&self) -> bool {
+        let (n, seats) = (usize::from(self.n_slots), self.accept.seats.len() / 32);
+        (1..=crate::MAX_SLOTS).contains(&n)
+            && (seats >= 8 || self.pins >> seats == 0)
+            && self.pins.count_ones() as usize <= n
+            && (!self.accept.images.is_empty() || n <= seats)
+            && self.rate > 0
+            && self.cap > 0
     }
 }
 
@@ -162,7 +190,7 @@ impl<'a> TallyTerms<'a> {
     }
 
     /// The counting rule: `1 <= k <= q <= slots <= MAX_SEATS` and `2q > slots`, so two values can
-    /// never both reach `q`; with no measurement listed, `slots` at most the seats listed (no other
+    /// never both reach `q`; with no image listed, `slots` at most the seats listed (no other
     /// seat can count).
     #[must_use]
     pub fn counts(&self) -> bool {
@@ -172,7 +200,7 @@ impl<'a> TallyTerms<'a> {
             && q <= n
             && n <= crate::MAX_SEATS
             && 2 * q > n
-            && (!self.accept.measurements.is_empty() || n <= self.accept.seats.len() / 32)
+            && (!self.accept.images.is_empty() || n <= self.accept.seats.len() / 32)
     }
 }
 
@@ -186,11 +214,11 @@ pub struct PostSigned<'a> {
     pub key_index: u8,
     pub pubkey: [u8; pqtlsn_sol_wire::jorts::PK_LEN],
     pub path: [[u8; 32]; crate::k::DEPTH],
-    pub signature: &'a [u8; pqtlsn_sol_wire::jorts::SIG_LEN],
+    pub signature: &'a [u8; crate::k::SIG_LEN],
 }
 
 impl<'a> PostSigned<'a> {
-    pub const FIXED: usize = 32 + 8 + 1 + 1 + pqtlsn_sol_wire::jorts::PK_LEN + 32 * crate::k::DEPTH + pqtlsn_sol_wire::jorts::SIG_LEN;
+    pub const FIXED: usize = 32 + 8 + 1 + 1 + pqtlsn_sol_wire::jorts::PK_LEN + 32 * crate::k::DEPTH + crate::k::SIG_LEN;
 
     #[must_use]
     pub fn parse(d: &'a [u8]) -> Option<Self> {

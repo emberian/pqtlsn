@@ -44,11 +44,19 @@ pub trait Keeper {
     fn done_when_idle(&self) -> bool {
         false
     }
+    /// Work to do in place of the entry that just failed, in the same round (`None`: none). A
+    /// keeper whose round takes one piece of work out of several (a prover answers one request a
+    /// round) offers its next choice here, so one entry that cannot be worked does not end the
+    /// round's work; the failed entry is still a failed row.
+    fn instead_of_failed(&mut self) -> Option<Self::Entry> {
+        None
+    }
 }
 
 /// Run `k` for `a.rounds` rounds (or until stopped, or until idle where the keeper says so). A
 /// failed `wanted` is a failed round, reported and retried next round; a failed entry is a row
-/// with `"error"`.
+/// with `"error"`, and the round goes on with what the keeper offers in its place
+/// ([`Keeper::instead_of_failed`]), then the rest of the round's entries.
 pub fn run<K: Keeper>(k: &mut K, a: &KeepArgs, out: &mut Out) -> Res<()> {
     let every = Duration::from_secs(a.every_s.unwrap_or(K::EVERY_S));
     let (mut round, mut entries, mut failed) = (0u64, 0u64, 0u64);
@@ -79,7 +87,8 @@ pub fn run<K: Keeper>(k: &mut K, a: &KeepArgs, out: &mut Out) -> Res<()> {
                     out.note(format!("round {round}: nothing wanted"));
                 }
                 let mut last: Option<Instant> = None;
-                for e in list {
+                let mut queue: std::collections::VecDeque<K::Entry> = list.into();
+                while let Some(e) = queue.pop_front() {
                     if let Some(rest) = last.and_then(|t| K::ENTRY_GAP.checked_sub(t.elapsed())) {
                         std::thread::sleep(rest);
                     }
@@ -104,6 +113,9 @@ pub fn run<K: Keeper>(k: &mut K, a: &KeepArgs, out: &mut Out) -> Res<()> {
                             failed += 1;
                             out.entry_failed();
                             emit(out, format!("{label}  FAILED: {why}"), json!({"entry": label, "round": round, "error": why, "secs": secs}));
+                            if let Some(next) = k.instead_of_failed() {
+                                queue.push_front(next);
+                            }
                         }
                     }
                 }
@@ -159,6 +171,49 @@ mod tests {
         assert_eq!(out.field("entries"), Some(&json!(4)));
         assert_eq!(out.field("failed"), Some(&json!(2)));
         assert_eq!(out.finish(Ok(())), std::process::ExitCode::from(1));
+    }
+
+    /// Wants one of three choices a round, the best first: the first fails, the second is offered
+    /// in its place and is worked; the third is never needed. A chore before the choice fails too
+    /// and is offered nothing in its place.
+    struct Choice {
+        offered: Vec<u64>,
+        worked: Vec<u64>,
+    }
+
+    impl Keeper for Choice {
+        type Entry = u64;
+        const EVERY_S: u64 = 0;
+        fn wanted(&mut self, _: &Out) -> Res<Vec<u64>> {
+            self.offered = vec![2, 3];
+            Ok(vec![0, 1])
+        }
+        fn label(&self, e: &u64) -> String {
+            format!("entry {e}")
+        }
+        fn work(&mut self, e: u64, _: &Out) -> Res<Value> {
+            self.worked.push(e);
+            if e < 2 {
+                Err(format!("entry {e} cannot be worked"))
+            } else {
+                Ok(json!({}))
+            }
+        }
+        fn instead_of_failed(&mut self) -> Option<u64> {
+            // Only the choice (entry 1) has alternatives; the chore (entry 0) has none.
+            (self.worked.last() == Some(&1)).then(|| self.offered.remove(0))
+        }
+    }
+
+    #[test]
+    fn an_entry_that_fails_gives_way_to_the_keepers_next_choice_in_the_same_round() {
+        let mut out = Out::new(false);
+        let mut k = Choice { offered: Vec::new(), worked: Vec::new() };
+        run(&mut k, &KeepArgs { rounds: Some(1), every_s: None }, &mut out).unwrap();
+        assert_eq!(k.worked, vec![0, 1, 2], "the next choice, in the same round; the third is not needed");
+        assert_eq!(out.field("entries"), Some(&json!(3)));
+        assert_eq!(out.field("failed"), Some(&json!(2)));
+        assert_eq!(out.finish(Ok(())), std::process::ExitCode::from(1), "a bounded run still reports the failures");
     }
 
     /// Wants one entry, then nothing.

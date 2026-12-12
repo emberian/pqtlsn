@@ -1,4 +1,4 @@
-//! What an attested seat's quote binds, and the measurement it carries.
+//! What an attested seat's quote binds, and the two hashes it is measured by: its image and its platform.
 
 use crate::quote::{td, Quote};
 use crate::Sha256;
@@ -37,47 +37,54 @@ pub fn report_data(
     out
 }
 
-/// The version of [`measurement`]'s definition, recorded beside every measurement.
-pub const MEASUREMENT_VERSION: u8 = 2;
-/// Domain of [`measurement`].
-pub const MEASUREMENT_DOMAIN: &[u8] = b"pqtlsn/measurement/v2";
+/// The version of the definitions of [`image`] and [`platform`], recorded beside them.
+pub const MEASUREMENT_VERSION: u8 = 3;
+/// Domain of [`image`].
+pub const IMAGE_DOMAIN: &[u8] = b"pqtlsn/image/v3";
+/// Domain of [`platform`].
+pub const PLATFORM_DOMAIN: &[u8] = b"pqtlsn/platform/v3";
 
-/// The measurement a consumer pins: `SHA-256(MEASUREMENT_DOMAIN ‖ MRTD ‖ RTMR0 ‖ RTMR1 ‖ RTMR2 ‖
-/// RTMR3 ‖ MRCONFIGID ‖ MROWNERCONFIG ‖ TDATTRIBUTES ‖ XFAM)`.
+/// What the seat image is: `SHA-256(IMAGE_DOMAIN ‖ RTMR1 ‖ RTMR2 ‖ RTMR3 ‖ MRCONFIGID ‖
+/// MROWNERCONFIG)`, everything the image's build fixes. It is the same on every platform, and it is
+/// computed from the build alone (`seat/image/measure.py`, `eventlog.py rtmr1`).
 ///
-/// It is every field of the TD report that says what the TD is and how it was launched, but
-/// three: `REPORTDATA` (the binding), the TCB fields (`TEE_TCB_SVN`, `MRSEAM`, `MRSIGNERSEAM`,
-/// `SEAMATTRIBUTES`: checked against Intel's TCB info, and they move with every module update),
-/// and `MROWNER` (below).
+/// * RTMR1 is the disk's GPT and the Authenticode hashes of the UKI and its kernel, between fixed
+///   events of the firmware's boot manager (a boot option called, the separator, ExitBootServices).
+/// * RTMR2 is the UKI's sections (command line, initrd).
+/// * RTMR3 is the register a guest extends at run time. The seat image never extends it, so it is
+///   zero in a seat's quote; a TD that extended it is another TD.
+/// * `MRCONFIGID` and `MROWNERCONFIG` are set before launch, by whoever launches the TD. A seat is
+///   launched with both zero, and the image says so: a launch that set them is another TD.
 ///
-/// * MRTD (the TD's firmware) must be part of it: the firmware extends RTMR1 and RTMR2, so firmware
-///   a host chose could write the expected values of those while booting other code. RTMR0 covers
-///   the VM's configuration (its shape), so an accepted measurement names a firmware build, a
-///   machine shape and a seat image together.
-/// * RTMR3 is the register a guest extends at run time. The seat image never extends it, so it
-///   is zero in a seat's quote; inside the measurement, a TD that extended it is another TD.
-/// * `MRCONFIGID` and `MROWNERCONFIG` are set by the host before launch, and `TDATTRIBUTES` and
-///   `XFAM` (which processor state extensions the TD may use) are the host's choice too. Version 1
-///   left all four out, so one measurement covered every setting of them (review A8). They are
-///   inside rather than required to be some value because the right value is the platform's (a
-///   cloud's `XFAM` follows its processors): a consumer pins what the published list says.
-/// * `MROWNER` is set by the host too, and Google Cloud sets a different one for every instance
-///   (three instances, three values, 2026-12-10), so no published list could hold it. The TDX
-///   module only reports it and the seat never reads it. It is recorded on its own
-///   ([`crate::verify::Attested::mrowner`]): a label the host chose, which a host can give
-///   another TD too, so not proof of one instance. The platform pin is the PPID hash.
+/// An image pin means nothing alone: firmware writes RTMR1 and RTMR2 while it boots, so firmware a
+/// host chose could write these values while booting other code. A consumer pins an image and the
+/// [`platform`]s it is accepted on together.
 #[must_use]
-pub fn measurement(sha: &impl Sha256, q: &Quote<'_>) -> [u8; 32] {
-    sha.hashv(&[
-        MEASUREMENT_DOMAIN,
-        q.mr(td::MRTD),
-        q.mr(td::RTMR0),
-        q.mr(td::RTMR1),
-        q.mr(td::RTMR2),
-        q.mr(td::RTMR3),
-        q.mr(td::MRCONFIGID),
-        q.mr(td::MROWNERCONFIG),
-        q.td_attributes(),
-        q.xfam(),
-    ])
+pub fn image(sha: &impl Sha256, q: &Quote<'_>) -> [u8; 32] {
+    sha.hashv(&[IMAGE_DOMAIN, q.mr(td::RTMR1), q.mr(td::RTMR2), q.mr(td::RTMR3), q.mr(td::MRCONFIGID), q.mr(td::MROWNERCONFIG)])
+}
+
+/// What the image runs on: `SHA-256(PLATFORM_DOMAIN ‖ MRTD ‖ RTMR0 ‖ TDATTRIBUTES ‖ XFAM)`, what
+/// the cloud chooses and only a boot shows.
+///
+/// * MRTD is the TD's firmware (Google's TDVF build on GCP). The firmware extends RTMR1 and RTMR2,
+///   so a platform pin is what makes an [`image`] pin mean that image ran.
+/// * RTMR0 is the firmware's configuration, its Secure Boot variables, the VM's ACPI tables and
+///   boot variables: the machine type and the firmware build. The ACPI tables are the host's, and
+///   their AML runs in the guest kernel; RTMR0 is how a consumer knows they are the cloud's
+///   ordinary ones.
+/// * `TDATTRIBUTES` and `XFAM` (which processor state extensions the TD may use) are the host's
+///   settings. The checker already refuses a debug TD and every attribute but a few
+///   (`verify::check`); the platform pins the rest at the value the cloud uses.
+///
+/// Left out of both: `REPORTDATA` (the binding), the TCB fields (`TEE_TCB_SVN`, `MRSEAM`,
+/// `MRSIGNERSEAM`, `SEAMATTRIBUTES`: checked against Intel's TCB info, and they move with every
+/// module update), and `MROWNER`. Google Cloud sets a different `MROWNER` for every instance
+/// (three instances, three values, 2026-12-10), so no published list could hold it. The TDX
+/// module only reports it and the seat never reads it. It is recorded on its own
+/// ([`crate::verify::Attested::mrowner`]): a label the host chose, which a host can give another TD
+/// too, so not proof of one instance. The machine pin is the PPID hash.
+#[must_use]
+pub fn platform(sha: &impl Sha256, q: &Quote<'_>) -> [u8; 32] {
+    sha.hashv(&[PLATFORM_DOMAIN, q.mr(td::MRTD), q.mr(td::RTMR0), q.td_attributes(), q.xfam()])
 }

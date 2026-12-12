@@ -10,14 +10,9 @@ use pqtlsn_transport::wt::{dial, WtConfig, WtEndpoint};
 use std::time::{Duration, Instant};
 
 fn endpoint(bounds: Bounds, secret: &[u8]) -> (WtEndpoint, Registration) {
-    let ep = WtEndpoint::bind(WtConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
-        public: None,
-        secret: secret.to_vec(),
-        admission: Admission::new(bounds),
-        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
-    })
-    .unwrap();
+    let ep =
+        WtEndpoint::bind(WtConfig { bind: "127.0.0.1:0".parse().unwrap(), public: None, secret: secret.to_vec(), admission: Admission::new(bounds), buffers: pqtlsn_transport::pipe::Buffers::PROVER })
+            .unwrap();
     let reg = ep.registration().unwrap();
     assert_eq!(reg.ticket, ep.ticket());
     (ep, reg)

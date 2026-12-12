@@ -4,7 +4,8 @@
 //! framing: it reads until the server closes (`Connection: close`) or falls silent, and commits to
 //! what arrived. After the release, [`completeness`] says whether the decrypted bytes are one whole
 //! HTTP/1.1 message answering the request, whose method frames it too (a `HEAD` response ends with
-//! its header section).
+//! its header section), and [`completeness_each`] splits the answers to a session's list of
+//! requests, message by message.
 
 use crate::error::{http, Error, Result};
 
@@ -177,6 +178,31 @@ fn bodiless(method: &str, code: u16) -> bool {
     method == "HEAD" || code == 204 || code == 304 || (100..200).contains(&code)
 }
 
+/// The first message of `bytes` answering a `method` request: `Ok(None)` without a whole head;
+/// else its completeness, the bytes it spans and its body (decoded, when it is whole).
+fn message(bytes: &[u8], method: &str) -> Result<Option<(Completeness, usize, Vec<u8>)>> {
+    let Some((head_len, code, _reason, headers)) = parse_head(bytes)? else {
+        return Ok(None);
+    };
+    let body = &bytes[head_len..];
+    if bodiless(method, code) {
+        return Ok(Some((Completeness::Complete, head_len, Vec::new())));
+    }
+    if is_chunked(&headers) {
+        return Ok(Some(match decode_chunked(body)? {
+            Some((b, used)) => (Completeness::Complete, head_len + used, b),
+            None => (Completeness::Truncated, bytes.len(), Vec::new()),
+        }));
+    }
+    if let Some(len) = parse_content_length(&headers)? {
+        return Ok(Some(match body.get(..len) {
+            Some(b) => (Completeness::Complete, head_len + len, b.to_vec()),
+            None => (Completeness::Truncated, bytes.len(), Vec::new()),
+        }));
+    }
+    Ok(Some((Completeness::CloseDelimited, bytes.len(), body.to_vec())))
+}
+
 /// [`Completeness`] of `response` as the answer to a request with `method`. The method frames the
 /// response as much as its bytes do: a `HEAD` response ends with its header section, whatever its
 /// `Content-Length` says. A verifier reads the method from the request template the receipt
@@ -184,23 +210,10 @@ fn bodiless(method: &str, code: u16) -> bool {
 ///
 /// Malformed heads, conflicting lengths and trailing bytes after a delimited message are errors.
 pub fn completeness(response: &[u8], method: &str) -> Result<Completeness> {
-    let Some((head_len, code, _reason, headers)) = parse_head(response)? else {
-        return Ok(Completeness::Truncated);
-    };
-    let body = &response[head_len..];
-    let delimited_len = if bodiless(method, code) {
-        Some(0)
-    } else if is_chunked(&headers) {
-        decode_chunked(body)?.map(|(_, used)| used)
-    } else if let Some(len) = parse_content_length(&headers)? {
-        (body.len() >= len).then_some(len)
-    } else {
-        return Ok(Completeness::CloseDelimited);
-    };
-    match delimited_len {
-        None => Ok(Completeness::Truncated),
-        Some(used) if used == body.len() => Ok(Completeness::Complete),
-        Some(_) => http("bytes after the end of the HTTP message"),
+    match completeness_each(response, &[method])?.as_slice() {
+        [] => Ok(Completeness::Truncated),
+        [c] => Ok(*c),
+        _ => unreachable!("one method, at most one message"),
     }
 }
 
@@ -209,20 +222,46 @@ pub fn completeness(response: &[u8], method: &str) -> Result<Completeness> {
 /// or the rest of a close-delimited message. `None` if the head is incomplete or the body is cut
 /// short ([`Completeness::Truncated`]).
 pub fn body(response: &[u8], method: &str) -> Result<Option<Vec<u8>>> {
-    let Some((head_len, code, _reason, headers)) = parse_head(response)? else {
-        return Ok(None);
-    };
-    let body = &response[head_len..];
-    if bodiless(method, code) {
-        return Ok(Some(Vec::new()));
+    Ok(body_each(response, &[method])?.pop().flatten())
+}
+
+/// The messages of a stream that answers a session's requests in order, `methods[i]` being the
+/// method of request `i` (from the templates the seats signed): one [`Completeness`] per message
+/// present. A message cut short is the last entry ([`Completeness::Truncated`]); a stream that ends
+/// cleanly after `k` whole messages has `k` entries; a body with neither length nor chunks runs to
+/// the end of the stream ([`Completeness::CloseDelimited`]) and so is the last. Bytes after the
+/// answer to the last request, a malformed head and conflicting lengths are errors.
+pub fn completeness_each(stream: &[u8], methods: &[&str]) -> Result<Vec<Completeness>> {
+    Ok(split(stream, methods)?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// [`completeness_each`]'s messages' bodies: each whole message's ([`body`]), `None` for a message
+/// cut short.
+pub fn body_each(stream: &[u8], methods: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+    Ok(split(stream, methods)?.into_iter().map(|(c, b)| (c != Completeness::Truncated).then_some(b)).collect())
+}
+
+fn split(stream: &[u8], methods: &[&str]) -> Result<Vec<(Completeness, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(methods.len());
+    let mut at = 0;
+    for method in methods {
+        if at == stream.len() {
+            return Ok(out);
+        }
+        let Some((c, used, body)) = message(&stream[at..], method)? else {
+            out.push((Completeness::Truncated, Vec::new()));
+            return Ok(out);
+        };
+        at += used;
+        out.push((c, body));
+        if c != Completeness::Complete {
+            return Ok(out);
+        }
     }
-    if is_chunked(&headers) {
-        return Ok(decode_chunked(body)?.map(|(b, _)| b));
+    if at != stream.len() {
+        return http("bytes after the end of the HTTP message");
     }
-    if let Some(len) = parse_content_length(&headers)? {
-        return Ok(body.get(..len).map(<[u8]>::to_vec));
-    }
-    Ok(Some(body.to_vec()))
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -260,7 +299,7 @@ mod tests {
             p,
             b"POST /v1 HTTP/1.1\r\nx-api-key: k\r\nHost: example.com\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
         );
-        assert!(crate::request::check_template(&crate::request::encode_template(&p, &[]), "example.com").is_ok());
+        assert!(crate::request::check_templates(&crate::request::encode_template(&p, &[]), "example.com").is_ok());
         assert!(build_post_request("example.com", "/", &[("Content-Length".into(), "9".into())], b"{}").is_err());
     }
     #[test]
@@ -283,6 +322,34 @@ mod tests {
         // The control: a 200 with the same length and no body is still cut short.
         assert_eq!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1200\r\n\r\n", GET).unwrap(), Completeness::Truncated);
         assert!(completeness(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx", GET).is_err());
+    }
+
+    /// A stream of answers splits message by message by each request's method; it ends early
+    /// cleanly, or with a message cut short, or runs close-delimited only as its last.
+    #[test]
+    fn a_stream_splits_into_the_answers_to_each_request() {
+        let a = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec();
+        let b = b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let c = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n".to_vec();
+        let h = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n".to_vec();
+        let whole = [a.clone(), b.clone(), c.clone(), h.clone()].concat();
+        let m = ["GET", "GET", "GET", "HEAD"];
+        use Completeness::{CloseDelimited, Complete, Truncated};
+        assert_eq!(completeness_each(&whole, &m).unwrap(), [Complete; 4]);
+        assert_eq!(body_each(&whole, &m).unwrap(), [Some(b"hi".to_vec()), Some(vec![]), Some(b"abc".to_vec()), Some(vec![])]);
+        // The HEAD answer read as a GET's is cut short: the method frames it.
+        assert_eq!(completeness_each(&whole, &["GET"; 4]).unwrap(), [Complete, Complete, Complete, Truncated]);
+        // Two whole answers, then the stream ends.
+        assert_eq!(completeness_each(&[a.clone(), b.clone()].concat(), &m).unwrap(), [Complete, Complete]);
+        // The third cut mid-way: the last entry.
+        let cut = [a.clone(), b.clone(), c[..c.len() - 3].to_vec()].concat();
+        assert_eq!(completeness_each(&cut, &m).unwrap(), [Complete, Complete, Truncated]);
+        assert_eq!(body_each(&cut, &m).unwrap()[2], None);
+        // Bytes after the last answer, and a close-delimited body that is not last.
+        assert!(completeness_each(&[whole.clone(), b"x".to_vec()].concat(), &m).is_err());
+        let open = b"HTTP/1.1 200 OK\r\n\r\nto the end".to_vec();
+        assert_eq!(completeness_each(&[a.clone(), open.clone()].concat(), &["GET", "GET"]).unwrap(), [Complete, CloseDelimited]);
+        assert_eq!(completeness_each(&[open, a].concat(), &["GET", "GET"]).unwrap(), [CloseDelimited]);
     }
 
     /// A HEAD response carries the Content-Length its GET would have had, and ends with its

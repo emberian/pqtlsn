@@ -77,8 +77,8 @@ ACCOUNT_EXTENSIONS_OK = {7}  # ImmutableOwner
 # Account sizes in bytes (pqtlsn_sol_wire, sol/program/src/lib.rs `tail::len`; checked 2026-12-10).
 ACCOUNTS = [
     ("program account (loader)", 36, "once; held for good"),
-    ("seat", 369, "per seat; back to its owner at CloseSeat less a 40-byte tombstone"),
-    ("seat tombstone (kept at CloseSeat)", 40, "per closed seat; never refunded"),
+    ("seat", 369, "per seat; back to its owner at CloseSeat"),
+    ("Jorts key record", 8, "per key a seat is created with or rotates to; never refunded"),
     ("seat attestation record", 512, "per attested seat (PQSLATT3)"),
     ("PCK CA record", 110, "once per PCK CA (Platform or Processor)"),
     ("CRL record", 3842, "once per issuer (Intel's root CA, the PCK CA)"),

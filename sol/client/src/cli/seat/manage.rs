@@ -6,7 +6,6 @@ use crate::out::{b58, Out};
 use crate::profile::{self, Res};
 use crate::seat_host::{Keys, NEXT_RELEASE_EXPIRY, NEXT_RELEASE_SEED, RELEASE_SEED};
 use pqtlsn_crypto::hex;
-use pqtlsn_sol_seat::release_key::jorts_key_from_seed;
 use pqtlsn_sol_seat::soltx::Address;
 use pqtlsn_sol_wire::account::seat as st;
 
@@ -29,10 +28,7 @@ pub struct RotateArgs {
 /// The live seat account at `seat`, owned by the profile's keypair: its bytes.
 fn own_live_seat(ctx: &Ctx, seat: &Address) -> Res<Vec<u8>> {
     let d = ctx.chain.owned("seat", seat, &ctx.base())?;
-    if d.get(..8) == Some(&st::CLOSED_MAGIC[..]) {
-        return Err(format!("seat {} is closed", b58(seat)));
-    }
-    if d.len() != st::LEN || d[..8] != st::MAGIC {
+    if st::height_of(&d).is_none() {
         return Err(format!("{} is not a seat account", b58(seat)));
     }
     let me = ctx.keypair()?.address();
@@ -76,9 +72,17 @@ pub fn rotate(g: &Global, a: RotateArgs, out: &mut Out) -> Res<()> {
     let epoch = u32_at(&d, st::EPOCH);
     let (next_seed, next_expiry) = (dir.join(NEXT_RELEASE_SEED), dir.join(NEXT_RELEASE_EXPIRY));
     let keys = Keys::read(&dir)?;
-    if keys.release_public() != on_chain {
+    if st::height_of(&d) != Some(pqtlsn_sol_wire::jorts::SEAT_HEIGHT) {
+        return Err(format!(
+            "seat {} has keys of height {}, not a seat process's {}: these keys cannot be its",
+            b58(&seat),
+            d[st::HEIGHT],
+            pqtlsn_sol_wire::jorts::SEAT_HEIGHT
+        ));
+    }
+    if keys.release_public()? != on_chain {
         // The rotation landed and the files were not swapped: finish that.
-        let next = crate::keys::seed(&next_seed).ok().filter(|n| jorts_key_from_seed(n).public_key() == on_chain);
+        let next = crate::keys::seed(&next_seed).ok().filter(|n| keys.public_of(n).is_ok_and(|pk| pk == on_chain));
         if next.is_none() {
             return Err(format!(
                 "seat {} pins release key {}, neither {}'s nor a rotation's in progress: these are not its keys",
@@ -108,7 +112,7 @@ pub fn rotate(g: &Global, a: RotateArgs, out: &mut Out) -> Res<()> {
         crate::keys::write_private(&next_expiry, format!("{expiry}\n").as_bytes())?;
         expiry
     };
-    let new_pk = jorts_key_from_seed(&crate::keys::seed(&next_seed)?).public_key();
+    let new_pk = keys.public_of(&crate::keys::seed(&next_seed)?)?;
     let rotation = pqtlsn_sol_wire::ix::Rotation {
         program_id: ctx.base(),
         seat,

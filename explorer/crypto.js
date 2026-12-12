@@ -138,9 +138,10 @@ export function expandLabel(secret, label, context, length) {
   return hmacSha256(secret, info).slice(0, length);
 }
 
-/** The `TLS_CHACHA20_POLY1305_SHA256` record key and IV of a traffic secret (RFC 8446 §7.3). */
-export function trafficKeyIv(secret) {
-  return { key: expandLabel(secret, "key", new Uint8Array(0), 32), iv: expandLabel(secret, "iv", new Uint8Array(0), 12) };
+/** The record key and IV of a traffic secret under a SHA-256 suite (RFC 8446 §7.3): a 32-byte key
+ *  for `TLS_CHACHA20_POLY1305_SHA256`, 16 for `TLS_AES_128_GCM_SHA256` (`keyLen`). */
+export function trafficKeyIv(secret, keyLen = 32) {
+  return { key: expandLabel(secret, "key", new Uint8Array(0), keyLen), iv: expandLabel(secret, "iv", new Uint8Array(0), 12) };
 }
 
 /** The next application traffic secret after a KeyUpdate (RFC 8446 §7.2). */
@@ -234,4 +235,126 @@ export function chachaPolyOpen(key, nonce, aad, ct, tag) {
   let d = 0;
   for (let i = 0; i < 16; i++) d |= expected[i] ^ tag[i];
   return { ok: d === 0, pt: chacha20(key, nonce, 1, ct), expected };
+}
+
+// ---------------------------------------------------------------------------------------------
+// AES-128-GCM (FIPS 197, NIST SP 800-38D), written from the specifications: byte-wise AES, GHASH
+// bit by bit over BigInt. Slow and plain; the program's own opener is sol/sbf-crypto/src/gcm.rs.
+
+const SBOX = (() => {
+  const s = new Uint8Array(256);
+  const xt = (x) => ((x << 1) ^ (x & 0x80 ? 0x1b : 0)) & 0xff;
+  let p = 1, q = 1;
+  do {
+    p ^= xt(p);
+    q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 0xff;
+    if (q & 0x80) q ^= 0x09;
+    const r = (x, k) => ((x << k) | (x >> (8 - k))) & 0xff;
+    s[p] = q ^ r(q, 1) ^ r(q, 2) ^ r(q, 3) ^ r(q, 4) ^ 0x63;
+  } while (p !== 1);
+  s[0] = 0x63;
+  return s;
+})();
+
+/** The eleven AES-128 round keys of `key` (FIPS 197 §5.2), 176 bytes. */
+export function aes128Expand(key) {
+  const w = new Uint8Array(176);
+  w.set(key);
+  let rcon = 1;
+  for (let i = 16; i < 176; i += 4) {
+    let t = w.slice(i - 4, i);
+    if (i % 16 === 0) {
+      t = Uint8Array.of(SBOX[t[1]] ^ rcon, SBOX[t[2]], SBOX[t[3]], SBOX[t[0]]);
+      rcon = ((rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0)) & 0xff;
+    }
+    for (let k = 0; k < 4; k++) w[i + k] = w[i - 16 + k] ^ t[k];
+  }
+  return w;
+}
+
+/** AES-128 of one 16-byte block under round keys `rk` (FIPS 197 §5.1). */
+export function aes128Block(rk, block) {
+  const s = Uint8Array.from(block);
+  const xt = (x) => ((x << 1) ^ (x & 0x80 ? 0x1b : 0)) & 0xff;
+  for (let i = 0; i < 16; i++) s[i] ^= rk[i];
+  for (let r = 1; r <= 10; r++) {
+    const t = new Uint8Array(16);
+    // SubBytes and ShiftRows: row j of column c comes from column c + j.
+    for (let c = 0; c < 4; c++) for (let j = 0; j < 4; j++) t[4 * c + j] = SBOX[s[4 * ((c + j) % 4) + j]];
+    if (r < 10) {
+      for (let c = 0; c < 4; c++) {
+        const [a0, a1, a2, a3] = t.subarray(4 * c, 4 * c + 4);
+        const all = a0 ^ a1 ^ a2 ^ a3;
+        t[4 * c] = a0 ^ all ^ xt(a0 ^ a1);
+        t[4 * c + 1] = a1 ^ all ^ xt(a1 ^ a2);
+        t[4 * c + 2] = a2 ^ all ^ xt(a2 ^ a3);
+        t[4 * c + 3] = a3 ^ all ^ xt(a3 ^ a0);
+      }
+    }
+    for (let i = 0; i < 16; i++) s[i] = t[i] ^ rk[16 * r + i];
+  }
+  return s;
+}
+
+const beInt = (b) => { let n = 0n; for (const x of b) n = (n << 8n) | BigInt(x); return n; };
+const R128 = 0xe1n << 120n;
+
+/** `x · y` in GCM's GF(2^128) (SP 800-38D §6.3), blocks as big-endian integers. */
+function gfMul(x, y) {
+  let z = 0n, v = y;
+  for (let i = 127; i >= 0; i--) {
+    if ((x >> BigInt(i)) & 1n) z ^= v;
+    v = v & 1n ? (v >> 1n) ^ R128 : v >> 1n;
+  }
+  return z;
+}
+
+/** The tag AES-128-GCM gives `ct` with `aad` under round keys `rk` and a 12-byte `nonce`. */
+function gcmTag(rk, nonce, aad, ct) {
+  const h = beInt(aes128Block(rk, new Uint8Array(16)));
+  let y = 0n;
+  for (const part of [aad, ct]) {
+    for (let i = 0; i < part.length; i += 16) {
+      const b = new Uint8Array(16);
+      b.set(part.subarray(i, i + 16));
+      y = gfMul(y ^ beInt(b), h);
+    }
+  }
+  y = gfMul(y ^ ((BigInt(8 * aad.length) << 64n) | BigInt(8 * ct.length)), h);
+  const j0 = new Uint8Array(16);
+  j0.set(nonce);
+  j0[15] = 1;
+  const t = y ^ beInt(aes128Block(rk, j0));
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = Number((t >> BigInt(8 * (15 - i))) & 0xffn);
+  return out;
+}
+
+/** The AES-128 counter-mode keystream from counter 2 (GCM's data blocks) XORed into `data`. */
+function gcmCtr(rk, nonce, data) {
+  const out = new Uint8Array(data.length);
+  const cb = new Uint8Array(16);
+  cb.set(nonce);
+  for (let i = 0, ctr = 2; i < data.length; i += 16, ctr++) {
+    new DataView(cb.buffer).setUint32(12, ctr >>> 0, false);
+    const ks = aes128Block(rk, cb);
+    for (let k = 0; k < 16 && i + k < data.length; k++) out[i + k] = data[i + k] ^ ks[k];
+  }
+  return out;
+}
+
+/** AES-128-GCM encryption: ciphertext and tag. */
+export function aesGcmSeal(key, nonce, aad, pt) {
+  const rk = aes128Expand(key);
+  const ct = gcmCtr(rk, nonce, pt);
+  return { ct, tag: gcmTag(rk, nonce, aad, ct) };
+}
+
+/** AES-128-GCM opening, as `chachaPolyOpen`: `{ ok, pt, expected }`. */
+export function aesGcmOpen(key, nonce, aad, ct, tag) {
+  const rk = aes128Expand(key);
+  const expected = gcmTag(rk, nonce, aad, ct);
+  let d = 0;
+  for (let i = 0; i < 16; i++) d |= expected[i] ^ tag[i];
+  return { ok: d === 0, pt: gcmCtr(rk, nonce, ct), expected };
 }

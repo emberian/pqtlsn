@@ -92,7 +92,7 @@ fn every_row_of_the_settlement_table() {
     assert_eq!(o(0, nb(0) | nb(1), 3), (5, Winner::Refund));
     // Row 6: nothing.
     assert_eq!(o(0, 0, 1), (6, Winner::Refund));
-    // Attested neutral seats count as neutral seats, each as itself.
+    // Attested neutral seats count as neutral seats, each machine once (`take` keeps machines).
     let w = |fa, fb, aa, ab, q| {
         let o = outcome(fa, fb, aa, ab, q);
         (o.row, o.winner)
@@ -130,7 +130,8 @@ fn propose<'a>(keys: &'a [u8], q: &'a [u8]) -> Propose<'a> {
         template: [0x7e; 32],
         name: b"api.example.com",
         query: q,
-        measurements: &[],
+        images: &[],
+        platforms: &[],
         floors: Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 },
         provers: &[],
     }
@@ -155,16 +156,22 @@ fn propose_round_trips_and_refuses_bad_terms() {
     assert!(!Propose { n_neutral: 0, q: 0, ..p }.valid(&a), "no neutral seat");
     assert!(!Propose { q: 3, ..p }.valid(&a), "q above the neutral seats");
     assert!(!Propose { n_neutral: 9, q: 1, ..p }.valid(&a), "more than eight neutral seats");
-    // A neutral measurement: attested seats are any number, so q may exceed the listed seats.
-    let m = [0x6d; 32];
-    assert!(Propose { measurements: &m, q: 3, ..p }.valid(&a));
-    assert!(Propose { measurements: &m, n_neutral: 0, q: 1, ..p }.valid(&a), "measurements alone");
-    assert!(!Propose { measurements: &[0x6d; 64], ..p }.valid(&a), "a measurement twice");
-    assert!(!Propose { measurements: &[0x6d; 32 * 7], ..p }.valid(&a), "nine entries");
+    // A neutral image on a platform: attested seats are any number, so q may exceed the listed
+    // seats.
+    let (m, pl) = (M, P);
+    assert!(Propose { images: &m, platforms: &pl, q: 3, ..p }.valid(&a));
+    assert!(Propose { images: &m, platforms: &pl, n_neutral: 0, q: 1, ..p }.valid(&a), "an image on a platform alone");
+    assert!(!Propose { images: &m, ..p }.valid(&a), "an image on no platform");
+    assert!(!Propose { platforms: &pl, ..p }.valid(&a), "a platform for no image");
+    assert!(!Propose { images: &[0x6d; 64], platforms: &pl, ..p }.valid(&a), "an image twice");
+    assert!(!Propose { images: &m, platforms: &[0x7d; 64], ..p }.valid(&a), "a platform twice");
+    let many: Vec<u8> = (0..7u8).flat_map(|i| [0x60 + i; 32]).collect();
+    assert!(Propose { images: &many, platforms: &many, ..p }.valid(&a), "two seats, seven images, seven platforms: sixteen");
+    assert!(!Propose { images: &many, platforms: &many, provers: &PR, ..p }.valid(&a), "seventeen entries");
     let mut mp = [0u8; 64];
     mp[32] = 1;
     let pr = [0x99; 32];
-    let p2 = Propose { measurements: &mp, provers: &pr, ..p };
+    let p2 = Propose { images: &mp, platforms: &pl, provers: &pr, ..p };
     let n = p2.encode(&mut buf).unwrap();
     assert_eq!(Propose::parse(&buf[..n]), Some(p2), "the neutral lists round-trip");
     assert!(!Propose { keys: &[], ..p }.valid(&a), "no key and not name_only");
@@ -188,50 +195,89 @@ fn propose_round_trips_and_refuses_bad_terms() {
     assert!(Propose { query: &s, strike_kind: TYPE_STRING, ..p }.valid(&a), "a decimal in a JSON string");
 }
 
-/// A bet written by [`Propose::write`], ACTIVE.
-fn bet() -> Vec<u8> {
-    let q = query();
-    let keys = [0x5a; 32];
-    let mut b = vec![0u8; B::LEN];
+/// The image, the platform and the prover [`bet`]'s neutral side lists.
+const M: [u8; 32] = [0x6d; 32];
+const P: [u8; 32] = [0x7d; 32];
+const PR: [u8; 32] = [0x99; 32];
+
+/// A bet written by [`Propose::write`] from `p` and its seats, its magic first.
+fn written(p: &Propose<'_>, seats: &[[u8; 32]]) -> Vec<u8> {
+    let mut b = vec![0u8; p.bet_len()];
     b[..8].copy_from_slice(&B::MAGIC);
+    p.write(&Keccak256, &[0x9d; 32], &[0xaa; 32], seats, &mut b).unwrap();
+    b
+}
+
+/// A bet of two neutral seats and an image on a platform written by [`Propose::write`], ACTIVE.
+fn bet() -> Vec<u8> {
+    let (q, keys) = (query(), [0x5a; 32]);
     let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32], [0xc1; 32]];
-    propose(&keys, &q).write(&Keccak256, &[0x9d; 32], &[0xaa; 32], &seats, &mut b).unwrap();
+    let mut b = written(&Propose { images: &M, platforms: &P, ..propose(&keys, &q) }, &seats);
     b[B::STATE] = state::ACTIVE;
     b
 }
 
+/// A bet is as long as its terms (and, with an image listed, the attested evidence): the typical
+/// bet of one key, a short strike and name and one neutral seat is 632 bytes, and a bet
+/// read from bytes of any other length, or of lists the rules refuse, is no bet.
+#[test]
+fn a_bet_is_sized_to_its_terms_and_read_back_whole() {
+    let (q, keys) = (query(), [0x5a; 32]);
+    let one = Propose { n_neutral: 1, strike: b"0.04", ..propose(&keys, &q) };
+    let b = written(&one, &[[0xa0; 32], [0xb0; 32], [0xc0; 32]]);
+    assert_eq!(b.len(), B::KEYS + 32 + 4 + 15 + (4 + 32 + Floors::LEN));
+    assert_eq!(b.len(), 632);
+    let k = Bet::read(&b).unwrap();
+    assert_eq!((k.keys(), k.strike(), k.name(), k.query()), (&keys[..], &b"0.04"[..], &b"api.example.com"[..], &q[..]));
+    assert_eq!((k.n_neutral(), k.seat(2), k.attested(Side::A), k.attested_at(Side::A)), (1, Some([0xc0; 32]), &[][..], None));
+    assert_eq!(k.terms().len(), b.len() - B::TERMS, "no image: the terms end the bet");
+    let mut long = b.clone();
+    long.push(0);
+    assert!(Bet::read(&long).is_none() && Bet::read(&b[..b.len() - 1]).is_none(), "a byte more or less");
+    // An image listed: the attested evidence of both sides follows the terms.
+    let with_m = written(&Propose { images: &M, platforms: &P, ..one }, &[[0xa0; 32], [0xb0; 32], [0xc0; 32]]);
+    assert_eq!(with_m.len(), b.len() + 64 + B::ATT_LEN);
+    let k = Bet::read(&with_m).unwrap();
+    assert_eq!(k.attested_at(Side::B), Some(with_m.len() - 32 * MAX_NEUTRAL));
+    assert!(Bet::read(&with_m[..with_m.len() - B::ATT_LEN]).is_none(), "the evidence cut off");
+    // The longest terms Propose takes still make a bet the program can read.
+    let (k4, name, strike) = ([0x5a; 128], [b'n'; MAX_NAME], [b'1'; 20]);
+    let (ims, pls): (Vec<u8>, Vec<u8>) = ((0..4u8).flat_map(|i| [0x60 + i; 32]).collect(), (0..4u8).flat_map(|i| [0x70 + i; 32]).collect());
+    let big = Propose { keys: &k4, name: &name, strike: &strike, n_neutral: 8, images: &ims, platforms: &pls, ..propose(&keys, &q) };
+    let seats: Vec<[u8; 32]> = (0..10u8).map(|i| [0xa0 + i; 32]).collect();
+    let b = written(&big, &seats);
+    assert_eq!(b.len(), B::KEYS + 128 + 20 + MAX_NAME + pqtlsn_sol_wire::accept::MAX_LEN + B::ATT_LEN);
+    assert!(Bet::read(&b).is_some());
+}
+
 #[test]
 fn the_terms_hash_covers_every_term_and_nothing_else() {
-    let b = bet();
+    let (q, keys) = (query(), [0x5a; 32]);
+    let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32], [0xc1; 32]];
+    let b = written(&Propose { images: &M, platforms: &P, provers: &PR, ..propose(&keys, &q) }, &seats);
     let th: [u8; 32] = b[B::TERMS_HASH..B::TERMS_HASH + 32].try_into().unwrap();
-    assert_eq!(terms_hash(&Keccak256, &b), Some(th));
-    for at in [
-        B::PARTY_B,
-        B::STAKE_B + 7,
-        B::NOT_BEFORE,
-        B::Q,
-        B::NEUTRAL + 33,
-        B::KEYS,
-        B::STRIKE,
-        B::QUERY + 195,
-        B::NAME + 3,
-        B::FLOORS + 1,
-        B::MEASUREMENTS + 40,
-        B::PROVERS + 255,
-    ] {
+    let k = Bet::read(&b).unwrap();
+    assert_eq!(terms_hash(&Keccak256, &k), th);
+    let end = B::TERMS + k.terms().len();
+    let lists = end - k.neutral().encoded_len();
+    // Every byte of the keys, the strike, the name and the lists, and the fixed terms.
+    let strike = B::KEYS + 32;
+    // In the lists: a seat, the image, the platform, the floors.
+    let (seat_b, image_b, platform_b, floors_b) = (lists + 1 + 33, lists + 1 + 64 + 1 + 2, lists + 2 + 64 + 32 + 1 + 3, lists + 3 + 64 + 64 + 1);
+    for at in [B::PARTY_B, B::STAKE_B + 7, B::NOT_BEFORE, B::Q, B::QUERY + 195, B::KEYS, strike, strike + 5 + 3, seat_b, image_b, platform_b, floors_b, end - 1] {
         let mut c = b.clone();
         c[at] ^= 1;
-        assert_ne!(terms_hash(&Keccak256, &c), Some(th), "offset {at}");
+        assert_ne!(terms_hash(&Keccak256, &Bet::read(&c).unwrap()), th, "offset {at}");
     }
     let mut c = b.clone();
     c[B::STATE] = state::WINDOW;
     c[B::FOR_A] = 4;
     c[B::N_ATT_A] = 1;
-    c[B::ATT_B + 7] = 9;
-    assert_eq!(terms_hash(&Keccak256, &c), Some(th), "the head is not a term");
-    let k = Bet(&b);
+    c[end + 32 * MAX_NEUTRAL + 7] = 9;
+    assert_eq!(terms_hash(&Keccak256, &Bet::read(&c).unwrap()), th, "the head and the evidence are not terms");
     assert_eq!((k.seat_index(&[0xb0; 32]), k.seat_index(&[0xc1; 32]), k.seat_index(&[0xc2; 32])), (Some(1), Some(3), None));
     assert_eq!(k.seat(4), None);
+    assert_eq!((k.neutral().images, k.neutral().platforms, k.neutral().provers), (&M[..], &P[..], &PR[..]));
     assert_eq!(b[B::ROW], 0xff);
 }
 
@@ -240,17 +286,17 @@ fn evidence_counts_once_per_seat_and_side_and_extends_the_window() {
     let mut b = bet();
     let e = |index, side| Evidence { who: Who::Seat(index), side, date: 0 };
     take(&mut b, &e(2, Side::A), 200).unwrap();
-    assert_eq!((b[B::STATE], Bet(&b).u64(B::WINDOW_END_SLOT)), (state::WINDOW, 250));
+    assert_eq!((b[B::STATE], Bet::read(&b).unwrap().u64(B::WINDOW_END_SLOT)), (state::WINDOW, 250));
     assert_eq!(take(&mut b, &e(2, Side::A), 210), Err(refuse::DUPLICATE));
     // Eleven readings from one seat leave one bit; the other side's is still free.
     for s in 0..10 {
         assert_eq!(take(&mut b, &e(2, Side::A), 211 + s), Err(refuse::DUPLICATE));
     }
     take(&mut b, &e(3, Side::B), 240).unwrap();
-    assert_eq!(Bet(&b).u64(B::WINDOW_END_SLOT), 290, "a later bit opens a full window from itself");
+    assert_eq!(Bet::read(&b).unwrap().u64(B::WINDOW_END_SLOT), 290, "a later bit opens a full window from itself");
     take(&mut b, &e(2, Side::B), 220).unwrap();
-    assert_eq!(Bet(&b).u64(B::WINDOW_END_SLOT), 290, "never shortened");
-    assert_eq!((Bet(&b).for_a(), Bet(&b).for_b()), (nb(0), nb(0) | nb(1)));
+    assert_eq!(Bet::read(&b).unwrap().u64(B::WINDOW_END_SLOT), 290, "never shortened");
+    assert_eq!((Bet::read(&b).unwrap().for_a(), Bet::read(&b).unwrap().for_b()), (nb(0), nb(0) | nb(1)));
     assert_eq!(take(&mut b, &e(1, Side::A), 951), Err(refuse::LATE));
     take(&mut b, &e(1, Side::A), 950).unwrap();
     assert!(!settleable(&b, 1_000) && settleable(&b, 1_001));
@@ -259,7 +305,7 @@ fn evidence_counts_once_per_seat_and_side_and_extends_the_window() {
     assert_eq!(take(&mut p, &e(2, Side::A), 200), Err(refuse::STATE));
     let a = bet();
     assert!(!settleable(&a, 1_000) && settleable(&a, 1_001), "no evidence: after expiry");
-    // Attested neutral seats: by address, once per side, at most MAX_NEUTRAL a side.
+    // Attested neutral seats: by machine, once per side, at most MAX_NEUTRAL a side.
     let mut c = bet();
     let at = |s: u8, side| Evidence { who: Who::Attested([s; 32]), side, date: 0 };
     take(&mut c, &at(1, Side::A), 200).unwrap();
@@ -269,7 +315,7 @@ fn evidence_counts_once_per_seat_and_side_and_extends_the_window() {
         take(&mut c, &at(s, Side::A), 202).unwrap();
     }
     assert_eq!(take(&mut c, &at(99, Side::A), 203), Err(refuse::FULL));
-    assert_eq!((Bet(&c).attested(Side::A).len() / 32, Bet(&c).attested(Side::B)), (MAX_NEUTRAL, &[1u8; 32][..]));
+    assert_eq!((Bet::read(&c).unwrap().attested(Side::A).len() / 32, Bet::read(&c).unwrap().attested(Side::B)), (MAX_NEUTRAL, &[1u8; 32][..]));
 }
 
 /// A FULFILLED request account answering the bet's question through `seat`, with `value` at the
@@ -297,7 +343,7 @@ fn request(seat: [u8; 32], value: &[u8], kind: u8, date: u64) -> Vec<u8> {
 #[test]
 fn a_reading_is_evidence_only_of_the_bets_question_from_its_seats() {
     let b = bet();
-    let k = Bet(&b);
+    let k = Bet::read(&b).unwrap();
     let now = 1_800_000_100;
     let ev = |r: &[u8]| evidence(&Keccak256, &k, r, None, &[0; 32], now);
     assert_eq!(ev(&request([0xc0; 32], b"97000.5", TYPE_NUMBER, now - 10)), Ok(Evidence { who: Who::Seat(2), side: Side::A, date: now - 10 }));
@@ -342,35 +388,38 @@ fn a_reading_is_evidence_only_of_the_bets_question_from_its_seats() {
     assert_eq!(bent(&|r| r[rq::N_QUERIES] = 1), Err(refuse::QUERY), "the query index past the request's queries");
 }
 
-/// The base program's attestation record of `seat`, running `measurement` at evaluation `eval`,
-/// under `root`.
-fn record(seat: [u8; 32], measurement: [u8; 32], eval: u32) -> Vec<u8> {
-    use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
-    let mut a = vec![0u8; at::LEN];
-    a[..8].copy_from_slice(&at::MAGIC);
-    a[at::SEAT..at::SEAT + 32].copy_from_slice(&seat);
-    a[at::PLATFORM] = PLATFORM_TDX;
-    a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
-    a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&measurement);
-    a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
-    a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
-    a
+/// The request `r` as `Commit` leaves it for a seat attested under Intel's root running `image` on
+/// [`P`] at evaluation `eval`, on a machine of its own (PPID hash: the seat's address xor 0x0f).
+fn appraised(r: &[u8], image: [u8; 32], eval: u32) -> Vec<u8> {
+    let seat: [u8; 32] = r[rq::SEAT..rq::SEAT + 32].try_into().unwrap();
+    appraised_on(r, seat.map(|b| b ^ 0x0f), image, eval)
 }
 
-/// A neutral seat may be an attested seat nobody listed, by its measurement over the floors; with a
-/// prover list, neutral evidence (listed or attested) takes a listed prover, while a party's own
-/// seat takes none.
+/// [`appraised`] on the machine `ppid_hash`.
+fn appraised_on(r: &[u8], ppid_hash: [u8; 32], image: [u8; 32], eval: u32) -> Vec<u8> {
+    use pqtlsn_sol_wire::attest::{appraisal as ap, INTEL_ROOT, MEASUREMENT_VERSION, TEE_TDX};
+    let mut r = r.to_vec();
+    let a = &mut r[rq::APPRAISAL..rq::APPRAISAL + ap::LEN];
+    a[ap::PPID_HASH..ap::PPID_HASH + 32].copy_from_slice(&ppid_hash);
+    a[ap::TEE] = TEE_TDX;
+    a[ap::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+    a[ap::IMAGE..ap::IMAGE + 32].copy_from_slice(&image);
+    a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(&P);
+    a[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+    a[ap::TCB_EVAL..ap::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+    r
+}
+
+/// A neutral seat may be an attested seat nobody listed, by its image on a listed platform over the
+/// floors; with a prover list, neutral evidence (listed or attested) takes a listed prover, while a
+/// party's own seat takes none.
 #[test]
-fn an_attested_neutral_seat_counts_by_its_measurement_and_neutral_evidence_by_a_listed_prover() {
-    use pqtlsn_sol_wire::attest::INTEL_ROOT;
-    let (q, keys, m, pr) = (query(), [0x5a; 32], [0x6d; 32], [0x99; 32]);
-    let mut b = vec![0u8; B::LEN];
-    b[..8].copy_from_slice(&B::MAGIC);
+fn an_attested_neutral_seat_counts_by_its_image_and_platform_and_neutral_evidence_by_a_listed_prover() {
+    use pqtlsn_sol_wire::attest::{appraisal as ap, INTEL_ROOT};
+    let (q, keys, m, pr) = (query(), [0x5a; 32], M, PR);
     let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32]];
-    Propose { n_neutral: 1, measurements: &m, provers: &pr, ..propose(&keys, &q) }
-        .write(&Keccak256, &[0x9d; 32], &[0xaa; 32], &seats, &mut b)
-        .unwrap();
-    let k = Bet(&b);
+    let b = written(&Propose { n_neutral: 1, images: &m, platforms: &P, provers: &pr, ..propose(&keys, &q) }, &seats);
+    let k = Bet::read(&b).unwrap();
     let now = 1_800_000_100;
     let by = |seat: [u8; 32], prover: [u8; 32], value: &[u8]| {
         let mut r = request(seat, value, TYPE_NUMBER, now);
@@ -378,14 +427,46 @@ fn an_attested_neutral_seat_counts_by_its_measurement_and_neutral_evidence_by_a_
         r
     };
     let td = [0xd0; 32];
-    let ev = |r: &[u8], rec: Option<&[u8]>| evidence(&Keccak256, &k, r, rec, &INTEL_ROOT, now).map(|e| (e.who, e.side));
-    assert_eq!(ev(&by(td, pr, b"97000"), Some(&record(td, m, 17))), Ok((Who::Attested(td), Side::A)), "nobody listed it");
-    assert_eq!(ev(&by(td, pr, b"97000"), None), Err(refuse::NOT_PINNED), "no record: no seat of the bet's");
-    assert_eq!(ev(&by(td, pr, b"97000"), Some(&record(td, [0x6e; 32], 17))), Err(refuse::MEASUREMENT));
-    assert_eq!(ev(&by(td, pr, b"97000"), Some(&record(td, m, 16))), Err(refuse::FLOOR));
-    assert_eq!(ev(&by(td, [0x98; 32], b"97000"), Some(&record(td, m, 17))), Err(refuse::PROVER), "an attested neutral seat, another prover");
-    assert_eq!(ev(&by([0xc0; 32], [0x98; 32], b"97000"), None), Err(refuse::PROVER), "a listed neutral seat, another prover");
-    assert_eq!(ev(&by([0xc0; 32], pr, b"97000"), None), Ok((Who::Seat(2), Side::A)));
+    let ev = |r: &[u8]| evidence(&Keccak256, &k, r, None, &INTEL_ROOT, now).map(|e| (e.who, e.side));
+    assert_eq!(ev(&appraised(&by(td, pr, b"97000"), m, 17)), Ok((Who::Attested(td.map(|x| x ^ 0x0f)), Side::A)), "nobody listed it: its machine");
+    assert_eq!(ev(&by(td, pr, b"97000")), Err(refuse::NOT_PINNED), "not attested: no seat of the bet's");
+    assert_eq!(ev(&appraised(&by(td, pr, b"97000"), [0x6e; 32], 17)), Err(refuse::IMAGE));
+    let mut elsewhere = appraised(&by(td, pr, b"97000"), m, 17);
+    elsewhere[rq::APPRAISAL + ap::PLATFORM] ^= 1;
+    assert_eq!(ev(&elsewhere), Err(refuse::PLATFORM), "a listed image on an unlisted platform");
+    assert_eq!(ev(&appraised(&by(td, pr, b"97000"), m, 16)), Err(refuse::FLOOR));
+    assert_eq!(ev(&appraised(&by(td, [0x98; 32], b"97000"), m, 17)), Err(refuse::PROVER), "an attested neutral seat, another prover");
+    assert_eq!(ev(&by([0xc0; 32], [0x98; 32], b"97000")), Err(refuse::PROVER), "a listed neutral seat, another prover");
+    assert_eq!(ev(&by([0xc0; 32], pr, b"97000")), Ok((Who::Seat(2), Side::A)));
     // The opponent's own seat: whoever proves (the party itself, the base case).
-    assert_eq!(ev(&by([0xb0; 32], [0x98; 32], b"97000"), None), Ok((Who::Seat(1), Side::A)));
+    assert_eq!(ev(&by([0xb0; 32], [0x98; 32], b"97000")), Ok((Who::Seat(1), Side::A)));
+}
+
+/// Two seat identities of one TDX host (one PPID) are one attested neutral seat: they do not make
+/// two neutral seats for a side (a q of 2 refunds), two machines do (a q of 2 pays).
+#[test]
+fn two_identities_of_one_machine_are_one_neutral_seat() {
+    use pqtlsn_sol_wire::attest::INTEL_ROOT;
+    let (q, keys, m) = (query(), [0x5a; 32], M);
+    let seats = [[0xa0; 32], [0xb0; 32]];
+    let b = written(&Propose { n_neutral: 0, q: 2, images: &m, platforms: &P, provers: &[], ..propose(&keys, &q) }, &seats);
+    let now = 1_800_000_100;
+    let host = [0x77; 32];
+    let submit = |b: &mut Vec<u8>, seat: [u8; 32], ppid: [u8; 32], slot: u64| {
+        let r = appraised_on(&request(seat, b"97000", TYPE_NUMBER, now), ppid, m, 17);
+        let e = evidence(&Keccak256, &Bet::read(b).unwrap(), &r, None, &INTEL_ROOT, now).unwrap();
+        take(b, &e, slot)
+    };
+    let mut one = b.clone();
+    one[B::STATE] = state::ACTIVE;
+    submit(&mut one, [0xd0; 32], host, 200).unwrap();
+    assert_eq!(submit(&mut one, [0xd1; 32], host, 201), Err(refuse::DUPLICATE), "another identity of the same host");
+    let k = Bet::read(&one).unwrap();
+    assert_eq!(outcome(0, 0, one[B::N_ATT_A], one[B::N_ATT_B], k.bytes()[B::Q]).winner, Winner::Refund, "one machine of two: refund");
+    let mut two = b.clone();
+    two[B::STATE] = state::ACTIVE;
+    submit(&mut two, [0xd0; 32], host, 200).unwrap();
+    submit(&mut two, [0xd1; 32], [0x78; 32], 201).unwrap();
+    let k = Bet::read(&two).unwrap();
+    assert_eq!(outcome(0, 0, two[B::N_ATT_A], two[B::N_ATT_B], k.bytes()[B::Q]).winner, Winner::A, "two machines: A");
 }

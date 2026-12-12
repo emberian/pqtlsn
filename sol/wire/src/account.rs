@@ -40,6 +40,76 @@ pub mod event {
     /// `Reopen`, which strikes the seat from the request ([`super::request::STRUCK`]), or at the
     /// `Settle` that expires it ([`super::request::EXPIRED_SEAT_SILENT`]).
     pub const SILENT_TAG: &[u8] = b"pqtlsn/silent";
+
+    /// A request's conclusion (the `Open` that reaches its outcome) and its settlement (`Settle`)
+    /// each log `[REQUEST_TAG, body]`, the body as [`request`] lays it out ([`request_event`]): an
+    /// explorer that starts after `CloseRequest` finds every request's outcome, serving seat,
+    /// submitter and first value in the program's transaction logs alone.
+    pub const REQUEST_TAG: &[u8] = b"pqtlsn/request";
+    /// The body's `KIND`: the `Open` that concluded the request.
+    pub const CONCLUDED: u8 = 1;
+    /// The body's `KIND`: the `Settle` that paid it out (after a conclusion, or expiring it, or a
+    /// released request settled unopened).
+    pub const SETTLED: u8 = 2;
+
+    /// The body of a [`REQUEST_TAG`] event: fixed fields, then the first value.
+    pub mod request {
+        /// [`super::CONCLUDED`] or [`super::SETTLED`].
+        pub const KIND: usize = 0; // u8
+        /// The request's state after the instruction (`account::request::STATE`).
+        pub const STATE: usize = 1; // u8
+        /// Its result code (`account::request::RESULT_CODE`: 0 for FULFILLED, the reason otherwise,
+        /// an `EXPIRED_*` code for an expiry).
+        pub const CODE: usize = 2; // u32
+        /// Responses read whole (`account::request::RESPONSES`).
+        pub const RESPONSES: usize = 6; // u8
+        pub const REQUEST: usize = 7; // 32
+        /// The serving seat (zero for a request nothing committed).
+        pub const SEAT: usize = 39; // 32
+        /// The key that committed it (zero likewise).
+        pub const SUBMITTER: usize = 71; // 32
+        /// The slot of the instruction.
+        pub const SLOT: usize = 103; // u64
+        /// What the commitment recorded (zero for a request nothing committed): the statement's
+        /// digest, the records' `R` and the serving seat's link-key hash
+        /// (`account::request::{STATEMENT_DIGEST, RESP_COMMIT, SEAT_LINK_KEY}`), so a receipt of a
+        /// closed request is checked against the event as against its account.
+        pub const STATEMENT_DIGEST: usize = 111; // 32
+        pub const RESP_COMMIT: usize = 143; // 32
+        pub const SEAT_LINK_KEY: usize = 175; // 32
+        /// Response 0's query 0: its kind, its length (at most 128) and its bytes.
+        pub const RESULT_KIND: usize = 207; // u8
+        pub const RESULT_LEN: usize = 208; // u8
+        pub const VALUE: usize = 209;
+        /// The longest body.
+        pub const MAX_LEN: usize = VALUE + 128;
+    }
+
+    /// The body of the [`REQUEST_TAG`] event of `kind` for request account `r` (its data, after the
+    /// instruction wrote it) at `address`, at `slot`, and its length; `None` for data shorter than
+    /// a request's head.
+    #[must_use]
+    pub fn request_event(r: &[u8], kind: u8, address: &[u8; 32], slot: u64) -> Option<([u8; request::MAX_LEN], usize)> {
+        use super::request as rq;
+        let head = r.get(..rq::HEAD_LEN)?;
+        let len = usize::from(head[rq::RESULT_LEN]).min(128);
+        let mut b = [0u8; request::MAX_LEN];
+        b[request::KIND] = kind;
+        b[request::STATE] = head[rq::STATE];
+        b[request::CODE..request::CODE + 4].copy_from_slice(&head[rq::RESULT_CODE..rq::RESULT_CODE + 4]);
+        b[request::RESPONSES] = head[rq::RESPONSES];
+        b[request::REQUEST..request::REQUEST + 32].copy_from_slice(address);
+        b[request::SEAT..request::SEAT + 32].copy_from_slice(&head[rq::SEAT..rq::SEAT + 32]);
+        b[request::SUBMITTER..request::SUBMITTER + 32].copy_from_slice(&head[rq::SUBMITTER..rq::SUBMITTER + 32]);
+        b[request::SLOT..request::SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+        for (to, from) in [(request::STATEMENT_DIGEST, rq::STATEMENT_DIGEST), (request::RESP_COMMIT, rq::RESP_COMMIT), (request::SEAT_LINK_KEY, rq::SEAT_LINK_KEY)] {
+            b[to..to + 32].copy_from_slice(&head[from..from + 32]);
+        }
+        b[request::RESULT_KIND] = head[rq::RESULT_KIND];
+        b[request::RESULT_LEN] = len as u8;
+        b[request::VALUE..request::VALUE + len].copy_from_slice(&head[rq::RESULT_VALUE..rq::RESULT_VALUE + len]);
+        Some((b, request::VALUE + len))
+    }
 }
 
 #[inline]
@@ -71,23 +141,18 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// link, and the ML-DSA-87 key that authenticates the link is named here instead, by the owner's
 /// signature on `CreateSeat`. It never changes: a seat with another link key is another seat.
 ///
-/// Its owner closes it whenever it chooses (`CloseSeat`; its rent, less a tombstone's, back to the
-/// owner): a request naming the seat holds nothing up, so nobody can keep a seat from retiring by
-/// creating requests that name it (review 2.3). What stays at the address is the tombstone,
-/// [`seat::CLOSED_MAGIC`] and the owner: the address cannot be created again, not even with the
-/// same contents (which would bring back a key the seat had rotated away from), and a request whose
-/// seat released before the close still settles, its seat fee to that owner. A request naming a
-/// closed seat can never be released and expires as any unreleased request does. A seat holds no stake: a
+/// Its owner closes it whenever it chooses (`CloseSeat`: the account closes and its whole rent goes
+/// back to the owner): a request naming the seat holds nothing up, so nobody can keep a seat from
+/// retiring by creating requests that name it (review 2.3). The address is never a seat again: only
+/// the same owner and contents give it, and those carry the seat's first key, whose record
+/// ([`key`]) stays, so `CreateSeat` refuses them (`KEY_USED`). A request the seat served keeps its
+/// owner ([`request::SEAT_OWNER`], set at `Commit`), so one the seat released before the close
+/// still settles, its seat fee to that owner. A request naming a closed seat can never be released
+/// and expires as any unreleased request does. A seat holds no stake: a
 /// Jorts leaf is kept from a second signature by the seat's journal and by [`seat::LEAVES`], which
 /// the program checks at every `Commit` and clears only for a key no seat held before ([`key`]).
 pub mod seat {
-    pub const MAGIC: [u8; 8] = *b"PQSLSEA2";
-    /// All a closed seat's account holds, for good: its address is never a seat again. The magic,
-    /// then the owner ([`CLOSED_OWNER`]), who is still paid the seat fee of a request the seat
-    /// released before it closed.
-    pub const CLOSED_MAGIC: [u8; 8] = *b"PQSLSEAX";
-    pub const CLOSED_OWNER: usize = 8; // 32
-    pub const CLOSED_LEN: usize = 40;
+    pub const MAGIC: [u8; 8] = *b"PQSLSEA3";
     /// The Solana key that created the seat, is paid its fees, may expire its key and close it.
     pub const OWNER: usize = 8; // 32
     /// [`digest`] of what the seat was created with: the seed of its address.
@@ -118,47 +183,95 @@ pub mod seat {
     /// Last slot at which the seat's key may attest; set at creation and rotation, lowered by
     /// `ExpireSeat`.
     pub const EXPIRY: usize = 152; // u64
-    /// One bit per leaf of the current root: set when a `Commit` took the leaf's endorsement. (A
-    /// leaf whose endorsement no prover committed is spent all the same, in the seat's journal.)
-    pub const LEAVES: usize = 160; // 128
-    pub const BUMP: usize = 288; // u8
+    pub const BUMP: usize = 160; // u8
     /// Keccak-256 of the seat's ML-DSA-87 link key ([`link_key_hash`]), set by `CreateSeat` and
     /// never changed, a rotation included. A prover reads it from the seat its request names and
     /// refuses a link whose far end presents any other key, before it signs the session id or
     /// sends anything of the session; a seat serves only a seat account that names its own. An
     /// attested seat's quote binds the same hash, and `RegisterAttestedSeat` refuses another.
-    pub const LINK_KEY: usize = 289; // 32
+    pub const LINK_KEY: usize = 161; // 32
     /// The Jorts key the seat was created with ([`PK_SEED`] and [`PK_ROOT`] until the first
     /// rotation), as the address's [`digest`] holds it: never changed.
-    pub const FIRST_PK_SEED: usize = 321; // 20
-    pub const FIRST_PK_ROOT: usize = 341; // 20
+    pub const FIRST_PK_SEED: usize = 193; // 20
+    pub const FIRST_PK_ROOT: usize = 213; // 20
     /// The expiry slot the seat was created with ([`EXPIRY`] until a rotation or `ExpireSeat`),
     /// as the address's [`digest`] holds it: never changed.
-    pub const FIRST_EXPIRY: usize = 361; // u64
-    pub const LEN: usize = 369;
+    pub const FIRST_EXPIRY: usize = 233; // u64
+    /// The height of the seat's Jorts keys (`crate::jorts`: `2^HEIGHT` leaves, 1 to
+    /// `jorts::MAX_HEIGHT`), set by `CreateSeat` from what the address's [`digest`] holds and never
+    /// changed: a rotation's key has it too, and the program verifies every signature of the seat
+    /// at it. A seat process's key has `jorts::SEAT_HEIGHT` (16); a browser tab's a shorter one.
+    pub const HEIGHT: usize = 241; // u8
+    /// One bit per leaf of the current key ([`len`] sizes it by [`HEIGHT`]: 8,192 bytes at 16),
+    /// leaf `i` at bit `i % 8` of byte `i / 8`: set when a `Commit` took the leaf's endorsement. (A
+    /// leaf whose endorsement no prover committed is spent all the same, in the seat's journal.)
+    /// In the seat account itself rather than an account beside it: `Commit` already writes the
+    /// seat, so it takes no other account, and the bitmap's rent is the seat's, paid by its owner
+    /// at `CreateSeat` and returned at `CloseSeat` (22,047,150 lamports for the whole account at height 16 and
+    /// mainnet's 2,575 lamports a byte, against 1,282,350 at height 10). The whole
+    /// account at height 16 ([`MAX_LEN`]) stays inside the 10,240 bytes one instruction may
+    /// allocate.
+    pub const LEAVES: usize = 242;
+
+    /// Bytes of a seat whose keys have `height`: the fields, then the leaf bitmap.
+    #[must_use]
+    pub const fn len(height: usize) -> usize {
+        LEAVES + crate::jorts::leaves(height).div_ceil(8)
+    }
+
+    /// The longest seat: keys of `jorts::MAX_HEIGHT`.
+    pub const MAX_LEN: usize = len(crate::jorts::MAX_HEIGHT);
+
+    /// The key height of a seat account's data ([`HEIGHT`]), if it is one: its magic, a height
+    /// from 1 to `jorts::MAX_HEIGHT` and exactly [`len`] of it bytes. `None` for anything else (a
+    /// retired layout, another account). Every reader of a seat account checks it so.
+    #[must_use]
+    pub fn height_of(data: &[u8]) -> Option<usize> {
+        let h = usize::from(*data.get(HEIGHT)?);
+        (data[..8] == MAGIC && crate::jorts::valid_height(h) && data.len() == len(h)).then_some(h)
+    }
+
+    /// Whether `leaf` of the current key is marked in the seat account `data` ([`LEAVES`]); `None`
+    /// for data that is no seat or a leaf past its key.
+    #[must_use]
+    pub fn leaf_used(data: &[u8], leaf: u32) -> Option<bool> {
+        let h = height_of(data)?;
+        let leaf = leaf as usize;
+        (leaf < crate::jorts::leaves(h)).then(|| data[LEAVES + leaf / 8] & (1 << (leaf % 8)) != 0)
+    }
+
+    /// Leaves of the current key a `Commit` took, of the seat account `data`; `None` for data
+    /// that is no seat.
+    #[must_use]
+    pub fn leaves_used(data: &[u8]) -> Option<u32> {
+        height_of(data)?;
+        Some(data[LEAVES..].iter().map(|b| b.count_ones()).sum())
+    }
 
     /// Domain of [`digest`].
-    pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seat/v2";
+    pub const DIGEST_DOMAIN: &[u8] = b"sol-pqtlsn/seat/v3";
     /// What `CreateSeat` carries after the tag and [`digest`] hashes after the owner
     /// ([`created`]): genesis (32), pk_seed (20), pk_root (20), expiry slot (8, LE), link key hash
-    /// (32).
-    pub const CREATE_LEN: usize = 112;
+    /// (32), the keys' height (1).
+    pub const CREATE_LEN: usize = 113;
     /// Where each part of those bytes starts.
     pub const CREATE_PK: usize = 32; // 40
     pub const CREATE_EXPIRY: usize = 72; // u64
     pub const CREATE_LINK_KEY: usize = 80; // 32
+    pub const CREATE_HEIGHT: usize = 112; // u8
 
     /// The [`CREATE_LEN`] bytes `CreateSeat` carries after its tag, for a seat on the cluster of
-    /// `genesis` whose first Jorts key is `pk` (`pk_seed || pk_root`), expiring at slot `expiry`,
-    /// and whose ML-DSA-87 link key hashes to `link_key` ([`link_key_hash`]). Every party that
-    /// makes or derives a seat uses this one encoder.
+    /// `genesis` whose first Jorts key is `pk` (`pk_seed || pk_root`) of `height`, expiring at slot
+    /// `expiry`, and whose ML-DSA-87 link key hashes to `link_key` ([`link_key_hash`]). Every party
+    /// that makes or derives a seat uses this one encoder.
     #[must_use]
-    pub fn created(genesis: &[u8; 32], pk: &[u8; 40], expiry: u64, link_key: &[u8; 32]) -> [u8; CREATE_LEN] {
+    pub fn created(genesis: &[u8; 32], pk: &[u8; 40], height: u8, expiry: u64, link_key: &[u8; 32]) -> [u8; CREATE_LEN] {
         let mut d = [0u8; CREATE_LEN];
         d[..CREATE_PK].copy_from_slice(genesis);
         d[CREATE_PK..CREATE_EXPIRY].copy_from_slice(pk);
         d[CREATE_EXPIRY..CREATE_LINK_KEY].copy_from_slice(&expiry.to_le_bytes());
-        d[CREATE_LINK_KEY..].copy_from_slice(link_key);
+        d[CREATE_LINK_KEY..CREATE_HEIGHT].copy_from_slice(link_key);
+        d[CREATE_HEIGHT] = height;
         d
     }
 
@@ -169,45 +282,31 @@ pub mod seat {
         h.hash(link_key)
     }
 
-    /// [`LINK_KEY`] of a live seat account's data; `None` for anything else (a closed seat, a
-    /// retired one, another account).
+    /// [`LINK_KEY`] of a live seat account's data; `None` for anything else (a retired layout,
+    /// another account).
     #[must_use]
     pub fn link_key(data: &[u8]) -> Option<[u8; 32]> {
-        if data.len() != LEN || data[..8] != MAGIC {
-            return None;
-        }
+        height_of(data)?;
         super::arr(data, LINK_KEY)
     }
 
-    /// The owner of a seat account's data, live or closed (its tombstone keeps the owner,
-    /// who is still paid for the releases it made); `None` for anything else.
-    #[must_use]
-    pub fn owner(data: &[u8]) -> Option<[u8; 32]> {
-        match (data.get(..8)?, data.len()) {
-            (m, LEN) if m == MAGIC => super::arr(data, OWNER),
-            (m, CLOSED_LEN) if m == CLOSED_MAGIC => super::arr(data, CLOSED_OWNER),
-            _ => None,
-        }
-    }
-
     /// The [`CREATE_LEN`] bytes the live seat account `data` was created with, from its own fields
-    /// (genesis, first key, first expiry, link key): with its [`OWNER`], what its address's
+    /// (genesis, first key, first expiry, link key, height): with its [`OWNER`], what its address's
     /// [`digest`] opens to. `None` for anything else.
     #[must_use]
     pub fn opening(data: &[u8]) -> Option<[u8; CREATE_LEN]> {
-        if data.len() != LEN || data[..8] != MAGIC {
-            return None;
-        }
+        let height = height_of(data)?;
         let mut d = [0u8; CREATE_LEN];
         d[..CREATE_PK].copy_from_slice(&data[GENESIS..GENESIS + 32]);
         d[CREATE_PK..CREATE_EXPIRY].copy_from_slice(&data[FIRST_PK_SEED..FIRST_EXPIRY]);
         d[CREATE_EXPIRY..CREATE_LINK_KEY].copy_from_slice(&data[FIRST_EXPIRY..FIRST_EXPIRY + 8]);
-        d[CREATE_LINK_KEY..].copy_from_slice(&data[LINK_KEY..LINK_KEY + 32]);
+        d[CREATE_LINK_KEY..CREATE_HEIGHT].copy_from_slice(&data[LINK_KEY..LINK_KEY + 32]);
+        d[CREATE_HEIGHT] = height as u8;
         Some(d)
     }
 
     /// `Keccak-256(domain || owner || genesis || pk_seed || pk_root || expiry (8, LE) || link key
-    /// hash)`, `created` being the [`CREATE_LEN`] bytes after the owner ([`created`]): the seed of
+    /// hash || height)`, `created` being the [`CREATE_LEN`] bytes after the owner ([`created`]): the seed of
     /// the seat's address. `None` unless `created` is that long.
     #[must_use]
     pub fn digest<H: pqtlsn_wire::Keccak>(h: &H, owner: &[u8; 32], created: &[u8]) -> Option<[u8; 32]> {
@@ -216,7 +315,8 @@ pub mod seat {
 }
 
 /// A request. A seat reads [`request::STATE`], [`request::SEATS`], [`request::STRUCK`],
-/// [`request::MODE`], [`request::PROVER`], [`request::TEMPLATE`] and the policy
+/// [`request::MODE`], the provers it lists ([`request::PROVERS`], from [`request::OPENED_SLOT`]),
+/// [`request::TEMPLATE`] and the policy
 /// ([`request::ENGINES`] included) before it serves a session, and [`request::SEAT`],
 /// [`request::STATEMENT_DIGEST`] and [`request::COMMIT_SLOT`] before it releases; a pool prover
 /// reads the terms and the template from its buffer ([`request::request_template`]); a consumer
@@ -229,9 +329,10 @@ pub mod seat {
 /// that party deviating; every other outcome returns each amount to whoever posted it (see the
 /// states below).
 pub mod request {
-    pub const MAGIC: [u8; 8] = *b"PQSLREQD";
+    pub const MAGIC: [u8; 8] = *b"PQSLREQF";
 
-    /// Mode B: any prover may commit the request ([`PROVER`] zero), or only the one it names.
+    /// Mode B: any prover may commit the request ([`N_PROVERS`] zero), or only the provers it
+    /// lists, the first at once and the others once its window has passed ([`may_commit`]).
     /// Its template is public, in its template buffer ([`request_template`]).
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
     /// it choose the body of the question.
@@ -300,8 +401,10 @@ pub mod request {
     /// `record << 8 | kind`, the kind one of `pqtlsn_wire::check`'s, [`pqtlsn_wire::check::BAD_TAG`]
     /// to [`pqtlsn_wire::check::NO_CLOSE`], by the response check's commit rule
     /// [`pqtlsn_wire::check::step`]). An honest prover saw each of these in the
-    /// computation and did not commit; nobody but the submitter can commit its statement. Only records before the
-    /// first `KeyUpdate` are judged: the check runs under the first application secret. Prover fee
+    /// computation and did not commit; nobody but the submitter can commit its statement. Every
+    /// record is judged under the key the check read it under: the first application secret, and
+    /// the next one after each record that is one server `KeyUpdate` alone
+    /// ([`pqtlsn_wire::check::updates`]). Prover fee
     /// back to the requester; the seat's fee to its owner (its release was honest work); in
     /// [`MODE_POOL`] the prover's bond ([`bond`]) to the requester.
     pub const FAULTED: u8 = 8;
@@ -328,46 +431,64 @@ pub mod request {
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
     // 4 retired (a fact its submitter never posted), 5 retired (a request of a retired layout).
 
-    /// Most bytes of response records a `Commit` takes: a 16 KiB record and its overhead, four
-    /// times.
+    /// The largest response limit in bytes ([`MAX_RESPONSE_BYTES`]): a 16 KiB record and its
+    /// overhead, four times.
     pub const MAX_BUFFER: u32 = 4 * (5 + (1 << 14) + 256);
+    /// Most bytes of response records a `Commit` takes: the largest limit and the record that
+    /// crosses it.
+    pub const MAX_COMMITTED: u32 = MAX_BUFFER + MAX_RECORD;
     /// Slots after the seat's commit-by slot ([`COMMIT_BY`]) in which it may still release. It is
     /// counted from the bound the seat signed, not from the slot the prover chose to commit at, so
-    /// the prover cannot shorten it: the seat reads the commitment at finalized (about 32 slots
-    /// behind), under the asymmetric engine verifies the prover's proof, and lands its release
-    /// under load at its own priority fee.
-    pub const RELEASE_WINDOW_SLOTS: u64 = 600;
+    /// the prover cannot shorten it: the seat reads the commitment at finalized (at most
+    /// [`crate::timing::FINALITY_SLOTS`] behind), under the asymmetric engine verifies the prover's
+    /// proof, and lands its release under load at its own priority fee
+    /// ([`crate::timing::RELEASE_MS`]): `FINALITY_SLOTS + lasting(RELEASE_MS)`, 1,632 slots, at
+    /// least 244 s (350 s at the 215 ms measured on mainnet-beta).
+    pub const RELEASE_WINDOW_SLOTS: u64 = 1_632;
+    /// Slots from [`OPENED_SLOT`] in which only a pool request's first listed prover may commit
+    /// it ([`may_commit`]); its other listed provers may from then on. What the first needs to
+    /// answer before anyone else may: to see the request at finalized
+    /// ([`crate::timing::FINALITY_SLOTS`]), its discovery ([`crate::timing::DISCOVERY_MS`]), a
+    /// cold session ([`crate::timing::SESSION_MS`]) and its `Commit` landing
+    /// ([`crate::timing::RESEND_MS`]): `FINALITY_SLOTS + lasting(DISCOVERY_MS + SESSION_MS +
+    /// RESEND_MS)`, 619 slots, at least 92 s (133 s at 215 ms). A first prover that never shows
+    /// costs the request this much, not its deadline; a request listing one prover is that
+    /// prover's to its deadline.
+    pub const PROVER_WINDOW_SLOTS: u64 = 619;
     /// The longest commit window a seat signs: slots from its finalized read to the commit-by
-    /// slot of an endorsement of [`MAX_BUFFER`] bytes of records (`pqtlsn_sol_seat::chain::
-    /// commit_window`, whose test holds it to this).
-    pub const MAX_COMMIT_WINDOW_SLOTS: u64 = 888;
-    /// The longest a slot takes wherever a bound in slots is turned into seconds: 1.5 times the
-    /// cluster's 400 ms target.
-    pub const SLOT_TIME_MS: u64 = 600;
+    /// slot of an endorsement of [`MAX_COMMITTED`] bytes of records (`pqtlsn_sol_seat::chain::
+    /// commit_window`, whose test holds it to this: the seat's base and 14 upload waves, each
+    /// counted at the fastest slot, [`crate::timing`]).
+    pub const MAX_COMMIT_WINDOW_SLOTS: u64 = 1_587;
     /// How far, in seconds, a statement's `time_unix` may be from the cluster's clock at
     /// `Commit`: the seat's own skew ([`pqtlsn_wire::statement::STATEMENT_TIME_SKEW`]) at its
-    /// endorsement, then the longest commit window at [`SLOT_TIME_MS`] a slot (653 s). Any
-    /// commitment an honest seat waits for lands inside it while slots average at most
-    /// [`SLOT_TIME_MS`].
-    pub const STATEMENT_SKEW: u64 = pqtlsn_wire::statement::STATEMENT_TIME_SKEW + (MAX_COMMIT_WINDOW_SLOTS * SLOT_TIME_MS).div_ceil(1000);
+    /// endorsement, then the longest commit window at the slowest slot
+    /// ([`crate::timing::at_most_ms`]). Any commitment an honest seat waits for lands inside it
+    /// while slots average at most [`crate::timing::SLOWEST_SLOT_MS`].
+    pub const STATEMENT_SKEW: u64 = pqtlsn_wire::statement::STATEMENT_TIME_SKEW + crate::timing::at_most_ms(MAX_COMMIT_WINDOW_SLOTS).div_ceil(1000);
     /// Slots after [`release_end`] in which anyone may open a [`RELEASED`] request before it may
-    /// be settled unopened (about a day).
-    pub const OPEN_GRACE: u64 = 216_000;
+    /// be settled unopened: at least a day ([`crate::timing::DAY_SLOTS`]).
+    pub const OPEN_GRACE: u64 = 576_000;
     /// Slots after `Settle` ([`SETTLE_SLOT`]) after which anyone may close the request (its rent
     /// to [`PAYER`] all the same); its requester may close it at once. The grace leaves time for
-    /// readers that need the account (a consumer's `Record`, an escrow's `Submit`).
-    pub const CLOSE_GRACE: u64 = 216_000;
-    /// Latest deadline a `CreateRequest` sets, in slots after its creation (about a year): every
+    /// readers that need the account (a consumer's `Record`, an escrow's `Submit`): at least a day
+    /// ([`crate::timing::DAY_SLOTS`]).
+    pub const CLOSE_GRACE: u64 = 576_000;
+    /// Latest deadline a `CreateRequest` sets, in slots after its creation: a year at most, at the
+    /// slowest slot (`365 days / SLOWEST_SLOT_MS`, 52,560,000 slots; 131 days at 215 ms): every
     /// slot a request waits for ([`release_end`], the [`OPEN_GRACE`] after it, the
     /// [`CLOSE_GRACE`] after `Settle`) is then a slot that comes, so every request becomes eligible
-    /// to settle and close (review K7: a deadline of `u64::MAX` never passed, its escrow and rent
-    /// locked). Eligible, not settled: `Settle` and the closes are transactions someone sends, and
-    /// nobody is paid to send them (`docs/DESIGN.md` says who is expected to).
-    pub const MAX_DEADLINE_SLOTS: u64 = 365 * 216_000;
-    /// Longest template ([`TEMPLATE_LEN`]) a pool request's template buffer holds: the
-    /// encoding (`u32 len || text || u32 count`, no private ranges) of one joint request record,
-    /// [`pqtlsn_wire::records::MAX_REQUEST_RECORD`] bytes of text.
-    pub const MAX_TEMPLATE: usize = pqtlsn_wire::records::MAX_REQUEST_RECORD + 8;
+    /// to settle and close, its escrow locked a year at most (review K7: a deadline of `u64::MAX`
+    /// never passed, its escrow and rent locked). Eligible, not settled: `Settle` and the closes
+    /// are transactions someone sends, and nobody is paid to send them (`docs/DESIGN.md` says who
+    /// is expected to).
+    pub const MAX_DEADLINE_SLOTS: u64 = 52_560_000;
+    /// Longest template list ([`TEMPLATE_LEN`]) a pool request's template buffer holds: the
+    /// encodings (`u32 len || text || u32 count`, no private ranges, [`templates`]) of its
+    /// [`N_REQUESTS`] requests one after another, each one joint request record of at most
+    /// [`pqtlsn_wire::records::MAX_REQUEST_RECORD`] bytes of text, together at most what
+    /// [`TEMPLATE_LEN`] counts.
+    pub const MAX_TEMPLATE: usize = u16::MAX as usize;
     /// Longest server name ([`pqtlsn_wire::digest::server_id`]).
     pub const MAX_SERVER_NAME: usize = 255;
 
@@ -397,22 +518,23 @@ pub mod request {
     pub const SETTLED: usize = 13; // u8
     /// How many seats the request lists ([`SEATS`]), 1 to [`MAX_SEATS`].
     pub const N_SEATS: usize = 14; // u8
-    /// How many queries the request asks of the one response, 1 to [`MAX_QUERIES`]; their bytes
+    /// How many queries the request asks of each response, 1 to [`MAX_QUERIES`]; their bytes
     /// are at [`QUERY`], [`QUERY_STRIDE`] apart.
     pub const N_QUERIES: usize = 15; // u8
     pub const NONCE: usize = 16; // u64
     pub const REQUESTER: usize = 24; // 32
     /// The serving seat ([`super::seat`]): zero until `Commit` records the one of [`SEATS`] whose
-    /// endorsement it took. Its release the request takes, its owner is paid [`SEAT_FEE`], and an
-    /// answer is its ([`super::answer`]).
+    /// endorsement it took. Its release the request takes, its owner ([`SEAT_OWNER`]) is paid
+    /// [`SEAT_FEE`], and an answer is its ([`super::answer`]).
     pub const SEAT: usize = 56; // 32
     /// The SHA-256 of the key the server's certificate must certify, as the requester pinned it.
     pub const SPKI_SHA256: usize = 88; // 32
     /// [`pqtlsn_wire::digest::server_id`] of the name and key the requester gave, computed by the program.
     pub const SERVER_ID: usize = 120; // 32
-    /// [`pqtlsn_wire::digest::template_digest`] of the request template the statement must carry. In
-    /// [`MODE_POOL`] `CreateRequest` checked it against the template buffer's bytes
-    /// ([`request_template`]); in [`MODE_SELF`] the requester keeps its template to itself.
+    /// [`pqtlsn_wire::digest::requests_digest`] of the [`N_REQUESTS`] requests' template digests
+    /// ([`pqtlsn_wire::digest::template_digest`]; for one request, its own) that the statement must
+    /// carry. In [`MODE_POOL`] `CreateRequest` checked it against the template buffer's bytes
+    /// ([`request_template`]); in [`MODE_SELF`] the requester keeps its templates to itself.
     pub const TEMPLATE: usize = 152; // 32
     /// The key that committed: zero until `Commit` (and again after `Reopen`). The statement's
     /// context names it ([`crate::context`]), so only it could commit that statement.
@@ -423,7 +545,10 @@ pub mod request {
     /// The response records' commitment `R`, set at commit.
     pub const RESP_COMMIT: usize = 248; // 32
     pub const SATS_COMMIT: usize = 280; // 32
-    pub const SID: usize = 312; // 32
+    /// The serving seat's owner ([`super::seat::OWNER`] of [`SEAT`]), set at `Commit` with
+    /// [`SEAT`] (zero before, and again after `Reopen`): `Settle` pays [`SEAT_FEE`] to a token
+    /// account of this key, whether the seat is still open or its owner has closed it since.
+    pub const SEAT_OWNER: usize = 312; // 32
     /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there, and a pool
     /// request's template buffer's with it.
     pub const PAYER: usize = 344; // 32
@@ -518,9 +643,14 @@ pub mod request {
     /// that cuts the stream after a whole record gets no outcome but expiry.
     pub const CHECK_CLOSE: u8 = 2;
     pub const RESULT_VALUE: usize = 546; // 128
-    /// In [`MODE_POOL`], the only key that may commit, or zero for any; zero in [`MODE_SELF`]
-    /// (where it is the requester).
-    pub const PROVER: usize = 674; // 32
+    /// The slot the request was last opened for a commitment: its creation's
+    /// ([`CREATED_SLOT`]), then each `Reopen`'s. A pool request's first listed prover has the
+    /// [`PROVER_WINDOW_SLOTS`] from here to itself ([`may_commit`]).
+    pub const OPENED_SLOT: usize = 674; // u64
+    /// How many provers a pool request lists ([`PROVERS`]), 0 to [`MAX_PROVERS`]; 0 in
+    /// [`MODE_SELF`] (its requester commits).
+    pub const N_PROVERS: usize = 682; // u8
+    // Bytes 683 to 705 are zero.
     /// The serving seat's release lock ([`crate::release::lock`] of its release token), as its
     /// endorsement signed it, set at `Commit`; `Release` takes the token that opens it.
     pub const RELEASE_LOCK: usize = 706; // 32
@@ -562,10 +692,81 @@ pub mod request {
     /// `Reopen`. An endorsement names it ([`crate::release::Endorsement::attempt`]), so a session
     /// of one attempt never commits a later one.
     pub const ATTEMPT: usize = 1088; // u32
-                                     // Bytes 1092 to 1095 are zero.
+    /// The response limit in records, fixed at creation: the server's response is the committed
+    /// records through the first one past this count or [`MAX_RESPONSE_BYTES`]
+    /// ([`pqtlsn_wire::records::over_limit`]). 1 to [`LARGEST_RECORDS`]; 0 in `CreateRequest` is
+    /// stored as [`LARGEST_RECORDS`].
+    pub const MAX_RESPONSE_RECORDS: usize = 1092; // u16
+    /// How many requests the session sends, each one request record, 1 to [`MAX_REQUESTS`]
+    /// ([`SHAPE_JOINT`] only when more than one): the server answers each with one response, and
+    /// the program reads each into its own entry ([`super::response`]).
+    pub const N_REQUESTS: usize = 1094; // u8
+    /// 1 when `Commit` took records that cross a limit ([`pqtlsn_wire::records::Over::Crossed`]):
+    /// the server sent more than the request allowed, which the program reads as
+    /// [`OVER_LIMIT`] if fewer than [`N_REQUESTS`] whole responses precede the crossing. Zeroed by
+    /// `Reopen` with the other committed fields.
+    pub const OVER: usize = 1095; // u8
+    /// The response limit in bytes of records as the buffer holds them (5-byte headers and tags
+    /// included), fixed at creation: 1 to [`MAX_BUFFER`]; 0 in `CreateRequest` is stored as
+    /// [`MAX_BUFFER`]. `Commit` takes at most this plus one record of [`MAX_RECORD`] bytes.
+    pub const MAX_RESPONSE_BYTES: usize = 1096; // u32
+    /// How many whole responses `Open` read (0 to [`N_REQUESTS`]), set at the conclusion: the
+    /// entries ([`super::response`]) of responses before it were read to their end.
+    pub const RESPONSES: usize = 1100; // u8
+    /// In [`UNANSWERED`], the response whose query [`RESULT_QUERY`] did not match ([`N_REQUESTS`]
+    /// for bytes after the last response).
+    pub const RESULT_RESPONSE: usize = 1101; // u8
+    /// The committed session's cipher suite, the low byte of its code point
+    /// (`pqtlsn_wire::table::Suite`: [`SUITE_AES_128_GCM`] or [`SUITE_CHACHA20_POLY1305`]), written
+    /// at `Commit` from the statement and zeroed at `Reopen`: the record opener `Open` runs.
+    pub const SUITE: usize = 1102; // u8
+    /// `TLS_AES_128_GCM_SHA256`.
+    pub const SUITE_AES_128_GCM: u8 = 0x01;
+    /// `TLS_CHACHA20_POLY1305_SHA256`.
+    pub const SUITE_CHACHA20_POLY1305: u8 = 0x03;
+    // Byte 1103 is zero.
+    /// The serving seat's link-key hash (`seat::LINK_KEY`: Keccak-256 of its ML-DSA-87 key, the key
+    /// that signs its receipts), copied from its account at `Commit` and zeroed at `Reopen`: a
+    /// verifier pins a receipt to it after the seat has closed (`CloseSeat`), its answers still
+    /// accepted.
+    pub const SEAT_LINK_KEY: usize = 1104; // 32
+    /// The provers a pool request lists, [`N_PROVERS`] keys then zeros, fixed at creation, no two
+    /// the same and none zero: the first may commit at any slot before the deadline, each other
+    /// one from [`OPENED_SLOT`] + [`PROVER_WINDOW_SLOTS`] on, and no other key ever
+    /// ([`may_commit`]). None listed: any key, at any slot. An application that accepts answers
+    /// only from provers it lists (`crate::accept`) checks the submitter against its own list, so a
+    /// request made for it lists only provers the application takes, and every commitment the
+    /// window lets through is one the application accepts.
+    pub const PROVERS: usize = 1136; // MAX_PROVERS * 32
+    /// Most provers a request lists.
+    pub const MAX_PROVERS: usize = 4;
+    /// The serving seat's appraisal (`crate::attest::appraisal`, [`crate::attest::appraisal::LEN`]
+    /// bytes), copied verbatim by `Commit` from the seat's attestation record when the seat is
+    /// attested, all zero when it is not, and zeroed at `Reopen`: the appraisal the commitment was
+    /// taken under, which a consumer reads (`crate::attest::attested_answer`) with no record, so
+    /// the record closes once its seat is dead (`crate::attest::CLOSE_ATTESTATION`) and the
+    /// request's answer stays accepted.
+    pub const APPRAISAL: usize = 1264; // crate::attest::appraisal::LEN
     /// The head is a multiple of 8 bytes, so the tail's opening state (`Extractor`) is 8-byte
     /// aligned in account data.
-    pub const HEAD_LEN: usize = 1096;
+    pub const HEAD_LEN: usize = APPRAISAL + crate::attest::appraisal::LEN;
+
+    /// Most requests one session sends ([`N_REQUESTS`]).
+    pub const MAX_REQUESTS: usize = pqtlsn_wire::records::MAX_REQUESTS;
+    /// The largest record limit ([`MAX_RESPONSE_RECORDS`]), and what a request that declares none
+    /// gets.
+    pub const LARGEST_RECORDS: u16 = 256;
+    /// One record as the buffer holds it, at its largest: what `Commit` takes past the byte limit
+    /// (the record that crosses it).
+    pub const MAX_RECORD: u32 = (5 + pqtlsn_wire::records::MAX_PAYLOAD) as u32;
+    /// [`UNANSWERED`]'s code when the committed records crossed the request's limit
+    /// ([`OVER`]) before [`N_REQUESTS`] whole responses: the server answered with more than the
+    /// requester allowed. Outside the extractor's codes (`pqtlsn_sol_extract::Error`, 1 to 255).
+    pub const OVER_LIMIT: u32 = 0x400;
+    /// [`NO_ANSWER`]'s code when fewer than [`N_REQUESTS`] whole responses came, the stream ending
+    /// cleanly after the last of them: the prover sent fewer requests than the list, or the server
+    /// closed early, and the chain cannot tell which. Pays nobody ([`super::payout`]).
+    pub const INCOMPLETE: u32 = 0x100 | 9;
 
     /// The seats a request account lists ([`SEATS`]); `None` unless `data` is a request account's
     /// with 1 to [`MAX_SEATS`] of them.
@@ -598,20 +799,49 @@ pub mod request {
         seats(data).is_some_and(|s| s.iter().enumerate().all(|(i, _)| data[STRUCK] & (1 << i) != 0))
     }
 
-    /// Whether `submitter` may commit the request account `data`: the requester in
-    /// [`MODE_SELF`]; in [`MODE_POOL`] the prover it names, or anyone if it names none. The rule
-    /// `Commit` applies and a seat applies before it serves a session.
+    /// The provers a pool request account lists ([`PROVERS`]), in its order; empty for a request
+    /// that lists none (and in [`MODE_SELF`]); `None` unless `data` is a request account's with at
+    /// most [`MAX_PROVERS`].
     #[must_use]
-    pub fn may_commit(data: &[u8], submitter: &[u8; 32]) -> bool {
+    pub fn provers(data: &[u8]) -> Option<&[[u8; 32]]> {
+        let n = usize::from(*data.get(N_PROVERS)?);
+        if !is_request(data) || n > MAX_PROVERS {
+            return None;
+        }
+        Some(data[PROVERS..PROVERS + 32 * n].as_chunks::<32>().0)
+    }
+
+    /// The first slot at which `submitter` may commit the request account `data`, or `None` if it
+    /// never may: in [`MODE_SELF`] the requester, at once (0); in [`MODE_POOL`] anyone at once if
+    /// the request lists no prover, else its first listed prover at once, each other listed one
+    /// from [`OPENED_SLOT`] + [`PROVER_WINDOW_SLOTS`] on, and no other key. The deadline
+    /// ([`DEADLINE_SLOT`]) bounds every key alike and is not read here.
+    #[must_use]
+    pub fn commit_from(data: &[u8], submitter: &[u8; 32]) -> Option<u64> {
         if !is_request(data) {
-            return false;
+            return None;
         }
-        let named = &data[PROVER..PROVER + 32];
         match data[MODE] {
-            MODE_SELF => data[REQUESTER..REQUESTER + 32] == *submitter,
-            MODE_POOL => named == [0; 32] || named == submitter,
-            _ => false,
+            MODE_SELF => (data[REQUESTER..REQUESTER + 32] == *submitter).then_some(0),
+            MODE_POOL => match provers(data)? {
+                [] => Some(0),
+                [first, ..] if first == submitter => Some(0),
+                [_, fallbacks @ ..] if fallbacks.contains(submitter) => {
+                    let opened = u64::from_le_bytes(data[OPENED_SLOT..OPENED_SLOT + 8].try_into().ok()?);
+                    Some(opened.saturating_add(PROVER_WINDOW_SLOTS))
+                }
+                _ => None,
+            },
+            _ => None,
         }
+    }
+
+    /// Whether `submitter` may commit the request account `data` at `slot` ([`commit_from`]): the
+    /// rule `Commit` applies at its slot and a seat applies at its finalized slot before it serves
+    /// a session and again before it endorses.
+    #[must_use]
+    pub fn may_commit(data: &[u8], submitter: &[u8; 32], slot: u64) -> bool {
+        commit_from(data, submitter).is_some_and(|from| slot >= from)
     }
 
     /// Whether `data` is a request account's: its magic, and at least its head.
@@ -740,12 +970,63 @@ pub mod request {
         }
     }
 
-    /// A pool request's template from its template buffer: the account at
+    /// The seed of a request's results account under its requester: `r`, then the request
+    /// address's first 31 hex digits (lowercase). A request of more than one request
+    /// ([`N_REQUESTS`]) keeps there the rows of responses `1..` ([`super::response`]); no buffer or
+    /// template seed starts with `r`.
+    #[must_use]
+    pub fn results_seed(request: &[u8; 32]) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[0] = b'r';
+        hex_into(&mut s[1..], request);
+        s
+    }
+
+    /// The first request of a template list and the rest: an encoding `u32 len || text || u32
+    /// count || count x (u32, u32)` (big-endian, `pqtlsn_tls::request::encode_template`) whose text
+    /// is at most one joint request record; `None` for a list that does not start with one.
+    #[must_use]
+    pub fn split_template(list: &[u8]) -> Option<(&[u8], &[u8])> {
+        let len = usize::try_from(u32::from_be_bytes(list.get(..4)?.try_into().ok()?)).ok()?;
+        if len > pqtlsn_wire::records::MAX_REQUEST_RECORD {
+            return None;
+        }
+        let at = 4 + len;
+        let count = usize::try_from(u32::from_be_bytes(list.get(at..at + 4)?.try_into().ok()?)).ok()?;
+        let end = count.checked_mul(8)?.checked_add(at + 4)?;
+        (end <= list.len()).then(|| list.split_at(end))
+    }
+
+    /// The text of one request's encoding ([`split_template`]).
+    #[must_use]
+    pub fn template_text(one: &[u8]) -> &[u8] {
+        let len = one.get(..4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        one.get(4..4 + len).unwrap_or(&[])
+    }
+
+    /// The digest of a template list ([`pqtlsn_wire::digest::requests_digest`] of each request's
+    /// [`pqtlsn_wire::digest::template_digest`]) and how many requests it holds; `None` unless the
+    /// list is 1 to [`MAX_REQUESTS`] encodings ([`split_template`]) with nothing after them.
+    #[must_use]
+    pub fn list_digest<H: pqtlsn_wire::Keccak>(h: &H, mut list: &[u8]) -> Option<([u8; 32], usize)> {
+        let mut digests = [[0u8; 32]; MAX_REQUESTS];
+        let mut n = 0;
+        while !list.is_empty() {
+            let (one, rest) = split_template(list)?;
+            *digests.get_mut(n)? = pqtlsn_wire::digest::template_digest(h, one);
+            n += 1;
+            list = rest;
+        }
+        Some((pqtlsn_wire::digest::requests_digest(h, &digests[..n])?, n))
+    }
+
+    /// A pool request's template list from its template buffer: the account at
     /// `create_with_seed(requester, template_seed(request), program)`, the requester's upload of
-    /// `head (32) || template`, whose head `CreateRequest` set to the request and whose bytes it
-    /// checked against [`TEMPLATE`]. `buffer` is that account's data, `request` the request's
-    /// address and `data` its account's. `None` unless the head names `request`, the length is
-    /// [`TEMPLATE_LEN`] and [`pqtlsn_wire::digest::template_digest`] of the bytes is [`TEMPLATE`].
+    /// `head (32) || templates`, whose head `CreateRequest` set to the request and whose bytes it
+    /// checked against [`TEMPLATE`] and [`N_REQUESTS`]. `buffer` is that account's data, `request`
+    /// the request's address and `data` its account's. `None` unless the head names `request`, the
+    /// length is [`TEMPLATE_LEN`] and the bytes are a list of [`N_REQUESTS`] templates whose
+    /// [`list_digest`] is [`TEMPLATE`].
     #[must_use]
     pub fn request_template<'b, H: pqtlsn_wire::Keccak>(h: &H, request: &[u8; 32], data: &[u8], buffer: &'b [u8]) -> Option<&'b [u8]> {
         if !is_request(data) {
@@ -756,7 +1037,8 @@ pub mod request {
             return None;
         }
         let t = &buffer[BUFFER_HEAD..];
-        (pqtlsn_wire::digest::template_digest(h, t) == data[TEMPLATE..TEMPLATE + 32]).then_some(t)
+        let (digest, count) = list_digest(h, t)?;
+        (digest == data[TEMPLATE..TEMPLATE + 32] && count == usize::from(data[N_REQUESTS])).then_some(t)
     }
     /// The queries the request was created with (`pqtlsn_sol_extract::Query` bytes, [`QUERY_SIZE`]
     /// each, [`QUERY_STRIDE`] apart), right after the head: a consumer compares them with the
@@ -766,6 +1048,37 @@ pub mod request {
     pub const QUERY_STRIDE: usize = 196;
     pub const MAX_QUERIES: usize = 8;
     pub const RESULT_ROW_LEN: usize = 136;
+
+    /// Each response's entry in the request account, [`N_REQUESTS`] of them right after the result
+    /// rows ([`RESULTS`] + `(N_QUERIES - 1) x RESULT_ROW_LEN`), [`ENTRY_LEN`] bytes each: the code
+    /// of its first query that did not match (0 when every one did) at [`ENTRY_CODE`], that
+    /// query at [`ENTRY_QUERY`], [`ENTRY_FLAGS`], the server's `Date` (unix seconds, 0 without
+    /// one) at [`ENTRY_DATE`]. Zero for a response not read to its end.
+    pub const ENTRY_LEN: usize = 16;
+    pub const ENTRY_CODE: usize = 0; // u32
+    pub const ENTRY_QUERY: usize = 4; // u8
+    pub const ENTRY_FLAGS: usize = 5; // u8
+    pub const ENTRY_DATE: usize = 8; // u64
+    /// [`ENTRY_FLAGS`] bit: the response was read to its end, a whole HTTP message.
+    pub const ENTRY_WHOLE: u8 = 1;
+
+    /// Where the result rows of response 0 are: its query 0 in the head ([`RESULT_KIND`],
+    /// [`RESULT_LEN`], [`RESULT_VALUE`]), its queries `1..` in the rows at [`RESULTS`]. Those of
+    /// responses `1..` are in the results account ([`results_seed`]): [`RESULTS_HEAD`] bytes naming
+    /// the request, then for each response `i >= 1` its [`N_QUERIES`] rows of [`RESULT_ROW_LEN`]
+    /// bytes (code u32 at 0, kind at 4, length at 5, value at 8), response by response.
+    pub const RESULTS_HEAD: usize = 32;
+
+    /// The length of the results account of a request of `n_requests` requests and `n_queries`
+    /// queries; 0 for a single request, which has none.
+    #[must_use]
+    pub const fn results_len(n_requests: usize, n_queries: usize) -> usize {
+        if n_requests <= 1 {
+            0
+        } else {
+            RESULTS_HEAD + (n_requests - 1) * n_queries * RESULT_ROW_LEN
+        }
+    }
 }
 
 /// What `Settle` pays out of a request's escrow, by recipient (`sol/program/src/process.rs`
@@ -804,15 +1117,17 @@ impl Payout {
 /// | [`request::FULFILLED`] | prover | seat | prover |
 /// | [`request::UNANSWERED`] under [`request::PAY_ON_ANSWER`] | prover | seat | prover |
 /// | [`request::UNANSWERED`] under [`request::PAY_ON_MATCH`] | requester | seat | prover |
-/// | [`request::NO_ANSWER`] under [`request::CHECK_TAGS`] | requester | seat | prover |
+/// | [`request::NO_ANSWER`] [`request::INCOMPLETE`] | requester | requester | prover |
+/// | [`request::NO_ANSWER`] otherwise under [`request::CHECK_TAGS`] | requester | seat | prover |
 /// | [`request::NO_ANSWER`] without it | requester | requester | prover |
 /// | [`request::FAULTED`] | requester | seat | requester |
 /// | [`request::RELEASED`], settled unopened | requester | seat | prover |
 /// | [`request::EXPIRED`] | requester | requester | prover |
 ///
-/// Each fee's builders' share goes with the fee: to the builders when the fee goes to its worker,
-/// to the requester otherwise. The bond is [`request::bond`] of a request a pool prover committed
-/// under the check ([`request::bond_posted`]), zero otherwise.
+/// [`request::OVER_LIMIT`] is an [`request::UNANSWERED`] outcome and pays as one. Each fee's
+/// builders' share goes with the fee: to the builders when the fee goes to its worker, to the
+/// requester otherwise. The bond is [`request::bond`] of a request a pool prover committed under
+/// the check ([`request::bond_posted`]), zero otherwise.
 #[must_use]
 pub fn payout(data: &[u8], state: u8) -> Option<Payout> {
     use request::*;
@@ -823,8 +1138,12 @@ pub fn payout(data: &[u8], state: u8) -> Option<Payout> {
     let bond = if bond_posted(data)? { bond(data)? } else { 0 };
     let prover_paid = state == FULFILLED || (state == UNANSWERED && prover_pay(data)? == PAY_ON_ANSWER);
     // Every outcome but expiry was reached by the seat's release; NO_ANSWER without the check is
-    // the one the chain cannot attribute, so it pays nobody.
-    let seat_paid = state != EXPIRED && state != OPEN && state != COMMITTED && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
+    // the one the chain cannot attribute, so it pays nobody. Nor does INCOMPLETE under it: the
+    // missing responses may be the prover's withheld requests, and paying the seat would charge
+    // the requester for that.
+    let incomplete = state == NO_ANSWER && u32_at(data, RESULT_CODE)? == INCOMPLETE;
+    let seat_paid =
+        state != EXPIRED && state != OPEN && state != COMMITTED && !incomplete && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
     let bond_back = if state == FAULTED { 0 } else { bond };
     let prover = (if prover_paid { f.prover } else { 0 }).checked_add(bond_back)?;
     let seat = if seat_paid { f.seat } else { 0 };
@@ -904,6 +1223,9 @@ pub struct Answer<'a> {
     pub query: &'a [u8],
     /// How many queries the request asked; every one matched. [`result`] reads each.
     pub n_queries: u8,
+    /// How many requests the session sent ([`request::N_REQUESTS`]); every response matched every
+    /// query. The value, the date and [`result`] are response 0's; [`response`] reads each.
+    pub n_requests: u8,
     pub date_unix: u64,
     pub kind: u8,
     pub value: &'a [u8],
@@ -949,6 +1271,7 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         check: check(data)?,
         query: data.get(QUERY..)?,
         n_queries: *data.get(N_QUERIES)?,
+        n_requests: *data.get(N_REQUESTS)?,
         date_unix: u64_at(data, RESULT_DATE)?,
         kind: *data.get(RESULT_KIND)?,
         value: data.get(RESULT_VALUE..RESULT_VALUE + len.min(128))?,
@@ -1013,11 +1336,13 @@ pub struct Negative {
 /// [`NegativeKind`]'s codes with a server `Date` are: every other code (a status other than 200,
 /// such as 403, 429 or 5xx, a challenge page with another content type, a framing or JSON fault)
 /// says something about the response, not about the value, and a prover at a bad vantage point can
-/// produce it. `None` for any other state or code, or a malformed account.
+/// produce it. `None` for any other state or code, for a request of more than one request
+/// ([`request::N_REQUESTS`]: its responses are read one by one, [`response`]), or a malformed
+/// account.
 #[must_use]
 pub fn negative(data: &[u8]) -> Option<Negative> {
     use request::*;
-    if !is_request(data) || *data.get(STATE)? != UNANSWERED {
+    if !is_request(data) || *data.get(STATE)? != UNANSWERED || *data.get(N_REQUESTS)? != 1 {
         return None;
     }
     let kind = match u32_at(data, RESULT_CODE)? {
@@ -1030,6 +1355,81 @@ pub fn negative(data: &[u8]) -> Option<Negative> {
     (date_unix != 0).then_some(Negative { query: *data.get(RESULT_QUERY)?, kind, date_unix, slot: u64_at(data, RESULT_SLOT)? })
 }
 
+/// One response of a request ([`response`]): read to its end, every query matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Response<'a> {
+    /// Which response, 0 to [`request::N_REQUESTS`] - 1: the answer to the request at that
+    /// position of the list whose digest is [`request::TEMPLATE`].
+    pub index: u8,
+    /// The server's `Date` on this response (unix seconds), 0 without one.
+    pub date_unix: u64,
+    /// The slot at which the request concluded.
+    pub slot: u64,
+    data: &'a [u8],
+    results: &'a [u8],
+}
+
+impl<'a> Response<'a> {
+    /// How many queries each response was read with.
+    #[must_use]
+    pub fn n_queries(&self) -> usize {
+        usize::from(self.data[request::N_QUERIES])
+    }
+
+    /// Query `k`'s value in this response; `None` for `k` past the request's queries.
+    #[must_use]
+    pub fn value(&self, k: usize) -> Option<QueryResult<'a>> {
+        use request::*;
+        let q = self.n_queries();
+        if k >= q {
+            return None;
+        }
+        let (b, at) = match (self.index, k) {
+            (0, 0) => {
+                let len = usize::from(*self.data.get(RESULT_LEN)?).min(128);
+                return Some(QueryResult { code: 0, kind: *self.data.get(RESULT_KIND)?, value: self.data.get(RESULT_VALUE..RESULT_VALUE + len)? });
+            }
+            (0, k) => (self.data, usize::try_from(u32_at(self.data, RESULTS)?).ok()?.checked_add((k - 1) * RESULT_ROW_LEN)?),
+            (i, k) => (self.results, RESULTS_HEAD + ((usize::from(i) - 1) * q + k) * RESULT_ROW_LEN),
+        };
+        let len = usize::from(*b.get(at + 5)?).min(128);
+        Some(QueryResult { code: u32_at(b, at)?, kind: *b.get(at + 4)?, value: b.get(at + 8..at + 8 + len)? })
+    }
+}
+
+/// Response `i` of the request account `data` at address `request`: when the request concluded
+/// [`request::FULFILLED`], [`request::UNANSWERED`] or [`request::NO_ANSWER`] (not
+/// [`request::FAULTED`], whose records the submitter's own rule refused, nor expired), response
+/// `i` was read to its end ([`request::RESPONSES`] past it, its entry whole) and every query
+/// matched it. `results` is the request's results account ([`request::results_seed`]) for a
+/// request of more than one request, and is not read for one request. `None` otherwise.
+///
+/// Each response stands on its own: records are authenticated in order, so a whole response at
+/// position `i` is the server's answer to request `i` of the list, whatever came after it. A
+/// consumer binding response `i` checks [`request::TEMPLATE`] against the list's digests
+/// ([`pqtlsn_wire::digest::requests_digest`]) and its own request's digest at position `i`.
+/// [`answer`] and [`result`] keep their meaning: the request's all-or-nothing outcome.
+#[must_use]
+pub fn response<'a>(data: &'a [u8], request: &[u8; 32], results: &'a [u8], i: usize) -> Option<Response<'a>> {
+    use request::*;
+    if !is_request(data) || !matches!(*data.get(STATE)?, FULFILLED | UNANSWERED | NO_ANSWER) {
+        return None;
+    }
+    let (n, q) = (usize::from(*data.get(N_REQUESTS)?), usize::from(*data.get(N_QUERIES)?));
+    if i >= n || i >= usize::from(*data.get(RESPONSES)?) || !(1..=MAX_QUERIES).contains(&q) {
+        return None;
+    }
+    if n > 1 && (results.len() != results_len(n, q) || results.get(..RESULTS_HEAD)? != request) {
+        return None;
+    }
+    let at = usize::try_from(u32_at(data, RESULTS)?).ok()?.checked_add((q - 1) * RESULT_ROW_LEN + i * ENTRY_LEN)?;
+    let entry = data.get(at..at + ENTRY_LEN)?;
+    if entry[ENTRY_FLAGS] & ENTRY_WHOLE == 0 || u32_at(entry, ENTRY_CODE)? != 0 {
+        return None;
+    }
+    Some(Response { index: u8::try_from(i).ok()?, date_unix: u64_at(entry, ENTRY_DATE)?, slot: u64_at(data, RESULT_SLOT)?, data, results })
+}
+
 #[inline]
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     arr::<4>(b, at).map(u32::from_le_bytes)
@@ -1037,6 +1437,32 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A request event's body is the request's state, code, response count, serving seat,
+    /// submitter and first value as the account holds them, beside the address, kind and slot it
+    /// is given: its length the fixed fields and the value's, the value cut at 128 bytes.
+    #[test]
+    fn a_request_event_carries_the_outcome_as_the_account_holds_it() {
+        use super::{event, event::request as ev, request};
+        let mut r = [0u8; request::HEAD_LEN];
+        r[request::STATE] = request::FULFILLED;
+        r[request::RESULT_CODE..request::RESULT_CODE + 4].copy_from_slice(&7u32.to_le_bytes());
+        r[request::RESPONSES] = 3;
+        r[request::SEAT..request::SEAT + 32].copy_from_slice(&[5; 32]);
+        r[request::SUBMITTER..request::SUBMITTER + 32].copy_from_slice(&[6; 32]);
+        r[request::RESULT_KIND] = 2;
+        r[request::RESULT_LEN] = 4;
+        r[request::RESULT_VALUE..request::RESULT_VALUE + 4].copy_from_slice(b"1234");
+        let (b, len) = event::request_event(&r, event::CONCLUDED, &[9; 32], 77).unwrap();
+        assert_eq!(len, ev::VALUE + 4);
+        assert_eq!((b[ev::KIND], b[ev::STATE], &b[ev::CODE..ev::CODE + 4], b[ev::RESPONSES]), (event::CONCLUDED, request::FULFILLED, &7u32.to_le_bytes()[..], 3));
+        assert_eq!((&b[ev::REQUEST..ev::REQUEST + 32], &b[ev::SEAT..ev::SEAT + 32], &b[ev::SUBMITTER..ev::SUBMITTER + 32]), (&[9u8; 32][..], &[5u8; 32][..], &[6u8; 32][..]));
+        assert_eq!((&b[ev::SLOT..ev::SLOT + 8], b[ev::RESULT_KIND], b[ev::RESULT_LEN], &b[ev::VALUE..len]), (&77u64.to_le_bytes()[..], 2, 4, &b"1234"[..]));
+        r[request::RESULT_LEN] = 200;
+        assert_eq!(event::request_event(&r, event::SETTLED, &[9; 32], 78).unwrap().1, ev::MAX_LEN, "a value is at most 128 bytes");
+        assert!(event::request_event(&r[..request::HEAD_LEN - 1], event::SETTLED, &[9; 32], 78).is_none());
+    }
+    extern crate std;
     #[test]
     fn a_buffer_seed_is_the_requests_first_16_bytes_in_lowercase_hex() {
         let mut req = [0u8; 32];
@@ -1062,8 +1488,12 @@ mod tests {
         d[..8].copy_from_slice(&MAGIC);
         d[TEMPLATE_LEN..TEMPLATE_LEN + 2].copy_from_slice(&(tpl.len() as u16).to_le_bytes());
         d[TEMPLATE..TEMPLATE + 32].copy_from_slice(&pqtlsn_wire::digest::template_digest(&H, tpl));
+        d[N_REQUESTS] = 1;
         let mut b = [addr.as_slice(), tpl].concat();
         assert_eq!(request_template(&H, &addr, &d, &b), Some(&tpl[..]));
+        d[N_REQUESTS] = 2;
+        assert_eq!(request_template(&H, &addr, &d, &b), None, "a list of one for a request of two");
+        d[N_REQUESTS] = 1;
         assert_eq!(request_template(&H, &[6; 32], &d, &b), None, "another request's buffer");
         assert_eq!(request_template(&H, &addr, &d, &b[..b.len() - 1]), None, "short");
         b.push(0);
@@ -1076,7 +1506,8 @@ mod tests {
         assert_eq!(request_template(&H, &addr, &d, &b), None, "a head not yet set");
         d[TEMPLATE_LEN..TEMPLATE_LEN + 2].fill(0);
         assert_eq!(request_template(&H, &addr, &d, &[0u8; 32]), None, "a self request stores none");
-        const { assert!(MAX_TEMPLATE == (1 << 14) - 1 + 8 && MAX_TEMPLATE <= u16::MAX as usize) };
+        // A list of the most requests of 1 KiB each fits.
+        const { assert!(MAX_TEMPLATE == u16::MAX as usize && MAX_TEMPLATE >= MAX_REQUESTS * (1024 + 8)) };
     }
 
     /// Struck seats by position, and a request whose seats are all struck.
@@ -1101,6 +1532,18 @@ mod tests {
                 URL + MAX_URL == ENGINES && ENGINES + 1 == STRUCK && STRUCK + 1 == COMMIT_BY && COMMIT_BY + 8 == ATTEMPT && ATTEMPT + 4 <= HEAD_LEN
             )
         };
+        const {
+            assert!(
+                ATTEMPT + 4 == MAX_RESPONSE_RECORDS
+                    && MAX_RESPONSE_RECORDS + 2 == N_REQUESTS
+                    && N_REQUESTS + 1 == OVER
+                    && OVER + 1 == MAX_RESPONSE_BYTES
+                    && MAX_RESPONSE_BYTES + 4 == RESPONSES
+                    && RESPONSES + 1 == RESULT_RESPONSE
+                    && RESULT_RESPONSE + 1 == SUITE
+                    && SUITE + 2 == SEAT_LINK_KEY
+            )
+        };
     }
 
     /// An account in `state` whose first failing query is 1 with `code` and the server's `date`.
@@ -1110,6 +1553,7 @@ mod tests {
         d[..8].copy_from_slice(&MAGIC);
         d[STATE] = state;
         d[N_QUERIES] = 2;
+        d[N_REQUESTS] = 1;
         d[RESULT_QUERY] = 1;
         d[RESULT_CODE..RESULT_CODE + 4].copy_from_slice(&code.to_le_bytes());
         d[RESULT_DATE..RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
@@ -1211,8 +1655,8 @@ mod tests {
         assert_eq!((CHECK_TAGS, CHECK_CLOSE), (faulted::TAGS, faulted::CLOSE));
         // (tag_ok, last, close_notify)
         let run = |recs: &[(bool, u8, bool)], check: u8| {
-            let rule = recs.iter().enumerate().fold(0, |r, (i, &(ok, last, c))| faulted::step(r, i as u32, ok, last, c));
-            faulted::verdict(rule, recs.len() as u32, check)
+            let rule = recs.iter().enumerate().fold(0, |r, (i, &(ok, last, c))| faulted::step(r, i as u32, ok, last, c, false));
+            faulted::verdict(rule, recs.len() as u32, check, false)
         };
         let (hs, data, close, fatal) = ((true, 22, false), (true, 23, false), (true, 21, true), (true, 21, false));
         let both = CHECK_TAGS | CHECK_CLOSE;
@@ -1243,37 +1687,84 @@ mod tests {
         assert!(lists(&d, &[8; 32]) && !lists(&d, &[9; 32]) && !lists(&d, &[0; 32]));
         d[N_SEATS] = MAX_SEATS as u8 + 1;
         assert_eq!(seats(&d), None);
-        const { assert!(SEATS + 32 * MAX_SEATS == URL && RELEASE_LOCK + 32 == BUILDER_WALLET && PROVER + 32 == RELEASE_LOCK) };
-        const { assert!(RESULT_VALUE + 128 == PROVER && BUFFER_LEN + 4 == RESULT_CODE && COMMIT_SLOT + 8 == PROVER_FEE) };
-
-        d[N_SEATS] = 1;
-        d[REQUESTER..REQUESTER + 32].copy_from_slice(&[1; 32]);
-        d[MODE] = MODE_POOL;
-        assert!(may_commit(&d, &[2; 32]) && may_commit(&d, &[1; 32]), "an unnamed pool request: anyone");
-        d[PROVER..PROVER + 32].copy_from_slice(&[3; 32]);
-        assert!(may_commit(&d, &[3; 32]) && !may_commit(&d, &[2; 32]) && !may_commit(&d, &[1; 32]), "the named prover only");
-        d[PROVER..PROVER + 32].copy_from_slice(&[0; 32]);
-        d[MODE] = MODE_SELF;
-        assert!(may_commit(&d, &[1; 32]) && !may_commit(&d, &[2; 32]), "self: the requester only");
-        d[MODE] = 2;
-        assert!(!may_commit(&d, &[1; 32]));
+        const { assert!(SEATS + 32 * MAX_SEATS == URL && RELEASE_LOCK + 32 == BUILDER_WALLET && OPENED_SLOT + 8 == N_PROVERS) };
+        const { assert!(RESULT_VALUE + 128 == OPENED_SLOT && N_PROVERS + 24 == RELEASE_LOCK && BUFFER_LEN + 4 == RESULT_CODE && COMMIT_SLOT + 8 == PROVER_FEE) };
+        const { assert!(SEAT_LINK_KEY + 32 == PROVERS && PROVERS + 32 * MAX_PROVERS == HEAD_LEN) };
     }
 
+    /// Who may commit a request, at which slot ([`super::request::may_commit`]): the rule `Commit`
+    /// applies at its slot and a seat at its finalized slot. The table runs over the mode, the
+    /// list, the key and the slot, the window's edge slots and a reopened request among them.
     #[test]
-    fn a_seats_owner_reads_from_the_seat_and_from_its_tombstone() {
-        use super::seat::*;
-        let mut live = [0u8; LEN];
-        live[..8].copy_from_slice(&MAGIC);
-        live[OWNER..OWNER + 32].copy_from_slice(&[7; 32]);
-        assert_eq!(owner(&live), Some([7; 32]));
-        let mut closed = [0u8; CLOSED_LEN];
-        closed[..8].copy_from_slice(&CLOSED_MAGIC);
-        closed[CLOSED_OWNER..].copy_from_slice(&[9; 32]);
-        assert_eq!(owner(&closed), Some([9; 32]));
-        assert_eq!(owner(&closed[..8]), None, "an 8-byte tombstone names nobody");
-        assert_eq!(owner(&live[..LEN - 1]), None);
-        live[0] ^= 1;
-        assert_eq!(owner(&live), None);
+    fn who_may_commit_at_which_slot() {
+        use super::request::*;
+        let (requester, a, b, c, stranger) = ([1u8; 32], [3u8; 32], [4u8; 32], [5u8; 32], [6u8; 32]);
+        let request = |mode: u8, listed: &[[u8; 32]], opened: u64| {
+            let mut d = [0u8; HEAD_LEN];
+            d[..8].copy_from_slice(&MAGIC);
+            d[MODE] = mode;
+            d[REQUESTER..REQUESTER + 32].copy_from_slice(&requester);
+            d[N_PROVERS] = listed.len() as u8;
+            for (i, p) in listed.iter().enumerate() {
+                d[PROVERS + 32 * i..PROVERS + 32 * (i + 1)].copy_from_slice(p);
+            }
+            d[OPENED_SLOT..OPENED_SLOT + 8].copy_from_slice(&opened.to_le_bytes());
+            d
+        };
+        let w = PROVER_WINDOW_SLOTS;
+        let opened = 1_000;
+        let edge = opened + w;
+        // (mode, list, key, slot, may commit)
+        let rows: &[(u8, &[[u8; 32]], [u8; 32], u64, bool)] = &[
+            // Self: the requester at any slot, nobody else.
+            (MODE_SELF, &[], requester, 0, true),
+            (MODE_SELF, &[], requester, edge, true),
+            (MODE_SELF, &[], a, edge, false),
+            // A pool request listing nobody: any key, the requester too, at any slot.
+            (MODE_POOL, &[], stranger, opened, true),
+            (MODE_POOL, &[], requester, 0, true),
+            // One listed prover: it alone, to the deadline.
+            (MODE_POOL, &[a], a, opened, true),
+            (MODE_POOL, &[a], a, edge + 1_000_000, true),
+            (MODE_POOL, &[a], stranger, edge, false),
+            (MODE_POOL, &[a], stranger, u64::MAX, false),
+            (MODE_POOL, &[a], requester, edge, false),
+            // Fallbacks: the first at once; the others from the window's end on, not a slot before.
+            (MODE_POOL, &[a, b, c], a, opened, true),
+            (MODE_POOL, &[a, b, c], a, 0, true),
+            (MODE_POOL, &[a, b, c], b, opened, false),
+            (MODE_POOL, &[a, b, c], b, edge - 1, false),
+            (MODE_POOL, &[a, b, c], b, edge, true),
+            (MODE_POOL, &[a, b, c], c, edge - 1, false),
+            (MODE_POOL, &[a, b, c], c, edge, true),
+            (MODE_POOL, &[a, b, c], stranger, edge, false),
+            (MODE_POOL, &[a, b, c], stranger, u64::MAX, false),
+            // An unknown mode: nobody.
+            (2, &[], requester, edge, false),
+        ];
+        for (i, &(mode, listed, key, slot, want)) in rows.iter().enumerate() {
+            assert_eq!(may_commit(&request(mode, listed, opened), &key, slot), want, "row {i}");
+        }
+        // The first slot each key may commit at.
+        let d = request(MODE_POOL, &[a, b], opened);
+        assert_eq!((commit_from(&d, &a), commit_from(&d, &b), commit_from(&d, &stranger)), (Some(0), Some(edge), None));
+        assert_eq!(provers(&d), Some(&[a, b][..]));
+        // A reopened request (OPENED_SLOT moved to the Reopen's slot): the window starts again, so a
+        // fallback that could commit before the reopen waits once more.
+        let reopened = edge + 500;
+        let d = request(MODE_POOL, &[a, b], reopened);
+        assert!(!may_commit(&d, &b, edge + 600) && may_commit(&d, &a, edge + 600));
+        assert!(!may_commit(&d, &b, reopened + w - 1) && may_commit(&d, &b, reopened + w));
+        // A window that would pass u64::MAX saturates: never earlier than its start.
+        let d = request(MODE_POOL, &[a, b], u64::MAX - 1);
+        assert_eq!(commit_from(&d, &b), Some(u64::MAX));
+        // A count past MAX_PROVERS is no list: nobody may commit, the first listed included.
+        let mut d = request(MODE_POOL, &[a], opened);
+        d[N_PROVERS] = MAX_PROVERS as u8 + 1;
+        assert_eq!((provers(&d), may_commit(&d, &a, edge), may_commit(&d, &stranger, edge)), (None, false, false));
+        // Not a request account: nobody.
+        let d = request(MODE_POOL, &[], opened);
+        assert!(!may_commit(&d[..HEAD_LEN - 1], &stranger, edge));
     }
 
     /// Settlement pays the escrow out whole, by the table of [`super::payout`]: the bond back on
@@ -1316,6 +1807,150 @@ mod tests {
         assert_eq!(payout(&d, EXPIRED), p(0, 0, 0, pf + sf + bp + bs));
         d[SETTLED] = 1;
         assert_eq!(payout(&d, EXPIRED), None, "settled: paid out already");
+    }
+
+    /// INCOMPLETE pays nobody, the bond back, checked or not; every other NO_ANSWER under the
+    /// check pays the seat (the control); OVER_LIMIT is an UNANSWERED outcome and pays as one.
+    #[test]
+    fn incomplete_pays_nobody_and_over_limit_pays_as_unanswered() {
+        use super::request::*;
+        use super::{payout, Payout};
+        let (pf, sf, bp, bs) = (1_000_000u64, 100_000u64, 50_000u64, 5_000u64);
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        for (at, v) in [(PROVER_FEE, pf), (SEAT_FEE, sf), (BUILDER_ON_PROVER, bp), (BUILDER_ON_SEAT, bs)] {
+            d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        d[MODE] = MODE_POOL;
+        d[CHECK] = CHECK_TAGS | CHECK_CLOSE;
+        d[SUBMITTER] = 1;
+        let bond = sf + bs;
+        let p = |prover, seat, builders, requester| Some(Payout { prover, seat, builders, requester });
+        let code = |d: &mut [u8; HEAD_LEN], c: u32| d[RESULT_CODE..RESULT_CODE + 4].copy_from_slice(&c.to_le_bytes());
+        code(&mut d, INCOMPLETE);
+        assert_eq!(payout(&d, NO_ANSWER), p(bond, 0, 0, pf + sf + bp + bs), "nobody is paid; the bond goes back");
+        code(&mut d, 0x100 | 7);
+        assert_eq!(payout(&d, NO_ANSWER), p(bond, sf, bs, pf + bp), "a cut message under the check: the seat");
+        d[CHECK] = 0;
+        code(&mut d, INCOMPLETE);
+        assert_eq!(payout(&d, NO_ANSWER), p(0, 0, 0, pf + sf + bp + bs), "unchecked: no bond, nobody paid");
+        d[CHECK] = CHECK_TAGS | CHECK_CLOSE;
+        code(&mut d, OVER_LIMIT);
+        assert_eq!(payout(&d, UNANSWERED), p(pf + bond, sf, bp + bs, 0), "over the limit under PAY_ON_ANSWER: both workers");
+        d[PROVER_PAY] = PAY_ON_MATCH;
+        assert_eq!(payout(&d, UNANSWERED), p(bond, sf, bs, pf + bp), "under PAY_ON_MATCH: the seat");
+        assert_ne!(OVER_LIMIT & 0xff00, 0, "outside every extractor code");
+        assert_eq!(INCOMPLETE & 0xff, 9);
+    }
+
+    /// A request of `n` requests and 2 queries concluded in `state` after `whole` whole responses,
+    /// its results account for the request at `addr`; entry `i` matched unless `i` is in `failed`.
+    fn batch(n: usize, state: u8, whole: u8, failed: &[usize], addr: &[u8; 32]) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
+        use super::request::*;
+        let q = 2;
+        let rows = 2_000;
+        let mut d = std::vec![0u8; rows + RESULT_ROW_LEN + n * ENTRY_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        d[STATE] = state;
+        d[N_QUERIES] = q as u8;
+        d[N_REQUESTS] = n as u8;
+        d[RESPONSES] = whole;
+        d[RESULTS..RESULTS + 4].copy_from_slice(&(rows as u32).to_le_bytes());
+        d[RESULT_SLOT..RESULT_SLOT + 8].copy_from_slice(&9u64.to_le_bytes());
+        // Response 0: query 0 in the head, query 1 in the row.
+        d[RESULT_KIND] = 2;
+        d[RESULT_LEN] = 3;
+        d[RESULT_VALUE..RESULT_VALUE + 3].copy_from_slice(b"r00");
+        d[rows + 4] = 2;
+        d[rows + 5] = 3;
+        d[rows + 8..rows + 11].copy_from_slice(b"r01");
+        for i in 0..usize::from(whole) {
+            let e = rows + RESULT_ROW_LEN + i * ENTRY_LEN;
+            d[e + ENTRY_FLAGS] = ENTRY_WHOLE;
+            d[e + ENTRY_DATE..e + ENTRY_DATE + 8].copy_from_slice(&(1_000 + i as u64).to_le_bytes());
+            if failed.contains(&i) {
+                d[e + ENTRY_CODE..e + ENTRY_CODE + 4].copy_from_slice(&5u32.to_le_bytes());
+            }
+        }
+        let mut r = std::vec![0u8; results_len(n, q)];
+        if n > 1 {
+            r[..32].copy_from_slice(addr);
+            for i in 1..n {
+                for k in 0..q {
+                    let at = RESULTS_HEAD + ((i - 1) * q + k) * RESULT_ROW_LEN;
+                    r[at + 4] = 2;
+                    r[at + 5] = 3;
+                    r[at + 8..at + 11].copy_from_slice(&[b'r', b'0' + i as u8, b'0' + k as u8]);
+                }
+            }
+        }
+        (d, r)
+    }
+
+    /// Each whole, matched response reads on its own, in FULFILLED, UNANSWERED and NO_ANSWER
+    /// alike; not past the responses read, not one that did not match, not in FAULTED, not with
+    /// another request's results account.
+    #[test]
+    fn a_response_reads_on_its_own_when_whole_and_matched() {
+        use super::request::*;
+        use super::response;
+        let addr = [3u8; 32];
+        let (d, r) = batch(4, FULFILLED, 4, &[], &addr);
+        for i in 0..4 {
+            let x = response(&d, &addr, &r, i).unwrap();
+            assert_eq!((x.index as usize, x.date_unix, x.slot, x.n_queries()), (i, 1_000 + i as u64, 9, 2));
+            for k in 0..2 {
+                assert_eq!(x.value(k).unwrap().value, &[b'r', b'0' + i as u8, b'0' + k as u8], "response {i} query {k}");
+            }
+            assert_eq!(x.value(2), None);
+        }
+        assert_eq!(response(&d, &addr, &r, 4), None, "past the list");
+        assert_eq!(response(&d, &[4; 32], &r, 1), None, "another request's results");
+        assert_eq!(response(&d, &addr, &r[..r.len() - 1], 1), None, "a short results account");
+        // A 429 at response 2: the others stand.
+        let (d, r) = batch(4, UNANSWERED, 4, &[2], &addr);
+        assert!(response(&d, &addr, &r, 1).is_some() && response(&d, &addr, &r, 3).is_some());
+        assert_eq!(response(&d, &addr, &r, 2), None);
+        // Two whole of four, then the stream ended: entries 0 and 1.
+        let (d, r) = batch(4, NO_ANSWER, 2, &[], &addr);
+        assert!(response(&d, &addr, &r, 0).is_some() && response(&d, &addr, &r, 1).is_some());
+        assert_eq!(response(&d, &addr, &r, 2), None);
+        for state in [FAULTED, EXPIRED, RELEASED, OPEN] {
+            let (d, r) = batch(4, state, 4, &[], &addr);
+            assert_eq!(response(&d, &addr, &r, 0), None, "state {state}");
+        }
+        // One request: no results account, and response 0 is the head's.
+        let (d, _) = batch(1, FULFILLED, 1, &[], &addr);
+        assert_eq!(response(&d, &addr, &[], 0).unwrap().value(1).unwrap().value, b"r01");
+    }
+
+    /// A template list: one encoding is its own digest; several are the list digest of theirs; a
+    /// list that is cut, has trailing bytes or holds a request longer than one record is none.
+    #[test]
+    fn a_template_list_digests_as_the_list_of_its_requests() {
+        use super::request::*;
+        use crate::test_hash::H;
+        use pqtlsn_wire::digest::{requests_digest, template_digest};
+        let one = |t: &[u8]| [&(t.len() as u32).to_be_bytes()[..], t, &0u32.to_be_bytes()].concat();
+        let (a, b) = (one(b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n"), one(b"GET /b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"));
+        assert_eq!(list_digest(&H, &a), Some((template_digest(&H, &a), 1)));
+        let ab = [a.clone(), b.clone()].concat();
+        let want = requests_digest(&H, &[template_digest(&H, &a), template_digest(&H, &b)]).unwrap();
+        assert_eq!(list_digest(&H, &ab), Some((want, 2)));
+        assert_eq!(template_text(split_template(&ab).unwrap().1), &b[4..b.len() - 4]);
+        assert_eq!(list_digest(&H, &ab[..ab.len() - 1]), None, "cut");
+        assert_eq!(list_digest(&H, &[ab.as_slice(), &[0]].concat()), None, "trailing byte");
+        assert_eq!(list_digest(&H, &[]), None, "empty");
+        assert_eq!(list_digest(&H, &a.repeat(MAX_REQUESTS)).map(|x| x.1), Some(MAX_REQUESTS));
+        assert_eq!(list_digest(&H, &a.repeat(MAX_REQUESTS + 1)), None, "more than the most");
+        let long = one(&std::vec![b'x'; pqtlsn_wire::records::MAX_REQUEST_RECORD + 1]);
+        assert_eq!(list_digest(&H, &long), None, "longer than one record");
+        // With private ranges (a self request's encoding): skipped as the encoding says.
+        let holes = [&4u32.to_be_bytes()[..], b"abcd", &1u32.to_be_bytes(), &0u32.to_be_bytes(), &2u32.to_be_bytes()].concat();
+        assert_eq!(split_template(&holes), Some((&holes[..], &[][..])));
+        let mut seeds = [results_seed(&[0xab; 32]), template_seed(&[0xab; 32]), buffer_seed(&[0xab; 32])];
+        seeds.sort();
+        assert!(seeds.windows(2).all(|w| w[0] != w[1]) && results_seed(&[0xab; 32])[0] == b'r');
     }
 
     #[test]

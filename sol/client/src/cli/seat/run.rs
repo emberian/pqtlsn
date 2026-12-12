@@ -83,7 +83,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     };
     // The seat account, checked before anything is served: a mismatch is the operator's to fix
     // now, not every prover's to be refused by.
-    check_account(&ctx, &name, &seat, &owner, &release_key.public_key(), &identity.public_key())?;
+    check_account(&ctx, &name, &seat, &owner, &*release_key, &identity.public_key())?;
     let log = log_of(&serve)?;
     let mint_builder = (ctx.mint()?, ctx.builder()?);
     let releaser = Arc::new(TxReleaser::new(ctx.chain.clone(), payer.clone(), mint_builder.0, mint_builder.1, seat, log.clone()));
@@ -174,15 +174,16 @@ fn signer_keys(name: &str, _: &daemon::Identity) -> Res<(Arc<dyn pqtlsn_mpc::ide
 }
 
 /// The seat account at `seat` is a live seat of the profile's program, owned by `owner`, pinning
-/// release key `pk` and naming link key `link`.
-fn check_account(ctx: &Ctx, name: &str, seat: &[u8; 32], owner: &[u8; 32], pk: &[u8; 40], link: &[u8]) -> Res<()> {
+/// release key `key` (its public key, at its height) and naming link key `link`.
+fn check_account(ctx: &Ctx, name: &str, seat: &[u8; 32], owner: &[u8; 32], key: &dyn ReleaseKey, link: &[u8]) -> Res<()> {
     let d = ctx.chain.owned("seat", seat, &ctx.base())?;
-    if d.get(..8) == Some(&st::CLOSED_MAGIC[..]) {
-        return Err(format!("seat {} (\"{name}\") is closed", b58(seat)));
-    }
-    if d.len() != st::LEN || d[..8] != st::MAGIC {
+    let Some(height) = st::height_of(&d) else {
         return Err(format!("{} (\"{name}\") is not a seat account", b58(seat)));
+    };
+    if height != key.height() {
+        return Err(format!("seat {} has keys of height {height}, this seat's key has {}: these are not its keys", b58(seat), key.height()));
     }
+    let pk = key.public_key();
     if d[st::OWNER..st::OWNER + 32] != owner[..] {
         return Err(format!(
             "seat {} is owned by {}, not by this profile's keypair {}: its releases and fees are its owner's",

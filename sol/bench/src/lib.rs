@@ -4,14 +4,16 @@
 
 #[cfg(target_os = "solana")]
 mod probe {
-    use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
+    use pinocchio::cpi::{Seed, Signer};
+    use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult, Resize};
+    use pinocchio_system::instructions::CreateAccount;
     use pqtlsn_sbf_crypto::{chacha20, hkdf, poly1305::Poly1305, record::RecordOpen};
     use pqtlsn_sol_extract::{Extractor, Query};
     use pqtlsn_sol_program::chain::{SolKeccak, SolSha};
     use pqtlsn_wire::records::RecordStream;
 
     pinocchio::no_allocator!();
-    pinocchio::program_entrypoint!(process, 1);
+    pinocchio::program_entrypoint!(process, 3);
 
     pub const CHACHA: u8 = 0;
     pub const POLY: u8 = 1;
@@ -37,8 +39,15 @@ mod probe {
     pub const MUL256_U32: u8 = 14;
     /// The same in 64-bit limbs with u128 products (what `p256`'s fiat-crypto field does).
     pub const MUL256_U64: u8 = 15;
+    /// Not a cost probe: the largest account this program creates in one instruction. Accounts
+    /// `[payer s w, target w, system]`; creates `target`, the PDA of `["probe", n (u16, LE)]`,
+    /// owned by this program, of `n` bytes, by a `CreateAccount` it invokes and signs for.
+    pub const CREATE: u8 = 16;
+    /// Not a cost probe: the most an account of this program grows in one instruction. Accounts
+    /// `[target w]` (this program's, funded beforehand); its data grows by `n` bytes.
+    pub const GROW: u8 = 17;
 
-    pub fn process(_id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    pub fn process(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let bad = || ProgramError::InvalidInstructionData;
         let op = *d.first().ok_or_else(bad)?;
         let n = u16::from_le_bytes([*d.get(1).ok_or_else(bad)?, *d.get(2).ok_or_else(bad)?]) as usize;
@@ -93,7 +102,7 @@ mod probe {
             }
             HKDF => {
                 for _ in 0..n {
-                    let (k, iv) = hkdf::traffic_key_iv(&SolSha, &[4; 32]);
+                    let (k, iv) = hkdf::traffic_key_iv::<_, 32>(&SolSha, &[4; 32]);
                     sink ^= k[0] ^ iv[0];
                 }
             }
@@ -179,6 +188,21 @@ mod probe {
                     }
                 }
                 sink ^= x[0] as u8;
+            }
+            CREATE => {
+                let [payer, target, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+                let len = (n as u16).to_le_bytes();
+                let (addr, bump) = Address::find_program_address(&[b"probe", &len], id);
+                if target.address() != &addr {
+                    return Err(ProgramError::InvalidSeeds);
+                }
+                let b = [bump];
+                let seeds = [Seed::from(b"probe"), Seed::from(&len), Seed::from(&b)];
+                CreateAccount::with_minimum_balance(payer, target, n as u64, id, None)?.invoke_signed(&[Signer::from(&seeds)])?;
+            }
+            GROW => {
+                let [target] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+                target.resize(target.data_len() + n)?;
             }
             _ => return Err(bad()),
         }

@@ -850,3 +850,78 @@ fn a_list_query_is_canonical_and_only_a_list_has_each() {
     b[8 + 4] = 1; // SEG_EACH's seg_index must be 0
     assert_eq!(Query::decode(&b), Err(Error::InvalidQuery));
 }
+
+// ------------------------------------------------------------------ the message splitter
+
+/// Every case above, run again with the splitter beside the extractor (`common::split_check`, which
+/// every `run` makes): wherever the extractor reaches the end of a message the splitter ends it at
+/// the same byte, wherever the extractor's framing refuses a byte the splitter refuses it with the
+/// same code, the splitter refuses no byte before the extractor did, and where the extractor
+/// refused the content the splitter framed on to a message `pqtlsn_tls::http` calls whole. The
+/// tally says how many cases took each path, so a path no case reaches shows here.
+#[test]
+fn the_splitter_agrees_with_the_extractor_on_single_messages() {
+    let cases: &[fn()] = &[
+        control_extracts_number_and_lengths,
+        status_must_be_200,
+        informational_before_200_is_refused_not_skipped,
+        version_must_be_http11,
+        status_line_shape,
+        reason_is_vchar_sp_htab,
+        bare_lf_refused,
+        bare_cr_refused,
+        obs_fold_refused,
+        header_name_is_a_token,
+        header_value_has_no_ctl,
+        line_length_cap,
+        header_count_cap,
+        content_length_is_digits,
+        duplicate_content_length_refused_even_if_equal,
+        content_length_with_transfer_encoding_refused,
+        transfer_encoding_exactly_chunked,
+        duplicate_transfer_encoding_refused,
+        content_encoding_only_identity,
+        content_type_required_once_and_matching,
+        date_parsed_when_present,
+        date_required,
+        date_must_be_imf_fixdate,
+        duplicate_date_refused,
+        close_delimited_refused,
+        trailing_bytes_refused,
+        truncation_refused_at_every_cut,
+        chunk_extensions_refused,
+        trailers_refused,
+        chunk_size_syntax,
+        chunk_data_must_end_in_crlf,
+        body_size_cap,
+        numbers_follow_rfc8259,
+        literals_exact,
+        structure_commas_and_colons,
+        body_must_hold_one_complete_value,
+        string_escapes,
+        surrogates_must_pair,
+        raw_control_chars_in_strings_refused,
+        string_content_is_utf8,
+        depth_limit,
+        escaped_key_on_path_refused,
+        duplicate_key_on_path_refused,
+        keys_compare_bytewise,
+        array_index_segments,
+        root_scalar_target,
+        target_must_be_scalar,
+        target_type_must_match,
+        target_length_cap,
+        target_must_be_found,
+        whole_body_validated_after_target,
+        byte_range_extraction,
+        a_list_names_each_present_target_and_absent_ones_add_nothing,
+        a_list_refuses_a_short_array_another_type_a_container_and_more_than_it_holds,
+    ];
+    TALLY.with(|t| t.set(SplitTally::default()));
+    for case in cases {
+        case();
+    }
+    let t = TALLY.with(|t| t.get());
+    eprintln!("{t:?}");
+    assert!(t.same_end > 100 && t.same_refusal > 50 && t.framed_past_content > 20 && t.both_mid_message > 100 && t.trailing >= 3, "{t:?}");
+}

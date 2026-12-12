@@ -2,9 +2,10 @@
 //!
 //! Party A proposes (`propose`, its stake deposited), party B reads every term and accepts
 //! (`show`, `accept --terms-hash`, its stake deposited); anyone then asks a seat the bet's question
-//! and submits the answer as evidence (`ask`, or `submit` for a request answered elsewhere); after
-//! the window anyone settles (`settle`) and closes (`close`). A party may concede at any time; an
-//! unaccepted bet is cancelled after its accept deadline.
+//! and submits the answer as evidence (`ask`, the `Submit` riding in the transaction that settles
+//! and closes its request; or `submit` for a request answered elsewhere); after the window anyone
+//! settles, which closes the bet in the same transaction (`settle`). A party may concede at any
+//! time, which closes it too; an unaccepted bet is cancelled after its accept deadline.
 //!
 //! A bet stores its request template's digest, not the request: `show` and `accept` name the
 //! request (method and URL) only when they can check it, from `--url` (and its `--header`s and
@@ -38,14 +39,15 @@ pub enum Cmd {
     Ask(AskArgs),
     /// Submit a FULFILLED request (answered elsewhere) as evidence.
     Submit(SubmitArgs),
-    /// Concede: both stakes go to the other party now.
+    /// Concede: both stakes go to the other party now, and the bet closes (its rent to A).
     Concede(BetArg),
     /// Settle a bet whose window is over (or which expired with no evidence): the settlement table
-    /// decides, and the stakes are paid.
+    /// decides, the stakes are paid, and the bet closes in the same transaction (its rent to A).
     Settle(BetArg),
     /// Cancel a bet B did not accept by its deadline: A's stake back.
     Cancel(BetArg),
-    /// Close a settled or refunded bet: its rent back to A.
+    /// Close a bet settled or refunded but left open (by a client that settled it alone): its rent
+    /// back to A.
     Close(BetArg),
 }
 
@@ -247,7 +249,7 @@ impl<'a> Escrow<'a> {
 
     fn bet(&self, bet: &Address) -> Res<Vec<u8>> {
         let d = self.ctx.chain.owned("bet", bet, &self.ix.program)?;
-        if d.len() != B::LEN || d[..8] != B::MAGIC {
+        if Bet::read(&d).is_none() {
             return Err(format!("{} is an account of the escrow program, not a bet", b58(bet)));
         }
         Ok(d)
@@ -265,7 +267,7 @@ impl<'a> Escrow<'a> {
     fn seat_owner(&self, name: &str) -> Res<(Address, Address)> {
         let (s, _) = self.ctx.seat(name)?;
         let d = self.ctx.chain.owned("seat", &s, &self.ctx.base())?;
-        if d.len() != st::LEN || d[..8] != st::MAGIC {
+        if st::height_of(&d).is_none() {
             return Err(format!("seat {} is an account of the base program but not a seat", b58(&s)));
         }
         Ok((s, d[st::OWNER..st::OWNER + 32].try_into().expect("32")))
@@ -365,7 +367,7 @@ impl<'a> Escrow<'a> {
         self.print(&bet, &d, &a.url, out)?;
         let named = self.request_of(&d, &a.url)?;
         let want = pqtlsn_crypto::parse_hex_array::<32>(&a.terms_hash).ok_or("--terms-hash: 32 bytes of hex")?;
-        let k = Bet(&d);
+        let k = Bet::read(&d).ok_or("not a bet")?;
         if k.key(B::TERMS_HASH) != want {
             return Err(format!(
                 "the bet's terms hash is {}, not the {} you read: read the terms again (`escrow show`)",
@@ -394,7 +396,7 @@ impl<'a> Escrow<'a> {
     fn ask(&self, a: &AskArgs, out: &mut Out) -> Res<()> {
         let bet = addr("bet", &a.bet)?;
         let d = self.bet(&bet)?;
-        let k = Bet(&d);
+        let k = Bet::read(&d).ok_or("not a bet")?;
         if d[B::QUERY_INDEX] != 0 {
             return Err("the bet's question is query #1 or later of a request: ask it with `pqtlsn-sol request create`".into());
         }
@@ -415,20 +417,21 @@ impl<'a> Escrow<'a> {
             return Err("the bet names its request only by a template digest: pass --url (with its --header and --data)".into());
         };
         // A bet of several keys: the one its server presents now.
-        let keys: Vec<[u8; 32]> = (0..usize::from(d[B::N_KEYS]).min(pqtlsn_escrow::MAX_KEYS)).map(|i| k.key(B::KEYS + 32 * i)).collect();
+        let keys: Vec<[u8; 32]> = k.keys().chunks_exact(32).map(|x| x.try_into().expect("32")).collect();
         let mut request = pqtlsn_cli::notarize::Request::get(&url)?;
         let pinned = if d[B::NAME_ONLY] == 0 { Some(answer::presented_key(self.ctx, &request.url, &keys)?) } else { None };
         request.headers = headers;
         request.data = data;
-        let check = answer::keeper_check(self.ctx, &request, out)?;
+        let probe = answer::keeper_probe(self.ctx, std::slice::from_ref(&request), out)?;
         let q = Question {
-            request,
+            requests: vec![request],
             query: k.query().to_vec(),
             seats: vec![seat],
             pool: None,
             seat_fee: None,
             deadline_slots: None,
-            check: Some(check),
+            limits: Some(probe.limits()),
+            check: Some(probe.check()),
             spki_sha256: pinned,
             template: Some(k.key(B::TEMPLATE)),
         };
@@ -439,14 +442,20 @@ impl<'a> Escrow<'a> {
         }
         out.set("request", b58(&request));
         let ans = answer::answer_with(self.ctx, &request, &q, None, a.engine.engine(), out);
-        let submitted = match &ans {
-            Ok(x) if x.state == rq::FULFILLED => self.submit(&bet, &request, out),
-            Ok(x) => Err(format!("request {} concluded {}: nothing to submit", b58(&request), x.state_name)),
-            Err(e) => Err(e.clone()),
+        // The answer is submitted in the transaction that settles and closes the request (the seat
+        // paid, the rent back: a request left over was the survey's J6). That transaction is
+        // simulated first, so a refused `Submit` lands nothing; the request is then finished alone,
+        // whatever became of it.
+        let me = self.ctx.keypair()?.address();
+        let submit = [self.ix.submit(me, bet, request, seat)];
+        let (submitted, finished) = match &ans {
+            Ok(x) if x.state == rq::FULFILLED => match crate::finish::finish_with(self.ctx, &request, ("escrow_submit", &submit), out) {
+                Ok(ls) => (Ok(()), Ok(ls)),
+                Err(e) => (Err(e), crate::finish::finish(self.ctx, &request, out)),
+            },
+            Ok(x) => (Err(format!("request {} concluded {}: nothing to submit", b58(&request), x.state_name)), crate::finish::finish(self.ctx, &request, out)),
+            Err(e) => (Err(e.clone()), crate::finish::finish(self.ctx, &request, out)),
         };
-        // The request is settled and closed whatever became of it: the seat is paid and the rent
-        // comes back (a request left over was the survey's J6).
-        let finished = crate::finish::finish(self.ctx, &request, out);
         if let Ok(ls) = &finished {
             for l in ls {
                 out.push("transactions", l.json());
@@ -466,7 +475,7 @@ impl<'a> Escrow<'a> {
 
     fn concede(&self, bet: &Address, out: &mut Out) -> Res<()> {
         let d = self.bet(bet)?;
-        let k = Bet(&d);
+        let k = Bet::read(&d).ok_or("not a bet")?;
         let me = self.ctx.keypair()?.address();
         let winner = if me == k.key(B::PARTY_A) {
             k.key(B::PARTY_B)
@@ -476,15 +485,21 @@ impl<'a> Escrow<'a> {
             return Err(format!("you ({}) are neither party of the bet", b58(&me)));
         };
         let (wt, create) = self.ctx.token_to("winner", &winner, &me, out)?;
+        let pa = k.key(B::PARTY_A);
+        let (at, create_a) = if pa == winner { (wt, None) } else { self.ctx.token_to("party A", &pa, &me, out)? };
         self.ctx.confirm(&format!("Concede: both stakes ({} DREGG) to {}?", dregg(k.u64(B::STAKE_A) + k.u64(B::STAKE_B)), b58(&winner)))?;
-        let ixs: Vec<_> = create.into_iter().chain([self.ix.concede(me, *bet, wt)]).collect();
-        self.send("escrow_concede", &ixs, out)?;
-        self.print(bet, &self.bet(bet)?, &UrlArgs::default(), out)
+        // Conceded and closed in one transaction: the bet's and its vault's rent back to A at once.
+        let ixs: Vec<_> = create.into_iter().chain(create_a).chain([self.ix.concede(me, *bet, wt), self.ix.close(me, *bet, at, pa)]).collect();
+        self.send("escrow_concede+close", &ixs, out)?;
+        out.line(format!("bet {} conceded: both stakes to {}; closed, its rent to A", b58(bet), b58(&winner)));
+        out.set("bet", b58(bet));
+        out.set("state", "CLOSED");
+        Ok(())
     }
 
     fn settle(&self, bet: &Address, out: &mut Out) -> Res<()> {
         let d = self.bet(bet)?;
-        let k = Bet(&d);
+        let k = Bet::read(&d).ok_or("not a bet")?;
         let (slot, _) = self.ctx.chain.clock()?;
         if !pqtlsn_escrow::settleable(&d, slot) {
             return Err(match k.state() {
@@ -496,14 +511,25 @@ impl<'a> Escrow<'a> {
         let me = self.ctx.keypair()?.address();
         let (at, ca) = self.ctx.token_to("party A", &k.key(B::PARTY_A), &me, out)?;
         let (bt, cb) = self.ctx.token_to("party B", &k.key(B::PARTY_B), &me, out)?;
-        let ixs: Vec<_> = ca.into_iter().chain(cb).chain([self.ix.settle(me, *bet, at, bt)]).collect();
-        self.send("escrow_settle", &ixs, out)?;
-        self.print(bet, &self.bet(bet)?, &UrlArgs::default(), out)
+        // Settled and closed in one transaction: the bet's and its vault's rent back to A at once.
+        let ixs: Vec<_> = ca.into_iter().chain(cb).chain(self.ix.settle_and_close(me, *bet, at, bt, k.key(B::PARTY_A))).collect();
+        let o = pqtlsn_escrow::outcome(k.for_a(), k.for_b(), d[B::N_ATT_A], d[B::N_ATT_B], d[B::Q]);
+        self.send("escrow_settle+close", &ixs, out)?;
+        let winner = match o.winner {
+            pqtlsn_escrow::Winner::A => "A",
+            pqtlsn_escrow::Winner::B => "B",
+            pqtlsn_escrow::Winner::Refund => "refund",
+        };
+        out.line(format!("bet {} settled by row {}: {winner}; closed, its rent to A", b58(bet), o.row));
+        out.set("bet", b58(bet));
+        out.set("settled", json!({"row": o.row, "winner": winner}));
+        out.set("state", "CLOSED");
+        Ok(())
     }
 
     fn close(&self, bet: &Address, cancel: bool, out: &mut Out) -> Res<()> {
         let d = self.bet(bet)?;
-        let k = Bet(&d);
+        let k = Bet::read(&d).ok_or("not a bet")?;
         let pa = k.key(B::PARTY_A);
         let me = self.ctx.keypair()?.address();
         if cancel {
@@ -530,7 +556,7 @@ impl<'a> Escrow<'a> {
     /// headers and body), else from a feeds topic of the same question (which holds the template's
     /// bytes, a GET only). `None` if neither names it; an error if `--url` names another request.
     fn request_of(&self, d: &[u8], u: &UrlArgs) -> Res<Option<Asked>> {
-        let k = Bet(d);
+        let Some(k) = Bet::read(d) else { return Err("not a bet".into()) };
         let template = k.key(B::TEMPLATE);
         if let Some(url) = &u.url {
             let t = u.request.template(url)?;
@@ -556,7 +582,7 @@ impl<'a> Escrow<'a> {
     /// feeds program and the topic exists there with the bet's template.
     fn topic_template(&self, d: &[u8]) -> Res<Option<Vec<u8>>> {
         let Ok(feeds) = self.ctx.program(App::Feeds) else { return Ok(None) };
-        let k = Bet(d);
+        let Some(k) = Bet::read(d) else { return Ok(None) };
         let at = crate::pda(&[pqtlsn_feeds_read::layout::topic::SEED, &k.key(B::TOPIC_ID)], &feeds);
         let Some(acc) = self.ctx.chain.account(&at)? else { return Ok(None) };
         let Some(t) = crate::feeds::Topic::from_account(&acc.data).filter(|_| acc.owner == feeds) else { return Ok(None) };
@@ -566,7 +592,7 @@ impl<'a> Escrow<'a> {
     /// Print every term of the bet and where it stands.
     fn print(&self, bet: &Address, d: &[u8], u: &UrlArgs, out: &mut Out) -> Res<()> {
         let request = self.request_of(d, u)?;
-        print_bet(bet, d, request.as_ref(), out);
+        print_bet(bet, &Bet::read(d).ok_or("not a bet")?, request.as_ref(), out);
         Ok(())
     }
 }
@@ -580,8 +606,8 @@ struct Asked {
 
 /// A bet as a party reads it, prose and JSON; `request` when it was checked against the template
 /// digest.
-fn print_bet(bet: &Address, d: &[u8], request: Option<&Asked>, out: &mut Out) {
-    let k = Bet(d);
+fn print_bet(bet: &Address, k: &Bet<'_>, request: Option<&Asked>, out: &mut Out) {
+    let d = k.bytes();
     let st = state_name(k.state());
     let name = String::from_utf8_lossy(k.name()).into_owned();
     let template = hex(&k.key(B::TEMPLATE));
@@ -610,7 +636,7 @@ fn print_bet(bet: &Address, d: &[u8], request: Option<&Asked>, out: &mut Out) {
     out.line(format!("              {query}, query #{}", d[B::QUERY_INDEX]));
     let rule = rule_name(d[B::RULE]);
     out.line(format!("  rule        A wins if {} where strike = {strike:?}; else B", rule));
-    let keys: Vec<String> = (0..usize::from(d[B::N_KEYS]).min(pqtlsn_escrow::MAX_KEYS)).map(|j| hex(&k.key(B::KEYS + 32 * j))).collect();
+    let keys: Vec<String> = k.keys().chunks_exact(32).map(hex).collect();
     if d[B::NAME_ONLY] != 0 {
         out.line(format!("  server keys any key of {name} (name only)"));
     } else {
@@ -635,10 +661,10 @@ fn print_bet(bet: &Address, d: &[u8], request: Option<&Asked>, out: &mut Out) {
     ));
     let attested: Vec<Vec<String>> = [pqtlsn_escrow::Side::A, pqtlsn_escrow::Side::B]
         .iter()
-        .map(|s| k.attested(*s).chunks_exact(32).map(|x| b58(&<Address>::try_from(x).expect("32"))).collect())
+        .map(|s| k.attested(*s).chunks_exact(32).map(hex).collect())
         .collect();
     if attested.iter().any(|x| !x.is_empty()) {
-        out.line(format!("              attested neutral seats for A: {}; for B: {}", attested[0].join(" "), attested[1].join(" ")));
+        out.line(format!("              attested neutral machines (platform PPID hashes) for A: {}; for B: {}", attested[0].join(" "), attested[1].join(" ")));
     }
     out.set("neutral_measurements", measurements);
     out.set("neutral_provers", provers);
@@ -694,14 +720,12 @@ fn print_bet(bet: &Address, d: &[u8], request: Option<&Asked>, out: &mut Out) {
 
 /// Print the account at `address` if it is a bet (by its magic); false if not.
 pub fn describe(ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res<bool> {
-    if data.len() != B::LEN || data[..8] != B::MAGIC {
-        return Ok(false);
-    }
+    let Some(k) = Bet::read(data) else { return Ok(false) };
     let request = match Escrow::new(ctx) {
         Ok(e) => e.request_of(data, &UrlArgs::default()).ok().flatten(),
         Err(_) => None,
     };
-    print_bet(address, data, request.as_ref(), out);
+    print_bet(address, &k, request.as_ref(), out);
     Ok(true)
 }
 

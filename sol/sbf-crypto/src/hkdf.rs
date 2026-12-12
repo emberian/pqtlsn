@@ -44,11 +44,12 @@ pub fn expand_label<H: Sha256>(h: &H, secret: &[u8; 32], label: &[u8], context: 
     true
 }
 
-/// The TLS 1.3 `TLS_CHACHA20_POLY1305_SHA256` record key and IV of a traffic secret
-/// (RFC 8446 section 7.3).
+/// The TLS 1.3 record key and IV of a traffic secret under a SHA-256 suite (RFC 8446 section 7.3):
+/// a `K`-byte key, 32 for `TLS_CHACHA20_POLY1305_SHA256` and 16 for `TLS_AES_128_GCM_SHA256`.
 #[must_use]
-pub fn traffic_key_iv<H: Sha256>(h: &H, secret: &[u8; 32]) -> ([u8; 32], [u8; 12]) {
-    let mut key = [0u8; 32];
+pub fn traffic_key_iv<H: Sha256, const K: usize>(h: &H, secret: &[u8; 32]) -> ([u8; K], [u8; 12]) {
+    const { assert!(K <= 32) };
+    let mut key = [0u8; K];
     let mut iv = [0u8; 12];
     let ok = expand_label(h, secret, b"key", &[], &mut key) & expand_label(h, secret, b"iv", &[], &mut iv);
     debug_assert!(ok);

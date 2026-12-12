@@ -3,7 +3,7 @@ use pqtlsn_crypto::hex;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_wire::accept::{Accept, Floors};
 use pqtlsn_sol_wire::account::request as rq;
-use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
+use pqtlsn_sol_wire::attest::{appraisal as ap, INTEL_ROOT, MEASUREMENT_VERSION, TEE_TDX};
 
 const HOST: &[u8] = b"crates.io";
 const SRC: u8 = SOURCE_CRATES_IO;
@@ -83,75 +83,119 @@ const SPKI: [u8; 32] = [9; 32];
 const NOW: u64 = 1_796_930_728;
 /// The prover of every request here.
 const PROVER: [u8; 32] = [0x44; 32];
-/// The measurement the attested seats here run.
-const MEASURED: [u8; 32] = [0x6d; 32];
+/// The request account read.
+const REQ: [u8; 32] = [1; 32];
+/// The image the attested seats here run, and the platform they run it on.
+const IMAGE: [u8; 32] = [0x6d; 32];
+const PLATFORM: [u8; 32] = [0x7d; 32];
 
-/// What the terms of these tests accept: [`SEAT`] by address, [`MEASURED`] at evaluation 17 or
-/// later, `provers`.
+/// What the terms of these tests accept: [`SEAT`] by address, [`IMAGE`] on [`PLATFORM`] at
+/// evaluation 17 or later, `provers`.
 fn accept(provers: &[u8]) -> Accept<'_> {
-    Accept { seats: &SEAT, measurements: &MEASURED, floors: Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 0 }, provers }
+    Accept { seats: &SEAT, images: &IMAGE, platforms: &PLATFORM, floors: Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 0 }, provers }
 }
 
-/// The base program's attestation record of `seat`, under Intel's root, running `measurement`
-/// appraised at evaluation `eval`.
-fn record(seat: &[u8; 32], measurement: &[u8; 32], eval: u32) -> Vec<u8> {
-    let mut a = vec![0u8; at::LEN];
-    a[..8].copy_from_slice(&at::MAGIC);
-    a[at::SEAT..at::SEAT + 32].copy_from_slice(seat);
-    a[at::PLATFORM] = PLATFORM_TDX;
-    a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
-    a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(measurement);
-    a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
-    a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
-    a
+/// The machine (PPID hash) the attested seats here run on.
+const MACHINE: [u8; 32] = [0x9d; 32];
+
+/// The request `d` as `Commit` leaves it for a seat attested under Intel's root, running `image`
+/// on `platform` appraised at evaluation `eval`, on [`MACHINE`]: the appraisal copied into it.
+fn appraised(d: &[u8], image: &[u8; 32], platform: &[u8; 32], eval: u32) -> Vec<u8> {
+    let mut d = d.to_vec();
+    let a = &mut d[rq::APPRAISAL..rq::APPRAISAL + ap::LEN];
+    a[ap::PPID_HASH..ap::PPID_HASH + 32].copy_from_slice(&MACHINE);
+    a[ap::TEE] = TEE_TDX;
+    a[ap::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+    a[ap::IMAGE..ap::IMAGE + 32].copy_from_slice(image);
+    a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(platform);
+    a[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+    a[ap::TCB_EVAL..ap::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+    d
 }
 
 fn sid() -> [u8; 32] {
     pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap()
 }
 
-/// A FULFILLED request account as the sol-pqtlsn program leaves it, answering the queries with
-/// these values.
-fn fulfilled(krate: &[u8], num: &[u8], sum: &[u8], created: &[u8], yanked: &[u8], date: u64) -> Vec<u8> {
+type Vals<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+
+/// Where response `i`'s entry is in a request account of `N_QUERIES` queries.
+fn entry_at(i: usize) -> usize {
+    rq::HEAD_LEN + N_QUERIES * rq::QUERY_STRIDE + (N_QUERIES - 1) * rq::RESULT_ROW_LEN + i * rq::ENTRY_LEN
+}
+
+/// A request account concluded `state` as the sol-pqtlsn program leaves it, its list of the
+/// requests `names` (crate, version), and its results account at `REQ`: response `i` whole with
+/// `responses[i]` as its values and dated `date`, for each given; the list's digest in the head.
+fn concluded(state: u8, names: &[(&[u8], &[u8])], responses: &[Vals<'_>], date: u64) -> (Vec<u8>, Vec<u8>) {
     let q = queries(SRC).unwrap();
+    let n = names.len();
     let results = rq::HEAD_LEN + N_QUERIES * rq::QUERY_STRIDE;
-    let mut d = vec![0u8; results + (N_QUERIES - 1) * rq::RESULT_ROW_LEN];
+    let mut d = vec![0u8; entry_at(n)];
+    let mut r = vec![0u8; rq::results_len(n, N_QUERIES)];
+    if n > 1 {
+        r[..32].copy_from_slice(&REQ);
+    }
     d[..8].copy_from_slice(&rq::MAGIC);
-    d[rq::STATE] = rq::FULFILLED;
+    d[rq::STATE] = state;
     d[rq::N_QUERIES] = N_QUERIES as u8;
+    d[rq::N_REQUESTS] = n as u8;
+    d[rq::RESPONSES] = responses.len() as u8;
     d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
     d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&PROVER);
     d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid());
-    d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap());
+    let digests: Vec<[u8; 32]> = names.iter().map(|(c, v)| template_digest(&Keccak256, SRC, HOST, c, v).unwrap()).collect();
+    d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&pqtlsn_wire::digest::requests_digest(&Keccak256, &digests).unwrap());
     d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
     d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&42u64.to_le_bytes());
     for (k, qk) in q.iter().enumerate() {
         d[rq::QUERY + k * rq::QUERY_STRIDE..rq::QUERY + k * rq::QUERY_STRIDE + rq::QUERY_SIZE].copy_from_slice(qk);
     }
     d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(results as u32).to_le_bytes());
-    let vals: [(&[u8], u8); N_QUERIES] = [(krate, TYPE_STRING), (num, TYPE_STRING), (sum, TYPE_STRING), (created, TYPE_STRING), (yanked, TYPE_BOOL)];
-    d[rq::RESULT_KIND] = vals[0].1;
-    d[rq::RESULT_LEN] = vals[0].0.len() as u8;
-    d[rq::RESULT_VALUE..rq::RESULT_VALUE + vals[0].0.len()].copy_from_slice(vals[0].0);
-    for (k, (v, kind)) in vals.iter().enumerate().skip(1) {
-        let at = results + (k - 1) * rq::RESULT_ROW_LEN;
-        d[at + 4] = *kind;
-        d[at + 5] = v.len() as u8;
-        d[at + 8..at + 8 + v.len()].copy_from_slice(v);
+    for (i, &(krate, num, sum, created, yanked)) in responses.iter().enumerate() {
+        let vals: [(&[u8], u8); N_QUERIES] = [(krate, TYPE_STRING), (num, TYPE_STRING), (sum, TYPE_STRING), (created, TYPE_STRING), (yanked, TYPE_BOOL)];
+        for (k, (v, kind)) in vals.iter().enumerate() {
+            let (b, at) = match (i, k) {
+                (0, 0) => {
+                    d[rq::RESULT_KIND] = *kind;
+                    d[rq::RESULT_LEN] = v.len() as u8;
+                    d[rq::RESULT_VALUE..rq::RESULT_VALUE + v.len()].copy_from_slice(v);
+                    continue;
+                }
+                (0, k) => (&mut d, results + (k - 1) * rq::RESULT_ROW_LEN),
+                (i, k) => (&mut r, rq::RESULTS_HEAD + ((i - 1) * N_QUERIES + k) * rq::RESULT_ROW_LEN),
+            };
+            b[at + 4] = *kind;
+            b[at + 5] = v.len() as u8;
+            b[at + 8..at + 8 + v.len()].copy_from_slice(v);
+        }
+        let e = entry_at(i);
+        d[e + rq::ENTRY_FLAGS] = rq::ENTRY_WHOLE;
+        d[e + rq::ENTRY_DATE..e + rq::ENTRY_DATE + 8].copy_from_slice(&date.to_le_bytes());
     }
-    d
+    (d, r)
+}
+
+/// A FULFILLED request of the one request for serde 1.0.215, answering the queries with these
+/// values.
+fn fulfilled(krate: &[u8], num: &[u8], sum: &[u8], created: &[u8], yanked: &[u8], date: u64) -> Vec<u8> {
+    concluded(rq::FULFILLED, &[(b"serde", b"1.0.215")], &[(krate, num, sum, created, yanked)], date).0
+}
+
+fn terms<'a>(ids: &'a [[u8; 32]], provers: &'a [u8], krate: &'a [u8], version: &'a [u8]) -> Terms<'a> {
+    let template = template_digest(&Keccak256, SRC, HOST, krate, version).unwrap();
+    Terms { source: SRC, server_ids: ids.as_flattened(), accept: accept(provers), root: INTEL_ROOT, template, krate, version }
 }
 
 fn read(d: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
-    read_as(d, None, &[], max_age)
+    read_as(d, &[], max_age)
 }
 
-/// [`read`] with the seat's record and a prover list.
-fn read_as(d: &[u8], rec: Option<&[u8]>, provers: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
+/// [`read`] with a prover list.
+fn read_as(d: &[u8], provers: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
     let ids = [sid()];
-    let template = template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap();
-    let t = Terms { source: SRC, server_ids: &ids, accept: accept(provers), root: INTEL_ROOT, template, krate: b"serde", version: b"1.0.215" };
-    reading_of(d, [1; 32], &t, rec, NOW, max_age)
+    let digests = [template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap()];
+    reading_of(&Keccak256, d, REQ, &terms(&ids, provers, b"serde", b"1.0.215"), &At { index: 0, digests: &digests, results: &[] }, NOW, max_age)
 }
 
 fn good() -> Vec<u8> {
@@ -167,30 +211,41 @@ fn a_reading_carries_the_values() {
     assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r));
 }
 
-/// A seat nobody listed is accepted by its record's measurement, kept with the reading; an
-/// unlisted measurement, an appraisal below the floors, a record of another seat or a request not
-/// released are not. A listed prover list refuses every other submitter.
+/// A seat nobody listed is accepted by the appraisal its answer was committed under, kept with the
+/// reading: a listed image on a listed platform over the floors. An unlisted image, a listed image
+/// on an unlisted platform, an appraisal below the floors or a request not released are not. A
+/// listed prover list refuses every other submitter.
 #[test]
-fn an_attested_seat_is_accepted_by_its_measurement_and_a_prover_list_by_the_submitter() {
+fn an_attested_seat_is_accepted_by_its_image_and_platform_and_a_prover_list_by_the_submitter() {
     let newcomer = [0x21; 32];
-    let mut d = good();
-    d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&newcomer);
-    d[rq::STATE] = rq::FULFILLED;
-    assert_eq!(read(&d, None), Err(refuse::SEAT), "neither listed nor attested");
-    let rec = record(&newcomer, &MEASURED, 17);
-    let r = read_as(&d, Some(&rec), &[], None).unwrap();
-    assert_eq!((r.seat, r.appraisal.map(|a| (a.measurement, a.tcb_eval))), (newcomer, Some((MEASURED, 17))));
-    assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r), "the appraisal is kept");
-    assert_eq!(read_as(&d, Some(&record(&newcomer, &[0x6e; 32], 17)), &[], None), Err(refuse::MEASUREMENT));
-    assert_eq!(read_as(&d, Some(&record(&newcomer, &MEASURED, 16)), &[], None), Err(refuse::FLOOR));
-    assert_eq!(read_as(&d, Some(&record(&[0x22; 32], &MEASURED, 17)), &[], None), Err(refuse::SEAT), "another seat's record");
-    // A listed seat with a record: accepted by address, its appraisal kept all the same.
-    let listed = read_as(&good(), Some(&record(&SEAT, &[0x6e; 32], 1)), &[], None).unwrap();
-    assert_eq!(listed.appraisal.map(|a| a.measurement), Some([0x6e; 32]));
+    let mut bare = good();
+    bare[rq::SEAT..rq::SEAT + 32].copy_from_slice(&newcomer);
+    bare[rq::STATE] = rq::FULFILLED;
+    assert_eq!(read(&bare, None), Err(refuse::SEAT), "neither listed nor attested");
+    let d = appraised(&bare, &IMAGE, &PLATFORM, 17);
+    let r = read(&d, None).unwrap();
+    assert_eq!(
+        (r.seat, r.appraisal.map(|a| (a.image, a.platform, a.tcb_eval, a.ppid_hash))),
+        (newcomer, Some((IMAGE, PLATFORM, 17, MACHINE)))
+    );
+    assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r), "the appraisal is kept, its machine with it");
+    // What an application counting readings counts: this seat's machine. Another identity on the
+    // same TDX host is the same machine; a listed seat stays its address.
+    let a = accept(&[]);
+    let twin = [0x23; 32];
+    assert_eq!(a.seat(&r.seat, r.appraisal.as_ref()), Ok(MACHINE));
+    assert_eq!(a.seat(&twin, r.appraisal.as_ref()), a.seat(&r.seat, r.appraisal.as_ref()), "two identities, one machine");
+    assert_eq!(read(&appraised(&bare, &[0x6e; 32], &PLATFORM, 17), None), Err(refuse::IMAGE), "an unlisted image");
+    assert_eq!(read(&appraised(&bare, &IMAGE, &[0x7e; 32], 17), None), Err(refuse::PLATFORM), "a listed image on an unlisted platform");
+    assert_eq!(read(&appraised(&bare, &PLATFORM, &IMAGE, 17), None), Err(refuse::IMAGE), "the lists are not one pool");
+    assert_eq!(read(&appraised(&bare, &IMAGE, &PLATFORM, 16), None), Err(refuse::FLOOR));
+    // A listed seat that was attested: accepted by address, its appraisal kept all the same.
+    let listed = read(&appraised(&good(), &[0x6e; 32], &[0x7e; 32], 1), None).unwrap();
+    assert_eq!(listed.appraisal.map(|a| (a.image, a.platform)), Some(([0x6e; 32], [0x7e; 32])));
     // Provers: the submitter must be listed.
-    assert!(read_as(&d, Some(&rec), &PROVER, None).is_ok());
-    assert_eq!(read_as(&d, Some(&rec), &[0x45; 32], None), Err(refuse::PROVER));
-    assert_eq!(read_as(&good(), None, &[0x45; 32], None), Err(refuse::PROVER), "a listed seat too");
+    assert!(read_as(&d, &PROVER, None).is_ok());
+    assert_eq!(read_as(&d, &[0x45; 32], None), Err(refuse::PROVER));
+    assert_eq!(read_as(&good(), &[0x45; 32], None), Err(refuse::PROVER), "a listed seat too");
 }
 
 #[test]
@@ -201,20 +256,23 @@ fn every_term_of_a_reading_is_checked() {
         f(&mut d);
         read(&d, Some(3600))
     };
-    assert_eq!(edit(&|d| d[rq::STATE] = rq::UNANSWERED), Err(refuse::NOT_FULFILLED));
-    assert_eq!(edit(&|d| d[..8].copy_from_slice(b"PQSLREQ8")), Err(refuse::NOT_FULFILLED));
+    assert_eq!(edit(&|d| d[rq::STATE] = rq::FAULTED), Err(refuse::NO_RESPONSE));
+    assert_eq!(edit(&|d| d[..8].copy_from_slice(b"PQSLREQ8")), Err(refuse::NO_RESPONSE));
+    assert_eq!(edit(&|d| d[entry_at(0) + rq::ENTRY_FLAGS] = 0), Err(refuse::NO_RESPONSE), "a response not read to its end");
+    assert_eq!(edit(&|d| d[rq::RESPONSES] = 0), Err(refuse::NO_RESPONSE));
     assert_eq!(edit(&|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
     assert_eq!(edit(&|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
     assert_eq!(edit(&|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE));
     assert_eq!(edit(&|d| d[rq::N_QUERIES] = 4), Err(refuse::QUERIES));
     assert_eq!(edit(&|d| d[rq::QUERY + 2 * rq::QUERY_STRIDE] ^= 1), Err(refuse::QUERIES), "another body limit on one query");
     assert_eq!(edit(&|d| d[rq::SEAT] ^= 1), Err(refuse::SEAT));
-    assert_eq!(edit(&|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0)), Err(refuse::DATE));
-    assert_eq!(edit(&|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(NOW + 61).to_le_bytes())), Err(refuse::DATE));
-    assert_eq!(edit(&|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(NOW - 3601).to_le_bytes())), Err(refuse::STALE));
+    let date = entry_at(0) + rq::ENTRY_DATE;
+    assert_eq!(edit(&|d| d[date..date + 8].fill(0)), Err(refuse::DATE));
+    assert_eq!(edit(&|d| d[date..date + 8].copy_from_slice(&(NOW + 61).to_le_bytes())), Err(refuse::DATE));
+    assert_eq!(edit(&|d| d[date..date + 8].copy_from_slice(&(NOW - 3601).to_le_bytes())), Err(refuse::STALE));
     // Contradict reads old readings: no age limit.
     let mut old = base.clone();
-    old[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(NOW - 1_000_000).to_le_bytes());
+    old[date..date + 8].copy_from_slice(&(NOW - 1_000_000).to_le_bytes());
     assert!(read(&old, None).is_ok());
     let v = |c: &[u8], num: &[u8], sum: &[u8], created: &[u8], y: &[u8]| read(&fulfilled(c, num, sum, created, y, NOW), None);
     assert_eq!(v(b"serde_json", b"1.0.215", SUM_A, CREATED, b"false"), Err(refuse::SUBJECT));
@@ -222,6 +280,50 @@ fn every_term_of_a_reading_is_checked() {
     assert_eq!(v(b"serde", b"1.0.215", &SUM_A[..62], CREATED, b"false"), Err(refuse::VALUE));
     assert_eq!(v(b"serde", b"1.0.215", SUM_A, b"yesterday", b"false"), Err(refuse::VALUE));
     assert_eq!(v(b"serde", b"1.0.215", SUM_A, CREATED, b"true").map(|r| r.yanked), Ok(true));
+}
+
+/// A batch: one session's list of three requests (ahash, serde, keccak) records serde from its
+/// own response, 1, read from the results account, whatever the list's other requests asked
+/// and however the request as a whole concluded (UNANSWERED by a later response). The digest at
+/// the index must be the artifact's template and the list must hash to the request's digest;
+/// the results account must be the request's; a response not read whole gives no reading. The
+/// control is the reading itself.
+#[test]
+fn a_batch_reading_is_its_own_response() {
+    let names: [(&[u8], &[u8]); 3] = [(b"ahash", b"0.8.11"), (b"serde", b"1.0.215"), (b"keccak", b"0.1.5")];
+    let digests: Vec<[u8; 32]> = names.iter().map(|(c, v)| template_digest(&Keccak256, SRC, HOST, c, v).unwrap()).collect();
+    let resp: [Vals<'_>; 2] = [(b"ahash", b"0.8.11", SUM_A, CREATED, b"false"), (b"serde", b"1.0.215", SUM_A, CREATED, b"true")];
+    let (d, r) = concluded(rq::UNANSWERED, &names, &resp, NOW - 5);
+    let ids = [sid()];
+    let t = terms(&ids, &[], b"serde", b"1.0.215");
+    let read = |d: &[u8], i: usize, digests: &[[u8; 32]], r: &[u8]| reading_of(&Keccak256, d, REQ, &t, &At { index: i, digests, results: r }, NOW, Some(3600));
+    let x = read(&d, 1, &digests, &r).expect("serde from response 1");
+    assert_eq!((x.yanked, x.date, x.request), (true, NOW - 5, REQ));
+    assert_eq!(read(&d, 0, &digests, &r), Err(refuse::TEMPLATE), "response 0 is ahash's request");
+    assert_eq!(read(&d, 2, &digests, &r), Err(refuse::NO_RESPONSE), "response 2 never came whole");
+    let mut swapped = digests.clone();
+    swapped.swap(0, 1);
+    assert_eq!(read(&d, 0, &swapped, &r), Err(refuse::TEMPLATE), "another order is another list");
+    assert_eq!(read(&d, 1, &digests[..2], &r), Err(refuse::TEMPLATE), "a shorter list");
+    let mut other = r.clone();
+    other[0] ^= 1;
+    assert_eq!(read(&d, 1, &digests, &other), Err(refuse::NO_RESPONSE), "another request's results account");
+    assert_eq!(read(&d, 1, &digests, &[]), Err(refuse::NO_RESPONSE), "no results account");
+    let mut cut = d.clone();
+    cut[entry_at(1) + rq::ENTRY_FLAGS] = 0;
+    assert_eq!(read(&cut, 1, &digests, &r), Err(refuse::NO_RESPONSE));
+}
+
+/// The response an instruction reads is `index, n` and `n` digests, `index < n <= 32`.
+#[test]
+fn an_instruction_names_a_response_of_a_list_of_one_to_thirty_two() {
+    let list = |index: u8, n: u8| [vec![index, n], vec![7u8; 32 * usize::from(n)], vec![9]].concat();
+    let l = list(2, 3);
+    let (i, d, rest) = at_of(&l).unwrap();
+    assert_eq!((i, d.len(), rest), (2, 3, &[9u8][..]));
+    assert!(at_of(&list(3, 3)).is_none() && at_of(&list(0, 0)).is_none() && at_of(&list(0, 33)).is_none());
+    assert!(at_of(&list(0, 32)).is_some());
+    assert!(at_of(&list(0, 2)[..2 + 63]).is_none(), "a digest cut short");
 }
 
 fn rd(created: u64, date: u64, sum: u8) -> Reading {
@@ -250,32 +352,80 @@ fn the_two_alarms() {
     assert_eq!(conflict(&rd(10, 1000, 1), &y), 0, "a yank is no contradiction");
 }
 
+fn yanked(mut r: Reading) -> Reading {
+    r.yanked = true;
+    r
+}
+
+/// `h` written into artifact `d`, grown first as [`History::need`] says (with a first alarm if
+/// `alarm`), as `Record` does.
+fn store(h: &History, d: &mut Vec<u8>, alarm: bool) {
+    let need = h.need(d, alarm).unwrap();
+    assert!(need >= d.len(), "an artifact never shrinks");
+    d.resize(need, 0);
+    h.write(d).unwrap();
+}
+
+/// The artifact's length as its head says, and the slots.
+fn slots(d: &[u8]) -> layout::artifact::Slots {
+    let s = layout::artifact::Slots::of(d).unwrap();
+    assert_eq!(s.len(12), d.len(), "the head says the length");
+    s
+}
+
 #[test]
 fn a_history_compares_with_the_first_and_keeps_the_latest_and_the_yank() {
+    use layout::artifact as A;
     let mut h = History::default();
+    let mut d = artifact();
     assert_eq!(h.take(&rd(10, 1000, 1)), None);
-    let mut y = rd(10, 2000, 1);
-    y.yanked = true;
+    store(&h, &mut d, false);
+    assert_eq!((d.len(), slots(&d)), (A::len(12), A::Slots::default()), "one reading: the first and the names, nothing else");
+    assert_eq!(History::read(&d).unwrap().latest, rd(10, 1000, 1), "the latest is the first");
+    let y = yanked(rd(10, 2000, 1));
     assert_eq!(h.take(&y), None);
+    store(&h, &mut d, false);
+    assert_eq!(slots(&d), A::Slots { latest: true, yank: A::YANK_LATEST, alarm: false }, "a yanked latest is marked, not copied");
+    assert_eq!(d.len(), A::len(12) + A::SLOT_LEN);
     assert_eq!(h.take(&rd(10, 1500, 1)), None, "an older unyanked reading arriving late");
     assert_eq!((h.latest.date, h.latest.yanked, h.first_yanked), (2000, true, Some(y)));
     assert_eq!(h.take(&rd(10, 3000, 2)), Some(ALARM_CHANGED));
     assert_eq!(h.count, 4);
-    let mut d = artifact(false, false);
-    assert_eq!(h.write(&mut d), None, "a first yanked reading needs its slot");
-    assert_eq!(h.need(&d, false), Some(layout::artifact::need(12, true, false)));
-    assert_eq!(h.need(&d, true), Some(layout::artifact::need(12, true, true)), "and a first alarm its slots too");
-    let mut d = artifact(true, false);
-    h.write(&mut d).unwrap();
-    assert_eq!(d[layout::artifact::YANKED], 0, "the latest reading is unyanked");
+    store(&h, &mut d, true);
+    raise(&mut d, ALARM_CHANGED, &h.first, &rd(10, 3000, 2), 9, &[3; 32]).unwrap();
+    assert_eq!(slots(&d), A::Slots { latest: true, yank: A::YANK_SLOT, alarm: true }, "a newer latest moves the yank to its own slot");
+    assert_eq!(d[A::YANKED], 0, "the latest reading is unyanked");
     assert_eq!(History::read(&d), Some(h));
+    assert_eq!(alarm(&d).map(|a| (a.0, a.2)), Some((ALARM_CHANGED, rd(10, 3000, 2))));
     assert_eq!(artifact_names(&d), Some((&b"serde"[..], &b"1.0.215"[..])));
 }
 
-/// A fresh artifact of serde 1.0.215 with the yank slot and the alarm's if asked.
-fn artifact(yank: bool, alarm: bool) -> Vec<u8> {
+#[test]
+fn a_yanked_first_reading_is_marked_and_a_kept_alarm_moves_after_the_slots_added_later() {
     use layout::artifact as A;
-    let mut d = vec![0u8; A::need(12, yank || alarm, alarm)];
+    let mut h = History::default();
+    let mut d = artifact();
+    h.take(&yanked(rd(10, 1000, 1)));
+    store(&h, &mut d, false);
+    assert_eq!((slots(&d), d.len()), (A::Slots { latest: false, yank: A::YANK_FIRST, alarm: false }, A::len(12)), "stored once, not three times");
+    assert_eq!(History::read(&d).unwrap().first_yanked, Some(yanked(rd(10, 1000, 1))));
+    // An alarm between two other readings (Contradict) before any second reading is recorded.
+    let need = History::read(&d).unwrap().need(&d, true).unwrap();
+    d.resize(need, 0);
+    raise(&mut d, ALARM_REPUBLISHED, &rd(1, 1, 1), &rd(2, 2, 2), 77, &[4; 32]).unwrap();
+    assert_eq!(slots(&d), A::Slots { latest: false, yank: A::YANK_FIRST, alarm: true });
+    // A second, later reading adds the latest slot before the alarm: the alarm moves.
+    h.take(&rd(10, 2000, 1));
+    store(&h, &mut d, false);
+    assert_eq!(slots(&d), A::Slots { latest: true, yank: A::YANK_FIRST, alarm: true });
+    assert_eq!(alarm(&d), Some((ALARM_REPUBLISHED, rd(1, 1, 1), rd(2, 2, 2), 77, [4; 32])));
+    assert_eq!(History::read(&d), Some(h));
+}
+
+/// A fresh artifact of serde 1.0.215, as `Track` leaves it.
+fn artifact() -> Vec<u8> {
+    use layout::artifact as A;
+    let mut d = vec![0u8; A::len(12)];
     d[..8].copy_from_slice(&A::MAGIC);
     d[A::CRATE_LEN] = 5;
     d[A::VERSION_LEN] = 7;
@@ -284,23 +434,23 @@ fn artifact(yank: bool, alarm: bool) -> Vec<u8> {
 }
 
 #[test]
-fn an_artifact_is_its_two_readings_and_names_until_a_yank_or_an_alarm() {
+fn an_artifact_read_once_is_its_first_reading_and_names() {
     use layout::artifact as A;
-    assert_eq!(A::len(12), 56 + 2 * Reading::LEN + 12, "530 bytes for serde 1.0.215");
-    assert!(A::valid_len(A::len(12), 12) && A::valid_len(A::len(12) + A::YANK_LEN, 12) && A::valid_len(A::len(12) + A::YANK_LEN + A::ALARM_LEN, 12));
-    assert!(!A::valid_len(A::len(12) + A::ALARM_LEN, 12), "the alarm's slots come after the yank's");
-    let mut h = History::default();
-    h.take(&rd(10, 1000, 1));
-    let d = artifact(false, false);
-    assert_eq!(h.need(&d, false), Some(A::len(12)), "an unyanked, unalarmed reading needs nothing more");
+    assert_eq!(A::len(12), 56 + Reading::LEN + 12, "331 bytes for serde 1.0.215");
+    let mut d = artifact();
+    d[A::FIRST_YANKED] = A::YANK_LATEST;
+    assert_eq!(A::Slots::of(&d), None, "a yank marked on a latest slot that does not exist");
+    d[A::FIRST_YANKED] = 4;
+    assert_eq!(A::Slots::of(&d), None, "a marker no artifact has");
 }
 
 #[test]
 fn the_alarm_keeps_the_first_and_counts_every_one() {
     use layout::artifact as A;
-    let mut short = artifact(true, false);
+    let mut short = artifact();
     assert_eq!(raise(&mut short, ALARM_CHANGED, &rd(1, 1, 1), &rd(1, 2, 2), 77, &[3; 32]), None, "no slot for it");
-    let mut d = artifact(true, true);
+    let mut d = artifact();
+    d.resize(A::len(12) + A::ALARM_LEN, 0);
     raise(&mut d, ALARM_CHANGED, &rd(1, 1, 1), &rd(1, 2, 2), 77, &[3; 32]).unwrap();
     raise(&mut d, ALARM_REPUBLISHED, &rd(4, 4, 4), &rd(5, 5, 5), 78, &[4; 32]).unwrap();
     assert_eq!(alarm(&d), Some((ALARM_CHANGED, rd(1, 1, 1), rd(1, 2, 2), 77, [3; 32])));
@@ -424,14 +574,14 @@ fn batch(d: &[u8], entries: usize) -> Result<Batch, u32> {
     let ids = [osv_sid()];
     let t = Terms {
         source: SOURCE_OSV,
-        server_ids: &ids,
+        server_ids: ids.as_flattened(),
         accept: accept(&[]),
         root: INTEL_ROOT,
         template: batch_digest(&BATCH),
         krate: b"",
         version: b"",
     };
-    batch_of(d, [1; 32], &t, None, NOW, entries)
+    batch_of(d, [1; 32], &t, NOW, entries)
 }
 
 /// The batch names an advisory for ahash and borsh's and none for the other three: those are
@@ -483,8 +633,29 @@ fn every_term_of_a_batch_reading_is_checked() {
     assert_eq!(edit(&|d| d[rq::RESULT_KIND] = TYPE_STRING), Err(refuse::VALUE));
     // A crates.io reading is not a batch, and the other way round.
     let ids = [osv_sid()];
-    let t = Terms { source: SRC, server_ids: &ids, accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], krate: b"", version: b"" };
-    assert_eq!(batch_of(&good(), [1; 32], &t, None, NOW, 5), Err(refuse::TERMS));
+    let t = Terms { source: SRC, server_ids: ids.as_flattened(), accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], krate: b"", version: b"" };
+    assert_eq!(batch_of(&good(), [1; 32], &t, NOW, 5), Err(refuse::TERMS));
     let t = Terms { source: SOURCE_OSV, ..t };
-    assert_eq!(reading_of(&good(), [1; 32], &t, None, NOW, None), Err(refuse::TERMS));
+    assert_eq!(reading_of(&Keccak256, &good(), REQ, &t, &At { index: 0, digests: &[[0; 32]], results: &[] }, NOW, None), Err(refuse::TERMS));
+}
+
+#[test]
+fn a_sentry_is_exactly_its_name_keys_and_lists() {
+    use layout::sentry as S;
+    let lists = accept(&[]);
+    let mut d = vec![0u8; S::len(HOST.len(), 1, lists.encoded_len())];
+    d[..8].copy_from_slice(&S::MAGIC);
+    d[S::N_KEYS] = 1;
+    d[S::NAME_LEN] = HOST.len() as u8;
+    d[S::NAME..S::NAME + HOST.len()].copy_from_slice(HOST);
+    d[S::server_ids_at(HOST.len())..S::spkis_at(HOST.len(), 1)].copy_from_slice(&sid());
+    d[S::spkis_at(HOST.len(), 1)..S::accept_at(HOST.len(), 1)].copy_from_slice(&SPKI);
+    lists.write(&mut d[S::accept_at(HOST.len(), 1)..]).unwrap();
+    assert_eq!(d.len(), 48 + 9 + 64 + 4 + 13 + 96, "234 bytes for crates.io, one key, a seat, an image and a platform");
+    let v = SentryView::new(&d).unwrap();
+    assert_eq!((v.name(), v.server_ids(), v.spkis(), v.accept()), (HOST, &sid()[..], &SPKI[..], lists));
+    assert!(SentryView::new(&[&d[..], &[0]].concat()).is_none(), "a byte after the lists");
+    assert!(SentryView::new(&d[..d.len() - 1]).is_none(), "a byte short");
+    d[S::N_KEYS] = 0;
+    assert!(SentryView::new(&d).is_none(), "no key");
 }

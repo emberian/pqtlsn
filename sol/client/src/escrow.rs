@@ -54,7 +54,8 @@ impl EscrowIx {
         self.close_like(2, payer, bet, a_token, party_a)
     }
 
-    /// `Submit` the reading `request`, served by `seat` (its attestation account is read beside it).
+    /// `Submit` the reading `request`, served by `seat` (its attestation account beside it, which the
+    /// program reads for a seat the bet does not list).
     #[must_use]
     pub fn submit(&self, payer: Address, bet: Address, request: Address, seat: Address) -> Instruction {
         let record = crate::attest::attestation_address(&self.base, &seat);
@@ -77,6 +78,14 @@ impl EscrowIx {
     #[must_use]
     pub fn close(&self, payer: Address, bet: Address, a_token: Address, party_a: Address) -> Instruction {
         self.close_like(6, payer, bet, a_token, party_a)
+    }
+
+    /// `Settle` and `Close` of `bet` in one transaction: the stakes paid and the rent of the bet and
+    /// its vault back to A at once. One legacy transaction carries both (ten accounts with the
+    /// compute budget's), with room for the parties' token accounts made beside them.
+    #[must_use]
+    pub fn settle_and_close(&self, payer: Address, bet: Address, a_token: Address, b_token: Address, party_a: Address) -> [Instruction; 2] {
+        [self.settle(payer, bet, a_token, b_token), self.close(payer, bet, a_token, party_a)]
     }
 }
 

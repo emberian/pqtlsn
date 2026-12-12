@@ -50,8 +50,10 @@ pub struct SettleArgs {
 
 #[derive(clap::Args)]
 pub struct CreateArgs {
-    /// The page: an https URL.
-    pub url: String,
+    /// The page: an https URL; or several on one server (up to 32), asked in one session one a
+    /// second, each answer read by the same queries; `@FILE` reads them from a file, one a line.
+    #[arg(required = true, value_name = "URL")]
+    pub urls: Vec<String>,
     #[command(flatten)]
     pub query: crate::question::QueryArgs,
     #[command(flatten)]
@@ -65,20 +67,23 @@ pub struct CreateArgs {
     #[arg(long)]
     pub pool: bool,
     /// The prover's fee, DREGG (a pool request; default the stock prover floor for this request:
-    /// 2,000, 2,900 under the check, plus 330 a started KiB of template).
+    /// 69, 80 under the check, plus 4.2 a started KiB of template, and the batch and response terms).
     #[arg(long, value_parser = crate::out::parse_dregg)]
     pub prover_fee: Option<u64>,
     /// The seat's fee, DREGG (default the highest floor among the listed seats for this request:
-    /// a seat's profile entry, else the stock 300, 430 under the check, plus 50 a started KiB of a
-    /// pool request's template).
+    /// a seat's profile entry, else the stock 67, 78 under the check, plus 4.2 a started KiB of a
+    /// pool request's template, and the batch and response terms).
     #[arg(long, value_parser = crate::out::parse_dregg)]
     pub seat_fee: Option<u64>,
-    /// Only this prover (a name in the profile's provers, or an address) may commit it.
-    #[arg(long)]
-    pub prover: Option<String>,
+    /// A prover that may commit it (a name in the profile's provers, or an address). Repeat for up
+    /// to 4: the first may commit at once, each other one once the first's window has passed
+    /// (`PROVER_WINDOW_SLOTS`, 619 slots from the request's opening); a prover not listed never. None: any
+    /// prover, at once.
+    #[arg(long = "prover")]
+    pub provers: Vec<String>,
     /// Slots until the request's deadline (default: three attempts, each a session, the seat's
-    /// commit window for a 16 KiB response and the release window: a request whose seat stays
-    /// silent reopens and is answered through the next).
+    /// commit window for the declared response limit and the release window: a request whose seat
+    /// stays silent reopens and is answered through the next).
     #[arg(long)]
     pub deadline_slots: Option<u64>,
     /// Pay the prover only when every query matched (a pool request).
@@ -176,20 +181,24 @@ pub fn seats(ctx: &Ctx, names: &[String]) -> Res<Vec<[u8; 32]>> {
 
 fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
     let seats = seats(ctx, &a.seats)?;
-    let prover = a.prover.as_deref().map(|p| ctx.prover(p)).transpose()?;
-    if !a.pool && (a.prover_fee.is_some() || prover.is_some() || a.pay_on_match) {
+    let provers = a.provers.iter().map(|p| ctx.prover(p)).collect::<Res<Vec<_>>>()?;
+    if !a.pool && (a.prover_fee.is_some() || !provers.is_empty() || a.pay_on_match) {
         return Err("--prover-fee, --prover and --pay-on-match are a pool request's terms: add --pool".into());
     }
-    let mut request = pqtlsn_cli::notarize::Request::get(&a.url)?;
-    request.headers.clone_from(&a.request.headers);
-    request.data = a.request.body()?;
+    if provers.len() > pqtlsn_sol_wire::account::request::MAX_PROVERS {
+        return Err(format!("--prover: at most {} provers", pqtlsn_sol_wire::account::request::MAX_PROVERS));
+    }
+    if let Some(p) = provers.iter().enumerate().find_map(|(i, p)| provers[..i].contains(p).then_some(p)) {
+        return Err(format!("--prover: {} is named twice", b58(p)));
+    }
     let q = crate::answer::Question {
-        request,
+        requests: a.request.requests(&a.urls, &[])?,
         query: a.query.query()?.encode().to_vec(),
-        pool: a.pool.then_some(crate::answer::Pool { prover_fee: a.prover_fee, prover, pay_on_match: a.pay_on_match }),
+        pool: a.pool.then(|| crate::answer::Pool { prover_fee: a.prover_fee, provers: provers.clone(), pay_on_match: a.pay_on_match }),
         seats: seats.clone(),
         seat_fee: a.seat_fee,
         deadline_slots: a.deadline_slots,
+        limits: None,
         check: a.check.map(Check::policy),
         spki_sha256: None,
         template: None,
@@ -198,10 +207,10 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
     // agreed that the response is published.
     q.template()?;
     // A seat this profile has no address for may be a tab, which dials one prover: of a pool
-    // request, the prover it names.
+    // request, its first listed prover.
     let tabs: Vec<String> = seats.iter().filter(|s| !crate::answer::has_way(ctx, s)).map(b58).collect();
     if !tabs.is_empty() {
-        match (a.pool, &prover) {
+        match (a.pool, provers.first()) {
             (true, None) => out.note(format!(
                 "seat {}: this profile has no address for it. If it is a seat in a browser tab, only the prover it dials can serve this request: name that prover (--prover), a pool prover with a public address",
                 tabs.join(", ")

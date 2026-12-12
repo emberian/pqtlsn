@@ -178,7 +178,8 @@ pub fn open_stage(cfg: &Config, tag: &str, handles: &[Handle], binding: &[u8]) -
 /// From the master secret: the client write key and IV (kept), `SATS_0 xor pad` as Shamir
 /// shares, one private output per seat, and [`crate::quorum::sats_commitment`] of `SATS_0` to
 /// every party (output index `seats`; under deferred release followed there by
-/// [`crate::quorum::pad_commitment`]). The transcript hash through the server `Finished` is every
+/// [`crate::quorum::pad_commitment`], under sealed release by
+/// [`pqtlsn_wire::digest::masked_commitment`] of the seat's release). The transcript hash through the server `Finished` is every
 /// party's input ([`transcript_input`]; the differ bits are output `seats + 1`), so the stage can
 /// be built before the hash exists.
 #[must_use]
@@ -235,7 +236,8 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
 }
 
 /// Bytes of the prover's inputs to the release ([`sats_release`]): its pad (the hash length),
-/// and under deferred release a 32-byte salt for the pad commitment.
+/// and under deferred release a 32-byte salt for the pad commitment (none under sealed release,
+/// which commits to the masked secret instead).
 #[must_use]
 pub(crate) fn prover_release_len(cfg: &Config) -> usize {
     let salt = if cfg.release == pqtlsn_wire::table::Release::Deferred { 32 } else { 0 };
@@ -243,13 +245,16 @@ pub(crate) fn prover_release_len(cfg: &Config) -> usize {
 }
 
 /// The part of a stage id that names the circuit [`sats_release`] builds for `cfg`: one seat
-/// (the masked secret) or Shamir shares, with or without the pad commitment.
+/// (the masked secret) or Shamir shares, with or without the pad commitment, or the masked
+/// secret with its commitment (sealed release).
 pub(crate) fn release_id_part(cfg: &Config) -> &'static [u8] {
-    match (cfg.mode.seats() == 1, cfg.release == pqtlsn_wire::table::Release::Deferred) {
-        (true, true) => b"deferred/pad-commit/one-seat-masked",
-        (true, false) => b"one-seat-masked",
-        (false, true) => b"deferred/pad-commit",
-        (false, false) => b"",
+    use pqtlsn_wire::table::Release;
+    match (cfg.mode.seats() == 1, cfg.release) {
+        (true, Release::Sealed) => b"sealed/masked-commit/one-seat-masked",
+        (true, Release::Deferred) => b"deferred/pad-commit/one-seat-masked",
+        (true, Release::Relayed) => b"one-seat-masked",
+        (false, Release::Deferred | Release::Sealed) => b"deferred/pad-commit",
+        (false, Release::Relayed) => b"",
     }
 }
 
@@ -273,6 +278,14 @@ pub(crate) fn release_id_part(cfg: &Config) -> &'static [u8] {
 /// shares combined, xor the pad. So no coalition of seats holds `SATS_0` before the response is
 /// fixed (a seat that did could seal records for an on-path party to inject), and a
 /// reconstruction that fails the SATS commitment is the seats' doing, never a wrong pad.
+///
+/// Under sealed release (one seat) output `seats` is followed instead by
+/// `Keccak-256("pqtlsn/masked" || masked)` of the seat's own output wires (`masked_commit_h32` /
+/// `masked_commit_h48`, `PqTlsn.Circuit.Release.maskedCommit_eval`), and the prover inputs no
+/// salt: the prover never posts its pad, so nothing would ever open a pad commitment, and the
+/// application checks the seat's release against this commitment. With the masked secret fixed by
+/// it, a pad opens the SATS commitment against it only if it is the prover's own, so whoever the
+/// prover hands its pad to checks it with no further commitment.
 pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitment: &[Bit]) -> Vec<Output> {
     use crate::xorand::Program;
     let n = cfg.computing();
@@ -280,8 +293,8 @@ pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitme
     let (seats, t) = (cfg.mode.seats(), cfg.mode.threshold());
     assert!(seats <= SHARE_POINTS, "Config::check refuses more than {SHARE_POINTS} seats");
     let pad = b.inputs(0, 8 * hl);
-    let deferred = cfg.release == pqtlsn_wire::table::Release::Deferred;
-    let pad_commit = deferred.then(|| {
+    let sealed = cfg.release == pqtlsn_wire::table::Release::Sealed;
+    let pad_commit = (cfg.release == pqtlsn_wire::table::Release::Deferred).then(|| {
         let mut x = pad.clone();
         x.extend(b.inputs(0, 256));
         let program = if hl == 32 { Program::PadCommitH32 } else { Program::PadCommitH48 };
@@ -294,6 +307,10 @@ pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitme
         let masked = program.prog().instantiate(b, &x);
         let mut public = commitment.to_vec();
         public.extend(pad_commit.into_iter().flatten());
+        if sealed {
+            let program = if hl == 32 { Program::MaskedCommitH32 } else { Program::MaskedCommitH48 };
+            public.extend(program.prog().instantiate(b, &masked));
+        }
         return vec![Output { bits: masked, to: vec![1] }, Output { bits: public, to: everyone(n) }];
     }
     // Every seat contributes to every coefficient: unknown unless all seats collude.
@@ -421,17 +438,18 @@ pub(super) fn record_stages(cfg: &Config, seq: u64, inner: &[u8], classes: &[Byt
 /// two-party deferred ChaCha20-Poly1305 session whose configuration asks for it, or a prepared
 /// one ([`BindAt::Message`]), which learns at its bind whether it does.
 pub(crate) fn may_check_response(cfg: &Config) -> bool {
-    cfg.release == pqtlsn_wire::table::Release::Deferred
+    cfg.release.deferred()
         && cfg.computing() == 2
         && cfg.suite == CipherSuite::ChaCha20Poly1305Sha256
         && (cfg.response_check != ResponseCheck::Off || cfg.bind == BindAt::Message)
 }
 
 /// Authenticated bits and AND triples a whole session consumes, with a margin: the exact gate
-/// count depends slightly on the public constants folded into the circuits. A session that may
-/// run the response check ([`may_check_response`]) includes it for a response of
-/// [`crate::respcheck::EXPECTED_RESPONSE`] (T3: its material made before the server answers); a
-/// response with more or longer records makes the rest on demand.
+/// count depends slightly on the public constants folded into the circuits. [`Config::requests`]
+/// request records of `max_request_len` bytes, at sequence numbers `0..requests`. A session that
+/// may run the response check ([`may_check_response`]) includes it for a response of
+/// [`crate::respcheck::EXPECTED_RESPONSE`] per request (T3: its material made before the server
+/// answers); a response with more or longer records makes the rest on demand.
 #[must_use]
 pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     if cfg.engine == Engine::Resumption {
@@ -440,7 +458,10 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     let n = cfg.computing();
     let hl = cfg.suite.hash().out_len();
     let mut stages = vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])];
-    stages.extend(record_stages(cfg, 0, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
+    let requests = usize::from(cfg.requests.max(1));
+    for seq in 0..requests {
+        stages.extend(record_stages(cfg, seq as u64, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
+    }
     let mut abits = 0usize;
     // A key update: the KeyUpdate record (one keystream block), its tag, and the derivation.
     if cfg.request_split != RequestSplit::Joint {
@@ -452,7 +473,8 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
         }
     }
     if may_check_response(cfg) {
-        let (check, products) = crate::respcheck::sizing(&crate::respcheck::EXPECTED_RESPONSE);
+        let expected: Vec<usize> = crate::respcheck::EXPECTED_RESPONSE.repeat(requests);
+        let (check, products) = crate::respcheck::sizing(&expected);
         stages.extend(check);
         abits += 130 * products;
     }
@@ -474,7 +496,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     }
     if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
         let poly_blocks = 2 + (cfg.max_request_len + 1).div_ceil(16);
-        abits += 130 * (poly_blocks - 1) + crate::reqtag::commit_abits(n, poly_blocks);
+        abits += requests * (130 * (poly_blocks - 1) + crate::reqtag::commit_abits(n, poly_blocks));
     }
     let triples = if asymmetric { 0 } else { triples + triples / 50 + 512 };
     (abits + abits / 50 + 1024, triples)

@@ -2,10 +2,11 @@
 //! `Record`, `Attest` and `PostSigned` apply it; so may any program that takes readings.
 //!
 //! The rule says what a reading is and whose: its seat (the request's), its prover (the request's
-//! submitter) and, for an attested seat, the appraisal its record names. It does not say whom to
+//! submitter) and, for an attested seat, the appraisal its answer was committed under (the
+//! request's copy). It does not say whom to
 //! believe: that is each account's own lists (a sponsorship's, a tally's, a reader's pins), all by
 //! `pqtlsn_sol_wire::accept`. A seat closed since does not undo its readings: a closed seat's
-//! releases were signed while it was live, and its attestation record (if any) never changes its TD.
+//! releases were signed while it was live, and the request keeps the appraisal `Commit` copied.
 
 use pqtlsn_sol_wire::accept::Appraisal;
 use pqtlsn_sol_wire::account::{self, request as rq};
@@ -38,7 +39,7 @@ pub struct Reading<'a> {
     pub seat: [u8; 32],
     /// Its prover: the request's `SUBMITTER`.
     pub submitter: [u8; 32],
-    /// The seat's appraisal, if its attestation record was given and checks
+    /// The appraisal the answer was committed under, if the seat was attested
     /// ([`Appraisal::of_answer`]).
     pub appraisal: Option<Appraisal>,
     pub kind: u8,
@@ -53,8 +54,8 @@ pub struct Reading<'a> {
 }
 
 /// Whether `request` (an account of `base_program`) is a reading of `terms` at chain time `now`,
-/// with `record` the base program's attestation account of the request's seat if it exists (the
-/// caller checked its address and owner), read under `root`; on refusal, the number of the check of
+/// the seat's appraisal the request's copy, read under `root` (`_record` is not read); on refusal, the
+/// number of the check of
 /// §0.1 that failed (1 to 10; 6 and 7 are retired: the seat is the request's, live or not).
 pub fn reading<'a, H: Keccak>(
     h: &H,
@@ -62,7 +63,7 @@ pub fn reading<'a, H: Keccak>(
     root: &[u8; 32],
     terms: &Terms<'_>,
     request: View<'a>,
-    record: Option<&[u8]>,
+    _record: Option<&[u8]>,
     now: i64,
 ) -> Result<Reading<'a>, u8> {
     let r = request.data;
@@ -108,7 +109,7 @@ pub fn reading<'a, H: Keccak>(
     Ok(Reading {
         seat: crate::arr(r, rq::SEAT).ok_or(1)?,
         submitter: crate::arr(r, rq::SUBMITTER).ok_or(1)?,
-        appraisal: record.and_then(|rec| Appraisal::of_answer(r, rec, root)),
+        appraisal: Appraisal::of_answer(r, root),
         kind: res.kind,
         value: res.value,
         date,

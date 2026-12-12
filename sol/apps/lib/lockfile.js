@@ -6,7 +6,7 @@
 // closure are checked against the Rust client (test/encode.test.mjs, fixtures from
 // sol/client/examples/apps_fixtures.rs).
 
-import { decode, owned, ascii, b58encode, hex, unhex, utf8, cat, key, le, uint, addressOrNone as addr } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, unhex, utf8, cat, key, le, uint, addressOrNone as addr, acceptWire, acceptOf } from "../explorer/codec.js";
 import { keccak256, sha256 } from "../explorer/crypto.js";
 import { readingOf } from "../explorer/sentry.js";
 import { meta, createAtaIx, SYSTEM, TOKEN_2022, UPGRADEABLE_LOADER } from "../solana.js";
@@ -395,8 +395,27 @@ export const digestStep = (prev, crate, version, checksum) =>
 /** The entries digest D the program computes as entries are posted. */
 export const entriesDigest = (entries) => entries.reduce((d, e) => digestStep(d, e.crate, e.version, e.checksum), new Uint8Array(32));
 export const heapLen = (entries) => entries.reduce((n, e) => n + utf8(e.crate).length + utf8(e.version).length, 0);
+/** The attestation's bytes for `lock` under terms `t` (`AttIx::account_len`): the head, an entry
+ *  per lock entry keeping `t.quorum` seats, the names, the lists exactly their length. */
+export const accountLen = (S, lock, t) => S.lockfile.attestation.len + lock.entries.length * (S.lockfile.entry.len + 32 * t.quorum) + heapLen(lock.entries) + acceptWire(t).length;
 
-/** `Post` data (after the tag), in batches of at most `maxBytes` (`Lock::post_batches`). */
+/** The most `Post` data bytes one transaction holds (`lockfile::post_room`), where `fits(n)` says
+ *  whether a transaction of a `Post` with `n` bytes of data fits the sender's largest transaction:
+ *  the largest `n` that fits, by bisection, at least the smallest batch (one entry of the longest
+ *  names). */
+export function postRoom(fits) {
+  const one = 1 + 2 * (1 + 64) + 32;
+  let lo = one, hi = 4096;
+  if (!fits(lo)) return lo;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
+/** `Post` data (after the tag), in batches of at most `maxBytes` (`Lock::post_batches`; see
+ *  `postRoom` for the most one transaction holds). */
 export function postBatches(entries, maxBytes = 900) {
   const out = [];
   for (const e of entries) {
@@ -406,6 +425,14 @@ export function postBatches(entries, maxBytes = 900) {
     if (last && last.length + one.length <= maxBytes && last[0] < 255) { last[0]++; last.push(...one); } else out.push([1, ...one]);
   }
   return out.map((b) => Uint8Array.from(b));
+}
+
+/** Which response of a request a reading is (`pqtlsn_sol_client::sentry::At::bytes`, the sentry's
+ *  `at`): `index u8 ‖ n u8 ‖ n × 32-byte template digests` of the request's list, response `index`
+ *  answering request `index`; a single request is index 0 of its one template digest. */
+export function atBytes({ index, digests }) {
+  if (!(digests.length >= 1 && digests.length <= 32) || !(index >= 0 && index < digests.length)) throw new Error(`a response ${index} of a list of ${digests.length}: 1 to 32 requests, the index below their count`);
+  return cat(Uint8Array.of(index, digests.length), ...digests.map((d) => (typeof d === "string" ? unhex(d) : d)));
 }
 
 /** The instruction builders of one deployment: `program`, `mint`, `base` (the sol-pqtlsn program
@@ -442,11 +469,12 @@ export class AttIx {
     return this.ix(keys, d);
   }
   post(payer, att, batch) { return this.ix([meta(payer, true, false), meta(att, false, true)], cat(Uint8Array.of(1), batch)); }
-  /** `Fill {index}` with the open crates.io reading `request` (served by `seat`) under `sentry`
-   *  (the attestation's), paying `requesterToken` while OPEN. */
-  async fill(att, sentry, request, seat, requesterToken, index) {
-    return this.ix([meta(att, false, true), meta(sentry, false, false), meta(request, false, false), meta(await this.seatRecord(seat), false, false), meta(await this.escrow(att), false, true),
-      meta(requesterToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], cat(Uint8Array.of(2), le(index, 2)));
+  /** `Fill {index, at}` with the open crates.io reading `request` (served by `seat`) under
+   *  `sentry` (the attestation's), paying `requesterToken` while OPEN. `at` names the response
+   *  read (`atBytes`): `{ index, digests, results }`, its results account read for a list. */
+  async fill(att, sentry, request, seat, requesterToken, index, at) {
+    return this.ix([meta(att, false, true), meta(sentry, false, false), meta(request, false, false), meta(await this.seatRecord(seat), false, false), meta(at.results, false, false),
+      meta(await this.escrow(att), false, true), meta(requesterToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], cat(Uint8Array.of(2), le(index, 2), atBytes(at)));
   }
   /** `Reuse {index, which}`: while POSTING, count the first (`latest` false) or latest reading of
    *  `artifact` (the attestation's sentry's of entry `index`), unpaid. */
@@ -476,34 +504,6 @@ export class AttIx {
   }
 }
 
-/** The most seats, measurements and provers together (pqtlsn_sol_wire::accept::MAX_LISTED). */
-export const MAX_LISTED = 8;
-
-/** The lists an application accepts answers by, in pqtlsn_sol_wire::accept's wire form: seats
- *  (addresses), measurements (32-byte hex or bytes), floors {maxStatus, minTcbEval, minTcbDate}
- *  and provers (addresses). Throws where the programs refuse them. */
-export function acceptWire({ seats = [], measurements = [], floors = {}, provers = [] }) {
-  const m = measurements.map((x) => (typeof x === "string" ? unhex(x) : x));
-  if (seats.length + m.length + provers.length > MAX_LISTED) throw new Error(`at most ${MAX_LISTED} seats, measurements and provers together`);
-  if (seats.length + m.length === 0) throw new Error("the lists accept no seat: name a seat or a measurement");
-  if (m.some((x) => x.length !== 32)) throw new Error("a measurement is 32 bytes");
-  for (const l of [seats.map((s) => hex(key(s))), m.map(hex), provers.map((p) => hex(key(p)))]) if (new Set(l).size !== l.length) throw new Error("an entry twice in its list");
-  const f = cat(Uint8Array.of(floors.maxStatus ?? 1), le(floors.minTcbEval ?? 0, 4), le(BigInt(floors.minTcbDate ?? 0), 8));
-  return cat(Uint8Array.of(seats.length), ...seats.map(key), Uint8Array.of(m.length), ...m, f, Uint8Array.of(provers.length), ...provers.map(key));
-}
-
-/** An i64 field (`decode` reads only unsigned ones), as a Number. */
-export const i64 = (b) => Number(new DataView(b.buffer, b.byteOffset, 8).getBigInt64(0, true));
-
-/** The lists of a decoded head `f` (a sentry's or an attestation's, fields named alike). */
-function listsOf(f, C) {
-  const list = (b, n) => Array.from({ length: Math.min(n, C.MAX_LISTED ?? MAX_LISTED) }, (_, i) => b.subarray(32 * i, 32 * i + 32));
-  return {
-    seats: list(f.SEATS, f.N_SEATS).map(b58encode), measurements: list(f.MEASUREMENTS, f.N_MEASUREMENTS).map(hex),
-    floors: { maxStatus: f.MAX_STATUS, minTcbEval: f.MIN_TCB_EVAL, minTcbDate: i64(f.MIN_TCB_DATE) }, provers: list(f.PROVERS, f.N_PROVERS).map(b58encode),
-  };
-}
-export { listsOf };
 
 /** The sentry's artifact of (crate, version). */
 export const artifactKey = (crate, version) => keccak256(utf8(crate), Uint8Array.of(0), utf8(version));
@@ -525,13 +525,16 @@ export function decodeAttestation(acc, program, S) {
   const d = owned(acc, program, A, { min: true });
   if (!d) return null;
   const f = decode(A, d);
-  const lists = listsOf(f, C);
   const nEntries = f.N_ENTRIES;
   // An entry is its fields, then QUORUM x 32: the seats it counted, COUNT of them set.
   if (f.QUORUM > C.MAX_QUORUM) return null;
   const stride = E.len + 32 * f.QUORUM;
   const heap = A.len + nEntries * stride;
+  // After the names, the accepted lists are the rest of the account.
   if (d.length < heap + f.HEAP_LEN) return null;
+  const lists = acceptOf(d.subarray(heap + f.HEAP_LEN), { exact: true });
+  if (!lists) return null;
+  delete lists.len;
   const entries = [];
   for (let i = 0; i < f.POSTED; i++) {
     const at0 = A.len + i * stride;

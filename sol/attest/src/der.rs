@@ -43,6 +43,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The next TLV, whatever its tag. Lengths in long form must be minimal (DER), at most 4 bytes.
+    /// Never inlined: every typed read goes through it, and one copy is much smaller than one per caller.
+    #[inline(never)]
     pub fn any(&mut self) -> Result<Tlv<'a>> {
         let b = self.rest;
         let tag = *b.first().ok_or(BAD)?;

@@ -20,6 +20,10 @@
 //! * **Lists** ([`EXTRACT_EACH`]). The same rules on every element of the range; the output lists
 //!   the array's length and the targets found, at most [`MAX_VALUE`] bytes in all.
 //!
+//! * **Several responses** ([`Splitter`]). A session of several requests gets their responses in
+//!   one stream; the splitter frames each by the rules above whatever its status or content, and
+//!   the program feeds each response's bytes to fresh extractors.
+//!
 //! Errors are sticky: the first is recorded in the state, and every later call returns it.
 
 #![no_std]
@@ -36,9 +40,11 @@
 mod date;
 mod error;
 mod query;
+mod split;
 
 pub use date::{parse_imf_fixdate, IMF_FIXDATE_LEN};
 pub use error::Error;
+pub use split::Splitter;
 pub use query::{
     Query, Seg, EXTRACT_EACH, EXTRACT_JSON, EXTRACT_RANGE, SEG_EACH, SEG_INDEX, SEG_KEY, TYPE_BOOL, TYPE_LIST, TYPE_NULL, TYPE_NUMBER, TYPE_RAW,
     TYPE_STRING,
@@ -440,6 +446,12 @@ impl Extractor {
             0 => None,
             c => Some(Error::from_code(c).unwrap_or(Error::CorruptState)),
         }
+    }
+
+    /// Whether the message has ended (every further byte is [`Error::TrailingBytes`]) with no
+    /// error: what [`Splitter`] must agree with.
+    pub fn done(&self) -> bool {
+        self.err == 0 && self.phase == P_DONE
     }
 
     fn sticky(&self) -> Result<(), Error> {

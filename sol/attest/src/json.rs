@@ -35,14 +35,18 @@ impl<'a> Path<'a> {
     }
 }
 
-struct Walker<'a, F> {
+/// What [`walk`] calls with each scalar. The walker takes it as a trait object, so its code exists
+/// once however many documents are walked.
+type Visit<'a, 'f> = &'f mut dyn FnMut(&Path<'a>, Value<'a>) -> Result<()>;
+
+struct Walker<'a, 'f> {
     s: &'a [u8],
     i: usize,
     path: Path<'a>,
-    f: F,
+    f: Visit<'a, 'f>,
 }
 
-impl<'a, F: FnMut(&Path<'a>, Value<'a>) -> Result<()>> Walker<'a, F> {
+impl<'a> Walker<'a, '_> {
     fn ws(&mut self) {
         while matches!(self.s.get(self.i), Some(b' ' | b'\n' | b'\r' | b'\t')) {
             self.i += 1;
@@ -169,8 +173,8 @@ impl<'a, F: FnMut(&Path<'a>, Value<'a>) -> Result<()>> Walker<'a, F> {
 }
 
 /// Walk the JSON value `s`, calling `f` with every scalar and its path.
-pub fn walk<'a>(s: &'a [u8], f: impl FnMut(&Path<'a>, Value<'a>) -> Result<()>) -> Result<()> {
-    let mut w = Walker { s, i: 0, path: Path { segs: [Seg::Idx(0); MAX_DEPTH], len: 0 }, f };
+pub fn walk<'a>(s: &'a [u8], mut f: impl FnMut(&Path<'a>, Value<'a>) -> Result<()>) -> Result<()> {
+    let mut w = Walker { s, i: 0, path: Path { segs: [Seg::Idx(0); MAX_DEPTH], len: 0 }, f: &mut f };
     w.value()?;
     w.ws();
     if w.i != s.len() {
@@ -181,7 +185,15 @@ pub fn walk<'a>(s: &'a [u8], f: impl FnMut(&Path<'a>, Value<'a>) -> Result<()>) 
 
 /// The bytes a lowercase or uppercase hex string names, exactly `N` of them.
 pub fn hex<const N: usize>(s: &[u8]) -> Result<[u8; N]> {
-    if s.len() != 2 * N {
+    let mut out = [0u8; N];
+    hex_into(s, &mut out)?;
+    Ok(out)
+}
+
+/// [`hex`] into `out`, whose length is the count of bytes `s` must name: one copy for every `N`.
+#[inline(never)]
+fn hex_into(s: &[u8], out: &mut [u8]) -> Result<()> {
+    if s.len() != 2 * out.len() {
         return Err(Error::Malformed("hex length"));
     }
     let nib = |c: u8| match c {
@@ -190,11 +202,10 @@ pub fn hex<const N: usize>(s: &[u8]) -> Result<[u8; N]> {
         b'A'..=b'F' => Ok(c - b'A' + 10),
         _ => Err(Error::Malformed("hex")),
     };
-    let mut out = [0u8; N];
     for (o, p) in out.iter_mut().zip(s.chunks_exact(2)) {
         *o = (nib(p[0])? << 4) | nib(p[1])?;
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

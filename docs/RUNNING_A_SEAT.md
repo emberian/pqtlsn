@@ -43,8 +43,9 @@ answers.
    seat's address and the link key's pin. The account names the link key for the seat's life: a prover runs a
    session for a request naming the seat only with a far end that holds it, and the seat refuses a request
    whose seat account names another. A new link seed is a new seat. The owner alone can close it, whenever it
-   chooses (requests others created naming it hold nothing up); a closed seat leaves a tombstone with its owner,
-   so its address never names another key and releases made before the close are still paid.
+   chooses (requests others created naming it hold nothing up). Closing returns the whole account's rent; the
+   address never names a seat again (its first key's record stays), and releases made before the close are still
+   paid: each request records its serving seat's owner at `Commit`.
 3. Edit the seat's entry in `profiles.toml` (all of it is yours: the prover cannot influence any of it). The
    `serve` table is the notary daemon's own configuration (`pqtlsn_cli::daemon::Config`, the one `pqtlsn notary
    serve --config` reads); the chain (endpoints, program, commitment, owner) is the profile's:
@@ -57,6 +58,8 @@ keys    = "~/.config/pqtlsn-sol/devnet/seat-mine"
 min_fee = 300000000                           # DREGG base units: the least seat fee it works for
 min_fee_checked = 430000000                   # under the response check, the greater of this and min_fee
 min_fee_per_kb = 50000000                     # added for each started kilobyte of the request's template
+# min_fee_per_request, min_fee_per_response_record, min_fee_per_response_kb: added for each request of a list after
+# the first, each record (checked) and started KiB its response limits allow beyond 3 records and 5 KiB
 
 [devnet.seats.mine.serve]
 listen = "0.0.0.0:47910"
@@ -104,11 +107,20 @@ The seat refuses, at the prover's hello and before any work, every request that 
   here, before any work, leaf or admission slot, and without charging the key a failure;
 - a request that has not struck this seat: a seat struck at a reopen (below) serves that request no more;
 - a template, read from the requester's template buffer (its head naming the request, its Keccak-256 the request's
-  template digest), no longer than the daemon's `max_request_len` (16,383 bytes by default);
+  template digest), each request no longer than the daemon's `max_request_len` (16,383 bytes by default), at most
+  `serve.limits.max_requests` requests (32 by default) and a record limit at most
+  `serve.limits.max_response_records` (none by default), refused at the hello;
+- a session that runs the request's count of requests and its declared response limits, with the relay memory
+  those need and no more (`max_response_len`): the session reads the server only through the record that crosses
+  a limit, and the seat books memory for no more than that;
 - a seat fee of at least `min_fee` (DREGG base units), under the response check at least the greater of it and
   `min_fee_checked`, plus `min_fee_per_kb` for each started kilobyte of the template
-  (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`). Left out, they are the stock floors, 300, 430 and
-  50 DREGG: what a session, a checked session and a kilobyte of request cost, measured (DESIGN.md §10, "Fees"),
+  (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`), plus the list's and the response limits' terms
+  (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`; a request that declares no limit
+  is priced as the largest). Left out, they are the stock floors, 67, 78 and
+  4.2 DREGG: the owner's, set above what a session, a checked session and a kilobyte of request cost a seat by the
+  cost model of DESIGN.md §10, "Fees" (28, 39 and 4.1 at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a
+  $500,000 cap, a 50% margin),
   and what a client offers a seat it knows no floors of; 0 in all three serves any fee. The fee is the requester's
   offer, fixed in the request; set the minimums to what a session costs you (CPU, memory, the release's transaction
   fee, a leaf of your key) plus what you want for it;
@@ -194,8 +206,10 @@ lands). The profile's `commitment` is only what the seat's own transactions wait
 seat trusts its RPC provider for its view of the chain; a dishonest provider is outside what this design defends
 against. The seat speaks TLS to an `https://` endpoint with pqtlsn's own client, which offers only
 `X25519MLKEM768` and ChaCha20-Poly1305: on 2026-12-10 the only keyless public devnet endpoint that accepted it was
-`api.devnet.solana.com` (`sol/DEVNET.md`). The release is posted until the view shows it
-finalized (again every 20 s until then: a post on a fork the cluster drops, or one the RPC lost, is posted again),
+`api.devnet.solana.com` (`sol/DEVNET.md`). It keeps its connections to an endpoint open between calls (HTTP/1.1 on
+one TLS session each, up to four idle ones an endpoint, none used after 4 s idle), so a call after the first costs one
+round trip (measured 2026-12-12 to devnet: 12 ms a call from a Hetzner host, 45 ms from a home line). The release is
+posted until the view shows it finalized (again every 20 s until then: a post on a fork the cluster drops, or one the RPC lost, is posted again),
 or until the release end passes.
 
 **Two windows, both in slots.** When the seat endorses, it signs a commit-by slot: the finalized slot it reads plus
@@ -218,8 +232,15 @@ masked secret, so it can endorse but never release.
 
 ## The Jorts key: leaves, rotation, expiry
 
-- Each endorsement spends one leaf, whether or not the prover then commits; a key has 1,023 for endorsements.
-  The daemon refuses to endorse once only the last leaf is left: that leaf signs the key's rotation.
+- Each endorsement spends one leaf, whether or not the prover then commits; a key (height 16, 65,536 leaves) has
+  65,535 for endorsements. The daemon refuses to endorse once only the last leaf is left: that leaf signs the key's
+  rotation. In practice a key is rotated for its expiry, not its leaves.
+- Making a key is about 67 million Keccak-256 calls: measured 22 s on one core of an Apple M2 Max, 8.5 s on two,
+  2.5 s on its twelve (a 2-vCPU cloud VM, about 13 s at the rate measured on a build box): `seat create` and
+  `seat rotate` do it once, and keep the key's public tree beside its seed (`jorts-<pk_seed>-h16.leaves`, 1.3 MB,
+  nothing secret in it), so `seat run` and every other command start without it. The seat account carries the
+  leaf bitmap (8,192 bytes): its rent, about 0.022 SOL at mainnet's rate, is the owner's and comes back at `seat
+  close`.
 - Rotate before you run out, or before the key's expiry slot, whichever comes first: `pqtlsn-sol seat rotate
   mine` makes the new release seed beside the old one, signs the rotation with the reserved leaf and posts it.
   Restart `seat run` afterwards. Rotation requires a live key: **an expired seat is dead**, and only closing it

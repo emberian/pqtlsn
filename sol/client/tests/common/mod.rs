@@ -80,18 +80,25 @@ pub fn legacy_tx(ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair], blo
     solana_transaction::Transaction::new_signed_with_payer(&sdk_ixs(ixs), Some(&sdk(&Pubkey::pubkey(payer))), &all, blockhash).into()
 }
 
-/// The configuration the client's v1 transactions carry (`soltx::V1Config::DEFAULT`).
+/// The configuration a v1 transaction asking `limit` compute units carries, as the client's
+/// (`soltx::V1Config::priced_for(limit, 0)`).
 #[must_use]
-pub fn v1_config() -> solana_message::v1::TransactionConfig {
-    use pqtlsn_sol_seat::soltx::{CU_LIMIT, LOADED_ACCOUNTS_LIMIT};
-    solana_message::v1::TransactionConfig::empty().with_compute_unit_limit(CU_LIMIT).with_loaded_accounts_data_size_limit(LOADED_ACCOUNTS_LIMIT)
+pub fn v1_config(limit: u32) -> solana_message::v1::TransactionConfig {
+    use pqtlsn_sol_seat::soltx::LOADED_ACCOUNTS_LIMIT;
+    solana_message::v1::TransactionConfig::empty().with_compute_unit_limit(limit).with_loaded_accounts_data_size_limit(LOADED_ACCOUNTS_LIMIT)
 }
 
-/// A v1 transaction (SIMD-0385, up to 4,096 B) of `ixs`, `signers[0]` paying.
+/// A v1 transaction (SIMD-0385, up to 4,096 B) of `ixs`, `signers[0]` paying, asking the most
+/// compute units a transaction may.
 pub fn v1_tx(ixs: &[Instruction], signers: &[&Keypair], blockhash: solana_message::Hash) -> Result<VersionedTransaction, String> {
+    v1_tx_asking(ixs, signers, blockhash, pqtlsn_sol_seat::soltx::CU_MAX)
+}
+
+/// [`v1_tx`] asking `limit` compute units.
+pub fn v1_tx_asking(ixs: &[Instruction], signers: &[&Keypair], blockhash: solana_message::Hash, limit: u32) -> Result<VersionedTransaction, String> {
     use solana_message::v1::Message;
     let payer = sdk(&Pubkey::pubkey(*signers.first().ok_or("no signer")?));
-    let msg = Message::try_compile_with_config(&payer, &sdk_ixs(ixs), blockhash, v1_config()).map_err(|e| format!("v1 compile: {e:?}"))?;
+    let msg = Message::try_compile_with_config(&payer, &sdk_ixs(ixs), blockhash, v1_config(limit)).map_err(|e| format!("v1 compile: {e:?}"))?;
     msg.validate().map_err(|e| format!("v1 message: {e:?}"))?;
     let tx = VersionedTransaction::try_new(solana_message::VersionedMessage::V1(msg), signers).map_err(|e| format!("v1 sign: {e}"))?;
     let len = wincode::serialized_size(&tx).map_err(|e| e.to_string())? as usize;

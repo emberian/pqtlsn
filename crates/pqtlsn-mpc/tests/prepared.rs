@@ -44,13 +44,13 @@ impl DeferredProver for Stranger {
     fn admission(&self, _cfg: &Config, sid: &[u8; 32]) -> pqtlsn_mpc::error::Result<Vec<u8>> {
         Ok(Ledger::admission(&[0x42; 32], sid).to_vec())
     }
-    fn request(&self, cfg: &Config, template: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
-        self.0.request(cfg, template)
+    fn request(&self, cfg: &Config, template: &[u8; 32], count: usize) -> pqtlsn_mpc::error::Result<()> {
+        self.0.request(cfg, template, count)
     }
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         self.0.response_admissible(records)
     }
-    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: Option<&[u8; 32]>) -> pqtlsn_mpc::error::Result<()> {
         self.0.commit(message, endorsement, records, pad, salt)
     }
     fn verdicts(&self) -> &'static [Verdict] {
@@ -124,6 +124,8 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         template: template_of(REQUEST),
         release: Release::Deferred,
         response_check: ResponseCheck::Off,
+        max_response_records: u32::MAX,
+        max_response_bytes: u32::MAX,
         server_name: common::HOST.into(),
     };
 
@@ -160,7 +162,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     let other_seat = SeatKey::Keccak256([0x99; 32]);
     assert_eq!(bind_prover(&mut session, &binding, policy.clone(), deferred(), other_seat).err(), Some(MpcError::Refused(NOT_THE_SEAT)));
     // The request's first record is prepared for before the bind, then the bind names it.
-    session.garble_request(common::HOST, REQUEST, &[bearer_range()]).unwrap();
+    session.garble_request(common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]).unwrap();
     let other = Binding { template: template_of(&REQUEST.to_ascii_lowercase()), ..binding.clone() };
     assert_eq!(
         bind_prover(&mut session, &other, policy.clone(), deferred(), seat).err(),
@@ -252,13 +254,13 @@ impl DeferredProver for Withholding {
     fn admission(&self, cfg: &Config, sid: &[u8; 32]) -> pqtlsn_mpc::error::Result<Vec<u8>> {
         self.0.admission(cfg, sid)
     }
-    fn request(&self, cfg: &Config, template: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
-        self.0.request(cfg, template)
+    fn request(&self, cfg: &Config, template: &[u8; 32], count: usize) -> pqtlsn_mpc::error::Result<()> {
+        self.0.request(cfg, template, count)
     }
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         self.0.response_admissible(records)
     }
-    fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+    fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: Option<&[u8; 32]>) -> pqtlsn_mpc::error::Result<()> {
         Ok(())
     }
     fn verdicts(&self) -> &'static [Verdict] {
@@ -406,6 +408,8 @@ fn a_bound_session_encrypts_only_the_template_it_was_bound_to() {
             template: template_of(request),
             release: Release::Relayed,
             response_check: ResponseCheck::Off,
+            max_response_records: u32::MAX,
+            max_response_bytes: u32::MAX,
             server_name: common::HOST.into(),
         };
         let before = s.parties[0].party.sid;
@@ -438,13 +442,13 @@ impl DeferredProver for Parking {
     fn admission(&self, cfg: &Config, sid: &[u8; 32]) -> pqtlsn_mpc::error::Result<Vec<u8>> {
         self.inner.admission(cfg, sid)
     }
-    fn request(&self, cfg: &Config, template: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
-        self.inner.request(cfg, template)
+    fn request(&self, cfg: &Config, template: &[u8; 32], count: usize) -> pqtlsn_mpc::error::Result<()> {
+        self.inner.request(cfg, template, count)
     }
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
         self.inner.response_admissible(records)
     }
-    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: Option<&[u8; 32]>) -> pqtlsn_mpc::error::Result<()> {
         self.parked.send(()).unwrap();
         self.go.lock().unwrap().recv().unwrap();
         self.inner.commit(message, endorsement, records, pad, salt)

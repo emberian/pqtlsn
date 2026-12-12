@@ -58,6 +58,13 @@ account is closed:
 8. a pool request's template, rebuilt from the `Write`s into the template buffer its `CreateRequest` names
    (written before it, frozen by it), whose Keccak-256 must be the request's template digest.
 
+The program logs a `pqtlsn/request` event when an `Open` concludes a request and another when `Settle` pays it
+out (`account::event::request_event`: kind, state, result code, responses read whole, request, serving seat,
+submitter, slot, and response 0's query 0's value; `docs/LAYOUTS.md`, "Request event body"). The activity page
+prints each beside its transaction's instructions, a transaction's page lists them, and a request's page shows
+them as "Outcome, as the program logged it", so a request closed before the explorer looked still shows its
+outcome without its response being opened again (`history.js` `requestEvents`).
+
 A request's page shows the seats it lists, the struck ones marked, the engines it accepts, its attempt and, once
 committed, the one that served, the commit-by slot its endorsement signed, the slot the `Commit` landed at and the
 release end (`COMMIT_BY` plus `RELEASE_WINDOW_SLOTS`, the last slot a release lands). Each attempt a `Reopen`

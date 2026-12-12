@@ -28,6 +28,22 @@ pub fn blocks(msg: &[u8]) -> Vec<Fe1305> {
 /// RFC 8439 Poly1305 one-time MAC; `key = r (16, clamped inside) || s (16)`.
 #[must_use]
 pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    mac(key, &[msg], false)
+}
+
+/// [`poly1305`] of the concatenation of `parts`, each zero-padded to a multiple of 16 bytes,
+/// without building it: the RFC 8439 section 2.8 AEAD MAC input
+/// ([`crate::aead::chacha20_poly1305_mac_data`]) of a whole record or link frame, which would
+/// otherwise be copied once more just to be read.
+#[must_use]
+pub fn poly1305_padded(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 16] {
+    mac(key, parts, true)
+}
+
+/// The MAC of `parts` in order; a part's last partial block is zero-padded when `pad`, else (one
+/// part only) closed by the `0x01` byte of RFC 8439 section 2.5.
+fn mac(key: &[u8; 32], parts: &[&[u8]], pad: bool) -> [u8; 16] {
+    debug_assert!(pad || parts.len() == 1);
     // Radix-2^64 arithmetic: h = h0 + h1 2^64 + h2 2^128 with h2 small, r = r0 + r1 2^64.
     // Since 2^130 = 5 (mod p) and the clamp makes r1 a multiple of 4, r1 2^128 = 5 r1 / 4, so
     // the high partial products fold with s1 = r1 + r1 / 4.
@@ -57,17 +73,23 @@ pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
         h1 = t as u64;
         h2 += (t >> 64) as u64;
     };
-    let mut chunks = msg.chunks_exact(16);
-    for c in &mut chunks {
-        block(c.try_into().unwrap(), 1);
-    }
-    let rest = chunks.remainder();
-    if !rest.is_empty() {
-        let mut last = [0u8; 16];
-        last[..rest.len()].copy_from_slice(rest);
-        last[rest.len()] = 1;
-        block(&last, 0);
-        last.zeroize();
+    for msg in parts {
+        let mut chunks = msg.chunks_exact(16);
+        for c in &mut chunks {
+            block(c.try_into().unwrap(), 1);
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 16];
+            last[..rest.len()].copy_from_slice(rest);
+            if pad {
+                block(&last, 1);
+            } else {
+                last[rest.len()] = 1;
+                block(&last, 0);
+            }
+            last.zeroize();
+        }
     }
     // Freeze: subtract p if h >= p, by computing h + 5 and looking at bit 130.
     let t = u128::from(h0) + 5;
@@ -95,6 +117,17 @@ mod tests {
 
     const KEY: &str = "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b";
     const MSG: &[u8] = b"Cryptographic Forum Research Group";
+
+    #[test]
+    fn padded_parts_are_the_padded_concatenation() {
+        let key: [u8; 32] = unhex(KEY).try_into().unwrap();
+        for (a, c) in [(0usize, 0usize), (13, 0), (0, 31), (12, 114), (16, 32), (5, 1000)] {
+            let (aad, ct) = (vec![0xa5u8; a], (0..c).map(|i| i as u8).collect::<Vec<u8>>());
+            let lens = [(a as u64).to_le_bytes(), (c as u64).to_le_bytes()].concat();
+            let whole = crate::aead::chacha20_poly1305_mac_data(&aad, &ct);
+            assert_eq!(poly1305_padded(&key, &[&aad, &ct, &lens]), poly1305(&key, &whole), "{a} {c}");
+        }
+    }
 
     #[test]
     fn poly1305_rfc8439_2_5_2() {

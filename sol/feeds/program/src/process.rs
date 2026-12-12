@@ -3,7 +3,6 @@
 
 use crate::chain::{self, SolKeccak, SolPda};
 use pinocchio::sysvars::{rent::Rent, Sysvar};
-use pinocchio::Resize;
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
@@ -95,9 +94,9 @@ fn signer(a: &AccountView) -> ProgramResult {
 }
 
 /// A live seat of the base program: what `PostSigned` reads a vouching seat's genesis from (a
-/// closed seat's tombstone declares none).
+/// closed seat has no account, and declares none).
 fn check_seat(s: &AccountView) -> ProgramResult {
-    if !s.owned_by(&BASE) || s.data_len() != st::LEN || s.try_borrow()?[..8] != st::MAGIC {
+    if !s.owned_by(&BASE) || st::height_of(&s.try_borrow()?).is_none() {
         return Err(e(err::GENESIS));
     }
     Ok(())
@@ -456,10 +455,11 @@ fn apply_matured(s: &mut [u8], now: i64) -> ProgramResult {
 fn set_terms_at(s: &mut [u8], rate: u64, cap: u64, t: i64) -> ProgramResult {
     let (old_rate, old_cap) = (rd_u64(s, sp::RATE)?, rd_u64(s, sp::CAP)?);
     for i in 0..sp::n_slots(s) {
-        let slot = bounty::Slot { last_paid: rd_i64(s, sp::LAST_PAID + 8 * i)?, banked: rd_u64(s, sp::BANKED + 8 * i)? };
+        let at = sp::slot_at(i);
+        let slot = bounty::Slot { last_paid: rd_i64(s, at + sp::S_LAST_PAID)?, banked: rd_u64(s, at + sp::S_BANKED)? };
         let n = bounty::settle_terms(slot, old_rate, old_cap, t);
-        wr(s, sp::LAST_PAID + 8 * i, &n.last_paid.to_le_bytes())?;
-        wr(s, sp::BANKED + 8 * i, &n.banked.to_le_bytes())?;
+        wr(s, at + sp::S_LAST_PAID, &n.last_paid.to_le_bytes())?;
+        wr(s, at + sp::S_BANKED, &n.banked.to_le_bytes())?;
     }
     wr(s, sp::RATE, &rate.to_le_bytes())?;
     wr(s, sp::CAP, &cap.to_le_bytes())?;
@@ -473,7 +473,7 @@ type SponsorSeeds = ([u8; 32], [u8; 32], [u8; 8], u8);
 
 /// A sponsorship account of this program and its vault; returns its seeds.
 fn load_sponsorship(id: &Address, s: &AccountView, vault: &AccountView) -> Result<SponsorSeeds, ProgramError> {
-    owned(s, id, &sp::MAGIC, sp::LEN, false)?;
+    owned(s, id, &sp::MAGIC, sp::SLOTS, true)?;
     let d = s.try_borrow()?;
     let (topic, funder, sid): ([u8; 32], [u8; 32], [u8; 8]) = (arr(&d, sp::TOPIC)?, arr(&d, sp::FUNDER)?, arr(&d, sp::ID)?);
     if SolPda.create_program_address(&[sp::VAULT_SEED, s.address().as_ref(), &[d[sp::VAULT_BUMP]]], id.as_array())
@@ -506,19 +506,23 @@ fn pay_bounty(
     let balance = dregg::token_account(vault, Some(sponsorship.address().as_array()))?;
     let paid = {
         let mut s = sponsorship.try_borrow_mut()?;
-        // The seat's own slot if it is listed, else its measurement's.
-        sp::accept(&s).ok_or(e(err::BAD_MAGIC))?.answer(&got.seat, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
-        let i = sp::slot(&s, &got.seat, &got.submitter, got.appraisal.as_ref()).ok_or(e(err::NOT_LISTED))?;
-        // This reading was paid already by this sponsorship: nothing more.
-        if date <= rd_u64(&s, sp::PAID_DATE + 8 * i)? {
-            return Ok(());
-        }
-        wr(&mut s, sp::PAID_DATE + 8 * i, &date.to_le_bytes())?;
+        // A reading the lists refuse is a wrong account: the Record fails. What they accept it as
+        // is the machine that may hold one slot: a listed seat's address, an attested seat's
+        // machine (its PPID hash).
+        let machine = sp::kept(&s).ok_or(e(err::BAD_MAGIC))?.answer(&got.seat, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
+        // The slot this machine holds, or the ripest it may take over; none (every slot held by
+        // another machine with a reading at least as new) pays nothing here: a lost race, not a
+        // refusal.
+        let Some(i) = sp::choose(&s, &got.seat, &machine, date, now) else { return Ok(()) };
+        let at = sp::slot_at(i);
+        wr(&mut s, at + sp::S_MACHINE, &machine)?;
+        wr(&mut s, at + sp::S_SEAT, &got.seat)?;
+        wr(&mut s, at + sp::S_PAID_DATE, &date.to_le_bytes())?;
         apply_matured(&mut s, now)?;
-        let slot = bounty::Slot { last_paid: rd_i64(&s, sp::LAST_PAID + 8 * i)?, banked: rd_u64(&s, sp::BANKED + 8 * i)? };
+        let slot = bounty::Slot { last_paid: rd_i64(&s, at + sp::S_LAST_PAID)?, banked: rd_u64(&s, at + sp::S_BANKED)? };
         let (n, paid) = bounty::refresh(slot, rd_u64(&s, sp::RATE)?, rd_u64(&s, sp::CAP)?, now, date, max_skew_s, balance);
-        wr(&mut s, sp::LAST_PAID + 8 * i, &n.last_paid.to_le_bytes())?;
-        wr(&mut s, sp::BANKED + 8 * i, &n.banked.to_le_bytes())?;
+        wr(&mut s, at + sp::S_LAST_PAID, &n.last_paid.to_le_bytes())?;
+        wr(&mut s, at + sp::S_BANKED, &n.banked.to_le_bytes())?;
         paid
     };
     let b = [bump];
@@ -560,15 +564,15 @@ fn sponsor(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     owned(topic, id, &tp::MAGIC, tp::HEAD, true)?;
     let c = ix::Sponsor::parse(d).ok_or(BAD)?;
     let l = c.accept;
-    let slots = (l.seats.len() + l.measurements.len()) / 32;
-    if !distinct(l.seats) || c.rate == 0 || c.cap == 0 || slots > MAX_SEATS {
+    if !distinct(l.seats) || !c.slots_ok() {
         return Err(BAD);
     }
+    let n = usize::from(c.n_slots);
     let (_, now) = chain::clock()?;
     let dec = dregg::dregg_decimals(mint)?;
     let topic_addr = *topic.address().as_array();
     let sid = c.id.to_le_bytes();
-    let bump = create_pda(id, funder, sponsorship, &[sp::SEED, &topic_addr, funder.address().as_ref(), &sid], sp::LEN, id)?;
+    let bump = create_pda(id, funder, sponsorship, &[sp::SEED, &topic_addr, funder.address().as_ref(), &sid], sp::len(n, l.encoded_len()), id)?;
     let vault_bump = create_pda(id, funder, vault, &[sp::VAULT_SEED, sponsorship.address().as_ref()], dregg::TOKEN_ACCOUNT_LEN, &dregg::TOKEN_2022)?;
     dregg::init_token_account(token, vault, mint, sponsorship.address())?;
     {
@@ -576,21 +580,23 @@ fn sponsor(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         s[..8].copy_from_slice(&sp::MAGIC);
         s[sp::BUMP] = bump;
         s[sp::VAULT_BUMP] = vault_bump;
-        s[sp::N_SEATS] = (l.seats.len() / 32) as u8;
-        s[sp::N_MEASUREMENTS] = (l.measurements.len() / 32) as u8;
-        s[sp::N_PROVERS] = (l.provers.len() / 32) as u8;
+        s[sp::N_SLOTS] = c.n_slots;
+        s[sp::N_PINNED] = c.pins.count_ones() as u8;
         wr(&mut s, sp::TOPIC, &topic_addr)?;
         wr(&mut s, sp::FUNDER, funder.address().as_ref())?;
         wr(&mut s, sp::ID, &sid)?;
         wr(&mut s, sp::RATE, &c.rate.to_le_bytes())?;
         wr(&mut s, sp::CAP, &c.cap.to_le_bytes())?;
         wr(&mut s, sp::CREATED_UNIX, &now.to_le_bytes())?;
-        wr(&mut s, sp::SEATS, l.seats)?;
-        wr(&mut s, sp::MEASUREMENTS, l.measurements)?;
-        wr(&mut s, sp::PROVERS, l.provers)?;
-        wr(&mut s, sp::FLOORS, &l.floors.to_bytes())?;
-        for i in 0..slots {
-            wr(&mut s, sp::LAST_PAID + 8 * i, &now.to_le_bytes())?;
+        l.write(&mut s[sp::slot_at(n)..]).ok_or(BAD)?;
+        // The pinned slots first, each to its listed seat, in the lists' order.
+        let pinned = l.seats.chunks_exact(32).enumerate().filter(|(i, _)| c.pins >> i & 1 == 1).map(|(_, x)| x);
+        for (i, seat) in pinned.enumerate() {
+            wr(&mut s, sp::slot_at(i) + sp::S_MACHINE, seat)?;
+            wr(&mut s, sp::slot_at(i) + sp::S_SEAT, seat)?;
+        }
+        for i in 0..n {
+            wr(&mut s, sp::slot_at(i) + sp::S_LAST_PAID, &now.to_le_bytes())?;
         }
     }
     count(&mut topic.try_borrow_mut()?, tp::REF_COUNT, true)?;
@@ -612,7 +618,7 @@ fn top_up(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 /// The funder signs; returns nothing else.
 fn funder_signs(id: &Address, funder: &AccountView, s: &AccountView) -> ProgramResult {
     signer(funder)?;
-    owned(s, id, &sp::MAGIC, sp::LEN, false)?;
+    owned(s, id, &sp::MAGIC, sp::SLOTS, true)?;
     if s.try_borrow()?[sp::FUNDER..sp::FUNDER + 32] != *funder.address().as_array() {
         return Err(e(err::NOT_SIGNER));
     }
@@ -726,17 +732,15 @@ fn create_tally(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
     }
     let topic_addr = *topic.address().as_array();
     let terms_digest = ta::terms_digest(&SolKeccak, creator.address().as_array(), &topic_addr, d);
-    // A Tally or its tombstone at the address refuses (`create_pda` takes only an empty system
-    // account).
-    let bump = create_pda(id, creator, tally, &[ta::SEED, &terms_digest], ta::LEN, id)?;
+    // A live Tally at the address refuses (`create_pda` takes only an empty system account). A
+    // closed one is never made again there: its address is the digest of terms whose expiry had
+    // passed when it was closed, which the expiry check above refuses.
+    let bump = create_pda(id, creator, tally, &[ta::SEED, &terms_digest], ta::LISTS + l.encoded_len(), id)?;
     {
         let mut x = tally.try_borrow_mut()?;
         x[..8].copy_from_slice(&ta::MAGIC);
         x[ta::BUMP] = bump;
         x[ta::STATE] = ta::OPEN;
-        x[ta::N_SEATS] = (l.seats.len() / 32) as u8;
-        x[ta::N_MEASUREMENTS] = (l.measurements.len() / 32) as u8;
-        x[ta::N_PROVERS] = (l.provers.len() / 32) as u8;
         x[ta::SLOTS] = c.slots;
         x[ta::K] = c.k;
         x[ta::Q] = c.q;
@@ -749,11 +753,8 @@ fn create_tally(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         wr(&mut x, ta::RETAIN_SLOTS, &c.retain_slots.to_le_bytes())?;
         x[ta::NAME_ONLY] = c.name_only;
         x[ta::N_KEYS] = nk as u8;
-        wr(&mut x, ta::SEATS, l.seats)?;
-        wr(&mut x, ta::MEASUREMENTS, l.measurements)?;
-        wr(&mut x, ta::PROVERS, l.provers)?;
-        wr(&mut x, ta::FLOORS, &l.floors.to_bytes())?;
         wr(&mut x, ta::KEYS, c.keys)?;
+        l.write(&mut x[ta::LISTS..]).ok_or(BAD)?;
     }
     count(&mut topic.try_borrow_mut()?, tp::REF_COUNT, true)
 }
@@ -764,7 +765,7 @@ fn attest(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if !d.is_empty() {
         return Err(BAD);
     }
-    owned(tally, id, &ta::MAGIC, ta::LEN, false)?;
+    owned(tally, id, &ta::MAGIC, ta::LISTS, true)?;
     // 1: its topic.
     if tally.try_borrow()?[ta::TOPIC..ta::TOPIC + 32] != *topic.address().as_array() {
         return Err(e(err::BAD_ADDRESS));
@@ -788,8 +789,10 @@ fn attest(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     // 5: a seat and a prover the tally accepts, the seat not counted yet (by its address), and room
     // for one more.
-    ta::accept(&x).ok_or(e(err::BAD_MAGIC))?.answer(&seat_addr, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
-    if pqtlsn_sol_wire::accept::listed(ta::counted(&x), &seat_addr) {
+    // Each machine once: what the lists accept the seat as (a listed seat's address, an attested
+    // seat's machine, which every seat identity of one TDX host shares).
+    let machine = ta::kept(&x).ok_or(e(err::BAD_MAGIC))?.answer(&seat_addr, &got.submitter, got.appraisal.as_ref()).map_err(|r| e(err::refusal(r)))?;
+    if pqtlsn_sol_wire::accept::listed(ta::counted(&x), &machine) {
         return Err(e(err::NOT_NEWER));
     }
     let i = usize::from(x[ta::N_COUNTED]);
@@ -826,7 +829,7 @@ fn attest(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     };
     let at = v_at(v);
     x[at + ta::V_SEATS] |= bit;
-    wr(&mut x, ta::COUNTED_SEATS + 32 * i, &seat_addr)?;
+    wr(&mut x, ta::COUNTED + 32 * i, &machine)?;
     x[ta::N_COUNTED] = (i + 1) as u8;
     let earliest = rd_u64(&x, at + ta::V_EARLIEST)?.min(got.date);
     wr(&mut x, at + ta::V_EARLIEST, &earliest.to_le_bytes())?;
@@ -850,7 +853,7 @@ fn finalize_tally(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if !d.is_empty() {
         return Err(BAD);
     }
-    owned(tally, id, &ta::MAGIC, ta::LEN, false)?;
+    owned(tally, id, &ta::MAGIC, ta::LISTS, true)?;
     let (slot, _) = chain::clock()?;
     let mut x = tally.try_borrow_mut()?;
     let state = x[ta::STATE];
@@ -873,7 +876,7 @@ fn close_tally(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if !d.is_empty() {
         return Err(BAD);
     }
-    owned(tally, id, &ta::MAGIC, ta::LEN, false)?;
+    owned(tally, id, &ta::MAGIC, ta::LISTS, true)?;
     owned(topic, id, &tp::MAGIC, tp::HEAD, true)?;
     let (slot, _) = chain::clock()?;
     {
@@ -886,14 +889,9 @@ fn close_tally(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
     }
     count(&mut topic.try_borrow_mut()?, tp::REF_COUNT, false)?;
-    // The address keeps a tombstone, and its rent, for good: no Tally is made there again.
-    tally.try_borrow_mut()?[..8].copy_from_slice(&ta::TOMBSTONE);
-    tally.resize(ta::TOMBSTONE_LEN)?;
-    let keep = Rent::get()?.try_minimum_balance(ta::TOMBSTONE_LEN)?;
-    let excess = tally.lamports().saturating_sub(keep);
-    tally.set_lamports(tally.lamports() - excess);
-    creator.set_lamports(creator.lamports().checked_add(excess).ok_or(ProgramError::ArithmeticOverflow)?);
-    Ok(())
+    // All of its rent to its creator: no Tally is made at this address again, since its terms
+    // (which the address is the digest of) carry an expiry already past (`create_tally`).
+    close_into(tally, creator)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -918,10 +916,11 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     };
     let kt = *key_topic.address().as_array();
     let (slot, now) = chain::clock()?;
-    // 2: every Latest carries the root this key leads to, fresh, from distinct seats, under one
+    // 2: every Latest carries the root this key leads to, fresh, from distinct seats of distinct machines, under one
     // server key.
     let root = k::root_of(&SolKeccak, p.key_index, &p.pubkey, &p.path).ok_or(BAD)?;
     let mut seats = [[0u8; 32]; MAX_SEATS];
+    let mut machines = [[0u8; 32]; MAX_SEATS];
     let mut spki = [0u8; 32];
     let mut genesis = [0u8; 32];
     for (i, pair) in pairs.chunks_exact(2).enumerate() {
@@ -943,6 +942,8 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(e(err::KEY));
         }
         let s: [u8; 32] = arr(&x, la::SPKI)?;
+        // No lists here: an attested seat counts as its machine, any other as its address.
+        let machine = Appraisal::kept(x.get(la::APPRAISAL..).ok_or(e(err::BAD_MAGIC))?).map_or(seat, |a| a.ppid_hash);
         // The cluster the message names is the one the Latest's seat declared: a seat already
         // vouches for the root, and its address commits to its genesis.
         if seat_account.address().as_array() != &seat {
@@ -952,12 +953,13 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let g: [u8; 32] = arr(&seat_account.try_borrow()?, st::GENESIS)?;
         if i == 0 {
             (spki, genesis) = (s, g);
-        } else if s != spki || seats[..i].contains(&seat) {
+        } else if s != spki || seats[..i].contains(&seat) || machines[..i].contains(&machine) {
             return Err(e(err::KEY));
         } else if g != genesis {
             return Err(e(err::GENESIS));
         }
         seats[i] = seat;
+        machines[i] = machine;
     }
     let n_seats = pairs.len() / 2;
     // 4: the source's time.
@@ -968,8 +970,8 @@ fn post_signed(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     // 3: the signature, with a leaf never used on-chain under this root.
     let msg = k::message(&SolKeccak, &genesis, id.as_array(), &kt, &p.label, p.timestamp, p.value);
-    let leaf = jorts::verify(&SolKeccak, &p.pubkey, &msg, p.signature).ok_or(e(err::SIGNATURE))? as usize;
-    let bit = usize::from(p.key_index) * jorts::LEAVES + leaf;
+    let leaf = jorts::verify(&SolKeccak, &p.pubkey, k::KEY_HEIGHT, &msg, p.signature).ok_or(e(err::SIGNATURE))? as usize;
+    let bit = usize::from(p.key_index) * k::KEY_LEAVES + leaf;
     if source_key.owned_by(&pinocchio_system::ID) && source_key.data_len() == 0 {
         let bump = create_pda(id, payer, source_key, &[sk::SEED, &kt, &root], sk::LEN, id)?;
         let mut x = source_key.try_borrow_mut()?;

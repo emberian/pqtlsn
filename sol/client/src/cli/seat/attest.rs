@@ -22,9 +22,12 @@
 //! **How old collateral may be.** A registration is refused when the TCB info, the QE identity or
 //! the PCK CRL it is checked against was issued more than 7 days before
 //! (`pqtlsn_attest::MAX_COLLATERAL_AGE_S`), though Intel's own `nextUpdate` is 30 days out. Intel's
-//! PCS issues all three anew for every request, so whoever posts keeps them fresh: `keep` posts
-//! every 12 hours by default and refuses an interval longer than a day, which leaves six days of a
-//! keeper's outage before registrations stop. A registration counts for two days
+//! PCS issues all three anew for every request, so whoever posts keeps them fresh. `keep` fetches
+//! every 12 hours by default and posts a document when the chain's copy is three days old
+//! ([`attest::REFRESH_AGE_S`]), or at once when Intel's says something the chain's does not (a
+//! revocation, a TCB verdict): what a registration meets is at most three and a half days old, and
+//! a keeper may stop for three days and a half before registrations do. An interval longer than the
+//! four days between the two is refused. A registration counts for two days
 //! (`pqtlsn_attest::ATTESTATION_PERIOD_S`); then the seat registers a fresh quote, which is checked
 //! against the collateral held then.
 //!
@@ -139,15 +142,16 @@ pub enum Collateral {
         #[arg(long)]
         now: Option<i64>,
     },
-    /// Fetch and post the collateral of these platforms every round (twice a day by default, at
-    /// least daily: a registration is refused against collateral older than 7 days).
+    /// Fetch the collateral of these platforms every round (twice a day by default) and post a
+    /// document when the chain's copy is three days old, or at once when Intel's says something new
+    /// (a registration is refused against collateral older than 7 days).
     Keep {
         /// A platform: `HEX`, or `HEX:processor` for the PCK Processor CA (repeat for several).
         #[arg(long, value_parser = platform, required = true)]
         fmspc: Vec<([u8; 6], CaType)>,
         #[arg(long, value_parser = tcb_set, default_value = "early")]
         tcb_set: TcbSet,
-        /// Rounds, and seconds between their starts (default 43,200; at most 86,400).
+        /// Rounds, and seconds between their starts (default 43,200; at most 345,600).
         #[command(flatten)]
         keep: KeepArgs,
     },
@@ -280,7 +284,7 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let now = now.unwrap_or_else(pcs::unix_now);
             let s = collateral_of(&which, tcb_set, now)?;
             out.line(s.describe()?);
-            let n = post_collateral(&ctx.chain, &ctx.base(), &ctx.keypair()?, &s.c, &root.key(), now, out)?;
+            let n = post_collateral(&ctx.chain, &ctx.base(), &ctx.keypair()?, &s.c, &root.key(), now, 0, out)?;
             out.set("posted", n);
             Ok(())
         }
@@ -306,7 +310,7 @@ fn hex_n<const N: usize>(what: &str, s: &str) -> Res<[u8; N]> {
 /// The release key and link key hash the live seat account at `seat` names.
 fn seat_keys(ctx: &Ctx, seat: &Address) -> Res<([u8; 40], [u8; 32])> {
     let d = ctx.chain.owned("seat", seat, &ctx.base())?;
-    if d.len() != st::LEN || d[..8] != st::MAGIC {
+    if st::height_of(&d).is_none() {
         return Err(format!("{} is not a live seat account", b58(seat)));
     }
     Ok((d[st::PK_SEED..st::PK_SEED + 40].try_into().expect("40"), d[st::LINK_KEY..st::LINK_KEY + 32].try_into().expect("32")))
@@ -329,7 +333,7 @@ fn quote(ctx: &Ctx, name: &str, file: &std::path::Path, out: &mut Out) -> Res<()
         crate::seat_host::Keys::read(s.keys.as_ref().ok_or_else(|| format!("seats.{name}: no keys directory: its keys are not on this machine"))?)?;
     let (program, genesis) = cluster(ctx)?;
     let (slot, slot_hash) = ctx.chain.rpc().slot_hash().map_err(|e| e.to_string())?;
-    let pk = keys.release_public();
+    let pk = keys.release_public()?;
     let (_, lkh, _) = keys.link_forms();
     let rd = pqtlsn_attest::binding::report_data(&HostSha, &program, &genesis, &pk, &lkh, &slot_hash);
     let q = pqtlsn_attest::tsm::report(&rd).map_err(|e| format!("configfs-tsm (is this a TD?): {e}"))?;
@@ -397,11 +401,11 @@ fn register(ctx: &Ctx, target: &Target, r: &Registration, out: &mut Out) -> Res<
         let now = pcs::unix_now();
         let c = pcs::fetch_for_quote(&r.quote, set, now)?;
         out.line(format!("TCB evaluation set {}, tcbEvaluationDataNumber {}", set.name(), pcs::tcb_eval(&c)?));
-        post_collateral(&ctx.chain, &program, &signer, &c, &root, now, out)?;
+        post_collateral(&ctx.chain, &program, &signer, &c, &root, now, attest::REFRESH_AGE_S, out)?;
     }
     let seat_arg = match target {
         Target::Existing(seat) => SeatArg::Existing(*seat),
-        Target::Create { pk, expiry, .. } => SeatArg::Create { genesis, pk: *pk, expiry: *expiry },
+        Target::Create { pk, expiry, .. } => SeatArg::Create { genesis, pk: *pk, height: pqtlsn_sol_wire::jorts::SEAT_HEIGHT as u8, expiry: *expiry },
     };
     // Last, so the slot found is as recent a reading as the transaction can carry.
     let slot_hashes = ctx.chain.account(&wa::SLOT_HASHES)?.ok_or("the cluster has no SlotHashes sysvar")?.data;
@@ -740,9 +744,20 @@ fn send_item(chain: &Chain, payer: &Keypair, it: &attest::Item, out: &Out) -> Re
     }
 }
 
-/// Post what the program lacks of `c` ([`attest::post_plan`]); every item is checked here first
-/// as the program will check it. Returns how many items were sent.
-fn post_collateral(chain: &Chain, program: &Address, payer: &Keypair, c: &CollateralV3, root: &[u8; 64], now: i64, out: &Out) -> Res<usize> {
+/// Post what the program lacks of `c` ([`attest::post_plan`] at `refresh_age_s`: 0 for every newer
+/// document, a keeper's [`attest::REFRESH_AGE_S`]); every item is checked here first as the program
+/// will check it. Returns how many items were sent.
+#[allow(clippy::too_many_arguments)]
+fn post_collateral(
+    chain: &Chain,
+    program: &Address,
+    payer: &Keypair,
+    c: &CollateralV3,
+    root: &[u8; 64],
+    now: i64,
+    refresh_age_s: i64,
+    out: &Out,
+) -> Res<usize> {
     let ca = pcs::pck_ca(c)?;
     pqtlsn_attest::host::hold(c, &ca, now, root).map_err(|e| format!("collateral refused before posting: {e:?}"))?;
     // A held account that cannot be read is an error, never taken for one the program lacks.
@@ -754,7 +769,7 @@ fn post_collateral(chain: &Chain, program: &Address, payer: &Keypair, c: &Collat
             None
         }
     };
-    let planned = attest::post_plan(program, &payer.address(), c, root, now, held).map_err(|e| format!("{e:?}"));
+    let planned = attest::post_plan(program, &payer.address(), c, root, now, refresh_age_s, held).map_err(|e| format!("{e:?}"));
     if let Some(e) = unread.into_inner() {
         return Err(e);
     }
@@ -791,26 +806,29 @@ fn post_collateral(chain: &Chain, program: &Address, payer: &Keypair, c: &Collat
     Ok(items.len())
 }
 
-/// The longest interval `keep` takes: a registration is refused against collateral issued more
-/// than `pqtlsn_attest::MAX_COLLATERAL_AGE_S` (7 days) before, so a keeper posts at least daily,
-/// and one that misses rounds still has six days before registrations stop.
-pub const KEEP_MAX_EVERY_S: u64 = 86_400;
-/// `keep`'s default interval: twice a day, so one failed round costs half a day, not a whole one.
+/// The longest interval `keep` takes: a document is posted once the chain's copy is
+/// [`attest::REFRESH_AGE_S`] old, at the first round after, and a registration is refused against
+/// collateral issued more than `pqtlsn_attest::MAX_COLLATERAL_AGE_S` (7 days) before, so rounds
+/// at most the four days between the two apart keep it posted.
+pub const KEEP_MAX_EVERY_S: u64 = (pqtlsn_attest::MAX_COLLATERAL_AGE_S - attest::REFRESH_AGE_S) as u64;
+/// `keep`'s default interval: twice a day. A round that posts nothing costs no transaction (one
+/// fetch from Intel and the held accounts read), so a revocation reaches the chain within half a day.
 pub const KEEP_EVERY_S: u64 = 43_200;
-const _: () = assert!(KEEP_MAX_EVERY_S as i64 * 7 <= pqtlsn_attest::MAX_COLLATERAL_AGE_S);
+const _: () = assert!(KEEP_MAX_EVERY_S == 345_600 && KEEP_EVERY_S < KEEP_MAX_EVERY_S);
 
 fn keep_interval(every_s: u64) -> Res<u64> {
     if every_s == 0 || every_s > KEEP_MAX_EVERY_S {
         return Err(format!(
-            "--every-s {every_s}: between 1 and {KEEP_MAX_EVERY_S} (a registration is refused against collateral issued more than {} days before, so a keeper posts at least daily)",
+            "--every-s {every_s}: between 1 and {KEEP_MAX_EVERY_S} (a document is posted when the chain's copy is {} days old, and a registration is refused against collateral issued more than {} days before)",
+            attest::REFRESH_AGE_S / 86_400,
             pqtlsn_attest::MAX_COLLATERAL_AGE_S / 86_400
         ));
     }
     Ok(every_s)
 }
 
-/// `collateral keep`: each round, each platform's collateral fetched and what the chain lacks
-/// posted (`crate::keeper`).
+/// `collateral keep`: each round, each platform's collateral fetched and posted where the chain's
+/// copy is due ([`attest::post_plan`] at [`attest::REFRESH_AGE_S`]; `crate::keeper`).
 struct Keep<'a> {
     ctx: &'a Ctx,
     payer: Keypair,
@@ -834,7 +852,7 @@ impl Keeper for Keep<'_> {
         let now = pcs::unix_now();
         let c = pcs::fetch(&fmspc, ca, self.set, now)?;
         let eval = pcs::tcb_eval(&c)?;
-        let n = post_collateral(&self.ctx.chain, &self.ctx.base(), &self.payer, &c, &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY, now, out)?;
+        let n = post_collateral(&self.ctx.chain, &self.ctx.base(), &self.payer, &c, &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY, now, attest::REFRESH_AGE_S, out)?;
         Ok(
             json!({"line": format!("{} set, evaluation {eval}: {n} items posted", self.set.name()), "tcb_set": self.set.name(), "tcb_evaluation_data_number": eval, "posted": n}),
         )
@@ -845,12 +863,19 @@ impl Keeper for Keep<'_> {
 mod tests {
     use super::*;
 
+    /// Item 2 of the waste audit: `keep`'s rounds may be four days apart, not one, since it posts
+    /// by the chain's copy's age; a longer interval would let a registration meet collateral over
+    /// seven days old.
     #[test]
-    fn keep_posts_at_least_daily() {
+    fn keep_rounds_may_be_up_to_four_days_apart() {
         assert!(keep_interval(KEEP_EVERY_S).is_ok());
+        assert!(keep_interval(86_401).is_ok(), "the old one-day cap is gone");
         assert!(keep_interval(KEEP_MAX_EVERY_S).is_ok());
         assert!(keep_interval(KEEP_MAX_EVERY_S + 1).is_err());
         assert!(keep_interval(0).is_err());
+        // The oldest document a registration can meet: posted at the first round after it turned
+        // three days old.
+        assert!(attest::REFRESH_AGE_S + KEEP_MAX_EVERY_S as i64 <= pqtlsn_attest::MAX_COLLATERAL_AGE_S);
     }
 
     /// `show` names every field of the record.

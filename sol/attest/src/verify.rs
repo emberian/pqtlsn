@@ -4,7 +4,7 @@
 //!
 //! * TD attributes: beside the debug bit, every bit but `SEPT_VE_DISABLE` (required), `PKS`, `KL`
 //!   and `PERFMON` is refused, so also `ICSSD`, `LASS`, `TPA` and bits 18 to 22, which the
-//!   library lets pass. The whole field is in the measurement as well.
+//!   library lets pass. The whole field is in the platform hash as well (`binding::platform`).
 //! * A TD 1.5 whose current TCB (`TEE_TCB_SVN2`) is worse than accepted is refused. The library,
 //!   like Intel's QVL, refuses only a revoked current TCB and otherwise reports the launch status.
 //! * The collateral must be at most [`crate::MAX_COLLATERAL_AGE_S`] old, not merely unexpired.
@@ -47,9 +47,11 @@ pub struct Attested {
     pub evidence: u8,
     /// [`crate::ALG_ECDSA_P256_SHA256`]: the signature algorithm of the chain that vouches for it.
     pub algorithm: u8,
-    /// [`crate::binding::measurement`], of version [`crate::binding::MEASUREMENT_VERSION`].
-    pub measurement: [u8; 32],
-    /// The TD report's `MROWNER`, which the host sets and the measurement leaves out.
+    /// [`crate::binding::image`] and [`crate::binding::platform`], of version
+    /// [`crate::binding::MEASUREMENT_VERSION`].
+    pub image: [u8; 32],
+    pub platform: [u8; 32],
+    /// The TD report's `MROWNER`, which the host sets and neither hash covers.
     pub mrowner: [u8; 48],
     /// The converged status (platform, TDX module, QE; launch and current TCB), at most
     /// [`crate::WORST_ACCEPTED_STATUS`].
@@ -201,7 +203,7 @@ pub fn check(
     now: i64,
     expected_report_data: &[u8; 64],
     sha: &impl Sha256,
-    ecdsa: &impl P256,
+    ecdsa: &dyn P256,
 ) -> Result<Attested> {
     // Collateral current at `now`, and recent.
     col.tcb_info.current(now)?;
@@ -288,7 +290,8 @@ pub fn check(
     Ok(Attested {
         evidence: crate::EVIDENCE_TDX_ECDSA_P256,
         algorithm: crate::ALG_ECDSA_P256_SHA256,
-        measurement: crate::binding::measurement(sha, quote),
+        image: crate::binding::image(sha, quote),
+        platform: crate::binding::platform(sha, quote),
         mrowner: quote.mr(td::MROWNER).try_into().expect("48"),
         status,
         tcb_date: platform_date.min(qe_date),

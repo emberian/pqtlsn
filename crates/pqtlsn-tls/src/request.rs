@@ -16,10 +16,13 @@
 //! * each header line is `name ":" value`, the name a public token and the colon public; holes
 //!   only inside values, of class [`ByteClass::Printable`] (`0x20..=0x7E`: no CR, LF, NUL or
 //!   DEL), so every line break and the end of the header section are public bytes;
-//! * exactly one `Host`, equal to the attested server name; exactly one `Connection: close` (the
-//!   notary reads the response until the server closes, and one request is one session);
-//!   `Content-Length`, `Host` and `Connection` are public; `Transfer-Encoding`, `Expect`,
-//!   `Upgrade`, `TE`, `Trailer`, `Keep-Alive` and `Proxy-Connection` are refused;
+//! * exactly one `Host`, equal to the attested server name; `Content-Length`, `Host` and
+//!   `Connection` are public; `Transfer-Encoding`, `Expect`, `Upgrade`, `TE`, `Trailer`,
+//!   `Keep-Alive` and `Proxy-Connection` are refused;
+//! * a session sends a list of 1 to [`MAX_REQUESTS`] requests on one connection, each its own
+//!   record, in order ([`check_requests`]): the last carries exactly one `Connection: close` (the
+//!   notary reads the response until the server closes) and every earlier one no `Connection`
+//!   header (HTTP/1.1 keeps the connection);
 //! * a body only for `POST`, `PUT` and `PATCH`, with an exact public `Content-Length` equal to the
 //!   bytes after the header section, so nothing can follow it; holes in the body are
 //!   [`ByteClass::Any`] (the length fixes the body, whatever its bytes); other methods have no
@@ -31,7 +34,7 @@
 //! can hide in them)"), and RFC 9112 sections 3, 5 and 6 for the framing.
 //!
 //! What it does not stop: a server that parses differently from RFC 9112 for a request that is
-//! well formed by it. The statement carries [`template_digest`], and the receipt the template, so
+//! well formed by it. The statement carries [`requests_digest`], and the receipt the templates, so
 //! a relying party can see exactly what was asked.
 
 use crate::error::{http, Result};
@@ -98,12 +101,23 @@ pub struct CheckedRequest {
 }
 
 /// Whether a Host value names `host`: the name alone, or the name and a port other than 443
-/// (`name:8443`, RFC 9110 7.2: what a client sends to a non-default port). The port is the
-/// prover's word: TLS authenticates the server's key, not the port it was reached at.
+/// (`name:8443`, RFC 9110 7.2: what a client sends to a non-default port). An IPv6 literal `host`
+/// (one with a colon) is named in brackets, `[2001:db8::1]` or `[2001:db8::1]:8443` (RFC 3986
+/// 3.2.2). The port is the prover's word: TLS authenticates the server's key, not the port it was
+/// reached at.
 fn host_names(value: &str, host: &str) -> bool {
-    let (name, port) = match value.rsplit_once(':') {
-        Some((n, p)) if !host.contains(':') => (n, Some(p)),
-        _ => (value, None),
+    let (name, port) = if host.contains(':') {
+        let Some((addr, after)) = value.strip_prefix('[').and_then(|v| v.split_once(']')) else { return false };
+        match after.strip_prefix(':') {
+            Some(p) => (addr, Some(p)),
+            None if after.is_empty() => (addr, None),
+            None => return false,
+        }
+    } else {
+        match value.rsplit_once(':') {
+            Some((n, p)) => (n, Some(p)),
+            None => (value, None),
+        }
     };
     let port_ok =
         port.is_none_or(|p| !p.starts_with('0') && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p != 443));
@@ -114,9 +128,60 @@ fn tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
+/// The most requests one session sends.
+pub use pqtlsn_wire::records::MAX_REQUESTS;
+
+/// One request of a session: its plaintext (at a seat, zeros in the private ranges) and the
+/// private ranges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub text: Vec<u8>,
+    pub private: Vec<Range<usize>>,
+}
+
+impl Request {
+    #[must_use]
+    pub fn new(text: &[u8], private: &[Range<usize>]) -> Self {
+        Self { text: text.to_vec(), private: private.to_vec() }
+    }
+
+    /// The template a seat holds: [`redact`] of the text.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self { text: redact(&self.text, &self.private), private: self.private.clone() }
+    }
+
+    /// [`encode_template`] of the redacted text.
+    #[must_use]
+    pub fn template(&self) -> Vec<u8> {
+        encode_template(&redact(&self.text, &self.private), &self.private)
+    }
+
+    /// [`template_digest`] of [`Request::template`].
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        template_digest(&self.template())
+    }
+}
+
 /// Check `template` (the plaintext as a seat holds it: zeros in the private ranges) with its
-/// `private` ranges against the grammar above, for a request to `host`. Returns every byte's class.
+/// `private` ranges against the grammar above, for a request to `host` that is a session's only
+/// one. Returns every byte's class.
 pub fn check_request(template: &[u8], private: &[Range<usize>], host: &str) -> Result<CheckedRequest> {
+    check_one(template, private, host, true)
+}
+
+/// Check a session's list of requests (as seats hold them) for `host`: 1 to [`MAX_REQUESTS`]
+/// requests, each in the grammar, the last with exactly one `Connection: close` and every earlier
+/// one with no `Connection` header.
+pub fn check_requests(list: &[Request], host: &str) -> Result<Vec<CheckedRequest>> {
+    if list.is_empty() || list.len() > MAX_REQUESTS {
+        return http(format!("a session sends 1 to {MAX_REQUESTS} requests"));
+    }
+    list.iter().enumerate().map(|(i, r)| check_one(&r.text, &r.private, host, i + 1 == list.len())).collect()
+}
+
+fn check_one(template: &[u8], private: &[Range<usize>], host: &str, last: bool) -> Result<CheckedRequest> {
     let mut hole = vec![false; template.len()];
     // One encoding per request: each range nonempty, inside the request, and after the one before
     // it (no overlap, no repeat), so the holes are listed once, in order.
@@ -221,8 +286,13 @@ pub fn check_request(template: &[u8], private: &[Range<usize>], host: &str) -> R
             _ => {}
         }
     }
-    if host_seen != 1 || close_seen != 1 {
-        return http("exactly one Host and one Connection: close are required");
+    if host_seen != 1 {
+        return http("exactly one Host is required");
+    }
+    match (last, close_seen) {
+        (true, 1) | (false, 0) => {}
+        (true, _) => return http("the last request carries exactly one Connection: close"),
+        (false, _) => return http("a request before the last carries no Connection header"),
     }
     let body = end + 4..template.len();
     match method {
@@ -265,6 +335,15 @@ pub fn encode_template(redacted: &[u8], private: &[Range<usize>]) -> Vec<u8> {
 /// The inverse of [`encode_template`]; refuses anything but an exact encoding whose private bytes
 /// are zero.
 pub fn decode_template(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
+    let (text, ranges, used) = decode_prefix(b)?;
+    if used != b.len() {
+        return http("malformed request template");
+    }
+    Ok((text, ranges))
+}
+
+/// One [`encode_template`] encoding at the start of `b`, and its length.
+fn decode_prefix(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>, usize)> {
     let bad = || crate::Error::Http("malformed request template".into());
     let u32_at = |i: usize| -> Result<usize> { Ok(u32::from_be_bytes(b.get(i..i + 4).ok_or_else(bad)?.try_into().unwrap()) as usize) };
     let len = u32_at(0)?;
@@ -283,10 +362,32 @@ pub fn decode_template(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
         ranges.push(s..e);
         at += 8;
     }
-    if at != b.len() {
-        return Err(bad());
+    Ok((text, ranges, at))
+}
+
+/// The encoding of a session's list: each request's [`encode_template`], concatenated (each is
+/// self-delimiting). A list of one is that request's encoding.
+#[must_use]
+pub fn encode_templates(list: &[Request]) -> Vec<u8> {
+    list.iter().flat_map(Request::template).collect()
+}
+
+/// The inverse of [`encode_templates`]: 1 to [`MAX_REQUESTS`] exact encodings and nothing after.
+pub fn decode_templates(b: &[u8]) -> Result<Vec<Request>> {
+    let mut list = Vec::new();
+    let mut at = 0;
+    while at < b.len() {
+        if list.len() == MAX_REQUESTS {
+            return http(format!("more than {MAX_REQUESTS} requests"));
+        }
+        let (text, private, used) = decode_prefix(&b[at..])?;
+        list.push(Request { text, private });
+        at += used;
     }
-    Ok((text, ranges))
+    if list.is_empty() {
+        return http("no request");
+    }
+    Ok(list)
 }
 
 /// `Keccak-256(domain || encoded)` (the legacy `0x01` padding) of an [`encode_template`] encoding:
@@ -297,11 +398,29 @@ pub fn template_digest(encoded: &[u8]) -> [u8; 32] {
     keccak256_parts(&[TEMPLATE_DOMAIN, encoded])
 }
 
-/// Decode, check against the grammar for `host`, and digest a template: what a seat and a
-/// verifier both run.
-pub fn check_template(encoded: &[u8], host: &str) -> Result<(CheckedRequest, [u8; 32])> {
-    let (text, ranges) = decode_template(encoded)?;
-    Ok((check_request(&text, &ranges, host)?, template_digest(encoded)))
+/// The digest of a session's list from its requests' [`template_digest`]s
+/// ([`pqtlsn_wire::digest::requests_digest`]): for one request its digest; for `N > 1`,
+/// `Keccak-256("pqtlsn/request-list" || u32 N (BE) || d_1 || .. || d_N)`. What the statement's
+/// `template` field and every consumer's template check hold. `digests` is a checked list's, 1 to
+/// [`MAX_REQUESTS`] of them.
+#[must_use]
+pub fn requests_digest(digests: &[[u8; 32]]) -> [u8; 32] {
+    pqtlsn_wire::digest::requests_digest(&pqtlsn_crypto::keccak::Keccak256, digests).expect("a checked list has 1 to MAX_REQUESTS requests")
+}
+
+/// [`requests_digest`] of a list.
+#[must_use]
+pub fn list_digest(list: &[Request]) -> [u8; 32] {
+    requests_digest(&list.iter().map(Request::digest).collect::<Vec<_>>())
+}
+
+/// Decode, check against the grammar for `host`, and digest a session's list of templates
+/// ([`encode_templates`]): what a seat and a verifier both run.
+pub fn check_templates(encoded: &[u8], host: &str) -> Result<(Vec<Request>, Vec<CheckedRequest>, [u8; 32])> {
+    let list = decode_templates(encoded)?;
+    let checked = check_requests(&list, host)?;
+    let digest = list_digest(&list);
+    Ok((list, checked, digest))
 }
 
 /// The template a seat holds: `plaintext` with every private byte zeroed.
@@ -362,6 +481,23 @@ mod tests {
         {
             refuse(format!("GET /x HTTP/1.1\r\nHost: {bad}\r\nConnection: close\r\n\r\n").as_bytes());
         }
+        // An IPv6 literal server name, in brackets with or without a port, and nothing else.
+        let v6 = |value: &str| check_request(format!("GET /x HTTP/1.1\r\nHost: {value}\r\nConnection: close\r\n\r\n").as_bytes(), &[], "2001:db8::1");
+        for good in ["[2001:db8::1]", "[2001:DB8::1]", "[2001:db8::1]:8443"] {
+            assert!(v6(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "2001:db8::1",
+            "[2001:db8::1]:443",
+            "[2001:db8::1]:",
+            "[2001:db8::1]8443",
+            "[2001:db8::2]",
+            "[2001:db8::1",
+            "2001:db8::1]:8443",
+            "[[2001:db8::1]]",
+        ] {
+            assert!(v6(bad).is_err(), "{bad}");
+        }
         refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\nHost: notary.test\r\nConnection: close\r\n\r\n");
         refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\n\r\n");
         refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\nConnection: keep-alive\r\n\r\n");
@@ -387,12 +523,60 @@ mod tests {
         let c = check_request(&redact(GET, std::slice::from_ref(&r)), std::slice::from_ref(&r), "notary.test").unwrap();
         assert_eq!(c.classes.iter().filter(|k| k.is_private()).count(), r.len());
         let hidden = encode_template(&redact(GET, std::slice::from_ref(&r)), std::slice::from_ref(&r));
-        let (back, digest) = check_template(&hidden, "notary.test").unwrap();
-        assert_eq!(back, c);
+        let (_, back, digest) = check_templates(&hidden, "notary.test").unwrap();
+        assert_eq!(back, [c]);
+        assert_eq!(digest, template_digest(&hidden), "a list of one is digested as its request");
         assert_ne!(digest, template_digest(&encode_template(GET, &[])));
         // A template whose private bytes are not zero, or with bytes after it, is refused.
         assert!(decode_template(&encode_template(GET, &[r])).is_err());
         assert!(decode_template(&[hidden, vec![0]].concat()).is_err());
         assert!(ByteClass::Printable.admits(b'~') && !ByteClass::Printable.admits(b'\r') && !ByteClass::Printable.admits(0x7f));
+    }
+
+    const KEEP: &[u8] = b"GET /a HTTP/1.1\r\nHost: notary.test\r\n\r\n";
+
+    /// A list: every request but the last without `Connection`, the last with one
+    /// `Connection: close`; the controls (the same requests in a well-formed list) pass.
+    #[test]
+    fn a_list_closes_with_its_last_request_only() {
+        let host = "notary.test";
+        let ok = |list: &[&[u8]]| check_requests(&list.iter().map(|r| Request::new(r, &[])).collect::<Vec<_>>(), host).is_ok();
+        assert!(ok(&[GET]));
+        assert!(ok(&[KEEP, KEEP, GET]));
+        assert!(!ok(&[]), "no request");
+        assert!(!ok(&[KEEP]), "a lone request without Connection: close");
+        assert!(!ok(&[GET, GET]), "Connection: close before the last");
+        assert!(!ok(&[KEEP, b"GET /a HTTP/1.1\r\nHost: notary.test\r\nConnection: keep-alive\r\n\r\n", GET]), "a Connection header before the last");
+        assert!(!ok(&[KEEP, b"GET /a HTTP/1.1\r\nHost: notary.test\r\nKeep-Alive: 5\r\n\r\n", GET]));
+        assert!(!ok(&[b"GET /a HTTP/1.1\r\nHost: other.test\r\n\r\n", GET]), "every request is for the session's host");
+        let mut most = vec![KEEP; MAX_REQUESTS - 1];
+        most.push(GET);
+        assert!(ok(&most));
+        most.insert(0, KEEP);
+        assert!(!ok(&most), "more than MAX_REQUESTS");
+    }
+
+    /// The list's encoding is its requests' encodings back to back, read back exactly; its digest
+    /// binds the count and the order, and a list of one keeps its request's digest.
+    #[test]
+    fn the_list_encoding_and_digest_bind_count_and_order() {
+        let r = range(GET, b"0123456789");
+        let a = Request::new(KEEP, &[]);
+        let b = Request::new(GET, std::slice::from_ref(&r));
+        let enc = encode_templates(&[a.clone(), b.clone()]);
+        assert_eq!(enc, [a.template(), b.template()].concat());
+        assert_eq!(decode_templates(&enc).unwrap(), [a.clone(), b.redacted()]);
+        assert!(decode_templates(&[enc.clone(), vec![0]].concat()).is_err(), "bytes after the list");
+        assert!(decode_templates(&[]).is_err(), "no request");
+        assert!(decode_templates(&encode_templates(&vec![a.clone(); MAX_REQUESTS + 1])).is_err());
+        assert_eq!(encode_templates(std::slice::from_ref(&b)), b.template(), "a list of one is its request");
+        assert_eq!(list_digest(std::slice::from_ref(&b)), template_digest(&b.template()));
+        let ab = list_digest(&[a.clone(), b.clone()]);
+        assert_ne!(ab, list_digest(&[b.clone(), a.clone()]), "order");
+        assert_ne!(ab, list_digest(&[a.clone(), a.clone(), b.clone()]), "count");
+        let want = keccak256_parts(&[pqtlsn_wire::digest::REQUEST_LIST_DOMAIN, &2u32.to_be_bytes(), &a.digest(), &b.digest()]);
+        assert_eq!(ab, want);
+        let (list, checked, digest) = check_templates(&enc, "notary.test").unwrap();
+        assert_eq!((list.len(), checked.len(), digest), (2, 2, ab));
     }
 }

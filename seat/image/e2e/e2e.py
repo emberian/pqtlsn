@@ -226,13 +226,15 @@ def build_sbf():
        cwd=REPO, extra_env={**e, "SOL_PQTLSN_BASE_PROGRAM": TEST_ROOT_PROGRAM})
 
 
-def validator(name, rpc):
+def validator(name, rpc, warp_slot=None):
     """`pqtlsn-sol local up` as profile `name`: a fresh validator (its other ports follow from `rpc`)
     with the program at TEST_ROOT_PROGRAM, the consumer (upgradeable, the payer its authority), a
-    DREGG mint, the payer's and the consumer's DREGG accounts; no seat. `local down` stops it."""
+    DREGG mint, the payer's and the consumer's DREGG accounts; no seat; its ledger starting at
+    `warp_slot` if given. `local down` stops it."""
+    warp = ["--warp-slot", str(warp_slot)] if warp_slot is not None else []
     out = json.loads(sh(f"local-up-{name}", [bins()["sol"], "--profile", name, "--keypair", kp("payer"), "--json", "local", "up", "--rpc-port", str(rpc),
                                             "--programs", os.path.join(W, "bin"), "--base-so", os.path.join(W, "bin", "pqtlsn_sol_program.so"),
-                                            "--base-id", REPORT["program"], "--mint", TEST_MINT, "--dregg-for", REPORT["consumer_pda"], "--no-seat"]))
+                                            "--base-id", REPORT["program"], "--mint", TEST_MINT, "--dregg-for", REPORT["consumer_pda"], "--no-seat", *warp]))
     url = out["rpc"]
     if out["programs"].get("consumer") != REPORT["consumer"]:
         raise RuntimeError(f"local up deployed the consumer at {out['programs'].get('consumer')}, not {REPORT['consumer']}")
@@ -448,6 +450,12 @@ REQUEST_STATE_AT = next(f["at"] for f in _L["request_head"]["fields"] if f["name
 STATES = {v: n for n, v in _L["states"].items()}
 
 
+def request_field(addr, name, url=None):
+    """Field `name` of the request account's head (little-endian, as layouts.json places it)."""
+    f = next(f for f in _L["request_head"]["fields"] if f["name"] == name)
+    return int.from_bytes(account(addr, url)[f["at"]:f["at"] + f["len"]], "little")
+
+
 def request_state(addr, url=None):
     d = account(addr, url)
     if d is None:
@@ -613,15 +621,23 @@ def consumer_ask(tag, seat, nonce, profile="e2e"):
     return re.search(r"^request (\S+)", out, re.M).group(1)
 
 
-def session(tag, seat, port, nonce, during=None, after_response=None, vm=None):
-    """The consumer asks naming `seat`; the prover (`prover run`, one round) runs the session with
-    the seat at `port`, commits with the seat's endorsement, opens and settles. `after_response` runs once `vm`'s
-    console shows the session's response phase ended (the moment between the session and the
-    commitment). Returns (request, prover exit, request state, the receipt's path)."""
+# The longest a seat holds an endorsed session's release through reads that fail
+# (pqtlsn_sol_seat::chain::hold_wait: the commit window and the release window, each with its
+# finalized lag, (888 + 32 + 600 + 32) slots at 600 ms).
+HOLD_WAIT_S = 932
+
+
+def session(tag, seat, port, nonce, during=None, after_response=None, vm=None, timeout=600):
+    """The consumer asks naming `seat`; the prover (`prover run`, one round, this request only:
+    another case's request left open, its seat gone or refusing, is never this case's) runs the
+    session with the seat at `port`, commits with the seat's endorsement, opens and settles.
+    `after_response` runs once `vm`'s console shows the session's response phase ended (the moment
+    between the session and the commitment). Returns (request, prover exit, request state, the
+    receipt's path)."""
     req = consumer_ask(tag, seat, nonce)
     profiles = prover_profiles(tag, {tag: (seat, port)})
     t0 = time.time()
-    p = bg(f"prover-{tag}", [bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1"])
+    p = bg(f"prover-{tag}", [bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1", "--request", req])
     if during:
         during(req)
     if after_response:
@@ -629,7 +645,7 @@ def session(tag, seat, port, nonce, during=None, after_response=None, vm=None):
                  600, f"{tag}: the session's response phase")
         after_response()
     try:
-        rc = p.wait(timeout=600)
+        rc = p.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         stop(f"prover-{tag}")
         rc = "timeout"

@@ -10,7 +10,8 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-pinocchio = { version = "0.12", default-features = false }
+pinocchio = { version = "0.12", default-features = false, features = ["cpi", "account-resize"] }
+pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../wire" }
 pqtlsn-sbf-crypto = { path = "../sbf-crypto" }

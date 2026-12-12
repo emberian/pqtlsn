@@ -34,7 +34,7 @@ fn main() {
 
     let (port, server) = serve(pki, cfg.group, cfg.suite, ServerFault::None);
     let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    let n = notarize(&mut session, &mut tcp, common::HOST, request, &private, Timing::default()).expect("notarize");
+    let n = notarize(&mut session, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(request, &private)], Timing::default()).expect("notarize");
     drop(tcp);
     let seen = server.join().expect("server");
     assert_eq!(seen.request, request, "the server read the request the prover meant");

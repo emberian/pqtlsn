@@ -56,6 +56,12 @@ has none unless asked. `--spki` pins the server's key (default: the key it prese
 lands, go to standard error; `--json` prints one object (request, state, value, receipt). The off-chain receipt is
 kept in `$PQTLSN_SOL_HOME/<profile>/receipts/<request>.pqtlsn`.
 
+**Prepared while the request is created.** For a new request, `ask` prepares its session with the first listed seat,
+when that seat is a daemon the profile dials, while the request's transaction lands: the links, base OTs,
+preprocessing and key share need no request. The session is bound to the request once it exists. A seat that
+prepares no session for this prover's key (one that does not list its pin and sets no puzzle for strangers) refuses
+it, and the session runs cold after the creation, as it would have.
+
 **The response becomes public.** When the seat releases, the key and every ciphertext byte are on-chain:
 anyone can read the whole HTTP response. `ask` and `request create` say so and ask before they create the
 request (`--yes` answers for a script; with no terminal and no `--yes` they refuse). What the server sends back is public; a private part of the request is not: the seat never sees
@@ -90,8 +96,8 @@ relay_registration = "relay.hex"                   # the relay's registration (`
   tab needs to `$PQTLSN_SOL_HOME/<profile>/relay-<name>/fragment`. `relay_wait_s` (default 120) bounds how
   long the prover waits there for the seat to prove its key: a far end with another key is refused at its hello
   and the prover waits on for the named seat, so a request naming a seat that never comes ends after it.
-  Before the relay, the prover asks its router for a port of its own (`relay_map_ports`, default true:
-  [Your router's own mapping](#no-public-address-no-relay)); when one is mapped, the fragment names the prover's
+  With `relay_map_ports = true` in the entry (off unless set), the prover first asks its router for a port of
+  its own ([Your router's own mapping](#no-public-address-no-relay)); when one is mapped, the fragment names the prover's
   endpoint too (`prover_direct=<registration>`, before the relay's part), the tab dials it first and the relay
   only if that fails, and the prover waits at both.
 - A seat in a browser tab that dials this prover over WebTransport: through `pqtlsn-sol prover bridge
@@ -179,10 +185,10 @@ request), closes that attempt's buffer, and may answer the request again with an
 
 ```toml
 [devnet.prover]
-min_fee         = 2000000000     # DREGG base units: the least prover fee it serves for
-min_fee_checked = 2900000000     # under the response check, the greater of this and min_fee
-min_fee_per_kb  = 330000000      # added for each started kilobyte of the request's template
-max_bond        = 1500000000     # the largest bond it posts with a commitment (default 1,500 DREGG)
+min_fee         = 69000000       # DREGG base units: the least prover fee it serves for
+min_fee_checked = 80000000       # under the response check, the greater of this and min_fee
+min_fee_per_kb  = 4200000        # added for each started kilobyte of the request's template
+max_bond        = 364140000      # the largest bond it posts with a commitment (default 364.14 DREGG)
 servers  = ["api.kraken.com"]    # absent: any its seats serve
 seats    = ["bb2"]               # names in [devnet.seats]; absent: every seat with a way to reach it
 poll_s   = 10
@@ -194,13 +200,41 @@ Its ML-DSA-87 key is long-term, `$PQTLSN_SOL_HOME/<profile>/prover.seed`, and it
 to seats that serve listed provers only (RUNNING_A_SEAT.md) and to a relay that serves a list (a relay otherwise
 admits a prover by the request its Solana key may commit: "The relay", below).
 
+**Sessions prepared ahead** (`[prover.warm]`). Most of a session does not depend on its request: the links, the base
+OTs, the preprocessing (under the authenticated engine about 47 MB each way, about 36 s of a session from a home
+uplink), the key share and the stages garbled ahead. `prover run` makes that part with each seat it dials over `tcp`
+before any request exists and holds it, so a request it takes runs from its handshake. Its defaults:
+
+```toml
+[devnet.prover.warm]
+sessions        = 1         # held per seat and per count of requests; 0: none
+ttl_s           = 0         # the longest one is held; 0: the seat's own limit, less 30 s
+max_mb          = 4096      # memory of the held and preparing sessions together (each its session's booking)
+max_request_len = 1024      # the longest request record a held session covers; a longer one runs cold
+requests        = [1]       # the counts of requests it prepares for
+group           = "hybrid"  # its key shares' group: hybrid (X25519MLKEM768), pure (MLKEM1024), mlkem768
+```
+
+A seat prepares sessions only for prover keys it lists (`prover_accounts`, with this prover's pin) or against
+its puzzle (RUNNING_A_SEAT.md, "Prepared sessions"). One that refuses is asked again after 30 s, doubled after each
+refusal in a row up to ten minutes, and its requests run cold meanwhile; every change is a `warm:` line. A held
+session is used only for a request that lists its seat (not struck from it), whose seat account names the link key
+the session's far end proved at its hello, whose count of requests is its own, whose record fits its
+`max_request_len`, and whose server completes a handshake in its group. Everything else its bind gives it: the
+request account, the server, the template, the response check and the response limits. A session whose bind fails
+(the seat refused it, or its link died while held) is over at both ends, and the request runs on a cold session
+with the same seat. A held session keeps its whole session's memory, about 1.4 GiB under the authenticated engine
+with the response check's material, which every prepared session holds since its request may demand the check.
+Nothing of it is written to disk; a restart drops every one. The answer line says "a session prepared ahead" and its
+JSON `"prepared": true`, with `session_s` counted from the bind.
+
 **What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at least
 `min_fee` (under the response check the greater of it and `min_fee_checked`) plus `min_fee_per_kb` for each started
 kilobyte of its template, accepts an engine one of its seats runs, asks a server in `servers` whose name resolves to public addresses
 only (the requester chose it; the session then dials the addresses checked, never the name again), has a template
 (read from its template buffer, DESIGN.md §2) that is exactly the plain GET of its URL, and lists a seat in `seats`. A request under the response check
 (`CHECK`, DESIGN.md §5; the default for pool requests) is served only if its bond (its seat fee and the builders'
-share on it) is at most `max_bond` (default 1,500 DREGG). The session runs the check the request demands, the
+share on it) is at most `max_bond` (default 364.14 DREGG: a stock seat's for the longest checked template). The session runs the check the request demands, the
 prover commits only what its commit rule admits, and the `Commit` posts the bond from the keypair's associated
 DREGG account; the bond comes back on every outcome but FAULTED, which only a commitment the check refused reaches.
 The listing only says where to look: every request is read back (from the first RPC endpoint that answers, as every
@@ -255,9 +289,10 @@ seat or not yet waiting, until a session released; a fragment with `relay=` is o
 **Pricing.** A session costs the prover CPU and memory (see Costs, above), its
 transactions, and the buffer's rent until it is closed (returned); the response check adds to a session what
 DESIGN.md §5 measures, and each kilobyte of request about a sixth of a session. A session another prover beats to
-the `Commit` is unpaid. The floors left out of `[prover]` are the stock ones above (2,000, 2,900 and 330 DREGG,
-DESIGN.md §10, "Fees"), which are also the prover fee `request create --pool` offers by default; 0 in all three
-serves any fee.
+the `Commit` is unpaid. The floors left out of `[prover]` are the stock ones above (69, 80 and 4.2 DREGG, the owner's,
+above what the cost model of DESIGN.md §10, "Fees" gives for a session's traffic, machine time and transactions; and
+the model's batch and response terms), which are also the prover fee `request create --pool` offers by default; 0 in
+all of them serves any fee.
 Settlement pays the prover fee into the keypair's associated DREGG token account.
 
 **Keys and backups.** The prover holds two long-term keys: its Solana keypair (the profile's: it commits, pays
@@ -304,8 +339,8 @@ a mapping no tab can reach: it is removed at once and the prover says so. A UPnP
 address that answered the search, on this host's own network. This fails behind carrier-grade NAT (most cellular
 networks) and on managed networks; then use a tunnel, or a relay.
 
-A seat entry with `relay` tries this first, every session (`relay_map_ports = false` turns it off): the prover
-binds a UDP port of its own (fixed by a secret kept beside the pairing, `relay-<name>/direct.secret`, so the
+A seat entry with `relay` and `relay_map_ports = true` (off unless set: the router is opened only on its
+operator's word) tries this first, every session: the prover binds a UDP port of its own (fixed by a secret kept beside the pairing, `relay-<name>/direct.secret`, so the
 fragment stays the same while the router's address does), asks the router to map it, and if it can, writes the
 fragment `#prover_direct=<its registration>&direct=<the relay's registration>&relay=<pairing>`. The tab tries the
 prover's endpoint, then the relay; the prover takes whichever link proves the seat's key first and closes its

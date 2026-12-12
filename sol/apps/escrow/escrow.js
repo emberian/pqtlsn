@@ -6,9 +6,10 @@
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, busy } from "../lib/ui.js";
 import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
-import { EscrowIx, decodeBet, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, DEADLINE_SLOTS, defaultFees, settleIx, reopenIx, closeSettledIxs, createSeatIx, liveSeatOwner, RULES, RULE_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
-import { Layouts, owned, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8, decode } from "../explorer/codec.js";
+import { EscrowIx, betLen, decodeBet, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, DEADLINE_SLOTS, defaultFees, settleIx, reopenIx, closeSettledIxs, createSeatIx, liveSeatOwner, RULES, RULE_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
+import { Layouts, owned, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8, decode, seatLen } from "../explorer/codec.js";
 import { SendError, pending, signatureFate, refusals, pda, ata, createAtaIx, transferIx, balance, rentFor, fitsLegacy, slot as slotNow, TOKEN_2022 } from "../solana.js";
+import { sentryOf } from "../explorer/sentry.js";
 
 const q = new URLSearchParams(location.search);
 const manifest = JSON.parse($("manifest").textContent);
@@ -107,8 +108,9 @@ async function makeSeat() {
   if (!signer) throw new Error("connect a wallet first");
   const pk = crypto.getRandomValues(new Uint8Array(40)), link = crypto.getRandomValues(new Uint8Array(32));
   const slot = await slotNow(C.url);
-  const { seat, ix } = await createSeatIx({ L, pda, program: C.programs.sol }, signer.address, b58decode(C.genesis || genesisSeen), pk, BigInt(slot) + 2_000_000n, link);
-  const [sig] = await send([[ix]], { spend: { rentBytes: [L.seat.len, L.seat_consts.KEY_LEN], words: "A placeholder seat: its account's rent and its key record's, from your wallet (the seat's rent comes back when you close it)." } });
+  // Height 1: a key that never signs needs no leaves, and the seat's leaf bitmap (its rent) is the smallest.
+  const { seat, ix } = await createSeatIx({ L, pda, program: C.programs.sol }, signer.address, b58decode(C.genesis || genesisSeen), pk, 1, BigInt(slot) + 2_000_000n, link);
+  const [sig] = await send([[ix]], { spend: { rentBytes: [seatLen(L, 1), L.seat_consts.KEY_LEN], words: "A placeholder seat: its account's rent and its key record's, from your wallet (the seat's rent comes back when you close it)." } });
   const s = b58encode(seat);
   localStorage.setItem(`pqtlsn-escrow-seat ${C.name} ${signer.address}`, s);
   $("seat-a").value = s;
@@ -129,11 +131,8 @@ async function cratesIoKeys() {
   if (sentryKeys) return sentryKeys;
   const sentry = b58encode((await pda([utf8("sentry"), b58decode(C.services.sentryAdmin)], C.programs.sentry))[0]);
   const [acc] = await C.rpc.accounts([sentry]);
-  const d = owned(acc, C.programs.sentry, S.sentry.sentry, { min: true });
-  if (!d) return (sentryKeys = []);
-  const s = decode(S.sentry.sentry, d);
-  sentryKeys = Array.from({ length: s.N_KEYS }, (_, i) => hex(s.SPKIS.subarray(32 * i, 32 * i + 32)));
-  return sentryKeys;
+  const s = acc?.owner === C.programs.sentry && acc.data ? sentryOf(acc.data, S.sentry) : null;
+  return (sentryKeys = s ? s.spkis : []);
 }
 
 function setupPropose() {
@@ -229,10 +228,10 @@ async function propose() {
   const aToken = await ata(signer.address, C.mint);
   const ix = await eix.propose(signer.address, aToken, seats, p);
   const bet = b58encode(await eix.bet(signer.address, t.partyB, slot));
-  plog(`proposing bet ${bet}: you stake ${tokens(t.stakeA)}, they stake ${tokens(t.stakeB)}; the bet's rent (about 0.0045 SOL) comes back to you when it is closed.`);
+  plog(`proposing bet ${bet}: you stake ${tokens(t.stakeA)}, they stake ${tokens(t.stakeB)}; the bet's rent comes back to you when it is settled and closed.`);
   try {
     await send([[await createAtaIx(signer.address, signer.address, C.mint), ix]], {
-      spend: { tokens: t.stakeA, rentBytes: [S.escrow.bet.len, 165], words: `Propose bet ${bet}: your stake of ${tokens(t.stakeA)} goes into its vault; the bet's rent and its vault's, from your wallet, come back to you when it is closed.` },
+      spend: { tokens: t.stakeA, rentBytes: [betLen(S, p), 165], words: `Propose bet ${bet}: your stake of ${tokens(t.stakeA)} goes into its vault; the bet's rent and its vault's, from your wallet, come back to you when it is closed.` },
       onSigned: ([sig], lastValid) => { pending.set(proposalKey(), { bet, url: t.url, sig, lastValid }); plog(h("span", {}, "signed: transaction ", txLink(sig))); },
     });
   } catch (e) {
@@ -350,7 +349,7 @@ async function renderBet(address, url, g = generation) {
         h("div", { class: "dim" }, `q = ${b.q}: neutral seats a side needs when no own seat speaks`)]],
       ["times", `accept by ${slotWhen(b.acceptDeadlineSlot, slot)}; a window of ${b.windowSlots} slots after each reading; expiry ${slotWhen(b.expirySlot, slot)}`],
       ["terms hash", [h("span", { class: "hash" }, hex(b.termsHash)), " ", yes(termsOk, termsOk ? "recomputed here from the bet's bytes: equal (this is what accepting signs)" : "differs from the bet's bytes")]],
-      ["evidence", b.forA.length || b.forB.length || b.attestedA.length || b.attestedB.length ? [`for A from ${[...b.forA.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)), ...b.attestedA.map((s) => "attested " + short(s))].join(", ") || "none"}; for B from ${[...b.forB.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)), ...b.attestedB.map((s) => "attested " + short(s))].join(", ") || "none"}`, b.stateCode === 2 ? `; the window ends ${slotWhen(b.windowEndSlot, slot)}` : ""] : "none yet"],
+      ["evidence", b.forA.length || b.forB.length || b.attestedA.length || b.attestedB.length ? [`for A from ${[...b.forA.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)), ...b.attestedA.map((s) => "attested machine " + s.slice(0, 12))].join(", ") || "none"}; for B from ${[...b.forB.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)), ...b.attestedB.map((s) => "attested machine " + s.slice(0, 12))].join(", ") || "none"}`, b.stateCode === 2 ? `; the window ends ${slotWhen(b.windowEndSlot, slot)}` : ""] : "none yet"],
       ["outcome", b.stateCode >= 3 ? h("b", {}, `row ${b.row}: ${ROW_WORDS[b.row] || ""} → ${b.winner === "refund" ? "each party its stake" : b.winner + " has both stakes"}`) : `if settled now: row ${out.row}, ${ROW_WORDS[out.row]}`],
     ]),
     evidence.list.length ? [h("h3", {}, "The readings this bet took"),
@@ -437,10 +436,11 @@ function actions(bet, b, role, slot, url, { refusal, baseOk, termsOk }) {
     items.push(h("div", { class: "row" }, h("label", {}, "or submit a request already answered", h("input", { id: "submit-req", class: "wide", spellcheck: "false" })),
       btn("Submit it", async () => done("submitted", [[await submitIx(bet, $("submit-req").value.trim())]], { words: `Submit a request's reading to bet ${bet}. Only the fee is yours.` }))));
     const settleable = (b.stateCode === 2 && slot > Number(b.windowEndSlot)) || (b.stateCode === 1 && slot > Number(b.expirySlot));
-    if (settleable) items.push(btn("Settle (anyone)", async () => done("settled", [[await createAtaIx(signer.address, b.partyA, C.mint), await createAtaIx(signer.address, b.partyB, C.mint), await eix.settle(signer.address, b58decode(bet), await aTok(), await bTok())]],
-      { words: `Settle bet ${bet}: the vault pays as the table says. Your wallet pays the fee and the rent of either party's token account if it has none.` })));
-    if (role) items.push(btn("Concede: both stakes to my opponent now", async () => done("conceded", [[await createAtaIx(signer.address, role === "A" ? b.partyB : b.partyA, C.mint), await eix.concede(signer.address, b58decode(bet), await (role === "A" ? bTok() : aTok()))]],
-      { words: `Concede bet ${bet}: both stakes, yours included (${tokens(role === "A" ? b.stakeA : b.stakeB)}, already in its vault), go to your opponent now. Nothing more leaves your token account.` })));
+    // Settling or conceding closes the bet in the same transaction: its rent back to A at once.
+    if (settleable) items.push(btn("Settle (anyone)", async () => done("settled and closed", [[await createAtaIx(signer.address, b.partyA, C.mint), await createAtaIx(signer.address, b.partyB, C.mint), ...await eix.settleAndClose(signer.address, b58decode(bet), await aTok(), await bTok(), b.partyA)]],
+      { words: `Settle bet ${bet}: the vault pays as the table says, and the bet closes, its rent to A. Your wallet pays the fee and the rent of either party's token account if it has none.` })));
+    if (role) items.push(btn("Concede: both stakes to my opponent now", async () => done("conceded and closed", [[await createAtaIx(signer.address, role === "A" ? b.partyB : b.partyA, C.mint), ...(role === "A" ? [await createAtaIx(signer.address, b.partyA, C.mint)] : []), await eix.concede(signer.address, b58decode(bet), await (role === "A" ? bTok() : aTok())), await eix.close(signer.address, b58decode(bet), await aTok(), b.partyA)]],
+      { words: `Concede bet ${bet}: both stakes, yours included (${tokens(role === "A" ? b.stakeA : b.stakeB)}, already in its vault), go to your opponent now, and the bet closes, its rent to A. Nothing more leaves your token account.` })));
   } else {
     if (resumable) items.push(h("p", { class: "warn" }, `A request you asked for (${short(resumable.request || "")}) is still open: `, btn("finish it (its rent back)", () => carryOn(bet, b, resumable))));
     items.push(btn("Close (anyone): the bet's rent back to A", async () => done("closed", [[await createAtaIx(signer.address, b.partyA, C.mint), await eix.close(signer.address, b58decode(bet), await aTok(), b.partyA)]], { words: `Close bet ${bet}: its rent goes back to A (your wallet pays the rent of A's token account if A has none). Only the fee is yours.` })));
@@ -517,7 +517,7 @@ function tabPoolCard(bet, b, checkUrl, ready) {
   const seatSel = h("select", {}, [b.seatB, b.seatA, ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
   const proverIn = h("input", { class: "wide", value: dev ? svc.prover : "", spellcheck: "false", placeholder: "the pool prover's Solana address" });
   const regIn = h("input", { class: "wide", value: dev || "", spellcheck: "false", placeholder: "its registration (hex), or direct=…&wss=…, as pqtlsn-sol prover registration prints it" });
-  // Blank: the fees a stock prover and seat take for this request (its template, checked), as the CLI offers them.
+  // Blank: the fees a stock prover and seat take for this request (its template, checked, the largest response limits), as the CLI offers them.
   const feeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" }), seatFeeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" });
   const give = h("pre", {});
   const terms = () => {
@@ -682,7 +682,22 @@ async function carryOn(bet, b, p) {
     if (name === "FULFILLED" && !p.submitted) {
       const age = Math.floor(Date.now() / 1000) - Number(r.head.RESULT_DATE);
       if (age > b.maxSkewS) blog(`the reading's server Date is ${age} s old, more than the bet's ${b.maxSkewS} s: it cannot be submitted; the request is only finished`, "warn");
-      else await submitOnce(bet, p.request);
+      else if (p.route !== "bridge" && !p.merged) {
+        // The reading rides in the transaction that settles and closes the request (this page is
+        // its requester). A refused Submit refuses that whole transaction: then it is submitted
+        // alone on the next round, and the request finished after it.
+        p.merged = true;
+        save();
+        try {
+          await finish(p, r, [await submitIx(bet, p.request)]);
+          p.submitted = p.closed = true;
+          save();
+        } catch (e) {
+          if (!(e instanceof SendError && e.outcome === "failed")) throw e;
+          blog(`the reading with the request's close was refused (${e.message}): submitting it alone`, "warn");
+        }
+        continue;
+      } else await submitOnce(bet, p.request);
       p.submitted = true;
       save();
     }
@@ -743,9 +758,10 @@ async function submitOnce(bet, request) {
   }
 }
 
-/** Settle and close the request: the page's own (it is the requester) by its own transaction; the
- *  bridge's by the bridge, as its requester. Nothing is sent that the request's state has done. */
-async function finish(p, r) {
+/** Settle and close the request: the page's own (it is the requester) by its own transaction, `lead`
+ *  first in it (the bet's Submit); the bridge's by the bridge, as its requester. Nothing is sent that
+ *  the request's state has done. */
+async function finish(p, r, lead = []) {
   if (p.route === "bridge") {
     if (!bridge || bridge.at !== p.at) throw new Error(`paste the link of the bridge at ${p.at} above and press Prove to let it close request ${p.request} (or wait out CLOSE_GRACE: anyone may then)`);
     const call = bridgeAt(bridge.at, bridge.token);
@@ -757,22 +773,19 @@ async function finish(p, r) {
   const hd = r.head;
   const me = signer.address;
   const reqTok = await ata(me, C.mint);
-  const ixs = [];
+  const ixs = [...lead];
   if (!hd.SETTLED) {
-    // The serving seat's owner is paid from a committed request; an uncommitted one has no serving
-    // seat (SEAT zero), and Settle reads neither the seat nor its owner's account: the first listed
-    // seat and the requester's own account fill those places.
+    // The serving seat's owner, which the request recorded at Commit (SEAT_OWNER), is paid from a
+    // committed request, whether or not the seat has closed since; an uncommitted one has no
+    // serving seat (SEAT zero), and Settle reads neither the seat nor its owner's account: the
+    // first listed seat and the requester's own account fill those places.
     const committed = hd.SEAT.some((x) => x);
     let seat = hd.SEAT, ownerTok = reqTok;
     const prover = b58encode(hd.SUBMITTER).replace(/^1{32}$/, me);
     const wallet = hd.BUILDER_WALLET && hd.BUILDER_WALLET.some((x) => x) ? b58encode(hd.BUILDER_WALLET) : C.services.builder;
     const atas = new Set([prover, me]);
     if (committed) {
-      const [seatAcc] = await freshAccounts(C.rpc, [b58encode(hd.SEAT)]);
-      const kind = seatAcc?.owner === C.programs.sol ? LL.kind(seatAcc.data).kind : null;
-      const ownerBytes = kind === "seat_closed" ? LL.seatClosed(seatAcc.data).OWNER : kind === "seat" ? LL.seat(seatAcc.data).OWNER : null;
-      const owner = ownerBytes ? b58encode(ownerBytes) : null;
-      if (!owner) throw new Error(`the request's seat ${b58encode(hd.SEAT)} is gone: it cannot be settled here`);
+      const owner = b58encode(hd.SEAT_OWNER);
       atas.add(owner);
       ownerTok = await ata(owner, C.mint);
     } else seat = r.seats[0];
@@ -780,8 +793,8 @@ async function finish(p, r) {
     ixs.push(await settleIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(p.request), seat, await ata(prover, C.mint), reqTok, ownerTok, await ata(wallet, C.mint)));
   }
   ixs.push(...await closeSettledIxs({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(me), b58decode(p.request), hd, reqTok));
-  const [sig] = await send([ixs], { spend: { words: `${hd.SETTLED ? "" : "Settle and "}close request ${p.request}: its fee escrow pays as the base program says, then its rent comes back to whoever paid it. Your wallet pays the fee and the rent of any token account the settlement needs that does not exist.` } });
-  blog(h("span", {}, "✓ settled and closed (", txLink(sig), ")"), "ok");
+  const [sig] = await send([ixs], { spend: { words: `${lead.length ? `Submit its reading to the bet, then ${hd.SETTLED ? "" : "settle and "}close` : `${hd.SETTLED ? "C" : "Settle and c"}lose`} request ${p.request}: its fee escrow pays as the base program says, then its rent comes back to whoever paid it. Your wallet pays the fee and the rent of any token account the settlement needs that does not exist.` } });
+  blog(h("span", {}, `✓ ${lead.length ? "submitted, " : ""}settled and closed (`, txLink(sig), ")"), "ok");
 }
 
 main().catch((e) => { (st ? st.set : console.error)(`error: ${e.message}`); console.error(e); });

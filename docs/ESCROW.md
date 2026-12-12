@@ -24,7 +24,11 @@ liked.
 
 `Propose` (party A, who deposits `stake_a`) creates the bet `["bet", party_a, party_b, id]` and its
 vault `["bvault", bet]` (a Token-2022 account of the pinned DREGG mint, the bet its authority). The
-bet holds every term, and nothing changes them after `Propose`:
+bet holds every term, and nothing changes them after `Propose`. It is sized to them (`PQESBET4`): 532 bytes of head and
+fixed terms, then the keys, the strike, the server name and the neutral lists in `pqtlsn_sol_wire::accept`'s wire form,
+which end the terms, then 512 bytes of attested evidence only when a measurement is listed. A bet of one key, a 4-byte
+strike, a 15-byte name and one neutral seat is 631 bytes (1,954,425 lamports at mainnet's rent; the fixed layout it
+replaces was 2,344 bytes, 6,365,400 lamports):
 
 - **the question**: the server's name, its pinned keys (SHA-256 of the SubjectPublicKeyInfo, one to
   four, or `name_only`), the request template's digest, the query's bytes and which of a request's
@@ -37,7 +41,8 @@ bet holds every term, and nothing changes them after `Propose`:
 - **the seats**: A's own seat (index 0), B's own seat (index 1), and the neutral side by
   `pqtlsn_sol_wire::accept`'s rule: neutral seats listed by address (2 to 9), and measurements, any
   attested seat whose record names one over the bet's floors (TCB status, evaluation, TCB date) being a
-  neutral seat nobody had to name, each counting as itself; with `q`, the number of neutral seats a side
+  neutral seat nobody had to name, each counting as its machine (its platform's PPID hash: several seat
+  identities on one TDX host are one neutral seat); with `q`, the number of neutral seats a side
   needs; and the provers neutral evidence must come from (none: either party's own proving);
 - **the time**: the accept deadline, the window, the expiry (all slots);
 - **the stakes**, in DREGG base units.
@@ -54,8 +59,8 @@ can ever answer is refused before it takes A's stake.
 `Accept` (party B, who deposits `stake_b`) names the bet's `terms_hash`
 (`Keccak("pqtlsn-escrow/terms/v1" || every term)`). B's signature is therefore on every term,
 including its own seat, the neutral seats, measurements, floors and provers, `q` and the keys, and on
-no other bet that might later stand at the same address (the hash covers `TERMS..TERMS_END`; the
-attested evidence after it changes).
+no other bet that might later stand at the same address (the hash covers the terms, from `TERMS` to the end of the
+lists; the head before them and the attested evidence after them change).
 
 **Provers.** A party proving for itself through the opponent's own seat is the base case and needs no
 list: that seat's operator is the one party with every reason not to help forge a reading for the other,
@@ -69,8 +74,11 @@ add nothing: a party never proves for the other.
 ## Evidence
 
 `Submit` (anyone) takes one sol-pqtlsn request account and the base program's attestation account of
-its seat (`["attest", seat]`, existing or not; another address is `ACCOUNT`). It counts as a reading of
-the bet's question when (FEEDS.md §0.1, with the bet's own terms):
+its seat (`["attest", seat]`). The attestation account is read only for a seat the bet does not list, which counts
+only by what its record says: it must be the base program's record at the seat's attestation address, checked with
+one `create_program_address` by the bump the record stores (another address is `ACCOUNT`); without one that seat is
+`NOT_PINNED`. A listed seat counts by its address, and any account stands in for its record. The reading counts as a
+reading of the bet's question when (FEEDS.md §0.1, with the bet's own terms):
 
 | Check | Refusal |
 |---|---|
@@ -87,17 +95,19 @@ the bet's question when (FEEDS.md §0.1, with the bet's own terms):
 | `Date >= not_before` | `PREMATURE` (18) |
 | a value of the strike's kind that the rule reads | `VALUE` (19) |
 | not A's own seat saying A, nor B's own seat saying B | `OWN_SEAT` (20) |
-| this (seat, side) not already recorded | `DUPLICATE` (21) |
+| this (seat, side) not already recorded (an attested neutral seat: this (platform, side)) | `DUPLICATE` (21) |
 | an attested neutral seat: fewer than 8 counted for that side | `FULL` (26) |
 | a full window still fits before the expiry | `LATE` (22) |
 
 Evidence is one bit per (listed seat, side), and per side a list of up to 8 attested neutral seats by
-address: no number of readings from one seat can crowd out another seat's. The first bit opens the window; every later bit extends
+platform (PPID hash): no number of readings from one seat, or from the seat identities of one TDX host, can crowd
+out another machine's. The first bit opens the window; every later bit extends
 it to a full window from itself, so no reading lands too late to be answered.
 
 `Submit` identifies the seat by its address alone. The bet pinned the address after checking the seat
 at `Propose`, and a seat's address never names another seat (it is derived from the digest of its owner,
-the cluster's genesis, its first key and first expiry, and a closed seat leaves a tombstone). So a seat closed after it signed cannot void its
+the cluster's genesis, its first key and first expiry, and that first key's record outlives the seat, so a closed
+seat's address is never a seat again). So a seat closed after it signed cannot void its
 reading, and a request closed after `Submit` changes nothing: the bet keeps its bits. An attested neutral
 seat is read by its record, which never changes its TD; a seat closed since still counts.
 
@@ -123,7 +133,15 @@ The bet records the row and the winner. Nothing moves but the two stakes, and on
 parties: settlement pays any DREGG account of the party (anyone can make one), so no party can hold
 it up by closing its own. `CancelUnaccepted` (anyone, after an unaccepted bet's deadline; `pqtlsn-sol escrow cancel`) returns
 A's stake; `Close` (anyone, once settled) closes the bet and the vault. Both return the rent to A,
-who paid it, and anything sent to the vault that was nobody's stake goes to A's token account.
+who paid it, and anything sent to the vault that was nobody's stake goes to A's token account. The clients send
+`Close` in the transaction that settles or concedes (`pqtlsn-sol escrow settle`, `escrow concede`, the escrow page), so
+A's rent comes back at settlement; `escrow close` is for a bet settled by a client that left it open.
+
+**Transactions.** A bet A proves for itself through B's seat is seven transactions: `Propose`; `Accept`; the request;
+its upload and `Commit` (one transaction for a small response); B's seat's release carrying the first `Open`; `Submit`
+riding in the transaction that settles and closes the request (`escrow ask`: simulated first, so a refused `Submit`
+lands nothing, and the request is then finished alone); and `Settle` with `Close`
+(`a_bet_runs_in_seven_transactions_and_its_rent_returns_at_settlement`).
 
 The 5% builders' fee is the base program's, on each request's notary fees ([`DESIGN.md`](DESIGN.md) §4, "Outcomes and fees"). The
 escrow charges nothing on the stakes.
@@ -134,8 +152,8 @@ escrow charges nothing on the stakes.
 1. Its own seat (`pqtlsn-sol seat create`; it need not serve), a DREGG account, SOL for rent.
 2. Agrees with B, off-chain, on the question, the neutral seats, the stakes and the times. Reads the
    server's key with `pqtlsn probe <host>` and the template with `pqtlsn template <URL>`.
-3. `pqtlsn-sol escrow propose ...`. The bet's rent (0.0037698 SOL for 1,336 bytes plus the vault's
-   0.00075448 SOL at mainnet's rent of 2026-12-09 and 2026-12-10) comes back to A at `Close`.
+3. `pqtlsn-sol escrow propose ...`. The bet's rent (0.001954425 SOL for a 631-byte bet plus the vault's
+   0.000754475 SOL at mainnet's rent of 2,575 lamports a byte) comes back to A when the bet is settled and closed.
 4. After `not_before`: `pqtlsn-sol escrow ask --seat <B's seat> <bet>` asks exactly the bet's question
    as its own prover with B's seat serving, and submits the answer (`escrow submit --request` submits one
    answered elsewhere) within
@@ -155,7 +173,7 @@ escrow charges nothing on the stakes.
    the server's handshake and the request the tab sends 4.4 MB (10.2 s and 11.4 s in two runs against
    api.kraken.com through the bb2 relay, both answered, 2026-12-11); before it did, the tab sent 27 MB there and
    api.kraken.com closed the connection first, which concluded the request NO_ANSWER (`sol/DEVNET.md`).
-5. After the window: `pqtlsn-sol escrow settle` (or anyone does).
+5. After the window: `pqtlsn-sol escrow settle` (or anyone does), which closes the bet in the same transaction.
 
 **Party B (accepts, holds a seat):**
 1. Its own seat, run by B from an origin B controls: `pqtlsn-sol seat run`, or the seat page in a
@@ -169,7 +187,7 @@ escrow charges nothing on the stakes.
    <the hash it read> --url <the same URL>`.
 3. Keeps its seat serving through the window, and answers any request that lists it: its seat
    refusing to serve is its right, but then the neutral seats decide.
-4. If the value turns out against B, `pqtlsn-sol escrow concede` ends the bet at once.
+4. If the value turns out against B, `pqtlsn-sol escrow concede` ends the bet at once (and closes it).
 
 **Anyone** may submit a reading, settle, cancel an unaccepted bet after its deadline, and close.
 
@@ -210,7 +228,8 @@ escrow charges nothing on the stakes.
 ## Tests
 
 - `cd sol && cargo test -p pqtlsn-escrow --lib`: the decimal reading, every rule, every row of the
-  table, the terms hash, the window, and every evidence check against request bytes.
+  table, the bet sized to its terms and read back whole (`a_bet_is_sized_to_its_terms_and_read_back_whole`), the
+  terms hash, the window, and every evidence check against request bytes.
 - `cd sol && cargo test -p pqtlsn-sol-client --test escrow` (after `cargo-build-sbf --arch v3` in
   `sol/program`, and in `sol/escrow` with `SOL_PQTLSN_BASE_PROGRAM=BcGQUH7bqpdZuDGgUuDFgSAmKw2bjynjj4e29g34JJdz
   --sbf-out-dir ../target/deploy/litesvm`, the id the tests load the base program at): LiteSVM, both
@@ -224,6 +243,8 @@ escrow charges nothing on the stakes.
   the party. One test takes a request the base program fulfilled itself through B's seat (real
   ChaCha20-Poly1305 records, a real Jorts release, opened on-chain), then closes that request and B's
   seat: the evidence stands, and an opposing reading from A's seat makes it row 2.
+  `a_bet_runs_in_seven_transactions_and_its_rent_returns_at_settlement`: the seven transactions above, A's rent back at
+  settlement, and a refused part of a transaction landing nothing.
   `a_bet_with_an_attested_neutral_seat_settles`: a bet whose neutral side is a measurement; two TD seats
   nobody named, each read through its attestation record, count as two neutral seats and settle it to A
   (row 3); another measurement, a seat below the floors and the same seat twice are refused; with a prover
@@ -243,5 +264,6 @@ submitted: B's own seat said A (`Submit` 19,317 CU). Anyone settled after the 25
 100 DREGG; B's seat was paid its 300 DREGG seat fee for serving. The bet, the vault, the request and the tab's seat
 were closed. About 19 s of commands in all.
 
-Compute units (LiteSVM, 2026-12-10): `Propose` 25,706 with one neutral seat; `Accept` 6,202; `Submit`
-14,293; `Settle` 10,205.
+Compute units (LiteSVM, 2026-12-12, the escrow test binary): `Propose` 27,714-39,714 (the spread is the search for
+the bet's and vault's bumps); `Accept` 6,274; `Submit` 14,523-16,566; `Settle` 6,855-10,317; `Settle` with `Close`
+12,635; `Submit` with the request's `Settle`, `CloseBuffer` and `CloseRequest` 38,584.

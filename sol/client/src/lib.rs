@@ -13,6 +13,7 @@ pub mod attested_seat;
 pub mod canned;
 pub mod cli;
 pub mod closure;
+pub mod consumer;
 pub mod ctx;
 pub mod errors;
 pub mod escrow;
@@ -31,6 +32,7 @@ pub mod relay;
 pub mod seat_host;
 pub mod sentry;
 pub mod token;
+pub mod warm;
 
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_sol_seat::soltx::{self, AccountMeta, Address, Instruction};
@@ -50,7 +52,13 @@ pub const DREGG_MINT_MAINNET: Address = base58_32(b"XkeTXo1125vz5H9svJpGiw4JvLbN
 /// The program-derived address of `seeds` under `program`.
 #[must_use]
 pub fn pda(seeds: &[&[u8]], program: &Address) -> Address {
-    soltx::find_program_address(seeds, program).expect("some bump gives an address off the curve").0
+    pda_bump(seeds, program).0
+}
+
+/// [`pda`] and its bump: what an instruction that creates the account passes the program.
+#[must_use]
+pub fn pda_bump(seeds: &[&[u8]], program: &Address) -> (Address, u8) {
+    soltx::find_program_address(seeds, program).expect("some bump gives an address off the curve")
 }
 
 /// The upgradeable loader's ProgramData account of `program`, which names its upgrade authority.
@@ -108,9 +116,13 @@ pub struct Pdas {
 impl Pdas {
     /// The seat `create_seat` with these arguments makes: its address is the digest of them
     /// ([`seat::created`]).
-    pub fn seat(&self, owner: &Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64, link_key: &[u8; 32]) -> Address {
-        let digest = seat::digest(&Keccak256, owner, &seat::created(genesis, pk, expiry, link_key)).expect("CREATE_LEN bytes");
-        pda(&[SEAT_SEED, &digest], &self.program)
+    pub fn seat(&self, owner: &Address, genesis: &[u8; 32], pk: &[u8; 40], height: u8, expiry: u64, link_key: &[u8; 32]) -> Address {
+        self.seat_bump(owner, &seat::created(genesis, pk, height, expiry, link_key)).0
+    }
+    /// The seat created with `created` ([`seat::created`]) by `owner`, and its bump.
+    pub fn seat_bump(&self, owner: &Address, created: &[u8; seat::CREATE_LEN]) -> (Address, u8) {
+        let digest = seat::digest(&Keccak256, owner, created).expect("CREATE_LEN bytes");
+        pda_bump(&[SEAT_SEED, &digest], &self.program)
     }
     /// The record of the Jorts key `pk` (`pk_seed || pk_root`), made by the seat creation or
     /// rotation that brings the key in (`pqtlsn_sol_wire::account::key`).
@@ -119,6 +131,13 @@ impl Pdas {
     }
     pub fn request(&self, requester: &Address, nonce: u64) -> Address {
         pda(&[REQUEST_SEED, requester, &nonce.to_le_bytes()], &self.program)
+    }
+    /// The request of `requester` and `nonce`, and the bumps of its address and its escrow's, as
+    /// `CreateRequest` takes them.
+    pub fn request_bumps(&self, requester: &Address, nonce: u64) -> (Address, ix::RequestBumps) {
+        let (req, request) = pda_bump(&[REQUEST_SEED, requester, &nonce.to_le_bytes()], &self.program);
+        let (_, escrow) = pda_bump(&[ESCROW_SEED, &req], &self.program);
+        (req, ix::RequestBumps { request, escrow })
     }
     /// Whether the account at `address`, owned by `owner` with bytes `d`, is a request this
     /// program made: owned by the program, a request's magic and head, at the request PDA of the
@@ -152,6 +171,13 @@ impl Pdas {
     /// it; `CloseRequest` closes it, its rent to the request's payer.
     pub fn template(&self, requester: &Address, request: &Address) -> Address {
         pqtlsn_sol_seat::commit::create_with_seed(requester, &request::template_seed(request), &self.program)
+    }
+    /// The results account of a request of more than one request: the account at
+    /// `create_with_seed(requester, results_seed(request), program)` that holds the result rows of
+    /// its responses after the first ([`request::results_len`] bytes), made zeroed by its requester
+    /// before `CreateRequest`, which takes it; `Open` writes it, `CloseRequest` closes it.
+    pub fn results(&self, requester: &Address, request: &Address) -> Address {
+        pqtlsn_sol_seat::commit::create_with_seed(requester, &request::results_seed(request), &self.program)
     }
 }
 
@@ -203,22 +229,22 @@ impl Ix {
         create_associated_token(&payer, &self.builder, &self.mint)
     }
 
-    /// The owner closes its seat (no unsettled request names it); the rent, less the tombstone's,
-    /// to the owner.
+    /// The owner closes its seat (no unsettled request names it): the account closes, its rent to
+    /// the owner.
     pub fn close_seat(&self, owner: Address, seat: Address) -> Instruction {
         self.ix(vec![ws(owner), w(seat)], vec![ix::CLOSE_SEAT])
     }
 
-    /// The owner creates its seat with its first Jorts key `pk` (`pk_seed || pk_root`), which
-    /// may attest until `expiry`, and names its ML-DSA-87 link key by `link_key`, the key's
+    /// The owner creates its seat with its first Jorts key `pk` (`pk_seed || pk_root`) of
+    /// `height` (every key of the seat has it, `seat::HEIGHT`; it sizes the account and its rent),
+    /// which may attest until `expiry`, and names its ML-DSA-87 link key by `link_key`, the key's
     /// Keccak-256 ([`seat::link_key_hash`]): the one key a prover of a request naming this seat
     /// runs its session with, for the seat's life. The seat is at [`Pdas::seat`] of the same
     /// arguments.
-    pub fn create_seat(&self, owner: Address, genesis: &[u8; 32], pk: &[u8; 40], expiry: u64, link_key: &[u8; 32]) -> Instruction {
-        let seat = self.pdas.seat(&owner, genesis, pk, expiry, link_key);
-        let mut d = vec![ix::CREATE_SEAT];
-        d.extend(seat::created(genesis, pk, expiry, link_key));
-        self.ix(vec![ws(owner), w(seat), w(self.pdas.key(pk)), r(SYSTEM)], d)
+    pub fn create_seat(&self, owner: Address, genesis: &[u8; 32], pk: &[u8; 40], height: u8, expiry: u64, link_key: &[u8; 32]) -> Instruction {
+        let created = seat::created(genesis, pk, height, expiry, link_key);
+        let (seat, bump) = self.pdas.seat_bump(&owner, &created);
+        self.ix(vec![ws(owner), w(seat), w(self.pdas.key(pk)), r(SYSTEM)], ix::create_seat(&created, bump).to_vec())
     }
 
     /// Anyone posts it (`payer`, who pays the rent of the new key's record); the signature is by
@@ -249,9 +275,9 @@ impl Ix {
         seats: &[Address],
         c: &ix::CreateRequest,
     ) -> Instruction {
-        let req = self.pdas.request(&requester, c.nonce);
+        let (req, bumps) = self.pdas.request_bumps(&requester, c.nonce);
         let mut d = vec![0u8; c.len()];
-        let n = c.encode(&mut d).expect("sized by len");
+        let n = c.encode(bumps, &mut d).expect("sized by len");
         d.truncate(n);
         let mut accounts = vec![
             ws(payer),
@@ -267,8 +293,36 @@ impl Ix {
         if c.mode == request::MODE_POOL {
             accounts.push(w(self.pdas.template(&requester, &req)));
         }
+        if c.n_requests > 1 {
+            accounts.push(w(self.pdas.results(&requester, &req)));
+        }
         accounts.extend(seats.iter().map(|s| r(*s)));
         self.ix(accounts, d)
+    }
+
+    /// The system program's creation of `requester`'s results account for `req`, zeroed, of
+    /// [`request::results_len`] for its `n_requests` and `n_queries`, `rent` lamports from `funder`
+    /// (the request's payer): a transfer and `AllocateWithSeed`, as [`Ix::create_template`].
+    #[must_use]
+    pub fn create_results(&self, funder: Address, requester: Address, req: Address, len: usize, rent: u64) -> [Instruction; 2] {
+        self.seeded(funder, requester, self.pdas.results(&requester, &req), &request::results_seed(&req), len, rent)
+    }
+
+    /// A transfer of `rent` from `funder` to `at` and the `AllocateWithSeed` of `len` bytes there,
+    /// owned by the program, `requester` signing as the seed's base.
+    fn seeded(&self, funder: Address, requester: Address, at: Address, seed: &[u8], len: usize, rent: u64) -> [Instruction; 2] {
+        let mut fund = 2u32.to_le_bytes().to_vec();
+        fund.extend(rent.to_le_bytes());
+        let mut alloc = 9u32.to_le_bytes().to_vec();
+        alloc.extend(requester);
+        alloc.extend((seed.len() as u64).to_le_bytes());
+        alloc.extend(seed);
+        alloc.extend((len as u64).to_le_bytes());
+        alloc.extend(self.pdas.program);
+        [
+            Instruction { program: SYSTEM, accounts: vec![ws(funder), w(at)], data: fund },
+            Instruction { program: SYSTEM, accounts: vec![w(at), rs(requester)], data: alloc },
+        ]
     }
 
     /// The system program's creation of `requester`'s template buffer for `req`, `template_len`
@@ -278,20 +332,7 @@ impl Ix {
     /// `CreateAccountWithSeed`, which refuses an address anyone sent lamports to first.
     #[must_use]
     pub fn create_template(&self, funder: Address, requester: Address, req: Address, template_len: usize, rent: u64) -> [Instruction; 2] {
-        let buffer = self.pdas.template(&requester, &req);
-        let seed = request::template_seed(&req);
-        let mut fund = 2u32.to_le_bytes().to_vec();
-        fund.extend(rent.to_le_bytes());
-        let mut alloc = 9u32.to_le_bytes().to_vec();
-        alloc.extend(requester);
-        alloc.extend((seed.len() as u64).to_le_bytes());
-        alloc.extend(seed);
-        alloc.extend(((request::BUFFER_HEAD + template_len) as u64).to_le_bytes());
-        alloc.extend(self.pdas.program);
-        [
-            Instruction { program: SYSTEM, accounts: vec![ws(funder), w(buffer)], data: fund },
-            Instruction { program: SYSTEM, accounts: vec![w(buffer), rs(requester)], data: alloc },
-        ]
+        self.seeded(funder, requester, self.pdas.template(&requester, &req), &request::template_seed(&req), request::BUFFER_HEAD + template_len, rent)
     }
 
     /// `Write` of `bytes` into `requester`'s template buffer for `req`, at `offset` from the
@@ -388,11 +429,24 @@ impl Ix {
     }
 
     /// Anyone opens the next `budget` ciphertext bytes of the sealed buffer (`buffer`, as the
-    /// request records it at [`request::BUFFER`]).
-    pub fn open(&self, payer: Address, req: Address, buffer: Address, budget: u32) -> Instruction {
-        let mut d = vec![ix::OPEN];
-        d.extend(budget.to_le_bytes());
-        self.ix(vec![rs(payer), w(req), r(buffer)], d)
+    /// request records it at [`request::BUFFER`]) of the request `req` whose account bytes are
+    /// `d`: a request of more than one request writes its results account too.
+    pub fn open(&self, payer: Address, req: Address, d: &[u8], buffer: Address, budget: u32) -> Instruction {
+        let mut data = vec![ix::OPEN];
+        data.extend(budget.to_le_bytes());
+        let mut accounts = vec![rs(payer), w(req), r(buffer)];
+        if let Some(results) = self.results_of(&req, d) {
+            accounts.push(w(results));
+        }
+        self.ix(accounts, data)
+    }
+
+    /// The results account of the request `req` whose account bytes are `d`, if it has one (more
+    /// than one request).
+    #[must_use]
+    pub fn results_of(&self, req: &Address, d: &[u8]) -> Option<Address> {
+        let requester: Address = d.get(request::REQUESTER..request::REQUESTER + 32)?.try_into().ok()?;
+        (*d.get(request::N_REQUESTS)? > 1).then(|| self.pdas.results(&requester, req))
     }
 
     /// `submitter` closes its own buffer for `req`, its rent back to it: an upload no `Commit`
@@ -437,7 +491,7 @@ impl Ix {
             return None;
         }
         let budget = open_budget_after_release(usize::from(*d.get(request::N_QUERIES)?));
-        Some([self.release(payer, req, seat, masked, token), self.open(payer, req, buffer, budget)])
+        Some([self.release(payer, req, seat, masked, token), self.open(payer, req, d, buffer, budget)])
     }
 
     /// `seat` is the request's serving seat ([`request::SEAT`]; any account for a request never
@@ -500,6 +554,9 @@ impl Ix {
         if d[request::MODE] == request::MODE_POOL {
             accounts.push(w(self.pdas.template(&requester, &req)));
         }
+        if let Some(results) = self.results_of(&req, d) {
+            accounts.push(w(results));
+        }
         Some(self.ix(accounts, vec![ix::CLOSE_REQUEST]))
     }
 
@@ -561,7 +618,10 @@ mod tests {
             prover_pay: 0,
             check: 0,
             engines: request::ENGINES_AUTHENTICATED_ONLY,
-            prover: [0; 32],
+            n_requests: 1,
+            max_response_records: 0,
+            max_response_bytes: 0,
+            provers: &[],
             spki_sha256: [0; 32],
             server_name: b"a",
             template: [0; 32],

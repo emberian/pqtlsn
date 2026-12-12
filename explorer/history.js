@@ -6,10 +6,10 @@
 // be opened from them.
 
 import { b58decode, b58encode, b64decode, ascii, eq } from "./codec.js";
-import { verify, endorsementDigest } from "./jorts.js";
+import { verify, signatureIn, endorsementDigest } from "./jorts.js";
 import { programInstructions } from "./rpc.js";
 import { keccak256 } from "./crypto.js";
-import { tile, openRecords, splitHttp, releaseChecks } from "./tls.js";
+import { tile, openRecords, overLimit, splitHttp, releaseChecks, SUITES } from "./tls.js";
 
 /** One page of the transactions that named `address` (its newest `limit`, or those before
  *  `before`), oldest first, with this program's instructions in it. `events.older` is the
@@ -186,6 +186,34 @@ export function silentEvents(logs, L) {
   return out;
 }
 
+/** The request events a transaction's logs record: every `pqtlsn/request` event (`sol_log_data`,
+ *  `Program data: <tag> <body>`, layouts.json's `request_event`), which the program logs when an
+ *  `Open` concludes a request and when `Settle` pays it out, as `{ kind: "CONCLUDED" | "SETTLED",
+ *  request, state, code, responses, seat, submitter, slot (BigInt), resultKind, value (bytes) }`,
+ *  addresses base58 and a zero seat or submitter null. A body not of the layout's shape is left out. */
+export function requestEvents(logs, L) {
+  const E = L.L.request_event;
+  const out = [];
+  if (!E) return out;
+  const o = E.body;
+  for (const line of logs || []) {
+    if (!line.startsWith("Program data: ")) continue;
+    const f = line.slice("Program data: ".length).trim().split(" ").map((x) => { try { return b64decode(x); } catch { return null; } });
+    if (f.length !== 2 || !f[0] || !f[1] || ascii(f[0]) !== E.tag) continue;
+    const b = f[1];
+    if (b.length < o.VALUE || b[o.RESULT_LEN] > 128 || b.length !== o.VALUE + b[o.RESULT_LEN]) continue;
+    const kind = Object.keys(E.kinds).find((k) => E.kinds[k] === b[o.KIND]);
+    if (!kind) continue;
+    const dv = new DataView(b.buffer, b.byteOffset, b.length);
+    const addr = (at) => { const a = b.subarray(at, at + 32); return a.every((x) => x === 0) ? null : b58encode(a); };
+    out.push({
+      kind, request: b58encode(b.subarray(o.REQUEST, o.REQUEST + 32)), state: b[o.STATE], code: dv.getUint32(o.CODE, true), responses: b[o.RESPONSES],
+      seat: addr(o.SEAT), submitter: addr(o.SUBMITTER), slot: dv.getBigUint64(o.SLOT, true), resultKind: b[o.RESULT_KIND], value: b.slice(o.VALUE, o.VALUE + b[o.RESULT_LEN]),
+    });
+  }
+  return out;
+}
+
 /** Everything the page shows for a request from its ledger: the serving seat's endorsement
  *  checked, and for a released one the commitments checked, the records opened, the HTTP response.
  *  `account` (decoded request, if it still exists) gives `R`, the lock, the commit-by slot, the
@@ -218,7 +246,7 @@ function committed(g, L, commit, { program, request, instance, attempt, seat }) 
       program_id: b58decode(program), request: b58decode(request), instance, attempt, seat: b58decode(servingSeat),
       statement_digest: statementDigest, resp_commit: respCommit, lock: buf.lock, commit_by: commitBy,
     });
-    const leaf = verify(seat.pk, digest, buf.sig);
+    const leaf = verify(seat.pk, seat.height, digest, signatureIn(buf.sig, seat.height));
     jorts = { leaf, ok: leaf !== null, digest, epoch: seat.epoch };
   }
   const commitSlot = commit.slot != null ? BigInt(commit.slot) : null;
@@ -228,7 +256,7 @@ function committed(g, L, commit, { program, request, instance, attempt, seat }) 
 /** The attempts a Reopen ended (`g.reopened`), each as the ledger says it went: what its Commit put
  *  on-chain (`committed`), the Reopen's slot and transaction, and whether that Reopen struck the
  *  serving seat (the program logs `pqtlsn/silent` for the seat it strikes, under the authenticated
- *  engine only). `seats` maps a seat's address to `{ pk, epoch, genesis }` of its account, for the
+ *  engine only). `seats` maps a seat's address to `{ pk, height, epoch, genesis }` of its account, for the
  *  seats readable here. */
 export function reopenedAttempts(g, L, { account = null, program, request, seats = {} } = {}) {
   const instance = account ? account.head.CREATED_SLOT : g.instance;
@@ -267,12 +295,24 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   // CreateRequest once closed.
   const check = account ? account.head.CHECK ?? 0 : g.create?.d?.check ?? 0;
   const shape = account ? account.head.REQUEST_SHAPE : g.create?.d?.shape ?? null;
-  const opened = openRecords(checks.secret, t.records, { check, faulted: L.L.faulted, checkBits: L.L.check });
+  // How many requests the stream answers, and whether its records cross the request's limits (its
+  // OVER, which Commit computed from them; from the CreateRequest's limits once closed, 0 there
+  // being the largest).
+  const C = L.L.request_consts;
+  const requests = account ? account.head.N_REQUESTS : g.create?.d?.n_requests ?? 1;
+  const limits = account ? [account.head.MAX_RESPONSE_RECORDS, account.head.MAX_RESPONSE_BYTES]
+    : [g.create?.d?.max_response_records || C.LARGEST_RECORDS, g.create?.d?.max_response_bytes || C.MAX_BUFFER];
+  const crossing = overLimit(t.records.map((r) => 5 + r.ct.length + r.tag.length), ...limits);
+  const over = account ? account.head.OVER === 1 : crossing.over === "crossed";
+  // The suite the statement names, which Commit admitted (policy ChainSuite) and Open reads.
+  const suiteOk = statement.suite >> 8 === 0x13 && SUITES[statement.suite & 0xff] !== undefined;
+  const opened = suiteOk
+    ? openRecords(checks.secret, t.records, { suite: statement.suite & 0xff, check, over, faulted: L.L.faulted, checkBits: L.L.check })
+    : openRecords(checks.secret, t.records, { check, over, faulted: L.L.faulted, checkBits: L.L.check });
   const http = splitHttp(opened.plaintext);
-  const suiteOk = statement.suite === 0x1303;
   const nRecords = t.records.length;
   const accountOk = account
     ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), n: account.head.N_RECORDS === nRecords, r: eq(respCommit, account.head.RESP_COMMIT), lock: eq(buf.lock, account.head.RELEASE_LOCK), commitBy: account.head.COMMIT_BY === commitBy }
     : null;
-  return { stage: "released", ...base, checks, records: t.records, opened, http, suiteOk, nRecords, accountOk, program, request, check, shape };
+  return { stage: "released", ...base, checks, records: t.records, opened, http, suiteOk, nRecords, accountOk, program, request, check, shape, requests, limits, crossing, over };
 }

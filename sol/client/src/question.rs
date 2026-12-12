@@ -132,6 +132,22 @@ impl RequestArgs {
         self.data.as_ref().map(|p| std::fs::read(p).map_err(|e| format!("--data {}: {e}", p.display()))).transpose()
     }
 
+    /// The requests to `urls` (each a URL, or `@FILE` of them one a line: 1 to 32 on one server),
+    /// each with these headers and body, the values of the `redact` headers private.
+    pub fn requests(&self, urls: &[String], redact: &[String]) -> Res<Vec<pqtlsn_cli::notarize::Request>> {
+        let body = self.body()?;
+        pqtlsn_cli::notarize::url_list(urls)?
+            .iter()
+            .map(|u| {
+                let mut r = pqtlsn_cli::notarize::Request::get(u)?;
+                r.headers.clone_from(&self.headers);
+                r.redact_headers = redact.to_vec();
+                r.data.clone_from(&body);
+                Ok(r)
+            })
+            .collect()
+    }
+
     /// The encoded template of a request to `url` with these headers and body.
     pub fn template(&self, url: &str) -> Res<Vec<u8>> {
         let mut r = pqtlsn_cli::notarize::Request::get(url)?;

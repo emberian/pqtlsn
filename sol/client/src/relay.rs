@@ -40,9 +40,9 @@ pub fn vouch(key: &Keypair, request: [u8; 32]) -> Vouch {
     Vouch(Arc::new(move |kind, session, challenge| (kind == KIND_REQUEST).then(|| proof(&key, &request, session, challenge))))
 }
 
-/// Admits a prover whose key may commit an OPEN request of the program before its deadline
-/// (`rq::may_commit`: the requester of a self request, the named prover or anyone for a pool
-/// request), with at least `min_fees` of prover and seat fee escrowed, unless the relay's host
+/// Admits a prover whose key may commit an OPEN request of the program now, before its deadline
+/// (`rq::may_commit`: the requester of a self request; for a pool request a prover it lists, a
+/// later one once the first's window has passed, or anyone if it lists none), with at least `min_fees` of prover and seat fee escrowed, unless the relay's host
 /// also serves the request ([`Conflicts`]); and holds it while the request is still so, or once
 /// that key has committed it.
 pub struct RequestVouched {
@@ -62,7 +62,8 @@ pub struct RequestVouched {
 pub struct Conflicts {
     /// Seat accounts the host runs: a request listing any of them is refused.
     pub seats: Vec<[u8; 32]>,
-    /// The host's prover key: a request it may commit is refused to any other key.
+    /// The host's prover key: a request it may commit, now or once a window passes, is refused to
+    /// any other key.
     pub prover: Option<[u8; 32]>,
 }
 
@@ -93,11 +94,11 @@ impl ClaimCheck for RequestVouched {
         if !rq::is_request(&d) || d[rq::STATE] != rq::OPEN || slot >= u64_at(&d, rq::DEADLINE_SLOT) {
             return Err(Refusal::Closed);
         }
-        if !rq::may_commit(&d, &key) {
+        if !rq::may_commit(&d, &key, slot) {
             return Err(Refusal::NotTheProver);
         }
         let lists_ours = self.conflicts.seats.iter().any(|s| rq::lists(&d, s));
-        let competes = self.conflicts.prover.is_some_and(|p| p != key && rq::may_commit(&d, &p));
+        let competes = self.conflicts.prover.is_some_and(|p| p != key && rq::commit_from(&d, &p).is_some());
         if lists_ours || competes {
             return Err(Refusal::Conflict);
         }
@@ -154,14 +155,18 @@ mod tests {
         }
     }
 
-    /// A request account head: `mode`, `requester`, the named `prover`, fees, deadline slot 1000.
-    fn request(mode: u8, requester: [u8; 32], prover: [u8; 32], fees: u64) -> Vec<u8> {
+    /// A request account head: `mode`, `requester`, the listed `provers`, fees, opened at slot 0,
+    /// deadline slot 1000.
+    fn request(mode: u8, requester: [u8; 32], provers: &[[u8; 32]], fees: u64) -> Vec<u8> {
         let mut d = vec![0u8; rq::HEAD_LEN];
         d[..8].copy_from_slice(&rq::MAGIC);
         d[rq::STATE] = rq::OPEN;
         d[rq::MODE] = mode;
         d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(&requester);
-        d[rq::PROVER..rq::PROVER + 32].copy_from_slice(&prover);
+        d[rq::N_PROVERS] = provers.len() as u8;
+        for (i, p) in provers.iter().enumerate() {
+            d[rq::PROVERS + 32 * i..rq::PROVERS + 32 * (i + 1)].copy_from_slice(p);
+        }
         d[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&fees.to_le_bytes());
         d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].copy_from_slice(&1000u64.to_le_bytes());
         d
@@ -179,7 +184,7 @@ mod tests {
     fn a_relay_does_not_carry_what_its_host_serves() {
         let me = Keypair::from_seed(&[1; 32]);
         let (s, ch) = ([3u8; 32], [4u8; 32]);
-        let mut d = request(rq::MODE_POOL, [9; 32], [0; 32], 0);
+        let mut d = request(rq::MODE_POOL, [9; 32], &[], 0);
         d[rq::N_SEATS] = 2;
         d[rq::SEATS..rq::SEATS + 32].copy_from_slice(&[0x7a; 32]);
         d[rq::SEATS + 32..rq::SEATS + 64].copy_from_slice(&[0x5d; 32]);
@@ -194,7 +199,7 @@ mod tests {
         let host = Keypair::from_seed(&[2; 32]);
         c.conflicts.prover = Some(host.address());
         assert!(c.admit(&s, &ch, &proof(&host, &[7; 32], &s, &ch)).is_ok(), "the host's own prover");
-        let (mut c, _) = check(request(rq::MODE_SELF, me.address(), [0; 32], 0), 10, 0);
+        let (mut c, _) = check(request(rq::MODE_SELF, me.address(), &[], 0), 10, 0);
         c.conflicts.prover = Some(host.address());
         assert!(c.admit(&s, &ch, &proof(&me, &[7; 32], &s, &ch)).is_ok(), "a stranger's self request: no conflict");
     }
@@ -206,21 +211,26 @@ mod tests {
     fn the_key_that_may_commit_an_open_funded_request_is_admitted() {
         let (me, other) = (Keypair::from_seed(&[1; 32]), Keypair::from_seed(&[2; 32]));
         let (s, ch) = ([3u8; 32], [4u8; 32]);
-        let (c, _) = check(request(rq::MODE_SELF, me.address(), [0; 32], 50), 10, 0);
+        let (c, _) = check(request(rq::MODE_SELF, me.address(), &[], 50), 10, 0);
         assert_eq!(c.admit(&s, &ch, &proof(&me, &[7; 32], &s, &ch)), Ok(Admitted { key: me.address(), voucher: Some([7; 32]) }));
         assert_eq!(c.admit(&s, &ch, &proof(&other, &[7; 32], &s, &ch)), Err(Refusal::NotTheProver), "not the requester of a self request");
         assert_eq!(c.admit(&s, &[5; 32], &proof(&me, &[7; 32], &s, &ch)), Err(Refusal::NotTheProver), "another challenge");
         assert_eq!(c.admit(&[6; 32], &ch, &proof(&me, &[7; 32], &s, &ch)), Err(Refusal::NotTheProver), "another session");
         assert_eq!(c.admit(&s, &ch, &proof(&me, &[8; 32], &s, &ch)), Err(Refusal::Closed), "no such request");
-        // A pool request naming nobody: any key; naming one: that key only.
-        let (c, _) = check(request(rq::MODE_POOL, me.address(), [0; 32], 50), 10, 0);
+        // A pool request listing nobody: any key; listing one: that key only; listing a second:
+        // that one from the first's window's end on.
+        let (c, _) = check(request(rq::MODE_POOL, me.address(), &[], 50), 10, 0);
         assert!(c.admit(&s, &ch, &proof(&other, &[7; 32], &s, &ch)).is_ok());
-        let (c, _) = check(request(rq::MODE_POOL, me.address(), me.address(), 50), 10, 0);
+        let (c, _) = check(request(rq::MODE_POOL, me.address(), &[me.address()], 50), 10, 0);
         assert_eq!(c.admit(&s, &ch, &proof(&other, &[7; 32], &s, &ch)), Err(Refusal::NotTheProver));
+        let (c, _) = check(request(rq::MODE_POOL, me.address(), &[me.address(), other.address()], 50), rq::PROVER_WINDOW_SLOTS - 1, 0);
+        assert_eq!(c.admit(&s, &ch, &proof(&other, &[7; 32], &s, &ch)), Err(Refusal::NotTheProver), "inside the first's window");
+        let (c, _) = check(request(rq::MODE_POOL, me.address(), &[me.address(), other.address()], 50), rq::PROVER_WINDOW_SLOTS, 0);
+        assert!(c.admit(&s, &ch, &proof(&other, &[7; 32], &s, &ch)).is_ok(), "from its end");
         // Past its deadline; under the relay's least fees.
-        let (c, _) = check(request(rq::MODE_SELF, me.address(), [0; 32], 50), 1000, 0);
+        let (c, _) = check(request(rq::MODE_SELF, me.address(), &[], 50), 1000, 0);
         assert_eq!(c.admit(&s, &ch, &proof(&me, &[7; 32], &s, &ch)), Err(Refusal::Closed));
-        let (c, _) = check(request(rq::MODE_SELF, me.address(), [0; 32], 50), 10, 51);
+        let (c, _) = check(request(rq::MODE_SELF, me.address(), &[], 50), 10, 51);
         assert_eq!(c.admit(&s, &ch, &proof(&me, &[7; 32], &s, &ch)), Err(Refusal::Closed));
     }
 
@@ -229,7 +239,7 @@ mod tests {
     #[test]
     fn a_session_holds_while_its_request_is_open_or_committed_by_its_key() {
         let me = Keypair::from_seed(&[1; 32]);
-        let (c, v) = check(request(rq::MODE_POOL, [9; 32], [0; 32], 0), 10, 0);
+        let (c, v) = check(request(rq::MODE_POOL, [9; 32], &[], 0), 10, 0);
         let who = Admitted { key: me.address(), voucher: Some([7; 32]) };
         assert!(c.holds(&who));
         let set = |f: &dyn Fn(&mut Vec<u8>)| f(v.data.lock().unwrap().as_mut().unwrap());

@@ -99,10 +99,11 @@ function wsLink(url) {
   };
 }
 
-// A transport the page owns: bytes arrive as messages from the page.
+// A transport the page owns: bytes arrive as messages from the page, into `q`, the queue made when
+// the page asked for the session ("serve"): the prover may speak first, before the worker has
+// opened the journal and the link, and its bytes wait there.
 let pageQueue = null;
-function pageLink() {
-  const q = (pageQueue = jspiQueue());
+function pageLink(q) {
   return {
     opened: Promise.resolve(),
     recv: q.recv,
@@ -367,7 +368,7 @@ function appendJournal(bytes) {
   }
 }
 
-async function serve(msg) {
+async function serve(msg, q) {
   let journalArg = "";
   if (msg.journal) {
     try {
@@ -379,7 +380,7 @@ async function serve(msg) {
       postMessage({ type: "event", event: annotate({ event: "journal", ok: false, error: String(e && e.message || e) }) });
     }
   }
-  link = msg.sab ? sabLink(msg.sab) : msg.link ? wsLink(msg.link) : pageLink();
+  link = msg.sab ? sabLink(msg.sab) : msg.link ? wsLink(msg.link) : pageLink(q);
   await link.opened;
   postMessage({ type: "event", event: annotate({ event: "link-open", mode: msg.sab ? "sab" : "jspi" }) });
   const args = enc.encode((msg.args || "") + journalArg);
@@ -396,7 +397,8 @@ async function serve(msg) {
   postMessage({ type: "report", report: annotate(Object.assign(report, { serve_wall_ms: +wall.toFixed(1) })) });
 }
 
-// The program's CreateSeat data for this instance's Jorts key, and its address digest.
+// The program's CreateSeat data for this instance's Jorts key, but the bump of the seat's address
+// that ends it (the page derives the address and appends it), and its address digest.
 function createSeat(m) {
   const ptr = instance.exports.seat_alloc(64);
   view(ptr, 32).set(m.owner);
@@ -428,7 +430,12 @@ onmessage = (e) => {
   if (m.type === "bytes") pageQueue && pageQueue.feed(new Uint8Array(m.bytes));
   else if (m.type === "closed") pageQueue && pageQueue.end();
   else if (m.type === "init") ready = init(m).catch(fail);
-  else if (m.type === "serve") ready.then(() => instance && serve(m)).catch(fail);
+  else if (m.type === "serve") {
+    // A page-owned link's queue exists from this message on: what the page posts while the worker
+    // is still getting ready (opening the journal) is kept, not dropped.
+    const q = m.sab || m.link ? null : (pageQueue = jspiQueue());
+    ready.then(() => instance && serve(m, q)).catch(fail);
+  }
   else if (m.type === "create-seat") ready.then(() => postMessage({ type: "create-seat", result: createSeat(m) })).catch(fail);
   else if (m.type === "recover") ready.then(() => instance && recover(m)).catch(fail);
 };

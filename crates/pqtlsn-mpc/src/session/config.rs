@@ -103,6 +103,16 @@ pub const MAX_RESPONSE_LEN: usize = 1 << 24;
 /// ([`crate::net::MAX_TCP_FRAME`]), with room left for the frame's own bytes.
 pub const MAX_RESPONSE_CEILING: usize = crate::net::MAX_TCP_FRAME / 2;
 
+/// The [`Config::max_response_len`] a response limit of `max_records` records and `max_bytes`
+/// bytes needs: every record within the limit and the one that crosses it (at most
+/// `5 + MAX_PAYLOAD` bytes), each relayed after its four-byte length ([`crate::quorum::frame_records`]).
+#[must_use]
+pub fn response_ceiling(max_records: u32, max_bytes: u32) -> usize {
+    let records = usize::try_from(max_records).unwrap_or(usize::MAX).saturating_add(1);
+    let bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX).saturating_add(5 + pqtlsn_wire::records::MAX_PAYLOAD);
+    bytes.saturating_add(records.saturating_mul(4))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub group: NamedGroup,
@@ -113,6 +123,19 @@ pub struct Config {
     pub seal_links: bool,
     /// Size the offline preprocessing for request records up to this many plaintext bytes.
     pub max_request_len: usize,
+    /// How many requests the session sends at most, each its own record of up to
+    /// `max_request_len` bytes ([`pqtlsn_tls::request::check_requests`]): the preprocessing is made
+    /// for that many records and their responses. Default 1; at most
+    /// [`pqtlsn_tls::request::MAX_REQUESTS`]; more than one only under [`RequestSplit::Joint`].
+    pub requests: u8,
+    /// The response limit in records ([`pqtlsn_wire::records::over_limit`]): the prover stops
+    /// reading at the first record that crosses it or [`Config::max_response_bytes`], keeps that
+    /// record, and the commit rule exempts the stream from its `close_notify` requirement
+    /// ([`crate::respcheck::commit_rule`]). Default `u32::MAX`: no limit.
+    pub max_response_records: u32,
+    /// The response limit in bytes of records as a buffer holds them (each `5 + payload`). Default
+    /// `u32::MAX`: no limit.
+    pub max_response_bytes: u32,
     /// The most bytes of response the session carries, as it is relayed to the seats
     /// ([`crate::quorum::frame_records`]: each protected record as received, after a four-byte
     /// length). The prover stops reading the server past it (the session fails rather than
@@ -162,7 +185,7 @@ pub struct Config {
 }
 
 /// When a session is bound to what it is for: the application context, the server, the request
-/// template and the response check.
+/// templates, the response check and the response limit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BindAt {
     /// Before anything runs: the configuration and the hello name them and the session id hashes
@@ -195,20 +218,26 @@ impl BindAt {
 pub struct Binding {
     /// [`Config::context`].
     pub context: [u8; 32],
-    /// [`pqtlsn_tls::request::template_digest`] of the one request this session will encrypt.
+    /// [`pqtlsn_tls::request::requests_digest`] of the list of requests this session will
+    /// encrypt.
     pub template: [u8; 32],
     /// The release order, which must be the one the session was prepared under.
     pub release: table::Release,
     /// [`Config::response_check`].
     pub response_check: ResponseCheck,
+    /// [`Config::max_response_records`].
+    pub max_response_records: u32,
+    /// [`Config::max_response_bytes`].
+    pub max_response_bytes: u32,
     pub server_name: String,
 }
 
 impl Binding {
     /// Version of [`Binding::encode`].
-    pub const VERSION: u8 = 1;
+    pub const VERSION: u8 = 2;
 
-    /// `VERSION, context (32), template (32), release (1), response check (1), len (1), server name`.
+    /// `VERSION, context (32), template (32), release (1), response check (1), max response
+    /// records (4, BE), max response bytes (4, BE), len (1), server name`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut v = vec![Self::VERSION];
@@ -216,6 +245,8 @@ impl Binding {
         v.extend_from_slice(&self.template);
         v.push(self.release as u8);
         v.push(self.response_check as u8);
+        v.extend_from_slice(&self.max_response_records.to_be_bytes());
+        v.extend_from_slice(&self.max_response_bytes.to_be_bytes());
         v.push(u8::try_from(self.server_name.len()).unwrap_or(u8::MAX));
         v.extend_from_slice(self.server_name.as_bytes());
         v
@@ -224,15 +255,17 @@ impl Binding {
     /// [`Binding::encode`] read back: exactly those bytes, or `None`.
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() < 68 || b[0] != Self::VERSION || b.len() != 68 + usize::from(b[67]) {
+        if b.len() < 76 || b[0] != Self::VERSION || b.len() != 76 + usize::from(b[75]) {
             return None;
         }
-        let server_name = String::from_utf8(b[68..].to_vec()).ok()?;
+        let server_name = String::from_utf8(b[76..].to_vec()).ok()?;
         let this = Self {
             context: b[1..33].try_into().ok()?,
             template: b[33..65].try_into().ok()?,
             release: table::Release::from_byte(b[65])?,
             response_check: ResponseCheck::from_byte(b[66])?,
+            max_response_records: u32::from_be_bytes(b[67..71].try_into().ok()?),
+            max_response_bytes: u32::from_be_bytes(b[71..75].try_into().ok()?),
             server_name,
         };
         (this.encode() == b).then_some(this)
@@ -281,6 +314,9 @@ impl Config {
             engine: Engine::Authenticated,
             seal_links: true,
             max_request_len: 256,
+            requests: 1,
+            max_response_records: u32::MAX,
+            max_response_bytes: u32::MAX,
             max_response_len: MAX_RESPONSE_LEN,
             context: [0; 32],
             rho: crate::triple::RHO,
@@ -365,6 +401,13 @@ impl Config {
         }
         if self.rho > 128 {
             return Err("rho above 128");
+        }
+        if self.requests == 0 || usize::from(self.requests) > pqtlsn_tls::request::MAX_REQUESTS {
+            return Err("a session sends 1 to MAX_REQUESTS requests");
+        }
+        // A list is one record per request; a split cuts the one request's record.
+        if self.requests > 1 && self.request_split != RequestSplit::Joint {
+            return Err("a session of several requests sends each as one joint record: no request split");
         }
         if self.max_response_len > MAX_RESPONSE_CEILING {
             return Err("max_response_len above the ceiling one relayed frame carries");

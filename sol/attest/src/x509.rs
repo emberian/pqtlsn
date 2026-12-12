@@ -120,7 +120,7 @@ impl<'a> Cert<'a> {
     }
 
     /// Signed by `issuer_key`, issued under `issuer_cn`, and valid at `now`.
-    pub fn check(&self, issuer_cn: &[u8], issuer_key: &[u8; 64], now: i64, ecdsa: &impl P256) -> Result<()> {
+    pub fn check(&self, issuer_cn: &[u8], issuer_key: &[u8; 64], now: i64, ecdsa: &dyn P256) -> Result<()> {
         if self.issuer_cn != issuer_cn {
             return Err(Error::Mismatch("certificate issuer"));
         }
@@ -309,7 +309,7 @@ impl<'a> Crl<'a> {
     }
 
     /// Signed by `issuer_key` under `issuer_cn`, and current at `now`.
-    pub fn check(&self, issuer_cn: &[u8], issuer_key: &[u8; 64], now: i64, ecdsa: &impl P256) -> Result<()> {
+    pub fn check(&self, issuer_cn: &[u8], issuer_key: &[u8; 64], now: i64, ecdsa: &dyn P256) -> Result<()> {
         if self.issuer_cn != issuer_cn {
             return Err(Error::Mismatch("CRL issuer"));
         }

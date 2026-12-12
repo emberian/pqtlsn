@@ -60,9 +60,8 @@ use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
 use pqtlsn_crypto::wei25519::{self, WeiPoint};
 use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
-use pqtlsn_tls::request::ByteClass;
+use pqtlsn_tls::request::{ByteClass, Request};
 use pqtlsn_wire::table;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
@@ -193,27 +192,31 @@ pub trait HandshakeEngine {
     /// [`crate::quorum::sats_commitment`] of `server_application_traffic_secret_0`, which every
     /// party obtains from the computation; nothing else is revealed.
     fn application_keys(&mut self) -> Result<[u8; 32]>;
-    /// Encrypt the one request of the session: its records (header, ciphertext, tag each), in the
-    /// order they go on the wire. Bytes in `private` ranges are known to the prover only. Under a
-    /// key-update split ([`crate::keyupdate`]) the records change generation after the
-    /// `KeyUpdate` record.
-    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>>;
+    /// Check the session's list of requests and encrypt the first: its records (header,
+    /// ciphertext, tag each), in the order they go on the wire. Bytes in each request's private
+    /// ranges are known to the prover only. Under a key-update split ([`crate::keyupdate`], a list
+    /// of one) the records change generation after the `KeyUpdate` record.
+    fn encrypt_request(&mut self, requests: &[Request]) -> Result<Vec<Vec<u8>>>;
+    /// The record of the list's next request, one per call, `requests.len() - 1` calls after
+    /// [`HandshakeEngine::encrypt_request`]: the prover sends each on its clock while the
+    /// responses arrive.
+    fn next_request(&mut self) -> Result<Vec<u8>>;
     /// `CATS_1` after a key-update split, once the response is committed (for disclosure to a
     /// relying party, who checks it against [`crate::keyupdate::client_update_commitment`]).
     fn client_update_secret(&self) -> Option<Vec<u8>> {
         None
     }
-    /// Before the handshake, once the request is known: let the engine do what of the request's
+    /// Before the handshake, once the requests are known: let the engine do what of their
     /// encryption needs no key yet ([`SessionParty::garble_request`]: under the asymmetric engine
     /// the first record's stage is garbled, so its tables cross the link while the `ServerHello`
     /// is on its way and not between the client `Finished` and the request). The session then
-    /// encrypts this request and no other. Engines with nothing to prepare do nothing.
-    fn prepare_request(&mut self, _server_name: &str, _plaintext: &[u8], _private: &[Range<usize>]) -> Result<()> {
+    /// encrypts this list and no other. Engines with nothing to prepare do nothing.
+    fn prepare_request(&mut self, _server_name: &str, _requests: &[Request]) -> Result<()> {
         Ok(())
     }
     /// The commitment to all request records so far, as the seats compute it.
     fn request_commitment(&self) -> [u8; 32];
-    /// [`pqtlsn_tls::request::template_digest`] of the request every party checked; all zero
+    /// [`pqtlsn_tls::request::requests_digest`] of the list every party checked; all zero
     /// before a request.
     fn request_template(&self) -> [u8; 32];
     /// The application context fixed before key generation ([`Config::context`]).
@@ -227,6 +230,11 @@ pub trait HandshakeEngine {
     fn pad_commitment(&self) -> Option<[u8; 32]> {
         None
     }
+    /// Under sealed release, [`pqtlsn_wire::digest::masked_commitment`] of the seat's release as
+    /// the application stage output it.
+    fn masked_commitment(&self) -> Option<[u8; 32]> {
+        None
+    }
     /// [`crate::quorum::seat_keys_digest`] of the seats' keys as this party's roster holds them
     /// (none for an engine without seats).
     fn seat_keys(&self) -> [u8; 32] {
@@ -238,6 +246,11 @@ pub trait HandshakeEngine {
     /// The most response bytes the session carries ([`Config::max_response_len`], counted as
     /// [`crate::quorum::frame_records`] frames them): the driver reads no more from the server.
     fn max_response_len(&self) -> usize;
+    /// The response limit ([`Config::max_response_records`], [`Config::max_response_bytes`]): the
+    /// driver stops reading at the first record that crosses it, and keeps that record.
+    fn response_limit(&self) -> (u32, u32) {
+        (u32::MAX, u32::MAX)
+    }
     /// Have the statement signed and obtain `server_application_traffic_secret_0`.
     fn commit_and_release(&mut self, statement: &Statement) -> Result<Release>;
     /// Engines that resume a ticket ([`Engine::Resumption`], [`crate::ClearEngine::resuming`]):
@@ -493,13 +506,13 @@ mod tests {
             fn admission(&self, _: &Config, _: &[u8; 32]) -> crate::error::Result<Vec<u8>> {
                 Ok(Vec::new())
             }
-            fn request(&self, _: &Config, _: &[u8; 32]) -> crate::error::Result<()> {
+            fn request(&self, _: &Config, _: &[u8; 32], _: usize) -> crate::error::Result<()> {
                 Ok(())
             }
             fn response_admissible(&self, _: &[Vec<u8>]) -> bool {
                 false
             }
-            fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> crate::error::Result<()> {
+            fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: Option<&[u8; 32]>) -> crate::error::Result<()> {
                 Ok(())
             }
             fn verdicts(&self) -> &'static [crate::release::Verdict] {

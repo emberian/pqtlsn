@@ -1,6 +1,6 @@
-//! `JortsKeccak256` Everyday80: a WOTS+C one-time signature under a Merkle tree of `2^10` leaves,
-//! every hash a single Keccak-256 (`sol_keccak256`), 868-byte signatures that fit one Solana
-//! transaction, about 70-85k compute units to verify on-chain.
+//! `JortsKeccak256` Everyday80: a WOTS+C one-time signature under a Merkle tree of `2^h` leaves,
+//! every hash a single Keccak-256 (`sol_keccak256`), `868 + 20 (h - 10)` bytes a signature, about
+//! 60k compute units plus about 165 a level to verify on-chain.
 //!
 //! Taken from `qsag-core/src/jorts_keccak.rs` in `dregg-winter-workshop/qsag` at commit
 //! `f76ab7226645fce9c2880fd01f734784ea7246bc` (2026-12-08; Apache-2.0 OR MIT): the profile
@@ -12,12 +12,24 @@
 //! WOTS+C is Hülsing, Kudinov, Ronen and Yogev's (SPHINCS+C, IEEE S&P 2023, ePrint 2022/778). With
 //! 160-bit hashes and an 80-bit quantum rating the profile is below the 192- and 256-bit parameter
 //! sets NIST SP 800-208 approves for stateful hash-based signatures.
-//! The signer is `pqtlsn_crypto::jorts`.
+//! The signer is `pqtlsn_sol_seat::jorts`.
+//!
+//! **The height.** qsag fixes `h = 10`; here the height is the key's, from 1 to [`MAX_HEIGHT`], and
+//! the rest of the profile (`n`, `w`, `v`, `T`, the addresses) is qsag's unchanged. A seat account
+//! records its key's height (`account::seat::HEIGHT`) and the program verifies with it. qsag's
+//! theorem bounds the forgery of one signed leaf by an adversary's hash queries; the height only
+//! sets how many leaves a key signs with (`2^h`, so 65,536 at [`SEAT_HEIGHT`] against 1,024), the
+//! targets of the union over signed leaves. Every hash input carries its address (the leaf in the
+//! key-pair field of the chain, leaf, digest and binding calls; level and index in the tree's), so
+//! a query is aimed at one leaf or tree node and the per-leaf budgets sum to the adversary's own:
+//! the union costs nothing in the classical terms, and in the quantum ones (`8 (q + 1)^2` a leaf)
+//! adds at most `2^h` to `q`, against the `q <= 2^37` the theorem holds for. The ratings stand at
+//! every height here. A key's `pk_seed` is its own, so keys never share targets either.
 //!
 //! Every hash is `Trunc_20(Keccak-256(A || pk_seed || M))` with the 16-byte address
 //! `A = [profile | role | 0 0 | key_pair (4, LE) | idx1 (4, LE) | idx2 (4, LE)]`.
 //! A signature is `leaf (4, LE) || ctr (4, LE) || salt (20) || 32 chain nodes (20 each) ||
-//! 10 authentication siblings (20 each)`, bottom-up.
+//! h authentication siblings (20 each)`, bottom-up.
 //!
 //! Each leaf signs once. A notary seat keeps a journal of the leaves it used; the program keeps a
 //! bitmap per seat key, so two signatures under one leaf are a fault it can check itself.
@@ -26,10 +38,14 @@ use pqtlsn_wire::{ct_eq, Keccak};
 
 /// Profile byte of Everyday80 in every address.
 pub const PROFILE_EV80: u8 = 1;
-/// Tree height: `2^10` one-time leaves per key.
-pub const HEIGHT: usize = 10;
-/// Leaves per key.
-pub const LEAVES: usize = 1 << HEIGHT;
+/// The tallest tree a key may have: `2^16` one-time leaves, a used-leaf bitmap of 8,192 bytes
+/// (what one instruction may allocate with the rest of a seat account).
+pub const MAX_HEIGHT: usize = 16;
+/// The height of a seat process's key, plain or attested: 65,535 endorsements a key, so an
+/// attested seat is not replaced for want of leaves, and a plain seat rotates for its expiry.
+/// (A seat in a browser tab keeps a shorter tree: its key is made at each start and dies with
+/// the tab, `seat/wasm`.)
+pub const SEAT_HEIGHT: usize = 16;
 /// Hash output length `n`.
 pub const N: usize = 20;
 /// Winternitz parameter `w`.
@@ -44,8 +60,27 @@ pub const TARGET_SUM: usize = 640;
 pub const MAX_GRIND: u32 = 1 << 24;
 /// Public key: `pk_seed (20) || pk_root (20)`.
 pub const PK_LEN: usize = 2 * N;
-/// Signature length.
-pub const SIG_LEN: usize = 4 + 4 + N + V * N + HEIGHT * N;
+
+/// Leaves of a key of `height`.
+#[must_use]
+pub const fn leaves(height: usize) -> usize {
+    1 << height
+}
+
+/// Whether a key may have `height`: 1 to [`MAX_HEIGHT`].
+#[must_use]
+pub const fn valid_height(height: usize) -> bool {
+    height >= 1 && height <= MAX_HEIGHT
+}
+
+/// Signature length under a key of `height`.
+#[must_use]
+pub const fn sig_len(height: usize) -> usize {
+    4 + 4 + N + V * N + height * N
+}
+
+/// The longest signature: a key of [`MAX_HEIGHT`].
+pub const MAX_SIG_LEN: usize = sig_len(MAX_HEIGHT);
 
 /// Role byte at offset 1 of an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,14 +167,18 @@ fn trunc(b: &[u8]) -> [u8; N] {
     o
 }
 
-/// Verify an Everyday80 signature on a 32-byte digest under `pk = pk_seed || pk_root`. Returns the
-/// leaf it used, which the caller must record as spent.
+/// Verify an Everyday80 signature on a 32-byte digest under `pk = pk_seed || pk_root`, a key of
+/// `height`. Returns the leaf it used, which the caller must record as spent. `None` for a height
+/// out of range or a signature of another length than [`sig_len`]`(height)`.
 #[must_use]
-pub fn verify<H: Keccak>(h: &H, pk: &[u8; PK_LEN], digest: &[u8; 32], sig: &[u8; SIG_LEN]) -> Option<u32> {
+pub fn verify<H: Keccak>(h: &H, pk: &[u8; PK_LEN], height: usize, digest: &[u8; 32], sig: &[u8]) -> Option<u32> {
+    if !valid_height(height) || sig.len() != sig_len(height) {
+        return None;
+    }
     let pk_seed: &[u8; N] = pk[..N].try_into().ok()?;
     let leaf = u32::from_le_bytes(sig[0..4].try_into().ok()?);
     let ctr = u32::from_le_bytes(sig[4..8].try_into().ok()?);
-    if leaf as usize >= LEAVES || ctr >= MAX_GRIND {
+    if leaf as usize >= leaves(height) || ctr >= MAX_GRIND {
         return None;
     }
     let salt: &[u8; N] = sig[8..8 + N].try_into().ok()?;
@@ -157,7 +196,7 @@ pub fn verify<H: Keccak>(h: &H, pk: &[u8; PK_LEN], digest: &[u8; 32], sig: &[u8;
     }
     let mut cur = leaf_digest(h, pk_seed, leaf, &endpoints);
     let auth = &sig[8 + N + V * N..];
-    for level in 0..HEIGHT {
+    for level in 0..height {
         let sib: &[u8; N] = auth[level * N..(level + 1) * N].try_into().ok()?;
         let parent = leaf >> (level + 1);
         cur = if (leaf >> level) & 1 == 0 {
@@ -175,7 +214,11 @@ mod tests {
 
     #[test]
     fn sizes_match_qsag() {
-        assert_eq!(SIG_LEN, 868);
+        assert_eq!(sig_len(10), 868, "qsag's h = 10");
+        assert_eq!(sig_len(SEAT_HEIGHT), 988);
+        assert_eq!(MAX_SIG_LEN, 988);
+        assert_eq!(leaves(MAX_HEIGHT) / 8, 8_192, "the bitmap of the tallest key");
+        assert!(!valid_height(0) && valid_height(1) && valid_height(MAX_HEIGHT) && !valid_height(MAX_HEIGHT + 1));
         assert_eq!(PK_LEN, 40);
         assert_eq!(V * W_STEPS - TARGET_SUM, 352);
     }

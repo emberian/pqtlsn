@@ -43,7 +43,7 @@ fn up_to_date_quote_passes_with_its_collateral() {
     assert_eq!(a.fmspc, [0xb0, 0xc0, 0x6f, 0, 0, 0]);
     assert_eq!(a.tcb_eval, 17);
     let q = Quote::parse(UPTODATE).unwrap();
-    assert_eq!(a.measurement, binding::measurement(&HostSha, &q));
+    assert_eq!((a.image, a.platform), (binding::image(&HostSha, &q), binding::platform(&HostSha, &q)));
     assert_eq!(a.quote_digest, HostSha.hashv(&[q.signed]));
     // The level's date (2024-03-13, the TDX module's and the platform's level here).
     assert_eq!(a.tcb_date, 1_710_288_000);
@@ -194,4 +194,27 @@ fn stored_collateral_supersedes_only_forward() {
     assert_eq!(t.levels().count(), 2);
     let levels: Vec<_> = t.levels().collect();
     assert!(levels[0].sgx >= levels[1].sgx, "highest first");
+}
+
+/// Quotes of seat images on Google Cloud TDX VMs (`seat/image/gcp-2026-12-10`, `gcp-2026-12-11`):
+/// one image on three platforms (two firmware builds, two machine types) and a second image on one
+/// of those platforms. The image hash is the same wherever an image runs, the platform hash the
+/// same whatever runs on it. The values are `seat/image/releases.py`'s, an implementation of the
+/// two definitions apart from this crate's.
+#[test]
+fn gcp_quotes_split_into_image_and_platform() {
+    const C3_F21E: &[u8] = include_bytes!("../../../seat/image/gcp-2026-12-10/c3-standard-4.f21e6b48.quote");
+    const C4_8FD7: &[u8] = include_bytes!("../../../seat/image/gcp-2026-12-10/c4-standard-2.8fd75eca.quote");
+    const C4_F21E: &[u8] = include_bytes!("../../../seat/image/gcp-2026-12-10/c4-standard-2.f21e6b48.quote");
+    const PUBLIC_C4_F21E: &[u8] = include_bytes!("../../../seat/image/gcp-2026-12-11/devnet-public.c4-standard-2.f21e6b48.quote");
+    let split = |q: &[u8]| {
+        let q = Quote::parse(q).unwrap();
+        (pqtlsn_crypto::hex(&binding::image(&HostSha, &q)), pqtlsn_crypto::hex(&binding::platform(&HostSha, &q)))
+    };
+    let test_image = "34d86d709e1742ebfae4a4d36f6fc7cf536497cfdf4e86d1b62882af57831145";
+    let c4_f21e = "4b804665513c118e154d351f96d043bb78837b21c2a0f1eb6350f2a7340979c4";
+    assert_eq!(split(C3_F21E), (test_image.into(), "c650051e98b170cf1a0620c308d2aa6f82c0e45f6e985c9cbc84efd415be6542".into()));
+    assert_eq!(split(C4_8FD7), (test_image.into(), "4b2fa09feed8ea84e87361155ad7aebff43024d1fb1c169f6716ff5b813ff22e".into()));
+    assert_eq!(split(C4_F21E), (test_image.into(), c4_f21e.into()));
+    assert_eq!(split(PUBLIC_C4_F21E), ("6f96088cefebe1ce26bd2131928a70eca3afa21f829c353732a7872d7db674c8".into(), c4_f21e.into()));
 }

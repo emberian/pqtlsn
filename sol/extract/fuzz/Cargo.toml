@@ -23,3 +23,10 @@ bench = false
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "split"
+path = "fuzz_targets/split.rs"
+test = false
+doc = false
+bench = false

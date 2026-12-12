@@ -43,27 +43,77 @@ test("release and open fit one legacy transaction; no buffer gets none", () => {
   assert.equal(R.releaseAndOpen(release, payer, request, account), null, "no buffer");
   account.set(key(4), R.REQUEST.BUFFER);
   const ixs = R.releaseAndOpen(release, payer, request, account);
-  assert.equal(ixs.length, 4);
-  assert.deepEqual([...ixs[3].data], [R.OPEN, ...[14144 & 255, 14144 >> 8, 0, 0]]);
-  const { message, signers } = sol.legacyMessage(payer, ixs, new Uint8Array(32));
+  assert.equal(ixs.length, 3);
+  assert.deepEqual([...ixs[2].data], [R.OPEN, ...[14144 & 255, 14144 >> 8, 0, 0]]);
+  // With the compute-unit limit `sendAll` gives it, whatever its value: the size the Rust test pins.
+  const { message, signers } = sol.legacyMessage(payer, sol.withUnitLimit(ixs, sol.CU_MAX), new Uint8Array(32));
   assert.equal(signers.length, 1);
   assert.equal(sol.transaction(message, [new Uint8Array(64)]).length, 396);
 });
 
-test("every release transaction asks a compute-unit limit and offers the seats' release priority fee, which a wallet's summary counts", () => {
+test("every release transaction offers the seats' release priority fee, which a wallet's summary counts on the units asked", () => {
   const key = (b) => new Uint8Array(32).fill(b);
   const release = { program: key(9), keys: [{ key: key(1), signer: true, writable: true }], data: Uint8Array.from([R.RELEASE, ...new Uint8Array(R.RELEASE_LEN - 1)]) };
   const account = new Uint8Array(L.request_head.len);
   account.set(key(4), R.REQUEST.BUFFER);
   const withOpen = R.releaseAndOpen(release, key(1), key(2), account), alone = R.releaseAlone(release);
-  for (const [ixs, limit] of [[withOpen, R.CU_LIMIT], [alone, R.RELEASE_ROOM]]) {
+  for (const ixs of [withOpen, alone]) {
     const cb = ixs.filter((x) => b58encode(x.program) === sol.COMPUTE_BUDGET);
-    assert.deepEqual(cb.map((x) => x.data[0]), [2, 3], "SetComputeUnitLimit, then SetComputeUnitPrice");
-    assert.equal(new DataView(cb[0].data.buffer, cb[0].data.byteOffset + 1, 4).getUint32(0, true), limit);
-    assert.equal(new DataView(cb[1].data.buffer, cb[1].data.byteOffset + 1, 8).getBigUint64(0, true), BigInt(R.RELEASE_PRIORITY_FEE));
-    assert.equal(sol.priorityFee(ixs), BigInt(Math.ceil((R.RELEASE_PRIORITY_FEE * limit) / 1e6)));
+    assert.deepEqual(cb.map((x) => x.data[0]), [3], "SetComputeUnitPrice; the limit is sendAll's, from a simulation");
+    assert.equal(new DataView(cb[0].data.buffer, cb[0].data.byteOffset + 1, 8).getBigUint64(0, true), BigInt(R.RELEASE_PRIORITY_FEE));
+    const sized = sol.withUnitLimit(ixs, 68357);
+    assert.equal(sol.priorityFee(sized), BigInt(Math.ceil((R.RELEASE_PRIORITY_FEE * 68357) / 1e6)));
   }
   assert.equal(alone.at(-1), release);
   assert.equal(R.RELEASE_ROOM, 12000, "ix::RELEASE_ROOM: more than the release's measured 8.6k CU");
   assert.equal(sol.priorityFee([release]), 0n, "no price, no priority fee");
+});
+
+/** `fetch` for a cluster whose simulations use `units` (or refuse with `err`), whose sends land at
+ *  once; the transactions sent go to `sent`. */
+function cluster(units, sent, err = null) {
+  globalThis.fetch = async (_url, { body }) => {
+    const { id, method, params } = JSON.parse(body);
+    let result;
+    if (method === "simulateTransaction") result = { context: { slot: 1 }, value: { err, logs: err ? ["Program log: the request is not committed"] : [], unitsConsumed: units } };
+    else if (method === "getMinimumBalanceForRentExemption") result = 890880;
+    else if (method === "getLatestBlockhash") result = { context: { slot: 1 }, value: { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 1000 } };
+    else if (method === "sendTransaction") { sent.push(Uint8Array.from(atob(params[0]), (c) => c.charCodeAt(0))); result = "sig"; }
+    else if (method === "getSignatureStatuses") result = { value: [{ slot: 2, err: null, confirmationStatus: "confirmed" }] };
+    else throw new Error(`unexpected ${method}`);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), { headers: { "content-type": "application/json" } });
+  };
+}
+/** The compute-unit limit a sent legacy transaction asks, or null for none. */
+function limitOf(tx) {
+  const { message, keys } = sol.parseTx(tx);
+  const n = 3 + 1 + 32 * keys.length + 32;
+  let i = n + 1, found = null;
+  for (let k = 0; k < message[n]; k++) {
+    const program = keys[message[i]], nAcc = message[i + 1], len = message[i + 2 + nAcc];
+    const data = message.subarray(i + 3 + nAcc, i + 3 + nAcc + len);
+    if (program === sol.COMPUTE_BUDGET && data[0] === 2) found = new DataView(data.buffer, data.byteOffset + 1, 4).getUint32(0, true);
+    i += 3 + nAcc + len;
+  }
+  return found;
+}
+
+test("sendAll asks a priced transaction's simulated units and a margin, leaves an unpriced one's limit alone, and sends nothing a simulation refuses", async () => {
+  const k = await sol.localKey();
+  const signer = sol.keySigner(k);
+  const program = new Uint8Array(32).fill(9);
+  const release = { program, keys: [{ key: k.publicKey, signer: true, writable: true }], data: Uint8Array.from([R.RELEASE, ...new Uint8Array(R.RELEASE_LEN - 1)]) };
+  const scope = { known: { [b58encode(program)]: "the program", [sol.COMPUTE_BUDGET]: "the compute budget program" } };
+  const sent = [];
+  cluster(61234, sent);
+  await sol.sendAll("http://cluster.invalid/", signer, [R.releaseAlone(release), [release]], { scope, spend: { words: "test" }, pollMs: 1 });
+  assert.equal(limitOf(sent[0]), sol.cuLimit(61234));
+  assert.equal(sol.cuLimit(61234), 61234 + 6123 + 1000, "a tenth more and 1,000, as soltx::cu_limit");
+  assert.equal(limitOf(sent[1]), null, "no priority fee: the runtime's default limit, which costs nothing");
+  assert.equal(sol.cuLimit(1_300_000), sol.CU_MAX);
+  const none = [];
+  cluster(0, none, { InstructionError: [1, { Custom: 4 }] });
+  await assert.rejects(sol.sendAll("http://cluster.invalid/", signer, [R.releaseAlone(release)], { scope, spend: { words: "test" }, pollMs: 1 }),
+    (e) => e instanceof sol.SendError && e.outcome === "failed" && /simulation/.test(e.message) && /not committed/.test(e.message));
+  assert.equal(none.length, 0, "nothing sent");
 });

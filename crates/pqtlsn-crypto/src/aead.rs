@@ -3,7 +3,7 @@
 use crate::chacha20;
 use crate::ct::ct_eq;
 use crate::gcm;
-use crate::poly1305::poly1305;
+use crate::poly1305::poly1305_padded;
 use zeroize::Zeroize;
 
 /// An AEAD algorithm with a 12-byte nonce and 16-byte tag.
@@ -46,7 +46,8 @@ fn chacha20_poly1305_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertex
     let mut block0 = chacha20::block(key, 0, nonce);
     let mut otk: [u8; 32] = block0[..32].try_into().unwrap();
     block0.zeroize();
-    let tag = poly1305(&otk, &chacha20_poly1305_mac_data(aad, ciphertext));
+    let lens = [(aad.len() as u64).to_le_bytes(), (ciphertext.len() as u64).to_le_bytes()].concat();
+    let tag = poly1305_padded(&otk, &[aad, ciphertext, &lens]);
     otk.zeroize();
     tag
 }
@@ -56,7 +57,7 @@ fn chacha20_poly1305_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertex
 pub fn chacha20_poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(plaintext.len() + TAG_LEN);
     out.extend_from_slice(plaintext);
-    chacha20::xor_keystream(key, 1, nonce, &mut out);
+    xor_keystream_split(key, nonce, &mut out);
     let tag = chacha20_poly1305_tag(key, nonce, aad, &out);
     out.extend_from_slice(&tag);
     out
@@ -71,8 +72,25 @@ pub fn chacha20_poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciph
         return None;
     }
     let mut out = ct.to_vec();
-    chacha20::xor_keystream(key, 1, nonce, &mut out);
+    xor_keystream_split(key, nonce, &mut out);
     Some(out)
+}
+
+/// The RFC 8439 encryption keystream (from block 1) XORed into `data`, a large frame split over
+/// worker threads: part `i` starts at its own block counter, so the bytes are exactly those of one
+/// sequential pass. The engine's links carry frames of tens of megabytes (the leaky-AND blocks, the
+/// garbled tables), sealed and opened on the protocol thread, at 0.66 GB/s for one core.
+fn xor_keystream_split(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) {
+    const PART: usize = 1 << 20;
+    let threads = crate::platform::parallelism().min(data.len() / PART).max(1);
+    if threads == 1 {
+        chacha20::xor_keystream(key, 1, nonce, data);
+        return;
+    }
+    let span = data.len().div_ceil(threads).next_multiple_of(64);
+    crate::platform::each(data.chunks_mut(span).enumerate(), |(i, part)| {
+        chacha20::xor_keystream(key, 1u32.wrapping_add((i * span / 64) as u32), nonce, part);
+    });
 }
 
 /// Returns `ciphertext || 16-byte tag` under `alg`.
@@ -136,6 +154,7 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::poly1305::poly1305;
     use crate::{hex, unhex};
 
     // RFC 8439 section 2.8.2.
@@ -154,6 +173,22 @@ mod tests {
 
     fn nonce() -> [u8; 12] {
         unhex(NONCE).try_into().unwrap()
+    }
+
+    #[test]
+    fn a_split_keystream_is_the_sequential_one() {
+        let (k, n) = (key(), nonce());
+        for len in [(1 << 20) - 1, 3 << 20, (5 << 20) + 77] {
+            let pt: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let mut want = pt.clone();
+            chacha20::xor_keystream(&k, 1, &n, &mut want);
+            let mut got = pt.clone();
+            xor_keystream_split(&k, &n, &mut got);
+            assert_eq!(got, want, "{len}");
+            let sealed = chacha20_poly1305_seal(&k, &n, b"aad", &pt);
+            assert_eq!(&sealed[..len], &want[..]);
+            assert_eq!(chacha20_poly1305_open(&k, &n, b"aad", &sealed).as_deref(), Some(&pt[..]));
+        }
     }
 
     #[test]

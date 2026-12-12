@@ -56,6 +56,7 @@ use pqtlsn_sol_wire::context::SUBMITTER_DOMAIN;
 use pqtlsn_sol_wire::fees::{Asked, Floors};
 use pqtlsn_sol_wire::policy::{self, SeatKind};
 use pqtlsn_sol_wire::release::{Endorsement, ENDORSEMENT_LEN};
+use pqtlsn_sol_wire::timing::FINALITY_SLOTS;
 use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -243,6 +244,12 @@ pub struct Registration {
     /// The length of a pool request's template in its template buffer ([`request::TEMPLATE_LEN`]),
     /// what the seat's per-kB floor prices; 0 in self mode.
     pub template_len: u16,
+    /// The requests the session sends ([`request::N_REQUESTS`]) and the response limits the
+    /// request declares ([`request::MAX_RESPONSE_RECORDS`], [`request::MAX_RESPONSE_BYTES`]): what
+    /// the session must run with, and what the seat's floor prices.
+    pub n_requests: u8,
+    pub max_response_records: u16,
+    pub max_response_bytes: u32,
 }
 
 /// The verdict a seat sends, and the reason both sides give, for a request account whose policy
@@ -291,13 +298,56 @@ impl Registration {
             struck: *b.get(request::STRUCK)?,
             attempt: u32::from_le_bytes(at(b, request::ATTEMPT)?),
             template_len: u16::from_le_bytes(at(b, request::TEMPLATE_LEN)?),
+            n_requests: *b.get(request::N_REQUESTS)?,
+            max_response_records: u16::from_le_bytes(at(b, request::MAX_RESPONSE_RECORDS)?),
+            max_response_bytes: u32::from_le_bytes(at(b, request::MAX_RESPONSE_BYTES)?),
         })
     }
 
-    /// What of the request its fees price: its template's length and whether it is checked.
+    /// What of the request its fees price: its template's length, whether it is checked, its
+    /// count of requests and its response limits.
     #[must_use]
     pub fn asked(&self) -> Asked {
-        Asked { template_len: usize::from(self.template_len), checked: self.check & request::CHECK_TAGS != 0 }
+        Asked {
+            template_len: usize::from(self.template_len),
+            checked: self.check & request::CHECK_TAGS != 0,
+            requests: self.n_requests,
+            max_records: self.max_response_records,
+            max_bytes: self.max_response_bytes,
+        }
+    }
+
+    /// Set `cfg` to run this request: its count of requests, its response limits, and the relay
+    /// ceiling those limits need ([`pqtlsn_mpc::session::response_ceiling`]). What a prover's session for it runs with,
+    /// and what [`Self::runs`] holds a seat's session to.
+    pub fn configure(&self, cfg: &mut pqtlsn_mpc::session::Config) {
+        cfg.requests = self.n_requests;
+        cfg.max_response_records = u32::from(self.max_response_records);
+        cfg.max_response_bytes = self.max_response_bytes;
+        cfg.max_response_len = pqtlsn_mpc::session::response_ceiling(u32::from(self.max_response_records), self.max_response_bytes);
+    }
+
+    /// Whether a session under `cfg` runs exactly this request's count of requests and response
+    /// limits, with the relay ceiling they need: the read stops where the program computes the
+    /// crossing ([`pqtlsn_wire::records::over_limit`] against the account's limits), and the seat
+    /// books memory for no more ([`Self::configure`]).
+    #[must_use]
+    pub fn runs(&self, cfg: &pqtlsn_mpc::session::Config) -> bool {
+        let mut want = *cfg;
+        self.configure(&mut want);
+        (cfg.requests, cfg.max_response_records, cfg.max_response_bytes, cfg.max_response_len)
+            == (want.requests, want.max_response_records, want.max_response_bytes, want.max_response_len)
+    }
+
+    /// Whether `records`, as a prover would commit them for this request, are ones `Commit`
+    /// takes: they tile, and against the request's limits they are within or end at the record
+    /// that crosses one ([`pqtlsn_wire::records::Over::Crossed`]); never records past it.
+    #[must_use]
+    pub fn sealable(&self, records: &[Vec<u8>]) -> bool {
+        use pqtlsn_wire::records::{over_limit, tile, Over};
+        let buf = records.concat();
+        tile(&buf).is_some()
+            && !matches!(over_limit(records.iter().map(Vec::len), u32::from(self.max_response_records), self.max_response_bytes), Over::Past)
     }
 
     /// Whether `seat` is one of the request's listed seats and struck from it.
@@ -356,20 +406,28 @@ impl Registration {
 }
 
 /// The verdicts a chain seat sends of its own, before sol-pqtlsn's rules ([`policy::Rule`]).
-const OWN_VERDICTS: [Verdict; 12] = [
+const OWN_VERDICTS: [Verdict; 14] = [
     Verdict { name: UNKNOWN_POLICY.0, why: UNKNOWN_POLICY.1 },
     Verdict { name: "request not open", why: "the request account is not open before its deadline on the chain the notary watches" },
     Verdict { name: "seat not listed", why: "the request does not list this notary's seat" },
     Verdict { name: "seat struck", why: "this notary's seat is struck from the request: an earlier attempt's release did not land from it" },
     Verdict {
         name: "submitter not allowed",
-        why: "the request does not let this submitter commit it (self mode: its requester only; a named prover: that key only)",
+        why: "the request does not let this submitter commit it (self mode: its requester only; a pool request listing provers: those keys only)",
+    },
+    Verdict {
+        name: "submitter's window not open",
+        why: "the request lists this submitter after its first prover, whose window has not passed at the notary's finalized slot",
     },
     Verdict { name: "not the request's seat", why: "this notary's seat account does not hold its Jorts key and owner or does not name its link key" },
     Verdict { name: "seat fee too low", why: "the request's seat fee is below the least this notary works for, its template's size counted" },
     Verdict {
         name: "template too long",
         why: "the request's template is longer than the request this session carries (max_request_len), which the notary's limit bounds",
+    },
+    Verdict {
+        name: "limits not the request's",
+        why: "the session's count of requests or response limits are not the request's (N_REQUESTS, MAX_RESPONSE_RECORDS, MAX_RESPONSE_BYTES), or its relay ceiling is not the one they need",
     },
     Verdict {
         name: "submitter not proven",
@@ -552,6 +610,7 @@ impl DeferredSeat for ChainSeat {
             NotServable::NotListed { .. } => verdict("seat not listed"),
             NotServable::Struck { .. } => verdict("seat struck"),
             NotServable::NotAllowed { .. } => verdict("submitter not allowed"),
+            NotServable::NotYet { .. } => verdict("submitter's window not open"),
             _ => verdict("request not open"),
         })?;
         if !submitter_proven(&block.submitter, a.sid, &block.submitter_sig) {
@@ -577,14 +636,20 @@ impl DeferredSeat for ChainSeat {
         // A pool request's template is one record of at most the session's `max_request_len`,
         // which the hello already held to this notary's limit: a longer one is refused here, not
         // after the preprocessing (its encoding is the text and 8 bytes).
-        if usize::from(reg.template_len).saturating_sub(TEMPLATE_OVERHEAD) > a.cfg.max_request_len {
+        let n = usize::from(reg.n_requests.max(1));
+        if usize::from(reg.template_len).saturating_sub(TEMPLATE_OVERHEAD * n) > a.cfg.max_request_len * n {
             return Err(verdict("template too long"));
+        }
+        // A session bound at its hello runs the request's count and limits from the start; a
+        // prepared one adopts them at its binding, where `SeatHold::request` holds it to them.
+        if a.cfg.bind == pqtlsn_mpc::session::BindAt::Hello && !reg.runs(a.cfg) {
+            return Err(verdict("limits not the request's"));
         }
         // The seat fee the request pays is at least the least this seat works for, the template's
         // size priced (R6).
         check_seat_fee(&reg, &self.fees).map_err(|_| verdict("seat fee too low"))?;
         // This seat's account holds its key, owner and link key, checked before any work (F7).
-        check_seat(&*self.view, &self.address, &self.release_key.public_key(), &self.owner, a.seat_key)
+        check_seat(&*self.view, &self.address, &*self.release_key, &self.owner, a.seat_key)
             .map_err(|_| verdict("not the request's seat"))?;
         // The requester's own key is always served; any other takes one of the request's slots.
         let slot = if block.submitter == reg.requester { None } else { Some(self.sessions.take(block.request).ok_or(verdict("request busy"))?) };
@@ -611,17 +676,10 @@ fn statement_digest(message: &[u8]) -> Result<[u8; 32]> {
 /// private ranges: none in a pool request).
 const TEMPLATE_OVERHEAD: usize = 8;
 
-/// Records `Commit` takes: at most the largest buffer, tiling it.
-#[must_use]
-pub fn sealable(records: &[Vec<u8>]) -> bool {
-    let buf = records.concat();
-    buf.len() <= request::MAX_BUFFER as usize && pqtlsn_wire::records::tile(&buf).is_some()
-}
-
 /// The request account `account` names the template it was made for (and a pool request carries
 /// its bytes), and its policy takes the session: a session over any other request stops before a
 /// record is made.
-fn check_request(view: &dyn ChainView, account: &[u8; 32], cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32]) -> Result<()> {
+fn check_request(view: &dyn ChainView, account: &[u8; 32], cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<Registration> {
     let reg = view
         .account(account)?
         .as_deref()
@@ -634,7 +692,12 @@ fn check_request(view: &dyn ChainView, account: &[u8; 32], cfg: &pqtlsn_mpc::ses
     if let Some(why) = reg.refusal(cfg) {
         return Err(MpcError::Refused(why));
     }
-    Ok(())
+    // The list the template digest names has the account's count, and the session runs it with
+    // the account's limits: the seat endorses no other count of request records.
+    if count != usize::from(reg.n_requests) || !reg.runs(cfg) {
+        return Err(MpcError::Refused(verdict("limits not the request's").why));
+    }
+    Ok(reg)
 }
 
 /// One admitted chain-ordered session at a [`ChainSeat`].
@@ -652,6 +715,9 @@ pub(crate) struct ChainHold {
     token: Option<zeroize::Zeroizing<[u8; pqtlsn_sol_wire::release::TOKEN_LEN]>>,
     /// What the seat endorsed, and the bytes it handed the prover.
     endorsed: Option<(Endorsement, Vec<u8>)>,
+    /// The request account as read when the session was bound to it ([`SeatHold::request`]):
+    /// the count and limits its response is judged by.
+    bound: Option<Registration>,
     /// The request account as read once it held this session's commitment.
     committed: Option<Registration>,
     released: bool,
@@ -676,6 +742,7 @@ impl ChainHold {
             link_key,
             token: None,
             endorsed: None,
+            bound: None,
             committed: None,
             released: false,
             slot,
@@ -686,12 +753,15 @@ impl ChainHold {
 }
 
 impl SeatHold for ChainHold {
-    fn request(&mut self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32]) -> Result<()> {
-        check_request(&*self.seat.view, &self.request, cfg, template)
+    fn request(&mut self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<()> {
+        self.bound = Some(check_request(&*self.seat.view, &self.request, cfg, template, count)?);
+        Ok(())
     }
 
+    /// Records the request's `Commit` takes, against the limits of the request as the session
+    /// was bound to it.
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
-        sealable(records)
+        self.bound.is_some_and(|r| r.sealable(records))
     }
 
     /// Endorse the statement this seat accepted, for the records it holds: the request read again
@@ -714,6 +784,9 @@ impl SeatHold for ChainHold {
                 Err(MpcError::Protocol("a seat endorses one statement per session"))
             };
         }
+        if WAITING.load(Ordering::SeqCst) >= MAX_WAITS {
+            return Err(MpcError::Refused("this seat waits on as many commitments as it may: try again once some land or lapse"));
+        }
         let masked: [u8; MASKED_LEN] = masked.try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
         let resp_commit =
             pqtlsn_mpc::quorum::deferred_response_commitment(records).ok_or(MpcError::Refused("a response the program would not commit"))?;
@@ -723,7 +796,7 @@ impl SeatHold for ChainHold {
         if (reg.instance, reg.attempt) != self.at {
             return Err(MpcError::Refused("the request was reopened, or made again, since this session was admitted"));
         }
-        check_seat(&*s.view, &s.address, &s.release_key.public_key(), &s.owner, &self.link_key)?;
+        check_seat(&*s.view, &s.address, &*s.release_key, &s.owner, &self.link_key)?;
         let commit_by = commit_by(s.view.slot()?, reg.deadline_slot, records.iter().map(Vec::len).sum())?;
         if seat_expiry(&*s.view, &s.address)? < request::release_end(commit_by) {
             return Err(MpcError::Refused("this seat's key expires before the release window of a commitment now ends: rotate it"));
@@ -762,8 +835,10 @@ impl SeatHold for ChainHold {
             j.record(&Journaled { endorsement: e, engine: shared.engine, token: **token, masked })?;
         }
         let sig = s.release_key.endorse(message, &self.submitter, &e)?;
-        let sig: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN] = sig.as_slice().try_into().map_err(|_| MpcError::Malformed("endorsement signature"))?;
-        let bytes = e.in_buffer(sig).to_vec();
+        if sig.len() != pqtlsn_sol_wire::jorts::sig_len(s.release_key.height()) {
+            return Err(MpcError::Malformed("endorsement signature"));
+        }
+        let bytes = e.in_buffer(&sig).ok_or(MpcError::Malformed("endorsement signature"))?.to_vec();
         self.endorsed = Some((e, bytes.clone()));
         // From here the session costs the seat a wait on the chain, not work.
         self.slot = None;
@@ -797,8 +872,8 @@ impl SeatHold for ChainHold {
         }
         let token = self.token.as_ref().ok_or(MpcError::Protocol("release before the endorsement"))?;
         let s = &self.seat;
-        // A failed read of the seat account, or one showing none (a closed seat leaves its
-        // tombstone), teaches nothing: it is read again, as the posting is.
+        // A failed read of the seat account, or one showing none (a closed seat's account is gone),
+        // teaches nothing: it is read again, as the posting is.
         let mut unread: Option<Instant> = None;
         let data = loop {
             let read = s.view.account(&s.address);
@@ -810,7 +885,7 @@ impl SeatHold for ChainHold {
             }
             sleep(s.poll);
         };
-        check_seat_account(Some(&data), &s.release_key.public_key(), &s.owner, &self.link_key)?;
+        check_seat_account(Some(&data), &*s.release_key, &s.owner, &self.link_key)?;
         let masked: [u8; MASKED_LEN] = masked.try_into().map_err(|_| MpcError::Refused("the program opens SHA-256 suites only"))?;
         // Nothing is posted outside the window: a release that cannot land reveals nothing.
         let req = self.request;
@@ -872,12 +947,13 @@ impl DeferredProver for ChainProver {
         Ok(block.to_bytes().to_vec())
     }
 
-    fn request(&self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32]) -> Result<()> {
-        check_request(&*self.view, &self.request, cfg, template)
+    fn request(&self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<()> {
+        check_request(&*self.view, &self.request, cfg, template, count).map(|_| ())
     }
 
+    /// Records the request's `Commit` takes, against the limits the request account holds.
     fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
-        sealable(records)
+        self.view.account(&self.request).ok().flatten().as_deref().and_then(Registration::read).is_some_and(|r| r.sealable(records))
     }
 
     /// The seat's endorsement is checked here as `Commit` will judge it, before anything is sent
@@ -886,8 +962,9 @@ impl DeferredProver for ChainProver {
     /// on a leaf no commitment took, the key outliving the release window; and the commit-by slot
     /// is still ahead of the cluster. A `Commit` that would fail on any of it never publishes the
     /// pad.
-    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> Result<()> {
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: Option<&[u8; 32]>) -> Result<()> {
         use pqtlsn_wire::Keccak;
+        let salt = salt.ok_or(MpcError::Refused("a sealed statement: this program commits deferred ones"))?;
         let statement = pqtlsn_mpc::quorum::signed_part(message)
             .filter(|s| pqtlsn_wire::statement::kind_of(s) == Some(pqtlsn_wire::statement::Kind::SharedDeferred))
             .and_then(|s| <&[u8; STATEMENT_LEN]>::try_from(s).ok())
@@ -919,7 +996,7 @@ impl DeferredProver for ChainProver {
             lock: *parts.lock,
             commit_by: parts.commit_by,
         };
-        check_endorsement(&*self.view, &e, parts.sig)?;
+        check_endorsement(&*self.view, &e, &parts)?;
         if !lands_before(self.view.slot()?, 0, e.commit_by) {
             return Err(MpcError::Refused("the seat's commit-by slot has passed: no commitment of its endorsement can land"));
         }
@@ -931,13 +1008,14 @@ impl DeferredProver for ChainProver {
     }
 }
 
-/// The seat's endorsement `e` with signature `sig` as `Commit` will judge it: for the instance and
-/// attempt of the request the view shows ([`request::CREATED_SLOT`], [`request::ATTEMPT`]), from a
-/// seat the request has not struck, its commit-by slot at most the request's deadline, by the
-/// current Jorts key of the live seat account at `e.seat`, which does not expire before the release
-/// window of that slot ends, on a leaf no `Commit` took ([`pqtlsn_sol_wire::account::seat::LEAVES`]).
-/// Returns the leaf.
-pub fn check_endorsement(view: &dyn ChainView, e: &Endorsement, sig: &[u8; pqtlsn_sol_wire::jorts::SIG_LEN]) -> Result<u32> {
+/// The seat's endorsement `e` with the signature field of `parts` (the buffer's endorsement) as
+/// `Commit` will judge it: for the instance and attempt of the request the view shows
+/// ([`request::CREATED_SLOT`], [`request::ATTEMPT`]), from a seat the request has not struck, its
+/// commit-by slot at most the request's deadline, by the current Jorts key of the live seat account
+/// at `e.seat`, at the height it records, which does not expire before the release window of that
+/// slot ends, on a leaf no `Commit` took ([`pqtlsn_sol_wire::account::seat::LEAVES`]). Returns the
+/// leaf.
+pub fn check_endorsement(view: &dyn ChainView, e: &Endorsement, parts: &pqtlsn_sol_wire::release::InBuffer<'_>) -> Result<u32> {
     use pqtlsn_sol_wire::account::seat as st;
     let h = pqtlsn_crypto::keccak::Keccak256;
     let reg = view
@@ -962,9 +1040,12 @@ pub fn check_endorsement(view: &dyn ChainView, e: &Endorsement, sig: &[u8; pqtls
         return Err(MpcError::Refused("the seat's key expires before the release window of the endorsement's commit-by slot ends"));
     }
     let pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN] = seat[st::PK_SEED..st::PK_SEED + pqtlsn_sol_wire::jorts::PK_LEN].try_into().expect("40 bytes");
-    let leaf = pqtlsn_sol_wire::jorts::verify(&h, &pk, &e.digest(&h), sig)
+    let height = st::height_of(&seat).expect("a live seat");
+    let leaf = parts
+        .signature(height)
+        .and_then(|sig| pqtlsn_sol_wire::jorts::verify(&h, &pk, height, &e.digest(&h), sig))
         .ok_or(MpcError::Refused("the seat's endorsement does not verify under its key"))?;
-    if seat[st::LEAVES + leaf as usize / 8] & (1 << (leaf % 8)) != 0 {
+    if st::leaf_used(&seat, leaf) != Some(false) {
         return Err(MpcError::Refused("the seat's endorsement is on a leaf a commitment already took"));
     }
     Ok(leaf)
@@ -991,8 +1072,11 @@ pub enum NotServable {
     /// It lists the seat, struck ([`request::STRUCK`]): an earlier attempt's release did not land
     /// from it.
     Struck { request: [u8; 32], seat: [u8; 32] },
-    /// It does not let the submitter commit it ([`request::may_commit`]).
+    /// It does not let the submitter commit it ([`request::may_commit`]) at any slot.
     NotAllowed { request: [u8; 32], submitter: [u8; 32] },
+    /// It lists the submitter after its first prover, whose window ([`request::PROVER_WINDOW_SLOTS`]
+    /// from [`request::OPENED_SLOT`]) runs until `from`, past the finalized `slot` read.
+    NotYet { request: [u8; 32], submitter: [u8; 32], from: u64, slot: u64 },
     /// The view could not be read.
     Chain { request: [u8; 32], error: MpcError },
 }
@@ -1007,6 +1091,7 @@ impl NotServable {
             Self::NotListed { .. } => "the request does not list this seat",
             Self::Struck { .. } => "this seat is struck from the request",
             Self::NotAllowed { .. } => "the request does not let this submitter commit it",
+            Self::NotYet { .. } => "the request's first listed prover's window has not passed: this submitter may commit it only after",
             Self::Chain { .. } => "the chain view could not be read",
             Self::Absent { .. } | Self::Foreign { .. } | Self::Layout { .. } => "the request account is not a request of the program",
         }
@@ -1036,11 +1121,17 @@ impl core::fmt::Display for NotServable {
             Self::NotAllowed { request, submitter } => {
                 write!(
                     f,
-                    "request {} does not let {} commit it (its requester in self mode, or the prover it names)",
+                    "request {} does not let {} commit it (its requester in self mode, or a prover it lists)",
                     base58(request),
                     base58(submitter)
                 )
             }
+            Self::NotYet { request, submitter, from, slot } => write!(
+                f,
+                "request {} lists {} after its first prover: it may commit from slot {from} (the first prover's window), and the finalized slot is {slot}",
+                base58(request),
+                base58(submitter)
+            ),
             Self::Chain { request, error } => write!(f, "request {}: {error}", base58(request)),
         }
     }
@@ -1051,8 +1142,9 @@ impl std::error::Error for NotServable {}
 /// Before a session for `account` runs, and again before its seat endorses: it is a request
 /// account of the watched program, open, not past its deadline, lists `seat`
 /// ([`request::lists`]) and has not struck it ([`request::struck`]), and lets `submitter` commit
-/// it ([`request::may_commit`]): the rules `Commit` applies. Either engine (design D5). Returns
-/// it.
+/// it at the finalized slot read ([`request::may_commit`]: a pool request's later listed prover
+/// only once its first prover's window has passed, so a seat runs no session the window bars):
+/// the rules `Commit` applies. Either engine (design D5). Returns it.
 pub fn check_registered(
     view: &dyn ChainView,
     account: &[u8; 32],
@@ -1083,8 +1175,10 @@ pub fn check_registered(
     if request::struck(&data, seat) {
         return Err(NotServable::Struck { request: at, seat: *seat });
     }
-    if !request::may_commit(&data, submitter) {
-        return Err(NotServable::NotAllowed { request: at, submitter: *submitter });
+    match request::commit_from(&data, submitter) {
+        None => return Err(NotServable::NotAllowed { request: at, submitter: *submitter }),
+        Some(from) if slot < from => return Err(NotServable::NotYet { request: at, submitter: *submitter, from, slot }),
+        Some(_) => {}
     }
     Ok(r)
 }
@@ -1131,27 +1225,29 @@ pub fn seat_account_at(view: &dyn ChainView, seat: &[u8; 32]) -> Result<Vec<u8>>
 fn live_seat(seat: Option<&[u8]>) -> Result<&[u8]> {
     use pqtlsn_sol_wire::account::seat as st;
     let seat = seat.ok_or(MpcError::Refused("the seat is not an account of the program"))?;
-    if seat.get(..8) != Some(&st::MAGIC[..]) || seat.len() != st::LEN {
-        return Err(MpcError::Refused("the seat's account is not a live seat"));
-    }
+    st::height_of(seat).ok_or(MpcError::Refused("the seat's account is not a live seat"))?;
     Ok(seat)
 }
 
-/// The seat account at `seat` holds this seat's Jorts key `pk` and its owner `owner` (sol-review
-/// F7): a seat works only for an account that pays the seat fee to its own operator and whose key
-/// its endorsement verifies under. And it names this seat's ML-DSA-87 link key `link_key`: a
-/// prover runs a session only with the key the seat account names ([`opened_link_key`]), so a seat
-/// whose account names another refuses here instead of being refused by every prover.
-pub fn check_seat(view: &dyn ChainView, seat: &[u8; 32], pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN], owner: &[u8; 32], link_key: &[u8]) -> Result<()> {
-    check_seat_account(view.account(seat)?.as_deref(), pk, owner, link_key)
+/// The seat account at `seat` holds this seat's Jorts key `key` (its public key and its height)
+/// and its owner `owner` (sol-review F7): a seat works only for an account that pays the seat fee to
+/// its own operator and whose key its endorsement verifies under. And it names this seat's
+/// ML-DSA-87 link key `link_key`: a prover runs a session only with the key the seat account names
+/// ([`opened_link_key`]), so a seat whose account names another refuses here instead of being
+/// refused by every prover.
+pub fn check_seat(view: &dyn ChainView, seat: &[u8; 32], key: &dyn ReleaseKey, owner: &[u8; 32], link_key: &[u8]) -> Result<()> {
+    check_seat_account(view.account(seat)?.as_deref(), key, owner, link_key)
 }
 
 /// [`check_seat`] of the seat account's data as read (`None`: no account of the program there).
-pub fn check_seat_account(seat: Option<&[u8]>, pk: &[u8; pqtlsn_sol_wire::jorts::PK_LEN], owner: &[u8; 32], link_key: &[u8]) -> Result<()> {
+pub fn check_seat_account(seat: Option<&[u8]>, key: &dyn ReleaseKey, owner: &[u8; 32], link_key: &[u8]) -> Result<()> {
     use pqtlsn_sol_wire::account::seat as st;
     let seat = live_seat(seat)?;
-    if seat[st::PK_SEED..st::PK_SEED + pqtlsn_sol_wire::jorts::PK_LEN] != pk[..] || seat[st::OWNER..st::OWNER + 32] != owner[..] {
+    if seat[st::PK_SEED..st::PK_SEED + pqtlsn_sol_wire::jorts::PK_LEN] != key.public_key()[..] || seat[st::OWNER..st::OWNER + 32] != owner[..] {
         return Err(MpcError::Refused("the seat account does not hold this seat's key and owner"));
+    }
+    if st::height_of(seat) != Some(key.height()) {
+        return Err(MpcError::Refused("the seat account records another key height than this seat's key has"));
     }
     if seat[st::LINK_KEY..st::LINK_KEY + 32] != link_key_hash(link_key) {
         return Err(MpcError::Refused("the seat account names another link key than this seat's"));
@@ -1173,30 +1269,27 @@ pub fn check_seat_fee(reg: &Registration, fees: &Floors) -> Result<()> {
 }
 
 /// The part of every commit window that does not grow with the response: the seat's finalized
-/// read trails the cluster by [`FINALITY_SLOTS`], and the endorsement's way to the prover with the
-/// prover's reads before its first transaction (its check of the endorsement, the request, its
-/// buffer and the rent: about 8 agreed reads) takes about 16 slots more.
-pub const COMMIT_BASE: u64 = FINALITY_SLOTS + 16;
+/// read trails the cluster by at most [`FINALITY_SLOTS`], and the endorsement's way to the prover
+/// with the prover's reads before its first transaction
+/// ([`pqtlsn_sol_wire::timing::ENDORSED_READS_MS`]) lasts 43 slots more at the fastest slot:
+/// `FINALITY_SLOTS + lasting(ENDORSED_READS_MS)`, 75.
+pub const COMMIT_BASE: u64 = 75;
 
 /// Slots a seat's endorsement gives the prover to land the commitment of `records_len` bytes of
 /// response records: [`COMMIT_BASE`] and the upload's own [`crate::commit::slots_for_upload`]. The
 /// commit-by slot it signs is `min(finalized slot + commit_window, deadline)` ([`commit_by`]), and
-/// `Commit` lands strictly before it. One small record: 168 slots, about 67 s at 400 ms a slot; the
-/// largest buffer: [`request::MAX_COMMIT_WINDOW_SLOTS`], which the program's statement skew
-/// ([`request::STATEMENT_SKEW`]) covers. A prover's client sizes its default deadline from the same
-/// numbers.
+/// `Commit` lands strictly before it. One small record: 291 slots, at least 43 s (62 s at the
+/// 215 ms measured on mainnet-beta); the largest buffer: [`request::MAX_COMMIT_WINDOW_SLOTS`],
+/// which the program's statement skew ([`request::STATEMENT_SKEW`]) covers. A prover's client
+/// sizes its default deadline from the same numbers.
 #[must_use]
 pub fn commit_window(records_len: usize) -> u64 {
     COMMIT_BASE + crate::commit::slots_for_upload(records_len)
 }
 
-/// How far a finalized read trails the cluster's newest slot (about 13 s): a transaction sent
-/// once a finalized read shows slot `s` lands at about `s + FINALITY_SLOTS` or later.
-pub const FINALITY_SLOTS: u64 = 32;
-
 /// The longest a slot takes in the wall-clock bounds derived from slot counts ([`commit_wait`],
-/// [`release_wait`], [`hold_wait`]): [`request::SLOT_TIME_MS`], the program's.
-pub const SLOT_TIME: Duration = Duration::from_millis(request::SLOT_TIME_MS);
+/// [`release_wait`], [`hold_wait`]): [`pqtlsn_sol_wire::timing::SLOWEST_SLOT_MS`].
+pub const SLOT_TIME: Duration = Duration::from_millis(pqtlsn_sol_wire::timing::SLOWEST_SLOT_MS);
 
 /// The commit-by slot a seat signs when it endorses `records_len` bytes of response records at
 /// finalized slot `finalized` for a request whose deadline slot is `deadline`: `min(finalized +
@@ -1318,11 +1411,20 @@ fn wait_committed_within(view: &dyn ChainView, e: &Endorsement, poll: Duration, 
 /// Rounds that every wait for a commitment in this process together makes per poll interval:
 /// with more waits than this, each polls less often (one round every `poll * ceil(waits / 4)`), so
 /// the waits' load on the RPC stays one rate however many endorsed sessions wait. A seat's waits
-/// are at most its key's leaves (1,023): at the stock 500 ms poll a wait reads the chain at least
-/// every 128 s, inside the release window of 600 slots that starts at the commit-by slot, so a
-/// commitment in the commit window's last slot is still released. A hold whose commitment landed
-/// posts at its own poll ([`post_until_seen`]): it is a committed request that pays this seat.
+/// are at most [`MAX_WAITS`] (it endorses no further session while that many run, plus the
+/// sessions it admitted that were already past that check): at the stock 500 ms poll a wait reads
+/// the chain at least every 128 s, inside the release window of 600 slots that starts at the
+/// commit-by slot, so a commitment in the commit window's last slot is still released. A hold
+/// whose commitment landed posts at its own poll ([`post_until_seen`]): it is a committed request
+/// that pays this seat.
 pub const WAIT_ROUNDS_PER_POLL: usize = 4;
+
+/// The most waits for a commitment a seat process runs before it endorses no further session
+/// ([`ChainHold::endorse`] refuses): the bound [`WAIT_ROUNDS_PER_POLL`] rests on. It was its key's
+/// leaves while a key had 1,023 endorsements; a key of `jorts::SEAT_HEIGHT` has 65,535, so the
+/// bound is its own. Each wait lasts one commit window at most (`request::MAX_COMMIT_WINDOW_SLOTS`,
+/// at most 953 s at the slowest slot), so a seat reaches it only past one endorsement a second.
+pub const MAX_WAITS: usize = 1_023;
 
 /// Waits for a commitment running in this process.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
@@ -1357,7 +1459,8 @@ pub fn takes_releases(r: &Registration) -> bool {
 }
 
 /// How long a seat waits for a release it posted to show in its view before it posts the same
-/// release again (finality is about 32 slots, some 13 s).
+/// release again (finalized trails the newest slot by at most `FINALITY_SLOTS`, 32: at most 19 s at
+/// the slowest slot, and 0 to 2 slots on the clusters measured).
 pub const REPOST_AFTER: Duration = Duration::from_secs(20);
 
 /// Post the seat's release for the instance and attempt `at` of `request` and post the same release again
@@ -1674,7 +1777,7 @@ impl FakeChain {
             request::STATEMENT_DIGEST,
             request::RESP_COMMIT,
             request::SATS_COMMIT,
-            request::SID,
+            request::SEAT_OWNER,
             request::PAD,
             request::BUFFER,
             request::RELEASE_LOCK,
@@ -1738,9 +1841,23 @@ impl FakeChain {
         self.edit(&address, |b| b[request::STATE] = state);
     }
 
-    /// Name the only prover that may commit the pool request ([`request::PROVER`]).
-    pub fn set_prover(&self, address: [u8; 32], prover: [u8; 32]) {
-        self.edit(&address, |b| b[request::PROVER..request::PROVER + 32].copy_from_slice(&prover));
+    /// List the provers that may commit the pool request ([`request::PROVERS`]: the first at
+    /// once, the others from [`request::OPENED_SLOT`] + [`request::PROVER_WINDOW_SLOTS`]); none:
+    /// any.
+    pub fn set_provers(&self, address: [u8; 32], provers: &[[u8; 32]]) {
+        self.edit(&address, |b| {
+            b[request::PROVERS..request::PROVERS + 32 * request::MAX_PROVERS].fill(0);
+            b[request::N_PROVERS] = provers.len() as u8;
+            for (i, p) in provers.iter().enumerate() {
+                b[request::PROVERS + 32 * i..request::PROVERS + 32 * (i + 1)].copy_from_slice(p);
+            }
+        });
+    }
+
+    /// Set the slot the request was last opened at ([`request::OPENED_SLOT`]), as a `Reopen` at
+    /// `slot` does.
+    pub fn set_opened(&self, address: [u8; 32], slot: u64) {
+        self.edit(&address, |b| b[request::OPENED_SLOT..request::OPENED_SLOT + 8].copy_from_slice(&slot.to_le_bytes()));
     }
 
     /// An open pool request at `address` by `requester` for the request template of digest
@@ -1751,7 +1868,9 @@ impl FakeChain {
     pub fn register(&self, address: [u8; 32], requester: [u8; 32], deadline_slot: u64, template: [u8; 32]) {
         let mut b = vec![0u8; request::HEAD_LEN];
         b[..8].copy_from_slice(&request::MAGIC);
-        b[request::CREATED_SLOT..request::CREATED_SLOT + 8].copy_from_slice(&self.slot.lock().unwrap().to_le_bytes());
+        let now = self.slot.lock().unwrap().to_le_bytes();
+        b[request::CREATED_SLOT..request::CREATED_SLOT + 8].copy_from_slice(&now);
+        b[request::OPENED_SLOT..request::OPENED_SLOT + 8].copy_from_slice(&now);
         b[request::STATE] = request::OPEN;
         b[request::MODE] = request::MODE_POOL;
         b[request::ENGINES] = request::ENGINES_AUTHENTICATED_ONLY;
@@ -1760,17 +1879,35 @@ impl FakeChain {
         b[request::REQUESTER..request::REQUESTER + 32].copy_from_slice(&requester);
         b[request::DEADLINE_SLOT..request::DEADLINE_SLOT + 8].copy_from_slice(&deadline_slot.to_le_bytes());
         self.accounts.lock().unwrap().insert(address, b);
+        self.set_limits(address, 1, request::LARGEST_RECORDS, request::MAX_BUFFER);
         let seats = self.seats.lock().unwrap().clone();
         self.set_seats(address, &seats);
     }
 
-    /// A seat at `address` owned by `owner` with the Jorts public key `pk` and the ML-DSA-87 link
-    /// key `link_key`; the request accounts registered afterwards list it (beside any listed
-    /// before).
-    pub fn add_seat(&self, address: [u8; 32], owner: [u8; 32], pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], link_key: &[u8]) {
+    /// The request at `address` sends `n` requests under the response limits `records` and
+    /// `bytes` (a request created declaring none has the largest: [`Self::register`]'s).
+    pub fn set_limits(&self, address: [u8; 32], n: u8, records: u16, bytes: u32) {
+        self.edit(&address, |b| {
+            b[request::N_REQUESTS] = n;
+            b[request::MAX_RESPONSE_RECORDS..request::MAX_RESPONSE_RECORDS + 2].copy_from_slice(&records.to_le_bytes());
+            b[request::MAX_RESPONSE_BYTES..request::MAX_RESPONSE_BYTES + 4].copy_from_slice(&bytes.to_le_bytes());
+        });
+    }
+
+    /// `cfg` set to run the request at `address` ([`Registration::configure`]).
+    pub fn configure(&self, address: &[u8; 32], cfg: &mut pqtlsn_mpc::session::Config) {
+        let d = self.accounts.lock().unwrap().get(address).cloned().expect("a registered request");
+        Registration::read(&d).expect("a request account").configure(cfg);
+    }
+
+    /// A seat at `address` owned by `owner` with the Jorts public key `pk` of `height` and the
+    /// ML-DSA-87 link key `link_key`; the request accounts registered afterwards list it (beside
+    /// any listed before).
+    pub fn add_seat(&self, address: [u8; 32], owner: [u8; 32], pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], height: usize, link_key: &[u8]) {
         use pqtlsn_sol_wire::account::seat as st;
-        let mut b = vec![0u8; st::LEN];
+        let mut b = vec![0u8; st::len(height)];
         b[..8].copy_from_slice(&st::MAGIC);
+        b[st::HEIGHT] = height as u8;
         b[st::OWNER..st::OWNER + 32].copy_from_slice(&owner);
         b[st::PK_SEED..st::PK_SEED + pk.len()].copy_from_slice(&pk);
         b[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -1784,16 +1921,16 @@ impl FakeChain {
     }
 
     /// A seat as the program's `CreateSeat` makes it: at the address its owner `owner`, this
-    /// view's genesis, first Jorts key `pk`, `expiry` and link key `link_key` derive under this
-    /// view's program, holding them; the request accounts registered afterwards list it. Returns
-    /// the address.
-    pub fn create_seat(&self, owner: [u8; 32], pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], expiry: u64, link_key: &[u8]) -> [u8; 32] {
+    /// view's genesis, first Jorts key `pk` of `height`, `expiry` and link key `link_key` derive
+    /// under this view's program, holding them; the request accounts registered afterwards list it.
+    /// Returns the address.
+    pub fn create_seat(&self, owner: [u8; 32], pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], height: usize, expiry: u64, link_key: &[u8]) -> [u8; 32] {
         use pqtlsn_sol_wire::account::seat as st;
-        let created = st::created(&self.cluster.genesis, &pk, expiry, &link_key_hash(link_key));
+        let created = st::created(&self.cluster.genesis, &pk, height as u8, expiry, &link_key_hash(link_key));
         let digest = st::digest(&pqtlsn_crypto::keccak::Keccak256, &owner, &created).expect("CREATE_LEN bytes");
         let (address, bump) =
             crate::soltx::find_program_address(&[pqtlsn_sol_wire::account::SEAT_SEED, &digest], &self.cluster.program_id).expect("a seat address");
-        self.add_seat(address, owner, pk, link_key);
+        self.add_seat(address, owner, pk, height, link_key);
         self.edit(&address, |b| {
             b[st::DIGEST..st::DIGEST + 32].copy_from_slice(&digest);
             b[st::GENESIS..st::GENESIS + 32].copy_from_slice(&self.cluster.genesis);
@@ -1905,7 +2042,7 @@ impl Committer for FakeCommitter {
         if slot >= reg.deadline_slot {
             return refused("the program refused the commitment: DEADLINE");
         }
-        if !request::lists(&data, &s.seat) || !request::may_commit(&data, &self.submitter) {
+        if !request::lists(&data, &s.seat) || !request::may_commit(&data, &self.submitter, slot) {
             return refused("the program refused the commitment: seat not listed or submitter not allowed");
         }
         if request::struck(&data, &s.seat) {
@@ -1948,7 +2085,7 @@ impl Committer for FakeCommitter {
             lock: *parts.lock,
             commit_by: parts.commit_by,
         };
-        let leaf = check_endorsement(&**chain, &e, parts.sig).map_err(|_| MpcError::Refused("the program refused the seat's endorsement"))?;
+        let leaf = check_endorsement(&**chain, &e, &parts).map_err(|_| MpcError::Refused("the program refused the seat's endorsement"))?;
         if !chain.post_commitment_under(&e, shared.engine, &self.submitter, s.records.len() as u32, &s.pad) {
             return refused("the program refused the commitment");
         }
@@ -1984,7 +2121,7 @@ impl Releaser for FakeChain {
 
 /// One JSON-RPC endpoint a seat reads: plain HTTP to a loopback address (a validator on the seat's
 /// own host), or HTTPS (`https://host[:port][/path]`) through pqtlsn's own TLS 1.3 client
-/// ([`pqtlsn_mpc::clear::ClearEngine`]: `X25519MLKEM768`, `TLS_CHACHA20_POLY1305_SHA256`, the
+/// ([`pqtlsn_mpc::plain::Connection`]: `X25519MLKEM768`, `TLS_CHACHA20_POLY1305_SHA256`, the
 /// certificate checked under `roots`: the Mozilla roots unless the operator pins others,
 /// [`Endpoint::with_roots`]). Plain HTTP to anything else is refused: any party on the path would
 /// be a lying RPC (sol-review-3 L1).
@@ -2016,6 +2153,10 @@ impl Endpoint {
     /// `https://host[:port][/path]`, or a loopback `host:port` (optionally `http://`).
     pub fn parse(s: &str) -> Result<Self> {
         let bad = MpcError::Refused("an RPC endpoint is https://host[:port][/path] or a loopback host:port");
+        // Its host and path go into each request's head.
+        if s.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err(bad);
+        }
         if let Some(rest) = s.strip_prefix("https://") {
             let (authority, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
             let (host, port) = match authority.rsplit_once(':') {
@@ -2053,6 +2194,11 @@ impl Endpoint {
     /// prover's polling) is asked again after its `Retry-After`, else after 0.5 s doubling to 8 s,
     /// for up to about 40 s: every call made here is a read, or a `sendTransaction`
     /// ([`crate::soltx`]), which one signature makes safe to repeat.
+    ///
+    /// The connection stays open for the next call to the endpoint (HTTP/1.1 on the same TCP
+    /// connection and, for HTTPS, the same TLS session): up to [`KEPT_PER_ENDPOINT`] idle ones, none
+    /// used once idle for [`KEPT_IDLE`], after its server's `Connection: close`, or once its server
+    /// closed it. Calls at once each take their own.
     pub fn call(&self, body: &str) -> Result<String> {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
@@ -2093,40 +2239,28 @@ impl Endpoint {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn call_direct(&self, body: &str) -> Result<Answer> {
-        let text = match self {
-            Self::Loopback(addr) => {
-                use std::io::{Read, Write};
-                let io = |_| MpcError::Protocol("validator RPC");
-                let mut s = std::net::TcpStream::connect(addr).map_err(io)?;
-                s.set_read_timeout(Some(Duration::from_secs(20))).map_err(io)?;
-                let req = format!(
-                    "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                s.write_all(req.as_bytes()).map_err(io)?;
-                let mut out = Vec::new();
-                s.read_to_end(&mut out).map_err(io)?;
-                out
-            }
-            Self::Https { host, port, path, roots } => {
-                use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-                let io = |_| MpcError::Protocol("validator RPC");
-                let headers = [("Content-Type".to_string(), "application/json".to_string())];
-                let request = pqtlsn_tls::http::build_post_request(host, path, &headers, body.as_bytes())
-                    .map_err(|_| MpcError::Refused("the RPC request is outside the HTTP grammar"))?;
-                // The certificate's validity is judged by this machine's clock. In a TD that clock
-                // is the host's; an attested seat bounds it by chain time ([`RpcChain::chain_time`]).
-                let mut policy = pqtlsn_tls::flight::FlightPolicy::web(host.as_str(), pqtlsn_mpc::quorum::unix_now());
-                policy.roots = roots.clone();
-                let mut engine = pqtlsn_mpc::clear::ClearEngine::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy);
-                let mut stream = std::net::TcpStream::connect((host.as_str(), *port)).map_err(io)?;
-                stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(io)?;
-                pqtlsn_mpc::notarize::notarize(&mut engine, &mut stream, host, &request, &[], pqtlsn_mpc::notarize::Timing::default())?
-                    .response_plaintext
-            }
+        let request = self.request(body);
+        let (mut conn, reused) = match kept_take(self) {
+            Some(c) => (c, true),
+            None => (Conn::open(self)?, false),
         };
-        let text = String::from_utf8(text).map_err(|_| MpcError::Malformed("validator RPC response"))?;
-        let (head, body) = text.split_once("\r\n\r\n").ok_or(MpcError::Malformed("validator RPC response"))?;
+        let reply = match conn.exchange(&request) {
+            Ok(r) => r,
+            // A kept connection that its server closed or dropped while it sat idle, or as the
+            // request reached it, fails before any byte of an answer. The request is then sent
+            // once more on a fresh connection. Every request made here may be: a read is
+            // idempotent, and a `sendTransaction` sent again is the same signed transaction, one
+            // signature, which lands at most once.
+            Err(Failure::Unanswered(_)) if reused => {
+                conn = Conn::open(self)?;
+                conn.exchange(&request).map_err(Failure::error)?
+            }
+            Err(f) => return Err(f.error()),
+        };
+        if reply.keep {
+            kept_put(self, conn);
+        }
+        let head = reply.head;
         if head.starts_with("HTTP/1.1 429") {
             let after = head.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
@@ -2137,10 +2271,22 @@ impl Endpoint {
         if !head.starts_with("HTTP/1.1 200") {
             return Err(MpcError::Protocol("validator RPC status"));
         }
-        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-            return dechunk(body).ok_or(MpcError::Malformed("validator RPC chunking")).map(Answer::Body);
-        }
-        Ok(Answer::Body(body.to_string()))
+        String::from_utf8(reply.body).map(Answer::Body).map_err(|_| MpcError::Malformed("validator RPC response"))
+    }
+
+    /// The HTTP/1.1 request of one call: `body` posted to the endpoint's path. It asks nothing of
+    /// the connection, which HTTP/1.1 keeps open after the answer unless the server closes it.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn request(&self, body: &str) -> Vec<u8> {
+        let (host, path) = match self {
+            Self::Loopback(addr) => (addr.as_str(), "/"),
+            Self::Https { host, path, .. } => (host.as_str(), path.as_str()),
+        };
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
     }
 }
 
@@ -2150,6 +2296,292 @@ impl Endpoint {
 enum Answer {
     Body(String),
     TooMany(Option<u64>),
+}
+
+/// How long an RPC connection may sit idle and still carry the next call: under the 5 s after
+/// which Node's and Apache's HTTP servers close an idle kept connection, the shortest of the
+/// common defaults (nginx keeps one 75 s). A server that closes sooner is seen to have closed
+/// before the connection is used again, or the request it drops unanswered is sent again on a
+/// fresh connection ([`Endpoint::call`]).
+pub const KEPT_IDLE: Duration = Duration::from_secs(4);
+
+/// The idle connections kept per endpoint: as many as a seat's calls at once (its release
+/// threads and its committer's sender). Calls beyond them open their own connections, which
+/// close after use when the set is full.
+pub const KEPT_PER_ENDPOINT: usize = 4;
+
+/// Waiting for the server's next byte of an answer (and for a handshake's).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const RPC_READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Every endpoint's idle connections, with when each went idle; the process's calls to one
+/// endpoint share them, whichever [`RpcChain`] makes them. The lock is held to take or return
+/// one, never during a call.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(clippy::type_complexity)]
+static KEPT: Mutex<Vec<(Endpoint, Vec<(Conn, Instant)>)>> = Mutex::new(Vec::new());
+
+/// The most recently idle connection to `e` that is still open, younger than [`KEPT_IDLE`], with
+/// nothing unread from its server; older or closed ones are dropped.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn kept_take(e: &Endpoint) -> Option<Conn> {
+    loop {
+        let (mut conn, since) = {
+            let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.iter_mut().find(|(k, _)| k == e)?.1.pop()?
+        };
+        if since.elapsed() < KEPT_IDLE && conn.quiet() {
+            return Some(conn);
+        }
+    }
+}
+
+/// `conn` back among `e`'s idle connections, or closed if [`KEPT_PER_ENDPOINT`] are there.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn kept_put(e: &Endpoint, conn: Conn) {
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let i = match kept.iter().position(|(k, _)| k == e) {
+        Some(i) => i,
+        None => {
+            kept.push((e.clone(), Vec::new()));
+            kept.len() - 1
+        }
+    };
+    if kept[i].1.len() < KEPT_PER_ENDPOINT {
+        kept[i].1.push((conn, Instant::now()));
+    }
+}
+
+/// One connection to an RPC endpoint: plain TCP to a loopback validator, or pqtlsn's TLS 1.3.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum Conn {
+    Plain(std::net::TcpStream),
+    Tls(Box<pqtlsn_mpc::plain::Connection>),
+}
+
+/// What a read on a [`Conn`] gave.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum Got {
+    Bytes(Vec<u8>),
+    /// A TLS record that carried no answer bytes (a `NewSessionTicket`, a `KeyUpdate`).
+    Control,
+    /// The end of the stream; `whole`: an answer delimited by the end may end here (the TLS
+    /// stream ended with the server's `close_notify`, or a plain TCP stream ended).
+    End { whole: bool },
+}
+
+/// The answer to one request.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct Reply {
+    /// The status line and header fields.
+    head: String,
+    /// The body as its framing delimits it (chunks decoded).
+    body: Vec<u8>,
+    /// Whether the connection may carry the next request.
+    keep: bool,
+}
+
+/// Why an exchange failed.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum Failure {
+    /// Before any byte of an answer arrived: the request may not have reached the server.
+    Unanswered(MpcError),
+    /// Partway through the answer.
+    Cut(MpcError),
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Failure {
+    fn error(self) -> MpcError {
+        match self {
+            Self::Unanswered(e) | Self::Cut(e) => e,
+        }
+    }
+}
+
+/// How an answer's body ends, from its head.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Clone, Copy)]
+enum Length {
+    Exact(usize),
+    Chunked,
+    /// Neither: the body runs to the end of the connection.
+    ToEnd,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Conn {
+    fn open(e: &Endpoint) -> Result<Self> {
+        let io = |_| MpcError::Protocol("validator RPC");
+        let stream = match e {
+            Endpoint::Loopback(addr) => std::net::TcpStream::connect(addr.as_str()),
+            Endpoint::Https { host, port, .. } => std::net::TcpStream::connect((host.as_str(), *port)),
+        }
+        .map_err(io)?;
+        stream.set_read_timeout(Some(RPC_READ_TIMEOUT)).map_err(io)?;
+        stream.set_nodelay(true).map_err(io)?;
+        match e {
+            Endpoint::Loopback(_) => Ok(Self::Plain(stream)),
+            Endpoint::Https { host, roots, .. } => {
+                use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+                // The certificate's validity is judged by this machine's clock. In a TD that clock
+                // is the host's; an attested seat bounds it by chain time ([`RpcChain::chain_time`]).
+                let mut policy = pqtlsn_tls::flight::FlightPolicy::web(host.as_str(), pqtlsn_mpc::quorum::unix_now());
+                policy.roots = roots.clone();
+                let tls = pqtlsn_mpc::plain::Connection::open(stream, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, &policy)?;
+                Ok(Self::Tls(Box::new(tls)))
+            }
+        }
+    }
+
+    fn socket(&self) -> &std::net::TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(t) => t.stream(),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        use std::io::Write;
+        match self {
+            Self::Plain(s) => s.write_all(bytes).map_err(|_| MpcError::Protocol("validator RPC")),
+            Self::Tls(t) => t.write(bytes),
+        }
+    }
+
+    fn read(&mut self) -> Result<Got> {
+        use pqtlsn_mpc::plain::Received;
+        use std::io::Read;
+        match self {
+            Self::Plain(s) => {
+                let mut b = vec![0; 1 << 14];
+                let n = s.read(&mut b).map_err(|_| MpcError::Protocol("validator RPC"))?;
+                b.truncate(n);
+                Ok(if n == 0 { Got::End { whole: true } } else { Got::Bytes(b) })
+            }
+            Self::Tls(t) => Ok(match t.read()? {
+                Received::Data(d) => Got::Bytes(d),
+                Received::Control => Got::Control,
+                Received::End { notify } => Got::End { whole: notify },
+            }),
+        }
+    }
+
+    /// Whether the connection is open with nothing unread: its server has not closed it nor sent
+    /// anything since the last answer, but for TLS records that carry no data (a late
+    /// `NewSessionTicket`), which are taken here.
+    fn quiet(&mut self) -> bool {
+        loop {
+            let mut b = [0u8; 1];
+            let s = self.socket();
+            if s.set_nonblocking(true).is_err() {
+                return false;
+            }
+            let peeked = s.peek(&mut b);
+            if s.set_nonblocking(false).is_err() {
+                return false;
+            }
+            match peeked {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+                Ok(n) if n > 0 && matches!(self, Self::Tls(_)) => {
+                    // A record that is not all here soon is not a quiet connection's.
+                    let s = self.socket();
+                    if s.set_read_timeout(Some(Duration::from_millis(200))).is_err() {
+                        return false;
+                    }
+                    let control = matches!(self.read(), Ok(Got::Control));
+                    if !control || self.socket().set_read_timeout(Some(RPC_READ_TIMEOUT)).is_err() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// `request` sent, and its answer read as its head frames it (`Content-Length`, chunks, or
+    /// to the end of the stream).
+    fn exchange(&mut self, request: &[u8]) -> std::result::Result<Reply, Failure> {
+        self.write(request).map_err(Failure::Unanswered)?;
+        let mut buf = Vec::new();
+        // The head's length, how the body ends, and whether the connection may be kept.
+        let mut framed: Option<(usize, Length, bool)> = None;
+        loop {
+            let got = self.read().map_err(|e| if buf.is_empty() { Failure::Unanswered(e) } else { Failure::Cut(e) })?;
+            let ended = match got {
+                Got::Bytes(b) => {
+                    buf.extend_from_slice(&b);
+                    None
+                }
+                Got::Control => continue,
+                Got::End { whole } => Some(whole),
+            };
+            if buf.is_empty() {
+                if ended.is_some() {
+                    return Err(Failure::Unanswered(MpcError::Protocol("validator RPC")));
+                }
+                continue;
+            }
+            if framed.is_none() {
+                framed = frame(&buf).map_err(Failure::Cut)?;
+            }
+            let done = match (framed, ended) {
+                (Some((head, Length::Exact(n), _)), _) => buf.len() >= head + n,
+                // The last chunk and the empty trailer end with an empty line.
+                (Some((_, Length::Chunked, _)), _) => {
+                    buf.ends_with(b"\r\n\r\n") && pqtlsn_tls::http::completeness(&buf, "POST").ok() == Some(pqtlsn_tls::http::Completeness::Complete)
+                }
+                (Some((_, Length::ToEnd, _)), Some(whole)) => whole,
+                _ => false,
+            };
+            if done {
+                let (head, length, keep) = framed.expect("framed");
+                let body = pqtlsn_tls::http::body(&buf, "POST")
+                    .ok()
+                    .flatten()
+                    .ok_or(Failure::Cut(MpcError::Malformed("validator RPC response")))?;
+                let head = String::from_utf8_lossy(&buf[..head - 4]).into_owned();
+                return Ok(Reply { head, body, keep: keep && ended.is_none() && !matches!(length, Length::ToEnd) });
+            }
+            if ended.is_some() {
+                return Err(Failure::Cut(MpcError::Malformed("validator RPC response cut short")));
+            }
+        }
+    }
+}
+
+/// The head of an answer, once `buf` holds all of it: its length, how its body ends, and whether
+/// its connection may carry another request (HTTP/1.1 without `Connection: close`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn frame(buf: &[u8]) -> Result<Option<(usize, Length, bool)>> {
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(None) };
+    let head = std::str::from_utf8(&buf[..end]).map_err(|_| MpcError::Malformed("validator RPC response"))?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or("");
+    let code: u16 = status.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or(MpcError::Malformed("validator RPC response"))?;
+    if (100..200).contains(&code) {
+        return Err(MpcError::Malformed("validator RPC interim response"));
+    }
+    let mut keep = status.starts_with("HTTP/1.1 ");
+    let (mut length, mut chunked) = (None, false);
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        if k.eq_ignore_ascii_case("content-length") {
+            length = Some(v.parse::<usize>().map_err(|_| MpcError::Malformed("validator RPC Content-Length"))?);
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            chunked |= v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"));
+        } else if k.eq_ignore_ascii_case("connection") && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
+            keep = false;
+        }
+    }
+    let length = match (chunked, length) {
+        (true, _) => Length::Chunked,
+        (false, _) if code == 204 || code == 304 => Length::Exact(0),
+        (false, Some(n)) => Length::Exact(n),
+        (false, None) => Length::ToEnd,
+    };
+    Ok(Some((end + 4, length, keep)))
 }
 
 /// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at `finalized`): the
@@ -2298,20 +2730,6 @@ impl RpcChain {
             }
         }
         Err(last)
-    }
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn dechunk(mut b: &str) -> Option<String> {
-    let mut out = String::new();
-    loop {
-        let (size, rest) = b.split_once("\r\n")?;
-        let n = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
-        if n == 0 {
-            return Some(out);
-        }
-        out.push_str(rest.get(..n)?);
-        b = rest.get(n + 2..)?;
     }
 }
 
@@ -2493,6 +2911,7 @@ mod tests {
         use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
         use pqtlsn_mpc::session::{Config, Mode, ResponseCheck};
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        runs_registered(&mut cfg);
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         let reg = |check: u8| {
             let mut a = vec![0u8; request::HEAD_LEN + request::QUERY_SIZE];
@@ -2517,9 +2936,17 @@ mod tests {
             assert_eq!(reg(check).allows(&c), ok, "request check {check}, session {run:?}");
             // A refusal names the response check, not the shape the session does have.
             assert_eq!(rule(&reg(check), &c), (!ok).then_some("CheckNotRun"));
-            // System read F4: the program opens only ChaCha20-Poly1305.
+            // The program opens ChaCha20-Poly1305 and AES-128-GCM; AES-128-GCM serves a
+            // self-proving request (a pool request may demand the check, which reads ChaCha20
+            // records only), and AES-256-GCM nothing.
             let aes = Config { suite: CipherSuite::Aes128GcmSha256, response_check: ResponseCheck::Off, ..c };
-            assert_eq!(rule(&reg(0), &aes), Some("ChainSuite"), "an AES session can never be committed");
+            assert_eq!(rule(&reg(0), &aes), Some("PoolSuite"), "a pool request under AES-128-GCM");
+            let mut own = reg(0);
+            own.mode = request::MODE_SELF;
+            own.engines = request::ENGINES_ANY;
+            assert_eq!(rule(&own, &aes), None, "a self-proving request under AES-128-GCM");
+            let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, ..aes };
+            assert_eq!(rule(&own, &aes256), Some("ChainSuite"), "an AES-256 session can never be committed");
         }
         assert_eq!(
             reg(both).refusal(&Config { response_check: ResponseCheck::Tags, ..cfg }),
@@ -2596,7 +3023,7 @@ mod tests {
         use pqtlsn_sol_wire::account::seat as st;
         let chain = FakeChain { cluster: Cluster { program_id: [0x50; 32], genesis: [0x47; 32] }, ..FakeChain::default() };
         let (owner, pk, link) = ([8; 32], [5; 40], b"the seat's link key".to_vec());
-        let seat = chain.create_seat(owner, pk, 1_000, &link);
+        let seat = chain.create_seat(owner, pk, 10, 1_000, &link);
         assert_eq!(opened_link_key(&chain, &seat).unwrap(), link_key_hash(&link));
         let set = |at: usize, v: &[u8]| chain.accounts.lock().unwrap().get_mut(&seat).unwrap()[at..at + v.len()].copy_from_slice(v);
         // Rotated (another Jorts key, a new epoch) and its expiry lowered: the first ones still open it.
@@ -2839,7 +3266,7 @@ mod tests {
         assert_eq!(end, 1_000);
         let committed = || {
             let chain = FakeChain::default();
-            chain.add_seat([9; 32], [8; 32], [5; 40], b"link key");
+            chain.add_seat([9; 32], [8; 32], [5; 40], 10, b"link key");
             chain.register(acct, [3; 32], 1_000, [0; 32]);
             assert!(chain.post_commitment(&e, &sub, 1, &[0; 32]));
             chain
@@ -2880,7 +3307,6 @@ mod tests {
         assert_eq!(token22.len(), 32);
         assert_eq!(base58(&token22), "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
         assert_eq!(json_field(r#"{"result":12345,"id":1}"#, "result"), Some("12345"));
-        assert_eq!(dechunk("5\r\nhello\r\n0\r\n\r\n").as_deref(), Some("hello"));
     }
 
     /// The digest a seat computes of the request it checked is the one the program recomputes from
@@ -2911,6 +3337,15 @@ mod tests {
     /// The finalized slot the test chains start at (each request's instance), and the deadline.
     const START: u64 = 100;
     const DEADLINE: u64 = 10_000;
+
+    /// `cfg` set to run a request as [`FakeChain::register`] makes it: one request under the
+    /// largest limits.
+    fn runs_registered(cfg: &mut pqtlsn_mpc::session::Config) {
+        cfg.requests = 1;
+        cfg.max_response_records = u32::from(request::LARGEST_RECORDS);
+        cfg.max_response_bytes = request::MAX_BUFFER;
+        cfg.max_response_len = pqtlsn_mpc::session::response_ceiling(u32::from(request::LARGEST_RECORDS), request::MAX_BUFFER);
+    }
 
     fn submitter() -> [u8; 32] {
         solana_address(&SUBMITTER_SEED)
@@ -2983,7 +3418,7 @@ mod tests {
     fn seat_on_chain(key: Arc<dyn ReleaseKey>) -> (Arc<FakeChain>, ChainSeat) {
         let chain = Arc::new(FakeChain::default());
         *chain.slot.lock().unwrap() = START;
-        chain.add_seat(SEAT, OWNER, key.public_key(), LINK);
+        chain.add_seat(SEAT, OWNER, key.public_key(), key.height(), LINK);
         chain.register(ACCT, solana_address(&REQUESTER_SEED), DEADLINE, [0; 32]);
         let seat = ChainSeat {
             kind: SeatKind::Daemon,
@@ -3002,7 +3437,7 @@ mod tests {
     }
 
     fn jorts_seat() -> Arc<crate::release_key::JortsSeat> {
-        Arc::new(crate::release_key::JortsSeat::new(crate::jorts::JortsKey::generate([0x33; 32], [1; 20]), None).unwrap())
+        Arc::new(crate::release_key::JortsSeat::new(crate::jorts::JortsKey::generate([0x33; 32], [1; 20], 10), None).unwrap())
     }
 
     /// The prover of `seed` for [`ACCT`] at [`SEAT`], committing on `chain` as the program would.
@@ -3058,8 +3493,8 @@ mod tests {
         let endorsement = hold.endorse(&m, &records(), &MASKED).unwrap();
         let e = endorsed(&chain, &m, &records(), &endorsement);
         assert_eq!(e.commit_by, START + commit_window(22), "one commit window for its 22 bytes past the finalized slot");
-        let sig = pqtlsn_sol_wire::release::endorsement_parts(&endorsement).unwrap().sig;
-        assert_eq!(check_endorsement(&*chain, &e, sig).unwrap(), 0, "leaf 0, under the seat's key");
+        let parts = pqtlsn_sol_wire::release::endorsement_parts(&endorsement).unwrap();
+        assert_eq!(check_endorsement(&*chain, &e, &parts).unwrap(), 0, "leaf 0, under the seat's key");
         assert_eq!(hold.endorse(&m, &records(), &MASKED).unwrap(), endorsement, "the same statement again: the same bytes");
         assert!(hold.endorse(&message(2), &records(), &MASKED).is_err(), "a second statement");
         assert_eq!(left(), 1024 - 1, "one leaf for the session");
@@ -3094,7 +3529,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let key = crate::release_key::JortsSeat::new(crate::jorts::JortsKey::generate([0x33; 32], [1; 20]), None).unwrap();
+        let key = crate::release_key::JortsSeat::new(crate::jorts::JortsKey::generate([0x33; 32], [1; 20], 10), None).unwrap();
         let pk = key.public_key();
         // The signer reads the chain itself: the same request account, on its own view of it.
         let (chain, _) = seat_on_chain(Arc::new(ProbeKey(pk)));
@@ -3125,6 +3560,9 @@ mod tests {
     impl ReleaseKey for ProbeKey {
         fn public_key(&self) -> [u8; pqtlsn_sol_wire::jorts::PK_LEN] {
             self.0
+        }
+        fn height(&self) -> usize {
+            10
         }
         fn endorse(&self, _: &[u8], _: &[u8; 32], _: &Endorsement) -> Result<Vec<u8>> {
             Err(MpcError::Refused("a probe signs nothing"))
@@ -3496,10 +3934,10 @@ mod tests {
         let mut hold = seat.hold_for(ACCT, submitter(), LINK.to_vec());
         let good = hold.endorse(&m, &records(), &MASKED).unwrap();
         let p = prover(&chain, SUBMITTER_SEED);
-        let other_key = crate::jorts::JortsKey::generate([0x44; 32], [2; 20]);
+        let other_key = crate::jorts::JortsKey::generate([0x44; 32], [2; 20], 10);
         let e = endorsed(&chain, &m, &records(), &good);
         let h = pqtlsn_crypto::keccak::Keccak256;
-        let forged = e.in_buffer(&other_key.sign(0, &e.digest(&h), &[1; 20]).unwrap());
+        let forged = e.in_buffer(&other_key.sign(0, &e.digest(&h), &[1; 20]).unwrap()).unwrap();
         let mut flipped = good.clone();
         flipped[0] ^= 1;
         let mut later = good.clone();
@@ -3527,8 +3965,8 @@ mod tests {
         assert!(chain.pending.lock().unwrap().len() == 1);
         // The leaf is now marked: the same endorsement is refused before anything is sent, and a
         // second session's commitment, valid or not, does not land.
-        let sig = pqtlsn_sol_wire::release::endorsement_parts(&good).unwrap().sig;
-        assert!(check_endorsement(&*chain, &e, sig).is_err(), "leaf used");
+        let parts = pqtlsn_sol_wire::release::endorsement_parts(&good).unwrap();
+        assert!(check_endorsement(&*chain, &e, &parts).is_err(), "leaf used");
         let other = prover(&chain, [0x66; 32]);
         let m2 = message_by(2, &solana_address(&[0x66; 32]));
         let mut hold2 = seat.hold_for(ACCT, solana_address(&[0x66; 32]), LINK.to_vec());
@@ -3552,7 +3990,7 @@ mod tests {
             hold.committed(&m).unwrap();
             let owner = if other_owner { [0xee; 32] } else { OWNER };
             let l: &[u8] = if other_link { b"another link key" } else { LINK };
-            chain.add_seat(SEAT, owner, key.public_key(), l);
+            chain.add_seat(SEAT, owner, key.public_key(), key.height(), l);
             assert!(hold.release(&m, &MASKED).is_err());
             assert!(chain.releases.lock().unwrap().is_empty());
         }
@@ -3602,6 +4040,7 @@ mod tests {
         let prover_key = [7u8; 32];
         let listed = ChainSeat { prover_accounts: Some(vec![(prover_key, mine)]), ..seat.clone() };
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        runs_registered(&mut cfg);
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         let sid = [0x51; 32];
         let cluster = chain.cluster;
@@ -3638,11 +4077,35 @@ mod tests {
         assert_eq!(admit(&seat, [9; 32], &my_seed), Err("seat not listed"));
         chain.set_seats([9; 32], &[[0x77; 32], SEAT]);
         assert_eq!(admit(&seat, [9; 32], &my_seed), Ok(Some(mine)), "listed second of two");
-        // A named prover: that key only. Self mode: the requester only.
-        chain.set_prover([9; 32], theirs);
-        assert_eq!(admit(&seat, [9; 32], &my_seed), Err("submitter not allowed"), "another named prover");
-        assert_eq!(admit(&seat, [9; 32], &their_seed), Ok(Some(theirs)), "the named prover");
-        chain.set_prover([9; 32], [0; 32]);
+        // One listed prover: that key only. Self mode: the requester only.
+        chain.set_provers([9; 32], &[theirs]);
+        assert_eq!(admit(&seat, [9; 32], &my_seed), Err("submitter not allowed"), "another listed prover");
+        assert_eq!(admit(&seat, [9; 32], &their_seed), Ok(Some(theirs)), "the listed prover");
+        // A fallback (listed second): refused while the first prover's window runs at the seat's
+        // finalized slot, served from its last slot on; a reopen starts the window again.
+        let opened = *chain.slot.lock().unwrap();
+        chain.set_opened([9; 32], opened);
+        chain.set_provers([9; 32], &[theirs, mine]);
+        let edge = opened + request::PROVER_WINDOW_SLOTS;
+        for (slot, want) in [(opened, Err("submitter's window not open")), (edge - 1, Err("submitter's window not open")), (edge, Ok(Some(mine)))] {
+            *chain.slot.lock().unwrap() = slot;
+            assert_eq!(admit(&seat, [9; 32], &my_seed), want, "the fallback at slot {slot}");
+            assert_eq!(admit(&seat, [9; 32], &their_seed), Ok(Some(theirs)), "the first listed at slot {slot}");
+        }
+        assert_eq!(
+            check_registered(&*chain, &[9; 32], &SEAT, &mine),
+            Ok(Registration::read(&chain.account(&[9; 32]).unwrap().unwrap()).unwrap()),
+            "the same rule at the view's slot"
+        );
+        chain.set_opened([9; 32], edge);
+        assert_eq!(
+            check_registered(&*chain, &[9; 32], &SEAT, &mine),
+            Err(NotServable::NotYet { request: [9; 32], submitter: mine, from: edge + request::PROVER_WINDOW_SLOTS, slot: edge }),
+            "reopened at this slot: the window runs again"
+        );
+        *chain.slot.lock().unwrap() = opened;
+        chain.set_opened([9; 32], opened);
+        chain.set_provers([9; 32], &[]);
         chain.register([0x0a; 32], mine, 1_000, [0; 32]);
         chain.set_self_mode([0x0a; 32]);
         assert_eq!(admit(&seat, [0x0a; 32], &their_seed), Err("submitter not allowed"), "self mode, not the requester");
@@ -3654,7 +4117,9 @@ mod tests {
         assert_eq!(listed.prepares_for(&prover_key), Some(true));
         assert_eq!(listed.prepares_for(&[3; 32]), Some(false));
         let aes = Config { suite: CipherSuite::Aes128GcmSha256, ..cfg };
-        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Err("ChainSuite"), "a session the table never serves");
+        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Err("PoolSuite"), "a pool request under AES-128-GCM");
+        let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, ..cfg };
+        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes256), Err("ChainSuite"), "a session the table never serves");
         // Round 3: a template longer than the session's request is refused at the hello (its
         // encoding is the text and 8 bytes); a struck seat is refused there too.
         chain.set_template_len([9; 32], (cfg.max_request_len + 9) as u16);
@@ -3674,9 +4139,11 @@ mod tests {
             "seat struck",
             "template too long",
             "submitter not allowed",
+            "submitter's window not open",
             "request busy",
             "context not the request's",
             "ChainSuite",
+            "PoolSuite",
             "ShapeMismatch",
             "EngineNotAllowed",
         ] {
@@ -3707,6 +4174,7 @@ mod tests {
         let (chain, seat) = seat_on_chain(jorts_seat());
         chain.register([0x0c; 32], [1; 32], DEADLINE, [0; 32]);
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        runs_registered(&mut cfg);
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         let admit = |request: [u8; 32], seed: [u8; 32]| {
             let sid = [seed[0]; 32];
@@ -3754,8 +4222,8 @@ mod tests {
         let (chain, seat) = seat_on_chain(jorts_seat());
         let journal = Arc::new(ReleaseJournal::open(&path, &chain.cluster.program_id, &SEAT).unwrap());
         let seat = ChainSeat { journal: Some(journal.clone()), ..seat };
-        let key2 = Arc::new(crate::release_key::JortsSeat::new(crate::jorts::JortsKey::generate([0x34; 32], [2; 20]), None).unwrap());
-        chain.add_seat(SEAT2, OWNER, key2.public_key(), LINK);
+        let key2 = Arc::new(crate::release_key::JortsSeat::new(crate::jorts::JortsKey::generate([0x34; 32], [2; 20], 10), None).unwrap());
+        chain.add_seat(SEAT2, OWNER, key2.public_key(), key2.height(), LINK);
         chain.set_seats(ACCT, &[SEAT, SEAT2]);
         let seat2 = ChainSeat { address: SEAT2, release_key: key2.clone(), sessions: Sessions::default(), journal: None, ..seat.clone() };
         let at_seat = |seat: [u8; 32], seed: [u8; 32]| {
@@ -3802,12 +4270,12 @@ mod tests {
             ..endorsed(&chain, &m_old, &full(), &old)
         };
         assert!(e_old.commit_by > end + 1, "still ahead: only the attempt refuses it");
-        let sig_old = pqtlsn_sol_wire::release::endorsement_parts(&old).unwrap().sig;
+        let sig_old = pqtlsn_sol_wire::release::endorsement_parts(&old).unwrap();
         assert_eq!(
-            check_endorsement(&*chain, &e_old, sig_old),
+            check_endorsement(&*chain, &e_old, &sig_old),
             Err(MpcError::Refused("the endorsement is for another attempt of the request: it was reopened"))
         );
-        assert!(check_endorsement(&*chain, &Endorsement { attempt: 1, ..e_old }, sig_old).is_err(), "nor does it verify for attempt 1");
+        assert!(check_endorsement(&*chain, &Endorsement { attempt: 1, ..e_old }, &sig_old).is_err(), "nor does it verify for attempt 1");
         let p_old = at_seat(SEAT2, other);
         assert!(p_old.commit(&m_old, &old, &full(), &PAD, &SALT).is_err(), "the prover refuses before it sends anything");
         assert!(chain.pending.lock().unwrap().len() == 1, "nothing posted");
@@ -3897,6 +4365,7 @@ mod tests {
         let seed = [5u8; 32];
         let me = solana_address(&seed);
         let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        runs_registered(&mut cfg);
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         cfg.response_check = ResponseCheck::Tags;
         cfg.max_request_len = pqtlsn_wire::records::MAX_REQUEST_RECORD;
@@ -3906,7 +4375,7 @@ mod tests {
             let c = Config { context: session_context(&chain.cluster, &request, &me, &SEAT), ..cfg };
             seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
         };
-        let fee_for = |template_len| Floors::SEAT.floor(Asked { template_len, checked: true }).total;
+        let fee_for = |template_len| Floors::SEAT.floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER }).total;
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);
         chain.set_check([9; 32], request::CHECK_TAGS);
         chain.set_template_len([9; 32], 12_296);
@@ -3918,12 +4387,92 @@ mod tests {
         assert_eq!(admit([9; 32]), Ok(()), "the fee for 12 kB");
     }
 
+    /// R10: the seat fee a request pays covers the floor its count and declared limits imply, or the
+    /// session is refused at the hello. A checked batch of four requests declaring 14 records and
+    /// 16 KiB pays the stock floor's request and response terms; a base unit less is refused, and
+    /// the same fee for the same batch declaring the largest limits (none declared, R11) is too.
+    /// The control: the same fee for the batch it prices is admitted.
+    #[test]
+    fn a_fee_below_the_limits_floor_is_refused_at_the_hello() {
+        use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+        use pqtlsn_mpc::release::{Admission, DeferredSeat};
+        use pqtlsn_mpc::session::{Config, Mode, ResponseCheck};
+        use pqtlsn_sol_wire::context::Admission as Block;
+        let (chain, seat) = seat_on_chain(jorts_seat());
+        let seat = ChainSeat { fees: Floors::SEAT, ..seat };
+        let seed = [5u8; 32];
+        let me = solana_address(&seed);
+        let sid = [0x51; 32];
+        let admit = |request: [u8; 32]| {
+            let mut c = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+            c.release = pqtlsn_wire::table::Release::Deferred;
+            c.response_check = ResponseCheck::Tags;
+            c.context = session_context(&chain.cluster, &request, &me, &SEAT);
+            chain.configure(&request, &mut c);
+            let block = Block { request, submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
+            seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
+        };
+        let floor = |max_records, max_bytes| Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes }).total;
+        let fee = floor(14, 16 * 1024);
+        assert!(fee > Floors::SEAT.floor(Asked::plain(true)).total, "the batch and its limits are priced above one plain request");
+        chain.register([9; 32], [1; 32], 1_000, [0; 32]);
+        chain.set_check([9; 32], request::CHECK_TAGS);
+        chain.set_limits([9; 32], 4, 14, 16 * 1024);
+        chain.set_seat_fee([9; 32], fee - 1);
+        assert_eq!(admit([9; 32]), Err("seat fee too low"), "a base unit below the batch's floor");
+        chain.set_seat_fee([9; 32], fee);
+        assert_eq!(admit([9; 32]), Ok(()), "the floor of four requests, 14 records and 16 KiB");
+        chain.set_limits([9; 32], 4, request::LARGEST_RECORDS, request::MAX_BUFFER);
+        assert!(floor(request::LARGEST_RECORDS, request::MAX_BUFFER) > fee);
+        assert_eq!(admit([9; 32]), Err("seat fee too low"), "no limit declared: priced as the largest");
+    }
+
+    /// The seat holds a session to the request's count and limits: at the hello for a session
+    /// bound there (another record limit, byte limit, count or relay ceiling is refused before
+    /// any work), and at the binding ([`SeatHold::request`]) for every session, where the count
+    /// of request records the session will make must be the request's. The control: the
+    /// configured session is admitted and bound.
+    #[test]
+    fn a_session_runs_the_requests_count_and_limits_or_is_refused() {
+        use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+        use pqtlsn_mpc::release::{Admission, DeferredSeat};
+        use pqtlsn_mpc::session::{Config, Mode};
+        use pqtlsn_sol_wire::context::Admission as Block;
+        let (chain, seat) = seat_on_chain(jorts_seat());
+        let seed = [5u8; 32];
+        let me = solana_address(&seed);
+        let sid = [0x51; 32];
+        chain.register([9; 32], [1; 32], 1_000, [0x44; 32]);
+        chain.set_limits([9; 32], 4, 14, 16 * 1024);
+        let mut good = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        good.release = pqtlsn_wire::table::Release::Deferred;
+        good.context = session_context(&chain.cluster, &[9; 32], &me, &SEAT);
+        chain.configure(&[9; 32], &mut good);
+        assert_eq!((good.requests, good.max_response_records, good.max_response_bytes), (4, 14, 16 * 1024));
+        let block = Block { request: [9; 32], submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
+        let admit = |c: Config| seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|(h, _)| h);
+        for (c, what) in [
+            (Config { max_response_records: 15, ..good }, "another record limit"),
+            (Config { max_response_bytes: 16 * 1024 + 1, ..good }, "another byte limit"),
+            (Config { requests: 3, ..good }, "another count"),
+            (Config { max_response_len: good.max_response_len + 1, ..good }, "more relay memory than the limits need"),
+            (Config { max_response_records: u32::MAX, max_response_bytes: u32::MAX, ..good }, "no limit"),
+        ] {
+            assert_eq!(admit(c).err().map(|v| v.name), Some("limits not the request's"), "{what}");
+        }
+        let mut hold = admit(good).expect("the configured session");
+        assert!(hold.request(&good, &[0x44; 32], 3).is_err(), "three request records for a list of four");
+        assert!(hold.request(&good, &[0x44; 32], 5).is_err(), "five");
+        assert!(hold.request(&Config { max_response_bytes: 1, ..good }, &[0x44; 32], 4).is_err(), "limits changed at the binding");
+        hold.request(&good, &[0x44; 32], 4).expect("the list of four under its limits");
+    }
+
     /// A request under the response check needs the larger of the seat's two minimums; one
     /// without, the plain minimum; and either, the per-kB floor for each started KiB of its
     /// template.
     #[test]
     fn a_checked_request_needs_the_checked_seat_fee() {
-        let f = |base, checked, per_kb| Floors { base, checked, per_kb };
+        let f = |base, checked, per_kb| Floors { base, checked, per_kb, ..Floors::NONE };
         let mut a = vec![0u8; request::HEAD_LEN];
         a[..8].copy_from_slice(&request::MAGIC);
         a[request::SEAT_FEE..request::SEAT_FEE + 8].copy_from_slice(&50u64.to_le_bytes());
@@ -3950,27 +4499,49 @@ mod tests {
         assert!(check_seat_fee(&Registration::read(&a).unwrap(), &f(50, 50, 10)).is_ok());
     }
 
-    /// System read F10: what `Commit` takes, which a chain seat and prover admit before the response
-    /// check works on it: application-data records tiling at most the largest buffer (four full
-    /// records fit, five do not), and nothing else.
+    /// System read F10 under the declared limit: what `Commit` takes, which a chain seat and prover
+    /// admit before the response check works on it. Against a request's limits (here 3 records and
+    /// 40,000 bytes) records within both are taken; records ending at the one that crosses a limit
+    /// are taken (`Crossed`: the over-limit stream an honest prover commits); a record after the
+    /// crossing one is refused (`Past`), as is a record that is not application data.
     #[test]
-    fn only_records_seal_takes_are_sealable() {
+    fn a_response_is_admissible_through_the_record_that_crosses_the_limit() {
         let full = |ty: u8| {
             let len = (1usize << 14) + 1 + 16;
             let mut r = vec![ty, 3, 3, (len >> 8) as u8, len as u8];
             r.resize(5 + len, 0x5a);
             r
         };
-        assert!(sealable(&vec![full(23); 4]), "four fit");
-        assert!(!sealable(&vec![full(23); 5]), "more than the largest buffer");
-        assert!(!sealable(&[full(22)]), "not application data");
+        let small = {
+            let mut r = vec![23, 3, 3, 0, 17];
+            r.resize(22, 0x5a);
+            r
+        };
+        let mut a = vec![0u8; request::HEAD_LEN];
+        a[..8].copy_from_slice(&request::MAGIC);
+        a[request::N_REQUESTS] = 1;
+        a[request::MAX_RESPONSE_RECORDS..request::MAX_RESPONSE_RECORDS + 2].copy_from_slice(&3u16.to_le_bytes());
+        a[request::MAX_RESPONSE_BYTES..request::MAX_RESPONSE_BYTES + 4].copy_from_slice(&40_000u32.to_le_bytes());
+        let r = Registration::read(&a).unwrap();
+        assert!(r.sealable(&vec![small.clone(); 3]), "three small records: within both limits");
+        assert!(r.sealable(&vec![small.clone(); 4]), "a fourth record crosses the record limit and ends the list");
+        assert!(!r.sealable(&vec![small.clone(); 5]), "a record past the crossing one");
+        assert!(r.sealable(&vec![full(23); 2]), "two full records: 32,812 bytes, within");
+        assert!(r.sealable(&vec![full(23); 3]), "a third full record crosses 40,000 bytes and ends the list");
+        assert!(!r.sealable(&[full(23), full(23), full(23), small.clone()]), "a record after the byte crossing");
+        assert!(!r.sealable(&[full(22)]), "not application data");
+        // The largest limits (a request that declares none) take the largest buffer and one record.
+        a[request::MAX_RESPONSE_RECORDS..request::MAX_RESPONSE_RECORDS + 2].copy_from_slice(&request::LARGEST_RECORDS.to_le_bytes());
+        a[request::MAX_RESPONSE_BYTES..request::MAX_RESPONSE_BYTES + 4].copy_from_slice(&request::MAX_BUFFER.to_le_bytes());
+        let r = Registration::read(&a).unwrap();
+        assert!(r.sealable(&vec![full(23); 5]) && !r.sealable(&vec![full(23); 6]), "four fit, a fifth crosses, a sixth is past");
     }
 
     #[test]
     fn registration_and_commitment_rules() {
         let chain = FakeChain::default();
         *chain.slot.lock().unwrap() = 100;
-        chain.add_seat(SEAT, OWNER, [5; 40], LINK);
+        chain.add_seat(SEAT, OWNER, [5; 40], 10, LINK);
         let (acct, sub) = ([1; 32], [2; 32]);
         // Each refusal names its cause: an account not yet finalized is not an account of another
         // layout.

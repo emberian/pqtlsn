@@ -21,7 +21,7 @@ Everything below runs against a local validator; the same programs are on devnet
 
 ### How you will know a layout changed
 
-- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQD`
+- Every program account opens with an 8-byte magic whose last character is its layout version (`PQSLREQF`
   requests, `PQSLSEA2` seats, and the example consumer's `PQSLCON7`). The wire crate compares all eight bytes, so an old reader
   refuses a new account instead of misreading it. Check the magic in your own code the same way (or use the
   crate's readers, which do).
@@ -74,7 +74,7 @@ pqtlsn-sol local up
 #    settle and close. It asks before it starts, because the whole response becomes public on-chain.
 pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --keep
 pqtlsn-sol show <REQUEST>                     # the request ask printed: FULFILLED, settled, the answer and its date
-pqtlsn-sol verify <RECEIPT> --request <REQUEST> --body -   # the receipt ask kept: the notary's checks, then the chain's
+pqtlsn-sol verify <RECEIPT> --request <REQUEST> --body -   # the receipt ask kept: pinned to the seat key its request recorded, then the chain's
 pqtlsn-sol request close <REQUEST>            # --keep settled but kept the account for the two commands above
 
 # 5. Stop what `local up` started (by its PID files).
@@ -154,7 +154,7 @@ this server sent this response to this request.
 
 ```sh
 pqtlsn notarize https://api.kraken.com/0/public/Time --disclose -o r.pqtlsn   # notary in this process (a demonstration)
-pqtlsn verify r.pqtlsn --body -              # prints what it attests and the notary key digests to pin
+pqtlsn verify r.pqtlsn --unpinned --body -   # what it claims, and the notary key digests: an in-process key is nobody's to pin
 pqtlsn notary serve --ephemeral --listen 0.0.0.0:47900   # a notary in its own process (or `notary serve --config`)
 pqtlsn notarize <URL> --notary host:47900 --header "x-api-key: $KEY" --redact-header x-api-key
 ```
@@ -163,8 +163,8 @@ A redacted header is never seen by the notary. Without `--disclose` the receipt 
 the prover decides later whether to reveal the secret. **Missing:** a library API documented for embedding (use
 `pqtlsn_mpc::notarize` and `pqtlsn_mpc::receipt` from the source), a public notary to point at, and a stability
 promise for the receipt format beyond its version tag. **First step:** notarize the endpoint you care about with
-an in-process notary and check `pqtlsn verify` reports what your verifier needs (engine, server, request digest,
-time); then move the notary to another machine.
+an in-process notary and check `pqtlsn verify --unpinned` reports what your verifier needs (engine, server, request
+digest, time); then move the notary to another machine and verify with its pin (`pqtlsn verify --pin`).
 
 ### An escrow that releases when an API returns a value
 
@@ -172,7 +172,11 @@ time); then move the notary to another machine.
 the template's bytes, the query, the seat, a maximum age and the fee terms; `Ask` creates a
 pool request by CPI; `Use` reads the answer straight from the request account (owner, address, state, server,
 template, query, policy (joint), seat, requester, type, freshness by the server's `Date`, and an answer no newer than
-the last one used is refused). An escrow replaces `Use` with "check the answer, then move the funds".
+the last one used is refused), finding the request's address with one `create_program_address` by the bump the
+request stores; its admin sends `Use`, the settlement, the response buffer's close and the request's `Close` in one
+transaction (`pqtlsn-sol consumer use`), and `CloseConsumer` returns the consumer's and its policy's rent (2,276 B
+together) when it is retired (`pqtlsn-sol consumer close-consumer`). An escrow replaces `Use` with "check the answer,
+then move the funds".
 **Missing:** the consumer asks in pool mode, so someone must run a prover for it: `pqtlsn-sol
 prover run` watches for open pool requests, answers what its configuration serves and commits it
 ([`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md)); `prover run --rounds 1` answers one round by hand. `pqtlsn template <URL> -o FILE` writes the encoded template that
@@ -199,7 +203,7 @@ the cost model a payout scheme has to beat.
 
 **Exists:** a read-only explorer page, `explorer/` ([`EXPLORER.md`](EXPLORER.md)), published beside the seat page. All
 state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
-the magic at offset 0 (`PQSLREQD` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
+the magic at offset 0 (`PQSLREQF` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
 are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: its owner, its open
 requests, the leaf bitmap (which leaves of its key a `Commit` took), expiry. Per request: state, fees, the named prover, the

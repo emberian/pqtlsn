@@ -37,7 +37,7 @@ pub struct Args {
     #[arg(long = "engine", value_enum)]
     pub engines: Vec<EngineChoice>,
     /// The least seat fee, in DREGG, it works for (a request paying less is refused at the hello;
-    /// default the stock 300, with the stock floors under the check and per KiB of template beside
+    /// default the stock 67, with the stock floors under the check and per KiB of template beside
     /// it in the entry's defaults).
     #[arg(long, value_parser = parse_dregg)]
     pub min_fee: Option<u64>,
@@ -148,13 +148,14 @@ fn make(
         crate::keys::new_seed(&release)?;
     }
     let keys = Keys::read(&dir)?;
-    let pk = keys.release_public();
+    let pk = keys.release_public()?;
     let (_, link_hash, pin) = keys.link_forms();
     let genesis = crate::net::addr("genesis", &ctx.profile.genesis)?;
     let expiry = ctx.chain.slot()?.checked_add(expiry_slots).ok_or("--expiry-slots: too far")?;
     let ix = ctx.ix()?;
-    let seat = ix.pdas.seat(&owner.address(), &genesis, &pk, expiry, &link_hash);
-    let landed = ctx.chain.send("create_seat", &[ix.create_seat(owner.address(), &genesis, &pk, expiry, &link_hash)], &[&owner])?;
+    let height = pqtlsn_sol_wire::jorts::SEAT_HEIGHT as u8;
+    let seat = ix.pdas.seat(&owner.address(), &genesis, &pk, height, expiry, &link_hash);
+    let landed = ctx.chain.send("create_seat", &[ix.create_seat(owner.address(), &genesis, &pk, height, expiry, &link_hash)], &[&owner])?;
     out.note(landed.line());
     // The journal is made now, beside the seed, so the count printed is the key's own.
     let left = keys.release_key()?.endorsements_left();

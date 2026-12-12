@@ -62,7 +62,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { freshKeypair, injectWallet, confirmSummaries } from "./node-key.mjs";
-import { relayArgs, pairing, relaySeat } from "./local-relay.mjs";
+import { relayArgs, pairing, relaySeat, askedFragment } from "./local-relay.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -238,8 +238,7 @@ try {
     ...(check === "off" ? [] : ["--check", CHECK_FLAG[check]]), "--keep"]);
   // `ask` writes the tab's fragment once it waits at the relay: then the tab serves.
   const written = await waitFor(async () => (await readFile(fragmentFile, "utf8").catch(() => "")).trim(), 120000, "ask at the relay");
-  if (written !== fragment) throw new Error(`ask wrote the fragment ${written}, not the one its pairing gives (${fragment})`);
-  await page.fill("#registration", `#${fragment}`);
+  await page.fill("#registration", `#${askedFragment(written, fragment)}`);
   const t = Date.now();
   const served = tab("serve").then(() => null, (e) => e);
   const askExit = await ask.done;
@@ -263,6 +262,11 @@ try {
       if (shown.state !== "OPEN") throw new Error(`the refused request is ${shown.state}: something was committed`);
     }
     if (r.signed) throw new Error("the tab signed for a request naming another seat");
+    // Refused for the reason refuted: the prover reached the tab and found another link key than
+    // the named seat's. A link that never carried the hello is refused too, and proves nothing.
+    if (!/another link key than the seat's/.test(result.refused.ask || "")) {
+      throw new Error(`the request naming another seat was refused, but not at the hello for the tab's link key: ${result.refused.ask}`);
+    }
     result.ok = true;
     throw null;
   }
@@ -294,4 +298,6 @@ try {
   }
   await writeFile(join(dir, "result.json"), JSON.stringify(result, null, 2));
   console.log(JSON.stringify({ dir, ok: !!result.ok, error: result.error && result.error.split("\n")[0], request: result.request, seat: result.seat, session_wall_ms: result.session_wall_ms }));
+  // A failed step fails the run: its exit status says so, not only result.json.
+  process.exitCode = result.ok ? 0 : 1;
 }

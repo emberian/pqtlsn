@@ -6,9 +6,18 @@
 import { keccak256 } from "./crypto.js";
 import { le } from "./codec.js";
 
-const PROFILE_EV80 = 1, HEIGHT = 10, LEAVES = 1 << HEIGHT, N = 20, W_STEPS = 31, V = 32, TARGET_SUM = 640, MAX_GRIND = 1 << 24;
+const PROFILE_EV80 = 1, N = 20, W_STEPS = 31, V = 32, TARGET_SUM = 640, MAX_GRIND = 1 << 24, MAX_HEIGHT = 16;
 const ROLE = { WotsChainF: 1, WotsLeafPk: 2, MerkleTree: 3, DigestGrind: 4, MsgBind: 5 };
-export const SIG_LEN = 4 + 4 + N + V * N + HEIGHT * N;
+/** Signature bytes under a key of `height` (`jorts::sig_len`): the seat account's HEIGHT. */
+export const sigLen = (height) => 4 + 4 + N + V * N + height * N;
+const validHeight = (h) => Number.isInteger(h) && h >= 1 && h <= MAX_HEIGHT;
+
+/** The signature of a key of `height` in a buffer's endorsement field (`InBuffer::signature`): its
+ *  first `sigLen(height)` bytes, if every byte after them is zero; else null (`Commit` refuses it). */
+export function signatureIn(field, height) {
+  if (!validHeight(height) || field.length < sigLen(height)) return null;
+  return field.subarray(sigLen(height)).every((b) => b === 0) ? field.subarray(0, sigLen(height)) : null;
+}
 
 function adrs(role, keyPair, idx1, idx2) {
   const a = new Uint8Array(16), dv = new DataView(a.buffer);
@@ -29,13 +38,13 @@ function digits(cw) {
 }
 
 /** The leaf an Everyday80 signature used if it verifies on `digest` under `pk` (pk_seed ‖ pk_root),
- *  else null. */
-export function verify(pk, digest, sig) {
-  if (pk.length !== 2 * N || digest.length !== 32 || sig.length !== SIG_LEN) return null;
+ *  a key of `height` (its seat account's HEIGHT), else null. */
+export function verify(pk, height, digest, sig) {
+  if (!sig || !validHeight(height) || pk.length !== 2 * N || digest.length !== 32 || sig.length !== sigLen(height)) return null;
   const seed = pk.subarray(0, N);
   const dv = new DataView(sig.buffer, sig.byteOffset, sig.length);
   const leaf = dv.getUint32(0, true), ctr = dv.getUint32(4, true);
-  if (leaf >= LEAVES || ctr >= MAX_GRIND) return null;
+  if (leaf >= 2 ** height || ctr >= MAX_GRIND) return null;
   const salt = sig.subarray(8, 8 + N);
   const binding = keccak256(adrs(ROLE.MsgBind, leaf, 0, 0), pk, salt, digest);
   const d = digits(keccak256(adrs(ROLE.DigestGrind, leaf, 0, ctr), seed, binding).subarray(0, N));
@@ -48,7 +57,7 @@ export function verify(pk, digest, sig) {
   }
   let cur = keccak256(adrs(ROLE.WotsLeafPk, leaf, 0, 0), seed, endpoints).subarray(0, N);
   const auth = sig.subarray(8 + N + V * N);
-  for (let level = 0; level < HEIGHT; level++) {
+  for (let level = 0; level < height; level++) {
     const sib = auth.subarray(level * N, (level + 1) * N);
     const parent = leaf >>> (level + 1);
     const a = adrs(ROLE.MerkleTree, 0, level, parent);

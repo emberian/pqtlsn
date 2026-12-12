@@ -13,12 +13,16 @@ const FAULT_WORDS = {
   AFTER_CLOSE: "a record after close_notify",
   SPLIT_HANDSHAKE: "a handshake message split across a KeyUpdate",
   TRUNCATED: "the records stop before the HTTP response ends",
-  STALE_KEY: "a record after the server's KeyUpdate, under the key before it",
+  STALE_KEY: "a record after a server KeyUpdate not alone in its record, under the key before it",
 };
 
 /** A result code in words: 0, an extractor refusal, a TLS fault, an alert or an HTTP status. */
 export function codeWords(code, L) {
   if (code === 0) return "matched";
+  // The request-level codes of a list of requests (account.rs `request::OVER_LIMIT`, `INCOMPLETE`).
+  const C = L.request_consts || {};
+  if (code === C.OVER_LIMIT) return "OVER_LIMIT: the server sent more than the request's response limit before its last response ended";
+  if (code === C.INCOMPLETE) return "INCOMPLETE: fewer whole responses than requests, the stream ending cleanly between two (the prover may have sent fewer requests than the list, or the server closed early; nobody is paid)";
   if (code < 0x100) return `the extractor refused: ${L.extract_errors[String(code)] || `code ${code}`}`;
   if ((code & ~0xff) === 0x100) {
     const n = Object.entries(FAULT).find(([, v]) => v === (code & 0xff));
@@ -46,7 +50,7 @@ export function stateWords(h, L) {
     case S.RELEASED: return "released: the seat released the key; anyone may open the response";
     case S.FULFILLED: return "fulfilled: the server's response answered every query";
     case S.UNANSWERED: return "unanswered: the server answered, but not the question asked";
-    case S.NO_ANSWER: return "no answer: the records carry no HTTP response";
+    case S.NO_ANSWER: return h.RESULT_CODE === L.request_consts?.INCOMPLETE ? "no answer: fewer whole HTTP responses than requests" : "no answer: the records carry no HTTP response";
     case S.EXPIRED: {
       const c = h.RESULT_CODE;
       const why = c === E.UNCOMMITTED ? "nobody committed a response in time, or every seat it listed was struck"

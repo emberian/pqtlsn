@@ -114,7 +114,7 @@ impl Session {
     /// In process, deferred release: the prover's admission block for session `sid`
     /// ([`crate::release::DeferredProver::admission`]), handed to every seat before it admits.
     fn hand_admission(&mut self, cfg: &crate::session::Config, sid: &[u8; 32]) -> Result<()> {
-        if self.remote || cfg.release != pqtlsn_wire::table::Release::Deferred {
+        if self.remote || !cfg.release.deferred() {
             return Ok(());
         }
         let Some(prover) = self.parties[0].prover.clone() else { return Ok(()) };
@@ -137,16 +137,12 @@ impl Session {
         self.unbound_until.map(|u| u.saturating_duration_since(pqtlsn_crypto::platform::Instant::now()))
     }
 
-    /// Prepare for the session's one request before the handshake
-    /// ([`SessionParty::garble_request`]); a second call for the same request does nothing.
-    pub fn garble_request(&mut self, server_name: &str, plaintext: &[u8], private: &[Range<usize>]) -> Result<()> {
-        if private.iter().any(|r| r.end > plaintext.len() || r.start > r.end) {
-            return Err(MpcError::Protocol("private range outside the plaintext"));
-        }
-        let redacted = pqtlsn_tls::request::redact(plaintext, private);
-        let template = pqtlsn_tls::request::encode_template(&redacted, private);
+    /// Prepare for the session's requests before the handshake
+    /// ([`SessionParty::garble_request`]); a second call for the same list does nothing.
+    pub fn garble_request(&mut self, server_name: &str, requests: &[Request]) -> Result<()> {
+        let redacted = redacted_list(requests)?;
         if let Some((digest, name)) = &self.parties[0].ahead.request {
-            return if *digest == pqtlsn_tls::request::template_digest(&template) && name == server_name {
+            return if *digest == pqtlsn_tls::request::list_digest(&redacted) && name == server_name {
                 Ok(())
             } else {
                 Err(MpcError::Refused("the session prepared another request"))
@@ -155,8 +151,8 @@ impl Session {
         let name = u8::try_from(server_name.len()).map_err(|_| MpcError::Protocol("server name too long"))?;
         let mut args = vec![name];
         args.extend_from_slice(server_name.as_bytes());
-        args.extend_from_slice(&template);
-        self.phase_with("garble-request", &args, |p| p.garble_request(server_name, if p.party.me() == 0 { plaintext } else { &redacted }, private))?;
+        args.extend_from_slice(&pqtlsn_tls::request::encode_templates(&redacted));
+        self.phase_with("garble-request", &args, |p| p.garble_request(server_name, if p.party.me() == 0 { requests } else { &redacted }))?;
         Ok(())
     }
 
@@ -432,26 +428,38 @@ impl HandshakeEngine for Session {
         self.parties[0].client_update.clone()
     }
 
-    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
+    fn encrypt_request(&mut self, requests: &[Request]) -> Result<Vec<Vec<u8>>> {
         if self.parties[0].client_keys.is_none() {
             return Err(MpcError::Protocol("application keys first"));
         }
-        if private.iter().any(|r| r.end > plaintext.len() || r.start > r.end) {
-            return Err(MpcError::Protocol("private range outside the plaintext"));
-        }
-        // The seats' copies of the plaintext carry zeros in the private ranges.
-        let redacted = pqtlsn_tls::request::redact(plaintext, private);
-        let args = pqtlsn_tls::request::encode_template(&redacted, private);
-        Self::agree(self.phase_with("request", &args, |p| p.encrypt_request(if p.party.me() == 0 { plaintext } else { &redacted }, private))?)
+        // The seats' copies of the plaintexts carry zeros in the private ranges.
+        let redacted = redacted_list(requests)?;
+        let args = pqtlsn_tls::request::encode_templates(&redacted);
+        Self::agree(self.phase_with("request", &args, |p| p.encrypt_request(if p.party.me() == 0 { requests } else { &redacted }))?)
     }
 
-    fn prepare_request(&mut self, server_name: &str, plaintext: &[u8], private: &[Range<usize>]) -> Result<()> {
+    fn next_request(&mut self) -> Result<Vec<u8>> {
+        if self.parties[0].pending.is_empty() {
+            return Err(MpcError::Protocol("every request of the list has its record"));
+        }
+        if self.parties[0].party.fault == Fault::ShortList && self.parties[0].pending.len() == 1 {
+            self.parties[0].pending.clear();
+            return Ok(Vec::new());
+        }
+        Self::agree(self.phase("request-next", SessionParty::next_request)?)
+    }
+
+    fn response_limit(&self) -> (u32, u32) {
+        (self.cfg.max_response_records, self.cfg.max_response_bytes)
+    }
+
+    fn prepare_request(&mut self, server_name: &str, requests: &[Request]) -> Result<()> {
         // Before a bind the server is not this session's to name: the caller prepares then
         // ([`Session::garble_request`]) or not at all.
         if !self.parties[0].bound || self.cfg.engine == Engine::Resumption {
             return Ok(());
         }
-        self.garble_request(server_name, plaintext, private)
+        self.garble_request(server_name, requests)
     }
 
     fn release_order(&self) -> table::Release {
@@ -464,6 +472,10 @@ impl HandshakeEngine for Session {
 
     fn pad_commitment(&self) -> Option<[u8; 32]> {
         self.parties[0].pad_commitment
+    }
+
+    fn masked_commitment(&self) -> Option<[u8; 32]> {
+        self.parties[0].masked_commitment
     }
 
     fn seat_keys(&self) -> [u8; 32] {
@@ -489,4 +501,13 @@ impl HandshakeEngine for Session {
             _ => Err(MpcError::Protocol("prover outcome missing")),
         }
     }
+}
+
+/// The seats' copy of a list: each request's text with its private ranges zeroed. Misuse (a range
+/// outside its request) is refused before any party sends a message.
+fn redacted_list(requests: &[Request]) -> Result<Vec<Request>> {
+    if requests.iter().any(|q| q.private.iter().any(|r| r.end > q.text.len() || r.start > r.end)) {
+        return Err(MpcError::Protocol("private range outside the plaintext"));
+    }
+    Ok(requests.iter().map(Request::redacted).collect())
 }

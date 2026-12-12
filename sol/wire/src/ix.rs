@@ -20,43 +20,58 @@ use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
 // carries the seat's signature, and released with a token.
 
 /// `[owner s w, seat w, key w, system]` `genesis (32), pk_seed (20), pk_root (20), expiry_slot
-/// u64, link key hash (32)` ([`crate::account::seat::created`],
-/// [`crate::account::seat::CREATE_LEN`] bytes): the owner creates its seat at the PDA of
-/// [`crate::account::seat::digest`] of its key and these bytes, and the record of its Jorts key
-/// (`key`, [`crate::account::KEY_SEED`]; refused if the key has one), paying both rents. The link
-/// key hash names the seat's ML-DSA-87 link key for the seat's life
-/// ([`crate::account::seat::LINK_KEY`]).
+/// u64, link key hash (32), height u8` ([`crate::account::seat::created`],
+/// [`crate::account::seat::CREATE_LEN`] bytes), `bump u8` ([`create_seat`]): the owner creates its
+/// seat at the PDA of [`crate::account::seat::digest`] of its key and those bytes, with `bump`
+/// (the client derives it; the program checks the address with it and stores it,
+/// [`crate::account::seat::BUMP`]), and the record of its Jorts key (`key`,
+/// [`crate::account::KEY_SEED`], at its canonical bump, which the program searches for: a key has
+/// one record address; refused if the key has a record), paying both rents. The link key hash
+/// names the seat's ML-DSA-87 link key for the seat's life ([`crate::account::seat::LINK_KEY`]).
+/// The height (1 to [`crate::jorts::MAX_HEIGHT`]) is its keys' ([`crate::account::seat::HEIGHT`]):
+/// it sizes the seat's leaf bitmap, and so its rent.
 pub const CREATE_SEAT: u8 = 31;
 /// `[payer s w, seat w, key w, system]` `new_pk_seed (20), new_pk_root (20), new_expiry_slot u64,
-/// sig (868)`; anyone posts it, the signature is by the seat's current (unexpired) key, with a leaf
-/// no `Commit` took, over [`Rotation::digest`]. `payer` pays the rent of the new key's record
+/// sig` (`crate::jorts::sig_len` of the seat's height: 988 bytes at 16, so a v1 transaction); anyone
+/// posts it, the signature is by the seat's current (unexpired) key, with a leaf no `Commit` took,
+/// over [`Rotation::digest`]. The new key has the seat's height, and its bitmap starts clear. `payer` pays the rent of the new key's record
 /// (`key`, [`crate::account::KEY_SEED`]): a key with a record, the seat's own included, is refused.
 /// So is an attested seat ([`crate::account::seat::ATTESTED_UNTIL`] not zero): its key is the one
 /// its attestation names, for good.
 pub const ROTATE_SEAT_ROOT: u8 = 32;
 /// `[payer s w, requester s, request w, escrow w, requester_token w, mint, token_program, system,
-/// builder_token, template w (pool only), seat...]` with [`CreateRequest`] data: the fields in
-/// order, the server name and url each after its length, then the queries (1 to `MAX_QUERIES` of
-/// `QUERY_SIZE` bytes). The accounts after `builder_token` (and a pool request's `template`) are
-/// the seats the request lists ([`crate::account::request::SEATS`]): 1 to
-/// [`crate::account::request::MAX_SEATS`] live seat accounts, no two the same.
+/// builder_token, template w (pool only), results w (more than one request only), seat...]` with
+/// [`CreateRequest`] data: the bumps of the request's and the escrow's addresses
+/// ([`RequestBumps`]), then the fields in order, the server name and url each after its length,
+/// then the queries (1 to `MAX_QUERIES` of `QUERY_SIZE` bytes). The accounts after
+/// `builder_token` (and a pool request's `template`, a batch's `results`) are the seats the request
+/// lists ([`crate::account::request::SEATS`]): 1 to [`crate::account::request::MAX_SEATS`] live
+/// seat accounts, no two the same.
 ///
-/// A pool request's template is public, in `template`: the account at `create_with_seed(requester,
-/// template_seed(request), program)` ([`crate::account::request::template_seed`]), which the
-/// requester made and wrote beforehand ([`WRITE`]) as for a response buffer: its head zero, then the
-/// template, 1 to [`crate::account::request::MAX_TEMPLATE`] bytes whose
-/// [`pqtlsn_wire::digest::template_digest`] is the request's `template` and which are not a `HEAD`
-/// request. `CreateRequest` sets its head to the request (so nobody writes it again) and stores
-/// its length ([`crate::account::request::TEMPLATE_LEN`]); it closes with the request
-/// ([`CLOSE_REQUEST`]), its rent to the request's payer. A self-proving request takes no template
-/// account and stores none.
+/// A pool request's templates are public, in `template`: the account at
+/// `create_with_seed(requester, template_seed(request), program)`
+/// ([`crate::account::request::template_seed`]), which the requester made and wrote beforehand
+/// ([`WRITE`]) as for a response buffer: its head zero, then the list of `n_requests` templates
+/// ([`crate::account::request::split_template`]), 1 to [`crate::account::request::MAX_TEMPLATE`]
+/// bytes whose [`crate::account::request::list_digest`] is the request's `template` and none of
+/// which is a `HEAD` request. `CreateRequest` sets its head to the request (so nobody writes it
+/// again) and stores its length ([`crate::account::request::TEMPLATE_LEN`]); it closes with the
+/// request ([`CLOSE_REQUEST`]), its rent to the request's payer. A self-proving request takes no
+/// template account and stores none.
+///
+/// A request of more than one request (`n_requests`, joint only) takes its results account,
+/// `results`: the account at `create_with_seed(requester, results_seed(request), program)`
+/// ([`crate::account::request::results_seed`]) the requester made for the program, all zero, of
+/// [`crate::account::request::results_len`] bytes, where `Open` writes the rows of responses
+/// `1..`. `CreateRequest` sets its head to the request; it closes with the request, its rent to
+/// the request's payer.
 /// The payer pays the rent of the request and its escrow and gets it back at [`CLOSE_REQUEST`];
 /// the requester escrows the prover fee, the seat fee and the builders' share of each
 /// ([`crate::account::request::escrow_total`]). `builder_token` is the builders' associated
 /// Token-2022 account for the pinned mint, which must exist and take a plain transfer: a request
 /// is never funded against a missing destination.
 pub const CREATE_REQUEST: u8 = 50;
-/// `[submitter s, request w, seat w, buffer w]`, and for a request that takes a bond
+/// `[submitter s, request w, seat w, attestation, buffer w]`, and for a request that takes a bond
 /// ([`crate::account::request::bond`] not zero) `[..., prover_token w, escrow w, mint,
 /// token_program]`; data `statement (355), pad (32), salt (32), R (32)`. The whole commitment, in
 /// one instruction, of an open request strictly before the seat's commit-by slot (which is at most
@@ -66,6 +81,9 @@ pub const CREATE_REQUEST: u8 = 50;
 /// * `seat` is one of the request's seats, the one the session ran with: a live seat whose key does
 ///   not expire before the release end ([`crate::account::request::release_end`] of the commit-by
 ///   slot), and, if attested, whose registration counts now;
+/// * `attestation` is the seat's attestation record (`crate::attest::attestation`, at
+///   `[ATTEST_SEED, seat]` by the bump it stores) if the seat is attested; for a seat that is not,
+///   any account (the address of that PDA, which does not exist, as the stock client passes);
 /// * the statement is the session's `pqtlsn/statement` (kind 2, [`pqtlsn_wire::statement`]),
 ///   whose context is [`crate::context::context`] of this program, the seat's genesis, the
 ///   request, the submitter and the seat, for the request's server and template, of a session the
@@ -77,12 +95,18 @@ pub const CREATE_REQUEST: u8 = 50;
 ///   instance, the seat, the statement, `R`, the lock and the commit-by slot, on a leaf no
 ///   `Commit` took),
 ///   then the response records, every header `17 03 03` with a length the program opens, tiling
-///   the rest ([`pqtlsn_wire::records::tile`]), at most [`crate::account::request::MAX_BUFFER`]
-///   bytes of them, whose `Keccak-256` is the `R` the submitter signs here (so what the buffer
-///   holds is the submitter's, whatever an RPC endpoint reported of its writes).
+///   the rest ([`pqtlsn_wire::records::tile`]), at most the request's byte limit
+///   ([`crate::account::request::MAX_RESPONSE_BYTES`]) and one record of
+///   [`crate::account::request::MAX_RECORD`] bytes, whose `Keccak-256` is the `R` the submitter
+///   signs here (so what the buffer holds is the submitter's, whatever an RPC endpoint reported of
+///   its writes);
+/// * the records are within the request's limits, or cross one at their last record
+///   ([`pqtlsn_wire::records::over_limit`] `Crossed`, recorded in
+///   [`crate::account::request::OVER`]); records past the crossing one are refused.
 ///
-/// The request is then committed: its submitter, serving seat, statement digest, `R`, record
-/// count, pad, release lock and commit-by slot are fixed for good, the buffer's head is the request, and the bond
+/// The request is then committed: its submitter, serving seat, the seat's appraisal (copied from
+/// its record, [`crate::account::request::APPRAISAL`]), statement digest, `R`, record count, pad,
+/// release lock, commit-by slot and [`crate::account::request::OVER`] are fixed for good, the buffer's head is the request, and the bond
 /// has moved from `prover_token` (the submitter's DREGG account) into the escrow. A request is
 /// committed once: any later `Commit`, another prover's included, fails and moves nothing.
 pub const COMMIT: u8 = 48;
@@ -99,8 +123,11 @@ pub const RELEASE: u8 = 49;
 /// `[request w, escrow w, seat, prover_token w, requester_token w, seat_owner_token w, mint,
 /// token_program, builder_token w]`: pays out the outcome (see [`crate::account::request`]) once
 /// nothing can change it. `seat` is the request's serving seat
-/// ([`crate::account::request::SEAT`]), whose owner the seat fee goes to; a request that was never
-/// committed has none and the account is not read. `requester_token` is read only when the
+/// ([`crate::account::request::SEAT`]), named so the seat's own ledger holds the settlement (a
+/// silence logged against it, `pqtlsn/silent`); its account is not read, and may be closed. The
+/// seat fee goes to `seat_owner_token`, a token account of the owner the request recorded at
+/// `Commit` ([`crate::account::request::SEAT_OWNER`]). A request that was never committed has no
+/// serving seat, and any account stands in. `requester_token` is read only when the
 /// requester is owed a refund, and paid only if it
 /// is a plain Token-2022 account of the requester's that takes a transfer; otherwise the refund
 /// stays in the escrow, for [`CLOSE_REQUEST`] to deliver, and the workers are paid all the same.
@@ -114,12 +141,12 @@ pub const RELEASE: u8 = 49;
 /// and its deadline have both passed (before the deadline it reopens instead, [`REOPEN`]); an open
 /// one after its deadline, or at once when every seat it lists is struck.
 pub const SETTLE: u8 = 12;
-/// `[closer, request w, escrow w, requester_token w, mint, token_program, payer w]`, and for a pool
-/// request `[..., template w]`: after settlement, by the requester at once (`closer` is the
+/// `[closer, request w, escrow w, requester_token w, mint, token_program, payer w]`, then for a pool
+/// request `template w` and for a request of more than one request `results w`: after settlement, by the requester at once (`closer` is the
 /// requester and signs; a consumer program signs by CPI), or by anyone after
 /// [`crate::account::request::CLOSE_GRACE`] (`closer` any account); whatever the escrow still
-/// holds goes to `requester_token`, and the rent of the request, its escrow and a pool request's
-/// template buffer to `payer`, the account that paid the request's
+/// holds goes to `requester_token`, and the rent of the request, its escrow, a pool request's
+/// template buffer and a batch's results account to `payer`, the account that paid the request's
 /// ([`crate::account::request::PAYER`]).
 pub const CLOSE_REQUEST: u8 = 13;
 /// `[owner s, seat w]`: the seat's owner ends the seat's key now: its expiry becomes the slot
@@ -127,10 +154,10 @@ pub const CLOSE_REQUEST: u8 = 13;
 /// transaction, this slot's included. Refused at slot 0, which has no slot before it.
 pub const EXPIRE_SEAT: u8 = 34;
 /// `[owner s w, seat w]`: the owner closes its seat, at any time (see [`crate::account::seat`]):
-/// its rent, less [`crate::account::seat::CLOSED_LEN`] bytes' worth (the tombstone left at the
-/// address, which keeps the owner for the seat fees still to settle), to the owner. A request it
-/// serves is never released after this and expires as usual; one that lists other seats too is
-/// served by them.
+/// the account closes and its whole rent goes to the owner. A request the seat released settles as
+/// usual, its seat fee to the owner the request recorded; one it serves is never released after
+/// this and expires as usual; one that lists other seats too is served by them. The address is
+/// never a seat again (`CreateSeat` of it meets its first key's record).
 pub const CLOSE_SEAT: u8 = 35;
 
 /// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into one of
@@ -143,9 +170,11 @@ pub const CLOSE_SEAT: u8 = 35;
 /// `CreateAccountWithSeed` refuses an address holding any: create it with a transfer of its rent
 /// and `AllocateWithSeed` (which assigns it too), as the stock client does.
 pub const WRITE: u8 = 23;
-/// `[payer s, request w, buffer]` `budget u32`: anyone, after the secret is reconstructed, opens
-/// the next `budget` ciphertext bytes of the sealed buffer (rounded to whole 64-byte chunks, at
-/// least one), from record 0 in order, concluding at the last record.
+/// `[payer s, request w, buffer]`, and for a request of more than one request `[..., results w]`
+/// ([`crate::account::request::results_seed`]), `budget u32`: anyone, after the secret is
+/// reconstructed, opens the next `budget` ciphertext bytes of the sealed buffer (rounded to whole
+/// 64-byte chunks, at least one), from record 0 in order, splitting the responses as they end and
+/// writing each one's entry, concluding at the last record.
 pub const OPEN: u8 = 25;
 /// `[request w, buffer w, submitter w]`: a buffer closes, its rent to the key its address derives
 /// from. A response buffer (`create_with_seed(submitter, buffer_seed(request), program)`): the
@@ -162,9 +191,9 @@ pub const CLOSE_BUFFER: u8 = 26;
 /// its deadline, opens again for another attempt (at or past the deadline [`SETTLE`] expires it
 /// instead). A bond the committing prover posted goes back to `prover_token` (a DREGG account of
 /// the submitter's; the token accounts are read only then); every committed field is zeroed (the
-/// submitter, the serving seat, the engine, the statement digest, `R`, the record count, the pad,
+/// submitter, the serving seat, its appraisal, the engine, the statement digest, `R`, the record count, the pad,
 /// the SATS commitment, the session id, the release lock, the commit-by slot, the buffer and its
-/// length, the commit slot), [`crate::account::request::ATTEMPT`] counts one more and the state is
+/// length, the commit slot, [`crate::account::request::OVER`]), [`crate::account::request::ATTEMPT`] counts one more and the state is
 /// [`crate::account::request::OPEN`]. Under the authenticated engine the silence was the serving
 /// seat's: it is logged (`pqtlsn/silent`) and struck from the request
 /// ([`crate::account::request::STRUCK`]); under the asymmetric engine nobody is. The ended
@@ -203,23 +232,51 @@ impl Rotation {
     }
 }
 
+/// [`CREATE_SEAT`] data: the tag, the [`crate::account::seat::CREATE_LEN`] bytes the seat is
+/// created with ([`crate::account::seat::created`]), then the bump of its address.
+pub const CREATE_SEAT_LEN: usize = 1 + crate::account::seat::CREATE_LEN + 1;
+
+/// [`CREATE_SEAT`] data for a seat created with `created`, at the PDA of its digest with `bump`.
+#[must_use]
+pub fn create_seat(created: &[u8; crate::account::seat::CREATE_LEN], bump: u8) -> [u8; CREATE_SEAT_LEN] {
+    let mut out = [0u8; CREATE_SEAT_LEN];
+    out[0] = CREATE_SEAT;
+    out[1..CREATE_SEAT_LEN - 1].copy_from_slice(created);
+    out[CREATE_SEAT_LEN - 1] = bump;
+    out
+}
+
 fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
     out.get_mut(*at..*at + b.len())?.copy_from_slice(b);
     *at += b.len();
     Some(())
 }
 
-/// [`CREATE_REQUEST`] data after the tag: `nonce u64, prover_fee u64, seat_fee u64,
-/// deadline_slot u64, mode u8, shape u8, prover_pay u8, check u8, engines u8, prover (32),
-/// spki_sha256 (32), name_len u8, name, template (32), url_len u16, url, query` (the query's bytes
-/// are the rest: `pqtlsn_sol_extract::Query`).
+/// The bumps of the two PDAs `CreateRequest` creates: the request's (seeds
+/// `[REQUEST_SEED, requester, nonce]`, [`crate::account::request::BUMP`]) and its escrow's (seeds
+/// `[ESCROW_SEED, request]`, [`crate::account::request::ESCROW_BUMP`]). The client derives them
+/// (`find_program_address`) and the program checks each address with one `create_program_address`
+/// and stores the bump, which every later instruction and reader derives the address with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestBumps {
+    pub request: u8,
+    pub escrow: u8,
+}
+
+/// [`CREATE_REQUEST`] data after the tag: [`RequestBumps`] `(request u8, escrow u8)`, then the
+/// terms, `nonce u64, prover_fee u64, seat_fee u64, deadline_slot u64, mode u8, shape u8,
+/// prover_pay u8, check u8, engines u8, n_requests u8, max_response_records u16,
+/// max_response_bytes u32, n_provers u8, provers (32 each), spki_sha256 (32), name_len u8, name,
+/// template (32), url_len u16, url, query` (the query's bytes are the rest:
+/// `pqtlsn_sol_extract::Query`).
 ///
-/// In [`crate::account::request::MODE_SELF`] the prover fee and the prover are
-/// zero and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own
+/// In [`crate::account::request::MODE_SELF`] the prover fee is zero, no prover is listed and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own
 /// prover), and the template stays the requester's; in [`crate::account::request::MODE_POOL`] the
 /// shape is [`crate::account::request::SHAPE_JOINT`] and the template's bytes are in the template
-/// buffer, which the program checks against `template`, and `engines` is
-/// [`crate::account::request::ENGINES_AUTHENTICATED_ONLY`]. The clients write `engines` from
+/// buffer, which the program checks against `template`, `engines` is
+/// [`crate::account::request::ENGINES_AUTHENTICATED_ONLY`], and the provers listed are 0 to
+/// [`crate::account::request::MAX_PROVERS`] distinct keys, none zero
+/// ([`crate::account::request::PROVERS`]). The clients write `engines` from
 /// [`crate::policy::Engines::default_for`] of the mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRequest<'a> {
@@ -238,9 +295,16 @@ pub struct CreateRequest<'a> {
     pub check: u8,
     /// [`crate::account::request::ENGINES`]: the engines whose sessions may commit it.
     pub engines: u8,
-    /// In a pool request the only key that may commit it, or zero for any
-    /// ([`crate::account::request::PROVER`]).
-    pub prover: [u8; 32],
+    /// [`crate::account::request::N_REQUESTS`]: 1 to [`crate::account::request::MAX_REQUESTS`].
+    pub n_requests: u8,
+    /// [`crate::account::request::MAX_RESPONSE_RECORDS`], 0 for the largest ([`Self::limits`]).
+    pub max_response_records: u16,
+    /// [`crate::account::request::MAX_RESPONSE_BYTES`], 0 for the largest ([`Self::limits`]).
+    pub max_response_bytes: u32,
+    /// In a pool request the provers that may commit it, the first at once and the others once
+    /// its window has passed ([`crate::account::request::PROVERS`],
+    /// [`crate::account::request::may_commit`]); none: any key.
+    pub provers: &'a [[u8; 32]],
     /// The server: its DNS name and the SHA-256 of the key its certificate must certify; the
     /// program pins [`pqtlsn_wire::digest::server_id`] of the two.
     pub spki_sha256: [u8; 32],
@@ -250,11 +314,12 @@ pub struct CreateRequest<'a> {
     pub query: &'a [u8],
 }
 
-/// Bytes of a [`CreateRequest`] encoding besides its server name, URL and query: the tag, four
-/// `u64`s, the five policy bytes, the prover, the key digest, the name's length, the template
-/// digest and the URL's `u16` length. A caller sizing a buffer for the largest terms it accepts
-/// adds its maxima of those three to this.
-pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 4 * 8 + 5 + 32 + 32 + 1 + 32 + 2;
+/// Bytes of a [`CreateRequest`] encoding besides its server name, URL and query: the tag, the two
+/// bumps, four `u64`s, the five policy bytes, the request count and the two limits, the provers'
+/// count, the key digest, the name's length, the template digest and the URL's `u16` length. A
+/// caller sizing a buffer for the largest terms it accepts adds its maxima of the provers (32
+/// bytes each), the name, the URL and the query to this.
+pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 2 + 4 * 8 + 5 + 1 + 2 + 4 + 1 + 32 + 1 + 32 + 2;
 
 impl<'a> CreateRequest<'a> {
     /// The policy these terms ask for, on the axes of the table of combinations
@@ -278,10 +343,25 @@ impl<'a> CreateRequest<'a> {
         }
     }
 
+    /// The response limits the request account stores for these terms: `(records, bytes)`, a
+    /// limit of 0 read as the largest ([`crate::account::request::LARGEST_RECORDS`],
+    /// [`crate::account::request::MAX_BUFFER`]); `None` for a limit above the largest, which the
+    /// program refuses.
+    #[must_use]
+    pub const fn limits(&self) -> Option<(u16, u32)> {
+        use crate::account::request::{LARGEST_RECORDS, MAX_BUFFER};
+        let records = if self.max_response_records == 0 { LARGEST_RECORDS } else { self.max_response_records };
+        let bytes = if self.max_response_bytes == 0 { MAX_BUFFER } else { self.max_response_bytes };
+        if records > LARGEST_RECORDS || bytes > MAX_BUFFER {
+            return None;
+        }
+        Some((records, bytes))
+    }
+
     /// Bytes [`Self::encode`] writes, the tag included.
     #[must_use]
     pub const fn len(&self) -> usize {
-        CREATE_REQUEST_FIXED_LEN + self.server_name.len() + self.url.len() + self.query.len()
+        CREATE_REQUEST_FIXED_LEN + 32 * self.provers.len() + self.server_name.len() + self.url.len() + self.query.len()
     }
 
     /// Never empty: the tag at least.
@@ -290,17 +370,22 @@ impl<'a> CreateRequest<'a> {
         false
     }
 
-    /// The instruction data, tag first; `None` if `out` is too short or a length does not fit its
-    /// field.
+    /// The instruction data, tag first, for the request and escrow at `bumps`; `None` if `out` is
+    /// too short or a length does not fit its field.
     #[must_use]
-    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+    pub fn encode(&self, bumps: RequestBumps, out: &mut [u8]) -> Option<usize> {
         let mut at = 0;
-        put(out, &mut at, &[CREATE_REQUEST])?;
+        put(out, &mut at, &[CREATE_REQUEST, bumps.request, bumps.escrow])?;
         for v in [self.nonce, self.prover_fee, self.seat_fee, self.deadline_slot] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
-        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check, self.engines])?;
-        put(out, &mut at, &self.prover)?;
+        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check, self.engines, self.n_requests])?;
+        put(out, &mut at, &self.max_response_records.to_le_bytes())?;
+        put(out, &mut at, &self.max_response_bytes.to_le_bytes())?;
+        put(out, &mut at, &[u8::try_from(self.provers.len()).ok()?])?;
+        for p in self.provers {
+            put(out, &mut at, p)?;
+        }
         put(out, &mut at, &self.spki_sha256)?;
         put(out, &mut at, &[u8::try_from(self.server_name.len()).ok()?])?;
         put(out, &mut at, self.server_name)?;
@@ -311,15 +396,17 @@ impl<'a> CreateRequest<'a> {
         Some(at)
     }
 
-    /// The fields of `d`, the data after the tag; `None` unless it is exactly an encoding.
+    /// The terms and bumps of `d`, the data after the tag; `None` unless it is exactly an
+    /// encoding.
     #[must_use]
-    pub fn parse(d: &'a [u8]) -> Option<Self> {
+    pub fn parse(d: &'a [u8]) -> Option<(Self, RequestBumps)> {
         let mut at = 0usize;
         let mut take = |n: usize| -> Option<&'a [u8]> {
             let s = d.get(at..at.checked_add(n)?)?;
             at += n;
             Some(s)
         };
+        let bumps = RequestBumps { request: take(1)?[0], escrow: take(1)?[0] };
         let mut u64s = [0u64; 4];
         for v in &mut u64s {
             *v = u64::from_le_bytes(take(8)?.try_into().ok()?);
@@ -329,7 +416,11 @@ impl<'a> CreateRequest<'a> {
         let prover_pay = take(1)?[0];
         let check = take(1)?[0];
         let engines = take(1)?[0];
-        let prover = take(32)?.try_into().ok()?;
+        let n_requests = take(1)?[0];
+        let max_response_records = u16::from_le_bytes(take(2)?.try_into().ok()?);
+        let max_response_bytes = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let n = usize::from(take(1)?[0]);
+        let provers = take(n.checked_mul(32)?)?.as_chunks::<32>().0;
         let spki_sha256 = take(32)?.try_into().ok()?;
         let n = usize::from(take(1)?[0]);
         let server_name = take(n)?;
@@ -338,7 +429,7 @@ impl<'a> CreateRequest<'a> {
         let url = take(n)?;
         let query = d.get(at..)?;
         let [nonce, prover_fee, seat_fee, deadline_slot] = u64s;
-        Some(Self {
+        let terms = Self {
             nonce,
             prover_fee,
             seat_fee,
@@ -348,13 +439,17 @@ impl<'a> CreateRequest<'a> {
             prover_pay,
             check,
             engines,
-            prover,
+            n_requests,
+            max_response_records,
+            max_response_bytes,
+            provers,
             spki_sha256,
             server_name,
             template,
             url,
             query,
-        })
+        };
+        Some((terms, bumps))
     }
 }
 
@@ -469,21 +564,68 @@ mod tests {
             prover_pay: crate::account::request::PAY_ON_MATCH,
             check: crate::account::request::CHECK_TAGS | crate::account::request::CHECK_CLOSE,
             engines: crate::account::request::ENGINES_AUTHENTICATED_ONLY,
-            prover: [4; 32],
+            n_requests: 22,
+            max_response_records: 70,
+            max_response_bytes: 66_000,
+            provers: &[[4; 32], [6; 32]],
             spki_sha256: [8; 32],
             server_name: b"api.example.com",
             template: [9; 32],
             url: b"https://api.example.com/",
             query: &q,
         };
+        let bumps = RequestBumps { request: 254, escrow: 251 };
         let mut out = [0u8; 512];
-        let n = c.encode(&mut out).unwrap();
+        let n = c.encode(bumps, &mut out).unwrap();
         assert_eq!(n, c.len());
-        assert_eq!(out[0], CREATE_REQUEST);
-        assert_eq!(CreateRequest::parse(&out[1..n]), Some(c));
+        assert_eq!(out[..3], [CREATE_REQUEST, 254, 251]);
+        assert_eq!(CreateRequest::parse(&out[1..n]), Some((c, bumps)));
         // Cut inside the url: its length no longer fits.
-        let cut = 1 + 4 * 8 + 5 + 32 + 32 + 1 + 15 + 32 + 2 + 3;
+        let cut = 1 + 2 + 4 * 8 + 5 + 7 + 1 + 64 + 32 + 1 + 15 + 32 + 2 + 3;
         assert_eq!(CreateRequest::parse(&out[1..cut]), None);
-        assert_eq!(c.encode(&mut out[..n - 1]), None);
+        assert_eq!(c.encode(bumps, &mut out[..n - 1]), None);
+        assert_eq!(out[1 + 2 + 32 + 5..1 + 2 + 32 + 5 + 7], [22, 70, 0, 0xd0, 0x01, 0x01, 0]);
+        // The provers' count, then the keys in order.
+        let at = 1 + 2 + 32 + 5 + 7;
+        assert_eq!((out[at], out[at + 1], out[at + 33]), (2, 4, 6));
+        // A count claiming more keys than the data holds does not parse.
+        out[at] = 200;
+        assert_eq!(CreateRequest::parse(&out[1..n]), None);
+        // None listed: the count alone.
+        let open = CreateRequest { provers: &[], ..c };
+        let m = open.encode(bumps, &mut out).unwrap();
+        assert_eq!((m, out[at]), (n - 64, 0));
+        assert_eq!(CreateRequest::parse(&out[1..m]), Some((open, bumps)));
+    }
+
+    /// A limit of 0 is the largest; one above the largest is refused; the rest are as declared.
+    #[test]
+    fn an_undeclared_limit_is_the_largest() {
+        use crate::account::request::{LARGEST_RECORDS, MAX_BUFFER};
+        let c = |records, bytes| CreateRequest {
+            nonce: 0,
+            prover_fee: 0,
+            seat_fee: 0,
+            deadline_slot: 0,
+            mode: 1,
+            shape: 0,
+            prover_pay: 0,
+            check: 0,
+            engines: 0,
+            n_requests: 1,
+            max_response_records: records,
+            max_response_bytes: bytes,
+            provers: &[],
+            spki_sha256: [0; 32],
+            server_name: b"",
+            template: [0; 32],
+            url: b"",
+            query: b"",
+        };
+        assert_eq!(c(0, 0).limits(), Some((LARGEST_RECORDS, MAX_BUFFER)));
+        assert_eq!(c(5, 9_000).limits(), Some((5, 9_000)));
+        assert_eq!(c(LARGEST_RECORDS, MAX_BUFFER).limits(), c(0, 0).limits());
+        assert_eq!(c(LARGEST_RECORDS + 1, 0).limits(), None);
+        assert_eq!(c(0, MAX_BUFFER + 1).limits(), None);
     }
 }

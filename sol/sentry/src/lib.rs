@@ -4,7 +4,7 @@
 //! sol-pqtlsn joint requests whose response the chain decrypted and whose
 //! values ([`queries`]) it extracted, made under a server key the sentry's admin pinned, by a seat
 //! and a prover its terms accept (`pqtlsn_sol_wire::accept`): a seat listed by address, or any
-//! attested seat whose record names a listed measurement meeting the terms' floors; a prover listed,
+//! attested seat of a listed image on a listed platform meeting the terms' floors; a prover listed,
 //! or anyone if none is. The source is a parameter of the sentry ([`SOURCE_CRATES_IO`] is the one built: the
 //! per-version document `GET /api/v1/crates/<crate>/<version>`). Two readings that cannot both be
 //! true raise an **alarm**, permissionlessly, with both readings copied into the account:
@@ -25,21 +25,28 @@
 //! * 0 `Init {source u8, name_len u8, name, max_age_s u32, n_keys u8,
 //!   n_keys x spki_sha256 (32), accept}` `[creator s w, sentry w, system]`: the sentry
 //!   `["sentry", creator]`, the creator its admin, `name` the server; `accept` the seats,
-//!   measurements, floors and provers in `pqtlsn_sol_wire::accept`'s wire form;
-//! * 1 `SetTerms {max_age_s u32, n_keys u8, keys, accept}` `[admin s, sentry w]`: the source and
-//!   the server name never change. Removing a measurement or raising a floor refuses new readings
-//!   from those seats; what was recorded stays;
+//!   images, platforms, floors and provers in `pqtlsn_sol_wire::accept`'s wire form. The account is
+//!   exactly as long as its name, keys and lists ([`layout::sentry::len`]);
+//! * 1 `SetTerms {max_age_s u32, n_keys u8, keys, accept}` `[admin s w, sentry w, system]`: the
+//!   source and the server name never change; the sentry is resized to the new keys and lists, the
+//!   admin paying the rent of what it adds and taking back the rent of what it drops. Removing an
+//!   image or a platform or raising a floor refuses new readings from those seats; what was
+//!   recorded stays. `pqtlsn-sol measurements follow` sends it at each release and firmware roll;
 //! * 2 `Track {crate_len u8, crate, version_len u8, version}` `[payer s w, sentry, artifact w,
 //!   system]`, anyone: the artifact `["artifact", sentry, Keccak(crate 0 version)]`, of
-//!   [`layout::artifact::len`] bytes (its first and latest readings and its names);
-//! * 3 `Record {}` `[caller s w, sentry, artifact w, request, seat_record, system]`, anyone: a fresh
-//!   reading ([`layout::sentry::MAX_AGE`]), compared with the first one the artifact holds.
-//!   `seat_record` is the base program's attestation account of the request's seat (`["attest",
-//!   seat]`; it need not exist): an attested seat's appraisal is read from it and kept with the
-//!   reading. The first yank grows the artifact by its slot ([`layout::artifact::YANK_LEN`]), the
-//!   caller paying its rent;
-//! * 4 `Contradict {}` `[caller s w, sentry, artifact w, request_a, request_b, seat_record_a,
-//!   seat_record_b, system]`, anyone: any two readings, of any age, that contradict each other. The
+//!   [`layout::artifact::len`] bytes (a slot for its first reading, and its names);
+//! * 3 `Record {at}` `[caller s w, sentry, artifact w, request, results, system]`,
+//!   anyone: a fresh reading ([`layout::sentry::MAX_AGE`]), compared with the first one the
+//!   artifact holds. `at` ([`at_of`]) names the response of the request read and the list's
+//!   per-request template digests: the program recomputes the list digest the request names and
+//!   checks the artifact's template at that position, so one session's batch of readings records
+//!   each artifact from its own response. `results` is the request's results account (read for a
+//!   list of more than one). An attested seat's appraisal is read from the request (the one
+//!   `Commit` copied there, `account::request::APPRAISAL`) and kept with the reading. A reading that becomes the latest other than the first, and a first yank that is
+//!   neither the first nor the latest reading, grow the artifact by a slot
+//!   ([`layout::artifact::SLOT_LEN`]), the caller paying its rent;
+//! * 4 `Contradict {at_a, at_b}` `[caller s w, sentry, artifact w, request_a, request_b,
+//!   results_a, results_b, system]`, anyone: any two readings, of any age, that contradict each other. The
 //!   first alarm grows the artifact by the alarm's slots ([`layout::artifact::ALARM_LEN`]), the
 //!   caller paying; `Record` raising one does the same.
 //!
@@ -55,9 +62,12 @@ use pqtlsn_wire::Keccak;
 
 /// Account layouts. Every account opens with an 8-byte magic whose last byte is its version.
 pub mod layout {
-    /// The sentry: what it reads and whom it trusts.
+    /// The sentry: what it reads and whom it trusts. A head of fixed offsets, then, exactly
+    /// their lengths: the server's name, the pinned keys' server ids, the pinned keys, and the
+    /// accepted seats, images, platforms, floors and provers in `pqtlsn_sol_wire::accept`'s wire form
+    /// (the account's last bytes). `SetTerms` resizes it to the terms it holds.
     pub mod sentry {
-        pub const MAGIC: [u8; 8] = *b"PQRSNTR3";
+        pub const MAGIC: [u8; 8] = *b"PQRSNTR4";
         pub const ADMIN: usize = 8; // 32
         /// A reading's `Date` at most this many seconds before the chain clock at `Record`.
         pub const MAX_AGE: usize = 40; // u32
@@ -65,99 +75,123 @@ pub mod layout {
         pub const SOURCE: usize = 44; // u8
         pub const BUMP: usize = 45; // u8
         pub const N_KEYS: usize = 46; // u8
-        pub const N_SEATS: usize = 47; // u8
-        pub const NAME_LEN: usize = 48; // u8
-        pub const N_MEASUREMENTS: usize = 49; // u8
-        pub const N_PROVERS: usize = 50; // u8
-        /// The floors (`pqtlsn_sol_wire::accept::Floors`) an attested seat's appraisal must meet:
-        /// the highest TCB status, the lowest evaluation number, the earliest TCB date.
-        pub const MAX_STATUS: usize = 51; // u8
-        pub const MIN_TCB_EVAL: usize = 52; // u32
-        pub const MIN_TCB_DATE: usize = 56; // i64
-        /// `pqtlsn_wire::digest::server_id(name, key)` of each pinned key, computed at `Init`
-        /// and `SetTerms`.
-        pub const SERVER_IDS: usize = 64; // MAX_KEYS x 32
-        /// The pinned keys themselves (SHA-256 of the SubjectPublicKeyInfo), for readers.
-        pub const SPKIS: usize = SERVER_IDS + 32 * MAX_KEYS;
-        /// Seats accepted by address.
-        pub const SEATS: usize = SPKIS + 32 * MAX_KEYS; // MAX_LISTED x 32
-        /// Measurements an attested seat is accepted by.
-        pub const MEASUREMENTS: usize = SEATS + 32 * MAX_LISTED; // MAX_LISTED x 32
-        /// Provers (submitters) accepted; none listed: anyone.
-        pub const PROVERS: usize = MEASUREMENTS + 32 * MAX_LISTED; // MAX_LISTED x 32
-        pub const NAME: usize = PROVERS + 32 * MAX_LISTED; // MAX_NAME
-        pub const LEN: usize = NAME + MAX_NAME;
+        pub const NAME_LEN: usize = 47; // u8
+        /// The server's name, `NAME_LEN` bytes.
+        pub const NAME: usize = 48;
         pub const MAX_KEYS: usize = 8;
-        /// `pqtlsn_sol_wire::accept::MAX_LISTED`: the most entries over the seats, measurements
-        /// and provers together.
+        /// `pqtlsn_sol_wire::accept::MAX_LISTED`: the most entries over the seats, images,
+        /// platforms and provers together.
         pub const MAX_LISTED: usize = pqtlsn_sol_wire::accept::MAX_LISTED;
         pub const MAX_NAME: usize = 64;
         pub const SEED: &[u8] = b"sentry";
+
+        /// Where `pqtlsn_wire::digest::server_id(name, key)` of each pinned key is (computed at
+        /// `Init` and `SetTerms`), `n_keys x 32`, for a name of `name` bytes.
+        #[must_use]
+        pub const fn server_ids_at(name: usize) -> usize {
+            NAME + name
+        }
+        /// Where the pinned keys themselves are (SHA-256 of the SubjectPublicKeyInfo, for readers),
+        /// `n_keys x 32`.
+        #[must_use]
+        pub const fn spkis_at(name: usize, n_keys: usize) -> usize {
+            server_ids_at(name) + 32 * n_keys
+        }
+        /// Where the accepted lists are: the rest of the account.
+        #[must_use]
+        pub const fn accept_at(name: usize, n_keys: usize) -> usize {
+            spkis_at(name, n_keys) + 32 * n_keys
+        }
+        /// A sentry's bytes for a name of `name` bytes, `n_keys` keys and lists of `accept` bytes.
+        #[must_use]
+        pub const fn len(name: usize, n_keys: usize, accept: usize) -> usize {
+            accept_at(name, n_keys) + accept
+        }
     }
 
-    /// One (crate, version) and what was read of it: its first and latest readings and its names
-    /// ([`len`] bytes), then, once needed, the first yanked reading ([`YANK_LEN`]) and the first
-    /// alarm ([`ALARM_LEN`]). Its length says which slots it has.
+    /// One (crate, version) and what was read of it: a head holding its first reading, its names,
+    /// then the slots it needs, in this order, each only once needed: the latest reading
+    /// ([`LATEST_KEPT`], once a reading other than the first is the latest), the first yanked
+    /// reading ([`FIRST_YANKED`] is [`YANK_SLOT`]: a yanked reading that is neither the first nor
+    /// the latest), and the first alarm ([`ALARM`] set). Its length is exactly what these say.
     pub mod artifact {
-        pub const MAGIC: [u8; 8] = *b"PQRSART3";
+        pub const MAGIC: [u8; 8] = *b"PQRSART5";
         pub const SENTRY: usize = 8; // 32
         pub const BUMP: usize = 40; // u8
         pub const CRATE_LEN: usize = 41; // u8
         pub const VERSION_LEN: usize = 42; // u8
         /// 0, or the kind of the first alarm raised ([`crate::ALARM_CHANGED`],
-        /// [`crate::ALARM_REPUBLISHED`]); it is never cleared.
+        /// [`crate::ALARM_REPUBLISHED`]); it is never cleared. Its slot exists while it is set.
         pub const ALARM: usize = 43; // u8
         /// The `yanked` value of the latest reading.
         pub const YANKED: usize = 44; // u8
+        /// 1 once the latest reading is not the first: its slot exists. 0: the latest is the first.
+        pub const LATEST_KEPT: usize = 45; // u8
+        /// Where the first reading with `yanked` true is: [`YANK_NONE`], [`YANK_FIRST`],
+        /// [`YANK_LATEST`] (the latest slot holds it) or [`YANK_SLOT`] (its own slot).
+        pub const FIRST_YANKED: usize = 46; // u8
         pub const COUNT: usize = 48; // u32, readings recorded
         pub const ALARM_COUNT: usize = 52; // u32, contradictions found (the first is kept)
         /// The first reading recorded ([`crate::Reading`], [`crate::Reading::LEN`] bytes).
         pub const FIRST: usize = 56;
-        /// The reading with the latest `Date`.
-        pub const LATEST: usize = FIRST + crate::Reading::LEN;
         /// The crate's name, then the version's, exactly their lengths.
-        pub const NAMES: usize = LATEST + crate::Reading::LEN;
-        /// The first reading with `yanked` true, at [`yank_at`]: added by the first yank.
-        pub const YANK_LEN: usize = crate::Reading::LEN;
+        pub const NAMES: usize = FIRST + crate::Reading::LEN;
+        /// A reading's slot (the latest, the first yanked).
+        pub const SLOT_LEN: usize = crate::Reading::LEN;
         /// The first alarm's two readings (the stored one first), its slot u64 and who raised it
-        /// (32), at [`alarm_at`]: added by the first alarm.
+        /// (32).
         pub const ALARM_LEN: usize = 2 * crate::Reading::LEN + 8 + 32;
+        pub const YANK_NONE: u8 = 0;
+        pub const YANK_FIRST: u8 = 1;
+        pub const YANK_LATEST: u8 = 2;
+        pub const YANK_SLOT: u8 = 3;
         /// crates.io's limit on a crate name.
         pub const MAX_CRATE: usize = 64;
         pub const MAX_VERSION: usize = 64;
         pub const SEED: &[u8] = b"artifact";
 
-        /// An artifact's bytes for names of `names` bytes, with neither added slot.
+        /// The slots an artifact has, as its head says.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Slots {
+            pub latest: bool,
+            /// [`YANK_NONE`] to [`YANK_SLOT`].
+            pub yank: u8,
+            pub alarm: bool,
+        }
+
+        impl Slots {
+            /// What artifact bytes `d`'s head says; `None` for short bytes or a marker no artifact has.
+            #[must_use]
+            pub fn of(d: &[u8]) -> Option<Self> {
+                let (l, y) = (*d.get(LATEST_KEPT)?, *d.get(FIRST_YANKED)?);
+                (l <= 1 && y <= YANK_SLOT && (y != YANK_LATEST || l == 1)).then_some(Self { latest: l == 1, yank: y, alarm: *d.get(ALARM)? != 0 })
+            }
+            /// Where the latest reading's slot is, for names of `names` bytes.
+            #[must_use]
+            pub const fn latest_at(names: usize) -> usize {
+                NAMES + names
+            }
+            /// Where the first yanked reading's own slot is.
+            #[must_use]
+            pub const fn yank_at(&self, names: usize) -> usize {
+                Self::latest_at(names) + if self.latest { SLOT_LEN } else { 0 }
+            }
+            /// Where the first alarm is.
+            #[must_use]
+            pub const fn alarm_at(&self, names: usize) -> usize {
+                self.yank_at(names) + if self.yank == YANK_SLOT { SLOT_LEN } else { 0 }
+            }
+            /// The artifact's bytes with these slots.
+            #[must_use]
+            pub const fn len(&self, names: usize) -> usize {
+                self.alarm_at(names) + if self.alarm { ALARM_LEN } else { 0 }
+            }
+        }
+
+        /// A new artifact's bytes (no reading yet), for names of `names` bytes.
         #[must_use]
         pub const fn len(names: usize) -> usize {
             NAMES + names
-        }
-        /// Where the first yanked reading is, for names of `names` bytes.
-        #[must_use]
-        pub const fn yank_at(names: usize) -> usize {
-            len(names)
-        }
-        /// Where the first alarm is, for names of `names` bytes.
-        #[must_use]
-        pub const fn alarm_at(names: usize) -> usize {
-            yank_at(names) + YANK_LEN
-        }
-        /// The bytes an artifact needs for names of `names` bytes, with the yank slot and, with
-        /// `alarm`, the alarm's (which comes after the yank's).
-        #[must_use]
-        pub const fn need(names: usize, yank: bool, alarm: bool) -> usize {
-            if alarm {
-                alarm_at(names) + ALARM_LEN
-            } else if yank {
-                alarm_at(names)
-            } else {
-                len(names)
-            }
-        }
-        /// Whether `n` is a length an artifact with names of `names` bytes may have.
-        #[must_use]
-        pub const fn valid_len(n: usize, names: usize) -> bool {
-            n == need(names, false, false) || n == need(names, true, false) || n == need(names, true, true)
         }
     }
 }
@@ -200,12 +234,17 @@ pub mod refuse {
     pub const NO_CONTRADICTION: u32 = 14;
     /// A malformed instruction or term (a name, a list too long, an unknown source).
     pub const TERMS: u32 = 15;
-    /// An attested seat whose measurement the terms do not list.
-    pub const MEASUREMENT: u32 = 16;
-    /// An attested seat of a listed measurement, appraised below the terms' floors.
+    /// An attested seat whose image the terms do not list.
+    pub const IMAGE: u32 = 16;
+    /// An attested seat of a listed image on a platform the terms do not list.
+    pub const PLATFORM: u32 = 20;
+    /// An attested seat of a listed image on a listed platform, appraised below the terms' floors.
     pub const FLOOR: u32 = 17;
     /// The request's submitter is not a prover the terms list.
     pub const PROVER: u32 = 18;
+    /// The request has no whole response at the index read in which every query matched
+    /// (`account::response`), or the results account is not the request's.
+    pub const NO_RESPONSE: u32 = 19;
 }
 
 /// The refusal code of an [`Accept`] refusal.
@@ -213,7 +252,8 @@ pub mod refuse {
 pub const fn refusal(r: Refusal) -> u32 {
     match r {
         Refusal::Seat => refuse::SEAT,
-        Refusal::Measurement => refuse::MEASUREMENT,
+        Refusal::Image => refuse::IMAGE,
+        Refusal::Platform => refuse::PLATFORM,
         Refusal::Floor => refuse::FLOOR,
         Refusal::Prover => refuse::PROVER,
     }
@@ -572,13 +612,16 @@ pub struct Reading {
     /// The slot the request concluded.
     pub slot: u64,
     pub yanked: bool,
-    /// The seat's attestation as its record said when the reading was recorded, if the seat is
-    /// attested (by whatever list it was accepted).
+    /// The appraisal the reading's answer was committed under (the request's copy), if the seat
+    /// was attested (by whatever list it was accepted), its machine's PPID hash included: an
+    /// application that counts readings counts what [`Accept::seat`] makes of the seat and this
+    /// (its address if it lists the seat, else its machine), so two seat identities of one TDX
+    /// host are one machine.
     pub appraisal: Option<Appraisal>,
 }
 
 impl Reading {
-    pub const LEN: usize = 5 * 32 + 3 * 8 + 3 + 4 + 8 + 32;
+    pub const LEN: usize = 5 * 32 + 3 * 8 + 1 + Appraisal::KEPT_LEN;
 
     #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
@@ -592,13 +635,7 @@ impl Reading {
         o[168..176].copy_from_slice(&self.date.to_le_bytes());
         o[176..184].copy_from_slice(&self.slot.to_le_bytes());
         o[184] = u8::from(self.yanked);
-        if let Some(a) = &self.appraisal {
-            o[185] = 1;
-            o[186] = a.status;
-            o[187..191].copy_from_slice(&a.tcb_eval.to_le_bytes());
-            o[191..199].copy_from_slice(&a.tcb_date.to_le_bytes());
-            o[199..231].copy_from_slice(&a.measurement);
-        }
+        o[185..].copy_from_slice(&Appraisal::keep(self.appraisal.as_ref()));
         o
     }
 
@@ -617,22 +654,42 @@ impl Reading {
             date: u64_at(168),
             slot: u64_at(176),
             yanked: b[184] != 0,
-            appraisal: (b[185] != 0).then(|| Appraisal {
-                measurement: a32(199),
-                tcb_date: u64_at(191) as i64,
-                tcb_eval: u32::from_le_bytes(b[187..191].try_into().unwrap_or([0; 4])),
-                status: b[186],
-            }),
+            appraisal: Appraisal::kept(&b[185..]),
         })
     }
+}
+
+/// Which response of a request a reading is: response `index` of the list whose per-request
+/// template digests are `digests` (one for a single request), read from the request account and
+/// its results account `results` (not read for a single request).
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    pub index: usize,
+    pub digests: &'a [[u8; 32]],
+    pub results: &'a [u8],
+}
+
+/// The response an instruction reads, as its data carries it: `index u8 ‖ n u8 ‖ n` per-request
+/// template digests of 32 bytes (1 to `MAX_REQUESTS`, `index < n`); the index, the digests and the
+/// bytes after them. `None` for anything else.
+#[must_use]
+pub fn at_of(d: &[u8]) -> Option<(usize, &[[u8; 32]], &[u8])> {
+    let (&index, rest) = d.split_first()?;
+    let (&n, rest) = rest.split_first()?;
+    let (index, n) = (usize::from(index), usize::from(n));
+    if n == 0 || n > pqtlsn_wire::records::MAX_REQUESTS || index >= n || rest.len() < 32 * n {
+        return None;
+    }
+    let (list, rest) = rest.split_at(32 * n);
+    Some((index, list.as_chunks::<32>().0, rest))
 }
 
 /// What a request must match to be a reading of one artifact under one sentry.
 pub struct Terms<'a> {
     pub source: u8,
-    /// `server_id(name, key)` of every pinned key.
-    pub server_ids: &'a [[u8; 32]],
-    /// The seats, measurements and provers accepted.
+    /// `server_id(name, key)` of every pinned key, 32 bytes each.
+    pub server_ids: &'a [u8],
+    /// The seats, images, platforms and provers accepted.
     pub accept: Accept<'a>,
     /// The root the base program's attestation records are read under
     /// (`pqtlsn_sol_wire::deployment::ATTEST_ROOT` on-chain).
@@ -642,24 +699,72 @@ pub struct Terms<'a> {
     pub version: &'a [u8],
 }
 
-/// The accepted seats, measurements, floors and provers of the sentry account bytes `d`.
-#[must_use]
-pub fn accept_of(d: &[u8]) -> Option<Accept<'_>> {
-    use layout::sentry as S;
-    let list = |at: usize, n: usize| d.get(at..at + 32 * n.min(S::MAX_LISTED));
-    Some(Accept {
-        seats: list(S::SEATS, usize::from(*d.get(S::N_SEATS)?))?,
-        measurements: list(S::MEASUREMENTS, usize::from(*d.get(S::N_MEASUREMENTS)?))?,
-        // MAX_STATUS, MIN_TCB_EVAL and MIN_TCB_DATE are the floors' wire form, in its order.
-        floors: pqtlsn_sol_wire::accept::Floors::from_bytes(d.get(S::MAX_STATUS..S::MAX_STATUS + pqtlsn_sol_wire::accept::Floors::LEN)?)?,
-        provers: list(S::PROVERS, usize::from(*d.get(S::N_PROVERS)?))?,
-    })
+/// Read access to a sentry's bytes ([`layout::sentry`]), checked by [`SentryView::new`].
+#[derive(Clone, Copy, Debug)]
+pub struct SentryView<'a> {
+    d: &'a [u8],
+    accept: Accept<'a>,
 }
 
-/// The appraisal of the seat that released `data` (a request account), from its record
-/// `record` if given, under `root`.
-fn appraisal(data: &[u8], record: Option<&[u8]>, root: &[u8; 32]) -> Option<Appraisal> {
-    Appraisal::of_answer(data, record?, root)
+impl<'a> SentryView<'a> {
+    /// `None` unless `d` is a sentry: its magic, a name and 1 to `MAX_KEYS` keys, and accepted
+    /// lists that are exactly the rest of it.
+    #[must_use]
+    pub fn new(d: &'a [u8]) -> Option<Self> {
+        use layout::sentry as S;
+        if d.get(..8)? != S::MAGIC {
+            return None;
+        }
+        let (name, nk) = (usize::from(*d.get(S::NAME_LEN)?), usize::from(*d.get(S::N_KEYS)?));
+        if name > S::MAX_NAME || nk == 0 || nk > S::MAX_KEYS {
+            return None;
+        }
+        let accept = Accept::kept(d.get(S::accept_at(name, nk)..)?)?;
+        Some(Self { d, accept })
+    }
+    #[must_use]
+    pub fn admin(&self) -> [u8; 32] {
+        arr32(self.d, layout::sentry::ADMIN).unwrap_or([0; 32])
+    }
+    #[must_use]
+    pub fn source(&self) -> u8 {
+        self.d[layout::sentry::SOURCE]
+    }
+    #[must_use]
+    pub fn max_age(&self) -> u32 {
+        u32::from_le_bytes(self.d[layout::sentry::MAX_AGE..layout::sentry::MAX_AGE + 4].try_into().unwrap_or([0; 4]))
+    }
+    /// The server's name.
+    #[must_use]
+    pub fn name(&self) -> &'a [u8] {
+        &self.d[layout::sentry::NAME..layout::sentry::NAME + usize::from(self.d[layout::sentry::NAME_LEN])]
+    }
+    #[must_use]
+    pub fn n_keys(&self) -> usize {
+        usize::from(self.d[layout::sentry::N_KEYS])
+    }
+    /// `server_id(name, key)` of each pinned key, 32 bytes each.
+    #[must_use]
+    pub fn server_ids(&self) -> &'a [u8] {
+        let at = layout::sentry::server_ids_at(self.name().len());
+        &self.d[at..at + 32 * self.n_keys()]
+    }
+    /// The pinned keys (SHA-256 of each SubjectPublicKeyInfo), 32 bytes each.
+    #[must_use]
+    pub fn spkis(&self) -> &'a [u8] {
+        let at = layout::sentry::spkis_at(self.name().len(), self.n_keys());
+        &self.d[at..at + 32 * self.n_keys()]
+    }
+    /// The accepted seats, images, platforms, floors and provers.
+    #[must_use]
+    pub fn accept(&self) -> Accept<'a> {
+        self.accept
+    }
+}
+
+/// The appraisal the answer of `data` (a request account) was committed under, under `root`.
+fn appraisal(data: &[u8], root: &[u8; 32]) -> Option<Appraisal> {
+    Appraisal::of_answer(data, root)
 }
 
 fn hex_nibble(c: u8) -> Option<u8> {
@@ -726,39 +831,53 @@ pub fn parse_rfc3339(v: &[u8]) -> Option<u64> {
     secs.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 
-/// The reading in request account bytes `data` at address `request`, under `t`; the caller has
-/// checked that the account is the sentry's sol-pqtlsn program's, at its own request address, and
-/// passes the base program's attestation account of the request's seat as `record` if it exists.
-/// The seat and the submitter must be accepted (`t.accept`). The `Date` is checked against the
-/// chain clock `now` (not ahead of it by more than [`FUTURE_S`]; with `max_age`, not older than
-/// that).
-pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[u8]>, now: u64, max_age: Option<u64>) -> Result<Reading, u32> {
+/// The reading in response `at` of the request account bytes `data` at address `request`, under
+/// `t`; the caller has checked that the account is the sentry's sol-pqtlsn program's, at its own
+/// request address, and that `at.results` is the base program's account. The request's
+/// list digest must be [`pqtlsn_wire::digest::requests_digest`] of `at.digests` and the digest at
+/// `at.index` the template of `t`'s (crate, version): the response is the server's answer to that
+/// request, whatever the other requests of the list asked. The seat and the submitter must be
+/// accepted (`t.accept`). The response's `Date` is checked against the chain clock `now` (not
+/// ahead of it by more than [`FUTURE_S`]; with `max_age`, not older than that).
+#[allow(clippy::too_many_arguments)]
+pub fn reading_of<H: Keccak>(
+    h: &H,
+    data: &[u8],
+    request: [u8; 32],
+    t: &Terms<'_>,
+    at: &At<'_>,
+    now: u64,
+    max_age: Option<u64>,
+) -> Result<Reading, u32> {
+    use account::request as rq;
     if t.source != SOURCE_CRATES_IO {
         return Err(refuse::TERMS);
     }
-    let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
-    if ans.shape != account::request::SHAPE_JOINT {
+    let resp = account::response(data, &request, at.results, at.index).ok_or(refuse::NO_RESPONSE)?;
+    if data.get(rq::REQUEST_SHAPE) != Some(&rq::SHAPE_JOINT) {
         return Err(refuse::POLICY);
     }
-    if !t.server_ids.contains(&ans.server_id) {
+    let server_id = arr32(data, rq::SERVER_ID).ok_or(refuse::NOT_REQUEST)?;
+    if !pqtlsn_sol_wire::accept::listed(t.server_ids, &server_id) {
         return Err(refuse::SERVER);
     }
-    if ans.template != t.template {
+    if pqtlsn_wire::digest::requests_digest(h, at.digests) != arr32(data, rq::TEMPLATE) || at.digests.get(at.index) != Some(&t.template) {
         return Err(refuse::TEMPLATE);
     }
-    if !same_queries(t.source, ans.query, ans.n_queries) {
+    if !same_queries(t.source, data.get(rq::QUERY..).ok_or(refuse::NOT_REQUEST)?, *data.get(rq::N_QUERIES).ok_or(refuse::NOT_REQUEST)?) {
         return Err(refuse::QUERIES);
     }
-    let submitter = arr32(data, account::request::SUBMITTER).ok_or(refuse::NOT_REQUEST)?;
-    let appraisal = appraisal(data, record, &t.root);
-    t.accept.answer(&ans.seat, &submitter, appraisal.as_ref()).map_err(refusal)?;
-    if ans.date_unix == 0 || ans.date_unix > now.saturating_add(FUTURE_S) {
+    let seat = arr32(data, rq::SEAT).ok_or(refuse::NOT_REQUEST)?;
+    let submitter = arr32(data, rq::SUBMITTER).ok_or(refuse::NOT_REQUEST)?;
+    let appraisal = appraisal(data, &t.root);
+    t.accept.answer(&seat, &submitter, appraisal.as_ref()).map_err(refusal)?;
+    if resp.date_unix == 0 || resp.date_unix > now.saturating_add(FUTURE_S) {
         return Err(refuse::DATE);
     }
-    if max_age.is_some_and(|m| now.saturating_sub(ans.date_unix) > m) {
+    if max_age.is_some_and(|m| now.saturating_sub(resp.date_unix) > m) {
         return Err(refuse::STALE);
     }
-    let value = |k: usize, kind: u8| account::result(data, k).filter(|r| r.code == 0 && r.kind == kind).map(|r| r.value).ok_or(refuse::VALUE);
+    let value = |k: usize, kind: u8| resp.value(k).filter(|r| r.code == 0 && r.kind == kind).map(|r| r.value).ok_or(refuse::VALUE);
     if value(0, TYPE_STRING)? != t.krate || value(1, TYPE_STRING)? != t.version {
         return Err(refuse::SUBJECT);
     }
@@ -769,18 +888,7 @@ pub fn reading_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<
         b"false" => false,
         _ => return Err(refuse::VALUE),
     };
-    Ok(Reading {
-        request,
-        seat: ans.seat,
-        server_id: ans.server_id,
-        checksum,
-        submitter,
-        created,
-        date: ans.date_unix,
-        slot: ans.slot,
-        yanked,
-        appraisal,
-    })
+    Ok(Reading { request, seat, server_id, checksum, submitter, created, date: resp.date_unix, slot: resp.slot, yanked, appraisal })
 }
 
 /// The longest advisory id kept (OSV's are about 20 bytes: `RUSTSEC-2026-0009`,
@@ -799,6 +907,9 @@ pub fn valid_advisory_id(v: &[u8]) -> bool {
 pub struct Batch {
     pub request: [u8; 32],
     pub seat: [u8; 32],
+    /// What the seat counts as under the terms that took it ([`Accept::seat`]): its address if
+    /// listed, its machine's PPID hash if accepted by its image and platform.
+    pub counts_as: [u8; 32],
     /// The request's submitter.
     pub submitter: [u8; 32],
     pub server_id: [u8; 32],
@@ -846,12 +957,12 @@ fn list_items(v: &[u8], first: u32, count: u16) -> Option<(u16, impl Iterator<It
 /// The OSV batch reading in request account bytes `data` at address `request`, under `t` (source
 /// [`SOURCE_OSV`]; `t.template` the digest of the batch of `entries` versions the caller expects,
 /// [`osv_batch_template`]; the caller has checked the account is the sentry's sol-pqtlsn program's
-/// at its own request address, and passes the seat's attestation account as `record` if it exists):
+/// at its own request address):
 /// FULFILLED, its queries list queries tiling the `entries` results ([`osv_batch_query`]), each
 /// answer counting exactly `entries` results and naming advisory ids ([`valid_advisory_id`]). Read
 /// each result with [`batch_hit`]. `t.krate` and `t.version` are not read: the template binds the
 /// versions.
-pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[u8]>, now: u64, entries: usize) -> Result<Batch, u32> {
+pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, entries: usize) -> Result<Batch, u32> {
     use account::request as rq;
     if t.source != SOURCE_OSV {
         return Err(refuse::TERMS);
@@ -860,7 +971,7 @@ pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[
     if ans.shape != rq::SHAPE_JOINT {
         return Err(refuse::POLICY);
     }
-    if !t.server_ids.contains(&ans.server_id) {
+    if !pqtlsn_sol_wire::accept::listed(t.server_ids, &ans.server_id) {
         return Err(refuse::SERVER);
     }
     if ans.template != t.template {
@@ -870,7 +981,7 @@ pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[
         return Err(refuse::QUERIES);
     }
     let submitter = arr32(data, rq::SUBMITTER).ok_or(refuse::NOT_REQUEST)?;
-    t.accept.answer(&ans.seat, &submitter, appraisal(data, record, &t.root).as_ref()).map_err(refusal)?;
+    let counts_as = t.accept.answer(&ans.seat, &submitter, appraisal(data, &t.root).as_ref()).map_err(refusal)?;
     if ans.date_unix == 0 || ans.date_unix > now.saturating_add(FUTURE_S) {
         return Err(refuse::DATE);
     }
@@ -882,7 +993,7 @@ pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[
             return Err(refuse::VALUE);
         }
     }
-    Ok(Batch { request, seat: ans.seat, submitter, server_id: ans.server_id, requester: ans.requester, date: ans.date_unix, slot: ans.slot })
+    Ok(Batch { request, seat: ans.seat, counts_as, submitter, server_id: ans.server_id, requester: ans.requester, date: ans.date_unix, slot: ans.slot })
 }
 
 /// The range of list query `k` of a request's queries (`asked`, from its first on).
@@ -968,42 +1079,103 @@ impl History {
         (alarm != 0).then_some(alarm)
     }
 
-    /// From an artifact's bytes ([`layout::artifact`]).
+    /// From an artifact's bytes ([`layout::artifact`]): the latest is the first unless its slot is
+    /// kept; the first yanked is wherever the head says.
     #[must_use]
     pub fn read(d: &[u8]) -> Option<Self> {
         use layout::artifact as A;
+        let (slots, names) = (A::Slots::of(d)?, names_len(d)?);
         let count = u32::from_le_bytes(d.get(A::COUNT..A::COUNT + 4)?.try_into().ok()?);
-        let first_yanked = match d.get(A::yank_at(names_len(d)?)..) {
-            Some(b) if b.len() >= Reading::LEN => Reading::from_bytes(b).filter(|r| r.request != [0; 32]),
+        // Offsets, then one decode each: a reading is copied once (an SBF copy of one is long).
+        let latest = if slots.latest { A::Slots::latest_at(names) } else { A::FIRST };
+        let yank = match slots.yank {
+            A::YANK_FIRST => Some(A::FIRST),
+            A::YANK_LATEST => Some(latest),
+            A::YANK_SLOT => Some(slots.yank_at(names)),
             _ => None,
         };
-        Some(Self { count, first: Reading::from_bytes(d.get(A::FIRST..)?)?, latest: Reading::from_bytes(d.get(A::LATEST..)?)?, first_yanked })
+        Some(Self {
+            count,
+            first: reading_at(d, A::FIRST)?,
+            latest: reading_at(d, latest)?,
+            first_yanked: match yank {
+                Some(at) => Some(reading_at(d, at)?),
+                None => None,
+            },
+        })
     }
 
-    /// Into an artifact's bytes (with the latest `yanked` value); `None` if a first yanked
-    /// reading has no slot yet ([`Self::need`]).
-    pub fn write(&self, d: &mut [u8]) -> Option<()> {
+    /// The slots artifact `d` needs for this history (and, with `alarm`, a first alarm): a slot
+    /// it has stays, so an artifact only grows. The latest is kept once it is not the first; the
+    /// first yanked reading is marked where it already is (the first, or the latest while it is
+    /// that), and copied into a slot of its own only when it is neither.
+    fn slots(&self, d: &[u8], alarm: bool) -> Option<layout::artifact::Slots> {
         use layout::artifact as A;
-        let yank_at = A::yank_at(names_len(d)?);
-        d.get_mut(A::COUNT..A::COUNT + 4)?.copy_from_slice(&self.count.to_le_bytes());
-        for (at, r) in [(A::FIRST, self.first), (A::LATEST, self.latest)] {
-            d.get_mut(at..at + Reading::LEN)?.copy_from_slice(&r.to_bytes());
-        }
-        if let Some(y) = &self.first_yanked {
-            d.get_mut(yank_at..yank_at + Reading::LEN)?.copy_from_slice(&y.to_bytes());
-        }
-        *d.get_mut(A::YANKED)? = u8::from(self.latest.yanked);
-        Some(())
+        let have = A::Slots::of(d)?;
+        // A reading is its request: no two readings are of one request.
+        let latest = have.latest || self.latest.request != self.first.request;
+        let yank = match &self.first_yanked {
+            None => A::YANK_NONE,
+            Some(_) if have.yank == A::YANK_SLOT => A::YANK_SLOT,
+            Some(y) if y.request == self.first.request => A::YANK_FIRST,
+            Some(y) if latest && y.request == self.latest.request => A::YANK_LATEST,
+            Some(_) => A::YANK_SLOT,
+        };
+        Some(A::Slots { latest, yank, alarm: have.alarm || alarm })
     }
 
     /// The bytes artifact `d` needs to hold this history and, with `alarm`, a first alarm.
     #[must_use]
     pub fn need(&self, d: &[u8], alarm: bool) -> Option<usize> {
-        let first_alarm = alarm && *d.get(layout::artifact::ALARM)? == 0;
-        let have = d.len();
-        let want = layout::artifact::need(names_len(d)?, self.first_yanked.is_some() || first_alarm, first_alarm);
-        Some(want.max(have))
+        Some(self.slots(d, alarm)?.len(names_len(d)?))
     }
+
+    /// Into an artifact's bytes (with the latest `yanked` value), grown to [`Self::need`] first: a
+    /// kept alarm moves after the slots added before it. `None` if `d` is too short.
+    pub fn write(&self, d: &mut [u8]) -> Option<()> {
+        use layout::artifact as A;
+        let names = names_len(d)?;
+        let (old, new) = (A::Slots::of(d)?, self.slots(d, false)?);
+        if d.len() < new.len(names) {
+            return None;
+        }
+        if old.alarm {
+            let (from, to) = (old.alarm_at(names), new.alarm_at(names));
+            d.get(from..to + A::ALARM_LEN)?;
+            d.copy_within(from..from + A::ALARM_LEN, to);
+        }
+        d.get_mut(A::COUNT..A::COUNT + 4)?.copy_from_slice(&self.count.to_le_bytes());
+        d.get_mut(A::FIRST..A::FIRST + Reading::LEN)?.copy_from_slice(&self.first.to_bytes());
+        if new.latest {
+            let at = A::Slots::latest_at(names);
+            d.get_mut(at..at + Reading::LEN)?.copy_from_slice(&self.latest.to_bytes());
+        }
+        if let (A::YANK_SLOT, Some(y)) = (new.yank, &self.first_yanked) {
+            let at = new.yank_at(names);
+            d.get_mut(at..at + Reading::LEN)?.copy_from_slice(&y.to_bytes());
+        }
+        d[A::LATEST_KEPT] = u8::from(new.latest);
+        d[A::FIRST_YANKED] = new.yank;
+        d[A::YANKED] = u8::from(self.latest.yanked);
+        Some(())
+    }
+}
+
+/// The reading stored at `at` in artifact bytes `d`.
+fn reading_at(d: &[u8], at: usize) -> Option<Reading> {
+    Reading::from_bytes(d.get(at..)?)
+}
+
+/// The first (`latest` false) or the latest reading of artifact `d` ([`History::read`] without
+/// the rest): `None` before any reading is recorded, or for bytes no artifact has.
+#[must_use]
+pub fn kept_reading(d: &[u8], latest: bool) -> Option<Reading> {
+    use layout::artifact as A;
+    if u32::from_le_bytes(d.get(A::COUNT..A::COUNT + 4)?.try_into().ok()?) == 0 {
+        return None;
+    }
+    let at = if latest && A::Slots::of(d)?.latest { A::Slots::latest_at(names_len(d)?) } else { A::FIRST };
+    reading_at(d, at)
 }
 
 /// The names' bytes of artifact `d` (crate and version).
@@ -1030,7 +1202,7 @@ pub fn alarm(d: &[u8]) -> Option<(u8, Reading, Reading, u64, [u8; 32])> {
     if kind == 0 {
         return None;
     }
-    let at = A::alarm_at(names_len(d)?);
+    let at = A::Slots::of(d)?.alarm_at(names_len(d)?);
     let r = Reading::LEN;
     Some((
         kind,
@@ -1042,10 +1214,11 @@ pub fn alarm(d: &[u8]) -> Option<(u8, Reading, Reading, u64, [u8; 32])> {
 }
 
 /// Store alarm `kind` between `stored` and `new` in artifact bytes `d`, raised by `by` at `slot`:
-/// the first alarm is kept (`d` must hold its slots then: [`History::need`]), every one is counted.
+/// the first alarm is kept after the other slots (`d` must hold it then: [`History::need`], and
+/// [`History::write`] first if the history changed), every one is counted.
 pub fn raise(d: &mut [u8], kind: u8, stored: &Reading, new: &Reading, slot: u64, by: &[u8; 32]) -> Option<()> {
     use layout::artifact as A;
-    let at = A::alarm_at(names_len(d)?);
+    let at = A::Slots::of(d)?.alarm_at(names_len(d)?);
     let n = u32::from_le_bytes(d.get(A::ALARM_COUNT..A::ALARM_COUNT + 4)?.try_into().ok()?);
     d.get_mut(A::ALARM_COUNT..A::ALARM_COUNT + 4)?.copy_from_slice(&n.saturating_add(1).to_le_bytes());
     if *d.get(A::ALARM)? != 0 {

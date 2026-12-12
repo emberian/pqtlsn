@@ -84,7 +84,7 @@ fn the_clear_engine_splits_the_request_at_a_key_update() {
     let (pki, policy) = test_pki();
     let mut e = ClearEngine::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy);
     e.request_split = RequestSplit::KeyUpdate { ask_server: true };
-    let (r, seen) = run_shaped(&mut e, pki, ServerFault::None, SHAPE, &req, std::slice::from_ref(&cred));
+    let (r, seen) = run_shaped(&mut e, pki, ServerFault::None, SHAPE, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))]);
     let n = r.unwrap();
     let cats1 = e.client_update_secret().unwrap();
     check_exchange(&n, &seen, &req, &cred, &cats1);
@@ -142,7 +142,7 @@ fn a_remote_notary_holding_the_connection_notarizes_the_request() {
         let relay = s.server_address().expect("the notary holding the connection names its relay");
         let mut tcp = std::net::TcpStream::connect(relay).unwrap();
         tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), pqtlsn_mpc::Timing::default());
+        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], pqtlsn_mpc::Timing::default());
         drop(tcp);
         let seen = server.join().unwrap();
         let n = r.unwrap();
@@ -238,7 +238,7 @@ fn measure_request_modes() {
         let (pki, policy) = test_pki();
         let start = std::time::Instant::now();
         let mut s = Session::new(config(engine, RequestSplit::Joint, req.len()), policy).unwrap();
-        let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, SHAPE, &req, std::slice::from_ref(&cred));
+        let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, SHAPE, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))]);
         let n = r.unwrap();
         assert_eq!(seen.request, req);
         assert_eq!(n.response_plaintext, seen.response);
@@ -277,7 +277,7 @@ fn a_relayed_quorum_splits_the_request() {
         }
         let mut tcp = std::net::TcpStream::connect(addr).unwrap();
         tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), pqtlsn_mpc::Timing::default());
+        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], pqtlsn_mpc::Timing::default());
         drop(tcp);
         let seen = server.join().unwrap();
         let _ = relay.join();
@@ -293,10 +293,10 @@ fn a_relayed_quorum_splits_the_request() {
             let v = receipt.verify().unwrap();
             assert_eq!(v.request_binding(), RequestBinding::Seat(2));
             assert_eq!(v.close_notify, Some(true));
-            assert_eq!(v.http, Some(Completeness::Complete));
+            assert_eq!(v.http, Some(vec![Completeness::Complete]));
             // The relying party: the request as attested, the credential hidden, the tail opened.
             let rp = view(&receipt, Some(&cats1)).unwrap();
-            let r = &rp.verified.request;
+            let r = &rp.verified.requests[0];
             assert_eq!((r.method.as_str(), r.target.as_str(), rp.tail_opened), ("POST", "/v1/messages", true));
             assert_eq!(r.hidden, vec![(cred.clone(), pqtlsn_tls::request::ByteClass::Printable)]);
             assert!(r.render().starts_with("POST /v1/messages HTTP/1.1\r\nx-api-key: [hidden: 108 bytes, Printable]\r\nHost: notary.test"));
@@ -381,8 +381,8 @@ fn a_prover_holding_the_connection_can_send_only_a_prefix() {
     let addr = front.local_addr().unwrap();
     let proxy = std::thread::spawn(move || withholding_proxy(front, port, 1));
     let mut tcp = std::net::TcpStream::connect(addr).unwrap();
-    let timing = pqtlsn_mpc::Timing { first_byte: std::time::Duration::from_secs(3), response_idle: std::time::Duration::from_secs(1) };
-    let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), timing);
+    let timing = pqtlsn_mpc::Timing { first_byte: std::time::Duration::from_secs(3), response_idle: std::time::Duration::from_secs(1), ..Default::default() };
+    let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], timing);
     drop(tcp);
     let seen = server.join().unwrap();
     proxy.join().unwrap();
@@ -394,7 +394,7 @@ fn a_prover_holding_the_connection_can_send_only_a_prefix() {
     let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
     assert_eq!(v.request_binding(), RequestBinding::Prover);
     assert_eq!(v.close_notify, Some(false));
-    assert_ne!(v.http, Some(Completeness::Complete));
+    assert_ne!(v.http, Some(vec![Completeness::Complete]));
     // No proper prefix of the request is a complete HTTP/1.1 request.
     let complete = |r: &[u8]| {
         let Some(end) = r.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
@@ -432,7 +432,7 @@ fn the_wire_seat_of_a_quorum_can_replace_the_tail() {
     s.parties[2].party.inject_fault(Fault::ForgeTail);
     let mut tcp = std::net::TcpStream::connect(seat1).unwrap();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &req, std::slice::from_ref(&cred), pqtlsn_mpc::Timing::default());
+    let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], pqtlsn_mpc::Timing::default());
     drop(tcp);
     let seen = server.join().unwrap();
     let _ = relay1.join();

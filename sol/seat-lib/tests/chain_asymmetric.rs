@@ -80,7 +80,7 @@ fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
 fn register_for(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], request: &[u8]) {
     use pqtlsn_tls::request::{encode_template, redact, template_digest};
     let private = [bearer_range()];
-    chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
+    chain.add_seat(SEAT, OWNER, pk, 10, &seat_link().public_key());
     chain.register(ACCT, submitter(), 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
     chain.set_self_mode(ACCT);
 }
@@ -179,7 +179,7 @@ fn chain_ordered_unprepared(
     cfg.context = context();
     let (pki, policy) = test_pki();
     let mut s = Session::unprepared(cfg, policy).unwrap();
-    let jorts = JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]), Some(journal)).unwrap();
+    let jorts = JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10), Some(journal)).unwrap();
     s.set_identity(NOTARY, Arc::new(seat_link()));
     let id = Arc::new(jorts);
     defer(&mut s, chain.clone(), posting, chain.clone(), chain.clone(), id, min_seat_fee);
@@ -196,7 +196,7 @@ fn chain_ordered_unprepared(
 fn a_seat_refuses_a_request_below_its_minimum_seat_fee_or_naming_another_owners_seat() {
     const MIN: u64 = 1_000_000;
     let _g = serial();
-    let pk = pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
+    let pk = pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10).public_key();
     let chain = Arc::new(FakeChain::default());
     register(&chain, pk);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
@@ -213,11 +213,11 @@ fn a_seat_refuses_a_request_below_its_minimum_seat_fee_or_naming_another_owners_
     };
     chain.set_seat_fee(ACCT, MIN);
     // The seat account holds this notary's key but is owned by another key.
-    chain.add_seat(SEAT, [0xee; 32], pk, &seat_link().public_key());
+    chain.add_seat(SEAT, [0xee; 32], pk, 10, &seat_link().public_key());
     // The seat's one admission, in process as at a remote hello: the verdict's reason.
     let why = |name: &str| pqtlsn_sol_seat::chain::VERDICTS.iter().find(|v| v.name == name).expect("a chain verdict").why;
     refused(why("not the request's seat"));
-    chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
+    chain.add_seat(SEAT, OWNER, pk, 10, &seat_link().public_key());
     // One base unit below the minimum.
     chain.set_seat_fee(ACCT, MIN - 1);
     refused(why("seat fee too low"));
@@ -242,7 +242,7 @@ fn a_seat_refuses_a_request_one_byte_off_the_request_accounts_template() {
     let chain = Arc::new(FakeChain::default());
     let mut other = REQUEST.to_vec();
     other[1] ^= 0x20; // "GET" -> "GeT"
-    register_for(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key(), &other);
+    register_for(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10).public_key(), &other);
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
     let journal = fresh_journal("template");
     let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
@@ -267,7 +267,7 @@ fn check_release(chain: &FakeChain, pk: &[u8; 40], digest: &[u8; 32], resp: &[u8
     assert_eq!(pqtlsn_sol_wire::release::lock(&h, token), reg.release_lock, "the token of the endorsed lock");
     let seat = chain.account(&SEAT).unwrap().unwrap();
     assert_eq!(&seat[pqtlsn_sol_wire::account::seat::PK_SEED..][..40], &pk[..]);
-    assert_eq!(seat[pqtlsn_sol_wire::account::seat::LEAVES], 1, "leaf 0 taken by the commitment");
+    assert_eq!(pqtlsn_sol_wire::account::seat::leaf_used(&seat, 0), Some(true), "leaf 0 taken by the commitment");
     // The seat's release is SATS_0 xor the prover's pad, which went on-chain with the commitment.
     assert_ne!(&masked[..], sats, "the seat never held SATS_0");
     let pad = chain.pad(req).expect("the commitment carried the pad");
@@ -296,7 +296,7 @@ fn fresh_journal(tag: &str) -> std::path::PathBuf {
 fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
-    register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
+    register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10).public_key());
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
     let journal = fresh_journal("honest");
     let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
@@ -307,7 +307,7 @@ fn asymmetric_chain_ordered_session_signs_after_the_finalized_commitment() {
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).unwrap();
     assert_eq!(*chain.pending.lock().unwrap(), vec![(ACCT, digest, true)], "one finalized commitment, of the signed statement");
     assert_eq!(posting.posted.lock().unwrap().as_deref(), Some(&n.response_records[..]));
-    let pk = pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key();
+    let pk = pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10).public_key();
     let resp = pqtlsn_mpc::quorum::deferred_response_commitment(&n.response_records).unwrap();
     check_release(&chain, &pk, &digest, &resp, &seen.sats);
     assert_eq!(leaves_spent(&journal), 1, "one leaf, the endorsement");
@@ -357,7 +357,7 @@ fn asymmetric_prover_fabricating_records_gets_no_signature_under_chain_ordering(
     for forge in [true, false] {
         let _g = serial();
         let chain = Arc::new(FakeChain::default());
-        register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
+        register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10).public_key());
         let posting = Arc::new(Posting { chain: chain.clone(), forge, posted: Mutex::new(None) });
         let journal = fresh_journal(if forge { "forge" } else { "peek" });
         let (mut session, pki) = chain_ordered_asymmetric(&chain, posting.clone(), &journal);
@@ -450,7 +450,7 @@ fn early_secret_forgery(deviate: bool) {
     }
     let _g = serial();
     *common::server::SATS_ORACLE.lock().unwrap() = None;
-    let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]);
+    let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10);
     let (real, view) = (Arc::new(FakeChain::default()), Arc::new(FakeChain::default()));
     register(&real, key().public_key());
     register(&view, key().public_key());
@@ -514,7 +514,7 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     }
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
-    register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
+    register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10).public_key());
     let capture = Arc::new(Capture { chain: chain.clone(), held: Mutex::new(None) });
     let journal = fresh_journal("honest-holds");
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
@@ -522,7 +522,7 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     cfg.context = context();
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
-    let id = Arc::new(JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]), Some(&journal)).unwrap());
+    let id = Arc::new(JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10), Some(&journal)).unwrap());
     session.set_identity(NOTARY, Arc::new(seat_link()));
     defer(&mut session, chain.clone(), capture.clone(), chain.clone(), chain.clone(), id, 0);
     session.prepare().unwrap();
@@ -550,7 +550,7 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
 fn asymmetric_notary_opens_nothing_before_the_commitment_is_finalized() {
     let _g = serial();
     let chain = Arc::new(FakeChain::default());
-    register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20]).public_key());
+    register(&chain, pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10).public_key());
     *chain.never_finalize.lock().unwrap() = true;
     let posting = Arc::new(Posting { chain: chain.clone(), forge: false, posted: Mutex::new(None) });
     let journal = fresh_journal("unfinalized");
@@ -598,7 +598,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     };
     let _g = serial();
     let (pki, policy) = test_pki();
-    let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([6; 32], [7; 20]);
+    let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([6; 32], [7; 20], 10);
     register(&chain, key().public_key());
     chain.set_seat_fee(ACCT, 1_000_000);
     let journal = fresh_journal("remote");
@@ -658,12 +658,12 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     assert!(t.join().unwrap()[0].is_err());
     // sol-review-3 L7: a seat whose account has another owner is refused at the hello, before any
     // work.
-    chain.add_seat(SEAT, [0xee; 32], key().public_key(), &seat_link().public_key());
+    chain.add_seat(SEAT, [0xee; 32], key().public_key(), 10, &seat_link().public_key());
     let (addr, t) = serve(true, 1);
     let why = refused(connect_prover(ACCT, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
     assert!(why.starts_with("this notary's seat account does not hold"), "{why}");
     assert!(t.join().unwrap()[0].is_err());
-    chain.add_seat(SEAT, OWNER, key().public_key(), &seat_link().public_key());
+    chain.add_seat(SEAT, OWNER, key().public_key(), 10, &seat_link().public_key());
     // R6: a request paying one base unit less than the notary's minimum seat fee is refused at
     // the hello, with the reason sent to the prover.
     chain.set_seat_fee(ACCT, 1_000_000 - 1);
@@ -704,8 +704,8 @@ fn an_asymmetric_hello_on_an_authenticated_only_request_is_refused_before_any_wo
     use pqtlsn_mpc::remote::{connect_prover_with, serve_notary, NotaryConfig, NotaryLimits, ProverBudget, ProverLedger};
     use pqtlsn_sol_wire::account::request as rq;
     let chain = Arc::new(FakeChain::default());
-    let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([6; 32], [7; 20]);
-    chain.add_seat(SEAT, OWNER, key().public_key(), &seat_link().public_key());
+    let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([6; 32], [7; 20], 10);
+    chain.add_seat(SEAT, OWNER, key().public_key(), 10, &seat_link().public_key());
     chain.register(ACCT, REQUESTER, 1_000, [0; 32]);
     assert_eq!(chain.account(&ACCT).unwrap().unwrap()[rq::ENGINES], rq::ENGINES_AUTHENTICATED_ONLY, "a pool request");
     let either = [0xad; 32];

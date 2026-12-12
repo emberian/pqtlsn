@@ -494,22 +494,25 @@ function fakeDevnet(M, accounts, { onSend = () => {} } = {}) {
 }
 
 /** A bet of the devnet escrow in bytes: PROPOSED unless `state`, its topic id computed under `base`
- *  (the sol-pqtlsn the escrow that wrote it reads), its terms hash over its terms. */
+ *  (the sol-pqtlsn the escrow that wrote it reads), its terms hash over its terms (`Bet::read`: the
+ *  fixed fields, one key, the strike, the name and the neutral lists, which end it). */
 function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base = DEV.sol, state = 0, notBefore = 1_700_000_000 }) {
   const { S, es } = M;
   const B = S.escrow.bet;
   const name = M.utf8(es.parseUrl(url).host), strike = M.utf8("1");
-  const d = fill(B, { STATE: state, ROW: 0xff, PARTY_A: partyA, PARTY_B: partyB, ID: 7, STAKE_A: 4_000_000, STAKE_B: 6_000_000, NOT_BEFORE: notBefore,
-    ACCEPT_DEADLINE_SLOT: SLOT + 10_000, WINDOW_SLOTS: 150, EXPIRY_SLOT: SLOT + 300_000, MAX_SKEW_S: 600, RULE: 1, Q: 1, N_NEUTRAL: seats.length - 2, N_KEYS: 1,
+  const fixed = fill(B, { STATE: state, ROW: 0xff, PARTY_A: partyA, PARTY_B: partyB, ID: 7, STAKE_A: 4_000_000, STAKE_B: 6_000_000, NOT_BEFORE: notBefore,
+    ACCEPT_DEADLINE_SLOT: SLOT + 10_000, WINDOW_SLOTS: 150, EXPIRY_SLOT: SLOT + 300_000, MAX_SKEW_S: 600, RULE: 1, Q: 1, N_KEYS: 1,
     NAME_ONLY: 0, STRIKE_KIND: 2, STRIKE_LEN: strike.length, QUERY_INDEX: queryIndex, NAME_LEN: name.length, TEMPLATE: es.getTemplate(url).digest,
-    SEAT_A: seats[0], SEAT_B: seats[1], NEUTRAL: Uint8Array.from(seats.slice(2).flatMap((s) => [...M.b58decode(s)])), KEYS: new Uint8Array(32).fill(0x33), STRIKE: strike, QUERY: query, NAME: name }, M);
+    SEAT_A: seats[0], SEAT_B: seats[1], QUERY: query }, M);
+  const d = M.cat(fixed, new Uint8Array(32).fill(0x33), strike, name, M.acceptWire({ seats: seats.slice(2) }));
   const at = (n) => B.fields.find((x) => x.name === n).at;
   d.set(es.topicId(S, es.decodeBet({ owner: DEV.escrow, data: d }, DEV.escrow, S), base), at("TOPIC_ID"));
-  d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS, S.escrow.consts.TERMS_END)), at("TERMS_HASH"));
+  d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS)), at("TERMS_HASH"));
   return { owner: DEV.escrow, data: d };
 }
 
-const seatAccount = (M, owner) => ({ owner: DEV.sol, data: fill({ ...M.L.seat, magic: M.L.magic.seat }, { OWNER: owner }, M) });
+// A seat of height 1 (as the escrow page makes its placeholder): the fixed part, then a 1-byte bitmap.
+const seatAccount = (M, owner) => ({ owner: DEV.sol, data: fill({ ...M.L.seat, len: M.L.seat.len + 1, magic: M.L.magic.seat }, { OWNER: owner, HEIGHT: 1 }, M) });
 const mintAccount = () => { const d = new Uint8Array(82); d[44] = 6; d[45] = 1; return { owner: TOKEN22, data: d }; };
 
 /** A FULFILLED request of the devnet sol-pqtlsn answering `query` with `value`, read now. */
@@ -562,7 +565,7 @@ test("escrow: Accept is offered only for a bet whose evidence and query this pag
   } finally { await browser.close(); }
 });
 
-test("escrow: a pool reading the page asked for is followed from the chain: FULFILLED, submitted, settled and closed (F6, F12, F3)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+test("escrow: a pool reading the page asked for is followed from the chain: FULFILLED, then submitted, settled and closed in one transaction (F6, F12, F3)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
   const A = freshKeypair(), B = addrOf(43), owner = addrOf(44);
@@ -582,16 +585,18 @@ test("escrow: a pool reading the page asked for is followed from the chain: FULF
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
     await page.locator("#connect:not([disabled])").click();
     await page.locator("#actions button", { hasText: "resume it from the chain" }).click();
-    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")} ${errors.join(" | ")}`); });
     const log = await text(page, "#bet-log");
     assert.match(log, /request \S+: FULFILLED, value 5/);
-    assert.match(log, /✓ submitted/);
-    assert.match(log, /✓ settled and closed/);
+    assert.match(log, /✓ submitted, settled and closed/);
     assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "one Submit to the bet");
     const T = M.L.tags;
-    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.SETTLE, T.CLOSE_REQUEST], "then the request settled and closed by its requester");
-    const submitAt = chain.sent.findIndex((t) => t.some((x) => x.program === DEV.escrow)), closeAt = chain.sent.findIndex((t) => t.some((x) => x.program === DEV.sol));
-    assert.ok(submitAt < closeAt, "the bet took the reading before the request closed");
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.SETTLE, T.CLOSE_REQUEST], "the request settled and closed by its requester");
+    // One transaction: the Submit first in it, so the bet takes the reading before the request closes.
+    const carrying = chain.sent.filter((t) => t.some((x) => x.program === DEV.escrow));
+    assert.equal(carrying.length, 1);
+    const tx = carrying[0], at = (f) => tx.findIndex(f);
+    assert.ok(at((x) => x.program === DEV.sol && x.data[0] === T.CLOSE_REQUEST) > at((x) => x.program === DEV.escrow), "Submit, then the close, in the same transaction");
     assert.equal(await page.evaluate((k) => localStorage.getItem(k), `pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`), null, "nothing left to resume");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
@@ -767,7 +772,7 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     assert.equal(M.b58encode(field("prover")), prover, "only the pool prover the tab dials may commit it");
     assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
     assert.equal(u64(field("seat_fee")), M.es.defaultFees(M.L, M.es.getTemplate(url).encoded.length, true).seat, "left blank: the stock seat floor for its template, checked, as the CLI offers it");
-    assert.equal(u64(field("seat_fee")), 480_000_000n, "430 DREGG under the check and 50 for its one started KiB");
+    assert.equal(u64(field("seat_fee")), 82_200_000n, "78 DREGG under the check and 4.2 for its one started KiB");
     assert.deepEqual(create.accounts.slice(M.L.accounts.CREATE_REQUEST.length - 1), [seats[1]], "the request lists that one seat");
     await page.locator("#bet-log pre", { hasText: `#direct=${reg}` }).waitFor({ timeout: 30000 });
     await page.locator("#bet-log div", { hasText: /: OPEN$/ }).waitFor({ timeout: 30000 });
@@ -794,9 +799,10 @@ test("watchtower: the closure of the named package is attested; the sentry's fir
   const SA = M.S.sentry.artifact, RD = M.S.sentry.reading, K = M.S.sentry.consts;
   const reading = (s, request, date) => fill({ ...RD, magic: null }, { request, seat: s, checksum: itoa.checksum, date }, M, null);
   const names = M.utf8(itoa.crate + itoa.version);
-  const art = new Uint8Array(K.NAMES + names.length);
-  art.set(fill(SA, { SENTRY: sentry, CRATE_LEN: itoa.crate.length, VERSION_LEN: itoa.version.length, COUNT: 2, FIRST: reading(seats[0], addrOf(80), 1_796_000_000), LATEST: reading(seats[1], addrOf(81), 1_796_000_100) }, M));
+  const art = new Uint8Array(K.NAMES + names.length + K.SLOT_LEN);
+  art.set(fill(SA, { SENTRY: sentry, CRATE_LEN: itoa.crate.length, VERSION_LEN: itoa.version.length, COUNT: 2, LATEST_KEPT: 1, FIRST: reading(seats[0], addrOf(80), 1_796_000_000) }, M));
   art.set(names, K.NAMES);
+  art.set(reading(seats[1], addrOf(81), 1_796_000_100), K.NAMES + names.length);
   const programAccount = new Uint8Array(36); programAccount[0] = 2; programAccount.set(M.b58decode(pd), 4);
   const programData = new Uint8Array(45); programData[0] = 3; programData[4] = 9; programData[12] = 1; programData.set(M.b58decode(addrOf(82)), 13);
   const accounts = new Map([[DEV.mint, mintAccount()], [subject, { owner: LOADER, data: programAccount, executable: true }], [pd, { owner: LOADER, data: programData }],

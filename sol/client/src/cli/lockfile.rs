@@ -16,8 +16,7 @@
 //!
 //! `--subject` is always the attested program.
 
-use crate::answer::Answer;
-use crate::cli::sentry::{print_lists, read_batch, read_one, seat_or_only, send, AcceptArgs, Sentry, Which};
+use crate::cli::sentry::{batch_label, print_lists, read_batch, read_checksums, response_at, seat_or_only, send, AcceptArgs, After, Read, Sentry, Which};
 use crate::ctx::{App, Ctx, Global};
 use crate::keeper::{self, KeepArgs, Keeper};
 use crate::lockfile::{self as lf, AttIx, Lock};
@@ -79,7 +78,7 @@ pub struct AttestArgs {
     #[arg(long, default_value_t = 1)]
     pub quorum: u8,
     /// DREGG paid for each reading that counts. Default: what a keeper pays out for the reading at
-    /// the stock fees (`lockfile::default_bounty`: 451.5 DREGG with no prover listed, the seat's and
+    /// the stock fees (`lockfile::default_bounty`: 81.9 DREGG with no prover listed, the seat's and
     /// a named prover's fees with provers listed), so a keeper never loses by default.
     #[arg(long, value_parser = parse_dregg)]
     pub bounty: Option<u64>,
@@ -211,6 +210,9 @@ pub struct FlagArgs {
     /// The concluded reading.
     #[arg(long)]
     pub request: String,
+    /// A yank's response of the reading's list (0 for a request of one).
+    #[arg(long, default_value_t = 0)]
+    pub response: usize,
     /// An advisory's batch reading covers the entries from this index...
     #[arg(long, required_if_eq("kind", "advisory"))]
     pub first: Option<u16>,
@@ -297,8 +299,8 @@ impl<'a> Watchtower<'a> {
     fn new(ctx: &'a Ctx) -> Res<Self> {
         Ok(Self {
             ctx,
-            ix: AttIx { program: ctx.program(App::Lockfile)?, mint: ctx.mint()?, base: ctx.base() },
-            sentries: SentryIx { program: ctx.program(App::Sentry)?, base: ctx.base() },
+            ix: AttIx { program: ctx.program(App::Lockfile)?, mint: ctx.mint()? },
+            sentries: SentryIx { program: ctx.program(App::Sentry)? },
         })
     }
 
@@ -335,15 +337,15 @@ impl<'a> Watchtower<'a> {
                 continue;
             }
             let mut room = usize::from(v.quorum()).saturating_sub(e.count());
+            // What each reading's seat counts as here (its address if listed, its platform if
+            // attested): one per machine.
             let mut seen: Vec<[u8; 32]> = Vec::new();
             for (latest, r) in [(false, h.first), (true, h.latest)] {
-                if room == 0 || seen.contains(&r.seat) {
+                let Ok(id) = accept.answer(&r.seat, &r.submitter, r.appraisal.as_ref()) else { continue };
+                if room == 0 || seen.contains(&id) || pqtlsn_sol_wire::accept::listed(e.counted, &id) {
                     continue;
                 }
-                seen.push(r.seat);
-                if pqtlsn_sol_wire::accept::listed(e.counted, &r.seat) || accept.answer(&r.seat, &r.submitter, r.appraisal.as_ref()).is_err() {
-                    continue;
-                }
+                seen.push(id);
                 room -= 1;
                 out.push(Reusable { index: i as u16, artifact: art, latest, agrees: r.checksum == e.checksum });
             }
@@ -415,7 +417,7 @@ impl<'a> Watchtower<'a> {
         let p = payer.address();
         let token = self.ctx.token_from(&p)?;
         let att = crate::keys::fresh_keypair();
-        let len = AttIx::account_len(&lock, a.quorum);
+        let len = AttIx::account_len(&lock, a.quorum, &lists)?;
         let lamports = self.ctx.chain.rent_exempt(len)?;
         let mut alloc = vec![0u8; 4];
         alloc.extend(lamports.to_le_bytes());
@@ -432,7 +434,13 @@ impl<'a> Watchtower<'a> {
         out.note(format!("attestation {} ({len} B, rent returned at close)", b58(&at)));
         let l = self.ctx.chain.send("lockfile_create", &[create_account, create], &[&payer, &att])?;
         out.note(l.line());
-        for b in lock.post_batches(900) {
+        // As many entries a transaction as the cluster's largest transaction holds.
+        let fee = self.ctx.chain.priority_fee();
+        let room = lf::post_room(|n| {
+            crate::net::transaction(&[self.ix.post(p, at, &vec![0; n])], &[&payer], &[0; 32], fee, pqtlsn_sol_seat::soltx::CU_MAX, || self.ctx.chain.v1())
+                .is_ok()
+        });
+        for b in lock.post_batches(room) {
             send(self.ctx, "lockfile_post", &[self.ix.post(p, at, &b)], out)?;
         }
         let found = self.reuse_all(&at, out)?;
@@ -563,7 +571,7 @@ impl<'a> Watchtower<'a> {
             no.push(format!("read through another sentry ({})", b58(&v.a32(L::SENTRY))));
         }
         let untrusted: Vec<String> =
-            v.seats().chunks_exact(32).map(|s| <Address>::try_from(s).expect("32")).filter(|s| !trusted.contains(s)).map(|s| b58(&s)).collect();
+            v.accept().seats.chunks_exact(32).map(|s| <Address>::try_from(s).expect("32")).filter(|s| !trusted.contains(s)).map(|s| b58(&s)).collect();
         if !untrusted.is_empty() {
             no.push(format!("accepts seats you do not trust: {}", untrusted.join(" ")));
         }
@@ -646,7 +654,7 @@ impl<'a> Watchtower<'a> {
             if no.is_empty() {
                 let v = View(d);
                 let seat_names: Vec<String> = v
-                    .seats()
+                    .accept().seats
                     .chunks_exact(32)
                     .map(|s| <Address>::try_from(s).expect("32"))
                     .map(|s| trusted.iter().position(|t| *t == s).map_or_else(|| b58(&s), |i| names[i].clone()))
@@ -702,9 +710,9 @@ impl<'a> Watchtower<'a> {
         ))
     }
 
-    /// The `Flag` of entry `index` of attestation `att` (bytes `d`) with `request` (from `seat`,
-    /// of `requester`; an advisory's a batch reading of entries `batch` = (first, n)), preceded by
-    /// the creation of each requester's account it would pay.
+    /// The `Flag` of entry `index` of attestation `att` (bytes `d`) with `reading` of `request`
+    /// (from `seat`, of `requester`), preceded by the creation of each requester's account it would
+    /// pay.
     #[allow(clippy::too_many_arguments)]
     fn flag_ixs(
         &self,
@@ -715,7 +723,7 @@ impl<'a> Watchtower<'a> {
         request: &Address,
         seat: &Address,
         requester: &Address,
-        batch: Option<(u16, u16)>,
+        reading: lf::FlagReading<'_>,
         out: &Out,
     ) -> Res<Vec<Instruction>> {
         let v = View(d);
@@ -724,12 +732,13 @@ impl<'a> Watchtower<'a> {
         let me = self.ctx.keypair()?.address();
         let mut ixs = Vec::new();
         let mut tokens = Vec::new();
-        for p in lf::flag_payees(d, fd.as_deref(), seat, requester) {
+        let counts_as = crate::sentry::counts_as(self.ctx, &v.accept(), seat)?.unwrap_or(*seat);
+        for p in lf::flag_payees(d, fd.as_deref(), &counts_as, requester) {
             let (t, create) = self.ctx.token_to("requester", &p, &me, out)?;
             ixs.extend(create);
             tokens.push(t);
         }
-        ixs.push(self.ix.flag(me, *att, index, kind, source, *request, *seat, batch, &tokens));
+        ixs.push(self.ix.flag(me, *att, index, kind, source, *request, reading, &tokens));
         Ok(ixs)
     }
 
@@ -744,8 +753,12 @@ impl<'a> Watchtower<'a> {
         let rd = crate::finish::request(self.ctx, &req)?;
         let seat: Address = rd[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
         let requester: Address = rd[rq::REQUESTER..rq::REQUESTER + 32].try_into().expect("32");
-        let batch = a.first.zip(a.count).filter(|_| kind == la::ADVISORY);
-        let ixs = self.flag_ixs(&at, &d, a.index, kind, &req, &seat, &requester, batch, out)?;
+        let yank = response_at(self.ctx, &req, &rd, a.response)?;
+        let reading = match (kind, a.first.zip(a.count)) {
+            (la::ADVISORY, Some((first, n))) => lf::FlagReading::Advisory { first, n },
+            _ => lf::FlagReading::Yank(&yank),
+        };
+        let ixs = self.flag_ixs(&at, &d, a.index, kind, &req, &seat, &requester, reading, out)?;
         send(self.ctx, "lockfile_flag", &ixs, out)?;
         let d = self.attestation(&at)?;
         let flags = self.flag_list(&at, &d)?;
@@ -816,15 +829,17 @@ struct Wanted {
     krate: String,
     version: String,
     sentry: Address,
-    /// The seats it needs no reading of: counted already.
-    exclude: Vec<Address>,
+    /// What the seats it needs no reading of count as (`Accept::seat`): counted already.
+    exclude: Vec<[u8; 32]>,
 }
 
 impl Keeper for WantedKeeper<'_, '_> {
-    type Entry = Wanted;
+    /// A batch of wanted entries of one attestation that need readings from the same seats, as
+    /// many as one session reads ([`Sentry::batch_size`]).
+    type Entry = Vec<Wanted>;
     const ENTRY_GAP: Duration = Duration::from_secs(1);
 
-    fn wanted(&mut self, out: &Out) -> Res<Vec<Wanted>> {
+    fn wanted(&mut self, out: &Out) -> Res<Vec<Vec<Wanted>>> {
         let ctx = self.w.ctx;
         let me = ctx.keypair()?.address();
         let mut list = Vec::new();
@@ -835,7 +850,7 @@ impl Keeper for WantedKeeper<'_, '_> {
             }
             let sentry = Sentry::at(ctx, self.w.sentries, v.a32(L::SENTRY))?;
             let theirs = sentry.lists().flat();
-            if let Err(why) = crate::sentry::proving(&me, &[v.accept(), theirs.accept()]) {
+            if let Err(why) = crate::sentry::proving(&me, &[v.accept(), theirs.accept()], &|_: &Address| None) {
                 out.note(format!("attestation {}: no reading can count: {why}", b58(&at)));
                 continue;
             }
@@ -845,27 +860,42 @@ impl Keeper for WantedKeeper<'_, '_> {
                     continue;
                 }
                 let (krate, version) = (String::from_utf8_lossy(e.krate).into_owned(), String::from_utf8_lossy(e.version).into_owned());
-                let exclude: Vec<Address> = e.counted.chunks_exact(32).map(|s| s.try_into().expect("32")).collect();
-                if self.seat.is_some_and(|s| exclude.contains(&s)) {
-                    continue;
-                }
-                let template = sentry.template(&krate, &version)?;
-                if let Some((r, st, _)) = self.w.requests_like(&template, &me)?.into_iter().find(|&(_, st, _)| st <= rq::RELEASED) {
-                    out.note(format!("{krate} {version}: another keeper's request {} is {}; left to it", b58(&r), rq::state_name(st)));
-                    continue;
+                let exclude: Vec<[u8; 32]> = e.counted.chunks_exact(32).map(|s| s.try_into().expect("32")).collect();
+                if let Some(s) = self.seat {
+                    if crate::sentry::counts_as(ctx, &v.accept(), &s)?.is_some_and(|id| exclude.contains(&id)) {
+                        continue;
+                    }
                 }
                 list.push(Wanted { attestation: at, index: i as u16, krate, version, sentry: sentry.at, exclude });
             }
         }
-        Ok(list)
+        // Batches: entries of one attestation that exclude the same seats, in order.
+        let mut batches: Vec<Vec<Wanted>> = Vec::new();
+        for w in list {
+            match batches.last_mut() {
+                Some(b) if (b[0].attestation, &b[0].exclude) == (w.attestation, &w.exclude) => b.push(w),
+                _ => batches.push(vec![w]),
+            }
+        }
+        let mut out_batches = Vec::new();
+        for b in batches {
+            let sentry = Sentry::at(ctx, self.w.sentries, b[0].sentry)?;
+            let n = sentry.batch_size(ctx, &(b[0].krate.clone(), b[0].version.clone()), out)?;
+            let mut b = b.into_iter().peekable();
+            while b.peek().is_some() {
+                out_batches.push(b.by_ref().take(n).collect());
+            }
+        }
+        Ok(out_batches)
     }
 
-    fn label(&self, e: &Wanted) -> String {
-        format!("{} {}", e.krate, e.version)
+    fn label(&self, b: &Vec<Wanted>) -> String {
+        batch_label(&b.iter().map(|e| (e.krate.clone(), e.version.clone())).collect::<Vec<_>>())
     }
 
-    fn work(&mut self, e: Wanted, out: &Out) -> Res<Value> {
+    fn work(&mut self, batch: Vec<Wanted>, out: &Out) -> Res<Value> {
         let ctx = self.w.ctx;
+        let e = &batch[0];
         let sentry = Sentry::at(ctx, self.w.sentries, e.sentry)?;
         let d = self.w.attestation(&e.attestation)?;
         let (mine, theirs) = (View(&d).accept(), sentry.lists());
@@ -882,34 +912,41 @@ impl Keeper for WantedKeeper<'_, '_> {
             }
         };
         let me = ctx.keypair()?.address();
-        let who = crate::sentry::proving(&me, &[mine, theirs.accept()])?;
+        let who = crate::sentry::proving(&me, &[mine, theirs.accept()], &|p: &Address| crate::sentry::last_commit_slot(ctx, p))?;
         let w = self.w;
-        let (att, index, sentry_at) = (e.attestation, e.index, e.sentry);
-        // While the request is open: count it (its requester, this key, paid), and flag a yank it
-        // shows with the same reading.
-        let mut then = |req: &Address, ans: &Answer, out: &Out| -> Res<Value> {
-            if ans.state != rq::FULFILLED {
-                return Ok(Value::Null);
+        let (att, sentry_at) = (e.attestation, e.sentry);
+        let indices: Vec<u16> = batch.iter().map(|x| x.index).collect();
+        // With the settlement, while the request is open: count each response read whole (its
+        // requester, this key, paid), and flag a yank one shows with the same reading where the
+        // attestation pays flags.
+        let mut then = |r: &Read<'_>, out: &Out| -> Res<After> {
+            let (token, mut create) = ctx.token_to("requester", &me, &me, out)?;
+            let mut parts = Vec::new();
+            let d = w.attestation(&att)?;
+            for ((&index, at), reply) in indices.iter().zip(&r.at).zip(&r.answer.responses) {
+                let Some(reply) = reply else { continue };
+                let fill: Vec<Instruction> = std::mem::take(&mut create).into_iter().chain([w.ix.fill(att, sentry_at, r.request, token, index, at)]).collect();
+                parts.push(("lockfile_fill", fill));
+                let yanked = reply.values.get(4).map(Vec::as_slice) == Some(&b"true"[..]);
+                // Only a flag this reading adds to: a refused part would send the settlement's
+                // parts one by one.
+                if keeper_flags(yanked, &d) {
+                    let fd = ctx.chain.account(&w.ix.flag_address(&att, index, la::YANKED))?.map(|a| a.data);
+                    let id = crate::sentry::counts_as(ctx, &View(&d).accept(), &r.answer.seat)?.unwrap_or(r.answer.seat);
+                    if needs(fd.as_deref(), &id, true) {
+                        parts.push(("lockfile_flag", w.flag_ixs(&att, &d, index, la::YANKED, &r.request, &r.answer.seat, &me, lf::FlagReading::Yank(at), out)?));
+                    }
+                }
             }
-            let (token, create) = ctx.token_to("requester", &me, &me, out)?;
-            let ixs: Vec<Instruction> = create.into_iter().chain([w.ix.fill(att, sentry_at, *req, ans.seat, token, index)]).collect();
-            let fill = send(ctx, "lockfile_fill", &ixs, out).map_or_else(|x| format!("refused: {x}"), |l| l.line());
-            let yanked = ans.values.get(4).and_then(Option::as_deref) == Some(&b"true"[..]);
-            let flag = if yanked {
-                let d = w.attestation(&att)?;
-                let ixs = w.flag_ixs(&att, &d, index, la::YANKED, req, &ans.seat, &me, None, out)?;
-                Value::from(send(ctx, "lockfile_flag", &ixs, out).map_or_else(|x| format!("refused: {x}"), |l| l.line()))
-            } else {
-                Value::Null
-            };
-            Ok(json!({"fill": fill, "yank_flag": flag}))
+            Ok(After { parts, value: Value::Null })
         };
-        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &seats, who, &mut then, out)?;
-        row["attestation"] = b58(&e.attestation).into();
-        let d = self.w.attestation(&e.attestation)?;
+        let names: Vec<(String, String)> = batch.iter().map(|x| (x.krate.clone(), x.version.clone())).collect();
+        let mut row = read_checksums(ctx, &sentry, &names, &seats, &who, &mut then, out)?;
+        row["attestation"] = b58(&att).into();
+        let d = self.w.attestation(&att)?;
         let v = View(&d);
-        let have = v.entry(usize::from(e.index)).map_or(0, |x| x.count());
-        row["line"] = format!("{} counted {}/{}", row["line"].as_str().unwrap_or_default(), have, v.quorum()).into();
+        let counted = indices.iter().filter(|&&i| v.entry(usize::from(i)).is_some_and(|x| x.count() >= usize::from(v.quorum()))).count();
+        row["line"] = format!("{} present {counted}/{}", row["line"].as_str().unwrap_or_default(), indices.len()).into();
         row["attestation_state"] = lf::state_name(v.state()).into();
         Ok(row)
     }
@@ -998,13 +1035,15 @@ impl Polite {
     }
 }
 
-/// What a watched version needs from this keeper's seat for one kind: a reading showing it (while
-/// the flag still has room for this seat's evidence: it holds `quorum` seats', and is confirmed
-/// when full), or one recording that it is listed again, or no longer.
-fn needs(flag: Option<&[u8]>, seat: &Address, listed_now: bool) -> bool {
+/// What a watched version needs from this keeper's seat, which counts as `counts_as` under the
+/// attestation's lists (`Accept::seat`: its address if listed, its platform if attested), for one
+/// kind: a reading showing it (while the flag still has room for this machine's evidence: it holds
+/// `quorum` seats', and is confirmed when full), or one recording that it is listed again, or no
+/// longer.
+fn needs(flag: Option<&[u8]>, counts_as: &[u8; 32], listed_now: bool) -> bool {
     match flag.and_then(la::FlagView::new) {
         None => listed_now,
-        Some(f) if listed_now => !f.latest_listed() || (!f.confirmed() && !f.counted(seat)),
+        Some(f) if listed_now => !f.latest_listed() || (!f.confirmed() && !f.counted(counts_as)),
         Some(f) => f.latest_listed(),
     }
 }
@@ -1139,7 +1178,7 @@ impl Keeper for WatchKeeper<'_, '_> {
             let mut by_source: BTreeMap<Address, Vec<(Address, u16)>> = BTreeMap::new();
             for &(at, i) in sites {
                 let fd = ctx.chain.account(&self.w.ix.flag_address(&at, i, la::YANKED))?.map(|a| a.data);
-                if needs(fd.as_deref(), &self.seat, listed_now) {
+                if needs(fd.as_deref(), &self.counts_as(&atts[&at]), listed_now) {
                     by_source.entry(View(&atts[&at]).a32(L::SENTRY)).or_default().push((at, i));
                 }
             }
@@ -1181,7 +1220,7 @@ impl Keeper for WatchKeeper<'_, '_> {
                     let listed = polled[i].is_some();
                     e.advisory == la::ADV_UNREAD
                         || (e.advisory == la::ADV_LISTED) != listed
-                        || needs(flags.get(&(i, la::ADVISORY)).map(Vec::as_slice), &self.seat, listed)
+                        || needs(flags.get(&(i, la::ADVISORY)).map(Vec::as_slice), &self.counts_as(d), listed)
                 });
                 if need {
                     let names = v
@@ -1215,6 +1254,12 @@ impl Keeper for WatchKeeper<'_, '_> {
 }
 
 impl WatchKeeper<'_, '_> {
+    /// What this keeper's seat counts as under attestation `d`'s lists (`Accept::seat`: its address
+    /// if listed, its platform if attested; its address if they do not take it).
+    fn counts_as(&self, d: &[u8]) -> [u8; 32] {
+        View(d).accept().seat(&self.seat, self.appraisal.as_ref()).unwrap_or(self.seat)
+    }
+
     /// One crates.io reading of (crate, version) from this seat, flagging each target.
     fn yank(&self, krate: &str, version: &str, listed_now: bool, source: Address, targets: &[(Address, u16)], out: &Out) -> Res<Value> {
         let ctx = self.w.ctx;
@@ -1222,13 +1267,13 @@ impl WatchKeeper<'_, '_> {
         let seat = self.seat;
         let me = ctx.keypair()?.address();
         let sentry = Sentry::at(ctx, w.sentries, source)?;
-        let flag_with = |req: &Address, requester: &Address, out: &Out| -> Value {
+        let flag_with = |req: &Address, requester: &Address, reading: &crate::sentry::At, out: &Out| -> Value {
             let sent: Vec<Value> = targets
                 .iter()
                 .map(|(at, i)| {
                     let r = w
                         .attestation(at)
-                        .and_then(|d| w.flag_ixs(at, &d, *i, la::YANKED, req, &seat, requester, None, out))
+                        .and_then(|d| w.flag_ixs(at, &d, *i, la::YANKED, req, &seat, requester, lf::FlagReading::Yank(reading), out))
                         .and_then(|ixs| send(ctx, "lockfile_flag", &ixs, out));
                     json!({"attestation": b58(at), "entry": i, "flag": r.map_or_else(|x| format!("refused: {x}"), |l| l.line())})
                 })
@@ -1244,18 +1289,18 @@ impl WatchKeeper<'_, '_> {
         if let Some(&(req, st, _)) = like.iter().filter(|&&(_, st, _)| st == rq::FULFILLED).max_by_key(|x| x.2) {
             let d = crate::finish::request(ctx, &req)?;
             let requester: Address = d[rq::REQUESTER..rq::REQUESTER + 32].try_into().expect("32");
-            let flagged = flag_with(&req, &requester, out);
+            let flagged = flag_with(&req, &requester, &response_at(ctx, &req, &d, 0)?, out);
             return Ok(
                 json!({"line": format!("request {} {} (reused)  flagged", b58(&req), rq::state_name(st)), "request": b58(&req), "reused": true, "flags": flagged, "listed_by_poll": listed_now}),
             );
         }
-        let mut then = |req: &Address, _: &Answer, out: &Out| Ok(flag_with(req, &me, out));
+        let mut then = |r: &Read<'_>, out: &Out| Ok(After { parts: Vec::new(), value: flag_with(&r.request, &me, &r.at[0], out) });
         // Proved by this key if every list takes it, else by a prover every list takes.
         let datas = targets.iter().map(|(at, _)| w.attestation(at)).collect::<Res<Vec<_>>>()?;
         let theirs = sentry.lists().flat();
         let accepts: Vec<_> = datas.iter().map(|d| View(d).accept()).chain([theirs.accept()]).collect();
-        let who = crate::sentry::proving(&me, &accepts)?;
-        let mut row = read_one(ctx, &sentry, krate, version, &[seat], who, &mut then, out)?;
+        let who = crate::sentry::proving(&me, &accepts, &|p: &Address| crate::sentry::last_commit_slot(ctx, p))?;
+        let mut row = read_checksums(ctx, &sentry, &[(krate.to_string(), version.to_string())], &[seat], &who, &mut then, out)?;
         row["line"] = format!("{}  flagged", row["line"].as_str().unwrap_or_default()).into();
         row["kind"] = lf::kind_name(la::YANKED).into();
         row["listed_by_poll"] = listed_now.into();
@@ -1268,14 +1313,16 @@ impl WatchKeeper<'_, '_> {
         let ctx = self.w.ctx;
         let w = self.w;
         let seat = self.seat;
+        let id = self.counts_as(&w.attestation(&att)?);
         let me = ctx.keypair()?.address();
         let sentry = Sentry::at(ctx, w.sentries, source)?;
         let n = names.len() as u16;
-        let mut then = |req: &Address, ans: &Answer, out: &Out| -> Res<Value> {
+        let mut then = |r: &Read<'_>, out: &Out| -> Res<After> {
+            let (req, ans) = (&r.request, r.answer);
             if ans.state != rq::FULFILLED {
-                return Ok(Value::Null);
+                return Ok(After::default());
             }
-            let swept = send(ctx, "lockfile_sweep", &[w.ix.sweep(me, att, source, *req, ans.seat, first, n)], out)
+            let swept = send(ctx, "lockfile_sweep", &[w.ix.sweep(me, att, source, *req, first, n)], out)
                 .map_or_else(|x| format!("refused: {x}"), |l| l.line());
             let rd = crate::finish::request(ctx, req)?;
             let mut flagged = Vec::new();
@@ -1283,27 +1330,34 @@ impl WatchKeeper<'_, '_> {
                 let listed = reg::batch_hit(&rd, i).map_err(|c| format!("the batch's result {i}: refusal {c}"))?.is_some();
                 let index = first + i as u16;
                 let fd = ctx.chain.account(&w.ix.flag_address(&att, index, la::ADVISORY))?.map(|a| a.data);
-                if !needs(fd.as_deref(), &seat, listed) {
+                if !needs(fd.as_deref(), &id, listed) {
                     continue;
                 }
                 let d = w.attestation(&att)?;
                 let r = w
-                    .flag_ixs(&att, &d, index, la::ADVISORY, req, &ans.seat, &me, Some((first, n)), out)
+                    .flag_ixs(&att, &d, index, la::ADVISORY, req, &ans.seat, &me, lf::FlagReading::Advisory { first, n }, out)
                     .and_then(|ixs| send(ctx, "lockfile_flag", &ixs, out));
                 flagged.push(json!({"entry": index, "listed": listed, "flag": r.map_or_else(|x| format!("refused: {x}"), |l| l.line())}));
             }
-            Ok(json!({"sweep": swept, "flags": flagged}))
+            Ok(After { parts: Vec::new(), value: json!({"sweep": swept, "flags": flagged}) })
         };
         let d = w.attestation(&att)?;
         let theirs = sentry.lists().flat();
-        let who = crate::sentry::proving(&me, &[View(&d).accept(), theirs.accept()])?;
-        let mut row = read_batch(ctx, &sentry, names, ranges, &[seat], who, &mut then, out)?;
+        let who = crate::sentry::proving(&me, &[View(&d).accept(), theirs.accept()], &|p: &Address| crate::sentry::last_commit_slot(ctx, p))?;
+        let mut row = read_batch(ctx, &sentry, names, ranges, &[seat], &who, &mut then, out)?;
         row["line"] = format!("{}  swept", row["line"].as_str().unwrap_or_default()).into();
         row["kind"] = lf::kind_name(la::ADVISORY).into();
         row["attestation"] = b58(&att).into();
         row["entries"] = json!([first, first + n]);
         Ok(row)
     }
+}
+
+/// Whether `lockfile keep` flags the yank a reading it counts shows, for attestation `d`: only
+/// where the attestation keeps a watch pool. A flag is a permanent account (and an artifact's yank
+/// slot) that only the pool's bounty repays; without one, flagging is `lockfile watch`'s choice.
+fn keeper_flags(yanked: bool, d: &[u8]) -> bool {
+    yanked && View(d).u64(L::WATCH_POOL) > 0
 }
 
 /// `COMPLETE, 3 of 3 entries`, `OPEN, 1 reading missing`.
@@ -1411,20 +1465,45 @@ mod tests {
             ..Default::default()
         };
         let terms = crate::lockfile::Terms { subject: [5; 32], quorum: 1, lists: &lists, bounty: 1, deadline_slots: 9, watch: Default::default() };
-        let ix = crate::lockfile::AttIx { program: [6; 32], mint: [7; 32], base: [8; 32] };
+        let ix = crate::lockfile::AttIx { program: [6; 32], mint: [7; 32] };
         let create = ix.create([1; 32], [2; 32], [4; 32], [0; 32], None, &terms, &lock).unwrap();
-        let mut att = vec![0u8; crate::lockfile::AttIx::account_len(&lock, 1)];
+        let mut att = vec![0u8; crate::lockfile::AttIx::account_len(&lock, 1, &lists).unwrap()];
         la::Terms::parse(&create.data[1..]).unwrap().write(&mut att, &[0; 32], &[0; 32], &[0; 32], &[0; 32], false, 0, 0, 0).unwrap();
         la::post(&pqtlsn_crypto::keccak::Keccak256, &mut att, &lock.post_batches(900)[0]).unwrap();
         let mut f = vec![0u8; la::layout::flag::len(1)];
         let ev =
-            |seat: [u8; 32], listed, date| la::Evidence { request: [9; 32], seat, requester: [0; 32], date, slot: 1, listed, id: [0; 64], id_len: 0 };
+            |seat: [u8; 32], listed, date| la::Evidence { request: [9; 32], seat, counts_as: seat, requester: [0; 32], date, slot: 1, listed, id: [0; 64], id_len: 0 };
         assert!(super::needs(None, &me, true) && !super::needs(None, &me, false));
         la::flag(&mut att, &mut f, &[7; 32], 0, la::YANKED, 1, &ev(other, true, 10), 1).unwrap();
         assert!(!super::needs(Some(&f), &me, true), "confirmed at quorum 1 by another seat: nothing to add");
         assert!(super::needs(Some(&f), &me, false), "no longer listed: the latest to record");
         la::flag(&mut att, &mut f, &[7; 32], 0, la::YANKED, 1, &ev(me, false, 20), 2).unwrap();
         assert!(super::needs(Some(&f), &me, true), "listed again");
+    }
+
+    /// `lockfile keep` flags a yank it reads only for an attestation with a watch pool: without
+    /// one, the flag and the artifact's yank slot would be rent nobody repays.
+    #[test]
+    fn keep_flags_a_yank_only_where_a_watch_pool_pays() {
+        let lists = crate::sentry::Lists { seats: vec![[3; 32]], ..Default::default() };
+        let lock = crate::lockfile::Lock {
+            root: "r".into(),
+            entries: vec![crate::lockfile::Entry { krate: "a".into(), version: "1.0".into(), checksum: [0; 32] }],
+            ..Default::default()
+        };
+        let ix = crate::lockfile::AttIx { program: [6; 32], mint: [7; 32] };
+        let att = |watch| {
+            let terms = crate::lockfile::Terms { subject: [5; 32], quorum: 1, lists: &lists, bounty: 1, deadline_slots: 9, watch };
+            let create = ix.create([1; 32], [2; 32], [4; 32], [0; 32], None, &terms, &lock).unwrap();
+            let mut d = vec![0u8; crate::lockfile::AttIx::account_len(&lock, 1, &lists).unwrap()];
+            la::Terms::parse(&create.data[1..]).unwrap().write(&mut d, &[0; 32], &[0; 32], &[0; 32], &[0; 32], false, 0, 0, 0).unwrap();
+            d
+        };
+        let unpaid = att(crate::lockfile::Watch::default());
+        let paid = att(crate::lockfile::Watch { flag_bounty: 5, pool: 50, slots: 100, osv_sentry: None });
+        assert!(!super::keeper_flags(true, &unpaid), "--watch-pool 0: the yank is not flagged");
+        assert!(super::keeper_flags(true, &paid));
+        assert!(!super::keeper_flags(false, &paid), "nothing yanked, nothing flagged");
     }
 
     fn parse(args: &[&str]) -> Result<super::Cmd, clap::Error> {

@@ -6,7 +6,8 @@ use crate::ctx::{App, Ctx, Global};
 use crate::out::{b58, dregg, iso_date, parse_dregg, Out};
 use crate::profile::Res;
 use crate::question::{QueryArgs, RequestArgs};
-use crate::{r, rs, w, ws, SYSTEM, TOKEN_2022};
+use crate::consumer::ConsumerIx;
+use crate::{r, w, ws, SYSTEM, TOKEN_2022};
 use pqtlsn_crypto::hex;
 use pqtlsn_sol_consumer::attested_policy as P;
 use pqtlsn_sol_consumer::layout as L;
@@ -22,17 +23,22 @@ pub enum Cmd {
     /// the fees from its own DREGG account.
     Ask(AskArgs),
     /// Anyone: the consumer takes the answer of request `(consumer, NONCE)` from the seat it trusts.
-    Use(NonceArg),
+    /// As its admin, in the same transaction the request is settled (if it is not yet), its
+    /// response buffer closed and the request closed by CPI (`--keep` leaves it open).
+    Use(UseArgs),
     /// As its admin: close the settled request `(consumer, NONCE)` by CPI.
     Close(NonceArg),
+    /// As its admin: close the consumer and its attested policy, their rent to you.
+    CloseConsumer,
     /// As the upgrade authority, after `init --any-seat`: the policy under which an attested seat's
     /// answer is taken (Intel TDX).
     InitAttested(Policy),
     /// As the upgrade authority: replace the whole attested policy (every option given again).
     SetAttested(Policy),
     /// Anyone: the consumer takes the answer of request `(consumer, NONCE)` if its seat is
-    /// attested under the policy.
-    UseAttested(NonceArg),
+    /// attested under the policy (as its admin, then settled and closed in the same transaction,
+    /// as `use`).
+    UseAttested(UseArgs),
 }
 
 #[derive(clap::Args)]
@@ -53,16 +59,16 @@ pub struct InitArgs {
     #[arg(long)]
     pub spki: Option<String>,
     /// The prover fee of each request, DREGG (default the stock prover floor for its template and
-    /// check: 2,000, 2,900 under the check, plus 330 a started KiB of template).
+    /// check: 69, 80 under the check, plus 4.2 a started KiB of template).
     #[arg(long, value_parser = parse_dregg)]
     pub prover_fee: Option<u64>,
     /// The seat fee of each request, DREGG (default the trusted seat's floor for its template and
-    /// check: its profile entry's, else the stock 300, 430 under the check, plus 50 a started KiB).
+    /// check: its profile entry's, else the stock 67, 78 under the check, plus 4.2 a started KiB).
     #[arg(long, value_parser = parse_dregg)]
     pub seat_fee: Option<u64>,
     /// Slots from a request's creation to its deadline (default: three attempts, as every
     /// request's: a request whose seat stays silent reopens and is answered through another).
-    #[arg(long, default_value_t = crate::answer::deadline_slots())]
+    #[arg(long, default_value_t = crate::answer::deadline_slots(1, 0))]
     pub deadline_slots: u64,
     /// An answer's `Date` at most this many seconds old when used.
     #[arg(long, default_value_t = 600)]
@@ -84,6 +90,16 @@ pub struct NonceArg {
     /// The request's nonce under the consumer.
     #[arg(long)]
     pub nonce: u64,
+}
+
+#[derive(clap::Args)]
+pub struct UseArgs {
+    /// The request's nonce under the consumer.
+    #[arg(long)]
+    pub nonce: u64,
+    /// As the admin: take the answer only, leaving the request to `close`.
+    #[arg(long)]
+    pub keep: bool,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -135,16 +151,12 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
     match c {
         Cmd::Init(a) => k.init(&a, out),
         Cmd::Ask(a) => k.ask(&a, out),
-        Cmd::Use(a) => k.use_(a.nonce, None, out),
+        Cmd::Use(a) => k.use_(&a, false, out),
         Cmd::Close(a) => k.close(a.nonce, out),
+        Cmd::CloseConsumer => k.close_consumer(out),
         Cmd::InitAttested(p) => k.policy(&p, false, out),
         Cmd::SetAttested(p) => k.policy(&p, true, out),
-        Cmd::UseAttested(a) => {
-            let req = k.ix.pdas.request(&k.account, a.nonce);
-            let d = crate::finish::request(&ctx, &req)?;
-            let seat: Address = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
-            k.use_(a.nonce, Some(seat), out)
-        }
+        Cmd::UseAttested(a) => k.use_(&a, true, out),
     }
 }
 
@@ -192,7 +204,7 @@ impl<'a> Consumer<'a> {
         let mut request = pqtlsn_cli::notarize::Request::get(&a.url)?;
         request.headers.clone_from(&a.request.headers);
         request.data = a.request.body()?;
-        let probe = crate::answer::probe(&request, &crate::answer::server_roots(self.ctx)?)?;
+        let probe = crate::answer::probe(std::slice::from_ref(&request), &crate::answer::server_roots(self.ctx)?)?;
         out.note(format!(
             "{name} ended its answer {}: the consumer's requests are checked {}",
             if probe.close_notify { "with close_notify" } else { "without close_notify" },
@@ -206,8 +218,14 @@ impl<'a> Consumer<'a> {
             }
         };
         // The fees its requests carry: by default what a stock prover and its seat take for this
-        // template under this check.
-        let asked = pqtlsn_sol_wire::fees::Asked { template_len: tpl.len(), checked: (probe.check() as u8) & rq::CHECK_TAGS != 0 };
+        // template under this check, the response limit the largest (its requests declare none).
+        let asked = pqtlsn_sol_wire::fees::Asked {
+            template_len: tpl.len(),
+            checked: (probe.check() as u8) & rq::CHECK_TAGS != 0,
+            requests: 1,
+            max_records: rq::LARGEST_RECORDS,
+            max_bytes: rq::MAX_BUFFER,
+        };
         let floors = [crate::answer::seat_entry(self.ctx, &seat).map_or(pqtlsn_sol_wire::fees::Floors::SEAT, |(_, e)| e.floors())];
         let (seat_floor, prover_floor) = crate::answer::default_fees(&floors, true, asked);
         let prover_floor = prover_floor.expect("a pool request's");
@@ -260,7 +278,7 @@ impl<'a> Consumer<'a> {
             (None, true) => return Err("the consumer takes any seat: name the one to ask with --seat".into()),
         };
         let me = self.ctx.keypair()?.address();
-        let req = self.ix.pdas.request(&self.account, a.nonce);
+        let (req, bumps) = self.ix.pdas.request_bumps(&self.account, a.nonce);
         let token = self.ctx.token_from(&self.account)?;
         let fee = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().expect("8"));
         let (prover_fee, seat_fee) = (fee(L::PROVER_FEE), fee(L::SEAT_FEE));
@@ -287,7 +305,7 @@ impl<'a> Consumer<'a> {
             // before its `CreateRequest`.
             w(self.ix.pdas.template(&self.account, &req)),
         ];
-        ixs.push(Instruction { program: self.program, accounts, data: [&[1u8][..], &a.nonce.to_le_bytes()].concat() });
+        ixs.push(Instruction { program: self.program, accounts, data: [&[1u8][..], &a.nonce.to_le_bytes(), &[bumps.request, bumps.escrow]].concat() });
         out.note(cost);
         self.ctx.confirm(&format!("The consumer escrows {} DREGG from its account {} for request {}?", dregg(total), b58(&token), b58(&req)))?;
         self.send("consumer_ask", &ixs, out)?;
@@ -296,24 +314,36 @@ impl<'a> Consumer<'a> {
         Ok(())
     }
 
-    /// `Use` (or with `attested_seat`, `UseAttested` through that seat's attestation).
-    fn use_(&self, nonce: u64, attested_seat: Option<Address>, out: &mut Out) -> Res<()> {
-        let req = self.ix.pdas.request(&self.account, nonce);
-        let (what, accounts, tag) = match attested_seat {
-            None => ("consumer_use", vec![w(self.account), r(req)], 2u8),
-            Some(seat) => {
-                let policy = crate::pda(&[P::SEED], &self.program);
-                let att = crate::attest::attestation_address(&self.ctx.base(), &seat);
-                ("consumer_use_attested", vec![w(self.account), r(req), r(policy), r(att)], 5u8)
-            }
-        };
-        self.send(what, &[Instruction { program: self.program, accounts, data: [&[tag][..], &nonce.to_le_bytes()].concat() }], out)?;
+    const fn cix(&self) -> ConsumerIx {
+        ConsumerIx { program: self.program, ix: self.ix }
+    }
+
+    /// `Use` (with `attested`, `UseAttested`: the appraisal `Commit` copied into the request). From the
+    /// admin, unless `--keep`, the request is settled and closed in the same transaction
+    /// ([`ConsumerIx::use_and_close`]): its rent back at once.
+    fn use_(&self, a: &UseArgs, attested: bool, out: &mut Out) -> Res<()> {
+        let c = self.cix();
+        let me = self.ctx.keypair()?.address();
+        let req = c.request(a.nonce);
+        let d = crate::finish::request(self.ctx, &req)?;
+        let what = if attested { "consumer_use_attested" } else { "consumer_use" };
+        let admin = self.data()?[L::ADMIN..L::ADMIN + 32] == me;
+        if !admin || a.keep {
+            self.send(what, &[if attested { c.use_attested(a.nonce) } else { c.use_answer(a.nonce) }], out)?;
+            return self.print(out);
+        }
+        let (settle, token) = crate::finish::settle_ixs(self.ctx, &me, &req, &d, out)?;
+        let settled = d[rq::SETTLED] != 0;
+        let ixs = c.use_and_close(me, a.nonce, attested, &d, settle, token).ok_or("not a request")?;
+        self.send(&format!("{what}+{}close", if settled { "" } else { "settle+" }), &ixs, out)?;
+        out.line(format!("request {} used and closed", b58(&req)));
         self.print(out)
     }
 
     fn close(&self, nonce: u64, out: &mut Out) -> Res<()> {
+        let c = self.cix();
         let me = self.ctx.keypair()?.address();
-        let req = self.ix.pdas.request(&self.account, nonce);
+        let req = c.request(nonce);
         let d = crate::finish::request(self.ctx, &req)?;
         if d[rq::SETTLED] == 0 {
             return Err(format!(
@@ -327,22 +357,25 @@ impl<'a> Consumer<'a> {
         // `CloseRequest` refuses while the response buffer is open: close it first, its rent to
         // the prover that made it (anyone may, once the request settled).
         let mut ixs: Vec<Instruction> = self.ix.close_open_buffer(req, &d).ok_or("not a request")?.into_iter().collect();
-        let accounts = vec![
-            rs(me),
-            r(self.account),
-            w(req),
-            w(self.ix.pdas.escrow(&req)),
-            w(token),
-            r(self.ix.mint),
-            r(TOKEN_2022),
-            w(payer),
-            r(self.ctx.base()),
-            // Closed with the request, its rent to the payer.
-            w(self.ix.pdas.template(&self.account, &req)),
-        ];
-        ixs.push(Instruction { program: self.program, accounts, data: vec![3u8] });
+        ixs.push(c.close(me, req, token, payer));
         self.send("consumer_close", &ixs, out)?;
         out.line(format!("request {} closed", b58(&req)));
+        Ok(())
+    }
+
+    /// The admin closes the consumer and its attested policy: their rent back.
+    fn close_consumer(&self, out: &mut Out) -> Res<()> {
+        let c = self.cix();
+        let me = self.ctx.keypair()?.address();
+        let d = self.data()?;
+        if d[L::ADMIN..L::ADMIN + 32] != me {
+            return Err(format!("you ({}) are not the consumer's admin ({})", b58(&me), b58(&d[L::ADMIN..L::ADMIN + 32].try_into().expect("32"))));
+        }
+        self.ctx.confirm(&format!("Close the consumer {} and its attested policy (a new `init` is needed to ask again)?", b58(&self.account)))?;
+        self.send("consumer_close_consumer", &[c.close_consumer(me)], out)?;
+        out.line(format!("consumer {} closed", b58(&self.account)));
+        out.set("consumer", b58(&self.account));
+        out.set("state", "CLOSED");
         Ok(())
     }
 

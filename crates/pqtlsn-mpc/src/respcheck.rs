@@ -1,9 +1,24 @@
 //! The in-MPC response check: before the prover commits a response, the prover (party 0) and the
 //! seat (party 1) jointly learn, for each server record under ChaCha20-Poly1305, one bit (its tag is
-//! correct) and, when it is, the record's last plaintext byte and, for a 3-byte inner plaintext, its
-//! two alert bytes. Nothing else: not `r`, not `s`, not the tag. The server write key and IV are
-//! carried wires (kept from the stage that derives them); the ciphertext and the received tag are
-//! public to both (the prover shows them; the application it commits them to may publish them anyway).
+//! correct) and, when it is, the record's last plaintext byte, for a 3-byte inner plaintext its two
+//! alert bytes, and for a 6-byte inner plaintext whether it is one server `KeyUpdate`
+//! (`pqtlsn_wire::check::key_update`). Nothing else: not `r`, not `s`, not the tag. The server
+//! write key and IV are carried wires (kept from the stage that derives them); the ciphertext and
+//! the received tag are public to both (the prover shows them; the application it commits them to
+//! may publish them anyway).
+//!
+//! # Segments: following a server `KeyUpdate`
+//!
+//! [`check`] reads a response in segments: a segment ends after every record of 27 bytes (the
+//! only size of a record whose inner plaintext is one `KeyUpdate`, which the rule follows) and at
+//! the end. Each segment is one run of the steps below ([`check_segment`]), under the key of its
+//! generation, from the sequence number where the last one stopped. After a segment the commit
+//! rule (`pqtlsn_wire::check::step`, `updates`) says, from what both parties learned, whether its
+//! last record moved the server to its next traffic secret: then `SATS_(n+1)` is derived from the
+//! kept `SATS_n` (`key_update_sha256`, theorem `PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`) and its
+//! key and IV from it ([`server_keys_stage`]), all kept wires, and the next segment starts at
+//! sequence number 0. An opening application moves by the same rule on the same facts, so the
+//! check and the chain read every record under the same key at the same number.
 //!
 //! Per record, with `p = 2^130 - 5` and `k` Poly1305 blocks:
 //! 1. **Key block** ([`key_blocks_stage`], every record's in one stage): ChaCha20 block 0 gives the
@@ -92,6 +107,18 @@
 //! The seat can force "fail" (it can stop anyway), never "pass". A failed or aborted check faults
 //! nobody: the prover commits nothing.
 //!
+//! **Segments.** The argument above is for one run over records whose keys are fixed before its
+//! first coin. A response read in segments is one run per segment, each with its own `Δ`, `R_S`,
+//! commitment and three tosses, over records no other run reads (each record is in exactly one
+//! segment, under one key and one sequence number). A segment's keys are fixed before its run
+//! starts: they are derived from the kept secret on the rule's verdict on the previous segment,
+//! which both parties hold before the next run's first stage. So each run is the run argued
+//! above, and a pass on a record the server did not send has probability at most
+//! `(Σ_i (k_i − 1) + N + S)/2^128 + S/p` for `S` segments (`S = 1` without a 27-byte record). What
+//! "once" protects is kept record by record: no record is checked twice, and a failed or aborted
+//! segment ends the check (`SessionParty::check_response` runs once per session); the seat that
+//! stops after seeing a segment's verdicts or a coin cannot have any record judged again.
+//!
 //! The prover gains nothing by forcing "pass" (it could commit anyway), so its inputs are not
 //! checked. It holds `Δ` and learns `K`; neither says anything of `r`, `s` or the seat's shares.
 
@@ -122,6 +149,10 @@ pub struct Verdict {
     /// Its first two plaintext bytes when the inner plaintext is 3 bytes (an alert's level and
     /// description); 0 otherwise or unless `pass`.
     pub alert: [u8; 2],
+    /// `pass`, and the inner plaintext is one server `KeyUpdate`
+    /// (`pqtlsn_wire::check::key_update`): six bytes, so the record is 27. False for every other
+    /// record, which the computation does not compare.
+    pub key_update: bool,
 }
 
 fn from_bits(bits: &[u8]) -> Vec<u8> {
@@ -156,22 +187,27 @@ fn mac_blocks(ct: &[u8]) -> Vec<Fe1305> {
 }
 
 /// Bits each record keeps from [`key_blocks_stage`]: `r` (130), `s` (128), the last plaintext byte
-/// (8) and the first two (16).
-const KEPT_PER_RECORD: usize = 282;
+/// (8), the first two (16) and the first five (40).
+const KEPT_PER_RECORD: usize = 322;
 
-/// Step 1 for every record at once: record `i` is sequence number `first_seq + i` with ciphertext
-/// `cts[i]` (the inner plaintext's length), two parties. Carries `key ‖ iv` (352 handles). The
-/// seat inputs `R_S` (130 bits) per record; output `i`, to the prover, is `r_i − R_S,i mod p`.
-/// Keeps, per record, `r` (130), `s` (128), the last plaintext byte (8) and, when the ciphertext
-/// is 3 bytes, the first two (16; constant zero otherwise).
+/// The inner-plaintext length of a record whose inner plaintext is one `KeyUpdate`.
+const KEY_UPDATE_LEN: usize = 6;
+
+/// Step 1 for every record at once: record `i` is sequence number `first_seq + i` of generation
+/// `generation` with ciphertext `cts[i]` (the inner plaintext's length), two parties. Carries
+/// `key ‖ iv` (352 handles). The seat inputs `R_S` (130 bits) per record; output `i`, to the
+/// prover, is `r_i − R_S,i mod p`. Keeps, per record, `r` (130), `s` (128), the last plaintext
+/// byte (8), when the ciphertext is 3 bytes the first two (16), and when it is 6 bytes the first
+/// five (40) (constant zero otherwise).
 #[must_use]
-pub fn key_blocks_stage(key_iv: &[Handle], first_seq: u64, cts: &[&[u8]]) -> Stage {
+pub fn key_blocks_stage(key_iv: &[Handle], generation: u32, first_seq: u64, cts: &[&[u8]]) -> Stage {
     let mut b = Builder::new();
     let key = b.carried(256);
     let iv = b.carried(96);
     let mut outputs = Vec::with_capacity(cts.len());
     let mut keep = Vec::with_capacity(KEPT_PER_RECORD * cts.len());
-    let mut id: Vec<Vec<u8>> = vec![b"pqtlsn/respcheck/key-blocks".to_vec(), first_seq.to_be_bytes().to_vec()];
+    let mut id: Vec<Vec<u8>> =
+        vec![b"pqtlsn/respcheck/key-blocks".to_vec(), generation.to_be_bytes().to_vec(), first_seq.to_be_bytes().to_vec()];
     for (i, ct) in cts.iter().enumerate() {
         let seq = first_seq + i as u64;
         let mut seq_pad = [0u8; 12];
@@ -187,6 +223,7 @@ pub fn key_blocks_stage(key_iv: &[Handle], first_seq: u64, cts: &[&[u8]]) -> Sta
         let off = (l - 1) % 64;
         let last = b.xor_many(&blk[8 * off..8 * off + 8], &const_bytes(&ct[l - 1..]));
         let alert = if l == 3 { b.xor_many(&blk[..16], &const_bytes(&ct[..2])) } else { vec![Bit::ZERO; 16] };
+        let head = if l == KEY_UPDATE_LEN { b.xor_many(&blk[..40], &const_bytes(&ct[..5])) } else { vec![Bit::ZERO; 40] };
         let rs = b.inputs(1, 130);
         let r0 = gadgets::sub_mod(&mut b, &r, &rs, &Fe1305::modulus());
         outputs.push(Output { bits: r0, to: vec![0] });
@@ -194,6 +231,7 @@ pub fn key_blocks_stage(key_iv: &[Handle], first_seq: u64, cts: &[&[u8]]) -> Sta
         keep.extend(s);
         keep.extend(last);
         keep.extend(alert);
+        keep.extend(head);
         id.push((l as u64).to_le_bytes().to_vec());
         id.push(ct.to_vec());
     }
@@ -201,17 +239,43 @@ pub fn key_blocks_stage(key_iv: &[Handle], first_seq: u64, cts: &[&[u8]]) -> Sta
     Stage { id, circuit: b.finish(), carried: key_iv.to_vec(), outputs, keep }
 }
 
-/// The server write key and IV from the kept `SATS_0` of a SHA-256 suite (256 handles):
-/// `traffic_keys_sha256` (theorem `PqTlsn.Circuit.Resumption.trafficKeys_eval`), kept as
-/// `key ‖ iv` (352 handles) for [`check`]. Opens nothing.
-pub fn server_keys_stage(sats: &[Handle]) -> Result<Stage> {
+/// The server write key and IV from the kept `SATS_n` of a SHA-256 suite (256 handles), `n` the
+/// generation: `traffic_keys_sha256` (theorem `PqTlsn.Circuit.Resumption.trafficKeys_eval`), kept
+/// as `key ‖ iv` (352 handles) for [`check_segment`]. Opens nothing.
+pub fn server_keys_stage(sats: &[Handle], generation: u32) -> Result<Stage> {
     if sats.len() != 256 {
         return Err(MpcError::Protocol("the response check carries SATS_0 of a SHA-256 suite"));
     }
     let mut b = Builder::new();
     let s = b.carried(256);
     let keep = crate::xorand::Program::TrafficKeysSha256.prog().instantiate(&mut b, &s);
-    Ok(Stage { id: sha3_256_parts(&[b"pqtlsn/respcheck/server-keys"]), circuit: b.finish(), carried: sats.to_vec(), outputs: vec![], keep })
+    Ok(Stage {
+        id: sha3_256_parts(&[b"pqtlsn/respcheck/server-keys", &generation.to_be_bytes()]),
+        circuit: b.finish(),
+        carried: sats.to_vec(),
+        outputs: vec![],
+        keep,
+    })
+}
+
+/// `SATS_(n+1) = HKDF-Expand-Label(SATS_n, "traffic upd", "", 32)` from the kept `SATS_n` (256
+/// handles), `n` the generation, kept: `key_update_sha256` (theorem
+/// `PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`). Opens nothing: the release names `SATS_0`, from
+/// which every generation follows.
+pub fn next_secret_stage(sats: &[Handle], generation: u32) -> Result<Stage> {
+    if sats.len() != 256 {
+        return Err(MpcError::Protocol("the response check carries SATS_0 of a SHA-256 suite"));
+    }
+    let mut b = Builder::new();
+    let s = b.carried(256);
+    let keep = crate::xorand::Program::KeyUpdateSha256.prog().instantiate(&mut b, &s);
+    Ok(Stage {
+        id: sha3_256_parts(&[b"pqtlsn/respcheck/next-secret", &generation.to_be_bytes()]),
+        circuit: b.finish(),
+        carried: sats.to_vec(),
+        outputs: vec![],
+        keep,
+    })
 }
 
 /// Step 2: this party's shares of `r_i^1 .. r_i^(k_i)` from its share of each record's `r_i` (the
@@ -363,14 +427,70 @@ pub(crate) struct Rig {
     pub mu: Option<Vec<Fe1305>>,
 }
 
-/// Check `records` (each `17 03 03 ‖ len ‖ ct ‖ tag`, sequence numbers from `first_seq`) under the
-/// carried server `key ‖ iv`. Both parties pass the same records (the caller has the prover show
-/// them to the seat); a disagreement aborts at the first stage, whose id binds the ciphertext.
-pub fn check<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec<u8>], first_seq: u64) -> Result<Vec<Verdict>> {
-    check_with(e, key_iv, records, first_seq, &Deviation::default())
+/// Check a whole response (`records`, each `17 03 03 ‖ len ‖ ct ‖ tag`, from sequence number 0 under
+/// `SATS_0`) from the kept `SATS_0` (`sats`, 256 handles), segment by segment (module
+/// documentation): the verdict of every record, under the generation and sequence number the
+/// commit rule puts it at. Both parties pass the same records (the caller has the prover show them
+/// to the seat); a disagreement aborts at a segment's first stage, whose id binds the ciphertext.
+pub fn check<E: Engine>(e: &mut E, sats: &[Handle], records: &[Vec<u8>]) -> Result<Vec<Verdict>> {
+    let mut secret = sats.to_vec();
+    let mut generation = 0u32;
+    let mut key_iv = e.run(&server_keys_stage(&secret, generation)?, &[])?.kept;
+    let (mut rule, mut first_seq) = (0u32, 0u64);
+    let mut verdicts = Vec::with_capacity(records.len());
+    for seg in segments(records) {
+        let v = check_segment(e, &key_iv, &records[seg.clone()], generation, first_seq)?;
+        for (i, x) in seg.clone().zip(&v) {
+            rule = judge(rule, i, &records[i], x);
+        }
+        verdicts.extend(v);
+        if pqtlsn_wire::check::updates(rule) {
+            secret = e.run(&next_secret_stage(&secret, generation)?, &[])?.kept;
+            generation += 1;
+            key_iv = e.run(&server_keys_stage(&secret, generation)?, &[])?.kept;
+            first_seq = 0;
+        } else {
+            first_seq += seg.len() as u64;
+        }
+    }
+    Ok(verdicts)
 }
 
-pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec<u8>], first_seq: u64, dev: &Deviation) -> Result<Vec<Verdict>> {
+/// Where [`check`]'s segments end: after every record of `5 + 6 + 16` bytes, and at the end.
+fn segments(records: &[Vec<u8>]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, r) in records.iter().enumerate() {
+        if is_key_update_size(r) || i + 1 == records.len() {
+            out.push(start..i + 1);
+            start = i + 1;
+        }
+    }
+    out
+}
+
+/// Record `index` (`rec`) with its verdict `v` judged into `rule` by the commit rule
+/// (`pqtlsn_wire::check::step`), on the facts the chain computes from the decrypted record.
+fn judge(rule: u32, index: usize, rec: &[u8], v: &Verdict) -> u32 {
+    // The inner plaintext is the record less its header and tag.
+    let close_notify = v.last == 21 && rec.len() == 5 + 3 + 16 && pqtlsn_wire::check::close_notify(&v.alert);
+    pqtlsn_wire::check::step(rule, u32::try_from(index).unwrap_or(u32::MAX), v.pass, v.last, close_notify, v.key_update)
+}
+
+/// One segment: `records` at sequence numbers from `first_seq` of generation `generation`, under
+/// the carried server `key ‖ iv` (352 handles), each record's verdict.
+pub fn check_segment<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec<u8>], generation: u32, first_seq: u64) -> Result<Vec<Verdict>> {
+    check_with(e, key_iv, records, generation, first_seq, &Deviation::default())
+}
+
+pub(crate) fn check_with<E: Engine>(
+    e: &mut E,
+    key_iv: &[Handle],
+    records: &[Vec<u8>],
+    generation: u32,
+    first_seq: u64,
+    dev: &Deviation,
+) -> Result<Vec<Verdict>> {
     if e.party().n() != 2 {
         return Err(MpcError::Protocol("the response check is two-party"));
     }
@@ -380,7 +500,7 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     let cts: Vec<&[u8]> = parsed.iter().map(|(ct, _)| *ct).collect();
     let rs: Vec<Fe1305> = cts.iter().map(|_| Fe1305::random(&mut e.party().prg)).collect();
     let inputs: Vec<u8> = if me == 1 { rs.iter().flat_map(fe_bits).collect() } else { Vec::new() };
-    let out = e.run(&key_blocks_stage(key_iv, first_seq, &cts), &inputs)?;
+    let out = e.run(&key_blocks_stage(key_iv, generation, first_seq, &cts), &inputs)?;
     let r: Vec<Fe1305> = if me == 0 {
         out.outputs.iter().map(|o| o.as_deref().map(fe_from_bits).ok_or(MpcError::Protocol("the prover's share of r"))).collect::<Result<_>>()?
     } else {
@@ -480,15 +600,17 @@ pub(crate) fn check_with<E: Engine>(e: &mut E, key_iv: &[Handle], records: &[Vec
     let out = e.run(&verdict, &my_inputs)?;
     out.outputs
         .iter()
-        .map(|o| {
+        .zip(&ids)
+        .map(|(o, id)| {
             let v = o.as_ref().ok_or(MpcError::Protocol("a verdict"))?;
-            if v.len() != 25 {
+            let six = is_key_update_size(id);
+            if v.len() != 25 + usize::from(six) {
                 return Err(MpcError::Malformed("a verdict"));
             }
             let pass = v[0] == 1;
             let last = from_bits(&v[1..9])[0];
             let al = from_bits(&v[9..25]);
-            Ok(Verdict { pass, last, alert: [al[0], al[1]] })
+            Ok(Verdict { pass, last, alert: [al[0], al[1]], key_update: six && v[25] == 1 })
         })
         .collect()
 }
@@ -539,10 +661,18 @@ fn record_stage(fixed: &[Handle], kept: &[Vec<Handle>], tags: &[&[u8]], (l1, l2)
     }
 }
 
+/// Whether a record (`17 03 03 ‖ len ‖ ct ‖ tag`) has the six-byte inner plaintext of a
+/// `KeyUpdate`: the records the check asks `resp_key_update` of, and after which a segment ends.
+fn is_key_update_size(record: &[u8]) -> bool {
+    record.len() == 5 + KEY_UPDATE_LEN + 16
+}
+
 /// Steps 7 and 8 in one stage: `Z = Σ μ_i Zs_i` (`resp_fold`) from the kept `ok ‖ Zs` (`oz`, 131
 /// per record), the MAC check (`resp_mac`) on the prover's `Δ` and `K` and the seat's `M` (its
 /// inputs, in that order), and per record (`resp_gate`) `pass = ok ∧ mac` and the gated last and
-/// alert bytes (`kept[i][258..282]`), output to both.
+/// alert bytes (`kept[i][258..282]`), output to both; for a record of six inner-plaintext bytes
+/// (`ids[i]`, the whole record, is 27 bytes) one bit more, `resp_key_update` of `pass` and the
+/// bytes (the first five, `kept[i][282..322]`, then the last), output to both.
 fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_coins): (&[u8; 32], &[u8; 32]), ids: &[&[u8]]) -> Stage {
     let mut b = Builder::new();
     let mut carried = Vec::new();
@@ -552,7 +682,13 @@ fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_
         let w = b.carried(131);
         carried.extend_from_slice(&oz[131 * i..131 * (i + 1)]);
         let la = b.carried(24);
-        carried.extend_from_slice(&kept[i][258..KEPT_PER_RECORD]);
+        carried.extend_from_slice(&kept[i][258..282]);
+        let head = if is_key_update_size(ids[i]) {
+            carried.extend_from_slice(&kept[i][282..KEPT_PER_RECORD]);
+            Some(b.carried(40))
+        } else {
+            None
+        };
         let zi = w[1..].to_vec();
         z = Some(match z {
             None => zi,
@@ -562,7 +698,7 @@ fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_
                 Artifact::RespFold.circuit().instantiate(&mut b, &x)
             }
         });
-        gates.push((w[0], la));
+        gates.push((w[0], la, head));
     }
     let mut x = b.inputs(0, 130);
     x.extend(z.unwrap_or_default());
@@ -571,10 +707,18 @@ fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_
     let mac = Artifact::RespMac.circuit().instantiate(&mut b, &x)[0];
     let outputs = gates
         .into_iter()
-        .map(|(ok, la)| {
+        .map(|(ok, la, head)| {
             let mut x = vec![ok, mac];
-            x.extend(la);
-            Output { bits: Artifact::RespGate.circuit().instantiate(&mut b, &x), to: vec![0, 1] }
+            x.extend_from_slice(&la);
+            let mut bits = Artifact::RespGate.circuit().instantiate(&mut b, &x);
+            if let Some(head) = head {
+                // pass, then the inner plaintext: the five bytes, then the last.
+                let mut y = vec![bits[0]];
+                y.extend(head);
+                y.extend_from_slice(&la[..8]);
+                bits.extend(Artifact::RespKeyUpdate.circuit().instantiate(&mut b, &y));
+            }
+            Output { bits, to: vec![0, 1] }
         })
         .collect();
     Stage {
@@ -619,8 +763,8 @@ pub fn sizing(inner: &[usize]) -> (Vec<Stage>, usize) {
     let coins = prg.seed();
     let mu = mus(&prg.seed(), n);
     let stages = vec![
-        server_keys_stage(&[0; 256]).expect("256 handles"),
-        key_blocks_stage(&[0; 352], 0, &cts),
+        server_keys_stage(&[0; 256], 0).expect("256 handles"),
+        key_blocks_stage(&[0; 352], 0, 0, &cts),
         fixed_stage(&ids),
         record_stage(&vec![0; 780 * n], &kept, &tags, (challenge(&coins, 1), challenge(&coins, 2)), &coins, &ids),
         verdict_stage(&vec![0; 131 * n], &kept, &mu, (&coins, &coins), &ids),
@@ -641,8 +785,12 @@ pub enum Refusal {
     Alert(usize, u8, u8),
     /// Record `.0` has a content type the rule refuses.
     ContentType(usize, u8),
-    /// The policy requires `close_notify` and the stream did not end in one.
+    /// The policy requires `close_notify` and the stream did not end in one (nor at the record
+    /// that crossed the response limit).
     NoCloseNotify,
+    /// Records follow the one that crossed the response limit
+    /// ([`pqtlsn_wire::records::Over::Past`]): the prover reads no further than that record.
+    PastLimit,
 }
 
 /// The prover's commit rule over the checked records: how many to commit (through the first
@@ -650,19 +798,25 @@ pub enum Refusal {
 /// ([`pqtlsn_wire::check::step`]) an application that opens what was committed applies to it:
 /// every committed record passes its tag; each is handshake (22) or application data (23), except
 /// that the last may be `close_notify` (21, a 3-byte inner plaintext with description 0); none is
-/// padded; under `require_close_notify` the last is `close_notify`. A committed record that breaks
-/// it is then the committer's deviation.
-pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_notify: bool) -> std::result::Result<usize, Refusal> {
-    use pqtlsn_wire::check::{refusal, step, ALERT, BAD_TAG, CLOSED, PADDED};
+/// padded; under `require_close_notify` the last is `close_notify`, unless the records cross the
+/// response limit `(max records, max bytes)` at their last record
+/// ([`pqtlsn_wire::records::over_limit`]): the server sent more than the limit and the prover
+/// stopped there, which only the server can cause ([`pqtlsn_wire::check::verdict`]'s `over`).
+/// A committed record that breaks it is then the committer's deviation.
+pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_notify: bool, limit: (u32, u32)) -> std::result::Result<usize, Refusal> {
+    use pqtlsn_wire::check::{refusal, verdict, ALERT, BAD_TAG, CLOSE, CLOSED, PADDED, TAGS};
+    use pqtlsn_wire::records::{over_limit, Over};
     if records.len() != verdicts.len() {
         // A verdict per record, or nothing is known of the ones without.
         return Err(Refusal::BadTag(records.len().min(verdicts.len())));
     }
+    let over = match over_limit(records.iter().map(Vec::len), limit.0, limit.1) {
+        Over::Past => return Err(Refusal::PastLimit),
+        o => matches!(o, Over::Crossed { .. }),
+    };
     let mut rule = 0;
     for (i, (rec, v)) in records.iter().zip(verdicts).enumerate() {
-        // The inner plaintext is the record less its header and tag.
-        let close_notify = v.last == 21 && rec.len() == 5 + 3 + 16 && pqtlsn_wire::check::close_notify(&v.alert);
-        rule = step(rule, u32::try_from(i).unwrap_or(u32::MAX), v.pass, v.last, close_notify);
+        rule = judge(rule, i, rec, v);
         match refusal(rule) {
             0 if rule & CLOSED != 0 => return Ok(i + 1),
             0 => {}
@@ -674,7 +828,8 @@ pub fn commit_rule(records: &[Vec<u8>], verdicts: &[Verdict], require_close_noti
             _ => return Err(Refusal::ContentType(i, v.last)),
         }
     }
-    if require_close_notify {
+    let check = if require_close_notify { TAGS | CLOSE } else { TAGS };
+    if verdict(rule, u32::try_from(records.len()).unwrap_or(u32::MAX), check, over).is_some() {
         return Err(Refusal::NoCloseNotify);
     }
     Ok(records.len())
@@ -767,11 +922,11 @@ mod tests {
             if asym {
                 let mut e = Asym(p, crate::gtp::Gtp::new());
                 let kept = e.run(&st, &mine)?.kept;
-                check_with(&mut e, &kept, records, 0, &dev)
+                check_with(&mut e, &kept, records, 0, 0, &dev)
             } else {
                 let mut e = Auth(p);
                 let kept = e.run(&st, &mine)?.kept;
-                check_with(&mut e, &kept, records, 0, &dev)
+                check_with(&mut e, &kept, records, 0, 0, &dev)
             }
         });
         (res, stats.snapshot().since(&before))
@@ -782,24 +937,52 @@ mod tests {
         (prg.bytes(32).try_into().unwrap(), prg.bytes(12).try_into().unwrap())
     }
 
+    /// No response limit.
+    const NONE: (u32, u32) = (u32::MAX, u32::MAX);
+
+    /// Rows R9 and N6: records that cross the response limit at their last record need no
+    /// `close_notify` under `tags+close`, by the rule the chain applies
+    /// (`pqtlsn_wire::check::verdict`'s `over`); the same records within the limit (the control)
+    /// do; a record after the crossing one is never committed; the exemption is from the close
+    /// alone, not from a tag.
+    #[test]
+    fn the_commit_rule_exempts_a_crossed_limit_from_close() {
+        use pqtlsn_wire::check::{step, verdict, CLOSE, TAGS};
+        let rec = |len: usize| vec![0u8; 5 + len + 16];
+        let ok = |last: u8| Verdict { pass: true, last, alert: [0, 0], key_update: false };
+        let bad = Verdict { pass: false, last: 0, alert: [0, 0], key_update: false };
+        let recs = vec![rec(100), rec(100), rec(100)];
+        let v = [ok(23), ok(23), ok(23)];
+        assert_eq!(commit_rule(&recs, &v, true, NONE), Err(Refusal::NoCloseNotify));
+        assert_eq!(commit_rule(&recs, &v, true, (3, 363)), Err(Refusal::NoCloseNotify), "at the limit exactly: within");
+        assert_eq!(commit_rule(&recs, &v, true, (2, 1000)), Ok(3), "crossed by the record limit");
+        assert_eq!(commit_rule(&recs, &v, true, (10, 362)), Ok(3), "crossed by the byte limit");
+        assert_eq!(commit_rule(&recs, &v, true, (1, 1000)), Err(Refusal::PastLimit));
+        assert_eq!(commit_rule(&recs, &[ok(23), ok(23), bad], true, (2, 1000)), Err(Refusal::BadTag(2)));
+        // The chain's verdict on the same records, with and without `over`.
+        let rule = (0..3).fold(0, |r, i| step(r, i, true, 23, false, false));
+        assert!(verdict(rule, 3, TAGS | CLOSE, false).is_some());
+        assert_eq!(verdict(rule, 3, TAGS | CLOSE, true), None);
+    }
+
     #[test]
     fn the_commit_rule_commits_through_close_notify_and_refuses_what_open_would_fault() {
         let rec = |len: usize| vec![0u8; 5 + len + 16];
-        let ok = |last: u8| Verdict { pass: true, last, alert: [0, 0] };
-        let close = Verdict { pass: true, last: 21, alert: [1, 0] };
+        let ok = |last: u8| Verdict { pass: true, last, alert: [0, 0], key_update: false };
+        let close = Verdict { pass: true, last: 21, alert: [1, 0], key_update: false };
         let recs = vec![rec(201), rec(331), rec(3), rec(40)];
         // Through close_notify; what follows it is not committed.
-        assert_eq!(commit_rule(&recs, &[ok(22), ok(23), close, ok(23)], true), Ok(3));
-        assert_eq!(commit_rule(&recs[..2], &[ok(22), ok(23)], false), Ok(2));
-        assert_eq!(commit_rule(&recs[..2], &[ok(22), ok(23)], true), Err(Refusal::NoCloseNotify));
-        let bad = Verdict { pass: false, last: 0, alert: [0, 0] };
-        assert_eq!(commit_rule(&recs[..3], &[ok(22), bad, close], false), Err(Refusal::BadTag(1)));
-        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(0), close], false), Err(Refusal::Padded(1)));
-        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(24), close], false), Err(Refusal::ContentType(1, 24)));
-        let fatal = Verdict { pass: true, last: 21, alert: [2, 40] };
-        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(23), fatal], false), Err(Refusal::Alert(2, 2, 40)));
+        assert_eq!(commit_rule(&recs, &[ok(22), ok(23), close, ok(23)], true, NONE), Ok(3));
+        assert_eq!(commit_rule(&recs[..2], &[ok(22), ok(23)], false, NONE), Ok(2));
+        assert_eq!(commit_rule(&recs[..2], &[ok(22), ok(23)], true, NONE), Err(Refusal::NoCloseNotify));
+        let bad = Verdict { pass: false, last: 0, alert: [0, 0], key_update: false };
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), bad, close], false, NONE), Err(Refusal::BadTag(1)));
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(0), close], false, NONE), Err(Refusal::Padded(1)));
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(24), close], false, NONE), Err(Refusal::ContentType(1, 24)));
+        let fatal = Verdict { pass: true, last: 21, alert: [2, 40], key_update: false };
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), ok(23), fatal], false, NONE), Err(Refusal::Alert(2, 2, 40)));
         // An alert record of another length: Open's alert reader refuses it.
-        assert_eq!(commit_rule(&recs[..3], &[ok(22), close, close], false), Err(Refusal::Alert(1, 1, 0)));
+        assert_eq!(commit_rule(&recs[..3], &[ok(22), close, close], false, NONE), Err(Refusal::Alert(1, 1, 0)));
     }
 
     /// Audit N27: one `close_notify` predicate (`pqtlsn_wire::check::close_notify`): the commit
@@ -817,7 +1000,8 @@ mod tests {
             let data = k.seal(0, 23, b"x").unwrap().encode();
             let last = k.seal(1, 21, &alert).unwrap().encode();
             let opened = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()]).unwrap();
-            let rule = commit_rule(&[data, last], &[Verdict { pass: true, last: 23, alert: [0, 0] }, Verdict { pass: true, last: 21, alert }], true);
+            let rule =
+                commit_rule(&[data, last], &[Verdict { pass: true, last: 23, alert: [0, 0], key_update: false }, Verdict { pass: true, last: 21, alert, key_update: false }], true, NONE);
             assert_eq!((opened.close_notify, rule.is_ok()), (closes, closes), "{alert:?}");
         }
     }
@@ -832,9 +1016,9 @@ mod tests {
                 assert_eq!(
                     party,
                     &vec![
-                        Verdict { pass: true, last: 22, alert: [0, 0] },
-                        Verdict { pass: true, last: 23, alert: [0, 0] },
-                        Verdict { pass: true, last: 21, alert: [1, 0] },
+                        Verdict { pass: true, last: 22, alert: [0, 0], key_update: false },
+                        Verdict { pass: true, last: 23, alert: [0, 0], key_update: false },
+                        Verdict { pass: true, last: 21, alert: [1, 0], key_update: false },
                     ],
                     "asymmetric={asym}"
                 );
@@ -859,8 +1043,7 @@ mod tests {
             let mine = if p.me() == 0 { bits(&secret) } else { Vec::new() };
             let mut e = Auth(p);
             let sats = e.run(&st, &mine)?.kept;
-            let kiv = e.run(&server_keys_stage(&sats)?, &[])?.kept;
-            check(&mut e, &kiv, &records, 0)
+            check(&mut e, &sats, &records)
         }))
         .unwrap();
         for party in &v {
@@ -878,7 +1061,7 @@ mod tests {
             let (v, _) = run_check(asym, recs.clone(), key, iv, Deviation::default());
             for party in &v {
                 assert!(party[0].pass && party[2].pass, "asymmetric={asym}");
-                assert_eq!(party[1], Verdict { pass: false, last: 0, alert: [0, 0] }, "asymmetric={asym}");
+                assert_eq!(party[1], Verdict { pass: false, last: 0, alert: [0, 0], key_update: false }, "asymmetric={asym}");
             }
             // The tag alone.
             let mut recs = stream(&key, &iv);
@@ -1010,7 +1193,7 @@ mod tests {
             let (v, _) = run_check(asym, recs.clone(), key, iv, known);
             assert_eq!(
                 v[0],
-                vec![Verdict { pass: true, last: 23, alert: [0, 0] }],
+                vec![Verdict { pass: true, last: 23, alert: [0, 0], key_update: false }],
                 "control, asymmetric={asym}: a known rho passes the altered record"
             );
             let (v, _) = run_check(asym, recs, key, iv, dev);
@@ -1053,7 +1236,7 @@ mod tests {
             let (v, _) = run_check(asym, recs.clone(), key, iv, known);
             assert_eq!(
                 v[0],
-                vec![Verdict { pass: true, last: 23, alert: [0, 0] }],
+                vec![Verdict { pass: true, last: 23, alert: [0, 0], key_update: false }],
                 "control, asymmetric={asym}: a known lambda passes the changed tag"
             );
             let (v, _) = run_check(asym, recs, key, iv, dev);
@@ -1191,6 +1374,133 @@ mod tests {
         }
     }
 
+    /// `SATS_(n+1)` from `SATS_n` (RFC 8446 section 7.2).
+    fn next_secret(s: &[u8; 32]) -> [u8; 32] {
+        pqtlsn_crypto::kdf::hkdf_expand_label(pqtlsn_crypto::kdf::HashAlg::Sha256, s, "traffic upd", b"", 32).try_into().unwrap()
+    }
+
+    /// Seal `inner` as record `seq` under the keys RFC 8446 derives from `secret`.
+    fn seal_under(secret: &[u8; 32], seq: u64, inner: &[u8]) -> Vec<u8> {
+        let (key, iv) = tls13::record_keys(tls13::CipherSuite::ChaCha20Poly1305Sha256, secret);
+        seal(&key.try_into().unwrap(), &iv, seq, inner)
+    }
+
+    /// Two parties with `SATS_0` as kept wires (the prover inputs it here; in a session the
+    /// application stage keeps it), the whole-response check ([`check`]) on `records`.
+    fn run_stream(asym: bool, records: &[Vec<u8>], secret: [u8; 32]) -> (Vec<Verdict>, crate::net::Traffic) {
+        let (mut parties, stats) = local_parties(2);
+        if asym {
+            for p in &mut parties {
+                p.pre.delta |= u128::from(p.me() == 0);
+            }
+        }
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        let before = stats.snapshot();
+        let v = all_ok(run_all(&mut parties, |p| {
+            let mut b = Builder::new();
+            let k = b.inputs(0, 256);
+            let st = Stage { id: [8; 32], circuit: b.finish(), carried: vec![], outputs: vec![], keep: k };
+            let mine = if p.me() == 0 { bits(&secret) } else { Vec::new() };
+            if asym {
+                let mut e = Asym(p, crate::gtp::Gtp::new());
+                let sats = e.run(&st, &mine)?.kept;
+                check(&mut e, &sats, records)
+            } else {
+                let mut e = Auth(p);
+                let sats = e.run(&st, &mine)?.kept;
+                check(&mut e, &sats, records)
+            }
+        }))
+        .unwrap();
+        assert_eq!(v[0], v[1], "both parties learn the same verdicts");
+        (v[0].clone(), stats.snapshot().since(&before))
+    }
+
+    /// The test stream around a record in the middle: a ticket and the first piece of an answer
+    /// under `SATS_0` (sequence numbers 0, 1), `middle` (2), then the rest of the answer and
+    /// `close_notify` under `rest` from sequence number `from`.
+    fn around(s0: &[u8; 32], middle: &[u8], rest: &[u8; 32], from: u64) -> Vec<Vec<u8>> {
+        let mut nst = vec![0x04, 0, 0, 0x40];
+        nst.resize(68, 0x41);
+        nst.push(22);
+        let mut a = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".to_vec();
+        a.push(23);
+        vec![seal_under(s0, 0, &nst), seal_under(s0, 1, &a), seal_under(s0, 2, middle), seal_under(rest, from, b"\r\n{}\x17"), seal_under(rest, from + 1, &[1, 0, 21])]
+    }
+
+    /// A server `KeyUpdate` alone in its record, then the rest under `SATS_1` from sequence number 0
+    /// (TLS as specified), with `request_update` 0 and 1: the check opens the update's bit, moves
+    /// to `SATS_1` by the commit rule, and passes every record; the prover commits all five. The
+    /// controls, each the same stream with one thing changed: the rest sealed under `SATS_0`,
+    /// numbered on (the attack of `open.rs`'s module doc), fails after the update and is not
+    /// committed; a "KeyUpdate" with one byte more in its record (seven bytes, so not compared)
+    /// moves nothing, and the rest under `SATS_1` fails; a six-byte record that is not one ends a
+    /// segment, opens a 0 and moves nothing, and the rest under `SATS_0` numbered on passes.
+    /// Both engines.
+    #[test]
+    fn a_server_key_update_alone_in_its_record_moves_the_check_to_the_next_secret() {
+        let s0: [u8; 32] = Prg::new(&[0x4b; 32], 0).bytes(32).try_into().unwrap();
+        let s1 = next_secret(&s0);
+        for asym in [false, true] {
+            for b in [0u8, 1] {
+                let recs = around(&s0, &[24, 0, 0, 1, b, 22], &s1, 0);
+                let (v, _) = run_stream(asym, &recs, s0);
+                assert!(v.iter().all(|x| x.pass), "asymmetric={asym}, b={b}: {v:?}");
+                assert_eq!(v.iter().map(|x| x.key_update).collect::<Vec<_>>(), [false, false, true, false, false], "asymmetric={asym}");
+                assert_eq!(v.iter().map(|x| x.last).collect::<Vec<_>>(), [22, 23, 22, 23, 21]);
+                assert_eq!(commit_rule(&recs, &v, true, NONE), Ok(5), "asymmetric={asym}, b={b}");
+            }
+            let attack = around(&s0, &[24, 0, 0, 1, 0, 22], &s0, 3);
+            let (v, _) = run_stream(asym, &attack, s0);
+            assert!(v[2].key_update && !v[3].pass && !v[4].pass, "asymmetric={asym}: {v:?}");
+            assert_eq!(commit_rule(&attack, &v, true, NONE), Err(Refusal::BadTag(3)));
+            let forged = around(&s0, &[24, 0, 0, 1, 0, 0x41, 22], &s1, 0);
+            let (v, _) = run_stream(asym, &forged, s0);
+            assert!(v[2].pass && !v[2].key_update && !v[3].pass, "asymmetric={asym}: {v:?}");
+            assert_eq!(commit_rule(&forged, &v, true, NONE), Err(Refusal::BadTag(3)));
+            let six = around(&s0, b"hello\x17", &s0, 3);
+            assert_eq!(six[2].len(), 27);
+            let (v, _) = run_stream(asym, &six, s0);
+            assert!(v.iter().all(|x| x.pass && !x.key_update), "asymmetric={asym}: {v:?}");
+            assert_eq!(commit_rule(&six, &v, true, NONE), Ok(5));
+        }
+    }
+
+    /// The emitted `resp_key_update` (theorem `respKeyUpdate_eval`) and the predicate an opening
+    /// application runs (`pqtlsn_wire::check::key_update`) agree: on both `KeyUpdate` records with
+    /// `pass` 1 and 0, on every six-byte inner plaintext one byte value away from either, and on
+    /// random ones.
+    #[test]
+    fn the_emitted_key_update_bit_is_the_rule_s_predicate() {
+        let c = Artifact::RespKeyUpdate.circuit();
+        let eval = |pass: bool, inner: &[u8; 6]| {
+            let mut x = vec![pass];
+            x.extend(inner.iter().flat_map(|b| (0..8).map(move |i| (b >> i) & 1 == 1)));
+            c.eval(&x)[0]
+        };
+        let mut cases: Vec<[u8; 6]> = Vec::new();
+        for b in [0u8, 1] {
+            let ku = [24, 0, 0, 1, b, 22];
+            for at in 0..6 {
+                for v in 0..=255u8 {
+                    let mut x = ku;
+                    x[at] = v;
+                    cases.push(x);
+                }
+            }
+        }
+        let mut prg = Prg::new(&[0x6b; 32], 0);
+        cases.extend((0..4096).map(|_| prg.bytes(6).try_into().unwrap()));
+        let mut ones = 0;
+        for x in &cases {
+            let want = pqtlsn_wire::check::key_update(x);
+            assert_eq!(eval(true, x), want, "{x:?}");
+            assert!(!eval(false, x), "{x:?}");
+            ones += usize::from(want);
+        }
+        assert!(ones >= 2);
+    }
+
     /// `cargo test -p pqtlsn-mpc --lib -- respcheck::tests::rounds_and_bytes --ignored --nocapture`:
     /// the check's rounds and bytes on two in-process parties, every triple and abit made on
     /// demand, for the streams of the study's table (inner plaintext bytes per record), both engines.
@@ -1252,8 +1562,8 @@ mod cost {
             art.circuit().instantiate(&mut b, &x);
             b.finish().ands
         };
-        let key_block = key_blocks_stage(&vec![0; 352], 0, &[&[0u8; 331]]).circuit.ands;
-        let server_keys = server_keys_stage(&vec![0; 256]).unwrap().circuit.ands;
+        let key_block = key_blocks_stage(&vec![0; 352], 0, 0, &[&[0u8; 331]]).circuit.ands;
+        let server_keys = server_keys_stage(&vec![0; 256], 0).unwrap().circuit.ands;
         // resp_record: six shares, r (carried), s, then the tag (constant) and two challenges.
         let record = {
             let mut b = Builder::new();

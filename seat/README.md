@@ -3,7 +3,7 @@
 The two-party notary of `pqtlsn-mpc` (`remote::serve_notary_link`) compiled to `wasm32-unknown-unknown` and run
 in a Web Worker, so that whoever cares about an answer can hold the notary's key share in their own tab: the
 tab checks the server's certificate itself, holds the only notary share, and signs only after its own checks of
-the session pass (under the asymmetric engine, among them the prover's proof). Its ML-DSA-87 and Jorts keys are made in the worker and never stored; they live as long as the worker (the tab), each session endorsing with the next Jorts leaf, so a tab whose hello was refused (its prover busy with another seat) serves again on a new link. The notary releases a seat's share either relayed (after a certificate
+the session pass (under the asymmetric engine, among them the prover's proof). Its ML-DSA-87 and Jorts keys are made in the worker and never stored; they live as long as the worker (the tab), each session endorsing with the next Jorts leaf (the tab's key has height 10, `TAB_HEIGHT`: 1,023 endorsements and a key made in about 0.3 s, where a seat process's height 16 would take about 20 s in a worker before the tab could serve), so a tab whose hello was refused (its prover busy with another seat) serves again on a new link. The notary releases a seat's share either relayed (after a certificate
 naming the response) or deferred (after an application fixed the response, through a policy object the seat is
 given). The files below that run a deferred release (`web/chain.js`, `web/solana.js`, `run-chain.mjs`) serve
 sol-pqtlsn, a separate project built on the notary that shares this repository, whose policy is chain order: the

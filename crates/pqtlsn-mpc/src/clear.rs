@@ -18,8 +18,8 @@ use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
 use pqtlsn_crypto::x25519;
 use pqtlsn_tls::flight::{check_hellos, verify_flight, FlightPolicy};
 use pqtlsn_tls::record::RecordKeys;
+use pqtlsn_tls::request::Request;
 use pqtlsn_tls::wire::{CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE};
-use std::ops::Range;
 use zeroize::Zeroize;
 
 /// The clear engine has no seats and so no session id: its record commitments are under zero.
@@ -49,6 +49,8 @@ pub struct ClearEngine {
     seq: u64,
     /// The request records sent, in order.
     request_records: Vec<Vec<u8>>,
+    /// The list's requests whose records are not made yet.
+    pending: std::collections::VecDeque<Vec<u8>>,
     request_template: [u8; 32],
     /// The application context ([`crate::session::Config::context`]).
     pub context: [u8; 32],
@@ -83,6 +85,7 @@ impl ClearEngine {
             sats: None,
             seq: 0,
             request_records: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             request_template: [0; 32],
             context: [0; 32],
             request_split: RequestSplit::Joint,
@@ -251,18 +254,24 @@ impl HandshakeEngine for ClearEngine {
         Ok(c)
     }
 
-    fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
+    fn encrypt_request(&mut self, requests: &[Request]) -> Result<Vec<Vec<u8>>> {
         let keys = self.client_keys.as_ref().ok_or(MpcError::Protocol("application keys first"))?;
         // The same grammar and the same split as every MPC party, so the clear engine signs the
         // same statement and puts the same plaintext under each key.
-        if self.seq != 0 {
-            return Err(MpcError::Refused("one request per session"));
+        if self.seq != 0 || self.request_template != [0; 32] {
+            return Err(MpcError::Refused("a session encrypts its list of requests once"));
         }
-        let template = pqtlsn_tls::request::redact(plaintext, private);
-        let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
+        let templates: Vec<Request> = requests.iter().map(Request::redacted).collect();
+        let checked = pqtlsn_tls::request::check_requests(&templates, &self.policy.server_name)
             .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
-        self.request_template = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
-        let split = self.request_split.split(&template, private, &checked.classes)?;
+        if requests.len() > 1 && self.request_split != RequestSplit::Joint {
+            return Err(MpcError::Refused("a session of several requests sends each as one joint record"));
+        }
+        self.request_template = pqtlsn_tls::request::list_digest(&templates);
+        self.pending = requests[1..].iter().map(|r| r.text.clone()).collect();
+        let (plaintext, private, checked) = (&requests[0].text, &requests[0].private, &checked[0]);
+        let template = &templates[0].text;
+        let split = self.request_split.split(template, private, &checked.classes)?;
         let ask = self.request_split.ask_server().filter(|_| split < plaintext.len());
         let too_long = |_| MpcError::Protocol("request too long for one record");
         let mut records = Vec::new();
@@ -280,6 +289,16 @@ impl HandshakeEngine for ClearEngine {
         }
         self.request_records.extend(records.iter().cloned());
         Ok(records)
+    }
+
+    fn next_request(&mut self) -> Result<Vec<u8>> {
+        let keys = self.client_keys.as_ref().ok_or(MpcError::Protocol("application keys first"))?;
+        let text = self.pending.pop_front().ok_or(MpcError::Protocol("every request of the list has its record"))?;
+        let record =
+            keys.seal(self.seq, CONTENT_APPLICATION_DATA, &text).map_err(|_| MpcError::Protocol("request too long for one record"))?.encode();
+        self.seq += 1;
+        self.request_records.push(record.clone());
+        Ok(record)
     }
 
     fn client_update_secret(&self) -> Option<Vec<u8>> {

@@ -209,12 +209,19 @@ receipt also carries that request as the seats saw it, the hidden bytes as zeros
 the signed digest, shows it (`asked: GET /path HTTP/1.1`), and frames the response by its method (a `HEAD`
 response ends with its headers).
 `pqtlsn verify receipt.pqtlsn --pin <seat 0 key digest> --pin <seat 1 key digest> ..` (every seat, in seat
-order) checks it, and can re-validate the certificate chain under the verifier's own roots. A deferred
+order) checks it against the keys you trust, and re-validates the certificate chain under the Mozilla roots or your
+own (`--roots`). It fails closed: without `--pin` it refuses; `--unpinned` shows what a receipt claims, its
+signatures checked against only the keys it carries (it prints `unpinned:`, never `valid:`); a chain the roots do
+not validate fails unless `--waive-chain`. `--json` carries the verdict: `verdict.accepted`, `keys`
+(`pinned`/`unpinned`), `pinned_by`, `chain` (`valid`/`waived`), `roots`, `engine`, `peek_resistant`,
+`response_bound`. A deferred
 receipt's statement names no response and no request account (it signs only a hash of its application
 context): `pqtlsn verify` reports such a response unbound and does not open it. `pqtlsn-sol verify RECEIPT
---request <account>` (with its global `--rpc`/`--program`, or a profile) reads that request account, checks that
-it committed this statement and was released, and that the carried records are the buffer it committed, and then
-opens the response.
+--request <account>` (with its global `--rpc`/`--program`, or a profile) reads that request account, pins the seat
+key to the serving seat's link key the request recorded at `Commit` (so a seat that has closed since leaves its
+answers verifiable; a closed request is read from the `pqtlsn/request` event its conclusion or settlement logged),
+checks that it committed this statement and was released, and that the carried records are the buffer it committed, and
+then opens the response.
 
 It attests that a server holding the certified key for that name completed this handshake; that the request
 records are the only ones that can exist under the client key (or, with a key-update split, what the signed
@@ -533,7 +540,7 @@ What sol-pqtlsn borrows:
   ledger-ordered decryption. Ours is that pattern applied to TLS 1.3, with the program checking every
   record's ChaCha20-Poly1305 tag and parsing the response.
 - The seat's on-chain key, Jorts Everyday80, is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023)
-  under a 2^10-leaf Merkle tree, rated at least 80-bit quantum with 160-bit hashes: below the 192- and
+  under a 2^16-leaf Merkle tree (qsag's profile, its tree taller), rated at least 80-bit quantum with 160-bit hashes: below the 192- and
   256-bit sets NIST SP 800-208 approves. The seat persists the leaf index before an endorsement leaves, as SP
   800-208 §8.1 asks; the program also refuses a spent leaf and a key it has seen before.
 - On-chain verification of Intel's attestation chain is Automata's (full DCAP on EVM; a Solana DCAP framework
@@ -556,7 +563,7 @@ rustup toolchain install nightly-2026-06-21
 cargo +nightly-2026-06-21 build --release -p pqtlsn-cli         # target/release/pqtlsn
 target/release/pqtlsn probe www.google.com                       # which groups and suites a server completes
 target/release/pqtlsn notarize https://api.kraken.com/0/public/Time --disclose -o r.pqtlsn   # the notary in this process
-target/release/pqtlsn verify r.pqtlsn --body -                   # what it attests, then the response body
+target/release/pqtlsn verify r.pqtlsn --unpinned --body -        # what it claims (the key is the session's own), then the body
 ```
 
 With the notary in another process, as in "Where the notary sits": `pqtlsn notary serve --ephemeral --listen

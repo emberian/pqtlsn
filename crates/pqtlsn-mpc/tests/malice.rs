@@ -70,7 +70,7 @@ fn crlf_in_a_private_value_is_refused_asymmetric() {
 #[test]
 fn the_statement_names_the_request_template_and_the_context() {
     use pqtlsn_mpc::quorum::SignedMessage;
-    use pqtlsn_tls::request::{check_template, ByteClass};
+    use pqtlsn_tls::request::{check_templates, ByteClass};
     let _g = serial();
     let (pki, policy) = test_pki();
     let mut c = cfg(Engine::Asymmetric);
@@ -80,7 +80,8 @@ fn the_statement_names_the_request_template_and_the_context() {
     let n = r.unwrap();
     let signed = SignedMessage::parse(&n.release.signed_message).unwrap().statement;
     assert_eq!(signed.context, [0x3c; 32]);
-    let (checked, digest) = check_template(&n.request_template, "notary.test").unwrap();
+    let (_, checked, digest) = check_templates(&n.request_template, "notary.test").unwrap();
+    let checked = &checked[0];
     assert_eq!(signed.request_template, digest);
     // The template shows the request with the token's bytes as a printable-ASCII hole.
     assert_eq!(checked.target, "/v1/models");

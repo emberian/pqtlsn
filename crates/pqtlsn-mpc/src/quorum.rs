@@ -130,7 +130,8 @@ pub enum Part {
         /// When the seats release, with the commitment that names: the [`response_commitment`]
         /// of the response records each seat holds, fixed before anyone can decrypt them
         /// (relayed), or the [`pad_commitment`] of the prover's pad and salt, output by the
-        /// application stage (deferred: the response commitment is the application's).
+        /// application stage (deferred: the response commitment is the application's), or the
+        /// commitment to the seat's masked secret (sealed: the prover never posts its pad).
         release: wire::Release,
     },
     /// Kind 3, a partitioned resumption ([`crate::resumption`]): the seat never holds the
@@ -149,6 +150,7 @@ impl Statement {
         match &self.part {
             Part::Shared { release: wire::Release::Relayed { .. }, .. } => Kind::SharedRelayed,
             Part::Shared { release: wire::Release::Deferred { .. }, .. } => Kind::SharedDeferred,
+            Part::Shared { release: wire::Release::Sealed { .. }, .. } => Kind::SharedSealed,
             Part::Resumed { .. } => Kind::Resumed,
         }
     }
@@ -167,6 +169,15 @@ impl Statement {
     pub const fn pad_commit(&self) -> Option<[u8; 32]> {
         match &self.part {
             Part::Shared { release: wire::Release::Deferred { pad_commit }, .. } => Some(*pad_commit),
+            _ => None,
+        }
+    }
+
+    /// The masked-secret commitment the statement names: kind 4.
+    #[must_use]
+    pub const fn masked_commit(&self) -> Option<[u8; 32]> {
+        match &self.part {
+            Part::Shared { release: wire::Release::Sealed { masked_commit }, .. } => Some(*masked_commit),
             _ => None,
         }
     }
@@ -545,6 +556,7 @@ impl SessionParty {
                     table::Release::Relayed => wire::Release::Relayed { resp_commit: self.resp_commit? },
                     // The response is the application's to commit; the seat has seen it end.
                     table::Release::Deferred => self.resp_commit.and(self.pad_commitment).map(|pad_commit| wire::Release::Deferred { pad_commit })?,
+                    table::Release::Sealed => self.resp_commit.and(self.masked_commitment).map(|masked_commit| wire::Release::Sealed { masked_commit })?,
                 },
             }
         };
@@ -609,11 +621,15 @@ impl SessionParty {
             // the prover fixes the commitment with that endorsement; the seat waits for it before
             // it opens anything, signs or releases. A seat that does not accept the statement ends
             // the session instead, so no commitment is made without its endorsement.
-            if cfg.release == table::Release::Deferred {
+            if cfg.release.deferred() {
                 let records = self.deferred_response.as_ref().ok_or(MpcError::Protocol("the response is not committed"))?;
                 let prover = self.prover.clone().ok_or(MpcError::Refused(crate::release::NOT_SERVED.why))?;
                 let pad = self.sats_pad.as_deref().ok_or(MpcError::Protocol("no pad"))?;
-                let salt = self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?;
+                // Under sealed release there is no salt: the statement commits to the masked secret.
+                let salt = match cfg.release {
+                    table::Release::Sealed => None,
+                    _ => Some(self.pad_salt.ok_or(MpcError::Protocol("no pad commitment"))?),
+                };
                 // The records it will commit, for the seat to endorse by their commitment: the
                 // seat holds them already under the response check, and checks they are the ones
                 // the commit rule admitted.
@@ -628,7 +644,7 @@ impl SessionParty {
                 if endorsement.len() > crate::release::MAX_ENDORSEMENT {
                     return Err(MpcError::Malformed("endorsement"));
                 }
-                prover.commit(&message, &endorsement, records, pad, &salt)?;
+                prover.commit(&message, &endorsement, records, pad, salt.as_ref())?;
             }
             // Asymmetric engine: the seat opens its inputs only for a statement it accepts, and
             // signs only after the proof of every garbled stage verifies.
@@ -753,16 +769,17 @@ impl SessionParty {
                 && self.sats_share.is_some()
                 && self.party.fault != Fault::RefuseToSign
                 || self.party.fault == Fault::Collude && self.sats_share.is_some();
-            // Deferred release: the request is one joint record (nothing for the prover to
-            // withhold), or a prover-held tail, which `Config::check` admits and the signed split
-            // byte names (the prover can then withhold a suffix of the records, as with any
-            // split).
+            // Deferred release: one joint record per request of the list whose digest the seat
+            // bound (the prover can send the server a prefix of them: the chain cannot tell that
+            // from a server that closed early, and pays nobody for it), or a prover-held tail,
+            // which `Config::check` admits and the signed split byte names (the prover can then
+            // withhold a suffix of the records, as with any split).
             let request_shape = match cfg.request_split {
-                RequestSplit::Joint => self.request_records.len() == 1,
+                RequestSplit::Joint => self.request_count.is_some_and(|n| self.request_records.len() == n),
                 RequestSplit::ProverTail { .. } => !self.request_records.is_empty(),
                 RequestSplit::KeyUpdate { .. } => false,
             };
-            let deferred = cfg.release == table::Release::Deferred;
+            let deferred = cfg.release.deferred();
             // Deferred release: the seat endorses the statement, then the application fixes the
             // commitment to the response for it before anything is opened or signed. A statement
             // the seat does not accept, or a refusal of the application, ends the session with its
@@ -771,7 +788,7 @@ impl SessionParty {
             // seat's signature is lost by it.
             if deferred {
                 if !request_shape {
-                    return Err(MpcError::Refused("a deferred session sends one request record or a prover-held tail"));
+                    return Err(MpcError::Refused("a deferred session sends one record per request of its list, or a prover-held tail"));
                 }
                 if !acceptable {
                     return Err(MpcError::Refused("the seat does not accept the proposed statement"));
@@ -1029,6 +1046,7 @@ mod tests {
             p.share_commitments = Some(coms.clone());
             p.request_records = vec![rec(9, 40)];
             p.request_template = Some(TPL);
+            p.request_count = Some(1);
             p.hello_hash = Some(vec![2; 32]);
             p.handshake_hash = Some(vec![3; 32]);
             p.handshake_secrets = Some(crate::session::HandshakeSecrets { client: vec![4; 32], server: vec![5; 32] });
@@ -1049,7 +1067,7 @@ mod tests {
             seat_keys: seat_keys_digest(&p.roster[1..]),
             ..statement_with(p.sats_commitment.unwrap(), resp, p.request_commit().unwrap())
         };
-        if p.cfg.release == table::Release::Deferred {
+        if p.cfg.release.deferred() {
             st = with_release(&st, wire::Release::Deferred { pad_commit: p.pad_commitment.unwrap() });
         }
         st
@@ -1216,19 +1234,19 @@ mod tests {
         // P6: a commitment the seat did not endorse is refused: none at all, one for another
         // statement, or a statement no session produced with an endorsement of another.
         let unendorsed = MpcError::Refused("the statement is not endorsed by the seat");
-        assert_eq!(fresh.prover().commit(&m2, &[], &[rec(0, 40)], &pad, &salt).err(), Some(unendorsed.clone()));
+        assert_eq!(fresh.prover().commit(&m2, &[], &[rec(0, 40)], &pad, Some(&salt)).err(), Some(unendorsed.clone()));
         let mut forged = endorsed.clone();
         forged[0] ^= 1;
-        assert_eq!(fresh.prover().commit(&m2, &forged, &[rec(0, 40)], &pad, &salt).err(), Some(unendorsed.clone()));
+        assert_eq!(fresh.prover().commit(&m2, &forged, &[rec(0, 40)], &pad, Some(&salt)).err(), Some(unendorsed.clone()));
         let fabricated = message_of(&s2, &Statement { time_unix: st2.time_unix + 1, ..st2.clone() });
-        assert_eq!(fresh.prover().commit(&fabricated, &endorsed, &[rec(0, 40)], &pad, &salt).err(), Some(unendorsed));
+        assert_eq!(fresh.prover().commit(&fabricated, &endorsed, &[rec(0, 40)], &pad, Some(&salt)).err(), Some(unendorsed));
         assert_eq!(fresh.entry(&ACCT).unwrap().commitment, None, "nothing committed without the endorsement");
-        fresh.prover().commit(&m2, &endorsed, &[rec(0, 40)], &pad, &salt).unwrap();
+        fresh.prover().commit(&m2, &endorsed, &[rec(0, 40)], &pad, Some(&salt)).unwrap();
         // A retry of the same commit succeeds; other records than the ones the seat endorsed are
         // not endorsed (the endorsement names their commitment), and the first commitment stays.
-        fresh.prover().commit(&m2, &endorsed, &[rec(0, 40)], &pad, &salt).unwrap();
+        fresh.prover().commit(&m2, &endorsed, &[rec(0, 40)], &pad, Some(&salt)).unwrap();
         assert_eq!(
-            fresh.prover().commit(&m2, &endorsed, &[rec(0, 41)], &pad, &salt).err(),
+            fresh.prover().commit(&m2, &endorsed, &[rec(0, 41)], &pad, Some(&salt)).err(),
             Some(MpcError::Refused("the statement is not endorsed by the seat"))
         );
         assert_eq!(fresh.entry(&ACCT).unwrap().commitment.unwrap().1, vec![rec(0, 40)]);
@@ -1245,7 +1263,7 @@ mod tests {
         assert_eq!(fresh.entry(&ACCT).unwrap().release, Some(vec![2; 32]));
         // The prover cannot commit another statement over the context's commitment, and a session
         // for it gets nothing.
-        assert!(fresh.prover().commit(&other, &endorsed, &[rec(0, 40)], &pad, &salt).is_err());
+        assert!(fresh.prover().commit(&other, &endorsed, &[rec(0, 40)], &pad, Some(&salt)).is_err());
         let (mut s3, _) = synthetic_deferred(&ledger);
         assert!(s3.commit_and_release(&statement(&s3, RESP)).is_err());
         assert!(s3.parties[1..].iter().all(|p| !p.released && p.signed_statement.is_none()));
@@ -1259,13 +1277,13 @@ mod tests {
             fn admission(&self, _: &Config, _: &[u8; 32]) -> Result<Vec<u8>> {
                 Ok(Vec::new())
             }
-            fn request(&self, _: &Config, _: &[u8; 32]) -> Result<()> {
+            fn request(&self, _: &Config, _: &[u8; 32], _: usize) -> Result<()> {
                 Ok(())
             }
             fn response_admissible(&self, _: &[Vec<u8>]) -> bool {
                 true
             }
-            fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: &[u8; 32]) -> Result<()> {
+            fn commit(&self, _: &[u8], _: &[u8], _: &[Vec<u8>], _: &[u8], _: Option<&[u8; 32]>) -> Result<()> {
                 Ok(())
             }
             fn verdicts(&self) -> &'static [crate::release::Verdict] {
@@ -1285,7 +1303,7 @@ mod tests {
 
     /// A3: under deferred release a seat signs only a session that sent exactly one request record.
     #[test]
-    fn deferred_release_needs_exactly_one_request_record() {
+    fn deferred_release_needs_exactly_one_request_record_per_request() {
         let ledger = new_ledger();
         let (mut s, _) = synthetic_deferred(&ledger);
         for p in &mut s.parties {

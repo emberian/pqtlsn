@@ -23,9 +23,9 @@
 //    "Release earlier sessions") releases, from the journals of earlier tabs' seats, every
 //    authenticated-engine session whose request holds that commitment or may still before its
 //    commit-by slot, signed by the key chosen here (anyone may pay for a release).
-// 4. "Close seat": the owner closes it when it chooses; a 40-byte tombstone stays (the address is
-//    never reused), the rest of the rent comes back. A request it serves afterwards is never
-//    released and expires; releases made before still settle to the owner.
+// 4. "Close seat": the owner closes it when it chooses; the account closes and its whole rent
+//    comes back (the address is never a seat again: the key's record stays). A request it serves
+//    afterwards is never released and expires; releases made before still settle to the owner.
 //
 // Query parameters prefill the form: cluster=devnet|mainnet|localnet|custom, rpc= (repeatable; on
 // devnet and mainnet only, whose genesis hash the endpoints must serve), min_seat_fee=, min_seat_fee_checked=, min_seat_fee_per_kb=,
@@ -42,7 +42,7 @@
 import { CLUSTERS as NAMED } from "./explorer/clusters.js";
 import { b58encode, hex, unhex } from "./explorer/codec.js";
 import * as sol from "./solana.js";
-import { releaseAndOpen, releaseAlone, RELEASE_PRIORITY_FEE, CU_LIMIT } from "./release.js";
+import { releaseAndOpen, releaseAlone, RELEASE_PRIORITY_FEE } from "./release.js";
 import { fragmentLink } from "./wss.js";
 
 /** How the tab reaches the prover, as the seat's holder was given it: the prover's link, its
@@ -77,7 +77,7 @@ export const CLUSTERS = {
  *  request_head and request_consts; explorer/test/sources.test.mjs checks): its magic, its state
  *  (OPEN is 0), its deadline slot (u64 LE), its listed seats (MAX_SEATS addresses, then zeros), the
  *  engines it allows (`authenticatedOnly`) and the seats struck from it (bit i: SEATS[i]). */
-export const REQUEST = { magic: "PQSLREQD", state: 8, open: 0, deadline: 448, seats: 770, maxSeats: 4, engines: 1078, authenticatedOnly: 1, struck: 1079 };
+export const REQUEST = { magic: "PQSLREQF", state: 8, open: 0, deadline: 448, seats: 770, maxSeats: 4, engines: 1078, authenticatedOnly: 1, struck: 1079 };
 
 /** Between dials of a prover's endpoint: its admission takes at most four new connections from one
  *  address in a minute (crates/pqtlsn-transport/src/admission.rs `new_per_source`). */
@@ -155,9 +155,10 @@ export async function serveLoop({ once, work, session, wait, say, stopped = () =
   return { ok: false, error: `${dials} dials and no session released: press Serve again`, last };
 }
 
-/** The seat account's length and its key record's (explorer/layouts.json seat.len and
- *  seat_consts.KEY_LEN; explorer/test/sources.test.mjs checks): the rent a CreateSeat takes. */
-export const SEAT_LEN = 369, KEY_RECORD_LEN = 8;
+/** This tab's seat account's length and its key record's: the rent a CreateSeat takes. The seat's
+ *  is `seat::len` of the tab key's height (`TAB_HEIGHT`, seat/wasm: 10), its fixed part and a
+ *  128-byte leaf bitmap (explorer/test/sources.test.mjs checks both against explorer/layouts.json). */
+export const TAB_HEIGHT = 10, SEAT_LEN = 370, KEY_RECORD_LEN = 8;
 /** A release's transaction: the fee and its priority fee, nothing else (it names the request and
  *  this seat); solana.js counts the priority fee from its compute-budget instructions. */
 const RELEASE_SPEND = { words: "Release: a fee and a priority fee; it pays you any seat fee." };
@@ -357,10 +358,11 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     const now = await sol.slot(url(endpoints()[0]));
     const expiry = now + Number(expiryIn.value);
     const { data, digest } = await seat.createSeatData(s.publicKey, g, expiry);
-    const [address] = await sol.pda([new TextEncoder().encode("seat"), unhex(digest)], program());
+    const [address, bump] = await sol.pda([new TextEncoder().encode("seat"), unhex(digest)], program());
     // The record of the seat's Jorts key (`account::KEY_SEED`): the program accepts a key once.
-    // The data is the tag, the genesis (32), then pk_seed (20) and pk_root (20).
-    const bytes = unhex(data);
+    // The data is the tag, the genesis (32), then pk_seed (20) and pk_root (20); the seat's bump
+    // ends it (`ix::create_seat`).
+    const bytes = new Uint8Array([...unhex(data), bump]);
     const [record] = await sol.pda([new TextEncoder().encode("jorts-key"), bytes.subarray(33, 53), bytes.subarray(53, 73)], program());
     await sendTx("CreateSeat", [{
       program: program(),
@@ -435,7 +437,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     programGuard();
     if ((await signer()).kind === "wallet") {
       await sol.confirmSigning({ txs: [], custom: !isNamed(), words: `Release (and Open) transactions for each request this seat serves, as they come, to ${b58encode(program())} (${isNamed() ? `sol-pqtlsn, ${clusterSel.value}'s, built into this page` : "typed by you, not the project's"}).` },
-        { title: "Your wallet will be asked to sign, as requests come", most: `a fee of 5,000 lamports per signature and a priority fee of at most ${(RELEASE_PRIORITY_FEE * CU_LIMIT / 1e6).toLocaleString("en")} lamports on each; nothing else (a release names the request and this seat, and pays you any seat fee)` });
+        { title: "Your wallet will be asked to sign, as requests come", most: `a fee of 5,000 lamports per signature and a priority fee of at most ${(RELEASE_PRIORITY_FEE * sol.CU_MAX / 1e6).toLocaleString("en")} lamports on each; nothing else (a release names the request and this seat, and pays you any seat fee)` });
     }
     const args = [
       ...endpoints().map((e) => `rpc=${e}`),

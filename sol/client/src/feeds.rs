@@ -155,8 +155,9 @@ impl FeedsIx {
         self.ix(a, vec![ix::RECORD])
     }
 
-    /// `Sponsor` the refreshes of the seats `lists` accepts on `topic` (one slot per listed seat and
-    /// per listed measurement), with `amount` from `funder_token`; refused if the lists are.
+    /// `Sponsor` the refreshes of the seats `lists` accepts on `topic` with `n_slots` slots, each
+    /// held by one machine at a time, the first ones pinned to the listed seats `pinned` (in the
+    /// lists' order), with `amount` from `funder_token`; refused if the lists or the slots are.
     #[allow(clippy::too_many_arguments)]
     pub fn sponsor(
         &self,
@@ -166,16 +167,30 @@ impl FeedsIx {
         id: u64,
         rate: u64,
         cap: u64,
+        n_slots: u8,
+        pinned: &[Address],
         lists: &crate::sentry::Lists,
         amount: u64,
     ) -> crate::profile::Res<Instruction> {
+        let mut pins = 0u8;
+        for p in pinned {
+            let i = lists.seats.iter().position(|s| s == p).ok_or_else(|| format!("a pinned seat {} is not a listed seat", crate::out::b58(p)))?;
+            pins |= 1 << i;
+        }
         let s = self.sponsorship(&topic, &funder, id);
         let mut d = vec![ix::SPONSOR];
         d.extend(id.to_le_bytes());
         d.extend(rate.to_le_bytes());
         d.extend(cap.to_le_bytes());
+        d.extend([n_slots, pins]);
         d.extend(lists.wire()?);
         d.extend(amount.to_le_bytes());
+        if !ix::Sponsor::parse(&d[1..]).is_some_and(|x| x.slots_ok()) {
+            return Err(format!(
+                "the slots are refused: 1 to {} slots, at most one per pinned seat each listed, rate and cap above 0, and with no measurement listed at most the seats listed",
+                pqtlsn_feeds_read::MAX_SLOTS
+            ));
+        }
         let a = vec![ws(funder), w(s), w(self.vault(&s)), w(topic), w(funder_token), r(self.mint), r(crate::TOKEN_2022), r(crate::SYSTEM)];
         Ok(self.ix(a, d))
     }
@@ -300,7 +315,7 @@ impl FeedsIx {
         key_index: u8,
         pubkey: &[u8; jorts::PK_LEN],
         path: &[[u8; 32]; k::DEPTH],
-        sig: &[u8; jorts::SIG_LEN],
+        sig: &[u8; k::SIG_LEN],
         seats: &[Address],
     ) -> Instruction {
         let mut d = vec![ix::POST_SIGNED];

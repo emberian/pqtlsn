@@ -92,7 +92,7 @@ fn a_checked_session_of_the_expected_size_makes_nothing_after_its_preprocessing(
             s.prepare().unwrap();
             let made = |s: &Session| s.parties.iter().map(|p| (p.party.pre.made_triples, p.party.pre.made_abits)).collect::<Vec<_>>();
             let prepared = made(&s);
-            let (r, _) = common::run_shaped(&mut s, pki, ServerFault::None, shape, REQUEST, &[bearer_range()]);
+            let (r, _) = common::run_shaped(&mut s, pki, ServerFault::None, shape, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]);
             let n = r.unwrap_or_else(|e| panic!("{engine:?} expected {expected}: {e:?} {:?}", s.last_errors));
             assert_eq!(n.response_records.len(), 3, "a ticket, the HTTP record, close_notify");
             if expected {
@@ -104,4 +104,252 @@ fn a_checked_session_of_the_expected_size_makes_nothing_after_its_preprocessing(
             }
         }
     }
+}
+
+/// A paced session of `requests` GETs against the kept-alive stand-in (`shape`), `cfg` with its
+/// `requests` set: the session and what the server saw.
+fn batch(
+    cfg: Config,
+    requests: usize,
+    shape: common::server::KeepAlive,
+) -> (pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>, common::server::Seen, Session) {
+    let (pki, policy) = test_pki();
+    let mut s = Session::new(cfg, policy).unwrap();
+    let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::from_millis(200), ..Default::default() };
+    let (r, seen) = common::run_timed(&mut s, pki, ServerFault::None, common::server::Shape::KeepAlive(shape), &common::gets(requests), timing);
+    (r, seen, s)
+}
+
+/// Contract row "honest", the session's part: a list of four requests is four request records at
+/// sequence numbers 0 to 3, one per request, sent on a clock over one kept-alive connection; the
+/// server answers each in three records and closes after the last, whose request says
+/// `Connection: close`; the opened stream splits into four whole answers by the templates' methods,
+/// and the receipt carries the four templates under the list's digest. Under both engines.
+#[test]
+fn a_session_of_four_requests_makes_four_records() {
+    use pqtlsn_mpc::session::Engine;
+    use pqtlsn_tls::http::{completeness_each, Completeness};
+    let _g = serial();
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        (cfg.engine, cfg.requests, cfg.max_request_len) = (engine, 4, 96);
+        let (r, seen, s) = batch(cfg, 4, common::server::KeepAlive::three(600));
+        let n = r.unwrap_or_else(|e| panic!("{engine:?}: {e:?} {:?}", s.last_errors));
+        let list = common::gets(4);
+        assert_eq!(n.request_records.len(), 4, "{engine:?}");
+        assert_eq!((seen.answered, seen.request.clone()), (4, list.iter().flat_map(|r| r.text.clone()).collect::<Vec<u8>>()));
+        assert_eq!(n.response_records.len(), 4 * 3 + 1, "three records an answer, then close_notify");
+        assert!(n.response_close_notify);
+        assert_eq!(completeness_each(&n.response_plaintext, &["GET"; 4]).unwrap(), [Completeness::Complete; 4]);
+        assert_eq!(n.statement.request_template, pqtlsn_tls::request::list_digest(&list));
+        assert_eq!(s.phases.iter().filter(|p| p.name == "request-next").count(), 3);
+        let v = pqtlsn_mpc::Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+        assert_eq!(v.requests.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(), ["/item/0", "/item/1", "/item/2", "/item/3"]);
+        assert_eq!(v.http, Some(vec![Completeness::Complete; 4]));
+        println!("{engine:?}\n{}", s.report());
+    }
+}
+
+/// One measured batch session: `n` GETs answered in `records` records of a `body`-byte body each,
+/// two parties, deferred release with `tags+close` (the configuration of a chain request), the
+/// stand-in server, no pacing (the cost of the computation, not of the clock). Prints the report
+/// and one line of JSON per run.
+fn measure_batch(engine: pqtlsn_mpc::session::Engine, n: usize, records: usize, body: usize) {
+    use pqtlsn_mpc::release::Ledger;
+    use pqtlsn_mpc::session::ResponseCheck;
+    let ledger = Ledger::new(std::time::Duration::from_secs(60));
+    let context = [n as u8 ^ (records as u8) << 6; 32];
+    ledger.open(context);
+    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    cfg.engine = engine;
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.response_check = ResponseCheck::TagsAndClose;
+    cfg.context = context;
+    cfg.requests = n as u8;
+    cfg.max_request_len = 96;
+    let (pki, policy) = test_pki();
+    let mut s = Session::unprepared(cfg, policy).unwrap();
+    s.parties[0].set_deferred_prover(ledger.prover());
+    s.parties[1].set_deferred_seat(ledger.seat());
+    s.prepare().unwrap();
+    let shape = common::server::KeepAlive { records, body, too_many_at: None, close_after: None };
+    let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::ZERO, ..Default::default() };
+    let (r, seen) = common::run_timed(&mut s, pki, ServerFault::None, common::server::Shape::KeepAlive(shape), &common::gets(n), timing);
+    let notarized = r.unwrap_or_else(|e| panic!("{n} x {records}: {e:?} {:?}", s.last_errors));
+    assert_eq!((seen.answered, notarized.response_records.len()), (n, n * records + 1));
+    assert!(ledger.entry(&context).unwrap().commitment.is_some(), "committed");
+    let pre = &s.parties[0].party.pre;
+    let phases: Vec<String> = s
+        .phases
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"phase\":\"{}\",\"wall_ms\":{:.1},\"bytes\":{},\"rounds\":{}}}",
+                p.name,
+                p.wall.as_secs_f64() * 1e3,
+                p.traffic.bytes,
+                p.traffic.rounds
+            )
+        })
+        .collect();
+    let response_bytes: usize = notarized.response_records.iter().map(Vec::len).sum();
+    println!("{}", s.report());
+    println!(
+        "BATCH {{\"engine\":\"{engine:?}\",\"requests\":{n},\"records_per_response\":{records},\"body\":{body},\"response_records\":{},\"response_record_bytes\":{response_bytes},\"made_triples\":{},\"made_abits\":{},\"evaluated_ands\":{},\"phases\":[{}]}}",
+        notarized.response_records.len(),
+        pre.made_triples,
+        pre.made_abits,
+        pre.evaluated_ands,
+        phases.join(",")
+    );
+}
+
+/// Contract section 3: `PQTLSN_BATCH="1x3x1900 4x3x1900 ..."` (requests x records per response x
+/// body bytes), authenticated engine unless `PQTLSN_BATCH_ENGINE=asymmetric`.
+/// `cargo test --release -p pqtlsn-mpc --test two_party -- --ignored batch_cost --nocapture`
+#[test]
+#[ignore = "measurement"]
+fn batch_cost_measurement() {
+    let _g = serial();
+    let engine = match std::env::var("PQTLSN_BATCH_ENGINE").as_deref() {
+        Ok("asymmetric") => pqtlsn_mpc::session::Engine::Asymmetric,
+        _ => pqtlsn_mpc::session::Engine::Authenticated,
+    };
+    let runs = std::env::var("PQTLSN_BATCH").unwrap_or_else(|_| "1x3x1900 4x3x1900 10x3x1900 22x3x1900 4x6x1900 4x3x7600".into());
+    for run in runs.split_whitespace() {
+        let v: Vec<usize> = run.split('x').map(|x| x.parse().unwrap()).collect();
+        measure_batch(engine, v[0], v[1], v[2]);
+    }
+}
+
+/// Contract rows N7 and R9, the session's part: a server that cuts its answers into many small
+/// records crosses a declared record limit; the prover stops reading at the crossing record, keeps
+/// it, the check runs on no more than the limit plus that one record, and the stream commits with
+/// no `close_notify` (`tags+close`), its crossing computed by `pqtlsn_wire::records::over_limit`.
+/// The same with a byte limit. The control: the same server under a limit it stays within
+/// commits every record through `close_notify`. Under both engines.
+#[test]
+fn a_response_in_tiny_records_stops_at_the_record_limit() {
+    use pqtlsn_mpc::release::Ledger;
+    use pqtlsn_mpc::session::{Engine, ResponseCheck};
+    use pqtlsn_wire::records::Over;
+    let _g = serial();
+    // Two answers of 21 records each (a head, then 20 pieces of a 600-byte body), close_notify.
+    let shape = common::server::KeepAlive { records: 21, body: 600, too_many_at: None, close_after: None };
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        // The head record is 117 bytes framed and each piece 52: 400 bytes are crossed by record 6.
+        for (limit, over, kept) in
+            [((43, u32::MAX), Over::Within, 43), ((10, u32::MAX), Over::Crossed { at: 10 }, 11), ((u32::MAX, 400), Over::Crossed { at: 6 }, 7)]
+        {
+            let ledger = Ledger::new(std::time::Duration::from_secs(60));
+            let context = [0x4e; 32];
+            ledger.open(context);
+            let mut cfg = Config::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+            cfg.engine = engine;
+            cfg.release = pqtlsn_wire::table::Release::Deferred;
+            cfg.response_check = ResponseCheck::TagsAndClose;
+            cfg.context = context;
+            (cfg.requests, cfg.max_request_len) = (2, 96);
+            (cfg.max_response_records, cfg.max_response_bytes) = limit;
+            let (pki, policy) = test_pki();
+            let mut s = Session::unprepared(cfg, policy).unwrap();
+            s.parties[0].set_deferred_prover(ledger.prover());
+            s.parties[1].set_deferred_seat(ledger.seat());
+            s.prepare().unwrap();
+            let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::ZERO, ..Default::default() };
+            let (r, _) = common::run_timed(&mut s, pki, ServerFault::None, common::server::Shape::KeepAlive(shape), &common::gets(2), timing);
+            let n = r.unwrap_or_else(|e| panic!("{engine:?} {limit:?}: {e:?} {:?}", s.last_errors));
+            assert_eq!((n.response_over, n.response_records.len()), (over, kept), "{engine:?} {limit:?}");
+            assert_eq!(n.response_close_notify, over == Over::Within, "{engine:?} {limit:?}");
+            let committed = ledger.entry(&context).unwrap().commitment.expect("committed");
+            assert_eq!(committed.1.len(), kept, "{engine:?} {limit:?}: the committed records are the read ones");
+            let lens: Vec<usize> = committed.1.iter().map(Vec::len).collect();
+            assert_eq!(pqtlsn_wire::records::over_limit(lens, limit.0, limit.1), over);
+        }
+    }
+}
+
+/// Contract row P10: a session bound to a list (its digest in the binding) encrypts that list and
+/// no other: the same requests reordered, one repeated in place of another, or one from outside
+/// the list are refused before any request record exists, and the server receives nothing; the
+/// bound list itself (the control) runs. Under both engines.
+#[test]
+fn a_request_outside_the_bound_list_is_refused() {
+    use pqtlsn_mpc::session::{BindAt, Binding, Engine, ResponseCheck};
+    use pqtlsn_tls::flight::FlightPolicy;
+    let _g = serial();
+    let list = common::gets(3);
+    let outside = common::gets(10).pop().unwrap();
+    let cases = [
+        (list.clone(), true),
+        (vec![list[1].clone(), list[0].clone(), list[2].clone()], false),
+        (vec![list[0].clone(), list[0].clone(), list[2].clone()], false),
+        (vec![list[0].clone(), list[1].clone(), outside], false),
+    ];
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        for (case, honest) in &cases {
+            let (pki, policy) = test_pki();
+            let mut cfg = Config::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+            (cfg.engine, cfg.bind, cfg.requests, cfg.max_request_len) = (engine, BindAt::Message, 3, 96);
+            let mut s = Session::unprepared(cfg, FlightPolicy::web(String::new(), 0)).unwrap();
+            s.prepare_ahead().unwrap();
+            let binding = Binding {
+                context: [0x10; 32],
+                template: pqtlsn_tls::request::list_digest(&list),
+                release: pqtlsn_wire::table::Release::Relayed,
+                response_check: ResponseCheck::Off,
+                max_response_records: u32::MAX,
+                max_response_bytes: u32::MAX,
+                server_name: common::HOST.into(),
+            };
+            s.bind(&binding, policy).unwrap();
+            let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::ZERO, ..Default::default() };
+            let shape = common::server::Shape::KeepAlive(common::server::KeepAlive::three(600));
+            let (r, seen) = common::run_timed(&mut s, pki, ServerFault::None, shape, case, timing);
+            if *honest {
+                assert_eq!(r.unwrap_or_else(|e| panic!("{engine:?}: {e:?}")).request_records.len(), 3);
+                continue;
+            }
+            assert_eq!(r.err(), Some(pqtlsn_mpc::MpcError::Refused("the request is not the template the session was bound to")), "{engine:?}");
+            assert!(seen.request.is_empty(), "{engine:?}: the server received no request");
+            assert!(s.phases.iter().all(|p| !p.name.starts_with("request")), "{engine:?}: no record was made");
+        }
+    }
+}
+
+/// The clear engine (the reference the sessions are compared with) sends a list the same way:
+/// request `i` sealed at sequence number `i` under the client key, paced, one answer each; and a
+/// list it was not handed whole cannot be continued past its end.
+#[test]
+fn the_clear_engine_sends_a_list_as_a_session_does() {
+    use pqtlsn_mpc::session::HandshakeEngine;
+    let (pki, policy) = test_pki();
+    let mut e = pqtlsn_mpc::ClearEngine::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy);
+    let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::from_millis(50), ..Default::default() };
+    let shape = common::server::Shape::KeepAlive(common::server::KeepAlive::three(300));
+    let list = common::gets(5);
+    let (r, seen) = common::run_timed(&mut e, pki, ServerFault::None, shape, &list, timing);
+    let n = r.unwrap();
+    assert_eq!((n.request_records.len(), seen.answered), (5, 5));
+    assert_eq!(seen.request, list.iter().flat_map(|r| r.text.clone()).collect::<Vec<u8>>());
+    assert_eq!(n.statement.request_template, pqtlsn_tls::request::list_digest(&list));
+    assert!(e.next_request().is_err(), "no request is left");
+}
+
+/// The driver's end of the read when a server closes early (row N5, the prover's part): the
+/// server answers two of four requests and closes with `close_notify`; the prover reads both
+/// answers and the close, writes nothing more, still makes every record (the seat counts them),
+/// and what it commits is a clean stream of two whole answers.
+#[test]
+fn a_server_that_closes_after_two_of_four_ends_the_read_cleanly() {
+    use pqtlsn_tls::http::{completeness_each, Completeness};
+    let (pki, policy) = test_pki();
+    let mut e = pqtlsn_mpc::ClearEngine::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy);
+    let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::from_millis(100), ..Default::default() };
+    let shape = common::server::Shape::KeepAlive(common::server::KeepAlive { close_after: Some(2), ..common::server::KeepAlive::three(300) });
+    let (r, seen) = common::run_timed(&mut e, pki, ServerFault::None, shape, &common::gets(4), timing);
+    let n = r.unwrap();
+    assert_eq!((n.request_records.len(), seen.answered), (4, 2));
+    assert!(n.response_close_notify);
+    assert_eq!(completeness_each(&n.response_plaintext, &["GET"; 4]).unwrap(), [Completeness::Complete; 2]);
 }

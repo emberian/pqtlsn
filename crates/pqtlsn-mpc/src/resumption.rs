@@ -173,7 +173,7 @@ use pqtlsn_crypto::mlkem::{DecapsKey, ML_KEM_1024, ML_KEM_768};
 use pqtlsn_crypto::rng::Prg;
 use pqtlsn_crypto::tls13::{self, CipherSuite, NamedGroup};
 use pqtlsn_crypto::x25519;
-use pqtlsn_tls::flight::{build_client_hello, check_hellos, verify_flight, FlightPolicy, FlightReader, PskOffer};
+use pqtlsn_tls::flight::{FlightPolicy, PskOffer};
 use pqtlsn_tls::record::{read_record, RecordKeys};
 use pqtlsn_tls::wire::*;
 use std::io::Write;
@@ -634,54 +634,7 @@ const TICKET_RECORDS: usize = 64;
 /// application data to the ticket.
 pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherSuite, policy: &FlightPolicy, prg: &mut Prg) -> Result<Ticket> {
     let alg = suite.hash();
-    let (key, share) = ClientKey::generate(group, prg);
-    let random: [u8; 32] = prg.seed();
-    let sid: [u8; 32] = prg.seed();
-    let ch = build_client_hello(&policy.server_name, group, &share, &random, &sid, &policy.alpn_protocols, &[suite]).map_err(tls)?;
-    let mut out = Vec::new();
-    pqtlsn_tls::record::write_plain_record(&mut out, CONTENT_HANDSHAKE, &ch).map_err(tls)?;
-    wire.send(&out)?;
-    let mut clear = HandshakeReassembler::default();
-    let sh = loop {
-        let r = wire.record()?;
-        match r.header.content_type {
-            CONTENT_HANDSHAKE => {
-                clear.push(&r.payload);
-                if let Some(m) = clear.pop() {
-                    break m;
-                }
-            }
-            CONTENT_CHANGE_CIPHER_SPEC => {}
-            t => return Err(crate::notarize::no_server_hello(t, &r.payload)),
-        }
-    };
-    if clear.buffered_bytes() != 0 {
-        return Err(MpcError::Malformed("plaintext handshake bytes after ServerHello"));
-    }
-    let binding = check_hellos(&ch, &sh, group, &share, &policy.server_name, &[suite]).map_err(tls)?;
-    let ss = key.shared_secret(&binding.server_share)?;
-    let hs = Zeroizing::new(tls13::handshake_secret(alg, &ss));
-    let (chts, shts) = tls13::handshake_traffic_secrets(alg, &hs, &alg.hash(&binding.transcript));
-    let (chts, shts) = (Zeroizing::new(chts), Zeroizing::new(shts));
-    let mut reader = FlightReader::new(suite, &shts);
-    let mut records = Vec::new();
-    while !reader.finished() {
-        let r = wire.record()?;
-        reader.push_record(&r).map_err(tls)?;
-        records.push(r.encode());
-    }
-    let verified = verify_flight(policy, suite, &shts, binding.transcript, &records).map_err(tls)?;
-    let ms = Zeroizing::new(tls13::master_secret(alg, &hs));
-    let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&verified.transcript));
-    let (cats, sats) = (Zeroizing::new(cats), Zeroizing::new(sats));
-    let fin = handshake_message(HS_FINISHED, &tls13::finished_verify_data(alg, &chts, &alg.hash(&verified.transcript)));
-    let mut out = Vec::new();
-    pqtlsn_tls::record::write_plain_record(&mut out, CONTENT_CHANGE_CIPHER_SPEC, &[1]).map_err(tls)?;
-    out.extend(RecordKeys::new(suite, &chts).seal(0, CONTENT_HANDSHAKE, &fin).map_err(tls)?.encode());
-    wire.send(&out)?;
-    let mut transcript = verified.transcript;
-    transcript.extend_from_slice(&fin);
-    let rms = Zeroizing::new(tls13::resumption_master_secret(alg, &ms, &alg.hash(&transcript)));
+    let crate::plain::Established { cats, sats, rms, certificate_chain, trailing_handshake } = crate::plain::handshake(wire, group, suite, policy, prg)?;
     let client = RecordKeys::new(suite, &cats);
     let head = format!("HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", policy.server_name);
     wire.send(&client.seal(0, CONTENT_APPLICATION_DATA, head.as_bytes()).map_err(tls)?.encode())?;
@@ -689,7 +642,7 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
     // answer to the request) is skipped.
     let keys = RecordKeys::new(suite, &sats);
     let mut post = HandshakeReassembler::default();
-    post.push(&verified.trailing_handshake);
+    post.push(&trailing_handshake);
     let mut seq = 0u64;
     let message = loop {
         if let Some(m) = post.pop() {
@@ -718,7 +671,7 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
     let psk = Zeroizing::new(tls13::resumption_psk(alg, &rms, &t.nonce));
     let close = client.seal(1, CONTENT_ALERT, &[1, 0]).map_err(tls)?;
     wire.send(&close.encode())?;
-    let digest = server_key_digest(&verified.certificate_chain).ok_or(MpcError::Refused("the leaf certificate does not parse"))?;
+    let digest = server_key_digest(&certificate_chain).ok_or(MpcError::Refused("the leaf certificate does not parse"))?;
     Ok(Ticket {
         server_name: policy.server_name.clone(),
         group,
@@ -728,7 +681,7 @@ pub fn fetch_ticket(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherS
         lifetime: t.lifetime,
         received,
         psk,
-        certificate_chain: verified.certificate_chain,
+        certificate_chain,
         cert_digest: digest,
     })
 }

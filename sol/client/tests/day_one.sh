@@ -47,13 +47,18 @@ step "(a) notarize a page with the notary in this process, and read it back"
 cat "$W/a.err" "$W/a.out"
 expect "$W/a.err" 'in this process'
 expect "$W/a.out" 'receipt .*r\.pqtlsn'
-"$P" verify "$W/r.pqtlsn" --body - >"$W/a.verify" 2>"$W/a.verify.err" || { cat "$W/a.verify.err" >&2; fail "(a) verify"; }
-cat "$W/a.verify"
-expect "$W/a.verify" '^valid: api\.kraken\.com at '
+# Verification needs a trust policy: no --pin is refused. The notary ran in this process with a key
+# made for the session, so nothing anyone trusts signed the receipt: --unpinned shows what it claims.
+if "$P" verify "$W/r.pqtlsn" >"$W/a.nopin" 2>&1; then fail "(a) a receipt verified with no pin and no --unpinned"; fi
+expect "$W/a.nopin" 'no seat key to verify against'
+"$P" verify "$W/r.pqtlsn" --unpinned --body - >"$W/a.verify" 2>"$W/a.verify.err" || { cat "$W/a.verify.err" >&2; fail "(a) verify"; }
+cat "$W/a.verify.err" "$W/a.verify"
+expect "$W/a.verify" '^unpinned: api\.kraken\.com at .*chain valid under the Mozilla roots$'
+expect "$W/a.verify.err" 'nothing you trust signed this'
 expect "$W/a.verify" '"unixtime":[0-9]+'
 # A tampered receipt is refused, and says so with a non-zero exit.
 python3 -I -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[len(b)//2]^=1; open(sys.argv[2],"wb").write(b)' "$W/r.pqtlsn" "$W/bad.pqtlsn"
-if "$P" verify "$W/bad.pqtlsn" >"$W/a.bad" 2>&1; then fail "(a) a tampered receipt verified"; fi
+if "$P" verify "$W/bad.pqtlsn" --unpinned >"$W/a.bad" 2>&1; then fail "(a) a tampered receipt verified"; fi
 
 step "(b) a local cluster; ask it for a web value; read the answer"
 "$S" local up | tee "$W/b.up"
@@ -74,10 +79,15 @@ expect "$W/b.show" "answer +\"$VALUE\""
 expect "$W/b.show" "^  engines any: .*attempt 0$"
 "$S" --json show "$REQ" >"$W/b.show.json"
 [ "$(field "$W/b.show.json" settled)" = True ] || fail "(b) show --json: not settled"
-# The receipt verifies against the request account the chain holds.
+# The receipt verifies against the request account the chain holds, its seat key pinned to the
+# serving seat's key the request recorded at Commit (not the seat's account, which may close).
 RECEIPT=$(field "$W/b.ask.json" receipt)
-"$S" verify "$RECEIPT" --request "$REQ" --body - | tee "$W/b.verify"
+"$S" verify "$RECEIPT" --request "$REQ" --body - 2>"$W/b.verify.err" | tee "$W/b.verify"
+cat "$W/b.verify.err"
+expect "$W/b.verify.err" "^valid: api\.kraken\.com at .*keys pinned by the key of seat [1-9A-HJ-NP-Za-km-z]{32,44} that the request account recorded\); chain valid under the Mozilla roots; response bound by request $REQ"
 expect "$W/b.verify" '"unixtime":'
+"$S" --json verify "$RECEIPT" --request "$REQ" >"$W/b.verify.json"
+python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["verdict"]; sys.exit(0 if (v["accepted"], v["keys"], v["chain"], v["response_bound"]) == (True, "pinned", "valid", True) else 1)' "$W/b.verify.json" || fail "(b) verify --json: $(cat "$W/b.verify.json")"
 "$S" request close "$REQ" | tee "$W/b.close"
 if "$S" show "$REQ" >"$W/b.gone" 2>&1; then fail "(b) a closed request still shows"; fi
 expect "$W/b.gone" 'no account there'

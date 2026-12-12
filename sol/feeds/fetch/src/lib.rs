@@ -2,21 +2,26 @@
 //! off-chain (`docs/FEEDS.md` §4.1).
 //!
 //! A [`Fetcher`] is configured with one JSON-RPC endpoint or several on distinct hosts, and the
-//! cluster's genesis hash. It checks each endpoint's genesis once, then reads every account with
-//! `getAccountInfo` at the commitment it was made with (`finalized` or `confirmed`: a client's own,
-//! as `pqtlsn-sol feeds read` passes its profile's) from every endpoint and returns it only if all of them return
-//! the same owner and the same bytes (or all say it does not exist). Endpoints a few slots apart
-//! can disagree on an account written in between: the read is retried a few times, then refused.
-//! The caller trusts the RPC provider it names for its view of the chain.
+//! cluster's genesis hash. It reads every account with `getAccountInfo` at the commitment it was
+//! made with (`finalized` or `confirmed`: a client's own, as `pqtlsn-sol feeds read` passes its
+//! profile's) from the endpoints that answer, as `pqtlsn_sol_seat::chain::RpcChain` reads: an
+//! endpoint that is down, slow or failing is skipped, any one that answers suffices, and those that
+//! answer must agree on the owner and the bytes (or all say the account does not exist). Endpoints
+//! a few slots apart can disagree on an account written in between: the read is retried a few
+//! times, then refused. Before an endpoint's first answer is taken it must show (`getGenesisHash`)
+//! that it serves the configured cluster; one that serves another fails the read. The RPC provider
+//! is outside the threat model (`docs/DESIGN.md` §7): the reader trusts the endpoints it names for
+//! its view of the chain, and several are for availability.
 
 use base64::Engine;
 use pqtlsn_feeds_read::Account;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub type Res<T> = Result<T, String>;
 
-/// An account as every endpoint returned it.
+/// An account as the endpoints that answered returned it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetched {
     pub owner: [u8; 32],
@@ -44,10 +49,21 @@ pub fn host(url: &str) -> Option<String> {
 
 pub struct Fetcher {
     endpoints: Vec<String>,
+    genesis: [u8; 32],
+    /// Per endpoint: set once it answered that its cluster's genesis hash is [`Fetcher::genesis`].
+    on_cluster: Vec<OnceLock<()>>,
     commitment: &'static str,
-    /// Attempts per account before a disagreement is final.
+    /// Rounds per account while the endpoints that answer disagree or none answers.
     pub attempts: u32,
     pub pause: Duration,
+}
+
+/// How one endpoint's read failed: skipped, unless it serves another cluster.
+enum Failed {
+    /// Down, slow, an HTTP or JSON-RPC error, an answer that does not parse.
+    Skipped(String),
+    /// Its genesis hash is not the configured one: the caller's to fix, never skipped.
+    AnotherCluster(String),
 }
 
 fn call(url: &str, method: &str, params: Value) -> Res<Value> {
@@ -70,8 +86,9 @@ fn b58_32(s: &str) -> Res<[u8; 32]> {
 }
 
 impl Fetcher {
-    /// One endpoint or several on distinct hosts, each reporting `genesis`, read at `commitment`
-    /// (`finalized` or `confirmed`).
+    /// One endpoint or several on distinct hosts, of the cluster `genesis` names, read at
+    /// `commitment` (`finalized` or `confirmed`). No endpoint is asked anything yet: each shows its
+    /// genesis at its first read.
     pub fn new(endpoints: &[String], genesis: &[u8; 32], commitment: &str) -> Res<Self> {
         let commitment = match commitment {
             "finalized" => "finalized",
@@ -89,13 +106,8 @@ impl Fetcher {
             }
             hosts.push(h);
         }
-        for e in endpoints {
-            let g = call(e, "getGenesisHash", json!([]))?;
-            if b58_32(g.as_str().ok_or("genesis")?)? != *genesis {
-                return Err(format!("{e} reports another cluster's genesis"));
-            }
-        }
-        Ok(Self { endpoints: endpoints.to_vec(), commitment, attempts: 3, pause: Duration::from_millis(800) })
+        let on_cluster = endpoints.iter().map(|_| OnceLock::new()).collect();
+        Ok(Self { endpoints: endpoints.to_vec(), genesis: *genesis, on_cluster, commitment, attempts: 3, pause: Duration::from_millis(800) })
     }
 
     fn one(&self, url: &str, address: &[u8; 32]) -> Res<Option<([u8; 32], Vec<u8>)>> {
@@ -110,33 +122,55 @@ impl Fetcher {
         Ok(Some((owner, data)))
     }
 
-    /// The account at `address` if every endpoint returns the same owner and bytes; `Ok(None)` if
-    /// every endpoint says there is none; `Err` on any disagreement that outlasts the retries.
+    /// `read` of every endpoint that answers it, each once it showed (at its first read) that it
+    /// serves the configured cluster. An endpoint that fails is skipped; none answering is the last
+    /// failure.
+    fn answers<T>(&self, read: impl Fn(&str) -> Res<T>) -> Result<Vec<T>, Failed> {
+        let mut got = Vec::new();
+        let mut last = String::from("no RPC endpoint");
+        for (e, checked) in self.endpoints.iter().zip(&self.on_cluster) {
+            if checked.get().is_none() {
+                match call(e, "getGenesisHash", json!([])).and_then(|g| b58_32(g.as_str().ok_or("genesis")?)) {
+                    Ok(g) if g == self.genesis => {
+                        let _ = checked.set(());
+                    }
+                    Ok(_) => return Err(Failed::AnotherCluster(format!("{e} serves another cluster (its genesis hash is not the one configured)"))),
+                    Err(err) => {
+                        last = err;
+                        continue;
+                    }
+                }
+            }
+            match read(e) {
+                Ok(v) => got.push(v),
+                Err(err) => last = err,
+            }
+        }
+        if got.is_empty() {
+            return Err(Failed::Skipped(last));
+        }
+        Ok(got)
+    }
+
+    /// The account at `address` as the endpoints that answer agree it is; `Ok(None)` if they agree
+    /// there is none. `Err` once every round had none answering or those answering disagreeing (the
+    /// last round's reason), or at once for an endpoint of another cluster.
     pub fn account(&self, address: &[u8; 32]) -> Res<Option<Fetched>> {
         let mut last = String::new();
         for attempt in 0..self.attempts.max(1) {
             if attempt > 0 {
                 std::thread::sleep(self.pause);
             }
-            let mut seen: Option<Option<([u8; 32], Vec<u8>)>> = None;
-            let mut agree = true;
-            for e in &self.endpoints {
-                let got = self.one(e, address)?;
-                match &seen {
-                    None => seen = Some(got),
-                    Some(s) if *s == got => {}
-                    Some(_) => {
-                        agree = false;
-                        last = format!("{e} disagrees with {}", self.endpoints[0]);
-                        break;
-                    }
+            match self.answers(|e| self.one(e, address)) {
+                Ok(mut got) if got.windows(2).all(|w| w[0] == w[1]) => {
+                    return Ok(got.swap_remove(0).map(|(owner, data)| Fetched { owner, address: *address, data }));
                 }
-            }
-            if agree {
-                return Ok(seen.flatten().map(|(owner, data)| Fetched { owner, address: *address, data }));
+                Ok(_) => last = "the endpoints that answer disagree".into(),
+                Err(Failed::Skipped(e)) => last = format!("no endpoint answers: {e}"),
+                Err(Failed::AnotherCluster(e)) => return Err(e),
             }
         }
-        Err(format!("endpoints disagree on {}: {last}", bs58::encode(address).into_string()))
+        Err(format!("{}: {last}", bs58::encode(address).into_string()))
     }
 
     /// [`Fetcher::account`] of each address; absent accounts are left out.
@@ -192,8 +226,14 @@ mod tests {
         port
     }
 
+    /// A port nothing listens on: an endpoint that is down.
+    fn down() -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())
+    }
+
     #[test]
-    fn two_endpoints_that_disagree_on_one_byte_give_no_account() {
+    fn two_endpoints_that_answer_and_disagree_on_one_byte_give_no_account() {
         let g = [7u8; 32];
         let a = endpoint(g, vec![1, 2, 3]);
         let b = endpoint(g, vec![1, 2, 3]);
@@ -203,7 +243,23 @@ mod tests {
         assert_eq!(f.account(&[9; 32]).unwrap().unwrap(), Fetched { owner: [3; 32], address: [9; 32], data: vec![1, 2, 3] });
         let mut f = Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{c}")], &g, "finalized").unwrap();
         f.pause = Duration::from_millis(1);
-        assert!(f.account(&[9; 32]).is_err());
+        assert!(f.account(&[9; 32]).unwrap_err().contains("disagree"));
+    }
+
+    /// The read goes by the endpoints that answer: one down beside one that answers gives the
+    /// account, whichever comes first; with none answering the read fails, naming why.
+    #[test]
+    fn an_endpoint_that_is_down_is_skipped_and_any_one_that_answers_suffices() {
+        let g = [7u8; 32];
+        let a = format!("http://localhost:{}", endpoint(g, vec![1, 2, 3]));
+        for list in [vec![down(), a.clone()], vec![a.clone(), down()]] {
+            let mut f = Fetcher::new(&list, &g, "finalized").expect("an endpoint that is down is not refused when configured");
+            f.pause = Duration::from_millis(1);
+            assert_eq!(f.account(&[9; 32]).unwrap().unwrap().data, vec![1, 2, 3], "{list:?}");
+        }
+        let mut f = Fetcher::new(&[down()], &g, "finalized").unwrap();
+        f.pause = Duration::from_millis(1);
+        assert!(f.account(&[9; 32]).unwrap_err().contains("no endpoint answers"));
     }
 
     #[test]
@@ -211,15 +267,20 @@ mod tests {
         let g = [7u8; 32];
         let a = endpoint(g, vec![1, 2, 3]);
         let b = endpoint(g, vec![]);
-        let other = endpoint([8; 32], vec![]);
+        let other = endpoint([8; 32], vec![1, 2, 3]);
         assert!(Fetcher::new(&[], &g, "finalized").is_err(), "no endpoint");
         assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}")], &g, "processed").is_err(), "a commitment a profile has not");
         let mut one = Fetcher::new(&[format!("http://127.0.0.1:{a}")], &g, "finalized").expect("one endpoint is enough");
         one.pause = Duration::from_millis(1);
         assert_eq!(one.account(&[9; 32]).unwrap().unwrap().data, vec![1, 2, 3]);
-        assert!(Fetcher::new(&[format!("http://127.0.0.1:{other}")], &g, "finalized").is_err(), "one endpoint of another cluster");
         assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://127.0.0.1:{b}")], &g, "finalized").is_err(), "one host");
-        assert!(Fetcher::new(&[format!("http://127.0.0.1:{a}"), format!("http://localhost:{other}")], &g, "finalized").is_err(), "another genesis");
+        // An endpoint of another cluster fails the read, even beside one of the pinned cluster that
+        // answers the same bytes, and is not retried.
+        for list in [vec![format!("http://127.0.0.1:{other}")], vec![format!("http://127.0.0.1:{a}"), format!("http://localhost:{other}")]] {
+            let mut f = Fetcher::new(&list, &g, "finalized").unwrap();
+            f.pause = Duration::from_secs(60);
+            assert!(f.account(&[9; 32]).unwrap_err().contains("another cluster"), "{list:?}");
+        }
         assert_eq!(host("https://user@RPC.Example.com:8899/x?y"), Some("rpc.example.com".into()));
         assert_eq!(host("http://[::1]:80/"), Some("::1".into()));
         assert_eq!(host("ftp://x"), None);

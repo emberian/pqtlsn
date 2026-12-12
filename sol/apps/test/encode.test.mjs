@@ -27,7 +27,7 @@ const F = JSON.parse(readFileSync(join(here, "fixtures.json"), "utf8"));
 const L = JSON.parse(readFileSync(join(site, "sol", "explorer", "layouts.json"), "utf8"));
 const S = JSON.parse(readFileSync(join(site, "sol", "explorer", "layouts-sol.json"), "utf8"));
 const { b58encode, b58decode, hex, unhex, utf8 } = await mod("explorer/codec.js");
-const { pda, ata } = await mod("solana.js");
+const { pda, ata, fitsLegacy, withUnitLimit, CU_MAX } = await mod("solana.js");
 const codec = await mod("explorer/codec.js");
 const lf = await mod("lib/lockfile.js");
 const es = await mod("lib/escrow.js");
@@ -47,8 +47,6 @@ test("a Cargo.lock's closure is read as the Rust client reads it", () => {
   assert.equal(hex(lock.sha256), X.sha256);
   assert.equal(hex(lf.entriesDigest(lock.entries)), X.digest);
   assert.equal(lf.heapLen(lock.entries), X.heap_len);
-  const stride = S.lockfile.entry.len + 32 * X.terms.quorum;
-  assert.equal(S.lockfile.attestation.len + lock.entries.length * stride + lf.heapLen(lock.entries), X.account_len);
   assert.deepEqual(lf.postBatches(lock.entries, 60).map(hex), X.post_batches_60);
   // Without demo's Cargo.toml its dev-dependency `pretty` is an edge like any other, and demo is
   // listed as unread; `pretty` is in the lockfile, so that closure is a different attestation.
@@ -157,13 +155,18 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
   const t = { subject: X.subject, quorum: X.terms.quorum, seats: X.seats, measurements: X.measurements, floors, provers: X.provers, bounty: BigInt(X.terms.bounty), deadlineSlots: BigInt(X.terms.deadline_slots),
     flagBounty: BigInt(X.terms.flag_bounty), watchPool: BigInt(X.terms.watch_pool), watchSlots: BigInt(X.terms.watch_slots), osvSentry: X.osv_sentry };
   assert.deepEqual(asJson(await ix.create(X.payer, X.attestation, X.sentry, t, lock, X.payer)), X.create);
+  assert.equal(lf.accountLen(S, lock, t), X.account_len, "the account the page creates is the Rust client's size, its lists included");
   await assert.rejects(ix.create(X.payer, X.attestation, X.sentry, t, { ...lock, root: "" }, X.payer), /root package/);
   await assert.rejects(ix.create(X.payer, X.attestation, X.sentry, t, { ...lock, root: "r".repeat(65) }, X.payer), /1 to 64 bytes/);
   assert.deepEqual(lf.postBatches(lock.entries, 900).map((b) => asJson(ix.post(X.payer, X.attestation, b))), X.post);
   const payerToken = await ata(X.payer, F.mint);
   assert.equal(b58encode(payerToken), F.ata);
-  // Fill reads the open request itself, and its seat's record under the base program.
-  assert.deepEqual(asJson(await ix.fill(X.attestation, X.sentry, X.fill.keys[2][0], X.seats[0], payerToken, 1)), X.fill);
+  // Fill reads the open request itself, its seat's record under the base program, and the results
+  // account of its list: response 1 of a list of two.
+  const at = { index: 1, digests: [new Uint8Array(32).fill(0x31), new Uint8Array(32).fill(0x32)], results: X.fill.keys[4][0] };
+  assert.deepEqual(asJson(await ix.fill(X.attestation, X.sentry, X.fill.keys[2][0], X.seats[0], payerToken, 1, at)), X.fill);
+  assert.throws(() => lf.atBytes({ ...at, index: 2 }), /index below their count/, "no response past the list");
+  assert.deepEqual([...lf.atBytes({ index: 0, digests: [at.digests[0]] }).subarray(0, 2)], [0, 1], "a single request is response 0 of a list of one");
   assert.deepEqual(asJson(ix.reuse(X.attestation, X.artifact, 1, true)), X.reuse);
   assert.deepEqual(asJson(await ix.sweep(X.payer, X.attestation, X.osv_sentry, X.sweep.keys[3][0], X.seats[0], 0, 2)), X.sweep);
   assert.deepEqual(asJson(await ix.seal(X.payer, X.attestation, payerToken)), X.seal);
@@ -178,12 +181,36 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
   assert.equal(b58encode(art), X.artifact);
 });
 
-test("the lists are refused where the programs refuse them", () => {
+test("the page posts as many entries a transaction as its transactions hold: the sol workspace's closure in a few, by the Rust client's rule", async () => {
+  const X = F.lockfile;
+  const ix = new lf.AttIx({ program: X.program, mint: F.mint, base: X.base, pda });
+  const payer = X.payer;
+  // The page's own transactions are legacy, with the unit limit sendAll sets.
+  const room = lf.postRoom((n) => fitsLegacy(payer, withUnitLimit([ix.post(payer, X.attestation, new Uint8Array(n))], CU_MAX)));
+  assert.equal(room, X.post_room_legacy, "the room the Rust client finds for a legacy transaction");
+  assert.ok(!fitsLegacy(payer, withUnitLimit([ix.post(payer, X.attestation, new Uint8Array(room + 1))], CU_MAX)), "one byte more does not fit");
+  const closure = X.closure.map(([crate, version]) => ({ crate, version, checksum: new Uint8Array(32) }));
+  const batches = lf.postBatches(closure, room);
+  assert.equal(batches.length, X.closure_posts_legacy);
+  assert.ok(batches.length < X.closure_posts_900, `${batches.length} transactions, ${X.closure_posts_900} in 900-B batches`);
+  assert.ok(batches.every((b) => fitsLegacy(payer, withUnitLimit([ix.post(payer, X.attestation, b)], CU_MAX))), "every batch fits");
+});
+
+test("the lists are refused where the programs refuse them, and read back as written", () => {
   const m = "6d".repeat(32);
-  assert.ok(lf.acceptWire({ measurements: [m] }).length > 0, "measurements alone");
-  assert.throws(() => lf.acceptWire({ provers: [F.lockfile.payer] }), /no seat/);
-  assert.throws(() => lf.acceptWire({ measurements: [m, m] }), /twice/);
-  assert.throws(() => lf.acceptWire({ measurements: Array.from({ length: 9 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32)) }), /at most 8/);
+  assert.ok(codec.acceptWire({ measurements: [m] }).length > 0, "measurements alone");
+  assert.throws(() => codec.acceptWire({ provers: [F.lockfile.payer] }), /no seat/);
+  assert.throws(() => codec.acceptWire({ measurements: [m, m] }), /twice/);
+  assert.throws(() => codec.acceptWire({ measurements: Array.from({ length: 9 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32)) }), /at most 8/);
+  const lists = { seats: [F.lockfile.seats[0]], measurements: [m], floors: { maxStatus: 0, minTcbEval: 17, minTcbDate: -5 }, provers: [F.lockfile.payer] };
+  const w = codec.acceptWire(lists);
+  assert.deepEqual(codec.acceptOf(w, { exact: true }), { ...lists, len: w.length });
+  assert.equal(codec.acceptOf(codec.cat(w, Uint8Array.of(0)), { exact: true }), null, "a byte after the lists of an account");
+  assert.equal(codec.acceptOf(codec.cat(w, Uint8Array.of(0))).len, w.length, "the lists at the front of instruction data");
+  assert.equal(codec.acceptOf(w.subarray(0, w.length - 1)), null, "short");
+  const twice = codec.cat(Uint8Array.of(0, 2), unhex(m), unhex(m), new Uint8Array(13), Uint8Array.of(0));
+  assert.equal(codec.acceptOf(twice), null, "an entry twice");
+  assert.equal(codec.acceptOf(codec.cat(Uint8Array.of(0, 0), new Uint8Array(13), Uint8Array.of(0))), null, "no seat and no measurement");
 });
 
 test("an attestation, a flag and an artifact as the programs leave them decode: the seats each entry counted, its OSV reading, the sentry's first and latest readings", async () => {
@@ -205,17 +232,29 @@ test("an attestation, a flag and an artifact as the programs leave them decode: 
   const attested = sr.readingOf(unhex(X.reading_attested), S.sentry);
   assert.deepEqual([listed.seat, listed.prover, listed.attested], [X.seats[0], X.prover, null]);
   assert.deepEqual([attested.seat, attested.attested], [X.attested_seat, { measurement: X.measurements[0], status: 0, tcbEval: 17, tcbDate: 1_700_000_000 }]);
-  // The artifact of the first entry: both readings, the second yanked (its yank slot added).
+  // The artifact of the first entry: both readings, the second yanked and the latest (its slot
+  // added, the yank marked on it).
   const d = unhex(X.artifact_account);
   const art = sr.artifactOf(d, S.sentry);
   assert.deepEqual([art.crate, art.version, art.count, art.alarm, art.yanked], [X.entries[0][0], X.entries[0][1], 2, null, true]);
   assert.deepEqual([art.first.seat, art.latest.seat, art.firstYanked.seat], [X.seats[0], X.attested_seat, X.attested_seat]);
   assert.equal(art.first.checksum, X.entries[0][2]);
-  const K = S.sentry.consts;
-  assert.equal(d.length, K.NAMES + art.crate.length + art.version.length + K.YANK_LEN, "its length says the yank slot exists");
-  assert.equal(sr.artifactOf(d.subarray(0, d.length - K.YANK_LEN), S.sentry).firstYanked, null, "no yank slot, no first yank");
+  const K = S.sentry.consts, A = S.sentry.artifact.fields, at = (n) => A.find((f) => f.name === n).at;
+  assert.equal(d.length, K.NAMES + art.crate.length + art.version.length + K.SLOT_LEN, "the latest's slot, and no copy of the yank");
   assert.equal(sr.artifactOf(d.subarray(0, d.length - 1), S.sentry), null, "a length no artifact has");
-  assert.equal(sr.artifactOf(codec.cat(d, new Uint8Array(K.ALARM_LEN)), S.sentry).alarmA, null, "an alarm slot with no alarm raised is no alarm");
+  assert.equal(sr.artifactOf(codec.cat(d, new Uint8Array(K.ALARM_LEN)), S.sentry), null, "an alarm slot with no alarm raised is no artifact");
+  // Read once: the latest is the first; a yank on the first is that reading.
+  const once = d.slice(0, d.length - K.SLOT_LEN);
+  once[at("LATEST_KEPT")] = 0;
+  once[at("FIRST_YANKED")] = K.YANK_FIRST;
+  const o = sr.artifactOf(once, S.sentry);
+  assert.deepEqual([o.latest, o.firstYanked], [o.first, o.first]);
+  once[at("FIRST_YANKED")] = K.YANK_LATEST;
+  assert.equal(sr.artifactOf(once, S.sentry), null, "a yank marked on a latest slot that is not there");
+  // The sentry's account: its name, keys and lists exactly.
+  const s = sr.sentryOf(unhex(X.sentry_account), S.sentry);
+  assert.deepEqual([s.name, s.source, s.spkis, s.seats, s.measurements], ["crates.io", "crates.io", [X.sentry_spki], X.seats, X.measurements]);
+  assert.equal(sr.sentryOf(codec.cat(unhex(X.sentry_account), Uint8Array.of(0)), S.sentry), null, "a byte after the lists");
 });
 
 test("a crates.io reading's request template is the sentry's", () => {
@@ -235,6 +274,25 @@ test("a URL's port other than 443 is in its template's Host, as pqtlsn notarize 
   for (const bad of ["https://api.example:0/x", "https://api.example:65536/x", "https://api.example:08443/x", "https://api.example:/x", "https://api.example:8a/x"]) assert.throws(() => es.parseUrl(bad), /not a URL port/, bad);
 });
 
+test("an IPv6 literal URL is bracketed in its template's Host and named bare, as pqtlsn notarize does", () => {
+  // crates/pqtlsn-cli/src/notarize.rs an_ipv6_literal_url_is_bracketed_in_the_host_header.
+  const req = (host) => `GET /v1/x HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n`;
+  const text = (url) => new TextDecoder().decode(es.getTemplate(url).text);
+  assert.equal(text("https://[2001:db8::1]/v1/x"), req("[2001:db8::1]"));
+  assert.equal(text("https://[2001:DB8:0:0::1]:8443/v1/x"), req("[2001:db8::1]:8443"));
+  assert.equal(text("https://[::1]:443/v1/x"), req("[::1]"));
+  assert.equal(es.parseUrl("https://[2001:db8::1]:8443/v1/x").host, "2001:db8::1");
+  // Rust's Ipv6Addr spelling: the first longest zero run, a lone zero group kept, IPv4-mapped dotted.
+  for (const [a, want] of [["::", "::"], ["0:0:0:0:0:0:0:1", "::1"], ["1:0:0:2:0:0:0:3", "1:0:0:2::3"], ["1:0:0:2:0:0:3:4", "1::2:0:0:3:4"],
+    ["1:0:2:3:4:5:6:7", "1:0:2:3:4:5:6:7"], ["::ffff:1.2.3.4", "::ffff:1.2.3.4"], ["::FFFF:0102:0304", "::ffff:1.2.3.4"], ["64:ff9b::1.2.3.4", "64:ff9b::102:304"]]) {
+    assert.equal(es.ipv6(a), want, a);
+  }
+  for (const bad of ["https://2001:db8::1/x", "https://[2001:db8::1/x", "https://[2001:db8::1]x/x", "https://[fe80::1%25eth0]/x", "https://[not:an:ip]/x", "https://[]/x", "https://[1::2::3]/x", "https://[1:2:3:4:5:6:7:8:9]/x"]) {
+    assert.throws(() => es.parseUrl(bad), /not a URL host/, bad);
+  }
+  for (const bad of ["https://[::1]:0/x", "https://[::1]:65536/x", "https://[::1]:/x"]) assert.throws(() => es.parseUrl(bad), /not a URL port/, bad);
+});
+
 test("the escrow's Propose, its terms hash and its other instructions are the Rust client's", async () => {
   const X = F.escrow;
   const eix = new es.EscrowIx({ program: X.program, mint: F.mint, pda });
@@ -252,10 +310,11 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   assert.equal(b58encode(bet), X.bet_address);
   assert.equal(b58encode(await eix.vault(bet)), X.vault);
   // The bet the program writes from these terms, read back: its terms hash, recomputed here.
-  const d = new Uint8Array(S.escrow.bet.len);
-  d.set(utf8(S.escrow.bet.magic), 0);
-  d.set(unhex(X.bet_terms), S.escrow.consts.TERMS);
+  const d = unhex(X.bet_account);
   const b = es.decodeBet({ owner: X.program, data: d }, X.program, S);
+  assert.equal(es.decodeBet({ owner: X.program, data: d.subarray(0, d.length - 1) }, X.program, S), null, "a byte short");
+  assert.equal(es.betLen(S, p), d.length, "the page sizes the bet as the program does");
+  assert.equal(es.decodeBet({ owner: X.program, data: codec.cat(d, Uint8Array.of(0)) }, X.program, S), null, "a byte over");
   assert.equal(hex(b.termsHashComputed), X.terms_hash);
   assert.equal(hex(b.topicId), X.topic_id);
   assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
@@ -271,13 +330,17 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   assert.deepEqual(asJson(await eix.settle(X.party_b, bet, aToken[0], bToken[0])), X.settle);
   assert.deepEqual(asJson(await eix.cancel(X.party_b, bet, aToken[0], X.party_a)), X.cancel);
   assert.deepEqual(asJson(await eix.close(X.party_b, bet, aToken[0], X.party_a)), X.close);
+  assert.deepEqual((await eix.settleAndClose(X.party_b, bet, aToken[0], bToken[0], X.party_a)).map(asJson), X.settle_and_close);
 });
 
 test("the escrow page's default fees are the Rust client's, by the stock floors", () => {
   assert.ok(F.pool.default_fees.length > 0);
-  for (const [n, checked, seat, prover] of F.pool.default_fees) {
-    assert.deepEqual(es.defaultFees(L, n, checked), { seat: BigInt(seat), prover: BigInt(prover) }, `${n} B, checked ${checked}`);
+  for (const [n, checked, seat, prover, requests, maxRecords, maxBytes] of F.pool.default_fees) {
+    assert.deepEqual(es.defaultFees(L, n, checked, { requests, maxRecords, maxBytes }), { seat: BigInt(seat), prover: BigInt(prover) }, `${n} B, checked ${checked}, ${requests} requests, limits ${maxRecords} / ${maxBytes}`);
   }
+  // The page's own requests declare no limit: the largest, which the floors price.
+  const [n, checked, seat, prover] = F.pool.default_fees.find(([, , , , r, rec, by]) => r === 1 && rec === 0 && by === 0);
+  assert.deepEqual(es.defaultFees(L, n, checked), { seat: BigInt(seat), prover: BigInt(prover) });
 });
 
 test("a pool request asking a bet's question, and a placeholder seat, are the Rust client's", async () => {
@@ -316,7 +379,7 @@ test("a pool request asking a bet's question, and a placeholder seat, are the Ru
   await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, Array(L.request_consts.MAX_SEATS + 1).fill(0).map((_, i) => new Uint8Array(32).fill(i + 1)), c), /1 to \d+ seats/);
   assert.equal(b58encode(request), X.request);
   assert.equal(b58encode(escrow), X.escrow);
-  const seat = await es.createSeatIx({ L, pda, program: X.program }, b58decode(X.requester), unhex(X.genesis), unhex(X.pk), BigInt(X.expiry), new Uint8Array(32).fill(0x66));
+  const seat = await es.createSeatIx({ L, pda, program: X.program }, b58decode(X.requester), unhex(X.genesis), unhex(X.pk), X.height, BigInt(X.expiry), new Uint8Array(32).fill(0x66));
   assert.deepEqual(asJson(seat.ix), X.create_seat);
   assert.equal(b58encode(seat.seat), X.seat_address);
 });
@@ -343,9 +406,7 @@ test("a key holding '/' or digits is shown as one key, and the page's provers re
   assert.equal(es.nativeQuery(L, noDate), null);
   // A bet asking each of those: Accept is refused, with the reason.
   const bet = (query, queryIndex = 0) => {
-    const d = new Uint8Array(S.escrow.bet.len);
-    d.set(utf8(S.escrow.bet.magic), 0);
-    d.set(unhex(F.escrow.bet_terms), S.escrow.consts.TERMS);
+    const d = unhex(F.escrow.bet_account);
     const f = (n) => S.escrow.bet.fields.find((x) => x.name === n).at;
     d.set(query, f("QUERY"));
     d[f("QUERY_INDEX")] = queryIndex;

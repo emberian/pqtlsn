@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { FAULT, NO_ANSWER, PROGRAM_ERRORS, programErrorWords } from "../words.js";
 import { CLUSTERS } from "../clusters.js";
-import { SEAT_LEN, KEY_RECORD_LEN, REQUEST } from "../../seat/web/chain.js";
+import { SEAT_LEN, TAB_HEIGHT, KEY_RECORD_LEN, REQUEST } from "../../seat/web/chain.js";
+import { seatLen } from "../codec.js";
 import { FILES } from "./serve.mjs";
 
 const root = new URL("../../", import.meta.url);
@@ -95,7 +96,9 @@ test("the page makes only reads: no transaction, signing or key API is reference
 
 test("the seat page's rent figures are the layouts' (a CreateSeat's summary before a wallet signs)", () => {
   const L = JSON.parse(src("explorer/layouts.json"));
-  assert.equal(SEAT_LEN, L.seat.len);
+  assert.equal(SEAT_LEN, seatLen(L, TAB_HEIGHT));
+  const wasm = src("seat/wasm/src/lib.rs");
+  assert.match(wasm, new RegExp(`pub const TAB_HEIGHT: usize = ${TAB_HEIGHT};`), "the tab key's height is the wasm seat's");
   assert.equal(KEY_RECORD_LEN, L.seat_consts.KEY_LEN);
 });
 

@@ -19,6 +19,8 @@
 //! puzzle_bits = 18
 //! [limits.per_prover]
 //! sessions = 20
+//! [limits.prepared]                     # hold sessions prepared before a request (listed provers)
+//! max = 1                               # below max_sessions; each booked for its whole session
 //! ```
 
 use pqtlsn_mpc::daemon::{Admission, DaemonConfig};
@@ -127,6 +129,12 @@ pub struct Limits {
     /// Bytes of relayed response a session may carry (absent: 16 MiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_len: Option<usize>,
+    /// Requests one session may send (absent: 32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<u8>,
+    /// The largest response limit in records a session may declare (absent: no bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_records: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub puzzle_bits: Option<u8>,
     /// Hex SHA3-256 digests of the prover ML-DSA-87 keys served (absent: any).
@@ -272,13 +280,19 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
             }
             Some(pqtlsn_mpc::remote::Prepared {
                 puzzle_bits,
-                ..pqtlsn_mpc::remote::Prepared::new(p.per_key.unwrap_or(1), p.max.unwrap_or(2), Duration::from_secs(p.ttl_s.unwrap_or(600)))
+                ..pqtlsn_mpc::remote::Prepared::new(
+                    p.per_key.unwrap_or(PREPARED_PER_KEY),
+                    p.max.unwrap_or(PREPARED_MAX),
+                    Duration::from_secs(p.ttl_s.unwrap_or(PREPARED_TTL_S)),
+                )
             })
         }
     };
     let limits = NotaryLimits {
         max_request_len: l.max_request_len.unwrap_or(NotaryLimits::default().max_request_len),
         max_response_len: l.max_response_len.unwrap_or(NotaryLimits::default().max_response_len),
+        max_requests: l.max_requests.unwrap_or(NotaryLimits::default().max_requests),
+        max_response_records: l.max_response_records.unwrap_or(NotaryLimits::default().max_response_records),
         per_prover,
         puzzle_bits: l.puzzle_bits.unwrap_or(0),
         prover_tail: l.prover_tail,
@@ -296,7 +310,25 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
         idle: Duration::from_secs(d.idle.unwrap_or(60)),
     };
     let budget = usize::try_from(cfg.memory_budget_mb.unwrap_or(4096)).map_err(|_| bad("memory_budget_mb"))? << 20;
-    let admission = Admission::new(cfg.max_sessions.unwrap_or(4) as usize, budget);
+    let max_sessions = cfg.max_sessions.unwrap_or(4) as usize;
+    if let Some(p) = &limits.prepared {
+        // A prepared session is admitted only while a running one of its size still fits beside
+        // it (`Admission::admit_prepared`): caps that could never allow that refuse here.
+        if p.max >= max_sessions {
+            return Err(bad(&format!("limits.prepared.max {} must be below max_sessions {max_sessions}: prepared sessions never take every place", p.max)));
+        }
+        let largest = largest_prepared(&engines, limits.max_request_len);
+        if budget < 2 * largest {
+            return Err(bad(&format!(
+                "limits.prepared: memory_budget_mb {} holds no prepared session beside a running one ({} MiB each, {} engine, max_request_len {})",
+                budget >> 20,
+                largest >> 20,
+                if engines.contains(&Engine::Authenticated) { "authenticated" } else { "asymmetric" },
+                limits.max_request_len
+            )));
+        }
+    }
+    let admission = Admission::new(max_sessions, budget);
     let quorum =
         cfg.roster_file.as_ref().map(|f| crate::links::read_roster(&at(f).to_string_lossy())).transpose()?.map(pqtlsn_mpc::mesh::QuorumSeat::new);
     if cfg.identity.is_none() && hooks.identity.is_none() {
@@ -318,6 +350,31 @@ pub fn check(cfg: &Config, hooks: &Hooks, files_root: Option<&Path>) -> Result<B
         limits,
         daemon: DaemonConfig { admission, deadlines, quorum },
     })
+}
+
+/// Unbound prepared sessions one prover key may hold by default (`limits.prepared.per_key`).
+pub const PREPARED_PER_KEY: usize = 1;
+/// Unbound prepared sessions a daemon holds in all by default (`limits.prepared.max`): one, which
+/// the default 4 GiB budget holds beside two running sessions (each booked at
+/// `pqtlsn_mpc::daemon::session_memory`, an authenticated checked session about 1.2 GiB).
+pub const PREPARED_MAX: usize = 1;
+/// How long a prepared session may stay unbound by default (`limits.prepared.ttl_s`), seconds.
+pub const PREPARED_TTL_S: u64 = 600;
+
+/// What the daemon books for the largest prepared session a prover may hold: one request of
+/// `max_request_len` bytes under deferred release (its preprocessing includes the response
+/// check's material, as every prepared session's does), on the costlier engine served.
+fn largest_prepared(engines: &[Engine], max_request_len: usize) -> usize {
+    let mut cfg = pqtlsn_mpc::session::Config::new(
+        pqtlsn_crypto::tls13::NamedGroup::MlKem1024,
+        pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256,
+        pqtlsn_mpc::session::Mode::TwoParty,
+    );
+    cfg.engine = if engines.contains(&Engine::Authenticated) { Engine::Authenticated } else { Engine::Asymmetric };
+    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    cfg.bind = pqtlsn_mpc::session::BindAt::Message;
+    cfg.max_request_len = max_request_len;
+    pqtlsn_mpc::daemon::session_memory(&cfg)
 }
 
 /// The notary's key as `identity` names it.
@@ -397,6 +454,26 @@ pub fn run(cfg: &Config, hooks: Hooks) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 1 (warm pool): a daemon that holds prepared sessions must be able to admit one beside a
+    /// running session, in places and in memory; caps that never could are refused when read, and
+    /// the stock caps (one prepared session in a 4 GiB budget of four places) are accepted.
+    #[test]
+    fn prepared_caps_leave_a_place_for_a_running_session() {
+        let cfg = |extra: &str| -> Config {
+            toml::from_str(&format!("listen = \"127.0.0.1:0\"\n{extra}\n[identity]\nseed_file = \"/n.seed\"\n[limits]\nprovers = [\"{}\"]\n[limits.prepared]\n", "00".repeat(32))).unwrap()
+        };
+        let checked = |c: Config| check(&c, &Hooks::default(), None).map(|b| b.limits.prepared.map(|p| (p.per_key, p.max)));
+        assert_eq!(checked(cfg("")), Ok(Some((PREPARED_PER_KEY, PREPARED_MAX))));
+        let mut c = cfg("max_sessions = 2");
+        c.limits.as_mut().unwrap().prepared.as_mut().unwrap().max = Some(2);
+        assert!(checked(c).unwrap_err().contains("must be below max_sessions"));
+        let mut c = cfg("max_sessions = 3");
+        c.limits.as_mut().unwrap().prepared.as_mut().unwrap().max = Some(2);
+        assert_eq!(checked(c), Ok(Some((1, 2))), "the control: two prepared below three places");
+        assert!(checked(cfg("memory_budget_mb = 2000")).unwrap_err().contains("holds no prepared session beside a running one"));
+        assert!(checked(cfg("memory_budget_mb = 2000\nengines = [\"asymmetric\"]")).is_ok(), "two asymmetric sessions fit in 2000 MiB");
+    }
 
     /// Audit N24: `signer_uid` names the owner of the signer's socket, so beside a `seed_file`
     /// (the key in this process) it is refused rather than ignored.

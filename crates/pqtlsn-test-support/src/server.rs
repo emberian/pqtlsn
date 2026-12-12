@@ -1,6 +1,6 @@
 //! A minimal TLS 1.3 server for offline end-to-end tests: one connection, any of the three suites, the
 //! client's single ML-KEM or hybrid key share, an Ed25519 certificate from a test root, and
-//! a fixed HTTP response. Built from the stock (non-MPC) primitives only.
+//! a fixed HTTP response, or one answer per request on a kept-alive connection ([`Shape::KeepAlive`]). Built from the stock (non-MPC) primitives only.
 
 use pqtlsn_crypto::aead;
 use pqtlsn_crypto::rng::Prg;
@@ -97,7 +97,7 @@ pub fn serve_forever_with(
     suite: CipherSuite,
     response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
 ) {
-    serve_each(listener, pki, group, suite, response, true);
+    serve_each(listener, pki, group, suite, response, |http| Shape::Bytes(http));
 }
 
 /// [`serve_forever_with`] by a server that ends its answers with no `close_notify`: it closes the
@@ -109,7 +109,19 @@ pub fn serve_forever_unclosed(
     suite: CipherSuite,
     response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
 ) {
-    serve_each(listener, pki, group, suite, response, false);
+    serve_each(listener, pki, group, suite, response, |http| Shape::Unclosed(http));
+}
+
+/// [`serve_forever_with`] by a server that updates its keys in the middle of each answer
+/// ([`Shape::Updated`], halfway through the HTTP bytes, as TLS specifies).
+pub fn serve_forever_updated(
+    listener: TcpListener,
+    pki: TestPki,
+    group: NamedGroup,
+    suite: CipherSuite,
+    response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
+) {
+    serve_each(listener, pki, group, suite, response, |http| Shape::Updated { http, split: http.len() / 2, stale: false });
 }
 
 fn serve_each(
@@ -118,7 +130,7 @@ fn serve_each(
     group: NamedGroup,
     suite: CipherSuite,
     response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
-    close_notify: bool,
+    shape: for<'a> fn(&'a [u8]) -> Shape<'a>,
 ) {
     let pki = std::sync::Arc::new(pki);
     for conn in listener.incoming() {
@@ -128,8 +140,7 @@ fn serve_each(
             let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
             // The connection's own answer, dropped with it.
             let http = response();
-            let shape = if close_notify { Shape::Bytes(&http) } else { Shape::Unclosed(&http) };
-            let _ = run(&mut s, &pki, group, suite, ServerFault::None, shape, &mut Seen::default());
+            let _ = run(&mut s, &pki, group, suite, ServerFault::None, shape(&http), &mut Seen::default());
         });
     }
 }
@@ -153,6 +164,8 @@ pub struct Seen {
     pub client_updates: usize,
     /// The application data the server sent, in order.
     pub response: Vec<u8>,
+    /// Requests answered ([`Shape::KeepAlive`]: one per whole request read; otherwise one).
+    pub answered: usize,
 }
 
 /// How the server answers a complete request.
@@ -168,6 +181,56 @@ pub enum Shape<'a> {
     Bytes(&'a [u8]),
     /// `NewSessionTicket`, these HTTP bytes in one record, and no `close_notify`.
     Unclosed(&'a [u8]),
+    /// `NewSessionTicket`, the first `split` HTTP bytes in one record, a server `KeyUpdate` alone in
+    /// its record, the rest in one record under the next generation from sequence number 0, then
+    /// `close_notify` under it. With `stale` the rest and the `close_notify` stay under the same
+    /// generation, numbered on (no TLS server does that: the attack a requester's own server could
+    /// run against a response check that moved by a rule the chain did not share).
+    Updated { http: &'a [u8], split: usize, stale: bool },
+    /// No ticket; the connection kept alive across requests, each whole request answered as
+    /// [`KeepAlive`] says, in order, until one says `Connection: close` (then `close_notify`).
+    KeepAlive(KeepAlive),
+}
+
+/// How a server that keeps its connection alive answers each request ([`Shape::KeepAlive`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KeepAlive {
+    /// Records per answer: the head, then the body cut into `records - 1` pieces as even as they
+    /// go (one record: the whole answer).
+    pub records: usize,
+    /// Body bytes of each answer ([`keep_alive_answer`]).
+    pub body: usize,
+    /// Answer this request (counted from 0) with a 429 and no body.
+    pub too_many_at: Option<usize>,
+    /// After this many answers send `close_notify` and close, whatever was asked.
+    pub close_after: Option<usize>,
+}
+
+impl KeepAlive {
+    /// Three records an answer, as crates.io sends its API answers (a head, then the body in two),
+    /// with a body of `body` bytes.
+    #[must_use]
+    pub const fn three(body: usize) -> Self {
+        Self { records: 3, body, too_many_at: None, close_after: None }
+    }
+}
+
+/// The answer to request `i` under `k` (`close`: its request said `Connection: close`): a 200 with
+/// a JSON body of exactly `k.body` bytes (`k.body >= 16`) naming `i`, or the 429.
+#[must_use]
+pub fn keep_alive_answer(k: &KeepAlive, i: usize, close: bool) -> Vec<u8> {
+    let connection = if close { "close" } else { "keep-alive" };
+    if k.too_many_at == Some(i) {
+        return format!("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: {connection}\r\n\r\n").into_bytes();
+    }
+    let mut body = format!("{{\"n\":{i},\"pad\":\"").into_bytes();
+    let fill = k.body - body.len() - 2;
+    body.extend((0..fill).map(|j| b'a' + (j % 26) as u8));
+    body.extend_from_slice(b"\"}");
+    let mut http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", body.len())
+        .into_bytes();
+    http.extend(body);
+    http
 }
 
 /// The body [`Shape::Large`] sends: deterministic JSON of exactly `len` bytes (`len >= 16`).
@@ -258,6 +321,21 @@ pub fn serve_forever(pki: TestPki, group: NamedGroup, suite: CipherSuite) -> u16
         }
     });
     port
+}
+
+/// Serve every connection on `listener` with one PKI, a thread per connection, each answered as
+/// `shape` says (a stand-in server that keeps its connections alive for the requests of a list,
+/// for the probe and the session alike).
+pub fn serve_forever_shaped(listener: TcpListener, pki: TestPki, group: NamedGroup, suite: CipherSuite, shape: Shape<'static>) {
+    let pki = std::sync::Arc::new(pki);
+    for conn in listener.incoming() {
+        let Ok(mut s) = conn else { continue };
+        let pki = pki.clone();
+        std::thread::spawn(move || {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+            let _ = run(&mut s, &pki, group, suite, ServerFault::None, shape, &mut Seen::default());
+        });
+    }
 }
 
 /// [`serve`] with a chosen response [`Shape`].
@@ -416,6 +494,10 @@ fn client_finished(s: &mut TcpStream, suite: CipherSuite, chts: &[u8], transcrip
 /// The request under `cats` (following client `KeyUpdate`s), then the response under `sats` in
 /// `shape`, then `close_notify` (unless the shape is [`Shape::Unclosed`]).
 fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shape: Shape<'_>, seen: &mut Seen) -> std::io::Result<()> {
+    if let Shape::KeepAlive(k) = shape {
+        return keep_alive(s, suite, cats, sats, &k, seen);
+    }
+    seen.answered = 1;
     let alg = suite.hash();
     // The request: application data until a whole HTTP request, following client KeyUpdates
     // (RFC 8446 section 4.6.3: the next record is the first, number 0, of the next generation).
@@ -458,6 +540,17 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
             s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, http))?;
             seen.response = http.to_vec();
         }
+        Shape::Updated { http, split, stale } => {
+            let (a, b) = http.split_at(split.min(http.len()));
+            s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, a))?;
+            if stale {
+                s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &[24, 0, 0, 1, 0]))?;
+            } else {
+                update(s, &mut app_out)?;
+            }
+            s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, b))?;
+            seen.response = http.to_vec();
+        }
         Shape::Large { body, chunk, record } => {
             let mut http = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
             for c in large_body(body).chunks(chunk) {
@@ -475,12 +568,67 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
             }
             seen.response = http;
         }
+        Shape::KeepAlive(_) => unreachable!("answered above"),
     }
     if !matches!(shape, Shape::Unclosed(_)) {
         s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
     }
     s.flush()?;
     Ok(())
+}
+
+/// The length of the whole HTTP/1.1 request at the start of `buf`, if one is there.
+fn request_len(buf: &[u8]) -> Option<usize> {
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+    let cl = head.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+    (buf.len() >= end + 4 + cl).then_some(end + 4 + cl)
+}
+
+/// [`Shape::KeepAlive`]: answer each whole request as it arrives, in order; after the answer to a
+/// request that says `Connection: close`, or after `close_after` answers, `close_notify`, then a
+/// lingering close (stop sending, read the client to its end) so that requests still in flight do
+/// not make the connection reset.
+fn keep_alive(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], k: &KeepAlive, seen: &mut Seen) -> std::io::Result<()> {
+    let mut app_in = Dir::new(suite, cats);
+    let mut app_out = Dir::new(suite, sats);
+    let mut pending = Vec::new();
+    loop {
+        while let Some(n) = request_len(&pending) {
+            let req: Vec<u8> = pending.drain(..n).collect();
+            let close = String::from_utf8_lossy(&req).to_ascii_lowercase().contains("\r\nconnection: close\r\n");
+            let http = keep_alive_answer(k, seen.answered, close);
+            let pieces = k.records.max(1);
+            let head = http.windows(4).position(|w| w == b"\r\n\r\n").map_or(http.len(), |p| p + 4);
+            let (h, body) = http.split_at(head);
+            if pieces == 1 || body.is_empty() {
+                s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, &http))?;
+            } else {
+                s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, h))?;
+                for piece in body.chunks(body.len().div_ceil(pieces - 1)) {
+                    s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, piece))?;
+                }
+            }
+            s.flush()?;
+            seen.response.extend_from_slice(&http);
+            seen.answered += 1;
+            if close || k.close_after == Some(seen.answered) {
+                s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
+                s.flush()?;
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let mut sink = [0u8; 4096];
+                while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+                return Ok(());
+            }
+        }
+        let Ok((_, payload)) = read_record(s) else { return Ok(()) };
+        let Some((ty, content)) = app_in.open(&payload) else { return Ok(()) };
+        if ty != CONTENT_APPLICATION_DATA {
+            return Ok(());
+        }
+        seen.request.extend_from_slice(&content);
+        pending.extend_from_slice(&content);
+    }
 }
 
 /// A deliberate misbehaviour of the resumption server ([`serve_resumption`]).

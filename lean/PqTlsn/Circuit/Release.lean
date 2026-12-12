@@ -18,7 +18,11 @@ prover's pad `P` and salt, and the seats' coefficient strings:
 * `padCommitProg hl`: `Keccak-256("pqtlsn/pad" ‖ P ‖ salt)` (`0x01` padding, as `sol_keccak256`
   computes it). Under chain-ordered release the prover posts `P` and the salt with its response
   commitment and the Solana program checks them against this output, which the seats sign;
-  reconstruction is then the seats' shares combined, XOR `P`. `padCommit_eval`. -/
+  reconstruction is then the seats' shares combined, XOR `P`. `padCommit_eval`.
+* `maskedCommitProg hl`: `Keccak-256("pqtlsn/masked" ‖ M)` of the one seat's release
+  `M = SATS_0 ⊕ P`. Under sealed release it replaces the pad commitment: the prover never posts `P`
+  (it seals it to a recipient), and the Solana program checks the seat's `M` against this output.
+  `maskedCommit_eval`. -/
 
 namespace PqTlsn.Circuit.Release
 
@@ -425,6 +429,62 @@ theorem padCommit_eval (hl : Nat) (hhl : hl ≤ 92) (P salt : List UInt8) (hP : 
   show ((((padCommitP hl).run _).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false)).val w = _
   rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb, List.append_assoc]
   have hl : (keccak256 (padDomain ++ Q)).length = 32 := by simp [keccak256]
+  exact h.2 i (by rw [h.1, hl]; exact hi) b hb
+
+/-! ## The masked-secret commitment (a sealed answer)
+
+Under sealed release the prover never posts its pad: the Solana program cannot open the seat's
+`SATS_0 ⊕ P` against the SATS commitment, and checks it against this commitment instead. With the
+masked secret fixed by it, a pad `P'` makes `masked ⊕ P'` open the SATS commitment only if
+`P' = P`, so the recipient who decrypts the pad needs no pad commitment either. -/
+
+/-- `"pqtlsn/masked"`. -/
+def maskedDomain : List UInt8 := [0x70, 0x71, 0x74, 0x6c, 0x73, 0x6e, 0x2f, 0x6d, 0x61, 0x73, 0x6b, 0x65, 0x64]
+
+/-- The Keccak-256 padding after `"pqtlsn/masked" ‖ M` (`13 + hl` bytes). -/
+def maskedPad (hl : Nat) : List UInt8 := [0x01] ++ List.replicate (134 - (13 + hl)) 0 ++ [0x80]
+
+def maskedCommitP (hl : Nat) : PB (List Byte) := kP (constBytes maskedDomain ++ inBytes 0 hl ++ constBytes (maskedPad hl))
+
+theorem maskedCommitP_sound (hl : Nat) (hhl : hl ≤ 121) (M : List UInt8) (hM : M.length = hl) :
+    PSound (maskedCommitP hl) fun w d => BsDen w (inBytes 0 hl) M → BsDen w d (keccak256 (maskedDomain ++ M)) := by
+  unfold maskedCommitP
+  have hlen : (maskedDomain ++ M).length = 13 + hl := by simp [maskedDomain, hM]; omega
+  refine PSound.mono (kP_sound _ (maskedDomain ++ M) (by omega)) fun w d h hs => h ?_
+  have hblk := ((BsDen.const w maskedDomain).append hs).append (BsDen.const w (maskedPad hl))
+  have e : keccak256Block (maskedDomain ++ M) = maskedDomain ++ M ++ maskedPad hl := by
+    simp [keccak256Block, hlen, maskedPad, List.append_assoc]
+  rw [e]
+  exact hblk
+
+theorem pfresh_maskedCommitP (hl : Nat) : PFresh (maskedCommitP hl) (8 * hl) fun n d => BytesBelow n d :=
+  pfresh_kP (((BytesBelow.const _ _).append (inBytes_below 0 hl _ (by omega))).append (BytesBelow.const _ _))
+
+/-- `8 hl` inputs (the masked secret), 32 output bytes. -/
+def maskedCommitProg (hl : Nat) : Prog := program (8 * hl) (maskedCommitP hl) fun d => d.flatMap fun x => x.toList
+
+theorem maskedCommitProg_wf (hl : Nat) : (maskedCommitProg hl).Wf = true := PFresh.wf (pfresh_maskedCommitP hl) _
+
+/-- **The emitted masked-secret commitment.** For `hl ≤ 121`, evaluating `maskedCommitProg hl` from
+the bits of an `hl`-byte `M` (the one seat's release `SATS_0 ⊕ P`, the output of `maskProg hl` on
+the same wires), output `8 i + b` is bit `b` of byte `i` of `Keccak-256("pqtlsn/masked" ‖ M)`. -/
+theorem maskedCommit_eval (hl : Nat) (hhl : hl ≤ 121) (M : List UInt8) (hM : M.length = hl) :
+    ∀ (i : Nat) (_ : i < 32) (b : Nat) (_ : b < 8),
+      ((maskedCommitProg hl).outputs.getD (8 * i + b) (Lin.const false)).val
+          ((maskedCommitProg hl).eval (bytesInput M)) =
+        ((keccak256 (maskedDomain ++ M)).getD i 0).toBitVec.getLsbD b := by
+  intro i hi b hb
+  let w := (maskedCommitProg hl).eval (bytesInput M)
+  have hin : ∀ t, t < 8 * hl → w t = bytesInput M t :=
+    fun t ht => (maskedCommitProg hl).eval_input (maskedCommitProg_wf hl) _ t ht
+  have hm := inBytes_den w 0 M fun j hj c hc => by
+    rw [hin _ (by omega)]
+    simp only [bytesInput, show (8 * (0 + j) + c) / 8 = j by omega, show (8 * (0 + j) + c) % 8 = c by omega]
+  rw [hM] at hm
+  have h := (maskedCommitP_sound hl hhl M hM).program _ _ w ((maskedCommitProg hl).eval_sat (maskedCommitProg_wf hl) _) hm
+  show ((((maskedCommitP hl).run _).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false)).val w = _
+  rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
+  have hl : (keccak256 (maskedDomain ++ M)).length = 32 := by simp [keccak256]
   exact h.2 i (by rw [h.1, hl]; exact hi) b hb
 
 end PqTlsn.Circuit.Release

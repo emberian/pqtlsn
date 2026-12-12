@@ -39,20 +39,10 @@ fn accepted_under_the_test_root_with_its_claims() {
     let a = run(&spec).unwrap();
     assert_eq!(a.status, pqtlsn_attest::STATUS_UP_TO_DATE);
     assert_eq!((a.evidence, a.algorithm), (1, 1));
-    // The measurement, written out: every launch field but MROWNER.
-    let m = HostSha.hashv(&[
-        b"pqtlsn/measurement/v2",
-        &spec.mrtd,
-        &spec.rtmr[0],
-        &spec.rtmr[1],
-        &spec.rtmr[2],
-        &spec.rtmr3,
-        &spec.mrconfigid,
-        &spec.mrownerconfig,
-        &spec.td_attributes,
-        &spec.xfam,
-    ]);
-    assert_eq!(a.measurement, m);
+    // The two hashes, written out: every launch field but MROWNER, the image's and the platform's.
+    let image = HostSha.hashv(&[b"pqtlsn/image/v3", &spec.rtmr[1], &spec.rtmr[2], &spec.rtmr3, &spec.mrconfigid, &spec.mrownerconfig]);
+    let platform = HostSha.hashv(&[b"pqtlsn/platform/v3", &spec.mrtd, &spec.rtmr[0], &spec.td_attributes, &spec.xfam]);
+    assert_eq!((a.image, a.platform), (image, platform));
     assert_eq!(a.mrowner, [0x77; 48]);
     assert_eq!(a.fmspc, test_pki::FMSPC);
     assert_eq!(a.ppid_hash, HostSha.hashv(&[&[9u8; 16]]));
@@ -103,24 +93,36 @@ fn td_attribute_bits() {
     }
 }
 
-/// Review A8: each host-set field and XFAM changes the measurement; MROWNER does not, and is
-/// reported.
+/// Review A8: each launch field changes the image or the platform, the one it belongs to and not
+/// the other; MROWNER changes neither, and is reported.
 #[test]
-fn host_set_fields_are_in_the_measurement() {
+fn launch_fields_are_in_the_image_or_the_platform() {
     let (_, base) = bound();
-    let m = run(&base).unwrap().measurement;
-    let changed = [
+    let a = run(&base).unwrap();
+    let (image, platform) = (a.image, a.platform);
+    let image_side = [
+        Spec { rtmr: [base.rtmr[0], [0x5a; 48], base.rtmr[2]], ..base.clone() },
+        Spec { rtmr: [base.rtmr[0], base.rtmr[1], [0x5a; 48]], ..base.clone() },
+        Spec { rtmr3: [1; 48], ..base.clone() },
         Spec { mrconfigid: [1; 48], ..base.clone() },
         Spec { mrownerconfig: [1; 48], ..base.clone() },
+    ];
+    for spec in &image_side {
+        let got = run(spec).unwrap();
+        assert!(got.image != image && got.platform == platform, "{spec:?}");
+    }
+    let platform_side = [
+        Spec { mrtd: [0x5a; 48], ..base.clone() },
+        Spec { rtmr: [[0x5a; 48], base.rtmr[1], base.rtmr[2]], ..base.clone() },
         Spec { xfam: [0xe7, 0x02, 0x06, 0, 0, 0, 0, 1], ..base.clone() },
-        Spec { rtmr3: [1; 48], ..base.clone() },
         Spec { td_attributes: [0, 0, 0, 0x50, 0, 0, 0, 0], ..base.clone() },
     ];
-    for spec in &changed {
-        assert_ne!(run(spec).unwrap().measurement, m);
+    for spec in &platform_side {
+        let got = run(spec).unwrap();
+        assert!(got.image == image && got.platform != platform, "{spec:?}");
     }
     let owned = run(&Spec { mrowner: [1; 48], ..base.clone() }).unwrap();
-    assert_eq!(owned.measurement, m);
+    assert_eq!((owned.image, owned.platform), (image, platform));
     assert_eq!(owned.mrowner, [1; 48]);
 }
 

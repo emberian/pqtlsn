@@ -15,6 +15,9 @@
 //!   the block-level keystream and MAC-input helpers the MPC engine uses for blinded request bytes.
 //! * [`field`], [`x25519`], [`wei25519`]: `F_p` for `p = 2^k - c`, X25519, and its short-Weierstrass
 //!   model for the hybrid `X25519MLKEM768` group.
+//! * [`sealed`]: HPKE base mode (X25519, HKDF-SHA256, ChaCha20-Poly1305) to an Ed25519 key's
+//!   Curve25519 form: the box a sealed answer's prover posts its pad in, for the request's
+//!   recipient. It is classical, and nothing the protocol's own security rests on goes through it.
 #![forbid(unsafe_code)]
 
 pub mod aead;
@@ -33,6 +36,7 @@ pub mod ot;
 pub mod platform;
 pub mod poly1305;
 pub mod rng;
+pub mod sealed;
 pub mod sha2;
 pub mod tls13;
 pub mod wei25519;

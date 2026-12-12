@@ -34,8 +34,11 @@ the release order `Deferred` (`pqtlsn_wire::table::Release`, the seam `pqtlsn_mp
 
 - **The shared client.** The ML-KEM key is generated and decapsulated on shares; the handshake and key schedule run
   inside the computation. The seat checks the certificate chain, `CertificateVerify` and `Finished` itself.
-- **The request inside the computation.** The one request record is encrypted jointly, after the seat checks the
-  request against the template the request account names. Bytes marked private are the prover's alone: in a header
+- **The requests inside the computation.** A request lists 1 to 32 requests to one server
+  (`pqtlsn_tls::request::MAX_REQUESTS`); each is one record, encrypted jointly, after the seat checks the list against
+  the template digest the request account names (one request's template digest, or for a list the digest of its
+  requests' digests, `requests_digest`). The prover sends them in order on one connection, one a second
+  (`Timing::request_gap`), the last alone saying `Connection: close`. Bytes marked private are the prover's alone: in a header
   value constrained to printable ASCII, in a body any byte under an exact public `Content-Length`. The record's
   Poly1305 tag leaves the computation only after the request-tag check (§5).
 - **Transcript agreement.** The prover and the seat each input the handshake transcript hash, and the application
@@ -89,8 +92,10 @@ different operators (§7, §9).
 **The seat account.** Its owner creates it (`CreateSeat`, signed by the owner) and closes it whenever it chooses
 (`CloseSeat`). A request served by a closed seat is never released and expires; one the seat released before the
 close settles as usual. Its address is the PDA of the digest of the owner, the genesis, the first key, its first
-expiry and the link key. A closed seat leaves a 40-byte tombstone (its magic and owner), so a pinned address never
-names another key and the owner is still paid for releases made before the close. Later keys come only from the
+expiry and the link key. Closing returns the account's whole rent. A pinned address never names another key: the same
+contents again carry the first key, whose record stays (`KEY_USED`), and other contents give another address. A
+request records its serving seat's owner at `Commit` (`request::SEAT_OWNER`), so the owner is still paid for
+releases made before the close. Later keys come only from the
 seat's own signed rotation (`RotateSeatRoot`, with a leaf no `Commit` took); a key expires at a slot fixed with it,
 and an expired seat is dead. A Jorts key is accepted once in the program's life (a permanent record, `account::key`):
 a seat cannot rotate back to a key it held, nor a second seat take a held key, so no leaf's bitmap bit is ever
@@ -107,7 +112,7 @@ another link key is another seat at another address.
   keys sign over the session id.
 - A seat serves only a request that lists its seat account, whose account names its own link key, beside its Jorts
   key and owner.
-- The Jorts key cannot vouch for a link: every signature spends one of its 1,024 leaves, so it signs endorsements
+- The Jorts key cannot vouch for a link: every signature spends one of its leaves, so it signs endorsements
   and its own rotation, nothing per link key. The owner's signature on `CreateSeat` names the link key instead, once.
 - TCP, WebTransport, `wss://` and the relay, and the registration strings and page fragments that carry their
   addresses, certificate hashes and tickets, are carriers. None is trusted for who the far end is; each can still
@@ -132,19 +137,20 @@ another link key is another seat at another address.
   of its key, and without it the prover says so and runs with whoever answers.
 
 **Mode A (`MODE_SELF`): the requester is its own prover.** Only the requester commits it, and it has no prover fee. A
-credential stays in the requester's process, a private part of the one request record.
+credential stays in the requester's process, a private part of its request records.
 
 **Mode B (`MODE_POOL`): a pool prover serves a requester that cannot run one**, such as a program asking by CPI.
 - Public data only: the prover sees every request byte. The template's bytes are in the requester's template
   buffer, an account at `create_with_seed(requester, template_seed(request), program)` that the requester writes
-  with `Write` before it sends `CreateRequest`. `CreateRequest` checks that the bytes hash to the template digest
+  with `Write` before it sends `CreateRequest` (for a list, the requests' templates one after another).
+  `CreateRequest` checks that the bytes hash to the template digest and hold `N_REQUESTS` requests,
   and writes the request's address into the buffer's head, after which nobody can write it; `Commit` never takes it
   as a response buffer, and `CloseRequest` closes it with the request, its rent to the request's payer. The prover
   daemon and the explorer read the template there and check the head and the digest (`account::request_template`).
   The seat's admission reads only the request account: its template's length (`TEMPLATE_LEN`, for the fee and
-  `max_request_len`) and digest (`TEMPLATE`), to which it pins the session's template. A template is one joint record of at most 16,383 bytes
-  (`pqtlsn_wire::records::MAX_REQUEST_RECORD`, a seat's default `max_request_len`; its encoding with no private
-  range is `MAX_TEMPLATE`, 16,391 bytes); its rent is returned (`sol/DEPLOY.md`, "Rent and what the owner funds"). A self request stores
+  `max_request_len`) and digest (`TEMPLATE`), to which it pins the session's template. Each request is one joint record of at most 16,383 bytes
+  (`pqtlsn_wire::records::MAX_REQUEST_RECORD`, a seat's default `max_request_len`); a list's encoding is at most
+  `MAX_TEMPLATE` (65,535 bytes); its rent is returned (`sol/DEPLOY.md`, "Rent and what the owner funds"). A self request stores
   no template bytes.
 - Joint request only (`CreateRequest` refuses another): a tail would let a stranger, or the seat on the path,
   choose the question's body.
@@ -158,14 +164,14 @@ credential stays in the requester's process, a private part of the one request r
 
 | # | Who | What | State after |
 |---|---|---|---|
-| 1 | requester | `CreateRequest`: the server name and SHA-256 of its key (the program computes `server_id`); the template digest (in pool mode the template buffer, written first); URL; one to eight queries; the policy, with the engines it accepts (§6); prover fee; seat fee; deadline; the named prover (pool, optional); one to four seats. It escrows both fees and the builders' 5% of each (§4). | OPEN |
-| 2 | prover ↔ seat | Links under ML-KEM-1024 and ML-DSA-87. The prover runs only with the link key the seat's account names, read before it connects. The hello carries the admission block `request ‖ submitter ‖ signature`: the submitter's Ed25519 signature over the session id, which names the request, the submitter and the seat through the context. Before anything is allocated the seat checks that the request is OPEN and before its deadline, lists this seat, allows the submitter (`account::request::may_commit`), has a policy it implements with an engine the request accepts, has not struck this seat (`STRUCK`), and pays at least its floor; and that its seat account holds its key and owner and names its link key. It admits the requester's own key first, bounds concurrent sessions per request, and charges failures to the submitter key (`docs/RUNNING_A_SEAT.md`). | OPEN |
+| 1 | requester | `CreateRequest`: the server name and SHA-256 of its key (the program computes `server_id`); the template digest (in pool mode the template buffer, written first); the count of requests (`N_REQUESTS`) and the response limits it declares (`MAX_RESPONSE_RECORDS`, `MAX_RESPONSE_BYTES`; 0 is stored as the largest, 256 records and `MAX_BUFFER`); for a list, its results account (made zeroed by the requester first, `results_seed`); URL; one to eight queries, which read every response; the policy, with the engines it accepts (§6); prover fee; seat fee; deadline; the named prover (pool, optional); one to four seats. It escrows both fees and the builders' 5% of each (§4). | OPEN |
+| 2 | prover ↔ seat | Links under ML-KEM-1024 and ML-DSA-87. The prover runs only with the link key the seat's account names, read before it connects. The hello carries the admission block `request ‖ submitter ‖ signature`: the submitter's Ed25519 signature over the session id, which names the request, the submitter and the seat through the context. Before anything is allocated the seat checks that the request is OPEN and before its deadline, lists this seat, allows the submitter (`account::request::may_commit`), has a policy it implements with an engine the request accepts, has not struck this seat (`STRUCK`), and pays at least its floor for its count and limits; that a session bound at its hello runs the request's count of requests and response limits, with the relay ceiling those need (`Registration::runs`; a prepared session is held to them at its binding, where the count of request records it will make must be the list's); and that its seat account holds its key and owner and names its link key. It admits the requester's own key first, bounds concurrent sessions per request, and charges failures to the submitter key (`docs/RUNNING_A_SEAT.md`). | OPEN |
 | 3 | prover + seat | The session (§1), with the response check under `CHECK` (§5). | OPEN |
 | 4 | seat | Endorses the statement and the records it holds (§3): draws a release token, sets its commit-by slot, journals the endorsement with the token and its masked secret, synced, then hands the prover the lock, the commit-by slot and its Jorts signature. | OPEN |
 | 5 | prover | Creates its buffer (a transfer of its rent, then `AllocateWithSeed`, base = submitter, seed = `request::buffer_seed`, owner = the program; not `CreateAccountWithSeed`, which refuses an address anyone has already sent lamports to) and `Write`s the endorsement and the records at offsets, in any order. | OPEN |
-| 6 | prover | `Commit`, strictly before the seat's commit-by slot (which is at most the deadline): the statement, the pad, the salt and `R`. The program checks the statement is this request's (§7); the seat is listed, live, its key not expiring before the release end, and (attested) its registration counting; the pad and salt open the pad commitment; the buffer's records tile it with every header `17 03 03` and hash to `R = Keccak-256(records)`; the statement's engine is one the request accepts (`ENGINE`) and the seat is not struck from it (`STRUCK`); and the endorsement verifies under the seat's current key, over this instance and attempt of the request, the statement, `R`, the lock and the commit-by slot, on a leaf never used on-chain, which it marks. It records the submitter, the serving seat, the engine, `D`, `R`, the record count, the pad, the lock and the commit-by slot (`COMMIT_BY`), sets the buffer's head to the request, and takes the bond of a bonded request (§5). | COMMITTED |
+| 6 | prover | `Commit`, strictly before the seat's commit-by slot (which is at most the deadline): the statement, the pad, the salt and `R`. The program checks the statement is this request's (§7); the seat is listed, live, its key not expiring before the release end, and (attested) its registration counting; the pad and salt open the pad commitment; the buffer's records tile it with every header `17 03 03` and hash to `R = Keccak-256(records)`, and are within the request's limits or end at the record that crosses one (`pqtlsn_wire::records::over_limit`: `OVER` is set; a record past it is refused); the statement's engine is one the request accepts (`ENGINE`) and the seat is not struck from it (`STRUCK`); and the endorsement verifies under the seat's current key, over this instance and attempt of the request, the statement, `R`, the lock and the commit-by slot, on a leaf never used on-chain, which it marks. It records the submitter, the serving seat, the engine, `D`, `R`, the record count, the pad, the lock and the commit-by slot (`COMMIT_BY`), sets the buffer's head to the request, and takes the bond of a bonded request (§5). | COMMITTED |
 | 7 | seat | Waits for the commitment, token kept, until its finalized view has passed the commit-by slot. On the commitment (its `D`, `R` and `SEAT`, read at finalized) it reveals its inputs and checks the prover's proof under the asymmetric engine, then posts `Release`, its masked secret and the token, until the account shows it or the release end passes. | RELEASED |
-| 8 | anyone | `Open`: an opener sends only how far to go. ChaCha20-Poly1305 per record from record 0, HTTP/1.1 framing, extraction for every query; under the response check, the commit rule on every record. It always concludes. | FULFILLED / UNANSWERED / NO_ANSWER / FAULTED |
+| 8 | anyone | `Open`: an opener sends only how far to go. ChaCha20-Poly1305 per record from record 0; a splitter finds where each HTTP/1.1 message ends, and every query reads each message; each response gets an entry (its code, whether it was whole, its `Date`), the rows of responses after the first in the results account; under the response check, the commit rule on every record. It always concludes. | FULFILLED / UNANSWERED / NO_ANSWER / FAULTED |
 | 7′ | anyone | `Reopen`, when step 7 did not happen: a COMMITTED request with no release, at `release_end < slot < deadline` (below). | OPEN |
 | 9 | anyone | `Settle`; `CloseBuffer` returns the buffer's rent to the submitter; `CloseRequest` returns the rent of the request, its escrow and its template buffer to the payer and anything the escrow still holds to the requester, at once by the requester, by anyone after `CLOSE_GRACE` (216,000 slots) past settlement. | settled |
 
@@ -237,7 +243,7 @@ sends the transaction.
 
 - **Off-chain receipts:** ML-DSA-87 over `H_C`, only a statement equal to the one it computed. `pqtlsn verify`
   refuses a receipt whose carried key does not hash to the digest in it.
-- **On-chain endorsements:** Jorts Everyday80 (868 bytes) over `Keccak-256("sol-pqtlsn/endorse/v3" ‖ program ‖
+- **On-chain endorsements:** Jorts Everyday80 (988 bytes at a seat process's height 16; 868 at a browser tab's 10) over `Keccak-256("sol-pqtlsn/endorse/v3" ‖ program ‖
   request ‖ instance ‖ attempt ‖ seat ‖ D ‖ R ‖ lock ‖ commit_by)` (`pqtlsn_sol_wire::release::Endorsement`;
   integers little-endian):
   - `instance` is the request's `CREATED_SLOT`. A request closed and created again at its address has a later one,
@@ -257,8 +263,8 @@ sends the transaction.
     record and 888 for a full 66,580-byte buffer. A small response's window is tight, so a failed attempt costs little
     time.
 
-  The prover puts `lock ‖ commit_by ‖ signature` (908 bytes) in its buffer after the 32-byte head; the records
-  follow at byte 940. `Commit` rebuilds the digest from the request, its `CREATED_SLOT` and `ATTEMPT`, the seat account it names
+  The prover puts `lock ‖ commit_by ‖ signature` (1,028 bytes: the signature field is 988, a shorter key's
+  signature zero-padded) in its buffer after the 32-byte head; the records follow at byte 1,060. `Commit` rebuilds the digest from the request, its `CREATED_SLOT` and `ATTEMPT`, the seat account it names
   and the statement and `R` it carries, and lands only strictly before `commit_by` (`LATE`), so an endorsement opens
   no other request, instance, attempt, seat, statement or records, and no later commitment.
 - **The release is not a signature.** The seat posts `masked = SATS_0 ⊕ pad` and the token. `Release` takes them
@@ -285,8 +291,8 @@ seat (`SEAT_EXPIRED`); an owner that ends its key early (`ExpireSeat`) silences 
 
 **Why a token and not a second signature.** A request is committed once, atomically, and its commitment never
 changes afterwards, and the endorsement already names the records, so a release needs the seat's consent and no new
-statement from its key. A second signature would spend a second leaf per answered request and add an 868-byte
-signature and about 70k CU to the release. The token and not the masked secret alone: under the asymmetric engine a
+statement from its key. A second signature would spend a second leaf per answered request and add a 988-byte
+signature and about 61k CU to the release. The token and not the masked secret alone: under the asymmetric engine a
 prover that garbles dishonestly can learn `SATS_0`, and so the masked secret; it never learns the token, which the
 seat reveals only after it read the commitment at finalized and the proof verified. Anyone who sees a release in
 flight can land it; that is the seat's release either way.
@@ -300,16 +306,25 @@ secret), so a seat that restarts releases what it endorsed: any authenticated-en
 commitment inside the window. (An asymmetric one it does not: the prover's proof was never checked, and it expires
 unreleased either way. A line of an attempt since reopened matches no commitment, its fields zeroed or a later
 attempt's, and is dropped.) Each journal is locked, and the seat refuses to start on one it cannot read. The release
-journal is the seat's secret material: its masked secrets open the responses of commitments not yet released. A key
-has 1,024 leaves; a plain seat keeps the last to sign its rotation, so 1,023 endorsed sessions per key. An attested seat cannot rotate: when its leaves run out it
-registers as a new seat. The program keeps a used-leaf bitmap per key and marks the leaf of every endorsement
-`Commit` takes. A session that ends without a commitment therefore costs the seat a leaf as well as the session;
+journal is the seat's secret material: its masked secrets open the responses of commitments not yet released. A
+seat's keys have the height its account records (`HEIGHT`, fixed at `CreateSeat`): a seat process's 16, so 65,536
+leaves; a plain seat keeps the last to sign its rotation, so 65,535 endorsed sessions per key, and in practice rotates
+for its expiry. An attested seat cannot rotate: when its leaves run out, or its expiry nears, it registers as a new
+seat. A seat in a browser tab keeps height 10 (1,023 sessions): its key is made at each start, in wasm, and lives as
+long as the tab. The program keeps a used-leaf bitmap per key, the seat account's tail (8,192 bytes at height 16,
+rent its owner pays at `CreateSeat` and has back at `CloseSeat`), and marks the leaf of every endorsement `Commit`
+takes; a rotation clears it for the new key. A session that ends without a commitment therefore costs the seat a leaf as well as the session;
 what bounds that is the seat's admission (§5). The seat holds no stake and nothing is slashed.
 
-**The scheme.** Jorts Everyday80 is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023) under a 2^10-leaf
-Merkle tree with 160-bit Keccak-256 truncations, rated at least 80-bit quantum (qsag's analysis). That is below the
-192- and 256-bit parameter sets NIST SP 800-208 approves. It was chosen because a signature fits one transaction and
-verifies in about 70k CU; Solana has no post-quantum signature precompile.
+**The scheme.** Jorts Everyday80 is WOTS+C (Hülsing, Kudinov, Ronen, Yogev, IEEE S&P 2023) under a Merkle tree of
+`2^h` leaves with 160-bit Keccak-256 truncations, rated at least 80-bit quantum (qsag's analysis, at `h = 10`). That
+is below the 192- and 256-bit parameter sets NIST SP 800-208 approves. It was chosen because it verifies in about 60k
+CU plus about 165 a tree level; Solana has no post-quantum signature precompile. qsag fixes `h = 10` so a signature
+fits one transaction; an endorsement rides in the response buffer instead, so a seat's height is 16. The height
+changes only how many leaves a key signs with, the targets of the union over signed leaves: every hash input carries
+its leaf's or tree node's address, so a query is aimed at one target and the per-leaf query budgets sum to the
+adversary's own, and the rating stands (`pqtlsn_sol_wire::jorts`). A rotation's 988-byte signature needs a v1
+transaction.
 
 **The chain view.** The seat reads the slot and the request's `STATE`, `SEAT`, `D` and `R` at `finalized` on every
 cluster (what is tested is what mainnet runs), then reveals (asymmetric engine), then releases, its transaction
@@ -347,7 +362,9 @@ under the response check (0 otherwise, and in mode A, where also `P = 0`). What 
 | FULFILLED | `P + X` | `S` | `Bp + Bs` | 0 | `E + X` |
 | UNANSWERED, `PAY_ON_ANSWER` (default) | `P + X` | `S` | `Bp + Bs` | 0 | `E + X` |
 | UNANSWERED, `PAY_ON_MATCH` | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
+| UNANSWERED `OVER_LIMIT` (the server sent more than the declared limit) | as UNANSWERED above | | | | |
 | NO_ANSWER, under the response check | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
+| NO_ANSWER `INCOMPLETE` (a list: fewer whole responses than requests, the stream ending cleanly) | `X` | 0 | 0 | `E` | `E + X` |
 | NO_ANSWER, without it | 0 (`X` is 0) | 0 | 0 | `E` | `E` |
 | RELEASED, never opened, after `OPEN_GRACE` | `X` | `S` | `Bs` | `P + Bp` | `E + X` |
 | FAULTED | 0 | `S` | `Bs` | `P + Bp + X` | `E + X` |
@@ -371,7 +388,16 @@ server's errors and prices them (`min_prover_fee_on_match` in the prover daemon)
 among the prover, the path and the server: a corrupted or cut record looks the same whoever made it. Paying the seat
 from it would charge the requester the seat fee for a prover's deviation, so both fees return. Under the check a
 committed record the commit rule refuses is the prover's (FAULTED), and what still concludes NO_ANSWER is the
-server's own, behind valid tags, so the seat is paid.
+server's own, behind valid tags, so the seat is paid. Except `INCOMPLETE`: a list whose stream ends cleanly after
+fewer whole responses than requests is what a server that closed early leaves, and also what a prover that sent only
+some of its request records leaves (it may send any prefix of them), so it pays nobody, checked or not; the responses
+read whole still stand (`account::response`).
+
+**Over the limit.** A request declares how many response records and bytes it pays for. The prover stops reading at
+the first record that crosses either and commits through it; `Commit` computes the crossing from the record headers
+(`OVER`), and a valid stream longer than the limit is something only the server can make. It concludes UNANSWERED
+`OVER_LIMIT` when fewer whole responses than requests came before the crossing, pays as UNANSWERED does, and the
+commit rule does not ask such a stream for `close_notify`, so no prover is FAULTED for it.
 
 **The seat fee buys a release, not an attempt.** A prover can run a session and never commit; the seat has spent the
 session and a leaf, and nothing is paid. The chain cannot say whose fault an uncommitted session was, so there is no
@@ -426,8 +452,10 @@ records under the old key, which the check passes, and fail them under the new o
 bind a ciphertext to one key (`sol/program/src/open.rs`, `sol/client/tests/open_concludes.rs`).
 
 **The check is the default for pool requests.** The client learns from the probe it runs before it creates a
-request (the request's own template, sent once in the clear) whether the server ended its answer with
-`close_notify`: then `tags+close`, otherwise `tags`. The consumer's asks are pool requests and decided the same way.
+request (its requests sent in the clear as the session will send them, one a second on one connection) whether the
+server ended its answer with `close_notify`: then `tags+close`, otherwise `tags`. The same probe sets the limits the
+request declares (the records it saw and two more, its bytes and half again, rounded up to a KiB), and the client
+refuses to make a request of a list the server did not answer whole on one connection. The consumer's asks are pool requests and decided the same way.
 The apps' keepers prove their own requests and probe once per server and keep the result. `pqtlsn-sol ask` and
 a plain self request have no check unless asked; `--check none|tags|tags-close` overrides any default.
 
@@ -480,6 +508,10 @@ does. The prover daemon serves checked requests up to its `max_bond`. There is n
     a self request accepts the asymmetric engine (§6), so the delay a failed proof buys (one attempt, at the price of
     one session, repeatable) exists only where the prover is the requester;
   - a seat and a prover forging together: bounded only by the choice of seats (an attested seat, §8);
+  - a list whose stream ends cleanly after fewer whole responses than requests (`INCOMPLETE`): a server that closed
+    early and a prover that sent only some of its request records look alike, so nobody is paid and the bond
+    returns. The withholding prover gains nothing and loses its session; an honest seat loses one session, as it
+    does to a prover that walks before committing;
   - a path that only delays, a truncation without `CHECK_CLOSE` (www.google.com sends no `close_notify`), a
     malformed handshake message the server itself sent, and every outcome of a request without `CHECK`. An on-path
     party that flips a bit of a checked response makes the check fail: the honest prover does not commit, and the
@@ -489,6 +521,11 @@ does. The prover daemon serves checked requests up to its `max_bond`. There is n
 |---|---|
 | The prover commits a corrupted or foreign record (check on) | FAULTED, bond to the requester |
 | The prover commits a truncated stream, or one without `close_notify` | `tags+close`: FAULTED; `tags`: NO_ANSWER |
+| The prover sends only some of a list's request records and waits for the server's close | NO_ANSWER `INCOMPLETE`: nobody paid, bond back; the whole responses stand |
+| The server sends more than the declared limit (or cuts its answer into many small records) | the prover commits through the crossing record; UNANSWERED `OVER_LIMIT`, paid as UNANSWERED, never FAULTED for the missing `close_notify` |
+| The prover claims "over" for a response that fit (padding, a forged record) | it cannot cross the limit with valid records: checked, no endorsement or FAULTED; unchecked, NO_ANSWER |
+| The prover commits records past the crossing one | refused at `Commit` |
+| The prover runs a count of request records other than the list's, or another order | refused by the seat before it endorses; another order is another list digest |
 | The prover runs a session and never commits | nothing on-chain; the seat spent a session and a leaf; its per-request slot is free again from the endorsement, the requester's own key is served outside that bound, and the per-key failure budget charges the key |
 | A commitment no seat endorsed | refused at `Commit` |
 | A commitment of other records than the seat endorsed | refused at `Commit` (the signature names `R`) |
@@ -530,7 +567,8 @@ server shares its key between services on several ports should ask a question on
 
 A request names its policy at creation; the program refuses a value it does not know and `account::answer` returns
 it. No statement version is added for it: `H_C` names the request account, whose policy cannot change.
-- the request shape (`REQUEST_SHAPE`): one joint record, or a prover-held tail;
+- the request shape (`REQUEST_SHAPE`): joint records (one per request of its list), or a prover-held tail (one
+  request only);
 - when the prover is paid (`PROVER_PAY`, §4);
 - the response check (`CHECK`, §5). The seat and the prover each refuse a session that runs less than the request
   demands;
@@ -557,7 +595,8 @@ boundary). The policies it takes, printed from it (CI fails if this list is stal
 <!-- /combos:policies -->
 
 **Shapes.** A joint request is one TLS record made inside the computation, at most 16,383 bytes, at about 163 AND
-gates a byte. For larger requests, in mode A, the *prover-held tail*: a client `KeyUpdate` ends a joint head and
+gates a byte. A list of joint requests is the same shape with one record per request (`N_REQUESTS` of them, sent one
+a second); the statement and its `split` byte do not change, and `req_commit` covers the records with their count. For larger requests, in mode A, the *prover-held tail*: a client `KeyUpdate` ends a joint head and
 the prover seals a private body alone under the next key; nobody attests it but by its length.
 Under a tail shape a 408 concludes NO_ANSWER, since the prover sends the last records itself and could provoke it.
 A larger joint request costs every session in proportion to its size, a failed one too, so seats and provers price
@@ -711,7 +750,11 @@ with P-384, which Solana cannot verify in a transaction's budget; no seat of the
   bounds its clock by the chain's and reads the chain over TLS from inside, under the roots its image pins.
 - The attestation signatures are ECDSA: the TEE part is classical.
 - A measurement means only as much as the reproducible build behind it.
-- Two attested seats under one cloud account are one operator.
+- Two attested seats under one cloud account are one operator, and two seat identities on one TDX host (one VM runs
+  several under one measurement) are one machine: wherever seats are counted (a lockfile entry's quorum, a feed's
+  slots and k, an escrow's neutral seats) an attested seat counts as its platform's PPID hash, a listed seat as its
+  address (`pqtlsn_sol_wire::accept::Accept::seat`). A quorum of attested seats counts machines; independence of
+  operators comes from the prover list.
 - Freshness is bounded, not guaranteed: registration refuses collateral older than 7 days and a registration lapses
   after 2, so for up to 9 days after Intel downgrades a platform or revokes a certificate a seat may still serve,
   and for as long as nobody posts the newer collateral a new registration is checked against the old. Someone has
@@ -750,41 +793,82 @@ Each reads answers of the base program and adds its own rule.
 
 ## 10. Limits and measurements
 
-- **Responses:** at most `MAX_BUFFER` bytes of records (four 16 KiB records with overhead), in any record sizes. Only
+- **Responses:** at most the request's declared limits, in records and in bytes of records as the buffer holds them
+  (at most 256 records and `MAX_BUFFER`, four 16 KiB records with overhead), and the one record that crosses them.
+  A full buffer's rent is about 0.174 SOL at mainnet's 2,575 lamports a byte, returned at `CloseBuffer`. One session
+  of 22 crates.io readings moved 1,495 MB in 33.8 s, 65 to 67 % less than 22 checked sessions
+  (`BATCH_BUILD_2026-12-12.md` §3). Only
   `TLS_CHACHA20_POLY1305_SHA256` opens on-chain.
 - **v1 transactions** (4,096 bytes, SIMD-0385) carry writes, the release and open where the cluster has them; devnet
   has them.
-- **Requests:** one joint record of at most 16,383 bytes (`MAX_REQUEST_RECORD`), a pool request's in its template
-  buffer.
+- **Requests:** 1 to 32 per session to one server, each one joint record of at most 16,383 bytes
+  (`MAX_REQUEST_RECORD`), a pool request's in its template buffer; the same 1 to 8 queries read every response.
 - **One serving seat:** a seat that posts a wrong release cannot be told from a silent one: the release is refused,
   and the request reopens or expires as for silence (§2, §5).
 
-**Measured:** the buffer is a 32-byte head naming the request, the seat's 908-byte endorsement, then the records with
+**Measured:** the buffer is a 32-byte head naming the request, the seat's 1,028-byte endorsement, then the records with
 their headers and tags. Opening costs about 93 CU a byte and 23k a record; a response cut into one-byte records opens
-in 6 transactions. Settlement is 9.6k CU. `Commit` of a full 65,540-byte buffer (the endorsement verified, the records hashed, the bond moved) is about 104k CU; `Release` about 8k (7.6k for one query, 8.6k for eight), so the release and the first `Open` share one transaction (`ix::RELEASE_ROOM`, LiteSVM, `sol/program/tests/attribution.rs` `commit_and_release_compute_units`). `CreateRequest` of a pool request with a 12,296-byte template (its Keccak checked) is 33.7k CU; `Reopen` with a bond returned and a seat struck is 6.6k (`reopen_and_create_with_a_large_template_compute_units`). A seat account is 369 bytes. The program's size, and what its deployment
+in 6 transactions. Settlement is 9.6k CU. The `Open` that concludes a request and every `Settle` each log one
+`pqtlsn/request` event (state, result code, request, seat, submitter, slot, first value; `docs/LAYOUTS.md`): 640 CU
+for a 115-byte event (a 2-byte value), of which the `sol_log_data` charge is 429 (100, plus 100 a field, plus a
+CU a byte); a 128-byte value adds 126 bytes to log and to copy (LiteSVM, the same build with and without the
+events, `a_conclusion_and_a_settlement_each_log_the_requests_outcome`); 2,032 bytes of program. `Commit` of a full 65,540-byte buffer (the endorsement verified, the records hashed, the bond moved) is about 104k CU; `Release` about 8k (7.6k for one query, 8.6k for eight), so the release and the first `Open` share one transaction (`ix::RELEASE_ROOM`, LiteSVM, `sol/program/tests/attribution.rs` `commit_and_release_compute_units`). `CreateRequest` of a pool request with a 12,296-byte template (its Keccak checked) is 33.7k CU; `Reopen` with a bond returned and a seat struck is 6.6k (`reopen_and_create_with_a_large_template_compute_units`). A seat account is 369 bytes. The program's size, and what its deployment
 costs, are in [`sol/DEPLOY.md`](../sol/DEPLOY.md).
 
 **Fees.** A seat and a prover each take at least a session floor (the greater one under the response check) plus a
-floor for each started KiB of a pool request's template (`pqtlsn_sol_wire::fees`: the seat's hello, the prover
-daemon, and the fees a client and the escrow page offer by default all use that one rule). A floor is paid only
-for a release, so it prices honest work across requests; a failed session is paid by nobody, whoever caused it (an
-expired request returns every fee to its requester), and admission bounds those (§5). The stock floors, which
-a profile that names none gets, are measured costs priced at the rate the stock session fee implies:
+floor for each started KiB of a pool request's template, for each request of a batch after the first, and for what
+the request's response limits allow beyond the expected response (three records, 5 KiB): a record under the check,
+a KiB in any case (`pqtlsn_sol_wire::fees`: the seat's hello, the prover daemon, and the fees a client and the
+escrow page offer by default all use that one rule). A floor is paid only for a release, so it prices honest work
+across requests; a failed session is paid by nobody, whoever caused it (an expired request returns every fee to its
+requester), and admission bounds those (§5).
 
-| | session | under the check | per started KiB of template |
-|---|---:|---:|---:|
-| measured cost (two parties, authenticated engine) | 132 MB | 191 MB | 22 MB |
-| seat (DREGG) | 300 | 430 | 50 |
-| prover (DREGG) | 2,000 | 2,900 | 330 |
+The stock floors, which a profile that names none gets, are the owner's: a session floor of 67 DREGG for a seat
+and 69 for a prover, and 4.2 a started KiB of template for both (2026-12-12). They sit above what a cost model
+gives (`pqtlsn_sol_wire::fees::cost`, below), which is their justification; the checked floors add the model's
+check surcharge to them (11 DREGG for each party: 78 and 80), and the batch and response terms are the model's.
+`Floors::SEAT` and `Floors::PROVER` are made by `cost::stock`, which refuses at compile time a choice below the
+modeled cost. The model: each party's cost of a term in USD (the traffic it sends at an egress price, the share of its machine the session
+occupies while it runs, and for a session term its Solana transactions and rent), plus a margin, in DREGG at an
+assumed market cap. Every input is a named constant there; when a price moves, change it and the floors follow
+(`the_stock_floors_are_the_cost_model_at_its_prices` pins them, and the owner's floors beside them). **Assumptions** are prices nobody here measured
+or read:
 
-The session column is the baseline: a plain GET and a three-record response, traffic with base OT and preprocessing
-(`RESPONSE_CHECK_STUDY_2026-12-11.md` §2.1). A request byte is 163 AND gates, measured as 5.7 MB online and 16 MB of
-preprocessing per kB (a 10.2 kB joint request, `LARGE_REQUESTS_UNDER_CHAIN_ORDER_2026-12-09.md` §3). Each floor is
-the stock session fee times its cost over the baseline's, to two significant figures. The engine has no term: only
-pool templates are priced per KiB, and a pool request allows only the authenticated engine. The response has no
-term: a request states no response cap, so every response is bounded by `MAX_BUFFER` alike, and the session floors
-cover a typical one (under the check a small record costs both parties about 14.8 MB, a full 16 KiB one about 24
-MB). The default `max_bond`, 1,500 DREGG, covers a stock seat's floor for the longest checked template (1,280).
+| | seat | prover | basis |
+|---|---|---|---|
+| ***Inputs*** | | | |
+| DREGG | $0.000500085 | $0.000500085 | a $500,000 market cap (**assumption**) over the supply, 999,829,731.65 (mainnet `getTokenSupply`, slot 480,457,016, 2026-12-11) |
+| SOL | $150 | $150 | **assumption** |
+| egress | $0.12 a GB, half the session's traffic sent | the same | **assumptions**: GCP premium-tier list price; the two parties send about the same; ingress is free |
+| machine | `c4-standard-2` TDX, $0.0969 an hour, 3 sessions at once | `e2-medium`, $0.03351 an hour, 1 session | GCP on demand, us-central1 ([RUNNING_AN_ATTESTED_SEAT](RUNNING_AN_ATTESTED_SEAT.md)); the prover's machine is an **assumption** (any with 2 GB) |
+| time | 10 s a baseline session, in proportion to traffic | the same | devnet readings 6.5 to 9.4 s (5.3 to 5.5 s in one process) |
+| Solana, per request | 1 transaction (release and first `Open`), 200,000 CU; a key record's rent over its 1,024 endorsements: 7,341 lamports | 3 transactions (upload with `Commit`, `Settle`, `CloseBuffer`), 200,000 CU; a small response buffer's 4,441,875 lamports held an hour at 7% a year (**assumption**): 17,035 lamports | 5,000 lamports a signature, 10,000 micro-lamports a CU asked (the seat's least, §3) |
+| margin | 50% | 50% | **assumption** |
+| ***Per-session cost, USD*** | | | |
+| egress (66 MB sent) | 0.00792 | 0.00792 | |
+| machine | 0.00009 | 0.00009 | |
+| Solana | 0.00110 | 0.00256 | |
+| total | 0.00911 | 0.01057 | |
+| ***Modeled floors, DREGG*** (cost × 1.5, rounded up to two significant figures) | | | |
+| session (132 MB, study §2.1) | 28 | 32 | |
+| under the check (191 MB, study §2.1) | 39 | 43 | |
+| a started KiB of template (22 MB: 5.7 MB online and 16 MB offline a kB, LR §3) | 4.1 | 4.1 | |
+| a further request of a batch (21.3 MB, measured) | 3.9 | 3.9 | |
+| a further response record under the check (12.6 MB, measured) | 2.3 | 2.3 | |
+| a further KiB of response (0.62 MB, measured; for a prover also its upload and opening, 2,898 lamports) | 0.12 | 1.5 | |
+| ***Stock floors, DREGG*** (the owner's session and template floors; the rest as modeled) | | | |
+| session | **67** | **69** | the owner's choice, above 28 and 32 |
+| under the check | 78 | 80 | the session floor plus the model's 11 |
+| a started KiB of template | **4.2** | **4.2** | the owner's choice, above 4.1 |
+| a further request, response record, KiB of response | 3.9, 2.3, 0.12 | 3.9, 2.3, 1.5 | as modeled |
+
+The session's traffic is the baseline: two parties, the authenticated engine, a plain GET and a three-record
+response, with base OT and preprocessing (`RESPONSE_CHECK_STUDY_2026-12-11.md` §2.1). Egress is most of every
+term, so the floors move almost in proportion to the egress price and inversely to the cap; SOL matters to the
+session terms only. The engine has no term: only pool templates are priced per KiB, and a pool request allows only
+the authenticated engine. A machine's idle hours are not in a floor: an operator whose machine waits for work most of
+the day prices that in its own floors. The builders' share stays 5% on top (§4). The default `max_bond` is the bond
+of a stock seat's floor for the longest checked template with the expected response, 364.14 DREGG.
 
 ## 11. Attacks, and what stops each
 
@@ -807,7 +891,11 @@ programs built on the base state their own rules in their documents (§9).
 | The seat spoils the keys through the transcript hash | The prover inputs the hash too; a difference aborts the session before any key is used | §1 |
 | A Jorts leaf signs twice | The seat's synced journal; the program's used-leaf bitmap; a key is accepted once in the program's life | §2, §3; `a_reused_leaf_is_refused_and_stake_and_slashing_are_gone`, `a_key_is_accepted_once_so_a_leaf_never_signs_twice` |
 | A quantum forger of endorsements | Jorts Everyday80, at least 80-bit quantum | §3 (a parameter) |
-| Another request in place of the template | The template digest in `H_C` and in the account; one joint record; the request-tag check | §1, §5 |
+| Another request in place of the template | The template digest in `H_C` and in the account; one joint record per request; the request-tag check | §1, §5 |
+| A request outside the list, reordered or repeated | The list digest binds each request's digest in order; the seat refuses another count of request records before it endorses | §1, §5 |
+| A prover sends some of a list's requests and waits for the server's close | `INCOMPLETE` pays nobody and returns the bond | §4, §5 |
+| A server, or a requester running one, answers in tiny records or without end | The declared limits stop the read at the crossing record; `OVER_LIMIT` pays as UNANSWERED and faults no prover | §4, §10 |
+| A prover forges or pads an "over" | Only valid records cross a limit: the check, or `Open`'s tags | §4, §5 |
 | Truncated or prefixed request records | One joint record; no proper prefix of a request in the grammar is a complete request; a 408 under a tail is NO_ANSWER | §6 |
 | A skewed Poly1305 share makes a valid tag for another request | IT-MAC commitments and the garbled recurrence check (`reqtag`) | §5 |
 | A notary skews garbled labels to learn the prover's inputs | Garble-then-Prove's equality test after each stage | README, "Evaluation core" |
@@ -816,7 +904,7 @@ programs built on the base state their own rules in their documents (§9).
 | A stale answer replayed to a consumer | The example consumer refuses an answer no newer than the last it used | `sol/consumer/src/lib.rs` |
 | A commitment at the deadline slot | `Commit` requires `slot < commit_by ≤ deadline` | §2 |
 | A RELEASED request nobody opens; a settled request nobody closes | Settlement after `OPEN_GRACE`; anyone closes after `CLOSE_GRACE` | §2; `a_released_request_nobody_opens_settles_after_the_open_grace`, `anyone_closes_a_settled_request_after_the_close_grace` |
-| A seat closed and re-created at its address with another key | Content address and tombstone | §2; `a_closed_seat_cannot_come_back_at_its_address` |
+| A seat closed and re-created at its address with another key, or with the same contents | Content address; the first key's record (`KEY_USED`) | §2; `a_closed_seat_cannot_come_back_at_its_address` |
 | A third party creates a seat account naming another's seat keys | A seat serves only seat accounts its owner made; a Jorts key is accepted once in the program's life | §2 |
 | A seat that refuses or stalls a request | With several listed seats another serves; with one the request expires and every amount returns | §2 |
 | A pool prover seals a private tail | The table takes a pool request only joint (`PoolTail`) | §6, [`COMBINATIONS.md`](COMBINATIONS.md) |

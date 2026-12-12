@@ -38,8 +38,8 @@ pub enum Cmd {
     /// End a seat's key now (its owner): no release of it lands from this slot, and no consumer
     /// takes it again.
     Expire(manage::Target),
-    /// Close a seat's account (its owner, once no unsettled request names it); its tombstone keeps
-    /// the owner, who is still paid for the releases it made.
+    /// Close a seat's account (its owner, once no unsettled request names it), its whole rent back;
+    /// each request it released recorded its owner, who is still paid for them.
     Close(manage::Target),
     /// A seat's attestation in an Intel TDX trust domain: its quote, its registration, its record,
     /// and Intel's collateral the program checks it against.
@@ -78,7 +78,7 @@ fn check_name(name: &str) -> Res<()> {
 }
 
 /// `1,023`: a count with thousands separated.
-fn count(n: u64) -> String {
+pub(crate) fn count(n: u64) -> String {
     n.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).expect("digits")).collect::<Vec<_>>().join(",")
 }
 

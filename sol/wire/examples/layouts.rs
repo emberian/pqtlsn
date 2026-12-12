@@ -349,12 +349,16 @@ fn endorsement(out: &mut String) {
         ),
     );
 
-    let zs = [0u8; jorts::SIG_LEN];
-    let base = z.in_buffer(&zs);
+    let zs = [0u8; jorts::MAX_SIG_LEN];
+    let base = z.in_buffer(&zs).expect("a whole field");
     let fields: Vec<(&str, &str, Vec<u8>)> = vec![
-        ("lock", "32", Endorsement { lock: x, ..z }.in_buffer(&zs).to_vec()),
-        ("commit_by", "u64 (slot)", Endorsement { commit_by: u64::MAX, ..z }.in_buffer(&zs).to_vec()),
-        ("sig", "868 (Jorts Everyday80, one leaf)", z.in_buffer(&[0xff; jorts::SIG_LEN]).to_vec()),
+        ("lock", "32", Endorsement { lock: x, ..z }.in_buffer(&zs).expect("a whole field").to_vec()),
+        ("commit_by", "u64 (slot)", Endorsement { commit_by: u64::MAX, ..z }.in_buffer(&zs).expect("a whole field").to_vec()),
+        (
+            "sig",
+            "988 (Jorts Everyday80, one leaf: the jorts::sig_len(HEIGHT) bytes of a signature under the seat's key, then zeros)",
+            z.in_buffer(&[0xff; jorts::MAX_SIG_LEN]).expect("a whole field").to_vec(),
+        ),
     ];
     derived(
         out,
@@ -363,9 +367,15 @@ fn endorsement(out: &mut String) {
             "`Endorsement::in_buffer`: the {ENDORSEMENT_LEN} bytes the prover writes at the start of its buffer, after the \
              {}-byte head (`WRITE` offset 0); its records follow at buffer offset {}. `Commit` rebuilds the digest from the \
              request, its `CREATED_SLOT` and `ATTEMPT`, the seat account it is given, the statement and `R` it carries and these lock and \
-             commit-by bytes, and lands only strictly before that slot, which is at most the deadline (`LATE`).",
+             commit-by bytes, and lands only strictly before that slot, which is at most the deadline (`LATE`). The signature field is \
+             one width for every seat: a key of height `h` (the seat's `HEIGHT`) signs `jorts::sig_len(h)` = 668 + 20h bytes ({} at \
+             height {}, {} at {}), and `Commit` reads those and refuses the field unless every byte after them is zero (`SIGNATURE`).",
             rq::BUFFER_HEAD,
-            rq::BUFFER_RECORDS
+            rq::BUFFER_RECORDS,
+            jorts::sig_len(jorts::SEAT_HEIGHT),
+            jorts::SEAT_HEIGHT,
+            jorts::sig_len(10),
+            10,
         ),
         &base,
         &fields,
@@ -429,15 +439,13 @@ fn accounts(out: &mut String) {
         "## Accounts\n\nThe seat and the request are PDAs of the program and open with an 8-byte magic whose last character is the \
          layout's version: a reader compares all eight bytes and refuses anything else. Integers are little-endian.\n\n\
          | account | magic | seeds |\n|---|---|---|\n\
-         | seat | `{}` (closed: `{}` and the owner, {} bytes, for good) | `[\"{}\", seat::digest(owner, genesis, pk_seed, pk_root, expiry, link_key)]` |\n\
+         | seat | `{}` (closed by its owner: the account is gone, and its first key's record keeps the address from naming a seat again) | `[\"{}\", seat::digest(owner, genesis, pk_seed, pk_root, expiry, link_key, height)]` |\n\
          | request | `{}` | `[\"{}\", requester, nonce (u64)]` |\n\
          | request escrow (Token-2022 account) | — | `[\"{}\", request]` |\n\
          | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `{}` | `[\"{}\", pk_seed, pk_root]` |\n\
          | response buffer: a {}-byte head (zero until `Commit` sets it to the request's address), the seat's endorsement ({} bytes, below), then the response records as the wire carried them, from offset {} | — | `create_with_seed(submitter, buffer_seed(request), program)`, made and written by the submitter before `Commit`, named in `request::BUFFER` |\n\
          | template buffer (pool requests): the same head (zero until `CreateRequest` sets it to the request's address), then the template (`TEMPLATE_LEN` bytes, its `template_digest` the request's `TEMPLATE`; `request::request_template`) | — | `create_with_seed(requester, template_seed(request), program)`, made and written by the requester before `CreateRequest`, closed with the request |\n",
         String::from_utf8_lossy(&st::MAGIC),
-        String::from_utf8_lossy(&st::CLOSED_MAGIC),
-        st::CLOSED_LEN,
         String::from_utf8_lossy(pqtlsn_sol_wire::account::SEAT_SEED),
         String::from_utf8_lossy(&rq::MAGIC),
         String::from_utf8_lossy(pqtlsn_sol_wire::account::REQUEST_SEED),
@@ -449,6 +457,8 @@ fn accounts(out: &mut String) {
         rq::BUFFER_RECORDS,
     );
 
+    // The numbers the seat's prose and the limits' notes give.
+    assert_eq!((st::LEAVES, st::len(10), st::MAX_LEN, jorts::sig_len(0)), (242, 370, 8_434, 668));
     fixed(
         out,
         "Seat",
@@ -459,7 +469,12 @@ fn accounts(out: &mut String) {
          the account opens its own address after any rotation (`seat::opening`). `ATTESTED_UNTIL` is zero for a seat \
          that was never attested; otherwise the time until which its last registered attestation counts: such a \
          seat never rotates and is committed with only until then; a release of an endorsement `Commit` took in time lands \
-         after it (`pqtlsn_sol_wire::attest::attested_answer`).",
+         after it (`pqtlsn_sol_wire::attest::attested_answer`). `HEIGHT` is its Jorts keys' (`2^HEIGHT` leaves, 1 to \
+         `jorts::MAX_HEIGHT`; a seat process's `jorts::SEAT_HEIGHT`, a browser tab's 10), fixed at `CreateSeat`. The table is \
+         the account's fixed part: from `LEAVES` (offset 242) to its end runs the leaf bitmap, one bit per leaf of the current \
+         key (leaf `i` at bit `i % 8` of byte `i / 8`), set when a `Commit` took that leaf's endorsement: `ceil(2^HEIGHT / 8)` \
+         bytes, so the account is `seat::len(HEIGHT)` bytes (370 at height 10, 8,434 at 16), and a reader checks that length \
+         against `HEIGHT` (`seat::height_of`).",
         vec![
             f("MAGIC", 0, 8, "8"),
             f("OWNER", st::OWNER, 32, "32"),
@@ -470,14 +485,14 @@ fn accounts(out: &mut String) {
             f("EPOCH", st::EPOCH, 4, "u32"),
             f("ATTESTED_UNTIL", st::ATTESTED_UNTIL, 4, "u32 (Unix seconds; 0: never attested)"),
             f("EXPIRY", st::EXPIRY, 8, "u64 (slot)"),
-            f("LEAVES", st::LEAVES, jorts::LEAVES / 8, "bitmap"),
             f("BUMP", st::BUMP, 1, "u8"),
             f("LINK_KEY", st::LINK_KEY, 32, "32 (Keccak-256)"),
             f("FIRST_PK_SEED", st::FIRST_PK_SEED, 20, "20"),
             f("FIRST_PK_ROOT", st::FIRST_PK_ROOT, 20, "20"),
             f("FIRST_EXPIRY", st::FIRST_EXPIRY, 8, "u64 (slot)"),
+            f("HEIGHT", st::HEIGHT, 1, "u8 (the keys' height)"),
         ],
-        st::LEN,
+        st::LEAVES,
     );
     fixed(
         out,
@@ -485,13 +500,22 @@ fn accounts(out: &mut String) {
         &format!(
             "`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries \
              (`pqtlsn_sol_extract::Query`, {} bytes each, at most {}) at `QUERY` = {}, then the program's own state \
-             (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result \
-             rows of queries 1.. at `RESULTS` ({} bytes each: code u32, kind u8, length u8, value at 8). A pool \
-             request's template is in its template buffer (`TEMPLATE_LEN` bytes, at most {}).",
+             (the open's progress, the splitter and the queries' extractors, `pqtlsn_sol_program::tail`), the result \
+             rows of response 0's queries 1.. at `RESULTS` ({} bytes each: code u32, kind u8, length u8, value at 8), then \
+             `N_REQUESTS` entries of {} bytes (code u32 at {}, query u8 at {}, flags u8 at {} (bit 0: read whole), date u64 at {}). \
+             The rows of responses 1.. of a request of several are in its results account (`results_seed`: {} bytes naming \
+             the request, then `N_QUERIES` rows per response). A pool request's template list is in its template buffer \
+             (`TEMPLATE_LEN` bytes, at most {}).",
             rq::QUERY_SIZE,
             rq::MAX_QUERIES,
             rq::QUERY,
             rq::RESULT_ROW_LEN,
+            rq::ENTRY_LEN,
+            rq::ENTRY_CODE,
+            rq::ENTRY_QUERY,
+            rq::ENTRY_FLAGS,
+            rq::ENTRY_DATE,
+            rq::RESULTS_HEAD,
             rq::MAX_TEMPLATE
         ),
         vec![
@@ -514,19 +538,29 @@ fn accounts(out: &mut String) {
             f("STATEMENT_DIGEST", rq::STATEMENT_DIGEST, 32, "32"),
             f("RESP_COMMIT", rq::RESP_COMMIT, 32, "32"),
             f("SATS_COMMIT", rq::SATS_COMMIT, 32, "32"),
-            f("SID", rq::SID, 32, "32"),
+            f("SEAT_OWNER", rq::SEAT_OWNER, 32, "32"),
             f("N_RECORDS", rq::N_RECORDS, 4, "u32"),
             f("CREATED_SLOT", rq::CREATED_SLOT, 8, "u64"),
             f("DEADLINE_SLOT", rq::DEADLINE_SLOT, 8, "u64"),
             f("COMMIT_SLOT", rq::COMMIT_SLOT, 8, "u64"),
             f("PROVER_FEE", rq::PROVER_FEE, 8, "u64"),
             f("SETTLE_SLOT", rq::SETTLE_SLOT, 8, "u64"),
-            f("PROVER", rq::PROVER, 32, "32 (pool: the only key that may commit, or zero)"),
+            f("OPENED_SLOT", rq::OPENED_SLOT, 8, "u64 (slot: the creation's, then each Reopen's; the first listed prover's window runs PROVER_WINDOW_SLOTS from it)"),
+            f("N_PROVERS", rq::N_PROVERS, 1, "u8 (0 to MAX_PROVERS; 0: any prover)"),
+            f("PROVERS", rq::PROVERS, 32 * rq::MAX_PROVERS, "N_PROVERS x 32, then zeros (the first commits at any slot, the others from OPENED_SLOT + PROVER_WINDOW_SLOTS)"),
             f("RELEASE_LOCK", rq::RELEASE_LOCK, 32, "32 (the serving seat's release lock)"),
             f("ENGINES", rq::ENGINES, 1, "u8 (0 any engine, 1 authenticated only)"),
             f("STRUCK", rq::STRUCK, 1, "u8 (bit i: SEATS[i] struck)"),
             f("COMMIT_BY", rq::COMMIT_BY, 8, "u64 (slot: the serving seat's commit-by bound; the release end is this plus RELEASE_WINDOW_SLOTS)"),
             f("ATTEMPT", rq::ATTEMPT, 4, "u32 (one more at each `Reopen`)"),
+            f("MAX_RESPONSE_RECORDS", rq::MAX_RESPONSE_RECORDS, 2, "u16 (the response limit in records)"),
+            f("N_REQUESTS", rq::N_REQUESTS, 1, "u8 (1 to MAX_REQUESTS)"),
+            f("OVER", rq::OVER, 1, "u8 (1: the committed records cross a limit)"),
+            f("MAX_RESPONSE_BYTES", rq::MAX_RESPONSE_BYTES, 4, "u32 (the response limit in bytes of records)"),
+            f("RESPONSES", rq::RESPONSES, 1, "u8 (responses read whole)"),
+            f("RESULT_RESPONSE", rq::RESULT_RESPONSE, 1, "u8 (UNANSWERED: the response that did not match)"),
+            f("SUITE", rq::SUITE, 1, "u8 (the committed session's suite: 1 TLS_AES_128_GCM_SHA256, 3 TLS_CHACHA20_POLY1305_SHA256)"),
+            f("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32, "32 (the serving seat's link-key hash, recorded at Commit)"),
             f("SEATS", rq::SEATS, 32 * rq::MAX_SEATS, "N_SEATS x 32, then zeros"),
             f("URL_LEN", rq::URL_LEN, 2, "u16"),
             f("URL", rq::URL, rq::MAX_URL, "bytes"),
@@ -565,7 +599,9 @@ fn accounts(out: &mut String) {
          that slot sets, and the deadline come; logged `pqtlsn/silent`) {}, unreleased (the same under the asymmetric engine; \
          nobody logged) {}. Before the deadline such a commitment reopens instead (`REOPEN`). Of \
          a FAULTED request: `record << 8 | kind`, kind bad tag {}, padded {}, content type {}, alert {}, after close_notify {}, \
-         no close_notify {}.\n\n\
+         no close_notify {}. Of an UNANSWERED request whose records crossed its response limit before its last response \
+         ended: {} (`OVER_LIMIT`). Of a NO_ANSWER request of several requests whose stream ended cleanly after fewer whole \
+         responses than requests: {} (`INCOMPLETE`, which pays nobody).\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (any prover the request allows commits it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::EXPIRED_UNCOMMITTED,
         rq::EXPIRED_SEAT_SILENT,
@@ -576,6 +612,8 @@ fn accounts(out: &mut String) {
         check::ALERT,
         check::AFTER_CLOSE,
         check::NO_CLOSE,
+        rq::OVER_LIMIT,
+        rq::INCOMPLETE,
         rq::MODE_POOL,
         rq::MODE_SELF,
     );
@@ -590,6 +628,37 @@ fn accounts(out: &mut String) {
         event::ROTATE,
         event::EXPIRE,
         String::from_utf8_lossy(event::SILENT_TAG)
+    );
+    use event::request as ev;
+    fixed(
+        out,
+        "Request event body",
+        &format!(
+            "`sol_log_data` with `[\"{}\", body]` when an `Open` concludes a request (kind concluded {}) and when `Settle` pays it \
+             out (kind settled {}): the request's state, result code and responses read whole as the instruction left them, its serving \
+             seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), and response 0's query 0 (`RESULT_LEN` bytes of \
+             `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).",
+            String::from_utf8_lossy(event::REQUEST_TAG),
+            event::CONCLUDED,
+            event::SETTLED
+        ),
+        vec![
+            f("KIND", ev::KIND, 1, "u8"),
+            f("STATE", ev::STATE, 1, "u8"),
+            f("CODE", ev::CODE, 4, "u32"),
+            f("RESPONSES", ev::RESPONSES, 1, "u8"),
+            f("REQUEST", ev::REQUEST, 32, "address"),
+            f("SEAT", ev::SEAT, 32, "address"),
+            f("SUBMITTER", ev::SUBMITTER, 32, "address"),
+            f("SLOT", ev::SLOT, 8, "u64"),
+            f("STATEMENT_DIGEST", ev::STATEMENT_DIGEST, 32, "32"),
+            f("RESP_COMMIT", ev::RESP_COMMIT, 32, "32"),
+            f("SEAT_LINK_KEY", ev::SEAT_LINK_KEY, 32, "32"),
+            f("RESULT_KIND", ev::RESULT_KIND, 1, "u8"),
+            f("RESULT_LEN", ev::RESULT_LEN, 1, "u8"),
+            f("VALUE", ev::VALUE, 128, "bytes"),
+        ],
+        ev::MAX_LEN,
     );
 }
 
@@ -672,8 +741,8 @@ fn instructions(out: &mut String) {
     create_request(out);
 }
 
-/// `CREATE_REQUEST` has four variable-length fields: offsets past the first are printed as a base
-/// plus the lengths before them.
+/// `CREATE_REQUEST` has five variable-length fields: offsets past the first are printed as a base
+/// plus the lengths before them (the provers' as 32 bytes a prover).
 fn create_request(out: &mut String) {
     let (name, url, q) = (b"abc".as_slice(), [0u8; 5], [0u8; 6]);
     let c = ix::CreateRequest {
@@ -686,24 +755,31 @@ fn create_request(out: &mut String) {
         prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_ANSWER,
         check: 0,
         engines: 0,
-        prover: [0; 32],
+        n_requests: 0,
+        max_response_records: 0,
+        max_response_bytes: 0,
+        provers: &[[0; 32]],
         spki_sha256: [0; 32],
         server_name: name,
         template: [0; 32],
         url: &url,
         query: &q,
     };
-    let enc = |c: &ix::CreateRequest| {
+    let bumps = ix::RequestBumps::default();
+    let enc_at = |c: &ix::CreateRequest, bumps: ix::RequestBumps| {
         let mut b = vec![0u8; 1024];
-        let n = c.encode(&mut b).expect("encodes");
+        let n = c.encode(bumps, &mut b).expect("encodes");
         b.truncate(n);
         b
     };
+    let enc = |c: &ix::CreateRequest| enc_at(c, bumps);
     let base = enc(&c);
     assert_eq!(base.len(), c.len());
     let (n2, url2, q2) = ([0xffu8; 3], [0xffu8; 5], [0xffu8; 6]);
     // (name, type, encoding, which variable fields precede it)
     let rows: Vec<(&str, &str, Vec<u8>, &[&str])> = vec![
+        ("request_bump", "u8", enc_at(&c, ix::RequestBumps { request: u8::MAX, ..bumps }), &[]),
+        ("escrow_bump", "u8", enc_at(&c, ix::RequestBumps { escrow: u8::MAX, ..bumps }), &[]),
         ("nonce", "u64", enc(&ix::CreateRequest { nonce: u64::MAX, ..c }), &[]),
         ("prover_fee", "u64", enc(&ix::CreateRequest { prover_fee: u64::MAX, ..c }), &[]),
         ("seat_fee", "u64", enc(&ix::CreateRequest { seat_fee: u64::MAX, ..c }), &[]),
@@ -713,25 +789,32 @@ fn create_request(out: &mut String) {
         ("prover_pay", "u8", enc(&ix::CreateRequest { prover_pay: u8::MAX, ..c }), &[]),
         ("check", "u8", enc(&ix::CreateRequest { check: u8::MAX, ..c }), &[]),
         ("engines", "u8", enc(&ix::CreateRequest { engines: u8::MAX, ..c }), &[]),
-        ("prover", "32", enc(&ix::CreateRequest { prover: [0xff; 32], ..c }), &[]),
-        ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &[]),
-        ("name_len", "u8", enc(&ix::CreateRequest { server_name: b"abcd", ..c }), &[]),
-        ("name", "name_len", enc(&ix::CreateRequest { server_name: &n2, ..c }), &[]),
-        ("template", "32", enc(&ix::CreateRequest { template: [0xff; 32], ..c }), &["name_len"]),
-        ("url_len", "u16", enc(&ix::CreateRequest { url: &[0u8; 6], ..c }), &["name_len"]),
-        ("url", "url_len", enc(&ix::CreateRequest { url: &url2, ..c }), &["name_len"]),
+        ("n_requests", "u8", enc(&ix::CreateRequest { n_requests: u8::MAX, ..c }), &[]),
+        ("max_response_records", "u16", enc(&ix::CreateRequest { max_response_records: u16::MAX, ..c }), &[]),
+        ("max_response_bytes", "u32", enc(&ix::CreateRequest { max_response_bytes: u32::MAX, ..c }), &[]),
+        ("n_provers", "u8", enc(&ix::CreateRequest { provers: &[[0; 32]; 2], ..c }), &[]),
+        ("provers", "n_provers x 32", enc(&ix::CreateRequest { provers: &[[0xff; 32]], ..c }), &[]),
+        ("spki_sha256", "32", enc(&ix::CreateRequest { spki_sha256: [0xff; 32], ..c }), &["n_provers"]),
+        ("name_len", "u8", enc(&ix::CreateRequest { server_name: b"abcd", ..c }), &["n_provers"]),
+        ("name", "name_len", enc(&ix::CreateRequest { server_name: &n2, ..c }), &["n_provers"]),
+        ("template", "32", enc(&ix::CreateRequest { template: [0xff; 32], ..c }), &["n_provers", "name_len"]),
+        ("url_len", "u16", enc(&ix::CreateRequest { url: &[0u8; 6], ..c }), &["n_provers", "name_len"]),
+        ("url", "url_len", enc(&ix::CreateRequest { url: &url2, ..c }), &["n_provers", "name_len"]),
         (
             "queries",
             "rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each)",
             enc(&ix::CreateRequest { query: &q2, ..c }),
-            &["name_len", "url_len"],
+            &["n_provers", "name_len", "url_len"],
         ),
     ];
+    // The bytes each variable before a field adds in the sample, and how the offset names it.
     let sample = |v: &str| match v {
+        "n_provers" => 32 * c.provers.len(),
         "name_len" => name.len(),
         "url_len" => url.len(),
         _ => unreachable!(),
     };
+    let shown = |v: &&str| if *v == "n_provers" { "32 n_provers".to_string() } else { (*v).to_string() };
     let _ = writeln!(
         out,
         "### `CREATE_REQUEST` data\n\n`ix::CreateRequest::encode` / `parse`. Offsets after `name` move with the lengths \
@@ -743,17 +826,22 @@ fn create_request(out: &mut String) {
         let o = base.iter().zip(&e).position(|(a, b)| a != b).expect("the field changed no byte");
         let fixed = o - before.iter().map(|v| sample(v)).sum::<usize>();
         let after: Vec<String> = before.iter().map(|v| js(v)).collect();
-        let at = if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.join(" + ")) };
+        let at = if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.iter().map(shown).collect::<Vec<_>>().join(" + ")) };
         let w = match ty {
             "u64" => "8".to_string(),
+            "u32" => "4".to_string(),
             "u16" => "2".to_string(),
             "u8" => "1".to_string(),
             "32" => "32".to_string(),
             t => t.split(' ').next().unwrap_or(t).to_string(),
         };
-        let _ = writeln!(out, "| {at} | {w} | `{n}` | {ty} |");
+        let shown_w = if n == "provers" { "32 n_provers".to_string() } else { w.clone() };
+        let _ = writeln!(out, "| {at} | {shown_w} | `{n}` | {ty} |");
         let len = if w.parse::<usize>().is_ok() { w.clone() } else { js(&w) };
-        json.push(format!("{{\"name\":{},\"at\":{fixed},\"after\":[{}],\"len\":{len},\"ty\":{}}}", js(n), after.join(","), js(ty)));
+        // A count whose field holds that many 32-byte keys: what it adds to the offsets after it is
+        // `unit` bytes a count.
+        let unit = if n == "n_provers" { ",\"unit\":32" } else { "" };
+        json.push(format!("{{\"name\":{},\"at\":{fixed},\"after\":[{}],\"len\":{len},\"ty\":{}{unit}}}", js(n), after.join(","), js(ty)));
     }
     let _ = writeln!(out);
     json_member(
@@ -763,14 +851,16 @@ fn create_request(out: &mut String) {
 }
 
 /// The sizes and limits, by name, with a note.
-const LIMITS: [(&str, &str, u64); 25] = [
+const LIMITS: [(&str, &str, u64); 33] = [
     ("statement::SHARED_LEN", " (kinds 1 and 2)", SHARED_LEN as u64),
     ("statement::RESUMED_LEN", " (kind 3)", RESUMED_LEN as u64),
     ("statement::MAX_SEATS", "", MAX_SEATS as u64),
     ("context::ADMISSION_LEN", "", ADMISSION_LEN as u64),
     ("jorts::PK_LEN", "", jorts::PK_LEN as u64),
-    ("jorts::SIG_LEN", "", jorts::SIG_LEN as u64),
-    ("jorts::LEAVES", " (per key)", jorts::LEAVES as u64),
+    ("jorts::MAX_HEIGHT", " (a key's tree: `2^h` leaves, `h` from 1)", jorts::MAX_HEIGHT as u64),
+    ("jorts::SEAT_HEIGHT", " (a seat process's key)", jorts::SEAT_HEIGHT as u64),
+    ("jorts::MAX_SIG_LEN", " (`jorts::sig_len(h)` = 668 + 20h)", jorts::MAX_SIG_LEN as u64),
+    ("seat::MAX_LEN", " (`seat::len(h)` = 242 + ceil(2^h / 8))", st::MAX_LEN as u64),
     ("release::MASKED_LEN", "", MASKED_LEN as u64),
     ("release::TOKEN_LEN", "", TOKEN_LEN as u64),
     ("release::ENDORSEMENT_LEN", " (lock, commit-by slot and signature, in the buffer)", ENDORSEMENT_LEN as u64),
@@ -780,13 +870,19 @@ const LIMITS: [(&str, &str, u64); 25] = [
     ("request::MAX_URL", "", rq::MAX_URL as u64),
     ("request::MAX_SERVER_NAME", "", rq::MAX_SERVER_NAME as u64),
     ("request::RELEASE_WINDOW_SLOTS", "", rq::RELEASE_WINDOW_SLOTS),
+    ("request::PROVER_WINDOW_SLOTS", " (the first listed prover's window)", rq::PROVER_WINDOW_SLOTS),
     ("request::MAX_COMMIT_WINDOW_SLOTS", " (the largest buffer's commit window)", rq::MAX_COMMIT_WINDOW_SLOTS),
     ("request::STATEMENT_SKEW", " (seconds: a statement's time against the clock at `Commit`)", rq::STATEMENT_SKEW),
     ("request::MAX_DEADLINE_SLOTS", "", rq::MAX_DEADLINE_SLOTS),
     ("request::MAX_BUFFER", "", rq::MAX_BUFFER as u64),
     ("request::MAX_SEATS", "", rq::MAX_SEATS as u64),
+    ("request::MAX_PROVERS", "", rq::MAX_PROVERS as u64),
     ("request::BUFFER_RECORDS", " (where a buffer's records begin)", rq::BUFFER_RECORDS as u64),
     ("request::BUILDER_BPS", " (the builders' share of each fee paid, basis points)", rq::BUILDER_BPS),
+    ("timing::FASTEST_SLOT_MS", " (ms: every count of slots that must last a time is counted at it)", pqtlsn_sol_wire::timing::FASTEST_SLOT_MS),
+    ("timing::SLOWEST_SLOT_MS", " (ms: every time computed from slots that must not be exceeded)", pqtlsn_sol_wire::timing::SLOWEST_SLOT_MS),
+    ("timing::FINALITY_SLOTS", " (how far finalized trails the newest slot, at most)", pqtlsn_sol_wire::timing::FINALITY_SLOTS),
+    ("timing::DAY_SLOTS", " (slots that last at least a day)", pqtlsn_sol_wire::timing::DAY_SLOTS),
     ("records::CHUNK", "", records::CHUNK as u64),
     ("records::MAX_PAYLOAD", "", records::MAX_PAYLOAD as u64),
 ];
@@ -815,9 +911,8 @@ fn json_extra() {
     json_member(
         "magic",
         format!(
-            "{{\"seat\":{},\"seat_closed\":{},\"request\":{},\"key\":{}}}",
+            "{{\"seat\":{},\"request\":{},\"key\":{}}}",
             s8(&st::MAGIC),
-            s8(&st::CLOSED_MAGIC),
             s8(&rq::MAGIC),
             s8(&pqtlsn_sol_wire::account::key::MAGIC)
         ),
@@ -825,9 +920,9 @@ fn json_extra() {
     json_member(
         "seat_consts",
         json_ints(&[
-            ("LEN", st::LEN),
-            ("CLOSED_LEN", st::CLOSED_LEN),
-            ("CLOSED_OWNER", st::CLOSED_OWNER),
+            ("LEAVES", st::LEAVES),
+            ("MAX_LEN", st::MAX_LEN),
+            ("MAX_HEIGHT", jorts::MAX_HEIGHT),
             ("KEY_LEN", pqtlsn_sol_wire::account::key::LEN),
         ]),
     );
@@ -839,19 +934,58 @@ fn json_extra() {
             ("QUERY_SIZE", rq::QUERY_SIZE as u64),
             ("MAX_QUERIES", rq::MAX_QUERIES as u64),
             ("RESULT_ROW_LEN", rq::RESULT_ROW_LEN as u64),
+            ("ENTRY_LEN", rq::ENTRY_LEN as u64),
+            ("RESULTS_HEAD", rq::RESULTS_HEAD as u64),
+            ("MAX_REQUESTS", rq::MAX_REQUESTS as u64),
+            ("LARGEST_RECORDS", u64::from(rq::LARGEST_RECORDS)),
+            ("MAX_BUFFER", u64::from(rq::MAX_BUFFER)),
+            ("MAX_RECORD", u64::from(rq::MAX_RECORD)),
+            ("OVER_LIMIT", u64::from(rq::OVER_LIMIT)),
+            ("INCOMPLETE", u64::from(rq::INCOMPLETE)),
             ("BUFFER_HEAD", rq::BUFFER_HEAD as u64),
             ("BUFFER_RECORDS", rq::BUFFER_RECORDS as u64),
             ("MAX_SEATS", rq::MAX_SEATS as u64),
+            ("MAX_PROVERS", rq::MAX_PROVERS as u64),
             ("RELEASE_WINDOW_SLOTS", rq::RELEASE_WINDOW_SLOTS),
+            ("PROVER_WINDOW_SLOTS", rq::PROVER_WINDOW_SLOTS),
             ("OPEN_GRACE", rq::OPEN_GRACE),
             ("CLOSE_GRACE", rq::CLOSE_GRACE),
             ("BUILDER_BPS", rq::BUILDER_BPS),
         ]),
     );
+    // The slot times and counts the pages count with (`pqtlsn_sol_wire::timing`).
+    json_member(
+        "timing",
+        json_ints(&[
+            ("FASTEST_SLOT_MS", pqtlsn_sol_wire::timing::FASTEST_SLOT_MS),
+            ("SLOWEST_SLOT_MS", pqtlsn_sol_wire::timing::SLOWEST_SLOT_MS),
+            ("FINALITY_SLOTS", pqtlsn_sol_wire::timing::FINALITY_SLOTS),
+            ("DAY_SLOTS", pqtlsn_sol_wire::timing::DAY_SLOTS),
+        ]),
+    );
     // The stock fee floors (`fees::Floors`), which the escrow page offers by default as the client
     // does (`answer::default_fees`).
-    let floors = |f: &Floors| json_ints(&[("BASE", f.base), ("CHECKED", f.checked), ("PER_KB", f.per_kb)]);
-    json_member("fees", format!("{{\"KIB\":{},\"SEAT\":{},\"PROVER\":{}}}", fees::KIB, floors(&Floors::SEAT), floors(&Floors::PROVER)));
+    let floors = |f: &Floors| {
+        json_ints(&[
+            ("BASE", f.base),
+            ("CHECKED", f.checked),
+            ("PER_KB", f.per_kb),
+            ("PER_REQUEST", f.per_request),
+            ("PER_RESPONSE_RECORD", f.per_response_record),
+            ("PER_RESPONSE_KB", f.per_response_kb),
+        ])
+    };
+    json_member(
+        "fees",
+        format!(
+            "{{\"KIB\":{},\"ALLOWANCE_RECORDS\":{},\"ALLOWANCE_KIB\":{},\"SEAT\":{},\"PROVER\":{}}}",
+            fees::KIB,
+            fees::ALLOWANCE_RECORDS,
+            fees::ALLOWANCE_KIB,
+            floors(&Floors::SEAT),
+            floors(&Floors::PROVER)
+        ),
+    );
     // The statement's tag, version and byte values, for a reader that picks the kind's table.
     json_member(
         "statement_consts",
@@ -899,6 +1033,34 @@ fn json_extra() {
         ),
     );
     json_member("silent_event", format!("{{\"tag\":{}}}", js(&String::from_utf8_lossy(event::SILENT_TAG))));
+    {
+        use event::request as ev;
+        json_member(
+            "request_event",
+            format!(
+                "{{\"tag\":{},\"kinds\":{},\"body\":{}}}",
+                js(&String::from_utf8_lossy(event::REQUEST_TAG)),
+                json_ints(&[("CONCLUDED", event::CONCLUDED), ("SETTLED", event::SETTLED)]),
+                json_ints(&[
+                    ("KIND", ev::KIND),
+                    ("STATE", ev::STATE),
+                    ("CODE", ev::CODE),
+                    ("RESPONSES", ev::RESPONSES),
+                    ("REQUEST", ev::REQUEST),
+                    ("SEAT", ev::SEAT),
+                    ("SUBMITTER", ev::SUBMITTER),
+                    ("SLOT", ev::SLOT),
+                    ("STATEMENT_DIGEST", ev::STATEMENT_DIGEST),
+                    ("RESP_COMMIT", ev::RESP_COMMIT),
+                    ("SEAT_LINK_KEY", ev::SEAT_LINK_KEY),
+                    ("RESULT_KIND", ev::RESULT_KIND),
+                    ("RESULT_LEN", ev::RESULT_LEN),
+                    ("VALUE", ev::VALUE),
+                    ("MAX_LEN", ev::MAX_LEN),
+                ])
+            ),
+        );
+    }
     json_member("tags", json_ints(&TAGS));
     // Each instruction's accounts, as the doc comment of its tag in `ix.rs` lists them.
     let src = include_str!("../src/ix.rs");

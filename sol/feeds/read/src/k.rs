@@ -13,6 +13,14 @@ use pqtlsn_wire::Keccak;
 
 /// Keys under one root.
 pub const KEYS: usize = 64;
+/// The height of each source key: qsag's 10 (1,024 leaves), so a `PostSigned`, which carries its
+/// signature in the transaction, stays within one v1 transaction beside the value and the path.
+/// (A seat's key is taller, `jorts::SEAT_HEIGHT`: its endorsement rides in the buffer.)
+pub const KEY_HEIGHT: usize = 10;
+/// Leaves of a source key.
+pub const KEY_LEAVES: usize = jorts::leaves(KEY_HEIGHT);
+/// A source key's signature: `jorts::sig_len(KEY_HEIGHT)`, 868 bytes.
+pub const SIG_LEN: usize = jorts::sig_len(KEY_HEIGHT);
 /// The tree's height.
 pub const DEPTH: usize = 6;
 const _: () = assert!(1 << DEPTH == KEYS);

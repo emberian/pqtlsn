@@ -1,21 +1,30 @@
 //! Accepting an answer from ANY attested seat, by what it runs rather than by who it is: meant to
 //! be copied. A consumer that does not want to name seat keys pins a policy instead ([`AttestWant`]:
-//! a root, the measurements it accepts, how patched the platform must be and by which of Intel's
-//! evaluations, the advisories it will not live with, perhaps where the seat runs, and until when
-//! it takes classical attestation at all) and calls [`check_attested`] on the request and its
-//! seat's attestation account (`pqtlsn_sol_wire::attest`), from its own `Use`.
+//! a root, the images and the platforms it accepts, how patched the machine must be and by which of
+//! Intel's evaluations, the advisories it will not live with, perhaps where the seat runs, and
+//! until when it takes classical attestation at all) and calls [`check_attested`] on the request,
+//! from its own `Use`.
 //!
 //! What a pass means: the Jorts key that signed the answer's release was made inside an Intel TDX
-//! trust domain whose measurement (`pqtlsn_attest::binding::measurement`, version 2: firmware,
-//! machine shape, seat image and the launch settings the host chose) is one the consumer listed,
-//! on a platform whose TCB Intel rated at least as good as the policy asks, as checked by the
-//! sol-pqtlsn program against Intel-signed collateral at a registration at most two days before
-//! the release landed (`pqtlsn_sol_wire::attest::attested_answer` says why that holds with no
-//! seat account and no clock). It is a fact about the release: the seat's owner expiring or
-//! closing the seat afterwards, the seat stopping, or time passing does not undo it, so an answer
-//! this accepts once it accepts for as long as the request is there. A consumer stops taking the
-//! answers of a platform it no longer trusts, old ones included, by its policy: a measurement
-//! dropped, [`AttestWant::min_tcb_date`] or [`AttestWant::min_tcb_eval`] raised.
+//! trust domain running an image the consumer listed (`pqtlsn_attest::binding::image`: what the
+//! seat image's build fixes) on a platform it listed (`binding::platform`: the firmware, the VM's
+//! configuration and ACPI tables, the host's TD settings), on a machine whose TCB Intel rated at
+//! least as good as the policy asks, as checked by the sol-pqtlsn program against Intel-signed
+//! collateral at a registration at most two days before the commitment landed. The program copied
+//! that registration's appraisal into the request at `Commit`
+//! (`pqtlsn_sol_wire::attest::attested_answer` says why that holds with no record, no seat account
+//! and no clock). It is a fact about the answer: the seat's owner expiring or closing the seat
+//! afterwards, its record closing, or time passing does not undo it, so an answer this accepts once
+//! it accepts for as long as the request is there. A consumer stops taking the answers of a platform
+//! it no longer trusts, old ones included, by its policy: an image or a platform dropped,
+//! [`AttestWant::min_tcb_date`] or [`AttestWant::min_tcb_eval`] raised.
+//!
+//! Images and platforms are separate lists, and an answer needs both: a release adds one image for
+//! every platform, a firmware roll one platform for every image. There is no "any platform": the
+//! firmware writes the registers the image is measured by while it boots, so firmware a host chose
+//! could write a listed image's values while booting other code, and RTMR0 (the host's ACPI tables)
+//! would be unpinned too. Intel's TCB floors judge the TDX module, the microcode and the quoting
+//! enclave, never the firmware.
 //!
 //! What it does not mean (Intel and the cloud's firmware are trusted; physical attacks and side
 //! channels; the attestation signatures are classical, hence [`AttestWant::classical_until`]) is in
@@ -25,39 +34,40 @@
 //! real TDX. [`pqtlsn_sol_wire::attest::TEST_ROOT`] accepts seats a test PKI vouched for, whose
 //! private key is public: it proves the plumbing, never a TEE.
 
-use pqtlsn_sol_wire::attest::{self as wa, attestation as at, Attested};
+use pqtlsn_sol_wire::attest::{self as wa, Attested};
 
 /// What the consumer accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttestWant<'a> {
     /// SHA-256 of the root key the attestation must have been verified under.
     pub root: [u8; 32],
-    /// The measurements it accepts (each a published (firmware, machine shape, image, launch
-    /// settings) tuple), of the definition [`wa::MEASUREMENT_VERSION`]: a record of another
-    /// version is refused whatever its bytes.
-    pub measurements: &'a [[u8; 32]],
+    /// The images it accepts (`seat/image/RELEASES.json`'s image entries) and the platforms it
+    /// accepts them on (its platform entries), of the definitions [`wa::MEASUREMENT_VERSION`]: an
+    /// appraisal of another version is refused whatever its bytes.
+    pub images: &'a [[u8; 32]],
+    pub platforms: &'a [[u8; 32]],
     /// The oldest TCB date it accepts (Unix seconds): Intel's date of the matched TCB level.
     pub min_tcb_date: i64,
     /// Require Intel's `UpToDate`; otherwise `SWHardeningNeeded` passes too.
     pub up_to_date_only: bool,
     /// The lowest `tcbEvaluationDataNumber` it accepts: which of Intel's evaluations judged the
-    /// platform. Intel's `standard` set trails its `early` one by a year; a consumer that wants
+    /// machine. Intel's `standard` set trails its `early` one by a year; a consumer that wants
     /// the current bar names the current number (20 was `standard` on 2026-12-10). `0`: any.
     pub min_tcb_eval: u32,
-    /// Advisories (`n` of `INTEL-SA-n`) it does not accept on the platform's matched TCB levels.
-    /// If this list is not empty, a record whose advisory list is incomplete (more apply than it
-    /// holds, or one is not an `INTEL-SA` number) is refused too: the list could hide one.
+    /// Advisories (`n` of `INTEL-SA-n`) it does not accept on the machine's matched TCB levels.
+    /// If this list is not empty, an appraisal whose advisory list is incomplete (more apply than
+    /// it holds, or one is not an `INTEL-SA` number) is refused too: the list could hide one.
     pub refused_advisories: &'a [u16],
-    /// Pin where a seat runs. Each list: empty accepts any; otherwise the record's value must be
-    /// listed. The platform's family (FMSPC); the one machine (SHA-256 of its PPID, which Intel's
-    /// PCK certificate names: the platform pin); `MROWNER`, a label the host sets (Google Cloud
-    /// sets one per instance), which tells an honest cloud's instances apart but which a host can
-    /// give another TD it launches, so it is no proof of one instance.
+    /// Pin where a seat runs. Each list: empty accepts any; otherwise the appraisal's value must
+    /// be listed. The processor family (FMSPC); the one machine (SHA-256 of its PPID, which
+    /// Intel's PCK certificate names); `MROWNER`, a label the host sets (Google Cloud sets one per
+    /// instance), which tells an honest cloud's instances apart but which a host can give another
+    /// TD it launches, so it is no proof of one instance.
     pub fmspcs: &'a [[u8; 6]],
     pub ppid_hashes: &'a [[u8; 32]],
     pub mrowners: &'a [[u8; 48]],
     /// The consumer's own date (Unix seconds) after which it stops accepting classically attested
-    /// seats: a record whose chain is ECDSA P-256 ([`wa::ALG_ECDSA_P256_SHA256`]) and whose last
+    /// seats: an appraisal whose chain is ECDSA P-256 ([`wa::ALG_ECDSA_P256_SHA256`]) and whose
     /// registration is after it is refused. `i64::MAX`: never.
     pub classical_until: i64,
 }
@@ -66,59 +76,49 @@ pub struct AttestWant<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Refusal {
-    /// The attestation account is not the sol-pqtlsn program's, or not at its address.
-    Account = 0,
-    /// The request was not released, or its seat has no attestation under this root.
-    NotAttested = 1,
+    /// The request was not released, or its seat had no appraisal under this root when it was
+    /// committed.
+    NotAttested = 0,
     /// Attested, but not on Intel TDX.
-    Platform = 2,
-    /// A measurement the consumer does not list.
-    Measurement = 3,
+    Tee = 1,
+    /// An appraisal of another definition than the consumer's lists are of.
+    MeasurementVersion = 2,
+    /// An image the consumer does not list.
+    Image = 3,
+    /// A listed image, on a platform the consumer does not list.
+    Platform = 4,
     /// TCB status or date below the policy.
-    Tcb = 4,
-    // 5 retired: a registration's age measured against the clock, which an answer does not have.
-    /// A measurement of another definition than the consumer's list is of.
-    MeasurementVersion = 6,
+    Tcb = 5,
     /// Judged by an older evaluation of Intel's than the policy asks.
-    TcbEval = 7,
+    TcbEval = 6,
     /// An advisory the policy refuses, or an incomplete advisory list under a policy that refuses
     /// any.
-    Advisory = 8,
-    // 9 retired: the collateral's age measured against the clock.
-    /// Not on a platform family, a machine or an instance the policy lists.
-    Fmspc = 10,
-    PpidHash = 11,
-    Mrowner = 12,
+    Advisory = 7,
+    /// Not on a processor family, a machine or an instance the policy lists.
+    Fmspc = 8,
+    PpidHash = 9,
+    Mrowner = 10,
     /// Classically attested, registered after the consumer stopped accepting that.
-    Classical = 13,
+    Classical = 11,
 }
 
-/// Whether the answer of the request `request_data` came from a seat attested as `want` asks,
-/// given that seat's attestation account `(owner, address, data)`. The caller has checked that
-/// the request account is the sol-pqtlsn program's, at its address, and passes as
-/// `expected_attestation` the program's PDA `[ATTEST_SEED, seat]` of the request's seat, which it
-/// derives (`find_program_address`, a syscall this module does not make). No seat account and no
-/// clock: `pqtlsn_sol_wire::attest::attested_answer`.
-pub fn check_attested<'a>(
-    sol_program: &[u8; 32],
-    request_data: &[u8],
-    (att_owner, att_address, att_data): (&[u8; 32], &[u8; 32], &'a [u8]),
-    expected_attestation: &[u8; 32],
-    want: &AttestWant<'_>,
-) -> Result<Attested<'a>, Refusal> {
-    if att_owner != sol_program || att_address != expected_attestation {
-        return Err(Refusal::Account);
-    }
-    // Released by its seat, whose record under this root this is.
-    let a = wa::attested_answer(request_data, att_data, &want.root).ok_or(Refusal::NotAttested)?;
-    if a.platform != wa::PLATFORM_TDX {
-        return Err(Refusal::Platform);
+/// Whether the answer of the request `request_data` came from a seat attested as `want` asks, by
+/// the appraisal `Commit` copied into the request. The caller has checked that the request account
+/// is the sol-pqtlsn program's, at its address. No record, no seat account and no clock:
+/// `pqtlsn_sol_wire::attest::attested_answer`.
+pub fn check_attested<'a>(request_data: &'a [u8], want: &AttestWant<'_>) -> Result<Attested<'a>, Refusal> {
+    let a = wa::attested_answer(request_data, &want.root).ok_or(Refusal::NotAttested)?;
+    if a.tee != wa::TEE_TDX {
+        return Err(Refusal::Tee);
     }
     if a.measurement_version != wa::MEASUREMENT_VERSION {
         return Err(Refusal::MeasurementVersion);
     }
-    if !want.measurements.iter().any(|m| m == a.measurement) {
-        return Err(Refusal::Measurement);
+    if !want.images.contains(a.image) {
+        return Err(Refusal::Image);
+    }
+    if !want.platforms.contains(a.platform) {
+        return Err(Refusal::Platform);
     }
     let worst = if want.up_to_date_only { 0 } else { 1 };
     if a.status > worst || a.tcb_date < want.min_tcb_date {
@@ -142,7 +142,6 @@ pub fn check_attested<'a>(
     if a.algorithm == wa::ALG_ECDSA_P256_SHA256 && a.unix > want.classical_until {
         return Err(Refusal::Classical);
     }
-    debug_assert_eq!(att_data.len(), at::LEN);
     Ok(a)
 }
 
@@ -150,42 +149,43 @@ pub fn check_attested<'a>(
 mod tests {
     use super::*;
     use pqtlsn_sol_wire::account::request as rq;
+    use pqtlsn_sol_wire::attest::appraisal as ap;
 
-    const PROG: [u8; 32] = [1; 32];
     const SEAT: [u8; 32] = [2; 32];
-    const ATT: [u8; 32] = [3; 32];
-    const M: [u8; 32] = [0xab; 32];
+    const IMG: [u8; 32] = [0xab; 32];
+    const PLAT: [u8; 32] = [0xcd; 32];
     const REGISTERED: i64 = 1_800_000_000;
 
-    /// A fulfilled request of `SEAT`, and that seat's record.
-    fn accounts() -> ([u8; rq::HEAD_LEN], [u8; at::LEN]) {
+    /// A fulfilled request of `SEAT` whose appraisal block `Commit` filled.
+    fn request() -> [u8; rq::HEAD_LEN] {
         let mut r = [0u8; rq::HEAD_LEN];
         r[..8].copy_from_slice(&rq::MAGIC);
         r[rq::STATE] = rq::FULFILLED;
         r[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
-        let mut a = [0u8; at::LEN];
-        a[..8].copy_from_slice(&at::MAGIC);
-        a[at::SEAT..at::SEAT + 32].copy_from_slice(&SEAT);
-        a[at::PK..at::PK + 40].copy_from_slice(&[9; 40]);
-        a[at::PLATFORM] = wa::PLATFORM_TDX;
-        (a[at::EVIDENCE], a[at::ALGORITHM], a[at::MEASUREMENT_VERSION]) = (1, wa::ALG_ECDSA_P256_SHA256, wa::MEASUREMENT_VERSION);
-        a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&M);
-        a[at::TCB_DATE..at::TCB_DATE + 8].copy_from_slice(&1_710_288_000i64.to_le_bytes());
-        a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&20u32.to_le_bytes());
-        a[at::UNIX..at::UNIX + 8].copy_from_slice(&REGISTERED.to_le_bytes());
-        a[at::VALID_UNTIL..at::VALID_UNTIL + 8].copy_from_slice(&(REGISTERED + 172_800).to_le_bytes());
-        a[at::COLLATERAL_ISSUED..at::COLLATERAL_ISSUED + 8].copy_from_slice(&(REGISTERED - 3_600).to_le_bytes());
-        a[at::ROOT..at::ROOT + 32].copy_from_slice(&wa::INTEL_ROOT);
-        a[at::FMSPC..at::FMSPC + 6].copy_from_slice(&[0xb0, 0xc0, 0x6f, 0, 0, 0]);
-        a[at::PPID_HASH..at::PPID_HASH + 32].copy_from_slice(&[0x50; 32]);
-        a[at::MROWNER..at::MROWNER + 48].copy_from_slice(&[0x60; 48]);
-        (r, a)
+        let a = &mut r[rq::APPRAISAL..rq::APPRAISAL + ap::LEN];
+        a[ap::TEE] = wa::TEE_TDX;
+        (a[ap::EVIDENCE], a[ap::ALGORITHM], a[ap::MEASUREMENT_VERSION]) = (1, wa::ALG_ECDSA_P256_SHA256, wa::MEASUREMENT_VERSION);
+        a[ap::IMAGE..ap::IMAGE + 32].copy_from_slice(&IMG);
+        a[ap::PLATFORM..ap::PLATFORM + 32].copy_from_slice(&PLAT);
+        a[ap::TCB_DATE..ap::TCB_DATE + 8].copy_from_slice(&1_710_288_000i64.to_le_bytes());
+        a[ap::TCB_EVAL..ap::TCB_EVAL + 4].copy_from_slice(&20u32.to_le_bytes());
+        a[ap::UNIX..ap::UNIX + 8].copy_from_slice(&REGISTERED.to_le_bytes());
+        a[ap::ROOT..ap::ROOT + 32].copy_from_slice(&wa::INTEL_ROOT);
+        a[ap::FMSPC..ap::FMSPC + 6].copy_from_slice(&[0xb0, 0xc0, 0x6f, 0, 0, 0]);
+        a[ap::PPID_HASH..ap::PPID_HASH + 32].copy_from_slice(&[0x50; 32]);
+        a[ap::MROWNER..ap::MROWNER + 48].copy_from_slice(&[0x60; 48]);
+        r
     }
 
-    fn want(ms: &[[u8; 32]]) -> AttestWant<'_> {
+    fn set(r: &mut [u8], at: usize, b: &[u8]) {
+        r[rq::APPRAISAL + at..rq::APPRAISAL + at + b.len()].copy_from_slice(b);
+    }
+
+    fn want<'a>(images: &'a [[u8; 32]], platforms: &'a [[u8; 32]]) -> AttestWant<'a> {
         AttestWant {
             root: wa::INTEL_ROOT,
-            measurements: ms,
+            images,
+            platforms,
             min_tcb_date: 1_700_000_000,
             up_to_date_only: true,
             min_tcb_eval: 0,
@@ -197,114 +197,84 @@ mod tests {
         }
     }
 
-    fn check<'a>(r: &[u8], a: &'a [u8], w: &AttestWant<'_>) -> Result<Attested<'a>, Refusal> {
-        check_attested(&PROG, r, (&PROG, &ATT, a), &ATT, w)
-    }
+    const IS: [[u8; 32]; 2] = [[0; 32], IMG];
+    const PS: [[u8; 32]; 2] = [[0; 32], PLAT];
 
     #[test]
-    fn accepts_a_listed_measurement_and_refuses_the_rest() {
-        let (r, mut a) = accounts();
-        let ms = [[0u8; 32], M];
-        assert!(check(&r, &a, &want(&ms)).is_ok());
-        assert_eq!(check(&r, &a, &want(&[[0u8; 32]])).unwrap_err(), Refusal::Measurement);
-        assert_eq!(check(&r, &a, &AttestWant { root: wa::TEST_ROOT, ..want(&ms) }).unwrap_err(), Refusal::NotAttested);
-        a[at::STATUS] = 1;
-        assert_eq!(check(&r, &a, &want(&ms)).unwrap_err(), Refusal::Tcb, "SWHardeningNeeded under UpToDate only");
-        assert!(check(&r, &a, &AttestWant { up_to_date_only: false, ..want(&ms) }).is_ok());
-        a[at::STATUS] = 0;
-        assert_eq!(check(&r, &a, &AttestWant { min_tcb_date: 1_720_000_000, ..want(&ms) }).unwrap_err(), Refusal::Tcb);
-        let e = check_attested(&PROG, &r, (&[7; 32], &ATT, &a), &ATT, &want(&ms));
-        assert_eq!(e.unwrap_err(), Refusal::Account, "an attestation another program wrote");
-        let e = check_attested(&PROG, &r, (&PROG, &[4; 32], &a), &ATT, &want(&ms));
-        assert_eq!(e.unwrap_err(), Refusal::Account, "not the seat's attestation PDA");
+    fn accepts_a_listed_image_on_a_listed_platform_and_refuses_the_rest() {
+        let mut r = request();
+        assert!(check_attested(&r, &want(&IS, &PS)).is_ok());
+        assert_eq!(check_attested(&r, &want(&[[0; 32]], &PS)).unwrap_err(), Refusal::Image, "a listed platform, an unlisted image");
+        assert_eq!(check_attested(&r, &want(&IS, &[[0; 32]])).unwrap_err(), Refusal::Platform, "a listed image, an unlisted platform");
+        assert_eq!(check_attested(&r, &want(&[PLAT], &[IMG])).unwrap_err(), Refusal::Image, "the lists are not one pool");
+        assert_eq!(check_attested(&r, &AttestWant { root: wa::TEST_ROOT, ..want(&IS, &PS) }).unwrap_err(), Refusal::NotAttested);
+        set(&mut r, ap::STATUS, &[1]);
+        assert_eq!(check_attested(&r, &want(&IS, &PS)).unwrap_err(), Refusal::Tcb, "SWHardeningNeeded under UpToDate only");
+        assert!(check_attested(&r, &AttestWant { up_to_date_only: false, ..want(&IS, &PS) }).is_ok());
+        set(&mut r, ap::STATUS, &[0]);
+        assert_eq!(check_attested(&r, &AttestWant { min_tcb_date: 1_720_000_000, ..want(&IS, &PS) }).unwrap_err(), Refusal::Tcb);
     }
 
-    /// The verdict is the release's: a request its seat never released is no answer, another
-    /// seat's record says nothing of it, and a registration that lapsed long ago by any clock (as
-    /// every retired seat's has) changes nothing.
+    /// The verdict is the commitment's: a request its seat never released is no answer, a request
+    /// whose seat was not attested (a zero block) has no appraisal, and no clock is read.
     #[test]
-    fn an_answer_is_its_seats_release_whatever_the_clock_says() {
-        let (mut r, mut a) = accounts();
-        let ms = [M];
-        a[at::VALID_UNTIL..at::VALID_UNTIL + 8].copy_from_slice(&1i64.to_le_bytes());
-        assert!(check(&r, &a, &want(&ms)).is_ok(), "no clock is read");
+    fn an_answer_is_its_requests_appraisal_whatever_the_clock_says() {
+        let mut r = request();
         r[rq::STATE] = rq::COMMITTED;
-        assert_eq!(check(&r, &a, &want(&ms)).unwrap_err(), Refusal::NotAttested, "not released");
+        assert_eq!(check_attested(&r, &want(&IS, &PS)).unwrap_err(), Refusal::NotAttested, "not released");
         r[rq::STATE] = rq::FULFILLED;
-        r[rq::SEAT] ^= 1;
-        assert_eq!(check(&r, &a, &want(&ms)).unwrap_err(), Refusal::NotAttested, "the record of another seat");
-    }
-
-    /// The codes a caller may have learned stay what they were.
-    #[test]
-    fn refusal_codes_are_fixed() {
-        let codes = [Refusal::Account, Refusal::NotAttested, Refusal::Platform, Refusal::Measurement, Refusal::Tcb].map(|r| r as u32);
-        assert_eq!(codes, [0, 1, 2, 3, 4]);
-        let codes = [
-            Refusal::MeasurementVersion,
-            Refusal::TcbEval,
-            Refusal::Advisory,
-            Refusal::Fmspc,
-            Refusal::PpidHash,
-            Refusal::Mrowner,
-            Refusal::Classical,
-        ];
-        assert_eq!(codes.map(|r| r as u32), [6, 7, 8, 10, 11, 12, 13]);
+        r[rq::APPRAISAL..rq::APPRAISAL + ap::LEN].fill(0);
+        assert_eq!(check_attested(&r, &want(&IS, &PS)).unwrap_err(), Refusal::NotAttested, "a seat that was not attested");
     }
 
     #[test]
     fn measurement_version() {
-        let (r, mut a) = accounts();
-        let ms = [M];
-        a[at::MEASUREMENT_VERSION] = 1;
-        assert_eq!(check(&r, &a, &want(&ms)).unwrap_err(), Refusal::MeasurementVersion, "the same bytes under the old definition");
-        a[at::MEASUREMENT_VERSION] = 3;
-        assert_eq!(check(&r, &a, &want(&ms)).unwrap_err(), Refusal::MeasurementVersion);
+        let mut r = request();
+        set(&mut r, ap::MEASUREMENT_VERSION, &[2]);
+        assert_eq!(check_attested(&r, &want(&IS, &PS)).unwrap_err(), Refusal::MeasurementVersion, "the same bytes under the old definition");
+        set(&mut r, ap::MEASUREMENT_VERSION, &[4]);
+        assert_eq!(check_attested(&r, &want(&IS, &PS)).unwrap_err(), Refusal::MeasurementVersion);
     }
 
     #[test]
     fn tcb_evaluation_number() {
-        let (r, a) = accounts();
-        let ms = [M];
-        assert!(check(&r, &a, &AttestWant { min_tcb_eval: 20, ..want(&ms) }).is_ok());
-        assert_eq!(check(&r, &a, &AttestWant { min_tcb_eval: 21, ..want(&ms) }).unwrap_err(), Refusal::TcbEval);
+        let r = request();
+        assert!(check_attested(&r, &AttestWant { min_tcb_eval: 20, ..want(&IS, &PS) }).is_ok());
+        assert_eq!(check_attested(&r, &AttestWant { min_tcb_eval: 21, ..want(&IS, &PS) }).unwrap_err(), Refusal::TcbEval);
     }
 
     #[test]
     fn advisories() {
-        let (r, mut a) = accounts();
-        let ms = [M];
-        a[at::N_ADVISORIES] = 2;
-        a[at::ADVISORIES..at::ADVISORIES + 4].copy_from_slice(&[0x20, 0x05, 0x2a, 0x00]); // 1312, 42
-        assert!(check(&r, &a, &want(&ms)).is_ok(), "a policy that refuses none");
-        assert!(check(&r, &a, &AttestWant { refused_advisories: &[1313, 7], ..want(&ms) }).is_ok());
-        assert_eq!(check(&r, &a, &AttestWant { refused_advisories: &[7, 42], ..want(&ms) }).unwrap_err(), Refusal::Advisory);
+        let mut r = request();
+        set(&mut r, ap::N_ADVISORIES, &[2]);
+        set(&mut r, ap::ADVISORIES, &[0x20, 0x05, 0x2a, 0x00]); // 1312, 42
+        assert!(check_attested(&r, &want(&IS, &PS)).is_ok(), "a policy that refuses none");
+        assert!(check_attested(&r, &AttestWant { refused_advisories: &[1313, 7], ..want(&IS, &PS) }).is_ok());
+        assert_eq!(check_attested(&r, &AttestWant { refused_advisories: &[7, 42], ..want(&IS, &PS) }).unwrap_err(), Refusal::Advisory);
         // An incomplete list could hide a refused one; a policy that refuses none does not care.
-        a[at::N_ADVISORIES] = 2 | at::ADVISORIES_INCOMPLETE;
-        assert_eq!(check(&r, &a, &AttestWant { refused_advisories: &[1313], ..want(&ms) }).unwrap_err(), Refusal::Advisory);
-        assert!(check(&r, &a, &want(&ms)).is_ok());
+        set(&mut r, ap::N_ADVISORIES, &[2 | ap::ADVISORIES_INCOMPLETE]);
+        assert_eq!(check_attested(&r, &AttestWant { refused_advisories: &[1313], ..want(&IS, &PS) }).unwrap_err(), Refusal::Advisory);
+        assert!(check_attested(&r, &want(&IS, &PS)).is_ok());
     }
 
     #[test]
     fn where_a_seat_runs() {
-        let (r, a) = accounts();
-        let ms = [M];
+        let r = request();
         let (f, p, o) = ([0xb0, 0xc0, 0x6f, 0, 0, 0], [0x50; 32], [0x60; 48]);
-        let pinned = AttestWant { fmspcs: &[[0; 6], f], ppid_hashes: &[p], mrowners: &[[1; 48], o], ..want(&ms) };
-        assert!(check(&r, &a, &pinned).is_ok());
-        assert_eq!(check(&r, &a, &AttestWant { fmspcs: &[[0; 6]], ..pinned }).unwrap_err(), Refusal::Fmspc);
-        assert_eq!(check(&r, &a, &AttestWant { ppid_hashes: &[[0x51; 32]], ..pinned }).unwrap_err(), Refusal::PpidHash);
-        assert_eq!(check(&r, &a, &AttestWant { mrowners: &[[1; 48]], ..pinned }).unwrap_err(), Refusal::Mrowner);
+        let pinned = AttestWant { fmspcs: &[[0; 6], f], ppid_hashes: &[p], mrowners: &[[1; 48], o], ..want(&IS, &PS) };
+        assert!(check_attested(&r, &pinned).is_ok());
+        assert_eq!(check_attested(&r, &AttestWant { fmspcs: &[[0; 6]], ..pinned }).unwrap_err(), Refusal::Fmspc);
+        assert_eq!(check_attested(&r, &AttestWant { ppid_hashes: &[[0x51; 32]], ..pinned }).unwrap_err(), Refusal::PpidHash);
+        assert_eq!(check_attested(&r, &AttestWant { mrowners: &[[1; 48]], ..pinned }).unwrap_err(), Refusal::Mrowner);
     }
 
     #[test]
     fn classical_attestation_ends_on_the_consumers_date() {
-        let (r, mut a) = accounts();
-        let ms = [M];
-        assert!(check(&r, &a, &AttestWant { classical_until: REGISTERED, ..want(&ms) }).is_ok(), "registered on the last second");
-        assert_eq!(check(&r, &a, &AttestWant { classical_until: REGISTERED - 1, ..want(&ms) }).unwrap_err(), Refusal::Classical);
-        // A record under another algorithm is not classical: the date does not refuse it.
-        a[at::ALGORITHM] = 2;
-        assert!(check(&r, &a, &AttestWant { classical_until: REGISTERED - 1, ..want(&ms) }).is_ok());
+        let mut r = request();
+        assert!(check_attested(&r, &AttestWant { classical_until: REGISTERED, ..want(&IS, &PS) }).is_ok(), "registered on the last second");
+        assert_eq!(check_attested(&r, &AttestWant { classical_until: REGISTERED - 1, ..want(&IS, &PS) }).unwrap_err(), Refusal::Classical);
+        // An appraisal under another algorithm is not classical: the date does not refuse it.
+        set(&mut r, ap::ALGORITHM, &[2]);
+        assert!(check_attested(&r, &AttestWant { classical_until: REGISTERED - 1, ..want(&IS, &PS) }).is_ok());
     }
 }

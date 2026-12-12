@@ -24,6 +24,7 @@
 //! * [`cluster`]: the Solana clusters the clients know by name, and mainnet's notice.
 //! * [`deployment`]: the base program every program built on sol-pqtlsn reads, fixed at build.
 //! * [`jorts`]: the Everyday80 one-time-signature-under-a-Merkle-tree verifier.
+//! * [`timing`]: the slot times and wall-clock needs every count of slots is derived from.
 
 #![no_std]
 
@@ -38,6 +39,7 @@ pub mod ix;
 pub mod jorts;
 pub mod policy;
 pub mod release;
+pub mod timing;
 
 /// A Solana address from its base58 text, at compile time where it is a constant (a malformed one
 /// fails the build): the programs' fixed ids, mints and build settings.

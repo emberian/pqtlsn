@@ -4,7 +4,7 @@
 // create` send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
 // the escrow crate's); each builder is checked against the Rust client (test/encode.test.mjs).
 
-import { decode, owned, ascii, b58encode, hex, unhex, utf8, eq, cat, key, le, uint, seedAddress, templateSeed } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, unhex, utf8, eq, cat, key, le, uint, seedAddress, templateSeed, acceptOf, seatHeight } from "../explorer/codec.js";
 import { keccak256 } from "../explorer/crypto.js";
 import { meta, SYSTEM, TOKEN_2022 } from "../solana.js";
 
@@ -58,21 +58,83 @@ export function encodeQuery(L, { pointer, type = "number", contentType = "applic
   return out;
 }
 
-/** An https URL as `pqtlsn-sol ask` reads it (`pqtlsn_cli::notarize::parse_https_url`). */
+/** An IPv6 address's text as Rust's `Ipv6Addr` prints it (the longest run of two or more zero
+ *  groups, the first of equal ones, as `::`; lower-case hex; an IPv4-mapped address as
+ *  `::ffff:a.b.c.d`), or null when `s` is not one (a zone included). */
+export function ipv6(s) {
+  if (!/^[0-9a-fA-F:.]+$/.test(s)) return null;
+  const v4 = (t) => {
+    const o = t.split(".");
+    return o.length === 4 && o.every((x) => /^(0|[1-9][0-9]{0,2})$/.test(x) && Number(x) <= 255) ? o.map(Number) : null;
+  };
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const groups = (h) => {
+    if (h === "") return [];
+    const out = [];
+    const parts = h.split(":");
+    for (const [i, g] of parts.entries()) {
+      if (i === parts.length - 1 && g.includes(".")) {
+        const o = v4(g);
+        if (!o) return null;
+        out.push((o[0] << 8) | o[1], (o[2] << 8) | o[3]);
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(g)) out.push(parseInt(g, 16));
+      else return null;
+    }
+    return out;
+  };
+  const head = groups(halves[0]), tail = halves.length === 2 ? groups(halves[1]) : [];
+  if (!head || !tail || (halves.length === 2 && halves[0].includes(".")) ) return null;
+  const n = head.length + tail.length;
+  if (halves.length === 1 ? n !== 8 : n > 7) return null;
+  const seg = [...head, ...Array(8 - n).fill(0), ...tail];
+  if (seg.slice(0, 5).every((x) => x === 0) && seg[5] === 0xffff) return `::ffff:${seg[6] >> 8}.${seg[6] & 255}.${seg[7] >> 8}.${seg[7] & 255}`;
+  let best = { at: 0, len: 0 }, cur = { at: 0, len: 0 };
+  seg.forEach((x, i) => {
+    if (x !== 0) { cur = { at: i + 1, len: 0 }; return; }
+    cur = { at: cur.len ? cur.at : i, len: cur.len + 1 };
+    if (cur.len > best.len) best = { ...cur };
+  });
+  const hx = (a) => a.map((x) => x.toString(16)).join(":");
+  return best.len > 1 ? `${hx(seg.slice(0, best.at))}::${hx(seg.slice(best.at + best.len))}` : hx(seg);
+}
+
+/** An https URL as `pqtlsn-sol ask` reads it (`pqtlsn_cli::notarize::parse_https_url`): an IPv6
+ *  literal in brackets, its host then the address without them in Rust's spelling (`ipv6`). */
 export function parseUrl(url) {
   if (!url.startsWith("https://")) throw new Error("only https:// URLs");
   const rest = url.slice(8);
   if (rest.includes("#") || rest.includes("@")) throw new Error("no fragment or userinfo in the URL");
   const i = rest.indexOf("/");
   const authority = i >= 0 ? rest.slice(0, i) : rest, path = i >= 0 ? rest.slice(i) : "/";
-  const c = authority.lastIndexOf(":");
-  const host = c >= 0 ? authority.slice(0, c) : authority;
-  if (!host || /[\0\r\n\s]/.test(authority)) throw new Error("not a URL host");
+  if (/[\0\r\n\s]/.test(authority)) throw new Error("not a URL host");
   if (/[\0\r\n]/.test(path)) throw new Error("not a URL path");
-  const port = c >= 0 ? Number(authority.slice(c + 1)) : 443;
-  if (!(Number.isInteger(port) && port >= 1 && port <= 65535 && (c < 0 || /^[1-9][0-9]*$/.test(authority.slice(c + 1))))) throw new Error("not a URL port");
+  let host, portText = null;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    host = close > 0 ? ipv6(authority.slice(1, close)) : null;
+    if (!host) throw new Error("not a URL host: an IPv6 address in brackets");
+    const after = authority.slice(close + 1);
+    if (after !== "" && !after.startsWith(":")) throw new Error("not a URL host");
+    if (after !== "") portText = after.slice(1);
+  } else {
+    if (authority.split(":").length > 2) throw new Error("not a URL host: an IPv6 literal goes in brackets");
+    const c = authority.lastIndexOf(":");
+    host = c >= 0 ? authority.slice(0, c) : authority;
+    if (c >= 0) portText = authority.slice(c + 1);
+  }
+  if (!host) throw new Error("not a URL host");
+  const port = portText === null ? 443 : Number(portText);
+  if (!(Number.isInteger(port) && port >= 1 && port <= 65535 && (portText === null || /^[1-9][0-9]*$/.test(portText)))) throw new Error("not a URL port");
   return { host, port, path };
 }
+
+/** A URL's Host value: the host (an IPv6 literal in brackets), with the port unless it is 443
+ *  (`pqtlsn_cli::notarize::HttpsUrl::host_header`). */
+export const hostHeader = ({ host, port }) => {
+  const name = host.includes(":") ? `[${host}]` : host;
+  return port === 443 ? name : `${name}:${port}`;
+};
 
 /** The public GET a prover sends for `url` (pqtlsn_tls::http::build_get_request with no extra
  *  header, as `pqtlsn notarize` builds it: Host names a port other than 443), encoded as seats
@@ -80,11 +142,10 @@ export function parseUrl(url) {
  *  of "pqtlsn/request-template" and the encoding). A port is in the template, so a bet's terms
  *  name it; nothing binds the port a prover dials (docs/ESCROW.md). */
 export function getTemplate(url) {
-  const { host, port, path } = parseUrl(url);
-  const hostHeader = port === 443 ? host : `${host}:${port}`;
-  const text = utf8(`GET ${path} HTTP/1.1\r\nHost: ${hostHeader}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
+  const u = parseUrl(url);
+  const text = utf8(`GET ${u.path} HTTP/1.1\r\nHost: ${hostHeader(u)}\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
   const encoded = cat(be32(text.length), text, be32(0));
-  return { host, port, text, encoded, digest: templateDigest(encoded) };
+  return { host: u.host, port: u.port, text, encoded, digest: templateDigest(encoded) };
 }
 export const templateDigest = (encoded) => keccak256(utf8("pqtlsn/request-template"), encoded);
 
@@ -127,6 +188,14 @@ export function encodePropose(p) {
     Uint8Array.of(m.length), ...m, Uint8Array.of(f.maxStatus ?? 1), le(f.minTcbEval ?? 0, 4), le(BigInt(f.minTcbDate ?? 0), 8), Uint8Array.of(pr.length), ...pr);
 }
 
+/** Bytes of the bet `encodePropose(p)` makes (`Propose::bet_len`): its fixed part, the keys, the
+ *  strike, the name and the neutral lists, then the attested evidence if a measurement is listed. */
+export function betLen(S, p) {
+  const C = S.escrow.consts, m = (p.measurements || []).length;
+  const lists = 3 + 32 * (p.nNeutral + m + (p.provers || []).length) + 13;
+  return C.KEYS + 32 * (p.keys || []).length + utf8(p.strike).length + utf8(p.name).length + lists + (m ? C.ATT_LEN : 0);
+}
+
 /** The escrow program's PDAs and instructions (sol/client/src/escrow.rs `EscrowIx`). */
 export class EscrowIx {
   constructor({ program, mint, token = TOKEN_2022, system = SYSTEM, pda }) {
@@ -160,33 +229,44 @@ export class EscrowIx {
   async settle(payer, bet, aToken, bToken) {
     return this.ix([meta(payer, true, false), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(aToken, false, true), meta(bToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(5));
   }
+  /** `Settle` and `Close` in one transaction (`EscrowIx::settle_and_close`): the stakes paid and the
+   *  bet's and vault's rent back to A at once. */
+  async settleAndClose(payer, bet, aToken, bToken, partyA) { return [await this.settle(payer, bet, aToken, bToken), await this.close(payer, bet, aToken, partyA)]; }
 }
 
 /** The bet in account `acc` (an RPC read) of the escrow program `program`, decoded by `S.escrow`
- *  (layouts-sol.json), with its terms hash recomputed from its bytes; null for any other account. */
+ *  (layouts-sol.json), with its terms hash recomputed from its bytes; null for any other account.
+ *  A bet is sized to its terms (`Bet::read`): its fixed fields, then the keys, the strike, the
+ *  name and the neutral lists in the accept wire form (`acceptOf`), which end the terms; then,
+ *  with a measurement listed, the platforms (PPID hashes, hex) of the attested neutral seats counted
+ *  for each side (one per machine), and nothing else. */
 export function decodeBet(acc, program, S) {
   const B = S.escrow.bet, C = S.escrow.consts;
-  const d = owned(acc, program, B);
+  const d = owned(acc, program, B, { min: true });
   if (!d) return null;
   const f = decode(B, d);
-  const nN = Math.min(f.N_NEUTRAL, C.MAX_NEUTRAL), nK = Math.min(f.N_KEYS, C.MAX_KEYS);
+  if (f.N_KEYS > C.MAX_KEYS || f.STRIKE_LEN > C.MAX_STRIKE) return null;
+  const keysAt = C.KEYS, strikeAt = keysAt + 32 * f.N_KEYS, nameAt = strikeAt + f.STRIKE_LEN, listsAt = nameAt + f.NAME_LEN;
+  if (listsAt > d.length) return null;
+  const lists = acceptOf(d.subarray(listsAt));
+  if (!lists) return null;
+  const termsEnd = listsAt + lists.len;
+  if (d.length - termsEnd !== (lists.measurements.length ? C.ATT_LEN : 0)) return null;
   const bits = (m) => Array.from({ length: 10 }, (_, j) => j).filter((j) => m & (1 << j));
+  const attested = (n, at) => Array.from({ length: Math.min(n, C.MAX_NEUTRAL) }, (_, j) => hex(d.subarray(at + 32 * j, at + 32 * j + 32)));
+  const att = lists.measurements.length ? [attested(f.N_ATT_A, termsEnd), attested(f.N_ATT_B, termsEnd + C.ATT_LEN / 2)] : [[], []];
   return {
     state: STATE_WORDS[f.STATE] || `state ${f.STATE}`, stateCode: f.STATE, row: f.ROW, winner: ["", "A", "B", "refund"][f.WINNER] ?? "?",
     forA: bits(f.FOR_A), forB: bits(f.FOR_B), nEvidence: f.N_EVIDENCE, windowEndSlot: f.WINDOW_END_SLOT, settleSlot: f.SETTLE_SLOT,
-    termsHash: f.TERMS_HASH, termsHashComputed: keccak256(utf8(S.escrow.domains.TERMS), d.subarray(C.TERMS, C.TERMS_END)),
+    termsHash: f.TERMS_HASH, termsHashComputed: keccak256(utf8(S.escrow.domains.TERMS), d.subarray(C.TERMS, termsEnd)),
     partyA: b58encode(f.PARTY_A), partyB: b58encode(f.PARTY_B), id: f.ID, stakeA: f.STAKE_A, stakeB: f.STAKE_B, notBefore: Number(f.NOT_BEFORE),
     acceptDeadlineSlot: f.ACCEPT_DEADLINE_SLOT, windowSlots: f.WINDOW_SLOTS, expirySlot: f.EXPIRY_SLOT, maxSkewS: f.MAX_SKEW_S,
-    rule: f.RULE, q: f.Q, nameOnly: f.NAME_ONLY === 1, strikeKind: f.STRIKE_KIND, strike: ascii(f.STRIKE.subarray(0, f.STRIKE_LEN)), queryIndex: f.QUERY_INDEX,
-    name: ascii(f.NAME.subarray(0, f.NAME_LEN)), topicId: f.TOPIC_ID, template: f.TEMPLATE,
-    seatA: b58encode(f.SEAT_A), seatB: b58encode(f.SEAT_B), neutral: Array.from({ length: nN }, (_, j) => b58encode(f.NEUTRAL.subarray(32 * j, 32 * j + 32))),
-    keys: Array.from({ length: nK }, (_, j) => f.KEYS.subarray(32 * j, 32 * j + 32)), query: f.QUERY,
-    // The neutral side's other lists, and the attested neutral seats counted per side.
-    measurements: Array.from({ length: Math.min(f.N_MEASUREMENTS, C.MAX_NEUTRAL) }, (_, j) => hex(f.MEASUREMENTS.subarray(32 * j, 32 * j + 32))),
-    floors: { maxStatus: f.MAX_STATUS, minTcbEval: f.MIN_TCB_EVAL, minTcbDate: Number(new DataView(f.MIN_TCB_DATE.buffer, f.MIN_TCB_DATE.byteOffset, 8).getBigInt64(0, true)) },
-    provers: Array.from({ length: Math.min(f.N_PROVERS, C.MAX_NEUTRAL) }, (_, j) => b58encode(f.PROVERS.subarray(32 * j, 32 * j + 32))),
-    attestedA: Array.from({ length: Math.min(f.N_ATT_A, C.MAX_NEUTRAL) }, (_, j) => b58encode(f.ATT_A.subarray(32 * j, 32 * j + 32))),
-    attestedB: Array.from({ length: Math.min(f.N_ATT_B, C.MAX_NEUTRAL) }, (_, j) => b58encode(f.ATT_B.subarray(32 * j, 32 * j + 32))),
+    rule: f.RULE, q: f.Q, nameOnly: f.NAME_ONLY === 1, strikeKind: f.STRIKE_KIND, strike: ascii(d.subarray(strikeAt, nameAt)), queryIndex: f.QUERY_INDEX,
+    name: ascii(d.subarray(nameAt, listsAt)), topicId: f.TOPIC_ID, template: f.TEMPLATE,
+    seatA: b58encode(f.SEAT_A), seatB: b58encode(f.SEAT_B), neutral: lists.seats,
+    keys: Array.from({ length: f.N_KEYS }, (_, j) => d.slice(keysAt + 32 * j, keysAt + 32 * j + 32)), query: f.QUERY,
+    // The neutral side's other lists, and the platforms of the attested neutral seats counted per side.
+    measurements: lists.measurements, floors: lists.floors, provers: lists.provers, attestedA: att[0], attestedB: att[1],
   };
 }
 
@@ -238,21 +318,32 @@ export function nativeQuery(L, q) {
   try { return eq(encodeQuery(L, { pointer, type: r.type }), q) ? { pointer, type: r.type } : null; } catch { return null; }
 }
 
-/** The deadline a pool request is given, in slots after its creation: the client's default
- *  (`pqtlsn_sol_client::answer::deadline_slots`), which holds three attempts (a session, the commit
- *  window of a full-record response, the release window and finality each), so a seat that stays
- *  silent costs an attempt and the request is reopened, not lost. */
+/** The deadline a pool request is given, in slots after its creation: the client's default for
+ *  one request that declares no response limit (`pqtlsn_sol_client::answer::deadline_slots(1, 0)`),
+ *  which holds three attempts (a session, the commit window of a response at the largest limit,
+ *  the release window and finality each), so a seat that stays silent costs an attempt and the
+ *  request is reopened, not lost. */
 export const DEADLINE_SLOTS = 3570n;
 
 /** The fees a pool request offers by default, as the Rust client offers them for a seat it knows
- *  no floors of (`pqtlsn_sol_client::answer::default_fees`, by the rule of `pqtlsn_sol_wire::fees`):
- *  each party's stock session floor (under the check the greater of BASE and CHECKED) plus its
- *  floor for each started KiB of the template, from layouts.json's `fees`. DREGG base units. */
-export function defaultFees(L, templateLen, checked) {
-  const F = L.fees, kib = (BigInt(templateLen) + BigInt(F.KIB) - 1n) / BigInt(F.KIB);
+ *  no floors of (`pqtlsn_sol_client::answer::default_fees`, by the rule of `pqtlsn_sol_wire::fees`,
+ *  from layouts.json's `fees`): each party's stock session floor (under the check the greater of
+ *  BASE and CHECKED), its floor for each started KiB of the template, for each request after the
+ *  first, under the check for each record the response limit allows beyond the allowance, and for
+ *  each started KiB the byte limit allows beyond it. The page's requests are one request that
+ *  declares no limit, which the program stores as the largest limits, and the floors price those.
+ *  DREGG base units. */
+export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords = 0, maxBytes = 0 } = {}) {
+  const F = L.fees, C = L.request_consts, KIB = BigInt(F.KIB);
+  const records = BigInt(maxRecords || C.LARGEST_RECORDS), bytes = BigInt(maxBytes || C.MAX_BUFFER);
+  const over = (n, allowance) => (n > allowance ? n - allowance : 0n);
+  const kib = (BigInt(templateLen) + KIB - 1n) / KIB;
+  const extraRecords = checked ? over(records, BigInt(F.ALLOWANCE_RECORDS)) : 0n;
+  const extraKib = over((bytes + KIB - 1n) / KIB, BigInt(F.ALLOWANCE_KIB));
   const floor = (f) => {
     const base = BigInt(f.BASE), c = BigInt(f.CHECKED);
-    return (checked && c > base ? c : base) + kib * BigInt(f.PER_KB);
+    return (checked && c > base ? c : base) + kib * BigInt(f.PER_KB) + BigInt(Math.max(requests - 1, 0)) * BigInt(f.PER_REQUEST)
+      + extraRecords * BigInt(f.PER_RESPONSE_RECORD) + extraKib * BigInt(f.PER_RESPONSE_KB);
   };
   return { seat: floor(F.SEAT), prover: floor(F.PROVER) };
 }
@@ -261,18 +352,23 @@ export function defaultFees(L, templateLen, checked) {
  *  in the order layouts.json's create_request_data lists them, each fixed field at its width; a
  *  field this page has no value for is refused, never guessed. `c` holds nonce, proverFee,
  *  seatFee, deadlineSlot, check, prover (32 or null for any), spki (32), name, templateBytes (the
- *  encoding), url, query. The engines byte is the pool default (`policy::Engines::default_for`:
- *  the authenticated engine only), as every client writes it. `seats` are the 1 to MAX_SEATS seats
+ *  encoding), url, query: one request, no response limit declared. The engines byte is the pool
+ *  default (`policy::Engines::default_for`: the authenticated engine only), as every client writes it. `seats` are the 1 to MAX_SEATS seats
  *  it lists, any one of which may serve it. Accounts as `Ix::create_request`, the requester paying,
  *  its template buffer (`template`: the requester writes it first, `templateUpload`), the seats
  *  last. */
 export async function poolRequestIx({ L, pda, program, mint, builderToken, token = TOKEN_2022 }, requester, requesterToken, seats, c) {
   const T = L.create_request_data;
   const name = utf8(c.name), url = utf8(c.url);
+  const p = key(program);
+  const [req, requestBump] = await pda([utf8("request"), key(requester), le(c.nonce, 8)], p);
+  const [esc, escrowBump] = await pda([utf8("escrow"), req], p);
   const vals = {
-    tag: Uint8Array.of(T.tag), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8),
+    tag: Uint8Array.of(T.tag), request_bump: Uint8Array.of(requestBump), escrow_bump: Uint8Array.of(escrowBump), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8),
     mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
     check: Uint8Array.of(c.check || 0), engines: Uint8Array.of(L.engines.AUTHENTICATED_ONLY),
+    // One request, no response limit declared: the program stores the largest.
+    n_requests: Uint8Array.of(1), max_response_records: le(0, 2), max_response_bytes: le(0, 4),
     prover: c.prover ? key(c.prover) : new Uint8Array(32), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
     url_len: le(url.length, 2), url, queries: c.query,
   };
@@ -282,11 +378,9 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
     if (typeof f.len === "number" && v.length !== f.len) throw new Error(`create_request_data.${f.name}: ${v.length} bytes, the layouts say ${f.len}`);
     return v;
   }));
-  const p = key(program);
-  const req = (await pda([utf8("request"), key(requester), le(c.nonce, 8)], p))[0];
-  const esc = (await pda([utf8("escrow"), req], p))[0];
   const tpl = seedAddress(requester, templateSeed(req), p);
-  const names = L.accounts.CREATE_REQUEST;
+  // A single request takes no results account.
+  const names = L.accounts.CREATE_REQUEST.filter((n) => !/\(more than one request only\)/.test(n));
   const keys = [meta(requester, true, true), meta(requester, true, false), meta(req, false, true), meta(esc, false, true), meta(requesterToken, false, true),
     meta(mint, false, false), meta(token, false, false), meta(SYSTEM, false, false), meta(builderToken, false, false), meta(tpl, false, true)];
   if (names.findIndex((n) => n.startsWith("seat")) !== keys.length || names.length !== keys.length + 1 || !names[keys.length - 1].startsWith("template")) throw new Error("CreateRequest's accounts changed: the page is older than these layouts");
@@ -342,28 +436,32 @@ export function closeTemplateIx({ L, program }, requester, request, buffer) {
   return { program: key(program), data: Uint8Array.of(L.tags.CLOSE_BUFFER), keys: [meta(request, false, true), meta(buffer, false, true), meta(requester, true, true)] };
 }
 
-/** `CreateSeat` of a seat owned by `owner` with first key `pk` (40 bytes) and `expiry` (slot), on the
- *  cluster of `genesis` (32 bytes). The escrow page makes one with a random `pk` nobody holds: a
- *  party's own seat that can never sign, so it never testifies (the bet then rests on its neutral
- *  seats); its link key hash is random too, a key nobody holds. Its address is the digest of what
- *  it was created with (sol-pqtlsn's `Pdas::seat`). */
-export async function createSeatIx({ L, pda, program }, owner, genesis, pk, expiry, linkKey) {
+/** `CreateSeat` of a seat owned by `owner` with first key `pk` (40 bytes) of `height` (1 to
+ *  `jorts::MAX_HEIGHT`: it sizes the seat's leaf bitmap, so its rent) and `expiry` (slot), on the
+ *  cluster of `genesis` (32 bytes). The escrow page makes one with a random `pk` nobody holds, of
+ *  height 1: a party's own seat that can never sign, so it never testifies (the bet then rests on
+ *  its neutral seats); its link key hash is random too, a key nobody holds. Its address is the
+ *  digest of what it was created with (sol-pqtlsn's `Pdas::seat`), whose bump ends the data
+ *  (`ix::create_seat`). */
+export async function createSeatIx({ L, pda, program }, owner, genesis, pk, height, expiry, linkKey) {
   const p = key(program);
   if (linkKey.length !== 32) throw new Error("a link key hash is 32 bytes");
-  const created = cat(genesis, pk, le(expiry, 8), linkKey);
-  const digest = keccak256(utf8("sol-pqtlsn/seat/v2"), key(owner), created);
-  const seat = (await pda([utf8("seat"), digest], p))[0];
+  if (!Number.isInteger(height) || height < 1 || height > L.seat_consts.MAX_HEIGHT) throw new Error(`a seat's key height is 1 to ${L.seat_consts.MAX_HEIGHT}`);
+  const created = cat(genesis, pk, le(expiry, 8), linkKey, Uint8Array.of(height));
+  const digest = keccak256(utf8("sol-pqtlsn/seat/v3"), key(owner), created);
+  const [seat, bump] = await pda([utf8("seat"), digest], p);
   const rec = (await pda([utf8("jorts-key"), pk.subarray(0, 20), pk.subarray(20, 40)], p))[0];
   const names = L.accounts.CREATE_SEAT;
   if (names.length !== 4) throw new Error("CreateSeat's accounts changed: the page is older than these layouts");
-  return { seat, ix: { program: p, keys: [meta(owner, true, true), meta(seat, false, true), meta(rec, false, true), meta(SYSTEM, false, false)], data: cat(Uint8Array.of(L.tags.CREATE_SEAT), created) } };
+  return { seat, ix: { program: p, keys: [meta(owner, true, true), meta(seat, false, true), meta(rec, false, true), meta(SYSTEM, false, false)], data: cat(Uint8Array.of(L.tags.CREATE_SEAT), created, Uint8Array.of(bump)) } };
 }
 
 /** The owner (base58) of `acc` if it is a live seat, in the current layout, of `program` (what
- *  the escrow's `Propose` takes: owner, length, magic); null for any other account. */
+ *  the escrow's `Propose` takes: owner, magic, the length its key height gives); null for any
+ *  other account. */
 export function liveSeatOwner(L, acc, program) {
-  const d = owned(acc, program, { magic: L.magic.seat, len: L.seat.len });
-  return d && b58encode(decode(L.seat, d).OWNER);
+  const d = owned(acc, program, { magic: L.magic.seat, len: L.seat.len }, { min: true });
+  return d && seatHeight(L, d) !== null ? b58encode(decode(L.seat, d).OWNER) : null;
 }
 
 /** The base program's `Settle` of `request` (`Ix::settle_to`): anyone may send it once the request

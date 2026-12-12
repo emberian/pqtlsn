@@ -154,6 +154,8 @@ struct World {
     f: FeedsIx,
     payer: Keypair,
     nonce: u64,
+    /// The platform (PPID hash) of each attested seat made here.
+    platforms: std::collections::HashMap<Address, [u8; 32]>,
 }
 
 fn custom(e: &str) -> Option<u32> {
@@ -169,7 +171,7 @@ impl World {
         svm.set_account(mint, account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000))).unwrap();
         let payer = Keypair::new();
         svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
-        let mut w = World { svm, f: FeedsIx { program: FEEDS, base: BASE, mint }, payer, nonce: 0 };
+        let mut w = World { svm, f: FeedsIx { program: FEEDS, base: BASE, mint }, payer, nonce: 0, platforms: std::collections::HashMap::new() };
         w.set_clock(1_000, START);
         w
     }
@@ -231,8 +233,9 @@ impl World {
     /// A live seat of the base program, owned by a fresh key, declaring [`GENESIS`].
     fn seat(&mut self) -> Address {
         let a = unique();
-        let mut d = vec![0u8; st::LEN];
+        let mut d = vec![0u8; st::len(10)];
         d[..8].copy_from_slice(&st::MAGIC);
+        d[st::HEIGHT] = 10;
         d[st::OWNER..st::OWNER + 32].copy_from_slice(&unique());
         d[st::GENESIS..st::GENESIS + 32].copy_from_slice(&GENESIS);
         self.svm.set_account(a, account(&BASE, 10_000_000, d)).unwrap();
@@ -243,7 +246,14 @@ impl World {
     /// (TDX, running `measurement`, appraised at evaluation `eval`, under Intel's root: the root of
     /// a base program at any id but the test-root one) placed at their addresses.
     fn attested_seat(&mut self, measurement: [u8; 32], eval: u32) -> Address {
+        self.attested_on(measurement, eval, unique())
+    }
+
+    /// [`World::attested_seat`] on the platform whose PPID hash is `platform`: several seat
+    /// identities of one TDX host share it.
+    fn attested_on(&mut self, measurement: [u8; 32], eval: u32, platform: [u8; 32]) -> Address {
         let seat = self.seat();
+        self.platforms.insert(seat, platform);
         let (rec, bump) = soltx::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &seat], &BASE).unwrap();
         let mut a = vec![0u8; at::LEN];
         a[..8].copy_from_slice(&at::MAGIC);
@@ -253,16 +263,22 @@ impl World {
         a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&measurement);
         a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
         a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+        a[at::PPID_HASH..at::PPID_HASH + 32].copy_from_slice(&platform);
         a[at::BUMP] = bump;
         self.svm.set_account(rec, account(&BASE, 10_000_000, a)).unwrap();
         seat
     }
 
-    /// Close `seat`: its account becomes the base program's tombstone of a closed seat.
+    /// What lists taking attested seats by measurement count `seat` as: its platform if it was made
+    /// attested here, else (a seat they list) its address.
+    fn machine(&self, seat: &Address) -> [u8; 32] {
+        self.platforms.get(seat).copied().unwrap_or(*seat)
+    }
+
+    /// Close `seat` as the base program's `CloseSeat` does: the account is gone.
     fn close_seat(&mut self, seat: &Address) {
-        let mut acct = self.svm.get_account(seat).unwrap();
-        acct.data = [&st::CLOSED_MAGIC[..], &[0; 32]].concat();
-        self.svm.set_account(*seat, acct).unwrap();
+        self.svm.set_account(*seat, solana_account::Account::default()).unwrap();
+        assert!(self.svm.get_account(seat).is_none_or(|a| a.lamports == 0 && a.data.is_empty()));
     }
 
     /// A fulfilled request of `seat` for [`price_topic`] dated `date` (unix), `value` its answer.
@@ -492,7 +508,8 @@ fn sponsored(w: &mut World, rate: u64, cap: u64, amount: u64) -> Sponsored {
     let funder = Keypair::new();
     w.svm.airdrop(&funder.pubkey(), 10_000_000_000).unwrap();
     let funder_token = w.token(&funder.pubkey(), 10_000_000_000);
-    let ix = w.f.sponsor(funder.pubkey(), topic, funder_token, 1, rate, cap, &seats(&[seat]), amount).unwrap();
+    // One slot, pinned to the one seat listed.
+    let ix = w.f.sponsor(funder.pubkey(), topic, funder_token, 1, rate, cap, 1, &[seat], &seats(&[seat]), amount).unwrap();
     w.send(&[ix], &[&funder]).unwrap();
     let sponsorship = w.f.sponsorship(&topic, &funder.pubkey(), 1);
     Sponsored { topic, seat, funder, funder_token, sponsorship }
@@ -515,7 +532,11 @@ fn feeds_the_bounty_is_the_cap_after_cap_over_rate_and_never_more() {
     let (rate, cap) = (10, 36_000);
     let s = sponsored(&mut w, rate, cap, 1_000_000);
     let sp_data = w.data(&s.sponsorship);
-    assert_eq!(sp_data.len(), sp::LEN);
+    // Its head, one slot and its lists sized to the one seat they list: 152 + 88 + 48 bytes, and
+    // the rent of those.
+    assert_eq!(sp_data.len(), sp::slot_at(1) + 3 + 32 + 13);
+    assert_eq!(sp_data.len(), 288);
+    assert_eq!(w.lamports(&s.sponsorship), w.svm.minimum_balance_for_rent_exemption(288));
     assert_eq!(w.balance(&w.f.vault(&s.sponsorship)), 1_000_000);
     assert_eq!(w.u32_at(&s.topic, tp::REF_COUNT), 1);
     let keeper = unique();
@@ -538,14 +559,14 @@ fn feeds_a_stale_reading_is_paid_less_and_the_rest_stays_banked() {
     w.wait(5_000);
     let half_age = (i64::from(SKEW) + 60) / 2;
     assert_eq!(w.refresh(&s, &keeper, kt, half_age).unwrap(), 500);
-    assert_eq!(w.u64_at(&s.sponsorship, sp::BANKED), 500);
+    assert_eq!(w.u64_at(&s.sponsorship, sp::slot_at(0) + sp::S_BANKED), 500);
     w.wait(1);
     assert_eq!(w.refresh(&s, &keeper, kt, 0).unwrap(), 501, "the other half and one second's accrual");
-    assert_eq!(w.u64_at(&s.sponsorship, sp::BANKED), 0);
+    assert_eq!(w.u64_at(&s.sponsorship, sp::slot_at(0) + sp::S_BANKED), 0);
     // At max_skew nothing is paid; the accrual stays.
     w.wait(700);
     assert_eq!(w.refresh(&s, &keeper, kt, i64::from(SKEW)).unwrap(), 0);
-    assert_eq!(w.u64_at(&s.sponsorship, sp::BANKED), 700);
+    assert_eq!(w.u64_at(&s.sponsorship, sp::slot_at(0) + sp::S_BANKED), 700);
 }
 
 #[test]
@@ -632,7 +653,7 @@ fn feeds_terms_changes_keep_the_accrual_and_cuts_wait_for_notice() {
     let s = sponsored(&mut w, 10, 5_000, 1_000_000);
     w.wait(100);
     assert_eq!(w.refresh(&s, &keeper, kt, i64::from(SKEW)).unwrap(), 0);
-    assert_eq!(w.u64_at(&s.sponsorship, sp::BANKED), 1_000);
+    assert_eq!(w.u64_at(&s.sponsorship, sp::slot_at(0) + sp::S_BANKED), 1_000);
     let ix = w.f.set_terms(s.funder.pubkey(), s.sponsorship, 1, 600);
     w.send(&[ix], &[&s.funder]).unwrap();
     w.wait(pqtlsn_feeds_read::NOTICE_S);
@@ -695,7 +716,7 @@ fn feeds_several_sponsorships_add_up_and_only_listed_seats_are_paid() {
     w.svm.airdrop(&funder2.pubkey(), 10_000_000_000).unwrap();
     let ft2 = w.token(&funder2.pubkey(), 1_000_000);
     let other_seat = w.seat();
-    let ix = w.f.sponsor(funder2.pubkey(), s.topic, ft2, 7, 5, 300, &seats(&[other_seat, s.seat]), 1_000_000).unwrap();
+    let ix = w.f.sponsor(funder2.pubkey(), s.topic, ft2, 7, 5, 300, 2, &[other_seat, s.seat], &seats(&[other_seat, s.seat]), 1_000_000).unwrap();
     w.send(&[ix], &[&funder2]).unwrap();
     let s2 = w.f.sponsorship(&s.topic, &funder2.pubkey(), 7);
     let keeper = unique();
@@ -721,9 +742,33 @@ fn feeds_several_sponsorships_add_up_and_only_listed_seats_are_paid() {
     let funder3 = Keypair::new();
     w.svm.airdrop(&funder3.pubkey(), 10_000_000_000).unwrap();
     let ft3 = w.token(&funder3.pubkey(), 1_000_000);
-    assert!(w.f.sponsor(funder3.pubkey(), s.topic, ft3, 1, 1, 1, &seats(&[s.seat, s.seat]), 0).is_err());
-    let ix = w.f.sponsor(funder3.pubkey(), s.topic, ft3, 1, 0, 1, &seats(&[s.seat]), 0).unwrap();
-    assert_eq!(w.refused(&[ix], &[&funder3]), err::BAD_DATA);
+    assert!(w.f.sponsor(funder3.pubkey(), s.topic, ft3, 1, 1, 1, 1, &[], &seats(&[s.seat, s.seat]), 0).is_err());
+    assert!(w.f.sponsor(funder3.pubkey(), s.topic, ft3, 1, 0, 1, 1, &[], &seats(&[s.seat]), 0).is_err(), "the builder refuses zero terms");
+    // The program refuses what the builder would not make: zero terms, no slot, more slots than
+    // the seats listed with no measurement, a pin on no listed seat, more pins than slots, more
+    // than MAX_SLOTS.
+    let good = w.f.sponsor(funder3.pubkey(), s.topic, ft3, 1, 1, 1, 1, &[], &seats(&[s.seat]), 0).unwrap();
+    let mut variants: Vec<(&str, Instruction)> = Vec::new();
+    for (why, at, byte) in [("rate 0", 9usize, 0u8), ("no slot", 25, 0), ("two slots, one seat", 25, 2), ("a pin on no seat", 26, 0b10)] {
+        let mut ix = good.clone();
+        if why == "rate 0" {
+            ix.data[at..at + 8].fill(byte);
+        } else {
+            ix.data[at] = byte;
+        }
+        variants.push((why, ix));
+    }
+    let two = w.seat();
+    let mut ix = w.f.sponsor(funder3.pubkey(), s.topic, ft3, 1, 1, 1, 2, &[], &seats(&[s.seat, two]), 0).unwrap();
+    ix.data[25] = 1;
+    ix.data[26] = 0b11;
+    variants.push(("two pins, one slot", ix));
+    let mut ix = w.f.sponsor(funder3.pubkey(), s.topic, ft3, 1, 1, 1, 1, &[], &measured(&[]), 0).unwrap();
+    ix.data[25] = pqtlsn_feeds_read::MAX_SLOTS as u8 + 1;
+    variants.push(("more than MAX_SLOTS", ix));
+    for (why, ix) in variants {
+        assert_eq!(w.refused(&[ix], &[&funder3]), err::BAD_DATA, "{why}");
+    }
 }
 
 /// The program's payments over a long run of random record times, ages and terms changes equal
@@ -836,7 +881,9 @@ fn feeds_a_tally_proposes_at_k_and_finalizes_a_full_window_after_the_last_attest
     let mut w = World::new();
     let window = pqtlsn_feeds_read::MIN_WINDOW_SLOTS;
     let t = tallied(&mut w, 3, 1, 2, window, Some(&[SPKI])).unwrap();
-    assert_eq!(w.data(&t.tally).len(), ta::LEN);
+    // Its lists (three seats) end it: 1,960 + 112 bytes.
+    assert_eq!(w.data(&t.tally).len(), ta::LISTS + 3 + 96 + 13);
+    assert_eq!(w.data(&t.tally).len(), 2_072);
     w.attest(&t, 0, b"42", SPKI).unwrap();
     assert_eq!(w.data(&t.tally)[ta::STATE], ta::PROPOSED);
     w.slots(window - 10);
@@ -899,7 +946,7 @@ fn feeds_tally_refusals_void_and_eight_values() {
     }
     let d = w.data(&t.tally);
     assert_eq!((d[ta::N_VALUES], d[ta::N_COUNTED], d[ta::STATE]), (8, 8, ta::CONTESTED));
-    assert_eq!(ta::counted(&d), &t.seats.concat()[..], "each seat by its address, in the order they attested");
+    assert_eq!(ta::counted(&d), &t.seats.concat()[..], "each seat with no attestation by its address, in the order they attested");
     // VOID at expiry.
     assert!(w.finalize(&t).is_err());
     let expiry = w.u64_at(&t.tally, ta::EXPIRY_SLOT);
@@ -932,7 +979,7 @@ fn feeds_tally_refusals_void_and_eight_values() {
 }
 
 #[test]
-fn feeds_a_closed_tally_leaves_a_tombstone_and_its_terms_are_never_reused() {
+fn feeds_a_closed_tally_returns_all_its_rent_and_its_terms_are_never_reused() {
     let mut w = World::new();
     let t = tallied(&mut w, 3, 2, 2, pqtlsn_feeds_read::MIN_WINDOW_SLOTS, Some(&[SPKI])).unwrap();
     w.attest(&t, 0, b"9", SPKI).unwrap();
@@ -947,16 +994,15 @@ fn feeds_a_closed_tally_leaves_a_tombstone_and_its_terms_are_never_reused() {
     let before = w.lamports(&t.creator.pubkey());
     let rent = w.lamports(&t.tally);
     w.send(&[close], &[&closer]).unwrap();
-    let d = w.data(&t.tally);
-    assert_eq!(d, ta::TOMBSTONE.to_vec());
-    let kept = w.lamports(&t.tally);
-    assert!(kept > 0 && w.lamports(&t.creator.pubkey()) - before == rent - kept);
+    // Closed outright: every lamport of its rent to its creator, nothing left at the address.
+    assert_eq!((w.lamports(&t.tally), w.lamports(&t.creator.pubkey()) - before), (0, rent));
+    assert!(w.data(&t.tally).is_empty());
     assert_eq!(w.u32_at(&t.topic, tp::REF_COUNT), 0);
-    // The same terms again: refused (their expiry has passed, and the address holds the tombstone
-    // for good, so no Tally is ever made there again).
+    // The same terms again, by their creator (the only key whose terms digest names this
+    // address): refused, for their expiry has passed, so no Tally is ever made at the address again.
     let ix = w.f.create_tally(t.creator.pubkey(), t.topic, &t.terms);
     assert_eq!(w.refused(&[ix], &[&t.creator]), err::BAD_DATA);
-    assert_eq!(w.data(&t.tally), ta::TOMBSTONE.to_vec());
+    assert_eq!(w.lamports(&t.tally), 0, "nothing was made there");
     // Other terms land elsewhere.
     let (slot, now) = w.now();
     let other =
@@ -1001,7 +1047,7 @@ fn feeds_latests_and_topics_close_only_when_unused_and_pay_their_payer() {
 
 fn source_key() -> &'static JortsKey {
     static K: std::sync::OnceLock<JortsKey> = std::sync::OnceLock::new();
-    K.get_or_init(|| JortsKey::generate([3; 32], [0x43; 20]))
+    K.get_or_init(|| JortsKey::generate([3; 32], [0x43; 20], k::KEY_HEIGHT))
 }
 
 /// A tree whose key `index` is [`source_key`] and whose other keys are stand-in bytes (they never
@@ -1078,7 +1124,7 @@ impl World {
         seats: &[Address],
     ) -> soltx::Instruction {
         let msg = k::message(&Keccak256, &genesis, &FEEDS, &s.key_topic, &label, timestamp, value);
-        let sig = source_key().sign(leaf, &msg, &[leaf as u8; 20]).expect("a signature");
+        let sig: [u8; k::SIG_LEN] = source_key().sign(leaf, &msg, &[leaf as u8; 20]).expect("a signature").try_into().unwrap();
         self.f.post_signed(
             self.payer.pubkey(),
             s.key_topic,
@@ -1182,6 +1228,15 @@ fn feeds_post_signed_refuses_latests_that_do_not_vouch_alike_and_non_key_topics(
     acct.data[la::VALUE] = if acct.data[la::VALUE] == b'0' { b'1' } else { b'0' };
     w.svm.set_account(wrong, acct).unwrap();
     assert_eq!(custom(&w.post(&s2, label, now, b"1", 12, GENESIS, &s2.seats).unwrap_err()), Some(err::KEY));
+    // Two Latests of seats on one platform (seat identities of one TDX host): one vouch, not two.
+    let s4 = w.source(2, 0, &[SPKI]);
+    let host = Appraisal { measurement: MEASURED, tcb_eval: 17, ppid_hash: [0x99; 32], ..Appraisal::default() };
+    for l in &s4.latests {
+        let mut acct = w.svm.get_account(l).unwrap();
+        acct.data[la::APPRAISAL..la::APPRAISAL + Appraisal::KEPT_LEN].copy_from_slice(&Appraisal::keep(Some(&host)));
+        w.svm.set_account(*l, acct).unwrap();
+    }
+    assert_eq!(custom(&w.post(&s4, label, now, b"1", 16, GENESIS, &s4.seats).unwrap_err()), Some(err::KEY));
     // The same Latest twice.
     let s3 = w.source(1, 0, &[SPKI]);
     let twice = [s3.seats[0], s3.seats[0]];
@@ -1227,7 +1282,7 @@ fn feeds_post_signed_binds_the_genesis_the_seats_declared() {
     let mut ix = w.post_ix(&s3, label, now, b"1", 25, GENESIS, &s3.seats);
     ix.accounts[6].address = s2.seats[0];
     assert_eq!(custom(&w.send_v1(&[ix]).unwrap_err()), Some(err::BAD_ADDRESS));
-    // A seat closed since it vouched: its tombstone declares no cluster.
+    // A seat closed since it vouched: no account declares its cluster.
     w.close_seat(&s3.seats[0]);
     assert_eq!(custom(&w.post(&s3, label, now, b"1", 26, GENESIS, &s3.seats).unwrap_err()), Some(err::GENESIS));
 }
@@ -1282,7 +1337,7 @@ fn feeds_attested_seats_nobody_listed_read_k2_and_a_closed_seats_readings_still_
     };
     assert_eq!(read(&latests, now), Ok((b"7".to_vec(), 2)), "two attested seats nobody listed, each counted once");
 
-    // Seat `a` retires: its seat account is a tombstone now.
+    // Seat `a` retires: its seat account is gone.
     w.close_seat(&a);
     w.wait(5);
     let now = w.now().1;
@@ -1314,11 +1369,13 @@ fn feeds_a_sponsorship_pays_attested_seats_from_their_measurements_slot_through_
     let ft = w.token(&funder.pubkey(), 10_000_000);
     let prover = unique();
     let lists = Lists { provers: vec![prover], ..measured(&[]) };
-    let ix = w.f.sponsor(funder.pubkey(), topic, ft, 1, 10, 1_000, &lists, 1_000_000).unwrap();
+    let ix = w.f.sponsor(funder.pubkey(), topic, ft, 1, 10, 1_000, 1, &[], &lists, 1_000_000).unwrap();
     w.send(&[ix], &[&funder]).unwrap();
     let s = w.f.sponsorship(&topic, &funder.pubkey(), 1);
     let d = w.data(&s);
-    assert_eq!((d[sp::N_SEATS], d[sp::N_MEASUREMENTS], d[sp::N_PROVERS], sp::n_slots(&d)), (0, 1, 1, 1));
+    let a = sp::accept(&d).unwrap();
+    assert_eq!((a.seats.len() / 32, a.measurements.len() / 32, a.provers.len() / 32, sp::n_slots(&d)), (0, 1, 1, 1));
+    assert_eq!(d.len(), sp::slot_at(1) + 3 + 32 + 13 + 32, "the lists end the sponsorship, sized to what they list");
     let (a, b) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
     let keeper = unique();
     let kt = w.token(&keeper, 0);
@@ -1372,6 +1429,8 @@ fn feeds_a_tally_counts_attested_seats_each_once_up_to_its_slots() {
     let (a, b, c) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
     attest(&mut w, a, b"1").unwrap();
     assert_eq!(attest(&mut w, a, b"1").map_err(|e| custom(&e)), Err(Some(err::NOT_NEWER)), "a seat counts once");
+    let a2 = w.attested_on(MEASURED, 17, w.machine(&a));
+    assert_eq!(attest(&mut w, a2, b"1").map_err(|e| custom(&e)), Err(Some(err::NOT_NEWER)), "another seat identity of a's machine: a counted already");
     let other = w.attested_seat([0x6e; 32], 17);
     assert_eq!(attest(&mut w, other, b"1").map_err(|e| custom(&e)), Err(Some(err::MEASUREMENT)));
     // Seat b retired since: its reading still attests.
@@ -1380,7 +1439,186 @@ fn feeds_a_tally_counts_attested_seats_each_once_up_to_its_slots() {
     attest(&mut w, c, b"2").unwrap();
     let d = w.data(&tally);
     assert_eq!((d[ta::STATE], ta::final_value(&d)), (ta::FINAL, Some((TYPE_NUMBER, &b"2"[..]))));
-    assert_eq!(ta::counted(&d), &[a, b, c].concat()[..]);
+    assert_eq!(ta::counted(&d), &[w.machine(&a), w.machine(&b), w.machine(&c)].concat()[..], "each attested seat by its machine");
     let late = w.attested_seat(MEASURED, 17);
     assert_eq!(attest(&mut w, late, b"2").map_err(|e| custom(&e)), Err(Some(err::FULL)), "all three slots used");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Floating slots.
+
+/// A sponsorship of the price topic paying attested seats running [`MEASURED`] (and the seats
+/// `pinned`, listed and each pinned to a slot) with `n` slots at `rate` and `cap`.
+struct Slotted {
+    topic: Address,
+    sponsorship: Address,
+    keeper_token: Address,
+    keeper: Address,
+}
+
+fn slotted(w: &mut World, n: u8, pinned: &[Address], rate: u64, cap: u64) -> Slotted {
+    let topic = w.create_topic(&price_topic());
+    let funder = Keypair::new();
+    w.svm.airdrop(&funder.pubkey(), 10_000_000_000).unwrap();
+    let ft = w.token(&funder.pubkey(), 100_000_000);
+    let id = w.nonce;
+    w.nonce += 1;
+    let ix = w.f.sponsor(funder.pubkey(), topic, ft, id, rate, cap, n, pinned, &measured(pinned), 100_000_000).unwrap();
+    w.send(&[ix], &[&funder]).unwrap();
+    let keeper = unique();
+    let keeper_token = w.token(&keeper, 0);
+    Slotted { topic, sponsorship: w.f.sponsorship(&topic, &funder.pubkey(), id), keeper_token, keeper }
+}
+
+impl World {
+    /// Record a reading of `seat` dated `back` seconds ago with `s`; what its keeper was paid.
+    fn refresh_slot(&mut self, s: &Slotted, seat: Address, back: i64) -> u64 {
+        let before = self.balance(&s.keeper_token);
+        let r = self.req(seat, s.keeper, self.now().1 - back, b"7");
+        self.record(s.topic, &r, s.keeper_token, &[s.sponsorship]).unwrap();
+        self.balance(&s.keeper_token) - before
+    }
+    /// Each slot's holding machine (zero: none).
+    fn holders(&self, s: &Slotted) -> Vec<[u8; 32]> {
+        let d = self.data(&s.sponsorship);
+        (0..sp::n_slots(&d)).map(|i| sp::slot(&d, i).unwrap().machine).collect()
+    }
+}
+
+/// Two attested seats nobody listed each take a slot of a two-slot sponsorship, and each of their
+/// refreshes is paid its own slot's accrual.
+#[test]
+fn feeds_two_attested_seats_nobody_listed_each_hold_a_slot_and_each_refresh_is_paid() {
+    let mut w = World::new();
+    let s = slotted(&mut w, 2, &[], 1, 1_000);
+    assert_eq!(w.data(&s.sponsorship).len(), sp::slot_at(2) + 3 + 32 + 13, "152 + 2 x 88 + the lists");
+    let (a, b) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
+    w.wait(100);
+    assert_eq!(w.refresh_slot(&s, a, 0), 100);
+    assert_eq!(w.refresh_slot(&s, b, 0), 100, "the other slot, accrued since the sponsorship began");
+    assert_eq!(w.holders(&s), [w.machine(&a), w.machine(&b)]);
+    w.wait(50);
+    assert_eq!((w.refresh_slot(&s, a, 0), w.refresh_slot(&s, b, 0)), (50, 50), "each its own slot");
+    assert_eq!(w.holders(&s), [w.machine(&a), w.machine(&b)]);
+}
+
+/// No slot is held against newcomers: a third machine's refresh takes over the slot paid longest
+/// ago and is paid its accrual since; the seat it displaced, refreshing a moment later, takes the
+/// other slot and is paid only the accrual since that slot's last paid refresh. A reading no newer
+/// than any slot's last paid one pays nothing and is still recorded.
+#[test]
+fn feeds_a_newcomer_takes_the_slot_paid_longest_ago_and_a_lost_race_pays_little() {
+    let mut w = World::new();
+    let s = slotted(&mut w, 2, &[], 1, 1_000);
+    let (a, b, c) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
+    w.wait(100);
+    w.refresh_slot(&s, a, 0);
+    w.refresh_slot(&s, b, 0);
+    w.wait(30);
+    assert_eq!(w.refresh_slot(&s, a, 0), 30);
+    w.wait(10);
+    // b's slot was paid longest ago (40 s): c takes it, though b refreshed within the topic's skew.
+    assert_eq!(w.refresh_slot(&s, c, 0), 40);
+    assert_eq!(w.holders(&s), [w.machine(&a), w.machine(&c)]);
+    // b loses that race: its reading of the same second takes a's slot, paid 10 s.
+    assert_eq!(w.refresh_slot(&s, b, 0), 10);
+    assert_eq!(w.holders(&s), [w.machine(&b), w.machine(&c)]);
+    // a, displaced, with a reading older than both slots' last paid ones: paid nothing, recorded.
+    let count = w.u32_at(&w.f.latest(&s.topic, &a), la::COUNT);
+    w.wait(5);
+    let before = w.data(&s.sponsorship);
+    assert_eq!(w.refresh_slot(&s, a, 6), 0);
+    assert_eq!(w.data(&s.sponsorship), before, "no slot changed");
+    assert_eq!(w.u32_at(&w.f.latest(&s.topic, &a), la::COUNT), count + 1);
+}
+
+/// A machine holds one slot whatever number of seat identities it registers: its own refreshes,
+/// and another identity's, pay its slot, never the second slot, which waits (banking up to the cap)
+/// for another machine.
+#[test]
+fn feeds_one_machine_holds_one_slot_however_many_seat_identities_it_runs() {
+    let mut w = World::new();
+    let s = slotted(&mut w, 2, &[], 1, 1_000);
+    let host = unique();
+    let (a, a2) = (w.attested_on(MEASURED, 17, host), w.attested_on(MEASURED, 17, host));
+    let b = w.attested_seat(MEASURED, 17);
+    w.wait(100);
+    assert_eq!(w.refresh_slot(&s, a, 0), 100);
+    w.wait(10);
+    assert_eq!(w.refresh_slot(&s, a, 0), 10, "its own slot again, not the empty one");
+    w.wait(10);
+    assert_eq!(w.refresh_slot(&s, a2, 0), 10, "a second identity of the host: the host's slot");
+    assert_eq!(w.holders(&s), [host, [0; 32]]);
+    let d = w.data(&s.sponsorship);
+    assert_eq!(sp::slot(&d, 0).unwrap().seat, a2, "the slot names the identity that refreshed it last");
+    w.wait(2_000);
+    assert_eq!(w.refresh_slot(&s, b, 0), 1_000, "another machine takes the empty slot, its accrual capped");
+    assert_eq!(w.holders(&s), [host, w.machine(&b)]);
+}
+
+/// A pinned slot is refreshed by its seat only: attested seats take the unpinned slot from each
+/// other and never the pinned one, whose accrual waits for its seat.
+#[test]
+fn feeds_a_pinned_slot_is_refreshed_only_by_its_seat() {
+    let mut w = World::new();
+    let p = w.seat();
+    let s = slotted(&mut w, 2, &[p], 1, 1_000);
+    let d = w.data(&s.sponsorship);
+    assert!(sp::slot(&d, 0).is_some_and(|x| x.pinned && x.seat == p));
+    let (x, y) = (w.attested_seat(MEASURED, 17), w.attested_seat(MEASURED, 17));
+    w.wait(300);
+    assert_eq!(w.refresh_slot(&s, x, 0), 300);
+    w.wait(20);
+    assert_eq!(w.refresh_slot(&s, y, 0), 20, "the unpinned slot taken over, the pinned one left");
+    assert_eq!(w.holders(&s), [p, w.machine(&y)]);
+    assert_eq!(w.refresh_slot(&s, p, 0), 320, "the pinned seat: its slot's whole accrual");
+    assert_eq!(w.holders(&s), [p, w.machine(&y)]);
+    assert_eq!(sp::slot(&w.data(&s.sponsorship), 0).unwrap().seat, p);
+}
+
+/// Over a long run of refreshes by five machines (two identities on one host) racing for three
+/// slots, with random ages, every payment is what the library's slot rule and bounty say, and the
+/// total never exceeds the sponsorship's slots' worth, `n x (rate x T + cap)`.
+#[test]
+fn feeds_a_sponsorships_payout_never_exceeds_its_slots_worth() {
+    let mut w = World::new();
+    let (rate, cap, n) = (3u64, 900u64, 3u8);
+    let s = slotted(&mut w, n, &[], rate, cap);
+    let host = unique();
+    let mut seats: Vec<Address> = (0..4).map(|_| w.attested_seat(MEASURED, 17)).collect();
+    seats.extend([w.attested_on(MEASURED, 17, host), w.attested_on(MEASURED, 17, host)]);
+    let t0 = w.now().1;
+    let vault = w.f.vault(&s.sponsorship);
+    let mut last_date = std::collections::HashMap::new();
+    let (mut total, mut x) = (0u64, 0x2545_f491_4f6c_dd1du64);
+    let mut next = |m: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % m
+    };
+    for _ in 0..60 {
+        w.wait(next(200) as i64);
+        let seat = seats[next(seats.len() as u64) as usize];
+        let now = w.now().1;
+        // A Latest takes only a newer reading of its seat.
+        let floor = last_date.get(&seat).copied().unwrap_or(0);
+        let date = (now - next(i64::from(SKEW) as u64) as i64).max(floor + 1);
+        if date > now {
+            continue;
+        }
+        last_date.insert(seat, date);
+        let d = w.data(&s.sponsorship);
+        let want = sp::choose(&d, &seat, &w.machine(&seat), date as u64, now).map_or(0, |i| {
+            let x = sp::slot(&d, i).unwrap();
+            bounty::refresh(bounty::Slot { last_paid: x.last_paid, banked: x.banked }, rate, cap, now, date as u64, SKEW, w.balance(&vault)).1
+        });
+        let got = w.refresh_slot(&s, seat, now - date);
+        assert_eq!(got, want, "at {now}");
+        total += got;
+        assert!(u128::from(total) <= u128::from(n) * (u128::from(rate) * (now - t0) as u128 + u128::from(cap)), "total {total} at {now}");
+        let held: Vec<[u8; 32]> = w.holders(&s).into_iter().filter(|m| *m != [0; 32]).collect();
+        assert!(held.iter().enumerate().all(|(i, m)| !held[..i].contains(m)), "one machine, one slot");
+    }
+    assert!(total > 0);
 }

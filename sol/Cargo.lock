@@ -2685,6 +2685,7 @@ name = "pqtlsn-explorer-extract"
 version = "0.1.0"
 dependencies = [
  "pqtlsn-sol-extract",
+ "pqtlsn-sol-wire",
 ]
 
 [[package]]
@@ -2795,6 +2796,7 @@ version = "0.1.0"
 dependencies = [
  "p256",
  "pinocchio",
+ "pinocchio-system",
  "pqtlsn-sbf-crypto",
  "pqtlsn-sol-extract",
  "pqtlsn-sol-program",
@@ -2948,6 +2950,7 @@ dependencies = [
  "p256",
  "p384",
  "pqtlsn-crypto",
+ "pqtlsn-wire",
  "rsa",
  "rustls-pki-types",
  "rustls-webpki",

@@ -122,20 +122,20 @@ fn create_pda(id: &Address, payer: &AccountView, acc: &AccountView, seeds: &[&[u
 }
 
 fn sentry_ok(id: &Address, s: &AccountView) -> ProgramResult {
-    if !s.owned_by(id) || s.data_len() != S::LEN || s.try_borrow()?[..8] != S::MAGIC {
+    if !s.owned_by(id) || crate::SentryView::new(&s.try_borrow()?).is_none() {
         return Err(no(refuse::ACCOUNT));
     }
     Ok(())
 }
 
-/// The artifact is this program's, belongs to `sentry`, and has a length its names allow.
+/// The artifact is this program's, belongs to `sentry`, and has the length its head says.
 fn artifact_ok(id: &Address, sentry: &AccountView, art: &AccountView) -> ProgramResult {
     if !art.owned_by(id) || art.data_len() < A::NAMES {
         return Err(no(refuse::ACCOUNT));
     }
     let d = art.try_borrow()?;
     let names = crate::names_len(&d).ok_or(no(refuse::ACCOUNT))?;
-    if d[..8] != A::MAGIC || d[A::SENTRY..A::SENTRY + 32] != *sentry.address().as_array() || !A::valid_len(d.len(), names) {
+    if d[..8] != A::MAGIC || d[A::SENTRY..A::SENTRY + 32] != *sentry.address().as_array() || A::Slots::of(&d).map(|s| s.len(names)) != Some(d.len()) {
         return Err(no(refuse::ACCOUNT));
     }
     Ok(())
@@ -156,34 +156,48 @@ fn grow(payer: &AccountView, acc: &mut AccountView, len: usize) -> ProgramResult
     acc.resize(len)
 }
 
-/// Write the keys, the accepted seats, measurements, floors and provers, and the age limit into
-/// the sentry's bytes.
-fn put_terms(c: &mut [u8], name: &[u8], cur: &mut Cursor<'_>) -> ProgramResult {
-    let max_age = cur.u32()?;
-    let n_keys = usize::from(cur.u8()?);
-    if n_keys == 0 || n_keys > S::MAX_KEYS {
-        return Err(no(refuse::TERMS));
+/// The terms `Init` and `SetTerms` carry: the age limit, the pinned keys (32 bytes each) and the
+/// accepted lists.
+struct NewTerms<'a> {
+    max_age: u32,
+    keys: &'a [u8],
+    accept: Accept<'a>,
+}
+
+impl<'a> NewTerms<'a> {
+    fn parse(cur: &mut Cursor<'a>) -> Result<Self, ProgramError> {
+        let max_age = cur.u32()?;
+        let n_keys = usize::from(cur.u8()?);
+        if n_keys == 0 || n_keys > S::MAX_KEYS {
+            return Err(no(refuse::TERMS));
+        }
+        let keys = cur.take(32 * n_keys)?;
+        let (accept, rest) = Accept::parse(cur.0).ok_or(no(refuse::TERMS))?;
+        Cursor(rest).end()?;
+        Ok(Self { max_age, keys, accept })
     }
-    let keys = cur.take(32 * n_keys)?;
-    let (accept, rest) = Accept::parse(cur.0).ok_or(no(refuse::TERMS))?;
-    Cursor(rest).end()?;
-    c[S::MAX_AGE..S::MAX_AGE + 4].copy_from_slice(&max_age.to_le_bytes());
-    c[S::N_KEYS] = n_keys as u8;
-    c[S::N_SEATS] = (accept.seats.len() / 32) as u8;
-    c[S::N_MEASUREMENTS] = (accept.measurements.len() / 32) as u8;
-    c[S::N_PROVERS] = (accept.provers.len() / 32) as u8;
-    c[S::MAX_STATUS..S::MAX_STATUS + pqtlsn_sol_wire::accept::Floors::LEN].copy_from_slice(&accept.floors.to_bytes());
-    c[S::SERVER_IDS..S::NAME].fill(0);
-    for (k, spki) in keys.chunks_exact(32).enumerate() {
-        let spki: &[u8; 32] = spki.try_into().map_err(|_| no(refuse::TERMS))?;
-        let sid = pqtlsn_wire::digest::server_id(&Kec, name, spki).ok_or(no(refuse::TERMS))?;
-        c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)].copy_from_slice(&sid);
-        c[S::SPKIS + 32 * k..S::SPKIS + 32 * (k + 1)].copy_from_slice(spki);
+
+    /// The sentry's bytes for these terms under a name of `name` bytes.
+    fn len(&self, name: usize) -> usize {
+        S::len(name, self.keys.len() / 32, self.accept.encoded_len())
     }
-    c[S::SEATS..S::SEATS + accept.seats.len()].copy_from_slice(accept.seats);
-    c[S::MEASUREMENTS..S::MEASUREMENTS + accept.measurements.len()].copy_from_slice(accept.measurements);
-    c[S::PROVERS..S::PROVERS + accept.provers.len()].copy_from_slice(accept.provers);
-    Ok(())
+
+    /// Into the sentry's bytes `c` (already [`Self::len`] long, its name written): the age limit,
+    /// each key's server id under `name` and the key, and the lists.
+    fn write(&self, c: &mut [u8], name: &[u8]) -> ProgramResult {
+        let nk = self.keys.len() / 32;
+        c[S::MAX_AGE..S::MAX_AGE + 4].copy_from_slice(&self.max_age.to_le_bytes());
+        c[S::N_KEYS] = nk as u8;
+        let (ids, spkis) = (S::server_ids_at(name.len()), S::spkis_at(name.len(), nk));
+        for (k, spki) in self.keys.chunks_exact(32).enumerate() {
+            let spki: &[u8; 32] = spki.try_into().map_err(|_| no(refuse::TERMS))?;
+            let sid = pqtlsn_wire::digest::server_id(&Kec, name, spki).ok_or(no(refuse::TERMS))?;
+            c[ids + 32 * k..ids + 32 * (k + 1)].copy_from_slice(&sid);
+            c[spkis + 32 * k..spkis + 32 * (k + 1)].copy_from_slice(spki);
+        }
+        self.accept.write(&mut c[S::accept_at(name.len(), nk)..]).ok_or(no(refuse::TERMS))?;
+        Ok(())
+    }
 }
 
 fn init(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -197,7 +211,8 @@ fn init(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if !matches!(source, crate::SOURCE_CRATES_IO | crate::SOURCE_OSV) || !crate::valid_host(name) {
         return Err(no(refuse::TERMS));
     }
-    let bump = create_pda(id, creator, sentry, &[S::SEED, creator.address().as_ref()], S::LEN)?;
+    let terms = NewTerms::parse(&mut cur)?;
+    let bump = create_pda(id, creator, sentry, &[S::SEED, creator.address().as_ref()], terms.len(name.len()))?;
     let mut c = sentry.try_borrow_mut()?;
     c[..8].copy_from_slice(&S::MAGIC);
     c[S::ADMIN..S::ADMIN + 32].copy_from_slice(creator.address().as_ref());
@@ -205,20 +220,34 @@ fn init(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     c[S::BUMP] = bump;
     c[S::NAME_LEN] = name.len() as u8;
     c[S::NAME..S::NAME + name.len()].copy_from_slice(name);
-    put_terms(&mut c, name, &mut cur)
+    terms.write(&mut c, name)
 }
 
 fn set_terms(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [admin, sentry] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [admin, sentry, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     sentry_ok(id, sentry)?;
-    let mut c = sentry.try_borrow_mut()?;
-    if !admin.is_signer() || c[S::ADMIN..S::ADMIN + 32] != *admin.address().as_array() {
-        return Err(ProgramError::MissingRequiredSignature);
+    let (name, n) = {
+        let c = sentry.try_borrow()?;
+        if !admin.is_signer() || c[S::ADMIN..S::ADMIN + 32] != *admin.address().as_array() {
+            return Err(ProgramError::MissingRequiredSignature);
+        }
+        let v = crate::SentryView::new(&c).ok_or(no(refuse::ACCOUNT))?;
+        let mut name = [0u8; S::MAX_NAME];
+        name[..v.name().len()].copy_from_slice(v.name());
+        (name, v.name().len())
+    };
+    let terms = NewTerms::parse(&mut Cursor(d))?;
+    let len = terms.len(n);
+    if len > sentry.data_len() {
+        grow(admin, sentry, len)?;
+    } else if len < sentry.data_len() {
+        // The rent of the bytes dropped goes back to the admin.
+        sentry.resize(len)?;
+        let extra = sentry.lamports().saturating_sub(Rent::get()?.try_minimum_balance(len)?);
+        sentry.set_lamports(sentry.lamports() - extra);
+        admin.set_lamports(admin.lamports().checked_add(extra).ok_or(ProgramError::ArithmeticOverflow)?);
     }
-    let mut name = [0u8; S::MAX_NAME];
-    let n = usize::from(c[S::NAME_LEN]);
-    name[..n].copy_from_slice(&c[S::NAME..S::NAME + n]);
-    put_terms(&mut c, &name[..n], &mut Cursor(d))
+    terms.write(&mut sentry.try_borrow_mut()?, &name[..n])
 }
 
 fn track(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -232,12 +261,12 @@ fn track(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     cur.end()?;
     {
         let c = sentry.try_borrow()?;
+        let v = crate::SentryView::new(&c).ok_or(no(refuse::ACCOUNT))?;
         // An artifact's history is of crates.io readings; an OSV sentry only holds keys and seats.
-        if c[S::SOURCE] != crate::SOURCE_CRATES_IO {
+        if v.source() != crate::SOURCE_CRATES_IO {
             return Err(no(refuse::TERMS));
         }
-        let n = usize::from(c[S::NAME_LEN]);
-        crate::template_digest(&Kec, c[S::SOURCE], &c[S::NAME..S::NAME + n], krate, version).ok_or(no(refuse::TERMS))?;
+        crate::template_digest(&Kec, v.source(), v.name(), krate, version).ok_or(no(refuse::TERMS))?;
     }
     let key = crate::artifact_key(&Kec, krate, version);
     let bump = create_pda(id, payer, art, &[A::SEED, sentry.address().as_ref(), &key], A::len(krate.len() + version.len()))?;
@@ -252,25 +281,17 @@ fn track(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// The base program's attestation account of the seat of the request `r` (its bytes, or `None` if
-/// it does not exist): `record` must be at `["attest", seat]` of the base program, existing or not,
-/// so that no caller can leave a seat's record out of what is kept of its reading.
-fn seat_record<'a>(r: &[u8], record: &'a AccountView) -> Result<Option<pinocchio::account::Ref<'a, [u8]>>, ProgramError> {
-    let seat = r.get(account::request::SEAT..account::request::SEAT + 32).ok_or(no(refuse::NOT_REQUEST))?;
-    let (at, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, seat], &BASE);
-    if record.address() != &at {
-        return Err(no(refuse::ACCOUNT));
-    }
-    Ok(if record.owned_by(&BASE) { Some(record.try_borrow()?) } else { None })
-}
-
-/// The reading `request` is of the artifact's (crate, version) under the sentry's terms, its seat's
-/// attestation read from `record`; with `fresh`, within the sentry's age limit.
+/// The reading response `index` of `request` is of the artifact's (crate, version) under the
+/// sentry's terms, the request's list being the one of `digests` (its later responses read from
+/// its results account `results`, an account of the base program or none), its seat's appraisal
+/// the one `Commit` copied into it; with `fresh`, within the sentry's age limit.
+#[allow(clippy::too_many_arguments)]
 fn reading(
     sentry: &AccountView,
     art: &AccountView,
     request: &AccountView,
-    record: &AccountView,
+    results: &AccountView,
+    (index, digests): (usize, &[[u8; 32]]),
     now: u64,
     fresh: bool,
 ) -> Result<Reading, ProgramError> {
@@ -295,39 +316,36 @@ fn reading(
             return Err(no(refuse::NOT_REQUEST));
         }
     }
-    let rec = seat_record(&r, record)?;
     let o = art.try_borrow()?;
-    let mut ids = [[0u8; 32]; S::MAX_KEYS];
-    let nk = usize::from(c[S::N_KEYS]).min(S::MAX_KEYS);
-    for (k, id) in ids.iter_mut().enumerate().take(nk) {
-        id.copy_from_slice(&c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)]);
-    }
+    let v = crate::SentryView::new(&c).ok_or(no(refuse::ACCOUNT))?;
     let (krate, version) = crate::artifact_names(&o).ok_or(no(refuse::ACCOUNT))?;
-    let host = &c[S::NAME..S::NAME + usize::from(c[S::NAME_LEN])];
     let terms = Terms {
-        source: c[S::SOURCE],
-        server_ids: &ids[..nk],
-        accept: crate::accept_of(&c).ok_or(no(refuse::ACCOUNT))?,
+        source: v.source(),
+        server_ids: v.server_ids(),
+        accept: v.accept(),
         root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
-        template: crate::template_digest(&Kec, c[S::SOURCE], host, krate, version).ok_or(no(refuse::TERMS))?,
+        template: crate::template_digest(&Kec, v.source(), v.name(), krate, version).ok_or(no(refuse::TERMS))?,
         krate,
         version,
     };
-    let max_age = fresh.then(|| u64::from(u32::from_le_bytes(c[S::MAX_AGE..S::MAX_AGE + 4].try_into().unwrap_or([0; 4]))));
-    crate::reading_of(&r, *request.address().as_array(), &terms, rec.as_deref(), now, max_age).map_err(no)
+    let max_age = fresh.then(|| u64::from(v.max_age()));
+    let res = if results.owned_by(&BASE) { Some(results.try_borrow()?) } else { None };
+    let at = crate::At { index, digests, results: res.as_deref().unwrap_or(&[]) };
+    crate::reading_of(&Kec, &r, *request.address().as_array(), &terms, &at, now, max_age).map_err(no)
 }
 
 fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [caller, sentry, art, request, record, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [caller, sentry, art, request, results, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     if !caller.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
     sentry_ok(id, sentry)?;
     artifact_ok(id, sentry, art)?;
-    Cursor(d).end()?;
+    let (index, digests, rest) = crate::at_of(d).ok_or(no(refuse::TERMS))?;
+    Cursor(rest).end()?;
     let clock = Clock::get()?;
     let now = u64::try_from(clock.unix_timestamp).unwrap_or(0);
-    let r = reading(sentry, art, request, record, now, true)?;
+    let r = reading(sentry, art, request, results, (index, digests), now, true)?;
     let (h, alarm, need) = {
         let o = art.try_borrow()?;
         let mut h = History::read(&o).ok_or(no(refuse::ACCOUNT))?;
@@ -345,20 +363,22 @@ fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 }
 
 fn contradict(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [caller, sentry, art, req_a, req_b, rec_a, rec_b, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [caller, sentry, art, req_a, req_b, res_a, res_b, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     if !caller.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
     sentry_ok(id, sentry)?;
     artifact_ok(id, sentry, art)?;
-    Cursor(d).end()?;
+    let (ia, da, rest) = crate::at_of(d).ok_or(no(refuse::TERMS))?;
+    let (ib, db, rest) = crate::at_of(rest).ok_or(no(refuse::TERMS))?;
+    Cursor(rest).end()?;
     if req_a.address() == req_b.address() {
         return Err(no(refuse::NO_CONTRADICTION));
     }
     let clock = Clock::get()?;
     let now = u64::try_from(clock.unix_timestamp).unwrap_or(0);
-    let ra = reading(sentry, art, req_a, rec_a, now, false)?;
-    let rb = reading(sentry, art, req_b, rec_b, now, false)?;
+    let ra = reading(sentry, art, req_a, res_a, (ia, da), now, false)?;
+    let rb = reading(sentry, art, req_b, res_b, (ib, db), now, false)?;
     let kind = crate::conflict(&ra, &rb);
     if kind == 0 {
         return Err(no(refuse::NO_CONTRADICTION));

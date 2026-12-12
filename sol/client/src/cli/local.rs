@@ -60,6 +60,11 @@ pub struct UpArgs {
     /// (repeat for several: a consumer program's PDA that pays its requests' fees, say).
     #[arg(long = "dregg-for")]
     pub dregg_for: Vec<String>,
+    /// Start the ledger at this slot (`solana-test-validator --warp-slot`): a second validator
+    /// standing in for the first must be ahead of every slot a seat already read from it, since a
+    /// seat takes no account from a chain behind what it has seen.
+    #[arg(long)]
+    pub warp_slot: Option<u64>,
 }
 
 /// DREGG minted to the payer, base units (1,000,000 DREGG).
@@ -258,6 +263,9 @@ fn up(g: &Global, a: &UpArgs, out: &mut Out) -> Res<()> {
     cmd.arg("--ledger").arg(&ledger).args(["--reset", "--quiet", "--rpc-port", &a.rpc_port.to_string()]);
     cmd.args(["--faucet-port", &port(1001)?.to_string(), "--gossip-port", &port(2)?.to_string()]);
     cmd.args(["--dynamic-port-range", &format!("{}-{}", port(100)?, port(400)?)]);
+    if let Some(s) = a.warp_slot {
+        cmd.args(["--warp-slot", &s.to_string()]);
+    }
     cmd.arg("--bpf-program").arg(b58(&base)).arg(&base_so);
     let mut deployed = vec![("base", base)];
     let mut skipped = Vec::new();

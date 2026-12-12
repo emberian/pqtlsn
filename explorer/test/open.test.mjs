@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { createCipheriv } from "node:crypto";
 import { tile, openRecords, chainOutcome } from "../tls.js";
-import { trafficKeyIv, keccak256 } from "../crypto.js";
+import { trafficKeyIv, nextTrafficSecret, keccak256 } from "../crypto.js";
 import { extractor } from "../extract.js";
 import { Layouts, b58encode, cat } from "../codec.js";
 import { gather, openFromLedger, wholeHistory } from "../history.js";
@@ -25,12 +25,12 @@ if ((!existsSync(WASM) || !existsSync(VECTORS)) && process.env.PQTLSN_NO_SKIP) t
 const unhex = (s) => Uint8Array.from(s.match(/../g) || [], (x) => parseInt(x, 16));
 const opts = (check) => ({ check, faulted: L.faulted, checkBits: L.check });
 
-function verdict(X, secret, buffer, check, queries, shape = L.shapes.JOINT) {
+function verdict(X, secret, buffer, check, queries, { requests = 1, over = false, shape = L.shapes.JOINT, suite = 0x03 } = {}) {
   const t = tile(buffer);
   assert.ok(!t.error, t.error);
-  const opened = openRecords(secret, t.records, opts(check));
-  const ran = opened.verdict ? [] : queries.map((q, k) => ({ k, x: X.run(q, opened.plaintext) }));
-  return { opened, outcome: chainOutcome(opened, ran, shape, L) };
+  const opened = openRecords(secret, t.records, { ...opts(check), over, suite });
+  const walk = opened.verdict ? null : X.responses(queries, requests, opened.plaintext);
+  return { opened, walk, outcome: chainOutcome(opened, walk, { requests, over, shape }, L) };
 }
 
 test("the explorer reaches the program's own outcome on every generated buffer", { skip: (!existsSync(WASM) && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)") || (!existsSync(VECTORS) && "no open-vectors.json") }, async () => {
@@ -38,14 +38,23 @@ test("the explorer reaches the program's own outcome on every generated buffer",
   const cases = JSON.parse(readFileSync(VECTORS));
   const seen = {};
   for (const [i, c] of cases.entries()) {
-    const { outcome } = verdict(X, unhex(c.secret), Uint8Array.from(Buffer.from(c.buffer, "base64")), c.check, c.queries.map(unhex));
+    const { outcome, walk } = verdict(X, unhex(c.secret), Uint8Array.from(Buffer.from(c.buffer, "base64")), c.check, c.queries.map(unhex), { requests: c.requests, over: c.over, suite: c.suite });
     const want = c.outcome;
-    const got = { state: outcome.state, code: outcome.code, query: outcome.state === "UNANSWERED" ? outcome.query : null };
-    assert.deepEqual(got, { state: want.state, code: want.code, query: want.query ?? null }, `case ${i} (check ${c.check})`);
+    const un = outcome.state === "UNANSWERED";
+    const got = { state: outcome.state, code: outcome.code, query: un ? outcome.query : null, response: un ? outcome.response : null, date: outcome.date == null ? null : String(outcome.date) };
+    const at = `case ${i} (suite ${c.suite}, ${c.requests} requests, check ${c.check}${c.over ? ", over" : ""})`;
+    assert.deepEqual(got, { state: want.state, code: want.code, query: want.query ?? null, response: want.response ?? null, date: want.date ?? null }, at);
+    // Each response read whole: its entry and every query's result, as the program wrote them.
+    if (walk) {
+      assert.equal(walk.whole, c.responses, `${at}: responses read whole`);
+      assert.deepEqual(walk.messages.filter((m) => m.whole).map((m) => ({ code: m.code, query: m.query, date: String(m.date), values: m.values.map((v) => [v.code, v.kind, Buffer.from(v.value).toString("hex")]) })), c.entries, `${at}: entries`);
+    }
     seen[want.state] = (seen[want.state] || 0) + 1;
+    if (c.suite === 0x01) seen[`AES-128-GCM ${want.state}`] = 1;
+    seen[`${c.requests > 1 ? "list " : ""}${want.code === L.request_consts.OVER_LIMIT ? "OVER_LIMIT" : want.code === L.request_consts.INCOMPLETE ? "INCOMPLETE" : want.state}`] = 1;
   }
-  // The vectors reach every kind of conclusion the program has.
-  for (const s of ["FULFILLED", "UNANSWERED", "NO_ANSWER", "FAULTED"]) assert.ok(seen[s] > 0, `no ${s} case among ${JSON.stringify(seen)}`);
+  // The vectors reach every kind of conclusion the program has, of one request and of a list.
+  for (const s of ["FULFILLED", "UNANSWERED", "NO_ANSWER", "FAULTED", "list FULFILLED", "list UNANSWERED", "list OVER_LIMIT", "list INCOMPLETE", "list NO_ANSWER", "AES-128-GCM FULFILLED", "AES-128-GCM NO_ANSWER"]) assert.ok(seen[s] > 0, `no ${s} case among ${JSON.stringify(seen)}`);
 });
 
 // --- records built here ------------------------------------------------------------------------
@@ -71,7 +80,7 @@ test("a fatal alert after a whole HTTP 200 is the program's NO_ANSWER with the a
   const o = tls(buf(seal(SECRET, 0, HTTP, 23), seal(SECRET, 1, [2, 40], 21)));
   assert.deepEqual(o.verdict, { state: "NO_ANSWER", code: 0x200 | (2 << 8) | 40 });
   assert.equal(o.records.every((r) => r.ok), true, "every tag verifies, and still no answer");
-  assert.equal(chainOutcome(o, [], L.shapes.JOINT, L).state, "NO_ANSWER", "no query is run, no value stands");
+  assert.equal(chainOutcome(o, null, { shape: L.shapes.JOINT }, L).state, "NO_ANSWER", "no query is run, no value stands");
 });
 
 test("application data after a close_notify or a fatal alert is the program's AFTER_CLOSE", () => {
@@ -97,11 +106,25 @@ test("under the response check: a padded record and a missing close_notify are F
   assert.deepEqual(alert.verdict, { state: "FAULTED", code: L.faulted.ALERT | (1 << 8) }, "under the check the rule speaks first");
 });
 
-test("under the check a record after a KeyUpdate, under the old key, is STALE_KEY; without the check it is read under the next key", () => {
+test("under the check a KeyUpdate alone in its record is followed as the check follows it; one sharing its record is not", () => {
+  const next = nextTrafficSecret(SECRET);
   const ku = seal(SECRET, 1, [24, 0, 0, 1, 0], 22);
-  const stale = buf(seal(SECRET, 0, HTTP.subarray(0, 40), 23), ku, seal(SECRET, 2, HTTP.subarray(40), 23));
+  const genuine = buf(seal(SECRET, 0, HTTP.subarray(0, 40), 23), ku, seal(next, 0, HTTP.subarray(40), 23), seal(next, 1, [1, 0], 21));
+  for (const check of [L.check.TAGS, L.check.TAGS | L.check.CLOSE]) {
+    const o = tls(genuine, check);
+    assert.equal(o.verdict, null, "answered: the extractor decides");
+    assert.equal(Buffer.from(o.plaintext).toString(), HTTP.toString());
+    assert.deepEqual(o.records.map((r) => r.epoch), [0, 0, 1, 1]);
+  }
+  // The attack of open.rs's module doc: after the lone update, records under the old key fail where
+  // the check failed them, the rule's BAD_TAG.
+  const attack = buf(seal(SECRET, 0, HTTP.subarray(0, 40), 23), ku, seal(SECRET, 2, HTTP.subarray(40), 23));
+  assert.deepEqual(tls(attack, L.check.TAGS).verdict, { state: "FAULTED", code: L.faulted.BAD_TAG | (2 << 8) });
+  // A ticket and a KeyUpdate in one record: neither side moves; a record after it under the old key is STALE_KEY.
+  const shared = seal(SECRET, 1, [4, 0, 0, 4, 0, 0, 0, 1, 24, 0, 0, 1, 0], 22);
+  const stale = buf(seal(SECRET, 0, HTTP.subarray(0, 40), 23), shared, seal(SECRET, 2, HTTP.subarray(40), 23));
   assert.deepEqual(tls(stale, L.check.TAGS).verdict, { state: "NO_ANSWER", code: 0x100 | 8 });
-  assert.deepEqual(tls(stale).verdict, { state: "NO_ANSWER", code: 0x100 | 1 }, "without the check the next record is read under the next secret: its old-key tag fails");
+  assert.deepEqual(tls(stale).verdict, { state: "NO_ANSWER", code: 0x100 | 1 }, "without the check the framer follows it: the old-key tag fails");
 });
 
 test("a record under another key is BAD_TAG, and the records after it count for nothing", () => {

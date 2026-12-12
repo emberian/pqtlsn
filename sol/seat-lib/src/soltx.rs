@@ -35,9 +35,19 @@ pub const LEGACY_MAX: usize = 1232;
 pub const V1_MAX: usize = 4096;
 /// The version byte of a v1 message.
 pub const V1_PREFIX: u8 = 0x81;
-/// The compute-unit limit a [`v1`] transaction asks for, as `sol/client` (`CU_LIMIT`): in a v1
-/// header an absent limit means zero.
-pub const CU_LIMIT: u32 = 1_400_000;
+/// The most compute units a transaction may ask for. A sender asks what the transaction needs
+/// ([`cu_limit`] of its simulated units, or a measured budget), never this, since a priority fee is
+/// paid on the units asked; this is the limit a simulation runs under, and what [`V1Config::DEFAULT`]
+/// carries (in a v1 header an absent limit means zero).
+pub const CU_MAX: u32 = 1_400_000;
+
+/// The compute units a transaction asks for when its simulation used `units`: a tenth more and
+/// 1,000 besides, for what can differ between the simulation and the landing (another
+/// transaction's effect on an account it reads, a slot boundary crossed), at most [`CU_MAX`].
+#[must_use]
+pub fn cu_limit(units: u64) -> u32 {
+    u32::try_from(units.saturating_add(units / 10).saturating_add(1_000)).unwrap_or(u32::MAX).min(CU_MAX)
+}
 /// The loaded-accounts data limit of a [`v1`] transaction: 64 MiB, a legacy transaction's default.
 pub const LOADED_ACCOUNTS_LIMIT: u32 = 64 * 1024 * 1024;
 /// How often [`RpcChain::submit`] sends a transaction again while it has not landed.
@@ -309,15 +319,10 @@ pub struct V1Config {
 }
 
 impl V1Config {
-    /// [`Self::DEFAULT`] with the priority fee a legacy transaction's `SetComputeUnitPrice` of
-    /// `micro_lamports_per_cu` would pay for [`CU_LIMIT`] (a v1 message carries the total, in
-    /// lamports); none for 0. Every v1 sender (`pqtlsn-sol`'s, the prover's commitments) prices so.
-    #[must_use]
-    pub fn priced(micro_lamports_per_cu: u64) -> Self {
-        Self::priced_for(CU_LIMIT, micro_lamports_per_cu)
-    }
-
-    /// [`Self::priced`] for a transaction that asks `limit` compute units.
+    /// [`Self::DEFAULT`] asking `limit` compute units, with the priority fee a legacy
+    /// transaction's `SetComputeUnitPrice` of `micro_lamports_per_cu` would pay for them (a v1
+    /// message carries the total, in lamports); none for 0. Every v1 sender (`pqtlsn-sol`'s, the
+    /// prover's commitments) prices so.
     #[must_use]
     pub fn priced_for(limit: u32, micro_lamports_per_cu: u64) -> Self {
         let total = (u128::from(micro_lamports_per_cu) * u128::from(limit)).div_ceil(1_000_000);
@@ -328,10 +333,11 @@ impl V1Config {
         }
     }
 
-    /// [`CU_LIMIT`] and [`LOADED_ACCOUNTS_LIMIT`], as `sol/client`'s `v1_transaction`.
+    /// [`CU_MAX`] and [`LOADED_ACCOUNTS_LIMIT`]: a simulation's, and a size estimate's (the
+    /// limit's value does not change the size).
     pub const DEFAULT: Self = Self {
         priority_fee: None,
-        compute_unit_limit: Some(CU_LIMIT),
+        compute_unit_limit: Some(CU_MAX),
         loaded_accounts_data_size_limit: Some(LOADED_ACCOUNTS_LIMIT),
         heap_size: None,
     };
@@ -552,6 +558,31 @@ impl RpcChain {
         Err(first_err.unwrap_or(TxError::Build("no RPC endpoint")))
     }
 
+    /// The compute units `tx` uses, simulated by the first endpoint that answers, at the view's
+    /// commitment, its signatures not checked (`simulateTransaction`). A transaction the
+    /// simulation refuses is a [`TxError::Rpc`] carrying the error and the program logs as a
+    /// preflight refusal does (`{"err": …, "logs": […]}`), so it is explained the same way.
+    pub fn simulate(&self, tx: &Signed) -> TxResult<u64> {
+        let params = serde_json::json!([base64(&tx.bytes), {
+            "encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true, "commitment": self.commitment().rpc()
+        }]);
+        let mut last = TxError::Build("no RPC endpoint");
+        for e in self.endpoints() {
+            match rpc_call(e, "simulateTransaction", params.clone()) {
+                Ok(r) => {
+                    let v = &r["value"];
+                    if !v["err"].is_null() {
+                        let refused = serde_json::json!({"err": v["err"], "logs": v["logs"]});
+                        return Err(TxError::Rpc(format!("{} simulateTransaction: {refused}", e.host())));
+                    }
+                    return v["unitsConsumed"].as_u64().ok_or(TxError::Chain(MpcError::Malformed("simulateTransaction: no unitsConsumed")));
+                }
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
     /// What each endpoint says of `signature` at the view's commitment, in endpoint order.
     pub fn signature_statuses(&self, signature: &[u8; 64]) -> TxResult<Vec<Status>> {
         let want = self.commitment();
@@ -608,22 +639,6 @@ impl RpcChain {
             }
             sleep(Duration::from_millis(500));
         }
-    }
-
-    /// Sign `ixs` as a v1 transaction (`signers[0]` paying) over a fresh blockhash and
-    /// [`RpcChain::submit`] it with [`SUBMIT_TIMEOUT`]: the transaction's signature and size.
-    pub fn send_v1(&self, ixs: &[Instruction], signers: &[&Keypair]) -> TxResult<Signed> {
-        let tx = v1(ixs, signers, &self.latest_blockhash()?)?;
-        self.submit(&tx, SUBMIT_TIMEOUT)?;
-        Ok(tx)
-    }
-
-    /// [`RpcChain::send_v1`] as a legacy transaction (for clusters without SIMD-0385, and
-    /// transactions within 1,232 bytes).
-    pub fn send_legacy(&self, ixs: &[Instruction], signers: &[&Keypair]) -> TxResult<Signed> {
-        let tx = legacy(ixs, signers, &self.latest_blockhash()?)?;
-        self.submit(&tx, SUBMIT_TIMEOUT)?;
-        Ok(tx)
     }
 }
 
@@ -707,6 +722,17 @@ mod tests {
         let chain = crate::chain::RpcChain::new(crate::chain::Cluster::default(), &[addr.as_str()], crate::chain::Commitment::Finalized).unwrap();
         let tx = Signed { bytes: vec![1; 100], signature: [7; 64] };
         assert_eq!(chain.submit(&tx, Duration::from_secs(20)), Ok(()));
+    }
+
+    /// The units asked are the simulated ones and a margin that grows with them, never past the
+    /// most a transaction may ask.
+    #[test]
+    fn the_limit_asked_is_the_simulated_units_and_a_margin() {
+        assert_eq!(cu_limit(0), 1_000);
+        assert_eq!(cu_limit(28_439), 32_282);
+        assert_eq!(cu_limit(1_200_000), 1_321_000);
+        assert_eq!(cu_limit(1_269_722), CU_MAX);
+        assert_eq!(cu_limit(u64::MAX), CU_MAX);
     }
 
     #[test]

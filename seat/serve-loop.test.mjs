@@ -74,7 +74,7 @@ test("openRequestFor: an OPEN request listing the seat in any place, its deadlin
     assert.equal(cfg.commitment, "finalized");
     assert.deepEqual(cfg.dataSlice, { offset: REQUEST.deadline, length: span });
     const [magic, state, listed] = cfg.filters.map((f) => f.memcmp);
-    assert.deepEqual([magic.offset, magic.bytes], [0, b58encode(new TextEncoder().encode("PQSLREQD"))]);
+    assert.deepEqual([magic.offset, magic.bytes], [0, b58encode(new TextEncoder().encode("PQSLREQF"))]);
     assert.deepEqual([state.offset, state.bytes], [REQUEST.state, b58encode(Uint8Array.of(0))]);
     assert.equal(listed.bytes, b58encode(seat));
     const place = (listed.offset - REQUEST.seats) / 32;

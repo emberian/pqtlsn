@@ -305,7 +305,8 @@ async function makeSeat({ onEvent }) {
     }
     return done;
   }
-  /** CreateSeat data and address digest for this seat's key: {data: hex, digest: hex}. */
+  /** CreateSeat data but its last byte (the seat address's bump, which chain.js appends) and the
+   *  address digest for this seat's key: {data: hex, digest: hex}. */
   function createSeatData(owner, genesis, expiry) {
     return new Promise((res) => { handlers.created = res; worker.postMessage({ type: "create-seat", owner, genesis, expiry }); });
   }

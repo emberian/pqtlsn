@@ -75,7 +75,7 @@ jobs:
         run: cargo test --locked -p pqtlsn-transport --lib --test webtransport --test wss --test relay
       - name: the seat page's scripts (no browser)
         # seat/prove.test.mjs drives a browser: it runs in the sol job, after seat/build.sh, with Playwright.
-        run: node --test seat/solana-rpc-429.test.mjs seat/solana-land.test.mjs seat/ring.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs seat/prover-link.test.mjs seat/serve-loop.test.mjs seat/local-relay.test.mjs
+        run: node --test seat/solana-rpc-429.test.mjs seat/solana-land.test.mjs seat/ring.test.mjs seat/worker-rpc.test.mjs seat/wss-close.test.mjs seat/release-open.test.mjs seat/run-chain.test.mjs seat/prover-link.test.mjs seat/serve-loop.test.mjs seat/local-relay.test.mjs seat/worker-link.test.mjs
       - name: pqtlsn-cli
         run: cargo test --locked -p pqtlsn-cli --lib --bins
       - name: the seat image's release history (seat/image/RELEASES.json) is consistent

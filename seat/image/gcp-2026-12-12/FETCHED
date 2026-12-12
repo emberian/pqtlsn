@@ -1,0 +1,17 @@
+Evidence for RELEASES.json's platform entries, fetched 2026-12-12 from the Mac, byte for byte as served.
+
+collateral-00806F050000.json, collateral-20A06D080000.json: Intel's collateral for the PCK platforms of the
+gcp-2026-12-10 and gcp-2026-12-11 quotes (FMSPC 00806F050000: c3-standard-4; 20A06D080000: c4-standard-2; both
+issued by the PCK Platform CA), in dcap-qvl's QuoteCollateralV3 JSON (pqtlsn_attest::host::CollateralV3::from_json),
+the TCB evaluation set `early` (tcbEvaluationDataNumber 22). One request each, 2026-12-12T04:29:26Z to 04:29:28Z:
+  https://api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=<FMSPC>&update=early  (TCB-Info-Issuer-Chain)
+  https://api.trustedservices.intel.com/tdx/certification/v4/qe/identity?update=early         (SGX-Enclave-Identity-Issuer-Chain)
+  https://api.trustedservices.intel.com/sgx/certification/v4/pckcrl?ca=platform&encoding=der  (SGX-PCK-CRL-Issuer-Chain)
+  https://certificates.trustedservices.intel.com/IntelSGXRootCA.der
+The signed tcbInfo and enclaveIdentity values are cut out of the responses as served. Every gcp-2026-12-10/11 quote
+passes pqtlsn_attest::host::check_quote against them at 2026-12-12T04:29:28Z (1797049768): UpToDate, TCB date
+2026-08-12, evaluation 22, no advisory.
+
+tdvf-f21e6b48.binarypb, tdvf-8fd75eca.binarypb: Google's launch endorsements of the two TDVF builds (MRTD) the
+boots saw, https://storage.googleapis.com/gce_tcb_integrity/ovmf_x64_csm/tdx/<MRTD>.binarypb, 5,308 and 5,307 B.
+Each names its MRTD; its signature is Google's (gce-tcb-verifier checks it).

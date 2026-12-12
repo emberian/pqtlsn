@@ -16,8 +16,8 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 
 | account | magic | seeds |
 |---|---|---|
-| seat | `PQSLSEA2` (closed: `PQSLSEAX` and the owner, 40 bytes, for good) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry, link_key)]` |
-| request | `PQSLREQD` | `["request", requester, nonce (u64)]` |
+| seat | `PQSLSEA2` (closed by its owner: the account is gone, and its first key's record keeps the address from naming a seat again) | `["seat", seat::digest(owner, genesis, pk_seed, pk_root, expiry, link_key)]` |
+| request | `PQSLREQE` | `["request", requester, nonce (u64)]` |
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `PQSLKEY1` | `["jorts-key", pk_seed, pk_root]` |
 | response buffer: a 32-byte head (zero until `Commit` sets it to the request's address), the seat's endorsement (908 bytes, below), then the response records as the wire carried them, from offset 940 | — | `create_with_seed(submitter, buffer_seed(request), program)`, made and written by the submitter before `Commit`, named in `request::BUFFER` |
@@ -49,7 +49,7 @@ Length: 369 bytes.
 
 ### Request head
 
-`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1096, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8). A pool request's template is in its template buffer (`TEMPLATE_LEN` bytes, at most 16391).
+`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1104, then the program's own state (the open's progress, the splitter and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of response 0's queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then `N_REQUESTS` entries of 16 bytes (code u32 at 0, query u8 at 4, flags u8 at 5 (bit 0: read whole), date u64 at 8). The rows of responses 1.. of a request of several are in its results account (`results_seed`: 32 bytes naming the request, then `N_QUERIES` rows per response). A pool request's template list is in its template buffer (`TEMPLATE_LEN` bytes, at most 65535).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -72,7 +72,7 @@ Length: 369 bytes.
 | 216 | 32 | `STATEMENT_DIGEST` | 32 |
 | 248 | 32 | `RESP_COMMIT` | 32 |
 | 280 | 32 | `SATS_COMMIT` | 32 |
-| 312 | 32 | `SID` | 32 |
+| 312 | 32 | `SEAT_OWNER` | 32 |
 | 344 | 32 | `PAYER` | 32 |
 | 376 | 32 | `PAD` | 32 |
 | 408 | 32 | `BUFFER` | 32 (address) |
@@ -108,9 +108,15 @@ Length: 369 bytes.
 | 1079 | 1 | `STRUCK` | u8 (bit i: SEATS[i] struck) |
 | 1080 | 8 | `COMMIT_BY` | u64 (slot: the serving seat's commit-by bound; the release end is this plus RELEASE_WINDOW_SLOTS) |
 | 1088 | 4 | `ATTEMPT` | u32 (one more at each `Reopen`) |
-| 1092 | 4 | *unused* | |
+| 1092 | 2 | `MAX_RESPONSE_RECORDS` | u16 (the response limit in records) |
+| 1094 | 1 | `N_REQUESTS` | u8 (1 to MAX_REQUESTS) |
+| 1095 | 1 | `OVER` | u8 (1: the committed records cross a limit) |
+| 1096 | 4 | `MAX_RESPONSE_BYTES` | u32 (the response limit in bytes of records) |
+| 1100 | 1 | `RESPONSES` | u8 (responses read whole) |
+| 1101 | 1 | `RESULT_RESPONSE` | u8 (UNANSWERED: the response that did not match) |
+| 1102 | 2 | *unused* | |
 
-Length: 1096 bytes.
+Length: 1104 bytes.
 
 ### Request states and modes
 
@@ -125,7 +131,7 @@ Length: 1096 bytes.
 | EXPIRED | 7 |
 | FAULTED | 8 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted (also at once when every listed seat is struck) 1, seat silent (committed under the authenticated engine before the commit-by slot the seat signed, no release by the release end that slot sets, and the deadline come; logged `pqtlsn/silent`) 2, unreleased (the same under the asymmetric engine; nobody logged) 6. Before the deadline such a commitment reopens instead (`REOPEN`). Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
+`RESULT_CODE` of an EXPIRED request: uncommitted (also at once when every listed seat is struck) 1, seat silent (committed under the authenticated engine before the commit-by slot the seat signed, no release by the release end that slot sets, and the deadline come; logged `pqtlsn/silent`) 2, unreleased (the same under the asymmetric engine; nobody logged) 6. Before the deadline such a commitment reopens instead (`REOPEN`). Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6. Of an UNANSWERED request whose records crossed its response limit before its last response ended: 1024 (`OVER_LIMIT`). Of a NO_ANSWER request of several requests whose stream ended cleanly after fewer whole responses than requests: 265 (`INCOMPLETE`, which pays nobody).
 
 | `MODE` | value |
 |---|---:|
@@ -135,6 +141,26 @@ Length: 1096 bytes.
 ### Seat events
 
 `sol_log_data` with `["pqtlsn/seat", kind, seat (32), epoch (u32), pk_seed || pk_root (40), expiry (u64)]`; kind register 1, rotate 2, expire 3. A request committed under the authenticated engine and never released logs `["pqtlsn/silent", request (32), seat (32)]`, the serving seat: at `Reopen` (which strikes it) or at the `Settle` that expires it.
+
+### Request event body
+
+`sol_log_data` with `["pqtlsn/request", body]` when an `Open` concludes a request (kind concluded 1) and when `Settle` pays it out (kind settled 2): the request's state, result code and responses read whole as the instruction left them, its serving seat and submitter (zero for a request nothing committed), the slot, and response 0's query 0 (`RESULT_LEN` bytes of `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).
+
+| offset | bytes | field | type |
+|---:|---:|---|---|
+| 0 | 1 | `KIND` | u8 |
+| 1 | 1 | `STATE` | u8 |
+| 2 | 4 | `CODE` | u32 |
+| 6 | 1 | `RESPONSES` | u8 |
+| 7 | 32 | `REQUEST` | address |
+| 39 | 32 | `SEAT` | address |
+| 71 | 32 | `SUBMITTER` | address |
+| 103 | 8 | `SLOT` | u64 |
+| 111 | 1 | `RESULT_KIND` | u8 |
+| 112 | 1 | `RESULT_LEN` | u8 |
+| 113 | 128 | `VALUE` | bytes |
+
+Length: 241 bytes.
 
 ## Signed bytes
 
@@ -312,23 +338,28 @@ Length: 65 bytes.
 | offset | bytes | field | type |
 |---:|---|---|---|
 | 0 | 1 | `tag` | u8 |
-| 1 | 8 | `nonce` | u64 |
-| 9 | 8 | `prover_fee` | u64 |
-| 17 | 8 | `seat_fee` | u64 |
-| 25 | 8 | `deadline_slot` | u64 |
-| 33 | 1 | `mode` | u8 |
-| 34 | 1 | `shape` | u8 |
-| 35 | 1 | `prover_pay` | u8 |
-| 36 | 1 | `check` | u8 |
-| 37 | 1 | `engines` | u8 |
-| 38 | 32 | `prover` | 32 |
-| 70 | 32 | `spki_sha256` | 32 |
-| 102 | 1 | `name_len` | u8 |
-| 103 | name_len | `name` | name_len |
-| 103 + name_len | 32 | `template` | 32 |
-| 135 + name_len | 2 | `url_len` | u16 |
-| 137 + name_len | url_len | `url` | url_len |
-| 137 + name_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
+| 1 | 1 | `request_bump` | u8 |
+| 2 | 1 | `escrow_bump` | u8 |
+| 3 | 8 | `nonce` | u64 |
+| 11 | 8 | `prover_fee` | u64 |
+| 19 | 8 | `seat_fee` | u64 |
+| 27 | 8 | `deadline_slot` | u64 |
+| 35 | 1 | `mode` | u8 |
+| 36 | 1 | `shape` | u8 |
+| 37 | 1 | `prover_pay` | u8 |
+| 38 | 1 | `check` | u8 |
+| 39 | 1 | `engines` | u8 |
+| 40 | 1 | `n_requests` | u8 |
+| 41 | 2 | `max_response_records` | u16 |
+| 43 | 4 | `max_response_bytes` | u32 |
+| 47 | 32 | `prover` | 32 |
+| 79 | 32 | `spki_sha256` | 32 |
+| 111 | 1 | `name_len` | u8 |
+| 112 | name_len | `name` | name_len |
+| 112 + name_len | 32 | `template` | 32 |
+| 144 + name_len | 2 | `url_len` | u16 |
+| 146 + name_len | url_len | `url` | url_len |
+| 146 + name_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
 
 ## Sizes, limits and hash domains
 
@@ -346,12 +377,12 @@ Length: 65 bytes.
 | `release::ENDORSEMENT_LEN` (lock, commit-by slot and signature, in the buffer) | 908 |
 | `ix::COMMIT_LEN` | 452 |
 | `ix::RELEASE_LEN` | 65 |
-| `request::MAX_TEMPLATE` | 16391 |
+| `request::MAX_TEMPLATE` | 65535 |
 | `request::MAX_URL` | 180 |
 | `request::MAX_SERVER_NAME` | 255 |
 | `request::RELEASE_WINDOW_SLOTS` | 600 |
-| `request::MAX_COMMIT_WINDOW_SLOTS` (the largest buffer's commit window) | 888 |
-| `request::STATEMENT_SKEW` (seconds: a statement's time against the clock at `Commit`) | 653 |
+| `request::MAX_COMMIT_WINDOW_SLOTS` (the largest buffer's commit window) | 1128 |
+| `request::STATEMENT_SKEW` (seconds: a statement's time against the clock at `Commit`) | 797 |
 | `request::MAX_DEADLINE_SLOTS` | 78840000 |
 | `request::MAX_BUFFER` | 66580 |
 | `request::MAX_SEATS` | 4 |

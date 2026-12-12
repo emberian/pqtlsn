@@ -153,10 +153,13 @@ a byte; a local `solana-test-validator` charges 5,080):
   refunded to whoever paid them (`CreateRequest`'s payer, recorded in the request) by `CloseRequest`
   after settlement, which the requester may post at once (`pqtlsn-sol request close`; the example
   consumer's `Close`) and anyone after `CLOSE_GRACE` (216,000 slots);
-- a seat (369 B; 1,279,775 lamports on mainnet, at the same 2,575 lamports a byte): refunded to its owner by `CloseSeat`, less a 40-byte tombstone's
-  rent (432,600 lamports; magic and owner, `seat::CLOSED_LEN`) kept at the seat's address
-  for good, so that the address never names another seat; seat fees are paid at settlement straight to a
-  token account of the owner, so a seat holds no vault;
+- a seat (8,434 B at a seat process's key height 16, its leaf bitmap 8,192 of them; 22,047,150 lamports on mainnet,
+  at the same 2,575 lamports a byte; a browser tab's seat, height 10, 370 B and 1,282,350): refunded whole to its owner by
+  `CloseSeat`, which closes the account; the address never names another seat, since only the same contents give it
+  and they carry the seat's first key, whose 8-byte record (350,200 lamports, `account::key`, paid at `CreateSeat`
+  and at each rotation's new key) is never closed. Seat fees are paid at settlement straight to a token account of
+  the owner each request recorded at `Commit` (`request::SEAT_OWNER`), so a seat holds no vault and a request it
+  released settles after it closes;
 - a pool request's template buffer (its template plus a 32-byte head, up to 16,423 bytes for a one-record
   template, `MAX_TEMPLATE`): written by its requester before `CreateRequest` (`Write`, about one legacy
   transaction a kilobyte), its rent refunded to the request's payer by `CloseRequest`; a self request has none;
@@ -176,7 +179,7 @@ on devnet and on mainnet (ember's decision; "Mainnet" below says what that means
 ## Upgrading in place
 
 The program is upgradeable, on devnet and on mainnet (ember's decision). Every account type has one layout, named by
-its magic (`PQSLREQD` requests, `PQSLSEA2` seats, `PQSLATT3` attestation records): a build reads that layout and no
+its magic (`PQSLREQF` requests, `PQSLSEA2` seats, `PQSLATT3` attestation records): a build reads that layout and no
 other, and a layout change is a new magic that the next build alone reads. So an upgrade that changes a layout is a
 redeploy for what it changes: let what is in flight conclude and settle (stop creating requests one deadline before
 it), then upgrade; accounts of the old magic are no longer read by anything, the program and the readers of answers
@@ -289,6 +292,14 @@ bytes (`8ef2b514…` against `fc42d41e…`), the macOS build holding the `/Users
 `/home/runner` ones. Building twice on one machine gives the same bytes (`DEVNET.md`). Two Linux machines are
 expected to agree (one toolchain binary, one path) but have not been compared yet.
 
+Not in this recipe: `RUSTFLAGS="-Zlocation-detail=none"`, which leaves the file and line out of every panic
+location (a panic still aborts and logs, without them). platform-tools' pinned rustc is a stable release, so it takes
+the flag only with `RUSTC_BOOTSTRAP=1` in the build's environment. Measured on bb2 at `b2c2e63` (2026-12-12, this
+toolchain): the base program 9,728 bytes smaller (390,960 to 381,232), the applications 4,696 (lockfile), 4,840
+(feeds), 3,336 (sentry), 2,232 (escrow) and 2,000 (consumer); no instruction's compute units moved by more than 21. A
+build with it is a different build, with other bytes and another SHA-256: whoever checks a deployment against this
+recipe builds with the same environment.
+
 ### 2. Preflight, read-only
 
 ```sh
@@ -356,7 +367,8 @@ untried.
 | ProgramData (the 382,768-byte `.so` + 45) | 382,813 | 0.986073075 | the deploy's fee payer; back if the program is closed |
 | deploy (and upgrade) write buffer | 382,805 | 0.986052475 | the fee payer, during the deploy only |
 | program account | 36 | 0.000422300 | the fee payer, for good |
-| seat | 369 | 0.001279775 | its owner; back at `CloseSeat`, less the 40-byte tombstone kept at its address (0.000432600) |
+| seat, keys of height 16 (a seat process's; height 10, a tab's: 370 B, 0.001282350) | 8,434 | 0.022047150 | its owner; back at `CloseSeat` |
+| Jorts key record (one per key a seat is created with or rotates to) | 8 | 0.000350200 | the creating or rotating payer, for good |
 | seat attestation record (`PQSLATT3`) | 512 | 0.001648000 | the seat's owner |
 | PCK CA record (one: the Platform or Processor CA) | 110 | 0.000612850 | whoever posts the collateral first |
 | CRL record (Intel's root CA, the PCK CA) | 3,842 each | 0.010222750 each | the same |
@@ -381,13 +393,15 @@ and collateral refresh. Total locked about 1.021 SOL; about 2.04 SOL in hand on 
 Mainnet transactions compete for block space; one without a priority fee may wait or be dropped. On 2026-12-10
 (Helius `getPriorityFeeEstimate`, for the loader and Token-2022) the levels were: low 0, medium 7,772, high 57,283,
 very high 1,242,095 micro-lamports a compute unit. `solana program deploy` takes `--with-compute-unit-price`;
-`pqtlsn-sol` takes `--priority-fee` on every command (a legacy transaction's `SetComputeUnitPrice` beside its
-1,400,000-unit limit, a v1 transaction's priority fee over the same limit: at 7,772 that is 10,881 lamports a
-transaction), and resends a transaction the cluster has not seen every 2 s until its blockhash expires (review M3).
-The attested seat's releases take `chain.priority_fee` in its configuration (micro-lamports a compute unit over a
-200,000-unit limit: at 7,772, 1,555 lamports a release; 0, the default, sends today's transaction), and its sends
-are decided by the chain too: a lost answer is not a failure, and a release is posted again until the request shows
-it, never once its window has passed.
+`pqtlsn-sol` takes `--priority-fee` on every command (a legacy transaction's `SetComputeUnitPrice`, a v1
+transaction's priority fee), paid on the compute units the transaction asks: what its simulation used, a tenth
+more and 1,000 besides (`soltx::cu_limit`), never the 1,400,000 a transaction may ask. A settlement with its closes
+(28,589 CU) asks 32,447, 253 lamports at 7,772 (10,881 on 1,400,000); the largest `Open` asks the most, 1,400,000. A prover's upload asks
+its instructions' budgets (`commit::upload_limit`: 3,000 a write, 120,000 for `Commit`). It resends a transaction
+the cluster has not seen every 2 s until its blockhash expires (review M3). The attested seat's releases offer the
+profile's `priority_fee` (10,000 in the mainnet image) or 10,000, whichever is higher, on the units their
+simulation used, and its sends are decided by the chain too: a lost answer is not a failure, and a release is
+posted again until the request shows it, never once its window has passed.
 
 ### Upgrading on mainnet
 

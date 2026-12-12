@@ -91,12 +91,66 @@ export function uint(b, at, len) {
   throw new Error(`no integer of ${len} bytes`);
 }
 
+// -- whose answers an application accepts (pqtlsn_sol_wire::accept) --------------------------------
+
+/** The most seats, measurements and provers together (`pqtlsn_sol_wire::accept::MAX_LISTED`). */
+export const MAX_LISTED = 8;
+/** Bytes of floors in the wire form (`accept::Floors::LEN`). */
+const FLOORS_LEN = 13;
+
+/** The lists an application accepts answers by, in `pqtlsn_sol_wire::accept`'s wire form (`n_seats
+ *  u8, seats, n_measurements u8, measurements, floors, n_provers u8, provers`), which instructions
+ *  carry and accounts keep as their tail: seats (addresses), measurements (32-byte hex or bytes),
+ *  floors {maxStatus, minTcbEval, minTcbDate} and provers (addresses). Throws where the programs
+ *  refuse them. */
+export function acceptWire({ seats = [], measurements = [], floors = {}, provers = [] }) {
+  const m = measurements.map((x) => (typeof x === "string" ? unhex(x) : x));
+  if (seats.length + m.length + provers.length > MAX_LISTED) throw new Error(`at most ${MAX_LISTED} seats, measurements and provers together`);
+  if (seats.length + m.length === 0) throw new Error("the lists accept no seat: name a seat or a measurement");
+  if (m.some((x) => x.length !== 32)) throw new Error("a measurement is 32 bytes");
+  for (const l of [seats.map((s) => hex(key(s))), m.map(hex), provers.map((p) => hex(key(p)))]) if (new Set(l).size !== l.length) throw new Error("an entry twice in its list");
+  // The earliest TCB date is an i64: written in two's complement, as Rust's `to_le_bytes`.
+  const date = BigInt(floors.minTcbDate ?? 0);
+  if (BigInt.asIntN(64, date) !== date) throw new Error(`${date}: not a 64-bit signed integer`);
+  const f = cat(Uint8Array.of(floors.maxStatus ?? 1), le(floors.minTcbEval ?? 0, 4), le(BigInt.asUintN(64, date), 8));
+  return cat(Uint8Array.of(seats.length), ...seats.map(key), Uint8Array.of(m.length), ...m, f, Uint8Array.of(provers.length), ...provers.map(key));
+}
+
+/** The lists in the wire form at the front of `b` (`Accept::parse`): `{ seats, measurements, floors,
+ *  provers, len }` (seats and provers base58, measurements hex, `len` the bytes read), or null for
+ *  what the programs refuse (more than MAX_LISTED entries, an entry twice in its list, no seat and
+ *  no measurement, short bytes). With `exact`, the lists must be the whole of `b`, as an account
+ *  keeps them (`Accept::exact`). */
+export function acceptOf(b, { exact = false } = {}) {
+  let at = 0;
+  const list = () => {
+    if (at >= b.length) return null;
+    const n = b[at], end = at + 1 + 32 * n;
+    if (end > b.length) return null;
+    const l = Array.from({ length: n }, (_, i) => b.subarray(at + 1 + 32 * i, at + 33 + 32 * i));
+    at = end;
+    return l;
+  };
+  const seats = list(), measurements = seats && list();
+  if (!measurements || at + FLOORS_LEN > b.length) return null;
+  const dv = new DataView(b.buffer, b.byteOffset + at, FLOORS_LEN);
+  const floors = { maxStatus: dv.getUint8(0), minTcbEval: dv.getUint32(1, true), minTcbDate: Number(dv.getBigInt64(5, true)) };
+  at += FLOORS_LEN;
+  const provers = list();
+  if (!provers || (exact && at !== b.length)) return null;
+  const distinct = (l) => new Set(l.map(hex)).size === l.length;
+  if (seats.length + measurements.length + provers.length > MAX_LISTED || seats.length + measurements.length === 0 || ![seats, measurements, provers].every(distinct)) return null;
+  return { seats: seats.map(b58encode), measurements: measurements.map(hex), floors, provers: provers.map(b58encode), len: at };
+}
+
 /** `create_with_seed(base, seed, owner)`: the address SHA-256(base ‖ seed ‖ owner). */
 export const seedAddress = (base, seed, owner) => sha256(key(base), seed, key(owner));
 /** `account::request::buffer_seed`: the request address's first 32 hex digits. */
 export const bufferSeed = (request) => utf8(hex(key(request)).slice(0, 32));
 /** `account::request::template_seed`: `t`, then the request address's first 31 hex digits. */
 export const templateSeed = (request) => utf8("t" + hex(key(request)).slice(0, 31));
+/** `account::request::results_seed`: `r`, then the request address's first 31 hex digits. */
+export const resultsSeed = (request) => utf8("r" + hex(key(request)).slice(0, 31));
 
 /** A request template as seats receive it (`pqtlsn_tls::request::encode_template`): `u32 len ‖
  *  text with private bytes zeroed ‖ u32 count ‖ count × (u32 start, u32 end)`, big-endian. Null
@@ -142,6 +196,19 @@ export function decode(t, b, base = 0) {
   return out;
 }
 
+/** Bytes of a seat account whose keys have `height` (`seat::len`): the fixed part (layouts.json
+ *  `seat.len`, where `LEAVES` starts), then the leaf bitmap, one bit per leaf. */
+export const seatLen = (L, height) => L.seat.len + Math.ceil(2 ** height / 8);
+
+/** The key height of seat account data `d` (`seat::height_of`): its magic, a HEIGHT from 1 to
+ *  `jorts::MAX_HEIGHT` and exactly `seatLen` of it bytes; null for anything else. `L` is
+ *  layouts.json. */
+export function seatHeight(L, d) {
+  if (!d || d.length <= L.seat.len || ascii(d.subarray(0, 8)) !== L.magic.seat) return null;
+  const h = d[L.seat.fields.find((f) => f.name === "HEIGHT").at];
+  return h >= 1 && h <= L.seat_consts.MAX_HEIGHT && d.length === seatLen(L, h) ? h : null;
+}
+
 /** The data of `acc` (`{ owner, data }`, as an RPC read gives it) when it is an account of the
  *  program `owner` (base58) in the layout of table `t` (`{ magic, len }`): its first 8 bytes the
  *  magic, its length `t.len` (at least `t.len` with `min`, for an account with a tail). Null for
@@ -177,8 +244,7 @@ export class Layouts {
   kind(data) {
     const m = ascii(data.subarray(0, 8));
     const M = this.L.magic;
-    if (m === M.seat && data.length === this.L.seat.len) return { kind: "seat", magic: m };
-    if (m === M.seat_closed) return { kind: "seat_closed", magic: m };
+    if (seatHeight(this.L, data) !== null) return { kind: "seat", magic: m };
     if (this.isRequest(data)) return { kind: "request", magic: m, version: m[7] };
     if (m === M.key) return { kind: "key", magic: m };
     // Same family, another version: the last character is the layout's version.
@@ -188,17 +254,14 @@ export class Layouts {
     return { kind: "unknown", magic: m, family: null };
   }
 
-  /** A seat account's fields. */
+  /** A seat account's fields, and `LEAVES`, its leaf bitmap (the bytes after the fixed part). */
   seat(data) {
     const out = this.fields("seat", data);
     for (const f of this.L.seat.fields) if (!(f.name in out)) out[f.name] = null;
+    out.LEAVES = data.slice(this.L.seat.len);
     return out;
   }
 
-  seatClosed(data) {
-    const c = this.L.seat_consts;
-    return data.length === c.CLOSED_LEN ? { OWNER: data.slice(c.CLOSED_OWNER, c.CLOSED_OWNER + 32) } : { OWNER: null };
-  }
 
   /** Whether `data` is a request account: its magic, and at least its head. */
   isRequest(data) {
@@ -226,6 +289,15 @@ export class Layouts {
       const row = data.subarray(at, at + c.RESULT_ROW_LEN);
       results.push({ code: uint(row, 0, 4), kind: row[4], value: row.slice(8, 8 + row[5]) });
     }
+    // Each response's entry, right after the result rows (`request::ENTRY_LEN` each): the code of
+    // its first query that did not match and that query, whether it was read whole, its Date.
+    const entries = [];
+    for (let i = 0; i < Math.min(h.N_REQUESTS, c.MAX_REQUESTS); i++) {
+      const at = h.RESULTS + (Math.max(n, 1) - 1) * c.RESULT_ROW_LEN + i * c.ENTRY_LEN;
+      if (!h.RESULTS || at + c.ENTRY_LEN > data.length) break;
+      const e = data.subarray(at, at + c.ENTRY_LEN);
+      entries.push({ code: uint(e, 0, 4), query: e[4], whole: (e[5] & 1) === 1, date: uint(e, 8, 8) });
+    }
     const url = h.URL.slice(0, Math.min(h.URL_LEN, h.URL.length));
     // The seats it lists (N_SEATS of the MAX_SEATS slots at SEATS); the serving one is SEAT, zero
     // until a Commit recorded it.
@@ -233,7 +305,48 @@ export class Layouts {
     for (let k = 0; k < Math.min(h.N_SEATS, c.MAX_SEATS); k++) seats.push(h.SEATS.slice(32 * k, 32 * (k + 1)));
     // The listed seats a Reopen struck from this request (bit k of STRUCK is SEATS[k]).
     const struck = seats.filter((_, k) => (h.STRUCK >> k) & 1);
-    return { head: h, queries, queryBytes, queryAt: Q, results, url, seats, struck };
+    return { head: h, queries, queryBytes, queryAt: Q, results, entries, url, seats, struck };
+  }
+
+  /** The address of the results account of the request at `request` made by `requester` under
+   *  `program` (responses 1.. of a list keep their rows there): `create_with_seed(requester,
+   *  results_seed(request), program)`. */
+  resultsAccount(program, requester, request) {
+    return seedAddress(requester, resultsSeed(request), program);
+  }
+
+  /** Each response of a decoded request `r` (`request`) at address `request`: `{ i, entry, read,
+   *  values, usable }`. `read`: the program read it to its end (`i` below RESPONSES and its entry
+   *  whole); `values` each query's `{ code, kind, value }` as the program wrote them (response 0's
+   *  in the request account, the others' in `results`, the results account's data, or null where
+   *  that account is not given or is not this request's); `usable`: what `account::response`
+   *  returns it for (a concluded FULFILLED, UNANSWERED or NO_ANSWER request, read, every query
+   *  matched). */
+  responses(r, request, results = null) {
+    const h = r.head, c = this.L.request_consts, S = this.L.states;
+    const q = r.queries.length, n = Math.min(h.N_REQUESTS, c.MAX_REQUESTS);
+    const len = n > 1 ? c.RESULTS_HEAD + (n - 1) * q * c.RESULT_ROW_LEN : 0;
+    const resultsOk = n <= 1 || (!!results && results.length === len && eq(results.subarray(0, c.RESULTS_HEAD), key(request)));
+    const concluded = [S.FULFILLED, S.UNANSWERED, S.NO_ANSWER].includes(h.STATE);
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const entry = r.entries[i] || null;
+      const read = !!entry && entry.whole && i < h.RESPONSES;
+      let values = null;
+      if (i === 0) {
+        // Query 0's value is in the head; its code is the entry's when query 0 failed first.
+        values = r.results.map((v, k) => (k === 0 ? { ...v, code: entry && entry.query === 0 ? entry.code : 0 } : v));
+      } else if (resultsOk) {
+        values = [];
+        for (let k = 0; k < q; k++) {
+          const at = c.RESULTS_HEAD + ((i - 1) * q + k) * c.RESULT_ROW_LEN;
+          const row = results.subarray(at, at + c.RESULT_ROW_LEN);
+          values.push({ code: uint(row, 0, 4), kind: row[4], value: row.slice(8, 8 + Math.min(row[5], 128)) });
+        }
+      }
+      out.push({ i, entry, read, values, usable: concluded && read && entry.code === 0 && q >= 1 && resultsOk });
+    }
+    return out;
   }
 
   /** The address of the template buffer of the request at `request` made by `requester` under
@@ -365,11 +478,11 @@ export class Layouts {
   }
 
   /** The account list of instruction `name` as its tag's doc comment gives it (layouts.json
-   *  `accounts`); a `CREATE_REQUEST` of a self request (`d` its decoded data) without the entry a
-   *  pool request alone takes, its template buffer. */
+   *  `accounts`); a `CREATE_REQUEST` (`d` its decoded data) without the entries its request does not
+   *  take: a self request's template buffer, a single request's results account. */
   accountList(name, d = null) {
     const list = this.L.accounts[name] || [];
-    if (name === "CREATE_REQUEST" && d && d.mode !== this.L.modes.POOL) return list.filter((a) => !/\(pool only\)/.test(a));
+    if (name === "CREATE_REQUEST" && d) return list.filter((a) => (d.mode === this.L.modes.POOL || !/\(pool only\)/.test(a)) && (d.n_requests > 1 || !/\(more than one request only\)/.test(a)));
     return list;
   }
 
@@ -390,8 +503,10 @@ export class Layouts {
     const c = this.createRequest(d);
     // The generator names the variable fields as LAYOUTS.md prints them.
     return {
+      request_bump: c.request_bump, escrow_bump: c.escrow_bump,
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,
       mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check, engines: c.engines,
+      n_requests: c.n_requests, max_response_records: c.max_response_records, max_response_bytes: c.max_response_bytes,
       prover: c.prover, spki_sha256: c.spki_sha256, server_name: c.name,
       template: c.template, url: c.url, queries: c.queries, queryBytes: c.queryBytes,
     };

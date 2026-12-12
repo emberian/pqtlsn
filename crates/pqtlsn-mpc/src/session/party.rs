@@ -38,6 +38,9 @@ pub struct SessionParty {
     /// Under deferred release: [`crate::quorum::pad_commitment`] of the prover's pad and
     /// salt, output by the application stage with the SATS commitment.
     pub(crate) pad_commitment: Option<[u8; 32]>,
+    /// Under sealed release: [`pqtlsn_wire::digest::masked_commitment`] of the seat's release, as
+    /// the application stage output it to every party.
+    pub(crate) masked_commitment: Option<[u8; 32]>,
     /// Prover, under deferred release: the salt of [`Self::pad_commitment`].
     pub(crate) pad_salt: Option<[u8; 32]>,
     /// `CATS_0 || key || iv` (application stage), kept shared.
@@ -58,8 +61,13 @@ pub struct SessionParty {
     /// This seat's log of the relayed connection ([`crate::relay`]), when it is on the path.
     pub wire_log: Option<Arc<crate::relay::WireLog>>,
     pub(super) seq: u64,
-    /// [`pqtlsn_tls::request::template_digest`] of the request this party checked.
+    /// [`pqtlsn_tls::request::requests_digest`] of the list of requests this party checked.
     pub(crate) request_template: Option<[u8; 32]>,
+    /// How many requests that list holds: one record each under [`RequestSplit::Joint`].
+    pub(crate) request_count: Option<usize>,
+    /// The inner plaintexts and byte classes of the list's requests whose records are not made yet
+    /// ([`SessionParty::next_request`]), as this party holds them.
+    pub(super) pending: std::collections::VecDeque<(Vec<u8>, Vec<ByteClass>)>,
     /// Prover: the pad on `SATS_0`.
     pub(crate) sats_pad: Option<Vec<u8>>,
     /// Seat: its Shamir share and the salt of its commitment.
@@ -96,7 +104,7 @@ pub struct SessionParty {
     /// The session is bound to what it is for: from the start ([`BindAt::Hello`]), or since its
     /// one [`SessionParty::bind`]. The handshake is refused before.
     pub(crate) bound: bool,
-    /// The request template a [`Binding`] named: the one request this session encrypts.
+    /// The list digest a [`Binding`] named: the requests this session encrypts.
     pub(crate) bound_template: Option<[u8; 32]>,
     /// Seat under a daemon: this session's admission ([`crate::daemon::Admitted`]), given back in
     /// part once a deferred session endorsed ([`SessionParty::endorsed`]).
@@ -122,8 +130,8 @@ pub(super) struct Ahead {
     /// Asymmetric engine: the handles of the client write key and IV, which the application
     /// stage garbled ahead will keep. A request stage can be garbled on them before it has run.
     pub(super) key_iv: Option<Vec<Handle>>,
-    /// The request this party prepared for before the handshake ([`SessionParty::garble_request`]):
-    /// its template's digest and the server it was checked for. The session encrypts no other.
+    /// The requests this party prepared for before the handshake ([`SessionParty::garble_request`]):
+    /// their list digest and the server they were checked for. The session encrypts no other.
     pub(super) request: Option<([u8; 32], String)>,
 }
 
@@ -190,6 +198,7 @@ impl SessionParty {
             resp_commit: None,
             sats_commitment: None,
             pad_commitment: None,
+            masked_commitment: None,
             pad_salt: None,
             client_keys: None,
             sats_wires: None,
@@ -200,6 +209,8 @@ impl SessionParty {
             wire_log: None,
             seq: 0,
             request_template: None,
+            request_count: None,
+            pending: std::collections::VecDeque::new(),
             sats_pad: None,
             sats_share: None,
             share_commitments: None,
@@ -275,6 +286,8 @@ impl SessionParty {
         let mut cfg = self.cfg;
         cfg.context = b.context;
         cfg.response_check = b.response_check;
+        cfg.max_response_records = b.max_response_records;
+        cfg.max_response_bytes = b.max_response_bytes;
         cfg.check().map_err(MpcError::Refused)?;
         Ok(cfg)
     }
@@ -291,7 +304,7 @@ impl SessionParty {
     /// caller ends it.
     pub fn bind(&mut self, b: &Binding, policy: FlightPolicy) -> Result<()> {
         let cfg = self.bound_config(b, &policy)?;
-        if self.party.me() != 0 && cfg.release == pqtlsn_wire::table::Release::Deferred && self.hold.is_none() {
+        if self.party.me() != 0 && cfg.release.deferred() && self.hold.is_none() {
             self.admit_deferred(&cfg, &b.session_id(&self.party.sid))?;
         }
         self.cfg = cfg;
@@ -308,7 +321,7 @@ impl SessionParty {
     /// any work: a seat in this process has no hello where it would.
     pub fn link(&mut self) -> Result<()> {
         // A prepared session has no request yet: its seat admits one at the bind.
-        if self.bound && self.party.me() != 0 && self.cfg.release == pqtlsn_wire::table::Release::Deferred && self.hold.is_none() {
+        if self.bound && self.party.me() != 0 && self.cfg.release.deferred() && self.hold.is_none() {
             let (cfg, sid) = (self.cfg, self.party.sid);
             self.admit_deferred(&cfg, &sid)?;
         }
@@ -577,39 +590,45 @@ impl SessionParty {
         Ok(())
     }
 
-    /// The first request record's inner plaintext and byte classes, as [`Self::encrypt_request`]
-    /// encrypts it: `plaintext` through the request split, then the content type.
-    fn first_record(
-        &self,
-        plaintext: &[u8],
-        template: &[u8],
-        private: &[Range<usize>],
-        server_name: &str,
-    ) -> Result<Option<(Vec<u8>, Vec<ByteClass>)>> {
-        let checked = pqtlsn_tls::request::check_request(template, private, server_name)
+    /// The list as this party checks it: every request against the grammar for `server_name`
+    /// ([`pqtlsn_tls::request::check_requests`]) from its template (the text with the private
+    /// bytes zeroed), at most [`Config::requests`] of them; with the list's digest.
+    fn check_list(&self, list: &[Request], server_name: &str) -> Result<(Vec<pqtlsn_tls::request::CheckedRequest>, [u8; 32])> {
+        if list.len() > usize::from(self.cfg.requests) {
+            return Err(MpcError::Refused("more requests than the session was preprocessed for"));
+        }
+        let templates: Vec<Request> = list.iter().map(Request::redacted).collect();
+        let checked = pqtlsn_tls::request::check_requests(&templates, server_name)
             .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
-        let split = self.cfg.request_split.split(template, private, &checked.classes)?;
+        Ok((checked, pqtlsn_tls::request::list_digest(&templates)))
+    }
+
+    /// The first request record's inner plaintext and byte classes, as [`Self::encrypt_request`]
+    /// encrypts it: the first request through the request split, then the content type.
+    fn first_record(&self, first: &Request, checked: &pqtlsn_tls::request::CheckedRequest) -> Result<Option<(Vec<u8>, Vec<ByteClass>)>> {
+        let template = pqtlsn_tls::request::redact(&first.text, &first.private);
+        let split = self.cfg.request_split.split(&template, &first.private, &checked.classes)?;
         if split == 0 {
             return Ok(None);
         }
-        let mut inner = plaintext[..split].to_vec();
+        let mut inner = first.text[..split].to_vec();
         inner.push(pqtlsn_tls::wire::CONTENT_APPLICATION_DATA);
         let mut classes = checked.classes[..split].to_vec();
         classes.push(ByteClass::Public);
         Ok(Some((inner, classes)))
     }
 
-    /// Prepare for the one request of this session before its handshake, once: `plaintext` (zeros
-    /// in the `private` ranges at a seat) for the server `server_name`. Every party checks the
-    /// template against the request grammar and remembers its digest and the server: a bind
-    /// ([`SessionParty::bind`]) and the request ([`SessionParty::encrypt_request`]) that name
+    /// Prepare for the requests of this session before its handshake, once: `list` (zeros in the
+    /// private ranges at a seat) for the server `server_name`. Every party checks the templates
+    /// against the request grammar and remembers the list's digest and the server: a bind
+    /// ([`SessionParty::bind`]) and the requests ([`SessionParty::encrypt_request`]) that name
     /// another are refused. The asymmetric engine garbles the first record's encryption stage now,
     /// on the key and IV the application stage garbled ahead will keep: its circuit is fixed by the
     /// template, so its tables leave the time between the client `Finished` and the request. (The
     /// tag stage is not garbled: its circuit holds challenges drawn after the record exists,
     /// [`crate::reqtag`].) The two-party authenticated engine garbles it ahead the same way
     /// ([`crate::krrw::Party::krrw_garble`]); with three or more parties nothing is garbled ahead.
-    pub fn garble_request(&mut self, server_name: &str, plaintext: &[u8], private: &[Range<usize>]) -> Result<()> {
+    pub fn garble_request(&mut self, server_name: &str, list: &[Request]) -> Result<()> {
         if self.ahead.request.is_some() {
             return Err(MpcError::Refused("the request was already prepared"));
         }
@@ -619,12 +638,11 @@ impl SessionParty {
         if self.bound && self.policy.server_name != server_name {
             return Err(MpcError::Refused("the request is prepared for another server than the session's"));
         }
-        let template = pqtlsn_tls::request::redact(plaintext, private);
-        let digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
+        let (checked, digest) = self.check_list(list, server_name)?;
         if self.bound_template.is_some_and(|t| t != digest) {
             return Err(MpcError::Refused("the request is not the template the session was bound to"));
         }
-        let first = self.first_record(plaintext, &template, private, server_name)?;
+        let first = self.first_record(&list[0], &checked[0])?;
         self.ahead.request = Some((digest, server_name.to_string()));
         let (Some(key_iv), Some((inner, classes))) = (self.ahead.key_iv.clone(), first) else { return Ok(()) };
         // A seat stores these tables before the request has run: only within what it admitted.
@@ -880,14 +898,15 @@ impl SessionParty {
         // commits to it there; every party's statement names none (kind 2). Under the response check the
         // prover first shows the seat the records, both check them in the computation, and the
         // prover commits the records its rule admits ([`crate::respcheck::commit_rule`]) or none.
-        if self.cfg.release == table::Release::Deferred {
+        if self.cfg.release.deferred() {
             let mut admitted: Option<Vec<Vec<u8>>> = None;
             if self.cfg.response_check != crate::session::ResponseCheck::Off {
                 let (recs, verdicts) = self.check_response(records)?;
                 let close = self.cfg.response_check == crate::session::ResponseCheck::TagsAndClose;
                 // Both parties learned the verdicts, so both know the prefix the rule admits: the
                 // seat endorses exactly that prefix (`quorum`'s `commit_release`).
-                let n = crate::respcheck::commit_rule(&recs, &verdicts, close)
+                let limit = (self.cfg.max_response_records, self.cfg.max_response_bytes);
+                let n = crate::respcheck::commit_rule(&recs, &verdicts, close, limit)
                     .map_err(|_| MpcError::Refused("the checked response breaks the commit rule"))?;
                 admitted = Some(recs[..n].to_vec());
             }
@@ -934,12 +953,14 @@ impl SessionParty {
     /// The in-MPC response check ([`crate::respcheck`]) of a two-party, deferred
     /// ChaCha20-Poly1305 session, before the prover commits: the prover shows the seat the server's
     /// records (`records`, from sequence number 0 under `SATS_0`; the seat passes `None`), the
-    /// server key and IV are derived from the kept `SATS_0`, and both learn per record whether its
-    /// tag is correct and, if so, its last plaintext byte and, for a 3-byte inner plaintext, its
-    /// alert bytes. The prover then commits under [`crate::respcheck::commit_rule`]. It runs once:
-    /// a second call is refused, whatever the first one gave.
+    /// server key and IV are derived from the kept `SATS_0` (and from each next secret after a
+    /// server `KeyUpdate` the commit rule follows), and both learn per record whether its tag is
+    /// correct and, if so, its last plaintext byte, for a 3-byte inner plaintext its alert bytes,
+    /// and for a 6-byte one whether it is a `KeyUpdate`. The prover then commits under
+    /// [`crate::respcheck::commit_rule`]. It runs once: a second call is refused, whatever the
+    /// first one gave.
     pub fn check_response(&mut self, records: Option<&[Vec<u8>]>) -> Result<(Vec<Vec<u8>>, Vec<crate::respcheck::Verdict>)> {
-        if self.cfg.release != table::Release::Deferred || self.party.n() != 2 {
+        if !self.cfg.release.deferred() || self.party.n() != 2 {
             return Err(MpcError::Protocol("the response check runs in a two-party deferred session"));
         }
         if self.cfg.suite != CipherSuite::ChaCha20Poly1305Sha256 {
@@ -947,22 +968,30 @@ impl SessionParty {
         }
         let sats = self.sats_wires.clone().ok_or(MpcError::Protocol("application keys first"))?;
         // Once: a second run would draw fresh challenges against the same record keys, which the
-        // check's bound does not allow (a failed or aborted check ends the session).
+        // check's bound does not allow (a failed or aborted check ends the session). Its segments
+        // read each record once.
         if std::mem::replace(&mut self.response_checked, true) {
             return Err(MpcError::Refused("the response check runs once per session"));
         }
         // Records the application could never commit: neither party works on them (system read F10).
         let recs = if self.party.me() == 0 {
-            let r = records.ok_or(MpcError::Protocol("the prover holds the response"))?;
-            if !self.prover.as_ref().is_some_and(|p| p.response_admissible(r)) {
+            let mut r = records.ok_or(MpcError::Protocol("the prover holds the response"))?.to_vec();
+            if self.party.fault == Fault::PadOver && r.len() > 1 {
+                r.pop();
+                let mut extra = r[r.len() - 1].clone();
+                extra[5] ^= 1;
+                let past = usize::try_from(self.cfg.max_response_records).unwrap_or(usize::MAX).saturating_add(1).max(r.len() + 1);
+                r.resize(past, extra);
+            }
+            if !self.prover.as_ref().is_some_and(|p| p.response_admissible(&r)) {
                 return Err(MpcError::Refused("a response the application would not commit"));
             }
-            let framed = frame_records(r);
+            let framed = frame_records(&r);
             if framed.len() > self.cfg.max_response_len {
                 return Err(MpcError::Refused("the response is longer than the session's max_response_len"));
             }
             self.party.net.send(1, framed)?;
-            r.to_vec()
+            r
         } else {
             let framed = self.party.net.recv(0)?;
             if framed.len() > self.cfg.max_response_len {
@@ -973,8 +1002,7 @@ impl SessionParty {
         if self.party.me() != 0 && !self.hold.as_ref().is_some_and(|h| h.response_admissible(&recs)) {
             return Err(MpcError::Refused("a response the application would not commit"));
         }
-        let kiv = self.run_stage(&crate::respcheck::server_keys_stage(&sats)?, &[])?.kept;
-        let verdicts = crate::respcheck::check(self, &kiv, &recs, 0)?;
+        let verdicts = crate::respcheck::check(self, &sats, &recs)?;
         Ok((recs, verdicts))
     }
 
@@ -1021,15 +1049,17 @@ impl SessionParty {
         let (me, seats, hl) = (self.party.me(), cfg.mode.seats(), cfg.suite.hash().out_len());
         // Seats are named by their seat index (`1..=N`) in commitments.
         let my_seat = self.party.net.id();
-        // Output `seats`: the SATS commitment, then under deferred release the pad commitment.
+        // Output `seats`: the SATS commitment, then under deferred release the pad commitment and
+        // under sealed release the masked-secret commitment.
         let public_out = from_bits(out.outputs[seats].as_ref().expect("public output"));
-        let deferred = cfg.release == pqtlsn_wire::table::Release::Deferred;
-        if public_out.len() != if deferred { 64 } else { 32 } {
+        let (deferred, sealed) = (cfg.release == pqtlsn_wire::table::Release::Deferred, cfg.release == pqtlsn_wire::table::Release::Sealed);
+        if public_out.len() != if cfg.release.deferred() { 64 } else { 32 } {
             return Err(MpcError::Malformed("application stage commitments"));
         }
         let sats_commitment: [u8; 32] = public_out[..32].try_into().expect("32 bytes");
         self.sats_commitment = Some(sats_commitment);
         self.pad_commitment = deferred.then(|| public_out[32..].try_into().expect("32 bytes"));
+        self.masked_commitment = sealed.then(|| public_out[32..].try_into().expect("32 bytes"));
         self.client_keys = Some(client_keys);
         let sid = self.party.sid;
         if me == 0 {
@@ -1066,44 +1096,56 @@ impl SessionParty {
         Ok(sats_commitment)
     }
 
-    /// The records of the one request of this session, in order.
+    /// The records of the first request of this session's list, in order; the list's other
+    /// requests are made one record each by [`Self::next_request`].
     ///
-    /// Every party checks the template it holds (zeros in the private bytes) against the request
-    /// grammar, which fixes each private byte's class; the circuit enforces the class. Under
-    /// [`RequestSplit::Joint`] the whole request is one record made by the computation. Under a key
-    /// update ([`crate::keyupdate`]): the computation's record of the bytes through
+    /// Every party checks the templates it holds (zeros in the private bytes) against the request
+    /// grammar ([`pqtlsn_tls::request::check_requests`]), which fixes each private byte's class;
+    /// the circuit enforces the class. Under [`RequestSplit::Joint`] each request is one record made
+    /// by the computation, request `i` at sequence number `i`. Under a key update (a list of one,
+    /// [`crate::keyupdate`]): the computation's record of the bytes through
     /// [`keyupdate::split_point`] (computed by every party from the checked template), the
     /// computation's `KeyUpdate` record, then the rest sealed by the seats under `CATS_1`, which
     /// only they hold; seat 1 hands those records to the prover and every party compares digests.
-    /// Nothing follows: a second call is refused.
-    pub fn encrypt_request(&mut self, plaintext: &[u8], private: &[Range<usize>]) -> Result<Vec<Vec<u8>>> {
+    /// The list is encrypted once: a second call is refused.
+    pub fn encrypt_request(&mut self, list: &[Request]) -> Result<Vec<Vec<u8>>> {
         let cfg = self.cfg;
         let keys = self.client_keys.clone().ok_or(MpcError::Protocol("application keys first"))?;
-        // One request per session: a second record would be a second, pipelined request.
         if self.seq != 0 || self.request_template.is_some() {
-            return Err(MpcError::Refused("one request per session"));
+            return Err(MpcError::Refused("a session encrypts its list of requests once"));
         }
-        let template = pqtlsn_tls::request::redact(plaintext, private);
-        let checked = pqtlsn_tls::request::check_request(&template, private, &self.policy.server_name)
-            .map_err(|_| MpcError::Refused("the request template is outside the request grammar"))?;
-        let template_digest = pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&template, private));
-        // The request a bind named, and the one prepared for before the handshake: no other.
+        let (checked, template_digest) = self.check_list(list, &self.policy.server_name)?;
+        if list.len() > 1 && cfg.request_split != RequestSplit::Joint {
+            return Err(MpcError::Refused("a session of several requests sends each as one joint record"));
+        }
+        // The list a bind named, and the one prepared for before the handshake: no other.
         if self.bound_template.is_some_and(|t| t != template_digest) {
             return Err(MpcError::Refused("the request is not the template the session was bound to"));
         }
         if self.ahead.request.as_ref().is_some_and(|(t, _)| *t != template_digest) {
             return Err(MpcError::Refused("the request is not the one the session prepared for"));
         }
-        // Deferred: the application has the last word on the request before a record is made.
-        if self.cfg.release == pqtlsn_wire::table::Release::Deferred {
+        // Deferred: the application has the last word on the list before a record is made.
+        if self.cfg.release.deferred() {
             if let Some(h) = self.hold.as_mut() {
-                h.request(&cfg, &template_digest)?;
+                h.request(&cfg, &template_digest, list.len())?;
             } else if let Some(p) = self.prover.as_ref() {
-                p.request(&cfg, &template_digest)?;
+                p.request(&cfg, &template_digest, list.len())?;
             } else {
                 return Err(MpcError::Refused(crate::release::NOT_SERVED.why));
             }
         }
+        // The later requests' records, each the whole request and its content type.
+        for (r, c) in list.iter().zip(&checked).skip(1) {
+            let mut inner = r.text.clone();
+            inner.push(pqtlsn_tls::wire::CONTENT_APPLICATION_DATA);
+            let mut classes = c.classes.clone();
+            classes.push(ByteClass::Public);
+            self.pending.push_back((inner, classes));
+        }
+        self.request_count = Some(list.len());
+        let (plaintext, private, checked) = (&list[0].text, &list[0].private, &checked[0]);
+        let template = pqtlsn_tls::request::redact(plaintext, private);
         let hl = cfg.suite.hash().out_len();
         let (cats, key_iv) = keys.split_at(8 * hl);
         let split = cfg.request_split.split(&template, private, &checked.classes)?;
@@ -1176,6 +1218,18 @@ impl SessionParty {
         self.request_template = Some(template_digest);
         self.request_records = records.clone();
         Ok(records)
+    }
+
+    /// The record of the list's next request ([`Self::encrypt_request`]), at the next sequence
+    /// number: one phase of its own, so the prover can send each request on its clock while the
+    /// responses arrive. Refused when every request has its record.
+    pub fn next_request(&mut self) -> Result<Vec<u8>> {
+        let keys = self.client_keys.clone().ok_or(MpcError::Protocol("application keys first"))?;
+        let (inner, classes) = self.pending.pop_front().ok_or(MpcError::Refused("every request of the list has its record"))?;
+        let hl = self.cfg.suite.hash().out_len();
+        let record = self.mpc_record(&keys[8 * hl..], &inner, &classes)?;
+        self.request_records.push(record.clone());
+        Ok(record)
     }
 
     /// One record made by the computation under the client write key: ChaCha20 in a garbled

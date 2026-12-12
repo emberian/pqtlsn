@@ -33,7 +33,7 @@ pub fn prepare_with_seat(
     s.prepare_ahead().map_err(|e| format!("{e}\n{}", s.report()))?;
     // A prover that already knows its request (not yet what it is for) prepares for it too.
     if let Some((server, plain, private)) = request {
-        s.garble_request(server, plain, private).map_err(|e| format!("{e}\n{}", s.report()))?;
+        s.garble_request(server, &[pqtlsn_mpc::notarize::Request::new(plain, private)]).map_err(|e| format!("{e}\n{}", s.report()))?;
     }
     Ok(PreparedSeat { session: std::sync::Mutex::new(Some(s)), group: cfg.group, suite: cfg.suite })
 }
@@ -137,11 +137,7 @@ impl WssFlags {
                 }
                 WssTls::Proxy { client_header: self.wss_client_header.clone() }
             }
-            _ => {
-                return Err(format!(
-                    "{flag} needs --wss-cert and --wss-key (TLS ends at the listener) or --wss-behind-proxy (at a proxy on this host)"
-                ))
-            }
+            _ => return Err(format!("{flag} needs --wss-cert and --wss-key (TLS ends at the listener) or --wss-behind-proxy (at a proxy on this host)")),
         };
         if let Some(u) = &self.wss_url {
             pqtlsn_transport::registration::wss_url(u, &[0; pqtlsn_transport::registration::TICKET_LEN]).map_err(|e| format!("--wss-url: {e}"))?;

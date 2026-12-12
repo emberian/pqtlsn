@@ -3,9 +3,9 @@
 //! identity of each deployment as its own `pqtlsn-sol seat run attested --identity <profile>/<k>`
 //! process, for as long as the TD runs:
 //!
-//! - an identity whose key has signed its last endorsement and whose sessions have all ended exits
-//!   ([`EXIT_KEY_SPENT`]); a successor with a fresh key, a fresh quote and a new seat account takes its
-//!   place at once, on the same port;
+//! - an identity whose key serves no more (it signed its last endorsement, or its expiry is near)
+//!   and whose sessions have all ended exits ([`EXIT_KEY_SPENT`]); a successor with a fresh key, a
+//!   fresh quote and a new seat account takes its place at once, on the same port;
 //! - an identity that crashes (or is killed, by the kernel's OOM killer say) is started again with a
 //!   fresh key after [`RESTART_FIRST`], doubling to [`RESTART_MAX`] while it keeps crashing within
 //!   [`HEALTHY`] of its start; after [`MAX_QUICK_CRASHES`] such crashes in a row its place stays empty
@@ -14,11 +14,18 @@
 //! - an identity of a deployment the host's input does not name exits ([`EXIT_NOT_RUN`]) and is not
 //!   started again: the host runs only the deployments it gives an owner and a payer for.
 //!
+//! Every seat an identity leaves behind is closed, its rent back to the owner, by the deployment's
+//! closer here ([`attested_seat::Closer`]): the seat of an identity whose process ended (each
+//! process's key lived in its memory only), once no request it serves can still be released; and
+//! at boot, the seats an earlier boot of the deployment left (registered with one of this boot's
+//! endpoints before this boot began). `CloseSeat` is the owner's, so the closer reads the host's
+//! input as the identities do: with the owner's address only, it names the command for the operator.
+//!
 //! One process per identity, not N identities in one process: each identity's daemon, key, journal,
 //! chain view and registration loop are then exactly the single seat's, and one identity's crash,
 //! memory exhaustion or end of key is its own (the kernel ends a process, frees its memory and drops
-//! its pool places), never the others'. The supervisor holds no key and reads nothing from the host;
-//! it is the one process whose failure ends every identity (`/init` then powers the VM off).
+//! its pool places), never the others'. The supervisor holds no seat's key; it is the one process
+//! whose failure ends every identity (`/init` then powers the VM off).
 //!
 //! Every line an identity prints goes to the console through here, whole, with the identity and
 //! its generation added (`"identity":"mainnet/1","generation":3`), so the console of a TD running
@@ -158,6 +165,23 @@ fn tag(line: &str, id: &Identity, generation: u32) -> String {
     }
 }
 
+/// What an identity's process tells the loop: the seat account it registered (its `seat` log
+/// line), or how it ended.
+enum Event {
+    Seat(usize, u32, [u8; 32]),
+    Ended(usize, u32, Ended),
+}
+
+/// The seat account a line an identity printed names, if it is the identity's `seat` line
+/// (`attested_seat::Seat::boot`).
+fn seat_of(line: &str) -> Option<[u8; 32]> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v["ev"].as_str() != Some("seat") {
+        return None;
+    }
+    crate::net::addr("seat", v["seat"].as_str()?).ok()
+}
+
 /// How an identity's process ended, as the supervisor acts on it.
 #[derive(Debug, PartialEq, Eq)]
 enum Ended {
@@ -211,6 +235,59 @@ struct Place {
     generation: u32,
     quick: u32,
     state: State,
+    /// The seat account its running generation registered.
+    seat: Option<[u8; 32]>,
+}
+
+/// The closer of `image`'s deployment `d` ([`attested_seat::Closer`]), for the life of the
+/// supervisor: the seats an earlier boot left (by this boot's start, `booted`), then each seat
+/// `retired` hands it, each looked at again every [`attested_seat::CLOSE_EVERY`] until it is closed.
+fn closer(g: Global, image: Image, d: usize, booted: i64, retired: mpsc::Receiver<[u8; 32]>, console: Console) {
+    let dep = &image.deployments[d];
+    let id = Identity { profile: dep.profile.clone(), index: 0 };
+    let (c2, id2) = (console.clone(), id.clone());
+    let log: crate::seat_host::Log = Arc::new(move |l: &str| c2.line(&tag(l, &id2, 0)));
+    let plan = match identity_ctx(&g, &id).and_then(|ctx| attested_seat::Plan::of(&ctx.profile, SEAT, None).map(|p| (p, ctx))) {
+        Ok(x) => x,
+        Err(e) => return console.say("closer_unstarted", vec![("deployment", dep.profile.clone().into()), ("error", e.into())]),
+    };
+    let names: Vec<String> = image.deployments.iter().map(|d| d.profile.clone()).collect();
+    let Some(c) = attested_seat::Closer::start(&plan.0, &plan.1.profile, &id, &names, dep.identities, log.clone()) else { return };
+    let mut pending = loop {
+        match c.earlier(booted) {
+            Ok(s) => break s,
+            Err(e) => {
+                crate::seat_host::say(&log, "closer_unread", &[("error", e)]);
+                std::thread::sleep(attested_seat::CLOSE_EVERY);
+            }
+        }
+    };
+    if !pending.is_empty() {
+        crate::seat_host::say(&log, "earlier_boot_seats", &[("seats", pending.iter().map(|s| crate::out::b58(s)).collect::<Vec<_>>().join(","))]);
+    }
+    loop {
+        pending.retain(|seat| match c.close(seat) {
+            Ok(attested_seat::Closing::Wait(why)) => {
+                crate::seat_host::say(&log, "seat_close_waits", &[("seat", crate::out::b58(seat)), ("why", why)]);
+                true
+            }
+            Ok(attested_seat::Closing::Outside(command)) => {
+                crate::seat_host::say(&log, "seat_close_outside", &[("seat", crate::out::b58(seat)), ("command", command)]);
+                false
+            }
+            Ok(attested_seat::Closing::Closed(_) | attested_seat::Closing::Gone) => false,
+            Err(e) => {
+                crate::seat_host::say(&log, "seat_close_failed", &[("seat", crate::out::b58(seat)), ("error", e)]);
+                true
+            }
+        });
+        match retired.recv_timeout(attested_seat::CLOSE_EVERY) {
+            Ok(seat) => pending.push(seat),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        pending.extend(retired.try_iter());
+    }
 }
 
 fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
@@ -236,9 +313,19 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
             ("pool_fits", fits.into()),
         ],
     );
-    let (tx, rx) = mpsc::channel::<(usize, u32, Ended)>();
+    let (tx, rx) = mpsc::channel::<Event>();
+    let booted = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let retire: Vec<mpsc::Sender<[u8; 32]>> = (0..image.deployments.len())
+        .map(|d| {
+            let (rtx, rrx) = mpsc::channel();
+            let (g, image, console) = (g.clone(), image.clone(), console.clone());
+            let _ = std::thread::Builder::new().name("closer".into()).spawn(move || closer(g, image, d, booted, rrx, console));
+            rtx
+        })
+        .collect();
+    let deployment_of = |id: &Identity| image.deployments.iter().position(|d| d.profile == id.profile).unwrap_or(0);
     let mut places: Vec<Place> =
-        image.identities().into_iter().map(|id| Place { id, generation: 0, quick: 0, state: State::Waiting(Instant::now()) }).collect();
+        image.identities().into_iter().map(|id| Place { id, generation: 0, quick: 0, state: State::Waiting(Instant::now()), seat: None }).collect();
     loop {
         let now = Instant::now();
         for (i, p) in places.iter_mut().enumerate() {
@@ -269,7 +356,13 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
             None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         let (i, generation, e) = match got {
-            Ok(x) => x,
+            Ok(Event::Ended(i, generation, e)) => (i, generation, e),
+            Ok(Event::Seat(i, generation, seat)) => {
+                if places[i].generation == generation {
+                    places[i].seat = Some(seat);
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the supervisor lost its identities".into()),
         };
@@ -277,12 +370,16 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
         if generation != p.generation {
             continue;
         }
+        // Its seat retires with it: its key was in that process's memory only.
+        if let Some(seat) = p.seat.take() {
+            let _ = retire[deployment_of(&p.id)].send(seat);
+        }
         let ran = if let State::Running(at) = p.state { at.elapsed() } else { Duration::ZERO };
         let (again, quick) = next(&e, ran, p.quick);
         p.quick = quick;
         let (why, action) = match (&e, again) {
             (Ended::KeySpent, _) => {
-                ("its key signed its last endorsement and its sessions ended".to_string(), "a successor with a fresh key starts now".to_string())
+                ("its key serves no more (spent, or near its expiry) and its sessions ended".to_string(), "a successor with a fresh key starts now".to_string())
             }
             (Ended::NotRun, _) => ("the host's input names no identity of this deployment".into(), "not started again this boot".into()),
             (Ended::Crashed(how), Some(w)) => (format!("crashed ({how})"), format!("a successor with a fresh key starts in {} s", w.as_secs())),
@@ -312,7 +409,7 @@ fn start(
     id: &Identity,
     generation: u32,
     i: usize,
-    tx: &mpsc::Sender<(usize, u32, Ended)>,
+    tx: &mpsc::Sender<Event>,
     console: &Console,
 ) -> Res<u32> {
     let mut child = Command::new(exe)
@@ -327,14 +424,18 @@ fn start(
         .map_err(|e| format!("{}: {e}", exe.display()))?;
     let pid = child.id();
     let carry = |r: Box<dyn std::io::Read + Send>| {
-        let (console, id) = (console.clone(), id.clone());
+        let (console, id, tx) = (console.clone(), id.clone(), tx.clone());
         move || {
             // Bytes, not UTF-8 lines: a line that is not UTF-8 is carried (lossily), never the end of
             // the carrying, which would leave the identity blocked on a full pipe.
             let mut r = std::io::BufReader::new(r);
             let mut l = Vec::new();
             while matches!(r.read_until(b'\n', &mut l), Ok(n) if n > 0) {
-                console.line(&tag(&String::from_utf8_lossy(&l), &id, generation));
+                let line = String::from_utf8_lossy(&l);
+                if let Some(seat) = seat_of(&line) {
+                    let _ = tx.send(Event::Seat(i, generation, seat));
+                }
+                console.line(&tag(&line, &id, generation));
                 l.clear();
             }
         }
@@ -347,7 +448,7 @@ fn start(
         "identity-wait",
         Box::new(move || {
             let e = child.wait().map_or_else(|e| Ended::Crashed(format!("its status unread: {e}")), ended);
-            let _ = tx.send((i, generation, e));
+            let _ = tx.send(Event::Ended(i, generation, e));
         }),
     );
     spawn("identity-out", Box::new(out)).and(spawn("identity-err", Box::new(err))).and(waited).map_err(|e| format!("a thread: {e}"))?;
@@ -435,6 +536,18 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["devnet", "devnet-public"], "the deployments with a program");
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// Item 1(a) of the waste audit: the supervisor learns each identity's seat from its `seat`
+    /// line, the one `attested_seat::Seat::boot` prints, and from no other line.
+    #[test]
+    fn the_seat_an_identity_registered_is_read_from_its_seat_line() {
+        let seat = [0x3c; 32];
+        let fields = [("seat", crate::out::b58(&seat)), ("owner", crate::out::b58(&[1; 32])), ("expiry_slot", "7".to_string())];
+        let f: Vec<(&str, LogValue)> = fields.iter().map(|(k, v)| (*k, v.clone().into())).collect();
+        assert_eq!(seat_of(&pqtlsn_mpc::daemon::log_line("seat", &f)), Some(seat));
+        assert_eq!(seat_of(&pqtlsn_mpc::daemon::log_line("seat_closed", &f)), None);
+        assert_eq!(seat_of("[devnet/0 #1] seat 3c3c"), None);
     }
 
     #[test]

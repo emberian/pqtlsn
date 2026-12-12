@@ -56,6 +56,7 @@ checked by `ci/lean_axioms.py`, which also requires every theorem the emitter na
 #print axioms PqTlsn.Circuit.RequestTag.reqTag_eval
 #print axioms PqTlsn.Circuit.RespCheck.respFold_eval
 #print axioms PqTlsn.Circuit.RespCheck.respGate_eval
+#print axioms PqTlsn.Circuit.RespCheck.respKeyUpdate_eval
 #print axioms PqTlsn.Circuit.RespCheck.respMac_eval
 #print axioms PqTlsn.Circuit.RespCheck.respRecord_eval
 #print axioms PqTlsn.Circuit.Resumption.inner_eval

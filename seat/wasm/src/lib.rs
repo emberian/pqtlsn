@@ -6,7 +6,9 @@
 //! The seat holds keys nobody else ever sees: a fresh ML-DSA-87 identity and a fresh Jorts
 //! Everyday80 key, generated here from the host's `crypto.getRandomValues`, used for one session,
 //! and dropped with the instance; no key is written to storage (the Jorts leaf state is in memory:
-//! the key dies with the tab, so no leaf can sign twice). What is written, before each
+//! the key dies with the tab, so no leaf can sign twice). The Jorts key has [`TAB_HEIGHT`] (10),
+//! not a seat process's `jorts::SEAT_HEIGHT` (16): the seat account records the height
+//! (`account::seat::HEIGHT`) and the program verifies at it. What is written, before each
 //! endorsement is signed, is the session's release token and masked secret
 //! (`pqtlsn_sol_seat::release_key::Journaled`), through the host's `journal_append` into a
 //! journal in the page's storage: the page opened again releases what a closed tab owed
@@ -52,10 +54,11 @@
 //!   `transport=webtransport|wss|relay` (default webtransport): the carried link the page reached
 //!   the prover over, which the notary's table judges the session by (the three carry alike).
 //! * `seat_create_seat(owner_ptr, genesis_ptr, expiry_slot) -> len`: the data of the program's
-//!   `CreateSeat` for this instance's Jorts key (owner and genesis: 32 bytes each at the pointers;
+//!   `CreateSeat` up to its last byte, the bump of the seat's address, for this instance's Jorts key (owner and genesis: 32 bytes each at the pointers;
 //!   `pqtlsn_sol_wire::ix::CREATE_SEAT`) and the digest that seeds the seat's address
 //!   (`pqtlsn_sol_wire::account::seat::digest`), as JSON `{"data":hex,"digest":hex}` at
-//!   `seat_report()`. The page derives the address (`["seat", digest]`) and sends the transaction;
+//!   `seat_report()`. The page derives the address (`["seat", digest]`), appends its bump to the
+//!   data and sends the transaction;
 //!   a chain-ordered `seat_serve` serves the account at that address under its `program=`.
 //! * `seat_recover(args_ptr, args_len, journal_ptr, journal_len) -> len`: release what a seat of
 //!   an earlier tab endorsed: `journal` is the text of its release journal (`key <seat hex>`, then
@@ -92,6 +95,14 @@ use pqtlsn_wire::table::{Release, Transport};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
+
+/// The height of this tab's Jorts key: 1,024 leaves, 1,023 endorsements. The key is made at every
+/// start of the tab, in one thread, before the tab can serve or create its seat, and dies with the
+/// tab, so a taller tree buys nothing a tab uses and costs its start: making the key took about
+/// 0.3 s at height 10 and 20 s at height 16 in a Chromium worker (64 times the leaves; measured
+/// 2026-12-12, three runs each, on a loaded Apple M-series laptop). A smaller seat account too:
+/// its leaf bitmap is 128 bytes instead of 8,192.
+pub const TAB_HEIGHT: usize = 10;
 
 /// A link the host carries: bytes in and out through the `pqtlsn_host` imports.
 struct HostLink(u32);
@@ -258,7 +269,7 @@ fn keys() -> Arc<Keys> {
     let mldsa_ms = ms(t.elapsed());
     let t = Instant::now();
     let mut seed = pqtlsn_crypto::rng::os_seed();
-    let jorts_key = jorts_key_from_seed(&seed);
+    let jorts_key = jorts_key_from_seed(&seed, TAB_HEIGHT);
     seed.zeroize();
     let jorts_ms = ms(t.elapsed());
     let release_key = Arc::new(JortsSeat::new(jorts_key, None).expect("no journal: nothing to open"));
@@ -266,7 +277,7 @@ fn keys() -> Arc<Keys> {
     let key_sha3 = hex(&sha3_256(&Identity::public_key(&*identity)));
     let jorts_pk = hex(&release_key.public_key());
     let report = format!(
-        "{{\"event\":\"keys\",\"mldsa87_sha3\":\"{key_sha3}\",\"mldsa87_keygen_ms\":{mldsa_ms:.1},\"jorts_pk\":\"{jorts_pk}\",\"jorts_keygen_ms\":{jorts_ms:.1}}}"
+        "{{\"event\":\"keys\",\"mldsa87_sha3\":\"{key_sha3}\",\"mldsa87_keygen_ms\":{mldsa_ms:.1},\"jorts_pk\":\"{jorts_pk}\",\"jorts_height\":{TAB_HEIGHT},\"jorts_keygen_ms\":{jorts_ms:.1}}}"
     );
     pqtlsn_host::log_line(&report);
     let k = Arc::new(Keys { identity, release_key, report });
@@ -499,8 +510,8 @@ pub extern "C" fn seat_alloc(len: usize) -> *mut u8 {
     v.as_mut_ptr()
 }
 
-/// The `CreateSeat` data and address digest for this instance's Jorts key and ML-DSA-87 link key
-/// (see the crate docs).
+/// The `CreateSeat` data but its bump, and the address digest, for this instance's Jorts key and
+/// ML-DSA-87 link key (see the crate docs).
 ///
 /// # Safety
 /// `owner` and `genesis` each point at 32 readable bytes.
@@ -516,7 +527,7 @@ pub unsafe extern "C" fn seat_create_seat(owner: *const u8, genesis: *const u8, 
     let link_key = seat::link_key_hash(&pqtlsn_crypto::keccak::Keccak256, &Identity::public_key(&*keys().identity));
     let mut data = Vec::with_capacity(1 + seat::CREATE_LEN);
     data.push(pqtlsn_sol_wire::ix::CREATE_SEAT);
-    data.extend_from_slice(&seat::created(&genesis, &pk, expiry_slot, &link_key));
+    data.extend_from_slice(&seat::created(&genesis, &pk, TAB_HEIGHT as u8, expiry_slot, &link_key));
     let digest = seat::digest(&pqtlsn_crypto::keccak::Keccak256, &owner, &data[1..]).expect("CREATE_LEN bytes");
     *CREATED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(digest);
     set_report(format!("{{\"data\":\"{}\",\"digest\":\"{}\"}}", hex(&data), hex(&digest)))

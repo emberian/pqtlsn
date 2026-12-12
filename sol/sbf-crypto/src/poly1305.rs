@@ -19,6 +19,9 @@ fn le32(b: &[u8; 16], i: usize) -> u32 {
 }
 
 impl Poly1305 {
+    /// Every field zero.
+    pub const ZERO: Self = Self { r: [0; 5], h: [0; 5], pad: [0; 4], buf: [0; 16], buf_len: 0 };
+
     /// The state for one-time key `r || s` (`r` is clamped here).
     #[must_use]
     pub fn new(key: &[u8; 32]) -> Self {

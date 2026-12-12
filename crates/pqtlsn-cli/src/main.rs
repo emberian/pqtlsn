@@ -44,7 +44,8 @@ enum Commands {
     /// Notarize one HTTPS GET (or a POST with `--data`): the TLS client runs shared between this
     /// prover and the notary seats, which sign what they saw; the receipt goes to `-o`.
     Notarize(NotarizeArgs),
-    /// Verify a receipt and say what it attests; `--body` writes the disclosed response's body.
+    /// Verify a receipt against the seat keys you pin (`--pin`; `--unpinned` only shows what it
+    /// claims) and say what it attests; `--body` writes the disclosed response's body.
     Verify(VerifyArgs),
     /// Probe a server for the post-quantum groups (pure MLKEM1024, hybrid X25519MLKEM768,
     /// MLKEM768) under each cipher suite, with a plain handshake (no notary).
@@ -67,8 +68,10 @@ enum Commands {
 /// The request: a GET of the URL, or a POST of `--data`.
 #[derive(Args)]
 struct RequestArgs {
-    /// An `https://` URL.
-    url: String,
+    /// An `https://` URL, or several on one server (up to 32), sent in order on one connection, one
+    /// a second; `@FILE` reads them from a file, one a line. The headers and body go with each.
+    #[arg(required = true, value_name = "URL")]
+    urls: Vec<String>,
     /// An extra header as `Name: value`, or `@FILE` for a file holding that one line (a
     /// credential then stays off the command line); may be repeated.
     #[arg(long = "header", value_name = "H", value_parser = pqtlsn_cli::notarize::header_arg)]
@@ -86,15 +89,20 @@ struct RequestArgs {
 }
 
 impl RequestArgs {
-    fn request(&self) -> Result<Request, String> {
+    fn requests(&self) -> Result<Vec<Request>, String> {
         let data = self.data.as_ref().map(|p| std::fs::read(p).map_err(|e| format!("--data {}: {e}", p.display()))).transpose()?;
-        Ok(Request {
-            url: parse_https_url(&self.url)?,
-            headers: self.headers.clone(),
-            redact_headers: self.redact_headers.clone(),
-            data,
-            redact_body: self.redact_body,
-        })
+        pqtlsn_cli::notarize::url_list(&self.urls)?
+            .iter()
+            .map(|url| {
+                Ok(Request {
+                    url: parse_https_url(url)?,
+                    headers: self.headers.clone(),
+                    redact_headers: self.redact_headers.clone(),
+                    data: data.clone(),
+                    redact_body: self.redact_body,
+                })
+            })
+            .collect()
     }
 }
 
@@ -221,10 +229,14 @@ fn parse_quorum(s: &str) -> Result<(usize, usize), String> {
 struct VerifyArgs {
     /// The receipt file.
     receipt: PathBuf,
-    /// The SHA3-256 (hex) of each seat's key, one per seat in seat order. Without any, the keys
-    /// the receipt carries are used, and their pins printed for you to compare.
+    /// The SHA3-256 (hex) of each seat's key, one per seat in seat order (`pqtlsn notary key`
+    /// prints a seat's as `pin`): the keys you trust. Required, unless --unpinned.
     #[arg(long = "pin", value_name = "DIGEST")]
     pins: Vec<String>,
+    /// Show what the receipt claims, its signatures checked against only the keys it carries:
+    /// verified against nothing you trust. Prints `unpinned:`, and `valid` is false in --json.
+    #[arg(long, conflicts_with = "pins")]
+    unpinned: bool,
     /// Write the body of the disclosed response here (`-`: stdout).
     #[arg(long, value_name = "FILE|-")]
     body: Option<String>,
@@ -232,6 +244,9 @@ struct VerifyArgs {
     /// may be repeated. A chain they do not validate fails the verification.
     #[arg(long, value_name = "FILE")]
     roots: Vec<PathBuf>,
+    /// Accept a certificate chain the roots do not validate (the verdict says `waived`).
+    #[arg(long)]
+    waive_chain: bool,
 }
 
 #[derive(Args)]
@@ -345,7 +360,7 @@ fn thousands(n: usize) -> String {
 }
 
 fn notarize_cmd(a: &NotarizeArgs, out: &Out) -> Result<(), String> {
-    let request = a.request.request()?;
+    let requests = a.request.requests()?;
     let pin = a.pin.as_deref().map(parse_pin).transpose()?;
     let prover_seed = a.prover_key.as_deref().map(read_seed).transpose().map_err(|e| format!("--prover-key: {e}"))?;
     let roster = a.roster.as_deref().map(|p| read_roster(&p.to_string_lossy())).transpose()?;
@@ -420,7 +435,7 @@ fn notarize_cmd(a: &NotarizeArgs, out: &Out) -> Result<(), String> {
         report: a.report,
         deferred: None,
     };
-    let done = notarize(&request, notary, &o)?;
+    let done = notarize(&requests, notary, &o)?;
     let bytes = write_receipt(&a.out, &done.receipt)?;
     let path = a.out.display().to_string();
     out.line(&format!(
@@ -447,7 +462,14 @@ fn verify_cmd(a: &VerifyArgs, out: &Out) -> Result<(), String> {
     let bytes = std::fs::read(&a.receipt).map_err(|e| format!("{}: {e}", a.receipt.display()))?;
     let receipt = Receipt::from_bytes(&bytes).map_err(|e| format!("{}: not a receipt this version reads ({e})", a.receipt.display()))?;
     let pins = a.pins.iter().map(|p| parse_pin(p)).collect::<Result<Vec<_>, _>>()?;
-    let mut c = match verify::check(&receipt, &pins, &a.roots, None) {
+    if pins.is_empty() && !a.unpinned {
+        let e = "no seat key to verify against: pass --pin <digest> for each seat, in seat order (`pqtlsn notary key` prints a seat's), or --unpinned to see what the receipt claims, verified against nothing".to_string();
+        out.object(&serde_json::json!({ "valid": false, "reason": e }))?;
+        return Err(e);
+    }
+    let keys = if a.unpinned { verify::Keys::Unpinned } else { verify::Keys::Pinned { pins: &pins, from: "--pin" } };
+    let policy = verify::Policy { keys, roots: &a.roots, waive_chain: a.waive_chain };
+    let mut c = match verify::check(&receipt, &policy, None) {
         Ok(c) => c,
         Err(e) => {
             out.object(&serde_json::json!({ "valid": false, "reason": e }))?;
@@ -456,7 +478,9 @@ fn verify_cmd(a: &VerifyArgs, out: &Out) -> Result<(), String> {
     };
     out.line(&c.line);
     // What was asked, as every signing seat checked it (hidden values as their lengths).
-    out.line(&format!("asked: {}", c.verified.request.render().lines().next().unwrap_or_default()));
+    for r in &c.verified.requests {
+        out.line(&format!("asked: {}", r.render().lines().next().unwrap_or_default()));
+    }
     for n in &c.notes {
         eprintln!("note: {n}");
     }
@@ -498,17 +522,17 @@ fn probe_cmd(host: &str, out: &Out) -> Result<(), String> {
 }
 
 fn template_cmd(a: &TemplateArgs, out: &Out) -> Result<(), String> {
-    let request = a.request.request()?;
-    let (encoded, request_len) = request.template()?;
-    let digest = pqtlsn_tls::request::template_digest(&encoded);
+    let requests = a.request.requests()?;
+    let (encoded, digests, digest) = Request::templates(&requests)?;
     if let Some(path) = &a.out {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, &encoded).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     out.line(&format!("template {}", hex::encode(digest)));
-    out.line(&format!("{} template bytes, request {} bytes", encoded.len(), request_len));
-    out.object(&serde_json::json!({ "host": request.url.host, "path": request.url.path, "request_len": request_len,
-        "template_digest": hex::encode(digest), "template_len": encoded.len(), "template_file": a.out.as_ref().map(|p| p.display().to_string()) }))
+    out.line(&format!("{} template bytes, {} request{}", encoded.len(), requests.len(), if requests.len() == 1 { "" } else { "s" }));
+    out.object(&serde_json::json!({ "host": requests[0].url.host, "paths": requests.iter().map(|r| r.url.path.clone()).collect::<Vec<_>>(),
+        "template_digest": hex::encode(digest), "request_digests": digests.iter().map(hex::encode).collect::<Vec<_>>(),
+        "template_len": encoded.len(), "template_file": a.out.as_ref().map(|p| p.display().to_string()) }))
 }
 
 fn serve_cmd(a: &ServeArgs, out: &Out) -> Result<(), String> {

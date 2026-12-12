@@ -7,10 +7,10 @@
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
 import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
-import { readLock, pathPackages, manifestName, advisorySummary, entriesDigest, postBatches, heapLen, acceptWire, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
-import { decode, owned, b58encode, b58decode, b64decode, hex, eq, ascii, utf8, isAddress } from "../explorer/codec.js";
-import { artifactOf } from "../explorer/sentry.js";
-import { localKey, SendError, pending, signatureFate, refusals, pda, ata, balance, rentFor } from "../solana.js";
+import { readLock, pathPackages, manifestName, advisorySummary, entriesDigest, postBatches, postRoom, accountLen as attestationLen, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
+import { decode, owned, b58encode, b58decode, b64decode, hex, eq, utf8, isAddress, acceptWire } from "../explorer/codec.js";
+import { artifactOf, sentryOf } from "../explorer/sentry.js";
+import { localKey, SendError, pending, signatureFate, refusals, pda, ata, balance, rentFor, fitsLegacy, withUnitLimit, CU_MAX } from "../solana.js";
 
 const q = new URLSearchParams(location.search);
 const manifest = JSON.parse($("manifest").textContent);
@@ -162,7 +162,7 @@ async function renderAttestation(address, acc, slot) {
   // program was built for (SOL_PQTLSN_BASE_PROGRAM), so this site's sentry program reads this
   // site's. The attestation's own sentry program (its creator's choice) must be that program too,
   // or its seat readings are another program's.
-  const sentryD = owned(sentryAcc, C.programs.sentry, S.sentry.sentry, { min: true });
+  const sentryD = sentryAcc?.owner === C.programs.sentry && sentryAcc.data ? sentryOf(sentryAcc.data, S.sentry) : null;
   const sentryOk = knownSentry ? a.sentry === knownSentry && a.sentryProgram === C.programs.sentry : null;
   const authorityOk = a.authoritySigned && pd ? pd.authority === a.authority : null;
   const deployOk = pd ? pd.slot === a.deploySlot : a.deploySlot === 0n ? null : false;
@@ -263,10 +263,11 @@ async function renderAttestation(address, acc, slot) {
     h("p", { class: "notice" }, `The badge is a picture of what the chain said at slot ${slot}, and of the checks above as this page made them then: green only when the attestation is COMPLETE and none of them failed${verdict.fails.length ? ` (now it is red: ${verdict.fails.join(", ")})` : verdict.unknown.length ? ` (now it is grey: ${verdict.unknown.join(", ")})` : ""}. It does not change by itself. ${BADGE_LIMITS} What makes it worth anything is the link under it: the reader's browser reads the chain again and runs every check above. Commit the SVG next to your README with that markdown, and anyone who doubts it clicks.`));
 }
 
-function sentryWords(d) {
-  const s = decode(S.sentry.sentry, d);
-  const who = `${s.N_SEATS} seat${s.N_SEATS === 1 ? "" : "s"} by address${s.N_MEASUREMENTS ? `, attested seats running ${s.N_MEASUREMENTS} measurement${s.N_MEASUREMENTS === 1 ? "" : "s"}` : ""}, ${s.N_PROVERS ? `${s.N_PROVERS} listed prover${s.N_PROVERS === 1 ? "" : "s"}` : "any prover"}`;
-  return `${s.SOURCE === S.sentry.consts.SOURCE_CRATES_IO ? "crates.io" : s.SOURCE === S.sentry.consts.SOURCE_OSV ? "OSV" : "source " + s.SOURCE} at ${ascii(s.NAME.subarray(0, s.NAME_LEN))}, ${s.N_KEYS} pinned TLS key${s.N_KEYS === 1 ? "" : "s"}, ${who}, admin ${short(b58encode(s.ADMIN))}`;
+/** A sentry (`sentryOf`) in words. */
+function sentryWords(s) {
+  const n = (k, one) => `${k} ${one}${k === 1 ? "" : "s"}`;
+  const who = `${n(s.seats.length, "seat")} by address${s.measurements.length ? `, attested seats running ${n(s.measurements.length, "measurement")}` : ""}, ${s.provers.length ? `${n(s.provers.length, "listed prover")}` : "any prover"}`;
+  return `${s.source} at ${s.name}, ${n(s.spkis.length, "pinned TLS key")}, ${who}, admin ${short(s.admin)}`;
 }
 
 function shareLink(attestation) {
@@ -486,7 +487,7 @@ async function attest() {
     missing += t.quorum - Math.min(t.quorum, have);
   });
   const deposit = BigInt(missing) * t.bounty;
-  const accountLen = S.lockfile.attestation.len + lock.entries.length * (S.lockfile.entry.len + 32 * t.quorum) + heapLen(lock.entries);
+  const accountLen = attestationLen(S, lock, t);
   const rent = await rentFor(C.url)(accountLen);
   log(`${reusable.length} readings to count now; ${missing} missing. You deposit ${tokens(deposit)} (bounty ${tokens(t.bounty)} × ${missing})${now ? "" : ` and lock ${(rent / 1e9).toFixed(5)} SOL of rent for ${accountLen} bytes, returned when you close it`}.`);
   if (!keeperServes && C.name === "devnet" && !C.custom) log(`None of your seats is the project's keeper's (${C.services.seat}): the devnet keeper will not fill this one. Someone running pqtlsn-sol lockfile keep for your seats must.`, "warn");
@@ -499,7 +500,10 @@ async function attest() {
   const authority = subject.authority === signer.address ? signer.address : null;
   const txs = [], labels = [], extra = [];
   if (!now) { txs.push([ix.createAccount(signer.address, address, rent, accountLen), await ix.create(signer.address, address, sentry, t, lock, authority)]); labels.push("create"); extra.push([att]); }
-  for (const b of postBatches(lock.entries.slice(now ? now.posted : 0), 900)) { txs.push([ix.post(signer.address, address, b)]); labels.push(`post ${b[0]} entries`); extra.push([]); }
+  // As many entries a transaction as this page's transactions hold (legacy, with the unit limit
+  // `sendAll` sets).
+  const room = postRoom((n) => fitsLegacy(signer.address, withUnitLimit([ix.post(signer.address, address, new Uint8Array(n))], CU_MAX)));
+  for (const b of postBatches(lock.entries.slice(now ? now.posted : 0), room)) { txs.push([ix.post(signer.address, address, b)]); labels.push(`post ${b[0]} entries`); extra.push([]); }
   for (let k = 0; k < reusable.length; k += 8) {
     const group = reusable.slice(k, k + 8).map((f) => ix.reuse(address, f.artifact, f.index, f.latest));
     txs.push(group);

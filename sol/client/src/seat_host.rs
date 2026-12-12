@@ -6,8 +6,11 @@
 //!
 //! - `link.seed`: the ML-DSA-87 key provers run their sessions with (its Keccak-256 is the seat
 //!   account's `LINK_KEY`, its SHA3-256 the pin a receipt is checked against);
-//! - `release.seed`: the Jorts Everyday80 key the seat account pins, which signs endorsements,
-//!   with its leaf journal beside it (`jorts-<key>.journal`, `pqtlsn_sol_seat::release_key::JortsSeat`);
+//! - `release.seed`: the Jorts Everyday80 key the seat account pins, of `jorts::SEAT_HEIGHT`
+//!   (65,536 leaves), which signs endorsements, with its leaf journal beside it
+//!   (`jorts-<key>.journal`, `pqtlsn_sol_seat::release_key::JortsSeat`) and its public tree
+//!   (`jorts-<pk_seed>-h16.leaves`, `pqtlsn_sol_seat::release_key::cached_key`: made once, seconds
+//!   on several cores, then read back by every command and restart);
 //! - `releases-<seat>.journal`: each endorsed session's release token and masked secret, written by
 //!   `seat run` before the endorsement is signed, read against the chain when it starts and every
 //!   [`RECOVER_EVERY`] after, and dropped once nothing can release it
@@ -20,7 +23,8 @@ use crate::net::Chain;
 use crate::profile::{self, Res};
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
 use pqtlsn_sol_seat::chain::{base58, ChainView, Releaser};
-use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat, ReleaseJournal};
+use pqtlsn_sol_seat::release_key::{cached_key, JortsSeat, ReleaseJournal};
+use pqtlsn_sol_wire::jorts::SEAT_HEIGHT;
 use pqtlsn_sol_seat::soltx::{Address, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
 use std::collections::HashSet;
@@ -65,17 +69,23 @@ impl Keys {
         pqtlsn_crypto::mldsa::SigningKey::from_seed(&self.link)
     }
 
-    /// The release key's public key (`pk_seed || pk_root`), without opening its journal.
-    #[must_use]
-    pub fn release_public(&self) -> [u8; 40] {
-        jorts_key_from_seed(&self.release).public_key()
+    /// The release key's public key (`pk_seed || pk_root`), without opening its journal; its
+    /// public tree is made and kept in the directory the first time ([`cached_key`]).
+    pub fn release_public(&self) -> Res<[u8; 40]> {
+        Ok(cached_key(&self.release, SEAT_HEIGHT, &self.dir).map_err(|e| format!("{}: the release key's tree: {e}", self.dir.display()))?.public_key())
+    }
+
+    /// The public key of another release seed of this seat (a rotation's next key), its tree kept
+    /// in the directory too.
+    pub fn public_of(&self, seed: &[u8; 32]) -> Res<[u8; 40]> {
+        Ok(cached_key(seed, SEAT_HEIGHT, &self.dir).map_err(|e| format!("{}: a release key's tree: {e}", self.dir.display()))?.public_key())
     }
 
     /// The release key with its journal, held by this process until it is dropped. A journal
     /// another process holds (a running `seat run` or `seat signer`) is an error naming it.
     pub fn release_key(&self) -> Res<JortsSeat> {
         let seed = self.dir.join(RELEASE_SEED);
-        JortsSeat::beside(&self.release, &seed).map_err(|e| {
+        JortsSeat::beside(&self.release, &seed, SEAT_HEIGHT).map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 format!(
                     "{}: the release key's journal is held by another process (stop `seat run` or `seat signer` of this seat first)",
@@ -133,8 +143,10 @@ pub fn say(log: &Log, ev: &str, fields: &[(&str, String)]) {
 /// The least priority fee a seat's release offers, in micro-lamports a compute unit, over the
 /// profile's own when that is lower: the mainnet image's `priority_fee`, near the medium level on
 /// mainnet (7,772 on 2026-12-10, `sol/DEPLOY.md`), so a release lands under load inside its window
-/// (`RELEASE_WINDOW_SLOTS` after the commit-by slot), which nobody else can extend. At the 1.4M
-/// compute-unit limit every transaction asks, 14,000 lamports a release.
+/// (`RELEASE_WINDOW_SLOTS` after the commit-by slot), which nobody else can extend. It is paid on
+/// the units the release asks (`net::Chain::send`: what its simulation used and a margin): a release
+/// that carries a small response's `Open` (60,331 CU) asks 67,364 and pays 674 lamports, the
+/// release alone (7,473-8,411 CU) about 100.
 pub const RELEASE_PRIORITY_FEE: u64 = 10_000;
 
 /// The seat's releases, posted from this process through the profile's chain, paid by `payer`,

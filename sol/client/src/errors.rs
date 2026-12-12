@@ -150,6 +150,7 @@ pub const SENTRY: &[(u32, &str, &str)] = &[
     (16, "MEASUREMENT", "an attested seat whose measurement the terms do not list"),
     (17, "FLOOR", "an attested seat of a listed measurement, appraised below the terms' floors"),
     (18, "PROVER", "the request's submitter is not a prover the terms list"),
+    (19, "NO_RESPONSE", "the request has no whole response at that index in which every query matched, or not its results account"),
 ];
 
 /// `pqtlsn_lockfile_attestation::refuse`.

@@ -17,7 +17,7 @@ use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_wire::account::{self, request as rq, seat as st};
 use pqtlsn_sol_wire::policy::{Engines, Mode};
 use pqtlsn_sol_wire::release::{self, Endorsement};
-use pqtlsn_sol_wire::{base58_32, context, ix};
+use pqtlsn_sol_wire::{attest as wa, base58_32, context, ix, timing};
 use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_ASYMMETRIC, ENGINE_AUTHENTICATED, STATEMENT_TIME_SKEW};
 use pqtlsn_wire::{digest, Keccak};
 use solana_account::Account;
@@ -84,17 +84,27 @@ mod err {
     pub const IN_USE: u32 = 22;
 }
 
-/// The `i`th Jorts key: seat `i`'s in `World::new` (a key is a seat's at most once).
+/// The `i`th Jorts key: seat `i`'s in `World::new` (a key is a seat's at most once). Keys 0 to 3
+/// have qsag's height 10; key [`TALL`] a seat process's, `jorts::SEAT_HEIGHT` (65,536 leaves).
 fn key(i: usize) -> &'static JortsKey {
-    static K: [OnceLock<JortsKey>; 4] = [const { OnceLock::new() }; 4];
-    K[i].get_or_init(|| JortsKey::generate([i as u8 + 1; 32], [0x40 + i as u8; 20]))
+    static K: [OnceLock<JortsKey>; 5] = [const { OnceLock::new() }; 5];
+    let height = if i == TALL { pqtlsn_sol_wire::jorts::SEAT_HEIGHT } else { 10 };
+    K[i].get_or_init(|| JortsKey::generate([i as u8 + 1; 32], [0x40 + i as u8; 20], height))
 }
+
+/// The key of a seat process's height.
+const TALL: usize = 4;
 
 const REQUEST_TEXT: &[u8] = b"GET /v1/price?symbol=DREGG HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
 
 /// The encoded template of `text` with no holes.
 fn template_of(text: &[u8]) -> Vec<u8> {
     [&(text.len() as u32).to_be_bytes()[..], text, &0u32.to_be_bytes()].concat()
+}
+
+/// The template list of `texts`, each with no holes.
+fn list_of(texts: &[&[u8]]) -> Vec<u8> {
+    texts.iter().flat_map(|t| template_of(t)).collect()
 }
 
 fn template_bytes() -> Vec<u8> {
@@ -220,12 +230,15 @@ struct Terms {
     nonce: u64,
     mode: u8,
     check: u8,
-    prover: [u8; 32],
+    /// The provers a pool request lists ([`rq::PROVERS`]); none: any.
+    provers: Vec<[u8; 32]>,
     seats: Vec<Address>,
     /// How many queries (the same one) the request asks.
     queries: usize,
-    /// The request's text, as a hole-free template.
-    text: &'static [u8],
+    /// The requests' texts, each a hole-free template: one request record each.
+    texts: Vec<&'static [u8]>,
+    /// The response limits as `CreateRequest` declares them (0: the largest).
+    limits: (u16, u32),
     /// `rq::ENGINES`: what the clients write for the mode unless a test says otherwise.
     engines: u8,
     /// The deadline, slots after creation.
@@ -291,7 +304,16 @@ fn token_image(owner: &Address, amount: u64) -> Vec<u8> {
 }
 
 fn pda(seeds: &[&[u8]]) -> Address {
-    Address::find_program_address(seeds, &PROGRAM).0
+    pda_bump(seeds).0
+}
+
+fn pda_bump(seeds: &[&[u8]]) -> (Address, u8) {
+    Address::find_program_address(seeds, &PROGRAM)
+}
+
+/// The seat `owner` creates with `created` (`st::created`), and the bump of its address.
+fn seat_address(owner: &Address, created: &[u8; st::CREATE_LEN]) -> (Address, u8) {
+    pda_bump(&[account::SEAT_SEED, &st::digest(&Keccak256, &owner.to_bytes(), created).unwrap()])
 }
 
 fn request_address(requester: &Address, nonce: u64) -> Address {
@@ -310,6 +332,11 @@ fn buffer_address(submitter: &Address, req: &Address) -> Address {
 /// A pool request's template buffer, under its requester.
 fn template_address(requester: &Address, req: &Address) -> Address {
     let seed = rq::template_seed(&req.to_bytes());
+    Address::create_with_seed(requester, std::str::from_utf8(&seed).unwrap(), &PROGRAM).unwrap()
+}
+
+fn results_address(requester: &Address, req: &Address) -> Address {
+    let seed = rq::results_seed(&req.to_bytes());
     Address::create_with_seed(requester, std::str::from_utf8(&seed).unwrap(), &PROGRAM).unwrap()
 }
 
@@ -376,22 +403,26 @@ impl World {
 
     /// A seat with Jorts key `k` whose key expires at slot `expiry`, created by a fresh owner.
     fn add_seat_expiring(&mut self, k: usize, expiry: u64) -> Address {
-        let owner = Keypair::new();
+        self.add_seat_by(&Keypair::new(), k, expiry).unwrap().0
+    }
+
+    /// `CreateSeat` by `owner` with Jorts key `k` expiring at `expiry`, the bump of the seat's
+    /// address in the data: the seat and the compute units it took.
+    fn add_seat_by(&mut self, owner: &Keypair, k: usize, expiry: u64) -> Result<(Address, u64), Fail> {
         self.svm.airdrop(&owner.pubkey(), 10_000_000_000).unwrap();
         let pk = key(k).public_key();
-        let created = st::created(&GENESIS, &pk, expiry, &LINK_KEY);
-        let digest = st::digest(&Keccak256, &owner.pubkey().to_bytes(), &created).unwrap();
-        let address = pda(&[account::SEAT_SEED, &digest]);
+        let created = st::created(&GENESIS, &pk, key(k).height() as u8, expiry, &LINK_KEY);
+        let (address, bump) = seat_address(&owner.pubkey(), &created);
         let record = pda(&[account::KEY_SEED, &pk[..20], &pk[20..]]);
         let ixn = Instruction {
             program_id: PROGRAM,
             accounts: vec![AccountMeta::new(owner.pubkey(), true), wm(address), wm(record), rm(SYSTEM)],
-            data: [&[ix::CREATE_SEAT][..], &created].concat(),
+            data: ix::create_seat(&created, bump).to_vec(),
         };
-        self.send(&[ixn], &[&owner]).unwrap();
+        let cu = self.send(&[ixn], &[owner])?;
         let token = self.token_for(owner.pubkey(), 0);
         self.seats.push(SeatW { address, token });
-        address
+        Ok((address, cu))
     }
 
     fn send(&mut self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<u64, Fail> {
@@ -417,12 +448,12 @@ impl World {
         (c.slot, c.unix_timestamp)
     }
 
-    /// To slot `slot`, the cluster's clock with it: [`rq::SLOT_TIME_MS`] a slot from the start,
-    /// the slot time the program's bounds in seconds assume.
+    /// To slot `slot`, the cluster's clock with it: [`timing::SLOWEST_SLOT_MS`] a slot from the
+    /// start, the slot time the program's bounds in seconds assume.
     fn warp(&mut self, slot: u64) {
         self.svm.warp_to_slot(slot);
         let mut clock: solana_clock::Clock = self.svm.get_sysvar();
-        clock.unix_timestamp = START_UNIX + ((slot - START_SLOT) * rq::SLOT_TIME_MS / 1000) as i64;
+        clock.unix_timestamp = START_UNIX + (timing::at_most_ms(slot - START_SLOT) / 1000) as i64;
         self.svm.set_sysvar(&clock);
     }
 
@@ -456,10 +487,11 @@ impl World {
             nonce,
             mode: rq::MODE_POOL,
             check: 0,
-            prover: [0; 32],
+            provers: vec![],
             seats: vec![self.seat(0)],
             queries: 1,
-            text: REQUEST_TEXT,
+            texts: vec![REQUEST_TEXT],
+            limits: (0, 0),
             engines: Engines::default_for(Mode::Pool) as u8,
             deadline_in: DEADLINE_IN,
         }
@@ -470,9 +502,22 @@ impl World {
     fn create(&mut self, t: &Terms) -> Result<Address, Fail> {
         let req = request_address(&self.requester.pubkey(), t.nonce);
         if t.mode == rq::MODE_POOL {
-            self.upload_template(&req, &template_of(t.text))?;
+            self.upload_template(&req, &list_of(&t.texts))?;
+        }
+        if t.texts.len() > 1 {
+            self.make_results(&req, rq::results_len(t.texts.len(), t.queries))?;
         }
         self.create_only(t)
+    }
+
+    /// The requester makes `req`'s results account of `len` bytes (unless it exists).
+    fn make_results(&mut self, req: &Address, len: usize) -> Result<Address, Fail> {
+        let requester = self.requester.insecure_clone();
+        let results = results_address(&requester.pubkey(), req);
+        if self.data(&results).is_empty() {
+            self.make_buffer(&requester, results, &rq::results_seed(&req.to_bytes()), len)?;
+        }
+        Ok(results)
     }
 
     /// The requester makes `req`'s template buffer and writes `template` into it.
@@ -510,17 +555,21 @@ impl World {
             prover_pay: rq::PAY_ON_ANSWER,
             check: t.check,
             engines: t.engines,
-            prover: t.prover,
+            n_requests: t.texts.len() as u8,
+            max_response_records: t.limits.0,
+            max_response_bytes: t.limits.1,
+            provers: &t.provers,
             spki_sha256: SPKI,
             server_name: SERVER_NAME,
-            template: digest::template_digest(&Keccak256, &template_of(t.text)),
+            template: rq::list_digest(&Keccak256, &list_of(&t.texts)).map_or([0; 32], |d| d.0),
             url: b"https://api.example.com/v1/price?symbol=DREGG",
             query: &q[..],
         };
-        let mut data = vec![0u8; c.len()];
-        c.encode(&mut data).unwrap();
         let requester = self.requester.insecure_clone();
-        let req = request_address(&requester.pubkey(), t.nonce);
+        let (req, request) = pda_bump(&[account::REQUEST_SEED, requester.pubkey().as_ref(), &t.nonce.to_le_bytes()]);
+        let escrow = pda_bump(&[account::ESCROW_SEED, req.as_ref()]).1;
+        let mut data = vec![0u8; c.len()];
+        c.encode(ix::RequestBumps { request, escrow }, &mut data).unwrap();
         let mut accounts = vec![
             AccountMeta::new(self.payer.pubkey(), true),
             AccountMeta::new_readonly(requester.pubkey(), true),
@@ -534,6 +583,9 @@ impl World {
         ];
         if t.mode == rq::MODE_POOL {
             accounts.push(wm(template_address(&requester.pubkey(), &req)));
+        }
+        if t.texts.len() > 1 {
+            accounts.push(wm(results_address(&requester.pubkey(), &req)));
         }
         accounts.extend(t.seats.iter().map(|s| rm(*s)));
         Instruction { program_id: PROGRAM, accounts, data }
@@ -569,7 +621,7 @@ impl World {
                 group: 0x0202,
                 suite: 0x1303,
                 server_id: self.server_id,
-                template: template(),
+                template: self.data(req).get(rq::TEMPLATE..rq::TEMPLATE + 32).map_or(template(), |t| t.try_into().unwrap()),
                 req_commit: [0x22; 32],
                 sats_commit: digest::sats_commitment(&Keccak256, &sats),
                 seat_keys: [0x44; 32],
@@ -614,7 +666,7 @@ impl World {
         let leaf = self.leaf;
         self.leaf += 1;
         let sig = key(k).sign(leaf, &e.digest(&Keccak256), &[leaf as u8; 20]).unwrap();
-        (e.in_buffer(&sig).to_vec(), leaf)
+        (e.in_buffer(&sig).unwrap().to_vec(), leaf)
     }
 
     /// Seat `i`'s honest endorsement of `s` for `req`.
@@ -676,7 +728,8 @@ impl World {
     fn commit_ix(&self, p: &Address, req: &Address, seat: &Address, s: &Session, bonded: bool) -> Instruction {
         let mut data = vec![0u8; ix::COMMIT_LEN];
         ix::commit(&mut data, &s.statement, &s.pad, &s.salt, &s.resp_commit()).unwrap();
-        let mut accounts = vec![AccountMeta::new_readonly(*p, true), wm(*req), wm(*seat), wm(buffer_address(p, req))];
+        let record = pda(&[wa::ATTEST_SEED, seat.as_ref()]);
+        let mut accounts = vec![AccountMeta::new_readonly(*p, true), wm(*req), wm(*seat), rm(record), wm(buffer_address(p, req))];
         if bonded {
             accounts.extend([wm(self.token(p)), wm(escrow_address(req)), rm(MINT), rm(TOKEN_2022)]);
         }
@@ -715,8 +768,12 @@ impl World {
     }
 
     fn open_ix(&self, req: &Address, budget: u32) -> Instruction {
-        let buffer = Address::new_from_array(self.data(req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
-        let accounts = vec![AccountMeta::new_readonly(self.payer.pubkey(), true), wm(*req), rm(buffer)];
+        let d = self.data(req);
+        let buffer = Address::new_from_array(d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap());
+        let mut accounts = vec![AccountMeta::new_readonly(self.payer.pubkey(), true), wm(*req), rm(buffer)];
+        if d[rq::N_REQUESTS] > 1 {
+            accounts.push(wm(results_address(&self.requester.pubkey(), req)));
+        }
         Instruction { program_id: PROGRAM, accounts, data: ix::open(budget).to_vec() }
     }
 
@@ -764,6 +821,9 @@ impl World {
         ];
         if self.data(req)[rq::MODE] == rq::MODE_POOL {
             accounts.push(wm(template_address(&requester.pubkey(), req)));
+        }
+        if self.data(req)[rq::N_REQUESTS] > 1 {
+            accounts.push(wm(results_address(&requester.pubkey(), req)));
         }
         self.send(&[Instruction { program_id: PROGRAM, accounts, data: vec![ix::CLOSE_REQUEST] }], &[&requester])
     }
@@ -829,7 +889,7 @@ impl World {
 
     /// Whether seat `seat`'s account has `leaf` marked taken.
     fn leaf_taken(&self, seat: &Address, leaf: u32) -> bool {
-        self.data(seat)[st::LEAVES + leaf as usize / 8] & (1 << (leaf % 8)) != 0
+        st::leaf_used(&self.data(seat), leaf).expect("a seat and one of its leaves")
     }
 
     /// The balances settlement moves: `prover`'s, the requester's, each seat owner's, the
@@ -889,7 +949,11 @@ fn p6_a_commit_the_seat_did_not_endorse_is_refused_and_moves_nothing() {
     // No endorsement at all: its commit-by slot reads as 0, LATE before anything else.
     let mut cases: Vec<(&str, Vec<u8>, u32)> = vec![("no endorsement", vec![0u8; release::ENDORSEMENT_LEN], err::LATE)];
     let e = w.endorsement(&req, &a, &s);
-    cases.push(("a lock and commit-by slot with no signature", e.in_buffer(&[0u8; pqtlsn_sol_wire::jorts::SIG_LEN]).to_vec(), err::SIGNATURE));
+    cases.push(("a lock and commit-by slot with no signature", e.in_buffer(&[0u8; pqtlsn_sol_wire::jorts::sig_len(10)]).unwrap().to_vec(), err::SIGNATURE));
+    // The seat's own signature with a byte after it in the field's padding: one encoding only.
+    let mut padded = w.sign(0, &e).0;
+    padded[40 + pqtlsn_sol_wire::jorts::sig_len(10)] = 1;
+    cases.push(("the seat's signature with bytes in the padding after it", padded, err::SIGNATURE));
     cases.push(("signed by a key no listed seat holds", w.sign(2, &e).0, err::SIGNATURE));
     cases.push(("signed by the other listed seat's key", w.sign(1, &e).0, err::SIGNATURE));
     let s2 = w.honest(&req, &p.pubkey(), &a, 2, true);
@@ -1292,21 +1356,21 @@ fn a_request_lists_one_to_four_distinct_live_seats() {
 fn a_head_request_is_refused_at_create() {
     const HEAD: &[u8] = b"HEAD /v1/price?symbol=DREGG HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n";
     let mut w = World::new(1);
-    assert_eq!(code(w.create(&Terms { text: HEAD, ..w.terms(85) })), err::TEMPLATE);
+    assert_eq!(code(w.create(&Terms { texts: vec![HEAD], ..w.terms(85) })), err::TEMPLATE);
     w.create(&w.terms(86)).unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
 // Who commits.
 
-/// A named prover alone commits a pool request that names it; only the requester commits a
-/// self-proving one, whose terms carry no prover fee and no named prover.
+/// A prover a pool request lists alone commits it; only the requester commits a self-proving one,
+/// whose terms carry no prover fee and list no prover.
 #[test]
-fn only_the_named_prover_or_the_requester_commits() {
+fn only_a_listed_prover_or_the_requester_commits() {
     let mut w = World::new(1);
     let a = w.seat(0);
     let (p, named) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
-    let req = w.create(&Terms { prover: named.pubkey().to_bytes(), ..w.terms(90) }).unwrap();
+    let req = w.create(&Terms { provers: vec![named.pubkey().to_bytes()], ..w.terms(90) }).unwrap();
     let s = w.honest(&req, &p.pubkey(), &a, 90, true);
     assert_eq!(code(w.serve(0, &p, &req, &s, false)), err::NOT_NAMED);
     let t = w.honest(&req, &named.pubkey(), &a, 91, true);
@@ -1319,7 +1383,64 @@ fn only_the_named_prover_or_the_requester_commits() {
     assert_eq!(code(w.serve(0, &p, &req, &s, false)), err::NOT_NAMED);
     let t = w.honest(&req, &me.pubkey(), &a, 93, true);
     w.serve(0, &me, &req, &t, false).unwrap();
-    assert_eq!(code(w.create(&Terms { mode: rq::MODE_SELF, prover: [5; 32], ..w.terms(94) })), err::MODE);
+    assert_eq!(code(w.create(&Terms { mode: rq::MODE_SELF, provers: vec![[5; 32]], ..w.terms(94) })), err::MODE);
+}
+
+/// A pool request listing provers: the first commits at any slot before the deadline; a later one
+/// is refused (NOT_NAMED) from the creation through the window's last slot and taken from
+/// `OPENED_SLOT + PROVER_WINDOW_SLOTS` on; a key it does not list is refused at every slot. A
+/// `Reopen` opens the request at its own slot, and the window runs again from there. A list with
+/// a zero key, a key twice or five keys is refused at creation.
+#[test]
+fn the_first_listed_prover_has_a_window_and_the_others_commit_after_it() {
+    let mut w = World::new(2);
+    let (a, b) = (w.seat(0), w.seat(1));
+    let (first, second, stranger) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone(), w.provers[2].insecure_clone());
+    let listed = vec![first.pubkey().to_bytes(), second.pubkey().to_bytes()];
+    for bad in [vec![listed[0], [0; 32]], vec![listed[0], listed[1], listed[0]], (1..=5).map(|i| [i; 32]).collect()] {
+        assert_eq!(code(w.create(&Terms { provers: bad, ..w.terms(240) })), err::NOT_NAMED);
+    }
+    let req = w.create(&Terms { provers: listed.clone(), seats: vec![a, b], deadline_in: 6_000, ..w.terms(241) }).unwrap();
+    let opened = w.slot_at(&req, rq::OPENED_SLOT);
+    assert_eq!((opened, w.data(&req)[rq::N_PROVERS]), (w.slot_at(&req, rq::CREATED_SLOT), 2), "opened at its creation");
+    let edge = opened + rq::PROVER_WINDOW_SLOTS;
+    // Inside the window: the later prover and a stranger are refused.
+    let s = w.honest(&req, &stranger.pubkey(), &a, 241, true);
+    assert_eq!(code(w.serve(0, &stranger, &req, &s, false)), err::NOT_NAMED);
+    let s2 = w.honest(&req, &second.pubkey(), &a, 242, true);
+    assert_eq!(code(w.serve(0, &second, &req, &s2, false)), err::NOT_NAMED, "the second listed, at the creation");
+    w.warp(edge - 1);
+    let e = w.endorse(0, &req, &s2);
+    w.rewrite(&second, &req, &e, &s2.records);
+    assert_eq!(code(w.commit(&second, &req, &a, &s2, false)), err::NOT_NAMED, "the window's last slot is the first prover's");
+    // From the window's end: the later prover commits; the stranger never.
+    w.warp(edge);
+    let e = w.endorse(0, &req, &s);
+    w.rewrite(&stranger, &req, &e, &s.records);
+    assert_eq!(code(w.commit(&stranger, &req, &a, &s, false)), err::NOT_NAMED, "unlisted, after the window too");
+    let e = w.endorse(0, &req, &s2);
+    w.rewrite(&second, &req, &e, &s2.records);
+    w.commit(&second, &req, &a, &s2, false).unwrap();
+    assert_eq!(w.data(&req)[rq::SUBMITTER..rq::SUBMITTER + 32], listed[1]);
+    // A stays silent: reopened, the window runs again from the Reopen's slot.
+    let end = rq::release_end(w.slot_at(&req, rq::COMMIT_BY));
+    w.warp(end + 1);
+    w.reopen(&req, &second.pubkey()).unwrap();
+    let reopened = w.slot_at(&req, rq::OPENED_SLOT);
+    assert_eq!(reopened, end + 1, "opened at the Reopen's slot");
+    w.close_buffer(&req, &second.pubkey(), Some(&second)).unwrap();
+    let s3 = w.honest(&req, &second.pubkey(), &b, 243, true);
+    assert_eq!(code(w.serve(1, &second, &req, &s3, false)), err::NOT_NAMED, "the later prover waits for the new window");
+    // The first commits at any slot: here past its first window's end, inside the new one.
+    let f = w.honest(&req, &first.pubkey(), &b, 244, true);
+    w.serve(1, &first, &req, &f, false).unwrap();
+    assert_eq!(w.data(&req)[rq::SUBMITTER..rq::SUBMITTER + 32], listed[0]);
+
+    // The first listed, long after its window, on a request nobody committed.
+    let req = w.create(&Terms { provers: listed.clone(), deadline_in: 6_000, ..w.terms(245) }).unwrap();
+    w.warp(w.slot_at(&req, rq::OPENED_SLOT) + rq::PROVER_WINDOW_SLOTS + 1_000);
+    let f = w.honest(&req, &first.pubkey(), &a, 245, true);
+    w.serve(0, &first, &req, &f, false).unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1363,6 +1484,80 @@ fn a_leaf_a_commit_took_never_signs_again() {
     assert_eq!(w.data(&a)[st::PK_SEED..st::PK_SEED + 40], new_pk);
 }
 
+/// A seat of a seat process's height (16: 65,536 leaves, `jorts::SEAT_HEIGHT`): its account is
+/// the fields and an 8,192-byte bitmap, rent the owner pays; its endorsements verify at its height
+/// on the first, a middle and the last endorsing leaf; a leaf a `Commit` took is refused again; a
+/// signature cut to another height's length is refused; the last leaf, which no endorsement takes,
+/// signs its rotation (988 bytes of signature, a v1 transaction's worth), after which the bitmap is
+/// clear for the new key. Prints the rent and `CreateSeat`'s compute units at both heights.
+#[test]
+fn a_seat_of_height_16_endorses_on_every_leaf_and_rotates_with_its_last() {
+    use pqtlsn_sol_wire::jorts;
+    // Seats 0 to 3 at height 10, so the tall seat is seat [`TALL`] (a seat's index is its key's).
+    let mut w = World::new(TALL);
+    let owner = Keypair::new();
+    let (tall, create_cu) = w.add_seat_by(&owner, TALL, SEAT_EXPIRY).unwrap();
+    let short = w.seat(0);
+    let (lt, ls) = (w.data(&tall).len(), w.data(&short).len());
+    assert_eq!((lt, ls), (st::len(16), st::len(10)));
+    assert_eq!((lt, ls), (242 + 8_192, 242 + 128));
+    assert_eq!(st::height_of(&w.data(&tall)), Some(16));
+    let (rent16, rent10) = (w.svm.minimum_balance_for_rent_exemption(lt), w.svm.minimum_balance_for_rent_exemption(ls));
+    assert_eq!(w.svm.get_account(&tall).unwrap().lamports, rent16, "the owner paid the whole account's rent");
+    eprintln!("seat account: height 16 {lt} B, rent {rent16} lamports; height 10 {ls} B, rent {rent10}; CreateSeat at 16: {create_cu} CU");
+    let p = w.provers[0].insecure_clone();
+    let last_endorsing = jorts::leaves(16) as u32 - 2;
+    for (n, leaf) in [(0u64, 0u32), (1, 32_768), (2, last_endorsing)] {
+        let nonce = 200 + n;
+        let req = w.create(&Terms { seats: vec![tall], ..w.terms(nonce) }).unwrap();
+        let s = w.honest(&req, &p.pubkey(), &tall, nonce as u8, true);
+        w.leaf = leaf;
+        let e = w.endorsement(&req, &tall, &s);
+        let (bytes, _) = w.sign(TALL, &e);
+        assert_eq!(release::endorsement_parts(&bytes).unwrap().signature(16).unwrap().len(), 988);
+        let bonded = rq::bond(&w.data(&req)).unwrap() != 0;
+        // The signature read as a height-10 one (its first 868 bytes, the rest zeroed): refused.
+        let mut cut = bytes.clone();
+        cut[40 + jorts::sig_len(10)..].fill(0);
+        w.upload(&p, &req, &cut, &s.records).unwrap();
+        assert_eq!(code(w.commit(&p, &req, &tall, &s, bonded)), err::SIGNATURE, "leaf {leaf}: cut to height 10");
+        w.write(&p, &req, 0, &bytes).unwrap();
+        let cu = w.commit(&p, &req, &tall, &s, bonded).unwrap();
+        assert!(w.leaf_taken(&tall, leaf), "leaf {leaf}");
+        eprintln!("Commit at height 16, leaf {leaf}, {} B of records: {cu} CU", s.records.len());
+    }
+    // A leaf a commitment took signs no other commitment.
+    let req = w.create(&Terms { seats: vec![tall], ..w.terms(210) }).unwrap();
+    let s = w.honest(&req, &p.pubkey(), &tall, 210, true);
+    w.leaf = 32_768;
+    let bonded = rq::bond(&w.data(&req)).unwrap() != 0;
+    let e = w.endorse(TALL, &req, &s);
+    w.upload(&p, &req, &e, &s.records).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &tall, &s, bonded)), err::LEAF_USED);
+    assert_eq!(st::leaves_used(&w.data(&tall)), Some(3));
+    // The rotation, signed with the last leaf (65,535), which no endorsement took.
+    let new_pk = [0x5c; 40];
+    let rot = ix::Rotation {
+        program_id: PROGRAM.to_bytes(),
+        seat: tall.to_bytes(),
+        epoch: 0,
+        new_pk_seed: new_pk[..20].try_into().unwrap(),
+        new_pk_root: new_pk[20..].try_into().unwrap(),
+        new_expiry: SEAT_EXPIRY,
+    };
+    let sig = key(TALL).sign(jorts::leaves(16) as u32 - 1, &rot.digest(&Keccak256), &[0xaa; 20]).unwrap();
+    assert_eq!(sig.len(), 988);
+    let record = pda(&[account::KEY_SEED, &new_pk[..20], &new_pk[20..]]);
+    let data = [&[ix::ROTATE_SEAT_ROOT][..], &new_pk, &SEAT_EXPIRY.to_le_bytes(), &sig].concat();
+    let accounts = vec![AccountMeta::new(w.payer.pubkey(), true), wm(tall), wm(record), rm(SYSTEM)];
+    let rotate_cu = w.send(&[Instruction { program_id: PROGRAM, accounts, data }], &[]).unwrap();
+    eprintln!("RotateSeatRoot at height 16 (last leaf): {rotate_cu} CU");
+    let d = w.data(&tall);
+    assert_eq!((&d[st::PK_SEED..st::PK_SEED + 40], st::height_of(&d)), (&new_pk[..], Some(16)), "the new key, the seat's height");
+    assert_eq!(st::leaves_used(&d), Some(0), "the new key's bitmap starts clear");
+    assert_eq!(d.len(), st::len(16));
+}
+
 // ---------------------------------------------------------------------------------------------
 // The buffer.
 
@@ -1397,7 +1592,8 @@ fn a_buffer_is_written_only_by_its_maker_and_only_before_its_commit() {
 /// and for eight.
 #[test]
 fn commit_and_release_compute_units() {
-    let mut w = World::new(1);
+    // Seats 0 to 3 at height 10, so the tall seat is seat [`TALL`] (a seat's index is its key's).
+    let mut w = World::new(TALL);
     let a = w.seat(0);
     let p = w.provers[0].insecure_clone();
     let full = http(&body_of(4 * (1 << 14) - 200));
@@ -1405,7 +1601,13 @@ fn commit_and_release_compute_units() {
     let s = w.session(&req, &p.pubkey(), &a, ENGINE_AUTHENTICATED, 120, |s| records(s, &full, 1 << 14, false));
     assert!(s.records.len() <= rq::MAX_BUFFER as usize && s.records.len() > 3 * (1 << 14));
     let commit = w.serve(0, &p, &req, &s, true).unwrap();
-    eprintln!("Commit of {} B of records, bonded: {commit} CU", s.records.len());
+    eprintln!("Commit of {} B of records, bonded, a seat of height 10: {commit} CU", s.records.len());
+    // The same at a seat process's height: six more tree levels to verify.
+    let tall = w.add_seat(TALL);
+    let req = w.create(&Terms { check: CHECKED, seats: vec![tall], ..w.terms(119) }).unwrap();
+    let s = w.session(&req, &p.pubkey(), &tall, ENGINE_AUTHENTICATED, 119, |s| records(s, &full, 1 << 14, false));
+    let commit16 = w.serve(TALL, &p, &req, &s, true).unwrap();
+    eprintln!("Commit of {} B of records, bonded, a seat of height 16: {commit16} CU (+{})", s.records.len(), commit16 - commit);
     for (nonce, queries) in [(121, 1), (122, rq::MAX_QUERIES)] {
         let req = w.create(&Terms { queries, ..w.terms(nonce) }).unwrap();
         let s = w.session(&req, &p.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records(s, &full, 1 << 14, false));
@@ -1423,6 +1625,68 @@ fn commit_and_release_compute_units() {
         eprintln!("Release + Open of {budget} B, {queries} queries: {cu} CU");
         assert_eq!(w.state(&req), rq::RELEASED, "opened part of the way");
     }
+}
+
+/// The `Open` that concludes a request logs its `pqtlsn/request` event (kind concluded), and its
+/// `Settle` logs another (kind settled): each the body `account::event::request_event` makes of the
+/// account as the instruction left it, so an explorer that starts after `CloseRequest` finds the
+/// outcome, the serving seat, the submitter and the first value in the logs alone. An expiry with
+/// nothing committed logs no seat and no submitter. Prints what the two instructions cost.
+#[test]
+fn a_conclusion_and_a_settlement_each_log_the_requests_outcome() {
+    use account::event;
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&w.terms(140)).unwrap();
+    let s = w.honest(&req, &pk, &a, 140, true);
+    let e = w.endorse(0, &req, &s);
+    w.upload(&p, &req, &e, &s.records).unwrap();
+    let bonded = rq::bond(&w.data(&req)).unwrap() != 0;
+    w.commit(&p, &req, &a, &s, bonded).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    let ours = |w: &World| -> Vec<Vec<u8>> { events(&w.logs).into_iter().filter_map(|e| e.strip_prefix(event::REQUEST_TAG).map(<[u8]>::to_vec)).collect() };
+    let mut open_cu = 0;
+    while w.state(&req) == rq::RELEASED {
+        let ixn = w.open_ix(&req, ix::open_budget(1));
+        open_cu = w.send(&[ixn], &[]).unwrap();
+        if w.state(&req) == rq::RELEASED {
+            assert!(ours(&w).is_empty(), "an Open that does not conclude logs nothing");
+        }
+    }
+    eprintln!("the concluding Open: {open_cu} CU");
+    let d = w.data(&req);
+    assert_eq!(d[rq::STATE], rq::FULFILLED);
+    let slot = u64::from_le_bytes(d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].try_into().unwrap());
+    let (body, len) = event::request_event(&d, event::CONCLUDED, req.as_array(), slot).unwrap();
+    assert_eq!(ours(&w), vec![body[..len].to_vec()], "the concluding Open's event");
+    let ev = &body[..len];
+    assert_eq!((ev[event::request::STATE], &ev[event::request::SEAT..event::request::SEAT + 32]), (rq::FULFILLED, a.as_ref()));
+    assert_eq!(&ev[event::request::SUBMITTER..event::request::SUBMITTER + 32], pk.as_ref());
+    assert!(len > event::request::VALUE, "it carries the first value");
+    // The commitment recorded the serving seat's link key, which the event carries too: what a
+    // verifier pins a receipt to after the seat, or the request, has closed.
+    let link = &w.data(&a)[st::LINK_KEY..st::LINK_KEY + 32];
+    assert_eq!((&d[rq::SEAT_LINK_KEY..rq::SEAT_LINK_KEY + 32], &ev[event::request::SEAT_LINK_KEY..event::request::SEAT_LINK_KEY + 32]), (link, link));
+    assert_eq!(&ev[event::request::STATEMENT_DIGEST..event::request::STATEMENT_DIGEST + 32], &d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32]);
+    let settle_cu = w.settle(&req, &a, &pk).unwrap();
+    eprintln!("its Settle: {settle_cu} CU");
+    let d = w.data(&req);
+    let settled = u64::from_le_bytes(d[rq::SETTLE_SLOT..rq::SETTLE_SLOT + 8].try_into().unwrap());
+    let (body, len) = event::request_event(&d, event::SETTLED, req.as_array(), settled).unwrap();
+    assert_eq!(ours(&w), vec![body[..len].to_vec()], "the Settle's event");
+    eprintln!("the events' bodies: {len} B (a value of {} B)", len - event::request::VALUE);
+
+    // Nothing committed: expired, no seat, no submitter.
+    let req = w.create(&w.terms(141)).unwrap();
+    let deadline = u64::from_le_bytes(w.data(&req)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    w.warp(deadline + 1);
+    w.settle(&req, &Address::new_unique(), &pk).unwrap();
+    let [ev] = &ours(&w)[..] else { panic!("one event: {:?}", w.logs) };
+    assert_eq!((ev[event::request::KIND], ev[event::request::STATE]), (event::SETTLED, rq::EXPIRED));
+    assert_eq!(u32::from_le_bytes(ev[event::request::CODE..event::request::CODE + 4].try_into().unwrap()), rq::EXPIRED_UNCOMMITTED);
+    assert_eq!(&ev[event::request::SEAT..event::request::SLOT], &[0u8; 64][..], "no seat, no submitter");
 }
 
 /// An open request past its deadline expires uncommitted: it has no serving seat, so `Settle` reads
@@ -1650,7 +1914,7 @@ fn uncommitted(d: &[u8]) -> bool {
         (rq::STATEMENT_DIGEST, 32),
         (rq::RESP_COMMIT, 32),
         (rq::SATS_COMMIT, 32),
-        (rq::SID, 32),
+        (rq::SEAT_OWNER, 32),
         (rq::PAD, 32),
         (rq::BUFFER, 32),
         (rq::RELEASE_LOCK, 32),
@@ -1659,6 +1923,7 @@ fn uncommitted(d: &[u8]) -> bool {
         (rq::N_RECORDS, 4),
         (rq::BUFFER_LEN, 4),
         (rq::ENGINE, 1),
+        (rq::APPRAISAL, wa::appraisal::LEN),
     ]
     .iter()
     .all(|&(at, n)| d[at..at + n].iter().all(|x| *x == 0))
@@ -1752,6 +2017,73 @@ fn a_silent_seat_is_struck_on_reopen_and_the_next_listed_seat_answers() {
     assert_eq!(account::answer(&d).unwrap().seat, b.to_bytes());
     let paid = w.settle_books(&req, &b, &pk);
     assert_eq!(paid, [PROVER_FEE, 0, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
+}
+
+/// Seat `seat` made attested in place (`st::ATTESTED_UNTIL` far ahead) with an attestation record
+/// at its PDA, owned by the program, whose appraisal is `appraisal`: what `RegisterAttestedSeat`
+/// leaves (`sol/client/tests/attest.rs` registers real test-PKI quotes; here the record's bytes
+/// are chosen, so a copy is checked byte for byte). The record's address.
+fn attest_in_place(w: &mut World, seat: &Address, appraisal: &[u8; wa::appraisal::LEN]) -> Address {
+    let mut s = w.svm.get_account(seat).unwrap();
+    s.data[st::ATTESTED_UNTIL..st::ATTESTED_UNTIL + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    w.svm.set_account(*seat, s).unwrap();
+    let (record, bump) = pda_bump(&[wa::ATTEST_SEED, seat.as_ref()]);
+    let mut d = vec![0u8; wa::attestation::LEN];
+    d[..8].copy_from_slice(&wa::attestation::MAGIC);
+    d[wa::attestation::SEAT..wa::attestation::SEAT + 32].copy_from_slice(seat.as_ref());
+    d[wa::attestation::BUMP] = bump;
+    d[wa::attestation::APPRAISAL..].copy_from_slice(appraisal);
+    let lamports = w.svm.minimum_balance_for_rent_exemption(d.len());
+    w.svm.set_account(record, Account { lamports, data: d, owner: PROGRAM, executable: false, rent_epoch: 0 }).unwrap();
+    record
+}
+
+/// An attested seat's `Commit` copies its record's appraisal into the request
+/// (`rq::APPRAISAL`), byte for byte; `Reopen` zeroes the copy with the rest of the commitment, and
+/// the next seat's `Commit` (one that is not attested) leaves it zero. `Commit` of an attested seat
+/// takes only its own record: another seat's, or the same bytes at an address that is not the
+/// seat's PDA, is refused and moves nothing. Prints `Commit`'s compute units for the two seats.
+#[test]
+fn an_attested_seats_commit_copies_its_appraisal_and_reopen_zeroes_it() {
+    let mut w = World::new(3);
+    let (a, b, c) = (w.seat(0), w.seat(1), w.seat(2));
+    let appraisal: [u8; wa::appraisal::LEN] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+    let record = attest_in_place(&mut w, &a, &appraisal);
+    let other = attest_in_place(&mut w, &c, &[0x5c; wa::appraisal::LEN]);
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let copy = |w: &World, req: &Address| w.data(req)[rq::APPRAISAL..rq::APPRAISAL + wa::appraisal::LEN].to_vec();
+
+    // Another seat's record, then the seat's own bytes at an address that is not its PDA: refused.
+    let req = w.create(&Terms { seats: vec![a, b], deadline_in: 5_000, ..w.terms(230) }).unwrap();
+    let s = w.honest(&req, &pk, &a, 230, true);
+    let e = w.endorse(0, &req, &s);
+    w.upload(&p, &req, &e, &s.records).unwrap();
+    let elsewhere = Address::new_unique();
+    let lookalike = w.svm.get_account(&record).unwrap();
+    w.svm.set_account(elsewhere, lookalike).unwrap();
+    for (what, wrong) in [("another seat's record", other), ("its bytes elsewhere", elsewhere), ("no record", pda(&[b"none"]))] {
+        let mut ixn = w.commit_ix(&pk, &req, &a, &s, false);
+        ixn.accounts[3] = rm(wrong);
+        let f = w.send(&[ixn], &[&p]).unwrap_err();
+        assert_eq!(f.instruction(), Some(&InstructionError::InvalidAccountData), "{what}");
+        assert_eq!(w.state(&req), rq::OPEN, "{what}: nothing moved");
+    }
+
+    let cu_attested = w.commit(&p, &req, &a, &s, false).unwrap();
+    assert_eq!(copy(&w, &req), appraisal, "the record's appraisal, byte for byte");
+    w.past_release_end(&req);
+    w.reopen(&req, &pk).unwrap();
+    let d = w.data(&req);
+    assert!(uncommitted(&d) && d[rq::STATE] == rq::OPEN, "every committed field zeroed, the appraisal with them");
+
+    let sb = w.honest(&req, &pk, &b, 231, true);
+    let eb = w.endorse(1, &req, &sb);
+    w.close_buffer(&req, &pk, Some(&p)).unwrap();
+    w.upload(&p, &req, &eb, &sb.records).unwrap();
+    let cu_plain = w.commit(&p, &req, &b, &sb, false).unwrap();
+    assert!(copy(&w, &req).iter().all(|&x| x == 0), "a seat that is not attested: zero");
+    eprintln!("Commit of {} B of records, unbonded: attested seat {cu_attested} CU, not attested {cu_plain} CU", s.records.len());
 }
 
 /// An endorsement names its attempt: a session seat B endorsed in attempt 0 (its commit-by slot
@@ -1979,7 +2311,7 @@ fn reopen_and_create_with_a_large_template_compute_units() {
     let a = w.seat(0);
     let p = w.provers[0].insecure_clone();
     let me = w.requester.insecure_clone();
-    let t = Terms { text: BIG, check: CHECKED, ..w.terms(270) };
+    let t = Terms { texts: vec![BIG], check: CHECKED, ..w.terms(270) };
     let req = request_address(&me.pubkey(), 270);
     let template = template_of(BIG);
     w.upload_template(&req, &template).unwrap();
@@ -1992,6 +2324,87 @@ fn reopen_and_create_with_a_large_template_compute_units() {
     w.past_release_end(&req);
     let cu = w.reopen(&req, &p.pubkey()).unwrap();
     eprintln!("Reopen (bond returned, seat struck): {cu} CU");
+}
+
+/// Compute units of a `create_program_address` attempt, as `find_program_address` pays it for
+/// every bump it tries.
+const PDA_ATTEMPT_CU: u64 = 1_500;
+/// What `CreateRequest` of `World::terms` takes (one query, a pool request), measured (LiteSVM
+/// 0.18.3, 2026-12-12), whatever its requester and nonce.
+const CREATE_REQUEST_CU: u64 = 0;
+/// What `CreateSeat` takes past the search for its key's record, measured the same way (7,591),
+/// whatever its owner, with room above that.
+const CREATE_SEAT_CU: u64 = 7_700;
+
+/// `CreateRequest` and `CreateSeat` search for no address the client names: the request's, its
+/// escrow's and the seat's are each checked with one `create_program_address` of the bump in the
+/// data, and stored. So a `CreateRequest` costs the same whatever the bumps of its addresses, and
+/// a `CreateSeat` the same whatever its owner, plus the one search the program still makes, for
+/// its key's record at the canonical bump (a key has one record address: what `KEY_USED` rests
+/// on), [`PDA_ATTEMPT_CU`] for each bump below 255 it tries. A bump that does not give the account
+/// passed creates nothing.
+#[test]
+fn create_request_and_create_seat_check_the_bumps_they_are_given() {
+    let mut w = World::new(0);
+    // Seats with keys 0 and 1 (their records' bumps differ), at a seat bump of 255 and below it.
+    let mut base = Vec::new();
+    for k in 0..2 {
+        let pk = key(k).public_key();
+        let created = st::created(&GENESIS, &pk, 10, SEAT_EXPIRY, &LINK_KEY);
+        let owner = std::iter::repeat_with(Keypair::new).find(|o| (seat_address(&o.pubkey(), &created).1 == 255) == (k % 2 == 0)).unwrap();
+        let (seat, bump) = seat_address(&owner.pubkey(), &created);
+        if k == 0 {
+            // The seat's bump off by one: the address it gives is not the seat passed.
+            let mut ixn = Instruction {
+                program_id: PROGRAM,
+                accounts: vec![AccountMeta::new(owner.pubkey(), true), wm(seat), wm(pda(&[account::KEY_SEED, &pk[..20], &pk[20..]])), rm(SYSTEM)],
+                data: ix::create_seat(&created, bump).to_vec(),
+            };
+            *ixn.data.last_mut().unwrap() = bump.wrapping_sub(1);
+            w.svm.airdrop(&owner.pubkey(), 10_000_000_000).unwrap();
+            let f = w.send(&[ixn], &[&owner]).unwrap_err();
+            assert_eq!(f.instruction(), Some(&InstructionError::InvalidSeeds), "{}", f.logs.join("\n"));
+            assert!(w.data(&seat).is_empty(), "no seat");
+        }
+        let (_, cu) = w.add_seat_by(&owner, k, SEAT_EXPIRY).unwrap();
+        assert_eq!(w.data(&seat)[st::BUMP], bump, "the bump given is the one stored");
+        let key_bump = pda_bump(&[account::KEY_SEED, &pk[..20], &pk[20..]]).1;
+        eprintln!("CreateSeat, key {k} (seat bump {bump}, key record bump {key_bump}): {cu} CU");
+        base.push(cu - PDA_ATTEMPT_CU * u64::from(255 - key_bump));
+    }
+    assert!(base.iter().all(|b| *b == base[0]), "CreateSeat past its key's search: {base:?}");
+    assert!(base[0] <= CREATE_SEAT_CU, "CreateSeat past its key's search: {} CU", base[0]);
+    // Requests whose addresses' bumps are 255, 254 and lower.
+    let me = w.requester.insecure_clone();
+    let bumps = |nonce: u64| {
+        let (req, b) = pda_bump(&[account::REQUEST_SEED, me.pubkey().as_ref(), &nonce.to_le_bytes()]);
+        (b, pda_bump(&[account::ESCROW_SEED, req.as_ref()]).1)
+    };
+    let mut cus = Vec::new();
+    for want in [255u8, 254, 253] {
+        // The first nonce whose request bump is `want` (255, 254), or at most 253.
+        let nonce = (300..).find(|n| bumps(*n).0.max(253) == want).unwrap();
+        let t = w.terms(nonce);
+        let req = request_address(&me.pubkey(), nonce);
+        w.upload_template(&req, &list_of(&t.texts)).unwrap();
+        let ixn = w.create_ix(&t);
+        if want == 255 {
+            for at in [1, 2] {
+                let mut bad = ixn.clone();
+                bad.data[at] = bad.data[at].wrapping_sub(1);
+                let f = w.send(&[bad], &[&me]).unwrap_err();
+                assert_eq!(f.instruction(), Some(&InstructionError::InvalidSeeds), "{}", f.logs.join("\n"));
+                assert!(w.data(&req).is_empty() && w.data(&escrow_address(&req)).is_empty(), "nothing created");
+            }
+        }
+        let cu = w.send(&[ixn], &[&me]).unwrap();
+        let r = w.data(&req);
+        assert_eq!((r[rq::BUMP], r[rq::ESCROW_BUMP]), bumps(nonce), "the bumps given are the ones stored");
+        eprintln!("CreateRequest, bumps {:?}: {cu} CU", bumps(nonce));
+        cus.push(cu);
+    }
+    assert!(cus.iter().all(|c| *c == cus[0]), "CreateRequest: {cus:?}");
+    assert!(cus[0] <= CREATE_REQUEST_CU, "CreateRequest: {} CU", cus[0]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2059,4 +2472,366 @@ fn a_commit_in_the_largest_commit_window_takes_the_oldest_statement_a_seat_signs
     w.commit(&p, &req, &a, &honest, false).unwrap();
     assert!(w.leaf_taken(&a, leaf));
     assert_eq!((w.state(&req), w.slot_at(&req, rq::COMMIT_SLOT), w.slot_at(&req, rq::COMMIT_BY)), (rq::COMMITTED, commit_by - 1, commit_by));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batches: several requests a session, each response's own entry, the response limit
+// (`BATCH_BUILD_2026-12-12.md` §1.3, §2).
+
+/// Four GETs, the last closing the connection: one request record each.
+const BATCH: [&[u8]; 4] = [
+    b"GET /v1/price?symbol=A HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    b"GET /v1/price?symbol=B HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    b"GET /v1/price?symbol=C HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    b"GET /v1/price?symbol=D HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n",
+];
+
+/// The `i`th response of a batch: a price of `40 + i`.
+fn priced(i: usize) -> Vec<u8> {
+    http(&format!("{{\"data\":{{\"price\":{}}}}}", 40 + i))
+}
+
+/// `parts` as the server sends them under `sats`, each in records of at most `size` plaintext
+/// bytes of its own, numbered on across them, then a `close_notify` if `close`.
+fn each_in_records(sats: &[u8; 32], parts: &[Vec<u8>], size: usize, close: bool) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = parts.iter().flat_map(|p| p.chunks(size)).enumerate().map(|(i, c)| seal(sats, i as u64, c, 23)).collect();
+    if close {
+        out.push(seal(sats, out.len() as u64, &[1, 0], 21));
+    }
+    out
+}
+
+/// A 429 with a JSON body, as a rate limiter answers.
+fn too_many() -> Vec<u8> {
+    let body = "{\"error\":\"slow down\"}";
+    format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+impl World {
+    /// A checked (`tags+close`) pool request of the first `n` requests of [`BATCH`].
+    fn batch_terms(&self, nonce: u64, n: usize) -> Terms {
+        Terms { texts: BATCH[..n].to_vec(), check: CHECKED_CLOSE, ..self.terms(nonce) }
+    }
+
+    /// Response `i` of `req` as a consumer reads it: its `Date` and query 0's value.
+    fn response(&self, req: &Address, i: usize) -> Option<(u64, Vec<u8>)> {
+        let d = self.data(req);
+        let r = self.data(&results_address(&self.requester.pubkey(), req));
+        account::response(&d, &req.to_bytes(), &r, i).map(|x| (x.date_unix, x.value(0).unwrap().value.to_vec()))
+    }
+
+    /// `p` commits `s` for `req`, seat 0 endorsing, bonded; the seat releases; anyone opens.
+    fn serve_and_open(&mut self, p: &Keypair, req: &Address, s: &Session) {
+        self.serve(0, p, req, s, true).unwrap();
+        let a = self.seat(0);
+        self.release(req, &a, &s.masked(), &s.token).unwrap();
+        self.open(req);
+    }
+}
+
+/// P9 and N5: a batch of four whose stream holds two whole responses, then the server's
+/// `close_notify` (the prover sent two of its four requests and waited, or the server closed
+/// early: the chain cannot tell them apart). NO_ANSWER INCOMPLETE: nobody is paid, the bond goes
+/// back, and the two responses read on their own. The control: the four responses, FULFILLED, both
+/// workers paid, each response read.
+#[test]
+fn incomplete_pays_nobody_and_keeps_its_entries() {
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let req = w.create(&w.batch_terms(400, 4)).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 40, |s| records(s, &(0..4).flat_map(priced).collect::<Vec<u8>>(), 1 << 14, true));
+    w.serve_and_open(&p, &req, &s);
+    let d = w.data(&req);
+    assert_eq!((w.state(&req), result_code(&d), d[rq::RESPONSES]), (rq::FULFILLED, 0, 4));
+    for i in 0..4 {
+        let (date, v) = w.response(&req, i).unwrap();
+        assert_eq!((date != 0, v), (true, format!("{}", 40 + i).into_bytes()), "response {i}");
+    }
+    assert_eq!(w.response(&req, 4), None);
+    assert_eq!(w.settle_books(&req, &a, &pk), [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
+
+    let req = w.create(&w.batch_terms(401, 4)).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 41, |s| records(s, &(0..2).flat_map(priced).collect::<Vec<u8>>(), 1 << 14, true));
+    w.serve_and_open(&p, &req, &s);
+    let d = w.data(&req);
+    assert_eq!((w.state(&req), result_code(&d), d[rq::RESPONSES]), (rq::NO_ANSWER, rq::INCOMPLETE, 2));
+    assert_eq!(w.response(&req, 0).unwrap().1, b"40");
+    assert_eq!(w.response(&req, 1).unwrap().1, b"41");
+    assert_eq!(w.response(&req, 2), None, "never answered");
+    assert_eq!(w.settle_books(&req, &a, &pk), [BOND, ESCROWED, 0, 0], "nobody paid, the bond back");
+    // The results account closes with the request, its rent to the payer.
+    let results = results_address(&w.requester.pubkey(), &req);
+    w.close_buffer(&req, &pk, None).unwrap();
+    w.close_request(&req).unwrap();
+    assert!(w.data(&results).is_empty() && w.data(&req).is_empty());
+}
+
+/// N4: the third of four responses is a 429. UNANSWERED with that response's code and index; the
+/// other three read on their own, the 429 does not. Paid as UNANSWERED: under `PAY_ON_ANSWER` both
+/// workers.
+#[test]
+fn a_429_in_the_middle_leaves_the_other_entries_good() {
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let req = w.create(&w.batch_terms(410, 4)).unwrap();
+    let stream = [priced(0), priced(1), too_many(), priced(3)].concat();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 42, |s| records(s, &stream, 100, true));
+    w.serve_and_open(&p, &req, &s);
+    let d = w.data(&req);
+    assert_eq!((w.state(&req), result_code(&d)), (rq::UNANSWERED, pqtlsn_sol_extract::Error::BadStatus.code() as u32));
+    assert_eq!((d[rq::RESULT_RESPONSE], d[rq::RESULT_QUERY], d[rq::RESPONSES]), (2, 0, 4));
+    for (i, want) in [(0, Some(b"40".to_vec())), (1, Some(b"41".to_vec())), (2, None), (3, Some(b"43".to_vec()))] {
+        assert_eq!(w.response(&req, i).map(|r| r.1), want, "response {i}");
+    }
+    assert_eq!(account::answer(&d), None, "the request as a whole is unanswered");
+    assert_eq!(account::negative(&d), None, "a batch's negative is read response by response");
+    assert_eq!(w.settle_books(&req, &a, &pk), [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
+}
+
+/// R9 and N6: the server sends more than the limit. The prover commits through the record that
+/// crosses it (no `close_notify`): UNANSWERED OVER_LIMIT under `tags+close`, both workers paid
+/// under `PAY_ON_ANSWER`, the bond back, and the responses before the crossing read on their own.
+/// The control: the same records under a limit they do not cross are a prover's cut, FAULTED
+/// (`NO_CLOSE`), the bond to the requester.
+#[test]
+fn an_over_limit_stream_is_paid_and_not_faulted_under_tags_close() {
+    use pqtlsn_wire::check::NO_CLOSE;
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    // Each response in two records: records 0..3 hold responses 0 and 1, record 3 crosses a
+    // three-record limit.
+    let parts: Vec<Vec<u8>> = (0..4).map(priced).collect();
+    let half = priced(0).len().div_ceil(2);
+    let cut = |s: &[u8; 32]| each_in_records(s, &parts, half, true)[..4].to_vec();
+    for (nonce, limits, state, code, paid) in [
+        (420, (3, 0), rq::UNANSWERED, rq::OVER_LIMIT, [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]),
+        (421, (0, 0), rq::FAULTED, 3 << 8 | NO_CLOSE, [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT]),
+    ] {
+        let req = w.create(&Terms { limits, ..w.batch_terms(nonce, 4) }).unwrap();
+        let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, nonce as u8, cut);
+        w.serve_and_open(&p, &req, &s);
+        let d = w.data(&req);
+        assert_eq!((d[rq::OVER], w.state(&req), result_code(&d)), (u8::from(limits.0 != 0), state, code), "limits {limits:?}");
+        if state == rq::UNANSWERED {
+            assert_eq!((d[rq::RESPONSES], d[rq::RESULT_RESPONSE]), (2, 2));
+            assert_eq!((w.response(&req, 0).unwrap().1, w.response(&req, 1).unwrap().1), (b"40".to_vec(), b"41".to_vec()));
+            assert_eq!(w.response(&req, 2), None);
+        }
+        assert_eq!(w.settle_books(&req, &a, &pk), paid, "limits {limits:?}");
+    }
+}
+
+/// P11: a prover pads a response that fit with a record of its own to fake a crossing. `Commit`
+/// takes it (the records cross the limit at their last), and `Open` refuses the forged record's
+/// tag: FAULTED under the check, the bond to the requester; NO_ANSWER without it, nobody paid. The
+/// control: the honest stream within the limit, FULFILLED.
+#[test]
+fn a_forged_crossing_record_is_faulted() {
+    use pqtlsn_wire::check::BAD_TAG;
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let honest = |s: &[u8; 32]| records(s, &http("{\"data\":{\"price\":42}}"), 1 << 14, true);
+    let forged = |s: &[u8; 32]| {
+        let mut r = records(s, &http("{\"data\":{\"price\":42}}"), 1 << 14, false);
+        let mut fake = seal(&[0xee; 32], 1, &[7; 40], 23);
+        fake[10] ^= 1;
+        r.push(fake.clone());
+        r.push(fake);
+        r
+    };
+    let req = w.create(&Terms { limits: (2, 0), check: CHECKED_CLOSE, ..w.terms(430) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 43, honest);
+    w.serve_and_open(&p, &req, &s);
+    assert_eq!((w.data(&req)[rq::OVER], w.state(&req)), (0, rq::FULFILLED), "the honest stream is within the limit");
+
+    let req = w.create(&Terms { limits: (2, 0), check: CHECKED_CLOSE, ..w.terms(431) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 44, forged);
+    w.serve_and_open(&p, &req, &s);
+    let d = w.data(&req);
+    assert_eq!((d[rq::OVER], w.state(&req), result_code(&d)), (1, rq::FAULTED, 1 << 8 | BAD_TAG));
+    assert_eq!(w.settle_books(&req, &a, &pk), [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT]);
+
+    let req = w.create(&Terms { limits: (2, 0), check: 0, ..w.terms(432) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 45, forged);
+    w.serve(0, &p, &req, &s, false).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::NO_ANSWER, 0x100 | 1));
+    assert_eq!(w.settle_books(&req, &a, &pk), [0, ESCROWED, 0, 0], "unchecked: nobody paid");
+}
+
+/// P12: records past the one that crosses the limit are refused at `Commit` (`BUFFER`), and move
+/// nothing; the same records through the crossing one are taken (the control).
+#[test]
+fn a_commit_past_the_crossing_record_is_refused() {
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let response = http(&body_of(400));
+    let req = w.create(&Terms { limits: (2, 0), check: CHECKED_CLOSE, ..w.terms(440) }).unwrap();
+    let past = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 46, |s| records(s, &response, 150, true));
+    assert!(past.records.len() > 4 * 150, "four records and the close");
+    let e = w.endorse(0, &req, &past);
+    w.upload(&p, &req, &e, &past.records).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &a, &past, true)), err::BUFFER, "past the crossing record");
+    assert_eq!(w.state(&req), rq::OPEN);
+    let at = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 46, |s| records(s, &response, 150, true)[..3].to_vec());
+    let e = w.endorse(0, &req, &at);
+    w.close_buffer(&req, &pk, Some(&p)).unwrap();
+    w.upload(&p, &req, &e, &at.records).unwrap();
+    w.commit(&p, &req, &a, &at, true).unwrap();
+    assert_eq!((w.state(&req), w.data(&req)[rq::OVER]), (rq::COMMITTED, 1));
+}
+
+/// N7: a server cuts its response into tiny records. The record limit is crossed at record
+/// `limit`: the prover commits `limit + 1` records, OVER_LIMIT; one record more is refused. The
+/// byte limit the same way: through the record that crosses it, and not one past.
+#[test]
+fn a_response_in_tiny_records_stops_at_the_record_limit() {
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let response = http(&body_of(300));
+    let response = &response;
+    let tiny = |n: usize| move |s: &[u8; 32]| records(s, response, 16, false)[..n].to_vec();
+    let req = w.create(&Terms { limits: (5, 0), check: CHECKED_CLOSE, ..w.terms(450) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 47, tiny(7));
+    let e = w.endorse(0, &req, &s);
+    w.upload(&p, &req, &e, &s.records).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), err::BUFFER, "seven records against a limit of five");
+    w.close_buffer(&req, &pk, Some(&p)).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 47, tiny(6));
+    w.serve_and_open(&p, &req, &s);
+    let d = w.data(&req);
+    assert_eq!((d[rq::OVER], w.state(&req), result_code(&d), d[rq::RESPONSES]), (1, rq::UNANSWERED, rq::OVER_LIMIT, 0));
+    // A byte limit of 100: records of 16 plaintext bytes are 38 framed, so the third crosses.
+    let req = w.create(&Terms { limits: (0, 100), check: CHECKED_CLOSE, ..w.terms(451) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 48, tiny(4));
+    let e = w.endorse(0, &req, &s);
+    w.upload(&p, &req, &e, &s.records).unwrap();
+    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), err::BUFFER, "a record past the one that crossed the bytes");
+    w.close_buffer(&req, &pk, Some(&p)).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 48, tiny(3));
+    w.serve_and_open(&p, &req, &s);
+    assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::UNANSWERED, rq::OVER_LIMIT));
+}
+
+/// `CreateRequest` of a batch: the list in the template buffer, its count and digest; no HEAD in
+/// any request; the results account, of the length the counts give; joint only; limits no larger
+/// than the largest, 0 read as the largest. Each refusal against the control that is taken.
+#[test]
+fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
+    const HEAD: &[u8] = b"HEAD /v1/price?symbol=B HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+    let mut w = World::new(1);
+    let me = w.requester.insecure_clone();
+    // A digest of another list (the requests reordered): refused.
+    let t = w.batch_terms(460, 4);
+    let req = request_address(&me.pubkey(), 460);
+    w.upload_template(&req, &list_of(&[BATCH[1], BATCH[0], BATCH[2], BATCH[3]])).unwrap();
+    w.make_results(&req, rq::results_len(4, 1)).unwrap();
+    assert_eq!(code(w.create_only(&t)), err::TEMPLATE, "another order");
+    // Three requests' list for four: refused.
+    let req = request_address(&me.pubkey(), 461);
+    let three = Terms { texts: BATCH[..3].to_vec(), ..w.batch_terms(461, 4) };
+    w.upload_template(&req, &list_of(&three.texts)).unwrap();
+    w.make_results(&req, rq::results_len(4, 1)).unwrap();
+    let mut four = w.create_ix(&three);
+    let at = 1 + 2 + 32 + 5;
+    assert_eq!(four.data[at], 3);
+    four.data[at] = 4;
+    assert_eq!(code(w.send(&[four], &[&me])), err::TEMPLATE, "a list of three for a request of four");
+    // A HEAD among them: refused.
+    assert_eq!(code(w.create(&Terms { texts: vec![BATCH[0], HEAD, BATCH[3]], ..w.batch_terms(462, 3) })), err::TEMPLATE);
+    // The results account of the wrong length: refused.
+    let req = request_address(&me.pubkey(), 463);
+    let t = w.batch_terms(463, 4);
+    w.upload_template(&req, &list_of(&t.texts)).unwrap();
+    w.make_results(&req, rq::results_len(4, 1) - 1).unwrap();
+    assert_eq!(code(w.create_only(&t)), err::BUFFER, "a results account one byte short");
+    // A tail is the last record's alone: not with several requests (a self request; a pool
+    // request is joint by its own rule). The same request joint is taken.
+    let t = Terms { mode: rq::MODE_SELF, engines: Engines::default_for(Mode::SelfProving) as u8, ..w.batch_terms(464, 2) };
+    let req = request_address(&me.pubkey(), 464);
+    w.make_results(&req, rq::results_len(2, 1)).unwrap();
+    let mut tail = w.create_ix(&t);
+    assert_eq!(tail.data[1 + 2 + 32 + 1], rq::SHAPE_JOINT);
+    tail.data[1 + 2 + 32 + 1] = rq::SHAPE_PROVER_TAIL;
+    assert_eq!(code(w.send(&[tail], &[&me])), err::POLICY, "a tail with two requests");
+    w.create_only(&t).unwrap();
+    // Limits past the largest: refused, as instruction data.
+    for limits in [(rq::LARGEST_RECORDS + 1, 0), (0, rq::MAX_BUFFER + 1)] {
+        let f = w.create(&Terms { limits, ..w.batch_terms(465, 2) }).unwrap_err();
+        assert_eq!(f.instruction(), Some(&InstructionError::InvalidInstructionData), "{limits:?}");
+    }
+    // The control: taken, the count, the limits (0 the largest) and the list stored.
+    let req = w.create(&Terms { limits: (70, 0), ..w.batch_terms(466, 4) }).unwrap();
+    let d = w.data(&req);
+    let at = |o: usize, n: usize| d[o..o + n].to_vec();
+    assert_eq!((d[rq::N_REQUESTS], at(rq::MAX_RESPONSE_RECORDS, 2), at(rq::MAX_RESPONSE_BYTES, 4)), (4, 70u16.to_le_bytes().to_vec(), rq::MAX_BUFFER.to_le_bytes().to_vec()));
+    assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1, 4));
+    let list = list_of(&BATCH);
+    assert_eq!(rq::request_template(&Keccak256, &req.to_bytes(), &d, &w.data(&template_address(&me.pubkey(), &req))), Some(&list[..]));
+    assert_eq!(w.data(&results_address(&me.pubkey(), &req))[..32], req.to_bytes(), "the results account names its request");
+}
+
+/// What a batch costs on the chain (`BATCH_BUILD_2026-12-12.md` §4): the request and results
+/// accounts of a 4- and a 22-response request of five queries, their `CreateRequest`, and the
+/// `Open`s of the 22 responses (each about 2.5 kB in three records, as crates.io answers) against
+/// one response of the same shape: compute units a transaction and a byte.
+#[test]
+fn batch_sizes_and_compute_units() {
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let me = w.requester.insecure_clone();
+    let texts: Vec<&'static [u8]> =
+        (0..22).map(|i| &*Box::leak(format!("GET /api/v1/crates/c{i}/1.0.{i} HTTP/1.1\r\nHost: api.example.com\r\n\r\n").into_bytes().into_boxed_slice())).collect();
+    for (nonce, n) in [(470u64, 1usize), (471, 4), (472, 22)] {
+        let t = Terms { texts: texts[..n].to_vec(), queries: 5, ..w.batch_terms(nonce, 4) };
+        let req = request_address(&me.pubkey(), nonce);
+        w.upload_template(&req, &list_of(&t.texts)).unwrap();
+        if n > 1 {
+            w.make_results(&req, rq::results_len(n, 5)).unwrap();
+        }
+        let cu = w.send(&[w.create_ix(&t)], &[&me]).unwrap();
+        let (rlen, xlen) = (w.data(&req).len(), w.data(&results_address(&me.pubkey(), &req)).len());
+        eprintln!("{n} requests, 5 queries: request account {rlen} B, results account {xlen} B, CreateRequest {cu} CU");
+        assert_eq!((rlen, xlen), (pqtlsn_sol_program::tail::len(5, n), rq::results_len(n, 5)));
+        assert!(rlen <= 10_240, "a program creates at most 10 KiB in one instruction");
+    }
+    // The 22 responses, and one, opened in transactions of `open_budget(5)` bytes.
+    let one = |i: usize| {
+        let body = format!("{{\"meta\":\"{}\",\"data\":{{\"price\":{}}}}}", "x".repeat(2_300), 40 + i);
+        http(&body)
+    };
+    for (req, n) in [(request_address(&me.pubkey(), 470), 1), (request_address(&me.pubkey(), 472), 22)] {
+        let parts: Vec<Vec<u8>> = (0..n).map(one).collect();
+        let third = parts[0].len().div_ceil(3);
+        let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 47 + n as u8, |s| each_in_records(s, &parts, third, true));
+        let commit = w.serve(0, &p, &req, &s, true).unwrap();
+        w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        let (mut txs, mut total) = (Vec::new(), 0u64);
+        while w.state(&req) == rq::RELEASED {
+            let cu = w.send(&[w.open_ix(&req, ix::open_budget(5))], &[]).unwrap();
+            txs.push(cu);
+            total += cu;
+        }
+        assert_eq!((w.state(&req), w.data(&req)[rq::RESPONSES] as usize), (rq::FULFILLED, n));
+        for i in [0, n - 1] {
+            assert_eq!(w.response(&req, i).unwrap().1, format!("{}", 40 + i).into_bytes());
+        }
+        eprintln!(
+            "{n} responses, {} B of records in {} records: Commit {commit} CU; {} Opens of {} B, {:?} CU, {} CU a byte",
+            s.records.len(),
+            pqtlsn_wire::records::tile(&s.records).unwrap(),
+            txs.len(),
+            ix::open_budget(5),
+            txs,
+            total / s.records.len() as u64
+        );
+    }
 }

@@ -42,11 +42,18 @@ TD", below). Inside the trust domain each identity:
    `Release` does not read the registration: a commitment taken in time is released, and paid, after a lapse too;
 6. prints the quote, the firmware's event log, the seat address, the measurement and each registration on the
    serial console;
-7. serves, endorses each session's statement and posts its own releases from inside. Its key endorses 1,023
-   sessions and is never rotated: a session is admitted only while a leaf is left for it and for every session
-   already admitted, and when the last is signed the seat admits nothing more, finishes the releases in flight,
-   and exits. The supervisor starts a successor in its place: a new identity with fresh keys, a fresh quote and a
-   new seat account, on the same port. A session whose prover never commits spends its leaf all the same.
+7. serves, endorses each session's statement and posts its own releases from inside. Its key (65,536 leaves, made at
+   boot while the seat reads the host's input and the chain: 8.5 s on two cores of an M2 Max, about 13 s estimated
+   on a 2-vCPU TD; the `jorts_key` line prints the time) endorses 65,535 sessions and is
+   never rotated: a session is admitted only while a leaf is left for it and for every session
+   already admitted, and only while its release can land before the key's expiry slot (the image's
+   `expiry_slots`, 6,480,000 slots after boot). When the last leaf is signed, or the expiry is 26,792 slots away
+   (`expiry_margin_slots`: an hour's session counted at the fastest slot, the longest commit window, the finalized
+   lag and the release window), the seat admits nothing
+   more, finishes the releases in flight, and exits. The supervisor starts a successor in its place: a new identity
+   with fresh keys, a fresh quote and a new seat account, on the same port, and closes the old seat once nothing it
+   endorsed can still be released ("Retiring a seat"). A session whose prover never commits spends its leaf all the
+   same.
 
 The supervisor's first line, `image`, names the deployments and their identities, the pool, and the VM's memory
 beside it. Each identity's first line, `chain_view`, says what its image pins for its deployment: the program, the
@@ -94,8 +101,8 @@ attestation shows on chain, and you run that command within 150 s of the quote i
 while its slot hash is recent). That is the only time the owner signs: the program takes a renewal from any signer
 when the fresh quote gives what the record already holds (the same measurement, platform, link key, root and
 endpoint), so the seat renews every 12 hours with its fee payer alone. Every identity is a seat of its own, so with
-the address alone each one needs you once: each identity at boot, and each successor (after a key's 1,023
-endorsements, or a crash), prints its command and waits for you. With the keypair in the TD they register
+the address alone each one needs you once: each identity at boot, and each successor (after a key's expiry
+nears, its 65,535 endorsements, or a crash), prints its command and waits for you. With the keypair in the TD they register
 themselves.
 
 ## Several identities in one TD
@@ -120,13 +127,14 @@ One VM can serve several deployments and several seat keys of each. The image's 
   run`, so each runs exactly the single seat's daemon, and a crash, a memory exhaustion (the kernel's OOM killer
   ends one process) or a spent key ends that identity alone. We chose processes over N identities in one process
   for that reason: a fault in one identity's daemon cannot take another's down, and the daemon needs no change to
-  carry several keys. The supervisor holds no key and reads no host input; it copies every identity's lines to the
-  console, whole, and replaces an identity that ends: at once after a spent key (`identity_exited`, then
+  carry several keys. The supervisor holds no seat's key; it copies every identity's lines to the console, whole,
+  and replaces an identity that ends: at once after a spent key or one near its expiry (`identity_exited`, then
   `identity_started` with the next generation), after a crash 20 s later, doubling to an hour while it keeps
   crashing within an hour of its start, and after 8 such crashes in a row it leaves that place empty for the boot,
   since every registration leaves rent on the chain. A crashed identity's successor releases what it had endorsed
-  and not released (the journal directory is the deployment's, and it is still in memory). If the supervisor itself
-  ends, every identity ends and the VM powers off.
+  and not released (the journal directory is the deployment's, and it is still in memory). Each deployment's closer
+  in the supervisor reads the host's input as the identities do and closes the seats they leave behind, its rent
+  back to the owner ("Retiring a seat"). If the supervisor itself ends, every identity ends and the VM powers off.
 - **Sessions share the VM.** Every session is admitted twice: under its identity's own caps (the seat entry's
   `serve.max_sessions` and `memory_budget_mb`) and under the image's pool, which every identity shares (a lock file
   for each session place and each 64 MiB in guest memory, so an identity that crashes gives its places back with
@@ -176,8 +184,9 @@ then list, with both costs above.
    uploaded to a buffer and its signature checked by the program in software, a slice per transaction: for that
    TCB info 14 transactions and about 10.6M CU, at most about 1M CU in one. Posting all six items for that platform
    took 19 transactions. `post` picks the path by size.
-   `seat attest collateral keep --fmspc <FMSPC>` (repeated) does both on a schedule for a list of FMSPCs. Seat operators should run it; so does our
-   sentry; so may any consumer that cares how fresh the collateral is.
+   `seat attest collateral keep --fmspc <FMSPC>` (repeated) does both on a schedule for a list of FMSPCs, posting a
+   document only when the chain's copy is three days old or Intel's says something new. Seat operators should run
+   it; so does our sentry; so may any consumer that cares how fresh the collateral is.
 2. **Boot** the image on the TDX VM (Google Cloud below). Watch the serial console.
 3. **Check** your seat from anywhere:
 
@@ -190,10 +199,11 @@ then list, with both costs above.
 4. **Serve.** Requesters find attested seats with no registry: `getProgramAccounts(program, memcmp 0 = "PQSLATT3",
    memcmp 88 = <measurement>)` (`pqtlsn_sol_wire::attest::attestation`: 512 bytes, the measurement at 88). Each attestation names its seat, its `host:port` hint (not attested) and the hash of
    its link key (attested): whoever answers at the hint proves itself with that key.
-- **A reboot is a new key, and so a new seat**, for every identity. Register again; the old seats expire. A TEE seat
-  never rotates its key (the program refuses a rotation of an attested seat): after its 1,023 endorsements its
-  identity stops and the supervisor starts a successor, a new key and a new seat account, without a reboot. The
-  answers the old seat released stay attested.
+- **A reboot is a new key, and so a new seat**, for every identity. Register again; the supervisor of the new boot
+  closes the old seats (those registered with this boot's endpoints before it began) once nothing they endorsed can
+  be released. A TEE seat never rotates its key (the program refuses a rotation of an attested seat): near its
+  expiry, or after its 65,535 endorsements, its identity stops and the supervisor starts a successor, a new key and a
+  new seat account, without a reboot. The answers the old seat released stay attested.
 - **A reboot loses the journal, and with it every release the seat still owed.** Each endorsement's token lives
   only in the TD's memory. A session the seat endorsed before the reboot and had not released is never released:
   if its prover commits it (before the commit-by slot the seat signed), the seat is not paid for it, and after
@@ -289,8 +299,9 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
    Cloud, above).
 2. Make two keys for each deployment the image runs, for its seats alone: the owner (`solana-keygen new`) and the
    fee payer. Fund each payer for the registrations (rent for each seat, its key record and its attestation account,
-   about 0.003 SOL at mainnet's rent on 2026-12-10, plus fees: once for each identity at boot and once for each
-   successor, one every 1,023 sessions or so) and for a 5,000-lamport fee per release, plus the priority fee the
+   about 0.024 SOL at mainnet's rent on 2026-12-12, 0.022 of it the seat's leaf bitmap, all of it back when the
+   seat is closed, plus fees: once for each identity at boot and once for each successor, which comes with the key's
+   expiry) and for a 5,000-lamport fee per release, plus the priority fee the
    image sets.
 3. Post collateral for your platform if it is missing or old (next procedure).
 4. Create the instance with the machine type the measurement names and the metadata attribute `pqtlsn-host` holding
@@ -311,8 +322,12 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
   lapses cannot renew and then is committed with no more. Run `pqtlsn-sol seat attest collateral keep` on a machine that is **not** the seat (the seat
   has no Intel endpoint pinned and fetches nothing).
 - **How often.** At registration the program wants the TCB info, the QE identity and the PCK CRL issued within the
-  last 7 days, and the seat registers every 12 hours, so post at least every few days; daily leaves margin. Intel's
-  service signs a fresh TCB info on each request.
+  last 7 days, and the seat registers every 12 hours. Intel's service signs a fresh TCB info on each request, the
+  same verdict with a new date. `keep` fetches every 12 hours (`--every-s`, at most four days) and posts a document
+  when the chain's copy is three days old, or at once when Intel's says something the chain's does not (a revoked
+  certificate in a CRL, a changed TCB level, status or advisory): what a registration meets is at most three and a
+  half days old, and a keeper may be down three and a half days before registrations stop. A round that posts
+  nothing sends no transaction.
 - **What it costs.** For the platform of our real quotes (FMSPC `00806f050000`, TCB info 7,798 bytes) one full round
   is some 20 transactions, most of them slices of the TCB info's signature check, about 10 million compute units in
   all; at 5,000 lamports a signature that is on the order of 0.0001 SOL a round. Rent is paid once per item. This
@@ -380,16 +395,20 @@ program has no registry and no key that removes a measurement, by design. The le
 
 ### Retiring a seat
 
-Stop the instance: its keys are gone with its memory, and nothing can sign as any of its seats again. Then, with each
-deployment's owner key, for every seat the console's `seat` lines name (each identity's, every generation:
-successors are seats too), `pqtlsn-sol seat expire <seat>` (if it should end before its expiry slot) and
-`pqtlsn-sol seat close <seat>`. A seat whose key was spent while the TD ran can be closed then too. Retiring a
-seat does not touch the answers it gave: a consumer that accepts by measurement reads the request and the seat's
-attestation account, which stays, and takes them as before. Closing returns
-the seat account's rent above a 40-byte tombstone. What stays for good: the tombstone, the key record (it is what
-stops a key from ever being registered twice) and the attestation account, which has no close instruction: about
-2.43 million lamports per retired seat at mainnet's rent on 2026-12-10 (tombstone 432,600, key record 350,200,
-attestation 1,648,000). Delete the instance, its disk and the
+While the TD runs, the supervisor closes every seat an identity leaves behind (a spent key, a key near its expiry,
+a crash) and, at boot, those of the previous boot (registered with one of this boot's endpoints before it began;
+with no endpoint hint it cannot tell boots apart and leaves them to you): each once no request committed with it is
+still inside its release window, `CloseSeat` signed by the owner's keypair from the host's input (`seat_closed` on
+the console, its rent back to the owner). With the owner's address only, it prints `seat_close_outside` with the
+command for you to run. When you stop an instance for good, its keys are gone with its memory, and nothing can sign
+as any of its seats again; with each deployment's owner key, for every seat the console's `seat` lines name that is
+not closed yet, `pqtlsn-sol seat expire <seat>` (if it should end before its expiry slot) and
+`pqtlsn-sol seat close <seat>`. Retiring a seat does not touch the answers it gave: a consumer that accepts by
+measurement reads the request and the seat's attestation account, which stays, and takes them as before. Closing
+returns the seat account's whole rent (847,175 lamports at mainnet's rent). What stays for good: the key record (it is what stops a key from ever being
+registered twice, and so a closed seat's address from naming a seat again) and the attestation account, which has
+no close instruction: about 2.00 million lamports per retired seat at mainnet's rent on 2026-12-10 (key record
+350,200, attestation 1,648,000). Delete the instance, its disk and the
 `pqtlsn-host` metadata, and stop funding the payer.
 
 ## Rebuild the image and compare
@@ -423,8 +442,8 @@ surcharge, "applies to Intel TDX VM instances on the C3 machine series"); base p
 [gcloud-compute.com](https://gcloud-compute.com/c3-standard-4.html) ([c4-standard-2](https://gcloud-compute.com/c4-standard-2.html)),
 updated 2026-12-06. Add a 10 GB balanced boot disk (about $1/month) and egress.
 
-On Solana: the seat, its key record and the attestation account cost rent, of which closing the seat returns only
-the seat account's above a tombstone ("Retiring a seat"); each release and settlement costs a transaction fee. Posting collateral costs rent for the held items
+On Solana: the seat, its key record and the attestation account cost rent, of which closing the seat returns
+the seat account's ("Retiring a seat"); each release and settlement costs a transaction fee. Posting collateral costs rent for the held items
 (once per item; replacements reuse the account) and fees.
 
 **Earnings.** The seat fee of each request it releases (but a NO_ANSWER of a request without the response check,

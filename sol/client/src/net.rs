@@ -35,21 +35,25 @@ pub struct Landed {
     pub format: &'static str,
     /// Compute units it used, when the cluster reported them.
     pub cu: Option<u64>,
+    /// Compute units it asked for (its priority fee is paid on these).
+    pub limit: u32,
+    /// The slot it landed in, when the cluster reported it.
+    pub slot: Option<u64>,
     /// From the first send to the profile's commitment.
     pub secs: f64,
 }
 
 impl Landed {
-    /// `create_request 25125 CU 1,034 B legacy 0.41 s`
+    /// `create_request 25125 CU of 28637 asked 1,034 B legacy 0.41 s`
     #[must_use]
     pub fn line(&self) -> String {
-        let cu = self.cu.map_or_else(String::new, |c| format!(" {c} CU"));
+        let cu = self.cu.map_or_else(|| format!(" {} CU asked", self.limit), |c| format!(" {c} CU of {} asked", self.limit));
         format!("{}{cu} {} B {} {:.2} s", self.what, self.bytes, self.format, self.secs)
     }
 
     #[must_use]
     pub fn json(&self) -> Value {
-        json!({"what": self.what, "signature": base58(&self.signature), "bytes": self.bytes, "format": self.format, "cu": self.cu, "secs": self.secs})
+        json!({"what": self.what, "signature": base58(&self.signature), "bytes": self.bytes, "format": self.format, "cu": self.cu, "cu_limit": self.limit, "secs": self.secs})
     }
 }
 
@@ -276,6 +280,15 @@ impl Chain {
     /// Sign `ixs` (`signers[0]` pays) and send them as one transaction ([`transaction`]: legacy if
     /// it fits 1,232 bytes, else v1 if the cluster takes it, else an error saying so; the profile's
     /// priority fee and the compute limit ride along). Returns once the profile's commitment has it.
+    ///
+    /// The compute limit is what the transaction needs: it is simulated first (at the profile's
+    /// commitment, under [`soltx::CU_MAX`]) and asks the units the simulation used and a margin
+    /// ([`soltx::cu_limit`]). Simulating rather than keeping a budget per instruction: every
+    /// program's every instruction, and every combination a caller merges into one transaction,
+    /// is sized by the program as deployed, with no table to drift when a program changes. It costs
+    /// one RPC call a transaction, and each send here waits for the one before it to land, so the
+    /// simulation sees the state the transaction meets. A transaction the simulation refuses is
+    /// reported as a preflight refusal is, and nothing is sent.
     pub fn send(&self, what: &str, ixs: &[Instruction], signers: &[&Keypair]) -> Res<Landed> {
         self.send_priced(what, ixs, signers, self.priority_fee)
     }
@@ -286,16 +299,53 @@ impl Chain {
         self.check()?;
         let start = Instant::now();
         let blockhash = self.rpc.latest_blockhash().map_err(|e| format!("{what}: {e}"))?;
-        let (tx, format) = transaction(ixs, signers, &blockhash, priority_fee, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
-        self.rpc.submit(&tx, soltx::SUBMIT_TIMEOUT).map_err(|e| format!("{what}: {}", explain(&e, ixs, &signers[0].address(), &self.programs)))?;
-        let cu = self
+        let refused = |e: &TxError| format!("{what}: {}", explain(e, ixs, &signers[0].address(), &self.programs));
+        let (probe, _) = transaction(ixs, signers, &blockhash, priority_fee, soltx::CU_MAX, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
+        let limit = soltx::cu_limit(self.rpc.simulate(&probe).map_err(|e| refused(&e))?);
+        let (tx, format) = transaction(ixs, signers, &blockhash, priority_fee, limit, || self.v1()).map_err(|e| format!("{what}: {e}"))?;
+        self.rpc.submit(&tx, soltx::SUBMIT_TIMEOUT).map_err(|e| refused(&e))?;
+        let got = self
             .call(
                 "getTransaction",
                 json!([base58(&tx.signature), {"commitment": self.commitment(), "maxSupportedTransactionVersion": 1, "encoding": "json"}]),
             )
-            .ok()
-            .and_then(|t| t["meta"]["computeUnitsConsumed"].as_u64());
-        Ok(Landed { what: what.to_string(), signature: tx.signature, bytes: tx.bytes.len(), format, cu, secs: start.elapsed().as_secs_f64() })
+            .ok();
+        let cu = got.as_ref().and_then(|t| t["meta"]["computeUnitsConsumed"].as_u64());
+        let slot = got.as_ref().and_then(|t| t["slot"].as_u64());
+        Ok(Landed { what: what.to_string(), signature: tx.signature, bytes: tx.bytes.len(), format, cu, limit, slot, secs: start.elapsed().as_secs_f64() })
+    }
+
+    /// The accounts at `addrs` as `ixs` (`signers[0]` paying) would leave them, simulated at the
+    /// profile's commitment (`None` for one that would not exist); an error naming the cause if the
+    /// simulation refuses them. Nothing is sent.
+    pub fn simulate_after(&self, ixs: &[Instruction], signers: &[&Keypair], addrs: &[Address]) -> Res<Vec<Option<Account>>> {
+        self.check()?;
+        let blockhash = self.rpc.latest_blockhash().map_err(|e| e.to_string())?;
+        let (tx, _) = transaction(ixs, signers, &blockhash, 0, soltx::CU_MAX, || self.v1())?;
+        let keys: Vec<String> = addrs.iter().map(|a| base58(a)).collect();
+        let r = self.call(
+            "simulateTransaction",
+            json!([pqtlsn_crypto::base64(&tx.bytes), {
+                "encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true, "commitment": self.commitment(),
+                "accounts": {"encoding": "base64", "addresses": keys}
+            }]),
+        )?;
+        let v = &r["value"];
+        if !v["err"].is_null() {
+            let refused = TxError::Rpc(format!("simulateTransaction: {}", json!({"err": v["err"], "logs": v["logs"]})));
+            return Err(explain(&refused, ixs, &signers[0].address(), &self.programs));
+        }
+        let list = v["accounts"].as_array().filter(|l| l.len() == addrs.len()).ok_or("simulateTransaction: not one account an address")?;
+        list.iter()
+            .map(|a| {
+                // An account the transaction closes is reported with no lamports.
+                if a.is_null() || a["lamports"].as_u64() == Some(0) {
+                    Ok(None)
+                } else {
+                    decode_account(a, "simulateTransaction").map(Some)
+                }
+            })
+            .collect()
     }
 }
 
@@ -324,10 +374,10 @@ fn decode_account(v: &Value, method: &str) -> Res<Account> {
     Ok(Account { owner, lamports: v["lamports"].as_u64().unwrap_or(0), data })
 }
 
-/// The one transaction [`Chain::send`] signs of `ixs` (`signers[0]` pays) at `blockhash` with a
-/// priority fee of `priority_fee` micro-lamports per CU: legacy if it fits 1,232 bytes, else v1 if
-/// `v1()` says the cluster takes it (asked only then), else an error saying so. Returns it and its
-/// format (`legacy` or `v1`).
+/// The one transaction [`Chain::send`] signs of `ixs` (`signers[0]` pays) at `blockhash`, asking
+/// `limit` compute units at a priority fee of `priority_fee` micro-lamports per CU: legacy if it
+/// fits 1,232 bytes, else v1 if `v1()` says the cluster takes it (asked only then), else an error
+/// saying so. Returns it and its format (`legacy` or `v1`). The size does not depend on `limit`.
 ///
 /// Instruction `i` of `ixs` is instruction `i` of the transaction in both formats: a legacy
 /// transaction carries the compute limit (and the price, only when there is a fee: a seat's release
@@ -340,12 +390,13 @@ pub fn transaction(
     signers: &[&Keypair],
     blockhash: &[u8; 32],
     priority_fee: u64,
+    limit: u32,
     v1: impl FnOnce() -> Res<bool>,
 ) -> Res<(Signed, &'static str)> {
     let payer = signers.first().ok_or("a transaction needs a payer")?.address();
-    let [limit, price] = soltx::compute_budget(soltx::CU_LIMIT, priority_fee);
+    let [units, price] = soltx::compute_budget(limit, priority_fee);
     let mut legacy_ixs = ixs.to_vec();
-    legacy_ixs.push(limit);
+    legacy_ixs.push(units);
     if priority_fee > 0 {
         legacy_ixs.push(price);
     }
@@ -362,7 +413,7 @@ pub fn transaction(
             soltx::LEGACY_MAX
         ));
     }
-    Ok((soltx::v1_with(ixs, signers, blockhash, &V1Config::priced(priority_fee)).map_err(|e| e.to_string())?, "v1"))
+    Ok((soltx::v1_with(ixs, signers, blockhash, &V1Config::priced_for(limit, priority_fee)).map_err(|e| e.to_string())?, "v1"))
 }
 
 /// A send's failure by its cause. `ixs` are the caller's instructions, the transaction's first

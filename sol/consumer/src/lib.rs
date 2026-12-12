@@ -19,13 +19,15 @@
 //!   name_len u8, name, template_len u16, template, url_len u16, url, query}`
 //!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
-//! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat, consumer_token w,
+//! * 1 `Ask {nonce u64, request_bump u8, escrow_bump u8}` `[admin s w, consumer, request w, escrow w, seat, consumer_token w,
 //!   mint, token_program, system, sol_program, builder_token, template w]`: the admin pays the
 //!   request's rent and its template buffer's (`template`, at `create_with_seed(consumer,
 //!   template_seed(request), sol_program)`, which `Ask` makes and writes the pinned template into
 //!   by CPI, the consumer's PDA signing as its maker), the consumer's token account the fees and
 //!   the builders' share of each (`builder_token`, the builders' associated token account, which
-//!   the sol-pqtlsn program checks); the request lists the one seat `seat`;
+//!   the sol-pqtlsn program checks); the request lists the one seat `seat`; the two bumps are
+//!   the request's and its escrow's (`pqtlsn_sol_wire::ix::RequestBumps`), which the client
+//!   derives and `CreateRequest` checks;
 //! * 2 `Use {nonce u64}` `[consumer w, request]`;
 //! * 3 `Close {}` `[admin s, consumer, request w, escrow w, consumer_token w, mint,
 //!   token_program, payer w, sol_program, template w]`: once the request settled (and its answer
@@ -35,17 +37,24 @@
 //!   asked.
 //! * 4 `InitAttested {`[`attested_policy::init_data`]`}` `[authority s w, policy w, system,
 //!   program_data]`: the upgrade authority pins an attested-seat policy ([`attested::AttestWant`]:
-//!   root, measurements, TCB date, status and evaluation number, refused advisories, platform
-//!   pins, the end of classical attestation) at the PDA [`attested_policy::SEED`].
+//!   root, images and platforms, TCB date, status and evaluation number, refused advisories,
+//!   machine pins, the end of classical attestation) at the PDA [`attested_policy::SEED`].
 //!   With it, a consumer `Init`ed with an all-zero seat asks any seat its admin names, and
-//! * 5 `UseAttested {nonce u64}` `[consumer w, request, policy, attestation]` takes the answer
-//!   only if the seat that released it is attested under the policy (`attested::check_attested`,
-//!   over the request and its seat's attestation account: no seat account, no clock), with every
-//!   other check of `Use`. A seat is then chosen by what it runs, not by its key, and what
-//!   becomes of the seat after its release does not change whether its answer is taken.
+//! * 5 `UseAttested {nonce u64}` `[consumer w, request, policy]` takes the answer
+//!   only if the seat that released it was attested under the policy when the answer was committed
+//!   (`attested::check_attested`, over the appraisal `Commit` copied into the request: no record, no
+//!   seat account, no clock), with every other check of `Use`. A seat is then chosen by what it
+//!   runs, not by its key, and what becomes of the seat after its release does not change whether
+//!   its answer is taken.
 //! * 6 `SetAttested {`[`attested_policy::init_data`]`}` `[authority s, policy w, program_data]`:
 //!   the upgrade authority replaces the policy `InitAttested` pinned, whole, in one transaction
-//!   (a measurement added before a firmware roll reaches the seat, one dropped on disclosure day).
+//!   (an image added at a release, a platform at a firmware roll, one dropped on disclosure day:
+//!   `pqtlsn-sol measurements follow` sends it from the published releases).
+//! * 7 `CloseConsumer {}` `[admin s w, policy w, consumer w]`: the admin closes the consumer and
+//!   its attested policy (`policy` at [`attested_policy::SEED`], closed if it exists), their rent
+//!   to the admin. A request still open is then closed by the base program's `CloseRequest`
+//!   (anyone, after its close grace; the rent to its payer); the consumer's DREGG account is the
+//!   consumer PDA's and asks again after a new `Init`.
 #![cfg_attr(target_os = "solana", no_std)]
 
 /// The checks a consumer accepting any attested seat makes, as a function its `UseAttested` calls.
@@ -56,43 +65,53 @@ pub mod attested;
 pub mod attested_policy {
     use super::attested::AttestWant;
 
-    pub const MAGIC: [u8; 8] = *b"PQSLCAP3";
+    pub const MAGIC: [u8; 8] = *b"PQSLCAP5";
     pub const ROOT: usize = 8; // 32
     pub const MIN_TCB_DATE: usize = 40; // i64
     pub const CLASSICAL_UNTIL: usize = 48; // i64
     pub const MIN_TCB_EVAL: usize = 56; // u32
     pub const UP_TO_DATE_ONLY: usize = 60; // u8
     /// How many of each list are set.
-    pub const N_MEASUREMENTS: usize = 61; // u8
-    pub const N_ADVISORIES: usize = 62; // u8
-    pub const N_FMSPCS: usize = 63; // u8
-    pub const N_PPID_HASHES: usize = 64; // u8
-    pub const N_MROWNERS: usize = 65; // u8, then 6 bytes zero
-    pub const MEASUREMENTS: usize = 72; // MAX_MEASUREMENTS × 32
-    pub const ADVISORIES: usize = MEASUREMENTS + 32 * MAX_MEASUREMENTS; // MAX_ADVISORIES × u16
+    pub const N_IMAGES: usize = 61; // u8
+    pub const N_PLATFORMS: usize = 62; // u8
+    pub const N_ADVISORIES: usize = 63; // u8
+    pub const N_FMSPCS: usize = 64; // u8
+    pub const N_PPID_HASHES: usize = 65; // u8
+    pub const N_MROWNERS: usize = 66; // u8
+    /// The bump of the policy's PDA, written by the program (zero in `InitAttested`'s data), then
+    /// 4 bytes zero.
+    pub const BUMP: usize = 67; // u8
+    pub const IMAGES: usize = 72; // MAX_IMAGES × 32
+    pub const PLATFORMS: usize = IMAGES + 32 * MAX_IMAGES; // MAX_PLATFORMS × 32
+    pub const ADVISORIES: usize = PLATFORMS + 32 * MAX_PLATFORMS; // MAX_ADVISORIES × u16
     pub const FMSPCS: usize = ADVISORIES + 2 * MAX_ADVISORIES; // MAX_PINS × 6
     pub const PPID_HASHES: usize = FMSPCS + 6 * MAX_PINS; // MAX_PINS × 32
     pub const MROWNERS: usize = PPID_HASHES + 32 * MAX_PINS; // MAX_PINS × 48
     pub const LEN: usize = MROWNERS + 48 * MAX_PINS;
-    pub const MAX_MEASUREMENTS: usize = 4;
+    /// Images and platforms, each: a release and the one before it during a roll, each on the
+    /// current and the next firmware of two machine types, with room to spare.
+    pub const MAX_IMAGES: usize = 4;
+    pub const MAX_PLATFORMS: usize = 4;
     pub const MAX_ADVISORIES: usize = 8;
     /// The most FMSPCs, PPID hashes and `MROWNER`s a policy pins, each.
     pub const MAX_PINS: usize = 2;
     pub const SEED: &[u8] = b"attested-policy";
 
-    /// The fixed part of `InitAttested`'s data: the account's bytes from [`ROOT`] to
-    /// [`MEASUREMENTS`]. The lists follow, each as long as its count says: measurements (32
-    /// each), advisories (u16 LE), FMSPCs (6), PPID hashes (32), `MROWNER`s (48).
-    pub const INIT_FIXED: usize = MEASUREMENTS - ROOT;
+    /// The fixed part of `InitAttested`'s data: the account's bytes from [`ROOT`] to [`IMAGES`].
+    /// The lists follow, each as long as its count says: images (32 each), platforms (32),
+    /// advisories (u16 LE), FMSPCs (6), PPID hashes (32), `MROWNER`s (48).
+    pub const INIT_FIXED: usize = IMAGES - ROOT;
     /// The longest `InitAttested` data.
     pub const INIT_MAX: usize = LEN - ROOT;
 
     /// `InitAttested`'s data after its tag for the policy `w`, written to `out`; its length.
-    /// `None` if a list is longer than the account holds, or no measurement is listed.
+    /// `None` if a list is longer than the account holds, or no image or no platform is listed.
     #[must_use]
     pub fn init_data(w: &AttestWant<'_>, out: &mut [u8; INIT_MAX]) -> Option<usize> {
-        if w.measurements.is_empty()
-            || w.measurements.len() > MAX_MEASUREMENTS
+        if w.images.is_empty()
+            || w.platforms.is_empty()
+            || w.images.len() > MAX_IMAGES
+            || w.platforms.len() > MAX_PLATFORMS
             || w.refused_advisories.len() > MAX_ADVISORIES
             || w.fmspcs.len() > MAX_PINS
             || w.ppid_hashes.len() > MAX_PINS
@@ -107,7 +126,8 @@ pub mod attested_policy {
         out[at(CLASSICAL_UNTIL)..at(CLASSICAL_UNTIL) + 8].copy_from_slice(&w.classical_until.to_le_bytes());
         out[at(MIN_TCB_EVAL)..at(MIN_TCB_EVAL) + 4].copy_from_slice(&w.min_tcb_eval.to_le_bytes());
         out[at(UP_TO_DATE_ONLY)] = u8::from(w.up_to_date_only);
-        out[at(N_MEASUREMENTS)] = w.measurements.len() as u8;
+        out[at(N_IMAGES)] = w.images.len() as u8;
+        out[at(N_PLATFORMS)] = w.platforms.len() as u8;
         out[at(N_ADVISORIES)] = w.refused_advisories.len() as u8;
         out[at(N_FMSPCS)] = w.fmspcs.len() as u8;
         out[at(N_PPID_HASHES)] = w.ppid_hashes.len() as u8;
@@ -117,7 +137,8 @@ pub mod attested_policy {
             out[n..n + b.len()].copy_from_slice(b);
             n += b.len();
         };
-        w.measurements.iter().for_each(|m| put(m));
+        w.images.iter().for_each(|m| put(m));
+        w.platforms.iter().for_each(|m| put(m));
         w.refused_advisories.iter().for_each(|a| put(&a.to_le_bytes()));
         w.fmspcs.iter().for_each(|f| put(f));
         w.ppid_hashes.iter().for_each(|h| put(h));
@@ -127,27 +148,29 @@ pub mod attested_policy {
 
     /// The policy account's bytes ([`LEN`]) for `InitAttested` data `d` ([`init_data`]). `None`
     /// unless `d` is exactly its fixed part and the lists its counts name, each within its
-    /// maximum, with at least one measurement, a boolean that is 0 or 1 and zero padding.
+    /// maximum, with at least one image and one platform, a boolean that is 0 or 1 and zero
+    /// padding.
     #[must_use]
     pub fn account(d: &[u8]) -> Option<[u8; LEN]> {
         let at = |o: usize| o - ROOT;
         let fixed = d.get(..INIT_FIXED)?;
         let n = |o: usize, max: usize| Some(usize::from(fixed[at(o)])).filter(|&n| n <= max);
-        let (nm, na) = (n(N_MEASUREMENTS, MAX_MEASUREMENTS)?, n(N_ADVISORIES, MAX_ADVISORIES)?);
+        let (ni, npl, na) = (n(N_IMAGES, MAX_IMAGES)?, n(N_PLATFORMS, MAX_PLATFORMS)?, n(N_ADVISORIES, MAX_ADVISORIES)?);
         let (nf, np, no) = (n(N_FMSPCS, MAX_PINS)?, n(N_PPID_HASHES, MAX_PINS)?, n(N_MROWNERS, MAX_PINS)?);
         let mut padding = fixed[at(N_MROWNERS) + 1..].iter();
-        if nm == 0 || fixed[at(UP_TO_DATE_ONLY)] > 1 || padding.any(|&b| b != 0) {
+        if ni == 0 || npl == 0 || fixed[at(UP_TO_DATE_ONLY)] > 1 || padding.any(|&b| b != 0) {
             return None;
         }
         let lists = d.get(INIT_FIXED..)?;
-        if lists.len() != 32 * nm + 2 * na + 6 * nf + 32 * np + 48 * no {
+        let parts = [(IMAGES, 32 * ni), (PLATFORMS, 32 * npl), (ADVISORIES, 2 * na), (FMSPCS, 6 * nf), (PPID_HASHES, 32 * np), (MROWNERS, 48 * no)];
+        if lists.len() != parts.iter().map(|(_, len)| len).sum::<usize>() {
             return None;
         }
         let mut p = [0u8; LEN];
         p[..8].copy_from_slice(&MAGIC);
-        p[ROOT..MEASUREMENTS].copy_from_slice(fixed);
+        p[ROOT..IMAGES].copy_from_slice(fixed);
         let mut from = 0;
-        for (to, len) in [(MEASUREMENTS, 32 * nm), (ADVISORIES, 2 * na), (FMSPCS, 6 * nf), (PPID_HASHES, 32 * np), (MROWNERS, 48 * no)] {
+        for (to, len) in parts {
             p[to..to + len].copy_from_slice(&lists[from..from + len]);
             from += len;
         }
@@ -162,7 +185,8 @@ pub mod attested_policy {
         classical_until: i64,
         min_tcb_eval: u32,
         up_to_date_only: bool,
-        measurements: ([[u8; 32]; MAX_MEASUREMENTS], usize),
+        images: ([[u8; 32]; MAX_IMAGES], usize),
+        platforms: ([[u8; 32]; MAX_PLATFORMS], usize),
         advisories: ([u16; MAX_ADVISORIES], usize),
         fmspcs: ([[u8; 6]; MAX_PINS], usize),
         ppid_hashes: ([[u8; 32]; MAX_PINS], usize),
@@ -194,7 +218,8 @@ pub mod attested_policy {
                 classical_until: i64_at(CLASSICAL_UNTIL)?,
                 min_tcb_eval: u32_at(MIN_TCB_EVAL)?,
                 up_to_date_only: p[UP_TO_DATE_ONLY] != 0,
-                measurements: list(p, MEASUREMENTS, p[N_MEASUREMENTS])?,
+                images: list(p, IMAGES, p[N_IMAGES])?,
+                platforms: list(p, PLATFORMS, p[N_PLATFORMS])?,
                 advisories: (adv.map(u16::from_le_bytes), na),
                 fmspcs: list(p, FMSPCS, p[N_FMSPCS])?,
                 ppid_hashes: list(p, PPID_HASHES, p[N_PPID_HASHES])?,
@@ -207,7 +232,8 @@ pub mod attested_policy {
         pub fn want(&self) -> AttestWant<'_> {
             AttestWant {
                 root: self.root,
-                measurements: &self.measurements.0[..self.measurements.1],
+                images: &self.images.0[..self.images.1],
+                platforms: &self.platforms.0[..self.platforms.1],
                 min_tcb_date: self.min_tcb_date,
                 up_to_date_only: self.up_to_date_only,
                 min_tcb_eval: self.min_tcb_eval,
@@ -248,8 +274,8 @@ pub mod layout {
     pub const PRICE_DATE: usize = 144; // u64, the server's Date
     pub const PRICE_SLOT: usize = 152; // u64
     /// The seat this consumer trusts. Its address is the digest of its owner, genesis, first key
-    /// and first expiry (`pqtlsn_sol_wire::account::seat::digest`), and a closed seat leaves a
-    /// tombstone: this address never names another seat.
+    /// and first expiry (`pqtlsn_sol_wire::account::seat::digest`), and the first key's record
+    /// outlives the seat: this address never names another seat.
     pub const SEAT: usize = 160; // 32
     pub const SPKI: usize = 192; // 32
     pub const TEMPLATE_LEN: usize = 224; // u16
@@ -337,6 +363,7 @@ mod program {
             4 => init_attested(id, a, d),
             5 => use_attested(id, a, d),
             6 => set_attested(id, a, d),
+            7 => close_consumer(id, a, d),
             _ => Err(BAD),
         }
     }
@@ -480,9 +507,11 @@ mod program {
         };
         consumer_ok(id, consumer)?;
         let nonce: [u8; 8] = arr(d, 0)?;
-        if d.len() != 8 {
+        let [request_bump, escrow_bump] = arr(d, 8)?;
+        if d.len() != 10 {
             return Err(BAD);
         }
+        let bumps = ix::RequestBumps { request: request_bump, escrow: escrow_bump };
         let mut data = [0u8; super::ASK_DATA_LEN];
         let (bump, n) = {
             let c = consumer.try_borrow()?;
@@ -514,14 +543,18 @@ mod program {
                 prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_MATCH,
                 check: c[L::CHECK],
                 engines: super::ENGINES,
-                prover: [0; 32],
+                // One request; no response limit declared (the largest, which its fees price).
+                n_requests: 1,
+                max_response_records: 0,
+                max_response_bytes: 0,
+                provers: &[],
                 spki_sha256: arr(&c, L::SPKI)?,
                 server_name: &c[L::NAME..L::NAME + name_len],
                 template: arr(&c, L::TEMPLATE)?,
                 url: &c[L::URL..L::URL + url_len],
                 query: &c[L::QUERY..L::QUERY + L::QUERY_LEN],
             };
-            (c[L::BUMP], req.encode(&mut data).ok_or(BAD)?)
+            (c[L::BUMP], req.encode(bumps, &mut data).ok_or(BAD)?)
         };
         let b = [bump];
         let seeds = [Seed::from(L::SEED), Seed::from(&b)];
@@ -628,30 +661,27 @@ mod program {
         take_answer(id, consumer, request, d, |c, _, ans_seat| if ans_seat == arr::<32>(c, L::SEAT)? { Ok(()) } else { Err(ProgramError::Custom(2)) })
     }
 
-    /// `UseAttested`: the answer was released by a seat attested under the policy, any such seat.
-    /// The seat's account is not read and no clock is: what became of the seat since its release
-    /// (expired, closed, its registration lapsed) does not change whether its answer is taken.
+    /// `UseAttested`: the answer was released by a seat attested under the policy, any such seat,
+    /// by the appraisal `Commit` copied into the request. No record, no seat account and no clock
+    /// is read: what became of the seat since its release (expired, closed, its registration
+    /// lapsed, its record closed) does not change whether its answer is taken.
     fn use_attested(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         use super::attested_policy as P;
-        let [consumer, request, policy, attestation] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
-        let (paddr, _) = Address::find_program_address(&[P::SEED], id);
-        if policy.address() != &paddr || !policy.owned_by(id) || policy.data_len() != P::LEN {
+        let [consumer, request, policy] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+        if !policy.owned_by(id) || policy.data_len() != P::LEN {
             return Err(STATE);
         }
-        let pinned = P::Policy::read(&policy.try_borrow()?).ok_or(STATE)?;
+        let pinned = {
+            let p = policy.try_borrow()?;
+            // At its PDA, by the bump it stores.
+            if Address::create_program_address(&[P::SEED, &[p[P::BUMP]]], id).ok().as_ref() != Some(policy.address()) {
+                return Err(STATE);
+            }
+            P::Policy::read(&p).ok_or(STATE)?
+        };
         let want = pinned.want();
-        take_answer(id, consumer, request, d, |_, r, ans_seat| {
-            let (expected, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &ans_seat], &BASE);
-            let ad = attestation.try_borrow()?;
-            super::attested::check_attested(
-                BASE.as_array(),
-                r,
-                (attestation.owner().as_array(), attestation.address().as_array(), &ad),
-                expected.as_array(),
-                &want,
-            )
-            .map(|_| ())
-            .map_err(|r| ProgramError::Custom(10 + r as u32))
+        take_answer(id, consumer, request, d, |_, r, _| {
+            super::attested::check_attested(r, &want).map(|_| ()).map_err(|r| ProgramError::Custom(10 + r as u32))
         })
     }
 
@@ -668,24 +698,57 @@ mod program {
         let b = [bump];
         let seeds = [Seed::from(P::SEED), Seed::from(&b)];
         create(id, authority, policy, P::LEN, &[Signer::from(&seeds)])?;
-        policy.try_borrow_mut()?.copy_from_slice(&account);
+        let mut p = policy.try_borrow_mut()?;
+        p.copy_from_slice(&account);
+        p[P::BUMP] = bump;
         Ok(())
     }
 
-    /// `SetAttested`: the upgrade authority replaces the whole pinned policy in one transaction: a
-    /// measurement added before the seat reboots into new firmware, one dropped or the TCB date
-    /// raised on disclosure day.
+    /// `SetAttested`: the upgrade authority replaces the whole pinned policy in one transaction: an
+    /// image added at a release, a platform before the seats reboot into new firmware, one dropped
+    /// or the TCB date raised on disclosure day.
     fn set_attested(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         use super::attested_policy as P;
         let [authority, policy, program_data] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
         check_upgrade_authority(id, authority, program_data)?;
         let account = P::account(d).ok_or(BAD)?;
-        let (addr, _) = Address::find_program_address(&[P::SEED], id);
+        let (addr, bump) = Address::find_program_address(&[P::SEED], id);
         if policy.address() != &addr || !policy.owned_by(id) || policy.data_len() != P::LEN {
             return Err(ProgramError::InvalidSeeds);
         }
-        policy.try_borrow_mut()?.copy_from_slice(&account);
+        let mut p = policy.try_borrow_mut()?;
+        p.copy_from_slice(&account);
+        p[P::BUMP] = bump;
         Ok(())
+    }
+
+    /// `CloseConsumer`: the admin closes the consumer account and the attested policy, if there is
+    /// one, their rent to the admin.
+    fn close_consumer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+        use super::attested_policy as P;
+        let [admin, policy, consumer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+        consumer_ok(id, consumer)?;
+        if !d.is_empty() {
+            return Err(BAD);
+        }
+        if !admin.is_signer() || consumer.try_borrow()?[L::ADMIN..L::ADMIN + 32] != *admin.address().as_array() {
+            return Err(ProgramError::MissingRequiredSignature);
+        }
+        let (paddr, _) = Address::find_program_address(&[P::SEED], id);
+        if policy.address() != &paddr {
+            return Err(ProgramError::InvalidSeeds);
+        }
+        if policy.owned_by(id) {
+            close_into(policy, admin)?;
+        }
+        close_into(consumer, admin)
+    }
+
+    /// All of `from`'s lamports to `to`, and `from` closed.
+    fn close_into(from: &mut AccountView, to: &mut AccountView) -> ProgramResult {
+        to.set_lamports(to.lamports().checked_add(from.lamports()).ok_or(ProgramError::ArithmeticOverflow)?);
+        from.set_lamports(0);
+        from.close()
     }
 
     /// Every check of `Use` but the seat's, which `seat_ok(consumer data, request data, the
@@ -700,15 +763,16 @@ mod program {
         consumer_ok(id, consumer)?;
         let nonce: [u8; 8] = arr(d, 0)?;
         let c = consumer.try_borrow()?;
-        // The read path: the account is sol-pqtlsn's, at the request PDA of (this consumer, nonce).
+        // The read path: the account is sol-pqtlsn's, at the request PDA of (this consumer, nonce),
+        // by the bump the request stores.
         if !request.owned_by(&BASE) {
             return Err(STATE);
         }
-        let (expected, _) = Address::find_program_address(&[account::REQUEST_SEED, consumer.address().as_ref(), &nonce], &BASE);
-        if request.address() != &expected {
+        let r = request.try_borrow()?;
+        let bump = [*r.get(account::request::BUMP).ok_or(STATE)?];
+        if Address::create_program_address(&[account::REQUEST_SEED, consumer.address().as_ref(), &nonce, &bump], &BASE).ok().as_ref() != Some(request.address()) {
             return Err(STATE);
         }
-        let r = request.try_borrow()?;
         let ans = account::answer(&r).ok_or(ProgramError::Custom(1))?;
         // The server, the template and the very query this consumer asks: an answer to another
         // question (another JSON pointer on the same server) is not this one. A joint request: a
@@ -757,7 +821,8 @@ mod tests {
     fn full() -> AttestWant<'static> {
         AttestWant {
             root: [7; 32],
-            measurements: &[[1; 32], [2; 32], [3; 32], [4; 32]],
+            images: &[[1; 32], [2; 32], [3; 32], [4; 32]],
+            platforms: &[[0x11; 32], [0x12; 32], [0x13; 32], [0x14; 32]],
             min_tcb_date: 1_710_288_000,
             up_to_date_only: true,
             min_tcb_eval: 20,
@@ -774,7 +839,8 @@ mod tests {
     #[test]
     fn the_stored_policy_is_the_one_given() {
         let least = AttestWant {
-            measurements: &[[1; 32]],
+            images: &[[1; 32]],
+            platforms: &[[0x11; 32]],
             refused_advisories: &[],
             fmspcs: &[],
             ppid_hashes: &[],
@@ -784,7 +850,7 @@ mod tests {
             ..full()
         };
         let one_each = AttestWant { refused_advisories: &[9], fmspcs: &[[1; 6]], ppid_hashes: &[[2; 32]], mrowners: &[[3; 48]], ..least };
-        for (w, len) in [(full(), P::INIT_MAX), (least, P::INIT_FIXED + 32), (one_each, P::INIT_FIXED + 32 + 2 + 6 + 32 + 48)] {
+        for (w, len) in [(full(), P::INIT_MAX), (least, P::INIT_FIXED + 64), (one_each, P::INIT_FIXED + 64 + 2 + 6 + 32 + 48)] {
             let mut d = [0u8; P::INIT_MAX];
             let n = P::init_data(&w, &mut d).unwrap();
             assert_eq!(n, len);
@@ -792,7 +858,7 @@ mod tests {
             assert_eq!(account.len(), P::LEN);
             assert_eq!(P::Policy::read(&account).unwrap().want(), w);
         }
-        assert_eq!(P::LEN, 388);
+        assert_eq!(P::LEN, 516);
     }
 
     /// `Ask` has room for the request of the largest terms `Init` accepts (a 255-byte name and
@@ -816,7 +882,10 @@ mod tests {
             prover_pay: rq::PAY_ON_MATCH,
             check: 0,
             engines: super::ENGINES,
-            prover: [0; 32],
+            n_requests: 1,
+            max_response_records: 0,
+            max_response_bytes: 0,
+            provers: &[],
             spki_sha256: [0; 32],
             server_name: &name,
             template: [0; 32],
@@ -824,7 +893,7 @@ mod tests {
             query: &query,
         };
         let mut data = [0u8; super::ASK_DATA_LEN];
-        assert_eq!(req.encode(&mut data), Some(super::ASK_DATA_LEN));
+        assert_eq!(req.encode(ix::RequestBumps::default(), &mut data), Some(super::ASK_DATA_LEN));
         assert_eq!(req.len(), super::ASK_DATA_LEN);
         assert!(ix::CreateRequest::parse(&data[1..]).is_some());
     }
@@ -836,7 +905,8 @@ mod tests {
         assert!(P::account(&d[..n - 1]).is_none(), "a list cut short");
         let at = |o: usize| o - P::ROOT;
         for (count, max) in [
-            (P::N_MEASUREMENTS, P::MAX_MEASUREMENTS),
+            (P::N_IMAGES, P::MAX_IMAGES),
+            (P::N_PLATFORMS, P::MAX_PLATFORMS),
             (P::N_ADVISORIES, P::MAX_ADVISORIES),
             (P::N_FMSPCS, P::MAX_PINS),
             (P::N_PPID_HASHES, P::MAX_PINS),
@@ -850,19 +920,29 @@ mod tests {
             under[at(count)] -= 1;
             assert!(P::account(&under[..n]).is_none(), "bytes after the lists");
         }
-        let mut none = d;
-        none[at(P::N_MEASUREMENTS)] = 0;
-        assert!(P::account(&none[..n - 4 * 32]).is_none(), "no measurement accepts nothing: refused at Init");
+        // The image list last moved to the end would misplace every list; a zero count with its
+        // bytes removed is the honest shape, and it is still refused: an image on no platform, or
+        // a platform for no image, accepts nothing.
+        for (count, at_list, len) in [(P::N_IMAGES, P::IMAGES, 4 * 32), (P::N_PLATFORMS, P::PLATFORMS, 4 * 32)] {
+            let mut none = [0u8; P::INIT_MAX];
+            none[..n].copy_from_slice(&d[..n]);
+            none[at(count)] = 0;
+            let (from, to) = (at(at_list), at(at_list) + len);
+            none.copy_within(to..n, from);
+            assert!(P::account(&none[..n - len]).is_none(), "count at {count} zero: refused at Init");
+        }
         let mut flag = d;
         flag[at(P::UP_TO_DATE_ONLY)] = 2;
         assert!(P::account(&flag[..n]).is_none());
         let mut pad = d;
-        pad[at(P::MEASUREMENTS) - 1] = 1;
+        pad[at(P::IMAGES) - 1] = 1;
         assert!(P::account(&pad[..n]).is_none());
         // Lists longer than the account holds are refused when the data is made.
         let five = [[0u8; 32]; 5];
-        assert!(P::init_data(&AttestWant { measurements: &five, ..full() }, &mut d).is_none());
-        assert!(P::init_data(&AttestWant { measurements: &[], ..full() }, &mut d).is_none());
+        assert!(P::init_data(&AttestWant { images: &five, ..full() }, &mut d).is_none());
+        assert!(P::init_data(&AttestWant { platforms: &five, ..full() }, &mut d).is_none());
+        assert!(P::init_data(&AttestWant { images: &[], ..full() }, &mut d).is_none());
+        assert!(P::init_data(&AttestWant { platforms: &[], ..full() }, &mut d).is_none());
         assert!(P::init_data(&AttestWant { fmspcs: &[[0; 6]; 3], ..full() }, &mut d).is_none());
         // Another account is not a policy.
         let mut account = P::account(&d[..n]).unwrap();

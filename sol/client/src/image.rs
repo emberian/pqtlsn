@@ -38,9 +38,10 @@ pub const POOL_DIR: &str = "/run/pqtlsn-seat/pool";
 /// The most identities of one deployment at once.
 pub const MAX_IDENTITIES: u16 = 8;
 
-/// How an identity's process ends, for its supervisor: its key signed its last endorsement and
-/// every session it admitted has ended (`attested_seat::Seat::end_with_the_key`). A successor
-/// with a fresh key takes its place at once.
+/// How an identity's process ends, for its supervisor: its key serves no more (it signed its last
+/// endorsement, or its expiry is `attested_seat::expiry_margin_slots` away) and every session it
+/// admitted has ended (`attested_seat::Seat::end_with_the_key`). A successor with a fresh key takes
+/// its place at once.
 pub const EXIT_KEY_SPENT: i32 = 10;
 /// The host's input names no identity of this deployment: the host does not run it this boot.
 pub const EXIT_NOT_RUN: i32 = 11;

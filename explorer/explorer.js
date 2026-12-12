@@ -6,8 +6,8 @@ import { Layouts, STATEMENT_TABLES, hex, b58decode, ascii, eq, isZero, decodeTem
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
-import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, silentEvents } from "./history.js";
-import { findAll, chainOutcome } from "./tls.js";
+import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, silentEvents, requestEvents } from "./history.js";
+import { findAll, chainOutcome, SUITES } from "./tls.js";
 import { CLUSTERS, PROGRAMS } from "./clusters.js";
 import { codeWords, stateWords, releaseEnd, programErrorWords, TYPE_WORDS } from "./words.js";
 import { readSentry, fromNs } from "./sentry.js";
@@ -275,8 +275,32 @@ async function viewActivity(out, show, alive, before = null) {
       return h("div", {}, d.name, ix.inner ? h("span", { class: "dim" }, " (by another program)") : "",
         roles.request ? [" ", link(`request/${roles.request}`, roles.request.slice(0, 8) + "…", "addr")] : "",
         seats.map((a) => [" seat ", link(`seat/${a}`, a.slice(0, 8) + "…", "addr")]));
-    }));
+    }), ...requestEvents(tx.meta?.logMessages, L).map((e) => h("div", { class: "dim" }, eventLine(e))));
   }
+}
+
+/** A request event (history.js `requestEvents`) in a line: which instruction, the request, its
+ *  outcome and its first value. */
+function eventLine(e) {
+  const L = ctx.L;
+  const state = Object.keys(L.L.states).find((k) => L.L.states[k] === e.state) || `state ${e.state}`;
+  const value = e.value.length ? ` ${JSON.stringify(printable(e.value))}` : "";
+  return [e.kind === "CONCLUDED" ? "concluded " : "settled ", link(`request/${e.request}`, e.request.slice(0, 8) + "…", "addr"), ` ${state}${e.code ? ` (code ${e.code})` : ""}${value}`];
+}
+
+/** The program's own record of a request's outcome, from its request events: what the explorer
+ *  shows of a request whose account is gone without reopening its response. */
+function eventsView(evs) {
+  const L = ctx.L;
+  const state = (s) => Object.keys(L.L.states).find((k) => L.L.states[k] === s) || `state ${s}`;
+  return h("div", {}, h("h2", {}, "Outcome, as the program logged it"),
+    h("p", { class: "notice" }, "The program logs one event when an Open concludes a request and one when Settle pays it out (pqtlsn/request), so a request's outcome is in its transactions' logs after its account is closed."),
+    table(["event", "slot", "state", "code", "responses", "seat", "submitter", "value"], evs.map((e) => h("tr", {},
+      h("td", {}, e.kind.toLowerCase()), h("td", {}, String(e.slot)), h("td", {}, state(e.state)),
+      h("td", {}, e.code ? [String(e.code), ": ", e.state === L.L.states.EXPIRED ? (Object.keys(L.L.expired).find((k) => L.L.expired[k] === e.code) || "") : codeWords(e.code, L.L)] : "0"),
+      h("td", {}, String(e.responses)), h("td", {}, e.seat ? addrLink("seat", e.seat) : h("span", { class: "dim" }, "none")),
+      h("td", {}, e.submitter ? h("span", { class: "addr" }, e.submitter) : h("span", { class: "dim" }, "none")),
+      h("td", { class: "wrap" }, e.value.length ? printable(e.value) : h("span", { class: "dim" }, "—"))))));
 }
 
 // -- one transaction -----------------------------------------------------------------------------
@@ -302,6 +326,8 @@ async function viewTx(out, sig) {
       ...ixFields(d),
     ]));
   }
+  const evs = requestEvents(tx.meta?.logMessages, L);
+  if (evs.length) out.append(h("h3", {}, "request events"), ...evs.map((e) => h("p", {}, eventLine(e))));
   out.append(h("h3", {}, "log"), h("pre", {}, (tx.meta?.logMessages || []).join("\n")));
 }
 
@@ -326,7 +352,7 @@ function statementRows(s) {
   return [
     ["kind", `${s.kind}: ${KIND_WORDS[s.kind]}`], ["session id", h("span", { class: "hash" }, hex(s.sid))],
     ["context", h("span", { class: "hash" }, hex(s.context)), h("span", { class: "dim" }, " (Keccak-256 of the program, the seat's genesis, the request, its submitter and the serving seat; the program checked it at Commit)")],
-    ["suite", `0x${s.suite.toString(16)}${s.suite === 0x1303 ? " TLS_CHACHA20_POLY1305_SHA256" : ""}`], ["group", `0x${s.group.toString(16)}`],
+    ["suite", `0x${s.suite.toString(16)}${s.suite >> 8 === 0x13 && SUITES[s.suite & 0xff] ? " " + SUITES[s.suite & 0xff].name : ""}`], ["group", `0x${s.group.toString(16)}`],
     ["time", when(Number(s.time_unix))], ["server id", h("span", { class: "hash" }, hex(s.server_id))], ["template", h("span", { class: "hash" }, hex(s.template))],
     ["secret commitment", h("span", { class: "hash" }, hex(s.sats_commit))],
     ...(s.kind === k.SHARED_DEFERRED ? [["pad commitment", h("span", { class: "hash" }, hex(s.pad_commit))]] : [["response commitment", h("span", { class: "hash" }, hex(s.resp_commit))]]),
@@ -351,7 +377,13 @@ async function viewRequest(out, addr, show, alive) {
     if (k.kind === "request") r = L.request(acct.data);
     else out.append(h("p", { class: "warn" }, `This account's layout is ${k.magic}: ${k.kind === "unknown" ? `unknown layout${k.version ? " v" + k.version : ""} (these decoders are for ${L.L.magic.request}), so its fields are not shown rather than mis-read` : `a ${k.kind}, not a request`}. Its transactions follow.`));
   }
-  if (r) out.append(requestFields(r));
+  // A list's responses 1.. keep their rows in the request's results account, at its seeded address.
+  let resultsData = null;
+  if (r && r.head.N_REQUESTS > 1) {
+    const ra = await ctx.rpc.account(L.resultsAccount(P(), key(r.head.REQUESTER), addr)).catch(() => null);
+    resultsData = ra && ra.owner === P() ? ra.data : null;
+  }
+  if (r) out.append(requestFields(r, addr, resultsData));
   show();
 
   status("reading the request's transactions");
@@ -373,7 +405,7 @@ async function viewRequest(out, addr, show, alive) {
   const seats = {};
   seatAddrs.forEach((a, i) => {
     const sa = seatAccts[i];
-    if (sa && sa.owner === P() && L.kind(sa.data).kind === "seat") { const s = L.seat(sa.data); seats[a] = { pk: new Uint8Array([...s.PK_SEED, ...s.PK_ROOT]), epoch: s.EPOCH, genesis: key(s.GENESIS) }; }
+    if (sa && sa.owner === P() && L.kind(sa.data).kind === "seat") { const s = L.seat(sa.data); seats[a] = { pk: new Uint8Array([...s.PK_SEED, ...s.PK_ROOT]), height: s.HEIGHT, epoch: s.EPOCH, genesis: key(s.GENESIS) }; }
   });
   const seat = seatAddr ? seats[seatAddr] || null : null;
   if (g.reopened.length) out.append(attemptsView(reopenedAttempts(g, L, { account: r, program: P(), request: addr, seats })));
@@ -392,8 +424,10 @@ async function viewRequest(out, addr, show, alive) {
     const seen = new Set();
     kept = kept.filter((k) => !seen.has(k.where.split(" (")[0] + k.rd.checksum) && seen.add(k.where.split(" (")[0] + k.rd.checksum));
   }
-  out.append(responseView(opened, r, g, seatAddr, kept, listed));
+  out.append(responseView(opened, r, g, seatAddr, kept, listed, resultsData));
   if (g.settles.length) out.append(settlementView(g));
+  const evs = events.flatMap((e) => requestEvents(e.logs, L)).filter((e) => e.request === addr);
+  if (evs.length) out.append(eventsView(evs));
   out.append(h("h2", {}, `Every transaction that named it (${events.length})`), table(["slot", "time", "transaction", "instructions"], events.map((e) => h("tr", {},
     h("td", {}, e.slot), h("td", {}, when(e.time)), h("td", {}, link(`tx/${e.sig}`, e.sig.slice(0, 16) + "…", "hash"), e.err ? h("span", { class: "bad" }, " failed") : ""),
     h("td", { class: "wrap" }, e.ixs.map((i) => i.d.name).join(", ") || h("span", { class: e.missing ? "warn" : "dim" }, e.missing ? "(the RPC did not return this transaction)" : "(none of this program's)"))))));
@@ -427,13 +461,24 @@ function combinationWords(H) {
   return `${row.shape} request, check ${row.check}, engines ${row.allows}${row.default ? ` (the ${row.mode} default)` : ""}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
 }
 
-function requestFields(r) {
+function requestFields(r, addr, resultsData) {
   const L = ctx.L, H = r.head, M = L.L.modes, TW = TYPE_WORDS(L.L);
-  const resultRows = r.queries.map((qq, k) => {
-    const res = r.results[k];
-    return h("tr", {}, h("td", {}, k), h("td", { class: "wrap" }, queryWords(qq)),
-      h("td", { class: "wrap" }, res && H.STATE >= L.L.states.FULFILLED && H.STATE !== L.L.states.EXPIRED ? [codeWords(res.code, L.L), res.value.length ? [": ", h("b", {}, ascii(res.value)), ` (${TW[res.kind] || "kind " + res.kind})`] : ""] : h("span", { class: "dim" }, "not concluded")));
-  });
+  const C = L.L.request_consts, S = L.L.states;
+  const concluded = H.STATE >= S.FULFILLED && H.STATE !== S.EXPIRED;
+  const queryRows = r.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", { class: "wrap" }, queryWords(qq))));
+  // Each response's entry and values: response 0's in this account, the others' in its results
+  // account (read at its seeded address), as account::response reads them.
+  const responses = L.responses(r, addr, resultsData);
+  const responseRows = responses.map((x) => h("tr", {}, h("td", {}, x.i),
+    h("td", {}, !concluded ? h("span", { class: "dim" }, "not concluded") : x.read ? [`read whole · ${codeWords(x.entry.code, L.L)}`, x.entry.code ? `, query ${x.entry.query}` : ""] : h("span", { class: "dim" }, "not read to its end")),
+    h("td", {}, x.read && x.entry.date ? when(Number(x.entry.date)) : "—"),
+    ...r.queries.map((_, k) => {
+      const v = x.values?.[k];
+      if (!concluded || !x.read) return h("td", { class: "dim" }, "—");
+      if (!v) return h("td", { class: "warn" }, "the results account is not readable here");
+      return h("td", { class: "wrap" }, v.code ? h("span", { class: "warn" }, codeWords(v.code, L.L)) : [h("b", {}, ascii(v.value)), ` (${TW[v.kind] || "kind " + v.kind})`]);
+    }),
+    h("td", {}, x.usable ? yes(true, "stands") : h("span", { class: "dim" }, "—"))));
   const owed = (H.PROVER_FEE + H.SEAT_FEE + H.BUILDER_ON_PROVER + H.BUILDER_ON_SEAT);
   return h("div", {}, kv([
     ["state", h("b", {}, stateWords(H, L.L)), H.SETTLED ? h("span", { class: "dim" }, " · settled") : ""],
@@ -455,7 +500,15 @@ function requestFields(r) {
     ["concluded", slotWhen(H.RESULT_SLOT)], ["server's Date", H.RESULT_DATE ? when(Number(H.RESULT_DATE)) : "—"], ["settled", slotWhen(H.SETTLE_SLOT)],
     ["records", `${H.N_RECORDS} records, ${H.BUFFER_LEN} bytes in buffer `, plainKey(H.BUFFER)],
     ["result code", `${H.RESULT_CODE} (${codeWords(H.RESULT_CODE, L.L)})`],
-  ]), h("h3", {}, "Queries and the program's results"), table(["#", "query", "the program's result"], resultRows));
+    ["requests", `${H.N_REQUESTS}, sent in sequence in one TLS session`, H.N_REQUESTS > 1 ? h("span", { class: "dim" }, " (the template digest is the list's; response i answers request i)") : ""],
+    ["response limit", `${limitWords(H.MAX_RESPONSE_RECORDS, C.LARGEST_RECORDS, "records")}, ${limitWords(H.MAX_RESPONSE_BYTES, C.MAX_BUFFER, "bytes")} of records`],
+    ["over the limit", H.OVER ? h("span", { class: "warn" }, "yes: the committed records cross a limit (the server sent more than the request allowed)") : "no"],
+    concluded ? ["responses read whole", `${H.RESPONSES} of ${H.N_REQUESTS}`] : null,
+    H.STATE === S.UNANSWERED ? ["response that did not match", H.RESULT_RESPONSE >= H.N_REQUESTS ? `none: bytes followed the last response (${H.RESULT_RESPONSE})` : `${H.RESULT_RESPONSE}, query ${H.RESULT_QUERY}`] : null,
+  ]), h("h3", {}, "Queries"), table(["#", "query"], queryRows),
+    h("h3", {}, H.N_REQUESTS > 1 ? `Responses and the program's results (${H.N_REQUESTS})` : "The response and the program's results"),
+    H.N_REQUESTS > 1 && !resultsData ? h("p", { class: "warn" }, "The results account, where responses 1.. keep their values, is not readable here.") : null,
+    table(["response", "entry", "server's Date", ...r.queries.map((_, k) => `query ${k}`), "stands alone"], responseRows));
 }
 
 function createFields(c, g) {
@@ -472,6 +525,7 @@ function createFields(c, g) {
     ["fees", `prover ${tokens(d.prover_fee)}, seat ${tokens(d.seat_fee)}`], ["prover paid", d.prover_pay === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
     ["engines", d.engines === L.L.engines.AUTHENTICATED_ONLY ? "the authenticated engine only" : "any"],
     ["deadline", slotWhen(d.deadline_slot)],
+    ["requests", `${d.n_requests}`], ["response limit", `${limitWords(d.max_response_records, L.L.request_consts.LARGEST_RECORDS, "records")}, ${limitWords(d.max_response_bytes, L.L.request_consts.MAX_BUFFER, "bytes")} of records`],
   ]), table(["#", "query"], d.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", {}, queryWords(qq))))));
 }
 
@@ -530,7 +584,7 @@ function attemptsView(attempts) {
 
 /** The centrepiece: the response's bytes from the chain, the checks that tie them to what the seat
  *  signed, and the decrypted response beside the chain's value. */
-function responseView(o, r, g, seatAddr, kept = [], listed = []) {
+function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = null) {
   const L = ctx.L;
   const box = h("div");
   const tx = (x) => (x ? link(`tx/${x.sig}`, x.sig.slice(0, 10) + "…", "hash") : "");
@@ -566,7 +620,7 @@ function responseView(o, r, g, seatAddr, kept = [], listed = []) {
   box.append(trustLine(seatAddr, listed));
   box.append(h("ol", {},
     h("li", { class: "check" }, "The Commit (", tx(g.commit), ") carried the session's statement, committing to the server's secret, ", h("span", { class: "hash" }, hex(o.statement.sats_commit)),
-      ", and to the prover's pad, ", h("span", { class: "hash" }, hex(o.statement.pad_commit)), ". Suite: ", yes(o.suiteOk, o.suiteOk ? "TLS_CHACHA20_POLY1305_SHA256" : `0x${o.statement.suite.toString(16)}`),
+      ", and to the prover's pad, ", h("span", { class: "hash" }, hex(o.statement.pad_commit)), ". Suite: ", yes(o.suiteOk, o.suiteOk ? SUITES[o.statement.suite & 0xff].name : `0x${o.statement.suite.toString(16)}`),
       o.accountOk ? [" Statement digest ", yes(o.accountOk.stmt, "is the one the request account stores")] : ""),
     h("li", { class: "check" }, "Its context, ", h("span", { class: "hash" }, hex(o.statement.context)), ", recomputed here as Keccak-256(\"", L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/context/")).domain, "\" ‖ program ‖ the seat's genesis ‖ request ‖ submitter ‖ seat) from this program, the genesis ",
       o.context.genesis ? h("span", { class: "addr" }, o.context.genesis) : "(not read: the seat's account is not readable here)", ", this request, the Commit's signer ",
@@ -581,7 +635,7 @@ function responseView(o, r, g, seatAddr, kept = [], listed = []) {
       L.L.domains.find((d) => d.domain.startsWith("sol-pqtlsn/release-lock/")).domain, "\" ‖ token) ", yes(c.lockOk, "opens the lock its endorsement signed"),
       "; and its masked secret ", h("span", { class: "hash" }, hex(g.release.d.masked)), ". Masked ⊕ pad = SATS_0 = ",
       h("span", { class: "hash" }, hex(c.secret)), "; Keccak-256(\"pqtlsn/sats\" ‖ SATS_0) ", yes(c.satsOk, "opens the secret commitment of the statement"), "."),
-    o.error ? h("li", { class: "check bad" }, o.error) : h("li", { class: "check" }, `From SATS_0, TLS 1.3's HKDF-Expand-Label gives the record key and IV; each of the ${o.nRecords} records opens under ChaCha20-Poly1305 with its header as associated data:`),
+    o.error ? h("li", { class: "check bad" }, o.error) : h("li", { class: "check" }, `From SATS_0, TLS 1.3's HKDF-Expand-Label gives the record key and IV; each of the ${o.nRecords} records opens under ${o.suiteOk ? SUITES[o.statement.suite & 0xff].aead : "ChaCha20-Poly1305"} with its header as associated data:`),
   ));
   if (o.error) return box;
   box.append(table(["record", "bytes", "tag", "inner content"], o.opened.records.map((x) => h("tr", {}, h("td", {}, x.i, x.epoch ? ` (key ${x.epoch})` : ""), h("td", {}, x.len),
@@ -589,66 +643,99 @@ function responseView(o, r, g, seatAddr, kept = [], listed = []) {
 
 
   const http = o.http;
-  const body = http.decoded;
+  const list = o.requests > 1;
+  // A list's responses are shown as the stream the records carried; one response, de-chunked.
+  const body = list ? o.opened.plaintext : http.decoded;
   const enc = new TextEncoder();
   const TW = TYPE_WORDS(L.L);
-  // The program's extractor, run here on the decrypted application data, for each query the
-  // request asked (from its account, or from its CreateRequest once the account is closed).
+  // The program's walk of the decrypted application data, for the queries the request asked (from
+  // its account, or from its CreateRequest once the account is closed): its splitter finds where
+  // each response ends and its extractors read each one (pqtlsn-sol-extract, in wasm). The verdict
+  // is then reached by the program's own rules (tls.js, a port of open.rs): the TLS layer and the
+  // commit rule first, the responses only if they leave it open.
   const qbytes = r ? r.queryBytes : g.create?.d?.queryBytes || [];
-  // The program's verdict, reached here by its own rules (tls.js, a port of open.rs; the extractor
-  // is the program's, in wasm): the TLS layer and the commit rule first, the queries only if they
-  // leave it open. Values are shown as the answer only where the program lets them stand.
-  const ran = ctx.X && !o.opened.verdict ? qbytes.map((q, k) => ({ k, x: ctx.X.run(q, o.opened.plaintext) })) : [];
-  const outcome = chainOutcome(o.opened, ran, o.shape, L.L);
-  const valuesStand = outcome && (outcome.state === "FULFILLED" || outcome.state === "UNANSWERED");
-  box.append(verdictView(outcome, r, ran.length || qbytes.length));
-  const stored = (k) => (r && r.results[k] && r.head.STATE !== L.L.states.EXPIRED ? r.results[k] : null);
-  const ranView = ran.map(({ k, x }) => {
-    const st = stored(k);
-    // The code, the value's bytes and its kind (a number and a string can share bytes); the Date is
-    // the outcome's, checked against RESULT_DATE in verdictView.
-    const agree = st ? st.code === x.code && eq(st.value, x.value) && (x.code !== 0 || st.kind === x.kind) : null;
-    return h("p", {}, `query ${k}: `, x.code === 0 ? [h("mark", {}, ascii(x.value)), ` (${TW[x.kind] || "kind " + x.kind})`] : h("span", { class: "warn" }, codeWords(x.code, L.L)), " ",
-      x.code === 0 ? (findAll(body, x.value).length ? yes(true, `at body byte ${findAll(body, x.value).join(", ")}`) : yes(false, "not verbatim in the body")) : "",
-      st ? [" ", yes(agree, agree ? "is what the request account stores" : `differs from the request account's: ${st.code ? codeWords(st.code, L.L) : ascii(st.value)}`)] : "");
+  const walk = ctx.X && !o.opened.verdict && qbytes.length ? ctx.X.responses(qbytes, o.requests, o.opened.plaintext) : null;
+  const outcome = chainOutcome(o.opened, walk, { requests: o.requests, over: o.over, shape: o.shape }, L.L);
+  box.append(limitView(o, r));
+  box.append(verdictView(outcome, r, walk, qbytes.length));
+  // Each response read whole stands on its own (account::response) when the request concluded
+  // FULFILLED, UNANSWERED or NO_ANSWER and every query matched it.
+  const concludes = outcome && ["FULFILLED", "UNANSWERED", "NO_ANSWER"].includes(outcome.state);
+  const stored = r ? L.responses(r, o.request, resultsData) : null;
+  const whole = walk ? walk.messages.filter((m) => m.whole) : [];
+  const rows = whole.map((m) => {
+    const st = stored?.[m.i] || null;
+    const stands = concludes && m.code === 0;
+    const cells = m.values.map((x, k) => {
+      const sv = st?.read && st.values ? st.values[k] : null;
+      // The code, the value's bytes and its kind (a number and a string can share bytes).
+      const agree = sv ? sv.code === x.code && eq(sv.value, x.value) && (x.code !== 0 || sv.kind === x.kind) : null;
+      return h("td", { class: "wrap" }, x.code === 0 ? [stands ? h("mark", {}, ascii(x.value)) : ascii(x.value), ` (${TW[x.kind] || "kind " + x.kind})`] : h("span", { class: "warn" }, codeWords(x.code, L.L)),
+        agree === null ? "" : [" ", yes(agree, agree ? "as stored" : `stored: ${sv.code ? codeWords(sv.code, L.L) : ascii(sv.value)}`)]);
+    });
+    const entryAgree = st ? st.read && st.entry.code === m.code && st.entry.query === m.query && BigInt(st.entry.date) === m.date : null;
+    return h("tr", {}, h("td", {}, m.i), h("td", {}, m.status || "—"), h("td", {}, m.date ? when(Number(m.date)) : "—"), ...cells,
+      h("td", {}, stands ? yes(true, "stands") : h("span", { class: "dim" }, m.code ? `query ${m.query} did not match` : "no outcome lets it stand"),
+        entryAgree === null ? "" : [" · ", yes(entryAgree, entryAgree ? "its entry is the account's" : "its entry differs from the account's")]));
   });
-  const valueMarks = (valuesStand ? ran : []).filter(({ x }) => x.code === 0).flatMap(({ k, x }) => findAll(body, x.value).map((at) => ({ at, len: x.value.length, k })));
+  const valueMarks = whole.filter((m) => concludes && m.code === 0).flatMap((m) => m.values.flatMap((x, k) => findAll(body, x.value).map((at) => ({ at, len: x.value.length, k: list ? `${m.i}.${k}` : k }))));
   const keptMarks = kept.flatMap((x) => findAll(body, enc.encode(x.rd.checksum)).map((at) => ({ at, len: x.rd.checksum.length, k: "sentry" })));
   const marks = [...valueMarks, ...keptMarks];
   const keptView = kept.length ? h("div", {}, h("p", {}, "The registry sentry recorded from this response:"), kept.map((x) => h("p", {}, x.where, ": checksum ", h("mark", { class: "hash" }, x.rd.checksum), " ",
     findAll(body, enc.encode(x.rd.checksum)).length ? yes(true, "found in the decrypted body") : yes(false, "not in the decrypted body"), x.rd.yanked ? " · yanked" : "", " · ", link("sentry", "the sentry")))) : null;
-  const chainSide = h("div", {}, h("h3", {}, "The value"),
-    valuesStand ? [h("p", { class: "dim" }, "The program's own extractor (pqtlsn-sol-extract, built to wasm), run here on the decrypted response:"), ranView]
+  const chainSide = h("div", {}, h("h3", {}, list ? `The values, response by response (${whole.length} of ${o.requests} read whole)` : "The value"),
+    walk ? [h("p", { class: "dim" }, "The program's own splitter and extractor (pqtlsn-sol-extract, built to wasm), run here on the decrypted responses:"),
+      rows.length ? table(["response", "status", "server's Date", ...qbytes.map((_, k) => `query ${k}`), ""], rows) : h("p", { class: "dim" }, "No response was read to its end.")]
       : h("p", { class: outcome ? "bad" : "dim" }, outcome ? "The program concludes that these records carry no answer, so no value stands, and none is shown as one." : !ctx.X ? "The extractor module did not load, so the queries are not run here." : "The queries this request asked are not in these layouts, so they are not run here."),
-    r ? null : h("p", { class: "dim" }, "The request account is closed, so the result the program stored is gone with it", ran.length ? "; the value above is the same code run on the same bytes." : "."),
+    r ? null : h("p", { class: "dim" }, "The request account is closed, so the results the program stored are gone with it", walk ? "; the values above are the same code run on the same bytes." : "."),
     keptView,
     trustLine(seatAddr, listed));
-  const serverSide = h("div", {}, h("h3", {}, "The server's bytes, decrypted here"), h("pre", {}, http.status || "", "\n", http.headers.map(([k, v]) => `${k}: ${v}`).join("\n")),
-    h("div", { class: "dim" }, `body (${body.length} bytes${http.decoded !== http.body ? ", de-chunked" : ""}):`), h("pre", {}, highlight(body, marks)));
+  const serverSide = h("div", {}, h("h3", {}, "The server's bytes, decrypted here"),
+    list ? null : h("pre", {}, http.status || "", "\n", http.headers.map(([k, v]) => `${k}: ${v}`).join("\n")),
+    h("div", { class: "dim" }, list ? `the stream of responses (${body.length} bytes of application data):` : `body (${body.length} bytes${http.decoded !== http.body ? ", de-chunked" : ""}):`), h("pre", {}, highlight(body, marks)));
   box.append(h("div", { class: "side" }, chainSide, serverSide));
   return box;
 }
 
+/** The response limits the request declared and whether the committed records cross them (the
+ *  request's OVER, which Commit computed from the records; recomputed here from them). */
+function limitView(o, r) {
+  const C = ctx.L.L.request_consts;
+  const [recs, bytes] = o.limits;
+  const mine = o.crossing.over === "crossed";
+  return h("p", {}, `${o.requests} request${o.requests === 1 ? "" : "s"} in one TLS session; response limit ${limitWords(recs, C.LARGEST_RECORDS, "records")}, ${limitWords(bytes, C.MAX_BUFFER, "bytes")}: the ${o.nRecords} committed records `,
+    o.crossing.over === "past" ? h("span", { class: "bad" }, "run past the record that crosses a limit, which Commit refuses")
+      : mine ? `cross a limit at record ${o.crossing.at}, where the prover stopped reading` : "are within both",
+    r ? [" ", yes((r.head.OVER === 1) === mine, (r.head.OVER === 1) === mine ? "as the request's OVER says" : `but the request's OVER is ${r.head.OVER}`)] : "", ".");
+}
+
+/** A declared limit in words: 0 at CreateRequest, or the largest it is stored as, is "the largest". */
+function limitWords(n, largest, unit) {
+  return !n || n === largest ? `the largest (${largest} ${unit})` : `${n} ${unit}`;
+}
+
 /** The outcome this page reaches by the program's rules, beside the one the program recorded (while
  *  the account exists); a disagreement is shown loudly: one of the two is wrong. */
-function verdictView(outcome, r, nQueries) {
+function verdictView(outcome, r, walk, nQueries) {
   const L = ctx.L.L, S = L.states;
-  const words = (state, code, query) => {
+  const words = (state, code, query, response) => {
     const head = { STATE: S[state], RESULT_CODE: code, MODE: -1 };
-    return [stateWords(head, L), state === "NO_ANSWER" || state === "UNANSWERED" ? ` (${codeWords(code, L)}${state === "UNANSWERED" ? `, query ${query}` : ""})` : ""];
+    return [stateWords(head, L), state === "NO_ANSWER" || state === "UNANSWERED" ? ` (${codeWords(code, L)}${state === "UNANSWERED" ? `, response ${response}, query ${query}` : ""})` : ""];
   };
   const box = h("div", { class: "card" }, h("h3", {}, "The outcome"));
   if (!outcome) { box.append(h("p", { class: "dim" }, nQueries ? "Not reached here: the queries could not be run." : "Not reached here: the request's queries are not readable.")); return box; }
-  box.append(h("p", {}, "By the program's rules, run here: ", h("b", {}, words(outcome.state, outcome.code, outcome.query))));
+  box.append(h("p", {}, "By the program's rules, run here: ", h("b", {}, words(outcome.state, outcome.code, outcome.query, outcome.response)),
+    walk ? ` · ${walk.whole} response${walk.whole === 1 ? "" : "s"} read whole` : ""));
   const concluded = r && [S.FULFILLED, S.UNANSWERED, S.NO_ANSWER, S.FAULTED].includes(r.head.STATE);
   if (concluded) {
-    const name = Object.keys(S).find((k) => S[k] === r.head.STATE);
+    const H = r.head;
+    const name = Object.keys(S).find((k) => S[k] === H.STATE);
     const dated = name === "FULFILLED" || name === "UNANSWERED";
-    const same = name === outcome.state && r.head.RESULT_CODE === outcome.code && (name !== "UNANSWERED" || r.head.RESULT_QUERY === outcome.query)
-      && (!dated || BigInt(r.head.RESULT_DATE) === BigInt(outcome.date));
+    const same = name === outcome.state && H.RESULT_CODE === outcome.code && (name !== "UNANSWERED" || (H.RESULT_QUERY === outcome.query && H.RESULT_RESPONSE === outcome.response))
+      && (!dated || BigInt(H.RESULT_DATE) === BigInt(outcome.date)) && (!walk || name === "FAULTED" || H.RESPONSES === Math.min(walk.whole, H.N_REQUESTS));
     box.append(same ? h("p", {}, yes(true, "is what the program recorded on-chain"))
-      : h("p", { class: "bad" }, "✗ DISAGREES with what the program recorded on-chain: ", h("b", {}, words(name, r.head.RESULT_CODE, r.head.RESULT_QUERY)),
-        dated ? ` (server's Date ${when(Number(r.head.RESULT_DATE))}; here ${when(Number(outcome.date))})` : "",
+      : h("p", { class: "bad" }, "✗ DISAGREES with what the program recorded on-chain: ", h("b", {}, words(name, H.RESULT_CODE, H.RESULT_QUERY, H.RESULT_RESPONSE)),
+        dated ? ` (server's Date ${when(Number(H.RESULT_DATE))}; here ${when(Number(outcome.date))})` : "", walk ? `, ${H.RESPONSES} responses read whole (here ${walk.whole})` : "",
         ". One of the two is wrong; the chain's is the one that settled. Please report this request."));
   } else if (r) box.append(h("p", { class: "dim" }, "Not opened on-chain yet: this is what the program's Open will conclude from these bytes."));
   else box.append(h("p", { class: "dim" }, "The request account is closed, so what the program recorded is gone with it; this is the program's rule run on the same bytes."));
@@ -675,7 +762,7 @@ async function viewSeat(out, addr, show, alive, before = null) {
   const acct = await ctx.rpc.account(addr);
   out.append(h("h2", {}, "Seat ", h("span", { class: "addr" }, addr)));
   let owner = null;
-  if (!acct) out.append(h("p", { class: "dim" }, "No account at this address."));
+  if (!acct) out.append(h("p", { class: "dim" }, "No account at this address: never created, or closed by its owner (CloseSeat closes the account; a request it served keeps the owner it pays, and the address never names a seat again)."));
   else {
     const k = L.kind(acct.data);
     if (k.kind === "seat") {
@@ -683,15 +770,12 @@ async function viewSeat(out, addr, show, alive, before = null) {
       owner = key(s.OWNER);
       out.append(kv([
         ["owner (paid its fees)", plainKey(s.OWNER)], ["Jorts key", h("span", { class: "hash" }, hex(s.PK_SEED), " ", hex(s.PK_ROOT))], ["epoch (rotations)", s.EPOCH],
-        ["expiry", expiryWords(s.EXPIRY)], ["endorsements committed", `${popcount(s.LEAVES)} of ${L.L.limits["jorts::LEAVES"]} one-time leaves of its current key (a leaf whose endorsement no prover committed is spent in the seat's journal only)`], ["genesis", plainKey(s.GENESIS)],
+        ["expiry", expiryWords(s.EXPIRY)], ["endorsements committed", `${popcount(s.LEAVES)} of ${(2 ** s.HEIGHT).toLocaleString("en-US")} one-time leaves of its current key (height ${s.HEIGHT}; the last is kept for a rotation; a leaf whose endorsement no prover committed is spent in the seat's journal only)`], ["genesis", plainKey(s.GENESIS)],
         ["link key", s.LINK_KEY ? [h("span", { class: "hash" }, hex(s.LINK_KEY)), h("span", { class: "dim" }, " (Keccak-256 of its ML-DSA-87 key: a prover talks to this seat only if the key in its hello hashes to this)")]
           : h("span", { class: "warn" }, `none: a seat of the layout before the link key (${k.magic}); the program still closes and pays it, but serves no new request with it`)],
         ["attested", !s.ATTESTED_UNTIL ? h("span", { class: "dim" }, "never: no attestation was registered for this seat")
           : [`its registration counts until ${when(s.ATTESTED_UNTIL)}`, h("span", { class: "dim" }, " (an attested seat keeps its key for good and is committed with only while a registration counts; a commitment taken in time is released after a lapse too; its record is the account [\"attest\", seat])")]],
       ]));
-    } else if (k.kind === "seat_closed") {
-      const s = L.seatClosed(acct.data);
-      out.append(h("p", {}, "Closed for good (tombstone ", k.magic, "). ", s.OWNER ? ["Owner: ", plainKey(s.OWNER)] : h("span", { class: "dim" }, "This tombstone predates the owner field.")));
     } else out.append(h("p", { class: "warn" }, `Layout ${k.magic}: not a seat these decoders read.`));
   }
   show();
@@ -740,10 +824,11 @@ async function viewSeat(out, addr, show, alive, before = null) {
 async function viewContradictions(out, show, alive) {
   const L = ctx.L;
   const C = L.L.request_consts;
-  // Groups by (server id, template digest, query bytes): the same question to the same server.
+  // Groups by (server id, template digest, response, query bytes): the same question to the same
+  // server (of a list, the template digest is the list's, and response i answers its request i).
   const groups = new Map();
   const add = (server, template, q, label, qdec, item) => {
-    const id = hex(server) + hex(template) + hex(q);
+    const id = `${hex(server)}${hex(template)}.${item.response}.${hex(q)}`;
     const g = groups.get(id) || { label, qdec, items: [] };
     if (!g.items.some((i) => i.address === item.address)) g.items.push(item);
     groups.set(id, g);
@@ -751,8 +836,9 @@ async function viewContradictions(out, show, alive) {
   const reqs = await requestAccounts();
   for (const { address, r } of reqs) {
     if (r.head.STATE !== L.L.states.FULFILLED) continue;
+    // Response 0's values are in the request account (a list's others in its results account).
     r.queryBytes.forEach((qb, k) => add(r.head.SERVER_ID, r.head.TEMPLATE, qb, ascii(r.url), r.queries[k],
-      { address, seat: key(r.head.SEAT), value: r.results[k]?.value || new Uint8Array(0), date: r.head.RESULT_DATE, k, from: "the request account" }));
+      { address, seat: key(r.head.SEAT), value: r.results[k]?.value || new Uint8Array(0), date: r.head.RESULT_DATE, k, response: 0, from: "the request account" }));
   }
   out.append(h("h2", {}, "Contradictions"), h("p", { class: "notice" },
     "Requests answered for the same server, template and query whose values differ. A difference may be honest (the value changed between the server's Dates) or a seat that lied; the chain cannot tell which, so each value is shown with the seat that vouched for it."));
@@ -760,7 +846,7 @@ async function viewContradictions(out, show, alive) {
   const render = (what) => {
     const bad = [...groups.values()].filter((g) => new Set(g.items.map((i) => hex(i.value))).size > 1);
     results.replaceChildren(h("p", { class: bad.length ? "warn" : "ok" }, `${bad.length} of ${groups.size} groups disagree (${what}).`),
-      ...bad.map((g) => h("div", { class: "card" }, h("p", {}, g.label, " · query ", g.items[0].k, ": ", queryWords(g.qdec)),
+      ...bad.map((g) => h("div", { class: "card" }, h("p", {}, g.label, " · response ", g.items[0].response, ", query ", g.items[0].k, ": ", queryWords(g.qdec)),
         table(["value", "server's Date", "seat (vouched for it)", "request", "read from"], g.items.map((i) => h("tr", {}, h("td", {}, h("b", {}, ascii(i.value))),
           h("td", {}, i.date ? when(Number(i.date)) : "—"), h("td", {}, addrLink("seat", i.seat)), h("td", {}, addrLink("request", i.address)), h("td", { class: "dim" }, i.from)))))));
   };
@@ -794,17 +880,17 @@ async function viewContradictions(out, show, alive) {
       const o = openFromLedger(g, L, { program: P(), request: req });
       const qbytes = g.create?.d?.queryBytes;
       if (o.stage !== "released" || o.error || o.opened.verdict || !qbytes) continue;
-      // Only values the program's own conclusion lets stand (tls.js chainOutcome).
-      const ran = qbytes.map((q, k) => ({ k, x: ctx.X.run(q, o.opened.plaintext) }));
-      const oc = chainOutcome(o.opened, ran, o.shape, L.L);
-      if (!oc || (oc.state !== "FULFILLED" && oc.state !== "UNANSWERED")) continue;
+      // Only responses the program's own conclusion lets stand (tls.js chainOutcome,
+      // account::response): read whole, every query matched, the request concluded with one.
+      const walk = ctx.X.responses(qbytes, o.requests, o.opened.plaintext);
+      const oc = chainOutcome(o.opened, walk, { requests: o.requests, over: o.over, shape: o.shape }, L.L);
+      if (!oc || !["FULFILLED", "UNANSWERED", "NO_ANSWER"].includes(oc.state)) continue;
       opened++;
       const seat = L.roles("COMMIT", g.commit.accounts).seat;
-      ran.forEach(({ k, x }) => {
-        const q = qbytes[k];
-        if (x.code === 0) add(o.statement.server_id, o.statement.template, q, ascii(g.create.d.url), g.create.d.queries[k],
-          { address: req, seat, value: x.value, date: x.dateUnix, k, from: "the ledger, extracted here" });
-      });
+      for (const m of walk.messages.filter((x) => x.whole && x.code === 0)) {
+        m.values.forEach((x, k) => add(o.statement.server_id, o.statement.template, qbytes[k], ascii(g.create.d.url), g.create.d.queries[k],
+          { address: req, seat, value: x.value, date: m.date, k, response: m.i, from: "the ledger, extracted here" }));
+      }
     }
     status("");
     if (alive()) render(`${reqs.length} open request accounts, and ${opened} of ${released.length} released requests opened from the ledger (the others' queries are not in these layouts, or their records carry no response)`);

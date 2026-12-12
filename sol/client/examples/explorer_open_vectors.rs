@@ -1,8 +1,13 @@
 //! Cases for the explorer's parity test (`explorer/test/open.test.mjs`): sealed buffers from
 //! `tests/open_concludes.rs`'s generator (whole responses, padding, tickets, KeyUpdates, alerts of
-//! any level and description, any content type, records under another key, random bytes), the
-//! secret, the request's response check, its queries, and what the program's `OpenState::open`
-//! concludes. The explorer must reach the same outcome from the same bytes.
+//! any level and description, any content type, records under another key, random bytes) and
+//! streams of several HTTP responses for a list of requests (whole, cut short, refused by the
+//! splitter, a 429 among them, bytes after the last), under either suite the program opens (an
+//! AES-128-GCM case never under the response check, which no such session runs), the secret, the request's response check,
+//! its count of requests, whether its records cross its limit (`OVER`), its queries, and what the
+//! program's `OpenState::open` concludes: the outcome, the responses read whole, and each one's
+//! entry and query results as the program passes them on. The explorer must reach the same from
+//! the same bytes.
 //!
 //!   cargo run -q -p pqtlsn-sol-client --example explorer_open_vectors > ../explorer/test/open-vectors.json
 
@@ -13,8 +18,18 @@ mod open_concludes;
 use pqtlsn_crypto::hex;
 use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER, TYPE_STRING};
-use pqtlsn_sol_program::open::{OpenState, Outcome, Progress, Readers};
+use pqtlsn_sol_client::canned::{self, Suite};
+use pqtlsn_sol_program::open::{OpenState, Outcome, Progress, Put, Readers};
 use pqtlsn_sol_wire::account::request::{CHECK_CLOSE, CHECK_TAGS};
+
+/// The suite of the `made`-th case of a kind: AES-128-GCM for half the unchecked ones.
+fn suite_of(made: usize) -> Suite {
+    if made % 6 == 3 {
+        Suite::Aes128GcmSha256
+    } else {
+        Suite::ChaCha20Poly1305Sha256
+    }
+}
 use pqtlsn_wire::records::tile;
 
 struct HostSha;
@@ -28,9 +43,64 @@ impl hkdf::Sha256 for HostSha {
     }
 }
 
-/// How many cases, and the largest buffer one may hold (the file stays small).
+/// How many cases of each kind, and the largest buffer one may hold (the file stays small).
 const CASES: usize = 160;
+const LIST_CASES: usize = 120;
 const MAX_BUFFER: usize = 2500;
+
+/// One HTTP response of a list's stream, by kind: answered, a 429, chunked, a value of another
+/// type, a 204, an interim 100 (the splitter refuses it) and a body delimited by the close (refused
+/// too).
+fn message(kind: u64) -> Vec<u8> {
+    let json = |status: &str, body: &str| {
+        format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nDate: Wed, 09 Dec 2026 12:00:0{} GMT\r\n\r\n{body}", body.len(), body.len() % 10)
+            .into_bytes()
+    };
+    match kind {
+        0 => json("200 OK", "{\"data\":{\"price\":42}}"),
+        1 => json("429 Too Many Requests", "{}"),
+        2 => b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"data\":{\r\nB\r\n\"price\":7}}\r\n0\r\n\r\n".to_vec(),
+        3 => json("200 OK", "{\"data\":\"x\"}"),
+        4 => b"HTTP/1.1 204 No Content\r\n\r\n".to_vec(),
+        5 => b"HTTP/1.1 100 Continue\r\n\r\n".to_vec(),
+        _ => b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"data\":{\"price\":1}}".to_vec(),
+    }
+}
+
+/// What the program concludes for `buf` (`n` records) under `secret`, and the entries and values
+/// it passed on for each response it read whole (the last write of each, as the accounts keep).
+#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
+fn open(secret: &[u8; 32], suite: Suite, buf: &[u8], n: u32, check: u8, qs: &[Query], requests: u32, over: bool) -> (Outcome, u32, Vec<serde_json::Value>) {
+    let (mut ext, mut spec) = (vec![Extractor::new(); qs.len()], vec![Extractor::new(); qs.len()]);
+    let mut x = Readers { queries: qs, ext: &mut ext, spec: &mut spec, requests };
+    let mut st = OpenState::read(&vec![0u8; core::mem::size_of::<OpenState>()]).unwrap();
+    assert!(st.reveal(&HostSha, &mut x, secret, suite as u8));
+    let mut entries: Vec<Option<(u32, u8, u64)>> = vec![None; requests as usize];
+    let mut values: Vec<Vec<(u32, u8, Vec<u8>)>> = vec![vec![(0, 0, Vec::new()); qs.len()]; requests as usize];
+    let outcome = loop {
+        let put = |p: Put<'_>| match p {
+            Put::Query { response, k, result } => values[response as usize][k] = (result.code, result.kind, result.value.to_vec()),
+            Put::Entry { response, code, query, date_unix } => entries[response as usize] = Some((code, query, date_unix)),
+        };
+        match st.open(&HostSha, &mut x, buf, n, u32::MAX, check, over, put) {
+            Ok(Progress::Done(o)) => break o,
+            Ok(Progress::More) => {}
+            Err(e) => panic!("open failed: {e:?}"),
+        }
+    };
+    let whole = st.responses();
+    let read = (0..whole as usize)
+        .map(|i| {
+            let (code, query, date) = entries[i].expect("a response read whole has its entry");
+            serde_json::json!({
+                "code": code, "query": query, "date": date.to_string(),
+                "values": values[i].iter().map(|(c, k, v)| serde_json::json!([c, k, hex(v)])).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    (outcome, whole, read)
+}
 
 fn main() {
     let queries = [
@@ -49,43 +119,76 @@ fn main() {
         s.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
     };
     let mut out = Vec::new();
-    let mut tried = 0;
-    while out.len() < CASES {
-        tried += 1;
-        assert!(tried < 100 * CASES, "the generator gives too few small buffers");
-        let sats: [u8; 32] = core::array::from_fn(|_| pick(256) as u8);
-        let buf: Vec<u8> = open_concludes::records(&mut gen, &sats).concat();
-        if buf.len() > MAX_BUFFER {
-            continue;
-        }
-        let n = tile(&buf).expect("a generated buffer tiles");
-        let secret = if pick(5) == 0 { core::array::from_fn(|_| pick(256) as u8) } else { sats };
-        let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][out.len() % 3];
-        let qs: Vec<Query> = (0..1 + pick(3) as usize).map(|k| queries[if k == 0 { 0 } else { pick(4) as usize }]).collect();
-        let (mut ext, mut spec) = (vec![Extractor::new(); qs.len()], vec![Extractor::new(); qs.len()]);
-        let mut x = Readers { queries: &qs, ext: &mut ext, spec: &mut spec };
-        let mut st = OpenState::read(&vec![0u8; core::mem::size_of::<OpenState>()]).unwrap();
-        st.reveal(&HostSha, &mut x, &secret);
-        let outcome = loop {
-            match st.open(&HostSha, &mut x, &buf, n, u32::MAX, check, |_, _| {}) {
-                Ok(Progress::Done(o)) => break o,
-                Ok(Progress::More) => {}
-                Err(e) => panic!("open failed: {e:?}"),
-            }
-        };
-        let (state, code, query) = match outcome {
-            Outcome::Fulfilled { .. } => ("FULFILLED", 0, None),
-            Outcome::Unanswered { code, query, .. } => ("UNANSWERED", code, Some(query)),
-            Outcome::NoAnswer(code) => ("NO_ANSWER", code, None),
-            Outcome::Faulted(code) => ("FAULTED", code, None),
+    let mut case = |secret: [u8; 32], suite: Suite, buf: &[u8], check: u8, qs: &[Query], requests: u32, over: bool| {
+        let n = tile(buf).expect("a generated buffer tiles");
+        let (outcome, whole, entries) = open(&secret, suite, buf, n, check, qs, requests, over);
+        let (state, code, query, response, date) = match outcome {
+            Outcome::Fulfilled { date_unix } => ("FULFILLED", 0, None, None, Some(date_unix.to_string())),
+            Outcome::Unanswered { code, query, response, date_unix, .. } => ("UNANSWERED", code, Some(query), Some(response), Some(date_unix.to_string())),
+            Outcome::NoAnswer(code) => ("NO_ANSWER", code, None, None, None),
+            Outcome::Faulted(code) => ("FAULTED", code, None, None, None),
         };
         out.push(serde_json::json!({
             "secret": hex(&secret),
-            "buffer": pqtlsn_crypto::base64(&buf),
+            "suite": suite as u8,
+            "buffer": pqtlsn_crypto::base64(buf),
             "check": check,
+            "requests": requests,
+            "over": over,
             "queries": qs.iter().map(|q| hex(&q.encode())).collect::<Vec<_>>(),
-            "outcome": { "state": state, "code": code, "query": query },
+            "outcome": { "state": state, "code": code, "query": query, "response": response, "date": date },
+            "responses": whole,
+            "entries": entries,
         }));
+    };
+    let mut tried = 0;
+    let mut made = 0;
+    while made < CASES {
+        tried += 1;
+        assert!(tried < 100 * CASES, "the generator gives too few small buffers");
+        let sats: [u8; 32] = core::array::from_fn(|_| pick(256) as u8);
+        let suite = suite_of(made);
+        let buf: Vec<u8> = open_concludes::records(&mut gen, &sats, suite).concat();
+        if buf.len() > MAX_BUFFER {
+            continue;
+        }
+        let secret = if pick(5) == 0 { core::array::from_fn(|_| pick(256) as u8) } else { sats };
+        let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][made % 3];
+        let qs: Vec<Query> = (0..1 + pick(3) as usize).map(|k| queries[if k == 0 { 0 } else { pick(4) as usize }]).collect();
+        // Mostly one request; a list or a crossed limit now and then.
+        let requests = if pick(4) == 0 { 2 + pick(2) as u32 } else { 1 };
+        case(secret, suite, &buf, check, &qs, requests, pick(6) == 0);
+        made += 1;
+    }
+    // Streams of several responses for lists of two to four requests.
+    let mut made = 0;
+    while made < LIST_CASES {
+        let sats: [u8; 32] = core::array::from_fn(|_| pick(256) as u8);
+        let requests = 2 + pick(3) as u32;
+        // Mostly answered responses, so that some lists are fulfilled.
+        let mut stream: Vec<u8> = (0..pick(u64::from(requests) + 2)).flat_map(|_| message(if pick(2) == 0 { 0 } else { pick(7) })).collect();
+        match pick(4) {
+            0 if !stream.is_empty() => stream.truncate(pick(stream.len() as u64) as usize),
+            1 => stream.extend_from_slice(b"HTTP/1.1 2"),
+            _ => {}
+        }
+        if stream.is_empty() {
+            stream.push(b'x');
+        }
+        let mut spec = canned::Spec::new(&stream);
+        spec.record_size = 1 + pick(300) as usize;
+        spec.padding = pick(8) as usize;
+        spec.tickets = pick(2) as usize;
+        spec.close_notify = pick(3) != 0;
+        spec.suite = suite_of(made);
+        let buf: Vec<u8> = canned::records(&spec, &sats).concat();
+        if buf.len() > MAX_BUFFER {
+            continue;
+        }
+        let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][made % 3];
+        let qs: Vec<Query> = (0..1 + pick(3) as usize).map(|k| queries[if k == 0 { 0 } else { pick(4) as usize }]).collect();
+        case(sats, spec.suite, &buf, check, &qs, requests, pick(4) == 0);
+        made += 1;
     }
     println!("{}", serde_json::to_string(&out).unwrap());
 }

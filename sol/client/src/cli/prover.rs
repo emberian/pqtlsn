@@ -25,17 +25,20 @@ pub enum Cmd {
     /// takes it, closes its buffers), then answers the best-paying open pool request it is willing
     /// and able to serve: a session with one of the request's seats that is not struck from it
     /// (the next tried if one refuses or stalls), its upload and its one `Commit` (with the bond,
-    /// under the check), the seat's release, the answer opened and settled. Another prover's
-    /// commitment landing first is a clean loss: its upload closed, nothing else moved. A
+    /// under the check), the seat's release, the answer opened and settled. A request it fails to
+    /// answer (no seat it lists can be reached, say) is a failed row, passed over for a minute, and
+    /// the round goes on with the next best (up to four tries a round); `--rounds` ends a run that
+    /// exits 1 if any entry failed. Another prover's commitment landing first is a clean loss: its
+    /// upload closed, nothing else moved. A
     /// commitment its seat does not release is reopened before the deadline (its bond back) and
     /// answered again through the next seat. One line per answer, loss and chore; `--json`, one
     /// object per line as it happens.
     ///
     /// What it serves is `[<profile>.prover]`: `min_fee`, `min_fee_checked`, `min_fee_per_kb` and
     /// `max_bond` (DREGG base units), `servers` (absent: any), `seats` (names in the profile;
-    /// absent: every seat it can reach), `poll_s`. Without that section: the stock floors (2,000
-    /// DREGG a session, 2,900 under the check, 330 a started KiB of template), a bond up to 1,500
-    /// DREGG, every seat. A listed seat the profile has no entry for is reached where its
+    /// absent: every seat it can reach), `poll_s`. Without that section: the stock floors (69
+    /// DREGG a session, 80 under the check, 4.2 a started KiB of template, and the batch and
+    /// response terms: `pqtlsn_sol_wire::fees`), a bond up to 364.14 DREGG, every seat. A listed seat the profile has no entry for is reached where its
     /// attestation record says it answers, if it is an attested seat (an application's keeper names
     /// a listed prover and lists TD seats nobody named): its link key is still the seat account's.
     /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file
@@ -71,6 +74,11 @@ pub struct RunArgs {
     /// not for a request this prover could commit itself (it would compete for it).
     #[command(flatten)]
     pub relay: super::relay::RelayFlags,
+    /// Answer only this request (base58; repeat for several), whatever else is open: a requester
+    /// proving its own pool request, a test serving its own. The chores for requests this key
+    /// committed are done whatever it names.
+    #[arg(long = "request", value_name = "ADDRESS")]
+    pub requests: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -261,12 +269,15 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
             ctx.name, ctx.name
         ));
     }
-    let pin = answer::prover_pin(&answer::prover_seed(&ctx, out)?);
+    let only = a.requests.iter().map(|r| crate::net::addr("--request", r)).collect::<Res<Vec<_>>>()?;
+    let seed = answer::prover_seed(&ctx, out)?;
+    let pin = answer::prover_pin(&seed);
     out.note(format!(
-        "prover {} (key pin {}) answers {} for at least {} DREGG ({} under the check, with a bond up to {} DREGG), plus {} DREGG a started KiB of template, through {}; paid into {}",
+        "prover {} (key pin {}) answers {}{} for at least {} DREGG ({} under the check, with a bond up to {} DREGG), plus {} DREGG a started KiB of template, through {}; paid into {}",
         b58(&me),
         pqtlsn_crypto::hex(&pin),
         cfg.servers.as_ref().map_or_else(|| "any server".to_string(), |s| s.join(", ")),
+        if only.is_empty() { String::new() } else { format!(" (request {} only)", only.iter().map(b58).collect::<Vec<_>>().join(", ")) },
         dregg(cfg.min_fee),
         dregg(cfg.min_fee.max(cfg.min_fee_checked)),
         dregg(cfg.max_bond),
@@ -274,6 +285,24 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
         names.iter().cloned().chain(direct.as_ref().map(|d| format!("tabs that dial {}", d.at))).collect::<Vec<_>>().join(", "),
         b58(&token),
     ));
+    let warm = warm_pool(&ctx, &cfg.warm, &seats, seed);
+    out.note(match &warm {
+        Some(w) => {
+            let s = w.settings();
+            format!(
+                "warm: {} session{} prepared ahead with each of {} ({}), each held up to {}, within {} MiB ({} MiB a session)",
+                s.sessions,
+                if s.sessions == 1 { "" } else { "s" },
+                w.seats().iter().map(|a| seats.get(a).map_or_else(|| b58(a), |(n, _)| n.clone())).collect::<Vec<_>>().join(", "),
+                s.classes.iter().map(crate::warm::Class::name).collect::<Vec<_>>().join("; "),
+                s.ttl.map_or_else(|| format!("the seat's limit less {} s", crate::warm::MARGIN.as_secs()), |t| format!("{} s", t.as_secs())),
+                s.max_mb,
+                s.classes.iter().map(crate::warm::Class::mib).max().unwrap_or(0),
+            )
+        }
+        None if cfg.warm.sessions == 0 => "warm: none ([prover.warm] sessions = 0): every session is prepared after its request".to_string(),
+        None => "warm: none (no seat it dials over tcp): every session is prepared after its request".to_string(),
+    });
     let _relay = super::relay::beside(&ctx, &a.relay, crate::relay::Conflicts { seats: Vec::new(), prover: Some(me) }, out)?;
     let keep = KeepArgs { rounds: a.keep.rounds, every_s: a.keep.every_s.or(Some(cfg.poll_s)) };
     let mut p = Prover {
@@ -288,8 +317,38 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
         skipped: HashMap::new(),
         attested: HashMap::new(),
         resumed: false,
+        only,
+        alternates: std::collections::VecDeque::new(),
+        answer_failed: false,
+        warm,
     };
     keeper::run(&mut p, &keep, out)
+}
+
+/// The pool `prover run` keeps by `[prover.warm]` (`w`): the authenticated engine's sessions (every
+/// pool request's), one class per count of requests, prepared under this prover's key (`seed`)
+/// with each seat of `seats` it dials over tcp; `None` with no session asked for or no such seat.
+fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (String, policy::SeatKind)>, seed: [u8; 32]) -> Option<crate::warm::Pool> {
+    let mut dialed: Vec<crate::warm::Seat> =
+        seats.iter().filter_map(|(a, (n, _))| Some(crate::warm::Seat { address: *a, tcp: ctx.profile.seats.get(n)?.tcp.clone()? })).collect();
+    dialed.sort_by(|a, b| a.address.cmp(&b.address));
+    if w.sessions == 0 || dialed.is_empty() {
+        return None;
+    }
+    let classes = w
+        .requests
+        .iter()
+        .map(|&requests| crate::warm::Class {
+            engine: pqtlsn_mpc::session::Engine::Authenticated,
+            group: w.group.group(),
+            suite: pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256,
+            requests,
+            max_request_len: w.max_request_len,
+        })
+        .collect();
+    let settings = crate::warm::Settings { sessions: w.sessions, ttl: (w.ttl_s > 0).then(|| Duration::from_secs(w.ttl_s)), max_mb: w.max_mb, classes };
+    let view: std::sync::Arc<dyn pqtlsn_sol_seat::chain::ChainView> = ctx.chain.clone();
+    Some(crate::warm::Pool::resident(view, seed, dialed, settings))
 }
 
 /// A request this prover tried: at which of its attempts ([`rq::ATTEMPT`]), its own failures,
@@ -314,6 +373,10 @@ impl Tried {
 /// A request it failed on is tried again after this long, at most [`MAX_ATTEMPTS`] times, and
 /// forgotten [`FORGET`] after the last try or at its deadline.
 const RETRY: Duration = Duration::from_secs(60);
+/// The most requests one round tries to answer: one it fails on gives way to the next best, so a
+/// request nobody can serve (its seat gone) does not cost the round its work, and the chores owed
+/// wait for at most this many failed attempts before the next round.
+const ANSWERS_A_ROUND: usize = 4;
 const MAX_ATTEMPTS: u32 = 3;
 const FORGET: Duration = Duration::from_secs(3600);
 /// Chores that failed this many times in a row are given up (and reported): an account the prover
@@ -340,6 +403,15 @@ struct Prover<'a> {
     /// listed: reached there, `answer::reach`, its link key pinned by the seat account).
     attested: HashMap<Address, bool>,
     resumed: bool,
+    /// `--request`: the only requests it answers (empty: any).
+    only: Vec<Address>,
+    /// This round's next choices after its best answer, best first: offered one at a time in place
+    /// of an answer that failed.
+    alternates: std::collections::VecDeque<Entry>,
+    /// The entry just worked was an answer, and it failed.
+    answer_failed: bool,
+    /// The sessions it keeps prepared with its seats (`[prover.warm]`).
+    warm: Option<crate::warm::Pool>,
 }
 
 /// The endpoint `prover run` keeps open for seats in browser tabs, and where its registration is
@@ -411,13 +483,13 @@ impl Direct {
 }
 
 /// The seat of the request whose account is `d` that a tab dialing this prover's endpoint is
-/// taken to be: with an endpoint (`direct`), a pool request that names this prover (`me`) and
+/// taken to be: with an endpoint (`direct`), a pool request that lists this prover (`me`) and
 /// lists no seat of `seats` (the profile's) is served through the first seat it lists, whose
 /// holder was told this prover's registration. The session runs only with the link whose far end
 /// proves that seat's link key.
 #[must_use]
 pub fn tab_seat(seats: &HashMap<Address, (String, policy::SeatKind)>, direct: bool, me: &Address, d: &[u8]) -> Option<Address> {
-    if !direct || key_at(d, rq::PROVER) != *me {
+    if !direct || !rq::provers(d).is_some_and(|p| p.contains(me)) {
         return None;
     }
     let listed = rq::seats(d)?;
@@ -499,11 +571,14 @@ pub fn servable(
         return Err(format!("{}, not open", rq::state_name(d[rq::STATE])));
     }
     let deadline = u64_at(d, rq::DEADLINE_SLOT);
-    if slot.saturating_add(answer::SESSION_SLOTS) >= deadline {
-        return Err(format!("within {} slots of its deadline {deadline}: no time for a session", answer::SESSION_SLOTS));
+    let need = answer::session_slots(d[rq::N_REQUESTS]);
+    if slot.saturating_add(need) >= deadline {
+        return Err(format!("within {need} slots of its deadline {deadline}: no time for a session"));
     }
-    if !rq::may_commit(d, me) {
-        return Err("names another prover".into());
+    match rq::commit_from(d, me) {
+        None => return Err("lists other provers".into()),
+        Some(from) if slot < from => return Err(format!("lists this prover after its first: its window passes at slot {from}")),
+        Some(_) => {}
     }
     // The least it takes, by the rule every party prices with: its session floor (the greater
     // one under the check) and each started KiB of the template.
@@ -525,7 +600,10 @@ pub fn servable(
         return Err(format!("server {} not served", u.host));
     }
     let template = template.ok_or("no template buffer holding the template it names")?;
-    pqtlsn_cli::notarize::Request::of_template(&u, template).map_err(|e| format!("its template: {e}"))?;
+    let list = pqtlsn_cli::notarize::Request::of_templates(&u, template).map_err(|e| format!("its template: {e}"))?;
+    if list.len() != usize::from(d[rq::N_REQUESTS]) {
+        return Err(format!("its template lists {} requests, not the {} it names", list.len(), d[rq::N_REQUESTS]));
+    }
     // The statement names the URL's host and the key the server presents; the program checks it
     // against SERVER_ID at Commit.
     let id = pqtlsn_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, u.host.as_bytes(), &key_at(d, rq::SPKI_SHA256));
@@ -577,6 +655,11 @@ impl Keeper for Prover<'_> {
     /// row of its own ([`Entry::Failed`]) and never hides the chores already found.
     fn wanted(&mut self, out: &Out) -> Res<Vec<Entry>> {
         let mut wanted = Vec::new();
+        if let Some(w) = &self.warm {
+            for e in w.events() {
+                out.note(e.line());
+            }
+        }
         if let Some(d) = &mut self.direct {
             if let Err(e) = d.refresh(out) {
                 wanted.push(Entry::Failed("registration".into(), e));
@@ -639,7 +722,9 @@ impl Keeper for Prover<'_> {
                 0
             }
         };
-        let mut best: Option<(u64, Entry)> = None;
+        // Every request it would answer, with its fee: the best is this round's answer, the next
+        // ones its alternates.
+        let mut answers: Vec<(u64, Entry)> = Vec::new();
         let open = self.list(&[(rq::STATE, &[rq::OPEN]), (rq::MODE, &[rq::MODE_POOL])]).and_then(|listed| {
             // Each request's template buffer, read beside it.
             let buffers: Vec<Address> =
@@ -669,6 +754,9 @@ impl Keeper for Prover<'_> {
                     }
                 }
                 for (key, d, buffer) in listed {
+                    if !self.only.is_empty() && !self.only.contains(&key) {
+                        continue;
+                    }
                     let attempt = u32_at(&d, rq::ATTEMPT);
                     if self.tried.get(&key).is_some_and(|t| !t.again(attempt)) {
                         continue;
@@ -706,10 +794,8 @@ impl Keeper for Prover<'_> {
                     match r {
                         Ok((url, seats)) => {
                             let fee = u64_at(&d, rq::PROVER_FEE);
-                            if best.as_ref().is_none_or(|b| fee > b.0) {
-                                let template = template.map(<[u8]>::to_vec).unwrap_or_default();
-                                best = Some((fee, Entry::Answer { request: key, url, template, fee, attempt, seats }));
-                            }
+                            let template = template.map(<[u8]>::to_vec).unwrap_or_default();
+                            answers.push((fee, Entry::Answer { request: key, url, template, fee, attempt, seats }));
                         }
                         Err(why) => {
                             if self.skipped.insert(key, why.clone()).as_deref() != Some(why.as_str()) {
@@ -720,10 +806,21 @@ impl Keeper for Prover<'_> {
                 }
             }
         }
-        if let Some((_, e)) = best {
-            wanted.push(e);
-        }
+        // The best-paid first; of equal fees, the first listed.
+        answers.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut answers = answers.into_iter().map(|(_, e)| e).take(ANSWERS_A_ROUND);
+        wanted.extend(answers.next());
+        self.alternates = answers.collect();
+        self.answer_failed = false;
         Ok(wanted)
+    }
+
+    fn instead_of_failed(&mut self) -> Option<Entry> {
+        if std::mem::take(&mut self.answer_failed) {
+            self.alternates.pop_front()
+        } else {
+            None
+        }
     }
 
     fn label(&self, e: &Entry) -> String {
@@ -764,6 +861,8 @@ impl Keeper for Prover<'_> {
                 }
             }
             Entry::Answer { request, url, template, fee, attempt, seats } => {
+                // Until it is answered or lost, a failure here gives way to the round's next choice.
+                self.answer_failed = true;
                 let deadline = self.ctx.chain.account(&request)?.map_or(0, |a| u64_at(&a.data, rq::DEADLINE_SLOT));
                 let t = self.tried.entry(request).or_insert(Tried { attempt, failures: 0, next: Instant::now(), last: Instant::now(), deadline });
                 if t.attempt != attempt {
@@ -771,6 +870,7 @@ impl Keeper for Prover<'_> {
                 }
                 (t.last, t.next) = (Instant::now(), Instant::now() + RETRY);
                 let r = self.answer_one(&request, &url, &template, fee, seats, out);
+                self.answer_failed = r.is_err();
                 if let Some(t) = self.tried.get_mut(&request) {
                     // Answered or lost: the attempt is committed, not tried again (a reopened
                     // request is a later attempt). Failed: again after RETRY, a bounded number of
@@ -790,28 +890,33 @@ impl Prover<'_> {
     fn answer_one(&mut self, request: &Address, url: &str, template: &[u8], fee: u64, seats: Vec<Address>, out: &Out) -> Res<Value> {
         let ctx = self.ctx;
         let d = crate::finish::request(ctx, request)?;
-        let mut r = pqtlsn_cli::notarize::Request::of_template(&pqtlsn_cli::notarize::parse_https_url(url)?, template)?;
+        let mut list = pqtlsn_cli::notarize::Request::of_templates(&pqtlsn_cli::notarize::parse_https_url(url)?, template)?;
         // Resolved and checked once; every connection below dials these addresses.
-        r.url.pin = pqtlsn_cli::public::resolve_public(&r.url.host, r.url.port)?;
+        let pin = pqtlsn_cli::public::resolve_public(&list[0].url.host, list[0].url.port)?;
+        for r in &mut list {
+            r.url.pin.clone_from(&pin);
+        }
+        let server = &list[0].url;
         // The server presents the pinned key now, at the public addresses checked: otherwise the
         // session could never be committed.
         let pinned = key_at(&d, rq::SPKI_SHA256);
-        let presented = answer::server_key_at(&r.url, &answer::server_roots(ctx)?)?;
+        let presented = answer::server_key_at(server, &answer::server_roots(ctx)?)?;
         if presented != pinned {
             return Err(format!(
                 "{} presents the key {}, not the {} the request pins",
-                r.url.host,
+                server.host,
                 pqtlsn_crypto::hex(&presented),
                 pqtlsn_crypto::hex(&pinned)
             ));
         }
         let q = Question {
-            request: r,
+            requests: list,
             query: Vec::new(),
             seats,
             pool: None,
             seat_fee: None,
             deadline_slots: None,
+            limits: None,
             check: None,
             spki_sha256: Some(pinned),
             template: Some(key_at(&d, rq::TEMPLATE)),
@@ -822,7 +927,9 @@ impl Prover<'_> {
             ([s], Some(d)) if !self.seats.contains_key(s) && self.attested.get(s) != Some(&true) => Some(d.reach()),
             _ => None,
         };
-        let outcome = answer::attempt(ctx, request, &q, reach_by, pqtlsn_mpc::session::Engine::Authenticated, out);
+        // Its settlement and its buffer's close ride with its last `Open` when they fit.
+        let outcome =
+            answer::attempt(ctx, request, &q, reach_by, pqtlsn_mpc::session::Engine::Authenticated, Some(crate::finish::Finish::Prover), self.warm.as_ref(), out);
         self.mine.entry(*request).or_insert(0);
         match outcome? {
             answer::Outcome::Lost { by } => Ok(json!({
@@ -831,15 +938,17 @@ impl Prover<'_> {
                 "line": format!("lost: {} committed it first; this upload closed, nothing else moved", b58(&by)),
             })),
             answer::Outcome::Answered(ans) => {
-                // Paid now if the program takes the settlement (an opened answer concludes at once).
-                let settled = crate::finish::settle_as(ctx, &self.kp, request, false, out);
+                // Paid now if the program takes the settlement (an opened answer concludes at once),
+                // unless the last `Open` carried it.
+                let settled = if ans.finished { Ok(Vec::new()) } else { crate::finish::settle_as(ctx, &self.kp, request, false, out) };
                 let mut row = ans.json();
                 row["prover_fee"] = fee.into();
                 row["settled"] = settled.is_ok().into();
                 row["line"] = format!(
-                    "answered for {} DREGG through seat {}  {} {}  {}",
+                    "answered for {} DREGG through seat {}{}  {} {}  {}",
                     dregg(fee),
                     b58(&ans.seat),
+                    if ans.prepared { " (a session prepared ahead)" } else { "" },
                     ans.line(),
                     ans.state_name,
                     match &settled {
@@ -888,6 +997,10 @@ mod tests {
         // A pool request is authenticated-only (policy::Rule::PoolAnyEngine).
         d[rq::ENGINES] = rq::ENGINES_AUTHENTICATED_ONLY;
         d[rq::N_SEATS] = 1;
+        // One request, declaring the response a session's floor covers (`Asked::plain`).
+        d[rq::N_REQUESTS] = 1;
+        d[rq::MAX_RESPONSE_RECORDS..rq::MAX_RESPONSE_RECORDS + 2].copy_from_slice(&3u16.to_le_bytes());
+        d[rq::MAX_RESPONSE_BYTES..rq::MAX_RESPONSE_BYTES + 4].copy_from_slice(&(5u32 * 1024).to_le_bytes());
         d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].copy_from_slice(&1000u64.to_le_bytes());
         d[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&100u64.to_le_bytes());
         d[rq::SEATS..rq::SEATS + 32].copy_from_slice(&SEAT);
@@ -917,12 +1030,22 @@ mod tests {
         let mut cheap = ok.clone();
         cheap[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&99u64.to_le_bytes());
         assert!(servable(&c, &s, &me, &cheap, Some(&tpl), 10).unwrap_err().contains("below"));
-        let mut other = ok.clone();
-        other[rq::PROVER..rq::PROVER + 32].copy_from_slice(&[2; 32]);
-        assert!(servable(&c, &s, &me, &other, Some(&tpl), 10).unwrap_err().contains("another prover"));
-        let mut named = ok.clone();
-        named[rq::PROVER..rq::PROVER + 32].copy_from_slice(&me);
-        assert!(servable(&c, &s, &me, &named, Some(&tpl), 10).is_ok());
+        let listing = |provers: &[Address]| {
+            let mut d = ok.clone();
+            d[rq::N_PROVERS] = provers.len() as u8;
+            for (i, p) in provers.iter().enumerate() {
+                d[rq::PROVERS + 32 * i..rq::PROVERS + 32 * (i + 1)].copy_from_slice(p);
+            }
+            d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].copy_from_slice(&5_000u64.to_le_bytes());
+            d
+        };
+        assert!(servable(&c, &s, &me, &listing(&[[2; 32]]), Some(&tpl), 10).unwrap_err().contains("other provers"));
+        assert!(servable(&c, &s, &me, &listing(&[me]), Some(&tpl), 10).is_ok());
+        // Listed after another: passed over until the first's window has passed (opened at slot 0).
+        let fallback = listing(&[[2; 32], me]);
+        let edge = rq::PROVER_WINDOW_SLOTS;
+        assert!(servable(&c, &s, &me, &fallback, Some(&tpl), edge - 1).unwrap_err().contains(&format!("passes at slot {edge}")));
+        assert!(servable(&c, &s, &me, &fallback, Some(&tpl), edge).is_ok());
         // The template comes from its buffer, in the form this client sends: none (no buffer, or
         // one that does not check), one with a hole, or one for another host, is passed over; a
         // POST with headers and a body of kilobytes is served.
@@ -995,12 +1118,12 @@ mod tests {
         }
     }
 
-    /// With an endpoint tabs dial, a pool request that names this prover and lists no seat of the
+    /// With an endpoint tabs dial, a pool request that lists this prover and lists no seat of the
     /// profile is served through its first listed seat, a browser seat, which the table serves
-    /// under this prover's engine; one open to any prover, one naming another, or one listing a seat
+    /// under this prover's engine; one open to any prover, one listing others, or one listing a seat
     /// the profile reaches is not, and without the endpoint none is.
     #[test]
-    fn a_tab_seat_is_served_only_for_a_request_that_names_this_prover() {
+    fn a_tab_seat_is_served_only_for_a_request_that_lists_this_prover() {
         let (c, me) = (cfg(), [1; 32]);
         let url = "https://api.kraken.com/0/public/Time";
         let tpl = template(url);
@@ -1009,10 +1132,11 @@ mod tests {
         let tab = [9; 32];
         d[rq::SEATS..rq::SEATS + 32].copy_from_slice(&tab);
         assert_eq!(tab_seat(&none, true, &me, &d), None, "open to any prover: no tab dials an unnamed one");
-        d[rq::PROVER..rq::PROVER + 32].copy_from_slice(&me);
+        d[rq::N_PROVERS] = 1;
+        d[rq::PROVERS..rq::PROVERS + 32].copy_from_slice(&me);
         assert_eq!(tab_seat(&none, true, &me, &d), Some(tab));
         assert_eq!(tab_seat(&none, false, &me, &d), None, "no endpoint: nothing dials it");
-        assert_eq!(tab_seat(&none, true, &[2; 32], &d), None, "names another prover");
+        assert_eq!(tab_seat(&none, true, &[2; 32], &d), None, "lists another prover");
         let mut both = d.clone();
         both[rq::N_SEATS] = 2;
         both[rq::SEATS + 32..rq::SEATS + 64].copy_from_slice(&SEAT);
@@ -1029,7 +1153,7 @@ mod tests {
     fn a_profile_without_max_bond_bonds_by_default() {
         let p: profile::Prover = toml::from_str("min_fee = 5").unwrap();
         assert_eq!((p.min_fee, p.max_bond), (5, profile::Prover::default().max_bond));
-        let longest = Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, checked: true }).total;
+        let longest = Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, ..Asked::plain(true) }).total;
         assert!(p.max_bond >= longest + rq::builder_share(longest), "{longest}");
     }
 
@@ -1052,7 +1176,7 @@ mod tests {
         d[rq::CHECK] = rq::CHECK_TAGS;
         d[rq::TEMPLATE_LEN..rq::TEMPLATE_LEN + 2].copy_from_slice(&(tpl.len() as u16).to_le_bytes());
         let offer = |d: &mut Vec<u8>, template_len: usize| {
-            let (seat, prover) = answer::default_fees(&[profile::Seat::default().floors()], true, Asked { template_len, checked: true });
+            let (seat, prover) = answer::default_fees(&[profile::Seat::default().floors()], true, Asked { template_len, ..Asked::plain(true) });
             let (seat, prover) = (seat.total, prover.unwrap().total);
             d[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&prover.to_le_bytes());
             d[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&seat.to_le_bytes());

@@ -72,6 +72,13 @@ pub struct Commitment<'a> {
     pub bond: Option<Bond>,
 }
 
+/// The address of `seat`'s attestation record (`pqtlsn_sol_wire::attest::attestation`) under the
+/// base program `program`, whether or not it exists.
+#[must_use]
+pub fn attestation_address(program: &Address, seat: &Address) -> Address {
+    soltx::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, seat], program).expect("a bump among 256").0
+}
+
 impl Commitment<'_> {
     fn ix(&self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Instruction {
         Instruction { program: self.program, accounts, data }
@@ -117,9 +124,10 @@ impl Commitment<'_> {
         ]
     }
 
-    /// `Commit`: `[submitter s, request w, seat w, buffer w]` and, bonded, `[prover_token w,
-    /// escrow w, mint, token_program]`; the statement, the pad and salt and `Keccak-256` of the
-    /// records.
+    /// `Commit`: `[submitter s, request w, seat w, attestation, buffer w]` and, bonded,
+    /// `[prover_token w, escrow w, mint, token_program]`; the statement, the pad and salt and
+    /// `Keccak-256` of the records. `attestation` is the seat's record address
+    /// (`["attest", seat]`), which the program reads only for an attested seat.
     #[must_use]
     pub fn commit(&self) -> Instruction {
         let r = pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[self.records]);
@@ -130,6 +138,7 @@ impl Commitment<'_> {
             AccountMeta::readonly_signer(self.submitter),
             AccountMeta::writable(self.request),
             AccountMeta::writable(self.seat),
+            AccountMeta::readonly(attestation_address(&self.program, &self.seat)),
             AccountMeta::writable(self.buffer()),
         ];
         if let Some(b) = &self.bond {
@@ -231,7 +240,7 @@ pub struct TxCommitter {
     /// v1 transactions (SIMD-0385); legacy otherwise.
     pub v1: bool,
     /// Micro-lamports per compute unit every transaction offers (`SetComputeUnitPrice` in a legacy
-    /// one, [`soltx::V1Config::priced`] in a v1 one).
+    /// one, [`soltx::V1Config::priced_for`] in a v1 one), on the units [`upload_limit`] asks.
     pub priority: u64,
     pub timeout: Duration,
     /// The DREGG mint the program pins: a bonded request's bond is paid from the submitter's
@@ -239,15 +248,43 @@ pub struct TxCommitter {
     pub mint: Address,
 }
 
-/// Compute units a transaction carrying the `Commit` asks: the worst case measured (65,540 bytes
-/// of records hashed, the endorsement verified, the bond transferred: 104,412 CU in LiteSVM) with
-/// room for the writes beside it. Its priority fee is paid on this, not on the 1.4M others ask.
-pub const COMMIT_CU: u32 = 200_000;
+/// Compute units the `Commit` instruction is given: the worst case measured (65,540 bytes of
+/// records hashed, the endorsement's Jorts signature verified, the bond transferred: 104,883 CU
+/// in LiteSVM, `sol/program/tests/attribution.rs`), and a seventh more.
+pub const COMMIT_CU: u32 = 120_000;
+/// Compute units a `Write` is given: 1,055-1,505 measured for legacy writes, about 2,300 for
+/// the largest v1 one.
+pub const WRITE_CU: u32 = 3_000;
+/// Compute units a `CloseBuffer` is given: 2,152-2,163 measured.
+pub const CLOSE_BUFFER_CU: u32 = 3_000;
+/// Compute units a system program instruction (the buffer's funding and allocation) costs.
+pub const SYSTEM_CU: u32 = 150;
+
+/// The compute units one transaction of an upload asks ([`TxCommitter`], and its priority fee is
+/// paid on them): the sum of each instruction's budget above. A constant budget rather than a
+/// simulation: an upload's transactions are a closed set of four instructions whose cost hardly
+/// moves (the `Commit`'s Keccak grows with the records, its bound is the largest buffer), its
+/// waves go out in parallel against the seat's commit-by slot, where a simulation's round trip
+/// would come off the window. The client's LiteSVM tests send every upload at these limits
+/// (`sol/client/tests/e2e.rs`), so a program that outgrows one fails there. Any other
+/// instruction, which an upload never carries, is given the most a transaction may ask.
+#[must_use]
+pub fn upload_limit(program: &Address, ixs: &[Instruction]) -> u32 {
+    ixs.iter()
+        .map(|i| match (i.program == *program, i.data.first()) {
+            _ if i.program == soltx::SYSTEM => SYSTEM_CU,
+            (true, Some(&ix::WRITE)) => WRITE_CU,
+            (true, Some(&ix::COMMIT)) => COMMIT_CU,
+            (true, Some(&ix::CLOSE_BUFFER)) => CLOSE_BUFFER_CU,
+            _ => soltx::CU_MAX,
+        })
+        .fold(0u32, u32::saturating_add)
+        .min(soltx::CU_MAX)
+}
 
 impl TxCommitter {
     fn signed(&self, ixs: &[Instruction], blockhash: &[u8; 32]) -> soltx::TxResult<soltx::Signed> {
-        let program = self.chain.cluster.program_id;
-        let limit = if ixs.iter().any(|i| i.program == program && i.data.first() == Some(&ix::COMMIT)) { COMMIT_CU } else { soltx::CU_LIMIT };
+        let limit = upload_limit(&self.chain.cluster.program_id, ixs);
         if self.v1 {
             soltx::v1_with(ixs, &[&self.submitter], blockhash, &soltx::V1Config::priced_for(limit, self.priority))
         } else {
@@ -277,13 +314,16 @@ impl TxCommitter {
 pub const TOGETHER: usize = 8;
 
 /// Slots one wave of an upload takes before the next wave goes out: the blockhash read, the
-/// wave's landing and its finalization at the mainnet profile's `finalized` commitment
-/// ([`crate::chain::FINALITY_SLOTS`] after it lands), polled every half second.
-pub const WAVE_SLOTS: u64 = crate::chain::FINALITY_SLOTS + 8;
+/// wave's landing and its confirmation poll ([`pqtlsn_sol_wire::timing::WAVE_MS`]) and its
+/// finalization at the mainnet profile's `finalized` commitment
+/// ([`pqtlsn_sol_wire::timing::FINALITY_SLOTS`] after it lands): `FINALITY_SLOTS +
+/// lasting(WAVE_MS)`, 54.
+pub const WAVE_SLOTS: u64 = 54;
 
 /// Slots the last wave, the one carrying `Commit`, takes to land: only its landing counts against
-/// the commit-by slot. One [`soltx::RESEND_EVERY`] (8 s) at 400 ms a slot.
-pub const LAND_SLOTS: u64 = 20;
+/// the commit-by slot. One [`soltx::RESEND_EVERY`] ([`pqtlsn_sol_wire::timing::RESEND_MS`]) at the
+/// fastest slot: `lasting(RESEND_MS)`, 54.
+pub const LAND_SLOTS: u64 = 54;
 
 /// The waves the prover's upload of `records_len` bytes of response records goes out in, one after
 /// another: the stages [`upload`] plans for the largest legacy transactions [`TxCommitter`] sends
@@ -308,7 +348,7 @@ pub fn upload_waves(records_len: usize) -> u64 {
     };
     let fits = |ixs: &[Instruction]| {
         let mut all = ixs.to_vec();
-        all.extend(soltx::compute_budget(soltx::CU_LIMIT, 1));
+        all.extend(soltx::compute_budget(soltx::CU_MAX, 1));
         soltx::legacy(&all, &[&payer], &[0; 32]).is_ok()
     };
     upload(&c, true, u64::MAX, fits).iter().map(|stage| stage.len().div_ceil(TOGETHER) as u64).sum()
@@ -318,7 +358,8 @@ pub fn upload_waves(records_len: usize) -> u64 {
 /// `Commit`: every wave but the last landed and finalized ([`WAVE_SLOTS`]), the last landed
 /// ([`LAND_SLOTS`]), and that twice over, the margin under load (each wave sent again once). One
 /// small record goes in two legacy waves (the buffer's creation with the endorsement, then the
-/// records with `Commit`): 120 slots; the largest buffer (66,580 bytes, 11 waves): 840.
+/// records with `Commit`): 216 slots; the most a `Commit` takes (`MAX_COMMITTED`, 14 waves):
+/// 1,512.
 #[must_use]
 pub fn slots_for_upload(records_len: usize) -> u64 {
     2 * (upload_waves(records_len).saturating_sub(1) * WAVE_SLOTS + LAND_SLOTS)
@@ -447,6 +488,21 @@ mod tests {
     use super::*;
     use pqtlsn_wire::statement::SHARED_LEN as STATEMENT_LEN;
 
+    /// The seat's and the prover's slot counts are their wall-clock needs at the fastest slot
+    /// (`pqtlsn_sol_wire::timing`), and the needs named after this crate's own timers are those
+    /// timers: a constant or a timer moved without the other fails here.
+    #[test]
+    fn the_upload_and_commit_slot_counts_are_their_times_at_the_fastest_slot() {
+        use crate::chain::{commit_window, COMMIT_BASE};
+        use pqtlsn_sol_wire::timing::{lasting, ENDORSED_READS_MS, FINALITY_SLOTS, RELEASE_MS, RESEND_MS, WAVE_MS};
+        assert_eq!(COMMIT_BASE, FINALITY_SLOTS + lasting(ENDORSED_READS_MS));
+        assert_eq!(WAVE_SLOTS, FINALITY_SLOTS + lasting(WAVE_MS));
+        assert_eq!(LAND_SLOTS, lasting(RESEND_MS));
+        assert_eq!(soltx::RESEND_EVERY.as_millis(), u128::from(RESEND_MS));
+        assert_eq!(2 * soltx::SUBMIT_TIMEOUT.as_millis(), u128::from(RELEASE_MS), "the release window holds two of the seat's sends");
+        assert_eq!(commit_window(rq::MAX_COMMITTED as usize), rq::MAX_COMMIT_WINDOW_SLOTS);
+    }
+
     /// Audit #16: a v1 commitment offers the profile's priority fee as a legacy one does, priced
     /// as `pqtlsn-sol`'s own sends are.
     #[test]
@@ -460,32 +516,41 @@ mod tests {
             timeout: Duration::from_secs(1),
             mint: [8; 32],
         };
-        let ixs = [Instruction { program: [9; 32], accounts: vec![], data: vec![1] }];
+        let program = chain.cluster.program_id;
         let bh = [3; 32];
-        let priced = soltx::v1_with(&ixs, &[&c(0).submitter], &bh, &soltx::V1Config::priced(2_000)).unwrap();
-        assert_eq!(c(2_000).signed(&ixs, &bh).unwrap().bytes, priced.bytes);
-        assert_eq!(c(0).signed(&ixs, &bh).unwrap().bytes, soltx::v1(&ixs, &[&c(0).submitter], &bh).unwrap().bytes, "no fee: none offered");
-        assert_ne!(priced.bytes, soltx::v1(&ixs, &[&c(0).submitter], &bh).unwrap().bytes);
-        assert_eq!(soltx::V1Config::priced(2_000).priority_fee, Some((2_000 * u64::from(soltx::CU_LIMIT)).div_ceil(1_000_000)));
-        // A transaction carrying the program's `Commit` asks `COMMIT_CU`, and is priced on it, v1
-        // or legacy; one carrying another program's instruction with the same tag does not.
-        let commit = [Instruction { program: chain.cluster.program_id, accounts: vec![], data: vec![ix::COMMIT] }];
-        let want = soltx::v1_with(&commit, &[&c(0).submitter], &bh, &soltx::V1Config::priced_for(COMMIT_CU, 2_000)).unwrap();
-        assert_eq!(c(2_000).signed(&commit, &bh).unwrap().bytes, want.bytes);
-        assert_eq!(soltx::V1Config::priced_for(COMMIT_CU, 2_000).priority_fee, Some(400));
+        // The last write with the `Commit`: priced on the two budgets, v1 or legacy, and nothing
+        // offered without a fee.
+        let last = [
+            Instruction { program, accounts: vec![], data: vec![ix::WRITE, 0, 0, 0, 0, 7] },
+            Instruction { program, accounts: vec![], data: vec![ix::COMMIT] },
+        ];
+        assert_eq!(upload_limit(&program, &last), WRITE_CU + COMMIT_CU);
+        let want = soltx::v1_with(&last, &[&c(0).submitter], &bh, &soltx::V1Config::priced_for(WRITE_CU + COMMIT_CU, 2_000)).unwrap();
+        assert_eq!(c(2_000).signed(&last, &bh).unwrap().bytes, want.bytes);
+        assert_eq!(soltx::V1Config::priced_for(WRITE_CU + COMMIT_CU, 2_000).priority_fee, Some(246));
+        let unpriced = soltx::v1_with(&last, &[&c(0).submitter], &bh, &soltx::V1Config::priced_for(WRITE_CU + COMMIT_CU, 0)).unwrap();
+        assert_eq!(c(0).signed(&last, &bh).unwrap().bytes, unpriced.bytes, "no fee: none offered");
+        assert_ne!(want.bytes, unpriced.bytes);
         let legacy = TxCommitter { v1: false, ..c(2_000) };
-        let mut all = commit.to_vec();
-        all.extend(soltx::compute_budget(COMMIT_CU, 2_000));
-        assert_eq!(legacy.signed(&commit, &bh).unwrap().bytes, soltx::legacy(&all, &[&legacy.submitter], &bh).unwrap().bytes);
-        let elsewhere = [Instruction { program: [9; 32], ..commit[0].clone() }];
-        let mut all = elsewhere.to_vec();
-        all.extend(soltx::compute_budget(soltx::CU_LIMIT, 2_000));
-        assert_eq!(legacy.signed(&elsewhere, &bh).unwrap().bytes, soltx::legacy(&all, &[&legacy.submitter], &bh).unwrap().bytes);
+        let mut all = last.to_vec();
+        all.extend(soltx::compute_budget(WRITE_CU + COMMIT_CU, 2_000));
+        assert_eq!(legacy.signed(&last, &bh).unwrap().bytes, soltx::legacy(&all, &[&legacy.submitter], &bh).unwrap().bytes);
+        // The buffer's creation with the first write; another program's instruction with the
+        // `Commit`'s tag is not the program's `Commit`.
+        let create = [
+            Instruction { program: soltx::SYSTEM, accounts: vec![], data: vec![2] },
+            Instruction { program: soltx::SYSTEM, accounts: vec![], data: vec![9] },
+            last[0].clone(),
+        ];
+        assert_eq!(upload_limit(&program, &create), 2 * SYSTEM_CU + WRITE_CU);
+        let elsewhere = [Instruction { program: [9; 32], ..last[1].clone() }];
+        assert_eq!(upload_limit(&program, &elsewhere), soltx::CU_MAX);
     }
 
     /// Round 3: the window a seat signs grows with the records it endorses. A one-record response
-    /// is two waves and gets 168 slots (the round-2 flat window was 750); the largest buffer is 11
-    /// waves and gets the program's `MAX_COMMIT_WINDOW_SLOTS`, which its statement skew is sized
+    /// is two waves and gets 168 slots (the round-2 flat window was 750); the largest commitment (the
+    /// largest byte limit and the record that crosses it, `MAX_COMMITTED`) gets the program's
+    /// `MAX_COMMIT_WINDOW_SLOTS`, which its statement skew is sized
     /// from. The waves counted are those of the plan the prover's own sender makes for records of
     /// that size (legacy, priced, bonded, the buffer created first), so a change in what the
     /// sender puts in a transaction moves the window with it, and fails here until the program's
@@ -505,7 +570,7 @@ mod tests {
         let statement = [7u8; STATEMENT_LEN];
         let endorsement = [0xe0u8; pqtlsn_sol_wire::release::ENDORSEMENT_LEN];
         let mut last = 0;
-        for len in [22, 900, 1_500, 5_000, 20_000, 40_000, rq::MAX_BUFFER as usize] {
+        for len in [22, 900, 1_500, 5_000, 20_000, 40_000, rq::MAX_BUFFER as usize, rq::MAX_COMMITTED as usize] {
             let records = vec![0x5a; len];
             let c = Commitment {
                 program: [2; 32],
@@ -529,8 +594,8 @@ mod tests {
         // Legacy: the 908-byte endorsement and the `Commit` never fit one transaction beside the
         // buffer's creation, so even one small record is two waves.
         assert_eq!((upload_waves(22), commit_window(22)), (2, COMMIT_BASE + 2 * (WAVE_SLOTS + LAND_SLOTS)));
-        assert_eq!(commit_window(22), 168);
-        assert_eq!((upload_waves(rq::MAX_BUFFER as usize), commit_window(rq::MAX_BUFFER as usize)), (11, rq::MAX_COMMIT_WINDOW_SLOTS));
+        assert_eq!(commit_window(22), 291);
+        assert_eq!((upload_waves(rq::MAX_COMMITTED as usize), commit_window(rq::MAX_COMMITTED as usize)), (14, rq::MAX_COMMIT_WINDOW_SLOTS));
     }
 
     /// The writes of a plan, `(offset, length)`, in order, and whether every transaction fits.
@@ -581,7 +646,7 @@ mod tests {
                 if v1 {
                     soltx::v1(ixs, &[&kp], &[0; 32]).is_ok()
                 } else {
-                    let mut all = soltx::compute_budget(soltx::CU_LIMIT, 0).to_vec();
+                    let mut all = soltx::compute_budget(soltx::CU_MAX, 0).to_vec();
                     all.extend_from_slice(ixs);
                     soltx::legacy(&all, &[&kp], &[0; 32]).is_ok()
                 }

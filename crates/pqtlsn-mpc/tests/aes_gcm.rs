@@ -15,7 +15,7 @@ use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::notarize::decrypt_response;
 use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
-use pqtlsn_tls::request::{check_template, decode_template};
+use pqtlsn_tls::request::{check_templates, decode_template};
 
 const REQUEST: &[u8] =
     b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-aes-0123456789abcdefghijklmnopqrstuv\r\nConnection: close\r\n\r\n";
@@ -47,7 +47,7 @@ fn run(group: NamedGroup, suite: CipherSuite, mode: Mode, engine: Engine) {
     assert_eq!(holes, vec![bearer()]);
     assert!(template[bearer()].iter().all(|b| *b == 0));
     assert!(!n.request_template.windows(10).any(|w| w == &REQUEST[bearer()][..10]));
-    assert_eq!(check_template(&n.request_template, "notary.test").unwrap().1, n.statement.request_template);
+    assert_eq!(check_templates(&n.request_template, "notary.test").unwrap().2, n.statement.request_template);
     assert_eq!(n.statement.suite, suite);
     println!("{suite:?} {engine:?} {mode:?}\n{}", session.report());
 }

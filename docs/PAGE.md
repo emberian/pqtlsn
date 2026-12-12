@@ -196,7 +196,7 @@ The page opens a chain-ordered session on devnet unless the address names a rela
   (`RUNNING_A_SEAT.md`, "The release journal"): a tab closed before a session's release end (its
   commit-by slot plus 600 slots, about four minutes) releases it when the page is opened again in time;
   a commitment it does not release by then is, under the authenticated engine, logged against the
-  tab's seat, which is struck from that request when it reopens. "Close seat" closes it whenever its owner chooses: the account shrinks to a 40-byte tombstone (its magic and owner, so no seat is made at that address again) and the rest of its rent comes back; a request it serves afterwards is never released and expires, and releases made before still settle to the owner
+  tab's seat, which is struck from that request when it reopens. "Close seat" closes it whenever its owner chooses: the account closes and its whole rent comes back (no seat is made at that address again: its first key's record stays); a request it serves afterwards is never released and expires, and releases made before still settle to the owner each request recorded at `Commit`
   (`sol/program/src/process.rs`, `close_seat`). The seat's keys live in the tab's memory and are gone when it closes.
 - **Signing**: a wallet in the browser that speaks the Wallet Standard (`standard:connect`,
   `solana:signTransaction`; on devnet, set the wallet to devnet), or a throwaway key the tab makes,

@@ -1,10 +1,12 @@
-//! A complete TLS 1.3 `TLS_CHACHA20_POLY1305_SHA256` response under a chosen server application
-//! traffic secret, as a server would send it: optional `NewSessionTicket` records first, the HTTP
-//! response split into records of a chosen size, an optional `KeyUpdate`, an optional
-//! `close_notify`. Records are sealed with `pqtlsn-crypto`'s ChaCha20-Poly1305 and keyed with its
+//! A complete TLS 1.3 response under a chosen server application traffic secret and one of the
+//! suites the program opens (`TLS_CHACHA20_POLY1305_SHA256` unless a test says otherwise, or
+//! `TLS_AES_128_GCM_SHA256`), as a server would send it: optional `NewSessionTicket` records
+//! first, the HTTP response split into records of a chosen size, an optional `KeyUpdate`, an
+//! optional `close_notify`. Records are sealed with `pqtlsn-crypto`'s AEADs and keyed with its
 //! RFC 8446 key schedule, independently of the program's own code.
 
 use pqtlsn_crypto::{aead, kdf::HashAlg, keccak::Keccak256, tls13};
+pub use pqtlsn_wire::table::Suite;
 use pqtlsn_wire::digest;
 use pqtlsn_wire::records::buffer_commitment;
 use pqtlsn_wire::statement::{Core, Release, Shared, Statement, ENGINE_AUTHENTICATED};
@@ -23,24 +25,47 @@ pub struct Spec {
     /// Zero padding added to each response record's inner plaintext.
     pub padding: usize,
     pub close_notify: bool,
+    /// `Suite::ChaCha20Poly1305Sha256` or `Suite::Aes128GcmSha256`.
+    pub suite: Suite,
 }
 
 impl Spec {
     pub fn new(response: &[u8]) -> Self {
-        Self { response: response.to_vec(), record_size: 1 << 14, tickets: 0, key_update_after: None, padding: 0, close_notify: false }
+        Self {
+            response: response.to_vec(),
+            record_size: 1 << 14,
+            tickets: 0,
+            key_update_after: None,
+            padding: 0,
+            close_notify: false,
+            suite: Suite::ChaCha20Poly1305Sha256,
+        }
     }
 }
 
-/// A sealed record: `header || ciphertext || tag`.
+/// A record sealed under ChaCha20-Poly1305: `header || ciphertext || tag`.
 pub fn seal(secret: &[u8], seq: u64, content: &[u8], ctype: u8, padding: usize) -> Vec<u8> {
-    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, secret, 32);
+    seal_with(Suite::ChaCha20Poly1305Sha256, secret, seq, content, ctype, padding)
+}
+
+/// A record sealed under `suite` (a SHA-256 suite).
+///
+/// # Panics
+///
+/// Under `TLS_AES_256_GCM_SHA384`, which the program does not open.
+pub fn seal_with(suite: Suite, secret: &[u8], seq: u64, content: &[u8], ctype: u8, padding: usize) -> Vec<u8> {
+    let alg = match suite {
+        Suite::ChaCha20Poly1305Sha256 => aead::AeadAlg::ChaCha20Poly1305,
+        Suite::Aes128GcmSha256 => aead::AeadAlg::Aes128Gcm,
+        Suite::Aes256GcmSha384 => panic!("the program opens no SHA-384 suite"),
+    };
+    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, secret, alg.key_len());
     let mut inner = content.to_vec();
     inner.push(ctype);
     inner.extend(std::iter::repeat_n(0u8, padding));
     let header = tls13::record_aad(inner.len() + 16);
-    let key: [u8; 32] = key.try_into().expect("32-byte key");
     let mut rec = header.to_vec();
-    rec.extend(aead::chacha20_poly1305_seal(&key, &tls13::record_nonce(&iv, seq), &header, &inner));
+    rec.extend(aead::seal(alg, &key, &tls13::record_nonce(&iv, seq), &header, &inner));
     rec
 }
 
@@ -61,6 +86,7 @@ pub fn records(spec: &Spec, sats: &[u8; 32]) -> Vec<Vec<u8>> {
     let mut secret = sats.to_vec();
     let mut seq = 0u64;
     let mut out = Vec::new();
+    let seal = |secret: &[u8], seq, content: &[u8], ctype, padding| seal_with(spec.suite, secret, seq, content, ctype, padding);
     for t in 0..spec.tickets {
         out.push(seal(&secret, seq, &ticket(t as u8), 22, 0));
         seq += 1;

@@ -7,7 +7,7 @@ use crate::links::{connect_seat, DirectArgs, DirectEndpoints, PreparedSeat};
 use clap::ValueEnum;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::clear::ClearEngine;
-use pqtlsn_mpc::notarize::{notarize as mpc_notarize, Notarized, Timing};
+use pqtlsn_mpc::notarize::{notarize as mpc_notarize, Notarized, Request as MpcRequest, Timing};
 use pqtlsn_mpc::receipt::{Receipt, Verified};
 use pqtlsn_mpc::release::{DeferredProver, DeferredSeat};
 use pqtlsn_mpc::remote::SeatKey;
@@ -109,18 +109,24 @@ pub struct HttpsUrl {
 }
 
 impl HttpsUrl {
-    /// The request's Host value: the name, and the port when it is not 443 (RFC 9110 7.2). The
-    /// template a seat checks and the statement binds then names the port the requester meant;
-    /// nothing binds the port the prover dials (docs/DESIGN.md, "What a server's answer proves").
+    /// The request's Host value: the name (an IPv6 literal in brackets, RFC 3986 3.2.2), and the
+    /// port when it is not 443 (RFC 9110 7.2). The template a seat checks and the statement binds
+    /// then names the port the requester meant; nothing binds the port the prover dials
+    /// (docs/DESIGN.md, "What a server's answer proves").
     pub fn host_header(&self) -> String {
+        let name = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         if self.port == 443 {
-            self.host.clone()
+            name
         } else {
-            format!("{}:{}", self.host, self.port)
+            format!("{name}:{}", self.port)
         }
     }
 }
 
+/// An `https://` URL: the host (a name, an IPv4 literal, or an IPv6 literal in brackets, kept
+/// without them in the form `std::net::Ipv6Addr` prints, so one address has one spelling in the
+/// Host header, the server name and the template), the port (443 if none) and the path (`/` if
+/// none). No userinfo, fragment or IPv6 zone.
 pub fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
     let rest = url.strip_prefix("https://").ok_or("only https:// URLs are supported")?;
     if rest.contains('#') || rest.contains('@') {
@@ -133,11 +139,19 @@ pub fn parse_https_url(url: &str) -> Result<HttpsUrl, String> {
     if authority.is_empty() || authority.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
         return Err("invalid URL authority".into());
     }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err("IPv6 literals are not yet supported by this CLI".into());
-        }
-        (h.to_string(), p.parse::<u16>().map_err(|_| "invalid HTTPS port")?)
+    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p != 0).ok_or("invalid HTTPS port");
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (addr, after) = v6.split_once(']').ok_or("an IPv6 literal's bracket is not closed")?;
+        let addr = addr.parse::<std::net::Ipv6Addr>().map_err(|_| "not an IPv6 address in the brackets (a zone is not accepted)")?;
+        let port = match after {
+            "" => 443,
+            _ => port(after.strip_prefix(':').ok_or("invalid URL authority")?)?,
+        };
+        (addr.to_string(), port)
+    } else if authority.matches(':').count() > 1 {
+        return Err("an IPv6 literal goes in brackets: https://[2001:db8::1]/".into());
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), port(p)?)
     } else {
         (authority.to_string(), 443)
     };
@@ -162,6 +176,25 @@ pub fn header_arg(arg: &str) -> Result<String, String> {
         return Err(format!("--header @{path}: the file's line is not `Name: value`"));
     }
     Ok(line.to_string())
+}
+
+/// The URLs of a request list as given: each argument a URL, or `@FILE`, a file of them, one a
+/// line (blank lines and lines starting with `#` skipped). 1 to `MAX_REQUESTS` in all.
+pub fn url_list(args: &[String]) -> Result<Vec<String>, String> {
+    let mut urls = Vec::new();
+    for a in args {
+        match a.strip_prefix('@') {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("@{path}: {e}"))?;
+                urls.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string));
+            }
+            None => urls.push(a.clone()),
+        }
+    }
+    if urls.is_empty() || urls.len() > pqtlsn_tls::request::MAX_REQUESTS {
+        return Err(format!("{} URLs: a session sends 1 to {}", urls.len(), pqtlsn_tls::request::MAX_REQUESTS));
+    }
+    Ok(urls)
 }
 
 pub fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -225,6 +258,44 @@ impl Request {
         Ok((pqtlsn_tls::request::encode_template(&t, &private), request.len()))
     }
 
+    /// The requests of one session, in order: their encoded list of templates
+    /// (`pqtlsn_tls::request::encode_templates`, checked against the grammar the seats check, the
+    /// last request alone saying `Connection: close`), each request's template digest, and the
+    /// list's digest, which the statement signs and a request account names. All go to one server.
+    pub fn templates(list: &[Self]) -> Result<(Vec<u8>, Vec<[u8; 32]>, [u8; 32]), String> {
+        let requests = mpc_requests(list)?;
+        let redacted: Vec<MpcRequest> = requests.iter().map(MpcRequest::redacted).collect();
+        pqtlsn_tls::request::check_requests(&redacted, &list[0].url.host)
+            .map_err(|e| format!("the requests are outside the grammar the seats check: {e:?}"))?;
+        let digests: Vec<[u8; 32]> = requests.iter().map(MpcRequest::digest).collect();
+        let digest = pqtlsn_tls::request::requests_digest(&digests);
+        Ok((pqtlsn_tls::request::encode_templates(&requests), digests, digest))
+    }
+
+    /// The requests whose encoded list of templates is `encoded` ([`Self::templates`]), each sent
+    /// to `url`'s server as [`Self::of_template`] reads it: what a stranger sends for a list it did
+    /// not write.
+    pub fn of_templates(url: &HttpsUrl, encoded: &[u8]) -> Result<Vec<Self>, String> {
+        let list = pqtlsn_tls::request::decode_templates(encoded).map_err(|e| e.to_string())?;
+        let n = list.len();
+        // An earlier request of a list is this client's request without its last header line,
+        // `Connection: close` ([`keep_alive`]): read back with it.
+        let requests = list
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let text = if i + 1 == n { r.text.clone() } else { with_close(&r.text).ok_or("a template without an end of headers")? };
+                Self::of_template(url, &pqtlsn_tls::request::encode_template(&text, &r.private))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // The list as this client sends it: the same bytes, `Connection: close` on the last only.
+        match Self::templates(&requests) {
+            Ok((again, _, _)) if again == encoded => Ok(requests),
+            Ok(_) => Err(format!("the template list is not one this client sends to {} in the same bytes", url.host_header())),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The request whose encoded template is `encoded`, sent to `url`'s server: what a stranger
     /// sends for a request it did not write (a pool prover reads a template from the chain). The
     /// template must have no private bytes, its `Host` must be `url`'s, and the request built back
@@ -269,18 +340,60 @@ impl Request {
     }
 }
 
+/// The requests of one session as the driver sends them: each one's bytes and private ranges, in
+/// order. Refused unless there are 1 to `MAX_REQUESTS` and all go to one server (host, port and
+/// pinned addresses).
+pub fn mpc_requests(list: &[Request]) -> Result<Vec<MpcRequest>, String> {
+    let first = list.first().ok_or("no request")?;
+    if list.len() > pqtlsn_tls::request::MAX_REQUESTS {
+        return Err(format!("{} requests: a session sends at most {}", list.len(), pqtlsn_tls::request::MAX_REQUESTS));
+    }
+    if list.iter().any(|r| (&r.url.host, r.url.port, &r.url.pin) != (&first.url.host, first.url.port, &first.url.pin)) {
+        return Err(format!("the requests of one session go to one server, {}", first.url.host_header()));
+    }
+    // `Connection: close` on the last request only: the builder writes it on every request it
+    // makes, so the earlier ones are built without it.
+    let n = list.len();
+    list.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let (bytes, private) = r.bytes()?;
+            Ok(if i + 1 == n { MpcRequest::new(&bytes, &private) } else { keep_alive(&bytes, &private)? })
+        })
+        .collect()
+}
+
+/// `bytes` (a request this client built, ending its head with `Connection: close`) without that
+/// header line, its private ranges moved with the bytes after it: an earlier request of a list.
+fn keep_alive(bytes: &[u8], private: &[Range<usize>]) -> Result<MpcRequest, String> {
+    const LINE: &[u8] = b"Connection: close\r\n";
+    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").ok_or("a request without an end of headers")? + 2;
+    let at = bytes[..end].windows(LINE.len()).rposition(|w| w == LINE).ok_or("a request without `Connection: close`")?;
+    let text = [&bytes[..at], &bytes[at + LINE.len()..]].concat();
+    let moved = private.iter().map(|r| if r.start >= at + LINE.len() { r.start - LINE.len()..r.end - LINE.len() } else { r.clone() }).collect::<Vec<_>>();
+    Ok(MpcRequest::new(&text, &moved))
+}
+
+/// `text` with `Connection: close` as its last header line: [`keep_alive`] undone (a template with
+/// no private bytes).
+fn with_close(text: &[u8]) -> Option<Vec<u8>> {
+    let end = text.windows(4).position(|w| w == b"\r\n\r\n")? + 2;
+    Some([&text[..end], b"Connection: close\r\n", &text[end..]].concat())
+}
+
 /// One plain TLS client (the clear engine) through the notarization driver: `GET /` in `group`
 /// under `suite`.
 /// The certificate chain is checked under `roots` (none: the Mozilla roots), as the session's.
 pub fn clear_get(url: &HttpsUrl, group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> Result<Notarized, String> {
     let request = pqtlsn_tls::http::build_get_request(&url.host_header(), "/", &[]).map_err(|e| e.to_string())?;
-    clear_send(url, &request, group, suite, roots)
+    clear_send(url, &[MpcRequest::new(&request, &[])], group, suite, roots)
 }
 
-/// [`clear_get`] sending `request`, the bytes a session for it sends ([`Request::bytes`]): what
-/// the server answers that request with, read as a session reads it (until it closes or falls
-/// silent), so `response_close_notify` says whether its answer ends with `close_notify`.
-pub fn clear_send(url: &HttpsUrl, request: &[u8], group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> Result<Notarized, String> {
+/// [`clear_get`] sending `requests`, the ones a session for them sends ([`mpc_requests`]), one a
+/// `Timing::request_gap` on one connection as the session's driver sends them: what the server
+/// answers, read as a session reads it (until it closes or falls silent after the last request),
+/// so `response_close_notify` says whether its answer ends with `close_notify`.
+pub fn clear_send(url: &HttpsUrl, requests: &[MpcRequest], group: NamedGroup, suite: CipherSuite, roots: &[Vec<u8>]) -> Result<Notarized, String> {
     let host = &url.host;
     let mut policy = FlightPolicy::web(host, now_unix());
     if !roots.is_empty() {
@@ -288,7 +401,7 @@ pub fn clear_send(url: &HttpsUrl, request: &[u8], group: NamedGroup, suite: Ciph
     }
     let mut engine = ClearEngine::new(group, suite, policy);
     let mut stream = connect(url)?;
-    mpc_notarize(&mut engine, &mut stream, host, request, &[], Timing::default()).map_err(|e| e.to_string())
+    mpc_notarize(&mut engine, &mut stream, host, requests, Timing::default()).map_err(|e| e.to_string())
 }
 
 /// A connection to the URL's server: at its pinned addresses if it has them, else by name.
@@ -391,6 +504,7 @@ pub fn render(v: &Verified) -> serde_json::Value {
         "statement_kind": match st.kind() {
             pqtlsn_wire::statement::Kind::SharedRelayed => "shared handshake, relayed release",
             pqtlsn_wire::statement::Kind::SharedDeferred => "shared handshake, deferred release",
+            pqtlsn_wire::statement::Kind::SharedSealed => "shared handshake, sealed release",
             pqtlsn_wire::statement::Kind::Resumed => "partitioned resumption",
         },
         "engine": format!("{:?}", v.engine()),
@@ -433,15 +547,16 @@ pub fn render(v: &Verified) -> serde_json::Value {
             out["notary_position"] = "off-path: the notary carried no byte of the notarized connection; the session is private from it only if it also saw no copy of that connection's bytes".into();
         }
     }
-    out["request"] = serde_json::json!({
-        "method": v.request.method,
-        "target": v.request.target,
-        "as_checked": v.request.render(),
-        "template_digest": hex::encode(st.request_template),
-    });
+    out["requests"] = v
+        .requests
+        .iter()
+        .map(|r| serde_json::json!({ "method": r.method, "target": r.target, "as_checked": r.render() }))
+        .collect::<Vec<_>>()
+        .into();
+    out["template_digest"] = hex::encode(st.request_template).into();
     if let Some(p) = &v.response_plaintext {
         out["close_notify"] = v.close_notify.into();
-        out["http"] = v.http.map(|c| format!("{c:?}")).into();
+        out["http"] = v.http.as_ref().map(|each| each.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>()).into();
         out["response_bytes"] = p.len().into();
         out["response_head"] = String::from_utf8_lossy(&p[..p.len().min(200)]).into();
     }
@@ -530,6 +645,10 @@ pub struct Deferred {
     pub prover: Arc<dyn DeferredProver>,
     /// The response check the application demands.
     pub response_check: ResponseCheck,
+    /// The application's settings of the session's configuration from what it read (a chain
+    /// request's count of requests and response limits), made before the configuration is
+    /// checked.
+    pub configure: Option<Box<dyn Fn(&mut Config) + Send + Sync>>,
     /// The application's own refusal of the session's configuration, asked before anything is
     /// dialed (its message is the refusal's).
     pub policy: Option<Box<dyn Fn(&Config) -> Result<(), String> + Send + Sync>>,
@@ -788,36 +907,22 @@ fn mapped_or_relayed(
     Ok(Some((s, Box::new((eps, kept)))))
 }
 
-/// Notarize `request` with the seats `notary` names, under `o`: the receipt, verified.
-pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Outcome, String> {
-    // The resumption engine's privacy against the notary rests on where the notary stands (off the
-    // notarized connection's path, `NotaryPosition::OffPath`), which means nothing for a notary in
-    // this process: it holds the connection's every byte.
-    if o.engine == Engine::Resumption && matches!(notary, Notary::InProcess) {
-        return Err("the resumption engine needs a notary in another process (`pqtlsn notarize --notary`): its privacy rests on the notary standing off the notarized connection, which one in this process does not".into());
+/// The configuration a session of `requests` (to one server) runs under `o` in `group`, `suite` and
+/// `mode`: the requests' count and longest record, the request split, who holds the connection,
+/// the engine, and an application's deferred release with its settings applied; checked, and
+/// refused by the application's policy before anything is dialed.
+pub fn session_config(requests: &[Request], group: NamedGroup, suite: CipherSuite, mode: Mode, o: &Options) -> Result<Config, String> {
+    let list = mpc_requests(requests)?;
+    if o.prover_tail && list.len() > 1 {
+        return Err("a prover-held tail is for a session of one request".into());
     }
-    let url = &request.url;
-    let (group, suite) = match &notary {
-        // A prepared session made its key share for one group already.
-        Notary::Prepared(p) => (p.group, p.suite),
-        _ => choose_group(url, o.group, o.suite, &o.roots)?,
-    };
-    let (bytes, private) = request.bytes()?;
-    let mode = match &notary {
-        Notary::Quorum(r) => {
-            if r.seats.len() == 1 {
-                return Err("a roster of one seat: run it as --notary".into());
-            }
-            Mode::Quorum { seats: r.seats.len(), threshold: r.threshold }
-        }
-        _ => o.mode,
-    };
     let mut cfg = Config::new(group, suite, mode);
-    cfg.max_request_len = bytes.len();
+    cfg.max_request_len = list.iter().map(|r| r.text.len()).max().unwrap_or(0);
+    cfg.requests = u8::try_from(list.len()).map_err(|_| "too many requests")?;
     if o.prover_tail {
         cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: true };
         // The computation encrypts the head; the body (the last private range) is this prover's.
-        let tail = private.last().map_or(bytes.len(), |r| r.start);
+        let tail = list[0].private.last().map_or(list[0].text.len(), |r| r.start);
         cfg.max_request_len = (tail + 1).max(16);
     }
     if o.notary_holds_connection {
@@ -831,11 +936,135 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         cfg.context = d.context;
         cfg.response_check = d.response_check;
+        if let Some(configure) = &d.configure {
+            configure(&mut cfg);
+        }
     }
     cfg.check()?;
     if let Some(policy) = o.deferred.as_ref().and_then(|d| d.policy.as_ref()) {
         policy(&cfg)?;
     }
+    Ok(cfg)
+}
+
+/// The seat key a session under `o` runs with at the far end of its link: the one its application
+/// knows the seat by, or the one its operator pinned, or ([`SeatKey::AsPresented`]) whoever answers.
+fn seat_key(o: &Options) -> Result<SeatKey, String> {
+    match (o.deferred.as_ref().and_then(|d| d.seat_key), o.pin) {
+        (Some(_), Some(_)) => Err("the application names the seat's key: a pin is not taken beside it".into()),
+        (Some(k), None) => Ok(k),
+        (None, Some(pin)) => Ok(SeatKey::Sha3(pin)),
+        (None, None) => Ok(SeatKey::AsPresented),
+    }
+}
+
+/// This prover's policy for the server `host`, at its clock now, under `o`'s roots.
+fn server_policy(host: &str, o: &Options) -> FlightPolicy {
+    let mut policy = FlightPolicy::web(host.to_string(), now_unix());
+    if !o.roots.is_empty() {
+        policy.roots = pqtlsn_tls::webpki::Roots::Custom(o.roots.clone());
+    }
+    policy
+}
+
+/// Whether a session prepared under `had` ([`crate::links::prepare_with_seat`]) can be bound to a
+/// request whose session needs `want`: the same in everything its preparation made (group, suite,
+/// engine, count of requests, split, release order, who holds the connection), its preprocessing
+/// covering the request's longest record, and the relay ceiling of the request's limits within the
+/// one its hello booked. The context, the response check and the response limits are what the bind
+/// gives it.
+#[must_use]
+pub fn prepared_fits(had: &Config, want: &Config) -> bool {
+    if want.max_request_len > had.max_request_len || want.max_response_len > had.max_response_len {
+        return false;
+    }
+    let mut w = *want;
+    (w.bind, w.context, w.response_check, w.max_response_records, w.max_response_bytes) =
+        (had.bind, had.context, had.response_check, had.max_response_records, had.max_response_bytes);
+    (w.max_request_len, w.max_response_len) = (had.max_request_len, had.max_response_len);
+    pqtlsn_mpc::remote::encode_config(had) == pqtlsn_mpc::remote::encode_config(&w)
+}
+
+/// Bind the session `p` holds to the request `requests` asks under `o`, as [`notarize`] does with
+/// [`Notary::Prepared`] before its handshake; `notarize` then runs the bound session. A session
+/// that does not fit the request ([`prepared_fits`]) is left unbound; one whose bind the seat
+/// refused is over at both ends and is dropped from `p`. A caller with another way to its seat
+/// runs a cold session after either.
+pub fn bind_prepared(p: &PreparedSeat, requests: &[Request], o: &Options) -> Result<(), String> {
+    let cfg = session_config(requests, p.group, p.suite, o.mode, o)?;
+    let list = mpc_requests(requests)?;
+    let idle = o.deferred.as_ref().map_or_else(default_seat_idle, |d| d.seat_idle);
+    bind_held(p, &cfg, &list, server_policy(&requests[0].url.host, o), o.deferred.as_ref().map(|d| d.prover.clone()), seat_key(o)?, idle)
+}
+
+/// [`bind_prepared`] on the request's configuration `cfg` and list `list`; a session already bound
+/// to that context and list is left as it is.
+fn bind_held(
+    p: &PreparedSeat,
+    cfg: &Config,
+    list: &[MpcRequest],
+    policy: FlightPolicy,
+    deferred: Option<Arc<dyn DeferredProver>>,
+    seat_key: SeatKey,
+    idle: Duration,
+) -> Result<(), String> {
+    let mut held = p.session.lock().map_err(|_| "the prepared session's lock is poisoned")?;
+    let s = held.as_mut().ok_or("the prepared session was already used")?;
+    // Bound already (by `bind_prepared`): to this context, and the session itself encrypts no
+    // other list than the one its binding named.
+    if s.bound() {
+        return if s.config().context == cfg.context { Ok(()) } else { Err("the prepared session is bound to another request".into()) };
+    }
+    let template = pqtlsn_tls::request::list_digest(list);
+    // It is this request's session in everything but what the bind gives it.
+    if !prepared_fits(s.config(), cfg) {
+        return Err("the prepared session was made under another configuration than this request needs".into());
+    }
+    let binding = pqtlsn_mpc::session::Binding {
+        context: cfg.context,
+        template,
+        release: cfg.release,
+        response_check: cfg.response_check,
+        max_response_records: cfg.max_response_records,
+        max_response_bytes: cfg.max_response_bytes,
+        server_name: policy.server_name.clone(),
+    };
+    if let Err(e) = pqtlsn_mpc::remote::bind_prover(s, &binding, policy, deferred, seat_key) {
+        // Refused by the seat (or before anything was sent, by this prover's own checks): the
+        // session is over either way.
+        held.take();
+        return Err(e.to_string());
+    }
+    s.parties[0].party.net.set_idle(Some(idle));
+    Ok(())
+}
+
+/// Notarize `requests` (1 to `MAX_REQUESTS`, to one server, sent in order on one connection)
+/// with the seats `notary` names, under `o`: the receipt, verified.
+pub fn notarize(requests: &[Request], notary: Notary<'_>, o: &Options) -> Result<Outcome, String> {
+    // The resumption engine's privacy against the notary rests on where the notary stands (off the
+    // notarized connection's path, `NotaryPosition::OffPath`), which means nothing for a notary in
+    // this process: it holds the connection's every byte.
+    if o.engine == Engine::Resumption && matches!(notary, Notary::InProcess) {
+        return Err("the resumption engine needs a notary in another process (`pqtlsn notarize --notary`): its privacy rests on the notary standing off the notarized connection, which one in this process does not".into());
+    }
+    let list = mpc_requests(requests)?;
+    let url = &requests[0].url;
+    let (group, suite) = match &notary {
+        // A prepared session made its key share for one group already.
+        Notary::Prepared(p) => (p.group, p.suite),
+        _ => choose_group(url, o.group, o.suite, &o.roots)?,
+    };
+    let mode = match &notary {
+        Notary::Quorum(r) => {
+            if r.seats.len() == 1 {
+                return Err("a roster of one seat: run it as --notary".into());
+            }
+            Mode::Quorum { seats: r.seats.len(), threshold: r.threshold }
+        }
+        _ => o.mode,
+    };
+    let cfg = session_config(requests, group, suite, mode, o)?;
     // And the way this session reaches its seat (`pqtlsn_wire::table::carried`): a seat in a
     // browser tab dials this prover or reaches it through a relay, and such a link carries a
     // session's one seat, which does not hold the server connection; a daemon is reached over TCP
@@ -856,30 +1085,16 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
         notary,
         Notary::Tcp(_) | Notary::Direct(_) | Notary::Listening(..) | Notary::Relay(_) | Notary::Fallback { .. } | Notary::Prepared(_)
     );
-    let seat_key = match (o.deferred.as_ref().and_then(|d| d.seat_key), o.pin) {
-        (Some(_), Some(_)) => return Err("the application names the seat's key: a pin is not taken beside it".into()),
-        (Some(k), None) => k,
-        (None, Some(pin)) => SeatKey::Sha3(pin),
-        (None, None) => {
-            if remote {
-                eprintln!(
-                    "note: no --pin given; this session runs with whoever answers{}, who then holds the notary's share of it",
-                    if matches!(notary, Notary::Relay(_) | Notary::Fallback { .. }) {
-                        " with the fragment's ticket, the relay included"
-                    } else {
-                        " at the notary's address"
-                    }
-                );
-            }
-            SeatKey::AsPresented
-        }
-    };
+    let seat_key = seat_key(o)?;
+    if remote && seat_key == SeatKey::AsPresented {
+        eprintln!(
+            "note: no --pin given; this session runs with whoever answers{}, who then holds the notary's share of it",
+            if matches!(notary, Notary::Relay(_) | Notary::Fallback { .. }) { " with the fragment's ticket, the relay included" } else { " at the notary's address" }
+        );
+    }
     let idle = o.deferred.as_ref().map_or_else(default_seat_idle, |d| d.seat_idle);
     let started = std::time::Instant::now();
-    let mut policy = FlightPolicy::web(url.host.clone(), now_unix());
-    if !o.roots.is_empty() {
-        policy.roots = pqtlsn_tls::webpki::Roots::Custom(o.roots.clone());
-    }
+    let policy = server_policy(&url.host, o);
     let mut in_process_relay = None;
     let mut _direct_endpoint = None;
     let deferred = o.deferred.as_ref().map(|d| d.prover.clone());
@@ -940,34 +1155,15 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
             s
         }
         Notary::Prepared(p) => {
-            let mut s = p.session.lock().ok().and_then(|mut s| s.take()).ok_or("the prepared session was already used")?;
-            // It is this request's session in everything but what the bind gives it.
-            let had = *s.config();
-            let mut want = cfg;
-            (want.bind, want.context, want.response_check) = (had.bind, had.context, had.response_check);
-            want.max_request_len = had.max_request_len.max(cfg.max_request_len);
-            if pqtlsn_mpc::remote::encode_config(&had) != pqtlsn_mpc::remote::encode_config(&want) {
-                return Err("the prepared session was made under another configuration than this request needs".into());
-            }
-            let template =
-                pqtlsn_tls::request::template_digest(&pqtlsn_tls::request::encode_template(&pqtlsn_tls::request::redact(&bytes, &private), &private));
-            let binding = pqtlsn_mpc::session::Binding {
-                context: cfg.context,
-                template,
-                release: cfg.release,
-                response_check: cfg.response_check,
-                server_name: url.host.clone(),
-            };
-            pqtlsn_mpc::remote::bind_prover(&mut s, &binding, policy, deferred.clone(), seat_key).map_err(|e| e.to_string())?;
-            s.parties[0].party.net.set_idle(Some(idle));
-            s
+            bind_held(p, &cfg, &list, policy, deferred.clone(), seat_key, idle)?;
+            p.session.lock().ok().and_then(|mut s| s.take()).ok_or("the prepared session was already used")?
         }
     };
     let n = if o.engine == Engine::Resumption {
         // The notary's ticket connection, relayed from this address, then the resumed one.
         let mut ticket = connect(url)?;
         let mut open = || connect(url).map_err(std::io::Error::other);
-        pqtlsn_mpc::notarize_resumed(&mut session, &mut ticket, &mut open, &url.host, &bytes, &private, Timing::default())
+        pqtlsn_mpc::notarize_resumed(&mut session, &mut ticket, &mut open, &url.host, &list, Timing::default())
     } else {
         // The server connection opens once the key share exists: a server drops a connection
         // that stays silent through the MPC's key generation. Through the notary's relay if it
@@ -977,7 +1173,7 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
             Some(at) => std::net::TcpStream::connect(at).and_then(|s| s.set_read_timeout(Some(Duration::from_secs(30))).map(|()| s)),
             None => connect(url).map_err(std::io::Error::other),
         };
-        pqtlsn_mpc::notarize::notarize_connecting(&mut session, &mut open, &url.host, &bytes, &private, Timing::default())
+        pqtlsn_mpc::notarize::notarize_connecting(&mut session, &mut open, &url.host, &list, Timing::default())
     }
     .map_err(|e| format!("{e}\n{}", session.report()))?;
     let report = session.report();
@@ -993,6 +1189,36 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
 mod tests {
     use super::*;
     use pqtlsn_test_support as common;
+
+    /// A session prepared for no request (a zero context, no check, `BindAt::Message`) fits a
+    /// request whose session differs only in what the bind gives it and asks no more than its
+    /// hello booked; another count of requests, group, suite, engine or release order, a longer
+    /// record or a larger response ceiling does not fit.
+    #[test]
+    fn a_prepared_session_fits_only_a_request_its_preparation_covers() {
+        use pqtlsn_mpc::session::{response_ceiling, BindAt};
+        let mut had = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        (had.release, had.bind, had.max_request_len, had.max_response_len) =
+            (pqtlsn_wire::table::Release::Deferred, BindAt::Message, 1024, response_ceiling(256, 66_000));
+        let mut want = had;
+        (want.bind, want.context, want.response_check, want.max_request_len) = (BindAt::Hello, [7; 32], ResponseCheck::TagsAndClose, 120);
+        (want.max_response_records, want.max_response_bytes, want.max_response_len) = (5, 5 * 1024, response_ceiling(5, 5 * 1024));
+        assert!(prepared_fits(&had, &want));
+        let with = |f: &dyn Fn(&mut Config)| {
+            let mut w = want;
+            f(&mut w);
+            prepared_fits(&had, &w)
+        };
+        assert!(with(&|w| w.max_request_len = 1024), "a record as long as it covers");
+        assert!(!with(&|w| w.max_request_len = 1025), "a longer record");
+        assert!(!with(&|w| w.requests = 2), "another count of requests");
+        assert!(!with(&|w| w.group = NamedGroup::MlKem1024), "another group: its key share is made");
+        assert!(!with(&|w| w.suite = CipherSuite::Aes128GcmSha256), "another suite");
+        assert!(!with(&|w| w.engine = Engine::Asymmetric), "another engine");
+        assert!(!with(&|w| w.release = pqtlsn_wire::table::Release::Relayed), "another release order");
+        assert!(!with(&|w| w.max_response_len = had.max_response_len + 1), "a response ceiling beyond its hello's");
+        assert!(!with(&|w| w.wire_seat = Some(1)), "the seat holding the connection");
+    }
 
     /// A URL's port reaches the request (Host `name:port`, RFC 9110 7.2) and so its template; the
     /// default one does not. The seat's grammar accepts both under the bare name. The same bytes as
@@ -1012,6 +1238,29 @@ mod tests {
             );
             assert!(pqtlsn_tls::request::check_request(&req, &private, "api.example").is_ok(), "{url}");
         }
+    }
+
+    /// An IPv6 literal URL: bracketed in the URL and in the Host header, bare (in the one spelling
+    /// `Ipv6Addr` prints) as the host the seat names and the connection dials; refused unbracketed,
+    /// with a zone, or with a bad port. The seat's grammar accepts the request under that name.
+    #[test]
+    fn an_ipv6_literal_url_is_bracketed_in_the_host_header() {
+        for (url, host, port, header) in [
+            ("https://[2001:db8::1]/v1/x", "2001:db8::1", 443, "[2001:db8::1]"),
+            ("https://[2001:DB8:0:0::1]:8443/v1/x", "2001:db8::1", 8443, "[2001:db8::1]:8443"),
+            ("https://[::1]:443/v1/x", "::1", 443, "[::1]"),
+        ] {
+            let u = parse_https_url(url).unwrap();
+            assert_eq!((u.host.as_str(), u.port, u.path.as_str(), u.host_header()), (host, port, "/v1/x", header.to_string()), "{url}");
+            let (req, private) = Request::get(url).unwrap().bytes().unwrap();
+            assert!(String::from_utf8(req.clone()).unwrap().starts_with(&format!("GET /v1/x HTTP/1.1\r\nHost: {header}\r\n")), "{url}");
+            assert!(pqtlsn_tls::request::check_request(&req, &private, host).is_ok(), "{url}");
+        }
+        assert_eq!(parse_https_url("https://[::1]").unwrap().path, "/");
+        for bad in ["https://2001:db8::1/", "https://[2001:db8::1/", "https://[2001:db8::1]x/", "https://[fe80::1%25eth0]/", "https://[not:an:ip]/", "https://[::1]:0/", "https://[::1]:65536/", "https://[]/"] {
+            assert!(parse_https_url(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_https_url("https://127.0.0.1:8443/").unwrap().host_header(), "127.0.0.1:8443");
     }
 
     /// The group probe checks the server's chain under the session's roots: a server under a
@@ -1066,7 +1315,7 @@ mod tests {
             ..Request::get("https://api.example.com/v1/price?symbol=DREGG").unwrap()
         };
         let (encoded, _) = r.template().unwrap();
-        let (_, digest) = pqtlsn_tls::request::check_template(&encoded, "api.example.com").unwrap();
+        let (_, _, digest) = pqtlsn_tls::request::check_templates(&encoded, "api.example.com").unwrap();
         assert_eq!(digest, pqtlsn_tls::request::template_digest(&encoded));
         let (text, private) = pqtlsn_tls::request::decode_template(&encoded).unwrap();
         assert_eq!(private.len(), 1);
@@ -1078,6 +1327,31 @@ mod tests {
     /// A stranger sends exactly the template it read: a GET and a POST with headers come back as
     /// requests whose template is the one read; a template with a hole, for another host, or in a
     /// form this client never builds is refused.
+    /// A list of requests: only the last says `Connection: close`, the seats' grammar takes the
+    /// list, its digest is the list digest of its requests' templates, and a stranger reading the
+    /// encoded list back sends the same bytes. A list to two servers, of none or of 33 is refused.
+    #[test]
+    fn a_list_of_requests_closes_on_its_last_and_reads_back_in_its_own_bytes() {
+        let url = parse_https_url("https://api.example.com/").unwrap();
+        let get = |path: &str| Request::get(&format!("https://api.example.com{path}")).unwrap();
+        let list = [get("/a"), get("/b?x=1"), get("/c")];
+        let sent = mpc_requests(&list).unwrap();
+        let closes: Vec<bool> = sent.iter().map(|r| r.text.windows(17).any(|w| w == b"Connection: close")).collect();
+        assert_eq!(closes, [false, false, true]);
+        let (encoded, digests, digest) = Request::templates(&list).unwrap();
+        let (_, _, checked) = pqtlsn_tls::request::check_templates(&encoded, "api.example.com").unwrap();
+        assert_eq!((checked, digest), (pqtlsn_tls::request::requests_digest(&digests), pqtlsn_tls::request::list_digest(&sent)));
+        let back = Request::of_templates(&url, &encoded).unwrap();
+        assert_eq!(back.iter().map(|r| r.url.path.as_str()).collect::<Vec<_>>(), ["/a", "/b?x=1", "/c"]);
+        assert_eq!(Request::templates(&back).unwrap().0, encoded);
+        // One request is today's template.
+        assert_eq!(Request::templates(&list[..1]).unwrap().0, list[0].template().unwrap().0);
+        assert!(mpc_requests(&[get("/a"), Request::get("https://other.example.com/b").unwrap()]).is_err(), "two servers");
+        assert!(mpc_requests(&[]).is_err());
+        assert!(mpc_requests(&vec![get("/a"); 33]).is_err());
+        assert!(url_list(&[]).is_err() && url_list(&vec!["https://a.example/".to_string(); 32]).is_ok());
+    }
+
     #[test]
     fn a_template_read_from_the_chain_is_sent_in_its_own_bytes_or_refused() {
         let url = parse_https_url("https://api.example.com:8443/v1/price?symbol=DREGG").unwrap();
@@ -1130,7 +1404,7 @@ mod tests {
     #[test]
     fn resumption_in_process_is_refused() {
         let o = Options { engine: Engine::Resumption, group: GroupChoice::Pure, suite: SuiteChoice::Chacha20, ..Options::default() };
-        let e = notarize(&Request::get("https://unresolvable.invalid/").unwrap(), Notary::InProcess, &o).err().unwrap();
+        let e = notarize(&[Request::get("https://unresolvable.invalid/").unwrap()], Notary::InProcess, &o).err().unwrap();
         assert!(e.contains("another process"), "{e}");
     }
 }

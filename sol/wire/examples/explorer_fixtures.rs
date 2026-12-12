@@ -30,8 +30,10 @@ fn main() {
     let mut out: Vec<String> = Vec::new();
 
     // A seat.
-    let mut seat = vec![0u8; st::LEN];
+    // A browser tab's height: a bitmap of 128 bytes.
+    let mut seat = vec![0u8; st::len(10)];
     put(&mut seat, 0, &st::MAGIC);
+    seat[st::HEIGHT] = 10;
     put(&mut seat, st::OWNER, &[0x11; 32]);
     put(&mut seat, st::PK_SEED, &[0x22; 20]);
     put(&mut seat, st::PK_ROOT, &[0x33; 20]);
@@ -40,7 +42,7 @@ fn main() {
     put(&mut seat, st::EXPIRY, &123_456_789u64.to_le_bytes());
     seat[st::LEAVES] = 0b1011;
     out.push(format!(
-        "\"seat\":{{\"data\":\"{}\",\"OWNER\":\"{}\",\"PK_SEED\":\"{}\",\"EPOCH\":3,\"ATTESTED_UNTIL\":1800000000,\"EXPIRY\":\"123456789\",\"signatures\":3}}",
+        "\"seat\":{{\"data\":\"{}\",\"OWNER\":\"{}\",\"PK_SEED\":\"{}\",\"EPOCH\":3,\"ATTESTED_UNTIL\":1800000000,\"EXPIRY\":\"123456789\",\"HEIGHT\":10,\"signatures\":3}}",
         hex(&seat),
         hex(&[0x11; 32]),
         hex(&[0x22; 20])
@@ -52,7 +54,8 @@ fn main() {
     let q1 = Query::json(b"application/json", &[Seg::Key(b"items"), Seg::Index(2), Seg::Key(b"name")], TYPE_STRING, 4096, false).expect("query 1");
     let template = b"GET /time HTTP/1.1\r\nHost: example.com\r\n\r\n";
     let results_at = rq::QUERY + 2 * rq::QUERY_SIZE + 64; // any offset past the queries: the head says where
-    let len = results_at + rq::RESULT_ROW_LEN;
+    // The rows of queries 1.., then the one response's entry.
+    let len = results_at + rq::RESULT_ROW_LEN + rq::ENTRY_LEN;
     let mut r = vec![0u8; len];
     put(&mut r, 0, &rq::MAGIC);
     r[rq::STATE] = rq::FULFILLED;
@@ -74,6 +77,12 @@ fn main() {
     put(&mut r, rq::BUILDER_ON_PROVER, &rq::builder_share(2_000_000).to_le_bytes());
     put(&mut r, rq::BUILDER_ON_SEAT, &rq::builder_share(1_000_000).to_le_bytes());
     put(&mut r, rq::CREATED_SLOT, &1000u64.to_le_bytes());
+    // Reopened once (ATTEMPT 1), at slot 1100: two provers listed, the second from 1100 plus the
+    // first's window.
+    put(&mut r, rq::OPENED_SLOT, &1100u64.to_le_bytes());
+    r[rq::N_PROVERS] = 2;
+    put(&mut r, rq::PROVERS, &[0x71; 32]);
+    put(&mut r, rq::PROVERS + 32, &[0x72; 32]);
     put(&mut r, rq::DEADLINE_SLOT, &5000u64.to_le_bytes());
     put(&mut r, rq::COMMIT_SLOT, &1200u64.to_le_bytes());
     put(&mut r, rq::COMMIT_BY, &1300u64.to_le_bytes());
@@ -92,12 +101,23 @@ fn main() {
     r[results_at + 5] = 0;
     put(&mut r, rq::TEMPLATE_LEN, &(template.len() as u16).to_le_bytes());
     put(&mut r, rq::TEMPLATE, &digest::template_digest(&H, template));
+    // One request, its limits as declared, read whole.
+    r[rq::N_REQUESTS] = 1;
+    put(&mut r, rq::MAX_RESPONSE_RECORDS, &6u16.to_le_bytes());
+    put(&mut r, rq::MAX_RESPONSE_BYTES, &9_000u32.to_le_bytes());
+    r[rq::RESPONSES] = 1;
+    let entry = results_at + rq::RESULT_ROW_LEN;
+    put(&mut r, entry + rq::ENTRY_CODE, &48u32.to_le_bytes());
+    r[entry + rq::ENTRY_QUERY] = 1;
+    r[entry + rq::ENTRY_FLAGS] = rq::ENTRY_WHOLE;
+    put(&mut r, entry + rq::ENTRY_DATE, &1_796_934_029u64.to_le_bytes());
     // The template buffer of the request at [4; 32]: its head the request, then the template.
     let tb = [&[4u8; 32][..], template].concat();
     assert_eq!(rq::request_template(&H, &[4; 32], &r, &tb), Some(&template[..]));
     out.push(format!("\"template_buffer\":{{\"data\":\"{}\",\"request\":\"{}\",\"template\":\"{}\"}}", hex(&tb), hex(&[4; 32]), hex(template)));
     out.push(format!(
         "\"request\":{{\"data\":\"{}\",\"STATE\":{},\"N_QUERIES\":2,\"N_SEATS\":2,\"ENGINES\":{},\"STRUCK\":1,\"ATTEMPT\":1,\"SEAT\":\"{}\",\"seats\":[\"{}\",\"{}\"],\"RELEASE_LOCK\":\"{}\",\"COMMIT_BY\":\"1300\",\"release_end\":\"{}\",\"PROVER_PAY\":{},\"PROVER_FEE\":\"2000000\",\"BUILDER_ON_PROVER\":\"{}\",\"url\":\"https://example.com/time\",\
+         \"OPENED_SLOT\":\"1100\",\"provers\":[\"{}\",\"{}\"],\"fallbacks_from\":\"{}\",\
          \"value0\":\"1796934029\",\"code1\":48,\"template\":\"{}\",\"q0\":[\"result\",\"unixtime\"],\"q1\":[\"items\",2,\"name\"]}}",
         hex(&r),
         rq::FULFILLED,
@@ -109,6 +129,9 @@ fn main() {
         rq::release_end(1300),
         rq::PAY_ON_MATCH,
         rq::builder_share(2_000_000),
+        hex(&[0x71; 32]),
+        hex(&[0x72; 32]),
+        1100 + rq::PROVER_WINDOW_SLOTS,
         hex(template)
     ));
 
@@ -124,7 +147,10 @@ fn main() {
         prover_pay: rq::PAY_ON_MATCH,
         check: 0,
         engines: rq::ENGINES_AUTHENTICATED_ONLY,
-        prover: [0; 32],
+        n_requests: 1,
+        max_response_records: 6,
+        max_response_bytes: 9_000,
+        provers: &[[0x71; 32], [0x72; 32]],
         spki_sha256: [0x66; 32],
         server_name: b"example.com",
         template: digest::template_digest(&H, template),
@@ -132,14 +158,16 @@ fn main() {
         query: &qq,
     };
     let mut b = vec![0u8; c.len()];
-    let n = c.encode(&mut b).expect("encodes");
+    let n = c.encode(ix::RequestBumps { request: 253, escrow: 255 }, &mut b).expect("encodes");
     b.truncate(n);
     out.push(format!(
-        "\"create_request\":{{\"data\":\"{}\",\"nonce\":\"9\",\"deadline_slot\":\"7777\",\"prover_pay\":{},\"engines\":{},\"name\":\"example.com\",\"url\":\"https://example.com/time\",\"template\":\"{}\",\"queries\":2}}",
+        "\"create_request\":{{\"data\":\"{}\",\"request_bump\":253,\"escrow_bump\":255,\"nonce\":\"9\",\"deadline_slot\":\"7777\",\"prover_pay\":{},\"engines\":{},\"name\":\"example.com\",\"url\":\"https://example.com/time\",\"template\":\"{}\",\"queries\":2,\"provers\":[\"{}\",\"{}\"]}}",
         hex(&b),
         rq::PAY_ON_MATCH,
         rq::ENGINES_AUTHENTICATED_ONLY,
-        hex(template)
+        hex(template),
+        hex(&[0x71; 32]),
+        hex(&[0x72; 32])
     ));
 
     // A statement, its digest, the digests the page recomputes, the seat's endorsement of it signed by
@@ -192,7 +220,7 @@ fn main() {
         lock,
         commit_by,
     };
-    let key = pqtlsn_sol_seat::jorts::JortsKey::generate([0x5a; 32], [0x3c; 20]);
+    let key = pqtlsn_sol_seat::jorts::JortsKey::generate([0x5a; 32], [0x3c; 20], 10);
     let ed = e.digest(&H);
     let sig = key.sign(5, &ed, &[0x42; 20]).expect("leaf 5 signs");
     out.push(format!(
@@ -210,7 +238,7 @@ fn main() {
         hex(&[0x10; 32])
     ));
     out.push(format!(
-        "\"release\":{{\"sats\":\"{}\",\"pad\":\"{}\",\"salt\":\"{}\",\"masked\":\"{}\",\"token\":\"{}\",\"lock\":\"{}\",\"records\":\"{}\",\"program\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"instance\":\"{instance}\",\"attempt\":{attempt},\"resp_commit\":\"{}\",\"commit_by\":\"{commit_by}\",\"release_end\":\"{}\",\"digest\":\"{}\",\"pk\":\"{}\",\"sig\":\"{}\",\"leaf\":5,\"in_buffer\":\"{}\",\"data\":\"{}\"}}",
+        "\"release\":{{\"sats\":\"{}\",\"pad\":\"{}\",\"salt\":\"{}\",\"masked\":\"{}\",\"token\":\"{}\",\"lock\":\"{}\",\"records\":\"{}\",\"program\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"instance\":\"{instance}\",\"attempt\":{attempt},\"resp_commit\":\"{}\",\"commit_by\":\"{commit_by}\",\"release_end\":\"{}\",\"digest\":\"{}\",\"pk\":\"{}\",\"height\":10,\"sig\":\"{}\",\"leaf\":5,\"in_buffer\":\"{}\",\"data\":\"{}\"}}",
         hex(&sats),
         hex(&pad),
         hex(&salt),
@@ -226,7 +254,7 @@ fn main() {
         hex(&ed),
         hex(&key.public_key()),
         hex(&sig),
-        hex(&e.in_buffer(&sig)),
+        hex(&e.in_buffer(&sig).expect("a signature of the field's width or less")),
         hex(&ix::release(&masked, &token))
     ));
     // The extractor (`pqtlsn_sol_extract`) on a response, as the program runs it: what the explorer's
@@ -250,6 +278,28 @@ fn main() {
         o.date_unix,
         o.body_len,
         refusal
+    ));
+    // A request event as the program logs it at a conclusion (`event::request_event`): the body
+    // the explorer's `requestEvents` must decode to these fields.
+    let mut head = vec![0u8; rq::HEAD_LEN];
+    head[rq::STATE] = rq::FULFILLED;
+    head[rq::RESPONSES] = 1;
+    put(&mut head, rq::SEAT, &[0x11; 32]);
+    put(&mut head, rq::SUBMITTER, &[0x22; 32]);
+    head[rq::RESULT_KIND] = TYPE_NUMBER;
+    head[rq::RESULT_LEN] = 10;
+    put(&mut head, rq::RESULT_VALUE, b"1796934029");
+    let (body, len) = pqtlsn_sol_wire::account::event::request_event(&head, pqtlsn_sol_wire::account::event::CONCLUDED, &[0x33; 32], 531_994_988).expect("a head");
+    out.push(format!(
+        "\"request_event\":{{\"tag\":\"{}\",\"body\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"submitter\":\"{}\",\"state\":{},\"slot\":\"531994988\",\"value\":\"{}\",\"kind\":{}}}",
+        hex(pqtlsn_sol_wire::account::event::REQUEST_TAG),
+        hex(&body[..len]),
+        hex(&[0x33; 32]),
+        hex(&[0x11; 32]),
+        hex(&[0x22; 32]),
+        rq::FULFILLED,
+        hex(b"1796934029"),
+        TYPE_NUMBER
     ));
     println!("{{\"generator\":\"cargo run -q -p pqtlsn-sol-wire --example explorer_fixtures\",\n{}}}", out.join(",\n"));
 }

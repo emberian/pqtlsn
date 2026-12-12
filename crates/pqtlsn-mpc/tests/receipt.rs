@@ -93,11 +93,11 @@ fn a_template_with_overlapping_ranges_is_refused_not_rendered() {
     };
     for ranges in [vec![v..v + 6, v + 3..v + 10], vec![v..v + 5, v..v + 5], vec![v + 5..v + 10, v..v + 5]] {
         let seen = carrying(&ranges).verify();
-        assert!(matches!(seen, Err(MpcError::Refused(_))), "{ranges:?}: {:?}", seen.map(|v| v.request.render()));
+        assert!(matches!(seen, Err(MpcError::Refused(_))), "{ranges:?}: {:?}", seen.map(|v| v.requests[0].render()));
     }
     // The control: the same value as one range is a template the verifier reads and renders.
     let seen = carrying(&[v..v + 10]).verify().unwrap();
-    assert!(seen.request.render().contains("X-Key: [hidden: 10 bytes, Printable]"));
+    assert!(seen.requests[0].render().contains("X-Key: [hidden: 10 bytes, Printable]"));
 }
 
 /// A HEAD request is answered with its GET's header section alone, `Content-Length` and all. The
@@ -114,15 +114,15 @@ fn a_head_response_is_framed_by_the_method_the_seats_signed() {
     let (pki, policy) = test_pki();
     ROOT.with(|r| *r.borrow_mut() = Some(pki.root_der.clone()));
     let mut engine = ClearEngine::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, policy);
-    let (n, _) = run_shaped(&mut engine, pki, ServerFault::None, Shape::Bytes(headers), HEAD, &[]);
+    let (n, _) = run_shaped(&mut engine, pki, ServerFault::None, Shape::Bytes(headers), &[pqtlsn_mpc::notarize::Request::new(HEAD, &[])]);
     let n = n.unwrap();
     let (head_t, get_t) = (encode_template(HEAD, &[]), encode_template(REQUEST, &[]));
     assert_eq!(n.request_template, head_t);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
     let v = Receipt::from_bytes(&r.to_bytes()).unwrap().verify().unwrap();
     assert_eq!((v.response_plaintext.as_deref(), v.close_notify), (Some(headers), Some(true)));
-    assert_eq!((v.request.method.as_str(), v.http), ("HEAD", Some(Completeness::Complete)));
-    assert_eq!(pqtlsn_tls::http::body(headers, &v.request.method).unwrap().as_deref(), Some(&b""[..]));
+    assert_eq!((v.requests[0].method.as_str(), v.http), ("HEAD", Some(vec![Completeness::Complete])));
+    assert_eq!(pqtlsn_tls::http::body(headers, &v.requests[0].method).unwrap().as_deref(), Some(&b""[..]));
     // The GET template in the HEAD receipt is not the one signed.
     let swapped = Receipt { request_template: get_t.clone(), ..r.clone() };
     assert!(matches!(swapped.verify(), Err(MpcError::Refused("the request template is not the one the seats signed"))));
@@ -132,7 +132,7 @@ fn a_head_response_is_framed_by_the_method_the_seats_signed() {
     (g.request_template, g.statement.request_template) = (get_t.clone(), template_digest(&get_t));
     let (r, _) = receipt(&g, Engine::Authenticated, true);
     let v = r.verify().unwrap();
-    assert_eq!((v.request.method.as_str(), v.http), ("GET", Some(Completeness::Truncated)));
+    assert_eq!((v.requests[0].method.as_str(), v.http), ("GET", Some(vec![Completeness::Truncated])));
     assert_eq!(pqtlsn_tls::http::body(headers, "GET").unwrap(), None);
     assert!(matches!(
         Receipt { request_template: head_t, ..r }.verify(),
@@ -145,7 +145,7 @@ fn a_receipt_round_trips_and_verifies() {
     let n = session(ServerFault::None);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
     let bytes = r.to_bytes();
-    assert_eq!(&bytes[..16], b"pqtlsn-receipt/4");
+    assert_eq!(&bytes[..16], b"pqtlsn-receipt/5");
     assert_eq!(Receipt::from_bytes(&bytes).unwrap(), r);
     assert!(Receipt::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     assert!(Receipt::from_bytes(&[bytes.clone(), vec![0]].concat()).is_err());
@@ -157,7 +157,7 @@ fn a_receipt_round_trips_and_verifies() {
     assert_eq!(v.statement, pqtlsn_mpc::quorum::Statement { seat_keys: keys_digest, ..n.statement.clone() });
     assert_eq!(v.response_plaintext.as_deref(), Some(RESPONSE));
     assert_eq!(v.close_notify, Some(true));
-    assert_eq!(v.http, Some(Completeness::Complete));
+    assert_eq!(v.http, Some(vec![Completeness::Complete]));
     assert_eq!(v.response_record_digests.len(), n.response_records.len());
     assert_eq!(v.response_record_digests.iter().map(|d| d.0).collect::<Vec<_>>(), (0..n.response_records.len() as u64).collect::<Vec<_>>());
     // The chain re-validates under the test root at the statement's time, not under the web's

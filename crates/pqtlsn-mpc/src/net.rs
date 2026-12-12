@@ -371,6 +371,36 @@ impl Net {
         self.recv_from(from)
     }
 
+    /// Send `data` to party `to` as frames of at most [`CHUNK`] bytes, back to back (one flight:
+    /// every frame has the same depth), for a message that may be longer than a link carries in
+    /// one frame ([`MAX_TCP_FRAME`]). The receiver takes it with [`Net::recv_chunked`] and the
+    /// length it expects.
+    pub fn send_chunked(&mut self, to: usize, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return self.send_to(to, Vec::new());
+        }
+        data.chunks(CHUNK).try_for_each(|c| self.send_to(to, c.to_vec()))
+    }
+
+    /// Receive a message of exactly `len` bytes that party `from` sent with [`Net::send_chunked`]:
+    /// its frames in order, each the size that sender cuts. `len` is what this party's own state
+    /// says the message is, so a peer cannot make it hold more than that: a frame of another size
+    /// ends the message as malformed.
+    pub fn recv_chunked(&mut self, from: usize, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len);
+        loop {
+            let want = (len - out.len()).min(CHUNK);
+            let frame = self.recv_from(from)?;
+            if frame.len() != want {
+                return Err(MpcError::Malformed("a chunked message's frame"));
+            }
+            out.extend_from_slice(&frame);
+            if out.len() == len {
+                return Ok(out);
+            }
+        }
+    }
+
     fn send_to(&mut self, to: usize, data: Vec<u8>) -> Result<()> {
         debug_assert!(to != self.me && to < self.n);
         if self.abort.load(Ordering::SeqCst) {
@@ -634,18 +664,33 @@ fn mesh_counted_by(n: usize, stats: &Arc<Stats>) -> Vec<Net> {
         .collect()
 }
 
-/// Largest frame a TCP link accepts (a garbled-table chunk is 512 kB).
-pub const MAX_TCP_FRAME: usize = 1 << 28;
+/// Largest frame a link accepts. The largest message a session sends in one frame is a two-party
+/// triple batch's leaky-AND message: 16 bytes for each of 3 x 2^20 leaky triples, 50,331,664 bytes
+/// sealed (measured, `PQTLSN_NET_TRACE`, 2026-12-12). A message that grows with the session
+/// (the authenticated engine's garbled rows of a stage: 32 bytes an AND gate, 456 MB for the
+/// response check of 253 records) goes in frames of [`CHUNK`] ([`Net::send_chunked`]); the
+/// asymmetric engine's tables go in chunks of their own. A peer's frame past this ends the link.
+pub const MAX_TCP_FRAME: usize = 64 << 20;
+
+/// The frame size of a message sent in pieces ([`Net::send_chunked`]).
+pub const CHUNK: usize = 4 << 20;
 
 /// Bytes of received frames a TCP link holds for its party before its reader thread stops reading
 /// the socket: then the peer's sends wait in its own kernel buffer (TCP flow control) until this
 /// party receives, so an admitted peer cannot park more than this much of this party's memory per
-/// link ahead of the protocol. A frame is always taken into an empty backlog, and no frame is
-/// longer than [`MAX_TCP_FRAME`], so the bound holds for every frame and every frame arrives.
-/// [`crate::daemon::session_memory`] counts it per link. (A two-party session's own backlog peaked
-/// at 40 MB, both engines, 2026-12-09: the bound leaves room for honest bursts, which must never
-/// wait on it in both directions at once.)
-pub const LINK_BACKLOG: usize = MAX_TCP_FRAME;
+/// link ahead of the protocol. A frame is always taken into an empty backlog, so every frame
+/// arrives. At least the largest exchange both parties send before either receives (the
+/// leaky-AND messages, 50.3 MB each way): such a flight must never wait on the bound in both
+/// directions at once. (A two-party session's own backlog peaked at 40 MB, both engines,
+/// 2026-12-09.)
+pub const LINK_BACKLOG: usize = 64 << 20;
+
+/// The most a peer can make its party hold on one link beyond what the protocol itself holds:
+/// the backlog full (at most [`LINK_BACKLOG`], or one frame of up to [`MAX_TCP_FRAME`] taken into
+/// an empty one), and one frame of the largest size in the party's hands as received and as
+/// opened, where the protocol expected a short one, before the party refuses it.
+/// [`crate::daemon::session_memory`] books it per link.
+pub const LINK_HOLD: usize = (if LINK_BACKLOG > MAX_TCP_FRAME { LINK_BACKLOG } else { MAX_TCP_FRAME }) + 2 * MAX_TCP_FRAME;
 
 /// What a TCP link's reader thread has delivered and its party not yet received.
 pub(crate) struct Backlog {
@@ -841,6 +886,100 @@ mod tests {
         assert_eq!(got, (0..10).collect::<Vec<u8>>());
         drop(peer);
         reader.join().unwrap();
+    }
+
+    /// Item 3 (admission from measured peaks): a peer that sends as fast as it can to a party that
+    /// does not receive gets no more of the party's memory than the link's backlog, the bound
+    /// `crate::daemon::session_memory` books ([`LINK_HOLD`] counts it): with frames of the largest
+    /// size the reader takes one into its empty backlog and then stops reading, and the rest waits
+    /// on the peer's side. A frame header past [`MAX_TCP_FRAME`] ends the link before anything is
+    /// allocated for it.
+    #[test]
+    fn a_peer_gets_no_more_of_a_link_than_its_backlog() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mine, _) = l.accept().unwrap();
+        let backlog = Backlog::new(LINK_BACKLOG);
+        let (send, recv) = channel();
+        let held = backlog.clone();
+        let reader = std::thread::spawn(move || read_frames(mine, &send, &held));
+        let sent = Arc::new(AtomicU64::new(0));
+        let writer = {
+            let (mut peer, sent) = (peer.try_clone().unwrap(), sent.clone());
+            std::thread::spawn(move || {
+                peer.set_write_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                let mut head = 0u64.to_le_bytes().to_vec();
+                head.extend(u32::try_from(MAX_TCP_FRAME).unwrap().to_le_bytes());
+                let body = vec![0x5a; MAX_TCP_FRAME];
+                for _ in 0..4 {
+                    if peer.write_all(&head).and_then(|()| peer.write_all(&body)).is_err() {
+                        return;
+                    }
+                    sent.fetch_add(MAX_TCP_FRAME as u64, Ordering::SeqCst);
+                }
+            })
+        };
+        writer.join().unwrap();
+        let queued = *backlog.queued.lock().unwrap();
+        assert!(queued <= LINK_BACKLOG.max(MAX_TCP_FRAME), "the backlog holds {queued} bytes");
+        assert!(sent.load(Ordering::SeqCst) < 3 * MAX_TCP_FRAME as u64, "the peer's writes were held back once the backlog was full");
+        assert!(LINK_HOLD >= queued + 2 * MAX_TCP_FRAME);
+        // The control: the party receives, and what waited arrives.
+        let first = recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(first.data.len(), MAX_TCP_FRAME);
+        backlog.taken(first.data.len());
+        drop((first, recv));
+        let _ = peer.shutdown(std::net::Shutdown::Both);
+        reader.join().unwrap();
+        // A header past the largest frame: the reader ends at the header.
+        let mut peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mine, _) = l.accept().unwrap();
+        let (send, recv) = channel();
+        let held = Backlog::new(LINK_BACKLOG);
+        let reader = std::thread::spawn(move || read_frames(mine, &send, &held));
+        let mut head = 0u64.to_le_bytes().to_vec();
+        head.extend(u32::try_from(MAX_TCP_FRAME + 1).unwrap().to_le_bytes());
+        peer.write_all(&head).unwrap();
+        reader.join().unwrap();
+        assert!(recv.try_recv().is_err(), "nothing delivered");
+    }
+
+    /// A message longer than a frame crosses in frames of [`CHUNK`] with one depth, sealed, and the
+    /// receiver takes exactly the length it expects: a sender that cuts it otherwise, or a message
+    /// of another length, is refused as malformed. A single frame past [`MAX_TCP_FRAME`] ends the
+    /// link, which is why a message that grows with the session goes chunked.
+    #[test]
+    fn a_long_message_crosses_in_chunks_of_the_length_the_receiver_expects() {
+        let link = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::thread::spawn(move || TcpStream::connect(addr).unwrap());
+            let (server, _) = listener.accept().unwrap();
+            let (a, sa) = tcp_net(0, vec![None, Some(client.join().unwrap())]).unwrap();
+            let (b, _) = tcp_net(1, vec![Some(server), None]).unwrap();
+            (a, sa, b)
+        };
+        let (mut a, sa, mut b) = link();
+        let msg: Vec<u8> = (0..2 * CHUNK + 5).map(|i| i as u8).collect();
+        let before = sa.snapshot();
+        a.send_chunked(1, &msg).unwrap();
+        a.send_chunked(1, &[]).unwrap();
+        let t = sa.snapshot().since(&before);
+        assert_eq!((t.messages, t.rounds), (4, 1), "three frames and an empty one, one flight");
+        assert_eq!(b.recv_chunked(0, msg.len()).unwrap(), msg);
+        assert_eq!(b.recv_chunked(0, 0).unwrap(), Vec::<u8>::new());
+        // The receiver expects one byte more than was sent: the last frame is the wrong size.
+        a.send_chunked(1, &msg).unwrap();
+        assert_eq!(b.recv_chunked(0, msg.len() + 1).err(), Some(MpcError::Malformed("a chunked message's frame")));
+        // One frame past the largest a link carries: the peer's reader ends the link (the sender's
+        // write then waits on a socket nobody reads, until the far end is gone).
+        let (mut a, _, mut b) = link();
+        let sender = std::thread::spawn(move || {
+            let _ = a.send(1, vec![1; MAX_TCP_FRAME + 1]);
+        });
+        assert_eq!(b.recv(0), Err(MpcError::PeerAborted));
+        drop(b);
+        sender.join().unwrap();
     }
 
     /// The trace of `PQTLSN_NET_TRACE`: a line per frame sent and received (direction, peer,

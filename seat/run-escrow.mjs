@@ -30,7 +30,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { readKeypair, injectWallet, confirmSummaries } from "./node-key.mjs";
-import { relayArgs, pairing, relaySeat } from "./local-relay.mjs";
+import { relayArgs, pairing, relaySeat, askedFragment } from "./local-relay.mjs";
 
 const { chromium } = await import(join(homedir(), "tools/playwright/node_modules/playwright/index.mjs"));
 const here = dirname(fileURLToPath(import.meta.url));
@@ -191,8 +191,7 @@ try {
   // 4. A asks the question through B's seat; once it waits at the relay the tab serves and releases.
   const ask = await bg("escrow-ask", S, ["--yes", "escrow", "ask", BET, "--seat", "b", "--url", url]);
   const written = await waitFor(async () => (await readFile(fragmentFile, "utf8").catch(() => "")).trim(), 120000, "escrow ask at the relay");
-  if (written !== fragment) throw new Error(`escrow ask wrote the fragment ${written}, not the one its pairing gives`);
-  await page.fill("#registration", `#${fragment}`);
+  await page.fill("#registration", `#${askedFragment(written, fragment)}`);
   const t = Date.now();
   const served = tab("serve").then(() => null, (err) => err);
   const askExit = await ask.done;
@@ -215,17 +214,16 @@ try {
   if (asked.a - before.a !== -total || asked.b - before.b !== seatFee)
     throw new Error(`the ask: A ${dregg(asked.a - before.a)}, B +${dregg(asked.b - before.b)}; want A -${dregg(total)} (seat fee and builders' share), B +${dregg(seatFee)} (the seat fee)`);
 
-  // 5. Settle after the window (anyone: N here), then close the bet.
+  // 5. Settle after the window (anyone: N here): the settlement closes the bet in the same
+  // transaction, its rent to A.
   result.settled = await waitFor(() => { try { return sh("escrow-settle", S, ["--keypair", "keys/n.json", "escrow", "settle", BET]); } catch { return null; } }, 60000, "the window to close");
-  result.bet_settled = sh("escrow-show-settled", S, ["escrow", "show", BET]);
-  if (!/settled +slot \d+: A \(row 1\)/.test(result.bet_settled)) throw new Error(`not settled by row 1 (B's own seat for A):\n${result.bet_settled}`);
+  if (!/settled by row 1: A\b/.test(result.settled)) throw new Error(`not settled by row 1 (B's own seat for A):\n${result.settled}`);
   const after = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
   result.balances_after_settle = { a: dregg(after.a), b: dregg(after.b) };
   result.a_won = dregg(after.a - asked.a);
   // B's own seat said A: the settlement pays A both stakes and B nothing.
   if (after.a - asked.a !== (STAKE_A + STAKE_B) * 1e6 || after.b !== asked.b)
     throw new Error(`payout: A +${dregg(after.a - asked.a)}, B ${dregg(after.b - asked.b)}; want A +${STAKE_A + STAKE_B}, B 0`);
-  sh("escrow-close", S, ["--keypair", "keys/n.json", "escrow", "close", BET]);
   await tab("closeSeat");
   result.b_seat_fee = dregg(after.b - before.b);
   result.wallet_signed = await page.evaluate(() => window.__walletSigned);
@@ -241,4 +239,6 @@ try {
   }
   await writeFile(join(dir, "result.json"), JSON.stringify(result, null, 2));
   console.log(JSON.stringify({ dir, ok: !!result.ok, error: result.error && result.error.split("\n")[0], bet: result.proposed && field(result.proposed, "bet"), a_won: result.a_won, b_seat_fee: result.b_seat_fee }));
+  // A failed step fails the run: its exit status says so, not only result.json.
+  process.exitCode = result.ok ? 0 : 1;
 }

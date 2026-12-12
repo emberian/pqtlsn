@@ -91,12 +91,18 @@ fn create_pda(id: &Address, payer: &AccountView, acc: &AccountView, seeds: &[&[u
     Ok(bump)
 }
 
-/// The bet is this program's, of a bet's length and magic.
+/// The bet is this program's (its bytes are read by [`read`]).
 fn bet_ok(id: &Address, bet: &AccountView) -> ProgramResult {
-    if !bet.owned_by(id) || bet.data_len() != B::LEN || bet.try_borrow()?[..8] != B::MAGIC {
+    if !bet.owned_by(id) {
         return Err(no(refuse::ACCOUNT));
     }
     Ok(())
+}
+
+/// A bet's fields from its bytes, which this program wrote: a bet's magic, and the length its
+/// terms say ([`Bet::kept`]).
+fn read(d: &[u8]) -> Result<Bet<'_>, ProgramError> {
+    Bet::kept(d).ok_or(no(refuse::ACCOUNT))
 }
 
 /// The bet's signer seeds' parts: party A, party B, id and bump.
@@ -110,13 +116,8 @@ struct BetSeeds {
 impl BetSeeds {
     fn of(bet: &AccountView) -> Result<Self, ProgramError> {
         let d = bet.try_borrow()?;
-        let k = Bet(&d);
-        Ok(Self {
-            a: k.key(B::PARTY_A),
-            b: k.key(B::PARTY_B),
-            id: d[B::ID..B::ID + 8].try_into().map_err(|_| no(refuse::ACCOUNT))?,
-            bump: [d[B::BUMP]],
-        })
+        let f = |at: usize| d.get(at..at + 32).and_then(|s| s.try_into().ok()).ok_or(no(refuse::ACCOUNT));
+        Ok(Self { a: f(B::PARTY_A)?, b: f(B::PARTY_B)?, id: d[B::ID..B::ID + 8].try_into().map_err(|_| no(refuse::ACCOUNT))?, bump: [d[B::BUMP]] })
     }
     fn seeds(&self) -> [Seed<'_>; 5] {
         [Seed::from(B::SEED), Seed::from(&self.a[..]), Seed::from(&self.b[..]), Seed::from(&self.id[..]), Seed::from(&self.bump[..])]
@@ -142,11 +143,11 @@ fn amount(t: &AccountView) -> Result<u64, ProgramError> {
 /// The owner of a seat of [`BASE`]: owned by it, a live seat's length and magic, at the seat PDA of
 /// the digest it stores.
 fn seat_owner(s: &AccountView) -> Result<[u8; 32], ProgramError> {
-    if !s.owned_by(&BASE) || s.data_len() != st::LEN {
+    if !s.owned_by(&BASE) {
         return Err(no(refuse::SEAT));
     }
     let d = s.try_borrow()?;
-    if d[..8] != st::MAGIC {
+    if st::height_of(&d).is_none() {
         return Err(no(refuse::SEAT));
     }
     let at = Address::create_program_address(&[account::SEAT_SEED, &d[st::DIGEST..st::DIGEST + 32], &[d[st::BUMP]]], &BASE)
@@ -182,7 +183,7 @@ fn propose(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     }
     let dec = dregg::dregg_decimals(mint)?;
     let idb = p.id.to_le_bytes();
-    let bump = create_pda(id, party_a, bet, &[B::SEED, &pa, &p.party_b, &idb], B::LEN, id)?;
+    let bump = create_pda(id, party_a, bet, &[B::SEED, &pa, &p.party_b, &idb], p.bet_len(), id)?;
     let vbump = create_pda(id, party_a, vault, &[V::SEED, bet.address().as_ref()], dregg::TOKEN_ACCOUNT_LEN, &dregg::TOKEN_2022)?;
     dregg::init_token_account(token, vault, mint, bet.address())?;
     dregg::transfer(token, a_token, mint, vault, party_a, p.stake_a, dec, &[])?;
@@ -206,7 +207,7 @@ fn accept(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let (slot, _) = chain::clock()?;
     let stake_b = {
         let b = bet.try_borrow()?;
-        let k = Bet(&b);
+        let k = read(&b)?;
         if k.key(B::PARTY_B) != *party_b.address().as_array() {
             return Err(no(refuse::PARTY));
         }
@@ -234,7 +235,7 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let now = u64::try_from(c.unix_timestamp).unwrap_or(0);
     let e = {
         let b = bet.try_borrow()?;
-        let k = Bet(&b);
+        let k = read(&b)?;
         // R1: a request of the base program, at the request address of the requester and nonce it
         // records, with the bump it stores: no other account of that program is taken.
         if !request.owned_by(&BASE) {
@@ -253,13 +254,22 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if &at != request.address() {
             return Err(no(refuse::NOT_REQUEST));
         }
-        // The seat's attestation account, at its PDA whether it exists or not: nobody submits an
-        // attested seat's reading with its appraisal left out.
-        let (rec_at, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &r[rq::SEAT..rq::SEAT + 32]], &BASE);
-        if record.address() != &rec_at {
-            return Err(no(refuse::ACCOUNT));
-        }
-        let rec = if record.owned_by(&BASE) { Some(record.try_borrow()?) } else { None };
+        // The seat's attestation account is read only for a seat the bet does not list, which
+        // counts only by what its record says (a listed seat counts by its address, and a seat
+        // with no record of the base program is refused): the record at the seat's attestation
+        // PDA, checked by the bump it stores.
+        let seat: [u8; 32] = r[rq::SEAT..rq::SEAT + 32].try_into().map_err(|_| no(refuse::NOT_REQUEST))?;
+        let rec = if k.seat_index(&seat).is_none() && record.owned_by(&BASE) {
+            let d = record.try_borrow()?;
+            let bump = [*d.get(pqtlsn_sol_wire::attest::attestation::BUMP).ok_or(no(refuse::ACCOUNT))?];
+            let at = Address::create_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &seat, &bump], &BASE).map_err(|_| no(refuse::ACCOUNT))?;
+            if record.address() != &at {
+                return Err(no(refuse::ACCOUNT));
+            }
+            Some(d)
+        } else {
+            None
+        };
         crate::evidence(&SolKeccak, &k, &r, rec.as_deref(), &pqtlsn_sol_wire::deployment::ATTEST_ROOT, now).map_err(no)?
     };
     crate::take(&mut bet.try_borrow_mut()?, &e, c.slot).map_err(no)?;
@@ -318,7 +328,7 @@ fn concede(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     vault_ok(id, bet, vault)?;
     let (winner, w) = {
         let b = bet.try_borrow()?;
-        let k = Bet(&b);
+        let k = read(&b)?;
         if k.state() != state::ACTIVE && k.state() != state::WINDOW {
             return Err(no(refuse::STATE));
         }
@@ -348,7 +358,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let (slot, _) = chain::clock()?;
     let (o, stake_b) = {
         let b = bet.try_borrow()?;
-        let k = Bet(&b);
+        let k = read(&b)?;
         if !crate::settleable(&b, slot) {
             return Err(no(refuse::STATE));
         }
@@ -379,7 +389,7 @@ fn close(id: &Address, a: &mut [AccountView], d: &[u8], cancel: bool) -> Program
     let (slot, _) = chain::clock()?;
     {
         let b = bet.try_borrow()?;
-        let k = Bet(&b);
+        let k = read(&b)?;
         let ok = if cancel {
             k.state() == state::PROPOSED && slot > k.u64(B::ACCEPT_DEADLINE_SLOT)
         } else {

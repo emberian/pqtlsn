@@ -23,7 +23,8 @@ use pqtlsn_sol_wire::jorts;
 use pqtlsn_sol_wire::release::{Endorsement, ENDORSEMENT_BYTES};
 use std::sync::Arc;
 
-/// The key's public key: an empty body, the [`jorts::PK_LEN`] bytes back.
+/// The key's public key and height: an empty body, the [`jorts::PK_LEN`] bytes and the height
+/// (one byte) back.
 pub const OP_PUBLIC_KEY: u8 = FIRST_EXTENSION_OP;
 /// An endorsement: an [`Endorsement`]'s bytes, the submitter's Solana key (32), then the statement
 /// message it endorses; the signature back.
@@ -74,7 +75,7 @@ impl JortsExtension {
         }
         let seat = crate::chain::seat_account_at(&*self.chain, &e.seat)?;
         let pk = pqtlsn_sol_wire::account::seat::PK_SEED;
-        if seat[pk..pk + jorts::PK_LEN] != self.key.public_key() {
+        if seat[pk..pk + jorts::PK_LEN] != self.key.public_key() || pqtlsn_sol_wire::account::seat::height_of(&seat) != Some(self.key.height()) {
             return Err(MpcError::Refused("the endorsement names a seat that does not hold this key"));
         }
         if crate::chain::seat_expiry(&*self.chain, &e.seat)? < pqtlsn_sol_wire::account::request::release_end(e.commit_by) {
@@ -90,7 +91,7 @@ impl JortsExtension {
 impl SignerExtension for JortsExtension {
     fn handle(&self, signer: &Signer, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         match op {
-            OP_PUBLIC_KEY if body.is_empty() => Ok(self.key.public_key().to_vec()),
+            OP_PUBLIC_KEY if body.is_empty() => Ok([&self.key.public_key()[..], &[self.key.height() as u8]].concat()),
             OP_ENDORSE => self.decide(signer, body),
             _ => Err(MpcError::Malformed("Jorts key request")),
         }
@@ -101,6 +102,7 @@ impl SignerExtension for JortsExtension {
 pub struct RemoteReleaseKey {
     signer: Arc<RemoteSigner>,
     public_key: [u8; jorts::PK_LEN],
+    height: usize,
 }
 
 impl RemoteReleaseKey {
@@ -108,8 +110,13 @@ impl RemoteReleaseKey {
     pub fn of(signer: Arc<RemoteSigner>) -> Result<Option<Self>> {
         match signer.extension(OP_PUBLIC_KEY, &[]) {
             Ok(pk) => {
-                let public_key = pk.try_into().map_err(|_| MpcError::Malformed("signer Jorts key"))?;
-                Ok(Some(Self { signer, public_key }))
+                let bad = || MpcError::Malformed("signer Jorts key");
+                let (public_key, height) = pk.split_at_checked(jorts::PK_LEN).ok_or_else(bad)?;
+                let height = match height {
+                    [h] if jorts::valid_height(usize::from(*h)) => usize::from(*h),
+                    _ => return Err(bad()),
+                };
+                Ok(Some(Self { signer, public_key: public_key.try_into().map_err(|_| bad())?, height }))
             }
             // The signer refused: it holds no Jorts key (any other refusal is its reason too).
             Err(MpcError::Signer(_)) => Ok(None),
@@ -123,12 +130,15 @@ impl ReleaseKey for RemoteReleaseKey {
         self.public_key
     }
 
+    fn height(&self) -> usize {
+        self.height
+    }
+
     fn endorse(&self, statement: &[u8], submitter: &[u8; 32], e: &Endorsement) -> Result<Vec<u8>> {
         let sig = self.signer.extension(OP_ENDORSE, &[&e.to_bytes()[..], submitter, statement].concat())?;
         // A signer that returns anything but a valid signature is not trusted further.
         let digest = e.digest(&pqtlsn_crypto::keccak::Keccak256);
-        let ok = <&[u8; jorts::SIG_LEN]>::try_from(sig.as_slice())
-            .is_ok_and(|s| jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &self.public_key, &digest, s).is_some());
+        let ok = jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &self.public_key, self.height, &digest, &sig).is_some();
         if !ok {
             return Err(MpcError::Malformed("endorsement signature from the signer"));
         }
@@ -218,7 +228,7 @@ mod tests {
     fn chain(pk: [u8; jorts::PK_LEN]) -> Arc<FakeChain> {
         let chain = Arc::new(FakeChain { cluster: cluster(), ..FakeChain::default() });
         *chain.slot.lock().unwrap() = 10;
-        chain.add_seat(SEAT, [0xa0; 32], pk, b"link");
+        chain.add_seat(SEAT, [0xa0; 32], pk, 10, b"link");
         chain.register([0; 32], [0x0e; 32], 1_000, [0; 32]);
         chain
     }
@@ -238,7 +248,7 @@ mod tests {
     }
 
     fn key() -> JortsKey {
-        JortsKey::generate([8; 32], [9; jorts::N])
+        JortsKey::generate([8; 32], [9; jorts::N], 10)
     }
 
     /// The seat's Jorts key in the signer: its public key and signatures reach the serving process
@@ -263,6 +273,7 @@ mod tests {
         let key = RemoteReleaseKey::of(remote).unwrap().expect("the signer holds a Jorts key");
         let pk = key.public_key();
         assert_eq!(pk, ext.key().public_key());
+        assert_eq!(ReleaseKey::height(&key), 10, "the height crosses the socket");
         let now = unix_now();
         let m1 = message(1, &statement("a.test", now, 6));
         let e = end(pqtlsn_mpc::quorum::statement_digest(&m1).unwrap());
@@ -287,8 +298,9 @@ mod tests {
             key.endorse(&m1, &SUBMITTER, &end(pqtlsn_mpc::quorum::statement_digest(&m5).unwrap())).is_err(),
             "an endorsement naming another statement than its message"
         );
-        // What the signer's own view shows of the request: a seat it does not list, a named
-        // prover other than the submitter, a self-mode request of another requester, another
+        // What the signer's own view shows of the request: a seat it does not list, a listed
+        // prover other than the submitter, the submitter listed after a first prover whose window
+        // runs, a self-mode request of another requester, another
         // seat's key, a request past its deadline or already committed.
         let set = |f: &dyn Fn(&FakeChain)| {
             let honest = chain.accounts.lock().unwrap().clone();
@@ -298,9 +310,11 @@ mod tests {
             r
         };
         assert!(set(&|c| c.set_seats([0; 32], &[[0x77; 32]])).is_err(), "seat not listed");
-        assert!(set(&|c| c.set_prover([0; 32], [3; 32])).is_err(), "another named prover");
+        assert!(set(&|c| c.set_provers([0; 32], &[[3; 32]])).is_err(), "another listed prover");
+        assert!(set(&|c| c.set_provers([0; 32], &[[3; 32], SUBMITTER])).is_err(), "listed after the first, inside its window");
         assert!(set(&|c| c.set_self_mode([0; 32])).is_err(), "self mode, the submitter is not the requester");
-        assert!(set(&|c| c.add_seat(SEAT, [0xa0; 32], [7; 40], b"link")).is_err(), "the seat holds another key");
+        assert!(set(&|c| c.add_seat(SEAT, [0xa0; 32], [7; 40], 10, b"link")).is_err(), "the seat holds another key");
+        assert!(set(&|c| c.add_seat(SEAT, [0xa0; 32], pk, 11, b"link")).is_err(), "the seat records another height");
         assert!(set(&|c| c.set_state([0; 32], request::COMMITTED)).is_err(), "committed already");
         assert!(set(&|c| c.accounts.lock().unwrap().get_mut(&[0; 32]).unwrap()[request::STRUCK] = 1).is_err(), "the seat is struck");
         *chain.slot.lock().unwrap() = 1_000;
@@ -312,7 +326,7 @@ mod tests {
         assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { instance: 9, ..e }).is_err(), "another instance");
         assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { attempt: 1, ..e }).is_err(), "another attempt");
         assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { commit_by: 1_001, ..e }).is_err(), "commit-by past the deadline");
-        assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { commit_by: 10 + crate::chain::FINALITY_SLOTS, ..e }).is_err(), "no slot left");
+        assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { commit_by: 10 + pqtlsn_sol_wire::timing::FINALITY_SLOTS, ..e }).is_err(), "no slot left");
         let expiry = pqtlsn_sol_wire::account::seat::EXPIRY;
         let short = request::release_end(e.commit_by) - 1;
         assert!(
@@ -322,7 +336,7 @@ mod tests {
         assert_eq!(ext.key().remaining(), left, "a refused endorsement spends no leaf");
         let sig = key.endorse(&m1, &SUBMITTER, &e).unwrap();
         let digest = e.digest(&pqtlsn_crypto::keccak::Keccak256);
-        assert_eq!(jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, &digest, sig.as_slice().try_into().unwrap()), Some(0));
+        assert_eq!(jorts::verify(&pqtlsn_crypto::keccak::Keccak256, &pk, 10, &digest, &sig), Some(0));
         // The same endorsement again (a retry): the journaled signature; another lock: refused.
         assert_eq!(key.endorse(&m1, &SUBMITTER, &e).unwrap(), sig);
         assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { lock: [0x34; 32], ..e }).is_err(), "a second lock for one request and statement");

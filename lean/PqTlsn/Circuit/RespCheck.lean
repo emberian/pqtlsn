@@ -19,7 +19,9 @@ public `μ_i` (`μ_0 = 1`), the session's stage forms `Z = Σ μ_i Zs_i` from th
 (`resp_fold`, once per record after the first), checks the seat's combined MAC once,
 `Δ Z + K = M` with the prover's `Δ`, `K = Σ μ_i K_i` and the seat's `M = Σ μ_i M_i` (`resp_mac`),
 and outputs per record `pass = ok ∧ mac`, `pass · last` (8 bits) and `pass · alert` (16 bits)
-(`resp_gate`). Nothing outputs `r`, `s`, the tag or a share. Every operand is reduced on entry
+(`resp_gate`); for a record of six inner-plaintext bytes also `pass ∧` "they are one `KeyUpdate`"
+(`resp_key_update`), the bit on which the check and the chain both move to the server's next traffic
+secret. Nothing outputs `r`, `s`, the tag or a share. Every operand is reduced on entry
 (`addMod v 0`), so each `_eval` holds for any 130-bit inputs: a party that inputs an unreduced share
 has chosen another share. -/
 
@@ -52,17 +54,16 @@ theorem eqFrom_sound {m : Nat} (x y : Vector Lin m) :
 /-- `X = Y` on `m + 1` bits: `m + 1` AND rows (the first, against the constant one, folds). -/
 def eqV {m : Nat} (x y : Vector Lin (m + 1)) : B Lin := eqFrom x y (Lin.const true) (List.finRange (m + 1))
 
-theorem eqV_sound {m : Nat} (x y : Vector Lin (m + 1)) (X Y : Nat) (hX : X < 2 ^ (m + 1)) (hY : Y < 2 ^ (m + 1)) :
-    Sound (eqV x y) fun w o => DenV w x X → DenV w y Y → o.val w = decide (X = Y) := by
-  refine (eqFrom_sound x y _ _).mono ?_
-  intro w o ho hx hy
-  rw [ho, Lin.val_const, Bool.true_and]
-  have hall : ((List.finRange (m + 1)).all fun i => x[i].val w == y[i].val w) = true ↔ X = Y := by
+/-- Every bit of `x` equals that of `y` exactly when their values are equal. -/
+theorem all_finRange_eq {m : Nat} {w : Nat → Bool} {x y : Vector Lin m} {X Y : Nat} (hx : DenV w x X)
+    (hy : DenV w y Y) (hX : X < 2 ^ m) (hY : Y < 2 ^ m) :
+    ((List.finRange m).all fun i => x[i].val w == y[i].val w) = decide (X = Y) := by
+  have hall : ((List.finRange m).all fun i => x[i].val w == y[i].val w) = true ↔ X = Y := by
     constructor
     · intro hrest
       apply Nat.eq_of_testBit_eq
       intro i
-      by_cases hi : i < m + 1
+      by_cases hi : i < m
       · rw [← hx i hi, ← hy i hi]
         have := List.all_eq_true.mp hrest ⟨i, hi⟩ (List.mem_finRange _)
         simpa using this
@@ -77,6 +78,13 @@ theorem eqV_sound {m : Nat} (x y : Vector Lin (m + 1)) (X Y : Nat) (hX : X < 2 ^
   · rw [decide_eq_false h]; cases hb : List.all _ _
     · rfl
     · exact absurd (hall.mp hb) h
+
+theorem eqV_sound {m : Nat} (x y : Vector Lin (m + 1)) (X Y : Nat) (hX : X < 2 ^ (m + 1)) (hY : Y < 2 ^ (m + 1)) :
+    Sound (eqV x y) fun w o => DenV w x X → DenV w y Y → o.val w = decide (X = Y) := by
+  refine (eqFrom_sound x y _ _).mono ?_
+  intro w o ho hx hy
+  rw [ho, Lin.val_const, Bool.true_and]
+  exact all_finRange_eq hx hy hX hY
 
 /-! ## The stage -/
 
@@ -235,6 +243,86 @@ theorem respGate_sound (ok mac : Lin) (last : Vector Lin 8) (alert : Vector Lin 
   · have := hga (fun _ => halert) (fun _ => DenV.constN w 16 0)
     rwa [vpass] at this
 
+/-! ## The `KeyUpdate` bit
+
+A server's `KeyUpdate` is followed, by the check and by the chain alike, only as a record whose
+whole inner plaintext is the message and its content type: six bytes, so a record of 27. For such a
+record the session opens one bit more, `pass ∧ [the six bytes are those]`, and nothing of the bytes
+themselves. -/
+
+/-- The inner plaintext of a record that is one `KeyUpdate` and nothing else (RFC 8446 section
+4.6.3): type 24, length 1, `request_update` 0 or 1, then content type 22 (handshake). -/
+def keyUpdateInner (b0 b1 b2 b3 b4 b5 : Nat) : Bool :=
+  decide (b0 = 24) && decide (b1 = 0) && decide (b2 = 0) && decide (b3 = 1) && decide (b4 < 2) && decide (b5 = 22)
+
+/-- The bits of `request_update` that are fixed: all but bit 0. -/
+def highBits : List (Fin 8) := [1, 2, 3, 4, 5, 6, 7]
+
+/-- `pass · keyUpdateInner` of the six bytes: one AND row for each of the 47 bits the message fixes. -/
+def respKeyUpdate (pass : Lin) (b0 b1 b2 b3 b4 b5 : Vector Lin 8) : B Lin := do
+  let a0 ← eqFrom b0 (constN 8 24) pass (List.finRange 8)
+  let a1 ← eqFrom b1 (constN 8 0) a0 (List.finRange 8)
+  let a2 ← eqFrom b2 (constN 8 0) a1 (List.finRange 8)
+  let a3 ← eqFrom b3 (constN 8 1) a2 (List.finRange 8)
+  let a4 ← eqFrom b4 (constN 8 0) a3 highBits
+  eqFrom b5 (constN 8 22) a4 (List.finRange 8)
+
+theorem highBits_lt_two (X : Nat) (hX : X < 2 ^ 8) :
+    (highBits.all fun i => X.testBit i.val == false) = decide (X < 2) := by
+  have mem : ∀ i : Fin 8, i ∈ highBits ↔ 1 ≤ i.val := by decide
+  have iff : (highBits.all fun i => X.testBit i.val == false) = true ↔ X < 2 := by
+    rw [List.all_eq_true]
+    constructor
+    · intro h
+      have hx : X = X % 2 ^ 1 := Nat.eq_of_testBit_eq fun j => by
+        rw [Nat.testBit_mod_two_pow]
+        by_cases j0 : j = 0
+        · subst j0; simp
+        by_cases j8 : j < 8
+        · have := h ⟨j, j8⟩ ((mem _).mpr (show 1 ≤ j by omega))
+          simp only [beq_iff_eq] at this
+          simp [this]
+        · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hX (Nat.pow_le_pow_right (by omega) (by omega)))]
+          simp
+      rw [hx]
+      exact Nat.mod_lt _ (by decide)
+    · intro h i hi
+      rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (n := 2) (by omega) ((mem i).mp hi)))]
+      rfl
+  by_cases h : X < 2
+  · rw [decide_eq_true h]; exact iff.mpr h
+  · rw [decide_eq_false h]; cases hb : List.all _ _
+    · rfl
+    · exact absurd (iff.mp hb) h
+
+/-- Bits 1 to 7 of a byte are zero exactly when the byte is below 2. -/
+theorem highBits_zero {w : Nat → Bool} {x : Vector Lin 8} {X : Nat} (hx : DenV w x X) (hX : X < 2 ^ 8) :
+    (highBits.all fun i => x[i].val w == (constN 8 0)[i].val w) = decide (X < 2) := by
+  have hc := DenV.constN w 8 0
+  have key : ∀ i : Fin 8, (x[i].val w == (constN 8 0)[i].val w) = (X.testBit i.val == false) := fun i => by
+    simp only [Fin.getElem_fin]
+    rw [hx i.val i.isLt, hc i.val i.isLt, Nat.zero_testBit]
+  simp only [key]
+  exact highBits_lt_two X hX
+
+theorem respKeyUpdate_sound (pass : Lin) (b0 b1 b2 b3 b4 b5 : Vector Lin 8) (V0 V1 V2 V3 V4 V5 : Nat)
+    (h0 : V0 < 2 ^ 8) (h1 : V1 < 2 ^ 8) (h2 : V2 < 2 ^ 8) (h3 : V3 < 2 ^ 8) (h4 : V4 < 2 ^ 8) (h5 : V5 < 2 ^ 8) :
+    Sound (respKeyUpdate pass b0 b1 b2 b3 b4 b5) fun w o =>
+      DenV w b0 V0 → DenV w b1 V1 → DenV w b2 V2 → DenV w b3 V3 → DenV w b4 V4 → DenV w b5 V5 →
+        o.val w = (pass.val w && keyUpdateInner V0 V1 V2 V3 V4 V5) := by
+  refine Sound.bind (eqFrom_sound b0 (constN 8 24) _ pass) fun a0 => ?_
+  refine Sound.bind (eqFrom_sound b1 (constN 8 0) _ a0) fun a1 => ?_
+  refine Sound.bind (eqFrom_sound b2 (constN 8 0) _ a1) fun a2 => ?_
+  refine Sound.bind (eqFrom_sound b3 (constN 8 1) _ a2) fun a3 => ?_
+  refine Sound.bind (eqFrom_sound b4 (constN 8 0) _ a3) fun a4 => ?_
+  refine (eqFrom_sound b5 (constN 8 22) _ a4).mono ?_
+  intro w o ho h4' h3' h2' h1' h0' d0 d1 d2 d3 d4 d5
+  rw [ho, h4', h3', h2', h1', h0', all_finRange_eq d0 (DenV.constN w 8 24) h0 (by decide),
+    all_finRange_eq d1 (DenV.constN w 8 0) h1 (by decide), all_finRange_eq d2 (DenV.constN w 8 0) h2 (by decide),
+    all_finRange_eq d3 (DenV.constN w 8 1) h3 (by decide), highBits_zero d4 h4,
+    all_finRange_eq d5 (DenV.constN w 8 22) h5 (by decide)]
+  simp only [keyUpdateInner, Bool.and_assoc]
+
 /-! ## Well-formedness -/
 
 theorem fresh_eqFrom {m k : Nat} {x y : Vector Lin m} (hx : VBelow k x) (hy : VBelow k y) :
@@ -305,6 +393,19 @@ theorem fresh_respGate {k : Nat} {ok mac : Lin} {last : Vector Lin 8} {alert : V
   refine Fresh.bind (fresh_muxN (Lin.below_mono hpass h2) (halert.mono (by omega)) (vbelow_constN _ _ _))
     fun ga n3 h3 hga => Fresh.pure _ fun n hn => ⟨Lin.below_mono hpass (by omega), (hgl.mono h3).mono hn, hga.mono hn⟩
 
+theorem fresh_respKeyUpdate {k : Nat} {pass : Lin} {b0 b1 b2 b3 b4 b5 : Vector Lin 8} (hp : pass.below k = true)
+    (h0 : VBelow k b0) (h1 : VBelow k b1) (h2 : VBelow k b2) (h3 : VBelow k b3) (h4 : VBelow k b4)
+    (h5 : VBelow k b5) : Fresh (respKeyUpdate pass b0 b1 b2 b3 b4 b5) k fun n o => o.below n = true := by
+  refine Fresh.bind (fresh_eqFrom h0 (vbelow_constN _ _ _) _ _ hp) fun a0 n1 m1 ha0 => ?_
+  refine Fresh.bind (fresh_eqFrom (h1.mono m1) (vbelow_constN _ _ _) _ _ ha0) fun a1 n2 m2 ha1 => ?_
+  have k2 : k ≤ n2 := Nat.le_trans m1 m2
+  refine Fresh.bind (fresh_eqFrom (h2.mono k2) (vbelow_constN _ _ _) _ _ ha1) fun a2 n3 m3 ha2 => ?_
+  have k3 : k ≤ n3 := Nat.le_trans k2 m3
+  refine Fresh.bind (fresh_eqFrom (h3.mono k3) (vbelow_constN _ _ _) _ _ ha2) fun a3 n4 m4 ha3 => ?_
+  have k4 : k ≤ n4 := Nat.le_trans k3 m4
+  refine Fresh.bind (fresh_eqFrom (h4.mono k4) (vbelow_constN _ _ _) _ _ ha3) fun a4 n5 m5 ha4 => ?_
+  exact fresh_eqFrom (h5.mono (Nat.le_trans k4 m5)) (vbelow_constN _ _ _) _ _ ha4
+
 /-! ## Evaluating an emitted circuit -/
 
 /-- Input bits `base .. base + m - 1` of `x` are the bits of `V < 2^m`. -/
@@ -346,7 +447,9 @@ Inputs and outputs least significant bit first.
 * `resp_fold`: `Z` at 0, `Zi` 130, `μ` 260. Outputs: `(Z + Zi μ) mod p` (130).
 * `resp_mac`: `Δ` at 0, `Z` 130, `K` 260, `M` 390. Output: `Δ Z + K = M (mod p)`.
 * `resp_gate`: `ok` at 0, `mac` 1, `last` 2 (8), `alert` 10 (16). Outputs: `pass = ok ∧ mac`, then
-  `pass · last` (8), then `pass · alert` (16). -/
+  `pass · last` (8), then `pass · alert` (16).
+* `resp_key_update`: `pass` at 0, inner plaintext byte `j` at `1 + 8 j` (`j < 6`). Output:
+  `pass ∧ keyUpdateInner` of the six bytes. -/
 
 def recordAct : B (Lin × Vector Lin 130) :=
   respRecord (inV 130 0) (inV 130 130) (inV 130 260) (inV 130 390) (inV 130 520) (inV 130 650) (inV 130 780)
@@ -457,6 +560,40 @@ theorem respGate_eval (x : Nat → Bool) (Vlast Valert : Nat) (hlast : Holds x 2
       (gateAct.run 26).val.2.2.toList)) (1 + 8 + i) (Lin.const false)) = _
     rw [getD_cons_append_right _ _ _ i hi]
     exact o3 i hi
+
+def keyUpdateAct : B Lin :=
+  respKeyUpdate (Lin.wire 0) (inV 8 1) (inV 8 9) (inV 8 17) (inV 8 25) (inV 8 33) (inV 8 41)
+
+def keyUpdateCircuit : Circuit := (circuit 49 keyUpdateAct fun o => [o]).norm
+
+/-- **The emitted `KeyUpdate` bit.** On any input with `pass` at 0 and inner plaintext byte `j`
+(`j < 6`) at `1 + 8 j`, output 0 is `pass ∧ keyUpdateInner` of the six bytes. -/
+theorem respKeyUpdate_eval (x : Nat → Bool) (V0 V1 V2 V3 V4 V5 : Nat) (h0 : Holds x 1 8 V0) (h1 : Holds x 9 8 V1)
+    (h2 : Holds x 17 8 V2) (h3 : Holds x 25 8 V3) (h4 : Holds x 33 8 V4) (h5 : Holds x 41 8 V5) :
+    (keyUpdateCircuit.outputs.getD 0 (Lin.const false)).val (keyUpdateCircuit.eval x) =
+      (x 0 && keyUpdateInner V0 V1 V2 V3 V4 V5) := by
+  have hw : (Lin.wire 0).below 49 = true := by
+    simp only [Lin.below, Lin.wire, List.all_cons, List.all_nil, Bool.and_true, decide_eq_true_eq]; omega
+  obtain ⟨hP, hin⟩ := circuit_eval_sound
+    (fresh_respKeyUpdate (k := 49) hw (vbelow_inV _ _ _ (by omega)) (vbelow_inV _ _ _ (by omega))
+      (vbelow_inV _ _ _ (by omega)) (vbelow_inV _ _ _ (by omega)) (vbelow_inV _ _ _ (by omega))
+      (vbelow_inV _ _ _ (by omega)))
+    (respKeyUpdate_sound (Lin.wire 0) (inV 8 1) (inV 8 9) (inV 8 17) (inV 8 25) (inV 8 33) (inV 8 41) V0 V1 V2 V3
+      V4 V5 h0.1 h1.1 h2.1 h3.1 h4.1 h5.1)
+    (fun o => [o]) x
+  have o := hP (h0.den (by omega) hin) (h1.den (by omega) hin) (h2.den (by omega) hin) (h3.den (by omega) hin)
+    (h4.den (by omega) hin) (h5.den (by omega) hin)
+  simp only [Lin.val_wire, hin 0 (by omega)] at o
+  simp only [keyUpdateCircuit, Circuit.output_norm, Circuit.eval_norm]
+  exact o
+
+/-- `keyUpdateInner` holds of the two `KeyUpdate` records and of no neighbour of either: another
+`request_update`, message type, length or content type. -/
+example : keyUpdateInner 24 0 0 1 0 22 = true ∧ keyUpdateInner 24 0 0 1 1 22 = true ∧
+    keyUpdateInner 24 0 0 1 2 22 = false ∧ keyUpdateInner 4 0 0 1 0 22 = false ∧
+    keyUpdateInner 24 0 0 2 0 22 = false ∧ keyUpdateInner 24 0 0 1 0 23 = false ∧
+    keyUpdateInner 24 1 0 1 0 22 = false := by
+  decide
 
 /-- The hypotheses are satisfiable, and each check takes both values: with all shares 0, `r = 0`
 and `T = s` the record passes, with `T = s + 1` it fails; `Δ Z + K = M` with all 0, not with

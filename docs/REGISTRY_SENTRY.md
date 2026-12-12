@@ -1,8 +1,8 @@
 # A registry sentry: what crates.io said, checked on-chain
 
 **Status (2026-12-12): an example program of sol-pqtlsn. On `main`, with LiteSVM tests; run end to end on a
-local validator (2026-12-10, before the layouts below). Its 2026-12-12 layouts (`PQRSART3`, no seat readings, OSV
-batches) are not on devnet yet: the devnet deployment (`sol/DEVNET.md`) predates them and must be redeployed. Not on
+local validator (2026-12-10, before the layouts below). Its 2026-12-12 layouts (`PQRSNTR4`, `PQRSART5`, no seat readings,
+OSV batches) are not on devnet yet: the devnet deployment (`sol/DEVNET.md`) predates them and must be redeployed. Not on
 mainnet.**
 
 The sentry is a Solana program built on sol-pqtlsn, which is itself a separate project built on the pqtlsn
@@ -30,7 +30,9 @@ says crates.io sent these bytes for this GET at this `Date`."
 - **Seats** are accepted by address, or by what they run: any attested seat (an Intel TDX seat whose quote the base
   program checked, `docs/DESIGN.md`, "Attested seats") whose record names a measurement the terms list, appraised
   at least as well as the terms' floors (Intel TCB status and evaluation number). A TD seat is a new address at
-  every boot; it is accepted by its measurement with no list edited, and each one counts, and is paid, as itself.
+  every boot; it is accepted by its measurement with no list edited. A reading keeps its attested seat's platform
+  (the PPID hash), and whoever counts readings counts what `pqtlsn_sol_wire::accept` makes of each seat: a listed
+  seat its address, an attested one its machine (several seat identities on one TDX host are one machine).
   Listing a measurement trusts every machine running that image: it tolerates a fault of one machine, not a break
   of the TEE or of the image, and one operator may run several such seats.
 - **Provers** are accepted by the request's submitter, if the terms list any. With none listed, anyone proves, the
@@ -70,7 +72,8 @@ artifact for good: nothing clears it, since nothing can say which reading lied. 
 then halted on that artifact by one seat. That is the price of failing closed. A consumer that needs availability
 as well should:
 - treat an alarm as blocking only when readings from k listed seats it believes have different operators agree on
-  the changed value (count the seats behind each side of the alarm, not the alarms);
+  the changed value (count the seats behind each side of the alarm, not the alarms; an attested seat by its
+  platform);
 - review an alarm raised by one seat by hand, and delist a seat whose reading no other seat backs;
 - pin seats it trusts for the first reading too, since the first reading is what every later one is compared with.
 
@@ -109,14 +112,17 @@ It carries five queries, all over `application/json`, each requiring a `Date`, b
 | 3 | `/version/created_at` | string |
 | 4 | `/version/yanked` | bool |
 
-**What `Record` checks.** The program rebuilds the template and the queries from (crate, version) itself. It
+**What `Record` checks.** The program rebuilds the template and the queries from (crate, version) itself. A
+reading is one response of a request: `Record` names it (`at`: the response's index and the list's per-request
+template digests, one for a single request); the program checks that the digests hash to the request's list digest
+and that the artifact's template is the one at that index, and reads that response's own values and `Date`. It
 refuses, each with its own code:
 
 | code | check |
 |---|---|
 | 1 `ACCOUNT` | the sentry or artifact account is not what it should be |
 | 2 `NOT_REQUEST` | the account is not a request of the pinned sol-pqtlsn program at its own address (the PDA of its requester, nonce and bump) |
-| 3 `NOT_FULFILLED` | the request is not FULFILLED |
+| 19 `NO_RESPONSE` | the request has no whole response at that index in which every query matched (`account::response`: FULFILLED, UNANSWERED or NO_ANSWER, read to its end), or the results account is not the request's |
 | 4 `POLICY` | the request is not joint |
 | 5 `SERVER` | the name and server key are not the sentry's name under a pinned key |
 | 6 `TEMPLATE` | the template is not this (crate, version)'s |
@@ -135,24 +141,34 @@ refuses, each with its own code:
 `created_at` is compared as nanoseconds, so a change in the number of fraction digits is not a change of time.
 
 **Accounts and instructions.**
-- **Sentry**, at `["sentry", creator]`:
-  - holds the source, the server name, up to 8 pinned keys, the accepted seats, measurements (with floors) and
-    provers (at most 8 together, `pqtlsn_sol_wire::accept`) and `max_age_s`; the base program is fixed at build;
-  - `Init` creates it (the creator becomes admin); `SetTerms` (admin only) replaces the keys, lists and limit.
-- **Artifact**, at `["artifact", sentry, Keccak(crate 0 version)]` (`PQRSART3`):
+- **Sentry**, at `["sentry", creator]` (`PQRSNTR4`):
+  - holds the source, `max_age_s`, and, each exactly its length: the server name, up to 8 pinned keys (with each
+    key's server id), the accepted seats, measurements (with floors) and provers (at most 8 together, in
+    `pqtlsn_sol_wire::accept`'s wire form, the account's last bytes); the base program is fixed at build. A head of
+    48 B, then the rest: 201 B for crates.io with one key, one seat and one measurement (847,175 lamports at
+    mainnet's rent, 2,575 a byte with the 128-byte overhead);
+  - `Init` creates it (the creator becomes admin); `SetTerms` (admin only, `[admin s w, sentry w, system]`)
+    replaces the keys, lists and limit and resizes the account to them: the admin pays the rent of what it adds
+    and takes back the rent of what it drops.
+- **Artifact**, at `["artifact", sentry, Keccak(crate 0 version)]` (`PQRSART5`):
   - `Track` creates it, anyone, who pays its rent;
-  - it keeps the first reading and the latest reading (231 B each: the request, the seat, the server id, the
-    checksum, the prover, `created_at`, `Date`, the slot, `yanked`, and for an attested seat its appraisal), the
-    counts, and the crate and version names at their exact lengths: 518 B and the names, 530 B for serde 1.0.215;
-  - it grows only when it must: the first yank appends the first yanked reading (231 B), the first alarm then
-    appends both readings copied, the slot and who raised it (502 B). The instruction's caller pays the growth's
-    rent. Its length says which slots it has.
-- **`Record`** (anyone) `[caller s w, sentry, artifact w, request, seat_record, system]` compares a fresh reading
+  - it keeps the first reading (263 B: the request, the seat, the server id, the checksum, the prover,
+    `created_at`, `Date`, the slot, `yanked`, and for an attested seat its appraisal and platform), the counts, and
+    the crate and version names at their exact lengths: 319 B and the names, 331 B for serde 1.0.215 (1,181,925
+    lamports);
+  - it grows only when it must, by slots in this order: the latest reading (263 B), once a reading other than the
+    first is the latest; the first yanked reading (263 B), only when it is neither the first nor the latest (a
+    yanked first or latest reading is marked where it is, not copied; when a newer reading replaces a yanked
+    latest, the yanked one moves to its own slot); the first alarm, both readings copied, the slot and who raised
+    it (566 B). The instruction's caller pays the growth's rent. Its head says which slots it has
+    (`LATEST_KEPT`, `FIRST_YANKED`, `ALARM`), and its length is exactly theirs.
+- **`Record {at}`** (anyone) `[caller s w, sentry, artifact w, request, seat_record, results, system]` compares a fresh reading
   with the first one. It takes the base program's attestation account of the request's seat (`["attest", seat]`,
   existing or not; any other address is refused), and keeps, with the reading, its seat, its prover and, for an
-  attested seat, the measurement and appraisal its record named then (a record never names its TD worse later).
-- **`Contradict`** (anyone) `[caller s w, sentry, artifact w, request_a, request_b, seat_record_a, seat_record_b,
-  system]` takes any two readings of any age that still exist.
+  attested seat, the measurement, appraisal and platform its record named then (a record never names its TD worse
+  later).
+- **`Contradict {at_a, at_b}`** (anyone) `[caller s w, sentry, artifact w, request_a, request_b, seat_record_a,
+  seat_record_b, results_a, results_b, system]` takes any two readings of any age that still exist.
 
 Nothing is kept per seat. An application that counts seats' readings (the lockfile attestation's `Fill`) reads
 each request itself while it is open, before its requester closes it, or takes the artifact's first or latest
@@ -189,9 +205,13 @@ What the sentry does:
 - **User-Agent.** The template's `User-Agent: pqtlsn/0.1` names the application and nothing else. A deployment
   that wants to give crates.io a contact needs a request builder that takes its own User-Agent; that header
   then becomes part of every reading's template.
-- **One request per reading.** `pqtlsn-sol sentry keep` sends one API request per reading. A reading pins the
-  sentry's own server key, so nothing probes the server for it.
-- **Pacing.** At least 1 s between one reading's end and the next one's start, and a session takes seconds anyway;
+- **One request per reading, batched.** `pqtlsn-sol sentry keep` sends one API request per reading, and reads
+  its list in batches: as many readings in one session as the largest response limit holds (`MAX_BUFFER`; 21 at the
+  3,028 bytes a version document took on 2026-12-12), one request a second on one connection. Its probe of the
+  registry (two requests in the clear, once per process) sets the check, the batch's size and its declared limits;
+  a reading pins the sentry's own server key. A response not read whole (a cut stream, an over-limit one) records
+  nothing, and that version is read again next round.
+- **Pacing.** One request a second inside a session, at least 1 s between one batch's end and the next one's start;
   `--every-s` is the time between the starts of two rounds over the list (default an hour).
 
 Measured at crates.io, 2026-12-10:
@@ -282,10 +302,10 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 |---|---|
 | keeper's transactions per reading | 9 (45,000 lamports in fees); the seat sends one more, its release |
 | wall time per reading | 7.2 to 7.8 s |
-| DREGG per reading | the seat fee, by default the seat's floor (a stock seat's for a checked request: 430 DREGG), to the seat's owner (nothing if you are the seat's owner), and the builders' fee on it, 5% (`docs/DESIGN.md` §4), escrowed with it and paid only if the seat is paid |
+| DREGG per reading | the seat fee, by default the seat's floor (a stock seat's for a checked request: 78 DREGG), to the seat's owner (nothing if you are the seat's owner), and the builders' fee on it, 5% (`docs/DESIGN.md` §4), escrowed with it and paid only if the seat is paid |
 | rent the keeper fronts per reading | the request, its escrow and the buffer (about 3 kB); all returned at `close-request` and `close-buffer` |
-| artifact | 1,056 B then. Now (`PQRSART3`, 2026-12-12) 518 B and the names: 530 B for serde 1.0.215, 1,707,000 lamports at mainnet's rent (2,575 a byte with the 128-byte overhead, 2026-12-12), the tracker's, kept; a first yank adds 231 B (594,825 lamports), a first alarm 502 B more, each the caller's |
-| sentry | 920 B then; 1,408 B now (its lists), the creator's |
+| artifact | 1,056 B then. Now (`PQRSART5`) 319 B and the names: 331 B for serde 1.0.215, 1,181,925 lamports at mainnet's rent (2,575 a byte with the 128-byte overhead), the tracker's, kept; a second reading that becomes the latest adds 263 B (677,225 lamports), a yank neither the first nor the latest another 263 B, a first alarm 566 B, each the caller's |
+| sentry | 920 B then; now its name, keys and lists exactly: 201 B for crates.io, one key, a seat and a measurement (847,175 lamports), the creator's |
 | alarm paths | `Record` 16,048 to 16,237 CU, `Contradict` 30,203 CU, `Track` 5,873 to 7,398 CU then; `Record` 19,087 to 28,123 CU in LiteSVM now (the larger ones grow the artifact) |
 | program | 53,408 B (SBF v3) at the build measured; 59,728 B at `9846e74`; 68,424 B on 2026-12-12 (the OSV batch builders, the growth) |
 
@@ -293,6 +313,12 @@ The lamport amounts in the first rows are this local validator's rent, not mainn
 and `settle` now also derive the builders' account and `settle` makes one more transfer (a fulfilled pool request's
 `settle` measured 20,930 CU in LiteSVM, 2026-12-10), and a cluster's first request pays the builders' account's rent
 once (`sol/DEPLOY.md`).
+
+A keeper's reading of a new version now takes four transactions of its own and the seat's release: the
+`CreateRequest` carrying the artifact's `Track` (`answer::create_with`), the upload with the commitment (two for
+a 3-kB response), and one settlement carrying `Record` (and, for a lockfile attestation, `Fill` and a yank's
+flag) before `Settle` and the closes (`cli::sentry::settle`). A refused part refuses the transaction it rides in
+and nothing of it lands; the parts then go alone and the settlement after them.
 
 ## What to do with it
 

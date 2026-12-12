@@ -28,6 +28,9 @@ struct Args {
     /// The key's last slot (the address follows from it).
     #[arg(long)]
     expiry: u64,
+    /// The key's height (`account::seat::HEIGHT`; a seat process's by default).
+    #[arg(long, default_value_t = pqtlsn_sol_wire::jorts::SEAT_HEIGHT as u8)]
+    height: u8,
     /// The genesis the seat declares (default: the profile's).
     #[arg(long)]
     genesis: Option<String>,
@@ -40,8 +43,8 @@ fn run(a: &Args) -> Res<String> {
     let genesis = pqtlsn_sol_client::net::addr("genesis", a.genesis.as_deref().unwrap_or(&ctx.profile.genesis))?;
     let owner = ctx.keypair()?;
     let ix = ctx.ix()?;
-    let seat = ix.pdas.seat(&owner.address(), &genesis, &pk, a.expiry, &lkh);
-    let landed = ctx.chain.send("create_seat", &[ix.create_seat(owner.address(), &genesis, &pk, a.expiry, &lkh)], &[&owner])?;
+    let seat = ix.pdas.seat(&owner.address(), &genesis, &pk, a.height, a.expiry, &lkh);
+    let landed = ctx.chain.send("create_seat", &[ix.create_seat(owner.address(), &genesis, &pk, a.height, a.expiry, &lkh)], &[&owner])?;
     eprintln!("{}", landed.line());
     Ok(pqtlsn_sol_seat::chain::base58(&seat))
 }

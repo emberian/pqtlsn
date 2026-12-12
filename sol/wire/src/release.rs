@@ -30,7 +30,7 @@
 //! which the seat reveals only after it read the commitment and the prover's proof verified. One
 //! leaf of the seat's key is spent per endorsed session.
 
-use crate::jorts::SIG_LEN;
+use crate::jorts::{sig_len, valid_height, MAX_SIG_LEN};
 use pqtlsn_wire::Keccak;
 
 /// Domain of [`Endorsement::digest`].
@@ -44,9 +44,11 @@ pub const MASKED_LEN: usize = 32;
 /// Bytes of a release token.
 pub const TOKEN_LEN: usize = 32;
 /// What the seat hands the prover for its buffer: the lock (32), the commit-by slot (8, LE), then
-/// the Jorts signature on [`Endorsement::digest`] ([`SIG_LEN`]). In the buffer right after its head
+/// the Jorts signature on [`Endorsement::digest`] in a field of [`MAX_SIG_LEN`] bytes: the
+/// signature (`jorts::sig_len` of the seat's height, `account::seat::HEIGHT`) and zeros after it,
+/// so the buffer's layout is one for every seat. In the buffer right after its head
 /// ([`crate::account::request::BUFFER_HEAD`]).
-pub const ENDORSEMENT_LEN: usize = 32 + 8 + SIG_LEN;
+pub const ENDORSEMENT_LEN: usize = 32 + 8 + MAX_SIG_LEN;
 
 /// The release lock of `token`: `Keccak-256(domain || token)`.
 #[must_use]
@@ -140,23 +142,38 @@ impl Endorsement {
     }
 
     /// The [`ENDORSEMENT_LEN`] bytes of a buffer's endorsement for this lock, commit-by slot and
-    /// `sig`.
+    /// `sig` (zeros after it); `None` for a signature longer than [`MAX_SIG_LEN`].
     #[must_use]
-    pub fn in_buffer(&self, sig: &[u8; SIG_LEN]) -> [u8; ENDORSEMENT_LEN] {
+    pub fn in_buffer(&self, sig: &[u8]) -> Option<[u8; ENDORSEMENT_LEN]> {
         let mut b = [0u8; ENDORSEMENT_LEN];
         b[..32].copy_from_slice(&self.lock);
         b[32..40].copy_from_slice(&self.commit_by.to_le_bytes());
-        b[40..].copy_from_slice(sig);
-        b
+        b.get_mut(40..40 + sig.len())?.copy_from_slice(sig);
+        Some(b)
     }
 }
 
-/// What a buffer carries of an endorsement: the lock, the commit-by slot and the signature.
+/// What a buffer carries of an endorsement: the lock, the commit-by slot and the signature field
+/// ([`MAX_SIG_LEN`] bytes: the signature, then zeros).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InBuffer<'a> {
     pub lock: &'a [u8; 32],
     pub commit_by: u64,
-    pub sig: &'a [u8; SIG_LEN],
+    pub sig: &'a [u8; MAX_SIG_LEN],
+}
+
+impl<'a> InBuffer<'a> {
+    /// The signature of a key of `height`: the field's first `jorts::sig_len(height)` bytes, if
+    /// every byte after them is zero (one encoding per signature); `None` otherwise or for a height
+    /// out of range.
+    #[must_use]
+    pub fn signature(&self, height: usize) -> Option<&'a [u8]> {
+        if !valid_height(height) {
+            return None;
+        }
+        let (sig, rest) = self.sig.split_at(sig_len(height));
+        rest.iter().all(|b| *b == 0).then_some(sig)
+    }
 }
 
 /// A buffer's endorsement split into its parts; `None` unless it is [`ENDORSEMENT_LEN`] bytes.
@@ -213,10 +230,19 @@ mod tests {
         }
         assert_eq!(Endorsement::from_bytes(&base.to_bytes()), Some(base));
         assert_eq!(Endorsement::from_bytes(&base.to_bytes()[1..]), None);
-        let sig = [9u8; SIG_LEN];
-        let b = base.in_buffer(&sig);
+        let sig = [9u8; MAX_SIG_LEN];
+        let b = base.in_buffer(&sig).unwrap();
         assert_eq!(endorsement_parts(&b), Some(InBuffer { lock: &base.lock, commit_by: 9, sig: &sig }));
         assert_eq!(endorsement_parts(&b[1..]), None);
+        assert!(base.in_buffer(&[9u8; MAX_SIG_LEN + 1]).is_none(), "longer than the field");
+        // A shorter key's signature: zeros after it, read back at its height and no other.
+        let short = [9u8; 868];
+        let b = base.in_buffer(&short).unwrap();
+        let parts = endorsement_parts(&b).unwrap();
+        assert_eq!(parts.signature(10), Some(&short[..]));
+        assert_eq!(parts.signature(9), None, "a 9-height signature with bytes after it: no");
+        assert_eq!(parts.signature(0), None);
+        assert_eq!(endorsement_parts(&base.in_buffer(&sig).unwrap()).unwrap().signature(16), Some(&sig[..]));
         assert_ne!(lock(&H, &[1; 32]), lock(&H, &[2; 32]));
         // A lock is not the bare hash of its token: a digest signed elsewhere is no lock.
         assert_ne!(lock(&H, &[1; 32]), H.hashv(&[&[1u8; 32]]));

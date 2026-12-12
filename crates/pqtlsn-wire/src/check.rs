@@ -1,7 +1,14 @@
 //! The response check's commit rule (`pqtlsn_mpc::respcheck`): which committed response records
-//! a session that ran the check stands behind. The prover applies it to the check's verdicts
-//! before it commits; an application that opens what was committed applies the same rule to it,
-//! so both judge by this code.
+//! a session that ran the check stands behind, and after which of them the server's next traffic
+//! secret applies. The prover applies it to the check's verdicts before it commits (and the check
+//! itself to know which key reads the next record); an application that opens what was committed
+//! applies the same rule to it, so both judge, and both move to the next key, by this code.
+//!
+//! A server `KeyUpdate` is followed only as a record whose whole inner plaintext is the message
+//! ([`key_update`]): the check sees that much of a record (one bit, `resp_key_update`) and nothing
+//! of how handshake messages are framed across records. A `KeyUpdate` sharing its record with
+//! another message, or split across records, moves neither side, so both read the next record
+//! under the same key; a server that sent one gets its next records refused by the check.
 
 /// The check's bit for every record's tag and content type ([`crate::table::Check::Tags`]).
 pub const TAGS: u8 = 1;
@@ -24,6 +31,22 @@ pub const NO_CLOSE: u32 = 6;
 
 /// [`step`]'s state bit: a `close_notify` passed.
 pub const CLOSED: u32 = 1 << 31;
+/// [`step`]'s state bit, set only by the record just judged: it is a server `KeyUpdate`
+/// ([`key_update`]) the rule admits, so the next record is read under the next traffic secret,
+/// from sequence number 0 (RFC 8446 section 7.2). See [`updates`].
+pub const UPDATE: u32 = 1 << 30;
+/// The largest record index a refusal names (the bits below [`UPDATE`]).
+const INDEX_MAX: u32 = 0x3f_ffff;
+
+/// Whether a record's whole inner plaintext (content then type, padding included) is one
+/// `KeyUpdate` and nothing else: type 24, length 1, `request_update` 0 or 1, content type 22
+/// (handshake). The one predicate the check computes in the computation
+/// (`PqTlsn.Circuit.RespCheck.keyUpdateInner`, `respKeyUpdate_eval`) and an opening application
+/// computes on the decrypted record. It does not depend on the record layer's AEAD.
+#[must_use]
+pub const fn key_update(inner: &[u8]) -> bool {
+    matches!(inner, [24, 0, 0, 1, 0 | 1, 22])
+}
 
 /// Whether an alert's content (`level, description`, the inner plaintext less its type byte) is
 /// `close_notify`: two bytes, description 0. Its level is not part of it: in TLS 1.3 an alert's
@@ -35,13 +58,16 @@ pub const fn close_notify(alert: &[u8]) -> bool {
 }
 
 /// The rule, one record at a time. `rule` starts at 0; a record is `index` with its tag valid or
-/// not, its last inner-plaintext byte `last` (the content type unless it was padded), and
-/// `close_notify` whether its inner plaintext is the three bytes of an alert with description 0.
-/// Handshake and application data pass; a `close_notify` closes ([`CLOSED`]); anything after it,
+/// not, its last inner-plaintext byte `last` (the content type unless it was padded),
+/// `close_notify` whether its inner plaintext is the three bytes of an alert with description 0,
+/// and `key_update` whether its tag is valid and its inner plaintext is one `KeyUpdate`
+/// ([`key_update`]). Handshake and application data pass; a `KeyUpdate` passes and sets
+/// [`UPDATE`] for the next record alone; a `close_notify` closes ([`CLOSED`]); anything after it,
 /// or anything else, is refused: `index << 8 | kind` (kinds [`BAD_TAG`] to [`AFTER_CLOSE`]), which
 /// stays.
 #[must_use]
-pub const fn step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: bool) -> u32 {
+pub const fn step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: bool, key_update: bool) -> u32 {
+    let rule = rule & !UPDATE;
     if refusal(rule) != 0 {
         return rule;
     }
@@ -51,6 +77,7 @@ pub const fn step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: b
         AFTER_CLOSE
     } else {
         match last {
+            22 if key_update => return rule | UPDATE,
             22 | 23 => 0,
             21 if close_notify => return rule | CLOSED,
             21 => ALERT,
@@ -61,8 +88,16 @@ pub const fn step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: b
     if kind == 0 {
         rule
     } else {
-        rule | kind | (if index < 0x7f_ffff { index } else { 0x7f_ffff }) << 8
+        rule | kind | (if index < INDEX_MAX { index } else { INDEX_MAX }) << 8
     }
+}
+
+/// Whether the record [`step`] just judged into `rule` moves the server to its next traffic
+/// secret: the next record is read under it, numbered from 0. The check derives the next key
+/// on this, and so does an opening application; nothing else moves either.
+#[must_use]
+pub const fn updates(rule: u32) -> bool {
+    rule & UPDATE != 0
 }
 
 /// The refusal's kind in a [`step`] state (0 none).
@@ -74,18 +109,74 @@ pub const fn refusal(rule: u32) -> u32 {
 /// The rule's verdict on all `records` (at least one) judged into `rule` under the check bits
 /// `check` ([`TAGS`], [`CLOSE`]): `Some(index << 8 | kind)` for the first refusal, or under
 /// [`CLOSE`] `Some(last << 8 | NO_CLOSE)` for records that do not end in a `close_notify`; `None`
-/// when the rule admits them (or there is no check).
+/// when the rule admits them (or there is no check). `over`: the records cross the request's
+/// declared limit at their last record ([`crate::records::Over::Crossed`]); the server sent more
+/// than the limit, so the stream was cut there by the rule and [`NO_CLOSE`] does not apply.
 #[must_use]
-pub const fn verdict(rule: u32, records: u32, check: u8) -> Option<u32> {
+pub const fn verdict(rule: u32, records: u32, check: u8, over: bool) -> Option<u32> {
     if check & TAGS == 0 {
         return None;
     }
     if refusal(rule) != 0 {
-        return Some(rule & !CLOSED);
+        return Some(rule & !(CLOSED | UPDATE));
     }
-    if check & CLOSE != 0 && rule & CLOSED == 0 {
+    if check & CLOSE != 0 && rule & CLOSED == 0 && !over {
         let last = records.saturating_sub(1);
-        return Some(NO_CLOSE | (if last < 0x7f_ffff { last } else { 0x7f_ffff }) << 8);
+        return Some(NO_CLOSE | (if last < INDEX_MAX { last } else { INDEX_MAX }) << 8);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two `KeyUpdate` records, and every inner plaintext one byte away from them (another
+    /// value at any position, a byte more, a byte fewer, padding): only the two.
+    #[test]
+    fn a_key_update_is_exactly_the_lone_message() {
+        for b in [0u8, 1] {
+            let ku = [24, 0, 0, 1, b, 22];
+            assert!(key_update(&ku));
+            for at in 0..6 {
+                for v in 0..=255u8 {
+                    let mut x = ku;
+                    x[at] = v;
+                    assert_eq!(key_update(&x), x == [24, 0, 0, 1, 0, 22] || x == [24, 0, 0, 1, 1, 22], "{x:?}");
+                }
+            }
+            assert!(!key_update(&[24, 0, 0, 1, b, 0, 22]), "a byte between the message and the type");
+            assert!(!key_update(&[24, 0, 0, 1, b, 22, 0]), "padded");
+            assert!(!key_update(&[24, 0, 0, 1, b]), "no type byte");
+            assert!(!key_update(&[4, 0, 0, 1, 0, 24, 0, 0, 1, b, 22]), "after a ticket in one record");
+        }
+    }
+
+    /// [`UPDATE`] is set by an admitted `KeyUpdate` record for the next record alone; the same
+    /// record judged without its `key_update` fact (the control) passes as handshake and moves
+    /// nothing; a refused stream, or one past its `close_notify`, moves nothing; the refusal a
+    /// `KeyUpdate` leads to names its index and carries no [`UPDATE`] into the verdict.
+    #[test]
+    fn the_rule_moves_the_key_after_an_admitted_key_update_only() {
+        let after = step(step(0, 0, true, 23, false, false), 1, true, 22, false, true);
+        assert!(updates(after));
+        assert_eq!(refusal(after), 0);
+        let next = step(after, 2, true, 23, false, false);
+        assert!(!updates(next), "for the next record alone");
+        assert_eq!(next, 0);
+        assert!(!updates(step(0, 1, true, 22, false, false)), "control: a handshake record that is not one");
+        assert!(!updates(step(step(0, 0, false, 0, false, false), 1, true, 22, false, true)), "after a refusal");
+        let closed = step(0, 0, true, 21, true, false);
+        let late = step(closed, 1, true, 22, false, true);
+        assert!(!updates(late) && refusal(late) == AFTER_CLOSE, "after close_notify");
+        // A refusal right after an update: its index, without the update bit.
+        let bad = step(after, 2, false, 0, false, false);
+        assert_eq!(verdict(bad, 3, TAGS, false), Some(2 << 8 | BAD_TAG));
+        // An update as the last record, under CLOSE: no close_notify.
+        assert_eq!(verdict(after, 2, TAGS | CLOSE, false), Some(1 << 8 | NO_CLOSE));
+        assert_eq!(verdict(after, 2, TAGS, false), None);
+        // The index a refusal names stops below the update bit.
+        assert_eq!(step(0, u32::MAX, false, 0, false, false), BAD_TAG | INDEX_MAX << 8);
+        assert!(!updates(step(0, u32::MAX, false, 0, false, false)));
+    }
 }

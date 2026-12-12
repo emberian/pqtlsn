@@ -247,8 +247,13 @@ rules! {
 
     // A session for a request: the hello (and `Commit`, the backstop).
     RequestNeedsDeferred: Seat @ Hello => "a session for a request account releases deferred, after the program fixed the response",
-    /// The program opens records with ChaCha20-Poly1305 and nothing else.
-    ChainSuite: Seat @ Hello => "a session for a request runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite",
+    /// The program opens records with ChaCha20-Poly1305 or AES-128-GCM and nothing else (not
+    /// AES-256-GCM: its SHA-384 key schedule and 48-byte secret are not the program's).
+    ChainSuite: Seat @ Hello => "a session for a request runs TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256: the program opens no other suite",
+    /// A pool request may demand the response check, and the check reads ChaCha20-Poly1305 records
+    /// only (`pqtlsn_wire::table::Rule::CheckProfile`): an AES-128-GCM session serves a
+    /// self-proving request.
+    PoolSuite: Seat @ Hello => "a pool request runs TLS_CHACHA20_POLY1305_SHA256: the response check a pool request relies on reads no other suite",
     ShapeMismatch: Seat @ Hello => "the request account's shape does not allow this request split",
     CheckNotRun: Seat @ Hello => "the request account demands a response check this session does not run",
     /// An authenticated-only request (every pool request) and an asymmetric session.
@@ -326,8 +331,11 @@ pub const fn serves(r: &Request, s: &Session) -> Result<(), Rule> {
     if !matches!(s.release, Release::Deferred) {
         return Err(Rule::RequestNeedsDeferred);
     }
-    if !matches!(s.suite, Suite::ChaCha20Poly1305Sha256) {
+    if !matches!(s.suite, Suite::ChaCha20Poly1305Sha256 | Suite::Aes128GcmSha256) {
         return Err(Rule::ChainSuite);
+    }
+    if matches!(s.suite, Suite::Aes128GcmSha256) && matches!(r.mode, Mode::Pool) {
+        return Err(Rule::PoolSuite);
     }
     match shape_of(s.split) {
         Some(shape) if shape as u8 == r.shape as u8 => {}
@@ -571,11 +579,11 @@ mod tests {
     }
 
     /// No seat runs a session the program will refuse: a deferred session the notary's table
-    /// accepts over the program's suite serves a policy the program takes.
+    /// accepts over a suite the program opens serves a policy the program takes.
     #[test]
     fn every_deferred_session_the_hello_admits_serves_a_policy() {
         let mut admitted = 0;
-        for s in Session::all().filter(|s| s.release == Release::Deferred && s.suite == Suite::ChaCha20Poly1305Sha256 && table::session(s).is_ok()) {
+        for s in Session::all().filter(|s| s.release == Release::Deferred && s.suite != Suite::Aes256GcmSha384 && table::session(s).is_ok()) {
             admitted += 1;
             assert!(Request::all().any(|r| serve(&r, &s).is_ok()), "{s:?} is admitted and serves no request");
         }
@@ -665,7 +673,7 @@ mod tests {
             assert!(seen.contains(r), "{r:?} refuses nothing");
             assert!(!r.why().is_empty());
         }
-        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 25);
+        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 26);
     }
 
     /// The supported combinations, counted: a change to the table shows here.
@@ -675,13 +683,20 @@ mod tests {
         assert!(all.iter().all(|c| verdict(c).is_ok()));
         assert_eq!(Request::COUNT, 48);
         // A joint, unchecked request: both engines, any group, bound at the hello or by a
-        // message, the session running any check.
+        // message, the session running any check under ChaCha20-Poly1305 and none under
+        // AES-128-GCM.
         let joint =
             Request { mode: Mode::SelfProving, shape: Shape::Joint, check: Check::Off, prover_pay: ProverPay::OnAnswer, engines: Engines::Any };
-        assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * 3);
+        assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * (3 + 1));
         // Authenticated-only: half of them, none asymmetric.
         let auth = Request { engines: Engines::AuthenticatedOnly, ..joint };
-        assert_eq!(Session::all().filter(|s| serve(&auth, s).is_ok()).count(), 3 * 2 * 3);
+        assert_eq!(Session::all().filter(|s| serve(&auth, s).is_ok()).count(), 3 * 2 * (3 + 1));
+        // A pool request: ChaCha20-Poly1305 only.
+        let pool = Request { mode: Mode::Pool, ..auth };
+        assert!(Session::all().filter(|s| serve(&pool, s).is_ok()).all(|s| s.suite == Suite::ChaCha20Poly1305Sha256));
+        let aes = Session::all().find(|s| s.suite == Suite::Aes128GcmSha256 && serve(&auth, s).is_ok()).unwrap();
+        assert_eq!(serve(&pool, &aes), Err(Refusal::Sol(Rule::PoolSuite)));
+        assert_eq!(serve(&auth, &Session { suite: Suite::Aes256GcmSha384, ..aes }), Err(Refusal::Sol(Rule::ChainSuite)));
         assert!(Session::all().filter(|s| serve(&auth, s).is_ok()).all(|s| s.engine == Engine::Authenticated));
         // A prover-held tail under a check: never asking the server.
         let tail = Request { shape: Shape::ProverTail, check: Check::Tags, ..joint };
@@ -757,6 +772,7 @@ mod tests {
         assert_eq!((Check::Tags as u8, Check::TagsAndClose as u8), (rq::CHECK_TAGS, rq::CHECK_TAGS | rq::CHECK_CLOSE));
         assert_eq!((ProverPay::OnAnswer as u8, ProverPay::OnMatch as u8), (rq::PAY_ON_ANSWER, rq::PAY_ON_MATCH));
         assert_eq!((Engines::Any as u8, Engines::AuthenticatedOnly as u8), (rq::ENGINES_ANY, rq::ENGINES_AUTHENTICATED_ONLY));
+        assert_eq!((Suite::Aes128GcmSha256 as u8, Suite::ChaCha20Poly1305Sha256 as u8), (rq::SUITE_AES_128_GCM, rq::SUITE_CHACHA20_POLY1305));
         assert_eq!(Request::of(0, 0, 2, 0, 0), None, "close without tags");
         assert_eq!(Request::of(0, 0, 0, 0, 2), None, "an engines byte with no meaning");
         assert_eq!((Engines::default_for(Mode::Pool), Engines::default_for(Mode::SelfProving)), (Engines::AuthenticatedOnly, Engines::Any));

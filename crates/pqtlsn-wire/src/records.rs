@@ -40,6 +40,41 @@ pub const MAX_PAYLOAD: usize = (1 << 14) + 256;
 /// carries (its one joint record).
 pub const MAX_REQUEST_RECORD: usize = (1 << 14) - 1;
 
+/// The most requests one session sends, each its own request record (`pqtlsn_tls::request`).
+pub const MAX_REQUESTS: usize = 32;
+
+/// Where a response's records stand against a declared limit ([`over_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// Every record is within both limits.
+    Within,
+    /// Records `0..at` are within both limits, records `0..=at` are not, and record `at` is the
+    /// last: the stream an honest prover commits when the server sends more than the limit.
+    Crossed { at: u32 },
+    /// Records follow the one that crossed a limit: never committable.
+    Past,
+}
+
+/// [`Over`] of records of framed lengths `lens` (each `5 + payload`, the tag included, as a
+/// buffer holds it) against at most `max_records` records and `max_bytes` bytes. The one function
+/// the prover's read, its commit rule, the seat and the program judge a limit by.
+#[must_use]
+pub fn over_limit(lens: impl IntoIterator<Item = usize>, max_records: u32, max_bytes: u32) -> Over {
+    let (mut count, mut bytes) = (0u64, 0u64);
+    let mut crossed: Option<u32> = None;
+    for len in lens {
+        if crossed.is_some() {
+            return Over::Past;
+        }
+        count += 1;
+        bytes = bytes.saturating_add(len as u64);
+        if count > u64::from(max_records) || bytes > u64::from(max_bytes) {
+            crossed = Some(u32::try_from(count - 1).unwrap_or(u32::MAX));
+        }
+    }
+    crossed.map_or(Over::Within, |at| Over::Crossed { at })
+}
+
 /// Frontier depth of one record's tree: at most `1 + ceil(16,640 / 64) = 261` leaves.
 pub const RECORD_DEPTH: usize = 10;
 /// Frontier depth of the tree over records: fewer than `2^16` records per direction.
@@ -380,6 +415,20 @@ mod tests {
         r[..3].copy_from_slice(&[0x17, 0x03, 0x03]);
         r[3..5].copy_from_slice(&(len as u16).to_be_bytes());
         r
+    }
+
+    /// The limit is crossed by the first record past either bound, which is kept; a record after
+    /// it is past the limit. At the bounds exactly, every record is within.
+    #[test]
+    fn a_limit_is_crossed_by_one_record_and_past_after_it() {
+        assert_eq!(over_limit([], 0, 0), Over::Within);
+        assert_eq!(over_limit([100, 100, 100], 3, 300), Over::Within, "both limits met exactly");
+        assert_eq!(over_limit([100, 100, 100], 2, 300), Over::Crossed { at: 2 }, "the record limit");
+        assert_eq!(over_limit([100, 100, 100], 3, 299), Over::Crossed { at: 2 }, "the byte limit");
+        assert_eq!(over_limit([100, 100, 100], 3, 150), Over::Past, "a record after the crossing one");
+        assert_eq!(over_limit([400], 3, 300), Over::Crossed { at: 0 });
+        assert_eq!(over_limit([100; 4], 1, 10_000), Over::Past);
+        assert_eq!(over_limit([1 << 15; 3], u32::MAX, u32::MAX), Over::Within);
     }
 
     /// Design D11: a buffer seals only as whole records, each header `17 03 03` with a length a

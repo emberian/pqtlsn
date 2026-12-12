@@ -6,7 +6,7 @@
 //!
 //! A child module of `process`, for its account helpers.
 
-use super::{check, create_pda, e, err, rd_u32, signer, wr, BAD, SIGNER, STATE};
+use super::{check, create_canonical, e, err, rd_u32, signer, wr, BAD, SIGNER, STATE};
 use crate::chain::{self, SolSha};
 use pinocchio::account::{AccountView, Ref};
 use pinocchio::address::Address;
@@ -20,7 +20,7 @@ use pqtlsn_attest::x509::{self, Crl};
 use pqtlsn_attest::{binding, precompile, P256};
 use pqtlsn_sbf_crypto::hkdf::Sha256 as _;
 use pqtlsn_sol_wire::account::seat as st;
-use pqtlsn_sol_wire::attest::{self as wa, attestation as at};
+use pqtlsn_sol_wire::attest::{self as wa, appraisal as ap, attestation as at};
 #[cfg(feature = "attest-test-root")]
 use pqtlsn_sol_wire::base58_32;
 
@@ -187,7 +187,7 @@ pub(super) fn post_ca(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramR
     let (_, t) = now()?;
     let record = col::ca_record(d, &ROOT, t, &Precompiled { ixs: &ixs }).map_err(refused)?;
     let key_hash = Sha.hashv_one(&record[col::ca_record::KEY..col::ca_record::KEY + 64]);
-    create_pda(id, payer, ca, &[wa::CA_SEED, &key_hash], wa::ca::LEN, id)?;
+    create_canonical(id, payer, ca, &[wa::CA_SEED, &key_hash], wa::ca::LEN, id)?;
     let mut s = ca.try_borrow_mut()?;
     wr(&mut s, 0, &wa::ca::MAGIC)?;
     wr(&mut s, wa::ca::RECORD, &record)
@@ -214,7 +214,7 @@ pub(super) fn post_crl(id: &Address, a: &mut [AccountView], d: &[u8]) -> Program
 
 /// The checks and the write of a CRL post, whichever way its signature was verified (`ecdsa`):
 /// the root's CRL (`issuer` `None`) or the CRL of the held PCK CA `issuer`.
-fn crl_into(id: &Address, payer: &AccountView, crl: &mut AccountView, issuer: Option<&AccountView>, d: &[u8], ecdsa: &impl P256) -> ProgramResult {
+fn crl_into(id: &Address, payer: &AccountView, crl: &mut AccountView, issuer: Option<&AccountView>, d: &[u8], ecdsa: &dyn P256) -> ProgramResult {
     if d.len() > wa::crl::MAX_DER {
         return Err(BAD);
     }
@@ -233,7 +233,7 @@ fn crl_into(id: &Address, payer: &AccountView, crl: &mut AccountView, issuer: Op
     };
     c.check(cn, &key, t, ecdsa).map_err(refused)?;
     if crl.data_len() == 0 {
-        create_pda(id, payer, crl, &[wa::CRL_SEED, &seed], wa::crl::LEN, id)?;
+        create_canonical(id, payer, crl, &[wa::CRL_SEED, &seed], wa::crl::LEN, id)?;
     } else {
         let old = held_crl(crl, id, &seed)?;
         let prev = Crl::parse(crl_der(&old)?).map_err(refused)?;
@@ -294,7 +294,7 @@ fn json_into(
     sig: &[u8; 64],
     doc: &[u8],
     tcb: bool,
-    ecdsa: &impl P256,
+    ecdsa: &dyn P256,
 ) -> ProgramResult {
     let (_, t) = now()?;
     let signer = tcb_signing(signing, rc, id, t)?;
@@ -307,7 +307,7 @@ fn json_into(
     // (issue, evaluation number, signer) of what is held, if anything.
     let prev = if acct.data_len() == 0 {
         let seeds: [&[u8]; 2] = if tcb { [wa::TCB_SEED, fmspc] } else { [wa::QE_SEED, &[]] };
-        create_pda(id, payer, acct, &seeds[..if tcb { 2 } else { 1 }], body + len, id)?;
+        create_canonical(id, payer, acct, &seeds[..if tcb { 2 } else { 1 }], body + len, id)?;
         None
     } else {
         let h = held(acct, id, body + len, &magic)?;
@@ -380,7 +380,8 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         .filter(|u| *u != 0)
         .ok_or_else(|| refused(pqtlsn_attest::Error::Expired("the clock is outside a seat's range")))?;
     let (genesis, pk, link_key, by_owner, first) = {
-        let s = held(seat, id, st::LEN, &st::MAGIC)?;
+        super::check_seat(seat, id)?;
+        let s = seat.try_borrow()?;
         let by_owner = s[st::OWNER..st::OWNER + 32] == *owner.address().as_array();
         super::seat_live(&s, slot)?;
         // A seat is taken for the first time only if it never rotated and no `Commit` took an
@@ -393,7 +394,7 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         // taken under a key of its owner's, rotate to a TD's key and register that TD's quote,
         // which binds the key and the link key but not the seat.
         let first = rd_u32(&s, st::ATTESTED_UNTIL)? == 0;
-        if first && (rd_u32(&s, st::EPOCH)? != 0 || s[st::LEAVES..st::BUMP].iter().any(|&b| b != 0)) {
+        if first && (rd_u32(&s, st::EPOCH)? != 0 || s[st::LEAVES..].iter().any(|&b| b != 0)) {
             return Err(refused(pqtlsn_attest::Error::Mismatch("a seat that rotated or endorsed a commitment is not attested afterwards")));
         }
         let g: [u8; 32] = s[st::GENESIS..st::GENESIS + 32].try_into().map_err(|_| STATE)?;
@@ -443,7 +444,7 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         if !by_owner {
             return Err(SIGNER);
         }
-        create_pda(id, owner, att, &[wa::ATTEST_SEED, &seat_addr], at::LEN, id)?
+        create_canonical(id, owner, att, &[wa::ATTEST_SEED, &seat_addr], at::LEN, id)?
     } else {
         let h = held(att, id, at::LEN, &at::MAGIC)?;
         if h[at::SEAT..at::SEAT + 32] != seat_addr {
@@ -452,22 +453,24 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         // Which TD the record names is fixed at its creation, for the owner too. Any TD can quote
         // a seat's public key: a quote of another one, registered after a release, would change
         // what a consumer reads of the answers the seat already gave.
+        let ap = &h[at::APPRAISAL..];
         let same_td = h[at::PK..at::PK + 40] == pk
-            && h[at::MEASUREMENT_VERSION] == binding::MEASUREMENT_VERSION
-            && h[at::MEASUREMENT..at::MEASUREMENT + 32] == r.measurement
+            && ap[ap::MEASUREMENT_VERSION] == binding::MEASUREMENT_VERSION
+            && ap[ap::IMAGE..ap::IMAGE + 32] == r.image
+            && ap[ap::PLATFORM..ap::PLATFORM + 32] == r.platform
             && h[at::LINK_KEY_HASH..at::LINK_KEY_HASH + 32] == *p.link_key_hash
-            && h[at::ROOT..at::ROOT + 32] == ROOT_ID
-            && h[at::PLATFORM] == wa::PLATFORM_TDX
-            && h[at::PPID_HASH..at::PPID_HASH + 32] == r.ppid_hash
-            && h[at::MROWNER..at::MROWNER + 48] == r.mrowner;
+            && ap[ap::ROOT..ap::ROOT + 32] == ROOT_ID
+            && ap[ap::TEE] == wa::TEE_TDX
+            && ap[ap::PPID_HASH..ap::PPID_HASH + 32] == r.ppid_hash
+            && ap[ap::MROWNER..ap::MROWNER + 48] == r.mrowner;
         if !same_td {
             return Err(refused(pqtlsn_attest::Error::Mismatch("the evidence is not of the TD the record names")));
         }
         // Nor does a renewal make the appraisal worse: the same TD quoted under an older TCB
         // level, or rated worse by newer collateral, does not renew (a new seat is registered for
-        // it), so the record of a past answer's seat never reads worse than when it was released.
-        let held_date = i64::from_le_bytes(h[at::TCB_DATE..at::TCB_DATE + 8].try_into().map_err(|_| STATE)?);
-        if r.status > h[at::STATUS] || r.tcb_date < held_date || r.tcb_eval < rd_u32(&h, at::TCB_EVAL)? {
+        // it).
+        let held_date = i64::from_le_bytes(ap[ap::TCB_DATE..ap::TCB_DATE + 8].try_into().map_err(|_| STATE)?);
+        if r.status > ap[ap::STATUS] || r.tcb_date < held_date || r.tcb_eval < rd_u32(ap, ap::TCB_EVAL)? {
             return Err(refused(pqtlsn_attest::Error::Tcb("the appraisal is worse than the record's")));
         }
         // Anyone may renew: nothing in a renewal is the sender's to choose, but the endpoint
@@ -478,46 +481,95 @@ fn register_tdx(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
         h[at::BUMP]
     };
     let mut s = att.try_borrow_mut()?;
+    // Who paid the record's rent: the owner at the first registration, kept by every renewal.
+    let payer: [u8; 32] = if first { *owner.address().as_array() } else { s[at::PAYER..at::PAYER + 32].try_into().map_err(|_| STATE)? };
     s.fill(0);
     wr(&mut s, 0, &at::MAGIC)?;
     wr(&mut s, at::SEAT, &seat_addr)?;
-    s[at::PLATFORM] = wa::PLATFORM_TDX;
-    s[at::EVIDENCE] = r.evidence;
-    s[at::ALGORITHM] = r.algorithm;
-    s[at::STATUS] = r.status;
-    s[at::MEASUREMENT_VERSION] = binding::MEASUREMENT_VERSION;
-    s[at::PCK_CA] = r.pck_ca;
-    s[at::SGX_TYPE] = r.sgx_type;
-    s[at::PLATFORM_FLAGS] = r.platform_flags;
     wr(&mut s, at::PK, &pk)?;
-    wr(&mut s, at::MEASUREMENT, &r.measurement)?;
+    wr(&mut s, at::PAYER, &payer)?;
     wr(&mut s, at::LINK_KEY_HASH, p.link_key_hash)?;
-    wr(&mut s, at::ROOT, &ROOT_ID)?;
-    wr(&mut s, at::TCB_DATE, &r.tcb_date.to_le_bytes())?;
-    wr(&mut s, at::TCB_EVAL, &r.tcb_eval.to_le_bytes())?;
-    s[at::N_ADVISORIES] = r.advisories.n | if r.advisories.incomplete { at::ADVISORIES_INCOMPLETE } else { 0 };
-    s[at::BUMP] = bump;
     wr(&mut s, at::SLOT, &slot.to_le_bytes())?;
-    wr(&mut s, at::UNIX, &t.to_le_bytes())?;
     wr(&mut s, at::VALID_UNTIL, &valid_until.to_le_bytes())?;
     wr(&mut s, at::QUOTE_SLOT, &p.slot.to_le_bytes())?;
     wr(&mut s, at::COLLATERAL_ISSUED, &r.collateral_issued.to_le_bytes())?;
     wr(&mut s, at::QUOTE_DIGEST, &r.quote_digest)?;
-    wr(&mut s, at::FMSPC, &r.fmspc)?;
-    wr(&mut s, at::PPID_HASH, &r.ppid_hash)?;
-    wr(&mut s, at::MROWNER, &r.mrowner)?;
-    for (i, id) in r.advisories.ids().iter().enumerate() {
-        wr(&mut s, at::ADVISORIES + 2 * i, &id.to_le_bytes())?;
-    }
     wr(&mut s, at::ENDPOINT, p.endpoint)?;
+    s[at::BUMP] = bump;
+    {
+        let a = &mut s[at::APPRAISAL..];
+        a[ap::TEE] = wa::TEE_TDX;
+        a[ap::EVIDENCE] = r.evidence;
+        a[ap::ALGORITHM] = r.algorithm;
+        a[ap::STATUS] = r.status;
+        a[ap::MEASUREMENT_VERSION] = binding::MEASUREMENT_VERSION;
+        a[ap::PCK_CA] = r.pck_ca;
+        a[ap::SGX_TYPE] = r.sgx_type;
+        a[ap::PLATFORM_FLAGS] = r.platform_flags;
+        wr(a, ap::TCB_DATE, &r.tcb_date.to_le_bytes())?;
+        wr(a, ap::UNIX, &t.to_le_bytes())?;
+        wr(a, ap::TCB_EVAL, &r.tcb_eval.to_le_bytes())?;
+        wr(a, ap::FMSPC, &r.fmspc)?;
+        a[ap::N_ADVISORIES] = r.advisories.n | if r.advisories.incomplete { ap::ADVISORIES_INCOMPLETE } else { 0 };
+        wr(a, ap::IMAGE, &r.image)?;
+        wr(a, ap::PLATFORM, &r.platform)?;
+        wr(a, ap::ROOT, &ROOT_ID)?;
+        wr(a, ap::PPID_HASH, &r.ppid_hash)?;
+        wr(a, ap::MROWNER, &r.mrowner)?;
+        for (i, id) in r.advisories.ids().iter().enumerate() {
+            wr(a, ap::ADVISORIES + 2 * i, &id.to_le_bytes())?;
+        }
+    }
     // The seat is committed with and releases until then, and from its first registration never
     // rotates.
     wr(&mut seat.try_borrow_mut()?, st::ATTESTED_UNTIL, &attested_until.to_le_bytes())?;
-    chain::log_data(&[&b"attested"[..], &seat_addr, &r.measurement, &[r.status]]);
+    chain::log_data(&[&b"attested"[..], &seat_addr, &r.image, &r.platform, &[r.status]]);
     Ok(())
 }
 
-const _: () = assert!(at::MAX_ADVISORIES == pqtlsn_attest::collateral::AdvisorySet::CAP);
+const _: () = assert!(ap::MAX_ADVISORIES == pqtlsn_attest::collateral::AdvisorySet::CAP);
+
+/// `record` is the attestation record of `seat`: the program's, of its layout, naming the seat,
+/// at `[ATTEST_SEED, seat]` by the bump it stores (`Commit` of an attested seat, which copies its
+/// appraisal into the request).
+pub(super) fn check_record(id: &Address, record: &AccountView, seat: &Address) -> ProgramResult {
+    let h = held(record, id, at::LEN, &at::MAGIC)?;
+    if h[at::SEAT..at::SEAT + 32] != *seat.as_array()
+        || Address::create_program_address(&[wa::ATTEST_SEED, seat.as_ref(), &[h[at::BUMP]]], id).ok().as_ref() != Some(record.address())
+    {
+        return Err(STATE);
+    }
+    Ok(())
+}
+
+/// `CLOSE_ATTESTATION`: anyone closes the record of a seat that can never commit or release again
+/// (its account no longer the program's, or its expiry passed: `Commit` and `Release` both need a
+/// live seat, an expiry only moves earlier and an attested seat never rotates), its rent to the
+/// payer the record names. Every answer the seat gave carries its appraisal in its request
+/// (`account::request::APPRAISAL`), so nothing reads the record after this. It is never made
+/// again: its first registration needs a live seat whose `ATTESTED_UNTIL` is zero, and a renewal a
+/// live seat and this record.
+pub(super) fn close_attestation(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [record, seat, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    {
+        let h = held(record, id, at::LEN, &at::MAGIC)?;
+        if h[at::SEAT..at::SEAT + 32] != *seat.address().as_array() || h[at::PAYER..at::PAYER + 32] != *payer.address().as_array() {
+            return Err(STATE);
+        }
+    }
+    // The seat's address holds the program's seat until `CloseSeat`, and no seat ever again: its
+    // contents carry the seat's first key, whose record refuses them (`CreateSeat`).
+    if seat.owned_by(id) && seat.data_len() != 0 {
+        let (slot, _) = now()?;
+        if super::seat_live(&seat.try_borrow()?, slot).is_ok() {
+            return Err(e(err::TOO_EARLY));
+        }
+    }
+    super::close_into(record, payer)
+}
 
 // --- Buffered posts: documents too large for the precompile ----------------------------------------
 
@@ -567,7 +619,7 @@ pub(super) fn buffer_write(id: &Address, a: &mut [AccountView], d: &[u8]) -> Pro
         return Err(BAD);
     }
     if buffer.data_len() == 0 {
-        create_pda(id, poster, buffer, &[wa::BUFFER_SEED, poster.address().as_array(), &hash], bf::BODY + len, id)?;
+        create_canonical(id, poster, buffer, &[wa::BUFFER_SEED, poster.address().as_array(), &hash], bf::BODY + len, id)?;
         let mut s = buffer.try_borrow_mut()?;
         wr(&mut s, 0, &bf::MAGIC)?;
         wr(&mut s, bf::POSTER, poster.address().as_array())?;

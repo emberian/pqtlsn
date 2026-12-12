@@ -5,9 +5,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Layouts, unhex, hex, ascii, cat, b58encode, b64encode, le, decodeTemplate, combination } from "../codec.js";
-import { solContext, contextCheck, silentEvents, gather, openFromLedger, reopenedAttempts, templateFromLedger } from "../history.js";
+import { solContext, contextCheck, silentEvents, requestEvents, gather, openFromLedger, reopenedAttempts, templateFromLedger } from "../history.js";
 import { keccak256 } from "../crypto.js";
-import { verify, endorsementDigest } from "../jorts.js";
+import { verify, signatureIn, sigLen, endorsementDigest } from "../jorts.js";
 import { releaseEnd } from "../words.js";
 import { releaseChecks, tile } from "../tls.js";
 import { extractor } from "../extract.js";
@@ -27,6 +27,19 @@ test("a seat decodes by its magic and the generated offsets", () => {
   assert.equal(s.ATTESTED_UNTIL, F.seat.ATTESTED_UNTIL, "until when an attested seat's registration counts (0: never attested)");
   assert.equal(String(s.EXPIRY), F.seat.EXPIRY);
   assert.equal(s.LINK_KEY.length, 32, "the current layout carries the link key's hash");
+  assert.equal(s.HEIGHT, F.seat.HEIGHT, "its keys' height");
+  assert.equal(s.LEAVES.length, 2 ** s.HEIGHT / 8, "the leaf bitmap: the account's tail, sized by the height");
+  assert.equal(s.LEAVES.reduce((n, b) => n + [...b.toString(2)].filter((c) => c === "1").length, 0), F.seat.signatures);
+  // The length the height gives, and no other: one byte more or less, or another height, is no seat.
+  assert.equal(L.kind(cat(d, Uint8Array.of(0))).kind, "unknown");
+  assert.equal(L.kind(d.subarray(0, d.length - 1)).kind, "unknown");
+  const taller = Uint8Array.from(d);
+  taller[L.L.seat.fields.find((f) => f.name === "HEIGHT").at] = 11;
+  assert.equal(L.kind(taller).kind, "unknown", "height 11 with a height-10 bitmap");
+  const h16 = cat(d.subarray(0, L.L.seat.len), new Uint8Array(8192));
+  h16[L.L.seat.fields.find((f) => f.name === "HEIGHT").at] = 16;
+  assert.equal(L.kind(h16).kind, "seat", "a seat process's height: 8,192 bytes of bitmap");
+  assert.equal(h16.length, L.L.seat_consts.MAX_LEN);
 });
 
 test("a request decodes: head, queries, result rows, listed and struck seats, attempt, policy", () => {
@@ -107,6 +120,7 @@ test("another version of a layout is unknown, never decoded", () => {
 test("CreateRequest data decodes through its variable-length fields", () => {
   const c = L.ixData(unhex(F.create_request.data));
   assert.equal(c.name, "CREATE_REQUEST");
+  assert.deepEqual([c.request_bump, c.escrow_bump], [F.create_request.request_bump, F.create_request.escrow_bump], "the two bumps before the terms");
   assert.equal(String(c.nonce), F.create_request.nonce);
   assert.equal(String(c.deadline_slot), F.create_request.deadline_slot);
   assert.equal(c.prover_pay, F.create_request.prover_pay);
@@ -205,19 +219,30 @@ test("masked xor pad opens the secret and pad commitments, the token opens the l
   assert.equal(R.resp_commit, hex(keccak256(records)), "R is the Keccak-256 of the records");
   const dig = endorsementDigest(L.L, parts);
   assert.equal(hex(dig), R.digest);
-  assert.equal(verify(unhex(R.pk), dig, unhex(R.sig)), R.leaf);
+  assert.equal(verify(unhex(R.pk), R.height, dig, unhex(R.sig)), R.leaf);
+  assert.equal(unhex(R.sig).length, sigLen(R.height));
+  assert.equal(verify(unhex(R.pk), R.height + 1, dig, unhex(R.sig)), null, "read as a taller key's");
+  assert.equal(verify(unhex(R.pk), R.height, dig, null), null);
   for (const k of Object.keys(parts)) {
     let other;
     if (typeof parts[k] === "bigint") other = parts[k] + 1n;
     else if (typeof parts[k] === "number") other = parts[k] + 1;
     else { other = Uint8Array.from(parts[k]); other[0] ^= 1; }
-    assert.equal(verify(unhex(R.pk), endorsementDigest(L.L, { ...parts, [k]: other }), unhex(R.sig)), null, `an endorsement read with another ${k}`);
+    assert.equal(verify(unhex(R.pk), R.height, endorsementDigest(L.L, { ...parts, [k]: other }), unhex(R.sig)), null, `an endorsement read with another ${k}`);
   }
   assert.deepEqual(L.L.endorsement_digest.order, Object.keys(parts), "every field of the message is in the digest, in the order the generator checked");
-  // The buffer's endorsement: lock, commit-by slot (u64 LE), signature.
-  assert.equal(hex(cat(unhex(R.lock), le(BigInt(R.commit_by), 8), unhex(R.sig))), R.in_buffer);
+  // The buffer's endorsement: lock, commit-by slot (u64 LE), the signature field (the height-10
+  // signature, then zeros to the tallest key's length).
+  const field = L.L.buffer_endorsement.fields.find((f) => f.name === "sig").len;
+  assert.equal(field, L.L.limits["jorts::MAX_SIG_LEN"]);
+  const padded = cat(unhex(R.sig), new Uint8Array(field - unhex(R.sig).length));
+  assert.equal(hex(cat(unhex(R.lock), le(BigInt(R.commit_by), 8), padded)), R.in_buffer);
   const be = L.fields("buffer_endorsement", unhex(R.in_buffer));
-  assert.deepEqual([hex(be.lock), String(be.commit_by), hex(be.sig)], [R.lock, R.commit_by, R.sig]);
+  assert.deepEqual([hex(be.lock), String(be.commit_by), hex(signatureIn(be.sig, R.height))], [R.lock, R.commit_by, R.sig]);
+  assert.equal(signatureIn(be.sig, R.height - 1), null, "a shorter key's signature with bytes after it");
+  const dirty = Uint8Array.from(be.sig);
+  dirty[field - 1] = 1;
+  assert.equal(signatureIn(dirty, R.height), null, "a byte past the signature is not zero");
   assert.equal(L.L.buffer_endorsement.len, L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD);
   assert.equal(String(releaseEnd(BigInt(R.commit_by), L.L)), R.release_end);
   const wrongPad = unhex(R.pad);
@@ -241,19 +266,24 @@ test("account roles come from the tags' doc comments", () => {
 const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
 // Without the built extractor its test is skipped; under PQTLSN_NO_SKIP (CI) that fails.
 if (!existsSync(WASM) && process.env.PQTLSN_NO_SKIP) throw new Error("PQTLSN_NO_SKIP: explorer/pqtlsn_extract.wasm not built (seat/build.sh)");
-test("the wasm extractor returns what pqtlsn-sol-extract returns for the same query and bytes", { skip: !existsSync(WASM) && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)" }, async () => {
+test("the wasm walk returns what pqtlsn-sol-extract returns for the same queries and bytes", { skip: !existsSync(WASM) && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)" }, async () => {
   const X = await extractor(readFileSync(WASM));
   const E = F.extract;
-  const a = X.run(unhex(E.q0), unhex(E.response));
+  const w = X.responses([unhex(E.q0), unhex(E.q1)], 1, unhex(E.response));
+  assert.deepEqual([w.code, w.whole, w.messages.length], [0, 1, 1], "one response, read whole");
+  const [a, b] = w.messages[0].values;
   assert.equal(a.code, 0);
   assert.equal(hex(a.value), E.value0);
   assert.equal(a.kind, E.kind0);
-  assert.equal(String(a.dateUnix), E.date0);
-  assert.equal(String(a.bodyLen), E.body_len0);
-  const b = X.run(unhex(E.q1), unhex(E.response));
+  assert.equal(String(w.messages[0].date), E.date0);
   assert.equal(b.code, E.code1);
   assert.notEqual(b.code, 0);
   assert.equal(b.value.length, 0);
+  assert.deepEqual([w.messages[0].code, w.messages[0].query], [E.code1, 1], "the entry names the first query that did not match");
+  // The control: a query that does not decode is refused, and nothing is walked.
+  const bad = unhex(E.q0);
+  bad.fill(0xff, 0, 8);
+  assert.notEqual(X.responses([bad], 1, unhex(E.response)).code, 0);
 });
 
 test("a request template decodes with its private ranges, and anything else is refused", () => {
@@ -288,7 +318,7 @@ test("the buffer is the Writes into the Commit's buffer before the Commit: the e
   assert.deepEqual([...b.records], [1, 2, 3, 4], "another prover's buffer and anything after the Commit are not in it");
   assert.deepEqual([...b.lock], [...endorsement.subarray(0, 32)]);
   assert.equal(b.commitBy, new DataView(endorsement.buffer, 32, 8).getBigUint64(0, true), "the commit-by slot after the lock, little-endian");
-  assert.equal(b.sig.length, L.L.limits["jorts::SIG_LEN"]);
+  assert.equal(b.sig.length, L.L.limits["jorts::MAX_SIG_LEN"]);
   assert.deepEqual([...b.sig], [...endorsement.subarray(40)]);
   assert.equal(b.writes, 3);
   // A close of the buffer before the Commit: what was written before it went with the account.
@@ -338,7 +368,7 @@ test("each Reopen ends an attempt: its Commit, its seat's endorsement checked fo
   assert.equal(g.reopened.length, n);
   assert.equal(g.commit, null, "the open attempt has no Commit");
   assert.equal(g.attempt, n);
-  const seats = { [seat]: { pk: unhex(R.pk), epoch: 0, genesis: b58(S.genesis) } };
+  const seats = { [seat]: { pk: unhex(R.pk), height: R.height, epoch: 0, genesis: b58(S.genesis) } };
   const at = reopenedAttempts(g, L, { program: b58(S.program), request, seats });
   assert.deepEqual(at.map((a) => a.attempt), [...Array(n).keys()]);
   // The endorsement signs attempt n: under every earlier attempt's number it does not verify.
@@ -380,6 +410,32 @@ test("a silence is read from a Settle's logs only as the program logs it: its ta
   assert.deepEqual(silentEvents([line(tag, req, seat.subarray(1))], L), [], "a field cut short");
 });
 
+test("a request's conclusion is read from its logs as the program logs it (pqtlsn_sol_wire::account::event::request_event)", () => {
+  const X = F.request_event;
+  const line = (...f) => `Program data: ${f.map(b64encode).join(" ")}`;
+  const [e, ...more] = requestEvents(["Program log: x", line(unhex(X.tag), unhex(X.body))], L);
+  assert.equal(more.length, 0);
+  assert.deepEqual({ ...e, value: hex(e.value) }, {
+    kind: "CONCLUDED", request: b58encode(unhex(X.request)), state: X.state, code: 0, responses: 1, seat: b58encode(unhex(X.seat)),
+    submitter: b58encode(unhex(X.submitter)), slot: BigInt(X.slot), resultKind: X.kind, value: X.value,
+  });
+  // Uncommitted: no seat, no submitter.
+  const body = unhex(X.body), o = L.L.request_event.body;
+  const none = body.slice();
+  none.fill(0, o.SEAT, o.SLOT);
+  none[o.KIND] = L.L.request_event.kinds.SETTLED;
+  assert.deepEqual(requestEvents([line(unhex(X.tag), none)], L).map((x) => [x.kind, x.seat, x.submitter]), [["SETTLED", null, null]]);
+  // Refused: another tag, a body cut short, a length that is not the value's, an unknown kind, a field more.
+  assert.deepEqual(requestEvents([line(new TextEncoder().encode(L.L.silent_event.tag), body)], L), []);
+  assert.deepEqual(requestEvents([line(unhex(X.tag), body.subarray(0, body.length - 1))], L), []);
+  const long = cat(body, new Uint8Array([0]));
+  assert.deepEqual(requestEvents([line(unhex(X.tag), long)], L), []);
+  const odd = body.slice();
+  odd[o.KIND] = 9;
+  assert.deepEqual(requestEvents([line(unhex(X.tag), odd)], L), []);
+  assert.deepEqual(requestEvents([line(unhex(X.tag), body, body)], L), []);
+});
+
 test("a request rebuilt from its instructions alone: the seat's endorsement verifies, the token opens its lock, R, the pad and the secret check", () => {
   const S = F.statement, R = F.release, b58 = (x) => b58encode(unhex(x));
   const [submitter, request, seat, buffer] = [b58(S.submitter), b58(S.request), b58(S.seat), b58encode(new Uint8Array(32).fill(0xbb))];
@@ -396,7 +452,7 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
     { slot: created + 3, ixs: [ix([submitter, request, seat, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), commitR))] },
     { slot: created + 4, ixs: [ix([submitter, request, seat], cat(Uint8Array.of(L.L.tags.RELEASE), unhex(R.masked), token))] },
   ];
-  const seatAcct = { pk: unhex(F.release.pk), epoch: 0, genesis: b58(S.genesis) };
+  const seatAcct = { pk: unhex(F.release.pk), height: F.release.height, epoch: 0, genesis: b58(S.genesis) };
   const open = (events) => openFromLedger(gather(events, request), L, { program: b58(S.program), request, seat: seatAcct });
   const good = unhex(R.in_buffer);
   const o = open(ledger(good));

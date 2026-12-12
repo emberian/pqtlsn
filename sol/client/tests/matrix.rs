@@ -135,7 +135,7 @@ fn so_path() -> PathBuf {
 
 /// The seat's keys: its Jorts release key and its ML-DSA-87 link key, which its seat account names.
 fn seat_jorts() -> JortsKey {
-    JortsKey::generate([4; 32], [5; 20])
+    JortsKey::generate([4; 32], [5; 20], 10)
 }
 fn seat_link() -> pqtlsn_crypto::mldsa::SigningKey {
     pqtlsn_crypto::mldsa::SigningKey::from_seed(&[7; 32])
@@ -197,7 +197,7 @@ impl World {
         let builder_token = ix.builder_token();
         svm.set_account(builder_token, common::account(&TOKEN_2022, 10_000_000, token::associated_account(&mint, &builder, 0))).unwrap();
         let (pk, link) = (seat_jorts().public_key(), pqtlsn_sol_seat::chain::link_key_hash(&seat_link().public_key()));
-        let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &pk, 1_000_000, &link);
+        let seat = ix.pdas.seat(&seat_owner.pubkey(), &GENESIS, &pk, 10, 1_000_000, &link);
         let mut w = Self {
             svm,
             program,
@@ -217,7 +217,7 @@ impl World {
             errors: Vec::new(),
         };
         let o = w.seat_owner.insecure_clone();
-        let create = w.ix.create_seat(o.pubkey(), &GENESIS, &pk, 1_000_000, &link);
+        let create = w.ix.create_seat(o.pubkey(), &GENESIS, &pk, 10, 1_000_000, &link);
         w.send("create_seat", &[create], &o, &[]).unwrap();
         w.sent.clear();
         w
@@ -280,6 +280,9 @@ impl World {
             prover_pay: r.prover_pay as u8,
             check: r.check as u8,
             engines: r.engines as u8,
+            n_requests: 1,
+            max_response_records: 0,
+            max_response_bytes: 0,
             prover: [0; 32],
             spki_sha256: spki,
             server_name: support::HOST.as_bytes(),
@@ -303,7 +306,7 @@ impl World {
             if v1 {
                 soltx::v1(ixs, &[&p, &r], &[0; 32]).is_ok()
             } else {
-                let mut all = soltx::compute_budget(soltx::CU_LIMIT, 0).to_vec();
+                let mut all = soltx::compute_budget(soltx::CU_MAX, 0).to_vec();
                 all.extend_from_slice(ixs);
                 soltx::legacy(&all, &[&p, &r], &[0; 32]).is_ok()
             }
@@ -394,7 +397,7 @@ impl Committer for Chain {
             if v1 {
                 soltx::v1(ixs, &[&kp], &[0; 32]).is_ok()
             } else {
-                let mut all = soltx::compute_budget(soltx::CU_LIMIT, 0).to_vec();
+                let mut all = soltx::compute_budget(soltx::CU_MAX, 0).to_vec();
                 all.extend_from_slice(ixs);
                 soltx::legacy(&all, &[&kp], &[0; 32]).is_ok()
             }
@@ -539,7 +542,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         // the request's first record, then the bind, where the seat admits the request account.
         use pqtlsn_tls::request::{encode_template, redact, template_digest};
         session.prepare_ahead().map_err(|e| format!("prepare ahead: {e}"))?;
-        session.garble_request(support::HOST, &f.text, &f.private).map_err(|e| format!("garble-request: {e}"))?;
+        session.garble_request(support::HOST, &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)]).map_err(|e| format!("garble-request: {e}"))?;
         // Creating the request is the client's (a pool request's template buffer writes, then
         // CreateRequest); the prepared session itself sends nothing before its bind.
         if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request" && l != "write_template") || session.bound() {
@@ -550,6 +553,8 @@ fn run(c: &Combination) -> Result<Ran, String> {
             template: template_digest(&encode_template(&redact(&f.text, &f.private), &f.private)),
             release: cfg.release,
             response_check: cfg.response_check,
+            max_response_records: cfg.max_response_records,
+            max_response_bytes: cfg.max_response_bytes,
             server_name: support::HOST.into(),
         };
         session.bind(&binding, policy).map_err(|e| format!("bind: {e}"))?;
@@ -559,7 +564,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
     } else {
         session.prepare().map_err(|e| format!("prepare: {e}"))?;
     }
-    let (n, seen) = support::run_shaped(&mut session, pki, ServerFault::None, ServerShape::Bytes(RESPONSE), &f.text, &f.private);
+    let (n, seen) = support::run_shaped(&mut session, pki, ServerFault::None, ServerShape::Bytes(RESPONSE), &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)]);
     let _ = std::fs::remove_file(&journal);
     let n = n.map_err(|e| format!("the session: {e}; chain: {:?}", chain.w.lock().unwrap().errors))?;
     // The server received the request asked, whoever sealed its tail, after one client
@@ -593,6 +598,13 @@ fn run(c: &Combination) -> Result<Ran, String> {
         return Err(format!("the session sent {:?}", w.sent));
     }
     let _ = verified;
+    // Retiring the seat does not un-accept its answer: the receipt is pinned to the key the
+    // request recorded at `Commit`, never to the seat's account (owner ruling, 2026-12-12).
+    let o = w.seat_owner.insecure_clone();
+    let close = w.ix.close_seat(o.pubkey(), w.seat);
+    w.send("close_seat", &[close], &o, &[])?;
+    drop(w);
+    pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req).map_err(|e| format!("the receipt does not verify after its seat closed: {e}"))?;
     // Anyone opens.
     let payer = w.payer.insecure_clone();
     for _ in 0..64 {
@@ -601,7 +613,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
             break;
         }
         let buffer: Address = d[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap();
-        let open = w.ix.open(payer.pubkey(), req, buffer, pqtlsn_sol_client::open_budget(usize::from(d[rq::N_QUERIES])));
+        let open = w.ix.open(payer.pubkey(), req, &d, buffer, pqtlsn_sol_client::open_budget(usize::from(d[rq::N_QUERIES])));
         w.send("open", &[open], &payer, &[])?;
     }
     // The consumer's read: a FULFILLED request of this program, the policy it asked for, the

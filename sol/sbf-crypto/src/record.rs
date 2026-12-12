@@ -33,6 +33,9 @@ pub struct RecordOpen {
 }
 
 impl RecordOpen {
+    /// A state that opens nothing (every field zero), for a slot not in use.
+    pub const ZERO: Self = Self { key: Key { key: [0; 8], nonce: [0; 3] }, counter: 0, ks: [0; 64], ks_pos: 0, poly: Poly1305::ZERO, ct_len: 0 };
+
     /// Start record `seq` with the 5-byte record header (the AEAD's additional data).
     #[must_use]
     pub fn begin(key: &[u8; 32], iv: &[u8; 12], seq: u64, header: &[u8; 5]) -> Self {

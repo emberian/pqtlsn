@@ -8,13 +8,15 @@
 //! digest echo, `check_hellos` and `verify_flight` run on its copy, and the statement is checked
 //! against its own commitments. The opcode only chooses *which* step runs, and each step
 //! checks its own prerequisites: a second `handshake` finds the key share consumed and fails.
-//! The one piece of public data an opcode carries is the redacted request plaintext (and its
-//! private ranges), which the in-process session hands to seats directly. It is sent in the
-//! `garble-request` phase, as soon as the ClientHello is written: before the server's flight is
-//! checked and, in a prepared session, before the bind. The seat therefore learns the server name
-//! and the redacted template (every public byte, the position and length of each private range)
-//! of a request even when no session completes: the server never answers, the bind is refused or
-//! never sent. Private bytes are never in it (`docs/DESIGN.md` §7).
+//! The one piece of public data an opcode carries is the redacted plaintext of the session's
+//! requests (and their private ranges, [`pqtlsn_tls::request::encode_templates`]), which the
+//! in-process session hands to seats directly. It is sent in the `garble-request` phase, as soon
+//! as the ClientHello is written: before the server's flight is checked and, in a prepared
+//! session, before the bind. The seat therefore learns the server name and the redacted templates
+//! (every public byte, the position and length of each private range) of the requests even when no
+//! session completes: the server never answers, the bind is refused or never sent. Private bytes
+//! are never in it (`docs/DESIGN.md` §7). Each request after the first is a `request-next` phase of
+//! its own, with no arguments.
 //!
 //! A pair can run many sessions on one connection ([`Session::renew`]): the sealed link, the
 //! base OTs, Ferret's state and the unused authenticated bits carry over, so only preprocessing
@@ -50,7 +52,6 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_tls::flight::FlightPolicy;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::ops::Range;
 use std::sync::Arc;
 
 /// The first block of a two-party hello.
@@ -81,17 +82,17 @@ fn parse_opcode(msg: &[u8]) -> Result<(&str, &[u8])> {
     Ok((name, &msg[1 + n..]))
 }
 
-/// The notary's copy of a request is [`pqtlsn_tls::request::encode_template`]: the plaintext with
-/// the private ranges zeroed, and the ranges.
-fn decode_request(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
-    pqtlsn_tls::request::decode_template(b).map_err(|_| MpcError::Malformed("request arguments"))
+/// The notary's copy of the requests is [`pqtlsn_tls::request::encode_templates`]: each plaintext
+/// with its private ranges zeroed, and the ranges.
+fn decode_request(b: &[u8]) -> Result<Vec<pqtlsn_tls::request::Request>> {
+    pqtlsn_tls::request::decode_templates(b).map_err(|_| MpcError::Malformed("request arguments"))
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 13;
+pub const CONFIG_VERSION: u8 = 14;
 
 /// Length of [`encode_config`]'s output.
-pub const CONFIG_LEN: usize = 55;
+pub const CONFIG_LEN: usize = 64;
 
 /// The configuration as the prover sends it in a hello: every field of [`Config`], each of which
 /// the two sides must agree on. The session id hashes these bytes, so a byte changed on the way
@@ -110,6 +111,8 @@ pub const CONFIG_LEN: usize = 55;
 /// 49      response check (ResponseCheck: 0 off, 1 tags, 3 tags and close_notify)
 /// 50      bind (BindAt: 0 at the hello, 1 by a bind message: a prepared session)
 /// 51..55  max_response_len
+/// 55      requests
+/// 56..60  max_response_records  60..64  max_response_bytes
 /// ```
 #[must_use]
 pub fn encode_config(cfg: &Config) -> Vec<u8> {
@@ -130,6 +133,9 @@ pub fn encode_config(cfg: &Config) -> Vec<u8> {
     v.push(cfg.response_check as u8);
     v.push(cfg.bind as u8);
     v.extend_from_slice(&u32::try_from(cfg.max_response_len).unwrap_or(u32::MAX).to_be_bytes());
+    v.push(cfg.requests);
+    v.extend_from_slice(&cfg.max_response_records.to_be_bytes());
+    v.extend_from_slice(&cfg.max_response_bytes.to_be_bytes());
     v
 }
 
@@ -166,6 +172,9 @@ pub(crate) fn decode_config(b: &[u8]) -> std::result::Result<Config, &'static [u
     cfg.response_check = crate::session::ResponseCheck::from_byte(b[49]).ok_or(bad)?;
     cfg.bind = BindAt::from_byte(b[50]).ok_or(bad)?;
     cfg.max_response_len = u32::from_be_bytes(b[51..55].try_into().unwrap()) as usize;
+    cfg.requests = b[55];
+    cfg.max_response_records = u32::from_be_bytes(b[56..60].try_into().unwrap());
+    cfg.max_response_bytes = u32::from_be_bytes(b[60..64].try_into().unwrap());
     Ok(cfg)
 }
 
@@ -183,6 +192,8 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"tail not served", "the notary does not serve this request policy (a prover-held tail)"),
     (b"request too long", "the notary preprocesses fewer request bytes than the prover asked for"),
     (b"response too long", "the notary carries fewer response bytes than the prover asked for"),
+    (b"too many requests", "the notary serves sessions of fewer requests than the prover asked for"),
+    (b"response limit too large", "the notary serves a smaller response limit in records than the prover declared"),
     (b"rho out of range", "the notary does not run this statistical parameter"),
     (b"links must be sealed", "the notary does not run unsealed links"),
     (b"prover not served", "the notary does not serve this prover's key"),
@@ -632,7 +643,7 @@ fn connect_prover_within(
     if cfg.mode != Mode::TwoParty {
         return Err(MpcError::Protocol("a remote notary serves the two-party mode"));
     }
-    let deferred_release = cfg.release == pqtlsn_wire::table::Release::Deferred;
+    let deferred_release = cfg.release.deferred();
     // A prepared session names its request, server and context at its bind ([`bind_prover`]).
     let late = cfg.bind == BindAt::Message;
     if late && (cfg.context != [0; 32] || !server_name.is_empty() || cfg.response_check != crate::session::ResponseCheck::Off) {
@@ -767,7 +778,7 @@ pub fn bind_prover(
     if !session.remote {
         return Err(MpcError::Protocol("this session's parties are in one process (Session::bind)"));
     }
-    let deferred_release = session.config().release == pqtlsn_wire::table::Release::Deferred;
+    let deferred_release = session.config().release.deferred();
     if deferred_release && deferred.is_none() {
         return Err(MpcError::Refused(crate::release::NOT_SERVED.why));
     }
@@ -814,12 +825,11 @@ fn split_blocks<const N: usize>(mut b: &[u8]) -> Option<[&[u8]; N]> {
     b.is_empty().then_some(out)
 }
 
-/// The arguments of `garble-request`: the server name and the request template.
-fn decode_garble_request(b: &[u8]) -> Result<(String, Vec<u8>, Vec<Range<usize>>)> {
+/// The arguments of `garble-request`: the server name and the request templates.
+fn decode_garble_request(b: &[u8]) -> Result<(String, Vec<pqtlsn_tls::request::Request>)> {
     let n = usize::from(*b.first().ok_or(MpcError::Malformed("request arguments"))?);
     let name = b.get(1..1 + n).and_then(|s| std::str::from_utf8(s).ok()).ok_or(MpcError::Malformed("request arguments"))?;
-    let (text, ranges) = decode_request(&b[1 + n..])?;
-    Ok((name.to_string(), text, ranges))
+    Ok((name.to_string(), decode_request(&b[1 + n..])?))
 }
 
 /// The prover's side of [`open_relay`]: the address of this session's relay at the seat holding
@@ -882,7 +892,7 @@ impl Session {
         // A deferred session's application context, admission and commitment are its own: the
         // seat refuses to renew one (`seat_loop`), and so does the session here, before it
         // changes anything.
-        if self.config().release == pqtlsn_wire::table::Release::Deferred {
+        if self.config().release.deferred() {
             return Err(MpcError::Protocol("a deferred session is for one request and is not renewed"));
         }
         if self.remote {
@@ -938,6 +948,13 @@ pub struct NotaryLimits {
     /// Largest response the notary carries ([`Config::max_response_len`]), which it admits the
     /// memory for. Default [`crate::session::MAX_RESPONSE_LEN`].
     pub max_response_len: usize,
+    /// Most requests a session sends ([`Config::requests`]): each is a record the notary helps
+    /// make and preprocesses for. Default [`pqtlsn_tls::request::MAX_REQUESTS`].
+    pub max_requests: u8,
+    /// Largest response limit in records ([`Config::max_response_records`]) the notary serves:
+    /// under the response check each record is a check the notary computes. Default `u32::MAX`
+    /// (no limit beyond `max_response_len`).
+    pub max_response_records: u32,
     /// Serve unsealed links (every MPC message and the released share in the clear on the
     /// network; for measurement on a trusted network only). Default: no.
     pub allow_unsealed: bool,
@@ -984,11 +1001,15 @@ pub struct NotaryLimits {
 
 /// What a seat allows of prepared sessions. A session bound at its hello costs the seat nothing
 /// until its prover is admitted; a prepared one costs its whole preparation (the figures at
-/// [`NotaryLimits`]) for no request at all. So a seat prepares only for a prover key its operator
-/// lists ([`NotaryLimits::provers`], or its application, [`DeferredSeat::prepares_for`]) or, with `puzzle_bits` set, for whoever solves that puzzle; holds at most `per_key` unbound
-/// sessions of one key and `max` in all, each inside the daemon's memory admission like any
-/// session; and drops one that is not bound within `ttl`. With [`NotaryLimits::per_prover`], a
-/// prepared session that was never bound counts as a failure of the key that prepared it.
+/// [`NotaryLimits`]) for no request at all, and holds its preprocessing's memory while it waits.
+/// So a seat prepares only for a prover key its operator lists ([`NotaryLimits::provers`], or its
+/// application, [`DeferredSeat::prepares_for`]) or, with `puzzle_bits` set, for whoever solves
+/// that puzzle; holds at most `per_key` unbound sessions of one key and `max` in all; books each
+/// in the daemon's memory admission for its whole session, and only while a running session of
+/// its size would still be admitted beside it ([`crate::daemon::Admission::admit_prepared`]);
+/// and drops one that is not bound within `ttl`. With [`NotaryLimits::per_prover`], a prepared
+/// session that was never bound counts as a session of the key that prepared it, and as a
+/// failure only for a key the seat does not list (one admitted against the puzzle).
 ///
 /// A prepared session exists in memory only. Nothing of it is written: its key share,
 /// correlations and Delta are single-use, and a restart drops every one.
@@ -1181,6 +1202,8 @@ impl Default for NotaryLimits {
         Self {
             max_request_len: pqtlsn_wire::records::MAX_REQUEST_RECORD,
             max_response_len: crate::session::MAX_RESPONSE_LEN,
+            max_requests: pqtlsn_tls::request::MAX_REQUESTS as u8,
+            max_response_records: u32::MAX,
             allow_unsealed: false,
             provers: None,
             per_prover: None,
@@ -1244,6 +1267,12 @@ fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[
     if cfg.max_response_len > notary.limits.max_response_len {
         return Err(b"response too long");
     }
+    if cfg.requests > notary.limits.max_requests {
+        return Err(b"too many requests");
+    }
+    if cfg.max_response_records > notary.limits.max_response_records {
+        return Err(b"response limit too large");
+    }
     if cfg.engine == Engine::Authenticated && cfg.rho < notary.limits.min_rho {
         return Err(b"rho out of range");
     }
@@ -1256,7 +1285,7 @@ fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[
     if notary.limits.provers.as_ref().is_some_and(|p| !p.contains(&pqtlsn_crypto::keccak::sha3_256(prover_key))) {
         return Err(b"prover not served");
     }
-    if cfg.release == pqtlsn_wire::table::Release::Deferred && notary.limits.deferred.is_none() {
+    if cfg.release.deferred() && notary.limits.deferred.is_none() {
         return Err(crate::release::NOT_SERVED.name.as_bytes());
     }
     Ok(())
@@ -1264,15 +1293,16 @@ fn check_config(notary: &NotaryConfig, cfg: &Config, seat: usize, prover_key: &[
 
 /// The hello of a prepared session ([`BindAt::Message`]): it names no request, the seat holds
 /// such sessions, the configuration is one it serves, and the prover's key (digest `digest`) is
-/// one it prepares for. Returns the puzzle bits that key solves: the seat's own for a listed key,
-/// [`Prepared::puzzle_bits`] at least for another.
+/// one it prepares for. Returns the puzzle bits that key solves (the seat's own for a listed key,
+/// [`Prepared::puzzle_bits`] at least for another) and whether the key is listed (by the operator
+/// or the application).
 fn check_prepare(
     notary: &NotaryConfig,
     cfg: &Config,
     prover_key: &[u8],
     digest: &[u8; 32],
     server_name: &str,
-) -> std::result::Result<u8, &'static [u8]> {
+) -> std::result::Result<(u8, bool), &'static [u8]> {
     let Some(prepared) = &notary.limits.prepared else { return Err(b"prepare not served") };
     if cfg.context != [0; 32] || !server_name.is_empty() || cfg.response_check != crate::session::ResponseCheck::Off {
         return Err(b"prepared for a request");
@@ -1281,13 +1311,13 @@ fn check_prepare(
     let limits = &notary.limits;
     let paired = limits.deferred.as_ref().and_then(|d| d.prepares_for(digest));
     // A deferred bind is served only to a key the application prepares for, where it says.
-    if cfg.release == pqtlsn_wire::table::Release::Deferred && paired == Some(false) {
+    if cfg.release.deferred() && paired == Some(false) {
         return Err(b"prepare not served");
     }
     if limits.provers.is_some() || paired == Some(true) {
-        Ok(limits.puzzle_bits)
+        Ok((limits.puzzle_bits, true))
     } else if prepared.puzzle_bits > 0 {
-        Ok(prepared.puzzle_bits.max(limits.puzzle_bits))
+        Ok((prepared.puzzle_bits.max(limits.puzzle_bits), false))
     } else {
         Err(b"prepare not served")
     }
@@ -1314,7 +1344,7 @@ pub(crate) fn admit_deferred(
     prover: &[u8; 32],
     proof: &[u8],
 ) -> std::result::Result<Option<(Box<dyn SeatHold>, Option<[u8; 32]>)>, &'static [u8]> {
-    if cfg.release != pqtlsn_wire::table::Release::Deferred {
+    if !cfg.release.deferred() {
         return Ok(None);
     }
     let deferred = notary.limits.deferred.as_ref().ok_or(crate::release::NOT_SERVED.name.as_bytes())?;
@@ -1396,11 +1426,11 @@ fn serve_notary_on(
         // A prepared session: no server yet, and its own admission in place of a request's.
         if cfg.bind == BindAt::Message {
             return check_prepare(notary, &cfg, &prover_key, &prover_digest, &server_name)
-                .map(|bits| (cfg, FlightPolicy::web(String::new(), 0), bits));
+                .map(|(bits, listed)| (cfg, FlightPolicy::web(String::new(), 0), bits, listed));
         }
-        check_hello(notary, &cfg, 1, &prover_key, &server_name).map(|p| (cfg, p, notary.limits.puzzle_bits))
+        check_hello(notary, &cfg, 1, &prover_key, &server_name).map(|p| (cfg, p, notary.limits.puzzle_bits, false))
     });
-    let (cfg, policy, puzzle_bits) = match checked {
+    let (cfg, policy, puzzle_bits, listed) = match checked {
         Ok(c) => c,
         Err(verdict) => {
             refuse(&mut stream, verdict);
@@ -1419,7 +1449,7 @@ fn serve_notary_on(
     let sig = read_block(&mut stream, 8192)?;
     let solution = read_block(&mut stream, 8)?;
     // Deferred: the application's admission block.
-    let deferred_release = cfg.release == pqtlsn_wire::table::Release::Deferred;
+    let deferred_release = cfg.release.deferred();
     // A prepared session shows its request, and its admission block, at its bind.
     let late = cfg.bind == BindAt::Message;
     let proof = if deferred_release && !late {
@@ -1474,9 +1504,12 @@ fn serve_notary_on(
             }
         },
     };
+    // A prepared session books what it holds until its bind (its preprocessing, the response
+    // check's material for the expected response included), and only while a running session of
+    // its size would still fit beside it; its bind moves the booking to the bound session's.
     let admitted = match admission {
         None => None,
-        Some(a) => match a.admit(crate::daemon::session_memory(&cfg)) {
+        Some(a) => match if late { a.admit_prepared(crate::daemon::prepared_memory(&cfg)) } else { a.admit(crate::daemon::session_memory(&cfg)) } {
             Ok(a) => Some(a),
             Err(why) => {
                 refuse(&mut stream, b"busy");
@@ -1521,6 +1554,8 @@ fn serve_notary_on(
             }
             bound.context = binding.context;
             bound.response_check = binding.response_check;
+            bound.max_response_records = binding.max_response_records;
+            bound.max_response_bytes = binding.max_response_bytes;
             let policy = check_hello(notary, &bound, 1, &bind_key, &binding.server_name)?;
             let sid = binding.session_id(&sp.party.sid);
             if !mldsa::verify(&bind_key, &sid, BIND_CONTEXT, sig) {
@@ -1528,6 +1563,12 @@ fn serve_notary_on(
             }
             if proof.len() > crate::release::MAX_ADMISSION {
                 return Err(b"admission malformed");
+            }
+            // Its booking moves to what the bound session needs (its count of requests and response
+            // limit), in place, or the bind is refused as a hello would be, before the application
+            // is asked.
+            if let Some(place) = sp.place.as_mut() {
+                place.bind(crate::daemon::session_memory(&bound)).map_err(|_| &b"busy"[..])?;
             }
             if let Some((hold, charged)) = admit_deferred(notary, &bound, &sid, &prover_digest, proof)? {
                 if let (Some(key), Some((budget, ledger))) = (charged, &notary.limits.per_prover) {
@@ -1539,7 +1580,7 @@ fn serve_notary_on(
         };
         match check() {
             Ok(()) => {
-                // Bound: no longer among the unbound.
+                // Bound: no longer among the unbound; its booking is the running session's.
                 slot.take();
                 sp.party.net.send(0, b"bound".to_vec())
             }
@@ -1556,8 +1597,12 @@ fn serve_notary_on(
     // key that prepared it is not charged for it; any other session is counted against the key
     // of its hello, a failure unless it released.
     // A deferred session that ended because another session's commitment won its request is
-    // not the key's failure: booked as if released.
-    let settled = sp.released || sp.superseded;
+    // not the key's failure: booked as if released. So is a prepared session of a key this seat
+    // lists that ended unbound (its ttl ran out, or its prover dropped it): a prover keeping a
+    // warm pool lets sessions expire when no request comes, and the operator chose to hold them
+    // for it (each still counts as a session of the key). A stranger's unbound session, admitted
+    // against its puzzle, stays a failure: the failure budget is what bounds a key that is free.
+    let settled = sp.released || sp.superseded || (late && listed && !sp.bound());
     match (bound_entry.as_mut(), counted.as_mut()) {
         (Some(b), c) => {
             b.released = settled;
@@ -1624,10 +1669,11 @@ pub(crate) fn seat_loop(
             "ticket" => "ticket",
             "application-keys" => "application-keys",
             "request" => "request",
+            "request-next" => "request-next",
             "response" => "response",
             "release" => "release",
             // A deferred session is for one application context, named in its configuration.
-            "renew" if cfg.release == pqtlsn_wire::table::Release::Deferred || cfg.bind == BindAt::Message => {
+            "renew" if cfg.release.deferred() || cfg.bind == BindAt::Message => {
                 return Err(MpcError::Refused("a deferred or prepared session is not renewed: a new request is a new session"));
             }
             "renew" => {
@@ -1677,13 +1723,14 @@ pub(crate) fn seat_loop(
             "keygen" => sp.keygen().map(drop),
             "garble-ahead" => sp.garble_ahead(),
             "bind" => bind(sp, args),
-            "garble-request" => decode_garble_request(args).and_then(|(server, text, ranges)| sp.garble_request(&server, &text, &ranges)),
+            "garble-request" => decode_garble_request(args).and_then(|(server, list)| sp.garble_request(&server, &list)),
             "handshake" => sp.handshake(None).map(drop),
             "server-flight" => sp.server_flight(None).map(drop),
             // The resumption engine: the notary's ticket connection, relayed by the prover.
             "ticket" => crate::resumption::ticket(sp, None).map(drop),
             "application-keys" => sp.application_keys().map(drop),
-            "request" => decode_request(args).and_then(|(text, ranges)| sp.encrypt_request(&text, &ranges).map(drop)),
+            "request" => decode_request(args).and_then(|list| sp.encrypt_request(&list).map(drop)),
+            "request-next" => sp.next_request().map(drop),
             "response" => sp.response(None).map(drop),
             _ => {
                 // The seat reads the statement from the prover and compares it with its own.
@@ -2003,7 +2050,7 @@ mod tests {
         let text = b"GET / HTTP/1.1\r\nAuthorization: \0\0\0\0\r\n\r\n".to_vec();
         let r = 31..35;
         let enc = pqtlsn_tls::request::encode_template(&text, std::slice::from_ref(&r));
-        assert_eq!(decode_request(&enc).unwrap(), (text.clone(), vec![r]));
+        assert_eq!(decode_request(&enc).unwrap(), [pqtlsn_tls::request::Request { text: text.clone(), private: vec![r] }]);
         // A private range over bytes the notary can read, or out of bounds, is refused.
         assert!(decode_request(&pqtlsn_tls::request::encode_template(&text, &[0..3])).is_err());
         assert!(decode_request(&pqtlsn_tls::request::encode_template(&text, &[30..99])).is_err());
@@ -2021,6 +2068,9 @@ mod tests {
             engine,
             seal_links,
             max_request_len,
+            requests,
+            max_response_records,
+            max_response_bytes,
             max_response_len,
             context,
             rho,
@@ -2031,7 +2081,7 @@ mod tests {
             bind,
         } = c;
         format!(
-            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {max_response_len} {context:?} {rho} {request_split:?} {wire_seat:?} {release:?} {response_check:?} {bind:?}"
+            "{group:?} {suite:?} {mode:?} {engine:?} {seal_links} {max_request_len} {requests} {max_response_records} {max_response_bytes} {max_response_len} {context:?} {rho} {request_split:?} {wire_seat:?} {release:?} {response_check:?} {bind:?}"
         )
     }
 
@@ -2054,6 +2104,9 @@ mod tests {
             with(&|c| c.seal_links = false),
             with(&|c| c.max_request_len = 77_777),
             with(&|c| c.max_response_len = 4_242_424),
+            with(&|c| c.requests = 22),
+            with(&|c| c.max_response_records = 70),
+            with(&|c| c.max_response_bytes = 66_580),
             with(&|c| c.context = [0xc7; 32]),
             with(&|c| c.rho = 64),
             with(&|c| c.request_split = RequestSplit::KeyUpdate { ask_server: false }),
@@ -2143,6 +2196,8 @@ mod tests {
             template: [0x22; 32],
             release: pqtlsn_wire::table::Release::Relayed,
             response_check: crate::session::ResponseCheck::Off,
+            max_response_records: u32::MAX,
+            max_response_bytes: u32::MAX,
             server_name: server.to_string(),
         }
     }
@@ -2154,14 +2209,14 @@ mod tests {
         let b = binding("a.test");
         let e = b.encode();
         assert_eq!(Binding::decode(&e), Some(b.clone()));
-        for cut in [0, 1, 67, e.len() - 1] {
+        for cut in [0, 1, 67, 75, e.len() - 1] {
             assert_eq!(Binding::decode(&e[..cut]), None, "{cut}");
         }
         let mut long = e.clone();
         long.push(0);
         assert_eq!(Binding::decode(&long), None);
         let mut v = e.clone();
-        v[0] = 2;
+        v[0] = 1;
         assert_eq!(Binding::decode(&v), None, "another version");
         for at in [65, 66] {
             let mut v = e.clone();
@@ -2176,6 +2231,8 @@ mod tests {
             Binding { template: [0x32; 32], ..b.clone() },
             Binding { release: pqtlsn_wire::table::Release::Deferred, ..b.clone() },
             Binding { response_check: crate::session::ResponseCheck::Tags, ..b.clone() },
+            Binding { max_response_records: 9, ..b.clone() },
+            Binding { max_response_bytes: 9_000, ..b.clone() },
             Binding { server_name: "b.test".into(), ..b.clone() },
         ];
         for o in &others {
@@ -2341,7 +2398,9 @@ mod tests {
 
     /// The caps on unbound sessions and their limit in time: one key holds `per_key`, the seat
     /// `max`; a session not bound within the seat's limit is dropped by the seat, and its place
-    /// is free again. With a per-prover budget, the never-bound session is that key's failure.
+    /// is free again. With a per-prover budget, the never-bound session of a key the seat lists
+    /// is a session of that key and not its failure (a warm pool lets sessions expire when no
+    /// request comes); a stranger's, admitted against the puzzle, is its failure.
     #[test]
     fn unbound_sessions_are_capped_per_key_and_in_all_and_dropped_at_their_limit() {
         let key2 = || mldsa::SigningKey::from_seed(&[4; 32]);
@@ -2358,7 +2417,7 @@ mod tests {
             per_prover: Some((budget, ledger.clone())),
             ..NotaryLimits::default()
         };
-        let (at, t) = seat(limits, 6);
+        let (at, t) = seat(limits, 7);
         let prepare = |k: mldsa::SigningKey| prepare_prover(asymmetric(), TcpStream::connect(at).unwrap(), k, SeatKey::AsPresented);
         let too_many = Some(MpcError::Refused(refusal_reason(b"too many prepared sessions")));
         let a = prepare(prover_key()).unwrap();
@@ -2373,11 +2432,28 @@ mod tests {
         let mut a = a;
         assert!(a.setup().is_err(), "the seat is gone");
         drop(b);
-        // The key's two never-bound sessions were its failures: the third hello is refused.
-        let c = prepare(prover_key()).unwrap();
-        drop(c);
+        // A listed key: its never-bound sessions (one expired, one dropped) are not failures at a
+        // budget of two, so a third and a fourth hello are still admitted.
+        for _ in 0..2 {
+            let c = prepare(prover_key()).unwrap();
+            drop(c);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(prepare(prover_key()).is_ok(), "a listed key's unbound sessions are not its failures");
+        drop(t);
+        // A stranger, prepared against the puzzle on a seat that lists nobody: at a budget of one
+        // failure, its one session that ended unbound refuses its next hello.
+        let strangers = NotaryLimits {
+            prepared: Some(Prepared { puzzle_bits: 4, ..Prepared::new(1, 2, ttl) }),
+            per_prover: Some((ProverBudget { failures: 1, ..budget }, Arc::new(ProverLedger::default()))),
+            ..NotaryLimits::default()
+        };
+        let (at, t) = seat(strangers, 3);
+        let prepare = |k: mldsa::SigningKey| prepare_prover(asymmetric(), TcpStream::connect(at).unwrap(), k, SeatKey::AsPresented);
+        drop(prepare(key3()).unwrap());
         std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(prepare(prover_key()).err(), Some(MpcError::Refused(refusal_reason(b"prover over its failure budget"))));
+        assert_eq!(prepare(key3()).err(), Some(MpcError::Refused(refusal_reason(b"prover over its failure budget"))));
+        assert!(prepare(key2()).is_ok(), "another stranger's budget is its own");
         drop(t);
     }
 
@@ -2449,7 +2525,7 @@ mod tests {
                 assert_eq!(check_config(&tcp, c, 1, b"k"), Ok(()), "{rule:?}: a seat on TCP serves it");
             }
             // A prepared session is not the link's to refuse: a carried seat with the switch holds one.
-            assert_eq!(check_prepare(&carried, &prepared_config(asymmetric()), b"k", &[7; 32], "").ok(), Some(6), "{t:?}");
+            assert_eq!(check_prepare(&carried, &prepared_config(asymmetric()), b"k", &[7; 32], "").ok(), Some((6, false)), "{t:?}");
         }
     }
 

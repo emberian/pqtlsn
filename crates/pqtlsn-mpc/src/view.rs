@@ -2,7 +2,7 @@
 //!
 //! [`view`] runs [`Receipt::verify`] (signatures, every digest the statement carries, the hellos,
 //! the request template the receipt carries, the commitment of a disclosed `SATS_0` and the response
-//! opened under it); the request is [`Verified::request`]. If the request was split at a client
+//! opened under it); the requests are [`Verified::requests`]. If a lone request was split at a client
 //! `KeyUpdate` and the prover discloses `CATS_1` (which the seats handed it after the response
 //! commitment), the records after the `KeyUpdate` must open under it, numbered from 0, to exactly
 //! the template's bytes after the split.
@@ -53,15 +53,19 @@ pub fn view(receipt: &Receipt, cats1: Option<&[u8]>) -> Result<View> {
         Some(false) => unchecked.push("that the response is complete: the records do not end with the server's close_notify"),
         Some(true) => {}
     }
-    let text = &verified.request.template;
-    let ranges: Vec<Range<usize>> = verified.request.hidden.iter().map(|(r, _)| r.clone()).collect();
+    if verified.requests.len() > 1 {
+        unchecked.push("that the server received every request of the list: the prover could have sent it a prefix of their records");
+    }
+    let first = &verified.requests[0];
+    let text = &first.template;
+    let ranges: Vec<Range<usize>> = verified.requests.iter().flat_map(|r| r.hidden.iter().map(|(h, _)| h.clone())).collect();
     // The record layout tells a split request from a joint one: a joint request is one record; a
-    // split one is the head (if any), the KeyUpdate record, then the tail.
-    let split_at = keyupdate::split_point(text, &ranges);
+    // split one (a lone request) is the head (if any), the KeyUpdate record, then the tail.
+    let split_at = keyupdate::split_point(text, &first.hidden.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>());
     let head = usize::from(split_at > 0);
     let tail_len = text.len() - split_at;
     let tail_records = tail_len.div_ceil(keyupdate::MAX_RECORD_CONTENT);
-    let split = (receipt.request_records.len() == head + 1 + tail_records && tail_len > 0).then_some(split_at);
+    let split = (verified.requests.len() == 1 && receipt.request_records.len() == head + 1 + tail_records && tail_len > 0).then_some(split_at);
     let mut tail_opened = false;
     match (split, cats1) {
         (Some(b), Some(c)) => {

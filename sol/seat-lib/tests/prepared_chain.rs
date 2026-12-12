@@ -84,7 +84,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     let _g = serial();
     let (pki, policy) = test_pki();
     let chain = Arc::new(FakeChain::default());
-    let jorts = || JortsKey::generate([6; 32], [7; 20]);
+    let jorts = || JortsKey::generate([6; 32], [7; 20], 10);
     let journal = std::env::temp_dir().join(format!("pqtlsn-prepared-{engine:?}-{}", std::process::id()));
     let _ = std::fs::remove_file(&journal);
     let prover_digest = pqtlsn_crypto::keccak::sha3_256(&prover_key().public_key());
@@ -134,6 +134,8 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         template: template_of(REQUEST),
         release: Release::Deferred,
         response_check: ResponseCheck::Off,
+        max_response_records: u32::MAX,
+        max_response_bytes: u32::MAX,
         server_name: common::HOST.into(),
     };
 
@@ -153,7 +155,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     drop(early);
 
     // The request is created, any prover, listing the seat.
-    chain.add_seat(SEAT, OWNER, jorts().public_key(), &seat_link().public_key());
+    chain.add_seat(SEAT, OWNER, jorts().public_key(), 10, &seat_link().public_key());
     chain.register(ACCT, [0x0d; 32], 1_000, template_of(REQUEST));
 
     // Another Solana key, proven over the bound session id (under the context that key would
@@ -180,7 +182,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         Some(MpcError::Refused(NOT_THE_SEAT))
     );
     // The request's first record is prepared for before the bind, then the bind names it.
-    session.garble_request(common::HOST, REQUEST, &[bearer_range()]).unwrap();
+    session.garble_request(common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]).unwrap();
     let other = Binding { template: template_of(&REQUEST.to_ascii_lowercase()), ..binding.clone() };
     assert_eq!(
         bind_prover(&mut session, &other, policy.clone(), deferred(SUBMITTER_SEED), seat).err(),

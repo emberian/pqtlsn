@@ -317,12 +317,13 @@ fn spec(body: &Value, max_seat_fee: u64, direct: bool) -> Result<Spec, String> {
         None => Vec::new(),
     };
     let question = Question {
-        request,
+        requests: vec![request],
         query,
         seats: vec![seat],
         pool: None,
         seat_fee,
         deadline_slots: body.get("deadline_slots").and_then(Value::as_u64),
+        limits: None,
         check: None,
         spki_sha256: None,
         template: None,
@@ -731,7 +732,7 @@ mod tests {
         }
         let s = spec(&body(json!({})), 300, false).unwrap();
         assert_eq!(s.way, Way::Tcp("1.2.3.4:5".into()));
-        assert_eq!(s.question.request.url.pin, vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(s.question.requests[0].url.pin, vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap()]);
     }
 
     /// A browser seat is reached through a relay the page names (its registration as the relay

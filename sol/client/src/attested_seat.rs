@@ -23,11 +23,12 @@
 //!    renewal the fee payer alone signs;
 //! 5. it serves, endorsing each session's statement, posting its releases and settling its fees
 //!    itself ([`crate::seat`]). Its key signs one endorsement per session, a fixed number in all,
-//!    and is never rotated: a session is admitted only while an endorsement is left for it, and
-//!    when the last is signed the seat admits nothing more, finishes the sessions in flight and
-//!    stops for good ([`Seat::end_with_the_key`]); the image's supervisor then starts a successor,
-//!    a new identity with fresh keys and a new seat account. Each release token is drawn in the TD
-//!    and leaves it only in that session's release.
+//!    and is never rotated: a session is admitted only while an endorsement is left for it and its
+//!    release lands before the key's expiry, and when the last is signed, or the expiry is
+//!    [`expiry_margin_slots`] away, the seat admits nothing more, finishes the sessions in flight
+//!    and stops for good ([`Seat::end_with_the_key`]); the image's supervisor then starts a
+//!    successor, a new identity with fresh keys and a new seat account. Each release token is
+//!    drawn in the TD and leaves it only in that session's release.
 //!
 //! One TD may run several such seats (`crate::image`): each its own process, its own keys, quote,
 //! registration, journal directory and port, started by `pqtlsn-sol seat supervise`.
@@ -91,6 +92,7 @@ use pqtlsn_attest::quote::Quote;
 use pqtlsn_crypto::hex;
 use pqtlsn_sol_seat::chain::{base58, ChainView};
 use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat, ReleaseJournal};
+use pqtlsn_sol_wire::jorts::SEAT_HEIGHT;
 use pqtlsn_sol_seat::soltx::{Address, Keypair};
 use pqtlsn_sol_wire::attest as wa;
 use std::path::{Path, PathBuf};
@@ -470,11 +472,14 @@ impl HostInput {
 
 // --- The clock -----------------------------------------------------------------------------------
 
-/// The local clock checked against chain time (`RpcChain::chain_time`) every [`CLOCK_EVERY`].
+/// The local clock checked against chain time (`RpcChain::chain_time`) every [`CLOCK_EVERY`], and
+/// the chain's slot read with it ([`ClockGuard::slot_now`]).
 pub struct ClockGuard {
     skew: AtomicI64,
     good: AtomicBool,
     at: std::sync::Mutex<Option<Instant>>,
+    /// The last slot read, and when.
+    slot: std::sync::Mutex<(u64, Instant)>,
 }
 
 impl ClockGuard {
@@ -483,7 +488,19 @@ impl ClockGuard {
         self.good.load(Ordering::SeqCst) && self.at.lock().map(|a| a.is_some_and(|t| t.elapsed() < CLOCK_FRESH)).unwrap_or(false)
     }
 
+    /// The chain's slot now, counted up from the last reading at the fastest a slot passes
+    /// (`pqtlsn_sol_wire::timing::FASTEST_SLOT_MS`): never behind the chain's by more than the
+    /// reading's own lag.
+    pub fn slot_now(&self) -> u64 {
+        let (slot, at) = *self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ms = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        slot.saturating_add(ms / pqtlsn_sol_wire::timing::FASTEST_SLOT_MS)
+    }
+
     fn check(&self, chain: &Chain, log: &Log) {
+        if let Ok(slot) = ChainView::slot(chain) {
+            *self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (slot, Instant::now());
+        }
         let local = now_unix();
         match chain.rpc().chain_time() {
             Ok(chain_now) => {
@@ -512,8 +529,14 @@ impl ClockGuard {
         }
     }
 
-    fn start(chain: Arc<Chain>, log: Log) -> Arc<Self> {
-        let g = Arc::new(Self { skew: AtomicI64::new(0), good: AtomicBool::new(false), at: std::sync::Mutex::new(None) });
+    /// Started with the slot the seat read at boot, `slot`.
+    fn start(chain: Arc<Chain>, log: Log, slot: u64) -> Arc<Self> {
+        let g = Arc::new(Self {
+            skew: AtomicI64::new(0),
+            good: AtomicBool::new(false),
+            at: std::sync::Mutex::new(None),
+            slot: std::sync::Mutex::new((slot, Instant::now())),
+        });
         g.check(&chain, &log);
         let g2 = g.clone();
         let _ = std::thread::Builder::new().name("clock".into()).spawn(move || loop {
@@ -583,6 +606,35 @@ fn lapse_margin() -> Duration {
 /// seconds).
 fn counts_through(valid_until: i64, now: i64, margin: Duration) -> bool {
     now.saturating_add(i64::try_from(margin.as_secs()).unwrap_or(i64::MAX)) < valid_until
+}
+
+
+/// How many slots before its key's `EXPIRY` an attested seat stops admitting sessions: a session
+/// admitted then is released, or can no longer be, before the expiry. The session itself
+/// ([`SESSION_ALLOWANCE`], slots that last at least that long: `timing::lasting`), the longest
+/// commit window its endorsement signs and the finalized lag, then the release window. (The
+/// program takes no release after the expiry, and the seat refuses to endorse a commitment whose
+/// release window ends after it, so a session admitted later would be worked for nothing.)
+#[must_use]
+pub fn expiry_margin_slots() -> u64 {
+    use pqtlsn_sol_wire::{account::request as rq, timing};
+    timing::lasting(u64::try_from(SESSION_ALLOWANCE.as_millis()).unwrap_or(u64::MAX))
+        + rq::MAX_COMMIT_WINDOW_SLOTS
+        + timing::FINALITY_SLOTS
+        + rq::RELEASE_WINDOW_SLOTS
+}
+
+/// The endorsements an attested seat may still sign for a session admitted at slot `slot`: what
+/// its key has left (`key_left`), and none once its key's `expiry` is [`expiry_margin_slots`] away.
+/// At none the seat admits nothing more, and it stops once its sessions in flight have ended
+/// ([`Seat::end_with_the_key`]), for its supervisor to start a successor.
+#[must_use]
+pub fn endorsements_left(key_left: usize, slot: u64, expiry: u64) -> usize {
+    if slot.saturating_add(expiry_margin_slots()) >= expiry {
+        0
+    } else {
+        key_left
+    }
 }
 
 impl Registrar {
@@ -675,8 +727,11 @@ impl Registrar {
             );
             return Ok(());
         }
-        let arg =
-            if seat_exists { SeatArg::Existing(self.seat) } else { SeatArg::Create { genesis: self.genesis, pk: self.pk, expiry: self.expiry } };
+        let arg = if seat_exists {
+            SeatArg::Existing(self.seat)
+        } else {
+            SeatArg::Create { genesis: self.genesis, pk: self.pk, height: SEAT_HEIGHT as u8, expiry: self.expiry }
+        };
         let (_, ixs) = register_seat(&self.ix, &owner, &arg, &quote, &self.link_key_hash, self.endpoint.as_bytes(), slot, &root).map_err(bad)?;
         match &self.owner {
             Owner::Key(owner_key) => {
@@ -788,6 +843,17 @@ impl Plan {
         let s = p.seats.get(name).ok_or_else(|| format!("no seat \"{name}\" in the profile"))?;
         let a = s.attested.as_ref().ok_or_else(|| format!("seats.{name}: not an attested seat (no attested table)"))?;
         let at = |k: &str| format!("seats.{name}.{k}");
+        // The key serves until `expiry_margin_slots` before its expiry; a lifetime shorter than that
+        // and a day would retire it as soon as it registered.
+        if a.expiry_slots < expiry_margin_slots() + pqtlsn_sol_wire::timing::DAY_SLOTS {
+            return Err(format!(
+                "{}: {} slots; the key stops admitting sessions {} slots before its expiry, so at least {}",
+                at("attested.expiry_slots"),
+                a.expiry_slots,
+                expiry_margin_slots(),
+                expiry_margin_slots() + pqtlsn_sol_wire::timing::DAY_SLOTS
+            ));
+        }
         // Nothing of the seat's keys comes from, or goes to, the host.
         if s.keys.is_some() {
             return Err(format!("{}: an attested seat makes its keys at boot and keeps them in memory", at("keys")));
@@ -915,6 +981,14 @@ fn endpoints(templates: &[String], key: Option<&str>) -> Res<Vec<String>> {
         .collect()
 }
 
+/// The profile `p`'s chain at the endpoints `rpc` (the plan's, the host's key in place), its
+/// certificates checked under the roots `plan` pins.
+fn chain_of(plan: &Plan, p: &Profile, rpc: &[String]) -> Res<Chain> {
+    let mut keyed = p.clone();
+    keyed.rpc = rpc.to_vec();
+    Ok(Chain::new(&keyed)?.with_roots(&pqtlsn_tls::webpki::Roots::Custom(plan.roots.clone())))
+}
+
 /// Whether `dir` is on a tmpfs or ramfs (Linux `/proc/self/mountinfo`): the journal must be in
 /// guest memory, never on a disk the host holds.
 fn in_memory(dir: &Path) -> Res<bool> {
@@ -946,6 +1020,8 @@ pub struct Seat {
     /// The endpoints with the host's key in place (never logged).
     pub rpc: Vec<String>,
     pub seat: Address,
+    /// The key's `EXPIRY` slot, the last it releases in.
+    pub expiry: u64,
     pub owner: [u8; 32],
     pub payer: Arc<Keypair>,
     pub clock: Arc<ClockGuard>,
@@ -983,25 +1059,18 @@ impl Seat {
         say(log, "chain_view", &plan_view);
         let knobs = test_knobs(plan.test_td.as_deref(), &id.profile)?;
 
-        // 1. The keys, from the TD's own randomness, in memory only.
+        // 1. The keys, from the TD's own randomness, in memory only. The Jorts key (65,536
+        //    leaves: about 13 s on a 2-vCPU TD) is made beside steps 2 and 3, which wait on the
+        //    host and the network; its public key is first needed for the seat's address.
         let (mldsa_seed, jorts_seed) = (pqtlsn_crypto::rng::os_seed(), pqtlsn_crypto::rng::os_seed());
+        let keygen = std::thread::spawn(move || {
+            let t = Instant::now();
+            (jorts_key_from_seed(&jorts_seed, SEAT_HEIGHT), t.elapsed())
+        });
         let mldsa = pqtlsn_crypto::mldsa::SigningKey::from_seed(&mldsa_seed);
-        let jkey = jorts_key_from_seed(&jorts_seed);
-        let pk = jkey.public_key();
-        let journal = plan.journal_dir.join(format!("jorts-{}.journal", hex(&pk[..16])));
-        let release_key = Arc::new(JortsSeat::new(jkey, Some(&journal)).map_err(|e| format!("{}: {e}", journal.display()))?);
         let identity = Arc::new(mldsa);
         let (_, link_key_hash, link_sha3) = crate::seat_host::link_forms(&identity.public_key());
-        say(
-            log,
-            "keys",
-            &[
-                ("jorts_pk", hex(&pk)),
-                ("link_key_sha3", hex(&link_sha3)),
-                ("link_key_keccak", hex(&link_key_hash)),
-                ("journal", journal.display().to_string()),
-            ],
-        );
+        say(log, "keys", &[("link_key_sha3", hex(&link_sha3)), ("link_key_keccak", hex(&link_key_hash))]);
 
         // 2. What the host gives: the owner, the fee payer, the RPC key, the endpoint hint. Read
         //    before the chain, because the provider's key is among them.
@@ -1039,9 +1108,7 @@ impl Seat {
 
         // 3. The chain, read from inside, at the cluster the profile pins, under the roots the image
         //    pins.
-        let mut keyed = p.clone();
-        keyed.rpc.clone_from(&rpc);
-        let chain = Arc::new(Chain::new(&keyed)?.with_roots(&pqtlsn_tls::webpki::Roots::Custom(plan.roots.clone())));
+        let chain = Arc::new(chain_of(&plan, p, &rpc)?);
         let slot = loop {
             // `slot` first checks that every endpoint serves the pinned genesis.
             match chain.slot() {
@@ -1052,7 +1119,7 @@ impl Seat {
                 }
             }
         };
-        let clock = ClockGuard::start(chain.clone(), log.clone());
+        let clock = ClockGuard::start(chain.clone(), log.clone(), slot);
 
         // The firmware's event log (ACPI CCEL, a TD's TCG2 log): the events RTMR0..2 were extended
         // with, so anyone can recompute the registers a quote reports from what booted
@@ -1062,11 +1129,27 @@ impl Seat {
             say(log, "event_log", &[("ccel", hex(&ccel[..n])), ("bytes", n.to_string())]);
         }
 
+        // The Jorts key, made meanwhile.
+        let (jkey, made_in) = keygen.join().map_err(|_| "the Jorts key generation panicked".to_string())?;
+        let pk = jkey.public_key();
+        let journal = plan.journal_dir.join(format!("jorts-{}.journal", hex(&pk[..16])));
+        let release_key = Arc::new(JortsSeat::new(jkey, Some(&journal)).map_err(|e| format!("{}: {e}", journal.display()))?);
+        say(
+            log,
+            "jorts_key",
+            &[
+                ("jorts_pk", hex(&pk)),
+                ("height", SEAT_HEIGHT.to_string()),
+                ("keygen_ms", made_in.as_millis().to_string()),
+                ("journal", journal.display().to_string()),
+            ],
+        );
+
         // 4. The seat's account, and its registration: a quote over this seat's keys and a recent
         //    slot hash, in one owner-signed transaction, and again every [`REFRESH_EVERY`].
         let ix = crate::Ix::new(plan.program, plan.mint, plan.builder);
         let expiry = slot + plan.expiry_slots;
-        let seat = ix.pdas.seat(&owner, &plan.genesis, &pk, expiry, &link_key_hash);
+        let seat = ix.pdas.seat(&owner, &plan.genesis, &pk, SEAT_HEIGHT as u8, expiry, &link_key_hash);
         say(
             log,
             "seat",
@@ -1103,6 +1186,7 @@ impl Seat {
             chain,
             rpc,
             seat,
+            expiry,
             owner,
             payer,
             clock,
@@ -1134,12 +1218,14 @@ impl Seat {
         &self.plan_view
     }
 
-    /// A TD seat's key signs a fixed number of endorsements and is never rotated, so the seat ends
-    /// with it, in this order (review A7): `admission` admits a session only while the key has an
-    /// endorsement left for it and for every session already admitted; once the last is signed no
-    /// session is admitted; the sessions in flight finish (each posts its release until the seat's
-    /// chain view shows it, or ends without a commitment, and answers its prover); then the process
-    /// exits ([`crate::image::EXIT_KEY_SPENT`]) and the image's supervisor starts a successor with a
+    /// A TD seat's key signs a fixed number of endorsements before its expiry and is never rotated,
+    /// so the seat ends with it, in this order (review A7): `admission` admits a session only while
+    /// the key has an endorsement left for it and for every session already admitted
+    /// ([`endorsements_left`]: none once the key's expiry is [`expiry_margin_slots`] away); once the
+    /// last is signed, or the expiry is that near, no session is admitted; the sessions in flight
+    /// finish (each posts its release until the seat's chain view shows it, or ends without a
+    /// commitment, and answers its prover); then the process exits
+    /// ([`crate::image::EXIT_KEY_SPENT`]) and the image's supervisor starts a successor with a
     /// fresh key, a fresh quote and a new seat account in its place.
     /// Nor is a session admitted while the seat's attestation would lapse before its release lands
     /// ([`lapse_margin`], review S8): the program refuses an attested seat's release after its
@@ -1149,9 +1235,10 @@ impl Seat {
         let (valid_until, margin) = (self.valid_until.clone(), self.lapse_margin);
         let key = self.release_key.clone();
         let budget = self.endorsement_budget;
+        let (clock, expiry) = (self.clock.clone(), self.expiry);
         move |admission: &Arc<pqtlsn_mpc::daemon::Admission>| {
             admission.bound_by_attestation(move || counts_through(valid_until.load(Ordering::SeqCst), now_unix(), margin));
-            let left = {
+            let of_key = {
                 let of_key = move || key.endorsements_left() as usize;
                 // A test platform's budget: what is left of it after the endorsements signed since now.
                 let at_start = of_key();
@@ -1159,6 +1246,14 @@ impl Seat {
                     let left = of_key();
                     budget.map_or(left, |b| left.min(b.saturating_sub(at_start - left.min(at_start))))
                 }
+            };
+            let expiring = {
+                let clock = clock.clone();
+                move || endorsements_left(1, clock.slot_now(), expiry) == 0
+            };
+            let left = {
+                let of_key = of_key.clone();
+                move || endorsements_left(of_key(), clock.slot_now(), expiry)
             };
             admission.bound_by_releases(left.clone());
             let admission = admission.clone();
@@ -1168,22 +1263,29 @@ impl Seat {
                     // Told before stopped, even when the last session ends within one poll.
                     if !told && left() == 0 {
                         told = true;
+                        let (ev, why) = if expiring() {
+                            ("key_expiring", format!("the key expires at slot {expiry}, within {} slots", expiry_margin_slots()))
+                        } else {
+                            ("last_endorsement_signed", "the key's last endorsement was signed".to_string())
+                        };
                         say(
                             &log,
-                            "last_endorsement_signed",
+                            ev,
                             &[
+                                ("why", why),
                                 ("in_flight", admission.in_use().0.to_string()),
                                 ("action", "no session is admitted; the sessions in flight finish, then this seat stops".into()),
                             ],
                         );
                     }
                     if admission.finished() {
+                        let why = if expiring() { "the key's expiry is near" } else { "the key's last endorsement was signed" };
                         say(
                             &log,
                             "stopped",
                             &[(
                                 "why",
-                                "the key's last endorsement was signed and its sessions ended; a seat in a TD never rotates: its supervisor starts a successor with a fresh key".into(),
+                                format!("{why} and its sessions ended; a seat in a TD never rotates: its supervisor starts a successor with a fresh key"),
                             )],
                         );
                         std::process::exit(crate::image::EXIT_KEY_SPENT);
@@ -1254,6 +1356,182 @@ impl Seat {
     }
 }
 
+// --- Retired seats -------------------------------------------------------------------------------
+
+/// How often a deployment's [`Closer`] looks again at a retired seat it could not close yet.
+pub const CLOSE_EVERY: Duration = Duration::from_secs(300);
+
+/// Whether a retired seat closes at `slot`, given the release ends (`rq::release_end` of each
+/// one's commit-by slot) of the requests committed with it and not released (their `SEAT` the
+/// seat, their state COMMITTED): once every one's release window is over. Its release (by the seat
+/// itself before it stopped, or by a successor of this boot from its journal) needs the seat live,
+/// and once the window is over nothing of the seat is needed: a released request pays the seat's
+/// owner its request records, an unreleased one reopens or expires either way, and a request still
+/// open that lists it can no longer be served by a key that is gone.
+#[must_use]
+pub fn closable(committed_release_ends: &[u64], slot: u64) -> bool {
+    committed_release_ends.iter().all(|&end| slot > end)
+}
+
+/// Whether the seat whose attestation record is `att` is one an earlier boot of this deployment
+/// left: its endpoint is one of this boot's identities' (`endpoints`, none empty), which no seat of
+/// an earlier boot can still serve at, and it was last registered before this boot started
+/// (`booted`, Unix), so it is none of this boot's.
+#[must_use]
+pub fn left_by_an_earlier_boot(att: &[u8], endpoints: &[String], booted: i64) -> bool {
+    use wa::attestation as at;
+    if att.len() != at::LEN || att[..8] != at::MAGIC {
+        return false;
+    }
+    let raw = &att[at::ENDPOINT..at::ENDPOINT + 64];
+    let endpoint = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(64)];
+    let unix = wa::record_appraisal(att).map_or(i64::MAX, |a| i64::from_le_bytes(a[wa::appraisal::UNIX..wa::appraisal::UNIX + 8].try_into().expect("8 bytes")));
+    !endpoint.is_empty() && endpoints.iter().any(|e| !e.is_empty() && e.as_bytes() == endpoint) && unix < booted
+}
+
+/// What became of one look at a retired seat ([`Closer::close`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Closing {
+    /// `CloseSeat` landed, with `CloseAttestation` of its record in the same transaction: both
+    /// rents are the owner's again.
+    Closed(String),
+    /// No seat account is there (closed already); its record, if it was still there, closed now.
+    Gone,
+    /// Not yet: a request it serves may still be released.
+    Wait(String),
+    /// The owner's keypair is not in this TD (the host gave its address): the operator closes it.
+    Outside(String),
+}
+
+/// What closes the seat accounts and attestation records a deployment's identities leave behind,
+/// their rent back to the owner (847,175 and 1,689,200 lamports each at mainnet's rent; the record
+/// by `CloseAttestation`, which needs no signature, once its seat is closed): `pqtlsn-sol seat supervise` runs one for each
+/// deployment the host runs. A seat retires when its identity's process ends (its key spent or near
+/// its expiry, a crash: the key was in that process's memory only) and at a reboot (the TD's keys
+/// died with it); [`closable`] says when it closes. `CloseSeat` takes the owner's signature, so
+/// the closer holds what the identities do: the host's input, the owner's keypair (or only its
+/// address, and then it names the command for the operator), the fee payer and the chain under the
+/// pinned roots.
+pub struct Closer {
+    chain: Arc<Chain>,
+    ix: crate::Ix,
+    owner: Owner,
+    payer: Keypair,
+    /// This boot's endpoints of the deployment's identities (the host's hint, its port plus `k`).
+    endpoints: Vec<String>,
+    log: Log,
+}
+
+impl Closer {
+    /// A closer over `chain` for the program `ix` builds for, closing as `owner` (its keypair, or
+    /// only its address), `payer` paying, for a deployment whose identities this boot are at
+    /// `endpoints`.
+    #[must_use]
+    pub fn new(chain: Arc<Chain>, ix: crate::Ix, owner: Owner, payer: Keypair, endpoints: Vec<String>, log: Log) -> Self {
+        Self { chain, ix, owner, payer, endpoints, log }
+    }
+
+    /// The closer of the deployment of `plan` (identity 0 of it, `id`; the image runs `identities`
+    /// of it, and its deployments are `deployments`), profile `p`: the host's input and the chain
+    /// read as an identity reads them at boot, retried until they are. `None` when the host's input
+    /// has no entry for the deployment (the host does not run it).
+    #[must_use]
+    pub fn start(plan: &Plan, p: &Profile, id: &Identity, deployments: &[String], identities: u16, log: Log) -> Option<Self> {
+        loop {
+            let ready = HostInput::read(&plan.host_input, id, deployments).and_then(|h| match h {
+                None => Ok(None),
+                Some(h) => {
+                    let rpc = endpoints(&plan.rpc, h.rpc_key.as_deref())?;
+                    let chain = chain_of(plan, p, &rpc)?;
+                    let at = (0..identities).map(|k| crate::image::endpoint_of(&h.endpoint, k)).collect::<Res<Vec<_>>>()?;
+                    Ok(Some((h, chain, at)))
+                }
+            });
+            match ready {
+                Ok(None) => return None,
+                Ok(Some((h, chain, at))) => {
+                    return Some(Self::new(Arc::new(chain), crate::Ix::new(plan.program, plan.mint, plan.builder), h.owner, h.payer, at, log));
+                }
+                Err(e) => {
+                    say(&log, "closer_unready", &[("error", e)]);
+                    std::thread::sleep(RETRY);
+                }
+            }
+        }
+    }
+
+    /// The seats an earlier boot of this deployment left ([`left_by_an_earlier_boot`]), of this
+    /// owner, at Unix time `booted` (this boot's start).
+    pub fn earlier(&self, booted: i64) -> Res<Vec<Address>> {
+        use pqtlsn_sol_wire::account::seat as st;
+        let program = self.chain.base_program();
+        let filters = serde_json::json!([
+            {"memcmp": {"offset": 0, "bytes": base58(&st::MAGIC)}},
+            {"memcmp": {"offset": st::OWNER, "bytes": base58(&self.owner.address())}},
+            {"dataSize": st::len(SEAT_HEIGHT)},
+        ]);
+        let seats: Vec<Address> = self.chain.program_accounts(&program, filters)?.into_iter().map(|(a, _)| a).collect();
+        let records: Vec<Address> = seats.iter().map(|s| attestation_address(&program, s)).collect();
+        let atts = self.chain.accounts(&records)?;
+        Ok(seats.into_iter().zip(atts).filter(|(_, a)| a.as_ref().is_some_and(|a| left_by_an_earlier_boot(&a.data, &self.endpoints, booted))).map(|(s, _)| s).collect())
+    }
+
+    /// One look at the retired seat `seat`: closed now if [`closable`], or why not.
+    pub fn close(&self, seat: &Address) -> Res<Closing> {
+        use pqtlsn_sol_wire::account::{request as rq, seat as st};
+        let program = self.chain.base_program();
+        let Some(acc) = self.chain.account(seat)?.filter(|a| a.owner == program && st::height_of(&a.data).is_some()) else {
+            // Closed already (by the operator, when the owner's keypair is not here): its record
+            // closes with no signature.
+            if let Some(close) = self.record_close(seat)? {
+                let l = self.chain.send("close_attestation", &[close], &[&self.payer])?;
+                say(&self.log, "attestation_closed", &[("seat", base58(seat)), ("tx", l.line())]);
+            }
+            return Ok(Closing::Gone);
+        };
+        let slot = self.chain.slot()?;
+        let filters = serde_json::json!([
+            {"memcmp": {"offset": 0, "bytes": base58(&rq::MAGIC)}},
+            {"memcmp": {"offset": rq::SEAT, "bytes": base58(seat)}},
+            {"memcmp": {"offset": rq::STATE, "bytes": base58(&[rq::COMMITTED])}},
+        ]);
+        let ends: Vec<u64> =
+            self.chain.program_accounts(&program, filters)?.iter().filter_map(|(_, d)| rq::release_end_of(d)).collect();
+        if !closable(&ends, slot) {
+            return Ok(Closing::Wait(format!(
+                "{} request(s) it serves may still be released, until slot {}",
+                ends.len(),
+                ends.iter().max().copied().unwrap_or(slot)
+            )));
+        }
+        let owner = match &self.owner {
+            Owner::Key(k) => k,
+            Owner::Address(_) => {
+                return Ok(Closing::Outside(format!("pqtlsn-sol seat close {} (the owner's keypair signs it)", base58(seat))));
+            }
+        };
+        // The seat's record closes in the same transaction, once `CloseSeat` has closed its seat.
+        let mut close = vec![self.ix.close_seat(owner.address(), *seat)];
+        close.extend(self.record_close(seat)?);
+        let signers: Vec<&Keypair> = if self.payer.address() == owner.address() { vec![owner] } else { vec![&self.payer, owner] };
+        let l = self.chain.send("close_seat", &close, &signers)?;
+        say(&self.log, "seat_closed", &[("seat", base58(seat)), ("tx", l.line()), ("rent_back", acc.lamports.to_string())]);
+        Ok(Closing::Closed(l.line()))
+    }
+
+    /// `CloseAttestation` of `seat`'s record, if the record is there: its rent to the payer it
+    /// names.
+    fn record_close(&self, seat: &Address) -> Res<Option<pqtlsn_sol_seat::soltx::Instruction>> {
+        use wa::attestation as at;
+        let program = self.chain.base_program();
+        let record = self.chain.account(&attestation_address(&program, seat))?;
+        Ok(record.filter(|r| r.owner == program && wa::record_appraisal(&r.data).is_some()).map(|r| {
+            let payer: Address = r.data[at::PAYER..at::PAYER + 32].try_into().expect("32 bytes");
+            crate::attest::close_attestation(&program, seat, &payer)
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,7 +1555,7 @@ mod tests {
         assert_eq!(both[0].data, pqtlsn_sol_wire::ix::release(&[0; 32], &token));
         assert_eq!(both[1].data, pqtlsn_sol_wire::ix::open(pqtlsn_sol_wire::ix::open_budget_after_release(1)));
         assert_eq!(both[1].accounts[2].address, [4; 32]);
-        let [limit, price] = soltx::compute_budget(soltx::CU_LIMIT, 7_772);
+        let [limit, price] = soltx::compute_budget(soltx::CU_MAX, 7_772);
         let mut ixs = both.to_vec();
         ixs.push(limit);
         // The limit alone, as the tab seat's page builds it (`seat/release-open.test.mjs` pins 384).
@@ -1299,7 +1577,7 @@ mod tests {
         let (seat, ixs) = register_seat(
             &ix,
             &owner,
-            &SeatArg::Create { genesis, pk, expiry: 1000 },
+            &SeatArg::Create { genesis, pk, height: 16, expiry: 1000 },
             &q,
             &[3; 32],
             b"seat.example:47910",
@@ -1307,7 +1585,7 @@ mod tests {
             &pqtlsn_attest::TEST_ROOT_KEY,
         )
         .unwrap();
-        assert_eq!(seat, ix.pdas.seat(&owner, &genesis, &pk, 1000, &[3; 32]));
+        assert_eq!(seat, ix.pdas.seat(&owner, &genesis, &pk, 16, 1000, &[3; 32]));
         assert_eq!(ixs.len(), 3);
         assert_eq!(ixs[0].data[0], pqtlsn_sol_wire::ix::CREATE_SEAT);
         assert_eq!((ixs[0].accounts[1].address, ixs[2].accounts[1].address), (seat, seat));
@@ -1343,6 +1621,69 @@ mod tests {
         assert!(counts_through(1_000_000, 1_000_000 - 4_153, margin));
         assert!(!counts_through(1_000_000, 1_000_000 - 4_152, margin), "inside the margin");
         assert!(!counts_through(0, 1_765_000_000, margin), "before the first registration is seen");
+    }
+
+    /// Bug A of the waste audit: a seat whose key nears its expiry stops admitting sessions and,
+    /// its sessions ended, exits with the code its supervisor starts a successor on, early enough
+    /// for a session admitted just before to be committed and released while the key lives.
+    #[test]
+    fn a_seat_retires_before_its_key_expires() {
+        use pqtlsn_sol_wire::account::request as rq;
+        let margin = expiry_margin_slots();
+        use pqtlsn_sol_wire::timing;
+        assert!(margin > timing::lasting(SESSION_ALLOWANCE.as_secs() * 1000) + rq::RELEASE_WINDOW_SLOTS);
+        let (boot, lifetime) = (1_000_000, 6_480_000);
+        let expiry = boot + lifetime;
+        // Serving: the key's own count decides, through the slot before the margin.
+        assert_eq!(endorsements_left(65_535, boot, expiry), 65_535);
+        assert_eq!(endorsements_left(65_535, expiry - margin - 1, expiry), 65_535);
+        assert_eq!(endorsements_left(0, boot, expiry), 0, "a spent key, whatever the slot");
+        // Within the margin: nothing more is admitted, whatever the key has left.
+        assert_eq!(endorsements_left(65_535, expiry - margin, expiry), 0);
+        assert_eq!(endorsements_left(65_535, expiry + 5, expiry), 0);
+        // A session admitted at the last slot that admits one: its session, the longest commit
+        // window it can be endorsed for and the finalized lag, then its release window, all end
+        // before the expiry, slots counted at the fastest a slot passes.
+        let admitted = expiry - margin - 1;
+        let commit_by = admitted + timing::lasting(SESSION_ALLOWANCE.as_secs() * 1000) + rq::MAX_COMMIT_WINDOW_SLOTS + timing::FINALITY_SLOTS;
+        assert!(rq::release_end(commit_by) < expiry);
+        // The admission the daemon applies, and the exit at its end: with no session left the seat
+        // is finished, and its process ends with the successor code.
+        let adm = pqtlsn_mpc::daemon::Admission::new(4, 4096);
+        let slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(expiry - margin - 1));
+        let s2 = slot.clone();
+        adm.bound_by_releases(move || endorsements_left(65_535, s2.load(Ordering::SeqCst), expiry));
+        assert!(!adm.finished());
+        slot.store(expiry - margin, Ordering::SeqCst);
+        assert!(adm.finished(), "nothing in flight and nothing more admitted: the seat stops");
+        assert_eq!(crate::image::EXIT_KEY_SPENT, 10, "the code the supervisor starts a successor on at once");
+        // A lifetime too short for the margin is refused when the profile is read.
+        let mut p = image_profile(&["https://rpc.example/"], &["/etc/pqtlsn-sol/rpc-roots/a.der"]);
+        seat(&mut p).attested.as_mut().unwrap().expiry_slots = margin + timing::DAY_SLOTS - 1;
+        assert!(Plan::of(&p, "attested", None).err().is_some_and(|e| e.contains("expiry_slots")));
+    }
+
+    /// Item 1(a) of the waste audit, the decisions: a retired seat closes once the release window
+    /// of every request committed with it and unreleased is over; a seat is an earlier boot's when
+    /// its record names one of this boot's endpoints and was registered before this boot began.
+    #[test]
+    fn a_retired_seat_closes_once_nothing_it_serves_can_be_released() {
+        assert!(closable(&[], 100), "nothing committed with it");
+        assert!(!closable(&[100, 90], 100), "a release may land through slot 100");
+        assert!(closable(&[100, 90], 101));
+        use wa::attestation as at;
+        let mut att = vec![0u8; at::LEN];
+        att[..8].copy_from_slice(&at::MAGIC);
+        att[at::ENDPOINT..at::ENDPOINT + 16].copy_from_slice(b"34.1.2.3:47911\0\0");
+        att[at::UNIX..at::UNIX + 8].copy_from_slice(&1_000i64.to_le_bytes());
+        let here = ["34.1.2.3:47910".to_string(), "34.1.2.3:47911".to_string()];
+        assert!(left_by_an_earlier_boot(&att, &here, 2_000));
+        assert!(!left_by_an_earlier_boot(&att, &here, 1_000), "registered since this boot began: this boot's");
+        assert!(!left_by_an_earlier_boot(&att, &here[..1], 2_000), "another identity's endpoint");
+        assert!(!left_by_an_earlier_boot(&att, &[String::new()], 2_000), "no endpoint: nothing to tell boots apart by");
+        att[at::ENDPOINT..at::ENDPOINT + 64].fill(0);
+        assert!(!left_by_an_earlier_boot(&att, &here, 2_000));
+        assert!(!left_by_an_earlier_boot(&att[..100], &here, 2_000));
     }
 
     fn keypair_json(seed: u8) -> (Keypair, String) {

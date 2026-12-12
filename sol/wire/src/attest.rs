@@ -14,14 +14,17 @@
 //!   the held collateral and writes the seat's [`attestation`] account, which counts for
 //!   `pqtlsn_attest::ATTESTATION_PERIOD_S` (two days): the seat registers a fresh quote before
 //!   then, or no commitment takes its endorsement until it does (`account::seat::ATTESTED_UNTIL`).
-//! * A consumer reads the request's answer (`account::answer`, which names the seat) and that
-//!   seat's attestation account, and calls [`attested_answer`]. Then it decides: a measurement it
-//!   accepts, a TCB date and evaluation number at least those it requires, perhaps
-//!   `status == STATUS_UP_TO_DATE`, no advisory it refuses, perhaps one platform. The verdict on
-//!   an answer is fixed when its commitment lands (the seat's key never rotates, and `Commit` takes
-//!   its endorsement only while the registration counts; the release that follows reveals a token
-//!   under that endorsement and signs nothing): nothing the seat's owner does afterwards, and no
-//!   passing of time, changes it.
+//! * `Commit` copies the serving seat's [`appraisal`] from its record into the request
+//!   (`account::request::APPRAISAL`). A consumer reads the request's answer (`account::answer`)
+//!   and calls [`attested_answer`] on the request alone. Then it decides: an image and a platform
+//!   it accepts, a TCB date and evaluation number at least those it requires, perhaps
+//!   `status == STATUS_UP_TO_DATE`, no advisory it refuses, perhaps one machine. The verdict on an
+//!   answer is fixed when its commitment lands (the seat's key never rotates, `Commit` takes its
+//!   endorsement only while the registration counts and copies the appraisal it counted under; the
+//!   release that follows reveals a token under that endorsement and signs nothing): nothing the
+//!   seat's owner does afterwards, and no passing of time, changes it.
+//! * A record whose seat can never commit or release again (its account closed, or its expiry
+//!   passed) is closed by anyone ([`CLOSE_ATTESTATION`]), its rent back to the payer that made it.
 //!
 //! What an attested seat does not give (Intel and the cloud's firmware are trusted, physical
 //! attacks break it, the attestation signatures are classical, the host controls the network and
@@ -55,18 +58,19 @@ pub const POST_TDX_QE_IDENTITY: u8 = 40;
 /// precompile instruction earlier in the same transaction, which must name exactly the bytes the
 /// check needs (see `pqtlsn-attest`'s `precompile`).
 ///
-/// The first registration is the owner's (the first account), and only of a seat that never
+/// The first registration is the owner's (the first account), and only of a live seat that never
 /// rotated and of which no `Commit` took an endorsement (no leaf of `account::seat::LEAVES` set):
-/// it makes the seat's [`attestation`] record and sets the seat's
-/// `account::seat::ATTESTED_UNTIL`. What the record says of the TD (the key, the measurement and
-/// its version, the link key, the root, the platform, the PPID hash, `MROWNER`) is fixed then,
-/// for everyone: any TD can quote a seat's public key, and neither a stranger's quote nor the
-/// owner's own may make the record name another.
+/// it makes the seat's [`attestation`] record, the owner paying its rent
+/// ([`attestation::PAYER`], to whom [`CLOSE_ATTESTATION`] returns it), and sets the seat's
+/// `account::seat::ATTESTED_UNTIL`. What the record says of the TD (the key, the image, the
+/// platform and their version, the link key, the root, the TEE, the PPID hash, `MROWNER`) is
+/// fixed then, for everyone: any TD can quote a seat's public key, and neither a stranger's quote
+/// nor the owner's own may make the record name another.
 ///
-/// The same instruction renews a registration, with a fresh quote of the same TD, signed by
-/// anyone: a seat renews itself with a key that holds no authority, and its owner's key stays
-/// offline. A renewal moves the validity window and the appraisal, and the appraisal only to one
-/// no worse (a status no higher, a TCB date and an evaluation number no lower): a TD whose
+/// The same instruction renews a registration of a live seat, with a fresh quote of the same TD,
+/// signed by anyone: a seat renews itself with a key that holds no authority, and its owner's key
+/// stays offline. A renewal moves the validity window and the appraisal, and the appraisal only to
+/// one no worse (a status no higher, a TCB date and an evaluation number no lower): a TD whose
 /// platform Intel now rates worse does not renew, and a new seat is registered for it. Only the
 /// owner's renewal may change the endpoint hint.
 pub const REGISTER_ATTESTED_SEAT: u8 = 41;
@@ -91,6 +95,15 @@ pub const TDX_BUFFER_WRITE: u8 = 44;
 pub const TDX_BUFFER_POST: u8 = 45;
 /// `[poster s w, buffer w]`: the poster closes a buffer it will not post; its rent back.
 pub const TDX_BUFFER_CLOSE: u8 = 46;
+/// `[attestation w, seat, payer w]`, no data, no signer: anyone closes the [`attestation`] record
+/// of a seat that can never commit or release again: the seat's account is closed (it is no
+/// longer the program's) or its expiry slot has passed (`account::seat::EXPIRY` only ever moves
+/// earlier, and an attested seat never rotates). The record's rent goes to `payer`, which must be
+/// the account that paid it ([`attestation::PAYER`]). The seat's answers keep their appraisal:
+/// `Commit` copied it into each request. The record is never made again at its address (a first
+/// registration needs a live seat, never attested), and the record of the seat's key stays
+/// (`account::key`), so that key is never registered again.
+pub const CLOSE_ATTESTATION: u8 = 42;
 
 pub const CA_SEED: &[u8] = b"tdx-ca";
 pub const CRL_SEED: &[u8] = b"tdx-crl";
@@ -200,96 +213,122 @@ pub fn newest_slot_hash(slot_hashes: &[u8]) -> Option<(u64, [u8; 32])> {
 }
 
 /// A seat's attestation, PDA `[ATTEST_SEED, seat]`: what the program found when it last checked
-/// a quote of the seat, and until when that counts. Made at the seat's first registration and
-/// never closed, so it is still there for the answers of a seat that expired or closed since.
-/// Which TD it names never changes (`REGISTER_ATTESTED_SEAT`).
+/// a quote of the seat, and until when that counts. Made at the seat's first registration, the
+/// registering owner paying its rent ([`PAYER`]); closed ([`super::CLOSE_ATTESTATION`]) once the
+/// seat can never commit or release again, its answers keeping the [`APPRAISAL`] `Commit` copied
+/// into each request. Which TD it names never changes (`REGISTER_ATTESTED_SEAT`).
 pub mod attestation {
     /// A record under the rules [`super::attested_answer`] rests on.
-    pub const MAGIC: [u8; 8] = *b"PQSLATT3";
+    pub const MAGIC: [u8; 8] = *b"PQSLATT4";
     pub const SEAT: usize = 8; // 32
-    /// [`super::PLATFORM_TDX`].
-    pub const PLATFORM: usize = 40; // u8
+    /// The Jorts key (seed ‖ root) the quote bound: the seat's key, which an attested seat keeps
+    /// for good, so the key that signed every endorsement a `Commit` took of the seat.
+    pub const PK: usize = 40; // 40
+    /// Who paid the record's rent at the first registration (the seat's owner then), and so who
+    /// gets it back when the record closes ([`super::CLOSE_ATTESTATION`]). Never changed.
+    pub const PAYER: usize = 80; // 32
+    /// Keccak-256 of the seat's ML-DSA-87 link key, which the quote bound: the seat account's
+    /// (`account::seat::LINK_KEY`), which a prover checks the key its link presents against, and
+    /// which `Commit` copies into the request (`account::request::SEAT_LINK_KEY`).
+    pub const LINK_KEY_HASH: usize = 112; // 32
+    /// The slot of the last registration, and the Unix time after which it no longer counts
+    /// ([`super::appraisal::UNIX`] `+ pqtlsn_attest::ATTESTATION_PERIOD_S`).
+    pub const SLOT: usize = 144; // u64
+    pub const VALID_UNTIL: usize = 152; // i64
+    /// The slot whose hash the quote bound: the quote was made after it.
+    pub const QUOTE_SLOT: usize = 160; // u64
+    /// The oldest issue date of the collateral the quote was checked against (TCB info, QE
+    /// identity, PCK CRL): Intel's verdict as of then.
+    pub const COLLATERAL_ISSUED: usize = 168; // i64
+    /// SHA-256 of the quote's signed bytes (header and TD report): fetch the quote, compare.
+    pub const QUOTE_DIGEST: usize = 176; // 32
+    /// A `host:port` hint the owner sets, zero-padded. Not attested: whoever answers there proves
+    /// itself with the link key [`LINK_KEY_HASH`] names.
+    pub const ENDPOINT: usize = 208; // 64
+    pub const BUMP: usize = 272; // u8
+    // Bytes 273 to 279 are zero.
+    /// The appraisal ([`super::appraisal`], [`super::appraisal::LEN`] bytes): what a consumer
+    /// decides on, one range, which `Commit` copies verbatim into the request
+    /// (`account::request::APPRAISAL`).
+    pub const APPRAISAL: usize = 280;
+    pub const LEN: usize = APPRAISAL + super::appraisal::LEN;
+}
+
+/// An appraisal: the facts of an attested seat a consumer decides on, at offsets from its start.
+/// One range in the seat's [`attestation`] record ([`attestation::APPRAISAL`]), set at each
+/// registration, and copied verbatim by `Commit` into the request it commits
+/// (`account::request::APPRAISAL`, all zero for a seat that is not attested).
+pub mod appraisal {
+    /// [`super::TEE_TDX`]; 0 in a request whose seat is not attested.
+    pub const TEE: usize = 0; // u8
     /// The format of the evidence the program checked (`pqtlsn_attest::EVIDENCE_TDX_ECDSA_P256`),
     /// and the signature algorithm of the chain that vouches for it
     /// (`pqtlsn_attest::ALG_ECDSA_P256_SHA256`, classical). A later evidence format (Intel has
-    /// said TDX gets ML-DSA attestation on later hardware only) takes new numbers here and may
-    /// use [`RESERVED`]; no field of this layout moves.
-    pub const EVIDENCE: usize = 41; // u8
-    pub const ALGORITHM: usize = 42; // u8
+    /// said TDX gets ML-DSA attestation on later hardware only) takes new numbers here, in a new
+    /// record layout.
+    pub const EVIDENCE: usize = 1; // u8
+    pub const ALGORITHM: usize = 2; // u8
     /// Intel's converged TCB status (`pqtlsn_attest::STATUS_*`): 0 UpToDate, 1 SWHardeningNeeded.
-    pub const STATUS: usize = 43; // u8
-    /// The version of [`MEASUREMENT`]'s definition (`pqtlsn_attest::binding::MEASUREMENT_VERSION`).
-    pub const MEASUREMENT_VERSION: usize = 44; // u8
+    pub const STATUS: usize = 3; // u8
+    /// The version of [`IMAGE`]'s and [`PLATFORM`]'s definitions
+    /// (`pqtlsn_attest::binding::MEASUREMENT_VERSION`).
+    pub const MEASUREMENT_VERSION: usize = 4; // u8
     /// Which Intel CA issued the platform's PCK certificate: 1 Platform, 2 Processor.
-    pub const PCK_CA: usize = 45; // u8
+    pub const PCK_CA: usize = 5; // u8
     /// The PCK certificate's SGX type and configuration flags (`pqtlsn_attest::x509::FLAG_*`: 1 a
     /// dynamic platform, 2 cached keys, 4 SMT on, 0x80 the certificate states them at all).
-    pub const SGX_TYPE: usize = 46; // u8
-    pub const PLATFORM_FLAGS: usize = 47; // u8
-    /// The Jorts key (seed ‖ root) the quote bound: the seat's key, which an attested seat keeps
-    /// for good, so the key that signed every endorsement a `Commit` took of the seat.
-    pub const PK: usize = 48; // 40
-    /// `pqtlsn_attest::binding::measurement`: firmware, machine shape, seat image and the launch
-    /// settings the host chose, together.
-    pub const MEASUREMENT: usize = 88; // 32
-    /// Keccak-256 of the seat's ML-DSA-87 link key, which the quote bound: a prover checks the key
-    /// its link presents against this.
-    pub const LINK_KEY_HASH: usize = 120; // 32
-    /// SHA-256 of the root key the quote's chain ended at: [`super::INTEL_ROOT`] for a program
-    /// that pins Intel's SGX Root CA, [`super::TEST_ROOT`] for a `attest-test-root` build. A
-    /// consumer names the root it accepts ([`super::attested_answer`]), so a record a test root
-    /// verified is never read as Intel's.
-    pub const ROOT: usize = 152; // 32
+    pub const SGX_TYPE: usize = 6; // u8
+    pub const PLATFORM_FLAGS: usize = 7; // u8
     /// The earliest tcbDate of the matched platform, module and QE levels (Unix seconds).
-    pub const TCB_DATE: usize = 184; // i64
+    pub const TCB_DATE: usize = 8; // i64
+    /// The Unix time of the registration (a consumer's date for classical attestation compares
+    /// it); it counts until [`super::attestation::VALID_UNTIL`].
+    pub const UNIX: usize = 16; // i64
     /// The smaller tcbEvaluationDataNumber of the TCB info and QE identity used. Intel serves two
     /// sets, `standard` (a year behind) and `early`; the program keeps whichever of the posted
     /// ones has the higher number.
-    pub const TCB_EVAL: usize = 192; // u32
+    pub const TCB_EVAL: usize = 24; // u32
+    /// The platform's family, model, stepping and platform type (Intel's FMSPC).
+    pub const FMSPC: usize = 28; // 6
     /// How many of [`ADVISORIES`] are set; [`ADVISORIES_INCOMPLETE`] if more apply than are
     /// listed or one is not an `INTEL-SA` number.
-    pub const N_ADVISORIES: usize = 196; // u8
+    pub const N_ADVISORIES: usize = 34; // u8
     pub const ADVISORIES_INCOMPLETE: u8 = 0x80;
-    pub const BUMP: usize = 197; // u8
-    /// Slot and Unix time of the registration, and the Unix time after which it no longer counts
-    /// (`UNIX + pqtlsn_attest::ATTESTATION_PERIOD_S`).
-    pub const SLOT: usize = 200; // u64
-    pub const UNIX: usize = 208; // i64
-    pub const VALID_UNTIL: usize = 216; // i64
-    /// The slot whose hash the quote bound: the quote was made after it.
-    pub const QUOTE_SLOT: usize = 224; // u64
-    /// The oldest issue date of the collateral the quote was checked against (TCB info, QE
-    /// identity, PCK CRL): Intel's verdict as of then.
-    pub const COLLATERAL_ISSUED: usize = 232; // i64
-    /// SHA-256 of the quote's signed bytes (header and TD report): fetch the quote, compare.
-    pub const QUOTE_DIGEST: usize = 240; // 32
-    /// The platform's family, model, stepping and platform type, and the SHA-256 of its PPID
-    /// (one per platform, from the PCK certificate Intel issued for it): where the seat runs, for
-    /// a consumer that pins it. The PPID hash is the platform pin.
-    pub const FMSPC: usize = 272; // 6
-    pub const PPID_HASH: usize = 280; // 32
+    // Bytes 35 to 39 are zero.
+    /// `pqtlsn_attest::binding::image`: what the seat image's build fixes, equal on every
+    /// platform.
+    pub const IMAGE: usize = 40; // 32
+    /// `pqtlsn_attest::binding::platform`: the firmware, the VM's configuration and ACPI tables,
+    /// and the host's TD settings, observable only from a boot.
+    pub const PLATFORM: usize = 72; // 32
+    /// SHA-256 of the root key the quote's chain ended at: [`super::INTEL_ROOT`] for a program
+    /// that pins Intel's SGX Root CA, [`super::TEST_ROOT`] for a `attest-test-root` build. A
+    /// consumer names the root it accepts ([`super::attested_answer`]), so an appraisal a test
+    /// root verified is never read as Intel's, and a request whose seat is not attested (all zero)
+    /// is read as no appraisal.
+    pub const ROOT: usize = 104; // 32
+    /// SHA-256 of the platform's PPID (one per machine, from the PCK certificate Intel issued for
+    /// it): where the seat runs, for a consumer that pins it, and what an application counts a
+    /// seat accepted by its image as (`accept::Appraisal::ppid_hash`).
+    pub const PPID_HASH: usize = 136; // 32
     /// The TD report's `MROWNER`, which the host sets (Google Cloud sets one per instance) and
-    /// the measurement leaves out: a label the host chose, authentic as reported, never proof of
-    /// one instance (a host can launch another TD with the same value).
-    pub const MROWNER: usize = 312; // 48
+    /// the image and platform leave out: a label the host chose, authentic as reported, never
+    /// proof of one instance (a host can launch another TD with the same value).
+    pub const MROWNER: usize = 168; // 48
     /// The advisories Intel lists on the matched TCB levels: `n` for `INTEL-SA-n`, u16 each.
-    pub const ADVISORIES: usize = 360; // 16 × u16
+    pub const ADVISORIES: usize = 216; // 16 × u16
     pub const MAX_ADVISORIES: usize = 16;
-    /// A `host:port` hint the owner sets, zero-padded. Not attested: whoever answers there proves
-    /// itself with the link key [`LINK_KEY_HASH`] names.
-    pub const ENDPOINT: usize = 392; // 64
-    /// Zero.
-    pub const RESERVED: usize = 456; // 56
-    pub const LEN: usize = 512;
+    pub const LEN: usize = 248;
 }
 
-pub const PLATFORM_TDX: u8 = 1;
+/// [`appraisal::TEE`] of an Intel TDX seat.
+pub const TEE_TDX: u8 = 1;
 
-/// The version of the measurement's definition a record holds today
-/// ([`attestation::MEASUREMENT_VERSION`]; `pqtlsn_attest::binding::MEASUREMENT_VERSION`, tied by a
-/// test): a consumer's list of accepted measurements is a list of this version's.
-pub const MEASUREMENT_VERSION: u8 = 2;
-/// [`attestation::ALGORITHM`] of a record whose chain is ECDSA P-256 with SHA-256
+/// The version of the image's and platform's definitions a record holds today
+/// ([`appraisal::MEASUREMENT_VERSION`]; `pqtlsn_attest::binding::MEASUREMENT_VERSION`, tied by a
+/// test): a consumer's lists of accepted images and platforms are lists of this version's.
+pub const MEASUREMENT_VERSION: u8 = 3;
+/// [`appraisal::ALGORITHM`] of a record whose chain is ECDSA P-256 with SHA-256
 /// (`pqtlsn_attest::ALG_ECDSA_P256_SHA256`): classical, the only one today.
 pub const ALG_ECDSA_P256_SHA256: u8 = 1;
 
@@ -346,32 +385,28 @@ pub fn register_parts(d: &[u8]) -> Option<RegisterParts<'_>> {
     })
 }
 
-/// What an attestation record says: the facts a consumer applies its policy to
-/// ([`attested_answer`], [`attested_seat`]).
+/// What an [`appraisal`] says, in a seat's record or in a request's copy: the facts a consumer
+/// applies its policy to ([`attested_answer`], [`attested_seat`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attested<'a> {
-    pub platform: u8,
-    /// The evidence format and the signature algorithm of its chain ([`attestation::EVIDENCE`]).
+    /// [`TEE_TDX`].
+    pub tee: u8,
+    /// The evidence format and the signature algorithm of its chain ([`appraisal::EVIDENCE`]).
     pub evidence: u8,
     pub algorithm: u8,
     pub status: u8,
     pub measurement_version: u8,
-    pub measurement: &'a [u8; 32],
-    pub link_key_hash: &'a [u8; 32],
+    pub image: &'a [u8; 32],
+    pub platform: &'a [u8; 32],
     pub tcb_date: i64,
     pub tcb_eval: u32,
     /// The advisories Intel lists for the platform's TCB (`n` for `INTEL-SA-n`), and whether more
     /// apply than are listed here.
     pub advisories: &'a [u8],
     pub advisories_incomplete: bool,
-    /// The seat's last registration: its slot and time, the time it stops counting, the slot the
-    /// quote was made after, and the oldest issue date of the collateral it was checked against.
-    pub slot: u64,
+    /// The Unix time of the registration the appraisal is of.
     pub unix: i64,
-    pub valid_until: i64,
-    pub quote_slot: u64,
-    pub collateral_issued: i64,
-    /// Where it runs: Intel's platform family, the hash of the platform's PPID, the PCK CA, the
+    /// Where it runs: Intel's platform family, the hash of the machine's PPID, the PCK CA, the
     /// PCK certificate's flags, and the host-set `MROWNER`.
     pub fmspc: &'a [u8; 6],
     pub ppid_hash: &'a [u8; 32],
@@ -388,53 +423,60 @@ impl Attested<'_> {
     }
 }
 
-/// The facts of the attestation record `a`, if it is one ([`attestation::MAGIC`],
-/// [`attestation::LEN`]) verified under `root`.
-fn facts<'a>(a: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
-    use attestation as at;
-    if a.get(..8)? != at::MAGIC || a.len() != at::LEN || a[at::ROOT..at::ROOT + 32] != *root {
+/// The facts of the appraisal `b` ([`appraisal::LEN`] bytes), if it is one (not the zeros of a
+/// request whose seat is not attested) verified under `root`.
+fn appraised<'a>(b: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
+    use appraisal as ap;
+    let b = b.get(..ap::LEN)?;
+    if b[ap::TEE] == 0 || b[ap::ROOT..ap::ROOT + 32] != *root {
         return None;
     }
-    let r8 = |at: usize| -> Option<[u8; 8]> { a.get(at..at + 8)?.try_into().ok() };
-    let n = usize::from(a[at::N_ADVISORIES] & !at::ADVISORIES_INCOMPLETE).min(at::MAX_ADVISORIES);
+    let r8 = |at: usize| -> Option<[u8; 8]> { b.get(at..at + 8)?.try_into().ok() };
+    let n = usize::from(b[ap::N_ADVISORIES] & !ap::ADVISORIES_INCOMPLETE).min(ap::MAX_ADVISORIES);
     Some(Attested {
-        platform: a[at::PLATFORM],
-        evidence: a[at::EVIDENCE],
-        algorithm: a[at::ALGORITHM],
-        status: a[at::STATUS],
-        measurement_version: a[at::MEASUREMENT_VERSION],
-        measurement: a[at::MEASUREMENT..at::MEASUREMENT + 32].try_into().ok()?,
-        link_key_hash: a[at::LINK_KEY_HASH..at::LINK_KEY_HASH + 32].try_into().ok()?,
-        tcb_date: i64::from_le_bytes(r8(at::TCB_DATE)?),
-        tcb_eval: u32::from_le_bytes(a[at::TCB_EVAL..at::TCB_EVAL + 4].try_into().ok()?),
-        advisories: &a[at::ADVISORIES..at::ADVISORIES + 2 * n],
-        advisories_incomplete: a[at::N_ADVISORIES] & at::ADVISORIES_INCOMPLETE != 0,
-        slot: u64::from_le_bytes(r8(at::SLOT)?),
-        unix: i64::from_le_bytes(r8(at::UNIX)?),
-        valid_until: i64::from_le_bytes(r8(at::VALID_UNTIL)?),
-        quote_slot: u64::from_le_bytes(r8(at::QUOTE_SLOT)?),
-        collateral_issued: i64::from_le_bytes(r8(at::COLLATERAL_ISSUED)?),
-        fmspc: a[at::FMSPC..at::FMSPC + 6].try_into().ok()?,
-        ppid_hash: a[at::PPID_HASH..at::PPID_HASH + 32].try_into().ok()?,
-        pck_ca: a[at::PCK_CA],
-        sgx_type: a[at::SGX_TYPE],
-        platform_flags: a[at::PLATFORM_FLAGS],
-        mrowner: a[at::MROWNER..at::MROWNER + 48].try_into().ok()?,
+        tee: b[ap::TEE],
+        evidence: b[ap::EVIDENCE],
+        algorithm: b[ap::ALGORITHM],
+        status: b[ap::STATUS],
+        measurement_version: b[ap::MEASUREMENT_VERSION],
+        image: b[ap::IMAGE..ap::IMAGE + 32].try_into().ok()?,
+        platform: b[ap::PLATFORM..ap::PLATFORM + 32].try_into().ok()?,
+        tcb_date: i64::from_le_bytes(r8(ap::TCB_DATE)?),
+        tcb_eval: u32::from_le_bytes(b[ap::TCB_EVAL..ap::TCB_EVAL + 4].try_into().ok()?),
+        advisories: &b[ap::ADVISORIES..ap::ADVISORIES + 2 * n],
+        advisories_incomplete: b[ap::N_ADVISORIES] & ap::ADVISORIES_INCOMPLETE != 0,
+        unix: i64::from_le_bytes(r8(ap::UNIX)?),
+        fmspc: b[ap::FMSPC..ap::FMSPC + 6].try_into().ok()?,
+        ppid_hash: b[ap::PPID_HASH..ap::PPID_HASH + 32].try_into().ok()?,
+        pck_ca: b[ap::PCK_CA],
+        sgx_type: b[ap::SGX_TYPE],
+        platform_flags: b[ap::PLATFORM_FLAGS],
+        mrowner: b[ap::MROWNER..ap::MROWNER + 48].try_into().ok()?,
     })
 }
 
-/// What the seat that released `request_data`'s answer is attested as, if it is: the facts of
-/// its record `attestation_data`, verified under `root` ([`INTEL_ROOT`] for real TDX;
-/// [`TEST_ROOT`] only in a test of the plumbing). For a consumer that takes an answer by what its
-/// seat runs. The caller has checked that both accounts are owned by the program and that the
-/// attestation account is at the address of `[ATTEST_SEED, seat]` for the request's seat
-/// (`account::request::SEAT`, which [`crate::account::answer`] returns).
+/// The appraisal range of the attestation record `a`, if it is one ([`attestation::MAGIC`],
+/// [`attestation::LEN`]).
+#[must_use]
+pub fn record_appraisal(a: &[u8]) -> Option<&[u8; appraisal::LEN]> {
+    use attestation as at;
+    if a.get(..8)? != at::MAGIC || a.len() != at::LEN {
+        return None;
+    }
+    a[at::APPRAISAL..].try_into().ok()
+}
+
+/// What the seat that released `request_data`'s answer is attested as, if it is: the appraisal
+/// `Commit` copied into the request from the seat's record (`account::request::APPRAISAL`),
+/// verified under `root` ([`INTEL_ROOT`] for real TDX; [`TEST_ROOT`] only in a test of the
+/// plumbing). For a consumer that takes an answer by what its seat runs. The caller has checked
+/// that the request account is owned by the program.
 ///
-/// It reads no seat account and no clock: nothing that happens after a release (the seat's owner
-/// expiring or closing it, its registration lapsing, its instance stopping) changes the verdict
-/// on the answer, and an answer accepted once is accepted for as long as its request is there.
-/// That is sound because of what the program keeps for every record (`REGISTER_ATTESTED_SEAT`,
-/// `RotateSeatRoot`, `Commit`; `account::seat::ATTESTED_UNTIL`):
+/// It reads no record, no seat account and no clock: nothing that happens after a release (the
+/// seat's owner expiring or closing it, its registration lapsing, its record closing, its
+/// instance stopping) changes the verdict on the answer, and an answer accepted once is accepted
+/// for as long as its request is there. That is sound because of what the program keeps for every
+/// record (`REGISTER_ATTESTED_SEAT`, `RotateSeatRoot`, `Commit`; `account::seat::ATTESTED_UNTIL`):
 ///
 /// * a record is made only for a seat that never rotated and of which no `Commit` took an
 ///   endorsement, so no commitment the seat endorsed is older than its record;
@@ -448,19 +490,21 @@ fn facts<'a>(a: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
 ///   no more. The release that follows signs nothing: it reveals the token whose lock that
 ///   endorsement signed, so the registration need not count again when it lands (a lapse inside
 ///   the release window, a host withholding renewals among them, then costs nobody the answer);
-/// * which TD the record names never changes (key, measurement and its version, link key, root,
-///   platform, PPID hash, `MROWNER`), for its owner either, and a renewal never makes its
-///   appraisal worse (status, TCB date, evaluation number): what is read here of a past answer's
-///   seat is what was registered, or a later and no worse appraisal of the same TD.
+/// * the same `Commit` copies the record's appraisal, as that registration left it, into the
+///   request, and `Reopen` zeroes the copy with the rest of the commitment: the copy is exactly
+///   the appraisal the answer's commitment was taken under, whatever a later renewal or the
+///   record's closing does;
+/// * which TD the record names never changes (key, image, platform and their version, link key,
+///   root, TEE, PPID hash, `MROWNER`), for its owner either.
 ///
 /// So the request need only have been released: released or concluded, which only its seat's
-/// release brings about. The caller then decides by its own policy: `measurement` one it accepts
-/// (of `measurement_version` it knows), `tcb_date` and `tcb_eval` at least what it requires,
-/// `status` perhaps `0` (UpToDate) only, the advisories, the platform. That policy is also how a
-/// consumer stops taking the answers of a platform it no longer trusts, old ones included (a
-/// measurement dropped, a floor raised): no clock does that for it.
+/// release brings about. The caller then decides by its own policy: `image` and `platform` ones
+/// it accepts (of `measurement_version` it knows), `tcb_date` and `tcb_eval` at least what it
+/// requires, `status` perhaps `0` (UpToDate) only, the advisories, the machine. That policy is
+/// also how a consumer stops taking the answers of a platform it no longer trusts, old ones
+/// included (an image or platform dropped, a floor raised): no clock does that for it.
 #[must_use]
-pub fn attested_answer<'a>(request_data: &[u8], attestation_data: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
+pub fn attested_answer<'a>(request_data: &'a [u8], root: &[u8; 32]) -> Option<Attested<'a>> {
     use crate::account::request as rq;
     if !rq::is_request(request_data) {
         return None;
@@ -468,8 +512,7 @@ pub fn attested_answer<'a>(request_data: &[u8], attestation_data: &'a [u8], root
     if !matches!(request_data[rq::STATE], rq::RELEASED | rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED) {
         return None;
     }
-    let a = facts(attestation_data, root)?;
-    (attestation_data[attestation::SEAT..attestation::SEAT + 32] == request_data[rq::SEAT..rq::SEAT + 32]).then_some(a)
+    appraised(request_data.get(rq::APPRAISAL..rq::APPRAISAL + appraisal::LEN)?, root)
 }
 
 /// The attestation of `seat_address` as it counts NOW, for whoever chooses a seat to ask: the
@@ -491,10 +534,8 @@ pub fn attested_seat<'a>(
 ) -> Option<Attested<'a>> {
     use crate::account::seat as st;
     use attestation as at;
-    if seat_data.get(..8)? != st::MAGIC || seat_data.len() != st::LEN {
-        return None;
-    }
-    let a = facts(attestation_data, root)?;
+    st::height_of(seat_data)?;
+    let a = appraised(record_appraisal(attestation_data)?, root)?;
     if attestation_data[at::SEAT..at::SEAT + 32] != *seat_address || attestation_data[at::PK..at::PK + 40] != seat_data[st::PK_SEED..st::PK_SEED + 40]
     {
         return None;
@@ -502,34 +543,40 @@ pub fn attested_seat<'a>(
     if slot > u64::from_le_bytes(seat_data[st::EXPIRY..st::EXPIRY + 8].try_into().ok()?) {
         return None;
     }
+    let valid_until = i64::from_le_bytes(attestation_data[at::VALID_UNTIL..at::VALID_UNTIL + 8].try_into().ok()?);
     // Not yet registered by the caller's clock, or lapsed.
-    (a.unix <= now && now <= a.valid_until).then_some(a)
+    (a.unix <= now && now <= valid_until).then_some(a)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::account::seat as st;
+    use appraisal as ap;
+    use attestation as at;
 
     #[test]
     fn attested_only_while_the_key_the_seat_and_the_registration_hold() {
         let seat_addr = [7u8; 32];
-        let mut s = [0u8; st::LEN];
+        let mut s = [0u8; st::len(10)];
         s[..8].copy_from_slice(&st::MAGIC);
+        s[st::HEIGHT] = 10;
         s[st::PK_SEED..st::PK_SEED + 40].copy_from_slice(&[9u8; 40]);
         s[st::EXPIRY..st::EXPIRY + 8].copy_from_slice(&100u64.to_le_bytes());
-        let mut a = [0u8; attestation::LEN];
-        a[..8].copy_from_slice(&attestation::MAGIC);
-        a[attestation::SEAT..attestation::SEAT + 32].copy_from_slice(&seat_addr);
-        a[attestation::PK..attestation::PK + 40].copy_from_slice(&[9u8; 40]);
-        a[attestation::MEASUREMENT] = 0xab;
-        a[attestation::ROOT..attestation::ROOT + 32].copy_from_slice(&INTEL_ROOT);
-        a[attestation::UNIX..attestation::UNIX + 8].copy_from_slice(&1_000i64.to_le_bytes());
-        a[attestation::VALID_UNTIL..attestation::VALID_UNTIL + 8].copy_from_slice(&2_000i64.to_le_bytes());
-        a[attestation::N_ADVISORIES] = 2 | attestation::ADVISORIES_INCOMPLETE;
-        a[attestation::ADVISORIES..attestation::ADVISORIES + 4].copy_from_slice(&[0x20, 0x05, 0x21, 0x05]);
+        let mut a = [0u8; at::LEN];
+        a[..8].copy_from_slice(&at::MAGIC);
+        a[at::SEAT..at::SEAT + 32].copy_from_slice(&seat_addr);
+        a[at::PK..at::PK + 40].copy_from_slice(&[9u8; 40]);
+        a[at::VALID_UNTIL..at::VALID_UNTIL + 8].copy_from_slice(&2_000i64.to_le_bytes());
+        let b = &mut a[at::APPRAISAL..];
+        b[ap::IMAGE] = 0xab;
+        b[ap::PLATFORM] = 0xcd;
+        b[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+        b[ap::UNIX..ap::UNIX + 8].copy_from_slice(&1_000i64.to_le_bytes());
+        b[ap::N_ADVISORIES] = 2 | ap::ADVISORIES_INCOMPLETE;
+        b[ap::ADVISORIES..ap::ADVISORIES + 4].copy_from_slice(&[0x20, 0x05, 0x21, 0x05]);
         let got = attested_seat(&seat_addr, &s, &a, 100, 1_500, &INTEL_ROOT).unwrap();
-        assert_eq!(got.measurement[0], 0xab);
+        assert_eq!((got.image[0], got.platform[0]), (0xab, 0xcd));
         assert!(got.advisory_ids().eq([1312u16, 1313]));
         assert!(got.advisories_incomplete);
         assert!(attested_seat(&seat_addr, &s, &a, 100, 2_000, &INTEL_ROOT).is_some(), "the last second");
@@ -538,30 +585,28 @@ mod tests {
         assert!(attested_seat(&seat_addr, &s, &a, 100, 1_500, &TEST_ROOT).is_none(), "an Intel record is not a test one");
         assert!(attested_seat(&seat_addr, &s, &a, 101, 1_500, &INTEL_ROOT).is_none(), "expired");
         assert!(attested_seat(&[8u8; 32], &s, &a, 1, 1_500, &INTEL_ROOT).is_none(), "another seat");
-        a[attestation::ROOT..attestation::ROOT + 32].copy_from_slice(&TEST_ROOT);
+        a[at::APPRAISAL + ap::ROOT..at::APPRAISAL + ap::ROOT + 32].copy_from_slice(&TEST_ROOT);
         assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &INTEL_ROOT).is_none(), "a test-root record is never Intel's");
         assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &TEST_ROOT).is_some());
         s[st::PK_ROOT] ^= 1;
         assert!(attested_seat(&seat_addr, &s, &a, 1, 1_500, &TEST_ROOT).is_none(), "rotated");
     }
 
-    /// An answer is attested by its seat's record alone, with no seat account and no clock: only
-    /// a request its seat released, only that seat's record, only under the root named, and never
-    /// a record of the earlier magic.
+    /// An answer is attested by its request's copy of the appraisal alone, with no record, no
+    /// seat account and no clock: only a request its seat released, only under the root named,
+    /// and never a request whose seat was not attested (its copy all zero).
     #[test]
-    fn an_answer_is_attested_by_its_seats_record_alone() {
+    fn an_answer_is_attested_by_its_requests_copy_alone() {
         use crate::account::request as rq;
-        let seat = [7u8; 32];
         let mut r = [0u8; rq::HEAD_LEN];
         r[..8].copy_from_slice(&rq::MAGIC);
-        r[rq::SEAT..rq::SEAT + 32].copy_from_slice(&seat);
-        let mut a = [0u8; attestation::LEN];
-        a[..8].copy_from_slice(&attestation::MAGIC);
-        a[attestation::SEAT..attestation::SEAT + 32].copy_from_slice(&seat);
-        a[attestation::MEASUREMENT] = 0xab;
-        a[attestation::ROOT..attestation::ROOT + 32].copy_from_slice(&INTEL_ROOT);
-        // A registration that lapsed long ago by any clock.
-        a[attestation::VALID_UNTIL..attestation::VALID_UNTIL + 8].copy_from_slice(&2_000i64.to_le_bytes());
+        let unattested = r;
+        {
+            let b = &mut r[rq::APPRAISAL..rq::APPRAISAL + ap::LEN];
+            b[ap::TEE] = TEE_TDX;
+            b[ap::IMAGE] = 0xab;
+            b[ap::ROOT..ap::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+        }
         for (state, released) in [
             (rq::OPEN, false),
             (rq::COMMITTED, false),
@@ -573,62 +618,69 @@ mod tests {
             (rq::FAULTED, true),
         ] {
             r[rq::STATE] = state;
-            assert_eq!(attested_answer(&r, &a, &INTEL_ROOT).map(|f| f.measurement[0]), released.then_some(0xab), "state {state}");
+            assert_eq!(attested_answer(&r, &INTEL_ROOT).map(|f| f.image[0]), released.then_some(0xab), "state {state}");
         }
         r[rq::STATE] = rq::FULFILLED;
-        assert!(attested_answer(&r, &a, &TEST_ROOT).is_none(), "another root");
-        assert!(attested_answer(&r[..rq::HEAD_LEN - 1], &a, &INTEL_ROOT).is_none(), "not a request");
-        let mut other = a;
-        other[attestation::SEAT] ^= 1;
-        assert!(attested_answer(&r, &other, &INTEL_ROOT).is_none(), "another seat's record");
-        let mut earlier = a;
+        assert!(attested_answer(&r, &TEST_ROOT).is_none(), "another root");
+        assert!(attested_answer(&r[..rq::HEAD_LEN - 1], &INTEL_ROOT).is_none(), "not a request");
+        let mut earlier = r;
         earlier[7] ^= 1;
-        assert!(attested_answer(&r, &earlier, &INTEL_ROOT).is_none(), "another magic");
+        assert!(attested_answer(&earlier, &INTEL_ROOT).is_none(), "another magic");
+        let mut zero = unattested;
+        zero[rq::STATE] = rq::FULFILLED;
+        assert!(attested_answer(&zero, &INTEL_ROOT).is_none(), "an unattested seat's request");
+        assert!(attested_answer(&zero, &[0; 32]).is_none(), "its zeros are no appraisal under any root, a zero one included");
     }
 
-    /// The layout's fields do not overlap and end at its length.
+    /// The layouts' fields do not overlap and end at their lengths, and the record's appraisal is
+    /// its last range.
     #[test]
     fn attestation_layout_is_tiled() {
-        use attestation::*;
-        let fields = [
-            (SEAT, 32),
-            (PLATFORM, 1),
-            (EVIDENCE, 1),
-            (ALGORITHM, 1),
-            (STATUS, 1),
-            (MEASUREMENT_VERSION, 1),
-            (PCK_CA, 1),
-            (SGX_TYPE, 1),
-            (PLATFORM_FLAGS, 1),
-            (PK, 40),
-            (MEASUREMENT, 32),
-            (LINK_KEY_HASH, 32),
-            (ROOT, 32),
-            (TCB_DATE, 8),
-            (TCB_EVAL, 4),
-            (N_ADVISORIES, 1),
-            (BUMP, 1),
-            (198, 2),
-            (SLOT, 8),
-            (UNIX, 8),
-            (VALID_UNTIL, 8),
-            (QUOTE_SLOT, 8),
-            (COLLATERAL_ISSUED, 8),
-            (QUOTE_DIGEST, 32),
-            (FMSPC, 6),
-            (278, 2),
-            (PPID_HASH, 32),
-            (MROWNER, 48),
-            (ADVISORIES, 2 * MAX_ADVISORIES),
-            (ENDPOINT, 64),
-            (RESERVED, 56),
+        let record = [
+            (at::SEAT, 32),
+            (at::PK, 40),
+            (at::PAYER, 32),
+            (at::LINK_KEY_HASH, 32),
+            (at::SLOT, 8),
+            (at::VALID_UNTIL, 8),
+            (at::QUOTE_SLOT, 8),
+            (at::COLLATERAL_ISSUED, 8),
+            (at::QUOTE_DIGEST, 32),
+            (at::ENDPOINT, 64),
+            (at::BUMP, 1),
+            (273, 7),
+            (at::APPRAISAL, ap::LEN),
         ];
-        let mut at = 8;
-        for (off, len) in fields {
-            assert_eq!(off, at, "field at {off}");
-            at += len;
+        let appraisal = [
+            (ap::TEE, 1),
+            (ap::EVIDENCE, 1),
+            (ap::ALGORITHM, 1),
+            (ap::STATUS, 1),
+            (ap::MEASUREMENT_VERSION, 1),
+            (ap::PCK_CA, 1),
+            (ap::SGX_TYPE, 1),
+            (ap::PLATFORM_FLAGS, 1),
+            (ap::TCB_DATE, 8),
+            (ap::UNIX, 8),
+            (ap::TCB_EVAL, 4),
+            (ap::FMSPC, 6),
+            (ap::N_ADVISORIES, 1),
+            (35, 5),
+            (ap::IMAGE, 32),
+            (ap::PLATFORM, 32),
+            (ap::ROOT, 32),
+            (ap::PPID_HASH, 32),
+            (ap::MROWNER, 48),
+            (ap::ADVISORIES, 2 * ap::MAX_ADVISORIES),
+        ];
+        for (fields, start, len) in [(&record[..], 8, at::LEN), (&appraisal[..], 0, ap::LEN)] {
+            let mut at = start;
+            for &(off, n) in fields {
+                assert_eq!(off, at, "field at {off}");
+                at += n;
+            }
+            assert_eq!(at, len);
         }
-        assert_eq!(at, LEN);
     }
 
     #[test]

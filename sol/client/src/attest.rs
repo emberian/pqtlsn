@@ -66,9 +66,19 @@ pub fn qe_address(program: &Address) -> Address {
     pda(program, &[wa::QE_SEED])
 }
 
+pub use pqtlsn_sol_seat::commit::attestation_address;
+
+/// `CloseAttestation`: `[attestation w, seat, payer w]`, no signer: anyone closes the attestation
+/// record of `seat` once the seat can never commit or release again (its account closed, or its
+/// expiry passed), the record's rent to `payer`, which must be the record's
+/// (`pqtlsn_sol_wire::attest::attestation::PAYER`).
 #[must_use]
-pub fn attestation_address(program: &Address, seat: &Address) -> Address {
-    pda(program, &[wa::ATTEST_SEED, seat.as_ref()])
+pub fn close_attestation(program: &Address, seat: &Address, payer: &Address) -> Instruction {
+    Instruction {
+        program: *program,
+        accounts: vec![AccountMeta::writable(attestation_address(program, seat)), AccountMeta::readonly(*seat), AccountMeta::writable(*payer)],
+        data: vec![wa::CLOSE_ATTESTATION],
+    }
 }
 
 fn data(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
@@ -318,22 +328,56 @@ fn tcb_info_of(c: &CollateralV3) -> Result<(Box<[u8; col::tcb_info::LEN]>, [u8; 
 /// [`post_plan`]'s answer: the items to send, in order, and the skipped ones with the reason.
 pub type PostPlan = (Vec<Item>, Vec<(&'static str, String)>);
 
+/// How old a held TCB info, QE identity or PCK CRL is let grow before a keeper posts Intel's
+/// re-issue of the same verdict (`collateral keep`): three days. A registration takes collateral
+/// at most `pqtlsn_attest::MAX_COLLATERAL_AGE_S` (7 days) old, and a seat registers every 12 hours,
+/// so what a registration meets is at most three days and one keeper round old, and a keeper may
+/// miss rounds for more than three days before registrations stop. A document that says something
+/// the held one does not (a revocation, a TCB verdict) is posted at once, whatever the held one's
+/// age ([`refresh_due`]).
+pub const REFRESH_AGE_S: i64 = 3 * 86_400;
+
+/// Whether a held document issued at `held_issued` (Unix time; a CRL's thisUpdate) is replaced at
+/// `now` by a newer one of Intel's: when the newer one `changes` the verdict (a CRL revoking a
+/// serial the held one does not, a TCB info or QE identity whose levels, statuses, advisories or
+/// identity differ in anything but its dates), or when the held one is `refresh_age_s` old. With
+/// `refresh_age_s` 0, whenever there is a newer one (`collateral post`).
+#[must_use]
+pub fn refresh_due(held_issued: i64, now: i64, changes: bool, refresh_age_s: i64) -> bool {
+    changes || now.saturating_sub(held_issued) >= refresh_age_s
+}
+
+/// A held TCB info or QE identity body (the held layout, its first `len` bytes) with its issue and
+/// next-update dates zeroed: what it says, for comparing two issues of it.
+fn verdict(body: &[u8], len: usize, issue: usize, next_update: usize) -> Vec<u8> {
+    let mut v = body[..body.len().min(len)].to_vec();
+    for at in [issue, next_update] {
+        if let Some(d) = v.get_mut(at..at + 8) {
+            d.fill(0);
+        }
+    }
+    v
+}
+
 /// What to post of `c` at Unix time `now` given what the program holds (`held(address)`: the
 /// account's data if it exists): an item is posted only if its account is missing or what `c`
 /// carries is newer (a CRL with a later thisUpdate; a TCB info or QE identity with a later issue
-/// date and an evaluation number not lower), since the program refuses anything else. One
-/// exception, the program's own (`pqtlsn_attest::collateral::replaces`): a held TCB info or QE
-/// identity whose signer (the TCB Signing certificate recorded beside it) is revoked by the root
-/// CRL or has expired is replaced by any valid document, so it is posted then whatever its date
-/// and number. The root CRL consulted is the later of the held one and `c`'s, which is the one the
-/// program holds once the items before have landed. Returns the items to send, in order, and the
-/// skipped ones with the reason.
+/// date and an evaluation number not lower), since the program refuses anything else, and of a
+/// newer TCB info, QE identity or PCK CRL only when [`refresh_due`] at `refresh_age_s` (a keeper's
+/// [`REFRESH_AGE_S`]; 0 posts every newer one). One exception, the program's own
+/// (`pqtlsn_attest::collateral::replaces`): a held TCB info or QE identity whose signer (the TCB
+/// Signing certificate recorded beside it) is revoked by the root CRL or has expired is replaced
+/// by any valid document, so it is posted then whatever its date, number and age. The root CRL
+/// consulted is the later of the held one and `c`'s, which is the one the program holds once the
+/// items before have landed. Returns the items to send, in order, and the skipped ones with the
+/// reason.
 pub fn post_plan(
     program: &Address,
     payer: &Address,
     c: &CollateralV3,
     root_key: &[u8; 64],
     now: i64,
+    refresh_age_s: i64,
     held: impl Fn(&Address) -> Option<Vec<u8>>,
 ) -> Result<PostPlan, pqtlsn_attest::Error> {
     let items = collateral_items(program, payer, c, root_key)?;
@@ -365,6 +409,14 @@ pub fn post_plan(
                     let old = d.get(wa::crl::DER..wa::crl::DER + n).and_then(|b| Crl::parse(b).ok());
                     match old {
                         Some(o) if o.this_update >= new.this_update => Some(format!("held CRL is as new (thisUpdate {})", o.this_update)),
+                        // The root CRL is not held to an age (Intel issues it about yearly; its
+                        // nextUpdate bounds it): a newer one is posted.
+                        Some(o)
+                            if i == 3
+                                && !refresh_due(o.this_update, now, new.serials().any(|s| !o.serials().any(|h| h == s)), refresh_age_s) =>
+                        {
+                            Some(format!("held CRL revokes the same and is {} h old (thisUpdate {})", (now - o.this_update) / 3600, o.this_update))
+                        }
                         _ => None,
                     }
                 }
@@ -372,11 +424,35 @@ pub fn post_plan(
                     Some(o) if !col::TcbInfo::new(&tcb_new[..])?.supersedes(&o) && !signer_gone(d.get(wa::tcb::SIGNER..wa::tcb::BODY)) => {
                         Some(format!("held TCB info is as new (issued {}, evaluation {})", o.issue(), o.eval()))
                     }
+                    Some(o)
+                        if !signer_gone(d.get(wa::tcb::SIGNER..wa::tcb::BODY))
+                            && !refresh_due(
+                                o.issue(),
+                                now,
+                                verdict(o.0, col::tcb_info::LEN, col::tcb_info::ISSUE, col::tcb_info::NEXT_UPDATE)
+                                    != verdict(&tcb_new[..], col::tcb_info::LEN, col::tcb_info::ISSUE, col::tcb_info::NEXT_UPDATE),
+                                refresh_age_s,
+                            ) =>
+                    {
+                        Some(format!("held TCB info says the same and is {} h old (issued {})", (now - o.issue()) / 3600, o.issue()))
+                    }
                     _ => None,
                 },
                 _ => match d.get(wa::qe::BODY..).and_then(|b| col::QeIdentity::new(b).ok()) {
                     Some(o) if !col::QeIdentity::new(&qe_new[..])?.supersedes(&o) && !signer_gone(d.get(wa::qe::SIGNER..wa::qe::BODY)) => {
                         Some(format!("held QE identity is as new (issued {}, evaluation {})", o.issue(), o.eval()))
+                    }
+                    Some(o)
+                        if !signer_gone(d.get(wa::qe::SIGNER..wa::qe::BODY))
+                            && !refresh_due(
+                                o.issue(),
+                                now,
+                                verdict(o.0, col::qe_identity::LEN, col::qe_identity::ISSUE, col::qe_identity::NEXT_UPDATE)
+                                    != verdict(&qe_new[..], col::qe_identity::LEN, col::qe_identity::ISSUE, col::qe_identity::NEXT_UPDATE),
+                                refresh_age_s,
+                            ) =>
+                    {
+                        Some(format!("held QE identity says the same and is {} h old (issued {})", (now - o.issue()) / 3600, o.issue()))
                     }
                     _ => None,
                 },
@@ -509,7 +585,7 @@ pub fn slot_of_hash(slot_hashes: &[u8], hash: &[u8; 32]) -> Option<u64> {
 /// address follows from them).
 pub enum SeatArg {
     Existing(Address),
-    Create { genesis: [u8; 32], pk: [u8; 40], expiry: u64 },
+    Create { genesis: [u8; 32], pk: [u8; 40], height: u8, expiry: u64 },
 }
 
 /// One transaction's instructions that register `quote` for a seat: `CreateSeat` first if asked
@@ -530,11 +606,43 @@ pub fn register_seat(
     let program = &ix.pdas.program;
     let (addr, mut ixs) = match seat {
         SeatArg::Existing(a) => (*a, Vec::new()),
-        SeatArg::Create { genesis, pk, expiry } => {
-            (ix.pdas.seat(signer, genesis, pk, *expiry, link_key_hash), vec![ix.create_seat(*signer, genesis, pk, *expiry, link_key_hash)])
-        }
+        SeatArg::Create { genesis, pk, height, expiry } => (
+            ix.pdas.seat(signer, genesis, pk, *height, *expiry, link_key_hash),
+            vec![ix.create_seat(*signer, genesis, pk, *height, *expiry, link_key_hash)],
+        ),
     };
     let msg_ix = ixs.len() as u16 + 1;
     ixs.extend(register_at(program, signer, &addr, quote, link_key_hash, endpoint, slot, root_key, msg_ix)?);
     Ok((addr, ixs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item 2 of the waste audit, the decision: a held document is posted again once it is
+    /// [`REFRESH_AGE_S`] old, or at once when the newer one changes the verdict; at age 0
+    /// (`collateral post`) whenever a newer one exists.
+    #[test]
+    fn a_held_document_is_posted_again_when_it_is_three_days_old_or_says_less() {
+        let issued = 1_796_936_002;
+        let h = 3_600;
+        assert!(!refresh_due(issued, issued + 12 * h, false, REFRESH_AGE_S), "half a day old, the same verdict: skipped");
+        assert!(!refresh_due(issued, issued + REFRESH_AGE_S - 1, false, REFRESH_AGE_S));
+        assert!(refresh_due(issued, issued + REFRESH_AGE_S, false, REFRESH_AGE_S), "three days old: posted");
+        assert!(refresh_due(issued, issued + h, true, REFRESH_AGE_S), "a changed verdict: posted at once");
+        assert!(refresh_due(issued, issued + 1, false, 0), "collateral post: every newer one");
+        // Three days and a 12-hour round, the oldest a registration meets, is inside the program's
+        // seven.
+        assert!(REFRESH_AGE_S + 12 * h < pqtlsn_attest::MAX_COLLATERAL_AGE_S);
+        // Two issues of one document differ in their dates alone: the same verdict.
+        let (len, issue, next) = (col::qe_identity::LEN, col::qe_identity::ISSUE, col::qe_identity::NEXT_UPDATE);
+        let mut a = vec![7u8; len];
+        let mut b = a.clone();
+        b[issue..issue + 8].copy_from_slice(&1i64.to_le_bytes());
+        b[next..next + 8].copy_from_slice(&2i64.to_le_bytes());
+        assert_eq!(verdict(&a, len, issue, next), verdict(&b, len, issue, next));
+        a[col::qe_identity::LEVELS] ^= 1;
+        assert_ne!(verdict(&a, len, issue, next), verdict(&b, len, issue, next));
+    }
 }

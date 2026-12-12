@@ -205,10 +205,9 @@ impl Party {
             return Ok(());
         }
         let ands = stage.circuit.ands;
-        let table = self.net.recv(GARBLER)?;
-        if table.len() != 32 * ands + ands.div_ceil(8) {
-            return Err(MpcError::Malformed("garbled table"));
-        }
+        // The rows go in pieces (a stage's rows grow with it past any frame a link carries); this
+        // party knows their length from its own circuit.
+        let table = self.net.recv_chunked(GARBLER, 32 * ands + ands.div_ceil(8))?;
         g.tbits = unpack_bits(&table[32 * ands..], ands)?;
         g.table = table;
         g.received = true;
@@ -360,7 +359,7 @@ impl Party {
                 }
             }
             rows.extend_from_slice(&pack_bits(&bits));
-            self.net.send(EVALUATOR, rows)?;
+            self.net.send_chunked(EVALUATOR, &rows)?;
         }
 
         // ---- The kept wires' handles: masks and zero labels now, masked values online.

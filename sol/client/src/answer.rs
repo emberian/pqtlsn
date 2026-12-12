@@ -18,32 +18,56 @@ use crate::out::{b58, dregg, Out};
 use crate::profile::{self, Res};
 use pqtlsn_cli::notarize::{self, Deferred, Notary, Options, Request};
 use pqtlsn_sol_seat::chain::{self, ChainView};
-use pqtlsn_sol_seat::soltx::{Address, Keypair};
+use pqtlsn_sol_seat::soltx::{Address, Instruction, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_sol_wire::fees::{Asked, Floor, Floors};
 use pqtlsn_sol_wire::policy::{self, Check, Engines, Mode, ProverPay, Shape};
+use pqtlsn_sol_wire::timing;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The least slots a prover wants before a request's deadline to start a session for it (about a
-/// minute): a session over a seat daemon takes 3 to 8 s and its commitment a few transactions,
-/// which must land strictly before the deadline; one it cannot finish in time is not started.
-pub const SESSION_SLOTS: u64 = 150;
-/// The response a request's default deadline is sized for: one whole TLS record (16 KiB of
-/// plaintext and its overhead), more than most API answers.
-pub const EXPECTED_RESPONSE: usize = 5 + (1 << 14) + 256;
+/// The least slots a prover wants before a request's deadline to start a session for it: a whole
+/// cold session ([`pqtlsn_sol_wire::timing::SESSION_MS`], 60 s over a home uplink; 3 to 8 s
+/// beside a seat daemon) at the fastest slot, `lasting(SESSION_MS)`, 400 slots (86 s at the
+/// 215 ms measured on mainnet-beta); one it cannot finish in time is not started.
+pub const SESSION_SLOTS: u64 = 400;
+/// Slots each request after a session's first adds to it: the driver sends one a second
+/// (`Timing::request_gap`, [`pqtlsn_sol_wire::timing::REQUEST_GAP_MS`]) at the fastest slot,
+/// `lasting(REQUEST_GAP_MS)`, 7.
+pub const REQUEST_SLOTS: u64 = 7;
 /// How many attempts the default deadline holds: an attempt whose seat endorses and then does not
 /// release costs a session, the seat's commit window and the release window before the request
 /// reopens ([`finish::unreleased`]), and the next listed seat serves.
 pub const ATTEMPTS: u64 = 3;
 
-/// The default slots from creation to the deadline: [`ATTEMPTS`] attempts, each a session
-/// ([`SESSION_SLOTS`]), the commit window a seat signs for [`EXPECTED_RESPONSE`]
-/// ([`chain::commit_window`]), the release window and the finalized lag after it.
+/// The slots a prover wants before a request's deadline to start a session of `requests`
+/// requests: [`SESSION_SLOTS`], and [`REQUEST_SLOTS`] for each request after the first.
 #[must_use]
-pub fn deadline_slots() -> u64 {
-    ATTEMPTS * (SESSION_SLOTS + chain::commit_window(EXPECTED_RESPONSE) + rq::RELEASE_WINDOW_SLOTS + chain::FINALITY_SLOTS)
+pub fn session_slots(requests: u8) -> u64 {
+    SESSION_SLOTS + REQUEST_SLOTS * u64::from(requests.saturating_sub(1))
+}
+
+/// The default slots from creation to the deadline of a request of `requests` requests whose
+/// response limit is `max_bytes` (0: the largest, [`rq::MAX_BUFFER`]): [`ATTEMPTS`] attempts, each
+/// a session ([`session_slots`]), the commit window a seat signs for the most a commitment under
+/// that limit holds (the limit and the record that crosses it, [`chain::commit_window`]), the
+/// release window and the finalized lag after it.
+#[must_use]
+pub fn deadline_slots(requests: u8, max_bytes: u32) -> u64 {
+    let limit = if max_bytes == 0 { rq::MAX_BUFFER } else { max_bytes };
+    let committed = limit as usize + rq::MAX_RECORD as usize;
+    ATTEMPTS * (session_slots(requests) + chain::commit_window(committed) + rq::RELEASE_WINDOW_SLOTS + timing::FINALITY_SLOTS)
+}
+
+/// The response limits a request declares ([`rq::MAX_RESPONSE_RECORDS`],
+/// [`rq::MAX_RESPONSE_BYTES`]): the prover stops reading at the first record that crosses either,
+/// and the request concludes OVER_LIMIT if fewer than its requests' whole responses came before.
+/// 0 declares none: the program stores the largest, and the floor prices it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Limits {
+    pub records: u16,
+    pub bytes: u32,
 }
 
 /// A pool request's terms for its prover.
@@ -51,8 +75,10 @@ pub fn deadline_slots() -> u64 {
 pub struct Pool {
     /// `None`: the stock prover floor for the request ([`default_fees`]).
     pub prover_fee: Option<u64>,
-    /// The only prover that may commit it; `None`: any.
-    pub prover: Option<Address>,
+    /// The provers that may commit it, 0 to [`rq::MAX_PROVERS`], distinct: the first at once, the
+    /// others once [`rq::PROVER_WINDOW_SLOTS`] have passed since the request was opened
+    /// ([`rq::may_commit`]); none: any key.
+    pub provers: Vec<Address>,
     /// The prover is paid only if every query matched (`rq::PAY_ON_MATCH`).
     pub pay_on_match: bool,
 }
@@ -61,9 +87,10 @@ pub struct Pool {
 /// may run the session, and the terms.
 #[derive(Clone, Debug)]
 pub struct Question {
-    /// The URL, the headers and the body: the session sends these bytes, and the request account
-    /// names their template.
-    pub request: Request,
+    /// The requests, 1 to `MAX_REQUESTS`, to one server, sent in order on one connection, one a
+    /// second (each its URL, headers and body): the session sends these bytes, and the request
+    /// account names the digest of their list of templates.
+    pub requests: Vec<Request>,
     /// The encoded queries, concatenated (`pqtlsn_sol_extract::Query::encode`).
     pub query: Vec<u8>,
     /// The seat accounts the request lists, 1 to [`rq::MAX_SEATS`]: any one of them may serve it,
@@ -74,8 +101,12 @@ pub struct Question {
     pub pool: Option<Pool>,
     /// `None`: the highest floor among the listed seats for the request ([`default_fees`]).
     pub seat_fee: Option<u64>,
-    /// Default [`deadline_slots`].
+    /// Default [`deadline_slots`] for the requests and the declared limit.
     pub deadline_slots: Option<u64>,
+    /// The response limits the request declares; `None`: from the probe of the server, its
+    /// answer's records and two more, its bytes and half again, rounded up to a KiB
+    /// ([`Probe::limits`]).
+    pub limits: Option<Limits>,
     /// The response check. `None`: a pool request's is `tags+close` where the server ended its
     /// answer to the request's own template with `close_notify` and `tags` otherwise ([`probe`]);
     /// a self-proving request has none. The applications' keepers ask theirs by the same rule
@@ -104,17 +135,29 @@ impl Question {
         }
     }
 
-    /// The URL as the request account stores it.
+    /// The URL as the request account stores it: the first request's.
     #[must_use]
     pub fn url(&self) -> String {
-        format!("https://{}{}", self.request.url.host_header(), self.request.url.path)
+        let u = &self.requests[0].url;
+        format!("https://{}{}", u.host_header(), u.path)
     }
 
-    /// The encoded template, and its digest (what the account and the statement name), checked
-    /// against [`Self::template`].
+    /// The server every request goes to.
+    #[must_use]
+    pub fn server(&self) -> &notarize::HttpsUrl {
+        &self.requests[0].url
+    }
+
+    /// How many requests the session sends.
+    #[must_use]
+    pub fn n_requests(&self) -> u8 {
+        u8::try_from(self.requests.len()).unwrap_or(u8::MAX)
+    }
+
+    /// The encoded list of templates and the list's digest (what the account and the statement
+    /// name), checked against [`Self::template`].
     pub fn template(&self) -> Res<(Vec<u8>, [u8; 32])> {
-        let (encoded, _) = self.request.template()?;
-        let digest = pqtlsn_tls::request::template_digest(&encoded);
+        let (encoded, _, digest) = Request::templates(&self.requests)?;
         match self.template {
             Some(want) if want != digest => Err(format!(
                 "the request to {} has the template {}, not the {} expected: its headers or body differ from the ones the account was made with",
@@ -164,8 +207,8 @@ pub fn presented_key(ctx: &Ctx, url: &notarize::HttpsUrl, accepted: &[[u8; 32]])
 /// through one plain TLS 1.3 GET, its chain checked under `roots` (none: the Mozilla roots) as the
 /// session's will be.
 pub fn server_key_at(url: &notarize::HttpsUrl, roots: &[Vec<u8>]) -> Res<[u8; 32]> {
-    use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-    let n = notarize::clear_get(url, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, roots)?;
+    let get = pqtlsn_tls::http::build_get_request(&url.host_header(), "/", &[]).map_err(|e| e.to_string())?;
+    let (n, _) = clear_send_chain(url, &[pqtlsn_mpc::notarize::Request::new(&get, &[])], roots)?;
     n.flight
         .certificate_chain
         .first()
@@ -173,13 +216,44 @@ pub fn server_key_at(url: &notarize::HttpsUrl, roots: &[Vec<u8>]) -> Res<[u8; 32
         .ok_or_else(|| format!("{}: no server key in the certificate chain", url.host))
 }
 
-/// What the requester's client learns of a server before it creates a request for it.
+/// The suites a session for a request runs, in the order the client offers them to a server:
+/// ChaCha20-Poly1305 where the server completes it (the cheaper to open on-chain, and the one the
+/// response check reads), AES-128-GCM where it does not (`policy::Rule::ChainSuite`; FIPS-mode
+/// front ends refuse ChaCha20).
+pub const CHAIN_SUITES: [pqtlsn_crypto::tls13::CipherSuite; 2] =
+    [pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256, pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256];
+
+/// [`notarize::clear_send`] under the first of [`CHAIN_SUITES`] the server completes, and that suite.
+fn clear_send_chain(url: &notarize::HttpsUrl, list: &[pqtlsn_mpc::notarize::Request], roots: &[Vec<u8>]) -> Res<(pqtlsn_mpc::notarize::Notarized, pqtlsn_wire::table::Suite)> {
+    use pqtlsn_crypto::tls13::NamedGroup;
+    let mut errors = Vec::new();
+    for suite in CHAIN_SUITES {
+        match notarize::clear_send(url, list, NamedGroup::X25519MlKem768, suite, roots) {
+            Ok(n) => return Ok((n, pqtlsn_wire::table::Suite::from_id(suite.id()).ok_or("a suite with no table value")?)),
+            Err(e) => errors.push(format!("{}: {e}", suite.name())),
+        }
+    }
+    Err(format!("{}: no suite the program opens completed a handshake ({})", url.host, errors.join("; ")))
+}
+
+/// What the requester's client learns of a server before it creates a request for it, from the
+/// requests sent in the clear as the session will send them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Probe {
+    /// The suite it completed, the first of [`CHAIN_SUITES`] it takes: what a session for the
+    /// request runs.
+    pub suite: pqtlsn_wire::table::Suite,
     /// SHA-256 of the key (SPKI) it presents, its chain checked under the profile's roots.
     pub spki: [u8; 32],
-    /// Whether its answer to the request ended with `close_notify`.
+    /// Whether its answer ended with `close_notify`.
     pub close_notify: bool,
+    /// How many requests were sent, and how many whole, delimited responses came back, in order.
+    pub requests: usize,
+    pub responses: usize,
+    /// The records of the answer and their bytes as a buffer holds them (5-byte headers and tags
+    /// included).
+    pub records: usize,
+    pub bytes: usize,
 }
 
 impl Probe {
@@ -194,42 +268,104 @@ impl Probe {
             Check::Tags
         }
     }
+
+    /// Whether the server answered every request of a list on one connection, each response
+    /// whole: what a list needs before a request is made of it. A single request needs nothing.
+    #[must_use]
+    pub const fn kept_alive(&self) -> bool {
+        self.requests <= 1 || self.responses == self.requests
+    }
+
+    /// The limits a request declares by default: the probed records and two more, the probed
+    /// bytes and half again, rounded up to a KiB; at most the largest the program takes.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.limits_for(self.requests)
+    }
+
+    /// [`Self::limits`] for a list of `n` requests to the same server, scaled from the probed
+    /// ones: what a keeper's batch declares after probing a few of its requests.
+    #[must_use]
+    pub fn limits_for(&self, n: usize) -> Limits {
+        let per = self.requests.max(1);
+        let records = (self.records * n).div_ceil(per) + 2;
+        let bytes = (self.bytes * n * 3).div_ceil(2 * per).div_ceil(1024) * 1024;
+        Limits { records: records.min(usize::from(rq::LARGEST_RECORDS)) as u16, bytes: bytes.min(rq::MAX_BUFFER as usize) as u32 }
+    }
 }
 
-/// The server of `request` sent that request once, over one plain TLS 1.3 connection (at its
-/// pinned addresses if it has them), its chain checked under `roots` (none: the Mozilla roots) as
-/// the session's will be: the key it presents and whether its answer ended with `close_notify`,
-/// read as a session reads it.
-pub fn probe(request: &Request, roots: &[Vec<u8>]) -> Res<Probe> {
-    use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-    let (bytes, _) = request.bytes()?;
-    let n = notarize::clear_send(&request.url, &bytes, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, roots)?;
+/// The server of `requests` (all to one) sent them over one plain TLS 1.3 connection (at its
+/// pinned addresses if it has them), one a second as the session's driver sends them, its chain
+/// checked under `roots` (none: the Mozilla roots) as the session's will be: the key it presents,
+/// whether its answer ended with `close_notify`, how many whole responses came back, and the
+/// answer's records and bytes, read as a session reads it.
+pub fn probe(requests: &[Request], roots: &[Vec<u8>]) -> Res<Probe> {
+    let list = notarize::mpc_requests(requests)?;
+    let url = &requests[0].url;
+    let (n, suite) = clear_send_chain(url, &list, roots)?;
     let spki = n
         .flight
         .certificate_chain
         .first()
         .and_then(|c| pqtlsn_tls::webpki::leaf_spki_sha256(c))
-        .ok_or_else(|| format!("{}: no server key in the certificate chain", request.url.host))?;
-    Ok(Probe { spki, close_notify: n.response_close_notify })
+        .ok_or_else(|| format!("{}: no server key in the certificate chain", url.host))?;
+    let methods: Vec<&str> = requests.iter().map(|r| if r.data.is_some() { "POST" } else { "GET" }).collect();
+    let responses = pqtlsn_tls::http::completeness_each(&n.response_plaintext, &methods)
+        .map_or(0, |c| c.iter().take_while(|c| **c == pqtlsn_tls::http::Completeness::Complete).count());
+    Ok(Probe {
+        suite,
+        spki,
+        close_notify: n.response_close_notify,
+        requests: requests.len(),
+        responses,
+        records: n.response_records.len(),
+        bytes: n.response_records.iter().map(Vec::len).sum(),
+    })
 }
 
-/// The check a keeper's requests to the server of `request` take: [`Probe::check`] of one probe
-/// of that server with `request`, made the first time this process asks for the server and kept
-/// for every later request to it (a keeper asks the same targets round after round).
-pub fn keeper_check(ctx: &Ctx, request: &Request, out: &Out) -> Res<Check> {
-    static PROBED: std::sync::Mutex<Vec<(String, u16, Check)>> = std::sync::Mutex::new(Vec::new());
-    let (host, port) = (request.url.host.clone(), request.url.port);
-    if let Some((_, _, c)) = PROBED.lock().expect("not poisoned").iter().find(|(h, p, _)| *h == host && *p == port) {
-        return Ok(*c);
+/// [`probe`], refused for a list the server does not answer whole on one connection: a request
+/// made of it would never be answered.
+pub fn probe_list(requests: &[Request], roots: &[Vec<u8>]) -> Res<Probe> {
+    let p = probe(requests, roots)?;
+    if !p.kept_alive() {
+        return Err(format!(
+            "{} answered {} of the {} requests whole on one connection{}: it does not keep a connection alive for this list, so no session could answer it",
+            requests[0].url.host,
+            p.responses,
+            p.requests,
+            if p.close_notify { " and closed" } else { "" }
+        ));
     }
-    let p = probe(request, &server_roots(ctx)?)?;
+    Ok(p)
+}
+
+/// The probe a keeper's requests to the server of `requests` go by ([`probe_list`] of the first
+/// two of them: enough to see the server keep the connection alive, and what a response takes):
+/// made the first time this process asks that server and kept for every later request to it (a
+/// keeper asks the same targets round after round), made again when a list follows a probe of one.
+/// Its check is the one the keeper's requests take; its bytes for each response size the keeper's
+/// batches and their limits ([`Probe::limits_for`]).
+pub fn keeper_probe(ctx: &Ctx, requests: &[Request], out: &Out) -> Res<Probe> {
+    static PROBED: std::sync::Mutex<Vec<(String, u16, Probe)>> = std::sync::Mutex::new(Vec::new());
+    let (host, port) = (requests[0].url.host.clone(), requests[0].url.port);
+    let want = requests.len().min(2);
+    if let Some((_, _, p)) = PROBED.lock().expect("not poisoned").iter().find(|(h, pt, p)| *h == host && *pt == port && p.requests >= want) {
+        return Ok(*p);
+    }
+    let p = probe_list(&requests[..want], &server_roots(ctx)?)?;
     out.note(format!(
-        "{host} ended its answer {}: this keeper's requests to it are checked {}",
+        "{host} answered {} request{} in {} records, {} B, and ended {}: this keeper's requests to it are checked {}",
+        p.requests,
+        if p.requests == 1 { "" } else { "s" },
+        p.records,
+        p.bytes,
         if p.close_notify { "with close_notify" } else { "without close_notify" },
         p.check().name()
     ));
-    PROBED.lock().expect("not poisoned").push((host, port, p.check()));
-    Ok(p.check())
+    let mut probed = PROBED.lock().expect("not poisoned");
+    probed.retain(|(h, pt, _)| !(*h == host && *pt == port));
+    probed.push((host, port, p));
+    Ok(p)
 }
 
 /// A request made.
@@ -255,8 +391,8 @@ pub fn default_fees(seats: &[Floors], pool: bool, asked: Asked) -> (Floor, Optio
     (seat, pool.then(|| Floors::PROVER.floor(asked)))
 }
 
-/// A floor as its profile keys make it: `480 DREGG (min_fee_checked 430 + 1 started KiB of
-/// template × min_fee_per_kb 50)`.
+/// A floor as its profile keys make it: `82.2 DREGG (min_fee_checked 78 + 1 started KiB of
+/// template × min_fee_per_kb 4.2)`.
 #[must_use]
 pub fn floor_line(f: &Floor) -> String {
     let session = if f.by_checked { "min_fee_checked" } else { "min_fee" };
@@ -280,18 +416,23 @@ pub fn offer_line(what: &str, fee: u64, given: bool, f: &Floor) -> String {
 /// not a live seat or is listed twice, or if the template is not the one expected. The builders'
 /// and the requester's DREGG accounts are created in the same transaction if they do not exist yet.
 pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
+    create_with(ctx, q, &[], out)
+}
+
+/// [`create`] with `lead` first in the transaction that creates the request (or, for a pool
+/// request, in the first of its template upload): an application's own instructions that do not
+/// depend on the request (the registry sentry's `Track` of the artifact the reading is for). A
+/// refused `lead` refuses that transaction, and nothing of it lands.
+pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> Res<Made> {
     if q.seats.is_empty() || q.seats.len() > rq::MAX_SEATS {
         return Err(format!("a request lists 1 to {} seats, not {}", rq::MAX_SEATS, q.seats.len()));
     }
     let (encoded, template) = q.template()?;
-    // A pool prover reads the request's bytes from its template buffer, one request record at
-    // most; a self-proving one has them.
+    // A pool prover reads the requests' bytes from the template buffer; a self-proving one has
+    // them.
     let template_len = if q.pool.is_some() { encoded.len() } else { 0 };
     if template_len > rq::MAX_TEMPLATE {
-        return Err(format!(
-            "the request's template is {template_len} B, over the {} B of one request record a pool request carries",
-            rq::MAX_TEMPLATE
-        ));
+        return Err(format!("the requests' template list is {template_len} B, over the {} B a pool request carries", rq::MAX_TEMPLATE));
     }
     for (i, s) in q.seats.iter().enumerate() {
         if q.seats[..i].contains(s) {
@@ -308,39 +449,74 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
         }
     }
     let url = q.url();
-    let host = &q.request.url.host;
-    let (spki, check) = match (q.check, &q.pool) {
-        (None, Some(_)) => {
-            let p = probe(&q.request, &server_roots(ctx)?)?;
-            out.note(format!(
-                "{host} ended its answer to this request {}: the response check is {}",
-                if p.close_notify { "with close_notify" } else { "without close_notify" },
-                p.check().name()
-            ));
-            (q.spki_sha256.unwrap_or(p.spki), p.check())
-        }
-        (check, _) => {
-            let spki = match q.spki_sha256 {
-                Some(s) => s,
-                None => server_key_at(&q.request.url, &server_roots(ctx)?)?,
-            };
-            (spki, check.unwrap_or(Check::Off))
-        }
+    let host = &q.server().host;
+    let n_requests = q.n_requests();
+    // The requests go to the server in the clear first, as the session will send them, whenever
+    // the request's check or limits come from what it answers, and for a list, which the server
+    // must answer whole on one connection.
+    let probed = if (q.check.is_none() && q.pool.is_some()) || q.limits.is_none() || n_requests > 1 {
+        let p = probe_list(&q.requests, &server_roots(ctx)?)?;
+        out.note(format!(
+            "{host} answered {} request{} under {} in {} records, {} B, ending {}",
+            p.requests,
+            if p.requests == 1 { "" } else { "s" },
+            p.suite.name(),
+            p.records,
+            p.bytes,
+            if p.close_notify { "with close_notify" } else { "without close_notify" },
+        ));
+        Some(p)
+    } else {
+        None
     };
+    let spki = match (q.spki_sha256, probed) {
+        (Some(s), _) => s,
+        (None, Some(p)) => p.spki,
+        (None, None) => server_key_at(q.server(), &server_roots(ctx)?)?,
+    };
+    let check = match (q.check, &q.pool, probed) {
+        (Some(c), _, _) => c,
+        (None, Some(_), Some(p)) => p.check(),
+        _ => Check::Off,
+    };
+    let limits = q.limits.or_else(|| probed.map(|p| p.limits())).unwrap_or_default();
+    out.note(format!(
+        "response limit: {}",
+        if limits == Limits::default() {
+            "none declared (the largest, priced as such)".to_string()
+        } else {
+            format!("{} records, {} B", limits.records, limits.bytes)
+        }
+    ));
     if q.spki_sha256.is_none() {
         out.note(format!("pinning {host}'s key as it presents it now: SPKI SHA-256 {}", pqtlsn_crypto::hex(&spki)));
     }
     let policy = q.policy(check);
     policy::request(&policy).map_err(|rule| rule.why().to_string())?;
+    // A server that completes no ChaCha20 handshake is answered under AES-128-GCM, which no pool
+    // request's session runs: refused before anything is funded.
+    if let (Mode::Pool, Some(p)) = (policy.mode, probed) {
+        if p.suite != pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256 {
+            return Err(format!("{host} refuses TLS_CHACHA20_POLY1305_SHA256: {}", policy::Rule::PoolSuite.why()));
+        }
+    }
     let pool = q.pool.as_ref();
     let (slot, _) = ctx.chain.clock()?;
-    let asked = Asked { template_len, checked: (check as u8) & rq::CHECK_TAGS != 0 };
+    let stored = |declared: u32, largest: u32| if declared == 0 { largest } else { declared };
+    let asked = Asked {
+        template_len,
+        checked: (check as u8) & rq::CHECK_TAGS != 0,
+        requests: n_requests,
+        max_records: stored(u32::from(limits.records), u32::from(rq::LARGEST_RECORDS)) as u16,
+        max_bytes: stored(limits.bytes, rq::MAX_BUFFER),
+    };
     let floors: Vec<Floors> = q.seats.iter().map(|s| seat_entry(ctx, s).map_or(Floors::SEAT, |(_, e)| e.floors())).collect();
     let (seat_floor, prover_floor) = default_fees(&floors, pool.is_some(), asked);
     let seat_fee = q.seat_fee.unwrap_or(seat_floor.total);
     let prover_fee = pool.map_or(0, |p| p.prover_fee.unwrap_or_else(|| prover_floor.map_or(0, |f| f.total)));
     out.note(format!(
-        "fees for a {template_len} B template{}: {}{}",
+        "fees for {n_requests} request{}, a {template_len} B template{}: {}{}",
+        if n_requests == 1 { "" } else { "s" },
         if asked.checked { ", checked" } else { "" },
         offer_line("seat", seat_fee, q.seat_fee.is_some(), &seat_floor),
         prover_floor
@@ -353,15 +529,20 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
         nonce,
         prover_fee,
         seat_fee,
-        deadline_slot: slot.checked_add(q.deadline_slots.unwrap_or_else(deadline_slots)).ok_or("--deadline-slots: past the last slot")?,
+        deadline_slot: slot
+            .checked_add(q.deadline_slots.unwrap_or_else(|| deadline_slots(n_requests, limits.bytes)))
+            .ok_or("--deadline-slots: past the last slot")?,
         mode: policy.mode as u8,
         shape: rq::SHAPE_JOINT,
         prover_pay: policy.prover_pay as u8,
         check: check as u8,
         engines: policy.engines as u8,
-        prover: pool.and_then(|p| p.prover).unwrap_or([0; 32]),
+        n_requests,
+        max_response_records: limits.records,
+        max_response_bytes: limits.bytes,
+        provers: pool.map_or(&[][..], |p| &p.provers),
         spki_sha256: spki,
-        server_name: q.request.url.host.as_bytes(),
+        server_name: q.server().host.as_bytes(),
         template,
         url: url.as_bytes(),
         query: &q.query,
@@ -376,7 +557,7 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
             dregg(seat_fee + rq::builder_share(seat_fee))
         ));
     }
-    let mut ixs = Vec::new();
+    let mut ixs = lead.to_vec();
     if ctx.chain.account(&ix.builder_token())?.is_none() {
         out.note(format!("creating the builders' DREGG account {}, its rent paid by {}", b58(&ix.builder_token()), b58(&me)));
         ixs.push(ix.create_builder_token(me));
@@ -384,6 +565,16 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
     let (token, create) = ctx.token_to("requester", &me, &me, out)?;
     ixs.extend(create);
     let request = ix.pdas.request(&me, nonce);
+    // A list's results account first: the result rows of its responses after the first.
+    if n_requests > 1 {
+        let len = rq::results_len(usize::from(n_requests), q.query.len() / pqtlsn_sol_extract::Query::SIZE);
+        let rent = ctx.chain.rent_exempt(len)?;
+        out.note(format!(
+            "the results of responses 2 to {n_requests} go in its results account {} ({len} B): {rent} lamports of rent, returned when the request closes",
+            b58(&ix.pdas.results(&me, &request))
+        ));
+        ixs.extend(ix.create_results(me, me, request, len, rent));
+    }
     let create = ix.create_request(me, me, token, &q.seats, &terms);
     if pool.is_none() {
         ixs.push(create);
@@ -399,7 +590,7 @@ pub fn create(ctx: &Ctx, q: &Question, out: &Out) -> Res<Made> {
         b58(&ix.pdas.template(&me, &request))
     ));
     let fits = |t: &[pqtlsn_sol_seat::soltx::Instruction]| {
-        crate::net::transaction(t, &[&payer], &[0; 32], ctx.chain.priority_fee(), || ctx.chain.v1()).is_ok()
+        crate::net::transaction(t, &[&payer], &[0; 32], ctx.chain.priority_fee(), pqtlsn_sol_seat::soltx::CU_MAX, || ctx.chain.v1()).is_ok()
     };
     let plan = ix.template_upload(me, me, request, &encoded, rent, ixs, create, fits)?;
     let n = plan.len();
@@ -606,23 +797,48 @@ pub struct Answer {
     pub state_name: &'static str,
     /// Each query's value, if the request is FULFILLED.
     pub values: Vec<Option<Vec<u8>>>,
+    /// Each response of its list, in order: its `Date` and every query's value where the response
+    /// was read whole and every query matched it ([`pqtlsn_sol_wire::account::response`]), which
+    /// stands on its own however the request as a whole concluded.
+    pub responses: Vec<Option<Reply>>,
     /// The server's `Date` and the slot it was opened in (FULFILLED only, else 0).
     pub date_unix: u64,
     pub slot: u64,
     pub session_s: f64,
+    /// The session ran on one prepared before the request ([`crate::warm`]): `session_s` counts
+    /// from its bind.
+    pub prepared: bool,
     /// The session's receipt.
     pub receipt: PathBuf,
     pub landed: Vec<Landed>,
+    /// Whether the finish asked of [`attempt`] landed with the last `Open` (settled, and for the
+    /// requester closed): nothing is left to send for it.
+    pub finished: bool,
+}
+
+/// One response of a request's list ([`Answer::responses`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub date_unix: u64,
+    pub values: Vec<Vec<u8>>,
 }
 
 impl Answer {
-    /// The outcome of the request whose account is `d`.
+    /// The outcome of the request whose account is `d`, its results account's bytes `results`
+    /// (empty for a request of one request).
     #[must_use]
-    pub fn read(request: Address, d: &[u8]) -> Self {
+    pub fn read(request: Address, d: &[u8], results: &[u8]) -> Self {
         let state = d.get(rq::STATE).copied().unwrap_or(u8::MAX);
         let n = usize::from(d.get(rq::N_QUERIES).copied().unwrap_or(0));
         let a = pqtlsn_sol_wire::account::answer(d);
+        let responses = (0..usize::from(d.get(rq::N_REQUESTS).copied().unwrap_or(0)))
+            .map(|i| {
+                pqtlsn_sol_wire::account::response(d, &request, results, i)
+                    .map(|r| Reply { date_unix: r.date_unix, values: (0..n).filter_map(|k| r.value(k)).map(|v| v.value.to_vec()).collect() })
+            })
+            .collect();
         Self {
+            responses,
             request,
             seat: key_at(d, rq::SEAT),
             submitter: key_at(d, rq::SUBMITTER),
@@ -632,8 +848,10 @@ impl Answer {
             date_unix: a.as_ref().map_or(0, |a| a.date_unix),
             slot: a.as_ref().map_or(0, |a| a.slot),
             session_s: 0.0,
+            prepared: false,
             receipt: PathBuf::new(),
             landed: Vec::new(),
+            finished: false,
         }
     }
 
@@ -662,10 +880,14 @@ impl Answer {
             "state": self.state_name,
             "value": self.value(),
             "values": self.values.iter().map(|v| v.as_deref().map(text)).collect::<Vec<_>>(),
+            "responses": self.responses.iter().map(|r| r.as_ref().map(|r| serde_json::json!({
+                "date_unix": r.date_unix, "values": r.values.iter().map(|v| text(v)).collect::<Vec<_>>(),
+            }))).collect::<Vec<_>>(),
             "date": (self.date_unix != 0).then(|| crate::out::iso_date(self.date_unix)),
             "date_unix": (self.date_unix != 0).then_some(self.date_unix),
             "slot": (self.slot != 0).then_some(self.slot),
             "session_s": self.session_s,
+            "prepared": self.prepared,
             "receipt": self.receipt.display().to_string(),
         })
     }
@@ -701,27 +923,27 @@ pub fn answer_with(
     engine: pqtlsn_mpc::session::Engine,
     out: &Out,
 ) -> Res<Answer> {
-    match attempt(ctx, request, q, reach_by, engine, out)? {
-        Outcome::Answered(a) => Ok(a),
-        Outcome::Lost { by } => Err(format!("request {}: {} committed it first", b58(request), b58(&by))),
-    }
+    attempt(ctx, request, q, reach_by, engine, None, None, out)?.answered(request)
 }
 
-/// How long a requester waits for the prover its pool request names to commit it, from the slot
-/// it made the request: two sessions' worth (about two minutes). A named prover that is offline
-/// commits nothing; the request then waits for its deadline, its escrow back at settlement.
-pub const PROVER_PATIENCE_SLOTS: u64 = 2 * SESSION_SLOTS;
+/// [`answer_with`] for a requester that is its own prover and finishes the request at once: its
+/// settlement and closes ride with the last `Open` when they fit ([`finish::open_finishing`]),
+/// and [`Answer::finished`] says whether they did.
+pub fn answer_and_finish(ctx: &Ctx, request: &Address, q: &Question, engine: pqtlsn_mpc::session::Engine, out: &Out) -> Res<Answer> {
+    attempt(ctx, request, q, None, engine, Some(finish::Finish::Requester), None, out)?.answered(request)
+}
 
-/// Follow the pool request `request`, which this key made at slot `made_at`, as its requester,
-/// while the prover it names answers it: its commitment within [`PROVER_PATIENCE_SLOTS`] of
-/// `made_at` (a request reopened after a commitment is waited for until its deadline: its prover is
-/// there), then the seat's release and the opening, to its conclusion. On the way this key sends
-/// what anyone may and its interest needs: `Open` of a released response, `Reopen` of a commitment
-/// its seat did not release by the release end (before the deadline). `Ok(None)`: no commitment
-/// came in time, and the request is left to expire at its deadline
-/// ([`crate::finish::sweep_expired`] settles and closes it then). An error once the deadline came
-/// with no answer.
-pub fn awaited(ctx: &Ctx, request: &Address, made_at: u64, out: &Out) -> Res<Option<Answer>> {
+/// Follow the pool request `request` as its requester while the provers it lists answer it: its
+/// first listed prover's commitment within its window ([`rq::PROVER_WINDOW_SLOTS`] from
+/// [`rq::OPENED_SLOT`]), and then, if it lists others, theirs until its deadline (a request
+/// reopened after a commitment is waited for until its deadline too: a prover of it is there), then
+/// the seat's release and the opening, to its conclusion. On the way this key sends what anyone may
+/// and its interest needs: `Open` of a released response, `Reopen` of a commitment its seat did not
+/// release by the release end (before the deadline). `Ok(None)`: a request listing one prover (or
+/// none) got no commitment within the window, and is left to expire at its deadline
+/// ([`crate::finish::sweep`] settles and closes it then). An error once the deadline came with no
+/// answer.
+pub fn awaited(ctx: &Ctx, request: &Address, out: &Out) -> Res<Option<Answer>> {
     let payer = ctx.keypair()?;
     let mut said = false;
     loop {
@@ -729,11 +951,16 @@ pub fn awaited(ctx: &Ctx, request: &Address, made_at: u64, out: &Out) -> Res<Opt
         let slot = ctx.chain.slot()?;
         let deadline = u64_at(&d, rq::DEADLINE_SLOT);
         match d[rq::STATE] {
-            s if finish::concluded(s) => return Ok(Some(Answer::read(*request, &d))),
+            s if finish::concluded(s) => return Ok(Some(Answer::read(*request, &d, &finish::results(ctx, request, &d)?))),
             rq::OPEN if slot >= deadline || rq::all_struck(&d) => {
                 return Err(format!("request {}: not answered by its deadline {deadline}; it expires at its settlement", b58(request)))
             }
-            rq::OPEN if u32_at(&d, rq::ATTEMPT) == 0 && slot > made_at.saturating_add(PROVER_PATIENCE_SLOTS) => return Ok(None),
+            rq::OPEN if u32_at(&d, rq::ATTEMPT) == 0
+                && rq::provers(&d).is_some_and(|p| p.len() <= 1)
+                && slot >= u64_at(&d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS) =>
+            {
+                return Ok(None)
+            }
             rq::OPEN => {}
             rq::COMMITTED => match finish::unreleased(&d, slot) {
                 finish::Chore::Reopen => {
@@ -772,10 +999,26 @@ pub fn awaited(ctx: &Ctx, request: &Address, made_at: u64, out: &Out) -> Res<Opt
             s => return Err(format!("request {} is {}", b58(request), rq::state_name(s))),
         }
         if !said {
-            out.note(format!("request {}: waiting for its prover {} to answer it", b58(request), b58(&key_at(&d, rq::PROVER))));
+            out.note(format!("request {}: waiting for {} to answer it", b58(request), provers_line(&d)));
             said = true;
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Who may commit a pool request, in words: "any prover", "its prover X", or "its prover X, then
+/// Y and Z from slot N".
+#[must_use]
+pub fn provers_line(d: &[u8]) -> String {
+    match rq::provers(d).unwrap_or(&[]) {
+        [] => "any prover".into(),
+        [first] => format!("its prover {}", b58(first)),
+        [first, rest @ ..] => format!(
+            "its prover {}, then {} from slot {}",
+            b58(first),
+            rest.iter().map(|p| b58(p)).collect::<Vec<_>>().join(", "),
+            u64_at(d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS)
+        ),
     }
 }
 
@@ -791,6 +1034,17 @@ pub enum Outcome {
     /// Another key's commitment is the request's (`by`): nothing of this key's moved, and its
     /// upload, if it made one, is closed.
     Lost { by: Address },
+}
+
+impl Outcome {
+    /// The answer, for a caller to whom another key's commitment of `request` is an error (a
+    /// requester answering its own request).
+    pub fn answered(self, request: &Address) -> Res<Answer> {
+        match self {
+            Self::Answered(a) => Ok(a),
+            Self::Lost { by } => Err(format!("request {}: {} committed it first", b58(request), b58(&by))),
+        }
+    }
 }
 
 /// How long [`finalized_open`] waits for the cluster to finalize a request's creation (finality is
@@ -824,7 +1078,7 @@ fn key_at(d: &[u8], at: usize) -> Address {
 /// names and that are not struck from it are tried in the request's order (only the first,
 /// through `reach_by`, when that is given), each after the request is read again at the profile's
 /// commitment, and a session is started only while the request is open and at least
-/// [`SESSION_SLOTS`] remain before its deadline. A seat that refuses the session or stalls costs
+/// [`session_slots`] remain before its deadline. A seat that refuses the session or stalls costs
 /// one attempt, and the next is tried. Once a commitment is the request's, the outcome is read:
 /// this key's is answered (the release waited for and the response opened); another key's is
 /// [`Outcome::Lost`], this key's buffer for the request closed (its rent back).
@@ -834,12 +1088,30 @@ fn key_at(d: &[u8], at: usize) -> Address {
 /// the silent seat is struck from it under the authenticated engine, and the next attempt runs
 /// through the seats still listed. A requester waiting on its own request (`ask`) and a prover
 /// (`prover run`) both go on until an answer, a loss, or the deadline.
-pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reach>, engine: pqtlsn_mpc::session::Engine, out: &Out) -> Res<Outcome> {
+#[allow(clippy::too_many_arguments)]
+pub fn attempt(
+    ctx: &Ctx,
+    request: &Address,
+    q: &Question,
+    reach_by: Option<Reach>,
+    engine: pqtlsn_mpc::session::Engine,
+    finish: Option<finish::Finish>,
+    warm: Option<&crate::warm::Pool>,
+    out: &Out,
+) -> Res<Outcome> {
     let payer = ctx.keypair()?;
     let me = payer.address();
     let d = finish::request(ctx, request)?;
-    if !rq::may_commit(&d, &me) {
-        return Err(format!("request {}: this profile's key {} may not commit it", b58(request), b58(&me)));
+    match rq::commit_from(&d, &me) {
+        None => return Err(format!("request {}: this profile's key {} may not commit it", b58(request), b58(&me))),
+        Some(from) if ctx.chain.slot()? < from => {
+            return Err(format!(
+                "request {}: this profile's key {} is listed after its first prover, and may commit it from slot {from} (the first prover's window)",
+                b58(request),
+                b58(&me)
+            ))
+        }
+        Some(_) => {}
     }
     let (_, template) = q.template()?;
     if key_at(&d, rq::TEMPLATE) != template {
@@ -859,7 +1131,7 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
     loop {
         let d = finish::request(ctx, request)?;
         if d[rq::STATE] != rq::OPEN {
-            match committed(ctx, &payer, request, None, out)? {
+            match committed(ctx, &payer, request, None, finish, out)? {
                 After::Done(o) => return Ok(*o),
                 After::Reopened => continue,
             }
@@ -875,7 +1147,7 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
         for seat in tries {
             let d = finish::request(ctx, request)?;
             if d[rq::STATE] != rq::OPEN {
-                match committed(ctx, &payer, request, None, out)? {
+                match committed(ctx, &payer, request, None, finish, out)? {
                     After::Done(o) => return Ok(*o),
                     After::Reopened => {
                         reopened = true;
@@ -884,8 +1156,9 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
                 }
             }
             let (deadline, slot) = (u64_at(&d, rq::DEADLINE_SLOT), ctx.chain.slot()?);
-            if slot.saturating_add(SESSION_SLOTS) >= deadline {
-                failed.push(format!("seat {}: not started, slot {slot} is within {SESSION_SLOTS} slots of the deadline {deadline}", b58(seat)));
+            let need = session_slots(d[rq::N_REQUESTS]);
+            if slot.saturating_add(need) >= deadline {
+                failed.push(format!("seat {}: not started, slot {slot} is within {need} slots of the deadline {deadline}", b58(seat)));
                 break;
             }
             let reach = match reach_by.take() {
@@ -898,8 +1171,8 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
                     }
                 },
             };
-            let after = match session(ctx, &payer, request, seat, q, reach, engine, out) {
-                Ok(done) => committed(ctx, &payer, request, Some(done), out)?,
+            let after = match session(ctx, &payer, request, seat, q, reach, engine, warm, out) {
+                Ok(done) => committed(ctx, &payer, request, Some(done), finish, out)?,
                 Err(e) => {
                     let d = finish::request(ctx, request)?;
                     if d[rq::STATE] == rq::OPEN {
@@ -907,7 +1180,7 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
                         failed.push(format!("seat {}: {e}", b58(seat)));
                         continue;
                     }
-                    committed(ctx, &payer, request, None, out).map_err(|after| format!("seat {}: {e}; {after}", b58(seat)))?
+                    committed(ctx, &payer, request, None, finish, out).map_err(|after| format!("seat {}: {e}; {after}", b58(seat)))?
                 }
             };
             match after {
@@ -934,6 +1207,8 @@ fn u64_at(d: &[u8], at: usize) -> u64 {
 struct Done {
     session: notarize::Outcome,
     session_s: f64,
+    /// It ran on a session prepared before the request ([`crate::warm`]).
+    prepared: bool,
 }
 
 /// What became of a commitment: an outcome, or the request open again for another attempt.
@@ -946,7 +1221,7 @@ enum After {
 /// that committed it, if this call ran it); by another, this key's buffer closed; or committed,
 /// unreleased by its release end and reopened (by this key or anyone), this key's buffer of that
 /// attempt closed.
-fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, out: &Out) -> Res<After> {
+fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, finishing: Option<finish::Finish>, out: &Out) -> Res<After> {
     let me = payer.address();
     let d = finish::request(ctx, request)?;
     if d[rq::STATE] == rq::OPEN {
@@ -963,45 +1238,47 @@ fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, 
         return Ok(After::Done(Box::new(Outcome::Lost { by })));
     }
     let receipt = receipt_path(ctx, request)?;
-    if let Some(Done { session, session_s }) = &done {
+    if let Some(Done { session, session_s, prepared }) = &done {
         notarize::write_receipt(&receipt, &session.receipt)?;
-        out.note(format!("session {session_s:.1} s, committed; receipt {}", receipt.display()));
+        out.note(format!("session {session_s:.1} s{}, committed; receipt {}", if *prepared { " from its bind" } else { "" }, receipt.display()));
     }
     // This key's commitment: its release, or past the release end the request reopened. A session
     // that ended well is followed until one of the two (the seat posts its release before it
     // signs); one that ended in error is looked at once (a seat that cannot land its release ends
     // the session at its release end, when the reopen is due), and otherwise left to the chores.
-    let Some(landed) = released(ctx, payer, request, done.is_some(), out)? else {
+    // The finish rides with the last `Open` only for a session this call ran to its receipt.
+    let Some(opened) = released(ctx, payer, request, done.is_some(), finishing.filter(|_| done.is_some()), out)? else {
         close_my_buffer(ctx, payer, request, out)?;
         return Ok(After::Reopened);
     };
-    let Some(Done { mut session, session_s }) = done else {
+    let Some(Done { mut session, session_s, prepared }) = done else {
         return Err(format!(
             "request {} is committed by this key and was released, but its session ended in error before its receipt: `pqtlsn-sol show {}` reads the answer",
             b58(request),
             b58(request)
         ));
     };
-    let d = finish::request(ctx, request)?;
+    let (d, results) = (opened.concluded, opened.results);
     // Released, the secret is public on-chain: the receipt carries it too, so it opens its
     // response by itself (`pqtlsn-sol verify --body`), after the request account is closed.
     if let Some(sats) = released_secret(&d) {
         session.receipt.disclosed_sats = Some(sats.to_vec());
         notarize::write_receipt(&receipt, &session.receipt)?;
     }
-    let mut a = Answer::read(*request, &d);
-    (a.session_s, a.receipt, a.landed) = (session_s, receipt, landed);
+    let mut a = Answer::read(*request, &d, &results);
+    (a.session_s, a.prepared, a.receipt, a.landed, a.finished) = (session_s, prepared, receipt, opened.landed, opened.finished);
     Ok(After::Done(Box::new(Outcome::Answered(a))))
 }
 
-/// This key's commitment of `request` released and opened to its conclusion (what landed), or
-/// `None`: the seat did not release by the release end and the request was reopened before its
-/// deadline ([`finish::unreleased`]), by this key if nobody had yet. With `patient`, waits by the
+/// This key's commitment of `request` released and opened to its conclusion, `finishing` riding
+/// with the last `Open` when it fits ([`finish::open_finishing`]), or `None`: the seat did not
+/// release by the release end and the request was reopened before its deadline
+/// ([`finish::unreleased`]), by this key if nobody had yet. With `patient`, waits by the
 /// chain's slots: the seat posts its release before its session ends, so it is in by now unless
 /// something kept it out, and it may land until the release end; without, an error while the
 /// release may still land. An error once the deadline came first (the request then expires at its
 /// settlement), or if the cluster's slots stop for longer than the seat's whole hold.
-fn released(ctx: &Ctx, payer: &Keypair, request: &Address, patient: bool, out: &Out) -> Res<Option<Vec<Landed>>> {
+fn released(ctx: &Ctx, payer: &Keypair, request: &Address, patient: bool, finishing: Option<finish::Finish>, out: &Out) -> Res<Option<finish::Opened>> {
     let start = Instant::now();
     let mut said = false;
     loop {
@@ -1010,7 +1287,15 @@ fn released(ctx: &Ctx, payer: &Keypair, request: &Address, patient: bool, out: &
             rq::OPEN => return Ok(None),
             rq::COMMITTED if key_at(&d, rq::SUBMITTER) == payer.address() => {}
             rq::COMMITTED => return Err(format!("request {}: committed by another key after this key's attempt", b58(request))),
-            _ => return finish::open(ctx, payer, request, Duration::ZERO, out).map(Some),
+            _ => {
+                return match finishing {
+                    Some(f) => finish::open_finishing(ctx, payer, request, f, Duration::ZERO, out).map(Some),
+                    None => {
+                        let landed = finish::open(ctx, payer, request, Duration::ZERO, out)?;
+                        finish::Opened::read(ctx, request, landed).map(Some)
+                    }
+                };
+            }
         }
         let slot = ctx.chain.slot()?;
         let end = rq::release_end(u64_at(&d, rq::COMMIT_BY));
@@ -1081,7 +1366,10 @@ fn close_my_buffer(ctx: &Ctx, payer: &Keypair, request: &Address, out: &Out) -> 
 }
 
 /// One session for `request` with `seat` (one the request lists), reached by `reach`, under
-/// `engine`: the hello, the computation, the seat's endorsement and this key's commitment.
+/// `engine`: the hello, the computation, the seat's endorsement and this key's commitment. A seat
+/// daemon with a session `warm` holds for it, prepared with the link key the seat's account names
+/// now and fitting the request, runs that one from its bind; if the seat refuses the bind, the
+/// session is over at both ends and a cold one runs in its place.
 #[allow(clippy::too_many_arguments)]
 fn session(
     ctx: &Ctx,
@@ -1091,6 +1379,7 @@ fn session(
     q: &Question,
     mut reach: Reach,
     engine: pqtlsn_mpc::session::Engine,
+    warm: Option<&crate::warm::Pool>,
     out: &Out,
 ) -> Res<Done> {
     let me = payer.address();
@@ -1120,6 +1409,9 @@ fn session(
         prover: Arc::new(prover),
         response_check: pqtlsn_mpc::session::ResponseCheck::from_byte(reg.check)
             .ok_or("the request demands a response check this build does not know")?,
+        // The request's count of requests and response limits: what the seat holds the session
+        // to, and where the read stops (the program computes the crossing from the same limits).
+        configure: Some(Box::new(move |cfg| reg.configure(cfg))),
         // The request's policy, by the table the seat's hello and the program's `Commit` decide by:
         // refused here first, before anything is dialed.
         policy: Some(Box::new(move |cfg| {
@@ -1133,6 +1425,26 @@ fn session(
     };
     let options =
         Options { engine, prover_seed: Some(prover_seed(ctx, out)?), roots: server_roots(ctx)?, deferred: Some(deferred), ..Options::default() };
+    if let (Reach::Tcp(at), Some(pool)) = (&reach, warm) {
+        let fits = |had: &pqtlsn_mpc::session::Config| {
+            notarize::session_config(&q.requests, had.group, had.suite, had.mode, &options).is_ok_and(|want| notarize::prepared_fits(had, &want))
+        };
+        let taken = pool.take(seat, &link, q.server(), &options.roots, WARM_WAIT, fits);
+        for e in pool.events() {
+            out.note(e.line());
+        }
+        if let Some(taken) = taken {
+            out.note(format!("session with seat {} at {at}: a session prepared {} s ago, bound to this request", b58(seat), taken.age.as_secs()));
+            let started = Instant::now();
+            match notarize::bind_prepared(&taken.prepared, &q.requests, &options) {
+                Ok(()) => {
+                    let session = notarize::notarize(&q.requests, Notary::Prepared(&taken.prepared), &options)?;
+                    return Ok(Done { session, session_s: started.elapsed().as_secs_f64(), prepared: true });
+                }
+                Err(e) => out.note(format!("seat {}: the prepared session was not bound ({e}); a cold session instead", b58(seat))),
+            }
+        }
+    }
     let listening;
     let notary = match &reach {
         Reach::Tcp(at) => {
@@ -1180,9 +1492,14 @@ fn session(
         }
     };
     let started = Instant::now();
-    let session = notarize::notarize(&q.request, notary, &options)?;
-    Ok(Done { session, session_s: started.elapsed().as_secs_f64() })
+    let session = notarize::notarize(&q.requests, notary, &options)?;
+    Ok(Done { session, session_s: started.elapsed().as_secs_f64(), prepared: false })
 }
+
+/// How long [`session`] waits for a session its pool is still preparing with the seat (`ask`
+/// prepares one while its request is created): the rest of a preparation is shorter than a cold
+/// session's whole one.
+const WARM_WAIT: Duration = Duration::from_secs(300);
 
 /// The UDP port of a relayed seat's own endpoint (`Reach::Fallback`): one of the dynamic range
 /// (49152 to 65535), fixed by the endpoint's kept secret.
@@ -1208,17 +1525,50 @@ pub fn released_secret(d: &[u8]) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
+    /// A request declares by default what its probe saw, the records and two more and the bytes
+    /// and half again in KiB; a keeper's batch scales a probe of two of its requests to the batch,
+    /// at most the largest limits. A list is kept alive only when every request was answered whole.
+    #[test]
+    fn the_probe_sets_the_declared_limits() {
+        let p = Probe { suite: pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256, spki: [0; 32], close_notify: true, requests: 1, responses: 1, records: 3, bytes: 3_028 };
+        assert_eq!(p.limits(), Limits { records: 5, bytes: 5 * 1024 }, "4,542 B is five started KiB");
+        let two = Probe { requests: 2, responses: 2, records: 6, bytes: 6_056, ..p };
+        assert_eq!(two.limits_for(4), Limits { records: 14, bytes: 18 * 1024 });
+        assert_eq!(two.limits_for(21), Limits { records: 65, bytes: rq::MAX_BUFFER }, "a full batch declares the largest buffer");
+        assert_eq!(two.limits_for(200).records, rq::LARGEST_RECORDS);
+        assert!(two.kept_alive() && p.kept_alive());
+        assert!(!Probe { responses: 1, ..two }.kept_alive(), "one of two answered: not kept alive");
+    }
+
     /// The default deadline holds [`ATTEMPTS`] attempts: after two that each ran a session, took
-    /// the whole commit window a seat signs for the expected response, and the whole release
-    /// window (the seat silent) and its finalized lag, a third session still starts and its
-    /// commitment still lands before the deadline: 3,570 slots (about 24 minutes at 400 ms), the
-    /// commit window for a 16 KiB response being 408.
+    /// the whole commit window a seat signs for the most a commitment under the declared limit
+    /// holds, and the whole release window (the seat silent) and its finalized lag, a third
+    /// session still starts and its commitment still lands before the deadline. A request of one
+    /// small response (a 5 KiB limit) gets the short window; a batch of 21 declaring the largest
+    /// limit gets the largest commitment's window and its requests' session slots.
     #[test]
     fn the_default_deadline_holds_three_attempts() {
-        let window = chain::commit_window(EXPECTED_RESPONSE);
-        let failed = SESSION_SLOTS + window + rq::RELEASE_WINDOW_SLOTS + chain::FINALITY_SLOTS;
-        let third = 2 * failed;
-        assert!(third + SESSION_SLOTS + window <= deadline_slots(), "a third attempt fits: {third} + {SESSION_SLOTS} + {window}");
-        assert_eq!((window, deadline_slots()), (408, 3_570), "the default in slots");
+        for (requests, bytes) in [(1u8, 5 * 1024u32), (4, 16 * 1024), (21, 0)] {
+            let limit = if bytes == 0 { rq::MAX_BUFFER } else { bytes };
+            let window = chain::commit_window(limit as usize + rq::MAX_RECORD as usize);
+            let failed = session_slots(requests) + window + rq::RELEASE_WINDOW_SLOTS + timing::FINALITY_SLOTS;
+            let third = 2 * failed;
+            assert!(third + session_slots(requests) + window <= deadline_slots(requests, bytes), "{requests} requests, {bytes} B");
+        }
+        assert_eq!(chain::commit_window(rq::MAX_COMMITTED as usize), rq::MAX_COMMIT_WINDOW_SLOTS, "the largest limit's window");
+        assert!(deadline_slots(1, 5 * 1024) < deadline_slots(21, 0));
+        assert_eq!(deadline_slots(21, 0), deadline_slots(21, rq::MAX_BUFFER), "no limit declared is the largest");
+    }
+
+    /// The prover's slot counts are their wall-clock needs at the fastest slot
+    /// (`pqtlsn_sol_wire::timing`): edited without their derivation, they fail here. With them,
+    /// a small request's default deadline, in slots and at the measured mainnet-beta slot.
+    #[test]
+    fn the_session_slot_counts_are_their_times_at_the_fastest_slot() {
+        assert_eq!(SESSION_SLOTS, timing::lasting(timing::SESSION_MS));
+        assert_eq!(REQUEST_SLOTS, timing::lasting(timing::REQUEST_GAP_MS));
+        assert_eq!(pqtlsn_mpc::Timing::default().request_gap.as_millis(), u128::from(timing::REQUEST_GAP_MS), "the driver's own gap");
+        let d = deadline_slots(1, 5 * 1024);
+        assert_eq!((d, d * 215 / 1000 / 60), (8_361, 29), "slots, and minutes at 215 ms");
     }
 }

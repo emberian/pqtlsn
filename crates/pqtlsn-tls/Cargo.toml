@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 pqtlsn-crypto = { path = "../pqtlsn-crypto" }
+pqtlsn-wire = { path = "../pqtlsn-wire" }
 rustls-pki-types = "1.15.1"
 rustls-webpki = { version = "0.103.8", default-features = false, features = ["alloc"] }
 # The signature algorithms of chain validation and CertificateVerify (src/sigalgs.rs): pure Rust,

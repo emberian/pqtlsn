@@ -108,7 +108,7 @@ fn status_line(n: &Notarized) -> String {
 fn run(engine: &mut dyn HandshakeEngine, api: &Api, mut tcp: std::net::TcpStream, records: usize) -> Notarized {
     let (req, cred) = request(api, 10_000);
     let start = Instant::now();
-    let n = notarize(engine, &mut tcp, api.host, &req, std::slice::from_ref(&cred), Timing::default()).unwrap();
+    let n = notarize(engine, &mut tcp, api.host, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], Timing::default()).unwrap();
     println!(
         "{}: {} request records ({} bytes), {} response records ({} bytes plaintext), close_notify {}, {} ({:.2} s)",
         api.host,

@@ -22,13 +22,13 @@ use crate::keeper::{self, KeepArgs, Keeper};
 use crate::net::Landed;
 use crate::out::{b58, iso_date, Out};
 use crate::profile::Res;
-use crate::sentry::{Lists, Proving, SentryIx};
+use crate::sentry::{At, Lists, Proving, SentryIx};
 use pqtlsn_crypto::hex;
 use pqtlsn_registry_sentry as reg;
 use pqtlsn_sol_seat::soltx::{Address, Instruction};
 use pqtlsn_sol_wire::accept::Floors;
 use pqtlsn_sol_wire::account::request as rq;
-use reg::layout::{artifact as A, sentry as S};
+use reg::layout::artifact as A;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -192,9 +192,12 @@ pub struct RecordArgs {
     /// The version.
     #[arg(value_name = "VERSION")]
     pub ver: String,
-    /// The FULFILLED request.
+    /// The request whose response reads it.
     #[arg(long)]
     pub request: String,
+    /// Which response of the request's list (0 for a request of one).
+    #[arg(long, default_value_t = 0)]
+    pub response: usize,
     #[command(flatten)]
     pub which: Which,
 }
@@ -213,6 +216,12 @@ pub struct ContradictArgs {
     /// The reading that contradicts it.
     #[arg(long)]
     pub b: String,
+    /// Which response of `--a`'s list reads it (0 for a request of one).
+    #[arg(long, default_value_t = 0)]
+    pub response_a: usize,
+    /// Which response of `--b`'s list reads it.
+    #[arg(long, default_value_t = 0)]
+    pub response_b: usize,
     #[command(flatten)]
     pub which: Which,
 }
@@ -246,7 +255,7 @@ pub struct KeepList {
 
 pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
     let ctx = Ctx::load(g)?;
-    let ix = SentryIx { program: ctx.program(App::Sentry)?, base: ctx.base() };
+    let ix = SentryIx { program: ctx.program(App::Sentry)? };
     match c {
         Cmd::Init(a) => init(&ctx, &a, out),
         Cmd::Terms(a) => {
@@ -268,8 +277,8 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let s = Sentry::load(&ctx, &a.which)?;
             let seats = s.seats_to_ask(&ctx, a.seat.as_deref(), &[])?;
             let l = s.lists().flat();
-            let who = crate::sentry::proving(&ctx.keypair()?.address(), &[l.accept()])?;
-            let row = read_one(&ctx, &s, &a.krate, &a.ver, &seats, who, &mut |_, _, _| Ok(Value::Null), out)?;
+            let who = crate::sentry::proving(&ctx.keypair()?.address(), &[l.accept()], &|p: &Address| crate::sentry::last_commit_slot(&ctx, p))?;
+            let row = read_checksums(&ctx, &s, &[(a.krate.clone(), a.ver.clone())], &seats, &who, &mut nothing, out)?;
             out.line(format!("{} {}  {}", a.krate, a.ver, row["line"].as_str().unwrap_or_default()));
             if let Value::Object(m) = row {
                 for (k, v) in m.into_iter().filter(|(k, _)| k != "line") {
@@ -282,10 +291,10 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let s = Sentry::load(&ctx, &a.which)?;
             let req = crate::net::addr("request", &a.request)?;
             let d = crate::finish::request(&ctx, &req)?;
-            let seat: Address = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
             let art = s.track(&ctx, &a.krate, &a.ver, out)?;
             let me = ctx.keypair()?.address();
-            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, seat)], out)?;
+            let at = response_at(&ctx, &req, &d, a.response)?;
+            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, &at)], out)?;
             print_artifact(&art, &s.artifact_data(&ctx, &art)?, out);
             Ok(())
         }
@@ -294,8 +303,9 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let art = s.ix.artifact(&s.at, &a.krate, &a.ver);
             let me = ctx.keypair()?.address();
             let (ra, rb) = (crate::net::addr("--a", &a.a)?, crate::net::addr("--b", &a.b)?);
-            let seat_of = |r: &Address| -> Res<Address> { Ok(crate::finish::request(&ctx, r)?[rq::SEAT..rq::SEAT + 32].try_into().expect("32")) };
-            send(&ctx, "sentry_contradict", &[s.ix.contradict(me, s.at, art, (ra, seat_of(&ra)?), (rb, seat_of(&rb)?))], out)?;
+            let read = |r: &Address, i: usize| -> Res<At> { response_at(&ctx, r, &crate::finish::request(&ctx, r)?, i) };
+            let (at_a, at_b) = (read(&ra, a.response_a)?, read(&rb, a.response_b)?);
+            send(&ctx, "sentry_contradict", &[s.ix.contradict(me, s.at, art, (ra, &at_a), (rb, &at_b))], out)?;
             print_artifact(&art, &s.artifact_data(&ctx, &art)?, out);
             Ok(())
         }
@@ -365,7 +375,7 @@ fn trust_terms(ctx: &Ctx, t: &TrustArgs, name: &[u8]) -> Res<Vec<u8>> {
 
 /// `sentry init`, also what `pqtlsn-sol local up` runs for the local profile's crates.io sentry.
 pub fn init(ctx: &Ctx, a: &InitArgs, out: &mut Out) -> Res<()> {
-    let ix = SentryIx { program: ctx.program(App::Sentry)?, base: ctx.base() };
+    let ix = SentryIx { program: ctx.program(App::Sentry)? };
     let me = ctx.keypair()?.address();
     let at = ix.sentry(&me);
     if ctx.chain.account(&at)?.is_some() {
@@ -396,7 +406,7 @@ pub struct Sentry {
 impl Sentry {
     /// The sentry `which` names (default: the keypair's own).
     pub fn load(ctx: &Ctx, which: &Which) -> Res<Self> {
-        let ix = SentryIx { program: ctx.program(App::Sentry)?, base: ctx.base() };
+        let ix = SentryIx { program: ctx.program(App::Sentry)? };
         let at = match (&which.sentry, &which.admin) {
             (Some(s), _) => crate::net::addr("--sentry", s)?,
             (None, Some(a)) => ix.sentry(&crate::net::addr("--admin", a)?),
@@ -417,26 +427,31 @@ impl Sentry {
     /// The sentry at `at`.
     pub fn at(ctx: &Ctx, ix: SentryIx, at: Address) -> Res<Self> {
         let data = ctx.chain.owned("sentry", &at, &ix.program)?;
-        if data.len() != S::LEN || data[..8] != S::MAGIC {
+        if reg::SentryView::new(&data).is_none() {
             return Err(format!("{} is an account of the sentry program, not a sentry", b58(&at)));
         }
         Ok(Self { ix, at, data })
     }
 
+    /// The sentry's bytes, checked when it was read ([`Self::at`]).
+    fn view(&self) -> reg::SentryView<'_> {
+        reg::SentryView::new(&self.data).expect("checked at read")
+    }
+
     #[must_use]
     pub fn name(&self) -> &[u8] {
-        &self.data[S::NAME..S::NAME + usize::from(self.data[S::NAME_LEN])]
+        self.view().name()
     }
 
     #[must_use]
     pub fn source(&self) -> u8 {
-        self.data[S::SOURCE]
+        self.view().source()
     }
 
     /// The seats, measurements, floors and provers the sentry accepts now.
     #[must_use]
     pub fn lists(&self) -> Lists {
-        reg::accept_of(&self.data).map(|a| Lists::of(&a)).unwrap_or_default()
+        Lists::of(&self.view().accept())
     }
 
     /// The seats a reading is asked of: `named` (a seat name or address), or up to four the sentry
@@ -460,7 +475,7 @@ impl Sentry {
 
     #[must_use]
     pub fn keys(&self) -> Vec<[u8; 32]> {
-        (0..usize::from(self.data[S::N_KEYS])).map(|i| self.data[S::SPKIS + 32 * i..S::SPKIS + 32 * i + 32].try_into().expect("32")).collect()
+        self.view().spkis().chunks_exact(32).map(|k| k.try_into().expect("32")).collect()
     }
 
     /// The template digest a reading of (crate, version) carries.
@@ -469,11 +484,13 @@ impl Sentry {
             .ok_or_else(|| format!("{krate} {version}: not a crate name and version the sentry reads"))
     }
 
-    /// The question a reading of (crate, version) from any of `seats` asks, as the sentry reads it,
-    /// pinning the one of the sentry's keys the registry presents ([`answer::presented_key`]), under
-    /// the check the registry's answers take ([`answer::keeper_check`]): self-proving, or a pool
-    /// request naming the prover `who` names.
-    pub fn question(&self, ctx: &Ctx, krate: &str, version: &str, seats: &[Address], who: Proving, out: &Out) -> Res<Question> {
+    /// The question crates.io readings of `names` ((crate, version), 1 to `MAX_REQUESTS`) from any
+    /// of `seats` ask, one request each, sent in one session as the sentry reads each response,
+    /// pinning the one of the sentry's keys the registry presents ([`answer::presented_key`]),
+    /// under the check the registry's answers take ([`answer::keeper_probe`]): self-proving, or a
+    /// pool request listing the provers `who` lists. With it, each request's template digest, in
+    /// order: what `Record`, `Fill` and `Flag` name a response by.
+    pub fn question(&self, ctx: &Ctx, names: &[(String, String)], seats: &[Address], who: &Proving, out: &Out) -> Res<(Question, Vec<[u8; 32]>)> {
         if self.source() != reg::SOURCE_CRATES_IO {
             return Err(format!(
                 "sentry {} reads OSV: its readings are batches of a lockfile attestation's entries (`lockfile watch`)",
@@ -481,10 +498,14 @@ impl Sentry {
             ));
         }
         let name = String::from_utf8_lossy(self.name()).into_owned();
-        let mut request = pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{krate}/{version}"))?;
-        request.headers = Vec::new();
+        let requests = names
+            .iter()
+            .map(|(krate, version)| pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{krate}/{version}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let digests = names.iter().map(|(k, v)| self.template(k, v)).collect::<Res<Vec<_>>>()?;
         let queries = reg::queries(reg::SOURCE_CRATES_IO).ok_or("a sentry of an unknown source")?;
-        self.asked(ctx, request, queries.concat(), seats, who, self.template(krate, version)?, out)
+        let template = pqtlsn_tls::request::requests_digest(&digests);
+        Ok((self.asked(ctx, requests, queries.concat(), seats, who, template, out)?, digests))
     }
 
     /// The question of an OSV batch reading of `names` (an attestation's entries, in order), read
@@ -496,7 +517,7 @@ impl Sentry {
         names: &[(String, String)],
         ranges: &reg::Ranges,
         seats: &[Address],
-        who: Proving,
+        who: &Proving,
         out: &Out,
     ) -> Res<Question> {
         if self.source() != reg::SOURCE_OSV {
@@ -514,36 +535,35 @@ impl Sentry {
             query.extend(reg::osv_batch_query(first, count).ok_or("a batch range the extractor refuses")?);
         }
         let template = batch_template(self.name(), names).ok_or("the batch is longer than one request record")?;
-        self.asked(ctx, request, query, seats, who, template, out)
+        self.asked(ctx, vec![request], query, seats, who, template, out)
     }
 
-    /// The question asking `request` with `query`, of `seats`, proved by `who`, pinning the one of
+    /// The question asking `requests` with `query`, of `seats`, proved by `who`, pinning the one of
     /// the sentry's keys the server presents ([`answer::presented_key`]), under the check the
-    /// server's answers take ([`answer::keeper_check`]); `template` the digest the program expects.
+    /// server's answers take and the limits its probe sets for this many requests
+    /// ([`answer::keeper_probe`]); `template` the list digest the program expects.
     #[allow(clippy::too_many_arguments)]
     fn asked(
         &self,
         ctx: &Ctx,
-        request: pqtlsn_cli::notarize::Request,
+        requests: Vec<pqtlsn_cli::notarize::Request>,
         query: Vec<u8>,
         seats: &[Address],
-        who: Proving,
+        who: &Proving,
         template: [u8; 32],
         out: &Out,
     ) -> Res<Question> {
-        let spki = answer::presented_key(ctx, &request.url, &self.keys())?;
-        let check = answer::keeper_check(ctx, &request, out)?;
+        let spki = answer::presented_key(ctx, &requests[0].url, &self.keys())?;
+        let probe = answer::keeper_probe(ctx, &requests, out)?;
         Ok(Question {
-            request,
+            limits: Some(probe.limits_for(requests.len())),
+            requests,
             query,
             seats: seats.to_vec(),
-            pool: match who {
-                Proving::Myself => None,
-                Proving::Named(p) => Some(answer::Pool { prover_fee: None, prover: Some(p), pay_on_match: false }),
-            },
+            pool: who.pool(),
             seat_fee: None,
             deadline_slots: None,
-            check: Some(check),
+            check: Some(probe.check()),
             spki_sha256: Some(spki),
             template: Some(template),
         })
@@ -552,15 +572,34 @@ impl Sentry {
     /// The artifact of (crate, version), tracked first if it is not yet (the profile's keypair
     /// paying its rent).
     pub fn track(&self, ctx: &Ctx, krate: &str, version: &str, out: &Out) -> Res<Address> {
+        let (art, track) = self.to_track(ctx, krate, version)?;
+        if !track.is_empty() {
+            send(ctx, "sentry_track", &track, out)?;
+        }
+        Ok(art)
+    }
+
+    /// How many crates.io readings one session of this sentry's keeper asks: [`checksum_batch`] of
+    /// the bytes a response took in the registry's probe ([`answer::keeper_probe`], made with the
+    /// versions `first` names twice, as a batch is sent).
+    pub fn batch_size(&self, ctx: &Ctx, first: &(String, String), out: &Out) -> Res<usize> {
+        let name = String::from_utf8_lossy(self.name()).into_owned();
+        let r = pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{}/{}", first.0, first.1))?;
+        let p = answer::keeper_probe(ctx, &[r.clone(), r], out)?;
+        Ok(checksum_batch(p.bytes.div_ceil(p.responses.max(1))))
+    }
+
+    /// The artifact of (crate, version), and the `Track` that creates it if it does not exist yet
+    /// (nothing if it does), this key paying.
+    pub fn to_track(&self, ctx: &Ctx, krate: &str, version: &str) -> Res<(Address, Vec<Instruction>)> {
         if !reg::valid_crate(krate.as_bytes()) || !reg::valid_version(version.as_bytes()) {
             return Err(format!("{krate} {version}: not a crate name and version the sentry reads"));
         }
         let art = self.ix.artifact(&self.at, krate, version);
-        if ctx.chain.account(&art)?.is_none() {
-            let me = ctx.keypair()?.address();
-            send(ctx, "sentry_track", &[self.ix.track(me, self.at, krate, version)], out)?;
+        if ctx.chain.account(&art)?.is_some() {
+            return Ok((art, Vec::new()));
         }
-        Ok(art)
+        Ok((art, vec![self.ix.track(ctx.keypair()?.address(), self.at, krate, version)]))
     }
 
     pub fn artifact_data(&self, ctx: &Ctx, art: &Address) -> Res<Vec<u8>> {
@@ -572,7 +611,7 @@ impl Sentry {
     }
 
     fn print(&self, out: &mut Out) {
-        print_sentry(&self.at, &self.data, out);
+        print_sentry(&self.at, &self.view(), out);
     }
 }
 
@@ -587,37 +626,113 @@ pub fn batch_template(host: &[u8], names: &[(String, String)]) -> Option<[u8; 32
     Some(pqtlsn_wire::Keccak::hashv(&pqtlsn_crypto::keccak::Keccak256, &refs))
 }
 
-/// Whether `d` is an artifact's bytes (its magic, a length its names allow).
-#[must_use]
-pub fn is_artifact(d: &[u8]) -> bool {
-    d.len() >= A::NAMES && d[..8] == A::MAGIC && reg::names_len(d).is_some_and(|n| A::valid_len(d.len(), n))
+/// Response `index` of the request `req` (account bytes `d`) as `Record`, `Fill` and `Flag` name it:
+/// the list's per-request template digests from its template buffer (a pool request), or its
+/// one digest (a request of one). A self request's list of more than one is not on-chain: the
+/// keeper that made it names its responses as it reads them ([`read_checksums`]).
+pub fn response_at(ctx: &Ctx, req: &Address, d: &[u8], index: usize) -> Res<At> {
+    let ix = ctx.ix()?;
+    let requester: Address = d[rq::REQUESTER..rq::REQUESTER + 32].try_into().expect("32");
+    let results = ix.pdas.results(&requester, req);
+    let n = usize::from(d[rq::N_REQUESTS]);
+    let digests = if d[rq::MODE] == rq::MODE_POOL {
+        let buffer = ctx.chain.owned("template buffer", &ix.pdas.template(&requester, req), &ctx.base())?;
+        let list = rq::request_template(&pqtlsn_crypto::keccak::Keccak256, req, d, &buffer).ok_or("its template buffer does not hold its list")?;
+        pqtlsn_tls::request::decode_templates(list).map_err(|e| e.to_string())?.iter().map(pqtlsn_tls::request::Request::digest).collect()
+    } else if n == 1 {
+        vec![d[rq::TEMPLATE..rq::TEMPLATE + 32].try_into().expect("32")]
+    } else {
+        return Err(format!("request {} is a self request of {n} requests: its list is not on-chain", b58(req)));
+    };
+    if index >= digests.len() {
+        return Err(format!("request {} has {} responses, not {}", b58(req), digests.len(), index + 1));
+    }
+    Ok(At { index, digests, results })
 }
 
-/// What [`read_one`] does with a concluded request (FULFILLED or UNANSWERED) before it is settled
-/// and closed: a value for the row (a lockfile `Fill` or flag sent with it, while it is open).
-pub type Then<'a> = dyn FnMut(&Address, &Answer, &Out) -> Res<Value> + 'a;
+/// Whether `d` is an artifact's bytes (its magic, the length its names and slots give).
+#[must_use]
+pub fn is_artifact(d: &[u8]) -> bool {
+    d.len() >= A::NAMES && d[..8] == A::MAGIC && reg::names_len(d).zip(A::Slots::of(d)).is_some_and(|(n, s)| s.len(n) == d.len())
+}
 
-/// One crates.io reading of (crate, version) from any of `seats` under sentry `s` (the request
-/// lists them all; the first that serves a session is the reading's seat), proved by `who`: the
-/// artifact tracked if new, the request created and answered in this process (self-proving) or by
-/// the prover it names (a pool request this key follows to its conclusion, [`answer::awaited`]),
-/// recorded in the artifact, `then` run while the request is open, the request settled and
-/// closed. A named prover that does not commit in time is passed over by this process for an hour,
-/// and its request left to expire ([`crate::finish::sweep_expired`]). The row: `line` (prose),
-/// request, its seat and prover, state, values, the record's outcome.
+/// What a [`Then`] hands back for a concluded request: instructions that ride first in its settling
+/// transaction, each part named (`lockfile_fill`), and the row's value for what it sent itself.
+#[derive(Default)]
+pub struct After {
+    pub parts: Vec<(&'static str, Vec<Instruction>)>,
+    pub value: Value,
+}
+
+/// A concluded request, as a [`Then`] reads it: its address, its answer, and for each response of
+/// its list the [`At`] that `Record`, `Fill` and `Flag` name it by.
+pub struct Read<'a> {
+    pub request: Address,
+    pub answer: &'a Answer,
+    pub at: Vec<At>,
+}
+
+/// What [`read_checksums`] and [`read_batch`] do with a concluded request (FULFILLED, UNANSWERED or
+/// NO_ANSWER with responses read whole) while it is open: what rides with its settlement (a
+/// lockfile `Fill`, a yank's flag), and what it sends itself.
+pub type Then<'a> = dyn FnMut(&Read<'_>, &Out) -> Res<After> + 'a;
+
+/// A `then` that adds nothing.
+pub fn nothing(_: &Read<'_>, _: &Out) -> Res<After> {
+    Ok(After::default())
+}
+
+/// The bytes of records a crates.io version document took in the probe of 2026-12-12 (three
+/// records, 2,970 to 3,028 B for three crates): what a checksum batch is sized by where no probe of
+/// the keeper's own says otherwise (the default bounty).
+pub const VERSION_RESPONSE: usize = 3_028;
+
+/// How many crates.io readings one session asks when a response takes `per_response` bytes of
+/// records: as many as the largest response limit holds ([`rq::MAX_BUFFER`]), at most
+/// `MAX_REQUESTS`. At the 2,970 to 3,028 bytes a version document took on 2026-12-12, 21.
+#[must_use]
+pub fn checksum_batch(per_response: usize) -> usize {
+    (rq::MAX_BUFFER as usize / per_response.max(1)).clamp(1, pqtlsn_tls::request::MAX_REQUESTS)
+}
+
+/// The crates.io readings of `names` (1 to `MAX_REQUESTS` (crate, version)) from any of `seats`
+/// under sentry `s`, one request each in one session (the request lists the seats; the first that
+/// serves a session is the readings' seat), proved by `who`: the artifacts tracked first if new
+/// (one in the request's creating transaction, more in their own), the request created and
+/// answered in this process (self-proving) or by the prover it names (a pool request this key
+/// follows to its conclusion, [`answer::awaited`]), `then` run while it is open, then each response
+/// read whole recorded in its artifact, what `then` adds, and the request's settlement and close
+/// ([`settle`]). A response not read whole (a cut, an over-limit stream) records nothing: the
+/// keeper asks for it again. A named prover that does not commit in time is passed over by this
+/// process for an hour, and its request left to expire ([`crate::finish::sweep`]). The row: `line`
+/// (prose), request, its seat and prover, state, values, the records' outcomes.
 #[allow(clippy::too_many_arguments)]
-pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Address], who: Proving, then: &mut Then<'_>, out: &Out) -> Res<Value> {
-    let art = Some(s.track(ctx, krate, version, out)?);
-    let q = s.question(ctx, krate, version, seats, who, out)?;
-    let mut row = asked(ctx, s, q, who, art, then, out)?;
-    row["crate"] = krate.into();
-    row["version"] = version.into();
+pub fn read_checksums(ctx: &Ctx, s: &Sentry, names: &[(String, String)], seats: &[Address], who: &Proving, then: &mut Then<'_>, out: &Out) -> Res<Value> {
+    let mut arts = Vec::new();
+    let mut tracks = Vec::new();
+    for (k, v) in names {
+        let (art, track) = s.to_track(ctx, k, v)?;
+        arts.push(art);
+        tracks.extend(track);
+    }
+    // One `Track` rides in the request's creating transaction; more go first, a few a transaction.
+    let lead = if tracks.len() <= 1 {
+        tracks
+    } else {
+        for chunk in tracks.chunks(4) {
+            send(ctx, "sentry_track", chunk, out)?;
+        }
+        Vec::new()
+    };
+    let (q, digests) = s.question(ctx, names, seats, who, out)?;
+    let mut row = asked(ctx, s, q, &digests, who, &arts, &lead, then, out)?;
+    row["entries"] = names.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().into();
     Ok(row)
 }
 
 /// One OSV batch reading of `names` in `ranges` from any of `seats` under the OSV sentry `s`,
 /// proved by `who`, `then` run while the request is open (a lockfile `Sweep` and flags), the request
-/// settled and closed; as [`read_one`].
+/// settled and closed; as [`read_checksums`].
 #[allow(clippy::too_many_arguments)]
 pub fn read_batch(
     ctx: &Ctx,
@@ -625,77 +740,123 @@ pub fn read_batch(
     names: &[(String, String)],
     ranges: &reg::Ranges,
     seats: &[Address],
-    who: Proving,
+    who: &Proving,
     then: &mut Then<'_>,
     out: &Out,
 ) -> Res<Value> {
     let q = s.batch_question(ctx, names, ranges, seats, who, out)?;
-    asked(ctx, s, q, who, None, then, out)
+    let template = q.template.ok_or("an OSV batch names its template")?;
+    asked(ctx, s, q, &[template], who, &[], &[], then, out)
 }
 
-/// Ask `q` and conclude it: [`read_one`] and [`read_batch`]; with `art`, a FULFILLED answer is
-/// recorded there.
-fn asked(ctx: &Ctx, s: &Sentry, q: Question, who: Proving, art: Option<Address>, then: &mut Then<'_>, out: &Out) -> Res<Value> {
-    let osv = art.is_none();
-    if let Proving::Named(_) = who {
-        crate::finish::sweep_expired(ctx, out)?;
+/// The request `req` settled and closed with `parts` first in the same transaction (when one
+/// transaction carries them all: [`crate::finish::finish_with`] decides by size). A refused part
+/// refuses that transaction, and nothing of it lands: then each part goes alone, and the
+/// settlement after them, so one refused part costs no other its effect. Each part's outcome, in
+/// order: its landing line or its refusal.
+pub fn settle(ctx: &Ctx, req: &Address, parts: &[(&'static str, Vec<Instruction>)], out: &Out) -> Res<Vec<String>> {
+    let lead: Vec<Instruction> = parts.iter().flat_map(|(_, ixs)| ixs.iter().cloned()).collect();
+    let what = parts.iter().map(|(w, _)| *w).collect::<Vec<_>>().join("+");
+    match crate::finish::finish_with(ctx, req, (&what, &lead), out) {
+        Ok(landed) => {
+            let line = landed.iter().map(Landed::line).collect::<Vec<_>>().join("; ");
+            Ok(parts.iter().map(|_| format!("with the settlement: {line}")).collect())
+        }
+        Err(e) if !parts.is_empty() && ctx.chain.account(req)?.is_some() => {
+            out.note(format!("request {}: the settlement with {what} was refused ({e}); each alone", b58(req)));
+            let each = parts.iter().map(|(w, ixs)| send(ctx, w, ixs, out).map_or_else(|x| format!("refused: {x}"), |l| l.line())).collect();
+            crate::finish::finish(ctx, req, out)?;
+            Ok(each)
+        }
+        Err(e) => Err(e),
     }
-    let made_at = ctx.chain.slot()?;
-    let made = answer::create(ctx, &q, out)?;
+}
+
+/// Ask `q` (its create transaction led by `lead`; `digests` its requests' template digests) and
+/// conclude it: [`read_checksums`] and [`read_batch`]; with `arts` (one per request), each response
+/// read whole is recorded in its artifact.
+#[allow(clippy::too_many_arguments)]
+fn asked(
+    ctx: &Ctx,
+    s: &Sentry,
+    q: Question,
+    digests: &[[u8; 32]],
+    who: &Proving,
+    arts: &[Address],
+    lead: &[Instruction],
+    then: &mut Then<'_>,
+    out: &Out,
+) -> Res<Value> {
+    let osv = arts.is_empty();
+    if *who != Proving::Myself {
+        crate::finish::sweep(ctx, out)?;
+    }
+    let made = answer::create_with(ctx, &q, lead, out)?;
     let req = made.request;
-    let ans = match who {
-        Proving::Myself => answer::answer(ctx, &req, &q, out),
-        Proving::Named(p) => match answer::awaited(ctx, &req, made_at, out) {
-            Ok(Some(a)) => Ok(a),
-            Ok(None) => {
-                crate::sentry::avoid(&p);
-                return Err(format!(
-                    "request {}: its prover {} did not commit it within {} slots; it is passed over for an hour, and the request expires at its deadline (settled then by this keeper)",
-                    b58(&req),
-                    b58(&p),
-                    answer::PROVER_PATIENCE_SLOTS
-                ));
-            }
-            Err(e) => Err(e),
-        },
+    let ans = who.answer(ctx, &req, &q, out);
+    let ans = match ans {
+        Ok(a) => a,
+        Err(e) => {
+            return Err(match crate::finish::finish(ctx, &req, out) {
+                Ok(_) => format!("request {} failed: {e}", b58(&req)),
+                Err(f) => format!("request {} failed: {e}; its settlement failed too: {f}", b58(&req)),
+            });
+        }
     };
-    let worked = ans.and_then(|ans| {
-        let recorded = if let (rq::FULFILLED, Some(art)) = (ans.state, art) {
-            let me = ctx.keypair()?.address();
-            send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, ans.seat)], out).map(|_| ())
-        } else {
-            Ok(())
-        };
-        let then_v = if ans.state == rq::FULFILLED || ans.state == rq::UNANSWERED { then(&req, &ans, out)? } else { Value::Null };
-        recorded.map_err(|e| format!("{} but its record was refused: {e}", ans.state_name))?;
-        let values: Vec<Value> = ans.values.iter().map(|v| v.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).into()).collect();
-        let alarm = art.and_then(|art| s.artifact_data(ctx, &art).ok()).and_then(|d| d.get(A::ALARM).copied()).unwrap_or(0);
-        let mut line = format!("request {} {} seat {}", b58(&req), ans.state_name, b58(&ans.seat));
-        if let Proving::Named(p) = who {
-            line.push_str(&format!(" prover {}", b58(&p)));
-        }
-        if ans.state == rq::FULFILLED && !osv {
-            line.push_str("  recorded");
-        }
-        if alarm != 0 {
-            line.push_str(&format!("  ALARM {}", alarm_name(alarm)));
-        }
-        Ok(json!({
-            "line": line, "source": if osv { "osv" } else { "crates.io" },
-            "request": b58(&req), "seat": b58(&ans.seat), "prover": b58(&ans.submitter), "state": ans.state_name, "values": values,
-            "date_unix": ans.date_unix, "recorded": ans.state == rq::FULFILLED && !osv, "alarm": alarm, "then": then_v, "session_s": ans.session_s,
-        }))
-    });
-    let finished = crate::finish::finish(ctx, &req, out);
-    match (worked, finished) {
-        (Ok(row), Ok(_)) => Ok(row),
-        (Err(e), _) => Err(format!("request {} failed: {e}", b58(&req))),
-        (Ok(_), Err(e)) => Err(format!("request {} was read, but its settlement failed: {e}", b58(&req))),
+    let me = ctx.keypair()?.address();
+    let results = ctx.ix()?.pdas.results(&me, &req);
+    let read = Read { request: req, answer: &ans, at: (0..digests.len()).map(|index| At { index, digests: digests.to_vec(), results }).collect() };
+    // Each response read whole, recorded in its artifact.
+    let records: Vec<(&'static str, Vec<Instruction>)> = arts
+        .iter()
+        .zip(&read.at)
+        .zip(&ans.responses)
+        .filter(|(_, r)| r.is_some())
+        .map(|((art, at), _)| ("sentry_record", vec![s.ix.record(me, s.at, *art, req, at)]))
+        .collect();
+    let after = if ans.responses.iter().any(Option::is_some) { then(&read, out) } else { Ok(After::default()) };
+    let (mut parts, then_v) = match after {
+        Ok(a) => (a.parts, Ok(a.value)),
+        Err(e) => (Vec::new(), Err(e)),
+    };
+    let names: Vec<&str> = parts.iter().map(|(w, _)| *w).collect();
+    let n_records = records.len();
+    parts.splice(0..0, records);
+    let outcomes = match settle(ctx, &req, &parts, out) {
+        Ok(o) => o,
+        Err(e) => return Err(format!("request {} was read, but its settlement failed: {e}", b58(&req))),
+    };
+    let then_v = then_v.map_err(|e| format!("request {} failed: {e}", b58(&req)))?;
+    let (recorded, rest) = outcomes.split_at(n_records);
+    let refused = recorded.iter().filter(|r| r.starts_with("refused")).count();
+    let values: Vec<Value> = ans.values.iter().map(|v| v.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).into()).collect();
+    let alarms: Vec<u8> = arts.iter().map(|art| s.artifact_data(ctx, art).ok().and_then(|d| d.get(A::ALARM).copied()).unwrap_or(0)).collect();
+    let mut line = format!("request {} {} seat {}", b58(&req), ans.state_name, b58(&ans.seat));
+    if *who != Proving::Myself {
+        line.push_str(&format!(" prover {}", b58(&ans.submitter)));
     }
+    if !osv {
+        line.push_str(&format!("  recorded {}/{}", n_records - refused, arts.len()));
+    }
+    if let Some(a) = alarms.iter().find(|&&a| a != 0) {
+        line.push_str(&format!("  ALARM {}", alarm_name(*a)));
+    }
+    let with: serde_json::Map<String, Value> = names.iter().zip(rest).map(|(w, o)| ((*w).to_string(), Value::from(o.clone()))).collect();
+    let row = json!({
+        "line": line, "source": if osv { "osv" } else { "crates.io" },
+        "request": b58(&req), "seat": b58(&ans.seat), "prover": b58(&ans.submitter), "state": ans.state_name, "values": values,
+        "responses": ans.json()["responses"].clone(), "date_unix": ans.date_unix, "recorded": recorded, "alarms": alarms, "then": then_v,
+        "with_settlement": with, "session_s": ans.session_s,
+    });
+    if refused > 0 {
+        return Err(format!("request {} {} but {refused} of its records were refused: {}", b58(&req), ans.state_name, recorded.join("; ")));
+    }
+    Ok(row)
 }
 
 /// `sentry keep`: every listed version, every round, of the seat named or of seats the sentry
-/// accepts, chosen afresh for each reading.
+/// accepts, chosen afresh for each session; the versions read in batches of as many as one
+/// session's buffer holds ([`checksum_batch`], sized by the registry's probe).
 struct ListKeeper<'a> {
     ctx: &'a Ctx,
     sentry: Sentry,
@@ -704,28 +865,41 @@ struct ListKeeper<'a> {
 }
 
 impl Keeper for ListKeeper<'_> {
-    type Entry = (String, String);
+    type Entry = Vec<(String, String)>;
     /// A registry's versions change rarely: an hour between rounds unless told otherwise.
     const EVERY_S: u64 = 3_600;
-    /// crates.io asks API clients for at most one request a second.
+    /// crates.io asks API clients for at most one request a second: a batch sends its own one a
+    /// second, and the next batch starts a second after it ends.
     const ENTRY_GAP: Duration = Duration::from_secs(1);
 
-    fn wanted(&mut self, _: &Out) -> Res<Vec<(String, String)>> {
-        Ok(self.list.clone())
+    fn wanted(&mut self, out: &Out) -> Res<Vec<Vec<(String, String)>>> {
+        let Some(first) = self.list.first() else { return Ok(Vec::new()) };
+        let n = self.sentry.batch_size(self.ctx, first, out)?;
+        Ok(self.list.chunks(n).map(<[_]>::to_vec).collect())
     }
 
-    fn label(&self, (k, v): &(String, String)) -> String {
-        format!("{k} {v}")
+    fn label(&self, names: &Vec<(String, String)>) -> String {
+        batch_label(names)
     }
 
-    fn work(&mut self, (k, v): (String, String), out: &Out) -> Res<Value> {
+    fn work(&mut self, names: Vec<(String, String)>, out: &Out) -> Res<Value> {
         let seats = match self.seat {
             Some(s) => vec![s],
             None => self.sentry.seats_to_ask(self.ctx, None, &[])?,
         };
         let l = self.sentry.lists().flat();
-        let who = crate::sentry::proving(&self.ctx.keypair()?.address(), &[l.accept()])?;
-        read_one(self.ctx, &self.sentry, &k, &v, &seats, who, &mut |_, _, _| Ok(Value::Null), out)
+        let who = crate::sentry::proving(&self.ctx.keypair()?.address(), &[l.accept()], &|p: &Address| crate::sentry::last_commit_slot(self.ctx, p))?;
+        read_checksums(self.ctx, &self.sentry, &names, &seats, &who, &mut nothing, out)
+    }
+}
+
+/// A batch's name in a keeper's row: `itoa 1.0.19` for one, `itoa 1.0.19 and 20 more` for more.
+#[must_use]
+pub fn batch_label(names: &[(String, String)]) -> String {
+    match names {
+        [] => String::new(),
+        [(k, v)] => format!("{k} {v}"),
+        [(k, v), rest @ ..] => format!("{k} {v} and {} more", rest.len()),
     }
 }
 
@@ -767,15 +941,15 @@ pub fn print_lists(l: &Lists, out: &mut Out) {
     out.set("provers", provers);
 }
 
-fn print_sentry(at: &Address, d: &[u8], out: &mut Out) {
-    let name = String::from_utf8_lossy(&d[S::NAME..S::NAME + usize::from(d[S::NAME_LEN])]).into_owned();
-    let source = if d[S::SOURCE] == reg::SOURCE_OSV { "osv" } else { "crates.io" };
-    let keys: Vec<String> = (0..usize::from(d[S::N_KEYS])).map(|i| hex(&d[S::SPKIS + 32 * i..S::SPKIS + 32 * i + 32])).collect();
-    let max_age = u32::from_le_bytes(d[S::MAX_AGE..S::MAX_AGE + 4].try_into().expect("4"));
-    let admin: Address = d[S::ADMIN..S::ADMIN + 32].try_into().expect("32");
+fn print_sentry(at: &Address, v: &reg::SentryView<'_>, out: &mut Out) {
+    let name = String::from_utf8_lossy(v.name()).into_owned();
+    let source = if v.source() == reg::SOURCE_OSV { "osv" } else { "crates.io" };
+    let keys: Vec<String> = v.spkis().chunks_exact(32).map(hex).collect();
+    let max_age = v.max_age();
+    let admin = v.admin();
     out.line(format!("sentry {} reads {name} ({source}), admin {}", b58(at), b58(&admin)));
     out.line(format!("  server keys spki-sha256 {}", keys.join(", ")));
-    print_lists(&reg::accept_of(d).map(|a| Lists::of(&a)).unwrap_or_default(), out);
+    print_lists(&Lists::of(&v.accept()), out);
     out.line(format!("  readings at most {max_age} s old when recorded"));
     out.set("kind", "sentry");
     out.set("sentry", b58(at));
@@ -830,9 +1004,8 @@ fn served(r: &reg::Reading) -> String {
 
 /// Print the account at `address` if it is one of the sentry program's (by its magic); false if not.
 pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Res<bool> {
-    let magic = data.get(..8).unwrap_or_default();
-    if magic == S::MAGIC && data.len() == S::LEN {
-        print_sentry(address, data, out);
+    if let Some(v) = reg::SentryView::new(data) {
+        print_sentry(address, &v, out);
     } else if is_artifact(data) {
         print_artifact(address, data, out);
     } else {
@@ -845,6 +1018,18 @@ pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Re
 mod tests {
     /// The batch request the keeper sends (the CLI's request of the body) has the template the
     /// lockfile program rebuilds from the entries: a request the program would refuse is never made.
+    /// A checksum batch holds as many version documents as the largest response limit does, at
+    /// most 32: 21 at the 3,028 bytes measured, so Squads v3's 163 crates.io entries are eight
+    /// sessions (and its advisories one OSV batch), against 164 sessions read one by one.
+    #[test]
+    fn a_checksum_batch_fills_the_largest_buffer() {
+        assert_eq!(super::checksum_batch(super::VERSION_RESPONSE), 21);
+        assert_eq!(super::checksum_batch(1), 32);
+        assert_eq!(super::checksum_batch(70_000), 1, "a response larger than the buffer is read alone");
+        assert_eq!(163usize.div_ceil(super::checksum_batch(super::VERSION_RESPONSE)) + 1, 9);
+        assert_eq!(super::batch_label(&[("a".into(), "1".into()), ("b".into(), "2".into())]), "a 1 and 1 more");
+    }
+
     #[test]
     fn the_keepers_batch_request_has_the_programs_template() {
         let names: Vec<(String, String)> =

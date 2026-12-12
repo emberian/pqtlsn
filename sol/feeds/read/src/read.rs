@@ -3,7 +3,8 @@
 //! without its date.
 //!
 //! What they trust: the account bytes they are handed (on-chain the runtime's; off-chain obtain
-//! them through `pqtlsn-feeds-fetch`, which reads the endpoints its caller names and refuses any disagreement among them),
+//! them through `pqtlsn-feeds-fetch`, which reads the endpoints its caller names that answer and
+//! refuses a disagreement among those),
 //! the reader's own pins, the base program's code and the feeds program's immutability.
 
 use crate::layout::{latest as la, signed as sg};
@@ -29,8 +30,8 @@ pub struct Pins<'a> {
     pub topics: &'a [[u8; 32]],
     /// Whose readings the reader takes (`pqtlsn_sol_wire::accept`): seats by address (one per
     /// operator it believes independent: nothing on-chain can tell two operators apart), or any
-    /// attested seat whose record names a listed measurement over the floors (each counts as
-    /// itself: one image, any number of machines); provers by key, or anyone. A Latest keeps its
+    /// attested seat of a listed image on a listed platform over the floors (each machine counts
+    /// once: one image, any number of machines); provers by key, or anyone. A Latest keeps its
     /// newest reading's prover and its seat's appraisal, so these apply to it as to a reading.
     pub accept: Accept<'a>,
     /// `(topic, spki_sha256)` pairs the reader accepts: the default.
@@ -45,7 +46,8 @@ pub struct Pins<'a> {
     pub k: u8,
     /// `now − date_unix` must not exceed this.
     pub max_age_s: u64,
-    /// Across several topics, count one reading per seat (its newest).
+    /// Across several topics, count one reading per seat (its newest), an attested seat by its
+    /// machine. Within one topic, a machine is always one reading.
     pub distinct_seats: bool,
 }
 
@@ -99,7 +101,9 @@ pub enum Refusal {
 
 #[derive(Clone, Copy)]
 struct Fresh<'a> {
+    topic: [u8; 32],
     seat: [u8; 32],
+    machine: [u8; 32],
     kind: u8,
     value: &'a [u8],
     date: u64,
@@ -107,7 +111,7 @@ struct Fresh<'a> {
 
 /// Steps 1 to 5 of §4 for every account, then the acceptance, freshness and key rules: the fresh
 /// readings. A Latest of a seat or prover the pins do not take is not counted (a reader that takes
-/// seats by measurement may be handed every Latest of its topics).
+/// seats by image may be handed every Latest of its topics).
 fn fresh<'a, P: Pda>(
     pda: &P,
     pins: &Pins<'_>,
@@ -139,9 +143,11 @@ fn fresh<'a, P: Pda>(
             return Err(Refusal::Duplicate);
         }
         let submitter: [u8; 32] = arr(d, la::SUBMITTER).ok_or(Refusal::Magic)?;
-        if pins.accept.answer(&seat, &submitter, Appraisal::kept(d.get(la::APPRAISAL..).ok_or(Refusal::Magic)?).as_ref()).is_err() {
+        // What the pins count this seat as: its address if listed, its machine if taken by image
+        // (every seat identity of one TDX host shares it).
+        let Ok(machine) = pins.accept.answer(&seat, &submitter, Appraisal::kept(d.get(la::APPRAISAL..).ok_or(Refusal::Magic)?).as_ref()) else {
             continue;
-        }
+        };
         let date = u64_at(d, la::DATE).ok_or(Refusal::Magic)?;
         let age = i128::from(now) - i128::from(date);
         if age > i128::from(pins.max_age_s) || -age > i128::from(FUTURE_S) {
@@ -169,14 +175,14 @@ fn fresh<'a, P: Pda>(
             continue;
         }
         let len = usize::from(d[la::VALUE_LEN]).min(MAX_VALUE);
-        let r = Fresh { seat, kind: d[la::KIND], value: &d[la::VALUE..la::VALUE + len], date };
-        if pins.distinct_seats {
-            if let Some(slot) = out[..n].iter_mut().flatten().find(|f| f.seat == seat) {
-                if r.date > slot.date {
-                    *slot = r;
-                }
-                continue;
+        let r = Fresh { topic, seat, machine, kind: d[la::KIND], value: &d[la::VALUE..la::VALUE + len], date };
+        // One reading per machine (its newest): of each topic, or with `distinct_seats` of all of
+        // them. Seat identities of one TDX host are one machine, not several readings.
+        if let Some(kept) = out[..n].iter_mut().flatten().find(|f| f.machine == machine && (pins.distinct_seats || f.topic == topic)) {
+            if r.date > kept.date {
+                *kept = r;
             }
+            continue;
         }
         out[n] = Some(r);
         n += 1;
@@ -411,6 +417,7 @@ mod tests {
     };
     const KEYS: [([u8; 32], [u8; 32]); 1] = [(TOPIC, KEY)];
     const IMAGE: [u8; 32] = [0x6d; 32];
+    const PLATFORM: [u8; 32] = [0x7d; 32];
 
     fn pins(k: u8) -> Pins<'static> {
         Pins {
@@ -418,7 +425,8 @@ mod tests {
             topics: &[TOPIC],
             accept: Accept {
                 seats: &SEATS,
-                measurements: &[],
+                images: &[],
+                platforms: &[],
                 floors: pqtlsn_sol_wire::accept::Floors { max_status: 0, min_tcb_eval: 0, min_tcb_date: 0 },
                 provers: &[],
             },
@@ -468,21 +476,22 @@ mod tests {
         assert!(run(&[l(1, b"7", NOW + 60)], &p, |a| agree(&FakePda, &p, a, NOW)).is_ok());
     }
 
-    /// A reader that takes seats by measurement counts two attested seats it never listed, each as
-    /// itself, at k = 2; one under another measurement, or below the floors, or proved by a prover
-    /// the pins do not list, is not counted.
+    /// A reader that takes seats by image and platform counts two attested seats it never listed,
+    /// each as its machine, at k = 2; one of another image, on another platform, below the floors,
+    /// or proved by a prover the pins do not list, is not counted.
     #[test]
-    fn a_reader_counts_attested_seats_by_measurement_each_as_itself() {
+    fn a_reader_counts_attested_seats_by_image_and_platform_each_as_its_machine() {
         let floors = pqtlsn_sol_wire::accept::Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 0 };
         let m = [IMAGE];
-        let p = Pins { accept: Accept { seats: &[], measurements: m.as_flattened(), floors, provers: &[] }, ..pins(2) };
-        let good = Appraisal { measurement: IMAGE, tcb_date: 0, tcb_eval: 17, status: 0 };
-        let attested = |seat: u8, a: Appraisal| L { appraisal: Some(a), ..l(seat, b"7", NOW - 10) };
+        let p = Pins { accept: Accept { seats: &[], images: m.as_flattened(), platforms: &PLATFORM, floors, provers: &[] }, ..pins(2) };
+        let good = Appraisal { image: IMAGE, platform: PLATFORM, tcb_date: 0, tcb_eval: 17, status: 0, ppid_hash: [0; 32] };
+        // Each attested seat on a platform of its own.
+        let attested = |seat: u8, a: Appraisal| L { appraisal: Some(Appraisal { ppid_hash: [seat; 32], ..a }), ..l(seat, b"7", NOW - 10) };
         let two = [attested(20, good), attested(21, good)];
         let a = run(&two, &p, |a| agree(&FakePda, &p, a, NOW)).unwrap();
         assert_eq!((a.value, a.count), (&b"7"[..], 2), "two attested seats nobody listed, each counted");
         for (why, other) in
-            [("another measurement", Appraisal { measurement: [0x6e; 32], ..good }), ("below the floors", Appraisal { tcb_eval: 16, ..good })]
+            [("another image", Appraisal { image: [0x6e; 32], ..good }), ("another platform", Appraisal { platform: [0x7e; 32], ..good }), ("below the floors", Appraisal { tcb_eval: 16, ..good })]
         {
             let ls = [attested(20, good), attested(21, other)];
             assert_eq!(run(&ls, &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew), "{why}");
@@ -495,6 +504,25 @@ mod tests {
         assert!(run(&two, &pp, |a| agree(&FakePda, &pp, a, NOW)).is_ok());
         let ls = [attested(20, good), L { prover: [0x51; 32], ..attested(21, good) }];
         assert_eq!(run(&ls, &pp, |a| agree(&FakePda, &pp, a, NOW)), Err(Refusal::TooFew), "another prover");
+    }
+
+    /// Two seat identities of one TDX host (one platform, one machine) are one reading: they never
+    /// make k = 2 alone, and the newer of the two is the one counted.
+    #[test]
+    fn two_seats_of_one_machine_are_one_reading() {
+        let floors = pqtlsn_sol_wire::accept::Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 0 };
+        let m = [IMAGE];
+        let p = Pins { accept: Accept { seats: &[], images: m.as_flattened(), platforms: &PLATFORM, floors, provers: &[] }, ..pins(2) };
+        let good = Appraisal { image: IMAGE, platform: PLATFORM, tcb_date: 0, tcb_eval: 17, status: 0, ppid_hash: [0; 32] };
+        let on = |seat: u8, machine: u8, date: i64, v: &'static [u8]| L { appraisal: Some(Appraisal { ppid_hash: [machine; 32], ..good }), ..l(seat, v, date) };
+        let one_host = [on(20, 0xaa, NOW - 10, b"7"), on(21, 0xaa, NOW - 5, b"7")];
+        assert_eq!(run(&one_host, &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew));
+        assert_eq!(run(&one_host, &p, |a| fresh_count(&FakePda, &p, a, NOW)), Ok(1));
+        let p1 = Pins { k: 1, ..p };
+        let newer = [on(20, 0xaa, NOW - 10, b"7"), on(21, 0xaa, NOW - 5, b"8")];
+        assert_eq!(run(&newer, &p1, |a| agree(&FakePda, &p1, a, NOW)).map(|g| g.value), Ok(&b"8"[..]), "the machine's newest reading");
+        let two_hosts = [on(20, 0xaa, NOW - 10, b"7"), on(21, 0xbb, NOW - 5, b"7")];
+        assert_eq!(run(&two_hosts, &p, |a| agree(&FakePda, &p, a, NOW)).map(|g| g.count), Ok(2));
     }
 
     #[test]

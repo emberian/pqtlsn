@@ -16,6 +16,8 @@ export const COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111";
 const ATA_LEN = 170;
 /** The most bytes a transaction may have on the wire. */
 export const TX_MAX = 1232;
+/** The most compute units a transaction may ask for (`soltx::CU_MAX`). */
+export const CU_MAX = 1400000;
 
 /** An instruction's account: `k` an address (base58 or bytes). */
 export const meta = (k, signer, writable) => ({ key: key(k), signer, writable });
@@ -245,6 +247,38 @@ export async function walletSigner(w, chain) {
  * associated-account creations and fees are counted here from the instructions themselves.
  * `rent(len)` is the rent of `len` bytes; `custom` marks programs the visitor entered.
  */
+/** `SetComputeUnitLimit(units)`. */
+export const unitLimitIx = (units) => ({ program: key(COMPUTE_BUDGET), keys: [], data: cat(Uint8Array.of(2), le(units, 4)) });
+/** Whether `ix` is a `SetComputeUnitLimit`. */
+const isUnitLimit = (ix) => b58encode(ix.program) === COMPUTE_BUDGET && ix.data[0] === 2;
+/** The micro-lamports per compute unit `ixs` offer: their `SetComputeUnitPrice`, else 0. */
+function unitPrice(ixs) {
+  const ix = ixs.find((x) => b58encode(x.program) === COMPUTE_BUDGET && x.data[0] === 3 && x.data.length === 9);
+  return ix ? uint(ix.data, 1, 8) : 0n;
+}
+/** The compute units a transaction asks when its simulation used `units` (`soltx::cu_limit`): a
+ *  tenth more and 1,000 besides, at most `CU_MAX`. */
+export const cuLimit = (units) => Math.min(CU_MAX, units + Math.floor(units / 10) + 1000);
+/** `ixs` with their `SetComputeUnitLimit` (first, replacing any) asking `units`. */
+export const withUnitLimit = (ixs, units) => [unitLimitIx(units), ...ixs.filter((x) => !isUnitLimit(x))];
+
+/**
+ * `ixs`, `payer` paying, asking the compute units their simulation uses and a margin (`cuLimit`):
+ * simulated at the endpoint's confirmed state under `CU_MAX`, signatures not checked. A
+ * simulation that refuses them is a SendError of outcome "failed" for transaction `index`, before
+ * anything is signed.
+ */
+export async function rightSized(url, payer, ixs, index = 0) {
+  const { message, signers } = legacyMessage(payer, withUnitLimit(ixs, CU_MAX), new Uint8Array(32));
+  const tx = transaction(message, signers.map(() => new Uint8Array(64)));
+  const { value } = await rpc(url, "simulateTransaction", [b64encode(tx), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }]);
+  if (value.err) {
+    const said = (value.logs || []).filter((l) => l.startsWith("Program log: ")).pop();
+    throw new SendError(`transaction ${index + 1} was refused in simulation: ${JSON.stringify(value.err)}${refusalWords(value.err)}${said ? ` (its log: ${said.slice(13)})` : ""}`, { sig: null, index, outcome: "failed" });
+  }
+  return withUnitLimit(ixs, cuLimit(Number(value.unitsConsumed)));
+}
+
 /** The priority fee, in lamports, of a transaction of `ixs`: its `SetComputeUnitPrice`
  *  (micro-lamports per compute unit) times its `SetComputeUnitLimit`, rounded up; without a limit,
  *  the runtime's default of 200,000 compute units per other instruction, at most 1,400,000. */
@@ -348,7 +382,11 @@ function simulatedErr(e) {
 
 /**
  * Sign and send several transactions (each a list of instructions, `signer` paying), the signer
- * asked once for all of them. `review(summary)` sees what they are first (`summarize` with
+ * asked once for all of them. A transaction that offers a priority fee (a `SetComputeUnitPrice`,
+ * paid on the compute units asked) asks the units its simulation uses and a margin (`rightSized`),
+ * simulated before anything is signed, so it does not depend on an earlier transaction of its
+ * group; one without a fee keeps the runtime's default limit, which costs nothing. `review(summary)`
+ * sees what they are first (`summarize` with
  * `scope`, which refuses a program it does not know) and resolves to go on; by default a wallet's
  * visitor reads it in a dialog (`confirmSigning`) and a key of the page's own signs without asking.
  * `extra[i]` are local keys that also sign transaction i, after the signer, and only the message
@@ -364,6 +402,7 @@ function simulatedErr(e) {
  */
 export async function sendAll(url, signer, txIxs, { scope, spend, review = null, tokens, extra = [], onSigned = () => {}, onConfirmed = () => {}, pollMs = 2000, mine } = {}) {
   if (!spend) throw new Error("a page states what its instructions take before it asks a wallet to sign (spend)");
+  txIxs = await Promise.all(txIxs.map((ixs, i) => (unitPrice(ixs) > 0n ? rightSized(url, signer.publicKey, ixs, i) : ixs)));
   const summary = await summarize(scope, signer.publicKey, txIxs, spend, rentFor(url), mine);
   await (review ? review(summary) : signer.kind === "wallet" ? confirmSigning(summary, { tokens }) : null);
   const { value } = await rpc(url, "getLatestBlockhash", [{ commitment: "confirmed" }]);

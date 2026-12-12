@@ -37,7 +37,7 @@ fn ix_json(ix: &Instruction) -> Value {
 
 /// The v1 transaction of SDK instructions, as `common::v1_tx` makes it of the client's.
 fn v1_sdk(ixs: &[Instruction], signers: &[&Keypair], bh: solana_message::Hash) -> solana_transaction::versioned::VersionedTransaction {
-    let msg = solana_message::v1::Message::try_compile_with_config(&signers[0].pubkey(), ixs, bh, common::v1_config()).unwrap();
+    let msg = solana_message::v1::Message::try_compile_with_config(&signers[0].pubkey(), ixs, bh, common::v1_config(pqtlsn_sol_seat::soltx::CU_MAX)).unwrap();
     solana_transaction::versioned::VersionedTransaction::try_new(solana_message::VersionedMessage::V1(msg), signers).unwrap()
 }
 
@@ -74,7 +74,7 @@ fn main() {
     let rd = binding::report_data(&HostSha, &program.to_bytes(), &genesis, &pk, &link, &slot_hash);
     let spec = test_pki::Spec { report_data: rd, ..test_pki::Spec::default() };
     let (quote, _) = test_pki::make(&spec);
-    let create = attest::SeatArg::Create { genesis, pk, expiry: 1_000_000 };
+    let create = attest::SeatArg::Create { genesis, pk, height: 16, expiry: 1_000_000 };
     let ix = Ix::new(program.to_bytes(), pqtlsn_sol_client::DREGG_MINT_MAINNET, [0; 32]);
     let (seat, register) =
         attest::register_seat(&ix, &owner.to_bytes(), &create, &quote, &link, b"seat.example:47910", slot, &pqtlsn_attest::TEST_ROOT_KEY).unwrap();

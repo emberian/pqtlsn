@@ -134,7 +134,7 @@ impl XorAnd {
     /// it or it grows past [`MAX_SET`], and each set is turned into a wire once.
     pub fn instantiate(&self, b: &mut Builder, x: &[Bit]) -> Vec<Bit> {
         assert_eq!(x.len(), self.inputs as usize);
-        let mut r = Replay::new(x);
+        let mut r = Replay::new(x, self.rows.len());
         for row in &self.rows {
             let av = r.form(b, &row.a, None);
             let bv = r.form(b, &row.b, None);
@@ -151,32 +151,130 @@ impl XorAnd {
 /// into one.
 pub const MAX_SET: usize = 4;
 
-/// A loaded wire during a replay: the XOR of `c` and the builder wires `ws` (sorted, distinct).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A loaded wire during a replay: the XOR of `c` and the builder wires `ws[..n]` (sorted,
+/// distinct). Held inline: a replay makes several of these per row, millions per session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Val {
     c: bool,
-    ws: Vec<u32>,
+    n: u8,
+    ws: [u32; MAX_SET],
 }
 
 impl Val {
+    const ZERO: Self = Self { c: false, n: 0, ws: [0; MAX_SET] };
+
     fn of_bit(bit: Bit) -> Self {
         match bit {
-            Bit::Const(c) => Self { c, ws: Vec::new() },
-            Bit::Wire(w) => Self { c: false, ws: vec![w] },
+            Bit::Const(c) => Self { c, ..Self::ZERO },
+            Bit::Wire(w) => Self::of_wires(false, &[w]),
         }
     }
+
+    /// `c` plus `ws` (sorted, distinct, at most [`MAX_SET`]).
+    fn of_wires(c: bool, ws: &[u32]) -> Self {
+        let mut v = Self { c, n: ws.len() as u8, ws: [0; MAX_SET] };
+        v.ws[..ws.len()].copy_from_slice(ws);
+        v
+    }
+
+    fn ws(&self) -> &[u32] {
+        &self.ws[..usize::from(self.n)]
+    }
+}
+
+/// The hasher of a replay's table of made XOR sets: a multiply-rotate mix of the set's words
+/// (keys are short lists of `u32`), seeded once per process so that no one can choose sets that
+/// collide offline, and finished by a full avalanche so that the table's low index bits depend
+/// on every word. SipHash, the standard map's, was a third of a replay's time.
+#[derive(Clone, Copy)]
+struct SetHashing(u64);
+
+impl Default for SetHashing {
+    fn default() -> Self {
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        Self(*SEED.get_or_init(|| std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0u8)))
+    }
+}
+
+impl std::hash::BuildHasher for SetHashing {
+    type Hasher = SetHasher;
+    fn build_hasher(&self) -> SetHasher {
+        SetHasher(self.0)
+    }
+}
+
+struct SetHasher(u64);
+
+impl SetHasher {
+    #[inline(always)]
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(23) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+impl std::hash::Hasher for SetHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut it = bytes.chunks_exact(8);
+        for c in &mut it {
+            self.add(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let r = it.remainder();
+        if !r.is_empty() {
+            let mut b = [0u8; 8];
+            b[..r.len()].copy_from_slice(r);
+            self.add(u64::from_le_bytes(b) ^ ((r.len() as u64) << 59));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        // MurmurHash3's fmix64.
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+}
+
+type Made = std::collections::HashMap<Vec<u32>, u32, SetHashing>;
+
+thread_local! {
+    /// The last replay's table of made sets, emptied: a session replays the same large circuits
+    /// dozens of times (SHA-512 compression makes 141 thousand sets), and a table kept at its
+    /// size neither rehashes while it grows nor touches fresh pages.
+    static SPARE: std::cell::RefCell<Option<Made>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The state of one replay: the loaded wires and the builder wires already made for XOR sets.
 struct Replay {
     w: Vec<Val>,
-    made: std::collections::HashMap<Vec<u32>, u32>,
+    made: Made,
     scratch: Vec<u32>,
+    set: Vec<u32>,
+}
+
+impl Drop for Replay {
+    fn drop(&mut self) {
+        let mut made = std::mem::take(&mut self.made);
+        made.clear();
+        SPARE.with(|s| *s.borrow_mut() = Some(made));
+    }
 }
 
 impl Replay {
-    fn new(x: &[Bit]) -> Self {
-        Self { w: x.iter().map(|b| Val::of_bit(*b)).collect(), made: std::collections::HashMap::new(), scratch: Vec::new() }
+    fn new(x: &[Bit], rows: usize) -> Self {
+        let mut w = Vec::with_capacity(x.len() + rows);
+        w.extend(x.iter().map(|b| Val::of_bit(*b)));
+        let made = SPARE.with(|s| s.borrow_mut().take()).unwrap_or_default();
+        Self { w, made, scratch: Vec::new(), set: Vec::new() }
     }
 
     /// `l` evaluated on the loaded wires, XORed with `extra`.
@@ -186,30 +284,27 @@ impl Replay {
         for i in &l.ws {
             let v = &self.w[*i as usize];
             c ^= v.c;
-            self.scratch.extend_from_slice(&v.ws);
+            self.scratch.extend_from_slice(v.ws());
         }
         if let Some(e) = extra {
             c ^= e.c;
-            self.scratch.extend_from_slice(&e.ws);
+            self.scratch.extend_from_slice(e.ws());
         }
         self.scratch.sort_unstable();
-        let mut ws = Vec::new();
+        let mut set = std::mem::take(&mut self.set);
+        set.clear();
         let mut i = 0;
         while i < self.scratch.len() {
             if i + 1 < self.scratch.len() && self.scratch[i] == self.scratch[i + 1] {
                 i += 2;
             } else {
-                ws.push(self.scratch[i]);
+                set.push(self.scratch[i]);
                 i += 1;
             }
         }
-        let v = Val { c, ws };
-        if v.ws.len() > MAX_SET {
-            let bit = self.wire_of(b, &v.ws);
-            Val { c: v.c, ws: vec![bit] }
-        } else {
-            v
-        }
+        let v = if set.len() > MAX_SET { Val::of_wires(c, &[self.wire_of(b, &set)]) } else { Val::of_wires(c, &set) };
+        self.set = set;
+        v
     }
 
     /// One builder wire for the XOR of `ws` (at least one wire), made once per set.
@@ -230,10 +325,10 @@ impl Replay {
     }
 
     fn bit(&mut self, b: &mut Builder, v: &Val) -> Bit {
-        if v.ws.is_empty() {
+        if v.n == 0 {
             return Bit::Const(v.c);
         }
-        let w = Bit::Wire(self.wire_of(b, &v.ws));
+        let w = Bit::Wire(self.wire_of(b, v.ws()));
         if v.c {
             b.not(w)
         } else {
@@ -242,14 +337,14 @@ impl Replay {
     }
 
     fn and(&mut self, b: &mut Builder, x: &Val, y: &Val) -> Val {
-        match (x.ws.is_empty(), y.ws.is_empty()) {
-            (true, _) => return if x.c { y.clone() } else { Val::of_bit(Bit::ZERO) },
-            (_, true) => return if y.c { x.clone() } else { Val::of_bit(Bit::ZERO) },
+        match (x.n == 0, y.n == 0) {
+            (true, _) => return if x.c { *y } else { Val::ZERO },
+            (_, true) => return if y.c { *x } else { Val::ZERO },
             _ => {}
         }
-        if x.ws == y.ws {
+        if x.ws() == y.ws() {
             // v & v = v, v & !v = 0.
-            return if x.c == y.c { x.clone() } else { Val::of_bit(Bit::ZERO) };
+            return if x.c == y.c { *x } else { Val::ZERO };
         }
         let (xb, yb) = (self.bit(b, x), self.bit(b, y));
         Val::of_bit(b.and(xb, yb))
@@ -326,6 +421,10 @@ pub enum Artifact {
     /// A checked record's outputs: `pass = ok ∧ mac`, `pass · last`, `pass · alert`. Theorem
     /// `PqTlsn.Circuit.RespCheck.respGate_eval`. 25 rows.
     RespGate,
+    /// A checked record of six inner-plaintext bytes: `pass ∧` they are one server `KeyUpdate`
+    /// (`18 00 00 01 b 16`, `b ∈ {0, 1}`); `pass` at input 0, byte `j` at `1 + 8 j`. Theorem
+    /// `PqTlsn.Circuit.RespCheck.respKeyUpdate_eval`. 47 rows.
+    RespKeyUpdate,
     /// `X = Y` on 130 bits (`x` at 0, `y` at 130), one output. Theorem
     /// `PqTlsn.Circuit.RequestTag.eq_circuit_eval`. 130 AND.
     EqP1305,
@@ -365,7 +464,7 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -384,6 +483,7 @@ impl Artifact {
         Self::RespFold,
         Self::RespMac,
         Self::RespGate,
+        Self::RespKeyUpdate,
         Self::EqP1305,
         Self::And2,
         Self::Gate128,
@@ -430,6 +530,7 @@ impl Artifact {
             Self::RespFold => "resp_fold",
             Self::RespMac => "resp_mac",
             Self::RespGate => "resp_gate",
+            Self::RespKeyUpdate => "resp_key_update",
             Self::EqP1305 => "eq_p1305",
             Self::And2 => "and2",
             Self::Gate128 => "gate_128",
@@ -465,6 +566,7 @@ impl Artifact {
             Self::RespFold => include_str!("../artifacts/resp_fold.xorand"),
             Self::RespMac => include_str!("../artifacts/resp_mac.xorand"),
             Self::RespGate => include_str!("../artifacts/resp_gate.xorand"),
+            Self::RespKeyUpdate => include_str!("../artifacts/resp_key_update.xorand"),
             Self::EqP1305 => include_str!("../artifacts/eq_p1305.xorand"),
             Self::And2 => include_str!("../artifacts/and2.xorand"),
             Self::Gate128 => include_str!("../artifacts/gate_128.xorand"),
@@ -552,7 +654,7 @@ impl Prog {
     /// Replay the calls in `b` on the input bits `x` and return the outputs.
     pub fn instantiate(&self, b: &mut Builder, x: &[Bit]) -> Vec<Bit> {
         assert_eq!(x.len(), self.inputs as usize);
-        let mut r = Replay::new(x);
+        let mut r = Replay::new(x, self.calls.iter().map(|(a, _)| a.circuit().outputs.len()).sum());
         for (a, ins) in &self.calls {
             let xin: Vec<Bit> = ins.iter().map(|l| r.output(b, l)).collect();
             let out = a.circuit().instantiate(b, &xin);
@@ -674,6 +776,14 @@ pub enum Program {
     PadCommitH32,
     /// As [`Program::PadCommitH32`] with a 48-byte pad.
     PadCommitH48,
+    /// The masked-secret commitment of a sealed release: input the one seat's release
+    /// `M = SATS_0 ⊕ P` (32 bytes, the output wires of [`Program::ReleaseMaskedH32`]); output
+    /// `Keccak-256("pqtlsn/masked" ‖ M)` ([`pqtlsn_wire::digest::masked_commitment`]), which the
+    /// Solana program checks the seat's release against when the prover never posts `P`. Theorem
+    /// `PqTlsn.Circuit.Release.maskedCommit_eval`.
+    MaskedCommitH32,
+    /// As [`Program::MaskedCommitH32`] for SHA-384 suites (a 48-byte `M`).
+    MaskedCommitH48,
     /// Whether two SHA-256 transcript hashes differ: inputs `X ‖ Y` (32 bytes each); one output,
     /// set exactly when `X ≠ Y` (the OR of `X ⊕ Y`, 255 AND gates). Theorem
     /// `PqTlsn.Circuit.Agree.differ_eval`.
@@ -697,7 +807,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::HandshakeN2K6,
         Self::HandshakeN3K6,
         Self::HandshakeN4K7,
@@ -730,6 +840,8 @@ impl Program {
         Self::ReleaseMaskedH48,
         Self::PadCommitH32,
         Self::PadCommitH48,
+        Self::MaskedCommitH32,
+        Self::MaskedCommitH48,
         Self::TranscriptDifferH32,
         Self::TranscriptDifferH48,
         Self::ReqTagN2,
@@ -822,6 +934,8 @@ impl Program {
             Self::ReleaseMaskedH48 => "release_masked_h48",
             Self::PadCommitH32 => "pad_commit_h32",
             Self::PadCommitH48 => "pad_commit_h48",
+            Self::MaskedCommitH32 => "masked_commit_h32",
+            Self::MaskedCommitH48 => "masked_commit_h48",
             Self::TranscriptDifferH32 => "transcript_differ_h32",
             Self::TranscriptDifferH48 => "transcript_differ_h48",
             Self::ReqTagN2 => "req_tag_n2",
@@ -866,6 +980,8 @@ impl Program {
             Self::ReleaseMaskedH48 => include_str!("../artifacts/release_masked_h48.prog"),
             Self::PadCommitH32 => include_str!("../artifacts/pad_commit_h32.prog"),
             Self::PadCommitH48 => include_str!("../artifacts/pad_commit_h48.prog"),
+            Self::MaskedCommitH32 => include_str!("../artifacts/masked_commit_h32.prog"),
+            Self::MaskedCommitH48 => include_str!("../artifacts/masked_commit_h48.prog"),
             Self::TranscriptDifferH32 => include_str!("../artifacts/transcript_differ_h32.prog"),
             Self::TranscriptDifferH48 => include_str!("../artifacts/transcript_differ_h48.prog"),
             Self::ReqTagN2 => include_str!("../artifacts/req_tag_n2.prog"),
@@ -1424,8 +1540,8 @@ mod tests {
     }
 
     /// The release programs against [`crate::shamir::share_with_coeffs`] (zero coefficients above
-    /// the threshold), the one-seat release against `SATS_0 xor pad`, and the pad commitment
-    /// against Keccak-256, with a negative control each.
+    /// the threshold), the one-seat release against `SATS_0 xor pad`, and the pad and masked-secret
+    /// commitments against Keccak-256, with a negative control each.
     #[test]
     fn release_programs_match_shamir_and_keccak() {
         use crate::circuit::bytes_to_bits;
@@ -1458,6 +1574,11 @@ mod tests {
             let got = bits_to_bytes(&masked.prog().eval(&x));
             assert_eq!(got, s.iter().zip(&p).map(|(a, b)| a ^ b).collect::<Vec<u8>>(), "{}", masked.name());
             assert_ne!(got, s);
+            // The sealed release's commitment, on those output bits.
+            let mc = if hl == 32 { Program::MaskedCommitH32 } else { Program::MaskedCommitH48 };
+            let c = bits_to_bytes(&mc.prog().eval(&bytes_to_bits(&got)));
+            assert_eq!(c, pqtlsn_crypto::keccak::keccak256_parts(&[b"pqtlsn/masked", &got]).to_vec(), "{}", mc.name());
+            assert_ne!(c, pqtlsn_crypto::keccak::keccak256_parts(&[b"pqtlsn/masked", &s]).to_vec());
             let (p, salt) = (prg.bytes(hl), prg.bytes(32));
             let mut x = bytes_to_bits(&p);
             x.extend(bytes_to_bits(&salt));

@@ -107,6 +107,19 @@ axis! {
         Relayed = 0 => "relayed",
         /// After an application fixed the response (`pqtlsn_mpc::release::DeferredSeat`).
         Deferred = 1 => "deferred",
+        /// As [`Release::Deferred`], with the seat's masked secret committed in the computation
+        /// (`crate::digest::masked_commitment`) in the pad commitment's place: the prover never
+        /// posts its pad, and the response is readable only by whoever it gives the pad to.
+        Sealed = 2 => "sealed",
+    }
+}
+
+impl Release {
+    /// Whether the seat releases after an application fixed the response: one seat, the
+    /// application's release order ([`Release::Deferred`] and [`Release::Sealed`]).
+    #[must_use]
+    pub const fn deferred(self) -> bool {
+        matches!(self, Self::Deferred | Self::Sealed)
     }
 }
 
@@ -249,6 +262,7 @@ impl Session {
                     release: match s.release {
                         R::Relayed { .. } => Release::Relayed,
                         R::Deferred { .. } => Release::Deferred,
+                        R::Sealed { .. } => Release::Sealed,
                     },
                     check,
                     bind: BindAt::Hello,
@@ -362,7 +376,7 @@ pub const fn session(s: &Session) -> Result<(), Rule> {
             return Err(Rule::ResumptionOffPath);
         }
     }
-    let deferred = matches!(s.release, Release::Deferred);
+    let deferred = s.release.deferred();
     if deferred {
         if !two {
             return Err(Rule::DeferredOneSeat);
@@ -501,21 +515,23 @@ mod tests {
     /// The accepted sessions, counted: a change to the table shows here.
     #[test]
     fn the_accepted_sessions_are_counted() {
-        assert_eq!(Session::COUNT, 6480);
+        assert_eq!(Session::COUNT, 9720);
         let ok = |f: &dyn Fn(&Session) -> bool| Session::all().filter(|s| session(s).is_ok() && f(s)).count();
         // Resumption: one seat, ChaCha20, joint, the prover's connection, relayed, unchecked, at
         // the hello: the three groups.
         assert_eq!(ok(&|s| s.engine == Engine::Resumption), 3);
         // Deferred: one seat, the authenticated or asymmetric engine, the prover's connection, a
         // joint request or a prover-held tail.
-        assert!(Session::all().filter(|s| s.release == Release::Deferred && session(s).is_ok()).all(|s| s.parties == Parties::TwoParty
+        assert!(Session::all().filter(|s| s.release.deferred() && session(s).is_ok()).all(|s| s.parties == Parties::TwoParty
             && s.binding == Binding::Prover
             && matches!(s.engine, Engine::Authenticated | Engine::Asymmetric)
             && matches!(s.split, Split::Joint | Split::ProverTail | Split::ProverTailAsk)));
         // A check runs only deferred, over ChaCha20.
         assert!(Session::all()
             .filter(|s| s.check != Check::Off && session(s).is_ok())
-            .all(|s| s.release == Release::Deferred && s.suite == Suite::ChaCha20Poly1305Sha256));
+            .all(|s| s.release.deferred() && s.suite == Suite::ChaCha20Poly1305Sha256));
+        // Sealed release takes exactly the sessions deferred release takes.
+        assert_eq!(ok(&|s| s.release == Release::Sealed), ok(&|s| s.release == Release::Deferred));
     }
 
     /// A resumed session is the statement's kind 3, and every resumed session the table accepts
@@ -550,7 +566,11 @@ mod tests {
                     seats,
                     threshold,
                     transcript_id: z,
-                    release: if s.release == Release::Deferred { R::Deferred { pad_commit: z } } else { R::Relayed { resp_commit: z } },
+                    release: match s.release {
+                        Release::Relayed => R::Relayed { resp_commit: z },
+                        Release::Deferred => R::Deferred { pad_commit: z },
+                        Release::Sealed => R::Sealed { masked_commit: z },
+                    },
                 })
             };
             let st = Statement::from_bytes(&st.to_bytes()).expect("an accepted session's statement parses");

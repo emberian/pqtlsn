@@ -22,7 +22,7 @@ use crate::ctx::Ctx;
 use crate::net::Landed;
 use crate::out::{b58, Out};
 use crate::profile::Res;
-use pqtlsn_sol_seat::soltx::{Address, Keypair};
+use pqtlsn_sol_seat::soltx::{Address, Instruction, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
 use std::time::{Duration, Instant};
 
@@ -168,13 +168,6 @@ pub fn request(ctx: &Ctx, req: &Address) -> Res<Vec<u8>> {
     Ok(d)
 }
 
-/// The seat account `seat`'s owner, live or closed (a closed seat's tombstone keeps it: it is
-/// still paid for a release made before the close).
-pub fn seat_owner(ctx: &Ctx, seat: &Address) -> Res<Address> {
-    let d = ctx.chain.owned("seat", seat, &ctx.base())?;
-    pqtlsn_sol_wire::account::seat::owner(&d).ok_or_else(|| format!("seat {}: an account of the program, but not a seat, live or closed", b58(seat)))
-}
-
 /// Open the released response of `req` to its conclusion, as many `Open`s as it takes, `payer`
 /// paying; first waiting up to `wait` for the seat's release. A request somebody concluded
 /// meanwhile (the seat's release carries the first `Open`) needs none.
@@ -187,7 +180,7 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
         match d[rq::STATE] {
             rq::RELEASED => {
                 let budget = crate::open_budget(usize::from(d[rq::N_QUERIES]));
-                let l = ctx.chain.send("open", &[ix.open(payer.address(), *req, key_at(&d, rq::BUFFER), budget)], &[payer])?;
+                let l = ctx.chain.send("open", &[ix.open(payer.address(), *req, &d, key_at(&d, rq::BUFFER), budget)], &[payer])?;
                 out.note(l.line());
                 landed.push(l);
             }
@@ -207,15 +200,248 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
     }
 }
 
+/// Compute units kept beside a request's last `Open` for what finishes it in the same transaction
+/// ([`open_finishing`]): the requester's `Settle`, `CloseBuffer` and `CloseRequest` (28,439-28,589
+/// measured together in LiteSVM), or the prover's `Settle` and `CloseBuffer`, with room.
+pub const FINISH_ROOM: u32 = 40_000;
+
+/// The bytes of a request of `n_queries` queries an `Open` opens beside [`FINISH_ROOM`], as
+/// `open_budget_after_release` beside the release's room.
+#[must_use]
+pub fn open_budget_beside_finish(n_queries: usize) -> u32 {
+    let n = n_queries.clamp(1, rq::MAX_QUERIES) as u32;
+    ((crate::OPEN_BUDGET * 89 - FINISH_ROOM) / (72 + 17 * n)) & !63
+}
+
+/// The `Open` budget the rest of the released request at `d` takes, its buffer's records being
+/// `records` (the buffer's bytes from `rq::BUFFER_RECORDS`): what is left of the record being
+/// opened, then for each record after it its ciphertext and the fixed cost per record
+/// (`sol/program`'s `OpenState::open` charges the same). `None` if the request's open state or the
+/// records do not read.
+#[must_use]
+pub fn work_left(d: &[u8], records: &[u8]) -> Option<u32> {
+    use pqtlsn_sol_program::open::{OpenState, RECORD_COST};
+    use pqtlsn_sol_program::tail;
+    let s = OpenState::read(d.get(tail::open(tail::n_queries(d)?)..)?)?;
+    let n_records = u32::from_le_bytes(d.get(rq::N_RECORDS..rq::N_RECORDS + 4)?.try_into().ok()?);
+    let (mut work, mut at, mut next) = (0usize, s.offset as usize, s.records);
+    if s.record_end != 0 {
+        work = (s.record_end.checked_sub(s.offset)?) as usize;
+        at = s.record_end as usize + 16;
+        next += 1;
+    }
+    for _ in next..n_records {
+        let header = records.get(at..at + 5)?;
+        let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+        work += RECORD_COST + len.checked_sub(16)?;
+        at += 5 + len;
+    }
+    u32::try_from(work).ok()
+}
+
+/// Whose finish rides with a request's last `Open` ([`open_finishing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// The requester's: `Settle`, `CloseBuffer` and `CloseRequest`, the request gone after.
+    Requester,
+    /// The committing prover's: `Settle` and `CloseBuffer` of its own buffer.
+    Prover,
+}
+
+/// What [`open_finishing`] did.
+pub struct Opened {
+    pub landed: Vec<Landed>,
+    /// The request's bytes as its conclusion left them: read from the chain, or, when the
+    /// requester's last transaction closed it, from a simulation of that transaction's `Open` (its
+    /// conclusion slot taken from the landing, the rest the same bytes an `Open` concludes with).
+    pub concluded: Vec<u8>,
+    /// The request's results account's bytes as the conclusion left them (a list of more than one
+    /// request; empty otherwise), read as `concluded` is.
+    pub results: Vec<u8>,
+    /// Whether the finish landed with the last `Open` (settled, and for the requester closed).
+    pub finished: bool,
+}
+
+impl Opened {
+    /// What concluded `req`, as the chain holds it now: the request and its results account.
+    pub fn read(ctx: &Ctx, req: &Address, landed: Vec<Landed>) -> Res<Self> {
+        let concluded = request(ctx, req)?;
+        let results = results(ctx, req, &concluded)?;
+        Ok(Self { landed, concluded, results, finished: false })
+    }
+}
+
+/// The results account of the request `req` whose account bytes are `d`, as the chain holds it
+/// (empty for a request of one request, or one closed).
+pub fn results(ctx: &Ctx, req: &Address, d: &[u8]) -> Res<Vec<u8>> {
+    let ix = ctx.ix()?;
+    match ix.results_of(req, d) {
+        Some(at) => Ok(ctx.chain.account(&at)?.filter(|a| a.owner == ctx.base()).map(|a| a.data).unwrap_or_default()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Open the released response of `req` to its conclusion as [`open`] does, `payer` paying, and
+/// send `finish` with its last `Open` when they fit one transaction: when the rest of the records
+/// fits the budget beside [`FINISH_ROOM`] ([`work_left`], from the request and its buffer as read
+/// before anything is sent) and the finish creates no DREGG account, the last transaction carries
+/// the `Open` and the finish (one transaction fewer). A larger rest is opened by full `Open`s until
+/// it fits. Somebody else's `Open` that lands first refuses the whole transaction; the request is
+/// then read again and finished as it stands.
+pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish, wait: Duration, out: &Out) -> Res<Opened> {
+    let ix = ctx.ix()?;
+    let me = payer.address();
+    let start = Instant::now();
+    let mut landed = Vec::new();
+    loop {
+        let d = request(ctx, req)?;
+        match d[rq::STATE] {
+            rq::RELEASED => {}
+            s if concluded(s) => return Opened::read(ctx, req, landed),
+            rq::COMMITTED if start.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            _ => {
+                landed.extend(open(ctx, payer, req, Duration::ZERO, out)?);
+                return Opened::read(ctx, req, landed);
+            }
+        }
+        let n = usize::from(d[rq::N_QUERIES]);
+        let buffer = key_at(&d, rq::BUFFER);
+        let records = ctx.chain.owned("buffer", &buffer, &ctx.base())?;
+        let fits = records.get(rq::BUFFER_RECORDS..).and_then(|r| work_left(&d, r)).is_some_and(|w| w <= open_budget_beside_finish(n));
+        let (settle, requester_token) = settle_ixs(ctx, &me, req, &d, out)?;
+        let mine = match finish {
+            Finish::Requester => key_at(&d, rq::REQUESTER) == me,
+            Finish::Prover => key_at(&d, rq::SUBMITTER) == me,
+        };
+        if !(fits && mine && settle.len() == 1) {
+            let budget = crate::open_budget(n);
+            let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, budget)], &[payer])?;
+            out.note(l.line());
+            landed.push(l);
+            continue;
+        }
+        let last = ix.open(me, *req, &d, buffer, open_budget_beside_finish(n));
+        // The conclusion as the last `Open` leaves it (the requester's transaction closes the
+        // account and its results account, so they are read from a simulation first).
+        let watched: Vec<Address> = [*req].into_iter().chain(ix.results_of(req, &d)).collect();
+        let mut after = ctx.chain.simulate_after(std::slice::from_ref(&last), &[payer], &watched)?.into_iter();
+        let concluded_d = after.next().flatten().map(|a| a.data).filter(|c| concluded(c[rq::STATE]));
+        let results_d = after.next().flatten().map(|a| a.data).unwrap_or_default();
+        let Some(concluded_d) = concluded_d else {
+            // It does not conclude with this budget after all: a full `Open`, and look again.
+            let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, crate::open_budget(n))], &[payer])?;
+            out.note(l.line());
+            landed.push(l);
+            continue;
+        };
+        let mut ixs = vec![last];
+        ixs.extend(settle);
+        let what = match finish {
+            Finish::Requester => {
+                ixs.extend(ix.close_settled(me, *req, &concluded_d, requester_token).ok_or("not a request")?);
+                "open+settle+close"
+            }
+            Finish::Prover => {
+                ixs.push(ix.close_buffer(*req, me));
+                "open+settle+close_buffer"
+            }
+        };
+        match ctx.chain.send(what, &ixs, &[payer]) {
+            Ok(l) => {
+                out.note(l.line());
+                let mut concluded_d = concluded_d;
+                // The conclusion's slot is the landing's, not the simulation's.
+                if let (Some(slot), Some(at)) = (l.slot, concluded_d.get_mut(rq::RESULT_SLOT..rq::RESULT_SLOT + 8)) {
+                    at.copy_from_slice(&slot.to_le_bytes());
+                }
+                landed.push(l);
+                return Ok(if finish == Finish::Prover {
+                    Opened { finished: true, ..Opened::read(ctx, req, landed)? }
+                } else {
+                    Opened { landed, concluded: concluded_d, results: results_d, finished: true }
+                });
+            }
+            // Another `Open` (anyone may send one) landed first: as the request now stands.
+            Err(e) if request(ctx, req).is_ok_and(|now| now != d) => out.note(format!("request {}: {e}; reading it again", b58(req))),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Settle `req` with `payer` signing and paying (the program takes a settlement from anyone):
 /// the prover, the requester and the seat's owner each paid into their DREGG account. With
 /// `close_too`, `payer` must be the requester: its buffer and the request close in the same
-/// transaction. A request settled already is only closed (with `close_too`).
+/// transaction. A request settled already is only closed (with `close_too`), and so is one another
+/// party settled between this reading and the landing (the prover settles at once too): the
+/// settling transaction then fails, and the close alone follows it.
 pub fn settle_as(ctx: &Ctx, payer: &Keypair, req: &Address, close_too: bool, out: &Out) -> Res<Vec<Landed>> {
+    settle_as_read(ctx, payer, req, &request(ctx, req)?, close_too, out)
+}
+
+/// [`settle_as`] of `req` as it was read, `d` (the request's bytes, as [`request`] or a listing
+/// of the program's accounts gave them).
+pub fn settle_as_read(ctx: &Ctx, payer: &Keypair, req: &Address, d: &[u8], close_too: bool, out: &Out) -> Res<Vec<Landed>> {
+    settle_as_with(ctx, payer, req, d, close_too, ("", &[]), out)
+}
+
+/// Instructions that ride first in a request's settling transaction, and what they are called.
+pub type Lead<'a> = (&'a str, &'a [Instruction]);
+
+/// [`settle_as_read`] with `lead` first in the same transaction: an application's instruction that
+/// reads the concluded request before it closes (the escrow's `Submit`). A refused `lead` refuses
+/// the whole transaction, and nothing lands.
+pub fn settle_as_with(ctx: &Ctx, payer: &Keypair, req: &Address, d: &[u8], close_too: bool, lead: Lead<'_>, out: &Out) -> Res<Vec<Landed>> {
+    match settle_once(ctx, payer, req, d, close_too, lead, out) {
+        Err(e) if close_too && d[rq::SETTLED] == 0 => {
+            let now = request(ctx, req)?;
+            if now[rq::SETTLED] == 0 {
+                return Err(e);
+            }
+            out.note(format!("request {}: settled by another party meanwhile; closing it", b58(req)));
+            settle_once(ctx, payer, req, &now, true, lead, out)
+        }
+        r => r,
+    }
+}
+
+/// The instructions that settle `req` as read (`d`), `me` paying for any DREGG account they create
+/// (the prover, the requester and the seat's owner are each paid into theirs), and the requester's
+/// DREGG account; no settlement for a request settled already, but the requester's account (and its
+/// creation) still, for the close that follows.
+pub fn settle_ixs(ctx: &Ctx, me: &Address, req: &Address, d: &[u8], out: &Out) -> Res<(Vec<Instruction>, Address)> {
     let ix = ctx.ix()?;
-    let d = request(ctx, req)?;
+    let requester = key_at(d, rq::REQUESTER);
+    let mut ixs = Vec::new();
+    let (requester_token, create) = ctx.token_to("requester", &requester, me, out)?;
+    ixs.extend(create);
+    if d[rq::SETTLED] == 0 {
+        // The serving seat and its owner, as `Commit` recorded them (the owner is paid even once
+        // the seat has closed); a request never committed has neither, and the program reads no
+        // seat or prover account for it (the requester's stand in).
+        let seat = key_at(d, rq::SEAT);
+        let submitter = key_at(d, rq::SUBMITTER);
+        let owner = if seat == [0; 32] { requester } else { key_at(d, rq::SEAT_OWNER) };
+        let prover_token = if submitter == [0; 32] {
+            requester_token
+        } else {
+            let (t, create) = ctx.token_to("prover", &submitter, me, out)?;
+            ixs.extend(create);
+            t
+        };
+        let (owner_token, create) = ctx.token_to("seat owner", &owner, me, out)?;
+        ixs.extend(create);
+        ixs.push(ix.settle_to(*req, seat, prover_token, requester_token, owner_token, ix.builder_token_of(d)));
+    }
+    Ok((ixs, requester_token))
+}
+
+fn settle_once(ctx: &Ctx, payer: &Keypair, req: &Address, d: &[u8], close_too: bool, (lead_what, lead): Lead<'_>, out: &Out) -> Res<Vec<Landed>> {
+    let ix = ctx.ix()?;
     let me = payer.address();
-    let requester = key_at(&d, rq::REQUESTER);
+    let requester = key_at(d, rq::REQUESTER);
     if close_too && requester != me {
         return Err(format!(
             "request {}: only its requester {} closes it at once; {} may settle it, and anyone may close it {} slots after",
@@ -225,37 +451,38 @@ pub fn settle_as(ctx: &Ctx, payer: &Keypair, req: &Address, close_too: bool, out
             rq::CLOSE_GRACE
         ));
     }
-    let mut ixs = Vec::new();
-    let (requester_token, create) = ctx.token_to("requester", &requester, &me, out)?;
-    ixs.extend(create);
+    let (settle, requester_token) = settle_ixs(ctx, &me, req, d, out)?;
+    let mut ixs = lead.to_vec();
+    ixs.extend(settle);
     let mut what = String::new();
     if d[rq::SETTLED] == 0 {
-        // The serving seat; a request never committed has none, and the program reads no seat or
-        // prover account for it (the requester's stand in).
-        let seat = key_at(&d, rq::SEAT);
-        let submitter = key_at(&d, rq::SUBMITTER);
-        let owner = if seat == [0; 32] { requester } else { seat_owner(ctx, &seat)? };
-        let prover_token = if submitter == [0; 32] {
-            requester_token
-        } else {
-            let (t, create) = ctx.token_to("prover", &submitter, &me, out)?;
-            ixs.extend(create);
-            t
-        };
-        let (owner_token, create) = ctx.token_to("seat owner", &owner, &me, out)?;
-        ixs.extend(create);
-        ixs.push(ix.settle_to(*req, seat, prover_token, requester_token, owner_token, ix.builder_token_of(&d)));
         what.push_str("settle");
     } else if !close_too {
         return Ok(Vec::new());
     }
     if close_too {
-        ixs.extend(ix.close_settled(me, *req, &d, requester_token).ok_or("not a request")?);
+        ixs.extend(ix.close_settled(me, *req, d, requester_token).ok_or("not a request")?);
         what.push_str(if what.is_empty() { "close" } else { "+close" });
+    }
+    let mut landed = Vec::new();
+    if !lead.is_empty() {
+        // One transaction if the cluster carries it (decided by its size, before anything is
+        // sent; the units of these instructions are far below a transaction's), else the lead
+        // first on its own.
+        let fits = crate::net::transaction(&ixs, &[payer], &[0; 32], ctx.chain.priority_fee(), pqtlsn_sol_seat::soltx::CU_MAX, || ctx.chain.v1()).is_ok();
+        if fits {
+            what = format!("{lead_what}+{what}");
+        } else {
+            let l = ctx.chain.send(lead_what, lead, &[payer])?;
+            out.note(l.line());
+            landed.push(l);
+            ixs.drain(..lead.len());
+        }
     }
     let l = ctx.chain.send(&what, &ixs, &[payer])?;
     out.note(l.line());
-    Ok(vec![l])
+    landed.push(l);
+    Ok(landed)
 }
 
 /// `Reopen` of `req`, `payer` sending it (anyone may): the request committed and unreleased past
@@ -311,10 +538,13 @@ pub fn close_request_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) ->
 }
 
 /// Settle and close this key's own requests that ended with no commitment (OPEN past the deadline,
-/// or with every listed seat struck), and close those settled already: what a keeper leaves behind
-/// when the prover its pool request named never committed it ([`crate::answer::awaited`]). At most
-/// once a minute in a process, as one listing of the base program's requests; how many it finished.
-pub fn sweep_expired(ctx: &Ctx, out: &Out) -> Res<usize> {
+/// or with every listed seat struck), and close every one settled already, whatever its outcome:
+/// what a keeper leaves behind when the prover its pool request named never committed it
+/// ([`crate::answer::awaited`]), or when its own finish lost a race with the prover's settlement
+/// and the process stopped before closing (each closes the prover's buffer with the request, its
+/// rent to the prover). At most once a minute in a process, as one listing of the base program's
+/// requests; how many it finished.
+pub fn sweep(ctx: &Ctx, out: &Out) -> Res<usize> {
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     {
         let mut last = LAST.lock().expect("not poisoned");
@@ -335,23 +565,34 @@ pub fn sweep_expired(ctx: &Ctx, out: &Out) -> Res<usize> {
         if !rq::is_request(&d) {
             continue;
         }
-        let open_and_over = d[rq::STATE] == rq::OPEN && d[rq::SETTLED] == 0 && settles_from(&d).is_none_or(|from| slot > from);
-        let expired_settled = d[rq::STATE] == rq::EXPIRED && d[rq::SETTLED] != 0;
-        if !(open_and_over || expired_settled) {
+        if !swept(&d, slot) {
             continue;
         }
-        match settle_as(ctx, &payer, &req, true, out) {
+        let settled = d[rq::SETTLED] != 0;
+        match settle_as_read(ctx, &payer, &req, &d, true, out) {
             Ok(_) => n += 1,
-            Err(e) => out.note(format!("request {} (expired, never committed): {e}", b58(&req))),
+            Err(e) => out.note(format!("request {} ({}): {e}", b58(&req), if settled { "settled, not closed" } else { "expired, never committed" })),
         }
     }
     Ok(n)
 }
 
+/// Whether [`sweep`] finishes its requester's request at `d` at `slot`: settled already, whatever
+/// its outcome (only the close is left), or open and past the time it may settle with no commitment.
+#[must_use]
+pub fn swept(d: &[u8], slot: u64) -> bool {
+    rq::is_request(d) && (d[rq::SETTLED] != 0 || (d[rq::STATE] == rq::OPEN && settles_from(d).is_none_or(|from| slot > from)))
+}
+
 /// What a requester does once its answer is read: settle, and close the buffer and the request,
 /// in one transaction (the profile's keypair signing).
 pub fn finish(ctx: &Ctx, req: &Address, out: &Out) -> Res<Vec<Landed>> {
-    settle_as(ctx, &ctx.keypair()?, req, true, out)
+    finish_with(ctx, req, ("", &[]), out)
+}
+
+/// [`finish`] with `lead` first in its transaction ([`settle_as_with`]).
+pub fn finish_with(ctx: &Ctx, req: &Address, lead: Lead<'_>, out: &Out) -> Res<Vec<Landed>> {
+    settle_as_with(ctx, &ctx.keypair()?, req, &request(ctx, req)?, true, lead, out)
 }
 
 /// Send `c` for `req` as `payer` ([`chore`]'s answer); what landed.
@@ -456,5 +697,23 @@ mod tests {
         (struck[rq::N_SEATS], struck[rq::STRUCK]) = (1, 1);
         assert_eq!(settles_from(&struck), None, "every listed seat struck: it settles at once");
         assert_eq!(settles_from(&request(rq::FULFILLED)), None);
+    }
+
+    /// Bug B of the waste audit: the requester's sweep closes every request of its own that is
+    /// settled, whatever the outcome (a pool request the prover settled while the requester's own
+    /// settling transaction failed is FULFILLED and settled, never closed otherwise), and settles an
+    /// open one past its deadline; it leaves alone what is not settled and may still be answered.
+    #[test]
+    fn the_sweep_closes_every_settled_request_and_expires_open_ones() {
+        for st in [rq::FULFILLED, rq::UNANSWERED, rq::NO_ANSWER, rq::FAULTED, rq::EXPIRED] {
+            let mut d = request(st);
+            assert!(!swept(&d, 500), "state {st}, not settled");
+            d[rq::SETTLED] = 1;
+            assert!(swept(&d, 500), "state {st}, settled: closed");
+        }
+        assert!(!swept(&request(rq::OPEN), 1_000), "open through its deadline");
+        assert!(swept(&request(rq::OPEN), 1_001), "open past it: settled (expired) and closed");
+        assert!(!swept(&request(rq::COMMITTED), 5_000), "a commitment: the prover's to finish");
+        assert!(!swept(&[0u8; 8], 0), "not a request");
     }
 }

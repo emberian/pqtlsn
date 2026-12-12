@@ -315,3 +315,80 @@ fn a_prover_showing_other_records_than_the_checked_ones_gets_no_endorsement() {
         }
     }
 }
+
+/// A deferred session (response check `check`) of `n` GETs against the kept-alive stand-in answering each in
+/// three records, both parties in this process with a ledger, the prover under `fault`: the
+/// session's result, whether the ledger holds a commitment, and the parties' last errors.
+fn deferred_batch(
+    engine: pqtlsn_mpc::session::Engine,
+    n: usize,
+    limit: (u32, u32),
+    check: pqtlsn_mpc::session::ResponseCheck,
+    fault: Fault,
+) -> (Result<pqtlsn_mpc::Notarized, MpcError>, bool, Vec<Option<MpcError>>) {
+    use pqtlsn_mpc::release::Ledger;
+    let ledger = Ledger::new(std::time::Duration::from_secs(60));
+    let context = [0x6b; 32];
+    ledger.open(context);
+    let mut c = Config::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    c.engine = engine;
+    c.release = pqtlsn_wire::table::Release::Deferred;
+    c.response_check = check;
+    c.context = context;
+    (c.requests, c.max_request_len) = (n as u8, 96);
+    (c.max_response_records, c.max_response_bytes) = limit;
+    let (pki, policy) = test_pki();
+    let mut s = Session::unprepared(c, policy).unwrap();
+    s.parties[0].set_deferred_prover(ledger.prover());
+    s.parties[1].set_deferred_seat(ledger.seat());
+    s.parties[0].party.inject_fault(fault);
+    s.prepare().unwrap();
+    let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::ZERO, ..Default::default() };
+    let shape = common::server::Shape::KeepAlive(common::server::KeepAlive::three(600));
+    let (r, _) = common::run_timed(&mut s, pki, ServerFault::None, shape, &common::gets(n), timing);
+    let committed = ledger.entry(&context).unwrap().commitment.is_some();
+    (r, committed, s.last_errors.clone())
+}
+
+/// Contract row "seat": a prover that makes fewer records than its list has (it skips the last
+/// request's record and goes on to the response) gets no endorsement: the seat counts its records
+/// against the list whose digest it bound, before it endorses. (Under `tags`, so that the commit
+/// rule admits what the server answered to the requests it got: under `tags+close` the missing
+/// last request leaves the stream without `close_notify` and the rule refuses first.) The
+/// control, the same list with every record made, commits. Under both engines.
+#[test]
+fn a_seat_refuses_a_record_count_other_than_the_lists() {
+    use pqtlsn_mpc::session::{Engine, ResponseCheck};
+    let _g = serial();
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        let (r, committed, _) = deferred_batch(engine, 3, (u32::MAX, u32::MAX), ResponseCheck::Tags, Fault::None);
+        r.unwrap_or_else(|e| panic!("{engine:?}: {e:?}"));
+        assert!(committed, "{engine:?}: the honest list commits");
+        let (r, committed, errors) = deferred_batch(engine, 3, (u32::MAX, u32::MAX), ResponseCheck::Tags, Fault::ShortList);
+        assert!(r.is_err() && !committed, "{engine:?}: a short list got an endorsement");
+        let refused = MpcError::Refused("a deferred session sends one record per request of its list, or a prover-held tail");
+        assert_eq!(errors[1], Some(refused), "{engine:?}: {errors:?}");
+    }
+}
+
+/// Contract row P11, checked: a prover that shows the seat a stream crossing the response limit
+/// though the server's stayed within it (the `close_notify` dropped, forged records past the
+/// limit, so that the stream would need no `close_notify`) gets no endorsement: the first forged
+/// record fails its tag in the check and the commit rule refuses the stream. The control: the
+/// honest stream, within the limit and closed, commits.
+#[test]
+fn a_padded_over_gets_no_endorsement() {
+    use pqtlsn_mpc::session::{Engine, ResponseCheck};
+    let _g = serial();
+    // Two answers of three records and close_notify: seven records, within a limit of eight.
+    let limit = (8, u32::MAX);
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        let (r, committed, _) = deferred_batch(engine, 2, limit, ResponseCheck::TagsAndClose, Fault::None);
+        assert_eq!(r.unwrap_or_else(|e| panic!("{engine:?}: {e:?}")).response_over, pqtlsn_wire::records::Over::Within);
+        assert!(committed, "{engine:?}");
+        let (r, committed, errors) = deferred_batch(engine, 2, limit, ResponseCheck::TagsAndClose, Fault::PadOver);
+        assert!(r.is_err() && !committed, "{engine:?}: a padded over got an endorsement");
+        let refused = MpcError::Refused("the checked response breaks the commit rule");
+        assert!(errors.iter().all(|e| e.as_ref() == Some(&refused)), "{engine:?}: {errors:?}");
+    }
+}

@@ -139,10 +139,8 @@ impl Party {
             return Ok(());
         }
         for (k, t) in g.tables.iter_mut().enumerate().skip(1) {
-            *t = self.net.recv(k)?;
-            if t.len() != ands * gate_bytes(n) {
-                return Err(MpcError::Malformed("garbled table"));
-            }
+            // In pieces: a stage's table grows with it past any frame a link carries.
+            *t = self.net.recv_chunked(k, ands * gate_bytes(n))?;
         }
         g.bbits = unpack_bits(&self.net.recv(1)?, ands)?;
         g.received = true;
@@ -332,7 +330,7 @@ impl Party {
                     e[32] ^= 1;
                 }
             }
-            self.net.send(0, table)?;
+            self.net.send_chunked(0, &table)?;
             if me == 1 {
                 if self.fault == Fault::MaskedOutput && !b_out.is_empty() {
                     // A wrong point-and-permute bit: a wrong masked value on gate 0's output.

@@ -27,7 +27,8 @@
 //! mine = "…"
 //! ```
 
-use pqtlsn_sol_wire::fees::Floors;
+use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::fees::{Asked, Floors};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -132,16 +133,19 @@ pub struct Seat {
     /// With `relay`: first ask this machine's router to open a port for the prover's own endpoint
     /// (PCP, NAT-PMP, UPnP-IGD), so the tab dials the prover with nobody in the middle; the relay is
     /// dialed at the same time and the tab's fragment names both, the prover's endpoint tried first.
-    /// Default true; false: the relay alone.
+    /// Off unless set: opening a port on the router is the operator's choice, never a default (a
+    /// test or a local run must not touch the network's router); off, the relay alone.
     #[serde(default = "default_relay_map_ports", skip_serializing_if = "is_default_relay_map_ports")]
     pub relay_map_ports: bool,
     /// The directory holding this seat's seeds (`link.seed`, `release.seed`, the release key's
     /// journal beside it): present for a seat this machine runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<PathBuf>,
-    /// The least seat fee (DREGG base units) this seat works for. The three floors default to the
-    /// stock ones ([`Floors::SEAT`]: 300, 430 and 50 DREGG), each a measured cost
-    /// (`pqtlsn_sol_wire::fees`); 0 in all three serves any fee.
+    /// The least seat fee (DREGG base units) this seat works for. The six floors default to the
+    /// stock ones ([`Floors::SEAT`]: a session, under the check, a started KiB of template, a
+    /// request after the first, a response record and a response KiB beyond the allowance): the
+    /// owner's session and template floors above the cost `pqtlsn_sol_wire::fees::cost` models, the
+    /// rest the model's; 0 in all six serves any fee.
     #[serde(default = "seat_base", skip_serializing_if = "is_seat_base")]
     pub min_fee: u64,
     /// The least seat fee for a request under the response check, which costs the seat the check's
@@ -153,6 +157,18 @@ pub struct Seat {
     /// authenticated engine).
     #[serde(default = "seat_per_kb", skip_serializing_if = "is_seat_per_kb")]
     pub min_fee_per_kb: u64,
+    /// Added to the least seat fee for each request of a list after the first (each its own
+    /// request record, made and checked in the computation).
+    #[serde(default = "seat_per_request", skip_serializing_if = "is_seat_per_request")]
+    pub min_fee_per_request: u64,
+    /// Added, under the response check, for each record the declared response limit allows beyond
+    /// the three a session's floor covers (`pqtlsn_sol_wire::fees::ALLOWANCE_RECORDS`).
+    #[serde(default = "seat_per_response_record", skip_serializing_if = "is_seat_per_response_record")]
+    pub min_fee_per_response_record: u64,
+    /// Added for each started KiB the declared response limit allows beyond the 5 a session's
+    /// floor covers.
+    #[serde(default = "seat_per_response_kb", skip_serializing_if = "is_seat_per_response_kb")]
+    pub min_fee_per_response_kb: u64,
     /// The notary daemon's configuration for `seat run` (the same type `pqtlsn notary serve
     /// --config` reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +196,9 @@ impl Default for Seat {
             min_fee: Floors::SEAT.base,
             min_fee_checked: Floors::SEAT.checked,
             min_fee_per_kb: Floors::SEAT.per_kb,
+            min_fee_per_request: Floors::SEAT.per_request,
+            min_fee_per_response_record: Floors::SEAT.per_response_record,
+            min_fee_per_response_kb: Floors::SEAT.per_response_kb,
             serve: None,
             prover_accounts: BTreeMap::new(),
             attested: None,
@@ -191,7 +210,14 @@ impl Seat {
     /// The least fees this seat works for, by the rule every party prices with.
     #[must_use]
     pub const fn floors(&self) -> Floors {
-        Floors { base: self.min_fee, checked: self.min_fee_checked, per_kb: self.min_fee_per_kb }
+        Floors {
+            base: self.min_fee,
+            checked: self.min_fee_checked,
+            per_kb: self.min_fee_per_kb,
+            per_request: self.min_fee_per_request,
+            per_response_record: self.min_fee_per_response_record,
+            per_response_kb: self.min_fee_per_response_kb,
+        }
     }
 }
 
@@ -238,6 +264,49 @@ const fn is_prover_per_kb(v: &u64) -> bool {
     *v == Floors::PROVER.per_kb
 }
 
+const fn seat_per_request() -> u64 {
+    Floors::SEAT.per_request
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_request(v: &u64) -> bool {
+    *v == Floors::SEAT.per_request
+}
+const fn seat_per_response_record() -> u64 {
+    Floors::SEAT.per_response_record
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_response_record(v: &u64) -> bool {
+    *v == Floors::SEAT.per_response_record
+}
+const fn seat_per_response_kb() -> u64 {
+    Floors::SEAT.per_response_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_response_kb(v: &u64) -> bool {
+    *v == Floors::SEAT.per_response_kb
+}
+const fn prover_per_request() -> u64 {
+    Floors::PROVER.per_request
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_request(v: &u64) -> bool {
+    *v == Floors::PROVER.per_request
+}
+const fn prover_per_response_record() -> u64 {
+    Floors::PROVER.per_response_record
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_response_record(v: &u64) -> bool {
+    *v == Floors::PROVER.per_response_record
+}
+const fn prover_per_response_kb() -> u64 {
+    Floors::PROVER.per_response_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_response_kb(v: &u64) -> bool {
+    *v == Floors::PROVER.per_response_kb
+}
+
 const fn default_relay_wait_s() -> u64 {
     120
 }
@@ -248,7 +317,7 @@ fn is_default_relay_wait_s(v: &u64) -> bool {
 }
 
 const fn default_relay_map_ports() -> bool {
-    true
+    false
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -315,9 +384,9 @@ fn is_zero(v: &u64) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prover {
-    /// The least prover fee (DREGG base units) it answers for. The three floors default to the
-    /// stock ones ([`Floors::PROVER`]: 2,000, 2,900 and 330 DREGG), each a measured cost
-    /// (`pqtlsn_sol_wire::fees`); 0 in all three answers for any fee.
+    /// The least prover fee (DREGG base units) it answers for. The six floors default to the
+    /// stock ones ([`Floors::PROVER`], made as a seat's: [`Seat::min_fee`]); 0 in all six answers
+    /// for any fee.
     #[serde(default = "prover_base", skip_serializing_if = "is_prover_base")]
     pub min_fee: u64,
     /// The least prover fee for a request under the response check (the check's share of the
@@ -327,6 +396,18 @@ pub struct Prover {
     /// Added to the least prover fee for every started KiB of the request's template.
     #[serde(default = "prover_per_kb", skip_serializing_if = "is_prover_per_kb")]
     pub min_fee_per_kb: u64,
+    /// Added to the least prover fee for each request of a list after the first (each its own
+    /// request record, made and checked in the computation).
+    #[serde(default = "prover_per_request", skip_serializing_if = "is_prover_per_request")]
+    pub min_fee_per_request: u64,
+    /// Added, under the response check, for each record the declared response limit allows beyond
+    /// the three a session's floor covers (`pqtlsn_sol_wire::fees::ALLOWANCE_RECORDS`).
+    #[serde(default = "prover_per_response_record", skip_serializing_if = "is_prover_per_response_record")]
+    pub min_fee_per_response_record: u64,
+    /// Added for each started KiB the declared response limit allows beyond the 5 a session's
+    /// floor covers.
+    #[serde(default = "prover_per_response_kb", skip_serializing_if = "is_prover_per_response_kb")]
+    pub min_fee_per_response_kb: u64,
     /// The largest bond (DREGG base units) it posts with a commitment.
     #[serde(default = "default_max_bond")]
     pub max_bond: u64,
@@ -344,6 +425,9 @@ pub struct Prover {
     /// seats it dials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<ProverDirect>,
+    /// The sessions it keeps prepared with its seats ahead of their requests.
+    #[serde(default)]
+    pub warm: ProverWarm,
 }
 
 impl Default for Prover {
@@ -352,20 +436,114 @@ impl Default for Prover {
             min_fee: Floors::PROVER.base,
             min_fee_checked: Floors::PROVER.checked,
             min_fee_per_kb: Floors::PROVER.per_kb,
+            min_fee_per_request: Floors::PROVER.per_request,
+            min_fee_per_response_record: Floors::PROVER.per_response_record,
+            min_fee_per_response_kb: Floors::PROVER.per_response_kb,
             max_bond: default_max_bond(),
             servers: None,
             seats: Vec::new(),
             poll_s: default_poll_s(),
             direct: None,
+            warm: ProverWarm::default(),
         }
     }
+}
+
+/// `[<profile>.prover.warm]`: sessions `prover run` keeps prepared with each seat of the profile
+/// that it dials (`tcp`), before any request names it (`crate::warm`): links, base OTs,
+/// preprocessing, the key share and the stages garbled ahead, so a request it takes runs from its
+/// handshake. A seat prepares sessions only for prover keys it lists (this profile's prover pin), or
+/// against its puzzle; one that refuses is asked again later and its requests run cold meanwhile.
+/// Each held session keeps its whole session's memory (`max_mb` bounds them all).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProverWarm {
+    /// Sessions held per seat and per count of `requests`; 0: none.
+    #[serde(default = "default_warm_sessions")]
+    pub sessions: usize,
+    /// The longest a session is held (seconds); 0: the seat's own limit, less half a minute.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ttl_s: u64,
+    /// The most memory the held and preparing sessions keep together (MiB, each its session's
+    /// booking); the session running a request comes on top.
+    #[serde(default = "default_warm_max_mb")]
+    pub max_mb: u64,
+    /// The longest request record a held session covers (bytes): a request with a longer one runs
+    /// cold.
+    #[serde(default = "default_warm_max_request_len")]
+    pub max_request_len: usize,
+    /// The counts of requests it prepares for: a request is bound only to a session of its count.
+    #[serde(default = "default_warm_requests")]
+    pub requests: Vec<u8>,
+    /// The key-exchange group of its sessions' key shares: `hybrid` (X25519MLKEM768), `pure`
+    /// (MLKEM1024) or `mlkem768`. A request to a server that completes no handshake in it runs cold.
+    #[serde(default)]
+    pub group: WarmGroup,
+}
+
+impl Default for ProverWarm {
+    fn default() -> Self {
+        Self {
+            sessions: default_warm_sessions(),
+            ttl_s: 0,
+            max_mb: default_warm_max_mb(),
+            max_request_len: default_warm_max_request_len(),
+            requests: default_warm_requests(),
+            group: WarmGroup::default(),
+        }
+    }
+}
+
+/// The group of [`ProverWarm`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WarmGroup {
+    #[default]
+    Hybrid,
+    Pure,
+    Mlkem768,
+}
+
+impl WarmGroup {
+    #[must_use]
+    pub const fn group(self) -> pqtlsn_crypto::tls13::NamedGroup {
+        use pqtlsn_crypto::tls13::NamedGroup;
+        match self {
+            Self::Hybrid => NamedGroup::X25519MlKem768,
+            Self::Pure => NamedGroup::MlKem1024,
+            Self::Mlkem768 => NamedGroup::MlKem768,
+        }
+    }
+}
+
+const fn default_warm_sessions() -> usize {
+    1
+}
+
+const fn default_warm_max_mb() -> u64 {
+    4096
+}
+
+const fn default_warm_max_request_len() -> usize {
+    1024
+}
+
+fn default_warm_requests() -> Vec<u8> {
+    vec![1]
 }
 
 impl Prover {
     /// The least fees it answers for, by the rule every party prices with.
     #[must_use]
     pub const fn floors(&self) -> Floors {
-        Floors { base: self.min_fee, checked: self.min_fee_checked, per_kb: self.min_fee_per_kb }
+        Floors {
+            base: self.min_fee,
+            checked: self.min_fee_checked,
+            per_kb: self.min_fee_per_kb,
+            per_request: self.min_fee_per_request,
+            per_response_record: self.min_fee_per_response_record,
+            per_response_kb: self.min_fee_per_response_kb,
+        }
     }
 }
 
@@ -430,12 +608,13 @@ const fn default_direct_wait_s() -> u64 {
     90
 }
 
-/// The default `max_bond`: five stock seat session fees (1,500 DREGG), the bond (a seat fee and its
-/// 5% builders' share) of any request whose seat fee is up to 1,428 DREGG, above a stock seat's
-/// floor for the longest checked template (1,280 DREGG), so the stock daemon serves every request a
-/// client prices for stock seats; an honest prover's bond comes back on every outcome but FAULTED.
+/// The default `max_bond`: the bond (a seat fee and its 5% builders' share) of a stock seat's floor
+/// for the longest checked template with the expected response (364.14 DREGG), so the stock daemon
+/// serves every such request a client prices for stock seats; an honest prover's bond comes back
+/// on every outcome but FAULTED.
 const fn default_max_bond() -> u64 {
-    5 * Floors::SEAT.base
+    let longest = Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, ..Asked::plain(true) }).total;
+    longest + rq::builder_share(longest)
 }
 
 fn default_poll_s() -> u64 {
@@ -644,12 +823,27 @@ mine = "FB5y"
         let p: Profiles = toml::from_str(ONE).unwrap();
         assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::SEAT);
         assert_eq!(toml::from_str::<Prover>("poll_s = 5").unwrap().floors(), Floors::PROVER);
-        let free = ONE.replacen("tcp = \"127.0.0.1:47910\"", "tcp = \"127.0.0.1:47910\"\nmin_fee = 0\nmin_fee_checked = 0\nmin_fee_per_kb = 0", 1);
+        let free = ONE.replacen("tcp = \"127.0.0.1:47910\"", "tcp = \"127.0.0.1:47910\"\nmin_fee = 0\nmin_fee_checked = 0\nmin_fee_per_kb = 0\nmin_fee_per_request = 0\nmin_fee_per_response_record = 0\nmin_fee_per_response_kb = 0", 1);
         let p: Profiles = toml::from_str(&free).unwrap();
         assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::NONE);
         let text = toml::to_string_pretty(&p).unwrap();
         assert_eq!(toml::from_str::<Profiles>(&text).unwrap().profiles["local"].seats["mine"].floors(), Floors::NONE, "{text}");
         assert!(!toml::to_string_pretty(&Profiles::parse(ONE).unwrap()).unwrap().contains("min_fee"), "stock floors are not written");
+    }
+
+    /// A relayed seat's entry opens no port on the router unless it says `relay_map_ports = true`:
+    /// the operator's choice, kept through a save, and the default is not written out.
+    #[test]
+    fn a_relayed_seat_maps_no_router_port_unless_it_says_so() {
+        let relayed = ONE.replacen("tcp = \"127.0.0.1:47910\"", "relay = \"127.0.0.1:47972\"\nrelay_registration = \"/r.hex\"", 1);
+        let p = Profiles::parse(&relayed).unwrap();
+        assert!(!p.profiles["local"].seats["mine"].relay_map_ports, "a relayed seat maps nothing by default");
+        assert!(!Seat::default().relay_map_ports);
+        assert!(!toml::to_string_pretty(&p).unwrap().contains("relay_map_ports"), "the default is not written");
+        let opted = Profiles::parse(&relayed.replacen("relay_registration", "relay_map_ports = true\nrelay_registration", 1)).unwrap();
+        assert!(opted.profiles["local"].seats["mine"].relay_map_ports);
+        let text = toml::to_string_pretty(&opted).unwrap();
+        assert!(Profiles::parse(&text).unwrap().profiles["local"].seats["mine"].relay_map_ports, "{text}");
     }
 
     /// A wrong value is reported at its own line, with the profile it is in.

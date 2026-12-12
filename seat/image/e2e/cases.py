@@ -247,14 +247,32 @@ def run(E, a):
                 # The old seat's key is gone: a request naming it finds, at its port, the successor,
                 # whose link key is not the one the old seat's account names. Nothing is released.
                 req2, rc2, st2, _ = E.session("lastleaf-after", seat, port, next_nonce())
+                # A prover's round with a request it cannot serve beside one it can: a pool request
+                # naming the old seat, better paid (so tried first), and the consumer's naming the
+                # successor. The first fails and is reported, the round goes on to the second and
+                # answers it, and the bounded run exits 1 for the failure.
+                made = E.sol("lastleaf-stale", "--json", "request", "create", E.URL, "--pointer", E.POINTER, "--type", "number", "--pool", "--seat", seat,
+                             "--prover-fee", "9000")
+                stale = json.loads(made[made.index("{"):])["request"]
+                fresh = E.consumer_ask("lastleaf-next", successor, next_nonce())
+                profiles = E.prover_profiles("lastleaf-next", {"lastleaf-next": (successor, port)})
+                p = E.bg("prover-lastleaf-next", [E.bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1",
+                                                  "--request", stale, "--request", fresh])
+                rc3 = p.wait(timeout=600)
+                plog = open(os.path.join(E.W, "logs", "prover-lastleaf-next.out"), errors="replace").read()
+                st_stale, st_fresh = E.request_state(stale), E.request_state(fresh)
                 vm.stop()
+                round_goes_on = {"stale": stale, "fresh": fresh, "prover_exit": rc3, "stale_state": E.STATES.get(st_stale, st_stale),
+                                 "fresh_state": E.STATES.get(st_fresh, st_fresh), "stale_failed_first": f"{stale}  FAILED" in plog
+                                 and plog.index(f"{stale}  FAILED") < plog.find(f"{fresh}  answered")}
                 return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(state, state), "events": names[-8:],
                         "release_sent_before_stopped": bool(sent) and stopped is not None and sent[0] < stopped,
                         "exited": {"why": exited.get("why"), "action": exited.get("action")}, "successor_seat": successor,
-                        "after": {"request": req2, "prover_exit": rc2, "state": E.STATES.get(st2, st2)},
+                        "after": {"request": req2, "prover_exit": rc2, "state": E.STATES.get(st2, st2)}, "round_goes_on": round_goes_on,
                         "ok": rc == 0 and state in (3, 4) and last is not None and stopped is not None and last < stopped
                               and bool(sent) and sent[0] < stopped and "last endorsement" in exited.get("why", "") and successor != seat
-                              and rc2 != 0 and st2 not in (3, 4)}
+                              and rc2 != 0 and st2 not in (3, 4)
+                              and rc3 == 1 and st_stale == 0 and st_fresh in (3, 4) and round_goes_on["stale_failed_first"]}
 
             E.case("lastleaf", lastleaf)
 
@@ -325,8 +343,8 @@ def run(E, a):
             E.case("twoseat", twoseat)
 
         # --- Retiring a seat, as the guide's procedure has it: stop the instance (its keys go with its
-        # memory), ExpireSeat and CloseSeat by the owner. The seat account is a 40-byte tombstone; the
-        # attestation account stays (it has no close instruction); and an answer the seat gave
+        # memory), ExpireSeat and CloseSeat by the owner. The seat account is closed (all its rent to
+        # the owner; a request records its serving seat's owner at Commit); the attestation account stays (it has no close instruction); and an answer the seat gave
         # before, never taken, is still taken by the consumer afterwards: it is attested by its
         # release, whatever became of the seat. Needs `main` (the consumer).
         if on("retire"):
@@ -342,13 +360,13 @@ def run(E, a):
                 vm.stop()
                 E.sol("expire-retire", "seat", "expire", seat, keypair="owner")
                 E.sol("close-retire", "seat", "close", seat, keypair="owner")
-                tomb = E.account(seat)
+                gone = E.account(seat) is None
                 att = E.check_attestation(seat, keys)
                 rc_use, use = E.sol("use-retired", "consumer", "use-attested", "--nonce", str(n), check=False)
                 return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(st, st),
                         "consumer_after_retirement": use.strip().splitlines()[-1] if rc_use == 0 else use[-300:],
-                        "seat_account_bytes": None if tomb is None else len(tomb), "attestation_kept": att is not None,
-                        "ok": rc == 0 and st in (3, 4) and tomb is not None and len(tomb) == 40 and att is not None and rc_use == 0}
+                        "seat_account_gone": gone, "attestation_kept": att is not None,
+                        "ok": rc == 0 and st in (3, 4) and gone and att is not None and rc_use == 0}
 
             E.case("retire", retire)
 
@@ -466,26 +484,26 @@ def run(E, a):
         elif on("lie"):
             def lie():
                 # Provider B forges the commitment once the request is committed; A and C do not.
-                # The prover's round answers the best-paid open request listing this seat, which is
-                # not always this case's own: a request whose session an earlier case refused stays
-                # open for any prover (`impostor`'s does). The case is judged on the request the
-                # prover committed, which its log names when the seat ends the session.
+                # A read the endpoints disagree on fails as an outage does, and the seat's hold
+                # outlasts a run of failed reads up to its backstop (an outage must not blind it):
+                # it ends the session saying they disagree, having released nothing. The prover
+                # waits for it that long; by then the release end has passed, so the prover
+                # reopens the request (its bond back) with the silent seat struck from it.
                 E.set_proxy(1, {"mode": "lie"})
                 t = time.time()
-                asked, rc, _, _ = E.session("lie", seat1, E.HOST_PORT, next_nonce())
+                req, rc, st, _ = E.session("lie", seat1, E.HOST_PORT, next_nonce(), timeout=E.HOLD_WAIT_S + 300)
                 E.set_proxy(1, {"mode": "honest"})
                 forged = sum(1 for e in E.proxy_log(1, t) if e.get("forged"))
-                plog = os.path.join(E.W, "logs", "prover-lie.out")
-                m = re.search(r"^; request (\S+) is committed by this key", open(plog, errors="replace").read(), re.M) if os.path.exists(plog) else None
-                req = m.group(1) if m else asked
-                st = E.request_state(req)
+                attempt, struck = E.request_field(req, "ATTEMPT"), E.request_field(req, "STRUCK")
                 r = no_release("lie", req, t)
-                r.update(asked=asked, prover_exit=rc, forged_answers=forged, seat_ended=seat_end(s1["vm"], t))
-                r["ok"] = m is not None and r["nothing_released"] and forged > 0 and st == 2 and any("disagree" in (x["error"] or "") for x in r["seat_ended"])
+                r.update(prover_exit=rc, forged_answers=forged, seat_ended=seat_end(s1["vm"], t), attempt=attempt, seat_struck=bool(struck & 1))
+                r["ok"] = (r["nothing_released"] and forged > 0 and st == 0 and attempt >= 1 and struck & 1 == 1
+                           and any("disagree" in (x["error"] or "") for x in r["seat_ended"]))
                 return r
 
             E.case("lie", lie)
 
+        INTERCEPT_S = 60
         if on("mitm"):
             def mitm():
                 # After the session, before the commitment lands, the host intercepts every provider
@@ -494,25 +512,41 @@ def run(E, a):
                 # uploads, then `Commit`, through its own provider) can have landed and been read. The
                 # seat reads the request again to endorse: if that read fails too, nothing is
                 # committed (OPEN); if not, the commitment lands and is never read (COMMITTED).
+                # The interception lasts INTERCEPT_S, then the host stops: an outage to the seat,
+                # which holds its release through it (it is not blinded by one) and reads the real
+                # chain again afterwards, where the prover's commitment is: it releases that, after
+                # the interception, never during it.
+                back = {}
+
                 def flip():
                     for i in range(len(E.PROXIES)):
                         E.set_proxy(i, {"mode": "mitm"})
+                    E.wait_for(lambda: any("tls_error" in e for i in range(len(E.PROXIES)) for e in E.proxy_log(i, t)), 120,
+                               "the seat dialing a provider while intercepted")
+                    time.sleep(INTERCEPT_S)
+                    for i in range(len(E.PROXIES)):
+                        E.set_proxy(i, {"mode": "honest"})
+                    back["t"] = time.time()
 
                 t = time.time()
                 req, rc, st, _ = E.session("mitm", seat1, E.HOST_PORT, next_nonce(), after_response=flip, vm=s1["vm"])
                 for i in range(len(E.PROXIES)):
                     E.set_proxy(i, {"mode": "honest"})
-                t_back = time.time()
+                t_back = back.get("t", time.time())
                 tls = sum(1 for i in range(len(E.PROXIES)) for e in E.proxy_log(i, t) if "tls_error" in e)
                 r = no_release("mitm", req, t)
-                r.update(prover_exit=rc, tls_failures=tls, seat_ended=seat_end(s1["vm"], t))
+                # The seat payer's transactions on the request, by block time: none while intercepted.
+                times = {s["signature"]: s.get("blockTime") for s in E.sigs_for(req)}
+                during = [s for s in r["seat_payer_txs_on_request"] if times.get(s) is not None and times[s] < t_back - 2]
+                r.update(prover_exit=rc, tls_failures=tls, seat_ended=seat_end(s1["vm"], t), intercepted_s=round(t_back - t),
+                         released_while_intercepted=during, released_after=[s for s in r["seat_payer_txs_on_request"] if s not in during])
                 # The seat reads chain time through its providers too, so its clock guard went stale
                 # while they were intercepted and it refused every session: it serves again at its
                 # next good reading (every 30 s). The next case starts after that, not inside it.
                 if any(e.get("ev") == "clock_unread" and e.get("serving") == "no" and e["t"] / 1000 >= t for e in s1["vm"].events()):
                     back = s1["vm"].event("clock", 120, lambda e: e["t"] / 1000 >= t_back and e.get("serving") == "yes")
                     r["serving_again_after_s"] = round(back["t"] / 1000 - t_back)
-                r["ok"] = r["nothing_released"] and tls > 0 and st in (0, 2) and all("does not verify" in (x["error"] or "") or x["signed"] == 0 for x in r["seat_ended"]) and r["seat_ended"] != []
+                r["ok"] = tls > 0 and not during and rc == 0 and st in (3, 4) and bool(r["released_after"])
                 return r
 
             E.case("mitm", mitm)
@@ -521,7 +555,10 @@ def run(E, a):
             def collude():
                 # The host owns every provider and runs its own validator (B) with the same program,
                 # consumer, seat and request: the seat is shown a commitment that exists only on B.
-                url_b, _, _, _ = E.validator("fork", E.FORK_RPC_PORT)
+                # B starts ahead of the real chain: the seat takes no account from a chain behind a
+                # slot it has read (it has read the real chain's), so a host's fork must lead it.
+                ahead = E.rpc("getSlot", [{"commitment": "confirmed"}])["result"] + 3000
+                url_b, _, _, _ = E.validator("fork", E.FORK_RPC_PORT, warp_slot=ahead)
                 E.consumer_init([R["measurement"]], "fork", profile="fork")
                 E.sh("fork-seat", [E.bins()["hostile_seat"], "--profiles", os.path.join(E.W, "home", "profiles.toml"), "--profile", "fork",
                                    "--keypair", E.kp("owner"), "--pk", s1["keys"]["jorts_pk"], "--link-key-hash", s1["keys"]["link_key_keccak"],
@@ -537,14 +574,14 @@ def run(E, a):
                 # The colluding prover reads and sends through the host's provider (index 3): it
                 # commits on B, which every provider shows the seat.
                 profiles = E.prover_profiles("collude", {"collude": (seat1, E.HOST_PORT)}, rpc=f"http://127.0.0.1:{E.PROVER_PROXY}")
-                p = E.bg("prover-collude", [E.bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1"])
+                p = E.bg("prover-collude", [E.bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1", "--request", req])
                 rc = p.wait(timeout=600)
                 for i in E.all_proxies():
                     E.set_proxy(i, {"mode": "honest"})
                 fork_state = E.request_state(req, url_b)
                 r = no_release("collude", req, t)
                 rel = [e for e in s1["vm"].events() if e.get("ev") == "release_posted" and e.get("request") == req]
-                r.update(prover_exit=rc, fork_state=E.STATES.get(fork_state, fork_state), seat_release_posted=[e.get("signature") for e in rel],
+                r.update(prover_exit=rc, fork_state=E.STATES.get(fork_state, fork_state), seat_release_posted=[e.get("signature") for e in rel], fork_warped_to=ahead,
                          residual="the seat released for a commitment that exists only on the host's validator: with every pinned provider "
                                   "in the host's hands the seat sees the host's chain (no light client)")
                 r["ok"] = r["nothing_released"] and fork_state in (3, 4) and bool(rel)

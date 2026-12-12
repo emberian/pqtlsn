@@ -28,7 +28,7 @@
 //! cfg.max_request_len = request.len();
 //! let mut session = Session::new(cfg, policy)?; // links, base OTs, preprocessing
 //! let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port))?;
-//! let n = notarize(&mut session, &mut tcp, "notary.test", request, &[token_range], Timing::default())?;
+//! let n = notarize(&mut session, &mut tcp, "notary.test", &[Request::new(request, &[token_range])], Timing::default())?;
 //! let bytes = Receipt::new(&n, session.seat_keys(), true).to_bytes();
 //! let verified = Receipt::from_bytes(&bytes)?.verify()?;
 //! assert_eq!(verified.close_notify, Some(true));
@@ -59,6 +59,7 @@ pub mod mesh;
 pub mod net;
 pub mod notarize;
 pub mod party;
+pub mod plain;
 pub mod quicksilver;
 pub mod quorum;
 pub mod receipt;

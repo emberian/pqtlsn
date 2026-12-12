@@ -28,11 +28,28 @@ export async function pairing(home, profile, name, relayLink) {
 }
 
 /** Seat `name` of profile `profile` in `profilesFile`, reached through the relay and nothing else:
- *  an entry `seat create` wrote is replaced (its tcp would win over the relay), any other appended. */
+ *  an entry `seat create` wrote is replaced (its tcp would win over the relay), any other appended.
+ *  The entry says `relay_map_ports = false` in so many words (it is the default): a local run never
+ *  asks this network's router to open a port. */
 export async function relaySeat(profilesFile, profile, name, account, relayAt, registrationFile, waitS = null) {
   const t = await readFile(profilesFile, "utf8");
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const block = new RegExp(`\\n\\[${esc(profile)}\\.seats\\.${esc(name)}\\]\\n[^\\[]*`);
-  const entry = `\n[${profile}.seats.${name}]\naccount = "${account}"\nrelay = "${relayAt}"\nrelay_registration = "${registrationFile}"\n${waitS === null ? "" : `relay_wait_s = ${waitS}\n`}`;
+  const entry = `\n[${profile}.seats.${name}]\naccount = "${account}"\nrelay = "${relayAt}"\nrelay_registration = "${registrationFile}"\nrelay_map_ports = false\n${waitS === null ? "" : `relay_wait_s = ${waitS}\n`}`;
   await writeFile(profilesFile, block.test(t) ? t.replace(block, entry) : `${t.trimEnd()}\n${entry}`);
+}
+
+/** The fragment `ask` wrote (`written`), checked against the pairing's (`fragment`): what the tab is
+ *  given. As `ask` builds it, a prover whose router mapped it a port names its own endpoint first
+ *  (`prover_direct=`, `prover_wss=`), then the relay's link and the pairing. A local run maps
+ *  nothing, so a prover's part here means `ask` opened a port on this network's router: refused, as
+ *  is a relay part other than the pairing's. */
+export function askedFragment(written, fragment) {
+  const parts = written.split("&");
+  const own = parts.filter((p) => /^prover_[a-z]+=/.test(p));
+  if (own.length) {
+    throw new Error(`ask named the prover's own endpoint (${own.map((p) => p.split("=")[0]).join(", ")}): it asked this network's router for a port, which a local run never does`);
+  }
+  if (written !== fragment) throw new Error(`ask wrote the fragment ${written}, not the one its pairing gives (${fragment})`);
+  return written;
 }

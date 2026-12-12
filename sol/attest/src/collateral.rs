@@ -18,7 +18,7 @@ use crate::x509::{self, Cert};
 use crate::{Error, Result, P256};
 
 /// Check Intel's `signature` (raw `r ‖ s`) over a collateral document under the TCB Signing key.
-pub fn check_signed(doc: &[u8], signature: &[u8; 64], tcb_signing_key: &[u8; 64], ecdsa: &impl P256) -> Result<()> {
+pub fn check_signed(doc: &[u8], signature: &[u8; 64], tcb_signing_key: &[u8; 64], ecdsa: &dyn P256) -> Result<()> {
     if ecdsa.verify(tcb_signing_key, doc, signature) {
         Ok(())
     } else {
@@ -801,7 +801,7 @@ pub mod ca_record {
 
 /// Check an intermediate certificate under the Intel root (`root_key`) at `now` and make its
 /// [`ca_record`]. Only the PCK Platform CA, the PCK Processor CA and TCB Signing are taken.
-pub fn ca_record(der: &[u8], root_key: &[u8; 64], now: i64, ecdsa: &impl P256) -> Result<[u8; ca_record::LEN]> {
+pub fn ca_record(der: &[u8], root_key: &[u8; 64], now: i64, ecdsa: &dyn P256) -> Result<[u8; ca_record::LEN]> {
     let c = Cert::parse(der)?;
     c.check(x509::CN_ROOT, root_key, now, ecdsa)?;
     let kind = match c.subject_cn {

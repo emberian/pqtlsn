@@ -20,6 +20,8 @@ use std::sync::Mutex;
 pub trait ReleaseKey: Send + Sync {
     /// The public key the seat account pins.
     fn public_key(&self) -> [u8; jorts::PK_LEN];
+    /// The key's height, which the seat account records (`account::seat::HEIGHT`).
+    fn height(&self) -> usize;
     /// The signature on `e` ([`Endorsement::digest`]) for the statement message `statement`,
     /// whose digest `e` names, of a session `submitter` is to commit (which a signer process
     /// checks against the request itself, [`crate::signer`]).
@@ -43,6 +45,10 @@ pub fn endorsed_statement(message: &[u8], e: &Endorsement) -> Result<pqtlsn_wire
 impl ReleaseKey for JortsSeat {
     fn public_key(&self) -> [u8; jorts::PK_LEN] {
         JortsSeat::public_key(self)
+    }
+
+    fn height(&self) -> usize {
+        self.key.height()
     }
 
     fn endorse(&self, statement: &[u8], _submitter: &[u8; 32], e: &Endorsement) -> Result<Vec<u8>> {
@@ -281,7 +287,7 @@ impl Journal for ReleaseJournal {
 /// A Jorts Everyday80 key ([`crate::jorts`]) with the journal that keeps it sound. The key
 /// signs endorsements ([`Endorsement`]): one per request account and statement digest (a session
 /// names its statement, so this is one per session; a request address closed and created again is
-/// a new session and another statement: sol-review-3 L5), and each of its `2^10` leaves once, in
+/// a new session and another statement: sol-review-3 L5), and each of its `2^h` leaves once, in
 /// order. A leaf is spent when the seat endorses, whether or not the prover then commits. The
 /// journal is named by the public key, beside the seed ([`JortsSeat::beside`]), and its first line
 /// names the key, so every process that holds the seed finds the one journal (sol-review-3 L2).
@@ -309,14 +315,58 @@ struct JortsState {
     journal: Option<LeafJournal>,
 }
 
-/// The Jorts Everyday80 key of a 32-byte seed: secret seed `Keccak-256("pqtlsn/jorts/sk" ||
-/// seed)`, public seed the first 20 bytes of `Keccak-256("pqtlsn/jorts/pk" || seed)`.
+/// The secret and public seeds of the Jorts key of `height` of a 32-byte seed: secret seed
+/// `Keccak-256("pqtlsn/jorts/sk" || height || seed)`, public seed the first 20 bytes of
+/// `Keccak-256("pqtlsn/jorts/pk" || height || seed)`. The height is in both: the addresses of a
+/// leaf's hashes do not name the tree's height, so one seed's keys of two heights would otherwise
+/// share every leaf's chains, and a leaf signing under each key would be one leaf signing twice.
 #[must_use]
-pub fn jorts_key_from_seed(seed: &[u8; 32]) -> JortsKey {
+pub fn jorts_seeds(seed: &[u8; 32], height: usize) -> ([u8; 32], [u8; jorts::N]) {
     use pqtlsn_wire::Keccak;
     let h = pqtlsn_crypto::keccak::Keccak256;
-    let pk = h.hashv(&[b"pqtlsn/jorts/pk", seed]);
-    JortsKey::generate(h.hashv(&[b"pqtlsn/jorts/sk", seed]), pk[..jorts::N].try_into().expect("20 of 32"))
+    let tag = [height as u8];
+    let pk = h.hashv(&[b"pqtlsn/jorts/pk", &tag, seed]);
+    (h.hashv(&[b"pqtlsn/jorts/sk", &tag, seed]), pk[..jorts::N].try_into().expect("20 of 32"))
+}
+
+/// The Jorts Everyday80 key of `height` of a 32-byte seed ([`jorts_seeds`]), made now: about
+/// `1,026 · 2^height` Keccak-256 calls on the machine's threads (height 16: 22 s on one M2 Max
+/// core, 8.5 s on two, 2.5 s on twelve; about 13 s estimated on a 2-vCPU TD).
+#[must_use]
+pub fn jorts_key_from_seed(seed: &[u8; 32], height: usize) -> JortsKey {
+    let (sk, pk) = jorts_seeds(seed, height);
+    JortsKey::generate(sk, pk, height)
+}
+
+/// The key of `seed` and `height` ([`jorts_key_from_seed`]), its public tree kept in `dir`: the
+/// leaf digests ([`JortsKey::leaf_digests`]) in `jorts-<first 16 bytes of pk_seed, hex>-h<height>.leaves`,
+/// read back if they are there (the key is then rebuilt in `2^height` calls instead of made), made
+/// and written (owner-only, then renamed into place) if not. The file holds nothing secret, and
+/// leaves that are not the key's make a key of another root, which signs nothing under the seat's
+/// (`JortsKey::from_leaves`); a file of the wrong length is made again. A seat process restarting,
+/// and every command that reads the seat's key, thereby skips the key generation.
+pub fn cached_key(seed: &[u8; 32], height: usize, dir: &Path) -> std::io::Result<JortsKey> {
+    let (sk, pk) = jorts_seeds(seed, height);
+    let path = dir.join(format!("jorts-{}-h{height}.leaves", hex(&pk[..16])));
+    if let Ok(bytes) = std::fs::read(&path) {
+        let leaves: Vec<[u8; jorts::N]> = bytes.chunks_exact(jorts::N).map(|c| c.try_into().expect("N bytes")).collect();
+        if bytes.len() % jorts::N == 0 {
+            if let Some(k) = JortsKey::from_leaves(sk, pk, height, leaves) {
+                return Ok(k);
+            }
+        }
+    }
+    let key = JortsKey::generate(sk, pk, height);
+    let next = dir.join(format!(".jorts-{}-h{height}.leaves.next", hex(&pk[..16])));
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&next)?;
+    f.write_all(key.leaf_digests().as_flattened())?;
+    f.sync_all()?;
+    std::fs::rename(&next, &path)?;
+    Ok(key)
 }
 
 impl JortsSeat {
@@ -328,19 +378,21 @@ impl JortsSeat {
     pub fn new(key: JortsKey, journal: Option<&Path>) -> std::io::Result<Self> {
         let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Jorts journal: {what}"));
         let mut st = JortsState { next_leaf: 0, by_statement: HashMap::new(), rotation: None, journal: None };
+        let leaves = jorts::leaves(key.height()) as u32;
         if let Some(p) = journal {
             let (j, records) = LeafJournal::open(p, &hex(&key.public_key()))?;
             for r in records {
                 let f: Vec<&str> = r.iter().map(String::as_str).collect();
-                let sig_of = |s: &str| parse_hex(s).filter(|s| s.len() == jorts::SIG_LEN).ok_or_else(|| bad("signature"));
+                let sig_len = jorts::sig_len(key.height());
+                let sig_of = |s: &str| parse_hex(s).filter(|s| s.len() == sig_len).ok_or_else(|| bad("signature"));
                 let h32 = |s: &str, what: &str| parse_hex_array::<32>(s).ok_or_else(|| bad(what));
                 if let ["rotate", digest, sig] = f[..] {
                     st.rotation = Some((h32(digest, "rotation digest")?, sig_of(sig)?));
-                    st.next_leaf = jorts::LEAVES as u32;
+                    st.next_leaf = leaves;
                     continue;
                 }
                 let ["endorse", n, acct, statement, lock, digest, sig] = f[..] else { return Err(bad("unreadable line")) };
-                let n: u32 = n.parse().map_err(|_| bad("leaf"))?;
+                let n: u32 = n.parse().ok().filter(|n| *n < leaves - 1).ok_or_else(|| bad("leaf"))?;
                 st.next_leaf = st.next_leaf.max(n + 1);
                 let key = (h32(acct, "account")?, h32(statement, "statement digest")?);
                 st.by_statement.insert(key, (h32(lock, "lock")?, h32(digest, "digest")?, sig_of(sig)?));
@@ -358,18 +410,12 @@ impl JortsSeat {
         seed_file.parent().unwrap_or_else(|| Path::new(".")).join(format!("jorts-{}.journal", hex(&pk[..16])))
     }
 
-    /// The key of `seed` ([`jorts_key_from_seed`]), read from `seed_file`, with its journal at
-    /// [`JortsSeat::journal_path`].
-    pub fn beside(seed: &[u8; 32], seed_file: &Path) -> std::io::Result<Self> {
-        let key = jorts_key_from_seed(seed);
+    /// The key of `seed` and `height`, read from `seed_file`, its public tree kept beside it
+    /// ([`cached_key`]), with its journal at [`JortsSeat::journal_path`].
+    pub fn beside(seed: &[u8; 32], seed_file: &Path, height: usize) -> std::io::Result<Self> {
+        let key = cached_key(seed, height, seed_file.parent().unwrap_or_else(|| Path::new(".")))?;
         let path = Self::journal_path(seed_file, &key.public_key());
         Self::new(key, Some(&path))
-    }
-
-    /// The key of a 32-byte seed ([`jorts_key_from_seed`]) with its journal: how a seat's
-    /// operator keeps it (its public key is the one the seat account pins).
-    pub fn from_seed(seed: &[u8; 32], journal: Option<&Path>) -> std::io::Result<Self> {
-        Self::new(jorts_key_from_seed(seed), journal)
     }
 
     #[must_use]
@@ -377,10 +423,17 @@ impl JortsSeat {
         self.key.public_key()
     }
 
+    /// The key's height: `2^height` leaves.
+    #[must_use]
+    pub fn height(&self) -> usize {
+        self.key.height()
+    }
+
     /// Leaves left.
     #[must_use]
     pub fn remaining(&self) -> u32 {
-        self.state.lock().map_or(0, |s| jorts::LEAVES as u32 - s.next_leaf.min(jorts::LEAVES as u32))
+        let leaves = jorts::leaves(self.key.height()) as u32;
+        self.state.lock().map_or(0, |s| leaves - s.next_leaf.min(leaves))
     }
 
     /// Sessions this key can still endorse: its leaves but the last, which no endorsement takes.
@@ -407,12 +460,12 @@ impl JortsSeat {
         }
         let leaf = st.next_leaf;
         // The last leaf is kept for the rotation to the next key.
-        if leaf as usize + 1 >= jorts::LEAVES {
+        if leaf as usize + 1 >= jorts::leaves(self.key.height()) {
             return Err(MpcError::Refused("the Jorts key's endorsing leaves are spent: rotate its root, or register a new seat if it is attested"));
         }
         let mut salt = [0u8; jorts::N];
         Prg::from_os().fill(&mut salt);
-        let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
+        let sig = self.key.sign(leaf, &digest, &salt).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
             f.append(&["endorse", &leaf.to_string(), &hex(&e.request), &hex(&e.statement_digest), &hex(&e.lock), &hex(&digest), &hex(&sig)])
                 .map_err(|_| MpcError::Protocol("Jorts journal"))?;
@@ -437,14 +490,15 @@ impl JortsSeat {
             Some(_) => return Err(MpcError::Refused("this key signed another rotation: its last leaf signs once")),
             None => {}
         }
-        let leaf = jorts::LEAVES as u32 - 1;
+        let leaves = jorts::leaves(self.key.height()) as u32;
+        let leaf = leaves - 1;
         let mut salt = [0u8; jorts::N];
         Prg::from_os().fill(&mut salt);
-        let sig = self.key.sign(leaf, &digest, &salt).map(|s| s.to_vec()).ok_or(MpcError::Protocol("Jorts signing"))?;
+        let sig = self.key.sign(leaf, &digest, &salt).ok_or(MpcError::Protocol("Jorts signing"))?;
         if let Some(f) = st.journal.as_mut() {
             f.append(&["rotate", &hex(&digest), &hex(&sig)]).map_err(|_| MpcError::Protocol("Jorts journal"))?;
         }
-        st.next_leaf = jorts::LEAVES as u32;
+        st.next_leaf = leaves;
         st.rotation = Some((digest, sig.clone()));
         Ok(sig)
     }
@@ -493,7 +547,15 @@ mod tests {
     }
 
     fn verify(pk: &[u8; jorts::PK_LEN], e: &Endorsement, sig: &[u8]) -> Option<u32> {
-        jorts::verify(&Keccak256, pk, &e.digest(&Keccak256), sig.try_into().ok()?)
+        jorts::verify(&Keccak256, pk, 10, &e.digest(&Keccak256), sig)
+    }
+
+    /// A key of a seat process's height (65,536 leaves): made once, then rebuilt from its leaves
+    /// for each use (a `JortsSeat` owns its key).
+    fn seat_key() -> JortsKey {
+        static K: std::sync::OnceLock<JortsKey> = std::sync::OnceLock::new();
+        let k = K.get_or_init(|| JortsKey::generate([0x16; 32], [0x61; jorts::N], jorts::SEAT_HEIGHT));
+        JortsKey::from_leaves([0x16; 32], [0x61; jorts::N], jorts::SEAT_HEIGHT, k.leaf_digests().to_vec()).unwrap()
     }
 
     fn journal(name: &str) -> std::path::PathBuf {
@@ -508,7 +570,7 @@ mod tests {
     #[test]
     fn jorts_seat_endorses_once_per_account_and_statement_and_never_reuses_a_leaf() {
         let path = journal("endorse");
-        let key = || JortsKey::generate([5; 32], [6; jorts::N]);
+        let key = || JortsKey::generate([5; 32], [6; jorts::N], 10);
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         let pk = seat.public_key();
         let (a, b, c) = (end(1, 1), end(1, 2), end(2, 1));
@@ -518,6 +580,7 @@ mod tests {
         assert!(seat.endorse(&b).is_err());
         assert!(seat.endorse(&Endorsement { seat: [4; 32], ..a }).is_err(), "the same pair for another seat");
         assert_eq!(seat.remaining(), 1024 - 1);
+        assert_eq!(ReleaseKey::height(&seat), 10);
         // The same endorsement again: the very signature, no leaf spent; another account: the next leaf.
         assert_eq!(seat.endorse(&a).unwrap(), sa);
         assert_eq!(verify(&pk, &c, &seat.endorse(&c).unwrap()), Some(1));
@@ -546,7 +609,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let seed_file = dir.join("seat.seed");
-        let seat = JortsSeat::beside(&[7; 32], &seed_file).unwrap();
+        let seat = JortsSeat::beside(&[7; 32], &seed_file, 10).unwrap();
         let path = JortsSeat::journal_path(&seed_file, &seat.public_key());
         assert!(path.exists() && path.starts_with(&dir));
         let (a, b) = (end(1, 1), end(1, 2));
@@ -555,25 +618,25 @@ mod tests {
         assert!(seat.endorse(&Endorsement { statement_digest: [8; 32], ..b }).is_ok(), "another session's statement");
         assert_eq!(seat.endorse(&a).unwrap(), sa);
         // Every process that holds the seed finds this journal, locked.
-        assert!(JortsSeat::beside(&[7; 32], &seed_file).is_err(), "held by this process");
+        assert!(JortsSeat::beside(&[7; 32], &seed_file, 10).is_err(), "held by this process");
         drop(seat);
-        let seat = JortsSeat::beside(&[7; 32], &seed_file).unwrap();
+        let seat = JortsSeat::beside(&[7; 32], &seed_file, 10).unwrap();
         assert_eq!(seat.endorse(&a).unwrap(), sa);
         assert!(seat.endorse(&b).is_err());
         drop(seat);
         // Another key's journal, or one without a key line, is refused.
-        let other = JortsKey::generate([5; 32], [6; jorts::N]);
+        let other = JortsKey::generate([5; 32], [6; jorts::N], 10);
         assert!(JortsSeat::new(other, Some(&path)).is_err(), "the journal of another key");
         // A line of a format this build does not write (a signed release's) is refused, not skipped.
         let old = dir.join("old.journal");
-        let k = JortsKey::generate([5; 32], [6; jorts::N]);
+        let k = JortsKey::generate([5; 32], [6; jorts::N], 10);
         let d = end(5, 1).digest(&Keccak256);
-        let line = format!("release-d 3 {} {} {} {}", hex(&[5; 32]), hex(&[2; 32]), hex(&d), hex(&[0xab; jorts::SIG_LEN]));
+        let line = format!("release-d 3 {} {} {} {}", hex(&[5; 32]), hex(&[2; 32]), hex(&d), hex(&[0xab; jorts::sig_len(10)]));
         std::fs::write(&old, format!("key {}\n{line}\n", hex(&k.public_key()))).unwrap();
         assert!(JortsSeat::new(k, Some(&old)).is_err(), "a line of another format");
         let bare = dir.join("bare.journal");
         std::fs::write(&bare, format!("leaf 5 {} {}\n", hex(&[1; 32]), hex(&[9; 32]))).unwrap();
-        assert!(JortsSeat::new(JortsKey::generate([5; 32], [6; jorts::N]), Some(&bare)).is_err(), "no key line");
+        assert!(JortsSeat::new(JortsKey::generate([5; 32], [6; jorts::N], 10), Some(&bare)).is_err(), "no key line");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -613,7 +676,7 @@ mod tests {
     /// sol-review-2 G3(a): a journal that cannot be read entirely is an error, never a fresh key.
     #[test]
     fn an_unreadable_journal_is_refused_not_restarted_at_leaf_zero() {
-        let key = || JortsKey::generate([5; 32], [6; jorts::N]);
+        let key = || JortsKey::generate([5; 32], [6; jorts::N], 10);
         let path = journal("bad");
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         seat.endorse(&end(1, 1)).unwrap();
@@ -625,15 +688,21 @@ mod tests {
         let head = format!("key {}\n", hex(&key().public_key()));
         std::fs::write(&path, format!("{head}leaf 5 zz zz\n")).unwrap();
         assert!(JortsSeat::new(key(), Some(&path)).is_err(), "a malformed line");
+        // An endorsement on a leaf past the key's endorsing ones (the last is the rotation's).
+        let past = format!("endorse 1023 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::sig_len(10)]));
+        std::fs::write(&path, format!("{head}{past}\n")).unwrap();
+        assert!(JortsSeat::new(key(), Some(&path)).is_err(), "the rotation's leaf as an endorsement's");
         let _ = std::fs::remove_file(&path);
     }
 
     /// Review K13 (Kimi, product path): after the journal is lost, the documented recovery (rotate
-    /// with the reserved last leaf) signs with leaf 1023, not with the next leaf a fresh journal
-    /// would give (leaf 0, which signed an endorsement before the loss).
+    /// with the reserved last leaf) signs with the last leaf (65,535 at the seat's height), not
+    /// with the next leaf a fresh journal would give (leaf 0, which signed an endorsement before
+    /// the loss).
     #[test]
     fn a_rotation_after_a_lost_journal_signs_with_the_reserved_leaf() {
-        let key = || JortsKey::generate([7; 32], [8; jorts::N]);
+        let key = seat_key;
+        let verify = |pk: &[u8; jorts::PK_LEN], e: &Endorsement, sig: &[u8]| jorts::verify(&Keccak256, pk, jorts::SEAT_HEIGHT, &e.digest(&Keccak256), sig);
         let path = journal("lost");
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
         let first = seat.endorse(&end(1, 1)).unwrap();
@@ -650,20 +719,28 @@ mod tests {
             new_expiry: 99,
         };
         let sig = seat.rotate(&rotation).unwrap();
-        assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), &rotation.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(1023));
+        assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), jorts::SEAT_HEIGHT, &rotation.digest(&Keccak256), &sig), Some(65_535));
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The last leaf is the rotation's: endorsements stop one short of it, the rotation signs with it
-    /// (over `ix::Rotation::digest`, as the program checks), and nothing signs after it.
+    /// The last leaf is the rotation's, at the seat's height: endorsements stop one short of it
+    /// (65,534 of them: leaves 0 to 65,533), the rotation signs with leaf 65,535 (over
+    /// `ix::Rotation::digest`, as the program checks), and nothing signs after it.
     #[test]
     fn the_last_leaf_is_kept_for_the_rotation() {
-        let key = || JortsKey::generate([5; 32], [6; jorts::N]);
+        let key = seat_key;
         let path = journal("rotate");
-        let spent = format!("endorse 1022 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::SIG_LEN]));
+        const H: usize = jorts::SEAT_HEIGHT;
+        let h = H;
+        let fresh = JortsSeat::new(key(), None).unwrap();
+        assert_eq!((fresh.remaining(), fresh.endorsements_left()), (65_536, 65_535));
+        let spent = format!("endorse 65533 {} {} {} {} {}", hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[9; 32]), hex(&[0xab; jorts::sig_len(H)]));
         std::fs::write(&path, format!("key {}\n{spent}\n", hex(&key().public_key()))).unwrap();
         let seat = JortsSeat::new(key(), Some(&path)).unwrap();
-        assert!(seat.endorse(&end(1, 1)).is_err(), "leaf 1023 is not an endorsement's");
+        assert_eq!((seat.remaining(), seat.endorsements_left()), (2, 1), "leaf 65,534 left to endorse, then the rotation's");
+        let sig = seat.endorse(&end(1, 1)).unwrap();
+        assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), h, &end(1, 1).digest(&Keccak256), &sig), Some(65_534));
+        assert!(seat.endorse(&end(3, 3)).is_err(), "leaf 65,535 is not an endorsement's");
         let rotation = pqtlsn_sol_wire::ix::Rotation {
             program_id: [1; 32],
             seat: [2; 32],
@@ -673,7 +750,7 @@ mod tests {
             new_expiry: 99,
         };
         let sig = seat.rotate(&rotation).unwrap();
-        assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), &rotation.digest(&Keccak256), sig.as_slice().try_into().unwrap()), Some(1023));
+        assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), h, &rotation.digest(&Keccak256), &sig), Some(65_535));
         // A retry of the same rotation, also after a restart, gets the same signature; another
         // rotation, or an endorsement, gets nothing: the last leaf signs one message.
         assert_eq!(seat.rotate(&rotation).unwrap(), sig);
@@ -684,5 +761,35 @@ mod tests {
         assert!(seat.endorse(&end(2, 2)).is_err(), "an endorsement after the rotation");
         assert_eq!(seat.remaining(), 0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The key's public tree is kept beside the seed: made and written the first time, read back
+    /// after (the same key, no generation), made again over a file of the wrong length. One seed's
+    /// keys of two heights share no leaf: their seeds differ.
+    #[test]
+    fn the_public_tree_is_kept_beside_the_seed() {
+        let dir = std::env::temp_dir().join(format!("pqtlsn-jorts-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = cached_key(&[3; 32], 9, &dir).unwrap();
+        assert_eq!(made.public_key(), jorts_key_from_seed(&[3; 32], 9).public_key());
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(files.len(), 1, "one file, nothing left beside it: {files:?}");
+        assert_eq!(std::fs::metadata(&files[0]).unwrap().len(), 512 * 20);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&files[0]).unwrap().permissions()) & 0o777, 0o600);
+        // Read back: a tree whose leaves are the file's (one flipped leaf gives another root).
+        let mut bytes = std::fs::read(&files[0]).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&files[0], &bytes).unwrap();
+        assert_ne!(cached_key(&[3; 32], 9, &dir).unwrap().public_key(), made.public_key(), "read, not made");
+        // A file of the wrong length is made again.
+        std::fs::write(&files[0], &bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(cached_key(&[3; 32], 9, &dir).unwrap().public_key(), made.public_key());
+        assert_eq!(std::fs::metadata(&files[0]).unwrap().len(), 512 * 20);
+        // Another height of the same seed: other seeds, so no leaf in common.
+        assert_ne!(jorts_seeds(&[3; 32], 9), jorts_seeds(&[3; 32], 10));
+        assert_ne!(jorts_seeds(&[3; 32], 9).0, jorts_seeds(&[3; 32], 10).0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

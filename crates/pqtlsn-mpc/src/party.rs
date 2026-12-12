@@ -77,6 +77,13 @@ pub enum Fault {
     /// tail of its own under `CATS_1` in place of the agreed one, through its relay
     /// ([`crate::relay`]), and sign the agreed one.
     ForgeTail,
+    /// (Prover, a list of requests) make one record fewer than the list has: skip its last
+    /// `request-next` phase and go on to the response.
+    ShortList,
+    /// (Prover, response check) show the seat a stream that crosses the response limit though the
+    /// server's did not: its last record dropped (the `close_notify`), then copies of the one
+    /// before with one ciphertext bit flipped, one past the record limit.
+    PadOver,
 }
 
 pub struct Party {
@@ -275,20 +282,34 @@ pub fn all_ok<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
 mod tests {
     use super::*;
 
+    /// Coins agree, and a party that opens to something other than it committed to is caught: no
+    /// honest party takes the opening, the first honest party to check it names the cheat and aborts
+    /// the session, and the session's verdict ([`all_ok`]) is that cheat. Another honest party may
+    /// find the session aborted (`PeerAborted`) before it checks: it stops there, as an honest party
+    /// does once the session is dead. With one honest party there is nobody to stop it first, so it
+    /// always checks. Every position of the cheater, two and three parties.
     #[test]
     fn coins_agree_and_bad_openings_are_caught() {
-        let (mut parties, _) = local_parties(3);
-        let coins = all_ok(run_all(&mut parties, |p| p.coin())).unwrap();
-        assert!(coins.iter().all(|c| *c == coins[0]));
-        // Party 1 opens to something other than what it committed to.
-        let results = run_all(&mut parties, |p| {
-            let mut c = p.commit(b"x", vec![p.me() as u8])?;
-            if p.me() == 1 {
-                c.data = vec![9];
+        for n in [2, 3] {
+            for cheater in 0..n {
+                let (mut parties, _) = local_parties(n);
+                let coins = all_ok(run_all(&mut parties, |p| p.coin())).unwrap();
+                assert!(coins.iter().all(|c| *c == coins[0]));
+                let results = run_all(&mut parties, |p| {
+                    let mut c = p.commit(b"x", vec![p.me() as u8])?;
+                    if p.me() == cheater {
+                        c.data = vec![9];
+                    }
+                    p.reveal(c)
+                });
+                let caught = MpcError::Cheat { check: Check::Commitment, peer: Some(cheater) };
+                for (i, r) in results.iter().enumerate().filter(|(i, _)| *i != cheater) {
+                    let stopped = n > 2 && *r == Err(MpcError::PeerAborted);
+                    assert!(*r == Err(caught.clone()) || stopped, "{n} parties, party {cheater} cheating: party {i} returned {r:?}");
+                }
+                assert!(results.iter().any(|r| *r == Err(caught.clone())), "{n} parties, party {cheater} cheating: nobody caught it");
+                assert_eq!(all_ok(results).err(), Some(caught));
             }
-            p.reveal(c)
-        });
-        assert_eq!(results[0], Err(MpcError::Cheat { check: Check::Commitment, peer: Some(1) }));
-        assert_eq!(results[2], Err(MpcError::Cheat { check: Check::Commitment, peer: Some(1) }));
+        }
     }
 }

@@ -79,7 +79,8 @@ impl Lock {
     pub fn heap_len(&self) -> usize {
         self.entries.iter().map(|e| e.krate.len() + e.version.len()).sum()
     }
-    /// `Post` data (after the tag) for the entries, in batches of at most `max_bytes` each.
+    /// `Post` data (after the tag) for the entries, in batches of at most `max_bytes` each (see
+    /// [`post_room`] for the most one transaction holds).
     pub fn post_batches(&self, max_bytes: usize) -> Vec<Vec<u8>> {
         let mut out: Vec<Vec<u8>> = Vec::new();
         for e in &self.entries {
@@ -94,6 +95,27 @@ impl Lock {
         }
         out
     }
+}
+
+/// The most `Post` data bytes one transaction holds, where `fits(n)` says whether a transaction
+/// of a `Post` with `n` bytes of data fits (the cluster's sender: a v1 transaction of 4,096 B
+/// where the cluster takes one, else a legacy one of 1,232 B). At least the smallest batch.
+pub fn post_room(fits: impl Fn(usize) -> bool) -> usize {
+    // One entry at most: a count, two names of 64 bytes with their lengths, a checksum.
+    let one = 1 + 2 * (1 + 64) + 32;
+    let (mut lo, mut hi) = (one, pqtlsn_sol_seat::soltx::V1_MAX);
+    if !fits(lo) {
+        return lo;
+    }
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
 }
 
 /// Why attestation `att` (its bytes) is not of `lock`, the closure a reader computed for the
@@ -127,23 +149,34 @@ pub fn closure_objection(att: &[u8], lock: &Lock, allow_others: bool) -> Option<
 }
 
 /// What a keeper pays out for one reading an attestation under `lists` counts, the least bounty
-/// that never leaves it out of pocket: the escrow of its request (`request::escrow_total`, the fees
-/// and the builders' shares) at the stock floors (`pqtlsn_sol_wire::fees::Floors`) of a checked
-/// request (a keeper's requests take the check). With no prover listed the keeper proves itself:
-/// the seat's floor of a self request, 451.5 DREGG. With provers listed it names one in a pool
-/// request: the seat's and the prover's floors for a sentry's template (one started KiB). The
-/// default `--bounty` and `--flag-bounty` of `lockfile attest`.
+/// that never leaves it out of pocket: its share of the escrow of the batch request it reads in
+/// (`request::escrow_total`, the fees and the builders' shares, at the stock floors
+/// `pqtlsn_sol_wire::fees::Floors` of a checked request of [`crate::cli::sentry::checksum_batch`]
+/// readings of [`crate::cli::sentry::VERSION_RESPONSE`] bytes each, declaring the largest byte
+/// limit), divided by the readings. With no prover listed the keeper proves itself (a self
+/// request); with provers listed it names one in a pool request, whose template list is priced
+/// too. The default `--bounty` and `--flag-bounty` of `lockfile attest`.
 #[must_use]
 pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
+    use pqtlsn_sol_wire::account::request as rq;
     use pqtlsn_sol_wire::fees::{Asked, Floors};
+    let per = crate::cli::sentry::VERSION_RESPONSE;
+    let n = crate::cli::sentry::checksum_batch(per);
+    let asked = |template_len| Asked {
+        template_len,
+        checked: true,
+        requests: n as u8,
+        max_records: (3 * n + 2).min(usize::from(rq::LARGEST_RECORDS)) as u16,
+        max_bytes: rq::MAX_BUFFER,
+    };
     let (prover, template_len) = if lists.provers.is_empty() {
         (0, 0)
     } else {
-        let asked = Asked { template_len: pqtlsn_registry_sentry::MAX_REQUEST + 8, checked: true };
-        (Floors::PROVER.floor(asked).total, asked.template_len)
+        let len = n * (pqtlsn_registry_sentry::MAX_REQUEST + 8);
+        (Floors::PROVER.floor(asked(len)).total, len)
     };
-    let seat = Floors::SEAT.floor(Asked { template_len, checked: true }).total;
-    pqtlsn_sol_wire::account::request::escrow_total(prover, seat).unwrap_or(u64::MAX)
+    let seat = Floors::SEAT.floor(asked(template_len)).total;
+    rq::escrow_total(prover, seat).map_or(u64::MAX, |t| t.div_ceil(n as u64))
 }
 
 /// `Create`'s terms.
@@ -193,8 +226,7 @@ impl AttIx {
     }
 
     /// `Create` for `lock`; the attestation account must exist, this program's, of
-    /// [`pqtlsn_lockfile_attestation::len`] zero bytes (see [`Self::account_len`]). Refused if
-    /// the lists are.
+    /// [`Self::account_len`] zero bytes. Refused if the lists are.
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
@@ -242,29 +274,30 @@ impl AttIx {
         Ok(self.ix(accounts, d))
     }
 
-    /// The attestation's bytes for `lock` under `quorum` (each entry keeps the seats it counted).
-    pub fn account_len(lock: &Lock, quorum: u8) -> usize {
-        la::len(lock.entries.len(), usize::from(quorum), lock.heap_len())
+    /// The attestation's bytes for `lock` under `quorum` (each entry keeps the seats it counted)
+    /// and `lists` (kept exactly their length); refused as [`crate::sentry::Lists::wire`] refuses.
+    pub fn account_len(lock: &Lock, quorum: u8, lists: &crate::sentry::Lists) -> crate::profile::Res<usize> {
+        Ok(la::len(lock.entries.len(), usize::from(quorum), lock.heap_len(), lists.wire()?.len()))
     }
 
     pub fn post(&self, payer: Address, att: Address, batch: &[u8]) -> Instruction {
         self.ix(vec![AccountMeta::readonly_signer(payer), w(att)], [&[1u8][..], batch].concat())
     }
 
-    /// `Fill {index}` with the open crates.io reading `request` (served by `seat`) under `sentry`
-    /// (the attestation's), paying `requester_token` while OPEN.
-    pub fn fill(&self, att: Address, sentry: Address, request: Address, seat: Address, requester_token: Address, index: u16) -> Instruction {
+    /// `Fill {index, at}` with response `at` of the open crates.io reading `request` under
+    /// `sentry` (the attestation's), paying `requester_token` while OPEN.
+    pub fn fill(&self, att: Address, sentry: Address, request: Address, requester_token: Address, index: u16, at: &crate::sentry::At) -> Instruction {
         let accounts = vec![
             w(att),
             r(sentry),
             r(request),
-            r(crate::attest::attestation_address(&self.base, &seat)),
+            r(at.results),
             w(self.escrow(&att)),
             w(requester_token),
             r(self.mint),
             r(crate::TOKEN_2022),
         ];
-        self.ix(accounts, [&[2u8][..], &index.to_le_bytes()].concat())
+        self.ix(accounts, [&[2u8][..], &index.to_le_bytes(), &at.bytes()].concat())
     }
 
     /// `Reuse {index, which}`: while POSTING, count the first (`latest` false) or latest reading of
@@ -273,11 +306,10 @@ impl AttIx {
         self.ix(vec![w(att), r(artifact)], [&[8u8][..], &index.to_le_bytes(), &[u8::from(latest)]].concat())
     }
 
-    /// `Sweep {first, n}` with the OSV batch reading `request` (served by `seat`) of entries
-    /// `first .. first + n` under `osv_sentry`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sweep(&self, caller: Address, att: Address, osv_sentry: Address, request: Address, seat: Address, first: u16, n: u16) -> Instruction {
-        let accounts = vec![rs(caller), w(att), r(osv_sentry), r(request), r(crate::attest::attestation_address(&self.base, &seat))];
+    /// `Sweep {first, n}` with the OSV batch reading `request` of entries `first .. first + n`
+    /// under `osv_sentry`.
+    pub fn sweep(&self, caller: Address, att: Address, osv_sentry: Address, request: Address, first: u16, n: u16) -> Instruction {
+        let accounts = vec![rs(caller), w(att), r(osv_sentry), r(request)];
         self.ix(accounts, [&[7u8][..], &first.to_le_bytes(), &n.to_le_bytes()].concat())
     }
 
@@ -301,9 +333,9 @@ impl AttIx {
         crate::pda(&[la::layout::FLAG_SEED, att, &index.to_le_bytes(), &[kind]], &self.program)
     }
 
-    /// `Flag {index, kind}` with the reading `request` (served by `seat`) under `source_sentry`
-    /// (the attestation's sentry for a yank, its OSV sentry for an advisory, whose batch covers the
-    /// entries `batch` = (first, n)), `payer` paying a new flag's rent. A flag's confirmation while
+    /// `Flag {index, kind}` with the reading `reading` of `request` under
+    /// `source_sentry` (the attestation's sentry for a yank, its OSV sentry for an advisory),
+    /// `payer` paying a new flag's rent. A flag's confirmation while
     /// the pool pays needs `requester_tokens`, one per counted seat in the order counted
     /// ([`flag_payees`]); otherwise they are not read.
     #[allow(clippy::too_many_arguments)]
@@ -315,17 +347,22 @@ impl AttIx {
         kind: u8,
         source_sentry: Address,
         request: Address,
-        seat: Address,
-        batch: Option<(u16, u16)>,
+        reading: FlagReading<'_>,
         requester_tokens: &[Address],
     ) -> Instruction {
+        // The results account is read for a yank's response of a list; an advisory's batch is one
+        // request, and the request stands in its place.
+        let results = match reading {
+            FlagReading::Yank(at) => at.results,
+            FlagReading::Advisory { .. } => request,
+        };
         let mut accounts = vec![
             AccountMeta::writable_signer(payer),
             w(att),
             w(self.flag_address(&att, index, kind)),
             r(source_sentry),
             r(request),
-            r(crate::attest::attestation_address(&self.base, &seat)),
+            r(results),
             w(self.escrow(&att)),
             r(self.mint),
             r(crate::TOKEN_2022),
@@ -333,21 +370,33 @@ impl AttIx {
         ];
         accounts.extend(requester_tokens.iter().map(|&t| w(t)));
         let mut d = [&[6u8][..], &index.to_le_bytes(), &[kind]].concat();
-        if let Some((first, n)) = batch {
-            d.extend(first.to_le_bytes());
-            d.extend(n.to_le_bytes());
+        match reading {
+            FlagReading::Yank(at) => d.extend(at.bytes()),
+            FlagReading::Advisory { first, n } => {
+                d.extend(first.to_le_bytes());
+                d.extend(n.to_le_bytes());
+            }
         }
         self.ix(accounts, d)
     }
 }
 
-/// The requesters a `Flag` with `request` (from `seat`, of `requester`) would pay if it confirms
-/// the flag whose account is `flag` (None if not created yet), in the order counted: the counted
-/// ones, then this one. Empty unless that reaches `quorum`.
-pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, seat: &Address, requester: &Address) -> Vec<Address> {
+/// The reading a `Flag` names: a crates.io response saying `yanked: true` (a yank), or an OSV
+/// batch reading of the entries `first .. first + n` (an advisory).
+#[derive(Clone, Copy, Debug)]
+pub enum FlagReading<'a> {
+    Yank(&'a crate::sentry::At),
+    Advisory { first: u16, n: u16 },
+}
+
+/// The requesters a `Flag` with `request` (from a seat counting as `counts_as` under the
+/// attestation's lists: its address if listed, its platform if attested; of `requester`) would pay
+/// if it confirms the flag whose account is `flag` (None if not created yet), in the order counted:
+/// the counted ones, then this one. Empty unless that reaches `quorum`.
+pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, counts_as: &[u8; 32], requester: &Address) -> Vec<Address> {
     let Some(v) = la::View::new(att) else { return vec![] };
     let fv = flag.and_then(la::FlagView::new);
-    if fv.is_some_and(|f| f.confirmed() || f.counted(seat)) {
+    if fv.is_some_and(|f| f.confirmed() || f.counted(counts_as)) {
         return vec![];
     }
     let mut out: Vec<Address> = fv.map(|f| (0..f.n_counted()).filter_map(|k| f.evidence(k)).map(|e| e.requester).collect()).unwrap_or_default();
@@ -456,15 +505,15 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
     }
 
     /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
-    /// default: 451.5 DREGG proving itself (430 for the checked seat, 5% to the builders); with a
+    /// default: 81.9 DREGG proving itself (78 for the checked seat, 5% to the builders); with a
     /// prover named, the prover's checked fee and one KiB of template too, and the seat's KiB.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
         use pqtlsn_sol_wire::fees::DREGG;
         let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };
-        assert_eq!(default_bounty(&open), 451 * DREGG + DREGG / 2);
+        assert_eq!(default_bounty(&open), 81 * DREGG + 900_000);
         let named = crate::sentry::Lists { provers: vec![[2; 32]], ..open };
-        assert_eq!(default_bounty(&named), (2_900 + 330 + 430 + 50) * DREGG * 105 / 100);
+        assert_eq!(default_bounty(&named), (80_000_000 + 4_200_000 + 78_000_000 + 4_200_000) * 105 / 100);
         assert!(default_bounty(&named) > default_bounty(&crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }));
     }
 

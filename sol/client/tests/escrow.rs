@@ -64,7 +64,7 @@ fn price_query() -> Query {
 
 /// B's own seat's Jorts key, for the test whose evidence the base program fulfils itself.
 fn b_key() -> JortsKey {
-    JortsKey::generate([3; 32], [0x42; 20])
+    JortsKey::generate([3; 32], [0x42; 20], 10)
 }
 
 struct World {
@@ -157,8 +157,8 @@ impl World {
 
     /// A seat of `owner` made by the base program's `CreateSeat`.
     fn seat(&mut self, owner: &Keypair, pk: &[u8; 40]) -> Address {
-        self.send("create_seat", &[self.ix.create_seat(owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY, &[0x1c; 32])], owner).unwrap();
-        self.ix.pdas.seat(&owner.pubkey(), &GENESIS, pk, SEAT_EXPIRY, &[0x1c; 32])
+        self.send("create_seat", &[self.ix.create_seat(owner.pubkey(), &GENESIS, pk, 10, SEAT_EXPIRY, &[0x1c; 32])], owner).unwrap();
+        self.ix.pdas.seat(&owner.pubkey(), &GENESIS, pk, 10, SEAT_EXPIRY, &[0x1c; 32])
     }
 
     fn send(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, String> {
@@ -166,6 +166,22 @@ impl World {
         let tx = tx(ixs, payer, self.svm.latest_blockhash());
         let bytes = wincode::serialize(&tx).unwrap().len();
         assert!(bytes <= 1232, "{label}: {bytes} B");
+        match self.svm.send_transaction(tx) {
+            Ok(m) => {
+                self.cu.push((label.into(), m.compute_units_consumed));
+                Ok(m.compute_units_consumed)
+            }
+            Err(e) => Err(format!("{label}: {:?} {}", e.err, e.meta.logs.join("\n"))),
+        }
+    }
+
+    /// [`World::send`] as a v1 transaction (up to 4,096 bytes, as devnet and mainnet take): how a
+    /// client uploads a response.
+    fn send_v1(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair) -> Result<u64, String> {
+        self.svm.expire_blockhash();
+        let tx = v1_tx(ixs, &[payer], self.svm.latest_blockhash())?;
+        let bytes = wincode::serialize(&tx).unwrap().len();
+        assert!(bytes <= soltx::V1_MAX, "{label}: {bytes} B");
         match self.svm.send_transaction(tx) {
             Ok(m) => {
                 self.cu.push((label.into(), m.compute_units_consumed));
@@ -339,6 +355,93 @@ impl World {
         assert!(self.settle(bet).is_err(), "settled before its time");
         self.warp(end + 1);
         self.settle(bet)
+    }
+
+    /// A self-proving request of `a`'s naming B's own seat, with the bet's question, which the base
+    /// program fulfils itself: a canned TLS session (real ChaCha20-Poly1305 records, saying 0.0421,
+    /// dated [`DATE`]) endorsed and released under B's seat's real Jorts key, committed by `a` in
+    /// the transactions `commit::upload` plans, and released with its first `Open` in one
+    /// transaction (as a seat sends it), which opens it whole. Returns the FULFILLED request.
+    fn b_seat_reading(&mut self, a: &Keypair, nonce: u64) -> Address {
+        let n = self.n.insecure_clone();
+        let q = price_query().encode();
+        let slot = self.now().0;
+        let terms = pqtlsn_sol_wire::ix::CreateRequest {
+            nonce,
+            prover_fee: 0,
+            seat_fee: 100_000,
+            deadline_slot: slot + 500,
+            mode: rq::MODE_SELF,
+            shape: rq::SHAPE_JOINT,
+            prover_pay: rq::PAY_ON_ANSWER,
+            check: 0,
+            engines: rq::ENGINES_ANY,
+            n_requests: 1,
+            max_response_records: 0,
+            max_response_bytes: 0,
+            prover: [0; 32],
+            spki_sha256: SPKI,
+            server_name: NAME,
+            template: template(),
+            url: b"https://api.example.com/v1/price?symbol=DREGG",
+            query: &q,
+        };
+        self.send("create_request", &[self.ix.create_request(a.pubkey(), a.pubkey(), self.a_token, &[self.seat_b], &terms)], a).unwrap();
+        let req = self.ix.pdas.request(&a.pubkey(), nonce);
+        let body = "{\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421}}";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let sats = [0x3c; 32];
+        let ctx = canned::Context {
+            program_id: self.base,
+            genesis: GENESIS,
+            request_account: req,
+            submitter: a.pubkey(),
+            seat: self.seat_b,
+            server_id: digest::server_id(&Keccak256, NAME, &SPKI).unwrap(),
+            template: template(),
+            time_unix: self.now().1 as u64,
+        };
+        let s = canned::session(&ctx, sats, [0x3c; 32], canned::records(&canned::Spec::new(resp.as_bytes()), &sats));
+        let buf = s.buffer();
+        // B's seat endorsed the session: its Jorts signature over this instance of the request, the
+        // statement, the records, its release lock and its commit-by slot.
+        let d = self.data(&req);
+        let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        let commit_by = (self.now().0 + pqtlsn_sol_seat::chain::commit_window(buf.len())).min(at(rq::DEADLINE_SLOT));
+        let e = s.endorsement(self.base, req, at(rq::CREATED_SLOT), 0, self.seat_b, commit_by);
+        // A leaf of its own for each request.
+        let endorsement = e.in_buffer(&b_key().sign(nonce as u32 % 1_000, &e.digest(&Keccak256), &[5; 20]).unwrap()).unwrap();
+        let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + endorsement.len() + buf.len());
+        let statement = s.statement_bytes();
+        let c = Commitment {
+            program: self.base,
+            submitter: a.pubkey(),
+            request: req,
+            seat: self.seat_b,
+            statement: &statement,
+            endorsement: &endorsement,
+            records: &buf,
+            pad: s.pad,
+            salt: s.salt,
+            bond: None,
+        };
+        // The buffer, the writes and `Commit`, in the v1 transactions a client sends on a v1 cluster:
+        // one, for a response this small.
+        let blockhash = self.svm.latest_blockhash();
+        let fits = |ixs: &[Instruction]| v1_tx(ixs, &[a], blockhash).is_ok_and(|t| wincode::serialize(&t).unwrap().len() <= soltx::V1_MAX);
+        for stage in commit::upload(&c, true, rent, fits) {
+            for ixs in stage {
+                self.send_v1("upload", &ixs, a).unwrap();
+            }
+        }
+        // B's seat releases with the token its endorsement locked, and the first `Open` rides along.
+        let both = self.ix.release_and_open(n.pubkey(), req, self.seat_b, &s.masked(), &s.token, &self.data(&req)).expect("committed");
+        self.send("release+open", &both, &n).unwrap();
+        assert_eq!(self.data(&req)[rq::STATE], rq::FULFILLED);
+        req
     }
 
     fn row(&self, bet: &Address) -> (u8, u8, u8) {
@@ -678,9 +781,13 @@ fn propose_refuses_terms_without_a_neutral_seat_or_out_of_shape() {
     assert!(w.propose_with(&p, &seats).is_err(), "the same bet twice");
     // The terms as stored, and the hash over them.
     let d = w.data(&ok);
-    assert_eq!(pqtlsn_escrow::terms_hash(&Keccak256, &d).unwrap(), w.terms_hash(&ok));
-    assert_eq!(pqtlsn_escrow::Bet(&d).query(), &qb[..]);
-    assert_eq!(d.len(), B::LEN);
+    let k = Bet::read(&d).unwrap();
+    assert_eq!(pqtlsn_escrow::terms_hash(&Keccak256, &k), w.terms_hash(&ok));
+    assert_eq!(k.query(), &qb[..]);
+    // Sized to its terms: one key, a 4-byte strike, a 15-byte name and one neutral seat make 631
+    // bytes, and the bet holds the rent of those alone.
+    assert_eq!(d.len(), 631);
+    assert_eq!(w.lamports(&ok), w.svm.minimum_balance_for_rent_exemption(631));
 }
 
 #[test]
@@ -795,86 +902,10 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     let before = (w.balance(&w.a_token), w.balance(&w.b_token));
     let bet = w.active(1, 1, 1);
     let (a, b, n) = (w.a.insecure_clone(), w.b.insecure_clone(), w.n.insecure_clone());
-    // A creates a self-proving request naming B's seat, with the bet's question.
-    let q = price_query().encode();
-    let slot = w.now().0;
-    let terms = pqtlsn_sol_wire::ix::CreateRequest {
-        nonce: 77,
-        prover_fee: 0,
-        seat_fee: 100_000,
-        deadline_slot: slot + 500,
-        mode: rq::MODE_SELF,
-        shape: rq::SHAPE_JOINT,
-        prover_pay: rq::PAY_ON_ANSWER,
-        check: 0,
-        engines: rq::ENGINES_ANY,
-        prover: [0; 32],
-        spki_sha256: SPKI,
-        server_name: NAME,
-        template: template(),
-        url: b"https://api.example.com/v1/price?symbol=DREGG",
-        query: &q,
-    };
-    w.send("create_request", &[w.ix.create_request(a.pubkey(), a.pubkey(), w.a_token, &[w.seat_b], &terms)], &a).unwrap();
-    let req = w.ix.pdas.request(&a.pubkey(), 77);
-    let body = "{\"data\":{\"symbol\":\"DREGG\",\"price\":0.0421}}";
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let sats = [0x3c; 32];
-    let ctx = canned::Context {
-        program_id: w.base,
-        genesis: GENESIS,
-        request_account: req,
-        submitter: a.pubkey(),
-        seat: w.seat_b,
-        server_id: digest::server_id(&Keccak256, NAME, &SPKI).unwrap(),
-        template: template(),
-        time_unix: w.now().1 as u64,
-    };
-    let s = canned::session(&ctx, sats, [0x3c; 32], canned::records(&canned::Spec::new(resp.as_bytes()), &sats));
-    let buf = s.buffer();
-    // B's seat endorsed the session: its Jorts signature over this instance of the request, the
-    // statement, the records, its release lock and its commit-by slot.
-    let d = w.data(&req);
-    let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
-    let commit_by = (w.now().0 + pqtlsn_sol_seat::chain::commit_window(buf.len())).min(at(rq::DEADLINE_SLOT));
-    let e = s.endorsement(w.base, req, at(rq::CREATED_SLOT), 0, w.seat_b, commit_by);
-    let endorsement = e.in_buffer(&b_key().sign(5, &e.digest(&Keccak256), &[5; 20]).unwrap());
-    let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + endorsement.len() + buf.len());
-    let statement = s.statement_bytes();
-    let c = Commitment {
-        program: w.base,
-        submitter: a.pubkey(),
-        request: req,
-        seat: w.seat_b,
-        statement: &statement,
-        endorsement: &endorsement,
-        records: &buf,
-        pad: s.pad,
-        salt: s.salt,
-        bond: None,
-    };
-    // The buffer, the writes and `Commit`, in legacy transactions `send` takes.
-    let blockhash = w.svm.latest_blockhash();
-    let fits = |ixs: &[Instruction]| wincode::serialize(&tx(ixs, &a, blockhash)).unwrap().len() <= soltx::LEGACY_MAX;
-    for stage in commit::upload(&c, true, rent, fits) {
-        for ixs in stage {
-            w.send("upload", &ixs, &a).unwrap();
-        }
-    }
-    // B's seat releases with the token its endorsement locked: its release is what makes the
-    // answer readable.
-    w.send("release", &[w.ix.release(n.pubkey(), req, w.seat_b, &s.masked(), &s.token)], &n).unwrap();
-    let buffer: Address = w.data(&req)[rq::BUFFER..rq::BUFFER + 32].try_into().unwrap();
-    while w.data(&req)[rq::STATE] == rq::RELEASED {
-        w.send("open", &[w.ix.open(n.pubkey(), req, buffer, pqtlsn_sol_client::open_budget(1))], &n).unwrap();
-    }
-    assert_eq!(w.data(&req)[rq::STATE], rq::FULFILLED);
+    let req = w.b_seat_reading(&a, 77);
     // B's own seat says A.
     w.submit(bet, req).unwrap();
-    assert_eq!(pqtlsn_escrow::Bet(&w.data(&bet)).for_a(), 1 << pqtlsn_escrow::SEAT_B);
+    assert_eq!(Bet::read(&w.data(&bet)).unwrap().for_a(), 1 << pqtlsn_escrow::SEAT_B);
     // Settle the request (the seat fee to B), close it at once (its requester), and B closes its seat.
     let b_seat_token = token_acct(&mut w.svm, &b.pubkey(), 0);
     w.send("settle_request", &[w.ix.settle(req, w.seat_b, w.a_token, w.a_token, b_seat_token)], &n).unwrap();
@@ -895,6 +926,57 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     for (l, cu) in rows {
         println!("escrow {l:<8} {cu:>7} CU");
     }
+}
+
+/// A bet from proposal to its rent back in seven transactions, each the program takes together:
+/// `Propose`; `Accept`; the request (A proving for itself through B's own seat); its upload and
+/// `Commit`; B's seat's release carrying the first `Open`; `Submit` riding in the transaction that
+/// settles and closes the request (`pqtlsn-sol escrow ask`); and after the window `Settle` and
+/// `Close` together (`EscrowIx::settle_and_close`, as `pqtlsn-sol escrow settle` sends them), which
+/// returns the bet's and its vault's rent to A at settlement. A refused part refuses the whole: a
+/// `Submit` of the same reading again rides with nothing.
+#[test]
+fn a_bet_runs_in_seven_transactions_and_its_rent_returns_at_settlement() {
+    let mut w = World::new();
+    let start = w.cu.len();
+    let before = (w.balance(&w.a_token), w.balance(&w.b_token));
+    let bet = w.active(1, 1, 1);
+    let (a, b) = (w.a.insecure_clone(), w.b.insecure_clone());
+    let req = w.b_seat_reading(&a, 78);
+    // Submit, Settle, CloseBuffer and CloseRequest of the request: one transaction of A's.
+    let b_seat_token = token_acct(&mut w.svm, &b.pubkey(), 0);
+    let finish = |w: &World| {
+        let d = w.data(&req);
+        vec![
+            w.esc.submit(a.pubkey(), bet, req, w.seat_b),
+            w.ix.settle(req, w.seat_b, w.a_token, w.a_token, b_seat_token),
+            w.ix.close_buffer_to(req, w.ix.pdas.buffer(&a.pubkey(), &req), a.pubkey()),
+            w.ix.close_request(a.pubkey(), req, &d, w.a_token, a.pubkey()).unwrap(),
+        ]
+    };
+    let merged = finish(&w);
+    w.send("submit+settle+close", &merged, &a).unwrap();
+    assert!(w.svm.get_account(&req).is_none_or(|x| x.lamports == 0), "the request is closed");
+    assert_eq!(Bet::read(&w.data(&bet)).unwrap().for_a(), 1 << pqtlsn_escrow::SEAT_B, "B's own seat said A");
+    // Settle and Close after the window: the stakes to A, the rent of the bet and its vault to A.
+    let end = u64::from_le_bytes(w.data(&bet)[B::WINDOW_END_SLOT..B::WINDOW_END_SLOT + 8].try_into().unwrap());
+    w.warp(end + 1);
+    let n = w.n.insecure_clone();
+    let rent = w.lamports(&bet) + w.lamports(&w.esc.vault(&bet));
+    let lamports = w.lamports(&a.pubkey());
+    w.send("settle+close", &w.esc.settle_and_close(n.pubkey(), bet, w.a_token, w.b_token, a.pubkey()), &n).unwrap();
+    assert_eq!(w.lamports(&a.pubkey()) - lamports, rent, "A's rent back at settlement");
+    assert!(w.svm.get_account(&bet).is_none_or(|x| x.lamports == 0), "the bet is closed");
+    assert_eq!(paid(&w, before).1, -(STAKE_B as i64), "B's stake to A");
+    let sent: Vec<&str> = w.cu[start..].iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(sent, ["propose", "accept", "create_request", "upload", "release+open", "submit+settle+close", "settle+close"]);
+    // A part the program refuses refuses the whole transaction: another bet, the same request
+    // submitted twice in one transaction with a settlement of a closed request lands nothing.
+    let bet2 = w.active(2, 1, 1);
+    let req2 = w.b_seat_reading(&a, 79);
+    let twice = [w.esc.submit(a.pubkey(), bet2, req2, w.seat_b), w.esc.submit(a.pubkey(), bet2, req2, w.seat_b)];
+    assert!(custom(&w.send("submit twice", &twice, &a).unwrap_err(), refuse::DUPLICATE));
+    assert_eq!(w.data(&bet2)[B::STATE], state::ACTIVE, "nothing of a refused transaction landed");
 }
 
 /// A bet whose neutral side is a measurement: two TD seats nobody named, each running it, read the
@@ -924,7 +1006,7 @@ fn a_bet_with_an_attested_neutral_seat_settles() {
     let r = w.reading(&y, b"0.05");
     w.submit(bet, r).unwrap();
     let d = w.data(&bet);
-    assert_eq!(Bet(&d).attested(pqtlsn_escrow::Side::A), &[x, y].concat()[..]);
+    assert_eq!(Bet::read(&d).unwrap().attested(pqtlsn_escrow::Side::A), &[x, y].concat()[..]);
     let before = (w.balance(&w.a_token), w.balance(&w.b_token));
     w.settle_late(bet).unwrap();
     assert_eq!(w.row(&bet).0, 3, "two neutral seats, nobody against: A");

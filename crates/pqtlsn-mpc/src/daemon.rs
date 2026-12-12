@@ -17,6 +17,12 @@
 //!    back its place under the cap, and its memory where its engine needs none of it again
 //!    ([`Admitted::wait`]): a prover that stalls before committing does not fill the cap.
 //!
+//! A prepared session ([`crate::remote::Prepared`]) is admitted at its hello like any other, for
+//! the whole memory its session needs: it holds its preprocessing while it waits for a request.
+//! It is admitted only while a running session of its size would still fit beside it
+//! ([`Admission::admit_prepared`]), so prepared sessions never take a notary's last place; once
+//! bound to a request its booking is that session's ([`Admitted::bind`]).
+//!
 //! **Why a puzzle, and not only an identity.** The identity check (a signature over the session id)
 //! makes every session attributable to a key, and an allowlist of keys
 //! ([`crate::remote::NotaryLimits::provers`]) restricts a private notary to its customers. An open
@@ -49,11 +55,12 @@ pub const DEFAULT_PER_SOURCE: usize = 8;
 /// ML-KEM-1024 and X25519MLKEM768, with a 10% margin. The request stage's share grows with
 /// `max_request_len`: about 310 AND gates per byte (42,113 for a 134-byte record), each needing
 /// one authenticated bit (asymmetric, 33 bytes with both halves) or a triple and its bits
-/// (authenticated, about 100 bytes), so 12 KiB and 32 KiB per byte bound it from above. The
-/// relayed response ([`Config::max_response_len`]) is held twice beyond the link's backlog: the
+/// (authenticated, about 100 bytes), so 12 KiB and 32 KiB per byte bound it from above, for each
+/// of [`Config::requests`] records. The relayed response ([`Config::max_response_len`]) is held twice beyond the link's backlog: the
 /// frame as received and its records unframed. A session that may run the response check
 /// ([`crate::session::preprocessing_budget`] then makes the check's material for
-/// [`crate::respcheck::EXPECTED_RESPONSE`] ahead) peaks higher (`check_memory`, measured).
+/// [`crate::respcheck::EXPECTED_RESPONSE`] per request ahead) peaks higher (`check_memory` per
+/// request, measured for one).
 #[must_use]
 pub fn session_memory(cfg: &Config) -> usize {
     const MB: usize = 1 << 20;
@@ -67,8 +74,9 @@ pub fn session_memory(cfg: &Config) -> usize {
     // And every link it holds (to the prover and to each other seat) may hold its bounded backlog
     // of frames received ahead of the protocol.
     let links = cfg.mode.seats().max(1);
-    let check = if crate::session::may_check_response(cfg) { check_memory(cfg.engine) } else { 0 };
-    (base + per_byte * cfg.max_request_len) * peers.max(1) + crate::net::LINK_BACKLOG * links + 2 * cfg.max_response_len + check
+    let requests = usize::from(cfg.requests.max(1));
+    let check = if crate::session::may_check_response(cfg) { requests * check_memory(cfg.engine) } else { 0 };
+    (base + per_byte * cfg.max_request_len * requests) * peers.max(1) + crate::net::LINK_BACKLOG * links + 2 * cfg.max_response_len + check
 }
 
 /// What the response check's preprocessing adds to one party's peak heap, per engine: measured
@@ -115,8 +123,10 @@ pub struct Admission {
 /// What an [`Admission`] has admitted.
 #[derive(Default)]
 struct Used {
-    /// Sessions that count against `max_sessions`.
+    /// Sessions that count against `max_sessions`, prepared ones included.
     sessions: usize,
+    /// Of those, prepared sessions not yet bound to a request ([`Admission::admit_prepared`]).
+    prepared: usize,
     /// Bytes of the budget booked.
     bytes: usize,
     /// Deferred sessions that endorsed and wait for their commitment ([`Admitted::wait`]): outside
@@ -125,8 +135,22 @@ struct Used {
 }
 
 /// What [`Admission::bound_by_pool`] is given: take a place for a session of `bytes` in the shared
-/// pool, held until the session's [`Admitted`] is dropped, or say why there is none.
-pub type PoolTake = dyn Fn(usize) -> Result<Box<dyn Send + Sync>, &'static str> + Send + Sync;
+/// pool (`true`: a prepared session, which the pool admits only while a running session of its
+/// size still fits beside it), held until the session's [`Admitted`] is dropped, or say why there
+/// is none.
+pub type PoolTake = dyn Fn(usize, bool) -> Result<Box<dyn PoolPlace>, &'static str> + Send + Sync;
+
+/// A session's place in a pool several notaries share ([`Admission::bound_by_pool`]): given back
+/// when dropped.
+pub trait PoolPlace: Send + Sync {
+    /// The session endorsed and waits for its commitment keeping `bytes` ([`Admitted::wait`]): its
+    /// session place and the memory beyond `bytes` go back to the pool. Never grows.
+    fn keep(&mut self, bytes: usize);
+    /// The prepared session holding this place was bound to a request ([`Admitted::bind`]): it is
+    /// a running session now, admitted for `bytes` (what its bound configuration needs, more or
+    /// less than it was prepared with), or the pool says why it has no room for that.
+    fn bound(&mut self, bytes: usize) -> Result<(), &'static str>;
+}
 
 #[derive(Default)]
 struct Conns {
@@ -171,12 +195,39 @@ pub struct Admitted {
     bytes: usize,
     /// It endorsed and waits ([`Admitted::wait`]).
     waiting: bool,
+    /// A prepared session not yet bound ([`Admission::admit_prepared`], [`Admitted::bind`]).
+    prepared: bool,
     /// Its place in the shared pool, if the notary is bound by one: given back when dropped, or
     /// once it waits holding nothing.
-    pool: Option<Box<dyn Send + Sync>>,
+    pool: Option<Box<dyn PoolPlace>>,
 }
 
 impl Admitted {
+    /// The prepared session was bound to a request whose configuration needs `bytes`: from here it
+    /// is a running session admitted for `bytes`. Its booking moves in place to the bound
+    /// session's (its preparation was booked at its hello for the request-independent part and the
+    /// expected response; the bound limits may ask more or less), so no other session can take what
+    /// it holds between the two, and nothing is booked twice. Refused, with the booking unchanged,
+    /// when the growth does not fit the budget or the shared pool: the seat then refuses the bind
+    /// and the session's end gives everything back. Once; on a running session it does nothing.
+    pub fn bind(&mut self, bytes: usize) -> Result<(), &'static str> {
+        if !self.prepared {
+            return Ok(());
+        }
+        let mut u = self.admission.used.lock().map_err(|_| "admission state")?;
+        if bytes > self.bytes && u.bytes.saturating_add(bytes - self.bytes) > self.admission.budget {
+            return Err("the notary's memory budget is spent");
+        }
+        if let Some(p) = self.pool.as_mut() {
+            p.bound(bytes)?;
+        }
+        u.bytes = u.bytes - self.bytes + bytes;
+        self.bytes = bytes;
+        u.prepared -= 1;
+        self.prepared = false;
+        Ok(())
+    }
+
     /// The session endorsed its statement and now waits for the application's commitment, holding
     /// `keep` bytes of what it was admitted for (none once its computation's state is freed): its
     /// place among the notary's `max_sessions` is free from here, and so is the rest of its budget
@@ -193,6 +244,8 @@ impl Admitted {
         self.bytes = keep;
         if keep == 0 {
             self.pool = None;
+        } else if let Some(p) = self.pool.as_mut() {
+            p.keep(keep);
         }
     }
 }
@@ -204,6 +257,9 @@ impl Drop for Admitted {
                 u.waiting -= 1;
             } else {
                 u.sessions -= 1;
+            }
+            if self.prepared {
+                u.prepared -= 1;
             }
             u.bytes -= self.bytes;
         }
@@ -256,7 +312,7 @@ impl Admission {
     /// domain): admit a session only when `take` also finds it a place in the pool they share, and
     /// hold that place for as long as the session is admitted. Checked after this notary's own
     /// caps, so a session this notary would refuse takes nothing from the others. Set once.
-    pub fn bound_by_pool(&self, take: impl Fn(usize) -> Result<Box<dyn Send + Sync>, &'static str> + Send + Sync + 'static) {
+    pub fn bound_by_pool(&self, take: impl Fn(usize, bool) -> Result<Box<dyn PoolPlace>, &'static str> + Send + Sync + 'static) {
         let _ = self.pool.set(Box::new(take));
     }
 
@@ -294,12 +350,28 @@ impl Admission {
     /// Admit a session needing `bytes`, or say why not. A session waiting for its commitment
     /// ([`Admitted::wait`]) counts only for the bytes it keeps: its key's signature is spent.
     pub fn admit(self: &Arc<Self>, bytes: usize) -> Result<Admitted, &'static str> {
+        self.admit_as(bytes, false)
+    }
+
+    /// Admit a prepared session needing `bytes` (its whole session: it holds its preprocessing
+    /// while it waits for a request), or say why not: as [`Admission::admit`], and only while a
+    /// running session of the same size would still be admitted beside it, a place and `bytes`
+    /// of budget, so that prepared sessions never take the notary's last place. It counts as a
+    /// session until it ends; [`Admitted::bind`] makes it a running one.
+    pub fn admit_prepared(self: &Arc<Self>, bytes: usize) -> Result<Admitted, &'static str> {
+        self.admit_as(bytes, true)
+    }
+
+    fn admit_as(self: &Arc<Self>, bytes: usize, prepared: bool) -> Result<Admitted, &'static str> {
         let mut u = self.used.lock().map_err(|_| "admission state")?;
         if u.sessions >= self.max_sessions {
             return Err("the notary is at its session cap");
         }
-        if u.bytes + bytes > self.budget {
+        if u.bytes.saturating_add(bytes) > self.budget {
             return Err("the notary's memory budget is spent");
+        }
+        if prepared && (u.sessions + 1 >= self.max_sessions || u.bytes.saturating_add(bytes.saturating_mul(2)) > self.budget) {
+            return Err("a prepared session would leave no place for a running one");
         }
         if self.releases_left.get().is_some_and(|left| u.sessions >= left()) {
             return Err("the seat's key has no release left for another session");
@@ -307,17 +379,24 @@ impl Admission {
         if self.attested.get().is_some_and(|counts| !counts()) {
             return Err("the seat's attestation lapses before a release of this session could land; it admits again once a renewal lands");
         }
-        let pool = self.pool.get().map(|take| take(bytes)).transpose()?;
+        let pool = self.pool.get().map(|take| take(bytes, prepared)).transpose()?;
         u.sessions += 1;
+        u.prepared += usize::from(prepared);
         u.bytes += bytes;
-        Ok(Admitted { admission: self.clone(), bytes, waiting: false, pool })
+        Ok(Admitted { admission: self.clone(), bytes, waiting: false, prepared, pool })
     }
 
-    /// `(sessions, bytes)` admitted now: the sessions counting against the cap, and every byte
-    /// booked, a waiting session's included.
+    /// `(sessions, bytes)` admitted now: the sessions counting against the cap (prepared ones
+    /// included), and every byte booked, a waiting session's included.
     #[must_use]
     pub fn in_use(&self) -> (usize, usize) {
         self.used.lock().map_or((0, 0), |u| (u.sessions, u.bytes))
+    }
+
+    /// Prepared sessions admitted and not yet bound ([`Admission::admit_prepared`]).
+    #[must_use]
+    pub fn prepared(&self) -> usize {
+        self.used.lock().map_or(0, |u| u.prepared)
     }
 
     /// Deferred sessions that endorsed and wait for their commitment ([`Admitted::wait`]).
@@ -404,6 +483,7 @@ pub fn run(
                 let admission = daemon.admission.clone();
                 let hook = |p: &crate::session::Phase| {
                     let (sessions, bytes) = admission.in_use();
+                    let prepared = admission.prepared();
                     log(&log_line(
                         "phase",
                         &[
@@ -416,6 +496,7 @@ pub fn run(
                             ("wait_ms", (p.traffic.wait_ns / 1_000_000).into()),
                             ("send_ms", (p.traffic.send_ns / 1_000_000).into()),
                             ("sessions", sessions.into()),
+                            ("prepared", prepared.into()),
                             ("admitted_mb", (bytes >> 20).into()),
                         ],
                     ));
@@ -607,11 +688,17 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
+        impl PoolPlace for Place {
+            fn keep(&mut self, _: usize) {}
+            fn bound(&mut self, _: usize) -> Result<(), &'static str> {
+                Ok(())
+            }
+        }
         let bind = |a: &Arc<Admission>| {
             let free = free.clone();
-            a.bound_by_pool(move |_| {
+            a.bound_by_pool(move |_, _| {
                 free.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).map_err(|_| "the pool is full")?;
-                Ok(Box::new(Place(free.clone())) as Box<dyn Send + Sync>)
+                Ok(Box::new(Place(free.clone())) as Box<dyn PoolPlace>)
             });
         };
         let (a, b) = (Admission::new(2, 1000), Admission::new(2, 1000));
@@ -659,6 +746,74 @@ mod tests {
         assert_eq!((a.in_use(), a.waiting()), ((0, 0), 0));
         left.store(0, Ordering::SeqCst);
         assert!(a.finished());
+    }
+
+    /// Item 1 (warm pool), the seat's half: a prepared session books its whole session and is
+    /// admitted only while a running session of its size still fits beside it, a place and its
+    /// bytes; bound, its booking moves in place to what the bound session needs (a growth that
+    /// does not fit is refused and leaves the booking as it was; a running session is then
+    /// refused exactly as if it had been admitted running); ended unbound (its ttl, a refusal), it
+    /// gives everything back. The shared pool is told whether a place is for a prepared session,
+    /// and what its holder binds to and keeps while it waits.
+    #[test]
+    fn a_prepared_session_books_its_session_and_never_takes_the_last_place() {
+        use std::sync::Mutex as M;
+        let a = Admission::new(3, 1000);
+        // A place and 400 bytes are left beside a 400-byte prepared session: admitted.
+        let mut p = a.admit_prepared(400).unwrap();
+        assert_eq!((a.in_use(), a.prepared()), ((1, 400), 1));
+        // A second one would leave 200 bytes: not a running session of its size.
+        assert_eq!(a.admit_prepared(400).err(), Some("a prepared session would leave no place for a running one"));
+        // The control: a running session of that size is admitted where the prepared one was not.
+        let r = a.admit(400).unwrap();
+        assert_eq!(a.admit_prepared(100).err(), Some("a prepared session would leave no place for a running one"), "one place left");
+        // Bound to a request needing 650 bytes: 250 more than prepared, which 1000 cannot take
+        // beside the running 400; the booking stays. Bound to one of 500: it grows in place.
+        assert_eq!(p.bind(650).err(), Some("the notary's memory budget is spent"));
+        assert_eq!((a.in_use(), a.prepared()), ((2, 800), 1), "a refused bind leaves the booking as it was");
+        p.bind(500).unwrap();
+        p.bind(10).unwrap();
+        assert_eq!((a.in_use(), a.prepared()), ((2, 900), 0), "binding twice is binding once");
+        assert_eq!(a.admit(101).err(), Some("the notary's memory budget is spent"));
+        let last = a.admit(100).unwrap();
+        drop((p, r, last));
+        assert_eq!((a.in_use(), a.prepared()), ((0, 0), 0));
+        // A prepared session that ends unbound (its ttl ran out, its bind was refused) returns its
+        // booking and its place among the prepared.
+        let p = a.admit_prepared(450).unwrap();
+        drop(p);
+        assert_eq!((a.in_use(), a.prepared()), ((0, 0), 0));
+        // A notary of one place never holds a prepared session; of two, one.
+        assert!(Admission::new(1, usize::MAX).admit_prepared(1).is_err());
+        let two = Admission::new(2, usize::MAX);
+        let _held = two.admit_prepared(1).unwrap();
+        assert!(two.admit_prepared(1).is_err() && two.admit(1).is_ok());
+        // The pool hears what kind of place it gives, and the bind and the wait of its holder.
+        #[derive(Default)]
+        struct Seen(M<Vec<String>>);
+        struct Place(Arc<Seen>);
+        impl PoolPlace for Place {
+            fn keep(&mut self, b: usize) {
+                self.0 .0.lock().unwrap().push(format!("keep {b}"));
+            }
+            fn bound(&mut self, b: usize) -> Result<(), &'static str> {
+                self.0 .0.lock().unwrap().push(format!("bound {b}"));
+                Ok(())
+            }
+        }
+        let seen = Arc::new(Seen::default());
+        let pooled = Admission::new(4, 1000);
+        let s = seen.clone();
+        pooled.bound_by_pool(move |bytes, prepared| {
+            s.0.lock().unwrap().push(format!("take {bytes} {prepared}"));
+            Ok(Box::new(Place(s.clone())) as Box<dyn PoolPlace>)
+        });
+        let mut p = pooled.admit_prepared(300).unwrap();
+        let _r = pooled.admit(100).unwrap();
+        p.bind(250).unwrap();
+        p.wait(50);
+        assert_eq!(*seen.0.lock().unwrap(), ["take 300 true", "take 100 false", "bound 250", "keep 50"]);
+        assert_eq!(pooled.in_use(), (1, 150), "250 bound, 50 kept while it waits, beside the running 100");
     }
 
     #[test]

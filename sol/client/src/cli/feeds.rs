@@ -6,10 +6,10 @@
 //! (`pqtlsn_sol_wire::accept`: seats by address, or any attested seat whose record names a listed
 //! measurement over the floors; provers by key, or anyone): `--seat`, `--measurement`, `--prover`.
 //! `keep` refreshes Latests by asking the question (one seat named, or up to four its sponsorships
-//! accept, at random, attested seats nobody listed among them), proved by the keeper's own key where
+//! accept and would pay now, attested seats nobody listed among them), proved by the keeper's own key where
 //! the lists take it, else by a listed prover its pool request names, and records the answer
 //! (sponsorships pay the bounty to the keeper); `read` reads Latests as a consumer does, under the
-//! reader's own pins, through every endpoint of the profile.
+//! reader's own pins, through the profile's endpoints that answer.
 
 use crate::answer::{self, Question};
 use crate::cli::sentry::AcceptArgs;
@@ -25,6 +25,7 @@ use pqtlsn_feeds_read::layout::{latest as la, signed as sg, sponsorship as sp, t
 use pqtlsn_feeds_read::{agree, median, Account, Pins, Refusal};
 use pqtlsn_sol_extract::{Query, TYPE_STRING};
 use pqtlsn_sol_seat::soltx::{Address, Instruction};
+use pqtlsn_sol_wire::accept::Appraisal;
 use pqtlsn_sol_wire::account::request as rq;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -34,7 +35,7 @@ pub enum Cmd {
     /// Create or close a topic, or a seat's Latest of it.
     #[command(subcommand)]
     Topic(TopicCmd),
-    /// Fund refreshes of a topic by chosen seats: a rate, a cap per refresh, a deposit.
+    /// Fund refreshes of a topic: whose, how many slots, a rate and a cap per slot, a deposit.
     #[command(subcommand)]
     Sponsor(SponsorCmd),
     /// Record a FULFILLED request as its seat's reading of a topic (anyone may; the bounty goes to
@@ -44,11 +45,11 @@ pub enum Cmd {
     #[command(subcommand)]
     Tally(TallyCmd),
     /// Keep Latests of a topic fresh: each round ask the topic's question of a seat (named, or up to
-    /// four the sponsorships accept, at random), as your own prover or through a pool request naming
+    /// four the sponsorships accept and have a slot for now), as your own prover or through a pool request naming
     /// a prover they list, record the answer (and attest it to a tally), then settle and close.
     Keep(KeepFeed),
     /// Read a topic's value as a consumer does: the Latests of the seats and provers you accept,
-    /// under your pins, the same from every endpoint of the profile.
+    /// under your pins, from the profile's endpoints that answer (those that do must agree).
     Read(ReadArgs),
     /// A source's own signed values (idea K): its key tree, a signed post, a reading of one.
     #[command(subcommand)]
@@ -126,11 +127,20 @@ pub enum SponsorCmd {
 pub struct SponsorCreate {
     /// The topic's address.
     pub topic: String,
-    /// Whose refreshes are paid: each listed seat, and each listed measurement (any attested seat
-    /// running it), is a slot with its own accrual. At most 8 entries together.
+    /// Whose refreshes are paid: seats by address, attested seats by measurement, provers. At
+    /// most 8 entries together.
     #[command(flatten)]
     pub accept: AcceptArgs,
-    /// DREGG a second since the slot's last paid refresh.
+    /// Slots, each with its own accrual and held by one machine at a time (an attested seat's
+    /// platform, any other seat's address; one operator's n TEE machines can hold n slots):
+    /// usually your readers' k plus a margin. The most this sponsorship pays over T seconds is
+    /// slots x (rate x T + cap).
+    #[arg(long)]
+    pub slots: u8,
+    /// A listed seat (name or address) with a slot of its own that only it refreshes (repeat).
+    #[arg(long = "pin")]
+    pub pins: Vec<String>,
+    /// DREGG a second, per slot, since the slot's last paid refresh.
     #[arg(long, value_parser = parse_dregg)]
     pub rate: u64,
     /// The most DREGG one refresh is paid.
@@ -276,8 +286,9 @@ pub struct TallyArg {
 pub struct KeepFeed {
     /// The topic's address.
     pub topic: String,
-    /// Ask only this seat (name or address). Default: up to four seats the sponsorships accept, at
-    /// random (with no --sponsorship, the profile's only seat).
+    /// Ask only this seat (name or address). Default: up to four seats the sponsorships accept and
+    /// would pay now (a slot their machine holds or may take over), those paid by more sponsorships
+    /// first, else at random (with no --sponsorship, the profile's only seat).
     #[arg(long)]
     pub seat: Option<String>,
     /// The server key to ask under (hex SHA-256 of its SubjectPublicKeyInfo). Default: the key
@@ -320,7 +331,8 @@ pub struct ReadArgs {
     /// With --median: refuse readings further apart than this (in units of the last decimal).
     #[arg(long, requires = "median")]
     pub max_spread: Option<u64>,
-    /// Across several topics, count one reading per seat.
+    /// Across several topics, count one reading per seat (an attested seat by its machine; within
+    /// one topic a machine is always one reading).
     #[arg(long)]
     pub distinct_seats: bool,
 }
@@ -595,9 +607,10 @@ impl<'a> Feeds<'a> {
                 let topic = addr("topic", &a.topic)?;
                 self.topic(&topic)?;
                 let lists = self.lists(&a.accept)?;
+                let pinned = a.pins.iter().map(|p| self.ctx.seat(p).map(|x| x.0)).collect::<Res<Vec<_>>>()?;
                 let token = self.ctx.token_from(&me)?;
                 let s = self.f.sponsorship(&topic, &me, a.id);
-                ("feeds_sponsor", self.f.sponsor(me, topic, token, a.id, a.rate, a.cap, &lists, a.amount)?, s)
+                ("feeds_sponsor", self.f.sponsor(me, topic, token, a.id, a.rate, a.cap, a.slots, &pinned, &lists, a.amount)?, s)
             }
             SponsorCmd::TopUp(a) => {
                 let s = addr("sponsorship", &a.sponsorship)?;
@@ -750,8 +763,8 @@ impl<'a> Feeds<'a> {
         keeper::run(&mut k, &a.keep, out)
     }
 
-    /// The endpoints' Latests of `topics` x `seats`, as the reader's library fetches them: every
-    /// endpoint of the profile must return the same.
+    /// The endpoints' Latests of `topics` x `seats`, as the reader's library fetches them: from the
+    /// profile's endpoints that answer, which must return the same.
     fn fetch(&self, addrs: &[Address]) -> Res<Vec<pqtlsn_feeds_fetch::Fetched>> {
         let genesis = addr("genesis", &self.ctx.profile.genesis)?;
         // At the profile's commitment, as every other command reads.
@@ -979,54 +992,47 @@ impl Keeper for FeedKeeper<'_, '_> {
             Some(s) => vec![s],
             None => {
                 let mut c = crate::sentry::candidates(ctx, &accepts, &[])?;
-                c.truncate(rq::MAX_SEATS);
                 if c.is_empty() {
                     return Err(
                         "no seat the sponsorships accept can be asked now (none reachable, no live attested seat with a listed measurement)".into()
                     );
                 }
+                // Only seats a sponsorship would pay now (a slot their machine holds, or one it may
+                // take over), those paid by more sponsorships first; with a tally, any.
+                let (_, now) = ctx.chain.clock()?;
+                let appraisals = appraisals_now(ctx, &c)?;
+                c = payable_first(&datas[..self.sponsorships.len()], &c, &appraisals, now, self.tally.is_some());
+                if c.is_empty() {
+                    return Ok(json!({
+                        "line": "nothing asked: every slot of the sponsorships is held by the machine of a seat this keeper cannot ask, with a reading as new as one asked now",
+                        "state": "NO_SLOT",
+                    }));
+                }
+                c.truncate(rq::MAX_SEATS);
                 c
             }
         };
-        let who = crate::sentry::proving(&me, &accepts)?;
+        let who = crate::sentry::proving(&me, &accepts, &|p: &Address| crate::sentry::last_commit_slot(ctx, p))?;
         let request = pqtlsn_cli::notarize::Request::get(&self.url)?;
-        let check = answer::keeper_check(ctx, &request, out)?;
+        let probe = answer::keeper_probe(ctx, std::slice::from_ref(&request), out)?;
         let q = Question {
-            request,
+            requests: vec![request],
             query: self.t.query.to_vec(),
             seats,
-            pool: match who {
-                Proving::Myself => None,
-                Proving::Named(p) => Some(answer::Pool { prover_fee: None, prover: Some(p), pay_on_match: false }),
-            },
+            pool: who.pool(),
             seat_fee: None,
             deadline_slots: None,
-            check: Some(check),
+            limits: Some(probe.limits()),
+            check: Some(probe.check()),
             spki_sha256: self.spki,
             template: Some(self.t.template_digest()),
         };
         if who != Proving::Myself {
-            crate::finish::sweep_expired(ctx, out)?;
+            crate::finish::sweep(ctx, out)?;
         }
-        let made_at = ctx.chain.slot()?;
         let made = answer::create(ctx, &q, out)?;
         let req = made.request;
-        let ans = match who {
-            Proving::Myself => answer::answer(ctx, &req, &q, out),
-            Proving::Named(p) => match answer::awaited(ctx, &req, made_at, out) {
-                Ok(Some(a)) => Ok(a),
-                Ok(None) => {
-                    crate::sentry::avoid(&p);
-                    return Err(format!(
-                        "request {}: its prover {} did not commit it within {} slots; it is passed over for an hour, and the request expires at its deadline (settled then by this keeper)",
-                        b58(&req),
-                        b58(&p),
-                        answer::PROVER_PATIENCE_SLOTS
-                    ));
-                }
-                Err(e) => Err(e),
-            },
-        };
+        let ans = who.answer(ctx, &req, &q, out);
         // Progress lines go to stderr through a scratch `Out`; the row carries the result and the
         // transactions the scratch collected.
         let mut scratch = Out::new(true);
@@ -1034,17 +1040,21 @@ impl Keeper for FeedKeeper<'_, '_> {
             if ans.state != rq::FULFILLED {
                 return Err(format!("concluded {}: no reading to record", ans.state_name));
             }
-            // The sponsorships that pay this seat's reading through this prover (another would
-            // refuse the whole Record).
+            // The sponsorships that pay this seat's reading through this prover now, read again just
+            // before the Record (another keeper's Record may have landed since the round began): a
+            // sponsorship whose lists refuse it would refuse the whole Record, one with no slot for
+            // it would pay nothing.
             let d = crate::finish::request(ctx, &req)?;
             let appraisal = reading_appraisal(ctx, &d, &ans.seat)?;
-            let paying: Vec<Address> = self
-                .sponsorships
-                .iter()
-                .zip(&datas)
-                .filter(|(_, d)| sp::slot(d, &ans.seat, &ans.submitter, appraisal.as_ref()).is_some())
-                .map(|(s, _)| *s)
-                .collect();
+            let (_, now) = ctx.chain.clock()?;
+            let mut paying = Vec::new();
+            for s in &self.sponsorships {
+                let d = self.feeds.data("sponsorship", s, &sp::MAGIC)?;
+                let machine = sp::accept(&d).and_then(|a| a.answer(&ans.seat, &ans.submitter, appraisal.as_ref()).ok());
+                if machine.is_some_and(|m| sp::choose(&d, &ans.seat, &m, ans.date_unix, now).is_some()) {
+                    paying.push(*s);
+                }
+            }
             let bounty = self.feeds.record(&self.topic, &req, &ans.seat, &me, &paying, &mut scratch)?;
             let attested = match self.tally {
                 Some(t) => {
@@ -1065,7 +1075,7 @@ impl Keeper for FeedKeeper<'_, '_> {
             });
             Ok(json!({
                 "line": format!("request {} FULFILLED  seat {}{}  value {value}  recorded{}{}", b58(&req), b58(&ans.seat),
-                    if let Proving::Named(p) = who { format!(" prover {}", b58(&p)) } else { String::new() },
+                    if who == Proving::Myself { String::new() } else { format!(" prover {}", b58(&ans.submitter)) },
                     if bounty > 0 { format!(", bounty {} DREGG", dregg(bounty)) } else { String::new() },
                     attested.map_or_else(String::new, |s| format!(", tally {s}"))),
                 "request": b58(&req), "seat": b58(&ans.seat), "prover": b58(&ans.submitter), "state": "FULFILLED", "value": value,
@@ -1084,10 +1094,44 @@ impl Keeper for FeedKeeper<'_, '_> {
 
 /// The appraisal the feeds program keeps with a reading of the request whose account is `d`,
 /// served by `seat`: its attestation record's, under the base program's root, if it has one.
-fn reading_appraisal(ctx: &Ctx, d: &[u8], seat: &Address) -> Res<Option<pqtlsn_sol_wire::accept::Appraisal>> {
+fn reading_appraisal(ctx: &Ctx, d: &[u8], seat: &Address) -> Res<Option<Appraisal>> {
     let base = ctx.base();
     let rec = ctx.chain.account(&crate::attest::attestation_address(&base, seat))?.filter(|a| a.owner == base);
-    Ok(rec.and_then(|r| pqtlsn_sol_wire::accept::Appraisal::of_answer(d, &r.data, &pqtlsn_sol_wire::deployment::attest_root(&base))))
+    Ok(rec.and_then(|r| Appraisal::of_answer(d, &r.data, &pqtlsn_sol_wire::deployment::attest_root(&base))))
+}
+
+/// Of `seats` (appraised `appraisals`), those a sponsorship of `sponsorships` (their accounts'
+/// bytes) would pay for a reading dated `now`: its lists take the seat, and a slot is the machine's
+/// they take it as, or one it may take over ([`sp::choose`]); those paid by more sponsorships
+/// first, in the given order otherwise. With `keep_unpaid` (a tally wants the reading anyway), the
+/// others follow.
+fn payable_first(sponsorships: &[Vec<u8>], seats: &[Address], appraisals: &[Option<Appraisal>], now: i64, keep_unpaid: bool) -> Vec<Address> {
+    let pays = |d: &Vec<u8>, i: usize| {
+        let machine = sp::accept(d).and_then(|a| a.seat(&seats[i], appraisals[i].as_ref()).ok());
+        machine.is_some_and(|m| sp::choose(d, &seats[i], &m, now as u64, now).is_some())
+    };
+    let mut scored: Vec<(Address, usize)> = (0..seats.len()).map(|i| (seats[i], sponsorships.iter().filter(|d| pays(d, i)).count())).collect();
+    scored.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    scored.into_iter().filter(|(_, n)| keep_unpaid || *n > 0).map(|(s, _)| s).collect()
+}
+
+/// The appraisals of `seats` as a keeper choosing one sees them now: a live attested seat's (its
+/// record's, its platform included), none for any other.
+fn appraisals_now(ctx: &Ctx, seats: &[Address]) -> Res<Vec<Option<Appraisal>>> {
+    let base = ctx.base();
+    let root = pqtlsn_sol_wire::deployment::attest_root(&base);
+    let (slot, now) = ctx.chain.clock()?;
+    let records: Vec<Address> = seats.iter().map(|s| crate::attest::attestation_address(&base, s)).collect();
+    let accs = ctx.chain.accounts(&[seats, &records[..]].concat())?;
+    let (seat_accs, rec_accs) = accs.split_at(seats.len());
+    Ok(seats
+        .iter()
+        .zip(seat_accs.iter().zip(rec_accs))
+        .map(|(s, (sa, ra))| match (sa.as_ref().filter(|a| a.owner == base), ra.as_ref().filter(|a| a.owner == base)) {
+            (Some(sa), Some(ra)) => pqtlsn_sol_wire::attest::attested_seat(s, &sa.data, &ra.data, slot, now, &root).and_then(|f| Appraisal::of(&f)),
+            _ => None,
+        })
+        .collect())
 }
 
 /// A label of at most 32 bytes of text, zero-padded.
@@ -1112,7 +1156,7 @@ struct Signature {
     key_index: u8,
     leaf: u32,
     left: u32,
-    sig: [u8; pqtlsn_sol_wire::jorts::SIG_LEN],
+    sig: [u8; pqtlsn_feeds_read::k::SIG_LEN],
 }
 
 /// Key `i` of a source's tree from its 32-byte secret: the secret seed
@@ -1123,7 +1167,7 @@ fn source_key(secret: &[u8; 32], i: u8) -> pqtlsn_sol_seat::jorts::JortsKey {
     let h = pqtlsn_crypto::keccak::Keccak256;
     let sk = h.hashv(&[b"pqtlsn-feeds/k/sk", secret, &[i]]);
     let pk: [u8; 20] = h.hashv(&[b"pqtlsn-feeds/k/pk-seed", secret, &[i]])[..20].try_into().expect("20");
-    pqtlsn_sol_seat::jorts::JortsKey::generate(sk, pk)
+    pqtlsn_sol_seat::jorts::JortsKey::generate(sk, pk, pqtlsn_feeds_read::k::KEY_HEIGHT)
 }
 
 impl Source {
@@ -1169,13 +1213,15 @@ impl Source {
                 use pqtlsn_wire::Keccak;
                 pqtlsn_crypto::keccak::Keccak256.hashv(&[b"pqtlsn-feeds/k/salt", msg, &next.to_le_bytes()])[..20].try_into().expect("20")
             };
-            key.sign(leaf, msg, &salt).ok_or_else(|| "no signature under this leaf (grinding bound)".into())
+            key.sign(leaf, msg, &salt)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| "no signature under this leaf (grinding bound)".into())
         })
     }
 }
 
 /// Sign `msg` through the journal at `path` of the key tree named `root` (`keys` keys of
-/// [`pqtlsn_sol_wire::jorts::LEAVES`] leaves): the same message again gets its journaled signature;
+/// [`pqtlsn_feeds_read::k::KEY_LEAVES`] leaves): the same message again gets its journaled signature;
 /// otherwise `sign(n, key index, leaf)` signs with the next leaf `n`, journaled (synced) before the
 /// signature is returned. A journal line this cannot read is an error, never a fresh start.
 fn journaled(
@@ -1183,10 +1229,10 @@ fn journaled(
     root: &str,
     msg: &[u8; 32],
     keys: u32,
-    sign: impl FnOnce(u32, u8, u32) -> Res<[u8; pqtlsn_sol_wire::jorts::SIG_LEN]>,
+    sign: impl FnOnce(u32, u8, u32) -> Res<[u8; pqtlsn_feeds_read::k::SIG_LEN]>,
 ) -> Res<Signature> {
     use pqtlsn_sol_seat::release_key::LeafJournal;
-    let leaves = pqtlsn_sol_wire::jorts::LEAVES as u32;
+    let leaves = pqtlsn_feeds_read::k::KEY_LEAVES as u32;
     let total = keys * leaves;
     let unreadable = |what: &str| format!("{}: an unreadable {what}", path.display());
     let (mut j, records) = LeafJournal::open(path, root).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1240,18 +1286,20 @@ fn print_latest(at: &Address, d: &[u8], out: &mut Out) {
         u32::from_le_bytes(d[la::COUNT..la::COUNT + 4].try_into().expect("4"))
     ));
     out.line(format!("  server key spki-sha256 {}  keeper {}", hex(&d[la::SPKI..la::SPKI + 32]), b58(&key_at(d, la::KEEPER))));
-    let appraisal = pqtlsn_sol_wire::accept::Appraisal::kept(&d[la::APPRAISAL..]);
+    let appraisal = Appraisal::kept(&d[la::APPRAISAL..]);
     out.line(format!(
         "  prover {}{}",
         b58(&key_at(d, la::SUBMITTER)),
         appraisal.map_or_else(String::new, |a| format!(
-            "  seat attested, measurement {} (TCB status {}, evaluation {})",
+            "  seat attested, measurement {} (TCB status {}, evaluation {}), platform {}",
             hex(&a.measurement),
             a.status,
-            a.tcb_eval
+            a.tcb_eval,
+            hex(&a.ppid_hash)
         ))
     ));
     out.set("prover", b58(&key_at(d, la::SUBMITTER)));
+    out.set("platform", appraisal.map(|a| hex(&a.ppid_hash)));
     out.set("measurement", appraisal.map(|a| hex(&a.measurement)));
     out.set("kind", "latest");
     out.set("latest", b58(at));
@@ -1287,27 +1335,34 @@ fn print_topic(at: &Address, d: &[u8], out: &mut Out) {
 }
 
 fn print_sponsorship(at: &Address, d: &[u8], balance: Option<u64>, out: &mut Out) {
-    let n = usize::from(d[sp::N_SEATS]);
-    // A slot per listed seat, then one per listed measurement.
-    let slot_name = |i: usize| {
-        if i < n {
-            format!("seat {}", b58(&key_at(d, sp::SEATS + 32 * i)))
+    let slot_rows: Vec<sp::Slot> = (0..sp::n_slots(d)).filter_map(|i| sp::slot(d, i)).collect();
+    let holder = |x: &sp::Slot| {
+        if x.machine == [0; 32] && !x.pinned {
+            "empty".to_string()
+        } else if x.machine == x.seat || x.machine == [0; 32] {
+            format!("seat {}", b58(&x.seat))
         } else {
-            format!("measurement {} (any attested seat running it)", hex(&d[sp::MEASUREMENTS + 32 * (i - n)..sp::MEASUREMENTS + 32 * (i - n) + 32]))
+            format!("seat {} on machine {}", b58(&x.seat), hex(&x.machine[..8]))
         }
     };
-    let slots: Vec<Value> = (0..sp::n_slots(d))
-        .map(|i| json!({"slot": slot_name(i), "last_paid_unix": u64_at(d, sp::LAST_PAID + 8 * i), "banked": u64_at(d, sp::BANKED + 8 * i)}))
+    let slots: Vec<Value> = slot_rows
+        .iter()
+        .map(|x| {
+            json!({"pinned": x.pinned, "seat": (x.seat != [0; 32]).then(|| b58(&x.seat)), "machine": (x.machine != [0; 32]).then(|| hex(&x.machine)),
+                "last_paid_unix": x.last_paid, "banked": x.banked, "paid_date_unix": x.paid_date})
+        })
         .collect();
     out.line(format!("sponsorship {} of topic {} by {}", b58(at), b58(&key_at(d, sp::TOPIC)), b58(&key_at(d, sp::FUNDER))));
     out.line(format!(
-        "  rate {} DREGG a second, at most {} a refresh{}",
+        "  {} slots, each {} DREGG a second, at most {} a refresh{}",
+        sp::n_slots(d),
         dregg(u64_at(d, sp::RATE)),
         dregg(u64_at(d, sp::CAP)),
         balance.map_or_else(String::new, |b| format!(", {} DREGG left", dregg(b)))
     ));
-    for i in 0..sp::n_slots(d) {
-        out.line(format!("  {}  banked {} DREGG", slot_name(i), dregg(u64_at(d, sp::BANKED + 8 * i))));
+    for (i, x) in slot_rows.iter().enumerate() {
+        let paid = if x.paid_date == 0 { String::new() } else { format!(", last paid a reading of {}", iso_date(x.paid_date)) };
+        out.line(format!("  slot {i}{}  {}  banked {} DREGG{paid}", if x.pinned { " (pinned)" } else { "" }, holder(x), dregg(x.banked)));
     }
     if let Some(a) = sp::accept(d) {
         crate::cli::sentry::print_lists(&Lists::of(&a), out);
@@ -1337,8 +1392,9 @@ fn print_tally(at: &Address, d: &[u8], out: &mut Out) {
     let fin = ta::final_value(d).map(|(_, v)| String::from_utf8_lossy(v).into_owned());
     let st = tally_state(d[ta::STATE]);
     out.line(format!("tally {} {st} of topic {}", b58(at), b58(&key_at(d, ta::TOPIC))));
+    // The machines counted: a seat's address, or an attested seat's platform (PPID hash).
     let counted: Vec<String> = ta::counted(d).chunks_exact(32).map(|s| b58(&<Address>::try_from(s).expect("32"))).collect();
-    out.line(format!("  {} to propose, {} to settle, of at most {} seats; {} attested", d[ta::K], d[ta::Q], d[ta::SLOTS], counted.len()));
+    out.line(format!("  {} to propose, {} to settle, of at most {} machines; {} attested", d[ta::K], d[ta::Q], d[ta::SLOTS], counted.len()));
     if let Some(a) = ta::accept(d) {
         crate::cli::sentry::print_lists(&Lists::of(&a), out);
     }
@@ -1389,7 +1445,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("source.journal");
         let _ = std::fs::remove_file(&path);
-        let fake = |n: u32| [u8::try_from(n % 251).unwrap(); pqtlsn_sol_wire::jorts::SIG_LEN];
+        let fake = |n: u32| [u8::try_from(n % 251).unwrap(); pqtlsn_feeds_read::k::SIG_LEN];
         let mut leaves_used = Vec::new();
         let mut sign = |m: u8| {
             super::journaled(&path, "aa", &[m; 32], 2, |n, _, _| {
@@ -1409,6 +1465,47 @@ mod tests {
         std::fs::write(&path, "key aa\nsign 0 zz\n").unwrap();
         assert!(super::journaled(&path, "aa", &[3; 32], 2, |n, _, _| Ok(fake(n))).is_err(), "an unreadable line");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The keeper asks only seats a sponsorship would pay: a machine holding a slot is paid it, a
+    /// newcomer may take over a slot paid before now, and when every slot was paid a reading of
+    /// this second by another machine nobody but those machines is asked (unless a tally wants it).
+    #[test]
+    fn the_keeper_asks_seats_it_can_be_paid_for() {
+        use pqtlsn_feeds_read::layout::sponsorship as sp;
+        use pqtlsn_sol_wire::accept::Appraisal;
+        // Two slots by measurement 7, at rate 1, cap 1,000, both paid a reading of `now` by the
+        // platforms 0xa1 and 0xa2.
+        let now = 10_000i64;
+        let lists = pqtlsn_sol_wire::accept::Accept { measurements: &[7; 32], ..Default::default() };
+        let mut d = vec![0u8; sp::len(2, lists.encoded_len())];
+        d[..8].copy_from_slice(&sp::MAGIC);
+        d[sp::N_SLOTS] = 2;
+        d[sp::RATE..sp::RATE + 8].copy_from_slice(&1u64.to_le_bytes());
+        d[sp::CAP..sp::CAP + 8].copy_from_slice(&1_000u64.to_le_bytes());
+        let paid = |d: &mut [u8], i: usize, machine: [u8; 32], date: i64| {
+            let at = sp::slot_at(i);
+            d[at + sp::S_MACHINE..at + sp::S_MACHINE + 32].copy_from_slice(&machine);
+            d[at + sp::S_LAST_PAID..at + sp::S_LAST_PAID + 8].copy_from_slice(&date.to_le_bytes());
+            d[at + sp::S_PAID_DATE..at + sp::S_PAID_DATE + 8].copy_from_slice(&(date as u64).to_le_bytes());
+        };
+        paid(&mut d, 0, [0xa1; 32], now);
+        paid(&mut d, 1, [0xa2; 32], now);
+        lists.write(&mut d[sp::slot_at(2)..]).unwrap();
+        let on = |platform: u8| Some(Appraisal { measurement: [7; 32], ppid_hash: [platform; 32], ..Appraisal::default() });
+        // Seat 1 on a new platform, seat 2 an identity of the holder 0xa1, seat 3 not attested.
+        let seats = [[1; 32], [2; 32], [3; 32]];
+        let appraisals = [on(0xb1), on(0xa1), None];
+        assert!(super::payable_first(&[d.clone()], &seats, &appraisals, now, false).is_empty(), "both slots paid this second's readings");
+        assert_eq!(super::payable_first(&[d.clone()], &seats, &appraisals, now, true), seats, "a tally asks anyway");
+        // A second later: the holder's identity refreshes its slot, the newcomer may take over.
+        assert_eq!(super::payable_first(&[d.clone()], &seats, &appraisals, now + 1, false), [[1; 32], [2; 32]]);
+        // A second sponsorship where the newcomer's platform holds slot 1, paid a reading of this
+        // very second, pays only the holder's identity: it is asked first, paid by both.
+        let mut e = d.clone();
+        paid(&mut e, 1, [0xb1; 32], now + 1);
+        paid(&mut e, 0, [0xa1; 32], now - 5);
+        assert_eq!(super::payable_first(&[d, e], &seats, &appraisals, now + 1, false), [[2; 32], [1; 32]], "paid by both, then by one");
     }
 
     #[test]

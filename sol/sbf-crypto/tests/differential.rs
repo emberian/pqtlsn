@@ -153,7 +153,7 @@ fn hkdf_expand_label_matches_reference() {
             assert!(hkdf::expand_label(&HostSha, &secret, label.as_bytes(), &ctx, &mut out));
             assert_eq!(out, kdf::hkdf_expand_label(kdf::HashAlg::Sha256, &secret, label, &ctx, len));
         }
-        let (k, iv) = hkdf::traffic_key_iv(&HostSha, &secret);
+        let (k, iv) = hkdf::traffic_key_iv::<_, 32>(&HostSha, &secret);
         let (rk, riv) = tls13::traffic_keys(kdf::HashAlg::Sha256, &secret, 32);
         assert_eq!((k.to_vec(), iv), (rk, riv));
         assert_eq!(

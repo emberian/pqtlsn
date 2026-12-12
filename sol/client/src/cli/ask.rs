@@ -16,8 +16,10 @@ use pqtlsn_sol_wire::account::request as rq;
 /// template are taken from the URL and the server itself.
 #[derive(clap::Args)]
 pub struct Args {
-    /// The `https://` URL to fetch.
-    pub url: String,
+    /// The `https://` URL to fetch; or several on one server (up to 32), asked in one session one
+    /// a second, each answer read by the same queries; `@FILE` reads them from a file, one a line.
+    #[arg(required = true, value_name = "URL")]
+    pub urls: Vec<String>,
     #[command(flatten)]
     pub query: QueryArgs,
     #[command(flatten)]
@@ -33,7 +35,7 @@ pub struct Args {
     #[arg(long = "redact-header")]
     pub redact_headers: Vec<String>,
     /// The seat fee in DREGG (default: the highest floor among the listed seats for this request,
-    /// a seat's profile entry, else the stock 300, 430 under the check).
+    /// a seat's profile entry, else the stock 67, 78 under the check).
     #[arg(long, value_parser = parse_dregg, conflicts_with = "existing")]
     pub seat_fee: Option<u64>,
     /// The response check the request demands: the records' tags (and with `tags-close` the
@@ -64,10 +66,7 @@ fn parse_spki(s: &str) -> Result<[u8; 32], String> {
 
 pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let ctx = Ctx::load(g)?;
-    let mut request = pqtlsn_cli::notarize::Request::get(&a.url)?;
-    request.headers.clone_from(&a.request.headers);
-    request.redact_headers.clone_from(&a.redact_headers);
-    request.data = a.request.body()?;
+    let requests = a.request.requests(&a.urls, &a.redact_headers)?;
     // An existing request names its seats and template; a new one the profile's seat.
     let existing = a.existing.map(|r| crate::finish::request(&ctx, &r).map(|d| (r, d))).transpose()?;
     let (seats, template) = match &existing {
@@ -75,12 +74,13 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         None => (super::request::seats(&ctx, &a.seats)?, None),
     };
     let q = Question {
-        request,
+        requests,
         query: a.query.query()?.encode().to_vec(),
         seats,
         pool: None,
         seat_fee: a.seat_fee,
         deadline_slots: None,
+        limits: None,
         check: a.check.map(super::request::Check::policy),
         spki_sha256: a.spki,
         template,
@@ -93,6 +93,9 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         return Err(answer::tab_route(&first, !a.redact_headers.is_empty()));
     }
     ctx.confirm(answer::PUBLIC_RESPONSE)?;
+    // A new request's session is prepared with its first seat while the request is created: its
+    // links, base OTs, preprocessing and key share need no request.
+    let warm = if existing.is_none() { crate::warm::prepare_ahead(&ctx, &q, a.engine.engine(), out) } else { None };
     let (req, seat_fee) = match &existing {
         Some((r, d)) => (*r, u64_at(d, rq::SEAT_FEE)),
         None => {
@@ -106,13 +109,24 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     out.set("request", b58(&req));
     out.set("seat_fee", seat_fee);
     out.note(format!("request {} (seat {}, fee {} DREGG)", b58(&req), names(&q.seats), dregg(seat_fee)));
-    let ans = answer::answer_with(&ctx, &req, &q, None, a.engine.engine(), out).map_err(|e| unfinished(&ctx, &req, &e))?;
+    // Unless it is kept, the request is settled and closed with its last `Open` when they fit.
+    let finishing = (!a.keep).then_some(crate::finish::Finish::Requester);
+    let ans = answer::attempt(&ctx, &req, &q, None, a.engine.engine(), finishing, warm.as_ref(), out)
+        .and_then(|o| o.answered(&req))
+        .map_err(|e| unfinished(&ctx, &req, &e))?;
+    drop(warm);
     let seat_name = names(&[ans.seat]);
     for (k, v) in ans.json().as_object().into_iter().flatten() {
         out.set(k, v.clone());
     }
     // The requester's last steps: the seat is paid, the escrow's rest and the rents come back.
-    let finished = if a.keep { crate::finish::settle_as(&ctx, &ctx.keypair()?, &req, false, out) } else { crate::finish::finish(&ctx, &req, out) };
+    let finished = if ans.finished {
+        Ok(Vec::new())
+    } else if a.keep {
+        crate::finish::settle_as(&ctx, &ctx.keypair()?, &req, false, out)
+    } else {
+        crate::finish::finish(&ctx, &req, out)
+    };
     let (settled, closed) = match &finished {
         Ok(_) => (true, !a.keep),
         Err(e) => {
@@ -134,9 +148,26 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         ans.session_s,
         ans.line()
     ));
+    if q.requests.len() > 1 {
+        for (r, reply) in q.requests.iter().zip(&ans.responses) {
+            let v = reply.as_ref().and_then(|x| x.values.first()).map_or_else(|| "no answer".to_string(), |v| answer::text(v));
+            out.line(format!("  {}  {v}", r.url.path));
+        }
+    }
     out.line(format!("receipt {}", ans.receipt.display()));
     finished?;
-    if ans.value().is_none() {
+    if q.requests.len() > 1 {
+        let missing = ans.responses.iter().filter(|r| r.is_none()).count();
+        if missing > 0 {
+            return Err(format!(
+                "request {} ended {}: {missing} of {} responses gave no value (`pqtlsn-sol show {}` says why)",
+                b58(&req),
+                ans.state_name,
+                ans.responses.len(),
+                b58(&req)
+            ));
+        }
+    } else if ans.value().is_none() {
         return Err(format!("request {} ended {}: the response gave no value (`pqtlsn-sol show {}` says why)", b58(&req), ans.state_name, b58(&req)));
     }
     Ok(())
