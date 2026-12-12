@@ -38,8 +38,8 @@ pub struct Validator {
     /// The pubsub websocket, on the RPC port plus one.
     pub ws: Ws,
     /// A seat whose `Release` transactions are lost on the way (the cluster never sees them): a
-    /// seat that endorses and then stays silent.
-    pub silenced: Mutex<Option<Address>>,
+    /// seat that endorses and then does not release.
+    pub release_lost: Mutex<Option<Address>>,
     /// A key whose transactions carrying an `Open` are lost on the way: a prover that never opens.
     pub muted: Mutex<Option<Address>>,
 }
@@ -200,7 +200,7 @@ impl Validator {
             ws: Ws::default(),
             landed: Mutex::new(HashMap::new()),
             asked: Mutex::new(Vec::new()),
-            silenced: Mutex::new(None),
+            release_lost: Mutex::new(None),
             muted: Mutex::new(None),
         })
     }
@@ -214,9 +214,9 @@ impl Validator {
         svm.set_sysvar(&clock);
     }
 
-    /// Whether `tx` carries a `Release` by the silenced seat.
-    pub fn silenced(&self, tx: &solana_transaction::versioned::VersionedTransaction) -> bool {
-        let Some(seat) = *self.silenced.lock().unwrap() else { return false };
+    /// Whether `tx` carries a `Release` by the seat whose releases are lost.
+    pub fn release_lost(&self, tx: &solana_transaction::versioned::VersionedTransaction) -> bool {
+        let Some(seat) = *self.release_lost.lock().unwrap() else { return false };
         let keys = tx.message.static_account_keys();
         tx.message.instructions().iter().any(|i| {
             raw(&keys[usize::from(i.program_id_index)]) == PROGRAM
@@ -427,7 +427,7 @@ impl Validator {
                 let tx: solana_transaction::versioned::VersionedTransaction =
                     wincode::deserialize(&bytes).map_err(|e| json!({"code": -32602, "message": format!("{e:?}")}))?;
                 let sig = tx.signatures[0].to_string();
-                if self.silenced(&tx) || self.muted(&tx) {
+                if self.release_lost(&tx) || self.muted(&tx) {
                     return Err(json!({"code": -32005, "message": "node is behind: the transaction was not forwarded"}));
                 }
                 let mut svm = self.svm.lock().unwrap();

@@ -366,7 +366,13 @@ fn drive(
         part,
     };
     let release = engine.commit_and_release(&statement)?;
-    let opened = decrypt_response(suite, &release.server_application_traffic_secret, &response_records, engine.response_check())?;
+    let opened = decrypt_response(
+        suite,
+        &release.server_application_traffic_secret,
+        &response_records,
+        engine.response_check(),
+        matches!(response_over, Over::Crossed { .. }),
+    )?;
     Ok(Notarized {
         client_hello,
         server_hello,
@@ -496,8 +502,8 @@ pub struct Stopped {
 /// # Errors
 ///
 /// [`Stopped::error`] of the record where reading stops.
-pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], check: Check) -> Result<OpenedResponse> {
-    open_response(suite, sats, records, check).map_err(|s| s.error)
+pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], check: Check, over: bool) -> Result<OpenedResponse> {
+    open_response(suite, sats, records, check, over).map_err(|s| s.error)
 }
 
 /// Read committed server application records with the released secret, as the chain's `Open`
@@ -526,13 +532,28 @@ pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], ch
 ///   chain's agree; and with no check nobody judged the records before the commitment, so the only
 ///   rule a reader can stand behind is the protocol's.
 ///
-/// `check` is not in the statement: it is the application's (a chain request's
-/// `account::request::CHECK`), read where its commitment is read.
+/// After the last record the rule's verdict on the whole stream applies, as `Open` concludes by it
+/// ([`pqtlsn_wire::check::verdict`]): under [`Check::TagsAndClose`] records that do not end in a
+/// `close_notify` stop at the last record (the chain's `FAULTED` with `NO_CLOSE`), unless `over`:
+/// the records cross the request's response limit at their last record
+/// ([`pqtlsn_wire::records::Over::Crossed`], a chain request's `account::request::OVER`), where
+/// the prover had to stop reading and the server, not the prover, ended the stream early.
+///
+/// `check` and `over` are not in the statement: they are the application's (a chain request's
+/// `account::request::CHECK` and `OVER`), read where its commitment is read. A reader with no
+/// application (a relayed or resumed statement) reads under [`Check::Off`], where `over` decides
+/// nothing.
 ///
 /// # Errors
 ///
 /// Where reading stops ([`Stopped`]).
-pub fn open_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], check: Check) -> std::result::Result<OpenedResponse, Stopped> {
+pub fn open_response(
+    suite: CipherSuite,
+    sats: &[u8],
+    records: &[Vec<u8>],
+    check: Check,
+    over: bool,
+) -> std::result::Result<OpenedResponse, Stopped> {
     use pqtlsn_wire::check as rule;
     let checked = check != Check::Off;
     let hl = suite.hash().out_len();
@@ -609,6 +630,16 @@ pub fn open_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], check
         } else {
             seq += 1;
         }
+    }
+    // The rule's verdict on the stream, first, as `Open` concludes: every per-record refusal has
+    // stopped reading above, so what is left is `NO_CLOSE`, at the record it names.
+    if let Some(code) = rule::verdict(state, u32::try_from(records.len()).unwrap_or(u32::MAX), check as u8, over) {
+        return Err(Stopped {
+            record: (code >> 8) as usize,
+            error: MpcError::Refused(
+                "the committed response records do not end in the server's close_notify, which the response check demands of a response within the request's limit",
+            ),
+        });
     }
     if framer.mid_message() {
         return Err(Stopped { record: records.len(), error: MpcError::Malformed("a post-handshake message cut short") });

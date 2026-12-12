@@ -1342,9 +1342,9 @@ mod tests {
         for (alert, closes) in [([1u8, 0u8], true), ([2, 0], true), ([1, 1], false), ([2, 40], false)] {
             let data = k.seal(0, 23, b"x").unwrap().encode();
             let last = k.seal(1, 21, &alert).unwrap().encode();
-            let opened = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()], pqtlsn_wire::table::Check::Off).unwrap();
+            let opened = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()], pqtlsn_wire::table::Check::Off, false).unwrap();
             // Under the check the receipt reads by the rule: an alert other than close_notify stops it.
-            let checked = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()], pqtlsn_wire::table::Check::TagsAndClose);
+            let checked = crate::notarize::decrypt_response(suite, &sats, &[data.clone(), last.clone()], pqtlsn_wire::table::Check::TagsAndClose, false);
             let rule = commit_rule(
                 &[data, last],
                 &[Verdict { pass: true, last: 23, alert: [0, 0], key_update: false }, Verdict { pass: true, last: 21, alert, key_update: false }],

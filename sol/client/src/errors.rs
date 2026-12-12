@@ -100,7 +100,7 @@ pub const BASE: &[(u32, &str, &str)] = &[
     (35, "SEATS", "a seat the request does not list: at CreateRequest none, more than 4 or one twice; at Commit a seat not among them"),
     (36, "LATE", "at Commit, the seat's commit-by slot has come (the seat no longer waits for this commitment), or it is past the request's deadline: the prover asks the seat again"),
     (37, "ENGINE", "at Commit, a statement of an engine the request refuses (an asymmetric session of an authenticated-only request)"),
-    (38, "STRUCK", "at Commit, a seat struck from the request: its silence ended an earlier attempt"),
+    (38, "STRUCK", "at Commit, a seat struck from the request: it did not release an earlier attempt by its release end"),
 ];
 
 /// `pqtlsn_escrow::refuse`.

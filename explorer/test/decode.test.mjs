@@ -432,8 +432,12 @@ test("a request's conclusion is read from its logs as the program logs it (pqtls
   assert.equal(more.length, 0);
   assert.deepEqual({ ...e, value: hex(e.value) }, {
     kind: "CONCLUDED", request: b58encode(unhex(X.request)), state: X.state, code: 0, responses: 1, seat: b58encode(unhex(X.seat)),
-    submitter: b58encode(unhex(X.submitter)), slot: BigInt(X.slot), resultKind: X.kind, value: X.value,
+    submitter: b58encode(unhex(X.submitter)), slot: BigInt(X.slot), check: X.check, over: X.over === 1, resultKind: X.kind, value: X.value,
   });
+  // The limit crossing is its own byte: cleared, the event says within the limit.
+  const within = unhex(X.body).slice();
+  within[L.L.request_event.body.OVER] = 0;
+  assert.deepEqual(requestEvents([line(unhex(X.tag), within)], L).map((x) => [x.check, x.over]), [[X.check, false]]);
   // Uncommitted: no seat, no submitter.
   const body = unhex(X.body), o = L.L.request_event.body;
   const none = body.slice();

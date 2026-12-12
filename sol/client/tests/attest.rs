@@ -1572,7 +1572,7 @@ fn test_pki_an_attested_seat_never_rotates() {
 
 /// Coordinator (a): an attested seat's registration is read at `Commit`, never at `Release`. A
 /// request committed while the registration counts is released after it lapsed (a host that
-/// withholds renewals cannot make the seat silent inside its window), the seat is paid, and the
+/// withholds renewals cannot leave the seat unable to release inside its window), the seat is paid, and the
 /// answer is attested by the record (the endorsement was taken while a registration counted). A
 /// `Commit` once the registration lapsed, for a request asked while it counted (a request listing
 /// a lapsed seat is refused at `CreateRequest`, tested in the program's attribution tests), is

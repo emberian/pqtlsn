@@ -392,15 +392,19 @@ impl Receipt {
     /// application demanded of the session (a chain request's `account::request::CHECK`), which
     /// the statement does not name: a disclosed response is read by the rule the application reads
     /// it by ([`crate::notarize::open_response`]), so a receipt opens to the bytes, and stops where
-    /// the application's own opening stops. The caller has checked where the commitment and the
-    /// check came from: a receipt cannot vouch for either.
-    pub fn verify_committed(&self, resp_commit: [u8; 32], check: Check) -> Result<Verified> {
-        self.verify_bound(Some((resp_commit, check)))
+    /// the application's own opening stops, its verdict on the whole stream included. `over` is
+    /// whether the committed records cross the application's response limit at their last record
+    /// (a chain request's `account::request::OVER`): the rule then demands no `close_notify`. The
+    /// caller has checked where the commitment, the check and `over` came from: a receipt cannot
+    /// vouch for any of them.
+    pub fn verify_committed(&self, resp_commit: [u8; 32], check: Check, over: bool) -> Result<Verified> {
+        self.verify_bound(Some((resp_commit, check, over)))
     }
 
     /// [`Receipt::verify`] with, for a deferred receipt, the commitment the application fixed,
-    /// which the carried records must have, and the check it demanded ([`Receipt::verify_committed`]).
-    fn verify_bound(&self, app: Option<([u8; 32], Check)>) -> Result<Verified> {
+    /// which the carried records must have, the check it demanded and whether the records cross
+    /// its limit ([`Receipt::verify_committed`]).
+    fn verify_bound(&self, app: Option<([u8; 32], Check, bool)>) -> Result<Verified> {
         let m = SignedMessage::parse(&self.signed_message)?;
         let st = &m.statement;
         if self.seat_keys.len() != m.seats {
@@ -474,7 +478,7 @@ impl Receipt {
         // Every record's own root and the stream's commitment, from one pass over the records.
         let (response, response_roots) =
             response_commitment_and_roots(&m.sid, &self.response_records).ok_or(refused("a response record is not a protected record"))?;
-        let bound = match (&st.part, app.map(|(c, _)| c)) {
+        let bound = match (&st.part, app.map(|(c, _, _)| c)) {
             (Part::Shared { release: Commitment::Relayed { resp_commit }, .. } | Part::Resumed { resp_commit, .. }, _)
                 if response != *resp_commit =>
             {
@@ -496,12 +500,13 @@ impl Receipt {
                 }
                 // Records nothing binds open to whatever their maker sealed: none are opened. A
                 // relayed or resumed session ran no check (its release order admits none,
-                // `pqtlsn_wire::table::Rule::CheckProfile`); a deferred one ran the application's.
-                let check = match (&st.part, app) {
-                    (Part::Shared { release: Commitment::Deferred { .. } | Commitment::Sealed { .. }, .. }, Some((_, check))) => check,
-                    _ => Check::Off,
+                // `pqtlsn_wire::table::Rule::CheckProfile`), where the limit decides nothing; a
+                // deferred one ran the application's, judged at the limit the application recorded.
+                let (check, over) = match (&st.part, app) {
+                    (Part::Shared { release: Commitment::Deferred { .. } | Commitment::Sealed { .. }, .. }, Some((_, check, over))) => (check, over),
+                    _ => (Check::Off, false),
                 };
-                bound.then(|| decrypt_response(st.suite, sats, &self.response_records, check)).transpose()?
+                bound.then(|| decrypt_response(st.suite, sats, &self.response_records, check, over)).transpose()?
             }
             None => None,
         };

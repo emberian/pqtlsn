@@ -189,8 +189,9 @@ export function silentEvents(logs, L) {
 /** The request events a transaction's logs record: every `pqtlsn/request` event (`sol_log_data`,
  *  `Program data: <tag> <body>`, layouts.json's `request_event`), which the program logs when an
  *  `Open` concludes a request and when `Settle` pays it out, as `{ kind: "CONCLUDED" | "SETTLED",
- *  request, state, code, responses, seat, submitter, slot (BigInt), resultKind, value (bytes) }`,
- *  addresses base58 and a zero seat or submitter null. A body not of the layout's shape is left out. */
+ *  request, state, code, responses, seat, submitter, slot (BigInt), check, over, resultKind, value
+ *  (bytes) }`, addresses base58 and a zero seat or submitter null; `check` and `over` (true when the
+ *  committed records cross the request's limit) are what its commitment recorded. A body not of the layout's shape is left out. */
 export function requestEvents(logs, L) {
   const E = L.L.request_event;
   const out = [];
@@ -208,7 +209,7 @@ export function requestEvents(logs, L) {
     const addr = (at) => { const a = b.subarray(at, at + 32); return a.every((x) => x === 0) ? null : b58encode(a); };
     out.push({
       kind, request: b58encode(b.subarray(o.REQUEST, o.REQUEST + 32)), state: b[o.STATE], code: dv.getUint32(o.CODE, true), responses: b[o.RESPONSES],
-      seat: addr(o.SEAT), submitter: addr(o.SUBMITTER), slot: dv.getBigUint64(o.SLOT, true), resultKind: b[o.RESULT_KIND], value: b.slice(o.VALUE, o.VALUE + b[o.RESULT_LEN]),
+      seat: addr(o.SEAT), submitter: addr(o.SUBMITTER), slot: dv.getBigUint64(o.SLOT, true), check: b[o.CHECK], over: b[o.OVER] === 1, resultKind: b[o.RESULT_KIND], value: b.slice(o.VALUE, o.VALUE + b[o.RESULT_LEN]),
     });
   }
   return out;
@@ -303,18 +304,22 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   });
   const t = tile(buf.records);
   if (t.error) return { stage: "released", ...base, checks, error: `the records do not tile: ${t.error}` };
-  // The request's response check decides parts of the outcome: from its account, or its
-  // CreateRequest once closed.
-  const check = account ? account.head.CHECK ?? 0 : g.create?.d?.check ?? 0;
+  // Once the account is closed, its check and limit crossing as the commitment recorded them are
+  // in the request events its conclusion and settlement logged (their CHECK and OVER).
+  const logged = account ? null : [...g.opens, ...g.settles].sort((a, b) => a.n - b.n)
+    .flatMap((a) => requestEvents(a.logs, L)).filter((e) => e.request === request && e.seat).at(-1) ?? null;
+  // The request's response check decides parts of the outcome: from its account, or once closed
+  // its logged event, or without one its CreateRequest.
+  const check = account ? account.head.CHECK ?? 0 : logged ? logged.check : g.create?.d?.check ?? 0;
   // How many requests the stream answers, and whether its records cross the request's limits (its
-  // OVER, which Commit computed from them; from the CreateRequest's limits once closed, 0 there
-  // being the largest).
+  // OVER, which Commit computed from them; once closed the logged event's OVER, or without one
+  // computed from the CreateRequest's limits, 0 there being the largest).
   const C = L.L.request_consts;
   const requests = account ? account.head.N_REQUESTS : g.create?.d?.n_requests ?? 1;
   const limits = account ? [account.head.MAX_RESPONSE_RECORDS, account.head.MAX_RESPONSE_BYTES]
     : [g.create?.d?.max_response_records || C.LARGEST_RECORDS, g.create?.d?.max_response_bytes || C.MAX_BUFFER];
   const crossing = overLimit(t.records.map((r) => 5 + r.ct.length + r.tag.length), ...limits);
-  const over = account ? account.head.OVER === 1 : crossing.over === "crossed";
+  const over = account ? account.head.OVER === 1 : logged ? logged.over : crossing.over === "crossed";
   // The suite the statement names, which Commit admitted (policy ChainSuite) and Open reads.
   const suiteOk = statement.suite >> 8 === 0x13 && SUITES[statement.suite & 0xff] !== undefined;
   const opened = suiteOk

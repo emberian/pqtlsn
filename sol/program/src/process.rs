@@ -131,8 +131,8 @@ pub mod err {
     /// A `Commit` of a statement whose engine the request refuses (`account::request::ENGINES`:
     /// an asymmetric session of an authenticated-only request).
     pub const ENGINE: u32 = 37;
-    /// A `Commit` with a seat struck from the request (`account::request::STRUCK`): its silence
-    /// ended an earlier attempt.
+    /// A `Commit` with a seat struck from the request (`account::request::STRUCK`): it did not
+    /// release an earlier attempt by its release end.
     pub const STRUCK: u32 = 38;
 }
 
@@ -418,8 +418,8 @@ fn attestation_counts(s: &[u8], unix: i64) -> ProgramResult {
     Ok(())
 }
 
-/// The seat's owner ends its key now (sol-review F8e: only the owner, so a requester cannot silence
-/// a seat a committed request is waiting on).
+/// The seat's owner ends its key now (sol-review F8e: only the owner, so a requester cannot leave
+/// a seat a committed request is waiting on unable to release).
 fn expire_seat(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [owner, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(owner)?;
@@ -1105,8 +1105,8 @@ fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
 /// release lock its endorsement signed ([`rq::RELEASE_LOCK`]): the token is the seat's consent, and
 /// no other is needed, since the commitment its endorsement named cannot change. Taken once,
 /// before the release window ends, only from the serving seat while its key is unexpired (`Commit`
-/// took the endorsement only if the key outlives the window; an owner that ends it early silences
-/// its own seat), and only if the token opens the lock ([`err::LOCK`]) and the
+/// took the endorsement only if the key outlives the window; an owner that ends it early leaves
+/// its own seat unable to release), and only if the token opens the lock ([`err::LOCK`]) and the
 /// masked secret xor the pad the prover posted is the secret the statement commits to
 /// ([`err::SATS`]): the request is then released, and its open state keyed. A sealed request
 /// ([`rq::ANSWER_SEALED`]) has no pad on-chain: its release is taken only if the masked secret
@@ -1397,10 +1397,10 @@ fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses:
 /// A committed request with no release by [`rq::release_end`] expires once its deadline has come
 /// too (before it, [`reopen`] acts: past the release end, the two partition the slots). Under the
 /// authenticated engine the seat endorsed the statement and nothing more was needed from the
-/// prover: the silence is the serving seat's, logged against it ([`silent_event`],
-/// [`rq::EXPIRED_SEAT_SILENT`]). Under the asymmetric engine the seat endorses before the prover's
-/// proof of its garbling and releases only if it verifies, so the chain cannot tell a silent seat
-/// from a failed proof: it logs nobody ([`rq::EXPIRED_UNRELEASED`]). An open request past its
+/// prover: the missing release is the serving seat's, logged against it ([`unreleased_event`],
+/// [`rq::EXPIRED_UNRELEASED_BY_SEAT`]). Under the asymmetric engine the seat endorses before the
+/// prover's proof of its garbling and releases only if it verifies, so the chain cannot tell a seat
+/// that did not release from a failed proof: it logs nobody ([`rq::EXPIRED_UNRELEASED`]). An open request past its
 /// deadline is [`rq::EXPIRED_UNCOMMITTED`]; so is one whose listed seats are all struck, at once,
 /// since nothing can commit it.
 ///
@@ -1425,7 +1425,7 @@ fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses:
 /// `seat` must be a committed request's serving seat ([`rq::SEAT`]), and its account is not read:
 /// the seat fee goes to the owner the request recorded at `Commit` ([`rq::SEAT_OWNER`]), whether
 /// or not the seat has closed since (`CloseSeat`). It is named so that the settlement, and a
-/// silence logged against the seat, is in the seat's own ledger. An uncommitted request has no
+/// missing release logged against the seat, is in the seat's own ledger. An uncommitted request has no
 /// serving seat, and any account stands in.
 fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, escrow, seat, prover_token, requester_token, owner_token, mint, token, builder_token] = a else {
@@ -1476,11 +1476,11 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
                 if slot <= release_end || slot < deadline {
                     return Err(e(err::TOO_EARLY));
                 }
-                // Silence after the seat's endorsement is the seat's only where nothing more was
+                // A missing release after the seat's endorsement is the seat's only where nothing more was
                 // needed from the prover: the commitment landed before the seat's own commit-by
                 // slot, while it still waited with its token journaled, its key outliving the
                 // window and the window counted from that slot.
-                expired = if r[rq::ENGINE] == ENGINE_AUTHENTICATED { rq::EXPIRED_SEAT_SILENT } else { rq::EXPIRED_UNRELEASED };
+                expired = if r[rq::ENGINE] == ENGINE_AUTHENTICATED { rq::EXPIRED_UNRELEASED_BY_SEAT } else { rq::EXPIRED_UNRELEASED };
             }
             // Released: anyone opens the committed buffer to its conclusion first, for a grace;
             // after it, unopened, nobody is paid (`payout` of RELEASED).
@@ -1511,8 +1511,8 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
     let sg = [Signer::from(&seeds)];
     let transfer = |to: &AccountView, amount: u64| dregg::transfer(token, escrow, mint, to, req, amount, dec, &sg);
-    if expired == rq::EXPIRED_SEAT_SILENT {
-        silent_event(&req_addr, seat.address());
+    if expired == rq::EXPIRED_UNRELEASED_BY_SEAT {
+        unreleased_event(&req_addr, seat.address());
     }
     // The builders' shares go to the requester if the builders' account no longer takes them.
     let to_builder = if pay.builders > 0 && dregg::account_takes(builder_token, &wallet)? { pay.builders } else { 0 };
@@ -1536,10 +1536,11 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// Log the seat whose silence after its endorsement expired the request:
-/// `[event::SILENT_TAG, request (32), seat (32)]`.
-fn silent_event(req: &Address, seat: &Address) {
-    let parts: [&[u8]; 3] = [event::SILENT_TAG, req.as_ref(), seat.as_ref()];
+/// Log the serving seat that did not release the request it endorsed by the release end, at the
+/// `Reopen` that strikes it or the `Settle` that expires the request:
+/// `[event::UNRELEASED_TAG, request (32), seat (32)]`.
+fn unreleased_event(req: &Address, seat: &Address) {
+    let parts: [&[u8]; 3] = [event::UNRELEASED_TAG, req.as_ref(), seat.as_ref()];
     chain::log_data(&parts);
 }
 
@@ -1671,9 +1672,9 @@ fn close_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult
 ///   ([`rq::OPENED_SLOT`]): a pool request's first listed prover has its window again, the
 ///   attempt's failure being the seat's;
 /// * under the authenticated engine nothing more was needed from the prover after its commitment,
-///   so the silence was the serving seat's: it is logged ([`silent_event`]) and the seat is struck
+///   so the missing release was the serving seat's: it is logged ([`unreleased_event`]) and the seat is struck
 ///   from the request ([`rq::STRUCK`]: `Commit` refuses it). Under the asymmetric engine (an
-///   [`rq::ENGINES_ANY`] request, self-proving) a silent seat and a failed proof look alike, and
+///   [`rq::ENGINES_ANY`] request, self-proving) a seat that did not release and a failed proof look alike, and
 ///   nobody is;
 /// * the ended attempt's buffer is no longer the request's, and its maker closes it
 ///   ([`close_buffer`]); the seat's leaf stays marked.
@@ -1687,7 +1688,7 @@ fn reopen(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     load_request(id, req)?;
     let (slot, _) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
-    let (bond, submitter, silent_seat, requester, nonce, bump) = {
+    let (bond, submitter, unreleased_seat, requester, nonce, bump) = {
         let mut r = req.try_borrow_mut()?;
         if r[rq::STATE] != rq::COMMITTED || r[rq::SETTLED] != 0 {
             return Err(e(err::WRONG_STATE));
@@ -1705,7 +1706,7 @@ fn reopen(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         let submitter = arr::<32>(&r, rq::SUBMITTER)?;
         let seat = arr::<32>(&r, rq::SEAT)?;
-        let silent_seat = if r[rq::ENGINE] == ENGINE_AUTHENTICATED {
+        let unreleased_seat = if r[rq::ENGINE] == ENGINE_AUTHENTICATED {
             let i = rq::seats(&r).and_then(|s| s.iter().position(|x| *x == seat)).ok_or(STATE)?;
             r[rq::STRUCK] |= 1 << i;
             Some(seat)
@@ -1740,10 +1741,10 @@ fn reopen(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         wr(&mut r, rq::OPENED_SLOT, &slot.to_le_bytes())?;
         r[rq::STATE] = rq::OPEN;
         let (requester, nonce, bump) = request_signer_parts(&r)?;
-        (bond, submitter, silent_seat, requester, nonce, bump)
+        (bond, submitter, unreleased_seat, requester, nonce, bump)
     };
-    if let Some(seat) = silent_seat {
-        silent_event(&req_addr, &Address::new_from_array(seat));
+    if let Some(seat) = unreleased_seat {
+        unreleased_event(&req_addr, &Address::new_from_array(seat));
     }
     if bond == 0 {
         return Ok(());

@@ -35,11 +35,11 @@ pub mod event {
     pub const REGISTER: u8 = 1;
     pub const ROTATE: u8 = 2;
     pub const EXPIRE: u8 = 3;
-    /// A request committed under the authenticated engine and never released by its release end
-    /// logs `[SILENT_TAG, request (32), seat (32)]`, the serving seat whose silence it was: at
+    /// A request committed under the authenticated engine and not released by its release end
+    /// logs `[UNRELEASED_TAG, request (32), seat (32)]`, the serving seat that did not release: at
     /// `Reopen`, which strikes the seat from the request ([`super::request::STRUCK`]), or at the
-    /// `Settle` that expires it ([`super::request::EXPIRED_SEAT_SILENT`]).
-    pub const SILENT_TAG: &[u8] = b"pqtlsn/silent";
+    /// `Settle` that expires it ([`super::request::EXPIRED_UNRELEASED_BY_SEAT`]).
+    pub const UNRELEASED_TAG: &[u8] = b"pqtlsn/unreleased";
 
     /// A request's conclusion (the `Open` that reaches its outcome) and its settlement (`Settle`)
     /// each log `[REQUEST_TAG, body]`, the body as [`request`] lays it out ([`request_event`]): an
@@ -81,10 +81,14 @@ pub mod event {
         /// commitment, how a receipt of a closed request reads its disclosed response
         /// (`pqtlsn_mpc::notarize::open_response`), as `Open` read it.
         pub const CHECK: usize = 207; // u8
+        /// 1 when the committed records cross the request's limit at their last record
+        /// (`account::request::OVER`): with the check, whether the commit rule demanded a
+        /// `close_notify` of them (`pqtlsn_wire::check::verdict`), as `Open` judged it.
+        pub const OVER: usize = 208; // u8
         /// Response 0's query 0: its kind, its length (at most 128) and its bytes.
-        pub const RESULT_KIND: usize = 208; // u8
-        pub const RESULT_LEN: usize = 209; // u8
-        pub const VALUE: usize = 210;
+        pub const RESULT_KIND: usize = 209; // u8
+        pub const RESULT_LEN: usize = 210; // u8
+        pub const VALUE: usize = 211;
         /// The longest body.
         pub const MAX_LEN: usize = VALUE + 128;
     }
@@ -112,6 +116,7 @@ pub mod event {
             b[to..to + 32].copy_from_slice(&head[from..from + 32]);
         }
         b[request::CHECK] = head[rq::CHECK];
+        b[request::OVER] = head[rq::OVER];
         b[request::RESULT_KIND] = head[rq::RESULT_KIND];
         b[request::RESULT_LEN] = len as u8;
         b[request::VALUE..request::VALUE + len].copy_from_slice(&head[rq::RESULT_VALUE..rq::RESULT_VALUE + len]);
@@ -357,8 +362,8 @@ pub mod request {
     /// masked secret and the token that opens [`RELEASE_LOCK`]), until [`release_end`]. Unreleased
     /// then, and before the deadline, anyone reopens it (`Reopen`): the bond goes back to the
     /// prover, every committed field is zeroed, [`ATTEMPT`] counts one more and the request is
-    /// [`OPEN`] again; under the authenticated engine the silence was the serving seat's, which is
-    /// logged (`pqtlsn/silent`) and struck from the request ([`STRUCK`]). At or past the deadline
+    /// [`OPEN`] again; under the authenticated engine the serving seat, which did not release, is
+    /// logged (`pqtlsn/unreleased`) and struck from the request ([`STRUCK`]). At or past the deadline
     /// `Settle` expires it instead, so at any slot exactly one of the two can act.
     pub const COMMITTED: u8 = 2;
     /// The seat's masked secret, xor the pad, is the traffic secret the statement commits to;
@@ -392,14 +397,14 @@ pub mod request {
     /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with no commitment.
     ///   So does a request whose listed seats are all struck ([`STRUCK`]), at once: nothing can
     ///   commit it.
-    /// * [`EXPIRED_SEAT_SILENT`]: committed under the authenticated engine, no release by
+    /// * [`EXPIRED_UNRELEASED_BY_SEAT`]: committed under the authenticated engine, no release by
     ///   [`release_end`], and the deadline passed (before it, `Reopen` acts). The seat signed the
-    ///   statement and nothing more was needed from the prover, so the silence is the seat's: it
-    ///   is logged against it (`pqtlsn/silent`).
+    ///   statement and nothing more was needed from the prover, so the missing release is the
+    ///   seat's: it is logged against it (`pqtlsn/unreleased`).
     /// * [`EXPIRED_UNRELEASED`]: committed under the asymmetric engine, no release by
     ///   [`release_end`], and the deadline passed. There the seat endorses before the prover's
     ///   proof of its garbling, and releases only if the proof verifies: the chain cannot tell a
-    ///   silent seat from a prover whose proof failed, and logs nobody.
+    ///   seat that did not release from a prover whose proof failed, and logs nobody.
     pub const EXPIRED: u8 = 7;
     /// Under [`CHECK_TAGS`]: the committed records hold one the submitter's own commit rule refuses,
     /// read on-chain under the released secret: a record failing its tag, a padded record (its last
@@ -444,7 +449,7 @@ pub mod request {
     }
 
     pub const EXPIRED_UNCOMMITTED: u32 = 1;
-    pub const EXPIRED_SEAT_SILENT: u32 = 2;
+    pub const EXPIRED_UNRELEASED_BY_SEAT: u32 = 2;
     pub const EXPIRED_UNRELEASED: u32 = 6;
     // 3 retired (a released request not streamed in time: anyone opens the sealed buffer).
     // 4 retired (a fact its submitter never posted), 5 retired (a request of a retired layout).
@@ -716,8 +721,9 @@ pub mod request {
     /// commitment is the seat's alone.
     pub const ENGINES_AUTHENTICATED_ONLY: u8 = 1;
     /// Bit `i` set: [`SEATS`]`[i]` is struck from the request. `Reopen` sets the serving seat's bit
-    /// when its silence ended an attempt under the authenticated engine; `Commit` refuses a struck
-    /// seat, and a request whose seats are all struck expires at the next `Settle`.
+    /// when it did not release an attempt by its release end under the authenticated engine;
+    /// `Commit` refuses a struck seat, and a request whose seats are all struck expires at the
+    /// next `Settle`.
     pub const STRUCK: usize = 1079; // u8
     /// The serving seat's commit-by slot, as its endorsement signed it, set at `Commit` (which
     /// lands strictly before it): [`release_end`] runs from it.
@@ -1586,7 +1592,7 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 mod tests {
 
     /// A request event's body is the request's state, code, response count, serving seat,
-    /// submitter and first value as the account holds them, beside the address, kind and slot it
+    /// submitter, check, limit crossing and first value as the account holds them, beside the address, kind and slot it
     /// is given: its length the fixed fields and the value's, the value cut at 128 bytes.
     #[test]
     fn a_request_event_carries_the_outcome_as_the_account_holds_it() {
@@ -1600,6 +1606,8 @@ mod tests {
         r[request::RESULT_KIND] = 2;
         r[request::RESULT_LEN] = 4;
         r[request::RESULT_VALUE..request::RESULT_VALUE + 4].copy_from_slice(b"1234");
+        r[request::CHECK] = request::CHECK_TAGS | request::CHECK_CLOSE;
+        r[request::OVER] = 1;
         let (b, len) = event::request_event(&r, event::CONCLUDED, &[9; 32], 77).unwrap();
         assert_eq!(len, ev::VALUE + 4);
         assert_eq!(
@@ -1614,6 +1622,7 @@ mod tests {
             (&b[ev::SLOT..ev::SLOT + 8], b[ev::RESULT_KIND], b[ev::RESULT_LEN], &b[ev::VALUE..len]),
             (&77u64.to_le_bytes()[..], 2, 4, &b"1234"[..])
         );
+        assert_eq!((b[ev::CHECK], b[ev::OVER]), (request::CHECK_TAGS | request::CHECK_CLOSE, 1));
         r[request::RESULT_LEN] = 200;
         assert_eq!(event::request_event(&r, event::SETTLED, &[9; 32], 78).unwrap().1, ev::MAX_LEN, "a value is at most 128 bytes");
         assert!(event::request_event(&r[..request::HEAD_LEN - 1], event::SETTLED, &[9; 32], 78).is_none());

@@ -358,10 +358,13 @@ fn main() {
     head[rq::RESULT_KIND] = TYPE_NUMBER;
     head[rq::RESULT_LEN] = 10;
     put(&mut head, rq::RESULT_VALUE, b"1796934029");
+    // Checked under tags+close, its records crossing the limit (the event's OVER).
+    head[rq::CHECK] = rq::CHECK_TAGS | rq::CHECK_CLOSE;
+    head[rq::OVER] = 1;
     let (body, len) =
         pqtlsn_sol_wire::account::event::request_event(&head, pqtlsn_sol_wire::account::event::CONCLUDED, &[0x33; 32], 531_994_988).expect("a head");
     out.push(format!(
-        "\"request_event\":{{\"tag\":\"{}\",\"body\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"submitter\":\"{}\",\"state\":{},\"slot\":\"531994988\",\"value\":\"{}\",\"kind\":{}}}",
+        "\"request_event\":{{\"tag\":\"{}\",\"body\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"submitter\":\"{}\",\"state\":{},\"slot\":\"531994988\",\"value\":\"{}\",\"kind\":{},\"check\":{},\"over\":1}}",
         hex(pqtlsn_sol_wire::account::event::REQUEST_TAG),
         hex(&body[..len]),
         hex(&[0x33; 32]),
@@ -369,7 +372,8 @@ fn main() {
         hex(&[0x22; 32]),
         rq::FULFILLED,
         hex(b"1796934029"),
-        TYPE_NUMBER
+        TYPE_NUMBER,
+        rq::CHECK_TAGS | rq::CHECK_CLOSE
     ));
     println!("{{\"generator\":\"cargo run -q -p pqtlsn-sol-wire --example explorer_fixtures\",\n{}}}", out.join(",\n"));
 }

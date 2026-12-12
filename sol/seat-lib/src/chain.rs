@@ -271,7 +271,7 @@ pub struct Registration {
     /// its hello.
     pub engines: u8,
     /// The listed seats struck from the request ([`request::STRUCK`], bit `i` for `seats[i]`):
-    /// `Reopen` strikes a seat whose silence ended an attempt; a struck seat serves the request no
+    /// `Reopen` strikes a seat that did not release an attempt by its release end; a struck seat serves the request no
     /// more.
     pub struck: u8,
     /// The attempt the request is open for or committed in ([`request::ATTEMPT`]): an endorsement
@@ -1915,8 +1915,8 @@ impl FakeChain {
         let (state, code) = match b[request::STATE] {
             request::OPEN if slot > deadline || request::all_struck(b) => (request::EXPIRED, request::EXPIRED_UNCOMMITTED),
             request::COMMITTED if slot > request::release_end(u(b, request::COMMIT_BY)) && slot >= deadline => {
-                let silent = b[request::ENGINE] == pqtlsn_wire::statement::ENGINE_AUTHENTICATED;
-                (request::EXPIRED, if silent { request::EXPIRED_SEAT_SILENT } else { request::EXPIRED_UNRELEASED })
+                let by_seat = b[request::ENGINE] == pqtlsn_wire::statement::ENGINE_AUTHENTICATED;
+                (request::EXPIRED, if by_seat { request::EXPIRED_UNRELEASED_BY_SEAT } else { request::EXPIRED_UNRELEASED })
             }
             _ => return None,
         };
@@ -4391,17 +4391,17 @@ mod tests {
     }
 
     /// Round 3, reopen as the seat sees it. A request listing two seats is committed under the
-    /// authenticated engine with the first seat's endorsement, and that seat stays silent. Until
+    /// authenticated engine with the first seat's endorsement, and that seat does not release. Until
     /// `release_end` nothing acts; after it and before the deadline only `Reopen` does (`Settle`
-    /// waits for the deadline): the request is OPEN for attempt 1 and the silent seat is struck.
+    /// waits for the deadline): the request is OPEN for attempt 1 and that seat is struck.
     /// Then: the struck seat refuses at its hello and at its endorsement; its journaled session is
     /// owed nothing; the second seat's endorsement of attempt 0 (a large response, the longest
     /// commit window) is refused by the prover before it sends anything and by `Commit`, its
     /// window closed as every earlier attempt's is once `Reopen` may act;
-    /// the second seat serves attempt 1 and releases. Under the asymmetric engine the same silence
+    /// the second seat serves attempt 1 and releases. Under the asymmetric engine the same missing release
     /// reopens the request and strikes nobody.
     #[test]
-    fn a_reopened_request_strikes_its_silent_seat_and_takes_no_earlier_attempts_endorsement() {
+    fn a_reopened_request_strikes_its_unreleasing_seat_and_takes_no_earlier_attempts_endorsement() {
         use crate::release_key::ReleaseJournal;
         use pqtlsn_mpc::session::Engine;
         const SEAT2: [u8; 32] = [0x5f; 32];
@@ -4431,13 +4431,13 @@ mod tests {
         let m_old = message_to(2, &ACCT, &solana_address(&other), &SEAT2, Engine::Authenticated);
         let old = seat2.hold_for(ACCT, solana_address(&other), LINK.to_vec()).endorse(&m_old, &full(), &MASKED).unwrap();
         let m = message_for(1, &ACCT, &submitter(), Engine::Authenticated);
-        let mut silent = seat.hold_for(ACCT, submitter(), LINK.to_vec());
-        let bytes = silent.endorse(&m, &records(), &MASKED).unwrap();
+        let mut withheld = seat.hold_for(ACCT, submitter(), LINK.to_vec());
+        let bytes = withheld.endorse(&m, &records(), &MASKED).unwrap();
         prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, Some(&SALT)).unwrap();
         let commit_by = endorsed(&chain, &m, &records(), &bytes).commit_by;
         let end = request::release_end(commit_by);
         let reg = || Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
-        // The seat is silent. Through `release_end` nothing acts; after it, before the deadline,
+        // The seat does not release. Through `release_end` nothing acts; after it, before the deadline,
         // only `Reopen`.
         *chain.slot.lock().unwrap() = end;
         assert!(!chain.reopen(ACCT) && chain.settle(ACCT).is_none(), "the release window is the seat's");
@@ -4495,7 +4495,7 @@ mod tests {
         hold2.release(&m2, &MASKED).unwrap();
         assert_eq!((reg().state, reg().attempt, reg().seat), (request::RELEASED, 1, SEAT2));
         // The asymmetric engine (a self-proving request, the submitter its requester): the same
-        // silence reopens, and strikes nobody.
+        // missing release reopens, and strikes nobody.
         let (chain, seat) = seat_on_chain(jorts_seat());
         chain.register(ACCT, submitter(), DEADLINE, [0; 32]);
         chain.set_self_mode(ACCT);
@@ -4512,8 +4512,9 @@ mod tests {
     }
 
     /// Round 3: the deadline, not `release_end`, ends a commitment's life when it comes first: a
-    /// silent seat's request whose release window ends at or past the deadline is not reopened and
-    /// expires at `Settle`; and an OPEN request whose every listed seat is struck settles at once.
+    /// request whose seat does not release and whose release window ends at or past the deadline
+    /// is not reopened and expires at `Settle`; and an OPEN request whose every listed seat is
+    /// struck settles at once.
     #[test]
     fn reopen_and_settle_partition_the_slots_after_release_end() {
         use pqtlsn_mpc::session::Engine;
@@ -4534,7 +4535,7 @@ mod tests {
         assert_eq!(chain.settle(ACCT), Some(request::EXPIRED));
         let r = Registration::read(&chain.account(&ACCT).unwrap().unwrap()).unwrap();
         let code = u32::from_le_bytes(chain.account(&ACCT).unwrap().unwrap()[request::RESULT_CODE..request::RESULT_CODE + 4].try_into().unwrap());
-        assert_eq!((r.settled, code), (true, request::EXPIRED_SEAT_SILENT));
+        assert_eq!((r.settled, code), (true, request::EXPIRED_UNRELEASED_BY_SEAT));
         // Every listed seat struck: the open request settles before its deadline.
         let (chain, _) = seat_on_chain(jorts_seat());
         assert_eq!(chain.settle(ACCT), None);
@@ -4996,7 +4997,7 @@ mod tests {
         let (chain, seat) = seat_on_chain(jorts_seat());
         let (dir, journal) = journal_on(&chain, "forget");
         let seat = ChainSeat { journal: Some(journal.clone()), ..seat };
-        // Five sessions on five requests: 0 released by its hold, 1 committed and silent (reopened
+        // Five sessions on five requests: 0 released by its hold, 1 committed and unreleased (reopened
         // later), 2 never committed, 3 committed and released from a recovery pass, 4 a live hold.
         let requests: Vec<[u8; 32]> = (0..5u8).map(|i| [0x60 + i; 32]).collect();
         let mut holds = Vec::new();

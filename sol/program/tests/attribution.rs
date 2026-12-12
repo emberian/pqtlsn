@@ -2,7 +2,7 @@
 //! program `cargo-build-sbf` built: nothing reserves a request, one `Commit` carries the whole
 //! commitment with the serving seat's endorsement and (under the check, in a pool) the bond, the
 //! seat releases with a token, and a request may list several seats. Round 3 adds the engine axis,
-//! `Reopen` (with the silent seat struck) and the pool template in its own buffer. Each test names
+//! `Reopen` (with the unreleasing seat struck) and the pool template in its own buffer. Each test names
 //! the deviation it covers (`RESPONSE_CHECK_STUDY_2026-12-11.md` P1-P8, S1-S2; the build note's
 //! section 12.3 for round 3) and drives the program only through its instructions as
 //! `pqtlsn_sol_wire::ix` lays them out.
@@ -972,7 +972,7 @@ fn events(logs: &[String]) -> Vec<Vec<u8>> {
     logs.iter().filter_map(|l| l.strip_prefix("Program data: ")).map(|l| l.split(' ').flat_map(|p| b64.decode(p).unwrap()).collect()).collect()
 }
 
-const SILENT: &[u8] = b"pqtlsn/silent";
+const UNRELEASED: &[u8] = b"pqtlsn/unreleased";
 
 // ---------------------------------------------------------------------------------------------
 // P6: a fabricated commit.
@@ -1267,19 +1267,19 @@ fn p1_to_p4_under_the_check_fault_the_submitter_and_its_bond() {
 // S1, S2: the seat after its endorsement.
 
 /// S1: committed, no release by the release end, and the deadline come (before it the request
-/// reopens instead). Under the authenticated engine the silence is the serving seat's:
-/// EXPIRED_SEAT_SILENT and the `pqtlsn/silent` event naming the request and that seat (the second
-/// of two listed). Under the asymmetric engine (a self-proving request, the only kind that allows
+/// reopens instead). Under the authenticated engine the missing release is the serving seat's:
+/// EXPIRED_UNRELEASED_BY_SEAT and the `pqtlsn/unreleased` event naming the request and that seat
+/// (the second of two listed). Under the asymmetric engine (a self-proving request, the only kind that allows
 /// it) nobody is named: EXPIRED_UNRELEASED, no event. Both return every fee to the requester.
 #[test]
-fn s1_silence_after_the_endorsement_is_the_seats_only_under_the_authenticated_engine() {
+fn s1_a_missing_release_after_the_endorsement_is_the_seats_only_under_the_authenticated_engine() {
     let mut w = World::new(2);
     let (a, b) = (w.seat(0), w.seat(1));
     let p = w.provers[0].insecure_clone();
     let me = w.requester.insecure_clone();
     let pk = p.pubkey();
     for (nonce, engine, want, logged) in
-        [(50, ENGINE_AUTHENTICATED, rq::EXPIRED_SEAT_SILENT, true), (51, ENGINE_ASYMMETRIC, rq::EXPIRED_UNRELEASED, false)]
+        [(50, ENGINE_AUTHENTICATED, rq::EXPIRED_UNRELEASED_BY_SEAT, true), (51, ENGINE_ASYMMETRIC, rq::EXPIRED_UNRELEASED, false)]
     {
         let (terms, committer, escrowed) = if engine == ENGINE_AUTHENTICATED {
             (Terms { seats: vec![a, b], ..w.terms(nonce) }, &p, ESCROWED)
@@ -1298,11 +1298,11 @@ fn s1_silence_after_the_endorsement_is_the_seats_only_under_the_authenticated_en
         let d = w.data(&req);
         assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, want));
         assert_eq!(paid, [0, escrowed, 0, 0, 0]);
-        let silent: Vec<Vec<u8>> = events(&w.logs).into_iter().filter(|e| e.starts_with(SILENT)).collect();
+        let unreleased: Vec<Vec<u8>> = events(&w.logs).into_iter().filter(|e| e.starts_with(UNRELEASED)).collect();
         if logged {
-            assert_eq!(silent, [[SILENT, req.as_ref(), b.as_ref()].concat()], "the serving seat is logged");
+            assert_eq!(unreleased, [[UNRELEASED, req.as_ref(), b.as_ref()].concat()], "the serving seat is logged");
         } else {
-            assert!(silent.is_empty(), "nobody is logged under the asymmetric engine");
+            assert!(unreleased.is_empty(), "nobody is logged under the asymmetric engine");
         }
     }
 }
@@ -1334,7 +1334,7 @@ fn s2_a_release_that_does_not_open_lands_nothing() {
 // ---------------------------------------------------------------------------------------------
 // Any-of seats.
 
-/// A request listing seats [A, B] with A silent is committed with B's endorsement, released by B,
+/// A request listing seats [A, B] with A idle is committed with B's endorsement, released by B,
 /// answered as B's, and B's owner is paid. A seat the request does not list is refused; so is A's
 /// endorsement presented with B's account, a statement naming A committed with B, and a release by
 /// the listed seat that did not serve.
@@ -1507,7 +1507,7 @@ fn the_first_listed_prover_has_a_window_and_the_others_commit_after_it() {
     w.rewrite(&second, &req, &e, &s2.records);
     w.commit(&second, &req, &a, &s2, false).unwrap();
     assert_eq!(w.data(&req)[rq::SUBMITTER..rq::SUBMITTER + 32], listed[1]);
-    // A stays silent: reopened, the window runs again from the Reopen's slot.
+    // A does not release: reopened, the window runs again from the Reopen's slot.
     let end = rq::release_end(w.slot_at(&req, rq::COMMIT_BY));
     w.warp(end + 1);
     w.reopen(&req, &second.pubkey()).unwrap();
@@ -1955,12 +1955,12 @@ fn the_release_window_runs_from_commit_by_whenever_the_prover_committed() {
     w.past_release_end_and_deadline(&late);
     w.settle(&late, &a, &pk).unwrap();
     let d = w.data(&late);
-    assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, rq::EXPIRED_SEAT_SILENT));
+    assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, rq::EXPIRED_UNRELEASED_BY_SEAT));
 }
 
 /// Coordinator (b): `Commit` refuses a seat whose key expires before the release window of the
 /// endorsement's commit-by slot ends (SEAT_EXPIRED), and moves nothing: such a seat could not
-/// release what it endorsed, and its silence would be logged. An endorsement whose window ends in
+/// release what it endorsed, and the missing release would be logged against it. An endorsement whose window ends in
 /// the key's last slot commits.
 #[test]
 fn a_seat_whose_key_expires_inside_the_window_is_not_committed_with() {
@@ -1987,9 +1987,9 @@ fn a_seat_whose_key_expires_inside_the_window_is_not_committed_with() {
 // ---------------------------------------------------------------------------------------------
 // Round 3: the engine axis, reopen, the template buffer.
 
-/// The silent-seat event lines of the last transaction that landed.
-fn silent_events(w: &World) -> Vec<Vec<u8>> {
-    events(&w.logs).into_iter().filter(|e| e.starts_with(SILENT)).collect()
+/// The `pqtlsn/unreleased` event lines of the last transaction that landed.
+fn unreleased_events(w: &World) -> Vec<Vec<u8>> {
+    events(&w.logs).into_iter().filter(|e| e.starts_with(UNRELEASED)).collect()
 }
 
 /// Every field a commitment sets, zero: what `Reopen` leaves. [`a_reopen_undoes_every_byte_the_commit_wrote`]
@@ -2100,13 +2100,13 @@ fn a_commit_under_an_engine_the_request_refuses_is_refused() {
 }
 
 /// Reopen under the authenticated engine (section 12.2): seats [A, B]; A endorses, the prover
-/// commits, A stays silent. Through the release end nothing reopens it; after it, `Reopen` logs A
-/// silent, strikes A, zeroes the commitment, counts the attempt and opens the request. A then
+/// commits, A does not release. Through the release end nothing reopens it; after it, `Reopen`
+/// logs A as unreleased, strikes A, zeroes the commitment, counts the attempt and opens the request. A then
 /// cannot serve it (STRUCK), not even with an endorsement of the new attempt; the prover closes its
 /// old buffer (its maker, while the request is open) and B serves: released, FULFILLED, B's owner
 /// paid and A's nothing.
 #[test]
-fn a_silent_seat_is_struck_on_reopen_and_the_next_listed_seat_answers() {
+fn a_seat_that_does_not_release_is_struck_on_reopen_and_the_next_listed_seat_answers() {
     let mut w = World::new(2);
     let (a, b) = (w.seat(0), w.seat(1));
     let p = w.provers[0].insecure_clone();
@@ -2123,7 +2123,7 @@ fn a_silent_seat_is_struck_on_reopen_and_the_next_listed_seat_answers() {
     assert_eq!((d[rq::STATE], attempt(&d), d[rq::STRUCK]), (rq::OPEN, 1, 0b01));
     assert!(uncommitted(&d), "every committed field zeroed");
     assert!(rq::struck(&d, &a.to_bytes()) && !rq::struck(&d, &b.to_bytes()));
-    assert_eq!(silent_events(&w), [[SILENT, req.as_ref(), a.as_ref()].concat()], "A is logged");
+    assert_eq!(unreleased_events(&w), [[UNRELEASED, req.as_ref(), a.as_ref()].concat()], "A is logged");
     assert_eq!(code(w.reopen(&req, &pk)), err::WRONG_STATE, "once");
     // A's endorsement of a fresh session of attempt 1: struck.
     let s2 = w.honest(&req, &pk, &a, 211, true);
@@ -2216,7 +2216,7 @@ fn an_attested_seats_commit_copies_its_appraisal_and_reopen_zeroes_it() {
 }
 
 /// An endorsement names its attempt: a session seat B endorsed in attempt 0 (its commit-by slot
-/// still ahead) never commits attempt 1 after A's silence reopened the request (SIGNATURE, the leaf
+/// still ahead) never commits attempt 1 after A's missing release reopened the request (SIGNATURE, the leaf
 /// untaken, nothing moved). The same session endorsed for attempt 1 commits.
 #[test]
 fn an_endorsement_of_an_earlier_attempt_does_not_commit_the_reopened_request() {
@@ -2235,7 +2235,7 @@ fn an_endorsement_of_an_earlier_attempt_does_not_commit_the_reopened_request() {
     assert_eq!(old.attempt, 0);
     let (old_bytes, old_leaf) = w.sign(1, &old);
     w.upload(&q, &req, &old_bytes, &t.records).unwrap();
-    // p commits with A, which stays silent: reopened.
+    // p commits with A, which does not release: reopened.
     let s = w.honest(&req, &p.pubkey(), &a, 220, true);
     w.serve(0, &p, &req, &s, true).unwrap();
     w.past_release_end(&req);
@@ -2297,11 +2297,11 @@ fn reopen_and_settle_partition_the_slots_after_release_end() {
     assert_eq!(code(w.reopen(&late, &pk)), err::DEADLINE);
     w.settle(&late, &a, &pk).unwrap();
     let d = w.data(&late);
-    assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, rq::EXPIRED_SEAT_SILENT));
+    assert_eq!((d[rq::STATE], result_code(&d)), (rq::EXPIRED, rq::EXPIRED_UNRELEASED_BY_SEAT));
 }
 
 /// Under the asymmetric engine (a self-proving request, the only kind that allows it) the chain
-/// cannot tell a silent seat from a failed proof: `Reopen` logs nobody and strikes nobody, and the
+/// cannot tell a seat that did not release from a failed proof: `Reopen` logs nobody and strikes nobody, and the
 /// same seat serves the next attempt. The prover is the requester, so the loop this leaves open
 /// is its own.
 #[test]
@@ -2318,7 +2318,7 @@ fn reopen_under_the_asymmetric_engine_strikes_nobody() {
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], attempt(&d), d[rq::STRUCK]), (rq::OPEN, 1, 0));
     assert!(uncommitted(&d));
-    assert!(silent_events(&w).is_empty(), "nobody is logged");
+    assert!(unreleased_events(&w).is_empty(), "nobody is logged");
     w.close_buffer(&req, &pk, Some(&p)).unwrap();
     let t = w.honest(&req, &pk, &a, 241, true);
     w.serve(0, &p, &req, &t, false).unwrap();

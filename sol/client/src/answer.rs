@@ -1257,7 +1257,7 @@ fn key_at(d: &[u8], at: usize) -> Address {
 ///
 /// A commitment whose seat does not release by its release end is not an end: before the
 /// deadline the request is reopened (this key sends `Reopen` for its own commitment; anyone may),
-/// the silent seat is struck from it under the authenticated engine, and the next attempt runs
+/// that seat is struck from it under the authenticated engine, and the next attempt runs
 /// through the seats still listed. A requester waiting on its own request (`ask`) and a prover
 /// (`prover run`) both go on until an answer, a loss, or the deadline.
 #[allow(clippy::too_many_arguments)]
@@ -1760,7 +1760,7 @@ mod tests {
 
     /// The default deadline holds [`ATTEMPTS`] attempts: after two that each ran a session, took
     /// the whole commit window a seat signs for the most a commitment under the declared limit
-    /// holds, and the whole release window (the seat silent) and its finalized lag, a third
+    /// holds, and the whole release window (the seat not releasing) and its finalized lag, a third
     /// session still starts and its commitment still lands before the deadline. A request of one
     /// small response (a 5 KiB limit) gets the short window; a batch of 21 declaring the largest
     /// limit gets the largest commitment's window and its requests' session slots.

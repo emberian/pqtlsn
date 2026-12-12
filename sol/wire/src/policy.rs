@@ -259,7 +259,7 @@ rules! {
     // The policy alone: `CreateRequest`.
     /// `MODE_SELF` has no prover fee.
     SelfPaysNoProver: Program @ Create => "a self-proving request has no prover to pay: its prover-pay rule is on-answer",
-    /// Under the asymmetric engine nothing tells a seat's silence from a prover's failed proof, so
+    /// Under the asymmetric engine nothing tells a seat's missing release from a prover's failed proof, so
     /// `Reopen` strikes nobody: a stranger prover could commit, withhold its proof and do it
     /// again until the deadline.
     PoolAnyEngine: Program @ Create => "a pool request is authenticated-only: under the asymmetric engine a stranger prover could fail its proof after its commitment, and nobody would be struck for the missing release",
@@ -485,7 +485,7 @@ pub const TRUST: &[Trust] = &[
         name: "Asymmetric engine",
         applies: |_, s, _| matches!(s.engine, Engine::Asymmetric),
         forge: "unchanged",
-        also: "A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (the seat's silence and a failed proof look the same), so only a self-proving request allows this engine.",
+        also: "A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (a seat that did not release and a failed proof look the same), so only a self-proving request allows this engine.",
     },
     Trust {
         name: "Response check",

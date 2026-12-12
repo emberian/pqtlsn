@@ -72,7 +72,7 @@ pub struct InitArgs {
     #[arg(long, value_parser = parse_dregg)]
     pub seat_fee: Option<u64>,
     /// Slots from a request's creation to its deadline (default: three attempts, as every
-    /// request's, for its response limit: a request whose seat stays silent reopens and is
+    /// request's, for its response limit: a request whose seat does not release reopens and is
     /// answered through another).
     #[arg(long)]
     pub deadline_slots: Option<u64>,

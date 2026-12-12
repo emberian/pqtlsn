@@ -143,7 +143,9 @@ account is closed:
 
 The program logs a `pqtlsn/request` event when an `Open` concludes a request and another when `Settle` pays it
 out (`account::event::request_event`: kind, state, result code, responses read whole, request, serving seat,
-submitter, slot, and response 0's query 0's value; `docs/LAYOUTS.md`, "Request event body"). The activity page
+submitter, slot, what its commitment recorded (statement digest, `R`, seat link key, response check, limit
+crossing), and response 0's query 0's value; `docs/LAYOUTS.md`, "Request event body"). Once the request's
+account is closed, the response check and limit crossing its response is opened under come from those events. The activity page
 prints each beside its transaction's instructions, a transaction's page lists them, and a request's page shows
 them as "Outcome, as the program logged it", so a request closed before the explorer looked still shows its
 outcome without its response being opened again (`history.js` `requestEvents`).

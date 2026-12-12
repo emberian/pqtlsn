@@ -435,6 +435,7 @@ fn a_checked_session_follows_a_server_key_update_and_commits_the_answer() {
             &n.release.server_application_traffic_secret,
             &committed,
             pqtlsn_wire::table::Check::TagsAndClose,
+            false,
         )
         .unwrap();
         assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
@@ -473,6 +474,7 @@ fn a_checked_aes128_gcm_session_commits_the_answer_and_follows_a_server_key_upda
             &n.release.server_application_traffic_secret,
             &committed,
             pqtlsn_wire::table::Check::TagsAndClose,
+            false,
         )
         .unwrap();
         assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
@@ -487,6 +489,7 @@ fn a_checked_aes128_gcm_session_commits_the_answer_and_follows_a_server_key_upda
             &n.release.server_application_traffic_secret,
             &committed,
             pqtlsn_wire::table::Check::TagsAndClose,
+            false,
         )
         .unwrap();
         assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
@@ -569,6 +572,7 @@ fn a_checked_session_follows_two_server_key_updates_and_not_a_third() {
             &n.release.server_application_traffic_secret,
             &committed,
             pqtlsn_wire::table::Check::TagsAndClose,
+            false,
         )
         .unwrap();
         assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");

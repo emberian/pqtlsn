@@ -186,7 +186,7 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     let attempt = u32_at(d, rq::ATTEMPT);
     let engines = if d[rq::ENGINES] == rq::ENGINES_AUTHENTICATED_ONLY {
         out.line(format!(
-            "  engines authenticated only: a commitment its seat does not release by the release end is the seat's silence; before the deadline the request reopens and that seat is struck from it   attempt {attempt}"
+            "  engines authenticated only: a commitment its seat does not release by the release end is unreleased by the seat; before the deadline the request reopens and that seat is struck from it   attempt {attempt}"
         ));
         "authenticated-only"
     } else {

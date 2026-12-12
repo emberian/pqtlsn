@@ -671,9 +671,9 @@ fn accounts(out: &mut String) {
     }
     let _ = writeln!(
         out,
-        "\n`RESULT_CODE` of an EXPIRED request: uncommitted (also at once when every listed seat is struck) {}, seat silent \
+        "\n`RESULT_CODE` of an EXPIRED request: uncommitted (also at once when every listed seat is struck) {}, unreleased by the seat \
          (committed under the authenticated engine before the commit-by slot the seat signed, no release by the release end \
-         that slot sets, and the deadline come; logged `pqtlsn/silent`) {}, unreleased (the same under the asymmetric engine; \
+         that slot sets, and the deadline come; logged `{}`) {}, unreleased (the same under the asymmetric engine; \
          nobody logged) {}. Before the deadline such a commitment reopens instead (`REOPEN`). Of \
          a FAULTED request: `record << 8 | kind`, kind bad tag {}, padded {}, content type {}, alert {}, after close_notify {}, \
          no close_notify {}. Of an UNANSWERED request whose records crossed its response limit before its last response \
@@ -682,7 +682,8 @@ fn accounts(out: &mut String) {
          by its seat's release against `MASKED_COMMIT`: never opened, settled at once.\n\n\
          | `MODE` | value |\n|---|---:|\n| pool (any prover the request allows commits it) | {} |\n| self (the requester is its own prover) | {} |\n",
         rq::EXPIRED_UNCOMMITTED,
-        rq::EXPIRED_SEAT_SILENT,
+        String::from_utf8_lossy(event::UNRELEASED_TAG),
+        rq::EXPIRED_UNRELEASED_BY_SEAT,
         rq::EXPIRED_UNRELEASED,
         check::BAD_TAG,
         check::PADDED,
@@ -698,14 +699,14 @@ fn accounts(out: &mut String) {
     let _ = writeln!(
         out,
         "### Seat events\n\n`sol_log_data` with `[\"{}\", kind, seat (32), epoch (u32), pk_seed || pk_root (40), \
-         expiry (u64)]`; kind register {}, rotate {}, expire {}. A request committed under the authenticated engine and never \
-         released logs `[\"{}\", request (32), seat (32)]`, the serving seat: at `Reopen` (which strikes it) or at the `Settle` \
+         expiry (u64)]`; kind register {}, rotate {}, expire {}. A request committed under the authenticated engine and not \
+         released by its release end logs `[\"{}\", request (32), seat (32)]`, the serving seat: at `Reopen` (which strikes it) or at the `Settle` \
          that expires it.\n",
         String::from_utf8_lossy(event::TAG),
         event::REGISTER,
         event::ROTATE,
         event::EXPIRE,
-        String::from_utf8_lossy(event::SILENT_TAG)
+        String::from_utf8_lossy(event::UNRELEASED_TAG)
     );
     use event::request as ev;
     fixed(
@@ -714,7 +715,7 @@ fn accounts(out: &mut String) {
         &format!(
             "`sol_log_data` with `[\"{}\", body]` when an `Open` concludes a request (kind concluded {}) and when `Settle` pays it \
              out (kind settled {}): the request's state, result code and responses read whole as the instruction left them, its serving \
-             seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), the response check it demanded, and response 0's query 0 (`RESULT_LEN` bytes of \
+             seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), the response check it demanded and whether the committed records cross its limit (its `OVER`, which waives `NO_CLOSE`), and response 0's query 0 (`RESULT_LEN` bytes of \
              `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).",
             String::from_utf8_lossy(event::REQUEST_TAG),
             event::CONCLUDED,
@@ -733,6 +734,7 @@ fn accounts(out: &mut String) {
             f("RESP_COMMIT", ev::RESP_COMMIT, 32, "32"),
             f("SEAT_LINK_KEY", ev::SEAT_LINK_KEY, 32, "32"),
             f("CHECK", ev::CHECK, 1, "u8"),
+            f("OVER", ev::OVER, 1, "u8 (1: the committed records cross a limit)"),
             f("RESULT_KIND", ev::RESULT_KIND, 1, "u8"),
             f("RESULT_LEN", ev::RESULT_LEN, 1, "u8"),
             f("VALUE", ev::VALUE, 128, "bytes"),
@@ -1123,7 +1125,11 @@ fn json_extra() {
     json_member("states", json_ints(&STATES));
     json_member(
         "expired",
-        json_ints(&[("UNCOMMITTED", rq::EXPIRED_UNCOMMITTED), ("SEAT_SILENT", rq::EXPIRED_SEAT_SILENT), ("UNRELEASED", rq::EXPIRED_UNRELEASED)]),
+        json_ints(&[
+            ("UNCOMMITTED", rq::EXPIRED_UNCOMMITTED),
+            ("UNRELEASED_BY_SEAT", rq::EXPIRED_UNRELEASED_BY_SEAT),
+            ("UNRELEASED", rq::EXPIRED_UNRELEASED),
+        ]),
     );
     json_member("modes", json_ints(&[("POOL", rq::MODE_POOL), ("SELF", rq::MODE_SELF)]));
     json_member("prover_pay", json_ints(&[("ON_ANSWER", rq::PAY_ON_ANSWER), ("ON_MATCH", rq::PAY_ON_MATCH)]));
@@ -1155,7 +1161,7 @@ fn json_extra() {
             json_ints(&[("REGISTER", event::REGISTER), ("ROTATE", event::ROTATE), ("EXPIRE", event::EXPIRE)])
         ),
     );
-    json_member("silent_event", format!("{{\"tag\":{}}}", js(&String::from_utf8_lossy(event::SILENT_TAG))));
+    json_member("unreleased_event", format!("{{\"tag\":{}}}", js(&String::from_utf8_lossy(event::UNRELEASED_TAG))));
     {
         use event::request as ev;
         json_member(
@@ -1177,6 +1183,7 @@ fn json_extra() {
                     ("RESP_COMMIT", ev::RESP_COMMIT),
                     ("SEAT_LINK_KEY", ev::SEAT_LINK_KEY),
                     ("CHECK", ev::CHECK),
+                    ("OVER", ev::OVER),
                     ("RESULT_KIND", ev::RESULT_KIND),
                     ("RESULT_LEN", ev::RESULT_LEN),
                     ("VALUE", ev::VALUE),

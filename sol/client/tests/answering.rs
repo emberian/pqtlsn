@@ -21,7 +21,7 @@
 //! * [`the_probe_chooses_the_check_by_the_servers_close_notify`] shows `tags+close` against a server
 //!   that sends `close_notify`, `tags` against one that does not;
 //! * [`a_reopened_request_is_answered_through_its_second_seat`] shows reopen (round 3, design
-//!   section 12.2): a seat that endorses and stays silent past its release end is struck, the
+//!   section 12.2): a seat that endorses and does not release by its release end is struck, the
 //!   committing prover's bond comes back, and the next listed seat answers;
 //! * [`a_twelve_kilobyte_pool_template_is_served`] shows the template buffer: a pool request of one
 //!   12 kB request record, read by a stranger from its buffer and sent in its own bytes;
@@ -774,11 +774,13 @@ fn a_checked_pool_request_of_a_server_that_refuses_chacha20_is_answered_under_ae
 /// stand-in sends a `KeyUpdate` alone in its record and seals the rest under the old key, numbered
 /// on. The requester's client refuses to make a request of it: its probe reads the answer as the
 /// session will. A requester that skipped or raced the probe (a server may answer the probe well
-/// and the session badly) makes the request anyway, declaring AES-128-GCM and the server's key;
-/// then the session's check, moving at the update by the commit rule, fails the record after it,
-/// so the honest prover commits nothing (the seat endorses only the prefix the rule admitted): its
-/// attempt ends in error, the request stays OPEN, and nothing of the prover's DREGG moved (no bond
-/// posted, so none at risk). A prover that commits such a record is FAULTED (`e2e.rs`,
+/// and the session badly) makes the request anyway, declaring AES-128-GCM and the server's key.
+/// The stock prover's client refuses the server at its own probe; a prover that names its group
+/// asks the server nothing first and runs the session, whose check, moving at the update by the
+/// commit rule, fails the record after it, so the honest prover commits nothing (the seat endorses
+/// only the prefix the rule admitted): its session ends in error, the request stays OPEN, and
+/// nothing of the prover's DREGG moved (no bond posted, so none at risk). A prover that commits
+/// such a record is FAULTED (`e2e.rs`,
 /// `a_checked_request_faults_only_what_the_prover_committed_against_its_check`, under both suites);
 /// here no honest party ever reaches that.
 #[test]
@@ -792,14 +794,52 @@ fn an_aes_server_sealing_past_its_key_update_under_the_old_key_is_never_committe
     let q = Question { spki_sha256: Some(w.aes_stale_spki), ..q };
     let req = answer::create_declared(&ctx(w, "req"), &q, pqtlsn_wire::table::Suite::Aes128GcmSha256, &Out::new(true)).unwrap().request;
     assert_eq!(w.v.data(&req).unwrap()[rq::SUITE], rq::SUITE_AES_128_GCM);
-    let me = key(w, "aesstale").address();
-    let before = w.v.dregg(&me);
-    let why = attempt(w, "aesstale", &req, &q).map(|_| ()).unwrap_err();
-    eprintln!("HANG-LANE why: {why}");
+    // The stock prover's client asks the server first too (its group `auto`) and is refused there.
+    let probed = attempt(w, "aesstale", &req, &q).map(|_| ()).unwrap_err();
+    assert!(probed.contains("completed a probe handshake"), "the prover's probe refuses it: {probed}");
+    // A prover that names its group asks the server nothing before the session: it runs to the
+    // check, with the honest committer that lands what it is given.
+    let c = ctx(w, "aesstale");
+    let me = c.keypair().unwrap();
+    let before = w.v.dregg(&me.address());
+    let view: Arc<dyn pqtlsn_sol_seat::chain::ChainView> = c.chain.clone();
+    let reg = pqtlsn_sol_seat::chain::check_registered(&*view, &req, &a, &me.address()).unwrap();
+    let link = pqtlsn_sol_seat::chain::opened_link_key(&*view, &a).unwrap();
+    let committer = pqtlsn_sol_seat::commit::TxCommitter {
+        chain: c.chain.rpc().clone(),
+        submitter: Keypair::from_seed(&me.seed()),
+        v1: c.chain.v1().unwrap(),
+        priority: c.chain.priority_fee(),
+        timeout: pqtlsn_sol_seat::chain::commit_wait(),
+        mint: c.mint().unwrap(),
+    };
+    let prover = pqtlsn_sol_seat::chain::ChainProver { view, committer: Arc::new(committer), submitter: me.seed(), request: req, seat: a };
+    let deferred = pqtlsn_cli::notarize::Deferred {
+        context: prover.context(),
+        prover: Arc::new(prover),
+        response_check: pqtlsn_mpc::session::ResponseCheck::from_byte(reg.check).unwrap(),
+        configure: Some(Box::new(move |cfg| reg.configure(cfg))),
+        policy: None,
+        seat_key: Some(pqtlsn_mpc::remote::SeatKey::Keccak256(link)),
+        seat_idle: Duration::from_secs(120),
+        in_process_seat: None,
+    };
+    let options = pqtlsn_cli::notarize::Options {
+        group: pqtlsn_cli::notarize::GroupChoice::Hybrid,
+        suite: pqtlsn_cli::notarize::SuiteChoice::Aes128,
+        engine: pqtlsn_mpc::session::Engine::Authenticated,
+        prover_seed: Some([0x5f; 32]),
+        roots: answer::server_roots(&c).unwrap(),
+        deferred: Some(deferred),
+        ..pqtlsn_cli::notarize::Options::default()
+    };
+    let tcp = c.profile.seats["a"].tcp.clone().unwrap();
+    let why = pqtlsn_cli::notarize::notarize(&q.requests, pqtlsn_cli::notarize::Notary::Tcp(&tcp), &options).map(|_| ()).unwrap_err();
+    assert!(why.contains("the checked response breaks the commit rule"), "the session's check refuses it: {why}");
     let d = w.v.data(&req).unwrap();
     assert_eq!(d[rq::STATE], rq::OPEN, "nothing committed: {why}");
-    assert!(w.v.data(&buffer(&me, &req)).is_none(), "no upload left behind");
-    assert_eq!(w.v.dregg(&me), before, "no bond posted");
+    assert!(w.v.data(&buffer(&me.address(), &req)).is_none(), "no upload left behind");
+    assert_eq!(w.v.dregg(&me.address()), before, "no bond posted");
 }
 
 /// Reopen (round 3): a checked pool request listing seats `a` and `b`. Seat `a` endorses the
@@ -817,7 +857,7 @@ fn a_reopened_request_is_answered_through_its_second_seat() {
     let req = made.request;
     let me = key(w, "reopener").address();
     let before = w.v.dregg(&me);
-    *w.v.silenced.lock().unwrap() = Some(a);
+    *w.v.release_lost.lock().unwrap() = Some(a);
     let run = std::thread::spawn(move || attempt(world(), "reopener", &req, &question(world().closing, vec![a, b], true, None)));
     // The commitment through `a`, then its release window run out.
     let mut committed = None;
@@ -856,7 +896,7 @@ fn a_reopened_request_is_answered_through_its_second_seat() {
         "the window over: it closes (here, by the operator)"
     );
     let ans = answered(run.join().unwrap().unwrap());
-    *w.v.silenced.lock().unwrap() = None;
+    *w.v.release_lost.lock().unwrap() = None;
     assert_eq!((ans.state, ans.values[0].as_deref(), ans.seat), (rq::FULFILLED, Some(PRICE), b), "answered through the second seat");
     let d = w.v.data(&req).unwrap();
     assert_eq!(d[rq::STRUCK], 1, "seat a, the first listed, is struck");

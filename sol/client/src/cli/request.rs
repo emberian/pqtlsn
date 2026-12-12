@@ -91,7 +91,7 @@ pub struct CreateArgs {
     pub provers: Vec<String>,
     /// Slots until the request's deadline (default: three attempts, each a session, the seat's
     /// commit window for the declared response limit and the release window: a request whose seat
-    /// stays silent reopens and is answered through the next).
+    /// does not release reopens and is answered through the next).
     #[arg(long)]
     pub deadline_slots: Option<u64>,
     /// The response limit, `RECORDS:BYTES` (records, and framed record bytes as the buffer holds

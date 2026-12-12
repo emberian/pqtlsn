@@ -136,7 +136,7 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
             rq::RELEASED => Chore::Open,
             // Unreleased by the end of its release window: reopened before the deadline (its bond
             // back, the serving seat struck under the authenticated engine), else it expires
-            // (EXPIRED_SEAT_SILENT or EXPIRED_UNRELEASED), the prover fee back to the requester
+            // (EXPIRED_UNRELEASED_BY_SEAT or EXPIRED_UNRELEASED), the prover fee back to the requester
             // and a bond to this key.
             rq::COMMITTED => unreleased(d, slot),
             _ => Chore::Done,

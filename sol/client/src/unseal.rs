@@ -34,7 +34,9 @@ pub struct Unsealed {
     pub values: Vec<Vec<(u32, u8, Vec<u8>)>>,
     /// The response's application data, decrypted record by record (tickets skipped, a server
     /// `KeyUpdate` followed); `None` if the records are not a stream a TLS client reads to its end
-    /// (an alert before the last record, a record of another type): [`Self::outcome`] says why.
+    /// (an alert before the last record, a record of another type) or one the request's response
+    /// check refuses (under `CHECK_CLOSE` no `close_notify` within the limit): [`Self::outcome`]
+    /// says why.
     pub plaintext: Option<Vec<u8>>,
     /// Whether the last record is the server's `close_notify`.
     pub close_notify: bool,
@@ -147,9 +149,9 @@ pub fn unseal(program: &[u8; 32], request: &[u8; 32], data: &[u8], records: &[u8
         _ => return Err(UnsealError::Malformed("a suite the program does not open")),
     };
     let list = split(records);
-    // Read by the request's response check, as `open_as_the_program` read it.
+    // Read by the request's response check at its limit crossing, as `open_as_the_program` read it.
     let check = pqtlsn_wire::table::Check::from_byte(data[rq::CHECK]).ok_or(UnsealError::Malformed("a response check the program does not run"))?;
-    let opened = pqtlsn_mpc::notarize::decrypt_response(suite, &secret, &list, check).ok();
+    let opened = pqtlsn_mpc::notarize::decrypt_response(suite, &secret, &list, check, data[rq::OVER] != 0).ok();
     Ok(Unsealed {
         secret,
         outcome,

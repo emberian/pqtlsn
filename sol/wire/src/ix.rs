@@ -127,7 +127,7 @@ pub const RELEASE: u8 = 49;
 /// token_program, builder_token w]`: pays out the outcome (see [`crate::account::request`]) once
 /// nothing can change it. `seat` is the request's serving seat
 /// ([`crate::account::request::SEAT`]), named so the seat's own ledger holds the settlement (a
-/// silence logged against it, `pqtlsn/silent`); its account is not read, and may be closed. The
+/// missing release logged against it, `pqtlsn/unreleased`); its account is not read, and may be closed. The
 /// seat fee goes to `seat_owner_token`, a token account of the owner the request recorded at
 /// `Commit` ([`crate::account::request::SEAT_OWNER`]). A request that was never committed has no
 /// serving seat, and any account stands in. `requester_token` is read only when the
@@ -197,8 +197,8 @@ pub const CLOSE_BUFFER: u8 = 26;
 /// submitter, the serving seat, its appraisal, the engine, the statement digest, `R`, the record count, the pad,
 /// the SATS commitment, the session id, the release lock, the commit-by slot, the buffer and its
 /// length, the commit slot, [`crate::account::request::OVER`]), [`crate::account::request::ATTEMPT`] counts one more and the state is
-/// [`crate::account::request::OPEN`]. Under the authenticated engine the silence was the serving
-/// seat's: it is logged (`pqtlsn/silent`) and struck from the request
+/// [`crate::account::request::OPEN`]. Under the authenticated engine the serving seat did not
+/// release: it is logged (`pqtlsn/unreleased`) and struck from the request
 /// ([`crate::account::request::STRUCK`]); under the asymmetric engine nobody is. The ended
 /// attempt's buffer is no longer the request's: its maker closes it ([`CLOSE_BUFFER`]). The seat's
 /// leaf stays marked.

@@ -1388,7 +1388,7 @@ fn the_release_is_taken_once_and_only_in_its_window() {
 
 /// sol-review-3 M1 and round 2's fix 8: a commitment just before the deadline (where the seat's
 /// commit-by slot is the deadline) leaves the seat the whole release window after its commit-by
-/// slot (a seat may release only on the finalized commitment); the seat is silent only after it.
+/// slot (a seat may release only on the finalized commitment); its release is missing only after it.
 #[test]
 fn a_commitment_at_the_deadline_leaves_the_seats_their_release_window() {
     let mut w = World::new();
@@ -1408,7 +1408,7 @@ fn a_commitment_at_the_deadline_leaves_the_seats_their_release_window() {
     w.warp(deadline + 1_000);
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
-    // The control: past the window a release is refused and the request expires, the seat silent.
+    // The control: past the window a release is refused and the request expires, unreleased by the seat.
     let req2 = w.create_request_with(33, &price_query(), 400);
     let s2 = canned::session(&w.context(req2), sats, [33; 32], s.records.clone());
     let deadline2 = u64::from_le_bytes(w.data(&req2)[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
@@ -1417,7 +1417,7 @@ fn a_commitment_at_the_deadline_leaves_the_seats_their_release_window() {
     w.warp(w.release_end(&req2) + 1);
     assert!(w.release(req2, &s2).is_err(), "past the release window");
     w.settle(req2).unwrap();
-    assert_eq!(w.data(&req2)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEAT_SILENT.to_le_bytes());
+    assert_eq!(w.data(&req2)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNRELEASED_BY_SEAT.to_le_bytes());
 }
 
 /// P6, refused: the seat's endorsement names what it endorsed. An endorsement signed over another
@@ -1706,7 +1706,7 @@ fn an_expired_seat_cannot_release() {
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
     assert!(w.send("expire_seat", &[w.ix.expire_seat(stranger.pubkey(), w.seat)], &[&stranger]).is_err(), "not the owner");
-    // sol-review F8e: a requester cannot silence the seat a committed request waits on.
+    // sol-review F8e: a requester cannot leave the seat a committed request waits on unable to release.
     let r = w.requester.insecure_clone();
     assert!(w.send("expire_seat", &[w.ix.expire_seat(r.pubkey(), w.seat)], &[&r]).is_err(), "the requester");
     let owner = w.seat_owner.insecure_clone();
@@ -1720,13 +1720,13 @@ fn an_expired_seat_cannot_release() {
 }
 
 #[test]
-fn committed_but_never_released_is_the_seats_silence_at_the_deadline() {
+fn committed_but_never_released_is_unreleased_by_the_seat_at_the_deadline() {
     let mut w = World::new();
     let req = w.create_request(10, &price_query());
     let sats = [0x10; 32];
     let s = canned::session(&w.context(req), sats, [10; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":1}}")), &sats));
     w.commit(req, &s).unwrap();
-    // The seat stays silent.
+    // The seat does not release.
     w.warp(w.now().0 + 1);
     assert!(w.settle(req).is_err(), "before the deadline");
     w.warp(w.now().0 + 3_000);
@@ -1735,8 +1735,8 @@ fn committed_but_never_released_is_the_seats_silence_at_the_deadline() {
     w.settle(req).unwrap();
     let d = w.data(&req);
     assert_eq!(d[rq::STATE], rq::EXPIRED);
-    assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEAT_SILENT.to_le_bytes());
-    assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "the silent seat is logged");
+    assert_eq!(d[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNRELEASED_BY_SEAT.to_le_bytes());
+    assert!(w.last_logs.iter().any(|l| l.starts_with("Program data: ")), "the seat that did not release is logged");
     // Committed in time, not released: the requester gets every fee back, the prover and the seat
     // nothing.
     assert_eq!((w.balance(&w.requester_token) - br, w.balance(&w.prover_token) - bp), (ESCROWED, 0));
@@ -2265,7 +2265,7 @@ fn a_seat_closes_at_once_and_what_named_it_settles_or_expires() {
     assert!(w.release(waiting, &s).is_err(), "a closed seat releases nothing");
     let br = w.balance(&w.requester_token);
     w.settle_late(waiting).unwrap();
-    assert_eq!(w.data(&waiting)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_SEAT_SILENT.to_le_bytes());
+    assert_eq!(w.data(&waiting)[rq::RESULT_CODE..rq::RESULT_CODE + 4], rq::EXPIRED_UNRELEASED_BY_SEAT.to_le_bytes());
     assert_eq!((w.balance(&w.requester_token) - br, w.earned()), (ESCROWED, SEAT_FEE));
     // The open one may still be committed, but nothing it commits is released; at its deadline it
     // expires as any unreleased request does.
@@ -2753,7 +2753,7 @@ fn a_pool_request_is_joint_and_only_its_listed_prover_commits_it() {
 
 /// docs/DESIGN.md §2, §4 (RELEASED): a released request that nobody opens settles after `OPEN_GRACE` past
 /// its release end and pays nobody: no outcome was computed, so both fees and both builders' shares
-/// go back to the requester (the seat, which could always have opened, is not paid for silence);
+/// go back to the requester (the seat, which could always have opened, is not paid for not opening);
 /// nothing opens it after. Before then it does not settle.
 #[test]
 fn a_released_request_nobody_opens_settles_after_the_open_grace() {
@@ -3045,8 +3045,8 @@ enum End {
     NoAnswer,
     /// Nothing committed by the deadline: EXPIRED_UNCOMMITTED.
     Uncommitted,
-    /// Committed, never released: EXPIRED_SEAT_SILENT.
-    SeatSilent,
+    /// Committed, never released: EXPIRED_UNRELEASED_BY_SEAT.
+    UnreleasedBySeat,
 }
 
 /// Run `req` (submitted by `submitter`) to `end`, the seat signing with `leaf`, and settle it.
@@ -3066,7 +3066,7 @@ fn conclude(w: &mut World, req: Address, submitter: &Keypair, end: End, leaf: u3
     ctx.submitter = submitter.pubkey();
     let s = canned::session(&ctx, sats, [leaf as u8; 32], records);
     w.commit_by(req, &s, submitter).unwrap();
-    if !matches!(end, End::SeatSilent) {
+    if !matches!(end, End::UnreleasedBySeat) {
         w.release(req, &s).unwrap();
         w.open(req).unwrap();
     }
@@ -3096,7 +3096,7 @@ fn each_outcome_pays_the_builders_their_share_of_the_fees_paid_and_nothing_else(
         (End::Unanswered, [pf, sf, bp + bs, 0]),
         (End::NoAnswer, [0, 0, 0, ESCROWED]),
         (End::Uncommitted, [0, 0, 0, ESCROWED]),
-        (End::SeatSilent, [0, 0, 0, ESCROWED]),
+        (End::UnreleasedBySeat, [0, 0, 0, ESCROWED]),
     ];
     for (i, (end, want)) in pool.into_iter().enumerate() {
         let req = create_with_fees(&mut w, 900 + i as u64, PROVER_FEE, SEAT_FEE).unwrap();
@@ -3854,7 +3854,7 @@ fn the_bond_returns_on_expiry_and_unopened_settlement_and_a_second_commitment_po
     assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::EXPIRED, rq::EXPIRED_UNCOMMITTED));
     assert_eq!(paid, [0, ESCROWED, 0, 0], "uncommitted");
 
-    // Committed, the seat silent.
+    // Committed, not released by the seat.
     let req = w.create_checked(501, &price_query(), both, rq::PAY_ON_ANSWER);
     let sats = [0xd1; 32];
     let s = canned::session(&w.context(req), sats, [1; 32], canned::records(&spec, &sats));
@@ -3862,8 +3862,8 @@ fn the_bond_returns_on_expiry_and_unopened_settlement_and_a_second_commitment_po
     let paid = w.settle_books(req, |w, req| {
         w.settle_late(req).unwrap();
     });
-    assert_eq!(result_code(&w.data(&req)), rq::EXPIRED_SEAT_SILENT);
-    assert_eq!(paid, [BOND, ESCROWED, 0, 0], "the seat silent");
+    assert_eq!(result_code(&w.data(&req)), rq::EXPIRED_UNRELEASED_BY_SEAT);
+    assert_eq!(paid, [BOND, ESCROWED, 0, 0], "unreleased by the seat");
 
     // Released, opened by nobody within the grace: nobody paid; the bond back to the prover.
     let req = w.create_checked(502, &price_query(), both, rq::PAY_ON_ANSWER);
