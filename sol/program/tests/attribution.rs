@@ -2957,15 +2957,16 @@ fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
     w.make_results(&req, rq::results_len(4, 1) - 1).unwrap();
     assert_eq!(code(w.create_only(&t)), err::BUFFER, "a results account one byte short");
     // The policy bytes follow the mode with nothing between: terms with a shape byte after the
-    // mode (2, the retired prover-held tail) are not a `CreateRequest`. The same terms are taken.
+    // mode (2, the retired prover-held tail) are not a `CreateRequest`, and nothing is created:
+    // the same terms are then taken at the same address.
     let t = Terms { mode: rq::MODE_SELF, engines: Engines::default_for(Mode::SelfProving) as u8, ..w.batch_terms(464, 2) };
     let req = request_address(&me.pubkey(), 464);
     w.make_results(&req, rq::results_len(2, 1)).unwrap();
     let mut tail = w.create_ix(&t);
     assert_eq!(tail.data[1 + 2 + 32..1 + 2 + 32 + 2], [rq::MODE_SELF, rq::PAY_ON_ANSWER]);
     tail.data.insert(1 + 2 + 32 + 1, 2);
-    let f = w.send(&[tail], &[&me]).unwrap_err();
-    assert_eq!(f.instruction(), Some(&InstructionError::InvalidInstructionData), "a shape byte after the mode");
+    assert!(w.send(&[tail], &[&me]).is_err(), "a shape byte after the mode");
+    assert!(w.data(&req).is_empty(), "no request account");
     w.create_only(&t).unwrap();
     // Limits past the largest: refused, as instruction data.
     for limits in [(rq::LARGEST_RECORDS + 1, 0), (0, rq::MAX_BUFFER + 1)] {

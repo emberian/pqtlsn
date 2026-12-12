@@ -112,6 +112,42 @@ fn a_two_party_split_is_refused() {
     }
 }
 
+/// A prover-held tail (`RequestSplit::ProverTail`, `pqtlsn notarize --prover-tail`) with one
+/// notary, under both engines: the computation encrypts the head (the request line through the
+/// headers, the credential among them), and after a client `KeyUpdate` the prover alone seals the
+/// private body under `CATS_1`, which the notary never holds. The server receives exactly the
+/// request across that one update; the receipt names the split and verifies; a relying party opens
+/// the tail under the prover's `CATS_1`, and another `CATS_1` is refused.
+#[test]
+fn a_prover_held_tail_is_notarized_with_one_notary() {
+    let _g = serial();
+    let (req, cred) = request(3_000);
+    let body = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let private = [cred.clone(), body..req.len()];
+    for engine in [Engine::Asymmetric, Engine::Authenticated] {
+        let (pki, policy) = test_pki();
+        let split = RequestSplit::ProverTail { ask_server: false };
+        let mut s = Session::new(config(engine, split, body + 1), policy).unwrap();
+        let (r, seen) = run_shaped(&mut s, pki, ServerFault::None, SHAPE, &[pqtlsn_mpc::notarize::Request::new(&req, &private)]);
+        let n = r.unwrap();
+        assert_eq!(seen.request, req, "{engine:?}: the server received another request");
+        assert_eq!(seen.client_updates, 1, "{engine:?}");
+        assert_eq!(n.response_plaintext, seen.response);
+        // Head, KeyUpdate, one tail record (3 kB < 16 kB), the tail the prover's body.
+        assert_eq!(n.request_records.len(), 3, "{engine:?}");
+        let cats1 = s.client_update_secret().expect("the prover holds CATS_1");
+        assert_eq!(keyupdate::open_tail(CipherSuite::ChaCha20Poly1305Sha256, &cats1, &n.request_records[2..]).unwrap(), req[body..]);
+        let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap();
+        let v = receipt.verify().unwrap();
+        assert!(matches!(v.attested, pqtlsn_mpc::receipt::Attested::Shared { request_split, .. } if request_split == split), "{engine:?}");
+        let rp = view(&receipt, Some(&cats1)).unwrap();
+        assert_eq!((rp.split, rp.tail_opened), (Some(body), true), "{engine:?}");
+        let mut wrong = cats1.clone();
+        wrong[0] ^= 1;
+        assert!(view(&receipt, Some(&wrong)).is_err(), "{engine:?}: another CATS_1");
+    }
+}
+
 /// The notary as another process would run it (sharing only sockets with the prover): the notary
 /// holds the server connection through its own relay (`NotaryLimits::hold_connection`,
 /// `Config::wire_seat`), and the prover's configuration crosses the hello. The notary checks its

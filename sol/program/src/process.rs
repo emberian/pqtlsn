@@ -22,7 +22,7 @@ use pqtlsn_sol_wire::policy::{self, Refusal};
 use pqtlsn_sol_wire::release::{self, Endorsement, MASKED_LEN, TOKEN_LEN};
 use pqtlsn_sol_wire::{attest as wa, context, ix, jorts};
 use pqtlsn_wire::statement::{Release, Shared, Statement, ENGINE_AUTHENTICATED, SHARED_LEN};
-use pqtlsn_wire::table::{self, Session};
+use pqtlsn_wire::table::Session;
 use pqtlsn_wire::{digest, Keccak};
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
