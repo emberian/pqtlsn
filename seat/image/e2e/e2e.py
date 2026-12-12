@@ -646,20 +646,23 @@ def consumer_ask(tag, seat, nonce, profile="e2e"):
 
 
 # The longest a seat holds an endorsed session's release through reads that fail
-# (pqtlsn_sol_seat::chain::hold_wait: the commit window and the release window, each with its
-# finalized lag, (888 + 32 + 600 + 32) slots at 600 ms).
-HOLD_WAIT_S = 932
+# (pqtlsn_sol_seat::chain::hold_wait: the longest commit window and the release window, each with
+# its finalized lag, at the slowest slot), from layouts.json's limits.
+_LIM = _L["limits"]
+HOLD_WAIT_S = (_LIM["request::MAX_COMMIT_WINDOW_SLOTS"] + _LIM["request::RELEASE_WINDOW_SLOTS"] + 2 * _LIM["timing::FINALITY_SLOTS"]) \
+    * _LIM["timing::SLOWEST_SLOT_MS"] // 1000
 
 
-def session(tag, seat, port, nonce, during=None, after_response=None, vm=None, timeout=600, req=None):
-    """The consumer asks naming `seat` (or `req`, a request it asked before); the prover (`prover run`, one round, this request only:
+def session(tag, seat, port, nonce, during=None, after_response=None, vm=None, timeout=600, req=None, rpc=None):
+    """The consumer asks naming `seat` (or `req`, a request it asked before); the prover (reading
+    and sending through `rpc` when given, else the profile's endpoints) (`prover run`, one round, this request only:
     another case's request left open, its seat gone or refusing, is never this case's) runs the
     session with the seat at `port`, commits with the seat's endorsement, opens and settles.
     `after_response` runs once `vm`'s console shows the session's response phase ended (the moment
     between the session and the commitment). Returns (request, prover exit, request state, the
     receipt's path)."""
     req = req or consumer_ask(tag, seat, nonce)
-    profiles = prover_profiles(tag, {tag: (seat, port)})
+    profiles = prover_profiles(tag, {tag: (seat, port)}, rpc=rpc)
     t0 = time.time()
     p = bg(f"prover-{tag}", [bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1", "--request", req])
     if during:

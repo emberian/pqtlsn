@@ -456,11 +456,19 @@ fn group_of(g: table::Group) -> NamedGroup {
     }
 }
 
+fn suite_of(s: table::Suite) -> CipherSuite {
+    match s {
+        table::Suite::Aes128GcmSha256 => CipherSuite::Aes128GcmSha256,
+        table::Suite::Aes256GcmSha384 => CipherSuite::Aes256GcmSha384,
+        table::Suite::ChaCha20Poly1305Sha256 => CipherSuite::ChaCha20Poly1305Sha256,
+    }
+}
+
 /// The session configuration of a combination this binary runs. Its axes are read back through
 /// `Config::axes` and compared, so a configuration never runs under another combination's name.
 fn config(s: &table::Session, f: &Fixture, context: [u8; 32]) -> Config {
     use pqtlsn_mpc::session::{BindAt, Engine, ResponseCheck};
-    let mut cfg = Config::new(group_of(s.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
+    let mut cfg = Config::new(group_of(s.group), suite_of(s.suite), SessionMode::TwoParty);
     cfg.bind = if s.bind == table::BindAt::Message { BindAt::Message } else { BindAt::Hello };
     cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::from_id(s.split as u8).expect("a split");
     cfg.max_request_len = head_len(f, s.split);
@@ -786,11 +794,12 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
         policy::At::Create => {
             let mut w = chain.w.lock().unwrap();
             let before = w.balance(&w.requester_token);
-            // The program's code for the refusal: a rule about who proves is `MODE` (24), any
-            // other rule about the policy `POLICY` (26); the fixture's request is well-formed, so
-            // any other error is another refusal than the table's.
+            // The program's code for the refusal: a rule about who proves (a pool request's shape,
+            // engines or sealed answer) is `MODE` (24), any other rule about the policy `POLICY`
+            // (26); the fixture's request is well-formed, so any other error is another refusal
+            // than the table's.
             let code = match rule {
-                Refusal::Sol(Rule::SelfPaysNoProver | Rule::PoolTail | Rule::PoolAnyEngine) => 24,
+                Refusal::Sol(Rule::SelfPaysNoProver | Rule::PoolTail | Rule::PoolAnyEngine | Rule::PoolSealed) => 24,
                 _ => 26,
             };
             match w.create(&r, [0x5a; 32]) {
@@ -811,7 +820,7 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
             }
             // The session by itself: both parties' `Config::check`, before a link exists.
             if table::session(&c.session).err().map(Refusal::Notary) == Some(rule) {
-                let mut cfg = Config::new(group_of(c.session.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
+                let mut cfg = Config::new(group_of(c.session.group), suite_of(c.session.suite), SessionMode::TwoParty);
                 apply(&mut cfg, &c.session);
                 if cfg.axes() != c.session {
                     return Ok("the table (not a configuration this binary can express)");
@@ -831,7 +840,7 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
                 w.sent.clear();
                 (req, w.seat_owner.pubkey(), p, w.seat)
             };
-            let mut cfg = Config::new(group_of(c.session.group), CipherSuite::ChaCha20Poly1305Sha256, SessionMode::TwoParty);
+            let mut cfg = Config::new(group_of(c.session.group), suite_of(c.session.suite), SessionMode::TwoParty);
             apply(&mut cfg, &c.session);
             cfg.context = session_context(&chain.cluster(), &req, &submitter.pubkey(), &seat_address);
             let seat = pqtlsn_sol_seat::chain::ChainSeat {
@@ -966,11 +975,7 @@ fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>,
 fn apply(cfg: &mut Config, s: &table::Session) {
     use pqtlsn_mpc::keyupdate::RequestSplit;
     use pqtlsn_mpc::session::{BindAt, Engine, ResponseCheck};
-    cfg.suite = match s.suite {
-        table::Suite::Aes128GcmSha256 => CipherSuite::Aes128GcmSha256,
-        table::Suite::Aes256GcmSha384 => CipherSuite::Aes256GcmSha384,
-        table::Suite::ChaCha20Poly1305Sha256 => CipherSuite::ChaCha20Poly1305Sha256,
-    };
+    cfg.suite = suite_of(s.suite);
     cfg.engine = match s.engine {
         table::Engine::Authenticated => Engine::Authenticated,
         table::Engine::Asymmetric => Engine::Asymmetric,

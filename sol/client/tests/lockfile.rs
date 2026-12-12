@@ -42,8 +42,12 @@ const ON_PLATFORM: [u8; 32] = [0x7a; 32];
 /// The floors they take it at: evaluation 17 or later, SWHardeningNeeded included.
 const FLOORS: Floors = Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 };
 
+/// Program `name` as built above, from `sol/target/deploy/litesvm` or the directory
+/// `PQTLSN_LITESVM_DIR` names (builds of the same tree made elsewhere).
 fn so(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../target/deploy/litesvm/{name}.so"))
+    std::env::var_os("PQTLSN_LITESVM_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm"), PathBuf::from)
+        .join(format!("{name}.so"))
 }
 
 fn token_acct(svm: &mut Svm, owner: &Address, amount: u64) -> Address {
@@ -583,7 +587,7 @@ fn the_sentry_keeps_a_compact_artifact_grown_only_for_what_it_must_hold() {
     let names = "serde1.0.215".len();
     let len = |w: &World| w.svm.get_account(&art).unwrap().data.len();
     assert_eq!(len(&w), A::len(names), "one reading: its slot and the names");
-    assert_eq!(A::len(names), 299, "299 bytes, 1,099,525 lamports at mainnet's rent");
+    assert_eq!(A::len(names), 365, "365 bytes, 1,269,475 lamports at mainnet's rent");
     let h = w.history("serde", "1.0.215");
     assert_eq!((h.count, h.first.seat, h.first.checksum, h.first_yanked, h.latest), (1, w.seats[1], [0xc3; 32], None, h.first));
     // A second reading, yanked: the latest's slot is added and the yank marked on it, the keeper

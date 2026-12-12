@@ -888,11 +888,14 @@ fn small_records_key_update_and_padding_fulfil() {
 
 /// Fragmentation is the server's choice: a response split into records anywhere fulfils with the
 /// same value. Record boundaries inside a header name, inside the blank line that ends the
-/// header section, inside the queried key, inside the number token, and one byte per record; in
-/// legacy transactions and in v1 ones, which carry several records each.
+/// header section, inside the queried key, inside the number token, and one byte per record (a
+/// response short enough that its one-byte records stay within the largest record limit a request
+/// declares, `rq::LARGEST_RECORDS`, which the world's requests take); in legacy transactions and in
+/// v1 ones, which carry several records each.
 #[test]
 fn a_response_split_anywhere_across_records_fulfils() {
-    let resp = http(&body_of(200));
+    let resp = http(&body_of(100));
+    assert!(resp.len() <= usize::from(rq::LARGEST_RECORDS), "one byte per record is within the record limit: {} B", resp.len());
     let at = |needle: &[u8], into: usize| resp.windows(needle.len()).position(|x| x == needle).unwrap() + into;
     let cuts = [
         ("mid header name", at(b"Content-Type", 5)),
@@ -1176,6 +1179,8 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
         escrow,
         w.seat,
         w.seat_token,
+        // The seat's attestation record, a PDA of the seat (`Commit` reads it).
+        commit::attestation_address(&w.program, &w.seat),
         w.ix.pdas.buffer(&w.prover.pubkey(), &req),
         DREGG_MINT_MAINNET,
         TOKEN_2022,
@@ -1266,7 +1271,10 @@ fn commit_refusals() {
     assert!(try_with(&mut w, &|s| s.binding = 1).is_err(), "seat-bound request");
     assert!(try_with(&mut w, &|s| s.split = 1).is_err(), "key-update split");
     assert!(try_with(&mut w, &|s| s.core.suite = 0x1301).is_err(), "AES suite");
-    assert!(try_with(&mut w, &|s| s.core.time_unix -= 1_000).is_err(), "stale statement");
+    // A statement older than the cluster's clock by more than the statement skew (the seat's own
+    // skew and the longest commit window, `rq::STATEMENT_SKEW`): STALE.
+    let e = try_with(&mut w, &|s| s.core.time_unix -= rq::STATEMENT_SKEW + 1).unwrap_err();
+    assert!(e.contains("Custom(14)"), "stale statement: {e}");
     // One seat on the chain path: a statement of a quorum is refused.
     assert!(
         try_with(&mut w, &|s| {
@@ -2004,7 +2012,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
 }
 
 /// The admin closes the consumer and the attested policy its upgrade authority pinned, in one
-/// instruction: both rents back to the admin (the policy's 388 B, the consumer's 1,888 B), and a
+/// instruction: both rents back to the admin (the policy's 516 B, the consumer's 1,888 B), and a
 /// policy account at another address is refused.
 #[test]
 fn consumer_close_returns_the_consumer_and_its_policy_rent_to_the_admin() {
@@ -2071,7 +2079,7 @@ fn consumer_close_returns_the_consumer_and_its_policy_rent_to_the_admin() {
     w.send("consumer_init_attested", &[Instruction { program: consumer_prog, accounts, data: [&[4u8][..], &body[..n]].concat() }], &[]).unwrap();
     let (c, pol) = (w.lamports(&cix.account()), w.lamports(&cix.policy()));
     assert_eq!((w.data(&cix.account()).len(), w.data(&cix.policy()).len()), (L::LEN, P::LEN));
-    assert_eq!((L::LEN, P::LEN), (1_888, 388));
+    assert_eq!((L::LEN, P::LEN), (1_888, 516));
     // Another account where the policy goes: refused, nothing closed.
     let mut wrong = cix.close_consumer(p);
     wrong.accounts[1] = AccountMeta::writable(unique());
@@ -3439,10 +3447,12 @@ fn result_code(d: &[u8]) -> u32 {
     u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap())
 }
 
-/// System-read F3: `Commit` names `R`, so a write an RPC endpoint reported and dropped leaves a
-/// buffer the program refuses to commit, rather than one committed, released and opened to a bad
-/// tag (under the check FAULTED, the bond forfeited, against a prover whose check passed every
-/// record it meant to commit). The missing write, then the same `Commit`, commits and fulfils.
+/// System-read F3: the seat's endorsement names `R` of the records it saw, and `Commit` takes `R` as
+/// the hash of the buffer's records, so a write an RPC endpoint reported and dropped leaves a
+/// buffer the program refuses to commit (its endorsement does not verify), rather than one
+/// committed, released and opened to a bad tag (under the check FAULTED, the bond forfeited,
+/// against a prover whose check passed every record it meant to commit). The missing write, then
+/// the same `Commit`, commits and fulfils.
 #[test]
 fn a_commitment_names_its_records_so_a_dropped_write_is_refused_not_committed() {
     let mut w = World::new();
@@ -3461,7 +3471,7 @@ fn a_commitment_names_its_records_so_a_dropped_write_is_refused_not_committed() 
     let ws = w.body_writes(&c, &p);
     let bytes = |(off, n): (u32, usize)| &body[off as usize..off as usize + n];
     // A write inside a record: the records without it still tile (only a tag fails), so nothing
-    // but `R` tells it from the records.
+    // but `R`, which the seat signed, tells it from the records.
     let dropped = (0..ws.len())
         .find(|&i| {
             let (off, n) = ws[i];
@@ -3482,7 +3492,7 @@ fn a_commitment_names_its_records_so_a_dropped_write_is_refused_not_committed() 
         }
     }
     let e = w.send("commit", &[c.commit()], &[&p]).unwrap_err();
-    assert!(e.contains("Custom(31)"), "a buffer missing a write: {e}");
+    assert!(e.contains("Custom(5)"), "a buffer missing a write: refused at the endorsement's signature: {e}");
     assert_eq!(w.state(&req), rq::OPEN, "nothing committed");
     let (off, n) = ws[dropped];
     w.send_paid("write", &[c.write(off, bytes((off, n)))], &p, &[]).unwrap();

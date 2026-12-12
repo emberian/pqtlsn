@@ -67,8 +67,9 @@ fn zero_rounds_is_a_usage_error() {
     }
 }
 
-/// A pool request's template is one request record at most (`MAX_TEMPLATE`, its template buffer's
-/// bound): a larger one is refused before the chain is read or anything is signed.
+/// Each request of a pool request's template list is one request record at most
+/// (`MAX_REQUEST_RECORD`, what `CreateRequest` reads from its template buffer): a longer one is
+/// refused before the chain is read or anything is signed.
 #[test]
 fn a_pool_template_over_one_request_record_is_refused_before_the_chain() {
     let p = profile("big");
@@ -97,5 +98,5 @@ fn a_pool_template_over_one_request_record_is_refused_before_the_chain() {
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success());
-    assert!(err.contains("over the 16391 B of one request record"), "{err}");
+    assert!(err.contains("request 1 is ") && err.contains("over the 16383 B of one request record"), "{err}");
 }

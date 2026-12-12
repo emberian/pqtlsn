@@ -271,7 +271,9 @@ def run(E, a):
                 # successor. The first fails and is reported, the round goes on to the second and
                 # answers it, and the bounded run exits 1 for the failure.
                 fresh = E.consumer_ask("lastleaf-next", successor, next_nonce())
-                profiles = E.prover_profiles("lastleaf-next", {"lastleaf-next": (successor, port)})
+                # The prover names both seats (the old one at its old port, where its successor now
+                # listens): a request listing no seat the prover reaches is passed over, not tried.
+                profiles = E.prover_profiles("lastleaf-next", {"lastleaf-next": (successor, port), "lastleaf-old": (seat, port)})
                 p = E.bg("prover-lastleaf-next", [E.bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1",
                                                   "--request", stale, "--request", fresh])
                 rc3 = p.wait(timeout=600)
@@ -523,6 +525,7 @@ def run(E, a):
             E.case("lie", lie)
 
         INTERCEPT_S = 60
+        HOLD_S = 15
         if on("mitm"):
             def mitm():
                 # After the session, before the commitment lands, the host intercepts every provider
@@ -531,6 +534,10 @@ def run(E, a):
                 # uploads, then `Commit`, through its own provider) can have landed and been read. The
                 # seat reads the request again to endorse: if that read fails too, nothing is
                 # committed (OPEN); if not, the commitment lands and is never read (COMMITTED).
+                # The prover reads and sends through its own provider (index 3), which holds each of its
+                # transactions HOLD_S: its commitment lands well after the interception starts (on a
+                # local validator the upload and `Commit` otherwise land within a second of the
+                # response, before a console poll can switch anything).
                 # The interception lasts INTERCEPT_S, then the host stops: an outage to the seat,
                 # which holds its release through it (it is not blinded by one) and reads the real
                 # chain again afterwards, where the prover's commitment is: it releases that, after
@@ -548,8 +555,10 @@ def run(E, a):
                     back["t"] = time.time()
 
                 t = time.time()
-                req, rc, st, _ = E.session("mitm", seat1, E.HOST_PORT, next_nonce(), after_response=flip, vm=s1["vm"])
-                for i in range(len(E.PROXIES)):
+                E.set_proxy(3, {"mode": "hold", "hold_s": HOLD_S})
+                req, rc, st, _ = E.session("mitm", seat1, E.HOST_PORT, next_nonce(), after_response=flip, vm=s1["vm"],
+                                           rpc=f"http://127.0.0.1:{E.PROVER_PROXY}")
+                for i in E.all_proxies():
                     E.set_proxy(i, {"mode": "honest"})
                 t_back = back.get("t", time.time())
                 tls = sum(1 for i in range(len(E.PROXIES)) for e in E.proxy_log(i, t) if "tls_error" in e)

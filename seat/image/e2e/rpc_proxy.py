@@ -19,6 +19,10 @@ runs) says what this provider does:
                        the host owns this provider and shows a whole consistent false chain: every
                        call is answered by the host's own validator ("fork", with the same program,
                        seat and request), except getGenesisHash, answered with the real cluster's;
+  {"mode": "hold", "hold_s": N}
+                       forward every call, a sendTransaction only after holding it N seconds (a
+                       slow path for a client's transactions: the prover's, so that its commitment
+                       lands well after a moment the harness chooses);
   {"mode": "down"}     close every connection.
 
 TLS is OpenSSL's (3.5+), whose default groups include X25519MLKEM768, the one group pqtlsn's client
@@ -142,6 +146,9 @@ def main():
                 entry["from"] = "fork"
             if method == "sendTransaction" and params:
                 entry["tx_base64"] = params[0]
+                if mode == "hold":
+                    entry["held_s"] = float(c.get("hold_s", 0))
+                    time.sleep(entry["held_s"])
             try:
                 answer = post(upstream, body)
             except Exception as e:  # the upstream is down or refused: a 502, logged

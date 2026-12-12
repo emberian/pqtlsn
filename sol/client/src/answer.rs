@@ -494,6 +494,19 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
     if template_len > rq::MAX_TEMPLATE {
         return Err(format!("the requests' template list is {template_len} B, over the {} B a pool request carries", rq::MAX_TEMPLATE));
     }
+    // Each of them one joint request record at most, as `CreateRequest` reads the list
+    // (`rq::list_digest`): a longer one is refused here, before its template buffer is paid for.
+    if q.pool.is_some() {
+        use pqtlsn_wire::records::MAX_REQUEST_RECORD;
+        let list = pqtlsn_tls::request::decode_templates(&encoded).map_err(|e| e.to_string())?;
+        if let Some((i, r)) = list.iter().enumerate().find(|(_, r)| r.text.len() > MAX_REQUEST_RECORD) {
+            return Err(format!(
+                "request {} is {} B, over the {MAX_REQUEST_RECORD} B of one request record a pool request carries for each",
+                i + 1,
+                r.text.len()
+            ));
+        }
+    }
     for (i, s) in q.seats.iter().enumerate() {
         if q.seats[..i].contains(s) {
             return Err(format!("seat {} is listed twice", b58(s)));
