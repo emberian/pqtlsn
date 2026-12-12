@@ -284,9 +284,11 @@ def seat_profile(genesis, rpc_names):
             name: {"cluster": "local", "rpc": rpc, "genesis": genesis, "commitment": "finalized", "mint": REPORT["mint"], "builder": REPORT["builder"],
                    "programs": {"base": REPORT["program"]}},
             # Any fee: the consumer's requests offer the seat 0 (the stock floors would refuse them),
-            # every term of the floor (`fees::Floors`) set to nothing.
+            # every term of the floor (`fees::Floors`) set to nothing, the AES-128-GCM suite's own terms too.
             f"{name}.seats.attested": {"min_fee": 0, "min_fee_checked": 0, "min_fee_per_kb": 0, "min_fee_per_request": 0,
-                                       "min_fee_per_response_record": 0, "min_fee_per_response_kb": 0},
+                                       "min_fee_per_response_record": 0, "min_fee_per_response_kb": 0,
+                                       "min_fee_checked_aes128": 0, "min_fee_per_response_record_aes128": 0,
+                                       "min_fee_per_response_kb_aes128": 0},
             f"{name}.seats.attested.attested": {"rpc_roots": ["/etc/pqtlsn-sol/rpc-roots/test-ca.der"], "host_input": ["fw_cfg:opt/pqtlsn/host"],
                                                 "journal_dir": "/var/lib/pqtlsn-seat", "quote_device": "test", "expiry_slots": 1_000_000},
             f"{name}.seats.attested.serve": {"listen": f"0.0.0.0:{port}", "engines": ["authenticated", "asymmetric"], "servers": [SERVER],
