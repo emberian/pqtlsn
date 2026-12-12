@@ -12,7 +12,8 @@ use std::time::Duration;
 #[derive(clap::Subcommand)]
 pub enum Cmd {
     /// Create a request: self-proving (you answer it with `ask`'s session) or, with --pool, one
-    /// any prover may answer for its fee (the first whole commitment is the request's).
+    /// any prover may answer for its fee (the first whole commitment is the request's), its
+    /// template written to its template buffer first and only the authenticated engine allowed.
     Create(CreateArgs),
     /// Open a released response on-chain, waiting for the seat's release first.
     Open(OpenArgs),
@@ -63,16 +64,21 @@ pub struct CreateArgs {
     /// A request any prover may answer (the default is self-proving: you are its prover).
     #[arg(long)]
     pub pool: bool,
-    /// The prover's fee, DREGG (a pool request; default 2,000).
+    /// The prover's fee, DREGG (a pool request; default the stock prover floor for this request:
+    /// 2,000, 2,900 under the check, plus 330 a started KiB of template).
     #[arg(long, value_parser = crate::out::parse_dregg)]
     pub prover_fee: Option<u64>,
-    /// The seat's fee, DREGG (default 300).
+    /// The seat's fee, DREGG (default the highest floor among the listed seats for this request:
+    /// a seat's profile entry, else the stock 300, 430 under the check, plus 50 a started KiB of a
+    /// pool request's template).
     #[arg(long, value_parser = crate::out::parse_dregg)]
     pub seat_fee: Option<u64>,
     /// Only this prover (a name in the profile's provers, or an address) may commit it.
     #[arg(long)]
     pub prover: Option<String>,
-    /// Slots until the request's deadline.
+    /// Slots until the request's deadline (default: three attempts, each a session, the seat's
+    /// commit window for a 16 KiB response and the release window: a request whose seat stays
+    /// silent reopens and is answered through the next).
     #[arg(long)]
     pub deadline_slots: Option<u64>,
     /// Pay the prover only when every query matched (a pool request).
@@ -180,11 +186,7 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
     let q = crate::answer::Question {
         request,
         query: a.query.query()?.encode().to_vec(),
-        pool: a.pool.then_some(crate::answer::Pool {
-            prover_fee: a.prover_fee.unwrap_or(crate::answer::PROVER_FEE),
-            prover,
-            pay_on_match: a.pay_on_match,
-        }),
+        pool: a.pool.then_some(crate::answer::Pool { prover_fee: a.prover_fee, prover, pay_on_match: a.pay_on_match }),
         seats: seats.clone(),
         seat_fee: a.seat_fee,
         deadline_slots: a.deadline_slots,
@@ -195,11 +197,29 @@ fn create(ctx: &Ctx, a: CreateArgs, out: &mut Out) -> Res<()> {
     // Before anything is signed, as `ask` does: the template is one the seats take, and the user
     // agreed that the response is published.
     q.template()?;
+    // A seat this profile has no address for may be a tab, which dials one prover: of a pool
+    // request, the prover it names.
+    let tabs: Vec<String> = seats.iter().filter(|s| !crate::answer::has_way(ctx, s)).map(b58).collect();
+    if !tabs.is_empty() {
+        match (a.pool, &prover) {
+            (true, None) => out.note(format!(
+                "seat {}: this profile has no address for it. If it is a seat in a browser tab, only the prover it dials can serve this request: name that prover (--prover), a pool prover with a public address",
+                tabs.join(", ")
+            )),
+            (true, Some(p)) => out.note(format!(
+                "seat {}: if it is a seat in a browser tab, its holder pastes the registration of {} (`pqtlsn-sol prover registration` on that prover's machine) into the seat page and presses Serve; the tab serves while this request is open",
+                tabs.join(", "),
+                b58(p)
+            )),
+            (false, _) => out.note(crate::answer::tab_route(&tabs[0], false)),
+        }
+    }
     ctx.confirm(crate::answer::PUBLIC_RESPONSE)?;
     let made = crate::answer::create(ctx, &q, out)?;
-    let fees = match &q.pool {
-        Some(p) => format!("prover {} DREGG, seat {} DREGG", dregg(p.prover_fee), dregg(made.seat_fee)),
-        None => format!("seat {} DREGG", dregg(made.seat_fee)),
+    let fees = if a.pool {
+        format!("prover {} DREGG, seat {} DREGG", dregg(made.prover_fee), dregg(made.seat_fee))
+    } else {
+        format!("seat {} DREGG", dregg(made.seat_fee))
     };
     let listed: Vec<String> = seats.iter().map(b58).collect();
     out.line(format!(

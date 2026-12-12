@@ -196,10 +196,9 @@ then list, with both costs above.
   answers the old seat released stay attested.
 - **A reboot loses the journal, and with it every release the seat still owed.** Each endorsement's token lives
   only in the TD's memory. A session the seat endorsed before the reboot and had not released is never released:
-  if its prover commits it (before the commit-by slot the seat signed), the request expires at its release end,
-  every amount goes back to whoever posted it, the seat is not paid, and under the authenticated engine the
-  silence is logged against the old seat (`EXPIRED_SEAT_SILENT`, `pqtlsn/silent`); under the asymmetric engine it
-  is `EXPIRED_UNRELEASED`. Before a restart you plan, stop admitting sessions and wait until the last
+  if its prover commits it (before the commit-by slot the seat signed), the seat is not paid for it, and after
+  its release end the request reopens for another attempt or expires; under the authenticated engine the silence is
+  logged against the old seat (`pqtlsn/silent`) and strikes it from that request (`DESIGN.md` §5). Before a restart you plan, stop admitting sessions and wait until the last
   endorsement's release end (its commit-by slot plus 600 slots) has passed. An unplanned restart (a host's, or the
   cloud's maintenance) does the same to whatever was in flight, and the log names the seat. An identity that
   crashes is not a reboot: its journal is still in the TD's memory, and its successor releases what it owed.
@@ -322,7 +321,7 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
   days after its last good registration the attestation lapses: `attested_seat()` no longer returns the seat, so
   whoever chooses a seat passes it by, and the program refuses a `Commit` of its endorsement
   (`ATTESTATION_LAPSED`). A commitment taken before the lapse is still released and paid. From an hour plus the
-  commit window (750 slots and the finalized lag, about 470 s) before the lapse, the seat admits no session, and it
+  largest commit window (888 slots and the finalized lag, about 552 s) before the lapse, the seat admits no session, and it
   admits again once a registration lands: collateral posted, renewal retried every 20 s. The answers committed
   before the lapse stay attested.
 - **A renewal never makes the record worse.** The program takes a renewal only from the TD the record names, and

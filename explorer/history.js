@@ -1,7 +1,7 @@
 // A request's life from the ledger: every transaction that named it, its program instructions
 // decoded by layouts.json, and from them the bytes a released request made public (the buffer
 // written by Write, the seat's endorsement in it, the statement, pad and R at Commit, the masked
-// secret and token at Release). A closed
+// secret and token at Release), and the attempts a Reopen ended. A closed
 // request's account is gone, but these instructions stay in the ledger, so its response can still
 // be opened from them.
 
@@ -74,11 +74,14 @@ export function tokenMoves(tx) {
  *  An address holds one request at a time, but a request settled and closed may be created again
  *  at it (the same requester and nonce): each CreateRequest begins an instance. What is returned
  *  is the latest instance, with `instance` its creation slot (the program's CREATED_SLOT, which
- *  the seat's endorsement signs) and `earlier` the instances before it. The Writes and buffer
- *  closes of every instance are kept (`writes`, `bufferCloses`): a buffer is the submitter's
- *  account for the address, and lives until it is closed. */
+ *  the seat's endorsement signs) and `earlier` the instances before it. Within an instance each
+ *  Reopen ends an attempt: `reopened` lists the attempts it ended (`{ attempt, commit, reopen }`,
+ *  oldest first), `commit` is the current attempt's (null until it commits) and `attempt` its
+ *  number, the ATTEMPT the seat's endorsement signs. The Writes and buffer closes of every
+ *  instance are kept (`writes`, `bufferCloses`): a buffer is the submitter's account for the
+ *  address, and lives until it is closed. */
 export function gather(events, address) {
-  const fresh = () => ({ create: null, commit: null, release: null, opens: [], settles: [], closes: [], other: [] });
+  const fresh = () => ({ create: null, commit: null, release: null, opens: [], settles: [], closes: [], reopened: [], other: [] });
   const instances = [fresh()];
   const writes = [], bufferCloses = [];
   let n = 0;
@@ -93,6 +96,7 @@ export function gather(events, address) {
       switch (ix.d.name) {
         case "CREATE_REQUEST": g.create = at; break;
         case "COMMIT": g.commit = at; break;
+        case "REOPEN": g.reopened.push({ attempt: g.reopened.length, commit: g.commit, reopen: at }); g.commit = null; break;
         case "WRITE": writes.push(at); break;
         case "RELEASE": g.release = at; break;
         case "OPEN": g.opens.push(at); break;
@@ -104,28 +108,47 @@ export function gather(events, address) {
     }
   }
   const g = instances[instances.length - 1];
-  return { ...g, writes, bufferCloses, earlier: instances.slice(0, -1), instance: g.create?.slot != null ? BigInt(g.create.slot) : null };
+  return { ...g, writes, bufferCloses, earlier: instances.slice(0, -1), attempt: g.reopened.length, instance: g.create?.slot != null ? BigInt(g.create.slot) : null };
 }
 
-/** The buffer the Commit took, as the Writes before it left it: each Write into the buffer that
- *  Commit names, before it in ledger order and after that buffer's last close, at its offset past
- *  the buffer's head. A buffer is written while its head is zero and `Commit` sets the head, so
- *  nothing written after the Commit landed. Its first bytes are the seat's endorsement
- *  (layouts.json `buffer_endorsement`: the release lock, the commit-by slot, the seat's Jorts
- *  signature); the records follow. Null without a Commit. */
-export function rebuildBuffer(g, L) {
-  if (!g.commit) return null;
+/** The buffer a Commit took (`commit`, the current attempt's by default), as the Writes before it
+ *  left it: each Write into the buffer that Commit names, before it in ledger order and after that
+ *  buffer's last close, at its offset past the buffer's head. A buffer is written while its head is
+ *  zero and `Commit` sets the head, so nothing written after the Commit landed. Its first bytes are
+ *  the seat's endorsement (layouts.json `buffer_endorsement`: the release lock, the commit-by slot,
+ *  the seat's Jorts signature); the records follow. Null without a Commit. */
+export function rebuildBuffer(g, L, commit = g.commit) {
+  if (!commit) return null;
   const E = L.L.buffer_endorsement;
   const split = E.len;
-  const buffer = L.roles("COMMIT", g.commit.accounts).buffer;
-  const since = Math.max(0, ...(g.bufferCloses || []).filter((c) => c.n < g.commit.n && L.roles("CLOSE_BUFFER", c.accounts).buffer === buffer).map((c) => c.n));
-  const mine = g.writes.filter((w) => w.n > since && w.n < g.commit.n && L.roles("WRITE", w.accounts).buffer === buffer);
+  const buffer = L.roles("COMMIT", commit.accounts).buffer;
+  const since = Math.max(0, ...(g.bufferCloses || []).filter((c) => c.n < commit.n && L.roles("CLOSE_BUFFER", c.accounts).buffer === buffer).map((c) => c.n));
+  const mine = g.writes.filter((w) => w.n > since && w.n < commit.n && L.roles("WRITE", w.accounts).buffer === buffer);
   const end = mine.reduce((m, w) => Math.max(m, w.d.offset + w.d.bytes.length), split);
   const space = new Uint8Array(end);
   let covered = 0;
   for (const w of mine) { space.set(w.d.bytes, w.d.offset); covered += w.d.bytes.length; }
   const en = L.fields("buffer_endorsement", space);
   return { space, covered, lock: en.lock, commitBy: en.commit_by, sig: en.sig, records: space.slice(split), writes: mine.length };
+}
+
+/** A pool request's template as its requester wrote it, from the ledger alone: the Writes into the
+ *  template buffer its CreateRequest names, before the CreateRequest and after that buffer's last
+ *  close, each at its offset from the first template byte. Null for a request with no template
+ *  buffer (a self request) or no CreateRequest read. The caller checks the bytes against the
+ *  template digest the CreateRequest carries. */
+export function templateFromLedger(g, L) {
+  if (!g.create) return null;
+  const buffer = L.roles("CREATE_REQUEST", g.create.accounts, g.create.d).template;
+  if (!buffer) return null;
+  // An earlier instance at the address took its own upload to the same buffer address at its
+  // CreateRequest, and its CloseRequest closed it: only Writes after both count.
+  const since = Math.max(0, ...(g.earlier || []).map((e) => e.create?.n ?? 0),
+    ...(g.bufferCloses || []).filter((c) => c.n < g.create.n && L.roles("CLOSE_BUFFER", c.accounts).buffer === buffer).map((c) => c.n));
+  const mine = g.writes.filter((w) => w.n > since && w.n < g.create.n && L.roles("WRITE", w.accounts).buffer === buffer);
+  const space = new Uint8Array(mine.reduce((m, w) => Math.max(m, w.d.offset + w.d.bytes.length), 0));
+  for (const w of mine) space.set(w.d.bytes, w.d.offset);
+  return { buffer, bytes: space, writes: mine.length };
 }
 
 /** The context a sol-pqtlsn session signs at offset 50 of its statement
@@ -139,12 +162,13 @@ export function solContext(domains, { program, genesis, request, submitter, seat
 /** The context check `Commit` made, made again from the ledger: the statement's context against
  *  the hash of the program, the genesis the serving seat's account declares (`genesis`, base58;
  *  null when the seat's account is not readable here), the request's address, the key that signed
- *  the Commit as the request's submitter, and the seat the Commit names. */
-export function contextCheck(g, L, { program, request, genesis }) {
-  const { submitter, seat } = L.roles("COMMIT", g.commit.accounts);
+ *  the Commit as the request's submitter, and the seat the Commit names. `commit` is the current
+ *  attempt's by default. */
+export function contextCheck(g, L, { program, request, genesis }, commit = g.commit) {
+  const { submitter, seat } = L.roles("COMMIT", commit.accounts);
   if (!genesis || !submitter || !seat) return { ok: null, submitter, seat, genesis };
   const want = solContext(L.L.domains, { program: b58decode(program), genesis: b58decode(genesis), request: b58decode(request), submitter: b58decode(submitter), seat: b58decode(seat) });
-  return { ok: eq(want, g.commit.d.statement.context), want, submitter, seat, genesis };
+  return { ok: eq(want, commit.d.statement.context), want, submitter, seat, genesis };
 }
 
 /** The silences a transaction's logs record: every `pqtlsn/silent` event (`sol_log_data`, logged
@@ -165,36 +189,66 @@ export function silentEvents(logs, L) {
 /** Everything the page shows for a request from its ledger: the serving seat's endorsement
  *  checked, and for a released one the commitments checked, the records opened, the HTTP response.
  *  `account` (decoded request, if it still exists) gives `R`, the lock, the commit-by slot, the
- *  statement digest and the instance as the chain stored them; the ledger alone gives them too (the
- *  Commit's data, the buffer's endorsement, the CreateRequest's slot). `seat` (`{ pk, epoch,
+ *  statement digest, the instance and the attempt as the chain stored them; the ledger alone gives
+ *  them too (the Commit's data, the buffer's endorsement, the CreateRequest's slot, the Reopens
+ *  before the Commit). `seat` (`{ pk, epoch,
  *  genesis }` of the serving seat's account) checks the endorsement's signature and the statement's
  *  context. `commitBy` and `releaseEnd` (BigInt slots) are the seat's bound on the commitment and
  *  the last slot its release could land, `RELEASE_WINDOW_SLOTS` after it. */
-export function openFromLedger(g, L, { account = null, program, request, seat = null } = {}) {
-  if (!g.commit) return { stage: "uncommitted" };
-  const statement = g.commit.d.statement;
-  const statementDigest = keccak256(g.commit.d.statementBytes);
-  const context = contextCheck(g, L, { program, request, genesis: seat?.genesis ?? null });
-  const buf = rebuildBuffer(g, L);
-  const respCommit = g.commit.d.resp_commit;
-  const instance = account ? account.head.CREATED_SLOT : g.instance;
+/** What a Commit (`commit`) put on-chain for attempt `attempt` of the request, checked from the
+ *  ledger: its statement and digest, its context, the buffer it took, the serving seat's Jorts
+ *  signature on its endorsement (with `seat`, `{ pk, epoch, genesis }` of that seat's account),
+ *  and the commit-by slot and release end its endorsement set. `instance` is the request's
+ *  creation slot (null when unknown here: the signature is then not checked). */
+function committed(g, L, commit, { program, request, instance, attempt, seat }) {
+  const statement = commit.d.statement;
+  const statementDigest = keccak256(commit.d.statementBytes);
+  const context = contextCheck(g, L, { program, request, genesis: seat?.genesis ?? null }, commit);
+  const buf = rebuildBuffer(g, L, commit);
+  const respCommit = commit.d.resp_commit;
   const commitBy = buf.commitBy;
   const releaseEnd = commitBy + BigInt(L.L.request_consts.RELEASE_WINDOW_SLOTS);
   // The seat's Jorts signature on its endorsement: if it verifies, the seat signed this statement
-  // and these records for this instance of the request, with this lock and commit-by slot, under
-  // the key its account holds now.
+  // and these records for this instance and attempt of the request, with this lock and commit-by
+  // slot, under the key its account holds now.
   let jorts = null;
   const servingSeat = context.seat;
   if (seat?.pk && servingSeat && instance != null) {
     const digest = endorsementDigest(L.L, {
-      program_id: b58decode(program), request: b58decode(request), instance, seat: b58decode(servingSeat),
+      program_id: b58decode(program), request: b58decode(request), instance, attempt, seat: b58decode(servingSeat),
       statement_digest: statementDigest, resp_commit: respCommit, lock: buf.lock, commit_by: commitBy,
     });
     const leaf = verify(seat.pk, digest, buf.sig);
     jorts = { leaf, ok: leaf !== null, digest, epoch: seat.epoch };
   }
-  const commitSlot = g.commit.slot != null ? BigInt(g.commit.slot) : null;
-  const base = { statement, statementDigest, context, buffer: buf, jorts, servingSeat, engine: statement.engine, instance, commitBy, releaseEnd, commitSlot };
+  const commitSlot = commit.slot != null ? BigInt(commit.slot) : null;
+  return { statement, statementDigest, context, buffer: buf, jorts, servingSeat, submitter: context.submitter, engine: statement.engine, instance, attempt, commitBy, releaseEnd, commitSlot };
+}
+
+/** The attempts a Reopen ended (`g.reopened`), each as the ledger says it went: what its Commit put
+ *  on-chain (`committed`), the Reopen's slot and transaction, and whether that Reopen struck the
+ *  serving seat (the program logs `pqtlsn/silent` for the seat it strikes, under the authenticated
+ *  engine only). `seats` maps a seat's address to `{ pk, epoch, genesis }` of its account, for the
+ *  seats readable here. */
+export function reopenedAttempts(g, L, { account = null, program, request, seats = {} } = {}) {
+  const instance = account ? account.head.CREATED_SLOT : g.instance;
+  return g.reopened.map(({ attempt, commit, reopen }) => {
+    const reopenSlot = reopen.slot != null ? BigInt(reopen.slot) : null;
+    if (!commit) return { attempt, reopen, reopenSlot, struck: [] };
+    const seat = L.roles("COMMIT", commit.accounts).seat;
+    const c = committed(g, L, commit, { program, request, instance, attempt, seat: seats[seat] || null });
+    const struck = silentEvents(reopen.logs, L).filter((e) => e.request === request).map((e) => e.seat);
+    return { ...c, commit, reopen, reopenSlot, struck };
+  });
+}
+
+export function openFromLedger(g, L, { account = null, program, request, seat = null } = {}) {
+  if (!g.commit) return { stage: "uncommitted", attempt: account ? account.head.ATTEMPT : g.attempt };
+  const instance = account ? account.head.CREATED_SLOT : g.instance;
+  const attempt = account ? account.head.ATTEMPT : g.attempt;
+  const base = committed(g, L, g.commit, { program, request, instance, attempt, seat });
+  const { statement, statementDigest, buffer: buf, commitBy } = base;
+  const respCommit = g.commit.d.resp_commit;
   if (!g.release) return { stage: "unreleased", ...base };
   const checks = releaseChecks({
     masked: g.release.d.masked,

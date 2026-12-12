@@ -276,6 +276,54 @@ impl TxCommitter {
 /// public endpoint limits a client's request rate.
 pub const TOGETHER: usize = 8;
 
+/// Slots one wave of an upload takes before the next wave goes out: the blockhash read, the
+/// wave's landing and its finalization at the mainnet profile's `finalized` commitment
+/// ([`crate::chain::FINALITY_SLOTS`] after it lands), polled every half second.
+pub const WAVE_SLOTS: u64 = crate::chain::FINALITY_SLOTS + 8;
+
+/// Slots the last wave, the one carrying `Commit`, takes to land: only its landing counts against
+/// the commit-by slot. One [`soltx::RESEND_EVERY`] (8 s) at 400 ms a slot.
+pub const LAND_SLOTS: u64 = 20;
+
+/// The waves the prover's upload of `records_len` bytes of response records goes out in, one after
+/// another: the stages [`upload`] plans for the largest legacy transactions [`TxCommitter`] sends
+/// (bonded, priced, the buffer created first), each stage [`TOGETHER`] transactions at a time.
+#[must_use]
+pub fn upload_waves(records_len: usize) -> u64 {
+    let payer = Keypair::from_seed(&[1; 32]);
+    let statement = [0u8; pqtlsn_wire::statement::SHARED_LEN];
+    let endorsement = [0u8; pqtlsn_sol_wire::release::ENDORSEMENT_LEN];
+    let records = vec![0u8; records_len];
+    let c = Commitment {
+        program: [2; 32],
+        submitter: payer.address(),
+        request: [3; 32],
+        seat: [4; 32],
+        statement: &statement,
+        endorsement: &endorsement,
+        records: &records,
+        pad: [0; 32],
+        salt: [0; 32],
+        bond: Some(Bond { prover_token: [5; 32], escrow: [6; 32], mint: [7; 32] }),
+    };
+    let fits = |ixs: &[Instruction]| {
+        let mut all = ixs.to_vec();
+        all.extend(soltx::compute_budget(soltx::CU_LIMIT, 1));
+        soltx::legacy(&all, &[&payer], &[0; 32]).is_ok()
+    };
+    upload(&c, true, u64::MAX, fits).iter().map(|stage| stage.len().div_ceil(TOGETHER) as u64).sum()
+}
+
+/// Slots the prover's upload of `records_len` bytes of response records needs to land its
+/// `Commit`: every wave but the last landed and finalized ([`WAVE_SLOTS`]), the last landed
+/// ([`LAND_SLOTS`]), and that twice over, the margin under load (each wave sent again once). One
+/// small record goes in two legacy waves (the buffer's creation with the endorsement, then the
+/// records with `Commit`): 120 slots; the largest buffer (66,580 bytes, 11 waves): 840.
+#[must_use]
+pub fn slots_for_upload(records_len: usize) -> u64 {
+    2 * (upload_waves(records_len).saturating_sub(1) * WAVE_SLOTS + LAND_SLOTS)
+}
+
 /// The fewest slots one stage of an upload takes: a stage goes out once every transaction of the
 /// one before it is confirmed, a few slots after it lands. An upload of `n` stages is not started
 /// unless `n` such stages fit before the seat's commit-by slot ([`lands_before`]).
@@ -298,9 +346,9 @@ fn pass_error(e: TxError) -> Pass {
 
 impl TxCommitter {
     /// One pass from what the chain holds now: nothing if the request holds this commitment;
-    /// refused for good if it holds another, is no longer open or is another instance, or if the
-    /// upload cannot land before the seat's commit-by slot (nothing is sent then); else the upload,
-    /// closing first a buffer of another size.
+    /// refused for good if it holds another, is no longer open or is another instance or attempt,
+    /// or if the upload cannot land before the seat's commit-by slot (nothing is sent then); else
+    /// the upload, closing first a buffer of another size or one an earlier attempt took.
     fn pass(&self, s: &Submission<'_>, records: &[u8], e: &Endorsement) -> std::result::Result<(), Pass> {
         let me = self.submitter.address();
         // The slot first: an account read after it that is not committed was not committed then.
@@ -309,6 +357,9 @@ impl TxCommitter {
         let reg = crate::chain::Registration::read(&d).ok_or(Pass::Final(MpcError::Refused("not a request account")))?;
         if reg.instance != e.instance {
             return Err(Pass::Final(MpcError::Refused("the request at the address is another instance than the one endorsed")));
+        }
+        if reg.attempt != e.attempt {
+            return Err(Pass::Final(MpcError::Refused("the request was reopened: the endorsement is for an earlier attempt")));
         }
         if reg.committed() {
             return if reg.submitter == me && holds(&reg, e) { Ok(()) } else { Err(Pass::Final(MpcError::Refused(OTHER_COMMITMENT))) };
@@ -332,9 +383,11 @@ impl TxCommitter {
         };
         let len = rq::BUFFER_HEAD + s.endorsement.len() + records.len();
         let create = match self.chain.account(&c.buffer()).map_err(Pass::Again)? {
-            Some(b) if b.len() == len => false,
-            // An upload of an earlier session of this submitter for the request: closed, then
-            // this one is made.
+            // This upload's own buffer from an earlier pass: still writable (its head is zero).
+            Some(b) if b.len() == len && b.get(..rq::BUFFER_HEAD) == Some(&[0; rq::BUFFER_HEAD][..]) => false,
+            // An upload of an earlier session of this submitter for the request (another size),
+            // or the buffer of an attempt `Reopen` let go (its head names the request, so `Write`
+            // refuses it): closed, then this one is made.
             Some(_) => {
                 self.send(&[vec![c.close_buffer()]])?;
                 return Err(Pass::Again(MpcError::Refused("an earlier buffer was closed")));
@@ -428,6 +481,54 @@ mod tests {
         let mut all = elsewhere.to_vec();
         all.extend(soltx::compute_budget(soltx::CU_LIMIT, 2_000));
         assert_eq!(legacy.signed(&elsewhere, &bh).unwrap().bytes, soltx::legacy(&all, &[&legacy.submitter], &bh).unwrap().bytes);
+    }
+
+    /// Round 3: the window a seat signs grows with the records it endorses. A one-record response
+    /// is two waves and gets 168 slots (the round-2 flat window was 750); the largest buffer is 11
+    /// waves and gets 888. The waves counted are those of the plan the prover's own sender makes
+    /// for records of that size (legacy, priced, bonded, the buffer created first), so a change in
+    /// what the sender puts in a transaction moves the window with it.
+    #[test]
+    fn the_commit_window_is_sized_to_the_upload() {
+        use crate::chain::{commit_window, COMMIT_BASE};
+        let chain = Arc::new(RpcChain::new(crate::chain::Cluster::default(), &["127.0.0.1:1"], crate::chain::Commitment::Finalized).unwrap());
+        let sender = TxCommitter {
+            chain,
+            submitter: Keypair::from_seed(&[7; 32]),
+            v1: false,
+            priority: 5_000,
+            timeout: Duration::from_secs(1),
+            mint: [8; 32],
+        };
+        let statement = [7u8; STATEMENT_LEN];
+        let endorsement = [0xe0u8; pqtlsn_sol_wire::release::ENDORSEMENT_LEN];
+        let mut last = 0;
+        for len in [22, 900, 1_500, 5_000, 20_000, 40_000, rq::MAX_BUFFER as usize] {
+            let records = vec![0x5a; len];
+            let c = Commitment {
+                program: [2; 32],
+                submitter: sender.submitter.address(),
+                request: [3; 32],
+                seat: [4; 32],
+                statement: &statement,
+                endorsement: &endorsement,
+                records: &records,
+                pad: [5; 32],
+                salt: [6; 32],
+                bond: Some(Bond::of(&[2; 32], &sender.submitter.address(), &[3; 32], &[8; 32])),
+            };
+            let plan = upload(&c, true, 2_000_000, |ixs| sender.signed(ixs, &[0; 32]).is_ok());
+            let waves: u64 = plan.iter().map(|s| s.len().div_ceil(TOGETHER) as u64).sum();
+            assert_eq!(upload_waves(len), waves, "{len} bytes");
+            let window = commit_window(len);
+            assert!(window >= last, "{len} bytes: never shorter for more bytes");
+            last = window;
+        }
+        // Legacy: the 908-byte endorsement and the `Commit` never fit one transaction beside the
+        // buffer's creation, so even one small record is two waves.
+        assert_eq!((upload_waves(22), commit_window(22)), (2, COMMIT_BASE + 2 * (WAVE_SLOTS + LAND_SLOTS)));
+        assert_eq!(commit_window(22), 168);
+        assert_eq!((upload_waves(rq::MAX_BUFFER as usize), commit_window(rq::MAX_BUFFER as usize)), (11, 888));
     }
 
     /// The writes of a plan, `(offset, length)`, in order, and whether every transaction fits.

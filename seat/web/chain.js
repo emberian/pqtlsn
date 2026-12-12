@@ -5,7 +5,12 @@
 //    for local testing) creates this tab's seat account with the program: owner = that key, the
 //    Jorts key, the cluster's genesis hash, an expiry slot. A requester then names that seat.
 // 3. "Serve": the page dials the prover (its registration: WebTransport, or wss) and the seat serves one
-//    session. It admits only a request account that is open and lists this seat (key and owner),
+//    session. Given a fragment with relay= (a prover waiting at a relay for this tab now), it dials
+//    once. Given a registration alone (a prover's own endpoint, such as a pool prover's that its
+//    operator publishes), it serves whenever an OPEN request lists this seat (serveLoop): it looks
+//    for one from its own RPC endpoints, dials, and dials again every REDIAL_MS while the prover is
+//    busy with another seat, not yet waiting, or refused the session, until a session released
+//    or "Stop serving". It admits only a request account that is open and lists this seat (key and owner),
 //    for a submitter the request allows, and reads the chain itself from the RPC endpoints entered
 //    here (never from the prover). At the session's end it endorses the statement and the records
 //    with a commit-by slot (one leaf of its Jorts key) and hands the prover the endorsement; it
@@ -23,9 +28,9 @@
 //    released and expires; releases made before still settle to the owner.
 //
 // Query parameters prefill the form: cluster=devnet|mainnet|localnet|custom, rpc= (repeatable; on
-// devnet and mainnet only, whose genesis hash the endpoints must serve), min_seat_fee=, min_seat_fee_checked=,
+// devnet and mainnet only, whose genesis hash the endpoints must serve), min_seat_fee=, min_seat_fee_checked=, min_seat_fee_per_kb=,
 // expiry_slots=, engine= (repeatable), server= (repeatable), signer=throwaway, wallet_chain=; the
-// registration comes from the fragment's #direct= (page.js: it is a secret). Without cluster= or
+// prover's link comes from the fragment (#direct=, #wss=, #relay=; page.js: it is a secret). Without cluster= or
 // rpc= the page is on devnet. A program id never comes from the address: devnet's and mainnet's
 // are built in (and the field is read-only); on localnet or a custom cluster the visitor types the
 // endpoints and the program id and confirms that it is not the project's program before anything
@@ -38,21 +43,21 @@ import { CLUSTERS as NAMED } from "./explorer/clusters.js";
 import { b58encode, hex, unhex } from "./explorer/codec.js";
 import * as sol from "./solana.js";
 import { releaseAndOpen, releaseAlone, RELEASE_PRIORITY_FEE, CU_LIMIT } from "./release.js";
+import { fragmentLink } from "./wss.js";
 
-/** How the tab reaches the prover, as the seat's holder was given it: the prover's registration
- *  (hex), or the fragment a prover wrote for this tab (`#direct=<registration>&relay=<session id and
- *  ticket>`, a relayed seat's: `pqtlsn-sol ask` writes it beside its profile), pasted whole so a tab
- *  that already made its seat serves without reloading (its keys live in this tab's memory only).
- *  `relay` is left out when the text names none, so the page's own fragment still applies. */
+/** How the tab reaches the prover, as the seat's holder was given it: the prover's link, its
+ *  registration's hex or fragment parameters (`direct=<registration>`, `wss=<its wss URL>`, as
+ *  `pqtlsn-sol prover registration` prints them), or the fragment a prover wrote for this tab
+ *  through a relay (the relay's link and `relay=<session id and ticket>`: `pqtlsn-sol ask` writes it
+ *  beside its profile), pasted whole so a tab that already made its seat serves without reloading
+ *  (its keys live in this tab's memory only). The link page.js serves over: {direct?, wss?,
+ *  wssFirst?, relay?} (wss.js `fragmentLink`). */
 export function proverLink(text) {
   const t = text.trim();
   if (!t) throw new Error("the prover's registration is needed");
-  if (/^(?:[0-9a-f]{2})+$/i.test(t)) return { direct: t };
-  const f = new URLSearchParams(t.replace(/^#/, ""));
-  const direct = f.get("direct"), relay = f.get("relay");
-  if (!direct) throw new Error("the prover's registration: its hex, or a fragment naming direct=");
-  for (const k of f.keys()) if (k !== "direct" && k !== "relay") throw new Error(`the prover's fragment names ${k}=, which is not a registration's`);
-  return relay ? { direct, relay } : { direct };
+  if (/^(?:[0-9a-f]{2})+$/i.test(t)) return fragmentLink(new URLSearchParams({ direct: t }));
+  if (!t.includes("=")) throw new Error("the prover's link: its registration's hex, or a fragment naming direct= or wss=");
+  return fragmentLink(new URLSearchParams(t.replace(/^#/, "")));
 }
 
 // The clusters the form offers: the site's (explorer/clusters.js, the ids of
@@ -67,6 +72,88 @@ export const CLUSTERS = {
   localnet: named(NAMED.localnet),
   custom: { label: "another cluster (enter its RPC endpoints and program id)", rpc: [], program: "", genesis: null, wallet: "solana:localnet", airdrop: true },
 };
+
+/** Where a request account holds what the tab looks for work by (explorer/layouts.json
+ *  request_head and request_consts; explorer/test/sources.test.mjs checks): its magic, its state
+ *  (OPEN is 0), its deadline slot (u64 LE), its listed seats (MAX_SEATS addresses, then zeros), the
+ *  engines it allows (`authenticatedOnly`) and the seats struck from it (bit i: SEATS[i]). */
+export const REQUEST = { magic: "PQSLREQD", state: 8, open: 0, deadline: 448, seats: 770, maxSeats: 4, engines: 1078, authenticatedOnly: 1, struck: 1079 };
+
+/** Between dials of a prover's endpoint: its admission takes at most four new connections from one
+ *  address in a minute (crates/pqtlsn-transport/src/admission.rs `new_per_source`). */
+export const REDIAL_MS = 16000;
+/** Dials (and sessions) one press of Serve makes before it stops and says why. */
+export const MAX_DIALS = 40;
+
+const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+/** The first OPEN request of `program` that lists `seat`, has not struck it, allows an engine
+ *  this tab serves (`engines`, the page's engine= values; none: both) and whose deadline is after the
+ *  finalized slot, as `endpoint` holds it at `finalized` (the commitment the seat reads at): its
+ *  address, or null. One the seat would refuse at its hello is not work. `rpc(endpoint, method,
+ *  params)` is solana.js `rpc`. */
+export async function openRequestFor(rpc, endpoint, program, seat, engines = []) {
+  const authenticated = !engines.length || engines.includes("authenticated");
+  const slot = BigInt(await rpc(endpoint, "getSlot", [{ commitment: "finalized" }]));
+  const magic = b58encode(new TextEncoder().encode(REQUEST.magic));
+  for (let i = 0; i < REQUEST.maxSeats; i++) {
+    const filters = [
+      { memcmp: { offset: 0, bytes: magic } },
+      { memcmp: { offset: REQUEST.state, bytes: b58encode(Uint8Array.of(REQUEST.open)) } },
+      { memcmp: { offset: REQUEST.seats + 32 * i, bytes: b58encode(seat) } },
+    ];
+    const span = REQUEST.struck + 1 - REQUEST.deadline;
+    const got = await rpc(endpoint, "getProgramAccounts", [b58encode(program), { commitment: "finalized", encoding: "base64", dataSlice: { offset: REQUEST.deadline, length: span }, filters }]);
+    for (const a of got || []) {
+      const d = b64(a.account.data[0]);
+      if (d.length !== span || new DataView(d.buffer).getBigUint64(0, true) <= slot) continue;
+      if (d[REQUEST.struck - REQUEST.deadline] & (1 << i)) continue;
+      if (d[REQUEST.engines - REQUEST.deadline] === REQUEST.authenticatedOnly && !authenticated) continue;
+      return a.pubkey;
+    }
+  }
+  return null;
+}
+
+/**
+ * Serve until a session released: `once`, one session at once (a relay pairing); otherwise, while
+ * `work()` names an OPEN request listing this seat, `session()` (a dial and a session; it throws
+ * when the dial fails), again after `wait(REDIAL_MS)` when it failed or released nothing, at most
+ * MAX_DIALS times. `say(line, kept)` reports each step (`kept` false for a line that only says it
+ * is still waiting), `stopped()` ends the loop between steps. Resolves to
+ * the last session's report.
+ */
+export async function serveLoop({ once, work, session, wait, say, stopped = () => false, every = REDIAL_MS, dials = MAX_DIALS }) {
+  if (once) return session();
+  let last = { ok: false, error: "no session" };
+  for (let n = 0; n < dials;) {
+    if (stopped()) return { ok: false, error: "stopped", last };
+    let request = null;
+    try {
+      request = await work();
+      if (!request) say(`waiting: no open request lists this seat yet (looking again in ${every / 1000} s)`, false);
+    } catch (e) {
+      say(`reading the chain for a request that lists this seat: ${e.message || e}; again in ${every / 1000} s`, false);
+    }
+    if (!request) {
+      await wait(every);
+      continue;
+    }
+    n++;
+    say(`request ${request} lists this seat: dialing the prover (${n} of at most ${dials})`);
+    try {
+      last = await session();
+    } catch (e) {
+      say(`the prover did not take the link (${e.message || e}): it may not be waiting yet; dialing again in ${every / 1000} s`);
+      await wait(every);
+      continue;
+    }
+    if (last.ok && last.request) return last;
+    say(`${last.ok ? "the session ended without a release" : `the session ended: ${last.error}`} (the prover may be serving another seat); dialing again in ${every / 1000} s`);
+    await wait(every);
+  }
+  return { ok: false, error: `${dials} dials and no session released: press Serve again`, last };
+}
 
 /** The seat account's length and its key record's (explorer/layouts.json seat.len and
  *  seat_consts.KEY_LEN; explorer/test/sources.test.mjs checks): the rent a CreateSeat takes. */
@@ -107,9 +194,10 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     "On this cluster the page knows no program: type the endpoints and the program id yourself, from someone you trust. ",
     el("label", {}, customAck, " I typed this program id myself; it is not the project's, and I trust its deployer with what my key signs to it."));
   box.append(customP);
-  const regIn = field("Prover's registration (hex), or the fragment it wrote for this tab (#direct=…&relay=…); a secret", "registration", direct);
+  const regIn = field("Prover's registration (hex), or the fragment it wrote for this tab (#direct=…&wss=…&relay=…); a secret", "registration", direct);
   const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
   const feeCheckedIn = field("Least seat fee under the response check (the greater of the two applies)", "min-fee-checked", q.get("min_seat_fee_checked") || "0");
+  const feePerKbIn = field("Added to the least seat fee for each started kilobyte of the request's template", "min-fee-per-kb", q.get("min_seat_fee_per_kb") || "0");
   const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "216000", "about a day at 400 ms slots");
   const signerSel = el("select", { id: "signer" });
   box.append(el("label", { htmlFor: "signer" }, "Signs the seat's transactions", signerSel));
@@ -356,6 +444,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
       `owner=${b58encode(state.signer.publicKey)}`,
       `min_seat_fee=${Number(feeIn.value) || 0}`,
       `min_seat_fee_checked=${Number(feeCheckedIn.value) || 0}`,
+      `min_seat_fee_per_kb=${Number(feePerKbIn.value) || 0}`,
       ...q.getAll("engine").map((e) => `engine=${e}`),
       ...q.getAll("server").map((s) => `server=${s}`),
     ].join("\n");
@@ -365,7 +454,15 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     // page's storage before the endorsement leaves: a tab closed before its release lands owes it
     // until the page is opened again.
     status("serving: waiting for the prover's session (keep this tab open until its release lands, or reopen the page within the release window)");
-    const report = await seat.serve({ args, onRelease, journal: hex(state.seatAddress), ...link });
+    state.stopped = false;
+    const report = await serveLoop({
+      once: !!link.relay,
+      work: () => openRequestFor(sol.rpc, url(endpoints()[0]), program(), state.seatAddress, q.getAll("engine")),
+      session: () => seat.serve({ args, onRelease, journal: hex(state.seatAddress), link }),
+      wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+      say: (s, kept = true) => { status(`serving: ${s}`); if (kept) note(s); },
+      stopped: () => state.stopped,
+    });
     state.report = report;
     $("report").textContent = JSON.stringify(report, null, 2);
     status(report.ok ? (report.signed ? `released for request ${report.request}` : "session ended, nothing released") : "failed: " + report.error);
@@ -385,6 +482,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
   airdropBtn = btn("Airdrop 2 SOL (test validators only)", airdrop);
   btn("Create seat", createSeat);
   btn("Serve", serve);
+  btn("Stop serving", async () => { state.stopped = true; });
   btn("Release earlier sessions", recoverEarlier);
   btn("Close seat", closeSeat);
   await fillCluster();

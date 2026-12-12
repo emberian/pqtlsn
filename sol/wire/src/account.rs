@@ -1,8 +1,8 @@
 //! The sol-pqtlsn program's accounts as other parties read them: fixed offsets, integers
 //! little-endian, every account opening with an 8-byte magic. Only the fields a seat, a prover or a
 //! consumer program needs are laid out here; the request account's opening state (past
-//! [`request::HEAD_LEN`]) is the program's own, except the template's bytes at its end
-//! ([`request::template_bytes`]).
+//! [`request::HEAD_LEN`]) is the program's own. A pool request's template is in its own buffer
+//! account ([`request::request_template`]).
 //!
 //! Every account is a PDA of the program (`seeds` below plus a trailing bump byte), so a reader
 //! that checks the owner and the address knows the bytes came from the program.
@@ -35,9 +35,10 @@ pub mod event {
     pub const REGISTER: u8 = 1;
     pub const ROTATE: u8 = 2;
     pub const EXPIRE: u8 = 3;
-    /// `Settle` of a request committed under the authenticated engine and never released by its
-    /// release end ([`super::request::EXPIRED_SEAT_SILENT`]) logs `[SILENT_TAG, request (32), seat
-    /// (32)]`, the serving seat whose silence it was.
+    /// A request committed under the authenticated engine and never released by its release end
+    /// logs `[SILENT_TAG, request (32), seat (32)]`, the serving seat whose silence it was: at
+    /// `Reopen`, which strikes the seat from the request ([`super::request::STRUCK`]), or at the
+    /// `Settle` that expires it ([`super::request::EXPIRED_SEAT_SILENT`]).
     pub const SILENT_TAG: &[u8] = b"pqtlsn/silent";
 }
 
@@ -214,10 +215,11 @@ pub mod seat {
     }
 }
 
-/// A request. A seat reads [`request::STATE`], [`request::SEATS`], [`request::MODE`],
-/// [`request::PROVER`], [`request::TEMPLATE`] and the policy before it serves a session, and
-/// [`request::SEAT`], [`request::STATEMENT_DIGEST`] and [`request::COMMIT_SLOT`] before it releases;
-/// a pool prover reads the terms and the template's bytes ([`request::template_bytes`]); a consumer
+/// A request. A seat reads [`request::STATE`], [`request::SEATS`], [`request::STRUCK`],
+/// [`request::MODE`], [`request::PROVER`], [`request::TEMPLATE`] and the policy
+/// ([`request::ENGINES`] included) before it serves a session, and [`request::SEAT`],
+/// [`request::STATEMENT_DIGEST`] and [`request::COMMIT_SLOT`] before it releases; a pool prover
+/// reads the terms and the template from its buffer ([`request::request_template`]); a consumer
 /// reads [`request::STATE`] and the result.
 ///
 /// The escrow holds [`request::PROVER_FEE`] plus [`request::SEAT_FEE`], and the builders' share of
@@ -230,6 +232,7 @@ pub mod request {
     pub const MAGIC: [u8; 8] = *b"PQSLREQD";
 
     /// Mode B: any prover may commit the request ([`PROVER`] zero), or only the one it names.
+    /// Its template is public, in its template buffer ([`request_template`]).
     /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
     /// it choose the body of the question.
     pub const MODE_POOL: u8 = 0;
@@ -237,15 +240,20 @@ pub mod request {
     pub const MODE_SELF: u8 = 1;
 
     /// Created, waiting for a commitment. Nothing reserves it: any prover the request allows runs
-    /// a session with one of its seats, and the first whole commitment the program takes
-    /// (`Commit`) is the request's only one. (Value 1, a request claimed but not yet committed, is
-    /// retired.)
+    /// a session with one of its seats not struck ([`STRUCK`]), and the first whole commitment the
+    /// program takes (`Commit`) is this attempt's ([`ATTEMPT`]) only one. (Value 1, a request
+    /// claimed but not yet committed, is retired.)
     pub const OPEN: u8 = 0;
     /// Committed, by one instruction: the statement with the serving seat's endorsement
     /// ([`crate::release::Endorsement`]), the response commitment `R = Keccak-256(records)`, the
     /// record count and the prover's pad are on-chain, the buffer can no longer change, and a
-    /// bonded request holds the prover's bond. None of it changes afterwards: the seat posts its
-    /// release (its masked secret and the token that opens [`RELEASE_LOCK`]).
+    /// bonded request holds the prover's bond. None of it changes while the seat may release (its
+    /// masked secret and the token that opens [`RELEASE_LOCK`]), until [`release_end`]. Unreleased
+    /// then, and before the deadline, anyone reopens it (`Reopen`): the bond goes back to the
+    /// prover, every committed field is zeroed, [`ATTEMPT`] counts one more and the request is
+    /// [`OPEN`] again; under the authenticated engine the silence was the serving seat's, which is
+    /// logged (`pqtlsn/silent`) and struck from the request ([`STRUCK`]). At or past the deadline
+    /// `Settle` expires it instead, so at any slot exactly one of the two can act.
     pub const COMMITTED: u8 = 2;
     /// The seat's masked secret, xor the pad, is the traffic secret the statement commits to;
     /// anyone opens the sealed buffer (`Open`), from record 0. Settled unopened after
@@ -273,13 +281,16 @@ pub mod request {
     /// No outcome in time. Which one is in [`RESULT_CODE`]; every one returns both fees to the
     /// requester and the bond to the prover:
     /// * [`EXPIRED_UNCOMMITTED`]: the deadline passed with no commitment.
-    /// * [`EXPIRED_SEAT_SILENT`]: committed under the authenticated engine, and no release by
-    ///   [`release_end`]. The seat signed the statement and nothing more was needed from the
-    ///   prover, so the silence is the seat's: it is logged against it (`pqtlsn/silent`).
-    /// * [`EXPIRED_UNRELEASED`]: committed under the asymmetric engine, and no release by
-    ///   [`release_end`]. There the seat endorses before the prover's proof of its garbling, and
-    ///   releases only if the proof verifies: the chain cannot tell a silent seat from a prover
-    ///   whose proof failed, and logs nobody.
+    ///   So does a request whose listed seats are all struck ([`STRUCK`]), at once: nothing can
+    ///   commit it.
+    /// * [`EXPIRED_SEAT_SILENT`]: committed under the authenticated engine, no release by
+    ///   [`release_end`], and the deadline passed (before it, `Reopen` acts). The seat signed the
+    ///   statement and nothing more was needed from the prover, so the silence is the seat's: it
+    ///   is logged against it (`pqtlsn/silent`).
+    /// * [`EXPIRED_UNRELEASED`]: committed under the asymmetric engine, no release by
+    ///   [`release_end`], and the deadline passed. There the seat endorses before the prover's
+    ///   proof of its garbling, and releases only if the proof verifies: the chain cannot tell a
+    ///   silent seat from a prover whose proof failed, and logs nobody.
     pub const EXPIRED: u8 = 7;
     /// Under [`CHECK_TAGS`]: the committed records hold one the submitter's own commit rule refuses,
     /// read on-chain under the released secret: a record failing its tag, a padded record (its last
@@ -340,8 +351,10 @@ pub mod request {
     /// locked). Eligible, not settled: `Settle` and the closes are transactions someone sends, and
     /// nobody is paid to send them (`docs/DESIGN.md` says who is expected to).
     pub const MAX_DEADLINE_SLOTS: u64 = 365 * 216_000;
-    /// Longest template ([`TEMPLATE_LEN`]) a request stores.
-    pub const MAX_TEMPLATE: usize = 4096;
+    /// Longest template ([`TEMPLATE_LEN`]) a pool request's template buffer holds: the
+    /// encoding (`u32 len || text || u32 count`, no private ranges) of one joint request record,
+    /// [`pqtlsn_wire::records::MAX_REQUEST_RECORD`] bytes of text.
+    pub const MAX_TEMPLATE: usize = pqtlsn_wire::records::MAX_REQUEST_RECORD + 8;
     /// Longest server name ([`pqtlsn_wire::digest::server_id`]).
     pub const MAX_SERVER_NAME: usize = 255;
 
@@ -384,11 +397,12 @@ pub mod request {
     pub const SPKI_SHA256: usize = 88; // 32
     /// [`pqtlsn_wire::digest::server_id`] of the name and key the requester gave, computed by the program.
     pub const SERVER_ID: usize = 120; // 32
-    /// [`pqtlsn_wire::digest::template_digest`] of the request template the statement must carry; the
-    /// program computed it from [`template_bytes`] when the request stores them.
+    /// [`pqtlsn_wire::digest::template_digest`] of the request template the statement must carry. In
+    /// [`MODE_POOL`] `CreateRequest` checked it against the template buffer's bytes
+    /// ([`request_template`]); in [`MODE_SELF`] the requester keeps its template to itself.
     pub const TEMPLATE: usize = 152; // 32
-    /// The key that committed: zero until `Commit`. The statement's context names it
-    /// ([`crate::context`]), so only it could commit that statement.
+    /// The key that committed: zero until `Commit` (and again after `Reopen`). The statement's
+    /// context names it ([`crate::context`]), so only it could commit that statement.
     pub const SUBMITTER: usize = 184; // 32
     /// Keccak-256 of the statement's 355 bytes ([`pqtlsn_wire::statement::Statement::digest`]), set
     /// at commit: what the seat's endorsement names ([`crate::release::Endorsement::statement_digest`]).
@@ -397,7 +411,8 @@ pub mod request {
     pub const RESP_COMMIT: usize = 248; // 32
     pub const SATS_COMMIT: usize = 280; // 32
     pub const SID: usize = 312; // 32
-    /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there.
+    /// Who paid the rent of the request and its escrow: `CloseRequest` returns it there, and a pool
+    /// request's template buffer's with it.
     pub const PAYER: usize = 344; // 32
     /// The prover's pad on the released secret, set at `Commit` once it opens the statement's pad
     /// commitment: the secret is the seat's released masked secret xor this. It is public only
@@ -413,6 +428,7 @@ pub mod request {
     /// The slot of `CreateRequest`: which instance of the request at this address an endorsement
     /// is for ([`crate::release::Endorsement::instance`]). A request closed and created again at
     /// the same address has a later one, so an endorsement of the first never commits the second.
+    /// ([`ATTEMPT`] does the same for the attempts of one instance.)
     pub const CREATED_SLOT: usize = 440; // u64
     /// A commitment lands strictly before this slot.
     pub const DEADLINE_SLOT: usize = 448; // u64
@@ -448,12 +464,12 @@ pub mod request {
     /// [`RESULT_ROW_LEN`] bytes, a row's code at 0 (u32), its kind at 4, its length at 5, its
     /// value at 8.
     pub const RESULTS: usize = 532; // u32
-    /// Length of the template's bytes, stored at the account's end ([`template_bytes`]); 0 when
-    /// only the digest is stored ([`MODE_SELF`] may keep its template to itself).
+    /// Length of the template in the template buffer ([`request_template`]), 1 to
+    /// [`MAX_TEMPLATE`] in [`MODE_POOL`]; 0 in [`MODE_SELF`], which stores none.
     pub const TEMPLATE_LEN: usize = 536; // u16
     pub const URL_LEN: usize = 538; // u16
     /// The request's POLICY, fixed at creation and returned by [`super::answer`]: how the request
-    /// is sent ([`REQUEST_SHAPE`]), with [`MODE`], [`CHECK`] and [`PROVER_PAY`]. Which policies
+    /// is sent ([`REQUEST_SHAPE`]), with [`MODE`], [`CHECK`], [`PROVER_PAY`] and [`ENGINES`]. Which policies
     /// exist, and which sessions serve each, is one table ([`crate::policy`]: `request` at
     /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
     /// statement's context names the request account ([`crate::context`]), so it is bound to this
@@ -511,13 +527,31 @@ pub mod request {
     pub const MAX_SEATS: usize = 4;
     pub const URL: usize = 898; // up to MAX_URL
     pub const MAX_URL: usize = 180;
-    // Bytes 1078 and 1079 are zero.
+    /// The engines whose sessions may commit the request, part of its policy, fixed at creation:
+    /// [`ENGINES_ANY`] or [`ENGINES_AUTHENTICATED_ONLY`] ([`crate::policy::Engines`]). A seat
+    /// refuses a session under another at its hello; `Commit` refuses its statement. Which engine
+    /// the committed session ran is [`ENGINE`].
+    pub const ENGINES: usize = 1078; // u8
+    /// [`ENGINES`]: a session of either engine.
+    pub const ENGINES_ANY: u8 = 0;
+    /// [`ENGINES`]: only the authenticated engine, under which a release missing after the
+    /// commitment is the seat's alone.
+    pub const ENGINES_AUTHENTICATED_ONLY: u8 = 1;
+    /// Bit `i` set: [`SEATS`]`[i]` is struck from the request. `Reopen` sets the serving seat's bit
+    /// when its silence ended an attempt under the authenticated engine; `Commit` refuses a struck
+    /// seat, and a request whose seats are all struck expires at the next `Settle`.
+    pub const STRUCK: usize = 1079; // u8
     /// The serving seat's commit-by slot, as its endorsement signed it, set at `Commit` (which
     /// lands strictly before it): [`release_end`] runs from it.
     pub const COMMIT_BY: usize = 1080; // u64
+    /// Which attempt the request is open for or committed in: 0 at creation, one more at each
+    /// `Reopen`. An endorsement names it ([`crate::release::Endorsement::attempt`]), so a session
+    /// of one attempt never commits a later one.
+    pub const ATTEMPT: usize = 1088; // u32
+                                     // Bytes 1092 to 1095 are zero.
     /// The head is a multiple of 8 bytes, so the tail's opening state (`Extractor`) is 8-byte
     /// aligned in account data.
-    pub const HEAD_LEN: usize = 1088;
+    pub const HEAD_LEN: usize = 1096;
 
     /// The seats a request account lists ([`SEATS`]); `None` unless `data` is a request account's
     /// with 1 to [`MAX_SEATS`] of them.
@@ -534,6 +568,20 @@ pub mod request {
     #[must_use]
     pub fn lists(data: &[u8], seat: &[u8; 32]) -> bool {
         seats(data).is_some_and(|s| s.contains(seat))
+    }
+
+    /// Whether the listed seat `seat` is struck from the request account `data` ([`STRUCK`]);
+    /// false for a seat it does not list.
+    #[must_use]
+    pub fn struck(data: &[u8], seat: &[u8; 32]) -> bool {
+        seats(data).and_then(|s| s.iter().position(|x| x == seat)).is_some_and(|i| data[STRUCK] & (1 << i) != 0)
+    }
+
+    /// Whether every seat the request account `data` lists is struck ([`STRUCK`]): nothing can
+    /// commit it any more.
+    #[must_use]
+    pub fn all_struck(data: &[u8]) -> bool {
+        seats(data).is_some_and(|s| s.iter().enumerate().all(|(i, _)| data[STRUCK] & (1 << i) != 0))
     }
 
     /// Whether `submitter` may commit the request account `data`: the requester in
@@ -642,23 +690,59 @@ pub mod request {
     /// only by its length (`split` 5 or 6: [`pqtlsn_wire::table::Split::ProverTail`] and its ask).
     pub const SHAPE_PROVER_TAIL: u8 = 2;
 
-    /// The buffer's head: zero while its maker writes it, the request it belongs to once `Commit`
-    /// took it (it never changes afterwards).
+    /// The head of a buffer (a response buffer or a template buffer): zero while its maker writes
+    /// it, the request it belongs to once `Commit` (or for a template buffer, `CreateRequest`) took
+    /// it. It never changes afterwards, and `Write` refuses a buffer whose head is set.
     pub const BUFFER_HEAD: usize = 32;
     /// Where the buffer's records begin: after the head and the seat's endorsement.
     pub const BUFFER_RECORDS: usize = BUFFER_HEAD + crate::release::ENDORSEMENT_LEN;
 
-    /// The seed of a request's buffer under its submitter: the request address's first 16 bytes
-    /// as lowercase hex (32 ASCII bytes, the most a seed may have).
+    /// The seed of a request's response buffer under its submitter: the request address's first
+    /// 16 bytes as lowercase hex (32 ASCII bytes, the most a seed may have).
     #[must_use]
     pub fn buffer_seed(request: &[u8; 32]) -> [u8; 32] {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut s = [0u8; 32];
-        for (i, b) in request[..16].iter().enumerate() {
-            s[2 * i] = HEX[usize::from(b >> 4)];
-            s[2 * i + 1] = HEX[usize::from(b & 15)];
-        }
+        hex_into(&mut s, request);
         s
+    }
+
+    /// The seed of a pool request's template buffer under its requester: `t`, then the request
+    /// address's first 31 hex digits (lowercase). No buffer seed starts with `t`, so a template
+    /// buffer is never a response buffer.
+    #[must_use]
+    pub fn template_seed(request: &[u8; 32]) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        s[0] = b't';
+        hex_into(&mut s[1..], request);
+        s
+    }
+
+    /// Lowercase hex of `bytes`' leading nibbles into every byte of `out`.
+    fn hex_into(out: &mut [u8], bytes: &[u8; 32]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (i, o) in out.iter_mut().enumerate() {
+            let b = bytes[i / 2];
+            *o = HEX[usize::from(if i % 2 == 0 { b >> 4 } else { b & 15 })];
+        }
+    }
+
+    /// A pool request's template from its template buffer: the account at
+    /// `create_with_seed(requester, template_seed(request), program)`, the requester's upload of
+    /// `head (32) || template`, whose head `CreateRequest` set to the request and whose bytes it
+    /// checked against [`TEMPLATE`]. `buffer` is that account's data, `request` the request's
+    /// address and `data` its account's. `None` unless the head names `request`, the length is
+    /// [`TEMPLATE_LEN`] and [`pqtlsn_wire::digest::template_digest`] of the bytes is [`TEMPLATE`].
+    #[must_use]
+    pub fn request_template<'b, H: pqtlsn_wire::Keccak>(h: &H, request: &[u8; 32], data: &[u8], buffer: &'b [u8]) -> Option<&'b [u8]> {
+        if !is_request(data) {
+            return None;
+        }
+        let n = usize::from(u16::from_le_bytes(data.get(TEMPLATE_LEN..TEMPLATE_LEN + 2)?.try_into().ok()?));
+        if !(1..=MAX_TEMPLATE).contains(&n) || buffer.len() != BUFFER_HEAD + n || buffer[..BUFFER_HEAD] != *request {
+            return None;
+        }
+        let t = &buffer[BUFFER_HEAD..];
+        (pqtlsn_wire::digest::template_digest(h, t) == data[TEMPLATE..TEMPLATE + 32]).then_some(t)
     }
     /// The queries the request was created with (`pqtlsn_sol_extract::Query` bytes, [`QUERY_SIZE`]
     /// each, [`QUERY_STRIDE`] apart), right after the head: a consumer compares them with the
@@ -668,20 +752,6 @@ pub mod request {
     pub const QUERY_STRIDE: usize = 196;
     pub const MAX_QUERIES: usize = 8;
     pub const RESULT_ROW_LEN: usize = 136;
-
-    /// The template's bytes ([`TEMPLATE_LEN`] of them, the account's last bytes; empty when only
-    /// the digest is stored); `None` for a malformed account.
-    #[must_use]
-    pub fn template_bytes(data: &[u8]) -> Option<&[u8]> {
-        if !is_request(data) {
-            return None;
-        }
-        let n = usize::from(u16::from_le_bytes(data.get(TEMPLATE_LEN..TEMPLATE_LEN + 2)?.try_into().ok()?));
-        if n > MAX_TEMPLATE || data.len() < HEAD_LEN + n {
-            return None;
-        }
-        data.get(data.len() - n..)
-    }
 }
 
 /// What `Settle` pays out of a request's escrow, by recipient (`sol/program/src/process.rs`
@@ -712,7 +782,7 @@ impl Payout {
 
 /// [`Payout`] of the request account `data`, not yet settled, when it settles in `state`: its state
 /// then, [`request::EXPIRED`] for one that expires at that `Settle` (an [`request::OPEN`] one past
-/// its deadline, a [`request::COMMITTED`] one past its release end). `None` unless `data` is an
+/// its deadline, a [`request::COMMITTED`] one past its release end and its deadline). `None` unless `data` is an
 /// unsettled request account, or for amounts that overflow (`CreateRequest` refuses those).
 ///
 /// | outcome | prover fee | seat fee | prover's bond |
@@ -962,6 +1032,61 @@ mod tests {
         let want: [u8; 32] = core::array::from_fn(|i| b"0123456789abcdef"[usize::from(if i % 2 == 0 { req[i / 2] >> 4 } else { req[i / 2] & 15 })]);
         assert_eq!(super::request::buffer_seed(&req), want);
         assert_eq!(&super::request::buffer_seed(&[0xab; 32])[..4], b"abab");
+        // A template seed is `t` and the first 31 of those digits: never a buffer seed.
+        let t = super::request::template_seed(&req);
+        assert_eq!((t[0], &t[1..]), (b't', &want[..31]));
+    }
+
+    /// A template buffer gives its template only with its head naming the request, its length the
+    /// request's, and its bytes hashing to the request's template digest.
+    #[test]
+    fn a_template_buffer_opens_only_to_its_request_and_digest() {
+        use super::request::*;
+        use crate::test_hash::H;
+        let (addr, tpl) = ([5u8; 32], b"\0\0\0\x12GET / HTTP/1.1\r\n\r\n\0\0\0\0");
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        d[TEMPLATE_LEN..TEMPLATE_LEN + 2].copy_from_slice(&(tpl.len() as u16).to_le_bytes());
+        d[TEMPLATE..TEMPLATE + 32].copy_from_slice(&pqtlsn_wire::digest::template_digest(&H, tpl));
+        let mut b = [addr.as_slice(), tpl].concat();
+        assert_eq!(request_template(&H, &addr, &d, &b), Some(&tpl[..]));
+        assert_eq!(request_template(&H, &[6; 32], &d, &b), None, "another request's buffer");
+        assert_eq!(request_template(&H, &addr, &d, &b[..b.len() - 1]), None, "short");
+        b.push(0);
+        assert_eq!(request_template(&H, &addr, &d, &b), None, "long");
+        b.pop();
+        b[BUFFER_HEAD] ^= 1;
+        assert_eq!(request_template(&H, &addr, &d, &b), None, "other bytes");
+        b[BUFFER_HEAD] ^= 1;
+        b[..32].fill(0);
+        assert_eq!(request_template(&H, &addr, &d, &b), None, "a head not yet set");
+        d[TEMPLATE_LEN..TEMPLATE_LEN + 2].fill(0);
+        assert_eq!(request_template(&H, &addr, &d, &[0u8; 32]), None, "a self request stores none");
+        const { assert!(MAX_TEMPLATE == (1 << 14) - 1 + 8 && MAX_TEMPLATE <= u16::MAX as usize) };
+    }
+
+    /// Struck seats by position, and a request whose seats are all struck.
+    #[test]
+    fn struck_seats_read_by_their_position_in_the_list() {
+        use super::request::*;
+        let mut d = [0u8; HEAD_LEN];
+        d[..8].copy_from_slice(&MAGIC);
+        d[N_SEATS] = 2;
+        d[SEATS..SEATS + 32].copy_from_slice(&[7; 32]);
+        d[SEATS + 32..SEATS + 64].copy_from_slice(&[8; 32]);
+        assert!(!struck(&d, &[7; 32]) && !all_struck(&d));
+        d[STRUCK] = 0b10;
+        assert!(!struck(&d, &[7; 32]) && struck(&d, &[8; 32]) && !struck(&d, &[9; 32]) && !all_struck(&d));
+        d[STRUCK] = 0b11;
+        assert!(all_struck(&d));
+        d[N_SEATS] = 3;
+        d[SEATS + 64..SEATS + 96].copy_from_slice(&[9; 32]);
+        assert!(!all_struck(&d), "a third seat, not struck");
+        const {
+            assert!(
+                URL + MAX_URL == ENGINES && ENGINES + 1 == STRUCK && STRUCK + 1 == COMMIT_BY && COMMIT_BY + 8 == ATTEMPT && ATTEMPT + 4 <= HEAD_LEN
+            )
+        };
     }
 
     /// An account in `state` whose first failing query is 1 with `code` and the server's `date`.
@@ -1057,7 +1182,7 @@ mod tests {
         // Which check bytes exist is the table's (`crate::policy::request`).
         use crate::policy::{request, Request};
         for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
-            assert_eq!(Request::of(MODE_SELF, SHAPE_JOINT, c, PAY_ON_ANSWER).map(|r| request(&r)), verdict, "check {c}");
+            assert_eq!(Request::of(MODE_SELF, SHAPE_JOINT, c, PAY_ON_ANSWER, ENGINES_ANY).map(|r| request(&r)), verdict, "check {c}");
         }
         // A new state, after every state a reader knew.
         const { assert!(FAULTED > EXPIRED) };

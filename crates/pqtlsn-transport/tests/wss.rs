@@ -1,23 +1,24 @@
 //! The `wss://` listener on a bare IP carries link bytes intact, swaps its certificate
 //! while running, answers the ACME tls-alpn-01 challenge on the same port, and holds the
-//! admission bounds.
+//! admission bounds; behind a proxy on loopback, it speaks plain WebSocket and counts the
+//! source the proxy reports.
 
 mod wsscommon;
 
 use pqtlsn_mpc::net::Link;
 use pqtlsn_transport::admission::{Admission, Bounds};
-use pqtlsn_transport::wss::{Origins, WssConfig, WssListener, ACME_TLS_ALPN};
+use pqtlsn_transport::wss::{Origins, Tls, WssConfig, WssListener, ACME_TLS_ALPN};
 use std::time::{Duration, Instant};
-use wsscommon::{client_config, dial, dial_from, dial_path, pki, tls, TICKET};
+use wsscommon::{client_config, dial, dial_from, dial_path, dial_plain, pki, proxy, tls, TICKET};
 
 fn listener(p: &wsscommon::Pki, bounds: Bounds) -> WssListener {
     WssListener::bind(WssConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
-        chain: p.leaf.0.clone(),
-        key: p.leaf.1.clone(),
+        tls: pqtlsn_transport::wss::Tls::Here { chain: p.leaf.0.clone(), key: p.leaf.1.clone() },
         admission: Admission::new(bounds),
         origins: Origins::Only(vec!["https://seat.example".into()]),
         ticket: TICKET,
+        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
     })
     .unwrap()
 }
@@ -60,7 +61,7 @@ fn wss_link_carries_megabytes_both_ways_and_closes() {
         for c in d2.chunks(100_003) {
             a.link.send(c).unwrap();
         }
-        assert_eq!(read_exact(a.link.as_mut(), u2.len()), u2);
+        assert_eq!(read_exact(&mut a.link, u2.len()), u2);
         drop(a);
         l
     });
@@ -156,11 +157,11 @@ fn only_allowed_origins_open_a_link() {
     assert!(l.accept(Duration::from_secs(5)).is_some(), "the seat's page opens a link");
     let any = WssListener::bind(WssConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
-        chain: p.leaf.0.clone(),
-        key: p.leaf.1.clone(),
+        tls: pqtlsn_transport::wss::Tls::Here { chain: p.leaf.0.clone(), key: p.leaf.1.clone() },
         admission: Admission::new(bounds),
         origins: Origins::Any,
         ticket: TICKET,
+        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
     })
     .unwrap();
     let _d = dial(any.local_addr(), &p.root).unwrap();
@@ -260,4 +261,109 @@ fn a_trickled_handshake_is_closed_at_the_handshake_timeout() {
     (&tcp).write_all(&[0x16, 0x03, 0x01, 0x40, 0x00, 0x01]).unwrap();
     let closed = trickle(|b| (&tcp).write_all(&[b]), || still_open((&tcp).read(&mut [0u8; 1])), start, within);
     assert!(closed.is_some_and(|t| t < timeout + Duration::from_secs(1)), "ClientHello trickle: closed after {closed:?}");
+}
+
+/// A plain listener behind a proxy, counting the client address the proxy reports in `header`.
+fn proxied(header: Option<&str>, bounds: Bounds) -> WssListener {
+    WssListener::bind(WssConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        tls: Tls::Proxy { client_header: header.map(str::to_string) },
+        admission: Admission::new(bounds),
+        origins: Origins::Only(vec!["https://seat.example".into()]),
+        ticket: TICKET,
+        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
+    })
+    .unwrap()
+}
+
+fn ticket_path() -> String {
+    pqtlsn_transport::wt::path(&TICKET)
+}
+
+/// A plain listener binds loopback only (its proxy is on this host, and the ticket must not
+/// cross a network in the clear), and holds no certificate to swap.
+#[test]
+fn a_plain_listener_binds_loopback_only() {
+    let cfg = |bind: &str| WssConfig {
+        bind: bind.parse().unwrap(),
+        tls: Tls::Proxy { client_header: None },
+        admission: Admission::new(Bounds::default()),
+        origins: Origins::Any,
+        ticket: TICKET,
+        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
+    };
+    for public in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+        assert!(WssListener::bind(cfg(public)).is_err(), "{public}");
+    }
+    let l = WssListener::bind(cfg("[::1]:0")).or_else(|_| WssListener::bind(cfg("127.0.0.1:0"))).unwrap();
+    let p = pki("127.0.0.1");
+    assert!(l.set_certificate(p.leaf.0.clone(), p.leaf.1.clone()).is_err());
+}
+
+/// Behind a proxy that reports each browser's address, a link carries bytes both ways and its
+/// peer is the reported address; the per-source bound applies to that address (a second link
+/// from the same browser is refused, one from another browser opens), not to the proxy's
+/// loopback address that every connection comes from.
+#[test]
+fn behind_a_proxy_the_reported_address_is_the_source() {
+    let l = proxied(Some("X-Forwarded-For"), Bounds::default());
+    let a = proxy(l.local_addr(), Some("x-forwarded-for"), "203.0.113.1");
+    let b = proxy(l.local_addr(), Some("x-forwarded-for"), "2001:db8:5::9");
+    let mut c1 = dial_plain(a, SEAT, &ticket_path(), &[]).unwrap();
+    let mut l1 = l.accept(Duration::from_secs(5)).expect("a link");
+    assert_eq!(l1.peer.ip().to_string(), "203.0.113.1");
+    let up = pattern(300_000, 3);
+    c1.send(&up).unwrap();
+    assert_eq!(read_exact(&mut l1.link, up.len()), up);
+    l1.link.send(b"down").unwrap();
+    assert_eq!(read_exact(&mut c1, 4), b"down");
+    assert!(dial_plain(a, SEAT, &ticket_path(), &[]).is_err(), "the same browser again: its one slot is taken");
+    assert!(l.accept(Duration::from_millis(300)).is_none());
+    let _c2 = dial_plain(b, SEAT, &ticket_path(), &[]).unwrap();
+    assert_eq!(l.accept(Duration::from_secs(5)).expect("another browser's link").peer.ip().to_string(), "2001:db8:5::9");
+}
+
+/// A browser that sends its own `X-Forwarded-For` does not choose its source: the listener takes
+/// the element the proxy appended. A missing or malformed report is refused, and a listener with
+/// no client header counts every connection as the proxy's, one source.
+#[test]
+fn a_reported_address_is_the_proxys_not_the_browsers() {
+    let l = proxied(Some("x-forwarded-for"), Bounds::default());
+    let a = proxy(l.local_addr(), Some("x-forwarded-for"), "203.0.113.1");
+    let _c1 = dial_plain(a, SEAT, &ticket_path(), &[("x-forwarded-for", "198.51.100.9")]).unwrap();
+    assert_eq!(l.accept(Duration::from_secs(5)).expect("a link").peer.ip().to_string(), "203.0.113.1");
+    for spoof in ["198.51.100.10", "198.51.100.11, 198.51.100.12"] {
+        assert!(dial_plain(a, SEAT, &ticket_path(), &[("x-forwarded-for", spoof)]).is_err(), "{spoof}: still 203.0.113.1");
+    }
+    // A proxy that reports nothing, or something that is no address.
+    let silent = proxy(l.local_addr(), None, "203.0.113.2");
+    assert!(dial_plain(silent, SEAT, &ticket_path(), &[]).is_err());
+    let garbled = proxy(l.local_addr(), Some("x-forwarded-for"), "unknown");
+    assert!(dial_plain(garbled, SEAT, &ticket_path(), &[]).is_err());
+    assert!(l.accept(Duration::from_millis(300)).is_none(), "none of these reached the prover");
+    // No client header: the proxy is the one source.
+    let one = proxied(None, Bounds::default());
+    let p = proxy(one.local_addr(), Some("x-forwarded-for"), "203.0.113.3");
+    let q = proxy(one.local_addr(), Some("x-forwarded-for"), "203.0.113.4");
+    let _d1 = dial_plain(p, SEAT, &ticket_path(), &[]).unwrap();
+    assert!(one.accept(Duration::from_secs(5)).expect("a link").peer.ip().is_loopback());
+    assert!(dial_plain(q, SEAT, &ticket_path(), &[]).is_err(), "every browser shares the proxy's one slot");
+}
+
+/// The source is attributed after the ticket and origin checks: dialers without the ticket, or
+/// from another page, spend none of a source's rate, so the seat behind the same address still
+/// gets its link.
+#[test]
+fn behind_a_proxy_refused_requests_spend_no_source_rate() {
+    let l = proxied(Some("x-forwarded-for"), Bounds::default());
+    let a = proxy(l.local_addr(), Some("x-forwarded-for"), "203.0.113.1");
+    let mut other = TICKET;
+    other[0] ^= 1;
+    for _ in 0..6 {
+        assert!(dial_plain(a, SEAT, &pqtlsn_transport::wt::path(&other), &[]).is_err());
+        assert!(dial_plain(a, Some("https://elsewhere.example"), &ticket_path(), &[]).is_err());
+    }
+    assert!(l.accept(Duration::from_millis(300)).is_none());
+    let _c = dial_plain(a, SEAT, &ticket_path(), &[]).unwrap();
+    assert!(l.accept(Duration::from_secs(5)).is_some(), "the default 4 per minute were not spent by refused requests");
 }

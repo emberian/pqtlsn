@@ -111,7 +111,7 @@ fn main() {
     let sentry_program = addr(9);
     let e0 = &lock.entries[0];
     let artifact = lf::artifact(&sentry_program, &sentry, &e0.krate, &e0.version);
-    let seat_reading = lf::seat_reading(&sentry_program, &artifact, &seat_a);
+    let seat_reading = lf::seat_reading(&sentry_program, &artifact, &seat_a, &addr(11));
     // An attestation as the program leaves it, through the program crate's own functions: these
     // terms, the lock posted and sealed, its first entry counted from `seat_a` (listed) and from an
     // attested seat nobody listed, then flagged yanked by that seat; and the two seat readings.
@@ -284,11 +284,11 @@ fn main() {
         shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_ANSWER,
         check: rq::CHECK_TAGS,
+        engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
         prover: addr(21),
         spki_sha256: [0x33; 32],
         server_name: b"api.kraken.com",
         template,
-        template_bytes: b"\x00\x00\x00\x01X\x00\x00\x00\x00",
         url,
         query: &q_num,
     };
@@ -307,6 +307,16 @@ fn main() {
         "close_by_requester": bix.close_settled(requester, req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
         "close_by_stranger": bix.close_settled(addr(28), req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
     });
+    let default_fees: Vec<serde_json::Value> = [0usize, 120, 1024, 1025, 12_296, rq::MAX_TEMPLATE]
+        .iter()
+        .flat_map(|&n| {
+            [false, true].map(|checked| {
+                let asked = pqtlsn_sol_wire::fees::Asked { template_len: n, checked };
+                let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
+                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string()])
+            })
+        })
+        .collect();
     let pool = serde_json::json!({
         "finish": finish,
         "program": b(&base), "requester": b(&requester), "seat": b(&seat), "seats": [b(&seat), b(&addr(29))],
@@ -315,6 +325,19 @@ fn main() {
         "request": b(&bix.pdas.request(&requester, 123_456_789)),
         "escrow": b(&bix.pdas.escrow(&bix.pdas.request(&requester, 123_456_789))),
         "create_request": ix_json(&bix.create_request(requester, requester, req_tok, &[seat, addr(29)], &cr)),
+        // The template buffer, made and written before `CreateRequest` (its rent here 2,000,000
+        // lamports, the template 9 bytes, written whole at offset 0).
+        "template_buffer": b(&bix.pdas.template(&requester, &req)),
+        "create_template": bix.create_template(requester, requester, req, 9, 2_000_000).iter().map(ix_json).collect::<Vec<_>>(),
+        "write_template": ix_json(&bix.write_template(requester, req, 0, b"\x00\x00\x00\x01X\x00\x00\x00\x00")),
+        "reopen": ix_json(&bix.reopen(req, addr(22))),
+        "template_bytes": hex(b"\x00\x00\x00\x01X\x00\x00\x00\x00"), "template_rent": "2000000",
+        "close_template": ix_json(&bix.close_template(requester, req)),
+        // The escrow page's pool request deadline: the client's default.
+        "deadline_slots": pqtlsn_sol_client::answer::deadline_slots().to_string(),
+        // The fees the escrow page offers by default, as the client does for a seat it knows no
+        // floors of (`answer::default_fees`): [template bytes, checked, seat fee, prover fee].
+        "default_fees": default_fees,
         "builder_token": b(&bix.builder_token()),
         "create_builder_token": ix_json(&bix.create_builder_token(requester)),
         // A seat whose key nobody holds (the escrow page's placeholder own seat).

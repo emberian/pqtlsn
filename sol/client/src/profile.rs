@@ -27,6 +27,7 @@
 //! mine = "…"
 //! ```
 
+use pqtlsn_sol_wire::fees::Floors;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -128,17 +129,30 @@ pub struct Seat {
     /// the session), so this bounds that wait too.
     #[serde(default = "default_relay_wait_s", skip_serializing_if = "is_default_relay_wait_s")]
     pub relay_wait_s: u64,
+    /// With `relay`: first ask this machine's router to open a port for the prover's own endpoint
+    /// (PCP, NAT-PMP, UPnP-IGD), so the tab dials the prover with nobody in the middle; the relay is
+    /// dialed at the same time and the tab's fragment names both, the prover's endpoint tried first.
+    /// Default true; false: the relay alone.
+    #[serde(default = "default_relay_map_ports", skip_serializing_if = "is_default_relay_map_ports")]
+    pub relay_map_ports: bool,
     /// The directory holding this seat's seeds (`link.seed`, `release.seed`, the release key's
     /// journal beside it): present for a seat this machine runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<PathBuf>,
-    /// The least seat fee (DREGG base units) this seat works for.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// The least seat fee (DREGG base units) this seat works for. The three floors default to the
+    /// stock ones ([`Floors::SEAT`]: 300, 430 and 50 DREGG), each a measured cost
+    /// (`pqtlsn_sol_wire::fees`); 0 in all three serves any fee.
+    #[serde(default = "seat_base", skip_serializing_if = "is_seat_base")]
     pub min_fee: u64,
     /// The least seat fee for a request under the response check, which costs the seat the check's
     /// share of the computation; the greater of it and `min_fee` applies there.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default = "seat_checked", skip_serializing_if = "is_seat_checked")]
     pub min_fee_checked: u64,
+    /// Added to the least seat fee for every started KiB of a pool request's template (a
+    /// session's request phase grows with it: about 22 MB of traffic a KiB under the
+    /// authenticated engine).
+    #[serde(default = "seat_per_kb", skip_serializing_if = "is_seat_per_kb")]
+    pub min_fee_per_kb: u64,
     /// The notary daemon's configuration for `seat run` (the same type `pqtlsn notary serve
     /// --config` reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,14 +175,67 @@ impl Default for Seat {
             relay: None,
             relay_registration: None,
             relay_wait_s: default_relay_wait_s(),
+            relay_map_ports: default_relay_map_ports(),
             keys: None,
-            min_fee: 0,
-            min_fee_checked: 0,
+            min_fee: Floors::SEAT.base,
+            min_fee_checked: Floors::SEAT.checked,
+            min_fee_per_kb: Floors::SEAT.per_kb,
             serve: None,
             prover_accounts: BTreeMap::new(),
             attested: None,
         }
     }
+}
+
+impl Seat {
+    /// The least fees this seat works for, by the rule every party prices with.
+    #[must_use]
+    pub const fn floors(&self) -> Floors {
+        Floors { base: self.min_fee, checked: self.min_fee_checked, per_kb: self.min_fee_per_kb }
+    }
+}
+
+const fn seat_base() -> u64 {
+    Floors::SEAT.base
+}
+const fn seat_checked() -> u64 {
+    Floors::SEAT.checked
+}
+const fn seat_per_kb() -> u64 {
+    Floors::SEAT.per_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_base(v: &u64) -> bool {
+    *v == Floors::SEAT.base
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_checked(v: &u64) -> bool {
+    *v == Floors::SEAT.checked
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_kb(v: &u64) -> bool {
+    *v == Floors::SEAT.per_kb
+}
+const fn prover_base() -> u64 {
+    Floors::PROVER.base
+}
+const fn prover_checked() -> u64 {
+    Floors::PROVER.checked
+}
+const fn prover_per_kb() -> u64 {
+    Floors::PROVER.per_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_base(v: &u64) -> bool {
+    *v == Floors::PROVER.base
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_checked(v: &u64) -> bool {
+    *v == Floors::PROVER.checked
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_kb(v: &u64) -> bool {
+    *v == Floors::PROVER.per_kb
 }
 
 const fn default_relay_wait_s() -> u64 {
@@ -178,6 +245,15 @@ const fn default_relay_wait_s() -> u64 {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_default_relay_wait_s(v: &u64) -> bool {
     *v == default_relay_wait_s()
+}
+
+const fn default_relay_map_ports() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_relay_map_ports(v: &bool) -> bool {
+    *v == default_relay_map_ports()
 }
 
 /// A seat in an Intel TDX trust domain (`pqtlsn_sol_client::attested_seat`): at boot it makes its
@@ -239,13 +315,18 @@ fn is_zero(v: &u64) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prover {
-    /// The least prover fee (DREGG base units) it answers for.
-    #[serde(default)]
+    /// The least prover fee (DREGG base units) it answers for. The three floors default to the
+    /// stock ones ([`Floors::PROVER`]: 2,000, 2,900 and 330 DREGG), each a measured cost
+    /// (`pqtlsn_sol_wire::fees`); 0 in all three answers for any fee.
+    #[serde(default = "prover_base", skip_serializing_if = "is_prover_base")]
     pub min_fee: u64,
     /// The least prover fee for a request under the response check (the check's share of the
     /// session is the prover's too); the greater of it and `min_fee` applies there.
-    #[serde(default)]
+    #[serde(default = "prover_checked", skip_serializing_if = "is_prover_checked")]
     pub min_fee_checked: u64,
+    /// Added to the least prover fee for every started KiB of the request's template.
+    #[serde(default = "prover_per_kb", skip_serializing_if = "is_prover_per_kb")]
+    pub min_fee_per_kb: u64,
     /// The largest bond (DREGG base units) it posts with a commitment.
     #[serde(default = "default_max_bond")]
     pub max_bond: u64,
@@ -259,19 +340,102 @@ pub struct Prover {
     /// Seconds between looks for open requests (`--every-s` overrides it).
     #[serde(default = "default_poll_s")]
     pub poll_s: u64,
+    /// The endpoint a seat in a browser tab dials to reach this prover; absent: it serves only the
+    /// seats it dials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<ProverDirect>,
 }
 
 impl Default for Prover {
     fn default() -> Self {
-        Self { min_fee: 0, min_fee_checked: 0, max_bond: default_max_bond(), servers: None, seats: Vec::new(), poll_s: default_poll_s() }
+        Self {
+            min_fee: Floors::PROVER.base,
+            min_fee_checked: Floors::PROVER.checked,
+            min_fee_per_kb: Floors::PROVER.per_kb,
+            max_bond: default_max_bond(),
+            servers: None,
+            seats: Vec::new(),
+            poll_s: default_poll_s(),
+            direct: None,
+        }
     }
 }
 
-/// The default `max_bond`: five default seat fees (1,500 DREGG), the bond (a seat fee and its 5%
-/// builders' share) of any request whose seat fee is up to 1,428 DREGG, so the stock daemon serves
-/// checked requests; an honest prover's bond comes back on every outcome but FAULTED.
+impl Prover {
+    /// The least fees it answers for, by the rule every party prices with.
+    #[must_use]
+    pub const fn floors(&self) -> Floors {
+        Floors { base: self.min_fee, checked: self.min_fee_checked, per_kb: self.min_fee_per_kb }
+    }
+}
+
+/// `[<profile>.prover.direct]`: the endpoint a seat in a browser tab dials (WebTransport on a UDP
+/// port, and wss beside it), so a prover with a public address serves a tab seat with nothing in
+/// the middle. `prover run` keeps it open while it runs and serves through it the pool requests
+/// that name this prover and list a seat the profile has no entry for: it waits `wait_s` for the
+/// link whose far end proves that seat's link key, and refuses every other at its hello. The
+/// registration a tab dials (the address, the ticket and the certificate hashes) stays the same
+/// while `secret` is kept, apart from the certificate hashes, which turn every six days
+/// (`prover registration` prints those ahead).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProverDirect {
+    /// The UDP address the WebTransport endpoint binds.
+    pub bind: std::net::SocketAddr,
+    /// The address tabs dial, if not the bound one (a port forwarded to this machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<std::net::SocketAddr>,
+    /// How long it waits for the tab of a request it takes up (seconds).
+    #[serde(default = "default_direct_wait_s")]
+    pub wait_s: u64,
+    /// The endpoint's secret file (`secret <hex>`, made on first use); default
+    /// `<PQTLSN_SOL_HOME>/<profile>/prover-direct.secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<PathBuf>,
+    /// A wss listener beside it, for a tab whose network blocks UDP, or reached through the
+    /// operator's own proxy or tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wss: Option<ProverWss>,
+    /// Behind a home router: map the WebTransport port (and the wss listener's, when tabs dial it
+    /// at its IP address) by PCP, NAT-PMP or UPnP-IGD while `prover run` runs; the registration
+    /// then names the router's public address (`pqtlsn_transport::portmap`). Not beside `public`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map_ports: bool,
+}
+
+/// The wss listener of [`ProverDirect`]: where it listens, who terminates TLS (the listener, with
+/// an ACME client's PEM files `fullchain` and `privkey`; or, with `behind_proxy`, a proxy on this
+/// host that forwards to a loopback `bind`, reporting each browser's address in `client_header`),
+/// the URL tabs dial (`url`, `wss://<host>[:port][/prefix]`; default the listener at the
+/// registration's IP) and the pages that may dial it (absent: any).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProverWss {
+    pub bind: std::net::SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullchain: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privkey: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind_proxy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
+}
+
+const fn default_direct_wait_s() -> u64 {
+    90
+}
+
+/// The default `max_bond`: five stock seat session fees (1,500 DREGG), the bond (a seat fee and its
+/// 5% builders' share) of any request whose seat fee is up to 1,428 DREGG, above a stock seat's
+/// floor for the longest checked template (1,280 DREGG), so the stock daemon serves every request a
+/// client prices for stock seats; an honest prover's bond comes back on every outcome but FAULTED.
 const fn default_max_bond() -> u64 {
-    5 * crate::answer::SEAT_FEE
+    5 * Floors::SEAT.base
 }
 
 fn default_poll_s() -> u64 {
@@ -470,6 +634,22 @@ mine = "FB5y"
         }
         let bad = ONE.replacen("\"confirmed\"", "\"processed\"", 1);
         assert!(toml::from_str::<Profiles>(&bad).is_err(), "an unknown commitment accepted");
+    }
+
+    /// A seat entry and a prover section that name no floors get the stock ones
+    /// ([`Floors::SEAT`], [`Floors::PROVER`]); floors written, 0 among them, are kept through a
+    /// save, and stock ones are not written out.
+    #[test]
+    fn floors_default_to_the_stock_ones_and_written_ones_are_kept() {
+        let p: Profiles = toml::from_str(ONE).unwrap();
+        assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::SEAT);
+        assert_eq!(toml::from_str::<Prover>("poll_s = 5").unwrap().floors(), Floors::PROVER);
+        let free = ONE.replacen("tcp = \"127.0.0.1:47910\"", "tcp = \"127.0.0.1:47910\"\nmin_fee = 0\nmin_fee_checked = 0\nmin_fee_per_kb = 0", 1);
+        let p: Profiles = toml::from_str(&free).unwrap();
+        assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::NONE);
+        let text = toml::to_string_pretty(&p).unwrap();
+        assert_eq!(toml::from_str::<Profiles>(&text).unwrap().profiles["local"].seats["mine"].floors(), Floors::NONE, "{text}");
+        assert!(!toml::to_string_pretty(&Profiles::parse(ONE).unwrap()).unwrap().contains("min_fee"), "stock floors are not written");
     }
 
     /// A wrong value is reported at its own line, with the profile it is in.

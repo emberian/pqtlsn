@@ -24,6 +24,8 @@ pqtlsn-mpc = { path = "../../crates/pqtlsn-mpc" }
 pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 # The relay a browser seat is reached through (`ask`, `prover run`, `prover bridge`).
 pqtlsn-transport = { path = "../../crates/pqtlsn-transport" }
+# A chain-vouched relay's check of a prover's Solana key (`relay`).
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 clap = { version = "4.5.53", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"

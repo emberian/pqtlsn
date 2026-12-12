@@ -504,9 +504,11 @@ derives the keys, checks every record's ChaCha20-Poly1305 tag, parses the HTTP r
 value itself. Fees are in the DREGG token, with 5% to the builders on each fee that is paid.
 
 - **What the seat signs.** Before the commitment, once per session: the statement, the records' commitment (as
-  ciphertext, which it cannot read before the commitment), the request's instance, a release lock and a slot the
+  ciphertext, which it cannot read before the commitment), the request's instance and attempt, a release lock and a slot the
   commitment must land before. It releases with the token that lock opens; a request committed before that slot
-  and not released in the window after it is logged against the seat under the authenticated engine.
+  and not released in the window after it is logged against the seat under the authenticated engine, and the
+  request reopens for another attempt without that seat. A pool request accepts only the authenticated engine by
+  default.
 - **Trust.** The serving seat is one trust root: a forged answer needs the submitter and the seat, and those can
   be one operator (`docs/DESIGN.md` §7 for several listed seats). A consumer that needs more combines sessions on
   seats it believes have different operators.

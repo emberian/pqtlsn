@@ -21,6 +21,7 @@
 //! one-way delay, so the round trip is `2 D`. The process exits when its stdin closes, so no
 //! listener outlives the test that started it.
 
+use pqtlsn_mpc::net::Link;
 use pqtlsn_transport::admission::{Admission, Bounds};
 use pqtlsn_transport::datagram::{Datagrams, Udp, Wake};
 use pqtlsn_transport::registration::Registration;
@@ -129,7 +130,13 @@ fn main() {
     let sock = if shimmed { "127.0.0.1:0".parse().unwrap() } else { bind };
     let public = arg("--public").map(|s| s.parse::<SocketAddr>().unwrap());
     let ep = WtEndpoint::bind_on(
-        WtConfig { bind: sock, public, secret: pqtlsn_crypto::rng::os_seed().to_vec(), admission: Admission::new(bounds) },
+        WtConfig {
+            bind: sock,
+            public,
+            secret: pqtlsn_crypto::rng::os_seed().to_vec(),
+            admission: Admission::new(bounds),
+            buffers: pqtlsn_transport::pipe::Buffers::PROVER,
+        },
         probed(Udp::bind(sock).unwrap()),
     )
     .unwrap();
@@ -154,7 +161,7 @@ fn main() {
             match mode.as_str() {
                 "replay" => {
                     let t = trace.expect("--trace");
-                    match replay(link.as_mut(), &t, Duration::from_secs(120)) {
+                    match replay(&mut link, &t, Duration::from_secs(120)) {
                         Ok(r) => println!(
                             "RESULT {{\"wall_ms\":{:.1},\"slowest_event\":{},\"slowest_bytes\":{},\"slowest_ms\":{:.1},\"events\":{},\"dropped_up\":{},\"dropped_down\":{}}}",
                             r.wall.as_secs_f64() * 1e3,
@@ -442,12 +449,12 @@ fn wss_echo(bind: SocketAddr) {
     let spki = pqtlsn_crypto::sha2::sha256(&rcgen::PublicKeyData::subject_public_key_info(&key));
     let l = WssListener::bind(WssConfig {
         bind,
-        chain: vec![cert.der().to_vec()],
-        key: key.serialize_der(),
+        tls: pqtlsn_transport::wss::Tls::Here { chain: vec![cert.der().to_vec()], key: key.serialize_der() },
         admission: Admission::new(Bounds { max_per_source: 64, new_per_source: (1000, Duration::from_secs(60)), ..Bounds::default() }),
         // The benchmark page is served from a loopback port chosen at run time.
         origins: pqtlsn_transport::wss::Origins::Any,
         ticket: BENCH_TICKET,
+        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
     })
     .unwrap();
     println!("WSS wss://{}{} {}", l.local_addr(), pqtlsn_transport::wt::path(&BENCH_TICKET), pqtlsn_crypto::base64(&spki));

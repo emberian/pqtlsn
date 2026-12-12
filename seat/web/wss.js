@@ -1,23 +1,102 @@
-// The fallback when UDP is blocked: a pqtlsn prover's wss://<ip>:<port>/pqtlsn/<ticket> listener
-// (its certificate is a short-lived WebPKI IP-address certificate; it opens a link only for the
-// path of its registration's ticket). Dependency-free; the prover's end
-// is crates/pqtlsn-transport/src/wss.rs. Same byte-stream shape as wt.js's:
+// The fallback when UDP is blocked, and the way to a prover behind its own proxy or tunnel: a
+// pqtlsn prover's wss listener, dialed at the URL the fragment names (wss=), which ends with
+// /pqtlsn/<ticket>: wss://<its IP>:<port>/... (a short-lived WebPKI IP-address certificate) or
+// wss://<a name>[:port][/prefix]/... (the prover's own web server or tunnel terminates TLS). The
+// listener opens a link only for the path of its ticket. Dependency-free but for wt.js; the
+// prover's end is crates/pqtlsn-transport/src/wss.rs, the link's rules
+// crates/pqtlsn-transport/src/registration.rs (`Link`). Same byte-stream shape as wt.js's:
 //   send(Uint8Array) -> bool, onbytes = (Uint8Array) => {}, queue, onclose, close(), queued()
 // The TLS here is trusted for nothing: pqtlsn's link layer authenticates the prover by its ML-DSA
 // key and seals every byte.
 
+import { decodeRegistration } from "./wt.js";
+
 export const MESSAGE = 64 * 1024; // the listener refuses larger messages
 const HIGH_WATER = 4 << 20;
 const CLOSE_LINGER_MS = 30000; // a closing stream hangs up after this whatever is still queued
+const TICKET_LEN = 16;
 
-/** "wss://203.0.113.7:443/" (IPv6: "wss://[2001:db8::1]:443/") for a registration's address. */
-export function wssUrl(ip, port) {
-  return `wss://${ip.includes(":") ? `[${ip}]` : ip}:${port}/`;
+const LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const SEGMENT = /^[A-Za-z0-9._~-]+$/;
+
+/** The ticket (16 bytes) a wss URL asks for, checked as the prover writes it: `wss://`, a host that
+ *  is a name, an IPv4 address or an IPv6 address in brackets, an optional port, path segments of
+ *  unreserved characters ending /pqtlsn/<32 lower-case hex digits>, no credentials, query or
+ *  fragment. Throws on anything else. */
+export function wssTicket(url) {
+  const bad = (why) => { throw new Error(`the wss URL ${JSON.stringify(url)}: ${why}`); };
+  if (typeof url !== "string" || !url.startsWith("wss://")) bad("it starts with wss://");
+  const rest = url.slice(6);
+  const slash = rest.indexOf("/");
+  const authority = slash < 0 ? rest : rest.slice(0, slash), path = slash < 0 ? "" : rest.slice(slash);
+  const colon = authority.lastIndexOf(":");
+  const portAt = colon >= 0 && !authority.slice(colon).includes("]") ? colon : -1;
+  const host = portAt < 0 ? authority : authority.slice(0, portAt), port = portAt < 0 ? null : authority.slice(portAt + 1);
+  const v6 = /^\[([0-9A-Fa-f:.]+)\]$/.exec(host);
+  const named = host.length > 0 && host.length <= 253 && host.split(".").every((l) => LABEL.test(l));
+  if (!(v6 ? v6[1].includes(":") : named)) bad("the host is a name, an IPv4 address or an IPv6 address in brackets");
+  if (port !== null && !(/^[0-9]{1,5}$/.test(port) && +port >= 1 && +port <= 65535)) bad("the port is a number from 1 to 65535");
+  const segs = path.split("/").slice(1);
+  if (path && !segs.every((x) => SEGMENT.test(x))) bad("the path is segments of letters, digits and -._~ (no query, no fragment)");
+  const t = segs.length >= 2 && segs[segs.length - 2] === "pqtlsn" ? segs[segs.length - 1] : "";
+  if (!new RegExp(`^[0-9a-f]{${2 * TICKET_LEN}}$`).test(t)) bad(`the path ends with /pqtlsn/<the ticket: ${2 * TICKET_LEN} lower-case hex digits>`);
+  return Uint8Array.from(t.match(/../g), (x) => parseInt(x, 16));
 }
 
-/** The URL of the listener at the registration's address on `port`, for its ticket. */
-export function wssTicketUrl(reg, port) {
-  return `${wssUrl(reg.ip, port)}pqtlsn/${Array.from(reg.ticket, (x) => x.toString(16).padStart(2, "0")).join("")}`;
+const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const hexBytes = (h) => {
+  if (!/^([0-9a-f]{2})+$/i.test(h)) throw new Error("direct= is the registration in hex");
+  return Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
+};
+
+const LINK_KEYS = ["direct", "wss", "relay", "prover_direct", "prover_wss"];
+
+/** One endpoint of a fragment, named by `<prefix>direct=` and `<prefix>wss=`: {direct?, wss?,
+ *  wssFirst?}, or null when neither is there. */
+function endpoint(f, keys, prefix) {
+  const direct = f.get(`${prefix}direct`), wss = f.get(`${prefix}wss`);
+  if (!direct && !wss) return null;
+  const out = {};
+  if (direct) {
+    const reg = decodeRegistration(hexBytes(direct));
+    out.direct = direct;
+    if (wss && !sameBytes(wssTicket(wss), reg.ticket)) throw new Error(`the ${prefix}wss URL asks for another ticket than the ${prefix}direct registration's: they are not one endpoint's`);
+  }
+  if (wss) {
+    wssTicket(wss);
+    out.wss = wss;
+    if (direct && keys.indexOf(`${prefix}wss`) < keys.indexOf(`${prefix}direct`)) out.wssFirst = true;
+  }
+  return out;
+}
+
+/**
+ * How the fragment's parameters (a URLSearchParams) reach the prover: {direct?, wss?, wssFirst?,
+ * relay?, prover?}. `direct` is a registration (hex; WebTransport), `wss` a wss URL; they are tried
+ * in the order the parameters come (`wssFirst` when wss= comes before direct=), and beside a
+ * registration the URL must ask for its ticket (they are one endpoint's). `relay` (the session id
+ * and ticket at a relay, hex) says the endpoint is a relay's; beside it, `prover_direct=` and
+ * `prover_wss=` name the prover's own endpoint (`prover`, of the same shape), which the tab tries
+ * before the relay (crates/pqtlsn-transport/src/registration.rs `prover_then_relay`). Each at most
+ * once; no other parameter. Throws.
+ */
+export function fragmentLink(f) {
+  const keys = [...f.keys()];
+  for (const k of keys) if (!LINK_KEYS.includes(k)) throw new Error(`the fragment names ${k}=, which is not a link's (${LINK_KEYS.map((x) => `${x}=`).join(", ")})`);
+  for (const k of LINK_KEYS) if (f.getAll(k).length > 1) throw new Error(`the fragment names ${k}= twice`);
+  const out = endpoint(f, keys, "");
+  if (!out) throw new Error("the fragment names neither direct= (a registration) nor wss= (a wss URL)");
+  const relay = f.get("relay");
+  if (relay) {
+    if (!/^[0-9a-f]{128}$/i.test(relay)) throw new Error("relay= is the session id and the ticket: 64 bytes in hex");
+    out.relay = relay;
+  }
+  const prover = endpoint(f, keys, "prover_");
+  if (prover) {
+    if (!relay) throw new Error("prover_direct= and prover_wss= name the prover's own endpoint beside a relay: without relay=, name it by direct= and wss=");
+    out.prover = prover;
+  }
+  return out;
 }
 
 export function dialWss(url, { timeoutMs = 10000 } = {}) {

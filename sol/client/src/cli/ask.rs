@@ -32,7 +32,8 @@ pub struct Args {
     /// request's template has a hole in its place.
     #[arg(long = "redact-header")]
     pub redact_headers: Vec<String>,
-    /// The seat fee in DREGG (default: the seat entry's `min_fee`, else 300).
+    /// The seat fee in DREGG (default: the highest floor among the listed seats for this request,
+    /// a seat's profile entry, else the stock 300, 430 under the check).
     #[arg(long, value_parser = parse_dregg, conflicts_with = "existing")]
     pub seat_fee: Option<u64>,
     /// The response check the request demands: the records' tags (and with `tags-close` the
@@ -85,8 +86,12 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         template,
     };
     // Before anything is signed: the request's template is one the seats take (and, for an
-    // existing request, the one it names).
+    // existing request, the one it names), and this prover can reach one of its seats.
     q.template()?;
+    if !q.seats.iter().any(|s| answer::has_way(&ctx, s)) {
+        let first = a.seats.first().cloned().unwrap_or_else(|| b58(&q.seats[0]));
+        return Err(answer::tab_route(&first, !a.redact_headers.is_empty()));
+    }
     ctx.confirm(answer::PUBLIC_RESPONSE)?;
     let (req, seat_fee) = match &existing {
         Some((r, d)) => (*r, u64_at(d, rq::SEAT_FEE)),

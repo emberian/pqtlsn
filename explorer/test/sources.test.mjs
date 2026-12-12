@@ -3,9 +3,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
-import { FAULT, NO_ANSWER } from "../words.js";
+import { FAULT, NO_ANSWER, PROGRAM_ERRORS, programErrorWords } from "../words.js";
 import { CLUSTERS } from "../clusters.js";
-import { SEAT_LEN, KEY_RECORD_LEN } from "../../seat/web/chain.js";
+import { SEAT_LEN, KEY_RECORD_LEN, REQUEST } from "../../seat/web/chain.js";
 import { FILES } from "./serve.mjs";
 
 const root = new URL("../../", import.meta.url);
@@ -19,6 +19,19 @@ test("the program's fault and no-answer codes are the page's", () => {
   };
   assert.deepEqual(mod("fault"), FAULT);
   assert.deepEqual(mod("no_answer"), NO_ANSWER);
+});
+
+test("the program's refusal codes are process.rs's, in pqtlsn-sol's words", () => {
+  const body = src("sol/program/src/process.rs").split("pub mod err {")[1].split("\n}")[0];
+  const codes = [...body.matchAll(/pub const (\w+): u32 = (\d+);/g)].map(([, k, v]) => [Number(v), k]);
+  assert.deepEqual(PROGRAM_ERRORS.map(([c, n]) => [c, n]), codes);
+  const base = src("sol/client/src/errors.rs").split("pub const BASE: &[(u32, &str, &str)] = &[")[1].split("];")[0];
+  const rows = [...base.matchAll(/\((\d+), "([A-Z_]+)", "((?:[^"\\]|\\.)*)"\)/g)].map(([, c, n, t]) => [Number(c), n, t]);
+  assert.deepEqual(PROGRAM_ERRORS, rows);
+  // Only the program's own instruction's code is worded: another program's code 37 is not ENGINE.
+  const at = (i) => ["other", "sol"][i];
+  assert.match(programErrorWords({ InstructionError: [1, { Custom: 37 }] }, "sol", at), /^ENGINE \(code 37\)/);
+  assert.equal(programErrorWords({ InstructionError: [0, { Custom: 37 }] }, "sol", at), null);
 });
 
 test("mainnet and devnet are sol/wire/src/cluster.rs's", () => {
@@ -84,4 +97,18 @@ test("the seat page's rent figures are the layouts' (a CreateSeat's summary befo
   const L = JSON.parse(src("explorer/layouts.json"));
   assert.equal(SEAT_LEN, L.seat.len);
   assert.equal(KEY_RECORD_LEN, L.seat_consts.KEY_LEN);
+});
+
+test("the seat page looks for its work where the layouts put a request's magic, state, deadline and seats", () => {
+  const L = JSON.parse(src("explorer/layouts.json"));
+  const at = Object.fromEntries(L.request_head.fields.map((f) => [f.name, f]));
+  assert.equal(REQUEST.magic, L.magic.request);
+  assert.equal(REQUEST.state, at.STATE.at);
+  assert.equal(REQUEST.open, L.states.OPEN);
+  assert.deepEqual([REQUEST.deadline, at.DEADLINE_SLOT.len], [at.DEADLINE_SLOT.at, 8]);
+  assert.deepEqual([REQUEST.seats, REQUEST.maxSeats], [at.SEATS.at, L.request_consts.MAX_SEATS]);
+  assert.equal(at.SEATS.len, 32 * REQUEST.maxSeats);
+  assert.deepEqual([REQUEST.engines, REQUEST.authenticatedOnly], [at.ENGINES.at, L.engines.AUTHENTICATED_ONLY]);
+  assert.equal(REQUEST.struck, at.STRUCK.at);
+  assert.ok(REQUEST.engines > REQUEST.deadline && REQUEST.struck > REQUEST.deadline, "both in the slice the tab reads from the deadline on");
 });

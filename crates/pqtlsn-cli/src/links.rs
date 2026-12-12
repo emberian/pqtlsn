@@ -38,12 +38,17 @@ pub fn prepare_with_seat(
     Ok(PreparedSeat { session: std::sync::Mutex::new(Some(s)), group: cfg.group, suite: cfg.suite })
 }
 
-/// How a browser tab seat reaches this prover (`pqtlsn notarize --notary-webtransport`): WebTransport always, and `wss://` beside it when asked for. The tab takes the
-/// first it can (`seat/web/page.js`); this prover takes the first link to open.
+/// How a browser tab seat reaches this prover (`pqtlsn notarize --notary-webtransport`): WebTransport always, and `wss://` beside it when asked for. The tab tries
+/// them in the order its link names them (`pqtlsn_transport::registration::Link`,
+/// `seat/web/page.js`); this prover takes the first link to open.
 pub struct DirectArgs {
     /// The WebTransport endpoint's UDP address.
     pub bind: std::net::SocketAddr,
+    /// The address tabs reach the WebTransport endpoint at, if not the bound one (a forwarded or
+    /// 1:1-NATed address).
     pub public: Option<std::net::SocketAddr>,
+    /// Where to write the endpoint's link (one line, mode 0600, `Link::text`): its registration's
+    /// hex, or with a wss listener the fragment parameters naming both.
     pub registration_out: Option<std::path::PathBuf>,
     pub wait: Duration,
     /// The endpoint's secret to keep across runs, so the registration's ticket stays the same and
@@ -53,15 +58,96 @@ pub struct DirectArgs {
     /// A `wss://` listener (`pqtlsn_transport::wss`) for a tab whose network blocks UDP; it
     /// admits the registration's ticket.
     pub wss: Option<WssArgs>,
+    /// Map the WebTransport port (and a wss listener's, when the tab dials it at its IP address)
+    /// on the router this gateway names (`pqtlsn_transport::portmap`), for a prover behind a NAT:
+    /// the mapped public address goes in the registration, and the mapping is removed when the
+    /// endpoints are dropped. Not beside `public`.
+    pub portmap: Option<pqtlsn_transport::portmap::Gateway>,
 }
 
-/// The wss listener: where to listen, the certificate (an ACME client's PEM files for the prover's IP
-/// address) and the pages that may dial it.
+/// The wss listener: where to listen, who terminates TLS, the URL the tab dials and the pages that
+/// may dial it.
 pub struct WssArgs {
     pub bind: std::net::SocketAddr,
-    pub fullchain: std::path::PathBuf,
-    pub privkey: std::path::PathBuf,
+    pub tls: WssTls,
+    /// The URL the tab dials, `wss://<host>[:port][/prefix]` (the ticket's path is appended): the
+    /// proxy in front of the listener, or the listener at the name its certificate is for.
+    /// Default (TLS here): `wss://<the registration's IP>:<the listener's port>`.
+    pub url: Option<String>,
     pub origins: Vec<String>,
+}
+
+/// Who terminates the tab's TLS for the wss listener (`pqtlsn_transport::wss::Tls`).
+pub enum WssTls {
+    /// The listener, with an ACME client's PEM files (a certificate for the prover's IP address,
+    /// or for the name in the URL), re-read when they change.
+    Here { fullchain: std::path::PathBuf, privkey: std::path::PathBuf },
+    /// A proxy on this host (Caddy, nginx, cloudflared, ngrok, a Tailscale Funnel): the listener
+    /// speaks plain WebSocket on a loopback address; `client_header` is where the proxy reports
+    /// the browser's address.
+    Proxy { client_header: Option<String> },
+}
+
+/// The wss listener's flags, shared by every command that binds one (its address flag is the
+/// command's own: `--notary-wss`, `--wss`); [`WssFlags::args`] reads them.
+#[derive(clap::Args, Clone, Debug, Default)]
+#[command(group(clap::ArgGroup::new("wss_tls").args(["wss_cert", "wss_behind_proxy"])))]
+pub struct WssFlags {
+    /// The wss listener's certificate chain (PEM, leaf first): a WebPKI certificate for this
+    /// host's IP address, or for the name in `--wss-url`.
+    #[arg(long, value_name = "FILE", requires = "wss_key", conflicts_with = "wss_behind_proxy")]
+    pub wss_cert: Option<std::path::PathBuf>,
+    /// The wss listener's private key (PEM, PKCS#8).
+    #[arg(long, value_name = "FILE", requires = "wss_cert")]
+    pub wss_key: Option<std::path::PathBuf>,
+    /// The wss listener sits behind a proxy on this host that terminates TLS for it (your own web
+    /// server with a name, or a tunnel: cloudflared, ngrok, a Tailscale Funnel): it speaks plain
+    /// WebSocket on a loopback address, and `--wss-url` is the proxy's URL. The proxy must forward
+    /// WebSocket upgrades to it, path unchanged.
+    #[arg(long, requires = "wss_url")]
+    pub wss_behind_proxy: bool,
+    /// The request header in which the proxy reports the browser's address (`X-Forwarded-For`,
+    /// `X-Real-IP`, `CF-Connecting-IP`): the admission bounds count each browser by it. It must be
+    /// one the proxy sets on every request; without it, all browsers share one source's bounds.
+    #[arg(long, value_name = "HEADER", requires = "wss_behind_proxy")]
+    pub wss_client_header: Option<String>,
+    /// The URL the tab dials, `wss://<host>[:port][/prefix]` (the ticket's path is appended):
+    /// the proxy's, or this listener's at the name its certificate is for. Default:
+    /// `wss://<the registration's IP>:<the listener's port>`.
+    #[arg(long, value_name = "URL")]
+    pub wss_url: Option<String>,
+    /// A page origin that may dial the wss listener; may be repeated (default: any).
+    #[arg(long, value_name = "ORIGIN")]
+    pub wss_origin: Vec<String>,
+}
+
+impl WssFlags {
+    /// The listener the flags describe at `bind` (the command's `flag`), or none; flags without
+    /// an address, or an address without a way to terminate TLS, are refused.
+    pub fn args(&self, bind: Option<std::net::SocketAddr>, flag: &str) -> Result<Option<WssArgs>, String> {
+        let Some(bind) = bind else {
+            let any = self.wss_cert.is_some() || self.wss_behind_proxy || self.wss_url.is_some() || !self.wss_origin.is_empty();
+            return if any { Err(format!("the --wss-* flags describe a wss listener: give {flag}")) } else { Ok(None) };
+        };
+        let tls = match (&self.wss_cert, &self.wss_key, self.wss_behind_proxy) {
+            (Some(c), Some(k), false) => WssTls::Here { fullchain: c.clone(), privkey: k.clone() },
+            (None, None, true) => {
+                if !bind.ip().is_loopback() {
+                    return Err(format!("{flag} {bind}: behind a proxy the listener binds a loopback address (127.0.0.1 or [::1])"));
+                }
+                WssTls::Proxy { client_header: self.wss_client_header.clone() }
+            }
+            _ => {
+                return Err(format!(
+                    "{flag} needs --wss-cert and --wss-key (TLS ends at the listener) or --wss-behind-proxy (at a proxy on this host)"
+                ))
+            }
+        };
+        if let Some(u) = &self.wss_url {
+            pqtlsn_transport::registration::wss_url(u, &[0; pqtlsn_transport::registration::TICKET_LEN]).map_err(|e| format!("--wss-url: {e}"))?;
+        }
+        Ok(Some(WssArgs { bind, tls, url: self.wss_url.clone(), origins: self.wss_origin.clone() }))
+    }
 }
 
 /// The endpoint secret kept in `path` (a `secret <hex>` line, written with mode 0600 where the
@@ -114,11 +200,27 @@ pub struct DirectEndpoints {
     pub wt: pqtlsn_transport::wt::WtEndpoint,
     #[cfg(unix)]
     pub wss: Option<pqtlsn_transport::wss::WssListener>,
+    /// The URL a tab dials for the wss listener, ticket included.
+    pub wss_url: Option<String>,
+    /// The tab tries wss first: the listener is behind a proxy (a tunnel that carries TCP only).
+    pub wss_first: bool,
+    /// The router's port mappings, removed when these are dropped.
+    pub leases: Vec<pqtlsn_transport::portmap::Lease>,
     /// Until when links are taken.
     pub until: std::time::Instant,
 }
 
 impl DirectEndpoints {
+    /// What a tab is handed to reach these endpoints now: the registration (its certificate
+    /// hashes turn every `pqtlsn_transport::wt::EPOCH_SECS`) and the wss URL.
+    pub fn link(&self) -> Result<pqtlsn_transport::registration::Link, String> {
+        Ok(pqtlsn_transport::registration::Link {
+            registration: Some(self.wt.registration().map_err(|e| e.to_string())?),
+            wss: self.wss_url.clone(),
+            wss_first: self.wss_first,
+        })
+    }
+
     /// The next link either endpoint opened within about `step`, and its admission permit.
     /// The link is marked claimed at once: the session it carries is this prover's one
     /// session with its seat.
@@ -126,7 +228,7 @@ impl DirectEndpoints {
         let (a, how) = self.accept_any(step)?;
         eprintln!("a link opened from {} over {how}", a.peer);
         a.permit.claimed(std::time::Instant::now()).ok()?;
-        Some((a.link, a.permit))
+        Some((Box::new(a.link), a.permit))
     }
 
     /// The next link either endpoint opened within about `step`, unclaimed, and what carries it.
@@ -175,36 +277,52 @@ impl DirectEndpoints {
 ///
 /// Both endpoints share one admission (the bounds are per prover, not per transport).
 pub fn bind_direct(d: &DirectArgs) -> Result<DirectEndpoints, String> {
-    let (eps, reg) = bind_endpoints(d)?;
-    if let Some(at) = eps.wss_addr() {
-        eprintln!(
-            "wss listening at {at}: a tab whose network blocks UDP opens the seat page with wss={} and is given the registration as always (it dials wss://<the registration's address>:{}/pqtlsn/<its ticket>)",
-            at.port(),
-            at.port()
-        );
+    use pqtlsn_transport::admission::{Admission, Bounds};
+    let (eps, reg) = bind_endpoints(d, &Admission::new(Bounds::default()), pqtlsn_transport::pipe::Buffers::PROVER)?;
+    for l in &eps.leases {
+        eprintln!("the router forwards {} to this host ({}, renewed while this runs, removed at exit)", l.external(), l.method());
     }
-    let text = hex::encode(reg.encode());
-    eprintln!("registration {text} (WebTransport at {}); waiting for the seat", reg.addr);
+    let link = eps.link()?;
+    eprintln!("registration {} (WebTransport at {}); waiting for the seat", hex::encode(reg.encode()), reg.addr);
+    if let (Some(at), Some(url)) = (eps.wss_addr(), &eps.wss_url) {
+        eprintln!("wss listening at {at}, dialed as {url}; the seat's page fragment: #{}", link.fragment());
+    }
     if let Some(path) = &d.registration_out {
-        write_private(path, format!("{text}\n").as_bytes())?;
+        write_private(path, format!("{}\n", link.text()).as_bytes())?;
     }
     Ok(eps)
 }
 
 /// [`bind_direct`]'s endpoints, bound, and their registration now; nothing printed or written.
-pub fn bind_endpoints(d: &DirectArgs) -> Result<(DirectEndpoints, pqtlsn_transport::registration::Registration), String> {
-    use pqtlsn_transport::admission::{Admission, Bounds};
+/// Both share `admission`; each link holds `buffers` (a prover's, or a relay's).
+pub fn bind_endpoints(
+    d: &DirectArgs,
+    admission: &pqtlsn_transport::admission::Admission,
+    buffers: pqtlsn_transport::pipe::Buffers,
+) -> Result<(DirectEndpoints, pqtlsn_transport::registration::Registration), String> {
+    use pqtlsn_transport::datagram::Datagrams;
+    use pqtlsn_transport::portmap::{map, Protocol};
     let secret = match &d.secret_file {
         Some(p) => direct_secret(p)?,
         None => pqtlsn_crypto::rng::os_seed().to_vec(),
     };
-    let admission = Admission::new(Bounds::default());
-    let wt = pqtlsn_transport::wt::WtEndpoint::bind(pqtlsn_transport::wt::WtConfig {
-        bind: d.bind,
-        public: d.public,
-        secret,
-        admission: admission.clone(),
-    })
+    let udp = pqtlsn_transport::datagram::Udp::bind(d.bind).map_err(|e| format!("WebTransport {}: {e}", d.bind))?;
+    let mut leases = Vec::new();
+    let public = match (&d.portmap, d.public) {
+        (Some(_), Some(p)) => return Err(format!("the public address {p} is given: there is no port to map")),
+        (Some(gw), None) => {
+            let lease = map(gw, Protocol::Udp, d.bind.ip(), udp.local_addr().port())
+                .map_err(|e| format!("no port mapping for WebTransport's UDP port {}: {e}", udp.local_addr().port()))?;
+            let at = lease.external();
+            leases.push(lease);
+            Some(at)
+        }
+        (None, p) => p,
+    };
+    let wt = pqtlsn_transport::wt::WtEndpoint::bind_on(
+        pqtlsn_transport::wt::WtConfig { bind: d.bind, public, secret, admission: admission.clone(), buffers },
+        Box::new(udp),
+    )
     .map_err(|e| format!("WebTransport {}: {e}", d.bind))?;
     let reg = wt.registration().map_err(|e| e.to_string())?;
     // The wss listener is Unix-only (`pqtlsn_transport::wss` runs its I/O on poll(2)): elsewhere
@@ -214,25 +332,51 @@ pub fn bind_endpoints(d: &DirectArgs) -> Result<(DirectEndpoints, pqtlsn_transpo
         return Err("wss runs on Unix only; on this platform the seat dials WebTransport".into());
     }
     #[cfg(not(unix))]
-    let wss = ();
+    let (wss, wss_url, wss_first) = ((), None, false);
     #[cfg(unix)]
-    let wss = match &d.wss {
+    let (wss, wss_url, wss_first) = match &d.wss {
         Some(w) => {
-            let (chain, key) = pqtlsn_transport::wss::load_pem(&w.fullchain, &w.privkey).map_err(|e| format!("wss certificate: {e}"))?;
+            let tls = match &w.tls {
+                WssTls::Here { fullchain, privkey } => {
+                    let (chain, key) = pqtlsn_transport::wss::load_pem(fullchain, privkey).map_err(|e| format!("wss certificate: {e}"))?;
+                    pqtlsn_transport::wss::Tls::Here { chain, key }
+                }
+                WssTls::Proxy { client_header } => {
+                    if w.url.is_none() {
+                        return Err("behind a proxy the tab dials the proxy: give its URL (--wss-url wss://<host>[:port][/prefix])".into());
+                    }
+                    pqtlsn_transport::wss::Tls::Proxy { client_header: client_header.clone() }
+                }
+            };
+            let proxied = matches!(w.tls, WssTls::Proxy { .. });
             let origins =
                 if w.origins.is_empty() { pqtlsn_transport::wss::Origins::Any } else { pqtlsn_transport::wss::Origins::Only(w.origins.clone()) };
             let l = pqtlsn_transport::wss::WssListener::bind(pqtlsn_transport::wss::WssConfig {
                 bind: w.bind,
-                chain,
-                key,
+                tls,
                 admission: admission.clone(),
                 origins,
                 ticket: reg.ticket,
+                buffers,
             })
             .map_err(|e| format!("wss {}: {e}", w.bind))?;
-            Some(l)
+            // The tab dials the URL given, else the listener at the registration's IP: through
+            // the router's mapping of its port when there is one.
+            let base = match (&w.url, &d.portmap) {
+                (Some(u), _) => u.clone(),
+                (None, Some(gw)) => {
+                    let lease = map(gw, Protocol::Tcp, w.bind.ip(), l.local_addr().port())
+                        .map_err(|e| format!("no port mapping for the wss listener's TCP port {}: {e}", l.local_addr().port()))?;
+                    let at = lease.external();
+                    leases.push(lease);
+                    pqtlsn_transport::registration::wss_base_at(at)
+                }
+                (None, None) => pqtlsn_transport::registration::wss_base_at(std::net::SocketAddr::new(reg.addr.ip(), l.local_addr().port())),
+            };
+            let url = pqtlsn_transport::registration::wss_url(&base, &reg.ticket).map_err(|e| format!("the wss URL: {e}"))?;
+            (Some(l), Some(url), proxied)
         }
-        None => None,
+        None => (None, None, false),
     };
     #[cfg(not(unix))]
     let _ = wss;
@@ -240,6 +384,9 @@ pub fn bind_endpoints(d: &DirectArgs) -> Result<(DirectEndpoints, pqtlsn_transpo
         wt,
         #[cfg(unix)]
         wss,
+        wss_url,
+        wss_first,
+        leases,
         until: std::time::Instant::now() + d.wait,
     };
     Ok((eps, reg))

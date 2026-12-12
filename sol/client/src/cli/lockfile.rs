@@ -3,9 +3,10 @@
 //! A program's publisher (or anyone) attests its `Cargo.lock` (`attest --subject PROGRAM`): every
 //! crates.io entry, with a bounty for each seat reading still missing, and the seats (by address or
 //! by measurement) and provers whose readings count, fixed then (default: the sentry's). Keepers
-//! read the wanted entries through the registry sentry as their own provers, asking seats the
-//! attestation accepts at random (live attested seats with a listed measurement included, found by
-//! their records), and are paid as the readings count (`keep`); a reader checks a lockfile against
+//! read the wanted entries through the registry sentry, asking seats the attestation accepts at
+//! random (live attested seats with a listed measurement included, found by their records), proved
+//! by the keeper's own key where the lists take it and otherwise by a listed prover its pool request
+//! names, and are paid as the readings count (`keep`); a reader checks a lockfile against
 //! the attestations of a program under its own terms (`verify`). After it completes, `watch` keeps
 //! the attestation's yanks and advisories flagged.
 //!
@@ -38,8 +39,9 @@ pub enum Cmd {
     Status(StatusArgs),
     /// Is there an attestation of the program that satisfies your terms for this lockfile?
     Verify(VerifyArgs),
-    /// Read what OPEN attestations still want, as your own prover, of seats they accept (chosen at
-    /// random), and count each reading (the bounty is paid to you, the requester).
+    /// Read what OPEN attestations still want, of seats they accept (chosen at random), as your own
+    /// prover or through a pool request naming a prover they list, and count each reading (the
+    /// bounty is paid to you, the requester).
     Keep(KeepWanted),
     /// Keep the flags of attestations accepting your seat: poll crates.io's index and OSV with
     /// ordinary HTTP; on a yank or an advisory a flag lacks, one notarized reading, then Flag.
@@ -751,8 +753,9 @@ impl<'a> Watchtower<'a> {
     }
 }
 
-/// `lockfile keep`: the entries the open attestations still want, each read as this keeper's own
-/// prover from seats the attestation and its sentry accept.
+/// `lockfile keep`: the entries the open attestations still want, each read from seats the
+/// attestation and its sentry accept, by this keeper's key or a prover both lists accept
+/// ([`crate::sentry::proving`]).
 struct WantedKeeper<'a, 'b> {
     w: &'b Watchtower<'a>,
     /// Ask only this seat.
@@ -784,17 +787,21 @@ impl Keeper for WantedKeeper<'_, '_> {
             if v.state() != la::OPEN || v.a32(L::SENTRY_PROGRAM) != self.w.sentries.program {
                 continue;
             }
-            if v.accept().prover(&me).is_err() {
-                out.note(format!("attestation {}: it counts only the provers it lists, and this key {} is not one", b58(&at), b58(&me)));
+            let sentry = Sentry::at(ctx, self.w.sentries, v.a32(L::SENTRY))?;
+            let theirs = sentry.lists().flat();
+            if let Err(why) = crate::sentry::proving(&me, &[v.accept(), theirs.accept()]) {
+                out.note(format!("attestation {}: no reading can count: {why}", b58(&at)));
                 continue;
             }
             self.w.fill_all(&at, out)?;
             let d = self.w.attestation(&at)?;
             let v = View(&d);
-            let sentry = Sentry::at(ctx, self.w.sentries, v.a32(L::SENTRY))?;
+            // The seats that hold a reading the attestation can count (through a prover it accepts).
             let mut held: HashMap<Address, Vec<Address>> = HashMap::new();
             for (_, sr) in lf::seat_readings(&ctx.chain, &sentry.ix.program, &sentry.at)? {
-                held.entry(sr.artifact).or_default().push(sr.reading.seat);
+                if v.accept().prover(&sr.reading.submitter).is_ok() {
+                    held.entry(sr.artifact).or_default().push(sr.reading.seat);
+                }
             }
             for i in 0..v.posted() {
                 let e = v.entry(i).ok_or("an entry the attestation does not hold")?;
@@ -826,12 +833,12 @@ impl Keeper for WantedKeeper<'_, '_> {
     fn work(&mut self, e: Wanted, out: &Out) -> Res<Value> {
         let ctx = self.w.ctx;
         let sentry = Sentry::at(ctx, self.w.sentries, e.sentry)?;
+        let d = self.w.attestation(&e.attestation)?;
+        let (mine, theirs) = (View(&d).accept(), sentry.lists());
+        let theirs = theirs.flat();
         let seats = match self.seat {
             Some(s) => vec![s],
             None => {
-                let d = self.w.attestation(&e.attestation)?;
-                let (mine, theirs) = (View(&d).accept(), sentry.lists());
-                let theirs = theirs.flat();
                 let mut c = crate::sentry::candidates(ctx, &[mine, theirs.accept()], &e.exclude)?;
                 c.truncate(rq::MAX_SEATS);
                 if c.is_empty() {
@@ -840,7 +847,8 @@ impl Keeper for WantedKeeper<'_, '_> {
                 c
             }
         };
-        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &seats, &mut |_, _, _| Ok(Value::Null), out)?;
+        let who = crate::sentry::proving(&ctx.keypair()?.address(), &[mine, theirs.accept()])?;
+        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &seats, who, &mut |_, _, _| Ok(Value::Null), out)?;
         row["attestation"] = b58(&e.attestation).into();
         if row["recorded"] == true && self.w.attestation(&e.attestation).is_ok_and(|d| View(&d).state() == la::OPEN) {
             let counted = self.w.fill_all(&e.attestation, out).map_err(|x| format!("recorded, but counting it failed: {x}"))?;
@@ -1103,7 +1111,12 @@ impl Keeper for WatchKeeper<'_, '_> {
             );
         }
         let mut then = |req: &Address, _: &Answer, out: &Out| Ok(flag_with(req, &me, out));
-        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &[seat], &mut then, out)?;
+        // Proved by this key if every list takes it, else by a prover every list takes.
+        let datas = e.targets.iter().map(|(at, _)| w.attestation(at)).collect::<Res<Vec<_>>>()?;
+        let theirs = sentry.lists().flat();
+        let accepts: Vec<_> = datas.iter().map(|d| View(d).accept()).chain([theirs.accept()]).collect();
+        let who = crate::sentry::proving(&me, &accepts)?;
+        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &[seat], who, &mut then, out)?;
         row["line"] = format!("{}  flagged", row["line"].as_str().unwrap_or_default()).into();
         row["kind"] = lf::kind_name(e.kind).into();
         row["listed_by_poll"] = e.listed_now.into();

@@ -10,6 +10,7 @@ use crate::out::{b58, dregg, Out};
 use crate::profile::{self, ClusterName, Res};
 use pqtlsn_sol_seat::soltx::{Address, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
+use pqtlsn_sol_wire::fees::Asked;
 use pqtlsn_sol_wire::policy;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -20,19 +21,38 @@ pub enum Cmd {
     /// Answer pool requests for their prover fee, through the profile's seats, until stopped.
     ///
     /// Each round it first finishes what it owes for the requests it committed (opens a released
-    /// response, settles once the program takes it, closes its buffers), then answers the
-    /// best-paying open pool request it is willing and able to serve: a session with one of the
-    /// request's seats (the next tried if one refuses or stalls), its upload and its one `Commit`
-    /// (with the bond, under the check), the seat's release, the answer opened and settled. Another
-    /// prover's commitment landing first is a clean loss: its upload closed, nothing else moved. One
-    /// line per answer, loss and chore; `--json`, one object per line as it happens.
+    /// response, reopens one its seat did not release by the release end, settles once the program
+    /// takes it, closes its buffers), then answers the best-paying open pool request it is willing
+    /// and able to serve: a session with one of the request's seats that is not struck from it
+    /// (the next tried if one refuses or stalls), its upload and its one `Commit` (with the bond,
+    /// under the check), the seat's release, the answer opened and settled. Another prover's
+    /// commitment landing first is a clean loss: its upload closed, nothing else moved. A
+    /// commitment its seat does not release is reopened before the deadline (its bond back) and
+    /// answered again through the next seat. One line per answer, loss and chore; `--json`, one
+    /// object per line as it happens.
     ///
-    /// What it serves is `[<profile>.prover]`: `min_fee`, `min_fee_checked` and `max_bond` (DREGG
-    /// base units), `servers` (absent: any), `seats` (names in the profile; absent: every seat it
-    /// can reach), `poll_s`. Without that section: any fee, a bond up to 1,500 DREGG, every seat.
+    /// What it serves is `[<profile>.prover]`: `min_fee`, `min_fee_checked`, `min_fee_per_kb` and
+    /// `max_bond` (DREGG base units), `servers` (absent: any), `seats` (names in the profile;
+    /// absent: every seat it can reach), `poll_s`. Without that section: the stock floors (2,000
+    /// DREGG a session, 2,900 under the check, 330 a started KiB of template), a bond up to 1,500
+    /// DREGG, every seat.
     /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file
     /// that does not exist yet, funded.
+    ///
+    /// With `[<profile>.prover.direct]` it also keeps an endpoint open that a seat in a browser tab
+    /// dials (WebTransport, and wss beside it), and serves through it a pool request that names
+    /// this prover and lists a seat the profile has no entry for (and none it has): it waits
+    /// `wait_s` for the link whose far end proves that seat's link key, and refuses every other at
+    /// its hello. It prints the endpoint's registration and keeps it, rewritten when its
+    /// certificate hashes turn, in `<PQTLSN_SOL_HOME>/<profile>/prover-direct/registration.hex`:
+    /// the tab's holder pastes it into the seat page, whose Serve then dials whenever an open
+    /// request lists the tab's seat.
     Run(RunArgs),
+    /// The registrations a seat in a browser tab dials to reach `[<profile>.prover.direct]`, one per
+    /// certificate epoch (six days) from now, computed from its kept secret without binding it:
+    /// what an operator publishes ahead (a page that carries the prover's registration picks the
+    /// one of the current epoch).
+    Registration(RegistrationArgs),
     /// A loopback HTTP endpoint through which a web page (the escrow page's "prove through my
     /// bridge", `seat/prove`) drives this machine's prover: each job creates a request with the
     /// profile's key, answers it and settles it; the page chooses the URL, the seat and how it is
@@ -45,13 +65,141 @@ pub enum Cmd {
 pub struct RunArgs {
     #[command(flatten)]
     pub keep: KeepArgs,
+    /// A relay beside this prover (`pqtlsn-sol relay`): it carries other provers' sessions, but
+    /// not for a request this prover could commit itself (it would compete for it).
+    #[command(flatten)]
+    pub relay: super::relay::RelayFlags,
+}
+
+#[derive(clap::Args)]
+pub struct RegistrationArgs {
+    /// How many epochs, the current one first.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=120))]
+    pub epochs: u64,
 }
 
 pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
     match c {
         Cmd::Run(a) => prover_run(g, a, out),
+        Cmd::Registration(a) => registration(g, &a, out),
         Cmd::Bridge(a) => bridge::run(g, a, out),
     }
+}
+
+/// The endpoint's secret file: the one `[prover.direct]` names, else
+/// `<PQTLSN_SOL_HOME>/<profile>/prover-direct.secret`.
+fn direct_secret_file(ctx: &Ctx, d: &profile::ProverDirect) -> std::path::PathBuf {
+    d.secret.as_deref().map_or_else(|| profile::home().join(&ctx.name).join("prover-direct.secret"), profile::expand)
+}
+
+/// What `[prover.direct]` binds. Its registration names `public`, else the router's mapping
+/// (`map_ports`), else `bind`, which a tab must be able to dial: an unspecified bind address
+/// (`0.0.0.0`, `::`) needs one of the other two.
+fn direct_args(ctx: &Ctx, d: &profile::ProverDirect) -> Res<pqtlsn_cli::links::DirectArgs> {
+    if d.public.is_none() && !d.map_ports && d.bind.ip().is_unspecified() {
+        return Err(format!(
+            "[{}.prover.direct] binds {}: name `public`, the address tabs dial (the registration carries it), or set map_ports = true behind a home router",
+            ctx.name, d.bind
+        ));
+    }
+    if d.public.is_some() && d.map_ports {
+        return Err(format!("[{}.prover.direct]: `public` and map_ports exclude each other (the mapping decides the public address)", ctx.name));
+    }
+    let secret = direct_secret_file(ctx, d);
+    if let Some(dir) = secret.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(pqtlsn_cli::links::DirectArgs {
+        bind: d.bind,
+        public: d.public,
+        registration_out: None,
+        wait: Duration::from_secs(d.wait_s),
+        secret_file: Some(secret),
+        wss: d.wss.as_ref().map(|w| wss_args(ctx, w)).transpose()?,
+        portmap: d.map_ports.then(pqtlsn_transport::portmap::Gateway::discover),
+    })
+}
+
+/// `[prover.direct.wss]` as the listener's arguments: TLS at the listener (`fullchain`, `privkey`)
+/// or at a proxy (`behind_proxy`, with `url`).
+fn wss_args(ctx: &Ctx, w: &profile::ProverWss) -> Res<pqtlsn_cli::links::WssArgs> {
+    use pqtlsn_cli::links::WssTls;
+    let tls = match (&w.fullchain, &w.privkey, w.behind_proxy) {
+        (Some(c), Some(k), false) => WssTls::Here { fullchain: profile::expand(c), privkey: profile::expand(k) },
+        (None, None, true) if w.url.is_some() => WssTls::Proxy { client_header: w.client_header.clone() },
+        _ => {
+            return Err(format!(
+                "[{}.prover.direct.wss]: `fullchain` and `privkey` (TLS ends at the listener), or `behind_proxy = true` with `url` (TLS ends at a proxy on this host)",
+                ctx.name
+            ))
+        }
+    };
+    Ok(pqtlsn_cli::links::WssArgs { bind: w.bind, tls, url: w.url.clone(), origins: w.origins.clone() })
+}
+
+/// The seat page's query and fragment for a link.
+fn seat_page_link(link: &pqtlsn_transport::registration::Link) -> String {
+    format!("?chain=1#{}", link.fragment())
+}
+
+/// The links of `d` (the profile of `ctx`'s `[prover.direct]`) for `epochs` certificate epochs,
+/// the current one first: each epoch's number and its link (`Link::text`: the registration's hex,
+/// or with a wss listener the fragment parameters naming its URL too), computed from the kept
+/// secret without binding anything. A mapped endpoint's address is the router's, known only once
+/// `prover run` maps it.
+pub fn registrations(ctx: &Ctx, d: &profile::ProverDirect, epochs: u64) -> Res<Vec<(u64, String)>> {
+    if d.map_ports {
+        return Err(format!(
+            "[{}.prover.direct] maps its ports: the address is the router's, known once `prover run` maps it (it writes the link to prover-direct/registration.hex)",
+            ctx.name
+        ));
+    }
+    let args = direct_args(ctx, d)?;
+    let secret = pqtlsn_cli::links::direct_secret(args.secret_file.as_deref().expect("direct_args keeps a secret"))?;
+    let at = d.public.unwrap_or(d.bind);
+    let wss = args.wss.as_ref().map(|w| {
+        let base = w.url.clone().unwrap_or_else(|| pqtlsn_transport::registration::wss_base_at(std::net::SocketAddr::new(at.ip(), w.bind.port())));
+        pqtlsn_transport::registration::wss_url(&base, &pqtlsn_transport::registration::ticket(&secret))
+    });
+    let wss = wss.transpose()?;
+    let wss_first = args.wss.as_ref().is_some_and(|w| matches!(w.tls, pqtlsn_cli::links::WssTls::Proxy { .. }));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let first = pqtlsn_transport::wt::epoch_at(now);
+    (first..first + epochs)
+        .map(|e| {
+            let reg =
+                pqtlsn_transport::wt::registration_at(&secret, at, (e * pqtlsn_transport::wt::EPOCH_SECS).max(now)).map_err(|e| e.to_string())?;
+            Ok((e, pqtlsn_transport::registration::Link { registration: Some(reg), wss: wss.clone(), wss_first }.text()))
+        })
+        .collect()
+}
+
+fn registration(g: &Global, a: &RegistrationArgs, out: &mut Out) -> Res<()> {
+    let ctx = Ctx::load(g)?;
+    let d = ctx.profile.prover.as_ref().and_then(|p| p.direct.as_ref()).ok_or_else(|| {
+        format!("profile \"{}\" has no [{}.prover.direct]: the endpoint a tab dials (bind = \"ip:port\", and public if another)", ctx.name, ctx.name)
+    })?;
+    let at = d.public.unwrap_or(d.bind);
+    let mut rows = Vec::new();
+    let links = registrations(&ctx, d, a.epochs)?;
+    for (e, text) in &links {
+        let from = e * pqtlsn_transport::wt::EPOCH_SECS;
+        out.line(format!("epoch {e} (from {}): {text}", crate::out::iso_date(from)));
+        rows.push(json!({ "epoch": e, "from_unix": from, "from": crate::out::iso_date(from), "registration": text }));
+    }
+    let now = pqtlsn_transport::registration::Link::parse(&links[0].1)?;
+    out.note(format!(
+        "each is good from its epoch's start to the end of the next epoch; a tab dials {at}{}; the seat page now: {}",
+        now.wss.as_ref().map_or_else(String::new, |u| format!(" (and {u})")),
+        seat_page_link(&now)
+    ));
+    if out.json() {
+        println!(
+            "{}",
+            json!({ "address": at.to_string(), "wss_url": now.wss, "epoch_secs": pqtlsn_transport::wt::EPOCH_SECS, "registrations": rows })
+        );
+    }
+    Ok(())
 }
 
 /// The keypair of `ctx`, made and funded when it is a local cluster's and does not exist yet.
@@ -101,29 +249,52 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
         };
         seats.insert(addr, (n.clone(), kind));
     }
-    if seats.is_empty() {
-        return Err(format!("profile \"{}\" has no seat a prover can reach (an entry with an account and tcp or relay)", ctx.name));
+    let direct = match &cfg.direct {
+        Some(d) => Some(Direct::bind(&ctx, d, out)?),
+        None => None,
+    };
+    if seats.is_empty() && direct.is_none() {
+        return Err(format!(
+            "profile \"{}\" has no seat a prover can reach (an entry with an account and tcp or relay) and no [{}.prover.direct] for tabs to dial",
+            ctx.name, ctx.name
+        ));
     }
     let pin = answer::prover_pin(&answer::prover_seed(&ctx, out)?);
     out.note(format!(
-        "prover {} (key pin {}) answers {} for at least {} DREGG ({} under the check, with a bond up to {} DREGG) through {}; paid into {}",
+        "prover {} (key pin {}) answers {} for at least {} DREGG ({} under the check, with a bond up to {} DREGG), plus {} DREGG a started KiB of template, through {}; paid into {}",
         b58(&me),
         pqtlsn_crypto::hex(&pin),
         cfg.servers.as_ref().map_or_else(|| "any server".to_string(), |s| s.join(", ")),
         dregg(cfg.min_fee),
         dregg(cfg.min_fee.max(cfg.min_fee_checked)),
         dregg(cfg.max_bond),
-        names.join(", "),
+        dregg(cfg.min_fee_per_kb),
+        names.iter().cloned().chain(direct.as_ref().map(|d| format!("tabs that dial {}", d.at))).collect::<Vec<_>>().join(", "),
         b58(&token),
     ));
+    let _relay = super::relay::beside(&ctx, &a.relay, crate::relay::Conflicts { seats: Vec::new(), prover: Some(me) }, out)?;
     let keep = KeepArgs { rounds: a.keep.rounds, every_s: a.keep.every_s.or(Some(cfg.poll_s)) };
-    let mut p = Prover { ctx: &ctx, kp, me, cfg, seats, mine: HashMap::new(), tried: HashMap::new(), skipped: HashMap::new(), resumed: false };
+    let mut p = Prover {
+        ctx: &ctx,
+        kp,
+        me,
+        cfg,
+        seats,
+        direct,
+        mine: HashMap::new(),
+        tried: HashMap::new(),
+        skipped: HashMap::new(),
+        attested: HashMap::new(),
+        resumed: false,
+    };
     keeper::run(&mut p, &keep, out)
 }
 
-/// A request this prover tried: its own failures, when it may try again, when it last did, and
-/// the request's deadline (after which it is forgotten).
+/// A request this prover tried: at which of its attempts ([`rq::ATTEMPT`]), its own failures,
+/// when it may try again, when it last did, and the request's deadline (after which it is
+/// forgotten).
 struct Tried {
+    attempt: u32,
     failures: u32,
     next: Instant,
     last: Instant,
@@ -131,8 +302,10 @@ struct Tried {
 }
 
 impl Tried {
-    fn again(&self) -> bool {
-        self.failures < MAX_ATTEMPTS && Instant::now() >= self.next
+    /// Whether to try the request again at its attempt `attempt`: a later attempt than the one
+    /// tried (the request was reopened) is new work.
+    fn again(&self, attempt: u32) -> bool {
+        attempt != self.attempt || (self.failures < MAX_ATTEMPTS && Instant::now() >= self.next)
     }
 }
 
@@ -152,13 +325,104 @@ struct Prover<'a> {
     cfg: profile::Prover,
     /// The seats it proves through: name and what runs them.
     seats: HashMap<Address, (String, policy::SeatKind)>,
+    /// The endpoint tabs dial (`[prover.direct]`).
+    direct: Option<Direct>,
     /// Requests it committed and still owes something for, or holds an upload for, with the
     /// chores that failed in a row.
     mine: HashMap<Address, u32>,
     tried: HashMap<Address, Tried>,
     /// Why each request was last passed over (reported when it changes).
     skipped: HashMap<Address, String>,
+    /// Seats a request lists that the profile has no entry for, looked up once each: whether the
+    /// base program's attestation record of it names where it answers (an attested seat a keeper
+    /// listed: reached there, `answer::reach`, its link key pinned by the seat account).
+    attested: HashMap<Address, bool>,
     resumed: bool,
+}
+
+/// The endpoint `prover run` keeps open for seats in browser tabs, and where its registration is
+/// kept for its operator to publish.
+pub struct Direct {
+    eps: std::sync::Arc<std::sync::Mutex<pqtlsn_cli::links::DirectEndpoints>>,
+    /// The address its registration names.
+    at: std::net::SocketAddr,
+    wait: Duration,
+    file: std::path::PathBuf,
+    /// The link last written to `file` (`Link::text`).
+    written: String,
+}
+
+impl Direct {
+    /// Bind `[prover.direct]`'s endpoint `d` for the profile of `ctx`, and write its registration.
+    pub fn bind(ctx: &Ctx, d: &profile::ProverDirect, out: &Out) -> Res<Self> {
+        let args = direct_args(ctx, d)?;
+        let admission = pqtlsn_transport::admission::Admission::new(pqtlsn_transport::admission::Bounds::default());
+        let (eps, reg) = pqtlsn_cli::links::bind_endpoints(&args, &admission, pqtlsn_transport::pipe::Buffers::PROVER)?;
+        let dir = profile::home().join(&ctx.name).join("prover-direct");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for l in &eps.leases {
+            out.note(format!("the router forwards {} to this host ({}, renewed while this runs, removed at exit)", l.external(), l.method()));
+        }
+        let mut me = Self {
+            eps: std::sync::Arc::new(std::sync::Mutex::new(eps)),
+            at: reg.addr,
+            wait: args.wait,
+            file: dir.join("registration.hex"),
+            written: String::new(),
+        };
+        me.refresh(out)?;
+        Ok(me)
+    }
+
+    /// How a session reaches the tab that dials this endpoint: links taken until its wait passed.
+    #[must_use]
+    pub fn reach(&self) -> answer::Reach {
+        answer::Reach::Listening(self.eps.clone(), self.wait)
+    }
+
+    /// The link written last (the registration's hex, or the fragment parameters naming its wss URL
+    /// too), and the file it is kept in.
+    #[must_use]
+    pub fn registration(&self) -> (&str, &std::path::Path) {
+        (&self.written, &self.file)
+    }
+
+    /// Write the endpoint's link when it changed (its certificate hashes turn every
+    /// `pqtlsn_transport::wt::EPOCH_SECS`), and say so.
+    fn refresh(&mut self, out: &Out) -> Res<()> {
+        let link =
+            self.eps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).link().map_err(|e| format!("the direct endpoint's link: {e}"))?;
+        let text = link.text();
+        if text != self.written {
+            pqtlsn_cli::links::write_private(&self.file, format!("{text}\n").as_bytes())?;
+            out.note(format!(
+                "tabs dial {} (WebTransport{}); link {text}, kept in {}: a tab seat's holder pastes it into the seat page ({}) and presses Serve",
+                self.at,
+                link.wss.as_ref().map_or_else(String::new, |u| format!(", and {u}")),
+                self.file.display(),
+                seat_page_link(&link),
+            ));
+            self.written = text;
+        }
+        Ok(())
+    }
+}
+
+/// The seat of the request whose account is `d` that a tab dialing this prover's endpoint is
+/// taken to be: with an endpoint (`direct`), a pool request that names this prover (`me`) and
+/// lists no seat of `seats` (the profile's) is served through the first seat it lists, whose
+/// holder was told this prover's registration. The session runs only with the link whose far end
+/// proves that seat's link key.
+#[must_use]
+pub fn tab_seat(seats: &HashMap<Address, (String, policy::SeatKind)>, direct: bool, me: &Address, d: &[u8]) -> Option<Address> {
+    if !direct || key_at(d, rq::PROVER) != *me {
+        return None;
+    }
+    let listed = rq::seats(d)?;
+    if listed.iter().any(|s| seats.contains_key(s)) {
+        return None;
+    }
+    listed.first().copied()
 }
 
 /// One piece of work.
@@ -168,8 +432,9 @@ enum Entry {
     /// A read or a write that failed while finding work (what, why): reported as a failed row,
     /// the work found beside it still done.
     Failed(String, String),
-    /// Answer a pool request through these of its seats (as it lists them).
-    Answer { request: Address, url: String, fee: u64, seats: Vec<Address> },
+    /// Answer a pool request through these of its seats (as it lists them), at its attempt
+    /// `attempt`, sending the template read from its template buffer.
+    Answer { request: Address, url: String, template: Vec<u8>, fee: u64, attempt: u32, seats: Vec<Address> },
 }
 
 /// The engine of every session a prover runs.
@@ -183,33 +448,31 @@ fn key_at(d: &[u8], at: usize) -> Address {
     d.get(at..at + 32).and_then(|b| b.try_into().ok()).unwrap_or([0; 32])
 }
 
+fn u32_at(d: &[u8], at: usize) -> u32 {
+    d.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+}
+
 /// The request's URL as stored.
 fn url_of(d: &[u8]) -> Option<String> {
     let n = usize::from(u16::from_le_bytes(d.get(rq::URL_LEN..rq::URL_LEN + 2)?.try_into().ok()?));
     String::from_utf8(d.get(rq::URL..rq::URL + n.min(rq::MAX_URL))?.to_vec()).ok()
 }
 
-/// The least prover fee this prover takes for the request whose account is `d`: `min_fee`, and
-/// under the response check the greater of that and `min_fee_checked`.
-fn fee_floor(cfg: &profile::Prover, d: &[u8]) -> u64 {
-    if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS == 0 {
-        cfg.min_fee
-    } else {
-        cfg.min_fee.max(cfg.min_fee_checked)
-    }
-}
-
-/// Why this prover will not serve the request whose account is `d` at `slot`, or the URL it asks
-/// and the listed seats it would run the session with, in the request's order.
+/// Why this prover will not serve the request whose account is `d` at `slot`, `template` the
+/// template its template buffer holds (`rq::request_template`: `None` when there is none that
+/// checks), or the URL it asks and the listed seats it would run the session with, in the
+/// request's order.
 ///
 /// # Seam contract: prover to chain
 ///
 /// *The prover guarantees:* it spends a session on a request (and under a check bonds its
 /// commitment) only after this function took it: an open pool request this key may commit, at
 /// least [`answer::SESSION_SLOTS`] before its deadline, at a fee and a bond its operator accepts,
-/// whose policy the table takes ([`policy::request`]) and a session of its engine serves over one
-/// of its listed seats this prover reaches ([`policy::servable_by`]), whose template is the plain
-/// GET of its URL and whose server identity is that URL's host with the pinned key.
+/// whose policy the table takes ([`policy::request`]) and a session of its engine serves (the
+/// engines the request allows included) over one of its listed seats that this prover reaches
+/// and that is not struck from it ([`policy::servable_by`]), whose template is one this client
+/// sends to its URL's host in the template's own bytes, and whose server identity is that host
+/// with the pinned key.
 ///
 /// *It assumes:* the view of the first RPC endpoint that answers (the RPC provider is trusted for the
 /// chain). A view that lies can make it run a session for a request it cannot then commit; what
@@ -219,6 +482,7 @@ pub fn servable(
     seats: &HashMap<Address, (String, policy::SeatKind)>,
     me: &Address,
     d: &[u8],
+    template: Option<&[u8]>,
     slot: u64,
 ) -> Result<(String, Vec<Address>), String> {
     if !rq::is_request(d) {
@@ -239,12 +503,13 @@ pub fn servable(
     if !rq::may_commit(d, me) {
         return Err("names another prover".into());
     }
+    // The least it takes, by the rule every party prices with: its session floor (the greater
+    // one under the check) and each started KiB of the template.
     let fee = u64_at(d, rq::PROVER_FEE);
-    let floor = fee_floor(cfg, d);
-    if fee < floor {
+    let floor = cfg.floors().floor(Asked::of_request(d).ok_or("not a request of this layout")?);
+    if fee < floor.total {
         let terms = if d[rq::PROVER_PAY] == rq::PAY_ON_MATCH { " (paid only on a match)" } else { "" };
-        let checked = if floor > cfg.min_fee { " (min_fee_checked: a checked request)" } else { "" };
-        return Err(format!("prover fee {} DREGG{terms} below {} DREGG{checked}", dregg(fee), dregg(floor)));
+        return Err(format!("prover fee {} DREGG{terms} below {}", dregg(fee), answer::floor_line(&floor)));
     }
     if rq::check(d).unwrap_or(0) & rq::CHECK_TAGS != 0 {
         let bond = rq::bond(d).unwrap_or(u64::MAX);
@@ -253,16 +518,15 @@ pub fn servable(
         }
     }
     let url = url_of(d).ok_or("no URL")?;
-    let r = pqtlsn_cli::notarize::Request::get(&url)?;
-    if cfg.servers.as_ref().is_some_and(|s| !s.iter().any(|h| h.eq_ignore_ascii_case(&r.url.host))) {
-        return Err(format!("server {} not served", r.url.host));
+    let u = pqtlsn_cli::notarize::parse_https_url(&url)?;
+    if cfg.servers.as_ref().is_some_and(|s| !s.iter().any(|h| h.eq_ignore_ascii_case(&u.host))) {
+        return Err(format!("server {} not served", u.host));
     }
-    if pqtlsn_tls::request::template_digest(&r.template()?.0) != key_at(d, rq::TEMPLATE) {
-        return Err("its template is not the plain GET of its URL".into());
-    }
+    let template = template.ok_or("no template buffer holding the template it names")?;
+    pqtlsn_cli::notarize::Request::of_template(&u, template).map_err(|e| format!("its template: {e}"))?;
     // The statement names the URL's host and the key the server presents; the program checks it
     // against SERVER_ID at Commit.
-    let id = pqtlsn_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, r.url.host.as_bytes(), &key_at(d, rq::SPKI_SHA256));
+    let id = pqtlsn_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, u.host.as_bytes(), &key_at(d, rq::SPKI_SHA256));
     if id != Some(key_at(d, rq::SERVER_ID)) {
         return Err("its SERVER_ID is not its URL's host with its pinned key".into());
     }
@@ -271,9 +535,17 @@ pub fn servable(
     if reached.is_empty() {
         return Err("lists no seat this prover reaches".into());
     }
-    let mine: Vec<Address> = reached.iter().filter(|s| policy::servable_by(&policy, ENGINE, seats[**s].1)).map(|s| **s).collect();
+    let live: Vec<&Address> = reached.into_iter().filter(|s| !rq::struck(d, s)).collect();
+    if live.is_empty() {
+        return Err("every seat it lists that this prover reaches is struck from it (it endorsed and did not release)".into());
+    }
+    let mine: Vec<Address> = live.iter().filter(|s| policy::servable_by(&policy, ENGINE, seats[**s].1)).map(|s| **s).collect();
     if mine.is_empty() {
-        return Err(format!("no session of the {} engine serves its policy over the seats it lists that this prover reaches", ENGINE.name()));
+        return Err(format!(
+            "it allows the {} engines: no session of this prover's {} engine serves its policy over the seats it lists that this prover reaches",
+            policy.engines.name(),
+            ENGINE.name()
+        ));
     }
     Ok((url, mine))
 }
@@ -303,6 +575,11 @@ impl Keeper for Prover<'_> {
     /// row of its own ([`Entry::Failed`]) and never hides the chores already found.
     fn wanted(&mut self, out: &Out) -> Res<Vec<Entry>> {
         let mut wanted = Vec::new();
+        if let Some(d) = &mut self.direct {
+            if let Err(e) = d.refresh(out) {
+                wanted.push(Entry::Failed("registration".into(), e));
+            }
+        }
         let program = self.ctx.base();
         // What an earlier run left: every request this key committed, and every pool request
         // still on-chain beside which this key holds an upload (a run that stopped between its
@@ -360,16 +637,63 @@ impl Keeper for Prover<'_> {
                 0
             }
         };
-        let mut best: Option<(u64, Address, String, Vec<Address>)> = None;
-        match self.list(&[(rq::STATE, &[rq::OPEN]), (rq::MODE, &[rq::MODE_POOL])]) {
+        let mut best: Option<(u64, Entry)> = None;
+        let open = self.list(&[(rq::STATE, &[rq::OPEN]), (rq::MODE, &[rq::MODE_POOL])]).and_then(|listed| {
+            // Each request's template buffer, read beside it.
+            let buffers: Vec<Address> =
+                listed.iter().map(|(k, d)| self.ctx.ix().map(|ix| ix.pdas.template(&key_at(d, rq::REQUESTER), k))).collect::<Res<_>>()?;
+            let read = self.ctx.chain.accounts(&buffers)?;
+            Ok(listed.into_iter().zip(read).map(|((k, d), b)| (k, d, b.filter(|b| b.owner == program).map(|b| b.data))).collect::<Vec<_>>())
+        });
+        match open {
             Err(e) => wanted.push(Entry::Failed("discovery".into(), format!("listing pool requests: {e}"))),
             Ok(listed) => {
-                for (key, d) in listed {
-                    if self.tried.get(&key).is_some_and(|t| !t.again()) {
+                let mut unknown: Vec<Address> = Vec::new();
+                for s in listed.iter().flat_map(|(_, d, _)| rq::seats(d).unwrap_or_default().to_vec()) {
+                    if !self.seats.contains_key(&s) && !self.attested.contains_key(&s) && !unknown.contains(&s) {
+                        unknown.push(s);
+                    }
+                }
+                for chunk in unknown.chunks(100) {
+                    let records: Vec<Address> = chunk.iter().map(|s| crate::attest::attestation_address(&program, s)).collect();
+                    match self.ctx.chain.accounts(&records) {
+                        Ok(got) => {
+                            for (s, a) in chunk.iter().zip(got) {
+                                let at = a.filter(|a| a.owner == program).and_then(|a| crate::sentry::record_endpoint(&a.data));
+                                self.attested.insert(*s, at.is_some());
+                            }
+                        }
+                        Err(e) => wanted.push(Entry::Failed("discovery".into(), format!("reading attestation records: {e}"))),
+                    }
+                }
+                for (key, d, buffer) in listed {
+                    let attempt = u32_at(&d, rq::ATTEMPT);
+                    if self.tried.get(&key).is_some_and(|t| !t.again(attempt)) {
                         continue;
                     }
+                    let template = buffer.as_deref().and_then(|b| rq::request_template(&pqtlsn_crypto::keccak::Keccak256, &key, &d, b));
                     // The requester chose the URL: its host must resolve to public addresses only.
-                    let r = servable(&self.cfg, &self.seats, &self.me, &d, slot).and_then(|(url, seats)| {
+                    // A tab that dials this prover's endpoint is one more seat it reaches, and so is
+                    // a listed attested seat whose record names where it answers.
+                    let tab = tab_seat(&self.seats, self.direct.is_some(), &self.me, &d);
+                    let attested: Vec<Address> =
+                        rq::seats(&d).unwrap_or_default().iter().copied().filter(|s| self.attested.get(s) == Some(&true)).collect();
+                    let more;
+                    let reached = if tab.is_none() && attested.is_empty() {
+                        &self.seats
+                    } else {
+                        more = self
+                            .seats
+                            .clone()
+                            .into_iter()
+                            .chain(tab.map(|t| (t, ("a tab dialing this prover".to_string(), policy::SeatKind::Browser))))
+                            .chain(
+                                attested.into_iter().map(|s| (s, ("an attested seat, where its record says".to_string(), policy::SeatKind::Daemon))),
+                            )
+                            .collect::<HashMap<_, _>>();
+                        &more
+                    };
+                    let r = servable(&self.cfg, reached, &self.me, &d, template, slot).and_then(|(url, seats)| {
                         let bond = rq::bond(&d).unwrap_or(0);
                         if bond > funds {
                             return Err(format!("its commitment posts a bond of {} DREGG; this key holds {}", dregg(bond), dregg(funds)));
@@ -381,7 +705,8 @@ impl Keeper for Prover<'_> {
                         Ok((url, seats)) => {
                             let fee = u64_at(&d, rq::PROVER_FEE);
                             if best.as_ref().is_none_or(|b| fee > b.0) {
-                                best = Some((fee, key, url, seats));
+                                let template = template.map(<[u8]>::to_vec).unwrap_or_default();
+                                best = Some((fee, Entry::Answer { request: key, url, template, fee, attempt, seats }));
                             }
                         }
                         Err(why) => {
@@ -393,8 +718,8 @@ impl Keeper for Prover<'_> {
                 }
             }
         }
-        if let Some((fee, request, url, seats)) = best {
-            wanted.push(Entry::Answer { request, url, fee, seats });
+        if let Some((_, e)) = best {
+            wanted.push(e);
         }
         Ok(wanted)
     }
@@ -417,6 +742,7 @@ impl Keeper for Prover<'_> {
                         *failures = 0;
                         let what = match c {
                             Chore::Open => "opened",
+                            Chore::Reopen => "reopened (its seat did not release; its bond back)",
                             Chore::Settle => "settled",
                             Chore::CloseBuffer => "buffer closed",
                             Chore::Wait | Chore::Done => "nothing",
@@ -435,14 +761,18 @@ impl Keeper for Prover<'_> {
                     }
                 }
             }
-            Entry::Answer { request, url, fee, seats } => {
+            Entry::Answer { request, url, template, fee, attempt, seats } => {
                 let deadline = self.ctx.chain.account(&request)?.map_or(0, |a| u64_at(&a.data, rq::DEADLINE_SLOT));
-                let t = self.tried.entry(request).or_insert(Tried { failures: 0, next: Instant::now(), last: Instant::now(), deadline });
+                let t = self.tried.entry(request).or_insert(Tried { attempt, failures: 0, next: Instant::now(), last: Instant::now(), deadline });
+                if t.attempt != attempt {
+                    (t.attempt, t.failures) = (attempt, 0);
+                }
                 (t.last, t.next) = (Instant::now(), Instant::now() + RETRY);
-                let r = self.answer_one(&request, &url, fee, seats, out);
+                let r = self.answer_one(&request, &url, &template, fee, seats, out);
                 if let Some(t) = self.tried.get_mut(&request) {
-                    // Answered or lost: the request is committed, never tried again. Failed: again
-                    // after RETRY, a bounded number of times, while it stays open.
+                    // Answered or lost: the attempt is committed, not tried again (a reopened
+                    // request is a later attempt). Failed: again after RETRY, a bounded number of
+                    // times, while it stays open.
                     t.failures = if r.is_ok() { u32::MAX } else { t.failures.saturating_add(1) };
                 }
                 r
@@ -452,13 +782,13 @@ impl Keeper for Prover<'_> {
 }
 
 impl Prover<'_> {
-    /// Answer `request` through `seats`, or lose it to a commitment that landed first. Whatever
-    /// happens, the request is followed afterwards for what this key is owed or holds there (its
-    /// settlement, an upload left behind).
-    fn answer_one(&mut self, request: &Address, url: &str, fee: u64, seats: Vec<Address>, out: &Out) -> Res<Value> {
+    /// Answer `request` through `seats`, sending `template`, or lose it to a commitment that
+    /// landed first. Whatever happens, the request is followed afterwards for what this key is
+    /// owed or holds there (its settlement, an upload left behind).
+    fn answer_one(&mut self, request: &Address, url: &str, template: &[u8], fee: u64, seats: Vec<Address>, out: &Out) -> Res<Value> {
         let ctx = self.ctx;
         let d = crate::finish::request(ctx, request)?;
-        let mut r = pqtlsn_cli::notarize::Request::get(url)?;
+        let mut r = pqtlsn_cli::notarize::Request::of_template(&pqtlsn_cli::notarize::parse_https_url(url)?, template)?;
         // Resolved and checked once; every connection below dials these addresses.
         r.url.pin = pqtlsn_cli::public::resolve_public(&r.url.host, r.url.port)?;
         // The server presents the pinned key now, at the public addresses checked: otherwise the
@@ -484,7 +814,13 @@ impl Prover<'_> {
             spki_sha256: Some(pinned),
             template: Some(key_at(&d, rq::TEMPLATE)),
         };
-        let outcome = answer::attempt(ctx, request, &q, None, pqtlsn_mpc::session::Engine::Authenticated, out);
+        // A seat the profile has no entry for, and no attestation record naming where it answers,
+        // is a tab that dials this prover's endpoint.
+        let reach_by = match (q.seats.as_slice(), &self.direct) {
+            ([s], Some(d)) if !self.seats.contains_key(s) && self.attested.get(s) != Some(&true) => Some(d.reach()),
+            _ => None,
+        };
+        let outcome = answer::attempt(ctx, request, &q, reach_by, pqtlsn_mpc::session::Engine::Authenticated, out);
         self.mine.entry(*request).or_insert(0);
         match outcome? {
             answer::Outcome::Lost { by } => Ok(json!({
@@ -519,15 +855,27 @@ impl Prover<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pqtlsn_sol_wire::fees::Floors;
 
     const SEAT: [u8; 32] = [5; 32];
 
     fn cfg() -> profile::Prover {
-        profile::Prover { min_fee: 100, servers: Some(vec!["api.kraken.com".into()]), ..profile::Prover::default() }
+        profile::Prover {
+            min_fee: 100,
+            min_fee_checked: 0,
+            min_fee_per_kb: 0,
+            servers: Some(vec!["api.kraken.com".into()]),
+            ..profile::Prover::default()
+        }
     }
 
     fn seats() -> HashMap<Address, (String, policy::SeatKind)> {
         HashMap::from([(SEAT, ("mine".to_string(), policy::SeatKind::Daemon))])
+    }
+
+    /// The template of a plain GET of `url`, as its template buffer holds it.
+    fn template(url: &str) -> Vec<u8> {
+        pqtlsn_cli::notarize::Request::get(url).unwrap().template().unwrap().0
     }
 
     fn request(url: &str) -> Vec<u8> {
@@ -542,7 +890,9 @@ mod tests {
         d[rq::URL_LEN..rq::URL_LEN + 2].copy_from_slice(&(url.len() as u16).to_le_bytes());
         d[rq::URL..rq::URL + url.len()].copy_from_slice(url.as_bytes());
         let r = pqtlsn_cli::notarize::Request::get(url).unwrap();
-        d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&pqtlsn_tls::request::template_digest(&r.template().unwrap().0));
+        let t = r.template().unwrap().0;
+        d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&pqtlsn_tls::request::template_digest(&t));
+        d[rq::TEMPLATE_LEN..rq::TEMPLATE_LEN + 2].copy_from_slice(&(t.len() as u16).to_le_bytes());
         d[rq::SPKI_SHA256..rq::SPKI_SHA256 + 32].copy_from_slice(&[0x5b; 32]);
         let id = pqtlsn_wire::digest::server_id(&pqtlsn_crypto::keccak::Keccak256, r.url.host.as_bytes(), &[0x5b; 32]).unwrap();
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&id);
@@ -555,60 +905,85 @@ mod tests {
     fn serves_only_what_it_is_configured_and_able_to() {
         let (c, s, me) = (cfg(), seats(), [1; 32]);
         let url = "https://api.kraken.com/0/public/Time";
-        let ok = request(url);
-        assert_eq!(servable(&c, &s, &me, &ok, 10).unwrap(), (url.to_string(), vec![SEAT]));
+        let (ok, tpl) = (request(url), template(url));
+        assert_eq!(servable(&c, &s, &me, &ok, Some(&tpl), 10).unwrap(), (url.to_string(), vec![SEAT]));
         // A session must have room before the deadline.
-        assert!(servable(&c, &s, &me, &ok, 1000 - answer::SESSION_SLOTS - 1).is_ok());
-        assert!(servable(&c, &s, &me, &ok, 1000 - answer::SESSION_SLOTS).unwrap_err().contains("deadline"));
+        assert!(servable(&c, &s, &me, &ok, Some(&tpl), 1000 - answer::SESSION_SLOTS - 1).is_ok());
+        assert!(servable(&c, &s, &me, &ok, Some(&tpl), 1000 - answer::SESSION_SLOTS).unwrap_err().contains("deadline"));
         let mut cheap = ok.clone();
         cheap[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&99u64.to_le_bytes());
-        assert!(servable(&c, &s, &me, &cheap, 10).unwrap_err().contains("below"));
+        assert!(servable(&c, &s, &me, &cheap, Some(&tpl), 10).unwrap_err().contains("below"));
         let mut other = ok.clone();
         other[rq::PROVER..rq::PROVER + 32].copy_from_slice(&[2; 32]);
-        assert!(servable(&c, &s, &me, &other, 10).unwrap_err().contains("another prover"));
+        assert!(servable(&c, &s, &me, &other, Some(&tpl), 10).unwrap_err().contains("another prover"));
         let mut named = ok.clone();
         named[rq::PROVER..rq::PROVER + 32].copy_from_slice(&me);
-        assert!(servable(&c, &s, &me, &named, 10).is_ok());
-        let mut tpl = ok.clone();
-        tpl[rq::TEMPLATE] ^= 1;
-        assert!(servable(&c, &s, &me, &tpl, 10).unwrap_err().contains("template"));
+        assert!(servable(&c, &s, &me, &named, Some(&tpl), 10).is_ok());
+        // The template comes from its buffer, in the form this client sends: none (no buffer, or
+        // one that does not check), one with a hole, or one for another host, is passed over; a
+        // POST with headers and a body of kilobytes is served.
+        assert!(servable(&c, &s, &me, &ok, None, 10).unwrap_err().contains("template buffer"));
+        let held = pqtlsn_cli::notarize::Request {
+            headers: vec!["X-Key: k".into()],
+            redact_headers: vec!["X-Key".into()],
+            ..pqtlsn_cli::notarize::Request::get(url).unwrap()
+        };
+        assert!(servable(&c, &s, &me, &ok, Some(&held.template().unwrap().0), 10).unwrap_err().contains("template"));
+        assert!(servable(&c, &s, &me, &ok, Some(&template("https://example.com/x")), 10).unwrap_err().contains("template"));
+        let post = pqtlsn_cli::notarize::Request {
+            headers: vec!["Content-Type: application/json".into()],
+            data: Some(vec![b' '; 12_000]),
+            ..pqtlsn_cli::notarize::Request::get(url).unwrap()
+        };
+        assert!(servable(&c, &s, &me, &ok, Some(&post.template().unwrap().0), 10).is_ok());
+        // A struck seat is no seat to run a session with.
+        let mut struck = ok.clone();
+        struck[rq::STRUCK] = 1;
+        assert!(servable(&c, &s, &me, &struck, Some(&tpl), 10).unwrap_err().contains("struck"));
+        // The per-kB floor: a template's every started KiB at min_fee_per_kb, on top of min_fee.
+        let kb = profile::Prover { min_fee: 40, min_fee_per_kb: 60, ..cfg() };
+        assert!(servable(&kb, &s, &me, &ok, Some(&tpl), 10).is_ok(), "40 + 60 for one started KiB: the fee of 100");
+        let mut big = ok.clone();
+        big[rq::TEMPLATE_LEN..rq::TEMPLATE_LEN + 2].copy_from_slice(&1025u16.to_le_bytes());
+        assert!(servable(&kb, &s, &me, &big, Some(&tpl), 10).unwrap_err().contains("min_fee_per_kb"), "two started KiB: 160");
         let mut seat = ok.clone();
         seat[rq::SEATS] ^= 1;
-        assert!(servable(&c, &s, &me, &seat, 10).unwrap_err().contains("seat"));
+        assert!(servable(&c, &s, &me, &seat, Some(&tpl), 10).unwrap_err().contains("seat"));
         // Any of its seats: a request listing an unknown seat first and this prover's second is
         // served through the second alone.
         let mut two = ok.clone();
         two[rq::N_SEATS] = 2;
         two[rq::SEATS..rq::SEATS + 32].copy_from_slice(&[6; 32]);
         two[rq::SEATS + 32..rq::SEATS + 64].copy_from_slice(&SEAT);
-        assert_eq!(servable(&c, &s, &me, &two, 10).unwrap().1, vec![SEAT]);
-        assert!(servable(&c, &s, &me, &request("https://example.com/x"), 10).unwrap_err().contains("not served"));
+        assert_eq!(servable(&c, &s, &me, &two, Some(&tpl), 10).unwrap().1, vec![SEAT]);
+        assert!(servable(&c, &s, &me, &request("https://example.com/x"), Some(&tpl), 10).unwrap_err().contains("not served"));
         let mut id = ok.clone();
         id[rq::SERVER_ID] ^= 1;
-        assert!(servable(&c, &s, &me, &id, 10).unwrap_err().contains("SERVER_ID"));
+        assert!(servable(&c, &s, &me, &id, Some(&tpl), 10).unwrap_err().contains("SERVER_ID"));
         let mut own = ok.clone();
         own[rq::MODE] = rq::MODE_SELF;
-        assert!(servable(&c, &s, &me, &own, 10).is_err());
+        assert!(servable(&c, &s, &me, &own, Some(&tpl), 10).is_err());
         // Only an open request: one committed (by anyone) is no session's.
         let mut committed = ok.clone();
         committed[rq::STATE] = rq::COMMITTED;
-        assert!(servable(&c, &s, &me, &committed, 10).unwrap_err().contains("not open"));
+        assert!(servable(&c, &s, &me, &committed, Some(&tpl), 10).unwrap_err().contains("not open"));
         // A checked request: served with the stock profile's bond, priced at min_fee_checked.
         let mut checked = ok.clone();
         checked[rq::CHECK] = rq::CHECK_TAGS;
-        checked[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&answer::SEAT_FEE.to_le_bytes());
-        checked[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&rq::builder_share(answer::SEAT_FEE).to_le_bytes());
-        assert!(servable(&c, &s, &me, &checked, 10).is_ok(), "the default max_bond covers a default seat fee's bond");
-        assert!(servable(&profile::Prover { max_bond: rq::bond(&checked).unwrap() - 1, ..cfg() }, &s, &me, &checked, 10)
+        let stock_seat = Floors::SEAT.floor(Asked::of_request(&checked).unwrap()).total;
+        checked[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&stock_seat.to_le_bytes());
+        checked[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&rq::builder_share(stock_seat).to_le_bytes());
+        assert!(servable(&c, &s, &me, &checked, Some(&tpl), 10).is_ok(), "the default max_bond covers a stock seat fee's bond");
+        assert!(servable(&profile::Prover { max_bond: rq::bond(&checked).unwrap() - 1, ..cfg() }, &s, &me, &checked, Some(&tpl), 10)
             .unwrap_err()
             .contains("bond"));
         let pricey = profile::Prover { min_fee_checked: 101, ..cfg() };
-        assert!(servable(&pricey, &s, &me, &checked, 10).unwrap_err().contains("min_fee_checked"));
-        assert!(servable(&pricey, &s, &me, &ok, 10).is_ok(), "min_fee_checked does not price an unchecked request");
+        assert!(servable(&pricey, &s, &me, &checked, Some(&tpl), 10).unwrap_err().contains("min_fee_checked"));
+        assert!(servable(&pricey, &s, &me, &ok, Some(&tpl), 10).is_ok(), "min_fee_checked does not price an unchecked request");
         // The table judges the policy: a pool request with a tail is the program's refusal.
         let mut tail = ok;
         tail[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL;
-        assert_eq!(servable(&c, &s, &me, &tail, 10).unwrap_err(), policy::Rule::PoolTail.why());
+        assert_eq!(servable(&c, &s, &me, &tail, Some(&tpl), 10).unwrap_err(), policy::Rule::PoolTail.why());
         for r in policy::Request::all().filter(|r| r.mode == policy::Mode::Pool && policy::request(r).is_ok()) {
             for kind in [policy::SeatKind::Daemon, policy::SeatKind::Browser] {
                 assert!(policy::servable_by(&r, ENGINE, kind), "{r:?} over a {} seat: never served", kind.name());
@@ -616,13 +991,78 @@ mod tests {
         }
     }
 
+    /// With an endpoint tabs dial, a pool request that names this prover and lists no seat of the
+    /// profile is served through its first listed seat, a browser seat, which the table serves
+    /// under this prover's engine; one open to any prover, one naming another, or one listing a seat
+    /// the profile reaches is not, and without the endpoint none is.
+    #[test]
+    fn a_tab_seat_is_served_only_for_a_request_that_names_this_prover() {
+        let (c, me) = (cfg(), [1; 32]);
+        let url = "https://api.kraken.com/0/public/Time";
+        let tpl = template(url);
+        let none = HashMap::new();
+        let mut d = request(url);
+        let tab = [9; 32];
+        d[rq::SEATS..rq::SEATS + 32].copy_from_slice(&tab);
+        assert_eq!(tab_seat(&none, true, &me, &d), None, "open to any prover: no tab dials an unnamed one");
+        d[rq::PROVER..rq::PROVER + 32].copy_from_slice(&me);
+        assert_eq!(tab_seat(&none, true, &me, &d), Some(tab));
+        assert_eq!(tab_seat(&none, false, &me, &d), None, "no endpoint: nothing dials it");
+        assert_eq!(tab_seat(&none, true, &[2; 32], &d), None, "names another prover");
+        let mut both = d.clone();
+        both[rq::N_SEATS] = 2;
+        both[rq::SEATS + 32..rq::SEATS + 64].copy_from_slice(&SEAT);
+        assert_eq!(tab_seat(&seats(), true, &me, &both), None, "a seat the profile reaches is dialed instead");
+        let with_tab: HashMap<_, _> = [(tab, ("tab".to_string(), policy::SeatKind::Browser))].into();
+        assert_eq!(servable(&c, &with_tab, &me, &d, Some(&tpl), 10).unwrap().1, vec![tab]);
+        assert!(servable(&c, &none, &me, &d, Some(&tpl), 10).unwrap_err().contains("reaches"), "without the tab: passed over");
+    }
+
     /// A `[prover]` section that names no `max_bond` gets the default, as `Prover::default()` does:
-    /// the stock daemon serves checked requests.
+    /// the stock daemon serves checked requests, up to a stock seat's fee for the longest template
+    /// a pool request carries.
     #[test]
     fn a_profile_without_max_bond_bonds_by_default() {
         let p: profile::Prover = toml::from_str("min_fee = 5").unwrap();
         assert_eq!((p.min_fee, p.max_bond), (5, profile::Prover::default().max_bond));
-        assert!(p.max_bond >= answer::SEAT_FEE + rq::builder_share(answer::SEAT_FEE));
+        let longest = Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, checked: true }).total;
+        assert!(p.max_bond >= longest + rq::builder_share(longest), "{longest}");
+    }
+
+    /// A stock prover daemon prices a pool request by its template's size: a 12 kB template
+    /// offered the fees a client offers by default for a 1 kB one is passed over, and so refused
+    /// by a stock seat at its hello (`check_seat_fee` on the profile's stock seat floors); the
+    /// fees the client offers by default for the 12 kB template are taken by both.
+    #[test]
+    fn a_twelve_kilobyte_pool_request_is_priced_by_its_size() {
+        use pqtlsn_sol_seat::chain::{check_seat_fee, Registration};
+        let (s, me) = (seats(), [1; 32]);
+        let url = "https://api.kraken.com/0/public/Time";
+        let post = pqtlsn_cli::notarize::Request {
+            headers: vec!["Content-Type: application/json".into()],
+            data: Some(vec![b' '; 12_000]),
+            ..pqtlsn_cli::notarize::Request::get(url).unwrap()
+        };
+        let tpl = post.template().unwrap().0;
+        let mut d = request(url);
+        d[rq::CHECK] = rq::CHECK_TAGS;
+        d[rq::TEMPLATE_LEN..rq::TEMPLATE_LEN + 2].copy_from_slice(&(tpl.len() as u16).to_le_bytes());
+        let offer = |d: &mut Vec<u8>, template_len: usize| {
+            let (seat, prover) = answer::default_fees(&[profile::Seat::default().floors()], true, Asked { template_len, checked: true });
+            let (seat, prover) = (seat.total, prover.unwrap().total);
+            d[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&prover.to_le_bytes());
+            d[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&seat.to_le_bytes());
+            d[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&rq::builder_share(seat).to_le_bytes());
+        };
+        let stock = profile::Prover::default();
+        let seat = profile::Seat::default().floors();
+        offer(&mut d, 1_000);
+        let why = servable(&stock, &s, &me, &d, Some(&tpl), 10).unwrap_err();
+        assert!(why.contains("below") && why.contains("min_fee_per_kb"), "{why}");
+        assert!(check_seat_fee(&Registration::read(&d).unwrap(), &seat).is_err(), "a stock seat refuses it too");
+        offer(&mut d, tpl.len());
+        assert!(servable(&stock, &s, &me, &d, Some(&tpl), 10).is_ok(), "the client's default for 12 kB");
+        assert!(check_seat_fee(&Registration::read(&d).unwrap(), &seat).is_ok());
     }
 
     /// The group's options are consistent.
@@ -637,14 +1077,16 @@ mod tests {
         T::command().debug_assert();
     }
 
-    /// A request it failed on is tried again after RETRY, a bounded number of times.
+    /// A request it failed on is tried again after RETRY, a bounded number of times; one it
+    /// answered or lost is tried again only once reopened.
     #[test]
     fn a_failed_request_is_tried_again_a_bounded_number_of_times() {
         let now = Instant::now();
-        let t = |failures: u32, next: Instant| Tried { failures, next, last: now, deadline: 0 };
-        assert!(t(0, now).again() && t(2, now).again());
-        assert!(!t(3, now).again(), "bounded");
-        assert!(!t(0, now + RETRY).again(), "not before RETRY");
-        assert!(!t(u32::MAX, now).again(), "answered: never again");
+        let t = |failures: u32, next: Instant| Tried { attempt: 0, failures, next, last: now, deadline: 0 };
+        assert!(t(0, now).again(0) && t(2, now).again(0));
+        assert!(!t(3, now).again(0), "bounded");
+        assert!(!t(0, now + RETRY).again(0), "not before RETRY");
+        assert!(!t(u32::MAX, now).again(0), "answered: not again at this attempt");
+        assert!(t(u32::MAX, now + RETRY).again(1), "reopened: the next attempt is new work");
     }
 }

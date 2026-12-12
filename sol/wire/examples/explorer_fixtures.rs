@@ -46,18 +46,22 @@ fn main() {
         hex(&[0x22; 20])
     ));
 
-    // A request with two queries, results, a url and its template's bytes.
+    // A request with two queries, results and a url, in its second attempt (its first seat struck),
+    // and its template buffer.
     let q0 = Query::json(b"application/json", &[Seg::Key(b"result"), Seg::Key(b"unixtime")], TYPE_NUMBER, 4096, true).expect("query 0");
     let q1 = Query::json(b"application/json", &[Seg::Key(b"items"), Seg::Index(2), Seg::Key(b"name")], TYPE_STRING, 4096, false).expect("query 1");
     let template = b"GET /time HTTP/1.1\r\nHost: example.com\r\n\r\n";
     let results_at = rq::QUERY + 2 * rq::QUERY_SIZE + 64; // any offset past the queries: the head says where
-    let len = results_at + rq::RESULT_ROW_LEN + template.len();
+    let len = results_at + rq::RESULT_ROW_LEN;
     let mut r = vec![0u8; len];
     put(&mut r, 0, &rq::MAGIC);
     r[rq::STATE] = rq::FULFILLED;
     r[rq::MODE] = rq::MODE_POOL;
     r[rq::N_QUERIES] = 2;
     r[rq::PROVER_PAY] = rq::PAY_ON_MATCH;
+    r[rq::ENGINES] = rq::ENGINES_AUTHENTICATED_ONLY;
+    r[rq::STRUCK] = 0b01;
+    put(&mut r, rq::ATTEMPT, &1u32.to_le_bytes());
     put(&mut r, rq::NONCE, &7u64.to_le_bytes());
     put(&mut r, rq::REQUESTER, &[0x44; 32]);
     put(&mut r, rq::SEAT, &[0x55; 32]);
@@ -87,13 +91,17 @@ fn main() {
     r[results_at + 4] = 0;
     r[results_at + 5] = 0;
     put(&mut r, rq::TEMPLATE_LEN, &(template.len() as u16).to_le_bytes());
-    let tl = r.len() - template.len();
-    put(&mut r, tl, template);
+    put(&mut r, rq::TEMPLATE, &digest::template_digest(&H, template));
+    // The template buffer of the request at [4; 32]: its head the request, then the template.
+    let tb = [&[4u8; 32][..], template].concat();
+    assert_eq!(rq::request_template(&H, &[4; 32], &r, &tb), Some(&template[..]));
+    out.push(format!("\"template_buffer\":{{\"data\":\"{}\",\"request\":\"{}\",\"template\":\"{}\"}}", hex(&tb), hex(&[4; 32]), hex(template)));
     out.push(format!(
-        "\"request\":{{\"data\":\"{}\",\"STATE\":{},\"N_QUERIES\":2,\"N_SEATS\":2,\"SEAT\":\"{}\",\"seats\":[\"{}\",\"{}\"],\"RELEASE_LOCK\":\"{}\",\"COMMIT_BY\":\"1300\",\"release_end\":\"{}\",\"PROVER_PAY\":{},\"PROVER_FEE\":\"2000000\",\"BUILDER_ON_PROVER\":\"{}\",\"url\":\"https://example.com/time\",\
+        "\"request\":{{\"data\":\"{}\",\"STATE\":{},\"N_QUERIES\":2,\"N_SEATS\":2,\"ENGINES\":{},\"STRUCK\":1,\"ATTEMPT\":1,\"SEAT\":\"{}\",\"seats\":[\"{}\",\"{}\"],\"RELEASE_LOCK\":\"{}\",\"COMMIT_BY\":\"1300\",\"release_end\":\"{}\",\"PROVER_PAY\":{},\"PROVER_FEE\":\"2000000\",\"BUILDER_ON_PROVER\":\"{}\",\"url\":\"https://example.com/time\",\
          \"value0\":\"1796934029\",\"code1\":48,\"template\":\"{}\",\"q0\":[\"result\",\"unixtime\"],\"q1\":[\"items\",2,\"name\"]}}",
         hex(&r),
         rq::FULFILLED,
+        rq::ENGINES_AUTHENTICATED_ONLY,
         hex(&[0x55; 32]),
         hex(&[0x56; 32]),
         hex(&[0x55; 32]),
@@ -115,11 +123,11 @@ fn main() {
         shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_MATCH,
         check: 0,
+        engines: rq::ENGINES_AUTHENTICATED_ONLY,
         prover: [0; 32],
         spki_sha256: [0x66; 32],
         server_name: b"example.com",
         template: digest::template_digest(&H, template),
-        template_bytes: template,
         url,
         query: &qq,
     };
@@ -127,9 +135,10 @@ fn main() {
     let n = c.encode(&mut b).expect("encodes");
     b.truncate(n);
     out.push(format!(
-        "\"create_request\":{{\"data\":\"{}\",\"nonce\":\"9\",\"deadline_slot\":\"7777\",\"prover_pay\":{},\"name\":\"example.com\",\"url\":\"https://example.com/time\",\"template\":\"{}\",\"queries\":2}}",
+        "\"create_request\":{{\"data\":\"{}\",\"nonce\":\"9\",\"deadline_slot\":\"7777\",\"prover_pay\":{},\"engines\":{},\"name\":\"example.com\",\"url\":\"https://example.com/time\",\"template\":\"{}\",\"queries\":2}}",
         hex(&b),
         rq::PAY_ON_MATCH,
+        rq::ENGINES_AUTHENTICATED_ONLY,
         hex(template)
     ));
 
@@ -168,13 +177,15 @@ fn main() {
     let buffer = b"\x17\x03\x03\x00\x14any twenty bytes....";
     let token = [0x6b; 32];
     let lock = release::lock(&H, &token);
-    // The request's instance (its CREATED_SLOT), R of the records, and the seat's commit-by slot.
-    let (instance, commit_by) = (1000u64, 1300u64);
+    // The request's instance (its CREATED_SLOT) and attempt, R of the records, and the seat's
+    // commit-by slot.
+    let (instance, attempt, commit_by) = (1000u64, 1u32, 1300u64);
     let resp_commit = pqtlsn_wire::records::buffer_commitment(&H, &[buffer]);
     let e = Endorsement {
         program_id: [1; 32],
         request: [4; 32],
         instance,
+        attempt,
         seat: [0x10; 32],
         statement_digest: s.digest(&H),
         resp_commit,
@@ -199,7 +210,7 @@ fn main() {
         hex(&[0x10; 32])
     ));
     out.push(format!(
-        "\"release\":{{\"sats\":\"{}\",\"pad\":\"{}\",\"salt\":\"{}\",\"masked\":\"{}\",\"token\":\"{}\",\"lock\":\"{}\",\"records\":\"{}\",\"program\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"instance\":\"{instance}\",\"resp_commit\":\"{}\",\"commit_by\":\"{commit_by}\",\"release_end\":\"{}\",\"digest\":\"{}\",\"pk\":\"{}\",\"sig\":\"{}\",\"leaf\":5,\"in_buffer\":\"{}\",\"data\":\"{}\"}}",
+        "\"release\":{{\"sats\":\"{}\",\"pad\":\"{}\",\"salt\":\"{}\",\"masked\":\"{}\",\"token\":\"{}\",\"lock\":\"{}\",\"records\":\"{}\",\"program\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"instance\":\"{instance}\",\"attempt\":{attempt},\"resp_commit\":\"{}\",\"commit_by\":\"{commit_by}\",\"release_end\":\"{}\",\"digest\":\"{}\",\"pk\":\"{}\",\"sig\":\"{}\",\"leaf\":5,\"in_buffer\":\"{}\",\"data\":\"{}\"}}",
         hex(&sats),
         hex(&pad),
         hex(&salt),

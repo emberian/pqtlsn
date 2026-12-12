@@ -35,6 +35,10 @@ pub const CHUNK: usize = 64;
 pub const TAG: usize = 16;
 /// Largest protected record payload (ciphertext and tag), RFC 8446 §5.2.
 pub const MAX_PAYLOAD: usize = (1 << 14) + 256;
+/// Most plaintext bytes of one request record made inside the computation: a TLS record's `2^14`
+/// less its content-type byte. A seat's default `max_request_len`, and what a pool request's template
+/// carries (its one joint record).
+pub const MAX_REQUEST_RECORD: usize = (1 << 14) - 1;
 
 /// Frontier depth of one record's tree: at most `1 + ceil(16,640 / 64) = 261` leaves.
 pub const RECORD_DEPTH: usize = 10;

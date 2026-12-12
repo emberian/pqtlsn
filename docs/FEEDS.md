@@ -118,8 +118,9 @@ up, and would be paid as perfectly fresh.
 Either mode is accepted. Pool requests are joint by the base's rule.
 
 **Seat fees.** A seat's software refuses a request below its operator's floor (`min_fee`, and under the response
-check the greater of it and `min_fee_checked`; 0, the default, serves any). A seat listed in a sponsorship whose operator leaves it at 0 can be drafted
-for a refresh that pays it nothing.
+check the greater of it and `min_fee_checked`, plus `min_fee_per_kb` a started KiB of a pool template; left out, the
+stock floors). A seat listed in a sponsorship whose operator sets them to 0 can be drafted for a refresh that pays it
+nothing.
 
 ### 0.2 Negatives, for consumers outside this program
 

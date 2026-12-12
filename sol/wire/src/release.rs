@@ -1,8 +1,8 @@
 //! The seat's part in a request's commitment and its release, as the program takes them.
 //!
 //! **The endorsement.** At the end of a session, before the prover commits anything, the seat signs
-//! [`Endorsement::digest`] once with its Jorts Everyday80 key: the request and which instance of it
-//! (its creation slot), itself, the notary's statement by its Keccak-256 digest
+//! [`Endorsement::digest`] once with its Jorts Everyday80 key: the request, which instance of it
+//! (its creation slot) and which attempt of that instance (`Reopen` counts them), itself, the notary's statement by its Keccak-256 digest
 //! ([`pqtlsn_wire::statement::Statement::digest`], which the seat signs with ML-DSA-87 only), the
 //! response records the seat saw (`R`, as `Commit` hashes them), a release lock ([`lock`] of a token
 //! the seat drew and journaled) and a commit-by slot. The prover puts the lock, the commit-by slot
@@ -34,7 +34,7 @@ use crate::jorts::SIG_LEN;
 use pqtlsn_wire::Keccak;
 
 /// Domain of [`Endorsement::digest`].
-pub const ENDORSE_DOMAIN: &[u8] = b"sol-pqtlsn/endorse/v2";
+pub const ENDORSE_DOMAIN: &[u8] = b"sol-pqtlsn/endorse/v3";
 /// Domain of [`lock`].
 pub const LOCK_DOMAIN: &[u8] = b"sol-pqtlsn/release-lock/v1";
 
@@ -62,6 +62,9 @@ pub struct Endorsement {
     /// The request's creation slot (`account::request::CREATED_SLOT`): this instance of the
     /// request at its address, and no later one.
     pub instance: u64,
+    /// The request's attempt (`account::request::ATTEMPT`): one more after each `Reopen`, so an
+    /// endorsement of one attempt never commits a later one.
+    pub attempt: u32,
     /// The seat's own account: of a request's listed seats, the one that served.
     pub seat: [u8; 32],
     /// Keccak-256 of the 355 bytes of the session's `pqtlsn/statement` (kind 2), as `Commit`
@@ -79,10 +82,12 @@ pub struct Endorsement {
 }
 
 /// Length of [`Endorsement::to_bytes`].
-pub const ENDORSEMENT_BYTES: usize = 32 * 6 + 8 * 2;
+pub const ENDORSEMENT_BYTES: usize = 32 * 6 + 8 + 4 + 8;
 
 impl Endorsement {
-    /// The fields in order: how a serving process hands an endorsement to a signer process.
+    /// How a serving process hands an endorsement to a signer process: `program_id, request, seat,
+    /// statement_digest, resp_commit, lock` (32 each), then `instance (8), attempt (4), commit_by
+    /// (8)`, little-endian.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; ENDORSEMENT_BYTES] {
         let mut b = [0u8; ENDORSEMENT_BYTES];
@@ -90,7 +95,8 @@ impl Endorsement {
             b[32 * i..32 * (i + 1)].copy_from_slice(f);
         }
         b[192..200].copy_from_slice(&self.instance.to_le_bytes());
-        b[200..].copy_from_slice(&self.commit_by.to_le_bytes());
+        b[200..204].copy_from_slice(&self.attempt.to_le_bytes());
+        b[204..].copy_from_slice(&self.commit_by.to_le_bytes());
         b
     }
 
@@ -101,6 +107,7 @@ impl Endorsement {
         }
         let a = |i: usize| -> [u8; 32] { b[32 * i..32 * (i + 1)].try_into().expect("32 bytes") };
         let u = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        let attempt = u32::from_le_bytes(b[200..204].try_into().expect("4 bytes"));
         Some(Self {
             program_id: a(0),
             request: a(1),
@@ -109,12 +116,13 @@ impl Endorsement {
             resp_commit: a(4),
             lock: a(5),
             instance: u(192),
-            commit_by: u(200),
+            attempt,
+            commit_by: u(204),
         })
     }
 
-    /// What the seat signs: `Keccak-256(domain || program_id || request || instance (8, LE) || seat
-    /// || statement_digest || resp_commit || lock || commit_by (8, LE))`.
+    /// What the seat signs: `Keccak-256(domain || program_id || request || instance (8, LE) ||
+    /// attempt (4, LE) || seat || statement_digest || resp_commit || lock || commit_by (8, LE))`.
     #[must_use]
     pub fn digest<H: Keccak>(&self, h: &H) -> [u8; 32] {
         h.hashv(&[
@@ -122,6 +130,7 @@ impl Endorsement {
             &self.program_id,
             &self.request,
             &self.instance.to_le_bytes(),
+            &self.attempt.to_le_bytes(),
             &self.seat,
             &self.statement_digest,
             &self.resp_commit,
@@ -180,6 +189,7 @@ mod tests {
             program_id: [1; 32],
             request: [2; 32],
             instance: 7,
+            attempt: 1,
             seat: [3; 32],
             statement_digest: [4; 32],
             resp_commit: [6; 32],
@@ -191,6 +201,7 @@ mod tests {
             Endorsement { program_id: [0; 32], ..base },
             Endorsement { request: [0; 32], ..base },
             Endorsement { instance: 8, ..base },
+            Endorsement { attempt: 2, ..base },
             Endorsement { seat: [0; 32], ..base },
             Endorsement { statement_digest: [0; 32], ..base },
             Endorsement { resp_commit: [0; 32], ..base },

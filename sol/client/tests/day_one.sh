@@ -70,6 +70,8 @@ case "$VALUE" in ''|*[!0-9]*) fail "(b) ask: the value is not a unix time: $VALU
 expect "$W/b.show" "^request $REQ FULFILLED, settled"
 expect "$W/b.show" "asked +https://api\.kraken\.com/0/public/Time +/result/unixtime as number"
 expect "$W/b.show" "answer +\"$VALUE\""
+# A self-proving request allows either engine (its requester is its prover).
+expect "$W/b.show" "^  engines any: .*attempt 0$"
 "$S" --json show "$REQ" >"$W/b.show.json"
 [ "$(field "$W/b.show.json" settled)" = True ] || fail "(b) show --json: not settled"
 # The receipt verifies against the request account the chain holds.
@@ -97,14 +99,17 @@ kill "$(cat "$SEAT2_PID")"; rm -f "$SEAT2_PID"
 
 step "(d) run a prover that answers a pool request"
 # A pool request made with the defaults is checked: tags+close if the server ended its answer to
-# the request with close_notify, else tags (the client sends the request once to see).
-"$S" --yes --json request create "$URL" --pointer /result/unixtime --type number --pool --prover-fee 10 --seat mine >"$W/d.create.json" 2>"$W/d.create.err"
+# the request with close_notify, else tags (the client sends the request once to see). Its fees are
+# the stock floors for its template under the check (the seat's entry names none), printed with
+# how each is made.
+"$S" --yes --json request create "$URL" --pointer /result/unixtime --type number --pool --seat mine >"$W/d.create.json" 2>"$W/d.create.err"
 cat "$W/d.create.err"
 POOL=$(field "$W/d.create.json" request)
 CHECK=$(field "$W/d.create.json" check)
 case "$CHECK" in tags|tags+close) ;; *) fail "(d) a pool request made with the defaults is checked, not $CHECK" ;; esac
 # $CHECK is a name, not a pattern: its + is literal.
 expect "$W/d.create.err" "ended its answer to this request (with|without) close_notify: the response check is ${CHECK//+/\\+}$"
+expect "$W/d.create.err" '^fees for a [0-9]+ B template, checked: seat 480 DREGG \(min_fee_checked 430 \+ 1 started KiB of template × min_fee_per_kb 50\); prover 3,230 DREGG \(min_fee_checked 2,900 \+ 1 started KiB of template × min_fee_per_kb 330\)$'
 # A fresh prover key holds no DREGG: it passes the request over (its commitment posts a bond)
 # rather than spend a session it could not commit.
 "$S" --keypair "$W/prover.json" prover run --rounds 1 >"$W/d.fresh" 2>&1 || true
@@ -112,18 +117,24 @@ cat "$W/d.fresh"
 expect "$W/d.fresh" "$POOL  passed over: its commitment posts a bond of"
 # The payer's daemon, priced above the fee under the check (min_fee_checked), passes it over too.
 cp "$PQTLSN_SOL_HOME/profiles.toml" "$W/profiles.saved"
-printf '\n[local.prover]\nmin_fee_checked = 20000000\n' >>"$PQTLSN_SOL_HOME/profiles.toml"
+printf '\n[local.prover]\nmin_fee_checked = 5000000000\n' >>"$PQTLSN_SOL_HOME/profiles.toml"
 "$S" prover run --rounds 1 >"$W/d.priced" 2>&1 || true
 cat "$W/d.priced"
-expect "$W/d.priced" "$POOL  passed over: prover fee 10 DREGG below 20 DREGG \\(min_fee_checked"
-# The stock daemon (no [prover] section: any fee, a bond up to 1,500 DREGG) answers it; its bond
-# comes back at the settlement.
+expect "$W/d.priced" "$POOL  passed over: prover fee 3,230 DREGG below 5,330 DREGG \\(min_fee_checked 5,000 \\+ 1 started KiB"
+# The stock daemon (no [prover] section: the stock floors, a bond up to 1,500 DREGG) answers it at
+# the fee the client offered by default; its bond comes back at the settlement.
 cp "$W/profiles.saved" "$PQTLSN_SOL_HOME/profiles.toml"
 "$S" prover run --rounds 6 --every-s 3 | tee "$W/d.prover"
 expect "$W/d.prover" "$POOL  answered for "
 "$S" --json show "$POOL" >"$W/d.show.json"
 [ "$(field "$W/d.show.json" state)" = FULFILLED ] || fail "(d) the pool request is $(field "$W/d.show.json" state)"
 [ "$(field "$W/d.show.json" check)" = "$CHECK" ] || fail "(d) show names another check"
+# A pool request allows only the authenticated engine, and its template is in its template buffer,
+# which a stranger read and sent.
+[ "$(field "$W/d.show.json" engines)" = authenticated-only ] || fail "(d) a pool request allows $(field "$W/d.show.json" engines)"
+"$S" show "$POOL" | tee "$W/d.show"
+expect "$W/d.show" "^  engines authenticated only: .*struck from it +attempt 0$"
+expect "$W/d.show" '^  sends +"GET /0/public/Time HTTP/1\.1" \([0-9]+ B template in [1-9A-HJ-NP-Za-km-z]{32,44}\)$'
 
 step "(e) the watchtower: attest a lockfile's crates.io entries"
 # The subject: the example consumer, which `local up` deploys upgradeable by the payer.

@@ -4,8 +4,11 @@
 //!
 //! - the prover (`pqtlsn-sol ask`, `pqtlsn-sol prover run`): for a request it committed, it opens
 //!   a released response (an opened FULFILLED, or UNANSWERED under `PAY_ON_ANSWER`, pays its fee),
-//!   settles once the request may settle (its bond comes back with it), and closes its buffer (its
-//!   rent); an upload no commitment took (another prover's landed first) it closes at once;
+//!   reopens it when its seat did not release by the release end and the deadline has not come
+//!   (its bond comes back, and another attempt may answer it), settles it at the deadline
+//!   otherwise and once the request may settle (its bond comes back with it), and closes its
+//!   buffer (its rent); an upload no commitment took (another prover's landed first, or the
+//!   attempt it committed was reopened) it closes at once;
 //! - the seat (`pqtlsn-sol seat run`): for a request it released, it settles once the request may
 //!   settle, which pays its fee;
 //! - the requester closes the request itself (`ask`, `request close`): that rent is its payer's.
@@ -40,6 +43,9 @@ pub enum Chore {
     Wait,
     /// Open the released response ([`open`]).
     Open,
+    /// Return the unreleased commitment's request to OPEN for another attempt, its bond back
+    /// ([`reopen_as`]).
+    Reopen,
     /// Pay out, or expire ([`settle_as`]).
     Settle,
     /// This prover's buffer rent back ([`close_buffer_as`]).
@@ -61,6 +67,21 @@ fn key_at(d: &[u8], at: usize) -> Address {
 /// it), whatever slot the prover committed at.
 fn release_end_of(d: &[u8]) -> u64 {
     rq::release_end(u64_at(d, rq::COMMIT_BY))
+}
+
+/// What may be done at `slot` about the committed, unreleased request at `d`, by the program's
+/// partition of the slots after its release end (`sol/program`, `reopen` and `settle`): nothing
+/// through the release end (the seat's release may land), then `Reopen` before the deadline, then
+/// `Settle` (which expires it). At no slot do both apply.
+#[must_use]
+pub fn unreleased(d: &[u8], slot: u64) -> Chore {
+    if slot <= release_end_of(d) {
+        Chore::Wait
+    } else if slot < u64_at(d, rq::DEADLINE_SLOT) {
+        Chore::Reopen
+    } else {
+        Chore::Settle
+    }
 }
 
 /// The next chore for `role` (as key `me`) on the request whose account is `d` (`None`: closed) at
@@ -105,10 +126,11 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
             rq::FULFILLED | rq::UNANSWERED | rq::NO_ANSWER | rq::FAULTED => Chore::Settle,
             rq::RELEASED if slot > release_end.saturating_add(rq::OPEN_GRACE) => Chore::Settle,
             rq::RELEASED => Chore::Open,
-            // Unreleased by the end of its release window: it expires (EXPIRED_SEAT_SILENT or
-            // EXPIRED_UNRELEASED), the prover fee back to the requester and a bond to this key.
-            rq::COMMITTED if slot > release_end => Chore::Settle,
-            rq::COMMITTED => Chore::Wait,
+            // Unreleased by the end of its release window: reopened before the deadline (its bond
+            // back, the serving seat struck under the authenticated engine), else it expires
+            // (EXPIRED_SEAT_SILENT or EXPIRED_UNRELEASED), the prover fee back to the requester
+            // and a bond to this key.
+            rq::COMMITTED => unreleased(d, slot),
             _ => Chore::Done,
         },
     }
@@ -116,7 +138,8 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
 
 /// The slot after which the request at `d` may settle, if it may not now: a released request after
 /// the open grace (an opened one concludes, and settles, at once), a committed one after its
-/// release window, an open one after its deadline. `None` once it may settle, or has.
+/// release window and from its deadline on (before it, it reopens instead), an open one after its
+/// deadline (at once if every seat it lists is struck). `None` once it may settle, or has.
 #[must_use]
 pub fn settles_from(d: &[u8]) -> Option<u64> {
     if !rq::is_request(d) || d[rq::SETTLED] != 0 {
@@ -124,7 +147,8 @@ pub fn settles_from(d: &[u8]) -> Option<u64> {
     }
     match d[rq::STATE] {
         rq::RELEASED => Some(release_end_of(d).saturating_add(rq::OPEN_GRACE)),
-        rq::COMMITTED => Some(release_end_of(d)),
+        rq::COMMITTED => Some(release_end_of(d).max(u64_at(d, rq::DEADLINE_SLOT).saturating_sub(1))),
+        rq::OPEN if rq::all_struck(d) => None,
         rq::OPEN => Some(u64_at(d, rq::DEADLINE_SLOT)),
         _ => None,
     }
@@ -171,10 +195,11 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
             rq::COMMITTED if start.elapsed() < wait => std::thread::sleep(Duration::from_millis(400)),
             rq::COMMITTED => {
                 return Err(format!(
-                    "request {}: its seat did not release within {} s (still COMMITTED); it may release until slot {}",
+                    "request {}: its seat did not release within {} s (still COMMITTED); it may release until slot {}, and reopens after it, before its deadline {}",
                     b58(req),
                     wait.as_secs(),
-                    release_end_of(&d)
+                    release_end_of(&d),
+                    u64_at(&d, rq::DEADLINE_SLOT)
                 ))
             }
             s => return Err(format!("request {} is {}: nothing to open", b58(req), rq::state_name(s))),
@@ -233,8 +258,31 @@ pub fn settle_as(ctx: &Ctx, payer: &Keypair, req: &Address, close_too: bool, out
     Ok(vec![l])
 }
 
+/// `Reopen` of `req`, `payer` sending it (anyone may): the request committed and unreleased past
+/// its release end, before its deadline, is open again; the committing prover's bond, if it posted
+/// one, returns to its DREGG account (created in the same transaction if missing, paid by `payer`).
+pub fn reopen_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) -> Res<Landed> {
+    let ix = ctx.ix()?;
+    let d = request(ctx, req)?;
+    let submitter = key_at(&d, rq::SUBMITTER);
+    let mut ixs = Vec::new();
+    let prover_token = if rq::bond_posted(&d) == Some(true) {
+        let (t, create) = ctx.token_to("prover", &submitter, &payer.address(), out)?;
+        ixs.extend(create);
+        t
+    } else {
+        // Not read by the program without a bond.
+        ctx.token_of(&submitter)?
+    };
+    ixs.push(ix.reopen(*req, prover_token));
+    let l = ctx.chain.send("reopen", &ixs, &[payer])?;
+    out.note(l.line());
+    Ok(l)
+}
+
 /// The buffer `payer` made for `req` closed, its rent back to `payer`: the request's own after the
-/// settlement, an upload no commitment took (another key's commitment won, or none came) at once.
+/// settlement, an upload no commitment took (another key's commitment won, or none came, or the
+/// attempt it committed was reopened) at once.
 pub fn close_buffer_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) -> Res<Landed> {
     let ix = ctx.ix()?;
     let l = ctx.chain.send("close_buffer", &[ix.close_buffer(*req, payer.address())], &[payer])?;
@@ -262,6 +310,44 @@ pub fn close_request_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) ->
     Ok(l)
 }
 
+/// Settle and close this key's own requests that ended with no commitment (OPEN past the deadline,
+/// or with every listed seat struck), and close those settled already: what a keeper leaves behind
+/// when the prover its pool request named never committed it ([`crate::answer::awaited`]). At most
+/// once a minute in a process, as one listing of the base program's requests; how many it finished.
+pub fn sweep_expired(ctx: &Ctx, out: &Out) -> Res<usize> {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().expect("not poisoned");
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return Ok(0);
+        }
+        *last = Some(Instant::now());
+    }
+    let payer = ctx.keypair()?;
+    let me = payer.address();
+    let filters = serde_json::json!([
+        {"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&rq::MAGIC)}},
+        {"memcmp": {"offset": rq::REQUESTER, "bytes": b58(&me)}},
+    ]);
+    let slot = ctx.chain.slot()?;
+    let mut n = 0;
+    for (req, d) in ctx.chain.program_accounts(&ctx.base(), filters)? {
+        if !rq::is_request(&d) {
+            continue;
+        }
+        let open_and_over = d[rq::STATE] == rq::OPEN && d[rq::SETTLED] == 0 && (slot >= u64_at(&d, rq::DEADLINE_SLOT) || rq::all_struck(&d));
+        let expired_settled = d[rq::STATE] == rq::EXPIRED && d[rq::SETTLED] != 0;
+        if !(open_and_over || expired_settled) {
+            continue;
+        }
+        match settle_as(ctx, &payer, &req, true, out) {
+            Ok(_) => n += 1,
+            Err(e) => out.note(format!("request {} (expired, never committed): {e}", b58(&req))),
+        }
+    }
+    Ok(n)
+}
+
 /// What a requester does once its answer is read: settle, and close the buffer and the request,
 /// in one transaction (the profile's keypair signing).
 pub fn finish(ctx: &Ctx, req: &Address, out: &Out) -> Res<Vec<Landed>> {
@@ -273,6 +359,7 @@ pub fn send_chore(ctx: &Ctx, payer: &Keypair, req: &Address, c: Chore, out: &Out
     match c {
         Chore::Wait | Chore::Done => Ok(Vec::new()),
         Chore::Open => open(ctx, payer, req, Duration::ZERO, out),
+        Chore::Reopen => reopen_as(ctx, payer, req, out).map(|l| vec![l]),
         Chore::Settle => settle_as(ctx, payer, req, false, out),
         Chore::CloseBuffer => close_buffer_as(ctx, payer, req, out).map(|l| vec![l]),
     }
@@ -321,11 +408,18 @@ mod tests {
         assert_eq!((p(rq::RELEASED, 500, true), s(rq::RELEASED, 500)), (Open, Wait));
         assert_eq!((p(rq::RELEASED, grace, true), s(rq::RELEASED, grace)), (Open, Wait));
         assert_eq!((p(rq::RELEASED, grace + 1, true), s(rq::RELEASED, grace + 1)), (Settle, Settle));
-        assert_eq!(p(rq::COMMITTED, end, true), Wait);
-        assert_eq!(p(rq::COMMITTED, end + 1, true), Settle, "an unreleased commitment expires and its bond comes back");
+        assert_eq!(p(rq::COMMITTED, end, true), Wait, "the release lands through the release end");
+        // Past the release end, Reopen until the deadline, Settle from it: never both.
+        let mut short = request(rq::COMMITTED);
+        short[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].copy_from_slice(&(end + 5).to_le_bytes());
+        let ps = |slot| chore(Role::Prover, &ME, Some(&short), slot, true);
+        assert_eq!((ps(end + 1), ps(end + 4), ps(end + 5), ps(end + 6)), (Reopen, Reopen, Settle, Settle));
+        // A deadline inside the release window: no slot reopens, it expires after the release end.
+        assert_eq!(p(rq::COMMITTED, end + 1, true), Settle);
         assert_eq!(s(rq::COMMITTED, end), Wait, "the seat's release may be landing");
         assert_eq!(s(rq::COMMITTED, end + 1), Done);
-        // Open: nothing is this key's but an upload no commitment took, closed at once.
+        // Open: nothing is this key's but an upload no commitment took, closed at once; after a
+        // reopen that is the buffer its commitment used (the request's submitter is zero again).
         assert_eq!((p(rq::OPEN, 500, true), p(rq::OPEN, 500, false)), (CloseBuffer, Done));
         let mut settled = request(rq::FULFILLED);
         settled[rq::SETTLED] = 1;
@@ -347,16 +441,20 @@ mod tests {
     }
 
     /// `settles_from` is the last slot the program refuses a settlement in: one slot later the
-    /// committing prover settles.
+    /// committing prover settles, whether the deadline or the release end comes last.
     #[test]
     fn a_request_settles_the_slot_after_settles_from() {
-        for state in [rq::RELEASED, rq::COMMITTED] {
-            let d = request(state);
+        let mut late = request(rq::COMMITTED);
+        late[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].copy_from_slice(&5_000u64.to_le_bytes());
+        for d in [request(rq::RELEASED), request(rq::COMMITTED), late] {
             let from = settles_from(&d).unwrap();
-            assert_ne!(chore(Role::Prover, &ME, Some(&d), from, true), Chore::Settle, "state {state} at {from}");
-            assert_eq!(chore(Role::Prover, &ME, Some(&d), from + 1, true), Chore::Settle, "state {state} after {from}");
+            assert_ne!(chore(Role::Prover, &ME, Some(&d), from, true), Chore::Settle, "state {} at {from}", d[rq::STATE]);
+            assert_eq!(chore(Role::Prover, &ME, Some(&d), from + 1, true), Chore::Settle, "state {} after {from}", d[rq::STATE]);
         }
         assert_eq!(settles_from(&request(rq::OPEN)), Some(1_000));
+        let mut struck = request(rq::OPEN);
+        (struck[rq::N_SEATS], struck[rq::STRUCK]) = (1, 1);
+        assert_eq!(settles_from(&struck), None, "every listed seat struck: it settles at once");
         assert_eq!(settles_from(&request(rq::FULFILLED)), None);
     }
 }

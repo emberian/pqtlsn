@@ -1,6 +1,6 @@
 //! The registry sentry's client (`sol/sentry`, `docs/REGISTRY_SENTRY.md`): its addresses and
 //! instructions (`pqtlsn-sol sentry` is `cli::sentry`), the lists an application accepts answers
-//! by, and the seats a keeper may ask under them.
+//! by, and the seats a keeper may ask and the prover it names under them.
 
 use crate::attest::attestation_address;
 use crate::ctx::Ctx;
@@ -135,13 +135,14 @@ impl SentryIx {
     }
 
     /// `Record` the reading `request`, served by `seat`, into `artifact` (the seat's attestation
-    /// record read beside it); with `keep`, the seat's reading is kept too (created the first time,
-    /// `caller` paying), which is what a lockfile attestation counts.
+    /// record read beside it); with `keep`, the request's submitter, the seat's reading through
+    /// that prover is kept too (created the first time, `caller` paying), which is what a lockfile
+    /// attestation counts.
     #[must_use]
-    pub fn record(&self, caller: Address, sentry: Address, artifact: Address, request: Address, seat: Address, keep: bool) -> Instruction {
+    pub fn record(&self, caller: Address, sentry: Address, artifact: Address, request: Address, seat: Address, keep: Option<Address>) -> Instruction {
         let mut accounts = vec![rs(caller), r(sentry), w(artifact), r(request), r(attestation_address(&self.base, &seat))];
-        if keep {
-            accounts.extend([ws(caller), w(seat_reading(&self.program, &artifact, &seat)), r(SYSTEM)]);
+        if let Some(prover) = keep {
+            accounts.extend([ws(caller), w(seat_reading(&self.program, &artifact, &seat, &prover)), r(SYSTEM)]);
         }
         self.ix(accounts, vec![3u8])
     }
@@ -266,4 +267,86 @@ pub fn candidates(ctx: &Ctx, accepts: &[Accept<'_>], exclude: &[Address]) -> Res
     }
     all.retain(|(s, a)| !exclude.contains(s) && accepts.iter().all(|acc| acc.seat(s, a.as_ref()).is_ok()));
     Ok(shuffled(all.into_iter().map(|(s, _)| s).collect()))
+}
+
+/// Who proves a keeper's reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proving {
+    /// The keeper's own key, in a self-proving request: every list accepts it (none lists a
+    /// prover, or each lists this key).
+    Myself,
+    /// The prover a pool request names: one every list accepts. The keeper then needs no prover
+    /// of its own; the prover is paid the prover fee, the seat its fee, the keeper its bounty.
+    Named(Address),
+}
+
+/// How long a prover that let a request it was named in go uncommitted is passed over.
+const AVOID_FOR: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+/// Provers named recently that did not commit in time, with when.
+static AVOIDED: std::sync::Mutex<Vec<(Address, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Pass over `prover` for an hour in this process: it did not commit a request that named it within
+/// `crate::answer::PROVER_PATIENCE_SLOTS`.
+pub fn avoid(prover: &Address) {
+    let mut a = AVOIDED.lock().expect("not poisoned");
+    a.retain(|(p, t)| p != prover && t.elapsed() < AVOID_FOR);
+    a.push((*prover, std::time::Instant::now()));
+}
+
+/// Who proves a reading that every one of `accepts` (an application's lists, and the sentry's that
+/// records the reading) must accept, for the keeper whose key is `me`: [`Proving::Myself`] if all
+/// of them accept `me`; else a prover all of them accept, named at random, one not passed over
+/// ([`avoid`]) if there is any. Nothing on-chain says which provers are running: a named prover that
+/// is not costs one request held to its deadline. An error if the lists accept no common prover.
+pub fn proving(me: &Address, accepts: &[Accept<'_>]) -> Res<Proving> {
+    if accepts.iter().all(|a| a.prover(me).is_ok()) {
+        return Ok(Proving::Myself);
+    }
+    let mut all: Vec<Address> = Vec::new();
+    for p in accepts.iter().flat_map(|a| a.provers.chunks_exact(32)) {
+        let p: Address = p.try_into().expect("32");
+        if !all.contains(&p) && accepts.iter().all(|a| a.prover(&p).is_ok()) {
+            all.push(p);
+        }
+    }
+    if all.is_empty() {
+        return Err(format!(
+            "the lists accept no common prover (this key {} is not one, and no listed prover is accepted by every list)",
+            pqtlsn_sol_seat::chain::base58(me)
+        ));
+    }
+    let fresh: Vec<Address> = {
+        let a = AVOIDED.lock().expect("not poisoned");
+        all.iter().copied().filter(|p| !a.iter().any(|(q, t)| q == p && t.elapsed() < AVOID_FOR)).collect()
+    };
+    Ok(Proving::Named(shuffled(if fresh.is_empty() { all } else { fresh })[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lists(provers: &[Address]) -> Lists {
+        Lists { seats: vec![[1; 32]], provers: provers.to_vec(), ..Lists::default() }
+    }
+
+    /// The keeper proves itself when every list takes its key; otherwise it names a prover every
+    /// list takes, and passes over one that did not commit while another is left.
+    #[test]
+    fn a_keeper_proves_itself_or_names_a_prover_every_list_accepts() {
+        let (me, p, q) = ([7; 32], [8; 32], [9; 32]);
+        let (open, both, only_q, mine) = (lists(&[]).flat(), lists(&[p, q]).flat(), lists(&[q]).flat(), lists(&[me, p]).flat());
+        assert_eq!(proving(&me, &[open.accept()]).unwrap(), Proving::Myself, "no prover listed: anyone, the keeper too");
+        assert_eq!(proving(&me, &[mine.accept(), open.accept()]).unwrap(), Proving::Myself, "the keeper is listed");
+        assert_eq!(proving(&me, &[both.accept(), only_q.accept()]).unwrap(), Proving::Named(q), "the one both lists take");
+        assert_eq!(proving(&me, &[only_q.accept(), open.accept()]).unwrap(), Proving::Named(q), "an empty list takes anyone");
+        assert!(proving(&me, &[mine.accept(), only_q.accept()]).is_err(), "no prover common to both");
+        avoid(&p);
+        for _ in 0..16 {
+            assert_eq!(proving(&me, &[both.accept()]).unwrap(), Proving::Named(q), "the one that did not commit is passed over");
+        }
+        let only_p = lists(&[p]).flat();
+        assert_eq!(proving(&me, &[only_p.accept()]).unwrap(), Proving::Named(p), "unless it is the only one");
+    }
 }

@@ -383,6 +383,15 @@ impl<'a> Escrow<'a> {
         if k.seat_index(&seat).is_none() {
             return Err(format!("seat {} is none of the bet's seats", b58(&seat)));
         }
+        // A seat this prover cannot dial is a tab: a bet's question is public, so a pool prover
+        // with a public address serves it, and nothing is created here.
+        if !answer::has_way(self.ctx, &seat) {
+            return Err(format!(
+                "{} Then `pqtlsn-sol escrow submit {} --request <it>` once it is FULFILLED.",
+                answer::tab_route(&a.seat, false),
+                b58(&bet)
+            ));
+        }
         let Some(Asked { url, headers, data }) = self.request_of(&d, &a.url)? else {
             return Err("the bet names its request only by a template digest: pass --url (with its --header and --data)".into());
         };

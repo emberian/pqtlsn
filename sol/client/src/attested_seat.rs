@@ -763,9 +763,9 @@ pub struct Plan {
     /// The DER roots the endpoints' certificates must chain to. Never the general web roots.
     pub roots: Vec<Vec<u8>>,
     pub expiry_slots: u64,
-    pub min_fee: u64,
-    /// The least seat fee for a request under the response check (`min_fee_checked`).
-    pub min_fee_checked: u64,
+    /// The least fees it works for: the seat entry's `min_fee`, `min_fee_checked` and
+    /// `min_fee_per_kb`.
+    pub fees: pqtlsn_sol_wire::fees::Floors,
     pub prover_accounts: Option<crate::seat_host::ProverAccounts>,
     pub journal_dir: PathBuf,
     pub host_input: Vec<String>,
@@ -865,8 +865,7 @@ impl Plan {
             rpc,
             roots,
             expiry_slots: a.expiry_slots,
-            min_fee: s.min_fee,
-            min_fee_checked: s.min_fee_checked,
+            fees: s.floors(),
             prover_accounts: crate::seat_host::prover_accounts(name, s)?,
             journal_dir: a.journal_dir.clone(),
             host_input: a.host_input.clone(),
@@ -1200,8 +1199,7 @@ impl Seat {
     pub fn chain_seat(
         &self,
         plan_poll: Duration,
-        min_fee: u64,
-        min_fee_checked: u64,
+        fees: pqtlsn_sol_wire::fees::Floors,
         prover_accounts: Option<crate::seat_host::ProverAccounts>,
     ) -> pqtlsn_sol_seat::chain::ChainSeat {
         pqtlsn_sol_seat::chain::ChainSeat {
@@ -1212,8 +1210,7 @@ impl Seat {
             journal: Some(self.releases.clone()),
             address: self.seat,
             owner: self.owner,
-            min_seat_fee: min_fee,
-            min_seat_fee_checked: min_fee_checked,
+            fees,
             release_key: self.release_key.clone(),
             prover_accounts,
             sessions: pqtlsn_sol_seat::chain::Sessions::default(),

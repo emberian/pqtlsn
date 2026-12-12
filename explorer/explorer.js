@@ -6,10 +6,10 @@ import { Layouts, STATEMENT_TABLES, hex, b58decode, ascii, eq, isZero, decodeTem
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions } from "./rpc.js";
-import { history, wholeHistory, gather, openFromLedger, silentEvents } from "./history.js";
+import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, silentEvents } from "./history.js";
 import { findAll, chainOutcome } from "./tls.js";
 import { CLUSTERS, PROGRAMS } from "./clusters.js";
-import { codeWords, stateWords, releaseEnd, TYPE_WORDS } from "./words.js";
+import { codeWords, stateWords, releaseEnd, programErrorWords, TYPE_WORDS } from "./words.js";
 import { readSentry, fromNs } from "./sentry.js";
 
 const $ = (id) => document.getElementById(id);
@@ -270,8 +270,8 @@ async function viewActivity(out, show, alive, before = null) {
     r.cell.className = "";
     r.cell.replaceChildren(...ixs.map((ix) => {
       const d = L.ixData(ix.data);
-      const roles = L.roles(d.name, ix.accounts);
-      const seats = d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts) : roles.seat ? [roles.seat] : [];
+      const roles = L.roles(d.name, ix.accounts, d);
+      const seats = d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts, d) : roles.seat ? [roles.seat] : [];
       return h("div", {}, d.name, ix.inner ? h("span", { class: "dim" }, " (by another program)") : "",
         roles.request ? [" ", link(`request/${roles.request}`, roles.request.slice(0, 8) + "…", "addr")] : "",
         seats.map((a) => [" seat ", link(`seat/${a}`, a.slice(0, 8) + "…", "addr")]));
@@ -285,15 +285,17 @@ async function viewTx(out, sig) {
   const L = ctx.L;
   const tx = await ctx.rpc.tx(sig);
   if (!tx) { out.append(h("p", {}, "No such transaction on this cluster (or the endpoint no longer keeps it).")); return; }
+  const m = tx.transaction.message;
+  const refused = programErrorWords(tx.meta?.err, P(), (i) => m.accountKeys[m.instructions[i]?.programIdIndex]);
   out.append(h("h2", {}, "Transaction"), kv([
     ["signature", h("span", { class: "hash" }, sig)], ["slot", tx.slot], ["time", when(tx.blockTime)], ["version", String(tx.version ?? "legacy")],
-    ["result", tx.meta?.err ? h("span", { class: "bad" }, JSON.stringify(tx.meta.err)) : h("span", { class: "ok" }, "ok")],
+    ["result", tx.meta?.err ? h("span", { class: "bad" }, JSON.stringify(tx.meta.err), refused ? [": sol-pqtlsn refused it, ", refused] : "") : h("span", { class: "ok" }, "ok")],
     ["fee payer", h("span", { class: "addr" }, tx.transaction.message.accountKeys[0])],
   ]));
   for (const ix of programInstructions(tx, P(), b58decode)) {
     const d = L.ixData(ix.data);
-    const roles = L.roles(d.name, ix.accounts);
-    const listed = d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts) : [];
+    const roles = L.roles(d.name, ix.accounts, d);
+    const listed = d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts, d) : [];
     out.append(h("h3", {}, d.name, ix.inner ? " (called by another program)" : ""), kv([
       ...Object.entries(roles).filter(([k]) => !k.startsWith("seat.")).map(([k, a]) => [k, k === "request" ? addrLink("request", a) : k === "seat" ? addrLink("seat", a) : h("span", { class: "addr" }, a)]),
       ...(listed.length ? [["seats listed", listed.map((a, i) => [i ? ", " : "", addrLink("seat", a)])]] : []),
@@ -358,12 +360,24 @@ async function viewRequest(out, addr, show, alive) {
   if (!events) return;
   const g = gather(events, addr);
   if (!r && g.create?.d?.queries) out.append(createFields(g.create, g));
+  // A pool request's template, from the Writes into its template buffer before its CreateRequest
+  // (the buffer is frozen from then on, so these are its bytes while the account lives, and after).
+  const tl = templateFromLedger(g, L);
+  if (tl) out.append(templateView(tl.bytes, r ? r.head.TEMPLATE : g.create.d.template, `${tl.writes} Write${tl.writes === 1 ? "" : "s"} into the template buffer ${tl.buffer} before its CreateRequest`));
   const seatAddr = g.commit ? L.roles("COMMIT", g.commit.accounts).seat : r ? key(r.head.SEAT) : null;
-  const listed = r ? r.seats.map((b) => key(b)) : g.create ? L.listedSeats(g.create.accounts) : [];
-  out.append(h("h2", {}, "The response, opened from the chain"));
-  let seat = null;
-  const sacct = seatAddr ? await ctx.rpc.account(seatAddr).catch(() => null) : null;
-  if (sacct && L.kind(sacct.data).kind === "seat") { const s = L.seat(sacct.data); seat = { pk: new Uint8Array([...s.PK_SEED, ...s.PK_ROOT]), epoch: s.EPOCH, genesis: key(s.GENESIS) }; }
+  const listed = r ? r.seats.map((b) => key(b)) : g.create ? L.listedSeats(g.create.accounts, g.create.d) : [];
+  // The serving seat's key checks its endorsement; so do the keys of the seats of earlier attempts.
+  const earlierSeats = [...new Set(g.reopened.filter((a) => a.commit).map((a) => L.roles("COMMIT", a.commit.accounts).seat))];
+  const seatAddrs = [...new Set([seatAddr, ...earlierSeats].filter(Boolean))];
+  const seatAccts = seatAddrs.length === 1 ? [await ctx.rpc.account(seatAddrs[0]).catch(() => null)] : seatAddrs.length ? await ctx.rpc.accounts(seatAddrs).catch(() => []) : [];
+  const seats = {};
+  seatAddrs.forEach((a, i) => {
+    const sa = seatAccts[i];
+    if (sa && sa.owner === P() && L.kind(sa.data).kind === "seat") { const s = L.seat(sa.data); seats[a] = { pk: new Uint8Array([...s.PK_SEED, ...s.PK_ROOT]), epoch: s.EPOCH, genesis: key(s.GENESIS) }; }
+  });
+  const seat = seatAddr ? seats[seatAddr] || null : null;
+  if (g.reopened.length) out.append(attemptsView(reopenedAttempts(g, L, { account: r, program: P(), request: addr, seats })));
+  out.append(h("h2", {}, g.reopened.length ? `The response of attempt ${g.attempt + 1}, opened from the chain` : "The response, opened from the chain"));
   const opened = openFromLedger(g, L, { account: r, program: P(), request: addr, seat });
   // What the registry sentry kept from this response, if it recorded it: the chain's copy of the
   // values after the request's own account is closed.
@@ -410,7 +424,7 @@ function combinationWords(H) {
   const row = combination(ctx.C, H);
   if (!row) return h("span", { class: "warn" }, "a policy the table of combinations does not have: no session serves it");
   if (row.refused) return h("span", { class: "warn" }, `refused by the table (${row.refused}): ${row.why}`);
-  return `${row.shape} request, check ${row.check}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
+  return `${row.shape} request, check ${row.check}, engines ${row.allows}${row.default ? ` (the ${row.mode} default)` : ""}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
 }
 
 function requestFields(r) {
@@ -425,9 +439,12 @@ function requestFields(r) {
     ["state", h("b", {}, stateWords(H, L.L)), H.SETTLED ? h("span", { class: "dim" }, " · settled") : ""],
     ["mode", H.MODE === M.SELF ? "self: the requester is its own prover" : "pool: any prover may commit it" + (isZero(H.PROVER) ? "" : " (one named prover)")],
     ["url", ascii(r.url) || "—"], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(H.SPKI_SHA256))], ["server id", h("span", { class: "hash" }, hex(H.SERVER_ID))],
-    ["template", h("span", { class: "hash" }, hex(H.TEMPLATE)), r.template ? ` (${r.template.length} bytes on-chain, below)` : " (bytes not on-chain)"],
+    ["template", h("span", { class: "hash" }, hex(H.TEMPLATE)), H.MODE === M.POOL ? ` (${H.TEMPLATE_LEN} bytes in its template buffer, below)` : " (bytes not on-chain: a self request keeps its template)"],
     ["requester", plainKey(H.REQUESTER)], ["paid rent", plainKey(H.PAYER)], ["prover", plainKey(H.SUBMITTER)], ["serving seat", keyLink("seat", H.SEAT)],
-    ["seats listed", r.seats.map((b, i) => [i ? ", " : "", keyLink("seat", b)]), r.seats.length > 1 ? h("span", { class: "dim" }, " (any one serves; an answer is as good as the weakest)") : ""],
+    ["seats listed", r.seats.map((b, i) => [i ? ", " : "", keyLink("seat", b), r.struck.includes(b) ? h("span", { class: "bad" }, " (struck)") : ""]), r.seats.length > 1 ? h("span", { class: "dim" }, " (any one serves; an answer is as good as the weakest)") : "",
+      r.struck.length ? h("span", { class: "dim" }, ` · a struck seat was silent after its endorsement of an earlier attempt, under the authenticated engine; no commitment naming it is taken here again${r.struck.length === r.seats.length ? ", and with every listed seat struck the request can only be settled, its amounts back" : ""}`) : ""],
+    ["engines", H.ENGINES === L.L.engines.AUTHENTICATED_ONLY ? "the authenticated engine only: an asymmetric session is refused at the seat's hello and at Commit" : "any: the authenticated or the asymmetric engine"],
+    H.ATTEMPT ? ["attempt", `${H.ATTEMPT + 1}: ${H.ATTEMPT} earlier attempt${H.ATTEMPT === 1 ? " was" : "s were"} committed and reopened (below)`] : null,
     ["fees", `prover ${tokens(H.PROVER_FEE)}, seat ${tokens(H.SEAT_FEE)}`],
     ["builders' share", `${tokens(H.BUILDER_ON_PROVER)} with the prover's fee, ${tokens(H.BUILDER_ON_SEAT)} with the seat's (${L.L.request_consts.BUILDER_BPS / 100}% of each fee paid); escrowed in all ${tokens(owed)}`],
     ["prover paid", H.PROVER_PAY === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
@@ -438,13 +455,12 @@ function requestFields(r) {
     ["concluded", slotWhen(H.RESULT_SLOT)], ["server's Date", H.RESULT_DATE ? when(Number(H.RESULT_DATE)) : "—"], ["settled", slotWhen(H.SETTLE_SLOT)],
     ["records", `${H.N_RECORDS} records, ${H.BUFFER_LEN} bytes in buffer `, plainKey(H.BUFFER)],
     ["result code", `${H.RESULT_CODE} (${codeWords(H.RESULT_CODE, L.L)})`],
-  ]), h("h3", {}, "Queries and the program's results"), table(["#", "query", "the program's result"], resultRows),
-  r.template ? templateView(r.template, H.TEMPLATE) : "");
+  ]), h("h3", {}, "Queries and the program's results"), table(["#", "query", "the program's result"], resultRows));
 }
 
 function createFields(c, g) {
   const d = c.d, L = ctx.L;
-  const cr = L.roles("CREATE_REQUEST", c.accounts);
+  const cr = L.roles("CREATE_REQUEST", c.accounts, d);
   const prover = g.commit ? L.roles("COMMIT", g.commit.accounts).submitter : null;
   return h("div", {}, h("h3", {}, "As created (from CreateRequest), and who acted"), kv([
     ["server", ascii(d.server_name)], ["url", ascii(d.url)], ["server key pin", h("span", { class: "hash" }, "SHA-256(SPKI) ", hex(d.spki_sha256))],
@@ -452,16 +468,17 @@ function createFields(c, g) {
     ["requester", h("span", { class: "addr" }, cr.requester || "—")], ["paid rent", h("span", { class: "addr" }, cr.payer || "—")],
     ["prover", prover ? h("span", { class: "addr" }, prover) : h("span", { class: "dim" }, "none committed")],
     ["serving seat", g.commit ? addrLink("seat", L.roles("COMMIT", g.commit.accounts).seat) : h("span", { class: "dim" }, "none: nothing committed")],
-    ["seats listed", L.listedSeats(c.accounts).map((a, i) => [i ? ", " : "", addrLink("seat", a)])],
+    ["seats listed", L.listedSeats(c.accounts, d).map((a, i) => [i ? ", " : "", addrLink("seat", a)])],
     ["fees", `prover ${tokens(d.prover_fee)}, seat ${tokens(d.seat_fee)}`], ["prover paid", d.prover_pay === L.L.prover_pay.ON_MATCH ? "only when every query matched" : "on any answer"],
+    ["engines", d.engines === L.L.engines.AUTHENTICATED_ONLY ? "the authenticated engine only" : "any"],
     ["deadline", slotWhen(d.deadline_slot)],
-  ]), table(["#", "query"], d.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", {}, queryWords(qq))))),
-  d.template_bytes?.length ? templateView(d.template_bytes, d.template) : "");
+  ]), table(["#", "query"], d.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", {}, queryWords(qq))))));
 }
 
-/** The request the seat checked: the template's text with its private ranges marked, and whether
- *  its Keccak-256 is the digest the request names (the program recomputes it the same way). */
-function templateView(bytes, digest) {
+/** The request the seat checked: the template's text (`bytes`, read from `from`) with its private
+ *  ranges marked, and whether its Keccak-256 is the digest the request names (the program
+ *  recomputed it the same way at CreateRequest). */
+function templateView(bytes, digest, from) {
   const dom = ctx.L.L.domains.find((d) => d.domain.endsWith("request-template")).domain;
   const ok = eq(keccak256(new TextEncoder().encode(dom), bytes), digest);
   const t = decodeTemplate(bytes);
@@ -471,7 +488,7 @@ function templateView(bytes, digest) {
     for (const [s, e] of t.ranges) { parts.push(printable(t.text.subarray(at, s)), h("mark", { title: "private: the prover's, never seen by the seat" }, `[private, ${e - s} bytes]`)); at = e; }
     parts.push(printable(t.text.subarray(at)));
   }
-  return [h("h3", {}, "The request sent to the server"), h("p", {}, "Keccak-256(\"", dom, "\" ‖ template) ", yes(ok, ok ? "is the template digest the request names" : "is not the template digest the request names"),
+  return [h("h3", {}, "The request sent to the server"), h("p", {}, `${bytes.length} bytes from ${from}. Keccak-256("`, dom, "\" ‖ template) ", yes(ok, ok ? "is the template digest the request names" : "is not the template digest the request names"),
     t ? ` · ${t.ranges.length} private range${t.ranges.length === 1 ? "" : "s"}, zeroed` : ""), h("pre", {}, t ? parts : printable(bytes))];
 }
 
@@ -486,6 +503,31 @@ function printable(b) {
   return Array.from(b, (x) => (x === 10 || x === 13 || x === 9 || (x >= 32 && x < 127) ? String.fromCharCode(x) : x === 0 ? "·" : "�")).join("");
 }
 
+/** The attempts a Reopen ended (history.js `reopenedAttempts`), oldest first: each one's Commit,
+ *  its seat's endorsement checked, the release end that passed without a release, and the Reopen,
+ *  with whom it struck and what it returned, as the chain recorded it. */
+function attemptsView(attempts) {
+  const L = ctx.L;
+  const tx = (x) => (x ? link(`tx/${x.sig}`, x.sig.slice(0, 10) + "…", "hash") : "");
+  const E = L.L.statement_consts.ENGINES;
+  const rows = attempts.map((a) => {
+    const reopen = [" Reopened (", tx(a.reopen), `) at slot ${a.reopenSlot}`];
+    if (!a.commit) return h("li", {}, `Attempt ${a.attempt + 1}: its Commit is not in the transactions read.`, reopen, ".");
+    const back = a.reopen.tokens?.[L.roles("REOPEN", a.reopen.accounts).prover_token];
+    const asym = a.engine === E.ASYMMETRIC;
+    return h("li", { class: "check" }, `Attempt ${a.attempt + 1}: committed (`, tx(a.commit), `) at slot ${a.commitSlot} by `, h("span", { class: "addr" }, a.submitter || "—"),
+      ", served by seat ", addrLink("seat", a.servingSeat), ` under the ${asym ? "asymmetric" : "authenticated"} engine. The seat's endorsement of attempt ${a.attempt + 1} `,
+      a.jorts ? yes(a.jorts.ok, a.jorts.ok ? "verifies under its key" : "does not verify under its current key") : h("span", { class: "dim" }, "is not checked here (its key is not readable)"),
+      `, with commit-by slot ${a.commitBy}; no release landed by slot ${a.releaseEnd}.`, reopen,
+      a.struck.includes(a.servingSeat) ? [": ", h("span", { class: "bad" }, "the silence was logged against the seat (pqtlsn/silent) and the seat struck from this request")]
+        : asym ? ": under the asymmetric engine a silent seat and a failed proof look alike, so nobody was logged or struck" : ": nobody was struck",
+      back && back.delta > 0n ? `; the prover's bond, ${tokens(back.delta)}, went back to it` : "", ".");
+  });
+  return h("div", {}, h("h2", {}, `Earlier attempts (${attempts.length})`),
+    h("p", { class: "notice" }, "A committed request its seat did not release by the release end opens again before its deadline (Reopen): nothing is paid, the escrow stays whole, and the next attempt's endorsement names its own attempt, so none of these commits it."),
+    h("ol", {}, rows));
+}
+
 /** The centrepiece: the response's bytes from the chain, the checks that tie them to what the seat
  *  signed, and the decrypted response beside the chain's value. */
 function responseView(o, r, g, seatAddr, kept = [], listed = []) {
@@ -496,14 +538,14 @@ function responseView(o, r, g, seatAddr, kept = [], listed = []) {
   const endorsement = () => h("li", { class: "check" }, `The prover wrote ${o.buffer.space.length} bytes in ${o.buffer.writes} Write${o.buffer.writes === 1 ? "" : "s"} before its Commit (`, tx(g.commit),
     "): first the seat's endorsement, its release lock ", h("span", { class: "hash" }, hex(o.buffer.lock)), ", its commit-by slot ", String(o.commitBy),
     " and its Jorts Everyday80 signature over Keccak-256(\"", ED.domain, "\" ‖ ", ED.order.join(" ‖ "), "), the instance being the request's creation slot",
-    o.instance != null ? ` (${o.instance})` : "", " and R the Commit's: ",
-    o.jorts ? (o.jorts.ok ? yes(true, `verifies under the seat's key (one-time leaf ${o.jorts.leaf}): the seat signed this statement and these records for this instance of the request, and bound the commitment to land before slot ${o.commitBy}`)
+    o.instance != null ? ` (${o.instance})` : "", `, the attempt ${o.attempt}`, " and R the Commit's: ",
+    o.jorts ? (o.jorts.ok ? yes(true, `verifies under the seat's key (one-time leaf ${o.jorts.leaf}): the seat signed this statement and these records for this instance and attempt of the request, and bound the commitment to land before slot ${o.commitBy}`)
       : yes(false, o.jorts.epoch ? "does not verify under the seat's current key (it has rotated since; the key it signed with is not read here)" : "does not verify under the seat's key"))
       : h("span", { class: "dim" }, o.instance == null ? "not checked: the request's creation slot is not readable here (no account, and no CreateRequest in the ledger read)" : "not checked: the seat's account (its key) is not readable here"),
     o.commitSlot != null ? `. The Commit landed at slot ${o.commitSlot}, ${o.commitBy - o.commitSlot} slots before that bound` : "",
     `; the seat's release could land until slot ${o.releaseEnd}, ${L.L.request_consts.RELEASE_WINDOW_SLOTS} slots after it.`);
   if (o.stage === "uncommitted") {
-    box.append(h("p", { class: "dim" }, "No response was committed (no Commit in its transactions). Nothing on-chain asked a seat for anything."));
+    box.append(h("p", { class: "dim" }, g.reopened.length ? `No response is committed in attempt ${g.attempt + 1} yet.` : "No response was committed (no Commit in its transactions). Nothing on-chain asked a seat for anything."));
     return box;
   }
   if (o.stage === "unreleased") {
@@ -513,10 +555,11 @@ function responseView(o, r, g, seatAddr, kept = [], listed = []) {
     const asym = o.engine === L.L.statement_consts.ENGINES.ASYMMETRIC;
     box.append(h("ol", {}, endorsement()));
     box.append(silent || code === E.SEAT_SILENT
-      ? h("p", { class: "bad" }, "The serving seat, ", addrLink("seat", seatAddr), `, endorsed this commitment with its own commit-by slot ${o.commitBy}, the Commit landed before it, and the seat did not release by slot ${o.releaseEnd}: settled EXPIRED with the silence logged against it (pqtlsn/silent). Every amount went back; the prover was not compensated.`)
+      ? h("p", { class: "bad" }, "The serving seat, ", addrLink("seat", seatAddr), `, endorsed this commitment with its own commit-by slot ${o.commitBy}, the Commit landed before it, the seat did not release by slot ${o.releaseEnd}, and nobody reopened the request before its deadline: settled EXPIRED with the silence logged against it (pqtlsn/silent). Every amount went back; the prover was not compensated.`)
       : g.settles.length || code === E.UNRELEASED
-        ? h("p", { class: "warn" }, `Not released by slot ${o.releaseEnd}, under the `, asym ? "asymmetric" : "authenticated", " engine, and settled EXPIRED", asym ? ": there the seat endorses before the prover's proof, so a silent seat and a failed proof look alike, and nobody is logged." : ".", " Every amount went back.")
-        : h("p", {}, "The seat that is to release it: ", addrLink("seat", seatAddr), `. It has not released yet; its release can land until slot `, slotWhen(o.releaseEnd), "."));
+        ? h("p", { class: "warn" }, `Not released by slot ${o.releaseEnd}, under the `, asym ? "asymmetric" : "authenticated", " engine, not reopened before the deadline, and settled EXPIRED", asym ? ": there the seat endorses before the prover's proof, so a silent seat and a failed proof look alike, and nobody is logged." : ".", " Every amount went back.")
+        : h("p", {}, "The seat that is to release it: ", addrLink("seat", seatAddr), `. It has not released yet; its release can land until slot `, slotWhen(o.releaseEnd),
+          r ? [". After that slot, before the deadline (", slotWhen(r.head.DEADLINE_SLOT), "), anyone may reopen the request for another attempt", asym ? "" : ", striking this seat from it"] : "", "."));
     return box;
   }
   const c = o.checks;
@@ -662,8 +705,8 @@ async function viewSeat(out, addr, show, alive, before = null) {
   for (const e of events) {
     if (e.err) continue;
     for (const ix of e.ixs) {
-      const roles = L.roles(ix.d.name, ix.accounts);
-      const named = ix.d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts).includes(addr) : roles.seat === addr;
+      const roles = L.roles(ix.d.name, ix.accounts, ix.d);
+      const named = ix.d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts, ix.d).includes(addr) : roles.seat === addr;
       if (!named || !roles.request) continue;
       const p = per.get(roles.request) || { request: roles.request, steps: [], first: e.slot, silent: false, engine: null };
       p.steps.push(ix.d.name);
@@ -677,9 +720,10 @@ async function viewSeat(out, addr, show, alive, before = null) {
     const st = p.steps;
     if (st.includes("RELEASE")) return h("span", { class: "ok" }, "endorsed the commitment and released");
     if (!st.includes("COMMIT")) return h("span", { class: "dim" }, "listed; it served no commitment");
-    if (p.silent) return h("span", { class: "bad" }, "silent: the commitment landed inside the commit-by bound it signed and it did not release by the release end (logged against it)");
+    if (p.silent) return h("span", { class: "bad" }, "silent: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)");
     if (st.includes("SETTLE")) return h("span", { class: "warn" }, p.engine === E.ASYMMETRIC ? "not released, under the asymmetric engine: a silent seat or a failed proof, logged against nobody" : "not released");
-    return h("span", { class: "dim" }, "endorsed the commitment; not released yet");
+    // A Reopen names the request, not the seat, so it is not among the seat's transactions.
+    return h("span", { class: "dim" }, "endorsed the commitment; not released (still due, or reopened: the request's page says, and whether the seat was struck)");
   };
   const list = [...per.values()].sort((a, b) => b.first - a.first);
   const endorsed = list.filter((p) => p.steps.includes("COMMIT")).length;

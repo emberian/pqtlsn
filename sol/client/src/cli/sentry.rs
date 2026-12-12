@@ -6,11 +6,15 @@
 //! ADDR` names another). Its terms accept seats by address (`--seat`), or any attested seat whose
 //! record names a listed measurement over the floors (`--measurement`), and, if any is listed, only
 //! the provers listed (`--prover`). `request` reads one version now; `keep` reads a list of
-//! versions every round. A reading is asked in this process as your own prover (no other program is
-//! run), of up to four seats the terms accept in a random order (any of them may serve it: the
-//! listed seats you reach, and every live attested seat with a listed measurement, found by its
-//! record), and recorded with the seat's reading (what a lockfile attestation counts); the request
-//! is then settled and closed. `reclaim` takes back the rent of seat readings you paid for.
+//! versions every round. A reading asks up to four seats the terms accept in a random order (any of
+//! them may serve it: the listed seats you reach, and every live attested seat with a listed
+//! measurement, found by its record). It is proved in this process by your own key when the terms
+//! accept it (no prover listed, or yours is); otherwise it is a pool request naming one listed
+//! prover at random, whose daemon answers it for the prover fee while this process follows it (a
+//! prover that does not commit within about two minutes is passed over for an hour, the request
+//! left to expire). It is recorded with the seat's reading through its prover (what a lockfile
+//! attestation counts); the request is then settled and closed. `reclaim` takes back the rent of
+//! seat readings you paid for.
 
 use crate::answer::{self, Answer, Question};
 use crate::ctx::{App, Ctx, Global};
@@ -18,7 +22,7 @@ use crate::keeper::{self, KeepArgs, Keeper};
 use crate::net::Landed;
 use crate::out::{b58, iso_date, Out};
 use crate::profile::Res;
-use crate::sentry::{Lists, SentryIx};
+use crate::sentry::{Lists, Proving, SentryIx};
 use pqtlsn_crypto::hex;
 use pqtlsn_registry_sentry as reg;
 use pqtlsn_sol_seat::soltx::{Address, Instruction};
@@ -37,8 +41,8 @@ pub enum Cmd {
     Terms(TermsArgs),
     /// Track a (crate, version): its artifact account, where readings are recorded.
     Track(VersionArgs),
-    /// Read one version now: ask a seat as your own prover, record the reading (with the seat's
-    /// reading), then settle and close the request.
+    /// Read one version now: ask a seat (as your own prover, or through a listed prover's pool
+    /// request), record the reading (with the seat's reading), then settle and close the request.
     Request(RequestArgs),
     /// Record a FULFILLED request (answered elsewhere) as a reading of a version.
     Record(RecordArgs),
@@ -265,7 +269,9 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         Cmd::Request(a) => {
             let s = Sentry::load(&ctx, &a.which)?;
             let seats = s.seats_to_ask(&ctx, a.seat.as_deref(), &[])?;
-            let row = read_one(&ctx, &s, &a.krate, &a.ver, &seats, &mut |_, _, _| Ok(Value::Null), out)?;
+            let l = s.lists().flat();
+            let who = crate::sentry::proving(&ctx.keypair()?.address(), &[l.accept()])?;
+            let row = read_one(&ctx, &s, &a.krate, &a.ver, &seats, who, &mut |_, _, _| Ok(Value::Null), out)?;
             out.line(format!("{} {}  {}", a.krate, a.ver, row["line"].as_str().unwrap_or_default()));
             if let Value::Object(m) = row {
                 for (k, v) in m.into_iter().filter(|(k, _)| k != "line") {
@@ -279,9 +285,11 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let req = crate::net::addr("request", &a.request)?;
             let d = crate::finish::request(&ctx, &req)?;
             let seat: Address = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
+            let prover: Address = d[rq::SUBMITTER..rq::SUBMITTER + 32].try_into().expect("32");
             let art = s.track(&ctx, &a.krate, &a.ver, out)?;
             let me = ctx.keypair()?.address();
-            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, seat, s.source() == reg::SOURCE_CRATES_IO)], out)?;
+            let keep = (s.source() == reg::SOURCE_CRATES_IO).then_some(prover);
+            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, seat, keep)], out)?;
             print_artifact(&art, &s.artifact_data(&ctx, &art)?, out);
             Ok(())
         }
@@ -499,8 +507,9 @@ impl Sentry {
 
     /// The question a reading of (crate, version) from any of `seats` asks, as the sentry reads it,
     /// pinning the one of the sentry's keys the registry presents ([`answer::presented_key`]), under
-    /// the check the registry's answers take ([`answer::keeper_check`]).
-    pub fn question(&self, ctx: &Ctx, krate: &str, version: &str, seats: &[Address], out: &Out) -> Res<Question> {
+    /// the check the registry's answers take ([`answer::keeper_check`]): self-proving, or a pool
+    /// request naming the prover `who` names.
+    pub fn question(&self, ctx: &Ctx, krate: &str, version: &str, seats: &[Address], who: Proving, out: &Out) -> Res<Question> {
         let name = String::from_utf8_lossy(self.name()).into_owned();
         let source = self.source();
         let mut request = if source == reg::SOURCE_OSV {
@@ -521,7 +530,10 @@ impl Sentry {
             request,
             query: queries[..reg::n_queries(source)].concat(),
             seats: seats.to_vec(),
-            pool: None,
+            pool: match who {
+                Proving::Myself => None,
+                Proving::Named(p) => Some(answer::Pool { prover_fee: None, prover: Some(p), pay_on_match: false }),
+            },
             seat_fee: None,
             deadline_slots: None,
             check: Some(check),
@@ -562,23 +574,47 @@ impl Sentry {
 pub type Then<'a> = dyn FnMut(&Address, &Answer, &Out) -> Res<Value> + 'a;
 
 /// One reading of (crate, version) from any of `seats` under sentry `s` (the request lists them
-/// all; the first that serves a session is the reading's seat): the artifact tracked if new, the
-/// request created and answered in this process, a crates.io reading recorded with its seat's
-/// reading (an OSV one is not: the sentry keeps no OSV history), `then` run, the request settled
-/// and closed. The row: `line` (prose), request, its seat, state, values, the record's outcome.
-pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Address], then: &mut Then<'_>, out: &Out) -> Res<Value> {
+/// all; the first that serves a session is the reading's seat), proved by `who`: the artifact
+/// tracked if new, the request created and answered in this process (self-proving) or by the
+/// prover it names (a pool request this key follows to its conclusion, [`answer::awaited`]), a
+/// crates.io reading recorded with its seat's reading through its prover (an OSV one is not: the
+/// sentry keeps no OSV history), `then` run, the request settled and closed. A named prover that
+/// does not commit in time is passed over by this process for an hour, and its request left to
+/// expire ([`crate::finish::sweep_expired`]). The row: `line` (prose), request, its seat and
+/// prover, state, values, the record's outcome.
+#[allow(clippy::too_many_arguments)]
+pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Address], who: Proving, then: &mut Then<'_>, out: &Out) -> Res<Value> {
     // An OSV sentry tracks nothing (the program refuses `Track` there): its readings flag advisories
     // and are not recorded.
     let osv = s.source() == reg::SOURCE_OSV;
+    if let Proving::Named(_) = who {
+        crate::finish::sweep_expired(ctx, out)?;
+    }
     let art = if osv { None } else { Some(s.track(ctx, krate, version, out)?) };
-    let q = s.question(ctx, krate, version, seats, out)?;
+    let q = s.question(ctx, krate, version, seats, who, out)?;
+    let made_at = ctx.chain.slot()?;
     let made = answer::create(ctx, &q, out)?;
     let req = made.request;
-    let worked = (|| -> Res<Value> {
-        let ans = answer::answer(ctx, &req, &q, out)?;
+    let ans = match who {
+        Proving::Myself => answer::answer(ctx, &req, &q, out),
+        Proving::Named(p) => match answer::awaited(ctx, &req, made_at, out) {
+            Ok(Some(a)) => Ok(a),
+            Ok(None) => {
+                crate::sentry::avoid(&p);
+                return Err(format!(
+                    "request {}: its prover {} did not commit it within {} slots; it is passed over for an hour, and the request expires at its deadline (settled then by this keeper)",
+                    b58(&req),
+                    b58(&p),
+                    answer::PROVER_PATIENCE_SLOTS
+                ));
+            }
+            Err(e) => Err(e),
+        },
+    };
+    let worked = ans.and_then(|ans| {
         let recorded = if let (rq::FULFILLED, Some(art)) = (ans.state, art) {
             let me = ctx.keypair()?.address();
-            send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, ans.seat, true)], out).map(|_| ())
+            send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, ans.seat, Some(ans.submitter))], out).map(|_| ())
         } else {
             Ok(())
         };
@@ -587,6 +623,9 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Addr
         let values: Vec<Value> = ans.values.iter().map(|v| v.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).into()).collect();
         let alarm = art.and_then(|art| s.artifact_data(ctx, &art).ok()).and_then(|d| d.get(A::ALARM).copied()).unwrap_or(0);
         let mut line = format!("request {} {} seat {}", b58(&req), ans.state_name, b58(&ans.seat));
+        if let Proving::Named(p) = who {
+            line.push_str(&format!(" prover {}", b58(&p)));
+        }
         if ans.state == rq::FULFILLED && !osv {
             line.push_str("  recorded");
         }
@@ -595,10 +634,10 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Addr
         }
         Ok(json!({
             "line": line, "crate": krate, "version": version, "source": if osv { "osv" } else { "crates.io" },
-            "request": b58(&req), "seat": b58(&ans.seat), "state": ans.state_name, "values": values, "date_unix": ans.date_unix,
-            "recorded": ans.state == rq::FULFILLED && !osv, "alarm": alarm, "then": then_v, "session_s": ans.session_s,
+            "request": b58(&req), "seat": b58(&ans.seat), "prover": b58(&ans.submitter), "state": ans.state_name, "values": values,
+            "date_unix": ans.date_unix, "recorded": ans.state == rq::FULFILLED && !osv, "alarm": alarm, "then": then_v, "session_s": ans.session_s,
         }))
-    })();
+    });
     let finished = crate::finish::finish(ctx, &req, out);
     match (worked, finished) {
         (Ok(row), Ok(_)) => Ok(row),
@@ -636,7 +675,9 @@ impl Keeper for ListKeeper<'_> {
             Some(s) => vec![s],
             None => self.sentry.seats_to_ask(self.ctx, None, &[])?,
         };
-        read_one(self.ctx, &self.sentry, &k, &v, &seats, &mut |_, _, _| Ok(Value::Null), out)
+        let l = self.sentry.lists().flat();
+        let who = crate::sentry::proving(&self.ctx.keypair()?.address(), &[l.accept()])?;
+        read_one(self.ctx, &self.sentry, &k, &v, &seats, who, &mut |_, _, _| Ok(Value::Null), out)
     }
 }
 

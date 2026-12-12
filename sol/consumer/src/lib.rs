@@ -4,7 +4,8 @@
 //! template (its bytes), which query and which request terms it trusts, and who may ask. Asking is
 //! by CPI with the consumer's PDA as the requester (so the request account's address is derivable
 //! from the consumer and a nonce), every term from the consumer account, as a pool request any
-//! prover may commit, served by one seat, under the response check `Init` pinned (`check`:
+//! prover may commit, served by one seat, authenticated-only (`Engines::default_for` a pool
+//! request), under the response check `Init` pinned (`check`:
 //! `account::request::CHECK_TAGS`, with `CHECK_CLOSE` for a server that ends its responses with
 //! `close_notify`; 0 none); only the pinned admin may ask, since the fees come from the consumer's token
 //! account. The answer is read straight from the request account with no CPI: owner, address,
@@ -19,16 +20,19 @@
 //!   `[authority s w, consumer w, system, program_data]`, `authority` the consumer program's
 //!   upgrade authority (named by its ProgramData account);
 //! * 1 `Ask {nonce u64}` `[admin s w, consumer, request w, escrow w, seat, consumer_token w,
-//!   mint, token_program, system, sol_program, builder_token]`: the admin pays the request's rent,
-//!   the consumer's token account the fees and the builders' share of each (`builder_token`, the
-//!   builders' associated token account, which the sol-pqtlsn program checks); the request lists
-//!   the one seat `seat`;
+//!   mint, token_program, system, sol_program, builder_token, template w]`: the admin pays the
+//!   request's rent and its template buffer's (`template`, at `create_with_seed(consumer,
+//!   template_seed(request), sol_program)`, which `Ask` makes and writes the pinned template into
+//!   by CPI, the consumer's PDA signing as its maker), the consumer's token account the fees and
+//!   the builders' share of each (`builder_token`, the builders' associated token account, which
+//!   the sol-pqtlsn program checks); the request lists the one seat `seat`;
 //! * 2 `Use {nonce u64}` `[consumer w, request]`;
 //! * 3 `Close {}` `[admin s, consumer, request w, escrow w, consumer_token w, mint,
-//!   token_program, payer w, sol_program]`: once the request settled (and its answer was used, if
-//!   it had one), the admin closes it by CPI with the consumer's PDA as the requester; what the
-//!   escrow still holds goes to the consumer's token account, the rent to `payer`, the account that
-//!   paid it when the request was asked.
+//!   token_program, payer w, sol_program, template w]`: once the request settled (and its answer
+//!   was used, if it had one), the admin closes it by CPI with the consumer's PDA as the requester;
+//!   what the escrow still holds goes to the consumer's token account, the rent of the request, its
+//!   escrow and its template buffer to `payer`, the account that paid the request's when it was
+//!   asked.
 //! * 4 `InitAttested {`[`attested_policy::init_data`]`}` `[authority s w, policy w, system,
 //!   program_data]`: the upgrade authority pins an attested-seat policy ([`attested::AttestWant`]:
 //!   root, measurements, TCB date, status and evaluation number, refused advisories, platform
@@ -217,9 +221,13 @@ pub mod attested_policy {
     }
 }
 
+/// The engines every request this consumer asks allows: what the clients write for a pool request.
+pub const ENGINES: u8 = pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8;
+
 /// Bytes of the `CreateRequest` `Ask` sends for the largest terms `Init` accepts.
-pub const ASK_DATA_LEN: usize =
-    pqtlsn_sol_wire::ix::CREATE_REQUEST_FIXED_LEN + layout::MAX_NAME + layout::MAX_TEMPLATE + layout::MAX_URL + layout::QUERY_LEN;
+pub const ASK_DATA_LEN: usize = pqtlsn_sol_wire::ix::CREATE_REQUEST_FIXED_LEN + layout::MAX_NAME + layout::MAX_URL + layout::QUERY_LEN;
+/// Bytes of the `Write` `Ask` sends of the longest template `Init` accepts.
+pub const WRITE_DATA_LEN: usize = 5 + layout::MAX_TEMPLATE;
 
 /// Consumer account layout.
 pub mod layout {
@@ -294,7 +302,7 @@ mod program {
         sysvars::{clock::Clock, rent::Rent, Sysvar},
         AccountView, Address, ProgramResult,
     };
-    use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
+    use pinocchio_system::instructions::{Allocate, AllocateWithSeed, Assign, CreateAccount, Transfer};
     use pqtlsn_sol_wire::{account, ix};
 
     /// The sol-pqtlsn deployment this consumer asks and reads.
@@ -422,8 +430,13 @@ mod program {
         // A check the table of combinations takes for this consumer's policy, or the program would
         // refuse every request it asks.
         let check = fixed[60];
-        let policy =
-            pqtlsn_sol_wire::policy::Request::of(account::request::MODE_POOL, account::request::SHAPE_JOINT, check, account::request::PAY_ON_MATCH);
+        let policy = pqtlsn_sol_wire::policy::Request::of(
+            account::request::MODE_POOL,
+            account::request::SHAPE_JOINT,
+            check,
+            account::request::PAY_ON_MATCH,
+            super::ENGINES,
+        );
         if !policy.is_some_and(|p| pqtlsn_sol_wire::policy::request(&p).is_ok()) {
             return Err(BAD);
         }
@@ -458,9 +471,11 @@ mod program {
         Ok(())
     }
 
-    /// The admin asks; every term of the request is the consumer's.
+    /// The admin asks; every term of the request is the consumer's. The pinned template goes first
+    /// into the request's template buffer, the consumer's PDA its maker: made (its rent the
+    /// admin's) and written by CPI here, then taken by `CreateRequest`.
     fn ask(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-        let [admin, consumer, request, escrow, seat, token_acc, mint, token, system, sol, builder] = a else {
+        let [admin, consumer, request, escrow, seat, token_acc, mint, token, system, sol, builder, template] = a else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
         consumer_ok(id, consumer)?;
@@ -485,7 +500,6 @@ mod program {
             }
             let u64_at = |at: usize| arr::<8>(&c, at).map(u64::from_le_bytes);
             let name_len = usize::from(c[L::NAME_LEN]);
-            let tpl_len = usize::from(u16::from_le_bytes(arr(&c, L::TEMPLATE_LEN)?));
             let url_len = usize::from(u16::from_le_bytes(arr(&c, L::URL_LEN)?));
             let req = ix::CreateRequest {
                 nonce: u64::from_le_bytes(nonce),
@@ -499,17 +513,20 @@ mod program {
                 // either way).
                 prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_MATCH,
                 check: c[L::CHECK],
+                engines: super::ENGINES,
                 prover: [0; 32],
                 spki_sha256: arr(&c, L::SPKI)?,
                 server_name: &c[L::NAME..L::NAME + name_len],
                 template: arr(&c, L::TEMPLATE)?,
-                template_bytes: &c[L::TEMPLATE_BYTES..L::TEMPLATE_BYTES + tpl_len],
                 url: &c[L::URL..L::URL + url_len],
                 query: &c[L::QUERY..L::QUERY + L::QUERY_LEN],
             };
             (c[L::BUMP], req.encode(&mut data).ok_or(BAD)?)
         };
-        // `CreateRequest`'s accounts, the request's one seat last.
+        let b = [bump];
+        let seeds = [Seed::from(L::SEED), Seed::from(&b)];
+        upload_template(admin, consumer, request, template, sol, &seeds)?;
+        // `CreateRequest`'s accounts: the template buffer, then the request's one seat.
         let metas = [
             InstructionAccount::writable_signer(admin.address()),
             InstructionAccount::readonly_signer(consumer.address()),
@@ -520,23 +537,59 @@ mod program {
             InstructionAccount::readonly(token.address()),
             InstructionAccount::readonly(system.address()),
             InstructionAccount::readonly(builder.address()),
+            InstructionAccount::writable(template.address()),
             InstructionAccount::readonly(seat.address()),
         ];
         let view = InstructionView { program_id: sol.address(), data: &data[..n], accounts: &metas };
-        let b = [bump];
-        let seeds = [Seed::from(L::SEED), Seed::from(&b)];
         invoke_signed(
             &view,
-            &[&*admin, &*consumer, &*request, &*escrow, &*token_acc, &*mint, &*token, &*system, &*builder, &*seat],
+            &[&*admin, &*consumer, &*request, &*escrow, &*token_acc, &*mint, &*token, &*system, &*builder, &*template, &*seat],
             &[Signer::from(&seeds)],
         )
+    }
+
+    /// The request's template buffer, made at `create_with_seed(consumer, template_seed(request),
+    /// sol)` (`admin` paying its rent: a transfer, then `AllocateWithSeed`, so lamports someone sent
+    /// the address first do not block it) and the consumer's pinned template written into it by
+    /// the sol-pqtlsn program's `Write`, the consumer's PDA signing as its maker both times.
+    #[inline(never)]
+    fn upload_template(
+        admin: &AccountView,
+        consumer: &AccountView,
+        request: &AccountView,
+        template: &AccountView,
+        sol: &AccountView,
+        seeds: &[Seed],
+    ) -> ProgramResult {
+        let mut data = [0u8; super::WRITE_DATA_LEN];
+        let n = {
+            let c = consumer.try_borrow()?;
+            let tpl_len = usize::from(u16::from_le_bytes(arr(&c, L::TEMPLATE_LEN)?));
+            ix::write(&mut data, 0, &c[L::TEMPLATE_BYTES..L::TEMPLATE_BYTES + tpl_len]).ok_or(BAD)?
+        };
+        let len = account::request::BUFFER_HEAD + (n - 5);
+        let need = Rent::get()?.try_minimum_balance(len)?;
+        if template.lamports() < need {
+            Transfer { from: admin, to: template, lamports: need - template.lamports() }.invoke()?;
+        }
+        let seed = account::request::template_seed(request.address().as_array());
+        let seed = core::str::from_utf8(&seed).map_err(|_| BAD)?;
+        let signer = [Signer::from(seeds)];
+        AllocateWithSeed { account: template, base: consumer, seed, space: len as u64, owner: sol.address() }.invoke_signed(&signer)?;
+        let metas = [
+            InstructionAccount::readonly_signer(consumer.address()),
+            InstructionAccount::readonly(request.address()),
+            InstructionAccount::writable(template.address()),
+        ];
+        let view = InstructionView { program_id: sol.address(), data: &data[..n], accounts: &metas };
+        invoke_signed(&view, &[consumer, request, template], &signer)
     }
 
     /// The admin closes a settled request of this consumer: the sol-pqtlsn program checks that it
     /// settled, that `payer` is the account that paid its rent, and that the token account is the
     /// consumer's.
     fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-        let [admin, consumer, request, escrow, token_acc, mint, token, payer, sol] = a else {
+        let [admin, consumer, request, escrow, token_acc, mint, token, payer, sol, template] = a else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
         consumer_ok(id, consumer)?;
@@ -561,12 +614,13 @@ mod program {
             InstructionAccount::readonly(mint.address()),
             InstructionAccount::readonly(token.address()),
             InstructionAccount::writable(payer.address()),
+            InstructionAccount::writable(template.address()),
         ];
         let data = [ix::CLOSE_REQUEST];
         let view = InstructionView { program_id: sol.address(), data: &data, accounts: &metas };
         let b = [bump];
         let seeds = [Seed::from(L::SEED), Seed::from(&b)];
-        invoke_signed(&view, &[&*consumer, &*request, &*escrow, &*token_acc, &*mint, &*token, &*payer], &[Signer::from(&seeds)])
+        invoke_signed(&view, &[&*consumer, &*request, &*escrow, &*token_acc, &*mint, &*token, &*payer, &*template], &[Signer::from(&seeds)])
     }
 
     fn use_answer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -741,13 +795,17 @@ mod tests {
         assert_eq!(P::LEN, 388);
     }
 
-    /// `Ask` has room for the request of the largest terms `Init` accepts (a 255-byte name, a
-    /// full template and URL): one byte short, such a consumer could never ask.
+    /// `Ask` has room for the request of the largest terms `Init` accepts (a 255-byte name and
+    /// URL) and for the `Write` of its longest template: one byte short, such a consumer could
+    /// never ask.
     #[test]
     fn ask_fits_the_largest_terms_init_accepts() {
         use super::layout as L;
         use pqtlsn_sol_wire::{account::request as rq, ix};
         let (name, tpl, url, query) = ([b'n'; L::MAX_NAME], [b't'; L::MAX_TEMPLATE], [b'u'; L::MAX_URL], [0u8; L::QUERY_LEN]);
+        let mut w = [0u8; super::WRITE_DATA_LEN];
+        assert_eq!(ix::write(&mut w, 0, &tpl), Some(super::WRITE_DATA_LEN));
+        const { assert!(L::MAX_TEMPLATE <= rq::MAX_TEMPLATE) };
         let req = ix::CreateRequest {
             nonce: u64::MAX,
             prover_fee: 1,
@@ -757,11 +815,11 @@ mod tests {
             shape: rq::SHAPE_JOINT,
             prover_pay: rq::PAY_ON_MATCH,
             check: 0,
+            engines: super::ENGINES,
             prover: [0; 32],
             spki_sha256: [0; 32],
             server_name: &name,
             template: [0; 32],
-            template_bytes: &tpl,
             url: &url,
             query: &query,
         };

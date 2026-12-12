@@ -63,17 +63,18 @@ pub mod err {
     pub const PAD: u32 = 21;
     /// The account to close is still referred to (a request whose buffer is open).
     pub const IN_USE: u32 = 22;
-    /// The template's bytes do not hash to the template digest the request names, or they are a
-    /// `HEAD` request, which no query can be answered from.
+    /// The template buffer's bytes do not hash to the template digest the request names, or they
+    /// are a `HEAD` request, which no query can be answered from.
     pub const TEMPLATE: u32 = 23;
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a named
-    /// prover or a prover paid only on a match; a pool request with no template bytes, or a shape
-    /// other than joint).
+    /// prover or a prover paid only on a match; a pool request with a shape other than joint).
     pub const MODE: u32 = 24;
-    /// The response buffer: not the one derived for the submitter and the request, not the
-    /// program's, a write past its end or into a buffer a `Commit` took (its head set), or at
-    /// `Commit` a length outside a response's, a head already set, or records that are not whole
-    /// records with application-data headers.
+    /// A buffer: not one derived for its maker and the request (the response buffer, or for
+    /// `Write` and `CreateRequest` the template buffer), not the program's, a write past its end or
+    /// into a buffer whose head is set (a `Commit` or `CreateRequest` took it); at `Commit` a
+    /// length outside a response's, a head already set, or records that are not whole records with
+    /// application-data headers; at `CreateRequest` a template of no length or longer than
+    /// `account::request::MAX_TEMPLATE`, or a head already set.
     pub const BUFFER: u32 = 25;
     /// The request's policy (`account::request::REQUEST_SHAPE`, `CHECK`, `PROVER_PAY`): one this
     /// program does not know at creation, or at `Commit` a statement whose split, engine, or check
@@ -116,6 +117,12 @@ pub mod err {
     /// (`account::request::COMMIT_BY`), or an endorsement whose commit-by slot is past the
     /// request's deadline: the seat no longer waits for it.
     pub const LATE: u32 = 36;
+    /// A `Commit` of a statement whose engine the request refuses (`account::request::ENGINES`:
+    /// an asymmetric session of an authenticated-only request).
+    pub const ENGINE: u32 = 37;
+    /// A `Commit` with a seat struck from the request (`account::request::STRUCK`): its silence
+    /// ended an earlier attempt.
+    pub const STRUCK: u32 = 38;
 }
 
 fn e(code: u32) -> ProgramError {
@@ -253,6 +260,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> Progr
         ix::CLOSE_BUFFER => close_buffer(id, accounts, d),
         ix::SETTLE => settle(id, accounts, d),
         ix::CLOSE_REQUEST => close_request(id, accounts, d),
+        ix::REOPEN => reopen(id, accounts, d),
         ix::EXPIRE_SEAT => expire_seat(id, accounts, d),
         ix::CLOSE_SEAT => close_seat(id, accounts, d),
         pqtlsn_sol_wire::attest::POST_TDX_CA => attest::post_ca(id, accounts, d),
@@ -447,10 +455,14 @@ fn request_signer_parts(r: &[u8]) -> Result<([u8; 32], [u8; 8], [u8; 1]), Progra
 }
 
 /// The requester creates a request listing 1 to [`rq::MAX_SEATS`] live seats (the accounts after
-/// `builder_token`, no two the same), open to a commitment by any key it allows
-/// ([`rq::may_commit`]) with any of them; nothing is reserved until that commitment.
+/// `builder_token`, and after a pool request's template buffer; no two the same), open to a
+/// commitment by any key it allows ([`rq::may_commit`]) with any of them; nothing is reserved
+/// until that commitment. A pool request's template is public in its template buffer, which it
+/// takes: the account the requester derives for it ([`rq::template_seed`]), its head zero, its
+/// bytes hashing to the request's template digest; its head is then the request, so nobody writes
+/// it again, and it lives as long as the request ([`close_request`]).
 fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, requester, req, escrow, requester_token, mint, token, _system, builder_token, seats @ ..] = a else {
+    let [payer, requester, req, escrow, requester_token, mint, token, _system, builder_token, rest @ ..] = a else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     signer(requester)?;
@@ -458,6 +470,13 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if !chain::is_builder_address(builder_token) || !chain::builder_account_takes(builder_token)? {
         return Err(e(err::BUILDER));
     }
+    let c = ix::CreateRequest::parse(d).ok_or(BAD)?;
+    let (template, seats) = if c.mode == rq::MODE_POOL {
+        let (t, s) = rest.split_first_mut().ok_or(ProgramError::NotEnoughAccountKeys)?;
+        (Some(t), s)
+    } else {
+        (None, rest)
+    };
     if !(1..=rq::MAX_SEATS).contains(&seats.len()) {
         return Err(e(err::SEATS));
     }
@@ -467,14 +486,8 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
             return Err(e(err::SEATS));
         }
     }
-    let c = ix::CreateRequest::parse(d).ok_or(BAD)?;
     let n_queries = c.query.len() / rq::QUERY_SIZE;
-    if c.url.len() > rq::MAX_URL
-        || c.query.len() % rq::QUERY_SIZE != 0
-        || !(1..=rq::MAX_QUERIES).contains(&n_queries)
-        || c.template_bytes.len() > rq::MAX_TEMPLATE
-        || c.server_name.is_empty()
-    {
+    if c.url.len() > rq::MAX_URL || c.query.len() % rq::QUERY_SIZE != 0 || !(1..=rq::MAX_QUERIES).contains(&n_queries) || c.server_name.is_empty() {
         return Err(BAD);
     }
     // The policy: one the table of combinations every component shares takes
@@ -490,24 +503,35 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
         Err(_) => return Err(e(err::POLICY)),
     }
     // The mode's parameters. The requester as its own prover: nobody to pay or name, nobody to
-    // exclude. A pool prover learns the request from the account: its bytes are required.
-    let terms_ok = match policy.mode {
-        policy::Mode::SelfProving => c.prover_fee == 0 && c.prover == [0; 32],
-        policy::Mode::Pool => !c.template_bytes.is_empty(),
-    };
-    if !terms_ok {
+    // exclude.
+    if policy.mode == policy::Mode::SelfProving && (c.prover_fee != 0 || c.prover != [0; 32]) {
         return Err(e(err::MODE));
     }
-    if !c.template_bytes.is_empty() && digest::template_digest(&SolKeccak, c.template_bytes) != c.template {
-        return Err(e(err::TEMPLATE));
-    }
-    // Not a HEAD request (its text follows the four-byte length): a HEAD response has no body, and
-    // every query reads one (a byte range of at least one byte, or a JSON value). The extractor
-    // frames a response as every other method's, so it would also take a HEAD response's header
-    // section, whose Content-Length is its GET's, for a message cut short.
-    if c.template_bytes.get(4..9) == Some(&b"HEAD "[..]) {
-        return Err(e(err::TEMPLATE));
-    }
+    // A pool prover learns the request from its template buffer: the requester's, untaken, the
+    // template whose digest the request names.
+    let template_len = match &template {
+        None => 0,
+        Some(t) => {
+            own_template(id, req.address(), requester.address(), t)?;
+            let n = t.data_len().checked_sub(rq::BUFFER_HEAD).filter(|n| (1..=rq::MAX_TEMPLATE).contains(n)).ok_or(e(err::BUFFER))?;
+            let b = t.try_borrow()?;
+            if b[..rq::BUFFER_HEAD].iter().any(|x| *x != 0) {
+                return Err(e(err::BUFFER));
+            }
+            let bytes = &b[rq::BUFFER_HEAD..];
+            if digest::template_digest(&SolKeccak, bytes) != c.template {
+                return Err(e(err::TEMPLATE));
+            }
+            // Not a HEAD request (its text follows the four-byte length): a HEAD response has no
+            // body, and every query reads one (a byte range of at least one byte, or a JSON value).
+            // The extractor frames a response as every other method's, so it would also take a HEAD
+            // response's header section, whose Content-Length is its GET's, for a message cut short.
+            if bytes.get(4..9) == Some(&b"HEAD "[..]) {
+                return Err(e(err::TEMPLATE));
+            }
+            n
+        }
+    };
     let server_id = digest::server_id(&SolKeccak, c.server_name, &c.spki_sha256).ok_or(BAD)?;
     // Each query is copied into an aligned buffer and checked before anything is created.
     for i in 0..n_queries {
@@ -526,7 +550,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     let escrowed = rq::escrow_total(c.prover_fee, c.seat_fee).ok_or(ProgramError::ArithmeticOverflow)?;
     let dec = dregg::dregg_decimals(mint)?;
     let nonce = c.nonce.to_le_bytes();
-    let len = tail::len(n_queries) + c.template_bytes.len();
+    let len = tail::len(n_queries);
     let bump = create_pda(id, payer, req, &[REQUEST_SEED, requester.address().as_ref(), &nonce], len, id)?;
     let escrow_bump = create_pda(id, payer, escrow, &[ESCROW_SEED, req.address().as_ref()], dregg::TOKEN_ACCOUNT_LEN, &dregg::TOKEN_2022)?;
     dregg::init_token_account(token, escrow, mint, req.address())?;
@@ -558,19 +582,23 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     wr(&mut r, rq::PROVER, &c.prover)?;
     r[rq::PROVER_PAY] = c.prover_pay;
     r[rq::CHECK] = c.check;
+    r[rq::ENGINES] = c.engines;
     r[rq::STATE] = rq::OPEN;
     wr(&mut r, rq::PAYER, payer.address().as_ref())?;
     wr(&mut r, rq::URL_LEN, &(c.url.len() as u16).to_le_bytes())?;
     wr(&mut r, rq::URL, c.url)?;
-    wr(&mut r, rq::TEMPLATE_LEN, &(c.template_bytes.len() as u16).to_le_bytes())?;
-    wr(&mut r, tail::len(n_queries), c.template_bytes)?;
+    wr(&mut r, rq::TEMPLATE_LEN, &(template_len as u16).to_le_bytes())?;
     r[rq::N_QUERIES] = n_queries as u8;
     wr(&mut r, rq::RESULTS, &(tail::results(n_queries) as u32).to_le_bytes())?;
-    wr(&mut r, tail::QUERY, c.query)
+    wr(&mut r, tail::QUERY, c.query)?;
+    drop(r);
+    if let Some(t) = template {
+        t.try_borrow_mut()?[..rq::BUFFER_HEAD].copy_from_slice(req.address().as_ref());
+    }
+    Ok(())
 }
 
-/// A request account of this program: its magic, and its length the tail its queries make plus
-/// the template's bytes it stores.
+/// A request account of this program: its magic, and its length the tail its queries make.
 fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
     if !req.owned_by(id) {
         return Err(STATE);
@@ -579,9 +607,8 @@ fn load_request(id: &Address, req: &AccountView) -> ProgramResult {
     if !rq::is_request(&r) {
         return Err(STATE);
     }
-    let n = usize::from(u16::from_le_bytes(arr(&r, rq::TEMPLATE_LEN)?));
     let q = tail::n_queries(&r).ok_or(STATE)?;
-    if r.len() != tail::len(q) + n {
+    if r.len() != tail::len(q) {
         return Err(STATE);
     }
     Ok(())
@@ -633,6 +660,9 @@ fn check_statement<'s>(
     let policy = policy::Request::read(r).ok_or(e(err::POLICY))?;
     let session = Session::of_statement(s, policy.check).ok_or_else(bad)?;
     if let Err(refusal) = policy::serve(&policy, &session) {
+        if refusal == Refusal::Sol(policy::Rule::EngineNotAllowed) {
+            return Err(e(err::ENGINE));
+        }
         let about_the_policy = match refusal {
             Refusal::Sol(rule) => matches!(rule, policy::Rule::ShapeMismatch | policy::Rule::CheckNotRun) || matches!(rule.at(), policy::At::Create),
             Refusal::Notary(rule) => matches!(rule, table::Rule::CheckAsksServer),
@@ -653,8 +683,19 @@ fn check_statement<'s>(
 /// another request, or by another key, is not this request's (its rent goes to the key it derives
 /// from).
 fn own_buffer(id: &Address, req: &Address, submitter: &Address, buffer: &AccountView) -> ProgramResult {
-    let seed = rq::buffer_seed(req.as_array());
-    if *buffer.address().as_array() != SolSha.hashv(&[submitter.as_ref(), &seed, id.as_ref()]) || !buffer.owned_by(id) {
+    derived(id, submitter, &rq::buffer_seed(req.as_array()), buffer)
+}
+
+/// The template buffer `requester` uploads a pool request's template into: the account at
+/// `create_with_seed(requester, template_seed(request), program)`, the program's. Its seed is
+/// never a response buffer's, so `Commit` never takes it.
+fn own_template(id: &Address, req: &Address, requester: &Address, buffer: &AccountView) -> ProgramResult {
+    derived(id, requester, &rq::template_seed(req.as_array()), buffer)
+}
+
+/// Whether `a` is the program's account at `create_with_seed(maker, seed, program)`.
+fn derived(id: &Address, maker: &Address, seed: &[u8; 32], a: &AccountView) -> ProgramResult {
+    if *a.address().as_array() != SolSha.hashv(&[maker.as_ref(), seed, id.as_ref()]) || !a.owned_by(id) {
         return Err(e(err::BUFFER));
     }
     Ok(())
@@ -667,13 +708,14 @@ fn own_buffer(id: &Address, req: &Address, submitter: &Address, buffer: &Account
 /// 1. the request is [`rq::OPEN`] ([`err::WRONG_STATE`]: a second prover's `Commit` stops here)
 ///    and the slot strictly before its deadline ([`err::DEADLINE`]);
 /// 2. the signer may commit it ([`rq::may_commit`], [`err::NOT_NAMED`]);
-/// 3. `seat` is a live seat ([`STATE`]) the request lists ([`err::SEATS`]), its key unexpired
-///    ([`err::SEAT_EXPIRED`]) and, if attested, its registration counting
+/// 3. `seat` is a live seat ([`STATE`]) the request lists ([`err::SEATS`]) and has not struck
+///    ([`err::STRUCK`]), its key unexpired ([`err::SEAT_EXPIRED`]) and, if attested, its
+///    registration counting
 ///    ([`err::ATTESTATION_LAPSED`]): the registration is read here and not at `Release`, which
 ///    signs nothing (`pqtlsn_sol_wire::attest::attested_answer`);
-/// 4. the statement is this request's, for this submitter and seat ([`check_statement`]:
-///    [`err::STATEMENT`], [`err::POLICY`], [`err::STALE`]), and `pad`, `salt` open its pad
-///    commitment ([`err::PAD`]);
+/// 4. the statement is this request's, for this submitter and seat, of an engine the request
+///    allows ([`check_statement`]: [`err::STATEMENT`], [`err::POLICY`], [`err::ENGINE`],
+///    [`err::STALE`]), and `pad`, `salt` open its pad commitment ([`err::PAD`]);
 /// 5. the buffer is the submitter's for this request ([`own_buffer`]), its head zero, its length
 ///    an endorsement and at most [`rq::MAX_BUFFER`] bytes of records that tile
 ///    ([`err::BUFFER`]), and `Keccak-256` of the records is the `R` the submitter signs here
@@ -683,8 +725,8 @@ fn own_buffer(id: &Address, req: &Address, submitter: &Address, buffer: &Account
 ///    slot sets ([`rq::release_end`], [`err::SEAT_EXPIRED`]): the seat is still waiting for this
 ///    commitment, and can still release it;
 /// 7. the endorsement in the buffer verifies under the seat's current key over
-///    [`Endorsement::digest`] of this program, the request and its instance
-///    ([`rq::CREATED_SLOT`]), the seat, the statement digest, `R`, and the lock and commit-by slot
+///    [`Endorsement::digest`] of this program, the request, its instance
+///    ([`rq::CREATED_SLOT`]) and attempt ([`rq::ATTEMPT`]), the seat, the statement digest, `R`, and the lock and commit-by slot
 ///    beside it ([`err::SIGNATURE`]), on a leaf no `Commit` took ([`err::LEAF_USED`]), which is
 ///    marked.
 ///
@@ -724,7 +766,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let seat_addr = Address::new_from_array(*seat.address().as_array());
     // What the seat's endorsement names and the request records: Keccak-256 of the statement.
     let statement_digest = SolKeccak.hash(bytes);
-    let (sh, bond, instance, deadline) = {
+    let (sh, bond, instance, attempt, deadline) = {
         let r = req.try_borrow()?;
         if r[rq::STATE] != rq::OPEN {
             return Err(e(err::WRONG_STATE));
@@ -739,6 +781,9 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if !rq::lists(&r, seat_addr.as_array()) {
             return Err(e(err::SEATS));
         }
+        if rq::struck(&r, seat_addr.as_array()) {
+            return Err(e(err::STRUCK));
+        }
         let s_data = seat.try_borrow()?;
         seat_live(&s_data, slot)?;
         attestation_counts(&s_data, unix)?;
@@ -750,7 +795,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if let (true, Some((_, escrow, ..))) = (bond != 0, &bonding) {
             check_escrow_at(id, &req_addr, &r, escrow)?;
         }
-        (sh, bond, rd_u64(&r, rq::CREATED_SLOT)?, rd_u64(&r, rq::DEADLINE_SLOT)?)
+        (sh, bond, rd_u64(&r, rq::CREATED_SLOT)?, rd_u32(&r, rq::ATTEMPT)?, rd_u64(&r, rq::DEADLINE_SLOT)?)
     };
     // The buffer: the submitter's, untaken, an endorsement then whole records hashing to `R`.
     own_buffer(id, &req_addr, submitter.address(), buffer)?;
@@ -775,12 +820,13 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if rd_u64(&seat.try_borrow()?, st::EXPIRY)? < rq::release_end(en.commit_by) {
             return Err(e(err::SEAT_EXPIRED));
         }
-        // What the seat signed: this instance of the request, itself, the statement, the records
-        // it saw, the lock it drew and its bound.
+        // What the seat signed: this instance and attempt of the request, itself, the statement,
+        // the records it saw, the lock it drew and its bound.
         let endorsement = Endorsement {
             program_id: *id.as_array(),
             request: *req_addr.as_array(),
             instance,
+            attempt,
             seat: *seat_addr.as_array(),
             statement_digest,
             resp_commit: want,
@@ -832,13 +878,15 @@ fn check_buffer(id: &Address, req: &Address, r: &[u8], buffer: &AccountView) -> 
     Ok(())
 }
 
-/// The submitter writes `bytes` at `offset` past the head of its buffer for `request`, before a
-/// `Commit` takes it. Nothing of the request is read: any number of provers upload for one request
-/// at once, each into its own buffer.
+/// The submitter writes `bytes` at `offset` past the head of one of its buffers for `request`: its
+/// response buffer before a `Commit` takes it, or (a requester) its template buffer before
+/// `CreateRequest` takes it. Either take sets the head, and one rule refuses a set head. Nothing
+/// of the request is read: any number of provers upload for one request at once, each into its own
+/// buffer.
 fn write(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [submitter, req, buffer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(submitter)?;
-    own_buffer(id, req.address(), submitter.address(), buffer)?;
+    own_buffer(id, req.address(), submitter.address(), buffer).or_else(|_| own_template(id, req.address(), submitter.address(), buffer))?;
     let offset = u32::from_le_bytes(ix_arr(d, 0)?) as usize;
     let bytes = &d[4..];
     let mut b = buffer.try_borrow_mut()?;
@@ -868,7 +916,8 @@ fn before_release_end(r: &[u8], slot: u64) -> ProgramResult {
 /// its own seat), and only if the token opens the lock ([`err::LOCK`]) and the
 /// masked secret xor the pad the prover posted is the secret the statement commits to
 /// ([`err::SATS`]): the request is then released, and its open state keyed. A release that is
-/// neither lands nothing, and the request expires unreleased. The seat account is only read.
+/// neither lands nothing, and the request reopens ([`reopen`]) or expires unreleased. The seat
+/// account is only read.
 fn release(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [payer, req, seat] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
@@ -1032,13 +1081,15 @@ fn conclude(r: &mut [u8], outcome: Outcome, slot: u64) -> ProgramResult {
 /// owner closed it or changed it), its share goes to the requester, so it never holds a settlement
 /// up.
 ///
-/// A committed request with no release by [`rq::release_end`] expires. Under the authenticated
-/// engine the seat endorsed the statement and nothing more was needed from the prover: the silence
-/// is the serving seat's, logged against it ([`silent_event`], [`rq::EXPIRED_SEAT_SILENT`]). Under
-/// the asymmetric engine the seat endorses before the prover's proof of its garbling and releases
-/// only if it verifies, so the chain cannot tell a silent seat from a failed proof: it logs nobody
-/// ([`rq::EXPIRED_UNRELEASED`]). An open request past its deadline is
-/// [`rq::EXPIRED_UNCOMMITTED`].
+/// A committed request with no release by [`rq::release_end`] expires once its deadline has come
+/// too (before it, [`reopen`] acts: past the release end, the two partition the slots). Under the
+/// authenticated engine the seat endorsed the statement and nothing more was needed from the
+/// prover: the silence is the serving seat's, logged against it ([`silent_event`],
+/// [`rq::EXPIRED_SEAT_SILENT`]). Under the asymmetric engine the seat endorses before the prover's
+/// proof of its garbling and releases only if it verifies, so the chain cannot tell a silent seat
+/// from a failed proof: it logs nobody ([`rq::EXPIRED_UNRELEASED`]). An open request past its
+/// deadline is [`rq::EXPIRED_UNCOMMITTED`]; so is one whose listed seats are all struck, at once,
+/// since nothing can commit it.
 ///
 /// The requester's part is paid only if `requester_token` is a DREGG account of the requester's
 /// that takes a plain transfer ([`dregg::account_takes`]); with nothing owed it is not read at
@@ -1095,13 +1146,14 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let mut expired = 0;
         match state {
             rq::OPEN => {
-                if slot <= deadline {
+                if slot <= deadline && !rq::all_struck(&r) {
                     return Err(e(err::TOO_EARLY));
                 }
                 expired = rq::EXPIRED_UNCOMMITTED;
             }
             rq::COMMITTED => {
-                if slot <= release_end {
+                // Before the deadline an unreleased commitment reopens instead (`reopen`).
+                if slot <= release_end || slot < deadline {
                     return Err(e(err::TOO_EARLY));
                 }
                 // Silence after the seat's endorsement is the seat's only where nothing more was
@@ -1180,14 +1232,24 @@ fn silent_event(req: &Address, seat: &Address) {
 }
 
 /// A buffer's rent back to the key that made it (see `ix::CLOSE_BUFFER`). The request's own buffer
-/// (the one its `Commit` took) waits for settlement. A buffer no `Commit` took (its head zero)
-/// closes at once, by anyone once its request is no longer open (committed with another buffer,
-/// expired, or gone), and by its maker alone (`submitter` signing) while the request is open: a
-/// stranger cannot destroy a prover's upload before its `Commit`.
+/// (the one its `Commit` took) waits for settlement. A buffer the request does not hold (its head
+/// zero, or the request's after `Reopen` ended its attempt) closes at once, by anyone once its
+/// request is no longer open (committed with another buffer, expired, or gone), and by its maker
+/// alone (`submitter` signing) while the request is open: a stranger cannot destroy a prover's
+/// upload before its `Commit`. A template buffer closes here only untaken (its head zero), by its
+/// maker alone; a request's template closes with the request ([`close_request`]), which a pool
+/// prover reads it from until then.
 fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let [req, buffer, submitter] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     if !d.is_empty() {
         return Err(BAD);
+    }
+    if own_template(id, req.address(), submitter.address(), buffer).is_ok() {
+        if buffer.data_len() < rq::BUFFER_HEAD || arr::<32>(&buffer.try_borrow()?, 0)? != [0; 32] {
+            return Err(e(err::IN_USE));
+        }
+        signer(submitter)?;
+        return close_into(buffer, submitter);
     }
     // The rent goes only to the key that made the buffer for this request: its address is
     // `create_with_seed(submitter, buffer_seed(request), program)`.
@@ -1216,11 +1278,12 @@ fn close_buffer(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult 
 /// After settlement, by the requester at once (`closer` the requester, signing; a consumer
 /// program signs by CPI), or by anyone after [`rq::CLOSE_GRACE`]: whatever the escrow still holds
 /// (anyone may send it tokens) goes to the requester's token account (sol-review F8d), then the
-/// escrow and the request close, their rent to whoever paid it at creation. The grace leaves the
+/// escrow and the request close, their rent to whoever paid it at creation (`payer`), and a pool
+/// request's template buffer with them, its rent to `payer` too. The grace leaves the
 /// account to whoever reads it after settlement (a consumer's record of the answer, an escrow's
 /// submission) before a stranger may take it away.
 fn close_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [closer, req, escrow, requester_token, mint, token, payer] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [closer, req, escrow, requester_token, mint, token, payer, rest @ ..] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     load_request(id, req)?;
     if !d.is_empty() {
         return Err(BAD);
@@ -1243,6 +1306,15 @@ fn close_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult
             return Err(e(err::IN_USE));
         }
         check_escrow(id, req, &r, escrow)?;
+        // A pool request's template buffer; a self request has none.
+        match (r[rq::MODE], &*rest) {
+            (rq::MODE_POOL, [template]) => {
+                let requester = Address::new_from_array(arr::<32>(&r, rq::REQUESTER)?);
+                own_template(id, req.address(), &requester, template).map_err(|_| STATE)?;
+            }
+            (rq::MODE_SELF, []) => {}
+            _ => return Err(ProgramError::NotEnoughAccountKeys),
+        }
         request_signer_parts(&r)?
     };
     let seeds = [Seed::from(REQUEST_SEED), Seed::from(&r_req), Seed::from(&nonce), Seed::from(&bump)];
@@ -1253,7 +1325,97 @@ fn close_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult
         dregg::transfer(token, escrow, mint, requester_token, req, residue, dec, &[Signer::from(&seeds)])?;
     }
     dregg::close_token_account(token, escrow, payer, req, &[Signer::from(&seeds)])?;
+    if let [template] = rest {
+        close_into(template, payer)?;
+    }
     close_into(req, payer)
+}
+
+/// A committed request its serving seat did not release by its release end, before its deadline,
+/// opens again for another attempt (`ix::REOPEN`; at or past the deadline [`settle`] expires it, so
+/// past the release end exactly one of the two acts). Nothing from the ended attempt carries over:
+///
+/// * a bond the prover posted goes back to it (to `prover_token`, a DREGG account of the
+///   submitter's): no release is not the prover's doing;
+/// * every committed field is zeroed (submitter, serving seat, engine, statement digest, SATS
+///   commitment, session id, `R`, record count, pad, release lock, commit-by slot, buffer and its
+///   length, commit slot), [`rq::ATTEMPT`] counts one more (so the ended attempt's endorsements,
+///   which name it, never commit again) and the request is [`rq::OPEN`];
+/// * under the authenticated engine nothing more was needed from the prover after its commitment,
+///   so the silence was the serving seat's: it is logged ([`silent_event`]) and the seat is struck
+///   from the request ([`rq::STRUCK`]: `Commit` refuses it). Under the asymmetric engine (an
+///   [`rq::ENGINES_ANY`] request) a silent seat and a failed proof look alike, and nobody is;
+/// * the ended attempt's buffer is no longer the request's, and its maker closes it
+///   ([`close_buffer`]); the seat's leaf stays marked.
+///
+/// No signer: the facts it acts on are the chain's own (the slot, no release).
+fn reopen(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [req, escrow, prover_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    if !d.is_empty() {
+        return Err(BAD);
+    }
+    load_request(id, req)?;
+    let (slot, _) = chain::clock()?;
+    let req_addr = Address::new_from_array(*req.address().as_array());
+    let (bond, submitter, silent_seat, requester, nonce, bump) = {
+        let mut r = req.try_borrow_mut()?;
+        if r[rq::STATE] != rq::COMMITTED || r[rq::SETTLED] != 0 {
+            return Err(e(err::WRONG_STATE));
+        }
+        // `Release` lands through the release end itself.
+        if slot <= rq::release_end(rd_u64(&r, rq::COMMIT_BY)?) {
+            return Err(e(err::TOO_EARLY));
+        }
+        if slot >= rd_u64(&r, rq::DEADLINE_SLOT)? {
+            return Err(e(err::DEADLINE));
+        }
+        let bond = if rq::bond_posted(&r).ok_or(STATE)? { rq::bond(&r).ok_or(STATE)? } else { 0 };
+        if bond != 0 {
+            check_escrow_at(id, &req_addr, &r, escrow)?;
+        }
+        let submitter = arr::<32>(&r, rq::SUBMITTER)?;
+        let seat = arr::<32>(&r, rq::SEAT)?;
+        let silent_seat = if r[rq::ENGINE] == ENGINE_AUTHENTICATED {
+            let i = rq::seats(&r).and_then(|s| s.iter().position(|x| *x == seat)).ok_or(STATE)?;
+            r[rq::STRUCK] |= 1 << i;
+            Some(seat)
+        } else {
+            None
+        };
+        let attempt = rd_u32(&r, rq::ATTEMPT)?.checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?;
+        wr(&mut r, rq::ATTEMPT, &attempt.to_le_bytes())?;
+        for (at, n) in [
+            (rq::SUBMITTER, 32),
+            (rq::SEAT, 32),
+            (rq::STATEMENT_DIGEST, 32),
+            (rq::RESP_COMMIT, 32),
+            (rq::SATS_COMMIT, 32),
+            (rq::SID, 32),
+            (rq::PAD, 32),
+            (rq::BUFFER, 32),
+            (rq::RELEASE_LOCK, 32),
+            (rq::COMMIT_BY, 8),
+            (rq::COMMIT_SLOT, 8),
+            (rq::N_RECORDS, 4),
+            (rq::BUFFER_LEN, 4),
+        ] {
+            r.get_mut(at..at + n).ok_or(STATE)?.fill(0);
+        }
+        r[rq::ENGINE] = 0;
+        r[rq::STATE] = rq::OPEN;
+        let (requester, nonce, bump) = request_signer_parts(&r)?;
+        (bond, submitter, silent_seat, requester, nonce, bump)
+    };
+    if let Some(seat) = silent_seat {
+        silent_event(&req_addr, &Address::new_from_array(seat));
+    }
+    if bond == 0 {
+        return Ok(());
+    }
+    dregg::token_account(prover_token, Some(&submitter))?;
+    let dec = dregg::dregg_decimals(mint)?;
+    let seeds = [Seed::from(REQUEST_SEED), Seed::from(&requester), Seed::from(&nonce), Seed::from(&bump)];
+    dregg::transfer(token, escrow, mint, prover_token, req, bond, dec, &[Signer::from(&seeds)])
 }
 
 // ---------------------------------------------------------------------------------------------

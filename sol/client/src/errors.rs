@@ -81,14 +81,14 @@ pub const BASE: &[(u32, &str, &str)] = &[
     (9, "SATS", "the seat's masked secret, xor the posted pad, is not the secret the statement commits to"),
     (11, "OPEN", "Open past the conclusion, or over records Commit would not have taken"),
     (12, "QUERY", "the request's query is malformed"),
-    (13, "TOO_EARLY", "too early: the release window, the open grace or the close grace has not passed"),
+    (13, "TOO_EARLY", "too early: the release window, the deadline (a committed request reopens before it), the open grace or the close grace has not passed"),
     (14, "STALE", "the statement's time is more than 300 s from the chain's clock"),
     (19, "SEAT_EXPIRED", "the seat's key has expired"),
     (21, "PAD", "the pad and salt posted at Commit do not open the statement's pad commitment"),
     (22, "IN_USE", "the account to close is still referred to (a request whose buffer is open)"),
     (23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names, or are a HEAD request (no query can be answered from its bodiless response)"),
-    (24, "MODE", "the request's terms do not fit its mode (fees, prover, template bytes, shape)"),
-    (25, "BUFFER", "the response buffer: not the submitter's for this request, a write past its end or into a buffer a Commit took, or at Commit not whole application-data records"),
+    (24, "MODE", "the request's terms do not fit its mode (fees, prover, template buffer, shape)"),
+    (25, "BUFFER", "a buffer: not the submitter's for this request, a write past its end or into a buffer a Commit or CreateRequest took, at Commit not whole application-data records, at CreateRequest a template buffer of another length or with its head set"),
     (26, "POLICY", "the request's policy: one this program does not know, or a statement the policy does not allow"),
     (27, "NOT_NAMED", "a Commit by a key the request does not allow (not its requester in self mode, not the prover it names in a pool)"),
     (28, "KEY_USED", "a seat created with, or rotating to, a Jorts key the program accepted before"),
@@ -100,6 +100,8 @@ pub const BASE: &[(u32, &str, &str)] = &[
     (34, "LOCK", "the release token does not open the release lock the serving seat's endorsement signed"),
     (35, "SEATS", "a seat the request does not list: at CreateRequest none, more than 4 or one twice; at Commit a seat not among them"),
     (36, "LATE", "at Commit, the seat's commit-by slot has come (the seat no longer waits for this commitment), or it is past the request's deadline: the prover asks the seat again"),
+    (37, "ENGINE", "at Commit, a statement of an engine the request refuses (an asymmetric session of an authenticated-only request)"),
+    (38, "STRUCK", "at Commit, a seat struck from the request: its silence ended an earlier attempt"),
 ];
 
 /// `pqtlsn_escrow::refuse`.

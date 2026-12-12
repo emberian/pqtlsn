@@ -59,6 +59,7 @@ fn axes() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
         ax!("policy", Shape),
         ax!("policy", Check),
         ax!("policy", ProverPay),
+        ax!("policy", Engines),
         ax!("session", Engine),
         ax!("session", Suite),
         ax!("session", Group),
@@ -117,15 +118,16 @@ fn markdown() -> String {
         Combination::supported().count(),
     );
     o.push_str("## The policies `CreateRequest` takes, and what serves each\n\n");
-    o.push_str("| mode | shape | check | prover pay | engines | splits | groups | seats |\n|---|---|---|---|---|---|---|---|\n");
+    o.push_str("| mode | shape | check | prover pay | allows | engines | splits | groups | seats |\n|---|---|---|---|---|---|---|---|---|\n");
     for Row { r, sessions } in &rows {
         let _ = writeln!(
             o,
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.mode.name(),
             r.shape.name(),
             r.check.name(),
             r.prover_pay.name(),
+            r.engines.name(),
             set(Engine::ALL, sessions, |s| s.engine, Engine::name).join(", "),
             set(Split::ALL, sessions, |s| s.split, Split::name).join(", "),
             if set(Group::ALL, sessions, |s| s.group, Group::name).len() == Group::ALL.len() {
@@ -136,6 +138,13 @@ fn markdown() -> String {
             seats(sessions).join(", "),
         );
     }
+    let _ = write!(
+        o,
+        "\n`allows` is the request's engines (`account::request::ENGINES`). The clients write {} for a pool request and {} for a\n\
+         self-proving one (`Engines::default_for`), and offer no other; the program takes either.\n",
+        Engines::default_for(Mode::Pool).name(),
+        Engines::default_for(Mode::SelfProving).name(),
+    );
     o.push_str(
         "\nEvery session for a request is deferred, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;\n\
          it runs at least the request's check and is bound at the hello or by a message.\n\
@@ -181,17 +190,19 @@ fn json() -> String {
     o.push_str("\n],\n\"policies\":[\n");
     let all: Vec<String> = Request::all()
         .map(|r| {
-            // `key`: the policy as a request account holds it (mode, shape, check, prover pay, as
-            // bytes), for a page that reads an account to find its row without an encoding of
-            // its own.
-            let key = format!("{}.{}.{}.{}", r.mode as u8, r.shape as u8, r.check as u8, r.prover_pay as u8);
+            // `key`: the policy as a request account holds it (mode, shape, check, prover pay,
+            // engines, as bytes), for a page that reads an account to find its row without an
+            // encoding of its own.
+            let key = format!("{}.{}.{}.{}.{}", r.mode as u8, r.shape as u8, r.check as u8, r.prover_pay as u8, r.engines as u8);
             let head = format!(
-                "{{\"key\":{},\"mode\":{},\"shape\":{},\"check\":{},\"prover_pay\":{}",
+                "{{\"key\":{},\"mode\":{},\"shape\":{},\"check\":{},\"prover_pay\":{},\"allows\":{},\"default\":{}",
                 js(&key),
                 js(r.mode.name()),
                 js(r.shape.name()),
                 js(r.check.name()),
-                js(r.prover_pay.name())
+                js(r.prover_pay.name()),
+                js(r.engines.name()),
+                r.engines == Engines::default_for(r.mode)
             );
             match request(&r) {
                 Err(e) => format!("{head},\"refused\":{}}}", js(e.name())),
@@ -230,10 +241,12 @@ fn design_policies() -> String {
         let requests: Vec<Request> = group.iter().map(|x| x.r).collect();
         let _ = writeln!(
             o,
-            "- {}, {}: engine {}; check {}; prover paid {}; seat {}.",
+            "- {}, {}: engine {} (the request allows {}; the clients write {}); check {}; prover paid {}; seat {}.",
             r.mode.name(),
             r.shape.name(),
             set(Engine::ALL, &sessions, |s| s.engine, Engine::name).join(" or "),
+            set(Engines::ALL, &requests, |r| r.engines, Engines::name).join(" or "),
+            Engines::default_for(r.mode).name(),
             set(Check::ALL, &requests, |r| r.check, Check::name).join(", "),
             set(ProverPay::ALL, &requests, |r| r.prover_pay, ProverPay::name).join(" or "),
             seats(&sessions).join(", "),
@@ -257,6 +270,7 @@ fn scope(some: &[Combination], all: &[Combination]) -> String {
     axis!("mode", Mode, |c: &Combination| c.request.mode);
     axis!("shape", Shape, |c: &Combination| c.request.shape);
     axis!("check", Check, |c: &Combination| c.request.check);
+    axis!("allows", Engines, |c: &Combination| c.request.engines);
     axis!("engine", Engine, |c: &Combination| c.session.engine);
     axis!("seat", SeatKind, |c: &Combination| c.deployment.seat);
     if parts.is_empty() {

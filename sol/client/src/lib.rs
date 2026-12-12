@@ -26,6 +26,7 @@ pub mod out;
 pub mod pcs;
 pub mod profile;
 pub mod question;
+pub mod relay;
 pub mod seat_host;
 pub mod sentry;
 pub mod token;
@@ -144,6 +145,13 @@ impl Pdas {
     pub fn buffer(&self, submitter: &Address, request: &Address) -> Address {
         pqtlsn_sol_seat::commit::buffer(&self.program, submitter, request)
     }
+    /// A pool request's template buffer: the account at `create_with_seed(requester,
+    /// template_seed(request), program)` that holds the request's template ([`request::TEMPLATE_LEN`]
+    /// bytes after a 32-byte head), written by its requester before `CreateRequest`, which freezes
+    /// it; `CloseRequest` closes it, its rent to the request's payer.
+    pub fn template(&self, requester: &Address, request: &Address) -> Address {
+        pqtlsn_sol_seat::commit::create_with_seed(requester, &request::template_seed(request), &self.program)
+    }
 }
 
 /// Instruction builders, one per program instruction (account lists as in `pqtlsn_sol_wire::ix`),
@@ -230,7 +238,8 @@ impl Ix {
 
     /// `requester` signs and escrows the fees; `payer` pays the rent of the request and its escrow.
     /// The request's address follows from `requester` and `c.nonce`; `seats` are the 1 to
-    /// [`request::MAX_SEATS`] seats it lists, any one of which may serve it.
+    /// [`request::MAX_SEATS`] seats it lists, any one of which may serve it. A pool request takes
+    /// its template buffer ([`Pdas::template`]), whole by then ([`Ix::template_upload`]).
     pub fn create_request(
         &self,
         payer: Address,
@@ -254,8 +263,127 @@ impl Ix {
             r(SYSTEM),
             r(self.builder_token()),
         ];
+        if c.mode == request::MODE_POOL {
+            accounts.push(w(self.pdas.template(&requester, &req)));
+        }
         accounts.extend(seats.iter().map(|s| r(*s)));
         self.ix(accounts, d)
+    }
+
+    /// The system program's creation of `requester`'s template buffer for `req`, `template_len`
+    /// bytes of template after its head, owned by the program, `rent` lamports from `funder` (the
+    /// request's payer, to whom `CloseRequest` returns every rent of the request): a transfer and
+    /// `AllocateWithSeed` (which assigns it too, the requester signing as the seed's base), not
+    /// `CreateAccountWithSeed`, which refuses an address anyone sent lamports to first.
+    #[must_use]
+    pub fn create_template(&self, funder: Address, requester: Address, req: Address, template_len: usize, rent: u64) -> [Instruction; 2] {
+        let buffer = self.pdas.template(&requester, &req);
+        let seed = request::template_seed(&req);
+        let mut fund = 2u32.to_le_bytes().to_vec();
+        fund.extend(rent.to_le_bytes());
+        let mut alloc = 9u32.to_le_bytes().to_vec();
+        alloc.extend(requester);
+        alloc.extend((seed.len() as u64).to_le_bytes());
+        alloc.extend(seed);
+        alloc.extend(((request::BUFFER_HEAD + template_len) as u64).to_le_bytes());
+        alloc.extend(self.pdas.program);
+        [
+            Instruction { program: SYSTEM, accounts: vec![ws(funder), w(buffer)], data: fund },
+            Instruction { program: SYSTEM, accounts: vec![w(buffer), rs(requester)], data: alloc },
+        ]
+    }
+
+    /// `Write` of `bytes` into `requester`'s template buffer for `req`, at `offset` from the
+    /// template's first byte.
+    #[must_use]
+    pub fn write_template(&self, requester: Address, req: Address, offset: u32, bytes: &[u8]) -> Instruction {
+        let mut d = vec![0u8; 5 + bytes.len()];
+        let n = ix::write(&mut d, offset, bytes).expect("sized");
+        d.truncate(n);
+        self.ix(vec![rs(requester), r(req), w(self.pdas.template(&requester, &req))], d)
+    }
+
+    /// `CloseBuffer` of `requester`'s template buffer for `req` that no `CreateRequest` took (its
+    /// head zero), by its maker alone, its rent back to it.
+    #[must_use]
+    pub fn close_template(&self, requester: Address, req: Address) -> Instruction {
+        self.ix(vec![w(req), w(self.pdas.template(&requester, &req)), ws(requester)], vec![ix::CLOSE_BUFFER])
+    }
+
+    /// The transactions that make a pool request, in order: `before` (what its creation needs
+    /// first, such as a token account), the template buffer's creation ([`Ix::create_template`],
+    /// `rent` its rent from `funder`, the request's payer), the writes of `template` and the
+    /// `CreateRequest` `create`, in as few transactions as `fits` allows (one, for a template of a
+    /// few hundred bytes): each write as long as its transaction carries, `CreateRequest` with the
+    /// last.
+    #[allow(clippy::too_many_arguments)]
+    pub fn template_upload(
+        &self,
+        funder: Address,
+        requester: Address,
+        req: Address,
+        template: &[u8],
+        rent: u64,
+        before: Vec<Instruction>,
+        create: Instruction,
+        fits: impl Fn(&[Instruction]) -> bool,
+    ) -> Result<Vec<Vec<Instruction>>, String> {
+        let with = |cur: &[Instruction], at: usize, n: usize| {
+            let mut v = cur.to_vec();
+            v.push(self.write_template(requester, req, at as u32, &template[at..at + n]));
+            v
+        };
+        let mut txs = Vec::new();
+        let mut cur = before;
+        cur.extend(self.create_template(funder, requester, req, template.len(), rent));
+        let mut at = 0;
+        while at < template.len() {
+            // The most bytes from `at` the transaction being built carries.
+            let (mut lo, mut hi) = (0, template.len() - at);
+            if !fits(&with(&cur, at, hi)) {
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    if fits(&with(&cur, at, mid)) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                hi = lo;
+            }
+            if hi == 0 {
+                if cur.is_empty() {
+                    return Err("a transaction carries no byte of the template".into());
+                }
+                txs.push(std::mem::take(&mut cur));
+                continue;
+            }
+            cur = with(&cur, at, hi);
+            at += hi;
+            if at < template.len() {
+                txs.push(std::mem::take(&mut cur));
+            }
+        }
+        let mut last = cur.clone();
+        last.push(create.clone());
+        if fits(&last) {
+            txs.push(last);
+        } else {
+            if !cur.is_empty() {
+                txs.push(cur);
+            }
+            txs.push(vec![create]);
+        }
+        Ok(txs)
+    }
+
+    /// `Reopen` of `req`, sent by anyone: a committed request its serving seat did not release by
+    /// its release end, before its deadline, is open again for another attempt. The committing
+    /// prover's bond, if it posted one, returns to `prover_token` (its DREGG account), read only
+    /// then.
+    #[must_use]
+    pub fn reopen(&self, req: Address, prover_token: Address) -> Instruction {
+        self.ix(vec![w(req), w(self.pdas.escrow(&req)), w(prover_token), r(self.mint), r(TOKEN_2022)], vec![ix::REOPEN])
     }
 
     /// Anyone opens the next `budget` ciphertext bytes of the sealed buffer (`buffer`, as the
@@ -347,17 +475,31 @@ impl Ix {
         )
     }
 
-    /// The requester closes its settled request at once. `payer` is the account that paid the
-    /// request's rent at creation (the request records it, [`request::PAYER`]); the rent goes
-    /// back there, and whatever the escrow still holds to `requester_token`.
-    pub fn close_request(&self, requester: Address, req: Address, requester_token: Address, payer: Address) -> Instruction {
-        self.close_request_with(rs(requester), req, requester_token, payer)
-    }
-
-    /// [`Ix::close_request`] by anyone (`closer`, who need not sign), after
-    /// [`request::CLOSE_GRACE`] past the settlement: the rent and residue go where they would.
-    pub fn close_request_by(&self, closer: Address, req: Address, requester_token: Address, payer: Address) -> Instruction {
-        self.close_request_with(r(closer), req, requester_token, payer)
+    /// `CloseRequest` of the settled request `req` whose account bytes are `d`, by `closer`: its
+    /// requester at once (it signs), anyone else after [`request::CLOSE_GRACE`] past the
+    /// settlement. `payer` is where the request's rent goes, the account that paid it at creation
+    /// ([`request::PAYER`]: the program refuses another); whatever the escrow still holds goes to
+    /// `requester_token`, and a pool request's template buffer closes with it, its rent to `payer`
+    /// too. `None` if `d` is not a request.
+    #[must_use]
+    pub fn close_request(&self, closer: Address, req: Address, d: &[u8], requester_token: Address, payer: Address) -> Option<Instruction> {
+        if !request::is_request(d) {
+            return None;
+        }
+        let requester: Address = d[request::REQUESTER..request::REQUESTER + 32].try_into().ok()?;
+        let mut accounts = vec![
+            if closer == requester { rs(closer) } else { r(closer) },
+            w(req),
+            w(self.pdas.escrow(&req)),
+            w(requester_token),
+            r(self.mint),
+            r(TOKEN_2022),
+            w(payer),
+        ];
+        if d[request::MODE] == request::MODE_POOL {
+            accounts.push(w(self.pdas.template(&requester, &req)));
+        }
+        Some(self.ix(accounts, vec![ix::CLOSE_REQUEST]))
     }
 
     /// The settled request `req`'s response buffer closed, its rent to the submitter it records, if
@@ -372,23 +514,14 @@ impl Ix {
 
     /// Close the settled request `req` whose account bytes are `d`, as `closer`: its buffer first
     /// if `Commit` made one (`CloseRequest` refuses while it is open, `IN_USE`; its rent to the
-    /// submitter), then the request ([`Ix::close_request`] if `closer` is its requester, else
-    /// [`Ix::close_request_by`]), its rent to the payer it records. `None` if `d` is not a request.
+    /// submitter), then the request ([`Ix::close_request`]), its rent to the payer it records.
+    /// `None` if `d` is not a request.
     #[must_use]
     pub fn close_settled(&self, closer: Address, req: Address, d: &[u8], requester_token: Address) -> Option<Vec<Instruction>> {
-        let at = |o: usize| d.get(o..o + 32).map(|b| -> Address { b.try_into().unwrap() });
-        let (requester, payer) = (at(request::REQUESTER)?, at(request::PAYER)?);
+        let payer: Address = d.get(request::PAYER..request::PAYER + 32)?.try_into().ok()?;
         let mut ixs: Vec<Instruction> = self.close_open_buffer(req, d)?.into_iter().collect();
-        ixs.push(if closer == requester {
-            self.close_request(closer, req, requester_token, payer)
-        } else {
-            self.close_request_by(closer, req, requester_token, payer)
-        });
+        ixs.push(self.close_request(closer, req, d, requester_token, payer)?);
         Some(ixs)
-    }
-
-    fn close_request_with(&self, closer: AccountMeta, req: Address, requester_token: Address, payer: Address) -> Instruction {
-        self.ix(vec![closer, w(req), w(self.pdas.escrow(&req)), w(requester_token), r(self.mint), r(TOKEN_2022), w(payer)], vec![ix::CLOSE_REQUEST])
     }
 }
 
@@ -403,54 +536,60 @@ pub fn v1_size(ixs: &[Instruction], payer: &Address) -> usize {
     soltx::v1_message(payer, ixs, &[0; 32], &soltx::V1Config::DEFAULT).map_or(usize::MAX, |m| m.len() + 64 * usize::from(m[1]))
 }
 
-/// The most template bytes the v1 transaction that creates a request can carry, given `ixs` (the
-/// `CreateRequest` with template bytes `template_len` long, and whatever goes with it): the
-/// transaction grows by a byte with each template byte, and is at most [`soltx::V1_MAX`] (review
-/// M2: with a one-byte name and URL and one query, 3,312 bytes). The program admits
-/// [`request::MAX_TEMPLATE`], which a program creating the request by CPI (10 KiB of instruction
-/// data) can pass; a client sending `CreateRequest` itself is bound by this.
-#[must_use]
-pub fn template_room(ixs: &[Instruction], payer: &Address, template_len: usize) -> usize {
-    (soltx::V1_MAX + template_len).saturating_sub(v1_size(ixs, payer))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Review M2: the room [`template_room`] reports is exact (a template of that length makes a
-    /// transaction of [`soltx::V1_MAX`] bytes, whatever template the instructions were built with): 3,312
-    /// bytes with a one-byte name and URL and one query, under the program's 4,096.
+    /// A pool request's upload: the template buffer made and written whole before `CreateRequest`
+    /// takes it, in as few transactions as fit (one for a small template; a 12 kB one in legacy
+    /// transactions, each under the size limit), the writes tiling the template exactly.
     #[test]
-    fn the_template_room_of_a_request_is_exact() {
+    fn a_pool_requests_template_is_uploaded_whole_before_its_creation() {
         let ix = Ix::new([9; 32], DREGG_MINT_MAINNET, [8; 32]);
-        let me = [1; 32];
+        let kp = soltx::Keypair::from_seed(&[7; 32]);
+        let me = kp.address();
+        let req = ix.pdas.request(&me, 0);
         let query = [0u8; request::QUERY_SIZE];
-        let ixs = |n: usize| {
-            let tpl = vec![0u8; n];
-            let c = ix::CreateRequest {
-                nonce: 0,
-                prover_fee: 0,
-                seat_fee: 0,
-                deadline_slot: 0,
-                mode: 0,
-                shape: 0,
-                prover_pay: 0,
-                check: 0,
-                prover: [0; 32],
-                spki_sha256: [0; 32],
-                server_name: b"a",
-                template: [0; 32],
-                template_bytes: &tpl,
-                url: b"/",
-                query: &query,
-            };
-            vec![ix.create_request(me, me, [2; 32], &[[3; 32]], &c)]
+        let c = ix::CreateRequest {
+            nonce: 0,
+            prover_fee: 1,
+            seat_fee: 1,
+            deadline_slot: 9,
+            mode: request::MODE_POOL,
+            shape: request::SHAPE_JOINT,
+            prover_pay: 0,
+            check: 0,
+            engines: request::ENGINES_AUTHENTICATED_ONLY,
+            prover: [0; 32],
+            spki_sha256: [0; 32],
+            server_name: b"a",
+            template: [0; 32],
+            url: b"/",
+            query: &query,
         };
-        let room = template_room(&ixs(0), &me, 0);
-        assert_eq!(room, 3_312);
-        assert_eq!(template_room(&ixs(request::MAX_TEMPLATE), &me, request::MAX_TEMPLATE), room);
-        assert_eq!(v1_size(&ixs(room), &me), soltx::V1_MAX);
-        assert!(v1_size(&ixs(room + 1), &me) > soltx::V1_MAX);
+        let create = ix.create_request(me, me, [2; 32], &[[3; 32]], &c);
+        assert_eq!(create.accounts[9].address, ix.pdas.template(&me, &req), "a pool request names its template buffer");
+        let fits = |ixs: &[Instruction]| soltx::legacy(ixs, &[&kp], &[0; 32]).is_ok();
+        for (n, txs_want) in [(90usize, Some(1)), (12_000, None)] {
+            let template: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let plan = ix.template_upload(me, me, req, &template, 1, vec![], create.clone(), fits).unwrap();
+            if let Some(t) = txs_want {
+                assert_eq!(plan.len(), t, "{n} B: one transaction");
+            } else {
+                assert!(plan.len() > 10, "{n} B: {} legacy transactions", plan.len());
+            }
+            assert!(plan.iter().all(|tx| fits(tx)));
+            let all: Vec<&Instruction> = plan.iter().flatten().collect();
+            assert_eq!(all[0].program, SYSTEM, "the buffer is made first");
+            assert_eq!(all.last().unwrap().data, create.data, "CreateRequest last");
+            let mut got = vec![None; n];
+            for i in all.iter().filter(|i| i.program == ix.pdas.program && i.data[0] == ix::WRITE) {
+                let at = u32::from_le_bytes(i.data[1..5].try_into().unwrap()) as usize;
+                for (k, b) in i.data[5..].iter().enumerate() {
+                    assert!(got[at + k].replace(*b).is_none(), "byte {} written twice", at + k);
+                }
+            }
+            assert_eq!(got.into_iter().map(Option::unwrap).collect::<Vec<_>>(), template);
+        }
     }
 }

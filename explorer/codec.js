@@ -3,6 +3,8 @@
 // here knows a field's position. An account is decoded only when its 8-byte magic is the one the
 // layouts were generated for; any other is reported as an unknown layout, never guessed at.
 
+import { sha256, keccak256 } from "./crypto.js";
+
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 export function b58encode(bytes) {
@@ -89,6 +91,13 @@ export function uint(b, at, len) {
   throw new Error(`no integer of ${len} bytes`);
 }
 
+/** `create_with_seed(base, seed, owner)`: the address SHA-256(base ‖ seed ‖ owner). */
+export const seedAddress = (base, seed, owner) => sha256(key(base), seed, key(owner));
+/** `account::request::buffer_seed`: the request address's first 32 hex digits. */
+export const bufferSeed = (request) => utf8(hex(key(request)).slice(0, 32));
+/** `account::request::template_seed`: `t`, then the request address's first 31 hex digits. */
+export const templateSeed = (request) => utf8("t" + hex(key(request)).slice(0, 31));
+
 /** A request template as seats receive it (`pqtlsn_tls::request::encode_template`): `u32 len ‖
  *  text with private bytes zeroed ‖ u32 count ‖ count × (u32 start, u32 end)`, big-endian. Null
  *  unless `b` is exactly one such encoding with its private bytes zero (as `decode_template`). */
@@ -98,7 +107,7 @@ export function uint(b, at, len) {
  * serves it (`engines`, `splits`, `seats`); a refused one names its rule (`refused`) and carries
  * the rule's message (`why`). `null`: bytes no row has. */
 export function combination(C, H) {
-  const key = [H.MODE, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY].map((b) => Number(b ?? 0)).join(".");
+  const key = [H.MODE, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY, H.ENGINES].map((b) => Number(b ?? 0)).join(".");
   const row = C.policies.find((p) => p.key === key);
   if (!row) return null;
   return row.refused ? { ...row, why: (C.rules.find((x) => x.name === row.refused) || {}).why || "" } : row;
@@ -196,7 +205,8 @@ export class Layouts {
     return ascii(data.subarray(0, 8)) === this.L.magic.request && data.length >= this.L.request_head.len;
   }
 
-  /** A request account: its head, queries, result rows and template bytes. */
+  /** A request account: its head, queries, result rows, listed and struck seats. A pool request's
+   *  template bytes are in its template buffer (`requestTemplate`). */
   request(data) {
     if (!this.isRequest(data)) throw new Error(`not a request these decoders know: ${ascii(data.subarray(0, 8))}`);
     const h = decode(this.L.request_head, data);
@@ -216,13 +226,34 @@ export class Layouts {
       const row = data.subarray(at, at + c.RESULT_ROW_LEN);
       results.push({ code: uint(row, 0, 4), kind: row[4], value: row.slice(8, 8 + row[5]) });
     }
-    const template = h.TEMPLATE_LEN ? data.slice(data.length - h.TEMPLATE_LEN) : null;
     const url = h.URL.slice(0, Math.min(h.URL_LEN, h.URL.length));
     // The seats it lists (N_SEATS of the MAX_SEATS slots at SEATS); the serving one is SEAT, zero
     // until a Commit recorded it.
     const seats = [];
     for (let k = 0; k < Math.min(h.N_SEATS, c.MAX_SEATS); k++) seats.push(h.SEATS.slice(32 * k, 32 * (k + 1)));
-    return { head: h, queries, queryBytes, queryAt: Q, results, template, url, seats };
+    // The listed seats a Reopen struck from this request (bit k of STRUCK is SEATS[k]).
+    const struck = seats.filter((_, k) => (h.STRUCK >> k) & 1);
+    return { head: h, queries, queryBytes, queryAt: Q, results, url, seats, struck };
+  }
+
+  /** The address of the template buffer of the request at `request` made by `requester` under
+   *  `program`: `create_with_seed(requester, template_seed(request), program)`. */
+  templateBuffer(program, requester, request) {
+    return seedAddress(requester, templateSeed(request), program);
+  }
+
+  /** A pool request's template from its template buffer (`account::request::request_template`):
+   *  `buffer` the buffer account's data, `data` the request account's, `request` its address. Null
+   *  unless the buffer's head names the request, its length is the head and TEMPLATE_LEN, and the
+   *  bytes' template digest is the request's TEMPLATE. */
+  requestTemplate(request, data, buffer) {
+    if (!this.isRequest(data) || !buffer) return null;
+    const h = decode(this.L.request_head, data), c = this.L.request_consts;
+    const n = h.TEMPLATE_LEN;
+    if (!(n >= 1 && n <= this.L.limits["request::MAX_TEMPLATE"]) || buffer.length !== c.BUFFER_HEAD + n || !eq(buffer.subarray(0, c.BUFFER_HEAD), key(request))) return null;
+    const t = buffer.slice(c.BUFFER_HEAD);
+    const dom = this.L.domains.find((d) => d.domain.endsWith("request-template")).domain;
+    return eq(keccak256(utf8(dom), t), h.TEMPLATE) ? t : null;
   }
 
   /** A `pqtlsn_sol_extract::Query`. */
@@ -333,16 +364,25 @@ export class Layouts {
     }
   }
 
-  /** `{ role: address }` of an instruction's accounts, by the list in its tag's doc comment
-   *  (layouts.json `accounts`); `{}` for an instruction with no list there. */
-  roles(name, addresses) {
+  /** The account list of instruction `name` as its tag's doc comment gives it (layouts.json
+   *  `accounts`); a `CREATE_REQUEST` of a self request (`d` its decoded data) without the entry a
+   *  pool request alone takes, its template buffer. */
+  accountList(name, d = null) {
     const list = this.L.accounts[name] || [];
-    return Object.fromEntries(list.map((a, i) => [a.split(" ")[0], addresses[i]]).filter(([, a]) => a));
+    if (name === "CREATE_REQUEST" && d && d.mode !== this.L.modes.POOL) return list.filter((a) => !/\(pool only\)/.test(a));
+    return list;
   }
 
-  /** The seats a `CREATE_REQUEST` lists: its accounts from the list's `seat...` entry on. */
-  listedSeats(addresses) {
-    const at = (this.L.accounts.CREATE_REQUEST || []).findIndex((a) => a.startsWith("seat"));
+  /** `{ role: address }` of an instruction's accounts, by `accountList`; `{}` for an instruction
+   *  with no list there. */
+  roles(name, addresses, d = null) {
+    return Object.fromEntries(this.accountList(name, d).map((a, i) => [a.split(" ")[0], addresses[i]]).filter(([, a]) => a));
+  }
+
+  /** The seats a `CREATE_REQUEST` (`d` its decoded data) lists: its accounts from the list's
+   *  `seat...` entry on. */
+  listedSeats(addresses, d) {
+    const at = this.accountList("CREATE_REQUEST", d).findIndex((a) => a.startsWith("seat"));
     return at < 0 ? [] : addresses.slice(at);
   }
 
@@ -351,9 +391,9 @@ export class Layouts {
     // The generator names the variable fields as LAYOUTS.md prints them.
     return {
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,
-      mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check,
+      mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check, engines: c.engines,
       prover: c.prover, spki_sha256: c.spki_sha256, server_name: c.name,
-      template: c.template, template_bytes: c["template bytes"], url: c.url, queries: c.queries, queryBytes: c.queryBytes,
+      template: c.template, url: c.url, queries: c.queries, queryBytes: c.queryBytes,
     };
   }
 }

@@ -1,7 +1,7 @@
 //! pqtlsn's notary programs as a library: the prover's session client ([`notarize`]) and the links
 //! it reaches its seats over ([`links`]), the notary daemon ([`daemon`]), the key signer
-//! ([`signer`]), a receipt's verification ([`verify`]), seed files ([`keys`]) and the public-address check for what a stranger may make
-//! this machine dial ([`public`]). `pqtlsn` is a thin command line over it; `pqtlsn-sol` runs the
+//! ([`signer`]), a receipt's verification ([`verify`]), seed files ([`keys`]), the public-address check for what a stranger may make
+//! this machine dial ([`public`]) and a relay for provers without a public address ([`relay_host`]). `pqtlsn` is a thin command line over it; `pqtlsn-sol` runs the
 //! same code with its own release rule. Nothing here names a chain (`ci/separation.sh`).
 
 pub mod daemon;
@@ -9,6 +9,7 @@ pub mod keys;
 pub mod links;
 pub mod notarize;
 pub mod public;
+pub mod relay_host;
 #[cfg(unix)]
 pub mod signer;
 pub mod verify;

@@ -120,11 +120,17 @@ escrow charges nothing on the stakes.
    as its own prover with B's seat serving, and submits the answer (`escrow submit --request` submits one
    answered elsewhere) within
    `max_skew_s` of the server's `Date`. If B's seat does not serve, the same with a neutral seat.
-   When B's seat is a browser tab and A's prover has no public address (a laptop behind a home router), A
-   reaches the tab through a relay that both dial (B's seat entry in A's profile names the relay and its
-   registration) and hands B's tab the page fragment written beside the profile (docs/RUNNING_A_PROVER.md, "The relay"). The
-   relay carries the sealed session unread, and A's prover runs only with the link key B's seat account names,
-   so the relay cannot answer as B's seat. A tab on a home uplink serves under either engine. The authenticated
+   When B's seat is a browser tab and A's prover has no public address (a laptop behind a home router), the
+   reading is public, so A needs neither a prover nor a relay: A makes a pool request listing B's seat alone and
+   naming a pool prover with a public address, paid the prover fee (`pqtlsn-sol request create <URL> --pool
+   --seat <B's seat> --prover <it> --prover-fee <DREGG>`, then `escrow submit`; or the escrow page's "A seat in a
+   browser tab, served by a pool prover", which on devnet names the project's prover and carries its
+   registration). B pastes that prover's registration into the seat tab and presses Serve; the tab dials the
+   prover whenever an open request lists the seat, and the prover runs only with the link key B's seat account
+   names (docs/RUNNING_A_PROVER.md, "A seat in a browser tab"). The page offers no relay: a relay that both dial
+   (B's seat entry in A's profile naming it, the tab handed the fragment written beside the profile, "The relay")
+   is for a prover proving a private credential itself. A tab on a home uplink serves under either engine (a
+   pool request allows the authenticated one only). The authenticated
    engine garbles the handshake, application-key and first request stages before the `ClientHello`, so between
    the server's handshake and the request the tab sends 4.4 MB (10.2 s and 11.4 s in two runs against
    api.kraken.com through the bb2 relay, both answered, 2026-12-11); before it did, the tab sent 27 MB there and

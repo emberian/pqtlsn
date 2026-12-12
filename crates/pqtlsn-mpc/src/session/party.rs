@@ -98,6 +98,9 @@ pub struct SessionParty {
     pub(crate) bound: bool,
     /// The request template a [`Binding`] named: the one request this session encrypts.
     pub(crate) bound_template: Option<[u8; 32]>,
+    /// Seat under a daemon: this session's admission ([`crate::daemon::Admitted`]), given back in
+    /// part once a deferred session endorsed ([`SessionParty::endorsed`]).
+    pub(crate) place: Option<crate::daemon::Admitted>,
 }
 
 /// Stages prepared before the `ClientHello`: the handshake and application stages garbled (two
@@ -214,6 +217,33 @@ impl SessionParty {
             deferred_response: None,
             bound: cfg.bind == BindAt::Hello,
             bound_template: None,
+            place: None,
+        }
+    }
+
+    /// Seat, deferred release, once its endorsement has left and the application journaled what
+    /// it releases: what follows is a wait for the commitment, then the release and the signature.
+    /// Under the authenticated engine nothing of the computation is used again, so its state goes
+    /// here (the preprocessing pool, the wires, the stages garbled ahead, the key share) and the
+    /// daemon's place with it. Under the asymmetric engine the seat still verifies the prover's
+    /// proof after the commitment, from its stage records and its authenticated bits: that state
+    /// stays and its bytes stay booked; only the place among the daemon's sessions is given back.
+    pub(crate) fn endorsed(&mut self) {
+        let keep = if self.gtp.is_some() {
+            usize::MAX
+        } else {
+            let (n, me) = (self.party.n(), self.party.me());
+            self.party.pre = crate::abit::Pre::new(n, me, &mut self.party.prg);
+            self.party.wires = crate::garble::Wires::new(n, me);
+            self.ahead = Ahead::default();
+            self.key = None;
+            self.master = None;
+            self.client_keys = None;
+            self.sats_wires = None;
+            0
+        };
+        if let Some(p) = self.place.as_mut() {
+            p.wait(keep);
         }
     }
 

@@ -15,13 +15,16 @@ export function relayArgs({ wt, wss, provers, http, cert, key, registration, sec
 }
 
 /** A pairing for seat `name` of profile `profile`, written where `pqtlsn-sol ask` reads it, and the
- *  fragment the tab is given for it (`direct=<relay registration>&relay=<session id><ticket>`). */
-export async function pairing(home, profile, name, relayRegistration) {
+ *  fragment the tab is given for it: the relay's link (what `--registration-out` wrote: its
+ *  registration's hex, or `direct=<registration>&wss=<its URL>` with a wss listener), then
+ *  `relay=<session id><ticket>`. */
+export async function pairing(home, profile, name, relayLink) {
   const d = join(home, profile, `relay-${name}`);
   const session = randomBytes(32).toString("hex"), ticket = randomBytes(32).toString("hex");
   await mkdir(d, { recursive: true });
   await writeFile(join(d, "pairing"), `session ${session}\nticket ${ticket}\n`, { mode: 0o600 });
-  return { fragmentFile: join(d, "fragment"), fragment: `direct=${relayRegistration.toLowerCase()}&relay=${session}${ticket}` };
+  const link = /^[0-9a-f]+$/i.test(relayLink) ? `direct=${relayLink.toLowerCase()}` : relayLink;
+  return { fragmentFile: join(d, "fragment"), fragment: `${link}&relay=${session}${ticket}` };
 }
 
 /** Seat `name` of profile `profile` in `profilesFile`, reached through the relay and nothing else:

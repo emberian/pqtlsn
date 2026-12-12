@@ -145,11 +145,12 @@ refuses, each with its own code:
   account of the request's seat (`["attest", seat]`, existing or not; any other address is refused), and keeps,
   with the reading, its seat, its prover and, for an attested seat, the measurement and appraisal its record
   named then (a record never names its TD worse later).
-- **Seat reading**, at `["reading", artifact, seat]`:
+- **Seat reading**, at `["reading", artifact, seat, prover]`, `prover` the request's submitter:
   - `Record` creates it when given three more accounts, `[payer s w, seat_reading w, system]`; the payer pays its
     rent (415 B, 0.0029 SOL);
-  - it keeps the first reading that seat gave, and the requester of the request it came from, unchanged while it
-    exists;
+  - it keeps the first reading that seat gave through that prover, and the requester of the request it came
+    from, unchanged while it exists. Per prover, so that a reading through a prover a lockfile attestation does
+    not list never takes the place of the seat's reading through one it does;
   - the lockfile attestation ([`LOCKFILE_ATTESTATION.md`](LOCKFILE_ATTESTATION.md)) counts it and pays that
     requester;
   - per seat, so a seat nobody listed needs no list edited, and a TD seat booted again starts afresh;

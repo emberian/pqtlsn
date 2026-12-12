@@ -33,8 +33,8 @@ visitor on to `sol/explorer/` (`seat/moved.html`, `seat/moved.js`), and the seat
 | `worker.js` | the seat's Web Worker: supplies the wasm's imports | `page.js`, against the manifest |
 | `pqtlsn_seat.wasm` | the seat (`seat/wasm`: the notary of `pqtlsn-mpc`) | `page.js`, against the manifest; its hash is shown on the page |
 | `wt.js` | WebTransport to a prover from its 86- or 98-byte registration (address, ticket, the current and next certificate hashes) | `page.js`, against the manifest |
-| `wss.js` | the `wss://` fallback for a network that blocks UDP (`?wss=<port>`, `notarize --notary-wss`): the registration's address and ticket | `page.js`, against the manifest |
-| `relay.js` | with `#direct=` naming a relay and `&relay=` the session id and ticket of the prover behind it: the relay hello, after which the relay splices the stream to that prover (`notarize --notary-relay`, docs/RUNNING_A_PROVER.md "The relay") | `page.js`, against the manifest |
+| `wss.js` | the `wss://` transport, at the URL the fragment's `wss=` names (`notarize --notary-wss`): the prover's IP address, or a name behind the prover's own web server or tunnel; and the fragment's link rules (`fragmentLink`) | `page.js`, against the manifest |
+| `relay.js` | with `#direct=` or `#wss=` naming a relay and `&relay=` the session id and ticket of the prover behind it: the relay hello, after which the relay splices the stream to that prover (`notarize --notary-relay`, docs/RUNNING_A_PROVER.md "The relay") | `page.js`, against the manifest |
 | `chain.js`, `solana.js` | the chain-ordered session: seat account, RPC reads, transactions, wallet | `page.js`, against the manifest |
 | `sol/watchtower/index.html`, `sol/escrow/index.html` | the demo pages ([below](#the-demo-pages-the-watchtower-and-the-escrow)); each pins every module it loads (`sol/lib/`, the explorer's, `solana.js`) in an import map with `sha384` integrity, the import map itself by hash in its Content-Security-Policy, its entry script by `integrity`, and the layouts' SHA-256 in its manifest | you, as `sol/index.html`; the browser refuses a module whose hash differs |
 | `SHA256SUMS` | the SHA-256 of every file served but itself, paths relative to the site's root (`index.html`, `sol/…`) | |
@@ -192,9 +192,11 @@ The page opens a chain-ordered session on devnet unless the address names a rela
   this seat (key and owner), endorses the session's statement and records at its end (a leaf of the
   tab's Jorts key) with a commit-by slot, waits for the submitter's commitment, and sends the seat's
   Release (its masked secret and the release token) in a transaction your key signs. The token and
-  the masked secret live in the tab's memory only: a tab closed before a session's release end (its
-  commit-by slot plus 600 slots, about four minutes) loses that release, and a commitment the
-  prover made in time then expires, under the authenticated engine logged against the tab's seat. "Close seat" closes it whenever its owner chooses: the account shrinks to a 40-byte tombstone (its magic and owner, so no seat is made at that address again) and the rest of its rent comes back; a request it serves afterwards is never released and expires, and releases made before still settle to the owner
+  the masked secret are journaled in the page's storage before the endorsement leaves
+  (`RUNNING_A_SEAT.md`, "The release journal"): a tab closed before a session's release end (its
+  commit-by slot plus 600 slots, about four minutes) releases it when the page is opened again in time;
+  a commitment it does not release by then is, under the authenticated engine, logged against the
+  tab's seat, which is struck from that request when it reopens. "Close seat" closes it whenever its owner chooses: the account shrinks to a 40-byte tombstone (its magic and owner, so no seat is made at that address again) and the rest of its rent comes back; a request it serves afterwards is never released and expires, and releases made before still settle to the owner
   (`sol/program/src/process.rs`, `close_seat`). The seat's keys live in the tab's memory and are gone when it closes.
 - **Signing**: a wallet in the browser that speaks the Wallet Standard (`standard:connect`,
   `solana:signTransaction`; on devnet, set the wallet to devnet), or a throwaway key the tab makes,

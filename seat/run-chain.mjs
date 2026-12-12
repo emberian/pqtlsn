@@ -69,10 +69,11 @@ const argv = process.argv.slice(2);
 const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : d; };
 // The table's rows a browser seat serves, and of those the ones this script drives.
 const COMBOS = JSON.parse(await readFile(join(here, "..", "explorer", "combos.json"), "utf8"));
-const browserRows = COMBOS.policies.filter((p) => !p.refused && p.seats.includes("browser"));
+// `pqtlsn-sol ask` writes its mode's default engines (no flag), so only default rows are driven.
+const browserRows = COMBOS.policies.filter((p) => !p.refused && p.default && p.seats.includes("browser"));
 const notDriven = (p) => (p.mode === "pool" ? "a pool request needs a prover daemon" : p.shape !== "joint" ? "the tab's limits serve no prover-held tail" : null);
 const drives = (p) => !notDriven(p);
-const rowName = (p) => [p.mode, p.shape, p.check, p.prover_pay].join("/");
+const rowName = (p) => [p.mode, p.shape, p.check, p.prover_pay, p.allows].join("/");
 if (argv.includes("--list")) {
   for (const p of browserRows.filter(drives)) for (const e of p.engines) console.log(`--check ${p.check} --engine ${e}`);
   for (const p of browserRows.filter((p) => !drives(p))) console.error(`not driven by this script: ${rowName(p)} (${notDriven(p)})`);
@@ -197,7 +198,7 @@ try {
   await confirmSummaries(page);
   page.on("console", (m) => process.stderr.write(`[page] ${m.text()}\n`));
   page.on("pageerror", (e) => process.stderr.write(`[page error] ${e}\n`));
-  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}${transport === "wss" ? `&wss=${RELAY_WSS}` : ""}&transport=${transport}`;
+  const pageUrl = `http://127.0.0.1:${HTTP}/sol/?chain=1${testWallet || phantomExt ? "" : "&signer=throwaway"}&report=1&rpc=127.0.0.1:${RPC_PORT}&engine=${engine}&server=${host}&transport=${transport}`;
   await page.goto(pageUrl);
   await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
   // On a local cluster the page takes no endpoint or program id from the address: typed here, and

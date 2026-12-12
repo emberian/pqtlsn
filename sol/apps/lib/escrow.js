@@ -4,7 +4,7 @@
 // create` send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
 // the escrow crate's); each builder is checked against the Rust client (test/encode.test.mjs).
 
-import { decode, owned, ascii, b58encode, hex, utf8, eq, cat, key, le, uint } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, utf8, eq, cat, key, le, uint, seedAddress, templateSeed } from "../explorer/codec.js";
 import { keccak256 } from "../explorer/crypto.js";
 import { meta, SYSTEM, TOKEN_2022 } from "../solana.js";
 
@@ -222,21 +222,43 @@ export function nativeQuery(L, q) {
   try { return eq(encodeQuery(L, { pointer, type: r.type }), q) ? { pointer, type: r.type } : null; } catch { return null; }
 }
 
+/** The deadline a pool request is given, in slots after its creation: the client's default
+ *  (`pqtlsn_sol_client::answer::deadline_slots`), which holds three attempts (a session, the commit
+ *  window of a full-record response, the release window and finality each), so a seat that stays
+ *  silent costs an attempt and the request is reopened, not lost. */
+export const DEADLINE_SLOTS = 3570n;
+
+/** The fees a pool request offers by default, as the Rust client offers them for a seat it knows
+ *  no floors of (`pqtlsn_sol_client::answer::default_fees`, by the rule of `pqtlsn_sol_wire::fees`):
+ *  each party's stock session floor (under the check the greater of BASE and CHECKED) plus its
+ *  floor for each started KiB of the template, from layouts.json's `fees`. DREGG base units. */
+export function defaultFees(L, templateLen, checked) {
+  const F = L.fees, kib = (BigInt(templateLen) + BigInt(F.KIB) - 1n) / BigInt(F.KIB);
+  const floor = (f) => {
+    const base = BigInt(f.BASE), c = BigInt(f.CHECKED);
+    return (checked && c > base ? c : base) + kib * BigInt(f.PER_KB);
+  };
+  return { seat: floor(F.SEAT), prover: floor(F.PROVER) };
+}
+
 /** A pool request asking exactly a bet's question (`CreateRequest`), its data built field by field
  *  in the order layouts.json's create_request_data lists them, each fixed field at its width; a
  *  field this page has no value for is refused, never guessed. `c` holds nonce, proverFee,
  *  seatFee, deadlineSlot, check, prover (32 or null for any), spki (32), name, templateBytes (the
- *  encoding), url, query. `seats` are the 1 to MAX_SEATS seats it lists, any one of which may
- *  serve it. Accounts as `Ix::create_request`, the requester paying, the seats last. */
+ *  encoding), url, query. The engines byte is the pool default (`policy::Engines::default_for`:
+ *  the authenticated engine only), as every client writes it. `seats` are the 1 to MAX_SEATS seats
+ *  it lists, any one of which may serve it. Accounts as `Ix::create_request`, the requester paying,
+ *  its template buffer (`template`: the requester writes it first, `templateUpload`), the seats
+ *  last. */
 export async function poolRequestIx({ L, pda, program, mint, builderToken, token = TOKEN_2022 }, requester, requesterToken, seats, c) {
   const T = L.create_request_data;
   const name = utf8(c.name), url = utf8(c.url);
   const vals = {
     tag: Uint8Array.of(T.tag), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8),
-    mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), disclosure: L.disclosure ? Uint8Array.of(L.disclosure.FULL) : null, prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
-    check: Uint8Array.of(c.check || 0), fact_policy: L.request_consts.FACT_POLICY_LEN ? new Uint8Array(L.request_consts.FACT_POLICY_LEN) : null,
+    mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
+    check: Uint8Array.of(c.check || 0), engines: Uint8Array.of(L.engines.AUTHENTICATED_ONLY),
     prover: c.prover ? key(c.prover) : new Uint8Array(32), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
-    template_len: le(c.templateBytes.length, 2), "template bytes": c.templateBytes, url_len: le(url.length, 2), url, queries: c.query,
+    url_len: le(url.length, 2), url, queries: c.query,
   };
   const d = cat(...T.fields.map((f) => {
     const v = vals[f.name];
@@ -247,13 +269,61 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
   const p = key(program);
   const req = (await pda([utf8("request"), key(requester), le(c.nonce, 8)], p))[0];
   const esc = (await pda([utf8("escrow"), req], p))[0];
+  const tpl = seedAddress(requester, templateSeed(req), p);
   const names = L.accounts.CREATE_REQUEST;
   const keys = [meta(requester, true, true), meta(requester, true, false), meta(req, false, true), meta(esc, false, true), meta(requesterToken, false, true),
-    meta(mint, false, false), meta(token, false, false), meta(SYSTEM, false, false), meta(builderToken, false, false)];
-  if (names.findIndex((n) => n.startsWith("seat")) !== keys.length || names.length !== keys.length + 1) throw new Error("CreateRequest's accounts changed: the page is older than these layouts");
+    meta(mint, false, false), meta(token, false, false), meta(SYSTEM, false, false), meta(builderToken, false, false), meta(tpl, false, true)];
+  if (names.findIndex((n) => n.startsWith("seat")) !== keys.length || names.length !== keys.length + 1 || !names[keys.length - 1].startsWith("template")) throw new Error("CreateRequest's accounts changed: the page is older than these layouts");
   if (!seats.length || seats.length > L.request_consts.MAX_SEATS || new Set(seats.map((s) => hex(key(s)))).size !== seats.length) throw new Error(`a request lists 1 to ${L.request_consts.MAX_SEATS} seats, no two the same`);
   for (const s of seats) keys.push(meta(s, false, false));
-  return { ix: { program: p, keys, data: d }, request: req, escrow: esc };
+  return { ix: { program: p, keys, data: d }, request: req, escrow: esc, template: tpl };
+}
+
+/** The transactions that make a pool request, in order (`pqtlsn_sol_client::Ix::template_upload`):
+ *  `before` (what its creation needs first, such as token accounts), the template buffer's
+ *  creation (`create_with_seed(requester, template_seed(request), program)`, `head (32) ‖
+ *  template`: a transfer of its `rent` and `AllocateWithSeed`, which assigns it to the program;
+ *  `CreateAccountWithSeed` refuses an address anyone sent lamports to first), the `Write`s of
+ *  `templateBytes` from offset 0 (the first template byte) and `create`, the `CreateRequest`, in as
+ *  few transactions as `fits(ixs)` allows: each write as long as its transaction carries,
+ *  `CreateRequest` with the last. Returns `{ buffer, txs }`. */
+export function poolRequestTxs({ L, program }, requester, request, templateBytes, rent, before, create, fits) {
+  const p = key(program), seed = templateSeed(request);
+  const buffer = seedAddress(requester, seed, p);
+  if (L.accounts.WRITE.length !== 3) throw new Error("Write's accounts changed: the page is older than these layouts");
+  const fund = { program: key(SYSTEM), keys: [meta(requester, true, true), meta(buffer, false, true)], data: cat(le(2, 4), le(rent, 8)) };
+  const alloc = { program: key(SYSTEM), keys: [meta(buffer, false, true), meta(requester, true, false)],
+    data: cat(le(9, 4), key(requester), le(seed.length, 8), seed, le(L.request_consts.BUFFER_HEAD + templateBytes.length, 8), p) };
+  const write = (at, n) => ({ program: p, keys: [meta(requester, true, false), meta(request, false, false), meta(buffer, false, true)],
+    data: cat(Uint8Array.of(L.tags.WRITE), le(at, 4), templateBytes.subarray(at, at + n)) });
+  const txs = [];
+  let cur = [...before, fund, alloc];
+  for (let at = 0; at < templateBytes.length;) {
+    // The most bytes from `at` the transaction being built carries.
+    let lo = 0, hi = templateBytes.length - at;
+    if (!fits([...cur, write(at, hi)])) {
+      while (hi - lo > 1) { const mid = lo + ((hi - lo) >> 1); if (fits([...cur, write(at, mid)])) lo = mid; else hi = mid; }
+      hi = lo;
+    }
+    if (hi === 0) {
+      if (!cur.length) throw new Error("a transaction carries no byte of the template");
+      txs.push(cur);
+      cur = [];
+      continue;
+    }
+    cur = [...cur, write(at, hi)];
+    at += hi;
+    if (at < templateBytes.length) { txs.push(cur); cur = []; }
+  }
+  if (fits([...cur, create])) txs.push([...cur, create]);
+  else { if (cur.length) txs.push(cur); txs.push([create]); }
+  return { buffer, txs };
+}
+
+/** `CloseBuffer` of a template buffer no request took (its head zero), by its maker: its rent back. */
+export function closeTemplateIx({ L, program }, requester, request, buffer) {
+  if (L.accounts.CLOSE_BUFFER.length !== 3) throw new Error("CloseBuffer's accounts changed: the page is older than these layouts");
+  return { program: key(program), data: Uint8Array.of(L.tags.CLOSE_BUFFER), keys: [meta(request, false, true), meta(buffer, false, true), meta(requester, true, true)] };
 }
 
 /** `CreateSeat` of a seat owned by `owner` with first key `pk` (40 bytes) and `expiry` (slot), on the
@@ -291,9 +361,21 @@ export async function settleIx({ L, pda, program, mint, token = TOKEN_2022 }, re
     meta(requesterToken, false, true), meta(ownerToken, false, true), meta(mint, false, false), meta(token, false, false), meta(builderToken, false, true)] };
 }
 
+/** The base program's `Reopen` of `request` (`Ix::reopen`): no signer; anyone may send it once a
+ *  committed request's release end has passed without a release, before its deadline. It returns
+ *  the committing prover's bond to `proverToken` (the submitter's DREGG account) and opens the
+ *  request for another attempt. */
+export async function reopenIx({ L, pda, program, mint, token = TOKEN_2022 }, request, proverToken) {
+  const p = key(program);
+  const esc = (await pda([utf8("escrow"), key(request)], p))[0];
+  if ((L.accounts.REOPEN || []).length !== 5) throw new Error("Reopen's accounts changed: the page is older than these layouts");
+  return { program: p, data: Uint8Array.of(L.tags.REOPEN), keys: [meta(request, false, true), meta(esc, false, true), meta(proverToken, false, true), meta(mint, false, false), meta(token, false, false)] };
+}
+
 /** `Ix::close_settled`: the buffer first if `Commit` made one (its rent to the submitter), then the
  *  settled request, closed by `closer` (signing if it is the requester; anyone after CLOSE_GRACE),
- *  its rent to the payer it records. `head` is the request's decoded head. */
+ *  with a pool request's template buffer, every rent to the payer it records. `head` is the
+ *  request's decoded head. */
 export async function closeSettledIxs({ L, pda, program, mint, token = TOKEN_2022 }, closer, request, head, requesterToken) {
   const p = key(program);
   const esc = (await pda([utf8("escrow"), key(request)], p))[0];
@@ -301,8 +383,10 @@ export async function closeSettledIxs({ L, pda, program, mint, token = TOKEN_202
   const out = [];
   if (head.BUFFER_LEN) out.push({ program: p, data: Uint8Array.of(L.tags.CLOSE_BUFFER), keys: [meta(request, false, true), meta(head.BUFFER, false, true), meta(head.SUBMITTER, false, true)] });
   const byRequester = eq(key(closer), head.REQUESTER);
-  out.push({ program: p, data: Uint8Array.of(L.tags.CLOSE_REQUEST), keys: [meta(closer, byRequester, false), meta(request, false, true), meta(esc, false, true), meta(requesterToken, false, true),
-    meta(mint, false, false), meta(token, false, false), meta(head.PAYER, false, true)] });
+  const keys = [meta(closer, byRequester, false), meta(request, false, true), meta(esc, false, true), meta(requesterToken, false, true),
+    meta(mint, false, false), meta(token, false, false), meta(head.PAYER, false, true)];
+  if (head.MODE === L.modes.POOL) keys.push(meta(seedAddress(head.REQUESTER, templateSeed(request), p), false, true));
+  out.push({ program: p, data: Uint8Array.of(L.tags.CLOSE_REQUEST), keys });
   return out;
 }
 

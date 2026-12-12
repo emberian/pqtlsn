@@ -69,19 +69,19 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<Phase>, Duration) {
             let pki = wsscommon::pki("127.0.0.1");
             let l = pqtlsn_transport::wss::WssListener::bind(pqtlsn_transport::wss::WssConfig {
                 bind: "127.0.0.1:0".parse().unwrap(),
-                chain: pki.leaf.0.clone(),
-                key: pki.leaf.1.clone(),
+                tls: pqtlsn_transport::wss::Tls::Here { chain: pki.leaf.0.clone(), key: pki.leaf.1.clone() },
                 admission: Admission::new(Bounds::default()),
                 // The notary here is native: it sends no `Origin`.
                 origins: pqtlsn_transport::wss::Origins::Any,
                 ticket: wsscommon::TICKET,
+                buffers: pqtlsn_transport::pipe::Buffers::PROVER,
             })
             .unwrap();
             let addr = l.local_addr();
             let server = std::thread::spawn(move || serve_notary_link(Box::new(wsscommon::dial(addr, &pki.root).unwrap()), &notary, |_| {}));
             let a = l.accept(Duration::from_secs(10)).expect("the notary's link");
             a.permit.claimed(Instant::now()).unwrap();
-            (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(l) as Box<dyn std::any::Any>))
+            (connect_prover_link(cfg, policy, Box::new(a.link)).unwrap(), server, Some(Box::new(l) as Box<dyn std::any::Any>))
         }
         Transport::Wt => {
             use pqtlsn_transport::wt::{dial, WtConfig, WtEndpoint};
@@ -90,6 +90,7 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<Phase>, Duration) {
                 public: None,
                 secret: b"session test".to_vec(),
                 admission: Admission::new(Bounds::default()),
+                buffers: pqtlsn_transport::pipe::Buffers::PROVER,
             })
             .unwrap();
             let reg = ep.registration().unwrap();
@@ -98,7 +99,7 @@ fn session_with(t: Transport, engine: SessionEngine) -> (Vec<Phase>, Duration) {
             });
             let a = ep.accept(Duration::from_secs(10)).expect("the notary's link");
             a.permit.claimed(Instant::now()).unwrap();
-            (connect_prover_link(cfg, policy, a.link).unwrap(), server, Some(Box::new(ep) as Box<dyn std::any::Any>))
+            (connect_prover_link(cfg, policy, Box::new(a.link)).unwrap(), server, Some(Box::new(ep) as Box<dyn std::any::Any>))
         }
     };
     session.prepare().unwrap();
@@ -154,11 +155,11 @@ fn a_wrong_key_link_first_then_the_seat_and_the_session_completes() {
     let tls = wsscommon::pki("127.0.0.1");
     let l = pqtlsn_transport::wss::WssListener::bind(pqtlsn_transport::wss::WssConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
-        chain: tls.leaf.0.clone(),
-        key: tls.leaf.1.clone(),
+        tls: pqtlsn_transport::wss::Tls::Here { chain: tls.leaf.0.clone(), key: tls.leaf.1.clone() },
         admission: Admission::new(Bounds::default()),
         origins: pqtlsn_transport::wss::Origins::Any,
         ticket: wsscommon::TICKET,
+        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
     })
     .unwrap();
     let addr = l.local_addr();
@@ -178,7 +179,7 @@ fn a_wrong_key_link_first_then_the_seat_and_the_session_completes() {
         |step| {
             l.accept(step).map(|a| {
                 a.permit.claimed(Instant::now()).unwrap();
-                (a.link, a.permit)
+                (Box::new(a.link) as Box<dyn pqtlsn_mpc::net::Link>, a.permit)
             })
         },
         Instant::now() + Duration::from_secs(60),

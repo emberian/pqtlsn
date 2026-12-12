@@ -21,6 +21,7 @@ The seat and the request are PDAs of the program and open with an 8-byte magic w
 | request escrow (Token-2022 account) | — | `["escrow", request]` |
 | Jorts key record: the magic alone, made when a seat is created with the key or rotates to it, never closed; a key with one is refused | `PQSLKEY1` | `["jorts-key", pk_seed, pk_root]` |
 | response buffer: a 32-byte head (zero until `Commit` sets it to the request's address), the seat's endorsement (908 bytes, below), then the response records as the wire carried them, from offset 940 | — | `create_with_seed(submitter, buffer_seed(request), program)`, made and written by the submitter before `Commit`, named in `request::BUFFER` |
+| template buffer (pool requests): the same head (zero until `CreateRequest` sets it to the request's address), then the template (`TEMPLATE_LEN` bytes, its `template_digest` the request's `TEMPLATE`; `request::request_template`) | — | `create_with_seed(requester, template_seed(request), program)`, made and written by the requester before `CreateRequest`, closed with the request |
 
 ### Seat
 
@@ -48,7 +49,7 @@ Length: 369 bytes.
 
 ### Request head
 
-`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1088, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then the template's `TEMPLATE_LEN` bytes as the account's last bytes (`request::template_bytes`; at most 4096).
+`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1096, then the program's own state (the open's progress and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8). A pool request's template is in its template buffer (`TEMPLATE_LEN` bytes, at most 16391).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -89,7 +90,7 @@ Length: 369 bytes.
 | 524 | 4 | `BUFFER_LEN` | u32 |
 | 528 | 4 | `RESULT_CODE` | u32 |
 | 532 | 4 | `RESULTS` | u32 (offset) |
-| 536 | 2 | `TEMPLATE_LEN` | u16 |
+| 536 | 2 | `TEMPLATE_LEN` | u16 (the template buffer's template; 0 in self mode) |
 | 538 | 2 | `URL_LEN` | u16 |
 | 540 | 1 | `REQUEST_SHAPE` | u8 |
 | 541 | 1 | `RESULT_KIND` | u8 |
@@ -103,10 +104,13 @@ Length: 369 bytes.
 | 738 | 32 | `BUILDER_WALLET` | 32 (the builders' wallet whose account the shares are paid to) |
 | 770 | 128 | `SEATS` | N_SEATS x 32, then zeros |
 | 898 | 180 | `URL` | bytes |
-| 1078 | 2 | *unused* | |
+| 1078 | 1 | `ENGINES` | u8 (0 any engine, 1 authenticated only) |
+| 1079 | 1 | `STRUCK` | u8 (bit i: SEATS[i] struck) |
 | 1080 | 8 | `COMMIT_BY` | u64 (slot: the serving seat's commit-by bound; the release end is this plus RELEASE_WINDOW_SLOTS) |
+| 1088 | 4 | `ATTEMPT` | u32 (one more at each `Reopen`) |
+| 1092 | 4 | *unused* | |
 
-Length: 1088 bytes.
+Length: 1096 bytes.
 
 ### Request states and modes
 
@@ -121,7 +125,7 @@ Length: 1088 bytes.
 | EXPIRED | 7 |
 | FAULTED | 8 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted 1, seat silent (committed under the authenticated engine before the commit-by slot the seat signed, and no release by the release end that slot sets; logged `pqtlsn/silent`) 2, unreleased (the same under the asymmetric engine; nobody logged) 6. Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
+`RESULT_CODE` of an EXPIRED request: uncommitted (also at once when every listed seat is struck) 1, seat silent (committed under the authenticated engine before the commit-by slot the seat signed, no release by the release end that slot sets, and the deadline come; logged `pqtlsn/silent`) 2, unreleased (the same under the asymmetric engine; nobody logged) 6. Before the deadline such a commitment reopens instead (`REOPEN`). Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6.
 
 | `MODE` | value |
 |---|---:|
@@ -130,7 +134,7 @@ Length: 1088 bytes.
 
 ### Seat events
 
-`sol_log_data` with `["pqtlsn/seat", kind, seat (32), epoch (u32), pk_seed || pk_root (40), expiry (u64)]`; kind register 1, rotate 2, expire 3. `Settle` of a request committed under the authenticated engine and never released logs `["pqtlsn/silent", request (32), seat (32)]`, the serving seat.
+`sol_log_data` with `["pqtlsn/seat", kind, seat (32), epoch (u32), pk_seed || pk_root (40), expiry (u64)]`; kind register 1, rotate 2, expire 3. A request committed under the authenticated engine and never released logs `["pqtlsn/silent", request (32), seat (32)]`, the serving seat: at `Reopen` (which strikes it) or at the `Settle` that expires it.
 
 ## Signed bytes
 
@@ -207,7 +211,7 @@ Length: 128 bytes.
 
 ### Seat endorsement message
 
-`pqtlsn_sol_wire::release::Endorsement`: what the serving seat signs once per session, before the prover's commitment. These are `Endorsement::to_bytes` (how a serving process hands it to its signer). The Jorts Everyday80 signature (one leaf) is over `Keccak-256("sol-pqtlsn/endorse/v2" || program_id || request || instance || seat || statement_digest || resp_commit || lock || commit_by)`, integers little-endian: the request's instance, the statement (`statement_digest`, Keccak-256 of its 355 bytes), the records the seat saw (`resp_commit`, the `R` the `Commit` carries), the release lock and the seat's commit-by slot. The lock is `Keccak-256("sol-pqtlsn/release-lock/v1" || token)` of a 32-byte token the seat journals with its masked secret before the signature leaves, and reveals in its `Release`.
+`pqtlsn_sol_wire::release::Endorsement`: what the serving seat signs once per session, before the prover's commitment. These are `Endorsement::to_bytes` (how a serving process hands it to its signer). The Jorts Everyday80 signature (one leaf) is over `Keccak-256("sol-pqtlsn/endorse/v3" || program_id || request || instance || attempt || seat || statement_digest || resp_commit || lock || commit_by)`, integers little-endian: the request's instance and attempt, the statement (`statement_digest`, Keccak-256 of its 355 bytes), the records the seat saw (`resp_commit`, the `R` the `Commit` carries), the release lock and the seat's commit-by slot. The lock is `Keccak-256("sol-pqtlsn/release-lock/v1" || token)` of a 32-byte token the seat journals with its masked secret before the signature leaves, and reveals in its `Release`.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -218,13 +222,14 @@ Length: 128 bytes.
 | 128 | 32 | `resp_commit` | 32 (R: Keccak-256 of the records the seat saw) |
 | 160 | 32 | `lock` | 32 (`release::lock` of the seat's release token) |
 | 192 | 8 | `instance` | u64 (the request's `CREATED_SLOT`) |
-| 200 | 8 | `commit_by` | u64 (slot: `Commit` lands strictly before it) |
+| 200 | 4 | `attempt` | u32 (the request's `ATTEMPT`) |
+| 204 | 8 | `commit_by` | u64 (slot: `Commit` lands strictly before it) |
 
-Length: 208 bytes.
+Length: 212 bytes.
 
 ### Buffer endorsement
 
-`Endorsement::in_buffer`: the 908 bytes the prover writes at the start of its buffer, after the 32-byte head (`WRITE` offset 0); its records follow at buffer offset 940. `Commit` rebuilds the digest from the request, its `CREATED_SLOT`, the seat account it is given, the statement and `R` it carries and these lock and commit-by bytes, and lands only strictly before that slot, which is at most the deadline (`LATE`).
+`Endorsement::in_buffer`: the 908 bytes the prover writes at the start of its buffer, after the 32-byte head (`WRITE` offset 0); its records follow at buffer offset 940. `Commit` rebuilds the digest from the request, its `CREATED_SLOT` and `ATTEMPT`, the seat account it is given, the statement and `R` it carries and these lock and commit-by bytes, and lands only strictly before that slot, which is at most the deadline (`LATE`).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -252,6 +257,7 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 | `COMMIT` | 48 |
 | `RELEASE` | 49 |
 | `CREATE_REQUEST` | 50 |
+| `REOPEN` | 51 |
 
 ### `COMMIT` data
 
@@ -269,7 +275,7 @@ Length: 452 bytes.
 
 ### `WRITE` data
 
-`ix::write`, shown with eight bytes; the bytes are the rest of the data. The offset counts from the end of the buffer's head: the seat's endorsement at 0, the records from `ix::WRITE_RECORDS`.
+`ix::write`, shown with eight bytes; the bytes are the rest of the data. The offset counts from the end of the buffer's head: in a response buffer the seat's endorsement at 0, the records from `ix::WRITE_RECORDS`; in a template buffer the template at 0.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -296,7 +302,7 @@ Length: 65 bytes.
 | instruction | data after the tag |
 |---|---|
 | `OPEN` | `budget u32` |
-| `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |
+| `SETTLE`, `CLOSE_REQUEST`, `CLOSE_BUFFER`, `REOPEN`, `EXPIRE_SEAT`, `CLOSE_SEAT` | none |
 | `CREATE_SEAT`, `ROTATE_SEAT_ROOT` | in the doc comment of the tag (`ix.rs`) |
 
 ### `CREATE_REQUEST` data
@@ -314,16 +320,15 @@ Length: 65 bytes.
 | 34 | 1 | `shape` | u8 |
 | 35 | 1 | `prover_pay` | u8 |
 | 36 | 1 | `check` | u8 |
-| 37 | 32 | `prover` | 32 |
-| 69 | 32 | `spki_sha256` | 32 |
-| 101 | 1 | `name_len` | u8 |
-| 102 | name_len | `name` | name_len |
-| 102 + name_len | 32 | `template` | 32 |
-| 134 + name_len | 2 | `template_len` | u16 |
-| 136 + name_len | template_len | `template bytes` | template_len |
-| 136 + name_len + template_len | 2 | `url_len` | u16 |
-| 138 + name_len + template_len | url_len | `url` | url_len |
-| 138 + name_len + template_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
+| 37 | 1 | `engines` | u8 |
+| 38 | 32 | `prover` | 32 |
+| 70 | 32 | `spki_sha256` | 32 |
+| 102 | 1 | `name_len` | u8 |
+| 103 | name_len | `name` | name_len |
+| 103 + name_len | 32 | `template` | 32 |
+| 135 + name_len | 2 | `url_len` | u16 |
+| 137 + name_len | url_len | `url` | url_len |
+| 137 + name_len + url_len | rest | `queries` | rest (1 to 8 `pqtlsn_sol_extract::Query`, 196 bytes each) |
 
 ## Sizes, limits and hash domains
 
@@ -341,7 +346,7 @@ Length: 65 bytes.
 | `release::ENDORSEMENT_LEN` (lock, commit-by slot and signature, in the buffer) | 908 |
 | `ix::COMMIT_LEN` | 452 |
 | `ix::RELEASE_LEN` | 65 |
-| `request::MAX_TEMPLATE` | 4096 |
+| `request::MAX_TEMPLATE` | 16391 |
 | `request::MAX_URL` | 180 |
 | `request::MAX_SERVER_NAME` | 255 |
 | `request::RELEASE_WINDOW_SLOTS` | 600 |
@@ -370,6 +375,6 @@ Every hash is Keccak-256 with the legacy padding (`sol_keccak256`), the domain s
 | `pqtlsn/chunk` | a 64-byte ciphertext chunk leaf |
 | `pqtlsn/node` | a Merkle node |
 | `sol-pqtlsn/context/v2` | `context::context`: a session's context |
-| `sol-pqtlsn/endorse/v2` | a seat's endorsement of a session: its statement, records, instance, lock and commit-by slot |
+| `sol-pqtlsn/endorse/v3` | a seat's endorsement of a session: its statement, records, instance, attempt, lock and commit-by slot |
 | `sol-pqtlsn/release-lock/v1` | a seat's release lock |
 | `sol-pqtlsn/rotate/v3` | a seat's key rotation |

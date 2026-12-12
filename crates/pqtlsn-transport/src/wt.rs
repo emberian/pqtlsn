@@ -34,7 +34,7 @@
 
 use crate::admission::{Admission, Permit};
 use crate::datagram::{Datagrams, Udp};
-use crate::pipe::{Pipe, PipeLink};
+use crate::pipe::{Buffers, Pipe, PipeLink};
 use crate::registration::{Registration, TICKET_LEN};
 use crate::Accepted;
 use bytes::BytesMut;
@@ -69,12 +69,6 @@ const _: () = assert!(VALID_SECS < 14 * 86_400 && EARLY_SECS + EPOCH_SECS <= VAL
 pub const PATH_PREFIX: &str = "/pqtlsn/";
 /// Bytes the peer may send on a stream before the session request (or response) is complete.
 const MAX_HEADERS: usize = 16 * 1024;
-/// Per-stream receive window: bytes the browser may send ahead of what the link has read.
-pub const STREAM_WINDOW: u32 = 16 << 20;
-/// Connection receive window.
-pub const CONN_WINDOW: u32 = 24 << 20;
-/// Bytes sent and not yet acknowledged, per connection.
-pub const SEND_WINDOW: u64 = 16 << 20;
 /// Link bytes handed to QUIC per write.
 const WRITE_CHUNK: usize = 64 * 1024;
 /// Datagrams sent per connection before the driver reads the socket again (so acknowledgements
@@ -219,15 +213,18 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-fn transport() -> Arc<TransportConfig> {
+/// QUIC's transport settings; the windows are the endpoint's [`Buffers`]: the bytes a browser may
+/// send ahead of what the link has read (per stream and per connection), and those sent and not
+/// yet acknowledged.
+fn transport(b: &Buffers) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     // The session request, the data stream, and room for a browser's extra; its control stream
     // and two QPACK streams.
     t.max_concurrent_bidi_streams(VarInt::from_u32(4));
     t.max_concurrent_uni_streams(VarInt::from_u32(8));
-    t.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
-    t.receive_window(VarInt::from_u32(CONN_WINDOW));
-    t.send_window(SEND_WINDOW);
+    t.stream_receive_window(VarInt::from_u32(b.stream_window));
+    t.receive_window(VarInt::from_u32(b.conn_window));
+    t.send_window(b.send_window);
     // A session can sit quiet between phases for up to a minute (the prover talks to the
     // server meanwhile): keep-alives hold the path, the idle timeout catches a vanished peer.
     t.max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(30_000))));
@@ -241,7 +238,7 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
-fn server_config(secret: &[u8], epoch: u64) -> io::Result<Arc<ServerConfig>> {
+fn server_config(secret: &[u8], epoch: u64, buffers: &Buffers) -> io::Result<Arc<ServerConfig>> {
     let c = certificate(secret, epoch)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(c.pkcs8));
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
@@ -253,7 +250,7 @@ fn server_config(secret: &[u8], epoch: u64) -> io::Result<Arc<ServerConfig>> {
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
     let mut s = ServerConfig::with_crypto(Arc::new(crypto));
-    s.transport_config(transport());
+    s.transport_config(transport(buffers));
     Ok(Arc::new(s))
 }
 
@@ -313,7 +310,7 @@ fn client_config(hashes: &[[u8; 32]]) -> io::Result<ClientConfig> {
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut c = ClientConfig::new(Arc::new(crypto));
-    c.transport_config(transport());
+    c.transport_config(transport(&Buffers::PROVER));
     Ok(c)
 }
 
@@ -403,6 +400,9 @@ pub struct WtConfig {
     /// listener beside it takes the same ticket).
     pub secret: Vec<u8>,
     pub admission: Admission,
+    /// What each link holds ([`Buffers::PROVER`] at a prover's endpoint, [`Buffers::RELAY`] at a
+    /// relay's).
+    pub buffers: Buffers,
 }
 
 /// A WebTransport endpoint: one UDP socket, any number of browsers.
@@ -426,7 +426,15 @@ impl WtEndpoint {
     pub fn bind_on(cfg: WtConfig, net: Box<dyn Datagrams>) -> io::Result<Self> {
         let ticket = crate::registration::ticket(&cfg.secret);
         let (tx, rx) = mpsc::sync_channel(ACCEPT_QUEUE);
-        let server = Server { secret: cfg.secret.clone(), epoch: u64::MAX, config: None, admission: cfg.admission, accept: tx, path: path(&ticket) };
+        let server = Server {
+            secret: cfg.secret.clone(),
+            epoch: u64::MAX,
+            config: None,
+            admission: cfg.admission,
+            accept: tx,
+            path: path(&ticket),
+            buffers: cfg.buffers,
+        };
         let running = spawn(net, cfg.public, Some(server))?;
         Ok(Self { running, secret: cfg.secret, ticket, accepted: std::sync::Mutex::new(rx) })
     }
@@ -532,6 +540,7 @@ struct Server {
     admission: Admission,
     accept: SyncSender<Accepted>,
     path: String,
+    buffers: Buffers,
 }
 
 impl Server {
@@ -541,7 +550,7 @@ impl Server {
         let e = epoch_at(unix_now());
         if e != self.epoch || self.config.is_none() {
             self.epoch = e;
-            self.config = Some(server_config(&self.secret, e).inspect_err(|_| self.config = None)?);
+            self.config = Some(server_config(&self.secret, e, &self.buffers).inspect_err(|_| self.config = None)?);
         }
         Ok(self.config.clone().expect("built above"))
     }
@@ -745,7 +754,9 @@ impl Conn {
         }
         if let Some(id) = self.data {
             let mut got = Vec::new();
-            let r = read(&mut self.q, id, &mut got, usize::MAX);
+            // A holding pipe takes no more than it has room for; QUIC keeps the rest, and its flow
+            // control stops the peer once the window is spent.
+            let r = read(&mut self.q, id, &mut got, self.pipe.in_room());
             if !self.server && !self.data_ready {
                 self.data_head.extend_from_slice(&got);
                 got.clear();
@@ -809,7 +820,7 @@ impl Conn {
         }
         if let (Hand::Queue(tx), Some(permit)) = (std::mem::replace(&mut self.hand, Hand::Done), permit) {
             let link = PipeLink::new(self.pipe.clone(), Some(permit.clone()));
-            let a = Accepted { link: Box::new(link), permit, peer: self.peer };
+            let a = Accepted { link, permit, peer: self.peer };
             if tx.try_send(a).is_err() {
                 self.close(now, H3_REQUEST_REJECTED, "accept queue full");
             }
@@ -903,7 +914,7 @@ fn read(q: &mut Connection, id: StreamId, out: &mut Vec<u8>, max: usize) -> Read
         if out.len() >= max {
             break Read::More;
         }
-        match chunks.next(usize::MAX) {
+        match chunks.next(max - out.len()) {
             Ok(Some(c)) => out.extend_from_slice(&c.bytes),
             Ok(None) => break Read::Ended,
             Err(quinn_proto::ReadError::Blocked) => break Read::More,
@@ -1039,7 +1050,7 @@ impl Driver {
                 match self.ep.connect(now, config, d.target, &d.target.ip().to_string()) {
                     Ok((ch, q)) => {
                         let w = self.wake.clone();
-                        let pipe = Pipe::new(Box::new(move || w()));
+                        let pipe = Pipe::new(Box::new(move || w()), Buffers::PROVER);
                         self.conns.insert(ch, Conn::new(q, false, None, d.path, pipe, Hand::Dialer(d.reply, d.deadline), d.target));
                     }
                     Err(e) => {
@@ -1090,12 +1101,12 @@ impl Driver {
                 let peer = incoming.remote_address();
                 let Ok(permit) = server.admission.begin(peer.ip(), now) else { return self.ep.ignore(incoming) };
                 let Ok(config) = server.config() else { return self.ep.ignore(incoming) };
-                let (accept, path) = (server.accept.clone(), server.path.clone());
+                let (accept, path, buffers) = (server.accept.clone(), server.path.clone(), server.buffers);
                 self.out.clear();
                 match self.ep.accept(incoming, now, &mut self.out, Some(config)) {
                     Ok((ch, q)) => {
                         let w = self.wake.clone();
-                        let pipe = Pipe::new(Box::new(move || w()));
+                        let pipe = Pipe::new(Box::new(move || w()), buffers);
                         self.conns.insert(ch, Conn::new(q, true, Some(permit), path, pipe, Hand::Queue(accept), peer));
                     }
                     Err(e) => {
@@ -1168,7 +1179,7 @@ mod tests {
         assert_ne!(a.hash(), certificate(b"secret", 1001).unwrap().hash());
         assert_ne!(a.hash(), certificate(b"other", 1000).unwrap().hash());
         // rustls takes the pair (the key matches the certificate).
-        assert!(server_config(b"secret", 1000).is_ok());
+        assert!(server_config(b"secret", 1000, &Buffers::PROVER).is_ok());
         let o = registration_at(b"secret", "198.51.100.7:4434".parse().unwrap(), 1000 * EPOCH_SECS + 5).unwrap();
         assert_eq!(o.ticket, crate::registration::ticket(b"secret"));
         assert_eq!(o.certhashes, [a.hash(), certificate(b"secret", 1001).unwrap().hash()]);

@@ -783,11 +783,11 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
         shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_ANSWER,
         check: 0,
+        engines: rq::ENGINES_ANY,
         prover: [0; 32],
         spki_sha256: SPKI,
         server_name: NAME,
         template: template(),
-        template_bytes: &[],
         url: b"https://api.example.com/v1/price?symbol=DREGG",
         query: &q,
     };
@@ -815,8 +815,8 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     // statement, the records, its release lock and its commit-by slot.
     let d = w.data(&req);
     let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
-    let commit_by = (w.now().0 + pqtlsn_sol_seat::chain::COMMIT_WINDOW_SLOTS).min(at(rq::DEADLINE_SLOT));
-    let e = s.endorsement(w.base, req, at(rq::CREATED_SLOT), w.seat_b, commit_by);
+    let commit_by = (w.now().0 + pqtlsn_sol_seat::chain::commit_window(buf.len())).min(at(rq::DEADLINE_SLOT));
+    let e = s.endorsement(w.base, req, at(rq::CREATED_SLOT), 0, w.seat_b, commit_by);
     let endorsement = e.in_buffer(&b_key().sign(5, &e.digest(&Keccak256), &[5; 20]).unwrap());
     let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + endorsement.len() + buf.len());
     let statement = s.statement_bytes();
@@ -855,7 +855,7 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     let b_seat_token = token_acct(&mut w.svm, &b.pubkey(), 0);
     w.send("settle_request", &[w.ix.settle(req, w.seat_b, w.a_token, w.a_token, b_seat_token)], &n).unwrap();
     w.send("close_buffer", &[w.ix.close_buffer_to(req, w.ix.pdas.buffer(&a.pubkey(), &req), a.pubkey())], &n).unwrap();
-    w.send("close_request", &[w.ix.close_request(a.pubkey(), req, w.a_token, a.pubkey())], &a).unwrap();
+    w.send("close_request", &[w.ix.close_request(a.pubkey(), req, &w.data(&req), w.a_token, a.pubkey()).unwrap()], &a).unwrap();
     w.send("close_seat", &[w.ix.close_seat(b.pubkey(), w.seat_b)], &b).unwrap();
     assert!(w.svm.get_account(&req).is_none_or(|x| x.lamports == 0), "the request is gone");
     // A's own seat says B: still taken, after the evidence's accounts are gone.

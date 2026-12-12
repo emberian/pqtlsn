@@ -100,8 +100,8 @@ fn create_pda(id: &Address, payer: &AccountView, acc: &AccountView, seeds: &[&[u
         return Err(ProgramError::InvalidSeeds);
     }
     let b = [bump];
-    let mut s: [Seed; 4] = [Seed::from(&b[..]), Seed::from(&b[..]), Seed::from(&b[..]), Seed::from(&b[..])];
-    if seeds.len() > 3 {
+    let mut s: [Seed; 5] = [Seed::from(&b[..]), Seed::from(&b[..]), Seed::from(&b[..]), Seed::from(&b[..]), Seed::from(&b[..])];
+    if seeds.len() > 4 {
         return Err(ProgramError::InvalidSeeds);
     }
     for (d, x) in s.iter_mut().zip(seeds) {
@@ -330,8 +330,9 @@ fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     Ok(())
 }
 
-/// Create the seat's reading `["reading", artifact, seat]` from `r` if the seat has none yet; an
-/// existing one (this program's, at that address) is left as it is.
+/// Create the seat's reading `["reading", artifact, seat, prover]` from `r` (`prover` its
+/// submitter) if that seat has none through that prover yet; an existing one (this program's, at
+/// that address) is left as it is.
 #[allow(clippy::too_many_arguments)]
 fn keep_seat_reading(
     id: &Address,
@@ -344,7 +345,7 @@ fn keep_seat_reading(
     slot: u64,
 ) -> ProgramResult {
     use crate::layout::seat_reading as R;
-    let seeds: [&[u8]; 3] = [R::SEED, art.address().as_ref(), &r.seat];
+    let seeds: [&[u8]; 4] = [R::SEED, art.address().as_ref(), &r.seat, &r.submitter];
     if seat_reading.owned_by(id) {
         let (addr, _) = Address::find_program_address(&seeds, id);
         if seat_reading.address() != &addr || seat_reading.data_len() != R::LEN {

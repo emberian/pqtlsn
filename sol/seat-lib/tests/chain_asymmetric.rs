@@ -42,6 +42,7 @@ use pqtlsn_sol_seat::chain::{
     session_context, solana_address, ChainProver, ChainSeat, ChainView, Committer, FakeChain, FakeCommitter, Releaser, Sessions, Submission,
 };
 use pqtlsn_sol_seat::release_key::JortsSeat;
+use pqtlsn_sol_wire::fees::Floors;
 use pqtlsn_sol_wire::policy::SeatKind;
 use std::sync::{Arc, Mutex};
 
@@ -156,8 +157,7 @@ fn defer(
         journal: None,
         address: SEAT,
         owner: OWNER,
-        min_seat_fee,
-        min_seat_fee_checked: 0,
+        fees: Floors { base: min_seat_fee, ..Floors::NONE },
         release_key,
         prover_accounts: None,
         sessions: Sessions::default(),
@@ -615,8 +615,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
                 journal: None,
                 address: SEAT,
                 owner: OWNER,
-                min_seat_fee: 1_000_000,
-                min_seat_fee_checked: 0,
+                fees: Floors { base: 1_000_000, ..Floors::NONE },
                 release_key: release_key.clone(),
                 prover_accounts: None,
                 sessions: Sessions::default(),
@@ -668,7 +667,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     chain.set_seat_fee(ACCT, 1_000_000 - 1);
     let (addr, t) = serve(true, 1);
     let why = refused(connect_prover(ACCT, policy.clone(), std::net::TcpStream::connect(addr).unwrap()));
-    assert_eq!(why, "the request's seat fee is below the least this notary works for");
+    assert_eq!(why, "the request's seat fee is below the least this notary works for, its template's size counted");
     assert!(t.join().unwrap()[0].is_err());
     assert!(chain.pending.lock().unwrap().is_empty(), "nothing committed");
     chain.set_seat_fee(ACCT, 1_000_000);
@@ -688,5 +687,95 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     drop(session);
     let report = t.join().unwrap().remove(0).unwrap();
     assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]));
+    let _ = std::fs::remove_file(&journal);
+}
+
+/// Round 3, the engine axis at the seat: a request that allows only the authenticated engine
+/// ([`pqtlsn_sol_wire::account::request::ENGINES_AUTHENTICATED_ONLY`], a pool request's default)
+/// gets no asymmetric session. The seat refuses its hello with the table's rule, after reading the
+/// request and before anything else: no Jorts leaf, no slot of the request's bound, and nothing
+/// charged to the submitter's key (whose budget here is one session: the same key's authenticated
+/// hello right after is admitted). The control: the same asymmetric hello for a request that allows
+/// either engine is admitted.
+#[test]
+fn an_asymmetric_hello_on_an_authenticated_only_request_is_refused_before_any_work() {
+    use pqtlsn_mpc::remote::{connect_prover_with, serve_notary, NotaryConfig, NotaryLimits, ProverBudget, ProverLedger};
+    use pqtlsn_sol_wire::account::request as rq;
+    let chain = Arc::new(FakeChain::default());
+    let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([6; 32], [7; 20]);
+    register(&chain, key().public_key());
+    chain.set_engines(ACCT, rq::ENGINES_AUTHENTICATED_ONLY);
+    let either = [0xad; 32];
+    chain.register(either, REQUESTER, 1_000, [0; 32]);
+    let journal = fresh_journal("engines");
+    let release_key = Arc::new(JortsSeat::new(key(), Some(&journal)).unwrap());
+    let sessions = Sessions::default();
+    let one = ProverBudget { sessions: 1, failures: 1, window: std::time::Duration::from_secs(600) };
+    let (_, policy) = test_pki();
+    let notary_policy = policy.clone();
+    let notary = Arc::new(NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![SessionEngine::Asymmetric, SessionEngine::Authenticated],
+        identity: Arc::new(seat_link()),
+        limits: NotaryLimits {
+            deferred: Some(Arc::new(ChainSeat {
+                kind: SeatKind::Daemon,
+                view: chain.clone(),
+                poll: std::time::Duration::from_millis(5),
+                releaser: chain.clone(),
+                journal: None,
+                address: SEAT,
+                owner: OWNER,
+                fees: Floors::NONE,
+                release_key: release_key.clone(),
+                prover_accounts: None,
+                sessions: sessions.clone(),
+            })),
+            per_prover: Some((one, Arc::new(ProverLedger::default()))),
+            ..NotaryLimits::default()
+        },
+    });
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = {
+        let notary = notary.clone();
+        std::thread::spawn(move || (0..3).map(|_| serve_notary(listener.accept().unwrap().0, &notary, |_| {})).collect::<Vec<_>>())
+    };
+    let hello = |engine: SessionEngine, request: [u8; 32], seed: [u8; 32]| {
+        let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana_address(&seed) });
+        let prover = ChainProver { view: chain.clone(), committer, submitter: seed, request, seat: SEAT };
+        let mut cfg = asymmetric(NamedGroup::MlKem1024);
+        cfg.engine = engine;
+        cfg.release = pqtlsn_wire::table::Release::Deferred;
+        cfg.context = prover.context();
+        connect_prover_with(
+            cfg,
+            policy.clone(),
+            std::net::TcpStream::connect(addr).unwrap(),
+            pqtlsn_crypto::mldsa::SigningKey::from_seed(&[9; 32]),
+            Some(Arc::new(prover)),
+            pqtlsn_mpc::remote::SeatKey::Keccak256(pqtlsn_sol_seat::chain::link_key_hash(&seat_link().public_key())),
+        )
+    };
+    let rule = pqtlsn_sol_wire::policy::Rule::EngineNotAllowed;
+    match hello(SessionEngine::Asymmetric, ACCT, SUBMITTER_SEED) {
+        Err(MpcError::Refused(why)) => assert_eq!(why, rule.why()),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("an asymmetric session admitted for an authenticated-only request"),
+    }
+    assert_eq!(release_key.remaining(), 1024, "no leaf");
+    assert_eq!(leaves_spent(&journal), 0);
+    assert_eq!(sessions.running(&ACCT), 0, "no slot of the request's bound");
+    assert!(chain.pending.lock().unwrap().is_empty());
+    // The same submitter's authenticated hello: admitted, so the refusal took nothing of its
+    // budget of one session.
+    let admitted = hello(SessionEngine::Authenticated, ACCT, SUBMITTER_SEED).expect("the key's one session is still there");
+    assert_eq!(sessions.running(&ACCT), 1);
+    drop(admitted);
+    // The control: an asymmetric hello for a request of either engine (another submitter, so
+    // another budget).
+    drop(hello(SessionEngine::Asymmetric, either, [0x5c; 32]).expect("either engine: admitted"));
+    let ends = served.join().unwrap();
+    assert_eq!(ends[0].as_ref().err(), Some(&MpcError::Refused(rule.why())), "the seat's own end says why");
     let _ = std::fs::remove_file(&journal);
 }

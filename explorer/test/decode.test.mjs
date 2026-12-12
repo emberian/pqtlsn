@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Layouts, unhex, hex, ascii, cat, b58encode, b64encode, le, decodeTemplate, combination } from "../codec.js";
-import { solContext, contextCheck, silentEvents, gather, openFromLedger } from "../history.js";
+import { solContext, contextCheck, silentEvents, gather, openFromLedger, reopenedAttempts, templateFromLedger } from "../history.js";
 import { keccak256 } from "../crypto.js";
 import { verify, endorsementDigest } from "../jorts.js";
 import { releaseEnd } from "../words.js";
@@ -29,7 +29,7 @@ test("a seat decodes by its magic and the generated offsets", () => {
   assert.equal(s.LINK_KEY.length, 32, "the current layout carries the link key's hash");
 });
 
-test("a request decodes: head, queries, result rows, template, policy", () => {
+test("a request decodes: head, queries, result rows, listed and struck seats, attempt, policy", () => {
   const d = unhex(F.request.data);
   assert.equal(L.kind(d).kind, "request");
   const r = L.request(d);
@@ -45,7 +45,10 @@ test("a request decodes: head, queries, result rows, template, policy", () => {
   assert.ok(r.queries[0].requireDate);
   assert.equal(ascii(r.results[0].value), F.request.value0);
   assert.equal(r.results[1].code, F.request.code1);
-  assert.equal(hex(r.template), F.request.template);
+  assert.equal(r.head.ENGINES, F.request.ENGINES, "the engines the request accepts");
+  assert.equal(r.head.ATTEMPT, F.request.ATTEMPT, "the attempt");
+  assert.deepEqual(r.struck.map(hex), F.request.seats.filter((_, k) => (F.request.STRUCK >> k) & 1), "the struck seats are the listed ones STRUCK's bits name");
+  assert.ok(r.struck.length > 0 && r.struck.length < r.seats.length, "the fixture strikes some listed seats, not all");
   assert.equal(r.head.N_SEATS, F.request.N_SEATS);
   assert.deepEqual(r.seats.map(hex), F.request.seats, "the listed seats, past the first slot");
   assert.equal(hex(r.head.SEAT), F.request.SEAT);
@@ -54,17 +57,32 @@ test("a request decodes: head, queries, result rows, template, policy", () => {
   assert.equal(String(releaseEnd(r.head.COMMIT_BY, L.L)), F.request.release_end, "the release end is request::release_end of COMMIT_BY");
 });
 
+test("a pool request's template is read from its template buffer, and only from one that names the request and hashes to its digest", () => {
+  const d = unhex(F.request.data), buf = unhex(F.template_buffer.data), at = unhex(F.template_buffer.request);
+  assert.equal(hex(L.requestTemplate(at, d, buf)), F.template_buffer.template);
+  const other = Uint8Array.from(at);
+  other[0] ^= 1;
+  assert.equal(L.requestTemplate(other, d, buf), null, "a buffer whose head names another request");
+  const byte = Uint8Array.from(buf);
+  byte[byte.length - 1] ^= 1;
+  assert.equal(L.requestTemplate(at, d, byte), null, "a template that does not hash to the request's digest");
+  assert.equal(L.requestTemplate(at, d, cat(buf, Uint8Array.of(0))), null, "a buffer longer than the head and TEMPLATE_LEN");
+  assert.equal(L.requestTemplate(at, d, null), null, "no buffer");
+});
+
 test("a request's policy is found in the table of combinations by its bytes, supported or refused with the rule's message", () => {
   const C = read("../combos.json");
   // Every row has its own key, and every refusal names a rule the table has.
   assert.equal(new Set(C.policies.map((p) => p.key)).size, C.policies.length);
   for (const p of C.policies) assert.ok(p.refused ? C.rules.some((r) => r.name === p.refused) : p.engines.length && p.seats.length, p.key);
-  // The fixture account: a pool request paid on a match.
+  // The fixture account: a pool request paid on a match, accepting the authenticated engine only.
   const r = L.request(unhex(F.request.data));
   const row = combination(C, r.head);
   assert.ok(row && !row.refused, JSON.stringify(row));
-  assert.deepEqual([row.mode, row.shape, row.check, row.prover_pay], ["pool", "joint", "off", "on-match"]);
-  assert.deepEqual(row.engines, ["authenticated", "asymmetric"]);
+  assert.deepEqual([row.mode, row.shape, row.check, row.prover_pay, row.allows, row.default], ["pool", "joint", "off", "on-match", "authenticated-only", true]);
+  assert.deepEqual(row.engines, ["authenticated"], "an authenticated-only request is served under that engine alone");
+  const any = combination(C, { ...r.head, ENGINES: L.L.request_consts.ENGINES_ANY ?? 0 });
+  assert.deepEqual([any.allows, any.default, any.engines], ["any", false, ["authenticated", "asymmetric"]], "the same policy accepting any engine: not the pool default");
   // A pool request with a tail: refused, with the message the program's refusal has in the table.
   const pool = L.request(unhex(F.request.data)).head;
   const tail = combination(C, { ...pool, MODE: L.L.modes.POOL, REQUEST_SHAPE: 2, CHECK: 0, PROVER_PAY: 0 });
@@ -92,7 +110,8 @@ test("CreateRequest data decodes through its variable-length fields", () => {
   assert.equal(String(c.deadline_slot), F.create_request.deadline_slot);
   assert.equal(c.prover_pay, F.create_request.prover_pay);
   assert.equal(ascii(c.server_name), F.create_request.name);
-  assert.equal(hex(c.template_bytes), F.create_request.template);
+  assert.equal(c.engines, F.create_request.engines, "the engines byte");
+  assert.equal(hex(c.template), hex(keccak256(new TextEncoder().encode("pqtlsn/request-template"), unhex(F.create_request.template))), "the template's digest; its bytes are in the template buffer");
   assert.equal(ascii(c.url), F.create_request.url);
   assert.equal(c.queries.length, F.create_request.queries);
 });
@@ -179,7 +198,7 @@ test("masked xor pad opens the secret and pad commitments, the token opens the l
   assert.equal(releaseChecks({ ...args, token: unhex(R.lock) }).lockOk, false, "the lock itself is not its own token");
   // The endorsement, field by field as the program rebuilds it at Commit.
   const parts = {
-    program_id: unhex(R.program), request: unhex(R.request), instance: BigInt(R.instance), seat: unhex(R.seat),
+    program_id: unhex(R.program), request: unhex(R.request), instance: BigInt(R.instance), attempt: Number(R.attempt), seat: unhex(R.seat),
     statement_digest: unhex(F.statement.digest), resp_commit: unhex(R.resp_commit), lock: unhex(R.lock), commit_by: BigInt(R.commit_by),
   };
   assert.equal(R.resp_commit, hex(keccak256(records)), "R is the Keccak-256 of the records");
@@ -189,6 +208,7 @@ test("masked xor pad opens the secret and pad commitments, the token opens the l
   for (const k of Object.keys(parts)) {
     let other;
     if (typeof parts[k] === "bigint") other = parts[k] + 1n;
+    else if (typeof parts[k] === "number") other = parts[k] + 1;
     else { other = Uint8Array.from(parts[k]); other[0] ^= 1; }
     assert.equal(verify(unhex(R.pk), endorsementDigest(L.L, { ...parts, [k]: other }), unhex(R.sig)), null, `an endorsement read with another ${k}`);
   }
@@ -208,8 +228,13 @@ test("masked xor pad opens the secret and pad commitments, the token opens the l
 test("account roles come from the tags' doc comments", () => {
   assert.deepEqual(L.roles("COMMIT", ["a", "b", "c", "d"]), { submitter: "a", request: "b", seat: "c", buffer: "d" });
   assert.equal(L.roles("RELEASE", ["p", "r", "s"]).seat, "s");
-  const create = ["payer", "requester", "request", "escrow", "requester_token", "mint", "token", "system", "builder", "seat0", "seat1"];
-  assert.deepEqual(L.listedSeats(create), ["seat0", "seat1"], "CreateRequest's seats are its trailing accounts");
+  const self = ["payer", "requester", "request", "escrow", "requester_token", "mint", "token", "system", "builder", "seat0", "seat1"];
+  const pool = [...self.slice(0, 9), "template", "seat0", "seat1"];
+  const M = L.L.modes;
+  assert.deepEqual(L.listedSeats(pool, { mode: M.POOL }), ["seat0", "seat1"], "a pool request's seats are its trailing accounts, after its template buffer");
+  assert.deepEqual(L.listedSeats(self, { mode: M.SELF }), ["seat0", "seat1"], "a self request has no template buffer before them");
+  assert.equal(L.roles("CREATE_REQUEST", pool, { mode: M.POOL }).template, "template");
+  assert.equal(L.roles("CREATE_REQUEST", self, { mode: M.SELF }).template, undefined, "a self request's first seat is not read as a template buffer");
 });
 
 const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
@@ -287,6 +312,63 @@ test("an address created again is read as its latest instance, whose creation sl
   assert.equal(openFromLedger(g, L, { program: "x", request: req }).stage, "uncommitted");
 });
 
+test("each Reopen ends an attempt: its Commit, its seat's endorsement checked for that attempt, and the seat it struck, once each", () => {
+  const S = F.statement, R = F.release, b58 = (x) => b58encode(unhex(x));
+  const [submitter, request, seat, buffer, other] = [b58(S.submitter), b58(S.request), b58(S.seat), b58encode(new Uint8Array(32).fill(0xbb)), b58encode(new Uint8Array(32).fill(0xcc))];
+  const atRecords = L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD;
+  const ix = (accounts, data) => ({ accounts, d: L.ixData(data) });
+  const tag = new TextEncoder().encode(L.L.silent_event.tag);
+  const silentLog = (s) => `Program data: ${[tag, unhex(S.request), unhex(s)].map(b64encode).join(" ")}`;
+  const write = (off, bytes) => ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(off, 4), bytes));
+  const commit = ix([submitter, request, seat, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), keccak256(unhex(R.records))));
+  const reopen = ix([request, seat, submitter, seat, seat], Uint8Array.of(L.L.tags.REOPEN));
+  const closeBuf = ix([request, buffer, submitter], Uint8Array.of(L.L.tags.CLOSE_BUFFER));
+  const created = Number(R.instance), n = Number(R.attempt);
+  // Attempts 0 .. n-1 each committed this seat's endorsement of attempt n and were reopened, the
+  // seat logged silent at every second one; attempt n is open.
+  const events = [{ slot: created, ixs: [ix([submitter, submitter, request], unhex(F.create_request.data))] }];
+  for (let a = 0; a < n; a++) {
+    events.push({ slot: created + 10 * a + 1, ixs: [write(0, unhex(R.in_buffer)), write(atRecords, unhex(R.records)), commit] });
+    events.push({ slot: created + 10 * a + 5, ixs: [reopen], logs: a % 2 ? [] : [silentLog(R.seat), silentLog(hex(new Uint8Array(32).fill(7)))] });
+    events.push({ slot: created + 10 * a + 6, ixs: [closeBuf] });
+  }
+  events.push({ slot: created + 10 * n + 1, ixs: [ix([other, request, other, other], Uint8Array.of(L.L.tags.OPEN))] });
+  const g = gather(events, request);
+  assert.equal(g.reopened.length, n);
+  assert.equal(g.commit, null, "the open attempt has no Commit");
+  assert.equal(g.attempt, n);
+  const seats = { [seat]: { pk: unhex(R.pk), epoch: 0, genesis: b58(S.genesis) } };
+  const at = reopenedAttempts(g, L, { program: b58(S.program), request, seats });
+  assert.deepEqual(at.map((a) => a.attempt), [...Array(n).keys()]);
+  // The endorsement signs attempt n: under every earlier attempt's number it does not verify.
+  for (const a of at) assert.equal(a.jorts.ok, false, `attempt ${a.attempt}`);
+  for (const a of at) assert.equal(String(a.reopenSlot), String(created + 10 * a.attempt + 5));
+  // Only the log naming this request and its serving seat strikes, and only where it was logged.
+  assert.deepEqual(at.map((a) => a.struck.includes(seat)), at.map((a) => a.attempt % 2 === 0));
+  // Its buffer is rebuilt from the Writes after the close before it: each attempt's own.
+  for (const a of at) assert.equal(hex(a.buffer.records), R.records);
+  assert.equal(openFromLedger(g, L, { program: b58(S.program), request }).stage, "uncommitted");
+});
+
+test("a pool request's template is rebuilt from the Writes into the template buffer its CreateRequest names, before it", () => {
+  const req = "req", tbuf = "tbuf", rbuf = "rbuf";
+  const T = unhex(F.template_buffer.template);
+  const w = (n, buffer, offset, bytes) => ({ slot: n, ixs: [{ accounts: ["requester", req, buffer], d: { name: "WRITE", offset, bytes: Uint8Array.from(bytes) } }] });
+  const create = (n) => ({ slot: n, ixs: [{ accounts: ["payer", "requester", req, "esc", "tok", "mint", "tp", "sys", "bld", tbuf, "seat0"], d: { name: "CREATE_REQUEST", mode: L.L.modes.POOL } }] });
+  const half = Math.floor(T.length / 2);
+  const events = [w(1, tbuf, 0, [9, 9, 9]), create(2), { slot: 3, ixs: [{ accounts: [req], d: { name: "SETTLE" } }] }, { slot: 4, ixs: [{ accounts: ["requester", req], d: { name: "CLOSE_REQUEST" } }] },
+    w(5, tbuf, half, T.subarray(half)), w(6, rbuf, 0, [1, 2, 3]), w(7, tbuf, 0, T.subarray(0, half)), create(8), w(9, tbuf, 0, [7])];
+  const g = gather(events, req);
+  const t = templateFromLedger(g, L);
+  assert.equal(t.buffer, tbuf);
+  assert.equal(hex(t.bytes), F.template_buffer.template, "the second instance's two Writes, not the first's, the response buffer's or one after its CreateRequest");
+  assert.equal(t.writes, 2);
+  const self = gather([{ slot: 1, ixs: [{ accounts: ["payer", "requester", req, "esc", "tok", "mint", "tp", "sys", "bld", "seat0"], d: { name: "CREATE_REQUEST", mode: L.L.modes.SELF } }] }], req);
+  assert.equal(templateFromLedger(self, L), null, "a self request has no template buffer");
+  assert.deepEqual(L.listedSeats(self.create.accounts, self.create.d), ["seat0"], "and its seats begin where a pool request's template buffer is");
+  assert.deepEqual(L.listedSeats(g.create.accounts, g.create.d), ["seat0"]);
+});
+
 test("a silence is read from a Settle's logs only as the program logs it: its tag, the request, the seat", () => {
   const tag = new TextEncoder().encode(L.L.silent_event.tag);
   const [req, seat] = [new Uint8Array(32).fill(4), new Uint8Array(32).fill(5)];
@@ -303,8 +385,11 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
   const records = unhex(R.records), atRecords = L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD;
   const ix = (accounts, data) => ({ accounts, d: L.ixData(data) });
   const create = ix([submitter, submitter, request, seat, seat, seat, seat, seat, seat, seat], unhex(F.create_request.data));
-  const ledger = (endorsement, { commitR = keccak256(records), token = unhex(R.token), created = Number(R.instance) } = {}) => [
+  // The request's earlier attempts: a Reopen each, so the Commit below is of attempt R.attempt.
+  const reopen = ix([request, seat, submitter, seat, seat], Uint8Array.of(L.L.tags.REOPEN));
+  const ledger = (endorsement, { commitR = keccak256(records), token = unhex(R.token), created = Number(R.instance), reopens = Number(R.attempt) } = {}) => [
     { slot: created, ixs: [create] },
+    ...Array.from({ length: reopens }, (_, i) => ({ slot: created + 0.5, ixs: [reopen] })),
     { slot: created + 1, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(0, 4), endorsement))] },
     { slot: created + 2, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(atRecords, 4), records))] },
     { slot: created + 3, ixs: [ix([submitter, request, seat, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), commitR))] },
@@ -321,6 +406,7 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
   assert.ok(o.checks.lockOk && o.checks.rOk && o.checks.padOk && o.checks.satsOk);
   assert.equal(o.servingSeat, seat);
   assert.equal(String(o.instance), R.instance);
+  assert.equal(String(o.attempt), String(R.attempt), "the attempt is the number of Reopens before the Commit");
   assert.equal(String(o.commitBy), R.commit_by);
   assert.equal(String(o.releaseEnd), R.release_end);
   const others = (x) => [x.checks.lockOk, x.checks.rOk, x.checks.padOk, x.checks.satsOk, x.context.ok];
@@ -340,6 +426,9 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
   const o6 = open(ledger(good, { created: Number(R.instance) + 1 }));
   assert.equal(o6.jorts.ok, false, "another instance of the request at its address");
   assert.deepEqual(others(o6), [true, true, true, true, true]);
+  const o7 = open(ledger(good, { reopens: Number(R.attempt) - 1 }));
+  assert.equal(o7.jorts.ok, false, "another attempt of the request: one Reopen fewer");
+  assert.deepEqual(others(o7), [true, true, true, true, true]);
   const o3 = open(ledger(good, { commitR: new Uint8Array(32) }));
   assert.equal(o3.checks.rOk, false, "records that are not the committed R");
   assert.equal(o3.jorts.ok, false, "and not the R the seat endorsed");
@@ -350,7 +439,7 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
   assert.equal(o4.checks.lockOk, false, "a token that does not open the lock");
   assert.equal(o4.jorts.ok, true);
   assert.equal(o4.checks.satsOk, true);
-  assert.equal(open(ledger(good).slice(0, 4)).stage, "unreleased");
+  assert.equal(open(ledger(good).slice(0, -1)).stage, "unreleased");
   // Without its CreateRequest (and no account), the instance is unknown: the signature is not checked.
   assert.equal(open(ledger(good).slice(1)).jorts, null);
 });

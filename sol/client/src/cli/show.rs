@@ -166,15 +166,50 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
     let mode = if d[rq::MODE] == rq::MODE_SELF { "self-proving" } else { "pool" };
     let listed: Vec<Address> = rq::seats(d).map(<[Address]>::to_vec).unwrap_or_default();
     let serving = arr32(d, rq::SEAT);
-    let seats: Vec<String> = listed.iter().map(|s| seat_label(ctx, s)).collect();
+    let seats: Vec<String> =
+        listed.iter().map(|s| if rq::struck(d, s) { format!("{} (struck)", seat_label(ctx, s)) } else { seat_label(ctx, s) }).collect();
     let served = if serving == [0; 32] { String::new() } else { format!("   served by {}", seat_label(ctx, &serving)) };
     out.line(format!("  seats   {}   {mode}{served}", seats.join(" or ")));
     out.set("seats", listed.iter().map(b58).collect::<Vec<_>>());
+    out.set("struck", listed.iter().filter(|s| rq::struck(d, s)).map(b58).collect::<Vec<_>>());
     if serving != [0; 32] {
         out.set("seat", b58(&serving));
     }
-    out.set("requester", b58(&arr32(d, rq::REQUESTER)));
+    // The engines the request allows, and what a missing release then means.
+    let attempt = u32_at(d, rq::ATTEMPT);
+    let engines = if d[rq::ENGINES] == rq::ENGINES_AUTHENTICATED_ONLY {
+        out.line(format!(
+            "  engines authenticated only: a commitment its seat does not release by the release end is the seat's silence; before the deadline the request reopens and that seat is struck from it   attempt {attempt}"
+        ));
+        "authenticated-only"
+    } else {
+        out.line(format!(
+            "  engines any: under the asymmetric engine a missing release is the seat's or the prover's, and reopening strikes nobody   attempt {attempt}"
+        ));
+        "any"
+    };
+    out.set("engines", engines);
+    out.set("attempt", attempt);
+    let requester = arr32(d, rq::REQUESTER);
+    out.set("requester", b58(&requester));
     out.set("mode", mode);
+    // A pool request's template is in its template buffer, which a prover reads and sends.
+    if d[rq::MODE] == rq::MODE_POOL {
+        let buffer = ctx.ix()?.pdas.template(&requester, address);
+        let data = ctx.chain.account(&buffer)?.filter(|a| a.owner == ctx.base()).map(|a| a.data);
+        match data.as_deref().and_then(|b| rq::request_template(&pqtlsn_crypto::keccak::Keccak256, address, d, b)) {
+            Some(t) => {
+                let line = pqtlsn_tls::request::decode_template(t)
+                    .ok()
+                    .and_then(|(text, _)| text.split(|b| *b == b'\r').next().map(|l| String::from_utf8_lossy(l).into_owned()))
+                    .unwrap_or_default();
+                out.line(format!("  sends   {line:?} ({} B template in {})", t.len(), b58(&buffer)));
+                out.set("template_len", t.len());
+            }
+            None => out.line(format!("  sends   (its template buffer {} holds no template that checks)", b58(&buffer))),
+        }
+        out.set("template_buffer", b58(&buffer));
+    }
     let submitter = arr32(d, rq::SUBMITTER);
     if submitter != [0; 32] {
         out.line(format!("  prover  {}", b58(&submitter)));

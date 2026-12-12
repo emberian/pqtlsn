@@ -120,6 +120,12 @@ export function legacyMessage(feePayer, ixs, blockhash) {
   return { message, signers: metas.slice(0, nSigners).map((m) => m.key) };
 }
 
+/** Whether `ixs`, `feePayer` paying, fit one legacy transaction (`TX_MAX` bytes with its signatures). */
+export function fitsLegacy(feePayer, ixs) {
+  const { message, signers } = legacyMessage(feePayer, ixs, new Uint8Array(32));
+  return transaction(message, signers.map(() => new Uint8Array(64))).length <= TX_MAX;
+}
+
 /** A transaction of `message` with `sigs` (64 bytes each, zero where not yet signed). */
 export function transaction(message, sigs) {
   return cat(Uint8Array.from(compact(sigs.length)), ...sigs, message);

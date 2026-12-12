@@ -17,6 +17,7 @@ pub mod init;
 pub mod local;
 pub mod lockfile;
 pub mod prover;
+pub mod relay;
 pub mod request;
 pub mod seat;
 pub mod sentry;
@@ -62,6 +63,9 @@ pub enum Cmd {
     /// Answer other people's requests for their fees.
     #[command(subcommand)]
     Prover(prover::Cmd),
+    /// A relay for provers without a public address, for anyone: it admits a prover that proves
+    /// its key may commit an OPEN request (or, with `--provers`, the provers a file lists).
+    Relay(relay::Args),
     /// Two-sided bets settled by a web value.
     #[command(subcommand)]
     Escrow(escrow::Cmd),
@@ -94,6 +98,7 @@ pub fn main() -> ExitCode {
         Cmd::Request(c) => request::run(&g, c, &mut out),
         Cmd::Seat(c) => seat::run(&g, c, &mut out),
         Cmd::Prover(c) => prover::run(&g, c, &mut out),
+        Cmd::Relay(a) => relay::run(&g, a, &mut out),
         Cmd::Escrow(c) => escrow::run(&g, c, &mut out),
         Cmd::Feeds(c) => feeds::run(&g, c, &mut out),
         Cmd::Lockfile(c) => lockfile::run(&g, c, &mut out),

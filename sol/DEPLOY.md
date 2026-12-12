@@ -157,11 +157,9 @@ a byte; a local `solana-test-validator` charges 5,080):
   rent (432,600 lamports; magic and owner, `seat::CLOSED_LEN`) kept at the seat's address
   for good, so that the address never names another seat; seat fees are paid at settlement straight to a
   token account of the owner, so a seat holds no vault;
-- a request's template bytes add their rent to the request's. The program stores up to 4,096 (`MAX_TEMPLATE`),
-  which a program creating the request by CPI can pass; a client sending `CreateRequest` itself is bound by the
-  one v1 transaction that carries it: 3,269 bytes with a one-byte server name and URL and one query, less with
-  more of either (`pqtlsn-sol request create` computes the room for its request and says so before signing,
-  `pqtlsn_sol_client::template_room`; review M2);
+- a pool request's template buffer (its template plus a 32-byte head, up to 16,423 bytes for a one-record
+  template, `MAX_TEMPLATE`): written by its requester before `CreateRequest` (`Write`, about one legacy
+  transaction a kilobyte), its rent refunded to the request's payer by `CloseRequest`; a self request has none;
 - a response buffer (the response's records plus 32 bytes; 16,897 B, 0.0438 SOL on mainnet, for a 16.5 kB response):
   fronted by the prover at `Commit`, returned to it by `CloseBuffer` (anyone, after settlement).
 
@@ -365,8 +363,9 @@ untried.
 | TCB info record (per FMSPC) | 3,395 | 0.009071725 | the same |
 | QE identity record | 430 | 0.001436850 | the same |
 | collateral buffer (the largest document) | 10,240 | 0.026697600 | its poster, while a document is posted |
-| request, one query, no template bytes | 2,160 | 0.005891600 | `CreateRequest`'s payer; back at `CloseRequest` |
-| request, eight queries, 4,096 template bytes | 12,160 | 0.031641600 | the same |
+| request, one query | 2,168 | 0.005912200 | `CreateRequest`'s payer; back at `CloseRequest` |
+| request, eight queries | 8,072 | 0.021115000 | the same |
+| template buffer, a 16,391-byte template (the most) | 16,423 | 0.042618825 | the requester; back to the request's payer at `CloseRequest` |
 | request escrow (a Token-2022 account) | 165 | 0.000754475 | the same |
 | response buffer for a 16.5 kB response | 16,897 | 0.043839375 | the prover; back at `CloseBuffer` |
 | the builders' associated token account | 170 | 0.000767350 | once, by whoever creates it |

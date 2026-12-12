@@ -44,7 +44,7 @@ pub mod tail {
     pub const fn results(n: usize) -> usize {
         readers(n) + 2 * n * EXT
     }
-    /// Where the template's bytes begin: the tail's length.
+    /// The request account's length: its head and this tail.
     #[must_use]
     pub const fn len(n: usize) -> usize {
         results(n) + (n - 1) * rq::RESULT_ROW_LEN

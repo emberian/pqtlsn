@@ -4,8 +4,9 @@
 //!
 //! An endorsement is signed only for a statement the signer's own policy admits (the server list
 //! and one statement per session, shared with its statement signatures), and only once the
-//! signer's own view of the chain shows the request open to that session: this instance of it,
-//! before its deadline, listing the seat the endorsement names, which holds this key, letting the
+//! signer's own view of the chain shows the request open to that session: this instance and
+//! attempt of it, before its deadline, listing the seat the endorsement names unstruck, which
+//! holds this key, letting the
 //! submitter commit, under the statement's context, with a commit-by slot ahead of its finalized
 //! slot, at most the deadline and inside this key's life by a whole release window (sol-review
 //! F8f: what the seat signs rests on this process, not only on the serving one). Each signature
@@ -65,8 +66,8 @@ impl JortsExtension {
             return Err(MpcError::Refused("the endorsement names another program"));
         }
         let reg = crate::chain::check_registered(&*self.chain, &e.request, &e.seat, &submitter).map_err(|n| MpcError::Refused(n.refusal()))?;
-        if reg.instance != e.instance {
-            return Err(MpcError::Refused("the endorsement names another instance of the request"));
+        if (reg.instance, reg.attempt) != (e.instance, e.attempt) {
+            return Err(MpcError::Refused("the endorsement names another instance or attempt of the request"));
         }
         if !crate::chain::lands_before(self.chain.slot()?, 0, e.commit_by) || e.commit_by > reg.deadline_slot {
             return Err(MpcError::Refused("the endorsement's commit-by slot leaves no slot for a commitment, or is past the deadline"));
@@ -227,11 +228,12 @@ mod tests {
             program_id: [0x50; 32],
             request: [0; 32],
             instance: 10,
+            attempt: 0,
             seat: SEAT,
             statement_digest,
             resp_commit: [0x44; 32],
             lock: [0x33; 32],
-            commit_by: 10 + crate::chain::COMMIT_WINDOW_SLOTS,
+            commit_by: 10 + crate::chain::commit_window(22),
         }
     }
 
@@ -300,6 +302,7 @@ mod tests {
         assert!(set(&|c| c.set_self_mode([0; 32])).is_err(), "self mode, the submitter is not the requester");
         assert!(set(&|c| c.add_seat(SEAT, [0xa0; 32], [7; 40], b"link")).is_err(), "the seat holds another key");
         assert!(set(&|c| c.set_state([0; 32], request::COMMITTED)).is_err(), "committed already");
+        assert!(set(&|c| c.accounts.lock().unwrap().get_mut(&[0; 32]).unwrap()[request::STRUCK] = 1).is_err(), "the seat is struck");
         *chain.slot.lock().unwrap() = 1_000;
         assert!(key.endorse(&m1, &SUBMITTER, &e).is_err(), "past the deadline");
         *chain.slot.lock().unwrap() = 10;
@@ -307,6 +310,7 @@ mod tests {
         // commit-by slot past the deadline or already behind the cluster, a key that expires
         // inside the release window.
         assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { instance: 9, ..e }).is_err(), "another instance");
+        assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { attempt: 1, ..e }).is_err(), "another attempt");
         assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { commit_by: 1_001, ..e }).is_err(), "commit-by past the deadline");
         assert!(key.endorse(&m1, &SUBMITTER, &Endorsement { commit_by: 10 + crate::chain::FINALITY_SLOTS, ..e }).is_err(), "no slot left");
         let expiry = pqtlsn_sol_wire::account::seat::EXPIRY;

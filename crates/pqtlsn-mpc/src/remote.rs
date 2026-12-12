@@ -864,8 +864,11 @@ fn renew_party(sp: &mut SessionParty) {
     // The new session validates the server at this party's clock now, not at the time the pair
     // was set up (and signs only at a time the chain is valid: `SessionParty::own_statement`).
     policy.now_unix = crate::quorum::unix_now();
-    // The old session state (key shares, pads, records) is dropped, and wiped, here.
+    // The old session state (key shares, pads, records) is dropped, and wiped, here; the
+    // connection's place in the daemon's admission is the next session's.
+    let place = sp.place.take();
     *sp = SessionParty::new(party, cfg, identity, roster, policy);
+    sp.place = place;
 }
 
 impl Session {
@@ -1176,7 +1179,7 @@ pub const MAX_PUZZLE_BITS: u8 = 24;
 impl Default for NotaryLimits {
     fn default() -> Self {
         Self {
-            max_request_len: (1 << 14) - 1,
+            max_request_len: pqtlsn_wire::records::MAX_REQUEST_RECORD,
             max_response_len: crate::session::MAX_RESPONSE_LEN,
             allow_unsealed: false,
             provers: None,
@@ -1444,7 +1447,7 @@ fn serve_notary_on(
         Ok(None) => (None, None),
         Err(verdict) => {
             refuse(&mut stream, verdict);
-            return Err(MpcError::Refused(refusal_reason(verdict)));
+            return Err(MpcError::Refused(refusal_reason_with(verdict, notary.limits.deferred.as_ref().map_or(&[], |d| d.verdicts()))));
         }
     };
     // A prepared session's place among the unbound, until it is bound or ends.
@@ -1471,7 +1474,7 @@ fn serve_notary_on(
             }
         },
     };
-    let _admitted = match admission {
+    let admitted = match admission {
         None => None,
         Some(a) => match a.admit(crate::daemon::session_memory(&cfg)) {
             Ok(a) => Some(a),
@@ -1497,6 +1500,9 @@ fn serve_notary_on(
     if let Some(hold) = hold {
         sp.set_hold(hold);
     }
+    // The session's place in the daemon's admission: given back once a deferred session endorsed
+    // (`SessionParty::endorsed`), else when the session ends.
+    sp.place = admitted;
     let upstream = notary.limits.hold_connection.as_ref().map(|u| u.address(&server_name));
     let mut relay = |sp: &mut SessionParty| open_relay(sp, upstream.as_deref(), addresses);
     // The bind of a prepared session: on the bound configuration, every check this hello runs
@@ -1539,7 +1545,7 @@ fn serve_notary_on(
             }
             Err(verdict) => {
                 let _ = sp.party.net.send(0, verdict.to_vec());
-                Err(MpcError::Refused(refusal_reason(verdict)))
+                Err(MpcError::Refused(refusal_reason_with(verdict, notary.limits.deferred.as_ref().map_or(&[], |d| d.verdicts()))))
             }
         }
     };

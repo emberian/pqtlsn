@@ -93,8 +93,12 @@ pub struct Args {
     #[arg(long)]
     pub direct_bind: Option<SocketAddr>,
     /// The address the tab reaches, if not the bound one.
-    #[arg(long, requires = "direct_bind")]
+    #[arg(long, requires = "direct_bind", conflicts_with = "direct_map_ports")]
     pub direct_public: Option<SocketAddr>,
+    /// Behind a home router: map `--direct-bind`'s port on the router (PCP, NAT-PMP or UPnP-IGD)
+    /// while a job waits for its tab, so the registration names the router's public address.
+    #[arg(long, requires = "direct_bind")]
+    pub direct_map_ports: bool,
 }
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -340,6 +344,8 @@ impl Bridge {
                     pairing: None,
                     fragment_out: Some(dir.join("fragment")),
                     wait: SEAT_WAIT,
+                    // The session's own (`answer::session`).
+                    vouch: None,
                 })
             }
             Way::Direct => Reach::Direct(pqtlsn_cli::links::DirectArgs {
@@ -349,6 +355,7 @@ impl Bridge {
                 wait: SEAT_WAIT,
                 secret_file: None,
                 wss: None,
+                portmap: self.args.direct_map_ports.then(pqtlsn_transport::portmap::Gateway::discover),
             }),
         })
     }
@@ -693,7 +700,8 @@ mod tests {
                 mode: policy::Mode::SelfProving,
                 shape: policy::Shape::Joint,
                 check: policy::Check::Off,
-                prover_pay: policy::ProverPay::OnAnswer
+                prover_pay: policy::ProverPay::OnAnswer,
+                engines: policy::Engines::Any,
             }
         );
         assert_eq!(policy::request(&asked), Ok(()));

@@ -28,6 +28,16 @@
 //! A *source* is an IPv4 address or an IPv6 /64 (one subscriber's usual allocation); an
 //! IPv4-mapped IPv6 address counts as its IPv4 address. A slot is released when the last clone of
 //! its permit is dropped, which every transport does when its link closes.
+//!
+//! **Behind a proxy.** A listener behind a proxy on its own host (`crate::wss`, `Tls::Proxy`) sees
+//! every connection come from the proxy, so the TCP peer names no source. Such a connection takes
+//! an *unattributed* permit at accept ([`Admission::begin_unattributed`]), which counts against
+//! [`Bounds::max_handshaking`] and the handshake deadline only; once its upgrade request has passed
+//! the listener's ticket and origin checks, the listener names the source the proxy reported and
+//! [`Permit::attribute`] applies the per-source bounds to it. A dialer without the ticket therefore
+//! spends no source's rate, and a source reported falsely (a header the proxy does not overwrite)
+//! spreads one dialer over many sources, as many addresses would, without passing any bound
+//! counted over all sources.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -141,7 +151,26 @@ impl Inner {
         });
     }
 
-    fn leave(&mut self, source: Source, stage: Stage) {
+    /// Count a new connection of `source` against its per-source bounds, or refuse it.
+    fn enter(&mut self, source: Source, now: Instant) -> Result<(), Refusal> {
+        let b = &self.bounds;
+        let (max_per_source, rate, max_sources) = (b.max_per_source, b.new_per_source.0 as usize, b.max_sources);
+        if !self.sources.contains_key(&source) && self.sources.len() >= max_sources {
+            return Err(Refusal::Sources);
+        }
+        let e = self.sources.entry(source).or_insert(Entry { active: 0, starts: Vec::new() });
+        if e.active >= max_per_source {
+            return Err(Refusal::PerSource);
+        }
+        if e.starts.len() >= rate {
+            return Err(Refusal::Rate);
+        }
+        e.active += 1;
+        e.starts.push(now);
+        Ok(())
+    }
+
+    fn leave(&mut self, source: Option<Source>, stage: Stage) {
         match stage {
             Stage::Handshaking => self.handshaking -= 1,
             Stage::Unclaimed => self.unclaimed -= 1,
@@ -150,7 +179,7 @@ impl Inner {
                 return;
             }
         }
-        if let Some(e) = self.sources.get_mut(&source) {
+        if let Some(e) = source.and_then(|s| self.sources.get_mut(&s)) {
             e.active -= 1;
         }
     }
@@ -175,28 +204,32 @@ impl Admission {
         let source = Source::of(ip);
         let mut g = lock(&self.0);
         g.prune(now);
-        let b = g.bounds.clone();
-        if g.handshaking >= b.max_handshaking {
+        if g.handshaking >= g.bounds.max_handshaking {
             return Err(Refusal::Handshaking);
         }
-        if !g.sources.contains_key(&source) && g.sources.len() >= b.max_sources {
-            return Err(Refusal::Sources);
-        }
-        let e = g.sources.entry(source).or_insert(Entry { active: 0, starts: Vec::new() });
-        if e.active >= b.max_per_source {
-            return Err(Refusal::PerSource);
-        }
-        if e.starts.len() >= b.new_per_source.0 as usize {
-            return Err(Refusal::Rate);
-        }
-        e.active += 1;
-        e.starts.push(now);
+        g.enter(source, now)?;
         g.handshaking += 1;
-        Ok(Permit(Arc::new(PermitInner {
+        Ok(self.permit(Some(source), now))
+    }
+
+    /// A handshaking permit for a new connection whose source is not known yet (it came through a
+    /// proxy, module documentation): only [`Bounds::max_handshaking`] applies until
+    /// [`Permit::attribute`] names its source.
+    pub fn begin_unattributed(&self, now: Instant) -> Result<Permit, Refusal> {
+        let mut g = lock(&self.0);
+        g.prune(now);
+        if g.handshaking >= g.bounds.max_handshaking {
+            return Err(Refusal::Handshaking);
+        }
+        g.handshaking += 1;
+        Ok(self.permit(None, now))
+    }
+
+    fn permit(&self, source: Option<Source>, now: Instant) -> Permit {
+        Permit(Arc::new(PermitInner {
             admission: self.0.clone(),
-            source,
-            state: Mutex::new(PermitState { stage: Stage::Handshaking, since: now, proved: false, revoked: None }),
-        })))
+            state: Mutex::new(PermitState { stage: Stage::Handshaking, source, since: now, proved: false, revoked: None }),
+        }))
     }
 
     /// Counts of (handshaking, unclaimed, claimed) permits.
@@ -209,6 +242,9 @@ impl Admission {
 
 struct PermitState {
     stage: Stage,
+    /// Whose per-source bounds the permit counts against; `None` until a proxied connection is
+    /// attributed.
+    source: Option<Source>,
     since: Instant,
     /// The session hello on this link has completed.
     proved: bool,
@@ -217,14 +253,13 @@ struct PermitState {
 
 struct PermitInner {
     admission: Arc<Mutex<Inner>>,
-    source: Source,
     state: Mutex<PermitState>,
 }
 
 impl Drop for PermitInner {
     fn drop(&mut self) {
-        let stage = self.state.get_mut().unwrap_or_else(PoisonError::into_inner).stage;
-        lock(&self.admission).leave(self.source, stage);
+        let s = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        lock(&self.admission).leave(s.source, s.stage);
     }
 }
 
@@ -256,11 +291,11 @@ impl Permit {
             s.revoked = Some(r);
             return Err(r);
         }
-        g.leave(self.0.source, from);
+        g.leave(s.source, from);
         match to {
             Stage::Unclaimed => {
                 g.unclaimed += 1;
-                if let Some(e) = g.sources.get_mut(&self.0.source) {
+                if let Some(e) = s.source.and_then(|src| g.sources.get_mut(&src)) {
                     e.active += 1;
                 }
             }
@@ -270,6 +305,32 @@ impl Permit {
         s.stage = to;
         s.since = now;
         Ok(())
+    }
+
+    /// Name the source of a permit from [`Admission::begin_unattributed`], while it is still
+    /// handshaking: the per-source bounds apply to it from now on, or the permit is refused (and
+    /// expired). A permit that has a source keeps it.
+    pub fn attribute(&self, ip: IpAddr, now: Instant) -> Result<(), Refusal> {
+        let mut s = self.state();
+        if let Some(r) = s.revoked {
+            return Err(r);
+        }
+        if s.source.is_some() || s.stage != Stage::Handshaking {
+            return Ok(());
+        }
+        let source = Source::of(ip);
+        let mut g = lock(&self.0.admission);
+        g.prune(now);
+        match g.enter(source, now) {
+            Ok(()) => {
+                s.source = Some(source);
+                Ok(())
+            }
+            Err(r) => {
+                s.revoked = Some(r);
+                Err(r)
+            }
+        }
     }
 
     /// The transport handshake finished: the link is open and unclaimed.
@@ -362,6 +423,38 @@ mod tests {
         assert!(q3.expired(t));
         drop((q1, q2, q3, p1));
         assert_eq!(a.counts(), (0, 0, 0));
+    }
+
+    /// A proxied connection counts only against the handshake pool until it is attributed; then
+    /// its source's bounds apply, a refused attribution expires the permit, and every slot comes
+    /// back when the permits are dropped.
+    #[test]
+    fn unattributed_permits_take_their_source_bounds_when_attributed() {
+        let a = Admission::new(Bounds { max_handshaking: 3, max_per_source: 1, new_per_source: (2, Duration::from_secs(60)), ..Bounds::default() });
+        let t = Instant::now();
+        let u1 = a.begin_unattributed(t).unwrap();
+        let u2 = a.begin_unattributed(t).unwrap();
+        // Unattributed permits from the one proxy do not meet a per-source bound.
+        assert_eq!(a.counts(), (2, 0, 0));
+        u1.attribute(v4(1), t).unwrap();
+        // The same source again: its one slot is taken.
+        assert_eq!(u2.attribute(v4(1), t), Err(Refusal::PerSource));
+        assert!(u2.expired(t), "a refused attribution expires the permit");
+        assert_eq!(u2.opened(t), Err(Refusal::PerSource));
+        let u3 = a.begin_unattributed(t).unwrap();
+        assert_eq!(a.begin_unattributed(t).err(), Some(Refusal::Handshaking), "the handshake pool is global");
+        u3.attribute(v4(2), t).unwrap();
+        // Attributing twice keeps the first source.
+        u3.attribute(v4(1), t).unwrap();
+        u1.opened(t).unwrap();
+        u3.opened(t).unwrap();
+        assert_eq!(a.counts(), (1, 2, 0));
+        drop((u1, u2, u3));
+        assert_eq!(a.counts(), (0, 0, 0));
+        // The slots came back; the refused attribution spent no start of v4(1)'s, so it has one
+        // left in this window.
+        drop(a.begin(v4(1), t).unwrap());
+        assert_eq!(a.begin(v4(1), t).err(), Some(Refusal::Rate));
     }
 
     #[test]

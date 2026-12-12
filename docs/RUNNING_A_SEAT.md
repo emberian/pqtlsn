@@ -10,7 +10,9 @@ On-chain, a seat is the one party that runs a session with a prover, endorses it
 records (as ciphertext) before the prover commits them, and, once the commitment is on-chain, releases its key share.
 It cannot read the response before the commitment.
 This page is for whoever operates one with `pqtlsn-sol seat run`. A seat in a browser tab is the page's (see the
-page's own notes); the rules on keys and the journal below hold for it too.
+page's own notes); the rules on keys and the journal below hold for it too. A pool request accepts only the authenticated engine
+by default (`DESIGN.md` §6), so a tab seat on the asymmetric engine, the light one for a home uplink, does not serve
+pool requests by default.
 
 What a seat is on-chain, the release message and the fee table are in [`DESIGN.md`](DESIGN.md).
 
@@ -53,6 +55,8 @@ account = "<the seat's address>"
 tcp     = "seat.example.org:47910"            # where provers reach it
 keys    = "~/.config/pqtlsn-sol/devnet/seat-mine"
 min_fee = 300000000                           # DREGG base units: the least seat fee it works for
+min_fee_checked = 430000000                   # under the response check, the greater of this and min_fee
+min_fee_per_kb = 50000000                     # added for each started kilobyte of the request's template
 
 [devnet.seats.mine.serve]
 listen = "0.0.0.0:47910"
@@ -95,11 +99,19 @@ The seat refuses, at the prover's hello and before any work, every request that 
   The session's statement names that key and this seat, so no other key can commit it;
 - listing this seat (the seat account holds this seat's release key, its link key, and the profile's keypair as
   its owner): a seat serves only seat accounts its owner created;
-- a policy (request shape, engine, queries) this daemon implements;
-- a seat fee of at least `min_fee` (DREGG base units; default 0), and under the response check at least the
-  greater of it and `min_fee_checked`. The fee is the requester's offer, fixed in the request; set the minimums
-  to what a session costs you (CPU, memory, the release's transaction fee, a leaf of your key; what the check adds is in
-  DESIGN.md §5) plus what you want for it;
+- a policy (request shape, engine, queries) this daemon implements, and an engine the request accepts: a request
+  that accepts only the authenticated engine (every pool request, by default) is refused an asymmetric session
+  here, before any work, leaf or admission slot, and without charging the key a failure;
+- a request that has not struck this seat: a seat struck at a reopen (below) serves that request no more;
+- a template, read from the requester's template buffer (its head naming the request, its Keccak-256 the request's
+  template digest), no longer than the daemon's `max_request_len` (16,383 bytes by default);
+- a seat fee of at least `min_fee` (DREGG base units), under the response check at least the greater of it and
+  `min_fee_checked`, plus `min_fee_per_kb` for each started kilobyte of the template
+  (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`). Left out, they are the stock floors, 300, 430 and
+  50 DREGG: what a session, a checked session and a kilobyte of request cost, measured (DESIGN.md §10, "Fees"),
+  and what a client offers a seat it knows no floors of; 0 in all three serves any fee. The fee is the requester's
+  offer, fixed in the request; set the minimums to what a session costs you (CPU, memory, the release's transaction
+  fee, a leaf of your key) plus what you want for it;
 - a server in `servers` (`null` serves any name), whose certificate chains to `roots` and whose key matches
   the request's pin;
 - under `serve.limits.provers` (hex SHA3-256 digests of prover ML-DSA-87 keys), a listed prover key;
@@ -186,14 +198,17 @@ finalized (again every 20 s until then: a post on a fork the cluster drops, or o
 or until the release end passes.
 
 **Two windows, both in slots.** When the seat endorses, it signs a commit-by slot: the finalized slot it reads plus
-750 (`COMMIT_WINDOW_SLOTS`, about 300 s, enough for the largest upload under load), or the request's deadline if that
-comes first. The program takes the commitment only strictly before that slot. The seat waits for it, the token kept,
+a commit window sized to the upload of the records it endorsed (`chain::commit_window`: 168 slots, about 67 s, for
+one small record; 888 for a full buffer; `DESIGN.md` §3), or the request's deadline if that comes first. The program takes the commitment only strictly before that slot. The seat waits for it, the token kept,
 reading the finalized slot first and the account after it, and gives up only once a slot at or past the commit-by
 slot was final before an account read that does not hold the commitment. A read that fails teaches it nothing: it
 reads again. Its release can then land until the release end, the commit-by slot plus 600
 (`RELEASE_WINDOW_SLOTS`), whenever in its bound the prover committed. A seat does not endorse when its key would
 expire before that release end. A commitment the program takes is therefore one your seat was still waiting for;
-under the authenticated engine, a commitment your seat does not release by the release end is logged against it.
+under the authenticated engine, a commitment your seat does not release by the release end is logged against it,
+and the `Reopen` that anyone may then send strikes your seat from that request: the program takes no commitment
+naming it there again, another listed seat serves the next attempt, and you lose that request's fee and nothing
+else.
 
 A separate signer (`pqtlsn-sol seat signer`) signs endorsements only, and reads its own view, finalized, to check each
 one first: its instance is the request's `CREATED_SLOT`, its commit-by slot is at most the deadline and more than 32
@@ -231,16 +246,16 @@ inspection is harmless; putting a copy back is not.
 **The release journal** is what a restart releases from: `seat run` reads it at start and releases every
 authenticated-engine session it endorsed whose commitment is on-chain inside its window, or still may be (its request
 open before the commit-by slot: it waits for that commitment as the session would have). An asymmetric one it does
-not: its prover's proof is checked inside the session, which the restart ended, so it expires unreleased, logged
-against nobody. A seat in a browser tab does the same when its page is opened again (its next "Serve", or "Release
+not: its prover's proof is checked inside the session, which the restart ended, so it goes unreleased: reopened, or
+expired at the deadline, logged against nobody and striking nobody. A seat in a browser tab does the same when its page is opened again (its next "Serve", or "Release
 earlier sessions"), from the journals earlier tabs left in the page's storage; it serves no chain-ordered session
 when the browser gives the page no such storage, and the page says whether the browser granted it persistent
 storage (without it the browser may clear the journal while no tab of the page is open: reopen the page within the
 release window).
 Keep it on the seat's machine, owner-only, and never copy it anywhere less trusted: its masked secrets and tokens
 release, and open, every commitment not yet released. A seat that starts without it (lost, or a fresh machine)
-cannot release what it endorsed before, and each such commitment expires at its release end, logged against your
-seat under the authenticated engine. To restart without that, stop admitting sessions and wait until the last
+cannot release what it endorsed before, and under the authenticated engine each such commitment is logged against
+your seat after its release end, which strikes it from that request. To restart without that, stop admitting sessions and wait until the last
 endorsement's release end (its commit-by slot plus 600 slots) has passed.
 
 If the leaf journal is lost or you cannot be sure it is the latest:
@@ -262,8 +277,7 @@ journals would each sign a different statement for one session id, and nothing c
 The seat fee is paid to the owner's DREGG token account at `Settle`, when the seat's release landed in its
 window, on every outcome but one: a NO_ANSWER of a request without the response check returns the seat fee to
 the requester (without the check a bad tag cannot be told from the prover's doing; DESIGN.md §4 has the table).
-A commitment that landed before the commit-by slot you signed and that you did not release by its release end is,
-under the authenticated engine, logged against your seat (`EXPIRED_SEAT_SILENT`, DESIGN.md §5). Anyone
+Anyone
 may settle, and nobody is paid to, so `seat run` settles what it is owed itself: it reads each request it
 released and, once the request concluded or its open grace passed, settles it. To retire a seat: stop accepting
 sessions and `pqtlsn-sol seat close mine`, at any time (`seat expire mine` first ends its key before its expiry slot); requests it serves are never released after that and

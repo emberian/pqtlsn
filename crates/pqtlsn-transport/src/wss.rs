@@ -1,5 +1,21 @@
-//! WebSocket over TLS on the prover's bare IP address, for browsers whose network blocks UDP
-//! (where WebTransport, `crate::wt`, cannot run). Same host, same admission, same [`Link`].
+//! WebSocket over TLS for browsers whose network blocks UDP (where WebTransport, `crate::wt`,
+//! cannot run). Same host, same admission, same [`Link`]. The tab dials the URL its fragment names
+//! (`crate::registration::Link`): `wss://<host>[:port][/prefix]/pqtlsn/<ticket, hex>`, where the
+//! host is the prover's bare IP address or a name.
+//!
+//! Who terminates TLS ([`Tls`]):
+//!
+//! - **This listener** ([`Tls::Here`]), with a WebPKI certificate for the prover's IP address
+//!   (below) or for a name that resolves to it.
+//! - **A proxy on the prover's host** ([`Tls::Proxy`]) the prover already has: its own web server
+//!   (Caddy, nginx) on a host with a name, or a tunnel (cloudflared, ngrok, a Tailscale Funnel), so
+//!   a prover with no public address and no certificate of its own needs no relay. The listener
+//!   then speaks plain WebSocket and binds loopback only: only processes on the host reach it, and
+//!   the ticket travels inside the proxy's TLS up to the host. Every connection comes from the
+//!   proxy, so the per-source admission bounds apply to the address the proxy reports in a header
+//!   named by the operator, read once the request has passed the ticket and origin checks
+//!   ([`crate::admission`], "Behind a proxy"); without one, the proxy's clients share one source's
+//!   bounds.
 //!
 //! A page served over https may open only `wss://` (mixed-content rules), and a browser accepts a
 //! `wss://203.0.113.7/` certificate only from the WebPKI: Let's Encrypt has issued IP-address
@@ -13,7 +29,7 @@
 //!   challenge certificate and the connection is closed after the handshake (RFC 8737). Renewal
 //!   therefore works while the listener holds port 443.
 //!
-//! **Obtaining the certificate** (ember's to do on a host with a public address; Let's Encrypt
+//! **Obtaining an IP-address certificate** (ember's to do on a host with a public address; Let's Encrypt
 //! issues IP-address certificates only under the `shortlived` profile, valid 6 days, by http-01):
 //!
 //! 1. Open TCP 80 (the challenge) and the listener's port (443, so UDP-blocked networks that pass
@@ -40,7 +56,9 @@
 //! seat's page.
 //!
 //! The certificate authenticates nothing pqtlsn relies on: the link layer above authenticates
-//! the prover by its ML-DSA key and seals every byte. It only gets the browser to open the socket.
+//! the prover by its ML-DSA key and seals every byte. It only gets the browser to open the socket. A
+//! proxy's TLS is the same: the proxy carries the sealed link and can do to it what a relay can
+//! (delay or cut it), nothing more.
 //!
 //! Messages are binary, at most [`MESSAGE`] bytes each way (the listener refuses larger ones, so
 //! a peer cannot make it buffer more), and carry the link's bytes with no meaning to their
@@ -48,14 +66,14 @@
 //! the socket; the protocol talks to it through the same [`Pipe`] the WebTransport links use.
 
 use crate::admission::{Admission, Permit};
-use crate::pipe::{Pipe, PipeLink};
+use crate::pipe::{Buffers, Pipe, PipeLink};
 use crate::Accepted;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig, ServerConnection};
 use rustls::sign::CertifiedKey;
 use rustls::StreamOwned;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,7 +89,57 @@ pub const MESSAGE: usize = 64 * 1024;
 /// The ALPN protocol of the ACME tls-alpn-01 challenge (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
-type Tls = StreamOwned<ServerConnection, Sock>;
+/// A connection's byte stream under the WebSocket: TLS ended here, or plain behind a proxy.
+enum Stream {
+    Tls(Box<StreamOwned<ServerConnection, Sock>>),
+    Plain(Sock),
+}
+
+impl Stream {
+    fn sock(&self) -> &Sock {
+        match self {
+            Self::Tls(s) => &s.sock,
+            Self::Plain(s) => s,
+        }
+    }
+    fn sock_mut(&mut self) -> &mut Sock {
+        match self {
+            Self::Tls(s) => &mut s.sock,
+            Self::Plain(s) => s,
+        }
+    }
+    /// TLS records are waiting for the socket.
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Tls(s) => s.conn.wants_write(),
+            Self::Plain(_) => false,
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(s) => s.read(buf),
+            Self::Plain(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(s) => s.write(buf),
+            Self::Plain(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tls(s) => s.flush(),
+            Self::Plain(s) => s.flush(),
+        }
+    }
+}
 
 /// A connection's socket. Until the upgrade completes, every read and write runs within one
 /// absolute deadline (each first sets the socket's timeouts to what is left of it, and fails once
@@ -149,18 +217,39 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
-/// Configuration of a WebSocket-over-TLS listener.
+/// Who terminates the browser's TLS (module documentation).
+#[derive(Clone, Debug)]
+pub enum Tls {
+    /// This listener, with this certificate.
+    Here {
+        /// The certificate chain, leaf first, as DER.
+        chain: Vec<Vec<u8>>,
+        /// The leaf's private key, PKCS#8 DER.
+        key: Vec<u8>,
+    },
+    /// A proxy on this host: the listener speaks plain WebSocket on a loopback address.
+    Proxy {
+        /// The request header in which the proxy names the browser's address (`x-forwarded-for`,
+        /// `x-real-ip`, `cf-connecting-ip`, ...): its last comma-separated element, the one the
+        /// proxy itself wrote, is the source the admission bounds count. It must be a header the
+        /// proxy sets on every request, overwriting or appending to what the browser sent. `None`:
+        /// every connection counts as the proxy's address, one source.
+        client_header: Option<String>,
+    },
+}
+
+/// Configuration of a WebSocket listener.
 pub struct WssConfig {
     pub bind: SocketAddr,
-    /// The certificate chain, leaf first, as DER.
-    pub chain: Vec<Vec<u8>>,
-    /// The leaf's private key, PKCS#8 DER.
-    pub key: Vec<u8>,
+    pub tls: Tls,
     pub admission: Admission,
     /// The pages whose scripts may dial this listener.
     pub origins: Origins,
     /// The registration's ticket: the upgrade request must name [`crate::wt::path`] of it.
     pub ticket: [u8; crate::registration::TICKET_LEN],
+    /// What each link holds ([`Buffers::PROVER`] at a prover's endpoint, [`Buffers::RELAY`] at a
+    /// relay's).
+    pub buffers: Buffers,
 }
 
 /// Which web pages may open a link: the `Origin` a browser sends with the upgrade request.
@@ -192,7 +281,8 @@ impl Origins {
 /// A listening `wss://` endpoint.
 pub struct WssListener {
     local: SocketAddr,
-    resolver: Arc<Resolver>,
+    /// The certificates, when TLS ends here.
+    resolver: Option<Arc<Resolver>>,
     accepted: Receiver<Accepted>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -203,14 +293,31 @@ const ACCEPT_QUEUE: usize = 16;
 
 impl WssListener {
     pub fn bind(cfg: WssConfig) -> io::Result<Self> {
-        let resolver = Arc::new(Resolver { current: RwLock::new(certified(cfg.chain, cfg.key)?), challenge: RwLock::new(None) });
-        let mut tls = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_cert_resolver(resolver.clone());
-        tls.alpn_protocols = vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
-        let tls = Arc::new(tls);
+        let (resolver, front) = match cfg.tls {
+            Tls::Here { chain, key } => {
+                let resolver = Arc::new(Resolver { current: RwLock::new(certified(chain, key)?), challenge: RwLock::new(None) });
+                let mut tls = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(io::Error::other)?
+                    .with_no_client_auth()
+                    .with_cert_resolver(resolver.clone());
+                tls.alpn_protocols = vec![b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
+                (Some(resolver), Front::Tls(Arc::new(tls)))
+            }
+            Tls::Proxy { client_header } => {
+                if !cfg.bind.ip().is_loopback() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "a plain WebSocket listener binds a loopback address, not {}: the proxy that terminates TLS runs on this host",
+                            cfg.bind
+                        ),
+                    ));
+                }
+                (None, Front::Proxy(client_header.map(|h| h.trim().to_ascii_lowercase())))
+            }
+        };
+        let front = Arc::new(front);
         let listener = TcpListener::bind(cfg.bind)?;
         let local = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -220,16 +327,22 @@ impl WssListener {
         let admission = cfg.admission;
         let origins = Arc::new(cfg.origins);
         let path: Arc<str> = crate::wt::path(&cfg.ticket).into();
+        let buffers = cfg.buffers;
         let thread = std::thread::Builder::new().name("pqtlsn-wss".into()).spawn(move || {
             while !stop2.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((sock, peer)) => {
-                        // Admission before any TLS work; a refused connection is just closed.
-                        let Ok(permit) = admission.begin(peer.ip(), Instant::now()) else { continue };
-                        let (tls, tx, origins, path) = (tls.clone(), tx.clone(), origins.clone(), path.clone());
+                        // Admission before any work; a refused connection is just closed. Behind a
+                        // proxy the source is known only from the request (`handshake`).
+                        let permit = match *front {
+                            Front::Tls(_) => admission.begin(peer.ip(), Instant::now()),
+                            Front::Proxy(_) => admission.begin_unattributed(Instant::now()),
+                        };
+                        let Ok(permit) = permit else { continue };
+                        let (front, tx, origins, path) = (front.clone(), tx.clone(), origins.clone(), path.clone());
                         let _ = std::thread::Builder::new()
                             .name("pqtlsn-wss-hs".into())
-                            .spawn(move || handshake(sock, peer, &tls, &origins, &path, permit, &tx));
+                            .spawn(move || handshake(sock, peer, &front, &origins, &path, permit, &tx, buffers));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
                     Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -249,18 +362,24 @@ impl WssListener {
         self.accepted.recv_timeout(timeout).ok()
     }
 
+    fn resolver(&self) -> io::Result<&Resolver> {
+        self.resolver.as_deref().ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "this listener's TLS is its proxy's: it holds no certificate"))
+    }
+
     /// Serve this certificate to every later connection (a renewal).
     pub fn set_certificate(&self, chain: Vec<Vec<u8>>, pkcs8_key: Vec<u8>) -> io::Result<()> {
+        let r = self.resolver()?;
         let k = certified(chain, pkcs8_key)?;
-        *self.resolver.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = k;
+        *r.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = k;
         Ok(())
     }
 
     /// Answer `acme-tls/1` handshakes with this challenge certificate (the one an ACME client
     /// builds with the `acmeIdentifier` extension), or stop answering them (`None`).
     pub fn set_acme_challenge(&self, cert: Option<(Vec<u8>, Vec<u8>)>) -> io::Result<()> {
+        let r = self.resolver()?;
         let k = cert.map(|(c, k)| certified(vec![c], k)).transpose()?;
-        *self.resolver.challenge.write().unwrap_or_else(std::sync::PoisonError::into_inner) = k;
+        *r.challenge.write().unwrap_or_else(std::sync::PoisonError::into_inner) = k;
         Ok(())
     }
 }
@@ -274,30 +393,65 @@ impl Drop for WssListener {
     }
 }
 
-/// TLS, then the WebSocket upgrade to the ticket's `path` from an allowed origin, both within the
-/// permit's handshake time ([`crate::admission::Bounds::handshake_timeout`]), counted from the
-/// connection's admission.
-fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins: &Origins, path: &str, permit: Permit, tx: &SyncSender<Accepted>) {
+/// How a listener meets its browsers: TLS here, or plain behind a proxy whose client address is
+/// in this header (lower case; `None`: the proxy's own address).
+enum Front {
+    Tls(Arc<ServerConfig>),
+    Proxy(Option<String>),
+}
+
+/// The address a proxy reports in the value of its client header: the last comma-separated
+/// element, an IP address, possibly with a port (`203.0.113.7`, `203.0.113.7:5000`,
+/// `2001:db8::1`, `[2001:db8::1]:5000`).
+fn reported_client(value: &[u8]) -> Option<IpAddr> {
+    let last = std::str::from_utf8(value).ok()?.rsplit(',').next()?.trim();
+    last.parse::<IpAddr>().ok().or_else(|| last.parse::<SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// TLS (when it ends here), then the WebSocket upgrade to the ticket's `path` from an allowed
+/// origin, both within the permit's handshake time
+/// ([`crate::admission::Bounds::handshake_timeout`]), counted from the connection's admission.
+/// Behind a proxy, the source the proxy reports is attributed to the permit once the path and the
+/// origin passed, before the upgrade is answered.
+#[allow(clippy::too_many_arguments)]
+fn handshake(
+    sock: TcpStream,
+    peer: SocketAddr,
+    front: &Front,
+    origins: &Origins,
+    path: &str,
+    permit: Permit,
+    tx: &SyncSender<Accepted>,
+    buffers: Buffers,
+) {
     let Some(deadline) = permit.deadline() else { return };
     let _ = sock.set_nonblocking(false);
     let _ = sock.set_nodelay(true);
-    let Ok(mut conn) = ServerConnection::new(tls.clone()) else { return };
-    // rustls's writer returns Ok(0) when its plaintext limit is reached, which tungstenite takes
-    // for a reset connection. The I/O thread bounds what is buffered instead: it takes no more
-    // link bytes while rustls still holds records the socket has not taken.
-    conn.set_buffer_limit(None);
-    let mut s: Tls = StreamOwned::new(conn, Sock { tcp: sock, deadline: Some(deadline) });
-    while s.conn.is_handshaking() {
-        if s.conn.complete_io(&mut s.sock).is_err() {
-            return;
+    let sock = Sock { tcp: sock, deadline: Some(deadline) };
+    let (stream, client_header) = match front {
+        Front::Tls(tls) => {
+            let Ok(mut conn) = ServerConnection::new(tls.clone()) else { return };
+            // rustls's writer returns Ok(0) when its plaintext limit is reached, which tungstenite
+            // takes for a reset connection. The I/O thread bounds what is buffered instead: it
+            // takes no more link bytes while rustls still holds records the socket has not taken.
+            conn.set_buffer_limit(None);
+            let mut s = StreamOwned::new(conn, sock);
+            while s.conn.is_handshaking() {
+                if s.conn.complete_io(&mut s.sock).is_err() {
+                    return;
+                }
+            }
+            if s.conn.alpn_protocol() == Some(ACME_TLS_ALPN) {
+                // RFC 8737 section 3: the validation is the handshake itself; close at once.
+                s.conn.send_close_notify();
+                let _ = s.conn.complete_io(&mut s.sock);
+                return;
+            }
+            (Stream::Tls(Box::new(s)), None)
         }
-    }
-    if s.conn.alpn_protocol() == Some(ACME_TLS_ALPN) {
-        // RFC 8737 section 3: the validation is the handshake itself; close at once.
-        s.conn.send_close_notify();
-        let _ = s.conn.complete_io(&mut s.sock);
-        return;
-    }
+        Front::Proxy(h) => (Stream::Plain(sock), Some(h.as_deref())),
+    };
+    let client = std::cell::Cell::new(peer.ip());
     let config = WebSocketConfig::default().max_message_size(Some(MESSAGE)).max_frame_size(Some(MESSAGE));
     let check = |req: &tungstenite::handshake::server::Request, resp: tungstenite::handshake::server::Response| {
         let refuse = |why: &str, status| {
@@ -310,33 +464,43 @@ fn handshake(sock: TcpStream, peer: SocketAddr, tls: &Arc<ServerConfig>, origins
         if !(got.len() == want.len() && got.iter().zip(want).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0) {
             return refuse("not found", tungstenite::http::StatusCode::NOT_FOUND);
         }
-        if origins.allow(req.headers().get("origin").map(tungstenite::http::HeaderValue::as_bytes)) {
-            Ok(resp)
-        } else {
-            refuse("origin not allowed", tungstenite::http::StatusCode::FORBIDDEN)
+        if !origins.allow(req.headers().get("origin").map(tungstenite::http::HeaderValue::as_bytes)) {
+            return refuse("origin not allowed", tungstenite::http::StatusCode::FORBIDDEN);
         }
+        // Behind a proxy: the source its admission bounds count, as the proxy reports it.
+        if let Some(header) = client_header {
+            if let Some(name) = header {
+                let Some(ip) = req.headers().get_all(name).iter().next_back().and_then(|v| reported_client(v.as_bytes())) else {
+                    return refuse("no client address from the proxy", tungstenite::http::StatusCode::BAD_REQUEST);
+                };
+                client.set(ip);
+            }
+            if permit.attribute(client.get(), Instant::now()).is_err() {
+                return refuse("too many connections from this address", tungstenite::http::StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        Ok(resp)
     };
-    let Ok(mut ws) = tungstenite::accept_hdr_with_config(s, check, Some(config)) else { return };
+    let Ok(mut ws) = tungstenite::accept_hdr_with_config(stream, check, Some(config)) else { return };
     if permit.opened(Instant::now()).is_err() {
         return;
     }
-    let sock = &mut ws.get_mut().sock;
+    let peer = SocketAddr::new(client.get(), if client.get() == peer.ip() { peer.port() } else { 0 });
+    let sock = ws.get_mut().sock_mut();
     sock.deadline = None;
     if sock.tcp.set_nonblocking(true).is_err() {
         return;
     }
     let Ok((wake_rx, wake)) = waker() else { return };
-    let pipe = Pipe::new(wake);
+    let pipe = Pipe::new(wake, buffers);
     let link = PipeLink::new(pipe.clone(), Some(permit.clone()));
-    if tx.try_send(Accepted { link: Box::new(link), permit: permit.clone(), peer }).is_ok() {
+    if tx.try_send(Accepted { link, permit: permit.clone(), peer }).is_ok() {
         io_loop(ws, pipe, permit, wake_rx);
     }
 }
 
 /// How long the I/O thread sleeps in `poll` at most (the permit's expiry is checked this often).
 const POLL: Duration = Duration::from_millis(500);
-/// Bytes tungstenite may hold unsent before the I/O thread stops taking more from the link.
-const WRITE_BACKLOG: usize = 1 << 20;
 
 /// Wakes the I/O thread: one byte into a socketpair (dropped if one is already waiting).
 fn waker() -> io::Result<(UnixStream, Box<dyn Fn() + Send + Sync>)> {
@@ -354,13 +518,15 @@ fn waker() -> io::Result<(UnixStream, Box<dyn Fn() + Send + Sync>)> {
 /// The connection's I/O thread: moves link bytes into WebSocket messages and received messages
 /// into the link, never blocking on one direction while the other has work (the TCP mesh's
 /// reader thread gives the same guarantee: two peers sending large flights at once cannot
-/// deadlock).
-fn io_loop(mut ws: WebSocket<Tls>, pipe: Arc<Pipe>, permit: Permit, wake_rx: UnixStream) {
+/// deadlock). A holding pipe ([`Buffers::hold`]) reads the socket only while it has room for a
+/// whole message, so TCP's flow control holds a peer that sends faster than the link is read.
+fn io_loop(mut ws: WebSocket<Stream>, pipe: Arc<Pipe>, permit: Permit, wake_rx: UnixStream) {
     let mut backlog = 0usize;
     let mut want_write;
+    let ws_backlog = pipe.buffers().ws_backlog;
     loop {
         // Out: link bytes become messages while tungstenite's backlog is small.
-        while backlog < WRITE_BACKLOG && !ws.get_ref().conn.wants_write() && pipe.has_out() {
+        while backlog < ws_backlog && !ws.get_ref().wants_write() && pipe.has_out() {
             let chunk = pipe.peek_out(MESSAGE);
             let n = chunk.len();
             match ws.write(Message::Binary(chunk.into())) {
@@ -385,13 +551,16 @@ fn io_loop(mut ws: WebSocket<Tls>, pipe: Arc<Pipe>, permit: Permit, wake_rx: Uni
             Err(e) if would_block(&e) => want_write = true,
             Err(_) => return pipe.set_remote_closed(),
         }
-        // In: everything readable now, including what rustls has already decrypted.
-        loop {
+        // In: everything readable now, including what rustls has already decrypted, while the
+        // pipe has room for it.
+        let mut room = pipe.in_room() >= MESSAGE;
+        while room {
             match ws.read() {
                 Ok(Message::Binary(b)) => {
                     if !pipe.push_in(&b) {
                         return;
                     }
+                    room = pipe.in_room() >= MESSAGE;
                 }
                 // Text is not ours; pings were answered inside `read`.
                 Ok(Message::Text(_)) => return pipe.set_remote_closed(),
@@ -416,23 +585,27 @@ fn io_loop(mut ws: WebSocket<Tls>, pipe: Arc<Pipe>, permit: Permit, wake_rx: Uni
             while Instant::now() < until {
                 match ws.read() {
                     Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => break,
-                    Err(e) if would_block(&e) => wait(ws.get_ref().sock.tcp.as_fd(), wake_rx.as_fd(), false, Duration::from_millis(50)),
+                    Err(e) if would_block(&e) => wait(ws.get_ref().sock().tcp.as_fd(), wake_rx.as_fd(), true, false, Duration::from_millis(50)),
                     Err(_) => break,
                     Ok(_) => {}
                 }
             }
             return pipe.set_remote_closed();
         }
-        wait(ws.get_ref().sock.tcp.as_fd(), wake_rx.as_fd(), want_write, POLL);
+        wait(ws.get_ref().sock().tcp.as_fd(), wake_rx.as_fd(), room, want_write, POLL);
         let mut sink = [0u8; 64];
         while matches!((&wake_rx).read(&mut sink), Ok(n) if n > 0) {}
     }
 }
 
-/// Block until the socket is readable (or writable, if `write`), the waker fires, or `timeout`.
-fn wait(sock: BorrowedFd<'_>, wake: BorrowedFd<'_>, write: bool, timeout: Duration) {
+/// Block until the socket is readable (if `read`) or writable (if `write`), the waker fires, or
+/// `timeout`.
+fn wait(sock: BorrowedFd<'_>, wake: BorrowedFd<'_>, read: bool, write: bool, timeout: Duration) {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
-    let mut flags = PollFlags::IN;
+    let mut flags = PollFlags::empty();
+    if read {
+        flags |= PollFlags::IN;
+    }
     if write {
         flags |= PollFlags::OUT;
     }

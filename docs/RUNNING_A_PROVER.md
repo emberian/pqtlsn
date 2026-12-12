@@ -47,8 +47,10 @@ the buffer and the request, which returns their rent. `--keep` settles but keeps
 or verify the receipt against it (`pqtlsn-sol verify <receipt> --request <it>`); `pqtlsn-sol request close`
 closes it later. A request that may not settle yet (released but unopened) is left for `request settle` once it
 may, by anyone: nobody is paid to settle. `--seat-fee` is what the request offers its seat, in DREGG (default the
-seat entry's `min_fee`, or under the response check the greater of it and `min_fee_checked`; with several seats,
-the highest). `--request <it>` answers a self request of the profile's key that an earlier `ask`
+seat's floor for this request: its entry's `min_fee`, under the response check the greater of it and
+`min_fee_checked`, plus `min_fee_per_kb` for each started kilobyte of a pool request's template; an entry that names
+none, or a seat with no entry, has the stock floors; with several seats, the highest). `ask` and `request create`
+print the fees and how each floor is made. `--request <it>` answers a self request of the profile's key that an earlier `ask`
 created and did not answer. `--check none|tags|tags-close` sets the response check (DESIGN.md §5); a self request
 has none unless asked. `--spki` pins the server's key (default: the key it presents now). Progress, and every transaction it
 lands, go to standard error; `--json` prints one object (request, state, value, receipt). The off-chain receipt is
@@ -80,10 +82,18 @@ relay_registration = "relay.hex"                   # the relay's registration (`
 
 - `tcp = "host:port"`: a seat daemon. The prover dials it.
 - `relay` with `relay_registration`: a seat in a browser tab reaches this prover through someone else's relay,
-  and this prover needs no public address ([The relay](#the-relay), below). `ask` writes the page fragment the
+  and this prover needs no public address ([The relay](#the-relay), below). This is for proving a private
+  credential yourself (a `--redact-header` request, mode A). Public data needs no relay: a pool request naming a
+  pool prover with a public address, which the tab dials
+  ([A seat in a browser tab](#a-seat-in-a-browser-tab-the-pool-provers-direct-endpoint), below); `ask` and
+  `escrow ask` say so before anything is created when the profile has no way to reach the seat. `ask` writes the page fragment the
   tab needs to `$PQTLSN_SOL_HOME/<profile>/relay-<name>/fragment`. `relay_wait_s` (default 120) bounds how
   long the prover waits there for the seat to prove its key: a far end with another key is refused at its hello
   and the prover waits on for the named seat, so a request naming a seat that never comes ends after it.
+  Before the relay, the prover asks its router for a port of its own (`relay_map_ports`, default true:
+  [Your router's own mapping](#no-public-address-no-relay)); when one is mapped, the fragment names the prover's
+  endpoint too (`prover_direct=<registration>`, before the relay's part), the tab dials it first and the relay
+  only if that fails, and the prover waits at both.
 - A seat in a browser tab that dials this prover over WebTransport: through `pqtlsn-sol prover bridge
   --direct-bind` (below), whose job prints the registration to give the tab.
 
@@ -99,8 +109,13 @@ still delay one.
 | transport | how | the prover needs, reachable from the tab |
 |---|---|---|
 | TCP seat daemon | the seat's `tcp` | nothing inbound (it dials out) |
-| WebTransport | `prover bridge --direct-bind` | that UDP port |
-| relay (`pqtlsn relay`, someone else's) | the seat's `relay` | nothing inbound: an outbound TCP connection to the relay |
+| WebTransport | `prover bridge --direct-bind` | that UDP port; behind a home router, `--direct-map-ports` opens it there |
+| WebTransport to a pool prover | `prover run`'s `[prover.direct]` | that UDP port (and the wss TCP port, if any); `map_ports = true` opens them on a home router |
+| wss behind your own proxy or tunnel | `[prover.direct.wss]` with `behind_proxy`, `pqtlsn notarize --wss-behind-proxy` | nothing inbound: the proxy's name (a web server you run, or cloudflared, ngrok, a Tailscale Funnel) |
+| relay (`pqtlsn-sol relay`, anyone's) | the seat's `relay` | nothing inbound: an outbound TCP connection to the relay |
+
+A prover with no public address needs no relay when it can open its router's port or already has a host or a
+tunnel: see [No public address, no relay](#no-public-address-no-relay).
 
 Every prover also dials out: TCP 443 to the server it notarizes, the RPC endpoints.
 
@@ -144,7 +159,9 @@ session must ask for the path `/pqtlsn/<the ticket, hex>`, so a stranger who fin
 stranger who had the ticket would still not be the seat, whose link key the session's own ML-KEM-1024 / ML-DSA-87
 link layer requires. The browser needs WebTransport with `serverCertificateHashes` (Chromium 100+, Firefox 125+,
 Safari 26.4+). The certificates are self-signed ECDSA P-256, 13 days each, one per six-day epoch, derived from
-the secret. If the prover is behind a NAT with a forwarded port, `--direct-public` is the address the tab reaches.
+the secret. If the prover is behind a NAT with a forwarded port, `--direct-public` is the address the tab reaches;
+behind a home router that speaks PCP, NAT-PMP or UPnP, `--direct-map-ports` opens the port there while a job waits
+for its tab and puts the router's public address in the registration.
 
 ## `pqtlsn-sol prover run`: serving pool requests
 
@@ -156,12 +173,15 @@ willing and able to serve, answers the one paying most as `ask` does, and commit
 first, and repeats. Nothing reserves a request: a `Commit` that comes second fails with nothing moved, and the
 prover closes that upload's buffer at once. What it owes survives a restart: at start it lists the program's
 requests whose submitter is its key and finishes those as it does its own (a released response left unopened, a
-buffer's rent, a bond awaiting settlement). It reads its own section of the profile:
+buffer's rent, a bond awaiting settlement). A commitment its seat did not release by the release end it reopens
+before the deadline (`Reopen`: its bond comes back, and under the authenticated engine the seat is struck from that
+request), closes that attempt's buffer, and may answer the request again with another listed seat. It reads its own section of the profile:
 
 ```toml
 [devnet.prover]
-min_fee         = 1000000000     # DREGG base units: the least prover fee it serves for
-min_fee_checked = 3000000000     # under the response check, the greater of this and min_fee
+min_fee         = 2000000000     # DREGG base units: the least prover fee it serves for
+min_fee_checked = 2900000000     # under the response check, the greater of this and min_fee
+min_fee_per_kb  = 330000000      # added for each started kilobyte of the request's template
 max_bond        = 1500000000     # the largest bond it posts with a commitment (default 1,500 DREGG)
 servers  = ["api.kraken.com"]    # absent: any its seats serve
 seats    = ["bb2"]               # names in [devnet.seats]; absent: every seat with a way to reach it
@@ -171,12 +191,14 @@ poll_s   = 10
 `pqtlsn-sol prover run` loops until stopped (`--rounds N` stops after N, `--every-s` overrides `poll_s`) and exits
 non-zero if any request it took failed. Receipts go to `$PQTLSN_SOL_HOME/<profile>/receipts/<request>.pqtlsn`.
 Its ML-DSA-87 key is long-term, `$PQTLSN_SOL_HOME/<profile>/prover.seed`, and its pin is printed at start: give it
-to seats that serve listed provers only (RUNNING_A_SEAT.md) and to the relays you use.
+to seats that serve listed provers only (RUNNING_A_SEAT.md) and to a relay that serves a list (a relay otherwise
+admits a prover by the request its Solana key may commit: "The relay", below).
 
 **What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at least
-`min_fee` (under the response check the greater of it and `min_fee_checked`), asks a server in `servers` whose name resolves to public addresses
+`min_fee` (under the response check the greater of it and `min_fee_checked`) plus `min_fee_per_kb` for each started
+kilobyte of its template, accepts an engine one of its seats runs, asks a server in `servers` whose name resolves to public addresses
 only (the requester chose it; the session then dials the addresses checked, never the name again), has a template
-that is exactly the plain GET of its URL, and lists a seat in `seats`. A request under the response check
+(read from its template buffer, DESIGN.md §2) that is exactly the plain GET of its URL, and lists a seat in `seats`. A request under the response check
 (`CHECK`, DESIGN.md §5; the default for pool requests) is served only if its bond (its seat fee and the builders'
 share on it) is at most `max_bond` (default 1,500 DREGG). The session runs the check the request demands, the
 prover commits only what its commit rule admits, and the `Commit` posts the bond from the keypair's associated
@@ -184,13 +206,58 @@ DREGG account; the bond comes back on every outcome but FAULTED, which only a co
 The listing only says where to look: every request is read back (from the first RPC endpoint that answers, as every
 read of `pqtlsn-sol` is) and checked against what the prover serves before it runs a session for it.
 
-**What it exposes.** Nothing: it dials out to the RPC endpoints, the seats (by TCP, or to their relays) and the
-servers. Nothing listens, so strangers never see the pre-session pool of `pqtlsn-transport`.
+**What it exposes.** Without `[prover.direct]`, nothing: it dials out to the RPC endpoints, the seats (by TCP, or
+to their relays) and the servers. With it, the endpoint below, whose admission bounds (`pqtlsn-transport`'s
+`admission.rs`: handshakes, unclaimed links, four new connections a minute from one address) are what a
+published registration costs.
+
+### A seat in a browser tab: the pool prover's direct endpoint
+
+A seat in a browser tab cannot be dialed; it dials its prover. A pool prover with a public address serves it with
+nothing in the middle:
+
+```toml
+[devnet.prover.direct]
+bind   = "0.0.0.0:47930"             # the UDP port tabs dial (WebTransport)
+public = "203.0.113.7:47930"         # if tabs reach another address (a forwarded port)
+wait_s = 90                          # how long it waits for the tab of a request it takes up
+# secret = "~/.config/pqtlsn-sol/devnet/prover-direct.secret"   # the default; kept, the registration stays
+# map_ports = true                  # behind a home router: open the ports there (instead of `public`)
+# wss = { bind = "0.0.0.0:47931", fullchain = "...", privkey = "...", origins = [] }   # for tabs without UDP
+# wss = { bind = "127.0.0.1:47931", behind_proxy = true, url = "wss://prover.example.org", client_header = "x-forwarded-for" }
+```
+
+With `wss`, what a tab is handed is a link, not the bare registration: `direct=<registration>&wss=<URL>` (the
+URL ends with `/pqtlsn/<the ticket>`), in the order the tab tries them; the registration file, `prover
+registration` and the escrow page carry it whole.
+
+`prover run` binds it at start and keeps it open, prints its registration and writes it to
+`$PQTLSN_SOL_HOME/<profile>/prover-direct/registration.hex`, rewritten when its certificate hashes turn (every six
+days). `pqtlsn-sol prover registration --epochs 15 [--json]` prints the registrations of the coming epochs from the
+kept secret without binding anything, for a page that carries them (the escrow page's `proverDirect`). Publish
+it: its ticket admits a link, not a session, since the session runs only with the link whose far end proves the
+seat account's link key.
+
+It serves through the endpoint a pool request that **names this prover** (`--prover`) and lists no seat the
+profile has an entry for: the tab's holder was given this prover's registration, and the first seat the request
+lists is the one it waits for. It waits `wait_s` for the link whose far end proves that seat's key; a link from
+another tab, or from anyone holding the registration, is refused at its hello and it waits on. A request open to
+any prover is not served through a tab (no tab dials an unnamed prover).
+
+The requester: `pqtlsn-sol request create <URL> --pool --seat <the tab's seat account> --prover <the pool
+prover> --prover-fee <DREGG>` (or the escrow page's "A seat in a browser tab, served by a pool prover"). The tab's
+holder pastes the link into the seat page (`?chain=1`: the registration box, or the fragment
+`#direct=<registration>`, with `&wss=<URL>` when the prover has a wss listener) and presses Serve. Given a
+prover's link alone the tab serves whenever an OPEN request lists its seat (not struck from it, under an engine the
+tab runs), looking every 16 s from its own RPC endpoints and dialing again while the prover is busy with another
+seat or not yet waiting, until a session released; a fragment with `relay=` is one session at once.
 
 **Pricing.** A session costs the prover CPU and memory (see Costs, above), its
 transactions, and the buffer's rent until it is closed (returned); the response check adds to a session what
-DESIGN.md §5 measures. A session another prover beats to the `Commit` is unpaid. Set `min_fee` and
-`min_fee_checked` above that.
+DESIGN.md §5 measures, and each kilobyte of request about a sixth of a session. A session another prover beats to
+the `Commit` is unpaid. The floors left out of `[prover]` are the stock ones above (2,000, 2,900 and 330 DREGG,
+DESIGN.md §10, "Fees"), which are also the prover fee `request create --pool` offers by default; 0 in all three
+serves any fee.
 Settlement pays the prover fee into the keypair's associated DREGG token account.
 
 **Keys and backups.** The prover holds two long-term keys: its Solana keypair (the profile's: it commits, pays
@@ -201,47 +268,154 @@ request is closed, and a lost working directory costs that one request (it expir
 requester). Keep the working directory on a disk that is not shared with other users: until `Commit` it holds
 the pad, and in mode A the request's private bytes are only ever in the process.
 
-## The relay
+## No public address, no relay
 
-A prover without a public address (behind a home router, no forwarded port) reaches a browser seat through a
-relay: `pqtlsn relay`, run by someone with a public address. The tab dials the relay (WebTransport, or `wss://`
-where UDP is blocked), the prover dials the relay out over TCP, and the relay splices the two, carrying the
-session's link unread: that link is sealed end to end between seat and prover (ML-KEM-1024, then the prover's
-signed hello), and every seat refuses an unsealed one. The relay sees the fragment's ticket, so it could open
-the tab's side itself; the prover runs only with the seat's link key (read from the seat account, or
-`pqtlsn notarize --pin` off the chain path), so such a link is refused at its hello and the prover dials the relay again
-for its seat. A relay can delay or drop a session, but not read it, alter it, or answer in the seat's place.
-The relay reads no chain; it serves the provers its operator lists.
+A tab dials its prover; it needs a way in. Before a relay, two need nobody in the middle.
 
-**Running a relay.**
+**Your own proxy or tunnel** (a VPS with Caddy or nginx and a name, or cloudflared, ngrok, a Tailscale Funnel): the
+prover's wss listener speaks plain WebSocket on a loopback port, the proxy terminates TLS for its name and forwards
+WebSocket upgrades there with the path unchanged, and the tab dials `wss://<the name>[/prefix]/pqtlsn/<ticket>`.
 
 ```sh
-pqtlsn relay --webtransport 0.0.0.0:47970 --secret /var/lib/pqtlsn-relay/relay.secret \
-    --registration-out /var/lib/pqtlsn-relay/registration.hex \
-    --provers-listen 0.0.0.0:47972 --provers /etc/pqtlsn-relay/provers
+pqtlsn notarize <URL> --notary-webtransport 127.0.0.1:47930 --notary-wss 127.0.0.1:47931 \
+    --wss-behind-proxy --wss-url wss://prover.example.org --wss-client-header x-forwarded-for --pin <seat>
+# Caddy:  prover.example.org { reverse_proxy /pqtlsn/* 127.0.0.1:47931 }
+# cloudflared:  cloudflared tunnel --url http://127.0.0.1:47931   (its client header: cf-connecting-ip)
 ```
 
-`--provers` lists one SHA3-256 (hex) of a prover's ML-DSA-87 public key per line: the pin `pqtlsn-sol prover run`
-prints at start (or the `pin` of `pqtlsn notary key --seed-file FILE` for `pqtlsn notarize --prover-key FILE`). A prover proves its key over the relay's fresh
-challenge and the session id before it is paired; any other connection is refused. The relay needs the UDP port
-and the TCP port reachable (`--public` if it is behind a forwarded or 1:1-NATed address). The registration
-(`--registration-out`, logged too) is public within the relay's circle: its provers pass it to their seats. Its
-certificate hashes turn every six days and the relay rewrites the file when they do; `--secret` keeps the
-ticket the same across restarts. `--wss ip:port` with `--wss-cert` and `--wss-key` adds the `wss://` listener
-for tabs whose network blocks UDP (a WebPKI certificate for the relay's IP address,
-re-read when its files change; the tab's page carries `?wss=<port>`). Bounds: 256 MiB per session (both ways;
-`--session-cap-mib`), 30 s for a half to meet its counterpart, the admission bounds of a prover's own endpoint
-on both sides. The relay logs one JSON line per splice (session, bytes each way, how it ended).
+It prints the seat's page fragment, `#wss=<URL>&direct=<registration>` (wss first: a tunnel carries TCP only);
+`--registration-out` writes the same. In a sol profile: `[<profile>.prover.direct.wss]` with `behind_proxy = true`,
+`url` and `client_header`, `bind` on loopback. The listener refuses to bind anything but a loopback address.
+Every connection then comes from the proxy, so the admission bounds count each browser by the address the proxy
+reports in `--wss-client-header` (the last element of it: the one the proxy wrote, not one the browser sent), and
+only after the request asked for the ticket's path from an allowed origin; a stranger without the ticket spends no
+browser's rate. Name a header your proxy sets on every request: one it passes through untouched lets a browser
+choose its own address, which spreads it over many sources' bounds but never past the bounds counted over all
+sources (32 handshakes, 4 unclaimed links). Without a header, all browsers share one source's bounds: one
+unclaimed link and four new ones a minute, enough for one seat. The proxy carries the sealed link and can delay or
+cut it, as a relay can; it cannot read it or answer as the seat.
 
-**Proving through one.** A seat entry with `relay = "relay.example.org:47972"` and `relay_registration =
+**Your router's own mapping** (`pqtlsn notarize --map-ports`, `prover bridge --direct-map-ports`,
+`[prover.direct] map_ports = true`): the prover asks the default gateway for a mapping of its WebTransport UDP port
+(and the wss TCP port, when the tab dials it at its IP address) by PCP, then NAT-PMP, then UPnP-IGD, puts the
+router's public address in the registration, renews the mapping at half its lifetime and removes it at exit. A
+router whose own public side is a carrier-grade or a second NAT's address (100.64.0.0/10, a private address) gives
+a mapping no tab can reach: it is removed at once and the prover says so. A UPnP device is followed only at the
+address that answered the search, on this host's own network. This fails behind carrier-grade NAT (most cellular
+networks) and on managed networks; then use a tunnel, or a relay.
+
+A seat entry with `relay` tries this first, every session (`relay_map_ports = false` turns it off): the prover
+binds a UDP port of its own (fixed by a secret kept beside the pairing, `relay-<name>/direct.secret`, so the
+fragment stays the same while the router's address does), asks the router to map it, and if it can, writes the
+fragment `#prover_direct=<its registration>&direct=<the relay's registration>&relay=<pairing>`. The tab tries the
+prover's endpoint, then the relay; the prover takes whichever link proves the seat's key first and closes its
+other way in. A router that maps nothing costs a few seconds and leaves the relay alone, and its fragment as
+before.
+
+## The relay
+
+A relay is needed for one pairing only: a seat in a browser tab and a prover with no public address (behind a
+home router, no forwarded port). Every other pairing runs with nothing in the middle, and for public data even
+that pairing needs none: a pool prover with a public address serves the tab
+([above](#a-seat-in-a-browser-tab-the-pool-provers-direct-endpoint)). The relay is for proving a private
+credential yourself. The tab dials the relay
+(WebTransport, or `wss://` where UDP is blocked), the prover dials the relay out over TCP, and the relay splices
+the two, carrying the session's link unread: that link is sealed end to end between seat and prover (ML-KEM-1024,
+then the prover's signed hello), and every seat refuses an unsealed one. The relay sees the fragment's ticket, so
+it could open the tab's side itself; the prover runs only with the seat's link key (read from the seat account, or
+`pqtlsn notarize --pin` off the chain path), so such a link is refused at its hello and the prover dials the relay
+again for its seat. A relay can delay or drop a session, but not read it, alter it, or answer in the seat's place.
+Under the asymmetric engine a cut after `Commit` leaves the request unreleased (EXPIRED_UNRELEASED, nobody logged);
+under the authenticated engine the seat releases alone.
+
+**Who a relay serves.** Anyone, with nobody enrolled: a prover is admitted by proving, over the relay's fresh
+challenge, that its Solana key may commit an OPEN request of the program before the request's deadline (the
+requester of a self request; the named prover, or anyone, for a pool request), with at least the relay's
+`--min-fees` of prover and seat fee escrowed. The relay reads the request account from its own RPC endpoints, and
+reads it again every 15 seconds while the session runs: the session is cut when the request closes or another key
+commits it. An operator who wants a closed circle gives `--provers FILE` instead (the provers' ML-DSA-87 pins,
+reading no chain); `pqtlsn relay`, the notary's own, has only that form.
+
+**Running one.** Standalone, or as a flag on a daemon that already runs:
+
+```sh
+pqtlsn-sol relay --listen 0.0.0.0:47970                      # UDP 47970 for tabs, TCP 47970 for provers
+pqtlsn-sol prover run --relay 0.0.0.0:47970                  # beside a pool prover
+pqtlsn-sol seat run <name> --relay 0.0.0.0:47970             # beside a seat daemon
+pqtlsn relay --webtransport 0.0.0.0:47970 --provers-listen 0.0.0.0:47972 --secret relay.secret --provers provers
+```
+
+The secret and the registration (`registration.hex`, rewritten when the WebTransport certificate hashes turn,
+every six days) are kept in `$PQTLSN_SOL_HOME/<profile>/relay/`. Give provers the address and the registration
+(`--public` / `--relay-public` if the relay is behind a forwarded or 1:1-NATed address). `pqtlsn-sol relay --wss
+ip:port --wss-cert ... --wss-key ...` adds the `wss://` listener for tabs whose network blocks UDP (a WebPKI
+certificate for the relay's IP address, re-read when its files change), or `--wss 127.0.0.1:port
+--wss-behind-proxy --wss-url wss://<name>` behind a web server the relay's host already runs; the registration file
+then holds the relay's link, `direct=<registration>&wss=<URL>`, and provers pass it on as they pass the
+registration. The
+relay logs one JSON line per splice: session, prover key, request, bytes each way, how it ended, egress spent today.
+
+A relay beside a daemon does not carry what its host serves itself, and refuses it with its own code ("the relay's
+operator also serves this request"): beside `seat run`, a request that also lists that seat (cutting the tab's
+link would send the prover to the next listed seat, the daemon's own); beside `prover run`, a request that prover
+could commit, for any other key (it would be stalling a rival). An attested seat runs in a seat image and starts
+no relay.
+
+**Bounds.** The relay is built to run for strangers on the smallest cloud machine (Google's e2-micro: 1 GB of
+RAM, a shared core). Every way to make it hold memory, a socket, a thread, CPU or egress is bounded
+(`pqtlsn_transport::relay::Limits`; the defaults below, and the flags `--relay-sessions`, `--relay-waiting`,
+`--relay-session-cap-mib`, `--relay-egress-gib-per-day`), and each bound has a test with a hostile peer
+(`crates/pqtlsn-transport/src/relay.rs` and `tests/relay.rs`; `sol/client/src/relay.rs` and
+`sol/client/tests/relay_vouched.rs`):
+
+| a peer that | is bounded by (default) | test |
+|---|---|---|
+| opens TCP connections and says nothing | prover side: 32 in their hello at once, 2 per address, closed at the 10 s hello deadline; one past the bound gets its refusal byte at once | `silent_prover_connections_are_bounded_and_dropped_at_the_hello_deadline` |
+| reconnects fast | 12 new connections per address a minute on each side, refused before a thread is spent | `a_reconnect_storm_from_one_address_is_refused_by_rate` |
+| drips its hello a byte at a time | one absolute hello deadline (10 s), not a timeout per read | `a_slow_drip_hello_ends_at_the_hello_deadline` |
+| opens a QUIC or TLS handshake and stalls | the browser side's admission: 32 handshakes at once, 10 s each, a stateless Retry first for QUIC | the endpoints' own, `tests/webtransport.rs`, `tests/wss.rs` |
+| is a half that never pairs | 30 s to pair; 32 waiting at once on each side, the next refused "full" | `unpaired_halves_are_bounded_and_dropped_at_the_pairing_timeout` |
+| holds many halves from one address | 4 per address (an IPv4 address or an IPv6 /64) on each side, waiting or spliced | `one_address_holds_at_most_per_source_halves` |
+| runs many sessions for one key or one request | 2 per prover key, 1 per request at a time | `one_key_and_one_voucher_hold_at_most_their_halves` |
+| proves a key nothing vouches for, or forges the proof | refused before pairing, with its reason | `the_checks_refusal_reaches_the_prover`, `the_key_that_may_commit_an_open_funded_request_is_admitted`, `a_prover_whose_key_may_commit_an_open_request_is_spliced_and_others_are_not` |
+| keeps a session after its request closed or another key committed it | the check asked again every 15 s; the splice cut | `a_voucher_that_closes_cuts_the_session_and_a_replayed_ticket_pairs_with_nothing`, `a_closed_voucher_or_a_wrong_proof_is_refused_and_a_closing_one_cuts`, `a_session_holds_while_its_request_is_open_or_committed_by_its_key` |
+| replays a ticket | a second browser for a running session is refused "busy"; after it, the ticket pairs only with a prover the check admits now | `a_voucher_that_closes_cuts_the_session_and_a_replayed_ticket_pairs_with_nothing` |
+| starts many sessions | 32 spliced at once | `at_most_sessions_splices_run_at_once` |
+| moves a huge session | 160 MiB a session, both ways summed (the largest measured session, authenticated with the response check, moves about 141 MB) | `the_session_cap_ends_a_splice`, `the_session_cap_ends_a_splice_over_wss` |
+| holds a session open, slowly or silently | 20 minutes from the splice; 15 minutes with no byte either way; 10 s for the other direction once one side has closed (a release phase can sit quiet while the seat waits for the commitment and its window, about 14 minutes at most) | `a_held_session_ends_at_its_deadline_and_a_quiet_one_at_idle` |
+| sends faster than the other end reads | held, not buffered: each direction of a splice is one thread with one 64 KiB buffer; a browser link holds 256 KiB each way and QUIC windows of 2 MiB (wss: 256 KiB unsent), and a full one stops reading so QUIC's or TCP's flow control holds the sender; a prover socket's kernel buffers are asked at 256 KiB | `a_flood_is_held_by_flow_control_not_buffered_or_cut`, `a_flooding_browser_is_held_within_the_relays_buffers` (WebTransport and wss) |
+| sends while the other end sends | the two directions never wait on each other | `a_splice_does_not_wedge_when_both_ends_send_at_once` |
+| uses up the day's traffic | 4 GiB of egress a UTC day: each splice reserves its whole cap when it starts and returns what it did not use, so the day never passes the budget; past it, new sessions are refused "egress budget for today is spent" until midnight UTC | `the_egress_budget_reserves_each_cap_and_spends_what_moved` |
+| relays for a tab seat while its host's seat is also listed, or for a rival pool prover | refused, "the relay's operator also serves this request" | `a_relay_does_not_carry_what_its_host_serves` |
+
+**Worst case on an e2-micro.** Memory (`Limits::memory_bound`, checked by
+`the_default_bounds_fit_a_one_gigabyte_machine`): 32 spliced sessions at 5.6 MiB each (a browser link's queues and
+QUIC windows, 4.5 MiB; a prover socket's kernel buffers, 1 MiB as Linux doubles them; two splice buffers), 180 MiB;
+32 browser links not yet spliced at 2.25 MiB each (what one can send before the relay reads past its hello), 72 MiB,
+and 32 in their handshake at about 64 KiB, 2 MiB; 64 prover sockets in their hello or waiting at 1 MiB, 64 MiB:
+**318 MiB**, plus about 300 threads' touched stacks (under 20 MiB) and the process itself (9.7 MB resident idle,
+measured). That leaves the e2-micro's 1 GB room for the system. Egress: at most **4 GiB a day** by default, about
+$0.37 to $0.52 a day at internet egress list prices of $0.085 to $0.12 a GB (prices not re-checked today); an
+asymmetric session moves about 21 MB and an authenticated one 85 MB, so a day carries about 190 or 47 of them.
+Ingress is not billed. CPU is bounded by the same rates: per connection a QUIC or TLS handshake (one ECDSA
+signature), a prover's proof check (one Ed25519 verification and two RPC reads, or one ML-DSA-87 verification),
+then AES-GCM or ChaCha20 both ways on what is carried.
+
+What a relay still allows: someone with many addresses and many OPEN requests can fill its 32 sessions with quiet
+ones and deny the relay to others until their deadlines; each such session costs them an OPEN request (its rent,
+returned at close) and every four an address. A relay operator can refuse anyone, and sees both IP addresses, the
+prover's key, the request, and the session's byte counts and timing.
+
+**Proving through one.** A seat entry with `relay = "relay.example.org:47970"` and `relay_registration =
 "registration.hex"` (above) is reached that way by `ask` and `prover run`: the prover draws a session id and a
-ticket and writes the page fragment `#direct=<relay registration>&relay=<session id><ticket>` to
+ticket and writes the page fragment `#direct=<relay registration>[&wss=<relay URL>]&relay=<session id><ticket>` to
 `$PQTLSN_SOL_HOME/<profile>/relay-<name>/fragment`, keeps the pairing beside it so the tab's fragment stays the
-same for every session (until the relay's registration turns), and waits for the tab. The fragment is a secret
-for that tab: the relay pairs a browser with this prover only when the browser's ticket hashes to the prover's
-tag, so a stranger who knows the relay cannot take the tab's place. Off the chain, `pqtlsn notarize --notary-relay
-... --notary-relay-registration ... --prover-key ... --pin <the seat's key>` does the same and reads no chain
-(`--notary-relay-pairing FILE` keeps the pairing, `--fragment-out` writes the fragment).
+same for every session (until the relay's registration turns), and waits for the tab, proving to the relay that
+its key may commit the request. The fragment is a secret for that tab: the relay pairs a browser with this prover
+only when the browser's ticket hashes to the prover's tag, so a stranger who knows the relay cannot take the tab's
+place. A refusal worth waiting on (no tab yet, busy, full, rate-limited) is dialed again after a pause; any other
+ends the attempt with the relay's reason. Off the chain, `pqtlsn notarize --notary-relay ...
+--notary-relay-registration ... --prover-key ... --pin <the seat's key>` does the same with an operator's relay and
+reads no chain (`--notary-relay-pairing FILE` keeps the pairing, `--fragment-out` writes the fragment).
 
-What a relay does not do: it is not paid (its operator serves the provers it lists for its own reasons), and
-it does not check a sol-pqtlsn request (the request names no relay).
+A relay is not paid by the protocol: the chain cannot see that relaying happened, and a session costs it cents.

@@ -354,8 +354,9 @@ impl World {
         self.track(krate, version);
         let req = self.fulfilled(krate, version, seat, checksum, requester);
         let art = self.artifact(krate, version);
-        let sr = lf::seat_reading(&self.sentry_program, &art, &self.seats[seat]);
-        let ix = self.sentry_ix().record(keeper.pubkey(), self.sentry, art, req, self.seats[seat], true);
+        let prover = self.prover.unwrap_or(*requester);
+        let sr = lf::seat_reading(&self.sentry_program, &art, &self.seats[seat], &prover);
+        let ix = self.sentry_ix().record(keeper.pubkey(), self.sentry, art, req, self.seats[seat], Some(prover));
         let cu = self.send(&[ix], keeper, &[])?;
         println!("record with the seat's reading {cu} CU");
         Ok(sr)
@@ -425,9 +426,12 @@ fn the_sentry_keeps_each_seats_first_reading_and_its_requester() {
     assert_eq!((got.requester, got.reading.seat, got.reading.checksum), (requester, w.seats[1], [0xc3; 32]));
     assert_eq!(got.key, rs::artifact_key(&Keccak256, b"serde", b"1.0.215"));
     assert_eq!((got.sentry, got.artifact), (w.sentry, w.artifact("serde", "1.0.215")));
-    // A second reading from the same seat leaves the first; the artifact compares it as before.
+    // A second reading from the same seat through the same prover leaves the first; the artifact
+    // compares it as before.
     let other = unique();
+    w.prover = Some(requester);
     w.record(&keeper, "serde", "1.0.215", 1, &[0xc3; 32], &other).unwrap();
+    w.prover = None;
     assert_eq!(rs::SeatReading::from_bytes(&w.svm.get_account(&sr).unwrap().data).unwrap().requester, requester);
     let art = w.svm.get_account(&w.artifact("serde", "1.0.215")).unwrap().data;
     assert_eq!(rs::History::read(&art).unwrap().count, 2);
@@ -435,14 +439,16 @@ fn the_sentry_keeps_each_seats_first_reading_and_its_requester() {
     w.track("log", "0.4.10");
     let req = w.fulfilled("log", "0.4.10", 0, &[0xb2; 32], &requester);
     let art = w.artifact("log", "0.4.10");
-    let wrong = lf::seat_reading(&w.sentry_program, &art, &w.seats[2]);
-    let mut ix = w.sentry_ix().record(keeper.pubkey(), w.sentry, art, req, w.seats[0], true);
-    ix.accounts[6] = AccountMeta::writable(wrong);
-    let e = w.send(&[ix], &keeper, &[]).unwrap_err();
-    assert!(e.contains("InvalidSeeds"), "{e}");
+    for wrong in [lf::seat_reading(&w.sentry_program, &art, &w.seats[2], &requester), lf::seat_reading(&w.sentry_program, &art, &w.seats[0], &other)]
+    {
+        let mut ix = w.sentry_ix().record(keeper.pubkey(), w.sentry, art, req, w.seats[0], Some(requester));
+        ix.accounts[6] = AccountMeta::writable(wrong);
+        let e = w.send(&[ix], &keeper, &[]).unwrap_err();
+        assert!(e.contains("InvalidSeeds"), "another seat's or another prover's address: {e}");
+    }
     // The seat's attestation account must be the one at its address, whether it exists or not:
     // nobody records a reading with an attested seat's record left out.
-    let mut ix = w.sentry_ix().record(keeper.pubkey(), w.sentry, art, req, w.seats[0], true);
+    let mut ix = w.sentry_ix().record(keeper.pubkey(), w.sentry, art, req, w.seats[0], Some(requester));
     ix.accounts[4] = AccountMeta::readonly(unique());
     assert_eq!(code(&w.send(&[ix], &keeper, &[]).unwrap_err()), rs::refuse::ACCOUNT);
 }
@@ -1019,4 +1025,32 @@ fn removing_the_measurement_stops_new_readings_and_keeps_old_ones() {
     w.seal(att).unwrap();
     w.fill(att, old, t, 0).unwrap();
     assert_eq!(balance(&w.svm, &t), BOUNTY, "an attestation's own lists decide what it counts");
+}
+
+/// A seat's reading is its first through each prover: a reading recorded first through a prover
+/// the sentry takes and an attestation does not list never stands in the place of the same seat's
+/// reading through a prover the attestation lists, which then counts (the attestation counts the
+/// seat once). Without the prover in the seat reading's address, that first reading would block
+/// the seat for the attestation until its payer closed it.
+#[test]
+fn a_first_reading_through_an_unlisted_prover_does_not_block_the_seat() {
+    let mut w = World::new();
+    let (k, t) = keeper(&mut w);
+    let (stranger, listed) = (unique(), unique());
+    w.provers = vec![listed];
+    let att = w.attest(&lock3(), 1, false).unwrap();
+    w.seal(att).unwrap();
+    // The sentry takes any prover: the stranger's reading is the seat's first.
+    w.prover = Some(stranger);
+    let first = w.record(&k, "anyhow", "1.0.93", 0, &[0xa1; 32], &k.pubkey()).unwrap();
+    assert_eq!(code(&w.fill(att, first, t, 0).unwrap_err()), la::refuse::PROVER);
+    // Through the listed prover: the same seat's reading at its own address, which counts.
+    w.prover = Some(listed);
+    let second = w.record(&k, "anyhow", "1.0.93", 0, &[0xa1; 32], &k.pubkey()).unwrap();
+    assert_ne!(first, second);
+    assert_eq!((seat_reading(&w, &first).reading.submitter, seat_reading(&w, &second).reading.submitter), (stranger, listed));
+    w.fill(att, second, t, 0).unwrap();
+    assert_eq!(balance(&w.svm, &t), BOUNTY);
+    let d = w.view(&att);
+    assert_eq!(View::new(&d).unwrap().entry(0).unwrap().counted, &w.seats[0][..]);
 }

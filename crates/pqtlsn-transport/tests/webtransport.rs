@@ -10,9 +10,14 @@ use pqtlsn_transport::wt::{dial, WtConfig, WtEndpoint};
 use std::time::{Duration, Instant};
 
 fn endpoint(bounds: Bounds, secret: &[u8]) -> (WtEndpoint, Registration) {
-    let ep =
-        WtEndpoint::bind(WtConfig { bind: "127.0.0.1:0".parse().unwrap(), public: None, secret: secret.to_vec(), admission: Admission::new(bounds) })
-            .unwrap();
+    let ep = WtEndpoint::bind(WtConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        public: None,
+        secret: secret.to_vec(),
+        admission: Admission::new(bounds),
+        buffers: pqtlsn_transport::pipe::Buffers::PROVER,
+    })
+    .unwrap();
     let reg = ep.registration().unwrap();
     assert_eq!(reg.ticket, ep.ticket());
     (ep, reg)
@@ -52,7 +57,7 @@ fn webtransport_link_carries_megabytes_both_ways_in_order() {
         for c in d2.chunks(100_003) {
             a.link.send(c).unwrap();
         }
-        assert_eq!(read_exact(a.link.as_mut(), u2.len()), u2);
+        assert_eq!(read_exact(&mut a.link, u2.len()), u2);
         a.link.send(b"bye").unwrap();
         drop(a);
         ep

@@ -17,6 +17,8 @@
 //!   (`pqtlsn_wire::table`) accepts and its deployment exist, and for every other who refuses it,
 //!   where, and with which message: the one table every sol-pqtlsn component decides by.
 //! * [`account`], [`ix`]: the program's accounts and instructions.
+//! * [`fees`]: the least fees a seat and a prover take for a request, and the stock ones a client
+//!   offers.
 //! * [`accept`]: the seats (by address, or by an attested seat's measurement) and provers an
 //!   application accepts answers from.
 //! * [`cluster`]: the Solana clusters the clients know by name, and mainnet's notice.
@@ -31,6 +33,7 @@ pub mod attest;
 pub mod cluster;
 pub mod context;
 pub mod deployment;
+pub mod fees;
 pub mod ix;
 pub mod jorts;
 pub mod policy;

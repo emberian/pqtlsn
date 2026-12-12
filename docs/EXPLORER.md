@@ -46,24 +46,29 @@ account is closed:
 5. the seat's Jorts Everyday80 signature on its endorsement, verified under the seat's key over the
    endorsement digest in the order `layouts.json` gives (`endorsement_digest`; `docs/LAYOUTS.md`, "Seat
    endorsement message"): Keccak-256 of the domain, the program, the request, its instance (its creation slot:
-   the account's `CREATED_SLOT`, or the slot of its `CreateRequest` once closed), the seat, the statement
-   digest, the `Commit`'s `R`, the lock and the commit-by slot (`jorts.js` is the verifier of
-   `sol/wire/src/jorts.rs`). An address whose request was closed and created again is read as its latest
-   instance;
+   the account's `CREATED_SLOT`, or the slot of its `CreateRequest` once closed), its attempt (the account's
+   `ATTEMPT`, or the number of `Reopen`s before the `Commit` once closed), the seat, the statement digest, the
+   `Commit`'s `R`, the lock and the commit-by slot (`jorts.js` is the verifier of `sol/wire/src/jorts.rs`). An
+   address whose request was closed and created again is read as its latest instance;
 6. each record opened with TLS 1.3's key schedule and ChaCha20-Poly1305, every tag checked;
 7. each query the request asked (from its account, or from its `CreateRequest` once closed) answered by
    the program's own extractor, `pqtlsn-sol-extract` built to wasm (`explorer/wasm`, built by
    `seat/build.sh`), on the decrypted response; while the account exists, compared with the result the
    program stored; and what the registry sentry stored from the response, found in the decrypted body;
-8. the request template the seat checked (private ranges marked), whose Keccak-256 must be the request's
-   template digest.
+8. a pool request's template, rebuilt from the `Write`s into the template buffer its `CreateRequest` names
+   (written before it, frozen by it), whose Keccak-256 must be the request's template digest.
 
-A request's page shows the seats it lists and, once committed, the one that served, the commit-by slot its
-endorsement signed, the slot the `Commit` landed at and the release end (`COMMIT_BY` plus
-`RELEASE_WINDOW_SLOTS`, the last slot a release lands). A seat's page counts the commitments it endorsed, its
-releases and its silences. A silence is `EXPIRED_SEAT_SILENT`: a commitment under the authenticated engine that
+A request's page shows the seats it lists, the struck ones marked, the engines it accepts, its attempt and, once
+committed, the one that served, the commit-by slot its endorsement signed, the slot the `Commit` landed at and the
+release end (`COMMIT_BY` plus `RELEASE_WINDOW_SLOTS`, the last slot a release lands). Each attempt a `Reopen`
+ended is shown once, from the ledger: its `Commit` with the seat's endorsement checked for that attempt, the
+release end that passed, and the `Reopen`, with the seat it struck (its `pqtlsn/silent` log) or none under the
+asymmetric engine, and the bond it returned. A failed transaction's refusal is named in `pqtlsn-sol`'s words
+(`words.js` `PROGRAM_ERRORS`, checked against `sol/client/src/errors.rs`). A seat's page counts the commitments it endorsed, its
+releases and the silences settled against it (a `Reopen` names the request, not the seat, so a strike shows on the
+request's page). A settled silence is `EXPIRED_SEAT_SILENT`: a commitment under the authenticated engine that
 landed before the commit-by slot the seat signed, which the seat did not release by the release end that slot
-sets, logged against it. An `EXPIRED_UNRELEASED`
+sets and nobody reopened before the deadline, logged against it. An `EXPIRED_UNRELEASED`
 request (the asymmetric engine) is shown beside it and counted against nobody: there the seat's silence and a
 prover's failed proof look alike. A request that expired uncommitted asked the seat for nothing on-chain. The
 contradictions page groups answers to the same server, template and query and shows those that differ, with
@@ -114,5 +119,5 @@ The page tests run headless Chromium through Playwright (`PLAYWRIGHT=<path to pl
 are skipped where it is not installed. The recorded runs replay what the page asked devnet. One of them
 changes a single ciphertext byte of a `Write`, and the page must then show the record's tag and `R` failing
 while the seat's endorsement, which names the `R` the `Commit` carries, still verifies. The decoder tests
-change each field of an endorsement alone (the lock, the commit-by slot, the instance, `R`, the token) and
-find that only the checks that read it fail.
+change each field of an endorsement alone (the lock, the commit-by slot, the instance, the attempt, `R`, the
+token) and find that only the checks that read it fail.

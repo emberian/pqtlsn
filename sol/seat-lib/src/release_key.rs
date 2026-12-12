@@ -99,8 +99,8 @@ impl LeafJournal {
 /// seat's process restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Journaled {
-    /// The endorsement as signed: the request and its instance, the statement digest, `R`, the
-    /// lock and the commit-by slot (the program and seat are the journal's own).
+    /// The endorsement as signed: the request, its instance and attempt, the statement digest,
+    /// `R`, the lock and the commit-by slot (the program and seat are the journal's own).
     pub endorsement: Endorsement,
     /// The statement's engine byte (`pqtlsn_wire::statement::ENGINE_AUTHENTICATED` or
     /// `ENGINE_ASYMMETRIC`): only an authenticated-engine session is released after a restart.
@@ -122,9 +122,10 @@ pub trait Journal: Send + Sync {
 }
 
 impl Journaled {
-    /// The journal line of `self`: `endorsed <request> <instance> <statement digest> <R> <lock>
-    /// <commit_by> <engine> <token> <masked>` (hex; the slots and the engine decimal). The program
-    /// and the seat are the journal's own (its first line, `key <seat hex>`, names the seat).
+    /// The journal line of `self`: `endorsed <request> <instance> <attempt> <statement digest> <R>
+    /// <lock> <commit_by> <engine> <token> <masked>` (hex; the slots, the attempt and the engine
+    /// decimal). The program and the seat are the journal's own (its first line, `key <seat hex>`,
+    /// names the seat).
     #[must_use]
     pub fn line(&self) -> String {
         let e = &self.endorsement;
@@ -132,6 +133,7 @@ impl Journaled {
             "endorsed".to_string(),
             hex(&e.request),
             e.instance.to_string(),
+            e.attempt.to_string(),
             hex(&e.statement_digest),
             hex(&e.resp_commit),
             hex(&e.lock),
@@ -147,13 +149,14 @@ impl Journaled {
     /// of another format.
     #[must_use]
     pub fn parse(fields: &[&str], program: &[u8; 32], seat: &[u8; 32]) -> Option<Self> {
-        let ["endorsed", request, instance, digest, resp, lock, commit_by, engine, token, masked] = fields[..] else { return None };
+        let ["endorsed", request, instance, attempt, digest, resp, lock, commit_by, engine, token, masked] = fields[..] else { return None };
         let h32 = parse_hex_array::<32>;
         Some(Self {
             endorsement: Endorsement {
                 program_id: *program,
                 request: h32(request)?,
                 instance: instance.parse().ok()?,
+                attempt: attempt.parse().ok()?,
                 seat: *seat,
                 statement_digest: h32(digest)?,
                 resp_commit: h32(resp)?,
@@ -438,6 +441,7 @@ mod tests {
             program_id: [1; 32],
             request: [account; 32],
             instance: 7,
+            attempt: 2,
             seat: [3; 32],
             statement_digest: [2; 32],
             resp_commit: [4; 32],

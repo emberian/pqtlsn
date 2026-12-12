@@ -306,9 +306,9 @@ pub fn artifact(sentry_program: &Address, sentry: &Address, krate: &str, version
     crate::pda(&[pqtlsn_registry_sentry::layout::artifact::SEED, sentry.as_ref(), &key], sentry_program)
 }
 
-/// A seat's reading of an artifact.
-pub fn seat_reading(sentry_program: &Address, artifact: &Address, seat: &Address) -> Address {
-    crate::pda(&[SR::SEED, artifact.as_ref(), seat.as_ref()], sentry_program)
+/// A seat's first reading of an artifact through the prover `submitter` (the request's submitter).
+pub fn seat_reading(sentry_program: &Address, artifact: &Address, seat: &Address, submitter: &Address) -> Address {
+    crate::pda(&[SR::SEED, artifact.as_ref(), seat.as_ref(), submitter.as_ref()], sentry_program)
 }
 
 /// Every seat reading of `sentry` (of the sentry program `sentry_program`): `(address, reading)`.

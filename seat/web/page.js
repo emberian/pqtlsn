@@ -3,24 +3,27 @@
 // modules and the wasm are fetched from this origin, their SHA-256 compared with the manifest's,
 // and only then run (the worker and modules from blob: URLs of exactly the checked bytes).
 //
-// In the fragment (never sent to any server; the registration is a secret: its ticket admits the
-// seat, crates/pqtlsn-transport/src/registration.rs):
-//   #direct=<hex>              the prover's registration (86 or 98 bytes): its WebTransport
+// In the fragment (never sent to any server; the link is a secret: its ticket admits the seat,
+// crates/pqtlsn-transport/src/registration.rs `Link`), each at most once, the transports tried in
+// the order they come (wss.js `fragmentLink`):
+//   direct=<hex>               the prover's registration (86 or 98 bytes): its WebTransport
 //                              endpoint's address, the ticket and the certificate hashes (wt.js).
-//   &relay=<hex>               with direct= naming a relay (`pqtlsn relay`): the session id (32
-//                              bytes) and ticket (32 bytes) of the prover behind it, which the
+//   wss=<url>                  its wss listener, wss://<host>[:port][/prefix]/pqtlsn/<ticket>: at the
+//                              prover's IP address, or a name behind its own web server or tunnel
+//                              (wss.js); beside direct=, for the same ticket.
+//   relay=<hex>                with direct= or wss= naming a relay (`pqtlsn relay`): the session id
+//                              (32 bytes) and ticket (32 bytes) of the prover behind it, which the
 //                              page sends the relay first (relay.js); the relay then splices this
 //                              stream to that prover. A secret for this seat as the registration is.
-// A direct= in the query is refused: the query goes to whoever serves the page.
+//   prover_direct=, prover_wss= beside relay=: the prover's own endpoint (its router mapped a port
+//                              for it), tried before the relay.
+// direct= or wss= in the query is refused: the query goes to whoever serves the page.
 // Parameters in the query:
 //   chain=1                    a deferred-release session for a request account (chain.js); this is also what the page
 //                              offers when neither #direct= nor link= names a session
 //   link=ws://host:port/link   a session through a WebSocket bridge to the prover
 //   mode=jspi|sab              how the worker blocks (default: jspi where available)
-//   transport=webtransport|wss only this transport for #direct= (no fallback)
-//   wss=<port>                 the prover's wss listener (`pqtlsn notarize --notary-wss`) on the registration's
-//                              address, for a network that blocks UDP: dialed with the registration's
-//                              ticket (wss.js) after WebTransport fails, or alone under transport=wss
+//   transport=webtransport|wss only this one of the fragment's transports (no fallback)
 //   server=<name>              a server name this seat attests (repeatable; default any)
 //   engine=asymmetric|authenticated (repeatable; default both)
 //   report=1                   POST what was measured to this origin's /result (the local runner)
@@ -28,9 +31,9 @@
 
 const q = new URLSearchParams(location.search);
 const fragment = new URLSearchParams(location.hash.slice(1));
-if (q.has("direct")) throw new Error("the registration goes in the fragment (#direct=...), never the query: the query reaches the page's server");
-const directParam = fragment.get("direct");
-const relayParam = fragment.get("relay");
+for (const k of ["direct", "wss"]) if (q.has(k)) throw new Error(`${k}= goes in the fragment (#${k}=...), never the query: the query reaches the page's server`);
+/** Whether the fragment names a way to the prover (a link: wss.js `fragmentLink`). */
+const fragmentNamesLink = ["direct", "wss", "relay"].some((k) => fragment.has(k));
 const $ = (id) => document.getElementById(id);
 window.seatEvents = [];
 window.seatDone = false;
@@ -117,35 +120,39 @@ function wsStream(url) {
 }
 
 function registrationBytes(h) {
-  if (!/^([0-9a-f]{2})+$/i.test(h)) throw new Error("direct= must be the registration in hex");
+  if (!/^([0-9a-f]{2})+$/i.test(h)) throw new Error("relay= must be hex");
   return Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
 }
 
-/** Open the stream to the prover: from its registration (hex) if given, else the bridge.
+/** The fragment's link ({direct?, wss?, wssFirst?, relay?}, wss.js `fragmentLink`), or null. */
+async function pageLink() {
+  return fragmentNamesLink ? (await load("wss.js")).fragmentLink(fragment) : null;
+}
+
+/** Open the stream to the prover: over the transports `link` names ({direct, wss, wssFirst}), in its
+ * order and within transport=, the next tried when one fails; without a link, the bridge.
  * Resolves to the stream with `.transport` naming what carries it. */
-async function openStream(direct) {
-  if (direct) {
-    const wt = await load("wt.js");
-    const reg = wt.decodeRegistration(registrationBytes(direct.trim()));
-    const only = q.get("transport");
-    if (only && only !== "webtransport" && only !== "wss") throw new Error("transport= is webtransport or wss");
-    const wssPort = Number(q.get("wss")) || 0;
-    if (only === "wss" && !wssPort) throw new Error("transport=wss: the page needs wss=<port> (pqtlsn notarize --notary-wss)");
-    const overWss = async () => {
-      const wss = await load("wss.js");
-      return Object.assign(await wss.dialWss(wss.wssTicketUrl(reg, wssPort)), { transport: "wss" });
-    };
-    if (only === "wss") return overWss();
-    if (!wt.available() && wssPort && !only) return overWss();
+async function openStream(link) {
+  if (!link) return Object.assign(await wsStream(defaultLink()), { transport: "websocket" });
+  const only = q.get("transport");
+  if (only && only !== "webtransport" && only !== "wss") throw new Error("transport= is webtransport or wss");
+  const named = { webtransport: !!link.direct, wss: !!link.wss };
+  if (only && !named[only]) throw new Error(`transport=${only}: the link names no ${only === "wss" ? "wss= URL" : "registration (direct=)"}`);
+  const wt = await load("wt.js");
+  let tries = (link.wssFirst ? ["wss", "webtransport"] : ["webtransport", "wss"]).filter((t) => named[t] && (!only || only === t));
+  // A browser without WebTransport takes the other transport when there is one.
+  if (!wt.available() && tries.length > 1) tries = tries.filter((t) => t !== "webtransport");
+  let failed;
+  for (const t of tries) {
     try {
-      return Object.assign(await wt.dialWebTransport(reg), { transport: "webtransport" });
+      if (t === "webtransport") return Object.assign(await wt.dialWebTransport(wt.decodeRegistration(registrationBytes(link.direct))), { transport: t });
+      return Object.assign(await (await load("wss.js")).dialWss(link.wss), { transport: t });
     } catch (e) {
-      if (!wssPort || only === "webtransport") throw e;
-      window.seatEvents.push({ event: "webtransport-failed", error: String(e) });
-      return overWss();
+      window.seatEvents.push({ event: `${t}-failed`, error: String(e) });
+      failed = e;
     }
   }
-  return Object.assign(await wsStream(defaultLink()), { transport: "websocket" });
+  throw failed;
 }
 
 function defaultLink() {
@@ -217,9 +224,11 @@ async function recoverJournals({ args, onEvent, onRelease, except }) {
 
 /**
  * Start the seat: the worker with the checked wasm, which makes its keys at once. Resolves to
- * {mode, keys, serve({args, onEvent, onRelease, journal}) -> report}. `keys` holds the public
+ * {mode, keys, serve({args, onEvent, onRelease, journal}) -> report, stop()}. `keys` holds the public
  * halves (the ML-DSA-87 key's SHA3-256, the Jorts public key). `serve` runs one session on the
- * transport the query names; `onRelease(request, data)` gets a deferred-release seat's signed
+ * transport the query names, and may be called again once it resolved (the keys stay in the
+ * worker, each session endorsing with the next leaf of the Jorts key); `stop` ends the worker
+ * and the keys with it. `onRelease(request, data)` gets a deferred-release seat's signed
  * Release instruction; `journal` (the seat account's address, hex) names the seat whose release
  * journal the worker keeps, which a chain-ordered session needs.
  */
@@ -242,28 +251,39 @@ async function makeSeat({ onEvent }) {
       if (h.stream) transportStats(h.stream).then((st) => { if (st) window.seatEvents.push({ event: "transport-stats", ...st }); h.stream.close(); });
     } else if (m.type === "event") h.onEvent(m.event);
     else if (m.type === "release") h.onRelease ? h.onRelease(m.request, m.data) : h.onEvent({ event: "log", line: "a release with nowhere to post it" });
-    else if (m.type === "report") { worker.terminate(); h.report && h.report(m.report); }
+    // The worker outlives a session: its seat's keys are in it, and the seat serves again on a new link.
+    else if (m.type === "report") h.report && h.report(m.report);
     else if (m.type === "error") { worker.terminate(); keysFailed(new Error(m.error)); h.fail && h.fail(new Error(m.error)); }
   };
   worker.postMessage({ type: "init", mode, wasm }, [wasm]);
 
-  // `direct`: the prover's registration (hex); default the fragment's direct=, else the bridge.
-  // `relay`: the session id and ticket (hex) when `direct` names a relay; default the fragment's.
-  async function serve({ args, onEvent: ev, onRelease, journal, direct = directParam, relay = relayParam }) {
+  // `link`: how to reach the prover ({direct?, wss?, wssFirst?, relay?, prover?}, wss.js
+  // `fragmentLink`; `relay` when the endpoint is a relay's, `prover` the prover's own endpoint tried
+  // first); default the fragment's, else the bridge.
+  async function serve({ args, onEvent: ev, onRelease, journal, link }) {
+    if (link === undefined) link = await pageLink();
+    let relay = link && link.relay;
     handlers.onEvent = ev || onEvent;
     handlers.onRelease = onRelease || null;
-    $("config").textContent = `mode ${mode}, ${direct ? "the prover's registration" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
+    $("config").textContent = `mode ${mode}, ${link ? "the prover's link" : "link " + defaultLink()}${args ? ", " + args.replace(/\n/g, ", ") : ""}`;
     // The worker owns a WebSocket itself under JSPI; every other transport is the page's.
-    const pageOwns = mode === "sab" || direct;
+    const pageOwns = mode === "sab" || !!link;
     const r = mode === "sab" ? (await load("ring.js")).ring() : null;
     if (pageOwns) {
       const t = performance.now();
-      handlers.stream = await openStream(direct);
+      handlers.stream = null;
+      if (link.prover) {
+        try {
+          handlers.stream = await openStream(link.prover);
+          relay = null;
+        } catch (e) {
+          window.seatEvents.push({ event: "prover-endpoint-failed", error: String(e) });
+        }
+      }
+      handlers.stream ||= await openStream(link);
       window.seatEvents.push({ event: "transport-open", transport: handlers.stream.transport, ms: +(performance.now() - t).toFixed(1) });
       if (relay) {
-        if (!direct) throw new Error("relay= needs direct= (the relay's registration)");
-        const b = registrationBytes(relay.trim());
-        if (b.length !== 64) throw new Error("relay= is the session id and the ticket: 64 bytes in hex");
+        const b = registrationBytes(relay);
         const t2 = performance.now();
         await (await load("relay.js")).joinRelay(handlers.stream, b.subarray(0, 32), b.subarray(32));
         window.seatEvents.push({ event: "relay-joined", ms: +(performance.now() - t2).toFixed(1) });
@@ -289,7 +309,7 @@ async function makeSeat({ onEvent }) {
   function createSeatData(owner, genesis, expiry) {
     return new Promise((res) => { handlers.created = res; worker.postMessage({ type: "create-seat", owner, genesis, expiry }); });
   }
-  return { mode, keys: await keys, serve, createSeatData };
+  return { mode, keys: await keys, serve, createSeatData, stop: () => worker.terminate() };
 }
 window.seatMake = makeSeat;
 window.seatRecover = recoverJournals;
@@ -307,16 +327,17 @@ function showEvent(ev) {
 async function main() {
   $("wasm-hash").textContent = manifest.files["pqtlsn_seat.wasm"];
   $("commit").textContent = manifest.commit;
-  // A deferred-release session is started from its form (chain.js); one named by its prover's
-  // registration (#direct=) or a bridge (link=), at once.
-  if (q.get("chain") === "1" || (!directParam && !q.has("link"))) {
+  // A deferred-release session is started from its form (chain.js), the fragment's link filled in;
+  // one named by its prover's link (#direct=, #wss=) or a bridge (link=), at once.
+  if (q.get("chain") === "1" || (!fragmentNamesLink && !q.has("link"))) {
     const chain = await load("chain.js");
-    return chain.start({ makeSeat, recoverJournals, showEvent, status, finish, load, q, direct: directParam, $ });
+    return chain.start({ makeSeat, recoverJournals, showEvent, status, finish, load, q, direct: fragmentNamesLink ? location.hash.slice(1) : null, $ });
   }
   const args = [...q.getAll("server").map((s) => `server=${s}`), ...q.getAll("engine").map((e) => `engine=${e}`)].join("\n");
   status("starting");
   const seat = await makeSeat({ onEvent: showEvent });
   const report = await seat.serve({ args });
+  seat.stop();
   $("report").textContent = JSON.stringify(report, null, 2);
   status(report.ok ? (report.signed ? "signed" : "session ended, nothing signed") : "failed: " + report.error);
   finish(report);

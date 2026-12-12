@@ -18,8 +18,11 @@
 //! account on-chain with the data [`seat_create_seat`] gives, owned by the page's Solana key
 //! (`owner=`); the seat serves for that account. It serves only a session whose request account
 //! (named in the prover's admission block with the submitter, `pqtlsn_sol_wire::context::Admission`)
-//! is open, of the watched program, lists this seat, lets the submitter commit it, pays at least
-//! `min_seat_fee=` (`min_seat_fee_checked=` under the response check), and whose context is that
+//! is open, of the watched program, lists this seat and has not struck it, lets the submitter
+//! commit it, allows the session's engine (an asymmetric session for a request that allows only the
+//! authenticated engine is refused), carries a template no longer than the session's request,
+//! pays at least `min_seat_fee=` (`min_seat_fee_checked=` under the response check) and
+//! `min_seat_fee_per_kb=` for each started KiB of a pool request's template, and whose context is that
 //! request's, submitter's and this seat's (`pqtlsn_sol_seat::chain::ChainSeat`, a browser seat in
 //! sol-pqtlsn's table): a request that does not list this tab's seat is refused before any work.
 //! It reads the chain itself from the endpoints the user chose (never from the prover), endorses
@@ -41,7 +44,9 @@
 //!   (repeatable, distinct hosts; every read at `finalized`), `program=<base58>`, `owner=<base58>`,
 //!   optional `genesis=<base58>` (default: what the endpoints agree on), `min_seat_fee=<DREGG base
 //!   units>` (default 0), `min_seat_fee_checked=<DREGG base units>` (the least for a request under
-//!   the response check; default 0: `min_seat_fee` applies), `poll_ms=<n>` (default 500); the
+//!   the response check; default 0: `min_seat_fee` applies), `min_seat_fee_per_kb=<DREGG base
+//!   units>` (added to either for each started KiB of a pool request's template; default 0),
+//!   `poll_ms=<n>` (default 500); the
 //!   seat waits for the commitment until its finalized slot passes the commit-by slot it signed,
 //!   and posts its release until the release window after that slot ends;
 //!   `transport=webtransport|wss|relay` (default webtransport): the carried link the page reached
@@ -144,6 +149,7 @@ struct ChainArgs {
     owner: Option<[u8; 32]>,
     min_seat_fee: u64,
     min_seat_fee_checked: u64,
+    min_seat_fee_per_kb: u64,
     poll: Duration,
     /// The host holds this seat's release journal in the page's storage (`journal=1`, which the
     /// worker adds once it opened it).
@@ -164,7 +170,7 @@ fn b58_32(what: &str, v: &str) -> Result<[u8; 32], String> {
 fn parse_args(text: &str) -> Result<Args, String> {
     let mut a = Args { servers: Vec::new(), engines: Vec::new(), transport: Transport::WebTransport, chain: None };
     let (mut rpc, mut program, mut genesis, mut owner) = (Vec::new(), None, None, None);
-    let (mut min_seat_fee, mut min_seat_fee_checked, mut poll_ms, mut journal) = (0, 0, 500, false);
+    let (mut min_seat_fee, mut min_seat_fee_checked, mut min_seat_fee_per_kb, mut poll_ms, mut journal) = (0, 0, 0, 500, false);
     let num = |k: &str, v: &str| v.parse::<u64>().map_err(|_| format!("{k}= is not a number"));
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         match line.split_once('=') {
@@ -180,6 +186,7 @@ fn parse_args(text: &str) -> Result<Args, String> {
             Some(("owner", v)) => owner = Some(b58_32("owner", v)?),
             Some(("min_seat_fee", v)) => min_seat_fee = num("min_seat_fee", v)?,
             Some(("min_seat_fee_checked", v)) => min_seat_fee_checked = num("min_seat_fee_checked", v)?,
+            Some(("min_seat_fee_per_kb", v)) => min_seat_fee_per_kb = num("min_seat_fee_per_kb", v)?,
             Some(("poll_ms", v)) => poll_ms = num("poll_ms", v)?,
             Some(("journal", "1")) => journal = true,
             _ => return Err(format!("unknown argument {line:?}")),
@@ -196,6 +203,7 @@ fn parse_args(text: &str) -> Result<Args, String> {
             owner,
             min_seat_fee,
             min_seat_fee_checked,
+            min_seat_fee_per_kb,
             poll: Duration::from_millis(poll_ms),
             journal,
         });
@@ -300,8 +308,7 @@ fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>, releaser: Arc<HostRele
         journal: Some(Arc::new(HostJournal { program: c.program, seat: address, kept: Mutex::new(Vec::new()) })),
         address,
         owner,
-        min_seat_fee: c.min_seat_fee,
-        min_seat_fee_checked: c.min_seat_fee_checked,
+        fees: pqtlsn_sol_wire::fees::Floors { base: c.min_seat_fee, checked: c.min_seat_fee_checked, per_kb: c.min_seat_fee_per_kb },
         release_key,
         prover_accounts: None,
         sessions: Sessions::default(),

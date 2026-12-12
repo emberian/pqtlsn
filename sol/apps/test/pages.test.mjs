@@ -581,7 +581,7 @@ test("escrow: a pool reading the page asked for is followed from the chain: FULF
   } finally { await browser.close(); }
 });
 
-test("escrow: a committed request its seat does not release is waited for until its release end, then settled and closed", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+test("escrow: a committed request its seat does not release is reopened after its release end, not ended, and settled only past its deadline", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
   const A = freshKeypair(), B = addrOf(48), owner = addrOf(49);
@@ -589,17 +589,25 @@ test("escrow: a committed request its seat does not release is waited for until 
   const url = "https://api.kraken.com/0/public/Time", bet = addrOf(70), R = addrOf(71);
   const query = M.es.encodeQuery(M.L, { pointer: "/result/unixtime" });
   const window = M.L.request_consts.RELEASE_WINDOW_SLOTS;
-  // COMMITTED under a seat whose commit-by slot leaves its release end at `SLOT + endAfter`.
-  const committed = (endAfter) => {
-    const L = M.L, d = new Uint8Array(L.request_head.len + query.length);
-    d.set(fill({ ...L.request_head, magic: L.magic.request }, { STATE: L.states.COMMITTED, N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: DEV.seat, SEAT: DEV.seat,
-      SUBMITTER: DEV.prover, DEADLINE_SLOT: SLOT + 1000, COMMIT_SLOT: SLOT - window, COMMIT_BY: SLOT - window + endAfter }, M));
+  const L = M.L;
+  const account = (sets) => {
+    const d = new Uint8Array(L.request_head.len + query.length);
+    d.set(fill({ ...L.request_head, magic: L.magic.request }, { N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: DEV.seat, MODE: L.modes.POOL, ...sets }, M));
     d.set(query, L.request_head.len);
     return { owner: DEV.sol, data: d };
   };
+  // COMMITTED under a seat whose commit-by slot leaves its release end at `SLOT + endAfter`, and a
+  // deadline `deadlineAfter` slots from now.
+  const committed = (endAfter, deadlineAfter = 1000) => account({ STATE: L.states.COMMITTED, SEAT: DEV.seat, SUBMITTER: DEV.prover,
+    DEADLINE_SLOT: SLOT + deadlineAfter, COMMIT_SLOT: SLOT - window, COMMIT_BY: SLOT - window + endAfter });
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [DEV.seat, seatAccount(M, owner)],
     [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })], [R, committed(0)]]);
-  const chain = fakeDevnet(M, accounts, { onSend: (ixs) => { if (ixs.some((x) => x.program === DEV.sol && x.data[0] === M.L.tags.CLOSE_REQUEST)) accounts.delete(R); } });
+  // The program's Reopen, as the fake chain applies it: OPEN again, attempt 1, the committed fields zeroed.
+  const reopened = (deadlineAfter) => account({ STATE: L.states.OPEN, ATTEMPT: 1, DEADLINE_SLOT: SLOT + deadlineAfter });
+  const chain = fakeDevnet(M, accounts, { onSend: (ixs) => {
+    if (ixs.some((x) => x.program === DEV.sol && x.data[0] === L.tags.REOPEN)) accounts.set(R, reopened(1000));
+    if (ixs.some((x) => x.program === DEV.sol && x.data[0] === L.tags.CLOSE_REQUEST)) accounts.delete(R);
+  } });
   const browser = await chromium.launch();
   try {
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
@@ -608,14 +616,21 @@ test("escrow: a committed request its seat does not release is waited for until 
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
     await page.locator("#connect:not([disabled])").click();
     await page.locator("#actions button", { hasText: "resume it from the chain" }).click();
-    // The release end is the current slot: the seat may still release, so nothing is settled.
+    // The release end is the current slot: the seat may still release, so nothing is sent.
     await page.locator("#bet-log", { hasText: "COMMITTED" }).waitFor({ timeout: 60000 });
-    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [], "no Settle while the seat's release can still land");
-    // One slot past it: the program expires the request at Settle, and the page sends it.
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [], `nothing while the seat's release can still land: ${await text(page, "#bet-log")}`);
+    // One slot past it, before the deadline: the page reopens it, and follows it open again.
     accounts.set(R, committed(-1));
+    await page.locator("#bet-log", { hasText: "OPEN (attempt 2)" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    const T = L.tags;
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.REOPEN], "a Reopen, no Settle: a reopened request is not an end");
+    const reopenIx = chain.sent.flat().find((x) => x.program === DEV.sol && x.data[0] === T.REOPEN);
+    assert.equal(reopenIx.accounts[0], R, "it names the request");
+    assert.match(await text(page, "#bet-log"), /reopened/);
+    // Past the deadline with no new commitment: settled and closed, nothing submitted to the bet.
+    accounts.set(R, reopened(-1));
     await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
-    const T = M.L.tags;
-    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.SETTLE, T.CLOSE_REQUEST]);
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.REOPEN, T.SETTLE, T.CLOSE_REQUEST]);
     assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [], "nothing submitted to the bet");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
@@ -671,6 +686,74 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
     assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "the bet took the reading");
     assert.equal(events.find((e) => e.sentBeforeFinish != null)?.sentBeforeFinish, 1, "the bridge was asked to finish only after the bet took the reading");
     assert.match(await text(page, "#bet-log"), /the bridge settled and closed the request/);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("escrow: a seat in a browser tab is asked through a pool prover: one listed seat, that prover named and paid its fee, the tab's link shown; no relay offered", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const A = freshKeypair(), B = addrOf(48), prover = addrOf(49);
+  const seats = [addrOf(59), addrOf(60), addrOf(61)];
+  const url = "https://api.example.com/v1/price", bet = addrOf(62);
+  const query = M.es.encodeQuery(M.L, { pointer: "/data/0/price" });
+  const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [seats[2], seatAccount(M, addrOf(47))],
+    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })]]);
+  // CreateRequest makes the request, OPEN, as the program would.
+  const chain = fakeDevnet(M, accounts, { onSend: (ixs) => {
+    const c = ixs.find((x) => x.program === DEV.sol && x.data[0] === M.L.tags.CREATE_REQUEST);
+    if (!c) return;
+    const head = fill({ ...M.L.request_head, magic: M.L.magic.request }, { STATE: M.L.states.OPEN, N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: seats[1], PROVER: prover, DEADLINE_SLOT: SLOT + 3000 }, M);
+    const d = new Uint8Array(head.length + query.length);
+    d.set(head);
+    d.set(query, head.length);
+    accounts.set(c.accounts[2], { owner: DEV.sol, data: d });
+  } });
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await injectWallet(page, A, "A");
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.locator("#connect:not([disabled])").click();
+    const card = page.locator(".card", { hasText: "A seat in a browser tab, served by a pool prover" });
+    await card.waitFor();
+    const bridgeCard = page.locator(".card", { hasText: "Your own prover, through pqtlsn-sol prover bridge" });
+    const ways = await bridgeCard.locator("select").nth(1).locator("option").allInnerTexts();
+    assert.deepEqual(ways.map((w) => w.split(" ")[0]), ["TCP", "WebTransport"], "the bridge reaches a daemon or is dialed by a tab: no relay");
+    assert.ok(!/relay/i.test(await bridgeCard.innerText()), "the page offers no relay");
+    const reg = "ab".repeat(86);
+    const inputs = card.locator("input");
+    // seat fee and prover fee, then the prover and its link (its registration, or with its wss
+    // listener the fragment parameters naming that URL too).
+    await card.locator("label", { hasText: "prover fee" }).locator("input").fill("2");
+    await card.locator("label", { hasText: "pool prover" }).locator("input").fill(prover);
+    const withWss = `direct=${reg}&wss=wss://prover.example.org/pqtlsn/${"ab".repeat(16)}`;
+    await card.locator("label", { hasText: "its registration" }).locator("input").fill(withWss);
+    assert.match(await card.locator("pre").innerText(), new RegExp(`/sol/\\?chain=1#${withWss.replace(/[.?]/g, "\\$&")}$`), "a link naming a wss URL goes into the fragment whole");
+    await card.locator("label", { hasText: "its registration" }).locator("input").fill(`direct=${reg}&wss=ws://prover.example.org/`);
+    assert.match(await card.locator("pre").innerText(), /registration: hex, or direct=/, "a wss= that is no wss URL is refused");
+    await card.locator("label", { hasText: "its registration" }).locator("input").fill(reg);
+    assert.equal(await inputs.count(), 4);
+    const given = await card.locator("pre").innerText();
+    assert.ok(given.startsWith(reg), "the registration to paste into the seat tab");
+    assert.match(given, new RegExp(`/sol/\\?chain=1#direct=${reg}$`), "the seat page of this site, the registration in its fragment");
+    assert.equal(await card.locator("select").inputValue(), seats[1], "the opponent's own seat by default");
+    await card.locator("button", { hasText: "Ask the pool prover through this seat" }).click();
+    const T = M.L.tags;
+    const deadline = Date.now() + 60000;
+    let create;
+    while (!(create = chain.sent.flat().find((x) => x.program === DEV.sol && x.data[0] === T.CREATE_REQUEST)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+    assert.ok(create, `a CreateRequest was sent: ${await text(page, "#bet-log")}`);
+    const at = (name) => { let o = 0; for (const f of M.L.create_request_data.fields) { if (f.name === name) return [o, f.len]; assert.equal(typeof f.len, "number"); o += f.len; } };
+    const field = (name) => { const [o, n] = at(name); return create.data.subarray(o, o + n); };
+    const u64 = (b) => new DataView(b.buffer, b.byteOffset, 8).getBigUint64(0, true);
+    assert.equal(field("mode")[0], M.L.modes.POOL);
+    assert.equal(M.b58encode(field("prover")), prover, "only the pool prover the tab dials may commit it");
+    assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
+    assert.equal(u64(field("seat_fee")), 0n);
+    assert.deepEqual(create.accounts.slice(M.L.accounts.CREATE_REQUEST.length - 1), [seats[1]], "the request lists that one seat");
+    await page.locator("#bet-log pre", { hasText: `#direct=${reg}` }).waitFor({ timeout: 30000 });
+    await page.locator("#bet-log div", { hasText: /: OPEN$/ }).waitFor({ timeout: 30000 });
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

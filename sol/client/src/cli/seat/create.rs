@@ -36,7 +36,9 @@ pub struct Args {
     /// chain-ordered session never resumes, so resumption serves relayed sessions only).
     #[arg(long = "engine", value_enum)]
     pub engines: Vec<EngineChoice>,
-    /// The least seat fee, in DREGG, it works for (a request paying less is refused at the hello).
+    /// The least seat fee, in DREGG, it works for (a request paying less is refused at the hello;
+    /// default the stock 300, with the stock floors under the check and per KiB of template beside
+    /// it in the entry's defaults).
     #[arg(long, value_parser = parse_dregg)]
     pub min_fee: Option<u64>,
     /// The release key's lifetime in slots from now (10,000,000 is about 46 days; `seat rotate`
@@ -49,13 +51,13 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let mut ctx = Ctx::load(g)?;
     let engines = (!a.engines.is_empty()).then(|| a.engines.into_iter().map(engine_name).collect());
     let servers = (!a.servers.is_empty()).then_some(a.servers);
-    make(&mut ctx, &a.name, &a.listen, a.tcp, servers, engines, a.min_fee.unwrap_or(0), a.expiry_slots, out)
+    make(&mut ctx, &a.name, &a.listen, a.tcp, servers, engines, a.min_fee, a.expiry_slots, out)
 }
 
 /// `seat create --name NAME --listen LISTEN [--servers ...]` with every other option at its
 /// default: what `local up` makes its seat with.
 pub fn create(ctx: &mut Ctx, name: &str, listen: &str, servers: Option<Vec<String>>, out: &mut Out) -> Res<()> {
-    make(ctx, name, listen, None, servers, None, 0, 10_000_000, out)
+    make(ctx, name, listen, None, servers, None, None, 10_000_000, out)
 }
 
 /// Leading zero bits of the hello puzzle a stock seat asks: about a quarter of a second of a
@@ -111,7 +113,7 @@ fn make(
     tcp: Option<String>,
     servers: Option<Vec<String>>,
     engines: Option<Vec<EngineName>>,
-    min_fee: u64,
+    min_fee: Option<u64>,
     expiry_slots: u64,
     out: &mut Out,
 ) -> Res<()> {
@@ -162,7 +164,7 @@ fn make(
             account: Some(b58(&seat)),
             tcp: Some(tcp.clone()),
             keys: Some(dir.clone()),
-            min_fee,
+            min_fee: min_fee.unwrap_or(profile::Seat::default().min_fee),
             serve: Some(stock_serve(listen, engines, servers)),
             ..profile::Seat::default()
         },

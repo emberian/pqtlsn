@@ -17,6 +17,7 @@ use pqtlsn_mpc::session::{Binding, Config, Engine, Mode, ResponseCheck};
 use pqtlsn_sol_seat::chain::{link_key_hash, session_context, solana_address, ChainProver, ChainSeat, FakeChain, FakeCommitter, Sessions};
 use pqtlsn_sol_seat::jorts::JortsKey;
 use pqtlsn_sol_seat::release_key::JortsSeat;
+use pqtlsn_sol_wire::fees::Floors;
 use pqtlsn_sol_wire::policy::SeatKind;
 use pqtlsn_tls::request::{encode_template, redact, template_digest};
 use pqtlsn_wire::table::Release;
@@ -97,8 +98,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
         journal: None,
         address: SEAT,
         owner: OWNER,
-        min_seat_fee: 0,
-        min_seat_fee_checked: 0,
+        fees: Floors::NONE,
         release_key,
         prover_accounts: Some(vec![(prover_digest, solana(&SUBMITTER_SEED))]),
         sessions: Sessions::default(),

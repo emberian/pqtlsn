@@ -22,6 +22,12 @@ export const SERVICES = {
     // The pool prover daemon on bb2: answers and commits pool requests naming it (or no prover) for those
     // servers, through the bb2 seat; prover fee 0.
     prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn",
+    // That prover's endpoint for seats in browser tabs (`[prover.direct]`, docs/RUNNING_A_PROVER.md):
+    // { registrations: { <epoch>: "<link>", ... } }, the links `pqtlsn-sol prover registration
+    // --epochs 15 --json` prints (one a certificate epoch of six days: the registration's hex, or with
+    // a wss listener `direct=<hex>&wss=<its URL>`; the page takes the current epoch's). Null until it
+    // runs one.
+    proverDirect: null,
     // The keeper on bb2: fills every OPEN attestation that accepts the bb2 seat and names the
     // crates.io sentry below, and flags yanks and advisories (`pqtlsn-sol lockfile keep` and `lockfile watch`).
     keeper: "8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU",
@@ -40,7 +46,35 @@ export const SERVICES = {
 /** The link parameters that once replaced a named cluster's program ids, mint and services. A
  *  named cluster takes none of them now (the page names the ones a link tried, so the attempt is
  *  visible); a custom deployment is entered on the page, never from a link. */
-export const LINK_IDS = ["program", "sol", "consumer", "sentry", "escrow", "lockfile", "feeds", "mint", "seat", "seatTcp", "prover", "keeper", "sentryAdmin", "osvSentry", "builder", "drip"];
+export const LINK_IDS = ["program", "sol", "consumer", "sentry", "escrow", "lockfile", "feeds", "mint", "seat", "seatTcp", "prover", "proverDirect", "keeper", "sentryAdmin", "osvSentry", "builder", "drip"];
+
+/** Seconds in one certificate epoch of a prover's WebTransport endpoint
+ *  (crates/pqtlsn-transport/src/wt.rs `EPOCH_SECS`). */
+export const EPOCH_SECS = 6 * 86400;
+
+/** Whether `text` is a prover's link as `pqtlsn-sol prover registration` prints it: a
+ *  registration's hex, or fragment parameters direct=<hex> and wss=<wss URL>, each at most once
+ *  (the seat page checks the rest: seat/web/wss.js `fragmentLink`). */
+export function isProverLink(text) {
+  if (typeof text !== "string") return false;
+  if (/^(?:[0-9a-f]{2})+$/.test(text)) return true;
+  const parts = text.split("&");
+  const ok = (p) => /^direct=(?:[0-9a-f]{2})+$/.test(p) || /^wss=wss:\/\/[A-Za-z0-9.\-[\]:]+(?:\/[A-Za-z0-9._~-]+)*\/pqtlsn\/[0-9a-f]{32}$/.test(p);
+  return parts.length >= 1 && parts.length <= 2 && parts.every(ok) && new Set(parts.map((p) => p.split("=")[0])).size === parts.length;
+}
+
+/** The link (`isProverLink`) a tab dials to reach a prover whose `proverDirect` service entry is
+ *  `d` ({ registrations: { epoch: link } }), for the epoch of `unixSecs`; null when it lists none
+ *  for that epoch. */
+export function proverLink(d, unixSecs = Date.now() / 1000) {
+  const link = d?.registrations?.[Math.floor(unixSecs / EPOCH_SECS)];
+  return isProverLink(link) ? link : null;
+}
+
+/** A prover's link (`isProverLink`) as the seat page's fragment parameters. */
+export function linkFragment(link) {
+  return /^(?:[0-9a-f]{2})+$/.test(link) ? `direct=${link}` : link;
+}
 
 /** Where this tab keeps a custom deployment the visitor entered and confirmed (sessionStorage: this
  *  tab only, and no link can write it). */

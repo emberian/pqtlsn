@@ -1,13 +1,14 @@
 // The escrow page: propose a bet on a public JSON value, accept it, have the value notarized
-// (through the project's devnet prover as a pool request, or through your own prover driven over
+// (as a pool request served by a pool prover with a public address, through a seat in a browser
+// tab that dials it or the project's devnet seat, or through your own prover driven over
 // `pqtlsn-sol prover bridge`), submit the reading, settle (docs/ESCROW.md). A bet's address and its URL travel
 // in the link (#bet=…&url=…); everything else is read from the chain and checked here.
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, busy } from "../lib/ui.js";
-import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
-import { EscrowIx, decodeBet, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, topicId, poolRequestIx, settleIx, closeSettledIxs, createSeatIx, liveSeatOwner, RULES, RULE_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
+import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
+import { EscrowIx, decodeBet, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, DEADLINE_SLOTS, defaultFees, settleIx, reopenIx, closeSettledIxs, createSeatIx, liveSeatOwner, RULES, RULE_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
 import { Layouts, owned, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8, decode } from "../explorer/codec.js";
-import { SendError, pending, signatureFate, refusals, pda, ata, createAtaIx, transferIx, balance, slot as slotNow, TOKEN_2022 } from "../solana.js";
+import { SendError, pending, signatureFate, refusals, pda, ata, createAtaIx, transferIx, balance, rentFor, fitsLegacy, slot as slotNow, TOKEN_2022 } from "../solana.js";
 
 const q = new URLSearchParams(location.search);
 const manifest = JSON.parse($("manifest").textContent);
@@ -440,49 +441,97 @@ const flowKey = (bet) => `escrow-proof ${C.name} ${C.programs.escrow} ${bet} ${s
 /** The bridge this tab talks to (its token lives in this tab only, never in storage). */
 let bridge = null;
 
-/** The two ways to a reading: the project's devnet prover (a pool request through its seat), or
- *  your own prover over `pqtlsn-sol prover bridge`. Either follows the request to its end: submitted to the
- *  bet, then settled and closed. */
+/** The ways to a reading: a pool request served by a pool prover with a public address through a
+ *  seat in a browser tab (the tab dials the prover; nothing in the middle), the project's devnet
+ *  prover through its own seat, or your own prover over `pqtlsn-sol prover bridge`. Each follows the
+ *  request to its end: submitted to the bet, then settled and closed. No relay is offered here: a
+ *  bet's reading is public, so a pool prover can serve it, and the relay is for a prover proving a
+ *  private credential with no public address. */
 function provePanel(bet, b, url, ready) {
   const box = h("div", {});
   const svc = C.services;
   const urlIn = h("input", { class: "wide", value: url || "", spellcheck: "false", placeholder: `https://${b.name}/…` });
   const checkUrl = () => { const u = urlIn.value.trim(); if (!eq(getTemplate(u).digest, b.template) || parseUrl(u).host !== b.name) throw new Error("that URL's request is not the bet's (its template digest differs)"); return u; };
   box.append(h("label", {}, "The bet's URL ", urlIn));
-  // (a) The pool prover.
+  box.append(tabPoolCard(bet, b, checkUrl, ready));
+  // (b) The project's devnet prover through the project's seat.
   const poolSeat = svc.seat && b.neutral.includes(svc.seat) && svc.seatServers?.includes(b.name);
   if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
     h("p", { class: "notice" }, `A pool request naming the devnet prover daemon (${short(svc.prover)}) and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a bet that matters, the prover is you (below) and the seat is your opponent's own or a neutral one neither of you runs. It costs you only transaction fees and the request's rent, which this page returns by closing the request once the bet has its reading: the daemon and the seat charge nothing on devnet.`),
-    poolSeat ? h("button", { onclick: guard(() => poolProve(bet, b, checkUrl())), disabled: !ready }, "Ask the devnet prover") : h("p", { class: "dim" }, `Not for this bet: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
-  // (b) Your own prover through the bridge.
+    poolSeat ? h("button", { onclick: guard(() => poolProve(bet, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, devnet: true })), disabled: !ready }, "Ask the devnet prover") : h("p", { class: "dim" }, `Not for this bet: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
+  // (c) Your own prover through the bridge.
   const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the link pqtlsn-sol prover bridge printed (…#bridge=127.0.0.1:PORT&token=…)" });
   const seatSel = h("select", {}, [b.seatB, b.seatA, ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
-  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebTransport (a seat in a browser tab dials your prover)"),
-    h("option", { value: "relay" }, "a relay (a seat in a browser tab; your prover needs no public address)"));
+  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebTransport (a seat in a browser tab dials your prover)"));
   const tcp = h("input", { name: "tcp", value: svc.seatTcp || "", spellcheck: "false" });
-  const relayAt = h("input", { name: "relay-at", spellcheck: "false", placeholder: "host:port" });
-  const relayReg = h("input", { name: "relay-registration", spellcheck: "false", placeholder: "the relay's registration (hex)" });
-  const tcpRow = h("label", {}, "TCP address ", tcp), relayRow = h("span", {}, h("label", {}, "relay ", relayAt), h("label", {}, "registration ", relayReg));
+  const tcpRow = h("label", {}, "TCP address ", tcp);
   const cmd = h("pre", {});
   const showCmd = () => {
     const init = !C.custom && ["devnet", "mainnet"].includes(C.name) ? `pqtlsn-sol init --cluster ${C.name}` : "pqtlsn-sol init --help   # a profile naming this deployment's endpoint and programs";
     cmd.textContent = `${init}      # once: the profile (endpoint, programs, your keypair and its DREGG account)\npqtlsn-sol prover bridge --max-seat-fee 0${reach.value === "direct" ? " --direct-bind <ip:port the seat's browser tab can reach>" : ""}`;
     tcpRow.hidden = reach.value !== "tcp";
-    relayRow.hidden = reach.value !== "relay";
   };
   reach.onchange = showCmd;
   showCmd();
   box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn-sol prover bridge"),
-    h("p", { class: "notice" }, "A browser cannot be the prover: it needs the native prover, pqtlsn-sol, on your machine. No release is cut yet: build it from source (docs/BUILDING.md), then run this (docs/RUNNING_A_PROVER.md) and paste the link it prints. The bridge creates a request asking exactly this question, proves it with the seat you choose, and leaves it open; this page submits it to the bet and then asks the bridge to settle and close it, which returns its rent to the bridge's keypair. Name your opponent's own seat when it serves (their reading against themselves decides at once), or a neutral one. A seat in a browser tab is reached either by dialing your prover (WebTransport: your prover needs an address the tab can reach) or through a relay both dial (pqtlsn relay, someone's with a public address): the page shows what to give the seat's holder."),
+    h("p", { class: "notice" }, "A browser cannot be the prover: it needs the native prover, pqtlsn-sol, on your machine. No release is cut yet: build it from source (docs/BUILDING.md), then run this (docs/RUNNING_A_PROVER.md) and paste the link it prints. The bridge creates a request asking exactly this question, proves it with the seat you choose, and leaves it open; this page submits it to the bet and then asks the bridge to settle and close it, which returns its rent to the bridge's keypair. Name your opponent's own seat when it serves (their reading against themselves decides at once), or a neutral one. A seat in a browser tab is reached by dialing your prover (WebTransport: your prover needs an address the tab can reach; the page shows what to give the seat's holder). If yours has none, a pool prover serves the tab (above)."),
     cmd,
-    h("div", { class: "row" }, link), h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "reached by ", reach), tcpRow, relayRow),
-    h("button", { onclick: guard(() => bridgeProve(bet, b, checkUrl(), link.value.trim(), seatSel.value, reach.value, { tcp: tcp.value.trim(), relayAt: relayAt.value.trim(), relayReg: relayReg.value.trim() })), disabled: !ready }, "Prove through my bridge")));
+    h("div", { class: "row" }, link), h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "reached by ", reach), tcpRow),
+    h("button", { onclick: guard(() => bridgeProve(bet, b, checkUrl(), link.value.trim(), seatSel.value, reach.value, { tcp: tcp.value.trim() })), disabled: !ready }, "Prove through my bridge")));
   return box;
 }
 
-async function poolProve(bet, b, url) {
+/** The seat page a tab seat's holder serves from, dialing the prover whose link is `link` (its
+ *  registration's hex, or with its wss listener `direct=<hex>&wss=<URL>`): the seat page of this
+ *  site, its fragment carrying the link (a fragment is never sent to a server). */
+function seatPageLink(link) {
+  const p = new URLSearchParams({ chain: "1" });
+  if (C.name !== "devnet") p.set("cluster", C.name);
+  return `${new URL("../", location.href).href}?${p}#${linkFragment(link)}`;
+}
+
+/** The default route for a seat in a browser tab: a pool request naming that one seat and a pool
+ *  prover with a public address (on devnet, the project's, whose registration this page carries;
+ *  any other by its address and registration), paid the prover fee. The tab dials the prover: its
+ *  holder pastes the registration into the seat tab (or opens the seat page with it) and presses
+ *  Serve, which serves whenever an open request lists the seat. */
+function tabPoolCard(bet, b, checkUrl, ready) {
+  const svc = C.services;
+  const dev = !C.custom && C.name === "devnet" ? proverLink(svc.proverDirect) : null;
+  const seatSel = h("select", {}, [b.seatB, b.seatA, ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
+  const proverIn = h("input", { class: "wide", value: dev ? svc.prover : "", spellcheck: "false", placeholder: "the pool prover's Solana address" });
+  const regIn = h("input", { class: "wide", value: dev || "", spellcheck: "false", placeholder: "its registration (hex), or direct=…&wss=…, as pqtlsn-sol prover registration prints it" });
+  // Blank: the fees a stock prover and seat take for this request (its template, checked), as the CLI offers them.
+  const feeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" }), seatFeeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" });
+  const give = h("pre", {});
+  const terms = () => {
+    const prover = proverIn.value.trim(), link = regIn.value.trim();
+    if (!isAddress(prover)) throw new Error("the pool prover: its Solana address");
+    if (!isProverLink(link)) throw new Error("the pool prover's registration: hex, or direct=…&wss=…, as pqtlsn-sol prover registration prints it");
+    const fee = (i) => (i.value.trim() ? units(i.value) : null);
+    return { seat: seatSel.value, prover, link, proverFee: fee(feeIn), seatFee: fee(seatFeeIn) };
+  };
+  const showGive = () => { try { const t = terms(); give.textContent = `${t.link}\n\n${seatPageLink(t.link)}`; } catch (e) { give.textContent = e.message; } };
+  for (const i of [proverIn, regIn]) i.oninput = showGive;
+  showGive();
+  return h("div", { class: "card" }, h("b", {}, "A seat in a browser tab, served by a pool prover"),
+    h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover daemon on bb2, its registration built into this page)" : ""}: the seat's tab dials the prover, which runs the session, commits the reading and is paid the prover fee. Nothing runs in the middle, and you need no prover of your own. Name your opponent's own seat when it serves (their reading against themselves decides at once), or a neutral one. The prover cannot forge a reading the seat helped open; the seat is what you trust.`),
+    h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "prover fee (DREGG) ", feeIn), h("label", {}, "seat fee (DREGG) ", seatFeeIn)),
+    h("div", { class: "row" }, h("label", {}, "pool prover ", proverIn)), h("div", { class: "row" }, h("label", {}, "its registration ", regIn)),
+    h("p", {}, "Give the seat's holder this registration, to paste into their seat tab (the page that made the seat, which holds its keys) and press Serve; that tab then serves whenever an open request lists the seat. Before the seat exists, the link below opens the seat page with it filled in:"), give,
+    h("button", { onclick: guard(() => {
+      const t = terms(), url = checkUrl(), stock = defaultFees(L, getTemplate(url).encoded.length, true);
+      return poolProve(bet, b, url, { seat: t.seat, prover: t.prover, proverFee: t.proverFee ?? stock.prover, seatFee: t.seatFee ?? stock.seat, tab: t });
+    }), disabled: !ready }, "Ask the pool prover through this seat"));
+}
+
+/** A pool request for the bet's question naming the one seat `o.seat` and the one prover `o.prover`
+ *  that may commit it, with fees `o.proverFee` and `o.seatFee` (DREGG base units); `o.tab` (the
+ *  prover's registration) when the seat is a tab that dials that prover. */
+async function poolProve(bet, b, url, o) {
   const svc = C.services, key = flowKey(bet);
   if (pending.get(key)) throw new Error("a reading you asked for is not finished: resume it");
+  if (!svc.builder) throw new Error("this page knows no builders' wallet on this cluster, which a request pays: make the request with pqtlsn-sol request create --pool");
   const spki = b.nameOnly ? (b.name === "crates.io" ? unhex((await cratesIoKeys())[0] || "") : null) : b.keys[0];
   if (!spki || spki.length !== 32) throw new Error("a pool request pins the server's key, and this bet names none this page knows");
   const slot = BigInt(await slotNow(C.url));
@@ -493,21 +542,38 @@ async function poolProve(bet, b, url) {
   // probe of the server saw close_notify; this page cannot open a TLS connection, so it asks for
   // tags, which a server that never sends close_notify can still answer (its bond: the seat fee
   // and its builders' share, 0 here).
-  const { ix, request } = await poolRequestIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint), builderToken }, signer.publicKey, reqTok, [b58decode(svc.seat)],
-    { nonce: slot, proverFee: 0, seatFee: 0, deadlineSlot: slot + 3000n, check: L.check.TAGS, prover: svc.prover, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
+  const sol = { L, pda, program: C.programs.sol, mint: b58decode(C.mint), builderToken };
+  const { ix, request } = await poolRequestIx(sol, signer.publicKey, reqTok, [b58decode(o.seat)],
+    { nonce: slot, proverFee: o.proverFee, seatFee: o.seatFee, deadlineSlot: slot + DEADLINE_SLOTS, check: L.check.TAGS, prover: o.prover, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
+  const bps = BigInt(L.request_consts.BUILDER_BPS), fees = o.proverFee + o.seatFee + (o.proverFee * bps) / 10000n + (o.seatFee * bps) / 10000n;
   const r = b58encode(request);
+  // The template goes on-chain first, in the requester's template buffer, which CreateRequest
+  // checks against the template digest and takes; for a GET it all fits one transaction.
+  const before = [await createAtaIx(signer.address, signer.address, C.mint), await createAtaIx(signer.address, svc.builder, C.mint)];
+  const up = poolRequestTxs(sol, signer.publicKey, request, tpl.encoded, await rentFor(C.url)(L.request_consts.BUFFER_HEAD + tpl.encoded.length), before, ix, (ixs) => fitsLegacy(signer.publicKey, ixs));
   let p = null;
   try {
-    await send([[await createAtaIx(signer.address, signer.address, C.mint), await createAtaIx(signer.address, svc.builder, C.mint), ix]], {
-      spend: { rentBytes: [10240, 165], words: `A pool request ${r} to sol-pqtlsn, naming the devnet prover and seat with fees of 0. Its rent (counted here at the most a program may create in one call, 10 KiB) and its fee escrow's come back when this page closes it, once the bet has its reading.` },
-      onSigned: ([sig], lastValid) => { p = { route: "pool", request: r, sig, lastValid }; pending.set(key, p); blog(h("span", {}, "signed: the request's transaction ", txLink(sig))); },
+    await send(up.txs, {
+      spend: { tokens: fees, rentBytes: [10240, 165], words: `A pool request ${r} to sol-pqtlsn, naming ${o.devnet ? "the devnet prover and seat" : `the prover ${o.prover} and the seat ${o.seat}`}, prover fee ${tokens(o.proverFee)} and seat fee ${tokens(o.seatFee)} (with the builders' shares, ${tokens(fees)} from your DREGG account into the request's escrow, paid out as the request ends; an expired request returns them): first its template, ${tpl.encoded.length} bytes in a template buffer of yours, then the request. The rent of the three accounts (the request's counted here at the most a program may create in one call, 10 KiB) comes back when this page closes the request, once the bet has its reading.` },
+      onSigned: (sigs, lastValid) => { p = { route: "pool", request: r, sig: sigs[sigs.length - 1], lastValid }; pending.set(key, p); blog(h("span", {}, "signed: the request's transaction ", txLink(p.sig))); },
     });
   } catch (e) {
-    if (!(e instanceof SendError && e.outcome === "unknown")) { pending.drop(key); throw e; }
+    if (!(e instanceof SendError && e.outcome === "unknown")) { pending.drop(key); await dropTemplate(request, up.buffer); throw e; }
     blog(`${e.message}: this page follows the request from the chain`, "warn");
   }
-  blog(h("span", {}, "pool request ", addr(r, explorerLink(C, `request/${r}`)), ". The daemon polls every 20 s, runs the session with its seat, commits the response with the seat's endorsement, and opens it on-chain once the seat released: about one to two minutes."));
+  blog(h("span", {}, "pool request ", addr(r, explorerLink(C, `request/${r}`)), o.tab
+    ? [". The seat's tab serves once it sees the request (finalized, about 13 s) with the prover's registration pasted and Serve pressed: ", h("pre", {}, seatPageLink(o.tab.link)), "The prover finds the request when it next looks, waits for the tab to dial it, runs the session, commits, and the tab releases: a few minutes."]
+    : ". The daemon polls every 20 s, runs the session with its seat, commits the response with the seat's endorsement, and opens it on-chain once the seat released: about one to two minutes."));
   await carryOn(bet, b, p);
+}
+
+/** Close a template buffer this wallet wrote for `request` that no CreateRequest took (its head
+ *  still zero: the request's transaction failed or never landed), so its rent comes back. */
+async function dropTemplate(request, buffer) {
+  const [a] = await freshAccounts(C.rpc, [b58encode(buffer)]).catch(() => [null]);
+  if (!a || a.owner !== C.programs.sol || a.data.length < L.request_consts.BUFFER_HEAD || a.data.subarray(0, L.request_consts.BUFFER_HEAD).some((x) => x)) return;
+  await send([[closeTemplateIx({ L, program: C.programs.sol }, signer.publicKey, request, buffer)]], { spend: { words: `Close the template buffer ${b58encode(buffer)} the request never took: its rent comes back to you.` } })
+    .then(() => blog("the template buffer the request never took is closed: its rent is back"), (e) => blog(`the template buffer ${b58encode(buffer)} is still yours to close (${e.message})`, "warn"));
 }
 
 /** The bridge at `at` with `token`: `call(method, path, body)`. */
@@ -523,7 +589,7 @@ function bridgeAt(at, token) {
 /** The bridge protocol this page speaks (`GET /v1/hello`'s `bridge`). */
 const BRIDGE_PROTOCOL = 2;
 
-async function bridgeProve(bet, b, url, link, seat, reach, { tcp, relayAt, relayReg }) {
+async function bridgeProve(bet, b, url, link, seat, reach, { tcp }) {
   const key = flowKey(bet);
   const asked = nativeQuery(L, b.query);
   if (!asked || b.queryIndex !== 0) throw new Error("the bridge cannot ask exactly this bet's question");
@@ -534,7 +600,6 @@ async function bridgeProve(bet, b, url, link, seat, reach, { tcp, relayAt, relay
   const call = bridgeAt(at, token);
   const hello = await call("GET", "/v1/hello");
   if (hello.bridge !== BRIDGE_PROTOCOL) throw new Error(`the bridge speaks protocol ${hello.bridge}, this page ${BRIDGE_PROTOCOL}: run pqtlsn-sol prover bridge from the same commit as this page`);
-  if (reach === "relay" && !hello.relay) throw new Error("this bridge cannot reach a seat through a relay");
   if (hello.program !== C.programs.sol) throw new Error(`the bridge serves program ${hello.program}, not this cluster's ${C.programs.sol}`);
   bridge = { at, token };
   const prior = pending.get(key);
@@ -545,11 +610,7 @@ async function bridgeProve(bet, b, url, link, seat, reach, { tcp, relayAt, relay
   // The request stays open once answered (`no_settle`): the bet reads it first.
   const body = { url, headers: [], redact_headers: [], seat, pointer: asked.pointer, type: asked.type, seat_fee: 0, response_is_public: true, no_settle: true };
   if (reach === "tcp") body.seat_tcp = tcp;
-  else if (reach === "relay") {
-    if (!/^[^\s:]+:\d{1,5}$/.test(relayAt)) throw new Error("the relay is host:port, where your prover dials it");
-    if (!/^(?:[0-9a-f]{2})+$/i.test(relayReg)) throw new Error("the relay's registration is hex, as pqtlsn relay --registration-out wrote it");
-    body.relay = { at: relayAt, registration: relayReg.toLowerCase() };
-  } else body.seat_direct = true;
+  else body.seat_direct = true;
   const { job } = await call("POST", "/v1/prove", body);
   pending.set(key, { route: "bridge", at, job });
   blog(`the bridge (requester ${short(hello.requester)}) is proving, job ${job}`);
@@ -568,11 +629,10 @@ async function carryOn(bet, b, p) {
   if (p.route === "bridge" && !p.request) {
     if (!bridge || bridge.at !== p.at) throw new Error(`paste the link of the bridge at ${p.at} (job ${p.job}) above and press Prove: its token is kept in no storage`);
     const call = bridgeAt(bridge.at, bridge.token);
-    let shownReg = false, shownFrag = false;
+    let shownReg = false;
     for (;;) {
       const j = await call("GET", `/v1/jobs/${p.job}`);
-      if (j.registration && !shownReg) { shownReg = true; blog(h("span", {}, "Give this registration to the seat's holder, to paste into their seat tab and Serve: ", h("pre", {}, j.registration))); }
-      if (j.fragment && !shownFrag) { shownFrag = true; blog(h("span", {}, "Give the seat's holder this page fragment (a secret for their tab: the relay pairs only the tab that holds it), to open their seat page with: ", h("pre", {}, `#${j.fragment.replace(/^#/, "")}`))); }
+      if (j.registration && !shownReg) { shownReg = true; blog(h("span", {}, "Give this registration to the seat's holder, to paste into their seat tab and Serve (the tab dials your prover once the request is open): ", h("pre", {}, j.registration))); }
       if (j.state === "running") { await new Promise((r) => setTimeout(r, 3000)); continue; }
       if (j.state !== "done" || !j.result?.request) { pending.drop(key); throw new Error(`the bridge's prover stopped: ${(j.log || []).slice(-3).join(" | ")}`); }
       p.request = j.result.request;
@@ -588,7 +648,11 @@ async function carryOn(bet, b, p) {
     if (!a) {
       if (p.closed || p.submitted) { pending.drop(key); blog("✓ the request is closed: its rent is back", "ok"); return; }
       const fate = p.sig ? await signatureFate(C.url, p.sig, p.lastValid) : "landed";
-      if (fate === "expired" || fate === "failed") { pending.drop(key); throw new Error(`the request's creation ${fate === "failed" ? "failed" : "never landed (its blockhash aged out)"}: nothing was created; ask again`); }
+      if (fate === "expired" || fate === "failed") {
+        pending.drop(key);
+        if (p.route === "pool") await dropTemplate(b58decode(p.request), LL.templateBuffer(C.programs.sol, signer.publicKey, b58decode(p.request)));
+        throw new Error(`the request's creation ${fate === "failed" ? "failed" : "never landed (its blockhash aged out)"}: no request was created; ask again`);
+      }
       if (fate === "landed") { pending.drop(key); throw new Error(`request ${p.request} was created and is gone: closed before the bet took it`); }
       await new Promise((r) => setTimeout(r, 5000));
       continue;
@@ -597,7 +661,8 @@ async function carryOn(bet, b, p) {
     const r = LL.request(a.data);
     const name = states[r.head.STATE] || `state ${r.head.STATE}`;
     const res = r.results[b.queryIndex];
-    if (name !== last) { blog(`request ${short(p.request)}: ${name}${res?.value?.length ? `, value ${ascii(res.value)}, server Date ${when(Number(r.head.RESULT_DATE))}` : ""}`); last = name; }
+    const seen = `${name} ${r.head.ATTEMPT}`;
+    if (seen !== last) { blog(`request ${short(p.request)}: ${name}${r.head.ATTEMPT ? ` (attempt ${r.head.ATTEMPT + 1})` : ""}${res?.value?.length ? `, value ${ascii(res.value)}, server Date ${when(Number(r.head.RESULT_DATE))}` : ""}`); last = seen; }
     if (name === "FULFILLED" && !p.submitted) {
       const age = Math.floor(Date.now() / 1000) - Number(r.head.RESULT_DATE);
       if (age > b.maxSkewS) blog(`the reading's server Date is ${age} s old, more than the bet's ${b.maxSkewS} s: it cannot be submitted; the request is only finished`, "warn");
@@ -605,12 +670,24 @@ async function carryOn(bet, b, p) {
       p.submitted = true;
       save();
     }
-    // An uncommitted request past its deadline stays OPEN, and a committed one its seat did not
-    // release by the release end (its COMMIT_BY plus RELEASE_WINDOW_SLOTS) stays COMMITTED, until a
-    // Settle expires it (its fees back).
-    const now = name === "OPEN" || name === "COMMITTED" ? BigInt(await C.rpc.slot()) : 0n;
-    const lapsed = (name === "OPEN" && now > BigInt(r.head.DEADLINE_SLOT))
-      || (name === "COMMITTED" && now > BigInt(r.head.COMMIT_BY) + BigInt(L.request_consts.RELEASE_WINDOW_SLOTS));
+    // A committed request its seat did not release by the release end (its COMMIT_BY plus
+    // RELEASE_WINDOW_SLOTS) is not an end: before its deadline anyone reopens it (the program
+    // returns the prover's bond and, under the authenticated engine, strikes the silent seat), and
+    // the daemon may answer it again. An uncommitted request past its deadline stays OPEN, and a
+    // committed one past both its release end and its deadline stays COMMITTED, until a Settle
+    // expires it (its fees back); so does an open one whose listed seats are all struck.
+    // The cluster's slot read now, not the read-only client's estimate: a Reopen or Settle sent on a
+    // slot the chain has not reached is refused (TOO_EARLY) and costs its fee.
+    const now = name === "OPEN" || name === "COMMITTED" ? BigInt(await slotNow(C.url)) : 0n;
+    const deadline = BigInt(r.head.DEADLINE_SLOT);
+    const released = name === "COMMITTED" ? BigInt(r.head.COMMIT_BY) + BigInt(L.request_consts.RELEASE_WINDOW_SLOTS) : 0n;
+    if (name === "COMMITTED" && now > released && now < deadline) {
+      await reopenOnce(p.request, r);
+      await new Promise((res2) => setTimeout(res2, 5000));
+      continue;
+    }
+    const lapsed = (name === "OPEN" && (now >= deadline || (r.seats.length && r.struck.length === r.seats.length)))
+      || (name === "COMMITTED" && now > released && now >= deadline);
     const concluded = lapsed || !["OPEN", "COMMITTED", "RELEASED"].includes(name);
     if (concluded && (p.submitted || name !== "FULFILLED")) {
       await finish(p, r);
@@ -621,6 +698,22 @@ async function carryOn(bet, b, p) {
     await new Promise((res2) => setTimeout(res2, 10000));
   }
   throw new Error("the request is still not concluded after an hour: resume it later");
+}
+
+/** Reopen `request` (decoded `r`, COMMITTED, unreleased past its release end): its prover's bond
+ *  back to the submitter's DREGG account, the request open for another attempt. A Reopen someone
+ *  else landed first leaves the request open all the same, so a refusal is read from the chain on
+ *  the next round, not failed here. */
+async function reopenOnce(request, r) {
+  const submitter = b58encode(r.head.SUBMITTER);
+  const ixs = [await createAtaIx(signer.address, submitter, C.mint), await reopenIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(request), await ata(submitter, C.mint))];
+  try {
+    const [sig] = await send([ixs], { spend: { words: `Reopen request ${request}: its seat did not release by its release end, so it opens for another attempt; the prover's bond goes back to it. Your wallet pays the fee, and the rent of the prover's token account if it has none.` } });
+    blog(h("span", {}, "the seat did not release: reopened (", txLink(sig), "); the request is open for another attempt"), "warn");
+  } catch (e) {
+    if (e instanceof SendError && e.outcome === "failed") { blog(`reopen refused (${e.message}): read again`, "warn"); return; }
+    throw e;
+  }
 }
 
 /** Submit `request` to the bet; a reading the bet already took (DUPLICATE) is taken, not failed. */

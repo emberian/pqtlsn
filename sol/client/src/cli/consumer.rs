@@ -52,14 +52,17 @@ pub struct InitArgs {
     /// The server key's SHA-256 of its SubjectPublicKeyInfo (hex). Default: the key it presents now.
     #[arg(long)]
     pub spki: Option<String>,
-    /// The prover fee of each request, DREGG.
-    #[arg(long, value_parser = parse_dregg, default_value = "2000")]
-    pub prover_fee: u64,
-    /// The seat fee of each request, DREGG.
-    #[arg(long, value_parser = parse_dregg, default_value = "300")]
-    pub seat_fee: u64,
-    /// Slots from a request's creation to its deadline.
-    #[arg(long, default_value_t = 3_000)]
+    /// The prover fee of each request, DREGG (default the stock prover floor for its template and
+    /// check: 2,000, 2,900 under the check, plus 330 a started KiB of template).
+    #[arg(long, value_parser = parse_dregg)]
+    pub prover_fee: Option<u64>,
+    /// The seat fee of each request, DREGG (default the trusted seat's floor for its template and
+    /// check: its profile entry's, else the stock 300, 430 under the check, plus 50 a started KiB).
+    #[arg(long, value_parser = parse_dregg)]
+    pub seat_fee: Option<u64>,
+    /// Slots from a request's creation to its deadline (default: three attempts, as every
+    /// request's: a request whose seat stays silent reopens and is answered through another).
+    #[arg(long, default_value_t = crate::answer::deadline_slots())]
     pub deadline_slots: u64,
     /// An answer's `Date` at most this many seconds old when used.
     #[arg(long, default_value_t = 600)]
@@ -202,10 +205,23 @@ impl<'a> Consumer<'a> {
                 probe.spki
             }
         };
+        // The fees its requests carry: by default what a stock prover and its seat take for this
+        // template under this check.
+        let asked = pqtlsn_sol_wire::fees::Asked { template_len: tpl.len(), checked: (probe.check() as u8) & rq::CHECK_TAGS != 0 };
+        let floors = [crate::answer::seat_entry(self.ctx, &seat).map_or(pqtlsn_sol_wire::fees::Floors::SEAT, |(_, e)| e.floors())];
+        let (seat_floor, prover_floor) = crate::answer::default_fees(&floors, true, asked);
+        let prover_floor = prover_floor.expect("a pool request's");
+        let (prover_fee, seat_fee) = (a.prover_fee.unwrap_or(prover_floor.total), a.seat_fee.unwrap_or(seat_floor.total));
+        out.note(format!(
+            "fees for its {} B template, checked: {}; {}",
+            tpl.len(),
+            crate::answer::offer_line("seat", seat_fee, a.seat_fee.is_some(), &seat_floor),
+            crate::answer::offer_line("prover", prover_fee, a.prover_fee.is_some(), &prover_floor),
+        ));
         let mut d = vec![0u8];
         d.extend(a.max_age_s.to_le_bytes());
         d.extend(me);
-        for v in [a.prover_fee, a.seat_fee, a.deadline_slots] {
+        for v in [prover_fee, seat_fee, a.deadline_slots] {
             d.extend(v.to_le_bytes());
         }
         d.push(probe.check() as u8);
@@ -267,6 +283,9 @@ impl<'a> Consumer<'a> {
             r(SYSTEM),
             r(self.ctx.base()),
             r(self.ix.builder_token()),
+            // The request's template buffer, which `Ask` makes (the admin funds it) and writes
+            // before its `CreateRequest`.
+            w(self.ix.pdas.template(&self.account, &req)),
         ];
         ixs.push(Instruction { program: self.program, accounts, data: [&[1u8][..], &a.nonce.to_le_bytes()].concat() });
         out.note(cost);
@@ -318,6 +337,8 @@ impl<'a> Consumer<'a> {
             r(TOKEN_2022),
             w(payer),
             r(self.ctx.base()),
+            // Closed with the request, its rent to the payer.
+            w(self.ix.pdas.template(&self.account, &req)),
         ];
         ixs.push(Instruction { program: self.program, accounts, data: vec![3u8] });
         self.send("consumer_close", &ixs, out)?;

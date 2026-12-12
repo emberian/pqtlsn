@@ -3,7 +3,7 @@
 The two-party notary of `pqtlsn-mpc` (`remote::serve_notary_link`) compiled to `wasm32-unknown-unknown` and run
 in a Web Worker, so that whoever cares about an answer can hold the notary's key share in their own tab: the
 tab checks the server's certificate itself, holds the only notary share, and signs only after its own checks of
-the session pass (under the asymmetric engine, among them the prover's proof). Its ML-DSA-87 and Jorts keys are made in the worker, used for one session and never stored. The notary releases a seat's share either relayed (after a certificate
+the session pass (under the asymmetric engine, among them the prover's proof). Its ML-DSA-87 and Jorts keys are made in the worker and never stored; they live as long as the worker (the tab), each session endorsing with the next Jorts leaf, so a tab whose hello was refused (its prover busy with another seat) serves again on a new link. The notary releases a seat's share either relayed (after a certificate
 naming the response) or deferred (after an application fixed the response, through a policy object the seat is
 given). The files below that run a deferred release (`web/chain.js`, `web/solana.js`, `run-chain.mjs`) serve
 sol-pqtlsn, a separate project built on the notary that shares this repository, whose policy is chain order: the
@@ -16,7 +16,7 @@ program fixes the response before the seat releases. The notary itself has nothi
 | `web/page.js` | checks every file against the manifest, starts the worker with exactly the checked wasm, owns the page-side transports |
 | `web/worker.js` | the protocol worker: supplies the `pqtlsn_host` imports (`crates/pqtlsn-host`); blocks with JSPI (Chrome 137+, Firefox 153+) or, without it, on a SharedArrayBuffer ring the page fills (needs COOP/COEP) |
 | `web/wt.js` | WebTransport to a prover from its registration (`pqtlsn notarize --notary-webtransport`, `pqtlsn-sol ask`) |
-| `web/wss.js` | the `wss://` fallback when UDP is blocked (`?wss=<port>`, `pqtlsn notarize --notary-wss`), dialed at the registration's address with its ticket |
+| `web/wss.js` | the `wss://` transport, dialed at the fragment's `wss=` URL (`pqtlsn notarize --notary-wss`: the prover's IP address, or a name behind its own proxy or tunnel), and the fragment's link rules (`fragmentLink`: `direct=`, `wss=`, `relay=`) |
 | `web/relay.js` | the relay hello for a fragment's `relay=` (`pqtlsn relay`, `pqtlsn notarize --notary-relay`): after it the relay splices the stream to the prover behind it |
 | `web/chain.js`, `web/solana.js` | a sol-pqtlsn session, deferred release in chain order (`?chain=1`): the tab's seat account, RPC reads, Release, a Wallet Standard wallet or a throwaway key |
 | `site.mjs` | the reproducible page: `seat/build.sh`, then `site/` with the filled `index.html` and `SHA256SUMS` (`docs/PAGE.md`) |
@@ -28,6 +28,7 @@ program fixes the response before the seat releases. The notary itself has nothi
 | `run-escrow.mjs` | the escrow end to end on a local validator: party B's seat in the tab, party A's `pqtlsn-sol escrow ask` through a local relay, settled by B's own seat's reading |
 | `local-relay.mjs` | what those two share: the relay's arguments, the pairing `ask` reads, the seat entry reached through the relay (`node seat/local-relay.test.mjs` checks what it writes) |
 | `prover-link.test.mjs` | Node, no dependencies: the chain page's registration box takes a registration or the fragment a relayed prover wrote (`node seat/prover-link.test.mjs`) |
+| `serve-loop.test.mjs` | Node, no dependencies: the chain page's Serve with a registration alone (a pool prover's endpoint) dials only while an OPEN request lists the seat (not struck, an engine the tab runs) and dials again until a session released; a relay fragment is one session (`node seat/serve-loop.test.mjs`) |
 | `node-seat.mjs` | the same wasm under Node, for profiling (`node --cpu-prof`) |
 | `wss-close.test.mjs` | Node, no dependencies: `web/wss.js` sends every queued byte before it closes the socket (`node seat/wss-close.test.mjs`) |
 | `solana-rpc-429.test.mjs` | Node, no dependencies: `web/solana.js`'s `rpc()` asks again after an HTTP 429, as api.devnet.solana.com sends under a confirmation poll (`node seat/solana-rpc-429.test.mjs`) |

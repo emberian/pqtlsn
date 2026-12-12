@@ -3,7 +3,7 @@
 //! ([`Notary`]), one notarized session ([`notarize`]), the receipt it yields and its JSON rendering
 //! ([`render`]). An application that orders the release itself hands its rule in [`Deferred`].
 
-use crate::links::{connect_seat, DirectArgs, PreparedSeat};
+use crate::links::{connect_seat, DirectArgs, DirectEndpoints, PreparedSeat};
 use clap::ValueEnum;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::clear::ClearEngine;
@@ -224,6 +224,49 @@ impl Request {
             .map_err(|e| format!("the request is outside the grammar the seats check: {e:?}"))?;
         Ok((pqtlsn_tls::request::encode_template(&t, &private), request.len()))
     }
+
+    /// The request whose encoded template is `encoded`, sent to `url`'s server: what a stranger
+    /// sends for a request it did not write (a pool prover reads a template from the chain). The
+    /// template must have no private bytes, its `Host` must be `url`'s, and the request built back
+    /// from its method, path, headers and body must be the template exactly: a template this
+    /// client's builder would not produce is refused, never sent in another form.
+    pub fn of_template(url: &HttpsUrl, encoded: &[u8]) -> Result<Self, String> {
+        let (text, private) = pqtlsn_tls::request::decode_template(encoded).map_err(|e| e.to_string())?;
+        if !private.is_empty() {
+            return Err("the template has private bytes: only the requester who holds them can send it".into());
+        }
+        let end = text.windows(4).position(|w| w == b"\r\n\r\n").ok_or("the template has no end of headers")?;
+        let head = std::str::from_utf8(&text[..end]).map_err(|_| "the template's head is not text")?;
+        let mut lines = head.split("\r\n");
+        let line = lines.next().unwrap_or_default();
+        let (method, path) = match line.strip_suffix(" HTTP/1.1").and_then(|l| l.split_once(' ')) {
+            Some((m @ ("GET" | "POST"), p)) => (m, p),
+            _ => return Err(format!("the template's request line {line:?} is not a GET or POST of HTTP/1.1")),
+        };
+        // The builder's own lines (`pqtlsn_tls::http`): `Host`, `User-Agent`, `Accept` and, last,
+        // `Connection` around the caller's headers, which come after the first three in a GET and
+        // before `Host` in a POST (a caller's header is never `Host`). The rebuild below checks
+        // the rest.
+        let rest: Vec<&str> = lines.collect();
+        let headers: Vec<String> = match method {
+            "GET" => rest.iter().skip(3).take(rest.len().saturating_sub(4)).map(|h| (*h).to_string()).collect(),
+            _ => rest.iter().take_while(|h| !h.to_ascii_lowercase().starts_with("host:")).map(|h| (*h).to_string()).collect(),
+        };
+        if headers.iter().any(|h| !h.contains(':')) {
+            return Err("the template's headers are not in the form this client sends".into());
+        }
+        let r = Self {
+            url: HttpsUrl { path: path.to_string(), ..url.clone() },
+            headers,
+            redact_headers: Vec::new(),
+            data: (method == "POST").then(|| text[end + 4..].to_vec()),
+            redact_body: false,
+        };
+        match r.template() {
+            Ok((again, _)) if again == encoded => Ok(r),
+            _ => Err(format!("the template is not a request this client sends to {} in the same bytes", url.host_header())),
+        }
+    }
 }
 
 /// One plain TLS client (the clear engine) through the notarization driver: `GET /` in `group`
@@ -413,8 +456,18 @@ pub enum Notary<'a> {
     Tcp(&'a str),
     /// A browser tab seat that dials this prover over WebTransport (and wss beside it).
     Direct(&'a DirectArgs),
+    /// A browser tab seat that dials endpoints this prover keeps open across sessions (a pool
+    /// prover's, whose registration it publishes): links are taken for this session until the
+    /// given wait has passed.
+    Listening(&'a DirectEndpoints, Duration),
     /// A browser tab seat that reaches this prover through a relay this prover dials.
     Relay(&'a pqtlsn_transport::relay::RelayDial),
+    /// A browser tab seat that dials this prover's own endpoint, opened on its router by
+    /// `direct`'s port mapping, or reaches it through the relay `relay` names, which this prover
+    /// dials at the same time; the tab's fragment names both, the prover's endpoint tried first
+    /// (`pqtlsn_transport::registration::prover_then_relay`). A router that maps nothing leaves the
+    /// relay alone. `relay` keeps its pairing (`RelayDial::pairing`).
+    Fallback { direct: &'a DirectArgs, relay: &'a pqtlsn_transport::relay::RelayDial },
     /// A quorum of seat daemons listed in a roster (`Options::mode` is ignored: the roster's).
     Quorum(&'a pqtlsn_mpc::mesh::Roster),
     /// A session prepared with a seat before the request existed: bound to the request here, run
@@ -527,6 +580,214 @@ pub fn write_receipt(path: &std::path::Path, receipt: &Receipt) -> Result<usize,
     Ok(bytes.len())
 }
 
+/// The session with the seat whose link, opened on `endpoints` before `until`, proves `seat_key`,
+/// preprocessed, and that link's admission permit. A link whose far end is not the seat is that
+/// link's failure: the prover waits on for its seat until `until` (review V4).
+#[allow(clippy::too_many_arguments)]
+fn from_tab(
+    endpoints: &DirectEndpoints,
+    until: std::time::Instant,
+    wait: Duration,
+    cfg: Config,
+    policy: FlightPolicy,
+    seed: Option<[u8; 32]>,
+    deferred: Option<Arc<dyn DeferredProver>>,
+    seat_key: SeatKey,
+    idle: Duration,
+) -> Result<(Session, pqtlsn_transport::admission::Permit), String> {
+    let (mut s, permit) = pqtlsn_mpc::remote::connect_prover_first(
+        cfg,
+        policy,
+        |step| endpoints.accept(step),
+        until,
+        || prover_identity(seed),
+        deferred,
+        seat_key,
+        |e| eprintln!("a link was not the seat's, or failed before it proved it was ({e}); waiting on"),
+    )
+    .map_err(|e| format!("no seat in {} s: {e}", wait.as_secs()))?;
+    eprintln!("the seat proved its link key");
+    s.parties[0].party.net.set_idle(Some(idle));
+    s.preprocess().map_err(|e| e.to_string())?;
+    Ok((s, permit))
+}
+
+/// The session through the relay `dial` names, with the seat whose link proves `seat_key`,
+/// preprocessed: the prover dials the relay for its seat until `dial.wait` ends, again after a link
+/// whose far end is not the seat.
+#[allow(clippy::too_many_arguments)]
+fn through_relay(
+    dial: &pqtlsn_transport::relay::RelayDial,
+    cfg: Config,
+    policy: FlightPolicy,
+    seed: Option<[u8; 32]>,
+    deferred: Option<Arc<dyn DeferredProver>>,
+    seat_key: SeatKey,
+    idle: Duration,
+) -> Result<Session, String> {
+    // An operator's relay admits the keys it listed: this prover's long-term key, which its
+    // hello to the seat then proves too. A relay whose check is an application's takes the
+    // application's proof (`dial.vouch`).
+    if seed.is_none() && dial.vouch.is_none() {
+        return Err("a relay admits the prover keys its operator listed: give this prover's (--prover-key)".into());
+    }
+    let at = dial.at.clone();
+    let links = pqtlsn_transport::relay::RelayLinks::new(
+        dial,
+        seed.map(|s| pqtlsn_crypto::mldsa::SigningKey::from_seed(&s)),
+        Box::new(move || connect_seat(&at).map_err(std::io::Error::other)),
+    )
+    .map_err(|e| format!("relay {}: {e}", dial.at))?;
+    eprintln!("relay fragment #{} (a secret for the seat); waiting for the seat through {}", links.fragment, dial.at);
+    links.wait_first().map_err(|e| format!("relay {}: {e}", dial.at))?;
+    // As over a direct link: one whose far end is not the seat is that link's failure, and
+    // the prover dials the relay again for its seat until the wait ends.
+    let (mut s, ()) = pqtlsn_mpc::remote::connect_prover_first(
+        cfg,
+        policy,
+        |step| links.next(step, |e| eprintln!("relay {}: {e}; dialing again", dial.at)),
+        links.until,
+        || prover_identity(seed),
+        deferred,
+        seat_key,
+        |e| {
+            links.refused();
+            eprintln!("a link through the relay was not the seat's, or failed before it proved it was ({e}); waiting on");
+        },
+    )
+    .map_err(|e| format!("no seat through the relay in {} s: {e}", dial.wait.as_secs()))?;
+    eprintln!("the seat proved its link key");
+    s.parties[0].party.net.set_idle(Some(idle));
+    s.preprocess().map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// What a link of [`mapped_or_relayed`] holds while its hello runs and, if it wins, while the
+/// session lives: its admission permit, or its turn at the relay (dropping it, when the link
+/// failed its hello, sends the relay dialer for the next).
+enum Kept {
+    Direct(#[allow(dead_code)] pqtlsn_transport::admission::Permit),
+    Relay(#[allow(dead_code)] std::sync::mpsc::Sender<()>),
+}
+
+/// [`Notary::Fallback`]: the endpoints `direct` binds, mapped on the router, and the relay of
+/// `dial`, both waited on at once; the session with the first link that proves `seat_key`, and
+/// what must live as long as it (the endpoints, and the winning link's permit or relay turn).
+/// `Ok(None)` when the router maps nothing: the caller goes through the relay alone.
+#[allow(clippy::too_many_arguments)]
+fn mapped_or_relayed(
+    direct: &DirectArgs,
+    dial: &pqtlsn_transport::relay::RelayDial,
+    cfg: Config,
+    policy: &FlightPolicy,
+    seed: Option<[u8; 32]>,
+    deferred: Option<&Arc<dyn DeferredProver>>,
+    seat_key: SeatKey,
+    idle: Duration,
+) -> Result<Option<(Session, Box<dyn std::any::Any>)>, String> {
+    use pqtlsn_transport::admission::{Admission, Bounds};
+    use pqtlsn_transport::relay::{read_link, Pairing, RelayDial, RelayLinks};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Instant;
+    if seed.is_none() && dial.vouch.is_none() {
+        return Err("a relay admits the prover keys its operator listed: give this prover's (--prover-key)".into());
+    }
+    let kept = dial.pairing.clone().ok_or("a prover endpoint beside a relay keeps the relay pairing (RelayDial::pairing)")?;
+    let eps = match crate::links::bind_endpoints(direct, &Admission::new(Bounds::default()), pqtlsn_transport::pipe::Buffers::PROVER) {
+        Ok((eps, _)) => eps,
+        Err(e) => {
+            eprintln!("no way for the tab to dial this prover ({e}); through the relay {} alone", dial.at);
+            return Ok(None);
+        }
+    };
+    for l in &eps.leases {
+        eprintln!("the router forwards {} to this host ({}, renewed while this runs, removed at exit)", l.external(), l.method());
+    }
+    let relay_link = read_link(&dial.registration).map_err(|e| format!("relay {}: {e}", dial.at))?;
+    let pairing = Pairing::kept(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+    let fragment = pqtlsn_transport::registration::prover_then_relay(&eps.link()?, &pairing.fragment(&relay_link));
+    if let Some(p) = &dial.fragment_out {
+        crate::links::write_private(p, format!("{fragment}\n").as_bytes())?;
+    }
+    eprintln!("fragment #{fragment} (a secret for the seat): the tab dials this prover at {}, else through the relay {}", eps.wt.addr(), dial.at);
+    // The relay side on a thread of its own (its dial waits at the relay for the tab): each link it
+    // gets is handed over with a turn; when that turn is dropped (the link was not the seat's) it
+    // dials again, until the wait ends or the session started.
+    let (tx, rx) = mpsc::channel::<(Box<dyn pqtlsn_mpc::net::Link>, Kept)>();
+    let stop = Arc::new(AtomicBool::new(false));
+    // The relay connection dialed last: closed once the session started elsewhere, so no half of
+    // this pairing stays waiting at the relay for the next session's tab.
+    let current: Arc<std::sync::Mutex<Option<std::net::TcpStream>>> = Arc::default();
+    let until = Instant::now() + dial.wait;
+    {
+        let (stop, at, current) = (stop.clone(), dial.at.clone(), current.clone());
+        let thread_dial = RelayDial { fragment_out: None, ..dial.clone() };
+        let key = seed.map(|s| pqtlsn_crypto::mldsa::SigningKey::from_seed(&s));
+        std::thread::Builder::new()
+            .name("pqtlsn-relay-dial".into())
+            .spawn(move || {
+                let stopped = stop.clone();
+                let connect = move || {
+                    if stopped.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "the session started"));
+                    }
+                    let s = connect_seat(&at).map_err(std::io::Error::other)?;
+                    *current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = s.try_clone().ok();
+                    Ok(s)
+                };
+                let links = match RelayLinks::new(&thread_dial, key, Box::new(connect)) {
+                    Ok(l) => l,
+                    Err(e) => return eprintln!("relay {}: {e}", thread_dial.at),
+                };
+                let step = Duration::from_millis(200);
+                while !stop.load(Ordering::Acquire) && Instant::now() < links.until {
+                    let Some((link, ())) = links.next(step, |e| eprintln!("relay {}: {e}; dialing again", thread_dial.at)) else { continue };
+                    let (turn, turn_ended) = mpsc::channel::<()>();
+                    if tx.send((link, Kept::Relay(turn))).is_err() {
+                        return;
+                    }
+                    while !stop.load(Ordering::Acquire) {
+                        if !matches!(turn_ended.recv_timeout(step), Err(mpsc::RecvTimeoutError::Timeout)) {
+                            break;
+                        }
+                    }
+                    links.refused();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let won = pqtlsn_mpc::remote::connect_prover_first(
+        cfg,
+        policy.clone(),
+        |step| {
+            if let Some((a, how)) = eps.accept_any(step / 2) {
+                eprintln!("a link opened from {} over {how}", a.peer);
+                if a.permit.claimed(Instant::now()).is_ok() {
+                    return Some((Box::new(a.link) as Box<dyn pqtlsn_mpc::net::Link>, Kept::Direct(a.permit)));
+                }
+            }
+            rx.recv_timeout(step / 2).ok()
+        },
+        until,
+        || prover_identity(seed),
+        deferred.cloned(),
+        seat_key,
+        |e| eprintln!("a link was not the seat's, or failed before it proved it was ({e}); waiting on"),
+    );
+    stop.store(true, Ordering::Release);
+    if !matches!(won, Ok((_, Kept::Relay(_)))) {
+        if let Some(c) = current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    let (mut s, kept) = won.map_err(|e| format!("no seat at this prover's endpoint or through the relay in {} s: {e}", dial.wait.as_secs()))?;
+    eprintln!("the seat proved its link key ({})", if matches!(kept, Kept::Relay(_)) { "through the relay" } else { "at this prover's endpoint" });
+    s.parties[0].party.net.set_idle(Some(idle));
+    s.preprocess().map_err(|e| e.to_string())?;
+    Ok(Some((s, Box::new((eps, kept)))))
+}
+
 /// Notarize `request` with the seats `notary` names, under `o`: the receipt, verified.
 pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Outcome, String> {
     // The resumption engine's privacy against the notary rests on where the notary stands (off the
@@ -584,14 +845,17 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
         let transport = match &notary {
             Notary::InProcess => Transport::InProcess,
             Notary::Tcp(_) | Notary::Quorum(_) | Notary::Prepared(_) => Transport::Tcp,
-            Notary::Direct(_) => Transport::WebTransport,
-            Notary::Relay(_) => Transport::Relay,
+            Notary::Direct(_) | Notary::Listening(..) => Transport::WebTransport,
+            Notary::Relay(_) | Notary::Fallback { .. } => Transport::Relay,
         };
         pqtlsn_wire::table::carried(&cfg.axes(), transport).map_err(|rule| rule.why().to_string())?;
     }
     // Whom this prover runs with, when the notary is another process: the key its application
     // knows the seat by, or the one it pinned, or whoever answers.
-    let remote = matches!(notary, Notary::Tcp(_) | Notary::Direct(_) | Notary::Relay(_) | Notary::Prepared(_));
+    let remote = matches!(
+        notary,
+        Notary::Tcp(_) | Notary::Direct(_) | Notary::Listening(..) | Notary::Relay(_) | Notary::Fallback { .. } | Notary::Prepared(_)
+    );
     let seat_key = match (o.deferred.as_ref().and_then(|d| d.seat_key), o.pin) {
         (Some(_), Some(_)) => return Err("the application names the seat's key: a pin is not taken beside it".into()),
         (Some(k), None) => k,
@@ -600,7 +864,11 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
             if remote {
                 eprintln!(
                     "note: no --pin given; this session runs with whoever answers{}, who then holds the notary's share of it",
-                    if matches!(notary, Notary::Relay(_)) { " with the fragment's ticket, the relay included" } else { " at the notary's address" }
+                    if matches!(notary, Notary::Relay(_) | Notary::Fallback { .. }) {
+                        " with the fragment's ticket, the relay included"
+                    } else {
+                        " at the notary's address"
+                    }
                 );
             }
             SeatKey::AsPresented
@@ -646,60 +914,26 @@ pub fn notarize(request: &Request, notary: Notary<'_>, o: &Options) -> Result<Ou
         }
         Notary::Direct(direct) => {
             let endpoints = crate::links::bind_direct(direct)?;
-            // A link whose far end is not the seat is that link's failure: the prover waits on for
-            // its seat until the wait ends (review V4).
-            let (mut s, permit) = pqtlsn_mpc::remote::connect_prover_first(
-                cfg,
-                policy,
-                |step| endpoints.accept(step),
-                endpoints.until,
-                || prover_identity(o.prover_seed),
-                deferred.clone(),
-                seat_key,
-                |e| eprintln!("a link was not the seat's, or failed before it proved it was ({e}); waiting on"),
-            )
-            .map_err(|e| format!("no seat in {} s: {e}", direct.wait.as_secs()))?;
-            eprintln!("the seat proved its link key");
+            let (s, permit) = from_tab(&endpoints, endpoints.until, direct.wait, cfg, policy, o.prover_seed, deferred.clone(), seat_key, idle)?;
             // The endpoints' drivers carry the link: they live as long as the session.
             _direct_endpoint = Some(Box::new((endpoints, permit)) as Box<dyn std::any::Any>);
-            s.parties[0].party.net.set_idle(Some(idle));
-            s.preprocess().map_err(|e| e.to_string())?;
             s
         }
-        Notary::Relay(dial) => {
-            // The relay serves the keys its operator listed: this prover's long-term key, which
-            // its hello to the seat then proves too.
-            let seed = o.prover_seed.ok_or("a relay serves the prover keys its operator listed: give this prover's (--prover-key)")?;
-            let at = dial.at.clone();
-            let links = pqtlsn_transport::relay::RelayLinks::new(
-                dial,
-                pqtlsn_crypto::mldsa::SigningKey::from_seed(&seed),
-                Box::new(move || connect_seat(&at).map_err(std::io::Error::other)),
-            )
-            .map_err(|e| format!("relay {}: {e}", dial.at))?;
-            eprintln!("relay fragment #{} (a secret for the seat); waiting for the seat through {}", links.fragment, dial.at);
-            links.wait_first().map_err(|e| format!("relay {}: {e}", dial.at))?;
-            // As over a direct link: one whose far end is not the seat is that link's failure, and
-            // the prover dials the relay again for its seat until the wait ends.
-            let (mut s, ()) = pqtlsn_mpc::remote::connect_prover_first(
-                cfg,
-                policy,
-                |step| links.next(step, |e| eprintln!("relay {}: {e}; dialing again", dial.at)),
-                links.until,
-                || prover_identity(o.prover_seed),
-                deferred.clone(),
-                seat_key,
-                |e| {
-                    links.refused();
-                    eprintln!("a link through the relay was not the seat's, or failed before it proved it was ({e}); waiting on");
-                },
-            )
-            .map_err(|e| format!("no seat through the relay in {} s: {e}", dial.wait.as_secs()))?;
-            eprintln!("the seat proved its link key");
-            s.parties[0].party.net.set_idle(Some(idle));
-            s.preprocess().map_err(|e| e.to_string())?;
+        Notary::Listening(endpoints, wait) => {
+            let (s, permit) =
+                from_tab(endpoints, std::time::Instant::now() + wait, wait, cfg, policy, o.prover_seed, deferred.clone(), seat_key, idle)?;
+            _direct_endpoint = Some(Box::new(permit) as Box<dyn std::any::Any>);
             s
         }
+        Notary::Relay(dial) => through_relay(dial, cfg, policy, o.prover_seed, deferred.clone(), seat_key, idle)?,
+        Notary::Fallback { direct, relay } => match mapped_or_relayed(direct, relay, cfg, &policy, o.prover_seed, deferred.as_ref(), seat_key, idle)?
+        {
+            Some((s, keep)) => {
+                _direct_endpoint = Some(keep);
+                s
+            }
+            None => through_relay(relay, cfg, policy, o.prover_seed, deferred.clone(), seat_key, idle)?,
+        },
         Notary::Quorum(roster) => {
             let mut s = pqtlsn_mpc::mesh::connect_quorum_as(cfg, policy, roster, prover_identity(o.prover_seed)).map_err(|e| e.to_string())?;
             s.prepare().map_err(|e| e.to_string())?;
@@ -839,6 +1073,32 @@ mod tests {
         assert!(text[private[0].clone()].iter().all(|&b| b == 0), "the redacted value is not in the template");
         let unnamed = Request { redact_headers: vec!["Cookie".into()], ..r };
         assert!(unnamed.bytes().is_err(), "a redacted header that is not sent");
+    }
+
+    /// A stranger sends exactly the template it read: a GET and a POST with headers come back as
+    /// requests whose template is the one read; a template with a hole, for another host, or in a
+    /// form this client never builds is refused.
+    #[test]
+    fn a_template_read_from_the_chain_is_sent_in_its_own_bytes_or_refused() {
+        let url = parse_https_url("https://api.example.com:8443/v1/price?symbol=DREGG").unwrap();
+        let get = Request {
+            headers: vec!["Accept-Language: en".into(), "X-Key: 1".into()],
+            ..Request::get("https://api.example.com:8443/v1/price?symbol=DREGG").unwrap()
+        };
+        let post = Request { data: Some(vec![b'{'; 12_000]), url: HttpsUrl { path: "/v1/q".into(), ..url.clone() }, ..get.clone() };
+        for r in [get.clone(), post, Request::get("https://api.example.com:8443/").unwrap()] {
+            let (encoded, _) = r.template().unwrap();
+            let back = Request::of_template(&url, &encoded).unwrap();
+            assert_eq!(back.template().unwrap().0, encoded);
+            assert_eq!((back.url.path, back.data), (r.url.path, r.data));
+        }
+        let held = Request { redact_headers: vec!["X-Key".into()], ..get };
+        assert!(Request::of_template(&url, &held.template().unwrap().0).unwrap_err().contains("private"));
+        let (encoded, _) = Request::get("https://other.example.com/").unwrap().template().unwrap();
+        assert!(Request::of_template(&url, &encoded).is_err(), "another host");
+        let bare = b"GET / HTTP/1.1\r\nHost: api.example.com:8443\r\nConnection: close\r\n\r\n";
+        let encoded = pqtlsn_tls::request::encode_template(bare, &[]);
+        assert!(Request::of_template(&url, &encoded).unwrap_err().contains("same bytes"), "not this client's form");
     }
 
     /// `--header @FILE` is the file's one line, its line ending dropped; the value it carries is

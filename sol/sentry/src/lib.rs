@@ -36,15 +36,17 @@
 //!   with the first one the artifact holds. `seat_record` is the base program's attestation account
 //!   of the request's seat (`["attest", seat]`; it need not exist): an attested seat's appraisal is
 //!   read from it and kept with the reading. With the optional accounts, the seat's reading
-//!   `["reading", artifact, seat]` ([`layout::seat_reading`]) is created, the payer paying its rent,
-//!   if that seat has none (a later one leaves it as it is);
+//!   `["reading", artifact, seat, prover]` ([`layout::seat_reading`], `prover` the request's
+//!   submitter) is created, the payer paying its rent, if that seat has none through that prover (a
+//!   later one leaves it as it is). Keyed by the prover too, so that a reading through a prover one
+//!   application does not list never takes the place of the seat's reading through one it does;
 //! * 4 `Contradict {}` `[caller s, sentry, artifact w, request_a, request_b, seat_record_a,
 //!   seat_record_b]`, anyone: any two readings, of any age, that contradict each other;
 //! * 5 `CloseReading {}` `[payer s w, seat_reading w]`: the payer of a seat's reading takes its
 //!   rent back. A TD seat is a new address at every boot, so seat readings are per seat and never
 //!   reused; whoever paid for one closes it once nothing it serves still wants it (a lockfile
-//!   attestation keeps the seats it counted, not their readings). A seat with no reading may be
-//!   recorded again.
+//!   attestation keeps the seats it counted, not their readings). A (seat, prover) with no reading
+//!   may be recorded again.
 #![cfg_attr(target_os = "solana", no_std)]
 
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_STRING};
@@ -132,9 +134,10 @@ pub mod layout {
         pub const SEED: &[u8] = b"artifact";
     }
 
-    /// The first reading one seat gave of one artifact, and who asked for it: what a dependency
-    /// attestation (`sol/lockfile`) counts and whom it pays. Never changed while it exists; its
-    /// payer may close it (`CloseReading`).
+    /// The first reading one seat gave of one artifact through one prover, and who asked for it:
+    /// what a dependency attestation (`sol/lockfile`) counts and whom it pays. At
+    /// `["reading", artifact, seat, prover]`. Never changed while it exists; its payer may close it
+    /// (`CloseReading`).
     pub mod seat_reading {
         pub const MAGIC: [u8; 8] = *b"PQRSSRD2";
         pub const SENTRY: usize = 8; // 32
@@ -148,7 +151,8 @@ pub mod layout {
         pub const REQUESTER: usize = 120; // 32
         /// Who paid its rent, and may close it.
         pub const PAYER: usize = 152; // 32
-        /// The reading ([`crate::Reading`]; its `seat` is the seat of the address).
+        /// The reading ([`crate::Reading`]; its `seat` and `submitter` are the seat and the
+        /// prover of the address).
         pub const READING: usize = 184;
         pub const LEN: usize = READING + crate::Reading::LEN;
         pub const SEED: &[u8] = b"reading";

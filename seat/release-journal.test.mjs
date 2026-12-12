@@ -87,28 +87,34 @@ test("the worker writes each line to the seat's journal and flushes it before it
 });
 
 test("a page opened again releases what a closed tab's seat owes from its journal", async () => {
-  // The cluster: three requests of the program, committed with endorsements of the seat that
-  // journaled them; A authenticated, B asymmetric, C committed by another session (another lock).
+  // The cluster: four requests of the program, committed with endorsements of the seat that
+  // journaled them; A authenticated, B asymmetric, C committed by another session (another lock),
+  // D the same commitment as its journal line but of a later attempt (a Reopen came between).
   const program = fill(0x9d), genesis = fill(0x47), seat = fill(0x5e);
   const SLOT = 1000, INSTANCE = 900, COMMIT_BY = 1100;
-  const entry = (tag, engine) => ({
-    request: fill(tag), digest: fill(tag + 1), resp: fill(tag + 2), lock: fill(tag + 3), token: fill(tag + 4), masked: fill(tag + 5), engine,
+  const entry = (tag, engine, attempt = 0) => ({
+    request: fill(tag), digest: fill(tag + 1), resp: fill(tag + 2), lock: fill(tag + 3), token: fill(tag + 4), masked: fill(tag + 5), engine, attempt,
   });
-  const [a, b, c] = [entry(0x10, 1), entry(0x20, 2), entry(0x30, 1)];
+  const [a, b, c, dd] = [entry(0x10, 1, 2), entry(0x20, 2), entry(0x30, 1), entry(0x40, 1, 0)];
+  // The request head as the wire crate lays it out (explorer/layouts.json).
+  const L = JSON.parse(readFileSync(new URL("../explorer/layouts.json", import.meta.url)));
+  const at = (n) => L.request_head.fields.find((f) => f.name === n).at;
   const accounts = new Map();
-  for (const [e, lock] of [[a, a.lock], [b, b.lock], [c, fill(0x99)]]) {
-    const d = new Uint8Array(1088);
-    d.set(new TextEncoder().encode("PQSLREQD"), 0);
-    d[8] = 2; // COMMITTED
-    d[14] = 1;
-    d.set(seat, 56);
-    d.set(e.digest, 216);
-    d.set(e.resp, 248);
-    const u64 = (at, v) => new DataView(d.buffer).setBigUint64(at, BigInt(v), true);
-    u64(440, INSTANCE);
-    u64(456, COMMIT_BY - 10);
-    d.set(lock, 706);
-    u64(1080, COMMIT_BY);
+  for (const [e, lock, attempt] of [[a, a.lock, a.attempt], [b, b.lock, 0], [c, fill(0x99), 0], [dd, dd.lock, 1]]) {
+    const d = new Uint8Array(L.request_head.len);
+    d.set(new TextEncoder().encode(L.magic.request), 0);
+    d[at("STATE")] = L.states.COMMITTED;
+    d[at("N_SEATS")] = 1;
+    d.set(seat, at("SEAT"));
+    d.set(seat, at("SEATS"));
+    d.set(e.digest, at("STATEMENT_DIGEST"));
+    d.set(e.resp, at("RESP_COMMIT"));
+    const dv = new DataView(d.buffer);
+    dv.setBigUint64(at("CREATED_SLOT"), BigInt(INSTANCE), true);
+    dv.setBigUint64(at("COMMIT_SLOT"), BigInt(COMMIT_BY - 10), true);
+    d.set(lock, at("RELEASE_LOCK"));
+    dv.setBigUint64(at("COMMIT_BY"), BigInt(COMMIT_BY), true);
+    dv.setUint32(at("ATTEMPT"), attempt, true);
     accounts.set(b58(e.request), d);
   }
   const server = createServer((req, res) => {
@@ -130,15 +136,16 @@ test("a page opened again releases what a closed tab's seat owes from its journa
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   after(() => server.close());
-  const line = (e) => ["endorsed", hex(e.request), INSTANCE, hex(e.digest), hex(e.resp), hex(e.lock), COMMIT_BY, e.engine, hex(e.token), hex(e.masked)].join(" ");
-  const journal = [`key ${hex(seat)}`, line(a), line(b), line(c)].join("\n") + "\n";
+  // sol/seat-lib release_key.rs `Journaled::line`.
+  const line = (e) => ["endorsed", hex(e.request), INSTANCE, e.attempt, hex(e.digest), hex(e.resp), hex(e.lock), COMMIT_BY, e.engine, hex(e.token), hex(e.masked)].join(" ");
+  const journal = [`key ${hex(seat)}`, line(a), line(b), line(c), line(dd)].join("\n") + "\n";
 
   ctx.onmessage({ data: { type: "init", mode: "jspi", wasm: readFileSync(wasmPath) } });
   await vm.runInContext("ready", ctx);
   // The page posts what the seat hands it; the cluster then shows the release.
   posted.length = 0;
   const releasedOnChain = setInterval(() => {
-    for (const m of posted.filter((m) => m.type === "release")) accounts.get(b58(m.request))[8] = 3;
+    for (const m of posted.filter((m) => m.type === "release")) accounts.get(b58(m.request))[at("STATE")] = L.states.RELEASED;
   }, 5);
   const args = [`rpc=127.0.0.1:${server.address().port}`, `program=${b58(program)}`, `genesis=${b58(genesis)}`, "poll_ms=20"].join("\n");
   ctx.onmessage({ data: { type: "recover", args, journal } });
@@ -154,7 +161,7 @@ test("a page opened again releases what a closed tab's seat owes from its journa
   assert.equal(report.seat, b58(seat));
   assert.deepEqual([report.owed, report.released, report.failed, report.done], [1, [b58(a.request)], [], true], JSON.stringify(report));
   const releases = posted.filter((m) => m.type === "release");
-  assert.equal(releases.length, 1, "one release: the asymmetric session and the other commitment owe none");
+  assert.equal(releases.length, 1, "one release: the asymmetric session, the other commitment and the reopened attempt owe none");
   assert.deepEqual(Buffer.from(releases[0].request), Buffer.from(a.request));
   // `Release` data: the tag, the masked secret, the token, as the journal kept them.
   assert.deepEqual(Buffer.from(releases[0].data), Buffer.concat([Buffer.of(49), Buffer.from(a.masked), Buffer.from(a.token)]));

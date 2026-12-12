@@ -121,6 +121,13 @@ struct World {
     leaves: u32,
 }
 
+/// The example consumer as the LiteSVM tests load it (`PQTLSN_CONSUMER_SO`, else the CI build's
+/// place).
+fn consumer_so() -> PathBuf {
+    std::env::var_os("PQTLSN_CONSUMER_SO")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_sol_consumer.so"), PathBuf::from)
+}
+
 fn so_path() -> PathBuf {
     std::env::var_os("SOL_PQTLSN_SO")
         .map(PathBuf::from)
@@ -305,8 +312,9 @@ impl World {
     }
 
     /// The terms of a pool request (mode B) by the world's requester, its deadline `deadline_in`
-    /// slots from now.
-    fn pool_terms<'a>(&self, nonce: u64, query: &'a [u8], tpl: &'a [u8], deadline_in: u64) -> pqtlsn_sol_wire::ix::CreateRequest<'a> {
+    /// slots from now, its engines the clients' default (authenticated only); its template
+    /// buffer holds [`template_bytes`] ([`World::create`]).
+    fn pool_terms<'a>(&self, nonce: u64, query: &'a [u8], deadline_in: u64) -> pqtlsn_sol_wire::ix::CreateRequest<'a> {
         pqtlsn_sol_wire::ix::CreateRequest {
             nonce,
             prover_fee: PROVER_FEE,
@@ -316,11 +324,11 @@ impl World {
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
             prover_pay: rq::PAY_ON_ANSWER,
             check: 0,
+            engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
             prover: [0; 32],
             spki_sha256: SPKI,
             server_name: SERVER_NAME,
             template: template(),
-            template_bytes: tpl,
             url: b"https://api.example.com/v1/price?symbol=DREGG",
             query,
         }
@@ -334,10 +342,38 @@ impl World {
 
     /// [`World::create`] listing `seats`.
     fn create_listing(&mut self, terms: &pqtlsn_sol_wire::ix::CreateRequest, seats: &[Address]) -> Result<Address, String> {
+        self.create_with_template(terms, seats, &template_bytes())
+    }
+
+    /// [`World::create_listing`], a pool request's template buffer holding `tpl`: made, written
+    /// whole and then taken by `CreateRequest` ([`Ix::template_upload`]), in as few transactions
+    /// as fit, the world's payer paying and the requester signing.
+    fn create_with_template(&mut self, terms: &pqtlsn_sol_wire::ix::CreateRequest, seats: &[Address], tpl: &[u8]) -> Result<Address, String> {
         let r = self.requester.insecure_clone();
-        let ix = self.ix.create_request(self.payer.pubkey(), r.pubkey(), self.requester_token, seats, terms);
-        self.send("create_request", &[ix], &[&r])?;
-        Ok(self.ix.pdas.request(&r.pubkey(), terms.nonce))
+        let req = self.ix.pdas.request(&r.pubkey(), terms.nonce);
+        let create = self.ix.create_request(self.payer.pubkey(), r.pubkey(), self.requester_token, seats, terms);
+        if terms.mode != rq::MODE_POOL {
+            self.send("create_request", &[create], &[&r])?;
+            return Ok(req);
+        }
+        let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + tpl.len());
+        let fits = |ixs: &[Instruction]| {
+            self.tx(ixs, &self.payer, &[&r], solana_message::Hash::default())
+                .is_ok_and(|tx| wincode::serialized_size(&tx).is_ok_and(|n| n as usize <= if self.v1 { V1_MAX } else { LEGACY_MAX }))
+        };
+        let plan = self.ix.template_upload(self.payer.pubkey(), r.pubkey(), req, tpl, rent, vec![], create, fits)?;
+        let n = plan.len();
+        for (i, tx) in plan.iter().enumerate() {
+            if let Err(e) = self.send(if i + 1 == n { "create_request" } else { "write_template" }, tx, &[&r]) {
+                // As the client does: an upload no request took is closed, its rent back.
+                let t = self.ix.pdas.template(&r.pubkey(), &req);
+                if self.svm.get_account(&t).is_some_and(|a| a.lamports > 0) {
+                    self.send("close_template", &[self.ix.close_template(r.pubkey(), req)], &[&r]).expect("the maker closes its upload");
+                }
+                return Err(e);
+            }
+        }
+        Ok(req)
     }
 
     /// A pool request: any prover may commit it.
@@ -347,20 +383,20 @@ impl World {
 
     /// A pool request with its deadline `deadline_in` slots from now.
     fn create_request_with(&mut self, nonce: u64, query: &Query, deadline_in: u64) -> Address {
-        let (q, tpl) = (query.encode(), template_bytes());
-        self.create(&self.pool_terms(nonce, &q, &tpl, deadline_in)).unwrap()
+        let q = query.encode();
+        self.create(&self.pool_terms(nonce, &q, deadline_in)).unwrap()
     }
 
-    /// A request whose requester is its own prover (mode A): no prover fee, and here no template
-    /// bytes, only the digest.
+    /// A request whose requester is its own prover (mode A): no prover fee, the template only by
+    /// its digest, either engine.
     fn create_self(&mut self, nonce: u64, query: &Query) -> Result<Address, String> {
         let q = query.encode();
         let terms = pqtlsn_sol_wire::ix::CreateRequest {
             prover_fee: 0,
             mode: rq::MODE_SELF,
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
-            template_bytes: &[],
-            ..self.pool_terms(nonce, &q, &[], DEADLINE_IN)
+            engines: rq::ENGINES_ANY,
+            ..self.pool_terms(nonce, &q, DEADLINE_IN)
         };
         self.create(&terms)
     }
@@ -416,13 +452,15 @@ impl World {
         }
     }
 
-    /// What the world's seat signs for `s` and `req` now: this instance of the request, and a
-    /// commit-by slot one commit window ahead, at most the deadline (as a seat signs it).
+    /// What the world's seat signs for `s` and `req` now: this instance and attempt of the
+    /// request, and a commit-by slot one commit window for its records ahead, at most the
+    /// deadline (as a seat signs it).
     fn endorsement(&self, req: Address, s: &canned::Session) -> Endorsement {
         let d = self.data(&req);
         let at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
-        let commit_by = (self.now().0 + pqtlsn_sol_seat::chain::COMMIT_WINDOW_SLOTS).min(at(rq::DEADLINE_SLOT));
-        s.endorsement(self.program, req, at(rq::CREATED_SLOT), self.seat, commit_by)
+        let commit_by = (self.now().0 + pqtlsn_sol_seat::chain::commit_window(s.buffer().len())).min(at(rq::DEADLINE_SLOT));
+        let attempt = u32::from_le_bytes(d[rq::ATTEMPT..rq::ATTEMPT + 4].try_into().unwrap());
+        s.endorsement(self.program, req, at(rq::CREATED_SLOT), attempt, self.seat, commit_by)
     }
 
     /// The world's seat's endorsement of `s` for `req` (its lock, its commit-by slot and its Jorts
@@ -576,11 +614,14 @@ impl World {
         rq::release_end(at(rq::COMMIT_BY))
     }
 
-    /// Settle `req` once its release window is over (a committed request expires then).
+    /// Settle `req` once its release window is over and its deadline has come (an unreleased
+    /// committed request expires then; between the two it reopens instead).
     fn settle_late(&mut self, req: Address) -> Result<u64, String> {
-        let end = self.release_end(&req);
-        if self.now().0 <= end {
-            self.svm.warp_to_slot(end + 1);
+        let d = self.data(&req);
+        let deadline = u64::from_le_bytes(d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+        let at = (self.release_end(&req) + 1).max(deadline);
+        if self.now().0 < at {
+            self.svm.warp_to_slot(at);
         }
         self.settle(req)
     }
@@ -714,14 +755,15 @@ fn end_to_end_fulfils_settles_and_measures() {
         e.data[64..72].copy_from_slice(&dust.to_le_bytes());
         w.svm.set_account(escrow, e).unwrap();
         let before_r = w.balance(&w.requester_token);
-        let rent = w.lamports(&req) + w.lamports(&escrow);
+        // The request's, its escrow's and its template buffer's, all paid by the payer.
+        let rent = w.lamports(&req) + w.lamports(&escrow) + w.lamports(&w.ix.pdas.template(&r.pubkey(), &req));
         // The buffer's rent back to the prover first (design D11), then the request.
         let buffer_rent = w.lamports(&w.buffer_of(req));
         let before_prover = w.lamports(&w.prover.pubkey());
         w.send("close_buffer", &[w.ix.close_buffer_to(req, w.buffer_of(req), w.prover.pubkey())], &[]).unwrap();
         assert_eq!(w.lamports(&w.prover.pubkey()), before_prover + buffer_rent, "the buffer's rent to the prover");
         let (before_payer, before_requester) = (w.lamports(&w.payer.pubkey()), w.lamports(&r.pubkey()));
-        w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap();
+        w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), w.requester_token, w.payer.pubkey()).unwrap()], &[&r]).unwrap();
         assert_eq!(w.balance(&w.requester_token) - before_r, dust, "the escrow's residue swept to the requester");
         assert!(w.svm.get_account(&req).is_none_or(|a| a.lamports == 0));
         assert_eq!(w.lamports(&w.payer.pubkey()) + tx_fee(2), before_payer + rent, "the rent back to whoever paid it");
@@ -906,7 +948,9 @@ fn the_upload_is_the_commitment_taken_once_whole_and_opened_by_anyone() {
     assert_eq!(w.balance(&w.prover_token) - bp, PROVER_FEE, "the fee is the prover's");
     assert_eq!(w.balance(&w.opener_token), bs, "the stranger's transactions earn nothing");
     let r = w.requester.insecure_clone();
-    let close = |w: &mut World| w.send("close_request", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]);
+    let close = |w: &mut World| {
+        w.send("close_request", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), w.requester_token, w.payer.pubkey()).unwrap()], &[&r])
+    };
     assert!(close(&mut w).is_err(), "the buffer first");
     assert!(w.send("close_buffer", &[w.ix.close_buffer_to(req, buffer, stranger.pubkey())], &[]).is_err(), "the rent is the submitter's");
     let before = w.lamports(&p.pubkey());
@@ -979,8 +1023,8 @@ fn every_server_outcome_pays_the_prover_unless_the_requester_pays_only_on_a_matc
         let small = Query::json(b"application/json", &[Seg::Key(b"data"), Seg::Key(b"price")], TYPE_NUMBER, 2_000, true).unwrap();
         for (i, (name, resp, code)) in cases.clone().into_iter().enumerate() {
             let nonce = 50 + i as u64 + 10 * u64::from(pay);
-            let (q, tpl) = (small.encode(), template_bytes());
-            let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: pay, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN) }).unwrap();
+            let q = small.encode();
+            let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: pay, ..w.pool_terms(nonce, &q, DEADLINE_IN) }).unwrap();
             assert_eq!(w.data(&req)[rq::PROVER_PAY], pay);
             let sats = [0x46 ^ i as u8; 32];
             let s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(&resp), &sats));
@@ -1012,8 +1056,8 @@ fn every_server_outcome_pays_the_prover_unless_the_requester_pays_only_on_a_matc
         }
     }
     // Under PAY_ON_MATCH a matched answer pays the prover in full, and says so to its consumer.
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: rq::PAY_ON_MATCH, ..w.pool_terms(70, &q, &tpl, DEADLINE_IN) }).unwrap();
+    let q = price_query().encode();
+    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: rq::PAY_ON_MATCH, ..w.pool_terms(70, &q, DEADLINE_IN) }).unwrap();
     let sats = [0x47; 32];
     let s = canned::session(&w.context(req), sats, [70; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":2}}")), &sats));
     w.commit(req, &s).unwrap();
@@ -1024,7 +1068,7 @@ fn every_server_outcome_pays_the_prover_unless_the_requester_pays_only_on_a_matc
     w.settle(req).unwrap();
     assert_eq!((w.balance(&w.prover_token) - bp, w.balance(&w.requester_token) - br), (PROVER_FEE, 0));
     // An unknown choice is refused, and a self-proving request has no prover to pay.
-    let e = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: 2, ..w.pool_terms(71, &q, &tpl, DEADLINE_IN) }).unwrap_err();
+    let e = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: 2, ..w.pool_terms(71, &q, DEADLINE_IN) }).unwrap_err();
     assert!(e.contains("Custom(26)"), "{e}");
 }
 
@@ -1069,7 +1113,7 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
         w.ix.close_buffer(req, w.prover.pubkey()),
         w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token),
         w.ix.release(w.payer.pubkey(), req, w.seat, &[0; 32], &[0; 32]),
-        w.ix.create_request(w.payer.pubkey(), w.requester.pubkey(), w.requester_token, &[w.seat], &w.pool_terms(15, &[], &[], 1)),
+        w.ix.create_request(w.payer.pubkey(), w.requester.pubkey(), w.requester_token, &[w.seat], &w.pool_terms(15, &[], 1)),
     ];
     let known = [
         w.payer.pubkey(),
@@ -1087,6 +1131,8 @@ fn fees_are_the_requests_amounts_and_the_server_id_is_computed() {
         pqtlsn_sol_client::SYSTEM,
         // The builders' account, which the build fixes (`CreateRequest` and `Settle` take only it).
         w.builder_token,
+        // The template buffer the requester made for the request.
+        w.ix.pdas.template(&w.requester.pubkey(), &w.ix.pdas.request(&w.requester.pubkey(), 15)),
     ];
     for ix in &ixs {
         for m in &ix.accounts {
@@ -1238,7 +1284,8 @@ fn records_sealed_under_what_a_seat_holds_do_not_fulfil() {
         s.statement.engine = ENGINE_ASYMMETRIC;
         s
     };
-    let req = w.create_request(80, &price_query());
+    let q = price_query().encode();
+    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { engines: rq::ENGINES_ANY, ..w.pool_terms(80, &q, DEADLINE_IN) }).unwrap();
     // What the seat holds: SATS_0 xor pad.
     let held = session(&w, req, honest.clone()).masked();
     assert_ne!(held, sats);
@@ -1250,7 +1297,7 @@ fn records_sealed_under_what_a_seat_holds_do_not_fulfil() {
     assert!(w.open(req).is_err() || w.state(&req) != rq::FULFILLED, "injected records do not fulfil");
     assert_ne!(w.state(&req), rq::FULFILLED);
     // The control: the server's records, sealed under SATS_0.
-    let req = w.create_request(81, &price_query());
+    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { engines: rq::ENGINES_ANY, ..w.pool_terms(81, &q, DEADLINE_IN) }).unwrap();
     let s = session(&w, req, honest);
     w.commit(req, &s).unwrap();
     w.release(req, &s).unwrap();
@@ -1348,8 +1395,9 @@ fn an_endorsement_signed_for_another_commitment_is_refused() {
     w.release(req, &s).unwrap();
 }
 
-/// Design D5: either engine on any request (no engine floor; peeking is no longer a concern and
-/// forges nothing).
+/// Design D5 and round 3's engine axis: the asymmetric engine on a request that allows any engine
+/// (no engine floor; it forges nothing), refused at `Commit` (`ENGINE`) on one that allows only the
+/// authenticated engine, the clients' default for a pool request.
 #[test]
 fn the_asymmetric_engine_is_accepted_and_forges_nothing() {
     let mut w = World::new();
@@ -1360,8 +1408,13 @@ fn the_asymmetric_engine_is_accepted_and_forges_nothing() {
         s.statement.engine = ENGINE_ASYMMETRIC;
         s
     };
+    let q = price_query().encode();
+    let only = w.create(&w.pool_terms(8, &q, DEADLINE_IN)).unwrap();
+    let e = w.commit(only, &session(&w, only)).unwrap_err();
+    assert!(e.contains("Custom(37)"), "an asymmetric statement on an authenticated-only request: {e}");
+    assert_eq!(w.state(&only), rq::OPEN);
     // Attested by the one notary, opened and fulfilled.
-    let req = w.create_request(7, &price_query());
+    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { engines: rq::ENGINES_ANY, ..w.pool_terms(7, &q, DEADLINE_IN) }).unwrap();
     let s = session(&w, req);
     w.commit(req, &s).unwrap();
     // sol-review F1: once the notary has signed and released, the prover holds the keys and could
@@ -1680,7 +1733,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     use pqtlsn_sol_consumer::layout as L;
     let mut w = World::new();
     let consumer_prog = [0xc0; 32];
-    let so = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_sol_consumer.so");
+    let so = consumer_so();
     w.svm.add_program_from_file(consumer_prog, so).expect("the example consumer built for LiteSVM (sol/client/tests/escrow.rs says how)");
     let consumer = pda(&[L::SEED], &consumer_prog);
     let p = w.payer.pubkey();
@@ -1748,6 +1801,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
                 m(pqtlsn_sol_client::SYSTEM, false),
                 m(w.program, false),
                 m(w.builder_token, false),
+                m(w.ix.pdas.template(&consumer, &req), true),
             ],
             data: [vec![1u8], nonce.to_le_bytes().to_vec()].concat(),
         }
@@ -1761,7 +1815,12 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     let d = w.data(&req);
     assert_eq!(d[rq::SERVER_ID..rq::SERVER_ID + 32], w.server_id, "the server the consumer pinned by name and key");
     assert_eq!(d[rq::TEMPLATE..rq::TEMPLATE + 32], template());
-    assert_eq!(rq::template_bytes(&d), Some(&template_bytes()[..]), "a pool prover reads the request from the account");
+    let tb = w.data(&w.ix.pdas.template(&consumer, &req));
+    assert_eq!(
+        rq::request_template(&Keccak256, &req, &d, &tb),
+        Some(&template_bytes()[..]),
+        "a pool prover reads the request from its template buffer, which Ask made"
+    );
     assert_eq!(d[rq::QUERY..rq::QUERY + L::QUERY_LEN], price_query().encode()[..], "the consumer's own query");
 
     let use_ix = |nonce: u64| Instruction {
@@ -1840,6 +1899,7 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
             m(TOKEN_2022, false),
             m(payer, true),
             m(sol_program, false),
+            m(pdas.template(&consumer, &req), true),
         ],
         data: vec![3u8],
     };
@@ -1852,7 +1912,8 @@ fn consumer_program_asks_by_cpi_and_reads_the_answer_without_cpi() {
     let close_buffer = w.ix.close_open_buffer(req, &w.data(&req)).unwrap().expect("Commit made a buffer");
     assert!(w.send_signed_v0("consumer_close", &[close_buffer.clone(), close_ix(stranger.pubkey(), p)], &stranger).is_err(), "only the admin closes");
     assert!(w.send("consumer_close", &[close_buffer.clone(), close_ix(p, stranger.pubkey())], &[]).is_err(), "the rent goes to whoever paid it");
-    let rent = w.lamports(&req) + w.lamports(&pdas.escrow(&req));
+    // The request's, its escrow's and its template buffer's: the admin paid all three at `Ask`.
+    let rent = w.lamports(&req) + w.lamports(&pdas.escrow(&req)) + w.lamports(&pdas.template(&consumer, &req));
     let before = w.lamports(&p);
     w.send("consumer_close", &[close_buffer, close_ix(p, p)], &[]).unwrap();
     assert_eq!(w.lamports(&req), 0);
@@ -1868,7 +1929,7 @@ fn consumer_attested_policy_is_created_at_a_prefunded_address() {
     use pqtlsn_sol_consumer::{attested::AttestWant, attested_policy as P};
     let mut w = World::new();
     let consumer_prog = [0xc0; 32];
-    let so = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_sol_consumer.so");
+    let so = consumer_so();
     w.svm.add_program_from_file(consumer_prog, so).expect("the example consumer built for LiteSVM (sol/client/tests/escrow.rs says how)");
     let p = w.payer.pubkey();
     let pd = program_data(&consumer_prog);
@@ -1917,7 +1978,7 @@ fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
     let req = w.create_request(90, &price_query());
     let r = w.requester.insecure_clone();
     let (payer, rt) = (w.payer.pubkey(), w.requester_token);
-    let close = |w: &mut World, to: Address| w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, to)], &[&r]);
+    let close = |w: &mut World, to: Address| w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), rt, to).unwrap()], &[&r]);
     assert!(close(&mut w, payer).is_err(), "not settled");
     // Expire it uncommitted (past the deadline) and settle.
     w.warp(w.now().0 + DEADLINE_IN + 1);
@@ -1925,9 +1986,9 @@ fn a_request_closes_after_settlement_and_its_rent_goes_to_its_payer() {
     assert!(close(&mut w, r.pubkey()).is_err(), "the rent is not the requester's");
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
-    let e = w.send("close", &[w.ix.close_request(stranger.pubkey(), req, rt, payer)], &[&stranger]).unwrap_err();
+    let e = w.send_signed_v0("close", &[w.ix.close_request(stranger.pubkey(), req, &w.data(&req), rt, payer).unwrap()], &stranger).unwrap_err();
     assert!(e.contains("Custom(13)"), "a stranger, inside the close grace: {e}");
-    let rent = w.lamports(&req) + w.lamports(&w.ix.pdas.escrow(&req));
+    let rent = w.lamports(&req) + w.lamports(&w.ix.pdas.escrow(&req)) + w.lamports(&w.ix.pdas.template(&r.pubkey(), &req));
     let before = w.lamports(&payer);
     close(&mut w, payer).unwrap();
     assert_eq!(w.lamports(&payer) + tx_fee(2), before + rent);
@@ -1948,8 +2009,8 @@ fn the_workers_are_paid_without_the_requesters_token_account() {
     assert_eq!((w.balance(&w.prover_token) - bp, w.earned() - bs), (PROVER_FEE, SEAT_FEE));
     // No answer: the seat is paid; the requester's refund (the prover fee and its share) waits in
     // the escrow, here because the requester closed its account.
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: rq::PAY_ON_MATCH, ..w.pool_terms(98, &q, &tpl, DEADLINE_IN) }).unwrap();
+    let q = price_query().encode();
+    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { prover_pay: rq::PAY_ON_MATCH, ..w.pool_terms(98, &q, DEADLINE_IN) }).unwrap();
     let sats = [0x98; 32];
     let s = canned::session(
         &w.context(req),
@@ -1974,12 +2035,18 @@ fn the_workers_are_paid_without_the_requesters_token_account() {
     w.send("close_buffer", &[w.ix.close_buffer_to(req, w.buffer_of(req), p.pubkey())], &[]).unwrap();
     let r = w.requester.insecure_clone();
     let (payer, other) = (w.payer.pubkey(), w.prover_token);
-    assert!(w.send("close", &[w.ix.close_request(r.pubkey(), req, other, payer)], &[&r]).is_err(), "the residue to another's account");
-    assert!(w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, payer)], &[&r]).is_err(), "the requester's account is gone");
+    assert!(
+        w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), other, payer).unwrap()], &[&r]).is_err(),
+        "the residue to another's account"
+    );
+    assert!(
+        w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), rt, payer).unwrap()], &[&r]).is_err(),
+        "the requester's account is gone"
+    );
     // The requester has an account again: the close delivers the refund.
     w.svm.set_account(rt, saved).unwrap();
     let br = w.balance(&rt);
-    w.send("close", &[w.ix.close_request(r.pubkey(), req, rt, payer)], &[&r]).unwrap();
+    w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), rt, payer).unwrap()], &[&r]).unwrap();
     assert_eq!(w.balance(&rt) - br, PROVER_FEE + BUILDER_ON_PROVER);
     assert_eq!(w.lamports(&escrow), 0);
 }
@@ -2003,8 +2070,8 @@ fn a_seat_closes_at_once_and_what_named_it_settles_or_expires() {
     let sats = [0x93; 32];
     let s = canned::session(&w.context(waiting), sats, [93; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":9}}")), &sats));
     w.commit(waiting, &s).unwrap();
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let uncommitted = w.create(&w.pool_terms(94, &q, &tpl, DEADLINE_IN)).unwrap();
+    let q = price_query().encode();
+    let uncommitted = w.create(&w.pool_terms(94, &q, DEADLINE_IN)).unwrap();
     let stranger = Keypair::new();
     w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
     assert!(close(&mut w, &stranger).is_err(), "only the owner");
@@ -2052,7 +2119,7 @@ fn a_self_proving_request_is_committed_by_its_requester_alone_and_pays_only_the_
             prover_fee: 0,
             mode: rq::MODE_SELF,
             shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
-            ..w.pool_terms(1, &q, &[], DEADLINE_IN)
+            ..w.pool_terms(1, &q, DEADLINE_IN)
         };
         f(&mut t);
         let e = w.create(&t).unwrap_err();
@@ -2064,7 +2131,7 @@ fn a_self_proving_request_is_committed_by_its_requester_alone_and_pays_only_the_
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::MODE]), (rq::OPEN, rq::MODE_SELF));
     assert!(rq::may_commit(&d, &w.requester.pubkey()) && !rq::may_commit(&d, &w.prover.pubkey()));
-    assert_eq!(rq::template_bytes(&d), Some(&[][..]), "mode A may keep its template to itself");
+    assert_eq!(d[rq::TEMPLATE_LEN..rq::TEMPLATE_LEN + 2], [0, 0], "mode A keeps its template to itself: no template buffer");
     let sats = [0x64; 32];
     let records = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats);
     // Another key's session and commitment: refused.
@@ -2097,26 +2164,44 @@ fn a_self_proving_request_is_committed_by_its_requester_alone_and_pays_only_the_
     assert_eq!(w.built(), bb, "expired: the builders are paid nothing");
 }
 
-/// Design row 6: a pool request stores the template's bytes, and the program recomputes the digest
-/// the statement must carry from them: bytes that do not hash to it are refused at creation, and a
-/// pool request without them is refused (a pool prover could not learn the request).
+/// A pool request's template lives in its template buffer (round 3): the program takes the buffer
+/// only if its bytes hash to the digest the statement must carry, freezes it at creation (its head
+/// names the request), the request account carries no template bytes, a prover reads the
+/// template back from the buffer, and closing the settled request closes the buffer, its rent to
+/// the request's payer.
 #[test]
-fn template_bytes_are_stored_under_the_digest_the_program_recomputes() {
+fn a_pool_requests_template_lives_in_its_buffer_under_the_digest_the_program_recomputes() {
     let mut w = World::new();
     let q = price_query().encode();
-    let mut tpl = template_bytes();
-    let n = tpl.len();
-    tpl[n - 10] ^= 1;
-    let e = w.create(&w.pool_terms(110, &q, &tpl, DEADLINE_IN)).unwrap_err();
+    let mut off = template_bytes();
+    let n = off.len();
+    off[n - 10] ^= 1;
+    let seat = w.seat;
+    let e = w.create_with_template(&w.pool_terms(110, &q, DEADLINE_IN), &[seat], &off).unwrap_err();
     assert!(e.contains("Custom(23)"), "one byte off the digest: {e}");
-    let e = w.create(&w.pool_terms(110, &q, &[], DEADLINE_IN)).unwrap_err();
-    assert!(e.contains("Custom(24)"), "a pool request with no template bytes: {e}");
-    let tpl = template_bytes();
-    let req = w.create(&w.pool_terms(110, &q, &tpl, DEADLINE_IN)).unwrap();
+    let r = w.requester.insecure_clone();
+    let req = w.ix.pdas.request(&r.pubkey(), 110);
+    let buffer = w.ix.pdas.template(&r.pubkey(), &req);
+    assert!(w.svm.get_account(&buffer).is_none_or(|a| a.lamports == 0), "the refused upload is closed");
+    let req = w.create(&w.pool_terms(110, &q, DEADLINE_IN)).unwrap();
     let d = w.data(&req);
-    assert_eq!(rq::template_bytes(&d), Some(&tpl[..]));
-    assert_eq!(d[rq::TEMPLATE..rq::TEMPLATE + 32], digest::template_digest(&Keccak256, &tpl));
-    assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1) + tpl.len(), "the account carries the bytes at its end");
+    assert_eq!(rq::request_template(&Keccak256, &req, &d, &w.data(&buffer)), Some(&template_bytes()[..]), "a prover reads it from the buffer");
+    assert_eq!(&w.data(&buffer)[..32], &req[..], "the head names the request: no write takes it now");
+    assert!(w.send("write", &[w.ix.write_template(r.pubkey(), req, 0, b"X")], &[&r]).is_err(), "frozen at creation");
+    assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1), "the account carries no template bytes");
+    let sats = [0x6e; 32];
+    let s = canned::session(&w.context(req), sats, [110; 32], canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":5}}")), &sats));
+    w.commit(req, &s).unwrap();
+    w.release(req, &s).unwrap();
+    w.open(req).unwrap();
+    w.settle(req).unwrap();
+    let rent = w.lamports(&buffer);
+    assert!(rent > 0);
+    let before = w.lamports(&w.payer.pubkey());
+    let d = w.data(&req);
+    w.send("close", &w.ix.close_settled(r.pubkey(), req, &d, w.requester_token).unwrap(), &[&r]).unwrap();
+    assert!(w.svm.get_account(&buffer).is_none_or(|a| a.lamports == 0), "the template buffer closes with the request");
+    assert!(w.lamports(&w.payer.pubkey()) > before + rent, "its rent, the request's and the escrow's to the payer (less the fee)");
 }
 
 /// The seat account names the seat's ML-DSA-87 link key, the one key a prover of a request naming
@@ -2268,8 +2353,7 @@ fn a_buffer_made_for_one_request_cannot_be_taken_by_another() {
 /// A pool request asking `queries` of one response.
 fn create_multi(w: &mut World, nonce: u64, queries: &[Query]) -> Result<Address, String> {
     let qs: Vec<u8> = queries.iter().flat_map(|q| q.encode()).collect();
-    let tpl = template_bytes();
-    w.create(&w.pool_terms(nonce, &qs, &tpl, DEADLINE_IN))
+    w.create(&w.pool_terms(nonce, &qs, DEADLINE_IN))
 }
 
 /// Study §6.4 I5 and I3: a request asks up to eight queries of one response. Every query's result
@@ -2330,21 +2414,20 @@ fn up_to_eight_queries_and_the_date_of_an_unanswered_one() {
     let req = run(&mut w, 122, &[price]);
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], d[rq::N_QUERIES]), (rq::FULFILLED, 1));
-    assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1) + template_bytes().len());
+    assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1), "the template is in its buffer, not the account");
 
     // Refused at creation: none, nine, a cut query, an invalid one among valid ones.
     let nine = [price; 9];
     assert!(create_multi(&mut w, 123, &nine).is_err(), "nine queries");
-    let tpl = template_bytes();
-    let none = w.pool_terms(124, &[], &tpl, DEADLINE_IN);
+    let none = w.pool_terms(124, &[], DEADLINE_IN);
     assert!(w.create(&none).is_err(), "no query");
     let cut: Vec<u8> = [price.encode().to_vec(), price.encode()[..100].to_vec()].concat();
-    let cut = w.pool_terms(125, &cut, &tpl, DEADLINE_IN);
+    let cut = w.pool_terms(125, &cut, DEADLINE_IN);
     assert!(w.create(&cut).is_err(), "a cut query");
     let mut bad = symbol.encode();
     bad[36] = 7; // require_date must be 0 or 1
     let bad: Vec<u8> = [price.encode().to_vec(), bad.to_vec()].concat();
-    let bad = w.pool_terms(126, &bad, &tpl, DEADLINE_IN);
+    let bad = w.pool_terms(126, &bad, DEADLINE_IN);
     assert!(w.create(&bad).is_err(), "an invalid second query");
 }
 
@@ -2383,15 +2466,15 @@ fn opening_eight_queries_fits_each_transaction_and_is_measured() {
 /// A request with the given policy that the world's prover commits: a pool request under the joint
 /// shape, and under a tail shape (mode A only) a self-proving request of its own.
 fn create_with_policy(w: &mut World, nonce: u64, shape: u8) -> Result<Address, String> {
-    let (q, tpl) = (&price_query().encode()[..], template_bytes());
+    let q = &price_query().encode()[..];
     let p = w.prover.insecure_clone();
     // A pool request is joint; a tail is self-proving (the world's prover is then its own
     // requester).
     if shape == rq::SHAPE_JOINT {
-        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(nonce, q, &tpl, DEADLINE_IN) };
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(nonce, q, DEADLINE_IN) };
         return w.create(&terms);
     }
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee: 0, mode: rq::MODE_SELF, shape, ..w.pool_terms(nonce, q, &tpl, DEADLINE_IN) };
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee: 0, mode: rq::MODE_SELF, shape, ..w.pool_terms(nonce, q, DEADLINE_IN) };
     let ix = w.ix.create_request(w.payer.pubkey(), p.pubkey(), w.prover_token, &[w.seat], &terms);
     w.send("create_request", &[ix], &[&p])?;
     Ok(w.ix.pdas.request(&p.pubkey(), nonce))
@@ -2473,16 +2556,16 @@ fn a_commitment_on_the_deadline_slot_is_refused() {
 #[test]
 fn a_pool_request_is_joint_and_only_its_named_prover_commits_it() {
     let mut w = World::new();
-    let (q, tpl) = (price_query().encode(), template_bytes());
+    let q = price_query().encode();
     // A tail shape is the mode's refusal (MODE, 24); a shape no axis has, the policy's (POLICY, 26).
     for (shape, code) in [(rq::SHAPE_PROVER_TAIL, "Custom(24)"), (1, "Custom(26)")] {
-        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(200 + u64::from(shape), &q, &tpl, DEADLINE_IN) };
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(200 + u64::from(shape), &q, DEADLINE_IN) };
         let e = w.create(&terms).unwrap_err();
         assert!(e.contains(code), "a pool request of shape {shape}: {e}");
     }
     let named = Keypair::new();
     w.svm.airdrop(&named.pubkey(), 1_000_000_000).unwrap();
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover: named.pubkey(), ..w.pool_terms(210, &q, &tpl, DEADLINE_IN) };
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover: named.pubkey(), ..w.pool_terms(210, &q, DEADLINE_IN) };
     let req = w.create(&terms).unwrap();
     assert_eq!(w.data(&req)[rq::PROVER..rq::PROVER + 32], named.pubkey());
     let sats = [0x2a; 32];
@@ -2524,7 +2607,7 @@ fn a_released_request_nobody_opens_settles_after_the_open_grace() {
     assert!(e.contains("Custom(1)"), "nothing opens a settled request: {e}");
     w.send("close_buffer", &[w.ix.close_buffer_to(req, w.buffer_of(req), w.prover.pubkey())], &[]).unwrap();
     let r = w.requester.insecure_clone();
-    w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap();
+    w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), w.requester_token, w.payer.pubkey()).unwrap()], &[&r]).unwrap();
 }
 
 /// docs/DESIGN.md §2 (flow step 9): after `CLOSE_GRACE` past its settlement anyone closes a request, unsigned:
@@ -2548,7 +2631,7 @@ fn anyone_closes_a_settled_request_after_the_close_grace() {
     w.svm.set_account(escrow, e).unwrap();
     w.warp(settled + rq::CLOSE_GRACE);
     let by = |w: &mut World, token: Address, to: Address| {
-        let ix = w.ix.close_request_by(stranger.pubkey(), req, token, to);
+        let ix = w.ix.close_request(stranger.pubkey(), req, &w.data(&req), token, to).unwrap();
         w.send_signed_v0("close_by_anyone", &[ix], &stranger)
     };
     let e = by(&mut w, rt, payer).unwrap_err();
@@ -2557,7 +2640,8 @@ fn anyone_closes_a_settled_request_after_the_close_grace() {
     let strangers_token = token_acct(&mut w.svm, &stranger.pubkey(), 0);
     assert!(by(&mut w, strangers_token, payer).is_err(), "the residue is the requester's");
     assert!(by(&mut w, rt, stranger.pubkey()).is_err(), "the rent is its payer's");
-    let (rent, before, br) = (w.lamports(&req) + w.lamports(&escrow), w.lamports(&payer), w.balance(&rt));
+    let template = w.ix.pdas.template(&w.requester.pubkey(), &req);
+    let (rent, before, br) = (w.lamports(&req) + w.lamports(&escrow) + w.lamports(&template), w.lamports(&payer), w.balance(&rt));
     by(&mut w, rt, payer).unwrap();
     assert_eq!(w.lamports(&payer), before + rent, "the rent to its payer");
     assert_eq!(w.balance(&rt) - br, 9, "the residue to the requester");
@@ -2570,12 +2654,12 @@ fn anyone_closes_a_settled_request_after_the_close_grace() {
 #[test]
 fn a_deadline_past_the_longest_is_refused_so_every_request_settles_and_closes() {
     let mut w = World::new();
-    let (q, tpl) = (price_query().encode(), template_bytes());
+    let q = price_query().encode();
     let longest = w.now().0 + rq::MAX_DEADLINE_SLOTS;
     for (nonce, deadline_slot, mode) in [(220u64, u64::MAX, rq::MODE_POOL), (221, longest + 1, rq::MODE_POOL), (222, u64::MAX, rq::MODE_SELF)] {
-        let pool = w.pool_terms(nonce, &q, &tpl, 1);
+        let pool = w.pool_terms(nonce, &q, 1);
         let terms = if mode == rq::MODE_SELF {
-            pqtlsn_sol_wire::ix::CreateRequest { deadline_slot, mode, prover_fee: 0, template_bytes: &[], ..pool }
+            pqtlsn_sol_wire::ix::CreateRequest { deadline_slot, mode, prover_fee: 0, engines: rq::ENGINES_ANY, ..pool }
         } else {
             pqtlsn_sol_wire::ix::CreateRequest { deadline_slot, ..pool }
         };
@@ -2593,7 +2677,7 @@ fn a_deadline_past_the_longest_is_refused_so_every_request_settles_and_closes() 
     // The release window runs from the seat's commit-by slot, one commit window after the
     // endorsement: long before so far a deadline.
     let end = w.release_end(&req);
-    assert_eq!(end, rq::release_end(w.now().0 + pqtlsn_sol_seat::chain::COMMIT_WINDOW_SLOTS));
+    assert_eq!(end, rq::release_end(w.now().0 + pqtlsn_sol_seat::chain::commit_window(s.buffer().len())));
     assert!(end < deadline);
     w.warp(end);
     let e = w.settle(req).unwrap_err();
@@ -2603,7 +2687,7 @@ fn a_deadline_past_the_longest_is_refused_so_every_request_settles_and_closes() 
     assert_eq!((d[rq::STATE], d[rq::SETTLED]), (rq::EXPIRED, 1));
     w.send("close_buffer", &[w.ix.close_buffer(req, p.pubkey())], &[&p]).unwrap();
     let r = w.requester.insecure_clone();
-    w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap();
+    w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), w.requester_token, w.payer.pubkey()).unwrap()], &[&r]).unwrap();
     assert_eq!(w.lamports(&req), 0);
 }
 
@@ -2622,7 +2706,7 @@ fn closing_a_settled_request_closes_its_buffer_first() {
     assert!(e.contains("InvalidInstructionData"), "trailing data: {e}");
     w.settle(req).unwrap();
     let r = w.requester.insecure_clone();
-    let e = w.send("close", &[w.ix.close_request(r.pubkey(), req, w.requester_token, w.payer.pubkey())], &[&r]).unwrap_err();
+    let e = w.send("close", &[w.ix.close_request(r.pubkey(), req, &w.data(&req), w.requester_token, w.payer.pubkey()).unwrap()], &[&r]).unwrap_err();
     assert!(e.contains("Custom(22)"), "the buffer still open: {e}");
     let (buffer, submitter) = (w.buffer_of(req), w.prover.pubkey());
     let (buffer_rent, before) = (w.lamports(&buffer), w.lamports(&submitter));
@@ -2721,8 +2805,8 @@ fn a_key_is_not_expired_at_slot_zero_where_it_would_stay_live() {
 
 /// A pool request with these fees.
 fn create_with_fees(w: &mut World, nonce: u64, prover_fee: u64, seat_fee: u64) -> Result<Address, String> {
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee, seat_fee, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN) };
+    let q = price_query().encode();
+    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee, seat_fee, ..w.pool_terms(nonce, &q, DEADLINE_IN) };
     w.create(&terms)
 }
 
@@ -2733,8 +2817,8 @@ fn create_self_with_fee(w: &mut World, nonce: u64, seat_fee: u64) -> Result<Addr
         prover_fee: 0,
         seat_fee,
         mode: rq::MODE_SELF,
-        template_bytes: &[],
-        ..w.pool_terms(nonce, &q, &[], DEADLINE_IN)
+        engines: rq::ENGINES_ANY,
+        ..w.pool_terms(nonce, &q, DEADLINE_IN)
     };
     w.create(&terms)
 }
@@ -2835,8 +2919,8 @@ fn each_outcome_pays_the_builders_their_share_of_the_fees_paid_and_nothing_else(
 #[test]
 fn only_the_builders_associated_account_is_taken_and_a_request_is_never_funded_against_a_missing_one() {
     let mut w = World::new();
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let terms = w.pool_terms(920, &q, &tpl, DEADLINE_IN);
+    let q = price_query().encode();
+    let terms = w.pool_terms(920, &q, DEADLINE_IN);
     let r = w.requester.insecure_clone();
     let br = w.balance(&w.requester_token);
     // Another token account of the builders' wallet, at another address.
@@ -3066,7 +3150,7 @@ fn an_upgrade_to_another_mint_freezes_funded_escrows_and_the_preflight_refuses_i
     assert_eq!((w.data(&fulfilled)[rq::SETTLED], w.balance(&escrow)), (0, ESCROWED), "frozen, not paid");
     let r = w.requester.insecure_clone();
     let (payer, rt) = (w.payer.pubkey(), w.requester_token);
-    assert!(w.send("close", &[w.ix.close_request(r.pubkey(), fulfilled, rt, payer)], &[&r]).is_err(), "nor closed");
+    assert!(w.send("close", &[w.ix.close_request(r.pubkey(), fulfilled, &w.data(&fulfilled), rt, payer).unwrap()], &[&r]).is_err(), "nor closed");
     // A build with the old mint again: settled as it would have been.
     w.svm.add_program_from_file(w.program, so_path()).unwrap();
     let p0 = w.balance(&w.prover_token);
@@ -3106,16 +3190,24 @@ fn an_upgrade_to_another_builders_wallet_does_not_redirect_funded_shares() {
     assert_eq!((w.built() - b0, w.balance(&other) - o0), (BUILDER_ON_PROVER + BUILDER_ON_SEAT, 0));
 
     // A request funded after the upgrade: the new build's account, which it stores.
-    let (q, tpl) = (price_query().encode(), template_bytes());
-    let terms = w.pool_terms(2, &q, &tpl, DEADLINE_IN);
+    let q = price_query().encode();
+    let terms = w.pool_terms(2, &q, DEADLINE_IN);
     let r = w.requester.insecure_clone();
     let ix = w.ix.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, &[w.seat], &terms);
     assert!(w.send("create_request", &[ix], &[&r]).unwrap_err().contains("Custom(29)"), "the old wallet's account");
     let ix = new_build.create_request(w.payer.pubkey(), r.pubkey(), w.requester_token, &[w.seat], &terms);
-    // The builders' account follows the system program; the listed seats come after it.
+    // The builders' account follows the system program; the template buffer and the listed seats
+    // come after it.
     assert_eq!(ix.accounts[8].address, other);
-    w.send("create_request", &[ix], &[&r]).unwrap();
     let req2 = w.ix.pdas.request(&r.pubkey(), 2);
+    let rent = w.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + template_bytes().len());
+    let fits = |ixs: &[Instruction]| {
+        w.tx(ixs, &w.payer, &[&r], solana_message::Hash::default())
+            .is_ok_and(|tx| wincode::serialized_size(&tx).is_ok_and(|n| n as usize <= LEGACY_MAX))
+    };
+    for tx in new_build.template_upload(w.payer.pubkey(), r.pubkey(), req2, &template_bytes(), rent, vec![], ix, fits).unwrap() {
+        w.send("create_request", &tx, &[&r]).unwrap();
+    }
     assert_eq!(new_build.builder_token_of(&w.data(&req2)), other);
 }
 
@@ -3130,8 +3222,8 @@ impl World {
     /// A pool request under `check`: nothing is posted until a prover's commitment brings the
     /// bond.
     fn create_checked(&mut self, nonce: u64, query: &Query, check: u8, pay: u8) -> Address {
-        let (q, tpl) = (query.encode(), template_bytes());
-        let terms = pqtlsn_sol_wire::ix::CreateRequest { check, prover_pay: pay, ..self.pool_terms(nonce, &q, &tpl, DEADLINE_IN) };
+        let q = query.encode();
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { check, prover_pay: pay, ..self.pool_terms(nonce, &q, DEADLINE_IN) };
         let req = self.create(&terms).unwrap();
         assert_eq!(rq::bond(&self.data(&req)), Some(if check & rq::CHECK_TAGS != 0 { BOND } else { 0 }));
         assert_eq!(self.balance(&self.ix.pdas.escrow(&req)), ESCROWED);
@@ -3416,9 +3508,9 @@ fn the_bond_returns_on_expiry_and_unopened_settlement_and_a_second_commitment_po
 #[test]
 fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself() {
     let mut w = World::new();
-    let (q, tpl) = (price_query().encode(), template_bytes());
+    let q = price_query().encode();
     for (check, nonce) in [(rq::CHECK_CLOSE, 600), (4, 601), (0xff, 602)] {
-        let e = w.create(&pqtlsn_sol_wire::ix::CreateRequest { check, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN) }).unwrap_err();
+        let e = w.create(&pqtlsn_sol_wire::ix::CreateRequest { check, ..w.pool_terms(nonce, &q, DEADLINE_IN) }).unwrap_err();
         assert!(e.contains("Custom(26)"), "check {check}: {e}");
     }
     // A self-proving request under the check: no bond; a bad tag it commits faults.
@@ -3427,8 +3519,8 @@ fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself(
         prover_fee: 0,
         mode: rq::MODE_SELF,
         check: rq::CHECK_TAGS,
-        template_bytes: &[],
-        ..w.pool_terms(603, &q, &[], DEADLINE_IN)
+        engines: rq::ENGINES_ANY,
+        ..w.pool_terms(603, &q, DEADLINE_IN)
     };
     let req = w.create(&terms).unwrap();
     let d = w.data(&req);
@@ -3461,8 +3553,8 @@ fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself(
             mode: rq::MODE_SELF,
             shape: rq::SHAPE_PROVER_TAIL,
             check: rq::CHECK_TAGS,
-            template_bytes: &[],
-            ..w.pool_terms(nonce, &q, &[], DEADLINE_IN)
+            engines: rq::ENGINES_ANY,
+            ..w.pool_terms(nonce, &q, DEADLINE_IN)
         };
         let req = w.create(&terms).unwrap();
         let sats = [nonce as u8; 32];
@@ -3500,8 +3592,8 @@ fn settlement_pays_out_exactly_the_escrow_and_the_bond_for_random_amounts() {
         let (prover_fee, seat_fee) = (next() % 2_000_000, next() % 2_000_000);
         let outcome = i % 4;
         let nonce = 700 + i;
-        let (q, tpl) = (price_query().encode(), template_bytes());
-        let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee, seat_fee, check: rq::CHECK_TAGS, ..w.pool_terms(nonce, &q, &tpl, DEADLINE_IN) };
+        let q = price_query().encode();
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee, seat_fee, check: rq::CHECK_TAGS, ..w.pool_terms(nonce, &q, DEADLINE_IN) };
         let req = w.create(&terms).unwrap();
         let escrowed = rq::escrow_total(prover_fee, seat_fee).unwrap();
         let bond = seat_fee + rq::builder_share(seat_fee);

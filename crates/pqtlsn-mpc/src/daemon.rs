@@ -12,7 +12,10 @@
 //!    cap;
 //! 4. every phase, and the wait for the next phase, runs under a deadline
 //!    ([`crate::net::Net::set_deadline`]); a stalled prover (or a prover waiting on a stalled
-//!    server) ends the session, which frees its memory and its admission.
+//!    server) ends the session, which frees its memory and its admission;
+//! 5. a deferred session whose seat endorsed and now waits for the application's commitment gives
+//!    back its place under the cap, and its memory where its engine needs none of it again
+//!    ([`Admitted::wait`]): a prover that stalls before committing does not fill the cap.
 //!
 //! **Why a puzzle, and not only an identity.** The identity check (a signature over the session id)
 //! makes every session attributable to a key, and an allowlist of keys
@@ -96,7 +99,7 @@ const fn check_memory(engine: Engine) -> usize {
 pub struct Admission {
     max_sessions: usize,
     budget: usize,
-    used: Mutex<(usize, usize)>,
+    used: Mutex<Used>,
     max_connections: usize,
     per_source: usize,
     conns: Mutex<Conns>,
@@ -107,6 +110,18 @@ pub struct Admission {
     attested: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// [`Admission::bound_by_pool`]: a place in a pool this notary shares with others.
     pool: std::sync::OnceLock<Box<PoolTake>>,
+}
+
+/// What an [`Admission`] has admitted.
+#[derive(Default)]
+struct Used {
+    /// Sessions that count against `max_sessions`.
+    sessions: usize,
+    /// Bytes of the budget booked.
+    bytes: usize,
+    /// Deferred sessions that endorsed and wait for their commitment ([`Admitted::wait`]): outside
+    /// `max_sessions`, still in the seat's life ([`Admission::finished`]).
+    waiting: usize,
 }
 
 /// What [`Admission::bound_by_pool`] is given: take a place for a session of `bytes` in the shared
@@ -154,15 +169,43 @@ fn source(ip: IpAddr) -> [u8; 16] {
 pub struct Admitted {
     admission: Arc<Admission>,
     bytes: usize,
-    /// Its place in the shared pool, if the notary is bound by one: given back when dropped.
-    _pool: Option<Box<dyn Send + Sync>>,
+    /// It endorsed and waits ([`Admitted::wait`]).
+    waiting: bool,
+    /// Its place in the shared pool, if the notary is bound by one: given back when dropped, or
+    /// once it waits holding nothing.
+    pool: Option<Box<dyn Send + Sync>>,
+}
+
+impl Admitted {
+    /// The session endorsed its statement and now waits for the application's commitment, holding
+    /// `keep` bytes of what it was admitted for (none once its computation's state is freed): its
+    /// place among the notary's `max_sessions` is free from here, and so is the rest of its budget
+    /// (and its place in a shared pool when it keeps nothing). Provers who stall after an
+    /// endorsement do not fill the notary's cap. Once per session; `keep` never grows it.
+    pub fn wait(&mut self, keep: usize) {
+        let Ok(mut u) = self.admission.used.lock() else { return };
+        if !std::mem::replace(&mut self.waiting, true) {
+            u.sessions -= 1;
+            u.waiting += 1;
+        }
+        let keep = keep.min(self.bytes);
+        u.bytes -= self.bytes - keep;
+        self.bytes = keep;
+        if keep == 0 {
+            self.pool = None;
+        }
+    }
 }
 
 impl Drop for Admitted {
     fn drop(&mut self) {
         if let Ok(mut u) = self.admission.used.lock() {
-            u.0 -= 1;
-            u.1 -= self.bytes;
+            if self.waiting {
+                u.waiting -= 1;
+            } else {
+                u.sessions -= 1;
+            }
+            u.bytes -= self.bytes;
         }
     }
 }
@@ -181,7 +224,7 @@ impl Admission {
         Arc::new(Self {
             max_sessions,
             budget,
-            used: Mutex::new((0, 0)),
+            used: Mutex::default(),
             max_connections,
             per_source,
             conns: Mutex::default(),
@@ -218,13 +261,13 @@ impl Admission {
     }
 
     /// Whether a seat bound by its key's releases ([`Admission::bound_by_releases`]) has signed
-    /// its last and no admitted session is left: nothing is in flight and nothing more is
-    /// admitted. Never true for a seat that is not so bound.
+    /// its last and no admitted session is left, running or waiting for its commitment: nothing
+    /// is in flight and nothing more is admitted. Never true for a seat that is not so bound.
     #[must_use]
     pub fn finished(&self) -> bool {
         // Under the lock `admit` takes: no session is admitted between the two readings.
         let Ok(u) = self.used.lock() else { return false };
-        self.releases_left.get().is_some_and(|left| left() == 0) && u.0 == 0
+        self.releases_left.get().is_some_and(|left| left() == 0) && u.sessions == 0 && u.waiting == 0
     }
 
     /// Take a place for a connection just accepted from `peer`, whose hello must complete within
@@ -248,31 +291,39 @@ impl Admission {
         Ok(Connection { admission: self.clone(), _live: live })
     }
 
-    /// Admit a session needing `bytes`, or say why not.
+    /// Admit a session needing `bytes`, or say why not. A session waiting for its commitment
+    /// ([`Admitted::wait`]) counts only for the bytes it keeps: its key's signature is spent.
     pub fn admit(self: &Arc<Self>, bytes: usize) -> Result<Admitted, &'static str> {
         let mut u = self.used.lock().map_err(|_| "admission state")?;
-        if u.0 >= self.max_sessions {
+        if u.sessions >= self.max_sessions {
             return Err("the notary is at its session cap");
         }
-        if u.1 + bytes > self.budget {
+        if u.bytes + bytes > self.budget {
             return Err("the notary's memory budget is spent");
         }
-        if self.releases_left.get().is_some_and(|left| u.0 >= left()) {
+        if self.releases_left.get().is_some_and(|left| u.sessions >= left()) {
             return Err("the seat's key has no release left for another session");
         }
         if self.attested.get().is_some_and(|counts| !counts()) {
             return Err("the seat's attestation lapses before a release of this session could land; it admits again once a renewal lands");
         }
         let pool = self.pool.get().map(|take| take(bytes)).transpose()?;
-        u.0 += 1;
-        u.1 += bytes;
-        Ok(Admitted { admission: self.clone(), bytes, _pool: pool })
+        u.sessions += 1;
+        u.bytes += bytes;
+        Ok(Admitted { admission: self.clone(), bytes, waiting: false, pool })
     }
 
-    /// `(sessions, bytes)` admitted now.
+    /// `(sessions, bytes)` admitted now: the sessions counting against the cap, and every byte
+    /// booked, a waiting session's included.
     #[must_use]
     pub fn in_use(&self) -> (usize, usize) {
-        self.used.lock().map_or((0, 0), |u| *u)
+        self.used.lock().map_or((0, 0), |u| (u.sessions, u.bytes))
+    }
+
+    /// Deferred sessions that endorsed and wait for their commitment ([`Admitted::wait`]).
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.used.lock().map_or(0, |u| u.waiting)
     }
 }
 
@@ -577,6 +628,37 @@ mod tests {
         assert_eq!((a.in_use(), b.in_use()), ((0, 0), (2, 200)));
         drop((y, z));
         assert_eq!(free.load(Ordering::SeqCst), 2);
+    }
+
+    /// Round 3: a deferred session waiting for its commitment ([`Admitted::wait`]) gives back its
+    /// place under the session cap at once, and its bytes except those it keeps (the asymmetric
+    /// engine's proof state); a seat bound by its key's releases is not finished while one waits
+    /// (its release is still to post), and a waiting session's spent signature does not count
+    /// against the releases left.
+    #[test]
+    fn a_waiting_session_frees_its_place_and_keeps_the_seat_alive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let left = Arc::new(AtomicUsize::new(1));
+        let a = Admission::new(1, 1000);
+        let l = left.clone();
+        a.bound_by_releases(move || l.load(Ordering::SeqCst));
+        let mut first = a.admit(600).unwrap();
+        assert_eq!(a.admit(100).err(), Some("the notary is at its session cap"));
+        // It endorses (the key's last signature) and waits, keeping 200 bytes.
+        left.store(0, Ordering::SeqCst);
+        first.wait(200);
+        assert_eq!((a.in_use(), a.waiting()), ((0, 200), 1));
+        assert!(!a.finished(), "a release is still owed");
+        left.store(1, Ordering::SeqCst);
+        assert_eq!(a.admit(900).err(), Some("the notary's memory budget is spent"), "the kept bytes stay booked");
+        let mut second = a.admit(800).unwrap();
+        second.wait(0);
+        second.wait(0);
+        assert_eq!((a.in_use(), a.waiting()), ((0, 200), 2), "waiting twice is waiting once");
+        drop((first, second));
+        assert_eq!((a.in_use(), a.waiting()), ((0, 0), 0));
+        left.store(0, Ordering::SeqCst);
+        assert!(a.finished());
     }
 
     #[test]

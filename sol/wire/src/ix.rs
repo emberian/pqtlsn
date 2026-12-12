@@ -35,10 +35,21 @@ pub const CREATE_SEAT: u8 = 31;
 /// its attestation names, for good.
 pub const ROTATE_SEAT_ROOT: u8 = 32;
 /// `[payer s w, requester s, request w, escrow w, requester_token w, mint, token_program, system,
-/// builder_token, seat...]` with [`CreateRequest`] data: the fields in order, the server name,
-/// template bytes and url each after its length, then the queries (1 to `MAX_QUERIES` of
-/// `QUERY_SIZE` bytes). The accounts after `builder_token` are the seats the request lists
-/// ([`crate::account::request::SEATS`]): 1 to [`crate::account::request::MAX_SEATS`] live seat accounts, no two the same.
+/// builder_token, template w (pool only), seat...]` with [`CreateRequest`] data: the fields in
+/// order, the server name and url each after its length, then the queries (1 to `MAX_QUERIES` of
+/// `QUERY_SIZE` bytes). The accounts after `builder_token` (and a pool request's `template`) are
+/// the seats the request lists ([`crate::account::request::SEATS`]): 1 to
+/// [`crate::account::request::MAX_SEATS`] live seat accounts, no two the same.
+///
+/// A pool request's template is public, in `template`: the account at `create_with_seed(requester,
+/// template_seed(request), program)` ([`crate::account::request::template_seed`]), which the
+/// requester made and wrote beforehand ([`WRITE`]) as for a response buffer: its head zero, then the
+/// template, 1 to [`crate::account::request::MAX_TEMPLATE`] bytes whose
+/// [`pqtlsn_wire::digest::template_digest`] is the request's `template` and which are not a `HEAD`
+/// request. `CreateRequest` sets its head to the request (so nobody writes it again) and stores
+/// its length ([`crate::account::request::TEMPLATE_LEN`]); it closes with the request
+/// ([`CLOSE_REQUEST`]), its rent to the request's payer. A self-proving request takes no template
+/// account and stores none.
 /// The payer pays the rent of the request and its escrow and gets it back at [`CLOSE_REQUEST`];
 /// the requester escrows the prover fee, the seat fee and the builders' share of each
 /// ([`crate::account::request::escrow_total`]). `builder_token` is the builders' associated
@@ -99,13 +110,17 @@ pub const RELEASE: u8 = 49;
 /// if that account no longer exists or no longer takes a plain transfer (its owner closed it or
 /// added an extension), the share goes to the requester instead, so the builders' account can
 /// never hold a settlement up. A concluded request settles at once; a released one unopened after
-/// [`crate::account::request::OPEN_GRACE`].
+/// [`crate::account::request::OPEN_GRACE`]; a committed one with no release once its release end
+/// and its deadline have both passed (before the deadline it reopens instead, [`REOPEN`]); an open
+/// one after its deadline, or at once when every seat it lists is struck.
 pub const SETTLE: u8 = 12;
-/// `[closer, request w, escrow w, requester_token w, mint, token_program, payer w]`: after
-/// settlement, by the requester at once (`closer` is the requester and signs; a consumer program
-/// signs by CPI), or by anyone after [`crate::account::request::CLOSE_GRACE`] (`closer` any
-/// account); whatever the escrow still holds goes to `requester_token`, the rent of both accounts
-/// to `payer`, the account that paid it.
+/// `[closer, request w, escrow w, requester_token w, mint, token_program, payer w]`, and for a pool
+/// request `[..., template w]`: after settlement, by the requester at once (`closer` is the
+/// requester and signs; a consumer program signs by CPI), or by anyone after
+/// [`crate::account::request::CLOSE_GRACE`] (`closer` any account); whatever the escrow still
+/// holds goes to `requester_token`, and the rent of the request, its escrow and a pool request's
+/// template buffer to `payer`, the account that paid the request's
+/// ([`crate::account::request::PAYER`]).
 pub const CLOSE_REQUEST: u8 = 13;
 /// `[owner s, seat w]`: the seat's owner ends the seat's key now: its expiry becomes the slot
 /// before this one (if earlier than it was), so the key releases and rotates in no later
@@ -118,12 +133,13 @@ pub const EXPIRE_SEAT: u8 = 34;
 /// served by them.
 pub const CLOSE_SEAT: u8 = 35;
 
-/// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into its
-/// buffer for `request` (the account at `create_with_seed(submitter, buffer_seed(request),
-/// program)`, which it created for the program, all zero) at `offset` past the buffer's head, in
-/// any order and in parallel, until a `Commit` takes the buffer (its head is then set). The
-/// request is only an address here: nothing of it is read, so any number of provers upload for one
-/// request at once. Anyone may send lamports to a buffer's address first, and the system program's
+/// `[submitter s, request, buffer w]` `offset u32, bytes`: the submitter writes `bytes` into one of
+/// its buffers for `request`, which it created for the program, all zero: its response buffer
+/// (`create_with_seed(submitter, buffer_seed(request), program)`) until a `Commit` takes it, or a
+/// requester's template buffer (`template_seed`, [`CREATE_REQUEST`]) until `CreateRequest` takes
+/// it; at `offset` past the buffer's head, in any order and in parallel. Either take sets the
+/// head, and a buffer whose head is set is never written again. The request is only an address
+/// here: nothing of it is read, so any number of provers upload for one request at once. Anyone may send lamports to a buffer's address first, and the system program's
 /// `CreateAccountWithSeed` refuses an address holding any: create it with a transfer of its rent
 /// and `AllocateWithSeed` (which assigns it too), as the stock client does.
 pub const WRITE: u8 = 23;
@@ -132,13 +148,29 @@ pub const WRITE: u8 = 23;
 /// least one), from record 0 in order, concluding at the last record.
 pub const OPEN: u8 = 25;
 /// `[request w, buffer w, submitter w]`: a buffer closes, its rent to the key its address derives
-/// from (`create_with_seed(submitter, buffer_seed(request), program)`): the request's own buffer by
-/// anyone once the request settled (`CloseRequest` waits for it); a buffer no `Commit` took (its
-/// head zero) at once, by anyone if its request is no longer open (the upload of a prover whose
+/// from. A response buffer (`create_with_seed(submitter, buffer_seed(request), program)`): the
+/// request's own buffer by anyone once the request settled (`CloseRequest` waits for it); a
+/// buffer the request does not hold (its head zero, or naming the request whose attempt `Reopen`
+/// ended) at once, by anyone if its request is no longer open (the upload of a prover whose
 /// `Commit` came second, of an expired request, or of one that is gone) and by its maker alone
 /// (`submitter` signs) while the request is open, so nobody else can undo an upload before its
-/// `Commit`.
+/// `Commit`. A template buffer (`template_seed`) whose head is zero, by its maker alone; one a
+/// `CreateRequest` took closes only with its request ([`CLOSE_REQUEST`]).
 pub const CLOSE_BUFFER: u8 = 26;
+/// `[request w, escrow w, prover_token w, mint, token_program]`, no data, no signer: a committed
+/// request with no release by its release end ([`crate::account::request::release_end`]), before
+/// its deadline, opens again for another attempt (at or past the deadline [`SETTLE`] expires it
+/// instead). A bond the committing prover posted goes back to `prover_token` (a DREGG account of
+/// the submitter's; the token accounts are read only then); every committed field is zeroed (the
+/// submitter, the serving seat, the engine, the statement digest, `R`, the record count, the pad,
+/// the SATS commitment, the session id, the release lock, the commit-by slot, the buffer and its
+/// length, the commit slot), [`crate::account::request::ATTEMPT`] counts one more and the state is
+/// [`crate::account::request::OPEN`]. Under the authenticated engine the silence was the serving
+/// seat's: it is logged (`pqtlsn/silent`) and struck from the request
+/// ([`crate::account::request::STRUCK`]); under the asymmetric engine nobody is. The ended
+/// attempt's buffer is no longer the request's: its maker closes it ([`CLOSE_BUFFER`]). The seat's
+/// leaf stays marked.
+pub const REOPEN: u8 = 51;
 
 /// Domain of [`Rotation::digest`].
 pub const ROTATION_DOMAIN: &[u8] = b"sol-pqtlsn/rotate/v3";
@@ -178,16 +210,16 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
 }
 
 /// [`CREATE_REQUEST`] data after the tag: `nonce u64, prover_fee u64, seat_fee u64,
-/// deadline_slot u64, mode u8, shape u8, prover_pay u8, check u8, prover
-/// (32), spki_sha256 (32), name_len u8, name, template (32), template_len u16, template bytes,
-/// url_len u16, url, query` (the query's bytes are the rest: `pqtlsn_sol_extract::Query`).
+/// deadline_slot u64, mode u8, shape u8, prover_pay u8, check u8, engines u8, prover (32),
+/// spki_sha256 (32), name_len u8, name, template (32), url_len u16, url, query` (the query's bytes
+/// are the rest: `pqtlsn_sol_extract::Query`).
 ///
 /// In [`crate::account::request::MODE_SELF`] the prover fee and the prover are
 /// zero and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own
-/// prover) and the template's bytes may be left out; in [`crate::account::request::MODE_POOL`] the
-/// template's bytes are given, the shape is
-/// [`crate::account::request::SHAPE_JOINT`]. When given, the program
-/// recomputes [`pqtlsn_wire::digest::template_digest`] from them and refuses a `template` that differs.
+/// prover), and the template stays the requester's; in [`crate::account::request::MODE_POOL`] the
+/// shape is [`crate::account::request::SHAPE_JOINT`] and the template's bytes are in the template
+/// buffer, which the program checks against `template`. The clients write `engines` from
+/// [`crate::policy::Engines::default_for`] of the mode; the program takes either value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRequest<'a> {
     pub nonce: u64,
@@ -203,6 +235,8 @@ pub struct CreateRequest<'a> {
     pub prover_pay: u8,
     /// [`crate::account::request::CHECK`]: the response check the request demands (0 none).
     pub check: u8,
+    /// [`crate::account::request::ENGINES`]: the engines whose sessions may commit it.
+    pub engines: u8,
     /// In a pool request the only key that may commit it, or zero for any
     /// ([`crate::account::request::PROVER`]).
     pub prover: [u8; 32],
@@ -211,23 +245,22 @@ pub struct CreateRequest<'a> {
     pub spki_sha256: [u8; 32],
     pub server_name: &'a [u8],
     pub template: [u8; 32],
-    pub template_bytes: &'a [u8],
     pub url: &'a [u8],
     pub query: &'a [u8],
 }
 
-/// Bytes of a [`CreateRequest`] encoding besides its server name, template bytes, URL and query:
-/// the tag, four `u64`s, the four policy bytes, the prover, the key digest, the name's length, the
-/// template digest and two `u16` lengths. A caller sizing a buffer for the largest terms it accepts
-/// adds its maxima of those four to this.
-pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 4 * 8 + 4 + 32 + 32 + 1 + 32 + 2 + 2;
+/// Bytes of a [`CreateRequest`] encoding besides its server name, URL and query: the tag, four
+/// `u64`s, the five policy bytes, the prover, the key digest, the name's length, the template
+/// digest and the URL's `u16` length. A caller sizing a buffer for the largest terms it accepts
+/// adds its maxima of those three to this.
+pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 4 * 8 + 5 + 32 + 32 + 1 + 32 + 2;
 
 impl<'a> CreateRequest<'a> {
     /// The policy these terms ask for, on the axes of the table of combinations
     /// ([`crate::policy::Request`]); `None` for a byte no axis has.
     #[must_use]
     pub const fn policy(&self) -> Option<crate::policy::Request> {
-        crate::policy::Request::of(self.mode, self.shape, self.check, self.prover_pay)
+        crate::policy::Request::of(self.mode, self.shape, self.check, self.prover_pay, self.engines)
     }
 
     /// Why the program refuses these terms' policy, if it does ([`crate::policy::request`], the
@@ -247,7 +280,7 @@ impl<'a> CreateRequest<'a> {
     /// Bytes [`Self::encode`] writes, the tag included.
     #[must_use]
     pub const fn len(&self) -> usize {
-        CREATE_REQUEST_FIXED_LEN + self.server_name.len() + self.template_bytes.len() + self.url.len() + self.query.len()
+        CREATE_REQUEST_FIXED_LEN + self.server_name.len() + self.url.len() + self.query.len()
     }
 
     /// Never empty: the tag at least.
@@ -265,14 +298,12 @@ impl<'a> CreateRequest<'a> {
         for v in [self.nonce, self.prover_fee, self.seat_fee, self.deadline_slot] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
-        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check])?;
+        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check, self.engines])?;
         put(out, &mut at, &self.prover)?;
         put(out, &mut at, &self.spki_sha256)?;
         put(out, &mut at, &[u8::try_from(self.server_name.len()).ok()?])?;
         put(out, &mut at, self.server_name)?;
         put(out, &mut at, &self.template)?;
-        put(out, &mut at, &u16::try_from(self.template_bytes.len()).ok()?.to_le_bytes())?;
-        put(out, &mut at, self.template_bytes)?;
         put(out, &mut at, &u16::try_from(self.url.len()).ok()?.to_le_bytes())?;
         put(out, &mut at, self.url)?;
         put(out, &mut at, self.query)?;
@@ -296,13 +327,12 @@ impl<'a> CreateRequest<'a> {
         let shape = take(1)?[0];
         let prover_pay = take(1)?[0];
         let check = take(1)?[0];
+        let engines = take(1)?[0];
         let prover = take(32)?.try_into().ok()?;
         let spki_sha256 = take(32)?.try_into().ok()?;
         let n = usize::from(take(1)?[0]);
         let server_name = take(n)?;
         let template = take(32)?.try_into().ok()?;
-        let n = usize::from(u16::from_le_bytes(take(2)?.try_into().ok()?));
-        let template_bytes = take(n)?;
         let n = usize::from(u16::from_le_bytes(take(2)?.try_into().ok()?));
         let url = take(n)?;
         let query = d.get(at..)?;
@@ -316,11 +346,11 @@ impl<'a> CreateRequest<'a> {
             shape,
             prover_pay,
             check,
+            engines,
             prover,
             spki_sha256,
             server_name,
             template,
-            template_bytes,
             url,
             query,
         })
@@ -345,8 +375,9 @@ pub fn commit(out: &mut [u8], statement: &[u8], pad: &[u8; 32], salt: &[u8; 32],
     Some(at)
 }
 
-/// [`WRITE`] data: the offset past the buffer's head and the bytes. The seat's endorsement goes at
-/// offset 0, the records from [`WRITE_RECORDS`].
+/// [`WRITE`] data: the offset past the buffer's head and the bytes. In a response buffer the seat's
+/// endorsement goes at offset 0, the records from [`WRITE_RECORDS`]; in a template buffer the
+/// template from offset 0.
 #[must_use]
 pub fn write(out: &mut [u8], offset: u32, bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
@@ -436,11 +467,11 @@ mod tests {
             shape: crate::account::request::SHAPE_JOINT,
             prover_pay: crate::account::request::PAY_ON_MATCH,
             check: crate::account::request::CHECK_TAGS | crate::account::request::CHECK_CLOSE,
+            engines: crate::account::request::ENGINES_AUTHENTICATED_ONLY,
             prover: [4; 32],
             spki_sha256: [8; 32],
             server_name: b"api.example.com",
             template: [9; 32],
-            template_bytes: b"GET / HTTP/1.1\r\n\r\n",
             url: b"https://api.example.com/",
             query: &q,
         };
@@ -450,7 +481,7 @@ mod tests {
         assert_eq!(out[0], CREATE_REQUEST);
         assert_eq!(CreateRequest::parse(&out[1..n]), Some(c));
         // Cut inside the url: its length no longer fits.
-        let cut = 1 + 4 * 8 + 4 + 32 + 32 + 1 + 15 + 32 + 2 + 18 + 2 + 3;
+        let cut = 1 + 4 * 8 + 5 + 32 + 32 + 1 + 15 + 32 + 2 + 3;
         assert_eq!(CreateRequest::parse(&out[1..cut]), None);
         assert_eq!(c.encode(&mut out[..n - 1]), None);
     }

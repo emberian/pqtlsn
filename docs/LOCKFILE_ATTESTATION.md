@@ -63,15 +63,19 @@ keeps checksums under `[metadata]` instead, which is not read: its crates.io pac
 
 An attestation needs a reading from a given seat to stay on-chain after the sol-pqtlsn request is closed. It
 also needs the request's **requester**, whom a bounty pays. So the sentry keeps one more account:
-- **SeatReading**, at `["reading", artifact, seat]`, owned by the sentry program;
+- **SeatReading**, at `["reading", artifact, seat, prover]` (`prover` the request's submitter), owned by the
+  sentry program;
 - it holds the artifact key `Keccak(crate 0 version)`, the sentry, the artifact, the first reading that seat gave
-  (with its prover and, for an attested seat, the measurement and appraisal its record named), the request's
-  requester, its payer and the slot it was recorded. It never changes while it exists.
+  through that prover (with, for an attested seat, the measurement and appraisal its record named), the
+  request's requester, its payer and the slot it was recorded. It never changes while it exists.
 - `Record` takes three optional accounts `[payer s w, seat_reading w, system]`. Given them, it creates the seat's
-  reading the first time, the payer paying its rent, and leaves it alone after that.
+  reading through that prover the first time, the payer paying its rent, and leaves it alone after that.
 - It is keyed by the seat's address, so a seat nobody listed, or a TD seat booted again under a new address,
   needs no list edited anywhere. Its payer takes the rent back with `CloseReading` (`pqtlsn-sol sentry
   reclaim`); an entry that counted it keeps the seat's address.
+- It is keyed by the prover too. A sentry that takes any prover may hold a seat's first reading through a prover
+  an attestation does not list; that reading never takes the place of the same seat's reading through a prover
+  the attestation lists, which is its own account and counts. The attestation still counts the seat once.
 - A later reading from the same seat is compared with the artifact's first reading as before.
 - `pqtlsn-sol sentry keep` and `sentry record` pass the three accounts.
 
@@ -165,6 +169,28 @@ wants the owner's own statement requires it, and requires that authority to stil
 **A bounty pays the reading's requester, never the sender of `Fill`.** The requester is read from the sol-pqtlsn
 request when the reading is recorded. So front-running a `Fill`, or a `Record`, gains the sender nothing.
 
+### Who proves
+
+An attestation that lists provers counts only readings whose request a listed prover committed (forging one then
+takes that prover and the seat, or a break of the TEE and that prover: `docs/DESIGN.md`'s trust table). The keeper
+needs no prover of its own for that:
+- **Its own key, when the lists take it.** No prover listed (the attestation's or its sentry's), or the keeper's
+  key is one: it proves the reading itself in a self-proving request, as before.
+- **Otherwise a pool request naming a listed prover.** It names one prover both the attestation and its sentry
+  take, chosen at random, lists the seats, and follows the request while that prover's `pqtlsn-sol prover run`
+  answers it (a session with one of the seats, its commitment, the seat's release). The request names one key:
+  an open pool request would let an unlisted prover take its fee for a reading the attestation then refuses. The
+  request is a pool request in every other way: authenticated engine only and the response check by default, its
+  fees the stock pool fees, the template in its template buffer.
+- **Who is paid.** The prover its prover fee and the seat its seat fee (the base program's `Settle`), the keeper
+  its bounty (`Fill`, to the request's requester).
+- **A prover that is not running.** Nothing on-chain says which provers are up. A named prover that commits
+  nothing within about two minutes (`PROVER_PATIENCE_SLOTS`, two sessions' worth of slots) is passed over by that
+  keeper process for an hour, and the request waits for its deadline, when the keeper settles it (everything
+  back to the keeper) and closes it. One offline prover costs a request held to its deadline, nothing more.
+- **Reaching the seats.** A prover reaches a listed attested seat its profile has no entry for where the seat's
+  attestation record says it answers, its link key pinned by the seat account, as the keeper does.
+
 ## Alarms, cheating and griefing
 
 - **A sentry alarm.** `CHANGED` or `REPUBLISHED` on an artifact is about two readings, from any of the sentry's
@@ -187,8 +213,8 @@ request when the reading is recorded. So front-running a `Fill`, or a `Record`, 
     and `authority_signed` says whether the program's owner made the statement.
 
   Its deposit is fixed at `Seal`, and it cannot take it back from an OPEN attestation before the deadline.
-- **Keepers racing for one item.** The first reading recorded per seat is the one that counts, so a second
-  keeper's reading from the same seat earns nothing. This is a race, not front-running: the reading is theirs or
+- **Keepers racing for one item.** The first reading recorded per seat and prover is the one that counts, so a
+  second keeper's reading from the same seat through the same prover earns nothing. This is a race, not front-running: the reading is theirs or
   it is not. The CLI keepers (`pqtlsn-sol lockfile keep` and `lockfile watch`) look before they pay: a sol-pqtlsn request with the same
   template (one crate version), still in flight, is another keeper's reading under way, and they skip it. That
   check needs no program change and cannot be had for free: the other reading is a paid request, and if it
@@ -338,10 +364,12 @@ SUBJECT=<the consumer program local up printed>
 # --seat, --measurement or --prover, it accepts what the sentry accepts now; --measurement accepts any attested
 # seat running that image (seat/image/RELEASES.json lists the published ones).
 pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile consumer.lock --seat mine --quorum 1 --bounty 400 --as-authority
-# A keeper with its own key and DREGG proves each wanted reading itself, asking up to four seats the attestation and
-# its sentry accept, at random: the listed seats it reaches, and every live attested seat running a listed
+# A keeper with its own key and DREGG reads each wanted entry, asking up to four seats the attestation and its
+# sentry accept, at random: the listed seats it reaches, and every live attested seat running a listed
 # measurement, found by its attestation record and reached at the endpoint the record names (nobody lists it).
-# It is paid at its associated account. --seat asks only that seat.
+# Where both lists take its key (no prover listed, or it is one) it proves the reading itself; otherwise its
+# request is a pool request naming one prover both lists take, at random, whose `prover run` answers it for the
+# prover fee (below, "Who proves"). It is paid at its associated account. --seat asks only that seat.
 pqtlsn-sol --keypair keeper.json lockfile keep --subject $SUBJECT
 pqtlsn-sol lockfile status --subject $SUBJECT --wanted
 pqtlsn-sol lockfile verify --subject $SUBJECT --lockfile consumer.lock --seat mine --require-authority

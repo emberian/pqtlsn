@@ -425,3 +425,115 @@ fn a_bound_session_encrypts_only_the_template_it_was_bound_to() {
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.statement.context, [3; 32]);
 }
+
+/// A prover that, once handed the seat's endorsement, says so on `parked` and waits for `go`
+/// before it commits: a prover that stalls between the endorsement and its commitment.
+struct Parking {
+    inner: Arc<dyn DeferredProver>,
+    parked: std::sync::mpsc::SyncSender<()>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl DeferredProver for Parking {
+    fn admission(&self, cfg: &Config, sid: &[u8; 32]) -> pqtlsn_mpc::error::Result<Vec<u8>> {
+        self.inner.admission(cfg, sid)
+    }
+    fn request(&self, cfg: &Config, template: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+        self.inner.request(cfg, template)
+    }
+    fn response_admissible(&self, records: &[Vec<u8>]) -> bool {
+        self.inner.response_admissible(records)
+    }
+    fn commit(&self, message: &[u8], endorsement: &[u8], records: &[Vec<u8>], pad: &[u8], salt: &[u8; 32]) -> pqtlsn_mpc::error::Result<()> {
+        self.parked.send(()).unwrap();
+        self.go.lock().unwrap().recv().unwrap();
+        self.inner.commit(message, endorsement, records, pad, salt)
+    }
+    fn verdicts(&self) -> &'static [Verdict] {
+        self.inner.verdicts()
+    }
+}
+
+/// Round 3: a deferred session that endorsed and waits for its commitment holds no place in the
+/// daemon's admission. A daemon admitting one session at a time serves a first session to its
+/// endorsement; its prover then stalls before committing. Meanwhile the daemon books nothing for it
+/// (the authenticated engine's state is freed: no session and no byte in use, one waiting), and a
+/// second prover's session is admitted and served to its release. Then the first prover commits,
+/// and its session is released too. Without the slot's return at the endorsement the second hello
+/// is refused at the session cap.
+#[test]
+fn a_session_waiting_for_its_commitment_holds_no_daemon_slot() {
+    use pqtlsn_mpc::daemon::{Admission, DaemonConfig, Deadlines};
+    use pqtlsn_mpc::remote::{connect_prover_with, serve_notary_admitted};
+    let _g = serial();
+    // A test server of its own for each session, and a notary that trusts both.
+    let ((first_pki, first_policy), (pki, policy)) = (test_pki(), test_pki());
+    let ledger = Ledger::new(Duration::from_secs(600));
+    let (first, second) = ([0xa1; 32], [0xa2; 32]);
+    ledger.open(first);
+    ledger.open(second);
+    let mut notary_policy = policy.clone();
+    notary_policy.roots = pqtlsn_tls::webpki::Roots::Custom(vec![first_pki.root_der.clone(), pki.root_der.clone()]);
+    let notary = Arc::new(NotaryConfig {
+        policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),
+        engines: vec![Engine::Authenticated],
+        identity: Arc::new(seat_link()),
+        limits: NotaryLimits { deferred: Some(ledger.seat()), ..NotaryLimits::default() },
+    });
+    let admission = Admission::new(1, usize::MAX);
+    let daemon = DaemonConfig { admission: admission.clone(), deadlines: Deadlines::default(), quorum: None };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seats = {
+        let notary = notary.clone();
+        std::thread::spawn(move || {
+            let ends: Vec<_> = (0..2)
+                .map(|_| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let (notary, daemon) = (notary.clone(), daemon.clone());
+                    std::thread::spawn(move || serve_notary_admitted(stream, &notary, Some(&daemon), |_| {}))
+                })
+                .collect();
+            ends.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        })
+    };
+    let seat = SeatKey::Keccak256({
+        use pqtlsn_wire::Keccak;
+        pqtlsn_crypto::keccak::Keccak256.hash(&seat_link().public_key())
+    });
+    let connect = |context: [u8; 32], policy: &FlightPolicy, prover: Arc<dyn DeferredProver>| {
+        let mut cfg = config(Engine::Authenticated, Release::Deferred);
+        cfg.context = context;
+        connect_prover_with(cfg, policy.clone(), std::net::TcpStream::connect(addr).unwrap(), prover_key(), Some(prover), seat)
+    };
+    let (parked_tx, parked) = std::sync::mpsc::sync_channel(1);
+    let (go, go_rx) = std::sync::mpsc::channel();
+    let parking = Arc::new(Parking { inner: ledger.prover(), parked: parked_tx, go: std::sync::Mutex::new(go_rx) });
+    let mut stalled = connect(first, &first_policy, parking).unwrap();
+    let stalled_run = std::thread::spawn(move || {
+        stalled.prepare().unwrap();
+        run_against_test_server(&mut stalled, first_pki, ServerFault::None, REQUEST, &[bearer_range()]).0
+    });
+    parked.recv_timeout(Duration::from_secs(600)).expect("the first session reaches its endorsement");
+    // The seat frees the session's state and place right after its endorsement left.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while admission.waiting() != 1 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!((admission.in_use(), admission.waiting()), ((0, 0), 1), "a session waiting for its commitment books nothing but its wait");
+    // A second session meanwhile: admitted under the cap of one, served to its release.
+    let mut served = connect(second, &policy, ledger.prover()).expect("admitted while the first waits");
+    assert_eq!(admission.in_use().0, 1);
+    served.prepare().unwrap();
+    let (r, seen) = run_against_test_server(&mut served, pki, ServerFault::None, REQUEST, &[bearer_range()]);
+    assert_eq!(r.unwrap().release.server_application_traffic_secret, seen.sats);
+    assert!(ledger.entry(&second).unwrap().release.is_some());
+    drop(served);
+    // The first prover commits at last: its session is released.
+    go.send(()).unwrap();
+    let n = stalled_run.join().unwrap().unwrap();
+    verify_release(&[seat_link().public_key()], 1, &n.release).unwrap();
+    assert!(ledger.entry(&first).unwrap().release.is_some());
+    assert!(seats.join().unwrap().iter().all(Result::is_ok));
+    assert_eq!((admission.in_use(), admission.waiting()), ((0, 0), 0));
+}

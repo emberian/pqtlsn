@@ -5,7 +5,7 @@ mod relay_cmd;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use pqtlsn_cli::keys::{new_seed, notary_key, parse_pin, read_seed};
-use pqtlsn_cli::links::{read_roster, DirectArgs, WssArgs};
+use pqtlsn_cli::links::{read_roster, DirectArgs, WssFlags};
 use pqtlsn_cli::notarize::{
     notarize, parse_https_url, probe, render, write_receipt, EngineChoice, GroupChoice, Notary, Options, Request, SuiteChoice,
 };
@@ -121,25 +121,26 @@ struct NotarizeArgs {
     #[arg(long, value_name = "IP:PORT")]
     notary_webtransport: Option<SocketAddr>,
     /// The address the seat reaches, if not the bound one (a forwarded or 1:1-NATed address).
-    #[arg(long, requires = "notary_webtransport", value_name = "IP:PORT")]
+    #[arg(long, requires = "notary_webtransport", conflicts_with = "map_ports", value_name = "IP:PORT")]
     notary_webtransport_public: Option<SocketAddr>,
-    /// Where `--notary-webtransport` writes its registration (hex, one line, mode 0600); also
-    /// printed on stderr.
+    /// Behind a home router: map the WebTransport port (and `--notary-wss`'s, when the seat dials
+    /// it at its IP address) on the router by PCP, NAT-PMP or UPnP-IGD, put the router's public
+    /// address in the registration, and remove the mappings at exit.
+    #[arg(long, requires = "notary_webtransport")]
+    map_ports: bool,
+    /// Where `--notary-webtransport` writes the seat's link (one line, mode 0600): the
+    /// registration's hex, or with `--notary-wss` the page fragment's parameters naming both;
+    /// also printed on stderr.
     #[arg(long, requires = "notary_webtransport", value_name = "FILE")]
     registration_out: Option<PathBuf>,
     /// Beside WebTransport, a `wss://` listener at `ip:port` for a seat whose network blocks UDP
-    /// (it admits the registration's ticket). Needs `--wss-cert` and `--wss-key`.
-    #[arg(long, requires_all = ["notary_webtransport", "wss_cert", "wss_key"], value_name = "IP:PORT")]
+    /// (it admits the registration's ticket): TLS at the listener (`--wss-cert`, `--wss-key`), or
+    /// at a proxy on this host (`--wss-behind-proxy`, `--wss-url`), so a prover with no public
+    /// address that already has a tunnel or a web server needs no relay.
+    #[arg(long, requires_all = ["notary_webtransport", "wss_tls"], value_name = "IP:PORT")]
     notary_wss: Option<SocketAddr>,
-    /// The wss listener's certificate chain (PEM, for this prover's address).
-    #[arg(long, requires = "notary_wss", value_name = "FILE")]
-    wss_cert: Option<PathBuf>,
-    /// The wss listener's private key (PEM).
-    #[arg(long, requires = "notary_wss", value_name = "FILE")]
-    wss_key: Option<PathBuf>,
-    /// A page origin that may dial the wss listener; may be repeated (default: any).
-    #[arg(long, requires = "notary_wss", value_name = "ORIGIN")]
-    wss_origin: Vec<String>,
+    #[command(flatten)]
+    wss: WssFlags,
     /// The notary is a browser tab seat that reaches this prover through a relay (`pqtlsn relay`)
     /// at this `host:port` (its prover port): this prover dials it, so it needs no public address.
     /// Needs `--notary-relay-registration` and `--prover-key` (a key the relay's operator listed).
@@ -354,19 +355,18 @@ fn notarize_cmd(a: &NotarizeArgs, out: &Out) -> Result<(), String> {
         registration_out: a.registration_out.clone(),
         wait: Duration::from_secs(a.notary_wait.unwrap_or(NOTARY_WAIT)),
         secret_file: None,
-        wss: a.notary_wss.map(|bind| WssArgs {
-            bind,
-            fullchain: a.wss_cert.clone().expect("required by clap"),
-            privkey: a.wss_key.clone().expect("required by clap"),
-            origins: a.wss_origin.clone(),
-        }),
+        wss: None,
+        portmap: a.map_ports.then(pqtlsn_transport::portmap::Gateway::discover),
     });
+    let wss = a.wss.args(a.notary_wss, "--notary-wss")?;
+    let direct = direct.map(|d| DirectArgs { wss, ..d });
     let relay = a.notary_relay.clone().map(|at| pqtlsn_transport::relay::RelayDial {
         at,
         registration: a.notary_relay_registration.clone().expect("required by clap"),
         pairing: a.notary_relay_pairing.clone(),
         fragment_out: a.fragment_out.clone(),
         wait: Duration::from_secs(a.notary_wait.unwrap_or(NOTARY_WAIT)),
+        vouch: None,
     });
     if a.notary_wait.is_some() && direct.is_none() && relay.is_none() {
         return Err("--notary-wait is how long to wait for a browser seat: give --notary-webtransport or --notary-relay".into());
@@ -642,7 +642,27 @@ mod tests {
         assert!(p(&["--notary", "h:1", "--notary-relay", "h:2", "--notary-relay-registration", "r", "--prover-key", "k"]).is_err());
         assert!(p(&["--notary", "h:1", "--quorum", "2/3"]).is_err());
         assert!(p(&["--registration-out", "f"]).is_err(), "a WebTransport flag without --notary-webtransport");
-        assert!(p(&["--notary-webtransport", "0.0.0.0:1", "--notary-wss", "0.0.0.0:2"]).is_err(), "wss needs its certificate");
+        assert!(p(&["--notary-webtransport", "0.0.0.0:1", "--notary-wss", "0.0.0.0:2"]).is_err(), "wss needs its certificate or a proxy");
+        assert!(p(&["--notary-webtransport", "0.0.0.0:1", "--notary-wss", "127.0.0.1:2", "--wss-behind-proxy"]).is_err(), "a proxy needs its URL");
+        assert!(
+            p(&["--notary-webtransport", "0.0.0.0:1", "--notary-wss", "127.0.0.1:2", "--wss-behind-proxy", "--wss-url", "wss://p.example"]).is_ok()
+        );
+        assert!(p(&[
+            "--notary-webtransport",
+            "0.0.0.0:1",
+            "--notary-wss",
+            "127.0.0.1:2",
+            "--wss-behind-proxy",
+            "--wss-cert",
+            "c",
+            "--wss-key",
+            "k",
+            "--wss-url",
+            "wss://p.example"
+        ])
+        .is_err());
+        assert!(p(&["--notary-webtransport", "0.0.0.0:1", "--map-ports", "--notary-webtransport-public", "1.2.3.4:5"]).is_err());
+        assert!(p(&["--map-ports"]).is_err(), "nothing to map without --notary-webtransport");
         assert!(p(&["--prover-tail"]).is_err(), "needs --redact-body");
         assert!(p(&["--quorum", "1/1"]).is_err());
         assert!(p(&["--quorum", "2/3", "--roster", "r.json"]).is_ok());

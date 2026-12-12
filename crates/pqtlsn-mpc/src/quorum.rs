@@ -800,6 +800,10 @@ impl SessionParty {
                     return Err(MpcError::Protocol("the application's endorsement is longer than MAX_ENDORSEMENT"));
                 }
                 self.party.net.send(0, endorsement)?;
+                // What follows is a wait on the application: the computation's state and the
+                // daemon's place are not held through it.
+                self.endorsed();
+                let hold = self.hold.as_mut().ok_or(MpcError::Refused(crate::release::NOT_SERVED.why))?;
                 if let Err(e) = hold.committed(&stmt_bytes) {
                     self.superseded = e == MpcError::Refused(crate::release::OTHER_COMMITMENT);
                     return Err(e);

@@ -262,7 +262,8 @@ impl World {
         }
     }
 
-    /// `CreateRequest` for policy `r` about the server whose leaf key hashes to `spki`.
+    /// `CreateRequest` for policy `r` about the server whose leaf key hashes to `spki`; a pool
+    /// request's template buffer made and written first ([`Ix::template_upload`]).
     fn create(&mut self, r: &Request, spki: [u8; 32]) -> Result<Address, String> {
         let pool = r.mode == policy::Mode::Pool;
         let f = fixture(r);
@@ -278,19 +279,41 @@ impl World {
             shape: r.shape as u8,
             prover_pay: r.prover_pay as u8,
             check: r.check as u8,
+            engines: r.engines as u8,
             prover: [0; 32],
             spki_sha256: spki,
             server_name: support::HOST.as_bytes(),
             template: pqtlsn_tls::request::template_digest(&encoded),
-            template_bytes: if pool { &encoded } else { &[] },
             url: b"https://notary.test/v1/price?symbol=DREGG",
             query: &query,
         };
         let q = self.requester.insecure_clone();
+        let req = self.ix.pdas.request(&q.pubkey(), terms.nonce);
         let ix = self.ix.create_request(self.payer.pubkey(), q.pubkey(), self.requester_token, &[self.seat], &terms);
         let payer = self.payer.insecure_clone();
-        self.send("create_request", &[ix], &payer, &[&q])?;
-        Ok(self.ix.pdas.request(&q.pubkey(), terms.nonce))
+        if !pool {
+            self.send("create_request", &[ix], &payer, &[&q])?;
+            return Ok(req);
+        }
+        let rent = self.svm.minimum_balance_for_rent_exemption(rq::BUFFER_HEAD + encoded.len());
+        let kp = |k: &Keypair| soltx::Keypair::from_seed(&k.to_bytes()[..32].try_into().expect("a keypair's seed"));
+        let (p, r) = (kp(&payer), kp(&q));
+        let v1 = self.v1;
+        let fits = |ixs: &[soltx::Instruction]| {
+            if v1 {
+                soltx::v1(ixs, &[&p, &r], &[0; 32]).is_ok()
+            } else {
+                let mut all = soltx::compute_budget(soltx::CU_LIMIT, 0).to_vec();
+                all.extend_from_slice(ixs);
+                soltx::legacy(&all, &[&p, &r], &[0; 32]).is_ok()
+            }
+        };
+        let plan = self.ix.template_upload(payer.pubkey(), q.pubkey(), req, &encoded, rent, vec![], ix, fits)?;
+        let n = plan.len();
+        for (i, tx) in plan.iter().enumerate() {
+            self.send(if i + 1 == n { "create_request" } else { "write_template" }, tx, &payer, &[&q])?;
+        }
+        Ok(req)
     }
 
     /// The key that commits a request of policy `r`: the pool prover (any key may commit a pool
@@ -506,8 +529,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         journal: None,
         address: seat_address,
         owner,
-        min_seat_fee: 0,
-        min_seat_fee_checked: 0,
+        fees: pqtlsn_sol_wire::fees::Floors::NONE,
         release_key,
         prover_accounts: None,
         sessions: pqtlsn_sol_seat::chain::Sessions::default(),
@@ -684,8 +706,7 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
                 journal: None,
                 address: seat_address,
                 owner,
-                min_seat_fee: 0,
-                min_seat_fee_checked: 0,
+                fees: pqtlsn_sol_wire::fees::Floors::NONE,
                 release_key: Arc::new(JortsSeat::new(seat_jorts(), None).map_err(|e| e.to_string())?),
                 prover_accounts: None,
                 sessions: pqtlsn_sol_seat::chain::Sessions::default(),
@@ -713,7 +734,8 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
 /// The program's backstop for a session the table refuses for request `c.request`: the statement
 /// such a session would sign, for a real open request and under its context, is refused at
 /// `Commit` (a kind other than 2 by its length; `STATEMENT`, 3: a shape that could not have run;
-/// `POLICY`, 26), and the request stays open with no buffer. `None` when the statement cannot show the refusal
+/// `POLICY`, 26; `ENGINE`, 37: an engine the request does not allow), and the request stays open
+/// with no buffer. `None` when the statement cannot show the refusal
 /// (when the session was bound, a check the session did not run): those the hello alone refuses,
 /// as the table says.
 fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>, String> {
@@ -794,7 +816,9 @@ fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>,
         Ok(()) => Err("Commit took the statement of a session the table refuses".into()),
         Err(_) if !untouched => Err("Commit refused it and the request changed".into()),
         Err(e) if other_length && e.contains("InvalidInstructionData") => Ok(Some("and the program at Commit (its length)")),
-        Err(e) if !other_length && (e.contains("Custom(3)") || e.contains("Custom(26)")) => Ok(Some("and the program at Commit")),
+        Err(e) if !other_length && (e.contains("Custom(3)") || e.contains("Custom(26)") || e.contains("Custom(37)")) => {
+            Ok(Some("and the program at Commit"))
+        }
         Err(e) => Err(format!("Commit refused it for another reason than its statement or policy: {e}")),
     }
 }
@@ -823,7 +847,7 @@ fn apply(cfg: &mut Config, s: &table::Session) {
 
 fn name(c: &Combination) -> String {
     let (r, s, d) = (&c.request, &c.session, &c.deployment);
-    let r = format!("{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name());
+    let r = format!("{}/{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name(), r.engines.name());
     format!(
         "{r} | {} {} {} {} {} conn={} {} check={} bind={} | {} {} {}",
         s.engine.name(),
@@ -848,18 +872,20 @@ fn mine() -> Vec<Combination> {
 
 /// The core subset: every policy the table takes (the joint ones, each tail with
 /// and without the ask of the server where the policy's check allows it), under the asymmetric
-/// engine, the session running exactly the request's check and bound at its hello; the
+/// engine where the policy allows it and the authenticated one where it allows only that, the
+/// session running exactly the request's check and bound at its hello; the
 /// authenticated engine, the other groups and v1 transactions once
 /// each; a session that checks more than its request demands; and sessions bound by a message.
 fn core() -> Vec<Combination> {
-    use policy::{Engine, TxFormat};
+    use policy::{Engine, Engines, TxFormat};
     use table::{BindAt, Group};
     let all = mine();
     let base = |c: &&Combination| c.session.check == c.request.check && c.session.bind == BindAt::Hello;
+    let cheapest = |r: &Request| if r.engines == Engines::AuthenticatedOnly { Engine::Authenticated } else { Engine::Asymmetric };
     let mut out: Vec<Combination> = all
         .iter()
         .filter(base)
-        .filter(|c| c.session.engine == Engine::Asymmetric && c.session.group == Group::X25519MlKem768 && c.deployment.tx == TxFormat::Legacy)
+        .filter(|c| c.session.engine == cheapest(&c.request) && c.session.group == Group::X25519MlKem768 && c.deployment.tx == TxFormat::Legacy)
         .copied()
         .collect();
     let pick = |f: &dyn Fn(&Combination) -> bool| all.iter().filter(base).find(|c| f(c)).copied();
@@ -895,7 +921,7 @@ fn core() -> Vec<Combination> {
     ] {
         let bound_late = pick_any(&all, &|c| {
             let r = c.request;
-            (r.mode, r.shape, r.check) == (policy::Mode::SelfProving, shape, check)
+            (r.mode, r.shape, r.check, r.engines) == (policy::Mode::SelfProving, shape, check, Engines::Any)
                 && (c.session.bind, c.session.engine, c.session.check) == (BindAt::Message, engine, check)
                 && c.session.group == Group::X25519MlKem768
                 && c.deployment.tx == TxFormat::Legacy

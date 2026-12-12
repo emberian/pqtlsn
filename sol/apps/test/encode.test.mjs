@@ -156,6 +156,13 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   assert.deepEqual(asJson(await eix.close(X.party_b, bet, aToken[0], X.party_a)), X.close);
 });
 
+test("the escrow page's default fees are the Rust client's, by the stock floors", () => {
+  assert.ok(F.pool.default_fees.length > 0);
+  for (const [n, checked, seat, prover] of F.pool.default_fees) {
+    assert.deepEqual(es.defaultFees(L, n, checked), { seat: BigInt(seat), prover: BigInt(prover) }, `${n} B, checked ${checked}`);
+  }
+});
+
 test("a pool request asking a bet's question, and a placeholder seat, are the Rust client's", async () => {
   const X = F.pool;
   const reqTok = (await pda([b58decode(X.requester), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
@@ -164,8 +171,29 @@ test("a pool request asking a bet's question, and a placeholder seat, are the Ru
   const ctx = { L, pda, program: X.program, mint: b58decode(F.mint), builderToken: b58decode(X.builder_token) };
   const seats = X.seats.map(b58decode);
   assert.ok(seats.length > 1, "the fixture lists several seats");
-  const { ix, request, escrow } = await es.poolRequestIx(ctx, b58decode(X.requester), reqTok, seats, c);
+  const { ix, request, escrow, template } = await es.poolRequestIx(ctx, b58decode(X.requester), reqTok, seats, c);
   assert.deepEqual(asJson(ix), X.create_request);
+  // Its template's upload first, the request last: one transaction when it all fits, and the
+  // CreateRequest alone after the writes when it does not.
+  const tb = unhex(X.template_bytes);
+  assert.equal(hex(tb), hex(c.templateBytes), "the fixture's template is the one the request names");
+  const up = es.poolRequestTxs(ctx, b58decode(X.requester), request, tb, BigInt(X.template_rent), [], ix, () => true);
+  assert.equal(b58encode(up.buffer), b58encode(template), "the template buffer CreateRequest takes is the one written");
+  assert.equal(b58encode(template), X.template_buffer);
+  assert.equal(es.DEADLINE_SLOTS, BigInt(X.deadline_slots), "the escrow page's pool request gets the client's default deadline");
+  assert.deepEqual(up.txs.map((t) => t.map(asJson)), [[...X.create_template, X.write_template, X.create_request]]);
+  const tight = es.poolRequestTxs(ctx, b58decode(X.requester), request, tb, BigInt(X.template_rent), [], ix, (ixs) => !ixs.includes(ix) && ixs.length <= 3);
+  assert.deepEqual(tight.txs.map((t) => t.map(asJson)), [[...X.create_template, X.write_template], [X.create_request]]);
+  // A longer template is written in as many pieces as the transactions carry, tiling it.
+  const long = new Uint8Array(2500).map((_, i) => i & 255);
+  const parts = es.poolRequestTxs(ctx, b58decode(X.requester), request, long, 1n, [], ix, (ixs) => ixs.reduce((n, x) => n + x.data.length, 0) <= 1000).txs;
+  const writes = parts.flat().filter((x) => x.data[0] === L.tags.WRITE);
+  assert.deepEqual(writes.map((x) => codec.uint(x.data, 1, 4)), writes.reduce((o, x, i) => [...o, i ? o[i - 1] + writes[i - 1].data.length - 5 : 0], []), "each write starts where the last ended");
+  assert.equal(writes.reduce((n, x) => n + x.data.length - 5, 0), long.length);
+  assert.equal(hex(codec.cat(...writes.map((x) => x.data.subarray(5)))), hex(long));
+  assert.ok(parts.at(-1).includes(ix), "CreateRequest last");
+  assert.deepEqual(asJson(es.closeTemplateIx(ctx, b58decode(X.requester), request, template)), X.close_template);
+  assert.deepEqual(asJson(await es.reopenIx(ctx, request, b58decode(F.pool.finish.prover_token))), X.reopen);
   await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, [], c), /1 to \d+ seats/, "a request lists a seat");
   await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, [seats[0], seats[0]], c), /no two the same/);
   await assert.rejects(es.poolRequestIx(ctx, b58decode(X.requester), reqTok, Array(L.request_consts.MAX_SEATS + 1).fill(0).map((_, i) => new Uint8Array(32).fill(i + 1)), c), /1 to \d+ seats/);
@@ -230,7 +258,10 @@ test("the escrow page's Settle and close of a request are the Rust client's", as
   const req = b58decode(X.request);
   const reqTok = (await pda([b58decode(X.requester), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
   assert.deepEqual(asJson(await es.settleIx(ctx, req, b58decode(X.seat), b58decode(Y.prover_token), reqTok, b58decode(Y.owner_token), b58decode(Y.builder_token))), Y.settle);
-  const head = { BUFFER_LEN: 5, BUFFER: b58decode(Y.buffer), SUBMITTER: b58decode(Y.submitter), REQUESTER: b58decode(X.requester), PAYER: b58decode(Y.payer) };
+  // The fixture's settled request is a pool request (MODE 0): its CloseRequest takes its template buffer.
+  const head = { BUFFER_LEN: 5, BUFFER: b58decode(Y.buffer), SUBMITTER: b58decode(Y.submitter), REQUESTER: b58decode(X.requester), PAYER: b58decode(Y.payer), MODE: L.modes.POOL };
   assert.deepEqual((await es.closeSettledIxs(ctx, b58decode(X.requester), req, head, reqTok)).map(asJson), Y.close_by_requester);
   assert.deepEqual((await es.closeSettledIxs(ctx, b58decode(Y.stranger), req, head, reqTok)).map(asJson), Y.close_by_stranger);
+  const self = (await es.closeSettledIxs(ctx, b58decode(X.requester), req, { ...head, MODE: L.modes.SELF }, reqTok)).map(asJson);
+  assert.deepEqual(self.at(-1).keys, Y.close_by_requester.at(-1).keys.slice(0, -1), "a self request has no template buffer to close");
 });

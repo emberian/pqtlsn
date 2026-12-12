@@ -34,12 +34,19 @@ pub struct Args {
     /// The image's description (`/etc/pqtlsn-sol/image.toml`), with `--identity`.
     #[arg(long, value_name = "IMAGE_TOML", requires = "identity")]
     pub image: Option<PathBuf>,
+    /// A relay beside this seat (`pqtlsn-sol relay`): it carries tab seats' sessions, but not for
+    /// a request that also lists this seat (cutting the tab's link would send the prover here).
+    #[command(flatten)]
+    pub relay: crate::cli::relay::RelayFlags,
 }
 
 pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     let ctx = Ctx::load(g)?;
     let s = ctx.profile.seats.get(&a.name).cloned().ok_or_else(|| missing(&ctx, &a.name))?;
     if s.attested.is_some() {
+        if a.relay.relay.is_some() {
+            return Err(format!("seats.{}: an attested seat runs in a seat image, which starts no relay; run `pqtlsn-sol relay` beside it", a.name));
+        }
         let (Some(id), Some(image)) = (a.identity, a.image) else {
             return Err(format!(
                 "seats.{}: an attested seat runs in a seat image, as an identity `seat supervise` starts (`--identity <profile>/<index> --image <image.toml>`)",
@@ -53,6 +60,9 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     }
     let ctx = Arc::new(ctx);
     let name = a.name;
+    if a.relay.relay.is_some() && s.serve.is_none() {
+        return Err(format!("seats.{name} has no serve table: no seat runs here for a relay to stand beside"));
+    }
     let serve = s.serve.clone().ok_or_else(|| format!("seats.{name} has no serve table: it is in this profile's address book, not run here"))?;
     let (seat, _) = ctx.seat(&name)?;
     let payer = Arc::new(ctx.keypair()?);
@@ -100,8 +110,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         journal: Some(journal),
         owner,
         address: seat,
-        min_seat_fee: s.min_fee,
-        min_seat_fee_checked: s.min_fee_checked,
+        fees: s.floors(),
         sessions: pqtlsn_sol_seat::chain::Sessions::default(),
         release_key,
         prover_accounts: prover_accounts(&name, &s)?,
@@ -119,6 +128,7 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         let (ctx, payer) = (ctx.clone(), payer.clone());
         Box::new(move |log: daemon::Log| crate::seat_host::settle_loop(&ctx, &seat, &payer, &log)) as Work
     };
+    let _relay = crate::cli::relay::beside(&ctx, &a.relay, crate::relay::Conflicts { seats: vec![seat], prover: None }, out)?;
     let hooks = Hooks {
         identity: Some(identity),
         deferred: Some(Arc::new(deferred)),
@@ -228,13 +238,13 @@ fn run_attested(g: &Global, ctx: Ctx, name: &str, id: &image::Identity, image_fi
     let plan = attested_seat::Plan::of(&ctx.profile, name, None)?;
     let pool = Arc::new(image::Pool::open(Path::new(image::POOL_DIR), &image)?);
     let log = log_of(&plan.serve)?;
-    let (serve, min_fee, min_fee_checked, prover_accounts) = (plan.serve.clone(), plan.min_fee, plan.min_fee_checked, plan.prover_accounts.clone());
+    let (serve, fees, prover_accounts) = (plan.serve.clone(), plan.fees, plan.prover_accounts.clone());
     let mut seat = attested_seat::Seat::boot(plan, &ctx.profile, &log, id, &image.profiles())?;
     // From here every read and send is the seat's own view: the host's key in place, the pinned
     // roots. The profile file is not written.
     ctx.profile.rpc.clone_from(&seat.rpc);
     ctx.chain = seat.chain.clone();
-    let deferred = seat.chain_seat(POLL, min_fee, min_fee_checked, prover_accounts);
+    let deferred = seat.chain_seat(POLL, fees, prover_accounts);
     let clock = seat.clock.clone();
     let ctx = Arc::new(ctx);
     let (address, payer) = (seat.seat, seat.payer.clone());

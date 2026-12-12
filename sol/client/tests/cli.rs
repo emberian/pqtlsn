@@ -66,3 +66,36 @@ fn zero_rounds_is_a_usage_error() {
         assert!(err.contains("--rounds"), "{keeper:?}: {err}");
     }
 }
+
+/// A pool request's template is one request record at most (`MAX_TEMPLATE`, its template buffer's
+/// bound): a larger one is refused before the chain is read or anything is signed.
+#[test]
+fn a_pool_template_over_one_request_record_is_refused_before_the_chain() {
+    let p = profile("big");
+    let body = p.with_file_name("body.json");
+    std::fs::write(&body, vec![b'x'; 17_000]).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_pqtlsn-sol"))
+        .arg("--yes")
+        .arg("--profiles")
+        .arg(&p)
+        .args([
+            "request",
+            "create",
+            "https://example.com/x",
+            "--pointer",
+            "/a",
+            "--type",
+            "number",
+            "--pool",
+            "--seat",
+            "11111111111111111111111111111111",
+        ])
+        .arg("--data")
+        .arg(&body)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert!(err.contains("over the 16391 B of one request record"), "{err}");
+}

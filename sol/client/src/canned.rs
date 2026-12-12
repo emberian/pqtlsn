@@ -164,14 +164,15 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
 
 impl Session {
     /// What the serving `seat` signs for this session of instance `instance` of `request` (its
-    /// `CREATED_SLOT`) before the commitment, bounded by `commit_by`: the statement's digest, the
-    /// records' `R` and the lock of [`Session::token`].
+    /// `CREATED_SLOT`) at its attempt `attempt` (its `ATTEMPT`) before the commitment, bounded by
+    /// `commit_by`: the statement's digest, the records' `R` and the lock of [`Session::token`].
     #[must_use]
     pub fn endorsement(
         &self,
         program_id: [u8; 32],
         request: [u8; 32],
         instance: u64,
+        attempt: u32,
         seat: [u8; 32],
         commit_by: u64,
     ) -> pqtlsn_sol_wire::release::Endorsement {
@@ -179,6 +180,7 @@ impl Session {
             program_id,
             request,
             instance,
+            attempt,
             seat,
             statement_digest: self.statement_digest(),
             resp_commit: self.resp_commit,
