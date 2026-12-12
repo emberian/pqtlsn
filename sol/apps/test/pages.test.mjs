@@ -318,7 +318,7 @@ test("escrow: a mainnet link naming an escrow program and a mint reads and offer
   try {
     const { page, calls } = await open(browser, "", null, { live: false });
     await page.goto(`${base}/sol/escrow/?cluster=mainnet&rpc=${encodeURIComponent(RPC)}&escrow=${ATTACKER}&mint=${ATTACKER}&sol=${ATTACKER}#payment=${ATTACKER_SEAT}`);
-    await page.locator("#status", { hasText: "No escrow program" }).waitFor({ timeout: 30000 });
+    await page.locator("#status", { hasText: "No payments program or endpoint on this cluster." }).waitFor({ timeout: 30000 });
     assert.match(await text(page, "#cluster-notice"), /This link tried to set sol=, escrow=, mint=: ignored/);
     assert.equal(await page.locator("#actions button").count(), 0);
     assert.deepEqual(calls, {});
@@ -339,7 +339,7 @@ test("escrow: a devnet link naming another escrow program shows the attacker's p
     const { page, errors, calls } = await open(browser, "", null, { live: false, missing: lies });
     await page.goto(`${base}/sol/escrow/?cluster=devnet&escrow=${ATTACKER}&mint=${ATTACKER}#payment=${ATTACKER_SEAT}`);
     await page.locator("#view h2", { hasText: "No such payment" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}; status: ${await text(page, "#status")}; calls ${JSON.stringify(calls)}; ${errors.join(" | ")}`); });
-    assert.match(await text(page, "#view"), /is not a payment of the escrow program FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd on devnet/);
+    assert.match(await text(page, "#view"), /is not a payment of program FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd on devnet\./);
     assert.equal(await page.locator("#actions button").count(), 0);
   } finally { await browser.close(); }
 });
@@ -619,7 +619,7 @@ test("escrow: Settle pays the payee on a release and the payer on a refund, then
     assert.equal(settle.accounts[3], await ataOf(A.address), "a refund pays the payer's account");
     // Neither yet: no Settle, and what settles it said.
     await show(waiting);
-    assert.match(await text(page, "#view"), /released as soon as one reading through the payer's own seat, or 1 neutral seat' readings meet the condition; refunded after/);
+    assert.match(await text(page, "#view"), /released when one reading through the payer's seat or readings from 1 neutral seat meet the condition\. Refunded after \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC \(the deadline \+ 600 s to submit\) if none does\./);
     assert.equal(await page.locator("#actions button", { hasText: "Settle" }).count(), 0);
     assert.deepEqual(errors, []);
     // The payer's Release pays the payee; the payee's Refund pays the payer.

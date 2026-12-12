@@ -1,0 +1,60 @@
+# The devnet soak, read-only, for `pqtlsn-sol status` (docs/OPERATING.md). No keypair: it signs nothing.
+# Run: pqtlsn-sol --profiles sol/ops/devnet-soak.toml status
+# The ids are the deployment of 2026-12-12 21:01 UTC (sol/DEVNET.md); a redeploy changes them.
+default = "devnet"
+
+[devnet]
+cluster = "devnet"
+rpc = ["https://api.devnet.solana.com"]
+genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+commitment = "confirmed"
+mint = "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB"
+builder = "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"
+
+[devnet.programs]
+base = "aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS"
+
+[devnet.seats.bb2]
+account = "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY"
+tcp = "2.31.77.40:47910"
+
+[devnet.seats.persvati]
+account = "CSaxBwJ4TQWAuqUk4fZ4PgUGCoTTdmNcdtzr8Uw9RNND"
+tcp = "192.168.50.120:47920"
+
+[devnet.status]
+# The TDX seat's owner: every seat it registers, at each boot and each new key.
+owners = ["5Kiu1Zv6KgLQ1jJn6cvAb292h23tz2WX3GZ4VyX67K8B"]
+# The TDX seat's platform (c4-standard-2): its collateral is checked even while no seat of the owner is up.
+fmspc = ["20a06d080000"]
+
+[[devnet.status.wallet]]
+name = "bb2 seat owner"
+address = "4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo"
+min_sol = 0.05
+
+[[devnet.status.wallet]]
+name = "persvati seat owner"
+address = "CKtGjWedZHfF2wbHYjog1eWTbWQsMwFqawmZqdnm4yRu"
+min_sol = 0.05
+
+[[devnet.status.wallet]]
+name = "pool prover"
+address = "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn"
+min_sol = 0.05
+min_dregg = 400
+
+[[devnet.status.wallet]]
+name = "keeper"
+address = "8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU"
+min_sol = 0.05
+
+[[devnet.status.wallet]]
+name = "TDX seat owner"
+address = "5Kiu1Zv6KgLQ1jJn6cvAb292h23tz2WX3GZ4VyX67K8B"
+min_sol = 0.05
+
+[[devnet.status.wallet]]
+name = "TDX seat fee payer"
+address = "FJiPwk7h7W2jvucjHaGQXg69Gus3N7G6yZeCPohJAja9"
+min_sol = 0.1

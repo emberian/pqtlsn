@@ -250,6 +250,12 @@ impl Seat {
             ],
         }
     }
+
+    /// [`one_suite_floors`] of this entry against [`Floors::SEAT`].
+    #[must_use]
+    pub fn one_suite_floors(&self) -> Vec<(&'static str, &'static str)> {
+        one_suite_floors(&self.floors(), &Floors::SEAT)
+    }
 }
 
 const fn seat_base() -> u64 {
@@ -661,6 +667,49 @@ impl Prover {
             ],
         }
     }
+
+    /// [`one_suite_floors`] of this section against [`Floors::PROVER`].
+    #[must_use]
+    pub fn one_suite_floors(&self) -> Vec<(&'static str, &'static str)> {
+        one_suite_floors(&self.floors(), &Floors::PROVER)
+    }
+}
+
+/// The suite-dependent floor keys: each TLS_CHACHA20_POLY1305_SHA256 key (unsuffixed, so it reads
+/// as if it held for every suite) and its TLS_AES_128_GCM_SHA256 twin.
+pub const SUITE_FLOOR_KEYS: [(&str, &str); 3] = [
+    ("min_fee_checked", "min_fee_checked_aes128"),
+    ("min_fee_per_response_record", "min_fee_per_response_record_aes128"),
+    ("min_fee_per_response_kb", "min_fee_per_response_kb_aes128"),
+];
+
+/// The pairs of [`SUITE_FLOOR_KEYS`] whose unsuffixed key `floors` moves off `stock` while its
+/// `_aes128` twin stays at `stock`: a request declaring AES-128-GCM is then priced at the stock
+/// floor, not the one the operator wrote.
+#[must_use]
+pub fn one_suite_floors(floors: &Floors, stock: &Floors) -> Vec<(&'static str, &'static str)> {
+    let [(fc, sc), (fa, sa)] = [(floors.by_suite[0], stock.by_suite[0]), (floors.by_suite[1], stock.by_suite[1])];
+    let pairs = [
+        (fc.checked != sc.checked, fa.checked == sa.checked),
+        (fc.per_response_record != sc.per_response_record, fa.per_response_record == sa.per_response_record),
+        (fc.per_response_kb != sc.per_response_kb, fa.per_response_kb == sa.per_response_kb),
+    ];
+    SUITE_FLOOR_KEYS.iter().zip(pairs).filter(|(_, (moved, kept))| *moved && *kept).map(|(k, _)| *k).collect()
+}
+
+/// What the keys [`one_suite_floors`] found mean, in one line, or `None`.
+#[must_use]
+pub fn one_suite_floors_line(pairs: &[(&str, &str)]) -> Option<String> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let set: Vec<&str> = pairs.iter().map(|(c, _)| *c).collect();
+    let stock: Vec<&str> = pairs.iter().map(|(_, a)| *a).collect();
+    Some(format!(
+        "{} set, {} at the stock floor: requests declaring AES-128-GCM are priced at the stock floor; set the _aes128 key(s) too",
+        set.join(", "),
+        stock.join(", ")
+    ))
 }
 
 /// `[<profile>.prover.direct]`: the endpoint a seat in a browser tab dials (WebTransport on a UDP
@@ -949,6 +998,35 @@ mine = "FB5y"
         let text = toml::to_string_pretty(&p).unwrap();
         assert_eq!(toml::from_str::<Profiles>(&text).unwrap().profiles["local"].seats["mine"].floors(), Floors::NONE, "{text}");
         assert!(!toml::to_string_pretty(&Profiles::parse(ONE).unwrap()).unwrap().contains("min_fee"), "stock floors are not written");
+    }
+
+    /// A floor written for ChaCha20-Poly1305 alone (its unsuffixed key) with the AES-128-GCM twin
+    /// left at stock is named; both written, either at stock, or only the twin written, is not.
+    #[test]
+    fn a_floor_written_for_one_suite_is_named() {
+        let seat = |extra: &str| {
+            Profiles::parse(&ONE.replacen("tcp = \"127.0.0.1:47910\"", &format!("tcp = \"127.0.0.1:47910\"\n{extra}"), 1)).unwrap().profiles["local"]
+                .seats["mine"]
+                .clone()
+        };
+        assert_eq!(seat("").one_suite_floors(), []);
+        assert_eq!(seat("min_fee_checked = 0").one_suite_floors(), [("min_fee_checked", "min_fee_checked_aes128")]);
+        assert_eq!(
+            seat("min_fee_checked = 0\nmin_fee_per_response_kb = 9").one_suite_floors(),
+            [("min_fee_checked", "min_fee_checked_aes128"), ("min_fee_per_response_kb", "min_fee_per_response_kb_aes128")]
+        );
+        assert_eq!(seat("min_fee_checked = 0\nmin_fee_checked_aes128 = 0").one_suite_floors(), []);
+        assert_eq!(seat("min_fee_checked_aes128 = 0").one_suite_floors(), []);
+        assert_eq!(seat(&format!("min_fee_per_response_record = {}", Floors::SEAT.by_suite[0].per_response_record)).one_suite_floors(), []);
+        let prover = |t: &str| toml::from_str::<Prover>(t).unwrap();
+        assert_eq!(
+            prover("min_fee_per_response_record = 1").one_suite_floors(),
+            [("min_fee_per_response_record", "min_fee_per_response_record_aes128")]
+        );
+        assert_eq!(prover("min_fee_per_response_record = 1\nmin_fee_per_response_record_aes128 = 1").one_suite_floors(), []);
+        let line = one_suite_floors_line(&seat("min_fee_checked = 0").one_suite_floors()).unwrap();
+        assert!(line.contains("min_fee_checked set") && line.contains("min_fee_checked_aes128 at the stock floor"), "{line}");
+        assert_eq!(one_suite_floors_line(&[]), None);
     }
 
     /// A relayed seat's entry opens no port on the router unless it says `relay_map_ports = true`:

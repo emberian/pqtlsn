@@ -132,10 +132,13 @@ struct World {
 }
 
 /// A 15 kB answer of the same price ([`PRICE`] at `/data/price`), in one record (the stand-in
-/// server's largest): more than the 14,144 bytes the seat's release opens with it, so a requester
-/// or prover opens the rest.
+/// server's largest), the price after the padding: every byte up to it is parsed, more than the
+/// 14,144 bytes the seat's release opens with it, so a requester or prover opens the rest. (With
+/// the price first the query would hold its value at once and the program's early exit,
+/// `sol/program/src/open.rs`, would only authenticate the padding: the release's `Open` would
+/// conclude the whole answer.)
 fn big_response() -> Vec<u8> {
-    let body = format!("{{\"data\":{{\"price\":12345,\"pad\":\"{}\"}}}}", "x".repeat(14_800));
+    let body = format!("{{\"data\":{{\"pad\":\"{}\",\"price\":12345}}}}", "x".repeat(14_800));
     let head = format!(
         "HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -1506,8 +1509,8 @@ fn a_keepers_track_and_record_ride_in_the_requests_own_transactions() {
     assert_eq!(pqtlsn_registry_sentry::History::read(&w.v.data(&art).unwrap()).unwrap().count, 0, "nothing recorded");
 }
 
-/// Item 7 of the waste audit: the last `Open` of a large answer carries its finish. A 15 kB answer is
-/// more than the seat's release opens with it. Asked by a requester that is its own prover
+/// Item 7 of the waste audit: the last `Open` of a large answer carries its finish. The large
+/// answer ([`big_response`]) is more than the seat's release opens with it. Asked by a requester that is its own prover
 /// (`pqtlsn-sol ask`, `answer::answer_and_finish`), its rest is opened by one transaction that also
 /// settles it and closes the buffer and the request; answered by a pool prover
 /// (`answer::attempt` with `Finish::Prover`), by one that also settles it and closes the prover's
@@ -1568,9 +1571,10 @@ fn the_last_open_of_a_large_answer_carries_its_finish() {
 }
 
 /// docs/DESIGN.md §4 ("An unopened release pays nobody"), the stock seat's half: a prover that never
-/// opens (its `Open`s never reach the cluster) leaves a 15 kB answer RELEASED once the seat's release
-/// carried the first `Open`. The seat's settler round (`seat_host::settle_round`, what `seat run`
-/// runs every minute) leaves it alone on the first round it sees it (the prover's turn) and, with a
+/// opens (its `Open`s never reach the cluster) leaves a 15 kB answer ([`big_response`]) RELEASED
+/// once the seat's release carried the first `Open`. The seat's settler round
+/// (`seat_host::settle_round`, what `seat run` runs every minute) leaves it alone on the first
+/// round it sees it (the prover's turn) and, with a
 /// budget below what the rest costs, on the second too, sending nothing; with the stock budget it
 /// opens it to its conclusion in its own transactions, and settles it once concluded: the prover is
 /// paid its fee, the seat its own.

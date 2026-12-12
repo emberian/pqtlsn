@@ -1184,6 +1184,7 @@ pub fn gather(ctx: &Ctx, w: &Watch, o: &Opts) -> Report {
                 daemons: vec![],
                 findings,
             };
+            r.findings.extend(profile_findings(&ctx.profile));
             local(w, &mut r);
             return r;
         }
@@ -1201,8 +1202,20 @@ pub fn gather(ctx: &Ctx, w: &Watch, o: &Opts) -> Report {
     if let Err(e) = chain_part(ctx, w, o, &mut report) {
         report.findings.push(fail("chain_unread", ctx.profile.rpc.join(" "), e));
     }
+    report.findings.extend(profile_findings(&ctx.profile));
     local(w, &mut report);
     report
+}
+
+/// The profile's own findings: a seat entry or prover section that writes a fee floor for
+/// ChaCha20-Poly1305 alone (`crate::profile::one_suite_floors`), which leaves requests declaring
+/// AES-128-GCM at the stock floor.
+#[must_use]
+pub fn profile_findings(p: &crate::profile::Profile) -> Vec<Finding> {
+    use crate::profile::one_suite_floors_line;
+    let seats = p.seats.iter().filter_map(|(n, s)| one_suite_floors_line(&s.one_suite_floors()).map(|l| (format!("seats.{n}"), l)));
+    let prover = p.prover.as_ref().and_then(|x| one_suite_floors_line(&x.one_suite_floors())).map(|l| ("prover".to_string(), l));
+    seats.chain(prover).map(|(subject, line)| warn("floors_one_suite", format!("profile {subject}"), line)).collect()
 }
 
 fn pcs_now() -> i64 {

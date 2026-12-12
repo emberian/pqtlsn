@@ -590,9 +590,20 @@ mod tests {
                 e
             };
             assert!(with_image(&format!("{image_text}\n[[deployment]]\nprofile = \"nowhere\"\n")).contains("no such profile"));
-            let crowded = image_text.replacen("identities = 1", "identities = 2", 1);
-            if crowded != image_text && image.deployments.len() > 1 {
-                assert!(with_image(&crowded).contains("both listen on port"), "{}", d.display());
+            if let Some(second) = image.deployments.get(1) {
+                // The second deployment's seat moved to the port just past the first's identities
+                // (the tree's images keep them further apart): passed as it is, refused once the
+                // image runs one identity more of the first.
+                let mut p = Profiles::load(&file).unwrap();
+                let listen = p.profiles.get(&first).unwrap().seats.get(SEAT).unwrap().serve.as_ref().unwrap().listen.clone();
+                let beside = image::listen_of(&listen, image.deployments[0].identities).unwrap();
+                p.profiles.get_mut(&second.profile).unwrap().seats.get_mut(SEAT).unwrap().serve.as_mut().unwrap().listen = beside;
+                p.save(&file).unwrap();
+                checked(&g).unwrap_or_else(|e| panic!("{}, ports adjacent: {e}", d.display()));
+                let mut crowded = image.clone();
+                crowded.deployments[0].identities += 1;
+                assert!(with_image(&toml::to_string(&crowded).unwrap()).contains("both listen on port"), "{}", d.display());
+                std::fs::write(&file, &text).unwrap();
             }
             // A key mistyped in either file is refused when it is read, never taken as a default.
             std::fs::write(&file, text.replace("puzzle_bits = 18", "puzzle_bits = \"eighteen\"")).unwrap();
@@ -603,7 +614,7 @@ mod tests {
             assert!(with_image(&image_text.replace("identities", "identites")).contains("identites"));
         }
         seen.sort();
-        assert_eq!(seen, ["devnet", "devnet-public"], "the deployments with a program");
+        assert_eq!(seen, ["devnet", "devnet-mainnet", "devnet-public"], "the deployments with a program");
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 

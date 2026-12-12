@@ -604,3 +604,30 @@ fn on_change_runs_the_command_with_the_json() {
     assert_eq!(json["exit"], 1);
     assert!(cli::status::notify("exit 3", &r, None).unwrap_err().contains("exited"));
 }
+
+/// A seat entry or prover section that writes a fee floor for ChaCha20-Poly1305 alone (the
+/// unsuffixed key) and leaves its AES-128-GCM twin at stock: a warning naming both keys; writing
+/// the twin too clears it.
+#[test]
+fn a_floor_written_for_one_suite_warns() {
+    let t = t("floors");
+    let s = unique();
+    t.set(s, seat(&unique(), SLOT + 400_000_000, 10, 0));
+    t.ctx(&Watch::default(), &[("one", s, None)]);
+    let path = t.dir.join("profiles.toml");
+    let base = std::fs::read_to_string(&path).unwrap();
+    let with = |seat_keys: &str, prover: &str| {
+        let text = base.replacen(&format!("account = \"{}\"", base58(&s)), &format!("account = \"{}\"\n{seat_keys}", base58(&s)), 1);
+        std::fs::write(&path, format!("{text}\n[p.prover]\n{prover}\n")).unwrap();
+        t.look_unprobed(&Ctx::load(&t.global()).unwrap())
+    };
+    let r = with("min_fee_checked = 0", "min_fee_per_response_kb = 1");
+    let found: Vec<(&str, &str)> =
+        r.findings.iter().filter(|f| f.code == "floors_one_suite").map(|f| (f.subject.as_str(), f.detail.as_str())).collect();
+    assert_eq!(found.len(), 2, "{:#?}", r.findings);
+    assert!(found[0].0 == "profile seats.one" && found[0].1.contains("min_fee_checked set, min_fee_checked_aes128 at the stock floor"), "{found:?}");
+    assert!(found[1].0 == "profile prover" && found[1].1.contains("min_fee_per_response_kb_aes128"), "{found:?}");
+    assert_eq!(r.verdict(), Level::Warn, "{:#?}", r.findings);
+    let r = with("min_fee_checked = 0\nmin_fee_checked_aes128 = 0", "min_fee_per_response_kb = 1\nmin_fee_per_response_kb_aes128 = 1");
+    assert_eq!(r.verdict(), Level::Ok, "{:#?}", r.findings);
+}

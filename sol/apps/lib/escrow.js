@@ -556,7 +556,7 @@ export function topicId(S, b, baseProgram) {
  *  program takes is asked exactly; one that is query 1 or later of a request is not), or null when
  *  they can. */
 export function acceptRefusal(L, b) {
-  if (b.queryIndex !== 0) return `the question is query ${b.queryIndex} of a request, and this page's provers make one-query requests: none could answer it`;
+  if (b.queryIndex !== 0) return `the question is query ${b.queryIndex} of a request; this page's provers make one-query requests`;
   if (!readQuery(L, b.query)) return "its query is not one this page can read";
   return null;
 }
@@ -569,12 +569,12 @@ export function bridgeRefusal(L, b) {
   if (nativeQuery(L, b.query)) return null;
   const r = readQuery(L, b.query);
   if (!r) return "its query is not one this page can read";
-  if (r.range) return "its question is a byte range of the body, which the bridge does not ask";
+  if (r.range) return "it asks a byte range of the body; the bridge asks JSON pointers";
   const why = [];
-  if (r.segs.some((s) => "key" in s && (s.text == null || s.text.includes("/") || /^\+?[0-9]+$/.test(s.text)))) why.push("a key holding '/' or only digits, which no pointer text names apart from other segments");
+  if (r.segs.some((s) => "key" in s && (s.text == null || s.text.includes("/") || /^\+?[0-9]+$/.test(s.text)))) why.push("a key holding '/' or only digits, which no pointer text names");
   if (r.contentType !== "application/json") why.push(`the content type ${JSON.stringify(r.contentType)}`);
   if (r.maxBody !== 65536) why.push(`a body limit of ${r.maxBody} bytes`);
   if (!r.requireDate) why.push("no server Date required");
   if (!["number", "string", "bool"].includes(r.type)) why.push(`a ${r.type} value`);
-  return `the bridge asks a JSON pointer with the CLI's defaults, and this query has ${why.join("; ") || "bytes no pointer gives"}`;
+  return `the bridge asks JSON pointers with the CLI's defaults; this query has ${why.join("; ") || "bytes no pointer gives"}`;
 }

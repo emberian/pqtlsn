@@ -16,8 +16,7 @@ set -euo pipefail
 REPO_URL=https://github.com/emberian/pqtlsn
 REPO=${PQTLSN_REPO:-$REPO_URL}
 # Agave 4.0.2's image: cargo-build-sbf 4.0.0, platform-tools v1.53 (rustc 1.89.0), as sol/DEPLOY.md builds.
-# solana-verify picks it from `[workspace.metadata.cli] solana` in sol/Cargo.toml; a commit without that
-# table gets it by digest (--base-image), and then the on-chain record names the digest.
+# solana-verify picks it from `[workspace.metadata.cli] solana` in sol/Cargo.toml; the digest is for the chown.
 SOLANA_VERSION=4.0.2
 IMAGE=solanafoundation/solana-verifiable-build@sha256:1c2a8ddf40e4b59dae120826224b0ed3a84cb1a348e52febf34210c3c6dee0ea
 MAINNET_BASE=8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP
@@ -45,34 +44,22 @@ git clone --quiet "$REPO" "$M"
 git -C "$M" checkout --quiet --detach "$C"
 C=$(git -C "$M" rev-parse HEAD)
 
-# The build image: by the commit's workspace metadata, or by digest.
-image_args=()
-if grep -q '^\[workspace\.metadata\.cli\]' "$M/sol/Cargo.toml"; then
-  v=$(sed -n '/^\[workspace\.metadata\.cli\]/,/^\[/s/^solana *= *"\(.*\)"/\1/p' "$M/sol/Cargo.toml")
-  [ "$v" = "$SOLANA_VERSION" ] || { echo "sol/Cargo.toml names Solana $v; this script pins $SOLANA_VERSION" >&2; exit 1; }
-else
-  image_args=(--base-image "$IMAGE")
-fi
-
-# The applications read the base program fixed at build (sol/wire/src/deployment.rs): the cluster table's
-# first deployed program, or SOL_PQTLSN_BASE_PROGRAM. A commit whose table names mainnet's program builds
-# them for mainnet by default; any other commit is given the variable through cargo's --config, which
-# solana-verify passes on and records with the build's arguments.
-app_args=()
-if ! sed -n '/^pub const MAINNET: Cluster/,/^};/p' "$M/sol/wire/src/cluster.rs" | grep -q "program: Some(\"$MAINNET_BASE\")"; then
-  app_args=(--config "env.SOL_PQTLSN_BASE_PROGRAM=\"$MAINNET_BASE\"")
-fi
+# The image, by the commit's workspace metadata.
+v=$(sed -n '/^\[workspace\.metadata\.cli\]/,/^\[/s/^solana *= *"\(.*\)"/\1/p' "$M/sol/Cargo.toml")
+[ "$v" = "$SOLANA_VERSION" ] || { echo "sol/Cargo.toml names Solana \"$v\" ([workspace.metadata.cli]); this script pins $SOLANA_VERSION" >&2; exit 1; }
+# Every program's mainnet build is its default build: the base program's mint and builders' wallet default
+# to mainnet's, and the applications read the cluster table's first program (sol/wire/src/deployment.rs),
+# mainnet's when the table names it.
+sed -n '/^pub const MAINNET: Cluster/,/^};/p' "$M/sol/wire/src/cluster.rs" | grep -q "program: Some(\"$MAINNET_BASE\")" ||
+  { echo "this commit's cluster table does not name mainnet's program $MAINNET_BASE: its applications are not built for mainnet" >&2; exit 1; }
 
 echo "commit $C"
-echo "image  ${image_args[*]:-from sol/Cargo.toml [workspace.metadata.cli] solana = \"$SOLANA_VERSION\"}"
 for p in "${PROGRAMS[@]}"; do
   lib=${p%%|*}
-  extra=()
-  [ "$lib" = pqtlsn_sol_program ] || extra=(${app_args[@]+"${app_args[@]}"})
   # The mount is the repository's root, not sol/: the programs depend on crates outside sol/ (crates/*).
   env -u SOL_PQTLSN_DREGG_MINT -u SOL_PQTLSN_BUILDER -u SOL_PQTLSN_BASE_PROGRAM -u PQTLSN_TEST_ROOT_PROGRAM \
-    solana-verify build --library-name "$lib" --workspace-path "$M/sol" ${image_args[@]+"${image_args[@]}"} --arch v3 "$M" \
-    -- --ignore-rust-version ${extra[@]+"${extra[@]}"} 2>&1 | tee "$W/build-$lib.log" | tail -n 3
+    solana-verify build --library-name "$lib" --workspace-path "$M/sol" --arch v3 "$M" -- --ignore-rust-version 2>&1 |
+    tee "$W/build-$lib.log" | tail -n 3
   cp "$M/sol/target/deploy/$lib.so" "$W/deploy/"
 done
 # The container wrote sol/target as root; give it back.
@@ -102,7 +89,6 @@ for p in "${PROGRAMS[@]}"; do
 done
 
 scfg='-C ~/keys/solana-mainnet.yml'; vcfg='-c ~/keys/solana-mainnet.yml'
-uargs="--workspace-path sol${image_args[*]:+ ${image_args[*]}} --arch v3"
 cat <<EOF
 
 # ---- mainnet day (printed, not run): deploy these bytes, then record the build -------------------------
@@ -122,10 +108,8 @@ cat <<EOF
 EOF
 for p in "${PROGRAMS[@]}"; do
   lib=${p%%|*}; id=$(f3 "$p")
-  extra=""
-  [ "$lib" = pqtlsn_sol_program ] || [ ${#app_args[@]} -eq 0 ] || extra=" --config 'env.SOL_PQTLSN_BASE_PROGRAM=\"$MAINNET_BASE\"'"
   echo "solana-verify $vcfg verify-from-repo --program-id $id $REPO_URL --commit-hash $C \\"
-  echo "  --library-name $lib $uargs --keypair <path to the ${AUTHORITY:0:8}… keypair> -- --ignore-rust-version$extra"
+  echo "  --library-name $lib --workspace-path sol --arch v3 --keypair <path to the ${AUTHORITY:0:8}… keypair> -- --ignore-rust-version"
 done
 cat <<EOF
 # 3. Ask OtterSec's verifier (https://verify.osec.io, chosen by the cluster's genesis) to rebuild from the record:

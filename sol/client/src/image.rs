@@ -472,11 +472,34 @@ identities = 2
         d
     }
 
+    /// Whether this process is the one to run test `name`'s body: true in a copy of the test binary
+    /// started to run that test alone, false here once that copy has passed. A place dropped is free
+    /// at once only in a process that starts no child meanwhile: on Linux a child holds a copy of
+    /// every open file of its parent, the pool's locks with them, until its exec, and the other tests
+    /// of this binary start processes from their own threads.
+    fn alone(name: &str) -> bool {
+        const ALONE: &str = "PQTLSN_POOL_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads", "1", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success() && said.contains("1 passed"), "{name}, run alone:\n{said}");
+        false
+    }
+
     /// The pool is shared by holders that know nothing of each other (here two `Pool`s over the
     /// same files, as two identities' processes have): a place one holds the other cannot take, and
     /// what is dropped is free again.
     #[test]
     fn the_pool_caps_sessions_and_memory_across_holders() {
+        if !alone("image::tests::the_pool_caps_sessions_and_memory_across_holders") {
+            return;
+        }
         let dir = scratch("caps");
         let image = Image::parse(TWO).unwrap();
         let a = std::sync::Arc::new(Pool::create(&dir, &image).unwrap());
@@ -521,6 +544,9 @@ identities = 2
     /// bound session needs, a growth the pool cannot take refused with nothing taken.
     #[test]
     fn the_pool_keeps_a_running_place_beside_every_prepared_one() {
+        if !alone("image::tests::the_pool_keeps_a_running_place_beside_every_prepared_one") {
+            return;
+        }
         let dir = scratch("prepared");
         let image = Image::parse(&TWO.replace("memory_budget_mb = 1024", "memory_budget_mb = 1024\nmax_prepared = 1")).unwrap();
         let a = std::sync::Arc::new(Pool::create(&dir, &image).unwrap());

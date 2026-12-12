@@ -20,15 +20,15 @@ let st, C, L, S, LL, eix, signer = null;
 let generation = 0;
 
 refusals.words = {
-  1: "TERMS: malformed, or refused (two parties, an amount, 1 ≤ q ≤ neutral seats ≤ 8 or an image, a key or name-only, a target the condition reads, a query the base program takes whose type is the payment's, not-before and accept-by no later than the deadline)", 2: "ACCOUNT: an account is not what the instruction names",
-  3: "STATE: the payment is not in a state that takes this, or its time has not come or has passed", 4: "SEAT: a seat is not a live seat of this page's sol-pqtlsn, or not owned as its place requires (yours, or neither party's)",
-  5: "TERMS_HASH: the terms are not the ones accepted", 6: "PARTY: the signer is not the party this needs",
-  10: "NOT_REQUEST: not a request of the sol-pqtlsn deployment the escrow reads", 11: "NOT_FULFILLED: the request has no answer yet",
-  13: "SERVER: another server or an unpinned key", 14: "TEMPLATE: another request than the payment's", 15: "QUERY: another query than the payment's", 16: "NOT_PINNED: the request's seat is none of the payment's",
-  17: "DATE: the server's Date is too old (more than the payment's skew) or ahead of the chain", 18: "PREMATURE: read before the payment's not-before", 19: "VALUE: not a value of the payment's kind (a null: nothing reported)", 20: "NOT_MET: the value does not meet the condition",
+  1: "TERMS: terms out of bounds (two parties, an amount, 1 ≤ q ≤ neutral seats ≤ 8 or an image, keys or any key, a target the condition reads, a query of the payment's type, not-before and accept-by by the deadline)", 2: "ACCOUNT: an account is not the one the instruction names",
+  3: "STATE: the payment's state or time does not allow this", 4: "SEAT: not a live seat of this page's sol-pqtlsn, or the wrong owner (your seat: yours; a neutral seat: neither party's)",
+  5: "TERMS_HASH: the signed terms are not the payment's", 6: "PARTY: the signer is not the party this needs",
+  10: "NOT_REQUEST: not a request of the sol-pqtlsn deployment the payments program reads", 11: "NOT_FULFILLED: the request has no answer yet",
+  13: "SERVER: another server, or a key the payment does not pin", 14: "TEMPLATE: another request than the payment's", 15: "QUERY: another query, or query index, than the payment's", 16: "NOT_PINNED: the request's seat is none of the payment's",
+  17: "DATE: the server's Date is missing, older than the payment's skew, or ahead of the chain", 18: "PREMATURE: the server's Date is before the payment's not-before", 19: "VALUE: not a value of the payment's kind (a null reports nothing)", 20: "NOT_MET: the value does not meet the condition",
   21: "DUPLICATE: this seat's reading is already counted", 22: "LATE: the server's Date is after the payment's deadline",
-  23: "IMAGE: an attested seat whose image the payment does not list for its neutral seats", 24: "FLOOR: an attested seat appraised below the payment's floors",
-  25: "PROVER: a neutral reading proved by a key the payment does not list", 26: "FULL: the payment counts as many attested neutral seats as it holds",
+  23: "IMAGE: an attested seat of an image the payment does not list", 24: "FLOOR: an attested seat appraised below the payment's floors",
+  25: "PROVER: a neutral reading by a prover the payment does not list", 26: "FULL: the payment already counts as many attested seats as it holds",
   27: "PLATFORM: an attested seat of a listed image, on a platform the payment does not list",
 };
 
@@ -42,7 +42,7 @@ async function submitIx(payment, request) {
 
 const seatWords = (b) => {
   if (!b) return {};
-  const w = b.seat ? { [b.seat]: "the payer's own seat: one reading through it releases the payment" } : {};
+  const w = b.seat ? { [b.seat]: "the payer's seat: one reading releases the payment" } : {};
   for (const n of b.neutral) w[n] = !C.custom && C.name === "devnet" && n === C.services.seat ? "neutral: the project's devnet seat, on ember's machine bb2" : "neutral";
   return w;
 };
@@ -54,7 +54,7 @@ async function main() {
   $("cluster-notice").replaceChildren(clusterBanner(C, "Devnet. Accounts change without notice. Nothing here is worth money. Research code, not audited. Every response a payment reads becomes public on-chain.", h));
   if (C.custom) $("cluster-notice").classList.add("custom");
   if (C.custom && !C.entered) { customSetup($("view"), C, ["sol", "escrow", "sentry"], h); $("steps").classList.add("hidden"); st.set("a custom deployment: enter it below"); return; }
-  if (!C.programs.escrow || !C.url) { st.set("No escrow program on this cluster (or no endpoint)."); return; }
+  if (!C.programs.escrow || !C.url) { st.set("No payments program or endpoint on this cluster."); return; }
   ({ L, S } = await loadLayouts(manifest));
   LL = new Layouts(L);
   eix = new EscrowIx({ program: C.programs.escrow, mint: C.mint, pda });
@@ -64,7 +64,7 @@ async function main() {
   setupWallet();
   setupPropose();
   window.addEventListener("hashchange", route);
-  st.set(`escrow program ${C.programs.escrow} on ${C.name}: open a payment by its link, or propose one below`);
+  st.set(`Payments program ${C.programs.escrow} on ${C.name}. Open a payment's link, or propose one below.`);
   await route();
 }
 
@@ -98,8 +98,8 @@ const send = (txs, opts = {}) => sendAll(C, signer, txs, opts);
 async function drip() {
   if (!C.services.drip) throw new Error("no drip on this cluster");
   const transfer = transferIx(signer.publicKey, C.services.drip, 1_000_000n);
-  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), transfer]], { spend: { words: `0.001 SOL to the test-DREGG drip (${C.services.drip}), which pays 1,000 test DREGG back to this wallet once.` } });
-  $("wallet").append(h("span", {}, " · asked the drip (", txLink(sig), "); it pays within a minute"));
+  const [sig] = await send([[await createAtaIx(signer.address, signer.address, C.mint), transfer]], { spend: { words: `Send 0.001 SOL to the test-DREGG drip (${C.services.drip}). It pays this wallet 1,000 test DREGG, once.` } });
+  $("wallet").append(h("span", {}, " · asked the drip (", txLink(sig), "). It pays within a minute."));
 }
 const txLink = (sig) => h("a", { href: `https://explorer.solana.com/tx/${sig}?cluster=${C.name === "devnet" ? "devnet" : "custom"}` }, sig.slice(0, 16) + "…");
 
@@ -125,13 +125,13 @@ const PRESETS = {
     pointer: "/properties/precipitationLast6Hours/value", type: "number", contentType: "application/geo+json", condition: "gt", target: "2.5",
     keys: ["2813ef6c0475e42c87418f56d46d4e34d3172c4596a5ecc4f6588353fa0acdbb"],
     times: () => { const o = utcMinute($("obs-time").value.trim()); return Number.isFinite(o) ? { notBefore: o, deadline: o + 3 * DAY } : null; },
-    info: "Weather refund: a seller sets aside a buyer's refund, released to the buyer (the payee) if api.weather.gov reports more than 2.5 mm of rain in the 6-hour precipitation group of the station's observation at that time (KSEA's 23:53 UTC report covers 17:53 to 23:53 UTC); returned to the seller (the payer) otherwise. NWS writes null when no precipitation was reported, and a null releases nothing. Readings count from the observation time to the deadline; NWS keeps observations for about a week, so the deadline is three days after. Its key: api.weather.gov's, as pqtlsn probe --json printed it on 2026-12-12.",
+    info: "Weather refund. The buyer (payee) is refunded if api.weather.gov reports more than 2.5 mm of rain in the station's 6-hour precipitation at that observation. Otherwise it goes back to the seller (payer). KSEA's 23:53 UTC report covers 17:53–23:53 UTC. No rain reported is null, and null releases nothing. Readings count from the observation; NWS keeps it about a week, so the deadline is three days later. Server key: api.weather.gov's, from pqtlsn probe --json on 2026-12-12.",
   },
   bounty: {
     url: () => `https://crates.io/api/v1/crates/${$("crate").value.trim()}/${$("version").value.trim()}`,
     pointer: "/version/yanked", type: "bool", contentType: "application/json", condition: "eq", target: "false",
     times: () => { const now = Math.floor(Date.now() / 1000); return { notBefore: now, deadline: now + 30 * DAY }; },
-    info: "Release bounty: a funder (the payer) pays a maintainer (the payee) once crates.io shows that version of the crate published and not yanked, by the deadline; refunded otherwise. A version crates.io does not have answers 404 with no such value. crates.io gives versions in no comparable form, so the bounty names the version it pays for: a later version published instead does not pay.",
+    info: "Release bounty. A funder (payer) pays a maintainer (payee) once crates.io shows this version published and not yanked, by the deadline. Otherwise the funder is refunded. A version crates.io lacks answers 404, which releases nothing. The bounty names one version: a later one does not pay.",
   },
   custom: null,
 };
@@ -165,13 +165,13 @@ function setupPropose() {
     }
     let host = "";
     try { host = parseUrl($("url").value).host; } catch (_) {}
-    const served = C.services.seatServers && host && !C.services.seatServers.includes(host) ? ` The project's devnet seat serves only ${C.services.seatServers.join(", ")}: for ${host} the payee needs a seat that serves it.` : "";
+    const served = C.services.seatServers && host && !C.services.seatServers.includes(host) ? ` The project's devnet seat serves only ${C.services.seatServers.join(", ")}. For ${host}, name a seat that serves it.` : "";
     if (host === "crates.io" && C.services.sentryAdmin) {
       const k = await cratesIoKeys().catch(() => []);
       $("keys").value = k.slice(0, 4).join(",");
-      $("question-info").textContent = `${p?.info || ""} crates.io's keys are the ones the registry sentry pins on this chain (${k.length}); its admin rotates them when crates.io changes certificate.${served}`;
+      $("question-info").textContent = `${p?.info || ""} Server keys: the ${k.length} the registry sentry pins on this chain. Its admin rotates them when crates.io changes certificate.${served}`;
     } else {
-      $("question-info").textContent = `${p?.info || ""} ${p?.keys ? "" : `${host || "The server"}'s key: run \`pqtlsn probe --json ${host || "<host>"}\` and paste its server_key_spki_sha256, or tick "any key" to accept any key its WebPKI certificate names (the seat checks the certificate; the payment then trusts the WebPKI for the server's identity).`}${served}`;
+      $("question-info").textContent = `${p?.info || ""} ${p?.keys ? "" : `Server key: run \`pqtlsn probe --json ${host || "<host>"}\` and paste its server_key_spki_sha256. Or tick "Any key": the seat checks the certificate, and the payment trusts the WebPKI for the server's identity.`}${served}`;
     }
     check();
   };
@@ -205,22 +205,22 @@ function terms() {
   if (new Set([seat, ...neutral].filter(Boolean)).size !== (seat ? 1 : 0) + neutral.length) throw new Error("each seat once");
   if (!images.length !== !platforms.length) throw new Error("attested seats: images and platforms both, or neither");
   const qv = Number($("q").value), reach = images.length ? 8 : neutral.length;
-  if (neutral.length > 8 || (!neutral.length && !images.length)) throw new Error("one to eight neutral seats, or an image: the payee's way to a release when your seat is silent");
-  if (!Number.isInteger(qv) || !(qv >= 1 && qv <= reach)) throw new Error(`q: a whole number, 1 ≤ q ≤ ${reach}`);
+  if (neutral.length > 8 || (!neutral.length && !images.length)) throw new Error("name 1 to 8 neutral seats, or an image: the payee's way to be paid if your seat is offline");
+  if (!Number.isInteger(qv) || !(qv >= 1 && qv <= reach)) throw new Error(`neutral readings needed: a whole number from 1 to ${reach}`);
   const notBefore = fromLocal($("not-before").value), deadline = fromLocal($("deadline").value), acceptBy = fromLocal($("accept-by").value);
-  for (const [n, v] of [["not before", notBefore], ["the deadline", deadline], ["accept by", acceptBy]]) if (!Number.isFinite(v) || v < 0) throw new Error(`${n}: a time`);
-  if (notBefore > deadline) throw new Error("not before: no later than the deadline");
-  if (acceptBy > deadline) throw new Error("accept by: no later than the deadline");
-  if (acceptBy <= Math.floor(Date.now() / 1000)) throw new Error("accept by: a time to come");
+  for (const [n, v] of [["readings count from", notBefore], ["deadline", deadline], ["payee accepts by", acceptBy]]) if (!Number.isFinite(v) || v < 0) throw new Error(`${n}: a time`);
+  if (notBefore > deadline) throw new Error("readings count from: no later than the deadline");
+  if (acceptBy > deadline) throw new Error("payee accepts by: no later than the deadline");
+  if (acceptBy <= Math.floor(Date.now() / 1000)) throw new Error("payee accepts by: a time to come");
   const query = encodeQuery(L, { pointer: $("pointer").value.trim(), type, contentType: $("ctype").value.trim() });
   const amount = units($("amount").value), payeeDeposit = units($("deposit").value || "0");
-  if (amount <= 0n) throw new Error("the amount: more than nothing");
+  if (amount <= 0n) throw new Error("you pay: more than 0 DREGG");
   return { url, host, tpl, type, condition, target, nameOnly, keys, payee, seat, neutral, images, platforms, q: qv, notBefore, deadline, acceptBy, query, amount, payeeDeposit };
 }
 
 function check() {
   let why = !signer ? "connect a wallet" : null;
-  if (!why) try { const t = terms(); if (t.payee === signer.address) why = "the payee is another wallet"; } catch (e) { why = e.message; }
+  if (!why) try { const t = terms(); if (t.payee === signer.address) why = "the payee's wallet is yours: name another"; } catch (e) { why = e.message; }
   $("propose").disabled = !!why;
   $("propose").title = why || "";
 }
@@ -239,7 +239,7 @@ async function propose() {
     const o = liveSeatOwner(L, a, C.programs.sol);
     if (!o) throw new Error(`seat ${seats[j]}: not a live seat of sol-pqtlsn ${C.programs.sol}`);
     const ok = j === 0 && t.seat ? o === signer.address : o !== signer.address && o !== t.payee;
-    if (!ok) throw new Error(`seat ${seats[j]} is owned by ${o}: your own seat must be yours, and a neutral seat neither party's`);
+    if (!ok) throw new Error(`seat ${seats[j]} is owned by ${o}. Your seat must be yours; a neutral seat, neither party's.`);
   });
   const id = BigInt(Math.floor(Date.now() / 1000));
   const p = { payee: t.payee, id, amount: t.amount, payeeDeposit: t.payeeDeposit, notBefore: t.notBefore, deadline: t.deadline, acceptBy: t.acceptBy,
@@ -248,14 +248,14 @@ async function propose() {
   const payerToken = await ata(signer.address, C.mint);
   const ix = await eix.propose(signer.address, payerToken, seats, p);
   const payment = b58encode(await eix.payment(signer.address, t.payee, id));
-  plog(`proposing payment ${payment}: you pay ${tokens(t.amount)}${t.payeeDeposit ? `, the payee deposits ${tokens(t.payeeDeposit)}` : ""}; its rent comes back to you when it is settled and closed.`);
+  plog(`Proposing payment ${payment}: you pay ${tokens(t.amount)}${t.payeeDeposit ? `; the payee deposits ${tokens(t.payeeDeposit)}` : ""}. Its rent returns to you when it closes.`);
   try {
     await send([[await createAtaIx(signer.address, signer.address, C.mint), ix]], {
-      spend: { tokens: t.amount, rentBytes: [paymentLen(S, p), 165], words: `Propose payment ${payment}: your ${tokens(t.amount)} goes into its vault, released to ${t.payee} if a reading meets the condition by ${when(t.deadline)}, refunded to you otherwise; the payment's rent and its vault's, from your wallet, come back to you when it is closed.` },
+      spend: { tokens: t.amount, rentBytes: [paymentLen(S, p), 165], words: `Propose payment ${payment}. Your ${tokens(t.amount)} is locked in its vault: paid to ${t.payee} if a reading meets the condition by ${when(t.deadline)}, refunded to you otherwise. The rent of the payment and its vault returns to you when it closes.` },
       onSigned: ([sig], lastValid) => { pending.set(proposalKey(), { payment, url: t.url, sig, lastValid }); plog(h("span", {}, "signed: transaction ", txLink(sig))); },
     });
   } catch (e) {
-    if (e instanceof SendError && e.outcome === "unknown") { plog(`${e.message}. Press Propose again (or reload) to read where it stands: nothing is proposed twice.`, "warn"); return; }
+    if (e instanceof SendError && e.outcome === "unknown") { plog(`${e.message}. Press Propose again, or reload, to read where it stands. Nothing is proposed twice.`, "warn"); return; }
     pending.drop(proposalKey());
     throw e;
   }
@@ -273,14 +273,14 @@ async function resumeProposal() {
   if (decodePayment(acc, C.programs.escrow, S)) {
     pending.drop(proposalKey());
     const link = paymentLink(p.payment, p.url);
-    if (parseUrl(p.url).port !== 443) plog(`The URL's port, ${parseUrl(p.url).port}, is in the request's Host header and so in the terms; nothing binds the port a prover connects to (docs/ESCROW.md).`, "warn");
-    plog(h("span", {}, "✓ proposed (", txLink(p.sig), "). Send the payee this link; they read every term there and accept: ", h("a", { href: link }, link)), "ok");
+    if (parseUrl(p.url).port !== 443) plog(`Port ${parseUrl(p.url).port} is in the terms (the Host header), but nothing binds the port a prover connects to. See docs/ESCROW.md.`, "warn");
+    plog(h("span", {}, "✓ proposed (", txLink(p.sig), "). Send the payee this link to read the terms and accept: ", h("a", { href: link }, link)), "ok");
     location.hash = new URL(link).hash;
     return true;
   }
   const fate = await signatureFate(C.url, p.sig, p.lastValid);
-  if (fate === "expired" || fate === "failed") { pending.drop(proposalKey()); plog(`your last proposal (payment ${short(p.payment)}) ${fate === "failed" ? "failed" : "never landed (its blockhash aged out)"}: nothing was proposed.`, "warn"); return false; }
-  plog(`your last proposal (payment ${short(p.payment)}, transaction ${short(p.sig)}) may still land: its outcome is unknown until its blockhash ages out (about a minute). Press Propose again then.`, "warn");
+  if (fate === "expired" || fate === "failed") { pending.drop(proposalKey()); plog(`Your last proposal (payment ${short(p.payment)}) ${fate === "failed" ? "failed" : "never landed"}. Nothing was proposed.`, "warn"); return false; }
+  plog(`Your last proposal (payment ${short(p.payment)}, transaction ${short(p.sig)}) may still land. Its outcome is known in about a minute, when its blockhash expires. Press Propose again then.`, "warn");
   return true;
 }
 
@@ -309,7 +309,7 @@ function queryWords(b) {
   const r = readQuery(L, b.query);
   if (!r) return h("span", { class: "bad" }, "a query this page cannot read");
   const path = r.range ? `bytes ${r.range.offset}..${r.range.offset + r.range.len} of the body` : r.segs.length ? r.segs.map(segWords).join(" → ") : "the whole body (a scalar)";
-  return h("span", {}, `query ${b.queryIndex} of the request: ${path}, a ${r.type}; the response's content type must be ${JSON.stringify(r.contentType)}, its body at most ${r.maxBody} bytes, ${r.requireDate ? "and it must carry a Date" : "a Date not required"}`);
+  return h("span", {}, `query ${b.queryIndex} of the request: ${path}, a ${r.type}; content type ${JSON.stringify(r.contentType)}, body at most ${r.maxBody} bytes, ${r.requireDate ? "Date required" : "no Date required"}`);
 }
 
 /** What settles the payment now, in words (docs/ESCROW.md, "Settlement"). */
@@ -317,9 +317,9 @@ function standing(b, now) {
   if (b.stateCode >= 2) return h("b", {}, `${b.state} ${when(b.settledAt)} (row ${b.row}: ${ROW_WORDS[b.row] || ""}): ${tokens(b.amount + b.payeeDeposit)} to the ${b.stateCode === 2 ? "payee" : "payer"}`);
   const r = releasedRow(b);
   if (b.stateCode === 1 && r) return h("b", { class: "ok" }, `released now if settled (row ${r}: ${ROW_WORDS[r]}): anyone may settle it`);
-  const how = `released as soon as ${b.seat ? "one reading through the payer's own seat, or " : ""}${b.q} neutral seat${b.q > 1 ? "s" : ""}' readings meet the condition`;
+  const how = `released when ${b.seat ? "one reading through the payer's seat or " : ""}readings from ${b.q} neutral seat${b.q > 1 ? "s" : ""} meet the condition`;
   if (b.stateCode === 1 && now > b.refundAfter) return h("b", {}, `refunded if settled now (row 3: ${ROW_WORDS[3]}): anyone may settle it`);
-  return `${how}; refunded after ${when(b.refundAfter)} (the deadline and ${b.maxSkewS} s for the last reading to be submitted) with none`;
+  return `${how}. Refunded after ${when(b.refundAfter)} (the deadline + ${b.maxSkewS} s to submit) if none does.`;
 }
 
 async function renderPayment(address, url, g = generation) {
@@ -328,14 +328,14 @@ async function renderPayment(address, url, g = generation) {
   if (g !== generation) return;
   const b = decodePayment(acc, C.programs.escrow, S);
   if (!b && acc?.owner === C.programs.escrow) { $("view").replaceChildren(h("p", { class: "warn" }, "A payment in a layout this page does not know.")); return; }
-  if (!b) { $("view").replaceChildren(h("h2", {}, "No such payment"), h("p", {}, `${address} is not a payment of the escrow program ${C.programs.escrow} on ${C.name === "custom" ? "this custom deployment" : C.name}.`)); return; }
+  if (!b) { $("view").replaceChildren(h("h2", {}, "No such payment"), h("p", {}, `${address} is not a payment of program ${C.programs.escrow} on ${C.name === "custom" ? "this custom deployment" : C.name}.`)); return; }
   let urlOk = null;
   if (url) { try { urlOk = eq(getTemplate(url).digest, b.template) && parseUrl(url).host === b.name; } catch { urlOk = false; } }
   const seats = [...(b.seat ? [b.seat] : []), ...b.neutral];
   const seatAccs = await C.rpc.accounts(seats);
   const owners = Object.fromEntries(seatAccs.map((a, j) => [seats[j], liveSeatOwner(L, a, C.programs.sol)]));
   const words = seatWords(b);
-  const seatRow = (s) => h("div", {}, addr(s, explorerLink(C, `seat/${s}`)), ` ${words[s] || ""}`, owners[s] ? h("span", { class: "dim" }, `, owner ${short(owners[s])}`) : h("span", { class: "dim" }, " (not a live seat now: closed since, its readings made before still count)"));
+  const seatRow = (s) => h("div", {}, addr(s, explorerLink(C, `seat/${s}`)), ` ${words[s] || ""}`, owners[s] ? h("span", { class: "dim" }, `, owner ${short(owners[s])}`) : h("span", { class: "dim" }, " (closed; its earlier readings still count)"));
   const termsOk = eq(b.termsHash, b.termsHashComputed);
   // The escrow that wrote the payment computed its topic id under the base program it reads: equal
   // to the one recomputed here under this page's sol-pqtlsn exactly when it reads that one.
@@ -349,25 +349,25 @@ async function renderPayment(address, url, g = generation) {
   const parts = [
     h("h2", {}, `Payment ${short(address)}: ${b.state}`),
     kv([
-      ["the question", [h("b", {}, url && urlOk ? url : `https://${b.name}/…`), url && urlOk === false ? h("span", { class: "bad" }, " (the link's URL is not the payment's: its request template differs)") : !url ? h("span", { class: "dim" }, " (the link carries no URL: the payment stores its request's digest, not its path)") : [" ", yes(true, "the URL's request is exactly the one the payment pins")]]],
-      ["the query", [queryWords(b), refusal ? h("div", { class: "bad" }, `This page will not accept it: ${refusal}.`) : null]],
-      url && urlOk && parseUrl(url).port !== 443 ? ["port", h("span", { class: "warn" }, `${parseUrl(url).port}, not 443: named in the request's Host header, so in the terms both parties sign. Nothing binds the port a prover connects to: a reading proves that a server holding a key for ${b.name} answered this request, and two services sharing that key on two ports are one to the seat (docs/ESCROW.md).`)] : null,
+      ["the question", [h("b", {}, url && urlOk ? url : `https://${b.name}/…`), url && urlOk === false ? h("span", { class: "bad" }, " (not the payment's URL: its request differs)") : !url ? h("span", { class: "dim" }, " (the link has no URL; the payment stores only its request's digest)") : [" ", yes(true, "the payment pins exactly this request")]]],
+      ["the query", [queryWords(b), refusal ? h("div", { class: "bad" }, `This page cannot accept it: ${refusal}.`) : null]],
+      url && urlOk && parseUrl(url).port !== 443 ? ["port", h("span", { class: "warn" }, `${parseUrl(url).port}, not 443. It is in the terms (the Host header), but nothing binds the port a prover connects to: two services sharing ${b.name}'s key on two ports are one to the seat. See docs/ESCROW.md.`)] : null,
       ["released if", `${CONDITION_WORDS[b.condition]}, target ${JSON.stringify(b.target)}, in a reading; refunded otherwise`],
-      ["readings", `server Date from ${when(b.notBefore)} to ${when(b.deadline)} (the deadline), each submitted within ${b.maxSkewS} s of it`],
+      ["readings", `server Date from ${when(b.notBefore)} to ${when(b.deadline)} (the deadline); each submitted within ${b.maxSkewS} s of its Date`],
       ["server keys", b.nameOnly ? "any key the server's WebPKI certificate names" : b.keys.map((k) => h("div", { class: "hash" }, hex(k)))],
-      ["readings from", yes(baseOk, baseOk ? `requests of sol-pqtlsn ${C.programs.sol}, this page's (the escrow reads that one deployment, fixed in its build; the payment's topic id says so)` : `not this page's sol-pqtlsn ${C.programs.sol}: the escrow that wrote this payment reads another deployment`)],
+      ["readings from", yes(baseOk, baseOk ? `requests of sol-pqtlsn ${C.programs.sol}, this page's (the payment's topic id says so)` : `not this page's sol-pqtlsn ${C.programs.sol}: this payment reads another deployment`)],
       ["payer", [addr(b.payer), ` pays ${tokens(b.amount)}`, role === "payer" ? h("b", {}, " (you)") : ""]],
-      ["payee", [addr(b.payee), b.payeeDeposit ? ` deposits ${tokens(b.payeeDeposit)}: back with a release, the payer's on a refund` : " deposits nothing", role === "payee" ? h("b", {}, " (you)") : ""]],
+      ["payee", [addr(b.payee), b.payeeDeposit ? ` deposits ${tokens(b.payeeDeposit)}: returned on release, the payer's on refund` : " deposits nothing", role === "payee" ? h("b", {}, " (you)") : ""]],
       ["seats", [b.seat ? seatRow(b.seat) : h("div", { class: "dim" }, "the payer names no seat of its own: only neutral seats release it"), ...b.neutral.map((s) => seatRow(s)),
-        b.images.length ? h("div", {}, `neutral: any attested seat whose image is ${b.images.map((m) => `${m.slice(0, 16)}…`).join(" or ")}, on the platform ${b.platforms.map((m) => `${m.slice(0, 16)}…`).join(" or ")} (TCB status at most ${b.floors.maxStatus}, evaluation at least ${b.floors.minTcbEval}), each counted as its machine: any number of machines, whoever runs them (the payee too)`) : null,
-        h("div", { class: "dim" }, b.provers.length ? `neutral readings count only from the provers ${b.provers.map(short).join(", ")}; a reading through the payer's own seat needs no listed prover` : "neutral readings from anyone's proving: as good as the neutral seat"),
+        b.images.length ? h("div", {}, `neutral: any attested seat of image ${b.images.map((m) => `${m.slice(0, 16)}…`).join(" or ")} on platform ${b.platforms.map((m) => `${m.slice(0, 16)}…`).join(" or ")} (TCB status ≤ ${b.floors.maxStatus}, evaluation ≥ ${b.floors.minTcbEval}). Each machine counts once, whoever runs it, the payee too.`) : null,
+        h("div", { class: "dim" }, b.provers.length ? `neutral readings count only from provers ${b.provers.map(short).join(", ")}; a reading through the payer's seat needs none of them` : "neutral readings from any prover: as good as their seat"),
         h("div", { class: "dim" }, `q = ${b.q}: neutral seats whose readings release it`)]],
       ["times", `accept by ${when(b.acceptBy)}; refunds after ${when(b.refundAfter)} with no release`],
-      ["terms hash", [h("span", { class: "hash" }, hex(b.termsHash)), " ", yes(termsOk, termsOk ? "recomputed here from the payment's bytes: equal (this is what accepting signs)" : "differs from the payment's bytes")]],
+      ["terms hash", [h("span", { class: "hash" }, hex(b.termsHash)), " ", yes(termsOk, termsOk ? "recomputed here: equal. Accepting signs this." : "differs from the payment's bytes")]],
       ["counted", b.evidence.length || b.attested.length ? [...b.evidence.map((j) => (j === 0 ? "the payer's own seat" : `neutral ${j - 1}`)), ...b.attested.map((s) => "attested machine " + s.slice(0, 12))].join(", ") : "no reading yet"],
       ["standing", standing(b, now)],
     ]),
-    evidence.list.length ? [h("h3", {}, "The readings this payment took"),
+    evidence.list.length ? [h("h3", {}, "Readings counted"),
       table(["request", "seat", "submitted"], evidence.list.map((e) => h("tr", {}, h("td", {}, h("a", { href: explorerLink(C, `request/${e.request}`), title: "the request as the explorer reads it now (its address may since hold a later request)" }, short(e.request))),
         h("td", {}, `${e.seat === "an attested seat" ? e.seat : short(e.seat)} ${words[e.seat] || ""}`), h("td", {}, txLink(e.sig))))),
       evidence.more ? h("p", { class: "dim" }, `Only the newest ${evidence.read} transactions that touched the payment were read.`) : null,
@@ -433,43 +433,43 @@ function actions(payment, b, role, now, url, { refusal, baseOk, termsOk }) {
   const all = tokens(b.amount + b.payeeDeposit);
   const items = [];
   const resumable = signer && pending.get(flowKey(payment));
-  if (!signer) items.push(h("p", { class: "dim" }, "Connect a wallet to act on this payment (anyone may submit a reading, settle, cancel an unaccepted payment after its accept-by time, and close a settled one)."));
+  if (!signer) items.push(h("p", { class: "dim" }, "Connect a wallet to act. Anyone may submit a reading, settle, cancel a payment not accepted in time, or close a settled one."));
   else if (b.stateCode === 0) {
     const open = now <= b.acceptBy;
     if (role === "payee" && open && !url) {
-      items.push(h("p", { class: "warn" }, "Open this payment with the link the payer sent, which carries its URL: without it this page cannot show you the question you would accept (its path and port), only its digest."));
+      items.push(h("p", { class: "warn" }, "Open the link the payer sent. It carries the URL; without it this page shows only the request's digest, not the question you would accept."));
     } else if (role === "payee" && open && (refusal || !baseOk || !termsOk)) {
-      items.push(h("p", { class: "bad" }, `This page offers no Accept for this payment: ${refusal || (!baseOk ? "its readings would come from another sol-pqtlsn deployment than this page's" : "its terms hash is not its bytes'")}. Read it with pqtlsn-sol escrow show, and accept only with a tool that can answer it.`));
+      items.push(h("p", { class: "bad" }, `No Accept here: ${refusal || (!baseOk ? "its readings come from another sol-pqtlsn deployment" : "its terms hash does not match its bytes")}. Read it with pqtlsn-sol escrow show; accept only with a tool that can answer it.`));
     } else if (role === "payee" && open) {
-      items.push(h("p", {}, `Read every term above: the question, the query and the server, the condition and target, the reading window, the seats (the neutral ones: run by someone who gains nothing from either side? can you reach one when the payer's seat is silent?), q, the amount and the times. ${b.payeeDeposit ? `Your deposit of ${tokens(b.payeeDeposit)} comes back with a release and goes to the payer if no reading releases the payment by the deadline: accept only terms you can get a reading through.` : "You deposit nothing."} Accepting signs the terms hash this page recomputed from the payment's bytes, and nothing else.`),
+      items.push(h("p", {}, `Check the terms above, the neutral seats first: does someone who gains nothing from either side run them, and can you reach one if the payer's seat is offline? ${b.payeeDeposit ? `Your deposit of ${tokens(b.payeeDeposit)} returns on release and goes to the payer on refund. Accept only terms you can get a reading for.` : "You deposit nothing."} Accepting signs the terms hash above, nothing else.`),
         btn(b.payeeDeposit ? `Accept, depositing ${tokens(b.payeeDeposit)}` : "Accept (you deposit nothing)", async () => done("accepted", [[...(b.payeeDeposit ? [await createAtaIx(signer.address, signer.address, C.mint)] : []), await eix.accept(signer.address, P, await payeeTok(), b.termsHashComputed)]],
-          { tokens: b.payeeDeposit, words: `Accept payment ${payment}: ${b.payeeDeposit ? `your deposit of ${tokens(b.payeeDeposit)} goes into its vault, ` : "nothing leaves your wallet, "}bound to the terms hash recomputed above.` })));
-    } else if (!open) items.push(btn("Cancel (unaccepted past its accept-by time): the amount back to the payer", async () => done("cancelled", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.cancel(signer.address, P, await payerTok(), b.payer)]], { words: `Cancel payment ${payment}: the amount and the payment's rent go back to the payer (your wallet pays the rent of the payer's token account if it has none). Only the fee is yours.` })));
+          { tokens: b.payeeDeposit, words: `Accept payment ${payment}, bound to the terms hash shown on the page. ${b.payeeDeposit ? `Your deposit of ${tokens(b.payeeDeposit)} is locked in its vault.` : "You deposit nothing."}` })));
+    } else if (!open) items.push(btn(`Cancel (not accepted in time): ${tokens(b.amount)} back to the payer`, async () => done("cancelled", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.cancel(signer.address, P, await payerTok(), b.payer)]], { words: `Cancel payment ${payment}. The amount and the payment's rent go back to the payer. You pay the fee, and the payer's token account rent if it has none.` })));
     else items.push(h("p", { class: "dim" }, `Waiting for the payee (${short(b.payee)}) to accept, until ${when(b.acceptBy)}. Send them this page's link.`));
   } else if (b.stateCode === 1) {
     const ready = now + 60 >= b.notBefore && now <= b.deadline;
-    items.push(h("h3", {}, "Have the value notarized"));
-    if (resumable) items.push(h("p", { class: "warn" }, `A reading you asked for (request ${short(resumable.request || "being created")}) is not finished: `, btn("resume it from the chain", () => carryOn(payment, b, resumable))));
-    if (now + 60 < b.notBefore) items.push(h("p", { class: "warn" }, `Not yet: a reading counts only if the server's Date is at least ${when(b.notBefore)}.`));
+    items.push(h("h3", {}, "Get a reading"));
+    if (resumable) items.push(h("p", { class: "warn" }, `A reading you asked for (request ${short(resumable.request || "being created")}) is unfinished: `, btn("resume it from the chain", () => carryOn(payment, b, resumable))));
+    if (now + 60 < b.notBefore) items.push(h("p", { class: "warn" }, `Not yet: readings count from ${when(b.notBefore)}.`));
     if (now > b.deadline) items.push(h("p", { class: "dim" }, `The deadline (${when(b.deadline)}) has passed: no new reading counts.`));
     if (refusal) items.push(h("p", { class: "bad" }, `This page's provers cannot answer this payment: ${refusal}.`));
     else items.push(provePanel(payment, b, url, ready && !resumable));
-    items.push(h("div", { class: "row" }, h("label", {}, "or submit a request already answered", h("input", { id: "submit-req", class: "wide", spellcheck: "false" })),
-      btn("Submit it", async () => done("submitted", [[await submitIx(payment, $("submit-req").value.trim())]], { words: `Submit a request's reading to payment ${payment}. Only the fee is yours.` }))));
+    items.push(h("div", { class: "row" }, h("label", {}, "Or submit an answered request", h("input", { id: "submit-req", class: "wide", spellcheck: "false", placeholder: "request address" })),
+      btn("Submit it", async () => done("submitted", [[await submitIx(payment, $("submit-req").value.trim())]], { words: `Submit request ${$("submit-req").value.trim()}'s reading to payment ${payment}. You pay only the fee.` }))));
     // Settling or conceding closes the payment in the same transaction: its rent back to the payer.
     const release = releasedRow(b) != null, refund = !release && now > b.refundAfter;
     if (release || refund) {
       const to = release ? b.payee : b.payer;
       items.push(btn(`Settle (anyone): ${all} to the ${release ? "payee" : "payer"}`, async () => done("settled and closed", [[await createAtaIx(signer.address, to, C.mint), ...(release ? [await createAtaIx(signer.address, b.payer, C.mint)] : []), ...await eix.settleAndClose(signer.address, P, await ata(to, C.mint), await payerTok(), b.payer)]],
-        { words: `Settle payment ${payment}: ${release ? "its readings release it" : "no reading released it by the deadline"}, so the vault (${all}) goes to the ${release ? "payee" : "payer"}, and the payment closes, its rent to the payer. Your wallet pays the fee and the rent of a party's token account if it has none.` })));
+        { words: `Settle payment ${payment}: ${release ? "its readings release it" : "no reading released it by the deadline"}. ${all} to the ${release ? "payee" : "payer"}; the payment closes, its rent to the payer. You pay the fee, and a party's token account rent if it has none.` })));
     }
     if (role === "payer") items.push(btn(`Release now: ${all} to the payee`, async () => done("released and closed", [[await createAtaIx(signer.address, b.payee, C.mint), await createAtaIx(signer.address, b.payer, C.mint), await eix.concede(signer.address, P, await payeeTok()), await eix.close(signer.address, P, await payerTok(), b.payer)]],
-      { words: `Release payment ${payment} now: the vault (${all}, your amount${b.payeeDeposit ? " and the payee's deposit" : ""}) goes to the payee, and the payment closes, its rent to you.` })));
+      { words: `Release payment ${payment} now: ${all} to the payee${b.payeeDeposit ? " (your amount and their deposit)" : ""}. The payment closes; its rent returns to you.` })));
     if (role === "payee") items.push(btn(`Refund now: ${all} to the payer`, async () => done("refunded and closed", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.concede(signer.address, P, await payerTok()), await eix.close(signer.address, P, await payerTok(), b.payer)]],
-      { words: `Refund payment ${payment} now: the vault (${all}, the payer's amount${b.payeeDeposit ? " and your deposit" : ""}) goes to the payer, and the payment closes, its rent to the payer. Nothing more leaves your token account.` })));
+      { words: `Refund payment ${payment} now: ${all} to the payer${b.payeeDeposit ? " (their amount and your deposit)" : ""}. The payment closes; its rent returns to the payer.` })));
   } else {
     if (resumable) items.push(h("p", { class: "warn" }, `A request you asked for (${short(resumable.request || "")}) is still open: `, btn("finish it (its rent back)", () => carryOn(payment, b, resumable))));
-    items.push(btn("Close (anyone): the payment's rent back to the payer", async () => done("closed", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.close(signer.address, P, await payerTok(), b.payer)]], { words: `Close payment ${payment}: its rent goes back to the payer (your wallet pays the rent of the payer's token account if it has none). Only the fee is yours.` })));
+    items.push(btn("Close (anyone): the payment's rent back to the payer", async () => done("closed", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.close(signer.address, P, await payerTok(), b.payer)]], { words: `Close payment ${payment}: its rent returns to the payer. You pay the fee, and the payer's token account rent if it has none.` })));
   }
   box.replaceChildren(...items);
 }
@@ -488,8 +488,8 @@ let bridge = null;
  *  `seatOf()` is the chosen one. */
 function seatPicker(b) {
   const listed = [...(b.seat ? [b.seat] : []), ...b.neutral];
-  const seatSel = h("select", {}, [...listed.map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)), ...(b.images.length ? [h("option", { value: "" }, "an attested seat (its address beside)")] : [])]);
-  const other = b.images.length ? h("input", { class: "wide", spellcheck: "false", placeholder: "an attested seat running an image the payment lists (its address)" }) : null;
+  const seatSel = h("select", {}, [...listed.map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)), ...(b.images.length ? [h("option", { value: "" }, "an attested seat: type its address")] : [])]);
+  const other = b.images.length ? h("input", { class: "wide", spellcheck: "false", placeholder: "attested seat address (a listed image)" }) : null;
   if (other) { other.hidden = !!listed.length; seatSel.onchange = () => { other.hidden = seatSel.value !== ""; }; }
   const seatOf = () => {
     const s = seatSel.value || other?.value.trim() || "";
@@ -511,24 +511,24 @@ function provePanel(payment, b, url, ready) {
   const urlIn = h("input", { class: "wide", value: url || "", spellcheck: "false", placeholder: `https://${b.name}/…` });
   const checkUrl = () => { const u = urlIn.value.trim(); if (!eq(getTemplate(u).digest, b.template) || parseUrl(u).host !== b.name) throw new Error("that URL's request is not the payment's (its template digest differs)"); return u; };
   box.append(h("label", {}, "The payment's URL ", urlIn));
-  box.append(h("p", { class: "notice" }, `Whoever proves, a reading releases the payment only if its value meets the condition. ${b.seat ? "The payer's own seat releases it with one reading; when it is silent, " : "The terms name no seat of the payer's: "}${b.q} of the neutral seats${b.images.length ? " (listed, or attested seats running an image the terms list: anyone may run one, the payee too)" : ""} release it, through any route below.`));
+  box.append(h("p", { class: "notice" }, `A reading releases the payment only if its value meets the condition. ${b.seat ? "One reading through the payer's seat is enough; otherwise " : ""}${b.q} neutral seat${b.q > 1 ? "s" : ""}${b.images.length ? " (listed, or attested on a listed image: anyone may run one, the payee too)" : ""} release it, by any route below.`));
   box.append(tabPoolCard(payment, b, checkUrl, ready));
   // (b) The project's devnet prover through the project's seat.
   const poolSeat = svc.seat && b.neutral.includes(svc.seat) && svc.seatServers?.includes(b.name);
   const devAccepted = !b.provers.length || b.provers.includes(svc.prover);
   if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
-    h("p", { class: "notice" }, `A pool request listing the devnet prover daemon (${short(svc.prover)}) first${b.provers.length > 1 ? ", the payment's other listed provers after it" : b.provers.length ? "" : ", alone (the payment takes neutral readings from any prover)"}, and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a payment that matters, the seat is the payer's own or a neutral one neither party runs. It costs you only transaction fees and the request's rent, which this page returns by closing the request once the payment has its reading: the daemon and the seat charge nothing on devnet.`),
+    h("p", { class: "notice" }, `A pool request listing the devnet prover (${short(svc.prover)})${b.provers.length > 1 ? " first, then the payment's other listed provers," : ""} and the project's seat (${short(svc.seat)}). Both run on one machine of the project's author, whose operator could forge a reading alone. Fine for a trial; for a payment that matters, use a neutral seat neither party runs. Free on devnet: you pay transaction fees, and the request's rent returns when the page closes it.`),
     poolSeat && devAccepted ? h("button", { onclick: guard(() => poolProve(payment, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, devnet: true })), disabled: !ready }, "Ask the devnet prover")
-      : h("p", { class: "dim" }, poolSeat ? `Not for this payment: its neutral readings count only from the provers it lists (${b.provers.map(short).join(", ")}), and the devnet prover is not one.` : `Not for this payment: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
+      : h("p", { class: "dim" }, poolSeat ? `Not for this payment: it takes neutral readings only from ${b.provers.map(short).join(", ")}.` : `Not for this payment: it needs the project's seat as a neutral seat, and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
   // (c) Your own prover through the bridge, for the queries it asks.
   const why = bridgeRefusal(L, b);
   if (why) {
-    box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn-sol prover bridge"), h("p", { class: "dim" }, `Not for this payment: ${why}. The pool prover above asks its query exactly, whatever it is; so does pqtlsn-sol escrow ask.`)));
+    box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn-sol prover bridge"), h("p", { class: "dim" }, `Not for this payment: ${why}. The pool route above asks any query exactly, as does pqtlsn-sol escrow ask.`)));
     return box;
   }
-  const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the link pqtlsn-sol prover bridge printed (…#bridge=127.0.0.1:PORT&token=…)" });
+  const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the bridge's link: …#bridge=127.0.0.1:PORT&token=…" });
   const seatSel = h("select", {}, [...(b.seat ? [b.seat] : []), ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
-  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebTransport (a seat in a browser tab dials your prover)"));
+  const reach = h("select", {}, h("option", { value: "tcp" }, "TCP (a seat daemon)"), h("option", { value: "direct" }, "WebTransport (a seat tab dials your prover)"));
   const tcp = h("input", { name: "tcp", value: svc.seatTcp || "", spellcheck: "false" });
   const tcpRow = h("label", {}, "TCP address ", tcp);
   const cmd = h("pre", {});
@@ -540,7 +540,7 @@ function provePanel(payment, b, url, ready) {
   reach.onchange = showCmd;
   showCmd();
   box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn-sol prover bridge"),
-    h("p", { class: "notice" }, "A browser cannot be the prover: it needs the native prover, pqtlsn-sol, on your machine. Build it from source (docs/BUILDING.md), then run this (docs/RUNNING_A_PROVER.md) and paste the link it prints. The bridge creates a request asking exactly this question, proves it with the seat you choose, and leaves it open; this page submits it to the payment and then asks the bridge to settle and close it, which returns its rent to the bridge's keypair. Name the payer's own seat when it serves (one reading through it releases the payment), or a neutral one. A seat in a browser tab is reached by dialing your prover (WebTransport: your prover needs an address the tab can reach; the page shows what to give the seat's holder). If yours has none, a pool prover serves the tab (above)."),
+    h("p", { class: "notice" }, "A browser cannot be the prover. Build pqtlsn-sol (docs/BUILDING.md), run the lines below (docs/RUNNING_A_PROVER.md), and paste the link it prints. The bridge asks exactly this question through the seat you choose. The page submits the reading, then has the bridge settle and close the request; its rent returns to the bridge's keypair. A seat tab dials your prover over WebTransport, so your prover needs an address the tab can reach. If it has none, use a pool prover (above)."),
     cmd,
     h("div", { class: "row" }, link), h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "reached by ", reach), tcpRow),
     h("button", { onclick: guard(() => bridgeProve(payment, b, checkUrl(), link.value.trim(), seatSel.value, reach.value, { tcp: tcp.value.trim() })), disabled: !ready }, "Prove through my bridge")));
@@ -566,14 +566,14 @@ function tabPoolCard(payment, b, checkUrl, ready) {
   const dev = !C.custom && C.name === "devnet" ? proverLink(svc.proverDirect) : null;
   const { seatSel, seatOf } = seatPicker(b);
   const proverIn = h("input", { class: "wide", value: dev ? svc.prover : "", spellcheck: "false", placeholder: "the pool prover's Solana address" });
-  const regIn = h("input", { class: "wide", value: dev || "", spellcheck: "false", placeholder: "its registration (hex), or direct=…&wss=…, as pqtlsn-sol prover registration prints it" });
+  const regIn = h("input", { class: "wide", value: dev || "", spellcheck: "false", placeholder: "registration hex, or direct=…&wss=… (pqtlsn-sol prover registration)" });
   // Blank: the fees a stock prover and seat take for this request (its template, checked, the default response limits), as the CLI offers them.
   const feeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" }), seatFeeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" });
   const give = h("pre", {});
   const terms = () => {
     const prover = proverIn.value.trim(), link = regIn.value.trim();
     if (!isAddress(prover)) throw new Error("the pool prover: its Solana address");
-    if (!isProverLink(link)) throw new Error("the pool prover's registration: hex, or direct=…&wss=…, as pqtlsn-sol prover registration prints it");
+    if (!isProverLink(link)) throw new Error("the pool prover's registration: hex, or direct=…&wss=… (pqtlsn-sol prover registration prints it)");
     const fee = (i) => (i.value.trim() ? units(i.value) : null);
     return { seat: seatOf(), prover, link, proverFee: fee(feeIn), seatFee: fee(seatFeeIn) };
   };
@@ -581,10 +581,10 @@ function tabPoolCard(payment, b, checkUrl, ready) {
   for (const i of [proverIn, regIn]) i.oninput = showGive;
   showGive();
   return h("div", { class: "card" }, h("b", {}, "A seat in a browser tab, served by a pool prover"),
-    h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover daemon on bb2, its registration built into this page)" : ""}: the seat's tab dials the prover, which runs the session, commits the reading and is paid the prover fee. Nothing runs in the middle, and you need no prover of your own. Name the payer's own seat when it serves (one reading through it releases the payment), or a neutral one: when the payer's seat is silent, or the terms name none, q neutral readings release it all the same${b.images.length ? ", and any attested seat running an image the terms list counts as a neutral seat (name its address)" : ""}. The prover cannot forge a reading the seat helped open; the seat is what you trust. The request lists that prover first, alone able to commit for ${L.request_consts.PROVER_WINDOW_SLOTS} slots; then the payment's other listed provers, the ones whose neutral readings it takes, may (a payment listing none gets your prover alone, the request its to the deadline).`),
+    h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover on bb2; its registration is built in)" : ""}. The seat's tab dials the prover, which runs the session, commits the reading and earns the prover fee. You need no prover of your own. The prover cannot forge a reading the seat helped open: the seat is what you trust. The prover alone may commit for ${L.request_consts.PROVER_WINDOW_SLOTS} slots; then the payment's other listed provers may.${b.images.length ? " An attested seat on a listed image counts as neutral: name its address." : ""}`),
     h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "prover fee (DREGG) ", feeIn), h("label", {}, "seat fee (DREGG) ", seatFeeIn)),
     h("div", { class: "row" }, h("label", {}, "pool prover ", proverIn)), h("div", { class: "row" }, h("label", {}, "its registration ", regIn)),
-    h("p", {}, "Give the seat's holder this registration, to paste into their seat tab (the page that made the seat, which holds its keys) and press Serve; that tab then serves whenever an open request lists the seat. Before the seat exists, the link below opens the seat page with it filled in:"), give,
+    h("p", {}, "Give the seat's holder this registration. They paste it into their seat tab (the one holding the seat's keys) and press Serve; the tab then serves every open request that lists the seat. For a seat not yet made, the link opens the seat page with it filled in:"), give,
     h("button", { onclick: guard(() => {
       const t = terms(), url = checkUrl(), stock = defaultFees(L, getTemplate(url).encoded.length, true);
       return poolProve(payment, b, url, { seat: t.seat, prover: t.prover, proverFee: t.proverFee ?? stock.prover, seatFee: t.seatFee ?? stock.seat, tab: t });
@@ -599,14 +599,14 @@ function tabPoolCard(payment, b, checkUrl, ready) {
  *  window (PROVER_WINDOW_SLOTS) has passed. A payment listing none gets the chosen prover alone: the
  *  request is that prover's to its deadline. */
 function requestProvers(b, seat, chosen) {
-  if (b.provers.length && seat !== b.seat && !b.provers.includes(chosen)) throw new Error(`the prover ${chosen} is not one the payment takes neutral readings from (${b.provers.join(", ")}): its reading through a neutral seat would not count`);
+  if (b.provers.length && seat !== b.seat && !b.provers.includes(chosen)) throw new Error(`prover ${chosen}: the payment takes neutral readings only from ${b.provers.join(", ")}, so its reading would not count`);
   return [chosen, ...b.provers.filter((p) => p !== chosen)].slice(0, L.request_consts.MAX_PROVERS);
 }
 
 /** The provers `list` (from `requestProvers`) of a request made at about `slot`, in words. */
 function proversWords(list, slot) {
-  if (list.length === 1) return `listing the prover ${list[0]} alone (the request is its to the deadline)`;
-  return `listing the prover ${list[0]} (first) and ${list.slice(1).join(", ")} (from slot ${slot + BigInt(L.request_consts.PROVER_WINDOW_SLOTS)} or a little later: ${L.request_consts.PROVER_WINDOW_SLOTS} slots after the request lands, should the first not have answered)`;
+  if (list.length === 1) return `prover ${list[0]} alone, to the deadline`;
+  return `prover ${list[0]} first, then ${list.slice(1).join(", ")} from about slot ${slot + BigInt(L.request_consts.PROVER_WINDOW_SLOTS)} (${L.request_consts.PROVER_WINDOW_SLOTS} slots after it lands) if the first has not answered`;
 }
 
 /** A pool request for the payment's question naming the one seat `o.seat` and the provers
@@ -617,7 +617,7 @@ function proversWords(list, slot) {
 async function poolProve(payment, b, url, o) {
   const svc = C.services, key = flowKey(payment);
   if (pending.get(key)) throw new Error("a reading you asked for is not finished: resume it");
-  if (!svc.builder) throw new Error("this page knows no builders' wallet on this cluster, which a request pays: make the request with pqtlsn-sol request create --pool");
+  if (!svc.builder) throw new Error("no builders' wallet known on this cluster (a request pays one): use pqtlsn-sol request create --pool");
   const spki = b.nameOnly ? (b.name === "crates.io" ? unhex((await cratesIoKeys())[0] || "") : null) : b.keys[0];
   if (!spki || spki.length !== 32) throw new Error("a pool request pins the server's key, and this payment names none this page knows");
   const provers = requestProvers(b, o.seat, o.prover);
@@ -641,7 +641,7 @@ async function poolProve(payment, b, url, o) {
   let p = null;
   try {
     await send(up.txs, {
-      spend: { tokens: fees, rentBytes: [10240, 165], words: `A pool request ${r} to sol-pqtlsn, ${proversWords(provers, slot)}${o.devnet ? " (the devnet prover daemon first)" : ""} and naming the seat ${o.seat}, prover fee ${tokens(o.proverFee)} and seat fee ${tokens(o.seatFee)} (with the builders' shares, ${tokens(fees)} from your DREGG account into the request's escrow, paid out as the request ends; an expired request returns them): first its template, ${tpl.encoded.length} bytes in a template buffer of yours, then the request. The rent of the three accounts (the request's counted here at the most a program may create in one call, 10 KiB) comes back when this page closes the request, once the payment has its reading.` },
+      spend: { tokens: fees, rentBytes: [10240, 165], words: `Create pool request ${r} to sol-pqtlsn: seat ${o.seat}, ${proversWords(provers, slot)}. Fees: prover ${tokens(o.proverFee)}, seat ${tokens(o.seatFee)}; ${tokens(fees)} with the builders' shares, held in the request's escrow and returned if it expires. Its template (${tpl.encoded.length} bytes) goes first, in a buffer of yours. The rent of three accounts (the request's counted at the 10 KiB maximum) returns when the page closes the request.` },
       onSigned: (sigs, lastValid) => { p = { route: "pool", request: r, sig: sigs[sigs.length - 1], lastValid }; pending.set(key, p); blog(h("span", {}, "signed: the request's transaction ", txLink(p.sig))); },
     });
   } catch (e) {
@@ -649,8 +649,8 @@ async function poolProve(payment, b, url, o) {
     blog(`${e.message}: this page follows the request from the chain`, "warn");
   }
   blog(h("span", {}, "pool request ", addr(r, explorerLink(C, `request/${r}`)), o.tab
-    ? [". The seat's tab serves once it sees the request (finalized, about 13 s) with the prover's registration pasted and Serve pressed: ", h("pre", {}, seatPageLink(o.tab.link)), "The prover finds the request when it next looks, waits for the tab to dial it, runs the session, commits, and the tab releases: a few minutes."]
-    : ". The daemon polls every 20 s, runs the session with its seat, commits the response with the seat's endorsement, and opens it on-chain once the seat released: about one to two minutes."));
+    ? [". The seat's tab serves it once finalized (about 13 s), with the registration pasted and Serve pressed: ", h("pre", {}, seatPageLink(o.tab.link)), "Then the prover runs the session and commits, and the tab releases: a few minutes."]
+    : ". The daemon polls every 20 s, runs the session with its seat, commits, and opens the response once the seat releases: one to two minutes."));
   await carryOn(payment, b, p);
 }
 
@@ -682,7 +682,7 @@ async function bridgeProve(payment, b, url, link, seat, reach, { tcp }) {
   if (!asked || b.queryIndex !== 0) throw new Error("the bridge cannot ask exactly this payment's question");
   const f = new URLSearchParams((link.split("#")[1] || ""));
   const at = f.get("bridge"), token = f.get("token");
-  if (!at || !/^(127\.0\.0\.1|localhost):\d{1,5}$/.test(at)) throw new Error("the bridge link names a bridge on this machine: …#bridge=127.0.0.1:PORT&token=…");
+  if (!at || !/^(127\.0\.0\.1|localhost):\d{1,5}$/.test(at)) throw new Error("the bridge's link must name this machine: …#bridge=127.0.0.1:PORT&token=…");
   if (!/^[0-9a-f]{64}$/i.test(token || "")) throw new Error("the link's token is 64 hex digits");
   const call = bridgeAt(at, token);
   const hello = await call("GET", "/v1/hello");
@@ -714,12 +714,12 @@ async function carryOn(payment, b, p) {
   const save = () => pending.set(key, p);
   // The bridge's job: until it names the request.
   if (p.route === "bridge" && !p.request) {
-    if (!bridge || bridge.at !== p.at) throw new Error(`paste the link of the bridge at ${p.at} (job ${p.job}) above and press Prove: its token is kept in no storage`);
+    if (!bridge || bridge.at !== p.at) throw new Error(`paste the link of the bridge at ${p.at} (job ${p.job}) and press Prove again: its token is never stored`);
     const call = bridgeAt(bridge.at, bridge.token);
     let shownReg = false;
     for (;;) {
       const j = await call("GET", `/v1/jobs/${p.job}`);
-      if (j.registration && !shownReg) { shownReg = true; blog(h("span", {}, "Give this registration to the seat's holder, to paste into their seat tab and Serve (the tab dials your prover once the request is open): ", h("pre", {}, j.registration))); }
+      if (j.registration && !shownReg) { shownReg = true; blog(h("span", {}, "Give the seat's holder this registration to paste into their seat tab and Serve. The tab dials your prover once the request is open: ", h("pre", {}, j.registration))); }
       if (j.state === "running") { await new Promise((r) => setTimeout(r, 3000)); continue; }
       if (j.state !== "done" || !j.result?.request) { pending.drop(key); throw new Error(`the bridge's prover stopped: ${(j.log || []).slice(-3).join(" | ")}`); }
       p.request = j.result.request;
@@ -738,7 +738,7 @@ async function carryOn(payment, b, p) {
       if (fate === "expired" || fate === "failed") {
         pending.drop(key);
         if (p.route === "pool") await dropTemplate(b58decode(p.request), LL.templateBuffer(C.programs.sol, signer.publicKey, b58decode(p.request)));
-        throw new Error(`the request's creation ${fate === "failed" ? "failed" : "never landed (its blockhash aged out)"}: no request was created; ask again`);
+        throw new Error(`no request was created (its transaction ${fate === "failed" ? "failed" : "expired"}). Ask again.`);
       }
       if (fate === "landed") { pending.drop(key); throw new Error(`request ${p.request} was created and is gone: closed before the payment took it`); }
       await new Promise((r) => setTimeout(r, 5000));
@@ -756,7 +756,7 @@ async function carryOn(payment, b, p) {
         : date < b.notBefore ? `its server Date, ${when(date)}, is before the payment's ${when(b.notBefore)}`
         : date > b.deadline ? `its server Date, ${when(date)}, is after the payment's deadline, ${when(b.deadline)}`
         : !meets(b, res) ? `its value, ${res?.value ? ascii(res.value) : "none"}, does not meet the condition (${CONDITION_WORDS[b.condition]}, target ${JSON.stringify(b.target)})` : null;
-      if (unfit) blog(`the reading cannot release the payment: ${unfit}; the request is only finished`, "warn");
+      if (unfit) blog(`this reading cannot release the payment: ${unfit}. The request is only settled and closed.`, "warn");
       else if (p.route !== "bridge" && !p.merged) {
         // The reading rides in the transaction that settles and closes the request (this page is
         // its requester). A refused Submit refuses that whole transaction: then it is submitted
@@ -803,7 +803,7 @@ async function carryOn(payment, b, p) {
     }
     await new Promise((res2) => setTimeout(res2, 10000));
   }
-  throw new Error("the request is still not concluded after an hour: resume it later");
+  throw new Error("the request has not concluded after an hour: resume it later");
 }
 
 /** Reopen `request` (decoded `r`, COMMITTED, unreleased past its release end): its prover's bond
@@ -814,10 +814,10 @@ async function reopenOnce(request, r) {
   const submitter = b58encode(r.head.SUBMITTER);
   const ixs = [await createAtaIx(signer.address, submitter, C.mint), await reopenIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(request), await ata(submitter, C.mint))];
   try {
-    const [sig] = await send([ixs], { spend: { words: `Reopen request ${request}: its seat did not release by its release end, so it opens for another attempt; the prover's bond goes back to it. Your wallet pays the fee, and the rent of the prover's token account if it has none.` } });
-    blog(h("span", {}, "the seat did not release: reopened (", txLink(sig), "); the request is open for another attempt"), "warn");
+    const [sig] = await send([ixs], { spend: { words: `Reopen request ${request}: its seat did not release by its release end. It opens for another attempt, and the prover's bond returns to it. You pay the fee, and the prover's token account rent if it has none.` } });
+    blog(h("span", {}, "the seat did not release; reopened (", txLink(sig), ") for another attempt"), "warn");
   } catch (e) {
-    if (e instanceof SendError && e.outcome === "failed") { blog(`reopen refused (${e.message}): read again`, "warn"); return; }
+    if (e instanceof SendError && e.outcome === "failed") { blog(`reopen refused (${e.message}); reading again`, "warn"); return; }
     throw e;
   }
 }
@@ -825,7 +825,7 @@ async function reopenOnce(request, r) {
 /** Submit `request` to the payment; a reading the payment already took (DUPLICATE) is taken, not failed. */
 async function submitOnce(payment, request) {
   try {
-    const [sig] = await send([[await submitIx(payment, request)]], { spend: { words: `Submit request ${request}'s reading to payment ${payment}. Only the fee is yours.` } });
+    const [sig] = await send([[await submitIx(payment, request)]], { spend: { words: `Submit request ${request}'s reading to payment ${payment}. You pay only the fee.` } });
     blog(h("span", {}, "✓ submitted (", txLink(sig), ")"), "ok");
   } catch (e) {
     if (e instanceof SendError && e.outcome === "failed" && /\b(0x15|Custom":21|Custom":3)\b|code (21|3):/.test(e.message)) { blog("the payment has this reading already (or no longer takes one)"); return; }
@@ -838,7 +838,7 @@ async function submitOnce(payment, request) {
  *  the request's state has done. */
 async function finish(p, r, lead = []) {
   if (p.route === "bridge") {
-    if (!bridge || bridge.at !== p.at) throw new Error(`paste the link of the bridge at ${p.at} above and press Prove to let it close request ${p.request} (or wait out CLOSE_GRACE: anyone may then)`);
+    if (!bridge || bridge.at !== p.at) throw new Error(`paste the link of the bridge at ${p.at} and press Prove, so it closes request ${p.request}. After CLOSE_GRACE anyone may.`);
     const call = bridgeAt(bridge.at, bridge.token);
     const { job } = await call("POST", `/v1/jobs/${p.job}/finish`).catch(async (e) => (/no request open/.test(e.message) ? { job: null } : Promise.reject(e)));
     for (let j = job != null ? await call("GET", `/v1/jobs/${job}`) : { state: "done" }; j.state === "running"; j = await call("GET", `/v1/jobs/${job}`)) await new Promise((res) => setTimeout(res, 2000));
@@ -868,7 +868,7 @@ async function finish(p, r, lead = []) {
     ixs.push(await settleIx({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(p.request), seat, await ata(prover, C.mint), reqTok, ownerTok, await ata(wallet, C.mint)));
   }
   ixs.push(...await closeSettledIxs({ L, pda, program: C.programs.sol, mint: b58decode(C.mint) }, b58decode(me), b58decode(p.request), hd, reqTok));
-  const [sig] = await send([ixs], { spend: { words: `${lead.length ? `Submit its reading to the payment, then ${hd.SETTLED ? "" : "settle and "}close` : `${hd.SETTLED ? "C" : "Settle and c"}lose`} request ${p.request}: its fee escrow pays as the base program says, then its rent comes back to whoever paid it. Your wallet pays the fee and the rent of any token account the settlement needs that does not exist.` } });
+  const [sig] = await send([ixs], { spend: { words: `${lead.length ? `Submit its reading to the payment, then ${hd.SETTLED ? "" : "settle and "}close` : `${hd.SETTLED ? "C" : "Settle and c"}lose`} request ${p.request}. Its fee escrow pays out by the base program's rules; its rent returns to whoever paid it. You pay the fee, and the rent of any missing token account the settlement needs.` } });
   blog(h("span", {}, `✓ ${lead.length ? "submitted, " : ""}settled and closed (`, txLink(sig), ")"), "ok");
 }
 

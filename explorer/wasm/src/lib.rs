@@ -203,7 +203,9 @@ mod tests {
         let stream = [&ok[..], busy, &ok[..40]].concat();
         walk(&[q], 3, &stream, &mut out);
         assert_eq!(out[..10], [2, 0, 0, 0, 3, 0, 0, 0, 0, 0], "two whole responses, a third begun, no splitter error, not at a boundary");
-        assert_eq!(entry(&out, 0), (0, 0, ENTRY_WHOLE, 200, 1_796_934_029));
+        // The query reads to the value's first occurrence (`whole` 0, as every builder makes it):
+        // the 200 is read whole and its body after the value counted, not parsed.
+        assert_eq!(entry(&out, 0), (0, 0, ENTRY_WHOLE | ENTRY_FIRST_MATCH, 200, 1_796_934_029));
         assert_eq!(value(&out, 0, 0), b"1796934029");
         let (code, query, flags, status, _) = entry(&out, 1);
         assert!(code != 0 && query == 0 && flags == ENTRY_WHOLE && status == 429, "a 429 is a whole response that answers nothing");

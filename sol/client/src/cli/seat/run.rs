@@ -124,6 +124,9 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
         ctx.name,
         hex(&pqtlsn_crypto::keccak::sha3_256(&identity.public_key()))
     ));
+    if let Some(l) = profile::one_suite_floors_line(&s.one_suite_floors()) {
+        out.note(format!("seats.{name}: {l}"));
+    }
     let settler = {
         let (ctx, payer, open_lamports) = (ctx.clone(), payer.clone(), s.open_lamports);
         Box::new(move |log: daemon::Log| crate::seat_host::settle_loop(&ctx, &seat, &payer, open_lamports, &log)) as Work
@@ -237,6 +240,9 @@ fn run_attested(g: &Global, ctx: Ctx, name: &str, id: &image::Identity, image_fi
     }
     let mut ctx = super::supervise::identity_ctx(g, id)?;
     let plan = attested_seat::Plan::of(&ctx.profile, name, None)?;
+    if let Some(l) = ctx.profile.seats.get(name).and_then(|s| profile::one_suite_floors_line(&s.one_suite_floors())) {
+        out.note(format!("seats.{name}: {l}"));
+    }
     let open_lamports = ctx.profile.seats.get(name).map_or(crate::finish::SEAT_OPEN_LAMPORTS, |s| s.open_lamports);
     let pool = Arc::new(image::Pool::open(Path::new(image::POOL_DIR), &image)?);
     let log = log_of(&plan.serve)?;

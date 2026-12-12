@@ -298,6 +298,9 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
         names.iter().cloned().chain(direct.as_ref().map(|d| format!("tabs that dial {}", d.at))).collect::<Vec<_>>().join(", "),
         b58(&token),
     ));
+    if let Some(l) = profile::one_suite_floors_line(&cfg.one_suite_floors()) {
+        out.note(format!("prover: {l}"));
+    }
     let warm = warm_pool(&ctx, &cfg.warm, &seats, seed);
     out.note(match &warm {
         Some(w) => {
