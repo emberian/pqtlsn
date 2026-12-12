@@ -384,8 +384,9 @@ async function viewRequest(out, addr, show, alive) {
   // A list's responses 1.. keep their rows in the request's results account, at its seeded address.
   let resultsData = null;
   if (r && r.head.N_REQUESTS > 1) {
-    const ra = await ctx.rpc.account(L.resultsAccount(P(), key(r.head.REQUESTER), addr)).catch(() => null);
-    resultsData = ra && ra.owner === P() ? ra.data : null;
+    const at = L.resultsAccount(P(), key(r.head.REQUESTER), addr);
+    const ra = await ctx.rpc.account(at).catch(() => null);
+    resultsData = ra && ra.owner === P() ? { address: at, data: ra.data } : null;
   }
   if (r) out.append(requestFields(r, addr, resultsData));
   show();
@@ -483,7 +484,7 @@ function requestFields(r, addr, resultsData) {
   const queryRows = r.queries.map((qq, k) => h("tr", {}, h("td", {}, k), h("td", { class: "wrap" }, queryWords(qq))));
   // Each response's entry and values: response 0's in this account, the others' in its results
   // account (read at its seeded address), as account::response reads them.
-  const responses = L.responses(r, addr, resultsData);
+  const responses = L.responses(r, addr, P(), resultsData);
   const responseRows = responses.map((x) => h("tr", {}, h("td", {}, x.i),
     h("td", {}, !concluded ? h("span", { class: "dim" }, "not concluded") : x.read ? [`read whole · ${codeWords(x.entry.code, L.L)}`, x.entry.code ? `, query ${x.entry.query}` : ""] : h("span", { class: "dim" }, "not read to its end")),
     h("td", {}, x.read && x.entry.date ? when(Number(x.entry.date)) : "—"),
@@ -681,7 +682,7 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
   // Each response read whole stands on its own (account::response) when the request concluded
   // FULFILLED, UNANSWERED or NO_ANSWER and every query matched it.
   const concludes = outcome && ["FULFILLED", "UNANSWERED", "NO_ANSWER"].includes(outcome.state);
-  const stored = r ? L.responses(r, o.request, resultsData) : null;
+  const stored = r ? L.responses(r, o.request, P(), resultsData) : null;
   const whole = walk ? walk.messages.filter((m) => m.whole) : [];
   const rows = whole.map((m) => {
     const st = stored?.[m.i] || null;

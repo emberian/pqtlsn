@@ -334,15 +334,19 @@ export class Layouts {
   /** Each response of a decoded request `r` (`request`) at address `request`: `{ i, entry, read,
    *  values, usable }`. `read`: the program read it to its end (`i` below RESPONSES and its entry
    *  whole); `values` each query's `{ code, kind, value }` as the program wrote them (response 0's
-   *  in the request account, the others' in `results`, the results account's data, or null where
-   *  that account is not given or is not this request's); `usable`: what `account::response`
-   *  returns it for (a concluded FULFILLED, UNANSWERED or NO_ANSWER request, read, every query
-   *  matched). */
-  responses(r, request, results = null) {
+   *  in the request account, the others' in `results`, `{ address, data }` of the results account as
+   *  read, or null where that account is not given or is not this request's: as `account::response`,
+   *  taken only at the address `resultsAccount` derives for the request under `program`, since the
+   *  request's response buffer carries the same head at a length its submitter chose); `usable`:
+   *  what `account::response` returns it for (a concluded FULFILLED, UNANSWERED or NO_ANSWER
+   *  request, read, every query matched). */
+  responses(r, request, program, results = null) {
     const h = r.head, c = this.L.request_consts, S = this.L.states;
     const q = r.queries.length, n = Math.min(h.N_REQUESTS, c.MAX_REQUESTS);
     const len = n > 1 ? c.RESULTS_HEAD + (n - 1) * q * c.RESULT_ROW_LEN : 0;
-    const resultsOk = n <= 1 || (!!results && results.length === len && eq(results.subarray(0, c.RESULTS_HEAD), key(request)));
+    const resultsOk = n <= 1 || (!!results && eq(key(results.address), this.resultsAccount(program, h.REQUESTER, request))
+      && results.data.length === len && eq(results.data.subarray(0, c.RESULTS_HEAD), key(request)));
+    if (results && resultsOk) results = results.data;
     const concluded = [S.FULFILLED, S.UNANSWERED, S.NO_ANSWER].includes(h.STATE);
     const out = [];
     for (let i = 0; i < n; i++) {

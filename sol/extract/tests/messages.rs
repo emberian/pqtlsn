@@ -112,7 +112,7 @@ fn an_interim_response_is_skipped_inside_its_exchange() {
         vec![[early.clone(), a.clone()].concat()],
         vec![a.clone(), [cont.clone(), early.clone(), b.clone()].concat(), a.clone()],
         vec![[early.clone(), a.clone()].concat(), [early.clone(), a.clone()].concat()],
-        vec![b"HTTP/1.1 199 X\r\n\r\n".to_vec(), a.clone()].concat().chunks(usize::MAX).map(<[u8]>::to_vec).collect(),
+        vec![[b"HTTP/1.1 199 X\r\n\r\n".to_vec(), a.clone()].concat()],
     ];
     for parts in &cases {
         let stream = parts.concat();

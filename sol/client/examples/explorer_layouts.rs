@@ -307,6 +307,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("N_COUNTED", F::N_COUNTED, 1, "u8 (seats that showed it)"),
                     ("ID_LEN", F::ID_LEN, 1, "u8"),
                     ("LATEST_LISTED", F::LATEST_LISTED, 1, "u8"),
+                    ("ATTESTATION_SLOT", F::ATTESTATION_SLOT, 8, "u64 (the attestation's CREATED_SLOT, in the seeds: the flag of the attestation as created)"),
                     ("CREATED_SLOT", F::CREATED_SLOT, 8, "u64"),
                     ("CONFIRMED_SLOT", F::CONFIRMED_SLOT, 8, "u64"),
                     ("LATEST_DATE", F::LATEST_DATE, 8, "u64 (unix s)"),
