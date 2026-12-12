@@ -10,8 +10,13 @@
 //! # Segments: following a server `KeyUpdate`
 //!
 //! [`check`] reads a response in segments: a segment ends after every record of 27 bytes (the
-//! only size of a record whose inner plaintext is one `KeyUpdate`, which the rule follows) and at
-//! the end. Each segment is one run of the steps below ([`check_segment`]), under the key of its
+//! only size of a record whose inner plaintext is one `KeyUpdate`, which the rule follows), once
+//! it holds [`SEGMENT_RECORDS`] records, and at the end. Each stage of a run holds the material of
+//! every record of its segment at once (at a seat under the authenticated engine about 47 MiB a
+//! record made on demand), so bounding a segment bounds what a check holds, whatever the response
+//! limit lets the server send: a seat books one segment (`crate::daemon::session_memory`), and every
+//! limit the chain allows is one a seat can book. Each segment is one run of the steps below
+//! ([`check_segment`]), under the key of its
 //! generation, from the sequence number where the last one stopped. After a segment the commit
 //! rule (`pqtlsn_wire::check::step`, `updates`) says, from what both parties learned, whether its
 //! last record moved the server to its next traffic secret: then `SATS_(n+1)` is derived from the
@@ -114,7 +119,8 @@
 //! starts: they are derived from the kept secret on the rule's verdict on the previous segment,
 //! which both parties hold before the next run's first stage. So each run is the run argued
 //! above, and a pass on a record the server did not send has probability at most
-//! `(Σ_i (k_i − 1) + N + S)/2^128 + S/p` for `S` segments (`S = 1` without a 27-byte record). What
+//! `(Σ_i (k_i − 1) + N + S)/2^128 + S/p` for `S` segments (`S = 1` for a response of at most
+//! [`SEGMENT_RECORDS`] records without a 27-byte one). What
 //! "once" protects is kept record by record: no record is checked twice, and a failed or aborted
 //! segment ends the check (`SessionParty::check_response` runs once per session); the seat that
 //! stops after seeing a segment's verdicts or a coin cannot have any record judged again.
@@ -455,12 +461,18 @@ pub fn check<E: Engine>(e: &mut E, sats: &[Handle], records: &[Vec<u8>]) -> Resu
     Ok(verdicts)
 }
 
-/// Where [`check`]'s segments end: after every record of `5 + 6 + 16` bytes, and at the end.
+/// The most records one segment of [`check`] reads (module documentation, "Segments"): sixteen,
+/// about 1.5 M AND gates of material at once, against one more MAC check (about 36 k AND) and the
+/// rounds of one more run for every sixteen records past them.
+pub const SEGMENT_RECORDS: usize = 16;
+
+/// Where [`check`]'s segments end: after every record of `5 + 6 + 16` bytes, once a segment holds
+/// [`SEGMENT_RECORDS`] records, and at the end.
 fn segments(records: &[Vec<u8>]) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
     for (i, r) in records.iter().enumerate() {
-        if is_key_update_size(r) || i + 1 == records.len() {
+        if is_key_update_size(r) || i + 1 - start == SEGMENT_RECORDS || i + 1 == records.len() {
             out.push(start..i + 1);
             start = i + 1;
         }
@@ -729,18 +741,13 @@ fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_
     }
 }
 
-/// Inner plaintext bytes, per record, of the response a checked session's preprocessing is made
-/// for ([`sizing`]): a `NewSessionTicket` (up to 256 bytes), the HTTP answer in one record of up
-/// to 4 KiB, and `close_notify`. That is what a server sends for an API answer (one ticket, which
-/// the check reads as a record, one application record, the close); a response with more or
-/// longer records makes the rest of its material on demand.
-pub const EXPECTED_RESPONSE: [usize; 3] = [256, 4096, 3];
-
 /// What the check costs a session whose response has inner plaintexts of `inner` bytes, record
-/// by record: every stage it evaluates (the server-key stage included), built on placeholder
-/// handles and challenges (the gate count moves slightly with the challenges' constant bits),
-/// and the number of `F_p` products of its ladders and commitments (each takes 130 authenticated
-/// bits of OT).
+/// by record (a checked session's preprocessing is made for
+/// [`pqtlsn_wire::records::EXPECTED_RESPONSE`] per request; a response with more or longer records
+/// makes the rest of its material on demand): every stage it evaluates, the server-key stage and
+/// each segment's ([`segments`]), built on placeholder handles and challenges (the gate count moves
+/// slightly with the challenges' constant bits), and the number of `F_p` products of its ladders
+/// and commitments (each takes 130 authenticated bits of OT).
 #[must_use]
 pub fn sizing(inner: &[usize]) -> (Vec<Stage>, usize) {
     let mut prg = pqtlsn_crypto::rng::Prg::new(&[0x5a; 32], 0);
@@ -754,21 +761,23 @@ pub fn sizing(inner: &[usize]) -> (Vec<Stage>, usize) {
         })
         .collect();
     let parsed: Vec<(&[u8], &[u8])> = records.iter().map(|r| split(r).expect("a sizing record")).collect();
-    let cts: Vec<&[u8]> = parsed.iter().map(|(ct, _)| *ct).collect();
-    let tags: Vec<&[u8]> = parsed.iter().map(|(_, t)| *t).collect();
-    let ids: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-    let n = records.len();
-    let kept: Vec<Vec<Handle>> = (0..n).map(|_| vec![0; KEPT_PER_RECORD]).collect();
-    let coins = prg.seed();
-    let mu = mus(&prg.seed(), n);
-    let stages = vec![
-        server_keys_stage(&[0; 256], 0).expect("256 handles"),
-        key_blocks_stage(&[0; 352], 0, 0, &cts),
-        fixed_stage(&ids),
-        record_stage(&vec![0; 780 * n], &kept, &tags, (challenge(&coins, 1), challenge(&coins, 2)), &coins, &ids),
-        verdict_stage(&vec![0; 131 * n], &kept, &mu, (&coins, &coins), &ids),
-    ];
-    let products = cts.iter().map(|ct| 2 * mac_blocks(ct).len() - 1).sum();
+    let mut stages = vec![server_keys_stage(&[0; 256], 0).expect("256 handles")];
+    for seg in segments(&records) {
+        let cts: Vec<&[u8]> = parsed[seg.clone()].iter().map(|(ct, _)| *ct).collect();
+        let tags: Vec<&[u8]> = parsed[seg.clone()].iter().map(|(_, t)| *t).collect();
+        let ids: Vec<&[u8]> = records[seg.clone()].iter().map(Vec::as_slice).collect();
+        let n = seg.len();
+        let kept: Vec<Vec<Handle>> = (0..n).map(|_| vec![0; KEPT_PER_RECORD]).collect();
+        let coins = prg.seed();
+        let mu = mus(&prg.seed(), n);
+        stages.extend([
+            key_blocks_stage(&[0; 352], 0, seg.start as u64, &cts),
+            fixed_stage(&ids),
+            record_stage(&vec![0; 780 * n], &kept, &tags, (challenge(&coins, 1), challenge(&coins, 2)), &coins, &ids),
+            verdict_stage(&vec![0; 131 * n], &kept, &mu, (&coins, &coins), &ids),
+        ]);
+    }
+    let products = parsed.iter().map(|(ct, _)| 2 * mac_blocks(ct).len() - 1).sum();
     (stages, products)
 }
 
@@ -1473,6 +1482,48 @@ mod tests {
             assert!(v.iter().all(|x| x.pass && !x.key_update), "asymmetric={asym}: {v:?}");
             assert_eq!(commit_rule(&six, &v, true, NONE), Ok(5));
         }
+    }
+
+    /// Segments hold at most [`SEGMENT_RECORDS`] records, end after every 27-byte record, and
+    /// cover every record once, in order.
+    #[test]
+    fn a_segment_holds_at_most_sixteen_records_and_ends_after_every_key_update_size() {
+        let recs = |lens: &[usize]| lens.iter().map(|l| vec![0u8; 5 + l + 16]).collect::<Vec<_>>();
+        assert_eq!(segments(&recs(&[100; 16])), [0..16]);
+        assert_eq!(segments(&recs(&[100; 17])), [0..16, 16..17]);
+        assert_eq!(segments(&recs(&[100; 40])), [0..16, 16..32, 32..40]);
+        let mut lens = vec![100; 20];
+        lens[3] = 6;
+        assert_eq!(segments(&recs(&lens)), [0..4, 4..20], "a key update size ends a segment and the count starts again");
+        lens[19] = 6;
+        assert_eq!(segments(&recs(&lens)), [0..4, 4..20]);
+        assert_eq!(segments(&recs(&[])), Vec::<std::ops::Range<usize>>::new());
+    }
+
+    /// A response longer than one segment: eighteen records under `SATS_0` (an answer in seventeen
+    /// pieces and `close_notify`), read in two runs, the second from sequence number 16; every
+    /// record passes and the prover commits all of them. The control, the same stream with one bit
+    /// of record 16 (the first of the second segment) flipped, fails that record alone.
+    #[test]
+    fn a_response_past_one_segment_is_checked_in_runs_numbered_on() {
+        let s0: [u8; 32] = Prg::new(&[0x5e; 32], 0).bytes(32).try_into().unwrap();
+        let mut recs: Vec<Vec<u8>> = (0..17u64)
+            .map(|i| {
+                let mut inner = format!("piece {i:02} of the answer").into_bytes();
+                inner.push(23);
+                seal_under(&s0, i, &inner)
+            })
+            .collect();
+        recs.push(seal_under(&s0, 17, &[1, 0, 21]));
+        assert_eq!(segments(&recs).len(), 2);
+        let (v, _) = run_stream(false, &recs, s0);
+        assert!(v.iter().all(|x| x.pass), "{v:?}");
+        assert_eq!(v[17].last, 21);
+        assert_eq!(commit_rule(&recs, &v, true, NONE), Ok(18));
+        let mut flipped = recs.clone();
+        flipped[16][9] ^= 1;
+        let (v, _) = run_stream(false, &flipped, s0);
+        assert_eq!(v.iter().map(|x| x.pass).collect::<Vec<_>>(), (0..18).map(|i| i != 16).collect::<Vec<_>>());
     }
 
     /// The emitted `resp_key_update` (theorem `respKeyUpdate_eval`) and the predicate an opening

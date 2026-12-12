@@ -123,6 +123,16 @@ fn pass_commit_by(chain: &Arc<FakeChain>, commit_by: u64) {
     });
 }
 
+/// `cfg` set to run a request as [`FakeChain::register`] makes it: one request under the largest
+/// limits (what a seat holds a session to, `Registration::runs`).
+fn as_registered(cfg: &mut pqtlsn_mpc::session::Config) {
+    use pqtlsn_sol_wire::account::request;
+    cfg.requests = 1;
+    cfg.max_response_records = u32::from(request::LARGEST_RECORDS);
+    cfg.max_response_bytes = request::MAX_BUFFER;
+    cfg.max_response_len = pqtlsn_mpc::session::response_ceiling(u32::from(request::LARGEST_RECORDS), request::MAX_BUFFER);
+}
+
 /// An asymmetric two-party session under chain-ordered release for request account [`ACCT`] on
 /// `chain`; the notary holds a Jorts key journaled at `journal`.
 fn chain_ordered_asymmetric(chain: &Arc<FakeChain>, posting: Arc<Posting>, journal: &std::path::Path) -> (Session, common::server::TestPki) {
@@ -177,6 +187,8 @@ fn chain_ordered_unprepared(
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
     cfg.release = pqtlsn_wire::table::Release::Deferred;
     cfg.context = context();
+    // The request's count and response limits, which a seat holds the session to.
+    chain.configure(&ACCT, &mut cfg);
     let (pki, policy) = test_pki();
     let mut s = Session::unprepared(cfg, policy).unwrap();
     let jorts = JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10), Some(journal)).unwrap();
@@ -459,6 +471,7 @@ fn early_secret_forgery(deviate: bool) {
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
     cfg.release = pqtlsn_wire::table::Release::Deferred;
     cfg.context = context();
+    view.configure(&ACCT, &mut cfg);
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
     session.set_identity(NOTARY, Arc::new(seat_link()));
@@ -520,6 +533,7 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
     let mut cfg = asymmetric(NamedGroup::MlKem1024);
     cfg.release = pqtlsn_wire::table::Release::Deferred;
     cfg.context = context();
+    chain.configure(&ACCT, &mut cfg);
     let (pki, policy) = test_pki();
     let mut session = Session::unprepared(cfg, policy).unwrap();
     let id = Arc::new(JortsSeat::new(pqtlsn_sol_seat::jorts::JortsKey::generate([4; 32], [5; 20], 10), Some(&journal)).unwrap());
@@ -587,6 +601,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
         let mut cfg = asymmetric(NamedGroup::MlKem1024);
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         cfg.context = prover.context();
+        as_registered(&mut cfg);
         pqtlsn_mpc::remote::connect_prover_with(
             cfg,
             policy,
@@ -752,6 +767,7 @@ fn an_asymmetric_hello_on_an_authenticated_only_request_is_refused_before_any_wo
         cfg.engine = engine;
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         cfg.context = prover.context();
+        as_registered(&mut cfg);
         connect_prover_with(
             cfg,
             policy.clone(),

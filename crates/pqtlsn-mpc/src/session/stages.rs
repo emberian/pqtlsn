@@ -448,7 +448,7 @@ pub(crate) fn may_check_response(cfg: &Config) -> bool {
 /// count depends slightly on the public constants folded into the circuits. [`Config::requests`]
 /// request records of `max_request_len` bytes, at sequence numbers `0..requests`. A session that
 /// may run the response check ([`may_check_response`]) includes it for a response of
-/// [`crate::respcheck::EXPECTED_RESPONSE`] per request (T3: its material made before the server
+/// [`pqtlsn_wire::records::EXPECTED_RESPONSE`] per request (T3: its material made before the server
 /// answers); a response with more or longer records makes the rest on demand.
 #[must_use]
 pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
@@ -473,7 +473,7 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
         }
     }
     if may_check_response(cfg) {
-        let expected: Vec<usize> = crate::respcheck::EXPECTED_RESPONSE.repeat(requests);
+        let expected: Vec<usize> = pqtlsn_wire::records::EXPECTED_RESPONSE.repeat(requests);
         let (check, products) = crate::respcheck::sizing(&expected);
         stages.extend(check);
         abits += 130 * products;

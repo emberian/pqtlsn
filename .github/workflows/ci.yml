@@ -203,7 +203,7 @@ jobs:
         run: node --test seat/prove.test.mjs
       - name: the seat's chain side (pqtlsn-sol-seat, with its test chain and fault injection)
         working-directory: sol
-        run: cargo test --locked -p pqtlsn-sol-seat --features test-chain,fault-injection --lib --test soltx --test prepared_chain --test chain_asymmetric
+        run: cargo test --locked --no-fail-fast -p pqtlsn-sol-seat --features test-chain,fault-injection --lib --test soltx --test prepared_chain --test chain_asymmetric
       - name: LiteSVM and host tests (every test target of the workspace)
         working-directory: sol
         # `--tests` takes every test file: one added under sol/*/tests runs here without a list to

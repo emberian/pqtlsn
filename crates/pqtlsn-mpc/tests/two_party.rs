@@ -62,7 +62,7 @@ fn unsealed_links_measurement() {
 
 /// Study T3: a deferred session that runs the response check makes the check's triples
 /// (authenticated engine) and authenticated bits (both engines) in its preprocessing, for a
-/// response of `respcheck::EXPECTED_RESPONSE`: against the test server's ticket, one HTTP record
+/// response of `pqtlsn_wire::records::EXPECTED_RESPONSE`: against the test server's ticket, one HTTP record
 /// and `close_notify`, no party makes another triple or bit once `prepare` has run, in the
 /// `response` phase or any other. The control: an HTTP record of 12 KiB, longer than the expected
 /// one, makes the rest of its ladder's bits on demand, which the same counters see.

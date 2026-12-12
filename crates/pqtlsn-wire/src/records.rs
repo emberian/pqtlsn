@@ -75,6 +75,26 @@ pub fn over_limit(lens: impl IntoIterator<Item = usize>, max_records: u32, max_b
     crossed.map_or(Over::Within, |at| Over::Crossed { at })
 }
 
+/// Inner plaintext bytes, record by record, of the response one request is expected to get: a
+/// `NewSessionTicket` (up to 256 bytes), the HTTP answer in one record of up to 4 KiB, and
+/// `close_notify`, which is what a server sends for an API answer. A checked session's
+/// preprocessing is made for one per request (`pqtlsn_mpc::respcheck`), a seat books memory per
+/// record beyond them (`pqtlsn_mpc::daemon::session_memory`), and a request whose client measured
+/// nothing of its server declares them as its response limit, which the session fee covers
+/// (`pqtlsn_sol_wire::account::request::default_limits`, `pqtlsn_sol_wire::fees`).
+pub const EXPECTED_RESPONSE: [usize; 3] = [256, 4096, 3];
+
+/// [`EXPECTED_RESPONSE`] framed as a buffer holds it (each record `5 + inner + TAG`): 4,418 bytes.
+pub const EXPECTED_RESPONSE_BYTES: usize = {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < EXPECTED_RESPONSE.len() {
+        sum += 5 + EXPECTED_RESPONSE[i] + TAG;
+        i += 1;
+    }
+    sum
+};
+
 /// Frontier depth of one record's tree: at most `1 + ceil(16,640 / 64) = 261` leaves.
 pub const RECORD_DEPTH: usize = 10;
 /// Frontier depth of the tree over records: fewer than `2^16` records per direction.

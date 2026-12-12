@@ -205,6 +205,11 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"bad signature", "the notary refused the prover's signature on the session id"),
     (b"puzzle unsolved", "the prover did not solve the hello puzzle"),
     (b"busy", "the notary is at its session cap or memory budget"),
+    (
+        crate::daemon::RESPONSE_LIMIT_BEYOND_MEMORY,
+        "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits",
+    ),
+    (crate::daemon::SESSION_BEYOND_MEMORY, "the notary's whole memory budget holds no session of this many requests and this request length"),
     (b"prepare not served", "the notary prepares sessions only for prover keys it lists, or against the puzzle its operator set for them"),
     (b"prepared for a request", "a prepared session names no request, server or response check at its hello"),
     (b"too many prepared sessions", "the notary holds as many unbound sessions as it allows, for this prover's key or in all"),
@@ -1512,13 +1517,19 @@ fn serve_notary_on(
     // its size would still fit beside it; its bind moves the booking to the bound session's.
     let admitted = match admission {
         None => None,
-        Some(a) => match if late { a.admit_prepared(crate::daemon::session_memory(&cfg)) } else { a.admit(crate::daemon::session_memory(&cfg)) } {
-            Ok(a) => Some(a),
-            Err(why) => {
-                refuse(&mut stream, b"busy");
-                return Err(MpcError::Refused(why));
+        Some(a) => {
+            if let Some(verdict) = a.never_admits(&cfg) {
+                refuse(&mut stream, verdict);
+                return Err(MpcError::Refused(refusal_reason(verdict)));
             }
-        },
+            match if late { a.admit_prepared(crate::daemon::session_memory(&cfg)) } else { a.admit(crate::daemon::session_memory(&cfg)) } {
+                Ok(a) => Some(a),
+                Err(why) => {
+                    refuse(&mut stream, b"busy");
+                    return Err(MpcError::Refused(why));
+                }
+            }
+        }
     };
     let addresses = stream.addresses();
     write_block(&mut stream, b"go")?;
@@ -1567,6 +1578,9 @@ fn serve_notary_on(
             // limit), in place, or the bind is refused as a hello would be, before the application
             // is asked.
             if let Some(place) = sp.place.as_mut() {
+                if let Some(verdict) = place.never_admits(&bound) {
+                    return Err(verdict);
+                }
                 place.bind(crate::daemon::session_memory(&bound)).map_err(|_| &b"busy"[..])?;
             }
             if let Some((hold, charged)) = admit_deferred(notary, &bound, &sid, &prover_digest, proof)? {

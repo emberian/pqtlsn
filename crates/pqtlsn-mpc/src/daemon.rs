@@ -65,7 +65,7 @@ struct Peak {
     /// Each request after the first: its record's preprocessing.
     per_request: usize,
     /// What the response check adds for the expected response of one request
-    /// ([`crate::respcheck::EXPECTED_RESPONSE`], made in the preprocessing).
+    /// ([`pqtlsn_wire::records::EXPECTED_RESPONSE`], made in the preprocessing).
     check: usize,
     /// The same for each request after the first.
     check_per_request: usize,
@@ -106,14 +106,15 @@ const MIN_RELAYED_RECORD: usize = 4 + 5 + 17;
 /// Peak memory a session is admitted for: what its engine holds at its peak for its count of
 /// requests and their length, with the response check's material when its preprocessing makes it
 /// ([`crate::session::may_check_response`]: a checked session, and every prepared one) and, when
-/// the check runs ([`Config::response_check`]), every record its response limit lets it read
-/// ([`Config::max_response_records`] and one more, at most what [`Config::max_response_len`]
-/// carries); with [`MARGIN_PCT`]; times the peers its authenticated bits are MAC'd to; plus what a
-/// peer can make each link hold ([`crate::net::LINK_HOLD`]) and the relayed response held twice
-/// (the frame as received and its records unframed). A session whose response limit lets the
-/// check read more than a seat can hold is refused by its budget. A prepared session's hello
-/// names no check, so it is booked at its expected response until its bind moves the booking to
-/// the bound configuration's ([`Admitted::bind`]).
+/// the check runs ([`Config::response_check`]), the material made on demand for the records its
+/// response limit lets it read past the expected response ([`Config::max_response_records`] and
+/// one more, at most what [`Config::max_response_len`] carries), at most one segment's
+/// ([`crate::respcheck::SEGMENT_RECORDS`]: the check holds one segment's at a time); with
+/// [`MARGIN_PCT`]; times the peers its authenticated bits are MAC'd to; plus what a peer can make
+/// each link hold ([`crate::net::LINK_HOLD`]) and the relayed response held twice (the frame as
+/// received and its records unframed). A prepared session's hello names no check, so it is booked
+/// at its expected response until its bind moves the booking to the bound configuration's
+/// ([`Admitted::bind`]).
 #[must_use]
 pub fn session_memory(cfg: &Config) -> usize {
     let p = peak(cfg.engine);
@@ -123,10 +124,11 @@ pub fn session_memory(cfg: &Config) -> usize {
         session += p.check + p.check_per_request * (requests - 1);
     }
     if cfg.response_check != crate::session::ResponseCheck::Off {
-        let expected = requests * crate::respcheck::EXPECTED_RESPONSE.len();
+        let expected = requests * pqtlsn_wire::records::EXPECTED_RESPONSE.len();
         let limit = usize::try_from(cfg.max_response_records).unwrap_or(usize::MAX).saturating_add(1);
         let records = limit.min(cfg.max_response_len / MIN_RELAYED_RECORD);
-        session = session.saturating_add(p.per_record.saturating_mul(records.saturating_sub(expected)));
+        let on_demand = records.saturating_sub(expected).min(crate::respcheck::SEGMENT_RECORDS);
+        session = session.saturating_add(p.per_record.saturating_mul(on_demand));
     }
     let session = session.saturating_mul(100 + MARGIN_PCT) / 100;
     // A seat's state grows with the number of peers its authenticated bits are MAC'd to: every
@@ -135,6 +137,28 @@ pub fn session_memory(cfg: &Config) -> usize {
     let peers = (cfg.computing() - 1).max(1);
     let links = cfg.mode.seats().max(1);
     session.saturating_mul(peers).saturating_add(crate::net::LINK_HOLD * links).saturating_add(2 * cfg.max_response_len)
+}
+
+/// The verdict for a session whose booking ([`session_memory`]) is larger than a notary's whole
+/// memory budget, and that a response limit of the expected response would fit.
+pub const RESPONSE_LIMIT_BEYOND_MEMORY: &[u8] = b"response limit beyond the memory budget";
+/// The verdict for a session larger than a notary's whole memory budget whatever its response
+/// limit: its requests and their length.
+pub const SESSION_BEYOND_MEMORY: &[u8] = b"session beyond the memory budget";
+
+/// Why a session `cfg` is never admitted within `budget` bytes, however little else runs:
+/// [`RESPONSE_LIMIT_BEYOND_MEMORY`] when its declared response limit is what puts its booking
+/// past the budget, [`SESSION_BEYOND_MEMORY`] when it is past it with the expected response's
+/// limit too; `None` when it fits an idle notary. A hello refused so is refused for good, never
+/// "busy".
+#[must_use]
+pub fn beyond_budget(cfg: &Config, budget: usize) -> Option<&'static [u8]> {
+    if session_memory(cfg) <= budget {
+        return None;
+    }
+    let expected = u32::from(cfg.requests.max(1)) * pqtlsn_wire::records::EXPECTED_RESPONSE.len() as u32;
+    let within = Config { max_response_records: cfg.max_response_records.min(expected), ..*cfg };
+    Some(if session_memory(&within) <= budget { RESPONSE_LIMIT_BEYOND_MEMORY } else { SESSION_BEYOND_MEMORY })
 }
 
 /// What a seat books at the hello of a session `cfg` prepared ahead
@@ -253,6 +277,12 @@ pub struct Admitted {
 }
 
 impl Admitted {
+    /// [`beyond_budget`] of the bound configuration `cfg` against its notary's budget.
+    #[must_use]
+    pub fn never_admits(&self, cfg: &Config) -> Option<&'static [u8]> {
+        beyond_budget(cfg, self.admission.budget)
+    }
+
     /// The prepared session was bound to a request whose configuration needs `bytes`: from here it
     /// is a running session admitted for `bytes`. Its booking moves in place to the bound
     /// session's (its preparation was booked at its hello for the request-independent part and the
@@ -395,6 +425,13 @@ impl Admission {
         mine.push((Instant::now(), Arc::downgrade(&live)));
         c.open += 1;
         Ok(Connection { admission: self.clone(), _live: live })
+    }
+
+    /// [`beyond_budget`] of a session `cfg` against this notary's budget: the verdict of a hello
+    /// no amount of waiting would admit.
+    #[must_use]
+    pub fn never_admits(&self, cfg: &Config) -> Option<&'static [u8]> {
+        beyond_budget(cfg, self.budget)
     }
 
     /// Admit a session needing `bytes`, or say why not. A session waiting for its commitment
@@ -874,7 +911,8 @@ mod tests {
     /// the record counts the steepest step stands for): a constant moved away from its measurement
     /// fails here. A
     /// prepared session is booked at its expected response; a checked session whose response limit
-    /// is unbounded is booked past any budget.
+    /// is unbounded is booked for one segment of the check
+    /// ([`crate::respcheck::SEGMENT_RECORDS`]).
     #[test]
     fn bookings_are_the_measured_peaks_with_their_margin() {
         use crate::session::ResponseCheck;
@@ -922,7 +960,12 @@ mod tests {
         let unchecked = Config { response_check: ResponseCheck::Off, release: pqtlsn_wire::table::Release::Relayed, ..open };
         let check = 252 * MIB * 110 / 100;
         assert!(prepared_memory(&open).abs_diff(session_memory(&unchecked) + check) <= 1, "the expected response's material and nothing per record");
-        assert!(session_memory(&open) > 1 << 40, "a checked session with no record limit: more than any seat holds");
+        // A checked session's booking stops growing at one segment of records made on demand:
+        // no record limit at all books what a limit of the expected response and a segment does.
+        let segment = (pqtlsn_wire::records::EXPECTED_RESPONSE.len() + crate::respcheck::SEGMENT_RECORDS) as u32;
+        let at = |records: u32| session_memory(&Config { max_response_records: records, ..open });
+        assert_eq!(at(u32::MAX), at(segment - 1), "an unbounded limit books one segment");
+        assert!(at(segment - 2) < at(segment - 1), "below a segment, each record is booked");
     }
 
     #[test]
