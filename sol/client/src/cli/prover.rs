@@ -340,7 +340,7 @@ fn prover_run(g: &Global, a: RunArgs, out: &mut Out) -> Res<()> {
 fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (String, policy::SeatKind)>, seed: [u8; 32]) -> Option<crate::warm::Pool> {
     let mut dialed: Vec<crate::warm::Seat> =
         seats.iter().filter_map(|(a, (n, _))| Some(crate::warm::Seat { address: *a, tcp: ctx.profile.seats.get(n)?.tcp.clone()? })).collect();
-    dialed.sort_by(|a, b| a.address.cmp(&b.address));
+    dialed.sort_by_key(|s| s.address);
     if w.sessions == 0 || dialed.is_empty() {
         return None;
     }

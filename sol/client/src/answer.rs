@@ -1067,7 +1067,7 @@ pub fn provers_line(d: &[u8]) -> String {
         [first, rest @ ..] => format!(
             "its prover {}, then {} from slot {}",
             b58(first),
-            rest.iter().map(|p| b58(p)).collect::<Vec<_>>().join(", "),
+            rest.iter().map(b58).collect::<Vec<_>>().join(", "),
             u64_at(d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS)
         ),
     }
@@ -1081,7 +1081,7 @@ fn u32_at(d: &[u8], at: usize) -> u32 {
 #[derive(Clone, Debug)]
 pub enum Outcome {
     /// This key's commitment is the request's, and its answer is read.
-    Answered(Answer),
+    Answered(Box<Answer>),
     /// Another key's commitment is the request's (`by`): nothing of this key's moved, and its
     /// upload, if it made one, is closed.
     Lost { by: Address },
@@ -1092,7 +1092,7 @@ impl Outcome {
     /// requester answering its own request).
     pub fn answered(self, request: &Address) -> Res<Answer> {
         match self {
-            Self::Answered(a) => Ok(a),
+            Self::Answered(a) => Ok(*a),
             Self::Lost { by } => Err(format!("request {}: {} committed it first", b58(request), b58(&by))),
         }
     }
@@ -1319,7 +1319,7 @@ fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, 
     }
     let mut a = Answer::read(*request, &d, &results);
     (a.session_s, a.prepared, a.receipt, a.landed, a.finished) = (session_s, prepared, receipt, opened.landed, opened.finished);
-    Ok(After::Done(Box::new(Outcome::Answered(a))))
+    Ok(After::Done(Box::new(Outcome::Answered(Box::new(a)))))
 }
 
 /// This key's commitment of `request` released and opened to its conclusion, `finishing` riding

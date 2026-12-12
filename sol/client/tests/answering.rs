@@ -652,7 +652,7 @@ fn buffer(party_key: &Address, req: &Address) -> Address {
 
 fn answered(o: Outcome) -> answer::Answer {
     match o {
-        Outcome::Answered(a) => a,
+        Outcome::Answered(a) => *a,
         Outcome::Lost { by } => panic!("lost to {}", base58(&by)),
     }
 }
@@ -695,8 +695,8 @@ fn two_provers_answer_one_request_and_the_second_loses_cleanly() {
     let d = w.v.data(&req).unwrap();
     let winner = at32(&d, rq::SUBMITTER);
     let (won, lost, lost_key, lost_before) = match (&r1, &r2) {
-        (Outcome::Answered(x), Outcome::Lost { by }) => (x, by, k2, before.1),
-        (Outcome::Lost { by }, Outcome::Answered(x)) => (x, by, k1, before.0),
+        (Outcome::Answered(x), Outcome::Lost { by }) => (&**x, by, k2, before.1),
+        (Outcome::Lost { by }, Outcome::Answered(x)) => (&**x, by, k1, before.0),
         other => panic!("not one answer and one loss: {other:?}"),
     };
     assert_eq!(*lost, winner, "the loss names the key whose commitment is the request's");

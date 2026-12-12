@@ -253,12 +253,7 @@ impl World {
     }
 
     /// A FULFILLED reading of (crate, version) by seat `seat` naming `checksum`, asked for by
-    /// `requester`, at its request address; the address.
-    fn fulfilled(&mut self, krate: &str, version: &str, seat: usize, checksum: &[u8; 32], requester: &Address) -> Address {
-        self.fulfilled_y(krate, version, seat, checksum, requester, b"false", NOW as u64 - 5)
-    }
-
-    /// [`Self::fulfilled`] with its `yanked` value and server date.
+    /// `requester`, with its `yanked` value and server date, at its request address; the address.
     #[allow(clippy::too_many_arguments)]
     fn fulfilled_y(
         &mut self,

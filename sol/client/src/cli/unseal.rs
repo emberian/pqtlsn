@@ -86,7 +86,7 @@ pub fn print(req: &[u8; 32], u: &Unsealed, out: &mut Out) {
         Some(p) => {
             out.line(format!("response ({} B{}):\n{}", p.len(), if u.close_notify { ", close_notify" } else { "" }, String::from_utf8_lossy(p)))
         }
-        None => out.line("the records are no stream a TLS client reads to its end (the outcome says why)".to_string()),
+        None => out.line("the records are no stream a TLS client reads to its end (the outcome says why)"),
     }
 }
 

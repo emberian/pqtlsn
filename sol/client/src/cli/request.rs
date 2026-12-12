@@ -10,6 +10,8 @@ use crate::profile::Res;
 use std::time::Duration;
 
 #[derive(clap::Subcommand)]
+// Parsed once per process: the size of its largest arguments costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Cmd {
     /// Create a request: self-proving (you answer it with `ask`'s session) or, with --pool, one
     /// any prover may answer for its fee (the first whole commitment is the request's), its

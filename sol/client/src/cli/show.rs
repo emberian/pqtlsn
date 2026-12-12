@@ -248,7 +248,7 @@ fn request(ctx: &Ctx, address: &Address, d: &[u8], out: &mut Out) -> Res<()> {
         // Who may commit it, and from which slot each.
         let provers = rq::provers(d).unwrap_or(&[]);
         out.line(format!("  provers {}", crate::answer::provers_line(d)));
-        out.set("provers", provers.iter().map(|p| b58(p)).collect::<Vec<_>>());
+        out.set("provers", provers.iter().map(b58).collect::<Vec<_>>());
         out.set("opened_slot", u64_at(d, rq::OPENED_SLOT));
         if provers.len() > 1 {
             out.set("fallbacks_from_slot", u64_at(d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS));

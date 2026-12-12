@@ -172,8 +172,10 @@ fn follow(ctx: &Ctx, a: &FollowArgs, out: &mut Out) -> Res<()> {
 /// Lists fixed at creation that hold images: yours (paid for, a party to, created, funded).
 fn fixed(ctx: &Ctx, me: &Address, images: &[[u8; 32]], platforms: &[[u8; 32]]) -> Res<Vec<Plan>> {
     type Reader = fn(&[u8]) -> Option<Accept<'_>>;
+    /// An app, its name, its account magic, the offsets of the keys that own an account, its lists.
+    type Kind = (App, &'static str, [u8; 8], &'static [usize], Reader);
     let mut out = Vec::new();
-    let kinds: [(App, &'static str, [u8; 8], &[usize], Reader); 4] = [
+    let kinds: [Kind; 4] = [
         (App::Lockfile, "lockfile attestation", pqtlsn_lockfile_attestation::layout::MAGIC, &[pqtlsn_lockfile_attestation::layout::PAYER], |d| {
             pqtlsn_lockfile_attestation::View::new(d).map(|v| v.accept())
         }),
