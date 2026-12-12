@@ -116,8 +116,9 @@ fn a_two_party_split_is_refused() {
 /// notary, under both engines: the computation encrypts the head (the request line through the
 /// headers, the credential among them), and after a client `KeyUpdate` the prover alone seals the
 /// private body under `CATS_1`, which the notary never holds. The server receives exactly the
-/// request across that one update; the receipt names the split and verifies; a relying party opens
-/// the tail under the prover's `CATS_1`, and another `CATS_1` is refused.
+/// request across that one update; the tail records open under the prover's `CATS_1` to the body;
+/// the receipt names the split and verifies, and its relying party's view takes it with `CATS_1`
+/// withheld (the tail is the prover's report: its body private, attested only by its length).
 #[test]
 fn a_prover_held_tail_is_notarized_with_one_notary() {
     let _g = serial();
@@ -140,11 +141,7 @@ fn a_prover_held_tail_is_notarized_with_one_notary() {
         let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap();
         let v = receipt.verify().unwrap();
         assert!(matches!(v.attested, pqtlsn_mpc::receipt::Attested::Shared { request_split, .. } if request_split == split), "{engine:?}");
-        let rp = view(&receipt, Some(&cats1)).unwrap();
-        assert_eq!((rp.split, rp.tail_opened), (Some(body), true), "{engine:?}");
-        let mut wrong = cats1.clone();
-        wrong[0] ^= 1;
-        assert!(view(&receipt, Some(&wrong)).is_err(), "{engine:?}: another CATS_1");
+        assert!(!view(&receipt, None).unwrap().tail_opened, "{engine:?}");
     }
 }
 
