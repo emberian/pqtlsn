@@ -20,7 +20,7 @@
 //! (cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
 //! (cd sol && cargo test -p pqtlsn-sol-client --test matrix -- --test-threads=1)
 //! # one combination by itself (any part of the name the run prints):
-//! (cd sol && PQTLSN_MATRIX_ONLY='self/joint/tags+close/on-answer | authenticated' cargo test -p pqtlsn-sol-client --test matrix)
+//! (cd sol && PQTLSN_MATRIX_ONLY='self/tags+close/on-answer/any/public | authenticated' cargo test -p pqtlsn-sol-client --test matrix)
 //! # the slow lane (every supported combination with a fixture, and what has none, by name):
 //! (cd sol && cargo test -p pqtlsn-sol-client --test matrix -- --ignored --test-threads=1 --nocapture)
 //! # the slow lane in n processes side by side (a session takes one core): process i of n runs
@@ -69,8 +69,6 @@ const DEADLINE_IN: u64 = 2_000;
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"data\":{\"price\":12345,\"owner\":\"alice\"}}";
 const DATE: &[u8] = b"Wed, 09 Dec 2026 07:00:00 GMT";
 const PRICE: &[u8] = b"12345";
-/// The body of a request with a tail, in bytes: one tail record.
-const TAIL_BODY: usize = 600;
 
 /// A self-proving requester's request: its bearer token is private.
 const REQUEST: &[u8] = b"GET /v1/price?symbol=DREGG HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
@@ -105,36 +103,11 @@ struct Fixture {
 }
 
 fn fixture(r: &Request) -> Fixture {
-    let (text, private) = match (r.mode, r.shape) {
-        (policy::Mode::Pool, _) => (POOL_REQUEST.to_vec(), vec![]),
-        (policy::Mode::SelfProving, policy::Shape::Joint) => (REQUEST.to_vec(), vec![bearer(REQUEST)]),
-        // A tail: the credential on the line after the request line (the computation's part ends
-        // with it), then a private body after a client `KeyUpdate`, the prover's alone.
-        (policy::Mode::SelfProving, policy::Shape::ProverTail) => {
-            let body = support::server::large_body(TAIL_BODY);
-            let mut text = format!(
-                "POST /v1/price?symbol=DREGG HTTP/1.1\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nHost: notary.test\r\n\
-                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            let head = text.len();
-            text.extend_from_slice(&body);
-            let private = vec![bearer(&text), head..text.len()];
-            (text, private)
-        }
+    let (text, private) = match r.mode {
+        policy::Mode::Pool => (POOL_REQUEST.to_vec(), vec![]),
+        policy::Mode::SelfProving => (REQUEST.to_vec(), vec![bearer(REQUEST)]),
     };
     Fixture { text, private, queries: vec![query(b"price", TYPE_NUMBER)] }
-}
-
-/// How much of a request the computation encrypts, as the prover's client sets it
-/// (`pqtlsn-cli`'s `notarize`): all of a joint request, up to the private body before a
-/// prover-held tail.
-fn head_len(f: &Fixture, split: table::Split) -> usize {
-    match policy::shape_of(split) {
-        Some(policy::Shape::ProverTail) => f.private.last().map_or(f.text.len(), |r| r.start) + 1,
-        _ => f.text.len().max(256),
-    }
 }
 
 fn so_path() -> PathBuf {
@@ -293,7 +266,6 @@ impl World {
             seat_fee: SEAT_FEE,
             deadline_slot: self.slot() + DEADLINE_IN,
             mode: r.mode as u8,
-            shape: r.shape as u8,
             prover_pay: r.prover_pay as u8,
             check: r.check as u8,
             engines: r.engines as u8,
@@ -471,7 +443,8 @@ fn config(s: &table::Session, f: &Fixture, context: [u8; 32]) -> Config {
     let mut cfg = Config::new(group_of(s.group), suite_of(s.suite), SessionMode::TwoParty);
     cfg.bind = if s.bind == table::BindAt::Message { BindAt::Message } else { BindAt::Hello };
     cfg.request_split = pqtlsn_mpc::keyupdate::RequestSplit::from_id(s.split as u8).expect("a split");
-    cfg.max_request_len = head_len(f, s.split);
+    // The computation encrypts the whole request (every request is joint).
+    cfg.max_request_len = f.text.len().max(256);
     cfg.engine = match s.engine {
         table::Engine::Authenticated => Engine::Authenticated,
         table::Engine::Asymmetric => Engine::Asymmetric,
@@ -605,10 +578,8 @@ fn run(c: &Combination) -> Result<Ran, String> {
     );
     let _ = std::fs::remove_file(&journal);
     let n = n.map_err(|e| format!("the session: {e}; chain: {:?}", chain.w.lock().unwrap().errors))?;
-    // The server received the request asked, whoever sealed its tail, after one client
-    // `KeyUpdate` under a tail and none otherwise.
-    let tail = usize::from(r.shape != policy::Shape::Joint);
-    if seen.request != f.text || seen.client_updates != tail {
+    // The server received the request asked, and no client `KeyUpdate`.
+    if seen.request != f.text || seen.client_updates != 0 {
         return Err(format!(
             "the server received another request ({} B for {} B, {} client KeyUpdates)",
             seen.request.len(),
@@ -794,12 +765,12 @@ fn refuse(chain: &Arc<Chain>, c: &Combination, rule: Refusal) -> Result<&'static
         policy::At::Create => {
             let mut w = chain.w.lock().unwrap();
             let before = w.balance(&w.requester_token);
-            // The program's code for the refusal: a rule about who proves (a pool request's shape,
-            // engines or sealed answer) is `MODE` (24), any other rule about the policy `POLICY`
+            // The program's code for the refusal: a rule about who proves (a pool request's engines
+            // or sealed answer) is `MODE` (24), any other rule about the policy `POLICY`
             // (26); the fixture's request is well-formed, so any other error is another refusal
             // than the table's.
             let code = match rule {
-                Refusal::Sol(Rule::SelfPaysNoProver | Rule::PoolTail | Rule::PoolAnyEngine | Rule::PoolSealed) => 24,
+                Refusal::Sol(Rule::SelfPaysNoProver | Rule::PoolAnyEngine | Rule::PoolSealed) => 24,
                 _ => 26,
             };
             match w.create(&r, [0x5a; 32]) {
@@ -991,7 +962,7 @@ fn apply(cfg: &mut Config, s: &table::Session) {
 
 fn name(c: &Combination) -> String {
     let (r, s, d) = (&c.request, &c.session, &c.deployment);
-    let r = format!("{}/{}/{}/{}/{}/{}", r.mode.name(), r.shape.name(), r.check.name(), r.prover_pay.name(), r.engines.name(), r.answer.name());
+    let r = format!("{}/{}/{}/{}/{}", r.mode.name(), r.check.name(), r.prover_pay.name(), r.engines.name(), r.answer.name());
     format!(
         "{r} | {} {} {} {} {} conn={} {} check={} bind={} | {} {} {}",
         s.engine.name(),
@@ -1014,9 +985,7 @@ fn mine() -> Vec<Combination> {
     Combination::supported().filter(|c| carried(c) == Some("matrix")).collect()
 }
 
-/// The core subset: every policy the table takes (the joint ones, each tail with
-/// and without the ask of the server where the policy's check allows it), under the asymmetric
-/// engine where the policy allows it and the authenticated one where it allows only that, the
+/// The core subset: every policy the table takes, under the asymmetric engine where the policy allows it and the authenticated one where it allows only that, the
 /// session running exactly the request's check and bound at its hello; the
 /// authenticated engine, the other groups and v1 transactions once
 /// each; a session that checks more than its request demands; and sessions bound by a message.
@@ -1041,31 +1010,28 @@ fn core() -> Vec<Combination> {
         c.session.engine == Engine::Asymmetric && c.session.group == Group::MlKem768 && c.request.check == policy::Check::TagsAndClose
     }));
     // A session may run more than its request demands (`Check::covers`): an unchecked request
-    // under a session that checks tags and the close, for a joint request and a tail.
-    for shape in [policy::Shape::Joint, policy::Shape::ProverTail] {
-        out.extend(pick_any(&all, &|c| {
-            let r = c.request;
-            (r.mode, r.shape, r.check) == (policy::Mode::SelfProving, shape, policy::Check::Off)
-                && (c.session.check, c.session.engine) == (policy::Check::TagsAndClose, Engine::Asymmetric)
-                && c.session.bind == BindAt::Hello
-                && c.session.group == Group::X25519MlKem768
-                && c.deployment.tx == TxFormat::Legacy
-        }));
-    }
+    // under a session that checks tags and the close.
+    out.extend(pick_any(&all, &|c| {
+        let r = c.request;
+        (r.mode, r.check) == (policy::Mode::SelfProving, policy::Check::Off)
+            && (c.session.check, c.session.engine) == (policy::Check::TagsAndClose, Engine::Asymmetric)
+            && c.session.bind == BindAt::Hello
+            && c.session.group == Group::X25519MlKem768
+            && c.deployment.tx == TxFormat::Legacy
+    }));
     // A session bound by a message (a prepared session), where a bind could differ from a hello
     // or a stage garbled ahead could be the wrong one: each engine, unchecked and with the check
-    // the bind turns on; a prover-held tail.
-    use policy::{Check, Shape};
-    for (engine, shape, check) in [
-        (Engine::Asymmetric, Shape::Joint, Check::Off),
-        (Engine::Authenticated, Shape::Joint, Check::Off),
-        (Engine::Asymmetric, Shape::Joint, Check::TagsAndClose),
-        (Engine::Authenticated, Shape::Joint, Check::TagsAndClose),
-        (Engine::Asymmetric, Shape::ProverTail, Check::Off),
+    // the bind turns on.
+    use policy::Check;
+    for (engine, check) in [
+        (Engine::Asymmetric, Check::Off),
+        (Engine::Authenticated, Check::Off),
+        (Engine::Asymmetric, Check::TagsAndClose),
+        (Engine::Authenticated, Check::TagsAndClose),
     ] {
         let bound_late = pick_any(&all, &|c| {
             let r = c.request;
-            (r.mode, r.shape, r.check, r.engines) == (policy::Mode::SelfProving, shape, check, Engines::Any)
+            (r.mode, r.check, r.engines) == (policy::Mode::SelfProving, check, Engines::Any)
                 && (c.session.bind, c.session.engine, c.session.check) == (BindAt::Message, engine, check)
                 && c.session.group == Group::X25519MlKem768
                 && c.deployment.tx == TxFormat::Legacy
@@ -1211,12 +1177,9 @@ fn the_matrix_is_the_tables() {
     assert!(here.iter().all(|c| policy::verdict(c).is_ok()));
     let core = core();
     assert!(core.iter().all(|c| here.contains(c)));
-    // Every policy the program takes is run on every push, and each split a tail's policy allows.
+    // Every policy the program takes is run on every push.
     for r in Request::all().filter(|r| policy::request(r).is_ok()) {
         assert!(core.iter().any(|k| k.request == r), "{r:?} is not run on every push");
-        for c in here.iter().filter(|c| c.request == r) {
-            assert!(core.iter().any(|k| k.request == r && k.session.split == c.session.split), "{r:?} never runs split {:?}", c.session.split);
-        }
     }
     // The slow lane in several processes: the shards take each combination exactly once.
     let shards: Vec<Vec<Combination>> = (0..5).map(|i| taken(&here, None, Some((i, 5)))).collect();
@@ -1227,8 +1190,7 @@ fn the_matrix_is_the_tables() {
 }
 
 /// The fixtures are what they say (cheap; no session): the response's length is its header's and
-/// carries a date; each policy's request is one the request grammar
-/// takes, its tail (if any) where the session's split puts it.
+/// carries a date; each policy's request is one the request grammar takes.
 #[test]
 fn the_fixtures_are_well_formed() {
     let body = RESPONSE.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
@@ -1238,16 +1200,6 @@ fn the_fixtures_are_well_formed() {
     for r in Request::all() {
         let f = fixture(&r);
         let template = pqtlsn_tls::request::redact(&f.text, &f.private);
-        let checked = pqtlsn_tls::request::check_request(&template, &f.private, support::HOST).unwrap_or_else(|e| panic!("{r:?}: {e}"));
-        let split = match r.shape {
-            policy::Shape::Joint => continue,
-            policy::Shape::ProverTail => pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: false },
-        };
-        if r.mode == policy::Mode::Pool {
-            continue;
-        }
-        let at = split.split(&template, &f.private, &checked.classes).unwrap_or_else(|e| panic!("{r:?}: {e}"));
-        assert_eq!(at + 1, head_len(&f, table::Split::ProverTail), "{r:?}: the computation's part");
-        assert!(at < f.text.len() - TAIL_BODY + 1, "{r:?}: the body is the tail");
+        pqtlsn_tls::request::check_request(&template, &f.private, support::HOST).unwrap_or_else(|e| panic!("{r:?}: {e}"));
     }
 }

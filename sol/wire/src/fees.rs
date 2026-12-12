@@ -56,7 +56,6 @@
 //!   and a released request nobody opens settles paying nobody (docs/DESIGN.md §4), so the seat
 //!   may have to open the whole response itself. A prover's also carries uploading it
 //!   ([`cost::UPLOAD_LAMPORTS_PER_KIB`]).
-//!
 //! - The suite: a request does not name it (the client's probe picks it at session time:
 //!   `TLS_CHACHA20_POLY1305_SHA256` first, `TLS_AES_128_GCM_SHA256` for a server that refuses it),
 //!   so each term is the costlier suite's. The in-MPC check under AES-128-GCM costs less in every
@@ -65,8 +64,8 @@
 //!   `checked_fee_terms_under_both_suites`; AES-128-GCM against ChaCha20-Poly1305 on the same
 //!   harness): a further response record 486 kB against 18,070, a further KiB 419 kB against 604,
 //!   a followed `KeyUpdate` 30,487 kB against 37,079, a checked seven-record session 147.9 MB
-//!   against 235.8 MB. So ChaCha20-Poly1305's measurements above price both. Opening is priced at
-//!   AES-128-GCM's rate, the costlier on-chain ([`cost::PROVER_LAMPORTS_PER_RESPONSE_KIB`]).
+//!   against 235.8 MB. So ChaCha20-Poly1305's measurements above price both. Opening is one rate
+//!   whatever the suite, above the costlier's costliest body ([`cost::OPEN_CU_PER_BYTE`]).
 //!
 //! What the floors leave out, and why:
 //! - The engine. The per-KiB term prices pool templates only, and a pool request allows only the

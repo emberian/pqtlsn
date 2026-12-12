@@ -14,3 +14,5 @@
 .agy/
 # seat/site.mjs output: the static page (published by .github/workflows/pages.yml, disabled)
 /site/
+__pycache__
+s.split

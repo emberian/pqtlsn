@@ -321,7 +321,7 @@ test("behind an endpoint that limits (HTTP 429 every third call) and refuses lis
     assert.ok((await page.evaluate(() => window.__statuses)).some((x) => /rate-limiting this page \(HTTP 429\): retrying in/.test(x)), "the page said it was retrying");
     await page.fill("#lookup input", CLOSED.request);
     await page.click("#lookup button");
-    await page.waitForFunction((r) => location.hash === `#/request/${r}` && document.body.dataset.done === "1", CLOSED.request, { timeout: 120000 });
+    await page.waitForFunction((r) => document.body.dataset.route === `#/request/${r}` && document.body.dataset.done === "1", CLOSED.request, { timeout: 120000 });
     const t = await page.textContent("main");
     assert.match(t, /✓ opens the secret commitment of the statement/);
     assert.match(t, /✓ verifies under the seat's key/);
@@ -357,7 +357,7 @@ test("a request by its requester and nonce: its address is derived (no listing) 
     await inputs.nth(1).fill(found.signer);
     await inputs.nth(2).fill(String(found.nonce));
     await page.locator("#lookup button", { hasText: "open the request" }).click();
-    await page.waitForFunction((r) => location.hash === `#/request/${r}` && document.body.dataset.done === "1", CLOSED.request, { timeout: 120000 });
+    await page.waitForFunction((r) => document.body.dataset.route === `#/request/${r}` && document.body.dataset.done === "1", CLOSED.request, { timeout: 120000 });
     assert.match(await page.textContent("main"), /✓ opens the secret commitment of the statement/);
   } finally {
     await done();

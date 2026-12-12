@@ -154,19 +154,34 @@ pub fn err_json(e: &solana_transaction_error::TransactionError) -> Value {
 impl Validator {
     /// The cluster with the base program ([`so_path`]) at [`PROGRAM`].
     pub fn new() -> Arc<Self> {
-        Self::with(Some(so_path()))
+        Self::with(Some((PROGRAM, so_path())), false)
     }
 
     /// The cluster without any program: its accounts are what a test sets ([`Svm::set_account`]),
     /// for readers (`status`) that send nothing.
     pub fn bare() -> Arc<Self> {
-        Self::with(None)
+        Self::with(None, false)
     }
 
-    fn with(so: Option<PathBuf>) -> Arc<Self> {
-        let mut svm = Svm(LiteSVM::new().with_blockhash_check(false));
-        if let Some(so) = so {
-            svm.add_program_from_file(PROGRAM, &so).unwrap_or_else(|e| panic!("load the SBF program {}: {e:?}", so.display()));
+    /// The cluster with the build at `so` loaded at `program`, the precompiles (secp256r1, which
+    /// an attested seat's registration and Intel's collateral are checked with) and v1
+    /// transactions (`enable_tx_v1` active: a registration is one 3.6 kB transaction).
+    pub fn at(program: Address, so: PathBuf) -> Arc<Self> {
+        Self::with(Some((program, so)), true)
+    }
+
+    fn with(program: Option<(Address, PathBuf)>, attested: bool) -> Arc<Self> {
+        let base = LiteSVM::new().with_blockhash_check(false);
+        let mut svm = Svm(if attested { base.with_precompiles() } else { base });
+        if let Some((at, so)) = program {
+            svm.add_program_from_file(at, &so).unwrap_or_else(|e| panic!("load the SBF program {}: {e:?}", so.display()));
+        }
+        if attested {
+            let feature = |s: &str| base58_decode(s).and_then(|b| <[u8; 32]>::try_from(b).ok()).expect("an address");
+            let mut active = vec![1u8];
+            active.extend(0u64.to_le_bytes());
+            svm.set_account(feature("txv1aq4pp281K9um3tnPgkfX8UqtFT6wcVW3hNezGLL"), account(&feature("Feature111111111111111111111111111111111111"), 1_000_000, active))
+                .unwrap();
         }
         // A statement's time is the session's wall clock; the program takes it within 300 s of
         // the chain's.
