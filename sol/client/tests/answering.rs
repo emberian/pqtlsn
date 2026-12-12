@@ -1510,9 +1510,10 @@ fn a_keepers_track_and_record_ride_in_the_requests_own_transactions() {
 }
 
 /// Item 7 of the waste audit: the last `Open` of a large answer carries its finish. The large
-/// answer ([`big_response`]) is more than the seat's release opens with it. Asked by a requester that is its own prover
-/// (`pqtlsn-sol ask`, `answer::answer_and_finish`), its rest is opened by one transaction that also
-/// settles it and closes the buffer and the request; answered by a pool prover
+/// answer ([`big_response`]) is more than the seat's release opens with it. Asked by a requester
+/// that is its own prover (`pqtlsn-sol ask`, `answer::answer_and_finish`), its rest is opened by
+/// one transaction that also settles it and closes the buffer and the request; answered by a pool
+/// prover
 /// (`answer::attempt` with `Finish::Prover`), by one that also settles it and closes the prover's
 /// buffer, and the requester's finish is then the close alone. Each flow sends one transaction
 /// fewer than the separate steps (an `Open`, then the settlement).
@@ -1574,10 +1575,9 @@ fn the_last_open_of_a_large_answer_carries_its_finish() {
 /// opens (its `Open`s never reach the cluster) leaves a 15 kB answer ([`big_response`]) RELEASED
 /// once the seat's release carried the first `Open`. The seat's settler round
 /// (`seat_host::settle_round`, what `seat run` runs every minute) leaves it alone on the first
-/// round it sees it (the prover's turn) and, with a
-/// budget below what the rest costs, on the second too, sending nothing; with the stock budget it
-/// opens it to its conclusion in its own transactions, and settles it once concluded: the prover is
-/// paid its fee, the seat its own.
+/// round it sees it (the prover's turn) and, with a budget below what the rest costs, on the second
+/// too, sending nothing; with the stock budget it opens it to its conclusion in its own
+/// transactions, and settles it once concluded: the prover is paid its fee, the seat its own.
 #[test]
 fn the_seat_opens_a_release_its_prover_left_unopened_and_is_paid() {
     use pqtlsn_sol_client::seat_host::settle_round;

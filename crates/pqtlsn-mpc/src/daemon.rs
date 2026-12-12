@@ -242,6 +242,12 @@ pub const RESPONSE_LIMIT_BEYOND_MEMORY_WHY: &str =
     "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits";
 /// The reason a prover gives for [`SESSION_BEYOND_MEMORY`].
 pub const SESSION_BEYOND_MEMORY_WHY: &str = "the notary's whole memory budget holds no session of this many requests and this request length";
+/// The verdict for a session the notary would admit when idle, refused now: it runs as many
+/// sessions as it allows, or what it runs and holds leaves too little of its budget.
+pub const BUSY: &[u8] = b"busy";
+/// The reason a prover gives for [`BUSY`]: what a client recognizes to try again later, with a
+/// smaller session, rather than as a refusal for good.
+pub const BUSY_WHY: &str = "the notary is at its session cap or memory budget";
 
 /// Why a session `cfg` is never admitted within `budget` bytes, however little else runs:
 /// [`RESPONSE_LIMIT_BEYOND_MEMORY`] when its declared response limit is what puts its booking

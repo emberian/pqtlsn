@@ -220,8 +220,12 @@ Nobody deploys to mainnet or sends a mainnet transaction until ember says so. Th
 every step but the deploy and the upgrade checked read-only against mainnet on 2026-12-10 by `sol/mainnet.py`
 (standard-library Python; it sends only the read methods it lists, so it cannot sign or send anything).
 
-**What goes to mainnet.** sol-pqtlsn alone, with attested seats: one program. The escrow, the lockfile
-attestation, the feeds, the registry sentry and the example consumer stay on devnet.
+**What goes to mainnet.** Three programs, deployed one at a time: sol-pqtlsn with attested seats (the base program,
+`8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP`), the example consumer (`sol/consumer`) and payments (`sol/escrow`),
+both built for that base program. The feeds, the registry sentry and the lockfile attestation stay on devnet. The base
+program's id is in the cluster table (`cluster::MAINNET.program`) before the deploy, so each program's mainnet build is
+its default build ("Verified build"); until the program's account exists, `pqtlsn-sol` and the pages say it is not
+deployed yet and read and send nothing there.
 
 **What a user trusts**, stated where they will read it (the page, `pqtlsn_sol_wire::cluster::MAINNET_NOTICE`,
 which every client prints and which `--mainnet-public-and-upgradeable` acknowledges):
@@ -257,12 +261,16 @@ accounts (it reaches them only through what they trust of this one).
 
 ### What the owner needs
 
-- a new program keypair, outside the repository: `solana-keygen new -o ~/keys/sol-pqtlsn-mainnet-program.json`
-  (its address is the program id);
-- the upgrade authority's keypair file (`9WzX…`); it signs the deploy and each upgrade (`solana program upgrade
-  --sign-only` lets it sign offline). It holds 0 SOL today and needs none: the fee payer pays;
-- a fee-payer keypair holding at least 1.98 SOL for the deploy (below; about 0.99 SOL of it comes back when the
-  write buffer closes) and about 0.06 SOL for the public seat;
+- the three program keypairs, outside the repository: the base program's exists
+  (`~/keys/sol-pqtlsn-mainnet-program.json`, `8MbybwHz…`); the consumer's and payments' are made once,
+  `solana-keygen new -o ~/keys/sol-pqtlsn-mainnet-consumer.json` and `…-payments.json`, and their addresses go into
+  `cluster::MAINNET.apps` (`consumer`, `escrow`) and `explorer/clusters.js` in the commit that is built (an
+  application's bytes do not depend on its own id);
+- the upgrade authority's keypair file (`9WzX…`); it signs each deploy and each upgrade (`solana program upgrade
+  --sign-only` lets it sign offline), and it signs and pays the three verified-build records: 0.0033 SOL ("Verified
+  build"), so it holds about 0.005 SOL of its own;
+- a fee-payer keypair holding 2.20 SOL on the day, of which 1.416 SOL stays locked in the three programs ("Rent and
+  what the owner funds"), and 0.056 SOL for the public seat;
 - the Helius key in `~/.helius-key`. Put the endpoint in a Solana CLI config file of its own, so the key is in no
   command line, shell history or log (`printf` is a shell builtin: the key is in no process's arguments):
 
@@ -273,29 +281,36 @@ accounts (it reaches them only through what they trust of this one).
 
 ### 1. Build, from a commit
 
-From an export of the commit (never the shared working tree), with no build variable set: no
+`C=<full commit hash>; W=/tmp/pqtlsn-verified-$C; sol/verified-build.sh $C $W` builds the three in the
+verified-build image into `$W/deploy` and prints their hashes ("Verified build"): those are the files steps 2 and 3
+deploy. The native build below is the cross-check, from an export of the commit (never the shared working tree), with
+no build variable set: no
 `SOL_PQTLSN_DREGG_MINT` (the program pins mainnet's `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`), no
 `SOL_PQTLSN_BUILDER` (it pins the builders' `J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G`) and no
 `--features attest-test-root` (it pins Intel's SGX root; a test-root build with mainnet's mint does not compile):
 
 ```sh
-C=<commit>; W=/tmp/pqtlsn-mainnet-$C
-mkdir -p $W/src && git -C ~/dev/pqtlsn archive $C | tar -x -m -C $W/src
-cd $W/src/sol/program && env -u SOL_PQTLSN_DREGG_MINT -u SOL_PQTLSN_BUILDER -u PQTLSN_TEST_ROOT_PROGRAM \
-  CARGO_TARGET_DIR=$W/target cargo-build-sbf --arch v3 --sbf-out-dir $W/deploy -- --ignore-rust-version --locked
-python3 $W/src/sol/mainnet.py so $W/deploy/pqtlsn_sol_program.so     # five "ok": mint, builders, no test mint, Intel root, no test root
-shasum -a 256 $W/deploy/pqtlsn_sol_program.so
+N=/tmp/pqtlsn-mainnet-$C
+mkdir -p $N/src && git -C ~/dev/pqtlsn archive $C | tar -x -m -C $N/src
+for c in program consumer escrow; do
+  (cd $N/src/sol/$c && env -u SOL_PQTLSN_DREGG_MINT -u SOL_PQTLSN_BUILDER -u SOL_PQTLSN_BASE_PROGRAM -u PQTLSN_TEST_ROOT_PROGRAM \
+    CARGO_TARGET_DIR=$N/target cargo-build-sbf --arch v3 --sbf-out-dir $N/deploy -- --ignore-rust-version --locked)
+done
+python3 $N/src/sol/mainnet.py so $N/deploy/pqtlsn_sol_program.so     # five "ok": mint, builders, no test mint, Intel root, no test root
+shasum -a 256 $N/deploy/*.so $W/deploy/*.so
 ```
 
 Toolchain: `cargo-build-sbf 4.0.0` with platform-tools v1.53 (`cargo-build-sbf --version` prints both); the
-`sol/Cargo.lock` of the commit (`--locked`); the fixed directory above (`/tmp/pqtlsn-mainnet-<commit>`), so every
-builder's paths are the same. **Build the mainnet `.so` on Linux x86_64**, and check it on Linux (or in a Linux
-container): platform-tools' prebuilt `core` library carries the paths it was itself built at, `/home/runner/…` in the
+`sol/Cargo.lock` of the commit (`--locked`); the directory above, `/tmp/pqtlsn-mainnet-<commit>` with the full
+commit hash, the one the native builds under "Verified build" were made in (the build directory can change the
+bytes, as that section shows). **Build the mainnet `.so` on Linux x86_64** (the verified-build image is Linux on any
+machine), and check it on Linux (or in a Linux container): platform-tools' prebuilt `core` library carries the paths it was itself built at, `/home/runner/…` in the
 Linux distribution and `/Users/runner/…` in the macOS one, in its panic locations. Checked 2026-12-10 with this
 step verbatim at `2ff9ed5`: the Mac and persvati (Debian) gave the same size, 156,448 bytes, and 521 differing
 bytes (`8ef2b514…` against `fc42d41e…`), the macOS build holding the `/Users/runner` paths and the Linux one the
-`/home/runner` ones. Building twice on one machine gives the same bytes (`DEVNET.md`). Two Linux machines are
-expected to agree (one toolchain binary, one path) but have not been compared yet.
+`/home/runner` ones. Building twice on one machine gives the same bytes (`DEVNET.md`), and Linux builds agree across
+machines: the verified-build image on hbox and on the Mac, and this step natively on hbox, gave the same bytes at
+`26ce136` (the table under "Verified build").
 
 Not in this recipe: `RUSTFLAGS="-Zlocation-detail=none"`, which leaves the file and line out of every panic
 location (a panic still aborts and logs, without them). platform-tools' pinned rustc is a stable release, so it takes
@@ -341,13 +356,25 @@ python3 sol/mainnet.py preflight --program $P     # "upgrade authority 9WzXc4RnZ
 python3 sol/mainnet.py verify --program $P --so $W/deploy/pqtlsn_sol_program.so
 ```
 
-The deploy writes the program in about one transaction per 985 bytes (devnet's deploy of 148,752 B paid 151
-signatures): about 389 transactions, 0.00195 SOL of base fees, plus the compute-unit price times the units the CLI
-asks for in each. If it stops part way, `solana program deploy` prints the buffer's keypair phrase: rerun with
-`--buffer <that keypair>` to resume, or `solana program close <BUFFER>` to take the rent back.
+Then the consumer and payments, the same way, one at a time (each write buffer is closed by its deploy before the
+next starts, so only one buffer's rent is ever in flight):
 
-Then: set `MAINNET.program` in `sol/wire/src/cluster.rs` and the mainnet entry of the page's
-clusters (`seat/web/chain.js`, `explorer/clusters.js`) to `$P`, so `--cluster mainnet` and the page find it.
+```sh
+for a in consumer:pqtlsn_sol_consumer payments:pqtlsn_escrow; do
+  solana -C ~/keys/solana-mainnet.yml program deploy $W/deploy/${a#*:}.so --program-id ~/keys/sol-pqtlsn-mainnet-${a%%:*}.json \
+    --upgrade-authority <path to the 9WzXc4Rn… keypair> --fee-payer ~/keys/mainnet-payer.json \
+    --with-compute-unit-price <micro-lamports> --use-rpc --max-sign-attempts 50
+done
+```
+
+The deploys write the programs in about one transaction per 985 bytes (devnet's deploy of 148,752 B paid 151
+signatures): about 432, 58 and 69 transactions, 0.0028 SOL of base fees for the three, plus the compute-unit price
+times the units the CLI asks for in each. If one stops part way, `solana program deploy` prints the buffer's keypair
+phrase: rerun with `--buffer <that keypair>` to resume, or `solana program close <BUFFER>` to take the rent back.
+
+Then record the three verified builds ("Verified build": the commands `sol/verified-build.sh` printed). Nothing in
+the tree changes after the deploy: the ids were in it before the build, and every client and page finds the
+programs once their accounts exist.
 
 ### How anyone checks the deployed bytes
 
@@ -370,27 +397,33 @@ docker on any machine.
 
 - The image is Agave 4.0.2's, `solanafoundation/solana-verifiable-build@sha256:1c2a8ddf40e4b59dae120826224b0ed3a84cb1a348e52febf34210c3c6dee0ea`:
   `cargo-build-sbf 4.0.0`, platform-tools v1.53, rustc 1.89.0, the toolchain of this page. `sol/Cargo.toml` names
-  it (`[workspace.metadata.cli] solana = "4.0.2"`); a commit without that table needs `--base-image <the digest>`,
-  and its record names the digest.
+  it (`[workspace.metadata.cli] solana = "4.0.2"`).
 - The arguments are `--library-name <lib> --workspace-path sol --arch v3 -- --ignore-rust-version`, with no
   `--mount-path`: the mount is the repository's root, since the programs depend on crates outside `sol/`
   (`crates/pqtlsn-wire`, `crates/pqtlsn-crypto`). The tool adds `--locked`. The libraries: `pqtlsn_sol_program`,
   `pqtlsn_sol_consumer`, `pqtlsn_escrow`.
-- The base program's mainnet build is its default build (the mint and builders' wallet default to mainnet's). The
-  consumer and payments read `SOL_PQTLSN_BASE_PROGRAM`, or the cluster table's first deployed program
-  (`sol/wire/src/deployment.rs`): a commit whose `cluster::MAINNET.program` is
-  `8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP` builds them for mainnet by default. For a commit whose table
-  does not name it, the tool passes the variable as a cargo argument, `--config 'env.SOL_PQTLSN_BASE_PROGRAM="8Mby…"'`,
-  and the record carries it. `sol/verified-build.sh` checks that each built application holds the mainnet base id.
+- Each program's mainnet build is its default build: the base program's mint and builders' wallet default to
+  mainnet's, and the consumer and payments read the cluster table's first program (`sol/wire/src/deployment.rs`),
+  `cluster::MAINNET.program`, `8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP`. So the record carries no build
+  variable. Devnet and local builds set `SOL_PQTLSN_BASE_PROGRAM` ("Build"), and naming mainnet's id in the table
+  changed none of their bytes (below). `sol/verified-build.sh` refuses a commit whose table does not name it, and
+  checks that each built application holds the mainnet base id.
 
 `sol/verified-build.sh <commit>` builds the three from a fresh clone of the commit, runs `mainnet.py so` on the base
 program, prints each file's executable hash and SHA-256, and prints the commands for mainnet day: deploy those
 files (step 3 above), then for each program `solana-verify verify-from-repo` (it rebuilds, refuses to write unless
-the hash equals the deployed program's, and writes the record signed by the upgrade authority, which pays the
-record's rent and fee: the authority holds SOL for this, unlike for the deploy; `solana-verify export-pda-tx
---uploader <authority>` gives the same transaction unsigned, for an offline key) and `solana-verify remote
-submit-job` (OtterSec's verifier rebuilds from the record). It deploys, signs and sends nothing. Afterwards,
-read-only, for anyone:
+the hash equals the deployed program's, and writes the record signed by the upgrade authority) and `solana-verify
+remote submit-job` (OtterSec's verifier rebuilds from the record). It deploys, signs and sends nothing.
+
+The record is an account of OtterSec's program (`verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC`), one per program and
+signer, sized by its contents: 8 + 32 + 32 bytes, then the tool's version, the repository URL, the 40-character
+commit and the arguments, each with a 4-byte length, then 9. Here 290, 291 and 285 bytes for the base program, the
+consumer and payments: 1,076,350, 1,078,925 and 1,063,475 lamports of rent at 2,575 a byte, which the authority pays
+as the transaction's fee payer, with its fee: 5,000 lamports and the tool's default priority price (100,000
+micro-lamports a unit on the 200,000 units it leaves the budget at), 20,000 more. Three records: 3,293,750 lamports,
+0.0033 SOL; `solana-verify close --program-id <id>` returns a record's rent to the authority. For an offline key,
+`solana-verify export-pda-tx --uploader 9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB` with the same arguments prints
+the transaction unsigned, to sign elsewhere and send. Afterwards, read-only, for anyone:
 
 ```sh
 solana-verify -um get-program-hash <program id>                                          # the deployed bytes
@@ -399,7 +432,8 @@ solana-verify -um remote get-status --program-id <program id>                   
 sol/verified-build.sh <commit from the record>                                           # the same hashes
 ```
 
-Measured at `26ce136` (2026-12-12), consumer and payments built for `8Mby…`; every build gave the same bytes:
+Measured at `26ce136` and at `8106835` (2026-12-12, the first commit with `cluster::MAINNET.program` set, built from
+GitHub with no build argument), consumer and payments built for `8Mby…`; every verified build gave the same bytes:
 
 | library | bytes | executable hash | SHA-256 of the file |
 |---|---:|---|---|
@@ -407,15 +441,26 @@ Measured at `26ce136` (2026-12-12), consumer and payments built for `8Mby…`; e
 | `pqtlsn_sol_consumer` | 56,328 | `30e45f916f72c2034628ebca0e4d802e071a3008732ddbd89409ca8cbd536474` | `76808c5309d0145a7c02e4ce2d781c9cba8fb1e3bb63c52c612a76c44e12a79d` |
 | `pqtlsn_escrow` | 67,264 | `bf994321d36d4605288dadf731c7d766f32a1c53d2441551067460dbbe4b9768` | `f605bcf1ab2a7eb81274da012d59e86246a221fb54684dc2ff422a061c2ec47f` |
 
-The builds: the tool twice on hbox (Linux x86_64), once on the Mac (Docker Desktop, the image emulated on Apple
-silicon, about two minutes for the three), and step 1 above run natively on hbox in `/tmp/pqtlsn-mainnet-<commit>`;
-and the tool on a copy of the commit with `cluster::MAINNET.program` set to `8Mby…` and the image named by
-`sol/Cargo.toml`, with no `--config` and no `--base-image`. The build directory does not enter the bytes: the
-programs' panic locations name their files relative to the package or the workspace (`wire/src/account.rs`,
-`src/lib.rs`), and the one absolute path is platform-tools' own (`/home/runner/…`, its Linux build), which the image
-always has. So a Mac with docker gives the Linux bytes, and the Mac's native `cargo-build-sbf` does not ("1. Build",
-above). Deploy the files `sol/verified-build.sh` writes: they are what anyone's rebuild gives. A registry crate's
-panic location would carry its `CARGO_HOME` path (`/usr/local/cargo` in the image); none is in these builds.
+The builds: at `26ce136`, the tool three times on hbox (Linux x86_64), once on the Mac (Docker Desktop, the image
+emulated on Apple silicon, about two minutes for the three), and step 1 above natively on hbox in
+`/tmp/pqtlsn-mainnet-<commit>`; at `8106835`, `sol/verified-build.sh` on hbox. The programs' panic locations name
+their files relative to the package or the workspace (`wire/src/account.rs`, `src/lib.rs`), and the one absolute
+path is platform-tools' own (`/home/runner/…`, its Linux build), which the image always has: a Mac with docker gives
+the Linux bytes, and the Mac's native `cargo-build-sbf` does not ("1. Build", above). The build directory can change
+the bytes, though: cargo hashes a crate that lies outside the workspace root (`crates/pqtlsn-wire`, outside `sol/`)
+by its absolute path into the `-C metadata` it gives the crate and its dependents, and those hashes reach the symbol
+names the linker lays code out by. At `8106835` the consumer built natively under `/tmp/x` or `/tmp/pqtlsn-ctl2` has
+the image's size and 695 other bytes (`33b73c51…`, no string differs), and `-v` shows `pqtlsn_wire`,
+`pqtlsn_sol_wire` and `pqtlsn_sol_consumer` with other metadata; under `/tmp/pqtlsn-mainnet-<commit>` it is the
+image's bytes, and the base program and payments did not move under any of them. The image always builds at
+`/build`, so verified builds agree on every machine, and a native build is a cross-check that can differ by layout
+alone. Deploy the files `sol/verified-build.sh` writes: they are what anyone's rebuild gives.
+
+Devnet builds, every variable set (`SOL_PQTLSN_DREGG_MINT`, `SOL_PQTLSN_BUILDER`, `SOL_PQTLSN_BASE_PROGRAM`), of
+`8106835` and of `8106835` with `cluster::MAINNET.program` put back to `None`, natively on hbox in one directory: the
+same bytes for all three (base program `7f3e1e3f…`, consumer `1baf29bc…`, payments `e13d6844…`, SHA-256). With no
+variable, the applications of `8106835` are their build with `SOL_PQTLSN_BASE_PROGRAM=8Mby…` (the same bytes), and
+those of the commit put back read devnet's program (the consumer is then its devnet build, byte for byte).
 
 ### Rent and what the owner funds
 
@@ -424,9 +469,12 @@ panic location would carry its `CARGO_HOME` path (`/usr/local/cargo` in the imag
 
 | account | bytes | SOL | who pays, and when it comes back |
 |---|---:|---:|---|
-| ProgramData (the 416,040-byte `.so` + 45) | 416,085 | 1.071748475 | the deploy's fee payer; back if the program is closed |
-| deploy (and upgrade) write buffer | 416,077 | 1.071727875 | the fee payer, during the deploy only |
-| program account | 36 | 0.000422300 | the fee payer, for good |
+| base program's ProgramData (the 425,152-byte `.so` of `8106835` + 45) | 425,197 | 1.095211875 | the deploy's fee payer; back if the program is closed |
+| the consumer's ProgramData (56,328 + 45) | 56,373 | 0.145490075 | the same |
+| payments' ProgramData (67,264 + 45) | 67,309 | 0.173650275 | the same |
+| a deploy's (or upgrade's) write buffer: the `.so` + 37 | 425,189; 56,365; 67,301 | 1.095191275; 0.145469475; 0.173629675 | the fee payer, during that deploy only |
+| program account, one per program | 36 | 0.000422300 | the fee payer, for good |
+| verified-build record, one per program (signer 9WzX…) | 290; 291; 285 | 0.001076350; 0.001078925; 0.001063475 | the upgrade authority; back by `solana-verify close` |
 | seat, keys of height 16 (a seat process's; height 10, a tab's: 370 B, 0.001282350) | 8,434 | 0.022047150 | its owner; back at `CloseSeat` |
 | Jorts key record (one per key a seat is created with or rotates to) | 8 | 0.000350200 | the creating or rotating payer, for good |
 | seat attestation record (`PQSLATT4`) | 528 | 0.001689200 | the seat's owner; back by `CloseAttestation` (anyone, once the seat is closed or expired; `seat close` sends it with `CloseSeat`) |
@@ -442,11 +490,40 @@ panic location would carry its `CARGO_HOME` path (`/usr/local/cargo` in the imag
 | response buffer for a 16.5 kB response | 16,897 | 0.043839375 | the prover; back at `CloseBuffer` |
 | the builders' associated token account | 170 | 0.000767350 | once, by whoever creates it |
 
-**The owner funds**: 2.144 SOL in the fee payer for the deploy, of which 1.072171 stays locked in the program and
-1.071728 comes back when the buffer closes, plus about 0.002 SOL of fees and the priority fee; and for the public
-seat 0.034 SOL locked (the seat, its attestation, one PCK CA, two CRLs, one TCB info, the QE identity: 34,494,700
-lamports) plus 0.027 SOL in flight while a collateral document is posted, plus transaction fees for every release
-and collateral refresh. Total locked about 1.106 SOL; about 2.21 SOL in hand on the day.
+**The owner funds**, deploying the base program first, then the consumer, then payments, at the byte sizes of
+`8106835`: the most in flight at once is during the base program's deploy, its ProgramData, its write buffer and its
+program account, 2,190,825,450 lamports (2.191 SOL; during the consumer's it is 1.387 and during payments' 1.589,
+the earlier programs included). Locked when all three are deployed: 1,415,619,125 lamports (1.416 SOL: the three
+ProgramData accounts and program accounts); every buffer has come back. Fees: about 0.0028 SOL of base fees for the
+deploys plus their priority fee. The public seat: 55,653,475 lamports locked (0.056 SOL: the seat 22,047,150, its
+first key record 350,200, its attestation 1,689,200, one PCK CA 612,850, two CRLs 20,445,500, one TCB info 9,071,725,
+the QE identity 1,436,850), plus 0.027 SOL in flight while a collateral document is posted, plus transaction fees for
+every release and collateral refresh. The upgrade authority, separately: 0.0033 SOL for the three verified-build
+records. In hand on the day: about 2.20 SOL in the fee payer (the 2.191 peak and the fees; the seat is funded after
+the deploys from what comes back), about 0.005 SOL in the authority. Locked for good or until closed: about 1.474 SOL
+(the programs, the seat, the records).
+
+### What a teardown returns
+
+Closing everything the owner made gives back, at the same rent:
+
+| what is closed | how | returns (lamports) |
+|---|---|---:|
+| the three programs' ProgramData | `solana program close <id> --bypass-warning` (the upgrade authority signs; the program can never be deployed at that id again) | 1,414,352,225 (base 1,095,211,875; consumer 145,490,075; payments 173,650,275) |
+| the public seat | `pqtlsn-sol seat close` (`CloseSeat` with its `CloseAttestation`) | 23,736,350 (seat 22,047,150; attestation 1,689,200) |
+| a browser tab's seat | the same | 1,282,350 (and its attestation, if any) |
+| each request, its escrow and template buffer | `CloseRequest` after settlement (the requester at once, anyone after `CLOSE_GRACE`) | its own rent, to its payer: 8,281,200 + 754,475 for one query, plus the buffer |
+| each response buffer | `CloseBuffer` after settlement (anyone) | its rent, to the prover (43,839,375 for 16.5 kB) |
+| the verified-build records | `solana-verify close --program-id <id>` (the authority), before its program is closed: the close names the program, which must still be executable | 3,218,750 |
+
+What does not come back:
+
+| what | lamports |
+|---|---:|
+| the Intel collateral records (one PCK CA, two CRLs, one TCB info per FMSPC, the QE identity); nothing closes them | 31,566,925 |
+| the three program accounts (the 36-byte stubs a closed program leaves) | 1,266,900 |
+| one Jorts key record per key a seat was created with or rotated to (8 bytes each, never closed) | 350,200 each |
+| every transaction fee and priority fee paid | — |
 
 ### Priority fees
 

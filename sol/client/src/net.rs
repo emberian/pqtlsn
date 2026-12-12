@@ -526,10 +526,10 @@ fn explain_refusal(r: &RpcRefusal, ixs: &[Instruction], payer: &Address, program
             "ProgramAccountNotFound" => {
                 let mut called: Vec<String> = Vec::new();
                 for ix in ixs {
-                    let name = programs.iter().find(|(a, _)| *a == ix.program).map_or_else(
-                        || base58(&ix.program),
-                        |(_, p)| format!("{} {}", p.name(), base58(&ix.program)),
-                    );
+                    let name = programs
+                        .iter()
+                        .find(|(a, _)| *a == ix.program)
+                        .map_or_else(|| base58(&ix.program), |(_, p)| format!("{} {}", p.name(), base58(&ix.program)));
                     if !called.contains(&name) {
                         called.push(name);
                     }
@@ -675,7 +675,9 @@ mod tests {
                     buf.extend_from_slice(&b[..n]);
                     let t = String::from_utf8_lossy(&buf).into_owned();
                     if let Some((head, rest)) = t.split_once("\r\n\r\n") {
-                        let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()));
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()));
                         if rest.len() >= len.unwrap_or(0) {
                             break Some(rest.to_string());
                         }
@@ -689,7 +691,11 @@ mod tests {
                     m => panic!("unexpected {m:?}"),
                 };
                 let reply = json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string();
-                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
             }
         });
         format!("http://{at}")
@@ -715,7 +721,10 @@ mod tests {
         assert_eq!(e, format!("sol-pqtlsn is not deployed on Solana mainnet yet: its program {id} has no account there. Nothing was read or sent"));
         let other = base58(&[0x9d; 32]);
         let chain = Chain::new(&mainnet_profile(&mainnet_endpoint(Value::Null), &other)).unwrap();
-        assert!(chain.account(&[1; 32]).unwrap_err().starts_with(&format!("the profile's sol-pqtlsn program {other} has no account on Solana mainnet")));
+        assert!(chain
+            .account(&[1; 32])
+            .unwrap_err()
+            .starts_with(&format!("the profile's sol-pqtlsn program {other} has no account on Solana mainnet")));
         let deployed = json!({"lamports": 1, "owner": "BPFLoaderUpgradeab1e11111111111111111111111", "data": ["", "base64"], "executable": true, "rentEpoch": 0, "space": 36});
         let chain = Chain::new(&mainnet_profile(&mainnet_endpoint(deployed), id)).unwrap();
         assert!(chain.account(&[1; 32]).unwrap().is_some());

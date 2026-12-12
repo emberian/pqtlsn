@@ -204,7 +204,7 @@ const REFUSALS: &[(&[u8], &str)] = &[
     (b"nonce missing", "the seat's nonce is not in the session id"),
     (b"bad signature", "the notary refused the prover's signature on the session id"),
     (b"puzzle unsolved", "the prover did not solve the hello puzzle"),
-    (b"busy", "the notary is at its session cap or memory budget"),
+    (crate::daemon::BUSY, crate::daemon::BUSY_WHY),
     (crate::daemon::RESPONSE_LIMIT_BEYOND_MEMORY, crate::daemon::RESPONSE_LIMIT_BEYOND_MEMORY_WHY),
     (crate::daemon::SESSION_BEYOND_MEMORY, crate::daemon::SESSION_BEYOND_MEMORY_WHY),
     (b"prepare not served", "the notary prepares sessions only for prover keys it lists, or against the puzzle its operator set for them"),

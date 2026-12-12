@@ -106,6 +106,9 @@ async function open(browser, path, tape, { edit = null, missing = null, throttle
 }
 
 const text = (page, sel) => page.locator(sel).innerText();
+/** Opens every fold of a payment's view (all its terms, the other routes, conceding), as a visitor
+ *  clicking each. */
+const openFolds = (page) => page.evaluate(() => document.querySelectorAll("#view details").forEach((d) => { d.open = true; }));
 
 test("watchtower: the devnet attestation, every reader check made in the browser, within its RPC budget", { skip: NO_PW || (WRITE && "write run") || noTape("tape-watchtower"), timeout: 300000 }, async () => {
   const { chromium } = await import(PW);
@@ -558,6 +561,7 @@ test("escrow: Accept is offered to the payee for a payment whose readings and qu
       await page.evaluate(([p, u]) => { location.hash = new URLSearchParams({ payment: p, url: u }).toString(); }, [pay, url]);
       await page.locator("#view h2", { hasText: `Payment ${pay.slice(0, 4)}` }).waitFor({ timeout: 30000 });
       await page.locator("#actions > *").first().waitFor();
+      await openFolds(page);
       const t = await text(page, "#view");
       assert.match(t, words, label);
       assert.match(t, /released if\s+value ≥ target, target "1", in a reading; refunded otherwise/, label);
@@ -596,6 +600,7 @@ test("escrow: Settle pays the payee on a release and the payer on a refund, then
       await page.evaluate(([p, u]) => { location.hash = new URLSearchParams({ payment: p, url: u }).toString(); }, [pay, url]);
       await page.locator("#view h2", { hasText: `Payment ${pay.slice(0, 4)}` }).waitFor({ timeout: 30000 });
       await page.locator("#actions > *").first().waitFor();
+      await openFolds(page);
     };
     const escrowIxs = (from) => chain.sent.slice(from).flat().filter((x) => x.program === DEV.escrow);
     // Released: anyone settles, to the payee's DREGG account, and closes, the rent to the payer.
@@ -629,6 +634,8 @@ test("escrow: Settle pays the payee on a release and the payer on a refund, then
       await p2.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: waiting, url })}`);
       await p2.locator("#connect:not([disabled])").click();
       from = chain.sent.length;
+      await p2.locator("#actions button", { hasText: word }).waitFor({ state: "attached" });
+      await openFolds(p2);
       await p2.locator("#actions button", { hasText: word }).click();
       await p2.locator("#pay-log .ok", { hasText: "and closed" }).waitFor({ timeout: 30000 });
       const [concede, shut] = escrowIxs(from);
@@ -657,11 +664,13 @@ test("escrow: the weather preset proposes the weather refund (api.weather.gov, g
     await page.locator("#obs-time").fill("2026-12-10T23:53");
     await page.locator("#obs-time").dispatchEvent("input");
     // An accept-by to come (the preset's deadline is three days after a past observation).
+    await page.locator("#details > summary").click();
     await page.locator("#accept-by").fill(await page.locator("#deadline").inputValue());
     await page.locator("#payee").fill(B.address);
     await page.locator("#payee").dispatchEvent("input");
     assert.equal(await page.locator("#url").inputValue(), "https://api.weather.gov/stations/KSEA/observations/2026-12-10T23:53:00Z");
-    assert.match(await text(page, "#question-info"), /Weather refund/);
+    assert.equal(await text(page, "#question-info"), "NWS reports null when no rain was recorded, and a null releases nothing. It keeps observations about a week.");
+    assert.equal(await page.locator("#crate").isVisible(), false, "the weather sentence shows only its own blanks");
     await page.locator("#propose:not([disabled])").click({ timeout: 10000 }).catch(async (e) => { throw new Error(`${e.message}: ${await page.locator("#propose").getAttribute("title")}`); });
     const deadline = Date.now() + 30000;
     let ix;
@@ -679,6 +688,14 @@ test("escrow: the weather preset proposes the weather refund (api.weather.gov, g
     const q = M.es.encodeQuery(M.L, { pointer: "/properties/precipitationLast6Hours/value", type: "number", contentType: "application/geo+json" });
     assert.ok(M.hex(d).includes(M.hex(q)), "the geo+json query");
     assert.deepEqual(ix.accounts.slice(7), [DEV.seat], "the devnet seat its neutral seat, no seat of the payer's");
+    // Every byte: the terms the old field-per-term form sent for these inputs (encodePropose of the
+    // same values; only the id, a timestamp, and the accept-by typed here are taken from the data).
+    const url = "https://api.weather.gov/stations/KSEA/observations/2026-12-10T23:53:00Z";
+    const same = M.es.encodePropose({ payee: B.address, id: BigInt(u64(32)), amount: 10_000_000n, payeeDeposit: 0n, notBefore: obs, deadline: obs + 3 * 86_400, acceptBy: u64(72),
+      maxSkewS: 600, condition: M.es.CONDITIONS.gt, q: 1, nNeutral: 1, ownSeat: false, nameOnly: false, keys: [M.unhex("2813ef6c0475e42c87418f56d46d4e34d3172c4596a5ecc4f6588353fa0acdbb")],
+      valueKind: M.es.TYPES.number, target: "2.5", queryIndex: 0, template: M.es.getTemplate(url).digest, name: "api.weather.gov", query: q,
+      images: [], platforms: [], floors: { maxStatus: 1, minTcbEval: 0, minTcbDate: 0 }, provers: [] });
+    assert.equal(M.hex(d), M.hex(same), "the sentence form proposes byte-identical terms");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -811,7 +828,8 @@ test("escrow: the bridge's reading stays open until the payment has it, then the
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
     await page.locator("#connect:not([disabled])").click();
     const panel = page.locator(".card", { hasText: "Your own prover, through pqtlsn-sol prover bridge" });
-    await panel.waitFor();
+    await panel.waitFor({ state: "attached" });
+    await openFolds(page);
     const cmd = await panel.locator("pre").innerText();
     // The bridge reads its cluster, programs and keypair from the profile: the command names none.
     for (const want of ["pqtlsn-sol init --cluster devnet", "pqtlsn-sol prover bridge --max-seat-fee 0"]) assert.ok(cmd.includes(want), `${want} in ${cmd}`);
@@ -857,7 +875,8 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
     await page.locator("#connect:not([disabled])").click();
     const card = page.locator(".card", { hasText: "A seat in a browser tab, served by a pool prover" });
-    await card.waitFor();
+    await card.waitFor({ state: "attached" });
+    await openFolds(page);
     const bridgeCard = page.locator(".card", { hasText: "Your own prover, through pqtlsn-sol prover bridge" });
     const ways = await bridgeCard.locator("select").nth(1).locator("option").allInnerTexts();
     assert.deepEqual(ways.map((w) => w.split(" ")[0]), ["TCP", "WebTransport"], "the bridge reaches a daemon or is dialed by a tab: no relay");
@@ -1082,6 +1101,7 @@ test("behind an endpoint that limits (HTTP 429 every third call) and refuses lis
     // The payments page reads a payment by its address (derived from its payer, payee and id): no listing.
     await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
     await page.locator("#view h2", { hasText: `Payment ${pay.slice(0, 4)}` }).waitFor({ timeout: 120000 });
+    await openFolds(page);
     assert.match(await text(page, "#view"), /released if\s+value ≥ target/);
 
     // The seat tab: its genesis check and balance reads go through the limiting endpoint.

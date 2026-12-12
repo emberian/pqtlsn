@@ -358,9 +358,9 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
 ### Collateral: who posts it, how often, what it costs, what a lapse looks like
 
 - **Who.** Anyone: every byte is Intel-signed and checked by the program, and an item is replaced only by a newer
-  one. In practice the operator of each seat, for its own platform (its FMSPC), because a seat whose collateral
-  lapses cannot renew and then is committed with no more. Run `pqtlsn-sol seat attest collateral keep` on a machine that is **not** the seat (the seat
-  has no Intel endpoint pinned and fetches nothing).
+  one. A seat image keeps its own: `seat supervise` posts its platform's collateral from Intel's PCS on the schedule
+  below, paid by the deployment's payer (`docs/OPERATING.md`). `pqtlsn-sol seat attest collateral keep` does the same
+  from any machine, for a list of FMSPCs.
 - **How often.** At registration the program wants the TCB info, the QE identity and the PCK CRL issued within the
   last 7 days, and the seat registers every 12 hours. Intel's service signs a fresh TCB info on each request, the
   same verdict with a new date. `keep` fetches every 12 hours (`--every-s`, at most four days) and posts a document
@@ -698,51 +698,51 @@ and refuses a FAT32 with too few clusters. The 2026-12-10 disks had been formatt
 
 ## The devnet attested seat on Google Cloud (2026-12-12)
 
-The `devnet-mainnet` image of `2375947` (devnet's deployed `18f6548` with its site and the devnet profiles where
-devnet's seats serve any host) plus one line, the mainnet program id `8MbybwHz…` in the mainnet profile so the build
-accepts it (that line is in main since; no commit holds exactly this tree), built on persvati by `build.sh`'s release
-variant from a local commit of that tree: `seat.efi` `feb4f5020eb8c162993d1f04bc90f46e32fba71c6176641449125af351e65dfa`.
-Before the boot, `eventlog.py predict` gave its image hash `49fea21149fa9f9d1bd0a4e03d98d5af8cc024b48a4fd22f3e4fc5b1768a6d3d`
-on both `c4-standard-2` firmware builds (platform `4b804665…` under MRTD `f21e6b48…`, `4b2fa09f…` under `8fd75eca…`).
+The `devnet-mainnet` image of commit `2e16c1d` (devnet's deployment of that day, base program `aQTLjz5u…`), built on
+persvati by `build.sh`'s release variant: `seat.efi` `019eaf0c15c99fee1880db983527ef4aa57338ea01b6c9484a01581d60f4a244`,
+its static `pqtlsn-sol` `cbb825e2013e9527b8d31f47d14e053c0ce50032f4e583b95ad6a5f14b228b24`. Before the boot,
+`eventlog.py predict` gave its image hash `e94dfabae4cec8512b3b95d9ab280f98d9160819d4091e6679bb503ddfd0ad11` on both
+`c4-standard-2` firmware builds (platform `4b804665…` under MRTD `f21e6b48…`, `4b2fa09f…` under `8fd75eca…`). It is the
+image entry of `seat/image/RELEASES.json` for `devnet-mainnet` at `2e16c1d`; `releases.py check` passes the build's
+outputs against it and `releases.py lint` its `seen` boot.
 
-It boots on `pqtlsn-seat`, a `c4-standard-2` TDX VM in us-central1-b (on demand, **$0.096866/h** list as created,
-about $70.71 a month, plus its 4 GB hyperdisk-balanced boot disk at $0.32 a month and a static address), from the image
-`pqtlsn-seat-devnet-mainnet-feb4f502` imported from `mkdisk.py`'s disk, with a host input holding a `devnet` entry
+It runs on `pqtlsn-seat`, a `c4-standard-2` TDX VM in us-central1-b (on demand, **$0.096866/h** list as created, about
+$70.71 a month, plus its 4 GB hyperdisk-balanced boot disk at $0.32 a month and a static address), from the image
+`pqtlsn-seat-devnet-mainnet-019eaf0c` imported from `mkdisk.py`'s disk, with a host input holding a `devnet` entry
 only. The relay beside it is `pqtlsn-relay`, an `e2-micro` in the same zone (**$0.008376/h** list, inside the free
-tier). Names, addresses, the creation commands and the delete commands are in `sol/DEVNET.md` ("The attested seat and
-the relay on Google Cloud"); in short, after retiring the seat:
+tier). Names, addresses, the creation commands, how to tell the seat is alive and the delete commands are in
+`sol/DEVNET.md` ("The attested seat and the relay on Google Cloud"); in short, after retiring the seat:
 
     gcloud compute instances delete pqtlsn-seat pqtlsn-relay --zone us-central1-b
     gcloud compute addresses delete pqtlsn-seat-ip pqtlsn-relay-ip --region us-central1
     gcloud compute firewall-rules delete pqtlsn-seat-devnet pqtlsn-relay
-    gcloud compute images delete pqtlsn-seat-devnet-mainnet-feb4f502
+    gcloud compute images delete pqtlsn-seat-devnet-mainnet-019eaf0c
 
-What the console showed, in order: the supervisor's `image` line (`devnetx1,mainnetx2`, the VM's memory 6,483 MiB),
-both mainnet identities `not_run` ("the host's input has no entry \"mainnet\"") and exited for the boot, the devnet
-identity's `chain_view` (devnet.helius-rpc.com under ISRG X1/X2), `clock` (1 s of skew), `event_log`, its Jorts key
-(20.0 s on the TD's two vCPUs), the seat `BgHvYXM8WqynUvjjhQ7293rgwx1qxeW1XtYqLFFXvnfc`, and its `quote`: image
-`49fea211…6a6d3d`, the predicted one, on platform `4b2fa09f…5b813ff22e` (`c4-standard-2/8fd75eca`, published:
-us-central1-b served that TDVF build that day, where the 2026-12-10 boot there had seen `f21e6b48`). The event log
-replays to the quote's RTMR0 to RTMR3, and `seat attest verify` checks the quote under Intel's root (UpToDate, TCB date
-2026-08-12, evaluation 22, FMSPC `20a06d080000`). Its registrations were refused (`InvalidAccountData`) until Intel's
-collateral for that FMSPC was on the redeployed program: posted from the Mac by the seat's payer, 19 transactions,
-10.9M CU, then the seat's next try registered (2026-12-12 18:30:08 UTC, one 3,752-byte transaction of 108,307 CU,
-[5BJkaxdN…](https://explorer.solana.com/tx/5BJkaxdNnZ14CmLTtZ4Ugd5aQobkvD5htYVUMq6Z6XXJWWxfwnhQZVkvPLdKbqTFnQ4kUygokxXEw3UEfLQoC2KH?cluster=devnet)).
-The quote it registered and the event log are `seat/image/gcp-2026-12-12/devnet-mainnet.c4-standard-2.8fd75eca.{quote,ccel}`
-(`releases.py lint` verifies them as an image entry's `seen` boot). The image is not in `RELEASES.json`: a release is a
-commit's, and its entry comes with the rebuild from the next gated head, when devnet is redeployed and the image hash
-changes with its program id.
+What the console showed, in order: the supervisor's `image` line (`devnetx1,mainnetx2`, a pool of 4 sessions and 5,376
+MiB, the VM's memory 6,483 MiB, `pool_fits: yes`), both mainnet identities `not_run` ("the host's input has no entry
+\"mainnet\"") and exited for the boot, the devnet identity's `chain_view` (devnet.helius-rpc.com under ISRG X1/X2),
+`clock`, `event_log`, its seat `CdJm1cQYozaWYznb3wyxHhR3qj9hr47vThg3isbo722M`, and its `quote`: image `e94dfaba…ad11`,
+the predicted one, on platform `4b2fa09f…5b813ff22e` (`c4-standard-2/8fd75eca`, published). The first registration
+was refused (`InvalidAccountData`: the redeployed program held no collateral yet); the supervisor's collateral upkeep,
+having read the platform off that first quote, fetched Intel's collateral for FMSPC `20a06d080000` and posted its six
+items from inside the TD (19 transactions paid by the host's fee payer, 30 s), and the next try registered
+(2026-12-12 21:21:02 UTC, one 3,752-byte transaction of 107,824 CU,
+[3qCdoct5…](https://explorer.solana.com/tx/3qCdoct5PmQ6abGZGUj5NSSTVKx3P4KAEWPVPCXoQrc4cQGaKPDkP8du62GdoUyz4TpEbhQfrdoGHygX6VRReE7Q?cluster=devnet)).
+The event log replays to the registered quote's RTMR0 to RTMR3, and `seat attest verify` checks that quote under Intel's
+root (UpToDate, TCB date 2026-08-12, evaluation 22). The quote and the log are
+`seat/image/gcp-2026-12-12/devnet-mainnet.c4-standard-2.8fd75eca.{quote,ccel}`.
 
-Through it, on devnet (`sol/DEVNET.md`, "The attested seat on Google Cloud" under Runs, every signature there): a pool
-request under the response check, committed by the listed bb2 prover and released by the seat from inside the TD; the
-example consumer, whose policy lists this image on both `c4-standard-2` platforms, taking two of its answers by
-`use-attested`, and refusing the second under a policy without the image (`IMAGE`) and under one without its platform
-(`PLATFORM`); and a crates.io sentry that lists no seat address, only the image and the platforms, recording a reading
-the seat served.
+Through it, on devnet (`sol/DEVNET.md`, "The attested seat on Google Cloud" under Runs, every signature there), all at
+the stock fees: a pool request under the response check, committed by the listed bb2 prover and released by the seat
+from inside the TD; the example consumer, whose policy lists this image on both `c4-standard-2` platforms, taking two
+of its answers by `use-attested`, and refusing the second under a policy without the image (`IMAGE`) and under one
+without its platform (`PLATFORM`); and a crates.io sentry that lists no seat address, only the image and the
+platforms, recording a reading the seat served at the stock 86 DREGG.
 
-The image's pool does not fit the VM it is sized for: the supervisor's `image` line says `pool_fits: no: the pool and
-1024 MiB for the rest are more than the VM has`. A `c4-standard-2` TD reports 6,483 MiB, and the image as booted asked
-5,632 MiB for sessions plus 1,024 MiB for the rest; the images now ask 5,376 MiB (84 places), which fits.
+An earlier boot that day, of `2375947` plus the mainnet program id (never a commit, so never in `RELEASES.json`), quoted
+image `49fea211…6a6d3d` on the same platform, as predicted, and ran the same flows on the deployment before; its
+`image` line said `pool_fits: no` (5,632 MiB asked beside 1,024 MiB for the rest, more than the TD's 6,483 MiB), which
+is why the images now ask 5,376 MiB.
 
 ## The test attestation root and the real one: what differs
 

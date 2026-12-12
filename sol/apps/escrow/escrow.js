@@ -6,7 +6,7 @@
 // the payment settled. A payment's address and its URL travel in the link (#payment=…&url=…);
 // everything else is read from the chain and checked here.
 
-import { $, h, kv, table, yes, addr, short, tokens, units, when, trust, statusLine, busy } from "../lib/ui.js";
+import { $, h, kv, table, yes, addr, short, tokens, units, when, trust, statusLine, busy, endpointRow, fold, gate } from "../lib/ui.js";
 import { clusterFromQuery, bindEndpoint, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
 import { EscrowIx, paymentLen, decodePayment, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, bridgeRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, DEADLINE_SLOTS, defaultFees, settleIx, reopenIx, closeSettledIxs, liveSeatOwner, seatAt, releasedRow, meets, CONDITIONS, CONDITION_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
 import { Layouts, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8 } from "../explorer/codec.js";
@@ -49,8 +49,9 @@ const seatWords = (b) => {
 
 async function main() {
   C = clusterFromQuery(q, (w) => st?.wait(w));
-  st = statusLine($("status"), C.rpc);
+  st = statusLine($("status"), C.rpc, { quiet: true });
   bindEndpoint($("rpc"), C);
+  if (C.url && !C.custom) endpointRow($("rpc-field"), C.url);
   $("cluster-notice").replaceChildren(clusterBanner(C, "Devnet. Accounts change without notice. Nothing here is worth money. Research code, not audited. Every response a payment reads becomes public on-chain.", h));
   if (C.custom) $("cluster-notice").classList.add("custom");
   if (C.custom && !C.entered) { customSetup($("view"), C, ["sol", "escrow", "sentry"], h); $("steps").classList.add("hidden"); st.set("a custom deployment: enter it below"); return; }
@@ -64,7 +65,8 @@ async function main() {
   setupWallet();
   setupPropose();
   window.addEventListener("hashchange", route);
-  st.set(`Payments program ${C.programs.escrow} on ${C.name}. Open a payment's link, or propose one below.`);
+  st.detail(`payments program ${C.programs.escrow}`);
+  st.set(`${C.name} · ready`);
   await route();
 }
 
@@ -106,6 +108,9 @@ const txLink = (sig) => h("a", { href: `https://explorer.solana.com/tx/${sig}?cl
 // --- proposing ----------------------------------------------------------------------------------
 
 const DAY = 86_400;
+/** The seconds after its server Date a reading may be submitted (the payment's max_skew_s): the
+ *  refund comes this long after the deadline. */
+const SKEW = 600;
 /** A Unix time as a datetime-local input's value (this browser's local time), and back. */
 const toLocal = (t) => new Date(t * 1000 - new Date(t * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 const fromLocal = (v) => Math.floor(new Date(v).getTime() / 1000);
@@ -125,13 +130,15 @@ const PRESETS = {
     pointer: "/properties/precipitationLast6Hours/value", type: "number", contentType: "application/geo+json", condition: "gt", target: "2.5",
     keys: ["2813ef6c0475e42c87418f56d46d4e34d3172c4596a5ecc4f6588353fa0acdbb"],
     times: () => { const o = utcMinute($("obs-time").value.trim()); return Number.isFinite(o) ? { notBefore: o, deadline: o + 3 * DAY } : null; },
-    info: "Weather refund. The buyer (payee) is refunded if api.weather.gov reports more than 2.5 mm of rain in the station's 6-hour precipitation at that observation. Otherwise it goes back to the seller (payer). KSEA's 23:53 UTC report covers 17:53–23:53 UTC. No rain reported is null, and null releases nothing. Readings count from the observation; NWS keeps it about a week, so the deadline is three days later. Server key: api.weather.gov's, from pqtlsn probe --json on 2026-12-12.",
+    note: "NWS reports null when no rain was recorded, and a null releases nothing. It keeps observations about a week.",
+    keyNote: "Server key: api.weather.gov's, from pqtlsn probe --json on 2026-12-12.",
+    says: () => `api.weather.gov reports > ${$("target").value.trim()} mm at ${$("station").value.trim().toUpperCase()} for ${$("obs-time").value.trim().replace("T", " ")} UTC`,
   },
   bounty: {
     url: () => `https://crates.io/api/v1/crates/${$("crate").value.trim()}/${$("version").value.trim()}`,
     pointer: "/version/yanked", type: "bool", contentType: "application/json", condition: "eq", target: "false",
     times: () => { const now = Math.floor(Date.now() / 1000); return { notBefore: now, deadline: now + 30 * DAY }; },
-    info: "Release bounty. A funder (payer) pays a maintainer (payee) once crates.io shows this version published and not yanked, by the deadline. Otherwise the funder is refunded. A version crates.io lacks answers 404, which releases nothing. The bounty names one version: a later one does not pay.",
+    says: () => `crates.io shows ${$("crate").value.trim()} ${$("version").value.trim()} published and not yanked`,
   },
   custom: null,
 };
@@ -145,42 +152,78 @@ async function cratesIoKeys() {
   return (sentryKeys = s ? s.spkis : []);
 }
 
+/** The blanks an example's sentence holds: each of `MOVABLE` sits in the sentence's slot when the
+ *  example has one, and otherwise under Details, read-only for the two examples. Only the
+ *  example's own sentence is shown. */
+const MOVABLE = ["url", "pointer", "condition", "target"];
+function place(name) {
+  for (const s of document.querySelectorAll("#steps [data-ex]")) s.hidden = s.dataset.ex !== name;
+  const sentence = document.querySelector(`#steps [data-ex="${name}"]`);
+  for (const id of MOVABLE) {
+    const slot = sentence?.querySelector(`[data-slot="${id}"]`), home = document.querySelector(`#details [data-home="${id}"]`);
+    if (slot) { slot.append($(id)); home.hidden = true; } else { home.append($(id)); home.hidden = false; }
+  }
+  const fixed = name !== "custom";
+  for (const id of ["url", "pointer", "ctype", "target"]) $(id).readOnly = fixed && !(id === "target" && name === "weather");
+  for (const id of ["type", "condition"]) $(id).disabled = fixed;
+}
+
+/** The payment the form describes, in one or two plain sentences, from the blanks as they stand. */
+function summary() {
+  const name = $("preset").value, p = PRESETS[name];
+  const at = (t) => new Date(t * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const day = (t) => new Date(t * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  let host = "";
+  try { host = parseUrl($("url").value.trim()).host; } catch (_) {}
+  const sign = { ge: "≥", gt: ">", le: "≤", lt: "<", eq: "=" }[$("condition").value];
+  const says = p ? p.says() : `${host || "the URL"} reports ${$("pointer").value.trim() || "the value"} ${sign} ${$("target").value.trim() || "the target"}`;
+  const n = $("neutral").value.split(",").filter((s) => s.trim()).length, q = Number($("q").value) || 1, img = $("images").value.trim();
+  const seats = `${q < n ? `${q} of ` : ""}${n} neutral seat${n === 1 ? "" : "s"}${img ? " or attested machines" : ""}`;
+  const who = `${$("seat-a").value.trim() ? "your seat or " : ""}${seats}`;
+  const payee = $("payee").value.trim(), deadline = fromLocal($("deadline").value), acceptBy = fromLocal($("accept-by").value), dep = $("deposit").value.trim();
+  const times = Number.isFinite(deadline) ? `; refunded to you after ${at(deadline + SKEW)}` : "";
+  return `${$("amount").value.trim() || "?"} DREGG to ${payee ? short(payee) : "the payee"}; released if ${says}, read through ${who}${times}.`
+    + `${Number.isFinite(acceptBy) ? ` The payee must accept by ${day(acceptBy)}.` : ""}${dep && Number(dep) > 0 ? ` The payee deposits ${dep} DREGG.` : ""}`;
+}
+
 function setupPropose() {
   $("obs-time").value = lastObservation();
   $("neutral").value = C.services.seat || "";
-  const apply = async () => {
+  // `chosen`: the example was chosen now, so its defaults fill every field; otherwise (a blank
+  // of the sentence changed) only what the blanks derive: the URL and the times.
+  const apply = async (chosen) => {
     const name = $("preset").value, p = PRESETS[name];
-    for (const id of ["station", "obs-time"]) $(id).parentElement.classList.toggle("hidden", name !== "weather");
-    for (const id of ["crate", "version"]) $(id).parentElement.classList.toggle("hidden", name !== "bounty");
+    place(name);
     if (p) {
       $("url").value = p.url();
-      for (const [id, v] of [["pointer", p.pointer], ["type", p.type], ["ctype", p.contentType], ["condition", p.condition], ["target", p.target]]) $(id).value = v;
+      if (chosen) for (const [id, v] of [["pointer", p.pointer], ["type", p.type], ["ctype", p.contentType], ["condition", p.condition], ["target", p.target]]) $(id).value = v;
       const t = p.times();
       if (t) {
         $("not-before").value = toLocal(t.notBefore);
         $("deadline").value = toLocal(t.deadline);
         $("accept-by").value = toLocal(Math.min(Math.floor(Date.now() / 1000) + DAY, t.deadline));
       }
-      if (p.keys) { $("keys").value = p.keys.join(","); $("name-only").checked = false; }
+      if (chosen && p.keys) { $("keys").value = p.keys.join(","); $("name-only").checked = false; }
     }
     let host = "";
     try { host = parseUrl($("url").value).host; } catch (_) {}
-    const served = C.services.seatServers && host && !C.services.seatServers.includes(host) ? ` The project's devnet seat serves only ${C.services.seatServers.join(", ")}. For ${host}, name a seat that serves it.` : "";
+    const served = C.services.seatServers && host && !C.services.seatServers.includes(host) ? `The project's devnet seat serves only ${C.services.seatServers.join(", ")}. For ${host}, name a seat that serves it under Details.` : "";
+    $("question-info").textContent = [p?.note, served].filter(Boolean).join(" ");
     if (host === "crates.io" && C.services.sentryAdmin) {
       const k = await cratesIoKeys().catch(() => []);
-      $("keys").value = k.slice(0, 4).join(",");
-      $("question-info").textContent = `${p?.info || ""} Server keys: the ${k.length} the registry sentry pins on this chain. Its admin rotates them when crates.io changes certificate.${served}`;
+      if (chosen || !$("keys").value) $("keys").value = k.slice(0, 4).join(",");
+      $("read-help").textContent = k.length ? `Server keys: the ${k.length} the registry sentry pins on this chain. Its admin rotates them when crates.io changes certificate.` : "The registry sentry pins no crates.io key on this chain: paste one, or tick \"Any key\".";
     } else {
-      $("question-info").textContent = `${p?.info || ""} ${p?.keys ? "" : `Server key: run \`pqtlsn probe --json ${host || "<host>"}\` and paste its server_key_spki_sha256. Or tick "Any key": the seat checks the certificate, and the payment trusts the WebPKI for the server's identity.`}${served}`;
+      $("read-help").textContent = p?.keyNote || `Server key: run \`pqtlsn probe --json ${host || "<host>"}\` and paste its server_key_spki_sha256. Or tick "Any key": the seat checks the certificate, and the payment trusts the WebPKI for the server's identity.`;
     }
     check();
   };
-  $("preset").onchange = apply;
-  for (const id of ["crate", "version", "station", "obs-time"]) $(id).oninput = apply;
-  $("url").oninput = () => { $("preset").value = "custom"; apply(); };
+  $("preset").onchange = () => apply(true);
+  for (const id of ["crate", "version", "station", "obs-time"]) $(id).oninput = () => apply(false);
+  $("url").oninput = () => apply(false);
   for (const id of ["pointer", "type", "ctype", "condition", "target", "not-before", "deadline", "accept-by", "keys", "name-only", "payee", "seat-a", "neutral", "images", "platforms", "q", "amount", "deposit"]) $(id).oninput = check;
   $("propose").onclick = busy(propose, (e) => { plog(`${e instanceof SendError && e.outcome === "unknown" ? "unknown" : "stopped"}: ${e.message}`, "bad"); console.error(e); check(); });
-  apply();
+  apply(true);
 }
 
 function plog(s, cls) { $("propose-log").append(h("div", { class: cls }, s)); }
@@ -219,10 +262,10 @@ function terms() {
 }
 
 function check() {
-  let why = !signer ? "connect a wallet" : null;
+  $("summary").textContent = summary();
+  let why = !signer ? "connect a wallet" : !$("payee").value.trim() ? "enter the payee's wallet" : null;
   if (!why) try { const t = terms(); if (t.payee === signer.address) why = "the payee's wallet is yours: name another"; } catch (e) { why = e.message; }
-  $("propose").disabled = !!why;
-  $("propose").title = why || "";
+  gate($("propose"), $("propose-why"), why);
 }
 
 const proposalKey = () => `escrow-propose ${C.name} ${C.programs.escrow} ${signer.address}`;
@@ -243,7 +286,7 @@ async function propose() {
   });
   const id = BigInt(Math.floor(Date.now() / 1000));
   const p = { payee: t.payee, id, amount: t.amount, payeeDeposit: t.payeeDeposit, notBefore: t.notBefore, deadline: t.deadline, acceptBy: t.acceptBy,
-    maxSkewS: 600, condition: t.condition, q: t.q, nNeutral: t.neutral.length, ownSeat: !!t.seat, nameOnly: t.nameOnly, keys: t.keys, valueKind: TYPES[t.type], target: t.target, queryIndex: 0,
+    maxSkewS: SKEW, condition: t.condition, q: t.q, nNeutral: t.neutral.length, ownSeat: !!t.seat, nameOnly: t.nameOnly, keys: t.keys, valueKind: TYPES[t.type], target: t.target, queryIndex: 0,
     template: t.tpl.digest, name: t.host, query: t.query, images: t.images, platforms: t.platforms, floors: { maxStatus: 1, minTcbEval: 0, minTcbDate: 0 } };
   const payerToken = await ata(signer.address, C.mint);
   const ix = await eix.propose(signer.address, payerToken, seats, p);
@@ -312,6 +355,17 @@ function queryWords(b) {
   return h("span", {}, `query ${b.queryIndex} of the request: ${path}, a ${r.type}; content type ${JSON.stringify(r.contentType)}, body at most ${r.maxBody} bytes, ${r.requireDate ? "Date required" : "no Date required"}`);
 }
 
+/** The payment's terms as one sentence: who pays whom, what the server must say, when. */
+function termsSentence(b, url) {
+  const r = readQuery(L, b.query);
+  const path = !r ? "a value" : r.range ? `bytes ${r.range.offset}..${r.range.offset + r.range.len}` : r.segs.length ? "/" + r.segs.map((s) => ("index" in s ? s.index : s.text ?? `0x${hex(s.key)}`)).join("/") : "the whole body";
+  const sign = { 1: "≥", 2: ">", 3: "≤", 4: "<", 5: "=" }[b.condition] || "?";
+  const you = (a) => (a === signer?.address ? " (you)" : "");
+  return [h("b", {}, tokens(b.amount)), ` from ${short(b.payer)}${you(b.payer)} to ${short(b.payee)}${you(b.payee)} if `, h("b", { class: "wrap" }, url || `https://${b.name}/…`),
+    ` says ${path} ${sign} ${JSON.stringify(b.target)}, in a reading dated ${when(b.notBefore)} to ${when(b.deadline)}. Otherwise refunded to the payer after ${when(b.refundAfter)}.`,
+    b.payeeDeposit ? ` The payee deposits ${tokens(b.payeeDeposit)}.` : ""];
+}
+
 /** What settles the payment now, in words (docs/ESCROW.md, "Settlement"). */
 function standing(b, now) {
   if (b.stateCode >= 2) return h("b", {}, `${b.state} ${when(b.settledAt)} (row ${b.row}: ${ROW_WORDS[b.row] || ""}): ${tokens(b.amount + b.payeeDeposit)} to the ${b.stateCode === 2 ? "payee" : "payer"}`);
@@ -346,9 +400,15 @@ async function renderPayment(address, url, g = generation) {
   const now = Math.floor(Date.now() / 1000);
   const evidence = await submittedEvidence(address, b);
   if (g !== generation) return;
+  const problems = [url && urlOk === false && "The link's URL is not the payment's.", refusal && `This page cannot accept it: ${refusal}.`,
+    !baseOk && "Its readings come from another sol-pqtlsn deployment than this page's.", !termsOk && "Its terms hash does not match its bytes."].filter(Boolean);
   const parts = [
     h("h2", {}, `Payment ${short(address)}: ${b.state}`),
-    kv([
+    h("p", { class: "sentence-view" }, termsSentence(b, url && urlOk ? url : null)),
+    h("p", {}, standing(b, now)),
+    problems.length ? h("p", { class: "bad" }, problems.join(" ")) : null,
+    h("div", { id: "actions" }),
+    fold("All terms", kv([
       ["the question", [h("b", {}, url && urlOk ? url : `https://${b.name}/…`), url && urlOk === false ? h("span", { class: "bad" }, " (not the payment's URL: its request differs)") : !url ? h("span", { class: "dim" }, " (the link has no URL; the payment stores only its request's digest)") : [" ", yes(true, "the payment pins exactly this request")]]],
       ["the query", [queryWords(b), refusal ? h("div", { class: "bad" }, `This page cannot accept it: ${refusal}.`) : null]],
       url && urlOk && parseUrl(url).port !== 443 ? ["port", h("span", { class: "warn" }, `${parseUrl(url).port}, not 443. It is in the terms (the Host header), but nothing binds the port a prover connects to: two services sharing ${b.name}'s key on two ports are one to the seat. See docs/ESCROW.md.`)] : null,
@@ -365,14 +425,12 @@ async function renderPayment(address, url, g = generation) {
       ["times", `accept by ${when(b.acceptBy)}; refunds after ${when(b.refundAfter)} with no release`],
       ["terms hash", [h("span", { class: "hash" }, hex(b.termsHash)), " ", yes(termsOk, termsOk ? "recomputed here: equal. Accepting signs this." : "differs from the payment's bytes")]],
       ["counted", b.evidence.length || b.attested.length ? [...b.evidence.map((j) => (j === 0 ? "the payer's own seat" : `neutral ${j - 1}`)), ...b.attested.map((s) => "attested machine " + s.slice(0, 12))].join(", ") : "no reading yet"],
-      ["standing", standing(b, now)],
-    ]),
+    ])),
     evidence.list.length ? [h("h3", {}, "Readings counted"),
       table(["request", "seat", "submitted"], evidence.list.map((e) => h("tr", {}, h("td", {}, h("a", { href: explorerLink(C, `request/${e.request}`), title: "the request as the explorer reads it now (its address may since hold a later request)" }, short(e.request))),
         h("td", {}, `${e.seat === "an attested seat" ? e.seat : short(e.seat)} ${words[e.seat] || ""}`), h("td", {}, txLink(e.sig))))),
       evidence.more ? h("p", { class: "dim" }, `Only the newest ${evidence.read} transactions that touched the payment were read.`) : null,
       trust(evidence.list.map((e) => e.seat).filter((s) => s !== "an attested seat"), words)] : null,
-    h("div", { id: "actions" }),
   ];
   // The log of this payment's flows outlives a render of the same payment (a wallet connecting
   // renders it again while a reading is followed).
@@ -441,32 +499,38 @@ function actions(payment, b, role, now, url, { refusal, baseOk, termsOk }) {
     } else if (role === "payee" && open && (refusal || !baseOk || !termsOk)) {
       items.push(h("p", { class: "bad" }, `No Accept here: ${refusal || (!baseOk ? "its readings come from another sol-pqtlsn deployment" : "its terms hash does not match its bytes")}. Read it with pqtlsn-sol escrow show; accept only with a tool that can answer it.`));
     } else if (role === "payee" && open) {
-      items.push(h("p", {}, `Check the terms above, the neutral seats first: does someone who gains nothing from either side run them, and can you reach one if the payer's seat is offline? ${b.payeeDeposit ? `Your deposit of ${tokens(b.payeeDeposit)} returns on release and goes to the payer on refund. Accept only terms you can get a reading for.` : "You deposit nothing."} Accepting signs the terms hash above, nothing else.`),
+      items.push(h("p", {}, `Check all terms below, the neutral seats first: does someone who gains nothing from either side run them, and can you reach one if the payer's seat is offline? ${b.payeeDeposit ? `Your deposit of ${tokens(b.payeeDeposit)} returns on release and goes to the payer on refund. Accept only terms you can get a reading for.` : "You deposit nothing."} Accepting signs the terms hash above, nothing else.`),
         btn(b.payeeDeposit ? `Accept, depositing ${tokens(b.payeeDeposit)}` : "Accept (you deposit nothing)", async () => done("accepted", [[...(b.payeeDeposit ? [await createAtaIx(signer.address, signer.address, C.mint)] : []), await eix.accept(signer.address, P, await payeeTok(), b.termsHashComputed)]],
           { tokens: b.payeeDeposit, words: `Accept payment ${payment}, bound to the terms hash shown on the page. ${b.payeeDeposit ? `Your deposit of ${tokens(b.payeeDeposit)} is locked in its vault.` : "You deposit nothing."}` })));
     } else if (!open) items.push(btn(`Cancel (not accepted in time): ${tokens(b.amount)} back to the payer`, async () => done("cancelled", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.cancel(signer.address, P, await payerTok(), b.payer)]], { words: `Cancel payment ${payment}. The amount and the payment's rent go back to the payer. You pay the fee, and the payer's token account rent if it has none.` })));
     else items.push(h("p", { class: "dim" }, `Waiting for the payee (${short(b.payee)}) to accept, until ${when(b.acceptBy)}. Send them this page's link.`));
   } else if (b.stateCode === 1) {
+    // One next action in view: a reading to resume, a Settle once it is due, or the first route to
+    // a reading; the other routes, Submit and conceding are folded under it.
     const ready = now + 60 >= b.notBefore && now <= b.deadline;
-    items.push(h("h3", {}, "Get a reading"));
+    const more = [];
     if (resumable) items.push(h("p", { class: "warn" }, `A reading you asked for (request ${short(resumable.request || "being created")}) is unfinished: `, btn("resume it from the chain", () => carryOn(payment, b, resumable))));
-    if (now + 60 < b.notBefore) items.push(h("p", { class: "warn" }, `Not yet: readings count from ${when(b.notBefore)}.`));
-    if (now > b.deadline) items.push(h("p", { class: "dim" }, `The deadline (${when(b.deadline)}) has passed: no new reading counts.`));
-    if (refusal) items.push(h("p", { class: "bad" }, `This page's provers cannot answer this payment: ${refusal}.`));
-    else items.push(provePanel(payment, b, url, ready && !resumable));
-    items.push(h("div", { class: "row" }, h("label", {}, "Or submit an answered request", h("input", { id: "submit-req", class: "wide", spellcheck: "false", placeholder: "request address" })),
-      btn("Submit it", async () => done("submitted", [[await submitIx(payment, $("submit-req").value.trim())]], { words: `Submit request ${$("submit-req").value.trim()}'s reading to payment ${payment}. You pay only the fee.` }))));
     // Settling or conceding closes the payment in the same transaction: its rent back to the payer.
     const release = releasedRow(b) != null, refund = !release && now > b.refundAfter;
+    if (!release) {
+      items.push(h("h3", {}, "Get a reading"));
+      if (now + 60 < b.notBefore) items.push(h("p", { class: "warn" }, `Not yet: readings count from ${when(b.notBefore)}.`));
+      if (now > b.deadline) items.push(h("p", { class: "dim" }, `The deadline (${when(b.deadline)}) has passed: no new reading counts.`));
+      if (refusal) items.push(h("p", { class: "bad" }, `This page's provers cannot answer this payment: ${refusal}.`));
+      else { const panel = provePanel(payment, b, url, ready && !resumable); items.push(panel.primary); more.push(...panel.more); }
+    }
+    more.push(h("div", { class: "row" }, h("label", {}, "Submit an answered request", h("input", { id: "submit-req", class: "wide", spellcheck: "false", placeholder: "request address" })),
+      btn("Submit it", async () => done("submitted", [[await submitIx(payment, $("submit-req").value.trim())]], { words: `Submit request ${$("submit-req").value.trim()}'s reading to payment ${payment}. You pay only the fee.` }))));
     if (release || refund) {
       const to = release ? b.payee : b.payer;
       items.push(btn(`Settle (anyone): ${all} to the ${release ? "payee" : "payer"}`, async () => done("settled and closed", [[await createAtaIx(signer.address, to, C.mint), ...(release ? [await createAtaIx(signer.address, b.payer, C.mint)] : []), ...await eix.settleAndClose(signer.address, P, await ata(to, C.mint), await payerTok(), b.payer)]],
         { words: `Settle payment ${payment}: ${release ? "its readings release it" : "no reading released it by the deadline"}. ${all} to the ${release ? "payee" : "payer"}; the payment closes, its rent to the payer. You pay the fee, and a party's token account rent if it has none.` })));
     }
-    if (role === "payer") items.push(btn(`Release now: ${all} to the payee`, async () => done("released and closed", [[await createAtaIx(signer.address, b.payee, C.mint), await createAtaIx(signer.address, b.payer, C.mint), await eix.concede(signer.address, P, await payeeTok()), await eix.close(signer.address, P, await payerTok(), b.payer)]],
+    if (role === "payer") more.push(btn(`Release now: ${all} to the payee`, async () => done("released and closed", [[await createAtaIx(signer.address, b.payee, C.mint), await createAtaIx(signer.address, b.payer, C.mint), await eix.concede(signer.address, P, await payeeTok()), await eix.close(signer.address, P, await payerTok(), b.payer)]],
       { words: `Release payment ${payment} now: ${all} to the payee${b.payeeDeposit ? " (your amount and their deposit)" : ""}. The payment closes; its rent returns to you.` })));
-    if (role === "payee") items.push(btn(`Refund now: ${all} to the payer`, async () => done("refunded and closed", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.concede(signer.address, P, await payerTok()), await eix.close(signer.address, P, await payerTok(), b.payer)]],
+    if (role === "payee") more.push(btn(`Refund now: ${all} to the payer`, async () => done("refunded and closed", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.concede(signer.address, P, await payerTok()), await eix.close(signer.address, P, await payerTok(), b.payer)]],
       { words: `Refund payment ${payment} now: ${all} to the payer${b.payeeDeposit ? " (their amount and your deposit)" : ""}. The payment closes; its rent returns to the payer.` })));
+    items.push(fold(`More: ${[!release && !refusal ? "other routes" : null, "submit a request", role === "payer" ? "release now" : role === "payee" ? "refund now" : null].filter(Boolean).join(", ")}`, ...more));
   } else {
     if (resumable) items.push(h("p", { class: "warn" }, `A request you asked for (${short(resumable.request || "")}) is still open: `, btn("finish it (its rent back)", () => carryOn(payment, b, resumable))));
     items.push(btn("Close (anyone): the payment's rent back to the payer", async () => done("closed", [[await createAtaIx(signer.address, b.payer, C.mint), await eix.close(signer.address, P, await payerTok(), b.payer)]], { words: `Close payment ${payment}: its rent returns to the payer. You pay the fee, and the payer's token account rent if it has none.` })));
@@ -506,25 +570,26 @@ function seatPicker(b) {
  *  is silent proves through a neutral or attested seat by the same routes. No relay is offered
  *  here: a payment's reading is public, so a pool prover can serve it. */
 function provePanel(payment, b, url, ready) {
-  const box = h("div", {});
+  const box = { append: (x) => cards.push(x) }, cards = [];
   const svc = C.services;
   const urlIn = h("input", { class: "wide", value: url || "", spellcheck: "false", placeholder: `https://${b.name}/…` });
   const checkUrl = () => { const u = urlIn.value.trim(); if (!eq(getTemplate(u).digest, b.template) || parseUrl(u).host !== b.name) throw new Error("that URL's request is not the payment's (its template digest differs)"); return u; };
-  box.append(h("label", {}, "The payment's URL ", urlIn));
-  box.append(h("p", { class: "notice" }, `A reading releases the payment only if its value meets the condition. ${b.seat ? "One reading through the payer's seat is enough; otherwise " : ""}${b.q} neutral seat${b.q > 1 ? "s" : ""}${b.images.length ? " (listed, or attested on a listed image: anyone may run one, the payee too)" : ""} release it, by any route below.`));
-  box.append(tabPoolCard(payment, b, checkUrl, ready));
+  const urlRow = h("label", {}, "The payment's URL ", urlIn);
+  const notice = (h("p", { class: "notice" }, `A reading releases the payment only if its value meets the condition. ${b.seat ? "One reading through the payer's seat is enough; otherwise " : ""}${b.q} neutral seat${b.q > 1 ? "s" : ""}${b.images.length ? " (listed, or attested on a listed image: anyone may run one, the payee too)" : ""} release it, by any of these routes.`));
+  const tab = tabPoolCard(payment, b, checkUrl, ready);
+  let primary = tab;
   // (b) The project's devnet prover through the project's seat.
   const poolSeat = svc.seat && b.neutral.includes(svc.seat) && svc.seatServers?.includes(b.name);
   const devAccepted = !b.provers.length || b.provers.includes(svc.prover);
-  if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
+  if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card", "data-route": poolSeat && devAccepted ? "first" : "" }, h("b", {}, "On devnet: ask the project's prover"),
     h("p", { class: "notice" }, `A pool request listing the devnet prover (${short(svc.prover)})${b.provers.length > 1 ? " first, then the payment's other listed provers," : ""} and the project's seat (${short(svc.seat)}). Both run on one machine of the project's author, whose operator could forge a reading alone. Fine for a trial; for a payment that matters, use a neutral seat neither party runs. Free on devnet: you pay transaction fees, and the request's rent returns when the page closes it.`),
     poolSeat && devAccepted ? h("button", { onclick: guard(() => poolProve(payment, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, devnet: true })), disabled: !ready }, "Ask the devnet prover")
       : h("p", { class: "dim" }, poolSeat ? `Not for this payment: it takes neutral readings only from ${b.provers.map(short).join(", ")}.` : `Not for this payment: it needs the project's seat as a neutral seat, and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
   // (c) Your own prover through the bridge, for the queries it asks.
   const why = bridgeRefusal(L, b);
   if (why) {
-    box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn-sol prover bridge"), h("p", { class: "dim" }, `Not for this payment: ${why}. The pool route above asks any query exactly, as does pqtlsn-sol escrow ask.`)));
-    return box;
+    box.append(h("div", { class: "card" }, h("b", {}, "Your own prover, through pqtlsn-sol prover bridge"), h("p", { class: "dim" }, `Not for this payment: ${why}. The pool route asks any query exactly, as does pqtlsn-sol escrow ask.`)));
+    return routes();
   }
   const link = h("input", { class: "wide", spellcheck: "false", placeholder: "the bridge's link: …#bridge=127.0.0.1:PORT&token=…" });
   const seatSel = h("select", {}, [...(b.seat ? [b.seat] : []), ...b.neutral].map((s) => h("option", { value: s }, `${short(s)} ${seatWords(b)[s] || ""}`)));
@@ -544,7 +609,14 @@ function provePanel(payment, b, url, ready) {
     cmd,
     h("div", { class: "row" }, link), h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "reached by ", reach), tcpRow),
     h("button", { onclick: guard(() => bridgeProve(payment, b, checkUrl(), link.value.trim(), seatSel.value, reach.value, { tcp: tcp.value.trim() })), disabled: !ready }, "Prove through my bridge")));
-  return box;
+  return routes();
+  /** The first route in view (the devnet prover when it serves this payment, else a seat tab and a
+   *  pool prover); the URL field in view only when the link carried none. */
+  function routes() {
+    primary = cards.find((c) => c.dataset?.route === "first") || tab;
+    const rest = [tab, ...cards].filter((c) => c !== primary);
+    return { primary: h("div", {}, url ? null : urlRow, primary), more: [notice, url ? urlRow : null, ...rest].filter(Boolean) };
+  }
 }
 
 /** The seat page a tab seat's holder serves from, dialing the prover whose link is `link` (its

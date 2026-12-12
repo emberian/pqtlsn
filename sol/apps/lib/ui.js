@@ -81,11 +81,42 @@ export function trust(seats, labels = {}) {
     ". A value here is as good as that seat: the chain checked its signature and the server's TLS key, not its honesty.");
 }
 
-/** A status line with the RPC calls counted. */
-export function statusLine(el, rpc) {
-  let msg = "", wait = null;
-  const paint = () => { el.textContent = [msg, wait].filter(Boolean).join(" · ") + (rpc ? ` · ${rpc.calls} RPC reads` : ""); };
-  return { set: (s) => { msg = s; paint(); }, wait: (w) => { wait = w; paint(); }, paint };
+/** A status line with the RPC calls counted. `quiet`: the line says only what a person needs, and
+ *  the calls counted and `detail` (a program id, say) go into its title, shown on hover. */
+export function statusLine(el, rpc, { quiet = false } = {}) {
+  let msg = "", wait = null, detail = "";
+  const reads = () => (rpc ? `${rpc.calls} RPC reads` : "");
+  const paint = () => {
+    const line = [msg, wait].filter(Boolean).join(" · ");
+    if (quiet) { el.textContent = line; el.title = [detail, reads()].filter(Boolean).join(" · "); }
+    else el.textContent = line + (rpc ? ` · ${reads()}` : "");
+  };
+  return { set: (s) => { msg = s; paint(); }, wait: (w) => { wait = w; paint(); }, detail: (d) => { detail = d; paint(); }, paint };
+}
+
+/** The quiet endpoint row: `RPC: <host> · change`, the endpoint's field (`field`, the element that
+ *  holds the input `chain.js` `bindEndpoint` bound) shown only once "change" is pressed. */
+export function endpointRow(field, url) {
+  let host = url || "none";
+  try { host = new URL(url).host; } catch {}
+  const change = h("button", { type: "button", class: "link" }, "change");
+  const row = h("span", { class: "dim endpoint-row" }, `RPC: ${host} · `, change);
+  field.hidden = true;
+  change.onclick = () => { field.hidden = false; row.hidden = true; field.querySelector("input")?.focus(); };
+  field.before(row);
+  return row;
+}
+
+/** A closed disclosure: `summary`, then the children. What it holds is filled with working
+ *  defaults, so the common case never opens it. */
+export const fold = (summary, ...kids) => h("details", { class: "fold" }, h("summary", {}, summary), ...kids);
+
+/** A button that says why it is disabled: `why` (null when it may be pressed) beside it, in
+ *  `reason`, and in its title. */
+export function gate(button, reason, why) {
+  button.disabled = !!why;
+  button.title = why || "";
+  reason.textContent = why ? why[0].toUpperCase() + why.slice(1) : "";
 }
 
 export function saveFile(name, bytes, type) {

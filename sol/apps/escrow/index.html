@@ -30,7 +30,22 @@
   .drop { border: 2px dashed var(--line); padding: 1em; text-align: center; color: var(--dim); }
   .drop.over { border-color: var(--ok); }
   pre { background: var(--bg2); padding: 0.6em; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 0.3em 0; }
-  .hidden { display: none; }
+  [hidden], .hidden { display: none !important; }
+  button.link { background: none; border: none; padding: 0; color: inherit; text-decoration: underline; cursor: pointer; }
+  details.fold { border: 1px solid var(--line); padding: 0.3em 0.8em; margin: 0.6em 0; } details.fold > summary { cursor: pointer; color: var(--dim); } details.fold[open] > summary { margin-bottom: 0.4em; }
+  details.fold h3 { font-size: 0.9em; margin: 0.8em 0 0.1em; } details.fold .notice { margin: 0.1em 0 0.3em; }
+  .why { color: var(--dim); font-size: 0.9em; margin-left: 0.6em; }
+  .quiet { font-size: 0.9em; color: var(--dim); }
+  .sentence { font-size: 1.15em; line-height: 2.3; max-width: 46em; margin: 0.6em 0; }
+  .sentence input, .sentence select { font: inherit; font-size: 0.95em; padding: 0.05em 0.3em; }
+  .sentence input.long { width: 24em; }
+  .summary { max-width: 46em; margin: 0.8em 0 0.2em; }
+  #question-info:empty { display: none; }
+  #details select:disabled, #details input:read-only { color: var(--fg); opacity: 0.75; }
+  .sentence input[type=datetime-local] { max-width: 100%; }
+  .sentence-view { font-size: 1.05em; max-width: 46em; }
+  .bar .status { min-height: 0; }
+  @media (max-width: 40em) { .sentence { line-height: 2; } .sentence input.long { display: block; width: 100%; box-sizing: border-box; margin: 0.15em 0; } }
   .log div { margin: 0.1em 0; }
   .row { display: flex; flex-wrap: wrap; gap: 0.6em; align-items: center; }
   .custom { border: 3px solid var(--bad); padding: 0.4em 0.8em; margin: 0.6em 0; background: var(--bg2); }
@@ -51,50 +66,55 @@ payee is paid. If not, the payer is refunded. Nobody decides in between.</p>
 </ul>
 <p class="notice"><a href="https://github.com/emberian/pqtlsn/blob/main/docs/ESCROW.md">How it works</a> · <a href="../">sol-pqtlsn</a> · <a href="../explorer/">Explorer</a> · <a href="../watchtower/">Watchtower</a></p>
 <p class="warnbox" id="cluster-notice"></p>
-<div class="bar">
+<div class="bar quiet">
   <select id="wallet-list"></select><button id="connect" disabled>Connect wallet</button><span id="wallet" class="dim">no wallet connected</span>
-  <label>RPC endpoint<input id="rpc" spellcheck="false" autocomplete="off"></label>
+  <label id="rpc-field">RPC endpoint<input id="rpc" spellcheck="false" autocomplete="off"></label>
+  <span class="status" id="status"></span>
 </div>
-<div class="status" id="status"></div>
 </header>
 <main>
 <section id="view"></section>
 <section id="steps">
 <h2>Propose a payment</h2>
-<p class="notice">You are the payer. Name at least one neutral seat or attested image: that is the payee's way to be paid if
-your own seat is offline. Then send the payee the link this page prints.</p>
-<div class="form">
-  <label>Example<select id="preset">
+<div class="bar"><label>Example<select id="preset">
     <option value="weather">Weather refund: rain at a station</option>
     <option value="bounty">Release bounty: a crate version is published</option>
     <option value="custom">Another public JSON value</option>
-  </select></label>
-  <label>Station<input id="station" value="KSEA" spellcheck="false"></label>
-  <label>Observation time (UTC)<input id="obs-time" spellcheck="false" placeholder="2026-12-10T23:53"></label>
-  <label class="hidden">Crate<input id="crate" value="serde" spellcheck="false"></label>
-  <label class="hidden">Version<input id="version" value="1.0.219" spellcheck="false"></label>
-  <label><span>URL <span class="hint">https, public, no secrets</span></span><input id="url" placeholder="https://…" spellcheck="false" autocomplete="off"></label>
-  <label>JSON pointer<input id="pointer" placeholder="/path/to/value" spellcheck="false" autocomplete="off"></label>
+  </select></label></div>
+<p class="sentence">Pay <input id="amount" value="10" size="4" inputmode="decimal" aria-label="You pay (DREGG)"> DREGG to <input id="payee" class="long" placeholder="payee's wallet" aria-label="Payee's wallet" spellcheck="false" autocomplete="off"><span data-ex="weather"> if <input id="station" value="KSEA" size="5" aria-label="Station" spellcheck="false"> reports more than <span data-slot="target"><input id="target" value="2.5" size="6" spellcheck="false" aria-label="Target"></span> mm of rain in the six hours before <input id="obs-time" size="16" placeholder="2026-12-10T23:53" aria-label="Observation time (UTC)" spellcheck="false"> UTC.</span><span data-ex="bounty" hidden> when crates.io shows <input id="crate" value="serde" size="10" aria-label="Crate" spellcheck="false"> <input id="version" value="1.0.219" size="8" aria-label="Version" spellcheck="false"> published and not yanked.</span><span data-ex="custom" hidden> if <span data-slot="url"></span> says <span data-slot="pointer"></span> is <span data-slot="condition"></span> <span data-slot="target"></span>.</span> Otherwise refund me after <input id="deadline" type="datetime-local" aria-label="Deadline">.</p>
+<p id="question-info" class="notice"></p>
+<details id="details" class="fold"><summary>Details</summary>
+<h3>What is read</h3>
+<p class="notice" id="read-help"></p>
+<div class="form">
+  <label data-home="url"><span>URL <span class="hint">https, public, no secrets</span></span><input id="url" class="long" placeholder="https://…" spellcheck="false" autocomplete="off" aria-label="URL"></label>
+  <label data-home="pointer">JSON pointer<input id="pointer" placeholder="/path/to/value" size="18" spellcheck="false" autocomplete="off" aria-label="JSON pointer"></label>
   <label>Type<select id="type"><option>number</option><option>string</option><option>bool</option></select></label>
   <label>Content type<input id="ctype" value="application/json" spellcheck="false" autocomplete="off"></label>
-  <label>Release if the value is<select id="condition"><option value="ge">≥</option><option value="gt">&gt;</option><option value="le">≤</option><option value="lt">&lt;</option><option value="eq">=</option></select></label>
-  <label>Target<input id="target" spellcheck="false"></label>
-  <label><span>Readings count from <span class="hint">your local time</span></span><input id="not-before" type="datetime-local"></label>
-  <label><span>Deadline <span class="hint">your local time</span></span><input id="deadline" type="datetime-local"></label>
-  <label><span>Payee accepts by <span class="hint">your local time</span></span><input id="accept-by" type="datetime-local"></label>
+  <label data-home="condition">Release if the value is<select id="condition" aria-label="Release if the value is"><option value="ge">≥</option><option value="gt">&gt;</option><option value="le">≤</option><option value="lt">&lt;</option><option value="eq">=</option></select></label>
+  <label data-home="target" hidden>Target</label>
   <label><span>Server keys <span class="hint">SHA-256 of SPKI, hex</span></span><input id="keys" placeholder="hex, comma-separated" spellcheck="false" autocomplete="off"></label>
   <label><span><input id="name-only" type="checkbox"> Any key the server's certificate names</span></label>
-  <label>Payee's wallet<input id="payee" placeholder="base58 address" spellcheck="false" autocomplete="off"></label>
+</div>
+<h3>Who may vouch</h3>
+<p class="notice">Name a neutral seat or an attested image: the payee's way to be paid if your seat is offline.</p>
+<div class="form">
   <label>Your seat (optional)<input id="seat-a" placeholder="seat address" spellcheck="false" autocomplete="off"></label>
   <label>Neutral seats<input id="neutral" placeholder="addresses, comma-separated" spellcheck="false" autocomplete="off"></label>
   <label>Attested images<input id="images" placeholder="64 hex digits, comma-separated" spellcheck="false" autocomplete="off"></label>
   <label>Platforms<input id="platforms" placeholder="64 hex digits, comma-separated" spellcheck="false" autocomplete="off"></label>
   <label>Neutral readings needed<input id="q" value="1" inputmode="numeric"></label>
-  <label>You pay (DREGG)<input id="amount" value="10"></label>
+</div>
+<h3>Timing and deposit</h3>
+<p class="notice">Your local time.</p>
+<div class="form">
+  <label>Readings count from<input id="not-before" type="datetime-local"></label>
+  <label>Payee accepts by<input id="accept-by" type="datetime-local"></label>
   <label><span>Payee's deposit (DREGG) <span class="hint">returned on release, yours on refund</span></span><input id="deposit" value="0"></label>
 </div>
-<div id="question-info" class="notice"></div>
-<div class="bar"><button id="propose" class="go" disabled>Propose</button></div>
+</details>
+<p id="summary" class="summary"></p>
+<div class="bar"><button id="propose" class="go" disabled>Propose</button><span id="propose-why" class="why">Connect a wallet</span></div>
 <div id="propose-log" class="log"></div>
 </section>
 </main>
