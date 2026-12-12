@@ -104,6 +104,9 @@ fn main() {
     let lock = lf::of_text(LOCK, "demo", &manifests).expect("the fixture lockfile's closure");
     let lix = AttIx { program: addr(1), mint };
     let (payer, att, sentry, subject, seat_a, seat_b) = (addr(2), addr(3), addr(4), addr(5), addr(6), addr(7));
+    // The top-level `ata` is the lockfile payer's token account (encode.test.mjs derives it from
+    // `lockfile.payer`); the escrow's fixture below binds a `payer` of its own.
+    let ata_owner = payer;
     let seats = [seat_a, seat_b];
     let lists = pqtlsn_sol_client::sentry::Lists {
         seats: seats.to_vec(),
@@ -504,7 +507,7 @@ fn main() {
     let out = serde_json::json!({
         "generator": "cd sol && cargo run -q -p pqtlsn-sol-client --example apps_fixtures",
         "mint": b(&mint),
-        "ata_owner": b(&payer), "ata": b(&associated_token(&payer, &mint)),
+        "ata_owner": b(&ata_owner), "ata": b(&associated_token(&ata_owner, &mint)),
         "lockfile": lockfile, "escrow": escrow, "pool": pool,
     });
     println!("{}", serde_json::to_string_pretty(&out).expect("json"));

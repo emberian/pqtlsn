@@ -329,7 +329,7 @@ seat or not yet waiting, until a session released; a fragment with `relay=` is o
 **Pricing.** A session costs the prover CPU and memory (see Costs, above), its
 transactions, and the buffer's rent until it is closed (returned); the response check adds to a session what
 DESIGN.md §5 measures, and each kilobyte of request about a sixth of a session. A session another prover beats to
-the `Commit` is unpaid. The floors left out of `[prover]` are the stock ones above (69, 80 and 4.2 DREGG, the owner's,
+the `Commit` is unpaid. The floors left out of `[prover]` are the stock ones above (69, 110 (88 for a request declaring AES-128-GCM) and 4.2 DREGG, the owner's,
 above what the cost model of DESIGN.md §10, "Fees" gives for a session's traffic, machine time and transactions; and
 the model's batch and response terms), which are also the prover fee `request create --pool` offers by default; 0 in
 all of them serves any fee.

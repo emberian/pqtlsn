@@ -497,16 +497,19 @@ pub fn default_fees(seats: &[Floors], pool: bool, asked: Asked) -> (Floor, Optio
     (seat, pool.then(|| Floors::PROVER.floor(asked)))
 }
 
-/// A floor as its profile keys make it, each term that adds something: `107.2 DREGG
-/// (min_fee_checked 103 + 1 started KiB of template × min_fee_per_kb 4.2)`.
+/// A floor as its profile keys make it, each term that adds something, the check's terms under
+/// the keys of the suite the request declares (`_aes128` for AES-128-GCM): `112.2 DREGG
+/// (min_fee_checked 108 + 1 started KiB of template × min_fee_per_kb 4.2)`.
 #[must_use]
 pub fn floor_line(f: &Floor) -> String {
-    let session = if f.by_checked { "min_fee_checked" } else { "min_fee" };
+    let aes = f.suite == rq::SUITE_AES_128_GCM;
+    let by_suite = |key: &str| if aes { format!("{key}_aes128") } else { key.to_string() };
+    let session = if f.by_checked { by_suite("min_fee_checked") } else { "min_fee".to_string() };
     let terms = [
-        (f.kib, "started KiB of template", "min_fee_per_kb", f.per_kb),
-        (f.extra_requests, "more requests", "min_fee_per_request", f.per_request),
-        (f.extra_records, "more response records", "min_fee_per_response_record", f.per_response_record),
-        (f.extra_kib, "more KiB of response", "min_fee_per_response_kb", f.per_response_kb),
+        (f.kib, "started KiB of template", "min_fee_per_kb".to_string(), f.per_kb),
+        (f.extra_requests, "more requests", "min_fee_per_request".to_string(), f.per_request),
+        (f.extra_records, "more response records", by_suite("min_fee_per_response_record"), f.per_response_record),
+        (f.extra_kib, "more KiB of response", by_suite("min_fee_per_response_kb"), f.per_response_kb),
     ];
     let sized: String = terms
         .iter()

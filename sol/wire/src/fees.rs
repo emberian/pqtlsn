@@ -288,6 +288,9 @@ pub struct Floor {
     /// Started KiB of response beyond the allowance, and what each adds.
     pub extra_kib: u64,
     pub per_response_kb: u64,
+    /// The suite whose terms priced it ([`SUITES`]: the request's declared one), which names the
+    /// profile keys its check terms are read from.
+    pub suite: u8,
     /// The session term and every count times its rate, saturating.
     pub total: u64,
 }
@@ -332,6 +335,7 @@ impl Floors {
             per_response_record: t.per_response_record,
             extra_kib,
             per_response_kb: t.per_response_kb,
+            suite: SUITES[suite_index(a.suite)],
             total,
         }
     }
