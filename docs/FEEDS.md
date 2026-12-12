@@ -805,7 +805,9 @@ brings its own reading.
 
 ### 3.1 The keeper `pqtlsn-sol feeds keep`
 
-One process refreshes Latests of one topic, `--rounds` times, `--every-s` apart. Per round:
+One process refreshes Latests of one topic, `--rounds` times, `--every-s` apart. Its sponsorships are the topic's,
+found each round (one `getProgramAccounts`: the sponsorship magic and the topic), or with `--sponsorship` only those
+named; `--seat` narrows whom it asks, not who pays. Per round:
 1. the seats: `--seat`, or up to four seats the sponsorships (and the tally) accept: of the listed seats the profile
    reaches and every live attested seat running a listed image on a listed platform, found by its attestation record and reached at
    the endpoint the record names (`pqtlsn_sol_client::sentry::candidates`), those a sponsorship would pay now (a slot
@@ -836,7 +838,7 @@ One process refreshes Latests of one topic, `--rounds` times, `--every-s` apart.
    request listing one prover that commits nothing expires at its deadline (settled and closed then by the keeper). The request is made from the Topic account itself: its name,
    template digest and query, the server key `--spki`. The reading then matches the topic byte for byte;
 4. if the request is FULFILLED, it reads the sponsorships again and `Record`s it with those whose lists take the reading
-   and that have a slot for it now (each bounty to the keeper's own DREGG account, the profile's: the keeper is the
+   and that have a slot for it now (at most `MAX_SEATS`, eight, a `Record`) (each bounty to the keeper's own DREGG account, the profile's: the keeper is the
    request's requester);
 5. it settles and closes the request (the seat fee to the seat's owner, the prover fee to the prover, the rent back).
 

@@ -589,12 +589,28 @@ pub fn reopen_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) -> Res<La
 
 /// The buffer `payer` made for `req` closed, its rent back to `payer`: the request's own after the
 /// settlement, an upload no commitment took (another key's commitment won, or none came, or the
-/// attempt it committed was reopened) at once.
-pub fn close_buffer_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) -> Res<Landed> {
+/// attempt it committed was reopened) at once. A buffer already gone is done (`None`): the program
+/// returns a buffer's rent to its maker alone, whoever closes it, and a requester's
+/// `open+settle+close` closes the request's buffer with the request; one that goes while this
+/// close is on its way (the send refused, the account gone after it) is done too.
+pub fn close_buffer_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) -> Res<Option<Landed>> {
     let ix = ctx.ix()?;
-    let l = ctx.chain.send("close_buffer", &[ix.close_buffer(*req, payer.address())], &[payer])?;
-    out.note(l.line());
-    Ok(l)
+    let buffer = ix.pdas.buffer(&payer.address(), req);
+    let gone = |what: &str| {
+        out.note(format!("request {}: this key's buffer {} is closed already ({what}); its rent came back to this key", b58(req), b58(&buffer)));
+        Ok(None)
+    };
+    if ctx.chain.account(&buffer)?.is_none() {
+        return gone("before this close");
+    }
+    match ctx.chain.send("close_buffer", &[ix.close_buffer(*req, payer.address())], &[payer]) {
+        Ok(l) => {
+            out.note(l.line());
+            Ok(Some(l))
+        }
+        Err(e) if ctx.chain.account(&buffer).is_ok_and(|a| a.is_none()) => gone(&format!("while this close was sent: {e}")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Close the settled request `req` (its buffer first): at once by its requester, by anyone after
@@ -682,7 +698,7 @@ pub fn send_chore(ctx: &Ctx, payer: &Keypair, req: &Address, c: Chore, out: &Out
         Chore::Open => open(ctx, payer, req, Duration::ZERO, out),
         Chore::Reopen => reopen_as(ctx, payer, req, out).map(|l| vec![l]),
         Chore::Settle => settle_as(ctx, payer, req, false, out),
-        Chore::CloseBuffer => close_buffer_as(ctx, payer, req, out).map(|l| vec![l]),
+        Chore::CloseBuffer => close_buffer_as(ctx, payer, req, out).map(|l| l.into_iter().collect()),
     }
 }
 

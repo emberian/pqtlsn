@@ -4667,7 +4667,7 @@ mod tests {
     #[test]
     fn a_session_runs_the_requests_count_and_limits_or_is_refused() {
         use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-        use pqtlsn_mpc::release::{Admission, DeferredSeat};
+        use pqtlsn_mpc::release::{Admission, DeferredProver, DeferredSeat};
         use pqtlsn_mpc::session::{Config, Mode};
         use pqtlsn_sol_wire::context::Admission as Block;
         let (chain, seat) = seat_on_chain(jorts_seat());
@@ -4696,7 +4696,17 @@ mod tests {
         assert!(hold.request(&good, &[0x44; 32], 3).is_err(), "three request records for a list of four");
         assert!(hold.request(&good, &[0x44; 32], 5).is_err(), "five");
         assert!(hold.request(&Config { max_response_bytes: 1, ..good }, &[0x44; 32], 4).is_err(), "limits changed at the binding");
+        // The request stage reads nothing from the chain, on either side: it runs after the TLS
+        // handshake, inside the server's wait for the request (devnet run 11: a finalized read
+        // behind a public RPC's 429 backoff held the stage 10 s, and the server closed). With the
+        // account unreadable after the admissions, both still decide from what they read there.
+        let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: me });
+        let prover = ChainProver::new(chain.clone(), committer, seed, [9; 32], SEAT);
+        prover.admission(&good, &sid).expect("the prover's admission");
+        chain.accounts.lock().unwrap().remove(&[9; 32]);
         hold.request(&good, &[0x44; 32], 4).expect("the list of four under its limits");
+        prover.request(&good, &[0x44; 32], 4).expect("the prover's check, from its admission's read");
+        assert!(prover.request(&good, &[0x45; 32], 4).is_err(), "another template, refused all the same");
     }
 
     /// A request under the response check needs the larger of the seat's two minimums; one

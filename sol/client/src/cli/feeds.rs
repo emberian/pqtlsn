@@ -47,7 +47,8 @@ pub enum Cmd {
     Tally(TallyCmd),
     /// Keep Latests of a topic fresh: each round ask the topic's question of a seat (named, or up to
     /// four the sponsorships accept and have a slot for now), as your own prover or through a pool request naming
-    /// a prover they list, record the answer (and attest it to a tally), then settle and close.
+    /// a prover they list, record the answer with every sponsorship of the topic that pays it (the
+    /// bounties to you; --sponsorship names which instead), attest it to a tally, then settle and close.
     Keep(KeepFeed),
     /// Read a topic's value as a consumer does: the Latests of the seats and provers you accept,
     /// under your pins, from the profile's endpoints that answer (those that do must agree).
@@ -289,16 +290,19 @@ pub struct TallyArg {
 pub struct KeepFeed {
     /// The topic's address.
     pub topic: String,
-    /// Ask only this seat (name or address). Default: up to four seats the sponsorships accept and
-    /// would pay now (a slot their machine holds or may take over), those paid by more sponsorships
-    /// first, else at random (with no --sponsorship, the profile's only seat).
+    /// Ask only this seat (name or address); its readings are still recorded with the sponsorships
+    /// that pay them. Default: up to four seats the sponsorships accept and would pay now (a slot
+    /// their machine holds or may take over), those paid by more sponsorships first, else at random
+    /// (a topic with no sponsorship: the profile's only seat).
     #[arg(long)]
     pub seat: Option<String>,
     /// The server key to ask under (hex SHA-256 of its SubjectPublicKeyInfo). Default: the key
     /// the server presents now.
     #[arg(long)]
     pub spki: Option<String>,
-    /// A sponsorship that pays the refresh (repeat).
+    /// Only this sponsorship pays the refresh (repeat for more). Default: every sponsorship of the
+    /// topic, found on-chain each round: each reading is recorded with those whose lists take it
+    /// and that have a slot for it, and their bounties go to you.
     #[arg(long = "sponsorship")]
     pub sponsorships: Vec<String>,
     /// Attest each reading to this tally too.
@@ -757,7 +761,9 @@ impl<'a> Feeds<'a> {
             return Err("the keeper asks topics of query index 0".into());
         }
         let url = crate::question::get_url(&t.name, &t.template)?;
-        let sponsorships: Vec<Address> = a.sponsorships.iter().map(|s| addr("sponsorship", s)).collect::<Res<_>>()?;
+        let named = !a.sponsorships.is_empty();
+        let sponsorships: Vec<Address> =
+            if named { a.sponsorships.iter().map(|s| addr("sponsorship", s)).collect::<Res<_>>()? } else { self.sponsorships_of(&topic)? };
         let seat = match (&a.seat, sponsorships.is_empty()) {
             (Some(s), _) => Some(self.ctx.seat(s)?.0),
             (None, true) => Some(self.ctx.seat(&self.ctx.only_seat().map_err(|e| format!("--seat: {e}"))?)?.0),
@@ -772,11 +778,17 @@ impl<'a> Feeds<'a> {
             seat,
             spki,
             sponsorships,
+            named,
             tally: a.tally.as_deref().map(|s| addr("tally", s)).transpose()?,
             stood_for: std::collections::HashSet::new(),
             distrusted: std::collections::HashMap::new(),
         };
         keeper::run(&mut k, &a.keep, out)
+    }
+
+    /// Every sponsorship of `topic` ([`crate::feeds::sponsorships_of`]).
+    fn sponsorships_of(&self, topic: &Address) -> Res<Vec<Address>> {
+        crate::feeds::sponsorships_of(&self.ctx.chain, &self.f.program, topic)
     }
 
     /// The endpoints' Latests of `topics` x `seats`, as the reader's library fetches them: from the
@@ -960,6 +972,9 @@ struct FeedKeeper<'a, 'b> {
     seat: Option<Address>,
     spki: Option<[u8; 32]>,
     sponsorships: Vec<Address>,
+    /// The sponsorships were named (`--sponsorship`); otherwise they are the topic's, found again
+    /// each round ([`Feeds::sponsorships_of`]).
+    named: bool,
     tally: Option<Address>,
     /// Requests in flight this keeper stood down for, and requesters it no longer stands down for
     /// (one of whose requests it stood down for sat open past its session unanswered), since when.
@@ -1009,6 +1024,9 @@ impl Keeper for FeedKeeper<'_, '_> {
     fn work(&mut self, (): (), out: &Out) -> Res<Value> {
         let ctx = self.feeds.ctx;
         let me = ctx.keypair()?.address();
+        if !self.named {
+            self.sponsorships = self.feeds.sponsorships_of(&self.topic)?;
+        }
         let datas = self.lists()?;
         let accepts: Vec<_> = datas.iter().filter_map(|d| accept_of(d)).collect();
         // The seats: the one named, or up to four the first sponsorship (and every other list)
@@ -1114,6 +1132,8 @@ impl Keeper for FeedKeeper<'_, '_> {
                     paying.push(*s);
                 }
             }
+            // A Record takes at most this many sponsorships.
+            paying.truncate(pqtlsn_feeds_read::MAX_SEATS);
             let bounty = self.feeds.record(&self.topic, &req, &ans.seat, &me, &paying, &mut scratch)?;
             let attested = match self.tally {
                 Some(t) => {

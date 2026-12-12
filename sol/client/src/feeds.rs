@@ -9,6 +9,23 @@ use pqtlsn_sol_seat::soltx::{AccountMeta, Address, Instruction};
 use pqtlsn_sol_wire::jorts;
 use pqtlsn_wire::digest;
 
+/// Every sponsorship of `topic` under the feeds program `program` (one `getProgramAccounts`: the
+/// sponsorship magic and the topic), in address order: what `feeds keep` records its readings with
+/// when it names none (`docs/FEEDS.md` §3.1).
+///
+/// # Errors
+///
+/// The RPC's.
+pub fn sponsorships_of(chain: &crate::net::Chain, program: &Address, topic: &Address) -> crate::profile::Res<Vec<Address>> {
+    let filters = serde_json::json!([
+        {"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&sp::MAGIC)}},
+        {"memcmp": {"offset": sp::TOPIC, "bytes": pqtlsn_sol_seat::chain::base58(topic)}},
+    ]);
+    let mut all: Vec<Address> = chain.program_accounts(program, filters)?.into_iter().map(|(a, _)| a).collect();
+    all.sort_unstable();
+    Ok(all)
+}
+
 /// Program addresses in software, for `pqtlsn_feeds_read`'s calls off-chain.
 pub struct HostPda;
 

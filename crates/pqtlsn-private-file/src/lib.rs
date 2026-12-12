@@ -227,7 +227,7 @@ mod imp {
         }
         let user = User::current()?;
         // SAFETY: both are valid SIDs (the file's owner from its descriptor, this process's user).
-        let owner_is_user = unsafe { EqualSid(owner, user.sid()) } != 0;
+        let owner_is_user = !owner.is_null() && unsafe { EqualSid(owner, user.sid()) } != 0;
         // SAFETY: `dacl` is a valid ACL inside `sd`.
         let count = unsafe { (*dacl).AceCount };
         for i in 0..count {
