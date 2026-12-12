@@ -594,13 +594,14 @@ pub const MAX_SESSIONS_PER_REQUEST: usize = 2;
 
 /// Hello puzzle bits the second session for one request pays beyond the seat's own
 /// ([`pqtlsn_mpc::release::SeatHold::extra_puzzle_bits`]), while another non-requester session for
-/// it runs: three, eight times the seat's puzzle. Measured: a stock 18-bit puzzle takes 0.25 s of a
-/// prover's CPU (`docs/RUNNING_A_SEAT.md`, and `solve_puzzle` measured again for this bound, see
-/// [`crate::chain`]'s tests), so 21 bits average 2 s for an honest racer; the solving time is
-/// exponential, and its 99th percentile (4.6 times the mean, 9.2 s) still fits the seat's whole
-/// 20 s hello beside the admission's chain reads. Four bits would put that percentile at 18 s, past
-/// what the hello leaves; a prover refuses more than `pqtlsn_mpc::remote::MAX_PUZZLE_BITS` (24) in
-/// all, and the increment stops there.
+/// it runs: three, eight times the seat's puzzle. Its source is the puzzle's measured cost and the
+/// seat's hello: `solve_puzzle` measured on hbox (i9-12900, one P-core, load 5.9, 2026-12-12) takes
+/// 220 ns a SHA3-256, 0.065 s for the stock 18 bits and 0.40 s for 21; `docs/RUNNING_A_SEAT.md` puts
+/// 18 bits at 0.25 s on a slower prover, which makes 21 bits 2 s there. The solving time is
+/// exponential: its 99th percentile, 4.6 times the mean, is 9.2 s on that slower prover, inside the
+/// seat's whole 20 s hello (`pqtlsn_mpc::daemon::Deadlines::hello`) beside the admission's chain
+/// reads. A fourth bit would put it at 18 s there, past what the hello leaves. A prover refuses more
+/// than `pqtlsn_mpc::remote::MAX_PUZZLE_BITS` (24) in all, where the increment stops.
 pub const CONCURRENT_PUZZLE_BITS: u8 = 3;
 
 /// What a seat process holds per request, outside its requester's own sessions (in memory: one per

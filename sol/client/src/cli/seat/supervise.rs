@@ -614,7 +614,7 @@ mod tests {
             assert!(with_image(&image_text.replace("identities", "identites")).contains("identites"));
         }
         seen.sort();
-        assert_eq!(seen, ["devnet", "devnet-mainnet", "devnet-public"], "the deployments with a program");
+        assert_eq!(seen, ["devnet", "devnet-mainnet", "devnet-public", "mainnet"], "the deployments with a program");
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 

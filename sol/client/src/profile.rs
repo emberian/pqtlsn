@@ -1092,4 +1092,18 @@ mine = "FB5y"
         assert!(e.contains("acount"), "{e}");
         assert!(Profiles::parse("default = 3").is_err());
     }
+
+    /// `~` is the user's own directory: `$HOME` on Unix, the profile directory on Windows (which
+    /// sets no `HOME`; before, the profiles fell back to the working directory there).
+    #[test]
+    fn home_is_the_users_own_directory() {
+        let user = PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).expect("the user's directory is set"));
+        assert_eq!(expand(Path::new("~/k.json")), user.join("k.json"));
+        if cfg!(windows) {
+            assert_eq!(expand(Path::new("~\\k.json")), user.join("k.json"));
+        }
+        assert_eq!(expand(Path::new("k.json")), Path::new("k.json"));
+        let want = std::env::var_os("PQTLSN_SOL_HOME").map_or_else(|| user.join(".config").join("pqtlsn-sol"), PathBuf::from);
+        assert_eq!(home(), want);
+    }
 }

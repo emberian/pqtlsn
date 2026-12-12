@@ -1325,3 +1325,57 @@ fn chain_part(ctx: &Ctx, w: &Watch, o: &Opts, r: &mut Report) -> Res<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{command_line, daemon_findings, look_at, DaemonKind, DaemonWatch, Level};
+
+    /// A process that runs a minute, its command line marked by `61`.
+    fn sleeper() -> std::process::Child {
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "61", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("61");
+            c
+        };
+        c.stdout(std::process::Stdio::null()).spawn().unwrap()
+    }
+
+    /// A PID file's process is read by its command line while it runs (on Windows through
+    /// `Win32_Process`), and once it has ended the daemon is reported down, not running.
+    #[test]
+    fn a_daemons_pid_is_running_while_it_runs_and_down_once_it_ended() {
+        let d = std::env::temp_dir().join(format!("pqtlsn-status-pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut child = sleeper();
+        let pid = child.id();
+        let cmd = command_line(pid).unwrap_or_else(|| panic!("no command line for the running {pid}"));
+        assert!(cmd.contains("61"), "{cmd}");
+        let pid_file = d.join("seat.pid");
+        std::fs::write(&pid_file, format!("{pid}\n")).unwrap();
+        let w = DaemonWatch {
+            name: "sleeper".into(),
+            kind: DaemonKind::Other,
+            pid_file: Some(pid_file),
+            log: None,
+            stale_s: None,
+            expect: Some("61".into()),
+        };
+        let (row, f) = daemon_findings(&w, &look_at(&w), 0);
+        assert_eq!((row["running"].as_bool(), f.len()), (Some(true), 0), "{row} {f:?}");
+        // This test's own child, by the handle that started it.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Its handle closed too: Windows keeps a process with an open handle.
+        drop(child);
+        assert_eq!(command_line(pid), None, "{pid} ended");
+        let (row, f) = daemon_findings(&w, &look_at(&w), 0);
+        assert_eq!(row["running"].as_bool(), Some(false), "{row}");
+        assert!(f.iter().any(|f| f.level == Level::Fail && f.code == "daemon_down" && f.detail.contains("no such process")), "{f:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

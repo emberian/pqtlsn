@@ -86,22 +86,40 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
     }
 }
 
+/// The system's shell running `cmd`. On Windows cmd.exe parses its own command line, not by the C
+/// runtime's quoting rules the standard library would apply to an argument (a `"` would reach it
+/// as `\"`): the command goes in raw, inside the one pair of quotes `/S` strips.
+fn shell(cmd: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/D", "/S", "/C"]);
+        std::os::windows::process::CommandExt::raw_arg(&mut c, format!("\"{cmd}\""));
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    }
+}
+
 /// How long `--on-change`'s command may run.
 pub const ON_CHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Run `cmd` by the system's shell (`sh -c`; `cmd /C` on Windows) with the look's JSON on its
-/// stdin; waited for up to [`ON_CHANGE_TIMEOUT`], then left (its exit is reported, never retried).
+/// Run `cmd` by the system's shell (`sh -c`; `cmd /D /S /C` on Windows, the command handed to it
+/// verbatim) with the look's JSON on its stdin; waited for up to [`ON_CHANGE_TIMEOUT`], then left
+/// (its exit is reported, never retried).
 pub fn notify(cmd: &str, r: &Report, previous: Option<Level>) -> Res<()> {
-    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
-    let mut child = std::process::Command::new(shell)
-        .arg(flag)
-        .arg(cmd)
+    let mut shell = shell(cmd);
+    let mut child = shell
         .env("PQTLSN_STATUS_VERDICT", r.verdict().name())
         .env("PQTLSN_STATUS_PREVIOUS", previous.map_or("none", Level::name))
         .env("PQTLSN_STATUS_SUMMARY", r.summary().join("\n"))
         .stdin(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{shell} {flag} {cmd}: {e}"))?;
+        .map_err(|e| format!("{:?} {cmd}: {e}", shell.get_program()))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(r.json().to_string().as_bytes());
     }
@@ -115,5 +133,51 @@ pub fn notify(cmd: &str, r: &Report, previous: Option<Level>) -> Res<()> {
             }
             None => std::thread::sleep(Duration::from_millis(100)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::notify;
+    use crate::status::{Finding, Level, Now, Report};
+    use serde_json::{json, Value};
+
+    fn report(findings: Vec<Finding>) -> Report {
+        Report {
+            profile: "t".into(),
+            now: Now { slot: 7, unix: 1_796_973_814, slot_ms: 400 },
+            seats: vec![],
+            collateral: json!(null),
+            wallets: vec![],
+            requests: json!(null),
+            daemons: vec![],
+            findings,
+        }
+    }
+
+    /// `--on-change` runs its command by the system's shell (cmd.exe on Windows) with the verdict in
+    /// its environment and the look on its stdin, the command reaching the shell as written: quotes
+    /// and all, into a path with spaces. A command that fails is reported.
+    #[test]
+    fn on_change_runs_the_command_as_written_with_the_verdict_and_the_look() {
+        let d = std::env::temp_dir().join(format!("pqtlsn on change {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let out = d.join("the look.json");
+        let cmd = if cfg!(windows) {
+            format!("(echo %PQTLSN_STATUS_VERDICT% %PQTLSN_STATUS_PREVIOUS%& more) > \"{}\"", out.display())
+        } else {
+            format!("(echo \"$PQTLSN_STATUS_VERDICT $PQTLSN_STATUS_PREVIOUS\"; cat) > '{}'", out.display())
+        };
+        let r = report(vec![Finding { level: Level::Warn, code: "wallet_low", subject: "wallet w".into(), detail: "low".into() }]);
+        notify(&cmd, &r, Some(Level::Ok)).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let (first, rest) = text.split_once('\n').unwrap_or_else(|| panic!("{text:?}"));
+        assert_eq!(first.trim(), "warning ok");
+        let look: Value = serde_json::from_str(rest.trim()).unwrap_or_else(|e| panic!("{e}: {rest:?}"));
+        assert_eq!((look["verdict"].as_str(), look["profile"].as_str()), (Some("warning"), Some("t")));
+        let e = notify("exit 3", &r, None).unwrap_err();
+        assert!(e.contains("exit 3") && e.contains("exited"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

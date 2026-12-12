@@ -596,8 +596,8 @@ fn leaves_for(w: &World, seat: &str, req: &Address) -> usize {
     std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("jorts-"))
-        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("jorts-") && e.file_name().to_string_lossy().ends_with(".journal"))
+        .map(|e| String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).into_owned())
         .map(|text| text.lines().filter(|l| l.starts_with("endorse ") && l.split(' ').nth(2) == Some(req.as_str())).count())
         .sum()
 }

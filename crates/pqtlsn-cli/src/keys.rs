@@ -63,6 +63,15 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(super::read_seed(&path).unwrap_err().contains("owner only"));
         }
+        // Windows: a seed the Users group may also read (granted by icacls, as a user would) is
+        // refused, naming that group.
+        #[cfg(windows)]
+        {
+            let s = std::process::Command::new("icacls").arg(&path).args(["/grant", "*S-1-5-32-545:(R)"]).status().unwrap();
+            assert!(s.success());
+            let e = super::read_seed(&path).unwrap_err();
+            assert!(e.contains("owner only") && e.contains("S-1-5-32-545"), "{e}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

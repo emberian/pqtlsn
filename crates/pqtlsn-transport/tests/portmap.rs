@@ -294,54 +294,54 @@ fn a_child_holding_a_mapping() {
     drop(lease);
 }
 
+/// This test binary run as [`a_child_holding_a_mapping`] against the router at `at` (`how` sets
+/// the rest of its start), once it holds its mapping.
+fn holder(at: SocketAddr, how: impl FnOnce(&mut std::process::Command)) -> std::process::Child {
+    use std::io::BufRead;
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "a_child_holding_a_mapping", "--nocapture", "--test-threads", "1"])
+        .env(CHILD_ROUTER, at.to_string())
+        .stdout(std::process::Stdio::piped());
+    how(&mut cmd);
+    let mut c = cmd.spawn().unwrap();
+    let out = std::io::BufReader::new(c.stdout.take().unwrap());
+    for l in out.lines() {
+        if l.unwrap().starts_with("holding a mapping at ") {
+            return c;
+        }
+    }
+    panic!("the child ended without mapping: {:?}", c.wait());
+}
+
+/// How the child ended, within `limit`; it is killed (by its handle) and the test fails if not.
+fn ended(c: &mut std::process::Child, limit: Duration) -> std::process::ExitStatus {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        if let Some(s) = c.try_wait().unwrap() {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = c.kill();
+    panic!("the child did not end within {limit:?}");
+}
+
+/// The nonce of the mapping the router logged first.
+fn made(log: &Log) -> String {
+    let l = lines(log);
+    assert!(l.first().is_some_and(|m| m.starts_with("map udp 4433 4433 7200 nonce ")), "{l:?}");
+    l[0].rsplit(' ').next().unwrap().to_string()
+}
+
 #[cfg(unix)]
 mod signals {
     use super::*;
-    use std::io::BufRead;
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, Command, Stdio};
-
-    /// This test binary run as [`a_child_holding_a_mapping`] against the router at `at`, once it
-    /// holds its mapping.
-    fn holder(at: SocketAddr) -> Child {
-        let mut c = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_child_holding_a_mapping", "--nocapture", "--test-threads", "1"])
-            .env(CHILD_ROUTER, at.to_string())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let out = std::io::BufReader::new(c.stdout.take().unwrap());
-        for l in out.lines() {
-            if l.unwrap().starts_with("holding a mapping at ") {
-                return c;
-            }
-        }
-        panic!("the child ended without mapping: {:?}", c.wait());
-    }
+    use std::process::Child;
 
     fn signal(c: &Child, sig: i32) {
         // By the PID of the child this test started.
         assert_eq!(unsafe { libc::kill(i32::try_from(c.id()).unwrap(), sig) }, 0);
-    }
-
-    /// How the child ended, within `limit`; it is killed (by its PID) and the test fails if not.
-    fn ended(c: &mut Child, limit: Duration) -> std::process::ExitStatus {
-        let until = Instant::now() + limit;
-        while Instant::now() < until {
-            if let Some(s) = c.try_wait().unwrap() {
-                return s;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = c.kill();
-        panic!("the child did not end within {limit:?}");
-    }
-
-    /// The nonce of the mapping the router logged first.
-    fn made(log: &Log) -> String {
-        let l = lines(log);
-        assert!(l.first().is_some_and(|m| m.starts_with("map udp 4433 4433 7200 nonce ")), "{l:?}");
-        l[0].rsplit(' ').next().unwrap().to_string()
     }
 
     /// A prover holding a mapping and ended by SIGTERM, SIGINT or SIGHUP asks the router to remove
@@ -351,7 +351,7 @@ mod signals {
     fn a_signal_removes_the_mapping_before_exit() {
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             let (at, log) = router(Speaks::Pcp, ip("203.0.113.7"), 7200);
-            let mut child = holder(at);
+            let mut child = holder(at, |_| {});
             let nonce = made(&log);
             signal(&child, sig);
             assert_eq!(ended(&mut child, Duration::from_secs(5)).signal(), Some(sig));
@@ -365,7 +365,7 @@ mod signals {
     fn a_silent_router_delays_the_exit_a_bounded_time_and_a_second_signal_none() {
         use pqtlsn_transport::portmap::SIGNAL_CLEANUP;
         let (at, log) = router(Speaks::PcpDeafToRemoval, ip("203.0.113.7"), 7200);
-        let mut child = holder(at);
+        let mut child = holder(at, |_| {});
         let nonce = made(&log);
         let t = Instant::now();
         signal(&child, libc::SIGTERM);
@@ -375,13 +375,90 @@ mod signals {
         assert!(lines(&log).contains(&format!("map udp 4433 4433 0 nonce {nonce}")), "{:?}", lines(&log));
 
         let (at, log) = router(Speaks::PcpDeafToRemoval, ip("203.0.113.7"), 7200);
-        let mut child = holder(at);
+        let mut child = holder(at, |_| {});
         let nonce = made(&log);
         signal(&child, libc::SIGTERM);
         assert!(logged(&log, &format!("map udp 4433 4433 0 nonce {nonce}")), "the removal is under way: {:?}", lines(&log));
         let t = Instant::now();
         signal(&child, libc::SIGINT);
         assert_eq!(ended(&mut child, Duration::from_secs(2)).signal(), Some(libc::SIGINT));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+}
+
+/// Windows: the console's Ctrl-Break in place of the signals. The child leads a console process
+/// group of its own, so the event sent to that group reaches it and not this test process.
+#[cfg(windows)]
+mod console {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::process::Child;
+    use windows_sys::Win32::System::Console::{AllocConsole, GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+
+    /// CREATE_NEW_PROCESS_GROUP.
+    const NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    /// STATUS_CONTROL_C_EXIT: how the default handler ends a process on Ctrl-C or Ctrl-Break.
+    const CONTROL_C_EXIT: u32 = 0xC000_013A;
+
+    fn console_holder(at: SocketAddr) -> Child {
+        // The event reaches only processes attached to the sender's console, and the child takes
+        // this one's: make one if this process was started with none (it fails, harmlessly, if
+        // there is one).
+        // SAFETY: no arguments; at worst it fails.
+        unsafe { AllocConsole() };
+        holder(at, |c| {
+            c.creation_flags(NEW_PROCESS_GROUP);
+        })
+    }
+
+    fn ctrl_break(c: &Child) {
+        // To the process group of the child this test started (its PID is the group's id).
+        // SAFETY: plain values.
+        let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, c.id()) };
+        assert_ne!(ok, 0, "GenerateConsoleCtrlEvent: {}", std::io::Error::last_os_error());
+    }
+
+    fn by_the_event(s: std::process::ExitStatus) -> bool {
+        s.code().map(|c| c as u32) == Some(CONTROL_C_EXIT)
+    }
+
+    /// A prover holding a mapping and ended by Ctrl-Break asks the router to remove it (PCP lifetime
+    /// 0, under the mapping's own nonce) before it exits, and still ends as the event ends a process.
+    #[test]
+    fn a_ctrl_break_removes_the_mapping_before_exit() {
+        let (at, log) = router(Speaks::Pcp, ip("203.0.113.7"), 7200);
+        let mut child = console_holder(at);
+        let nonce = made(&log);
+        ctrl_break(&child);
+        let s = ended(&mut child, Duration::from_secs(5));
+        assert!(by_the_event(s), "{s:?}");
+        assert!(lines(&log).contains(&format!("map udp 4433 4433 0 nonce {nonce}")), "{:?}", lines(&log));
+    }
+
+    /// A router that does not answer the removal holds the exit up to `SIGNAL_CLEANUP` and no
+    /// longer; a second Ctrl-Break meanwhile ends the process at once.
+    #[test]
+    fn a_silent_router_delays_the_exit_a_bounded_time_and_a_second_ctrl_break_none() {
+        use pqtlsn_transport::portmap::SIGNAL_CLEANUP;
+        let (at, log) = router(Speaks::PcpDeafToRemoval, ip("203.0.113.7"), 7200);
+        let mut child = console_holder(at);
+        let nonce = made(&log);
+        let t = Instant::now();
+        ctrl_break(&child);
+        let s = ended(&mut child, SIGNAL_CLEANUP + Duration::from_secs(3));
+        assert!(by_the_event(s), "{s:?}");
+        assert!(t.elapsed() >= SIGNAL_CLEANUP && t.elapsed() < SIGNAL_CLEANUP + Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(lines(&log).contains(&format!("map udp 4433 4433 0 nonce {nonce}")), "{:?}", lines(&log));
+
+        let (at, log) = router(Speaks::PcpDeafToRemoval, ip("203.0.113.7"), 7200);
+        let mut child = console_holder(at);
+        let nonce = made(&log);
+        ctrl_break(&child);
+        assert!(logged(&log, &format!("map udp 4433 4433 0 nonce {nonce}")), "the removal is under way: {:?}", lines(&log));
+        let t = Instant::now();
+        ctrl_break(&child);
+        let s = ended(&mut child, Duration::from_secs(2));
+        assert!(by_the_event(s), "{s:?}");
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 }

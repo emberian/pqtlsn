@@ -1032,6 +1032,25 @@ mod tests {
         }
     }
 
+    /// Windows: the gateway `GetBestRoute` gives is one of the default routes `route print` lists
+    /// (destination and mask 0.0.0.0, through a gateway), its address read in the right byte order.
+    #[cfg(windows)]
+    #[test]
+    fn the_default_gateway_is_one_route_print_lists() {
+        let out = std::process::Command::new("route").args(["print", "-4", "0.0.0.0"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let listed: Vec<Ipv4Addr> = text
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                (f.len() >= 3 && f[0] == "0.0.0.0" && f[1] == "0.0.0.0").then(|| f[2].parse().ok()).flatten()
+            })
+            .collect();
+        assert!(!listed.is_empty(), "no default route through a gateway:\n{text}");
+        let g = default_gateway().unwrap_or_else(|| panic!("no gateway; route print lists {listed:?}"));
+        assert!(listed.contains(&g), "{g} is not among {listed:?}");
+    }
+
     #[test]
     fn a_description_names_its_control_url() {
         let loc = Url::parse("http://192.168.1.1:5000/rootDesc.xml").unwrap();

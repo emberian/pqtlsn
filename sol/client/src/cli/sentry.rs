@@ -933,8 +933,8 @@ pub fn version_probe_default() -> answer::Probe {
 /// [`pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB`] and, for a keeper that lists provers
 /// (`listed`), the bond a stock prover posts at most ([`crate::profile::default_max_bond`], stock
 /// seat floors): the probe, the readings (the batch is their first `n`) and `n`. Self-proving, 12
-/// under either suite; listing provers, 10 under AES-128-GCM (the bond cuts it) and 9 under
-/// ChaCha20-Poly1305. A keeper's outlay per reading is its batch's escrow over its readings, the most
+/// under either suite (the seat's memory cuts it); listing provers, 10 under AES-128-GCM and 7 under
+/// ChaCha20-Poly1305 (the bond cuts it). A keeper's outlay per reading is its batch's escrow over its readings, the most
 /// at the smallest batch: what a default bounty is priced at (`lockfile::default_bounty`).
 #[must_use]
 pub fn stock_batch(suite: pqtlsn_wire::table::Suite, listed: bool) -> (answer::Probe, Vec<pqtlsn_cli::notarize::Request>, usize) {

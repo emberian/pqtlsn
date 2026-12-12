@@ -81,9 +81,10 @@ pub struct AttestArgs {
     #[arg(long, default_value_t = 1)]
     pub quorum: u8,
     /// DREGG paid for each reading that counts. Default: what a keeper pays out for the reading at
-    /// the stock fees, its share of a checked batch of the 12 readings a stock seat admits
-    /// (`lockfile::default_bounty`: 54.57375 DREGG with no prover listed, 117.46 with the seat's and
-    /// a named prover's fees when provers are listed), so a keeper never loses by default.
+    /// the stock fees, its share of the escrow of the batch its planner asks, the larger under
+    /// either suite (`lockfile::default_bounty`: 48.3175 DREGG with no prover listed, 12 readings;
+    /// 107.04 when provers are listed, the 7 readings a stock prover's bond leaves, with the
+    /// prover's fee and the template list), so a keeper at stock settings never loses by default.
     #[arg(long, value_parser = parse_dregg)]
     pub bounty: Option<u64>,
     /// Slots until an incomplete attestation lapses (default: at least a day, `timing::DAY_SLOTS`).
@@ -92,8 +93,8 @@ pub struct AttestArgs {
     /// Sign as the program's upgrade authority (your keypair must be it): readers may require it.
     #[arg(long)]
     pub as_authority: bool,
-    /// DREGG paid to each counted reading's requester when a flag is confirmed. Default: as
-    /// --bounty's.
+    /// DREGG paid to each counted reading's requester when a flag is confirmed. Default: the default
+    /// bounty (`lockfile::default_bounty`), whatever --bounty says.
     #[arg(long, value_parser = parse_dregg)]
     pub flag_bounty: Option<u64>,
     /// DREGG deposited for flag bounties.

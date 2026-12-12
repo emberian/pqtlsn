@@ -510,8 +510,9 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
     /// listed, a stock prover's bond) priced as its client offers it (`cli::sentry::batch_fees`),
     /// the escrow over the readings, rounded up; the larger of the two suites. The figures the CLI
     /// help and the guide cite, at the stock floors of 2026-12-12: self-proving, the 12-reading
-    /// batch's escrow under ChaCha20-Poly1305, 54.57375 DREGG a reading; listing provers, the
-    /// bond-cut batch's, with the prover's fee and the template list.
+    /// batch's escrow under ChaCha20-Poly1305, 579.81 DREGG, 48.3175 a reading; listing provers,
+    /// the 7-reading batch a stock prover's bond leaves under ChaCha20-Poly1305, with the prover's
+    /// fee and the template list, 749.28 DREGG, 107.04 a reading.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
         use crate::cli::sentry::{batch_fees, stock_batch};
@@ -534,8 +535,14 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
         }
         assert!(default_bounty(&named) > default_bounty(&open));
         let figures = |listed: bool| [Suite::Aes128GcmSha256, Suite::ChaCha20Poly1305Sha256].map(|s| share(s, listed));
-        assert_eq!((figures(false), figures(true)), ([(0, 0, 0); 2], [(0, 0, 0); 2]), "the planner's batches and escrows");
-        assert_eq!((default_bounty(&open), default_bounty(&named)), (0, 0), "the numbers the CLI help and docs cite");
+        // Self-proving: 12 readings under either suite, the seat's memory the cut. Listing provers:
+        // 10 under AES-128-GCM and 7 under ChaCha20-Poly1305, a stock prover's bond the cut.
+        assert_eq!(
+            (figures(false), figures(true)),
+            ([(12, 452_191_950, 37_682_663), (12, 579_810_000, 48_317_500)], [(10, 815_902_500, 81_590_250), (7, 749_280_000, 107_040_000)]),
+            "the planner's batches, escrows and shares (AES-128-GCM, ChaCha20-Poly1305)"
+        );
+        assert_eq!((default_bounty(&open), default_bounty(&named)), (48_317_500, 107_040_000), "the numbers the CLI help and docs cite");
     }
 
     #[test]

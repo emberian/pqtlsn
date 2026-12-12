@@ -83,6 +83,57 @@ jobs:
       - name: two-party notarization against the offline server (the crate-level example)
         run: cargo run --locked -p pqtlsn-mpc --example notarize_offline
 
+  # Windows: the code that is Windows' own, run on Windows, by name (docs/RELEASES.md, "On Windows"):
+  # owner-only files by DACL, read back from the system and checked against `whoami` and `icacls`;
+  # the console's Ctrl-Break in place of the signals, against a router in the test; the gateway
+  # from the IP helper, against `route print`; WSAPoll under wss and WebTransport, over loopback;
+  # the release key's journals; and `pqtlsn-sol status`'s PID check, its `--on-change` shell and
+  # the profile directory.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # aws-lc-sys assembles its x86_64 code with NASM, which the runner image does not carry; it
+      # ships the assembled objects for this case (as release.yml's Windows build).
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: owner-only files (pqtlsn-private-file)
+        run: cargo test --locked -p pqtlsn-private-file --lib
+      - name: a seed others may read is refused (pqtlsn-cli)
+        run: cargo test --locked -p pqtlsn-cli --lib -- --exact keys::tests::a_new_seed_is_owner_only_never_overwritten_and_read_back
+      - name: the default gateway, the registration's file, Ctrl-Break, wss, WebTransport and the relay (pqtlsn-transport)
+        run: |
+          cargo test --locked -p pqtlsn-transport --lib -- portmap:: registration::
+          cargo test --locked -p pqtlsn-transport --test portmap -- console::
+          cargo test --locked -p pqtlsn-transport --test wss --test webtransport --test relay
+      - name: the release key's journals (pqtlsn-sol-seat)
+        working-directory: sol
+        run: |
+          cargo test --locked -p pqtlsn-sol-seat --lib -- release_key:: chain::tests::the_release_journal_forgets_what_can_no_longer_be_released
+      # LiteSVM, the sol client's test dependency, links OpenSSL (its secp256r1 precompile), which
+      # openssl-sys finds through the runner's vcpkg on MSVC.
+      - name: OpenSSL (vcpkg)
+        run: |
+          vcpkg install openssl:x64-windows-static-md
+          echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+      - name: pqtlsn-sol status (a daemon's PID, --on-change) and the profile directory
+        working-directory: sol
+        run: >-
+          cargo test --locked -p pqtlsn-sol-client --lib -- --exact
+          status::tests::a_daemons_pid_is_running_while_it_runs_and_down_once_it_ended
+          cli::status::tests::on_change_runs_the_command_as_written_with_the_verdict_and_the_look
+          profile::tests::home_is_the_users_own_directory
+
   # The Solana workspace (`sol/`): every program built for SBF v3 as deployed (sol/DEPLOY.md), and
   # the other-builder and other-mint builds the upgrade tests load, then every test of the workspace
   # in LiteSVM against those builds. The browser tests (the explorer, the demo pages, the prover

@@ -217,8 +217,13 @@ fn the_keeper_guides_quote_the_computed_bounty_and_sizes() {
     let sentry = doc("docs/REGISTRY_SENTRY.md");
     let seat_only = Lists { seats: vec![[1; 32]], ..Default::default() };
     let named = Lists { provers: vec![[2; 32]], ..Lists { seats: vec![[1; 32]], ..Default::default() } };
+    // The `--bounty` help of `lockfile attest`, as clap renders it.
+    let cmd = <pqtlsn_sol_client::cli::Cli as clap::CommandFactory>::command();
+    let attest = cmd.find_subcommand("lockfile").and_then(|c| c.find_subcommand("attest")).expect("lockfile attest");
+    let help = attest.get_arguments().find(|a| a.get_id() == "bounty").and_then(|a| a.get_help()).expect("--bounty's help").to_string();
     for b in [default_bounty(&seat_only), default_bounty(&named)] {
         assert!(lockfile.contains(&format!("{} DREGG", dregg(b))), "LOCKFILE_ATTESTATION.md quotes the default bounty {}", dregg(b));
+        assert!(help.contains(&dregg(b)), "lockfile attest --bounty's help quotes the default bounty {}: {help}", dregg(b));
     }
     let serde = artifact::len("serde".len() + "1.0.215".len());
     let facts = [

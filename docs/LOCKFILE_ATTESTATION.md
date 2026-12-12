@@ -212,9 +212,10 @@ takes that prover and the seat, or a break of the TEE and that prover: `docs/DES
 needs no prover of its own for that:
 - **Its own key, when the lists take it.** No prover listed (the attestation's or its sentry's), or the keeper's
   key is one: it proves the reading itself in a self-proving request, as before.
-- **Otherwise a pool request naming a listed prover.** It names one prover both the attestation and its sentry
-  take, chosen at random, lists the seats, and follows the request while that prover's `pqtlsn-sol prover run`
-  answers it (a session with one of the seats, its commitment, the seat's release). The request names one key:
+- **Otherwise a pool request naming listed provers.** It names up to four provers both the attestation and its
+  sentry take, the one whose last `Commit` is the latest first and the others as its fallbacks after the first's
+  window (`sentry::proving`), lists the seats, and follows the request while their `pqtlsn-sol prover run`
+  answers it (a session with one of the seats, its commitment, the seat's release). The request names its keys:
   an open pool request would let an unlisted prover take its fee for a reading the attestation then refuses. The
   request is a pool request in every other way: authenticated engine only and the response check by default, its
   fees the stock pool fees, the template in its template buffer.
@@ -433,15 +434,17 @@ SUBJECT=<the consumer program local up printed>
 # seat running that image on that platform (seat/image/RELEASES.json lists the published ones). The lists are fixed
 # at Create: `pqtlsn-sol measurements follow` reports an attestation that misses a new release, never changes it.
 # The bounty per reading defaults to what a keeper pays out for it at the stock fees (lockfile::default_bounty:
-# its share of a checked batch of 12 readings, the batch a stock seat admits: 54.57375 DREGG self-proved; with --prover
-# listed, a listed prover's fee and the seat's for a pool request, 117.46 DREGG), so a keeper never loses by default. --bounty sets another.
+# its share of the escrow of the batch its planner asks, the larger under either suite: self-proved, 12 readings a
+# stock seat admits, 48.3175 DREGG; with --prover listed, the 7 a stock prover's bond leaves, the prover's fee and
+# the template list priced too, 107.04 DREGG), so a keeper at stock settings never loses by default. --bounty and
+# --flag-bounty set others.
 # The closure of --package (default: the lockfile's only path package), its members' Cargo.toml read beside it.
 pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile Cargo.lock --package pqtlsn-sol-consumer --seat mine --quorum 1 --as-authority
 # A keeper with its own key and DREGG reads each wanted entry, asking up to four seats the attestation and its
 # sentry accept, at random: the listed seats it reaches, and every live attested seat running a listed
 # image on a listed platform, found by its attestation record and reached at the endpoint the record names (nobody lists it).
 # Where both lists take its key (no prover listed, or it is one) it proves the reading itself; otherwise its
-# request is a pool request naming one prover both lists take, at random, whose `prover run` answers it for the
+# request is a pool request naming up to four provers both lists take, ranked, whose `prover run` answers it for the
 # prover fee (below, "Who proves"). Each reading is counted (Fill) while its request is open, a yank it shows
 # flagged with it, and it is paid at its associated account. --seat asks only that seat.
 pqtlsn-sol --keypair keeper.json lockfile keep --subject $SUBJECT
@@ -550,7 +553,7 @@ overhead, `getMinimumBalanceForRentExemption`, 2026-12-12):
 |---|---|---|---|
 | a notarized crates.io session | 6.5 to 9.4 s; 4 keeper transactions for a 3-kB response (create_request carrying `Track` for a new artifact, the commitment and buffer writes in 2, and one settlement carrying `Record`, `Fill` and a yank's flag before settle, close_buffer and close_request) and the seat's release, which carries the first open; 0.71 to 1.07 M CU, the open most of it | | |
 | seat fee and the builders' 5 % | at the stock checked floor (`fees::Floors::SEAT`), 113.4 DREGG declaring ChaCha20-Poly1305, 90.3 declaring AES-128-GCM | keeper, to the seat's owner and the builders | |
-| bounty | by default the keeper's share of a stock seat's batch of 12, 54.57375 DREGG (`lockfile::default_bounty`) | payer, to the reading's requester | |
+| bounty | by default the keeper's share of its stock batch's escrow, 48.3175 DREGG self-proved and 107.04 with provers listed (`lockfile::default_bounty`) | payer, to the reading's requester | |
 | artifact | 353 B and the names: 365 B for serde 1.0.215, 1,269,475 lamports | the first tracker | no: shared by every later reading of the version |
 | the latest reading's slot, once a second reading is the latest | 297 B, 764,775 lamports | `Record`'s caller | no |
 | a yank's slot, only for a yanked reading neither the first nor the latest | 297 B, 764,775 lamports | `Record`'s caller | no |
@@ -597,7 +600,8 @@ bytes of records, `BATCH_BUILD_2026-12-12.md` §3), and as many of those as the 
 sessions become 15 against stock seats (13 batches of 12 and one of 7, then the OSV batch) and 9 against 6 GiB ones
 (seven of 21 and one of 16); the counts are the keeper's rule (`cli::sentry::batch_size`) over the candidates'
 attested entries in order, not a measured run. The DREGG and SOL rows above are still the one-session-per-reading figures; a batch's fees are
-the one formula's for its count and limits, divided over its readings (`lockfile::default_bounty`).
+the one formula's for its count and limits, divided over its readings (`cli::sentry::batch_fees`, which the default
+bounty `lockfile::default_bounty` divides).
 
 ## Prior work
 
