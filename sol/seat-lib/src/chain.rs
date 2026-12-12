@@ -286,6 +286,10 @@ pub struct Registration {
     pub n_requests: u8,
     pub max_response_records: u16,
     pub max_response_bytes: u32,
+    /// The suite the request declares ([`request::SUITE`], the low byte of its code point): the
+    /// one a session for it runs ([`Registration::configure`], `policy::Rule::DeclaredSuite`) and
+    /// the one its floor prices.
+    pub suite: u8,
     /// Who can read the answer ([`request::ANSWER`]), part of the policy: a sealed request is
     /// served only by a sealed session, and its prover seals its pad to [`Self::recipient`].
     pub answer: u8,
@@ -342,13 +346,14 @@ impl Registration {
             n_requests: *b.get(request::N_REQUESTS)?,
             max_response_records: u16::from_le_bytes(at(b, request::MAX_RESPONSE_RECORDS)?),
             max_response_bytes: u32::from_le_bytes(at(b, request::MAX_RESPONSE_BYTES)?),
+            suite: *b.get(request::SUITE)?,
             answer: *b.get(request::ANSWER)?,
             recipient: at(b, request::RECIPIENT)?,
         })
     }
 
     /// What of the request its fees price: its template's length, whether it is checked, its
-    /// count of requests and its response limits.
+    /// count of requests, its response limits and its declared suite.
     #[must_use]
     pub fn asked(&self) -> Asked {
         Asked {
@@ -357,6 +362,7 @@ impl Registration {
             requests: self.n_requests,
             max_records: self.max_response_records,
             max_bytes: self.max_response_bytes,
+            suite: self.suite,
         }
     }
 
@@ -373,7 +379,17 @@ impl Registration {
         if let Some(release) = self.release() {
             cfg.release = release;
         }
+        if let Some(suite) = self.cipher_suite() {
+            cfg.suite = suite;
+        }
         configure(cfg, self.n_requests, self.max_response_records, self.max_response_bytes);
+    }
+
+    /// The suite a session for this request runs: the one it declares, or `None` for a byte that
+    /// names no suite.
+    #[must_use]
+    pub const fn cipher_suite(&self) -> Option<pqtlsn_crypto::tls13::CipherSuite> {
+        pqtlsn_crypto::tls13::CipherSuite::from_id(0x1300 | self.suite as u16)
     }
 
     /// The release order a session for this request runs ([`policy::Answer::release`] of its
@@ -416,7 +432,7 @@ impl Registration {
     /// bytes no axis has, or a number of queries the program never takes.
     #[must_use]
     pub fn policy(&self) -> Option<policy::Request> {
-        let p = policy::Request::of(self.mode, self.check, self.prover_pay, self.engines, self.answer)?;
+        let p = policy::Request::of(self.mode, self.check, self.prover_pay, self.engines, self.answer, self.suite)?;
         (1..=request::MAX_QUERIES as u8).contains(&self.n_queries).then_some(p)
     }
 
@@ -1812,6 +1828,11 @@ impl FakeChain {
         self.edit(&address, |b| b[request::CHECK] = check);
     }
 
+    /// Set the suite the request declares ([`request::SUITE`]).
+    pub fn set_suite(&self, address: [u8; 32], suite: u8) {
+        self.edit(&address, |b| b[request::SUITE] = suite);
+    }
+
     /// Make the request its requester's own ([`request::MODE_SELF`]): only the requester commits,
     /// under either engine ([`request::ENGINES_ANY`], what a client writes for one).
     pub fn set_self_mode(&self, address: [u8; 32]) {
@@ -1958,6 +1979,7 @@ impl FakeChain {
         b[request::STATE] = request::OPEN;
         b[request::MODE] = request::MODE_POOL;
         b[request::ENGINES] = request::ENGINES_AUTHENTICATED_ONLY;
+        b[request::SUITE] = request::SUITE_CHACHA20_POLY1305;
         b[request::TEMPLATE..request::TEMPLATE + 32].copy_from_slice(&template);
         b[request::N_QUERIES] = 1;
         b[request::REQUESTER..request::REQUESTER + 32].copy_from_slice(&requester);
@@ -3071,6 +3093,7 @@ mod tests {
             a[request::N_QUERIES] = 1;
             a[request::CHECK] = check;
             a[request::ENGINES] = request::ENGINES_AUTHENTICATED_ONLY;
+            a[request::SUITE] = request::SUITE_CHACHA20_POLY1305;
             Registration::read(&a).unwrap()
         };
         let rule = |r: &Registration, c: &Config| r.verdict(c).err().map(|(name, _)| name);
@@ -3089,17 +3112,24 @@ mod tests {
             // A refusal names the response check the session does not run.
             assert_eq!(rule(&reg(check), &c), (!ok).then_some("CheckNotRun"));
             // The program opens ChaCha20-Poly1305 and AES-128-GCM and the check reads both: a pool
-            // request, checked or not, is served under AES-128-GCM exactly as under
-            // ChaCha20-Poly1305, and a self-proving one too; AES-256-GCM serves nothing.
+            // request declaring AES-128-GCM, checked or not, is served under it exactly as one
+            // declaring ChaCha20-Poly1305 under that, and a self-proving one too; a session under
+            // the suite the request did not declare is refused; AES-256-GCM serves nothing.
             let aes = Config { suite: CipherSuite::Aes128GcmSha256, ..c };
-            assert_eq!(rule(&reg(check), &aes), rule(&reg(check), &c), "a pool request checked {check} under AES-128-GCM, session {run:?}");
-            assert_eq!(reg(check).allows(&aes), ok);
-            let mut own = reg(check);
+            let mut declared_aes = reg(check);
+            declared_aes.suite = request::SUITE_AES_128_GCM;
+            assert_eq!(rule(&declared_aes, &aes), rule(&reg(check), &c), "a pool request checked {check} under AES-128-GCM, session {run:?}");
+            assert_eq!(declared_aes.allows(&aes), ok);
+            assert_eq!(rule(&reg(check), &aes), Some("DeclaredSuite"), "a request declaring ChaCha20-Poly1305, an AES-128-GCM session");
+            assert_eq!(rule(&declared_aes, &c), Some("DeclaredSuite"), "and the reverse");
+            let mut own = declared_aes;
             own.mode = request::MODE_SELF;
             own.engines = request::ENGINES_ANY;
             assert_eq!(rule(&own, &aes), (!ok).then_some("CheckNotRun"), "a self-proving request under AES-128-GCM");
             let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, response_check: ResponseCheck::Off, ..c };
-            assert_eq!(rule(&own, &aes256), Some("ChainSuite"), "an AES-256 session can never be committed");
+            assert_eq!(rule(&own, &aes256), Some("DeclaredSuite"), "an AES-256 session can never be committed");
+            own.suite = CipherSuite::Aes256GcmSha384.id() as u8;
+            assert_eq!(rule(&own, &aes256), Some("ChainSuite"), "nor declared");
         }
         assert_eq!(
             reg(both).refusal(&Config { response_check: ResponseCheck::Tags, ..cfg }),
@@ -4268,9 +4298,12 @@ mod tests {
         assert_eq!(listed.prepares_for(&prover_key), Some(true));
         assert_eq!(listed.prepares_for(&[3; 32]), Some(false));
         let aes = Config { suite: CipherSuite::Aes128GcmSha256, ..cfg };
-        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Ok(Some(mine)), "a pool request under AES-128-GCM");
+        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Err("DeclaredSuite"), "a request declaring ChaCha20-Poly1305, an AES-128-GCM session");
+        chain.set_suite([9; 32], request::SUITE_AES_128_GCM);
+        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes), Ok(Some(mine)), "a pool request declaring AES-128-GCM, under it");
         let aes256 = Config { suite: CipherSuite::Aes256GcmSha384, ..cfg };
-        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes256), Err("ChainSuite"), "a session the table never serves");
+        assert_eq!(admit_with(&seat, &block, ok, &prover_key, aes256), Err("DeclaredSuite"), "a session the table never serves");
+        chain.set_suite([9; 32], request::SUITE_CHACHA20_POLY1305);
         // Round 3: a template longer than the session's request is refused at the hello (its
         // encoding is the text and 8 bytes); a struck seat is refused there too.
         chain.set_template_len([9; 32], (cfg.max_request_len + 9) as u16);
@@ -4531,7 +4564,7 @@ mod tests {
         };
         let fee_for = |template_len| {
             Floors::SEAT
-                .floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER })
+                .floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER, suite: request::SUITE_CHACHA20_POLY1305 })
                 .total
         };
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);
@@ -4570,7 +4603,7 @@ mod tests {
             let block = Block { request, submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
             seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
         };
-        let floor = |max_records, max_bytes| Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes }).total;
+        let floor = |max_records, max_bytes| Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes, suite: request::SUITE_CHACHA20_POLY1305 }).total;
         let fee = floor(14, 16 * 1024);
         assert!(fee > Floors::SEAT.floor(Asked::plain(true)).total, "the batch and its limits are priced above one plain request");
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);
@@ -4630,7 +4663,12 @@ mod tests {
     /// template.
     #[test]
     fn a_checked_request_needs_the_checked_seat_fee() {
-        let f = |base, checked, per_kb| Floors { base, checked, per_kb, ..Floors::NONE };
+        let f = |base, checked, per_kb| Floors {
+            base,
+            per_kb,
+            by_suite: [pqtlsn_sol_wire::fees::SuiteFloors { checked, per_response_record: 0, per_response_kb: 0 }; 2],
+            ..Floors::NONE
+        };
         let mut a = vec![0u8; request::HEAD_LEN];
         a[..8].copy_from_slice(&request::MAGIC);
         a[request::SEAT_FEE..request::SEAT_FEE + 8].copy_from_slice(&50u64.to_le_bytes());

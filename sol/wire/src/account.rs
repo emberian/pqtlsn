@@ -750,9 +750,11 @@ pub mod request {
     /// In [`UNANSWERED`], the response whose query [`RESULT_QUERY`] did not match ([`N_REQUESTS`]
     /// for bytes after the last response).
     pub const RESULT_RESPONSE: usize = 1101; // u8
-    /// The committed session's cipher suite, the low byte of its code point
+    /// The cipher suite the request declares, the low byte of its code point
     /// (`pqtlsn_wire::table::Suite`: [`SUITE_AES_128_GCM`] or [`SUITE_CHACHA20_POLY1305`]), written
-    /// at `Commit` from the statement and zeroed at `Reopen`: the record opener `Open` runs.
+    /// at `CreateRequest` and kept at `Reopen`: the suite a session for it runs
+    /// (`crate::policy::Rule::DeclaredSuite`, which `Commit` holds the statement to), the one its
+    /// fees are priced by (`crate::fees`) and the record opener `Open` runs.
     pub const SUITE: usize = 1102; // u8
     /// `TLS_AES_128_GCM_SHA256`.
     pub const SUITE_AES_128_GCM: u8 = 0x01;
@@ -1794,7 +1796,7 @@ mod tests {
         // Which check bytes exist is the table's (`crate::policy::request`).
         use crate::policy::{request, Request};
         for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
-            assert_eq!(Request::of(MODE_SELF, c, PAY_ON_ANSWER, ENGINES_ANY, ANSWER_PUBLIC).map(|r| request(&r)), verdict, "check {c}");
+            assert_eq!(Request::of(MODE_SELF, c, PAY_ON_ANSWER, ENGINES_ANY, ANSWER_PUBLIC, SUITE_CHACHA20_POLY1305).map(|r| request(&r)), verdict, "check {c}");
         }
         // A new state, after every state a reader knew.
         const { assert!(FAULTED > EXPIRED) };

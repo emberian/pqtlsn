@@ -151,6 +151,7 @@ fn main() {
         check: 0,
         engines: rq::ENGINES_AUTHENTICATED_ONLY,
         answer: 0,
+        suite: rq::SUITE_AES_128_GCM,
         recipient: [0; 32],
         n_requests: 1,
         max_response_records: 6,

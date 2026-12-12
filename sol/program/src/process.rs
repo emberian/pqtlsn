@@ -698,6 +698,9 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     r[rq::CHECK] = c.check;
     r[rq::ENGINES] = c.engines;
     r[rq::ANSWER] = c.answer;
+    // The suite it declares (`policy::Rule::ChainSuite`, above): the one `Commit` takes a
+    // statement of (`policy::Rule::DeclaredSuite`) and `Open` opens, kept across attempts.
+    r[rq::SUITE] = c.suite;
     wr(&mut r, rq::RECIPIENT, &c.recipient)?;
     r[rq::STATE] = rq::OPEN;
     wr(&mut r, rq::PAYER, payer.address().as_ref())?;
@@ -1018,8 +1021,6 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let mut r = req.try_borrow_mut()?;
         r[rq::STATE] = rq::COMMITTED;
         r[rq::ENGINE] = sh.engine;
-        // The suite `check_statement` admitted (`policy::Rule::ChainSuite`): the opener `Open` runs.
-        r[rq::SUITE] = sh.core.suite as u8;
         wr(&mut r, rq::SUBMITTER, submitter.address().as_ref())?;
         wr(&mut r, rq::SEAT, seat_addr.as_ref())?;
         wr(&mut r, rq::STATEMENT_DIGEST, &statement_digest)?;
@@ -1735,7 +1736,6 @@ fn reopen(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             r.get_mut(at..at + n).ok_or(STATE)?.fill(0);
         }
         r[rq::ENGINE] = 0;
-        r[rq::SUITE] = 0;
         r[rq::OVER] = 0;
         wr(&mut r, rq::OPENED_SLOT, &slot.to_le_bytes())?;
         r[rq::STATE] = rq::OPEN;

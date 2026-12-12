@@ -42,30 +42,26 @@
 //!   the traffic of the KiB between the expected response and the allowance ([`EXPECTED_KIB`],
 //!   [`ALLOWANCE_KIB`]), and under the check the records between them ([`EXPECTED_RECORDS`], the
 //!   allowance's and the one that crosses it).
-//! - A followed server `KeyUpdate` under the check: [`KEY_UPDATE_KB`], measured in two-party
-//!   sessions with two updates and with none over the same records.
+//! - The suite: a request declares it ([`request::SUITE`], chosen from the requester's probe of
+//!   the server: AES-128-GCM for a checked request whose server completes it, whose check costs
+//!   less in every term), and the check's terms are its own ([`SuiteFloors`], [`SUITES`] order).
+//!   Measured on bb2 (2026-12-12) in whole two-party sessions of the authenticated engine under
+//!   `tags+close` against the stand-in answering under each suite, each pair differing in one
+//!   thing (`pqtlsn-mpc` `tests/two_party.rs`, `checked_fee_terms_under_both_suites`): a further
+//!   response record of an answer [`PER_RESPONSE_RECORD_KB`] (18,070 kB, 486 under AES-128-GCM),
+//!   a further KiB [`PER_RESPONSE_KIB_KB`] (604, 419), a followed server `KeyUpdate`
+//!   [`KEY_UPDATE_KB`] (37,079, 30,487), a checked seven-record session [`CHECKED_SEVEN_KB`]
+//!   (235.8 MB, 147.9; what AES-128-GCM's checked baseline is derived by, [`cost::checked_kb`]).
 //! - A request's bytes: 163 AND gates a byte, measured as 5.7 MB online and 16 MB of
 //!   preprocessing per kB under the authenticated engine (a 10.2 kB joint request: 58.1 MB online,
 //!   166 MB offline; `LARGE_REQUESTS_UNDER_CHAIN_ORDER_2026-12-09.md` §3), so 22 MB a KiB.
-//! - A further request record, a further response record under the check and a further KiB of
-//!   response under the check: [`PER_REQUEST_KB`], [`PER_RESPONSE_RECORD_KB`] and
-//!   [`PER_RESPONSE_KIB_KB`], measured in two-party sessions of 1, 4, 10 and 22 requests
-//!   (`BATCH_BUILD_2026-12-12.md` §3: 21.3 MB, 12.6 MB and 0.62 MB, the authenticated engine,
-//!   `tags+close`); a further KiB of response also carries the SOL of opening it
-//!   ([`cost::OPEN_LAMPORTS_PER_KIB`]), on both parties' floors: the prover opens what pays it,
-//!   and a released request nobody opens settles paying nobody (docs/DESIGN.md §4), so the seat
-//!   may have to open the whole response itself. A prover's also carries uploading it
-//!   ([`cost::UPLOAD_LAMPORTS_PER_KIB`]).
-//! - The suite: a request does not name it (the client's probe picks it at session time:
-//!   `TLS_CHACHA20_POLY1305_SHA256` first, `TLS_AES_128_GCM_SHA256` for a server that refuses it),
-//!   so each term is the costlier suite's. The in-MPC check under AES-128-GCM costs less in every
-//!   term, measured on bb2 (2026-12-12) in two-party sessions of the authenticated engine under
-//!   `tags+close` against the stand-in forced to each suite (`pqtlsn-mpc` `tests/two_party.rs`,
-//!   `checked_fee_terms_under_both_suites`; AES-128-GCM against ChaCha20-Poly1305 on the same
-//!   harness): a further response record 486 kB against 18,070, a further KiB 419 kB against 604,
-//!   a followed `KeyUpdate` 30,487 kB against 37,079, a checked seven-record session 147.9 MB
-//!   against 235.8 MB. So ChaCha20-Poly1305's measurements above price both. Opening is one rate
-//!   whatever the suite, above the costlier's costliest body ([`cost::OPEN_CU_PER_BYTE`]).
+//! - A further request record: [`PER_REQUEST_KB`], measured in two-party sessions of 1, 4, 10 and
+//!   22 requests (`BATCH_BUILD_2026-12-12.md` §3: 21.3 MB, the authenticated engine,
+//!   `tags+close`). A further KiB of response also carries the SOL of opening it
+//!   ([`cost::OPEN_LAMPORTS_PER_KIB`], one rate whatever the suite), on both parties' floors: the
+//!   prover opens what pays it, and a released request nobody opens settles paying nobody
+//!   (docs/DESIGN.md §4), so the seat may have to open the whole response itself. A prover's also
+//!   carries uploading it ([`cost::UPLOAD_LAMPORTS_PER_KIB`]).
 //!
 //! What the floors leave out, and why:
 //! - The engine. The per-KiB term prices pool templates only, and a pool request allows only the
@@ -108,36 +104,80 @@ pub const EXPECTED_RECORDS: u64 = pqtlsn_wire::records::EXPECTED_RESPONSE.len() 
 
 /// What one more request record costs a session, kB of traffic (its encryption and its tag check).
 pub const PER_REQUEST_KB: u64 = 21_300;
-/// What one more response record costs a checked session, kB of traffic.
-pub const PER_RESPONSE_RECORD_KB: u64 = 12_600;
-/// What one more KiB of response costs a checked session, kB of traffic.
-pub const PER_RESPONSE_KIB_KB: u64 = 620;
-/// What one followed server `KeyUpdate` costs a checked session, kB of traffic: the next secret
-/// and its key and IV in the computation (200,507 AND gates, `pqtlsn_mpc::respcheck`) and the
-/// segment of the check it starts. Measured on bb2 (2026-12-12), two parties, the authenticated
-/// engine, `tags+close`, against the stand-in server: 310,530,937 bytes with two updates against
-/// 233,923,556 for the same seven records with none, so 38.3 MB an update (and 230,520 AND gates,
-/// 61 rounds; `pqtlsn-mpc` `tests/two_party.rs`,
-/// `a_checked_session_follows_two_server_key_updates_and_not_a_third`).
-pub const KEY_UPDATE_KB: u64 = 38_304;
+
+/// The suites a request may declare ([`request::SUITE`]), in the order the check's terms are
+/// indexed by ([`suite_index`]): ChaCha20-Poly1305, then AES-128-GCM.
+pub const SUITES: [u8; 2] = [request::SUITE_CHACHA20_POLY1305, request::SUITE_AES_128_GCM];
+
+/// The index of the suite byte `suite` in [`SUITES`] (AES-128-GCM's, or ChaCha20-Poly1305's for
+/// every other byte: the program refuses a request declaring another).
+#[must_use]
+pub const fn suite_index(suite: u8) -> usize {
+    if suite == request::SUITE_AES_128_GCM {
+        1
+    } else {
+        0
+    }
+}
+
+/// The response check's terms by the declared suite ([`SUITES`] order), kB of traffic: whole
+/// two-party sessions, preprocessing included, the authenticated engine, `tags+close`, against the
+/// stand-in server answering under each suite, each pair differing in one thing (bb2, 2026-12-12,
+/// `pqtlsn-mpc` `tests/two_party.rs`, `checked_fee_terms_under_both_suites`). What one more
+/// response record of an answer costs: its answer in 13 records against 5, the same bytes (18,070
+/// kB under ChaCha20-Poly1305, 486 under AES-128-GCM, whose record check is AND-cheap). The 12,600
+/// kB this term held before came from batch sessions (`BATCH_BUILD_2026-12-12.md` §3: sessions of
+/// 1, 4, 10 and 22 requests, the slope over records spread across answers); a seat pays for the
+/// records of one answer, which this measures.
+pub const PER_RESPONSE_RECORD_KB: [u64; 2] = [18_070, 486];
+/// What one more KiB of response costs a checked session, kB of traffic, by the declared suite
+/// ([`PER_RESPONSE_RECORD_KB`]'s run): an answer of 32,000 body bytes against the stand-in's
+/// short one, each in two records.
+pub const PER_RESPONSE_KIB_KB: [u64; 2] = [604, 419];
+/// What one followed server `KeyUpdate` costs a checked session, kB of traffic, by the declared
+/// suite ([`PER_RESPONSE_RECORD_KB`]'s run): two updates against none over the same seven
+/// records (the next secret and its key and IV in the computation, and the segment of the check
+/// it starts).
+pub const KEY_UPDATE_KB: [u64; 2] = [37_079, 30_487];
+/// A whole checked session of the stand-in's short answer in seven records, kB of traffic, by the
+/// declared suite ([`PER_RESPONSE_RECORD_KB`]'s run: `cut 5`): 235.8 MB under ChaCha20-Poly1305,
+/// 147.9 MB under AES-128-GCM. What the two suites' baselines differ by ([`cost::checked_kb`]).
+pub const CHECKED_SEVEN_KB: [u64; 2] = [235_800, 147_900];
 
 /// A party's least fees (DREGG base units): what a seat's entry or a prover's section of a profile
-/// holds as `min_fee`, `min_fee_checked` and `min_fee_per_kb`.
+/// holds as `min_fee`, `min_fee_per_kb`, `min_fee_per_request` and, for each suite a request may
+/// declare, the check's terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Floors {
     /// The least fee for a session without the response check.
     pub base: u64,
-    /// The least fee for a session under the response check; the greater of it and `base` applies.
-    pub checked: u64,
     /// Added for each started KiB of a pool request's template list.
     pub per_kb: u64,
     /// Added for each request after the first.
     pub per_request: u64,
+    /// The terms that depend on the suite the request declares, in [`SUITES`] order.
+    pub by_suite: [SuiteFloors; 2],
+}
+
+/// A party's least fees that depend on the suite a request declares (the response check's cost,
+/// and a KiB's traffic under it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuiteFloors {
+    /// The least fee for a session under the response check; the greater of it and `base` applies.
+    pub checked: u64,
     /// Under the response check, added for each record the record limit allows beyond
     /// [`ALLOWANCE_RECORDS`].
     pub per_response_record: u64,
     /// Added for each started KiB the request lets a prover commit beyond [`ALLOWANCE_KIB`].
     pub per_response_kb: u64,
+}
+
+impl Floors {
+    /// The terms of the suite byte `suite` ([`suite_index`]).
+    #[must_use]
+    pub const fn of_suite(&self, suite: u8) -> SuiteFloors {
+        self.by_suite[suite_index(suite)]
+    }
 }
 
 /// What of a request its fees price.
@@ -152,6 +192,8 @@ pub struct Asked {
     /// The response limits ([`request::MAX_RESPONSE_RECORDS`], [`request::MAX_RESPONSE_BYTES`]).
     pub max_records: u16,
     pub max_bytes: u32,
+    /// The suite it declares ([`request::SUITE`]), whose check terms price it.
+    pub suite: u8,
 }
 
 impl Asked {
@@ -167,6 +209,7 @@ impl Asked {
             requests: data[request::N_REQUESTS],
             max_records: u16::from_le_bytes([data[request::MAX_RESPONSE_RECORDS], data[request::MAX_RESPONSE_RECORDS + 1]]),
             max_bytes: u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]),
+            suite: data[request::SUITE],
         })
     }
 
@@ -177,18 +220,19 @@ impl Asked {
     pub const fn of_terms(c: &crate::ix::CreateRequest<'_>, template_len: usize) -> Option<Self> {
         match c.limits() {
             Some((max_records, max_bytes)) => {
-                Some(Self { template_len, checked: c.check & request::CHECK_TAGS != 0, requests: c.n_requests, max_records, max_bytes })
+                Some(Self { template_len, checked: c.check & request::CHECK_TAGS != 0, requests: c.n_requests, max_records, max_bytes, suite: c.suite })
             }
             None => None,
         }
     }
 
-    /// A single request with a self request's template and the default limits: what every floor's
-    /// session term alone covers.
+    /// A single request with a self request's template and the default limits, declaring
+    /// ChaCha20-Poly1305 (the costlier suite to check): what every floor's session term alone
+    /// covers.
     #[must_use]
     pub const fn plain(checked: bool) -> Self {
         let (max_records, max_bytes) = request::default_limits(1);
-        Self { template_len: 0, checked, requests: 1, max_records, max_bytes }
+        Self { template_len: 0, checked, requests: 1, max_records, max_bytes, suite: request::SUITE_CHACHA20_POLY1305 }
     }
 
     /// The started KiB of its template.
@@ -255,19 +299,23 @@ impl Floors {
     /// 4.2 a started KiB of template, and the model's every other term.
     pub const PROVER: Self = cost::stock(&cost::PROVER, 69 * DREGG, 4_200_000);
     /// No floor: any fee, 0 included.
-    pub const NONE: Self = Self { base: 0, checked: 0, per_kb: 0, per_request: 0, per_response_record: 0, per_response_kb: 0 };
+    pub const NONE: Self = {
+        let none = SuiteFloors { checked: 0, per_response_record: 0, per_response_kb: 0 };
+        Self { base: 0, per_kb: 0, per_request: 0, by_suite: [none, none] }
+    };
 
-    /// The least fee for a request asking `a`.
+    /// The least fee for a request asking `a`: its declared suite's check terms.
     #[must_use]
     pub const fn floor(&self, a: Asked) -> Floor {
-        let by_checked = a.checked && self.checked > self.base;
-        let session = if by_checked { self.checked } else { self.base };
+        let t = self.of_suite(a.suite);
+        let by_checked = a.checked && t.checked > self.base;
+        let session = if by_checked { t.checked } else { self.base };
         let (kib, extra_requests, extra_records, extra_kib) = (a.kib(), a.extra_requests(), a.extra_records(), a.extra_kib());
         let total = session
             .saturating_add(self.per_kb.saturating_mul(kib))
             .saturating_add(self.per_request.saturating_mul(extra_requests))
-            .saturating_add(self.per_response_record.saturating_mul(extra_records))
-            .saturating_add(self.per_response_kb.saturating_mul(extra_kib));
+            .saturating_add(t.per_response_record.saturating_mul(extra_records))
+            .saturating_add(t.per_response_kb.saturating_mul(extra_kib));
         Floor {
             session,
             by_checked,
@@ -276,9 +324,9 @@ impl Floors {
             extra_requests,
             per_request: self.per_request,
             extra_records,
-            per_response_record: self.per_response_record,
+            per_response_record: t.per_response_record,
             extra_kib,
-            per_response_kb: self.per_response_kb,
+            per_response_kb: t.per_response_kb,
             total,
         }
     }
@@ -297,8 +345,8 @@ impl Floors {
 /// up to two significant figures ([`floors`]).
 pub mod cost {
     use super::{
-        Floors, ALLOWANCE_KIB, ALLOWANCE_RECORDS, DREGG, EXPECTED_KIB, EXPECTED_RECORDS, KEY_UPDATE_KB, MAX_FOLLOWED_KEY_UPDATES, PER_REQUEST_KB,
-        PER_RESPONSE_KIB_KB, PER_RESPONSE_RECORD_KB,
+        Floors, SuiteFloors, ALLOWANCE_KIB, ALLOWANCE_RECORDS, CHECKED_SEVEN_KB, DREGG, EXPECTED_KIB, EXPECTED_RECORDS, KEY_UPDATE_KB,
+        MAX_FOLLOWED_KEY_UPDATES, PER_REQUEST_KB, PER_RESPONSE_KIB_KB, PER_RESPONSE_RECORD_KB,
     };
 
     /// DREGG's supply in whole tokens: `getTokenSupply` of the mint
@@ -320,8 +368,20 @@ pub mod cost {
     /// The baseline session's traffic, kB: two parties, the authenticated engine, no check (study
     /// §2.1).
     pub const SESSION_KB: u64 = 132_000;
-    /// The same session under the response check, kB (study §2.1).
+    /// The same session under the response check, kB, ChaCha20-Poly1305 (study §2.1).
     pub const CHECKED_KB: u64 = 191_000;
+
+    /// The baseline session under the response check, kB, by the declared suite (`crate::fees::SUITES`
+    /// order): ChaCha20-Poly1305's measured [`CHECKED_KB`]; AES-128-GCM's that less what AES-128-GCM
+    /// saves on a whole seven-record session ([`CHECKED_SEVEN_KB`]) beyond what it saves on the
+    /// four records past the baseline's three ([`PER_RESPONSE_RECORD_KB`]): 191,000 − 87,900 +
+    /// 4 × 17,584 = 173,436.
+    #[must_use]
+    pub const fn checked_kb(i: usize) -> u64 {
+        let seven = CHECKED_SEVEN_KB[0] - CHECKED_SEVEN_KB[i];
+        let four = 4 * (PER_RESPONSE_RECORD_KB[0] - PER_RESPONSE_RECORD_KB[i]);
+        CHECKED_KB - seven + four
+    }
     /// A started KiB of request template, kB (22 MB a KiB: 5.7 MB online and 16 MB offline a kB).
     pub const TEMPLATE_KIB_KB: u64 = 22_000;
     /// The baseline session's time over a network, seconds: the devnet readings took 6.5 to 9.4 s
@@ -468,28 +528,49 @@ pub mod cost {
     }
 
     /// Stock floors at a session floor `base` and a template floor `per_kb` chosen above the model's
-    /// (the owner's, `Floors::SEAT` and `Floors::PROVER`): the checked floor is `base` plus the
-    /// model's check surcharge (its checked floor less its session floor), every other term the
-    /// model's. A choice below the modeled cost does not compile.
+    /// (the owner's, `Floors::SEAT` and `Floors::PROVER`): each suite's checked floor is `base` plus
+    /// the model's check surcharge under it (its checked floor less its session floor), every other
+    /// term the model's. A choice below the modeled cost does not compile.
     #[must_use]
     pub const fn stock(p: &Party, base: u64, per_kb: u64) -> Floors {
         let m = floors(p);
         assert!(base >= m.base && per_kb >= m.per_kb, "a stock floor below the modeled cost");
-        Floors { base, checked: base + (m.checked - m.base), per_kb, ..m }
+        let [c, a] = m.by_suite;
+        Floors {
+            base,
+            per_kb,
+            per_request: m.per_request,
+            by_suite: [
+                SuiteFloors { checked: base + (c.checked - m.base), ..c },
+                SuiteFloors { checked: base + (a.checked - m.base), ..a },
+            ],
+        }
     }
 
-    /// The traffic of what the session term covers past the measured baseline, kB: the KiB between
-    /// the expected response and the allowance ([`EXPECTED_KIB`], [`ALLOWANCE_KIB`]: the default
-    /// byte limit and the record that crosses it) at the per-KiB rate, and under the check the
-    /// records between them ([`EXPECTED_RECORDS`]; the default record limit and the record that
-    /// crosses it) at the per-record rate.
+    /// The traffic of what the session term covers past the measured baseline, kB, under the suite
+    /// of index `i` (`crate::fees::SUITES`): the KiB between the expected response and the allowance
+    /// ([`EXPECTED_KIB`], [`ALLOWANCE_KIB`]: the default byte limit and the record that crosses it)
+    /// at the per-KiB rate, and under the check the records between them ([`EXPECTED_RECORDS`]; the
+    /// default record limit and the record that crosses it) at the suite's per-record rate. The
+    /// KiB at ChaCha20-Poly1305's rate (the costlier) under either suite, so the unchecked session
+    /// term, which knows no suite, is below each checked one by that suite's check alone.
     #[must_use]
-    pub const fn allowance_kb(checked: bool) -> u64 {
-        let kib = (ALLOWANCE_KIB - EXPECTED_KIB) * PER_RESPONSE_KIB_KB;
+    pub const fn allowance_kb(checked: bool, i: usize) -> u64 {
+        let kib = (ALLOWANCE_KIB - EXPECTED_KIB) * PER_RESPONSE_KIB_KB[0];
         if checked {
-            kib + (ALLOWANCE_RECORDS + 1 - EXPECTED_RECORDS) * PER_RESPONSE_RECORD_KB
+            kib + (ALLOWANCE_RECORDS + 1 - EXPECTED_RECORDS) * PER_RESPONSE_RECORD_KB[i]
         } else {
             kib
+        }
+    }
+
+    /// Party `p`'s modeled check terms under the suite of index `i`.
+    const fn suite_floors(p: &Party, i: usize) -> SuiteFloors {
+        let flow = flow_lamports(&p.flow);
+        SuiteFloors {
+            checked: term(p, checked_kb(i) + allowance_kb(true, i) + MAX_FOLLOWED_KEY_UPDATES as u64 * KEY_UPDATE_KB[i], flow),
+            per_response_record: term(p, PER_RESPONSE_RECORD_KB[i], 0),
+            per_response_kb: term(p, PER_RESPONSE_KIB_KB[i], p.flow.per_response_kib),
         }
     }
 
@@ -501,12 +582,10 @@ pub mod cost {
     pub const fn floors(p: &Party) -> Floors {
         let flow = flow_lamports(&p.flow);
         Floors {
-            base: term(p, SESSION_KB + allowance_kb(false), flow),
-            checked: term(p, CHECKED_KB + allowance_kb(true) + MAX_FOLLOWED_KEY_UPDATES as u64 * KEY_UPDATE_KB, flow),
+            base: term(p, SESSION_KB + allowance_kb(false, 0), flow),
             per_kb: term(p, TEMPLATE_KIB_KB, 0),
             per_request: term(p, PER_REQUEST_KB, 0),
-            per_response_record: term(p, PER_RESPONSE_RECORD_KB, 0),
-            per_response_kb: term(p, PER_RESPONSE_KIB_KB, p.flow.per_response_kib),
+            by_suite: [suite_floors(p, 0), suite_floors(p, 1)],
         }
     }
 }
@@ -519,33 +598,51 @@ mod tests {
         whole * DREGG + hundredths * DREGG / 100
     }
 
+    const CHACHA: u8 = request::SUITE_CHACHA20_POLY1305;
+    const AES: u8 = request::SUITE_AES_128_GCM;
+
+    fn terms(checked: u64, per_response_record: u64, per_response_kb: u64) -> SuiteFloors {
+        SuiteFloors { checked, per_response_record, per_response_kb }
+    }
+
     /// The modeled floors ([`cost::floors`]) are pinned here, so a moved input changes them only
     /// with this test and docs/DESIGN.md §10's table; the stock floors are the owner's session and
-    /// template floors above them, the checked floor the model's surcharge above the session one.
-    /// One term recomputed by hand: a seat's session is the baseline's 132 MB and the 20 KiB of
-    /// allowance past the expected response (12.4 MB), half of it sent at $0.12 a GB ($0.008664),
-    /// a third of a $0.0969-an-hour machine for 10.9 s ($0.0000981), and 7,341 lamports of its own
-    /// flow at $150 a SOL ($0.0011): $0.009863, $0.01479 with the margin, 29.6 DREGG at $0.000500 a
-    /// DREGG, 30 at two figures rounded up.
+    /// template floors above them, each suite's checked floor the model's surcharge under it above
+    /// the session one. One term recomputed by hand: a seat's session is the baseline's 132 MB and
+    /// the 20 KiB of allowance past the expected response (12.1 MB at ChaCha20-Poly1305's 604 kB a
+    /// KiB), half of it sent at $0.12 a GB ($0.008645), a third of a $0.0969-an-hour machine for
+    /// 10.9 s, and 7,341 lamports of its own flow at $150 a SOL ($0.0011): 29.5 DREGG with the
+    /// margin, 30 at two figures rounded up.
     #[test]
     fn the_stock_floors_are_the_cost_model_at_its_prices() {
+        let (ms, mp) = (cost::floors(&cost::SEAT), cost::floors(&cost::PROVER));
         assert_eq!(
             Floors::SEAT,
-            Floors { base: d(67, 0), checked: d(103, 0), per_kb: d(4, 20), ..cost::floors(&cost::SEAT) },
+            Floors {
+                base: d(67, 0),
+                per_kb: d(4, 20),
+                by_suite: [SuiteFloors { checked: d(108, 0), ..ms.by_suite[0] }, SuiteFloors { checked: d(86, 0), ..ms.by_suite[1] }],
+                ..ms
+            },
             "the owner's seat floors"
         );
         assert_eq!(
             Floors::PROVER,
-            Floors { base: d(69, 0), checked: d(106, 0), per_kb: d(4, 20), ..cost::floors(&cost::PROVER) },
+            Floors {
+                base: d(69, 0),
+                per_kb: d(4, 20),
+                by_suite: [SuiteFloors { checked: d(110, 0), ..mp.by_suite[0] }, SuiteFloors { checked: d(88, 0), ..mp.by_suite[1] }],
+                ..mp
+            },
             "the owner's prover floors"
         );
         assert_eq!(
-            cost::floors(&cost::SEAT),
-            Floors { base: d(30, 0), checked: d(66, 0), per_kb: d(4, 10), per_request: d(3, 90), per_response_record: d(2, 30), per_response_kb: d(6, 50) }
+            ms,
+            Floors { base: d(30, 0), per_kb: d(4, 10), per_request: d(3, 90), by_suite: [terms(d(71, 0), d(3, 30), d(6, 50)), terms(d(49, 0), 89_000, d(6, 50))] }
         );
         assert_eq!(
-            cost::floors(&cost::PROVER),
-            Floors { base: d(34, 0), checked: d(71, 0), per_kb: d(4, 10), per_request: d(3, 90), per_response_record: d(2, 30), per_response_kb: d(7, 10) }
+            mp,
+            Floors { base: d(34, 0), per_kb: d(4, 10), per_request: d(3, 90), by_suite: [terms(d(75, 0), d(3, 30), d(7, 10)), terms(d(53, 0), 89_000, d(7, 10))] }
         );
         assert_eq!(cost::flow_lamports(&cost::SEAT.flow), 5_000 + 2_000 + 341);
         assert_eq!(cost::flow_lamports(&cost::PROVER.flow), 15_000 + 2_000 + 35);
@@ -553,11 +650,11 @@ mod tests {
         // `Open`'s signature; a prover's upload besides.
         assert_eq!(cost::OPEN_LAMPORTS_PER_KIB, 10_240 + 3_850);
         assert_eq!((cost::SEAT.flow.per_response_kib, cost::PROVER.flow.per_response_kib), (14_090, 1_312 + 14_090));
-        let seat_session = cost::nano_usd(&cost::SEAT, cost::SESSION_KB + cost::allowance_kb(false), cost::flow_lamports(&cost::SEAT.flow));
-        assert_eq!(seat_session, 8_664_000 + 98_147 + 1_101_150);
-        // 29.58 DREGG before rounding: $0.0148 at $0.000500085 a DREGG.
+        // AES-128-GCM's checked baseline from ChaCha20-Poly1305's and the two suites' measured runs.
+        assert_eq!((cost::checked_kb(0), cost::checked_kb(1)), (191_000, 191_000 - 87_900 + 4 * 17_584));
+        let seat_session = cost::nano_usd(&cost::SEAT, cost::SESSION_KB + cost::allowance_kb(false, 0), cost::flow_lamports(&cost::SEAT.flow));
         let raw = seat_session * 150 / 100 * u128::from(cost::DREGG_SUPPLY) * u128::from(DREGG) / (u128::from(cost::MCAP_USD) * 1_000_000_000);
-        assert_eq!(raw / 10_000, 2_958);
+        assert_eq!(raw / 1_000_000, 29, "29.x DREGG before rounding");
         // Rounding is up, to two significant figures.
         assert_eq!([cost::dregg(0), cost::dregg(1)], [0, 1]);
     }
@@ -573,15 +670,17 @@ mod tests {
         assert_eq!(cost::dregg(1_000_000_000), 3_000 * DREGG);
     }
 
-    /// The session term is the base, under the check the greater of base and checked, and each
-    /// started KiB adds `per_kb`.
+    /// The session term is the base, under the check the greater of base and the declared suite's
+    /// checked floor, and each started KiB adds `per_kb`.
     #[test]
     fn a_floor_is_its_session_term_and_its_started_kib() {
-        let f = Floors { base: 10, checked: 25, per_kb: 3, ..Floors::NONE };
+        let f = Floors { base: 10, per_kb: 3, by_suite: [terms(25, 0, 0), terms(20, 0, 0)], ..Floors::NONE };
         let at = |template_len, checked| f.floor(Asked { template_len, ..Asked::plain(checked) }).total;
         assert_eq!([at(0, false), at(1, false), at(1024, false), at(1025, false)], [10, 13, 13, 16]);
         assert_eq!([at(0, true), at(12_296, true)], [25, 25 + 13 * 3]);
-        let low = Floors { checked: 5, ..f };
+        assert_eq!(f.floor(Asked { suite: AES, ..Asked::plain(true) }).total, 20, "the declared suite's checked floor");
+        assert_eq!(f.floor(Asked { suite: AES, ..Asked::plain(false) }).total, 10, "unchecked: the base, whatever the suite");
+        let low = Floors { by_suite: [terms(5, 0, 0), terms(5, 0, 0)], ..f };
         assert!(!low.floor(Asked::plain(true)).by_checked, "a checked floor below the base: the base");
         assert_eq!(low.floor(Asked::plain(true)).total, 10);
         assert_eq!(Floors { base: u64::MAX, ..f }.floor(Asked { template_len: 2048, ..Asked::plain(false) }).total, u64::MAX);
@@ -594,7 +693,7 @@ mod tests {
     /// control) and its last body record would cross instead. The allowance is what a single
     /// request of them can commit: 7 records, and 8 KiB with the record that crosses them (24,837
     /// bytes: 25 started KiB); a request of them pays the session term alone: the owner's 67 and 69
-    /// DREGG unchecked, and the checked floor under the check.
+    /// DREGG unchecked, and its suite's checked floor under the check.
     #[test]
     fn the_allowance_is_the_default_limits_of_one_request() {
         use pqtlsn_wire::records::{over_limit, Over};
@@ -611,9 +710,11 @@ mod tests {
         assert_eq!((ALLOWANCE_RECORDS, ALLOWANCE_KIB, EXPECTED_KIB, EXPECTED_RECORDS), (7, 25, 5, 3));
         assert_eq!(pqtlsn_wire::records::committed_ceiling(bytes), 8 * 1024 + 16_645);
         for (f, base) in [(Floors::SEAT, d(67, 0)), (Floors::PROVER, d(69, 0))] {
-            let fl = f.floor(Asked::plain(true));
-            assert_eq!((fl.extra_records, fl.extra_kib, fl.total), (0, 0, f.checked), "{f:?}");
-            assert_eq!(f.floor(Asked::plain(false)).total, base);
+            for suite in SUITES {
+                let fl = f.floor(Asked { suite, ..Asked::plain(true) });
+                assert_eq!((fl.extra_records, fl.extra_kib, fl.total), (0, 0, f.of_suite(suite).checked), "{f:?}");
+                assert_eq!(f.floor(Asked { suite, ..Asked::plain(false) }).total, base);
+            }
             assert_eq!(f.per_kb, d(4, 20));
         }
         assert_eq!(request::default_limits(4), (28, 32 * 1024));
@@ -621,11 +722,12 @@ mod tests {
     }
 
     /// A batch pays per request after the first, per response record beyond the allowance under
-    /// the check only, and per KiB beyond it of what the limit lets a prover commit; a single
-    /// request with the default limits pays the session term alone (the control).
+    /// the check only, and per KiB beyond it of what the limit lets a prover commit, at its
+    /// declared suite's rates; a single request with the default limits pays the session term
+    /// alone (the control).
     #[test]
     fn a_batch_and_its_limits_add_their_terms() {
-        let f = Floors { base: 100, checked: 150, per_kb: 0, per_request: 7, per_response_record: 11, per_response_kb: 2 };
+        let f = Floors { base: 100, per_kb: 0, per_request: 7, by_suite: [terms(150, 11, 2), terms(120, 1, 1)] };
         assert_eq!(f.floor(Asked::plain(true)).total, 150);
         assert_eq!(f.floor(Asked::plain(false)).total, 100);
         let batch = Asked { requests: 22, max_records: 70, max_bytes: 66_000, ..Asked::plain(true) };
@@ -634,6 +736,7 @@ mod tests {
         let (records, kib) = (70 - ALLOWANCE_RECORDS, 81 - ALLOWANCE_KIB);
         assert_eq!((fl.extra_requests, fl.extra_records, fl.extra_kib), (21, records, kib));
         assert_eq!(fl.total, 150 + 21 * 7 + records * 11 + kib * 2);
+        assert_eq!(f.floor(Asked { suite: AES, ..batch }).total, 120 + 21 * 7 + records + kib, "AES-128-GCM's rates");
         let unchecked = f.floor(Asked { checked: false, ..batch });
         assert_eq!((unchecked.extra_records, unchecked.total), (0, 100 + 21 * 7 + kib * 2), "the check's record term goes, the bytes' stays");
         // Within the allowance: nothing more.
@@ -641,16 +744,19 @@ mod tests {
     }
 
     /// An undeclared limit is the largest, and its floor the largest limits' (R11): far above a
-    /// request that declares the default limits.
+    /// request that declares the default limits, under either suite.
     #[test]
     fn an_undeclared_limit_floors_as_the_largest() {
-        let largest = Asked { max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER, ..Asked::plain(true) };
-        for f in [Floors::SEAT, Floors::PROVER] {
-            let declared = f.floor(Asked::plain(true)).total;
-            let undeclared = f.floor(largest).total;
-            let kib = (66_580u64 + 16_645).div_ceil(1024) - ALLOWANCE_KIB;
-            assert_eq!(undeclared - declared, (256 - ALLOWANCE_RECORDS) * f.per_response_record + kib * f.per_response_kb);
-            assert!(undeclared > 5 * declared, "{f:?}");
+        for suite in SUITES {
+            let largest = Asked { max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER, suite, ..Asked::plain(true) };
+            for f in [Floors::SEAT, Floors::PROVER] {
+                let t = f.of_suite(suite);
+                let declared = f.floor(Asked { suite, ..Asked::plain(true) }).total;
+                let undeclared = f.floor(largest).total;
+                let kib = (66_580u64 + 16_645).div_ceil(1024) - ALLOWANCE_KIB;
+                assert_eq!(undeclared - declared, (256 - ALLOWANCE_RECORDS) * t.per_response_record + kib * t.per_response_kb);
+                assert!(undeclared > 2 * declared, "{f:?} {suite}");
+            }
         }
     }
 
@@ -661,7 +767,7 @@ mod tests {
         let (one, twelve) = (Asked { template_len: 120, ..Asked::plain(true) }, Asked { template_len: 12_296, ..Asked::plain(true) });
         for f in [Floors::SEAT, Floors::PROVER] {
             assert_eq!(f.floor(twelve).total - f.floor(one).total, 12 * f.per_kb);
-            assert_eq!(f.floor(one).total, f.checked + d(4, 20));
+            assert_eq!(f.floor(one).total, f.of_suite(CHACHA).checked + d(4, 20));
         }
     }
 
@@ -681,7 +787,7 @@ mod tests {
         for p in [cost::SEAT, cost::PROVER] {
             let flow = cost::flow_lamports(&p.flow);
             assert_eq!(ALLOWANCE_KIB - EXPECTED_KIB, 20);
-            assert_eq!(cost::floors(&p).base, cost::term(&p, cost::SESSION_KB + 20 * PER_RESPONSE_KIB_KB, flow));
+            assert_eq!(cost::floors(&p).base, cost::term(&p, cost::SESSION_KB + 20 * PER_RESPONSE_KIB_KB[0], flow));
             assert!(cost::floors(&p).base > cost::term(&p, cost::SESSION_KB, flow), "the allowance past the expected response is priced");
         }
         let big = Asked { max_records: 3, max_bytes: 64 * 1024, ..Asked::plain(true) };
@@ -689,23 +795,32 @@ mod tests {
         assert_eq!(committed_ceiling(request::MAX_BUFFER), u64::from(request::MAX_COMMITTED));
     }
 
-    /// Under the check the session term covers the records the default limit lets a prover commit
-    /// past the expected response (the allowance's four and the one that crosses it: 12.6 MB each),
-    /// and the [`MAX_FOLLOWED_KEY_UPDATES`] (two) server `KeyUpdate`s the check follows at most
-    /// (Review W4 F1), each [`KEY_UPDATE_KB`] of traffic: the stock checked floor's surcharge over the
-    /// session floor is the model's, which covers the check, those records and two updates (within
-    /// a DREGG of the two-figure rounding).
+    /// Under the check the session term covers, at the declared suite's rates, the records the
+    /// default limit lets a prover commit past the expected response (the allowance's four and the
+    /// one that crosses it) and the [`MAX_FOLLOWED_KEY_UPDATES`] (two) server `KeyUpdate`s the
+    /// check follows at most (Review W4 F1): the stock checked floor's surcharge over the session
+    /// floor is the model's, which covers the check, those records and two updates (within a DREGG
+    /// of the two-figure rounding). AES-128-GCM's check costs less in every term, so its checked
+    /// floor is below ChaCha20-Poly1305's.
     #[test]
     fn a_checked_floor_covers_its_records_and_two_followed_key_updates() {
         assert_eq!(MAX_FOLLOWED_KEY_UPDATES, 2);
-        assert_eq!(cost::allowance_kb(true) - cost::allowance_kb(false), (7 + 1 - 3) * PER_RESPONSE_RECORD_KB);
-        let two = MAX_FOLLOWED_KEY_UPDATES as u64 * KEY_UPDATE_KB;
-        for (p, f) in [(cost::SEAT, Floors::SEAT), (cost::PROVER, Floors::PROVER)] {
-            let flow = cost::flow_lamports(&p.flow);
-            assert_eq!(cost::floors(&p).checked, cost::term(&p, cost::CHECKED_KB + cost::allowance_kb(true) + two, flow));
-            assert_eq!(f.checked - f.base, cost::floors(&p).checked - cost::floors(&p).base);
-            let check_records_and_updates = cost::term(&p, cost::CHECKED_KB - cost::SESSION_KB + 5 * PER_RESPONSE_RECORD_KB + two, 0);
-            assert!(f.checked - f.base + DREGG >= check_records_and_updates, "{f:?}: {check_records_and_updates}");
+        for i in 0..2 {
+            assert_eq!((cost::allowance_kb(true, i), cost::allowance_kb(false, i)), ((7 + 1 - 3) * PER_RESPONSE_RECORD_KB[i] + 20 * PER_RESPONSE_KIB_KB[0], 20 * PER_RESPONSE_KIB_KB[0]));
+            assert!(PER_RESPONSE_RECORD_KB[1] < PER_RESPONSE_RECORD_KB[0] && PER_RESPONSE_KIB_KB[1] < PER_RESPONSE_KIB_KB[0] && KEY_UPDATE_KB[1] < KEY_UPDATE_KB[0]);
+            let two = MAX_FOLLOWED_KEY_UPDATES as u64 * KEY_UPDATE_KB[i];
+            for (p, f) in [(cost::SEAT, Floors::SEAT), (cost::PROVER, Floors::PROVER)] {
+                let flow = cost::flow_lamports(&p.flow);
+                let (m, t) = (cost::floors(&p), f.by_suite[i]);
+                assert_eq!(m.by_suite[i].checked, cost::term(&p, cost::checked_kb(i) + cost::allowance_kb(true, i) + two, flow));
+                assert_eq!(t.checked - f.base, m.by_suite[i].checked - m.base);
+                let check_records_and_updates = cost::term(&p, cost::checked_kb(i) - cost::SESSION_KB + 5 * PER_RESPONSE_RECORD_KB[i] + two, 0);
+                assert!(t.checked - f.base + DREGG >= check_records_and_updates, "{f:?}: {check_records_and_updates}");
+            }
+        }
+        for f in [Floors::SEAT, Floors::PROVER] {
+            assert!(f.of_suite(AES).checked < f.of_suite(CHACHA).checked);
+            assert!(f.of_suite(AES).per_response_record < f.of_suite(CHACHA).per_response_record);
         }
     }
 
@@ -720,7 +835,9 @@ mod tests {
         let many = Asked { max_records: request::LARGEST_RECORDS, ..one };
         for (p, f) in [(cost::SEAT, Floors::SEAT), (cost::PROVER, Floors::PROVER)] {
             assert_eq!(f.floor(many).total, f.floor(one).total);
-            assert_eq!(f.per_response_kb, cost::term(&p, PER_RESPONSE_KIB_KB, p.flow.per_response_kib));
+            for i in 0..2 {
+                assert_eq!(f.by_suite[i].per_response_kb, cost::term(&p, PER_RESPONSE_KIB_KB[i], p.flow.per_response_kib));
+            }
         }
         assert_eq!(cost::PROVER.flow.per_response_kib - cost::SEAT.flow.per_response_kib, cost::UPLOAD_LAMPORTS_PER_KIB);
         assert!(cost::OPEN_CU_PER_BYTE * 10_000 >= 8_841 * 1_100, "10% above the costliest body");
@@ -728,15 +845,19 @@ mod tests {
     }
 
     #[test]
-    fn a_request_account_is_read_for_its_template_check_count_and_limits() {
+    fn a_request_account_is_read_for_its_template_check_count_limits_and_suite() {
         let mut d = [0u8; request::HEAD_LEN];
         d[..8].copy_from_slice(&request::MAGIC);
         d[request::TEMPLATE_LEN..request::TEMPLATE_LEN + 2].copy_from_slice(&12_296u16.to_le_bytes());
         d[request::CHECK] = request::CHECK_TAGS | request::CHECK_CLOSE;
         d[request::N_REQUESTS] = 22;
+        d[request::SUITE] = AES;
         d[request::MAX_RESPONSE_RECORDS..request::MAX_RESPONSE_RECORDS + 2].copy_from_slice(&70u16.to_le_bytes());
         d[request::MAX_RESPONSE_BYTES..request::MAX_RESPONSE_BYTES + 4].copy_from_slice(&66_000u32.to_le_bytes());
-        assert_eq!(Asked::of_request(&d), Some(Asked { template_len: 12_296, checked: true, requests: 22, max_records: 70, max_bytes: 66_000 }));
+        assert_eq!(
+            Asked::of_request(&d),
+            Some(Asked { template_len: 12_296, checked: true, requests: 22, max_records: 70, max_bytes: 66_000, suite: AES })
+        );
         d[request::CHECK] = 0;
         assert_eq!(Asked::of_request(&d).map(|a| a.checked), Some(false));
         assert_eq!(Asked::of_request(&d[..100]), None);

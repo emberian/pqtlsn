@@ -154,8 +154,9 @@ equal `measure.py`'s, and PCR 12 must be zero (no command line but the UKI's).
 
 ## Still open
 
-- `deployments/mainnet` and `deployments/devnet-mainnet` have no mainnet program id until the program is deployed
-  there; the build refuses them until then.
+- `deployments/mainnet` has no mainnet program id, and the build refuses it until it has one. `devnet-mainnet` names
+  the id of the mainnet program's keypair (`8MbybwHz…`), not yet deployed; its mainnet identities run only when the
+  host's input has a `mainnet` entry.
 - `RELEASES.json` lists the images of `cd508ea`, from before the image's description and its supervisor: no
   image of this recipe is released yet, and each of its images has a new image hash.
 - The VM's clock is the host's (kvmclock/RTC); the seat bounds it by chain time (120 s).

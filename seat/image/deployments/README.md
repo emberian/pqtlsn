@@ -22,8 +22,9 @@ may hold a session prepared ahead for any prover key against a 22-bit puzzle (`m
 consumer lists `mainnet`'s image; `devnet-mainnet` is another, and the guide says what serving both
 clusters from one TD costs in isolation and in coupling.
 
-The mainnet profile's `programs.base` (in `mainnet` and `devnet-mainnet`) is empty until the program is deployed there; the
-build refuses them until then (`sol/DEPLOY.md`, "Mainnet").
+The mainnet profile's `programs.base` is empty in `mainnet`, and the build refuses it until the program is deployed
+there (`sol/DEPLOY.md`, "Mainnet"). `devnet-mainnet` names the id of the mainnet program's keypair (`8MbybwHz…`), not
+yet deployed: its two mainnet identities run only when the host's input has a `mainnet` entry.
 
 **No key is in here.** An endpoint that needs the provider's API key says `{rpc_key}` where it goes; the host
 gives the key at boot, one per deployment (`docs/RUNNING_AN_ATTESTED_SEAT.md`, "What the host gives"). The seat

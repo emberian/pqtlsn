@@ -136,20 +136,27 @@ pub struct Request {
     pub prover_pay: ProverPay,
     pub engines: Engines,
     pub answer: Answer,
+    /// The suite the request declares (`account::request::SUITE`): the one a session for it runs,
+    /// the one its fees are priced by (`crate::fees`) and the one `Open` opens.
+    pub suite: Suite,
 }
 
 impl Request {
-    /// From the bytes of a `CreateRequest` or a request account; `None` for a byte no axis has.
+    /// From the bytes of a `CreateRequest` or a request account (the suite the low byte of its
+    /// code point); `None` for a byte no axis has.
     #[must_use]
-    pub const fn of(mode: u8, check: u8, prover_pay: u8, engines: u8, answer: u8) -> Option<Self> {
+    pub const fn of(mode: u8, check: u8, prover_pay: u8, engines: u8, answer: u8, suite: u8) -> Option<Self> {
         match (
             Mode::from_byte(mode),
             Check::from_byte(check),
             ProverPay::from_byte(prover_pay),
             Engines::from_byte(engines),
             Answer::from_byte(answer),
+            Suite::from_byte(suite),
         ) {
-            (Some(mode), Some(check), Some(prover_pay), Some(engines), Some(answer)) => Some(Self { mode, check, prover_pay, engines, answer }),
+            (Some(mode), Some(check), Some(prover_pay), Some(engines), Some(answer), Some(suite)) => {
+                Some(Self { mode, check, prover_pay, engines, answer, suite })
+            }
             _ => None,
         }
     }
@@ -162,7 +169,7 @@ impl Request {
         if account.len() < rq::HEAD_LEN {
             return None;
         }
-        Self::of(account[rq::MODE], account[rq::CHECK], account[rq::PROVER_PAY], account[rq::ENGINES], account[rq::ANSWER])
+        Self::of(account[rq::MODE], account[rq::CHECK], account[rq::PROVER_PAY], account[rq::ENGINES], account[rq::ANSWER], account[rq::SUITE])
     }
 }
 
@@ -267,9 +274,12 @@ rules! {
     /// answer's prover keeps it, and only a sealed session lets the program check the release
     /// without it.
     AnswerRelease: Seat @ Hello => "a public request takes a deferred release (the pad posted), a sealed one a sealed release (the pad kept, the masked secret committed)",
+    /// The request's fees are priced by the suite it declares, and `Open` opens that one: a
+    /// session under the other would be paid for work it did not price, or the reverse.
+    DeclaredSuite: Seat @ Hello => "a session for a request runs the suite the request declares, which its fees are priced by",
     /// The program opens records with ChaCha20-Poly1305 or AES-128-GCM and nothing else (not
     /// AES-256-GCM: its SHA-384 key schedule and 48-byte secret are not the program's).
-    ChainSuite: Seat @ Hello => "a session for a request runs TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256: the program opens no other suite",
+    ChainSuite: Program @ Create => "a request declares TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256: the program opens no other suite",
     /// The program reads every request byte as one record made inside the computation: a tail
     /// sealed after a client `KeyUpdate` (the notary's prover-held tail) is attested by nothing but
     /// its length, so no request takes one.
@@ -341,6 +351,9 @@ pub const fn request(r: &Request) -> Result<(), Rule> {
             }
         }
     }
+    if !matches!(r.suite, Suite::ChaCha20Poly1305Sha256 | Suite::Aes128GcmSha256) {
+        return Err(Rule::ChainSuite);
+    }
     Ok(())
 }
 
@@ -353,8 +366,8 @@ pub const fn serves(r: &Request, s: &Session) -> Result<(), Rule> {
     if s.release as u8 != r.answer.release() as u8 {
         return Err(Rule::AnswerRelease);
     }
-    if !matches!(s.suite, Suite::ChaCha20Poly1305Sha256 | Suite::Aes128GcmSha256) {
-        return Err(Rule::ChainSuite);
+    if s.suite as u8 != r.suite as u8 {
+        return Err(Rule::DeclaredSuite);
     }
     if !matches!(s.split, Split::Joint) {
         return Err(Rule::ChainSplit);
@@ -510,7 +523,7 @@ fn pick<T: Copy>(all: &[T], i: &mut usize) -> T {
 
 impl Request {
     /// How many policies there are.
-    pub const COUNT: usize = Mode::ALL.len() * Check::ALL.len() * ProverPay::ALL.len() * Engines::ALL.len() * Answer::ALL.len();
+    pub const COUNT: usize = Mode::ALL.len() * Check::ALL.len() * ProverPay::ALL.len() * Engines::ALL.len() * Answer::ALL.len() * Suite::ALL.len();
 
     /// Every policy.
     pub fn all() -> impl Iterator<Item = Self> {
@@ -520,6 +533,7 @@ impl Request {
             prover_pay: pick(ProverPay::ALL, &mut i),
             engines: pick(Engines::ALL, &mut i),
             answer: pick(Answer::ALL, &mut i),
+            suite: pick(Suite::ALL, &mut i),
         })
     }
 }
@@ -592,8 +606,8 @@ mod tests {
             );
         }
         // Pool: three checks, two pay rules, authenticated-only, public. Self: three checks, each
-        // with both engine choices, public or sealed.
-        assert_eq!(taken, 6 + 3 * 2 * 2);
+        // with both engine choices, public or sealed. Each declaring either suite the program opens.
+        assert_eq!(taken, 2 * (6 + 3 * 2 * 2));
     }
 
     /// No seat runs a session the program will refuse: a deferred session the notary's table
@@ -697,7 +711,7 @@ mod tests {
             assert!(seen.contains(r), "{r:?} refuses nothing");
             assert!(!r.why().is_empty());
         }
-        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 26);
+        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 27);
     }
 
     /// The supported combinations, counted: a change to the table shows here.
@@ -705,15 +719,22 @@ mod tests {
     fn the_supported_combinations_are_counted() {
         let all: Vec<Combination> = Combination::supported().collect();
         assert!(all.iter().all(|c| verdict(c).is_ok()));
-        assert_eq!(Request::COUNT, 48);
-        // A joint, unchecked request: both engines, any group, bound at the hello or by a
-        // message, either suite the program opens, the session running any of the three checks.
-        let joint =
-            Request { mode: Mode::SelfProving, check: Check::Off, prover_pay: ProverPay::OnAnswer, engines: Engines::Any, answer: Answer::Public };
-        assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * (3 * 2));
+        assert_eq!(Request::COUNT, 48 * 3);
+        // A joint, unchecked request declaring ChaCha20-Poly1305: both engines, any group, bound
+        // at the hello or by a message, its declared suite, the session running any of the three
+        // checks.
+        let joint = Request {
+            mode: Mode::SelfProving,
+            check: Check::Off,
+            prover_pay: ProverPay::OnAnswer,
+            engines: Engines::Any,
+            answer: Answer::Public,
+            suite: Suite::ChaCha20Poly1305Sha256,
+        };
+        assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * 3);
         // Sealed: the same sessions under the sealed release order, and no deferred one.
         let sealed = Request { answer: Answer::Sealed, ..joint };
-        assert_eq!(Session::all().filter(|s| serve(&sealed, s).is_ok()).count(), 2 * 3 * 2 * (3 * 2));
+        assert_eq!(Session::all().filter(|s| serve(&sealed, s).is_ok()).count(), 2 * 3 * 2 * 3);
         assert!(Session::all().filter(|s| serve(&sealed, s).is_ok()).all(|s| s.release == Release::Sealed));
         let deferred = Session::all().find(|s| serve(&joint, s).is_ok()).unwrap();
         assert_eq!(serve(&sealed, &deferred), Err(Refusal::Sol(Rule::AnswerRelease)));
@@ -721,23 +742,26 @@ mod tests {
         assert_eq!(request(&Request { mode: Mode::Pool, engines: Engines::AuthenticatedOnly, ..sealed }), Err(Rule::PoolSealed));
         // Authenticated-only: half of them, none asymmetric.
         let auth = Request { engines: Engines::AuthenticatedOnly, ..joint };
-        assert_eq!(Session::all().filter(|s| serve(&auth, s).is_ok()).count(), 3 * 2 * (3 * 2));
-        // A pool request: the sessions of a self-proving one, under either suite the program opens
-        // (the check reads both, `table::Rule::CheckProfile`), checked or not; never AES-256-GCM.
+        assert_eq!(Session::all().filter(|s| serve(&auth, s).is_ok()).count(), 3 * 2 * 3);
+        // A pool request: the sessions of a self-proving one, under the suite it declares, either
+        // one the program opens (the check reads both, `table::Rule::CheckProfile`), checked or
+        // not; a request declaring AES-256-GCM is refused at creation.
         let pool = Request { mode: Mode::Pool, ..auth };
         for check in Check::ALL {
-            let (pool, auth) = (Request { check: *check, ..pool }, Request { check: *check, ..auth });
-            let served: Vec<Session> = Session::all().filter(|s| serve(&pool, s).is_ok()).collect();
-            assert_eq!(served, Session::all().filter(|s| serve(&auth, s).is_ok()).collect::<Vec<_>>(), "{check:?}");
             for suite in [Suite::ChaCha20Poly1305Sha256, Suite::Aes128GcmSha256] {
-                assert!(served.iter().any(|s| s.suite == suite && s.check == *check), "a pool request checked {check:?} under {suite:?}");
+                let (pool, auth) = (Request { check: *check, suite, ..pool }, Request { check: *check, suite, ..auth });
+                let served: Vec<Session> = Session::all().filter(|s| serve(&pool, s).is_ok()).collect();
+                assert_eq!(served, Session::all().filter(|s| serve(&auth, s).is_ok()).collect::<Vec<_>>(), "{check:?} {suite:?}");
+                assert!(served.iter().any(|s| s.check == *check), "a pool request checked {check:?} under {suite:?}");
+                assert!(served.iter().all(|s| s.suite == suite), "only the declared suite");
             }
-            assert!(served.iter().all(|s| s.suite != Suite::Aes256GcmSha384));
         }
-        let aes = Session::all().find(|s| s.suite == Suite::Aes128GcmSha256 && s.check == Check::TagsAndClose && serve(&pool, s).is_ok()).unwrap();
-        assert_eq!(serve(&Request { check: Check::TagsAndClose, ..pool }, &aes), Ok(()));
-        assert_eq!(serve(&pool, &Session { suite: Suite::Aes256GcmSha384, ..aes }), Err(Refusal::Notary(table::Rule::CheckProfile)));
-        assert_eq!(serve(&pool, &Session { suite: Suite::Aes256GcmSha384, check: Check::Off, ..aes }), Err(Refusal::Sol(Rule::ChainSuite)));
+        let pool_aes = Request { check: Check::TagsAndClose, suite: Suite::Aes128GcmSha256, ..pool };
+        let aes = Session::all().find(|s| serve(&pool_aes, s).is_ok()).unwrap();
+        assert_eq!(aes.suite, Suite::Aes128GcmSha256);
+        assert_eq!(serve(&pool_aes, &Session { suite: Suite::ChaCha20Poly1305Sha256, ..aes }), Err(Refusal::Sol(Rule::DeclaredSuite)), "a session under the other suite");
+        assert_eq!(serve(&Request { suite: Suite::ChaCha20Poly1305Sha256, ..pool_aes }, &aes), Err(Refusal::Sol(Rule::DeclaredSuite)));
+        assert_eq!(request(&Request { suite: Suite::Aes256GcmSha384, ..pool_aes }), Err(Rule::ChainSuite), "the program opens no AES-256-GCM");
         assert!(Session::all().filter(|s| serve(&auth, s).is_ok()).all(|s| s.engine == Engine::Authenticated));
         // Every request is sent jointly: the notary's prover-held tail serves none.
         assert!(Combination::supported().all(|c| c.session.split == Split::Joint));
@@ -767,8 +791,14 @@ mod tests {
     /// supported combination has.
     #[test]
     fn servable_by_follows_the_table() {
-        let joint =
-            Request { mode: Mode::SelfProving, check: Check::Tags, prover_pay: ProverPay::OnAnswer, engines: Engines::Any, answer: Answer::Public };
+        let joint = Request {
+            mode: Mode::SelfProving,
+            check: Check::Tags,
+            prover_pay: ProverPay::OnAnswer,
+            engines: Engines::Any,
+            answer: Answer::Public,
+            suite: Suite::ChaCha20Poly1305Sha256,
+        };
         assert!(servable_by(&joint, Engine::Asymmetric, SeatKind::Browser));
         assert!(servable_by(&joint, Engine::Authenticated, SeatKind::Daemon));
         assert!(!servable_by(&joint, Engine::Resumption, SeatKind::Daemon));
@@ -810,9 +840,11 @@ mod tests {
         assert_eq!((Engines::Any as u8, Engines::AuthenticatedOnly as u8), (rq::ENGINES_ANY, rq::ENGINES_AUTHENTICATED_ONLY));
         assert_eq!((Suite::Aes128GcmSha256 as u8, Suite::ChaCha20Poly1305Sha256 as u8), (rq::SUITE_AES_128_GCM, rq::SUITE_CHACHA20_POLY1305));
         assert_eq!((Answer::Public as u8, Answer::Sealed as u8), (rq::ANSWER_PUBLIC, rq::ANSWER_SEALED));
-        assert_eq!(Request::of(0, 2, 0, 0, 0), None, "close without tags");
-        assert_eq!(Request::of(0, 0, 0, 2, 0), None, "an engines byte with no meaning");
-        assert_eq!(Request::of(1, 0, 0, 0, 2), None, "an answer byte with no meaning");
+        assert_eq!(Request::of(0, 2, 0, 0, 0, rq::SUITE_CHACHA20_POLY1305), None, "close without tags");
+        assert_eq!(Request::of(0, 0, 0, 2, 0, rq::SUITE_CHACHA20_POLY1305), None, "an engines byte with no meaning");
+        assert_eq!(Request::of(1, 0, 0, 0, 2, rq::SUITE_CHACHA20_POLY1305), None, "an answer byte with no meaning");
+        assert_eq!(Request::of(1, 0, 0, 0, 0, 0), None, "no suite declared");
+        assert!(Request::of(1, 0, 0, 0, 0, rq::SUITE_AES_128_GCM).is_some());
         assert_eq!((Engines::default_for(Mode::Pool), Engines::default_for(Mode::SelfProving)), (Engines::AuthenticatedOnly, Engines::Any));
     }
 }

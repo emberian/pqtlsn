@@ -49,7 +49,7 @@ genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 commitment = "finalized"
 mint = "XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump"
 builder = "J2pW9PQdkJTy2PTzdFUnYFHgbT8btCaY7ZqYHpMFJF5G"
-programs = { base = "" }
+programs = { base = "8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP" }
 priority_fee = 10000
 acknowledge_mainnet = true
 
