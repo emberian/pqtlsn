@@ -812,19 +812,36 @@ pub mod request {
     /// gets. A caller asks for it by declaring it; no client of ours declares none.
     pub const LARGEST_RECORDS: u16 = 256;
 
+    /// The response records a request declares for each of its requests when its client measured
+    /// nothing of its server ([`default_limits`]): every record of an answer of
+    /// [`DEFAULT_RESPONSE_BYTES`] from the server measured to cut its answers finest, with its
+    /// `close_notify` the record that crosses the limit (which `Commit` takes). crates.io (via
+    /// its CDN, 2026-12-12) frames its answers in records of at most 1,400 bytes: a ticket of 223, the
+    /// head in one of about 1,023, then the body; an answer of 8,192 bytes is the ticket, the head,
+    /// five body records and `close_notify` (24), seven records and the one that crosses
+    /// (pqtlsn-research `batch-measure-2026-12-12/crates-io.log`: 22 answers in 68 records). The
+    /// other hosts measured answer in fewer: api.weather.gov, data.sec.gov and www.wikipedia.org
+    /// two tickets, the answer in one record and `close_notify` (an observation: 4 records, 5,738
+    /// bytes), api.coingecko.com, api.kraken.com and api.anthropic.com a ticket, the answer,
+    /// the chunked body's end and `close_notify` (pqtlsn-research `reach-studies-2026-12-12/tickets`).
+    pub const DEFAULT_RESPONSE_RECORDS: u16 = 7;
+    /// The response bytes (records as a buffer holds them) a request declares for each of its
+    /// requests when its client measured nothing of its server ([`default_limits`]): 8 KiB, the
+    /// owner's choice (2026-12-12), which an api.weather.gov observation (5,738 bytes) fits.
+    pub const DEFAULT_RESPONSE_BYTES: u32 = 8 * 1024;
+
     /// The response limits `(records, bytes)` a request of `n_requests` requests declares when its
     /// client measured nothing of its server (a client that probed declares from what the server
-    /// sent): [`pqtlsn_wire::records::EXPECTED_RESPONSE`] for each request, three records and
-    /// 5 KiB, within the largest. The limits the session fee covers for one request
-    /// ([`crate::fees::ALLOWANCE_RECORDS`], [`crate::fees::ALLOWANCE_KIB`]), and those a seat books
-    /// no record for past its preprocessing but the one that would cross them
-    /// (`pqtlsn_mpc::daemon::session_memory`).
+    /// sent): [`DEFAULT_RESPONSE_RECORDS`] and [`DEFAULT_RESPONSE_BYTES`] for each request, within
+    /// the largest. The limits the session fee covers for one request
+    /// ([`crate::fees::ALLOWANCE_RECORDS`], [`crate::fees::ALLOWANCE_KIB`]); a seat books the check's
+    /// material for each record past the expected response
+    /// ([`pqtlsn_wire::records::EXPECTED_RESPONSE`], `pqtlsn_mpc::daemon::session_memory`).
     #[must_use]
     pub const fn default_limits(n_requests: u8) -> (u16, u32) {
-        use pqtlsn_wire::records::{EXPECTED_RESPONSE, EXPECTED_RESPONSE_BYTES};
         let n = if n_requests == 0 { 1 } else { n_requests as usize };
-        let records = n * EXPECTED_RESPONSE.len();
-        let bytes = n * EXPECTED_RESPONSE_BYTES.div_ceil(1024) * 1024;
+        let records = n * DEFAULT_RESPONSE_RECORDS as usize;
+        let bytes = n * DEFAULT_RESPONSE_BYTES as usize;
         (
             if records > LARGEST_RECORDS as usize { LARGEST_RECORDS } else { records as u16 },
             if bytes > MAX_BUFFER as usize { MAX_BUFFER } else { bytes as u32 },

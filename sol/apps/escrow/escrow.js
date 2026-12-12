@@ -8,7 +8,7 @@
 
 import { $, h, kv, table, yes, addr, short, tokens, units, when, trust, statusLine, busy } from "../lib/ui.js";
 import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, loadSlotTime, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink, proverLink, isProverLink, linkFragment } from "../lib/chain.js";
-import { EscrowIx, paymentLen, decodePayment, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, bridgeRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, deadlineSlots, defaultFees, settleIx, reopenIx, closeSettledIxs, liveSeatOwner, seatAt, releasedRow, meets, CONDITIONS, CONDITION_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
+import { EscrowIx, paymentLen, decodePayment, encodeQuery, getTemplate, parseUrl, readQuery, segWords, nativeQuery, acceptRefusal, bridgeRefusal, topicId, poolRequestIx, poolRequestTxs, closeTemplateIx, DEADLINE_SLOTS, defaultFees, settleIx, reopenIx, closeSettledIxs, liveSeatOwner, seatAt, releasedRow, meets, CONDITIONS, CONDITION_WORDS, ROW_WORDS, TYPES, decimalOk } from "../lib/escrow.js";
 import { Layouts, uint, isAddress, b58encode, b58decode, b64decode, hex, unhex, eq, ascii, utf8 } from "../explorer/codec.js";
 import { SendError, pending, signatureFate, refusals, pda, ata, createAtaIx, transferIx, balance, rentFor, fitsLegacy, slot as slotNow, TOKEN_2022 } from "../solana.js";
 import { sentryOf } from "../explorer/sentry.js";
@@ -119,15 +119,6 @@ function lastObservation() {
   if (d.getTime() > t.getTime()) d.setUTCDate(d.getUTCDate() - 1);
   return d.toISOString().slice(0, 16);
 }
-
-/** The response limits a pool request declares: the default (layouts.json's, which the session
- *  floor covers), or 8 KiB for a larger response (api.weather.gov's observation: about 4.5 KB of
- *  body and its headers, over the default 5 KiB). */
-const LIMITS = {
-  default: { records: null, bytes: null, words: "the default (the expected response)" },
-  large: { records: 6, bytes: 8192, words: "8 KiB, 6 records (an api.weather.gov observation)" },
-};
-const limitsFor = (host) => (host === "api.weather.gov" ? "large" : "default");
 
 const PRESETS = {
   weather: {
@@ -509,14 +500,6 @@ function seatPicker(b) {
   return { seatSel: other ? h("span", {}, seatSel, " ", other) : seatSel, seatOf };
 }
 
-/** The response limit a pool request declares: by default the one this page knows the payment's
- *  server needs (`limitsFor`). */
-function limitPicker(b) {
-  const sel = h("select", {}, Object.entries(LIMITS).map(([k, v]) => h("option", { value: k }, v.words)));
-  sel.value = limitsFor(b.name);
-  return sel;
-}
-
 /** The ways to a reading: a pool request served by a pool prover with a public address through a
  *  seat in a browser tab (the tab dials the prover; nothing in the middle), the project's devnet
  *  prover through its own seat, or your own prover over `pqtlsn-sol prover bridge`. Each follows the
@@ -536,7 +519,7 @@ function provePanel(payment, b, url, ready) {
   const devAccepted = !b.provers.length || b.provers.includes(svc.prover);
   if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card" }, h("b", {}, "On devnet: ask the project's prover"),
     h("p", { class: "notice" }, `A pool request listing the devnet prover daemon (${short(svc.prover)}) first${b.provers.length > 1 ? ", the payment's other listed provers after it" : b.provers.length ? "" : ", alone (the payment takes neutral readings from any prover)"}, and the project's seat (${short(svc.seat)}). Both run on one machine of this project's author, so this reading is exactly as trustworthy as that machine: its operator could forge it alone. That is fine for trying the escrow on devnet; on a payment that matters, the seat is the payer's own or a neutral one neither party runs. It costs you only transaction fees and the request's rent, which this page returns by closing the request once the payment has its reading: the daemon and the seat charge nothing on devnet.`),
-    poolSeat && devAccepted ? h("button", { onclick: guard(() => poolProve(payment, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, limits: LIMITS[limitsFor(b.name)], devnet: true })), disabled: !ready }, "Ask the devnet prover")
+    poolSeat && devAccepted ? h("button", { onclick: guard(() => poolProve(payment, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, devnet: true })), disabled: !ready }, "Ask the devnet prover")
       : h("p", { class: "dim" }, poolSeat ? `Not for this payment: its neutral readings count only from the provers it lists (${b.provers.map(short).join(", ")}), and the devnet prover is not one.` : `Not for this payment: it needs the project's seat among its neutral seats and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
   // (c) Your own prover through the bridge, for the queries it asks.
   const why = bridgeRefusal(L, b);
@@ -583,10 +566,9 @@ function tabPoolCard(payment, b, checkUrl, ready) {
   const svc = C.services;
   const dev = !C.custom && C.name === "devnet" ? proverLink(svc.proverDirect) : null;
   const { seatSel, seatOf } = seatPicker(b);
-  const limitSel = limitPicker(b);
   const proverIn = h("input", { class: "wide", value: dev ? svc.prover : "", spellcheck: "false", placeholder: "the pool prover's Solana address" });
   const regIn = h("input", { class: "wide", value: dev || "", spellcheck: "false", placeholder: "its registration (hex), or direct=…&wss=…, as pqtlsn-sol prover registration prints it" });
-  // Blank: the fees a stock prover and seat take for this request (its template, checked, the largest response limits), as the CLI offers them.
+  // Blank: the fees a stock prover and seat take for this request (its template, checked, the default response limits), as the CLI offers them.
   const feeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" }), seatFeeIn = h("input", { value: "", spellcheck: "false", placeholder: "stock" });
   const give = h("pre", {});
   const terms = () => {
@@ -594,19 +576,19 @@ function tabPoolCard(payment, b, checkUrl, ready) {
     if (!isAddress(prover)) throw new Error("the pool prover: its Solana address");
     if (!isProverLink(link)) throw new Error("the pool prover's registration: hex, or direct=…&wss=…, as pqtlsn-sol prover registration prints it");
     const fee = (i) => (i.value.trim() ? units(i.value) : null);
-    return { seat: seatOf(), prover, link, proverFee: fee(feeIn), seatFee: fee(seatFeeIn), limits: LIMITS[limitSel.value] };
+    return { seat: seatOf(), prover, link, proverFee: fee(feeIn), seatFee: fee(seatFeeIn) };
   };
   const showGive = () => { try { const t = terms(); give.textContent = `${t.link}\n\n${seatPageLink(t.link)}`; } catch (e) { give.textContent = e.message; } };
   for (const i of [proverIn, regIn]) i.oninput = showGive;
   showGive();
   return h("div", { class: "card" }, h("b", {}, "A seat in a browser tab, served by a pool prover"),
     h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover daemon on bb2, its registration built into this page)" : ""}: the seat's tab dials the prover, which runs the session, commits the reading and is paid the prover fee. Nothing runs in the middle, and you need no prover of your own. Name the payer's own seat when it serves (one reading through it releases the payment), or a neutral one: when the payer's seat is silent, or the terms name none, q neutral readings release it all the same${b.images.length ? ", and any attested seat running an image the terms list counts as a neutral seat (name its address)" : ""}. The prover cannot forge a reading the seat helped open; the seat is what you trust. The request lists that prover first, alone able to commit for ${L.request_consts.PROVER_WINDOW_SLOTS} slots; then the payment's other listed provers, the ones whose neutral readings it takes, may (a payment listing none gets your prover alone, the request its to the deadline).`),
-    h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "prover fee (DREGG) ", feeIn), h("label", {}, "seat fee (DREGG) ", seatFeeIn), h("label", {}, "response limit ", limitSel)),
+    h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "prover fee (DREGG) ", feeIn), h("label", {}, "seat fee (DREGG) ", seatFeeIn)),
     h("div", { class: "row" }, h("label", {}, "pool prover ", proverIn)), h("div", { class: "row" }, h("label", {}, "its registration ", regIn)),
     h("p", {}, "Give the seat's holder this registration, to paste into their seat tab (the page that made the seat, which holds its keys) and press Serve; that tab then serves whenever an open request lists the seat. Before the seat exists, the link below opens the seat page with it filled in:"), give,
     h("button", { onclick: guard(() => {
-      const t = terms(), url = checkUrl(), stock = defaultFees(L, getTemplate(url).encoded.length, true, { queries: b.query.length / L.request_consts.QUERY_SIZE, maxRecords: t.limits.records, maxBytes: t.limits.bytes });
-      return poolProve(payment, b, url, { seat: t.seat, prover: t.prover, proverFee: t.proverFee ?? stock.prover, seatFee: t.seatFee ?? stock.seat, limits: t.limits, tab: t });
+      const t = terms(), url = checkUrl(), stock = defaultFees(L, getTemplate(url).encoded.length, true);
+      return poolProve(payment, b, url, { seat: t.seat, prover: t.prover, proverFee: t.proverFee ?? stock.prover, seatFee: t.seatFee ?? stock.seat, tab: t });
     }), disabled: !ready }, "Ask the pool prover through this seat"));
 }
 
@@ -630,7 +612,8 @@ function proversWords(list, slot) {
 
 /** A pool request for the payment's question naming the one seat `o.seat` and the provers
  *  `requestProvers` lists, `o.prover` first, with fees `o.proverFee` and `o.seatFee` (DREGG base
- *  units) and the response limits `o.limits` (`LIMITS`); `o.tab` (the prover's registration) when
+ *  units), declaring the default response limits (layouts.json's: an api.weather.gov observation
+ *  fits them); `o.tab` (the prover's registration) when
  *  the seat is a tab that dials that prover. */
 async function poolProve(payment, b, url, o) {
   const svc = C.services, key = flowKey(payment);
@@ -649,8 +632,7 @@ async function poolProve(payment, b, url, o) {
   // and its builders' share, 0 here).
   const sol = { L, pda, program: C.programs.sol, mint: b58decode(C.mint), builderToken };
   const { ix, request } = await poolRequestIx(sol, signer.publicKey, reqTok, [b58decode(o.seat)],
-    { nonce: slot, proverFee: o.proverFee, seatFee: o.seatFee, deadlineSlot: slot + deadlineSlots(L, o.limits.bytes), check: L.check.TAGS, provers, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query,
-      maxRecords: o.limits.records, maxBytes: o.limits.bytes });
+    { nonce: slot, proverFee: o.proverFee, seatFee: o.seatFee, deadlineSlot: slot + DEADLINE_SLOTS, check: L.check.TAGS, provers, spki, name: b.name, templateBytes: tpl.encoded, url, query: b.query });
   const bps = BigInt(L.request_consts.BUILDER_BPS), fees = o.proverFee + o.seatFee + (o.proverFee * bps) / 10000n + (o.seatFee * bps) / 10000n;
   const r = b58encode(request);
   // The template goes on-chain first, in the requester's template buffer, which CreateRequest

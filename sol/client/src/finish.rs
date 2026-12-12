@@ -226,7 +226,15 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
 /// [`crate::open_budget`], or `open_budget_after_release` beside a release) or from what the last
 /// `Open` of the request learned (`memory`), capped by the rest of the response ([`work_left`]).
 /// At most [`opening::MAX_SIMULATIONS`] simulations; a refusal for another reason is returned.
-pub fn pick_open(ctx: &Ctx, payer: &Keypair, d: &[u8], records: &[u8], model: u32, memory: Option<u64>, make: &dyn Fn(u32) -> Vec<Instruction>) -> Res<opening::Picked> {
+pub fn pick_open(
+    ctx: &Ctx,
+    payer: &Keypair,
+    d: &[u8],
+    records: &[u8],
+    model: u32,
+    memory: Option<u64>,
+    make: &dyn Fn(u32) -> Vec<Instruction>,
+) -> Res<opening::Picked> {
     let cap = work_left(d, records).unwrap_or(u32::MAX);
     opening::pick(model, cap, memory, |b| ctx.chain.simulate_units(&make(b), &[payer]).unwrap_or_else(opening::Sim::Refused))
 }
@@ -332,7 +340,9 @@ impl ResultsAccount {
 pub fn results(ctx: &Ctx, req: &Address, d: &[u8]) -> Res<ResultsAccount> {
     let ix = ctx.ix()?;
     match ix.results_of(req, d) {
-        Some(at) => Ok(ResultsAccount { address: at, data: ctx.chain.account(&at)?.filter(|a| a.owner == ctx.base()).map(|a| a.data).unwrap_or_default() }),
+        Some(at) => {
+            Ok(ResultsAccount { address: at, data: ctx.chain.account(&at)?.filter(|a| a.owner == ctx.base()).map(|a| a.data).unwrap_or_default() })
+        }
         None => Ok(ResultsAccount::default()),
     }
 }

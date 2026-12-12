@@ -130,13 +130,21 @@ fn sentry_tables() -> Vec<(String, String)> {
             ("date", "u64 (the server's Date, unix s)", reading(&|r| r.date = u64::MAX)),
             ("slot", "u64 (the request concluded)", reading(&|r| r.slot = u64::MAX)),
             ("yanked", "u8 (bool)", reading(&|r| r.yanked = true)),
-            ("attested", "u8 (1: the seat was attested; the fields below are the appraisal its answer was committed under)", reading(&|r| r.appraisal = None)),
+            (
+                "attested",
+                "u8 (1: the seat was attested; the fields below are the appraisal its answer was committed under)",
+                reading(&|r| r.appraisal = None),
+            ),
             ("status", "u8 (Intel TCB status: 0 UpToDate, 1 SWHardeningNeeded)", ap(&|a| a.status = 0xff)),
             ("tcb_eval", "u32 (Intel TCB evaluation number)", ap(&|a| a.tcb_eval = u32::MAX)),
             ("tcb_date", "i64 (TCB date, unix s)", ap(&|a| a.tcb_date = -1)),
             ("image", "32 (`binding::image`: what the seat image's build fixes)", ap(&|a| a.image = x)),
             ("platform", "32 (`binding::platform`: the firmware, VM configuration and host TD settings it booted on)", ap(&|a| a.platform = x)),
-            ("ppid_hash", "32 (the attested seat's machine: SHA-256 of its PPID, what it counts as where it was accepted by its image)", ap(&|a| a.ppid_hash = x)),
+            (
+                "ppid_hash",
+                "32 (the attested seat's machine: SHA-256 of its PPID, what it counts as where it was accepted by its image)",
+                ap(&|a| a.ppid_hash = x),
+            ),
         ],
         &[("status", "pad")],
     );

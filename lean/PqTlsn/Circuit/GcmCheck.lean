@@ -1,5 +1,6 @@
 import PqTlsn.Circuit.Prog
 import PqTlsn.Circuit.Gf128
+import PqTlsn.Circuit.Gf128Pub
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.RespCheck
 import PqTlsn.Spec.Gcm
@@ -250,6 +251,8 @@ theorem gcm_tail_eval (x : Nat → Bool) :
 def expandC : Circuit := PqTlsn.Circuit.Aes.expandCircuit 4 10
 def cipherC : Circuit := PqTlsn.Circuit.Aes.cipherCircuit 10
 def mulC : Circuit := PqTlsn.Circuit.Gf128.mulCircuit
+/-- The product of a public block with a power of `H` (`gf128_mul_pub`). -/
+def mulPubC : Circuit := PqTlsn.Circuit.Gf128Pub.mulPubCircuit
 
 /-- `H^1 .. H^n` from `h` (coefficients): an even power the square of its half, an odd one the
 previous power times `h`. -/
@@ -289,7 +292,7 @@ slot `j` the forms `slot j` (byte order). -/
 def innerP (K g : Nat) (pw slot : Nat → List Lin) : Nat → List Lin → PB (List Lin)
   | 0, acc => pure acc
   | r + 1, acc => do
-    let t ← callP "gf128_mul" mulC (coeffs (slot (K * g + r + 1)) ++ pw (r + 1))
+    let t ← callP "gf128_mul_pub" mulPubC (coeffs (slot (K * g + r + 1)) ++ pw (r + 1))
     innerP K g pw slot r (xorL acc t)
 
 def zero128 : List Lin := List.replicate 128 (Lin.const false)
@@ -438,19 +441,45 @@ theorem wires_getD_ge (base m i : Nat) (hi : m ≤ i) : (wires base m).getD i (L
 /-- Forms `a` denote the 128 coefficients of `A`. -/
 def DenC (w : Nat → Bool) (a : List Lin) (A : Nat) : Prop := ∀ c, c < 128 → (a.getD c (Lin.const false)).val w = A.testBit c
 
-/-- One `gf128_mul` call on forms denoting `A` and `B` gives `A • B`. -/
-theorem mulCall (a b : List Lin) (A B : Nat) (hA : A < 2 ^ 128) (hB : B < 2 ^ 128) :
-    PSound (callP "gf128_mul" mulC (a ++ b)) fun w outs => a.length = 128 → DenC w a A → DenC w b B →
+/-- One call of a `GF(2^128)` multiplier on forms denoting `A` and `B` gives `A • B`. -/
+theorem mulCallWith (name : String) (C : Circuit) (hci : C.inputs = 256) (hco : C.outputs.length = 128)
+    (heval : ∀ a b, a < 2 ^ 128 → b < 2 ^ 128 → ∀ i, i < 128 →
+      (C.outputs.getD i (Lin.const false)).val (C.eval (PqTlsn.Circuit.Gf128.mulInput a b)) = (gmul a b).testBit i)
+    (a b : List Lin) (A B : Nat) (hA : A < 2 ^ 128) (hB : B < 2 ^ 128) :
+    PSound (callP name C (a ++ b)) fun w outs => a.length = 128 → DenC w a A → DenC w b B →
       outs.length = 128 ∧ DenC w outs (gmul A B) := by
-  refine (callP_spec _ _ _).mono fun w outs h ha hda hdb => ⟨h.1.trans mulC_outputs, fun c hc => ?_⟩
+  refine (callP_spec _ _ _).mono fun w outs h ha hda hdb => ⟨h.1.trans hco, fun c hc => ?_⟩
   rw [h.2 (PqTlsn.Circuit.Gf128.mulInput A B) (fun i hi => ?_) c]
-  · exact PqTlsn.Circuit.Gf128.gf128_circuit_eval A B hA hB c hc
-  · rw [mulC_inputs] at hi
+  · exact heval A B hA hB c hc
+  · rw [hci] at hi
     simp only [PqTlsn.Circuit.Gf128.mulInput]
     by_cases h1 : i < 128
     · simp only [h1, ite_true]; rw [getD_app_left _ _ _ _ (by omega), hda i h1]
     · simp only [h1, ite_false]; rw [show i = a.length + (i - 128) by omega, getD_app_right, hdb _ (by omega)]
       simp [ha]
+
+set_option maxRecDepth 100000 in
+theorem mulPubC_outputs : mulPubC.outputs.length = 128 := by decide +kernel
+
+/-- One `gf128_mul` call. -/
+theorem mulCall (a b : List Lin) (A B : Nat) (hA : A < 2 ^ 128) (hB : B < 2 ^ 128) :
+    PSound (callP "gf128_mul" mulC (a ++ b)) fun w outs => a.length = 128 → DenC w a A → DenC w b B →
+      outs.length = 128 ∧ DenC w outs (gmul A B) :=
+  mulCallWith _ mulC rfl mulC_outputs PqTlsn.Circuit.Gf128.gf128_circuit_eval a b A B hA hB
+
+/-- One `gf128_mul_pub` call. -/
+theorem mulPubCall (a b : List Lin) (A B : Nat) (hA : A < 2 ^ 128) (hB : B < 2 ^ 128) :
+    PSound (callP "gf128_mul_pub" mulPubC (a ++ b)) fun w outs => a.length = 128 → DenC w a A → DenC w b B →
+      outs.length = 128 ∧ DenC w outs (gmul A B) :=
+  mulCallWith _ mulPubC rfl mulPubC_outputs PqTlsn.Circuit.Gf128Pub.gf128pub_circuit_eval a b A B hA hB
+
+end PqTlsn.Circuit.GcmCheck
+
+namespace PqTlsn.Circuit.GcmCheck
+
+open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Spec.Gf128
+
+set_option linter.deprecated false
 
 /-! ## `gcm_key_k{K}` -/
 
@@ -762,7 +791,7 @@ theorem innerP_sound (K G g H : Nat) (c : Nat → Nat) (pw slot : Nat → List L
     unfold innerP
     have hs : K * g + r + 1 ≤ K * G := by
       have := Nat.mul_le_mul_left K (show g + 1 ≤ G by omega); rw [Nat.mul_add, Nat.mul_one] at this; omega
-    refine PSound.bind (mulCall _ _ (c (K * g + r + 1)) (gpow H (r + 1)) (hc _) (gpow_lt H _ hH)) fun t => ?_
+    refine PSound.bind (mulPubCall _ _ (c (K * g + r + 1)) (gpow H (r + 1)) (hc _) (gpow_lt H _ hH)) fun t => ?_
     refine (innerP_sound K G g H c pw slot hH hc hg r (by omega) (xorL acc t) (A ^^^ gmul (c (K * g + r + 1)) (gpow H (r + 1)))
       (Nat.xor_lt_two_pow hA (gmul_lt _ _ (gpow_lt H _ hH)))).mono fun w o h ht hins hl hd => ?_
     obtain ⟨htl, htd⟩ := ht (coeffs_length _) (hins.1 _ (by omega) hs) (hins.2 _ (by omega) hn)

@@ -461,6 +461,13 @@ pub enum Artifact {
     /// Theorem `PqTlsn.Circuit.Gf128.gf128_circuit_eval` (Karatsuba to single bits). 2,187 AND,
     /// none when one operand is public.
     Gf128Mul,
+    /// As [`Artifact::Gf128Mul`], shaped for a public first operand `a` (Horner in `a`'s bits:
+    /// 16,384 AND rows that all fold when `a` is public, leaving about 8.6k XOR gates against
+    /// about 21k for [`Artifact::Gf128Mul`] replayed with a public operand). The response check's
+    /// and the request tag's GHASH multiply every public block by a power of `H` with it. Theorem
+    /// `PqTlsn.Circuit.Gf128Pub.gf128pub_circuit_eval`. Called by the `gcm_record_*` and
+    /// `gcm_tag_*` programs.
+    Gf128MulPub,
     /// The tail of the response check's AES-128-GCM record verdict (`crate::respcheck`): inputs
     /// the GHASH value `s` (coefficients) at 0, `E_K(J0)` at 128, the received tag at 256, the
     /// keystream block of the last ciphertext block at 384, that block zero-padded at 512 (these
@@ -473,7 +480,7 @@ pub enum Artifact {
 }
 
 impl Artifact {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Sha256Compress,
         Self::Sha512Compress,
         Self::KeccakF1600,
@@ -503,6 +510,7 @@ impl Artifact {
         Self::Aes128Cipher,
         Self::Aes256Cipher,
         Self::Gf128Mul,
+        Self::Gf128MulPub,
         Self::GcmTail,
     ];
 
@@ -551,6 +559,7 @@ impl Artifact {
             Self::Aes128Cipher => "aes128_cipher",
             Self::Aes256Cipher => "aes256_cipher",
             Self::Gf128Mul => "gf128_mul",
+            Self::Gf128MulPub => "gf128_mul_pub",
             Self::GcmTail => "gcm_tail",
         }
     }
@@ -588,6 +597,7 @@ impl Artifact {
             Self::Aes128Cipher => include_str!("../artifacts/aes128_cipher.xorand"),
             Self::Aes256Cipher => include_str!("../artifacts/aes256_cipher.xorand"),
             Self::Gf128Mul => include_str!("../artifacts/gf128_mul.xorand"),
+            Self::Gf128MulPub => include_str!("../artifacts/gf128_mul_pub.xorand"),
             Self::GcmTail => include_str!("../artifacts/gcm_tail.xorand"),
         }
     }

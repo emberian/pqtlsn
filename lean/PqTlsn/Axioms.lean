@@ -6,6 +6,7 @@ import PqTlsn.Circuit.Arith
 import PqTlsn.Circuit.ChaCha20
 import PqTlsn.Circuit.Decode
 import PqTlsn.Circuit.Gf128
+import PqTlsn.Circuit.Gf128Pub
 import PqTlsn.Circuit.GcmCheck
 import PqTlsn.Circuit.Handshake
 import PqTlsn.Circuit.Hybrid
@@ -47,6 +48,7 @@ checked by `ci/lean_axioms.py`, which also requires every theorem the emitter na
 #print axioms PqTlsn.Circuit.GcmCheck.gcm_tag_is_sp800_38d
 #print axioms PqTlsn.Circuit.GcmCheck.gcm_tail_eval
 #print axioms PqTlsn.Circuit.Gf128.gf128_circuit_eval
+#print axioms PqTlsn.Circuit.Gf128Pub.gf128pub_circuit_eval
 #print axioms PqTlsn.Circuit.Handshake.handshake_eval
 #print axioms PqTlsn.Circuit.Hybrid.hybrid_eval
 #print axioms PqTlsn.Circuit.Hybrid384.hybrid384_eval

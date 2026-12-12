@@ -386,13 +386,13 @@ test("a reading meets the condition as pqtlsn_escrow::meets reads it, and readin
 
 test("the escrow page's default fees are the Rust client's, by the stock floors", () => {
   assert.ok(F.pool.default_fees.length > 0);
-  for (const [n, checked, seat, prover, requests, maxRecords, maxBytes, queries] of F.pool.default_fees) {
-    assert.deepEqual(es.defaultFees(L, n, checked, { requests, maxRecords, maxBytes, queries }), { seat: BigInt(seat), prover: BigInt(prover) }, `${n} B, checked ${checked}, ${requests} requests, limits ${maxRecords} / ${maxBytes}, ${queries} queries`);
+  for (const [n, checked, seat, prover, requests, maxRecords, maxBytes] of F.pool.default_fees) {
+    assert.deepEqual(es.defaultFees(L, n, checked, { requests, maxRecords, maxBytes }), { seat: BigInt(seat), prover: BigInt(prover) }, `${n} B, checked ${checked}, ${requests} requests, limits ${maxRecords} / ${maxBytes}`);
   }
   // The page's own requests declare the default limits (layouts.json's), which the session floor
   // covers; one that declares none is priced as the largest.
   const C = L.request_consts;
-  const [n, checked, seat, prover] = F.pool.default_fees.find(([, c, , , r, rec, by, q]) => c && r === 1 && rec === C.DEFAULT_RESPONSE_RECORDS && by === C.DEFAULT_RESPONSE_BYTES && q === 1);
+  const [n, checked, seat, prover] = F.pool.default_fees.find(([, c, , , r, rec, by]) => c && r === 1 && rec === C.DEFAULT_RESPONSE_RECORDS && by === C.DEFAULT_RESPONSE_BYTES);
   assert.deepEqual(es.defaultFees(L, n, checked), { seat: BigInt(seat), prover: BigInt(prover) });
   const [, , seatNone] = F.pool.default_fees.find(([m, c, , , r, rec, by]) => m === n && c && r === 1 && rec === 0 && by === 0);
   assert.ok(BigInt(seatNone) > BigInt(seat), "the largest limits cost more than the default ones");
@@ -444,16 +444,13 @@ test("a pool request asking a payment's question is the Rust client's, at the de
   assert.equal(hex(open), hex(codec.cat(ix.data.subarray(0, at), Uint8Array.of(0), ix.data.subarray(at + 1 + 32 * X.provers.length))));
   assert.equal(b58encode(request), X.request);
   assert.equal(b58encode(escrow), X.escrow);
-  // Declared limits (the weather preset's 8 KiB): those two fields, the rest the same bytes, and the
-  // client's deadline for that limit.
-  const big = (await es.poolRequestIx(ctx, b58decode(X.requester), reqTok, seats, { ...c, maxRecords: 6, maxBytes: 8192 })).ix.data;
+  // Declared limits: those two fields, the rest the same bytes; undeclared, the default ones.
+  const big = (await es.poolRequestIx(ctx, b58decode(X.requester), reqTok, seats, { ...c, maxRecords: 12, maxBytes: 16384 })).ix.data;
   const fat = (n) => L.create_request_data.fields.find((f) => f.name === n).at;
   const [rAt, bAt] = [fat("max_response_records"), fat("max_response_bytes")];
-  assert.deepEqual([codec.uint(big, rAt, 2), codec.uint(big, bAt, 4)], [6, 8192]);
+  assert.deepEqual([codec.uint(big, rAt, 2), codec.uint(big, bAt, 4)], [12, 16384]);
+  assert.deepEqual([codec.uint(ix.data, rAt, 2), codec.uint(ix.data, bAt, 4)], [L.request_consts.DEFAULT_RESPONSE_RECORDS, L.request_consts.DEFAULT_RESPONSE_BYTES]);
   assert.equal(hex(codec.cat(big.subarray(0, rAt), big.subarray(bAt + 4))), hex(codec.cat(ix.data.subarray(0, rAt), ix.data.subarray(bAt + 4))));
-  for (const [bytes, slots] of X.deadline_slots_for) assert.equal(es.deadlineSlots(L, bytes), BigInt(slots), `the client's deadline for ${bytes} bytes`);
-  assert.equal(es.deadlineSlots(L), es.DEADLINE_SLOTS);
-  assert.throws(() => es.deadlineSlots(L, 12345), /no deadline known/);
 });
 
 // Review F2 and F10: the query a payment signs is typed (a key and an index are different segments)

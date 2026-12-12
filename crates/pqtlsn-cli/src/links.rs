@@ -137,7 +137,11 @@ impl WssFlags {
                 }
                 WssTls::Proxy { client_header: self.wss_client_header.clone() }
             }
-            _ => return Err(format!("{flag} needs --wss-cert and --wss-key (TLS ends at the listener) or --wss-behind-proxy (at a proxy on this host)")),
+            _ => {
+                return Err(format!(
+                    "{flag} needs --wss-cert and --wss-key (TLS ends at the listener) or --wss-behind-proxy (at a proxy on this host)"
+                ))
+            }
         };
         if let Some(u) = &self.wss_url {
             pqtlsn_transport::registration::wss_url(u, &[0; pqtlsn_transport::registration::TICKET_LEN]).map_err(|e| format!("--wss-url: {e}"))?;

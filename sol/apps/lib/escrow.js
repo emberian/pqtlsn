@@ -360,31 +360,19 @@ export function nativeQuery(L, q) {
  *  request::default_limits(1).1)`), which holds three attempts (a session, the commit window of a
  *  response at that limit, the release window and finality each), so a seat that stays silent
  *  costs an attempt and the request is reopened, not lost. */
-export const DEADLINE_SLOTS = 8037n;
-
-/** The client's default deadline for one request whose response limit is `maxBytes`: the default
- *  limit's (`DEADLINE_SLOTS`), or a limit a preset of this page declares (`deadline_slots(1, 8192)`:
- *  8 KiB, the weather preset's). A limit this page has no deadline for is refused, never guessed. */
-export function deadlineSlots(L, maxBytes) {
-  const known = { [L.request_consts.DEFAULT_RESPONSE_BYTES]: DEADLINE_SLOTS, 8192: 8361n };
-  const d = known[maxBytes ?? L.request_consts.DEFAULT_RESPONSE_BYTES];
-  if (d == null) throw new Error(`no deadline known for a response limit of ${maxBytes} bytes`);
-  return d;
-}
+export const DEADLINE_SLOTS = 8361n;
 
 /** The fees a pool request offers by default, as the Rust client offers them for a seat it knows
  *  no floors of (`pqtlsn_sol_client::answer::default_fees`, by the rule of `pqtlsn_sol_wire::fees`,
  *  from layouts.json's `fees`): each party's stock session floor (under the check the greater of
  *  BASE and CHECKED), its floor for each started KiB of the template, for each request after the
- *  first, under the check for each record the response limit allows beyond the allowance, for each
- *  such record opened (with the check or without), for each started KiB beyond the allowance of
- *  what the byte limit lets a prover commit (the limit and the record that crosses it,
- *  `PAST_LIMIT` bytes), and for each query after the first a KiB of what an `Open` budgets (those
- *  bytes and `RECORD_COST` for each record, the crossing one too). The page's requests are one
- *  request of the default limits and one query (layouts.json's `request_consts.DEFAULT_RESPONSE_*`,
+ *  first, under the check for each record the response limit allows beyond the allowance, and for
+ *  each started KiB beyond the allowance of what the byte limit lets a prover commit (the limit and
+ *  the record that crosses it, `PAST_LIMIT` bytes; its traffic and opening it on-chain). The page's
+ *  requests are one request of the default limits (layouts.json's `request_consts.DEFAULT_RESPONSE_*`,
  *  what a client declares when nothing measured the server), which the session floor covers; a
  *  limit of 0 is priced as the largest, as the program stores it. DREGG base units. */
-export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords, maxBytes, queries = 1 } = {}) {
+export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords, maxBytes } = {}) {
   const F = L.fees, C = L.request_consts, KIB = BigInt(F.KIB);
   const stored = (v, dflt, largest) => BigInt(v == null ? dflt : v || largest);
   const records = stored(maxRecords, C.DEFAULT_RESPONSE_RECORDS, C.LARGEST_RECORDS), bytes = stored(maxBytes, C.DEFAULT_RESPONSE_BYTES, C.MAX_BUFFER);
@@ -392,16 +380,12 @@ export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords,
   const up = (n) => (n + KIB - 1n) / KIB;
   const kib = up(BigInt(templateLen));
   const committed = bytes + BigInt(F.PAST_LIMIT);
-  const opened = over(records, BigInt(F.ALLOWANCE_RECORDS));
-  const extraRecords = checked ? opened : 0n;
+  const extraRecords = checked ? over(records, BigInt(F.ALLOWANCE_RECORDS)) : 0n;
   const extraKib = over(up(committed), BigInt(F.ALLOWANCE_KIB));
-  const q = BigInt(Math.min(Math.max(queries, 1), C.MAX_QUERIES)) - 1n;
-  const queryKib = q * up(committed + (records + 1n) * BigInt(F.RECORD_COST));
   const floor = (f) => {
     const base = BigInt(f.BASE), c = BigInt(f.CHECKED);
     return (checked && c > base ? c : base) + kib * BigInt(f.PER_KB) + BigInt(Math.max(requests - 1, 0)) * BigInt(f.PER_REQUEST)
-      + extraRecords * BigInt(f.PER_RESPONSE_RECORD) + extraKib * BigInt(f.PER_RESPONSE_KB)
-      + opened * BigInt(f.PER_OPENED_RECORD) + queryKib * BigInt(f.PER_QUERY_KB);
+      + extraRecords * BigInt(f.PER_RESPONSE_RECORD) + extraKib * BigInt(f.PER_RESPONSE_KB);
   };
   return { seat: floor(F.SEAT), prover: floor(F.PROVER) };
 }

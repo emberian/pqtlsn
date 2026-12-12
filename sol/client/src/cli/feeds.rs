@@ -764,19 +764,18 @@ impl<'a> Feeds<'a> {
             (None, false) => None,
         };
         let spki = a.spki.as_deref().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))).transpose()?;
-        let mut k =
-            FeedKeeper {
-                feeds: self,
-                topic,
-                t,
-                url,
-                seat,
-                spki,
-                sponsorships,
-                tally: a.tally.as_deref().map(|s| addr("tally", s)).transpose()?,
-                stood_for: std::collections::HashSet::new(),
-                distrusted: std::collections::HashMap::new(),
-            };
+        let mut k = FeedKeeper {
+            feeds: self,
+            topic,
+            t,
+            url,
+            seat,
+            spki,
+            sponsorships,
+            tally: a.tally.as_deref().map(|s| addr("tally", s)).transpose()?,
+            stood_for: std::collections::HashSet::new(),
+            distrusted: std::collections::HashMap::new(),
+        };
         keeper::run(&mut k, &a.keep, out)
     }
 
@@ -1046,7 +1045,11 @@ impl Keeper for FeedKeeper<'_, '_> {
             self.distrusted.retain(|_, t| t.elapsed() < DISTRUST);
             for f in &seen.overdue {
                 if self.stood_for.remove(&f.request) {
-                    out.note(format!("request {} of {} sat open past its session unanswered: its requester's requests are not stood down for for an hour", b58(&f.request), b58(&f.requester)));
+                    out.note(format!(
+                        "request {} of {} sat open past its session unanswered: its requester's requests are not stood down for for an hour",
+                        b58(&f.request),
+                        b58(&f.requester)
+                    ));
                     self.distrusted.insert(f.requester, std::time::Instant::now());
                 }
             }
@@ -1248,7 +1251,12 @@ pub fn in_flight(ctx: &Ctx, t: &Topic, me: &Address) -> Res<InFlight> {
 /// every slot this keeper could be paid from is one a flight takes first, and its session would
 /// lose the race.
 #[must_use]
-pub fn pays_uncovered(sponsorships: &[Vec<u8>], flights: &[Vec<(Address, Option<Appraisal>)>], mine: &[(Address, Option<Appraisal>)], now: i64) -> bool {
+pub fn pays_uncovered(
+    sponsorships: &[Vec<u8>],
+    flights: &[Vec<(Address, Option<Appraisal>)>],
+    mine: &[(Address, Option<Appraisal>)],
+    now: i64,
+) -> bool {
     let date = u64::try_from(now).unwrap_or(0);
     sponsorships.iter().any(|d| {
         let mut d = d.clone();
@@ -1739,7 +1747,10 @@ mod tests {
             held[at + sp::S_PAID_DATE..at + sp::S_PAID_DATE + 8].copy_from_slice(&((now - 600) as u64).to_le_bytes());
         }
         assert!(super::pays_uncovered(std::slice::from_ref(&held), &[vec![seat(2, 0xb2)], vec![seat(4, 0xb2)]], &mine, now));
-        assert!(!super::pays_uncovered(std::slice::from_ref(&held), &[vec![seat(5, 0xa1)]], &mine, now), "an identity of its machine refreshes its slot");
+        assert!(
+            !super::pays_uncovered(std::slice::from_ref(&held), &[vec![seat(5, 0xa1)]], &mine, now),
+            "an identity of its machine refreshes its slot"
+        );
         // A flight listing a seat of each holder could land in either slot: it takes neither.
         assert!(super::pays_uncovered(std::slice::from_ref(&held), &[vec![seat(2, 0xb2), seat(5, 0xa1)]], &mine, now));
         // A seat no list accepts takes nothing.

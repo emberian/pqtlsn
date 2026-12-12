@@ -397,12 +397,8 @@ impl V1Config {
 
     /// [`CU_MAX`] and [`LOADED_ACCOUNTS_LIMIT`]: a simulation's, and a size estimate's (the
     /// limit's value does not change the size).
-    pub const DEFAULT: Self = Self {
-        priority_fee: None,
-        compute_unit_limit: Some(CU_MAX),
-        loaded_accounts_data_size_limit: Some(LOADED_ACCOUNTS_LIMIT),
-        heap_size: None,
-    };
+    pub const DEFAULT: Self =
+        Self { priority_fee: None, compute_unit_limit: Some(CU_MAX), loaded_accounts_data_size_limit: Some(LOADED_ACCOUNTS_LIMIT), heap_size: None };
 }
 
 /// The v1 message of `ixs` paid by `payer`, version byte included, as signed.

@@ -19,6 +19,7 @@ import PqTlsn.Circuit.Stages384
 import PqTlsn.Circuit.Hybrid384
 import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.Gf128
+import PqTlsn.Circuit.Gf128Pub
 import PqTlsn.Circuit.Agree
 import PqTlsn.Circuit.GcmCheck
 
@@ -70,6 +71,7 @@ def artifacts : List (String × Circuit × String) :=
    ("aes128_cipher", PqTlsn.Circuit.Aes.cipherCircuit 10, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
    ("aes256_cipher", PqTlsn.Circuit.Aes.cipherCircuit 14, "PqTlsn.Circuit.Aes.cipher_circuit_eval"),
    ("gf128_mul", PqTlsn.Circuit.Gf128.mulCircuit, "PqTlsn.Circuit.Gf128.gf128_circuit_eval"),
+   ("gf128_mul_pub", PqTlsn.Circuit.Gf128Pub.mulPubCircuit, "PqTlsn.Circuit.Gf128Pub.gf128pub_circuit_eval"),
    ("gcm_tail", PqTlsn.Circuit.GcmCheck.tailCircuit, "PqTlsn.Circuit.GcmCheck.gcm_tail_eval")]
 
 /-- Programs of calls to the circuits above (`DIR/<name>.prog`, `PqTlsn.Circuit.Text.renderProg`). -/

@@ -262,7 +262,11 @@ test("watchtower: an attestation naming another seat and sentry gets no project 
       if (method !== "getProgramAccounts" || !JSON.stringify(params).includes(SUBJECT)) return result;
       for (const a of Array.isArray(result) ? result : result.value) {
         const d = Buffer.from(a.account.data[0], "base64");
-        d.set(b58decode(ATTACKER_SEAT), at("SEATS"));
+        // The accepted seats are the account's last bytes (the accept list, sol/wire/src/accept.rs): the
+        // last place the project's seat appears (each entry's counted seat comes before it).
+        const seatAt = d.lastIndexOf(Buffer.from(b58decode(DEV.seat)));
+        assert.ok(seatAt > 0, "the attestation lists the project's seat");
+        d.set(b58decode(ATTACKER_SEAT), seatAt);
         d.set(b58decode(ATTACKER), at("SENTRY"));
         a.account.data[0] = d.toString("base64");
       }
@@ -272,7 +276,10 @@ test("watchtower: an attestation naming another seat and sentry gets no project 
     await page.goto(`${base}/sol/watchtower/?seat=${ATTACKER_SEAT}&sentryAdmin=${ATTACKER_ADMIN}#program=${SUBJECT}`);
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
     const t = await text(page, `#att-${ATTESTATION}`);
-    assert.doesNotMatch(t, /the project's devnet seat/);
+    // The attestation's own seat gets no project label (the flags' readings, by the project's seat,
+    // keep theirs: those evidence accounts are not the attacker's).
+    assert.match(t, new RegExp(`Vouched for by seat ${ATTACKER_SEAT}\\. A value here`));
+    assert.doesNotMatch(t, new RegExp(`${ATTACKER_SEAT} \\(the project's`));
     assert.match(t, /✗ another sentry than the one this site knows/);
     assert.match(await badgeAlt(page), /fails: .*another sentry/);
   } finally { await browser.close(); }
@@ -867,7 +874,7 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     assert.ok(given.startsWith(reg), "the registration to paste into the seat tab");
     assert.match(given, new RegExp(`/sol/\\?chain=1#direct=${reg}$`), "the seat page of this site, the registration in its fragment");
     assert.equal(await card.locator("label", { hasText: "seat" }).first().locator("select").inputValue(), seats[0], "the payer's own seat by default");
-    assert.equal(await card.locator("label", { hasText: "response limit" }).locator("select").inputValue(), "default", "the default limits for api.example.com");
+    assert.equal(await card.locator("label", { hasText: "response limit" }).count(), 0, "no limit to pick: the default ones");
     await card.locator("button", { hasText: "Ask the pool prover through this seat" }).click();
     const T = M.L.tags;
     const deadline = Date.now() + 60000;
@@ -885,13 +892,13 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     assert.deepEqual([0, 1, 2].map((k) => M.b58encode(create.data.subarray(pAt + 1 + 32 * k, pAt + 33 + 32 * k))), [prover, listed[0], listed[2]], "the pool prover first, the payment's other listed provers after it");
     assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
     assert.equal(u64(field("seat_fee")), M.es.defaultFees(M.L, M.es.getTemplate(url).encoded.length, true).seat, "left blank: the stock seat floor for its template, checked, as the CLI offers it");
-    // One request of the default response limits (layouts.json's) and one query, which the
-    // floor's session term covers: the checked session and one started KiB of template, nothing
+    // One request of the default response limits (layouts.json's), which the floor's session
+    // term covers: the checked session and one started KiB of template, nothing
     // for the response (the formula's terms for it, each its count beyond the allowance, are
     // zero; the byte limit counted with the record that crosses it).
     const Fs = M.L.fees.SEAT, Fc = M.L.request_consts, KIB = M.L.fees.KIB;
     const beyond = (n, allowance) => BigInt(Math.max(n - allowance, 0));
-    const floor = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + beyond(Fc.DEFAULT_RESPONSE_RECORDS, M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD + Fs.PER_OPENED_RECORD)
+    const floor = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + beyond(Fc.DEFAULT_RESPONSE_RECORDS, M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD)
       + beyond(Math.ceil((Fc.DEFAULT_RESPONSE_BYTES + M.L.fees.PAST_LIMIT) / KIB), M.L.fees.ALLOWANCE_KIB) * BigInt(Fs.PER_RESPONSE_KB);
     assert.equal(u64(field("seat_fee")), floor, "the checked session, its one started KiB and the default response limits");
     assert.equal(floor, BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB), "the default limits are the allowance");

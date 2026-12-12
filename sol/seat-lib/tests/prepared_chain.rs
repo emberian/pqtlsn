@@ -356,7 +356,10 @@ fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
     // 200 records declared, as the request account says: beyond the whole budget, refused at the
     // bind, booking returned.
     chain.set_limits(ACCT, 1, 200, 64 << 10);
-    assert_eq!(refusal(bind_prover(&mut held, &binding(200, 64 << 10), policy.clone(), Some(prover.clone()), seat)), "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits");
+    assert_eq!(
+        refusal(bind_prover(&mut held, &binding(200, 64 << 10), policy.clone(), Some(prover.clone()), seat)),
+        "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits"
+    );
     drop(held);
     settle((0, 0));
     assert_eq!(chain.pending.lock().unwrap().len(), 0, "nothing endorsed");

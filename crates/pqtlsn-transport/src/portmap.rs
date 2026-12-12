@@ -290,10 +290,7 @@ fn lease(method: Method, way: Way, protocol: Protocol, internal: u16, g: Granted
     let state = Arc::new((Mutex::new(State { external: g.external, error: None, stop: false }), Condvar::new()));
     let live = on_signal::remember(way.clone(), protocol, internal, state.clone());
     let s = state.clone();
-    let thread = std::thread::Builder::new()
-        .name("pqtlsn-portmap".into())
-        .spawn(move || keep(&s, &way, protocol, internal, g))
-        .ok();
+    let thread = std::thread::Builder::new().name("pqtlsn-portmap".into()).spawn(move || keep(&s, &way, protocol, internal, g)).ok();
     Lease { method, protocol, internal, state, thread, live }
 }
 
@@ -476,7 +473,10 @@ fn remove(way: &Way, protocol: Protocol, internal: u16, external_port: u16) -> i
         Way::Pcp { server, client, nonce } => pcp_map(*server, *client, nonce, protocol, internal, external_port, Duration::ZERO).map(|_| ()),
         Way::NatPmp { server } => pmp_map(*server, protocol, internal, 0, Duration::ZERO).map(|_| ()),
         Way::Upnp { control, service, .. } => {
-            let args = format!("<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>{}</NewProtocol>", protocol.upnp());
+            let args = format!(
+                "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>{}</NewProtocol>",
+                protocol.upnp()
+            );
             soap(control, service, "DeletePortMapping", &args).map(|_| ())
         }
     }
@@ -509,7 +509,9 @@ fn exchange(server: SocketAddr, req: &[u8], mut accept: impl FnMut(&[u8]) -> Opt
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 // An ICMP port unreachable: nothing listens there.
-                Err(e) if e.kind() == ErrorKind::ConnectionRefused => return Err(err(ErrorKind::ConnectionRefused, "nothing answers on its port 5351")),
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                    return Err(err(ErrorKind::ConnectionRefused, "nothing answers on its port 5351"))
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -537,7 +539,15 @@ impl std::error::Error for SpeaksNatPmp {}
 
 /// PCP's MAP request for `internal`, suggesting `external_port`, for `lifetime` (zero: remove it):
 /// what was granted.
-fn pcp_map(server: SocketAddr, client: Ipv4Addr, nonce: &[u8; 12], protocol: Protocol, internal: u16, external_port: u16, lifetime: Duration) -> io::Result<Granted> {
+fn pcp_map(
+    server: SocketAddr,
+    client: Ipv4Addr,
+    nonce: &[u8; 12],
+    protocol: Protocol,
+    internal: u16,
+    external_port: u16,
+    lifetime: Duration,
+) -> io::Result<Granted> {
     let mut req = Vec::with_capacity(60);
     req.extend_from_slice(&[2, 1, 0, 0]);
     req.extend_from_slice(&u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX).to_be_bytes());
@@ -761,8 +771,11 @@ fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The services, in order of preference, whose `AddPortMapping` maps a port.
-const SERVICES: [&str; 3] =
-    ["urn:schemas-upnp-org:service:WANIPConnection:2", "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANPPPConnection:1"];
+const SERVICES: [&str; 3] = [
+    "urn:schemas-upnp-org:service:WANIPConnection:2",
+    "urn:schemas-upnp-org:service:WANIPConnection:1",
+    "urn:schemas-upnp-org:service:WANPPPConnection:1",
+];
 
 /// The control URL and service type of the best port-mapping service a description lists.
 fn control_url(description: &str, location: &Url) -> Option<(Url, String)> {
@@ -797,7 +810,9 @@ fn ssdp_search(ssdp: SocketAddr) -> io::Result<Url> {
             Err(e) => return Err(e),
         };
         let text = String::from_utf8_lossy(&buf[..n]);
-        let Some(location) = text.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("location")).map(|(_, v)| v.trim().to_string()))
+        let Some(location) = text
+            .lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("location")).map(|(_, v)| v.trim().to_string()))
         else {
             continue;
         };
@@ -862,16 +877,21 @@ fn map_upnp(ssdp: SocketAddr, protocol: Protocol, bind_ip: IpAddr, internal: u16
         return Err(err(ErrorKind::Other, format!("the device description: HTTP {status}")));
     }
     let desc = String::from_utf8_lossy(&desc).to_string();
-    let (control, service) = control_url(&desc, &location).ok_or_else(|| err(ErrorKind::Unsupported, "the device offers no WANIPConnection or WANPPPConnection"))?;
+    let (control, service) =
+        control_url(&desc, &location).ok_or_else(|| err(ErrorKind::Unsupported, "the device offers no WANIPConnection or WANPPPConnection"))?;
     if control.host != location.host {
         return Err(err(ErrorKind::PermissionDenied, format!("the device's control URL is on another host ({}): not followed", control.host)));
     }
     let client = client_v4(bind_ip, location.addr())?;
     let resp = soap(&control, &service, "GetExternalIPAddress", "")?;
-    let ip: Ipv4Addr =
-        tag(&resp, "NewExternalIPAddress").and_then(|a| a.parse().ok()).ok_or_else(|| err(ErrorKind::InvalidData, "no external address from the device"))?;
+    let ip: Ipv4Addr = tag(&resp, "NewExternalIPAddress")
+        .and_then(|a| a.parse().ok())
+        .ok_or_else(|| err(ErrorKind::InvalidData, "no external address from the device"))?;
     if !is_public(IpAddr::V4(ip)) {
-        return Err(err(ErrorKind::AddrNotAvailable, format!("the router's public side is {ip}, which no tab can reach (the router is behind another NAT)")));
+        return Err(err(
+            ErrorKind::AddrNotAvailable,
+            format!("the router's public side is {ip}, which no tab can reach (the router is behind another NAT)"),
+        ));
     }
     // The same external port as the internal one if it is free, else the next few; a router that
     // takes only permanent mappings (error 725) gets one, removed when the lease is dropped.
@@ -916,7 +936,20 @@ mod tests {
         for p in ["203.0.113.7", "8.8.8.8", "2001:db8::1", "100.128.0.1", "100.63.255.255"] {
             assert!(is_public(p.parse().unwrap()), "{p}");
         }
-        for n in ["10.1.2.3", "172.16.0.1", "192.168.1.1", "100.64.0.1", "100.127.255.254", "127.0.0.1", "169.254.1.1", "0.0.0.0", "0.1.2.3", "fd00::1", "fe80::1", "::1"] {
+        for n in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "fd00::1",
+            "fe80::1",
+            "::1",
+        ] {
             assert!(!is_public(n.parse().unwrap()), "{n}");
         }
     }
@@ -930,9 +963,15 @@ mod tests {
             <service>\n <serviceType> urn:schemas-upnp-org:service:WANIPConnection:1 </serviceType>\n <controlURL>ctl/IPConn</controlURL></service>\
             </serviceList></device></root>";
         let (u, s) = control_url(desc, &loc).unwrap();
-        assert_eq!((u, s.as_str()), (Url { host: loc.host, port: 5000, path: "/ctl/IPConn".into() }, "urn:schemas-upnp-org:service:WANIPConnection:1"));
+        assert_eq!(
+            (u, s.as_str()),
+            (Url { host: loc.host, port: 5000, path: "/ctl/IPConn".into() }, "urn:schemas-upnp-org:service:WANIPConnection:1")
+        );
         assert!(control_url("<root></root>", &loc).is_none());
-        assert_eq!(tag("<s:Body><u:R xmlns:u=\"x\"><NewExternalIPAddress>203.0.113.9</NewExternalIPAddress></u:R>", "NewExternalIPAddress"), Some("203.0.113.9"));
+        assert_eq!(
+            tag("<s:Body><u:R xmlns:u=\"x\"><NewExternalIPAddress>203.0.113.9</NewExternalIPAddress></u:R>", "NewExternalIPAddress"),
+            Some("203.0.113.9")
+        );
         assert_eq!(Url::parse("http://router.local/x"), None, "a host name is not followed");
         assert_eq!(dechunk(b"4\r\nabcd\r\n2;x=y\r\nef\r\n0\r\n\r\n").as_deref(), Some(&b"abcdef"[..]));
         assert_eq!(dechunk(b"9\r\nabc\r\n"), None);

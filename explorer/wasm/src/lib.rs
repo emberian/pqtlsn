@@ -180,7 +180,13 @@ mod tests {
 
     fn entry(out: &[u8; OUTPUT_LEN], i: usize) -> (u32, u8, u8, u16, u64) {
         let m = &out[HEAD_LEN + i * MESSAGE_LEN..];
-        (u32::from_le_bytes(m[..4].try_into().unwrap()), m[4], m[5], u16::from_le_bytes(m[6..8].try_into().unwrap()), u64::from_le_bytes(m[8..16].try_into().unwrap()))
+        (
+            u32::from_le_bytes(m[..4].try_into().unwrap()),
+            m[4],
+            m[5],
+            u16::from_le_bytes(m[6..8].try_into().unwrap()),
+            u64::from_le_bytes(m[8..16].try_into().unwrap()),
+        )
     }
 
     fn value(out: &[u8; OUTPUT_LEN], i: usize, k: usize) -> &[u8] {

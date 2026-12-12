@@ -168,7 +168,6 @@ pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
         requests: n as u8,
         max_records: (3 * n + 2).min(usize::from(rq::LARGEST_RECORDS)) as u16,
         max_bytes: rq::MAX_BUFFER,
-        queries: pqtlsn_registry_sentry::n_queries(pqtlsn_registry_sentry::SOURCE_CRATES_IO) as u8,
     };
     let (prover, template_len) = if lists.provers.is_empty() {
         (0, 0)
@@ -287,16 +286,8 @@ impl AttIx {
     /// `Fill {index, at}` with response `at` of the open crates.io reading `request` under
     /// `sentry` (the attestation's), paying `requester_token` while OPEN.
     pub fn fill(&self, att: Address, sentry: Address, request: Address, requester_token: Address, index: u16, at: &crate::sentry::At) -> Instruction {
-        let accounts = vec![
-            w(att),
-            r(sentry),
-            r(request),
-            r(at.results),
-            w(self.escrow(&att)),
-            w(requester_token),
-            r(self.mint),
-            r(crate::TOKEN_2022),
-        ];
+        let accounts =
+            vec![w(att), r(sentry), r(request), r(at.results), w(self.escrow(&att)), w(requester_token), r(self.mint), r(crate::TOKEN_2022)];
         self.ix(accounts, [&[2u8][..], &index.to_le_bytes(), &at.bytes()].concat())
     }
 
@@ -531,15 +522,13 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
         assert_eq!(crate::cli::sentry::stock_batch(), 12, "the batch a stock seat admits");
         let n = 12u64;
         let committed = u64::from(rq::MAX_BUFFER) + u64::from(rq::MAX_RECORD);
-        let (records, kib, queries) = (3 * n + 2, committed.div_ceil(KIB), 5);
-        let open_kib = (committed + (records + 1) * u64::from(pqtlsn_sol_wire::ix::RECORD_COST)).div_ceil(KIB);
+        let (records, kib) = (3 * n + 2, committed.div_ceil(KIB));
         let floor = |f: Floors, template_len: u64| {
             f.checked.max(f.base)
                 + f.per_kb * template_len.div_ceil(KIB)
                 + f.per_request * (n - 1)
-                + (f.per_response_record + f.per_opened_record) * (records - ALLOWANCE_RECORDS)
+                + f.per_response_record * (records - ALLOWANCE_RECORDS)
                 + f.per_response_kb * (kib - ALLOWANCE_KIB)
-                + f.per_query_kb * (queries - 1) * open_kib
         };
         let share = |prover, seat| rq::escrow_total(prover, seat).unwrap().div_ceil(n);
         let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };

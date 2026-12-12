@@ -116,7 +116,15 @@ fn an_interim_response_is_skipped_inside_its_exchange() {
     ];
     for parts in &cases {
         let stream = parts.concat();
-        let want: Vec<usize> = parts.iter().scan(0, |at, p| Some({ *at += p.len(); *at })).collect();
+        let want: Vec<usize> = parts
+            .iter()
+            .scan(0, |at, p| {
+                Some({
+                    *at += p.len();
+                    *at
+                })
+            })
+            .collect();
         for cut in 0..stream.len() {
             let (got, s, err) = ends(&stream, &[cut]);
             assert_eq!((got, err, s.at_boundary()), (want.clone(), None, true), "cut at {cut}");

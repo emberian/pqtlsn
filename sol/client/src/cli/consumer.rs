@@ -2,11 +2,11 @@
 //! sol-pqtlsn for a price by CPI under terms its upgrade authority fixed once, and takes the answer
 //! of a seat it trusts (`use`) or of any seat attested under its policy (`use-attested`).
 
+use crate::consumer::ConsumerIx;
 use crate::ctx::{App, Ctx, Global};
 use crate::out::{b58, dregg, iso_date, parse_dregg, Out};
 use crate::profile::Res;
 use crate::question::{QueryArgs, RequestArgs};
-use crate::consumer::ConsumerIx;
 use crate::{r, w, ws, SYSTEM, TOKEN_2022};
 use pqtlsn_crypto::hex;
 use pqtlsn_sol_consumer::attested_policy as P;
@@ -248,8 +248,6 @@ impl<'a> Consumer<'a> {
             requests: 1,
             max_records: limits.records,
             max_bytes: limits.bytes,
-            // Its one query (`a.query`, encoded below).
-            queries: 1,
         };
         let floors = [crate::answer::seat_entry(self.ctx, &seat).map_or(pqtlsn_sol_wire::fees::Floors::SEAT, |(_, e)| e.floors())];
         let (seat_floor, prover_floor) = crate::answer::default_fees(&floors, true, asked);
@@ -332,7 +330,11 @@ impl<'a> Consumer<'a> {
             // before its `CreateRequest`.
             w(self.ix.pdas.template(&self.account, &req)),
         ];
-        ixs.push(Instruction { program: self.program, accounts, data: [&[1u8][..], &a.nonce.to_le_bytes(), &[bumps.request, bumps.escrow]].concat() });
+        ixs.push(Instruction {
+            program: self.program,
+            accounts,
+            data: [&[1u8][..], &a.nonce.to_le_bytes(), &[bumps.request, bumps.escrow]].concat(),
+        });
         out.note(cost);
         self.ctx.confirm(&format!("The consumer escrows {} DREGG from its account {} for request {}?", dregg(total), b58(&token), b58(&req)))?;
         self.send("consumer_ask", &ixs, out)?;

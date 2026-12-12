@@ -287,7 +287,11 @@ pub const CHAIN_SUITES: [pqtlsn_crypto::tls13::CipherSuite; 2] =
     [pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256, pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256];
 
 /// [`notarize::clear_send`] under the first of [`CHAIN_SUITES`] the server completes, and that suite.
-fn clear_send_chain(url: &notarize::HttpsUrl, list: &[pqtlsn_mpc::notarize::Request], roots: &[Vec<u8>]) -> Res<(pqtlsn_mpc::notarize::Notarized, pqtlsn_wire::table::Suite)> {
+fn clear_send_chain(
+    url: &notarize::HttpsUrl,
+    list: &[pqtlsn_mpc::notarize::Request],
+    roots: &[Vec<u8>],
+) -> Res<(pqtlsn_mpc::notarize::Notarized, pqtlsn_wire::table::Suite)> {
     use pqtlsn_crypto::tls13::NamedGroup;
     let mut errors = Vec::new();
     for suite in CHAIN_SUITES {
@@ -478,8 +482,8 @@ pub fn default_fees(seats: &[Floors], pool: bool, asked: Asked) -> (Floor, Optio
     (seat, pool.then(|| Floors::PROVER.floor(asked)))
 }
 
-/// A floor as its profile keys make it, each term that adds something: `95.2 DREGG
-/// (min_fee_checked 91 + 1 started KiB of template × min_fee_per_kb 4.2)`.
+/// A floor as its profile keys make it, each term that adds something: `107.2 DREGG
+/// (min_fee_checked 103 + 1 started KiB of template × min_fee_per_kb 4.2)`.
 #[must_use]
 pub fn floor_line(f: &Floor) -> String {
     let session = if f.by_checked { "min_fee_checked" } else { "min_fee" };
@@ -488,11 +492,12 @@ pub fn floor_line(f: &Floor) -> String {
         (f.extra_requests, "more requests", "min_fee_per_request", f.per_request),
         (f.extra_records, "more response records", "min_fee_per_response_record", f.per_response_record),
         (f.extra_kib, "more KiB of response", "min_fee_per_response_kb", f.per_response_kb),
-        (f.extra_opened_records, "more records opened", "min_fee_per_opened_record", f.per_opened_record),
-        (f.query_kib, "KiB read by more queries", "min_fee_per_query_kb", f.per_query_kb),
     ];
-    let sized: String =
-        terms.iter().filter(|(n, .., rate)| *n != 0 && *rate != 0).map(|(n, what, key, rate)| format!(" + {n} {what} × {key} {}", dregg(*rate))).collect();
+    let sized: String = terms
+        .iter()
+        .filter(|(n, .., rate)| *n != 0 && *rate != 0)
+        .map(|(n, what, key, rate)| format!(" + {n} {what} × {key} {}", dregg(*rate)))
+        .collect();
     format!("{} DREGG ({session} {}{sized})", dregg(f.total), dregg(f.session))
 }
 
@@ -617,7 +622,6 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         requests: n_requests,
         max_records: stored(u32::from(limits.records), u32::from(rq::LARGEST_RECORDS)) as u16,
         max_bytes: stored(limits.bytes, rq::MAX_BUFFER),
-        queries: (q.query.len() / rq::QUERY_SIZE) as u8,
     };
     let floors: Vec<Floors> = q.seats.iter().map(|s| seat_entry(ctx, s).map_or(Floors::SEAT, |(_, e)| e.floors())).collect();
     let (seat_floor, prover_floor) = default_fees(&floors, pool.is_some(), asked);
@@ -981,7 +985,9 @@ impl Answer {
     pub fn line(&self) -> String {
         match self.value() {
             Some(v) => format!("answer {v} (slot {})", self.slot),
-            None if self.state == rq::SEALED => format!("sealed: its recipient reads it with `pqtlsn-sol unseal {} --keypair <its keypair>`", b58(&self.request)),
+            None if self.state == rq::SEALED => {
+                format!("sealed: its recipient reads it with `pqtlsn-sol unseal {} --keypair <its keypair>`", b58(&self.request))
+            }
             None => format!("no answer: {}", self.state_name),
         }
     }
@@ -1078,9 +1084,10 @@ pub fn awaited(ctx: &Ctx, request: &Address, out: &Out) -> Res<Option<Answer>> {
             rq::OPEN if slot >= deadline || rq::all_struck(&d) => {
                 return Err(format!("request {}: not answered by its deadline {deadline}; it expires at its settlement", b58(request)))
             }
-            rq::OPEN if u32_at(&d, rq::ATTEMPT) == 0
-                && rq::provers(&d).is_some_and(|p| p.len() <= 1)
-                && slot >= u64_at(&d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS) =>
+            rq::OPEN
+                if u32_at(&d, rq::ATTEMPT) == 0
+                    && rq::provers(&d).is_some_and(|p| p.len() <= 1)
+                    && slot >= u64_at(&d, rq::OPENED_SLOT).saturating_add(rq::PROVER_WINDOW_SLOTS) =>
             {
                 return Ok(None)
             }
@@ -1407,7 +1414,14 @@ fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, 
 /// something kept it out, and it may land until the release end; without, an error while the
 /// release may still land. An error once the deadline came first (the request then expires at its
 /// settlement), or if the cluster's slots stop for longer than the seat's whole hold.
-fn released(ctx: &Ctx, payer: &Keypair, request: &Address, patient: bool, finishing: Option<finish::Finish>, out: &Out) -> Res<Option<finish::Opened>> {
+fn released(
+    ctx: &Ctx,
+    payer: &Keypair,
+    request: &Address,
+    patient: bool,
+    finishing: Option<finish::Finish>,
+    out: &Out,
+) -> Res<Option<finish::Opened>> {
     let start = Instant::now();
     let mut said = false;
     loop {
@@ -1659,7 +1673,15 @@ mod tests {
     /// at most the largest limits. A list is kept alive only when every request was answered whole.
     #[test]
     fn the_probe_sets_the_declared_limits() {
-        let p = Probe { suite: pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256, spki: [0; 32], close_notify: true, requests: 1, responses: 1, records: 3, bytes: 3_028 };
+        let p = Probe {
+            suite: pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256,
+            spki: [0; 32],
+            close_notify: true,
+            requests: 1,
+            responses: 1,
+            records: 3,
+            bytes: 3_028,
+        };
         assert_eq!(p.limits(), Limits { records: 5, bytes: 5 * 1024 }, "4,542 B is five started KiB");
         let two = Probe { requests: 2, responses: 2, records: 6, bytes: 6_056, ..p };
         assert_eq!(two.limits_for(4), Limits { records: 14, bytes: 18 * 1024 });

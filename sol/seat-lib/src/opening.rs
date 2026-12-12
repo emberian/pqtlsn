@@ -169,4 +169,10 @@ mod tests {
         assert_eq!((p.budget, p.units, asked.len()), (FLOOR, None, MAX_SIMULATIONS));
         assert_eq!(pick(14_336, u32::MAX, None, |_| Sim::Refused("WRONG_STATE".into())), Err("WRONG_STATE".into()));
     }
+
+    /// The fee prices a KiB's share of `Open` signatures at the units a picked `Open` fills.
+    #[test]
+    fn the_fee_counts_the_units_an_open_fills() {
+        assert_eq!(TARGET_CU, pqtlsn_sol_wire::fees::cost::OPEN_TX_CU);
+    }
 }

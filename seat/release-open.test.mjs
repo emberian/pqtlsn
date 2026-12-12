@@ -20,7 +20,7 @@ test("offsets, tags and lengths are the wire crate's", () => {
   assert.equal(R.REQUEST.SUITE, at("SUITE"));
   assert.equal(R.REQUEST.MAX_QUERIES, L.request_consts.MAX_QUERIES);
   assert.equal(R.REQUEST.BUFFER_RECORDS, L.request_consts.BUFFER_RECORDS);
-  assert.equal(R.RECORD_COST, L.fees.RECORD_COST);
+  assert.equal(R.RECORD_COST, L.request_consts.RECORD_COST);
   assert.equal(R.RELEASE, L.tags.RELEASE);
   assert.equal(R.OPEN, L.tags.OPEN);
   assert.equal(R.RELEASE_LEN, L.limits["ix::RELEASE_LEN"]);

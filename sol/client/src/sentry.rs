@@ -441,7 +441,9 @@ pub fn last_commit_slot(ctx: &Ctx, prover: &Address) -> Option<u64> {
     let sigs = ctx.chain.call("getSignaturesForAddress", serde_json::json!([base58(prover), {"limit": SIGNATURES}])).ok()?;
     let program = base58(&ctx.base());
     for s in sigs.as_array()?.iter().filter(|s| s.get("err").is_some_and(serde_json::Value::is_null)).take(TRANSACTIONS) {
-        let (Some(sig), Some(slot)) = (s.get("signature").and_then(|v| v.as_str()), s.get("slot").and_then(serde_json::Value::as_u64)) else { continue };
+        let (Some(sig), Some(slot)) = (s.get("signature").and_then(|v| v.as_str()), s.get("slot").and_then(serde_json::Value::as_u64)) else {
+            continue;
+        };
         let Ok(tx) = ctx.chain.call("getTransaction", serde_json::json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 1}])) else {
             continue;
         };

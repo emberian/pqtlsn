@@ -149,7 +149,14 @@ pub struct Submission<'a> {
 /// `pqtlsn_crypto::sealed`). `None` for a recipient that is no Ed25519 key with a secret (off the
 /// curve, of small order, outside the prime-order subgroup): a box to it would be lost.
 #[must_use]
-pub fn seal_pad(program: &[u8; 32], request: &[u8; 32], instance: u64, recipient: &[u8; 32], statement_digest: &[u8; 32], pad: &[u8; 32]) -> Option<[u8; request::SEALED_PAD_LEN]> {
+pub fn seal_pad(
+    program: &[u8; 32],
+    request: &[u8; 32],
+    instance: u64,
+    recipient: &[u8; 32],
+    statement_digest: &[u8; 32],
+    pad: &[u8; 32],
+) -> Option<[u8; request::SEALED_PAD_LEN]> {
     let pk = pqtlsn_crypto::sealed::ed25519_public_to_x25519(recipient)?;
     let info = pqtlsn_sol_wire::release::sealed_pad_info(program, request, instance);
     pqtlsn_crypto::sealed::seal(&pk, &info, statement_digest, pad)?.try_into().ok()
@@ -160,7 +167,14 @@ pub fn seal_pad(program: &[u8; 32], request: &[u8; 32], instance: u64, recipient
 /// ([`pqtlsn_crypto::sealed::ed25519_seed_to_x25519`]). `None` if the box is not one to this key for
 /// this request, instance and statement.
 #[must_use]
-pub fn open_sealed_pad(program: &[u8; 32], request: &[u8; 32], instance: u64, seed: &[u8; 32], statement_digest: &[u8; 32], sealed_pad: &[u8]) -> Option<[u8; 32]> {
+pub fn open_sealed_pad(
+    program: &[u8; 32],
+    request: &[u8; 32],
+    instance: u64,
+    seed: &[u8; 32],
+    statement_digest: &[u8; 32],
+    sealed_pad: &[u8],
+) -> Option<[u8; 32]> {
     let sk = pqtlsn_crypto::sealed::ed25519_seed_to_x25519(seed);
     let info = pqtlsn_sol_wire::release::sealed_pad_info(program, request, instance);
     pqtlsn_crypto::sealed::open(&sk, &info, statement_digest, sealed_pad)?.try_into().ok()
@@ -337,7 +351,7 @@ impl Registration {
     }
 
     /// What of the request its fees price: its template's length, whether it is checked, its
-    /// count of requests, its response limits and its count of queries.
+    /// count of requests and its response limits.
     #[must_use]
     pub fn asked(&self) -> Asked {
         Asked {
@@ -346,7 +360,6 @@ impl Registration {
             requests: self.n_requests,
             max_records: self.max_response_records,
             max_bytes: self.max_response_bytes,
-            queries: self.n_queries,
         }
     }
 
@@ -707,8 +720,7 @@ impl DeferredSeat for ChainSeat {
         // size priced (R6).
         check_seat_fee(&reg, &self.fees).map_err(|_| verdict("seat fee too low"))?;
         // This seat's account holds its key, owner and link key, checked before any work (F7).
-        check_seat(&*self.view, &self.address, &*self.release_key, &self.owner, a.seat_key)
-            .map_err(|_| verdict("not the request's seat"))?;
+        check_seat(&*self.view, &self.address, &*self.release_key, &self.owner, a.seat_key).map_err(|_| verdict("not the request's seat"))?;
         // The requester's own key is always served; any other takes one of the request's slots.
         let slot = if block.submitter == reg.requester { None } else { Some(self.sessions.take(block.request).ok_or(verdict("request busy"))?) };
         let hold = ChainHold::new(self.clone(), block.request, (reg.instance, reg.attempt), block.submitter, a.seat_key.to_vec(), slot);
@@ -737,7 +749,13 @@ const TEMPLATE_OVERHEAD: usize = 8;
 /// The request account `account` names the template it was made for (and a pool request carries
 /// its bytes), and its policy takes the session: a session over any other request stops before a
 /// record is made.
-fn check_request(view: &dyn ChainView, account: &[u8; 32], cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<Registration> {
+fn check_request(
+    view: &dyn ChainView,
+    account: &[u8; 32],
+    cfg: &pqtlsn_mpc::session::Config,
+    template: &[u8; 32],
+    count: usize,
+) -> Result<Registration> {
     let reg = view
         .account(account)?
         .as_deref()
@@ -2485,7 +2503,9 @@ pub(crate) enum Got {
     Control,
     /// The end of the stream; `whole`: an answer delimited by the end may end here (the TLS
     /// stream ended with the server's `close_notify`, or a plain TCP stream ended).
-    End { whole: bool },
+    End {
+        whole: bool,
+    },
 }
 
 /// The answer to one request.
@@ -2654,10 +2674,7 @@ impl Conn {
             };
             if done {
                 let (head, length, keep) = framed.expect("framed");
-                let body = pqtlsn_tls::http::body(&buf, "POST")
-                    .ok()
-                    .flatten()
-                    .ok_or(Failure::Cut(MpcError::Malformed("validator RPC response")))?;
+                let body = pqtlsn_tls::http::body(&buf, "POST").ok().flatten().ok_or(Failure::Cut(MpcError::Malformed("validator RPC response")))?;
                 let head = String::from_utf8_lossy(&buf[..head - 4]).into_owned();
                 return Ok(Reply { head, body, keep: keep && ended.is_none() && !matches!(length, Length::ToEnd) });
             }
@@ -3030,7 +3047,9 @@ mod tests {
         use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
         use pqtlsn_mpc::session::{Config, Mode};
         use pqtlsn_wire::table::Release;
-        for (answer, release, other) in [(request::ANSWER_PUBLIC, Release::Deferred, Release::Sealed), (request::ANSWER_SEALED, Release::Sealed, Release::Deferred)] {
+        for (answer, release, other) in
+            [(request::ANSWER_PUBLIC, Release::Deferred, Release::Sealed), (request::ANSWER_SEALED, Release::Sealed, Release::Deferred)]
+        {
             let mut a = vec![0u8; request::HEAD_LEN + request::QUERY_SIZE];
             a[..8].copy_from_slice(&request::MAGIC);
             a[request::N_QUERIES] = 1;
@@ -4527,7 +4546,17 @@ mod tests {
             let c = Config { context: session_context(&chain.cluster, &request, &me, &SEAT), ..cfg };
             seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
         };
-        let fee_for = |template_len| Floors::SEAT.floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER, queries: 1 }).total;
+        let fee_for = |template_len| {
+            Floors::SEAT
+                .floor(Asked {
+                    template_len,
+                    checked: true,
+                    requests: 1,
+                    max_records: request::LARGEST_RECORDS,
+                    max_bytes: request::MAX_BUFFER,
+                })
+                .total
+        };
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);
         chain.set_check([9; 32], request::CHECK_TAGS);
         chain.set_template_len([9; 32], 12_296);
@@ -4564,7 +4593,9 @@ mod tests {
             let block = Block { request, submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
             seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
         };
-        let floor = |max_records, max_bytes| Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes, queries: 1 }).total;
+        let floor = |max_records, max_bytes| {
+            Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes }).total
+        };
         let fee = floor(14, 16 * 1024);
         assert!(fee > Floors::SEAT.floor(Asked::plain(true)).total, "the batch and its limits are priced above one plain request");
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);

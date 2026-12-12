@@ -1089,7 +1089,11 @@ mod tests {
             if engine == Engine::Asymmetric {
                 assert!(session_memory(&open) > 64 << 30, "{engine:?}: 16 MiB of GCM response");
             } else {
-                assert_eq!(session_memory(&open) - 2 * open.max_response_len, session_memory(&Config { max_response_len: 16_640, ..cfg }) - 2 * 16_640, "one record stage");
+                assert_eq!(
+                    session_memory(&open) - 2 * open.max_response_len,
+                    session_memory(&Config { max_response_len: 16_640, ..cfg }) - 2 * 16_640,
+                    "one record stage"
+                );
             }
         }
     }

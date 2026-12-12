@@ -249,7 +249,14 @@ fn create_pda(id: &Address, payer: &AccountView, target: &AccountView, seeds: &[
 /// Create the PDA `target` of `seeds` at its canonical bump, searched for here (for an account
 /// whose seeds must give one address only: a record readers find by deriving it), owned by
 /// `owner`, with `len` bytes; returns the bump.
-fn create_canonical(id: &Address, payer: &AccountView, target: &AccountView, seeds: &[&[u8]], len: usize, owner: &Address) -> Result<u8, ProgramError> {
+fn create_canonical(
+    id: &Address,
+    payer: &AccountView,
+    target: &AccountView,
+    seeds: &[&[u8]],
+    len: usize,
+    owner: &Address,
+) -> Result<u8, ProgramError> {
     let (addr, bump) = Address::find_program_address(seeds, id);
     if target.address() != &addr {
         return Err(ProgramError::InvalidSeeds);
@@ -761,8 +768,9 @@ fn check_statement<'s>(
     let bad = || e(err::STATEMENT);
     // Deferred (the pad posted) or sealed (the masked secret committed): which one the request's
     // answer takes is the policy's (`policy::Rule::AnswerRelease`, below).
-    let Statement::Shared(sh @ Shared { release: Release::Deferred { pad_commit: release_commit } | Release::Sealed { masked_commit: release_commit }, .. }) =
-        s
+    let Statement::Shared(
+        sh @ Shared { release: Release::Deferred { pad_commit: release_commit } | Release::Sealed { masked_commit: release_commit }, .. },
+    ) = s
     else {
         return Err(bad());
     };
@@ -956,7 +964,16 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             check_escrow_at(id, &req_addr, &r, escrow)?;
         }
         let max_records = u32::from(u16::from_le_bytes(arr(&r, rq::MAX_RESPONSE_RECORDS)?));
-        (sh, release_commit, bond, rd_u64(&r, rq::CREATED_SLOT)?, rd_u32(&r, rq::ATTEMPT)?, rd_u64(&r, rq::DEADLINE_SLOT)?, max_records, rd_u32(&r, rq::MAX_RESPONSE_BYTES)?)
+        (
+            sh,
+            release_commit,
+            bond,
+            rd_u64(&r, rq::CREATED_SLOT)?,
+            rd_u32(&r, rq::ATTEMPT)?,
+            rd_u64(&r, rq::DEADLINE_SLOT)?,
+            max_records,
+            rd_u32(&r, rq::MAX_RESPONSE_BYTES)?,
+        )
     };
     // The buffer: the submitter's, untaken, an endorsement then whole records hashing to `R`, at
     // most the request's byte limit and the one record that may cross it.

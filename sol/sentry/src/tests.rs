@@ -167,7 +167,8 @@ fn concluded(state: u8, names: &[(&[u8], &[u8])], responses: &[Vals<'_>], date: 
     }
     d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(results as u32).to_le_bytes());
     for (i, &(krate, num, sum, created, yanked)) in responses.iter().enumerate() {
-        let vals: [(&[u8], u8); N_QUERIES] = [(krate, TYPE_STRING), (num, TYPE_STRING), (sum, TYPE_STRING), (created, TYPE_STRING), (yanked, TYPE_BOOL)];
+        let vals: [(&[u8], u8); N_QUERIES] =
+            [(krate, TYPE_STRING), (num, TYPE_STRING), (sum, TYPE_STRING), (created, TYPE_STRING), (yanked, TYPE_BOOL)];
         for (k, (v, kind)) in vals.iter().enumerate() {
             let (b, at) = match (i, k) {
                 (0, 0) => {
@@ -216,7 +217,16 @@ fn read(d: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
 fn read_as(d: &[u8], provers: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
     let ids = [sid()];
     let digests = [template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap()];
-    reading_of(&Keccak256, &Sha, d, REQ, &terms(&ids, provers, b"serde", b"1.0.215"), &At { index: 0, digests: &digests, results: account::Results::NONE }, NOW, max_age)
+    reading_of(
+        &Keccak256,
+        &Sha,
+        d,
+        REQ,
+        &terms(&ids, provers, b"serde", b"1.0.215"),
+        &At { index: 0, digests: &digests, results: account::Results::NONE },
+        NOW,
+        max_age,
+    )
 }
 
 fn good() -> Vec<u8> {
@@ -245,10 +255,7 @@ fn an_attested_seat_is_accepted_by_its_image_and_platform_and_a_prover_list_by_t
     assert_eq!(read(&bare, None), Err(refuse::SEAT), "neither listed nor attested");
     let d = appraised(&bare, &IMAGE, &PLATFORM, 17);
     let r = read(&d, None).unwrap();
-    assert_eq!(
-        (r.seat, r.appraisal.map(|a| (a.image, a.platform, a.tcb_eval, a.ppid_hash))),
-        (newcomer, Some((IMAGE, PLATFORM, 17, MACHINE)))
-    );
+    assert_eq!((r.seat, r.appraisal.map(|a| (a.image, a.platform, a.tcb_eval, a.ppid_hash))), (newcomer, Some((IMAGE, PLATFORM, 17, MACHINE))));
     assert_eq!(Reading::from_bytes(&r.to_bytes()), Some(r), "the appraisal is kept, its machine with it");
     // What an application counting readings counts: this seat's machine. Another identity on the
     // same TDX host is the same machine; a listed seat stays its address.
@@ -689,10 +696,22 @@ fn every_term_of_a_batch_reading_is_checked() {
     assert_eq!(edit(&|d| d[rq::RESULT_KIND] = TYPE_STRING), Err(refuse::VALUE));
     // A crates.io reading is not a batch, and the other way round.
     let ids = [osv_sid()];
-    let t = Terms { source: SRC, server_ids: ids.as_flattened(), accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], template_kept: [0; 32], krate: b"", version: b"" };
+    let t = Terms {
+        source: SRC,
+        server_ids: ids.as_flattened(),
+        accept: accept(&[]),
+        root: INTEL_ROOT,
+        template: [0; 32],
+        template_kept: [0; 32],
+        krate: b"",
+        version: b"",
+    };
     assert_eq!(batch_of(&good(), [1; 32], &t, NOW, 5), Err(refuse::TERMS));
     let t = Terms { source: SOURCE_OSV, ..t };
-    assert_eq!(reading_of(&Keccak256, &Sha, &good(), REQ, &t, &At { index: 0, digests: &[[0; 32]], results: account::Results::NONE }, NOW, None), Err(refuse::TERMS));
+    assert_eq!(
+        reading_of(&Keccak256, &Sha, &good(), REQ, &t, &At { index: 0, digests: &[[0; 32]], results: account::Results::NONE }, NOW, None),
+        Err(refuse::TERMS)
+    );
 }
 
 #[test]

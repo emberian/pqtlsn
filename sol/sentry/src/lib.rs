@@ -313,16 +313,8 @@ pub fn request_text_at(source: u8, host: &[u8], krate: &[u8], version: &[u8], la
         return None;
     }
     let close: &[u8] = if last { b"Connection: close\r\n\r\n" } else { b"\r\n" };
-    let parts: [&[u8]; 8] = [
-        b"GET /api/v1/crates/",
-        krate,
-        b"/",
-        version,
-        b" HTTP/1.1\r\nHost: ",
-        host,
-        b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n",
-        close,
-    ];
+    let parts: [&[u8]; 8] =
+        [b"GET /api/v1/crates/", krate, b"/", version, b" HTTP/1.1\r\nHost: ", host, b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n", close];
     let mut at = 0;
     for p in parts {
         out.get_mut(at..at + p.len())?.copy_from_slice(p);
@@ -1032,7 +1024,16 @@ pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, entries
             return Err(refuse::VALUE);
         }
     }
-    Ok(Batch { request, seat: ans.seat, counts_as, submitter, server_id: ans.server_id, requester: ans.requester, date: ans.date_unix, slot: ans.slot })
+    Ok(Batch {
+        request,
+        seat: ans.seat,
+        counts_as,
+        submitter,
+        server_id: ans.server_id,
+        requester: ans.requester,
+        date: ans.date_unix,
+        slot: ans.slot,
+    })
 }
 
 /// The range of list query `k` of a request's queries (`asked`, from its first on).

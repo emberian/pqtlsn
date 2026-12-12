@@ -369,7 +369,8 @@ fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (Strin
             release: policy::Answer::Public.release(),
         })
         .collect();
-    let settings = crate::warm::Settings { sessions: w.sessions, ttl: (w.ttl_s > 0).then(|| Duration::from_secs(w.ttl_s)), max_mb: w.max_mb, classes };
+    let settings =
+        crate::warm::Settings { sessions: w.sessions, ttl: (w.ttl_s > 0).then(|| Duration::from_secs(w.ttl_s)), max_mb: w.max_mb, classes };
     let view: std::sync::Arc<dyn pqtlsn_sol_seat::chain::ChainView> = ctx.chain.clone();
     Some(crate::warm::Pool::resident(view, seed, dialed, settings))
 }
@@ -672,7 +673,10 @@ impl Prover<'_> {
 /// The memcmp filters (JSON) of the program's request accounts with `filters` (offset, bytes): the
 /// request magic first. What discovery lists and what its subscription wakes on.
 fn memcmp(filters: &[(usize, &[u8])]) -> Value {
-    std::iter::once((0, &rq::MAGIC[..])).chain(filters.iter().copied()).map(|(offset, bytes)| json!({"memcmp": {"offset": offset, "bytes": b58_any(bytes)}})).collect()
+    std::iter::once((0, &rq::MAGIC[..]))
+        .chain(filters.iter().copied())
+        .map(|(offset, bytes)| json!({"memcmp": {"offset": offset, "bytes": b58_any(bytes)}}))
+        .collect()
 }
 
 /// Bytes as base58 (a memcmp filter's).
@@ -979,8 +983,16 @@ impl Prover<'_> {
             _ => None,
         };
         // Its settlement and its buffer's close ride with its last `Open` when they fit.
-        let outcome =
-            answer::attempt(ctx, request, &q, reach_by, pqtlsn_mpc::session::Engine::Authenticated, Some(crate::finish::Finish::Prover), self.warm.as_ref(), out);
+        let outcome = answer::attempt(
+            ctx,
+            request,
+            &q,
+            reach_by,
+            pqtlsn_mpc::session::Engine::Authenticated,
+            Some(crate::finish::Finish::Prover),
+            self.warm.as_ref(),
+            out,
+        );
         self.mine.entry(*request).or_insert(0);
         match outcome? {
             answer::Outcome::Lost { by } => Ok(json!({

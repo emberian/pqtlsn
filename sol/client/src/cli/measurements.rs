@@ -69,11 +69,19 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
 
 fn check(a: &FileArgs, out: &mut Out) -> Res<()> {
     let r = Releases::load(&a.releases)?;
-    out.line(format!("{}: {} image(s), {} platform(s), every entry checked from its evidence", a.releases.display(), r.images.len(), r.platforms.len()));
+    out.line(format!(
+        "{}: {} image(s), {} platform(s), every entry checked from its evidence",
+        a.releases.display(),
+        r.images.len(),
+        r.platforms.len()
+    ));
     for i in &r.images {
         let w = i.withdrawn.as_ref().map_or(String::new(), |w| format!("  WITHDRAWN {} ({})", w.date, w.reason));
         out.line(format!("  image {} {}@{} {}{w}", hex(&i.image), i.deployment, &i.commit[..12], i.date));
-        out.push("images", json!({"image": hex(&i.image), "deployment": i.deployment, "commit": i.commit, "date": i.date, "withdrawn": i.withdrawn.is_some()}));
+        out.push(
+            "images",
+            json!({"image": hex(&i.image), "deployment": i.deployment, "commit": i.commit, "date": i.date, "withdrawn": i.withdrawn.is_some()}),
+        );
     }
     for p in &r.platforms {
         let w = p.withdrawn.as_ref().map_or(String::new(), |w| format!("  WITHDRAWN {} ({})", w.date, w.reason));
@@ -109,10 +117,17 @@ fn follow(ctx: &Ctx, a: &FollowArgs, out: &mut Out) -> Res<()> {
             platforms.len()
         ));
     }
-    out.line(format!("{}: every entry checked; deployment {}: {} image(s), {} platform(s) in force", a.file.releases.display(), a.deployment, images.len(), platforms.len()));
+    out.line(format!(
+        "{}: every entry checked; deployment {}: {} image(s), {} platform(s) in force",
+        a.file.releases.display(),
+        a.deployment,
+        images.len(),
+        platforms.len()
+    ));
     let kp = ctx.keypair()?;
     let me = kp.address();
-    let owned = |at: &Address, program: &Address| -> Res<Option<Vec<u8>>> { Ok(ctx.chain.account(at)?.filter(|x| x.owner == *program).map(|x| x.data)) };
+    let owned =
+        |at: &Address, program: &Address| -> Res<Option<Vec<u8>>> { Ok(ctx.chain.account(at)?.filter(|x| x.owner == *program).map(|x| x.data)) };
     let mut plans: Vec<Plan> = Vec::new();
     if let Ok(program) = ctx.program(App::Consumer) {
         let c = ConsumerIx { program, ix: ctx.ix()? };
@@ -164,10 +179,20 @@ fn fixed(ctx: &Ctx, me: &Address, images: &[[u8; 32]], platforms: &[[u8; 32]]) -
         (App::Lockfile, "lockfile attestation", pqtlsn_lockfile_attestation::layout::MAGIC, &[pqtlsn_lockfile_attestation::layout::PAYER], |d| {
             pqtlsn_lockfile_attestation::View::new(d).map(|v| v.accept())
         }),
-        (App::Escrow, "escrow payment", pqtlsn_escrow::layout::payment::MAGIC, &[pqtlsn_escrow::layout::payment::PAYER, pqtlsn_escrow::layout::payment::PAYEE], |d| {
-            pqtlsn_escrow::Payment::read(d).map(|p| p.neutral())
-        }),
-        (App::Feeds, "feeds tally", pqtlsn_feeds_read::layout::tally::MAGIC, &[pqtlsn_feeds_read::layout::tally::CREATOR], pqtlsn_feeds_read::layout::tally::kept),
+        (
+            App::Escrow,
+            "escrow payment",
+            pqtlsn_escrow::layout::payment::MAGIC,
+            &[pqtlsn_escrow::layout::payment::PAYER, pqtlsn_escrow::layout::payment::PAYEE],
+            |d| pqtlsn_escrow::Payment::read(d).map(|p| p.neutral()),
+        ),
+        (
+            App::Feeds,
+            "feeds tally",
+            pqtlsn_feeds_read::layout::tally::MAGIC,
+            &[pqtlsn_feeds_read::layout::tally::CREATOR],
+            pqtlsn_feeds_read::layout::tally::kept,
+        ),
         (App::Feeds, "feeds sponsorship", pqtlsn_feeds_read::layout::sponsorship::MAGIC, &[pqtlsn_feeds_read::layout::sponsorship::FUNDER], |d| {
             pqtlsn_feeds_read::layout::sponsorship::kept(d)
         }),

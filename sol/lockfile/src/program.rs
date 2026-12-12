@@ -190,9 +190,14 @@ fn fill(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let a = att.try_borrow()?;
         let c = sentry.try_borrow()?;
         let s = sentry_view(&c)?;
-        let template =
-            pqtlsn_registry_sentry::template_digest(&SolKeccak, pqtlsn_registry_sentry::SOURCE_CRATES_IO, s.name(), krate.as_slice(), version.as_slice())
-                .ok_or(no(refuse::EVIDENCE))?;
+        let template = pqtlsn_registry_sentry::template_digest(
+            &SolKeccak,
+            pqtlsn_registry_sentry::SOURCE_CRATES_IO,
+            s.name(),
+            krate.as_slice(),
+            version.as_slice(),
+        )
+        .ok_or(no(refuse::EVIDENCE))?;
         let terms = pqtlsn_registry_sentry::Terms {
             source: pqtlsn_registry_sentry::SOURCE_CRATES_IO,
             server_ids: s.server_ids(),
@@ -630,7 +635,8 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let exists = fl.owned_by(id);
     let (at, bump) = if exists {
         let bump = *fl.try_borrow()?.get(L::flag::BUMP).ok_or(no(refuse::ACCOUNT))?;
-        let at = Address::create_program_address(&[seeds[0], seeds[1], seeds[2], seeds[3], seeds[4], &[bump]], id).map_err(|_| no(refuse::ACCOUNT))?;
+        let at =
+            Address::create_program_address(&[seeds[0], seeds[1], seeds[2], seeds[3], seeds[4], &[bump]], id).map_err(|_| no(refuse::ACCOUNT))?;
         (at, bump)
     } else {
         Address::find_program_address(&seeds, id)
@@ -643,7 +649,14 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(no(refuse::ACCOUNT));
         }
         let b = [bump];
-        let seeds = [Seed::from(L::FLAG_SEED), Seed::from(att.address().as_ref()), Seed::from(&made[..]), Seed::from(&ix[..]), Seed::from(&k[..]), Seed::from(&b[..])];
+        let seeds = [
+            Seed::from(L::FLAG_SEED),
+            Seed::from(att.address().as_ref()),
+            Seed::from(&made[..]),
+            Seed::from(&ix[..]),
+            Seed::from(&k[..]),
+            Seed::from(&b[..]),
+        ];
         let signer = [Signer::from(&seeds[..])];
         let len = L::flag::len(usize::from(att.try_borrow()?[L::QUORUM]));
         if fl.lamports() > 0 {

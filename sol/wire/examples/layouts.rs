@@ -424,7 +424,10 @@ const DOMAINS: [(&[u8], &str); 18] = [
     (digest::SATS_DOMAIN, "`digest::sats_commitment`: the server traffic secret"),
     (digest::PAD_DOMAIN, "`digest::pad_commitment`: the prover's pad"),
     (digest::MASKED_DOMAIN, "`digest::masked_commitment`: the seat's masked secret of a sealed answer"),
-    (pqtlsn_sol_wire::release::SEALED_PAD_DOMAIN, "`release::sealed_pad_info`: the HPKE info of a sealed answer's pad (with program, request, instance)"),
+    (
+        pqtlsn_sol_wire::release::SEALED_PAD_DOMAIN,
+        "`release::sealed_pad_info`: the HPKE info of a sealed answer's pad (with program, request, instance)",
+    ),
     (digest::SEAT_KEYS_DOMAIN, "`digest::seat_keys`: the seats' ML-DSA-87 keys"),
     (digest::SHARES_DOMAIN, "`digest::share_root`"),
     (records::RESPONSE_DOMAIN, "response records commitment"),
@@ -924,7 +927,8 @@ fn create_request(out: &mut String) {
         let o = base.iter().zip(&e).position(|(a, b)| a != b).expect("the field changed no byte");
         let fixed = o - before.iter().map(|v| sample(v)).sum::<usize>();
         let after: Vec<String> = before.iter().map(|v| js(v)).collect();
-        let at = if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.iter().map(shown).collect::<Vec<_>>().join(" + ")) };
+        let at =
+            if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.iter().map(shown).collect::<Vec<_>>().join(" + ")) };
         let w = match ty {
             "u64" => "8".to_string(),
             "u32" => "4".to_string(),
@@ -1011,12 +1015,7 @@ fn json_extra() {
     let s8 = |m: &[u8; 8]| js(&String::from_utf8_lossy(m));
     json_member(
         "magic",
-        format!(
-            "{{\"seat\":{},\"request\":{},\"key\":{}}}",
-            s8(&st::MAGIC),
-            s8(&rq::MAGIC),
-            s8(&pqtlsn_sol_wire::account::key::MAGIC)
-        ),
+        format!("{{\"seat\":{},\"request\":{},\"key\":{}}}", s8(&st::MAGIC), s8(&rq::MAGIC), s8(&pqtlsn_sol_wire::account::key::MAGIC)),
     );
     json_member(
         "seat_consts",
@@ -1045,6 +1044,9 @@ fn json_extra() {
             ("DEFAULT_RESPONSE_RECORDS", u64::from(rq::default_limits(1).0)),
             ("DEFAULT_RESPONSE_BYTES", u64::from(rq::default_limits(1).1)),
             ("MAX_RECORD", u64::from(rq::MAX_RECORD)),
+            // A record's share of an `Open`'s budget besides its bytes (`ix::RECORD_COST`), which
+            // the tab seat's opening counts its work in (`seat/web/release.js`).
+            ("RECORD_COST", u64::from(pqtlsn_sol_wire::ix::RECORD_COST)),
             ("OVER_LIMIT", u64::from(rq::OVER_LIMIT)),
             ("INCOMPLETE", u64::from(rq::INCOMPLETE)),
             ("BUFFER_HEAD", rq::BUFFER_HEAD as u64),
@@ -1072,7 +1074,7 @@ fn json_extra() {
     // The stock fee floors (`fees::Floors`), which the escrow page offers by default as the client
     // does (`answer::default_fees`), and what the rule counts in: the bytes past a byte limit a
     // prover can commit (`pqtlsn_wire::records::committed_ceiling`: one record of
-    // `request_consts.MAX_RECORD`), a record's share of an `Open`'s budget (`ix::RECORD_COST`).
+    // `request_consts.MAX_RECORD`).
     let floors = |f: &Floors| {
         json_ints(&[
             ("BASE", f.base),
@@ -1081,19 +1083,16 @@ fn json_extra() {
             ("PER_REQUEST", f.per_request),
             ("PER_RESPONSE_RECORD", f.per_response_record),
             ("PER_RESPONSE_KB", f.per_response_kb),
-            ("PER_OPENED_RECORD", f.per_opened_record),
-            ("PER_QUERY_KB", f.per_query_kb),
         ])
     };
     json_member(
         "fees",
         format!(
-            "{{\"KIB\":{},\"ALLOWANCE_RECORDS\":{},\"ALLOWANCE_KIB\":{},\"PAST_LIMIT\":{},\"RECORD_COST\":{},\"SEAT\":{},\"PROVER\":{}}}",
+            "{{\"KIB\":{},\"ALLOWANCE_RECORDS\":{},\"ALLOWANCE_KIB\":{},\"PAST_LIMIT\":{},\"SEAT\":{},\"PROVER\":{}}}",
             fees::KIB,
             fees::ALLOWANCE_RECORDS,
             fees::ALLOWANCE_KIB,
             pqtlsn_wire::records::committed_ceiling(0),
-            pqtlsn_sol_wire::ix::RECORD_COST,
             floors(&Floors::SEAT),
             floors(&Floors::PROVER)
         ),

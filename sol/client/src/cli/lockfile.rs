@@ -446,8 +446,10 @@ impl<'a> Watchtower<'a> {
         // As many entries a transaction as the cluster's largest transaction holds.
         let fee = self.ctx.chain.priority_fee();
         let room = lf::post_room(|n| {
-            crate::net::transaction(&[self.ix.post(p, at, &vec![0; n])], &[&payer], &[0; 32], fee, pqtlsn_sol_seat::soltx::CU_MAX, || self.ctx.chain.v1())
-                .is_ok()
+            crate::net::transaction(&[self.ix.post(p, at, &vec![0; n])], &[&payer], &[0; 32], fee, pqtlsn_sol_seat::soltx::CU_MAX, || {
+                self.ctx.chain.v1()
+            })
+            .is_ok()
         });
         for b in lock.post_batches(room) {
             send(self.ctx, "lockfile_post", &[self.ix.post(p, at, &b)], out)?;
@@ -579,8 +581,14 @@ impl<'a> Watchtower<'a> {
         if v.a32(L::SENTRY_PROGRAM) != sentry.ix.program || v.a32(L::SENTRY) != sentry.at {
             no.push(format!("read through another sentry ({})", b58(&v.a32(L::SENTRY))));
         }
-        let untrusted: Vec<String> =
-            v.accept().seats.chunks_exact(32).map(|s| <Address>::try_from(s).expect("32")).filter(|s| !trusted.contains(s)).map(|s| b58(&s)).collect();
+        let untrusted: Vec<String> = v
+            .accept()
+            .seats
+            .chunks_exact(32)
+            .map(|s| <Address>::try_from(s).expect("32"))
+            .filter(|s| !trusted.contains(s))
+            .map(|s| b58(&s))
+            .collect();
         if !untrusted.is_empty() {
             no.push(format!("accepts seats you do not trust: {}", untrusted.join(" ")));
         }
@@ -663,7 +671,8 @@ impl<'a> Watchtower<'a> {
             if no.is_empty() {
                 let v = View(d);
                 let seat_names: Vec<String> = v
-                    .accept().seats
+                    .accept()
+                    .seats
                     .chunks_exact(32)
                     .map(|s| <Address>::try_from(s).expect("32"))
                     .map(|s| trusted.iter().position(|t| *t == s).map_or_else(|| b58(&s), |i| names[i].clone()))
@@ -951,7 +960,8 @@ impl Keeper for WantedKeeper<'_, '_> {
             let d = w.attestation(&att)?;
             for ((&index, at), reply) in indices.iter().zip(&r.at).zip(&r.answer.responses) {
                 let Some(reply) = reply else { continue };
-                let fill: Vec<Instruction> = std::mem::take(&mut create).into_iter().chain([w.ix.fill(att, sentry_at, r.request, token, index, at)]).collect();
+                let fill: Vec<Instruction> =
+                    std::mem::take(&mut create).into_iter().chain([w.ix.fill(att, sentry_at, r.request, token, index, at)]).collect();
                 parts.push(("lockfile_fill", fill));
                 let yanked = reply.values.get(4).map(Vec::as_slice) == Some(&b"true"[..]);
                 // Only a flag this reading adds to: a refused part would send the settlement's
@@ -960,13 +970,17 @@ impl Keeper for WantedKeeper<'_, '_> {
                     let fd = ctx.chain.account(&w.ix.flag_of(&att, &d, index, la::YANKED))?.map(|a| a.data);
                     let id = crate::sentry::counts_as(ctx, &View(&d).accept(), &r.answer.seat)?.unwrap_or(r.answer.seat);
                     if needs(fd.as_deref(), &id, true) {
-                        parts.push(("lockfile_flag", w.flag_ixs(&att, &d, index, la::YANKED, &r.request, &r.answer.seat, &me, lf::FlagReading::Yank(at), out)?));
+                        parts.push((
+                            "lockfile_flag",
+                            w.flag_ixs(&att, &d, index, la::YANKED, &r.request, &r.answer.seat, &me, lf::FlagReading::Yank(at), out)?,
+                        ));
                     }
                 }
             }
             Ok(After { parts, value: Value::Null })
         };
-        let mut row = read_checksums(ctx, &sentry, &names, &seats, &who, &mut then, out).map_err(|e| learned(&mut self.budgets, e, &seats, booked, out))?;
+        let mut row =
+            read_checksums(ctx, &sentry, &names, &seats, &who, &mut then, out).map_err(|e| learned(&mut self.budgets, e, &seats, booked, out))?;
         row["attestation"] = b58(&att).into();
         let d = self.w.attestation(&att)?;
         let v = View(&d);
@@ -1496,8 +1510,17 @@ mod tests {
         la::Terms::parse(&create.data[1..]).unwrap().write(&mut att, &[0; 32], &[0; 32], &[0; 32], &[0; 32], false, 0, 0, 0).unwrap();
         la::post(&pqtlsn_crypto::keccak::Keccak256, &mut att, &lock.post_batches(900)[0]).unwrap();
         let mut f = vec![0u8; la::layout::flag::len(1)];
-        let ev =
-            |seat: [u8; 32], listed, date| la::Evidence { request: [9; 32], seat, counts_as: seat, requester: [0; 32], date, slot: 1, listed, id: [0; 64], id_len: 0 };
+        let ev = |seat: [u8; 32], listed, date| la::Evidence {
+            request: [9; 32],
+            seat,
+            counts_as: seat,
+            requester: [0; 32],
+            date,
+            slot: 1,
+            listed,
+            id: [0; 64],
+            id_len: 0,
+        };
         assert!(super::needs(None, &me, true) && !super::needs(None, &me, false));
         la::flag(&mut att, &mut f, &[7; 32], 0, la::YANKED, 1, &ev(other, true, 10), 1).unwrap();
         assert!(!super::needs(Some(&f), &me, true), "confirmed at quorum 1 by another seat: nothing to add");

@@ -167,11 +167,12 @@ fn queries() -> Vec<Query> {
 /// and then; a record of the response after its first may be sealed under another key (a failing
 /// tag after the exit point), or a byte of it flipped.
 fn case(rng: &mut Rng, sats: &[u8; 32], suite: Suite, requests: u32, duplicate: bool) -> (Vec<u8>, &'static str) {
-    let mut stream: Vec<u8> = (0..requests).flat_map(|_| {
-        let b = body(rng, duplicate);
-        response(rng, &b)
-    })
-    .collect();
+    let mut stream: Vec<u8> = (0..requests)
+        .flat_map(|_| {
+            let b = body(rng, duplicate);
+            response(rng, &b)
+        })
+        .collect();
     let mut shape = "whole";
     match below(rng, 10) {
         0 => {
@@ -220,14 +221,16 @@ fn early_exit_agrees_with_full_reading_when_no_key_repeats() {
     let mut cases = [0usize; 2];
     let mut shapes = std::collections::BTreeMap::<String, usize>::new();
     for c in 0..600 {
-        let (suite, suite_byte) = if c % 2 == 0 { (Suite::ChaCha20Poly1305Sha256, SUITE_CHACHA20_POLY1305) } else { (Suite::Aes128GcmSha256, SUITE_AES_128_GCM) };
+        let (suite, suite_byte) =
+            if c % 2 == 0 { (Suite::ChaCha20Poly1305Sha256, SUITE_CHACHA20_POLY1305) } else { (Suite::Aes128GcmSha256, SUITE_AES_128_GCM) };
         let sats: [u8; 32] = core::array::from_fn(|_| rng.next_u64() as u8);
         let requests = if below(&mut rng, 3) == 0 { 2 + below(&mut rng, 3) as u32 } else { 1 };
         let (buf, shape) = case(&mut rng, &sats, suite, requests, false);
         let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][c % 3];
         let over = below(&mut rng, 8) == 0;
         let n_q = 1 + below(&mut rng, 8) as usize;
-        let qs: Vec<Query> = (0..n_q).map(|k| all[if k == 0 { below(&mut rng, 3) as usize } else { below(&mut rng, all.len() as u64) as usize }]).collect();
+        let qs: Vec<Query> =
+            (0..n_q).map(|k| all[if k == 0 { below(&mut rng, 3) as usize } else { below(&mut rng, all.len() as u64) as usize }]).collect();
         let whole: Vec<Query> = qs.iter().map(|q| q.read_whole()).collect();
         let early = open(&buf, &sats, suite_byte, &qs, requests, check, over, &mut rng);
         let full = open(&buf, &sats, suite_byte, &whole, requests, check, over, &mut rng);
@@ -268,7 +271,11 @@ fn a_repeated_key_after_the_value_is_the_one_difference() {
         assert!(matches!(early.outcome, Outcome::Fulfilled { .. }), "{:?}", early.outcome);
         assert_eq!(early.entries[0].map(|e| e.3), Some(true), "the entry says first match");
         assert_ne!(early.values[0][0].2, b"1", "the first occurrence, not the second");
-        assert!(matches!(full.outcome, Outcome::Unanswered { code, .. } if code == u32::from(ExtractError::DuplicateKeyOnPath.code())), "{:?}", full.outcome);
+        assert!(
+            matches!(full.outcome, Outcome::Unanswered { code, .. } if code == u32::from(ExtractError::DuplicateKeyOnPath.code())),
+            "{:?}",
+            full.outcome
+        );
     }
 }
 
@@ -285,7 +292,9 @@ fn a_failing_tag_or_a_framing_fault_after_the_exit_point_decides_as_full_reading
     for (suite, suite_byte) in [(Suite::ChaCha20Poly1305Sha256, SUITE_CHACHA20_POLY1305), (Suite::Aes128GcmSha256, SUITE_AES_128_GCM)] {
         let sats = [9u8; 32];
         for check in [0, CHECK_TAGS] {
-            for (what, fault) in [("flipped byte in record 5", 0usize), ("record 5 under another key", 1), ("cut in record 6", 2), ("a byte past the body", 3)] {
+            for (what, fault) in
+                [("flipped byte in record 5", 0usize), ("record 5 under another key", 1), ("cut in record 6", 2), ("a byte past the body", 3)]
+            {
                 let mut spec = canned::Spec::new(&resp);
                 spec.suite = suite;
                 spec.record_size = 2_000;

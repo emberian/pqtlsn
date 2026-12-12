@@ -669,10 +669,7 @@ impl Sentry {
 
 /// The crates.io requests at `host` that read `names` ((crate, version)), one each, in order.
 pub fn version_requests(host: &str, names: &[(String, String)]) -> Res<Vec<pqtlsn_cli::notarize::Request>> {
-    Ok(names
-        .iter()
-        .map(|(krate, version)| pqtlsn_cli::notarize::Request::get(&format!("https://{host}/api/v1/crates/{krate}/{version}")))
-        .collect::<Result<Vec<_>, _>>()?)
+    names.iter().map(|(krate, version)| pqtlsn_cli::notarize::Request::get(&format!("https://{host}/api/v1/crates/{krate}/{version}"))).collect()
 }
 
 /// The template digests of one session's crates.io readings of `names` at `host`, in order, each

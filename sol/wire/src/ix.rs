@@ -552,8 +552,7 @@ pub const OPEN_CU: u32 = OPEN_BUDGET * 89;
 /// What a record costs in an `Open`'s budget besides its ciphertext bytes, in ciphertext bytes (its
 /// key block, its tag, the content-type decision, each query's extractor copied at its start and
 /// finished): many small records stop an `Open` sooner than few large. Measured in LiteSVM
-/// (`sol/program/tests/attribution.rs`, `a_record_s_open_cost_is_measured`); the fee prices a record's
-/// share of `Open`s by it (`crate::fees::cost::PROVER_LAMPORTS_PER_RECORD`).
+/// (`sol/program/tests/attribution.rs`, `a_record_s_open_cost_is_measured`).
 pub const RECORD_COST: u32 = 256;
 
 /// What a ciphertext byte costs the record opener of the committed suite

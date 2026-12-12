@@ -130,7 +130,17 @@ fn main() {
     // 2026-12-12; checksums do not change a batch's size).
     let room = |v1: bool| {
         let kp = pqtlsn_sol_seat::soltx::Keypair::from_seed(&[0x2a; 32]);
-        lf::post_room(|n| pqtlsn_sol_client::net::transaction(&[lix.post(kp.address(), att, &vec![0; n])], &[&kp], &[0; 32], 0, pqtlsn_sol_seat::soltx::CU_MAX, || Ok(v1)).is_ok())
+        lf::post_room(|n| {
+            pqtlsn_sol_client::net::transaction(
+                &[lix.post(kp.address(), att, &vec![0; n])],
+                &[&kp],
+                &[0; 32],
+                0,
+                pqtlsn_sol_seat::soltx::CU_MAX,
+                || Ok(v1),
+            )
+            .is_ok()
+        })
     };
     let (room_legacy, room_v1) = (room(false), room(true));
     let closure = lf::Lock {
@@ -167,7 +177,14 @@ fn main() {
         appraisal,
     };
     // The attested seat's appraisal: the listed image on the listed platform, on machine 0x99.
-    let ap = pqtlsn_sol_wire::accept::Appraisal { image: [0x6d; 32], platform: [0x70; 32], tcb_date: 1_700_000_000, tcb_eval: 17, status: 0, ppid_hash: [0x99; 32] };
+    let ap = pqtlsn_sol_wire::accept::Appraisal {
+        image: [0x6d; 32],
+        platform: [0x70; 32],
+        tcb_date: 1_700_000_000,
+        tcb_eval: 17,
+        status: 0,
+        ppid_hash: [0x99; 32],
+    };
     let (sr_listed, sr_attested) = (reading_of(addr(13), seat_a, None, false), reading_of(addr(30), attested, Some(ap), true));
     let mut account = vec![0u8; AttIx::account_len(&lock, 2, &lists).expect("the lists are accepted")];
     let t = pqtlsn_lockfile_attestation::Terms::parse(&create.data[1..]).expect("the create data parses");
@@ -421,17 +438,16 @@ fn main() {
         "close_by_requester": bix.close_settled(requester, req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
         "close_by_stranger": bix.close_settled(addr(28), req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
     });
-    // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit, queries]:
-    // the page's own requests (one request of the default limits, one query), one that declares
-    // none (the largest, as the program stores it) asking the most queries, and lists with
-    // declared limits.
+    // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit]: the
+    // page's own requests (one request of the default limits), one that declares none (the
+    // largest, as the program stores it), and lists with declared limits.
     let default_fees: Vec<serde_json::Value> = [0usize, 120, 1024, 1025, 12_296, rq::MAX_TEMPLATE]
         .iter()
         .flat_map(|&n| {
             let (records, bytes) = rq::default_limits(1);
-            [(n, 1u8, records, bytes, 1u8), (n, 1, 0, 0, rq::MAX_QUERIES as u8), (n, 4, 20, 30_000, 5), (n, 32, 3, 5 * 1024, 1)]
+            [(n, 1u8, records, bytes), (n, 1, 0, 0), (n, 4, 20, 30_000), (n, 32, 3, 5 * 1024)]
         })
-        .flat_map(|(n, requests, records, bytes, queries)| {
+        .flat_map(|(n, requests, records, bytes)| {
             [false, true].map(|checked| {
                 let asked = pqtlsn_sol_wire::fees::Asked {
                     template_len: n,
@@ -439,10 +455,17 @@ fn main() {
                     requests,
                     max_records: if records == 0 { rq::LARGEST_RECORDS } else { records },
                     max_bytes: if bytes == 0 { rq::MAX_BUFFER } else { bytes },
-                    queries,
                 };
                 let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
-                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes, queries])
+                serde_json::json!([
+                    n,
+                    checked,
+                    seat.total.to_string(),
+                    prover.expect("a pool request's").total.to_string(),
+                    requests,
+                    records,
+                    bytes
+                ])
             })
         })
         .collect();
@@ -464,9 +487,6 @@ fn main() {
         "close_template": ix_json(&bix.close_template(requester, req)),
         // The escrow page's pool request deadline: the client's default for its limits.
         "deadline_slots": pqtlsn_sol_client::answer::deadline_slots(1, rq::default_limits(1).1).to_string(),
-        // And for the response limit the page declares for a larger response (its weather preset,
-        // 8 KiB): [bytes, slots].
-        "deadline_slots_for": ([8192u32].map(|b| serde_json::json!([b, pqtlsn_sol_client::answer::deadline_slots(1, b).to_string()]))),
         // The fees the escrow page offers by default, as the client does for a seat it knows no
         // floors of (`answer::default_fees`): [template bytes, checked, seat fee, prover fee].
         "default_fees": default_fees,

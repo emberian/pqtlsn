@@ -58,7 +58,7 @@ fn main() {
     let tenc = [&(template.len() as u32).to_be_bytes()[..], template, &0u32.to_be_bytes()].concat();
     let tdigest = digest::template_digest(&H, &tenc);
     let results_at = rq::QUERY + 2 * rq::QUERY_SIZE + 64; // any offset past the queries: the head says where
-    // The rows of queries 1.., then the one response's entry.
+                                                          // The rows of queries 1.., then the one response's entry.
     let len = results_at + rq::RESULT_ROW_LEN + rq::ENTRY_LEN;
     let mut r = vec![0u8; len];
     put(&mut r, 0, &rq::MAGIC);
@@ -267,7 +267,13 @@ fn main() {
     // pad, its Commit carries the pad sealed to the recipient (bytes the page never opens), its
     // release concludes it SEALED, and its CreateRequest names the recipient.
     let masked_commit = digest::masked_commitment(&H, &masked);
-    let ss = Statement::Shared(Shared { release: Release::Sealed { masked_commit }, ..match s { Statement::Shared(x) => x, _ => unreachable!() } });
+    let ss = Statement::Shared(Shared {
+        release: Release::Sealed { masked_commit },
+        ..match s {
+            Statement::Shared(x) => x,
+            _ => unreachable!(),
+        }
+    });
     let ssb = ss.to_bytes();
     let sealed_pad = [0xa5u8; rq::SEALED_PAD_LEN];
     let mut cd = vec![0u8; ix::COMMIT_SEALED_LEN];
@@ -292,7 +298,16 @@ fn main() {
     put(&mut sr, rq::STATEMENT_DIGEST, &ss.digest(&H));
     put(&mut sr, rq::RESULTS, &((rq::QUERY + rq::QUERY_SIZE) as u32).to_le_bytes());
     put(&mut sr, rq::QUERY, &q0.encode());
-    let c2 = ix::CreateRequest { mode: rq::MODE_SELF, prover_fee: 0, provers: &[], engines: rq::ENGINES_ANY, answer: rq::ANSWER_SEALED, recipient, prover_pay: rq::PAY_ON_ANSWER, ..c };
+    let c2 = ix::CreateRequest {
+        mode: rq::MODE_SELF,
+        prover_fee: 0,
+        provers: &[],
+        engines: rq::ENGINES_ANY,
+        answer: rq::ANSWER_SEALED,
+        recipient,
+        prover_pay: rq::PAY_ON_ANSWER,
+        ..c
+    };
     let mut cb = vec![0u8; c2.len()];
     let n = c2.encode(ix::RequestBumps { request: 253, escrow: 255 }, &mut cb).expect("encodes");
     cb.truncate(n);
@@ -342,7 +357,8 @@ fn main() {
     head[rq::RESULT_KIND] = TYPE_NUMBER;
     head[rq::RESULT_LEN] = 10;
     put(&mut head, rq::RESULT_VALUE, b"1796934029");
-    let (body, len) = pqtlsn_sol_wire::account::event::request_event(&head, pqtlsn_sol_wire::account::event::CONCLUDED, &[0x33; 32], 531_994_988).expect("a head");
+    let (body, len) =
+        pqtlsn_sol_wire::account::event::request_event(&head, pqtlsn_sol_wire::account::event::CONCLUDED, &[0x33; 32], 531_994_988).expect("a head");
     out.push(format!(
         "\"request_event\":{{\"tag\":\"{}\",\"body\":\"{}\",\"request\":\"{}\",\"seat\":\"{}\",\"submitter\":\"{}\",\"state\":{},\"slot\":\"531994988\",\"value\":\"{}\",\"kind\":{}}}",
         hex(pqtlsn_sol_wire::account::event::REQUEST_TAG),
