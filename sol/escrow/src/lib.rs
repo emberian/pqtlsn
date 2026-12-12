@@ -430,6 +430,9 @@ pub struct Bet<'a> {
     terms_end: usize,
 }
 
+/// How a bet's lists are read from the bytes after its keys: the lists, and the bytes after them.
+type Lists<'a> = fn(&'a [u8]) -> Option<(Accept<'a>, &'a [u8])>;
+
 impl<'a> Bet<'a> {
     /// The bet in `d`: its magic, terms within their limits, valid neutral lists after them
     /// (`pqtlsn_sol_wire::accept::Accept::parse`), then exactly the attested evidence those lists
@@ -447,7 +450,7 @@ impl<'a> Bet<'a> {
         Self::shaped(d, Accept::split)
     }
 
-    fn shaped(d: &'a [u8], lists: fn(&'a [u8]) -> Option<(Accept<'a>, &'a [u8])>) -> Option<Self> {
+    fn shaped(d: &'a [u8], lists: Lists<'a>) -> Option<Self> {
         use layout::bet as B;
         if d.get(..8)? != B::MAGIC || d.len() < B::KEYS {
             return None;

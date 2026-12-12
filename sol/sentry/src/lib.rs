@@ -669,11 +669,14 @@ pub struct At<'a> {
     pub results: &'a [u8],
 }
 
+/// What [`at_of`] reads: the index, the per-request template digests, and the bytes after them.
+pub type AtData<'a> = (usize, &'a [[u8; 32]], &'a [u8]);
+
 /// The response an instruction reads, as its data carries it: `index u8 ‖ n u8 ‖ n` per-request
 /// template digests of 32 bytes (1 to `MAX_REQUESTS`, `index < n`); the index, the digests and the
 /// bytes after them. `None` for anything else.
 #[must_use]
-pub fn at_of(d: &[u8]) -> Option<(usize, &[[u8; 32]], &[u8])> {
+pub fn at_of(d: &[u8]) -> Option<AtData<'_>> {
     let (&index, rest) = d.split_first()?;
     let (&n, rest) = rest.split_first()?;
     let (index, n) = (usize::from(index), usize::from(n));

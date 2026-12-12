@@ -269,6 +269,14 @@ impl World {
         }
     }
 
+    /// [`World::send_asking`] at the limit `net::Chain::send` asks: the units a simulation under
+    /// the most a transaction may ask used, and the margin (`soltx::cu_limit`).
+    fn send_simulated(&mut self, label: &str, ixs: &[Instruction], payer: &Keypair, extra: &[&Keypair]) -> Result<u64, String> {
+        let probe = self.tx_asking(ixs, payer, extra, self.svm.latest_blockhash(), soltx::CU_MAX).map_err(|e| format!("{label}: {e}"))?;
+        let used = self.svm.simulate_transaction(probe).map_err(|e| format!("{label}: simulated: {:?}", e.err))?.meta.compute_units_consumed;
+        self.send_asking(label, ixs, payer, extra, soltx::cu_limit(used))
+    }
+
     /// The same, as a v0 transaction whose non-signer accounts (other than the invoked programs)
     /// come from an address lookup table active from slot zero.
     fn send_v0(&mut self, label: &str, ixs: &[Instruction]) -> Result<u64, String> {
@@ -4014,6 +4022,96 @@ fn the_release_carries_the_first_open() {
             assert_eq!(result(&w.data(&req)), result(&w.data(&twin)), "{what}: the outcome of the separate steps");
             assert_eq!(w.state(&req), rq::FULFILLED, "{what}");
             println!("{what}: release+open {cu} CU, buffer {} B", s.buffer().len());
+        }
+    }
+}
+
+/// Item 7 of the waste audit: a request's last `Open` rides with its finish when the rest of its
+/// records fits the budget beside the finish (`finish::work_left`, `finish::open_budget_beside_finish`,
+/// what `finish::open_finishing` decides by, computed before anything is sent). A 16.5 kB response is
+/// more than the seat's release opens with it (`release_and_open`); then, for a self request, the
+/// requester's one transaction opens the rest, settles and closes the buffer and the request, and
+/// for a pool request the prover's opens the rest, settles and closes its buffer, the requester's
+/// close following alone. Each sends one transaction fewer after the commitment than the separate
+/// steps, every transaction at the units its simulation used and the margin (so an `Open` at the
+/// budget beside the finish lands at the limit the client asks), and the outcome is the one the
+/// separate steps reach.
+#[test]
+fn the_last_open_rides_with_the_finish_one_transaction_fewer() {
+    use pqtlsn_sol_client::finish::{open_budget_beside_finish, work_left};
+    let result = |d: &[u8]| {
+        (d[rq::STATE], d[rq::RESULT_KIND], d[rq::RESULT_CODE..rq::RESULT_CODE + 4].to_vec(), d[rq::RESULT_VALUE..rq::RESULT_VALUE + 128].to_vec())
+    };
+    for v1 in [false, true] {
+        for pool in [false, true] {
+            let what = format!("v1 {v1}, pool {pool}");
+            let mut w = World::new();
+            w.v1 = v1;
+            let spec = canned::Spec::new(&http(&body_of(16_500)));
+            let (r, p) = (w.requester.insecure_clone(), if pool { w.prover.insecure_clone() } else { w.requester.insecure_clone() });
+            let run = |w: &mut World, nonce: u64, merged: bool| -> (Address, Vec<u8>, usize) {
+                let req = if pool { w.create_request(nonce, &price_query()) } else { w.create_self(nonce, &price_query()).unwrap() };
+                let sats = [nonce as u8 ^ 0x3a; 32];
+                let s = canned::session(&w.context_of(req, p.pubkey()), sats, [nonce as u8; 32], canned::records(&spec, &sats));
+                w.commit_by(req, &s, &p).unwrap();
+                let from = w.meter.rows.len();
+                let seat_payer = w.payer.insecure_clone();
+                let both = w.ix.release_and_open(seat_payer.pubkey(), req, w.seat, &s.masked(), &s.token, &w.data(&req)).unwrap();
+                w.send_simulated("release+open", &both, &seat_payer, &[]).unwrap();
+                assert_eq!(w.state(&req), rq::RELEASED, "{what}: more than the release opens");
+                let (d, buffer) = (w.data(&req), w.buffer_of(req));
+                let n = usize::from(d[rq::N_QUERIES]);
+                let beside = open_budget_beside_finish(d[rq::SUITE], n);
+                let left = work_left(&d, &w.data(&buffer)[rq::BUFFER_RECORDS..]).unwrap();
+                assert!(left <= beside, "{what}: the rest ({left}) fits beside the finish ({beside})");
+                let last = w.ix.open(p.pubkey(), req, &d, buffer, if merged { beside } else { pqtlsn_sol_client::open_budget(d[rq::SUITE], n) });
+                // The conclusion, as the client reads it before its transaction closes the request.
+                let probe = w.tx_asking(std::slice::from_ref(&last), &p, &[], w.svm.latest_blockhash(), soltx::CU_MAX).unwrap();
+                let after = w
+                    .svm
+                    .simulate_transaction(probe)
+                    .unwrap()
+                    .post_accounts
+                    .into_iter()
+                    .find(|(k, _)| raw(k) == req)
+                    .map(|(_, a)| solana_account::Account::from(a).data)
+                    .unwrap();
+                let settle = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
+                let close = w.ix.close_settled(r.pubkey(), req, &d, w.requester_token).unwrap();
+                if !merged && pool {
+                    // The prover opens the rest and settles; the requester closes (the buffer too).
+                    w.send_simulated("open", &[last], &p, &[]).unwrap();
+                    w.send_simulated("settle", &[settle], &p, &[]).unwrap();
+                    w.send_simulated("close", &close, &r, &[]).unwrap();
+                } else if !merged {
+                    w.send_simulated("open", &[last], &p, &[]).unwrap();
+                    let mut ixs = vec![settle];
+                    ixs.extend(close);
+                    w.send_simulated("settle+close", &ixs, &r, &[]).unwrap();
+                } else if pool {
+                    w.send_simulated("open+settle+close_buffer", &[last, settle, w.ix.close_buffer(req, p.pubkey())], &p, &[]).unwrap();
+                    assert!(w.svm.get_account(&buffer).is_none_or(|a| a.lamports == 0), "{what}: the prover's buffer closed");
+                    let close = w.ix.close_settled(r.pubkey(), req, &w.data(&req), w.requester_token).unwrap();
+                    assert_eq!(close.len(), 1, "{what}: the request's close alone");
+                    w.send_simulated("close", &close, &r, &[]).unwrap();
+                } else {
+                    let mut ixs = vec![last, settle];
+                    ixs.extend(close);
+                    w.send_simulated("open+settle+close", &ixs, &r, &[]).unwrap();
+                }
+                assert!(w.svm.get_account(&req).is_none_or(|a| a.lamports == 0), "{what}: the request is closed");
+                (req, after, w.meter.rows.len() - from)
+            };
+            let shown = |w: &World, n: usize| {
+                w.meter.rows[w.meter.rows.len() - n..].iter().map(|r| format!("{} {} CU {} B", r.0, r.1, r.2)).collect::<Vec<_>>().join(" | ")
+            };
+            let (_, merged, txs) = run(&mut w, 600, true);
+            let merged_rows = shown(&w, txs);
+            let (_, separate, twin) = run(&mut w, 610, false);
+            assert_eq!(result(&merged), result(&separate), "{what}: the outcome of the separate steps");
+            assert_eq!(merged[rq::STATE], rq::FULFILLED, "{what}");
+            assert_eq!((txs, twin), if pool { (3, 4) } else { (2, 3) }, "{what}: transactions after the commitment, merged and separate");
+            println!("{what}: merged {merged_rows}; separate {}", shown(&w, twin));
         }
     }
 }

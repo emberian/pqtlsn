@@ -443,7 +443,7 @@ fn early_secret_forgery(deviate: bool) {
             assert!(refused.is_err(), "the real chain refused the forgery");
             // The lying view shows it committed all the same.
             let shown = pqtlsn_sol_wire::release::Endorsement { resp_commit: r, ..s.endorsed };
-            assert!(self.view.post_commitment(&shown, &submitter(), 1, &s.pad));
+            assert!(self.view.post_commitment(&shown, &submitter(), 1, &posted_pad(s)));
             *self.held.lock().unwrap() = Some((sats, forged, r));
             Ok(())
         }
@@ -505,10 +505,10 @@ fn an_honest_prover_holds_nothing_that_opens_the_response_before_the_release() {
             // At this moment: nothing the prover holds opens record 0, the seat's endorsement
             // included.
             let opens = |c: &[u8]| open_record(c, &s.records[0]).is_some();
-            assert!(!opens(&s.pad), "the pad opens the response");
+            assert!(!opens(&posted_pad(s)), "the pad opens the response");
             assert!(s.statement.windows(32).all(|w| !opens(w)), "a value in the statement opens the response");
             assert!(s.endorsement.windows(32).all(|w| !opens(w)), "a value in the endorsement opens the response");
-            *self.held.lock().unwrap() = Some((s.statement.to_vec(), s.pad, s.records.to_vec()));
+            *self.held.lock().unwrap() = Some((s.statement.to_vec(), posted_pad(s), s.records.to_vec()));
             FakeCommitter { chain: self.chain.clone(), submitter: submitter() }.commit(s)
         }
     }
@@ -782,4 +782,12 @@ fn an_asymmetric_hello_on_an_authenticated_only_request_is_refused_before_any_wo
     let ends = served.join().unwrap();
     assert_eq!(ends[0].as_ref().err(), Some(&MpcError::Refused(rule.why())), "the seat's own end says why");
     let _ = std::fs::remove_file(&journal);
+}
+
+/// The pad a public request's commitment posts (its opening).
+fn posted_pad(s: &Submission<'_>) -> [u8; 32] {
+    match &s.opening {
+        pqtlsn_sol_seat::commit::Opening::Posted { pad, .. } => *pad,
+        pqtlsn_sol_seat::commit::Opening::Sealed { .. } => panic!("a public request posts its pad"),
+    }
 }

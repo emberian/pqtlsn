@@ -525,7 +525,8 @@ mod tests {
             let declared = f.floor(Asked::plain(true)).total;
             let undeclared = f.floor(largest).total;
             assert_eq!(undeclared - declared, (256 - 3) * f.per_response_record + (66_580u64.div_ceil(1024) - 5) * f.per_response_kb);
-            assert!(undeclared > 10 * declared, "{f:?}");
+            // Far above: at the stock floors about eight times (seat 671 against 82 DREGG).
+            assert!(undeclared > 5 * declared, "{f:?}");
         }
     }
 

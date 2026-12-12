@@ -263,7 +263,7 @@ fn closer(g: Global, image: Image, d: usize, booted: i64, retired: mpsc::Receive
         }
     };
     if !pending.is_empty() {
-        crate::seat_host::say(&log, "earlier_boot_seats", &[("seats", pending.iter().map(|s| crate::out::b58(s)).collect::<Vec<_>>().join(","))]);
+        crate::seat_host::say(&log, "earlier_boot_seats", &[("seats", pending.iter().map(crate::out::b58).collect::<Vec<_>>().join(","))]);
     }
     loop {
         pending.retain(|seat| match c.close(seat) {

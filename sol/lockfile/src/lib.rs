@@ -553,8 +553,10 @@ impl<'a> Terms<'a> {
         Ok(t)
     }
 
-    /// The bytes of an attestation of these terms ([`len`]).
+    /// The bytes of an attestation of these terms ([`len`]): an account's size, never zero, so
+    /// there is no `is_empty` to go with it.
     #[must_use]
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         len(usize::from(self.n_entries), usize::from(self.quorum), self.heap_len as usize, self.accept.encoded_len())
     }

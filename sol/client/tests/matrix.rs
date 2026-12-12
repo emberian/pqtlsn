@@ -173,6 +173,8 @@ struct World {
     sent: Vec<String>,
     /// Every instruction's data sent, for the runs that assert a secret was never posted.
     tx_data: Vec<Vec<u8>>,
+    /// The log lines of the last transaction that landed.
+    logs: Vec<String>,
     /// Why the last chain call of the session failed, for the report.
     errors: Vec<String>,
 }
@@ -227,6 +229,7 @@ impl World {
             nonce: 0,
             sent: Vec::new(),
             tx_data: Vec::new(),
+            logs: Vec::new(),
             errors: Vec::new(),
         };
         let o = w.seat_owner.insecure_clone();
@@ -251,7 +254,7 @@ impl World {
         };
         self.sent.push(label.to_string());
         self.tx_data.extend(ixs.iter().map(|i| i.data.clone()));
-        self.svm.send_transaction(tx).map(|_| ()).map_err(|e| format!("{label}: {:?} {}", e.err, e.meta.logs.join("\n")))
+        self.svm.send_transaction(tx).map(|m| self.logs = m.logs).map_err(|e| format!("{label}: {:?} {}", e.err, e.meta.logs.join("\n")))
     }
 
     fn slot(&self) -> u64 {
@@ -666,6 +669,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
     // Settle: the seat for its release, the prover by the request's rule (FULFILLED always pays).
     let settle = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
     w.send("settle", &[settle], &payer, &[])?;
+    let settled = request_events(&w.logs);
     let after = [w.balance(&w.prover_token), w.balance(&w.seat_token), w.balance(&w.requester_token)];
     let pool = r.mode == policy::Mode::Pool;
     let paid = [after[0] - before[0], after[1] - before[1], after[2].saturating_sub(before[2])];
@@ -685,7 +689,30 @@ fn run(c: &Combination) -> Result<Ran, String> {
     if !w.data(&req).is_empty() {
         return Err("the request account is still there after its close".into());
     }
+    drop(w);
+    // With the request closed (and its seat), the receipt verifies from the request's ledger
+    // alone: the Settle's pqtlsn/request event records the commitment and the seat's link key.
+    let [body] = &settled[..] else { return Err(format!("the Settle logged {} request events", settled.len())) };
+    let committed = pqtlsn_sol_seat::receipt::Committed::of_event(body, &req).ok_or("the Settle's event is not this request's")?;
+    pqtlsn_sol_seat::receipt::verify_committed(&receipt, &chain.cluster(), &req, &committed)
+        .map_err(|e| format!("the receipt does not verify from the event after the request closed: {e}"))?;
+    let mut other = committed;
+    other.seat_link_key[0] ^= 1;
+    if pqtlsn_sol_seat::receipt::verify_committed(&receipt, &chain.cluster(), &req, &other).is_ok() {
+        return Err("the receipt verifies against an event naming another seat link key".into());
+    }
     Ok(Ran { answer, paid })
+}
+
+/// The `pqtlsn/request` event bodies (`account::event::REQUEST_TAG`) in a transaction's log lines.
+fn request_events(logs: &[String]) -> Vec<Vec<u8>> {
+    logs.iter()
+        .filter_map(|l| l.strip_prefix("Program data: "))
+        .filter_map(|l| match &l.split(' ').map(|p| pqtlsn_crypto::base64_decode(p.as_bytes())).collect::<Vec<_>>()[..] {
+            [Some(tag), Some(body)] if tag.as_slice() == account::event::REQUEST_TAG => Some(body.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The rest of a sealed request's run, after its session: the seat's release concluded it SEALED

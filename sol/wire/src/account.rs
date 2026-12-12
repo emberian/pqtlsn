@@ -1741,7 +1741,14 @@ mod tests {
             )
         };
         const { assert!(SEAT_LINK_KEY + 32 == PROVERS && PROVERS + 32 * MAX_PROVERS == APPRAISAL) };
-        const { assert!(MASKED_COMMIT == RECIPIENT + 32 && MASKED == MASKED_COMMIT + 32 && SEALED_PAD + SEALED_PAD_LEN == HEAD_LEN && HEAD_LEN % 8 == 0) };
+        const {
+            assert!(
+                MASKED_COMMIT == RECIPIENT + 32
+                    && MASKED == MASKED_COMMIT + 32
+                    && SEALED_PAD + SEALED_PAD_LEN == HEAD_LEN
+                    && HEAD_LEN.is_multiple_of(8)
+            )
+        };
         const { assert!(SEALED_PAD_LEN == crate::release::MASKED_LEN + 48 && ANSWER == N_PROVERS + 1) };
     }
 

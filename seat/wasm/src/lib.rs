@@ -319,7 +319,16 @@ fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>, releaser: Arc<HostRele
         journal: Some(Arc::new(HostJournal { program: c.program, seat: address, kept: Mutex::new(Vec::new()) })),
         address,
         owner,
-        fees: pqtlsn_sol_wire::fees::Floors { base: c.min_seat_fee, checked: c.min_seat_fee_checked, per_kb: c.min_seat_fee_per_kb },
+        // The arguments name no floor for a batch's requests or the response's records and KiB
+        // beyond its allowance: like the other floors' defaults, none.
+        fees: pqtlsn_sol_wire::fees::Floors {
+            base: c.min_seat_fee,
+            checked: c.min_seat_fee_checked,
+            per_kb: c.min_seat_fee_per_kb,
+            per_request: 0,
+            per_response_record: 0,
+            per_response_kb: 0,
+        },
         release_key,
         prover_accounts: None,
         sessions: Sessions::default(),

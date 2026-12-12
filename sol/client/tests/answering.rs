@@ -472,8 +472,8 @@ const PARTIES: [&str; 28] = [
     "updater",
 ];
 
-/// The parties seat `w` lists (`prover_accounts`): it prepares sessions for their prover keys, and
-/// serves chain sessions to them alone.
+/// The parties seats `w` and `v` list (`prover_accounts`): they prepare sessions for their prover
+/// keys, and serve chain sessions to them alone.
 const WARM_PARTIES: [&str; 2] = ["warm", "warmself"];
 
 fn global(w: &World, party: &str) -> Global {
@@ -568,7 +568,7 @@ fn world() -> &'static World {
         // The seats, made by `seat create`'s code in the "seats" profile; then every profile has
         // their entries (how a prover reaches them), the seats check servers under the test roots,
         // and `r` takes nothing it is offered here.
-        let ports: Vec<(&'static str, u16)> = ["a", "b", "r", "w"].into_iter().map(|n| (n, free_port())).collect();
+        let ports: Vec<(&'static str, u16)> = ["a", "b", "r", "w", "v"].into_iter().map(|n| (n, free_port())).collect();
         {
             let mut c = ctx(&w, "seats");
             let mut out = Out::new(true);
@@ -584,8 +584,8 @@ fn world() -> &'static World {
             if n == "r" {
                 s.min_fee = 1_000 * Floors::SEAT.base;
             }
-            // `w` holds sessions prepared ahead for the provers it lists.
-            if n == "w" {
+            // `w` and `v` hold sessions prepared ahead for the provers they list.
+            if n == "w" || n == "v" {
                 serve.limits.get_or_insert_with(Default::default).prepared =
                     Some(pqtlsn_cli::daemon::PreparedLimits { per_key: Some(1), max: Some(1), ttl_s: Some(600), puzzle_bits: None });
                 for party in WARM_PARTIES {
@@ -594,7 +594,7 @@ fn world() -> &'static World {
                     s.prover_accounts.insert(pqtlsn_crypto::hex(&pin), base58(&c.keypair().unwrap().address()));
                 }
             }
-            w.seats.insert(["a", "b", "r", "w"].into_iter().find(|x| x == n).unwrap(), pqtlsn_sol_client::net::addr("seat", s.account.as_ref().unwrap()).unwrap());
+            w.seats.insert(["a", "b", "r", "w", "v"].into_iter().find(|x| x == n).unwrap(), pqtlsn_sol_client::net::addr("seat", s.account.as_ref().unwrap()).unwrap());
         }
         for p in file.profiles.values_mut() {
             p.seats.clone_from(&seats);
@@ -1901,14 +1901,15 @@ fn a_warm_pool_serves_a_pool_request_made_after_its_session() {
 /// A held session is taken only for its own seat and the link key its far end proved: a request
 /// through another seat runs cold and leaves it held; asked for its seat under another link key
 /// (the seat's account changed), the pool hands out nothing and drops it. A pool entry for `w` that
-/// dials another seat's daemon gets no session at all (the far end does not prove `w`'s key), and a
-/// seat that prepares for no prover it lists refuses and rests.
+/// dials another seat's daemon (`v`, which would prepare for this prover) gets no session at all:
+/// the far end does not prove `w`'s key. A seat that prepares for no prover it lists refuses and
+/// rests.
 #[test]
 fn a_held_session_is_bound_only_for_its_seat_and_the_link_key_it_proved() {
     let w = world();
     let _g = support::serial();
     let (seat, a) = (w.seats["w"], w.seats["a"]);
-    let a_tcp = ctx(w, "warm").profile.seats["a"].tcp.clone().unwrap();
+    let v_tcp = ctx(w, "warm").profile.seats["v"].tcp.clone().unwrap();
     let pool = warm_pool(w, "warm", &[("w", None), ("a", None)], warm_settings(None));
     let seen = events_until(&pool, 300, ready(seat));
     let rests = |e: &warm::Event| matches!(e, warm::Event::Rests { seat: s, .. } if *s == a);
@@ -1934,8 +1935,8 @@ fn a_held_session_is_bound_only_for_its_seat_and_the_link_key_it_proved() {
     assert_eq!(held(&pool, seat), 0, "dropped");
     assert!(pool.events().contains(&warm::Event::LinkChanged { seat }));
     drop(pool);
-    // An entry for `w` that dials `a`'s daemon: the far end presents `a`'s key, refused at its hello.
-    let wrong = warm_pool(w, "warm", &[("w", Some(a_tcp))], warm_settings(None));
+    // An entry for `w` that dials `v`'s daemon: the far end presents `v`'s key, refused at its hello.
+    let wrong = warm_pool(w, "warm", &[("w", Some(v_tcp))], warm_settings(None));
     let seen = events_until(&wrong, 120, |e| matches!(e, warm::Event::Rests { seat: s, .. } if *s == seat));
     assert!(seen.iter().all(|e| !matches!(e, warm::Event::Ready { .. })), "{seen:?}");
     let warm::Event::Rests { why, .. } = seen.last().unwrap() else { unreachable!() };
@@ -1990,10 +1991,16 @@ fn cuttable(port: u16) -> (String, Arc<Mutex<Vec<TcpStream>>>) {
         for c in l.incoming().flatten() {
             let Ok(up) = TcpStream::connect(("127.0.0.1", port)) else { continue };
             kept.lock().unwrap().extend([c.try_clone().unwrap(), up.try_clone().unwrap()]);
-            let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
-            let (mut c, mut up) = (c, up);
-            std::thread::spawn(move || std::io::copy(&mut c, &mut up2));
-            std::thread::spawn(move || std::io::copy(&mut up, &mut c2));
+            // Either side's end ends both: the seat sees the prover hang up, as without the relay.
+            let pipe = |mut from: TcpStream, mut to: TcpStream| {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = from.shutdown(std::net::Shutdown::Both);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                })
+            };
+            pipe(c.try_clone().unwrap(), up.try_clone().unwrap());
+            pipe(up, c);
         }
     });
     (at, open)
