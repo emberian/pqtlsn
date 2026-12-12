@@ -139,9 +139,7 @@ impl Event {
             }
             Self::Expired { seat } => format!("warm: a session with seat {} was not taken in time and is dropped; preparing another", b58(seat)),
             Self::LinkChanged { seat } => format!("warm: seat {}'s account names another link key: its held sessions are dropped", b58(seat)),
-            Self::Rests { seat, why, rest } => {
-                format!("warm: seat {} prepares no session now ({why}); asked again in {} s", b58(seat), rest.as_secs())
-            }
+            Self::Rests { seat, why, rest } => format!("warm: seat {} prepares no session now ({why}); asked again in {} s", b58(seat), rest.as_secs()),
         }
     }
 }
@@ -263,15 +261,7 @@ impl Pool {
     /// a class whose server `url` completes a handshake in, and whose configuration `fits` the
     /// request; a session that was preparing for `seat` is waited for (up to `wait`). A held
     /// session with `seat` under another link key is dropped: its seat's account changed.
-    pub fn take(
-        &self,
-        seat: &Address,
-        link: &[u8; 32],
-        url: &HttpsUrl,
-        roots: &[Vec<u8>],
-        wait: Duration,
-        fits: impl Fn(&Config) -> bool,
-    ) -> Option<Taken> {
+    pub fn take(&self, seat: &Address, link: &[u8; 32], url: &HttpsUrl, roots: &[Vec<u8>], wait: Duration, fits: impl Fn(&Config) -> bool) -> Option<Taken> {
         {
             let st = self.inner.lock();
             if !st.held.iter().any(|h| h.seat == *seat) && !st.filling.iter().any(|(s, _)| s == seat) {
@@ -347,16 +337,12 @@ impl Pool {
             .map(|s| {
                 let held: Vec<&Held> = st.held.iter().filter(|h| h.seat == s.address).collect();
                 let filling = st.filling.iter().filter(|(a, _)| *a == s.address).count();
-                let rest =
-                    st.resting.get(&s.address).filter(|(t, ..)| *t > now).map(|(t, why, _)| format!(", resting {} s ({why})", (*t - now).as_secs()));
+                let rest = st.resting.get(&s.address).filter(|(t, ..)| *t > now).map(|(t, why, _)| format!(", resting {} s ({why})", (*t - now).as_secs()));
                 format!(
                     "seat {}: {} held{}, {filling} preparing{}",
                     b58(&s.address),
                     held.len(),
-                    held.iter()
-                        .map(|h| h.until.saturating_duration_since(now).as_secs())
-                        .min()
-                        .map_or_else(String::new, |s| format!(" (the first for {s} s more)")),
+                    held.iter().map(|h| h.until.saturating_duration_since(now).as_secs()).min().map_or_else(String::new, |s| format!(" (the first for {s} s more)")),
                     rest.unwrap_or_default()
                 )
             })
@@ -382,9 +368,7 @@ pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine:
     let seat = q.seats[0];
     let crate::answer::Reach::Tcp(tcp) = crate::answer::reach(ctx, &seat).ok()? else { return None };
     let roots = crate::answer::server_roots(ctx).ok()?;
-    let (group, suite) =
-        pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, pqtlsn_cli::notarize::SuiteChoice::Auto, &roots)
-            .ok()?;
+    let (group, suite) = pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, pqtlsn_cli::notarize::SuiteChoice::Auto, &roots).ok()?;
     let list = pqtlsn_cli::notarize::mpc_requests(&q.requests).ok()?;
     let class = Class {
         engine,

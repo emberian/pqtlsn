@@ -120,13 +120,7 @@ fn relayed_quorum_with_a_joint_request() {
     session.parties[1].wire_log = Some(log);
     let mut tcp = std::net::TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    let r = pqtlsn_mpc::notarize(
-        &mut session,
-        &mut tcp,
-        common::HOST,
-        &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[key_range()])],
-        pqtlsn_mpc::Timing::default(),
-    );
+    let r = pqtlsn_mpc::notarize(&mut session, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[key_range()])], pqtlsn_mpc::Timing::default());
     drop(tcp);
     let seen = server.join().unwrap();
     let _ = relay.join();

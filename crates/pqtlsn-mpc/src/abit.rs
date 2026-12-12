@@ -181,11 +181,37 @@ impl AuthBits {
         }
     }
 
-    /// Remove and return the last `count` rows.
+    /// Remove and return the last `count` rows. The shorter part is the one copied: when most of
+    /// the rows go (the proof's rows from a pool made for it), the buffers move out with them, and
+    /// the pool is left with a copy of what stays rather than its whole capacity.
     pub fn take(&mut self, count: usize) -> Self {
         assert!(count <= self.len(), "authenticated-bit pool exhausted");
-        let at = self.len() - count;
-        Self { w: self.w, me: self.me, bits: self.bits.split_off(at), macs: self.macs.split_off(at * self.w), keys: self.keys.split_off(at * self.w) }
+        let (at, w) = (self.len() - count, self.w);
+        if at >= count {
+            return Self { w, me: self.me, bits: self.bits.split_off(at), macs: self.macs.split_off(at * w), keys: self.keys.split_off(at * w) };
+        }
+        let mut out = Self {
+            w,
+            me: self.me,
+            bits: core::mem::take(&mut self.bits),
+            macs: core::mem::take(&mut self.macs),
+            keys: core::mem::take(&mut self.keys),
+        };
+        self.bits = out.bits[..at].to_vec();
+        self.macs = out.macs[..at * w].to_vec();
+        self.keys = out.keys[..at * w].to_vec();
+        out.bits.drain(..at);
+        out.macs.drain(..at * w);
+        out.keys.drain(..at * w);
+        out
+    }
+
+    /// Room for `more` rows past the current ones, in one allocation (appends that grow a vector
+    /// by doubling hold the old and the new buffer at once, and free the old one unwiped).
+    pub fn reserve(&mut self, more: usize) {
+        self.bits.reserve(more);
+        self.macs.reserve(more * self.w);
+        self.keys.reserve(more * self.w);
     }
 
     pub fn append(&mut self, mut other: Self) {
@@ -654,6 +680,9 @@ impl Party {
     /// Top the pool of random authenticated bits up to at least `count`.
     pub fn ensure_abits(&mut self, count: usize) -> Result<()> {
         const BATCH: usize = 1 << 20;
+        // Each batch rounds up to eight rows.
+        let more = count.saturating_sub(self.pre.pool.len());
+        self.pre.pool.reserve(more + 8 * more.div_ceil(BATCH));
         while self.pre.pool.len() < count {
             let need = (count - self.pre.pool.len()).min(BATCH);
             let fresh = self.gen_abits(need)?;
@@ -711,6 +740,32 @@ impl Party {
 pub(crate) mod tests {
     use super::*;
     use crate::party::{all_ok, local_parties, run_all};
+
+    /// `take` returns the last rows and leaves the others, whichever part it copies.
+    #[test]
+    fn take_returns_the_last_rows_either_way() {
+        let rows = |n: usize| {
+            let mut a = AuthBits::zeros(3, 1, n);
+            for i in 0..n {
+                a.bits[i] = (i % 2) as u8;
+                for s in 0..2 {
+                    a.macs[2 * i + s] = (i * 10 + s) as u128;
+                    a.keys[2 * i + s] = (i * 100 + s) as u128;
+                }
+            }
+            a
+        };
+        for (len, count) in [(10, 3), (10, 7), (10, 10), (10, 0), (10, 5)] {
+            let mut a = rows(len);
+            let t = a.take(count);
+            let (whole, at) = (rows(len), len - count);
+            assert_eq!((a.len(), t.len()), (at, count));
+            assert_eq!(a.bits, whole.bits[..at]);
+            assert_eq!(a.macs, whole.macs[..2 * at]);
+            assert_eq!(t.bits, whole.bits[at..]);
+            assert_eq!(t.keys, whole.keys[2 * at..]);
+        }
+    }
 
     /// The MAC relation between every ordered pair, and the reconstructed bits.
     pub(crate) fn check_shares(shares: &[AuthBits], deltas: &[u128]) -> Vec<u8> {

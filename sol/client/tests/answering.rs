@@ -218,15 +218,7 @@ impl Validator {
         svm.set_sysvar(&clock);
         svm.set_account(DREGG_MINT_MAINNET, account(&TOKEN_2022, 10_000_000, token::mint(&DREGG_MINT_MAINNET, u64::MAX / 2))).unwrap();
         let recent = Mutex::new(VecDeque::from([svm.latest_blockhash().to_bytes()]));
-        Arc::new(Self {
-            svm: Mutex::new(svm),
-            recent,
-            ws: Ws::default(),
-            landed: Mutex::new(HashMap::new()),
-            asked: Mutex::new(Vec::new()),
-            silenced: Mutex::new(None),
-            muted: Mutex::new(None),
-        })
+        Arc::new(Self { svm: Mutex::new(svm), recent, ws: Ws::default(), landed: Mutex::new(HashMap::new()), asked: Mutex::new(Vec::new()), silenced: Mutex::new(None), muted: Mutex::new(None) })
     }
 
     /// The cluster at `slot`, its clock's time left as it is (a statement's time is the wall
@@ -254,11 +246,7 @@ impl Validator {
         let Some(who) = *self.muted.lock().unwrap() else { return false };
         let keys = tx.message.static_account_keys();
         raw(&keys[0]) == who
-            && tx
-                .message
-                .instructions()
-                .iter()
-                .any(|i| raw(&keys[usize::from(i.program_id_index)]) == PROGRAM && i.data.first() == Some(&pqtlsn_sol_wire::ix::OPEN))
+            && tx.message.instructions().iter().any(|i| raw(&keys[usize::from(i.program_id_index)]) == PROGRAM && i.data.first() == Some(&pqtlsn_sol_wire::ix::OPEN))
     }
 
     /// A funded key: SOL, and its associated DREGG account holding [`FUNDED`].
@@ -349,14 +337,7 @@ impl Validator {
 
     /// The accounts of `program` that `filters` take, with their bytes.
     fn taken(&self, program: &Address, filters: &[Value]) -> HashMap<Address, Vec<u8>> {
-        self.svm
-            .lock()
-            .unwrap()
-            .get_program_accounts(program)
-            .into_iter()
-            .filter(|(_, a)| filtered(filters, &a.data))
-            .map(|(k, a)| (k, a.data))
-            .collect()
+        self.svm.lock().unwrap().get_program_accounts(program).into_iter().filter(|(_, a)| filtered(filters, &a.data)).map(|(k, a)| (k, a.data)).collect()
     }
 
     /// After a transaction landed: each subscription told of every account its filters take that
@@ -468,9 +449,7 @@ impl Validator {
                 let mut svm = self.svm.lock().unwrap();
                 let mut recent = self.recent.lock().unwrap();
                 if !recent.contains(&tx.message.recent_blockhash().to_bytes()) {
-                    return Err(
-                        json!({"code": -32002, "message": "Transaction simulation failed", "data": {"err": "BlockhashNotFound", "logs": []}}),
-                    );
+                    return Err(json!({"code": -32002, "message": "Transaction simulation failed", "data": {"err": "BlockhashNotFound", "logs": []}}));
                 }
                 match svm.send_transaction(tx.clone()) {
                     Ok(meta) => {
@@ -1927,12 +1906,7 @@ fn the_last_open_of_a_large_answer_carries_its_finish() {
     let sc = ctx(w, "bigself");
     let req = answer::create(&sc, &q, &out).unwrap().request;
     let ans = answer::answer_and_finish(&sc, &req, &q, pqtlsn_mpc::session::Engine::Authenticated, &out).unwrap();
-    assert!(
-        ans.finished,
-        "settled and closed with the last Open: {:?}; for the request: {:?}",
-        ans.landed.iter().map(|l| l.line()).collect::<Vec<_>>(),
-        tags_for(from, &req)
-    );
+    assert!(ans.finished, "settled and closed with the last Open: {:?}; for the request: {:?}", ans.landed.iter().map(|l| l.line()).collect::<Vec<_>>(), tags_for(from, &req));
     assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)), "the answer, read from the simulated conclusion");
     assert!(w.v.data(&req).is_none() && w.v.data(&buffer(&key(w, "bigself").address(), &req)).is_none(), "the request and its buffer are closed");
     let opens: Vec<Vec<u8>> = tags_for(from, &req).into_iter().filter(|t| t.contains(&ix::OPEN)).collect();
@@ -2000,11 +1974,7 @@ fn the_seat_opens_a_release_its_prover_left_unopened_and_is_paid() {
     assert_eq!(d[rq::STATE], rq::FULFILLED, "{:?}", lines.lock().unwrap());
     let seat_opens = w.v.asked.lock().unwrap()[from..]
         .iter()
-        .filter(|t| {
-            t.ixs.iter().any(|i| {
-                i.program == PROGRAM && i.data.first() == Some(&ix::OPEN) && i.accounts.first().map(|m| m.address) == Some(seat_key.address())
-            })
-        })
+        .filter(|t| t.ixs.iter().any(|i| i.program == PROGRAM && i.data.first() == Some(&ix::OPEN) && i.accounts.first().map(|m| m.address) == Some(seat_key.address())))
         .count();
     assert!(seat_opens >= 1, "the seat's own Opens concluded it");
     // Concluded: the seat settles a round after it first sees it settleable (the others' turn).
@@ -2369,9 +2339,7 @@ fn a_request_whose_server_takes_another_group_than_the_held_session_runs_cold() 
     events_until(&pool, 300, ready(seat));
     let q = question(w.closing, vec![seat], true, None);
     let req = create(w, &q).request;
-    let ans = answered(
-        answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &Out::new(true)).unwrap(),
-    );
+    let ans = answered(answer::attempt(&ctx(w, "warm"), &req, &q, None, pqtlsn_mpc::session::Engine::Authenticated, None, Some(&pool), &Out::new(true)).unwrap());
     assert!(!ans.prepared, "the MLKEM1024 session was not bound to a request its server cannot take");
     assert_eq!((ans.state, ans.values[0].as_deref(), ans.seat), (rq::FULFILLED, Some(PRICE), seat));
     assert_eq!(held(&pool, seat), 1, "the held session is untouched");
@@ -2537,9 +2505,8 @@ fn a_second_keeper_stands_down_while_the_firsts_refresh_is_in_flight() {
     // What keeper B (asking seat b) sees: the requests in flight it counts, and whether it asks.
     let b_asks = || {
         let me = cb.keypair().unwrap().address();
-        let flights = in_flight(&cb, &topic, &me).unwrap();
-        let theirs: Vec<Vec<(Address, Option<pqtlsn_sol_wire::accept::Appraisal>)>> =
-            flights.iter().map(|f| f.seats.iter().map(|s| (*s, None)).collect()).collect();
+        let flights = in_flight(&cb, &topic, &me).unwrap().flights;
+        let theirs: Vec<Vec<(Address, Option<pqtlsn_sol_wire::accept::Appraisal>)>> = flights.iter().map(|f| f.seats.iter().map(|s| (*s, None)).collect()).collect();
         let (_, now) = cb.chain.clock().unwrap();
         (flights.iter().map(|f| f.request).collect::<Vec<_>>(), pays_uncovered(std::slice::from_ref(&d), &theirs, &[(b, None)], now))
     };
@@ -2559,6 +2526,9 @@ fn a_second_keeper_stands_down_while_the_firsts_refresh_is_in_flight() {
     assert_eq!(b_asks().0, vec![second], "within one session of its opening it still counts");
     w.v.warp(opened + answer::session_slots(1));
     assert_eq!(b_asks(), (vec![], true), "older than one session: B asks");
+    let me = cb.keypair().unwrap().address();
+    let overdue: Vec<(Address, Address)> = in_flight(&cb, &topic, &me).unwrap().overdue.iter().map(|f| (f.request, f.requester)).collect();
+    assert_eq!(overdue, vec![(second, ca.keypair().unwrap().address())], "open past its session: overdue, its requester named");
     // A decoy no listed seat would serve for its fee.
     let mut cheap = q.clone();
     cheap.seat_fee = Some(1);
@@ -2634,11 +2604,7 @@ fn a_pool_prover_wakes_on_a_request_opening_and_polls_while_the_websocket_is_dow
     std::thread::sleep(Duration::from_millis(500));
     let (second, made) = open();
     assert!(looked_at(&second, made).is_some(), "seen at a poll while the websocket is down: {:?}", lines.lock().unwrap());
-    assert!(
-        lines.lock().unwrap().iter().any(|(_, l)| l.starts_with("no subscription to the program's open pool requests")),
-        "{:?}",
-        lines.lock().unwrap()
-    );
+    assert!(lines.lock().unwrap().iter().any(|(_, l)| l.starts_with("no subscription to the program's open pool requests")), "{:?}", lines.lock().unwrap());
     // Back: subscribed again (after its backoff), and woken again.
     w.v.ws.down.store(false, Ordering::SeqCst);
     subscriptions(base + 2);
@@ -2714,11 +2680,7 @@ fn escrow(w: &World) -> pqtlsn_sol_client::escrow::EscrowIx {
     LOADED.get_or_init(|| {
         let so = std::env::var_os("SOL_ESCROW_SO")
             .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_escrow.so"), PathBuf::from);
-        w.v.svm
-            .lock()
-            .unwrap()
-            .add_program_from_file(ESCROW, &so)
-            .unwrap_or_else(|e| panic!("the escrow built for LiteSVM (ci.yml), {}: {e:?}", so.display()));
+        w.v.svm.lock().unwrap().add_program_from_file(ESCROW, &so).unwrap_or_else(|e| panic!("the escrow built for LiteSVM (ci.yml), {}: {e:?}", so.display()));
     });
     pqtlsn_sol_client::escrow::EscrowIx { program: ESCROW, mint: DREGG_MINT_MAINNET }
 }
@@ -2873,7 +2835,7 @@ fn a_weather_refund_releases_on_reported_rain_and_refunds_otherwise() {
     let (fee, taken) = payee_asks(w, "buyer", &pay, url, neutral);
     let refused = taken.unwrap_err();
     assert!(refused.contains("NOT_MET"), "0 mm does not meet > 2.5: {refused}");
-    let early = escrow_cli(w, "seller", &["settle", &dry]).err().expect("nothing to settle before the deadline");
+    let early = escrow_cli(w, "seller", &["settle", &dry]).expect_err("nothing to settle before the deadline");
     assert!(early.contains("nothing to settle yet"), "{early}");
     let refund_after = pqtlsn_escrow::Payment::read(&w.v.data(&pay).unwrap()).unwrap().refund_after();
     clock_at(w, refund_after + 1);
@@ -2899,9 +2861,8 @@ fn a_release_bounty_pays_the_maintainer_once_the_version_is_published() {
     clock_at(w, wall());
     let own = w.seats["b"];
     let maintainer = key(w, "maintainer").address();
-    let spki = pqtlsn_crypto::hex(
-        &answer::server_key_at(&stand_in_url(w.crate_version, "/").url, &answer::server_roots(&ctx(w, "seats")).unwrap()).unwrap(),
-    );
+    let spki =
+        pqtlsn_crypto::hex(&answer::server_key_at(&stand_in_url(w.crate_version, "/").url, &answer::server_roots(&ctx(w, "seats")).unwrap()).unwrap());
     let path = "/api/v1/crates/serde/1.0.219";
     let url = format!("https://{}:{}{path}", support::HOST, w.crate_version);
     let (image, platform) = (pqtlsn_crypto::hex(&[0x6d; 32]), pqtlsn_crypto::hex(&[0x70; 32]));

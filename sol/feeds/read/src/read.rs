@@ -490,11 +490,9 @@ mod tests {
         let two = [attested(20, good), attested(21, good)];
         let a = run(&two, &p, |a| agree(&FakePda, &p, a, NOW)).unwrap();
         assert_eq!((a.value, a.count), (&b"7"[..], 2), "two attested seats nobody listed, each counted");
-        for (why, other) in [
-            ("another image", Appraisal { image: [0x6e; 32], ..good }),
-            ("another platform", Appraisal { platform: [0x7e; 32], ..good }),
-            ("below the floors", Appraisal { tcb_eval: 16, ..good }),
-        ] {
+        for (why, other) in
+            [("another image", Appraisal { image: [0x6e; 32], ..good }), ("another platform", Appraisal { platform: [0x7e; 32], ..good }), ("below the floors", Appraisal { tcb_eval: 16, ..good })]
+        {
             let ls = [attested(20, good), attested(21, other)];
             assert_eq!(run(&ls, &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew), "{why}");
         }
@@ -516,10 +514,7 @@ mod tests {
         let m = [IMAGE];
         let p = Pins { accept: Accept { seats: &[], images: m.as_flattened(), platforms: &PLATFORM, floors, provers: &[] }, ..pins(2) };
         let good = Appraisal { image: IMAGE, platform: PLATFORM, tcb_date: 0, tcb_eval: 17, status: 0, ppid_hash: [0; 32] };
-        let on = |seat: u8, machine: u8, date: i64, v: &'static [u8]| L {
-            appraisal: Some(Appraisal { ppid_hash: [machine; 32], ..good }),
-            ..l(seat, v, date)
-        };
+        let on = |seat: u8, machine: u8, date: i64, v: &'static [u8]| L { appraisal: Some(Appraisal { ppid_hash: [machine; 32], ..good }), ..l(seat, v, date) };
         let one_host = [on(20, 0xaa, NOW - 10, b"7"), on(21, 0xaa, NOW - 5, b"7")];
         assert_eq!(run(&one_host, &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew));
         assert_eq!(run(&one_host, &p, |a| fresh_count(&FakePda, &p, a, NOW)), Ok(1));

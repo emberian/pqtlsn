@@ -488,7 +488,9 @@ pub struct Prover {
     /// reach it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seats: Vec<String>,
-    /// Seconds between looks for open requests (`--every-s` overrides it).
+    /// Seconds between rounds when nothing wakes it sooner (`--every-s` overrides it): a request
+    /// that opens wakes the next round at once through the RPC websocket (`programSubscribe`), so
+    /// this paces the chores, and the looks while the websocket is not there.
     #[serde(default = "default_poll_s")]
     pub poll_s: u64,
     /// The endpoint a seat in a browser tab dials to reach this prover; absent: it serves only the

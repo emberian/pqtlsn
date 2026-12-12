@@ -27,7 +27,6 @@ expiry_slots = 17280000
 [devnet.seats.attested.serve]
 listen = "0.0.0.0:47910"
 engines = ["authenticated", "asymmetric"]
-servers = ["api.kraken.com"]
 max_sessions = 4
 memory_budget_mb = 5632
 

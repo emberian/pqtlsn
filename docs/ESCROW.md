@@ -40,7 +40,10 @@ pqtlsn-sol escrow propose https://api.weather.gov/stations/KSEA/observations/202
   `2813ef6c0475e42c87418f56d46d4e34d3172c4596a5ecc4f6588353fa0acdbb` (`propose` pins the key the server presents).
 - The response is `application/geo+json` (hence `--content-type`), its body 4.5 to 4.9 KB: with its headers more
   than the 5 KiB a request declares by default (`request::default_limits`), so the request declares what a probe of
-  the server measured (`escrow ask` probes first) and the page's pool request declares 8 KiB.
+  the server measured (`escrow ask` probes first: 4 records, 5,738 B on 2026-12-12, so 6 records and 9 KiB) and the
+  page's pool request declares 6 records and 8 KiB.
+- A seat serves the servers it is configured for (`pqtlsn-sol seat create --server`, `local up --server`; the stock
+  list is api.kraken.com, api.npmjs.org and crates.io): a seat for this payment adds `api.weather.gov`.
 - Refund by default: the buyer wants the money only if rain was reported, so the buyer proves it; on a dry day there
   is nothing to prove (0 mm does not meet `> 2.5`: `NOT_MET`), and the seller does nothing.
 
@@ -260,6 +263,21 @@ charges nothing on the payment.
 - `cd sol && cargo test -p pqtlsn-sol-client --test answering -- a_weather_refund a_release_bounty`: the two examples.
 - `node seat/run-escrow.mjs --dir <d> --site <site>`: a local validator, the payer's own seat in a headless browser
   tab, the payee proving crates.io's answer with the native prover through a relay.
+
+**Run on a local validator (2026-12-12, `seat/run-escrow.mjs`, the release bounty against live crates.io).** Two keys:
+B the payer (funder), A the payee (maintainer). B's own seat was the seat page in headless Chromium, B's key the tab's
+wallet (the tab signed its `CreateSeat`, `Release` and `CloseSeat`); one neutral seat (a third key's) was named and never
+served. B proposed 40 DREGG for `https://crates.io/api/v1/crates/serde/1.0.219`, `/version/yanked` equal to `false`,
+A bonding 5 DREGG; A read the terms with `escrow show --url`, accepted by the terms hash (its 5 DREGG went into the
+vault), and asked through B's tab seat (`escrow ask`: crates.io answered in 5 records, 2,980 B, X25519MLKEM768; the session
+27.4 s through the relay, released by the tab, opened on-chain, `Submit` riding with the request's settlement). A third
+key settled at once: row 1, 45 DREGG to A (the payment and its bond); B's seat was paid its 101.8 DREGG seat fee for
+serving. The payment, the vault, the request and the tab's seat were closed.
+
+**The weather query, live (2026-12-12).** `pqtlsn-sol ask https://api.weather.gov/stations/KSEA/observations/2026-12-10T23:53:00Z
+--pointer /properties/precipitationLast6Hours/value --content-type application/geo+json` through a local seat serving
+`api.weather.gov`: the probe saw 4 records and 5,738 B, the session took 13.7 s, and the request opened on-chain with the
+answer `3.3`.
 
 Compute units (LiteSVM, 2026-12-12, the escrow test binary): `Propose` 44,808 (a payment naming the payer's seat
 and three neutral seats; most of it is the search for the payment's and vault's bumps); `Accept` 6,299; `Submit`

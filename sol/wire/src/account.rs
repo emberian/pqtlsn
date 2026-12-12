@@ -688,7 +688,7 @@ pub mod request {
     /// without. Set at the conclusion; 0 before it, and for a request whose queries each read the
     /// whole body.
     pub const FIRST_MATCH: usize = 684; // u8
-                                        // Bytes 685 to 705 are zero.
+    // Bytes 685 to 705 are zero.
     /// The serving seat's release lock ([`crate::release::lock`] of its release token), as its
     /// endorsement signed it, set at `Commit`; `Release` takes the token that opens it.
     pub const RELEASE_LOCK: usize = 706; // 32

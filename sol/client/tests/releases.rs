@@ -106,20 +106,14 @@ fn a_value_its_evidence_does_not_give_refuses_the_file() {
     refused(c.load_with(|d| flip_hex(&mut d["images"][0]["rtmr2"])), "its registers give image");
     refused(c.load_with(|d| flip_hex(&mut d["images"][0]["image"])), "its registers give image");
     // The c3 machine's quote against the c4 machines' collateral (another FMSPC).
-    refused(
-        c.load_with(|d| d["platforms"][2]["evidence"]["collateral"] = "gcp-2026-12-12/collateral-20A06D080000.json".into()),
-        "Intel's verification",
-    );
+    refused(c.load_with(|d| d["platforms"][2]["evidence"]["collateral"] = "gcp-2026-12-12/collateral-20A06D080000.json".into()), "Intel's verification");
     // Ten days after the collateral was issued: older than Intel's verdict is taken.
     refused(c.load_with(|d| d["platforms"][0]["evidence"]["checked_at"] = (1_797_049_768i64 + 10 * 86_400).into()), "Intel's verification");
     refused(c.load_with(|d| d["platforms"][1]["evidence"]["launch_endorsement"] = "gcp-2026-12-12/tdvf-f21e6b48.binarypb".into()), "endorsement");
     refused(c.load_with(|d| d["platforms"][0]["withdrawn"] = serde_json::json!({"date": "2026-12-09", "reason": "x"})), "withdrawn");
     refused(c.load_with(|d| d["platforms"][0]["withdrawn"] = serde_json::json!({"date": "2026-12-12"})), "reason");
     // A boot of another image listed as this image's.
-    refused(
-        c.load_with(|d| d["images"][0]["seen"] = serde_json::json!(["gcp-2026-12-11/devnet-public.c4-standard-2.f21e6b48.quote"])),
-        "not this one",
-    );
+    refused(c.load_with(|d| d["images"][0]["seen"] = serde_json::json!(["gcp-2026-12-11/devnet-public.c4-standard-2.f21e6b48.quote"])), "not this one");
     refused(c.load_with(|d| d["format"] = 1.into()), "format 3");
     let withdrawn = c.load_with(|d| d["platforms"][2]["withdrawn"] = serde_json::json!({"date": "2026-12-12", "reason": "superseded"})).unwrap();
     assert_eq!(withdrawn.current("devnet-public").1.len(), 2, "a withdrawn platform is not in force");

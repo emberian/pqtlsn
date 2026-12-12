@@ -130,17 +130,7 @@ fn main() {
     // 2026-12-12; checksums do not change a batch's size).
     let room = |v1: bool| {
         let kp = pqtlsn_sol_seat::soltx::Keypair::from_seed(&[0x2a; 32]);
-        lf::post_room(|n| {
-            pqtlsn_sol_client::net::transaction(
-                &[lix.post(kp.address(), att, &vec![0; n])],
-                &[&kp],
-                &[0; 32],
-                0,
-                pqtlsn_sol_seat::soltx::CU_MAX,
-                || Ok(v1),
-            )
-            .is_ok()
-        })
+        lf::post_room(|n| pqtlsn_sol_client::net::transaction(&[lix.post(kp.address(), att, &vec![0; n])], &[&kp], &[0; 32], 0, pqtlsn_sol_seat::soltx::CU_MAX, || Ok(v1)).is_ok())
     };
     let (room_legacy, room_v1) = (room(false), room(true));
     let closure = lf::Lock {
@@ -177,14 +167,7 @@ fn main() {
         appraisal,
     };
     // The attested seat's appraisal: the listed image on the listed platform, on machine 0x99.
-    let ap = pqtlsn_sol_wire::accept::Appraisal {
-        image: [0x6d; 32],
-        platform: [0x70; 32],
-        tcb_date: 1_700_000_000,
-        tcb_eval: 17,
-        status: 0,
-        ppid_hash: [0x99; 32],
-    };
+    let ap = pqtlsn_sol_wire::accept::Appraisal { image: [0x6d; 32], platform: [0x70; 32], tcb_date: 1_700_000_000, tcb_eval: 17, status: 0, ppid_hash: [0x99; 32] };
     let (sr_listed, sr_attested) = (reading_of(addr(13), seat_a, None, false), reading_of(addr(30), attested, Some(ap), true));
     let mut account = vec![0u8; AttIx::account_len(&lock, 2, &lists).expect("the lists are accepted")];
     let t = pqtlsn_lockfile_attestation::Terms::parse(&create.data[1..]).expect("the create data parses");
@@ -459,16 +442,7 @@ fn main() {
                     queries,
                 };
                 let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
-                serde_json::json!([
-                    n,
-                    checked,
-                    seat.total.to_string(),
-                    prover.expect("a pool request's").total.to_string(),
-                    requests,
-                    records,
-                    bytes,
-                    queries
-                ])
+                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes, queries])
             })
         })
         .collect();

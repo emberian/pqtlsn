@@ -1014,11 +1014,7 @@ pub fn dial_prover(
         let s = connect()?;
         let _ = s.set_nodelay(true);
         match join(Box::new(TcpLink(s)), session, ticket, Some(prove), left) {
-            Err(e)
-                if refusal_of(&e).is_some_and(|c| {
-                    [Refusal::NoCounterpart, Refusal::Busy, Refusal::Rate, Refusal::Full, Refusal::Unavailable].iter().any(|r| *r as u8 == c)
-                }) =>
-            {
+            Err(e) if refusal_of(&e).is_some_and(|c| [Refusal::NoCounterpart, Refusal::Busy, Refusal::Rate, Refusal::Full, Refusal::Unavailable].iter().any(|r| *r as u8 == c)) => {
                 let c = refusal_of(&e).expect("matched above");
                 std::thread::sleep(backoff(c).min(until.saturating_duration_since(Instant::now())));
             }
@@ -1140,15 +1136,10 @@ pub struct RelayLinks {
 pub fn prover(key: Option<pqtlsn_crypto::mldsa::SigningKey>, vouch: Option<Vouch>) -> Box<Prove> {
     Box::new(move |kind, session, challenge| match (kind, &key, &vouch) {
         (KIND_LISTED, Some(k), _) => Ok(prover_proof(k, session, challenge)),
-        (KIND_LISTED, None, _) => {
-            Err(io::Error::new(ErrorKind::InvalidInput, "the relay serves the prover keys its operator listed: this prover has no key to prove"))
-        }
-        (k, _, Some(v)) => (v.0)(k, session, challenge).ok_or_else(|| {
-            io::Error::new(ErrorKind::InvalidInput, format!("the relay asks for a proof of kind {k}, which this prover does not make"))
-        }),
-        (k, _, None) => {
-            Err(io::Error::new(ErrorKind::InvalidInput, format!("the relay asks for a proof of kind {k}, which this prover does not make")))
-        }
+        (KIND_LISTED, None, _) => Err(io::Error::new(ErrorKind::InvalidInput, "the relay serves the prover keys its operator listed: this prover has no key to prove")),
+        (k, _, Some(v)) => (v.0)(k, session, challenge)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("the relay asks for a proof of kind {k}, which this prover does not make"))),
+        (k, _, None) => Err(io::Error::new(ErrorKind::InvalidInput, format!("the relay asks for a proof of kind {k}, which this prover does not make"))),
     })
 }
 
@@ -1284,12 +1275,7 @@ impl Relay {
     /// prover side, [`Limits::prover_bounds`]) before a thread is spent on it; one without a permit
     /// gets [`Refusal::Rate`] (or [`Refusal::Full`]) and is closed at once. An admitted link must
     /// complete its relay hello and proof within its permit's hello timeout.
-    pub fn listen_provers(
-        self: &Arc<Self>,
-        listener: std::net::TcpListener,
-        admission: Admission,
-        stop: Arc<AtomicBool>,
-    ) -> std::thread::JoinHandle<()> {
+    pub fn listen_provers(self: &Arc<Self>, listener: std::net::TcpListener, admission: Admission, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         let relay = self.clone();
         std::thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
@@ -1423,8 +1409,8 @@ mod tests {
             Refusal::Unavailable,
             Refusal::Conflict,
         ]
-        .into_iter()
-        .find(|r| *r as u8 == code)
+            .into_iter()
+            .find(|r| *r as u8 == code)
     }
 
     const P1: Who = ([1; 32], [0; 32]);
@@ -1465,13 +1451,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let bounds = Bounds {
-            max_unclaimed: 2,
-            max_per_source: 8,
-            new_per_source: (64, Duration::from_secs(60)),
-            hello_timeout: Duration::from_millis(1500),
-            ..Bounds::default()
-        };
+        let bounds = Bounds { max_unclaimed: 2, max_per_source: 8, new_per_source: (64, Duration::from_secs(60)), hello_timeout: Duration::from_millis(1500), ..Bounds::default() };
         let admission = Admission::new(bounds);
         r.listen_provers(l, admission.clone(), stop.clone());
         let closed_within = |s: &mut TcpStream, d: Duration| {
@@ -1506,8 +1486,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let admission =
-            Admission::new(Bounds { max_per_source: 8, new_per_source: (3, Duration::from_secs(60)), ..Limits::default().prover_bounds() });
+        let admission = Admission::new(Bounds { max_per_source: 8, new_per_source: (3, Duration::from_secs(60)), ..Limits::default().prover_bounds() });
         r.listen_provers(l, admission, stop.clone());
         let mut codes = Vec::new();
         for _ in 0..5 {

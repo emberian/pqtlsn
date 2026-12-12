@@ -343,11 +343,7 @@ fn template_address(requester: &Address, req: &Address) -> Address {
 fn results_address(requester: &Address, req: &Address) -> Address {
     let seed = rq::results_seed(&req.to_bytes());
     let at = Address::create_with_seed(requester, std::str::from_utf8(&seed).unwrap(), &PROGRAM).unwrap();
-    assert_eq!(
-        at.to_bytes(),
-        rq::results_address(&Sha, &PROGRAM.to_bytes(), &requester.to_bytes(), &req.to_bytes()),
-        "the wire crate derives it alike"
-    );
+    assert_eq!(at.to_bytes(), rq::results_address(&Sha, &PROGRAM.to_bytes(), &requester.to_bytes(), &req.to_bytes()), "the wire crate derives it alike");
     at
 }
 
@@ -885,10 +881,7 @@ impl World {
         let tx = Transaction::new_signed_with_payer(&all, Some(&self.payer.pubkey()), &[&self.payer], self.svm.latest_blockhash());
         match self.svm.simulate_transaction(tx) {
             Ok(i) => Sim::Units(i.meta.compute_units_consumed),
-            Err(e)
-                if e.meta.logs.iter().any(|l| l.contains("exceeded CUs meter"))
-                    || e.err == TransactionError::InstructionError(1, InstructionError::ComputationalBudgetExceeded) =>
-            {
+            Err(e) if e.meta.logs.iter().any(|l| l.contains("exceeded CUs meter")) || e.err == TransactionError::InstructionError(1, InstructionError::ComputationalBudgetExceeded) => {
                 Sim::OutOfUnits
             }
             Err(e) => Sim::Refused(format!("{:?}", e.err)),
@@ -992,11 +985,7 @@ fn p6_a_commit_the_seat_did_not_endorse_is_refused_and_moves_nothing() {
     // No endorsement at all: its commit-by slot reads as 0, LATE before anything else.
     let mut cases: Vec<(&str, Vec<u8>, u32)> = vec![("no endorsement", vec![0u8; release::ENDORSEMENT_LEN], err::LATE)];
     let e = w.endorsement(&req, &a, &s);
-    cases.push((
-        "a lock and commit-by slot with no signature",
-        e.in_buffer(&[0u8; pqtlsn_sol_wire::jorts::sig_len(10)]).unwrap().to_vec(),
-        err::SIGNATURE,
-    ));
+    cases.push(("a lock and commit-by slot with no signature", e.in_buffer(&[0u8; pqtlsn_sol_wire::jorts::sig_len(10)]).unwrap().to_vec(), err::SIGNATURE));
     // The seat's own signature with a byte after it in the field's padding: one encoding only.
     let mut padded = w.sign(0, &e).0;
     padded[40 + pqtlsn_sol_wire::jorts::sig_len(10)] = 1;
@@ -1728,8 +1717,7 @@ fn a_conclusion_and_a_settlement_each_log_the_requests_outcome() {
     let bonded = rq::bond(&w.data(&req)).unwrap() != 0;
     w.commit(&p, &req, &a, &s, bonded).unwrap();
     w.release(&req, &a, &s.masked(), &s.token).unwrap();
-    let ours =
-        |w: &World| -> Vec<Vec<u8>> { events(&w.logs).into_iter().filter_map(|e| e.strip_prefix(event::REQUEST_TAG).map(<[u8]>::to_vec)).collect() };
+    let ours = |w: &World| -> Vec<Vec<u8>> { events(&w.logs).into_iter().filter_map(|e| e.strip_prefix(event::REQUEST_TAG).map(<[u8]>::to_vec)).collect() };
     let mut open_cu = 0;
     while w.state(&req) == rq::RELEASED {
         let ixn = w.open_ix(&req, ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 1));
@@ -2038,9 +2026,7 @@ fn a_reopen_undoes_every_byte_the_commit_wrote() {
     let before = w.data(&req);
     w.serve(0, &p, &req, &s, true).unwrap();
     let committed = w.data(&req);
-    for (what, at, n) in
-        [("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32), ("SUITE", rq::SUITE, 1), ("OVER", rq::OVER, 1), ("APPRAISAL", rq::APPRAISAL, wa::appraisal::LEN)]
-    {
+    for (what, at, n) in [("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32), ("SUITE", rq::SUITE, 1), ("OVER", rq::OVER, 1), ("APPRAISAL", rq::APPRAISAL, wa::appraisal::LEN)] {
         assert!(committed[at..at + n].iter().any(|x| *x != 0), "{what} is set by this Commit");
     }
     w.past_release_end(&req);
@@ -2226,8 +2212,7 @@ fn an_endorsement_of_an_earlier_attempt_does_not_commit_the_reopened_request() {
     // time is the clock's where the commitment lands, past a whole release window (`STATEMENT_SKEW`
     // would refuse it as STALE before the signature is read).
     let at_commit = w.now().1 as u64 + timing::at_most_ms(COMMIT_WINDOW + rq::RELEASE_WINDOW_SLOTS) / 1000;
-    let t =
-        w.session_at(at_commit, &req, &q.pubkey(), &b, ENGINE_AUTHENTICATED, 221, |s| records(s, &http("{\"data\":{\"price\":42}}"), 1 << 14, true));
+    let t = w.session_at(at_commit, &req, &q.pubkey(), &b, ENGINE_AUTHENTICATED, 221, |s| records(s, &http("{\"data\":{\"price\":42}}"), 1 << 14, true));
     let old = Endorsement { commit_by: deadline, ..w.endorsement(&req, &b, &t) };
     assert_eq!(old.attempt, 0);
     let (old_bytes, old_leaf) = w.sign(1, &old);
@@ -2976,10 +2961,7 @@ fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
     let req = w.create(&Terms { limits: (70, 0), ..w.batch_terms(466, 4) }).unwrap();
     let d = w.data(&req);
     let at = |o: usize, n: usize| d[o..o + n].to_vec();
-    assert_eq!(
-        (d[rq::N_REQUESTS], at(rq::MAX_RESPONSE_RECORDS, 2), at(rq::MAX_RESPONSE_BYTES, 4)),
-        (4, 70u16.to_le_bytes().to_vec(), rq::MAX_BUFFER.to_le_bytes().to_vec())
-    );
+    assert_eq!((d[rq::N_REQUESTS], at(rq::MAX_RESPONSE_RECORDS, 2), at(rq::MAX_RESPONSE_BYTES, 4)), (4, 70u16.to_le_bytes().to_vec(), rq::MAX_BUFFER.to_le_bytes().to_vec()));
     assert_eq!(d.len(), pqtlsn_sol_program::tail::len(1, 4));
     let list = list_of(&BATCH);
     assert_eq!(rq::request_template(&Keccak256, &req.to_bytes(), &d, &w.data(&template_address(&me.pubkey(), &req))), Some(&list[..]));
@@ -2996,9 +2978,8 @@ fn batch_sizes_and_compute_units() {
     let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
     let pk = p.pubkey();
     let me = w.requester.insecure_clone();
-    let texts: Vec<&'static [u8]> = (0..22)
-        .map(|i| &*Box::leak(format!("GET /api/v1/crates/c{i}/1.0.{i} HTTP/1.1\r\nHost: api.example.com\r\n\r\n").into_bytes().into_boxed_slice()))
-        .collect();
+    let texts: Vec<&'static [u8]> =
+        (0..22).map(|i| &*Box::leak(format!("GET /api/v1/crates/c{i}/1.0.{i} HTTP/1.1\r\nHost: api.example.com\r\n\r\n").into_bytes().into_boxed_slice())).collect();
     for (nonce, n) in [(470u64, 1usize), (471, 4), (472, 22)] {
         let t = Terms { texts: texts[..n].to_vec(), queries: 5, ..w.batch_terms(nonce, 4) };
         let req = request_address(&me.pubkey(), nonce);
@@ -3156,8 +3137,7 @@ fn a_sealed_self_request_concludes_sealed_and_opens_for_its_recipient_alone() {
     let instance = u64::from_le_bytes(d[rq::CREATED_SLOT..rq::CREATED_SLOT + 8].try_into().unwrap());
     let digest_of: [u8; 32] = d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap();
     let boxed = &d[rq::SEALED_PAD..rq::SEALED_PAD + rq::SEALED_PAD_LEN];
-    let open_with =
-        |k: &Keypair| pqtlsn_sol_seat::chain::open_sealed_pad(&PROGRAM.to_bytes(), &req.to_bytes(), instance, &seed_of(k), &digest_of, boxed);
+    let open_with = |k: &Keypair| pqtlsn_sol_seat::chain::open_sealed_pad(&PROGRAM.to_bytes(), &req.to_bytes(), instance, &seed_of(k), &digest_of, boxed);
     let pad = open_with(&to).expect("the recipient opens the box");
     assert_eq!(pad, s.pad);
     for other in [&recipient(0x52), &me, &w.payer.insecure_clone()] {
@@ -3171,8 +3151,7 @@ fn a_sealed_self_request_concludes_sealed_and_opens_for_its_recipient_alone() {
     assert_eq!(Keccak256.hash(records), d[rq::RESP_COMMIT..rq::RESP_COMMIT + 32], "the records are the committed ones");
     let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, &secret, 32);
     let first = &records[..5 + usize::from(u16::from_be_bytes([records[3], records[4]]))];
-    let inner = aead::chacha20_poly1305_open(&key.try_into().unwrap(), &tls13::record_nonce(&iv, 0), &first[..5], &first[5..])
-        .expect("the record's tag verifies");
+    let inner = aead::chacha20_poly1305_open(&key.try_into().unwrap(), &tls13::record_nonce(&iv, 0), &first[..5], &first[5..]).expect("the record's tag verifies");
     assert_eq!(&inner[..inner.len() - 1], &http("{\"data\":{\"price\":42}}")[..]);
     // The response is not recoverable from chain data alone: the pad is in no account, nor in the
     // `Commit` the prover sent; the masked secret alone is not the secret.
@@ -3240,11 +3219,7 @@ fn a_wrong_sealed_pad_lands_and_its_recipient_detects_it_against_the_commitments
     .expect("the box is the recipient's");
     let masked: [u8; 32] = d[rq::MASKED..rq::MASKED + 32].try_into().unwrap();
     assert_eq!(digest::masked_commitment(&Keccak256, &masked), d[rq::MASKED_COMMIT..rq::MASKED_COMMIT + 32], "the masked secret is the session's");
-    assert_eq!(
-        release::open(&Keccak256, &masked, &pad, &d[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap()),
-        None,
-        "the sealed pad is not"
-    );
+    assert_eq!(release::open(&Keccak256, &masked, &pad, &d[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap()), None, "the sealed pad is not");
 }
 
 /// Lifecycle rows "a pool request asks for a sealed answer" and "the recipient fits the answer":
@@ -3536,10 +3511,7 @@ fn an_early_value_opens_in_fewer_transactions_and_is_measured() {
             };
             let (short, long) = (one(&mut w, 8_500), one(&mut w, 16_500));
             let absorb = (long - short) as f64 / 8_000.0;
-            assert!(
-                f64::from(ix::absorb_cu(suite as u8)) >= absorb,
-                "suite {suite:#x}, {n} queries: {absorb:.1} CU an authenticated byte above ix::absorb_cu"
-            );
+            assert!(f64::from(ix::absorb_cu(suite as u8)) >= absorb, "suite {suite:#x}, {n} queries: {absorb:.1} CU an authenticated byte above ix::absorb_cu");
             rows.push(format!(
                 "suite {suite:#06x}, {n} queries, 16.5 kB at ix::open_budget = {budget} B: (case, bytes, Opens, CU in all, most CU) {runs:?}; an authenticated byte {absorb:.1} CU (one Open: 8.5 kB {short}, 16.5 kB {long})"
             ));
@@ -3598,18 +3570,27 @@ fn the_client_s_simulated_budget_opens_any_response_under_the_cap() {
     let mut rows = Vec::new();
     // `Some(budget)`: every `Open` asks it; `None`: the client's search. (Opens, simulations, CU in
     // all, most CU, bytes), or the error of the first `Open` that failed.
-    let mut run = |w: &mut World,
-                   suite: u16,
-                   queries: usize,
-                   batch: bool,
-                   body: &dyn Fn(usize) -> Vec<u8>,
-                   fixed: Option<u32>|
-     -> Result<(usize, usize, u64, u64, usize), String> {
+    // `split`: plaintext bytes a record (0: as many as a record holds).
+    let mut run = |w: &mut World, suite: u16, queries: usize, batch: bool, body: &dyn Fn(usize) -> Vec<u8>, fixed: Option<u32>, split: usize| -> Result<(usize, usize, u64, u64, usize), String> {
         nonce += 1;
         let texts = if batch { BATCH.to_vec() } else { vec![REQUEST_TEXT] };
         let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries, texts, ..w.terms(nonce) }).unwrap();
         let stream: Vec<u8> = if batch { (0..4).flat_map(|_| body(3_000)).collect() } else { body(16_000) };
-        let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records_in(suite, s, &stream, 0)), suite);
+        let recs = |s: &[u8; 32]| {
+            if split == 0 {
+                return records_in(suite, s, &stream, 0);
+            }
+            stream
+                .chunks(split)
+                .enumerate()
+                .map(|(i, c)| {
+                    let mut inner = c.to_vec();
+                    inner.push(23);
+                    seal_inner(suite, s, i as u64, &inner)
+                })
+                .collect()
+        };
+        let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, recs), suite);
         let bytes = s.records.len();
         w.serve(0, &me, &req, &s, false).unwrap();
         w.release(&req, &a, &s.masked(), &s.token).unwrap();
@@ -3636,40 +3617,52 @@ fn the_client_s_simulated_budget_opens_any_response_under_the_cap() {
         assert!(sims <= txs * opening::MAX_SIMULATIONS);
         Ok((txs, sims, total, top, bytes))
     };
-    let show = |r: &(usize, usize, u64, u64, usize)| {
-        format!("{} Opens, {} simulations, most {} CU, {:.1} CU a byte", r.0, r.1, r.3, r.2 as f64 / r.4 as f64)
-    };
+    let show = |r: &(usize, usize, u64, u64, usize)| format!("{} Opens, {} simulations, most {} CU, {:.1} CU a byte", r.0, r.1, r.3, r.2 as f64 / r.4 as f64);
     // The devnet shape, at the constant and by the search.
     let crates = |n: usize| http(&json_of("crates", n));
-    let constant = run(&mut w, 0x1303, 1, true, &crates, Some(ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 1)));
-    let searched = run(&mut w, 0x1303, 1, true, &crates, None).unwrap();
+    let constant = run(&mut w, 0x1303, 1, true, &crates, Some(ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 1)), 0);
+    let searched = run(&mut w, 0x1303, 1, true, &crates, None, 0).unwrap();
     rows.push(format!("crates.io batch of 4, ChaCha20, 1 query: at the constant {:?}; searched: {}", constant.as_ref().map(show), show(&searched)));
     for kind in ["crates", "deep", "escaped", "members", "filler"] {
         for suite in [0x1303u16, 0x1301] {
             for queries in [1usize, 8] {
                 for batch in [false, true] {
                     let body = |n: usize| http(&json_of(kind, n));
-                    let r = run(&mut w, suite, queries, batch, &body, None)
-                        .unwrap_or_else(|e| panic!("{kind}, suite {suite:#x}, {queries} queries, batch {batch}: {e}"));
+                    let r = run(&mut w, suite, queries, batch, &body, None, 0).unwrap_or_else(|e| panic!("{kind}, suite {suite:#x}, {queries} queries, batch {batch}: {e}"));
                     assert!(r.3 <= opening::TARGET_CU, "{kind}: {} CU above the target", r.3);
                     rows.push(format!("{kind}, suite {suite:#06x}, {queries} queries, {}: {}", if batch { "4 x 3 kB" } else { "16 kB" }, show(&r)));
                 }
             }
         }
     }
-    // A cheap body (15 kB of mostly whitespace, so a single request's response of one record a
-    // little past the constant's bytes): fewer transactions than the constant cuts it into.
-    let cheap = |n: usize| http(&json_of("whitespace", n.min(15_000)));
+    // Bodies against the constant: each opens by the search, and where the constant's budget also
+    // opens it, the search takes no more transactions (fewer where the bytes are cheaper than the
+    // constant's measured response).
     let mut fewer = Vec::new();
-    for queries in [1usize, 8] {
-        let by_constant = run(&mut w, 0x1303, queries, false, &cheap, Some(ix::open_budget(rq::SUITE_CHACHA20_POLY1305, queries))).unwrap();
-        let r = run(&mut w, 0x1303, queries, false, &cheap, None).unwrap();
-        rows.push(format!("whitespace, ChaCha20, {queries} queries, 15 kB: searched {} against {} Opens at the constant", show(&r), by_constant.0));
-        fewer.push((queries, r.0, by_constant.0));
+    for (kind, n) in [("whitespace", 15_000usize), ("filler", 15_000), ("crates", 15_000), ("deep", 15_000)] {
+        let body = move |m: usize| http(&json_of(kind, m.min(n)));
+        for queries in [1usize, 8] {
+            let by_constant = run(&mut w, 0x1303, queries, false, &body, Some(ix::open_budget(rq::SUITE_CHACHA20_POLY1305, queries)), 0);
+            let r = run(&mut w, 0x1303, queries, false, &body, None, 0).unwrap();
+            rows.push(format!("{kind}, ChaCha20, {queries} queries, 15 kB: searched {} against the constant's {:?}", show(&r), by_constant.as_ref().map(show)));
+            fewer.push((kind, queries, r.0, by_constant.map(|c| c.0)));
+        }
     }
     eprintln!("{}", rows.join("\n"));
-    for (queries, searched, constant) in fewer {
-        assert!(searched < constant, "{queries} queries: a cheap body in fewer transactions by the search ({searched} against {constant})");
+    for (kind, queries, searched, constant) in &fewer {
+        if let Ok(c) = constant {
+            assert!(searched <= c, "{kind}, {queries} queries: {searched} Opens searched against {c} at the constant");
+        }
+    }
+    // A response cheaper than the constant prices it: 380 bytes in records of two bytes, whose
+    // fixed cost the constant charges at 256 bytes of the budget each (`RECORD_COST`), more than it
+    // costs: fewer transactions searched.
+    let tiny = |_: usize| http(&format!("{{\"data\":{{\"price\":42}},\"pad\":\"{}\"}}", "x".repeat(200)));
+    for suite in [0x1303u16, 0x1301] {
+        let by_constant = run(&mut w, suite, 1, false, &tiny, Some(ix::open_budget(suite as u8, 1)), 2).unwrap();
+        let r = run(&mut w, suite, 1, false, &tiny, None, 2).unwrap();
+        eprintln!("records of 2 bytes, suite {suite:#06x}, 1 query: searched {} against the constant's {}", show(&r), show(&by_constant));
+        assert!(r.0 < by_constant.0, "suite {suite:#x}: {} Opens searched against {} at the constant", r.0, by_constant.0);
     }
 }
 

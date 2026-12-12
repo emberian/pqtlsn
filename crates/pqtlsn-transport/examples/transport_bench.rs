@@ -130,13 +130,7 @@ fn main() {
     let sock = if shimmed { "127.0.0.1:0".parse().unwrap() } else { bind };
     let public = arg("--public").map(|s| s.parse::<SocketAddr>().unwrap());
     let ep = WtEndpoint::bind_on(
-        WtConfig {
-            bind: sock,
-            public,
-            secret: pqtlsn_crypto::rng::os_seed().to_vec(),
-            admission: Admission::new(bounds),
-            buffers: pqtlsn_transport::pipe::Buffers::PROVER,
-        },
+        WtConfig { bind: sock, public, secret: pqtlsn_crypto::rng::os_seed().to_vec(), admission: Admission::new(bounds), buffers: pqtlsn_transport::pipe::Buffers::PROVER },
         probed(Udp::bind(sock).unwrap()),
     )
     .unwrap();

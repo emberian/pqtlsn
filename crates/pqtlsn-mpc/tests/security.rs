@@ -439,11 +439,12 @@ fn gcm_checked(
 /// before any verdict opens, nothing is committed, nothing released or signed. Asymmetric engine
 /// (the prover garbles, the seat evaluates): a seat returning a flipped verdict bit is caught by
 /// the prover's equality test of the record stage; a prover sending a stage id for other public
-/// data is refused by the seat at that stage; a prover garbling another function for the record
-/// stage (its first AND gate negated) turns verdicts to fails, the commit rule refuses on both
-/// sides; in each nothing is committed, released or signed. (A garbling that keeps the verdicts
-/// is refused at the proof, before the seat releases: `tests/asymmetric.rs`.) The honest control
-/// commits, releases and signs.
+/// data is refused by the seat at that stage; in each nothing is committed, released or signed.
+/// (A garbling of another function is refused at the proof, before the seat releases, when it
+/// changes a value: `crate::gtp`'s tests and `tests/asymmetric.rs`. `GtpFault::WrongFunction`
+/// negates one operand of the stage's first AND gate, which changes nothing when the other
+/// operand is 0, so its effect here depends on how the stage compiles: not a test of this path.)
+/// The honest control commits, releases and signs.
 #[test]
 fn deviations_in_the_gcm_check_stages_are_caught_as_each_engine_promises() {
     use pqtlsn_mpc::gtp::GtpFault;
@@ -472,11 +473,9 @@ fn deviations_in_the_gcm_check_stages_are_caught_as_each_engine_promises() {
             "{fault:?} by {cheater} at stage {stage}: committed, released or signed"
         );
     }
-    let refused = MpcError::Refused("the checked response breaks the commit rule");
     let asym = [
         (1usize, GtpFault::NotaryWrongOutput, MpcError::Cheat { check: Check::Label, peer: Some(1) }),
         (0, GtpFault::StageId, MpcError::Cheat { check: Check::PublicInput, peer: Some(0) }),
-        (0, GtpFault::WrongFunction, refused),
     ];
     for (n, (cheater, fault, want)) in asym.into_iter().enumerate() {
         let (r, entry, errors, signed) = gcm_checked(Engine::Asymmetric, Some((cheater, CheckFault::Asymmetric(fault), 2)), [0xa0 + n as u8; 32]);

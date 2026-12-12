@@ -219,8 +219,9 @@ impl Link {
     pub fn parse(text: &str) -> Result<Self, String> {
         let t = text.trim();
         let t = t.strip_prefix('#').unwrap_or(t);
-        let decode =
-            |h: &str| pqtlsn_crypto::parse_hex(h).and_then(|b| Registration::decode(&b)).ok_or_else(|| format!("{h:?}: not a registration in hex"));
+        let decode = |h: &str| {
+            pqtlsn_crypto::parse_hex(h).and_then(|b| Registration::decode(&b)).ok_or_else(|| format!("{h:?}: not a registration in hex"))
+        };
         if !t.contains('=') {
             return decode(t).map(Self::registration);
         }
@@ -319,10 +320,7 @@ mod tests {
         assert_eq!(Link::parse(&pqtlsn_crypto::hex(&r.encode())), Ok(Link::registration(r)));
         assert_eq!(Link::registration(r).text(), pqtlsn_crypto::hex(&r.encode()));
         assert_eq!(Link::parse(&Link::registration(r).fragment()), Ok(Link::registration(r)));
-        assert_eq!(
-            wss_url(&wss_base_at("[2001:db8::1]:443".parse().unwrap()), &r.ticket).unwrap(),
-            format!("wss://[2001:db8::1]:443/pqtlsn/{}", "5c".repeat(16))
-        );
+        assert_eq!(wss_url(&wss_base_at("[2001:db8::1]:443".parse().unwrap()), &r.ticket).unwrap(), format!("wss://[2001:db8::1]:443/pqtlsn/{}", "5c".repeat(16)));
         let reg = pqtlsn_crypto::hex(&r.encode());
         let other = wss_url("wss://prover.example.org", &[0x5d; 16]).unwrap();
         for bad in [

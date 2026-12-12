@@ -255,8 +255,7 @@ fn platform(dir: &Path, v: &Value) -> Res<Platform> {
         return Err(format!("{what}: its registers give platform {}, the entry states {}", hex(&computed), hex(&stated)));
     }
     let text_of = |b: Vec<u8>| String::from_utf8(b).map_err(|_| format!("{what}: collateral is not UTF-8"));
-    let c =
-        CollateralV3::from_json(&text_of(read(dir, &text(ev, "collateral", &what)?, &what)?)?).map_err(|e| format!("{what}: collateral: {e:?}"))?;
+    let c = CollateralV3::from_json(&text_of(read(dir, &text(ev, "collateral", &what)?, &what)?)?).map_err(|e| format!("{what}: collateral: {e:?}"))?;
     let at = field(ev, "checked_at", &what)?.as_i64().ok_or(format!("{what}: checked_at is Unix seconds"))?;
     let rd: [u8; 64] = q.report_data().try_into().expect("64");
     let a = host::check_quote(&quote, &c, at, &rd).map_err(|e| format!("{what}: its quote does not pass Intel's verification at {at}: {e:?}"))?;
@@ -389,14 +388,7 @@ pub fn upgrade_authority(program_data: &[u8]) -> Option<Address> {
 /// upgrade authority its program's ProgramData (`program_data`) names: `SetAttested` with the new
 /// images and platforms (newest first, as many as the policy holds), every other field kept.
 #[must_use]
-pub fn plan_consumer(
-    c: &ConsumerIx,
-    me: &Address,
-    policy: Option<&[u8]>,
-    program_data: Option<&[u8]>,
-    images: &[[u8; 32]],
-    platforms: &[[u8; 32]],
-) -> Plan {
+pub fn plan_consumer(c: &ConsumerIx, me: &Address, policy: Option<&[u8]>, program_data: Option<&[u8]>, images: &[[u8; 32]], platforms: &[[u8; 32]]) -> Plan {
     let at = c.policy();
     let Some(p) = policy.and_then(P::Policy::read) else { return Plan::new("consumer", at, "skipped", "no attested policy".into()) };
     match program_data.and_then(upgrade_authority) {
@@ -438,11 +430,7 @@ pub fn plan_sentry(sx: &SentryIx, me: &Address, sentry: Option<&[u8]>, images: &
     let new = Lists { images: i, platforms: pl, ..lists };
     match crate::sentry::terms(v.max_age(), &chunks(v.spkis()), &new) {
         Ok(terms) => {
-            plan.why = format!(
-                "SetTerms: {} image(s), {} platform(s), its keys, seats, provers, floors and age limit kept",
-                new.images.len(),
-                new.platforms.len()
-            );
+            plan.why = format!("SetTerms: {} image(s), {} platform(s), its keys, seats, provers, floors and age limit kept", new.images.len(), new.platforms.len());
             plan.ix = Some(sx.set_terms(*me, &terms));
             plan.state = "change";
         }

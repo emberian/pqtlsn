@@ -398,7 +398,7 @@ async function viewRequest(out, addr, show, alive) {
   // A pool request's template, from the Writes into its template buffer before its CreateRequest
   // (the buffer is frozen from then on, so these are its bytes while the account lives, and after).
   const tl = templateFromLedger(g, L);
-  if (tl) out.append(templateView(tl.bytes, r ? r.head.TEMPLATE : g.create.d.template, `${tl.writes} Write${tl.writes === 1 ? "" : "s"} into the template buffer ${tl.buffer} before its CreateRequest`));
+  if (tl) out.append(...templateView(tl.bytes, r ? r.head.TEMPLATE : g.create.d.template, `${tl.writes} Write${tl.writes === 1 ? "" : "s"} into the template buffer ${tl.buffer} before its CreateRequest`));
   const seatAddr = g.commit ? L.roles("COMMIT", g.commit.accounts).seat : r ? key(r.head.SEAT) : null;
   const listed = r ? r.seats.map((b) => key(b)) : g.create ? L.listedSeats(g.create.accounts, g.create.d) : [];
   // The serving seat's key checks its endorsement; so do the keys of the seats of earlier attempts.

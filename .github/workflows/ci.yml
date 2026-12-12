@@ -131,7 +131,11 @@ jobs:
           # docs/DESIGN.md's list of policies (section 6) and its trust table (section 7) are printed from the same table.
           cargo run --locked -q -p pqtlsn-sol-wire --example combos -- --design ../docs/DESIGN.md | diff -u ../docs/DESIGN.md -
       - name: the seat's and the explorer's wasm (seat/build.sh), which the tests below load
-        run: sh seat/build.sh
+        # explorer/crypto-wasm.js is tracked (the seat page's scripts import it without this build):
+        # the reproducible build must print the same bytes.
+        run: |
+          sh seat/build.sh
+          git diff --exit-code explorer/crypto-wasm.js
       - name: Playwright 1.62.1 (ci/playwright's lockfile) and its Chromium
         run: |
           mkdir -p "$RUNNER_TEMP/playwright"

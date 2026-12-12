@@ -424,10 +424,7 @@ const DOMAINS: [(&[u8], &str); 18] = [
     (digest::SATS_DOMAIN, "`digest::sats_commitment`: the server traffic secret"),
     (digest::PAD_DOMAIN, "`digest::pad_commitment`: the prover's pad"),
     (digest::MASKED_DOMAIN, "`digest::masked_commitment`: the seat's masked secret of a sealed answer"),
-    (
-        pqtlsn_sol_wire::release::SEALED_PAD_DOMAIN,
-        "`release::sealed_pad_info`: the HPKE info of a sealed answer's pad (with program, request, instance)",
-    ),
+    (pqtlsn_sol_wire::release::SEALED_PAD_DOMAIN, "`release::sealed_pad_info`: the HPKE info of a sealed answer's pad (with program, request, instance)"),
     (digest::SEAT_KEYS_DOMAIN, "`digest::seat_keys`: the seats' ML-DSA-87 keys"),
     (digest::SHARES_DOMAIN, "`digest::share_root`"),
     (records::RESPONSE_DOMAIN, "response records commitment"),
@@ -927,8 +924,7 @@ fn create_request(out: &mut String) {
         let o = base.iter().zip(&e).position(|(a, b)| a != b).expect("the field changed no byte");
         let fixed = o - before.iter().map(|v| sample(v)).sum::<usize>();
         let after: Vec<String> = before.iter().map(|v| js(v)).collect();
-        let at =
-            if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.iter().map(shown).collect::<Vec<_>>().join(" + ")) };
+        let at = if before.is_empty() { fixed.to_string() } else { format!("{fixed} + {}", before.iter().map(shown).collect::<Vec<_>>().join(" + ")) };
         let w = match ty {
             "u64" => "8".to_string(),
             "u32" => "4".to_string(),
@@ -1015,7 +1011,12 @@ fn json_extra() {
     let s8 = |m: &[u8; 8]| js(&String::from_utf8_lossy(m));
     json_member(
         "magic",
-        format!("{{\"seat\":{},\"request\":{},\"key\":{}}}", s8(&st::MAGIC), s8(&rq::MAGIC), s8(&pqtlsn_sol_wire::account::key::MAGIC)),
+        format!(
+            "{{\"seat\":{},\"request\":{},\"key\":{}}}",
+            s8(&st::MAGIC),
+            s8(&rq::MAGIC),
+            s8(&pqtlsn_sol_wire::account::key::MAGIC)
+        ),
     );
     json_member(
         "seat_consts",

@@ -287,8 +287,16 @@ impl AttIx {
     /// `Fill {index, at}` with response `at` of the open crates.io reading `request` under
     /// `sentry` (the attestation's), paying `requester_token` while OPEN.
     pub fn fill(&self, att: Address, sentry: Address, request: Address, requester_token: Address, index: u16, at: &crate::sentry::At) -> Instruction {
-        let accounts =
-            vec![w(att), r(sentry), r(request), r(at.results), w(self.escrow(&att)), w(requester_token), r(self.mint), r(crate::TOKEN_2022)];
+        let accounts = vec![
+            w(att),
+            r(sentry),
+            r(request),
+            r(at.results),
+            w(self.escrow(&att)),
+            w(requester_token),
+            r(self.mint),
+            r(crate::TOKEN_2022),
+        ];
         self.ix(accounts, [&[2u8][..], &index.to_le_bytes(), &at.bytes()].concat())
     }
 

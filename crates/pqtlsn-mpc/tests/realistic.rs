@@ -142,13 +142,7 @@ fn a_remote_notary_holding_the_connection_notarizes_the_request() {
         let relay = s.server_address().expect("the notary holding the connection names its relay");
         let mut tcp = std::net::TcpStream::connect(relay).unwrap();
         tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-        let r = pqtlsn_mpc::notarize(
-            &mut s,
-            &mut tcp,
-            common::HOST,
-            &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))],
-            pqtlsn_mpc::Timing::default(),
-        );
+        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], pqtlsn_mpc::Timing::default());
         drop(tcp);
         let seen = server.join().unwrap();
         let n = r.unwrap();
@@ -283,13 +277,7 @@ fn a_relayed_quorum_splits_the_request() {
         }
         let mut tcp = std::net::TcpStream::connect(addr).unwrap();
         tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-        let r = pqtlsn_mpc::notarize(
-            &mut s,
-            &mut tcp,
-            common::HOST,
-            &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))],
-            pqtlsn_mpc::Timing::default(),
-        );
+        let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], pqtlsn_mpc::Timing::default());
         drop(tcp);
         let seen = server.join().unwrap();
         let _ = relay.join();
@@ -393,8 +381,7 @@ fn a_prover_holding_the_connection_can_send_only_a_prefix() {
     let addr = front.local_addr().unwrap();
     let proxy = std::thread::spawn(move || withholding_proxy(front, port, 1));
     let mut tcp = std::net::TcpStream::connect(addr).unwrap();
-    let timing =
-        pqtlsn_mpc::Timing { first_byte: std::time::Duration::from_secs(3), response_idle: std::time::Duration::from_secs(1), ..Default::default() };
+    let timing = pqtlsn_mpc::Timing { first_byte: std::time::Duration::from_secs(3), response_idle: std::time::Duration::from_secs(1), ..Default::default() };
     let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], timing);
     drop(tcp);
     let seen = server.join().unwrap();
@@ -445,13 +432,7 @@ fn the_wire_seat_of_a_quorum_can_replace_the_tail() {
     s.parties[2].party.inject_fault(Fault::ForgeTail);
     let mut tcp = std::net::TcpStream::connect(seat1).unwrap();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    let r = pqtlsn_mpc::notarize(
-        &mut s,
-        &mut tcp,
-        common::HOST,
-        &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))],
-        pqtlsn_mpc::Timing::default(),
-    );
+    let r = pqtlsn_mpc::notarize(&mut s, &mut tcp, common::HOST, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))], pqtlsn_mpc::Timing::default());
     drop(tcp);
     let seen = server.join().unwrap();
     let _ = relay1.join();

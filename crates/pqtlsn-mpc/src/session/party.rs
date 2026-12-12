@@ -158,6 +158,14 @@ impl crate::respcheck::Engine for SessionParty {
     fn party(&mut self) -> &mut Party {
         &mut self.party
     }
+    fn run_rebuildable(&mut self, recipe: crate::gtp::Recipe, inputs: &[u8]) -> Result<crate::garble::StageResult> {
+        let stage = recipe()?;
+        let out = crate::respcheck::Engine::run(self, &stage, inputs)?;
+        if let Some(g) = self.gtp.as_mut() {
+            g.rebuildable(&stage.id, recipe)?;
+        }
+        Ok(out)
+    }
     fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<crate::garble::StageResult> {
         let at = self.check_stages;
         self.check_stages += 1;

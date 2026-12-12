@@ -135,7 +135,6 @@ test("a closed devnet request's response is opened from its transactions, every 
     assert.match(text, /✓ opens the pad commitment/);
     assert.match(text, /✓ opens the secret commitment of the statement/);
     assert.match(text, /✓ verifies under the seat's key \(one-time leaf \d+\)/);
-    assert.match(text, /✓ is the R the Commit carried/);
     assert.match(text, /✓ opens the lock its endorsement signed/);
     assert.match(text, /✓ is the statement's, as the program found at Commit/);
     const tags = await page.$$eval("td", (tds) => tds.map((t) => t.textContent).filter((t) => /verifies|fails/.test(t)));
@@ -150,7 +149,7 @@ test("a closed devnet request's response is opened from its transactions, every 
   }
 });
 
-test("the same request with one ciphertext byte changed in its Write fails its tag and R, and the seat's endorsement of the Commit's R still verifies", { skip: NO_PW || (LIVE && "replay only") || noTape(CLOSED.tape), timeout: 120000 }, async () => {
+test("the same request with one ciphertext byte changed in its Write fails its tag and the seat's endorsement, which signs the records, while the released secret still opens", { skip: NO_PW || (LIVE && "replay only") || noTape(CLOSED.tape), timeout: 120000 }, async () => {
   const { b58decode, b58encode } = await import("../codec.js");
   const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
   // A byte inside record 0's ciphertext: past the endorsement and the record's 5-byte header.
@@ -174,8 +173,7 @@ test("the same request with one ciphertext byte changed in its Write fails its t
   const { text, done } = await open(`request/${CLOSED.request}`, CLOSED.tape, flip);
   try {
     assert.match(text, /✗ fails/, "a record fails its tag");
-    assert.match(text, /✗ is the R the Commit carried/, "the records are not the ones committed");
-    assert.match(text, /✓ verifies under the seat's key/, "the endorsement names the Commit's R, which the changed Write does not touch");
+    assert.match(text, /✗ does not verify under the seat's key/, "the seat's endorsement signs the records: the changed Write is not what it signed");
     assert.match(text, /✓ opens the secret commitment of the statement/, "the secret is still the seat's: only the records changed");
   } finally {
     await done();
@@ -191,7 +189,7 @@ test("a sentry reading's request opens to crates.io's document holding the check
   try {
     assert.deepEqual(unrecorded, []);
     assert.deepEqual(errors, []);
-    assert.match(text, /✓ opens the secret commitment the seat signed/);
+    assert.match(text, /✓ opens the secret commitment of the statement/);
     assert.match(text, /✓ verifies under the seat's key/);
     assert.doesNotMatch(text, /✗/);
     assert.ok(text.includes(`anyhow 1.0.93 (first reading`), text.slice(0, 400));
@@ -234,11 +232,12 @@ test("a closed request's query is answered by the program's own extractor on the
     assert.match(text, /serverapi\.kraken\.com/);
     assert.match(text, /the JSON number at \/result\/unixtime/);
     assert.match(text, /✓ is the template digest the request names/);
-    assert.match(text, /query 0: 1797094501 \(JSON number\) ✓ at body byte \d+/);
+    assert.match(text, /server's Datequery 0.*1797094501 \(JSON number\)✓ stands/);
     assert.ok(text.includes('"unixtime":1797094501'));
-    // Settlement, from the Settle transaction's token balances: 216.9825 escrowed = 104.55 + 102.1 + 5% of 206.65.
-    assert.match(text, /the request's escrow\w+−216\.9825 DREGG/);
-    assert.match(text, /the prover\w+\+104\.55 DREGG/);
+    // Settlement, from the Settle transaction's token balances: 324.1875 out of the escrow = 104.55 + 102.1 + 5% of 206.65,
+    // and the prover's bond of 107.205 back to it.
+    assert.match(text, /the request's escrow\w+−324\.1875 DREGG/);
+    assert.match(text, /the prover\w+\+211\.755 DREGG/);
     assert.match(text, /the seat's owner4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo\+102\.1 DREGG/);
     assert.match(text, /the builders\w+\+10\.3325 DREGG/);
   } finally {
@@ -249,7 +248,7 @@ test("a closed request's query is answered by the program's own extractor on the
 // A seat that endorsed a commitment under the authenticated engine and never released it: the
 // request's Settle logged the silence against it (pqtlsn/silent), which the seat's own
 // transactions carry.
-const SILENT = { seat: "41jAqfgC7a82qBRpZG8WJCdfmizSKTx91FYM2nyMtgNZ", request: "26Mz4Y5Boor2EPRLkcCPM5wCV8sGsyrymanTKCKUXYht", tape: "devnet-41jAqfgC.json" };
+const SILENT = { seat: "CkeQGbjeKxsfYDvZ2rHs37hRwtrEdKj1sfvA4T3fWRCh", request: "U7BkGvHsSxyH43WR3Cgx2QS98jrd76APDHDL97PS69C", tape: "devnet-CkeQGbje.json" };
 
 test("a seat's silence is told from the ledger: a commitment it endorsed and never released, logged at Settle", { skip: NO_PW || noTape(SILENT.tape), timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`seat/${SILENT.seat}`, SILENT.tape);
@@ -257,7 +256,7 @@ test("a seat's silence is told from the ledger: a commitment it endorsed and nev
     assert.deepEqual(unrecorded, []);
     assert.deepEqual(errors, []);
     assert.match(text, /0 releases, 1 silence logged against it/);
-    assert.ok(text.includes(`${SILENT.request}silent: the commitment landed inside the commit-by bound it signed and it did not release by the release end (logged against it)`));
+    assert.ok(text.includes(`${SILENT.request}silent: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)`));
   } finally {
     await done();
   }
@@ -275,7 +274,7 @@ test("live: the overview reads devnet and every current-layout fulfilled request
       const t = await page.textContent("main");
       assert.doesNotMatch(t, /✗/, req);
       assert.match(t, /✓ is the R the request account stores/, req);
-      assert.match(t, /query 0: .*✓ at body byte \d+ ✓ is what the request account stores/, `${req}: the chain's value is in the server's bytes`);
+      assert.match(t, /query 0.*\(JSON [a-z]+\) ✓ as stored/, `${req}: the extractor's value on the server's bytes is the chain's`);
     }
     console.log(`live: ${fulfilled.length} fulfilled request account(s) of the current layout checked`);
   } finally {
@@ -288,7 +287,7 @@ test("a devnet link naming other program ids reads devnet's own, and says it ign
   const { page, text, unrecorded, done } = await open(`request/${CLOSED.request}`, CLOSED.tape, null, `cluster=devnet&program=${attacker}&sol=${attacker}&sentry=${attacker}`);
   try {
     assert.deepEqual(unrecorded, [], "every call names devnet's own programs (the recording has no other)");
-    assert.match(text, /✓ opens the secret commitment the seat signed/);
+    assert.match(text, /✓ opens the secret commitment of the statement/);
     assert.equal(await page.inputValue("#program"), "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo");
     assert.match(await page.textContent("#cluster-note"), /This link tried to set program=, sol=, sentry=: ignored/);
   } finally { await done(); }

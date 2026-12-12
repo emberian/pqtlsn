@@ -66,9 +66,7 @@ fn connection(mut s: TcpStream, c: &Counts, act: &dyn Fn(usize, usize) -> Act) {
         }
         let n = c.requests.fetch_add(1, Ordering::SeqCst);
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{n}}}"#);
-        let ok = |connection: &str| {
-            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{connection}\r\n{body}", body.len())
-        };
+        let ok = |connection: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{connection}\r\n{body}", body.len());
         match act(i, n) {
             Act::Keep => drop(s.write_all(ok("").as_bytes())),
             Act::Slow(ms) => {

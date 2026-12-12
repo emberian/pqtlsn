@@ -547,6 +547,23 @@ fault. Moving by anything but the shared rule would let a server the requester r
 which the check passes, and fail them under the new one, since neither AEAD binds a ciphertext to one key
 (`sol/program/src/open.rs`, `sol/client/tests/open_concludes.rs`).
 
+**The check under `TLS_AES_128_GCM_SHA256`.** With the ciphertext public when the check runs, a GCM tag is a
+polynomial in the secret `H = AES_K(0^128)` with public coefficients, so the whole comparison runs inside the
+garbled computation and nothing of the ChaCha20 path's ladder, commitments or coin tosses is needed. Per key
+generation the server key and IV come from the kept `SATS_n` (`traffic_keys_sha256_k16`), then `gcm_key_k{K}`
+keeps the AES round keys and `H^1 .. H^K` (K = 8 or 32, whichever costs fewer AND gates for the segment's records);
+per record one Lean program `gcm_record_k{K}_g{G}` (the class whose `K G` slots hold the record's GHASH input)
+computes the SP 800-38D tag of the record under the RFC 8446 nonce, compares it with the received tag, and opens the
+same four facts the ChaCha20 path opens (`pass`, the last byte, a 3-byte alert's bytes, the `KeyUpdate` bit) through
+the same `resp_gate` and `resp_key_update` circuits. Theorem `PqTlsn.Circuit.GcmCheck.gcm_record_eval` states the
+outputs as SP 800-38D's tag comparison and Algorithm 5's plaintext bytes (with `gcm_key_eval` for the kept keys and
+`trafficKeys_eval` for the key and IV); the check's soundness against the seat is the engine's (every wire
+authenticated, or covered by the QuickSilver proof), with no `1/p` or coin term. Segments, the commit rule and
+`KeyUpdate` following are the ChaCha20 path's, unchanged; within a segment the record stages are split by ciphertext
+bytes, which needs no argument here (no coin is tossed: each verdict is a function of the carried keys and the public
+record). So a pool request may run either suite; the client's probe keeps ChaCha20-Poly1305 first (cheaper to open
+on-chain) and takes AES-128-GCM for a server that refuses it.
+
 **The check is the default for pool requests.** The client learns from the probe it runs before it creates a
 request (its requests sent in the clear as the session will send them, one a second on one connection) whether the
 server ended its answer with `close_notify`: then `tags+close`, otherwise `tags`. The same probe sets the limits the

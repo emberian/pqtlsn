@@ -180,14 +180,7 @@ impl World {
         svm.set_account(mint, account(&TOKEN_2022, 10_000_000, token::mint(&mint, 10_000_000_000))).unwrap();
         let payer = Keypair::new();
         svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
-        let mut w = World {
-            svm,
-            f: FeedsIx { program: FEEDS, base: BASE, mint },
-            payer,
-            nonce: 0,
-            platforms: std::collections::HashMap::new(),
-            appraisals: std::collections::HashMap::new(),
-        };
+        let mut w = World { svm, f: FeedsIx { program: FEEDS, base: BASE, mint }, payer, nonce: 0, platforms: std::collections::HashMap::new(), appraisals: std::collections::HashMap::new() };
         w.set_clock(1_000, START);
         w
     }
@@ -1234,13 +1227,7 @@ fn feeds_a_source_signs_its_own_values_under_keys_the_seats_notarized() {
         let pins = Pins {
             feeds_program: FEEDS,
             topics: &topics,
-            accept: pqtlsn_sol_wire::accept::Accept {
-                seats: pinned.as_flattened(),
-                images: &[],
-                platforms: &[],
-                floors: Floors::default(),
-                provers: &[],
-            },
+            accept: pqtlsn_sol_wire::accept::Accept { seats: pinned.as_flattened(), images: &[], platforms: &[], floors: Floors::default(), provers: &[] },
             keys: &keys,
             name_only: false,
             min_key_age_s: 0,
@@ -1491,11 +1478,7 @@ fn feeds_a_tally_counts_attested_seats_each_once_up_to_its_slots() {
     attest(&mut w, a, b"1").unwrap();
     assert_eq!(attest(&mut w, a, b"1").map_err(|e| custom(&e)), Err(Some(err::NOT_NEWER)), "a seat counts once");
     let a2 = w.attested_on(MEASURED, 17, w.machine(&a));
-    assert_eq!(
-        attest(&mut w, a2, b"1").map_err(|e| custom(&e)),
-        Err(Some(err::NOT_NEWER)),
-        "another seat identity of a's machine: a counted already"
-    );
+    assert_eq!(attest(&mut w, a2, b"1").map_err(|e| custom(&e)), Err(Some(err::NOT_NEWER)), "another seat identity of a's machine: a counted already");
     let other = w.attested_seat([0x6e; 32], 17);
     assert_eq!(attest(&mut w, other, b"1").map_err(|e| custom(&e)), Err(Some(err::IMAGE)));
     // Seat b retired since: its reading still attests.

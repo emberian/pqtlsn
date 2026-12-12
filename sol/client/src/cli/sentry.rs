@@ -906,15 +906,7 @@ impl Budgets {
 /// process for an hour, and its request left to expire ([`crate::finish::sweep`]). The row: `line`
 /// (prose), request, its seat and prover, state, values, the records' outcomes.
 #[allow(clippy::too_many_arguments)]
-pub fn read_checksums(
-    ctx: &Ctx,
-    s: &Sentry,
-    names: &[(String, String)],
-    seats: &[Address],
-    who: &Proving,
-    then: &mut Then<'_>,
-    out: &Out,
-) -> Res<Value> {
+pub fn read_checksums(ctx: &Ctx, s: &Sentry, names: &[(String, String)], seats: &[Address], who: &Proving, then: &mut Then<'_>, out: &Out) -> Res<Value> {
     let mut arts = Vec::new();
     let mut tracks = Vec::new();
     for (k, v) in names {
@@ -1107,8 +1099,7 @@ impl Keeper for ListKeeper<'_> {
         let (seats, booked) = admitting(self.ctx, &self.budgets, &self.sentry, &names, self.seats()?, out)?;
         let l = self.sentry.lists().flat();
         let who = crate::sentry::proving(&self.ctx.keypair()?.address(), &[l.accept()], &|p: &Address| crate::sentry::last_commit_slot(self.ctx, p))?;
-        read_checksums(self.ctx, &self.sentry, &names, &seats, &who, &mut nothing, out)
-            .map_err(|e| learned(&mut self.budgets, e, &seats, booked, out))
+        read_checksums(self.ctx, &self.sentry, &names, &seats, &who, &mut nothing, out).map_err(|e| learned(&mut self.budgets, e, &seats, booked, out))
     }
 }
 
@@ -1326,11 +1317,7 @@ mod tests {
         use pqtlsn_mpc::daemon::{RESPONSE_LIMIT_BEYOND_MEMORY_WHY, SESSION_BEYOND_MEMORY_WHY};
         let mut b = super::Budgets::new(super::SeatMemory { seat_memory_mib: 4_096 });
         let (s1, s2) = ([1u8; 32], [2u8; 32]);
-        let error = format!(
-            "request X: no session committed it: seat {}: refused: {SESSION_BEYOND_MEMORY_WHY}; seat {}: connection refused",
-            crate::out::b58(&s1),
-            crate::out::b58(&s2)
-        );
+        let error = format!("request X: no session committed it: seat {}: refused: {SESSION_BEYOND_MEMORY_WHY}; seat {}: connection refused", crate::out::b58(&s1), crate::out::b58(&s2));
         assert_eq!(b.refused(&error, &[s1, s2], 3_000 << 20), vec![s1], "only the seat that refused");
         assert_eq!(b.refused("seat X: busy", &[s1, s2], 1), Vec::<[u8; 32]>::new(), "busy is not never");
         let any = format!("refused: {RESPONSE_LIMIT_BEYOND_MEMORY_WHY}");

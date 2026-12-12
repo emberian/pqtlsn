@@ -347,16 +347,7 @@ impl Chain {
             .ok();
         let cu = got.as_ref().and_then(|t| t["meta"]["computeUnitsConsumed"].as_u64());
         let slot = got.as_ref().and_then(|t| t["slot"].as_u64());
-        Ok(Landed {
-            what: what.to_string(),
-            signature: tx.signature,
-            bytes: tx.bytes.len(),
-            format,
-            cu,
-            limit,
-            slot,
-            secs: start.elapsed().as_secs_f64(),
-        })
+        Ok(Landed { what: what.to_string(), signature: tx.signature, bytes: tx.bytes.len(), format, cu, limit, slot, secs: start.elapsed().as_secs_f64() })
     }
 
     /// What `ixs` (`signers[0]` paying) cost, simulated at the profile's commitment under

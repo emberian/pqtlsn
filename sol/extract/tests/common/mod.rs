@@ -409,12 +409,7 @@ fn trim_ows(mut v: &[u8]) -> &[u8] {
 /// (a 1xx but 101) are skipped first, each head held to the head rules and carrying no framing
 /// header.
 pub fn reference(q: &Query, mut resp: &[u8]) -> Result<RefOut, String> {
-    while resp.len() >= 13
-        && resp.starts_with(b"HTTP/1.1 1")
-        && resp[10..12].iter().all(u8::is_ascii_digit)
-        && &resp[9..12] != b"101"
-        && resp[12] == b' '
-    {
+    while resp.len() >= 13 && resp.starts_with(b"HTTP/1.1 1") && resp[10..12].iter().all(u8::is_ascii_digit) && &resp[9..12] != b"101" && resp[12] == b' ' {
         let pos = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no end of an interim head")?;
         for (i, &b) in resp[..pos + 4].iter().enumerate() {
             if (b == b'\r' && resp.get(i + 1) != Some(&b'\n')) || (b == b'\n' && (i == 0 || resp[i - 1] != b'\r')) {

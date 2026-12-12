@@ -15,7 +15,7 @@
 //! only size of a record whose inner plaintext is one `KeyUpdate`, which the rule follows), once
 //! it holds [`SEGMENT_RECORDS`] records, and at the end. Each stage of a run holds the material of
 //! every record of its segment at once (at a seat under the authenticated engine about 47 MiB a
-//! record made on demand), so bounding a segment bounds what a check holds, whatever the response
+//! ChaCha20 record made on demand, about 93 KiB a byte of AES-128-GCM record), so bounding a segment bounds what a check holds, whatever the response
 //! limit lets the server send: a seat books one segment (`crate::daemon::session_memory`), and every
 //! limit the chain allows is one a seat can book. Each segment is one run of the steps below
 //! ([`check_segment`], under AES-128-GCM [`gcm_check_segment`]), under the key of its
@@ -150,7 +150,8 @@
 //!   keys and `H^1 .. H^K` (`gcm_key_k{K}`, theorem `PqTlsn.Circuit.GcmCheck.gcm_key_eval`), kept.
 //!   `K` is 8 or 32, whichever spends fewer `GF(2^128)` products on the segment ([`gcm_powers`]),
 //!   from the public record lengths, so both parties take the same.
-//! * **Record stage** ([`gcm_record_stage`], every record of a segment in one stage): per record
+//! * **Record stages** ([`gcm_record_stage`], the segment's records in stages of at most
+//!   [`GCM_STAGE_BYTES`] of ciphertext, a longer record alone, [`gcm_stage_groups`]): per record
 //!   `gcm_record_k{K}_g{G}` (theorem `gcm_record_eval`) on the round keys, the IV, the powers and
 //!   the record's public layout ([`gcm_record_public`], `PqTlsn.Circuit.GcmCheck.recordInput`), its
 //!   26 bits output to both. GHASH runs by Paterson and Stockmeyer: a product of a public block
@@ -158,7 +159,12 @@
 //!   keystream of its last block, 10,240 AND), the tag comparison and its Horner steps in `H^K`
 //!   (2,187 AND each, `ceil(m / K) - 1` for `m` GHASH blocks): 10,391 AND for `close_notify`,
 //!   14,749 for 331 bytes, 27,871 for 4 KiB, 80,359 for 16 KiB. The XOR forms are not free in
-//!   memory: a 16 KiB record's stage has 23.5 million wires.
+//!   memory: a 16 KiB record's stage has 23.5 million wires, hence the stages by bytes.
+//!
+//! Splitting a segment's records over several stages changes nothing the argument below stands
+//! on: there is no coin, each verdict is a function of the carried keys and the record's public
+//! bytes alone, and the commit rule runs on the segment's verdicts once all of them are known,
+//! whatever stage computed each.
 //!
 //! **Why a seat cannot force a pass.** `gcm_record_eval` states that `pass` is 1 exactly when the
 //! received tag is SP 800-38D's tag of the record under the RFC 8446 nonce of its sequence number
@@ -194,6 +200,13 @@ use pqtlsn_crypto::{poly1305, tls13};
 pub trait Engine {
     fn party(&mut self) -> &mut Party;
     fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<StageResult>;
+    /// Run the stage `recipe` builds. An engine that holds stages until a later proof (the
+    /// asymmetric one) keeps the recipe instead of the circuit and rebuilds it then
+    /// ([`crate::gtp::Recipe`]): the check's per-record stages grow with the response.
+    fn run_rebuildable(&mut self, recipe: crate::gtp::Recipe, inputs: &[u8]) -> Result<StageResult> {
+        let stage = recipe()?;
+        self.run(&stage, inputs)
+    }
 }
 
 /// What the check opened about one record.
@@ -588,7 +601,11 @@ pub(crate) fn check_with<E: Engine>(
     let cts: Vec<&[u8]> = parsed.iter().map(|(ct, _)| *ct).collect();
     let rs: Vec<Fe1305> = cts.iter().map(|_| Fe1305::random(&mut e.party().prg)).collect();
     let inputs: Vec<u8> = if me == 1 { rs.iter().flat_map(fe_bits).collect() } else { Vec::new() };
-    let out = e.run(&key_blocks_stage(key_iv, generation, first_seq, &cts), &inputs)?;
+    let (kiv, owned): (Vec<Handle>, Vec<Vec<u8>>) = (key_iv.to_vec(), cts.iter().map(|c| c.to_vec()).collect());
+    let out = e.run_rebuildable(
+        std::sync::Arc::new(move || Ok(key_blocks_stage(&kiv, generation, first_seq, &owned.iter().map(Vec::as_slice).collect::<Vec<_>>()))),
+        &inputs,
+    )?;
     let r: Vec<Fe1305> = if me == 0 {
         out.outputs.iter().map(|o| o.as_deref().map(fe_from_bits).ok_or(MpcError::Protocol("the prover's share of r"))).collect::<Result<_>>()?
     } else {
@@ -666,10 +683,17 @@ pub(crate) fn check_with<E: Engine>(
     let (l1, l2) = dev.rig.lambda.unwrap_or((challenge(&coins, 1), challenge(&coins, 2)));
     // 6. Per record (the Lean-emitted `resp_record`, in one stage): `ok = (A = r B) ∧ (tag = T)` and
     //    the seat's `Zs = As + λ1 Bs + λ2 accs`, both kept; nothing is output yet.
-    let tags: Vec<&[u8]> = parsed.iter().map(|(_, tag)| *tag).collect();
-    let record = record_stage(&fixed, &kept, &tags, (l1, l2), &coins, &ids);
+    let owned_ids: std::sync::Arc<Vec<Vec<u8>>> = std::sync::Arc::new(records.to_vec());
+    let recipe: crate::gtp::Recipe = {
+        let (fixed, kept, ids) = (fixed.clone(), kept.clone(), owned_ids.clone());
+        std::sync::Arc::new(move || {
+            let ids: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+            let tags: Vec<&[u8]> = ids.iter().map(|r| split(r).map(|(_, tag)| tag)).collect::<Result<_>>()?;
+            Ok(record_stage(&fixed, &kept, &tags, (l1, l2), &coins, &ids))
+        })
+    };
     // Per record: `ok`, then `Zs` (130).
-    let oz = e.run(&record, &[])?.kept;
+    let oz = e.run_rebuildable(recipe, &[])?.kept;
     // 7. Challenges `μ_i` (a third coin toss, after every `Zs_i` is fixed), `μ_0 = 1`: one MAC check
     //    for the session, on `Z = Σ μ_i Zs_i` formed from the kept `Zs_i` (`resp_fold`) and
     //    `K = Σ μ_i K_i`, `M = Σ μ_i M_i`, which each party combines alone.
@@ -680,12 +704,15 @@ pub(crate) fn check_with<E: Engine>(
         used.extend([rho, l1, l2]);
         used.extend_from_slice(&mu[1..]);
     }
-    let verdict = verdict_stage(&oz, &kept, &mu, (&coins, &mu_coins), &ids);
+    let verdict: crate::gtp::Recipe = {
+        let (oz, kept, mu, ids) = (oz.clone(), kept.clone(), mu.clone(), owned_ids.clone());
+        std::sync::Arc::new(move || Ok(verdict_stage(&oz, &kept, &mu, (&coins, &mu_coins), &ids.iter().map(Vec::as_slice).collect::<Vec<_>>())))
+    };
     // Each party's MAC side of `Zs_i` (the prover's key `K_i`, the seat's MAC `M_i`), batched by `μ`.
     let batched = mu.iter().zip(&lin).fold(Fe1305::ZERO, |acc, (m, (_, [ta, tb, tacc]))| acc.add(&m.mul(&ta.add(&l1.mul(tb)).add(&l2.mul(tacc)))));
     let mut my_inputs = if me == 0 { fe_bits(&delta) } else { Vec::new() };
     my_inputs.extend(fe_bits(&batched));
-    let out = e.run(&verdict, &my_inputs)?;
+    let out = e.run_rebuildable(verdict, &my_inputs)?;
     out.outputs
         .iter()
         .zip(&ids)
@@ -910,7 +937,7 @@ pub fn gcm_record_public(k: usize, g: usize, seq: u64, record: &[u8]) -> Result<
     Ok(x)
 }
 
-/// AES-128-GCM, every record of a segment in one stage: record `i` is sequence number
+/// AES-128-GCM, the records of one record stage ([`gcm_stage_groups`]): record `i` is sequence number
 /// `first_seq + i` of generation `generation`. Carries the key stage's round keys and powers
 /// (`powers`, `1408 + 128 k`) and the server IV (`iv`, 96); per record the emitted
 /// `gcm_record_k{k}_g{G}` (theorem `PqTlsn.Circuit.GcmCheck.gcm_record_eval`) on them and the
@@ -977,18 +1004,48 @@ pub fn gcm_check_segment<E: Engine>(
             h
         }
     };
-    let out = e.run(&gcm_record_stage(&powers, &key_iv[128..], k, generation, first_seq, records)?, &[])?;
-    out.outputs
-        .iter()
-        .map(|o| {
+    let mut verdicts = Vec::with_capacity(records.len());
+    for group in gcm_stage_groups(records) {
+        let (powers, iv, owned) = (powers.clone(), key_iv[128..].to_vec(), records[group.clone()].to_vec());
+        let at = first_seq + group.start as u64;
+        let out = e.run_rebuildable(std::sync::Arc::new(move || gcm_record_stage(&powers, &iv, k, generation, at, &owned)), &[])?;
+        for o in &out.outputs {
             let v = o.as_ref().ok_or(MpcError::Protocol("a verdict"))?;
             if v.len() != 26 {
                 return Err(MpcError::Malformed("a verdict"));
             }
             let al = from_bits(&v[9..25]);
-            Ok(Verdict { pass: v[0] == 1, last: from_bits(&v[1..9])[0], alert: [al[0], al[1]], key_update: v[25] == 1 })
-        })
-        .collect()
+            verdicts.push(Verdict { pass: v[0] == 1, last: from_bits(&v[1..9])[0], alert: [al[0], al[1]], key_update: v[25] == 1 });
+        }
+    }
+    Ok(verdicts)
+}
+
+/// The most ciphertext bytes one AES-128-GCM record stage holds: a stage's memory grows with its
+/// records' bytes (the XOR forms of the GHASH products, about 93 KiB a byte at a seat under the
+/// authenticated engine), so a segment's records are read in stages of at most this many bytes,
+/// and a longer record in a stage of its own ([`gcm_stage_groups`]).
+pub const GCM_STAGE_BYTES: usize = 8 << 10;
+
+/// The record stages of a segment under AES-128-GCM: consecutive records grouped while their
+/// ciphertexts total at most [`GCM_STAGE_BYTES`], a longer record alone.
+fn gcm_stage_groups(records: &[Vec<u8>]) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut bytes = 0;
+    for (i, r) in records.iter().enumerate() {
+        let len = r.len().saturating_sub(5 + 16);
+        match out.last_mut() {
+            Some(last) if bytes + len <= GCM_STAGE_BYTES => {
+                last.end = i + 1;
+                bytes += len;
+            }
+            _ => {
+                out.push(i..i + 1);
+                bytes = len;
+            }
+        }
+    }
+    out
 }
 
 /// What the check costs a session whose response has inner plaintexts of `inner` bytes, record
@@ -1026,7 +1083,10 @@ pub fn sizing(suite: CipherSuite, inner: &[usize]) -> (Vec<Stage>, usize) {
                 keyed.push(k);
                 stages.push(gcm_key_stage(&[0; 128], 0, k).expect("128 handles"));
             }
-            stages.push(gcm_record_stage(&vec![0; 1408 + 128 * k], &[0; 96], k, 0, seg.start as u64, &records[seg]).expect("sized records"));
+            for group in gcm_stage_groups(&records[seg.clone()]) {
+                let group = seg.start + group.start..seg.start + group.end;
+                stages.push(gcm_record_stage(&vec![0; 1408 + 128 * k], &[0; 96], k, 0, group.start as u64, &records[group]).expect("sized records"));
+            }
         }
         return (stages, 0);
     }
@@ -1133,7 +1193,7 @@ mod tests {
         }
     }
 
-    /// The asymmetric engine.
+    /// The asymmetric engine, keeping the per-record stages as recipes as a session does.
     struct Asym<'a>(&'a mut Party, crate::gtp::Gtp);
     impl Engine for Asym<'_> {
         fn party(&mut self) -> &mut Party {
@@ -1141,6 +1201,12 @@ mod tests {
         }
         fn run(&mut self, stage: &Stage, inputs: &[u8]) -> Result<StageResult> {
             self.1.run_stage(self.0, stage, inputs)
+        }
+        fn run_rebuildable(&mut self, recipe: crate::gtp::Recipe, inputs: &[u8]) -> Result<StageResult> {
+            let stage = recipe()?;
+            let out = self.1.run_stage(self.0, &stage, inputs)?;
+            self.1.rebuildable(&stage.id, recipe)?;
+            Ok(out)
         }
     }
 
@@ -2073,6 +2139,20 @@ mod tests {
         assert!(gcm_class(8, gcm_blocks(993)).is_err());
     }
 
+    /// A segment's GCM records are read in stages of at most [`GCM_STAGE_BYTES`] of ciphertext,
+    /// consecutive and covering every record once; a longer record is a stage alone.
+    #[test]
+    fn gcm_record_stages_hold_at_most_eight_kib_of_ciphertext() {
+        let recs = |lens: &[usize]| lens.iter().map(|l| vec![0u8; 5 + l + 16]).collect::<Vec<_>>();
+        assert_eq!(gcm_stage_groups(&recs(&[201, 331, 3])), [0..3]);
+        assert_eq!(gcm_stage_groups(&recs(&[4096, 4096, 1])), [0..2, 2..3]);
+        assert_eq!(gcm_stage_groups(&recs(&[16000, 16000, 3])), [0..1, 1..2, 2..3]);
+        assert_eq!(gcm_stage_groups(&recs(&[3, 16000, 3, 3])), [0..1, 1..2, 2..4]);
+        assert_eq!(gcm_stage_groups(&recs(&[8192])), [0..1]);
+        assert_eq!(gcm_stage_groups(&recs(&[100; 16])), [0..16]);
+        assert_eq!(gcm_stage_groups(&recs(&[])), Vec::<std::ops::Range<usize>>::new());
+    }
+
     /// The emitted record verdicts in the clear against AES-128-GCM (`pqtlsn_crypto::aead`, which
     /// the stand-in server and the chain's opener use): for random keys, IVs, sequence numbers
     /// and inner plaintexts of random and edge lengths up to a TLS 1.3 record's largest, under
@@ -2403,6 +2483,23 @@ mod cost {
         let server_keys = server_keys_stage(gcm, &[0; 256], 0).unwrap().circuit.ands;
         let next_secret = next_secret_stage(&[0; 256], 0).unwrap().circuit.ands;
         let mut prg = Prg::new(&[0x3d; 32], 0);
+        // One product of a public block with a secret power, as the record programs replay it:
+        // the multiplier's rows by kind, and the XOR gates and wires the replay emits.
+        let mul = Artifact::Gf128Mul.circuit();
+        let and_rows = mul.and_rows();
+        let mut b = Builder::new();
+        let mut x: Vec<Bit> = prg.bytes(16).iter().flat_map(|v| (0..8).map(move |i| Bit::Const((v >> i) & 1 == 1))).collect();
+        x.extend(b.carried(128));
+        mul.instantiate(&mut b, &x);
+        let c = b.finish();
+        eprintln!(
+            "gf128_mul: {} rows, {and_rows} AND rows, {} linear; with a public operand: {} AND, {} gates, {} wires past its 128 inputs",
+            mul.rows.len(),
+            mul.rows.len() - and_rows,
+            c.ands,
+            c.gates.len(),
+            c.wires - 128
+        );
         for k in [8usize, 32] {
             let key = gcm_key_stage(&[0; 128], 0, k).unwrap().circuit.ands;
             eprintln!("GCM K={k}: key stage {key} AND; server keys {server_keys}; a followed KeyUpdate: next secret {next_secret} + server keys {server_keys} + key stage {key} = {}", next_secret + server_keys + key);

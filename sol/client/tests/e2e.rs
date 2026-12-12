@@ -3622,9 +3622,7 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
         (
             "a malformed handshake message from the server",
             both,
-            |u, _, _, s| {
-                vec![seal(u, s, 0, &[99, 0, 0, 1, 0], 22, 0), seal(u, s, 1, b"x", 23, 0), seal(u, s, 2, b"y", 23, 0), seal(u, s, 3, &[1, 0], 21, 0)]
-            },
+            |u, _, _, s| vec![seal(u, s, 0, &[99, 0, 0, 1, 0], 22, 0), seal(u, s, 1, b"x", 23, 0), seal(u, s, 2, b"y", 23, 0), seal(u, s, 3, &[1, 0], 21, 0)],
             rq::NO_ANSWER,
             0x100 | 4,
         ),
@@ -3649,12 +3647,7 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
             both,
             |u, _, _, s| {
                 let body = http("{\"data\":{\"price\":3}}");
-                vec![
-                    seal(u, s, 0, &body[..20], 23, 0),
-                    seal(u, s, 1, &[24, 0, 0, 1, 0], 22, 0),
-                    seal(u, s, 2, &body[20..], 23, 0),
-                    seal(u, s, 3, &[1, 0], 21, 0),
-                ]
+                vec![seal(u, s, 0, &body[..20], 23, 0), seal(u, s, 1, &[24, 0, 0, 1, 0], 22, 0), seal(u, s, 2, &body[20..], 23, 0), seal(u, s, 3, &[1, 0], 21, 0)]
             },
             rq::FAULTED,
             2 << 8 | BAD_TAG,
@@ -3698,12 +3691,7 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
                 let body = http("{\"data\":{\"price\":3}}");
                 let mut shared = canned::ticket(1);
                 shared.extend_from_slice(&[24, 0, 0, 1, 0]);
-                vec![
-                    seal(u, s, 0, &body[..20], 23, 0),
-                    seal(u, s, 1, &shared, 22, 0),
-                    seal(u, s, 2, &body[20..], 23, 0),
-                    seal(u, s, 3, &[1, 0], 21, 0),
-                ]
+                vec![seal(u, s, 0, &body[..20], 23, 0), seal(u, s, 1, &shared, 22, 0), seal(u, s, 2, &body[20..], 23, 0), seal(u, s, 3, &[1, 0], 21, 0)]
             },
             rq::NO_ANSWER,
             // `open::fault::STALE_KEY`: the server's, not the prover's.
@@ -3784,36 +3772,36 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
         ),
     ];
     for (k, suite) in [Suite::ChaCha20Poly1305Sha256, Suite::Aes128GcmSha256].into_iter().enumerate() {
-        let (spec, closed) = (canned::Spec { suite, ..spec.clone() }, canned::Spec { suite, ..closed.clone() });
-        for (i, &(what, check, records, state, code)) in cases.iter().enumerate() {
-            let nonce = 400 + 32 * k as u64 + i as u64;
-            let pay = if state == rq::UNANSWERED { rq::PAY_ON_MATCH } else { rq::PAY_ON_ANSWER };
-            let req = w.create_checked(nonce, &price_query(), check, pay);
-            let sats = [0xc0 ^ i as u8; 32];
-            let mut s = canned::session(&w.context(req), sats, [nonce as u8; 32], records(suite, &spec, &closed, &sats));
-            s.statement.core.suite = suite.id();
-            w.commit(req, &s).unwrap();
-            assert_eq!(w.data(&req)[rq::SUITE] as u16, suite.id() & 0xff, "{what}: Commit records the statement's suite");
-            w.release(req, &s).unwrap();
-            w.open(req).unwrap();
-            let d = w.data(&req);
-            assert_eq!((d[rq::STATE], result_code(&d)), (state, code), "{suite:?}: {what}");
-            assert_eq!(rq::bond_posted(&d), Some(true), "{what}: the bond waits for settlement");
-            let paid = w.settle_books(req, |w, req| {
-                w.settle(req).unwrap();
-            });
-            // [prover, requester, seat owner, builders]
-            let want = match state {
-                rq::FULFILLED => [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT],
-                rq::FAULTED => [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT],
-                _ => [BOND, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT],
-            };
-            assert_eq!(paid, want, "{suite:?}: {what}");
-            if state == rq::FAULTED {
-                // The requester paid the seat fee and its share; the bond is exactly that.
-                assert_eq!(paid[1], ESCROWED + BOND - SEAT_FEE - BUILDER_ON_SEAT, "{what}: the requester made whole");
-            }
+    let (spec, closed) = (canned::Spec { suite, ..spec.clone() }, canned::Spec { suite, ..closed.clone() });
+    for (i, &(what, check, records, state, code)) in cases.iter().enumerate() {
+        let nonce = 400 + 32 * k as u64 + i as u64;
+        let pay = if state == rq::UNANSWERED { rq::PAY_ON_MATCH } else { rq::PAY_ON_ANSWER };
+        let req = w.create_checked(nonce, &price_query(), check, pay);
+        let sats = [0xc0 ^ i as u8; 32];
+        let mut s = canned::session(&w.context(req), sats, [nonce as u8; 32], records(suite, &spec, &closed, &sats));
+        s.statement.core.suite = suite.id();
+        w.commit(req, &s).unwrap();
+        assert_eq!(w.data(&req)[rq::SUITE] as u16, suite.id() & 0xff, "{what}: Commit records the statement's suite");
+        w.release(req, &s).unwrap();
+        w.open(req).unwrap();
+        let d = w.data(&req);
+        assert_eq!((d[rq::STATE], result_code(&d)), (state, code), "{suite:?}: {what}");
+        assert_eq!(rq::bond_posted(&d), Some(true), "{what}: the bond waits for settlement");
+        let paid = w.settle_books(req, |w, req| {
+            w.settle(req).unwrap();
+        });
+        // [prover, requester, seat owner, builders]
+        let want = match state {
+            rq::FULFILLED => [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT],
+            rq::FAULTED => [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT],
+            _ => [BOND, PROVER_FEE + BUILDER_ON_PROVER, SEAT_FEE, BUILDER_ON_SEAT],
+        };
+        assert_eq!(paid, want, "{suite:?}: {what}");
+        if state == rq::FAULTED {
+            // The requester paid the seat fee and its share; the bond is exactly that.
+            assert_eq!(paid[1], ESCROWED + BOND - SEAT_FEE - BUILDER_ON_SEAT, "{what}: the requester made whole");
         }
+    }
     }
 }
 
@@ -4199,9 +4187,7 @@ fn the_release_carries_the_first_open() {
 #[test]
 fn the_last_open_rides_with_the_finish_one_transaction_fewer() {
     use pqtlsn_sol_client::finish::work_left;
-    let result = |d: &[u8]| {
-        (d[rq::STATE], d[rq::RESULT_KIND], d[rq::RESULT_CODE..rq::RESULT_CODE + 4].to_vec(), d[rq::RESULT_VALUE..rq::RESULT_VALUE + 128].to_vec())
-    };
+    let result = |d: &[u8]| (d[rq::STATE], d[rq::RESULT_KIND], d[rq::RESULT_CODE..rq::RESULT_CODE + 4].to_vec(), d[rq::RESULT_VALUE..rq::RESULT_VALUE + 128].to_vec());
     for v1 in [false, true] {
         for pool in [false, true] {
             let what = format!("v1 {v1}, pool {pool}");
@@ -4223,24 +4209,10 @@ fn the_last_open_rides_with_the_finish_one_transaction_fewer() {
                 // The rest of the response (`work_left`): the budget `pick_open` caps at, which a
                 // simulation fits beside the finish.
                 let left = work_left(&d, &w.data(&buffer)[rq::BUFFER_RECORDS..]).unwrap();
-                let last = w.ix.open(
-                    p.pubkey(),
-                    req,
-                    &d,
-                    buffer,
-                    if merged { left } else { pqtlsn_sol_client::open_budget(d[rq::SUITE], usize::from(d[rq::N_QUERIES])) },
-                );
+                let last = w.ix.open(p.pubkey(), req, &d, buffer, if merged { left } else { pqtlsn_sol_client::open_budget(d[rq::SUITE], usize::from(d[rq::N_QUERIES])) });
                 // The conclusion, as the client reads it before its transaction closes the request.
                 let probe = w.tx_asking(std::slice::from_ref(&last), &p, &[], w.svm.latest_blockhash(), soltx::CU_MAX).unwrap();
-                let after = w
-                    .svm
-                    .simulate_transaction(probe)
-                    .unwrap()
-                    .post_accounts
-                    .into_iter()
-                    .find(|(k, _)| raw(k) == req)
-                    .map(|(_, a)| solana_account::Account::from(a).data)
-                    .unwrap();
+                let after = w.svm.simulate_transaction(probe).unwrap().post_accounts.into_iter().find(|(k, _)| raw(k) == req).map(|(_, a)| solana_account::Account::from(a).data).unwrap();
                 let settle = w.ix.settle(req, w.seat, w.prover_token, w.requester_token, w.seat_token);
                 let close = w.ix.close_settled(r.pubkey(), req, &d, w.requester_token).unwrap();
                 if !merged && pool {
@@ -4267,9 +4239,7 @@ fn the_last_open_rides_with_the_finish_one_transaction_fewer() {
                 assert!(w.svm.get_account(&req).is_none_or(|a| a.lamports == 0), "{what}: the request is closed");
                 (req, after, w.meter.rows.len() - from)
             };
-            let shown = |w: &World, n: usize| {
-                w.meter.rows[w.meter.rows.len() - n..].iter().map(|r| format!("{} {} CU {} B", r.0, r.1, r.2)).collect::<Vec<_>>().join(" | ")
-            };
+            let shown = |w: &World, n: usize| w.meter.rows[w.meter.rows.len() - n..].iter().map(|r| format!("{} {} CU {} B", r.0, r.1, r.2)).collect::<Vec<_>>().join(" | ");
             let (_, merged, txs) = run(&mut w, 600, true);
             let merged_rows = shown(&w, txs);
             let (_, separate, twin) = run(&mut w, 610, false);

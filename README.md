@@ -257,13 +257,19 @@ above can require a session to be registered in advance.
   - Whole stages that are Lean programs, with a theorem about the stage's outputs: the handshake for the
     ML-KEM groups under SHA-256 and SHA-384 and for `X25519MLKEM768` under SHA-256; the application stage; the gated key-schedule stages; the key update; the masked release and
     pad commitment; the request tag; the response check's verdict stages; the traffic keys of the response
-    check; the Ticket to Hide stages.
+    check; the Ticket to Hide stages; the response check under `TLS_AES_128_GCM_SHA256`, whose per-record program
+    computes SP 800-38D's tag of the record under the RFC 8446 nonce and compares it with the received tag
+    (`gcm_record_k<K>_g<G>`, theorem `PqTlsn.Circuit.GcmCheck.gcm_record_eval`; the key stage `gcm_key_eval`;
+    GHASH by powers of `H` proved equal to SP 800-38D Algorithm 2 in `PqTlsn.Spec.Gf128Alg.ghashV_eq_ghash`, on
+    `GF(2^128)`'s field laws proved there); the AES-GCM request record's tag (`gcm_tag_k<K>_g<G>`,
+    `gcm_tag_eval`).
   - Stages composed in Rust from the emitted circuits, checked by tests and not by a theorem about the
     composition: the `X25519MLKEM768` handshake under SHA-384 (`session/stages.rs`, `handshake_stage`); key
     generation's noise into additive shares (`keygen_stage`); the ChaCha20 request record, that is its
     keystream, the XOR with the plaintext, the Poly1305 key and its split into shares, and the printable-byte
-    check of private bytes (`request_stage`); the AES-GCM record stages, that is the counter blocks, the XOR
-    and the order of the GHASH products (`aesgcm`); the response check's per-record key block
+    check of private bytes (`request_stage`); the AES-GCM request record's keystream, that is its counter
+    blocks and the XOR with the plaintext (`aesgcm::request_stage`; its tag is the Lean program above); the
+    ChaCha20 response check's per-record key block
     (`respcheck::key_block_stage`). The request
     record stage is the one the seats attest the request through, so a mistake there would change what a
     receipt says about the request.
@@ -497,8 +503,9 @@ verified with three signatures against the threshold of two. Bytes are those of 
 - The request is encrypted inside the computation under `TLS_CHACHA20_POLY1305_SHA256`,
   `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`. AES-GCM costs more gates per byte (about 330
   and 460 AND per byte for a 10 kB request, ChaCha20 about 165) but its GHASH is in the garbled circuit, so
-  it adds no passively secure leg. The composition of the AES and GF(2^128) circuits into a record (counter
-  blocks, the order of the GHASH products) is tested against NIST vectors, not proved.
+  it adds no passively secure leg. Its tag is a Lean program whose theorem is SP 800-38D's tag given `H` and
+  `E_K(J0)` (`gcm_tag_eval`); the counter blocks and the XOR with the plaintext are composed in Rust and tested
+  against NIST vectors, not proved.
 - A notarized exchange with a valid credential, and so a notarized successful API response, has not been
   run yet.
 - The proved probability that an honest ciphertext fails to decode on shares is `2^-75` for ML-KEM-768 with two

@@ -173,8 +173,7 @@ impl World {
 
     /// The one response of the single request `req`, as `Record`, `Fill` and `Flag` name it.
     fn at(&self, req: Address) -> pqtlsn_sol_client::sentry::At {
-        pqtlsn_sol_client::sentry::At::of_single(&self.sol, &req, &self.svm.get_account(&req).unwrap().data)
-            .unwrap_or_else(|| pqtlsn_sol_client::sentry::At::single([0; 32], req))
+        pqtlsn_sol_client::sentry::At::of_single(&self.sol, &req, &self.svm.get_account(&req).unwrap().data).unwrap_or_else(|| pqtlsn_sol_client::sentry::At::single([0; 32], req))
     }
 
     fn sentry_ix(&self) -> SentryIx {
@@ -354,11 +353,7 @@ impl World {
         let pairs: Vec<(String, String)> = names.iter().map(|(k, v, _)| (k.to_string(), v.to_string())).collect();
         let requests = pqtlsn_sol_client::cli::sentry::version_requests(std::str::from_utf8(HOST).unwrap(), &pairs).unwrap();
         let (_, digests, list) = pqtlsn_cli::notarize::Request::templates(&requests).unwrap();
-        assert_eq!(
-            pqtlsn_sol_client::cli::sentry::list_templates(HOST, &pairs).unwrap(),
-            digests,
-            "the keeper names each response by the session's own digest"
-        );
+        assert_eq!(pqtlsn_sol_client::cli::sentry::list_templates(HOST, &pairs).unwrap(), digests, "the keeper names each response by the session's own digest");
         d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&list);
         d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
         d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&999u64.to_le_bytes());
@@ -368,13 +363,8 @@ impl World {
         d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(rows as u32).to_le_bytes());
         for (i, (krate, version, checksum)) in names.iter().enumerate() {
             let sum = hex(checksum);
-            let vals: [(&[u8], u8); 5] = [
-                (krate.as_bytes(), TYPE_STRING),
-                (version.as_bytes(), TYPE_STRING),
-                (sum.as_bytes(), TYPE_STRING),
-                (CREATED, TYPE_STRING),
-                (b"false", TYPE_BOOL),
-            ];
+            let vals: [(&[u8], u8); 5] =
+                [(krate.as_bytes(), TYPE_STRING), (version.as_bytes(), TYPE_STRING), (sum.as_bytes(), TYPE_STRING), (CREATED, TYPE_STRING), (b"false", TYPE_BOOL)];
             for (k, (v, kind)) in vals.iter().enumerate() {
                 let (b, at) = match (i, k) {
                     (0, 0) => {
@@ -1008,13 +998,8 @@ fn a_real_closure_is_posted_sealed_and_filled_and_measured() {
     let s = Keypair::new();
     w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
     let sweep_cu = w.send(&[w.att_ix.sweep(s.pubkey(), att, w.osv_sentry, req, 0, n as u16)], &s, &[]).unwrap();
-    let flag_cu = w
-        .send(
-            &[w.att_ix.flag(s.pubkey(), att, w.made(&att), 7, la::ADVISORY, w.osv_sentry, req, FlagReading::Advisory { first: 0, n: n as u16 }, &[])],
-            &s,
-            &[],
-        )
-        .unwrap();
+    let flag_cu =
+        w.send(&[w.att_ix.flag(s.pubkey(), att, w.made(&att), 7, la::ADVISORY, w.osv_sentry, req, FlagReading::Advisory { first: 0, n: n as u16 }, &[])], &s, &[]).unwrap();
     let d = w.view(&att);
     let v = View::new(&d).unwrap();
     assert_eq!((v.entry(7).unwrap().advisory, v.entry(8).unwrap().advisory), (la::ADV_LISTED, la::ADV_NONE));
@@ -1347,11 +1332,7 @@ fn an_unlisted_image_or_platform_is_refused() {
     assert_eq!(balance(&w.svm, &t), 0);
     // The sentry lists the image on another platform only: the seat on ON_PLATFORM is refused.
     w.set_terms(&Lists { seats: w.seats[..3].to_vec(), images: vec![IMAGE], platforms: vec![[0x7b; 32]], floors: FLOORS, provers: vec![] }).unwrap();
-    assert_eq!(
-        code(&w.record(&k, "log", "0.4.10", x, &[0xb2; 32], &k.pubkey()).unwrap_err()),
-        rs::refuse::PLATFORM,
-        "a listed image on an unlisted platform"
-    );
+    assert_eq!(code(&w.record(&k, "log", "0.4.10", x, &[0xb2; 32], &k.pubkey()).unwrap_err()), rs::refuse::PLATFORM, "a listed image on an unlisted platform");
 }
 
 /// Terms that list provers take a reading only if its request's submitter is one of them: the
@@ -1519,8 +1500,7 @@ fn a_response_buffer_shaped_as_the_results_account_is_not_read_for_it() {
     const RECORDS: usize = 1_012;
     const { assert!(rq::BUFFER_RECORDS + RECORDS == rq::results_len(4, rs::N_QUERIES) && RECORDS as u32 <= rq::MAX_COMMITTED) };
     let mut w = World::new();
-    let lock =
-        lock_of(vec![entry("anyhow", "1.0.93", 0xa1), entry("itoa", "1.0.14", 0xd4), entry("log", "0.4.10", 0xb2), entry("serde", "1.0.215", 0xc3)]);
+    let lock = lock_of(vec![entry("anyhow", "1.0.93", 0xa1), entry("itoa", "1.0.14", 0xd4), entry("log", "0.4.10", 0xb2), entry("serde", "1.0.215", 0xc3)]);
     let att = w.attest(&lock, 1, false).unwrap();
     w.seal(att).unwrap();
     let k = Keypair::new();

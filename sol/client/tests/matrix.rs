@@ -572,9 +572,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
         // the request's first record, then the bind, where the seat admits the request account.
         use pqtlsn_tls::request::{encode_template, redact, template_digest};
         session.prepare_ahead().map_err(|e| format!("prepare ahead: {e}"))?;
-        session
-            .garble_request(support::HOST, &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)])
-            .map_err(|e| format!("garble-request: {e}"))?;
+        session.garble_request(support::HOST, &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)]).map_err(|e| format!("garble-request: {e}"))?;
         // Creating the request is the client's (a pool request's template buffer writes, then
         // CreateRequest); the prepared session itself sends nothing before its bind.
         if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request" && l != "write_template") || session.bound() {
@@ -596,13 +594,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
     } else {
         session.prepare().map_err(|e| format!("prepare: {e}"))?;
     }
-    let (n, seen) = support::run_shaped(
-        &mut session,
-        pki,
-        ServerFault::None,
-        ServerShape::Bytes(RESPONSE),
-        &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)],
-    );
+    let (n, seen) = support::run_shaped(&mut session, pki, ServerFault::None, ServerShape::Bytes(RESPONSE), &[pqtlsn_mpc::notarize::Request::new(&f.text, &f.private)]);
     let _ = std::fs::remove_file(&journal);
     let n = n.map_err(|e| format!("the session: {e}; chain: {:?}", chain.w.lock().unwrap().errors))?;
     // The server received the request asked, whoever sealed its tail, after one client
@@ -646,8 +638,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
     let close = w.ix.close_seat(o.pubkey(), w.seat);
     w.send("close_seat", &[close], &o, &[])?;
     drop(w);
-    pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req)
-        .map_err(|e| format!("the receipt does not verify after its seat closed: {e}"))?;
+    pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req).map_err(|e| format!("the receipt does not verify after its seat closed: {e}"))?;
     let mut w = chain.w.lock().unwrap();
     // Anyone opens.
     let payer = w.payer.insecure_clone();

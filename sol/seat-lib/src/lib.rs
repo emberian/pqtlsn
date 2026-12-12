@@ -10,12 +10,14 @@
 //! * [`soltx`]: the transactions a seat or prover signs and sends, without the Solana SDK;
 //!   [`commit`]: the prover's commitment through it.
 //! * [`receipt`]: a chain-ordered receipt (statement kind 2) checked against its request account.
+//! * [`subscribe`]: wake-ups from the RPC websocket (`programSubscribe`, `accountSubscribe`) for a
+//!   client that waits on accounts, with its poll kept as the fallback.
 #![forbid(unsafe_code)]
 
 pub mod chain;
 pub mod commit;
-pub mod jorts;
 pub mod opening;
+pub mod jorts;
 pub mod receipt;
 pub mod release_key;
 #[cfg(unix)]

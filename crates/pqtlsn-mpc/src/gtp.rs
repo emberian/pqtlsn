@@ -250,10 +250,75 @@ pub fn abits_for(stage: &Stage) -> usize {
     c.inputs_of(PROVER) + c.inputs_of(NOTARY) + prover_only(&stage.outputs).len() + c.ands
 }
 
+/// Builds a stage again from the public data it was first built from. A record of a stage run
+/// with one ([`Gtp::rebuildable`]) keeps the recipe instead of the circuit, and the proof rebuilds
+/// it: the response check's stages, ~700,000 gates (5.6 MB packed) a record, which the proof
+/// would otherwise hold from the record's arrival to the reveal.
+pub type Recipe = std::sync::Arc<dyn Fn() -> Result<Stage> + Send + Sync>;
+
+/// A record's circuit until the proof.
+enum Kept {
+    /// The slot-compiled stage circuit, packed (8 B/gate).
+    Packed(Packed),
+    /// The recipe of the stage, and what the circuit compiled from it must match.
+    Rebuild { recipe: Recipe, ands: usize, fingerprint: u64 },
+}
+
+impl Kept {
+    fn ands(&self) -> usize {
+        match self {
+            Self::Packed(p) => p.ands(),
+            Self::Rebuild { ands, .. } => *ands,
+        }
+    }
+}
+
+/// A hash of a compiled stage: its gates, inputs, slot count, outputs and kept wires. It guards
+/// the rebuild against a recipe that does not reproduce the stage that ran (a bug, never an input
+/// a party controls: both build every stage from public data).
+fn fingerprint(c: &impl Gates, outputs: &[Output], keep: &[Bit]) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    let mut mix = |x: u64| {
+        h = (h ^ x).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 29;
+    };
+    mix(u64::from(c.wires()));
+    for (w, s) in c.inputs() {
+        let source = match s {
+            Source::Party(p) => *p as u64,
+            Source::Carried => u64::from(u32::MAX),
+        };
+        mix(u64::from(*w) | (source << 32));
+    }
+    for i in 0..c.len() {
+        mix(match c.gate(i) {
+            Gate::Xor { a, b, out } => u64::from(a) | (u64::from(b) << 20) | (u64::from(out) << 40),
+            Gate::And { a, b, out } => u64::from(a) | (u64::from(b) << 20) | (u64::from(out) << 40) | (1 << 60),
+            Gate::Inv { a, out } => u64::from(a) | (u64::from(out) << 40) | (2 << 60),
+        });
+    }
+    for o in outputs {
+        mix(o.bits.len() as u64 | ((o.to.len() as u64) << 32));
+        o.bits.iter().for_each(|b| mix(bit_word(*b)));
+        o.to.iter().for_each(|p| mix(*p as u64));
+    }
+    keep.iter().for_each(|b| mix(bit_word(*b)));
+    h
+}
+
+fn bit_word(b: Bit) -> u64 {
+    match b {
+        Bit::Wire(w) => u64::from(w),
+        Bit::Const(v) => (1 << 40) | u64::from(v),
+    }
+}
+
 /// What a stage leaves for the proof.
 struct Record {
-    /// The slot-compiled stage circuit, packed (8 B/gate) until the proof.
-    circuit: Packed,
+    /// The stage's id (to match a recipe given after it ran).
+    id: [u8; 32],
+    /// Its circuit, or the recipe to rebuild it.
+    circuit: Kept,
     carried: Vec<Handle>,
     outputs: Vec<Output>,
     keep: Vec<Bit>,
@@ -461,6 +526,39 @@ impl Gtp {
         self.records.iter().map(|r| r.circuit.ands()).sum()
     }
 
+    /// Keep the recipe of the stage that ran last (id `id`) instead of its circuit, which the
+    /// proof rebuilds from it and checks against what ran ([`Recipe`]). For stages whose number
+    /// grows with the response: the session then holds a few kilobytes a record until the reveal.
+    pub fn rebuildable(&mut self, id: &[u8; 32], recipe: Recipe) -> Result<()> {
+        let r = self.records.last_mut().filter(|r| &r.id == id).ok_or(MpcError::Protocol("a recipe for a stage that did not run last"))?;
+        if let Kept::Packed(p) = &r.circuit {
+            let (ands, fingerprint) = (p.ands(), fingerprint(p, &r.outputs, &r.keep));
+            r.circuit = Kept::Rebuild { recipe, ands, fingerprint };
+        }
+        Ok(())
+    }
+
+    /// Record `r`'s circuit: kept, or rebuilt from its recipe and checked.
+    fn circuit_of(r: &Record) -> Result<std::borrow::Cow<'_, Packed>> {
+        match &r.circuit {
+            Kept::Packed(p) => Ok(std::borrow::Cow::Borrowed(p)),
+            Kept::Rebuild { recipe, ands, fingerprint: want } => {
+                let stage = recipe()?;
+                let id = stage.id;
+                // Each form is dropped as soon as the next exists: the builder's circuit, the
+                // slot-compiled one, then the packed one, for one stage at a time.
+                let (compiled, outputs, keep) = compile(&stage);
+                drop(stage);
+                let p = Packed::new(&compiled).ok_or(MpcError::Protocol("a stage needs more than 2^20 live values"))?;
+                drop(compiled);
+                if id != r.id || p.ands() != *ands || fingerprint(&p, &outputs, &keep) != *want {
+                    return Err(MpcError::Protocol("a rebuilt stage differs from the one that ran"));
+                }
+                Ok(std::borrow::Cow::Owned(p))
+            }
+        }
+    }
+
     /// Evaluate `stage`: the prover garbles, the notary evaluates. `my_inputs` are this party's
     /// private input bits (one per byte) in the circuit's declaration order. If `stage` was
     /// garbled ahead ([`Gtp::pregarble`]), only its online part runs.
@@ -632,7 +730,8 @@ impl Gtp {
         let crows = party.pre.pool.take(np);
         let delta = party.pre.delta;
         let mut record = Record {
-            circuit: Packed::new(&compiled).ok_or(MpcError::Protocol("a stage needs more than 2^20 live values"))?,
+            id: stage.id,
+            circuit: Kept::Packed(Packed::new(&compiled).ok_or(MpcError::Protocol("a stage needs more than 2^20 live values"))?),
             carried: stage.carried.clone(),
             outputs,
             keep: Vec::new(),
@@ -924,10 +1023,11 @@ impl Gtp {
             })
             .collect();
         let mut record = Record {
-            circuit: core::mem::replace(
+            id: g.id,
+            circuit: Kept::Packed(core::mem::replace(
                 &mut g.circuit,
                 Packed::new(&Circuit { wires: 0, gates: Vec::new(), inputs: Vec::new(), ands: 0 }).expect("empty"),
-            ),
+            )),
             carried: g.carried.clone(),
             outputs: g.outputs.clone(),
             keep: g.keep.clone(),
@@ -1121,7 +1221,8 @@ impl Gtp {
         let mut state: Vec<u128> = Vec::new();
         let mut at = 0usize;
         for r in &self.records {
-            let c = &r.circuit;
+            let c = Self::circuit_of(r)?;
+            let c: &Packed = &c;
             let (mut kp, mut kv, mut kc) = (0usize, 0usize, 0usize);
             let inputs: Vec<u128> = c
                 .inputs()
@@ -1185,6 +1286,7 @@ impl Gtp {
     /// (from `yk`), and carried values from `state`.
     fn proof_inputs<T: Copy>(
         r: &Record,
+        c: &Packed,
         y: &[u8],
         yk: &mut usize,
         state: &[T],
@@ -1192,8 +1294,7 @@ impl Gtp {
         public: impl Fn(bool) -> T,
     ) -> Vec<T> {
         let (mut kp, mut kc) = (0usize, 0usize);
-        r.circuit
-            .inputs()
+        c.inputs()
             .iter()
             .map(|(_, s)| match s {
                 Source::Party(PROVER) => {
@@ -1261,9 +1362,10 @@ impl Gtp {
         let (mut at, mut yk) = (0usize, 0usize);
         let mut state: Vec<u8> = Vec::new();
         for r in &self.records {
-            let inputs = Self::proof_inputs(r, &y, &mut yk, &state, |i| r.commit_bits[i], u8::from);
-            let w = commit_ands(&r.circuit, &inputs, &rows.bits[at..at + r.circuit.ands()], &mut d);
-            at += r.circuit.ands();
+            let c = Self::circuit_of(r)?;
+            let inputs = Self::proof_inputs(r, &c, &y, &mut yk, &state, |i| r.commit_bits[i], u8::from);
+            let w = commit_ands(&*c, &inputs, &rows.bits[at..at + c.ands()], &mut d);
+            at += c.ands();
             for b in &r.keep {
                 state.push(match *b {
                     Bit::Wire(x) => w[x as usize],
@@ -1283,8 +1385,9 @@ impl Gtp {
         let (mut at, mut yk) = (0usize, 0usize);
         let mut state: Vec<PBit> = Vec::new();
         for r in &self.records {
-            let c = &r.circuit;
-            let inputs = Self::proof_inputs(r, &y, &mut yk, &state, |i| PBit { bit: r.commit_bits[i], mac: r.commit_macs[i] }, PBit::constant);
+            let c = Self::circuit_of(r)?;
+            let c: &Packed = &c;
+            let inputs = Self::proof_inputs(r, c, &y, &mut yk, &state, |i| PBit { bit: r.commit_bits[i], mac: r.commit_macs[i] }, PBit::constant);
             let vole: Vec<PBit> = (at..at + c.ands()).map(|i| PBit { bit: rows.bits[i], mac: rows.mac(i, NOTARY) }).collect();
             let w = prover.circuit(c, &inputs, &vole);
             at += c.ands();
@@ -1520,6 +1623,42 @@ mod tests {
 
     fn prove(ps: &mut [Two]) -> Vec<Result<bool>> {
         run_all(ps, |p| if p.party.me() == PROVER { p.gtp.prover_prove(&mut p.party) } else { p.gtp.notary_reveal_and_verify(&mut p.party, true) })
+    }
+
+    /// A record that keeps its stage's recipe instead of its circuit ([`Gtp::rebuildable`]) is
+    /// proved from the rebuilt circuit exactly as a kept one; a recipe that builds anything else
+    /// than the stage that ran is an error at the proof, never a proof of another circuit.
+    #[test]
+    fn a_rebuilt_stage_proves_like_a_kept_one_and_a_wrong_recipe_is_refused() {
+        let st = stages();
+        for wrong in [false, true] {
+            let mut ps = pair();
+            session(&mut ps, &st).unwrap();
+            for p in &mut ps {
+                p.gtp.rebuildable(&st[1].id, std::sync::Arc::new(|| Ok(stages().into_iter().nth(1).unwrap()))).unwrap();
+                assert!(
+                    p.gtp.rebuildable(&st[0].id, std::sync::Arc::new(|| Ok(stages().into_iter().next().unwrap()))).is_err(),
+                    "not the last stage"
+                );
+                assert!(matches!(p.gtp.records[1].circuit, Kept::Rebuild { .. }));
+                if wrong {
+                    let other: Recipe = std::sync::Arc::new(|| {
+                        let mut s = stages().into_iter().nth(1).unwrap();
+                        s.outputs.swap(1, 2);
+                        Ok(s)
+                    });
+                    if let Kept::Rebuild { recipe, .. } = &mut p.gtp.records[1].circuit {
+                        *recipe = other;
+                    }
+                }
+            }
+            let r = prove(&mut ps);
+            if wrong {
+                assert!(r.iter().any(|x| matches!(x, Err(MpcError::Protocol("a rebuilt stage differs from the one that ran")))), "{r:?}");
+            } else {
+                assert!(r.iter().all(|x| matches!(x, Ok(true))), "{r:?}");
+            }
+        }
     }
 
     /// An attested relation: a garbled stage keeps the prover's input `a`; the attested stage

@@ -39,7 +39,7 @@ hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x2
 # ChaCha20 (RFC 8439) with its 64-bit-counter original (rng::Prg): CLMUL / PMULL and AVX2 / SSE2 / NEON
 # backends picked at run time (x86) or compile time (aarch64), constant-time portable ones elsewhere
 # (wasm32).
-polyval = { version = "=0.7.3", features = ["zeroize"] }
+polyval = { version = "=0.7.3", features = ["hazmat", "zeroize"] }
 chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "legacy", "zeroize"] }
 # The notary's byte layouts; this crate supplies their host Keccak-256.
 pqtlsn-wire = { path = "../pqtlsn-wire" }

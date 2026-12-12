@@ -217,7 +217,11 @@ What the sentry does:
   book 4,122 MiB, which a stock seat refuses at its hello as never fitting) and 21 at 6 GiB (5,950 to 5,981 MiB). A
   seat that refuses a batch as never fitting its budget (the seat's named refusal, not "busy") is asked batches
   below that booking from then on. Its probe of the registry (two requests in the clear, once per process) sets the
-  check and the declared limits; a reading pins the sentry's own server key. A response not read whole (a cut stream, an over-limit one) records
+  check and the declared limits; a reading pins the sentry's own server key. In a batch every request but the last
+  is sent without its `Connection: close` line (a seat takes a list only so), and a response is named by the
+  template of its place: the last's as for a reading alone, an earlier one's without that line
+  (`template_digest_at`); `Record`, `Fill` and `Flag` check the digest at the response's index against the form for
+  that place, and the list's digest against the request's. A response not read whole (a cut stream, an over-limit one) records
   nothing, and that version is read again next round.
 - **Pacing.** One request a second inside a session, at least 1 s between one batch's end and the next one's start;
   `--every-s` is the time between the starts of two rounds over the list (default an hour).

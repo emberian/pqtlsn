@@ -587,7 +587,8 @@ fn record_fields(seat: &Address, d: &[u8], now: i64, counts: bool) -> Res<Record
     } else if now > valid_until {
         "does NOT count: lapsed (the seat lands no release until it registers a fresh quote; the answers it gave stay attested)".to_string()
     } else {
-        "does NOT count: the seat is expired or closed (the answers it gave stay attested; `seat attest close` returns the record's rent)".to_string()
+        "does NOT count: the seat is expired or closed (the answers it gave stay attested; `seat attest close` returns the record's rent)"
+            .to_string()
     };
     let h = |o: usize, n: usize| hex(&d[o..o + n]);
     let payer: Address = d[at::PAYER..at::PAYER + 32].try_into().expect("32");
@@ -913,16 +914,7 @@ impl Keeper for Keep<'_> {
         let now = pcs::unix_now();
         let c = pcs::fetch(&fmspc, ca, self.set, now)?;
         let eval = pcs::tcb_eval(&c)?;
-        let n = post_collateral(
-            &self.ctx.chain,
-            &self.ctx.base(),
-            &self.payer,
-            &c,
-            &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY,
-            now,
-            attest::REFRESH_AGE_S,
-            out,
-        )?;
+        let n = post_collateral(&self.ctx.chain, &self.ctx.base(), &self.payer, &c, &pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY, now, attest::REFRESH_AGE_S, out)?;
         Ok(
             json!({"line": format!("{} set, evaluation {eval}: {n} items posted", self.set.name()), "tcb_set": self.set.name(), "tcb_evaluation_data_number": eval, "posted": n}),
         )

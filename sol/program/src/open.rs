@@ -72,10 +72,10 @@
 //!   check too, so a prover that committed it is FAULTED for it.
 
 use pqtlsn_sbf_crypto::aead::{Record, RecordKey};
+use pqtlsn_sol_wire::ix::{absorb_cu, opener_cu, QUERY_CU};
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
 use pqtlsn_sol_extract::{Error as ExtractError, Extractor, Query, Splitter};
 use pqtlsn_sol_wire::account::request::{CHECK_TAGS, INCOMPLETE, OVER_LIMIT, SUITE_AES_128_GCM, SUITE_CHACHA20_POLY1305};
-use pqtlsn_sol_wire::ix::{absorb_cu, opener_cu, QUERY_CU};
 use pqtlsn_wire::check as commit_rule;
 
 /// Most queries one request asks of its response.

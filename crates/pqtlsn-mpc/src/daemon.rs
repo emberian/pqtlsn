@@ -98,13 +98,16 @@ struct Peak {
     /// MiB for two, within a run's spread).
     per_key_update: usize,
     /// Under `TLS_AES_128_GCM_SHA256`, each byte of response the check holds at once: a GCM
-    /// record's stage holds the XOR forms of its GHASH's public products (23.5 million wires for a
+    /// record stage holds the XOR forms of its GHASH's public products (23.5 million wires for a
     /// 16 KiB record, `crate::respcheck`'s AES-128-GCM section). Measured on bb2 (2026-12-12,
-    /// `examples/party_heap.rs` with `PQTLSN_SUITE=aes128`, one request answered in a head and two
-    /// body records, heap peak at the seat): body 1,900 B against 32,000 B, authenticated 878 and
-    /// 3,618 MiB (93.2 KiB a byte), asymmetric 526 and 2,399 MiB (63.7 KiB a byte); the rest of a
-    /// GCM session is below the ChaCha20 one's (unchecked 683, seventeen small records 976 and
-    /// 738), which the fields above book.
+    /// `examples/party_heap.rs` with `PQTLSN_SUITE=aes128`, heap peak at the seat, one request):
+    /// authenticated, record stages of at most `crate::respcheck::GCM_STAGE_BYTES` (a longer
+    /// record alone), a head and two body records of 16,000 B: 1,760 MiB, the response phase's
+    /// own about 300 and one record's stage the rest (91 KiB a byte; eight body records of 8,000 B:
+    /// 971; small records: 879, below ChaCha20's 974, which the fields above book). Asymmetric,
+    /// every stage rebuilt from its public inputs for the proof (`crate::gtp::Recipe`): body 1,900
+    /// against 32,000 B, 526 and 1,334 MiB (27.5 KiB a byte; 63.7 when the engine kept each
+    /// stage's circuit to the proof).
     gcm_per_byte: usize,
 }
 
@@ -125,7 +128,7 @@ const fn peak(engine: Engine) -> Peak {
             per_kept: 0,
             per_byte: 84 << 10,
             per_key_update: 75 * MIB,
-            gcm_per_byte: 64 << 10,
+            gcm_per_byte: 32 << 10,
         },
         // 1,097 = 832 + 3 x 89 unchecked; 1,678 = 1,084 + 3 x (89 + 109) checked. Each record made
         // on demand within a segment: from 4 to 17 records, 12.4 MiB a record.
@@ -185,11 +188,11 @@ pub fn session_memory(cfg: &Config) -> usize {
         session = session.saturating_add(p.per_record.saturating_mul(held)).saturating_add(p.per_kept.saturating_mul(past - held));
         session = session.saturating_add(p.per_key_update * pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES as usize);
         if cfg.suite == pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256 {
-            // The bytes of response the check holds at once: the authenticated engine a segment's
-            // (at most [`crate::respcheck::SEGMENT_RECORDS`] records of the largest size), the
-            // asymmetric one all of it.
-            let segment = crate::respcheck::SEGMENT_RECORDS * pqtlsn_tls::record::MAX_CIPHERTEXT;
-            let bytes = if p.held == usize::MAX { cfg.max_response_len } else { cfg.max_response_len.min(segment) };
+            // The bytes of response the check holds at once: the authenticated engine one record
+            // stage's (at most [`crate::respcheck::GCM_STAGE_BYTES`], or one record of the largest
+            // size alone), the asymmetric one all of it.
+            let stage = crate::respcheck::GCM_STAGE_BYTES.max(pqtlsn_tls::record::MAX_CIPHERTEXT);
+            let bytes = if p.held == usize::MAX { cfg.max_response_len } else { cfg.max_response_len.min(stage) };
             session = session.saturating_add(p.gcm_per_byte.saturating_mul(bytes));
         }
     }
@@ -1052,25 +1055,26 @@ mod tests {
 
     /// Under AES-128-GCM the booking covers the measured seat peaks (`Peak::gcm_per_byte`'s runs:
     /// heap MiB at the seat for one request answered in three records with a body of 1,900 and
-    /// 32,000 bytes, the session's response limit the relayed response's size): within 40% above
-    /// them for the large records, whose bytes dominate; for the small ones the ChaCha20 fields
-    /// book the rest of the session above GCM's own (1,454 MiB against 878); a GCM session books more than the same ChaCha20 one once its records are large,
-    /// and a response limit of the default 16 MiB is beyond any seat under either engine.
+    /// 32,000 bytes, the session's response limit the relayed response's size), within 70% above
+    /// them: the booking adds a record stage's bytes to a whole session's peak, which under the
+    /// authenticated engine comes before the response phase; a GCM session books more than the same ChaCha20 one once its records are large,
+    /// and a response limit of the default 16 MiB books one record stage's bytes (authenticated) or
+    /// more than 64 GiB (asymmetric: all of it).
     #[test]
     fn gcm_bookings_cover_the_measured_peaks() {
         use crate::session::ResponseCheck;
         for (engine, body, peak_mib) in [
-            (Engine::Authenticated, 1_900usize, 878usize),
-            (Engine::Authenticated, 32_000, 3_618),
+            (Engine::Authenticated, 1_900usize, 879usize),
+            (Engine::Authenticated, 32_000, 1_760),
             (Engine::Asymmetric, 1_900, 526),
-            (Engine::Asymmetric, 32_000, 2_399),
+            (Engine::Asymmetric, 32_000, 1_334),
         ] {
             let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::Aes128GcmSha256, Mode::TwoParty);
             (cfg.engine, cfg.release, cfg.response_check) = (engine, pqtlsn_wire::table::Release::Deferred, ResponseCheck::TagsAndClose);
             // A head, two body records and close_notify, each with header, type, tag and framing.
             (cfg.max_response_records, cfg.max_response_len) = (3, body + 4 * (4 + 5 + 17) + 200);
             let session = session_memory(&cfg) - crate::net::LINK_HOLD - 2 * cfg.max_response_len;
-            let above = if body > 16_000 { 140 } else { 170 };
+            let above = 170;
             assert!(
                 session >= peak_mib * MIB && session <= peak_mib * MIB * above / 100,
                 "{engine:?} body {body}: booked {} MiB, measured {peak_mib}",
@@ -1080,8 +1084,13 @@ mod tests {
             if body > 16_000 {
                 assert!(session_memory(&cfg) > session_memory(&chacha), "{engine:?}");
             }
+            // The authenticated engine holds one record stage, the asymmetric one all 16 MiB.
             let open = Config { max_response_len: crate::session::MAX_RESPONSE_LEN, ..cfg };
-            assert!(session_memory(&open) > 64 << 30, "{engine:?}: 16 MiB of GCM response");
+            if engine == Engine::Asymmetric {
+                assert!(session_memory(&open) > 64 << 30, "{engine:?}: 16 MiB of GCM response");
+            } else {
+                assert_eq!(session_memory(&open) - 2 * open.max_response_len, session_memory(&Config { max_response_len: 16_640, ..cfg }) - 2 * 16_640, "one record stage");
+            }
         }
     }
 

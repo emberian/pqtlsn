@@ -370,8 +370,7 @@ fn keep_alive(bytes: &[u8], private: &[Range<usize>]) -> Result<MpcRequest, Stri
     let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").ok_or("a request without an end of headers")? + 2;
     let at = bytes[..end].windows(LINE.len()).rposition(|w| w == LINE).ok_or("a request without `Connection: close`")?;
     let text = [&bytes[..at], &bytes[at + LINE.len()..]].concat();
-    let moved =
-        private.iter().map(|r| if r.start >= at + LINE.len() { r.start - LINE.len()..r.end - LINE.len() } else { r.clone() }).collect::<Vec<_>>();
+    let moved = private.iter().map(|r| if r.start >= at + LINE.len() { r.start - LINE.len()..r.end - LINE.len() } else { r.clone() }).collect::<Vec<_>>();
     Ok(MpcRequest::new(&text, &moved))
 }
 
@@ -548,8 +547,12 @@ pub fn render(v: &Verified) -> serde_json::Value {
             out["notary_position"] = "off-path: the notary carried no byte of the notarized connection; the session is private from it only if it also saw no copy of that connection's bytes".into();
         }
     }
-    out["requests"] =
-        v.requests.iter().map(|r| serde_json::json!({ "method": r.method, "target": r.target, "as_checked": r.render() })).collect::<Vec<_>>().into();
+    out["requests"] = v
+        .requests
+        .iter()
+        .map(|r| serde_json::json!({ "method": r.method, "target": r.target, "as_checked": r.render() }))
+        .collect::<Vec<_>>()
+        .into();
     out["template_digest"] = hex::encode(st.request_template).into();
     if let Some(p) = &v.response_plaintext {
         out["close_notify"] = v.close_notify.into();
@@ -1086,11 +1089,7 @@ pub fn notarize(requests: &[Request], notary: Notary<'_>, o: &Options) -> Result
     if remote && seat_key == SeatKey::AsPresented {
         eprintln!(
             "note: no --pin given; this session runs with whoever answers{}, who then holds the notary's share of it",
-            if matches!(notary, Notary::Relay(_) | Notary::Fallback { .. }) {
-                " with the fragment's ticket, the relay included"
-            } else {
-                " at the notary's address"
-            }
+            if matches!(notary, Notary::Relay(_) | Notary::Fallback { .. }) { " with the fragment's ticket, the relay included" } else { " at the notary's address" }
         );
     }
     let idle = o.deferred.as_ref().map_or_else(default_seat_idle, |d| d.seat_idle);
@@ -1258,16 +1257,7 @@ mod tests {
             assert!(pqtlsn_tls::request::check_request(&req, &private, host).is_ok(), "{url}");
         }
         assert_eq!(parse_https_url("https://[::1]").unwrap().path, "/");
-        for bad in [
-            "https://2001:db8::1/",
-            "https://[2001:db8::1/",
-            "https://[2001:db8::1]x/",
-            "https://[fe80::1%25eth0]/",
-            "https://[not:an:ip]/",
-            "https://[::1]:0/",
-            "https://[::1]:65536/",
-            "https://[]/",
-        ] {
+        for bad in ["https://2001:db8::1/", "https://[2001:db8::1/", "https://[2001:db8::1]x/", "https://[fe80::1%25eth0]/", "https://[not:an:ip]/", "https://[::1]:0/", "https://[::1]:65536/", "https://[]/"] {
             assert!(parse_https_url(bad).is_err(), "{bad}");
         }
         assert_eq!(parse_https_url("https://127.0.0.1:8443/").unwrap().host_header(), "127.0.0.1:8443");

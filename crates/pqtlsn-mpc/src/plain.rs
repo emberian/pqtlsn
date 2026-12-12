@@ -34,13 +34,7 @@ pub(crate) struct Established {
 /// A full TLS 1.3 handshake over `wire` in `group` and `suite`, offering the ALPN protocols of
 /// `policy`: the `ClientHello`, the `ServerHello` checked to bind the key share, the encrypted
 /// flight verified under `policy`, the client `Finished` sent.
-pub(crate) fn handshake(
-    wire: &mut dyn RecordWire,
-    group: NamedGroup,
-    suite: CipherSuite,
-    policy: &FlightPolicy,
-    prg: &mut Prg,
-) -> Result<Established> {
+pub(crate) fn handshake(wire: &mut dyn RecordWire, group: NamedGroup, suite: CipherSuite, policy: &FlightPolicy, prg: &mut Prg) -> Result<Established> {
     let alg = suite.hash();
     let (key, share) = ClientKey::generate(group, prg);
     let random: [u8; 32] = prg.seed();
@@ -206,11 +200,7 @@ impl Connection {
                         [HS_KEY_UPDATE, 0, 0, 1, ask] if *ask <= 1 => {
                             self.server.update();
                             if *ask == 1 {
-                                let r = self
-                                    .client
-                                    .keys
-                                    .seal(self.client.seq, CONTENT_HANDSHAKE, &crate::keyupdate::key_update_message(false))
-                                    .map_err(tls)?;
+                                let r = self.client.keys.seal(self.client.seq, CONTENT_HANDSHAKE, &crate::keyupdate::key_update_message(false)).map_err(tls)?;
                                 self.stream.write_all(&r.encode()).map_err(MpcError::io("writing to the server"))?;
                                 self.client.update();
                             }

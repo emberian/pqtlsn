@@ -556,9 +556,7 @@ impl SessionParty {
                     table::Release::Relayed => wire::Release::Relayed { resp_commit: self.resp_commit? },
                     // The response is the application's to commit; the seat has seen it end.
                     table::Release::Deferred => self.resp_commit.and(self.pad_commitment).map(|pad_commit| wire::Release::Deferred { pad_commit })?,
-                    table::Release::Sealed => {
-                        self.resp_commit.and(self.masked_commitment).map(|masked_commit| wire::Release::Sealed { masked_commit })?
-                    }
+                    table::Release::Sealed => self.resp_commit.and(self.masked_commitment).map(|masked_commit| wire::Release::Sealed { masked_commit })?,
                 },
             }
         };

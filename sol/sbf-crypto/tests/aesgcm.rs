@@ -294,8 +294,7 @@ fn absorbed_pieces_count_toward_the_tag_and_peeks_read_any_range() {
         let (header, gct, gtag) = seal_record(&key16, &iv, seq, &inner);
         let sealed = pqtlsn_crypto::aead::chacha20_poly1305_seal(&key32, &tls13::record_nonce(&iv, seq), &tls13::record_aad(len + 16), &inner);
         let (cct, ctag) = sealed.split_at(len);
-        let cases =
-            [(RecordKey::aes128_gcm(&key16), gct.clone(), gtag), (RecordKey::chacha20_poly1305(&key32), cct.to_vec(), ctag.try_into().unwrap())];
+        let cases = [(RecordKey::aes128_gcm(&key16), gct.clone(), gtag), (RecordKey::chacha20_poly1305(&key32), cct.to_vec(), ctag.try_into().unwrap())];
         for (k, ct, tag) in cases {
             for round in 0..6 {
                 let flip = round == 5 && len > 0;
@@ -313,7 +312,7 @@ fn absorbed_pieces_count_toward_the_tag_and_peeks_read_any_range() {
                     if !flipped {
                         assert_eq!(seen, inner[a..b], "len {len} peek {a}..{b}");
                     }
-                    if rng.next() % 2 == 0 {
+                    if rng.next().is_multiple_of(2) {
                         if flip && !flipped {
                             ct[at] ^= 0x40;
                             flipped = true;

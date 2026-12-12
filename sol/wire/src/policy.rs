@@ -186,14 +186,7 @@ impl Request {
         if account.len() < rq::HEAD_LEN {
             return None;
         }
-        Self::of(
-            account[rq::MODE],
-            account[rq::REQUEST_SHAPE],
-            account[rq::CHECK],
-            account[rq::PROVER_PAY],
-            account[rq::ENGINES],
-            account[rq::ANSWER],
-        )
+        Self::of(account[rq::MODE], account[rq::REQUEST_SHAPE], account[rq::CHECK], account[rq::PROVER_PAY], account[rq::ENGINES], account[rq::ANSWER])
     }
 }
 
