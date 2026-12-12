@@ -27,6 +27,32 @@ binaries carry the static CRT.
 
 `pqtlsn --version` prints the commit it was built from.
 
+### On Windows
+
+The Windows binaries do what the others do, with the platform's own means where Unix's are not there, and refuse,
+naming the platform, the two things that have no equivalent here:
+
+- **Refused: the key signers.** `pqtlsn notary signer` and `pqtlsn-sol seat signer` hold a key in a process of
+  its own and serve it over a Unix socket, admitting each caller by the uid the kernel reports for it. Windows
+  gives no such socket in Rust's standard library, nor peer credentials; both commands refuse before reading
+  anything, as a daemon configured with `identity.signer_socket` does. A notary or seat on Windows keeps its key
+  in its own process (`identity.seed_file`; a seat's keys directory).
+- **Refused: `pqtlsn-sol local up|down`.** It runs `solana-test-validator`, which Agave builds for Linux and macOS
+  only; run it under WSL.
+- **Owner-only files** (seeds, registrations, relay pairings, secrets, keypairs, profiles, the release key's
+  journals) get a protected DACL whose one entry gives the user who runs the program full control, set through the
+  handle that created the file before anything is written to it; a seat's keys directory gets the same entry,
+  inherited by what is made in it. A seed is refused when its DACL lets anyone but that user, `SYSTEM` or the
+  Administrators read it, as a seed with group or other mode bits is on Unix (the error gives the `icacls` line
+  that narrows it).
+- **Port mappings** (`--portmap`) are removed when the console's Ctrl-C, Ctrl-Break, close or shutdown event ends
+  the program, as SIGINT, SIGTERM and SIGHUP do on Unix; `taskkill /F`, like SIGKILL, cannot be caught and leaves
+  the mapping to expire. The router is found by the IP helper's best route to 0.0.0.0.
+- **The rest is the same code**: WebTransport and wss (poll is WSAPoll), the relay, `pqtlsn-sol status`
+  (`--on-change` runs its command by `cmd /C`, and a daemon's PID is checked against its command line through
+  PowerShell's `Win32_Process`), and the profile directory, `%USERPROFILE%\.config\pqtlsn-sol` (Windows sets no
+  `HOME`).
+
 ## Checking a binary
 
 ```sh
@@ -82,8 +108,10 @@ out identical (`x86_64-apple-darwin` cross-built, as on the arm64 `macos-15` run
 
 Windows: `cargo xwin check --target x86_64-pc-windows-msvc` of both binaries on the Mac (clang-cl and the MSVC
 CRT and SDK that `cargo-xwin` fetches) found that `pqtlsn` did not compile for Windows at `2ff9ed5` (the wss tier,
-`pqtlsn_transport::wss`, is Unix-only and was used unconditionally); now `--seat-wss` is refused on Windows and
-both binaries check clean. That is a type check with another C compiler, not the workflow's MSVC build.
+`pqtlsn_transport::wss`, was Unix-only and used unconditionally); the release rehearsal on `8370d19` failed the
+same way. 2026-12-12: the wss tier and the UDP driver run on WSAPoll, and the rest is above ("On Windows"); both
+binaries' crates check clean for the target (release profile, `--locked`), and clippy finds nothing in them.
+That is a type check with another C compiler, not the workflow's MSVC build, and nothing of it has run on Windows.
 
 Not yet checked: the same bytes from a GitHub runner (that needs the workflow's first run; a runner's Xcode may
 differ from this Mac's), and a Windows binary built by MSVC and run on Windows.

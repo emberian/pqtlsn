@@ -194,6 +194,10 @@ pub enum Shape<'a> {
     /// No ticket; the connection kept alive across requests, each whole request answered as
     /// [`KeepAlive`] says, in order, until one says `Connection: close` (then `close_notify`).
     KeepAlive(KeepAlive),
+    /// `NewSessionTicket` as soon as the client `Finished` is read, then a wait of this long for
+    /// the request: none by then, `close_notify` and the connection closed, as api.kraken.com does
+    /// after 15 s; one in time is answered as [`Shape::Fixed`] (no second ticket).
+    Idle(std::time::Duration),
 }
 
 /// How a server that keeps its connection alive answers each request ([`Shape::KeepAlive`]).
@@ -512,6 +516,9 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
     if let Shape::KeepAlive(k) = shape {
         return keep_alive(s, suite, cats, sats, &k, seen);
     }
+    if let Shape::Idle(wait) = shape {
+        return idle(s, suite, cats, sats, wait, seen);
+    }
     seen.answered = 1;
     let alg = suite.hash();
     // The request: application data until a whole HTTP request, following client KeyUpdates
@@ -592,13 +599,57 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
             }
             seen.response = http;
         }
-        Shape::KeepAlive(_) => unreachable!("answered above"),
+        Shape::KeepAlive(_) | Shape::Idle(_) => unreachable!("answered above"),
     }
     if !matches!(shape, Shape::Unclosed(_)) {
         s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
     }
     s.flush()?;
     Ok(())
+}
+
+/// [`Shape::Idle`]: the ticket at once, then `wait` for the request; none whole by then,
+/// `close_notify`, the write side shut and the client read to its end; one in time, [`RESPONSE`]
+/// and `close_notify`.
+fn idle(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], wait: std::time::Duration, seen: &mut Seen) -> std::io::Result<()> {
+    let mut app_in = Dir::new(suite, cats);
+    let mut app_out = Dir::new(suite, sats);
+    s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &handshake_message(HS_NEW_SESSION_TICKET, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0x42, 0, 0])))?;
+    s.flush()?;
+    let until = std::time::Instant::now() + wait;
+    while !request_complete(&seen.request) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let arrived = !left.is_zero() && {
+            s.set_read_timeout(Some(left))?;
+            let mut b = [0u8; 1];
+            match s.peek(&mut b) {
+                Ok(n) => n > 0,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => false,
+                Err(e) => return Err(e),
+            }
+        };
+        if !arrived {
+            s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
+            s.flush()?;
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            s.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+            let mut sink = [0u8; 4096];
+            while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+            return Ok(());
+        }
+        s.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+        let (_, payload) = read_record(s)?;
+        let Some((ty, content)) = app_in.open(&payload) else { return Ok(()) };
+        if ty != CONTENT_APPLICATION_DATA {
+            return Ok(());
+        }
+        seen.request.extend_from_slice(&content);
+    }
+    seen.answered = 1;
+    s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, RESPONSE))?;
+    seen.response = RESPONSE.to_vec();
+    s.write_all(&app_out.seal(CONTENT_ALERT, &[1, 0]))?;
+    s.flush()
 }
 
 /// The length of the whole HTTP/1.1 request at the start of `buf`, if one is there.

@@ -604,6 +604,15 @@ pub fn default_fees(seats: &[Floors], pool: bool, asked: Asked) -> (Floor, Optio
     (seat, pool.then(|| Floors::PROVER.floor(asked)))
 }
 
+/// `rq::bond` of the checked pool request a `CreateRequest` offering `seat_fee` makes: the seat
+/// fee and its builders' share (`rq::BUILDER_ON_SEAT`, which `CreateRequest` writes as
+/// `rq::builder_share` of it). What a client compares with a prover's `max_bond` before the request
+/// exists, by the prover's own measure (`cli::prover::servable`).
+#[must_use]
+pub const fn pool_bond(seat_fee: u64) -> u64 {
+    seat_fee.saturating_add(rq::builder_share(seat_fee))
+}
+
 /// What a request's fees price ([`Asked`]) when it carries a template list of `template_len` bytes
 /// (0 for a self-proving request), demands `check`, sends `n_requests` and declares `limits` and
 /// `suite`: a zero limit as the largest the program stores. How [`create`] prices a request, and a
@@ -836,7 +845,7 @@ fn make(ctx: &Ctx, q: &Question, lead: &[Instruction], declared: Option<pqtlsn_w
     if pool.is_some() && check != Check::Off {
         out.note(format!(
             "check: the committing prover posts a bond of {} DREGG (the seat fee and its builders' share), yours if it commits a record its check refused",
-            dregg(rq::bond_of_seat_fee(seat_fee))
+            dregg(pool_bond(seat_fee))
         ));
     }
     let mut ixs = lead.to_vec();
@@ -1712,7 +1721,7 @@ fn session(
         timeout: chain::commit_wait(),
     };
     let view: Arc<dyn ChainView> = ctx.chain.clone();
-    let prover = chain::ChainProver { view, committer: Arc::new(committer), submitter: payer.seed(), request: *request, seat: *seat };
+    let prover = chain::ChainProver::new(view, Arc::new(committer), payer.seed(), *request, *seat);
     let d = pqtlsn_mpc::daemon::Deadlines::default();
     let deferred = Deferred {
         context: prover.context(),

@@ -248,7 +248,11 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         Cmd::Keep(a) => {
             let subject = a.subject.as_deref().map(|s| crate::net::addr("--subject", s)).transpose()?;
             let seat = a.seat.as_deref().map(|n| ctx.seat(n).map(|x| x.0)).transpose()?;
-            keeper::run(&mut WantedKeeper { w: &w, seat, subject, forever: a.forever, budgets: Budgets::new(a.memory), max_bond: a.bond.get() }, &a.keep, out)
+            keeper::run(
+                &mut WantedKeeper { w: &w, seat, subject, forever: a.forever, budgets: Budgets::new(a.memory), max_bond: a.bond.get() },
+                &a.keep,
+                out,
+            )
         }
         Cmd::Watch(a) => w.watch(&a, out),
         Cmd::Flag(a) => w.flag(&a, out),

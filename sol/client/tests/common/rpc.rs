@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// The cluster's genesis hash.
@@ -75,6 +75,22 @@ pub fn filtered(filters: &[Value], d: &[u8]) -> bool {
         let want = m["bytes"].as_str().and_then(base58_decode).unwrap_or_default();
         d.get(at..at + want.len()) == Some(&want[..])
     })
+}
+
+/// A lock of the cluster's state taken whatever panicked while it was held. The cluster serves
+/// every test of a binary, and a test whose assertion fails with a guard of it alive (an
+/// `assert_eq!(v.asked.lock().unwrap().len(), ..)`) poisons that lock: with `lock().unwrap()`
+/// every call after it panicked in its connection thread unanswered, and the next test's first
+/// transaction waited out its 120 s as "not landed". Each guarded value is whole between two
+/// statements (a landing is LiteSVM's own, a list push), so the state a panic leaves is usable.
+pub trait Held<T> {
+    fn held(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Held<T> for Mutex<T> {
+    fn held(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Blocks a transaction's blockhash stays valid for (the cluster's `MAX_PROCESSING_AGE`).
@@ -208,7 +224,7 @@ impl Validator {
     /// The cluster at `slot`, its clock's time left as it is (a statement's time is the wall
     /// clock's).
     pub fn warp(&self, slot: u64) {
-        let mut svm = self.svm.lock().unwrap();
+        let mut svm = self.svm.held();
         let mut clock: solana_clock::Clock = svm.get_sysvar();
         clock.slot = slot;
         svm.set_sysvar(&clock);
@@ -216,7 +232,7 @@ impl Validator {
 
     /// Whether `tx` carries a `Release` by the seat whose releases are lost.
     pub fn release_lost(&self, tx: &solana_transaction::versioned::VersionedTransaction) -> bool {
-        let Some(seat) = *self.release_lost.lock().unwrap() else { return false };
+        let Some(seat) = *self.release_lost.held() else { return false };
         let keys = tx.message.static_account_keys();
         tx.message.instructions().iter().any(|i| {
             raw(&keys[usize::from(i.program_id_index)]) == PROGRAM
@@ -227,7 +243,7 @@ impl Validator {
 
     /// Whether `tx` is paid by the muted key and carries an `Open`.
     pub fn muted(&self, tx: &solana_transaction::versioned::VersionedTransaction) -> bool {
-        let Some(who) = *self.muted.lock().unwrap() else { return false };
+        let Some(who) = *self.muted.held() else { return false };
         let keys = tx.message.static_account_keys();
         raw(&keys[0]) == who
             && tx
@@ -238,7 +254,7 @@ impl Validator {
     }
 
     pub fn data(&self, a: &Address) -> Option<Vec<u8>> {
-        self.svm.lock().unwrap().get_account(a).map(|a| a.data)
+        self.svm.held().get_account(a).map(|a| a.data)
     }
 
     /// The RPC endpoint, `http://127.0.0.1:<port>`, with its websocket on the next port.
@@ -292,7 +308,7 @@ impl Validator {
         let filters = call["params"][1]["filters"].as_array().cloned().unwrap_or_default();
         let id = self.ws.made.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         let seen = self.taken(&program, &filters);
-        self.ws.subs.lock().unwrap().push(WsSub { program, filters, id, seen, tx });
+        self.ws.subs.held().push(WsSub { program, filters, id, seen, tx });
         if ws.send(Message::text(json!({"jsonrpc": "2.0", "result": id, "id": call["id"]}).to_string())).is_err() {
             return;
         }
@@ -326,8 +342,8 @@ impl Validator {
     /// After a transaction landed: each subscription told of every account its filters take that
     /// is new or changed.
     pub fn ws_notify(&self) {
-        let mut subs = self.ws.subs.lock().unwrap();
-        let slot = self.svm.lock().unwrap().get_sysvar::<solana_clock::Clock>().slot;
+        let mut subs = self.ws.subs.held();
+        let slot = self.svm.held().get_sysvar::<solana_clock::Clock>().slot;
         let mut kept = Vec::new();
         for mut sub in subs.drain(..) {
             let now = self.taken(&sub.program, &sub.filters);
@@ -380,7 +396,7 @@ impl Validator {
     }
 
     pub fn call(&self, method: &str, p: &Value) -> Result<Value, Value> {
-        let slot = self.svm.lock().unwrap().get_sysvar::<solana_clock::Clock>().slot;
+        let slot = self.svm.held().get_sysvar::<solana_clock::Clock>().slot;
         let context = json!({"slot": slot});
         Ok(match method {
             "getGenesisHash" => json!(base58(&GENESIS)),
@@ -388,11 +404,11 @@ impl Validator {
             "getAccountInfo" => {
                 let a = addr_of(&p[0]);
                 let slice = p[1].get("dataSlice").map(|s| (s["offset"].as_u64().unwrap_or(0) as usize, s["length"].as_u64().unwrap_or(0) as usize));
-                let acc = self.svm.lock().unwrap().get_account(&a);
+                let acc = self.svm.held().get_account(&a);
                 json!({"context": context, "value": acc.map(|a| account_json(&a, slice))})
             }
             "getMultipleAccounts" => {
-                let svm = self.svm.lock().unwrap();
+                let svm = self.svm.held();
                 let v: Vec<Value> =
                     p[0].as_array().unwrap().iter().map(|a| svm.get_account(&addr_of(a)).map_or(Value::Null, |a| account_json(&a, None))).collect();
                 json!({"context": context, "value": v})
@@ -401,7 +417,7 @@ impl Validator {
                 let program = addr_of(&p[0]);
                 let filters = p[1]["filters"].as_array().cloned().unwrap_or_default();
                 let slice = p[1].get("dataSlice").map(|s| (s["offset"].as_u64().unwrap_or(0) as usize, s["length"].as_u64().unwrap_or(0) as usize));
-                let all = self.svm.lock().unwrap().get_program_accounts(&program);
+                let all = self.svm.held().get_program_accounts(&program);
                 Value::Array(
                     all.into_iter()
                         .filter(|(_, a)| filtered(&filters, &a.data))
@@ -409,16 +425,16 @@ impl Validator {
                         .collect(),
                 )
             }
-            "getBalance" => json!({"context": context, "value": self.svm.lock().unwrap().get_balance(&addr_of(&p[0])).unwrap_or(0)}),
+            "getBalance" => json!({"context": context, "value": self.svm.held().get_balance(&addr_of(&p[0])).unwrap_or(0)}),
             "getLatestBlockhash" => {
-                let h = self.svm.lock().unwrap().latest_blockhash();
+                let h = self.svm.held().latest_blockhash();
                 json!({"context": context, "value": {"blockhash": h.to_string(), "lastValidBlockHeight": slot + 150}})
             }
             "getMinimumBalanceForRentExemption" => {
-                json!(self.svm.lock().unwrap().minimum_balance_for_rent_exemption(p[0].as_u64().unwrap() as usize))
+                json!(self.svm.held().minimum_balance_for_rent_exemption(p[0].as_u64().unwrap() as usize))
             }
             "requestAirdrop" => {
-                self.svm.lock().unwrap().airdrop(&addr_of(&p[0]), p[1].as_u64().unwrap()).map_err(|e| json!({"code": -32000, "message": e}))?;
+                self.svm.held().airdrop(&addr_of(&p[0]), p[1].as_u64().unwrap()).map_err(|e| json!({"code": -32000, "message": e}))?;
                 json!(base58(&[1; 64]))
             }
             "sendTransaction" => {
@@ -430,8 +446,8 @@ impl Validator {
                 if self.release_lost(&tx) || self.muted(&tx) {
                     return Err(json!({"code": -32005, "message": "node is behind: the transaction was not forwarded"}));
                 }
-                let mut svm = self.svm.lock().unwrap();
-                let mut recent = self.recent.lock().unwrap();
+                let mut svm = self.svm.held();
+                let mut recent = self.recent.held();
                 if !recent.contains(&tx.message.recent_blockhash().to_bytes()) {
                     return Err(
                         json!({"code": -32002, "message": "Transaction simulation failed", "data": {"err": "BlockhashNotFound", "logs": []}}),
@@ -444,8 +460,8 @@ impl Validator {
                         if recent.len() > BLOCKHASH_AGE {
                             recent.pop_front();
                         }
-                        self.landed.lock().unwrap().insert(sig.clone(), meta.compute_units_consumed);
-                        self.asked.lock().unwrap().push(Metered::of(&tx, meta.compute_units_consumed));
+                        self.landed.held().insert(sig.clone(), meta.compute_units_consumed);
+                        self.asked.held().push(Metered::of(&tx, meta.compute_units_consumed));
                         json!(sig)
                     }
                     Err(f) => {
@@ -460,7 +476,7 @@ impl Validator {
                     pqtlsn_crypto::base64_decode(p[0].as_str().unwrap().as_bytes()).ok_or_else(|| json!({"code": -32602, "message": "base64"}))?;
                 let tx: solana_transaction::versioned::VersionedTransaction =
                     wincode::deserialize(&bytes).map_err(|e| json!({"code": -32602, "message": format!("{e:?}")}))?;
-                let svm = self.svm.lock().unwrap();
+                let svm = self.svm.held();
                 let value = match svm.simulate_transaction(tx) {
                     Ok(s) => {
                         // The accounts asked for, as the transaction would leave them.
@@ -485,7 +501,7 @@ impl Validator {
                 json!({"context": context, "value": value})
             }
             "getSignatureStatuses" => {
-                let landed = self.landed.lock().unwrap();
+                let landed = self.landed.held();
                 let v: Vec<Value> = p[0]
                     .as_array()
                     .unwrap()
@@ -500,7 +516,7 @@ impl Validator {
                     .collect();
                 json!({"context": context, "value": v})
             }
-            "getTransaction" => match self.landed.lock().unwrap().get(p[0].as_str().unwrap_or("")) {
+            "getTransaction" => match self.landed.held().get(p[0].as_str().unwrap_or("")) {
                 Some(cu) => json!({"slot": slot, "meta": {"err": null, "computeUnitsConsumed": cu}}),
                 None => Value::Null,
             },

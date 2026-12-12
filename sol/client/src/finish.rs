@@ -26,7 +26,7 @@ use crate::out::{b58, Out};
 use crate::profile::Res;
 use pqtlsn_sol_seat::opening;
 use pqtlsn_sol_seat::soltx::{Address, Instruction, Keypair};
-use pqtlsn_sol_wire::account::{pays_seat, request as rq};
+use pqtlsn_sol_wire::account::{payout, request as rq};
 use std::time::{Duration, Instant};
 
 /// Whose interest the request is followed for.
@@ -112,12 +112,12 @@ pub fn chore(role: Role, me: &Address, d: Option<&[u8]>, slot: u64, my_buffer: b
             rq::RELEASED if slot <= release_end.saturating_add(rq::OPEN_GRACE) => Chore::Open,
             // Its release may still be landing until the release window ends.
             rq::COMMITTED if slot <= release_end => Chore::Wait,
-            // Otherwise it settles exactly what pays it (`pays_seat`, the program's own rule): a
-            // concluded outcome but NO_ANSWER without the response check and INCOMPLETE (a sealed
-            // answer is concluded by the release itself). The rest, a release unopened past the
-            // grace and a commitment unreleased, are the prover's to settle (its bond) or the
-            // requester's (its escrow).
-            _ if pays_seat(d, state) == Some(true) => Chore::Settle,
+            // Otherwise it settles exactly what pays it: what `payout` (the program's `Settle`)
+            // gives the seat now, a concluded outcome but NO_ANSWER without the response check and
+            // INCOMPLETE (a sealed answer is concluded by the release itself). The rest, a release
+            // unopened past the grace and a commitment unreleased, are the prover's to settle (its
+            // bond) or the requester's (its escrow).
+            _ if payout(d, state).is_some_and(|p| p.seat > 0) => Chore::Settle,
             _ => Chore::Done,
         },
         // Not committed by this key (open, or another key's commitment won): only an upload of its
@@ -700,7 +700,7 @@ mod tests {
         if state != rq::OPEN {
             d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&ME);
         }
-        for (at, v) in [(rq::DEADLINE_SLOT, 1_000u64), (rq::COMMIT_SLOT, 120), (rq::COMMIT_BY, 400)] {
+        for (at, v) in [(rq::DEADLINE_SLOT, 1_000u64), (rq::COMMIT_SLOT, 120), (rq::COMMIT_BY, 400), (rq::SEAT_FEE, 100)] {
             d[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
         d
@@ -799,22 +799,21 @@ mod tests {
     }
 
     /// A checked batch that ended short of its responses (NO_ANSWER, INCOMPLETE) pays the seat
-    /// nothing (`pays_seat`, as `payout` pays it): its settlement is the prover's, for its bond, and
-    /// the seat's daemon does not volunteer it. The control: an ordinary checked NO_ANSWER pays the
-    /// seat, which settles it.
+    /// nothing (`payout`, what the program's `Settle` pays): its settlement is the prover's, for
+    /// its bond, and the seat's daemon does not volunteer it (review ECON-01). The control: an
+    /// ordinary checked NO_ANSWER pays the seat, which settles it.
     #[test]
     fn a_checked_incomplete_batch_is_the_provers_settlement_for_its_bond() {
         let mut d = request(rq::NO_ANSWER);
         d[rq::CHECK] = rq::CHECK_TAGS | rq::CHECK_CLOSE;
         d[rq::N_REQUESTS] = 2;
-        d[rq::SEAT_FEE..rq::SEAT_FEE + 8].copy_from_slice(&100u64.to_le_bytes());
         d[rq::BUILDER_ON_SEAT..rq::BUILDER_ON_SEAT + 8].copy_from_slice(&5u64.to_le_bytes());
         d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&rq::INCOMPLETE.to_le_bytes());
-        assert_eq!(pqtlsn_sol_wire::account::payout(&d, rq::NO_ANSWER).map(|p| p.seat), Some(0));
+        assert_eq!(payout(&d, rq::NO_ANSWER).map(|p| p.seat), Some(0));
         assert_eq!(chore(Role::Seat, &[2; 32], Some(&d), 500, false), Chore::Done);
         assert_eq!(chore(Role::Prover, &ME, Some(&d), 500, false), Chore::Settle);
         d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&(0x100u32 | 7).to_le_bytes());
-        assert_eq!(pqtlsn_sol_wire::account::payout(&d, rq::NO_ANSWER).map(|p| p.seat), Some(100));
+        assert_eq!(payout(&d, rq::NO_ANSWER).map(|p| p.seat), Some(100));
         assert_eq!(chore(Role::Seat, &[2; 32], Some(&d), 500, false), Chore::Settle);
         assert_eq!(chore(Role::Prover, &ME, Some(&d), 500, false), Chore::Settle);
     }

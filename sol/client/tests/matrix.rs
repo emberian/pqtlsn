@@ -521,13 +521,7 @@ fn run(c: &Combination) -> Result<Ran, String> {
     session.set_identity(NOTARY, Arc::new(seat_link()));
     let owner = chain.w.lock().unwrap().seat_owner.pubkey();
     let seed: [u8; 32] = submitter.to_bytes()[..32].try_into().expect("a keypair's seed");
-    session.parties[PROVER].set_deferred_prover(Arc::new(pqtlsn_sol_seat::chain::ChainProver {
-        view: chain.clone(),
-        committer: chain.clone(),
-        submitter: seed,
-        request: req,
-        seat: seat_address,
-    }));
+    session.parties[PROVER].set_deferred_prover(Arc::new(pqtlsn_sol_seat::chain::ChainProver::new(chain.clone(), chain.clone(), seed, req, seat_address)));
     session.parties[NOTARY].set_deferred_seat(Arc::new(pqtlsn_sol_seat::chain::ChainSeat {
         kind: c.deployment.seat,
         view: chain.clone(),

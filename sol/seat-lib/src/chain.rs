@@ -681,9 +681,8 @@ impl ChainSeat {
     /// links.
     #[cfg(test)]
     pub(crate) fn hold_for(&self, request: [u8; 32], submitter: [u8; 32], link_key: Vec<u8>) -> ChainHold {
-        let reg = self.view.account(&request).ok().flatten().as_deref().and_then(Registration::read);
-        let at = reg.map_or((0, 0), |r| (r.instance, r.attempt));
-        ChainHold::new(self.clone(), request, at, submitter, link_key, None)
+        let reg = read_request(&*self.view, &request).expect("the test's request account");
+        ChainHold::new(self.clone(), request, reg, submitter, link_key, None)
     }
 }
 
@@ -736,7 +735,7 @@ impl DeferredSeat for ChainSeat {
         check_seat(&*self.view, &self.address, &*self.release_key, &self.owner, a.seat_key).map_err(|_| verdict("not the request's seat"))?;
         // The requester's own key is always served; any other takes one of the request's slots.
         let slot = if block.submitter == reg.requester { None } else { Some(self.sessions.take(block.request).ok_or(verdict("request busy"))?) };
-        let hold = ChainHold::new(self.clone(), block.request, (reg.instance, reg.attempt), block.submitter, a.seat_key.to_vec(), slot);
+        let hold = ChainHold::new(self.clone(), block.request, reg, block.submitter, a.seat_key.to_vec(), slot);
         Ok((Box::new(hold), Some(block.submitter)))
     }
 
@@ -759,21 +758,16 @@ fn statement_digest(message: &[u8]) -> Result<[u8; 32]> {
 /// private ranges: none in a pool request).
 const TEMPLATE_OVERHEAD: usize = 8;
 
-/// The request account `account` names the template it was made for (and a pool request carries
-/// its bytes), and its policy takes the session: a session over any other request stops before a
-/// record is made.
-fn check_request(
-    view: &dyn ChainView,
-    account: &[u8; 32],
-    cfg: &pqtlsn_mpc::session::Config,
-    template: &[u8; 32],
-    count: usize,
-) -> Result<Registration> {
-    let reg = view
-        .account(account)?
-        .as_deref()
-        .and_then(Registration::read)
-        .ok_or(MpcError::Refused("the session's request is not a request account of the program"))?;
+/// The request account as read at a session's admission names the template it was made for (and
+/// a pool request carries its bytes), and its policy takes the session: a session over any other
+/// request stops before a record is made. Every field read here is fixed when the request is
+/// created (template, policy, count, limits), so the admission's read decides it and the request
+/// stage reads nothing from the chain: it runs after the TLS handshake, while the server waits for
+/// the request (api.kraken.com closes after 15 s), and a finalized read behind a public RPC's 429
+/// backoff took 10 s there (devnet run 11). An account closed and created again at the address
+/// since the admission is another instance, which the endorsement refuses
+/// ([`SeatHold::endorse`]) and `Commit` would.
+fn session_fits(reg: &Registration, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<()> {
     if reg.template != *template {
         return Err(MpcError::Refused("the request is not the template the request account names"));
     }
@@ -786,7 +780,15 @@ fn check_request(
     if count != usize::from(reg.n_requests) || !reg.runs(cfg) {
         return Err(MpcError::Refused(verdict("limits not the request's").why));
     }
-    Ok(reg)
+    Ok(())
+}
+
+/// The request account `account` as a [`Registration`], read now.
+fn read_request(view: &dyn ChainView, account: &[u8; 32]) -> Result<Registration> {
+    view.account(account)?
+        .as_deref()
+        .and_then(Registration::read)
+        .ok_or(MpcError::Refused("the session's request is not a request account of the program"))
 }
 
 /// One admitted chain-ordered session at a [`ChainSeat`].
@@ -798,6 +800,9 @@ pub(crate) struct ChainHold {
     at: (u64, u32),
     /// The key that will commit, as the admission named and proved it.
     submitter: [u8; 32],
+    /// The request account as the admission read it: what the request stage holds the session
+    /// to ([`session_fits`]), with no read of its own.
+    admitted: Registration,
     /// This seat's ML-DSA-87 link key, which this seat's account must name.
     link_key: Vec<u8>,
     /// The release token, drawn when the seat endorses and revealed only in its release.
@@ -822,12 +827,13 @@ pub(crate) struct ChainHold {
 }
 
 impl ChainHold {
-    fn new(seat: ChainSeat, request: [u8; 32], at: (u64, u32), submitter: [u8; 32], link_key: Vec<u8>, slot: Option<Slot>) -> Self {
+    fn new(seat: ChainSeat, request: [u8; 32], admitted: Registration, submitter: [u8; 32], link_key: Vec<u8>, slot: Option<Slot>) -> Self {
         Self {
             seat,
             request,
-            at,
+            at: (admitted.instance, admitted.attempt),
             submitter,
+            admitted,
             link_key,
             token: None,
             endorsed: None,
@@ -843,7 +849,8 @@ impl ChainHold {
 
 impl SeatHold for ChainHold {
     fn request(&mut self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<()> {
-        self.bound = Some(check_request(&*self.seat.view, &self.request, cfg, template, count)?);
+        session_fits(&self.admitted, cfg, template, count)?;
+        self.bound = Some(self.admitted);
         Ok(())
     }
 
@@ -1012,9 +1019,19 @@ pub struct ChainProver {
     pub request: [u8; 32],
     /// The seat account the session runs with: one of the request's seats.
     pub seat: [u8; 32],
+    /// The request account as the last admission read it, with the address it read: the request
+    /// stage holds the session to it ([`session_fits`]) without a read of its own.
+    admitted: Arc<Mutex<Option<([u8; 32], Registration)>>>,
 }
 
 impl ChainProver {
+    /// The prover of request `request` at seat `seat`, committing as the Solana key of seed
+    /// `submitter` through `committer`.
+    #[must_use]
+    pub fn new(view: Arc<dyn ChainView>, committer: Arc<dyn Committer>, submitter: [u8; 32], request: [u8; 32], seat: [u8; 32]) -> Self {
+        Self { view, committer, submitter, request, seat, admitted: Arc::default() }
+    }
+
     /// The context of this prover's session ([`session_context`] of its view's program and
     /// cluster, its request, its submitter key and its seat): what its `Config::context` must be.
     #[must_use]
@@ -1028,6 +1045,9 @@ impl DeferredProver for ChainProver {
         if cfg.context != self.context() {
             return Err(MpcError::Refused("the session's context is not this prover's request's"));
         }
+        // Read here, before the handshake: the request stage only compares (`session_fits`).
+        let reg = read_request(&*self.view, &self.request)?;
+        *self.admitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((self.request, reg));
         let block = pqtlsn_sol_wire::context::Admission {
             request: self.request,
             submitter: solana_address(&self.submitter),
@@ -1037,7 +1057,11 @@ impl DeferredProver for ChainProver {
     }
 
     fn request(&self, cfg: &pqtlsn_mpc::session::Config, template: &[u8; 32], count: usize) -> Result<()> {
-        check_request(&*self.view, &self.request, cfg, template, count).map(|_| ())
+        let admitted = *self.admitted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match admitted {
+            Some((at, reg)) if at == self.request => session_fits(&reg, cfg, template, count),
+            _ => Err(MpcError::Protocol("the request stage before this prover's admission")),
+        }
     }
 
     /// Records the request's `Commit` takes, against the limits the request account holds.
@@ -3626,7 +3650,7 @@ mod tests {
     /// The prover of `seed` for [`ACCT`] at [`SEAT`], committing on `chain` as the program would.
     fn prover(chain: &Arc<FakeChain>, seed: [u8; 32]) -> ChainProver {
         let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana_address(&seed) });
-        ChainProver { view: chain.clone(), committer, submitter: seed, request: ACCT, seat: SEAT }
+        ChainProver::new(chain.clone(), committer, seed, ACCT, SEAT)
     }
 
     /// What the hold signed for message `m` of [`ACCT`], read back from the buffer bytes it handed
@@ -4417,7 +4441,7 @@ mod tests {
         let seat2 = ChainSeat { address: SEAT2, release_key: key2.clone(), sessions: Sessions::default(), journal: None, ..seat.clone() };
         let at_seat = |seat: [u8; 32], seed: [u8; 32]| {
             let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana_address(&seed) });
-            ChainProver { view: chain.clone(), committer, submitter: seed, request: ACCT, seat }
+            ChainProver::new(chain.clone(), committer, seed, ACCT, seat)
         };
         let other = [0x66; 32];
         // Attempt 0: the second seat endorses a large response for another prover first (its

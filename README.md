@@ -364,7 +364,7 @@ Every gap in one place. A bound below "machine-checked" holds only under these.
   that a skewed share can then only abort is argued in `pqtlsn_mpc::reqtag` and `pqtlsn_mpc::respcheck`. For
   the ChaCha20-Poly1305 response check that argument bounds a pass on a record the server did not send by
   `(Σ_i (k_i - 1) + N + S) / 2^128 + S / p` for `N` records of `k_i` Poly1305 blocks read in `S` segments,
-  `p = 2^130 - 5`. Under AES-128-GCM no coin is tossed: the verdict is what `gcm_record_eval` states, as far as the engine
+  `p = 2^130 - 5`. Under AES-128-GCM no coin is tossed: the verdict is what `gcm_record_eval` states whenever the engine
   computes the program faithfully.
 
 ## What is borrowed and what is ours

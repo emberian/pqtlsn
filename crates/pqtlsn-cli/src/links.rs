@@ -346,14 +346,7 @@ pub fn bind_endpoints(
         }
         None => (None, None, false),
     };
-    let eps = DirectEndpoints {
-        wt,
-        wss,
-        wss_url,
-        wss_first,
-        leases,
-        until: std::time::Instant::now() + d.wait,
-    };
+    let eps = DirectEndpoints { wt, wss, wss_url, wss_first, leases, until: std::time::Instant::now() + d.wait };
     Ok((eps, reg))
 }
 

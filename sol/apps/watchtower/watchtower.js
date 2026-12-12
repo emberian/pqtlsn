@@ -146,7 +146,9 @@ async function lookup(target, gen = generation) {
   }
   const parts = list.length > 1 ? [h("p", { class: "dim wrap" }, `${list.length} attestations of ${subject || target}, newest first.`)] : [];
   const created = (a) => decodeAttestation(a.acc, C.programs.lockfile, S)?.createdSlot;
-  for (const a of list.sort((x, y) => (created(y) > created(x) ? 1 : -1))) parts.push(await renderAttestation(a.address, a.acc, slot));
+  // The newest in full; each older one folded to its verdict line.
+  let k = 0;
+  for (const a of list.sort((x, y) => (created(y) > created(x) ? 1 : -1))) parts.push(await renderAttestation(a.address, a.acc, slot, { folded: k++ > 0 }));
   if (gen !== generation) return;
   for (const u of badgeUrls.splice(0)) URL.revokeObjectURL(u);
   badgeUrls.push(...parts.flatMap((p) => [...(p.querySelectorAll?.("img[data-badge]") || [])].map((i) => i.src)));
@@ -195,7 +197,7 @@ function stateMeaning(a, slot) {
 
 /** One attestation: the verdict, the flags, the entries (each one's evidence folded), then the
  *  reader checks, the terms and the badge, each folded. */
-async function renderAttestation(address, acc, slot) {
+async function renderAttestation(address, acc, slot, { folded = false } = {}) {
   const a = decodeAttestation(acc, C.programs.lockfile, S);
   if (!a) return h("div", { class: "card" }, h("p", { class: "warn" }, `${address}: a layout this page does not know. Not decoded.`));
   const sentryAdmin = C.services.sentryAdmin;
@@ -330,9 +332,10 @@ async function renderAttestation(address, acc, slot) {
   const badge = badgeSvg(a, flags, slot, verdict);
   const md = `[![lockfile attestation](lockfile-attestation-${address.slice(0, 8)}.svg)](${link})`;
   const cls = verdict.fails.length || a.state === "FAILED" ? "bad" : a.state === "COMPLETE" ? "ok" : "warn";
-  return h("div", { class: "card", id: `att-${address}` },
-    h("p", { class: "verdict" }, h("b", { class: cls }, a.state), ` · ${a.present} of ${a.nEntries} entries checked`,
-      flags.length ? h("span", { class: "warn" }, ` · ${plural(flags.length, "flag")}`) : ""),
+  const verdictLine = [h("b", { class: cls }, a.state), ` · ${a.present} of ${a.nEntries} entries checked`,
+    flags.length ? h("span", { class: "warn" }, ` · ${plural(flags.length, "flag")}`) : ""];
+  const made = slotWhen(a.createdSlot, slot), ago = /\(≈ (.*)\)$/.exec(made)?.[1] || made;
+  const body = [
     h("p", {}, stateMeaning(a, slot), flags.length ? ` ${flags.length === 1 ? "A version raised a flag" : "Some versions raised flags"}. A flag does not change the state.` : ""),
     verdict.fails.length ? h("p", { class: "bad" }, `✗ Failed here: ${verdict.fails.join(", ")}. See the checks below.`) : null,
     verdict.unknown.length ? h("p", { class: "dim" }, `Not checked: ${verdict.unknown.join(", ")}.`) : null,
@@ -348,7 +351,13 @@ async function renderAttestation(address, acc, slot) {
     h("details", { class: "fold" }, h("summary", {}, "Badge for your README"),
       h("p", {}, h("button", { onclick: () => saveFile(`lockfile-attestation-${address.slice(0, 8)}.svg`, badge, "image/svg+xml") }, "Save the badge (SVG)"), " and commit it beside your README with:"),
       h("pre", {}, md),
-      h("p", { class: "notice" }, `The badge is a picture of these checks at slot ${slot}: green only when the attestation is COMPLETE and no check failed${verdict.fails.length ? ` (now red: ${verdict.fails.join(", ")})` : verdict.unknown.length ? ` (now grey: ${verdict.unknown.join(", ")})` : ""}. It does not change by itself. The link under it is what counts: a reader's browser runs every check again. ${BADGE_LIMITS}`)));
+      h("p", { class: "notice" }, `The badge is a picture of these checks at slot ${slot}: green only when the attestation is COMPLETE and no check failed${verdict.fails.length ? ` (now red: ${verdict.fails.join(", ")})` : verdict.unknown.length ? ` (now grey: ${verdict.unknown.join(", ")})` : ""}. It does not change by itself. The link under it is what counts: a reader's browser runs every check again. ${BADGE_LIMITS}`)),
+  ];
+  if (folded) return h("details", { class: "card older", id: `att-${address}` },
+    h("summary", {}, h("span", { class: "verdict" }, verdictLine, h("span", { class: "dim" }, ` · created ${ago}`)),
+      verdict.fails.length ? h("span", { class: "bad" }, ` · ✗ fails: ${verdict.fails.join(", ")}`) : ""),
+    body);
+  return h("div", { class: "card", id: `att-${address}` }, h("p", { class: "verdict" }, verdictLine), body);
 }
 
 /** A sentry (`sentryOf`) in words. */

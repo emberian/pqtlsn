@@ -973,15 +973,6 @@ pub mod request {
         Some(seat_fee.saturating_add(u64::from_le_bytes(data.get(BUILDER_ON_SEAT..BUILDER_ON_SEAT + 8)?.try_into().ok()?)))
     }
 
-    /// [`bond`] of the checked pool request a `CreateRequest` offering `seat_fee` makes: the seat
-    /// fee and its builders' share ([`BUILDER_ON_SEAT`], which `CreateRequest` writes as
-    /// [`builder_share`] of it). What a client compares with a prover's `max_bond` before the
-    /// request exists, by the prover's own measure.
-    #[must_use]
-    pub const fn bond_of_seat_fee(seat_fee: u64) -> u64 {
-        seat_fee.saturating_add(builder_share(seat_fee))
-    }
-
     /// Whether the escrow holds a prover's bond now: a request that takes one ([`bond`] of a pool
     /// request under [`CHECK_TAGS`]), committed (it has a submitter), not yet settled.
     #[must_use]
@@ -1250,7 +1241,14 @@ pub fn payout(data: &[u8], state: u8) -> Option<Payout> {
     let f = fees(data)?;
     let bond = if bond_posted(data)? { bond(data)? } else { 0 };
     let prover_paid = state == FULFILLED || (state == UNANSWERED && prover_pay(data)? == PAY_ON_ANSWER);
-    let seat_paid = pays_seat(data, state)?;
+    // Every outcome but expiry was reached by the seat's release; NO_ANSWER without the check is
+    // the one the chain cannot attribute, so it pays nobody. Nor does INCOMPLETE under it: the
+    // missing responses may be the prover's withheld requests, and paying the seat would charge
+    // the requester for that. Nor does a released request settled unopened: no outcome was
+    // computed, and the seat, which can always open, opens what pays it.
+    let incomplete = state == NO_ANSWER && u32_at(data, RESULT_CODE)? == INCOMPLETE;
+    let concluded = !matches!(state, EXPIRED | OPEN | COMMITTED | RELEASED);
+    let seat_paid = concluded && !incomplete && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0);
     let bond_back = if state == FAULTED { 0 } else { bond };
     let prover = (if prover_paid { f.prover } else { 0 }).checked_add(bond_back)?;
     let seat = if seat_paid { f.seat } else { 0 };
@@ -1259,22 +1257,6 @@ pub fn payout(data: &[u8], state: u8) -> Option<Payout> {
     // Each part is at most its own terms of `funded`.
     let requester = funded.checked_sub(prover)?.checked_sub(seat)?.checked_sub(builders)?;
     Some(Payout { prover, seat, builders, requester })
-}
-
-/// Whether `Settle` of the request account `data` in `state` pays the serving seat its fee: the
-/// seat's part of [`payout`], and the rule the seat's own daemon follows before it volunteers a
-/// `Settle` (`sol/client/src/finish.rs`, `chore`). Every outcome but expiry was reached by the
-/// seat's release; NO_ANSWER without the check is the one the chain cannot attribute, so it pays
-/// nobody. Nor does INCOMPLETE under it: the missing responses may be the prover's withheld
-/// requests, and paying the seat would charge the requester for that. Nor does a released request
-/// settled unopened: no outcome was computed, and the seat, which can always open, opens what pays
-/// it. `None` when the fields it reads do not.
-#[must_use]
-pub fn pays_seat(data: &[u8], state: u8) -> Option<bool> {
-    use request::*;
-    let incomplete = state == NO_ANSWER && u32_at(data, RESULT_CODE)? == INCOMPLETE;
-    let concluded = !matches!(state, EXPIRED | OPEN | COMMITTED | RELEASED);
-    Some(concluded && !incomplete && (state != NO_ANSWER || check(data)? & CHECK_TAGS != 0))
 }
 
 /// A request's fees as funded at `CreateRequest`: what a requester, an explorer or a consumer shows.

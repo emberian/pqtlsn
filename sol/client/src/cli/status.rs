@@ -19,7 +19,7 @@ pub struct Args {
     /// Seconds between two looks of `--watch`.
     #[arg(long, default_value_t = 300, requires = "watch", value_parser = clap::value_parser!(u64).range(10..))]
     pub every_s: u64,
-    /// With `--watch`: a command run by `sh -c` when the verdict changes (and at the first look
+    /// With `--watch`: a command run by `sh -c` (`cmd /C` on Windows) when the verdict changes (and at the first look
     /// if it is not healthy), the look's JSON on its stdin and `PQTLSN_STATUS_VERDICT`,
     /// `PQTLSN_STATUS_PREVIOUS` and `PQTLSN_STATUS_SUMMARY` (one line a finding) in its
     /// environment. `sol/ops/notify.sh` sends it to an ntfy topic or a webhook you name.
@@ -89,18 +89,19 @@ pub fn run(g: &Global, a: Args, out: &mut Out) -> Res<()> {
 /// How long `--on-change`'s command may run.
 pub const ON_CHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Run `cmd` by `sh -c` with the look's JSON on its stdin; waited for up to [`ON_CHANGE_TIMEOUT`],
-/// then left (its exit is reported, never retried).
+/// Run `cmd` by the system's shell (`sh -c`; `cmd /C` on Windows) with the look's JSON on its
+/// stdin; waited for up to [`ON_CHANGE_TIMEOUT`], then left (its exit is reported, never retried).
 pub fn notify(cmd: &str, r: &Report, previous: Option<Level>) -> Res<()> {
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
+    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    let mut child = std::process::Command::new(shell)
+        .arg(flag)
         .arg(cmd)
         .env("PQTLSN_STATUS_VERDICT", r.verdict().name())
         .env("PQTLSN_STATUS_PREVIOUS", previous.map_or("none", Level::name))
         .env("PQTLSN_STATUS_SUMMARY", r.summary().join("\n"))
         .stdin(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("sh -c {cmd}: {e}"))?;
+        .map_err(|e| format!("{shell} {flag} {cmd}: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(r.json().to_string().as_bytes());
     }

@@ -154,13 +154,7 @@ fn defer(
     release_key: Arc<JortsSeat>,
     min_seat_fee: u64,
 ) {
-    s.parties[PROVER].set_deferred_prover(Arc::new(ChainProver {
-        view: prover_view,
-        committer,
-        submitter: SUBMITTER_SEED,
-        request: ACCT,
-        seat: SEAT,
-    }));
+    s.parties[PROVER].set_deferred_prover(Arc::new(ChainProver::new(prover_view, committer, SUBMITTER_SEED, ACCT, SEAT)));
     s.parties[NOTARY].set_deferred_seat(Arc::new(ChainSeat {
         kind: SeatKind::Daemon,
         view: seat_view,
@@ -597,7 +591,7 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
     // Under chain order the prover proves its submitter key in the hello, and runs only with the
     // link key the seat account names.
     let connect_prover_on = |view: Arc<dyn ChainView>, request: [u8; 32], policy, stream| {
-        let prover = ChainProver { view, committer: posting_for_prover.clone(), submitter: SUBMITTER_SEED, request, seat: SEAT };
+        let prover = ChainProver::new(view, posting_for_prover.clone(), SUBMITTER_SEED, request, SEAT);
         let mut cfg = asymmetric(NamedGroup::MlKem1024);
         cfg.release = pqtlsn_wire::table::Release::Deferred;
         cfg.context = prover.context();
@@ -762,7 +756,7 @@ fn an_asymmetric_hello_on_an_authenticated_only_request_is_refused_before_any_wo
     };
     let hello = |engine: SessionEngine, request: [u8; 32], seed: [u8; 32]| {
         let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana_address(&seed) });
-        let prover = ChainProver { view: chain.clone(), committer, submitter: seed, request, seat: SEAT };
+        let prover = ChainProver::new(chain.clone(), committer, seed, request, SEAT);
         let mut cfg = asymmetric(NamedGroup::MlKem1024);
         cfg.engine = engine;
         cfg.release = pqtlsn_wire::table::Release::Deferred;

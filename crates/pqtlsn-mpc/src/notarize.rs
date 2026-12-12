@@ -312,14 +312,26 @@ fn drive(
 
     let sats_commitment = engine.application_keys()?;
     let mut request_records = engine.encrypt_request(requests)?;
+    // What the server sent while the request was made: its tickets, or its close. A server waits
+    // only so long for a first request after its handshake (api.kraken.com: 15 s, then
+    // `close_notify`), and a request stage that outlasts the wait meets a closed connection: its
+    // records would be the tickets and the close, no answer to anything, committed as a response
+    // the requester then pays for. The session ends here instead, nothing committed, and the
+    // request stays open for another.
+    let mut read = ResponseRead::new(engine.max_response_len(), engine.response_limit());
+    read.available(stream, timing)?;
+    if read.ended && read.over == Over::Within {
+        return Err(MpcError::ClosedBeforeRequest { waited: finished_sent.elapsed() });
+    }
     let mut writing = send(stream, &request_records.concat())?;
     let mut sent = Instant::now();
     let windows = Windows { hello: hello_received - hello_sent, handshake: finished_sent - hello_received, request: sent - finished_sent };
-    let mut read = ResponseRead::new(engine.max_response_len(), engine.response_limit());
     // The later requests: each made while the answers to the earlier ones arrive, and sent on the
     // clock. What arrived meanwhile is read before each write, so that a server that has closed
     // is seen (and no write provokes a reset that could discard bytes not yet read). Every record
-    // is made even when no more are sent: the seat counts them.
+    // is made even when no more are sent: the seat counts them. A server that closes between two
+    // requests did so after the first was written: what it sent is committed, and the program
+    // reads the whole answers before its close (fewer than the list: `INCOMPLETE`).
     for _ in 1..requests.len() {
         let record = engine.next_request()?;
         let due = sent + timing.request_gap;

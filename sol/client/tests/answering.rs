@@ -76,7 +76,7 @@ const PRICE: &[u8] = b"12345";
 impl Validator {
     /// A funded key: SOL, and its associated DREGG account holding [`FUNDED`].
     fn fund(&self, owner: &Address) {
-        let mut svm = self.svm.lock().unwrap();
+        let mut svm = self.svm.held();
         svm.airdrop(owner, 1_000_000_000_000).unwrap();
         svm.set_account(pqtlsn_sol_client::associated_token(owner, &DREGG_MINT_MAINNET), token_account(owner, FUNDED)).unwrap();
     }
@@ -333,7 +333,7 @@ fn world() -> &'static World {
         let profiles = dir.join("profiles.toml");
         std::fs::write(&profiles, text).unwrap();
         let builder = pqtlsn_sol_wire::base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes());
-        v.svm.lock().unwrap().set_account(pqtlsn_sol_client::associated_token(&builder, &DREGG_MINT_MAINNET), token_account(&builder, 0)).unwrap();
+        v.svm.held().set_account(pqtlsn_sol_client::associated_token(&builder, &DREGG_MINT_MAINNET), token_account(&builder, 0)).unwrap();
         let mut w = World { v, profiles, seats: HashMap::new(), closing, unclosed, big, updated, kept, kept_two, kept_one, aes, aes_updated, aes_stale, aes_stale_spki, rain, dry, crate_version };
         // The seats, made by `seat create`'s code in the "seats" profile; then every profile has
         // their entries (how a prover reaches them), the seats check servers under the test roots,
@@ -568,7 +568,7 @@ fn a_prover_that_takes_the_endorsement_and_never_commits_holds_nothing() {
     let view: Arc<dyn pqtlsn_sol_seat::chain::ChainView> = c.chain.clone();
     let reg = pqtlsn_sol_seat::chain::check_registered(&*view, &req, &a, &me.address()).unwrap();
     let link = pqtlsn_sol_seat::chain::opened_link_key(&*view, &a).unwrap();
-    let prover = pqtlsn_sol_seat::chain::ChainProver { view, committer: Arc::new(Withholding), submitter: me.seed(), request: req, seat: a };
+    let prover = pqtlsn_sol_seat::chain::ChainProver::new(view, Arc::new(Withholding), me.seed(), req, a);
     let deferred = pqtlsn_cli::notarize::Deferred {
         context: prover.context(),
         prover: Arc::new(prover),
@@ -816,7 +816,7 @@ fn an_aes_server_sealing_past_its_key_update_under_the_old_key_is_never_committe
         timeout: pqtlsn_sol_seat::chain::commit_wait(),
         mint: c.mint().unwrap(),
     };
-    let prover = pqtlsn_sol_seat::chain::ChainProver { view, committer: Arc::new(committer), submitter: me.seed(), request: req, seat: a };
+    let prover = pqtlsn_sol_seat::chain::ChainProver::new(view, Arc::new(committer), me.seed(), req, a);
     let deferred = pqtlsn_cli::notarize::Deferred {
         context: prover.context(),
         prover: Arc::new(prover),
@@ -860,7 +860,7 @@ fn a_reopened_request_is_answered_through_its_second_seat() {
     let req = made.request;
     let me = key(w, "reopener").address();
     let before = w.v.dregg(&me);
-    *w.v.release_lost.lock().unwrap() = Some(a);
+    *w.v.release_lost.held() = Some(a);
     let run = std::thread::spawn(move || attempt(world(), "reopener", &req, &question(world().closing, vec![a, b], true, None)));
     // The commitment through `a`, then its release window run out.
     let mut committed = None;
@@ -899,7 +899,7 @@ fn a_reopened_request_is_answered_through_its_second_seat() {
         "the window over: it closes (here, by the operator)"
     );
     let ans = answered(run.join().unwrap().unwrap());
-    *w.v.release_lost.lock().unwrap() = None;
+    *w.v.release_lost.held() = None;
     assert_eq!((ans.state, ans.values[0].as_deref(), ans.seat), (rq::FULFILLED, Some(PRICE), b), "answered through the second seat");
     let d = w.v.data(&req).unwrap();
     assert_eq!(d[rq::STRUCK], 1, "seat a, the first listed, is struck");
@@ -1367,13 +1367,13 @@ fn every_transaction_asks_the_compute_units_it_needs() {
     let _g = support::serial();
     let a = w.seats["a"];
     let (rc, out) = (ctx(w, "meter"), Out::new(true));
-    let from = w.v.asked.lock().unwrap().len();
+    let from = w.v.asked.held().len();
     let q = question(w.closing, vec![a], true, None);
     let req = answer::create(&rc, &q, &out).unwrap().request;
     answered(attempt(w, "meterp", &req, &q).unwrap());
     pqtlsn_sol_client::finish::finish(&rc, &req, &out).unwrap();
     assert!(w.v.data(&req).is_none(), "settled and closed");
-    let asked: Vec<Metered> = w.v.asked.lock().unwrap()[from..].to_vec();
+    let asked: Vec<Metered> = w.v.asked.held()[from..].to_vec();
     let (mut simulated, mut budgeted) = (0, 0);
     for t in &asked {
         let tags: Vec<_> = t.ixs.iter().map(|i| (if i.program == PROGRAM { "base" } else { "other" }, i.data.first().copied())).collect();
@@ -1410,13 +1410,13 @@ fn a_requester_that_loses_the_settle_race_to_its_prover_still_closes() {
     pqtlsn_sol_client::finish::settle_as(&ctx(w, "settlerp"), &key(w, "settlerp"), &req, false, &out).unwrap();
     assert_ne!(w.v.data(&req).unwrap()[rq::SETTLED], 0, "the prover's settlement landed first");
     let buffer = buffer(&prover, &req);
-    let before = w.v.svm.lock().unwrap().get_balance(&prover).unwrap_or(0);
-    let rent = w.v.svm.lock().unwrap().get_balance(&buffer).unwrap_or(0);
+    let before = w.v.svm.held().get_balance(&prover).unwrap_or(0);
+    let rent = w.v.svm.held().get_balance(&buffer).unwrap_or(0);
     assert!(rent > 0, "the prover's buffer is open");
     let landed = pqtlsn_sol_client::finish::settle_as_read(&rc, &key(w, "settler"), &req, &stale, true, &out).unwrap();
     assert_eq!(landed.len(), 1, "the close alone, after the refused settlement");
     assert!(w.v.data(&req).is_none() && w.v.data(&buffer).is_none(), "the request and the prover's buffer are closed");
-    assert_eq!(w.v.svm.lock().unwrap().get_balance(&prover).unwrap_or(0), before + rent, "the buffer's rent to the prover");
+    assert_eq!(w.v.svm.held().get_balance(&prover).unwrap_or(0), before + rent, "the buffer's rent to the prover");
 }
 
 /// Item 1(a) of the waste audit: a retired seat's closer, holding its owner's keypair, closes it
@@ -1432,13 +1432,13 @@ fn a_retired_seat_is_closed_by_its_owners_closer_and_its_rent_comes_back() {
     let c = ctx(w, "retiring");
     let seat = pqtlsn_sol_client::net::addr("seat", c.profile.seats["old"].account.as_ref().unwrap()).unwrap();
     let owner = key(w, "retiring");
-    let rent = w.v.svm.lock().unwrap().get_balance(&seat).unwrap_or(0);
+    let rent = w.v.svm.held().get_balance(&seat).unwrap_or(0);
     assert!(rent > 0);
-    let before = w.v.svm.lock().unwrap().get_balance(&owner.address()).unwrap();
+    let before = w.v.svm.held().get_balance(&owner.address()).unwrap();
     let closer = Closer::new(c.chain.clone(), c.ix().unwrap(), Owner::Key(key(w, "retiring")), key(w, "retiring"), vec![], Arc::new(|_: &str| {}));
     assert!(matches!(closer.close(&seat), Ok(Closing::Closed(_))));
     assert!(w.v.data(&seat).is_none(), "the seat account is gone");
-    let after = w.v.svm.lock().unwrap().get_balance(&owner.address()).unwrap();
+    let after = w.v.svm.held().get_balance(&owner.address()).unwrap();
     assert!(after + 10_000 >= before + rent && after < before + rent, "its rent back to the owner, less the fee: {before} + {rent} -> {after}");
     assert_eq!(closer.close(&seat), Ok(Closing::Gone));
 }
@@ -1459,12 +1459,12 @@ fn a_keepers_track_and_record_ride_in_the_requests_own_transactions() {
     let a = w.seats["a"];
     let (kc, out, me) = (ctx(w, "tracker"), Out::new(true), key(w, "tracker"));
     let sentry_so = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_registry_sentry.so");
-    w.v.svm.lock().unwrap().add_program_from_file(SENTRY, sentry_so).expect("the sentry built for LiteSVM (ci.yml)");
+    w.v.svm.held().add_program_from_file(SENTRY, sentry_so).expect("the sentry built for LiteSVM (ci.yml)");
     let six = SentryIx { program: SENTRY };
     let terms = pqtlsn_sol_client::sentry::terms(3600, &[[1; 32]], &Lists { seats: vec![a], ..Lists::default() }).unwrap();
     kc.chain.send("sentry_init", &[six.init(me.address(), pqtlsn_registry_sentry::SOURCE_CRATES_IO, b"crates.io", &terms)], &[&me]).unwrap();
     let sentry = six.sentry(&me.address());
-    let landed = || w.v.asked.lock().unwrap().len();
+    let landed = || w.v.asked.held().len();
 
     // Track rides with CreateRequest: the artifact and the request, one transaction.
     let art = six.artifact(&sentry, "serde", "1.0.215");
@@ -1526,14 +1526,14 @@ fn the_last_open_of_a_large_answer_carries_its_finish() {
     let out = Out::new(true);
     // What landed for `req` from `from` on: per transaction, its base-program instruction tags.
     let tags_for = |from: usize, req: &Address| -> Vec<Vec<u8>> {
-        w.v.asked.lock().unwrap()[from..]
+        w.v.asked.held()[from..]
             .iter()
             .filter(|t| t.ixs.iter().any(|i| i.program == PROGRAM && i.accounts.iter().any(|m| m.address == *req)))
             .map(|t| t.ixs.iter().filter(|i| i.program == PROGRAM).map(|i| i.data[0]).collect())
             .collect()
     };
     // A requester that is its own prover.
-    let from = w.v.asked.lock().unwrap().len();
+    let from = w.v.asked.held().len();
     let q = question(w.big, vec![a], false, Some(Check::Off));
     let sc = ctx(w, "bigself");
     let req = answer::create(&sc, &q, &out).unwrap().request;
@@ -1551,7 +1551,7 @@ fn the_last_open_of_a_large_answer_carries_its_finish() {
     assert_eq!(opens[0], [ix::RELEASE, ix::OPEN]);
     assert_eq!(opens[1], [ix::OPEN, ix::SETTLE, ix::CLOSE_BUFFER, ix::CLOSE_REQUEST], "the last Open with the finish");
     // A pool request and its prover.
-    let from = w.v.asked.lock().unwrap().len();
+    let from = w.v.asked.held().len();
     let q = question(w.big, vec![a], true, Some(Check::Off));
     let rc = ctx(w, "bigreq");
     let req = answer::create(&rc, &q, &out).unwrap().request;
@@ -1589,11 +1589,11 @@ fn the_seat_opens_a_release_its_prover_left_unopened_and_is_paid() {
     let req = answer::create(&ctx(w, "lazyreq"), &q, &Out::new(true)).unwrap().request;
     let lazy = key(w, "lazy").address();
     let (prover_before, seat_before) = (w.v.dregg(&lazy), w.v.dregg(&key(w, "seats").address()));
-    *w.v.muted.lock().unwrap() = Some(lazy);
+    *w.v.muted.held() = Some(lazy);
     let r = attempt(w, "lazy", &req, &q);
-    *w.v.muted.lock().unwrap() = None;
+    *w.v.muted.held() = None;
     assert_eq!(w.v.data(&req).unwrap()[rq::STATE], rq::RELEASED, "the prover's Opens were lost: {r:?}");
-    let from = w.v.asked.lock().unwrap().len();
+    let from = w.v.asked.held().len();
     let (sc, seat_key) = (ctx(w, "seats"), key(w, "seats"));
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
     let log: pqtlsn_cli::daemon::Log = {
@@ -1607,12 +1607,12 @@ fn the_seat_opens_a_release_its_prover_left_unopened_and_is_paid() {
     assert_eq!(w.v.data(&req).unwrap()[rq::STATE], rq::RELEASED, "over its budget the seat sends nothing");
     // Nothing of this request landed. The round does settle the seat's other concluded requests,
     // which the other tests of this binary leave it, so the count is this request's alone.
-    let touching = w.v.asked.lock().unwrap()[from..].iter().filter(|t| t.ixs.iter().any(|i| i.accounts.iter().any(|m| m.address == req))).count();
+    let touching = w.v.asked.held()[from..].iter().filter(|t| t.ixs.iter().any(|i| i.accounts.iter().any(|m| m.address == req))).count();
     assert_eq!(touching, 0, "nothing of it landed");
     let seen = settle_round(&sc, &a, &seat_key, pqtlsn_sol_client::finish::SEAT_OPEN_LAMPORTS, &seen, &log);
     let d = w.v.data(&req).unwrap();
     assert_eq!(d[rq::STATE], rq::FULFILLED, "{:?}", lines.lock().unwrap());
-    let seat_opens = w.v.asked.lock().unwrap()[from..]
+    let seat_opens = w.v.asked.held()[from..]
         .iter()
         .filter(|t| {
             t.ixs.iter().any(|i| {
@@ -1828,9 +1828,9 @@ fn the_probe_refuses_a_batch_the_server_does_not_keep_alive() {
     let closed = answer::probe_list(&batch_question(w.kept_one, vec![], 4).requests, &roots, true).unwrap_err();
     assert!(closed.contains("answered 1 of the 4"), "{closed}");
     let a = w.seats["a"];
-    let n = w.v.landed.lock().unwrap().len();
+    let n = w.v.landed.held().len();
     assert!(answer::create(&ctx(w, "probe"), &batch_question(w.kept_one, vec![a], 4), &Out::new(true)).is_err());
-    assert_eq!(w.v.landed.lock().unwrap().len(), n, "nothing sent");
+    assert_eq!(w.v.landed.held().len(), n, "nothing sent");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2345,7 +2345,7 @@ fn escrow(w: &World) -> pqtlsn_sol_client::escrow::EscrowIx {
 
 /// The chain's clock at Unix second `t`, its slot as it is.
 fn clock_at(w: &World, t: u64) {
-    let mut svm = w.v.svm.lock().unwrap();
+    let mut svm = w.v.svm.held();
     let mut c: solana_clock::Clock = svm.get_sysvar();
     c.unix_timestamp = t as i64;
     svm.set_sysvar(&c);

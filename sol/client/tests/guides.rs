@@ -151,6 +151,8 @@ fn the_design_s_stock_floor_table_is_the_stock_floors() {
         assert_eq!(records, [chacha.per_response_record, aes.per_response_record]);
         assert_eq!((units(kib), units(kib)), (chacha.per_response_kb, aes.per_response_kb));
     }
+    let max_bond = pqtlsn_sol_client::out::dregg(pqtlsn_sol_client::profile::default_max_bond());
+    assert!(text.contains(&format!("costlier), {max_bond} DREGG")), "§10 quotes the default max_bond, {max_bond} DREGG");
 }
 
 /// The keeper guides quote the default bounty and the account sizes the code computes, and none

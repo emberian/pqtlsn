@@ -5,14 +5,16 @@
 //! [`map`] asks for one port (the WebTransport endpoint's UDP port, or a wss listener's TCP port)
 //! and returns a [`Lease`]: the public address and port that go in the registration (or the wss
 //! URL), renewed by a thread of its own at half its lifetime and removed when the lease is dropped.
-//! A process that holds a lease and is ended by SIGINT, SIGTERM or SIGHUP removes its mappings
-//! first (each by the same request that made it: PCP's with its own nonce), waiting at most
-//! [`SIGNAL_CLEANUP`] for the router, then dies of the signal; a second signal ends it at once.
+//! A process that holds a lease and is ended by SIGINT, SIGTERM or SIGHUP (on Windows: Ctrl-C,
+//! Ctrl-Break, its console closing, or shutdown) removes its mappings first (each by the same
+//! request that made it: PCP's with its own nonce), waiting at most [`SIGNAL_CLEANUP`] for the
+//! router, then dies of the signal (the event's default handler); a second one ends it at once.
 //! A mapping whose public side is not a public address (the router is itself behind a
 //! carrier-grade or a second NAT) is removed again and refused: a tab could not reach it.
 //!
 //! **Where it asks.** PCP and NAT-PMP are spoken to the default gateway's UDP port 5351
-//! ([`Gateway::discover`]: `/proc/net/route` on Linux, `route -n get default` on macOS). PCP is
+//! ([`Gateway::discover`]: `/proc/net/route` on Linux, `route -n get default` on macOS, the IP
+//! helper's best route to 0.0.0.0 on Windows). PCP is
 //! tried first; a router that answers it in NAT-PMP's format (unsupported version) is asked again
 //! in NAT-PMP. UPnP is found by an SSDP search (multicast to 239.255.255.250:1900); the device
 //! description named by the answer's `LOCATION` is fetched, and the port is mapped by a SOAP
@@ -113,21 +115,44 @@ impl Gateway {
     }
 }
 
-/// The IPv4 default gateway: from `/proc/net/route` on Linux, `route -n get default` on macOS.
+/// The IPv4 default gateway: from `/proc/net/route` on Linux, `route -n get default` on macOS,
+/// `GetBestRoute` to 0.0.0.0 (the default route, when its next hop is a router) on Windows.
 #[must_use]
 pub fn default_gateway() -> Option<Ipv4Addr> {
-    if let Ok(t) = std::fs::read_to_string("/proc/net/route") {
-        return gateway_from_proc_route(&t);
+    #[cfg(windows)]
+    return windows_default_gateway();
+    #[cfg(not(windows))]
+    {
+        if let Ok(t) = std::fs::read_to_string("/proc/net/route") {
+            return gateway_from_proc_route(&t);
+        }
+        if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("/sbin/route").args(["-n", "get", "default"]).output().ok()?;
+            return gateway_from_route_get(&String::from_utf8_lossy(&out.stdout));
+        }
+        None
     }
-    if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("/sbin/route").args(["-n", "get", "default"]).output().ok()?;
-        return gateway_from_route_get(&String::from_utf8_lossy(&out.stdout));
+}
+
+/// The next hop of the IP helper's best route to 0.0.0.0, when it is a router (Windows).
+#[cfg(windows)]
+fn windows_default_gateway() -> Option<Ipv4Addr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW, MIB_IPROUTE_TYPE_INDIRECT};
+    let mut row = MIB_IPFORWARDROW::default();
+    // SAFETY: an out-pointer to a row of this frame; destination 0.0.0.0, any source.
+    if unsafe { GetBestRoute(0, 0, &mut row) } != 0 {
+        return None;
     }
-    None
+    // SAFETY: both fields of the union are the same 32-bit route type.
+    let indirect = unsafe { row.Anonymous1.dwForwardType } == MIB_IPROUTE_TYPE_INDIRECT as u32;
+    // The next hop is an IPv4 address in network order, as it lies in memory.
+    let hop = Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
+    (indirect && !hop.is_unspecified()).then_some(hop)
 }
 
 /// The gateway of the first default route (destination 0, flags with `RTF_GATEWAY`) in the text of
 /// `/proc/net/route`, whose addresses are hex of the address bytes read as a little-endian word.
+#[cfg_attr(windows, allow(dead_code))]
 fn gateway_from_proc_route(t: &str) -> Option<Ipv4Addr> {
     t.lines().skip(1).find_map(|l| {
         let f: Vec<&str> = l.split_whitespace().collect();
@@ -141,6 +166,7 @@ fn gateway_from_proc_route(t: &str) -> Option<Ipv4Addr> {
 }
 
 /// The `gateway:` line of `route -n get default` (macOS).
+#[cfg_attr(windows, allow(dead_code))]
 fn gateway_from_route_get(t: &str) -> Option<Ipv4Addr> {
     t.lines().find_map(|l| l.trim().strip_prefix("gateway:")).and_then(|g| g.trim().parse().ok())
 }
@@ -294,9 +320,11 @@ fn lease(method: Method, way: Way, protocol: Protocol, internal: u16, g: Granted
     Lease { method, protocol, internal, state, thread, live }
 }
 
-/// The mappings this process holds, removed when SIGINT, SIGTERM or SIGHUP ends it: a prover that
-/// opted in to mapping and is stopped by Ctrl-C (or by its service manager) would otherwise leave
-/// the router forwarding to it for the rest of the lease ([`LIFETIME`], two hours).
+/// The mappings this process holds, removed when SIGINT, SIGTERM or SIGHUP ends it (on Windows the
+/// console's Ctrl-C, Ctrl-Break, close and shutdown events): a prover that opted in to mapping and is
+/// stopped by Ctrl-C (or by its service manager) would otherwise leave the router forwarding to it
+/// for the rest of the lease ([`LIFETIME`], two hours). What cannot be caught (SIGKILL,
+/// `taskkill /F`) leaves the mapping to expire.
 ///
 /// The signals are taken by a thread of its own ([`watch`], started by the first [`map`]): it asks
 /// the router to remove every live mapping, each on a thread of its own and by the request that
@@ -304,6 +332,12 @@ fn lease(method: Method, way: Way, protocol: Protocol, internal: u16, g: Granted
 /// signal's default action (so its parent sees it die of that signal, as before). A second signal
 /// meanwhile runs the default action at once. A signal this process inherited as ignored (`nohup`,
 /// a shell's background job) stays ignored.
+///
+/// On Windows the system runs a console control handler on a thread of its own for each event; the
+/// first removes the mappings the same way and passes the event on to the default handler, which
+/// ends the process; one meanwhile is passed on at once. A process started with Ctrl-C disabled
+/// gets no Ctrl-C event, as a Unix one that inherited SIGINT ignored. Logoff is left alone: only a
+/// service is sent it, and a service outlives a user's logoff.
 mod on_signal {
     use super::{remove, Protocol, State, Way, SIGNAL_CLEANUP};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -337,7 +371,7 @@ mod on_signal {
 
     /// Ask the router to remove every live mapping, each on a thread of its own, and wait at most
     /// [`SIGNAL_CLEANUP`]: how many it confirmed removed, of how many.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     fn remove_all() -> (usize, usize) {
         let all: Vec<(Way, Protocol, u16, u16)> = live()
             .iter()
@@ -370,9 +404,53 @@ mod on_signal {
         WATCHING.get_or_init(|| start().map_err(|e| e.to_string())).clone().map_err(std::io::Error::other)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     pub(super) fn watch() -> std::io::Result<()> {
-        Ok(())
+        static WATCHING: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        WATCHING
+            .get_or_init(|| {
+                // SAFETY: `on_console_event` is a 'static function of the handler's signature.
+                if unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_event), 1) } == 0 {
+                    Err(std::io::Error::last_os_error().to_string())
+                } else {
+                    Ok(())
+                }
+            })
+            .clone()
+            .map_err(std::io::Error::other)
+    }
+
+    /// The console control handler (module documentation). FALSE passes the event on to the next
+    /// handler, the default one, which ends the process.
+    #[cfg(windows)]
+    unsafe extern "system" fn on_console_event(event: u32) -> windows_sys::core::BOOL {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT};
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        let name = match event {
+            CTRL_C_EVENT => "Ctrl-C",
+            CTRL_BREAK_EVENT => "Ctrl-Break",
+            CTRL_CLOSE_EVENT => "the console closing",
+            CTRL_SHUTDOWN_EVENT => "shutdown",
+            _ => return 0,
+        };
+        if TAKEN.swap(true, Ordering::AcqRel) {
+            return 0;
+        }
+        let (removed, n) = remove_all();
+        if n > 0 {
+            // Not eprintln!: a panic here, across the system's call, would abort the process.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("{name}: the router removed {removed} of this host's {n} port mappings; exiting\n"),
+            );
+        }
+        0
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(super) fn watch() -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no way to remove a mapping when this process is stopped on this platform"))
     }
 
     #[cfg(unix)]

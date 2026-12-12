@@ -48,7 +48,7 @@ libc = "0.2"
 # Windows: the console's Ctrl-C, Ctrl-Break, close and shutdown events in place of the signals
 # (src/portmap.rs), and the default gateway from the IP helper's route table.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_NetworkManagement_IpHelper"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
 # tests/session.rs runs a whole notarized session over each transport against the offline test

@@ -653,7 +653,15 @@ impl Sentry {
 
     /// `names` cut into the batches [`Self::batch_size`] makes, in order, for a seat admitting
     /// `budget` bytes, at most `most` readings each, each within `bond` for a pool request.
-    pub fn batches(&self, ctx: &Ctx, names: &[(String, String)], budget: usize, most: usize, bond: Option<&PoolBond>, out: &Out) -> Res<Vec<Range<usize>>> {
+    pub fn batches(
+        &self,
+        ctx: &Ctx,
+        names: &[(String, String)],
+        budget: usize,
+        most: usize,
+        bond: Option<&PoolBond>,
+        out: &Out,
+    ) -> Res<Vec<Range<usize>>> {
         let mut at = 0;
         let mut out_batches = Vec::new();
         while at < names.len() {
@@ -850,12 +858,12 @@ impl PoolBond {
     /// keeper asks them: the template list it carries, the probe's check, the limits it declares
     /// for that many and the probe's suite ([`answer::asked`], as `answer::create` prices it), its
     /// seat fee the one the client offers, and that fee's builders' share
-    /// (`rq::bond_of_seat_fee`).
+    /// ([`answer::pool_bond`]).
     pub fn bond(&self, p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request]) -> Res<u64> {
         let (encoded, _, _) = pqtlsn_cli::notarize::Request::templates(requests)?;
         let n = u8::try_from(requests.len()).map_err(|_| "more requests than a request lists")?;
         let asked = answer::asked(encoded.len(), p.check(), n, p.limits_for(requests.len()), p.suite);
-        Ok(rq::bond_of_seat_fee(answer::default_fees(&self.seat_floors, true, asked).0.total))
+        Ok(answer::pool_bond(answer::default_fees(&self.seat_floors, true, asked).0.total))
     }
 
     /// The terms a batch of a keeper proved by `who` asks of `seats` stays within: none when it

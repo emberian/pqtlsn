@@ -58,6 +58,10 @@ pub enum MpcError {
     /// A Solana RPC refused a transaction, or reported it failed: what was being sent, and the
     /// RPC's own words for why.
     Rpc { what: &'static str, refusal: Box<RpcRefusal> },
+    /// The server closed the connection before the first request was written, `waited` after the
+    /// client `Finished`: its wait for a first request is shorter than the session's request
+    /// stage. Nothing was committed; another session may serve the request.
+    ClosedBeforeRequest { waited: std::time::Duration },
 }
 
 /// A Solana RPC's refusal of a transaction, as the RPC gave it: a JSON-RPC error answering a send
@@ -156,6 +160,11 @@ impl core::fmt::Display for MpcError {
             Self::Io { what, error, .. } => write!(f, "{what}: {error}"),
             Self::Signer(m) => write!(f, "the signer refused: {m}"),
             Self::Rpc { what, refusal } => write!(f, "{what}: {refusal}"),
+            Self::ClosedBeforeRequest { waited } => write!(
+                f,
+                "the server closed the connection {:.1} s after the handshake, before the request was written: its wait for a first request is shorter than this session's request stage; nothing was committed",
+                waited.as_secs_f64()
+            ),
         }
     }
 }

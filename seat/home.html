@@ -7,12 +7,14 @@
 <meta name="referrer" content="no-referrer">
 <title>pqtlsn</title>
 <style>
-  body { font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em auto; padding: 0 1em; max-width: 44em; }
+  :root { color-scheme: light dark; --fg: #1b1b1b; --dim: #666; --bg: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --bg: #121212; } a { color: #8ab4f8; } }
+  body { font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em auto; padding: 0 1em; max-width: 44em; background: var(--bg); color: var(--fg); }
   h1 { font-size: 1.3em; margin-bottom: .2em; }
   h2 { font-size: 1.1em; margin-top: 2em; }
   li { margin: .3em 0; }
   .hash { word-break: break-all; }
-  .dim { color: #666; font-size: .9em; margin-top: 2em; }
+  .dim { color: var(--dim); font-size: .9em; margin-top: 2em; }
 </style>
 </head>
 <body>

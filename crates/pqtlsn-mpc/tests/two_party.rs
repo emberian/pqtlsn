@@ -7,7 +7,7 @@ use common::server::{ServerFault, RESPONSE};
 use common::{run_against_test_server, serial, test_pki};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::quorum::verify_release;
-use pqtlsn_mpc::session::{Config, Mode, Session};
+use pqtlsn_mpc::session::{Config, HandshakeEngine, Mode, Session};
 
 pub const REQUEST: &[u8] =
     b"GET /v1/models HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer sk-live-0123456789abcdefghijklmnop\r\nConnection: close\r\n\r\n";
@@ -322,7 +322,6 @@ fn a_request_outside_the_bound_list_is_refused() {
 /// list it was not handed whole cannot be continued past its end.
 #[test]
 fn the_clear_engine_sends_a_list_as_a_session_does() {
-    use pqtlsn_mpc::session::HandshakeEngine;
     let (pki, policy) = test_pki();
     let mut e = pqtlsn_mpc::ClearEngine::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy);
     let timing = pqtlsn_mpc::Timing { request_gap: std::time::Duration::from_millis(50), ..Default::default() };
@@ -352,6 +351,120 @@ fn a_server_that_closes_after_two_of_four_ends_the_read_cleanly() {
     assert_eq!((n.request_records.len(), seen.answered), (4, 2));
     assert!(n.response_close_notify);
     assert_eq!(completeness_each(&n.response_plaintext, &["GET"; 4]).unwrap(), [Completeness::Complete; 2]);
+}
+
+/// The clear engine with a request stage that takes `delay`: a session whose online work is
+/// slow (a loaded seat, a chain read inside the stage), against a server's wait for the request.
+struct SlowRequest {
+    inner: pqtlsn_mpc::ClearEngine,
+    delay: std::time::Duration,
+}
+
+impl HandshakeEngine for SlowRequest {
+    fn group(&self) -> NamedGroup {
+        self.inner.group()
+    }
+    fn suite(&self) -> CipherSuite {
+        self.inner.suite()
+    }
+    fn client_key_share(&mut self) -> pqtlsn_mpc::Result<Vec<u8>> {
+        self.inner.client_key_share()
+    }
+    fn handshake(&mut self, client_hello: &[u8], server_hello: &[u8]) -> pqtlsn_mpc::Result<pqtlsn_mpc::session::HandshakeSecrets> {
+        self.inner.handshake(client_hello, server_hello)
+    }
+    fn server_flight(&mut self, records: &[Vec<u8>]) -> pqtlsn_mpc::Result<pqtlsn_mpc::session::FlightOutcome> {
+        self.inner.server_flight(records)
+    }
+    fn application_keys(&mut self) -> pqtlsn_mpc::Result<[u8; 32]> {
+        self.inner.application_keys()
+    }
+    fn encrypt_request(&mut self, requests: &[pqtlsn_tls::request::Request]) -> pqtlsn_mpc::Result<Vec<Vec<u8>>> {
+        std::thread::sleep(self.delay);
+        self.inner.encrypt_request(requests)
+    }
+    fn next_request(&mut self) -> pqtlsn_mpc::Result<Vec<u8>> {
+        self.inner.next_request()
+    }
+    fn client_update_secret(&self) -> Option<Vec<u8>> {
+        self.inner.client_update_secret()
+    }
+    fn prepare_request(&mut self, server_name: &str, requests: &[pqtlsn_tls::request::Request]) -> pqtlsn_mpc::Result<()> {
+        self.inner.prepare_request(server_name, requests)
+    }
+    fn request_commitment(&self) -> [u8; 32] {
+        self.inner.request_commitment()
+    }
+    fn request_template(&self) -> [u8; 32] {
+        self.inner.request_template()
+    }
+    fn context(&self) -> [u8; 32] {
+        self.inner.context()
+    }
+    fn release_order(&self) -> pqtlsn_wire::table::Release {
+        self.inner.release_order()
+    }
+    fn response_check(&self) -> pqtlsn_wire::table::Check {
+        self.inner.response_check()
+    }
+    fn pad_commitment(&self) -> Option<[u8; 32]> {
+        self.inner.pad_commitment()
+    }
+    fn masked_commitment(&self) -> Option<[u8; 32]> {
+        self.inner.masked_commitment()
+    }
+    fn seat_keys(&self) -> [u8; 32] {
+        self.inner.seat_keys()
+    }
+    fn response(&mut self, records: &[Vec<u8>]) -> pqtlsn_mpc::Result<[u8; 32]> {
+        self.inner.response(records)
+    }
+    fn max_response_len(&self) -> usize {
+        self.inner.max_response_len()
+    }
+    fn response_limit(&self) -> (u32, u32) {
+        self.inner.response_limit()
+    }
+    fn commit_and_release(&mut self, statement: &pqtlsn_mpc::Statement) -> pqtlsn_mpc::Result<pqtlsn_mpc::quorum::Release> {
+        self.inner.commit_and_release(statement)
+    }
+}
+
+/// A session of `requests` whose request stage takes `delay`, against a server that waits `wait`
+/// for the request after its ticket ([`common::server::Shape::Idle`]).
+fn idle_server_session(
+    delay: std::time::Duration,
+    wait: std::time::Duration,
+    requests: &[pqtlsn_tls::request::Request],
+) -> (pqtlsn_mpc::Result<pqtlsn_mpc::Notarized>, common::server::Seen) {
+    let (pki, policy) = test_pki();
+    let mut e = SlowRequest { inner: pqtlsn_mpc::ClearEngine::new(NamedGroup::MlKem768, CipherSuite::ChaCha20Poly1305Sha256, policy), delay };
+    common::run_shaped(&mut e, pki, ServerFault::None, common::server::Shape::Idle(wait), requests)
+}
+
+/// Devnet run 11 (request CEeWsbnA): a request stage longer than the server's wait for a first
+/// request met a closed connection, and the session committed the server's ticket and its
+/// `close_notify`, which the program concluded NO_ANSWER (truncated). The driver now reads what
+/// arrived before it writes the request: the server's close ends the session with
+/// `ClosedBeforeRequest`, nothing committed, the server never sent a request, for one request and
+/// for a list alike. The control: the same slow stage against a server that waits longer is
+/// answered.
+#[test]
+fn a_server_closed_before_the_request_is_written_ends_the_session_uncommitted() {
+    use std::time::Duration;
+    let slow = Duration::from_millis(600);
+    for list in [vec![pqtlsn_tls::request::Request::new(REQUEST, &[bearer_range()])], common::gets(3)] {
+        let (r, seen) = idle_server_session(slow, Duration::from_millis(100), &list);
+        match r {
+            Err(pqtlsn_mpc::MpcError::ClosedBeforeRequest { waited }) => assert!(waited >= slow, "{waited:?}"),
+            other => panic!("a session that met a closed connection: {:?}", other.map(|n| n.response_records.len())),
+        }
+        assert!(seen.request.is_empty(), "no request reached the server");
+        assert_eq!(seen.answered, 0);
+    }
+    let (r, seen) = idle_server_session(slow, Duration::from_secs(5), &[pqtlsn_tls::request::Request::new(REQUEST, &[bearer_range()])]);
+    let n = r.expect("a request in time is answered");
+    assert_eq!((seen.answered, n.response_plaintext.as_slice()), (1, RESPONSE));
 }
 
 /// One checked deferred session (`tags+close`) against the stand-in answering in `shape`: the

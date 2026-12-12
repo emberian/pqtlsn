@@ -780,7 +780,7 @@ const fn default_direct_wait_s() -> u64 {
 /// (`--prover-max-bond`, `cli::sentry::BatchSizing`).
 #[must_use]
 pub const fn default_max_bond() -> u64 {
-    rq::bond_of_seat_fee(Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, ..Asked::plain(true) }).total)
+    crate::answer::pool_bond(Floors::SEAT.floor(Asked { template_len: rq::MAX_TEMPLATE, ..Asked::plain(true) }).total)
 }
 
 fn default_poll_s() -> u64 {
@@ -862,21 +862,24 @@ pub struct Profiles {
     pub profiles: BTreeMap<String, Profile>,
 }
 
-/// `$PQTLSN_SOL_HOME`, else `~/.config/pqtlsn-sol`.
+/// `$PQTLSN_SOL_HOME`, else `~/.config/pqtlsn-sol`, `~` being the user's home directory
+/// (`std::env::home_dir`: `$HOME` on Unix, the user's profile directory on Windows, which sets no
+/// `HOME`).
 #[must_use]
 pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("PQTLSN_SOL_HOME") {
         return PathBuf::from(h);
     }
-    let user = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let user = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
     user.join(".config").join("pqtlsn-sol")
 }
 
-/// `~/x` and `$PQTLSN_SOL_HOME`-relative paths made absolute.
+/// `~/x` (and on Windows `~\x`) made absolute under the user's home directory.
 #[must_use]
 pub fn expand(p: &Path) -> PathBuf {
-    match p.to_str().and_then(|s| s.strip_prefix("~/")) {
-        Some(rest) => std::env::var_os("HOME").map_or_else(|| p.to_path_buf(), |h| PathBuf::from(h).join(rest)),
+    let rest = p.to_str().and_then(|s| s.strip_prefix("~/").or_else(|| if cfg!(windows) { s.strip_prefix("~\\") } else { None }));
+    match rest {
+        Some(rest) => std::env::home_dir().map_or_else(|| p.to_path_buf(), |h| h.join(rest)),
         None => p.to_path_buf(),
     }
 }

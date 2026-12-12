@@ -105,7 +105,7 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     };
     let deferred = |seed: [u8; 32]| -> Option<Arc<dyn pqtlsn_mpc::release::DeferredProver>> {
         let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana(&seed) });
-        Some(Arc::new(ChainProver { view: chain.clone(), committer, submitter: seed, request: ACCT, seat: SEAT }))
+        Some(Arc::new(ChainProver::new(chain.clone(), committer, seed, ACCT, SEAT)))
     };
     let prepared = Prepared::new(2, 2, Duration::from_secs(300));
     let held = prepared.held.clone();
@@ -294,7 +294,7 @@ fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
     };
     let committer = Arc::new(FakeCommitter { chain: chain.clone(), submitter: solana(&SUBMITTER_SEED) });
     let prover: Arc<dyn pqtlsn_mpc::release::DeferredProver> =
-        Arc::new(ChainProver { view: chain.clone(), committer, submitter: SUBMITTER_SEED, request: ACCT, seat: SEAT });
+        Arc::new(ChainProver::new(chain.clone(), committer, SUBMITTER_SEED, ACCT, SEAT));
     let notary_policy = policy.clone();
     let notary = Arc::new(NotaryConfig {
         policy: Box::new(move |name| (name == common::HOST).then(|| notary_policy.clone())),

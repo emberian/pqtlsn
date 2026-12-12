@@ -334,7 +334,8 @@ mod imp {
         let user = User::current()?;
         // SAFETY: a valid SID.
         let sid_len = unsafe { GetLengthSid(user.sid()) } as usize;
-        let size = (std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + sid_len).next_multiple_of(4);
+        let size =
+            (std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + sid_len).next_multiple_of(4);
         let mut buf = vec![0u64; size.div_ceil(8)];
         let acl = buf.as_mut_ptr().cast::<ACL>();
         // SAFETY: `buf` holds at least `size` bytes, aligned for an ACL.

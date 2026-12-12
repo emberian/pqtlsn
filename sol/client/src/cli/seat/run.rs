@@ -7,7 +7,7 @@ use crate::ctx::{Ctx, Global};
 use crate::image;
 use crate::out::{b58, Out};
 use crate::profile::{self, Res};
-use crate::seat_host::{keys_dir, prover_accounts, release_journal, Keys, Log, TxReleaser, Work, LINK_SEED, SIGNER_JOURNAL};
+use crate::seat_host::{keys_dir, prover_accounts, release_journal, Keys, Log, TxReleaser, Work};
 use pqtlsn_cli::daemon::{self, Hooks};
 use pqtlsn_crypto::hex;
 use pqtlsn_mpc::release::{Admission, DeferredSeat, SeatHold, Verdict};
@@ -323,10 +323,10 @@ pub fn signer(g: &Global, a: SignerArgs, out: &mut Out) -> Res<()> {
     let view = ctx.chain.clone() as Arc<dyn ChainView>;
     let extension = Arc::new(pqtlsn_sol_seat::signer::JortsExtension::new(release, view));
     let servers = s.serve.as_ref().and_then(|c| c.servers.clone()).unwrap_or_default();
-    let journal = dir.join(SIGNER_JOURNAL);
+    let journal = dir.join(crate::seat_host::SIGNER_JOURNAL);
     let args = pqtlsn_cli::signer::SignerArgs {
         socket: &a.socket,
-        seed_file: &dir.join(LINK_SEED),
+        seed_file: &dir.join(crate::seat_host::LINK_SEED),
         journal: Some(&journal),
         servers,
         allow_uids: &a.allow_uids,

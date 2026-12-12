@@ -883,9 +883,17 @@ pub fn look_at(d: &DaemonWatch) -> DaemonSeen {
     seen
 }
 
-/// The command line of process `pid` (`None`: no such process). Read, never signalled.
+/// The command line of process `pid` (`None`: no such process). Read, never signalled: from
+/// `/proc` on Linux, `ps` on macOS, and on Windows (which has neither) the process's
+/// `Win32_Process` CIM instance, by PowerShell.
 #[must_use]
 pub fn command_line(pid: u32) -> Option<String> {
+    if cfg!(windows) {
+        let query = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
+        let o = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &query]).output().ok()?;
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        return (o.status.success() && !s.is_empty()).then_some(s);
+    }
     if let Ok(b) = std::fs::read(format!("/proc/{pid}/cmdline")) {
         return Some(String::from_utf8_lossy(&b).replace('\0', " ").trim().to_string());
     }

@@ -92,6 +92,11 @@ fn build_line(base: &[u8; 32]) -> String {
 }
 
 pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
+    if !cfg!(unix) {
+        // It runs solana-test-validator, which Agave builds for Linux and macOS only, and stops what
+        // it started by signal, telling its processes by their command lines.
+        return Err("`pqtlsn-sol local` runs solana-test-validator, which runs on Linux and macOS only (on Windows, run it under WSL)".into());
+    }
     match c {
         Cmd::Up(a) => up(g, &a, out),
         Cmd::Down => down(g, out),
@@ -184,6 +189,7 @@ fn ours(pid_file: &Path) -> Option<rustix::process::Pid> {
     let ps = std::process::Command::new("ps").args(["-ww", "-o", "command=", "-p", &n.to_string()]).output().ok()?;
     String::from_utf8_lossy(&ps.stdout).contains(mark).then_some(pid)
 }
+/// Never reached: [`run`] refuses `local` off Unix.
 #[cfg(not(unix))]
 fn ours(_: &Path) -> Option<u32> {
     None
@@ -411,12 +417,14 @@ fn down(g: &Global, out: &mut Out) -> Res<()> {
         .collect();
     // The seats before the validator they read.
     pids.sort_by_key(|f| f.file_name().is_some_and(|n| n == "validator.pid"));
-    let mut stopped = Vec::new();
+    // Off Unix nothing is ever stopped here: `run` refuses `local` there.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut stopped: Vec<String> = Vec::new();
     for f in pids {
-        let what = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
         // A PID file whose process ended, or whose PID now names another process, is only removed.
         #[cfg(unix)]
         if let Some(pid) = ours(&f) {
+            let what = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
             rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(|e| format!("{what} ({}): {e}", f.display()))?;
             let t = Instant::now();
             while ours(&f).is_some() && t.elapsed() < Duration::from_secs(20) {
