@@ -885,6 +885,8 @@ mod tests {
         d[..8].copy_from_slice(&rq::MAGIC);
         d[rq::STATE] = rq::OPEN;
         d[rq::MODE] = rq::MODE_POOL;
+        // A pool request is authenticated-only (policy::Rule::PoolAnyEngine).
+        d[rq::ENGINES] = rq::ENGINES_AUTHENTICATED_ONLY;
         d[rq::N_SEATS] = 1;
         d[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].copy_from_slice(&1000u64.to_le_bytes());
         d[rq::PROVER_FEE..rq::PROVER_FEE + 8].copy_from_slice(&100u64.to_le_bytes());

@@ -195,7 +195,11 @@ pub const FEEDS: &[(u32, &str, &str)] = &[
     (12, "LEAF_USED", "the source key's leaf has signed before"),
     (13, "SIGNATURE", "the source's signature does not verify"),
     (14, "KEY", "a key topic's Latest does not carry the root, or the Latests disagree"),
-    (15, "GENESIS", "the seats behind the signed value's Latests declared different clusters (genesis hashes)"),
+    (15, "GENESIS", "the seats behind the signed value's Latests declared different clusters (genesis hashes), or one is no live seat"),
+    (16, "MEASUREMENT", "an attested seat whose measurement the lists do not name"),
+    (17, "FLOOR", "an attested seat of a listed measurement, appraised below the floors"),
+    (18, "PROVER", "the reading's prover (its request's submitter) is not one the lists name"),
+    (19, "FULL", "the tally has counted as many seats as its terms allow"),
     (FEEDS_NOT_READING, "NOT_READING", "the request is not a reading of the topic (docs/FEEDS.md)"),
 ];
 const FEEDS_NOT_READING: u32 = 100;

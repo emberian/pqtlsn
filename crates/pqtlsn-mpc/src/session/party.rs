@@ -233,7 +233,10 @@ impl SessionParty {
             usize::MAX
         } else {
             let (n, me) = (self.party.n(), self.party.me());
+            // The material goes; the count of what this session made stays its own.
+            let (abits, triples) = (self.party.pre.made_abits, self.party.pre.made_triples);
             self.party.pre = crate::abit::Pre::new(n, me, &mut self.party.prg);
+            (self.party.pre.made_abits, self.party.pre.made_triples) = (abits, triples);
             self.party.wires = crate::garble::Wires::new(n, me);
             self.ahead = Ahead::default();
             self.key = None;

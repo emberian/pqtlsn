@@ -1336,11 +1336,12 @@ mod tests {
         assert_eq!(valid_until_of(&d[..at::LEN - 1]), None, "not an attestation account");
         d[0] ^= 1;
         assert_eq!(valid_until_of(&d), None, "another magic");
-        // An hour for the session, then the commit window: 782 slots at 600 ms, 469.2 s.
+        // An hour for the session, then the longest commit window and the finalized lag: 888 + 32
+        // slots at 600 ms, 552 s.
         let margin = lapse_margin();
-        assert_eq!(margin, Duration::from_millis(4_069_200));
-        assert!(counts_through(1_000_000, 1_000_000 - 4_070, margin));
-        assert!(!counts_through(1_000_000, 1_000_000 - 4_069, margin), "inside the margin");
+        assert_eq!(margin, Duration::from_millis(4_152_000));
+        assert!(counts_through(1_000_000, 1_000_000 - 4_153, margin));
+        assert!(!counts_through(1_000_000, 1_000_000 - 4_152, margin), "inside the margin");
         assert!(!counts_through(0, 1_765_000_000, margin), "before the first registration is seen");
     }
 
