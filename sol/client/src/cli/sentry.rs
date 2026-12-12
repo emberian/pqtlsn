@@ -513,7 +513,7 @@ impl Sentry {
             ));
         }
         let requests = self.version_requests(names)?;
-        let digests = names.iter().map(|(k, v)| self.template(k, v)).collect::<Res<Vec<_>>>()?;
+        let digests = list_templates(self.name(), names)?;
         let queries = reg::queries(reg::SOURCE_CRATES_IO).ok_or("a sentry of an unknown source")?;
         let template = pqtlsn_tls::request::requests_digest(&digests);
         Ok((self.asked(ctx, requests, queries.concat(), seats, who, template, out)?, digests))
@@ -593,11 +593,7 @@ impl Sentry {
 
     /// The crates.io requests that read `names` ((crate, version)), one each, in order.
     fn version_requests(&self, names: &[(String, String)]) -> Res<Vec<pqtlsn_cli::notarize::Request>> {
-        let name = String::from_utf8_lossy(self.name()).into_owned();
-        Ok(names
-            .iter()
-            .map(|(krate, version)| pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{krate}/{version}")))
-            .collect::<Result<Vec<_>, _>>()?)
+        version_requests(&String::from_utf8_lossy(self.name()), names)
     }
 
     /// The registry's probe a keeper's readings go by ([`answer::keeper_probe`], made with the
@@ -669,6 +665,29 @@ impl Sentry {
     fn print(&self, out: &mut Out) {
         print_sentry(&self.at, &self.view(), out);
     }
+}
+
+/// The crates.io requests at `host` that read `names` ((crate, version)), one each, in order.
+pub fn version_requests(host: &str, names: &[(String, String)]) -> Res<Vec<pqtlsn_cli::notarize::Request>> {
+    Ok(names
+        .iter()
+        .map(|(krate, version)| pqtlsn_cli::notarize::Request::get(&format!("https://{host}/api/v1/crates/{krate}/{version}")))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The template digests of one session's crates.io readings of `names` at `host`, in order, each
+/// for its place in the list ([`reg::template_digest_at`]: every one before the last without
+/// `Connection: close`, as the session sends them): what the request's list digest is made of and
+/// what `Record`, `Fill` and `Flag` name a response by.
+pub fn list_templates(host: &[u8], names: &[(String, String)]) -> Res<Vec<[u8; 32]>> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, (k, v))| {
+            reg::template_digest_at(&pqtlsn_crypto::keccak::Keccak256, reg::SOURCE_CRATES_IO, host, k.as_bytes(), v.as_bytes(), i + 1 == names.len())
+                .ok_or_else(|| format!("{k} {v}: not a crate name and version the sentry reads"))
+        })
+        .collect()
 }
 
 /// The template digest of an OSV batch reading of `names` at `host`, as the lockfile program
@@ -766,6 +785,34 @@ pub fn batch_size(p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request],
         }
     }
     Ok(None)
+}
+
+/// The probe a keeper's crates.io readings are sized by where none of its own says otherwise: two
+/// version documents of three records, [`VERSION_RESPONSE`] bytes each, ending with `close_notify`.
+#[must_use]
+pub fn version_probe_default() -> answer::Probe {
+    answer::Probe {
+        suite: pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256,
+        spki: [0; 32],
+        close_notify: true,
+        requests: 2,
+        responses: 2,
+        records: 6,
+        bytes: 2 * VERSION_RESPONSE,
+    }
+}
+
+/// The smallest batch a keeper asks of a stock seat: [`batch_size`] at
+/// [`pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB`] for readings of the longest crate name and
+/// version a sentry takes, under [`version_probe_default`]; 12. What a default bounty is priced at
+/// (`lockfile::default_bounty`): a keeper's outlay per reading is its batch's escrow over its
+/// readings, the most at the smallest batch.
+#[must_use]
+pub fn stock_batch() -> usize {
+    let url = format!("https://crates.io/api/v1/crates/{}/{}", "a".repeat(A::MAX_CRATE), "1".repeat(A::MAX_VERSION));
+    let requests = vec![pqtlsn_cli::notarize::Request::get(&url).expect("a crates.io URL"); pqtlsn_tls::request::MAX_REQUESTS];
+    let stock = usize::try_from(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB).unwrap_or(usize::MAX) << 20;
+    batch_size(&version_probe_default(), &requests, stock).ok().flatten().expect("a stock seat admits a crates.io reading")
 }
 
 /// `--seat-memory-mib`: the budget a keeper sizes its batches by for a seat whose budget it does not
@@ -1222,18 +1269,91 @@ pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Re
 
 #[cfg(test)]
 mod tests {
-    /// The batch request the keeper sends (the CLI's request of the body) has the template the
-    /// lockfile program rebuilds from the entries: a request the program would refuse is never made.
-    /// A checksum batch holds as many version documents as the largest response limit does, at
-    /// most 32: 21 at the 3,028 bytes measured, so Squads v3's 163 crates.io entries are eight
-    /// sessions (and its advisories one OSV batch), against 164 sessions read one by one.
+    /// A checksum batch holds at most as many version documents as the largest response limit
+    /// does, at most 32: 21 at the 3,028 bytes measured.
     #[test]
-    fn a_checksum_batch_fills_the_largest_buffer() {
+    fn a_checksum_batch_fills_at_most_the_largest_buffer() {
         assert_eq!(super::checksum_batch(super::VERSION_RESPONSE), 21);
         assert_eq!(super::checksum_batch(1), 32);
         assert_eq!(super::checksum_batch(70_000), 1, "a response larger than the buffer is read alone");
-        assert_eq!(163usize.div_ceil(super::checksum_batch(super::VERSION_RESPONSE)) + 1, 9);
         assert_eq!(super::batch_label(&[("a".into(), "1".into()), ("b".into(), "2".into())]), "a 1 and 1 more");
+    }
+
+    /// The first 21 crates.io entries of Squads v3's attestation (`pqtlsn-research/watchtower-cost-2026-12-12`),
+    /// as the keeper reads them, under the probe it defaults to (three records, 3,028 B a document).
+    fn squads_first_21() -> (crate::answer::Probe, Vec<pqtlsn_cli::notarize::Request>) {
+        let names = "ahash@0.7.6 aho-corasick@0.7.18 anchor-attribute-access-control@0.26.0 anchor-attribute-account@0.26.0 \
+            anchor-attribute-constant@0.26.0 anchor-attribute-error@0.26.0 anchor-attribute-event@0.26.0 anchor-attribute-interface@0.26.0 \
+            anchor-attribute-program@0.26.0 anchor-attribute-state@0.26.0 anchor-derive-accounts@0.26.0 anchor-lang@0.26.0 anchor-syn@0.26.0 \
+            anyhow@1.0.60 arrayref@0.3.6 arrayvec@0.7.2 autocfg@1.1.0 base64@0.12.3 base64@0.13.0 bincode@1.3.3 bitflags@1.3.2";
+        let requests = names
+            .split_whitespace()
+            .map(|e| {
+                let (k, v) = e.split_once('@').unwrap();
+                pqtlsn_cli::notarize::Request::get(&format!("https://crates.io/api/v1/crates/{k}/{v}")).unwrap()
+            })
+            .collect();
+        (super::version_probe_default(), requests)
+    }
+
+    /// A keeper's batch is the most readings whose session the seat asked admits, by the seat's own
+    /// rule: 12 at a stock seat's 4,096 MiB (with a 13th it would book past it, and the seat's
+    /// verdict on that session is its "never fits" refusal), 21 at 6,144 MiB, and one at a time for a seat
+    /// that holds only one; none at all below that.
+    #[test]
+    fn a_batch_is_as_many_readings_as_the_seats_budget_admits() {
+        use pqtlsn_mpc::daemon::{beyond_budget, session_memory, RESPONSE_LIMIT_BEYOND_MEMORY};
+        let (p, requests) = squads_first_21();
+        let stock = usize::try_from(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB).unwrap() << 20;
+        let cfg = |n: usize| crate::answer::session_for(&requests[..n], p.limits_for(n), p.check()).unwrap();
+        assert_eq!(super::batch_size(&p, &requests, stock).unwrap(), Some(12));
+        assert_eq!(beyond_budget(&cfg(12), stock), None, "the stock seat admits the batch");
+        // One more is refused for good, for the response limit 13 documents need.
+        assert_eq!(beyond_budget(&cfg(13), stock), Some(RESPONSE_LIMIT_BEYOND_MEMORY), "and refuses one more for good");
+        assert_eq!(super::batch_size(&p, &requests, 6_144 << 20).unwrap(), Some(21));
+        let one = session_memory(&cfg(1));
+        assert_eq!(super::batch_size(&p, &requests, one).unwrap(), Some(1));
+        assert_eq!(super::batch_size(&p, &requests, one - 1).unwrap(), None);
+        assert_eq!(super::stock_batch(), 12, "readings of the longest names a sentry takes: still 12 at a stock seat");
+        // The session the keeper runs is the one the request declares: its count and limits.
+        assert_eq!((cfg(12).requests, cfg(12).max_response_records, cfg(12).max_response_bytes), (12, 38, 54 * 1024));
+    }
+
+    /// A seat's budget as a keeper knows it: assumed, below what it refused as never fitting, and
+    /// only for the seats whose cause names that refusal.
+    #[test]
+    fn a_refusal_as_never_fitting_lowers_that_seats_budget() {
+        use pqtlsn_mpc::daemon::{RESPONSE_LIMIT_BEYOND_MEMORY_WHY, SESSION_BEYOND_MEMORY_WHY};
+        let mut b = super::Budgets::new(super::SeatMemory { seat_memory_mib: 4_096 });
+        let (s1, s2) = ([1u8; 32], [2u8; 32]);
+        let error = format!(
+            "request X: no session committed it: seat {}: refused: {SESSION_BEYOND_MEMORY_WHY}; seat {}: connection refused",
+            crate::out::b58(&s1),
+            crate::out::b58(&s2)
+        );
+        assert_eq!(b.refused(&error, &[s1, s2], 3_000 << 20), vec![s1], "only the seat that refused");
+        assert_eq!(b.refused("seat X: busy", &[s1, s2], 1), Vec::<[u8; 32]>::new(), "busy is not never");
+        let any = format!("refused: {RESPONSE_LIMIT_BEYOND_MEMORY_WHY}");
+        assert_eq!(b.refused(&any, &[s2], 3_500 << 20), vec![s2], "a refusal naming no seat is the seats asked");
+        assert_eq!(b.refused(&error, &[s1], 3_200 << 20), vec![s1]);
+        assert_eq!(b.refused.get(&s1), Some(&(3_000 << 20)), "the least booking refused");
+    }
+
+    /// The devnet red of 2026-12-12 (`lockfile keep` refused every batch before creating its
+    /// request: "has the template d036…, not the 9e05… expected"): the template a keeper expects of
+    /// its batch, and each response's digest it names, are those of the list the session sends (the
+    /// client's own builder, `Request::templates`), for one reading and for several.
+    #[test]
+    fn a_keepers_batch_expects_the_template_of_the_list_its_session_sends() {
+        let names: Vec<(String, String)> =
+            [("cfg-if", "0.1.10"), ("serde", "1.0.215"), ("itoa", "1.0.19")].iter().map(|(c, v)| (c.to_string(), v.to_string())).collect();
+        for n in [1, 3] {
+            let requests = super::version_requests("crates.io", &names[..n]).unwrap();
+            let (_, digests, list) = pqtlsn_cli::notarize::Request::templates(&requests).unwrap();
+            let expected = super::list_templates(b"crates.io", &names[..n]).unwrap();
+            assert_eq!(expected, digests, "each response's digest, {n} readings");
+            assert_eq!(pqtlsn_tls::request::requests_digest(&expected), list, "the list digest, {n} readings");
+        }
     }
 
     #[test]

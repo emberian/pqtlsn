@@ -392,3 +392,96 @@ fn a_padded_over_gets_no_endorsement() {
         assert!(errors.iter().all(|e| e.as_ref() == Some(&refused)), "{engine:?}: {errors:?}");
     }
 }
+
+/// A deferred AES-128-GCM session with the response check (`tags+close`) against the stand-in
+/// server answering under AES-128-GCM in three records (a ticket, the answer, `close_notify`), both
+/// parties in this process with a ledger, party `cheater` deviating as `fault` in stage `stage` of
+/// the check alone (0 the server keys, 1 the key stage, 2 the record stage: one segment): the
+/// session's result, the ledger's entry, the parties' last errors, whether any party signed.
+fn gcm_checked(
+    engine: pqtlsn_mpc::session::Engine,
+    fault: Option<(usize, pqtlsn_mpc::session::CheckFault, usize)>,
+    context: [u8; 32],
+) -> (Result<pqtlsn_mpc::Notarized, MpcError>, pqtlsn_mpc::release::Entry, Vec<Option<MpcError>>, bool) {
+    use pqtlsn_mpc::release::Ledger;
+    use pqtlsn_mpc::session::ResponseCheck;
+    let ledger = Ledger::new(std::time::Duration::from_secs(60));
+    ledger.open(context);
+    let mut c = Config::new(NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, Mode::TwoParty);
+    c.engine = engine;
+    c.release = pqtlsn_wire::table::Release::Deferred;
+    c.context = context;
+    c.response_check = ResponseCheck::TagsAndClose;
+    let (pki, policy) = test_pki();
+    let mut s = Session::unprepared(c, policy).unwrap();
+    s.parties[0].set_deferred_prover(ledger.prover());
+    s.parties[1].set_deferred_seat(ledger.seat());
+    if let Some((cheater, f, stage)) = fault {
+        s.parties[cheater].inject_check_fault(f, stage);
+    }
+    s.prepare().unwrap();
+    let (r, _) = common::run_shaped(
+        &mut s,
+        pki,
+        ServerFault::None,
+        server::Shape::Bytes(server::RESPONSE),
+        &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[])],
+    );
+    let signed = s.parties.iter().any(|p| p.signed_statement().is_some());
+    (r, ledger.entry(&context).unwrap(), s.last_errors.clone(), signed)
+}
+
+/// Deviations inside the stages of the AES-128-GCM response check, each armed for one stage of the
+/// check and no other (`SessionParty::inject_check_fault`), in a deferred session against the
+/// stand-in server under AES-128-GCM. Authenticated engine: a corrupted garbled row (the seat
+/// garbles; in the key stage and in the record stage), a flipped output-mask share, a flipped opened
+/// share, a wrong masked output: the honest party names the cheater by the engine's check
+/// before any verdict opens, nothing is committed, nothing released or signed. Asymmetric engine
+/// (the prover garbles, the seat evaluates): a seat returning a flipped verdict bit is caught by
+/// the prover's equality test of the record stage; a prover sending a stage id for other public
+/// data is refused by the seat at that stage; a prover garbling another function for the record
+/// stage (its first AND gate negated) turns verdicts to fails, the commit rule refuses on both
+/// sides; in each nothing is committed, released or signed. (A garbling that keeps the verdicts
+/// is refused at the proof, before the seat releases: `tests/asymmetric.rs`.) The honest control
+/// commits, releases and signs.
+#[test]
+fn deviations_in_the_gcm_check_stages_are_caught_as_each_engine_promises() {
+    use pqtlsn_mpc::gtp::GtpFault;
+    use pqtlsn_mpc::session::{CheckFault, Engine};
+    let _g = serial();
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        let (r, entry, errors, signed) = gcm_checked(engine, None, [0x81; 32]);
+        r.unwrap_or_else(|e| panic!("{engine:?}: {e:?} {errors:?}"));
+        assert!(entry.commitment.is_some() && entry.release.is_some() && signed, "{engine:?}: the honest control");
+    }
+    let auth = [
+        (1usize, Fault::GarbledRow, 1usize, Check::Garbling),
+        (1, Fault::GarbledRow, 2, Check::Garbling),
+        (1, Fault::OutputMask, 2, Check::Mac),
+        (0, Fault::OutputMask, 2, Check::Mac),
+        (1, Fault::OpenShare, 2, Check::Mac),
+        (0, Fault::MaskedOutput, 2, Check::Garbling),
+    ];
+    for (n, (cheater, fault, stage, check)) in auth.into_iter().enumerate() {
+        let (r, entry, errors, signed) =
+            gcm_checked(Engine::Authenticated, Some((cheater, CheckFault::Authenticated(fault), stage)), [0x90 + n as u8; 32]);
+        assert!(r.is_err(), "{fault:?} by {cheater} at stage {stage}: a receipt");
+        assert_eq!(errors[1 - cheater], Some(MpcError::Cheat { check, peer: Some(cheater) }), "{fault:?} by {cheater} at stage {stage}: {errors:?}");
+        assert!(
+            entry.commitment.is_none() && entry.release.is_none() && !signed,
+            "{fault:?} by {cheater} at stage {stage}: committed, released or signed"
+        );
+    }
+    let refused = MpcError::Refused("the checked response breaks the commit rule");
+    let asym = [
+        (1usize, GtpFault::NotaryWrongOutput, MpcError::Cheat { check: Check::Label, peer: Some(1) }),
+        (0, GtpFault::StageId, MpcError::Cheat { check: Check::PublicInput, peer: Some(0) }),
+        (0, GtpFault::WrongFunction, refused),
+    ];
+    for (n, (cheater, fault, want)) in asym.into_iter().enumerate() {
+        let (r, entry, errors, signed) = gcm_checked(Engine::Asymmetric, Some((cheater, CheckFault::Asymmetric(fault), 2)), [0xa0 + n as u8; 32]);
+        assert!(r.is_err(), "{fault:?}: a receipt");
+        assert_eq!(errors[1 - cheater], Some(want), "{fault:?}: {errors:?}");
+        assert!(entry.commitment.is_none() && entry.release.is_none() && !signed, "{fault:?}: committed, released or signed");
+    }
+}

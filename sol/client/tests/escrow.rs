@@ -532,8 +532,8 @@ fn every_row_releases_or_refunds_as_written() {
 /// is conceded no more.
 #[test]
 fn either_party_concedes_to_the_other() {
-    let mut w = World::new();
     for (id, payer_concedes) in [(100u64, true), (101, false)] {
+        let mut w = World::new();
         let before = (w.balance(&w.a_token), w.balance(&w.b_token));
         let p = w.active(id, 1, 1);
         let (party, to) = if payer_concedes { (w.a.insecure_clone(), w.b_token) } else { (w.b.insecure_clone(), w.a_token) };
@@ -548,6 +548,7 @@ fn either_party_concedes_to_the_other() {
         assert!(w.settle_late(p).is_err(), "nothing left to settle");
     }
     // Before acceptance nobody concedes: the payer cancels after accept_by instead.
+    let mut w = World::new();
     let (qb, keys) = (price_query().encode(), SPKI);
     let p = w.terms(102, 1, 1, &qb, &keys);
     let seats = w.seats(1);
@@ -603,10 +604,16 @@ fn the_payees_own_seat_and_unlisted_seats_count_for_nothing() {
 #[test]
 fn a_reading_dated_outside_the_window_is_refused() {
     let mut w = World::new();
-    let p = w.active(1, 1, 1);
     let n0 = w.neutral[0];
-    let r = w.reading_with(&n0, b"0.05", NOT_BEFORE - 1, &|_| {});
-    assert!(custom(&w.submit(p, r).unwrap_err(), refuse::PREMATURE));
+    // Within the skew of the clock, a second before not_before.
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let t = Propose { not_before: DATE + 1, ..w.terms(9, 1, 1, &qb, &keys) };
+    let seats = w.seats(1);
+    let early = w.propose_with(&t, &seats).unwrap();
+    w.accept(early).unwrap();
+    let r = w.reading_with(&n0, b"0.05", DATE, &|_| {});
+    assert!(custom(&w.submit(early, r).unwrap_err(), refuse::PREMATURE));
+    let p = w.active(1, 1, 1);
     let r = w.reading_with(&n0, b"0.05", DEADLINE + 1, &|_| {});
     w.warp_to(DEADLINE + 1);
     assert!(custom(&w.submit(p, r).unwrap_err(), refuse::LATE), "a second after the deadline");
@@ -777,9 +784,8 @@ fn propose_refuses_terms_without_a_neutral_seat_or_out_of_shape() {
     let t = w.terms(1, 1, 1, &qb, &keys);
     let own = [w.seat_a];
     let seats = w.seats(1);
-    let terms = |t: Propose| t;
     for (label, bad, s) in [
-        ("no neutral seat", terms(Propose { n_neutral: 0, q: 0, ..t }), &own[..]),
+        ("no neutral seat", Propose { n_neutral: 0, q: 0, ..t }, &own[..]),
         ("q above the neutral seats", Propose { n_neutral: 0, ..t }, &own[..]),
         ("q = 2 of one neutral seat", Propose { q: 2, ..t }, &seats[..]),
         ("a payment of nothing", Propose { amount: 0, ..t }, &seats[..]),
@@ -945,11 +951,11 @@ fn a_payment_without_the_payers_seat_is_released_by_its_neutral_seat() {
     let mut w = World::new();
     let (qb, keys) = (price_query().encode(), SPKI);
     let t = Propose { own_seat: false, ..w.terms(1, 1, 1, &qb, &keys) };
+    let before = (w.balance(&w.a_token), w.balance(&w.b_token));
     let p = w.propose_with(&t, &[w.neutral[0]]).unwrap();
     w.accept(p).unwrap();
     let k = Payment::read(&w.data(&p)).unwrap().has_seat();
     assert!(!k, "no seat of the payer's");
-    let before = (w.balance(&w.a_token), w.balance(&w.b_token));
     let sa = w.seat_a;
     let r = w.reading(&sa, b"0.05");
     assert!(custom(&w.submit(p, r).unwrap_err(), refuse::NOT_PINNED), "the payer's seat, not named");
@@ -1043,7 +1049,8 @@ fn a_payment_runs_in_seven_transactions_and_its_rent_returns_at_settlement() {
 /// two TD seats nobody named, each running it, read the condition met; each counts as one neutral
 /// seat of its own, and at q = 2 the payment releases (row 2). A seat running another image, the
 /// image on another platform, a seat below the floors, the same seat twice, and (with a prover list)
-/// a reading from another prover are refused.
+/// a neutral reading, attested or listed, from another prover are refused; the payer's own seat
+/// takes no prover list.
 #[test]
 fn a_payment_with_attested_neutral_seats_releases() {
     let mut w = World::new();
@@ -1085,4 +1092,15 @@ fn a_payment_with_attested_neutral_seats_releases() {
     assert!(custom(&w.submit(p, r).unwrap_err(), refuse::PROVER), "proved by its requester, not the listed prover");
     let r = w.reading_with(&z, b"0.05", DATE, &|d| d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&listed));
     w.submit(p, r).unwrap();
+    // The same list over a neutral seat listed by address; the payer's own seat takes no list.
+    let t = Propose { provers: &listed, ..w.terms(33, 1, 1, &qb, &keys) };
+    let seats = w.seats(1);
+    let p = w.propose_with(&t, &seats).unwrap();
+    w.accept(p).unwrap();
+    let (n0, sa) = (w.neutral[0], w.seat_a);
+    let r = w.reading(&n0, b"0.05");
+    assert!(custom(&w.submit(p, r).unwrap_err(), refuse::PROVER), "a listed neutral seat, proved by another");
+    let r = w.reading(&sa, b"0.05");
+    w.submit(p, r).unwrap();
+    assert_eq!(Payment::read(&w.data(&p)).unwrap().evidence(), 1 << pqtlsn_escrow::PAYER_SEAT, "the payer's own seat, whoever proved");
 }

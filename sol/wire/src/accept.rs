@@ -53,12 +53,12 @@ use crate::attest::{self, Attested};
 /// 64-byte name): 634 + 32 bytes an entry, so 18 entries and not 19; its `SetTerms`, re-sent at
 /// every release and firmware roll (`pqtlsn-sol measurements follow`), is 66 bytes shorter
 /// (`sol/client/tests/releases.rs` `max_lists_fit_one_legacy_transaction`). Creations whose other
-/// terms are larger (an escrow bet's, a lockfile attestation's) take a v1 transaction (4,096 bytes)
+/// terms are larger (an escrow payment's, a lockfile attestation's) take a v1 transaction (4,096 bytes)
 /// at their largest terms with or without lists.
 pub const MAX_LISTED: usize = 18;
 
 /// The most seats listed by address: applications index them in 8-bit maps (a feeds sponsorship's
-/// pinned slots, an escrow side's neutral seats).
+/// pinned slots, an escrow payment's neutral seats).
 pub const MAX_SEATS: usize = 8;
 
 /// The longest wire form: four counts, the floors and [`MAX_LISTED`] entries.
@@ -224,7 +224,7 @@ impl<'a> Accept<'a> {
 
     /// The lists at the front of `d` by their counts, and the rest; no rule checked: what a program
     /// reads of lists it wrote after [`Self::parse`] took them, followed by other bytes of its own
-    /// (an escrow bet's attested evidence).
+    /// (an escrow payment's attested evidence).
     #[must_use]
     #[inline(never)]
     pub fn split(d: &'a [u8]) -> Option<(Self, &'a [u8])> {

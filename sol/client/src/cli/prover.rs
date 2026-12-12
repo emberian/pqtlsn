@@ -363,6 +363,8 @@ fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (Strin
             suite: pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256,
             requests,
             max_request_len: w.max_request_len,
+            // A pool request's answer is public (`policy::Rule::PoolSealed`).
+            release: policy::Answer::Public.release(),
         })
         .collect();
     let settings =

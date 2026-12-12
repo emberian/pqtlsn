@@ -48,8 +48,8 @@ use pqtlsn_crypto::ct::ct_eq;
 use pqtlsn_crypto::ct::mask128;
 use pqtlsn_crypto::gf128;
 use pqtlsn_crypto::keccak::sha3_256_parts;
-use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::ot::aes_hash::GarbleHash;
+use pqtlsn_crypto::parallel_hash::digest_u128s;
 use pqtlsn_crypto::platform;
 use pqtlsn_crypto::rng::Prg;
 
@@ -330,17 +330,9 @@ impl Party {
         let other_low = unpack_bits(&self.net.recv(o)?, l)?;
         let d: Vec<u8> = low.iter().zip(&other_low).map(|(a, b)| a ^ b).collect();
         // F_eq on L_P = S_P xor d Delta_P, together with this party's share of the bucketing coin.
-        let mut h = Sponge::new(136, 0x06);
-        h.absorb(b"pqtlsn/krrw-land/eq");
-        for t in 0..l {
-            let mut lv = s_val[t] ^ (delta & mask128(d[t] == 1));
-            if self.fault == Fault::TripleCheckValue && t == 0 {
-                lv ^= 1;
-            }
-            h.absorb(&lv.to_le_bytes());
-        }
-        let mut eq = [0u8; 32];
-        h.squeeze(&mut eq);
+        let tamper = u128::from(self.fault == Fault::TripleCheckValue);
+        let (s_ref, d_ref) = (&s_val, &d);
+        let eq = digest_u128s(b"pqtlsn/krrw-land/eq/v2", l, |t| s_ref[t] ^ (delta & mask128(d_ref[t] == 1)) ^ (tamper & u128::from(t == 0)));
         zeroize::Zeroize::zeroize(&mut s_val);
         let coin = self.prg.seed();
         let mut data = eq.to_vec();

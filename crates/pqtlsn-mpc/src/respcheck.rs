@@ -1,11 +1,13 @@
 //! The in-MPC response check: before the prover commits a response, the prover (party 0) and the
-//! seat (party 1) jointly learn, for each server record under ChaCha20-Poly1305, one bit (its tag is
-//! correct) and, when it is, the record's last plaintext byte, for a 3-byte inner plaintext its two
-//! alert bytes, and for a 6-byte inner plaintext whether it is one server `KeyUpdate`
-//! (`pqtlsn_wire::check::key_update`). Nothing else: not `r`, not `s`, not the tag. The server
-//! write key and IV are carried wires (kept from the stage that derives them); the ciphertext and
-//! the received tag are public to both (the prover shows them; the application it commits them to
-//! may publish them anyway).
+//! seat (party 1) jointly learn, for each server record, one bit (its tag is correct) and, when it
+//! is, the record's last plaintext byte, for a 3-byte inner plaintext its two alert bytes, and for
+//! a 6-byte inner plaintext whether it is one server `KeyUpdate`
+//! (`pqtlsn_wire::check::key_update`). Nothing else: no key material, no keystream, no tag. The
+//! server write key and IV are carried wires (kept from the stage that derives them); the
+//! ciphertext and the received tag are public to both (the prover shows them; the application it
+//! commits them to may publish them anyway). It reads records under
+//! `TLS_CHACHA20_POLY1305_SHA256` (the steps below) and `TLS_AES_128_GCM_SHA256` ("AES-128-GCM"
+//! below); `TLS_AES_256_GCM_SHA384` gets no check ([`NOT_CHECKED`]).
 //!
 //! # Segments: following a server `KeyUpdate`
 //!
@@ -16,7 +18,7 @@
 //! record made on demand), so bounding a segment bounds what a check holds, whatever the response
 //! limit lets the server send: a seat books one segment (`crate::daemon::session_memory`), and every
 //! limit the chain allows is one a seat can book. Each segment is one run of the steps below
-//! ([`check_segment`]), under the key of its
+//! ([`check_segment`], under AES-128-GCM [`gcm_check_segment`]), under the key of its
 //! generation, from the sequence number where the last one stopped. After a segment the commit
 //! rule (`pqtlsn_wire::check::step`, `updates`) says, from what both parties learned, whether its
 //! last record moved the server to its next traffic secret: then `SATS_(n+1)` is derived from the
@@ -25,12 +27,13 @@
 //! sequence number 0. An opening application moves by the same rule on the same facts, so the
 //! check and the chain read every record under the same key at the same number. The rule follows
 //! at most [`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`] updates a response: each costs the
-//! two key stages (200,507 AND gates) and a segment more, which the fee prices that many times and
+//! two key stages (200,507 AND gates; under AES-128-GCM 200,497 and a key stage of 12,961 or
+//! 39,205) and a segment more, which the fee prices that many times and
 //! the seat books (`crate::daemon::session_memory`); past them a lone `KeyUpdate` passes as a
 //! handshake record and nothing is derived, so the records a TLS server seals under its next key
 //! fail and the honest prover commits none of them.
 //!
-//! Per record, with `p = 2^130 - 5` and `k` Poly1305 blocks:
+//! Under ChaCha20-Poly1305, per record, with `p = 2^130 - 5` and `k` Poly1305 blocks:
 //! 1. **Key block** ([`key_blocks_stage`], every record's in one stage): ChaCha20 block 0 gives the
 //!    clamped `r` and `s`; the prover receives `r - R_S` for the seat's random `R_S`; `r`, `s`, the
 //!    last plaintext byte and the first two are kept.
@@ -132,6 +135,48 @@
 //!
 //! The prover gains nothing by forcing "pass" (it could commit anyway), so its inputs are not
 //! checked. It holds `Δ` and learns `K`; neither says anything of `r`, `s` or the seat's shares.
+//!
+//! # AES-128-GCM
+//!
+//! A GCM tag is `GHASH_H(header, ct) ⊕ E_K(J0)` with `H = E_K(0^128)`: once the ciphertext and the
+//! received tag are public, the whole verdict is one Boolean function of the carried key and IV.
+//! So it is computed whole, as Lean-emitted programs, in the engine: no ladder, no commitment, no
+//! coin, and nothing an engine's party computes outside a stage.
+//!
+//! * The server key and IV from the kept `SATS_n` by `traffic_keys_sha256_k16` (theorem
+//!   `PqTlsn.Circuit.Resumption.trafficKeys_eval` at `kl = 16`); the next secret by the same
+//!   `key_update_sha256` as under ChaCha20 (the TLS 1.3 next secret does not depend on the AEAD).
+//! * **Key stage** ([`gcm_key_stage`], once per key generation and count of powers `K`): the round
+//!   keys and `H^1 .. H^K` (`gcm_key_k{K}`, theorem `PqTlsn.Circuit.GcmCheck.gcm_key_eval`), kept.
+//!   `K` is 8 or 32, whichever spends fewer `GF(2^128)` products on the segment ([`gcm_powers`]),
+//!   from the public record lengths, so both parties take the same.
+//! * **Record stage** ([`gcm_record_stage`], every record of a segment in one stage): per record
+//!   `gcm_record_k{K}_g{G}` (theorem `gcm_record_eval`) on the round keys, the IV, the powers and
+//!   the record's public layout ([`gcm_record_public`], `PqTlsn.Circuit.GcmCheck.recordInput`), its
+//!   26 bits output to both. GHASH runs by Paterson and Stockmeyer: a product of a public block
+//!   with a carried power folds to XOR, so a record costs two AES blocks (`E_K(J0)` and the
+//!   keystream of its last block, 10,240 AND), the tag comparison and its Horner steps in `H^K`
+//!   (2,187 AND each, `ceil(m / K) - 1` for `m` GHASH blocks): 10,391 AND for `close_notify`,
+//!   14,749 for 331 bytes, 27,871 for 4 KiB, 80,359 for 16 KiB. The XOR forms are not free in
+//!   memory: a 16 KiB record's stage has 23.5 million wires.
+//!
+//! **Why a seat cannot force a pass.** `gcm_record_eval` states that `pass` is 1 exactly when the
+//! received tag is SP 800-38D's tag of the record under the RFC 8446 nonce of its sequence number
+//! and generation, and that the gated bytes are those of the decrypted inner plaintext; the
+//! layout the stage feeds it is `recordInput`'s (`tests::the_gcm_record_programs_are_aes_gcm_open_and_the_rule_s_facts`
+//! pins it against AES-GCM). The engines evaluate the stages' circuits against a malicious seat:
+//! under the authenticated engine a deviation aborts before any output opens; under the
+//! asymmetric one the seat evaluates the prover's garbling and cannot return a value other than
+//! the one it evaluated (the equality test of each stage). So a pass on a record the server did
+//! not send is a GCM forgery under a key neither party sees: for a record of `m` GHASH blocks at
+//! most `m / 2^128` over `H` (a nonzero polynomial of degree at most `m`), plus the advantage
+//! against AES as a permutation. The stage ids name the whole records (header, ciphertext, tag),
+//! the generation and the first sequence number: the tags enter as public constants, which the
+//! engines' shape check does not compare, so parties holding different records abort there.
+//! Nothing is random in the check, so "once" protects no coin here; it still runs once per
+//! session, as under ChaCha20. The seat can force "fail" (it can stop anyway), never "pass". The
+//! prover gains nothing by forcing "pass"; under the asymmetric engine a garbling other than the
+//! stages' is refused at the proof, before the seat releases.
 
 use crate::circuit::{const_bytes, Bit, Builder};
 use crate::error::{MpcError, Result};
@@ -811,7 +856,7 @@ pub fn gcm_powers(ms: &[usize]) -> Result<usize> {
 
 /// The record verdict program for a record of `m` GHASH blocks under `k` powers: the smallest
 /// emitted group count `G` with `k G >= m`.
-fn gcm_class(k: usize, m: usize) -> Result<(usize, Program)> {
+pub(crate) fn gcm_class(k: usize, m: usize) -> Result<(usize, Program)> {
     let (_, groups) = Program::GCM_RECORD_GROUPS.iter().find(|(kk, _)| *kk == k).ok_or(MpcError::Protocol("no such GCM key stage"))?;
     let g = *groups.iter().find(|g| k * **g >= m).ok_or(MpcError::Malformed("a response record longer than a TLS 1.3 record"))?;
     Ok((g, Program::gcm_record(k, g).ok_or(MpcError::Protocol("no such GCM record program"))?))
@@ -1222,7 +1267,6 @@ mod tests {
     /// close in either.
     #[test]
     fn the_commit_rule_and_the_decryption_agree_on_close_notify() {
-        use pqtlsn_crypto::tls13::CipherSuite;
         use pqtlsn_tls::record::RecordKeys;
         let suite = CipherSuite::ChaCha20Poly1305Sha256;
         let sats = [9u8; 32];
@@ -1281,7 +1325,7 @@ mod tests {
             let mine = if p.me() == 0 { bits(&secret) } else { Vec::new() };
             let mut e = Auth(p);
             let sats = e.run(&st, &mine)?.kept;
-            check(&mut e, &sats, &records)
+            check(&mut e, CipherSuite::ChaCha20Poly1305Sha256, &sats, &records)
         }))
         .unwrap();
         for party in &v {
@@ -1619,13 +1663,39 @@ mod tests {
 
     /// Seal `inner` as record `seq` under the keys RFC 8446 derives from `secret`.
     fn seal_under(secret: &[u8; 32], seq: u64, inner: &[u8]) -> Vec<u8> {
-        let (key, iv) = tls13::record_keys(tls13::CipherSuite::ChaCha20Poly1305Sha256, secret);
-        seal(&key.try_into().unwrap(), &iv, seq, inner)
+        seal_in(CipherSuite::ChaCha20Poly1305Sha256, secret, seq, inner)
+    }
+
+    /// Seal `inner` as record `seq` under `suite`'s keys RFC 8446 derives from `secret`.
+    fn seal_in(suite: CipherSuite, secret: &[u8; 32], seq: u64, inner: &[u8]) -> Vec<u8> {
+        let (key, iv) = tls13::record_keys(suite, secret);
+        let aad = tls13::record_aad(inner.len() + 16);
+        let mut rec = aad.to_vec();
+        rec.extend(pqtlsn_crypto::aead::seal(suite.aead(), &key, &tls13::record_nonce(&iv, seq), &aad, inner));
+        rec
     }
 
     /// Two parties with `SATS_0` as kept wires (the prover inputs it here; in a session the
     /// application stage keeps it), the whole-response check ([`check`]) on `records`.
     fn run_stream(asym: bool, records: &[Vec<u8>], secret: [u8; 32]) -> (Vec<Verdict>, crate::net::Traffic) {
+        run_stream_in(CipherSuite::ChaCha20Poly1305Sha256, asym, records, secret)
+    }
+
+    /// [`run_stream`] under `suite`.
+    fn run_stream_in(suite: CipherSuite, asym: bool, records: &[Vec<u8>], secret: [u8; 32]) -> (Vec<Verdict>, crate::net::Traffic) {
+        let (res, traffic) = run_stream_each(suite, asym, [records.to_vec(), records.to_vec()], secret);
+        let v = all_ok(res).unwrap();
+        assert_eq!(v[0], v[1], "both parties learn the same verdicts");
+        (v[0].clone(), traffic)
+    }
+
+    /// [`run_stream_in`] with each party's own records (the prover's first).
+    fn run_stream_each(
+        suite: CipherSuite,
+        asym: bool,
+        records: [Vec<Vec<u8>>; 2],
+        secret: [u8; 32],
+    ) -> (Vec<Result<Vec<Verdict>>>, crate::net::Traffic) {
         let (mut parties, stats) = local_parties(2);
         if asym {
             for p in &mut parties {
@@ -1634,41 +1704,45 @@ mod tests {
         }
         all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
         let before = stats.snapshot();
-        let v = all_ok(run_all(&mut parties, |p| {
+        let res = run_all(&mut parties, |p| {
             let mut b = Builder::new();
             let k = b.inputs(0, 256);
             let st = Stage { id: [8; 32], circuit: b.finish(), carried: vec![], outputs: vec![], keep: k };
             let mine = if p.me() == 0 { bits(&secret) } else { Vec::new() };
+            let records = &records[p.me()];
             if asym {
                 let mut e = Asym(p, crate::gtp::Gtp::new());
                 let sats = e.run(&st, &mine)?.kept;
-                check(&mut e, &sats, records)
+                check(&mut e, suite, &sats, records)
             } else {
                 let mut e = Auth(p);
                 let sats = e.run(&st, &mine)?.kept;
-                check(&mut e, &sats, records)
+                check(&mut e, suite, &sats, records)
             }
-        }))
-        .unwrap();
-        assert_eq!(v[0], v[1], "both parties learn the same verdicts");
-        (v[0].clone(), stats.snapshot().since(&before))
+        });
+        (res, stats.snapshot().since(&before))
     }
 
     /// The test stream around a record in the middle: a ticket and the first piece of an answer
     /// under `SATS_0` (sequence numbers 0, 1), `middle` (2), then the rest of the answer and
     /// `close_notify` under `rest` from sequence number `from`.
     fn around(s0: &[u8; 32], middle: &[u8], rest: &[u8; 32], from: u64) -> Vec<Vec<u8>> {
+        around_in(CipherSuite::ChaCha20Poly1305Sha256, s0, middle, rest, from)
+    }
+
+    /// [`around`] under `suite`.
+    fn around_in(suite: CipherSuite, s0: &[u8; 32], middle: &[u8], rest: &[u8; 32], from: u64) -> Vec<Vec<u8>> {
         let mut nst = vec![0x04, 0, 0, 0x40];
         nst.resize(68, 0x41);
         nst.push(22);
         let mut a = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".to_vec();
         a.push(23);
         vec![
-            seal_under(s0, 0, &nst),
-            seal_under(s0, 1, &a),
-            seal_under(s0, 2, middle),
-            seal_under(rest, from, b"\r\n{}\x17"),
-            seal_under(rest, from + 1, &[1, 0, 21]),
+            seal_in(suite, s0, 0, &nst),
+            seal_in(suite, s0, 1, &a),
+            seal_in(suite, s0, 2, middle),
+            seal_in(suite, rest, from, b"\r\n{}\x17"),
+            seal_in(suite, rest, from + 1, &[1, 0, 21]),
         ]
     }
 
@@ -1787,6 +1861,440 @@ mod tests {
         assert!(ones >= 2);
     }
 
+    const GCM: CipherSuite = CipherSuite::Aes128GcmSha256;
+
+    /// [`stream`] (a ticket-like record of 201 bytes, an HTTP response of 331, `close_notify`)
+    /// under `suite`'s keys from `secret`, sequence numbers 0, 1, 2.
+    fn stream_in(suite: CipherSuite, secret: &[u8; 32]) -> Vec<Vec<u8>> {
+        let mut nst = vec![0x04, 0, 0, 0xc4];
+        nst.resize(200, 0x41);
+        nst.push(22);
+        let mut http = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".to_vec();
+        http.resize(330, b'7');
+        http.push(23);
+        vec![seal_in(suite, secret, 0, &nst), seal_in(suite, secret, 1, &http), seal_in(suite, secret, 2, &[1, 0, 21])]
+    }
+
+    fn secret(seed: u8) -> [u8; 32] {
+        Prg::new(&[seed; 32], 0).bytes(32).try_into().unwrap()
+    }
+
+    /// Under `TLS_AES_128_GCM_SHA256`, from a kept `SATS_0` as in a session (the server-key stage
+    /// `traffic_keys_sha256_k16`, then the key and record stages) on records sealed under the keys
+    /// RFC 8446 derives: every record passes with its type, the alert's bytes open, both engines.
+    #[test]
+    fn the_gcm_check_runs_from_the_kept_traffic_secret_and_passes_honest_records_in_both_engines() {
+        let s0 = secret(0x31);
+        for asym in [false, true] {
+            let (v, traffic) = run_stream_in(GCM, asym, &stream_in(GCM, &s0), s0);
+            eprintln!("asymmetric={asym}: three AES-128-GCM records (201, 331, 3 bytes), {} bytes moved", traffic.bytes);
+            assert_eq!(
+                v,
+                vec![
+                    Verdict { pass: true, last: 22, alert: [0, 0], key_update: false },
+                    Verdict { pass: true, last: 23, alert: [0, 0], key_update: false },
+                    Verdict { pass: true, last: 21, alert: [1, 0], key_update: false },
+                ],
+                "asymmetric={asym}"
+            );
+        }
+    }
+
+    /// One ciphertext bit flipped on the path (record 1), or one tag bit (record 2): that record
+    /// fails and opens nothing of itself, the others pass, both engines.
+    #[test]
+    fn a_flipped_gcm_ciphertext_or_tag_bit_fails_that_record_and_opens_nothing_of_it() {
+        let s0 = secret(0x32);
+        let closed = Verdict { pass: false, last: 0, alert: [0, 0], key_update: false };
+        for asym in [false, true] {
+            let mut recs = stream_in(GCM, &s0);
+            recs[1][5 + 40] ^= 0x08;
+            let (v, _) = run_stream_in(GCM, asym, &recs, s0);
+            assert!(v[0].pass && v[2].pass, "asymmetric={asym}: {v:?}");
+            assert_eq!(v[1], closed, "asymmetric={asym}");
+            let mut recs = stream_in(GCM, &s0);
+            let n = recs[2].len();
+            recs[2][n - 1] ^= 0x80;
+            let (v, _) = run_stream_in(GCM, asym, &recs, s0);
+            assert!(v[0].pass && v[1].pass, "asymmetric={asym}: {v:?}");
+            assert_eq!(v[2], closed, "asymmetric={asym}: a close_notify with a bad tag shows no alert");
+        }
+    }
+
+    /// The shared rule judges a stream under either suite alike: the same streams (honest, cut
+    /// before `close_notify`, the first two records swapped, a record dropped from the middle)
+    /// sealed under ChaCha20-Poly1305 and under AES-128-GCM get the same verdicts and the same
+    /// [`commit_rule`] outcome, both engines.
+    #[test]
+    fn truncated_and_reordered_streams_get_the_same_commit_rule_outcome_under_both_suites() {
+        let s0 = secret(0x33);
+        type Shape = fn(Vec<Vec<u8>>) -> Vec<Vec<u8>>;
+        let shapes: [(&str, Shape); 4] = [
+            ("honest", |r| r),
+            ("truncated", |mut r| {
+                r.pop();
+                r
+            }),
+            ("reordered", |mut r| {
+                r.swap(0, 1);
+                r
+            }),
+            ("dropped", |mut r| {
+                r.remove(1);
+                r
+            }),
+        ];
+        let want = [Ok(3), Err(Refusal::NoCloseNotify), Err(Refusal::BadTag(0)), Err(Refusal::BadTag(1))];
+        for asym in [false, true] {
+            for ((name, shape), want) in shapes.iter().zip(want) {
+                let mut outcomes = Vec::new();
+                for suite in [CipherSuite::ChaCha20Poly1305Sha256, GCM] {
+                    let recs = shape(stream_in(suite, &s0));
+                    let (v, _) = run_stream_in(suite, asym, &recs, s0);
+                    outcomes.push((v.clone(), commit_rule(&recs, &v, true, NONE)));
+                }
+                assert_eq!(outcomes[0], outcomes[1], "asymmetric={asym}, {name}");
+                assert_eq!(outcomes[1].1, want, "asymmetric={asym}, {name}");
+            }
+        }
+    }
+
+    /// [`a_server_key_update_alone_in_its_record_moves_the_check_to_the_next_secret`] under
+    /// AES-128-GCM: a lone server `KeyUpdate` moves the check to `SATS_1` (`key_update_sha256`, then
+    /// `traffic_keys_sha256_k16` and a fresh key stage) and every record passes; the controls (the
+    /// rest under `SATS_0` numbered on; seven bytes, not compared; six bytes that are no
+    /// `KeyUpdate`) as there. Both engines.
+    #[test]
+    fn a_server_key_update_alone_in_its_record_moves_the_gcm_check_to_the_next_secret() {
+        let s0 = secret(0x4c);
+        let s1 = next_secret(&s0);
+        for asym in [false, true] {
+            for b in [0u8, 1] {
+                let recs = around_in(GCM, &s0, &[24, 0, 0, 1, b, 22], &s1, 0);
+                let (v, _) = run_stream_in(GCM, asym, &recs, s0);
+                assert!(v.iter().all(|x| x.pass), "asymmetric={asym}, b={b}: {v:?}");
+                assert_eq!(v.iter().map(|x| x.key_update).collect::<Vec<_>>(), [false, false, true, false, false], "asymmetric={asym}");
+                assert_eq!(v.iter().map(|x| x.last).collect::<Vec<_>>(), [22, 23, 22, 23, 21]);
+                assert_eq!(commit_rule(&recs, &v, true, NONE), Ok(5), "asymmetric={asym}, b={b}");
+            }
+            let attack = around_in(GCM, &s0, &[24, 0, 0, 1, 0, 22], &s0, 3);
+            let (v, _) = run_stream_in(GCM, asym, &attack, s0);
+            assert!(v[2].key_update && !v[3].pass && !v[4].pass, "asymmetric={asym}: {v:?}");
+            assert_eq!(commit_rule(&attack, &v, true, NONE), Err(Refusal::BadTag(3)));
+            let forged = around_in(GCM, &s0, &[24, 0, 0, 1, 0, 0x41, 22], &s1, 0);
+            let (v, _) = run_stream_in(GCM, asym, &forged, s0);
+            assert!(v[2].pass && !v[2].key_update && !v[3].pass, "asymmetric={asym}: {v:?}");
+            assert_eq!(commit_rule(&forged, &v, true, NONE), Err(Refusal::BadTag(3)));
+            let six = around_in(GCM, &s0, b"hello\x17", &s0, 3);
+            assert_eq!(six[2].len(), 27);
+            let (v, _) = run_stream_in(GCM, asym, &six, s0);
+            assert!(v.iter().all(|x| x.pass && !x.key_update), "asymmetric={asym}: {v:?}");
+            assert_eq!(commit_rule(&six, &v, true, NONE), Ok(5));
+        }
+    }
+
+    /// [`a_response_past_one_segment_is_checked_in_runs_numbered_on`] under AES-128-GCM: eighteen
+    /// records in two segments, the second from sequence number 16 under the same key stage; the
+    /// control with a bit of record 16 flipped fails it alone. Both engines.
+    #[test]
+    fn a_gcm_response_past_one_segment_is_checked_in_runs_numbered_on() {
+        let s0 = secret(0x5f);
+        let mut recs: Vec<Vec<u8>> = (0..17u64)
+            .map(|i| {
+                let mut inner = format!("piece {i:02} of the answer").into_bytes();
+                inner.push(23);
+                seal_in(GCM, &s0, i, &inner)
+            })
+            .collect();
+        recs.push(seal_in(GCM, &s0, 17, &[1, 0, 21]));
+        assert_eq!(segments(&recs).len(), 2);
+        for asym in [false, true] {
+            let (v, _) = run_stream_in(GCM, asym, &recs, s0);
+            assert!(v.iter().all(|x| x.pass), "asymmetric={asym}: {v:?}");
+            assert_eq!(v[17].last, 21);
+            assert_eq!(commit_rule(&recs, &v, true, NONE), Ok(18));
+            let mut flipped = recs.clone();
+            flipped[16][9] ^= 1;
+            let (v, _) = run_stream_in(GCM, asym, &flipped, s0);
+            assert_eq!(v.iter().map(|x| x.pass).collect::<Vec<_>>(), (0..18).map(|i| i != 16).collect::<Vec<_>>(), "asymmetric={asym}");
+        }
+    }
+
+    /// The received tags enter the GCM verdict as public constants: a seat shown other tags than
+    /// the prover holds (the same ciphertexts) is refused at the record stage, whose id names the
+    /// whole records, before any verdict. Both engines.
+    #[test]
+    fn gcm_parties_holding_records_that_differ_only_in_a_tag_are_refused_at_the_stage() {
+        use crate::error::Check;
+        let s0 = secret(0x34);
+        for asym in [false, true] {
+            let recs = stream_in(GCM, &s0);
+            let mut other = recs.clone();
+            let n = other[1].len();
+            other[1][n - 3] ^= 0x10;
+            let (res, _) = run_stream_each(GCM, asym, [recs, other], s0);
+            assert!(
+                matches!(all_ok(res), Err(MpcError::Cheat { check: Check::PublicInput, .. })),
+                "asymmetric={asym}: records differing in a tag were checked"
+            );
+        }
+    }
+
+    /// `TLS_AES_256_GCM_SHA384` gets no check: refused before any stage.
+    #[test]
+    fn the_check_refuses_aes_256_gcm() {
+        assert!(matches!(sizing(CipherSuite::Aes256GcmSha384, &[331]), (s, 0) if s.is_empty()));
+        assert_eq!(server_keys_stage(CipherSuite::Aes256GcmSha384, &[0; 256], 0).err(), Some(MpcError::Protocol(NOT_CHECKED)));
+        let (res, _) = run_stream_each(CipherSuite::Aes256GcmSha384, false, [Vec::new(), Vec::new()], secret(1));
+        assert!(res.iter().all(|r| r.as_ref().err() == Some(&MpcError::Protocol(NOT_CHECKED))), "{res:?}");
+    }
+
+    /// The count of powers a segment takes: 8 while every record has at most 64 GHASH blocks and
+    /// it costs no more, otherwise 32; a record past 1,056 blocks is refused. Each record's class
+    /// is the smallest `G` with `K G >= m`.
+    #[test]
+    fn a_segment_takes_the_cheaper_count_of_powers_and_each_record_its_smallest_class() {
+        let m = |ls: &[usize]| ls.iter().map(|l| gcm_blocks(*l)).collect::<Vec<_>>();
+        assert_eq!(gcm_powers(&m(&[3])).unwrap(), 8);
+        assert_eq!(gcm_powers(&m(&[201, 331, 3])).unwrap(), 8);
+        // 62 blocks: K = 8 costs 3 + 7 products, K = 32 costs 15 + 1.
+        assert_eq!(gcm_powers(&m(&[960])).unwrap(), 8);
+        // Six records of 62 blocks: 3 + 42 against 15 + 6.
+        assert_eq!(gcm_powers(&m(&[960; 6])).unwrap(), 32);
+        assert_eq!(gcm_powers(&m(&[4096])).unwrap(), 32);
+        assert_eq!(gcm_powers(&m(&[3, 16384])).unwrap(), 32);
+        assert_eq!(gcm_powers(&m(&[16624])).unwrap(), 32, "a TLS 1.3 record's largest inner plaintext");
+        assert!(gcm_powers(&m(&[16641 + 16 * 14])).is_err());
+        assert_eq!(gcm_products(&m(&[4096]), 32), Some(15 + 8));
+        assert_eq!(gcm_products(&m(&[4096]), 8), None);
+        for (k, l, g) in [(8usize, 1usize, 1usize), (8, 96, 1), (8, 97, 2), (8, 992, 8), (32, 480, 1), (32, 481, 2), (32, 16384, 33)] {
+            assert_eq!(gcm_class(k, gcm_blocks(l)).unwrap().0, g, "k {k} l {l}");
+        }
+        assert!(gcm_class(8, gcm_blocks(993)).is_err());
+    }
+
+    /// The emitted record verdicts in the clear against AES-128-GCM (`pqtlsn_crypto::aead`, which
+    /// the stand-in server and the chain's opener use): for random keys, IVs, sequence numbers
+    /// and inner plaintexts of random and edge lengths up to a TLS 1.3 record's largest, under
+    /// each count of powers that holds the record (and the largest class, past its blocks),
+    /// `gcm_key_k{K}` then `gcm_record_k{K}_g{G}` on [`gcm_record_public`] give `pass` exactly
+    /// when the record opens, and then its last byte, a 3-byte one's alert bytes and whether a
+    /// 6-byte one is one `KeyUpdate` (`pqtlsn_wire::check::key_update`); a flipped ciphertext or
+    /// tag bit, or the header of another length, gives all zero. The controls show the
+    /// comparison pins the layout: the GHASH slots in record order, the sequence number
+    /// little-endian, or the one-hot off by one each fail an honest record.
+    #[test]
+    fn the_gcm_record_programs_are_aes_gcm_open_and_the_rule_s_facts() {
+        use crate::circuit::bytes_to_bits;
+        let mut prg = Prg::new(&[0x6c; 32], 0);
+        // A TLS 1.3 record carries at most 2^14 + 256 bytes of ciphertext and tag.
+        let mut lens = vec![1usize, 2, 3, 5, 6, 7, 15, 16, 17, 31, 32, 33, 96, 97, 331, 480, 481, 992, 993, 4096, 16384, 16385, 16624];
+        lens.extend((0..24).map(|_| 1 + prg.below(16624) as usize));
+        lens.extend((0..12).map(|_| 1 + prg.below(992) as usize));
+        let consts = |x: Vec<Bit>| x.into_iter().map(|b| matches!(b, Bit::Const(true))).collect::<Vec<bool>>();
+        let mut cases = 0;
+        for (n, l) in lens.iter().copied().enumerate() {
+            let key = prg.bytes(16);
+            let iv: [u8; 12] = prg.bytes(12).try_into().unwrap();
+            let seq = if n % 3 == 0 { 0 } else { prg.next_u64() >> (n % 40) };
+            let mut inner = prg.bytes(l);
+            match l {
+                3 => inner = vec![prg.below(3) as u8, if n % 2 == 0 { 0 } else { 40 }, 21],
+                6 if n % 2 == 0 => inner = vec![24, 0, 0, 1, (n / 2 % 2) as u8, 22],
+                _ => inner[l - 1] = [22u8, 23, 21, 0, 24][n % 5],
+            }
+            let aad = tls13::record_aad(l + 16);
+            let nonce = tls13::record_nonce(&iv, seq);
+            let sealed = pqtlsn_crypto::aead::seal(GCM.aead(), &key, &nonce, &aad, &inner);
+            let mut honest = aad.to_vec();
+            honest.extend(&sealed);
+            let m = gcm_blocks(l);
+            let mut variants = vec![honest.clone()];
+            let mut ct_flip = honest.clone();
+            ct_flip[5 + prg.below(l as u64) as usize] ^= 1 << prg.below(8);
+            variants.push(ct_flip);
+            let mut tag_flip = honest.clone();
+            let at = honest.len() - 1 - prg.below(16) as usize;
+            tag_flip[at] ^= 1 << prg.below(8);
+            variants.push(tag_flip);
+            for k in [8usize, 32] {
+                let Some((g, program)) = gcm_class(k, m).ok() else { continue };
+                let keyed = Program::gcm_key(k).unwrap().prog().eval(&bytes_to_bits(&key));
+                assert_eq!(keyed.len(), 1408 + 128 * k);
+                let mut classes = vec![(g, program)];
+                if n % 7 == 0 && k == 32 && g != 33 {
+                    classes.push((33, Program::GcmRecordK32G33));
+                }
+                for (g, program) in classes {
+                    let input = |public: Vec<bool>| {
+                        let mut x = keyed[..1408].to_vec();
+                        x.extend(bytes_to_bits(&iv));
+                        x.extend_from_slice(&keyed[1408..]);
+                        x.extend(public);
+                        x
+                    };
+                    let mut want_honest = Vec::new();
+                    for rec in &variants {
+                        let out = program.prog().eval(&input(consts(gcm_record_public(k, g, seq, rec).unwrap())));
+                        let opened = pqtlsn_crypto::aead::open(GCM.aead(), &key, &nonce, &aad, &rec[5..]);
+                        let want: Vec<bool> = match &opened {
+                            Some(pt) => {
+                                let mut w = vec![true];
+                                w.extend(bytes_to_bits(&[pt[l - 1]]));
+                                w.extend(bytes_to_bits(if l == 3 { &pt[..2] } else { &[0, 0] }));
+                                w.push(l == 6 && pqtlsn_wire::check::key_update(pt));
+                                w
+                            }
+                            None => vec![false; 26],
+                        };
+                        assert_eq!(opened.is_some(), *rec == honest, "l {l}: the native opener");
+                        assert_eq!(out, want, "k {k} g {g} l {l} seq {seq} honest {}", *rec == honest);
+                        if *rec == honest {
+                            want_honest = want;
+                        }
+                        cases += 1;
+                    }
+                    // Controls on the honest record: each layout transposed fails it.
+                    let public = consts(gcm_record_public(k, g, seq, &honest).unwrap());
+                    let mut forward = public.clone();
+                    let slots = &mut forward[242..242 + 128 * m];
+                    let blocks: Vec<Vec<bool>> = slots.chunks(128).rev().map(<[bool]>::to_vec).collect();
+                    slots.copy_from_slice(&blocks.concat());
+                    let mut le = public.clone();
+                    le[..64].copy_from_slice(&bytes_to_bits(&seq.to_le_bytes()));
+                    let mut shifted = public.clone();
+                    shifted[96..112].rotate_right(1);
+                    for (what, bad) in [("slots in record order", forward), ("seq little-endian", le), ("one-hot off by one", shifted)] {
+                        if bad == public {
+                            continue;
+                        }
+                        assert_ne!(program.prog().eval(&input(bad)), want_honest, "control {what}: k {k} g {g} l {l} seq {seq}");
+                    }
+                }
+            }
+            // The header of another length: refused before any program.
+            let mut other = honest.clone();
+            other[4] ^= 1;
+            assert!(gcm_record_public(32, 33, seq, &other).is_err());
+        }
+        assert!(cases > 250, "{cases}");
+    }
+
+    /// Two parties with `SATS_0` kept (as [`run_stream_each`]) running `f` on the engine: its
+    /// traffic.
+    fn run_engine(asym: bool, secret: [u8; 32], f: &(dyn Fn(&mut dyn Engine, &[Handle]) -> Result<()> + Sync)) -> crate::net::Traffic {
+        let (mut parties, stats) = local_parties(2);
+        if asym {
+            for p in &mut parties {
+                p.pre.delta |= u128::from(p.me() == 0);
+            }
+        }
+        all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
+        let mut b = Builder::new();
+        let k = b.inputs(0, 256);
+        let st = Stage { id: [8; 32], circuit: b.finish(), carried: vec![], outputs: vec![], keep: k };
+        let kept = all_ok(run_all(&mut parties, |p| {
+            let mine = if p.me() == 0 { bits(&secret) } else { Vec::new() };
+            if asym {
+                let mut e = Asym(p, crate::gtp::Gtp::new());
+                e.run(&st, &mine).map(|o| (o.kept, Some(e.1)))
+            } else {
+                Auth(p).run(&st, &mine).map(|o| (o.kept, None))
+            }
+        }))
+        .unwrap();
+        let before = stats.snapshot();
+        let gtps: Vec<std::sync::Mutex<Option<(Vec<Handle>, Option<crate::gtp::Gtp>)>>> =
+            kept.into_iter().map(|k| std::sync::Mutex::new(Some(k))).collect();
+        all_ok(run_all(&mut parties, |p| {
+            let (sats, gtp) = gtps[p.me()].lock().unwrap().take().unwrap();
+            match gtp {
+                Some(g) => f(&mut Asym(p, g), &sats),
+                None => f(&mut Auth(p), &sats),
+            }
+        }))
+        .unwrap();
+        stats.snapshot().since(&before)
+    }
+
+    /// `cargo test -p pqtlsn-mpc --lib -- respcheck::tests::gcm_and_chacha_rounds_and_bytes --ignored --nocapture`:
+    /// the check from a kept `SATS_0` under `TLS_AES_128_GCM_SHA256` beside
+    /// `TLS_CHACHA20_POLY1305_SHA256`, on one harness (two in-process parties, every triple and
+    /// abit made on demand), both engines: per stream its AND gates (summed over the stages
+    /// [`sizing`] builds), rounds and bytes, then the overhead a segment pays whatever its records
+    /// (the server-key stage, and under AES-128-GCM the key stage for each count of powers),
+    /// measured alone, and the per-record cost of a one-record stream less that overhead.
+    #[test]
+    #[ignore = "measurement"]
+    fn gcm_and_chacha_rounds_and_bytes() {
+        let s0 = secret(0x7e);
+        let shapes: [(&str, Vec<usize>); 6] = [
+            ("3 (close_notify)", vec![3]),
+            ("331", vec![331]),
+            ("4096", vec![4096]),
+            ("16384", vec![16384]),
+            ("201 + 331 + 3", vec![201, 331, 3]),
+            ("201 + 16384 x2 + 3", vec![201, 16384, 16384, 3]),
+        ];
+        let ands = |stages: &[Stage]| stages.iter().map(|s| s.circuit.ands).sum::<usize>();
+        for asym in [false, true] {
+            let engine = if asym { "asymmetric" } else { "authenticated" };
+            // The overhead alone: the server-key stage, and the key stages.
+            for suite in [CipherSuite::ChaCha20Poly1305Sha256, GCM] {
+                let keys = server_keys_stage(suite, &[0; 256], 0).unwrap();
+                let t = run_engine(asym, s0, &|e, sats| e.run(&server_keys_stage(suite, sats, 0)?, &[]).map(|_| ()));
+                println!(
+                    "MEASURE {engine} | {suite:?} | overhead: server keys | AND {} | rounds {} | messages {} | MB {:.3}",
+                    keys.circuit.ands,
+                    t.rounds,
+                    t.messages,
+                    t.bytes as f64 / 1e6
+                );
+            }
+            for k in [8usize, 32] {
+                let st = gcm_key_stage(&[0; 128], 0, k).unwrap();
+                let t = run_engine(asym, s0, &|e, sats| {
+                    let kiv = e.run(&server_keys_stage(GCM, sats, 0)?, &[])?.kept;
+                    e.run(&gcm_key_stage(&kiv[..128], 0, k)?, &[]).map(|_| ())
+                });
+                let alone = run_engine(asym, s0, &|e, sats| e.run(&server_keys_stage(GCM, sats, 0)?, &[]).map(|_| ()));
+                println!(
+                    "MEASURE {engine} | {GCM:?} | overhead: key stage K={k} | AND {} | rounds {} | messages {} | MB {:.3}",
+                    st.circuit.ands,
+                    t.rounds - alone.rounds,
+                    t.messages - alone.messages,
+                    (t.bytes - alone.bytes) as f64 / 1e6
+                );
+            }
+            for (name, lens) in &shapes {
+                for suite in [CipherSuite::ChaCha20Poly1305Sha256, GCM] {
+                    let recs: Vec<Vec<u8>> = lens
+                        .iter()
+                        .enumerate()
+                        .map(|(i, len)| {
+                            let mut inner = if *len == 3 { vec![1, 0] } else { vec![b'x'; len - 1] };
+                            inner.push(if *len == 3 { 21 } else { 23 });
+                            seal_in(suite, &s0, i as u64, &inner)
+                        })
+                        .collect();
+                    let (stages, products) = sizing(suite, lens);
+                    let start = std::time::Instant::now();
+                    let (v, t) = run_stream_in(suite, asym, &recs, s0);
+                    assert!(v.iter().all(|x| x.pass));
+                    let k = if suite == GCM { gcm_powers(&lens.iter().map(|l| gcm_blocks(*l)).collect::<Vec<_>>()).unwrap() } else { 0 };
+                    println!(
+                        "MEASURE {engine} | {suite:?} | {name} | K {k} | AND {} (+ {products} F_p products) | rounds {} | messages {} | MB {:.3} | wall ms {}",
+                        ands(&stages),
+                        t.rounds,
+                        t.messages,
+                        t.bytes as f64 / 1e6,
+                        start.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+    }
+
     /// `cargo test -p pqtlsn-mpc --lib -- respcheck::tests::rounds_and_bytes --ignored --nocapture`:
     /// the check's rounds and bytes on two in-process parties, every triple and abit made on
     /// demand, for the streams of the study's table (inner plaintext bytes per record), both engines.
@@ -1874,6 +2382,44 @@ mod cost {
         for n in [1usize, 3, 6] {
             let per = n * (key_block + record + gate) + (n - 1) * fold + mac;
             eprintln!("{n} records: {} AND with the server keys, {per} without", per + server_keys);
+        }
+        for l in [331usize, 16384] {
+            let (stages, _) = sizing(CipherSuite::ChaCha20Poly1305Sha256, &[l]);
+            let (gates, wires): (usize, u64) =
+                stages[1..].iter().fold((0, 0), |(g, w), s| (g + s.circuit.gates.len(), w + u64::from(s.circuit.wires)));
+            eprintln!("ChaCha20 one record of {l} bytes: {gates} gates, {wires} wires over its segment's stages");
+        }
+    }
+
+    /// `cargo test -p pqtlsn-mpc --lib -- respcheck::cost::gcm_stage_and_counts --ignored --nocapture`:
+    /// the AND gates of each stage of the AES-128-GCM check: the server keys, each key stage, and
+    /// one record's verdict by inner-plaintext length under each count of powers that holds it
+    /// (a record's cost does not depend on its neighbours: one program per record in the stage),
+    /// and a followed `KeyUpdate`.
+    #[test]
+    #[ignore = "measurement"]
+    fn gcm_stage_and_counts() {
+        let gcm = CipherSuite::Aes128GcmSha256;
+        let server_keys = server_keys_stage(gcm, &[0; 256], 0).unwrap().circuit.ands;
+        let next_secret = next_secret_stage(&[0; 256], 0).unwrap().circuit.ands;
+        let mut prg = Prg::new(&[0x3d; 32], 0);
+        for k in [8usize, 32] {
+            let key = gcm_key_stage(&[0; 128], 0, k).unwrap().circuit.ands;
+            eprintln!("GCM K={k}: key stage {key} AND; server keys {server_keys}; a followed KeyUpdate: next secret {next_secret} + server keys {server_keys} + key stage {key} = {}", next_secret + server_keys + key);
+            for l in [3usize, 6, 27, 331, 496, 992, 4096, 16384, 16624] {
+                let m = gcm_blocks(l);
+                let Ok((g, _)) = gcm_class(k, m) else { continue };
+                let mut rec = vec![0x17, 3, 3];
+                rec.extend(u16::try_from(l + 16).unwrap().to_be_bytes());
+                rec.extend(prg.bytes(l + 16));
+                let st = gcm_record_stage(&vec![0; 1408 + 128 * k], &[0; 96], k, 0, 0, &[rec]).unwrap();
+                eprintln!(
+                    "GCM K={k} record of {l} bytes (m {m}, G {g}): {} AND, {} gates, {} wires",
+                    st.circuit.ands,
+                    st.circuit.gates.len(),
+                    st.circuit.wires
+                );
+            }
         }
     }
 }

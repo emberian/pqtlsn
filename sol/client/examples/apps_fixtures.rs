@@ -490,6 +490,9 @@ fn main() {
         "close_template": ix_json(&bix.close_template(requester, req)),
         // The escrow page's pool request deadline: the client's default for its limits.
         "deadline_slots": pqtlsn_sol_client::answer::deadline_slots(1, rq::default_limits(1).1).to_string(),
+        // And for the response limit the page declares for a larger response (its weather preset,
+        // 8 KiB): [bytes, slots].
+        "deadline_slots_for": ([8192u32].map(|b| serde_json::json!([b, pqtlsn_sol_client::answer::deadline_slots(1, b).to_string()]))),
         // The fees the escrow page offers by default, as the client does for a seat it knows no
         // floors of (`answer::default_fees`): [template bytes, checked, seat fee, prover fee].
         "default_fees": default_fees,

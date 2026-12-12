@@ -19,6 +19,8 @@ test("offsets, tags and lengths are the wire crate's", () => {
   assert.equal(R.REQUEST.N_QUERIES, at("N_QUERIES"));
   assert.equal(R.REQUEST.SUITE, at("SUITE"));
   assert.equal(R.REQUEST.MAX_QUERIES, L.request_consts.MAX_QUERIES);
+  assert.equal(R.REQUEST.BUFFER_RECORDS, L.request_consts.BUFFER_RECORDS);
+  assert.equal(R.RECORD_COST, L.fees.RECORD_COST);
   assert.equal(R.RELEASE, L.tags.RELEASE);
   assert.equal(R.OPEN, L.tags.OPEN);
   assert.equal(R.RELEASE_LEN, L.limits["ix::RELEASE_LEN"]);
@@ -34,6 +36,44 @@ test("the open budget beside a release is the wire crate's", () => {
     assert.equal(R.openAfterRelease(0, s), R.openAfterRelease(1, s));
     assert.equal(R.openAfterRelease(99, s), R.openAfterRelease(8, s));
   }
+});
+
+/** A simulator of `Open`s costing `rate` units a byte and `fixed` a transaction (opening.rs's
+ *  test `sim`), recording the budgets asked. */
+const simOf = (rate, fixed, asked) => async (b) => {
+  asked.push(b);
+  const u = fixed + rate * b;
+  return u > 1400000 ? { outOfUnits: true } : { units: u };
+};
+
+test("pick is opening::pick: the same budgets on the Rust unit tests' simulators", async () => {
+  assert.deepEqual([R.TARGET_CU, R.MAX_SIMULATIONS, R.FLOOR], [1330000, 3, 64]);
+  // an_optimistic_constant_shrinks_then_grows_and_is_remembered
+  let asked = [];
+  const p = await R.pick(14336, 0xffffffff, null, simOf(99, 20000, asked));
+  assert.deepEqual(asked, [14336, 7168, 13056]);
+  assert.equal(p.budget, 13056);
+  assert.ok(p.units <= R.TARGET_CU);
+  const again = [];
+  const q = await R.pick(14336, 0xffffffff, p.memory, simOf(99, 20000, again));
+  assert.equal(again.length, 1, "remembered: one simulation");
+  assert.ok(q.units <= R.TARGET_CU && q.budget >= 12000);
+  // a_cheap_response_grows_past_the_constant_and_stops_at_its_end
+  asked = [];
+  const c = await R.pick(14336, 0xffffffff, null, simOf(20, 20000, asked));
+  assert.ok(c.budget > 3 * 14336 && c.units <= R.TARGET_CU, JSON.stringify([c, asked]));
+  asked = [];
+  const e = await R.pick(14336, 30001, null, simOf(20, 20000, asked));
+  assert.deepEqual([e.budget, asked.length], [30001, 2]);
+  // nothing_fitting_sends_the_floor_and_a_refusal_is_the_reason
+  asked = [];
+  const f = await R.pick(14336, 0xffffffff, null, simOf(1000000, 0, asked));
+  assert.deepEqual([f.budget, f.units, asked.length], [R.FLOOR, null, R.MAX_SIMULATIONS]);
+  await assert.rejects(R.pick(14336, 0xffffffff, null, async () => ({ refused: "WRONG_STATE" })), /WRONG_STATE/);
+  // The rest of a fresh response: each record's ciphertext and RECORD_COST (finish::work_left).
+  const rec = (n) => Uint8Array.from([0x17, 3, 3, n >> 8, n & 255, ...new Uint8Array(n)]);
+  assert.equal(R.restOfResponse(Uint8Array.from([...rec(100), ...rec(16400)])), 2 * 256 + 84 + 16384);
+  assert.equal(R.restOfResponse(rec(100).subarray(0, 50)), null);
 });
 
 test("release and open fit one legacy transaction; no buffer gets none", () => {

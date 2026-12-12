@@ -24,8 +24,8 @@ code disagree, the code is right and the document is the bug.
 - **Not on mainnet.** The procedure is [`sol/DEPLOY.md`](../sol/DEPLOY.md). Open: who holds the upgrade authority.
 - **Not built:** a seat bond; mode T (the seat releases the single-use ML-KEM decapsulation key and the chain
   re-derives the whole handshake) and several seats per session on-chain, both parked (§12);
-  `TLS_AES_256_GCM_SHA384` on-chain (the program opens `TLS_CHACHA20_POLY1305_SHA256` and, for self-proving
-  requests until the response check reads it, `TLS_AES_128_GCM_SHA256`); responses above `MAX_BUFFER`; `share_root` out of the statement; a
+  `TLS_AES_256_GCM_SHA384` on-chain (the program opens `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256`,
+  for every request, checked or not); responses above `MAX_BUFFER`; `share_root` out of the statement; a
   warning, before a request is created, that the response will be public.
 
 ## 1. The base: what a session gives the chain
@@ -162,7 +162,7 @@ credential stays in the requester's process, a private part of its request recor
   applies the rule at its slot; a seat applies it at its finalized slot at the hello and again before it endorses, so
   no session runs for a later prover inside the window. Why the later provers are named in the request, and not
   "the first, then anyone": an application that accepts answers only from provers it lists (a consumer, a sentry's
-  or a lockfile attestation's lists, an escrow bet's neutral provers: `accept::Accept`) checks the request's
+  or a lockfile attestation's lists, an escrow payment's neutral provers: `accept::Accept`) checks the request's
   submitter against its own list when it takes the answer (`Record`, `Fill`, `Submit`). A request that fell open to
   any key after a window would let a stranger commit an answer the application refuses: the request spent, its
   requester paying for a reading nobody can use. With the later provers in the request, a keeper serving such an
@@ -709,7 +709,7 @@ Common to every configuration. The program checks itself: the serving seat's end
 `pad_commit`; every record's tag under keys it derives; that the opened bytes are the committed buffer; HTTP framing
 and extraction, with a full JSON tokenizer; the statement's program, cluster (the genesis the seat's owner declared at
 `CreateSeat`), request, submitter, serving seat, `server_id`, template, engine, policy, and its time within
-`STATEMENT_SKEW` of the chain's clock (§3). The assumptions: ChaCha20-Poly1305 tags, Keccak-256, Jorts Everyday80 one-time unforgeability
+`STATEMENT_SKEW` of the chain's clock (§3). The assumptions: ChaCha20-Poly1305 and AES-128-GCM tags, Keccak-256, Jorts Everyday80 one-time unforgeability
 (80-bit quantum), the seat's WebPKI roots and the server certificate's signature (classical), a uniform pad, and the
 notary's own (README, "What the proofs assume"). Classical parts: the server's certificate, every Solana signature,
 consensus, the silent-OT setup. The response is public after RELEASED. Each party trusts the RPC provider it uses for
@@ -911,9 +911,9 @@ Each reads answers of the base program and adds its own rule.
   deployed program's crates.io dependencies from its `Cargo.lock`, names the seats it accepts and deposits a DREGG
   bounty per missing reading. Every entry matched gives COMPLETE; an accepted seat naming another checksum gives
   FAILED. It says "these are the registry's files" and joins a verified build through the lockfile's digest.
-- **Escrow** ([`ESCROW.md`](ESCROW.md), `sol/escrow`). Two named parties stake DREGG on a web value; the bet pins the
-  question, each party's own seat and one to eight neutral seats. A party's own seat never counts for that party;
-  the opponent's own seat outranks the neutral seats; contradictions and silence refund.
+- **Conditional payments** ([`ESCROW.md`](ESCROW.md), `sol/escrow`). A payer locks DREGG, released to a payee if a
+  web value meets a condition by a deadline and refunded otherwise. Only readings that meet the condition count: one
+  through the payer's own seat releases, or `q` of the neutral seats both named; the payee's own seat never counts.
 - **Feeds** ([`FEEDS.md`](FEEDS.md), `sol/feeds`). Topics and their latest readings per seat, sponsorships with a
   bounty that rises with staleness, tallies, signed values, a `no_std` reader library and a fetcher. Each reader
   combines one-seat sessions under its own seat list, server-key pins and rule.
@@ -928,7 +928,7 @@ Each reads answers of the base program and adds its own rule.
   A full buffer's rent is about 0.174 SOL at mainnet's 2,575 lamports a byte, returned at `CloseBuffer`. One session
   of 22 crates.io readings moved 1,495 MB in 33.8 s, 65 to 67 % less than 22 checked sessions
   (`BATCH_BUILD_2026-12-12.md` §3). Only
-  `TLS_CHACHA20_POLY1305_SHA256` opens on-chain.
+  `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` open on-chain.
 - **v1 transactions** (4,096 bytes, SIMD-0385) carry writes, the release and open where the cluster has them; devnet
   has them.
 - **Requests:** 1 to 32 per session to one server, each one joint record of at most 16,383 bytes
@@ -939,7 +939,31 @@ Each reads answers of the base program and adds its own rule.
 **Measured:** the buffer is a 32-byte head naming the request, the seat's 1,028-byte endorsement, then the records with
 their headers and tags. Opening costs about 93 CU a byte (116 under AES-128-GCM, 207 and 231 with eight queries) and
 8.2k a record (3.7k under AES-128-GCM; `a_record_s_open_cost_is_measured`), budgeted as 256 bytes a record
-(`ix::RECORD_COST`); a response cut into one-byte records opens in 6 transactions. Settlement is 9.6k CU. The `Open` that concludes a request and every `Settle` each log one
+(`ix::RECORD_COST`); a response cut into one-byte records opens in 6 transactions. Those are the costs of reading every
+byte. **Early exit:** a query takes its value at its first occurrence unless it asks for the whole body
+(`pqtlsn_sol_extract::WHOLE`, a byte of the query, so fixed at `CreateRequest` and seen by every consumer that compares
+its queries); once every query of a response holds its value, the rest of that response's body is counted by its
+framing and not parsed, and those bytes of an application-data record (its type read from its last 64 bytes) are only
+authenticated: 14.0 CU a byte under ChaCha20-Poly1305, 27.5 under AES-128-GCM (`ix::absorb_cu`). A 16.5 kB response
+with its value in its first kB opens in one `Open` of 0.27M CU (ChaCha20, one query; 0.38M with eight; 0.50M and 0.61M
+under AES-128-GCM) against 2 to 4 `Open`s of 1.57M to 4.0M when the value is last
+(`an_early_value_opens_in_fewer_transactions_and_is_measured`). The answer then means "the first occurrence; the rest
+not parsed" (`request::FIRST_MATCH`, each entry's `ENTRY_FIRST_MATCH`); every other decision (the commit rule, the
+framing, FAULTED, INCOMPLETE, OVER_LIMIT, each response of a list on its own) is the one full reading makes
+(`sol/client/tests/open_early_exit.rs`). A repeated key after the value, or a body that is not one JSON value after it,
+is where the two differ: the server authors every byte, so this matters only for a server that splices fragments a
+user controls into its JSON (a key injected before the real one); a consumer that needs the duplicate refused asks
+`WHOLE` queries. The applications and the example consumer accept the first match. **The budget is searched, not
+assumed:** what a byte costs depends on its content (nesting, escapes, a response ending, an early value), so before
+each `Open` the stock client, the seat's daemon and the pages pick the largest byte budget whose simulation fits under
+95% of the compute cap (`pqtlsn_sol_seat::opening::pick`, mirrored in `seat/web/release.js`): from the program's
+constant, or from the units a byte cost in the last `Open` of the same request, growing while there is headroom and
+halving when the simulation runs out, at most three simulations an `Open`, 64 bytes when nothing fits (which always
+advances). The constants (`ix::open_budget`, `RECORD_COST`, `opener_cu`) seed the first guess and price the fee; a
+released request is never stuck on an optimistic one (the devnet red of 2026-12-12: a crates.io batch at ~99 CU a byte
+against the 89 assumed, every `Open` out of units), and a cheap response opens in fewer transactions
+(`the_client_s_simulated_budget_opens_any_response_under_the_cap`). (`sol_remaining_compute_units`, which would let
+`Open` stop by itself, is not active on mainnet or devnet.) Settlement is 9.6k CU. The `Open` that concludes a request and every `Settle` each log one
 `pqtlsn/request` event (state, result code, request, seat, submitter, slot, first value; `docs/LAYOUTS.md`): 640 CU
 for a 115-byte event (a 2-byte value), of which the `sol_log_data` charge is 429 (100, plus 100 a field, plus a
 CU a byte); a 128-byte value adds 126 bytes to log and to copy (LiteSVM, the same build with and without the

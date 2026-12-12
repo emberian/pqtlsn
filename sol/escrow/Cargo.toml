@@ -1,6 +1,6 @@
 [package]
 name = "pqtlsn-escrow"
-description = "A two-sided escrow on a web value read through sol-pqtlsn: two parties stake DREGG, each pins its own notary seat and both pin neutral ones, and the chain settles on the readings"
+description = "Conditional payments on a web value read through sol-pqtlsn: DREGG released to a payee if a reading through the payer's own seat or the neutral seats meets the condition by a deadline, refunded to the payer otherwise"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

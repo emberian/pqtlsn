@@ -198,7 +198,17 @@ poll_s   = 10
 ```
 
 `pqtlsn-sol prover run` loops until stopped (`--rounds N` stops after N, `--every-s` overrides `poll_s`) and exits
-non-zero if any request it took failed. Receipts go to `$PQTLSN_SOL_HOME/<profile>/receipts/<request>.pqtlsn`.
+non-zero if any request it took failed. It does not wait out `poll_s` for new work: it subscribes to the program's
+open pool requests on the RPC endpoint's websocket (`programSubscribe`, the same filters as its listing, at the
+profile's commitment), and a request created or reopened starts its next round at once (at most one round a second,
+however many open). The websocket is the one Solana's tools use: a validator on this host serves it on the port after
+its RPC port (`--rpc-port 8899`, websockets on 8900), an `https://` endpoint at the same host, port and path
+(`wss://`). The poll stays, for the chores and for whenever the websocket is not there: a websocket that is absent,
+refuses the subscription or drops is said once (`no subscription to the program's open pool requests (...)`) and
+tried again after 1 s, doubling to 60 s, while the rounds run every `poll_s`; when it is back, `subscribed to ...`.
+So `poll_s` only bounds how soon a chore is done and how a websocket outage costs; the subscription carries what a
+request waits for. A keeper waiting for the prover it named (`answer::awaited`) wakes the same way, on its request's
+`accountSubscribe`, polling every 5 s while subscribed and every second while not. Receipts go to `$PQTLSN_SOL_HOME/<profile>/receipts/<request>.pqtlsn`.
 Its ML-DSA-87 key is long-term, `$PQTLSN_SOL_HOME/<profile>/prover.seed`, and its pin is printed at start: give it
 to seats that serve listed provers only (RUNNING_A_SEAT.md) and to a relay that serves a list (a relay otherwise
 admits a prover by the request its Solana key may commit: "The relay", below).

@@ -10,6 +10,9 @@ members = [
     "../seat/wasm",
     # The explorer page's extractor (pqtlsn-sol-extract as wasm; seat/build.sh builds it too).
     "../explorer/wasm",
+    # The explorer's hashes and record openers (RustCrypto as wasm, embedded in explorer/crypto-wasm.js
+    # by seat/build.sh).
+    "../explorer/crypto-wasm",
 ]
 
 [workspace.package]

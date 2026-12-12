@@ -8,12 +8,15 @@
 //! * one block, [`Artifact::Aes128Cipher`] / [`Artifact::Aes256Cipher`]
 //!   (`PqTlsn.Circuit.Aes.cipher_circuit_eval`, FIPS 197 Algorithm 1, the 32-AND S-box of Boyar
 //!   and Peralta, ePrint 2009/191);
-//! * a product in `GF(2^128)`, [`Artifact::Gf128Mul`] (`PqTlsn.Circuit.Gf128.gf128_circuit_eval`,
-//!   NIST SP 800-38D §6.3).
+//! * the tag from `H`, `E_K(J0)` and the GHASH blocks, [`Program::gcm_tag`]
+//!   (`gcm_tag_k{K}_g{G}`, theorem `PqTlsn.Circuit.GcmCheck.gcm_tag_eval` with
+//!   `gcm_tag_is_sp800_38d`: SP 800-38D's tag when its slots hold `GHASH`'s blocks reversed),
+//!   whose products in `GF(2^128)` are [`Artifact::Gf128Mul`]
+//!   (`PqTlsn.Circuit.Gf128.gf128_circuit_eval`, NIST SP 800-38D §6.3).
 //!
 //! What is composed here, in Rust, and checked by the tests below against NIST SP 800-38D test
-//! vectors and against `pqtlsn_crypto` rather than proved: the counter blocks, the XOR with the
-//! plaintext, and the order of the GHASH products.
+//! vectors and against `pqtlsn_crypto` rather than proved: the counter blocks of
+//! [`request_stage`] and the XOR of the keystream with the plaintext.
 //!
 //! # One record in two stages
 //!
@@ -21,8 +24,8 @@
 //! `E_K(inc32^i(J0))` for `i = 1, 2, ..` XORed with the plaintext; the ciphertext is opened to every
 //! party, `H` and `E_K(J0)` stay secret as kept wires. [`tag_stage`]: the GHASH input blocks (the
 //! record header as AAD, the ciphertext, the lengths) are public by then, so each product of a
-//! public block with a secret power of `H` is linear and the replay folds it to XORs; only the
-//! powers of `H` and the Horner steps cost AND gates ([`ghash`], Paterson and Stockmeyer).
+//! public block with a secret power of `H` is linear and the replay folds it to XORs; only the odd
+//! powers of `H` and the Horner steps cost AND gates (Paterson and Stockmeyer, [`tag_class`]).
 //!
 //! Nothing here uses a passively secure multiplication: unlike the ChaCha20-Poly1305 path, whose
 //! Poly1305 runs on Gilboa-multiplied additive shares of the powers of `r` and is trusted only
@@ -41,7 +44,7 @@ use crate::circuit::{const_bytes, Bit, Builder};
 use crate::gadgets::Bits;
 use crate::garble::{Handle, Output, Stage};
 use crate::session::{request_plaintext, stage_id, Config};
-use crate::xorand::Artifact;
+use crate::xorand::{Artifact, Program};
 use pqtlsn_crypto::tls13::CipherSuite;
 use pqtlsn_tls::request::ByteClass;
 
@@ -82,83 +85,15 @@ pub fn aes_block(b: &mut Builder, round_keys: &[Bit], block: &[Bit]) -> Bits {
     artifacts(key_bits).1.circuit().instantiate(b, &x)
 }
 
-/// A GCM block (byte `j` bit `t` at `8 j + t`, least significant first, as everywhere in the
-/// builder) to its coefficients (`x^c` at `c`: bit `7 - c % 8` of byte `c / 8`, SP 800-38D §6.3),
-/// and back: the map is its own inverse.
+/// The tag program for a record of `m` GHASH blocks: of the emitted `(K, G)`, the `K` that spends
+/// the fewest secret products in `GF(2^128)` (`floor((K - 1) / 2)` odd powers and
+/// `ceil(m / K) - 1` Horner steps, [`crate::respcheck::gcm_products`]; 8 on a tie), then the
+/// smallest `G` with `K G >= m`: `(K, G, program)`. `None` past 1,056 blocks (no TLS 1.3 record).
 #[must_use]
-pub fn block_coeffs(bits: &[Bit]) -> Bits {
-    assert_eq!(bits.len(), 128);
-    (0..128).map(|c| bits[8 * (c / 8) + 7 - c % 8]).collect()
-}
-
-/// `x • y` in `GF(2^128)`, on coefficients.
-pub fn gf128_mul(b: &mut Builder, x: &[Bit], y: &[Bit]) -> Bits {
-    assert_eq!((x.len(), y.len()), (128, 128));
-    let mut inp = x.to_vec();
-    inp.extend_from_slice(y);
-    Artifact::Gf128Mul.circuit().instantiate(b, &inp)
-}
-
-/// Secret products (2,187 AND each) [`ghash`] spends on `m` blocks with `k` baby steps: the odd
-/// powers `H^3, H^5, .., H^k` and `ceil(m / k) - 1` Horner steps. A square costs no AND: every
-/// row of the multiplier then ANDs a form with itself, which the replay folds (`v & v = v`).
-#[must_use]
-pub fn products(m: usize, k: usize) -> usize {
-    (k - 1) / 2 + m.div_ceil(k).saturating_sub(1)
-}
-
-/// The baby-step count `k` of [`ghash`] for `m` blocks, minimising [`products`].
-#[must_use]
-pub fn baby_steps(m: usize) -> usize {
-    (1..=m.max(1)).min_by_key(|k| products(m, *k)).unwrap_or(1)
-}
-
-/// Secret products [`ghash`] spends on `m` blocks.
-#[must_use]
-pub fn ghash_products(m: usize) -> usize {
-    products(m, baby_steps(m))
-}
-
-/// `GHASH_H(X_1 .. X_m) = X_1 H^m + X_2 H^(m-1) + .. + X_m H` (SP 800-38D Algorithm 2, expanded) for
-/// public blocks and a secret `H`, on coefficients. With `c_j = X_(m+1-j)`, the polynomial
-/// `sum_j c_j H^j` is evaluated by Paterson and Stockmeyer: `H^1 .. H^k` (an even power as the
-/// square of its half, which costs no AND; an odd one as a product with `H`), the groups
-/// `sum_r c_(kg+r) H^r` as products with public blocks (no AND), and Horner in `H^k` over the
-/// groups (`ceil(m / k) - 1` products). See [`products`].
-pub fn ghash(b: &mut Builder, h: &[Bit], blocks: &[[u8; 16]]) -> Bits {
-    assert_eq!(h.len(), 128);
-    let m = blocks.len();
-    if m == 0 {
-        return vec![Bit::ZERO; 128];
-    }
-    let k = baby_steps(m);
-    let mut powers: Vec<Bits> = vec![h.to_vec()];
-    while powers.len() < k {
-        let r = powers.len() + 1;
-        let next = if r.is_multiple_of(2) { gf128_mul(b, &powers[r / 2 - 1], &powers[r / 2 - 1]) } else { gf128_mul(b, &powers[r - 2], h) };
-        powers.push(next);
-    }
-    let coeff = |j: usize| block_coeffs(&const_bytes(&blocks[m - j]));
-    let groups = m.div_ceil(k);
-    let inner = |b: &mut Builder, g: usize| -> Bits {
-        let mut acc = vec![Bit::ZERO; 128];
-        for r in 1..=k {
-            let j = k * g + r;
-            if j > m {
-                break;
-            }
-            let t = gf128_mul(b, &coeff(j), &powers[r - 1]);
-            acc = b.xor_many(&acc, &t);
-        }
-        acc
-    };
-    let mut acc = inner(b, groups - 1);
-    for g in (0..groups - 1).rev() {
-        let step = gf128_mul(b, &acc, &powers[k - 1]);
-        let add = inner(b, g);
-        acc = b.xor_many(&step, &add);
-    }
-    acc
+pub fn tag_class(m: usize) -> Option<(usize, usize, Program)> {
+    let k = crate::respcheck::gcm_powers(&[m]).ok()?;
+    let (g, _) = crate::respcheck::gcm_class(k, m).ok()?;
+    Some((k, g, Program::gcm_tag(k, g)?))
 }
 
 /// `nonce || be32(counter)` with a secret nonce and a public counter.
@@ -210,17 +145,21 @@ pub fn request_stage(cfg: &Config, key_iv: &[Handle], seq: u64, inner: &[u8], cl
 }
 
 /// The tag `GHASH_H(aad, ciphertext) xor E_K(J0)` (SP 800-38D Algorithm 4, steps 5-6) from the
-/// kept `H || E_K(J0)` of [`request_stage`], opened to every party.
+/// kept `H || E_K(J0)` of [`request_stage`] (byte order), opened to every party: the emitted
+/// `gcm_tag_k{K}_g{G}` of [`tag_class`] on them and the GHASH blocks reversed in its slots.
 #[must_use]
 pub fn tag_stage(cfg: &Config, kept: &[Handle], seq: u64, aad: &[u8], ciphertext: &[u8]) -> Stage {
     let n = cfg.computing();
     assert_eq!(kept.len(), 256);
-    let mut b = Builder::new();
-    let h = b.carried(128);
-    let ej0 = b.carried(128);
     let blocks = pqtlsn_crypto::gcm::ghash_blocks(aad, ciphertext);
-    let s = ghash(&mut b, &block_coeffs(&h), &blocks);
-    let tag = b.xor_many(&block_coeffs(&s), &ej0);
+    let (k, g, program) = tag_class(blocks.len()).expect("a TLS 1.3 record has at most 1,041 GHASH blocks");
+    let mut b = Builder::new();
+    let mut x = b.carried(256);
+    for blk in blocks.iter().rev() {
+        x.extend(const_bytes(blk));
+    }
+    x.resize(256 + 128 * k * g, Bit::ZERO);
+    let tag = program.prog().instantiate(&mut b, &x);
     Stage {
         id: stage_id("tag-aes-gcm", &[&cfg.suite.id().to_be_bytes(), &[n as u8], &seq.to_be_bytes(), aad, ciphertext]),
         circuit: b.finish(),
@@ -295,6 +234,18 @@ mod tests {
         }
     }
 
+    /// A GCM block's bits in byte order to its coefficients (`x^c` at `c`: bit `7 - c % 8` of byte
+    /// `c / 8`), and back.
+    fn block_coeffs(bits: &[Bit]) -> Bits {
+        (0..128).map(|c| bits[8 * (c / 8) + 7 - c % 8]).collect()
+    }
+
+    fn gf128_mul(b: &mut Builder, x: &[Bit], y: &[Bit]) -> Bits {
+        let mut inp = x.to_vec();
+        inp.extend_from_slice(y);
+        Artifact::Gf128Mul.circuit().instantiate(b, &inp)
+    }
+
     #[test]
     fn gf128_circuit_matches_native_and_folds_a_public_operand() {
         let mut prg = pqtlsn_crypto::rng::Prg::new(&[3u8; 32], 0);
@@ -313,19 +264,37 @@ mod tests {
         }
     }
 
-    /// GHASH on the circuit against `pqtlsn_crypto::gcm::ghash` for 0 .. 40 blocks, and the
-    /// number of secret products against [`ghash_products`].
+    /// The tag stage (`gcm_tag_k{K}_g{G}` of [`tag_class`]) against `pqtlsn_crypto::gcm::ghash`
+    /// xor `E_K(J0)` for random `H`, `E_K(J0)`, AADs and ciphertexts from 0 bytes to a TLS 1.3
+    /// record's largest, and its AND gates against the products [`tag_class`] chose; one changed
+    /// ciphertext byte changes the tag.
     #[test]
-    fn ghash_circuit_matches_native() {
+    fn the_tag_stage_is_ghash_xor_ej0() {
         let mut prg = pqtlsn_crypto::rng::Prg::new(&[5u8; 32], 0);
-        let h: [u8; 16] = prg.bytes(16).try_into().unwrap();
-        for len in [0usize, 1, 15, 16, 17, 100, 300, 600] {
-            let aad = prg.bytes(5);
+        let cfg = Config::new(pqtlsn_crypto::tls13::NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, crate::session::Mode::TwoParty);
+        for (alen, len) in
+            [(0usize, 0usize), (5, 1), (5, 15), (5, 16), (5, 17), (20, 100), (5, 300), (5, 600), (5, 1009), (5, 4096), (5, 16384), (5, 16624)]
+        {
+            let (h, e): ([u8; 16], [u8; 16]) = (prg.bytes(16).try_into().unwrap(), prg.bytes(16).try_into().unwrap());
+            let aad = prg.bytes(alen);
             let ct = prg.bytes(len);
-            let blocks = pqtlsn_crypto::gcm::ghash_blocks(&aad, &ct);
-            let (out, c) = run(&h, |b, i| block_coeffs(&ghash(b, &block_coeffs(i), &blocks)));
-            assert_eq!(out, pqtlsn_crypto::gcm::ghash(&h, &aad, &ct), "{len} bytes");
-            assert_eq!(c.ands, 2187 * ghash_products(blocks.len()), "{len} bytes");
+            let st = tag_stage(&cfg, &(0..256).collect::<Vec<Handle>>(), 0, &aad, &ct);
+            let mut carried = bytes_to_bits(&h);
+            carried.extend(bytes_to_bits(&e));
+            let w = st.circuit.eval(&carried);
+            let tag = bits_to_bytes(&st.outputs[0].bits.iter().map(|o| Circuit::read(&w, *o)).collect::<Vec<_>>());
+            let want: Vec<u8> = pqtlsn_crypto::gcm::ghash(&h, &aad, &ct).iter().zip(&e).map(|(a, b)| a ^ b).collect();
+            assert_eq!(tag, want, "{alen} + {len} bytes");
+            let m = pqtlsn_crypto::gcm::ghash_blocks(&aad, &ct).len();
+            let (k, _, _) = tag_class(m).unwrap();
+            assert_eq!(st.circuit.ands, 2187 * crate::respcheck::gcm_products(&[m], k).unwrap(), "{alen} + {len} bytes");
+            if len > 0 {
+                let mut other = ct.clone();
+                other[len / 2] ^= 1;
+                let st = tag_stage(&cfg, &(0..256).collect::<Vec<Handle>>(), 0, &aad, &other);
+                let w = st.circuit.eval(&carried);
+                assert_ne!(bits_to_bytes(&st.outputs[0].bits.iter().map(|o| Circuit::read(&w, *o)).collect::<Vec<_>>()), want);
+            }
         }
     }
 
@@ -502,14 +471,18 @@ mod tests {
                 let (sched, block) = if kl == 128 { (1280, 5120) } else { (1664, 7168) };
                 assert_eq!(rq.circuit.ands, sched + block * (2 + (len + 1).div_ceil(16)));
                 let m = 2 + (len + 1).div_ceil(16);
-                assert_eq!(tg.circuit.ands, 2187 * ghash_products(m));
+                let (k, g, _) = tag_class(m).unwrap();
+                let products = crate::respcheck::gcm_products(&[m], k).unwrap();
+                assert_eq!(tg.circuit.ands, 2187 * products);
+                // Before the emitted tag program: the Rust-composed GHASH took any baby-step count.
+                let before = (1..=m).map(|k| (k - 1) / 2 + m.div_ceil(k) - 1).min().unwrap();
                 println!(
-                    "{:?} {len} B: request {} AND, tag {} AND ({} products), {:.1} AND/byte",
+                    "{:?} {len} B: request {} AND, tag {} AND (K {k}, G {g}, {products} products; any K: {before}), {:.1} AND/byte (any K: {:.1})",
                     suite,
                     rq.circuit.ands,
                     tg.circuit.ands,
-                    ghash_products(m),
-                    (rq.circuit.ands + tg.circuit.ands) as f64 / len as f64
+                    (rq.circuit.ands + tg.circuit.ands) as f64 / len as f64,
+                    (rq.circuit.ands + 2187 * before) as f64 / len as f64
                 );
             }
         }

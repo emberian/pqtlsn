@@ -348,9 +348,18 @@ impl World {
         d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&self.prover.unwrap_or(*requester));
         self.served_by(&mut d, seat);
         d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap());
-        let digests: Vec<[u8; 32]> =
-            names.iter().map(|(k, v, _)| rs::template_digest(&Keccak256, rs::SOURCE_CRATES_IO, HOST, k.as_bytes(), v.as_bytes()).unwrap()).collect();
-        d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&pqtlsn_wire::digest::requests_digest(&Keccak256, &digests).unwrap());
+        // The list a keeper's session sends, built by the keeper's own code (`Request::templates`
+        // of its requests: every one before the last without `Connection: close`), and the digests
+        // it names each response by: what the request's template is made of.
+        let pairs: Vec<(String, String)> = names.iter().map(|(k, v, _)| (k.to_string(), v.to_string())).collect();
+        let requests = pqtlsn_sol_client::cli::sentry::version_requests(std::str::from_utf8(HOST).unwrap(), &pairs).unwrap();
+        let (_, digests, list) = pqtlsn_cli::notarize::Request::templates(&requests).unwrap();
+        assert_eq!(
+            pqtlsn_sol_client::cli::sentry::list_templates(HOST, &pairs).unwrap(),
+            digests,
+            "the keeper names each response by the session's own digest"
+        );
+        d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&list);
         d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
         d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&999u64.to_le_bytes());
         for (k, qk) in q.iter().enumerate() {

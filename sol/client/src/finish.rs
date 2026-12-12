@@ -24,6 +24,7 @@ use crate::ctx::Ctx;
 use crate::net::Landed;
 use crate::out::{b58, Out};
 use crate::profile::Res;
+use pqtlsn_sol_seat::opening;
 use pqtlsn_sol_seat::soltx::{Address, Instruction, Keypair};
 use pqtlsn_sol_wire::account::request as rq;
 use std::time::{Duration, Instant};
@@ -184,12 +185,22 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
     let ix = ctx.ix()?;
     let start = Instant::now();
     let mut landed = Vec::new();
+    // The committed records (they never change) and what the last `Open` learned of their cost.
+    let mut records: Option<Vec<u8>> = None;
+    let mut memory = None;
     loop {
         let d = request(ctx, req)?;
         match d[rq::STATE] {
             rq::RELEASED => {
-                let budget = crate::open_budget(d[rq::SUITE], usize::from(d[rq::N_QUERIES]));
-                let l = ctx.chain.send("open", &[ix.open(payer.address(), *req, &d, key_at(&d, rq::BUFFER), budget)], &[payer])?;
+                let buffer = key_at(&d, rq::BUFFER);
+                if records.is_none() {
+                    records = Some(ctx.chain.owned("buffer", &buffer, &ctx.base())?);
+                }
+                let r = records.as_deref().and_then(|r| r.get(rq::BUFFER_RECORDS..)).unwrap_or(&[]);
+                let make = |b: u32| vec![ix.open(payer.address(), *req, &d, buffer, b)];
+                let picked = pick_open(ctx, payer, &d, r, crate::open_budget(d[rq::SUITE], usize::from(d[rq::N_QUERIES])), memory, &make)?;
+                memory = picked.memory;
+                let l = ctx.chain.send("open", &make(picked.budget), &[payer])?;
                 out.note(l.line());
                 landed.push(l);
             }
@@ -209,22 +220,30 @@ pub fn open(ctx: &Ctx, payer: &Keypair, req: &Address, wait: Duration, out: &Out
     }
 }
 
-/// Compute units kept beside a request's last `Open` for what finishes it in the same transaction
-/// ([`open_finishing`]): the requester's `Settle`, `CloseBuffer` and `CloseRequest` (28,439-28,589
-/// measured together in LiteSVM), or the prover's `Settle` and `CloseBuffer`, with room.
-pub const FINISH_ROOM: u32 = 40_000;
-
-/// The bytes of a request of `n_queries` queries whose session ran `suite` an `Open` opens beside
-/// [`FINISH_ROOM`], as `open_budget_after_release` beside the release's room.
-#[must_use]
-pub fn open_budget_beside_finish(suite: u8, n_queries: usize) -> u32 {
-    crate::open_budget_beside(suite, n_queries, FINISH_ROOM)
+/// The budget of the next `Open` of the released request at `d` (its buffer's records `records`,
+/// from `rq::BUFFER_RECORDS`): the largest whose transaction, `make(budget)`, a simulation fits
+/// under the compute target ([`opening::pick`]), starting from `model` (the program's constant:
+/// [`crate::open_budget`], or `open_budget_after_release` beside a release) or from what the last
+/// `Open` of the request learned (`memory`), capped by the rest of the response ([`work_left`]).
+/// At most [`opening::MAX_SIMULATIONS`] simulations; a refusal for another reason is returned.
+pub fn pick_open(
+    ctx: &Ctx,
+    payer: &Keypair,
+    d: &[u8],
+    records: &[u8],
+    model: u32,
+    memory: Option<u64>,
+    make: &dyn Fn(u32) -> Vec<Instruction>,
+) -> Res<opening::Picked> {
+    let cap = work_left(d, records).unwrap_or(u32::MAX);
+    opening::pick(model, cap, memory, |b| ctx.chain.simulate_units(&make(b), &[payer]).unwrap_or_else(opening::Sim::Refused))
 }
 
 /// The `Open` budget the rest of the released request at `d` takes, its buffer's records being
 /// `records` (the buffer's bytes from `rq::BUFFER_RECORDS`): what is left of the record being
-/// opened, then for each record after it its ciphertext and the fixed cost per record
-/// (`sol/program`'s `OpenState::open` charges the same). `None` if the request's open state or the
+/// opened, then for each record after it its ciphertext and the fixed cost per record, as the fee
+/// model counts them ([`crate::open_budget`] bytes an `Open`; what [`open_cost`] prices). The
+/// program meters each `Open` by the units left, so this is an estimate of how many it takes. `None` if the request's open state or the
 /// records do not read.
 #[must_use]
 pub fn work_left(d: &[u8], records: &[u8]) -> Option<u32> {
@@ -329,17 +348,18 @@ pub fn results(ctx: &Ctx, req: &Address, d: &[u8]) -> Res<ResultsAccount> {
 }
 
 /// Open the released response of `req` to its conclusion as [`open`] does, `payer` paying, and
-/// send `finish` with its last `Open` when they fit one transaction: when the rest of the records
-/// fits the budget beside [`FINISH_ROOM`] ([`work_left`], from the request and its buffer as read
-/// before anything is sent) and the finish creates no DREGG account, the last transaction carries
-/// the `Open` and the finish (one transaction fewer). A larger rest is opened by full `Open`s until
-/// it fits. Somebody else's `Open` that lands first refuses the whole transaction; the request is
-/// then read again and finished as it stands.
+/// send `finish` with its last `Open` when they fit one transaction: each `Open`'s budget is the
+/// largest a simulation fits ([`pick_open`]), and when it covers the rest of the response and the
+/// finish creates no DREGG account, that `Open` and the finish go in one transaction (one fewer;
+/// the compute target leaves the finish its room). Otherwise the `Open` goes alone. A finish that
+/// does not fit, or somebody else's `Open` that lands first, refuses the whole transaction; the
+/// request is then read again and finished as it stands.
 pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish, wait: Duration, out: &Out) -> Res<Opened> {
     let ix = ctx.ix()?;
     let me = payer.address();
     let start = Instant::now();
     let mut landed = Vec::new();
+    let (mut records, mut memory): (Option<Vec<u8>>, Option<u64>) = (None, None);
     loop {
         let d = request(ctx, req)?;
         match d[rq::STATE] {
@@ -354,38 +374,45 @@ pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish,
                 return Opened::read(ctx, req, landed);
             }
         }
-        let n = usize::from(d[rq::N_QUERIES]);
         let buffer = key_at(&d, rq::BUFFER);
-        let records = ctx.chain.owned("buffer", &buffer, &ctx.base())?;
-        let fits = records.get(rq::BUFFER_RECORDS..).and_then(|r| work_left(&d, r)).is_some_and(|w| w <= open_budget_beside_finish(d[rq::SUITE], n));
+        if records.is_none() {
+            records = Some(ctx.chain.owned("buffer", &buffer, &ctx.base())?);
+        }
+        let r = records.as_deref().and_then(|r| r.get(rq::BUFFER_RECORDS..)).unwrap_or(&[]);
         let (settle, requester_token) = settle_ixs(ctx, &me, req, &d, out)?;
         let mine = match finish {
             Finish::Requester => key_at(&d, rq::REQUESTER) == me,
             Finish::Prover => key_at(&d, rq::SUBMITTER) == me,
         };
-        if !(fits && mine && settle.len() == 1) {
-            let budget = crate::open_budget(d[rq::SUITE], n);
-            let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, budget)], &[payer])?;
+        // The largest budget a simulation fits ([`pick_open`]); it concludes the request when it
+        // covers the rest of the response.
+        let make = |b: u32| vec![ix.open(me, *req, &d, buffer, b)];
+        let picked = pick_open(ctx, payer, &d, r, crate::open_budget(d[rq::SUITE], usize::from(d[rq::N_QUERIES])), memory, &make)?;
+        memory = picked.memory;
+        let last = ix.open(me, *req, &d, buffer, picked.budget);
+        let plain_open = |landed: &mut Vec<Landed>| -> Res<()> {
+            let l = ctx.chain.send("open", std::slice::from_ref(&last), &[payer])?;
             out.note(l.line());
             landed.push(l);
+            Ok(())
+        };
+        let ends = work_left(&d, r).is_some_and(|w| picked.units.is_some() && picked.budget >= w);
+        if !(ends && mine && settle.len() == 1) {
+            plain_open(&mut landed)?;
             continue;
         }
-        let last = ix.open(me, *req, &d, buffer, open_budget_beside_finish(d[rq::SUITE], n));
-        // The conclusion as the last `Open` leaves it (the requester's transaction closes the
-        // account and its results account, so they are read from a simulation first).
+        // The conclusion as that `Open` leaves it (the requester's transaction closes the account
+        // and its results account, so they are read from a simulation first).
         let results_at = ix.results_of(req, &d);
         let watched: Vec<Address> = [*req].into_iter().chain(results_at).collect();
         let mut after = ctx.chain.simulate_after(std::slice::from_ref(&last), &[payer], &watched)?.into_iter();
         let concluded_d = after.next().flatten().map(|a| a.data).filter(|c| concluded(c[rq::STATE]));
         let results_d = ResultsAccount { address: results_at.unwrap_or_default(), data: after.next().flatten().map(|a| a.data).unwrap_or_default() };
         let Some(concluded_d) = concluded_d else {
-            // It does not conclude with this budget after all: a full `Open`, and look again.
-            let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, crate::open_budget(d[rq::SUITE], n))], &[payer])?;
-            out.note(l.line());
-            landed.push(l);
+            plain_open(&mut landed)?;
             continue;
         };
-        let mut ixs = vec![last];
+        let mut ixs = vec![last.clone()];
         ixs.extend(settle);
         let what = match finish {
             Finish::Requester => {
@@ -414,7 +441,11 @@ pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish,
             }
             // Another `Open` (anyone may send one) landed first: as the request now stands.
             Err(e) if request(ctx, req).is_ok_and(|now| now != d) => out.note(format!("request {}: {e}; reading it again", b58(req))),
-            Err(e) => return Err(e.into()),
+            // The finish beside it does not fit (or fails): the `Open` alone, and look again.
+            Err(e) => {
+                out.note(format!("request {}: {e}; opening without the finish", b58(req)));
+                plain_open(&mut landed)?;
+            }
         }
     }
 }

@@ -158,7 +158,7 @@ fn concluded(state: u8, names: &[(&[u8], &[u8])], responses: &[Vals<'_>], date: 
     d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
     d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&PROVER);
     d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&sid());
-    let digests: Vec<[u8; 32]> = names.iter().map(|(c, v)| template_digest(&Keccak256, SRC, HOST, c, v).unwrap()).collect();
+    let digests = list_digests(names);
     d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&pqtlsn_wire::digest::requests_digest(&Keccak256, &digests).unwrap());
     d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
     d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&42u64.to_le_bytes());
@@ -199,7 +199,14 @@ fn fulfilled(krate: &[u8], num: &[u8], sum: &[u8], created: &[u8], yanked: &[u8]
 
 fn terms<'a>(ids: &'a [[u8; 32]], provers: &'a [u8], krate: &'a [u8], version: &'a [u8]) -> Terms<'a> {
     let template = template_digest(&Keccak256, SRC, HOST, krate, version).unwrap();
-    Terms { source: SRC, server_ids: ids.as_flattened(), accept: accept(provers), root: INTEL_ROOT, template, krate, version }
+    let template_kept = template_digest_at(&Keccak256, SRC, HOST, krate, version, false).unwrap();
+    Terms { source: SRC, server_ids: ids.as_flattened(), accept: accept(provers), root: INTEL_ROOT, template, template_kept, krate, version }
+}
+
+/// The template digests of a session's list of crates.io readings of `names`, as the session's
+/// requests are: every one before the last without `Connection: close`.
+fn list_digests(names: &[(&[u8], &[u8])]) -> Vec<[u8; 32]> {
+    names.iter().enumerate().map(|(i, (c, v))| template_digest_at(&Keccak256, SRC, HOST, c, v, i + 1 == names.len()).unwrap()).collect()
 }
 
 fn read(d: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
@@ -313,7 +320,7 @@ fn every_term_of_a_reading_is_checked() {
 #[test]
 fn a_batch_reading_is_its_own_response() {
     let names: [(&[u8], &[u8]); 3] = [(b"ahash", b"0.8.11"), (b"serde", b"1.0.215"), (b"keccak", b"0.1.5")];
-    let digests: Vec<[u8; 32]> = names.iter().map(|(c, v)| template_digest(&Keccak256, SRC, HOST, c, v).unwrap()).collect();
+    let digests = list_digests(&names);
     let resp: [Vals<'_>; 2] = [(b"ahash", b"0.8.11", SUM_A, CREATED, b"false"), (b"serde", b"1.0.215", SUM_A, CREATED, b"true")];
     let (d, r) = concluded(rq::UNANSWERED, &names, &resp, NOW - 5);
     let ids = [sid()];
@@ -325,6 +332,11 @@ fn a_batch_reading_is_its_own_response() {
     let x = read(&d, 1, &digests, &r).expect("serde from response 1");
     assert_eq!((x.yanked, x.date, x.request), (true, NOW - 5, REQ));
     assert_eq!(read(&d, 0, &digests, &r), Err(refuse::TEMPLATE), "response 0 is ahash's request");
+    // Each request standing alone (each closing the connection) is a list no session sends: a
+    // seat refuses it, and its digest is not the request's.
+    let alone: Vec<[u8; 32]> = names.iter().map(|(c, v)| template_digest(&Keccak256, SRC, HOST, c, v).unwrap()).collect();
+    assert_ne!(alone[1], digests[1]);
+    assert_eq!(read(&d, 1, &alone, &r), Err(refuse::TEMPLATE), "the standalone form at serde's place");
     assert_eq!(read(&d, 2, &digests, &r), Err(refuse::NO_RESPONSE), "response 2 never came whole");
     let mut swapped = digests.clone();
     swapped.swap(0, 1);
@@ -338,6 +350,30 @@ fn a_batch_reading_is_its_own_response() {
     let mut cut = d.clone();
     cut[entry_at(1) + rq::ENTRY_FLAGS] = 0;
     assert_eq!(read(&cut, 1, &digests, &r), Err(refuse::NO_RESPONSE));
+}
+
+/// A batch's list as [`request_text_at`] writes it is one a seat takes (every request but the last
+/// without a `Connection` header, the last closing it); the same readings each as a request of one
+/// are not.
+#[test]
+fn a_batch_list_is_written_as_a_seat_takes_it() {
+    let names: [(&[u8], &[u8]); 3] = [(b"ahash", b"0.8.11"), (b"serde", b"1.0.215"), (b"keccak", b"0.1.5")];
+    let host = core::str::from_utf8(HOST).unwrap();
+    let list = |last: &dyn Fn(usize) -> bool| -> Vec<pqtlsn_tls::request::Request> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, (c, v))| {
+                let mut out = [0u8; MAX_REQUEST];
+                let n = request_text_at(SRC, HOST, c, v, last(i), &mut out).unwrap();
+                pqtlsn_tls::request::Request::new(&out[..n], &[])
+            })
+            .collect()
+    };
+    let batch = list(&|i| i + 1 == names.len());
+    assert!(pqtlsn_tls::request::check_requests(&batch, host).is_ok());
+    assert_eq!(pqtlsn_tls::request::list_digest(&batch), pqtlsn_wire::digest::requests_digest(&Keccak256, &list_digests(&names)).unwrap());
+    assert!(pqtlsn_tls::request::check_requests(&list(&|_| true), host).is_err(), "each closing the connection");
 }
 
 /// The response an instruction reads is `index, n` and `n` digests, `index < n <= 32`.
@@ -604,6 +640,7 @@ fn batch(d: &[u8], entries: usize) -> Result<Batch, u32> {
         accept: accept(&[]),
         root: INTEL_ROOT,
         template: batch_digest(&BATCH),
+        template_kept: [0; 32],
         krate: b"",
         version: b"",
     };
@@ -659,7 +696,16 @@ fn every_term_of_a_batch_reading_is_checked() {
     assert_eq!(edit(&|d| d[rq::RESULT_KIND] = TYPE_STRING), Err(refuse::VALUE));
     // A crates.io reading is not a batch, and the other way round.
     let ids = [osv_sid()];
-    let t = Terms { source: SRC, server_ids: ids.as_flattened(), accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], krate: b"", version: b"" };
+    let t = Terms {
+        source: SRC,
+        server_ids: ids.as_flattened(),
+        accept: accept(&[]),
+        root: INTEL_ROOT,
+        template: [0; 32],
+        template_kept: [0; 32],
+        krate: b"",
+        version: b"",
+    };
     assert_eq!(batch_of(&good(), [1; 32], &t, NOW, 5), Err(refuse::TERMS));
     let t = Terms { source: SOURCE_OSV, ..t };
     assert_eq!(

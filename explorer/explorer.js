@@ -484,7 +484,7 @@ function requestFields(r, addr, resultsData) {
   // account (read at its seeded address), as account::response reads them.
   const responses = L.responses(r, addr, P(), resultsData);
   const responseRows = responses.map((x) => h("tr", {}, h("td", {}, x.i),
-    h("td", {}, !concluded ? h("span", { class: "dim" }, "not concluded") : x.read ? [`read whole · ${codeWords(x.entry.code, L.L)}`, x.entry.code ? `, query ${x.entry.query}` : ""] : h("span", { class: "dim" }, "not read to its end")),
+    h("td", {}, !concluded ? h("span", { class: "dim" }, "not concluded") : x.read ? [`read whole · ${codeWords(x.entry.code, L.L)}`, x.entry.code ? `, query ${x.entry.query}` : "", x.entry.firstMatch ? " · first match (the body after the value not parsed)" : ""] : h("span", { class: "dim" }, "not read to its end")),
     h("td", {}, x.read && x.entry.date ? when(Number(x.entry.date)) : "—"),
     ...r.queries.map((_, k) => {
       const v = x.values?.[k];
@@ -520,6 +520,7 @@ function requestFields(r, addr, resultsData) {
     ["response limit", `${limitWords(H.MAX_RESPONSE_RECORDS, C.LARGEST_RECORDS, "records")}, ${limitWords(H.MAX_RESPONSE_BYTES, C.MAX_BUFFER, "bytes")} of records`],
     ["over the limit", H.OVER ? h("span", { class: "warn" }, "yes: the committed records cross a limit (the server sent more than the request allowed)") : "no"],
     concluded ? ["responses read whole", `${H.RESPONSES} of ${H.N_REQUESTS}`] : null,
+    concluded && H.FIRST_MATCH ? ["first match", "a value taken at its first occurrence; the rest of its body not parsed (FIRST_MATCH)"] : null,
     H.STATE === S.UNANSWERED ? ["response that did not match", H.RESULT_RESPONSE >= H.N_REQUESTS ? `none: bytes followed the last response (${H.RESULT_RESPONSE})` : `${H.RESULT_RESPONSE}, query ${H.RESULT_QUERY}`] : null,
   ]), h("h3", {}, "Queries"), table(["#", "query"], queryRows),
     h("h3", {}, H.N_REQUESTS > 1 ? `Responses and the program's results (${H.N_REQUESTS})` : "The response and the program's results"),

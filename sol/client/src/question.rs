@@ -125,6 +125,11 @@ pub struct RequestArgs {
     /// POST this file's bytes as the body (without it the request is a GET).
     #[arg(long)]
     pub data: Option<std::path::PathBuf>,
+    /// Connect to this address (`IP:PORT`) instead of resolving the URL's host; repeat for more,
+    /// tried in order. The server's name is still the URL's: its SNI, its certificate's name and
+    /// the `Host` header, which the seat checks and the request's template carries.
+    #[arg(long = "connect-to", value_name = "IP:PORT")]
+    pub connect_to: Vec<std::net::SocketAddr>,
 }
 
 impl RequestArgs {
@@ -143,6 +148,7 @@ impl RequestArgs {
                 r.headers.clone_from(&self.headers);
                 r.redact_headers = redact.to_vec();
                 r.data.clone_from(&body);
+                r.url.pin.clone_from(&self.connect_to);
                 Ok(r)
             })
             .collect()

@@ -50,8 +50,9 @@ use crate::error::{cheat, Check, MpcError, Result};
 use crate::garble::{wire_rows, Handle, Output, Stage, StageResult};
 use crate::party::{Fault, Party};
 use pqtlsn_crypto::ct::{ct_eq, mask128};
-use pqtlsn_crypto::keccak::{sha3_256_parts, Sponge};
+use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::ot::aes_hash::GarbleHash;
+use pqtlsn_crypto::parallel_hash::digest_u128s;
 
 const GARBLER: usize = 1;
 const EVALUATOR: usize = 0;
@@ -93,28 +94,17 @@ fn and_gates(c: &crate::circuit::Circuit) -> impl Iterator<Item = (usize, usize,
     })
 }
 
+/// Customization of the check's digests ([`digest_u128s`]).
+const CHECK_DIGEST: &[u8] = b"pqtlsn/krrw/check/v2";
+
 /// `H(M[c_g])` over all gates: the opening of shares that must equal the peer's.
 fn mac_digest(c: &AuthBits, peer: usize) -> [u8; 32] {
-    let mut s = Sponge::new(136, 0x06);
-    s.absorb(b"pqtlsn/krrw/check");
-    for g in 0..c.len() {
-        s.absorb(&c.mac(g, peer).to_le_bytes());
-    }
-    let mut d = [0u8; 32];
-    s.squeeze(&mut d);
-    d
+    digest_u128s(CHECK_DIGEST, c.len(), |g| c.mac(g, peer))
 }
 
 /// What the peer's [`mac_digest`] must be if its shares equal ours: `H(K[c] xor c Delta)`.
 fn expected_digest(c: &AuthBits, peer: usize, delta: u128) -> [u8; 32] {
-    let mut s = Sponge::new(136, 0x06);
-    s.absorb(b"pqtlsn/krrw/check");
-    for g in 0..c.len() {
-        s.absorb(&(c.key(g, peer) ^ (delta & mask128(c.bits[g] == 1))).to_le_bytes());
-    }
-    let mut d = [0u8; 32];
-    s.squeeze(&mut d);
-    d
+    digest_u128s(CHECK_DIGEST, c.len(), |g| c.key(g, peer) ^ (delta & mask128(c.bits[g] == 1)))
 }
 
 /// One two-party stage garbled before its inputs exist ([`Party::krrw_garble`]): what each party

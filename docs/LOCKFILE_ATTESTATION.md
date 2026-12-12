@@ -433,8 +433,8 @@ SUBJECT=<the consumer program local up printed>
 # seat running that image on that platform (seat/image/RELEASES.json lists the published ones). The lists are fixed
 # at Create: `pqtlsn-sol measurements follow` reports an attestation that misses a new release, never changes it.
 # The bounty per reading defaults to what a keeper pays out for it at the stock fees (lockfile::default_bounty:
-# 81.9 DREGG for a checked self-proved reading; with --prover listed, a listed prover's fee and the seat's for a
-# pool request, 174.72 DREGG), so a keeper never loses by default. --bounty sets another.
+# its share of a checked batch of 12 readings, the batch a stock seat admits: 19.39 DREGG self-proved; with --prover
+# listed, a listed prover's fee and the seat's for a pool request, 55.346375 DREGG), so a keeper never loses by default. --bounty sets another.
 # The closure of --package (default: the lockfile's only path package), its members' Cargo.toml read beside it.
 pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile Cargo.lock --package pqtlsn-sol-consumer --seat mine --quorum 1 --as-authority
 # A keeper with its own key and DREGG reads each wanted entry, asking up to four seats the attestation and its
@@ -456,7 +456,10 @@ pqtlsn-sol lockfile verify --subject $SUBJECT --lockfile Cargo.lock --seat mine 
 `lockfile keep` follows the same crates.io etiquette as `sentry keep`: one API request per reading, one a second,
 with the template's `User-Agent: pqtlsn/0.1`. It reads the entries in batches: as many `(crate, version)` GETs in
 one session as the largest response limit holds (`MAX_BUFFER`, about 21 version documents at the 3,028 bytes the
-probe of 2026-12-12 measured), sized by its own probe of the registry (two requests, made once per process). An
+probe of 2026-12-12 measured), sized by its own probe of the registry (two requests, made once per process), and of
+those as many as the seats the batch lists admit, by the seat's own booking rule against the seat's budget
+(`--seat-memory-mib`, default 4,096, the stock seat's; a seat the profile runs by its `serve.memory_budget_mb`): 12
+at a stock seat, 21 at 6 GiB (REGISTRY_SENTRY.md, "One request per reading, batched"). An
 entry whose response was not read whole stays wanted and is read again next round.
 
 ### The watch
@@ -547,7 +550,7 @@ overhead, `getMinimumBalanceForRentExemption`, 2026-12-12):
 |---|---|---|---|
 | a notarized crates.io session | 6.5 to 9.4 s; 4 keeper transactions for a 3-kB response (create_request carrying `Track` for a new artifact, the commitment and buffer writes in 2, and one settlement carrying `Record`, `Fill` and a yank's flag before settle, close_buffer and close_request) and the seat's release, which carries the first open; 0.71 to 1.07 M CU, the open most of it | | |
 | seat fee and the builders' 5 % | 81.9 DREGG at the stock checked floor (`fees::Floors::SEAT`) | keeper, to the seat's owner and the builders | |
-| bounty | by default exactly that, 81.9 DREGG (`lockfile::default_bounty`) | payer, to the reading's requester | |
+| bounty | by default the keeper's share of a stock seat's batch of 12, 19.39 DREGG (`lockfile::default_bounty`) | payer, to the reading's requester | |
 | artifact | 319 B and the names: 331 B for serde 1.0.215, 1,181,925 lamports | the first tracker | no: shared by every later reading of the version |
 | the latest reading's slot, once a second reading is the latest | 263 B, 677,225 lamports | `Record`'s caller | no |
 | a yank's slot, only for a yanked reading neither the first nor the latest | 263 B, 677,225 lamports | `Record`'s caller | no |
@@ -571,7 +574,8 @@ hit flagged once:
 |---|---:|---:|---:|
 | crates.io entries attested (of the lockfile's) | 163 (of 167) | 224 (of 579) | 224 (of 1,026) |
 | permanent rent per new entry (its artifact) | 1,707,193 lamports | 1,708,202 lamports | 1,709,926 lamports |
-| notarized sessions (checksum batches + OSV batches) | 9 (8 + 1) | 12 (11 + 1) | 12 (11 + 1) |
+| notarized sessions at stock seats, 4,096 MiB (checksum batches + OSV batches) | 15 (14 + 1) | 20 (19 + 1) | 20 (19 + 1) |
+| notarized sessions at 6 GiB seats | 9 (8 + 1) | 12 (11 + 1) | 12 (11 + 1) |
 | the OSV batch: request bytes, list queries | 8,621 B, 3 | 11,880 B, 4 | 12,030 B, 1 |
 | DREGG to seats and builders (81.9 a session) | 13,431.6 | 18,427.5 | 18,427.5 |
 | flags (advisory + yank), 328 B each | 14 + 3 | 19 + 1 | 5 + 4 |
@@ -586,9 +590,13 @@ permanently and 0.234 / 0.810 / 1.435 SOL more for keepers to reclaim.
 The OSV batch session is priced as any self-proving reading (the stock floors price a pool request's template by
 the KiB, not a self request's); its MPC work is about 2 to 2.5 times a baseline session's (a 9 to 12 kB request,
 `docs/DESIGN.md` §10), an estimate. A version already read costs a later attestation nothing while it is POSTING
-(`Reuse` of the artifact's first or latest reading, up to quorum 2). Checksum readings go 21 to a session (`checksum_batch` at 3,028 bytes a response; the session of 22 crates.io
-readings measured on 2026-12-12 took 60,976 bytes of records, `BATCH_BUILD_2026-12-12.md` §3), so Squads v3's 164
-sessions become 9. The DREGG and SOL rows above are still the one-session-per-reading figures; a batch's fees are
+(`Reuse` of the artifact's first or latest reading, up to quorum 2). Checksum readings go at most 21 to a session
+(`checksum_batch` at 3,028 bytes a response; the session of 22 crates.io readings measured on 2026-12-12 took 60,976
+bytes of records, `BATCH_BUILD_2026-12-12.md` §3), and as many of those as the seat admits: 12 at a stock seat's
+4,096 MiB, whose booking of a 21-reading batch (5,950 to 5,981 MiB) it refuses, 21 at 6 GiB. So Squads v3's 164
+sessions become 15 against stock seats (13 batches of 12 and one of 7, then the OSV batch) and 9 against 6 GiB ones
+(seven of 21 and one of 16); the counts are the keeper's rule (`cli::sentry::batch_size`) over the candidates'
+attested entries in order, not a measured run. The DREGG and SOL rows above are still the one-session-per-reading figures; a batch's fees are
 the one formula's for its count and limits, divided over its readings (`lockfile::default_bounty`).
 
 ## Prior work

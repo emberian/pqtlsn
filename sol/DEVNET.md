@@ -83,7 +83,9 @@ a second `seat run` on a seat's keys or restore its journal (`docs/RUNNING_A_SEA
   [3vsxLDKJ…](https://explorer.solana.com/tx/3vsxLDKJkRwGXn7BB7GUrYoxUHZD5k6PmiwhYDQ8VXEHUyHErkZckqnQS5z1oZ4ENHi2dFV6SXujiGVDZ65s5V8A?cluster=devnet), 15,029 CU), release keys good for 10,000,000 slots.
 - The prover's profile section: `min_fee` 0, `max_bond` 400 DREGG, servers `api.kraken.com`, `api.npmjs.org`,
   `crates.io`, seats `["bb2"]`, `poll_s` 20: it claims pool requests naming it or no prover, those under the response
-  check included (their bond is the seat fee and its builders' share).
+  check included (their bond is the seat fee and its builders' share). From the build of 2026-12-12 on it wakes on
+  api.devnet.solana.com's websocket (`wss://api.devnet.solana.com:443/`, `programSubscribe` at `confirmed`) when a
+  request opens, so a request no longer waits up to 20 s for its look; the 20 s poll is its fallback.
 - The keeper is a shell loop (`keeper-loop.sh`, 6 GB cap): each pass `pqtlsn-sol lockfile keep --rounds 1` (every
   OPEN attestation that accepts the bb2 seat: a notarized crates.io reading per entry, counted, the bounty to the
   keeper) and every tenth `pqtlsn-sol lockfile watch --rounds 1` (crates.io's index and OSV polled with ordinary

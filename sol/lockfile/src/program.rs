@@ -204,6 +204,15 @@ fn fill(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             accept: View(&a).accept(),
             root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
             template,
+            template_kept: pqtlsn_registry_sentry::template_digest_at(
+                &SolKeccak,
+                pqtlsn_registry_sentry::SOURCE_CRATES_IO,
+                s.name(),
+                krate.as_slice(),
+                version.as_slice(),
+                false,
+            )
+            .ok_or(no(refuse::EVIDENCE))?,
             krate: krate.as_slice(),
             version: version.as_slice(),
         };
@@ -486,6 +495,8 @@ fn batch<T>(
         accept: v.accept(),
         root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
         template,
+        // An OSV batch reading is one request.
+        template_kept: template,
         krate: &[],
         version: &[],
     };
@@ -521,6 +532,7 @@ fn yank_evidence(
         accept: View(&a).accept(),
         root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
         template,
+        template_kept: rs::template_digest_at(&SolKeccak, rs::SOURCE_CRATES_IO, s.name(), krate, version, false).ok_or(no(refuse::EVIDENCE))?,
         krate,
         version,
     };

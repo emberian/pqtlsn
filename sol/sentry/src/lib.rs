@@ -299,19 +299,22 @@ pub fn valid_host(h: &[u8]) -> bool {
 /// access policy asks of API clients, and nothing else.
 #[must_use]
 pub fn request_text(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: &mut [u8]) -> Option<usize> {
+    request_text_at(source, host, krate, version, true, out)
+}
+
+/// [`request_text`] as a request of a batch's list at its position: the list's last as it is, an
+/// earlier one without its `Connection: close` line (`last` false). A seat takes a list only so
+/// (`pqtlsn_tls::request::check_requests`: every request before the last carries no `Connection`
+/// header), the client builds the earlier ones so (`pqtlsn_cli::notarize::mpc_requests`), and a
+/// list's digest is of those templates: a response at an index before the last carries this form.
+#[must_use]
+pub fn request_text_at(source: u8, host: &[u8], krate: &[u8], version: &[u8], last: bool, out: &mut [u8]) -> Option<usize> {
     if source != SOURCE_CRATES_IO || !valid_host(host) || !valid_crate(krate) || !valid_version(version) {
         return None;
     }
-    let parts: [&[u8]; 8] = [
-        b"GET /api/v1/crates/",
-        krate,
-        b"/",
-        version,
-        b" HTTP/1.1\r\nHost: ",
-        host,
-        b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n",
-        b"Connection: close\r\n\r\n",
-    ];
+    let close: &[u8] = if last { b"Connection: close\r\n\r\n" } else { b"\r\n" };
+    let parts: [&[u8]; 8] =
+        [b"GET /api/v1/crates/", krate, b"/", version, b" HTTP/1.1\r\nHost: ", host, b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n", close];
     let mut at = 0;
     for p in parts {
         out.get_mut(at..at + p.len())?.copy_from_slice(p);
@@ -434,7 +437,13 @@ where
 /// private range): `u32 len || text || u32 0`, big-endian (crates.io readings).
 #[must_use]
 pub fn encoded_template(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: &mut [u8; MAX_REQUEST + 8]) -> Option<usize> {
-    let n = request_text(source, host, krate, version, &mut out[4..4 + MAX_REQUEST])?;
+    encoded_template_at(source, host, krate, version, true, out)
+}
+
+/// [`encoded_template`] of [`request_text_at`].
+#[must_use]
+pub fn encoded_template_at(source: u8, host: &[u8], krate: &[u8], version: &[u8], last: bool, out: &mut [u8; MAX_REQUEST + 8]) -> Option<usize> {
+    let n = request_text_at(source, host, krate, version, last, &mut out[4..4 + MAX_REQUEST])?;
     out[..4].copy_from_slice(&(n as u32).to_be_bytes());
     out[4 + n..8 + n].copy_from_slice(&[0; 4]);
     Some(n + 8)
@@ -443,8 +452,15 @@ pub fn encoded_template(source: u8, host: &[u8], krate: &[u8], version: &[u8], o
 /// The template digest a reading of (crate, version) at `host` carries.
 #[must_use]
 pub fn template_digest<H: Keccak>(h: &H, source: u8, host: &[u8], krate: &[u8], version: &[u8]) -> Option<[u8; 32]> {
+    template_digest_at(h, source, host, krate, version, true)
+}
+
+/// The template digest a reading of (crate, version) at `host` carries at its position in a
+/// batch's list ([`request_text_at`]): `last` true for the list's last (and a request of one).
+#[must_use]
+pub fn template_digest_at<H: Keccak>(h: &H, source: u8, host: &[u8], krate: &[u8], version: &[u8], last: bool) -> Option<[u8; 32]> {
     let mut buf = [0u8; MAX_REQUEST + 8];
-    let n = encoded_template(source, host, krate, version, &mut buf)?;
+    let n = encoded_template_at(source, host, krate, version, last, &mut buf)?;
     Some(pqtlsn_wire::digest::template_digest(h, &buf[..n]))
 }
 
@@ -698,7 +714,12 @@ pub struct Terms<'a> {
     /// The root the base program's attestation records are read under
     /// (`pqtlsn_sol_wire::deployment::ATTEST_ROOT` on-chain).
     pub root: [u8; 32],
+    /// The template digest of the reading as a list's last request, or a request of one
+    /// ([`template_digest`]; an OSV batch reading: the batch's).
     pub template: [u8; 32],
+    /// The same reading as an earlier request of a batch's list ([`template_digest_at`], `last`
+    /// false): what a response at an index before the list's last carries (crates.io readings).
+    pub template_kept: [u8; 32],
     pub krate: &'a [u8],
     pub version: &'a [u8],
 }
@@ -868,7 +889,10 @@ pub fn reading_of<H: Keccak, S: account::Sha256>(
     if !pqtlsn_sol_wire::accept::listed(t.server_ids, &server_id) {
         return Err(refuse::SERVER);
     }
-    if pqtlsn_wire::digest::requests_digest(h, at.digests) != arr32(data, rq::TEMPLATE) || at.digests.get(at.index) != Some(&t.template) {
+    // The response's template is the reading's in its place in the list: the last as it is, an
+    // earlier one without `Connection: close` (`template_digest_at`).
+    let template = if at.index + 1 == at.digests.len() { &t.template } else { &t.template_kept };
+    if pqtlsn_wire::digest::requests_digest(h, at.digests) != arr32(data, rq::TEMPLATE) || at.digests.get(at.index) != Some(template) {
         return Err(refuse::TEMPLATE);
     }
     if !same_queries(t.source, data.get(rq::QUERY..).ok_or(refuse::NOT_REQUEST)?, *data.get(rq::N_QUERIES).ok_or(refuse::NOT_REQUEST)?) {

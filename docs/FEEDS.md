@@ -15,7 +15,7 @@ part in anything below. What is built in `sol/feeds`:
 - the client: instruction builders `pqtlsn_sol_client::feeds`, and `pqtlsn-sol feeds ...` with the keeper
   `pqtlsn-sol feeds keep` (§3.1).
 
-The two-party escrow that was specified here is built separately, as `sol/escrow` ([`ESCROW.md`](ESCROW.md)).
+The escrow that was specified here is built separately, as conditional payments in `sol/escrow` ([`ESCROW.md`](ESCROW.md)).
 
 The base is one seat per session: a reading is one seat's word, and k comes from the reader combining independent
 readings (§4).
@@ -813,23 +813,62 @@ One process refreshes Latests of one topic, `--rounds` times, `--every-s` apart.
    sponsorships first, else at random. With every slot paid a reading of this second by machines it cannot ask, the
    round asks nothing and says so (`NO_SLOT`), unless `--tally` wants the reading anyway. With neither `--seat` nor a
    sponsorship, the profile's only seat;
-2. who proves: the keeper's own key where every list takes it (no prover listed, or it is one), a self-proving
+2. whether another keeper's refresh already takes its slot: it lists the topic's base requests in flight (one
+   `getProgramAccounts`, memcmp on the request magic and the topic's template digest; the state is read from what it
+   returns: memcmp takes one value, and OPEN and COMMITTED are two) and stands down (`IN_FLIGHT`, nothing asked) when
+   every slot the seats it would ask could be paid from is one those requests' `Record`s take first. Each request in
+   flight is played on a copy of each sponsorship as its `Record` would land now (`choose` for a reading dated now);
+   one that lists seats that would take different slots takes none (which seat serves it is not known yet), so a
+   keeper stands down only for slots surely taken. It counts a request only when its conclusion would be a reading of
+   the topic a seat would serve: it asks the topic's question (`reading::asks`: server, template, query, joint; a
+   topic of the same URL and another query is another question), is not the keeper's own, is OPEN and younger than one
+   session from its opening (`answer::session_slots`, plus the first prover's window for a pool request) or COMMITTED
+   before its release end, is before its deadline, and escrows a seat fee at least the lowest floor among its listed
+   seats (and, pooled, a prover fee at least the stock prover floor). A request it stood down for that is still open
+   past its session is overdue: its requester's requests are not stood down for for an hour. It re-reads the slots
+   just before `Record` (step 4) as before; nothing of this is on-chain. `--tally` (the reading is wanted anyway)
+   and a round with no sponsorship never stand down;
+3. who proves: the keeper's own key where every list takes it (no prover listed, or it is one), a self-proving
    request; otherwise a pool request listing up to four provers every list takes, the one whose last `Commit` is the
    most recent first, whose `prover run` answers it for the prover fee while the keeper follows the request
    (`pqtlsn_sol_client::answer::awaited`). The first may commit at once, the others once its window
    (`PROVER_WINDOW_SLOTS`) has passed; a first prover that let it pass is passed over by the process for an hour. A
    request listing one prover that commits nothing expires at its deadline (settled and closed then by the keeper). The request is made from the Topic account itself: its name,
    template digest and query, the server key `--spki`. The reading then matches the topic byte for byte;
-3. if the request is FULFILLED, it reads the sponsorships again and `Record`s it with those whose lists take the reading
+4. if the request is FULFILLED, it reads the sponsorships again and `Record`s it with those whose lists take the reading
    and that have a slot for it now (each bounty to the keeper's own DREGG account, the profile's: the keeper is the
    request's requester);
-4. it settles and closes the request (the seat fee to the seat's owner, the prover fee to the prover, the rent back).
+5. it settles and closes the request (the seat fee to the seat's owner, the prover fee to the prover, the rent back).
 
 It prints one line per round (with `--json`, one JSON object a line per round, then a closing object): the request,
 the state, the value and its date, whether it was recorded, the bounty paid, the Latest after it (`latest`: its
 address, value, date and count, read back), and the `Record` and `Attest` transactions with their compute units.
 
 With `--tally ADDR` it also `Attest`s each FULFILLED reading to that Tally before the request is closed.
+
+**What a hostile keeper can do with step 2.** It can open decoys: requests of the topic it never answers, to make
+honest keepers stand down while the feed goes stale. What a decoy costs, against what it buys:
+- it must look like a refresh a seat would take: the topic's exact question, and an escrow of at least a listed seat's
+  floor (with the stock floors about 69 to 93 DREGG and the builders' 5 %, more for a pool request's prover fee). The
+  escrow comes back at its deadline, so this is capital held, not spent; the request's rent (about 0.009 SOL for a
+  self request, more with a pool request's template buffer) also comes back at its close. Spent: its transaction fees,
+  5,000 lamports a signature and the priority fee, for the create and later the settlement and close;
+- it buys at most one session of silence (400 slots, 86 to 160 s; a pool decoy the first prover's window more), then
+  counts no more. To keep a topic silent the decoys must be renewed every session: about 540 to 1,000 a day, about
+  0.005 to 0.01 SOL of fees a day, with about one escrow held at a time;
+- and from the second decoy on, from fresh keys: a keeper that stood down for a request that then sat open past its
+  session ignores that requester for an hour. A fresh key needs its own SOL and DREGG accounts funded (two more
+  transactions and their rent, returned only if the attacker closes them) each time;
+- a pool decoy at the prover's floor is answered by any pool prover: it becomes a real refresh the attacker pays for,
+  seat and prover, and its `Record` pays the slot's accrual to the attacker's key as requester: that is not an attack
+  on the feed, it is a keeper;
+- honest keepers lose no bounty by standing down: the slot keeps accruing (to its cap) and the first refresh after
+  the decoys stop is paid it. What the attacker buys is staleness, at the price above; a reader that needs freshness
+  checks the Latest's date (§4) whatever keeps it.
+
+Without step 2, two honest keepers racing one slot each spend a session and the loser is paid a few seconds'
+accrual (§3, "A lost race pays little"); with it, the loser's session is not spent. The bound on the hostile side is
+the one above: renewal every session, real escrow, a fresh funded key per decoy after the first.
 
 **As run** on a local validator (Agave 4.0.2, 2026-12-10, with the commands of that date): the base program and `pqtlsn-feeds`, deployed `--final`
 (authority none); two seat daemons (seats A and B); api.kraken.com under its key of the day.

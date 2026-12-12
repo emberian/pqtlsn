@@ -228,15 +228,21 @@ fn bytemuck(v: &mut [u64]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), len) }
 }
 
+/// What `q` reads of `resp`, which it must accept: read whole (`WHOLE`) and at the value's first
+/// occurrence alike, with the same output.
 pub fn ok(q: &Query, resp: &[u8]) -> Output {
-    match run(q, resp) {
+    let whole = match run(&q.read_whole(), resp) {
         Ok(o) => o,
         Err(e) => panic!("refused with {e:?}: {}", String::from_utf8_lossy(resp)),
-    }
+    };
+    assert_eq!(run(q, resp), Ok(whole), "the first match differs from the whole reading: {}", String::from_utf8_lossy(resp));
+    whole
 }
 
+/// `q`, reading the whole body (`WHOLE`), refuses `resp` with `want`: the rules of the body after
+/// the value are the whole reading's.
 pub fn refused(q: &Query, resp: &[u8], want: Error) {
-    match run(q, resp) {
+    match run(&q.read_whole(), resp) {
         Err(e) if e == want => {}
         other => panic!("expected {want:?}, got {other:?}: {}", String::from_utf8_lossy(resp)),
     }

@@ -61,7 +61,8 @@ min_fee_per_kb = 50000000                     # added for each started kilobyte 
 # min_fee_per_request, min_fee_per_response_record, min_fee_per_response_kb: added for each request of a list after
 # the first, each record (checked) and started KiB its response limits allow beyond 3 records and 22 KiB (5 KiB and
 # the record that crosses them); min_fee_per_opened_record, min_fee_per_query_kb: each record opened, each further
-# query's KiB (0 for a stock seat: the Opens after its release are the prover's)
+# query's KiB (the seat may have to open the whole response itself: an unopened release pays it nothing)
+# open_lamports = 1000000                     # the most SOL it spends opening one released request (default 0.001)
 
 [devnet.seats.mine.serve]
 listen = "0.0.0.0:47910"
@@ -90,7 +91,8 @@ give an honest key.
 
 4. Run it under a service manager with its own user: `pqtlsn-sol seat run mine`. It posts each release itself,
    from the profile's keypair, at a priority fee of the profile's `priority_fee` or 10,000 micro-lamports per
-   compute unit, whichever is more, and settles what it is owed. At start, and every 30 s after, it releases what
+   compute unit, whichever is more, opens to its conclusion each response it released that nobody else opened
+   (below, "Fees and closing"), and settles what it is owed. At start, and every 30 s after, it releases what
    its release journal still owes (below). Tell the provers you serve where it listens
    (`tcp`): nothing on-chain carries a network address.
 
@@ -122,9 +124,9 @@ The seat refuses, at the prover's hello and before any work, every request that 
   (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`), plus the list's and the response limits' terms
   (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`, `min_fee_per_opened_record`,
   `min_fee_per_query_kb`; a client declares the limits its probe of the server saw, or 3 records and 5 KiB a request,
-  which the session floor covers with the record that crosses them). Left out, they are the stock floors, 67, 91 and
+  which the session floor covers with the record that crosses them). Left out, they are the stock floors, 67, 92 and
   4.2 DREGG: the owner's, set above what a session, a checked session (with the two server `KeyUpdate`s the check
-  follows at most) and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (30, 54 and 4.1
+  follows at most) and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (42, 67 and 4.1
   at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a $500,000 cap, a 50% margin),
   and what a client offers a seat it knows no floors of; 0 in all three serves any fee. The fee is the requester's
   offer, fixed in the request; set the minimums to what a session costs you (CPU, memory, the release's transaction
@@ -332,11 +334,20 @@ journals would each sign a different statement for one session id, and nothing c
 ## Fees and closing
 
 The seat fee is paid to the owner's DREGG token account at `Settle`, when the seat's release landed in its
-window, on every outcome but one: a NO_ANSWER of a request without the response check returns the seat fee to
-the requester (without the check a bad tag cannot be told from the prover's doing; DESIGN.md §4 has the table).
-Anyone
-may settle, and nobody is paid to, so `seat run` settles what it is owed itself: it reads each request it
-released and, once the request concluded or its open grace passed, settles it. To retire a seat: stop accepting
+window and the response was opened to its conclusion, on every outcome but two: a NO_ANSWER of a request without
+the response check, and a list's INCOMPLETE, return the seat fee to the requester (without the check a bad tag cannot
+be told from the prover's doing; DESIGN.md §4 has the table). A released request that nobody opens settles after its
+open grace (576,000 slots, at least a day) paying nobody, the seat included: no outcome was computed.
+
+So `seat run` opens what it released when nobody else has: every minute it reads the requests it released, and one
+still RELEASED on two rounds running (the prover had its turn) it opens to its conclusion, its own SOL paying the
+`Open`s, if what the rest costs at most (each `Open` a signature and a whole transaction's compute units at the
+profile's `priority_fee`) is within the seat entry's `open_lamports` (default 1,000,000 lamports, 0.001 SOL: the
+largest request the program admits, 28 `Open`s at eight queries, at 10,000 micro-lamports a unit; 0 never opens).
+A request over that budget is logged (`open_over_budget`) and left. It opens without first computing the outcome
+(the program decides it); an outcome that pays the seat nothing costs it at most that budget, and the floor's
+opening terms price what a request's limits let it cost. Anyone may settle, and nobody is paid to, so `seat run`
+settles what it is owed itself, once the request concluded. To retire a seat: stop accepting
 sessions and `pqtlsn-sol seat close mine`, at any time (`seat expire mine` first ends its key before its expiry slot); requests it serves are never released after that and
 expire, and the ones it released before still settle to the owner.
 

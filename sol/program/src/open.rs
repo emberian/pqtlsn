@@ -25,6 +25,17 @@
 //! out not to count leaves writes for a response past those that ended in the records that count
 //! ([`OpenState::responses`]), which the next one to end there overwrites.
 //!
+//! **Early exit.** A query takes its value at its first occurrence unless it asks for the whole body
+//! (`pqtlsn_sol_extract::WHOLE`): once every query of a response holds its value, the rest of that
+//! response's body is counted by its framing and not parsed ([`Extractor::skimming`]), and its bytes
+//! need no plaintext. Nor does anything after the TLS layer faulted or the splitter stopped. Such
+//! bytes of an application-data record ([`OpenState::read_type`], from its last bytes) are only
+//! authenticated (`Record::absorb`): the tag still covers every byte, the content type and padding
+//! are the ones read, and each response of a list exits on its own. The answer then means "the first
+//! occurrence; the rest not parsed" (`account::request::FIRST_MATCH`, each entry's
+//! `ENTRY_FIRST_MATCH`); every other decision (the commit rule, the framing, FAULTED, INCOMPLETE,
+//! OVER_LIMIT) is the one reading every byte makes (`sol/client/tests/open_early_exit.rs`).
+//!
 //! Anyone may open, with no lock: an `Open` carries no data but how far to go, so nothing an opener
 //! sends can change what is opened. Opening concludes after the last committed record, and then:
 //! * the records carry a whole HTTP response to every request, each answering every query: the

@@ -373,11 +373,21 @@ fn checked_session_traffic(
     shape: common::server::Shape<'static>,
     context: [u8; 32],
 ) -> (pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>, Option<Vec<Vec<u8>>>, u64, u64, u64) {
+    checked_session_in(CipherSuite::ChaCha20Poly1305Sha256, engine, shape, context)
+}
+
+/// [`checked_session_traffic`] under `suite` (the stand-in server answers under it).
+fn checked_session_in(
+    suite: CipherSuite,
+    engine: pqtlsn_mpc::session::Engine,
+    shape: common::server::Shape<'static>,
+    context: [u8; 32],
+) -> (pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>, Option<Vec<Vec<u8>>>, u64, u64, u64) {
     use pqtlsn_mpc::release::Ledger;
     use pqtlsn_mpc::session::ResponseCheck;
     let ledger = Ledger::new(std::time::Duration::from_secs(60));
     ledger.open(context);
-    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    let mut cfg = Config::new(NamedGroup::MlKem1024, suite, Mode::TwoParty);
     cfg.engine = engine;
     cfg.release = pqtlsn_wire::table::Release::Deferred;
     cfg.context = context;
@@ -434,6 +444,54 @@ fn a_checked_session_follows_a_server_key_update_and_commits_the_answer() {
         );
         let stale = Shape::Updated { http, updates: 1, stale: true };
         let (r, committed, _, _) = checked_session(engine, stale, [0x53; 32]);
+        assert!(r.is_err(), "{engine:?}: the prover committed a stream the check refuses");
+        assert_eq!(committed, None, "{engine:?}: nothing committed");
+    }
+}
+
+/// The response check under `TLS_AES_128_GCM_SHA256` in a session (`respcheck`'s GCM path): a
+/// deferred two-party session against the stand-in server answering under AES-128-GCM checks the
+/// answer under `tags+close` and commits its records, and they decrypt from the released `SATS_0`
+/// to the server's answer; a server `KeyUpdate` alone in its record is followed (the check derives
+/// `SATS_1`, its AES key and IV and a new key stage in the computation) and all five records are
+/// committed; the control, the server sealing past its update under the old key, numbered on:
+/// nothing committed. Both engines. Prints (`GCMSESSION`) AND gates and response-phase rounds.
+#[test]
+fn a_checked_aes128_gcm_session_commits_the_answer_and_follows_a_server_key_update() {
+    use common::server::Shape;
+    use pqtlsn_mpc::session::Engine;
+    let _g = serial();
+    let http = RESPONSE;
+    let gcm = CipherSuite::Aes128GcmSha256;
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        let (r, committed, ands, rounds, bytes) = checked_session_in(gcm, engine, Shape::Bytes(http), [0x71; 32]);
+        let n = r.unwrap_or_else(|e| panic!("{engine:?}, AES-128-GCM: {e:?}"));
+        let committed = committed.expect("committed");
+        assert_eq!(committed.len(), 3, "{engine:?}: a ticket, the answer, close_notify");
+        let opened = pqtlsn_mpc::notarize::decrypt_response(
+            gcm,
+            &n.release.server_application_traffic_secret,
+            &committed,
+            pqtlsn_wire::table::Check::TagsAndClose,
+        )
+        .unwrap();
+        assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
+        println!("GCMSESSION {engine:?}: no update {ands} AND, response phase {rounds} rounds, {bytes} B in all");
+        let (r, committed, ands, rounds, _) = checked_session_in(gcm, engine, Shape::Updated { http, updates: 1, stale: false }, [0x72; 32]);
+        let n = r.unwrap_or_else(|e| panic!("{engine:?}, AES-128-GCM, one update: {e:?}"));
+        let committed = committed.expect("one update: committed");
+        assert_eq!(committed.len(), 5, "{engine:?}: a ticket, the first half, the KeyUpdate, the rest, close_notify");
+        assert_eq!(committed[2].len(), 27, "the KeyUpdate alone in its record");
+        let opened = pqtlsn_mpc::notarize::decrypt_response(
+            gcm,
+            &n.release.server_application_traffic_secret,
+            &committed,
+            pqtlsn_wire::table::Check::TagsAndClose,
+        )
+        .unwrap();
+        assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
+        println!("GCMSESSION {engine:?}: one update {ands} AND, response phase {rounds} rounds");
+        let (r, committed, _, _, _) = checked_session_in(gcm, engine, Shape::Updated { http, updates: 1, stale: true }, [0x73; 32]);
         assert!(r.is_err(), "{engine:?}: the prover committed a stream the check refuses");
         assert_eq!(committed, None, "{engine:?}: nothing committed");
     }

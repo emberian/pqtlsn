@@ -643,8 +643,8 @@ pub struct Deferred {
     /// The response check the application demands.
     pub response_check: ResponseCheck,
     /// The application's settings of the session's configuration from what it read (a chain
-    /// request's count of requests and response limits), made before the configuration is
-    /// checked.
+    /// request's release order, count of requests and response limits), made after the deferred
+    /// release [`session_config`] starts from and before the configuration is checked.
     pub configure: Option<Box<dyn Fn(&mut Config) + Send + Sync>>,
     /// The application's own refusal of the session's configuration, asked before anything is
     /// dialed (its message is the refusal's).

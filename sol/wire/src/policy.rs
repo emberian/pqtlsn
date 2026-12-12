@@ -123,6 +123,21 @@ axis! {
     }
 }
 
+impl Answer {
+    /// The release order a session serving a request of this answer kind runs
+    /// ([`Rule::AnswerRelease`]): a public answer's pad is posted with the commitment
+    /// ([`Release::Deferred`]), a sealed one's is kept and the masked secret committed
+    /// ([`Release::Sealed`]). The one place both a prover's configuration
+    /// (`pqtlsn_sol_seat::chain::Registration::configure`) and the table's verdict take it from.
+    #[must_use]
+    pub const fn release(self) -> Release {
+        match self {
+            Self::Public => Release::Deferred,
+            Self::Sealed => Release::Sealed,
+        }
+    }
+}
+
 /// The request shape a session's split is, or `None` for the seat-sealed tail no request allows.
 #[must_use]
 pub const fn shape_of(split: Split) -> Option<Shape> {
@@ -368,7 +383,7 @@ pub const fn serves(r: &Request, s: &Session) -> Result<(), Rule> {
     if !s.release.deferred() {
         return Err(Rule::RequestNeedsDeferred);
     }
-    if matches!(s.release, Release::Sealed) != matches!(r.answer, Answer::Sealed) {
+    if s.release as u8 != r.answer.release() as u8 {
         return Err(Rule::AnswerRelease);
     }
     if !matches!(s.suite, Suite::ChaCha20Poly1305Sha256 | Suite::Aes128GcmSha256) {

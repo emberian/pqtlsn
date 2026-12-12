@@ -225,11 +225,10 @@ fn accept(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         k.u64(P::PAYEE_DEPOSIT)
     };
-    // A pure bounty or refund takes nothing from the payee (who may hold no DREGG yet).
-    if deposit > 0 {
-        let dec = dregg::dregg_decimals(mint)?;
-        dregg::transfer(token, payee_token, mint, vault, payee, deposit, dec, &[])?;
-    }
+    // A transfer of nothing is no transfer: a pure payment takes nothing from the payee, whose
+    // DREGG account is then not even read.
+    let dec = dregg::dregg_decimals(mint)?;
+    dregg::transfer(token, payee_token, mint, vault, payee, deposit, dec, &[])?;
     pay.try_borrow_mut()?[P::STATE] = state::ACTIVE;
     chain::log_data(&[EVENT, &[EV_ACCEPTED], pay.address().as_ref()]);
     Ok(())

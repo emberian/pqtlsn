@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' '@IMPORTMAP_HASH@'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; img-src blob:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' '@IMPORTMAP_HASH@' 'wasm-unsafe-eval'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; img-src blob:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>sol-pqtlsn escrow: a bet on a public web value, settled on-chain</title>
+<title>sol-pqtlsn escrow: a payment released by a public web value</title>
 <style>
   :root { --fg: #1b1b1b; --dim: #666; --line: #ddd; --ok: #0a7a2f; --bad: #b3261e; --warn: #8a5a00; --bg2: #f6f6f4; }
   @media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --dim: #9a9a9a; --line: #333; --ok: #5fd07f; --bad: #ff7b72; --warn: #e3b341; --bg2: #1d1d1d; } body { background: #121212; } a { color: #8ab4f8; } }
@@ -40,8 +40,8 @@
 </head>
 <body>
 <header>
-<h1>sol-pqtlsn escrow</h1>
-<p class="notice">Two people stake on a value a public web API returns at a time they agree on: a download count, a server's clock, a price. When the time comes, one of them has the value notarized by a seat (a pqtlsn session the chain checks), the reading is submitted, and the escrow pays whoever the value favours. Neither side can fake the answer alone: the prover cannot forge a response a seat helped open, and a party's own seat never counts for that party. But the side that proves reads the answer before anyone else and chooses whether to bring it: on a value that moves while a reading counts, that side holds an option, and contradicting readings refund. It runs on sol-pqtlsn, a separate project built on the pqtlsn notary; the notary has nothing to do with Solana. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../watchtower/">watchtower</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/ESCROW.md">how it works</a></p>
+<h1>sol-pqtlsn escrow: conditional payments</h1>
+<p class="notice">One person, the payer, locks DREGG for another, the payee. It is released to the payee if a public web API says what the condition asks (a station reported rain, a crate version is published) in a reading dated by a deadline, and refunded to the payer otherwise. Nobody decides in between: the payee has the value notarized by a seat (a pqtlsn session the chain checks) and the reading is submitted; the payer does nothing, because the refund is simply no release by the deadline. The reading counts through the payer's own seat (whose operator has every reason not to help forge a release), or through neutral seats both signed for (listed ones, or attested seats running an image the terms list), so a payer that keeps its seat silent cannot keep a payee from a release it can show. The prover cannot forge a response a seat helped open. It runs on sol-pqtlsn, a separate project built on the pqtlsn notary; the notary has nothing to do with Solana. <a href="../">sol-pqtlsn</a> · <a href="../explorer/">explorer</a> · <a href="../watchtower/">watchtower</a> · <a href="https://github.com/emberian/pqtlsn/blob/main/docs/ESCROW.md">how it works</a></p>
 <p class="warnbox" id="cluster-notice"></p>
 <div class="bar">
   <select id="wallet-list"></select><button id="connect" disabled>Connect wallet</button><span id="wallet" class="dim">no wallet connected</span>
@@ -52,34 +52,37 @@
 <main>
 <section id="view"></section>
 <section id="steps">
-<h2>1. Each of you: your own seat</h2>
-<p class="notice">A bet names one seat of each party (a party's own seat counts only against that party) and one or more neutral seats. Your own seat can testify only against you: a reading your opponent proves through it, if the value favours your opponent, decides the bet for your opponent whatever the neutral seats say (if each own seat testified against its own party, the stakes refund). Run it (the <a href="../">seat page</a> in a tab you keep open, or <code>pqtlsn-sol seat run</code>) and your opponent can prove through you; leave it silent and only the neutral seats decide. A placeholder made here is a seat account whose key nobody holds: it never testifies, which is the same as a seat switched off. Send your opponent your wallet address and your seat's address.</p>
-<div class="row"><button id="make-seat">Make a placeholder own seat</button><span id="my-seat" class="addr"></span></div>
-<h2>2. One of you: propose the bet</h2>
+<h2>Propose a payment (as its payer)</h2>
+<p class="notice">Your own seat is optional: if you run one (the <a href="../">seat page</a> in a tab you keep open, or <code>pqtlsn-sol seat run</code>), the payee can prove through it and one reading releases the payment. Neutral seats (or an attested seat image) are required: they are the payee's way to a release when your seat is silent, and q of them release it. Choose ones you trust not to collude with the payee. Send the payee the link this page prints.</p>
 <div class="form">
-  <label>Question<select id="preset">
-    <option value="crate">crates.io: how many times a crate version was downloaded</option>
-    <option value="kraken">Kraken: the server's clock (unix seconds)</option>
+  <label>Example<select id="preset">
+    <option value="weather">Weather refund: api.weather.gov reports rain at a station</option>
+    <option value="bounty">Release bounty: crates.io shows a crate version published</option>
     <option value="custom">another public JSON value</option>
   </select></label>
+  <label>Station<input id="station" value="KSEA" spellcheck="false"></label>
+  <label>Observation time (UTC)<input id="obs-time" spellcheck="false" placeholder="2026-12-10T23:53"></label>
   <label>Crate<input id="crate" value="serde" spellcheck="false"></label>
   <label>Version<input id="version" value="1.0.219" spellcheck="false"></label>
   <label>URL (https, public, no secret in it)<input id="url" spellcheck="false" autocomplete="off"></label>
   <label>JSON pointer to the value<input id="pointer" spellcheck="false" autocomplete="off"></label>
   <label>Its type<select id="type"><option>number</option><option>string</option><option>bool</option></select></label>
-  <label>You win if the value is<select id="rule"><option value="ge">≥</option><option value="gt">&gt;</option><option value="le">≤</option><option value="lt">&lt;</option><option value="eq">exactly</option></select></label>
-  <label>…this strike<input id="strike" spellcheck="false"></label>
-  <label>Read no earlier than (your local time)<input id="not-before" type="datetime-local"></label>
+  <label>The response's content type<input id="ctype" value="application/json" spellcheck="false" autocomplete="off"></label>
+  <label>Released if the value is<select id="condition"><option value="ge">≥</option><option value="gt">&gt;</option><option value="le">≤</option><option value="lt">&lt;</option><option value="eq">=</option></select></label>
+  <label>…this target<input id="target" spellcheck="false"></label>
+  <label>Readings count from (your local time)<input id="not-before" type="datetime-local"></label>
+  <label>Deadline: the last reading's time (your local time)<input id="deadline" type="datetime-local"></label>
+  <label>The payee accepts by (your local time)<input id="accept-by" type="datetime-local"></label>
   <label>Server keys (SHA-256 of SPKI, hex, comma-separated)<input id="keys" spellcheck="false" autocomplete="off"></label>
   <label><span><input id="name-only" type="checkbox"> any key the server's WebPKI certificate names (no pinned key)</span></label>
-  <label>Your opponent's wallet<input id="party-b" spellcheck="false" autocomplete="off"></label>
-  <label>Your own seat<input id="seat-a" spellcheck="false" autocomplete="off"></label>
-  <label>Your opponent's own seat<input id="seat-b" spellcheck="false" autocomplete="off"></label>
+  <label>The payee's wallet<input id="payee" spellcheck="false" autocomplete="off"></label>
+  <label>Your own seat (optional)<input id="seat-a" spellcheck="false" autocomplete="off"></label>
   <label>Neutral seats (comma-separated)<input id="neutral" spellcheck="false" autocomplete="off"></label>
-  <label>Neutral seats a side needs (q)<input id="q" value="1" inputmode="numeric"></label>
-  <label>Your stake (DREGG)<input id="stake-a" value="0"></label>
-  <label>Their stake (DREGG)<input id="stake-b" value="0"></label>
-  <label>They must accept within (slots; 9,000 ≈ 1 hour)<input id="accept-slots" value="9000" inputmode="numeric"></label>
+  <label>Attested seat images (hex, comma-separated)<input id="images" spellcheck="false" autocomplete="off"></label>
+  <label>…on platforms (hex, comma-separated)<input id="platforms" spellcheck="false" autocomplete="off"></label>
+  <label>Neutral seats whose readings release it (q)<input id="q" value="1" inputmode="numeric"></label>
+  <label>You pay (DREGG)<input id="amount" value="10"></label>
+  <label>The payee deposits (DREGG; 0 for none: back with a release, yours on a refund)<input id="deposit" value="0"></label>
 </div>
 <div id="question-info" class="notice"></div>
 <div class="bar"><button id="propose" class="go" disabled>Propose</button></div>

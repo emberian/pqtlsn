@@ -875,6 +875,26 @@ impl World {
         }
     }
 
+    /// What simulating `ixs` (under the 1.4M limit, as `send` asks) says, as the stock client's
+    /// `Open` budget search reads it (`pqtlsn_sol_seat::opening::Sim`).
+    fn simulate(&mut self, ixs: &[Instruction]) -> pqtlsn_sol_seat::opening::Sim {
+        use pqtlsn_sol_seat::opening::Sim;
+        let budget = solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(1_400_000);
+        let all: Vec<Instruction> = std::iter::once(budget).chain(ixs.iter().cloned()).collect();
+        self.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(&all, Some(&self.payer.pubkey()), &[&self.payer], self.svm.latest_blockhash());
+        match self.svm.simulate_transaction(tx) {
+            Ok(i) => Sim::Units(i.meta.compute_units_consumed),
+            Err(e)
+                if e.meta.logs.iter().any(|l| l.contains("exceeded CUs meter"))
+                    || e.err == TransactionError::InstructionError(1, InstructionError::ComputationalBudgetExceeded) =>
+            {
+                Sim::OutOfUnits
+            }
+            Err(e) => Sim::Refused(format!("{:?}", e.err)),
+        }
+    }
+
     fn settle_ix(&self, req: &Address, seat: &Address, prover: &Address) -> Instruction {
         let owner_token = self.seats.iter().find(|s| s.address == *seat).map_or(self.seats[0].token, |s| s.token);
         let accounts = vec![
@@ -3508,7 +3528,7 @@ fn an_early_value_opens_in_fewer_transactions_and_is_measured() {
             }
             assert!(runs[1].2 < runs[0].2 && runs[1].3 * 3 < runs[0].3, "suite {suite:#x}, {n} queries: the early exit saves: {runs:?}");
             // The units of an only-authenticated byte: one `Open` of each length, the value first.
-            let one = |w: &mut World, len: usize| {
+            let mut one = |w: &mut World, len: usize| {
                 let req = serve(w, suite, n, &value_first(len));
                 let cu = w.send(&[w.open_ix(&req, u32::MAX)], &[]).unwrap();
                 assert_eq!(w.state(&req), rq::FULFILLED, "one Open of a value-first response of {len} B concludes");
@@ -3526,6 +3546,131 @@ fn an_early_value_opens_in_fewer_transactions_and_is_measured() {
         }
     }
     eprintln!("{}", rows.join("\n"));
+}
+
+/// JSON bodies of about `n` bytes whose every byte the price query reads (its value at the end), by
+/// kind: crates.io-shaped (a crate's metadata and versions: many small members, nesting three deep,
+/// URLs and dates), deep (arrays nested 30 deep, again and again), escaped (strings of escapes,
+/// read a byte at a time), members (many one-digit members), whitespace (a run of spaces, the
+/// cheapest the tokenizer reads), and filler (`body_of`'s, the response the budget's constants were
+/// measured on).
+fn json_of(kind: &str, n: usize) -> String {
+    let mut s = String::from("{");
+    let mut i = 0usize;
+    while s.len() + 120 < n {
+        let m = match kind {
+            "crates" => format!(
+                "\"v{i}\":{{\"id\":{},\"crate\":\"serde\",\"num\":\"1.0.{i}\",\"dl_path\":\"/api/v1/crates/serde/1.0.{i}/download\",\"downloads\":{},\"yanked\":false,\"features\":{{\"std\":[\"alloc\"],\"derive\":[]}},\"published_by\":{{\"id\":3618,\"login\":\"dtolnay\"}},\"created_at\":\"2024-05-0{}T12:00:00Z\"}},",
+                i * 1000 + 7,
+                i * 31_337,
+                i % 10
+            ),
+            "deep" => format!("\"d{i}\":{}{i}{},", "[".repeat(30), "]".repeat(30)),
+            "escaped" => format!("\"e{i}\":\"{}\",", "\\n\\t\\\"\\\\\\u00e9\\/".repeat(6)),
+            "members" => format!("\"m{i}\":{},", i % 10),
+            "whitespace" => format!("\"w{i}\":{}0,", " ".repeat(100)),
+            _ => format!("\"f{i}\":\"{}\",", "filler ".repeat(14)),
+        };
+        s.push_str(&m);
+        i += 1;
+    }
+    s.push_str("\"data\":{\"price\":42}}");
+    s
+}
+
+/// The `Open` budget the stock client picks by simulating (`pqtlsn_sol_seat::opening::pick`, the
+/// program's constant only its first guess): the devnet red of 2026-12-12 (a four-request batch of
+/// crates.io-shaped answers, ChaCha20-Poly1305, one query, whose every `Open` at `ix::open_budget`
+/// ran out of units: its bytes cost more than the budget's measured response) opens to FULFILLED;
+/// so do adversarial bodies (deep nesting, escapes, many small members) at one and eight queries,
+/// single (16 kB) and as four responses, under both suites, every `Open` under the cap, in more and
+/// smaller transactions where bytes cost more; and a cheap body (whitespace) opens in fewer
+/// transactions than the constant cuts it into. At most `opening::MAX_SIMULATIONS` simulations an
+/// `Open`. Prints each case's transactions, simulations and units a byte; and, for the devnet shape,
+/// what the constant does.
+#[test]
+fn the_client_s_simulated_budget_opens_any_response_under_the_cap() {
+    use pqtlsn_sol_seat::opening;
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    let mut nonce = 720u64;
+    let mut rows = Vec::new();
+    // `Some(budget)`: every `Open` asks it; `None`: the client's search. (Opens, simulations, CU in
+    // all, most CU, bytes), or the error of the first `Open` that failed.
+    let mut run = |w: &mut World,
+                   suite: u16,
+                   queries: usize,
+                   batch: bool,
+                   body: &dyn Fn(usize) -> Vec<u8>,
+                   fixed: Option<u32>|
+     -> Result<(usize, usize, u64, u64, usize), String> {
+        nonce += 1;
+        let texts = if batch { BATCH.to_vec() } else { vec![REQUEST_TEXT] };
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries, texts, ..w.terms(nonce) }).unwrap();
+        let stream: Vec<u8> = if batch { (0..4).flat_map(|_| body(3_000)).collect() } else { body(16_000) };
+        let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records_in(suite, s, &stream, 0)), suite);
+        let bytes = s.records.len();
+        w.serve(0, &me, &req, &s, false).unwrap();
+        w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        let (mut txs, mut sims, mut total, mut top, mut memory) = (0usize, 0usize, 0u64, 0u64, None);
+        while w.state(&req) == rq::RELEASED {
+            let budget = match fixed {
+                Some(b) => b,
+                None => {
+                    let model = ix::open_budget(suite as u8, queries);
+                    let p = opening::pick(model, u32::MAX, memory, |b| {
+                        sims += 1;
+                        let ixn = w.open_ix(&req, b);
+                        w.simulate(&[ixn])
+                    })?;
+                    memory = p.memory;
+                    p.budget
+                }
+            };
+            let cu = w.send(&[w.open_ix(&req, budget)], &[]).map_err(|f| format!("an Open of {budget} B: {:?}", f.err))?;
+            (txs, total, top) = (txs + 1, total + cu, top.max(cu));
+            assert!(txs < 200);
+        }
+        assert_eq!(w.state(&req), rq::FULFILLED, "suite {suite:#x}, {queries} queries, batch {batch}");
+        assert!(sims <= txs * opening::MAX_SIMULATIONS);
+        Ok((txs, sims, total, top, bytes))
+    };
+    let show = |r: &(usize, usize, u64, u64, usize)| {
+        format!("{} Opens, {} simulations, most {} CU, {:.1} CU a byte", r.0, r.1, r.3, r.2 as f64 / r.4 as f64)
+    };
+    // The devnet shape, at the constant and by the search.
+    let crates = |n: usize| http(&json_of("crates", n));
+    let constant = run(&mut w, 0x1303, 1, true, &crates, Some(ix::open_budget(rq::SUITE_CHACHA20_POLY1305, 1)));
+    let searched = run(&mut w, 0x1303, 1, true, &crates, None).unwrap();
+    rows.push(format!("crates.io batch of 4, ChaCha20, 1 query: at the constant {:?}; searched: {}", constant.as_ref().map(show), show(&searched)));
+    for kind in ["crates", "deep", "escaped", "members", "filler"] {
+        for suite in [0x1303u16, 0x1301] {
+            for queries in [1usize, 8] {
+                for batch in [false, true] {
+                    let body = |n: usize| http(&json_of(kind, n));
+                    let r = run(&mut w, suite, queries, batch, &body, None)
+                        .unwrap_or_else(|e| panic!("{kind}, suite {suite:#x}, {queries} queries, batch {batch}: {e}"));
+                    assert!(r.3 <= opening::TARGET_CU, "{kind}: {} CU above the target", r.3);
+                    rows.push(format!("{kind}, suite {suite:#06x}, {queries} queries, {}: {}", if batch { "4 x 3 kB" } else { "16 kB" }, show(&r)));
+                }
+            }
+        }
+    }
+    // A cheap body (15 kB of mostly whitespace, so a single request's response of one record a
+    // little past the constant's bytes): fewer transactions than the constant cuts it into.
+    let cheap = |n: usize| http(&json_of("whitespace", n.min(15_000)));
+    let mut fewer = Vec::new();
+    for queries in [1usize, 8] {
+        let by_constant = run(&mut w, 0x1303, queries, false, &cheap, Some(ix::open_budget(rq::SUITE_CHACHA20_POLY1305, queries))).unwrap();
+        let r = run(&mut w, 0x1303, queries, false, &cheap, None).unwrap();
+        rows.push(format!("whitespace, ChaCha20, {queries} queries, 15 kB: searched {} against {} Opens at the constant", show(&r), by_constant.0));
+        fewer.push((queries, r.0, by_constant.0));
+    }
+    eprintln!("{}", rows.join("\n"));
+    for (queries, searched, constant) in fewer {
+        assert!(searched < constant, "{queries} queries: a cheap body in fewer transactions by the search ({searched} against {constant})");
+    }
 }
 
 /// Review F10: the opener's per-record cost against the budget. A response cut into 1- and 2-byte

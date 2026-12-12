@@ -1,8 +1,8 @@
 // The demo pages' encoders against the Rust clients' bytes (fixtures.json, printed by
 // `cd sol && SOL_PQTLSN_DREGG_MINT=… SOL_PQTLSN_BUILDER=… cargo run -q -p pqtlsn-sol-client --example
 // apps_fixtures > apps/test/fixtures.json`): the Cargo.lock reading, the entries digest, every
-// lockfile-attestation instruction, the escrow's Propose (and the terms hash of the bet it makes),
-// its other instructions, a pool request's CreateRequest, and a placeholder seat's CreateSeat.
+// lockfile-attestation instruction, the escrow's Propose (and the terms hash of the payment it
+// makes), its other instructions, and a pool request's CreateRequest.
 // The modules are imported from the site as seat/site.mjs assembles it, so their relative imports
 // resolve as they do when published.
 //
@@ -315,41 +315,73 @@ test("an IPv6 literal URL is bracketed in its template's Host and named bare, as
 test("the escrow's Propose, its terms hash and its other instructions are the Rust client's", async () => {
   const X = F.escrow;
   const eix = new es.EscrowIx({ program: X.program, mint: F.mint, pda });
-  assert.equal(hex(es.encodeQuery(L, { pointer: "/result/unixtime", type: "number" })), X.query_number);
+  assert.equal(hex(es.encodeQuery(L, { pointer: "/properties/precipitationLast6Hours/value", type: "number", contentType: "application/geo+json" })), X.query_number);
   assert.equal(hex(es.encodeQuery(L, { pointer: "/a/0/b-c", type: "string", maxBody: 4096, requireDate: true })), X.query_string);
   const keys = [unhex(X.keys.slice(0, 64)), unhex(X.keys.slice(64))];
-  const p = { partyB: X.party_b, id: 77n, stakeA: 40_000_000n, stakeB: 60_000_000n, notBefore: 1_796_900_000, acceptDeadlineSlot: 1000n, windowSlots: 25n, expirySlot: 5000n,
-    maxSkewS: 600, rule: es.RULES.ge, q: 1, nNeutral: 2, nameOnly: false, keys, strikeKind: es.TYPES.number, strike: "1796899999.5", queryIndex: 0,
-    template: unhex(X.template), name: "api.kraken.com", query: unhex(X.query_number),
+  // The weather refund's terms: released if the 6-hour precipitation is above 2.5 mm.
+  const p = { payee: X.payee, id: 77n, amount: 40_000_000n, payeeDeposit: 6_000_000n, notBefore: 1_796_946_780, deadline: 1_797_205_980, acceptBy: 1_796_900_000,
+    maxSkewS: 600, condition: es.CONDITIONS.gt, q: 1, nNeutral: 2, ownSeat: true, nameOnly: false, keys, valueKind: es.TYPES.number, target: "2.5", queryIndex: 0,
+    template: unhex(X.template), name: "api.weather.gov", query: unhex(X.query_number),
     images: [X.neutral_image], platforms: [X.neutral_platform], floors: { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, provers: [X.neutral_prover] };
-  const aToken = await pda([b58decode(X.party_a), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
-  const bToken = await pda([b58decode(X.party_b), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
-  assert.deepEqual(asJson(await eix.propose(X.party_a, aToken[0], X.seats, p)), X.propose);
-  const bet = await eix.bet(X.party_a, X.party_b, 77n);
-  assert.equal(b58encode(bet), X.bet_address);
-  assert.equal(b58encode(await eix.vault(bet)), X.vault);
-  // The bet the program writes from these terms, read back: its terms hash, recomputed here.
-  const d = unhex(X.bet_account);
-  const b = es.decodeBet({ owner: X.program, data: d }, X.program, S);
-  assert.equal(es.decodeBet({ owner: X.program, data: d.subarray(0, d.length - 1) }, X.program, S), null, "a byte short");
-  assert.equal(es.betLen(S, p), d.length, "the page sizes the bet as the program does");
-  assert.equal(es.decodeBet({ owner: X.program, data: codec.cat(d, Uint8Array.of(0)) }, X.program, S), null, "a byte over");
+  const tok = async (owner) => (await pda([b58decode(owner), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
+  const payerToken = await tok(X.payer), payeeToken = await tok(X.payee);
+  assert.deepEqual(asJson(await eix.propose(X.payer, payerToken, X.seats, p)), X.propose);
+  // A pure payment naming no seat of the payer's: one neutral seat, nothing else listed.
+  const bare = { ...p, id: 78n, payeeDeposit: 0n, ownSeat: false, nNeutral: 1, images: [], platforms: [], provers: [] };
+  assert.deepEqual(asJson(await eix.propose(X.payer, payerToken, X.seats.slice(1, 2), bare)), X.propose_bare);
+  const pay = await eix.payment(X.payer, X.payee, 77n);
+  assert.equal(b58encode(pay), X.payment_address);
+  assert.equal(b58encode(await eix.payment(X.payer, X.payee, 78n)), X.bare_address);
+  assert.equal(b58encode(await eix.vault(pay)), X.vault);
+  // The payment the program writes from these terms, read back: its terms hash, recomputed here.
+  const d = unhex(X.payment_account);
+  const b = es.decodePayment({ owner: X.program, data: d }, X.program, S);
+  assert.equal(es.decodePayment({ owner: X.program, data: d.subarray(0, d.length - 1) }, X.program, S), null, "a byte short");
+  assert.equal(es.paymentLen(S, p), d.length, "the page sizes the payment as the program does");
+  assert.equal(es.decodePayment({ owner: X.program, data: codec.cat(d, Uint8Array.of(0)) }, X.program, S), null, "a byte over");
   assert.equal(hex(b.termsHashComputed), X.terms_hash);
   assert.equal(hex(b.topicId), X.topic_id);
-  assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
+  assert.deepEqual([b.payer, b.payee, b.amount, b.payeeDeposit, b.condition, b.target, b.name, b.seat, b.neutral], [X.payer, X.payee, 40_000_000n, 6_000_000n, es.CONDITIONS.gt, "2.5", "api.weather.gov", X.seats[0], X.seats.slice(1)]);
+  assert.deepEqual([b.notBefore, b.deadline, b.acceptBy, b.maxSkewS, b.refundAfter, b.state, b.row], [1_796_946_780, 1_797_205_980, 1_796_900_000, 600, 1_797_205_980 + 600, "PROPOSED", 0xff]);
   assert.deepEqual([b.images, b.platforms, b.floors, b.provers], [[X.neutral_image], [X.neutral_platform], { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, [X.neutral_prover]]);
+  assert.deepEqual([b.evidence, b.attested, es.releasedRow(b)], [[], [], null]);
   const rq = es.readQuery(L, b.query);
-  assert.deepEqual(rq.segs.map(es.segWords), ['key "result"', 'key "unixtime"']);
-  assert.deepEqual([rq.type, rq.contentType, rq.maxBody, rq.requireDate], ["number", "application/json", 65536, true]);
-  assert.equal(es.acceptRefusal(L, b), null, "the page's own proposal is one its provers can answer");
+  assert.deepEqual(rq.segs.map(es.segWords), ['key "properties"', 'key "precipitationLast6Hours"', 'key "value"']);
+  assert.deepEqual([rq.type, rq.contentType, rq.maxBody, rq.requireDate], ["number", "application/geo+json", 65536, true]);
+  assert.equal(es.acceptRefusal(L, b), null, "the pool prover asks a geo+json query exactly");
+  assert.match(es.bridgeRefusal(L, b), /the content type "application\/geo\+json"/, "the bridge asks application/json only");
+  // The bare payment: no seat of the payer's, index 0 names nothing.
+  const k = es.decodePayment({ owner: X.program, data: unhex(X.bare_account) }, X.program, S);
+  assert.deepEqual([k.seat, k.neutral, k.payeeDeposit, k.images, es.seatAt(k, 0), es.seatAt(k, 1), es.seatAt(k, 0xff)], [null, X.seats.slice(1, 2), 0n, [], null, X.seats[1], "an attested seat"]);
+  assert.equal(es.paymentLen(S, bare), unhex(X.bare_account).length);
   const th = unhex(X.terms_hash);
-  assert.deepEqual(asJson(await eix.accept(X.party_b, bet, bToken[0], th)), X.accept);
-  assert.deepEqual(asJson(eix.submit(X.party_b, bet, b58decode(X.submit.keys[2][0]))), X.submit);
-  assert.deepEqual(asJson(await eix.concede(X.party_b, bet, aToken[0])), X.concede);
-  assert.deepEqual(asJson(await eix.settle(X.party_b, bet, aToken[0], bToken[0])), X.settle);
-  assert.deepEqual(asJson(await eix.cancel(X.party_b, bet, aToken[0], X.party_a)), X.cancel);
-  assert.deepEqual(asJson(await eix.close(X.party_b, bet, aToken[0], X.party_a)), X.close);
-  assert.deepEqual((await eix.settleAndClose(X.party_b, bet, aToken[0], bToken[0], X.party_a)).map(asJson), X.settle_and_close);
+  assert.deepEqual(asJson(await eix.accept(X.payee, pay, payeeToken, th)), X.accept);
+  assert.deepEqual(asJson(eix.submit(X.payee, pay, b58decode(X.submit.keys[2][0]))), X.submit);
+  assert.deepEqual(asJson(await eix.concede(X.payer, pay, payeeToken)), X.release);
+  assert.deepEqual(asJson(await eix.concede(X.payee, pay, payerToken)), X.refund);
+  assert.deepEqual(asJson(await eix.settle(X.payee, pay, payeeToken)), X.settle);
+  assert.deepEqual(asJson(await eix.cancel(X.payee, pay, payerToken, X.payer)), X.cancel);
+  assert.deepEqual(asJson(await eix.close(X.payee, pay, payerToken, X.payer)), X.close);
+  assert.deepEqual((await eix.settleAndClose(X.payee, pay, payeeToken, payerToken, X.payer)).map(asJson), X.settle_and_close);
+});
+
+test("a reading meets the condition as pqtlsn_escrow::meets reads it, and readings release as released() counts them", () => {
+  const X = F.escrow;
+  const b = es.decodePayment({ owner: X.program, data: unhex(X.payment_account) }, X.program, S);
+  const r = (value, kind = es.TYPES.number) => ({ code: 0, kind, value: utf8(value) });
+  assert.equal(es.meets(b, r("3.3")), true, "3.3 mm > 2.5");
+  assert.equal(es.meets(b, r("2.5")), false, "not above");
+  assert.equal(es.meets(b, r("2.50000000000000001")), true, "exactly, at scale 18");
+  assert.equal(es.meets(b, r("null", es.TYPES.null)), null, "a null: nothing reported");
+  assert.equal(es.meets(b, r("3e0")), null, "a number the condition cannot read");
+  assert.equal(es.meets(b, { ...r("3.3"), code: 1 }), null, "no value");
+  const yanked = { ...b, condition: es.CONDITIONS.eq, valueKind: es.TYPES.bool, target: "false" };
+  assert.deepEqual([es.meets(yanked, r("false", es.TYPES.bool)), es.meets(yanked, r("true", es.TYPES.bool))], [true, false]);
+  assert.equal(es.decimalE18("-1.5"), -1_500_000_000_000_000_000n);
+  // The payer's own seat releases alone; neutral seats (listed and attested) by q.
+  assert.equal(es.releasedRow({ ...b, evidence: [0], q: 3 }), 1);
+  assert.equal(es.releasedRow({ ...b, evidence: [1], attested: ["aa"], q: 2 }), 2);
+  assert.equal(es.releasedRow({ ...b, evidence: [2], q: 2 }), null);
 });
 
 test("the escrow page's default fees are the Rust client's, by the stock floors", () => {
@@ -366,7 +398,7 @@ test("the escrow page's default fees are the Rust client's, by the stock floors"
   assert.ok(BigInt(seatNone) > BigInt(seat), "the largest limits cost more than the default ones");
 });
 
-test("a pool request asking a bet's question, and a placeholder seat, are the Rust client's", async () => {
+test("a pool request asking a payment's question is the Rust client's, at the default response limits or declared ones", async () => {
   const X = F.pool;
   const reqTok = (await pda([b58decode(X.requester), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0];
   const c = { nonce: 123456789n, proverFee: 5n, seatFee: 6n, deadlineSlot: 999999n, check: X.check, provers: X.provers, spki: new Uint8Array(32).fill(0x33), name: "api.kraken.com",
@@ -412,14 +444,21 @@ test("a pool request asking a bet's question, and a placeholder seat, are the Ru
   assert.equal(hex(open), hex(codec.cat(ix.data.subarray(0, at), Uint8Array.of(0), ix.data.subarray(at + 1 + 32 * X.provers.length))));
   assert.equal(b58encode(request), X.request);
   assert.equal(b58encode(escrow), X.escrow);
-  const seat = await es.createSeatIx({ L, pda, program: X.program }, b58decode(X.requester), unhex(X.genesis), unhex(X.pk), X.height, BigInt(X.expiry), new Uint8Array(32).fill(0x66));
-  assert.deepEqual(asJson(seat.ix), X.create_seat);
-  assert.equal(b58encode(seat.seat), X.seat_address);
+  // Declared limits (the weather preset's 8 KiB): those two fields, the rest the same bytes, and the
+  // client's deadline for that limit.
+  const big = (await es.poolRequestIx(ctx, b58decode(X.requester), reqTok, seats, { ...c, maxRecords: 6, maxBytes: 8192 })).ix.data;
+  const fat = (n) => L.create_request_data.fields.find((f) => f.name === n).at;
+  const [rAt, bAt] = [fat("max_response_records"), fat("max_response_bytes")];
+  assert.deepEqual([codec.uint(big, rAt, 2), codec.uint(big, bAt, 4)], [6, 8192]);
+  assert.equal(hex(codec.cat(big.subarray(0, rAt), big.subarray(bAt + 4))), hex(codec.cat(ix.data.subarray(0, rAt), ix.data.subarray(bAt + 4))));
+  for (const [bytes, slots] of X.deadline_slots_for) assert.equal(es.deadlineSlots(L, bytes), BigInt(slots), `the client's deadline for ${bytes} bytes`);
+  assert.equal(es.deadlineSlots(L), es.DEADLINE_SLOTS);
+  assert.throws(() => es.deadlineSlots(L, 12345), /no deadline known/);
 });
 
-// Review F2 and F10: the query a bet signs is typed (a key and an index are different segments)
+// Review F2 and F10: the query a payment signs is typed (a key and an index are different segments)
 // and has terms beyond its path. What the page shows and what it proves must be those bytes.
-test("a key holding '/' or digits is shown as one key, and the page's provers refuse what no pointer asks", async () => {
+test("a key holding '/' or digits is shown as one key; the pool route asks any query, the bridge only what a pointer gives back", async () => {
   const T = F.escrow.query_typed;
   const segs = (k) => es.readQuery(L, unhex(T[k])).segs.map(es.segWords);
   assert.deepEqual(segs("key_slash"), ['key "a/b"']);
@@ -432,25 +471,29 @@ test("a key holding '/' or digits is shown as one key, and the page's provers re
   assert.deepEqual(es.nativeQuery(L, unhex(T.index_zero)), { pointer: "/0", type: "number" });
   for (const k of ["key_slash", "key_zero", "mixed"]) assert.equal(es.nativeQuery(L, unhex(T[k])), null, k);
   assert.equal(es.nativeQuery(L, unhex(F.escrow.query_string)), null, "a 4096-byte limit: not the bridge's defaults");
-  // The devnet finding: a bet `pqtlsn-sol escrow propose` made with its defaults (Date required)
-  // is one the page's provers answer; one without the Date rule is not (the bridge requires it).
-  assert.deepEqual(es.nativeQuery(L, unhex(F.escrow.query_number)), { pointer: "/result/unixtime", type: "number" });
+  // A query with the CLI's defaults (Date required) is one the bridge asks; one without the Date
+  // rule is not (the bridge requires it), nor one of another content type.
+  assert.deepEqual(es.nativeQuery(L, es.encodeQuery(L, { pointer: "/result/unixtime" })), { pointer: "/result/unixtime", type: "number" });
+  assert.equal(es.nativeQuery(L, unhex(F.escrow.query_number)), null, "application/geo+json: not the bridge's defaults");
   const noDate = es.encodeQuery(L, { pointer: "/a/b", requireDate: false });
   assert.equal(es.nativeQuery(L, noDate), null);
-  // A bet asking each of those: Accept is refused, with the reason.
-  const bet = (query, queryIndex = 0) => {
-    const d = unhex(F.escrow.bet_account);
-    const f = (n) => S.escrow.bet.fields.find((x) => x.name === n).at;
+  // A payment asking each of those: the pool route asks every one exactly (Accept is offered), the
+  // bridge only the pointer queries, with the reason; a later query index neither.
+  const payment = (query, queryIndex = 0) => {
+    const d = unhex(F.escrow.payment_account);
+    const f = (n) => S.escrow.payment.fields.find((x) => x.name === n).at;
     d.set(query, f("QUERY"));
     d[f("QUERY_INDEX")] = queryIndex;
-    return es.decodeBet({ owner: "escrow", data: d }, "escrow", S);
+    return es.decodePayment({ owner: "escrow", data: d }, "escrow", S);
   };
-  assert.equal(es.acceptRefusal(L, bet(unhex(T.nested_a_b))), null);
-  assert.match(es.acceptRefusal(L, bet(unhex(T.key_slash))), /a key holding '\/' or only digits/);
-  assert.match(es.acceptRefusal(L, bet(unhex(T.key_zero))), /a key holding '\/' or only digits/);
-  assert.match(es.acceptRefusal(L, bet(unhex(F.escrow.query_string))), /\(a body limit of 4096 bytes\)/);
-  assert.match(es.acceptRefusal(L, bet(noDate)), /\(no server Date required\)/);
-  assert.match(es.acceptRefusal(L, bet(unhex(T.nested_a_b), 1)), /query 1 of a request/);
+  for (const q of [unhex(T.nested_a_b), unhex(T.key_slash), unhex(T.key_zero), unhex(F.escrow.query_string), noDate]) assert.equal(es.acceptRefusal(L, payment(q)), null);
+  assert.equal(es.bridgeRefusal(L, payment(unhex(T.nested_a_b))), null);
+  assert.match(es.bridgeRefusal(L, payment(unhex(T.key_slash))), /a key holding '\/' or only digits/);
+  assert.match(es.bridgeRefusal(L, payment(unhex(T.key_zero))), /a key holding '\/' or only digits/);
+  assert.match(es.bridgeRefusal(L, payment(unhex(F.escrow.query_string))), /a body limit of 4096 bytes/);
+  assert.match(es.bridgeRefusal(L, payment(noDate)), /no server Date required/);
+  assert.match(es.acceptRefusal(L, payment(unhex(T.nested_a_b), 1)), /query 1 of a request/);
+  assert.match(es.bridgeRefusal(L, payment(unhex(T.nested_a_b), 1)), /query 1 of a request/);
   // The page never proposes what the base program would refuse.
   for (const k of ['a"b', "a\\b", "a\u0001b"]) assert.throws(() => es.encodeQuery(L, { pointer: `/${k}` }), /quote, a backslash or a control/, k);
   assert.throws(() => es.encodeQuery(L, { pointer: "/a", contentType: "application/json; charset=utf-8" }), /content type/);

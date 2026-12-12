@@ -178,7 +178,7 @@ export async function sendAll(cluster, signer, txIxs, opts = {}) {
 /** The cluster's token mint, read: a Token-2022 mint account, and its decimals (byte 44), which
  *  every amount a page parses, shows or summarises is read at (`ui.js` `money`). The programs read
  *  the same byte and transfer with it (`TransferChecked`), so a page that assumed six would show a
- *  zero-decimal stake of a million tokens as one. */
+ *  zero-decimal payment of a million tokens as one. */
 export async function loadMint(cluster) {
   if (!cluster.mint) throw new Error("no token mint on this cluster");
   const [m] = await freshAccounts(cluster.rpc, [cluster.mint]);

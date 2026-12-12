@@ -10,7 +10,8 @@
 //! ```
 //!
 //! The run is `requests x records per answer x body bytes`; the request records are sized for 96
-//! bytes each, or `PQTLSN_MAX_REQUEST_LEN`. `PQTLSN_SHAPE=updated<n>` answers one request with the
+//! bytes each, or `PQTLSN_MAX_REQUEST_LEN`; the suite is ChaCha20-Poly1305, or AES-128-GCM under
+//! `PQTLSN_SUITE=aes128`. `PQTLSN_SHAPE=updated<n>` answers one request with the
 //! stand-in's short answer behind `n` server `KeyUpdate`s (`Shape::Updated`), `cut<n>` with the same
 //! answer in `n` records and none (`Shape::Cut`, its control). `idle_s` makes the session a prepared
 //! one: prepared ahead, held unbound for that many seconds, then bound and run. The seat's line
@@ -162,7 +163,9 @@ fn prover(addr: &str, dir: &Path, engine: &str, check: &str, run: &str, idle: Op
     let policy = common::policy(&pki.root_der);
     let v: Vec<usize> = run.split('x').map(|x| x.parse().unwrap()).collect();
     let (n, records, body) = (v[0], v[1], v[2]);
-    let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+    let suite =
+        if std::env::var("PQTLSN_SUITE").as_deref() == Ok("aes128") { CipherSuite::Aes128GcmSha256 } else { CipherSuite::ChaCha20Poly1305Sha256 };
+    let mut cfg = Config::new(NamedGroup::MlKem1024, suite, Mode::TwoParty);
     cfg.engine = if engine == "asymmetric" { Engine::Asymmetric } else { Engine::Authenticated };
     cfg.release = pqtlsn_wire::table::Release::Deferred;
     let response_check = if check == "tags-close" { ResponseCheck::TagsAndClose } else { ResponseCheck::Off };

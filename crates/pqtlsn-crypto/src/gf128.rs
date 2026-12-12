@@ -71,11 +71,9 @@ pub fn inner_product(a: &[u128], b: &[u128]) -> u128 {
 }
 
 /// `x^-1`: `x (x^127 + x^6 + x + 1) = x^128 + x^7 + x^2 + x = 1`.
-#[cfg(any(test, target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 const X_INV: u128 = (1 << 127) | (1 << 6) | (1 << 1) | 1;
 
 /// `b x^-1`, without a branch on `b`.
-#[cfg(any(test, target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
 fn div_x(b: u128) -> u128 {
     (b >> 1) ^ (X_INV & 0u128.wrapping_sub(b & 1))
@@ -84,13 +82,13 @@ fn div_x(b: u128) -> u128 {
 /// Horner's rule over a stream: `acc <- (acc + x) chi` per absorbed `x`, so after `x_1 .. x_n`
 /// the value is `sum_j x_j chi^(n - j + 1)`.
 ///
-/// On x86, x86_64 and aarch64 this is POLYVAL (RFC 8452) from RustCrypto's `polyval`, which runs
-/// CLMUL / PMULL when the CPU has them and its constant-time portable multiply otherwise.
+/// This is POLYVAL (RFC 8452) from RustCrypto's `polyval`, which runs CLMUL / PMULL when the CPU
+/// has them and its constant-time portable multiply otherwise (wasm32 among them).
 /// POLYVAL's field is this one with the bits of every element reversed: for `a' = rev(a) =
 /// x^127 a(1/x)` the modulus becomes its reciprocal `x^128 + x^127 + x^126 + x^121 + 1`, and
 /// `(a b)' = a' b' x^-127`. POLYVAL's product is `dot(a', b') = a' b' x^-128`, so `(a b)' =
 /// dot(a', (b x^-1)')`: the key is `rev(chi x^-1)`, each block `rev(x)` (little-endian bytes,
-/// POLYVAL's order), and the hash `rev(acc)`. Elsewhere it is [`mul`] one term at a time.
+/// POLYVAL's order), and the hash `rev(acc)`.
 #[derive(Debug)]
 pub struct Horner(imp::Horner);
 
@@ -114,7 +112,6 @@ impl Horner {
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 mod imp {
     use polyval::universal_hash::{UhfBackend, UniversalHash as _};
     use polyval::{Block, ParBlocks, Polyval};
@@ -167,30 +164,6 @@ mod imp {
     impl Drop for Horner {
         fn drop(&mut self) {
             self.pending.zeroize();
-        }
-    }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-mod imp {
-    #[derive(Debug)]
-    pub(super) struct Horner {
-        chi: u128,
-        acc: u128,
-    }
-
-    impl Horner {
-        pub(super) fn new(chi: u128) -> Self {
-            Self { chi, acc: 0 }
-        }
-
-        #[inline]
-        pub(super) fn absorb(&mut self, x: u128) {
-            self.acc = super::mul(self.acc ^ x, self.chi);
-        }
-
-        pub(super) fn take(&mut self) -> u128 {
-            core::mem::take(&mut self.acc)
         }
     }
 }

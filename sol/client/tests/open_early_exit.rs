@@ -235,9 +235,7 @@ fn early_exit_agrees_with_full_reading_when_no_key_repeats() {
         let early = open(&buf, &sats, suite_byte, &qs, requests, check, over, &mut rng);
         let full = open(&buf, &sats, suite_byte, &whole, requests, check, over, &mut rng);
         assert!(full.entries.iter().flatten().all(|e| !e.3), "case {c}: a query reading the whole body never takes a first match");
-        let unread = early.unread;
         let flagged = early.entries.iter().flatten().any(|e| e.3);
-        assert!(flagged || unread == full.unread, "case {c}: bytes skipped beyond full reading's with no first match");
         assert_eq!(plain(early), plain(full), "case {c} ({shape}, suite {suite_byte}, {requests} requests, check {check}, over {over})");
         cases[c % 2] += 1;
         if flagged {

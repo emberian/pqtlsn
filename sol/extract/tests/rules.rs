@@ -413,13 +413,42 @@ fn body_size_cap() {
 
 // ------------------------------------------------------------------ JSON tokenizer
 
+/// The tokenizer's rules over the whole body: `k` read with `WHOLE`, so what follows its value is
+/// held to them too.
 fn jq(body: &str) -> Result<Output, Error> {
-    run(&json_q(&[Seg::Key(b"k")], TYPE_NUMBER), &json_resp(body))
+    run(&json_q(&[Seg::Key(b"k")], TYPE_NUMBER).read_whole(), &json_resp(body))
 }
 
 #[allow(dead_code)]
 fn jq_bytes(body: &[u8]) -> Result<Output, Error> {
-    run(&json_q(&[Seg::Key(b"k")], TYPE_NUMBER), &cl_resp(ct(), body))
+    run(&json_q(&[Seg::Key(b"k")], TYPE_NUMBER).read_whole(), &cl_resp(ct(), body))
+}
+
+/// A query that takes its value at its first occurrence (the default, without `WHOLE`): what
+/// follows the value is not parsed (a second occurrence of the key, a broken literal, bytes after
+/// the value) and the answer is the first occurrence's; what precedes it is held to every rule;
+/// and the message's framing after it still is (its end where `Content-Length` or the last chunk
+/// says, the body within `max_body`, nothing after it).
+#[test]
+fn a_first_match_parses_nothing_after_the_value_but_the_framing() {
+    let k = json_q(&[Seg::Key(b"k")], TYPE_NUMBER);
+    for after in [r#","k":2}"#, r#","z":tru}"#, r#"}}{"#, r#"} 2"#, r#",,,"#] {
+        let body = format!(r#"{{"k":1{after}"#);
+        assert_eq!(run(&k, &json_resp(&body)).map(|o| o.value().to_vec()), Ok(b"1".to_vec()), "{body}");
+        assert!(run(&k.read_whole(), &json_resp(&body)).is_err(), "{body}: read whole, refused");
+    }
+    // Before the value every rule holds.
+    assert_eq!(run(&k, &json_resp(r#"{"z":tru,"k":1}"#)), Err(Error::JsonBadLiteral));
+    assert_eq!(run(&k, &json_resp(r#"{"k":1,"k":2}"#)).map(|o| o.value().to_vec()), Ok(b"1".to_vec()));
+    // The framing after the value: bytes past the body, a short body, a chunk past max_body.
+    let mut extra = json_resp(r#"{"k":1,"z":"rest"}"#);
+    extra.extend_from_slice(b"x");
+    assert_eq!(run(&k, &extra), Err(Error::TrailingBytes));
+    let short = json_resp(r#"{"k":1,"z":"rest"}"#);
+    assert_eq!(run(&k, &short[..short.len() - 3]), Err(Error::Truncated));
+    let small = Query::json(b"application/json", &[Seg::Key(b"k")], TYPE_NUMBER, 12, false).unwrap();
+    let chunked = with_head(&chunked_head(""), "7\r\n{\"k\":1,\r\n8\r\n\"z\":\"xyz\r\n2\r\n\"}\r\n0\r\n\r\n");
+    assert_eq!(run(&small, &chunked), Err(Error::BodyTooLarge));
 }
 
 #[test]
@@ -447,7 +476,7 @@ fn literals_exact() {
     assert_eq!(ok(&b, &json_resp(r#"{"k":false}"#)).value(), b"false");
     assert_eq!(ok(&json_q(&[Seg::Key(b"k")], TYPE_NULL), &json_resp(r#"{"k":null}"#)).value(), b"null");
     for bad in ["tru", "True", "nul", "falsee", "truefalse", "nulll"] {
-        let r = run(&b, &json_resp(&format!(r#"{{"k":true,"z":{bad}}}"#)));
+        let r = run(&b.read_whole(), &json_resp(&format!(r#"{{"k":true,"z":{bad}}}"#)));
         assert!(matches!(r, Err(Error::JsonBadLiteral | Error::JsonSyntax)), "{bad}: {r:?}");
     }
     refused(&b, &json_resp(r#"{"k":true,"z":tru}"#), Error::JsonBadLiteral);
@@ -745,7 +774,7 @@ fn query_encoding_roundtrip_and_validation() {
     assert!(Query::byte_range(b"a/b", 0, 129, 1, false).is_err());
     // An invalid query is refused by feed, stickily.
     let mut bad = q;
-    bad.reserved = 1;
+    bad.whole = 2;
     let mut x = Extractor::new();
     assert_eq!(x.feed(&bad, b"H"), Err(Error::InvalidQuery));
     assert_eq!(x.feed(&q, b"H"), Err(Error::InvalidQuery));

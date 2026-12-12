@@ -43,9 +43,10 @@ attestation</i>: each crates.io dependency, the checksum crates.io reported for 
 session, which seat vouched, and flags for yanked versions and security advisories, all re-checked in your
 browser. Or attest your own program from its <code>Cargo.lock</code> with a wallet; the project's keeper
 fills it, and you get a link and a badge.</li>
-<li><a href="escrow/">The escrow</a>: bet someone on a public JSON value (a crate's download count, a
-server's clock); when the time comes the value is notarized, submitted, and the stakes go to whoever it
-favours.</li>
+<li><a href="escrow/">The escrow</a>: a conditional payment on a public JSON value: DREGG released to a
+payee if the value meets a condition by a deadline (a station reported rain, a crate version is published),
+refunded to the payer otherwise; the payee has the value notarized and submitted, and nobody decides in
+between.</li>
 <li><b>Hold a seat</b> for someone else's request, below; and read everything that happened in
 <a href="explorer/">the explorer</a>.</li>
 </ol>

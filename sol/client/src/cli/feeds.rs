@@ -764,8 +764,18 @@ impl<'a> Feeds<'a> {
             (None, false) => None,
         };
         let spki = a.spki.as_deref().map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--spki {h}: 32 bytes of hex"))).transpose()?;
-        let mut k =
-            FeedKeeper { feeds: self, topic, t, url, seat, spki, sponsorships, tally: a.tally.as_deref().map(|s| addr("tally", s)).transpose()? };
+        let mut k = FeedKeeper {
+            feeds: self,
+            topic,
+            t,
+            url,
+            seat,
+            spki,
+            sponsorships,
+            tally: a.tally.as_deref().map(|s| addr("tally", s)).transpose()?,
+            stood_for: std::collections::HashSet::new(),
+            distrusted: std::collections::HashMap::new(),
+        };
         keeper::run(&mut k, &a.keep, out)
     }
 
@@ -951,7 +961,16 @@ struct FeedKeeper<'a, 'b> {
     spki: Option<[u8; 32]>,
     sponsorships: Vec<Address>,
     tally: Option<Address>,
+    /// Requests in flight this keeper stood down for, and requesters it no longer stands down for
+    /// (one of whose requests it stood down for sat open past its session unanswered), since when.
+    stood_for: std::collections::HashSet<Address>,
+    distrusted: std::collections::HashMap<Address, std::time::Instant>,
 }
+
+/// How long a keeper ignores the requests of a requester whose request it stood down for sat open
+/// past its session unanswered (a decoy, or a keeper that failed): such a key silences each keeper
+/// once an hour at most.
+const DISTRUST: std::time::Duration = std::time::Duration::from_secs(3_600);
 
 impl FeedKeeper<'_, '_> {
     /// The sponsorships' and the tally's accounts, read now.
@@ -1022,13 +1041,26 @@ impl Keeper for FeedKeeper<'_, '_> {
         // reading could: with every slot this keeper could be paid from taken so, the round asks
         // nothing (a tally wants the reading anyway).
         if self.tally.is_none() && !self.sponsorships.is_empty() {
-            let flights = in_flight(ctx, &self.t, &me)?;
+            let seen = in_flight(ctx, &self.t, &me)?;
+            self.distrusted.retain(|_, t| t.elapsed() < DISTRUST);
+            for f in &seen.overdue {
+                if self.stood_for.remove(&f.request) {
+                    out.note(format!(
+                        "request {} of {} sat open past its session unanswered: its requester's requests are not stood down for for an hour",
+                        b58(&f.request),
+                        b58(&f.requester)
+                    ));
+                    self.distrusted.insert(f.requester, std::time::Instant::now());
+                }
+            }
+            let flights: Vec<Flight> = seen.flights.into_iter().filter(|f| !self.distrusted.contains_key(&f.requester)).collect();
             if !flights.is_empty() {
                 let (_, now) = ctx.chain.clock()?;
                 let mine: Vec<(Address, Option<Appraisal>)> = seats.iter().copied().zip(appraisals_now(ctx, &seats)?).collect();
                 let theirs: Vec<Vec<(Address, Option<Appraisal>)>> =
                     flights.iter().map(|f| Ok(f.seats.iter().copied().zip(appraisals_now(ctx, &f.seats)?).collect())).collect::<Res<_>>()?;
                 if !pays_uncovered(&datas[..self.sponsorships.len()], &theirs, &mine, now) {
+                    self.stood_for.extend(flights.iter().map(|f| f.request));
                     let list: Vec<String> = flights.iter().map(|f| b58(&f.request)).collect();
                     return Ok(json!({
                         "line": format!("nothing asked: {} in flight ({}) refresh{} every slot this keeper could be paid from first", if list.len() == 1 { "a request" } else { "requests" }, list.join(", "), if list.len() == 1 { "es" } else { "" }),
@@ -1125,10 +1157,19 @@ fn reading_appraisal(ctx: &Ctx, d: &[u8], _seat: &Address) -> Res<Option<Apprais
     Ok(Appraisal::of_answer(d, &pqtlsn_sol_wire::deployment::attest_root(&ctx.base())))
 }
 
-/// Another keeper's base request of a topic in flight: its address and the seats that may serve it.
+/// Another keeper's base request of a topic in flight: its address, its requester and the seats
+/// that may serve it.
 pub struct Flight {
     pub request: Address,
+    pub requester: Address,
     pub seats: Vec<Address>,
+}
+
+/// What [`in_flight`] finds: the requests a keeper stands down for, oldest first, and those that
+/// sat open past their session unanswered (before their deadline), which it no longer counts.
+pub struct InFlight {
+    pub flights: Vec<Flight>,
+    pub overdue: Vec<Flight>,
 }
 
 /// The base requests of topic `t` in flight that a keeper (`me`) stands down for, oldest first:
@@ -1147,8 +1188,9 @@ pub struct Flight {
 ///
 /// The bounds are what keep a decoy from silencing honest keepers cheaply (`docs/FEEDS.md` §3.1):
 /// a decoy must be remade every session, escrowing real fees, and a pool decoy whose fees a prover
-/// takes is a real refresh.
-pub fn in_flight(ctx: &Ctx, t: &Topic, me: &Address) -> Res<Vec<Flight>> {
+/// takes is a real refresh. A request still open past its session is returned apart (`overdue`):
+/// the keeper stops standing down for its requester ([`DISTRUST`]).
+pub fn in_flight(ctx: &Ctx, t: &Topic, me: &Address) -> Res<InFlight> {
     let base = ctx.base();
     let filters = json!([
         {"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&rq::MAGIC)}},
@@ -1156,7 +1198,7 @@ pub fn in_flight(ctx: &Ctx, t: &Topic, me: &Address) -> Res<Vec<Flight>> {
     ]);
     let slot = ctx.chain.slot()?;
     let terms = t.terms();
-    let mut found: Vec<(u64, Flight)> = Vec::new();
+    let (mut found, mut overdue): (Vec<(u64, Flight)>, Vec<Flight>) = (Vec::new(), Vec::new());
     for (at, d) in ctx.chain.program_accounts(&base, filters)? {
         let view = pqtlsn_feeds_read::reading::View { address: &at, owner: &base, data: &d };
         if pqtlsn_feeds_read::reading::asks(&pqtlsn_crypto::keccak::Keccak256, &base, &terms, view).is_err() || key_at(&d, rq::REQUESTER) == *me {
@@ -1169,7 +1211,14 @@ pub fn in_flight(ctx: &Ctx, t: &Topic, me: &Address) -> Res<Vec<Flight>> {
             rq::COMMITTED => slot <= rq::release_end(u64_at(&d, rq::COMMIT_BY)),
             _ => false,
         };
-        if !young || slot >= u64_at(&d, rq::DEADLINE_SLOT) {
+        if slot >= u64_at(&d, rq::DEADLINE_SLOT) {
+            continue;
+        }
+        let requester = key_at(&d, rq::REQUESTER);
+        if !young {
+            if d[rq::STATE] == rq::OPEN {
+                overdue.push(Flight { request: at, requester, seats: Vec::new() });
+            }
             continue;
         }
         let Some(asked) = pqtlsn_sol_wire::fees::Asked::of_request(&d) else { continue };
@@ -1187,10 +1236,10 @@ pub fn in_flight(ctx: &Ctx, t: &Topic, me: &Address) -> Res<Vec<Flight>> {
         if seats.is_empty() || u64_at(&d, rq::SEAT_FEE) < floor || !prover_ok {
             continue;
         }
-        found.push((opened, Flight { request: at, seats }));
+        found.push((opened, Flight { request: at, requester, seats }));
     }
     found.sort_by_key(|(opened, f)| (*opened, f.request));
-    Ok(found.into_iter().map(|(_, f)| f).collect())
+    Ok(InFlight { flights: found.into_iter().map(|(_, f)| f).collect(), overdue })
 }
 
 /// Whether a reading by one of `mine` (seats with their appraisals) would be paid by a sponsorship

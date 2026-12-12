@@ -329,6 +329,7 @@ fn reading(
         accept: v.accept(),
         root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
         template: crate::template_digest(&Kec, v.source(), v.name(), krate, version).ok_or(no(refuse::TERMS))?,
+        template_kept: crate::template_digest_at(&Kec, v.source(), v.name(), krate, version, false).ok_or(no(refuse::TERMS))?,
         krate,
         version,
     };

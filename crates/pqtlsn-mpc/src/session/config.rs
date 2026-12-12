@@ -114,7 +114,7 @@ pub fn response_ceiling(max_records: u32, max_bytes: u32) -> usize {
     bytes.saturating_add(records.saturating_mul(4))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config {
     pub group: NamedGroup,
     pub suite: CipherSuite,
@@ -178,8 +178,8 @@ pub struct Config {
     /// Whether the prover and the seat check the server's records in the computation before the
     /// prover commits ([`crate::respcheck`]): every record's tag, its content type, and under
     /// [`ResponseCheck::TagsAndClose`] a final `close_notify`. Deferred, two parties,
-    /// `TLS_CHACHA20_POLY1305_SHA256`. Default [`ResponseCheck::Off`]; an application may require
-    /// it.
+    /// `TLS_CHACHA20_POLY1305_SHA256` or `TLS_AES_128_GCM_SHA256`. Default [`ResponseCheck::Off`];
+    /// an application may require it.
     pub response_check: ResponseCheck,
     /// When the session learns what it is for ([`BindAt`]). Default [`BindAt::Hello`].
     pub bind: BindAt,

@@ -42,7 +42,7 @@
 import { CLUSTERS as NAMED } from "./explorer/clusters.js";
 import { b58encode, hex, unhex } from "./explorer/codec.js";
 import * as sol from "./solana.js";
-import { releaseAndOpen, releaseAlone, RELEASE_PRIORITY_FEE } from "./release.js";
+import { openAfterRelease, pick, releaseAndOpen, releaseAlone, restOfResponse, REQUEST as RQ, RELEASE_PRIORITY_FEE } from "./release.js";
 import { fragmentLink } from "./wss.js";
 
 /** How the tab reaches the prover, as the seat's holder was given it: the prover's link, its
@@ -235,7 +235,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
       else clusterP.append(el("label", {}, ackBox, " I accept this notice; send to mainnet."), " ");
     }
     if (c.rpcNote) clusterP.append(c.rpcNote, " ");
-    if (c.mint) clusterP.append(`Fees and stakes are in one token, mint ${c.mint}. `);
+    if (c.mint) clusterP.append(`Fees and payments are in one token, mint ${c.mint}. `);
     if (c.faucet) clusterP.append("Devnet SOL for your key: ", el("a", { href: c.faucet, target: "_blank", rel: "noopener noreferrer", textContent: c.faucet }), " (devnet refuses the RPC airdrop). ");
     const g = el("span", { textContent: "genesis: asking the endpoints..." });
     clusterP.append(g);
@@ -403,7 +403,17 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
         data,
       };
       const alone = () => sendTx("Release", releaseAlone(release), RELEASE_SPEND, asked);
-      const ixs = first && ours ? releaseAndOpen(release, state.signer.publicKey, request, acct.data) : null;
+      // The pair at the largest budget a simulation fits (release.js `pick`, `opening::pick`).
+      const pairAt = async () => {
+        const e = url(endpoints()[0]), payer = state.signer.publicKey, d = acct.data;
+        if (!releaseAndOpen(release, payer, request, d)) return null;
+        const buf = await sol.accountData(e, d.slice(RQ.BUFFER, RQ.BUFFER + 32));
+        const cap = (buf && restOfResponse(buf.data.subarray(RQ.BUFFER_RECORDS))) ?? 0xffffffff;
+        const model = openAfterRelease(d[RQ.N_QUERIES], d[RQ.SUITE]);
+        const p = await pick(model, cap, null, (b) => sol.simulateUnits(e, payer, releaseAndOpen(release, payer, request, d, b)));
+        return releaseAndOpen(release, payer, request, d, p.budget);
+      };
+      const ixs = first && ours ? await pairAt().catch((e) => { note(`Release+Open not simulated (${e.message || e}): the release alone`); return null; }) : null;
       if (!ixs) return alone();
       return sendTx("Release+Open", ixs, RELEASE_SPEND, asked).catch((e) => { note(`Release+Open refused (${e.message || e}): the release alone`); return alone(); });
     })().then((r) => { rec.state = "confirmed"; rec.signature = r.signature; }, (e) => { rec.state = "failed"; rec.error = String(e.message || e); note(`Release failed: ${rec.error}`); });

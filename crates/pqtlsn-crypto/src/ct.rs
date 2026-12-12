@@ -1,30 +1,19 @@
-//! Constant-time comparison and selection.
+//! Constant-time comparison (`subtle`) and selection masks.
 
 use core::hint::black_box;
+use subtle::ConstantTimeEq;
 
-/// `true` iff `a == b`, in time that depends only on the lengths.
+/// `true` iff `a == b`, in time that depends only on the lengths (`subtle`).
 #[must_use]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut acc = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        acc |= x ^ y;
-    }
-    black_box(acc) == 0
+    a.ct_eq(b).into()
 }
 
-/// All-ones if `a == b`, else zero, without a branch on the data.
+/// All-ones if `a == b` (of equal lengths), else zero, without a branch on the data (`subtle`).
 #[must_use]
 pub fn eq_mask(a: &[u8], b: &[u8]) -> u8 {
     debug_assert_eq!(a.len(), b.len());
-    let mut acc = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        acc |= x ^ y;
-    }
-    let nz = ((u16::from(black_box(acc)) + 0xff) >> 8) as u8; // 1 if acc != 0
-    nz.wrapping_sub(1)
+    0u8.wrapping_sub(a.ct_eq(b).unwrap_u8())
 }
 
 /// `out[i] = if mask == 0xff { a[i] } else { b[i] }`.
@@ -46,4 +35,24 @@ pub fn mask64(bit: bool) -> u64 {
 #[must_use]
 pub fn mask128(bit: bool) -> u128 {
     0u128.wrapping_sub(u128::from(bit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equality_and_masks() {
+        let a = [1u8, 2, 3, 4];
+        assert!(ct_eq(&a, &a));
+        assert!(!ct_eq(&a, &a[..3]));
+        for i in 0..4 {
+            let mut b = a;
+            b[i] ^= 0x80;
+            assert!(!ct_eq(&a, &b));
+            assert_eq!(eq_mask(&a, &b), 0);
+        }
+        assert_eq!(eq_mask(&a, &a), 0xff);
+        assert_eq!(eq_mask(&[], &[]), 0xff);
+    }
 }

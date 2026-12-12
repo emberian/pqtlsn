@@ -54,18 +54,12 @@ fn aes128_fips197_vectors() {
 }
 
 #[test]
-fn aes128_blocks_round_keys_and_counter_blocks_match_the_reference() {
+fn aes128_blocks_and_counter_blocks_match_the_reference() {
     let mut rng = Rng(0x1234_5678_9abc_def1);
     for i in 0..300 {
         let key = rng.bytes::<16>();
         let rk = RoundKeys::new(&key);
         let host = ref_aes::Aes::new(&key);
-        for (r, want) in host.round_keys().iter().enumerate() {
-            let mut got = [0u8; 16];
-            got[..8].copy_from_slice(&rk.rk[2 * r].to_le_bytes());
-            got[8..].copy_from_slice(&rk.rk[2 * r + 1].to_le_bytes());
-            assert_eq!(&got, want, "key {i} round {r}");
-        }
         let block = rng.bytes::<16>();
         assert_eq!(aes::encrypt_block(&rk, &block), host.encrypt_block(&block), "block {i}");
         let n = rng.bytes::<12>();

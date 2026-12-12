@@ -364,11 +364,27 @@ impl Registration {
         }
     }
 
-    /// Set `cfg` to run this request: its count of requests, its response limits, and the relay
-    /// ceiling those limits need ([`pqtlsn_mpc::session::response_ceiling`]). What a prover's session for it runs with,
-    /// and what [`Self::runs`] holds a seat's session to.
+    /// Set `cfg` to run this request: the release order its answer kind takes
+    /// ([`policy::Answer::release`]: deferred for a public answer, sealed for a sealed one), its
+    /// count of requests, its response limits, and the relay ceiling those limits need
+    /// ([`pqtlsn_mpc::session::response_ceiling`]). What every prover's session for it runs with
+    /// (`pqtlsn-sol ask`, `prover run`, a session prepared ahead or held warm, whose class names
+    /// [`Self::release`]); its limits are what [`Self::runs`] holds a seat's session to (the
+    /// release order the seat's verdict holds it to, `AnswerRelease`). An answer byte this
+    /// build does not know leaves the release order as it was; the request's verdict then refuses
+    /// it ([`UNKNOWN_POLICY`]).
     pub fn configure(&self, cfg: &mut pqtlsn_mpc::session::Config) {
+        if let Some(release) = self.release() {
+            cfg.release = release;
+        }
         configure(cfg, self.n_requests, self.max_response_records, self.max_response_bytes);
+    }
+
+    /// The release order a session for this request runs ([`policy::Answer::release`] of its
+    /// answer kind), or `None` for an answer byte this build does not know.
+    #[must_use]
+    pub fn release(&self) -> Option<pqtlsn_wire::table::Release> {
+        policy::Answer::from_byte(self.answer).map(policy::Answer::release)
     }
 
     /// Whether a session under `cfg` runs exactly this request's count of requests and response
@@ -3021,6 +3037,38 @@ pub fn base58_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prover's session for a request runs the release order the request's answer kind takes
+    /// (`Registration::configure`, `policy::Answer::release`): deferred for a public answer, sealed
+    /// for a sealed one, whatever it started from, and the seat's verdict admits exactly that one.
+    /// Before, nothing set it from the request: every prover path ran deferred and a seat refused a
+    /// sealed request's session at its hello (`AnswerRelease`).
+    #[test]
+    fn a_session_for_a_request_runs_the_release_order_its_answer_takes() {
+        use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
+        use pqtlsn_mpc::session::{Config, Mode};
+        use pqtlsn_wire::table::Release;
+        for (answer, release, other) in
+            [(request::ANSWER_PUBLIC, Release::Deferred, Release::Sealed), (request::ANSWER_SEALED, Release::Sealed, Release::Deferred)]
+        {
+            let mut a = vec![0u8; request::HEAD_LEN + request::QUERY_SIZE];
+            a[..8].copy_from_slice(&request::MAGIC);
+            a[request::N_QUERIES] = 1;
+            a[request::MODE] = request::MODE_SELF;
+            a[request::ENGINES] = request::ENGINES_ANY;
+            a[request::ANSWER] = answer;
+            a[request::RECIPIENT..request::RECIPIENT + 32].fill(u8::from(answer == request::ANSWER_SEALED) * 9);
+            let reg = Registration::read(&a).unwrap();
+            for start in [Release::Relayed, Release::Deferred, Release::Sealed] {
+                let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+                cfg.release = start;
+                reg.configure(&mut cfg);
+                assert_eq!(cfg.release, release, "answer {answer}, from {start:?}");
+                assert_eq!(reg.verdict(&cfg), Ok(()), "answer {answer}");
+                assert_eq!(reg.verdict(&Config { release: other, ..cfg }).err().map(|(n, _)| n), Some("AnswerRelease"), "answer {answer}");
+            }
+        }
+    }
 
     /// A request's response check (`request::CHECK`) admits only a session running at least that
     /// check: a seat refuses at its hello, and a prover before its request record, a session whose

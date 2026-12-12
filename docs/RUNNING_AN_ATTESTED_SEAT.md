@@ -414,7 +414,7 @@ seat, and possibly the new firmware.
   it for them. `pqtlsn-sol measurements follow --deployment <name>` reads `RELEASES.json`, checks every entry from
   its evidence itself, and for every application your keypair administers (the example consumer's policy, your
   sentry) prints the new images and platforms; with `--send` it sends one transaction for each, everything else the
-  application holds kept. Lists fixed at creation (a lockfile attestation, an escrow bet, a feeds tally or
+  application holds kept. Lists fixed at creation (a lockfile attestation, an escrow payment, a feeds tally or
   sponsorship) are reported, not touched: a new one takes the new platform. Until a consumer has acted, it does not
   accept seats on the new firmware: they go unused, never wrongly accepted.
 - **An unplanned restart onto an unlisted platform** therefore takes the public seat out of use for each consumer

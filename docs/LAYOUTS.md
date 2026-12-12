@@ -101,7 +101,7 @@ Length: 248 bytes.
 
 ### Request head
 
-`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1688, then the program's own state (the open's progress, the splitter and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of response 0's queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then `N_REQUESTS` entries of 16 bytes (code u32 at 0, query u8 at 4, flags u8 at 5 (bit 0: read whole), date u64 at 8). The rows of responses 1.. of a request of several are in its results account (`results_seed`: 32 bytes naming the request, then `N_QUERIES` rows per response). A pool request's template list is in its template buffer (`TEMPLATE_LEN` bytes, at most 65535).
+`pqtlsn_sol_wire::account::request`, up to `HEAD_LEN`. After it: the `N_QUERIES` queries (`pqtlsn_sol_extract::Query`, 196 bytes each, at most 8) at `QUERY` = 1688, then the program's own state (the open's progress, the splitter and the queries' extractors, `pqtlsn_sol_program::tail`), the result rows of response 0's queries 1.. at `RESULTS` (136 bytes each: code u32, kind u8, length u8, value at 8), then `N_REQUESTS` entries of 16 bytes (code u32 at 0, query u8 at 4, flags u8 at 5 (bit 0: read whole; bit 1: a value taken at its first occurrence, the rest of the body not parsed), date u64 at 8). The rows of responses 1.. of a request of several are in its results account (`results_seed`: 32 bytes naming the request, then `N_QUERIES` rows per response). A pool request's template list is in its template buffer (`TEMPLATE_LEN` bytes, at most 65535).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -154,7 +154,8 @@ Length: 248 bytes.
 | 674 | 8 | `OPENED_SLOT` | u64 (slot: the creation's, then each Reopen's; the first listed prover's window runs PROVER_WINDOW_SLOTS from it) |
 | 682 | 1 | `N_PROVERS` | u8 (0 to MAX_PROVERS; 0: any prover) |
 | 683 | 1 | `ANSWER` | u8 (0 public, 1 sealed to RECIPIENT) |
-| 684 | 22 | *unused* | |
+| 684 | 1 | `FIRST_MATCH` | u8 (1: the conclusion took a value at its first occurrence, the rest of its body not parsed) |
+| 685 | 21 | *unused* | |
 | 706 | 32 | `RELEASE_LOCK` | 32 (the serving seat's release lock) |
 | 738 | 32 | `BUILDER_WALLET` | 32 (the builders' wallet whose account the shares are paid to) |
 | 770 | 128 | `SEATS` | N_SEATS x 32, then zeros |
@@ -208,7 +209,7 @@ Length: 1688 bytes.
 
 ### Request event body
 
-`sol_log_data` with `["pqtlsn/request", body]` when an `Open` concludes a request (kind concluded 1) and when `Settle` pays it out (kind settled 2): the request's state, result code and responses read whole as the instruction left them, its serving seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), and response 0's query 0 (`RESULT_LEN` bytes of `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).
+`sol_log_data` with `["pqtlsn/request", body]` when an `Open` concludes a request (kind concluded 1) and when `Settle` pays it out (kind settled 2): the request's state, result code and responses read whole as the instruction left them, its serving seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), the response check it demanded, and response 0's query 0 (`RESULT_LEN` bytes of `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -223,11 +224,12 @@ Length: 1688 bytes.
 | 111 | 32 | `STATEMENT_DIGEST` | 32 |
 | 143 | 32 | `RESP_COMMIT` | 32 |
 | 175 | 32 | `SEAT_LINK_KEY` | 32 |
-| 207 | 1 | `RESULT_KIND` | u8 |
-| 208 | 1 | `RESULT_LEN` | u8 |
-| 209 | 128 | `VALUE` | bytes |
+| 207 | 1 | `CHECK` | u8 |
+| 208 | 1 | `RESULT_KIND` | u8 |
+| 209 | 1 | `RESULT_LEN` | u8 |
+| 210 | 128 | `VALUE` | bytes |
 
-Length: 337 bytes.
+Length: 338 bytes.
 
 ## Signed bytes
 

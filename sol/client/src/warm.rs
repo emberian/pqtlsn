@@ -57,19 +57,24 @@ pub struct Class {
     pub requests: u8,
     /// The longest request record its preprocessing covers.
     pub max_request_len: usize,
+    /// Its release order, which the preparation fixes (it shapes the application stage): the one
+    /// a request's answer kind takes (`policy::Answer::release`, through
+    /// `pqtlsn_sol_seat::chain::Registration::configure`), so a sealed request is bound only to a
+    /// session prepared sealed.
+    pub release: pqtlsn_wire::table::Release,
 }
 
 impl Class {
-    /// The configuration a session of this class is prepared under: two parties, deferred release
-    /// (every chain request's), and the relay ceiling of the largest response limit a request
-    /// declares, so that any request's limits fit within what its hello booked.
+    /// The configuration a session of this class is prepared under: two parties, its release
+    /// order, and the relay ceiling of the largest response limit a request declares, so that any
+    /// request's limits fit within what its hello booked.
     #[must_use]
     pub fn config(&self) -> Config {
         let mut c = Config::new(self.group, self.suite, Mode::TwoParty);
         c.engine = self.engine;
         c.requests = self.requests;
         c.max_request_len = self.max_request_len;
-        c.release = pqtlsn_wire::table::Release::Deferred;
+        c.release = self.release;
         c.max_response_len = pqtlsn_mpc::session::response_ceiling(u32::from(rq::LARGEST_RECORDS), rq::MAX_BUFFER);
         c
     }
@@ -86,7 +91,7 @@ impl Class {
     pub fn name(&self) -> String {
         let engine = format!("{:?}", self.engine).to_lowercase();
         let requests = if self.requests == 1 { "1 request".to_string() } else { format!("{} requests", self.requests) };
-        format!("{engine} {} {}, {requests} of up to {} B", self.group.name(), self.suite.name(), self.max_request_len)
+        format!("{engine} {} {} {}, {requests} of up to {} B", self.group.name(), self.suite.name(), self.release.name(), self.max_request_len)
     }
 }
 
@@ -381,7 +386,14 @@ pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine:
         pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, pqtlsn_cli::notarize::SuiteChoice::Auto, &roots)
             .ok()?;
     let list = pqtlsn_cli::notarize::mpc_requests(&q.requests).ok()?;
-    let class = Class { engine, group, suite, requests: q.n_requests(), max_request_len: list.iter().map(|r| r.text.len()).max().unwrap_or(0) };
+    let class = Class {
+        engine,
+        group,
+        suite,
+        requests: q.n_requests(),
+        max_request_len: list.iter().map(|r| r.text.len()).max().unwrap_or(0),
+        release: q.answer().release(),
+    };
     let seed = crate::answer::prover_seed(ctx, out).ok()?;
     let view: std::sync::Arc<dyn pqtlsn_sol_seat::chain::ChainView> = ctx.chain.clone();
     out.note(format!("preparing a session with seat {} at {tcp} while the request is created", b58(&seat)));

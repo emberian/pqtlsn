@@ -1,9 +1,10 @@
 // node --test explorer/test/crypto.test.mjs
-// The explorer's hashes and AEAD against published vectors and node's own implementations.
+// The explorer's hashes and record openers (RustCrypto, through crypto-wasm.js) against published
+// vectors and node's own implementations.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac, randomBytes } from "node:crypto";
-import { keccak256, sha256, hmacSha256, expandLabel, chacha20, poly1305, chachaPolySeal, chachaPolyOpen, aes128Expand, aes128Block, aesGcmSeal, aesGcmOpen, trafficKeyIv } from "../crypto.js";
+import { keccak256, sha256, hmacSha256, expandLabel, chachaPolyOpen, aesGcmOpen, trafficKeyIv } from "../crypto.js";
 
 const hex = (b) => Buffer.from(b).toString("hex");
 const unhex = (s) => new Uint8Array(Buffer.from(s.replace(/\s+/g, ""), "hex"));
@@ -40,45 +41,50 @@ test("HKDF-Expand-Label: RFC 8448 server application traffic key and iv", () => 
   assert.equal(hex(expandLabel(cats, "iv", none, 12)), "5b78923dee08579033e523d9");
 });
 
-test("ChaCha20 and Poly1305: RFC 8439 vectors", () => {
-  const key = unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-  const nonce = unhex("000000000000004a00000000");
+/** node's ChaCha20-Poly1305 or AES-128-GCM seal: `{ ct, tag }`. */
+function seal(alg, key, nonce, aad, pt) {
+  const c = createCipheriv(alg, key, nonce, { authTagLength: 16 });
+  c.setAAD(aad, { plaintextLength: pt.length });
+  const ct = Buffer.concat([c.update(pt), c.final()]);
+  return { ct: new Uint8Array(ct), tag: new Uint8Array(c.getAuthTag()) };
+}
+
+test("ChaCha20-Poly1305: RFC 8439 section 2.8.2", () => {
+  const key = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+  const nonce = unhex("070000004041424344454647"), aad = unhex("50515253c0c1c2c3c4c5c6c7");
   const pt = utf8("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
-  assert.equal(
-    hex(chacha20(key, nonce, 1, pt)).slice(0, 64),
-    "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b",
-  );
-  const pk = unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
-  assert.equal(hex(poly1305(pk, utf8("Cryptographic Forum Research Group"))), "a8061dc1305136c6c22b8baf0c0127a9");
+  const { ct, tag } = seal("chacha20-poly1305", key, nonce, aad, pt);
+  assert.equal(hex(ct).slice(0, 64), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6");
+  assert.equal(hex(tag), "1ae10b594f09e26a7e902ecbd0600691");
+  const o = chachaPolyOpen(key, nonce, aad, ct, tag);
+  assert.ok(o.ok);
+  assert.equal(hex(o.pt), hex(pt));
 });
 
-test("ChaCha20-Poly1305 agrees with node, and a flipped bit fails its tag", () => {
-  for (const n of [0, 1, 15, 16, 17, 63, 64, 65, 300, 16401]) {
-    const key = randomBytes(32), nonce = randomBytes(12), aad = randomBytes(5), pt = randomBytes(n);
-    const c = createCipheriv("chacha20-poly1305", key, nonce, { authTagLength: 16 });
-    c.setAAD(aad, { plaintextLength: n });
-    const ct = Buffer.concat([c.update(pt), c.final()]);
-    const tag = c.getAuthTag();
-    const mine = chachaPolySeal(key, nonce, aad, pt);
-    assert.equal(hex(mine.ct), hex(ct));
-    assert.equal(hex(mine.tag), hex(tag));
-    const o = chachaPolyOpen(key, nonce, aad, ct, tag);
-    assert.ok(o.ok);
-    assert.equal(hex(o.pt), hex(pt));
-    if (n) {
-      const bad = Uint8Array.from(ct);
-      bad[n - 1] ^= 1;
-      assert.ok(!chachaPolyOpen(key, nonce, aad, bad, tag).ok);
+for (const [name, alg, keyLen, open, sizes] of [
+  ["ChaCha20-Poly1305", "chacha20-poly1305", 32, chachaPolyOpen, [0, 1, 15, 16, 17, 63, 64, 65, 300, 16401]],
+  ["AES-128-GCM", "aes-128-gcm", 16, aesGcmOpen, [0, 1, 15, 16, 17, 63, 64, 65, 300, 4097, 16401]],
+]) {
+  test(`${name} opens what node seals, and a flipped bit anywhere fails its tag with no plaintext`, () => {
+    for (const n of sizes) {
+      const key = randomBytes(keyLen), nonce = randomBytes(12), aad = randomBytes(5), pt = randomBytes(n);
+      const { ct, tag } = seal(alg, key, nonce, aad, pt);
+      const o = open(key, nonce, aad, ct, tag);
+      assert.ok(o.ok);
+      assert.equal(hex(o.pt), hex(pt));
+      const flips = [[ct, n - 1], [aad, 0], [tag, 15], [nonce, 11]].filter(([b, i]) => i >= 0 && b.length);
+      for (const [b, i] of flips) {
+        b[i] ^= 1;
+        const bad = open(key, nonce, aad, ct, tag);
+        assert.ok(!bad.ok);
+        assert.equal(bad.pt, null);
+        b[i] ^= 1;
+      }
     }
-    const badAad = Uint8Array.from(aad);
-    badAad[0] ^= 1;
-    assert.ok(!chachaPolyOpen(key, nonce, badAad, ct, tag).ok);
-  }
-});
+  });
+}
 
-test("AES-128 meets FIPS 197 C.1 and A.1, and AES-128-GCM the NIST test cases 1 to 4", () => {
-  assert.equal(hex(aes128Block(aes128Expand(unhex("000102030405060708090a0b0c0d0e0f")), unhex("00112233445566778899aabbccddeeff"))), "69c4e0d86a7b0430d8cdb78070b4c55a");
-  assert.equal(hex(aes128Expand(unhex("2b7e151628aed2a6abf7158809cf4f3c")).subarray(160)), "d014f9a8c9ee2589e13f0cc8b6630ca6");
+test("AES-128-GCM opens the NIST test cases 1 to 4", () => {
   const K = "feffe9928665731c6d6a8f9467308308", IV = "cafebabefacedbaddecaf888";
   const P = "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255";
   const C = "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985";
@@ -90,36 +96,9 @@ test("AES-128 meets FIPS 197 C.1 and A.1, and AES-128-GCM the NIST test cases 1 
     [K, IV, "", P, C, "4d5c2af327cd64a62cf35abd2ba6fab4"],
     [K, IV, A, P.slice(0, 120), C.slice(0, 120), "5bc94fbc3221a5db94fae95ae7121a47"],
   ]) {
-    const s = aesGcmSeal(unhex(k), unhex(iv), unhex(aad), unhex(p));
-    assert.equal(hex(s.ct), c);
-    assert.equal(hex(s.tag), t);
     const o = aesGcmOpen(unhex(k), unhex(iv), unhex(aad), unhex(c), unhex(t));
     assert.ok(o.ok);
     assert.equal(hex(o.pt), p);
-  }
-});
-
-test("AES-128-GCM agrees with node, and a flipped bit fails its tag", () => {
-  for (const n of [0, 1, 15, 16, 17, 63, 64, 65, 300, 4097]) {
-    const key = randomBytes(16), nonce = randomBytes(12), aad = randomBytes(5), pt = randomBytes(n);
-    const c = createCipheriv("aes-128-gcm", key, nonce);
-    c.setAAD(aad);
-    const ct = Buffer.concat([c.update(pt), c.final()]);
-    const tag = c.getAuthTag();
-    const mine = aesGcmSeal(key, nonce, aad, pt);
-    assert.equal(hex(mine.ct), hex(ct));
-    assert.equal(hex(mine.tag), hex(tag));
-    const o = aesGcmOpen(key, nonce, aad, ct, tag);
-    assert.ok(o.ok);
-    assert.equal(hex(o.pt), hex(pt));
-    if (n) {
-      const bad = Uint8Array.from(ct);
-      bad[n - 1] ^= 1;
-      assert.ok(!aesGcmOpen(key, nonce, aad, bad, tag).ok);
-    }
-    const badTag = Uint8Array.from(tag);
-    badTag[15] ^= 0x80;
-    assert.ok(!aesGcmOpen(key, nonce, aad, ct, badTag).ok);
   }
 });
 

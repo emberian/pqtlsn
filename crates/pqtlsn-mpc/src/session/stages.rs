@@ -450,44 +450,87 @@ pub(crate) fn may_check_response(cfg: &Config) -> bool {
 /// may run the response check ([`may_check_response`]) includes it for a response of
 /// [`pqtlsn_wire::records::EXPECTED_RESPONSE`] per request (T3: its material made before the server
 /// answers); a response with more or longer records makes the rest on demand.
+///
+/// Counting builds every stage of the session (0.3 s for the ChaCha20 suite, 0.65 s for
+/// X25519MLKEM768 with AES-256-GCM, mostly the handshake and application stages), so the stages
+/// are built on worker threads, and the result is remembered per configuration for the life of
+/// the process: a seat daemon pays it once per kind of session it serves.
 #[must_use]
 pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
+    static BUDGETS: std::sync::Mutex<Vec<(Config, (usize, usize))>> = std::sync::Mutex::new(Vec::new());
+    /// Distinct configurations remembered; a daemon serves a handful, and a stream of odd ones
+    /// (every hello names its own) only starts the list over.
+    const REMEMBERED: usize = 64;
+    // The application context is the one field that differs from session to session and no stage
+    // reads; every other field of the configuration is part of the key.
+    let key = Config { context: [0; 32], ..*cfg };
+    if let Some((_, b)) = BUDGETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(c, _)| *c == key) {
+        return *b;
+    }
+    let budget = count_budget(&key);
+    let mut budgets = BUDGETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if budgets.len() >= REMEMBERED {
+        budgets.clear();
+    }
+    if !budgets.iter().any(|(c, _)| *c == key) {
+        budgets.push((key, budget));
+    }
+    budget
+}
+
+/// [`preprocessing_budget`], computed: each group of stages is built, counted and dropped on its
+/// own worker thread.
+fn count_budget(cfg: &Config) -> (usize, usize) {
     if cfg.engine == Engine::Resumption {
         return crate::resumption::preprocessing_budget(cfg);
     }
     let n = cfg.computing();
     let hl = cfg.suite.hash().out_len();
-    let mut stages = vec![keygen_stage(cfg, &[0x5a; 32]), handshake_stage(cfg, &[0x5a; 32]), application_stage(cfg, &vec![0; 8 * hl])];
     let requests = usize::from(cfg.requests.max(1));
+    // Each job yields stages to count and authenticated bits beyond them.
+    type Job<'a> = Box<dyn Fn() -> (Vec<Stage>, usize) + Send + Sync + 'a>;
+    let mut jobs: Vec<Job<'_>> = vec![
+        Box::new(|| (vec![keygen_stage(cfg, &[0x5a; 32])], 0)),
+        Box::new(|| (vec![handshake_stage(cfg, &[0x5a; 32])], 0)),
+        Box::new(|| (vec![application_stage(cfg, &vec![0; 8 * hl])], 0)),
+    ];
     for seq in 0..requests {
-        stages.extend(record_stages(cfg, seq as u64, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]));
+        jobs.push(Box::new(move || {
+            (record_stages(cfg, seq as u64, &vec![0x5a; cfg.max_request_len + 1], &vec![ByteClass::Printable; cfg.max_request_len + 1]), 0)
+        }));
     }
-    let mut abits = 0usize;
     // A key update: the KeyUpdate record (one keystream block), its tag, and the derivation.
     if cfg.request_split != RequestSplit::Joint {
-        let ku = keyupdate::key_update_inner(false);
-        stages.extend(record_stages(cfg, 1, &ku, &vec![ByteClass::Public; ku.len()]));
-        stages.push(keyupdate::key_update_stage(cfg, &vec![0; 8 * hl]));
-        if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 {
-            abits += 130 * 3 + crate::reqtag::commit_abits(n, 4);
-        }
+        jobs.push(Box::new(|| {
+            let ku = keyupdate::key_update_inner(false);
+            let mut stages = record_stages(cfg, 1, &ku, &vec![ByteClass::Public; ku.len()]);
+            stages.push(keyupdate::key_update_stage(cfg, &vec![0; 8 * hl]));
+            let extra = if cfg.suite == CipherSuite::ChaCha20Poly1305Sha256 { 130 * 3 + crate::reqtag::commit_abits(n, 4) } else { 0 };
+            (stages, extra)
+        }));
     }
     if may_check_response(cfg) {
-        let expected: Vec<usize> = pqtlsn_wire::records::EXPECTED_RESPONSE.repeat(requests);
-        let (check, products) = crate::respcheck::sizing(cfg.suite, &expected);
-        stages.extend(check);
-        abits += 130 * products;
+        jobs.push(Box::new(|| {
+            let expected: Vec<usize> = pqtlsn_wire::records::EXPECTED_RESPONSE.repeat(requests);
+            let (check, products) = crate::respcheck::sizing(cfg.suite, &expected);
+            (check, 130 * products)
+        }));
     }
     let asymmetric = cfg.engine == Engine::Asymmetric;
-    let mut triples = 0usize;
-    for s in &stages {
-        if asymmetric {
-            abits += crate::gtp::abits_for(s);
-        } else {
-            triples += s.circuit.ands;
-            abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
+    let counted = pqtlsn_crypto::platform::each(jobs, |job| {
+        let (stages, mut abits) = job();
+        let mut triples = 0usize;
+        for s in &stages {
+            if asymmetric {
+                abits += crate::gtp::abits_for(s);
+            } else {
+                triples += s.circuit.ands;
+                abits += s.circuit.ands + s.circuit.inputs.len() - s.circuit.carried();
+            }
         }
-    }
+        (abits, triples)
+    });
+    let (mut abits, triples) = counted.into_iter().fold((0, 0), |(a, t), (da, dt)| (a + da, t + dt));
     if asymmetric {
         abits += crate::quicksilver::MASK_BITS;
     }
@@ -500,4 +543,33 @@ pub fn preprocessing_budget(cfg: &Config) -> (usize, usize) {
     }
     let triples = if asymmetric { 0 } else { triples + triples / 50 + 512 };
     (abits + abits / 50 + 1024, triples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A remembered budget is the computed one for the configuration asked about, in whatever
+    /// order configurations come (the suite and the response check are in the key), and a
+    /// different application context shares it.
+    #[test]
+    fn remembered_budgets_follow_the_configuration() {
+        let base = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
+        let mut aes = base;
+        aes.suite = CipherSuite::Aes128GcmSha256;
+        let mut checked = base;
+        checked.release = table::Release::Deferred;
+        checked.response_check = ResponseCheck::TagsAndClose;
+        let variants = [base, aes, checked];
+        let computed: Vec<(usize, usize)> = variants.iter().map(count_budget).collect();
+        assert!(computed[0] != computed[1] && computed[0] != computed[2]);
+        for _ in 0..2 {
+            for (v, want) in variants.iter().zip(&computed) {
+                assert_eq!(preprocessing_budget(v), *want);
+            }
+        }
+        let mut other = checked;
+        other.context = [3; 32];
+        assert_eq!(preprocessing_budget(&other), computed[2]);
+    }
 }

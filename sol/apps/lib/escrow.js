@@ -1,5 +1,5 @@
-// The two-sided escrow (sol/escrow, docs/ESCROW.md) and the sol-pqtlsn request that answers a
-// bet, for the escrow page: the query and request template a bet pins, the bet decoded by
+// Conditional payments (sol/escrow, docs/ESCROW.md) and the sol-pqtlsn request that answers one,
+// for the escrow page: the query and request template a payment pins, the payment decoded by
 // layouts-sol.json, its terms hash, and the instructions `pqtlsn-sol escrow` and `pqtlsn-sol request
 // create` send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
 // the escrow crate's); each builder is checked against the Rust client (test/encode.test.mjs).
@@ -139,7 +139,7 @@ export const hostHeader = ({ host, port }) => {
 /** The public GET a prover sends for `url` (pqtlsn_tls::http::build_get_request with no extra
  *  header, as `pqtlsn notarize` builds it: Host names a port other than 443), encoded as seats
  *  receive it (`encode_template`, no private range), and its digest (`template_digest`: Keccak-256
- *  of "pqtlsn/request-template" and the encoding). A port is in the template, so a bet's terms
+ *  of "pqtlsn/request-template" and the encoding). A port is in the template, so a payment's terms
  *  name it; nothing binds the port a prover dials (docs/ESCROW.md). */
 export function getTemplate(url) {
   const u = parseUrl(url);
@@ -149,7 +149,7 @@ export function getTemplate(url) {
 }
 export const templateDigest = (encoded) => keccak256(utf8("pqtlsn/request-template"), encoded);
 
-/** `pqtlsn_escrow::decimal_e18`'s acceptance: a decimal a GE/GT/LE/LT rule reads. */
+/** `pqtlsn_escrow::decimal_e18`'s acceptance: a decimal a ≥ > ≤ < condition reads. */
 export function decimalOk(s) {
   const m = /^(-?)([0-9]+)(?:\.([0-9]+))?$/.exec(s);
   if (!m) return false;
@@ -157,45 +157,64 @@ export function decimalOk(s) {
   return int.length <= 20 && !(int.length > 1 && int[0] === "0") && frac.length <= 18;
 }
 
-export const RULES = { ge: 1, gt: 2, le: 3, lt: 4, eq: 5 };
-export const RULE_WORDS = { 1: "value ≥ strike", 2: "value > strike", 3: "value ≤ strike", 4: "value < strike", 5: "value = strike (bytes)" };
-export const STATE_WORDS = ["PROPOSED", "ACTIVE", "WINDOW", "SETTLED", "REFUNDED"];
+/** `pqtlsn_escrow::decimal_e18`: the value at scale 18 as a BigInt, or null for text it does not read. */
+export function decimalE18(s) {
+  if (!decimalOk(s)) return null;
+  const neg = s.startsWith("-"), [int, frac = ""] = (neg ? s.slice(1) : s).split(".");
+  const x = BigInt(int) * 10n ** 18n + BigInt((frac + "0".repeat(18)).slice(0, 18));
+  return neg ? -x : x;
+}
+
+/** `pqtlsn_escrow::meets`: whether a reading (`{ kind, value }`, a request's result row) meets the
+ *  decoded payment's condition; null for a value of another kind or one the condition cannot read. */
+export function meets(b, r) {
+  if (!r || r.code || r.kind !== b.valueKind) return null;
+  const v = ascii(r.value);
+  if (b.condition === CONDITIONS.eq) return v === b.target;
+  const x = decimalE18(v), t = decimalE18(b.target);
+  if (x === null || t === null) return null;
+  return { 1: x >= t, 2: x > t, 3: x <= t, 4: x < t }[b.condition] ?? null;
+}
+
+/** `pqtlsn_escrow::condition`: how the value is compared with the target. */
+export const CONDITIONS = { ge: 1, gt: 2, le: 3, lt: 4, eq: 5 };
+export const CONDITION_WORDS = { 1: "value ≥ target", 2: "value > target", 3: "value ≤ target", 4: "value < target", 5: "value = target (its bytes)" };
+export const STATE_WORDS = ["PROPOSED", "ACTIVE", "RELEASED", "REFUNDED"];
+/** `pqtlsn_escrow::row`: how a payment was settled. */
 export const ROW_WORDS = {
-  0: "a concession: the other party has both stakes",
-  1: "a party's own seat said the other side: that side has both stakes",
-  2: "each party's own seat said the side against itself… contested: each party its stake",
-  3: "neutral seats (at least q) said one side, none the other: that side has both stakes",
-  4: "neutral seats said both sides: contested, each party its stake",
-  5: "fewer than q neutral seats said one side: each party its stake",
-  6: "nothing by the expiry: each party its stake",
+  0: "conceded: the payer released it, or the payee refunded it",
+  1: "the payer's own seat read the condition met: released",
+  2: "q neutral seats read the condition met: released",
+  3: "no reading released it by the deadline: refunded",
 };
 
-/** `Propose` data (after the tag), `Propose::encode`. `p`: partyB, id, stakeA, stakeB, notBefore,
- *  acceptDeadlineSlot, windowSlots, expirySlot, maxSkewS, rule, q, nNeutral, nameOnly, keys
- *  (32-byte SPKI hashes), strikeKind, strike (text), queryIndex, template (32), name, query (bytes),
- *  and the neutral side's other lists: images and platforms (32 bytes or hex each: an attested
- *  seat whose image is listed, on a listed platform, over the floors, is a neutral seat; both
- *  listed or neither), floors {maxStatus, minTcbEval, minTcbDate}, provers (addresses: the only
- *  provers of neutral evidence; none, anyone). A bet names no base program: the escrow reads the
- *  one it was built for. */
+/** `Propose` data (after the tag), `Propose::encode`. `p`: payee, id, amount, payeeDeposit,
+ *  notBefore, deadline, acceptBy (Unix seconds), maxSkewS, condition, q, nNeutral, ownSeat (the
+ *  first seat account is the payer's own), nameOnly, keys (32-byte SPKI hashes), valueKind, target
+ *  (text), queryIndex, template (32), name, query (bytes), and the neutral side's other lists:
+ *  images and platforms (32 bytes or hex each: an attested seat whose image is listed, on a listed
+ *  platform, over the floors, is a neutral seat; both listed or neither), floors {maxStatus,
+ *  minTcbEval, minTcbDate}, provers (addresses: the only provers of neutral readings; none, anyone).
+ *  A payment names no base program: the escrow reads the one it was built for. */
 export function encodePropose(p) {
   const keys = cat(...(p.keys || []));
-  const strike = utf8(p.strike), name = utf8(p.name);
+  const target = utf8(p.target), name = utf8(p.name);
   const bytes = (l) => (l || []).map((x) => (typeof x === "string" ? unhex(x) : x));
   const im = bytes(p.images), pl = bytes(p.platforms), pr = (p.provers || []).map(key), f = p.floors || {};
-  if (strike.length > 128 || name.length > 255 || keys.length > 32 * 4 || p.nNeutral > MAX_SEATS || p.nNeutral + im.length + pl.length + pr.length > MAX_LISTED) throw new Error("terms beyond their limits");
-  return cat(key(p.partyB), ...[p.id, p.stakeA, p.stakeB, p.notBefore, p.acceptDeadlineSlot, p.windowSlots, p.expirySlot].map((v) => le(v, 8)), le(p.maxSkewS, 4),
-    Uint8Array.of(p.rule, p.q, p.nNeutral, p.nameOnly ? 1 : 0, keys.length / 32), keys, Uint8Array.of(p.strikeKind, strike.length), strike,
+  if (target.length > 128 || name.length > 255 || keys.length > 32 * 4 || p.nNeutral > MAX_SEATS || p.nNeutral + im.length + pl.length + pr.length > MAX_LISTED) throw new Error("terms beyond their limits");
+  return cat(key(p.payee), ...[p.id, p.amount, p.payeeDeposit || 0n, p.notBefore, p.deadline, p.acceptBy].map((v) => le(v, 8)), le(p.maxSkewS, 4),
+    Uint8Array.of(p.condition, p.q, p.nNeutral, p.ownSeat ? 1 : 0, p.nameOnly ? 1 : 0, keys.length / 32), keys, Uint8Array.of(p.valueKind, target.length), target,
     Uint8Array.of(p.queryIndex || 0), p.template, Uint8Array.of(name.length), name, p.query,
     Uint8Array.of(im.length), ...im, Uint8Array.of(pl.length), ...pl, Uint8Array.of(f.maxStatus ?? 1), le(f.minTcbEval ?? 0, 4), le(BigInt(f.minTcbDate ?? 0), 8), Uint8Array.of(pr.length), ...pr);
 }
 
-/** Bytes of the bet `encodePropose(p)` makes (`Propose::bet_len`): its fixed part, the keys, the
- *  strike, the name and the neutral lists, then the attested evidence if an image is listed. */
-export function betLen(S, p) {
+/** Bytes of the payment `encodePropose(p)` makes (`Propose::payment_len`): its fixed part, the
+ *  keys, the target, the name and the neutral lists, then the attested evidence if an image is
+ *  listed. */
+export function paymentLen(S, p) {
   const C = S.escrow.consts, im = (p.images || []).length;
   const lists = 4 + 32 * (p.nNeutral + im + (p.platforms || []).length + (p.provers || []).length) + 13;
-  return C.KEYS + 32 * (p.keys || []).length + utf8(p.strike).length + utf8(p.name).length + lists + (im ? C.ATT_LEN : 0);
+  return C.KEYS + 32 * (p.keys || []).length + utf8(p.target).length + utf8(p.name).length + lists + (im ? C.ATT_LEN : 0);
 }
 
 /** The escrow program's PDAs and instructions (sol/client/src/escrow.rs `EscrowIx`). */
@@ -203,77 +222,94 @@ export class EscrowIx {
   constructor({ program, mint, token = TOKEN_2022, system = SYSTEM, pda }) {
     Object.assign(this, { program: key(program), mint: key(mint), token: key(token), system: key(system), pda });
   }
-  async bet(a, b, id) { return (await this.pda([utf8("bet"), key(a), key(b), le(id, 8)], this.program))[0]; }
-  async vault(bet) { return (await this.pda([utf8("bvault"), key(bet)], this.program))[0]; }
+  async payment(payer, payee, id) { return (await this.pda([utf8("payment"), key(payer), key(payee), le(id, 8)], this.program))[0]; }
+  async vault(payment) { return (await this.pda([utf8("pvault"), key(payment)], this.program))[0]; }
   ix(keys, data) { return { program: this.program, keys, data }; }
-  async propose(partyA, aToken, seats, p) {
-    const bet = await this.bet(partyA, p.partyB, p.id);
-    return this.ix([meta(partyA, true, true), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(aToken, false, true), meta(this.mint, false, false), meta(this.token, false, false), meta(this.system, false, false), ...seats.map((s) => meta(s, false, false))],
+  /** `Propose`: `seats` are the payer's own seat (when `p.ownSeat`), then the neutral ones. */
+  async propose(payer, payerToken, seats, p) {
+    const payment = await this.payment(payer, p.payee, p.id);
+    return this.ix([meta(payer, true, true), meta(payment, false, true), meta(await this.vault(payment), false, true), meta(payerToken, false, true), meta(this.mint, false, false), meta(this.token, false, false), meta(this.system, false, false), ...seats.map((s) => meta(s, false, false))],
       cat(Uint8Array.of(0), encodePropose(p)));
   }
-  async accept(partyB, bet, bToken, termsHash) {
-    return this.ix([meta(partyB, true, false), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(bToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], cat(Uint8Array.of(1), termsHash));
+  /** `Accept`: `payeeToken` gives the payee's deposit (any account when it is zero: nothing moves). */
+  async accept(payee, payment, payeeToken, termsHash) {
+    return this.ix([meta(payee, true, false), meta(payment, false, true), meta(await this.vault(payment), false, true), meta(payeeToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], cat(Uint8Array.of(1), termsHash));
   }
-  async closeLike(tag, payer, bet, aToken, partyA) {
-    return this.ix([meta(payer, true, false), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(aToken, false, true), meta(this.mint, false, false), meta(this.token, false, false), meta(partyA, false, true)], Uint8Array.of(tag));
+  async closeLike(tag, any, payment, payerToken, payer) {
+    return this.ix([meta(any, true, false), meta(payment, false, true), meta(await this.vault(payment), false, true), meta(payerToken, false, true), meta(this.mint, false, false), meta(this.token, false, false), meta(payer, false, true)], Uint8Array.of(tag));
   }
-  cancel(payer, bet, aToken, partyA) { return this.closeLike(2, payer, bet, aToken, partyA); }
-  close(payer, bet, aToken, partyA) { return this.closeLike(6, payer, bet, aToken, partyA); }
-  /** `Submit` the reading `request` (a seat the bet does not list counts by the appraisal
+  cancel(any, payment, payerToken, payer) { return this.closeLike(2, any, payment, payerToken, payer); }
+  close(any, payment, payerToken, payer) { return this.closeLike(6, any, payment, payerToken, payer); }
+  /** `Submit` the reading `request` (a seat the payment does not list counts by the appraisal
    *  `Commit` copied into it). */
-  submit(payer, bet, request) {
-    return this.ix([meta(payer, true, false), meta(bet, false, true), meta(request, false, false)], Uint8Array.of(3));
+  submit(any, payment, request) {
+    return this.ix([meta(any, true, false), meta(payment, false, true), meta(request, false, false)], Uint8Array.of(3));
   }
-  async concede(loser, bet, winnerToken) {
-    return this.ix([meta(loser, true, false), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(winnerToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(4));
+  /** `Concede`: the payer releases now (`toToken` the payee's), the payee refunds now (`toToken`
+   *  the payer's). */
+  async concede(party, payment, toToken) {
+    return this.ix([meta(party, true, false), meta(payment, false, true), meta(await this.vault(payment), false, true), meta(toToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(4));
   }
-  async settle(payer, bet, aToken, bToken) {
-    return this.ix([meta(payer, true, false), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(aToken, false, true), meta(bToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(5));
+  /** `Settle`: `toToken` a DREGG account of whoever it pays (the payee on a release, the payer on
+   *  a refund). */
+  async settle(any, payment, toToken) {
+    return this.ix([meta(any, true, false), meta(payment, false, true), meta(await this.vault(payment), false, true), meta(toToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(5));
   }
-  /** `Settle` and `Close` in one transaction (`EscrowIx::settle_and_close`): the stakes paid and the
-   *  bet's and vault's rent back to A at once. */
-  async settleAndClose(payer, bet, aToken, bToken, partyA) { return [await this.settle(payer, bet, aToken, bToken), await this.close(payer, bet, aToken, partyA)]; }
+  /** `Settle` and `Close` in one transaction (`EscrowIx::settle_and_close`): the vault paid and the
+   *  payment's and vault's rent back to the payer at once. */
+  async settleAndClose(any, payment, toToken, payerToken, payer) { return [await this.settle(any, payment, toToken), await this.close(any, payment, payerToken, payer)]; }
 }
 
-/** The bet in account `acc` (an RPC read) of the escrow program `program`, decoded by `S.escrow`
- *  (layouts-sol.json), with its terms hash recomputed from its bytes; null for any other account.
- *  A bet is sized to its terms (`Bet::read`): its fixed fields, then the keys, the strike, the
- *  name and the neutral lists in the accept wire form (`acceptOf`), which end the terms; then,
- *  with an image listed, the machines (PPID hashes, hex) of the attested neutral seats counted for
- *  each side (each machine once), and nothing else. */
-export function decodeBet(acc, program, S) {
-  const B = S.escrow.bet, C = S.escrow.consts;
-  const d = owned(acc, program, B, { min: true });
+/** The payment in account `acc` (an RPC read) of the escrow program `program`, decoded by
+ *  `S.escrow` (layouts-sol.json), with its terms hash recomputed from its bytes; null for any other
+ *  account. A payment is sized to its terms (`Payment::read`): its fixed fields, then the keys, the
+ *  target, the name and the neutral lists in the accept wire form (`acceptOf`), which end the
+ *  terms; then, with an image listed, the machines (PPID hashes, hex) of the attested neutral seats
+ *  counted (each machine once), and nothing else. Seat index 0 is the payer's own seat (`seat`,
+ *  null when the terms name none), `1 + k` the neutral seat `k`. */
+export function decodePayment(acc, program, S) {
+  const P = S.escrow.payment, C = S.escrow.consts;
+  const d = owned(acc, program, P, { min: true });
   if (!d) return null;
-  const f = decode(B, d);
-  if (f.N_KEYS > C.MAX_KEYS || f.STRIKE_LEN > C.MAX_STRIKE) return null;
-  const keysAt = C.KEYS, strikeAt = keysAt + 32 * f.N_KEYS, nameAt = strikeAt + f.STRIKE_LEN, listsAt = nameAt + f.NAME_LEN;
+  const f = decode(P, d);
+  if (f.N_KEYS > C.MAX_KEYS || f.TARGET_LEN > C.MAX_TARGET || f.OWN_SEAT > 1) return null;
+  const keysAt = C.KEYS, targetAt = keysAt + 32 * f.N_KEYS, nameAt = targetAt + f.TARGET_LEN, listsAt = nameAt + f.NAME_LEN;
   if (listsAt > d.length) return null;
   const lists = acceptOf(d.subarray(listsAt));
   if (!lists) return null;
   const termsEnd = listsAt + lists.len;
   if (d.length - termsEnd !== (lists.images.length ? C.ATT_LEN : 0)) return null;
-  const bits = (m) => Array.from({ length: 10 }, (_, j) => j).filter((j) => m & (1 << j));
-  const attested = (n, at) => Array.from({ length: Math.min(n, C.MAX_NEUTRAL) }, (_, j) => hex(d.subarray(at + 32 * j, at + 32 * j + 32)));
-  const att = lists.images.length ? [attested(f.N_ATT_A, termsEnd), attested(f.N_ATT_B, termsEnd + C.ATT_LEN / 2)] : [[], []];
+  const evidence = Array.from({ length: 1 + lists.seats.length }, (_, j) => j).filter((j) => f.EVIDENCE & (1 << j));
+  const attested = lists.images.length ? Array.from({ length: Math.min(f.N_ATT, C.MAX_NEUTRAL) }, (_, j) => hex(d.subarray(termsEnd + 32 * j, termsEnd + 32 * j + 32))) : [];
+  const maxSkewS = f.MAX_SKEW_S, deadline = Number(f.DEADLINE);
   return {
-    state: STATE_WORDS[f.STATE] || `state ${f.STATE}`, stateCode: f.STATE, row: f.ROW, winner: ["", "A", "B", "refund"][f.WINNER] ?? "?",
-    forA: bits(f.FOR_A), forB: bits(f.FOR_B), nEvidence: f.N_EVIDENCE, windowEndSlot: f.WINDOW_END_SLOT, settleSlot: f.SETTLE_SLOT,
-    termsHash: f.TERMS_HASH, termsHashComputed: keccak256(utf8(S.escrow.domains.TERMS), d.subarray(C.TERMS, termsEnd)),
-    partyA: b58encode(f.PARTY_A), partyB: b58encode(f.PARTY_B), id: f.ID, stakeA: f.STAKE_A, stakeB: f.STAKE_B, notBefore: Number(f.NOT_BEFORE),
-    acceptDeadlineSlot: f.ACCEPT_DEADLINE_SLOT, windowSlots: f.WINDOW_SLOTS, expirySlot: f.EXPIRY_SLOT, maxSkewS: f.MAX_SKEW_S,
-    rule: f.RULE, q: f.Q, nameOnly: f.NAME_ONLY === 1, strikeKind: f.STRIKE_KIND, strike: ascii(d.subarray(strikeAt, nameAt)), queryIndex: f.QUERY_INDEX,
+    state: STATE_WORDS[f.STATE] || `state ${f.STATE}`, stateCode: f.STATE, row: f.ROW, settledAt: Number(f.SETTLED_AT),
+    evidence, attested, termsHash: f.TERMS_HASH, termsHashComputed: keccak256(utf8(S.escrow.domains.TERMS), d.subarray(C.TERMS, termsEnd)),
+    payer: b58encode(f.PAYER), payee: b58encode(f.PAYEE), id: f.ID, amount: f.AMOUNT, payeeDeposit: f.PAYEE_DEPOSIT,
+    notBefore: Number(f.NOT_BEFORE), deadline, acceptBy: Number(f.ACCEPT_BY), maxSkewS, refundAfter: deadline + maxSkewS,
+    condition: f.CONDITION, q: f.Q, nameOnly: f.NAME_ONLY === 1, valueKind: f.VALUE_KIND, target: ascii(d.subarray(targetAt, nameAt)), queryIndex: f.QUERY_INDEX,
     name: ascii(d.subarray(nameAt, listsAt)), topicId: f.TOPIC_ID, template: f.TEMPLATE,
-    seatA: b58encode(f.SEAT_A), seatB: b58encode(f.SEAT_B), neutral: lists.seats,
+    seat: f.OWN_SEAT === 1 ? b58encode(f.SEAT) : null, neutral: lists.seats,
     keys: Array.from({ length: f.N_KEYS }, (_, j) => d.slice(keysAt + 32 * j, keysAt + 32 * j + 32)), query: f.QUERY,
-    // The neutral side's other lists, and the machines of the attested neutral seats counted per side.
-    images: lists.images, platforms: lists.platforms, floors: lists.floors, provers: lists.provers, attestedA: att[0], attestedB: att[1],
+    // The neutral side's other lists.
+    images: lists.images, platforms: lists.platforms, floors: lists.floors, provers: lists.provers,
   };
+}
+
+/** The seat a payment counts at index `j` (`EV_EVIDENCE`'s index): the payer's own at 0, neutral
+ *  `j - 1` after; 0xff is an attested neutral seat nobody listed. */
+export const seatAt = (b, j) => (j === 0xff ? "an attested seat" : j === 0 ? b.seat : b.neutral[j - 1]) || null;
+
+/** Whether the payment's readings release it now (`pqtlsn_escrow::released`): the payer's own seat,
+ *  or q neutral seats (listed and attested, each once). Its row, or null. */
+export function releasedRow(b) {
+  if (b.evidence.includes(0)) return 1;
+  return b.evidence.filter((j) => j >= 1).length + b.attested.length >= b.q ? 2 : null;
 }
 
 const strict = new TextDecoder("utf-8", { fatal: true });
 
-/** The query a request or bet stores, every term of it: `{ segs, type, contentType, maxBody,
+/** The query a request or payment stores, every term of it: `{ segs, type, contentType, maxBody,
  *  requireDate }` for a JSON query, its segments typed as the chain reads them (`{ key, text }`:
  *  an object member, `text` null when its bytes are not UTF-8; `{ index }`: an array element), or
  *  `{ range: { offset, len }, ... }` for a byte range; null for bytes of neither kind. A key `"0"`
@@ -308,7 +344,7 @@ export const segWords = (s) => ("index" in s ? `index ${s.index}` : s.text != nu
 /** The `{ pointer, type }` a native prover (`pqtlsn-sol prover bridge` → `pqtlsn-sol ask` → its
  *  `CreateRequest`) turns back into exactly the query bytes `q`, at a request's only query, with
  *  its defaults, which are the CLI's (application/json, 65,536 body bytes, the server's Date
- *  required: what a bet's skew is checked by); null when no pointer text
+ *  required: what a payment's skew is checked by); null when no pointer text
  *  does (a key holding `/` or digits, another content type, limit or Date rule, a byte range). */
 export function nativeQuery(L, q) {
   const r = readQuery(L, q);
@@ -325,6 +361,16 @@ export function nativeQuery(L, q) {
  *  response at that limit, the release window and finality each), so a seat that stays silent
  *  costs an attempt and the request is reopened, not lost. */
 export const DEADLINE_SLOTS = 8037n;
+
+/** The client's default deadline for one request whose response limit is `maxBytes`: the default
+ *  limit's (`DEADLINE_SLOTS`), or a limit a preset of this page declares (`deadline_slots(1, 8192)`:
+ *  8 KiB, the weather preset's). A limit this page has no deadline for is refused, never guessed. */
+export function deadlineSlots(L, maxBytes) {
+  const known = { [L.request_consts.DEFAULT_RESPONSE_BYTES]: DEADLINE_SLOTS, 8192: 8361n };
+  const d = known[maxBytes ?? L.request_consts.DEFAULT_RESPONSE_BYTES];
+  if (d == null) throw new Error(`no deadline known for a response limit of ${maxBytes} bytes`);
+  return d;
+}
 
 /** The fees a pool request offers by default, as the Rust client offers them for a seat it knows
  *  no floors of (`pqtlsn_sol_client::answer::default_fees`, by the rule of `pqtlsn_sol_wire::fees`,
@@ -360,13 +406,14 @@ export function defaultFees(L, templateLen, checked, { requests = 1, maxRecords,
   return { seat: floor(F.SEAT), prover: floor(F.PROVER) };
 }
 
-/** A pool request asking exactly a bet's question (`CreateRequest`), its data built field by field
+/** A pool request asking exactly a payment's question (`CreateRequest`), its data built field by field
  *  in the order layouts.json's create_request_data lists them, each fixed field at its width; a
  *  field this page has no value for is refused, never guessed. `c` holds nonce, proverFee,
  *  seatFee, deadlineSlot, check, provers (0 to MAX_PROVERS addresses: the first commits at any
  *  slot, the others once its window has passed, `request::commit_from`; none, any prover), spki
- *  (32), name, templateBytes (the encoding), url, query: one request of the default response limits (layouts.json's
- *  `request_consts.DEFAULT_RESPONSE_*`). The engines byte is the pool
+ *  (32), name, templateBytes (the encoding), url, query, and the response limits it declares,
+ *  maxRecords and maxBytes (by default layouts.json's `request_consts.DEFAULT_RESPONSE_*`, which the
+ *  session floor covers; `defaultFees` prices larger ones). The engines byte is the pool
  *  default (`policy::Engines::default_for`: the authenticated engine only), as every client writes it. `seats` are the 1 to MAX_SEATS seats
  *  it lists, any one of which may serve it. Accounts as `Ix::create_request`, the requester paying,
  *  its template buffer (`template`: the requester writes it first, `templateUpload`), the seats
@@ -386,10 +433,10 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
     tag: Uint8Array.of(T.tag), request_bump: Uint8Array.of(requestBump), escrow_bump: Uint8Array.of(escrowBump), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8),
     mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
     check: Uint8Array.of(c.check || 0), engines: Uint8Array.of(L.engines.AUTHENTICATED_ONLY),
-    // A bet's reading is public: anyone reads the answer, so no recipient.
+    // A payment's reading is public: anyone reads the answer, so no recipient.
     answer: Uint8Array.of(L.answer.PUBLIC), recipient: new Uint8Array(32),
-    // One request of the default response limits, which the session floor covers.
-    n_requests: Uint8Array.of(1), max_response_records: le(L.request_consts.DEFAULT_RESPONSE_RECORDS, 2), max_response_bytes: le(L.request_consts.DEFAULT_RESPONSE_BYTES, 4),
+    // One request, of the response limits it declares.
+    n_requests: Uint8Array.of(1), max_response_records: le(c.maxRecords ?? L.request_consts.DEFAULT_RESPONSE_RECORDS, 2), max_response_bytes: le(c.maxBytes ?? L.request_consts.DEFAULT_RESPONSE_BYTES, 4),
     n_provers: Uint8Array.of(provers.length), provers: cat(...provers), spki_sha256: c.spki, name_len: Uint8Array.of(name.length), name, template: templateDigest(c.templateBytes),
     url_len: le(url.length, 2), url, queries: c.query,
   };
@@ -457,26 +504,6 @@ export function closeTemplateIx({ L, program }, requester, request, buffer) {
   return { program: key(program), data: Uint8Array.of(L.tags.CLOSE_BUFFER), keys: [meta(request, false, true), meta(buffer, false, true), meta(requester, true, true)] };
 }
 
-/** `CreateSeat` of a seat owned by `owner` with first key `pk` (40 bytes) of `height` (1 to
- *  `jorts::MAX_HEIGHT`: it sizes the seat's leaf bitmap, so its rent) and `expiry` (slot), on the
- *  cluster of `genesis` (32 bytes). The escrow page makes one with a random `pk` nobody holds, of
- *  height 1: a party's own seat that can never sign, so it never testifies (the bet then rests on
- *  its neutral seats); its link key hash is random too, a key nobody holds. Its address is the
- *  digest of what it was created with (sol-pqtlsn's `Pdas::seat`), whose bump ends the data
- *  (`ix::create_seat`). */
-export async function createSeatIx({ L, pda, program }, owner, genesis, pk, height, expiry, linkKey) {
-  const p = key(program);
-  if (linkKey.length !== 32) throw new Error("a link key hash is 32 bytes");
-  if (!Number.isInteger(height) || height < 1 || height > L.seat_consts.MAX_HEIGHT) throw new Error(`a seat's key height is 1 to ${L.seat_consts.MAX_HEIGHT}`);
-  const created = cat(genesis, pk, le(expiry, 8), linkKey, Uint8Array.of(height));
-  const digest = keccak256(utf8("sol-pqtlsn/seat/v3"), key(owner), created);
-  const [seat, bump] = await pda([utf8("seat"), digest], p);
-  const rec = (await pda([utf8("jorts-key"), pk.subarray(0, 20), pk.subarray(20, 40)], p))[0];
-  const names = L.accounts.CREATE_SEAT;
-  if (names.length !== 4) throw new Error("CreateSeat's accounts changed: the page is older than these layouts");
-  return { seat, ix: { program: p, keys: [meta(owner, true, true), meta(seat, false, true), meta(rec, false, true), meta(SYSTEM, false, false)], data: cat(Uint8Array.of(L.tags.CREATE_SEAT), created, Uint8Array.of(bump)) } };
-}
-
 /** The owner (base58) of `acc` if it is a live seat, in the current layout, of `program` (what
  *  the escrow's `Propose` takes: owner, magic, the length its key height gives); null for any
  *  other account. */
@@ -525,27 +552,37 @@ export async function closeSettledIxs({ L, pda, program, mint, token = TOKEN_202
   return out;
 }
 
-/** `pqtlsn_escrow::topic_id` of a decoded bet under `baseProgram`: equal to the bet's stored one
- *  exactly when the escrow program that wrote the bet reads `baseProgram`'s requests and seats. */
+/** `pqtlsn_escrow::topic_id` of a decoded payment under `baseProgram`: equal to the payment's
+ *  stored one exactly when the escrow program that wrote it reads `baseProgram`'s requests and seats. */
 export function topicId(S, b, baseProgram) {
   const n = utf8(b.name);
   return keccak256(utf8(S.escrow.domains.TOPIC), key(baseProgram), Uint8Array.of(n.length), n, b.template, Uint8Array.of(b.queryIndex), b.query, le(b.maxSkewS, 4));
 }
 
-/** Why this page will not offer Accept on a bet whose question its own provers cannot ask exactly
- *  (the pool prover copies the query into a one-query request; the bridge sends a JSON pointer and
- *  a type), or null when both can. A bet answerable only by other tools is accepted with them. */
+/** Why this page will not offer Accept on a payment whose question its pool provers cannot ask
+ *  (a pool request copies the payment's query bytes into a one-query request, so any query the base
+ *  program takes is asked exactly; one that is query 1 or later of a request is not), or null when
+ *  they can. */
 export function acceptRefusal(L, b) {
-  if (b.queryIndex !== 0) return `the question is query ${b.queryIndex} of a request, and this page's provers make one-query requests: neither could answer it`;
+  if (b.queryIndex !== 0) return `the question is query ${b.queryIndex} of a request, and this page's provers make one-query requests: none could answer it`;
+  if (!readQuery(L, b.query)) return "its query is not one this page can read";
+  return null;
+}
+
+/** Why the bridge (`pqtlsn-sol prover bridge`, which takes a JSON pointer and a type and asks them
+ *  with the CLI's defaults: application/json, 65,536 body bytes, the server's Date required) cannot
+ *  ask exactly this payment's query, or null when it can. The pool route asks any query. */
+export function bridgeRefusal(L, b) {
+  if (b.queryIndex !== 0) return `the question is query ${b.queryIndex} of a request`;
   if (nativeQuery(L, b.query)) return null;
   const r = readQuery(L, b.query);
   if (!r) return "its query is not one this page can read";
-  if (r.range) return "its question is a byte range of the body, which this page's provers do not ask";
+  if (r.range) return "its question is a byte range of the body, which the bridge does not ask";
   const why = [];
   if (r.segs.some((s) => "key" in s && (s.text == null || s.text.includes("/") || /^\+?[0-9]+$/.test(s.text)))) why.push("a key holding '/' or only digits, which no pointer text names apart from other segments");
   if (r.contentType !== "application/json") why.push(`the content type ${JSON.stringify(r.contentType)}`);
   if (r.maxBody !== 65536) why.push(`a body limit of ${r.maxBody} bytes`);
   if (!r.requireDate) why.push("no server Date required");
   if (!["number", "string", "bool"].includes(r.type)) why.push(`a ${r.type} value`);
-  return `this page's provers cannot ask exactly its query (${why.join("; ") || "its bytes are not the ones a pointer gives"})`;
+  return `the bridge asks a JSON pointer with the CLI's defaults, and this query has ${why.join("; ") || "bytes no pointer gives"}`;
 }

@@ -151,17 +151,17 @@ pub fn closure_objection(att: &[u8], lock: &Lock, allow_others: bool) -> Option<
 /// What a keeper pays out for one reading an attestation under `lists` counts, the least bounty
 /// that never leaves it out of pocket: its share of the escrow of the batch request it reads in
 /// (`request::escrow_total`, the fees and the builders' shares, at the stock floors
-/// `pqtlsn_sol_wire::fees::Floors` of a checked request of [`crate::cli::sentry::checksum_batch`]
-/// readings of [`crate::cli::sentry::VERSION_RESPONSE`] bytes each, declaring the largest byte
-/// limit, asking the crates.io sentry's queries), divided by the readings. With no prover listed the keeper proves itself (a self
+/// `pqtlsn_sol_wire::fees::Floors` of a checked request of [`crate::cli::sentry::stock_batch`]
+/// readings, the batch a stock seat admits, of [`crate::cli::sentry::VERSION_RESPONSE`] bytes each,
+/// declaring the largest byte limit, asking the crates.io sentry's queries), divided by the
+/// readings. With no prover listed the keeper proves itself (a self
 /// request); with provers listed it names one in a pool request, whose template list is priced
 /// too. The default `--bounty` and `--flag-bounty` of `lockfile attest`.
 #[must_use]
 pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
     use pqtlsn_sol_wire::account::request as rq;
     use pqtlsn_sol_wire::fees::{Asked, Floors};
-    let per = crate::cli::sentry::VERSION_RESPONSE;
-    let n = crate::cli::sentry::checksum_batch(per);
+    let n = crate::cli::sentry::stock_batch();
     let asked = |template_len| Asked {
         template_len,
         checked: true,
@@ -509,20 +509,19 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
     }
 
     /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
-    /// default: its share of one checked batch request of 21 readings of 3,028 bytes, five
-    /// queries, each term of the floor written out here (the checked session, 20 more requests,
-    /// the 62 records beyond the allowance checked and opened, the 60 started KiB beyond it of the
-    /// largest limit and its crossing record, four more queries over the KiB an `Open` budgets),
-    /// with the builders' 5%: at the stock floors 334.74 DREGG proving itself, 15.94 a reading;
-    /// with a prover named, the prover's fee and the template list's bytes too, 910.581 DREGG,
-    /// 43.361 a reading.
+    /// default: its share of one checked batch request of 12 readings (the batch a stock seat admits,
+    /// `cli::sentry::stock_batch`) of 3,028 bytes, five queries, each term of the floor written out
+    /// here (the checked session, 11 more requests, the 35 records beyond the allowance checked and
+    /// opened, the 60 started KiB beyond it of the largest limit and its crossing record, four more
+    /// queries over the KiB an `Open` budgets), with the builders' 5%: at the stock floors 232.68
+    /// DREGG proving itself, 19.39 a reading; with a prover named, the prover's fee and the
+    /// template list's bytes too, 664.1565 DREGG, 55.346375 a reading.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
         use pqtlsn_sol_wire::account::request as rq;
         use pqtlsn_sol_wire::fees::{Floors, ALLOWANCE_KIB, ALLOWANCE_RECORDS, KIB};
-        let per = crate::cli::sentry::VERSION_RESPONSE;
-        assert_eq!((per, crate::cli::sentry::checksum_batch(per)), (3_028, 21));
-        let n = 21u64;
+        assert_eq!(crate::cli::sentry::stock_batch(), 12, "the batch a stock seat admits");
+        let n = 12u64;
         let committed = u64::from(rq::MAX_BUFFER) + u64::from(rq::MAX_RECORD);
         let (records, kib, queries) = (3 * n + 2, committed.div_ceil(KIB), 5);
         let open_kib = (committed + (records + 1) * u64::from(pqtlsn_sol_wire::ix::RECORD_COST)).div_ceil(KIB);

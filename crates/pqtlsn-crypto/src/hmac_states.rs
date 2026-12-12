@@ -6,10 +6,8 @@
 //! `f` the SHA-256 compression function, `f*` Merkle-Damgard continuation with the padding of a
 //! message whose first 64 bytes were the key block): [`inner`] from `IV1`, [`outer`] from `IV2`.
 
-use crate::sha2::{compress256, sha256};
+use crate::sha2::{compress256, sha256, IV256 as H0};
 use zeroize::Zeroize;
-
-const H0: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
 /// `(IV1(k), IV2(k))` for a key of at most 64 bytes (longer keys are hashed first, RFC 2104).
 #[must_use]

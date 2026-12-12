@@ -1,29 +1,33 @@
-// The two-sided escrow (sol/escrow, docs/ESCROW.md) end to end on a validator on this machine,
-// between two keys, with party B's own seat in a browser tab and party A proving with the native
+// Conditional payments (sol/escrow, docs/ESCROW.md) end to end on a validator on this machine,
+// between two keys: the payer's own seat in a browser tab, and the payee proving with the native
 // prover through a relay (docs/RUNNING_A_PROVER.md, "The relay"):
 //
 //   node seat/run-escrow.mjs --dir <scratch dir> --site <built site dir> [--agave <dir with
 //        solana-test-validator, solana, spl-token>] [--bin <dir with pqtlsn, pqtlsn-sol and the
-//        programs (.so and -keypair.json)>] [--url https://api.kraken.com/0/public/Time --pointer /result/unixtime]
+//        programs (.so and -keypair.json)>] [--url https://crates.io/api/v1/crates/serde/1.0.219
+//        --pointer /version/yanked --type bool --condition eq --target false]
+//
+// The default question is the release bounty: "pay the maintainer once crates.io shows serde
+// 1.0.219 published and not yanked", read live from crates.io.
 //
 // 1. `pqtlsn-sol local up --no-seat` (its profile and keys in --dir/home, PQTLSN_SOL_HOME): a
-//    validator with the base program and the escrow; the profile's payer is A, holding the DREGG.
-//    Keys B (keys/b.json) and N (keys/n.json, the owner of the neutral seat) get SOL; A sends B
-//    DREGG for its stake.
-// 2. B's seat: the page (served by bridge.mjs from --site) with B's key as the tab's Wallet
+//    validator with the base program and the escrow; the profile's payer key is A, the payee (the
+//    maintainer), holding the DREGG. Keys B (keys/b.json: the payer, the funder) and N (keys/n.json,
+//    the owner of the neutral seat) get SOL; A sends B DREGG to pay with.
+// 2. B's own seat: the page (served by bridge.mjs from --site) with B's key as the tab's Wallet
 //    Standard wallet ("pqtlsn test wallet" holding keys/b.json, injected before the page loads):
-//    the tab creates its seat, owned by B. A and N create their seats with `pqtlsn-sol seat create`.
-// 3. A proposes: "Kraken's server clock, read after not_before, is at least not_before" (GE on
-//    /result/unixtime), stakes from both, B's tab seat as B's own seat, N's as the neutral one. B
-//    reads the bet and accepts it, naming the terms hash it read.
-// 4. A asks the bet's question through B's seat (`pqtlsn-sol escrow ask`: the request, the session,
-//    the submission, the request settled and closed); the tab, given the relay fragment, serves and
-//    releases: B's own seat says A (row 1 of the settlement table).
-// 5. After the window anyone settles: A has both stakes. The bet closes (its rent to A), the tab
-//    closes its seat.
+//    the tab creates its seat, owned by B. N creates the neutral seat with `pqtlsn-sol seat create`.
+// 3. B proposes: 40 DREGG released to A if the condition is met by the deadline, A bonding 5 DREGG;
+//    B's tab seat as the payer's own seat, N's as the neutral one. A reads the payment and accepts
+//    it, naming the terms hash it read (its bond goes into the vault).
+// 4. A asks the payment's question through B's seat (`pqtlsn-sol escrow ask`: the request, the
+//    session, the submission, the request settled and closed); the tab, given the relay fragment,
+//    serves and releases: the payer's own seat read the condition met (row 1).
+// 5. Anyone settles at once: A has the 40 DREGG and its bond back. The payment closes (its rent to
+//    B), the tab closes its seat.
 //
 // Every process started here has a PID file in --dir and is stopped by it (the validator by
-// `pqtlsn-sol local down`).
+// `pqtlsn-sol local down`). A failed step fails the run (a non-zero exit).
 import { spawn, execFileSync } from "node:child_process";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
@@ -43,11 +47,13 @@ const agave = opt("--agave", join(homedir(), "tools/agave-4.5/solana-release/bin
 const bin = opt("--bin", null);
 const P = bin ? join(bin, "pqtlsn") : join(here, "..", "target", "release", "pqtlsn");
 const S = bin ? join(bin, "pqtlsn-sol") : join(here, "..", "sol", "target", "release", "pqtlsn-sol");
-const url = opt("--url", "https://api.kraken.com/0/public/Time");
-const pointer = opt("--pointer", "/result/unixtime");
+const url = opt("--url", "https://crates.io/api/v1/crates/serde/1.0.219");
+const pointer = opt("--pointer", "/version/yanked");
+const type = opt("--type", "bool");
+const condition = opt("--condition", "eq");
+const target = opt("--target", "false");
 const host = new URL(url).hostname;
-const STAKE_A = 40, STAKE_B = 60; // DREGG
-const WINDOW = 25;
+const AMOUNT = 40, DEPOSIT = 5; // DREGG
 
 const RPC_PORT = 38899, HTTP = 47981, RELAY_WT = 47964, RELAY_WSS = 47965, RELAY_PROVERS = 47973;
 const home = join(dir, "home");
@@ -119,7 +125,7 @@ try {
   const [B, N] = ["keys/b.json", "keys/n.json"].map(pubkey);
   for (const k of ["b", "n"]) sh(`airdrop-${k}`, "solana", ["-u", RPC, "airdrop", "10", `keys/${k}.json`]);
   const MINT = /^mint *= *"([^"]+)"/m.exec(await readFile(profiles, "utf8"))[1];
-  Object.assign(result, { program: PROG, escrow: ESC, mint: MINT, party_a: A, party_b: B });
+  Object.assign(result, { program: PROG, escrow: ESC, mint: MINT, payee: A, payer: B });
   // B's DREGG: 100 from A, into B's associated account.
   sh("fund-b", "spl-token", ["-u", RPC, "--program-2022", "transfer", MINT, "100", B, "--from", TOK_A, "--owner", join(home, "local.json"), "--fund-recipient", "--fee-payer", join(home, "local.json")]);
   const TOK_B = /Associated token address: (\S+)/.exec(sh("ata-b", "spl-token", ["-u", RPC, "--program-2022", "address", "--token", MINT, "--owner", B, "--verbose"]))[1];
@@ -167,29 +173,29 @@ try {
   const SEAT_B = seat.seat;
   log(`B's seat in the tab: ${SEAT_B}`);
   await relaySeat(profiles, "local", "b", SEAT_B, `127.0.0.1:${RELAY_PROVERS}`, join(dir, "relay.hex"));
-  // A's own seat and the neutral seat (N's): real seat accounts whose daemons this run never starts.
-  const SEAT_A = field(sh("seat-create-a", S, ["seat", "create", "--name", "a", "--listen", "127.0.0.1:47991", "--server", host]), "seat");
+  // The neutral seat (N's): a real seat account whose daemon this run never starts.
   const SEAT_N = field(sh("seat-create-n", S, ["--keypair", "keys/n.json", "seat", "create", "--name", "n", "--listen", "127.0.0.1:47992", "--server", host]), "seat");
-  Object.assign(result, { seat_a: SEAT_A, seat_b: SEAT_B, seat_neutral: SEAT_N, seat_b_keys: seat.keys });
+  Object.assign(result, { payer_seat: SEAT_B, seat_neutral: SEAT_N, payer_seat_keys: seat.keys });
 
-  // 3. A proposes; B reads the terms and accepts them by their hash.
-  const notBefore = Math.floor(Date.now() / 1000) - 30;
-  const proposed = sh("escrow-propose", S, ["escrow", "propose", url, "--pointer", pointer, "--type", "number", "--party-b", B, "--id", "1",
-    "--my-seat", SEAT_A, "--their-seat", SEAT_B, "--neutral", SEAT_N, "--q", "1", "--stake", String(STAKE_A), "--their-stake", String(STAKE_B),
-    "--rule", "ge", "--strike", String(notBefore), "--not-before", String(notBefore),
-    "--max-skew-s", "600", "--accept-slots", "600", "--window-slots", String(WINDOW), "--expiry-slots", "3000"]);
-  const BET = field(proposed, "bet");
+  // 3. B (the payer) proposes; A (the payee) reads the terms and accepts them by their hash.
+  const funded = balance(TOK_B, RPC);
+  const proposed = sh("escrow-propose", S, ["--keypair", "keys/b.json", "escrow", "propose", url, "--pointer", pointer, "--type", type, "--payee", A, "--id", "1",
+    "--my-seat", SEAT_B, "--neutral", SEAT_N, "--q", "1", "--amount", String(AMOUNT), "--payee-deposit", String(DEPOSIT),
+    "--condition", condition, "--target", target, "--max-skew-s", "600", "--accept-by", "+10m", "--deadline", "+1h"]);
+  const PAY = field(proposed, "payment");
   result.proposed = proposed;
-  // B names the URL it is asked about: show and accept check it against the bet's template digest
-  // (a bet stores only the digest), so B agrees to a request it has read, not to a hash.
-  const terms = json(sh("escrow-show", S, ["--json", "escrow", "show", BET, "--url", url])).terms_hash;
-  sh("escrow-accept", S, ["--keypair", "keys/b.json", "--yes", "escrow", "accept", BET, "--terms-hash", terms, "--url", url]);
+  // A names the URL it is asked about: show and accept check it against the payment's template
+  // digest (a payment stores only the digest), so A agrees to a request it has read, not to a hash.
+  const terms = json(sh("escrow-show", S, ["--json", "escrow", "show", PAY, "--url", url])).terms_hash;
   const before = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
-  result.balances_after_stakes = { a: dregg(before.a), b: dregg(before.b) };
-  log(`bet ${BET} accepted; A ${dregg(before.a)}, B ${dregg(before.b)}`);
+  sh("escrow-accept", S, ["--yes", "escrow", "accept", PAY, "--terms-hash", terms, "--url", url]);
+  const accepted = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
+  if (before.a - accepted.a !== DEPOSIT * 1e6) throw new Error(`accept took ${dregg(before.a - accepted.a)} DREGG from A, not its ${DEPOSIT} DREGG bond`);
+  result.balances_after_accept = { a: dregg(accepted.a), b: dregg(accepted.b) };
+  log(`payment ${PAY} accepted; A ${dregg(accepted.a)}, B ${dregg(accepted.b)}`);
 
   // 4. A asks the question through B's seat; once it waits at the relay the tab serves and releases.
-  const ask = await bg("escrow-ask", S, ["--yes", "escrow", "ask", BET, "--seat", "b", "--url", url]);
+  const ask = await bg("escrow-ask", S, ["--yes", "escrow", "ask", PAY, "--seat", "b", "--url", url]);
   const written = await waitFor(async () => (await readFile(fragmentFile, "utf8").catch(() => "")).trim(), 120000, "escrow ask at the relay");
   await page.fill("#registration", `#${askedFragment(written, fragment)}`);
   const t = Date.now();
@@ -200,7 +206,7 @@ try {
   result.asked = await ask.printed;
   if (seatError) throw seatError;
   if (askExit !== 0) throw new Error("escrow ask failed");
-  result.bet_after_submit = sh("escrow-show-submitted", S, ["escrow", "show", BET]);
+  result.payment_after_submit = sh("escrow-show-submitted", S, ["escrow", "show", PAY]);
   // The ask's own cost, as it stated its request's escrow (`pqtlsn_sol_client::request_cost`): A,
   // the requester, paid the seat fee and the builders' share of it; B's seat earned the seat fee.
   // The ask names no pool, so no prover fee. The request is settled and closed when the ask exits.
@@ -211,21 +217,22 @@ try {
   const asked = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
   result.balances_after_ask = { a: dregg(asked.a), b: dregg(asked.b) };
   result.ask_cost = { seat_fee: dregg(seatFee), builders: dregg(builders) };
-  if (asked.a - before.a !== -total || asked.b - before.b !== seatFee)
-    throw new Error(`the ask: A ${dregg(asked.a - before.a)}, B +${dregg(asked.b - before.b)}; want A -${dregg(total)} (seat fee and builders' share), B +${dregg(seatFee)} (the seat fee)`);
+  if (asked.a - accepted.a !== -total || asked.b - accepted.b !== seatFee)
+    throw new Error(`the ask: A ${dregg(asked.a - accepted.a)}, B +${dregg(asked.b - accepted.b)}; want A -${dregg(total)} (seat fee and builders' share), B +${dregg(seatFee)} (the seat fee)`);
 
-  // 5. Settle after the window (anyone: N here): the settlement closes the bet in the same
-  // transaction, its rent to A.
-  result.settled = await waitFor(() => { try { return sh("escrow-settle", S, ["--keypair", "keys/n.json", "escrow", "settle", BET]); } catch { return null; } }, 60000, "the window to close");
-  if (!/settled by row 1: A\b/.test(result.settled)) throw new Error(`not settled by row 1 (B's own seat for A):\n${result.settled}`);
+  // 5. Settle at once (anyone: N here): the payer's own seat released it; the settlement closes
+  // the payment in the same transaction, its rent to B.
+  result.settled = sh("escrow-settle", S, ["--keypair", "keys/n.json", "escrow", "settle", PAY]);
+  if (!/released \(row 1:/.test(result.settled)) throw new Error(`not released by row 1 (the payer's own seat):\n${result.settled}`);
   const after = { a: balance(TOK_A, RPC), b: balance(TOK_B, RPC) };
   result.balances_after_settle = { a: dregg(after.a), b: dregg(after.b) };
-  result.a_won = dregg(after.a - asked.a);
-  // B's own seat said A: the settlement pays A both stakes and B nothing.
-  if (after.a - asked.a !== (STAKE_A + STAKE_B) * 1e6 || after.b !== asked.b)
-    throw new Error(`payout: A +${dregg(after.a - asked.a)}, B ${dregg(after.b - asked.b)}; want A +${STAKE_A + STAKE_B}, B 0`);
+  result.payee_paid = dregg(after.a - asked.a);
+  // Released: A has the amount and its bond back; B nothing more.
+  if (after.a - asked.a !== (AMOUNT + DEPOSIT) * 1e6 || after.b !== asked.b)
+    throw new Error(`payout: A +${dregg(after.a - asked.a)}, B ${dregg(after.b - asked.b)}; want A +${AMOUNT + DEPOSIT}, B 0`);
+  if (funded - after.b !== AMOUNT * 1e6 - seatFee) throw new Error(`B paid ${dregg(funded - after.b)} net, not ${AMOUNT} less the seat fee its seat earned`);
   await tab("closeSeat");
-  result.b_seat_fee = dregg(after.b - before.b);
+  result.payer_seat_fee = dregg(seatFee);
   result.wallet_signed = await page.evaluate(() => window.__walletSigned);
   result.ok = true;
 } catch (err) {
@@ -238,7 +245,7 @@ try {
     if (pid === h.p.pid && h.p.exitCode === null) { h.p.kill("SIGTERM"); await h.done; }
   }
   await writeFile(join(dir, "result.json"), JSON.stringify(result, null, 2));
-  console.log(JSON.stringify({ dir, ok: !!result.ok, error: result.error && result.error.split("\n")[0], bet: result.proposed && field(result.proposed, "bet"), a_won: result.a_won, b_seat_fee: result.b_seat_fee }));
+  console.log(JSON.stringify({ dir, ok: !!result.ok, error: result.error && result.error.split("\n")[0], payment: result.proposed && field(result.proposed, "payment"), payee_paid: result.payee_paid, payer_seat_fee: result.payer_seat_fee }));
   // A failed step fails the run: its exit status says so, not only result.json.
   process.exitCode = result.ok ? 0 : 1;
 }

@@ -579,13 +579,16 @@ pub const QUERY_CU: u32 = 17;
 /// What a ciphertext byte costs an `Open` that only authenticates it (Poly1305, or GHASH, over a
 /// byte no reader reads: the early exit, `sol/program`'s `OpenState::open`), compute units, under
 /// the committed session's suite ([`crate::account::request::SUITE`]). The budget charges such a
-/// byte this much of a read byte's units ([`opener_cu`] and [`QUERY_CU`] for each query).
+/// byte this much of a read byte's units ([`opener_cu`] and [`QUERY_CU`] for each query). Measured
+/// at 14.0 (ChaCha20-Poly1305) and 27.5 (AES-128-GCM) in LiteSVM, one `Open` of an 8.5 kB response
+/// against one of 16.5 kB, the value first (`sol/program/tests/attribution.rs`,
+/// `an_early_value_opens_in_fewer_transactions_and_is_measured`, 2026-12-12), with room above.
 #[must_use]
 pub const fn absorb_cu(suite: u8) -> u32 {
     if suite == crate::account::request::SUITE_AES_128_GCM {
-        40
+        30
     } else {
-        14
+        16
     }
 }
 

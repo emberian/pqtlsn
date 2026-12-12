@@ -89,7 +89,7 @@ fn decode_request(b: &[u8]) -> Result<Vec<pqtlsn_tls::request::Request>> {
 }
 
 /// Version of the configuration bytes in a hello ([`encode_config`]).
-pub const CONFIG_VERSION: u8 = 14;
+pub const CONFIG_VERSION: u8 = 15;
 
 /// Length of [`encode_config`]'s output.
 pub const CONFIG_LEN: usize = 64;

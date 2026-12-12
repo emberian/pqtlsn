@@ -1,11 +1,19 @@
-//! `pqtlsn-crypto`: the self-contained primitive layer of the post-quantum TLS 1.3 notary.
+//! `pqtlsn-crypto`: the primitive layer of the post-quantum TLS 1.3 notary.
 //!
-//! Everything a TLS 1.3 client and an MPC engine need, in safe Rust, with no elliptic curve in any
-//! key agreement or oblivious transfer that the protocol relies on:
+//! Everything a TLS 1.3 client and an MPC engine need, with no elliptic curve in any key agreement
+//! or oblivious transfer that the protocol relies on. The standard functions come from maintained
+//! crates (RustCrypto `sha2`, `sha3`, `shake`, `keccak`, `hmac`, `hkdf`, `aes`, `aes-gcm`, `ghash`,
+//! `polyval`, `chacha20`, `subtle`; `curve25519-dalek`; `hpke`; `fips204`); the modules here add
+//! only what those crates do not expose and the MPC needs (compression functions, HMAC chaining
+//! states, block-level keystreams, Poly1305 blocks as field elements, the projective Montgomery
+//! ladder, GHASH block layout) and the protocol constructions themselves. This crate forbids
+//! `unsafe`; the SIMD backends of the dependencies are theirs.
 //!
 //! * [`mlkem`]: FIPS 203 ML-KEM-768 and ML-KEM-1024 (key generation, encapsulation, constant-time
 //!   FO decapsulation) and the additive-share linear helpers for distributed key generation and
-//!   distributed decapsulation over `Z_3329[X]/(X^256 + 1)`.
+//!   distributed decapsulation over `Z_3329[X]/(X^256 + 1)`; its own, because the shares, K-PKE and
+//!   FO-less decapsulation are internals no ML-KEM crate exposes (checked against RustCrypto
+//!   `ml-kem` in `tests/mlkem_differential.rs`).
 //! * [`mldsa`]: FIPS 204 ML-DSA-87 signatures for notary attestations.
 //! * [`ot`]: Masny-Rindal endemic base OT over ML-KEM-1024's K-PKE and SoftSpokenOT-checked correlated OT extension,
 //!   whose outputs are the information-theoretic MACs (authenticated bits) of the MPC engine.
@@ -13,8 +21,8 @@
 //!   HMAC, HKDF and the RFC 8446 key schedule.
 //! * [`aes`], [`gcm`], [`chacha20`], [`poly1305`], [`aead`]: AES-256-GCM and ChaCha20-Poly1305 with
 //!   the block-level keystream and MAC-input helpers the MPC engine uses for blinded request bytes.
-//! * [`field`], [`x25519`], [`wei25519`]: `F_p` for `p = 2^k - c`, X25519, and its short-Weierstrass
-//!   model for the hybrid `X25519MLKEM768` group.
+//! * [`field`], [`x25519`], [`wei25519`]: `F_p` for `p = 2^k - c` (arithmetic on shares), X25519,
+//!   and its short-Weierstrass model for the hybrid `X25519MLKEM768` group.
 //! * [`sealed`]: HPKE base mode (X25519, HKDF-SHA256, ChaCha20-Poly1305) to an Ed25519 key's
 //!   Curve25519 form: the box a sealed answer's prover posts its pad in, for the request's
 //!   recipient. It is classical, and nothing the protocol's own security rests on goes through it.
@@ -33,6 +41,7 @@ pub mod keccak;
 pub mod mldsa;
 pub mod mlkem;
 pub mod ot;
+pub mod parallel_hash;
 pub mod platform;
 pub mod poly1305;
 pub mod rng;

@@ -34,14 +34,17 @@ use crate::circuit::{Bit, Circuit};
 use crate::error::{cheat, Check, MpcError, Result};
 use crate::party::Party;
 use pqtlsn_crypto::ct::{ct_eq, mask128};
-use pqtlsn_crypto::keccak::Sponge;
+use pqtlsn_crypto::parallel_hash::digest_u128s;
 #[cfg(test)]
 use {
     crate::circuit::{Gate, Source},
     crate::party::Fault,
-    pqtlsn_crypto::keccak::sha3_256_parts,
+    pqtlsn_crypto::keccak::{sha3_256_parts, Sponge},
     pqtlsn_crypto::ot::aes_hash::GarbleHash,
 };
+
+/// Customization of the digest of mask shares' MACs ([`Party::send_shares`]).
+const SHARES_DIGEST: &[u8] = b"pqtlsn/wrk-garble/shares/v2";
 
 /// A secret bit held by the session between stages.
 pub type Handle = u32;
@@ -147,19 +150,14 @@ pub(crate) fn wire_rows(src: &AuthBits, n: usize, me: usize, wires: &[u32]) -> A
 }
 
 impl Party {
-    /// Send this party's shares of `vals` to `to`, with a digest of their MACs under `to`'s key.
+    /// Send this party's shares of `vals` to `to`, with a digest of their MACs under `to`'s key
+    /// ([`digest_u128s`] under [`SHARES_DIGEST`]).
     pub(crate) fn send_shares(&mut self, to: usize, vals: &AuthBits, tamper: bool) -> Result<()> {
         let mut msg = pack_bits(&vals.bits);
         if tamper && !msg.is_empty() {
             msg[0] ^= 1;
         }
-        let mut h = Sponge::new(136, 0x06);
-        for i in 0..vals.len() {
-            h.absorb(&vals.mac(i, to).to_le_bytes());
-        }
-        let mut d = [0u8; 32];
-        h.squeeze(&mut d);
-        msg.extend_from_slice(&d);
+        msg.extend_from_slice(&digest_u128s(SHARES_DIGEST, vals.len(), |i| vals.mac(i, to)));
         self.net.send(to, msg)
     }
 
@@ -171,12 +169,8 @@ impl Party {
             return Err(MpcError::Malformed("mask shares"));
         }
         let theirs = unpack_bits(&msg[..msg.len() - 32], len)?;
-        let mut h = Sponge::new(136, 0x06);
-        for (i, t) in theirs.iter().enumerate() {
-            h.absorb(&(vals.key(i, from) ^ (self.pre.delta & mask128(*t == 1))).to_le_bytes());
-        }
-        let mut d = [0u8; 32];
-        h.squeeze(&mut d);
+        let delta = self.pre.delta;
+        let d = digest_u128s(SHARES_DIGEST, len, |i| vals.key(i, from) ^ (delta & mask128(theirs[i] == 1)));
         if !ct_eq(&d, &msg[msg.len() - 32..]) {
             return cheat(Check::Mac, from);
         }

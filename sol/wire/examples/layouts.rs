@@ -1217,7 +1217,7 @@ fn json_extra() {
         require_date,
         ctype_len,
         nseg,
-        reserved,
+        whole,
         seg_kind,
         seg_end,
         ctype,
@@ -1241,6 +1241,7 @@ fn json_extra() {
             ("SEG_INDEX", pqtlsn_sol_extract::SEG_INDEX),
             ("SEG_EACH", pqtlsn_sol_extract::SEG_EACH),
             ("MAX_SEGS", pqtlsn_sol_extract::MAX_SEGS as u8),
+            ("WHOLE", pqtlsn_sol_extract::WHOLE),
         ]),
     );
     let errs: Vec<String> =

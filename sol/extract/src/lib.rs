@@ -17,10 +17,13 @@
 //!   (required if the query says so), once and an IMF-fixdate. Chunks without extensions or
 //!   trailers; nothing after the end of the message; [`Extractor::finish`] before the end is
 //!   truncation.
-//! * **JSON.** The body is exactly one RFC 8259 value: a full tokenizer (escapes, UTF-8, surrogate
+//! * **JSON.** Up to the target, the body is RFC 8259: a full tokenizer (escapes, UTF-8, surrogate
 //!   pairs, the number grammar, literals), depth at most [`MAX_DEPTH`]. On the path, keys are
-//!   compared byte for byte and a key with an escape is refused, as is a second occurrence of the
-//!   selected key. The target is a scalar of the query's type, at most [`MAX_VALUE`] bytes raw.
+//!   compared byte for byte and a key with an escape is refused. The target is a scalar of the
+//!   query's type, at most [`MAX_VALUE`] bytes raw. A query takes its target at its first
+//!   occurrence and parses nothing after it but the message's framing ([`Extractor::skimming`]); one
+//!   that asks for the whole body ([`WHOLE`]) also holds the rest to the grammar: the body exactly
+//!   one value, and a second occurrence of the selected key refused.
 //! * **Lists** ([`EXTRACT_EACH`]). The same rules on every element of the range; the output lists
 //!   the array's length and the targets found, at most [`MAX_VALUE`] bytes in all.
 //!

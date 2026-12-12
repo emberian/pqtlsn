@@ -52,7 +52,7 @@ tab runs is pinned by `sol/index.html`: check it, and you have checked the page.
 
 Two more pages of sol-pqtlsn, built from `sol/apps/` into the same site (`seat/site.mjs`): the
 **watchtower** (`/sol/watchtower/`) reads and creates lockfile attestations (`docs/LOCKFILE_ATTESTATION.md`),
-and the **escrow** (`/sol/escrow/`) proposes, accepts, proves, submits and settles bets (`docs/ESCROW.md`).
+and the **escrow** (`/sol/escrow/`) proposes, accepts, proves, submits and settles conditional payments (`docs/ESCROW.md`).
 Their shared modules are `sol/lib/` (`sol/apps/lib/`); they import the explorer's modules (codec, crypto,
 the gentle RPC client, the layouts) and the seat page's `solana.js` (transactions, Wallet Standard).
 
@@ -139,8 +139,8 @@ uncommitted changes names the commit with `-dirty`.
   every check passing;
 - the watchtower showed the attestation `78rmrWkR…` of `9JNNrMfs…` COMPLETE, each of its 12 entries read by the bb2
   seat, YANKED `log 0.4.10` and ADVISORY `time 0.3.36`;
-- the escrow page read a bet proposed on devnet a minute before (`3RDLsgKQ…`, PROPOSED; cancelled after) and checked
-  its URL against the bet's template.
+- the escrow page read a proposal made on devnet a minute before (`3RDLsgKQ…`, PROPOSED; cancelled after) and checked
+  its URL against its template.
 
 No page error and no console error but devnet's HTTP 429s.
 

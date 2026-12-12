@@ -1,7 +1,5 @@
 //! Randomness: the operating system's generator and a ChaCha20 stream expander.
 
-#[cfg(any(test, not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))))]
-use crate::chacha20;
 use zeroize::Zeroize;
 
 /// Fill `buf` from the operating system. Panics if the OS generator is unavailable: there is no
@@ -19,12 +17,9 @@ pub fn os_seed() -> [u8; 32] {
 }
 
 /// The keystream of ChaCha20 with a 64-bit block counter (words 12, 13) and a 64-bit nonce
-/// (words 14, 15): Bernstein's original layout, RustCrypto's `ChaCha20Legacy` on x86, x86_64 and
-/// aarch64 (vector backends), [`chacha20`]'s rounds elsewhere.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+/// (words 14, 15): Bernstein's original layout, RustCrypto's `ChaCha20Legacy`.
 struct Stream(::chacha20::ChaCha20Legacy);
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 impl Stream {
     fn new(key: &[u8; 32], nonce: u64) -> Self {
         use ::chacha20::cipher::KeyIvInit as _;
@@ -35,43 +30,6 @@ impl Stream {
     fn write(&mut self, out: &mut [u8]) {
         use ::chacha20::cipher::StreamCipher as _;
         self.0.write_keystream(out);
-    }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-struct Stream {
-    state: [u32; 16],
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-impl Stream {
-    fn new(key: &[u8; 32], nonce: u64) -> Self {
-        let mut n = [0u8; 12];
-        n[4..].copy_from_slice(&nonce.to_le_bytes());
-        let mut state = chacha20::init_state(key, 0, &n);
-        state[13] = 0;
-        Self { state }
-    }
-
-    /// The next `out.len()` keystream bytes; `out.len()` is a multiple of 64 here.
-    fn write(&mut self, out: &mut [u8]) {
-        debug_assert_eq!(out.len() % 64, 0);
-        for chunk in out.chunks_mut(64) {
-            let mut ks = chacha20::words_to_bytes(&chacha20::block_words(&self.state));
-            chunk.copy_from_slice(&ks);
-            ks.zeroize();
-            self.state[12] = self.state[12].wrapping_add(1);
-            if self.state[12] == 0 {
-                self.state[13] = self.state[13].wrapping_add(1);
-            }
-        }
-    }
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.state.zeroize();
     }
 }
 
@@ -192,6 +150,7 @@ impl Prg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chacha20;
 
     #[test]
     fn stream_is_chunking_independent_and_separated() {

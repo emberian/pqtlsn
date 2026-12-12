@@ -797,7 +797,7 @@ mod tests {
         for f in [Floors::SEAT, Floors::PROVER] {
             assert_eq!(f.floor(twelve).total - f.floor(one).total, 12 * f.per_kb);
         }
-        assert_eq!((Floors::SEAT.floor(one).total, Floors::PROVER.floor(one).total), (d(95, 20), d(97, 20)));
+        assert_eq!((Floors::SEAT.floor(one).total, Floors::PROVER.floor(one).total), (d(96, 20), d(97, 20)));
     }
 
     /// Review W4 F2: the record that crosses the byte limit is priced. A checked request of three
@@ -833,7 +833,9 @@ mod tests {
     fn a_checked_floor_covers_two_followed_key_updates() {
         assert_eq!(MAX_FOLLOWED_KEY_UPDATES, 2);
         let two = MAX_FOLLOWED_KEY_UPDATES as u64 * KEY_UPDATE_KB;
-        for (p, f) in [(cost::SEAT, Floors::SEAT), (cost::PROVER, Floors::PROVER)] {
+        // The check alone, rounded up at each party's session cost (the seat's carries its opening
+        // of the allowance, which moves where its two figures round).
+        for (p, f, check_alone) in [(cost::SEAT, Floors::SEAT, d(11, 0)), (cost::PROVER, Floors::PROVER, d(10, 0))] {
             let (kb, flow) = (
                 (ALLOWANCE_KIB - EXPECTED_KIB) * PER_RESPONSE_KIB_KB,
                 cost::flow_lamports(&p.flow) + (ALLOWANCE_KIB - EXPECTED_KIB) * p.flow.per_response_kib,
@@ -842,16 +844,16 @@ mod tests {
             let check_and_updates = cost::term(&p, cost::CHECKED_KB - cost::SESSION_KB + two, 0);
             assert!(f.checked - f.base + DREGG >= check_and_updates, "{f:?}: {check_and_updates}");
             let without = cost::term(&p, cost::CHECKED_KB + kb, flow) - cost::term(&p, cost::SESSION_KB + kb, flow);
-            assert_eq!(without, d(10, 0), "the check alone");
+            assert_eq!(without, check_alone, "the check alone");
             assert!(f.checked - f.base >= without + cost::term(&p, two, 0) - DREGG);
         }
     }
 
     /// Review W4 F3: a record opened and a query asked are priced, with the check or without, on
-    /// the party that sends the `Open`s past the seat's first (the prover). An unchecked request of
-    /// 256 records floors above its twin of one record by 253 records' opening, an eight-query
-    /// request above its one-query twin by seven readings of the KiB an `Open` budgets; the
-    /// seat's floors do not move (its one transaction is the same).
+    /// both parties that may send the `Open`s past the seat's first (the prover, and the seat when
+    /// nobody else opens: an unopened release pays it nothing). An unchecked request of 256
+    /// records floors above its twin of one record by 253 records' opening, an eight-query request
+    /// above its one-query twin by seven readings of the KiB an `Open` budgets, for each.
     #[test]
     fn records_and_queries_add_their_on_chain_terms() {
         let one = Asked { max_records: 1, ..Asked::plain(false) };
@@ -863,8 +865,10 @@ mod tests {
         // The default limits and the crossing record (21,765 bytes) and four records of 256: 23 KiB.
         assert_eq!(eight.open_kib(), (5 * 1024 + 16_645 + 4 * 256u64).div_ceil(1024));
         assert_eq!(Floors::PROVER.floor(eight).total - Floors::PROVER.floor(Asked::plain(false)).total, 7 * 23 * d(0, 11));
-        assert_eq!(Floors::SEAT.floor(many).total, Floors::SEAT.floor(one).total);
-        assert_eq!(Floors::SEAT.floor(eight).total, Floors::SEAT.floor(Asked::plain(false)).total);
+        assert_eq!(Floors::SEAT.per_opened_record, cost::term(&cost::SEAT, 0, cost::PROVER_LAMPORTS_PER_RECORD));
+        assert_eq!(Floors::SEAT.per_query_kb, cost::term(&cost::SEAT, 0, cost::PROVER_LAMPORTS_PER_QUERY_KIB));
+        assert_eq!(Floors::SEAT.floor(many).total - Floors::SEAT.floor(one).total, 253 * d(0, 15));
+        assert_eq!(Floors::SEAT.floor(eight).total - Floors::SEAT.floor(Asked::plain(false)).total, 7 * 23 * d(0, 11));
         // The record term is priced at the most queries: at one query it is above cost.
         assert!(
             cost::PROVER_LAMPORTS_PER_RECORD

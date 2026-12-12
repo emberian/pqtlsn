@@ -169,7 +169,18 @@ fn main() {
         }
         let secret = if pick(5) == 0 { core::array::from_fn(|_| pick(256) as u8) } else { sats };
         let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][made % 3];
-        let qs: Vec<Query> = (0..1 + pick(3) as usize).map(|k| queries[if k == 0 { 0 } else { pick(4) as usize }]).collect();
+        // A query reads the whole body now and then (`pqtlsn_sol_extract::WHOLE`); otherwise it
+        // takes its value at its first occurrence, the rest of the body skimmed.
+        let qs: Vec<Query> = (0..1 + pick(3) as usize)
+            .map(|k| {
+                let q = queries[if k == 0 { 0 } else { pick(4) as usize }];
+                if pick(4) == 0 {
+                    q.read_whole()
+                } else {
+                    q
+                }
+            })
+            .collect();
         // Mostly one request; a list or a crossed limit now and then.
         let requests = if pick(4) == 0 { 2 + pick(2) as u32 } else { 1 };
         case(secret, suite, &buf, check, &qs, requests, pick(6) == 0);
@@ -209,7 +220,16 @@ fn main() {
         }
         let check = [0, CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE][made % 3];
         let n_q = if clean { 1 } else { 1 + pick(3) as usize };
-        let qs: Vec<Query> = (0..n_q).map(|k| queries[if k == 0 { 0 } else { pick(4) as usize }]).collect();
+        let qs: Vec<Query> = (0..n_q)
+            .map(|k| {
+                let q = queries[if k == 0 { 0 } else { pick(4) as usize }];
+                if pick(4) == 0 {
+                    q.read_whole()
+                } else {
+                    q
+                }
+            })
+            .collect();
         case(sats, spec.suite, &buf, check, &qs, requests, !clean && pick(4) == 0);
         made += 1;
     }

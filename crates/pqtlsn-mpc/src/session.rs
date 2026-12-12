@@ -417,6 +417,7 @@ mod tests {
         let q = |seats, threshold| base(NamedGroup::MlKem768, chacha, Mode::Quorum { seats, threshold });
         let mut deferred_aes = base(NamedGroup::MlKem768, CipherSuite::Aes128GcmSha256, Mode::TwoParty);
         deferred_aes.release = table::Release::Deferred;
+        let deferred_aes256 = Config { suite: CipherSuite::Aes256GcmSha384, ..deferred_aes };
         let with = |mut c: Config, f: &dyn Fn(&mut Config)| {
             f(&mut c);
             c
@@ -443,11 +444,11 @@ mod tests {
             with(two, &|c| c.rho = 129),
             with(two, &|c| (c.engine, c.rho) = (Engine::Asymmetric, 64)),
             with(two, &|c| (c.engine, c.rho) = (Engine::Resumption, 64)),
-            // The response check runs in a deferred ChaCha20-Poly1305 session only (its accepted
-            // neighbours below).
+            // The response check runs in a deferred ChaCha20-Poly1305 or AES-128-GCM session only
+            // (its accepted neighbours below).
             with(two, &|c| c.response_check = ResponseCheck::Tags),
             with(two, &|c| c.response_check = ResponseCheck::TagsAndClose),
-            with(deferred_aes, &|c| c.response_check = ResponseCheck::Tags),
+            with(deferred_aes256, &|c| c.response_check = ResponseCheck::Tags),
             // Deferred release has one seat and a resumed statement has no deferred form.
             with(q(3, 2), &|c| c.release = table::Release::Deferred),
             with(two, &|c| (c.engine, c.release) = (Engine::Resumption, table::Release::Deferred)),
@@ -476,6 +477,8 @@ mod tests {
             with(two, &|c| c.release = table::Release::Deferred),
             // Which suites an application can open is the application's table, not the notary's.
             deferred_aes,
+            deferred_aes256,
+            with(deferred_aes, &|c| c.response_check = ResponseCheck::Tags),
             with(two, &|c| (c.release, c.response_check) = (table::Release::Deferred, ResponseCheck::Tags)),
             with(two, &|c| (c.release, c.engine, c.response_check) = (table::Release::Deferred, Engine::Asymmetric, ResponseCheck::TagsAndClose)),
         ];

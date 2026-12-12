@@ -1022,6 +1022,12 @@
       }
     ],
     "deadline_slots": "8037",
+    "deadline_slots_for": [
+      [
+        8192,
+        "8361"
+      ]
+    ],
     "default_fees": [
       [
         0,

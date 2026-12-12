@@ -282,6 +282,19 @@ export const withUnitLimit = (ixs, units) => [unitLimitIx(units), ...ixs.filter(
  * simulation that refuses them is a SendError of outcome "failed" for transaction `index`, before
  * anything is signed.
  */
+/** What simulating `ixs` (`payer` paying) under `CU_MAX` says, as `opening::Sim`: `{ units }`,
+ *  `{ outOfUnits: true }` (the runtime's `exceeded CUs meter`, `ComputationalBudgetExceeded`), or
+ *  `{ refused }` with the reason (`net::Chain::simulate_units`). Nothing is signed. */
+export async function simulateUnits(url, payer, ixs) {
+  const { message, signers } = legacyMessage(payer, withUnitLimit(ixs, CU_MAX), new Uint8Array(32));
+  const tx = transaction(message, signers.map(() => new Uint8Array(64)));
+  const { value } = await rpc(url, "simulateTransaction", [b64encode(tx), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }]);
+  if (!value.err) return { units: Number(value.unitsConsumed) };
+  const why = `${JSON.stringify(value.err)} ${(value.logs || []).join(" ")}`;
+  if (/exceeded CUs meter|ComputationalBudgetExceeded/.test(why)) return { outOfUnits: true };
+  return { refused: refusalText(value.err, value.logs) };
+}
+
 export async function rightSized(url, payer, ixs, index = 0) {
   const { message, signers } = legacyMessage(payer, withUnitLimit(ixs, CU_MAX), new Uint8Array(32));
   const tx = transaction(message, signers.map(() => new Uint8Array(64)));

@@ -4,7 +4,7 @@
 //   APPS_RECORD=1 node --test sol/apps/test/pages.test.mjs    live devnet reads, rewriting the tapes
 //   APPS_LIVE_WRITE=1 APPS_KEY_A=a.json APPS_KEY_B=b.json node --test sol/apps/test/pages.test.mjs
 //        live devnet writes: two funded throwaway keys (Solana keypair files) as injected Wallet
-//        Standard wallets; creates an attestation and a bet and settles it (minutes; costs devnet SOL)
+//        Standard wallets; creates an attestation and a payment and settles it (minutes; costs devnet SOL)
 //
 // PLAYWRIGHT=<path to playwright/index.mjs> (default ~/tools/playwright).
 
@@ -183,61 +183,42 @@ test("live: attest a program from a Cargo.lock with a wallet; the recorded readi
   } finally { await browser.close(); }
 });
 
-test("live: a bet on a crates.io value, proposed, accepted, read through the devnet prover, submitted and settled", { skip: NO_PW || (!WRITE && "set APPS_LIVE_WRITE=1"), timeout: 1800000 }, async () => {
+test("live: a release bounty on a crates.io version, proposed, accepted, read through the devnet prover, submitted and released", { skip: NO_PW || (!WRITE && "set APPS_LIVE_WRITE=1"), timeout: 1800000 }, async () => {
   const { chromium } = await import(PW);
   const browser = await chromium.launch();
   try {
     const A = await open(browser, "", null), B = await open(browser, "", null);
-    const a = await injectWallet(A.page, readKeypair(process.env.APPS_KEY_A), "pqtlsn test wallet A");
+    await injectWallet(A.page, readKeypair(process.env.APPS_KEY_A), "pqtlsn test wallet A");
     const b = await injectWallet(B.page, readKeypair(process.env.APPS_KEY_B), "pqtlsn test wallet B");
-    const seatOf = async (p) => {
-      await p.goto(`${base}/sol/escrow/`);
-      await p.locator("#connect:not([disabled])").click();
-      await p.locator("#wallet .addr").waitFor();
-      await p.locator("#make-seat").click();
-      await p.locator("#my-seat .addr").waitFor({ timeout: 120000 });
-      return p.locator("#my-seat .addr").innerText();
-    };
-    const seatA = await seatOf(A.page), seatB = await seatOf(B.page);
-    // A: serde 1.0.219 has been downloaded at least once (A wins), readable now.
+    // A (the payer): serde 1.0.219 is published and not yanked, readable now; the devnet seat neutral.
     const P = A.page;
-    await P.locator("#preset").selectOption("crate");
-    await P.locator("#strike").fill("1");
-    const now = new Date(Date.now() - 60000);
-    await P.locator("#not-before").fill(new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16));
-    await P.locator("#party-b").fill(b);
-    await P.locator("#seat-a").fill(seatA);
-    await P.locator("#seat-b").fill(seatB);
-    await P.locator("#stake-a").fill("10");
-    await P.locator("#stake-b").fill("10");
-    await P.locator("#stake-b").dispatchEvent("input");
+    await P.goto(`${base}/sol/escrow/`);
+    await P.locator("#connect:not([disabled])").click();
+    await P.locator("#wallet .addr").waitFor();
+    await P.locator("#preset").selectOption("bounty");
+    await P.locator("#payee").fill(b);
+    await P.locator("#amount").fill("10");
+    await P.locator("#amount").dispatchEvent("input");
     await P.locator("#propose:not([disabled])").click();
     await P.locator("#propose-log .ok a").last().waitFor({ timeout: 120000 });
     const link = await P.locator("#propose-log .ok a").last().getAttribute("href");
-    console.log("bet", link);
-    // B reads the terms and accepts.
+    console.log("payment", link);
+    // B (the payee) reads the terms, accepts, and asks the devnet prover; the page submits the
+    // reading when it is FULFILLED, and the payment is released at once.
     await B.page.goto(link.replace(/^https?:\/\/[^/]+/, base));
+    await B.page.locator("#connect:not([disabled])").click();
     await B.page.locator("#actions button", { hasText: "Accept" }).click();
-    await B.page.getByText(/^Bet \S+: ACTIVE$/).waitFor({ timeout: 120000 });
-    // A asks the devnet prover; the page submits the reading when it is FULFILLED.
-    await P.goto(link.replace(/^https?:\/\/[^/]+/, base));
-    await P.reload();
-    await P.locator("#connect:not([disabled])").click();
-    await P.locator("#actions button", { hasText: "Ask the devnet prover" }).click();
-    await P.locator("#bet-log .ok", { hasText: "submitted" }).last().waitFor({ timeout: 900000 });
-    console.log(await text(P, "#bet-log"));
-    // Anyone settles once the window has closed (at least a minute: 400 slots counted at 150 ms).
-    for (let i = 0; i < 30; i++) {
-      await P.waitForTimeout(20000);
-      await P.reload();
-      await P.locator("#connect:not([disabled])").click();
-      const s = P.locator("#actions button", { hasText: "Settle" });
-      if (await s.count()) { await s.click(); break; }
-    }
-    await P.locator("#view", { hasText: "SETTLED" }).waitFor({ timeout: 120000 });
-    const t = await text(P, "#view");
+    await B.page.getByText(/^Payment \S+: ACTIVE$/).waitFor({ timeout: 120000 });
+    await B.page.locator("#actions button", { hasText: "Ask the devnet prover" }).click();
+    await B.page.locator("#pay-log .ok", { hasText: "submitted" }).last().waitFor({ timeout: 900000 });
+    console.log(await text(B.page, "#pay-log"));
+    await B.page.reload();
+    await B.page.locator("#connect:not([disabled])").click();
+    await B.page.locator("#actions button", { hasText: "Settle" }).click();
+    await B.page.locator("#view", { hasText: "RELEASED" }).waitFor({ timeout: 120000 });
+    const t = await text(B.page, "#view");
     console.log(t);
-    assert.match(t, /row 3: .* → A has both stakes/);
+    assert.match(t, /row 2: q neutral seats read the condition met: released/);
     assert.deepEqual([...A.errors, ...B.errors], []);
   } finally { await browser.close(); }
 });
@@ -324,7 +305,7 @@ test("escrow: a mainnet link naming an escrow program and a mint reads and offer
   const browser = await chromium.launch();
   try {
     const { page, calls } = await open(browser, "", null, { live: false });
-    await page.goto(`${base}/sol/escrow/?cluster=mainnet&rpc=${encodeURIComponent(RPC)}&escrow=${ATTACKER}&mint=${ATTACKER}&sol=${ATTACKER}#bet=${ATTACKER_SEAT}`);
+    await page.goto(`${base}/sol/escrow/?cluster=mainnet&rpc=${encodeURIComponent(RPC)}&escrow=${ATTACKER}&mint=${ATTACKER}&sol=${ATTACKER}#payment=${ATTACKER_SEAT}`);
     await page.locator("#status", { hasText: "No escrow program" }).waitFor({ timeout: 30000 });
     assert.match(await text(page, "#cluster-notice"), /This link tried to set sol=, escrow=, mint=: ignored/);
     assert.equal(await page.locator("#actions button").count(), 0);
@@ -332,21 +313,21 @@ test("escrow: a mainnet link naming an escrow program and a mint reads and offer
   } finally { await browser.close(); }
 });
 
-test("escrow: a devnet link naming another escrow program shows the attacker's bet as no bet", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
+test("escrow: a devnet link naming another escrow program shows the attacker's payment as no payment", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 120000 }, async () => {
   const { chromium } = await import(PW);
   const browser = await chromium.launch();
   try {
     const lies = (method, params) => {
       if (method === "getGenesisHash") return "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
       if (method === "getSlot") return 400000000;
-      // The bet exists and belongs to the attacker's program.
+      // The payment exists and belongs to the attacker's program.
       if (method === "getMultipleAccounts") return { context: { slot: 400000000 }, value: params[0].map((a) => (a === ATTACKER_SEAT ? { owner: ATTACKER, lamports: 1e7, data: [Buffer.alloc(1336).toString("base64"), "base64"], executable: false, rentEpoch: 0 } : null)) };
       return undefined;
     };
     const { page, errors, calls } = await open(browser, "", null, { live: false, missing: lies });
-    await page.goto(`${base}/sol/escrow/?cluster=devnet&escrow=${ATTACKER}&mint=${ATTACKER}#bet=${ATTACKER_SEAT}`);
-    await page.locator("#view h2", { hasText: "No such bet" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}; status: ${await text(page, "#status")}; calls ${JSON.stringify(calls)}; ${errors.join(" | ")}`); });
-    assert.match(await text(page, "#view"), /is not a bet of the escrow program BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5 on devnet/);
+    await page.goto(`${base}/sol/escrow/?cluster=devnet&escrow=${ATTACKER}&mint=${ATTACKER}#payment=${ATTACKER_SEAT}`);
+    await page.locator("#view h2", { hasText: "No such payment" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}; status: ${await text(page, "#status")}; calls ${JSON.stringify(calls)}; ${errors.join(" | ")}`); });
+    assert.match(await text(page, "#view"), /is not a payment of the escrow program BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5 on devnet/);
     assert.equal(await page.locator("#actions button").count(), 0);
   } finally { await browser.close(); }
 });
@@ -356,7 +337,7 @@ test("escrow: a custom-cluster link fills nothing; the visitor types the ids and
   const browser = await chromium.launch();
   try {
     const { page, calls } = await open(browser, "", null, { live: false });
-    await page.goto(`${base}/sol/escrow/?cluster=custom&rpc=${encodeURIComponent(RPC)}&escrow=${ATTACKER}&sol=${ATTACKER}&mint=${ATTACKER}#bet=${ATTACKER_SEAT}`);
+    await page.goto(`${base}/sol/escrow/?cluster=custom&rpc=${encodeURIComponent(RPC)}&escrow=${ATTACKER}&sol=${ATTACKER}&mint=${ATTACKER}#payment=${ATTACKER_SEAT}`);
     await page.locator("#view .custom h2").waitFor({ timeout: 30000 });
     assert.match(await text(page, "#cluster-notice"), /CUSTOM DEPLOYMENT: not the project's programs/);
     for (const v of await page.locator("#view .custom input:not([type=checkbox])").evaluateAll((es) => es.map((e) => e.value))) assert.equal(v, "");
@@ -496,25 +477,27 @@ function fakeDevnet(M, accounts, { onSend = () => {} } = {}) {
   return { sent, answer };
 }
 
-/** A bet of the devnet escrow in bytes: PROPOSED unless `state`, its topic id computed under `base`
- *  (the sol-pqtlsn the escrow that wrote it reads), its terms hash over its terms (`Bet::read`: the
- *  fixed fields, one key, the strike, the name and the neutral lists, which end it). */
-function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base = DEV.sol, state = 0, notBefore = 1_700_000_000, provers = [] }) {
+/** A payment of the devnet escrow in bytes: PROPOSED unless `state`, released if `cond`/`target`
+ *  hold (GE 1 by default), its topic id computed under `base` (the sol-pqtlsn the escrow that wrote
+ *  it reads), its terms hash over its terms (`Payment::read`: the fixed fields, one key, the target,
+ *  the name and the neutral lists, which end it). `seat` is the payer's own (null: none), `neutral`
+ *  the neutral seats; `sets` overrides fields (EVIDENCE, DEADLINE, ...). */
+function paymentAccount(M, { payer, payee, seat = null, neutral, url, query, queryIndex = 0, base = DEV.sol, state = 0, notBefore = 1_700_000_000, provers = [], deposit = 6_000_000, condition = 1, target = "1", kind = 2, sets = {} }) {
   const { S, es } = M;
-  const B = S.escrow.bet;
-  const name = M.utf8(es.parseUrl(url).host), strike = M.utf8("1");
-  const fixed = fill(B, { STATE: state, ROW: 0xff, PARTY_A: partyA, PARTY_B: partyB, ID: 7, STAKE_A: 4_000_000, STAKE_B: 6_000_000, NOT_BEFORE: notBefore,
-    ACCEPT_DEADLINE_SLOT: SLOT + 10_000, WINDOW_SLOTS: 150, EXPIRY_SLOT: SLOT + 300_000, MAX_SKEW_S: 600, RULE: 1, Q: 1, N_KEYS: 1,
-    NAME_ONLY: 0, STRIKE_KIND: 2, STRIKE_LEN: strike.length, QUERY_INDEX: queryIndex, NAME_LEN: name.length, TEMPLATE: es.getTemplate(url).digest,
-    SEAT_A: seats[0], SEAT_B: seats[1], QUERY: query }, M);
-  const d = M.cat(fixed, new Uint8Array(32).fill(0x33), strike, name, M.acceptWire({ seats: seats.slice(2), provers }));
-  const at = (n) => B.fields.find((x) => x.name === n).at;
-  d.set(es.topicId(S, es.decodeBet({ owner: DEV.escrow, data: d }, DEV.escrow, S), base), at("TOPIC_ID"));
+  const P = S.escrow.payment;
+  const name = M.utf8(es.parseUrl(url).host), t = M.utf8(target);
+  const far = Math.floor(Date.now() / 1000) + 30 * 86_400;
+  const fixed = fill(P, { STATE: state, ROW: 0xff, PAYER: payer, PAYEE: payee, ID: 7, AMOUNT: 4_000_000, PAYEE_DEPOSIT: deposit, NOT_BEFORE: notBefore,
+    DEADLINE: far, ACCEPT_BY: far - 86_400, MAX_SKEW_S: 600, CONDITION: condition, Q: 1, N_KEYS: 1, NAME_ONLY: 0, VALUE_KIND: kind, TARGET_LEN: t.length,
+    QUERY_INDEX: queryIndex, NAME_LEN: name.length, OWN_SEAT: seat ? 1 : 0, TEMPLATE: es.getTemplate(url).digest, ...(seat ? { SEAT: seat } : {}), QUERY: query, ...sets }, M);
+  const d = M.cat(fixed, new Uint8Array(32).fill(0x33), t, name, M.acceptWire({ seats: neutral, provers }));
+  const at = (n) => P.fields.find((x) => x.name === n).at;
+  d.set(es.topicId(S, es.decodePayment({ owner: DEV.escrow, data: d }, DEV.escrow, S), base), at("TOPIC_ID"));
   d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS)), at("TERMS_HASH"));
   return { owner: DEV.escrow, data: d };
 }
 
-// A seat of height 1 (as the escrow page makes its placeholder): the fixed part, then a 1-byte bitmap.
+// A seat of height 1: the fixed part, then a 1-byte bitmap.
 const seatAccount = (M, owner) => ({ owner: DEV.sol, data: fill({ ...M.L.seat, len: M.L.seat.len + 1, magic: M.L.magic.seat }, { OWNER: owner, HEIGHT: 1 }, M) });
 const mintAccount = () => { const d = new Uint8Array(82); d[44] = 6; d[45] = 1; return { owner: TOKEN22, data: d }; };
 
@@ -532,7 +515,7 @@ function fulfilled(M, { requester, payer = requester, seat, submitter, query, va
 
 const tagsSent = (sent, program) => sent.flat().filter((x) => x.program === program).map((x) => x.data[0]);
 
-test("escrow: Accept is offered only for a bet whose evidence and query this page can answer exactly (F1, F2, F10)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+test("escrow: Accept is offered to the payee for a payment whose readings and query this page can ask exactly (F1, F2, F10)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
   const B = freshKeypair(), A = addrOf(41), other = addrOf(42);
@@ -540,14 +523,17 @@ test("escrow: Accept is offered only for a bet whose evidence and query this pag
   const url = "https://api.kraken.com/0/public/Time";
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A)], [seats[1], seatAccount(M, B.address)], [seats[2], seatAccount(M, other)]]);
   const T = JSON.parse(readFileSync(join(here, "fixtures.json"), "utf8")).escrow.query_typed;
+  // The pool route copies the query's bytes into its request: every query of the first index is
+  // asked exactly, whatever its keys; a later index, or another base program, is not offered.
   const cases = [
     ["nested", addrOf(61), { query: M.es.encodeQuery(M.L, { pointer: "/a/b" }) }, true, /query 0 of the request: key "a" → key "b", a number/],
     ["another base program", addrOf(62), { query: M.es.encodeQuery(M.L, { pointer: "/a/b" }), base: addrOf(99) }, false, /not this page's sol-pqtlsn/],
-    ["a key holding a slash", addrOf(63), { query: M.unhex(T.key_slash) }, false, /query 0 of the request: key "a\/b", a number[\s\S]*will not accept it/],
-    ["a key of digits", addrOf(64), { query: M.unhex(T.key_zero) }, false, /query 0 of the request: key "0", a number/],
+    ["a key holding a slash", addrOf(63), { query: M.unhex(T.key_slash) }, true, /query 0 of the request: key "a\/b", a number/],
+    ["a key of digits", addrOf(64), { query: M.unhex(T.key_zero) }, true, /query 0 of the request: key "0", a number/],
     ["query index 1", addrOf(65), { query: M.es.encodeQuery(M.L, { pointer: "/a/b" }), queryIndex: 1 }, false, /query 1 of a request/],
+    ["no seat of the payer's, a pure payment", addrOf(66), { query: M.es.encodeQuery(M.L, { pointer: "/a/b" }), seat: null, deposit: 0 }, true, /deposits nothing[\s\S]*names no seat of its own: only neutral seats release it/],
   ];
-  for (const [, bet, o] of cases) accounts.set(bet, betAccount(M, { partyA: A, partyB: B.address, seats, url, ...o }));
+  for (const [, pay, o] of cases) accounts.set(pay, paymentAccount(M, { payer: A, payee: B.address, seat: seats[0], neutral: seats.slice(2), url, ...o }));
   const chain = fakeDevnet(M, accounts);
   const browser = await chromium.launch();
   try {
@@ -556,17 +542,131 @@ test("escrow: Accept is offered only for a bet whose evidence and query this pag
     await page.goto(`${base}/sol/escrow/`);
     await page.locator("#connect:not([disabled])").click();
     await page.locator("#wallet .addr").waitFor();
-    for (const [label, bet, , accept, words] of cases) {
-      await page.evaluate(([b, u]) => { location.hash = new URLSearchParams({ bet: b, url: u }).toString(); }, [bet, url]);
-      await page.locator("#view h2", { hasText: `Bet ${bet.slice(0, 4)}` }).waitFor({ timeout: 30000 });
+    for (const [label, pay, o, accept, words] of cases) {
+      await page.evaluate(([p, u]) => { location.hash = new URLSearchParams({ payment: p, url: u }).toString(); }, [pay, url]);
+      await page.locator("#view h2", { hasText: `Payment ${pay.slice(0, 4)}` }).waitFor({ timeout: 30000 });
       await page.locator("#actions > *").first().waitFor();
       const t = await text(page, "#view");
       assert.match(t, words, label);
-      // 300,000 slots to the expiry at the cluster's sampled 240 ms (fakeDevnet): 20.0 h (19.2 h at the
-      // generated typical slot time, 33.3 h at the 400 ms the page once wrote in).
-      assert.match(t, /expiry slot 400300000 \(≈ in 20\.0 h\)/, label);
-      assert.equal(await page.locator("#actions button", { hasText: "Accept" }).count(), accept ? 1 : 0, `${label}: ${await text(page, "#actions")}`);
+      assert.match(t, /released if\s+value ≥ target, target "1", in a reading; refunded otherwise/, label);
+      assert.match(t, /refunds after \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC with no release/, label);
+      const button = page.locator("#actions button", { hasText: "Accept" });
+      assert.equal(await button.count(), accept ? 1 : 0, `${label}: ${await text(page, "#actions")}`);
+      if (accept) assert.equal(await button.innerText(), o.deposit === 0 ? "Accept (you deposit nothing)" : "Accept, depositing 6 DREGG", label);
     }
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+/** The page's Settle, Release and Refund: whom each pays, from the instructions it sent. */
+test("escrow: Settle pays the payee on a release and the payer on a refund, then closes; the payer releases now, the payee refunds now", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const A = freshKeypair(), B = freshKeypair(), N = freshKeypair();
+  const seats = [addrOf(81), addrOf(82)];
+  const url = "https://api.kraken.com/0/public/Time", query = M.es.encodeQuery(M.L, { pointer: "/result/unixtime" });
+  const now = Math.floor(Date.now() / 1000);
+  const mk = (sets) => paymentAccount(M, { payer: A.address, payee: B.address, seat: seats[0], neutral: [seats[1]], url, query, state: 1, sets });
+  const released = addrOf(91), late = addrOf(92), waiting = addrOf(93);
+  const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, addrOf(83))],
+    // The neutral seat's reading counted (bit 1): released. Past deadline + skew with none: refunded. Neither yet.
+    [released, mk({ EVIDENCE: 2 })], [late, mk({ NOT_BEFORE: now - 9 * 86_400, ACCEPT_BY: now - 8 * 86_400, DEADLINE: now - 700 })], [waiting, mk({})]]);
+  const chain = fakeDevnet(M, accounts);
+  const ataOf = async (owner) => M.b58encode((await M.pda([M.b58decode(owner), M.b58decode(TOKEN22), M.b58decode(DEV.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"))[0]);
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await injectWallet(page, N, "N");
+    await page.goto(`${base}/sol/escrow/`);
+    await page.locator("#connect:not([disabled])").click();
+    await page.locator("#wallet .addr").waitFor();
+    const show = async (pay) => {
+      await page.evaluate(([p, u]) => { location.hash = new URLSearchParams({ payment: p, url: u }).toString(); }, [pay, url]);
+      await page.locator("#view h2", { hasText: `Payment ${pay.slice(0, 4)}` }).waitFor({ timeout: 30000 });
+      await page.locator("#actions > *").first().waitFor();
+    };
+    const escrowIxs = (from) => chain.sent.slice(from).flat().filter((x) => x.program === DEV.escrow);
+    // Released: anyone settles, to the payee's DREGG account, and closes, the rent to the payer.
+    await show(released);
+    assert.match(await text(page, "#view"), /released now if settled \(row 2: q neutral seats read the condition met: released\)/);
+    assert.equal(await page.locator("#actions button", { hasText: /^Release now|^Refund now/ }).count(), 0, "a third party neither releases nor refunds");
+    let from = chain.sent.length;
+    await page.locator("#actions button", { hasText: "Settle (anyone): 10 DREGG to the payee" }).click();
+    await page.locator("#pay-log .ok", { hasText: "settled and closed" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#pay-log")}`); });
+    let [settle, close] = escrowIxs(from);
+    assert.deepEqual([settle.data[0], close.data[0]], [5, 6]);
+    assert.equal(settle.accounts[3], await ataOf(B.address), "a release pays the payee's account");
+    assert.deepEqual([close.accounts[3], close.accounts[6]], [await ataOf(A.address), A.address], "the close: the payer's account and rent");
+    // Past the deadline and the skew with no release: refunded to the payer.
+    await show(late);
+    assert.match(await text(page, "#view"), /refunded if settled now \(row 3: no reading released it by the deadline: refunded\)/);
+    from = chain.sent.length;
+    await page.locator("#actions button", { hasText: "Settle (anyone): 10 DREGG to the payer" }).click();
+    await page.locator("#pay-log .ok", { hasText: "settled and closed" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#pay-log")}`); });
+    [settle] = escrowIxs(from);
+    assert.equal(settle.accounts[3], await ataOf(A.address), "a refund pays the payer's account");
+    // Neither yet: no Settle, and what settles it said.
+    await show(waiting);
+    assert.match(await text(page, "#view"), /released as soon as one reading through the payer's own seat, or 1 neutral seat' readings meet the condition; refunded after/);
+    assert.equal(await page.locator("#actions button", { hasText: "Settle" }).count(), 0);
+    assert.deepEqual(errors, []);
+    // The payer's Release pays the payee; the payee's Refund pays the payer.
+    for (const [key, word, to] of [[A, "Release now", B.address], [B, "Refund now", A.address]]) {
+      const { page: p2, errors: e2 } = await open(browser, "", null, { live: false, missing: chain.answer });
+      await injectWallet(p2, key, "party");
+      await p2.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: waiting, url })}`);
+      await p2.locator("#connect:not([disabled])").click();
+      from = chain.sent.length;
+      await p2.locator("#actions button", { hasText: word }).click();
+      await p2.locator("#pay-log .ok", { hasText: "and closed" }).waitFor({ timeout: 30000 });
+      const [concede, shut] = escrowIxs(from);
+      assert.deepEqual([concede.data[0], shut.data[0], concede.accounts[0], concede.accounts[3]], [4, 6, key.address, await ataOf(to)], word);
+      assert.deepEqual(e2, []);
+    }
+  } finally { await browser.close(); }
+});
+
+/** The weather refund as a payer proposes it on the page: the preset's question, condition and
+ *  times, in the Propose the page sends. */
+test("escrow: the weather preset proposes the weather refund (api.weather.gov, geo+json, more than 2.5 mm, readings from the observation)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const A = freshKeypair(), B = freshKeypair();
+  const accounts = new Map([[DEV.mint, mintAccount()], [DEV.seat, seatAccount(M, addrOf(84))]]);
+  const chain = fakeDevnet(M, accounts);
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
+    await injectWallet(page, A, "A");
+    await page.goto(`${base}/sol/escrow/`);
+    await page.locator("#connect:not([disabled])").click();
+    await page.locator("#wallet .addr").waitFor();
+    await page.locator("#preset").selectOption("weather");
+    await page.locator("#obs-time").fill("2026-12-10T23:53");
+    await page.locator("#obs-time").dispatchEvent("input");
+    // An accept-by to come (the preset's deadline is three days after a past observation).
+    await page.locator("#accept-by").fill(await page.locator("#deadline").inputValue());
+    await page.locator("#payee").fill(B.address);
+    await page.locator("#payee").dispatchEvent("input");
+    assert.equal(await page.locator("#url").inputValue(), "https://api.weather.gov/stations/KSEA/observations/2026-12-10T23:53:00Z");
+    assert.match(await text(page, "#question-info"), /Weather refund/);
+    await page.locator("#propose:not([disabled])").click({ timeout: 10000 }).catch(async (e) => { throw new Error(`${e.message}: ${await page.locator("#propose").getAttribute("title")}`); });
+    const deadline = Date.now() + 30000;
+    let ix;
+    while (!(ix = chain.sent.flat().find((x) => x.program === DEV.escrow && x.data[0] === 0)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+    assert.ok(ix, `a Propose was sent: ${await text(page, "#propose-log")}`);
+    const obs = Date.UTC(2026, 11, 10, 23, 53) / 1000, d = ix.data.subarray(1);
+    const u64 = (at) => Number(new DataView(d.buffer, d.byteOffset + at, 8).getBigUint64(0, true));
+    // payee (32), id, amount, payee deposit, not before, deadline, accept by (u64 each), skew (u32), condition, q, n_neutral, own seat, name only.
+    assert.equal(M.b58encode(d.subarray(0, 32)), B.address);
+    assert.deepEqual([u64(40), u64(48), u64(56), u64(64)], [10_000_000, 0, obs, obs + 3 * 86_400], "10 DREGG, no deposit, readings from the observation to three days after");
+    assert.deepEqual([...d.subarray(84, 90)], [M.es.CONDITIONS.gt, 1, 1, 0, 0, 1], "more than, q = 1 of the devnet seat, no seat of the payer's, one key");
+    assert.equal(M.hex(d.subarray(90, 122)), "2813ef6c0475e42c87418f56d46d4e34d3172c4596a5ecc4f6588353fa0acdbb");
+    const text_ = new TextDecoder().decode(d);
+    for (const want of ["2.5", "api.weather.gov"]) assert.ok(text_.includes(want), want);
+    const q = M.es.encodeQuery(M.L, { pointer: "/properties/precipitationLast6Hours/value", type: "number", contentType: "application/geo+json" });
+    assert.ok(M.hex(d).includes(M.hex(q)), "the geo+json query");
+    assert.deepEqual(ix.accounts.slice(7), [DEV.seat], "the devnet seat its neutral seat, no seat of the payer's");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -576,10 +676,10 @@ test("escrow: a pool reading the page asked for is followed from the chain: FULF
   const M = await siteModules();
   const A = freshKeypair(), B = addrOf(43), owner = addrOf(44);
   const seats = [addrOf(54), addrOf(55), DEV.seat];
-  const url = "https://api.kraken.com/0/public/Time", bet = addrOf(66), R = addrOf(67);
+  const url = "https://api.kraken.com/0/public/Time", pay = addrOf(66), R = addrOf(67);
   const query = M.es.encodeQuery(M.L, { pointer: "/result/unixtime" });
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [DEV.seat, seatAccount(M, owner)],
-    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })], [R, fulfilled(M, { requester: A.address, seat: DEV.seat, submitter: DEV.prover, query })]]);
+    [pay, paymentAccount(M, { payer: A.address, payee: B, seat: seats[0], neutral: seats.slice(2), url, query, state: 1 })], [R, fulfilled(M, { requester: A.address, seat: DEV.seat, submitter: DEV.prover, query })]]);
   // The page's CloseRequest closes the request, as the program would.
   const chain = fakeDevnet(M, accounts, { onSend: (ixs) => { if (ixs.some((x) => x.program === DEV.sol && x.data[0] === M.L.tags.CLOSE_REQUEST)) accounts.delete(R); } });
   const browser = await chromium.launch();
@@ -587,23 +687,23 @@ test("escrow: a pool reading the page asked for is followed from the chain: FULF
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
     await injectWallet(page, A, "A");
     // Where the flow stood when the tab was lost: the request created, nothing since.
-    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [`pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`, JSON.stringify({ route: "pool", request: R, sig: "1".repeat(64), lastValid: 1000 })]);
-    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [`pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${pay} ${A.address}`, JSON.stringify({ route: "pool", request: R, sig: "1".repeat(64), lastValid: 1000 })]);
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
     await page.locator("#connect:not([disabled])").click();
     await page.locator("#actions button", { hasText: "resume it from the chain" }).click();
-    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")} ${errors.join(" | ")}`); });
-    const log = await text(page, "#bet-log");
+    await page.locator("#pay-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#pay-log")} ${errors.join(" | ")}`); });
+    const log = await text(page, "#pay-log");
     assert.match(log, /request \S+: FULFILLED, value 5/);
     assert.match(log, /✓ submitted, settled and closed/);
-    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "one Submit to the bet");
+    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "one Submit to the payment");
     const T = M.L.tags;
     assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.SETTLE, T.CLOSE_REQUEST], "the request settled and closed by its requester");
-    // One transaction: the Submit first in it, so the bet takes the reading before the request closes.
+    // One transaction: the Submit first in it, so the payment takes the reading before the request closes.
     const carrying = chain.sent.filter((t) => t.some((x) => x.program === DEV.escrow));
     assert.equal(carrying.length, 1);
     const tx = carrying[0], at = (f) => tx.findIndex(f);
     assert.ok(at((x) => x.program === DEV.sol && x.data[0] === T.CLOSE_REQUEST) > at((x) => x.program === DEV.escrow), "Submit, then the close, in the same transaction");
-    assert.equal(await page.evaluate((k) => localStorage.getItem(k), `pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`), null, "nothing left to resume");
+    assert.equal(await page.evaluate((k) => localStorage.getItem(k), `pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${pay} ${A.address}`), null, "nothing left to resume");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -613,7 +713,7 @@ test("escrow: a committed request its seat does not release is reopened after it
   const M = await siteModules();
   const A = freshKeypair(), B = addrOf(48), owner = addrOf(49);
   const seats = [addrOf(59), addrOf(60), DEV.seat];
-  const url = "https://api.kraken.com/0/public/Time", bet = addrOf(70), R = addrOf(71);
+  const url = "https://api.kraken.com/0/public/Time", pay = addrOf(70), R = addrOf(71);
   const query = M.es.encodeQuery(M.L, { pointer: "/result/unixtime" });
   const window = M.L.request_consts.RELEASE_WINDOW_SLOTS;
   const L = M.L;
@@ -628,7 +728,7 @@ test("escrow: a committed request its seat does not release is reopened after it
   const committed = (endAfter, deadlineAfter = 1000) => account({ STATE: L.states.COMMITTED, SEAT: DEV.seat, SUBMITTER: DEV.prover,
     DEADLINE_SLOT: SLOT + deadlineAfter, COMMIT_SLOT: SLOT - window, COMMIT_BY: SLOT - window + endAfter });
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [DEV.seat, seatAccount(M, owner)],
-    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })], [R, committed(0)]]);
+    [pay, paymentAccount(M, { payer: A.address, payee: B, seat: seats[0], neutral: seats.slice(2), url, query, state: 1 })], [R, committed(0)]]);
   // The program's Reopen, as the fake chain applies it: OPEN again, attempt 1, the committed fields zeroed.
   const reopened = (deadlineAfter) => account({ STATE: L.states.OPEN, ATTEMPT: 1, DEADLINE_SLOT: SLOT + deadlineAfter });
   const chain = fakeDevnet(M, accounts, { onSend: (ixs) => {
@@ -639,39 +739,39 @@ test("escrow: a committed request its seat does not release is reopened after it
   try {
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
     await injectWallet(page, A, "A");
-    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [`pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${bet} ${A.address}`, JSON.stringify({ route: "pool", request: R, sig: "1".repeat(64), lastValid: 1000 })]);
-    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.addInitScript(([k, v]) => localStorage.setItem(k, v), [`pqtlsn-pending escrow-proof devnet ${DEV.escrow} ${pay} ${A.address}`, JSON.stringify({ route: "pool", request: R, sig: "1".repeat(64), lastValid: 1000 })]);
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
     await page.locator("#connect:not([disabled])").click();
     await page.locator("#actions button", { hasText: "resume it from the chain" }).click();
     // The release end is the current slot: the seat may still release, so nothing is sent.
-    await page.locator("#bet-log", { hasText: "COMMITTED" }).waitFor({ timeout: 60000 });
-    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [], `nothing while the seat's release can still land: ${await text(page, "#bet-log")}`);
+    await page.locator("#pay-log", { hasText: "COMMITTED" }).waitFor({ timeout: 60000 });
+    assert.deepEqual(tagsSent(chain.sent, DEV.sol), [], `nothing while the seat's release can still land: ${await text(page, "#pay-log")}`);
     // One slot past it, before the deadline: the page reopens it, and follows it open again.
     accounts.set(R, committed(-1));
-    await page.locator("#bet-log", { hasText: "OPEN (attempt 2)" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    await page.locator("#pay-log", { hasText: "OPEN (attempt 2)" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#pay-log")}`); });
     const T = L.tags;
     assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.REOPEN], "a Reopen, no Settle: a reopened request is not an end");
     const reopenIx = chain.sent.flat().find((x) => x.program === DEV.sol && x.data[0] === T.REOPEN);
     assert.equal(reopenIx.accounts[0], R, "it names the request");
-    assert.match(await text(page, "#bet-log"), /reopened/);
-    // Past the deadline with no new commitment: settled and closed, nothing submitted to the bet.
+    assert.match(await text(page, "#pay-log"), /reopened/);
+    // Past the deadline with no new commitment: settled and closed, nothing submitted to the payment.
     accounts.set(R, reopened(-1));
-    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    await page.locator("#pay-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#pay-log")}`); });
     assert.deepEqual(tagsSent(chain.sent, DEV.sol), [T.REOPEN, T.SETTLE, T.CLOSE_REQUEST]);
-    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [], "nothing submitted to the bet");
+    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [], "nothing submitted to the payment");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
 
-test("escrow: the bridge's reading stays open until the bet has it, then the bridge settles and closes it (F9)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+test("escrow: the bridge's reading stays open until the payment has it, then the bridge settles and closes it (F9)", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
   const A = freshKeypair(), B = addrOf(45), requester = addrOf(46);
   const seats = [addrOf(56), addrOf(57), addrOf(58)];
-  const url = "https://api.example.com/v1/price", bet = addrOf(68), R = addrOf(69);
+  const url = "https://api.example.com/v1/price", pay = addrOf(68), R = addrOf(69);
   const query = M.es.encodeQuery(M.L, { pointer: "/data/0/price" });
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [seats[2], seatAccount(M, addrOf(47))],
-    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1 })]]);
+    [pay, paymentAccount(M, { payer: A.address, payee: B, seat: seats[0], neutral: seats.slice(2), url, query, state: 1 })]]);
   const chain = fakeDevnet(M, accounts);
   const events = [];
   const browser = await chromium.launch();
@@ -696,7 +796,7 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
       return r.fulfill({ status: 404, body: "{}" });
     });
     await injectWallet(page, A, "A");
-    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
     await page.locator("#connect:not([disabled])").click();
     const panel = page.locator(".card", { hasText: "Your own prover, through pqtlsn-sol prover bridge" });
     await panel.waitFor();
@@ -707,32 +807,32 @@ test("escrow: the bridge's reading stays open until the bet has it, then the bri
     await panel.locator("input.wide").fill(`https://emberian.github.io/pqtlsn/sol/prove/#bridge=127.0.0.1:47999&token=${"ab".repeat(32)}`);
     await panel.locator("input[name=tcp]").fill("1.2.3.4:5");
     await panel.locator("button", { hasText: "Prove through my bridge" }).click();
-    await page.locator("#bet-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#bet-log")}`); });
+    await page.locator("#pay-log .ok", { hasText: "the request is closed" }).waitFor({ timeout: 60000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#pay-log")}`); });
     const job = events.find((e) => typeof e === "object" && "url" in e);
     assert.deepEqual([job.no_settle, job.pointer, job.type, job.seat_tcp], [true, "/data/0/price", "number", "1.2.3.4:5"]);
-    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "the bet took the reading");
-    assert.equal(events.find((e) => e.sentBeforeFinish != null)?.sentBeforeFinish, 1, "the bridge was asked to finish only after the bet took the reading");
-    assert.match(await text(page, "#bet-log"), /the bridge settled and closed the request/);
+    assert.deepEqual(tagsSent(chain.sent, DEV.escrow), [3], "the payment took the reading");
+    assert.equal(events.find((e) => e.sentBeforeFinish != null)?.sentBeforeFinish, 1, "the bridge was asked to finish only after the payment took the reading");
+    assert.match(await text(page, "#pay-log"), /the bridge settled and closed the request/);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
 
-test("escrow: a seat in a browser tab is asked through a pool prover: one listed seat, that prover listed first (the bet's other provers after it) and paid its fee, the tab's link shown; no relay offered", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
+test("escrow: a seat in a browser tab is asked through a pool prover: one listed seat, that prover listed first (the payment's other provers after it) and paid its fee, the tab's link shown; no relay offered", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 180000 }, async () => {
   const { chromium } = await import(PW);
   const M = await siteModules();
   const A = freshKeypair(), B = addrOf(48), prover = addrOf(49);
-  // The bet takes neutral evidence from three provers, the pool prover the second of them.
+  // The payment takes neutral readings from three provers, the pool prover the second of them.
   const listed = [addrOf(120), prover, addrOf(121)];
   const seats = [addrOf(59), addrOf(60), addrOf(61)];
-  const url = "https://api.example.com/v1/price", bet = addrOf(62);
+  const url = "https://api.example.com/v1/price", pay = addrOf(62);
   const query = M.es.encodeQuery(M.L, { pointer: "/data/0/price" });
   const accounts = new Map([[DEV.mint, mintAccount()], [seats[0], seatAccount(M, A.address)], [seats[1], seatAccount(M, B)], [seats[2], seatAccount(M, addrOf(47))],
-    [bet, betAccount(M, { partyA: A.address, partyB: B, seats, url, query, state: 1, provers: listed })]]);
+    [pay, paymentAccount(M, { payer: A.address, payee: B, seat: seats[0], neutral: seats.slice(2), url, query, state: 1, provers: listed })]]);
   // CreateRequest makes the request, OPEN, as the program would.
   const chain = fakeDevnet(M, accounts, { onSend: (ixs) => {
     const c = ixs.find((x) => x.program === DEV.sol && x.data[0] === M.L.tags.CREATE_REQUEST);
     if (!c) return;
-    const head = fill({ ...M.L.request_head, magic: M.L.magic.request }, { STATE: M.L.states.OPEN, N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: seats[1], N_PROVERS: 3, PROVERS: M.cat(...[prover, listed[0], listed[2]].map(M.b58decode)), DEADLINE_SLOT: SLOT + 3000 }, M);
+    const head = fill({ ...M.L.request_head, magic: M.L.magic.request }, { STATE: M.L.states.OPEN, N_QUERIES: 1, REQUESTER: A.address, PAYER: A.address, N_SEATS: 1, SEATS: seats[0], N_PROVERS: 3, PROVERS: M.cat(...[prover, listed[0], listed[2]].map(M.b58decode)), DEADLINE_SLOT: SLOT + 3000 }, M);
     const d = new Uint8Array(head.length + query.length);
     d.set(head);
     d.set(query, head.length);
@@ -742,7 +842,7 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
   try {
     const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer });
     await injectWallet(page, A, "A");
-    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ bet, url })}`);
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
     await page.locator("#connect:not([disabled])").click();
     const card = page.locator(".card", { hasText: "A seat in a browser tab, served by a pool prover" });
     await card.waitFor();
@@ -766,22 +866,23 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     const given = await card.locator("pre").innerText();
     assert.ok(given.startsWith(reg), "the registration to paste into the seat tab");
     assert.match(given, new RegExp(`/sol/\\?chain=1#direct=${reg}$`), "the seat page of this site, the registration in its fragment");
-    assert.equal(await card.locator("select").inputValue(), seats[1], "the opponent's own seat by default");
+    assert.equal(await card.locator("label", { hasText: "seat" }).first().locator("select").inputValue(), seats[0], "the payer's own seat by default");
+    assert.equal(await card.locator("label", { hasText: "response limit" }).locator("select").inputValue(), "default", "the default limits for api.example.com");
     await card.locator("button", { hasText: "Ask the pool prover through this seat" }).click();
     const T = M.L.tags;
     const deadline = Date.now() + 60000;
     let create;
     while (!(create = chain.sent.flat().find((x) => x.program === DEV.sol && x.data[0] === T.CREATE_REQUEST)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
-    assert.ok(create, `a CreateRequest was sent: ${await text(page, "#bet-log")}`);
+    assert.ok(create, `a CreateRequest was sent: ${await text(page, "#pay-log")}`);
     const at = (name) => { let o = 0; for (const f of M.L.create_request_data.fields) { if (f.name === name) return [o, f.len]; assert.equal(typeof f.len, "number"); o += f.len; } };
     const field = (name) => { const [o, n] = at(name); return create.data.subarray(o, o + n); };
     const u64 = (b) => new DataView(b.buffer, b.byteOffset, 8).getBigUint64(0, true);
     assert.equal(field("mode")[0], M.L.modes.POOL);
     // The provers it lists: the pool prover the tab dials first (alone able to commit for the first
-    // PROVER_WINDOW_SLOTS), then the bet's other listed provers as fallbacks, none the bet refuses.
+    // PROVER_WINDOW_SLOTS), then the payment's other listed provers as fallbacks, none the payment refuses.
     const [pAt] = at("n_provers");
     assert.equal(create.data[pAt], 3);
-    assert.deepEqual([0, 1, 2].map((k) => M.b58encode(create.data.subarray(pAt + 1 + 32 * k, pAt + 33 + 32 * k))), [prover, listed[0], listed[2]], "the pool prover first, the bet's other listed provers after it");
+    assert.deepEqual([0, 1, 2].map((k) => M.b58encode(create.data.subarray(pAt + 1 + 32 * k, pAt + 33 + 32 * k))), [prover, listed[0], listed[2]], "the pool prover first, the payment's other listed provers after it");
     assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
     assert.equal(u64(field("seat_fee")), M.es.defaultFees(M.L, M.es.getTemplate(url).encoded.length, true).seat, "left blank: the stock seat floor for its template, checked, as the CLI offers it");
     // One request of the default response limits (layouts.json's) and one query, which the
@@ -797,9 +898,9 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     const le = (v, n) => Array.from({ length: n }, (_, i) => Number((BigInt(v) >> BigInt(8 * i)) & 255n));
     assert.deepEqual([field("n_requests")[0], ...field("max_response_records"), ...field("max_response_bytes")], [1, ...le(Fc.DEFAULT_RESPONSE_RECORDS, 2), ...le(Fc.DEFAULT_RESPONSE_BYTES, 4)], "one request, the default limits declared");
     const listedAt = M.L.accounts.CREATE_REQUEST.filter((n) => !/\(more than one request only\)/.test(n)).length - 1;
-    assert.deepEqual(create.accounts.slice(listedAt), [seats[1]], "the request lists that one seat");
-    await page.locator("#bet-log pre", { hasText: `#direct=${reg}` }).waitFor({ timeout: 30000 });
-    await page.locator("#bet-log div", { hasText: /: OPEN$/ }).waitFor({ timeout: 30000 });
+    assert.deepEqual(create.accounts.slice(listedAt), [seats[0]], "the request lists that one seat");
+    await page.locator("#pay-log pre", { hasText: `#direct=${reg}` }).waitFor({ timeout: 30000 });
+    await page.locator("#pay-log div", { hasText: /: OPEN$/ }).waitFor({ timeout: 30000 });
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

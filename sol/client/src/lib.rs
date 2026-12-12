@@ -476,7 +476,8 @@ impl Ix {
     /// [`Ix::release`] and the first `Open` of the request whose account bytes are `d`, for one
     /// transaction: the program opens the sealed buffer from the secret the release reveals, so
     /// nothing waits for the release to be seen before the answer is read, and a response of up to
-    /// [`open_budget_after_release`] bytes is concluded by the seat's one transaction. `Open` is
+    /// [`open_budget_after_release`] bytes (the model's budget beside the release) is concluded by
+    /// the seat's one transaction. `Open` is
     /// anyone's and adds nothing the seat vouches for: it reads the buffer the submitter committed.
     /// `None` if `d` is not a request with a buffer, or is a sealed one
     /// ([`request::ANSWER_SEALED`]): its release concludes it, and nothing is ever opened.
@@ -490,11 +491,29 @@ impl Ix {
         token: &[u8; 32],
         d: &[u8],
     ) -> Option<[Instruction; 2]> {
+        let budget = open_budget_after_release(*d.get(request::SUITE)?, usize::from(*d.get(request::N_QUERIES)?));
+        self.release_and_open_budget(payer, req, seat, masked, token, d, budget)
+    }
+
+    /// [`Ix::release_and_open`] with the `Open` asking `budget` bytes: what the seat sends once it
+    /// has picked the largest budget a simulation fits beside the release
+    /// (`pqtlsn_sol_seat::opening::pick`, `seat_host::TxReleaser`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn release_and_open_budget(
+        &self,
+        payer: Address,
+        req: Address,
+        seat: Address,
+        masked: &[u8; 32],
+        token: &[u8; 32],
+        d: &[u8],
+        budget: u32,
+    ) -> Option<[Instruction; 2]> {
         let buffer: Address = d.get(request::BUFFER..request::BUFFER + 32)?.try_into().ok()?;
         if buffer == [0; 32] || *d.get(request::ANSWER)? == request::ANSWER_SEALED {
             return None;
         }
-        let budget = open_budget_after_release(*d.get(request::SUITE)?, usize::from(*d.get(request::N_QUERIES)?));
         Some([self.release(payer, req, seat, masked, token), self.open(payer, req, d, buffer, budget)])
     }
 

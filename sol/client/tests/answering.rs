@@ -56,10 +56,11 @@ use pqtlsn_sol_wire::fees::{Asked, Floors};
 use pqtlsn_sol_wire::policy::Check;
 use pqtlsn_test_support as support;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -88,9 +89,46 @@ struct Validator {
     landed: Mutex<HashMap<String, u64>>,
     /// Every transaction that landed, in order: what it asked and used ([`Metered`]).
     asked: Mutex<Vec<Metered>>,
+    /// The pubsub websocket, on the RPC port plus one.
+    ws: Ws,
     /// A seat whose `Release` transactions are lost on the way (the cluster never sees them): a
     /// seat that endorses and then stays silent.
     silenced: Mutex<Option<Address>>,
+    /// A key whose transactions carrying an `Open` are lost on the way: a prover that never opens.
+    muted: Mutex<Option<Address>>,
+}
+
+/// The cluster's pubsub websocket (`programSubscribe`, what `prover run` wakes on). `down`: every
+/// connection is closed and new ones are refused, as an RPC provider's websocket outage.
+#[derive(Default)]
+struct Ws {
+    subs: Mutex<Vec<WsSub>>,
+    down: std::sync::atomic::AtomicBool,
+    /// Subscriptions confirmed so far.
+    made: std::sync::atomic::AtomicUsize,
+}
+
+/// One subscription: what it takes, its id, the bytes of what it took as of the last notification,
+/// and its connection's queue.
+struct WsSub {
+    program: Address,
+    filters: Vec<Value>,
+    id: u64,
+    seen: HashMap<Address, Vec<u8>>,
+    tx: std::sync::mpsc::Sender<String>,
+}
+
+/// Whether account bytes `d` pass `getProgramAccounts` filters (`dataSize`, `memcmp`).
+fn filtered(filters: &[Value], d: &[u8]) -> bool {
+    filters.iter().all(|f| {
+        if let Some(n) = f.get("dataSize").and_then(Value::as_u64) {
+            return d.len() as u64 == n;
+        }
+        let m = &f["memcmp"];
+        let at = m["offset"].as_u64().unwrap_or(0) as usize;
+        let want = m["bytes"].as_str().and_then(base58_decode).unwrap_or_default();
+        d.get(at..at + want.len()) == Some(&want[..])
+    })
 }
 
 /// Blocks a transaction's blockhash stays valid for (the cluster's `MAX_PROCESSING_AGE`).
@@ -180,7 +218,15 @@ impl Validator {
         svm.set_sysvar(&clock);
         svm.set_account(DREGG_MINT_MAINNET, account(&TOKEN_2022, 10_000_000, token::mint(&DREGG_MINT_MAINNET, u64::MAX / 2))).unwrap();
         let recent = Mutex::new(VecDeque::from([svm.latest_blockhash().to_bytes()]));
-        Arc::new(Self { svm: Mutex::new(svm), recent, landed: Mutex::new(HashMap::new()), asked: Mutex::new(Vec::new()), silenced: Mutex::new(None) })
+        Arc::new(Self {
+            svm: Mutex::new(svm),
+            recent,
+            ws: Ws::default(),
+            landed: Mutex::new(HashMap::new()),
+            asked: Mutex::new(Vec::new()),
+            silenced: Mutex::new(None),
+            muted: Mutex::new(None),
+        })
     }
 
     /// The cluster at `slot`, its clock's time left as it is (a statement's time is the wall
@@ -203,6 +249,18 @@ impl Validator {
         })
     }
 
+    /// Whether `tx` is paid by the muted key and carries an `Open`.
+    fn muted(&self, tx: &solana_transaction::versioned::VersionedTransaction) -> bool {
+        let Some(who) = *self.muted.lock().unwrap() else { return false };
+        let keys = tx.message.static_account_keys();
+        raw(&keys[0]) == who
+            && tx
+                .message
+                .instructions()
+                .iter()
+                .any(|i| raw(&keys[usize::from(i.program_id_index)]) == PROGRAM && i.data.first() == Some(&pqtlsn_sol_wire::ix::OPEN))
+    }
+
     /// A funded key: SOL, and its associated DREGG account holding [`FUNDED`].
     fn fund(&self, owner: &Address) {
         let mut svm = self.svm.lock().unwrap();
@@ -219,9 +277,15 @@ impl Validator {
         self.data(&pqtlsn_sol_client::associated_token(owner, &DREGG_MINT_MAINNET)).map_or(0, |d| token::amount(&d))
     }
 
-    /// The RPC endpoint, `http://127.0.0.1:<port>`.
+    /// The RPC endpoint, `http://127.0.0.1:<port>`, with its websocket on the next port.
     fn serve(self: &Arc<Self>) -> String {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (l, ws) = loop {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            if let Ok(ws) = TcpListener::bind(("127.0.0.1", port + 1)) {
+                break (l, ws);
+            }
+        };
         let port = l.local_addr().unwrap().port();
         let me = self.clone();
         std::thread::spawn(move || {
@@ -230,7 +294,92 @@ impl Validator {
                 std::thread::spawn(move || me.connection(s));
             }
         });
+        let me = self.clone();
+        std::thread::spawn(move || {
+            for s in ws.incoming().flatten() {
+                if me.ws.down.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let me = me.clone();
+                std::thread::spawn(move || me.ws_connection(s));
+            }
+        });
         format!("http://127.0.0.1:{port}")
+    }
+
+    /// One websocket connection: its `programSubscribe` confirmed, then a notification for each
+    /// account its filters take that a transaction created or changed, until the client goes or the
+    /// websocket is taken down.
+    fn ws_connection(&self, s: TcpStream) {
+        use tungstenite::Message;
+        let Ok(mut ws) = tungstenite::accept(s) else { return };
+        let call = loop {
+            match ws.read() {
+                Ok(Message::Text(t)) => break serde_json::from_str::<Value>(t.as_str()).unwrap_or_default(),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        };
+        if call["method"] != "programSubscribe" {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let program = addr_of(&call["params"][0]);
+        let filters = call["params"][1]["filters"].as_array().cloned().unwrap_or_default();
+        let id = self.ws.made.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        let seen = self.taken(&program, &filters);
+        self.ws.subs.lock().unwrap().push(WsSub { program, filters, id, seen, tx });
+        if ws.send(Message::text(json!({"jsonrpc": "2.0", "result": id, "id": call["id"]}).to_string())).is_err() {
+            return;
+        }
+        let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(100)));
+        while !self.ws.down.load(Ordering::SeqCst) {
+            match ws.read() {
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => return,
+            }
+            while let Ok(n) = rx.try_recv() {
+                if ws.send(Message::text(n)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The accounts of `program` that `filters` take, with their bytes.
+    fn taken(&self, program: &Address, filters: &[Value]) -> HashMap<Address, Vec<u8>> {
+        self.svm
+            .lock()
+            .unwrap()
+            .get_program_accounts(program)
+            .into_iter()
+            .filter(|(_, a)| filtered(filters, &a.data))
+            .map(|(k, a)| (k, a.data))
+            .collect()
+    }
+
+    /// After a transaction landed: each subscription told of every account its filters take that
+    /// is new or changed.
+    fn ws_notify(&self) {
+        let mut subs = self.ws.subs.lock().unwrap();
+        let slot = self.svm.lock().unwrap().get_sysvar::<solana_clock::Clock>().slot;
+        let mut kept = Vec::new();
+        for mut sub in subs.drain(..) {
+            let now = self.taken(&sub.program, &sub.filters);
+            let mut alive = true;
+            for (k, d) in &now {
+                if sub.seen.get(k) != Some(d) {
+                    let n = json!({"jsonrpc": "2.0", "method": "programNotification", "params": {"result": {"context": {"slot": slot}, "value": {"pubkey": base58(k)}}, "subscription": sub.id}});
+                    alive &= sub.tx.send(n.to_string()).is_ok();
+                }
+            }
+            sub.seen = now;
+            if alive {
+                kept.push(sub);
+            }
+        }
+        *subs = kept;
     }
 
     /// One HTTP/1.1 POST of a JSON-RPC call, answered and closed.
@@ -252,8 +401,14 @@ impl Validator {
         };
         let Ok(call) = serde_json::from_slice::<Value>(&body) else { return };
         let params = call["params"].clone();
-        let answer = match self.call(call["method"].as_str().unwrap_or(""), &params) {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": call["id"], "result": result}),
+        let method = call["method"].as_str().unwrap_or("");
+        let answer = match self.call(method, &params) {
+            Ok(result) => {
+                if method == "sendTransaction" {
+                    self.ws_notify();
+                }
+                json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
+            }
             Err(error) => json!({"jsonrpc": "2.0", "id": call["id"], "error": error}),
         };
         let text = answer.to_string();
@@ -282,20 +437,9 @@ impl Validator {
                 let program = addr_of(&p[0]);
                 let filters = p[1]["filters"].as_array().cloned().unwrap_or_default();
                 let all = self.svm.lock().unwrap().get_program_accounts(&program);
-                let keep = |d: &[u8]| {
-                    filters.iter().all(|f| {
-                        if let Some(n) = f.get("dataSize").and_then(Value::as_u64) {
-                            return d.len() as u64 == n;
-                        }
-                        let m = &f["memcmp"];
-                        let at = m["offset"].as_u64().unwrap_or(0) as usize;
-                        let want = m["bytes"].as_str().and_then(base58_decode).unwrap_or_default();
-                        d.get(at..at + want.len()) == Some(&want[..])
-                    })
-                };
                 Value::Array(
                     all.into_iter()
-                        .filter(|(_, a)| keep(&a.data))
+                        .filter(|(_, a)| filtered(&filters, &a.data))
                         .map(|(k, a)| json!({"pubkey": base58(&k), "account": account_json(&a, None)}))
                         .collect(),
                 )
@@ -318,7 +462,7 @@ impl Validator {
                 let tx: solana_transaction::versioned::VersionedTransaction =
                     wincode::deserialize(&bytes).map_err(|e| json!({"code": -32602, "message": format!("{e:?}")}))?;
                 let sig = tx.signatures[0].to_string();
-                if self.silenced(&tx) {
+                if self.silenced(&tx) || self.muted(&tx) {
                     return Err(json!({"code": -32005, "message": "node is behind: the transaction was not forwarded"}));
                 }
                 let mut svm = self.svm.lock().unwrap();
@@ -427,6 +571,19 @@ struct World {
     kept: u16,
     kept_two: u16,
     kept_one: u16,
+    /// Stand-in servers that refuse TLS_CHACHA20_POLY1305_SHA256 and answer under
+    /// TLS_AES_128_GCM_SHA256 alone (as FIPS front ends do): one answers [`RESPONSE`] with
+    /// `close_notify`; one updates its keys halfway through it (as `updated`); one seals the rest
+    /// past that update under the old key, numbered on (`Shape::Updated { stale: true }`).
+    aes: u16,
+    aes_updated: u16,
+    aes_stale: u16,
+    /// Stand-ins for api.weather.gov and crates.io (one key between them), serving bodies captured
+    /// from them with a `Date` of the moment they answer: KSEA's 23:53Z observation of 2026-12-10
+    /// ([`KSEA_RAIN`]) and of 2026-12-11 ([`KSEA_DRY`]), and serde 1.0.219 ([`SERDE_1_0_219`]).
+    rain: u16,
+    dry: u16,
+    crate_version: u16,
 }
 
 /// A 15 kB answer of the same price ([`PRICE`] at `/data/price`), in one record (the stand-in
@@ -460,7 +617,7 @@ fn wait_listening(port: u16) {
 /// prover keys and receipts). A test's provers are its own, so a settlement of another test's
 /// request (the seats settle what they released, in the background) never moves the DREGG a test
 /// measures.
-const PARTIES: [&str; 28] = [
+const PARTIES: [&str; 42] = [
     "seats",
     "req",
     "race1",
@@ -489,11 +646,25 @@ const PARTIES: [&str; 28] = [
     "warm",
     "warmself",
     "updater",
+    "sizer",
+    "keepera",
+    "keeperb",
+    "waker",
+    "pooler",
+    "lazy",
+    "lazyreq",
+    "aes",
+    "aesupdater",
+    "aesstale",
+    "seller",
+    "buyer",
+    "maintainer",
+    "sealer",
 ];
 
 /// The parties seats `w` and `v` list (`prover_accounts`): they prepare sessions for their prover
 /// keys, and serve chain sessions to them alone.
-const WARM_PARTIES: [&str; 2] = ["warm", "warmself"];
+const WARM_PARTIES: [&str; 3] = ["warm", "warmself", "sealer"];
 
 fn global(w: &World, party: &str) -> Global {
     Global { profile: Some(party.into()), profiles: Some(w.profiles.clone()), yes: true, ..Global::default() }
@@ -563,6 +734,36 @@ fn world() -> &'static World {
             port
         };
         let (kept, kept_two, kept_one) = (keep(None), keep(Some(2)), keep(Some(1)));
+        // The servers that take AES-128-GCM alone: the stand-in answers in its one suite whatever
+        // the client offers, and a client that offered only ChaCha20-Poly1305 refuses that hello.
+        let mut aes_only = |name: &str, shape: support::server::Shape<'static>| {
+            let (pki, _) = support::test_pki();
+            let root = dir.join(format!("root-aes-{name}.der"));
+            std::fs::write(&root, &pki.root_der).unwrap();
+            roots.push(root);
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || support::server::serve_forever_shaped(l, pki, NamedGroup::X25519MlKem768, CipherSuite::Aes128GcmSha256, shape));
+            port
+        };
+        let aes = aes_only("closing", support::server::Shape::Bytes(RESPONSE));
+        let aes_updated = aes_only("updated", support::server::Shape::Updated { http: RESPONSE, updates: 1, stale: false });
+        let aes_stale = aes_only("stale", support::server::Shape::Updated { http: RESPONSE, updates: 1, stale: true });
+        // The conditional payments' hosts (`a_weather_refund_*`, `a_release_bounty_*`).
+        let (pay_pki, pay_key) = support::server::pki_named(support::HOST);
+        let pay_root = dir.join("root-payments.der");
+        std::fs::write(&pay_root, &pay_pki.root_der).unwrap();
+        roots.push(pay_root);
+        let stand_in = |content_type: &'static str, body: &'static [u8]| {
+            let pki = support::server::pki_from_der(pay_pki.root_der.clone(), pay_pki.leaf_der().to_vec(), &pay_key);
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let g = (NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256);
+            std::thread::spawn(move || support::server::serve_forever_with(l, pki, g.0, g.1, dated(content_type, body)));
+            port
+        };
+        let (rain, dry) = (stand_in("application/geo+json", KSEA_RAIN), stand_in("application/geo+json", KSEA_DRY));
+        let crate_version = stand_in("application/json", SERDE_1_0_219);
         // One profile a party, the same cluster and programs, each its own keypair.
         let mut text = String::from("default = \"req\"\n");
         let roots_list = roots.iter().map(|r| format!("{:?}", r.display().to_string())).collect::<Vec<_>>().join(", ");
@@ -571,19 +772,20 @@ fn world() -> &'static World {
             let k = pqtlsn_sol_client::keys::new_keypair(&kp).unwrap();
             v.fund(&k.address());
             text.push_str(&format!(
-                "[{party}]\ncluster = \"local\"\nrpc = [\"{rpc}\"]\ngenesis = \"{}\"\ncommitment = \"confirmed\"\nkeypair = {:?}\nmint = \"{}\"\nbuilder = \"{}\"\nprograms = {{ base = \"{}\" }}\nserver_roots = [{roots_list}]\n",
+                "[{party}]\ncluster = \"local\"\nrpc = [\"{rpc}\"]\ngenesis = \"{}\"\ncommitment = \"confirmed\"\nkeypair = {:?}\nmint = \"{}\"\nbuilder = \"{}\"\nprograms = {{ base = \"{}\", escrow = \"{}\" }}\nserver_roots = [{roots_list}]\n",
                 base58(&GENESIS),
                 kp.display().to_string(),
                 base58(&DREGG_MINT_MAINNET),
                 rq::BUILDER_OWNER_MAINNET,
                 base58(&PROGRAM),
+                base58(&ESCROW),
             ));
         }
         let profiles = dir.join("profiles.toml");
         std::fs::write(&profiles, text).unwrap();
         let builder = pqtlsn_sol_wire::base58_32(rq::BUILDER_OWNER_MAINNET.as_bytes());
         v.svm.lock().unwrap().set_account(pqtlsn_sol_client::associated_token(&builder, &DREGG_MINT_MAINNET), token_account(&builder, 0)).unwrap();
-        let mut w = World { v, profiles, seats: HashMap::new(), closing, unclosed, big, updated, kept, kept_two, kept_one };
+        let mut w = World { v, profiles, seats: HashMap::new(), closing, unclosed, big, updated, kept, kept_two, kept_one, aes, aes_updated, aes_stale, rain, dry, crate_version };
         // The seats, made by `seat create`'s code in the "seats" profile; then every profile has
         // their entries (how a prover reaches them), the seats check servers under the test roots,
         // and `r` takes nothing it is offered here.
@@ -967,6 +1169,70 @@ fn a_checked_request_of_a_server_that_updates_its_keys_mid_answer_is_answered() 
     assert_eq!(rq::check(&w.v.data(&req).unwrap()), Some(rq::CHECK_TAGS | rq::CHECK_CLOSE));
     let ans = answered(attempt(w, "updater", &req, &q).unwrap());
     assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
+}
+
+/// A server that refuses TLS_CHACHA20_POLY1305_SHA256 (FIPS front ends: api.census.gov,
+/// www.nist.gov, AWS `-fips` endpoints) gets the whole protocol under TLS_AES_128_GCM_SHA256: the
+/// probe completes AES-128-GCM after ChaCha20-Poly1305 fails, a pool request is made with the check
+/// on by default (`tags+close`, the stand-in sends `close_notify`) and its bond, a stranger prover's
+/// session runs the response check over AES-128-GCM records (the GHASH tag of each, under the key
+/// and IV of 16 and 12 bytes), commits, the seat releases and `Open` reads the price: FULFILLED,
+/// `SUITE` the statement's, the prover paid its fee with its bond back. The same against the
+/// AES-only stand-in that updates its keys halfway through its answer: the check follows the update
+/// under AES-128-GCM and the request is answered.
+#[test]
+fn a_checked_pool_request_of_a_server_that_refuses_chacha20_is_answered_under_aes_128_gcm() {
+    use pqtlsn_wire::table::Suite;
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let roots = answer::server_roots(&ctx(w, "req")).unwrap();
+    let probed = answer::probe(&question(w.aes, vec![], true, None).requests, &roots).unwrap();
+    assert_eq!((probed.suite, probed.check()), (Suite::Aes128GcmSha256, Check::TagsAndClose));
+    let closing = answer::probe(&question(w.closing, vec![], true, None).requests, &roots).unwrap();
+    assert_eq!(closing.suite, Suite::ChaCha20Poly1305Sha256, "ChaCha20-Poly1305 first where the server takes it");
+    let q = question(w.aes, vec![a], true, None);
+    let made = create(w, &q);
+    let req = made.request;
+    let d = w.v.data(&req).unwrap();
+    assert_eq!(rq::check(&d), Some(rq::CHECK_TAGS | rq::CHECK_CLOSE));
+    assert!(rq::bond(&d).unwrap() > 0, "a checked pool request: its prover posts a bond");
+    let me = key(w, "aes").address();
+    let before = w.v.dregg(&me);
+    let ans = answered(attempt(w, "aes", &req, &q).unwrap());
+    assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
+    assert_eq!(w.v.data(&req).unwrap()[rq::SUITE], rq::SUITE_AES_128_GCM, "the session ran AES-128-GCM");
+    pqtlsn_sol_client::finish::settle_as(&ctx(w, "aes"), &key(w, "aes"), &req, false, &Out::new(true)).unwrap();
+    assert_eq!(w.v.dregg(&me), before + made.prover_fee, "the prover fee, and the bond it posted back");
+    let q = question(w.aes_updated, vec![a], true, Some(Check::TagsAndClose));
+    let req = create(w, &q).request;
+    let ans = answered(attempt(w, "aesupdater", &req, &q).unwrap());
+    assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
+    assert_eq!(w.v.data(&req).unwrap()[rq::SUITE], rq::SUITE_AES_128_GCM);
+}
+
+/// The attack of `sol/program/src/open.rs`'s module doc under AES-128-GCM, end to end: the AES-only
+/// stand-in sends a `KeyUpdate` alone in its record and seals the rest under the old key, numbered
+/// on. The check, moving at the update by the commit rule, fails the record after it, so the honest
+/// prover commits nothing (the seat endorses only the prefix the rule admitted): its attempt ends in
+/// error, the request stays OPEN, and nothing of the prover's DREGG moved (no bond posted, so none
+/// at risk). A prover that commits such a record is FAULTED (`e2e.rs`,
+/// `a_checked_request_faults_only_what_the_prover_committed_against_its_check`, under both suites);
+/// here no honest party ever reaches that.
+#[test]
+fn an_aes_server_sealing_past_its_key_update_under_the_old_key_is_never_committed() {
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let q = question(w.aes_stale, vec![a], true, Some(Check::TagsAndClose));
+    let req = create(w, &q).request;
+    let me = key(w, "aesstale").address();
+    let before = w.v.dregg(&me);
+    let why = attempt(w, "aesstale", &req, &q).map(|_| ()).unwrap_err();
+    let d = w.v.data(&req).unwrap();
+    assert_eq!(d[rq::STATE], rq::OPEN, "nothing committed: {why}");
+    assert!(w.v.data(&buffer(&me, &req)).is_none(), "no upload left behind");
+    assert_eq!(w.v.dregg(&me), before, "no bond posted");
 }
 
 /// Reopen (round 3): a checked pool request listing seats `a` and `b`. Seat `a` endorses the
@@ -1694,6 +1960,65 @@ fn the_last_open_of_a_large_answer_carries_its_finish() {
     assert_eq!(txs.iter().filter(|t| t.contains(&ix::SETTLE)).count(), 1, "one settlement in all");
 }
 
+/// docs/DESIGN.md §4 ("An unopened release pays nobody"), the stock seat's half: a prover that never
+/// opens (its `Open`s never reach the cluster) leaves a 15 kB answer RELEASED once the seat's release
+/// carried the first `Open`. The seat's settler round (`seat_host::settle_round`, what `seat run`
+/// runs every minute) leaves it alone on the first round it sees it (the prover's turn) and, with a
+/// budget below what the rest costs, on the second too, sending nothing; with the stock budget it
+/// opens it to its conclusion in its own transactions, and settles it once concluded: the prover is
+/// paid its fee, the seat its own.
+#[test]
+fn the_seat_opens_a_release_its_prover_left_unopened_and_is_paid() {
+    use pqtlsn_sol_client::seat_host::settle_round;
+    use pqtlsn_sol_wire::ix;
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let q = question(w.big, vec![a], true, Some(Check::Off));
+    let req = answer::create(&ctx(w, "lazyreq"), &q, &Out::new(true)).unwrap().request;
+    let lazy = key(w, "lazy").address();
+    let (prover_before, seat_before) = (w.v.dregg(&lazy), w.v.dregg(&key(w, "seats").address()));
+    *w.v.muted.lock().unwrap() = Some(lazy);
+    let r = attempt(w, "lazy", &req, &q);
+    *w.v.muted.lock().unwrap() = None;
+    assert_eq!(w.v.data(&req).unwrap()[rq::STATE], rq::RELEASED, "the prover's Opens were lost: {r:?}");
+    let from = w.v.asked.lock().unwrap().len();
+    let (sc, seat_key) = (ctx(w, "seats"), key(w, "seats"));
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log: pqtlsn_cli::daemon::Log = {
+        let lines = lines.clone();
+        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string()))
+    };
+    let seen = settle_round(&sc, &a, &seat_key, 1, &HashSet::new(), &log);
+    assert!(seen.contains(&req), "the first round waits for the prover");
+    let seen = settle_round(&sc, &a, &seat_key, 1, &seen, &log);
+    assert!(seen.contains(&req) && lines.lock().unwrap().iter().any(|l| l.contains("open_over_budget")), "{:?}", lines.lock().unwrap());
+    assert_eq!(w.v.data(&req).unwrap()[rq::STATE], rq::RELEASED, "over its budget the seat sends nothing");
+    assert_eq!(w.v.asked.lock().unwrap().len(), from, "nothing landed");
+    let seen = settle_round(&sc, &a, &seat_key, pqtlsn_sol_client::finish::SEAT_OPEN_LAMPORTS, &seen, &log);
+    let d = w.v.data(&req).unwrap();
+    assert_eq!(d[rq::STATE], rq::FULFILLED, "{:?}", lines.lock().unwrap());
+    let seat_opens = w.v.asked.lock().unwrap()[from..]
+        .iter()
+        .filter(|t| {
+            t.ixs.iter().any(|i| {
+                i.program == PROGRAM && i.data.first() == Some(&ix::OPEN) && i.accounts.first().map(|m| m.address) == Some(seat_key.address())
+            })
+        })
+        .count();
+    assert!(seat_opens >= 1, "the seat's own Opens concluded it");
+    // Concluded: the seat settles a round after it first sees it settleable (the others' turn).
+    let seen = settle_round(&sc, &a, &seat_key, 0, &seen, &log);
+    if w.v.data(&req).unwrap()[rq::SETTLED] == 0 {
+        settle_round(&sc, &a, &seat_key, 0, &seen, &log);
+    }
+    let d = w.v.data(&req).unwrap();
+    assert_ne!(d[rq::SETTLED], 0, "{:?}", lines.lock().unwrap());
+    let fee = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+    assert_eq!(w.v.dregg(&lazy) - prover_before, fee(rq::PROVER_FEE), "the prover paid for the outcome the seat opened");
+    assert!(w.v.dregg(&key(w, "seats").address()) - seat_before >= fee(rq::SEAT_FEE), "the seat paid its fee");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Batches: several requests in one session (`BATCH_BUILD_2026-12-12.md`, the lifecycle rows).
 
@@ -1904,6 +2229,7 @@ fn warm_settings(ttl: Option<Duration>) -> warm::Settings {
         suite: CipherSuite::ChaCha20Poly1305Sha256,
         requests: 1,
         max_request_len: 1024,
+        release: pqtlsn_wire::table::Release::Deferred,
     };
     warm::Settings { sessions: 1, ttl, max_mb: 16_384, classes: vec![class] }
 }
@@ -2120,4 +2446,540 @@ fn a_self_request_runs_on_the_session_prepared_while_it_was_created() {
         .unwrap();
     assert!(ans.prepared, "the session prepared ahead was the answer's");
     assert_eq!((ans.state, ans.values[0].as_deref()), (rq::FULFILLED, Some(PRICE)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keepers: a batch a stock seat admits, a refresh another keeper has in flight, the prover's
+// wake-up.
+
+/// A keeper's batch sized for a stock seat (`cli::sentry::batch_size` under its probe of the server,
+/// the seat's own booking rule, `--seat-memory-mib` at its default) is admitted by the stock seat
+/// `a` and answered whole by a real session; one request more is refused at the hello for good,
+/// naming the seat's whole budget (not "busy"), and the keeper's budgets learn it, so its next
+/// batch for that seat is the admitted size again.
+#[test]
+fn a_keepers_batch_sized_for_a_stock_seat_is_admitted_and_one_more_is_refused_for_good() {
+    use pqtlsn_mpc::daemon::{RESPONSE_LIMIT_BEYOND_MEMORY_WHY, SESSION_BEYOND_MEMORY_WHY};
+    use pqtlsn_sol_client::cli::sentry::{batch_size, Budgets, SeatMemory};
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let (c, out) = (ctx(w, "sizer"), Out::new(true));
+    let all = batch_question(w.kept, vec![a], 32).requests;
+    let p = answer::keeper_probe(&c, &all, &out).unwrap();
+    let mut budgets = Budgets::new(SeatMemory { seat_memory_mib: pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB });
+    let n = batch_size(&p, &all, budgets.of(&c, &a)).unwrap().unwrap();
+    assert!(n > 1 && n < 32, "a stock seat admits some of the 32 and not all: {n}");
+    // As the keeper asks: self-proving, the probe's check, the limits it declares for that many.
+    let keeper_q = |n: usize| {
+        let mut q = batch_question(w.kept, vec![a], n);
+        (q.pool, q.limits, q.check) = (None, Some(p.limits_for(n)), Some(p.check()));
+        q
+    };
+    let q = keeper_q(n);
+    let req = answer::create(&c, &q, &out).unwrap().request;
+    let ans = answer::answer(&c, &req, &q, &out).unwrap();
+    assert_eq!(ans.state, rq::FULFILLED, "{}", ans.state_name);
+    assert!(ans.responses.iter().all(Option::is_some) && ans.responses.len() == n, "every response read whole");
+    pqtlsn_sol_client::finish::finish(&c, &req, &out).unwrap();
+    // One more: refused at the hello as never fitting the stock seat's budget.
+    let q = keeper_q(n + 1);
+    let req = answer::create(&c, &q, &out).unwrap().request;
+    let e = answer::answer(&c, &req, &q, &out).unwrap_err();
+    assert!(e.contains(RESPONSE_LIMIT_BEYOND_MEMORY_WHY) || e.contains(SESSION_BEYOND_MEMORY_WHY), "{e}");
+    let booked = answer::booking(&q.requests, p.limits_for(n + 1), p.check()).unwrap();
+    assert_eq!(budgets.refused(&e, &[a], booked), vec![a]);
+    assert_eq!(batch_size(&p, &all, budgets.of(&c, &a)).unwrap(), Some(n), "the next batch for it is the admitted size");
+}
+
+/// Two keepers on one topic (`docs/FEEDS.md` §3.1): while keeper A's refresh is in flight (made,
+/// not yet answered), keeper B, which could be paid only from the slot A's `Record` takes first,
+/// stands down; it asks again once A's request concludes, and once a request A never answers is
+/// older than one session from its opening. A request whose seat fee is below every listed seat's
+/// floor (a decoy no seat serves) never counts.
+#[test]
+fn a_second_keeper_stands_down_while_the_firsts_refresh_is_in_flight() {
+    use pqtlsn_feeds_read::layout::sponsorship as sp;
+    use pqtlsn_sol_client::cli::feeds::{in_flight, pays_uncovered};
+    let w = world();
+    let _g = support::serial();
+    let (a, b) = (w.seats["a"], w.seats["b"]);
+    let out = Out::new(true);
+    let (ca, cb) = (ctx(w, "keepera"), ctx(w, "keeperb"));
+    // The topic: the stand-in's owner field (no other test asks it: their requests of the same
+    // template ask the price, another question), as `feeds topic create` makes it, and its refresh
+    // as `feeds keep` asks it (self-proving, the template the topic names).
+    let mut q = question(w.closing, vec![a], false, Some(Check::TagsAndClose));
+    q.query = pqtlsn_sol_client::question::pointer_query("/data/owner", pqtlsn_sol_extract::TYPE_STRING, "application/json", 1 << 16, true)
+        .unwrap()
+        .encode()
+        .to_vec();
+    let (template, _, digest) = Request::templates(&q.requests).unwrap();
+    q.template = Some(digest);
+    let topic = pqtlsn_sol_client::feeds::Topic {
+        name: support::HOST.as_bytes().to_vec(),
+        template,
+        query_index: 0,
+        query: q.query[..pqtlsn_feeds_read::QUERY_SIZE].try_into().unwrap(),
+        max_skew_s: 600,
+    };
+    // A sponsorship of one slot, seats a and b by address, its slot unpaid for ten minutes.
+    let (_, now) = cb.chain.clock().unwrap();
+    let seats = [a, b].concat();
+    let lists = pqtlsn_sol_wire::accept::Accept { seats: &seats, ..Default::default() };
+    let mut d = vec![0u8; sp::len(1, lists.encoded_len())];
+    d[..8].copy_from_slice(&sp::MAGIC);
+    d[sp::N_SLOTS] = 1;
+    d[sp::RATE..sp::RATE + 8].copy_from_slice(&1u64.to_le_bytes());
+    d[sp::CAP..sp::CAP + 8].copy_from_slice(&1_000u64.to_le_bytes());
+    d[sp::slot_at(0) + sp::S_LAST_PAID..sp::slot_at(0) + sp::S_LAST_PAID + 8].copy_from_slice(&(now - 600).to_le_bytes());
+    lists.write(&mut d[sp::slot_at(1)..]).unwrap();
+    // What keeper B (asking seat b) sees: the requests in flight it counts, and whether it asks.
+    let b_asks = || {
+        let me = cb.keypair().unwrap().address();
+        let flights = in_flight(&cb, &topic, &me).unwrap();
+        let theirs: Vec<Vec<(Address, Option<pqtlsn_sol_wire::accept::Appraisal>)>> =
+            flights.iter().map(|f| f.seats.iter().map(|s| (*s, None)).collect()).collect();
+        let (_, now) = cb.chain.clock().unwrap();
+        (flights.iter().map(|f| f.request).collect::<Vec<_>>(), pays_uncovered(std::slice::from_ref(&d), &theirs, &[(b, None)], now))
+    };
+    assert_eq!(b_asks(), (vec![], true), "nothing in flight: B asks");
+    let first = answer::create(&ca, &q, &out).unwrap().request;
+    assert_eq!(b_asks(), (vec![first], false), "A's refresh in flight takes the one slot first: B stands down");
+    // Concluded: no longer in flight.
+    let ans = answer::answer(&ca, &first, &q, &out).unwrap();
+    assert_eq!(ans.state, rq::FULFILLED, "{}", ans.state_name);
+    assert_eq!(b_asks(), (vec![], true), "A's request concluded: B asks");
+    pqtlsn_sol_client::finish::finish(&ca, &first, &out).unwrap();
+    // Never answered: counted for one session from its opening, then not.
+    let second = answer::create(&ca, &q, &out).unwrap().request;
+    assert_eq!(b_asks(), (vec![second], false));
+    let opened = u64::from_le_bytes(w.v.data(&second).unwrap()[rq::OPENED_SLOT..rq::OPENED_SLOT + 8].try_into().unwrap());
+    w.v.warp(opened + answer::session_slots(1) - 1);
+    assert_eq!(b_asks().0, vec![second], "within one session of its opening it still counts");
+    w.v.warp(opened + answer::session_slots(1));
+    assert_eq!(b_asks(), (vec![], true), "older than one session: B asks");
+    // A decoy no listed seat would serve for its fee.
+    let mut cheap = q.clone();
+    cheap.seat_fee = Some(1);
+    answer::create(&ca, &cheap, &out).unwrap();
+    assert_eq!(b_asks(), (vec![], true), "a request below every listed seat's floor never counts");
+}
+
+/// `prover run` wakes on a pool request opening (`programSubscribe` on the cluster's websocket),
+/// not at its next poll: here the poll is 20 s, and the prover is woken within 3 s of the request's
+/// creation, its round then looking at the request (and passing it over: the stand-in server is not
+/// a public host, which is all a pool prover reaches; the look is what this shows). The websocket
+/// taken down mid-run: the prover says so and keeps polling (the next request is seen at a poll);
+/// once the websocket is back it subscribes again and is woken again.
+#[test]
+fn a_pool_prover_wakes_on_a_request_opening_and_polls_while_the_websocket_is_down() {
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    // The prover: no session prepared ahead, a 20 s poll.
+    let mut file = profile::Profiles::load(&w.profiles).unwrap();
+    file.profiles.get_mut("waker").unwrap().prover =
+        Some(profile::Prover { poll_s: 20, warm: profile::ProverWarm { sessions: 0, ..Default::default() }, ..Default::default() });
+    file.save(&w.profiles).unwrap();
+    let base = w.ws_made();
+    let lines: Arc<Mutex<Vec<(std::time::Instant, String)>>> = Arc::default();
+    {
+        let (lines, g) = (lines.clone(), global(w, "waker"));
+        std::thread::spawn(move || {
+            let c = <cli::Cli as clap::Parser>::try_parse_from(["pqtlsn-sol", "prover", "run"]).unwrap();
+            let cli::Cmd::Prover(cmd) = c.cmd else { unreachable!() };
+            let sink: pqtlsn_sol_client::out::Sink = Arc::new(move |l: &str| lines.lock().unwrap().push((std::time::Instant::now(), l.to_string())));
+            let mut out = Out::captured(sink);
+            let r = cli::prover::run(&g, cmd, &mut out);
+            panic!("the prover stopped: {r:?}");
+        });
+    }
+    let subscriptions = |n: usize| {
+        for _ in 0..1_500 {
+            if w.ws_made() >= n {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("no subscription {n}: {:?}", lines.lock().unwrap());
+    };
+    // The first line after `since` that `test` takes, within `within`.
+    let line_after = |since: std::time::Instant, within: Duration, test: &dyn Fn(&str) -> bool| {
+        let end = std::time::Instant::now() + within;
+        while std::time::Instant::now() < end {
+            if let Some((t, _)) = lines.lock().unwrap().iter().find(|(t, l)| *t >= since && test(l)) {
+                return Some(*t);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    };
+    let looked_at = |req: &Address, since| {
+        let tag = format!("{}  passed over", base58(req));
+        line_after(since, Duration::from_secs(60), &|l: &str| l.starts_with(&tag))
+    };
+    let open = || {
+        let made = answer::create(&ctx(w, "pooler"), &question(w.closing, vec![a], true, None), &Out::new(true)).unwrap();
+        (made.request, std::time::Instant::now())
+    };
+    subscriptions(base + 1);
+    std::thread::sleep(Duration::from_secs(2));
+    let (first, made) = open();
+    let woken = line_after(made, Duration::from_secs(30), &|l: &str| l.starts_with("a pool request opened")).expect("woken");
+    assert!(woken.duration_since(made) < Duration::from_secs(3), "woken {:?} after the request's creation", woken.duration_since(made));
+    assert!(looked_at(&first, made).is_some(), "and its round looked at the request: {:?}", lines.lock().unwrap());
+    // The websocket goes down: the prover is told, and a request is still seen, at a poll.
+    w.v.ws.down.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    let (second, made) = open();
+    assert!(looked_at(&second, made).is_some(), "seen at a poll while the websocket is down: {:?}", lines.lock().unwrap());
+    assert!(
+        lines.lock().unwrap().iter().any(|(_, l)| l.starts_with("no subscription to the program's open pool requests")),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    // Back: subscribed again (after its backoff), and woken again.
+    w.v.ws.down.store(false, Ordering::SeqCst);
+    subscriptions(base + 2);
+    std::thread::sleep(Duration::from_secs(2));
+    let (third, made) = open();
+    let woken = line_after(made, Duration::from_secs(30), &|l: &str| l.starts_with("a pool request opened")).expect("woken again");
+    assert!(woken.duration_since(made) < Duration::from_secs(3), "woken again {:?} after the request's creation", woken.duration_since(made));
+    assert!(looked_at(&third, made).is_some());
+}
+
+impl World {
+    /// Subscriptions the cluster's websocket has confirmed.
+    fn ws_made(&self) -> usize {
+        self.v.ws.made.load(Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conditional payments (`sol/escrow`, docs/ESCROW.md, "Two examples"): each example against a
+// stand-in for its real host serving a body captured from that host, through the `escrow`
+// commands a user types (propose, accept, settle) and the library calls `escrow ask` makes for
+// the reading (the stand-in is reached at its pin: `ask` dials a host by name).
+
+/// Where these tests load the escrow program: built for LiteSVM, reading the base program at
+/// [`PROGRAM`] (ci.yml's `litesvm` builds), or `SOL_ESCROW_SO`.
+const ESCROW: Address = [0xe5; 32];
+
+/// What api.weather.gov served on 2026-12-12 for KSEA's (Seattle-Tacoma) 23:53Z observation of
+/// 2026-12-10: `precipitationLast6Hours` 3.3 mm.
+const KSEA_RAIN: &[u8] = include_bytes!("payments/weather-KSEA-2026-12-10T2353Z.json");
+/// The same of 2026-12-11: 0 mm.
+const KSEA_DRY: &[u8] = include_bytes!("payments/weather-KSEA-2026-12-11T2353Z.json");
+/// What crates.io served on 2026-12-12 for `/api/v1/crates/serde/1.0.219`: `"yanked":false`.
+const SERDE_1_0_219: &[u8] = include_bytes!("payments/crates-serde-1.0.219.json");
+
+fn wall() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// An RFC 9110 IMF-fixdate of Unix second `t`.
+fn http_date(t: u64) -> String {
+    let (days, s) = (t / 86_400, t % 86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
+    format!("{wd}, {d:02} {mon} {y} {:02}:{:02}:{:02} GMT", s / 3_600, s / 60 % 60, s % 60)
+}
+
+/// An answer of `body` as `content_type`, dated when it is sent, as the real hosts date theirs.
+fn dated(content_type: &'static str, body: &'static [u8]) -> Arc<dyn Fn() -> Vec<u8> + Send + Sync> {
+    Arc::new(move || {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nDate: {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            http_date(wall()),
+            body.len()
+        );
+        [head.as_bytes(), body].concat()
+    })
+}
+
+/// The escrow program, loaded into the cluster once.
+fn escrow(w: &World) -> pqtlsn_sol_client::escrow::EscrowIx {
+    static LOADED: OnceLock<()> = OnceLock::new();
+    LOADED.get_or_init(|| {
+        let so = std::env::var_os("SOL_ESCROW_SO")
+            .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/litesvm/pqtlsn_escrow.so"), PathBuf::from);
+        w.v.svm
+            .lock()
+            .unwrap()
+            .add_program_from_file(ESCROW, &so)
+            .unwrap_or_else(|e| panic!("the escrow built for LiteSVM (ci.yml), {}: {e:?}", so.display()));
+    });
+    pqtlsn_sol_client::escrow::EscrowIx { program: ESCROW, mint: DREGG_MINT_MAINNET }
+}
+
+/// The chain's clock at Unix second `t`, its slot as it is.
+fn clock_at(w: &World, t: u64) {
+    let mut svm = w.v.svm.lock().unwrap();
+    let mut c: solana_clock::Clock = svm.get_sysvar();
+    c.unix_timestamp = t as i64;
+    svm.set_sysvar(&c);
+}
+
+/// `pqtlsn-sol escrow <args>` as `party` types it: its output's fields, or its error.
+fn escrow_cli(w: &World, party: &str, args: &[&str]) -> Result<Out, String> {
+    let v: Vec<&str> = ["pqtlsn-sol", "escrow"].into_iter().chain(args.iter().copied()).collect();
+    let c = <cli::Cli as clap::Parser>::try_parse_from(v).map_err(|e| e.to_string())?;
+    let cli::Cmd::Escrow(cmd) = c.cmd else { unreachable!() };
+    let mut out = Out::new(true);
+    cli::escrow::run(&global(w, party), cmd, &mut out)?;
+    Ok(out)
+}
+
+fn field(out: &Out, k: &str) -> String {
+    out.field(k).and_then(Value::as_str).unwrap_or_else(|| panic!("no {k}")).to_string()
+}
+
+/// The stand-in on `port` for `path`, reached at its pin.
+fn stand_in_url(port: u16, path: &str) -> Request {
+    let mut r = Request::get(&format!("https://{}:{port}{path}", support::HOST)).unwrap();
+    r.url.pin = vec![SocketAddr::from(([127, 0, 0, 1], port))];
+    r
+}
+
+/// What `pqtlsn-sol escrow ask <payment> --seat <seat>` does for `party`, the stand-in reached at
+/// its pin: a request of exactly the payment's question through `seat`, its response limits and
+/// check from a probe of the server (as `ask` measures them: a weather observation is over the
+/// default limit), the session, and `Submit` riding in the transaction that settles and closes the
+/// request (simulated first: when the escrow refuses the reading, the request is finished alone).
+/// The DREGG the request cost, and whether the reading was taken (its refusal if not).
+fn payee_asks(w: &World, party: &str, payment: &Address, url: Request, seat: Address) -> (u64, Result<(), String>) {
+    let (c, out) = (ctx(w, party), Out::new(true));
+    let d = w.v.data(payment).expect("the payment");
+    let k = pqtlsn_escrow::Payment::read(&d).expect("a payment");
+    let probe = answer::keeper_probe(&c, std::slice::from_ref(&url), &out).unwrap();
+    let q = Question {
+        requests: vec![url],
+        query: k.query().to_vec(),
+        seats: vec![seat],
+        pool: None,
+        seat_fee: None,
+        deadline_slots: None,
+        limits: Some(probe.limits()),
+        check: Some(probe.check()),
+        spki_sha256: Some(k.keys()[..32].try_into().unwrap()),
+        template: Some(k.key(pqtlsn_escrow::layout::payment::TEMPLATE)),
+        sealed_to: None,
+    };
+    let made = answer::create(&c, &q, &out).unwrap();
+    let ans = answer::answer_with(&c, &made.request, &q, None, pqtlsn_mpc::session::Engine::Authenticated, &out).unwrap();
+    assert_eq!(ans.state, rq::FULFILLED, "{}", ans.state_name);
+    let submit = [escrow(w).submit(c.keypair().unwrap().address(), *payment, made.request)];
+    let taken = match pqtlsn_sol_client::finish::finish_with(&c, &made.request, ("escrow_submit", &submit), &out) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            pqtlsn_sol_client::finish::finish(&c, &made.request, &out).unwrap();
+            Err(e)
+        }
+    };
+    assert!(w.v.data(&made.request).is_none(), "the request is settled and closed either way");
+    (rq::escrow_total(made.prover_fee, made.seat_fee).unwrap(), taken)
+}
+
+/// The weather refund: a seller sets aside a buyer's refund of 25 DREGG, released to the buyer if
+/// api.weather.gov reports more than 2.5 mm of precipitation in the six hours before KSEA's 23:53Z
+/// observation (`/stations/KSEA/observations/<time>`, `/properties/precipitationLast6Hours/value`,
+/// a number, served as `application/geo+json`), refunded to the seller otherwise. The seller runs
+/// no seat: the buyer proves through the neutral seat both named (row 2). For 2026-12-10 (3.3 mm)
+/// the buyer's reading releases the refund at once. For 2026-12-11 (0 mm) the buyer's reading is
+/// refused (`NOT_MET`), nothing settles before the deadline and its skew have passed, and then the
+/// set-aside goes back to the seller (row 3).
+#[test]
+fn a_weather_refund_releases_on_reported_rain_and_refunds_otherwise() {
+    let w = world();
+    let _g = support::serial();
+    escrow(w);
+    clock_at(w, wall());
+    let neutral = w.seats["a"];
+    let (seller, buyer) = (key(w, "seller").address(), key(w, "buyer").address());
+    let spki = pqtlsn_crypto::hex(&answer::server_key_at(&stand_in_url(w.rain, "/").url, &answer::server_roots(&ctx(w, "seller")).unwrap()).unwrap());
+    // What the seller types, then what the buyer types after reading every term.
+    let agree = |port: u16, obs: &str, id: &str| -> (String, Request) {
+        let path = format!("/stations/KSEA/observations/{obs}");
+        let url = format!("https://{}:{port}{path}", support::HOST);
+        let p = escrow_cli(
+            w,
+            "seller",
+            &[
+                "propose",
+                &url,
+                "--pointer",
+                "/properties/precipitationLast6Hours/value",
+                "--content-type",
+                "application/geo+json",
+                "--payee",
+                &base58(&buyer),
+                "--amount",
+                "25",
+                "--condition",
+                "gt",
+                "--target",
+                "2.5",
+                "--neutral",
+                &base58(&neutral),
+                "--spki",
+                &spki,
+                "--not-before",
+                obs,
+                "--deadline",
+                "+3d",
+                "--id",
+                id,
+            ],
+        )
+        .unwrap();
+        let (payment, th) = (field(&p, "payment"), field(&p, "terms_hash"));
+        assert_eq!(field(&p, "state"), "PROPOSED");
+        let shown = escrow_cli(w, "buyer", &["show", &payment, "--url", &url]).unwrap();
+        assert_eq!(shown.field("condition").unwrap()["target"], "2.5");
+        assert_eq!(shown.field("payee").unwrap()["deposit"], 0, "a pure refund: the buyer deposits nothing");
+        escrow_cli(w, "buyer", &["accept", &payment, "--terms-hash", &th, "--url", &url]).unwrap();
+        (payment, stand_in_url(port, &path))
+    };
+
+    // 2026-12-10: rain reported.
+    let (s0, b0) = (w.v.dregg(&seller), w.v.dregg(&buyer));
+    let (rainy, url) = agree(w.rain, "2026-12-10T23:53:00Z", "1");
+    let pay = pqtlsn_sol_client::net::addr("payment", &rainy).unwrap();
+    let (fee, taken) = payee_asks(w, "buyer", &pay, url, neutral);
+    taken.expect("3.3 mm meets > 2.5");
+    let settled = escrow_cli(w, "buyer", &["settle", &rainy]).unwrap();
+    assert_eq!(settled.field("settled").unwrap()["outcome"], "released");
+    assert_eq!(settled.field("settled").unwrap()["row"], pqtlsn_escrow::row::NEUTRAL);
+    assert!(w.v.data(&pay).is_none(), "settled and closed in one transaction");
+    assert_eq!(w.v.dregg(&buyer), b0 + 25_000_000 - fee, "the buyer has its refund, less its request's fees");
+    assert_eq!(w.v.dregg(&seller), s0 - 25_000_000);
+
+    // 2026-12-11: dry. The buyer's reading is refused; the seller gets the set-aside back after
+    // the deadline (and its skew).
+    let (s0, b0) = (w.v.dregg(&seller), w.v.dregg(&buyer));
+    let (dry, url) = agree(w.dry, "2026-12-11T23:53:00Z", "2");
+    let pay = pqtlsn_sol_client::net::addr("payment", &dry).unwrap();
+    let (fee, taken) = payee_asks(w, "buyer", &pay, url, neutral);
+    let refused = taken.unwrap_err();
+    assert!(refused.contains("NOT_MET"), "0 mm does not meet > 2.5: {refused}");
+    let early = escrow_cli(w, "seller", &["settle", &dry]).err().expect("nothing to settle before the deadline");
+    assert!(early.contains("nothing to settle yet"), "{early}");
+    let refund_after = pqtlsn_escrow::Payment::read(&w.v.data(&pay).unwrap()).unwrap().refund_after();
+    clock_at(w, refund_after + 1);
+    let settled = escrow_cli(w, "seller", &["settle", &dry]);
+    clock_at(w, wall());
+    let settled = settled.unwrap();
+    assert_eq!(settled.field("settled").unwrap()["outcome"], "refunded");
+    assert_eq!(settled.field("settled").unwrap()["row"], pqtlsn_escrow::row::DEADLINE);
+    assert_eq!((w.v.dregg(&seller), w.v.dregg(&buyer)), (s0, b0 - fee), "the set-aside back to the seller; the buyer paid only its request");
+}
+
+/// The release bounty: a funder pays a maintainer 100 DREGG once crates.io shows version 1.0.219 of
+/// serde published and not yanked (`/api/v1/crates/serde/1.0.219`, `/version/yanked`, a bool,
+/// equal to `false`: crates.io gives versions in no comparable form, so a bounty names the version
+/// it pays for). The maintainer bonds 5 DREGG, back to it with the bounty. The funder runs a seat
+/// (`b`, of the "seats" profile): one reading the maintainer proves through it releases (row 1);
+/// the neutral side is an attested image the payment lists, which no machine here runs.
+#[test]
+fn a_release_bounty_pays_the_maintainer_once_the_version_is_published() {
+    let w = world();
+    let _g = support::serial();
+    escrow(w);
+    clock_at(w, wall());
+    let own = w.seats["b"];
+    let maintainer = key(w, "maintainer").address();
+    let spki = pqtlsn_crypto::hex(
+        &answer::server_key_at(&stand_in_url(w.crate_version, "/").url, &answer::server_roots(&ctx(w, "seats")).unwrap()).unwrap(),
+    );
+    let path = "/api/v1/crates/serde/1.0.219";
+    let url = format!("https://{}:{}{path}", support::HOST, w.crate_version);
+    let (image, platform) = (pqtlsn_crypto::hex(&[0x6d; 32]), pqtlsn_crypto::hex(&[0x70; 32]));
+    let p = escrow_cli(
+        w,
+        "seats",
+        &[
+            "propose",
+            &url,
+            "--pointer",
+            "/version/yanked",
+            "--type",
+            "bool",
+            "--payee",
+            &base58(&maintainer),
+            "--amount",
+            "100",
+            "--payee-deposit",
+            "5",
+            "--condition",
+            "eq",
+            "--target",
+            "false",
+            "--my-seat",
+            "b",
+            "--image",
+            &image,
+            "--platform",
+            &platform,
+            "--spki",
+            &spki,
+            "--deadline",
+            "+30d",
+        ],
+    )
+    .unwrap();
+    let (bounty, th) = (field(&p, "payment"), field(&p, "terms_hash"));
+    assert_eq!(p.field("seats").unwrap()["payer"], base58(&own));
+    let m0 = w.v.dregg(&maintainer);
+    escrow_cli(w, "maintainer", &["accept", &bounty, "--terms-hash", &th, "--url", &url]).unwrap();
+    assert_eq!(w.v.dregg(&maintainer), m0 - 5_000_000, "the bond is in the vault");
+    let pay = pqtlsn_sol_client::net::addr("payment", &bounty).unwrap();
+    let (fee, taken) = payee_asks(w, "maintainer", &pay, stand_in_url(w.crate_version, path), own);
+    taken.expect("serde 1.0.219 is published and not yanked");
+    let settled = escrow_cli(w, "maintainer", &["settle", &bounty]).unwrap();
+    assert_eq!(settled.field("settled").unwrap()["outcome"], "released");
+    assert_eq!(settled.field("settled").unwrap()["row"], pqtlsn_escrow::row::PAYER_SEAT, "the funder's own seat released it alone");
+    assert_eq!(w.v.dregg(&maintainer), m0 + 100_000_000 - fee, "the bounty, the bond back, less the request's fees");
+}
+
+/// A sealed answer asked from the command line, the devnet red at 16cd32e: `pqtlsn-sol ask <url>
+/// --pointer … --seat <seat> --sealed-to <this key>` makes the request ANSWER_SEALED, its session
+/// runs the sealed release order (`Registration::configure` derives it from the request's answer
+/// kind; before, every prover path ran deferred and the seat refused the session at its hello,
+/// `AnswerRelease`), the seat's release concludes it SEALED, and `ask` unseals it at once to the
+/// server's value. Twice: unchecked through seat `a` (a cold session), and under `tags-close`
+/// through seat `v`, which holds a session prepared ahead for this prover while the request is
+/// created (`warm::prepare_ahead`: the class carries the release order, or the bind is refused).
+#[test]
+fn a_sealed_answer_asked_from_the_cli_ends_sealed_and_is_unsealed() {
+    let w = world();
+    let me = base58(&key(w, "sealer").address());
+    let url = format!("https://{}:{}/v1/price?symbol=DREGG", support::HOST, w.closing);
+    let at = format!("127.0.0.1:{}", w.closing);
+    for (seat, check) in [("a", "none"), ("v", "tags-close")] {
+        let argv = ["pqtlsn-sol", "ask", &url, "--pointer", "/data/price", "--seat", seat, "--check", check, "--sealed-to", &me, "--connect-to", &at];
+        let cli::Cmd::Ask(a) = <cli::Cli as clap::Parser>::try_parse_from(argv).unwrap().cmd else { unreachable!() };
+        let notes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = notes.clone();
+        let mut out = Out::captured(Arc::new(move |l: &str| sink.lock().unwrap().push(l.to_string())));
+        cli::ask::run(&global(w, "sealer"), a, &mut out).unwrap_or_else(|e| panic!("seat {seat}, check {check}: {e}"));
+        let bound = notes.lock().unwrap().iter().any(|l| l.contains("a session prepared") && l.contains("bound to this request"));
+        assert_eq!(bound, seat == "v", "seat {seat}: the session prepared ahead (sealed) was bound: {:?}", notes.lock().unwrap());
+        let field = |k: &str| out.field(k).cloned().unwrap_or(Value::Null);
+        assert_eq!(field("state"), json!("SEALED"), "seat {seat}: concluded by the release, never opened");
+        assert_eq!(field("outcome"), json!("FULFILLED"), "seat {seat}: unsealed as the program would have opened it");
+        assert_eq!(field("values")[0][0]["value"], json!(std::str::from_utf8(PRICE).unwrap()), "seat {seat}");
+        assert!(field("response").as_str().is_some_and(|r| r.as_bytes() == RESPONSE), "seat {seat}: the whole response");
+        assert_eq!((field("settled"), field("closed")), (json!(true), json!(true)), "seat {seat}");
+    }
 }

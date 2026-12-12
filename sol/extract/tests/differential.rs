@@ -2,7 +2,10 @@
 //! buffered reference (`common::reference`: straightforward head parsing, de-chunking,
 //! `serde_json` for JSON validity and the pointer value, a hand-written walk for the depth,
 //! escaped-key and duplicate-key rules), and against `pqtlsn_tls::http::completeness` where its
-//! semantics overlap.
+//! semantics overlap. The reference reads the whole body, so the extractor is held to it with every
+//! query asking for that (`WHOLE`); a query that takes its value at its first occurrence (the
+//! default) must accept every response the whole reading accepts, with the same output, and read
+//! the same under any split.
 
 mod common;
 use common::*;
@@ -26,9 +29,15 @@ fn extractor_agrees_with_reference_and_completeness() {
     let mut stricter: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for i in 0..CASES {
         let case = gen_case(&mut rng);
-        let (q, resp) = (&case.q, &case.resp);
+        let (first_q, resp) = (&case.q, &case.resp);
+        let whole_q = first_q.read_whole();
+        let q = &whole_q;
         let show = || format!("case {i}, tags {:?}, query {q:?}\ninput {:?}", case.tags, String::from_utf8_lossy(resp));
         let mine = run(q, resp);
+        let first = run(first_q, resp);
+        if mine.is_ok() {
+            assert_eq!(first, mine, "the first match differs from the whole reading's\n{}", show());
+        }
         let refr = reference(q, resp);
         match (&mine, &refr) {
             (Ok(o), Ok(r)) => {
@@ -60,6 +69,7 @@ fn extractor_agrees_with_reference_and_completeness() {
             let mut cuts: Vec<usize> = (0..rng.range(1, 20)).map(|_| rng.below(resp.len() + 1)).collect();
             cuts.sort_unstable();
             assert_eq!(run_cuts(q, resp, &cuts), mine, "split {cuts:?}\n{}", show());
+            assert_eq!(run_cuts(first_q, resp, &cuts), first, "first match, split {cuts:?}\n{}", show());
         }
     }
     eprintln!("accepted {accepted} of {CASES} ({accepted_json} JSON, {accepted_each} lists); refusals {by_error:?}");

@@ -152,7 +152,17 @@ impl Question {
             check,
             prover_pay: if self.pool.as_ref().is_some_and(|p| p.pay_on_match) { ProverPay::OnMatch } else { ProverPay::OnAnswer },
             engines: Engines::default_for(mode),
-            answer: if self.sealed_to.is_some() { policy::Answer::Sealed } else { policy::Answer::Public },
+            answer: self.answer(),
+        }
+    }
+
+    /// Who can read the answer: its recipient alone when it is sealed to one.
+    #[must_use]
+    pub const fn answer(&self) -> policy::Answer {
+        if self.sealed_to.is_some() {
+            policy::Answer::Sealed
+        } else {
+            policy::Answer::Public
         }
     }
 
@@ -426,14 +436,16 @@ pub fn keeper_probe(ctx: &Ctx, requests: &[Request], out: &Out) -> Res<Probe> {
 }
 
 /// The configuration of [`attempt`]'s session for a request of `requests` (to one server)
-/// declaring `limits` under `check`: two parties, the authenticated engine, deferred release, the
+/// declaring `limits` under `check`: two parties, the authenticated engine, a public answer's
+/// release order, the
 /// requests' count and longest record ([`notarize::session_config`]), and the request's limits with
 /// the relay ceiling they need ([`chain::configure`]). What its seat admits it by.
 pub fn session_for(requests: &[Request], limits: Limits, check: Check) -> Res<pqtlsn_mpc::session::Config> {
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
     let o = Options { engine: pqtlsn_mpc::session::Engine::Authenticated, ..Options::default() };
     let mut cfg = notarize::session_config(requests, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, o.mode, &o)?;
-    cfg.release = pqtlsn_wire::table::Release::Deferred;
+    // A keeper's requests are pool requests, whose answer is public (`policy::Rule::PoolSealed`).
+    cfg.release = policy::Answer::Public.release();
     cfg.response_check = pqtlsn_mpc::session::ResponseCheck::from_byte(check as u8).ok_or("a response check this build does not know")?;
     let n = cfg.requests;
     chain::configure(&mut cfg, n, limits.records, limits.bytes);

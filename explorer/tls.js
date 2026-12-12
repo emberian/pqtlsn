@@ -162,7 +162,7 @@ export function openRecords(secret, records, { suite = 0x03, check = 0, over = f
   for (let i = 0; i < records.length; i++) {
     const r = records[i];
     const o = S.open(key, nonceFor(iv, seq), r.header, r.ct, r.tag);
-    const row = { i, seq, epoch, len: r.ct.length, ok: o.ok, tag: r.tag, expected: o.expected, at: r.at };
+    const row = { i, seq, epoch, len: r.ct.length, ok: o.ok, tag: r.tag, at: r.at };
     out.push(row);
     const pt = o.pt || new Uint8Array(0);
     let k = pt.length - 1;

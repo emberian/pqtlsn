@@ -1,0 +1,22 @@
+[package]
+workspace = "../../sol"
+name = "pqtlsn-explorer-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The explorer's hashes and record openers (Keccak-256, SHA-256, HMAC, HKDF, ChaCha20-Poly1305, AES-128-GCM): the RustCrypto crates crates/pqtlsn-crypto uses, as a small wasm module that seat/build.sh embeds in explorer/crypto-wasm.js"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sha3 = { version = "=0.12.0", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }
+hmac = "=0.13.0"
+hkdf = "=0.13.0"
+chacha20poly1305 = { version = "=0.11.0", default-features = false }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes"] }
+
+[lints]
+workspace = true

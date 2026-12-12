@@ -146,16 +146,16 @@ pub fn say(log: &Log, ev: &str, fields: &[(&str, String)]) {
 /// profile's own when that is lower: the mainnet image's `priority_fee`, near the medium level on
 /// mainnet (7,772 on 2026-12-10, `sol/DEPLOY.md`), so a release lands under load inside its window
 /// (`RELEASE_WINDOW_SLOTS` after the commit-by slot), which nobody else can extend. It is paid on
-/// the units the release asks (`net::Chain::send`: what its simulation used and a margin): a release
-/// that carries a small response's `Open` (60,331 CU) asks 67,364 and pays 674 lamports, the
-/// release alone (7,473-8,411 CU) about 100.
+/// the units the release asks: alone, what its simulation used and a margin (`net::Chain::send`;
+/// 7,473-8,411 CU, about 100 lamports); with the first `Open` (its budget picked by simulation,
+/// `TxReleaser`), the same: a small response's 60,331 CU asks 67,364 and pays 674 lamports.
 pub const RELEASE_PRIORITY_FEE: u64 = 10_000;
 
 /// The seat's releases, posted from this process through the profile's chain, paid by `payer`,
 /// at the profile's priority fee or [`RELEASE_PRIORITY_FEE`], whichever is higher.
 /// The first post of a request's release carries the request's first `Open` when the cluster takes
-/// the pair in one transaction (`Ix::release_and_open`); a repost, or a pair the cluster refuses, is
-/// the release alone. `pqtlsn_sol_seat::chain::post_until_seen` decides by the request account
+/// the pair in one transaction (`Ix::release_and_open_budget`, at the largest budget a simulation
+/// fits); a repost, or a pair the cluster refuses, is the release alone. `pqtlsn_sol_seat::chain::post_until_seen` decides by the request account
 /// whether it landed.
 pub struct TxReleaser {
     pub chain: Arc<Chain>,
@@ -174,6 +174,34 @@ impl TxReleaser {
     }
 }
 
+impl TxReleaser {
+    /// The release with the first `Open` of `request`, its budget the largest a simulation of the
+    /// pair fits under the compute target (`pqtlsn_sol_seat::opening::pick`, from
+    /// `open_budget_after_release`, capped by the rest of the response); `None` when the request
+    /// has no buffer to open (or is sealed), cannot be read, or the pair is refused in simulation.
+    fn pair(&self, ix: &crate::Ix, request: &[u8; 32], masked: &[u8; 32], token: &[u8; 32]) -> Option<[pqtlsn_sol_seat::soltx::Instruction; 2]> {
+        let payer = self.payer.address();
+        let d = self.chain.account(request).ok().flatten()?.data;
+        ix.release_and_open(payer, *request, self.seat, masked, token, &d)?;
+        let buffer: Address = d.get(rq::BUFFER..rq::BUFFER + 32)?.try_into().ok()?;
+        let records = self.chain.account(&buffer).ok().flatten().map(|a| a.data).unwrap_or_default();
+        let cap = records.get(rq::BUFFER_RECORDS..).and_then(|r| crate::finish::work_left(&d, r)).unwrap_or(u32::MAX);
+        let model = crate::open_budget_after_release(*d.get(rq::SUITE)?, usize::from(*d.get(rq::N_QUERIES)?));
+        let make = |b: u32| ix.release_and_open_budget(payer, *request, self.seat, masked, token, &d, b);
+        let picked = pqtlsn_sol_seat::opening::pick(model, cap, None, |b| match make(b) {
+            Some(both) => self.chain.simulate_units(&both, &[&self.payer]).unwrap_or_else(pqtlsn_sol_seat::opening::Sim::Refused),
+            None => pqtlsn_sol_seat::opening::Sim::Refused("no buffer".into()),
+        });
+        match picked {
+            Ok(p) => make(p.budget),
+            Err(e) => {
+                say(&self.log, "release_open_unsimulated", &[("request", base58(request)), ("error", e)]);
+                None
+            }
+        }
+    }
+}
+
 impl Releaser for TxReleaser {
     fn release(&self, request: &[u8; 32], masked: &[u8; 32], token: &[u8; 32]) -> MpcResult<()> {
         let ix = crate::Ix::new(self.chain.base_program(), self.mint, self.builder);
@@ -181,9 +209,7 @@ impl Releaser for TxReleaser {
         let fee = self.chain.priority_fee().max(RELEASE_PRIORITY_FEE);
         let first = self.sent_with_open.lock().map(|mut s| s.insert(*request)).unwrap_or(false);
         if first {
-            let pair =
-                self.chain.account(request).ok().flatten().and_then(|a| ix.release_and_open(payer, *request, self.seat, masked, token, &a.data));
-            if let Some(both) = pair {
+            if let Some(both) = self.pair(&ix, request, masked, token) {
                 match self.chain.send_priced("release+open", &both, &[&self.payer], fee) {
                     Ok(l) => {
                         say(&self.log, "release_posted", &[("request", base58(request)), ("tx", l.line()), ("signature", base58(&l.signature))]);

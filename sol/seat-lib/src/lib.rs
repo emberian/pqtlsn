@@ -15,6 +15,7 @@
 pub mod chain;
 pub mod commit;
 pub mod jorts;
+pub mod opening;
 pub mod receipt;
 pub mod release_key;
 #[cfg(unix)]

@@ -853,13 +853,38 @@ pub enum Program {
     GcmRecordK32G8,
     /// `recordProg 32 16`: at most 512 GHASH blocks.
     GcmRecordK32G16,
-    /// `recordProg 32 33`: at most 1,056 GHASH blocks, a TLS 1.3 record's most (`2^14 + 256`
-    /// bytes of ciphertext, 1,042 blocks).
+    /// `recordProg 32 33`: at most 1,056 GHASH blocks, past a TLS 1.3 record's most (`2^14 + 256`
+    /// bytes of ciphertext and tag, 1,041 blocks).
     GcmRecordK32G33,
+    /// The request record's AES-GCM tag with `K = 8`, `G = 1` (`tagProg 8 1`): inputs `H` (128 bits,
+    /// byte order: [`crate::aesgcm::aes_block`]'s output on the zero block), `E_K(J0)` (128, byte
+    /// order), then `K G` slots of 128 bits, byte order, holding the GHASH blocks
+    /// (`pqtlsn_crypto::gcm::ghash_blocks`) reversed, zero past them; output the tag
+    /// `GHASH_H(A, C) ⊕ E_K(J0)` (128 bits, byte order). It computes `H^1 .. H^K` itself. Theorem
+    /// `PqTlsn.Circuit.GcmCheck.gcm_tag_eval` (and `gcm_tag_is_sp800_38d`).
+    GcmTagK8G1,
+    /// `tagProg 8 2`: at most 16 GHASH blocks.
+    GcmTagK8G2,
+    /// `tagProg 8 4`: at most 32 GHASH blocks.
+    GcmTagK8G4,
+    /// `tagProg 8 8`: at most 64 GHASH blocks.
+    GcmTagK8G8,
+    /// `tagProg 32 1`: at most 32 GHASH blocks.
+    GcmTagK32G1,
+    /// `tagProg 32 2`: at most 64 GHASH blocks.
+    GcmTagK32G2,
+    /// `tagProg 32 4`: at most 128 GHASH blocks.
+    GcmTagK32G4,
+    /// `tagProg 32 8`: at most 256 GHASH blocks.
+    GcmTagK32G8,
+    /// `tagProg 32 16`: at most 512 GHASH blocks.
+    GcmTagK32G16,
+    /// `tagProg 32 33`: at most 1,056 GHASH blocks.
+    GcmTagK32G33,
 }
 
 impl Program {
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 63] = [
         Self::HandshakeN2K6,
         Self::HandshakeN3K6,
         Self::HandshakeN4K7,
@@ -913,6 +938,16 @@ impl Program {
         Self::GcmRecordK32G8,
         Self::GcmRecordK32G16,
         Self::GcmRecordK32G33,
+        Self::GcmTagK8G1,
+        Self::GcmTagK8G2,
+        Self::GcmTagK8G4,
+        Self::GcmTagK8G8,
+        Self::GcmTagK32G1,
+        Self::GcmTagK32G2,
+        Self::GcmTagK32G4,
+        Self::GcmTagK32G8,
+        Self::GcmTagK32G16,
+        Self::GcmTagK32G33,
     ];
 
     /// The response check's AES-128-GCM key stage with `H^1 .. H^k`, if one is emitted.
@@ -940,6 +975,25 @@ impl Program {
             (32, 8) => Some(Self::GcmRecordK32G8),
             (32, 16) => Some(Self::GcmRecordK32G16),
             (32, 33) => Some(Self::GcmRecordK32G33),
+            _ => None,
+        }
+    }
+
+    /// The request record's AES-GCM tag program for `k` powers and `g` groups, if one is emitted
+    /// (the classes of [`Program::GCM_RECORD_GROUPS`]).
+    #[must_use]
+    pub fn gcm_tag(k: usize, g: usize) -> Option<Self> {
+        match (k, g) {
+            (8, 1) => Some(Self::GcmTagK8G1),
+            (8, 2) => Some(Self::GcmTagK8G2),
+            (8, 4) => Some(Self::GcmTagK8G4),
+            (8, 8) => Some(Self::GcmTagK8G8),
+            (32, 1) => Some(Self::GcmTagK32G1),
+            (32, 2) => Some(Self::GcmTagK32G2),
+            (32, 4) => Some(Self::GcmTagK32G4),
+            (32, 8) => Some(Self::GcmTagK32G8),
+            (32, 16) => Some(Self::GcmTagK32G16),
+            (32, 33) => Some(Self::GcmTagK32G33),
             _ => None,
         }
     }
@@ -1052,6 +1106,16 @@ impl Program {
             Self::GcmRecordK32G8 => "gcm_record_k32_g8",
             Self::GcmRecordK32G16 => "gcm_record_k32_g16",
             Self::GcmRecordK32G33 => "gcm_record_k32_g33",
+            Self::GcmTagK8G1 => "gcm_tag_k8_g1",
+            Self::GcmTagK8G2 => "gcm_tag_k8_g2",
+            Self::GcmTagK8G4 => "gcm_tag_k8_g4",
+            Self::GcmTagK8G8 => "gcm_tag_k8_g8",
+            Self::GcmTagK32G1 => "gcm_tag_k32_g1",
+            Self::GcmTagK32G2 => "gcm_tag_k32_g2",
+            Self::GcmTagK32G4 => "gcm_tag_k32_g4",
+            Self::GcmTagK32G8 => "gcm_tag_k32_g8",
+            Self::GcmTagK32G16 => "gcm_tag_k32_g16",
+            Self::GcmTagK32G33 => "gcm_tag_k32_g33",
         }
     }
 
@@ -1111,6 +1175,16 @@ impl Program {
             Self::GcmRecordK32G8 => include_str!("../artifacts/gcm_record_k32_g8.prog"),
             Self::GcmRecordK32G16 => include_str!("../artifacts/gcm_record_k32_g16.prog"),
             Self::GcmRecordK32G33 => include_str!("../artifacts/gcm_record_k32_g33.prog"),
+            Self::GcmTagK8G1 => include_str!("../artifacts/gcm_tag_k8_g1.prog"),
+            Self::GcmTagK8G2 => include_str!("../artifacts/gcm_tag_k8_g2.prog"),
+            Self::GcmTagK8G4 => include_str!("../artifacts/gcm_tag_k8_g4.prog"),
+            Self::GcmTagK8G8 => include_str!("../artifacts/gcm_tag_k8_g8.prog"),
+            Self::GcmTagK32G1 => include_str!("../artifacts/gcm_tag_k32_g1.prog"),
+            Self::GcmTagK32G2 => include_str!("../artifacts/gcm_tag_k32_g2.prog"),
+            Self::GcmTagK32G4 => include_str!("../artifacts/gcm_tag_k32_g4.prog"),
+            Self::GcmTagK32G8 => include_str!("../artifacts/gcm_tag_k32_g8.prog"),
+            Self::GcmTagK32G16 => include_str!("../artifacts/gcm_tag_k32_g16.prog"),
+            Self::GcmTagK32G33 => include_str!("../artifacts/gcm_tag_k32_g33.prog"),
         }
     }
 

@@ -1,6 +1,6 @@
-//! ChaCha20 (RFC 8439): the block function, the keystream, and the bare permutation.
-//!
-//! The permutation is also the core of [`crate::rng::Prg`].
+//! ChaCha20 (RFC 8439): the block function and the bare permutation (the reference the circuits
+//! are checked against, and the AEAD's one-time key block), and the keystream ([`xor_keystream`],
+//! RustCrypto's `chacha20`).
 
 /// `"expand 32-byte k"`.
 pub const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
@@ -94,38 +94,17 @@ pub fn words_to_bytes(w: &[u32; 16]) -> [u8; 64] {
     out
 }
 
-/// XOR the keystream starting at block `counter` into `data`.
-///
-/// On x86, x86_64 and aarch64 this is RustCrypto's `chacha20` (four or eight blocks per step in
-/// vector registers); elsewhere the rounds above, one block at a time.
+/// XOR the keystream starting at block `counter` into `data`: RustCrypto's `chacha20`, four or
+/// eight blocks per step in vector registers where the CPU has them.
 ///
 /// # Panics
 ///
 /// If the keystream would run past block `2^32 - 1`, RFC 8439's limit for one nonce.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn xor_keystream(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     use ::chacha20::cipher::{KeyIvInit as _, StreamCipher as _, StreamCipherSeek as _};
     let mut c = ::chacha20::ChaCha20::new(key.into(), nonce.into());
     c.seek(u64::from(counter) * 64);
     c.apply_keystream(data);
-}
-
-/// XOR the keystream starting at block `counter` into `data`.
-///
-/// # Panics
-///
-/// If the keystream would run past block `2^32 - 1`, RFC 8439's limit for one nonce.
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-pub fn xor_keystream(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-    assert!(data.len().div_ceil(64) as u64 <= (1u64 << 32) - u64::from(counter), "ChaCha20 block counter overflow");
-    let mut st = init_state(key, counter, nonce);
-    for chunk in data.chunks_mut(64) {
-        let ks = words_to_bytes(&block_words(&st));
-        for (d, k) in chunk.iter_mut().zip(ks.iter()) {
-            *d ^= k;
-        }
-        st[12] = st[12].wrapping_add(1);
-    }
 }
 
 #[cfg(test)]

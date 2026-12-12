@@ -12,6 +12,7 @@ use crate::errors::Program;
 use crate::profile::{ClusterName, Profile, Res};
 use pqtlsn_mpc::error::RpcRefusal;
 use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainView, Cluster, RpcChain};
+use pqtlsn_sol_seat::opening;
 use pqtlsn_sol_seat::soltx::{self, Address, Instruction, Keypair, Signed, TxError, V1Config};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -358,6 +359,28 @@ impl Chain {
         })
     }
 
+    /// What `ixs` (`signers[0]` paying) cost, simulated at the profile's commitment under
+    /// [`soltx::CU_MAX`]: the units they used, [`opening::Sim::OutOfUnits`] when they would exceed
+    /// the most a transaction may ask (the runtime's `exceeded CUs meter`,
+    /// `ComputationalBudgetExceeded`), or the refusal in words. Nothing is sent. What an `Open`'s
+    /// budget is picked by (`crate::finish`, [`opening::pick`]).
+    pub fn simulate_units(&self, ixs: &[Instruction], signers: &[&Keypair]) -> Res<opening::Sim> {
+        self.check()?;
+        let blockhash = self.rpc.latest_blockhash().map_err(|e| e.to_string())?;
+        let (tx, _) = transaction(ixs, signers, &blockhash, 0, soltx::CU_MAX, || self.v1())?;
+        Ok(match self.rpc.simulate(&tx) {
+            Ok(units) => opening::Sim::Units(units),
+            Err(e) => {
+                let why = format!("{} {e:?}", explain(&e, ixs, &signers[0].address(), &self.programs));
+                if out_of_units(&why) {
+                    opening::Sim::OutOfUnits
+                } else {
+                    opening::Sim::Refused(why)
+                }
+            }
+        })
+    }
+
     /// The accounts at `addrs` as `ixs` (`signers[0]` paying) would leave them, simulated at the
     /// profile's commitment (`None` for one that would not exist); an error naming the cause if the
     /// simulation refuses them. Nothing is sent.
@@ -445,6 +468,13 @@ pub fn transaction(
         ));
     }
     Ok((soltx::v1_with(ixs, signers, blockhash, &V1Config::priced_for(limit, priority_fee)).map_err(|e| e.to_string())?, "v1"))
+}
+
+/// Whether a simulation's or a send's error, in words and its debug form, is the transaction
+/// running out of compute units.
+#[must_use]
+pub fn out_of_units(why: &str) -> bool {
+    why.contains("exceeded CUs meter") || why.contains("ComputationalBudgetExceeded")
 }
 
 /// A send's failure by its cause. `ixs` are the caller's instructions, the transaction's first

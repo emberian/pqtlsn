@@ -32,12 +32,12 @@ use crate::error::{cheat, Check, MpcError, Result};
 use crate::party::{Fault, Party};
 use pqtlsn_crypto::ct::{ct_eq, mask128};
 use pqtlsn_crypto::keccak::sha3_256_parts;
-use pqtlsn_crypto::keccak::Sponge;
 use pqtlsn_crypto::ot::base::{sender_respond, BaseOtReceiver};
 use pqtlsn_crypto::ot::ext::{self, CotReceiver, CotSender, CHECK_BITS, KAPPA};
 #[cfg(any(test, feature = "fault-injection"))]
 use pqtlsn_crypto::ot::ferret::SenderFault;
 use pqtlsn_crypto::ot::ferret::{self, FerretReceiver, FerretSender};
+use pqtlsn_crypto::parallel_hash::digest_u128s;
 use pqtlsn_crypto::rng::Prg;
 
 /// One party's shares of a vector of authenticated bits.
@@ -52,6 +52,9 @@ pub struct AuthBits {
     /// `keys[i * (n - 1) + slot(p)]`: this party's key for party `p`'s bit `i`.
     pub keys: Vec<u128>,
 }
+
+/// Customization of the digest of an opening's MACs ([`Party::open`]).
+pub(crate) const OPEN_DIGEST: &[u8] = b"pqtlsn/open/mac/v2";
 
 /// Shares, MACs and keys authenticate this party's session bits (and the pools of them: the
 /// preprocessed mask pool, the triples, a garbling's masks): wiped wherever they are dropped.
@@ -659,20 +662,16 @@ impl Party {
         Ok(())
     }
 
-    /// Send this party's shares of `vals` to every peer with a digest of the MACs.
+    /// Send this party's shares of `vals` to every peer with a digest of the MACs
+    /// ([`digest_u128s`] under [`OPEN_DIGEST`]: ParallelHash256, leaves on every core).
     pub(crate) fn open_send(&mut self, vals: &AuthBits) -> Result<()> {
         let mut packed = pack_bits(&vals.bits);
         if self.fault == Fault::OpenShare && !packed.is_empty() {
             packed[0] ^= 1;
         }
         for p in self.net.peers().collect::<Vec<_>>() {
-            let mut h = Sponge::new(136, 0x06);
-            for i in 0..vals.len() {
-                h.absorb(&vals.mac(i, p).to_le_bytes());
-            }
+            let d = digest_u128s(OPEN_DIGEST, vals.len(), |i| vals.mac(i, p));
             let mut msg = packed.clone();
-            let mut d = [0u8; 32];
-            h.squeeze(&mut d);
             msg.extend_from_slice(&d);
             self.net.send(p, msg)?;
         }
@@ -689,14 +688,11 @@ impl Party {
                 return Err(MpcError::Malformed("opening"));
             }
             let theirs = unpack_bits(&msg[..msg.len() - 32], len)?;
-            let mut h = Sponge::new(136, 0x06);
+            let delta = self.pre.delta;
+            let d = digest_u128s(OPEN_DIGEST, len, |i| vals.key(i, p) ^ (delta & mask128(theirs[i] == 1)));
             for i in 0..len {
-                let expect = vals.key(i, p) ^ (self.pre.delta & mask128(theirs[i] == 1));
-                h.absorb(&expect.to_le_bytes());
                 out[i] ^= theirs[i];
             }
-            let mut d = [0u8; 32];
-            h.squeeze(&mut d);
             if !ct_eq(&d, &msg[msg.len() - 32..]) {
                 return cheat(Check::Mac, p);
             }

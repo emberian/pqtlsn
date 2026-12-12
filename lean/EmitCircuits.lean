@@ -98,6 +98,9 @@ def programs : List (String × Prog × String) :=
   ([8, 32].map fun k => (s!"gcm_key_k{k}", PqTlsn.Circuit.GcmCheck.keyProg k, "PqTlsn.Circuit.GcmCheck.gcm_key_eval")) ++
   ([(8, 1), (8, 2), (8, 4), (8, 8), (32, 1), (32, 2), (32, 4), (32, 8), (32, 16), (32, 33)].map fun (k, g) =>
     (s!"gcm_record_k{k}_g{g}", PqTlsn.Circuit.GcmCheck.recordProg k g, "PqTlsn.Circuit.GcmCheck.gcm_record_eval")) ++
+  -- The request record's tag under TLS_AES_128_GCM_SHA256, by the capacity of its GHASH input.
+  ([(8, 1), (8, 2), (8, 4), (8, 8), (32, 1), (32, 2), (32, 4), (32, 8), (32, 16), (32, 33)].map fun (k, g) =>
+    (s!"gcm_tag_k{k}_g{g}", PqTlsn.Circuit.GcmCheck.tagProg k g, "PqTlsn.Circuit.GcmCheck.gcm_tag_eval")) ++
   -- The request record's tag, released only on a checked Poly1305 ladder, for two to five parties.
   ([2, 3, 4, 5].map fun n => (s!"req_tag_n{n}", PqTlsn.Circuit.RequestTag.reqProg n,
     "PqTlsn.Circuit.RequestTag.reqTag_eval")) ++

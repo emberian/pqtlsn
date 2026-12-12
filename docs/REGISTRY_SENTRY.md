@@ -207,10 +207,17 @@ What the sentry does:
   that wants to give crates.io a contact needs a request builder that takes its own User-Agent; that header
   then becomes part of every reading's template.
 - **One request per reading, batched.** `pqtlsn-sol sentry keep` sends one API request per reading, and reads
-  its list in batches: as many readings in one session as the largest response limit holds (`MAX_BUFFER`; 21 at the
-  3,028 bytes a version document took on 2026-12-12), one request a second on one connection. Its probe of the
-  registry (two requests in the clear, once per process) sets the check, the batch's size and its declared limits;
-  a reading pins the sentry's own server key. A response not read whole (a cut stream, an over-limit one) records
+  its list in batches, one request a second on one connection: as many readings in one session as the largest
+  response limit holds (`MAX_BUFFER`; 21 at the 3,028 bytes a version document took on 2026-12-12), and of those as
+  many as the seats it asks admit. A seat admits a session by the memory it books for it
+  (`pqtlsn_mpc::daemon::session_memory` of the batch's count, request length, check and declared limits), and the
+  keeper computes the same number (`pqtlsn_sol_client::cli::sentry::batch_size`) against the seat's budget: its
+  `serve.memory_budget_mb` for a seat the profile runs, else `--seat-memory-mib` (default 4,096, the stock seat's),
+  the least of the seats a batch lists. Of crates.io's version documents that is 12 at 4,096 MiB (a 13th would
+  book 4,122 MiB, which a stock seat refuses at its hello as never fitting) and 21 at 6 GiB (5,950 to 5,981 MiB). A
+  seat that refuses a batch as never fitting its budget (the seat's named refusal, not "busy") is asked batches
+  below that booking from then on. Its probe of the registry (two requests in the clear, once per process) sets the
+  check and the declared limits; a reading pins the sentry's own server key. A response not read whole (a cut stream, an over-limit one) records
   nothing, and that version is read again next round.
 - **Pacing.** One request a second inside a session, at least 1 s between one batch's end and the next one's start;
   `--every-s` is the time between the starts of two rounds over the list (default an hour).

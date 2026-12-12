@@ -4,6 +4,7 @@ import PqTlsn.Circuit.Aes
 import PqTlsn.Circuit.RespCheck
 import PqTlsn.Spec.Gcm
 import PqTlsn.Spec.Gf128Alg
+import PqTlsn.Spec.GcmFacts
 
 /-! # `PqTlsn.Circuit.GcmCheck` — the response check under `TLS_AES_128_GCM_SHA256`
 
@@ -30,6 +31,8 @@ namespace PqTlsn.Circuit.GcmCheck
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog
 
 set_option autoImplicit false
+-- The proofs step through `recordInput`'s chain of `if`s with `if_pos`/`if_neg`.
+set_option linter.deprecated false
 
 /-- Input wires `base .. base + m - 1`. -/
 def wires (base m : Nat) : List Lin := (List.range m).map fun j => Lin.wire (base + j)
@@ -281,40 +284,42 @@ def pwIn (j : Nat) : List Lin := wires (1504 + 128 * (j - 1)) 128
 /-- GHASH slot `j` (`1 ≤ j ≤ K G`), byte order: `c_j = X_(m + 1 - j)`. -/
 def slotIn (K j : Nat) : List Lin := wires (pubBase K + 242 + 128 * (j - 1)) 128
 
-/-- `acc ⊕ Σ_(r ≤ n) c_(K g + r) · H^r` for group `g`. -/
-def innerP (K g : Nat) : Nat → List Lin → PB (List Lin)
+/-- `acc ⊕ Σ_(r ≤ n) c_(K g + r) · H^r` for group `g`, power `j` the forms `pw j` (coefficients) and
+slot `j` the forms `slot j` (byte order). -/
+def innerP (K g : Nat) (pw slot : Nat → List Lin) : Nat → List Lin → PB (List Lin)
   | 0, acc => pure acc
   | r + 1, acc => do
-    let t ← callP "gf128_mul" mulC (coeffs (slotIn K (K * g + r + 1)) ++ pwIn (r + 1))
-    innerP K g r (xorL acc t)
+    let t ← callP "gf128_mul" mulC (coeffs (slot (K * g + r + 1)) ++ pw (r + 1))
+    innerP K g pw slot r (xorL acc t)
 
 def zero128 : List Lin := List.replicate 128 (Lin.const false)
 
 /-- Horner in `H^K` over groups `g - 1, .., 0`, from `acc`. -/
-def hornerP (K : Nat) : Nat → List Lin → PB (List Lin)
+def hornerP (K : Nat) (pw slot : Nat → List Lin) : Nat → List Lin → PB (List Lin)
   | 0, acc => pure acc
   | g + 1, acc => do
-    let m ← callP "gf128_mul" mulC (acc ++ pwIn K)
-    let inn ← innerP K g K zero128
-    hornerP K g (xorL m inn)
+    let m ← callP "gf128_mul" mulC (acc ++ pw K)
+    let inn ← innerP K g pw slot K zero128
+    hornerP K pw slot g (xorL m inn)
 
 /-- `Σ_(j ≤ K G) c_j H^j`. -/
-def ghashP (K : Nat) : Nat → PB (List Lin)
+def ghashP (K : Nat) (pw slot : Nat → List Lin) : Nat → PB (List Lin)
   | 0 => pure zero128
   | G + 1 => do
-    let top ← innerP K G K zero128
-    hornerP K G top
+    let top ← innerP K G pw slot K zero128
+    hornerP K pw slot G top
+
+/-- The RFC 8446 nonce as forms: `iv ⊕ (0^32 ‖ [seq]64)`. -/
+def nonceF (K : Nat) : List Lin := (List.range 96).map fun t => if t < 32 then (wires 1408 96).getD t (Lin.const false)
+    else ((wires 1408 96).getD t (Lin.const false)).add ((wires (pubBase K) 64).getD (t - 32) (Lin.const false))
 
 def recordP (K G : Nat) : PB (List Lin) := do
   let b := pubBase K
   let rk := wires 0 1408
-  let iv := wires 1408 96
-  let seq := wires b 64
-  let nonce := (List.range 96).map fun t => if t < 32 then iv.getD t (Lin.const false)
-    else (iv.getD t (Lin.const false)).add (seq.getD (t - 32) (Lin.const false))
+  let nonce := nonceF K
   let ej0 ← callP "aes128_cipher" cipherC (rk ++ nonce ++ constBits [0, 0, 0, 1])
   let ks ← callP "aes128_cipher" cipherC (rk ++ nonce ++ wires (b + 64) 32)
-  let s ← ghashP K G
+  let s ← ghashP K pwIn (slotIn K) G
   let t ← callP "gcm_tail" tailCircuit (s ++ ej0 ++ wires (b + 114) 128 ++ ks ++ slotIn K 2 ++ wires (b + 96) 18)
   let v ← callP "resp_gate" PqTlsn.Circuit.RespCheck.gateCircuit
     (t.getD 0 (Lin.const false) :: Lin.const true :: (t.drop 1).take 24)
@@ -326,6 +331,19 @@ def recordP (K G : Nat) : PB (List Lin) := do
 (64), `[ctr]32` (32), `sel` (16), `is3`, `is6`, the tag (128), the `K G` slots (128 each).
 Outputs: `pass`, `last` (8), `alert` (16), `key_update`. -/
 def recordProg (K G : Nat) : Prog := program (pubBase K + 242 + 128 * K * G) (recordP K G) id
+
+/-! ## `gcm_tag_k{K}_g{G}`: the request record's tag -/
+
+/-- The request side's tag (`crate::aesgcm::tag_stage`): from `H` and `E_K(J0)` (byte order, kept by
+the request stage) and the public GHASH input reversed in `K G` slots, `toBlock (GHASH_H) ⊕ E_K(J0)`. -/
+def tagP (K G : Nat) : PB (List Lin) := do
+  let ps ← powersP (coeffs (wires 0 128)) K
+  let s ← ghashP K (fun j => ps.getD (j - 1) []) (fun j => wires (256 + 128 * (j - 1)) 128) G
+  pure (xorL (coeffs s) (wires 128 128))
+
+/-- Inputs: `H` (128, byte order), `E_K(J0)` (128), then `K G` slots (128 each, byte order). Outputs:
+the tag (128 bits, byte order). -/
+def tagProg (K G : Nat) : Prog := program (256 + 128 * K * G) (tagP K G) id
 
 /-! ## The record's input layout -/
 
@@ -368,6 +386,8 @@ end PqTlsn.Circuit.GcmCheck
 namespace PqTlsn.Circuit.GcmCheck
 
 open PqTlsn.Circuit.XorAnd PqTlsn.Circuit.Prog PqTlsn.Spec.Gf128
+
+set_option linter.deprecated false
 
 /-! ## Calls -/
 
@@ -526,7 +546,7 @@ theorem cipherCall (key : List UInt8) (rk blk : List Lin) (I : List UInt8) :
         PqTlsn.Circuit.Aes.cipherInput]
       simp only [show ¬ rk.length + (i - 1408) < 128 * (10 + 1) by omega, ite_false,
         show rk.length + (i - 1408) < 128 * (10 + 2) by omega, dite_true]
-      simp [stateOf, hl, show (i - 1408) / 8 < 16 by omega, show (1408 + (i - 1408)) % 8 = (i - 1408) % 8 by omega]
+      simp [stateOf, hl, show (1408 + (i - 1408)) % 8 = (i - 1408) % 8 by omega]
 
 /-! ## Well-formedness -/
 
@@ -628,37 +648,42 @@ theorem allBelow_slot (K G j k : Nat) (hj1 : 1 ≤ j) (hj : j ≤ K * G) (hk : r
 theorem allBelow_pw (K G j k : Nat) (hj1 : 1 ≤ j) (hj : j ≤ K) (hk : recIn K G ≤ k) : AllBelow k (pwIn j) :=
   allBelow_wires _ _ _ (by unfold recIn pubBase at hk; omega)
 
-theorem pfresh_innerP (K G g : Nat) (hg : g < G) :
-    ∀ n, n ≤ K → ∀ (acc : List Lin) (k : Nat), recIn K G ≤ k → AllBelow k acc →
-      PFresh (innerP K g n acc) k fun m o => AllBelow m o
+/-- The forms of every power and slot read wires below `k0`. -/
+def GhashBelow (K G k0 : Nat) (pw slot : Nat → List Lin) : Prop :=
+  (∀ j, 1 ≤ j → j ≤ K → AllBelow k0 (pw j)) ∧ (∀ j, 1 ≤ j → j ≤ K * G → AllBelow k0 (slot j))
+
+theorem pfresh_innerP (K G g k0 : Nat) (pw slot : Nat → List Lin) (hb : GhashBelow K G k0 pw slot) (hg : g < G) :
+    ∀ n, n ≤ K → ∀ (acc : List Lin) (k : Nat), k0 ≤ k → AllBelow k acc →
+      PFresh (innerP K g pw slot n acc) k fun m o => AllBelow m o
   | 0, _, acc, k, _, ha => PFresh.pure _ fun _ hm => ha.mono hm
   | r + 1, hn, acc, k, hk, ha => by
     unfold innerP
     have hs : K * g + r + 1 ≤ K * G := by
       have := Nat.mul_le_mul_left K (show g + 1 ≤ G by omega); rw [Nat.mul_add, Nat.mul_one] at this; omega
-    refine PFresh.bind (pfresh_callP _ _ ((allBelow_coeffs (allBelow_slot K G _ k (by omega) hs hk)).append
-      (allBelow_pw K G _ k (by omega) hn hk))) fun t m hkm ht => ?_
-    exact pfresh_innerP K G g hg r (by omega) _ m (by omega) (allBelow_xorL (ha.mono hkm) ht)
+    refine PFresh.bind (pfresh_callP _ _ (((allBelow_coeffs (hb.2 _ (by omega) hs)).append
+      (hb.1 _ (by omega) hn)).mono hk)) fun t m hkm ht => ?_
+    exact pfresh_innerP K G g k0 pw slot hb hg r (by omega) _ m (by omega) (allBelow_xorL (ha.mono hkm) ht)
 
-theorem pfresh_hornerP (K G : Nat) (hK : 1 ≤ K) :
-    ∀ g, g ≤ G → ∀ (acc : List Lin) (k : Nat), recIn K G ≤ k → AllBelow k acc →
-      PFresh (hornerP K g acc) k fun m o => AllBelow m o
+theorem pfresh_hornerP (K G k0 : Nat) (pw slot : Nat → List Lin) (hb : GhashBelow K G k0 pw slot) (hK : 1 ≤ K) :
+    ∀ g, g ≤ G → ∀ (acc : List Lin) (k : Nat), k0 ≤ k → AllBelow k acc →
+      PFresh (hornerP K pw slot g acc) k fun m o => AllBelow m o
   | 0, _, acc, k, _, ha => PFresh.pure _ fun _ hm => ha.mono hm
   | g + 1, hg, acc, k, hk, ha => by
     unfold hornerP
-    refine PFresh.bind (pfresh_callP _ _ (ha.append (allBelow_pw K G K k hK (Nat.le_refl _) hk))) fun mm m hkm hmm => ?_
-    refine PFresh.bind (pfresh_innerP K G g (by omega) K (Nat.le_refl _) zero128 m (by omega) (allBelow_replicate _ _))
-      fun inn m' hmm' hinn => ?_
-    exact pfresh_hornerP K G hK g (by omega) _ m' (by omega) (allBelow_xorL (hmm.mono hmm') hinn)
+    refine PFresh.bind (pfresh_callP _ _ (ha.append ((hb.1 K hK (Nat.le_refl _)).mono hk))) fun mm m hkm hmm => ?_
+    refine PFresh.bind (pfresh_innerP K G g k0 pw slot hb (by omega) K (Nat.le_refl _) zero128 m (by omega)
+      (allBelow_replicate _ _)) fun inn m' hmm' hinn => ?_
+    exact pfresh_hornerP K G k0 pw slot hb hK g (by omega) _ m' (by omega) (allBelow_xorL (hmm.mono hmm') hinn)
 
-theorem pfresh_ghashP (K G k : Nat) (hK : 1 ≤ K) (hk : recIn K G ≤ k) : PFresh (ghashP K G) k fun m o => AllBelow m o := by
+theorem pfresh_ghashP (K G k0 k : Nat) (pw slot : Nat → List Lin) (hb : GhashBelow K G k0 pw slot) (hK : 1 ≤ K)
+    (hk : k0 ≤ k) : PFresh (ghashP K pw slot G) k fun m o => AllBelow m o := by
   cases G with
   | zero => exact PFresh.pure _ fun _ _ => allBelow_replicate _ _
   | succ G =>
     unfold ghashP
-    refine PFresh.bind (pfresh_innerP K (G + 1) G (by omega) K (Nat.le_refl _) zero128 k hk (allBelow_replicate _ _))
-      fun top m hkm htop => ?_
-    exact pfresh_hornerP K (G + 1) hK G (by omega) top m (by omega) htop
+    refine PFresh.bind (pfresh_innerP K (G + 1) G k0 pw slot hb (by omega) K (Nat.le_refl _) zero128 k hk
+      (allBelow_replicate _ _)) fun top m hkm htop => ?_
+    exact pfresh_hornerP K (G + 1) k0 pw slot hb hK G (by omega) top m (by omega) htop
 
 theorem allBelow_getD_cons_take_drop {k : Nat} {t : List Lin} (ht : AllBelow k t) (a b : Nat) :
     AllBelow k ((t.drop a).take b) := fun x hx => ht x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
@@ -666,10 +691,9 @@ theorem allBelow_getD_cons_take_drop {k : Nat} {t : List Lin} (ht : AllBelow k t
 theorem pfresh_recordP (K G : Nat) (hK : 2 ≤ K) (hG : 1 ≤ G) : PFresh (recordP K G) (recIn K G) fun n o => AllBelow n o := by
   have hN := Nat.le_refl (recIn K G)
   have hkg : 2 ≤ K * G := Nat.le_trans hK (Nat.le_mul_of_pos_right K hG)
-  have hnonce : AllBelow (recIn K G) ((List.range 96).map fun t => if t < 32 then (wires 1408 96).getD t (Lin.const false)
-      else ((wires 1408 96).getD t (Lin.const false)).add ((wires (pubBase K) 64).getD (t - 32) (Lin.const false))) := by
+  have hnonce : AllBelow (recIn K G) (nonceF K) := by
     intro x hx
-    simp only [List.mem_map, List.mem_range] at hx
+    simp only [nonceF, List.mem_map, List.mem_range] at hx
     obtain ⟨t, _, rfl⟩ := hx
     have hiv := allBelow_wires 1408 96 (recIn K G) (by unfold recIn pubBase; omega)
     have hseq := allBelow_wires (pubBase K) 64 (recIn K G) (by unfold recIn; omega)
@@ -681,7 +705,9 @@ theorem pfresh_recordP (K G : Nat) (hK : 2 ≤ K) (hG : 1 ≤ G) : PFresh (recor
   refine PFresh.bind (pfresh_callP _ _ ((hrk.append hnonce).append (allBelow_constBits _ _))) fun ej0 n₁ h₁ hej0 => ?_
   refine PFresh.bind (pfresh_callP _ _ (((hrk.append hnonce).append
     (allBelow_wires (pubBase K + 64) 32 _ (by unfold recIn; omega))).mono h₁)) fun ks n₂ h₂ hks => ?_
-  refine PFresh.bind (pfresh_ghashP K G n₂ (by omega) (by omega)) fun s n₃ h₃ hs => ?_
+  refine PFresh.bind (pfresh_ghashP K G (recIn K G) n₂ pwIn (slotIn K)
+    ⟨fun j hj1 hj => allBelow_pw K G j _ hj1 hj (Nat.le_refl _), fun j hj1 hj => allBelow_slot K G j _ hj1 hj (Nat.le_refl _)⟩
+    (by omega) (by omega)) fun s n₃ h₃ hs => ?_
   refine PFresh.bind (pfresh_callP _ _ (((((hs.append (hej0.mono (by omega))).append
     (allBelow_wires (pubBase K + 114) 128 _ (by have := h₁; have := h₂; have := h₃; unfold recIn at *; omega))).append (hks.mono h₃)).append
       (allBelow_slot K G 2 _ (by omega) hkg (by omega))).append
@@ -702,5 +728,710 @@ theorem pfresh_recordP (K G : Nat) (hK : 2 ≤ K) (hG : 1 ≤ G) : PFresh (recor
 
 theorem recordProg_wf (K G : Nat) (hK : 2 ≤ K) (hG : 1 ≤ G) : (recordProg K G).Wf = true :=
   PFresh.wf (pfresh_recordP K G hK hG) _
+
+/-! ## GHASH by powers -/
+
+theorem xorL_length (a b : List Lin) (ha : a.length = 128) (hb : b.length = 128) : (xorL a b).length = 128 := by
+  simp [xorL, ha, hb]
+
+theorem xorL_den {w : Nat → Bool} {a b : List Lin} {A B : Nat} (ha : a.length = 128) (hb : b.length = 128)
+    (hA : DenC w a A) (hB : DenC w b B) : DenC w (xorL a b) (A ^^^ B) := fun c hc => by
+  have e : (xorL a b).getD c (Lin.const false) = (a.getD c (Lin.const false)).add (b.getD c (Lin.const false)) := by
+    rw [xorL, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+      List.getElem?_zipWith, List.getElem?_eq_getElem (show c < a.length by omega),
+      List.getElem?_eq_getElem (show c < b.length by omega)]
+    rfl
+  rw [e, Lin.val_add, hA c hc, hB c hc, Nat.testBit_xor]
+
+theorem zero128_den (w : Nat → Bool) : DenC w zero128 0 := fun c hc => by
+  rw [zero128, List.getD_eq_getElem?_getD, List.getElem?_replicate, if_pos hc]; simp
+
+theorem coeffs_length (x : List Lin) : (coeffs x).length = 128 := by simp [coeffs]
+
+/-- What the GHASH part of a record program reads: slot `j` denotes `c j`, power `j` denotes `H^j`. -/
+def GhashIns (K G : Nat) (H : Nat) (c : Nat → Nat) (pw slot : Nat → List Lin) (w : Nat → Bool) : Prop :=
+  (∀ j, 1 ≤ j → j ≤ K * G → DenC w (coeffs (slot j)) (c j)) ∧
+    (∀ j, 1 ≤ j → j ≤ K → DenC w (pw j) (gpow H j))
+
+theorem innerP_sound (K G g H : Nat) (c : Nat → Nat) (pw slot : Nat → List Lin) (hH : H < 2 ^ 128)
+    (hc : ∀ j, c j < 2 ^ 128) (hg : g < G) :
+    ∀ n, n ≤ K → ∀ (acc : List Lin) (A : Nat), A < 2 ^ 128 → PSound (innerP K g pw slot n acc) fun w o =>
+      GhashIns K G H c pw slot w → acc.length = 128 → DenC w acc A → o.length = 128 ∧ DenC w o (innerV H K g c n A)
+  | 0, _, acc, A, _ => PSound.pure _ fun _ _ hl hd => ⟨hl, hd⟩
+  | r + 1, hn, acc, A, hA => by
+    unfold innerP
+    have hs : K * g + r + 1 ≤ K * G := by
+      have := Nat.mul_le_mul_left K (show g + 1 ≤ G by omega); rw [Nat.mul_add, Nat.mul_one] at this; omega
+    refine PSound.bind (mulCall _ _ (c (K * g + r + 1)) (gpow H (r + 1)) (hc _) (gpow_lt H _ hH)) fun t => ?_
+    refine (innerP_sound K G g H c pw slot hH hc hg r (by omega) (xorL acc t) (A ^^^ gmul (c (K * g + r + 1)) (gpow H (r + 1)))
+      (Nat.xor_lt_two_pow hA (gmul_lt _ _ (gpow_lt H _ hH)))).mono fun w o h ht hins hl hd => ?_
+    obtain ⟨htl, htd⟩ := ht (coeffs_length _) (hins.1 _ (by omega) hs) (hins.2 _ (by omega) hn)
+    exact h hins (xorL_length _ _ hl htl) (xorL_den hl htl hd htd)
+
+theorem innerV_lt (H K g : Nat) (c : Nat → Nat) (hH : H < 2 ^ 128) :
+    ∀ n A, A < 2 ^ 128 → innerV H K g c n A < 2 ^ 128
+  | 0, _, hA => hA
+  | n + 1, _, hA => innerV_lt H K g c hH n _ (Nat.xor_lt_two_pow hA (gmul_lt _ _ (gpow_lt H _ hH)))
+
+theorem hornerP_sound (K G H : Nat) (c : Nat → Nat) (pw slot : Nat → List Lin) (hH : H < 2 ^ 128)
+    (hc : ∀ j, c j < 2 ^ 128) :
+    ∀ g, g ≤ G → ∀ (acc : List Lin) (A : Nat), A < 2 ^ 128 → PSound (hornerP K pw slot g acc) fun w o =>
+      GhashIns K G H c pw slot w → 1 ≤ K → acc.length = 128 → DenC w acc A → o.length = 128 ∧ DenC w o (hornerV H K c g A)
+  | 0, _, acc, A, _ => PSound.pure _ fun _ _ _ hl hd => ⟨hl, hd⟩
+  | g + 1, hg, acc, A, hA => by
+    unfold hornerP
+    refine PSound.bind (mulCall acc (pw K) A (gpow H K) hA (gpow_lt H K hH)) fun m => ?_
+    refine PSound.bind (innerP_sound K G g H c pw slot hH hc (by omega) K (Nat.le_refl _) zero128 0 (by decide)) fun inn => ?_
+    refine (hornerP_sound K G H c pw slot hH hc g (by omega) (xorL m inn) (gmul A (gpow H K) ^^^ innerV H K g c K 0)
+      (Nat.xor_lt_two_pow (gmul_lt _ _ (gpow_lt H K hH)) (innerV_lt H K g c hH K 0 (by decide)))).mono
+      fun w o h hinn hm hins hK hl hd => ?_
+    obtain ⟨hml, hmd⟩ := hm hl hd (hins.2 K hK (Nat.le_refl _))
+    obtain ⟨hil, hid⟩ := hinn hins (by simp [zero128]) (zero128_den w)
+    exact h hins hK (xorL_length _ _ hml hil) (xorL_den hml hil hmd hid)
+
+theorem ghashP_sound (K G H : Nat) (c : Nat → Nat) (pw slot : Nat → List Lin) (hH : H < 2 ^ 128)
+    (hc : ∀ j, c j < 2 ^ 128) (hK : 1 ≤ K) :
+    PSound (ghashP K pw slot G) fun w o => GhashIns K G H c pw slot w → o.length = 128 ∧ DenC w o (ghashV H K c G) := by
+  cases G with
+  | zero => exact PSound.pure _ fun w _ => ⟨by simp [zero128], zero128_den w⟩
+  | succ G =>
+    unfold ghashP
+    refine PSound.bind (innerP_sound K (G + 1) G H c pw slot hH hc (by omega) K (Nat.le_refl _) zero128 0 (by decide)) fun top => ?_
+    refine (hornerP_sound K (G + 1) H c pw slot hH hc G (by omega) top _ (innerV_lt H K G c hH K 0 (by decide))).mono
+      fun w o h htop hins => ?_
+    obtain ⟨htl, htd⟩ := htop hins (by simp [zero128]) (zero128_den w)
+    exact h hins hK htl htd
+
+/-! ## What `gcm_key_k{K}` computes -/
+
+theorem flatten_getD (ps : List (List Lin)) (hps : ∀ j, j < ps.length → (ps.getD j []).length = 128) :
+    ∀ j c, j < ps.length → c < 128 → ps.flatten.getD (128 * j + c) (Lin.const false) = (ps.getD j []).getD c (Lin.const false) := by
+  induction ps with
+  | nil => intro j c hj; simp at hj
+  | cons p ps ih =>
+    intro j c hj hc
+    have hp : p.length = 128 := by simpa using hps 0 (by simp)
+    rw [List.flatten_cons]
+    cases j with
+    | zero => simp only [Nat.mul_zero, Nat.zero_add, List.getD_cons_zero]; exact getD_app_left _ _ _ _ (by omega)
+    | succ j =>
+      rw [show 128 * (j + 1) + c = p.length + (128 * j + c) by rw [hp]; omega, getD_app_right,
+        ih (fun j' hj' => by simpa using hps (j' + 1) (by simp; omega)) j c (by simp at hj; omega) hc]
+      simp
+
+theorem coeffs_den {w : Nat → Bool} {x : List Lin} {bs : List UInt8} (h : DenBits w x bs 128) :
+    DenC w (coeffs x) (ofBlock bs) := fun c hc => by
+  simp only [coeffs, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hc, Option.map_some,
+    Option.getD_some]
+  rw [← List.getD_eq_getElem?_getD, h _ (by omega), byteBit, PqTlsn.Spec.Gcm.ofBlock_testBit _ _ hc,
+    show (8 * (c / 8) + 7 - c % 8) / 8 = c / 8 by omega, show (8 * (c / 8) + 7 - c % 8) % 8 = 7 - c % 8 by omega]
+
+theorem keyP_sound (K : Nat) (key : List UInt8) :
+    PSound (keyP K) fun w out => (∀ t, t < 128 → w t = keyInput key t) →
+      (∀ t, t < 1408 → (out.getD t (Lin.const false)).val w = rkBit key t) ∧
+      ∀ j c, j < K → c < 128 → (out.getD (1408 + 128 * j + c) (Lin.const false)).val w =
+        (gpow (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) (j + 1)).testBit c := by
+  have hH := PqTlsn.Spec.Gcm.ofBlock_lt (PqTlsn.Spec.Gcm.hashKey key)
+  unfold keyP
+  refine PSound.bind (expandCall key) fun rk => ?_
+  refine PSound.bind (cipherCall key rk (List.replicate 128 (Lin.const false)) (List.replicate 16 0)) fun hb => ?_
+  refine PSound.bind (powersP_sound (coeffs hb) _ hH (coeffs_length _) K) fun ps => PSound.pure _ ?_
+  intro w hps hhb hrk hin
+  obtain ⟨hrl, hrv⟩ := hrk hin
+  obtain ⟨hbl, hbv⟩ := hhb hrl hrv (fun i hi => by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_replicate, if_pos hi, byteBit, List.getD_eq_getElem?_getD,
+      List.getElem?_replicate, if_pos (by omega)]
+    simp)
+  obtain ⟨hpl, hpv⟩ := hps (coeffs_den hbv)
+  have hlens : ∀ j, j < ps.length → (ps.getD j []).length = 128 := fun j hj => (hpv j (by omega)).1
+  refine ⟨fun t ht => by rw [getD_app_left _ _ _ _ (by omega), hrv t ht], fun j c hj hc => ?_⟩
+  rw [show 1408 + 128 * j + c = rk.length + (128 * j + c) by omega, getD_app_right,
+    flatten_getD ps hlens j c (by omega) hc]
+  exact (hpv j hj).2 c hc
+
+/-- **The emitted `gcm_key_k{K}` program.** Evaluating `keyProg K` on the bits of a key,
+outputs `t < 1408` are the AES-128 round keys of `key` (FIPS 197 `KeyExpansion`, in the order
+`aes128_cipher` reads them) and output `1408 + 128 j + c` (`j < K`, `c < 128`) is the coefficient of
+`x^c` of `H^(j+1)`, where `H = CIPH_K(0^128)` (SP 800-38D §7.1 step 1) as a `GF(2^128)` element. -/
+theorem gcm_key_eval (K : Nat) (key : List UInt8) :
+    (∀ t, t < 1408 → ((keyProg K).outputs.getD t (Lin.const false)).val ((keyProg K).eval (keyInput key)) = rkBit key t) ∧
+    ∀ j c, j < K → c < 128 →
+      ((keyProg K).outputs.getD (1408 + 128 * j + c) (Lin.const false)).val ((keyProg K).eval (keyInput key)) =
+        (gpow (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) (j + 1)).testBit c := by
+  have hin : ∀ t, t < 128 → (keyProg K).eval (keyInput key) t = keyInput key t :=
+    fun t ht => (keyProg K).eval_input (keyProg_wf K) _ t ht
+  exact (keyP_sound K key).program 128 id _ ((keyProg K).eval_sat (keyProg_wf K) _) hin
+
+/-! ## Reading `recordInput` -/
+
+section RecordInput
+variable (K G : Nat) (key iv : List UInt8) (seq : Nat) (hdr ct tg : List UInt8)
+
+theorem ri_rk (t : Nat) (ht : t < 1408) : recordInput K G key iv seq hdr ct tg t = rkBit key t := by
+  unfold recordInput; simp only [ht, ite_true]
+
+theorem ri_iv (t : Nat) (ht : t < 96) : recordInput K G key iv seq hdr ct tg (1408 + t) = byteBit iv t := by
+  unfold recordInput
+  rw [if_neg (by omega), if_pos (by omega), Nat.add_sub_cancel_left]
+
+theorem ri_pw (j c : Nat) (hj : j < K) (hc : c < 128) : recordInput K G key iv seq hdr ct tg (1504 + 128 * j + c) =
+    (gpow (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) (j + 1)).testBit c := by
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_pos (by have := Nat.mul_le_mul_left 128 (show j + 1 ≤ K by omega); omega),
+    show (1504 + 128 * j + c - 1504) / 128 = j by omega, show (1504 + 128 * j + c - 1504) % 128 = c by omega]
+
+theorem ri_seq (i : Nat) (hi : i < 64) : recordInput K G key iv seq hdr ct tg (pubBase K + i) =
+    byteBit (PqTlsn.Spec.Kdf.be64 seq) i := by
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_pos (by omega), Nat.add_sub_cancel_left]
+
+theorem ri_ctr (i : Nat) (hi : i < 32) : recordInput K G key iv seq hdr ct tg (pubBase K + 64 + i) =
+    byteBit (PqTlsn.Spec.Gcm.be32 (2 + (ct.length - 1) / 16)) i := by
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_pos (by omega),
+    show 1504 + 128 * K + 64 + i - (1504 + 128 * K) - 64 = i by omega]
+
+theorem ri_sel (o : Nat) (ho : o < 16) : recordInput K G key iv seq hdr ct tg (pubBase K + 96 + o) =
+    decide (o = (ct.length - 1) % 16) := by
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_pos (by omega),
+    show 1504 + 128 * K + 96 + o - (1504 + 128 * K) - 96 = o by omega]
+
+theorem ri_is3 : recordInput K G key iv seq hdr ct tg (pubBase K + 112) = decide (ct.length = 3) := by
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
+    if_pos rfl]
+
+theorem ri_is6 : recordInput K G key iv seq hdr ct tg (pubBase K + 113) = decide (ct.length = 6) := by
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
+    if_neg (by omega), if_pos rfl]
+
+theorem ri_tag (i : Nat) (hi : i < 128) : recordInput K G key iv seq hdr ct tg (pubBase K + 114 + i) = byteBit tg i := by
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
+    if_neg (by omega), if_neg (by omega), if_pos (by omega), show 1504 + 128 * K + 114 + i - (1504 + 128 * K) - 114 = i by omega]
+
+theorem ri_slot (j i : Nat) (hj : j < K * G) (hi : i < 128) :
+    recordInput K G key iv seq hdr ct tg (pubBase K + 242 + 128 * j + i) =
+      byteBit ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).reverse.getD j []) i := by
+  have h1 : 128 * j + i < 128 * K * G := by
+    rw [Nat.mul_assoc]; have := Nat.mul_le_mul_left 128 (show j + 1 ≤ K * G by omega); omega
+  unfold recordInput pubBase
+  rw [if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega), if_neg (by omega),
+    if_neg (by omega), if_neg (by omega), if_neg (by omega), if_pos (by omega),
+    show (1504 + 128 * K + 242 + 128 * j + i - (1504 + 128 * K) - 242) / 128 = j by omega,
+    show (1504 + 128 * K + 242 + 128 * j + i - (1504 + 128 * K) - 242) % 128 = i by omega]
+
+end RecordInput
+
+/-! ## The counter blocks -/
+
+theorem byteBit_xor_getD (a b : List UInt8) (j i : Nat) :
+    ((a.getD j 0) ^^^ (b.getD j 0)).toBitVec.getLsbD i = ((a.getD j 0).toBitVec.getLsbD i ^^ (b.getD j 0).toBitVec.getLsbD i) := by
+  rw [UInt8.toBitVec_xor, BitVec.getLsbD_xor]
+
+/-- Bit `t` of `counterBlock (recordNonce iv seq) c`. -/
+theorem counter_bit (iv : List UInt8) (hiv : iv.length = 12) (seq c t : Nat) (ht : t < 128) :
+    byteBit (PqTlsn.Spec.Gcm.counterBlock (PqTlsn.Spec.Gcm.recordNonce iv seq) c) t =
+      if t < 96 then (if t < 32 then byteBit iv t else (byteBit iv t ^^ byteBit (PqTlsn.Spec.Kdf.be64 seq) (t - 32)))
+      else byteBit (PqTlsn.Spec.Gcm.be32 (c % 2 ^ 32)) (t - 96) := by
+  unfold byteBit
+  rw [PqTlsn.Spec.Gcm.counterBlock_getD _ (PqTlsn.Spec.Gcm.recordNonce_length iv hiv seq) c (t / 8) (by omega)]
+  by_cases h96 : t < 96
+  · rw [if_pos (by omega), if_pos h96, PqTlsn.Spec.Gcm.recordNonce_getD iv hiv seq (t / 8) (by omega)]
+    by_cases h32 : t < 32
+    · rw [if_pos (by omega), if_pos h32]
+    · rw [if_neg (by omega), if_neg h32, UInt8.toBitVec_xor, BitVec.getLsbD_xor,
+        show t / 8 - 4 = (t - 32) / 8 by omega, show t % 8 = (t - 32) % 8 by omega]
+  · rw [if_neg (by omega), if_neg h96, show t / 8 - 12 = (t - 96) / 8 by omega, show t % 8 = (t - 96) % 8 by omega]
+
+/-- What a record program's input wires hold: those of `recordInput`. -/
+def RecIns (K G : Nat) (key iv : List UInt8) (seq : Nat) (hdr ct tg : List UInt8) (w : Nat → Bool) : Prop :=
+  ∀ t, t < recIn K G → w t = recordInput K G key iv seq hdr ct tg t
+
+theorem nonce_den (K G : Nat) (key iv : List UInt8) (hiv : iv.length = 12) (seq : Nat) (hdr ct tg : List UInt8)
+    (w : Nat → Bool) (hw : RecIns K G key iv seq hdr ct tg w) (ctr : List Lin) (c : Nat)
+    (hc : ∀ i, i < 32 → (ctr.getD i (Lin.const false)).val w = byteBit (PqTlsn.Spec.Gcm.be32 (c % 2 ^ 32)) i) :
+    DenBits w (nonceF K ++ ctr) (PqTlsn.Spec.Gcm.counterBlock (PqTlsn.Spec.Gcm.recordNonce iv seq) c) 128 := by
+  intro t ht
+  rw [counter_bit iv hiv seq c t ht]
+  have hlen : (nonceF K).length = 96 := by simp [nonceF]
+  by_cases h96 : t < 96
+  · rw [if_pos h96, getD_app_left _ _ _ _ (by omega)]
+    simp only [nonceF, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range h96, Option.map_some,
+      Option.getD_some]
+    rw [← List.getD_eq_getElem?_getD, wires_getD _ _ _ h96]
+    by_cases h32 : t < 32
+    · rw [if_pos h32, if_pos h32, Lin.val_wire, hw _ (by unfold recIn pubBase; omega), ri_iv _ _ _ _ _ _ _ _ _ h96]
+    · rw [if_neg h32, if_neg h32, Lin.val_add, Lin.val_wire, ← List.getD_eq_getElem?_getD,
+        wires_getD _ _ _ (by omega), Lin.val_wire, hw _ (by unfold recIn pubBase; omega), hw _ (by unfold recIn pubBase; omega),
+        ri_iv _ _ _ _ _ _ _ _ _ h96, ri_seq _ _ _ _ _ _ _ _ _ (by omega)]
+  · rw [if_neg h96, show t = (nonceF K).length + (t - 96) by omega, getD_app_right, hc _ (by omega), hlen,
+      Nat.add_sub_cancel_left]
+
+/-! ## Byte facts for the record -/
+
+theorem constBits_ctr1 (w : Nat → Bool) : ∀ i, i < 32 →
+    ((constBits [0, 0, 0, 1]).getD i (Lin.const false)).val w = byteBit (PqTlsn.Spec.Gcm.be32 (1 % 2 ^ 32)) i := by
+  have h : ∀ i, i < 32 → ((constBits [0, 0, 0, 1]).getD i (Lin.const false)) =
+      Lin.const (byteBit (PqTlsn.Spec.Gcm.be32 (1 % 2 ^ 32)) i) := by decide
+  intro i hi
+  rw [h i hi, Lin.val_const]
+
+theorem uint8_eq_of_bits {a b : UInt8} (h : ∀ i, i < 8 → a.toBitVec.getLsbD i = b.toBitVec.getLsbD i) : a = b := by
+  apply UInt8.toBitVec_inj.mp
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  exact h i hi
+
+/-- Two 16-byte strings are equal exactly when their 128 bits are. -/
+theorem all_byteBit_eq (a b : List UInt8) (ha : a.length = 16) (hb : b.length = 16) :
+    ((List.range 128).all fun i => byteBit a i == byteBit b i) = decide (a = b) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [List.all_eq_true, List.mem_range, beq_iff_eq, decide_eq_true_eq]
+  constructor
+  · intro h
+    apply List.ext_getElem (by rw [ha, hb]) fun j hja hjb => ?_
+    have e := uint8_eq_of_bits (a := a.getD j 0) (b := b.getD j 0) fun i hi => by
+      have := h (8 * j + i) (by omega)
+      simpa [byteBit, show (8 * j + i) / 8 = j by omega, show (8 * j + i) % 8 = i by omega] using this
+    simpa [List.getD_eq_getElem?_getD, hja, hjb] using e
+  · rintro rfl i _; rfl
+
+theorem ofBlock_nil : ofBlock [] = 0 := by
+  apply Nat.eq_of_testBit_eq
+  intro c
+  by_cases hc : c < 128
+  · rw [PqTlsn.Spec.Gcm.ofBlock_testBit _ _ hc]; simp
+  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (PqTlsn.Spec.Gcm.ofBlock_lt _) (Nat.pow_le_pow_right (by decide) (by omega)))]
+    simp
+
+/-- The GHASH coefficients the record program reads: slot `j` of the reversed GHASH input. -/
+def slotC (hdr ct : List UInt8) (j : Nat) : Nat := ofBlock ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).reverse.getD (j - 1) [])
+
+theorem slotC_eq (hdr ct : List UInt8) :
+    slotC hdr ct = fun j => ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).map ofBlock).reverse.getD (j - 1) 0 := by
+  funext j
+  rw [slotC, ← List.map_reverse, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases (PqTlsn.Spec.Gcm.ghashBlocks hdr ct).reverse[j - 1]? with
+  | none => simp only [Option.getD_none, Option.map_none]; exact ofBlock_nil
+  | some b => simp only [Option.getD_some, Option.map_some]
+
+/-- With a one-hot `sel` at `o`, `selXor` is the selected term. -/
+theorem selXor_onehot (x : Nat → Bool) (b o : Nat) (hsel : ∀ q, q < 16 → x (640 + q) = decide (q = o)) :
+    ∀ n, n ≤ 16 → selXor x b n = (decide (o < n) && tailPt x (8 * o + b))
+  | 0, _ => by simp [selXor]
+  | n + 1, hn => by
+    rw [selXor, selXor_onehot x b o hsel n (by omega), hsel n (by omega)]
+    by_cases h : n = o
+    · subst h; simp
+    · by_cases h' : o < n
+      · simp [h, h', show o < n + 1 by omega]
+      · simp [h, h', show ¬ o < n + 1 by omega]
+
+theorem byteBit_xor (a b : List UInt8) (i : Nat) :
+    (byteBit a i ^^ byteBit b i) = ((a.getD (i / 8) 0 ^^^ b.getD (i / 8) 0)).toBitVec.getLsbD (i % 8) := by
+  rw [byteBit, byteBit, UInt8.toBitVec_xor, BitVec.getLsbD_xor]
+
+/-! ## What `gcm_record_k{K}_g{G}` computes -/
+
+/-- The verdict's `pass`: the received tag is SP 800-38D's tag of the record under the RFC 8446 nonce. -/
+def recPass (key iv : List UInt8) (seq : Nat) (hdr ct tg : List UInt8) : Bool :=
+  decide (PqTlsn.Spec.Gcm.tag key (PqTlsn.Spec.Gcm.recordNonce iv seq) hdr ct = tg)
+
+/-- The decrypted inner plaintext (SP 800-38D Algorithm 5 step 3). -/
+def recPt (key iv : List UInt8) (seq : Nat) (ct : List UInt8) : List UInt8 :=
+  PqTlsn.Spec.Gcm.decrypt key (PqTlsn.Spec.Gcm.recordNonce iv seq) ct
+
+/-- An alert's two bytes as a 16-bit value, for a 3-byte inner plaintext; 0 otherwise. -/
+def recAlert (pt : List UInt8) (l : Nat) : Nat :=
+  if l = 3 then (pt.getD 0 0).toNat ||| (pt.getD 1 0).toNat <<< 8 else 0
+
+/-- `in.getD (n + i)` of `a ++ rest` with `a` of length `n`. -/
+theorem getD_skip {a rest : List Lin} {n : Nat} (ha : a.length = n) (i : Nat) :
+    (a ++ rest).getD (n + i) (Lin.const false) = rest.getD i (Lin.const false) := by
+  rw [← ha, getD_app_right]
+
+/-- A byte of the decrypted last block: keystream of counter `2 + q` XOR ciphertext, `q` the last
+block's index. -/
+theorem pt_block_byte (key N ct : List UInt8) (j : Nat) (hj : j < 16)
+    (hjl : 16 * ((ct.length - 1) / 16) + j < ct.length) :
+    ((PqTlsn.Spec.Gcm.ciph key (PqTlsn.Spec.Gcm.counterBlock N (2 + (ct.length - 1) / 16))).getD j 0 ^^^
+      ct.getD (16 * ((ct.length - 1) / 16) + j) 0) =
+      (PqTlsn.Spec.Gcm.decrypt key N ct).getD (16 * ((ct.length - 1) / 16) + j) 0 := by
+  rw [PqTlsn.Spec.Gcm.decrypt, PqTlsn.Spec.Gcm.gctr_getD _ _ _ _ _ hjl,
+    show (16 * ((ct.length - 1) / 16) + j) / 16 = (ct.length - 1) / 16 by omega,
+    show (16 * ((ct.length - 1) / 16) + j) % 16 = j by omega, UInt8.xor_comm]
+
+theorem alert_bit (a b : UInt8) (i : Nat) (hi : i < 16) :
+    (a.toNat ||| b.toNat <<< 8).testBit i = (if i < 8 then a.toBitVec.getLsbD i else b.toBitVec.getLsbD (i - 8)) := by
+  rw [Nat.testBit_or, Nat.testBit_shiftLeft]
+  by_cases h : i < 8
+  · simp [h, show ¬ 8 ≤ i by omega]; rfl
+  · have ha : a.toNat.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le a.toNat_lt (Nat.pow_le_pow_right (by decide) (by omega)))
+    simp [h, ha, show 8 ≤ i by omega]; rfl
+
+theorem alert_lt (a b : UInt8) : a.toNat ||| b.toNat <<< 8 < 2 ^ 16 :=
+  Nat.or_lt_two_pow (Nat.lt_of_lt_of_le a.toNat_lt (by decide)) (shiftLeft_lt_two_pow _ 8 8 b.toNat_lt)
+
+theorem recordP_sound (K G : Nat) (hK : 2 ≤ K) (key iv : List UInt8) (hiv : iv.length = 12) (seq : Nat)
+    (hdr ct tg : List UInt8) (hh : hdr.length = 5) (hl : 0 < ct.length) (hl2 : ct.length < 2 ^ 20)
+    (hcap : 2 + (ct.length + 15) / 16 ≤ K * G) (htg : tg.length = 16) :
+    PSound (recordP K G) fun w out => RecIns K G key iv seq hdr ct tg w →
+      (out.getD 0 (Lin.const false)).val w = recPass key iv seq hdr ct tg ∧
+      (∀ b, b < 8 → (out.getD (1 + b) (Lin.const false)).val w =
+        (if recPass key iv seq hdr ct tg then ((recPt key iv seq ct).getD (ct.length - 1) 0).toNat else 0).testBit b) ∧
+      (∀ i, i < 16 → (out.getD (9 + i) (Lin.const false)).val w =
+        (if recPass key iv seq hdr ct tg then recAlert (recPt key iv seq ct) ct.length else 0).testBit i) ∧
+      (out.getD 25 (Lin.const false)).val w = (recPass key iv seq hdr ct tg && (decide (ct.length = 6) &&
+        PqTlsn.Circuit.RespCheck.keyUpdateInner ((recPt key iv seq ct).getD 0 0).toNat ((recPt key iv seq ct).getD 1 0).toNat
+          ((recPt key iv seq ct).getD 2 0).toNat ((recPt key iv seq ct).getD 3 0).toNat
+          ((recPt key iv seq ct).getD 4 0).toNat ((recPt key iv seq ct).getD 5 0).toNat)) := by
+  have hH := PqTlsn.Spec.Gcm.ofBlock_lt (PqTlsn.Spec.Gcm.hashKey key)
+  have hm := PqTlsn.Spec.Gcm.ghashBlocks_length hdr ct hh
+  unfold recordP
+  simp only [List.append_assoc]
+  refine PSound.bind (cipherCall key (wires 0 1408) (nonceF K ++ constBits [0, 0, 0, 1])
+    (PqTlsn.Spec.Gcm.counterBlock (PqTlsn.Spec.Gcm.recordNonce iv seq) 1)) fun ej0 => ?_
+  refine PSound.bind (cipherCall key (wires 0 1408) (nonceF K ++ wires (pubBase K + 64) 32)
+    (PqTlsn.Spec.Gcm.counterBlock (PqTlsn.Spec.Gcm.recordNonce iv seq) (2 + (ct.length - 1) / 16))) fun ks => ?_
+  refine PSound.bind (ghashP_sound K G (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) (slotC hdr ct) pwIn (slotIn K) hH
+    (fun j => PqTlsn.Spec.Gcm.ofBlock_lt _) (by omega)) fun s => ?_
+  refine PSound.bind (callP_spec _ _ _) fun t => ?_
+  refine PSound.bind (callP_spec _ _ _) fun v => ?_
+  refine PSound.bind (callP_spec _ _ _) fun ku => PSound.pure _ ?_
+  intro w hku hv ht hs hks hej0 hw
+  -- The inputs.
+  have hrk : ∀ t, t < 1408 → ((wires 0 1408).getD t (Lin.const false)).val w = rkBit key t := fun t ht => by
+    rw [wires_getD _ _ _ ht, Lin.val_wire, Nat.zero_add, hw t (by unfold recIn pubBase; omega), ri_rk _ _ _ _ _ _ _ _ _ ht]
+  have hctr : (2 + (ct.length - 1) / 16) % 2 ^ 32 = 2 + (ct.length - 1) / 16 := Nat.mod_eq_of_lt (by omega)
+  obtain ⟨hel, hed⟩ := hej0 (by simp) hrk (nonce_den K G key iv hiv seq hdr ct tg w hw _ 1 (constBits_ctr1 w))
+  obtain ⟨hkl, hkd⟩ := hks (by simp) hrk (nonce_den K G key iv hiv seq hdr ct tg w hw _ _ fun i hi => by
+    rw [wires_getD _ _ _ hi, Lin.val_wire, hw _ (by unfold recIn pubBase; omega), hctr, ri_ctr _ _ _ _ _ _ _ _ _ hi])
+  have hslot : ∀ j, 1 ≤ j → j ≤ K * G → DenBits w (slotIn K j) ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).reverse.getD (j - 1) []) 128 :=
+    fun j hj1 hj i hi => by
+      have h1 : 128 * (j - 1) + i < 128 * K * G := by
+        rw [Nat.mul_assoc]; have := Nat.mul_le_mul_left 128 hj; rw [Nat.mul_sub, Nat.mul_one] at *; omega
+      rw [slotIn, wires_getD _ _ _ hi, Lin.val_wire, hw _ (by unfold recIn; omega),
+        ri_slot _ _ _ _ _ _ _ _ (j - 1) i (by omega) hi]
+  have hins : GhashIns K G (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) (slotC hdr ct) pwIn (slotIn K) w :=
+    ⟨fun j hj1 hj => coeffs_den (hslot j hj1 hj), fun j hj1 hj c hc => by
+      rw [pwIn, wires_getD _ _ _ hc, Lin.val_wire, hw _ (by unfold recIn pubBase; omega),
+        show 1504 + 128 * (j - 1) + c = 1504 + 128 * (j - 1) + c from rfl, ri_pw _ _ _ _ _ _ _ _ (j - 1) c (by omega) hc,
+        show j - 1 + 1 = j by omega]⟩
+  obtain ⟨hsl, hsd⟩ := hs hins
+  have hS : ghashV (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) K (slotC hdr ct) G =
+      ghash (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).map ofBlock) := by
+    rw [slotC_eq]
+    exact ghashV_eq_ghash _ _ _ _ hH (by omega) (fun x hx => by
+      obtain ⟨b, _, rfl⟩ := List.mem_map.mp hx; exact PqTlsn.Spec.Gcm.ofBlock_lt _) (by simp [hm]; omega)
+  -- The tail's inputs.
+  obtain ⟨y, hy⟩ : ∃ y : Nat → Bool, y = fun i => ((s ++ (ej0 ++ (wires (pubBase K + 114) 128 ++ (ks ++ (slotIn K 2 ++
+    wires (pubBase K + 96) 18))))).getD i (Lin.const false)).val w := ⟨_, rfl⟩
+  have hts : ∀ k, (t.getD k (Lin.const false)).val w = (tailCircuit.outputs.getD k (Lin.const false)).val (tailCircuit.eval y) :=
+    ht.2 y fun _ _ => by rw [hy]
+  have htl : t.length = 65 := ht.1.trans tail_outputs
+  obtain ⟨T0, T1, T2, T3⟩ := gcm_tail_eval y
+  have hwl : ∀ m n, (wires m n).length = n := fun m n => wires_length m n
+  have hsll : (slotIn K 2).length = 128 := by simp [slotIn]
+  have ys : ∀ c, c < 128 → y c = (ghash (ofBlock (PqTlsn.Spec.Gcm.hashKey key))
+      ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).map ofBlock)).testBit c := fun c hc => by
+    rw [hy]; dsimp only; rw [getD_app_left _ _ _ _ (by omega), hsd c hc, hS]
+  have ye : ∀ i, i < 128 → y (128 + i) = byteBit (PqTlsn.Spec.Gcm.ciph key
+      (PqTlsn.Spec.Gcm.counterBlock (PqTlsn.Spec.Gcm.recordNonce iv seq) 1)) i := fun i hi => by
+    rw [hy]; dsimp only; rw [getD_skip hsl, getD_app_left _ _ _ _ (by omega), hed i hi]
+  have yt : ∀ i, i < 128 → y (256 + i) = byteBit tg i := fun i hi => by
+    rw [hy]; dsimp only
+    rw [show 256 + i = 128 + (128 + i) by omega, getD_skip hsl, getD_skip hel, getD_app_left _ _ _ _ (by simp; omega),
+      wires_getD _ _ _ hi, Lin.val_wire, hw _ (by unfold recIn; omega), ri_tag _ _ _ _ _ _ _ _ _ hi]
+  have yk : ∀ i, i < 128 → y (384 + i) = byteBit (PqTlsn.Spec.Gcm.ciph key
+      (PqTlsn.Spec.Gcm.counterBlock (PqTlsn.Spec.Gcm.recordNonce iv seq) (2 + (ct.length - 1) / 16))) i := fun i hi => by
+    rw [hy]; dsimp only
+    rw [show 384 + i = 128 + (128 + (128 + i)) by omega, getD_skip hsl, getD_skip hel, getD_skip (hwl _ _),
+      getD_app_left _ _ _ _ (by omega), hkd i hi]
+  have yl : ∀ i, i < 128 → y (512 + i) = byteBit ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).reverse.getD 1 []) i := fun i hi => by
+    rw [hy]; dsimp only
+    rw [show 512 + i = 128 + (128 + (128 + (128 + i))) by omega, getD_skip hsl, getD_skip hel, getD_skip (hwl _ _),
+      getD_skip hkl, getD_app_left _ _ _ _ (by omega)]
+    exact hslot 2 (by omega) (by omega) i hi
+  have yw : ∀ i, i < 18 → y (640 + i) = recordInput K G key iv seq hdr ct tg (pubBase K + 96 + i) := fun i hi => by
+    rw [hy]; dsimp only
+    rw [show 640 + i = 128 + (128 + (128 + (128 + (128 + i)))) by omega, getD_skip hsl, getD_skip hel, getD_skip (hwl _ _),
+      getD_skip hkl, getD_skip hsll, wires_getD _ _ _ hi, Lin.val_wire, hw _ (by unfold recIn; omega)]
+  have ysel : ∀ o, o < 16 → y (640 + o) = decide (o = (ct.length - 1) % 16) := fun o ho => by
+    rw [yw o (by omega), ri_sel _ _ _ _ _ _ _ _ _ ho]
+  have y3 : y 656 = decide (ct.length = 3) := by rw [yw 16 (by omega), ri_is3]
+  have y6 : y 657 = decide (ct.length = 6) := by rw [yw 17 (by omega), ri_is6]
+  -- A byte of the decrypted last block, read where the tail reads it.
+  have ypt : ∀ j b, j < 16 → b < 8 → 16 * ((ct.length - 1) / 16) + j < ct.length →
+      tailPt y (8 * j + b) = ((recPt key iv seq ct).getD (16 * ((ct.length - 1) / 16) + j) 0).toBitVec.getLsbD b := by
+    intro j b hj hb hjl
+    rw [tailPt, yk _ (by omega), yl _ (by omega), byteBit_xor, show (8 * j + b) / 8 = j by omega,
+      show (8 * j + b) % 8 = b by omega, PqTlsn.Spec.Gcm.ghashBlocks_last_ct hdr ct hh hl j hj, recPt,
+      pt_block_byte _ _ _ j hj hjl]
+  -- The tag.
+  have hok : tailOk y = recPass key iv seq hdr ct tg := by
+    rw [tailOk, recPass, ← all_byteBit_eq _ _ (PqTlsn.Spec.Gcm.tag_length _ _ _ _) htg]
+    refine all_range_congr 128 fun i hi => ?_
+    rw [ys _ (by omega), ye i hi, yt i hi]
+    have e : (ghash (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).map ofBlock)).testBit
+        (8 * (i / 8) + 7 - i % 8) = byteBit (toBlock (ghash (ofBlock (PqTlsn.Spec.Gcm.hashKey key))
+          ((PqTlsn.Spec.Gcm.ghashBlocks hdr ct).map ofBlock))) i := by
+      rw [byteBit, PqTlsn.Spec.Gcm.toBlock_bit _ _ _ (by omega) (by omega)]
+    rw [e, byteBit_xor, ← PqTlsn.Spec.Gcm.tag_getD _ _ _ _ _ (by omega)]
+    rfl
+  -- The last byte.
+  have hlast : ∀ b, b < 8 → selXor y b 16 = ((recPt key iv seq ct).getD (ct.length - 1) 0).toBitVec.getLsbD b := by
+    intro b hb
+    rw [selXor_onehot y b ((ct.length - 1) % 16) ysel 16 (Nat.le_refl _), decide_eq_true (by omega), Bool.true_and,
+      ypt _ b (by omega) hb (by omega), show 16 * ((ct.length - 1) / 16) + (ct.length - 1) % 16 = ct.length - 1 by omega]
+  -- Bytes of a short record (an alert, a KeyUpdate).
+  have hshort : ∀ i, i < 128 → i / 8 < ct.length → ct.length ≤ 16 →
+      tailPt y i = byteBit (recPt key iv seq ct) i := fun i hi hil hl16 => by
+    have := ypt (i / 8) (i % 8) (by omega) (by omega) (by rw [show (ct.length - 1) / 16 = 0 by omega]; omega)
+    rw [show 8 * (i / 8) + i % 8 = i by omega, show (ct.length - 1) / 16 = 0 by omega, Nat.mul_zero, Nat.zero_add] at this
+    rw [this, byteBit]
+  -- The tail's outputs.
+  have t0 : (t.getD 0 (Lin.const false)).val w = recPass key iv seq hdr ct tg := by rw [hts, T0, hok]
+  have t1 : ∀ b, b < 8 → (t.getD (1 + b) (Lin.const false)).val w =
+      ((recPt key iv seq ct).getD (ct.length - 1) 0).toBitVec.getLsbD b := fun b hb => by rw [hts, T1 b hb, hlast b hb]
+  have t2 : ∀ i, i < 16 → (t.getD (9 + i) (Lin.const false)).val w = (recAlert (recPt key iv seq ct) ct.length).testBit i :=
+    fun i hi => by
+      rw [hts, T2 i hi, y3, recAlert]
+      by_cases h3 : ct.length = 3
+      · rw [if_pos h3, decide_eq_true h3, Bool.true_and, hshort i (by omega) (by omega) (by omega), alert_bit _ _ i hi, byteBit]
+        by_cases h8 : i < 8
+        · rw [if_pos h8, show i / 8 = 0 by omega, show i % 8 = i by omega]
+        · rw [if_neg h8, show i / 8 = 1 by omega, show i % 8 = i - 8 by omega]
+      · rw [if_neg h3, decide_eq_false h3, Bool.false_and, Nat.zero_testBit]
+  have t3 : ∀ j b, j < 5 → b < 8 → (t.getD (25 + (8 * j + b)) (Lin.const false)).val w =
+      (if ct.length = 6 then ((recPt key iv seq ct).getD j 0).toNat else 0).testBit b := fun j b hj hb => by
+    rw [hts, T3 _ (by omega), y6]
+    by_cases h6 : ct.length = 6
+    · rw [if_pos h6, decide_eq_true h6, Bool.true_and, hshort _ (by omega) (by omega) (by omega), byteBit,
+        show (8 * j + b) / 8 = j by omega, show (8 * j + b) % 8 = b by omega]; rfl
+    · rw [if_neg h6, decide_eq_false h6, Bool.false_and, Nat.zero_testBit]
+  -- The gate.
+  have hgate := PqTlsn.Circuit.RespCheck.respGate_eval
+    (fun i => ((t.getD 0 (Lin.const false) :: Lin.const true :: List.take 24 (List.drop 1 t)).getD i (Lin.const false)).val w)
+    ((recPt key iv seq ct).getD (ct.length - 1) 0).toNat (recAlert (recPt key iv seq ct) ct.length)
+    ⟨UInt8.toNat_lt _, fun i hi => by
+      dsimp only
+      rw [show 2 + i = (i + 1) + 1 by omega, List.getD_cons_succ, List.getD_cons_succ, List.getD_eq_getElem?_getD,
+        List.getElem?_take, if_pos (by omega), List.getElem?_drop, ← List.getD_eq_getElem?_getD, t1 i hi]; rfl⟩
+    ⟨by unfold recAlert; split; exact alert_lt _ _; decide, fun i hi => by
+      dsimp only
+      rw [show 10 + i = (8 + i + 1) + 1 by omega, List.getD_cons_succ, List.getD_cons_succ, List.getD_eq_getElem?_getD,
+        List.getElem?_take, if_pos (by omega), List.getElem?_drop, ← List.getD_eq_getElem?_getD,
+        show 1 + (8 + i) = 9 + i by omega, t2 i hi]⟩
+  obtain ⟨G0, G1, G2⟩ := hgate
+  have hvs : ∀ k, (v.getD k (Lin.const false)).val w = (PqTlsn.Circuit.RespCheck.gateCircuit.outputs.getD k (Lin.const false)).val
+      (PqTlsn.Circuit.RespCheck.gateCircuit.eval (fun i => ((t.getD 0 (Lin.const false) :: Lin.const true ::
+        List.take 24 (List.drop 1 t)).getD i (Lin.const false)).val w)) := hv.2 _ fun _ _ => rfl
+  have hpass : (v.getD 0 (Lin.const false)).val w = recPass key iv seq hdr ct tg := by
+    rw [hvs, G0]; simp only [List.getD_cons_zero, List.getD_cons_succ, Lin.val_const, Bool.and_true]; exact t0
+  have hvl : v.length = 25 := hv.1.trans gate_outputs
+  -- The KeyUpdate bit.
+  have hu : ∀ k, k < 40 → (((v.getD 0 (Lin.const false) :: (List.take 40 (List.drop 25 t) ++ List.take 8 (List.drop 1 t))).getD
+      (1 + k) (Lin.const false)).val w) = (t.getD (25 + k) (Lin.const false)).val w := fun k hk => by
+    rw [Nat.add_comm, List.getD_cons_succ, getD_app_left _ _ _ _ (by simp [htl]; omega), List.getD_eq_getElem?_getD,
+      List.getElem?_take, if_pos hk, List.getElem?_drop, ← List.getD_eq_getElem?_getD]
+  have hu2 : ∀ k, k < 8 → (((v.getD 0 (Lin.const false) :: (List.take 40 (List.drop 25 t) ++ List.take 8 (List.drop 1 t))).getD
+      (41 + k) (Lin.const false)).val w) = (t.getD (1 + k) (Lin.const false)).val w := fun k hk => by
+    have h40 : (List.take 40 (List.drop 25 t)).length = 40 := by simp [htl]
+    rw [show 41 + k = (40 + k) + 1 by omega, List.getD_cons_succ, getD_skip h40, List.getD_eq_getElem?_getD,
+      List.getElem?_take, if_pos hk, List.getElem?_drop, ← List.getD_eq_getElem?_getD]
+  have hV : ∀ j, j < 5 → PqTlsn.Circuit.RespCheck.Holds
+      (fun i => ((v.getD 0 (Lin.const false) :: (List.take 40 (List.drop 25 t) ++ List.take 8 (List.drop 1 t))).getD i
+        (Lin.const false)).val w) (1 + 8 * j) 8 (if ct.length = 6 then ((recPt key iv seq ct).getD j 0).toNat else 0) :=
+    fun j hj => ⟨by split; exact UInt8.toNat_lt _; decide, fun b hb => by
+      dsimp only
+      rw [show 1 + 8 * j + b = 1 + (8 * j + b) by omega, hu _ (by omega), t3 j b hj hb]⟩
+  have hkuv := PqTlsn.Circuit.RespCheck.respKeyUpdate_eval
+    (fun i => ((v.getD 0 (Lin.const false) :: (List.take 40 (List.drop 25 t) ++ List.take 8 (List.drop 1 t))).getD i
+      (Lin.const false)).val w)
+    (if ct.length = 6 then ((recPt key iv seq ct).getD 0 0).toNat else 0)
+    (if ct.length = 6 then ((recPt key iv seq ct).getD 1 0).toNat else 0)
+    (if ct.length = 6 then ((recPt key iv seq ct).getD 2 0).toNat else 0)
+    (if ct.length = 6 then ((recPt key iv seq ct).getD 3 0).toNat else 0)
+    (if ct.length = 6 then ((recPt key iv seq ct).getD 4 0).toNat else 0)
+    ((recPt key iv seq ct).getD (ct.length - 1) 0).toNat
+    (hV 0 (by omega)) (hV 1 (by omega)) (hV 2 (by omega)) (hV 3 (by omega)) (hV 4 (by omega))
+    ⟨UInt8.toNat_lt _, fun b hb => by dsimp only; rw [hu2 b hb, t1 b hb]; rfl⟩
+  have hkus : ∀ k, (ku.getD k (Lin.const false)).val w = (PqTlsn.Circuit.RespCheck.keyUpdateCircuit.outputs.getD k
+      (Lin.const false)).val (PqTlsn.Circuit.RespCheck.keyUpdateCircuit.eval (fun i => ((v.getD 0 (Lin.const false) ::
+        (List.take 40 (List.drop 25 t) ++ List.take 8 (List.drop 1 t))).getD i (Lin.const false)).val w)) :=
+    hku.2 _ fun _ _ => rfl
+  -- The outputs.
+  refine ⟨?_, fun b hb => ?_, fun i hi => ?_, ?_⟩
+  · rw [getD_app_left _ _ _ _ (by omega), hpass]
+  · rw [getD_app_left _ _ _ _ (by omega), hvs, G1 b hb]
+    simp only [List.getD_cons_zero, List.getD_cons_succ, Lin.val_const, Bool.and_true, t0]
+  · rw [getD_app_left _ _ _ _ (by omega), hvs, G2 i hi]
+    simp only [List.getD_cons_zero, List.getD_cons_succ, Lin.val_const, Bool.and_true, t0]
+  · rw [show 25 = v.length + 0 by omega, getD_app_right, hkus, hkuv, List.getD_cons_zero, hpass]
+    by_cases h6 : ct.length = 6
+    · simp only [h6, ite_true, decide_true, Bool.true_and, show 6 - 1 = 5 from rfl]
+    · simp only [h6, ite_false, decide_false, Bool.false_and, PqTlsn.Circuit.RespCheck.keyUpdateInner]
+      simp
+
+/-- **The emitted `gcm_record_k{K}_g{G}` program.** Let a TLS 1.3 record under
+`TLS_AES_128_GCM_SHA256` be the 5-byte header `hdr`, the ciphertext `ct` (`0 < l = |ct| < 2^20`, its
+GHASH input of `2 + ⌈l/16⌉` blocks within the program's `K G` slots) and the received 16-byte tag
+`tg`, at sequence number `seq` under the server write key `key` and IV `iv` (12 bytes). Evaluating
+`recordProg K G` on the bits `recordInput` lays out (the round keys and powers of
+`H = CIPH_K(0^128)` as `gcm_key_k{K}` outputs them, `iv`, and the record's public bytes):
+* output 0 is `recPass`: `tg` equals `PqTlsn.Spec.Gcm.tag key (recordNonce iv seq) hdr ct`, SP 800-38D
+  Algorithm 4's tag of the record with the header as AAD and the RFC 8446 §5.3 per-record nonce;
+* outputs `1 + b` (`b < 8`) are the bits of the last byte of `decrypt key (recordNonce iv seq) ct`
+  (Algorithm 5's plaintext) if `recPass`, and 0 otherwise;
+* outputs `9 + i` (`i < 16`) are the bits of the first two plaintext bytes when `l = 3`, if
+  `recPass`, and 0 otherwise;
+* output 25 is `recPass ∧ l = 6 ∧ keyUpdateInner` of the six plaintext bytes (the `KeyUpdate`
+  predicate `PqTlsn.Circuit.RespCheck.keyUpdateInner`, the check's and the chain's rule). -/
+theorem gcm_record_eval (K G : Nat) (hK : 2 ≤ K) (key iv : List UInt8) (hiv : iv.length = 12) (seq : Nat)
+    (hdr ct tg : List UInt8) (hh : hdr.length = 5) (hl : 0 < ct.length) (hl2 : ct.length < 2 ^ 20)
+    (hcap : 2 + (ct.length + 15) / 16 ≤ K * G) (htg : tg.length = 16) :
+    let out := fun k => ((recordProg K G).outputs.getD k (Lin.const false)).val
+      ((recordProg K G).eval (recordInput K G key iv seq hdr ct tg))
+    out 0 = recPass key iv seq hdr ct tg ∧
+    (∀ b, b < 8 → out (1 + b) =
+      (if recPass key iv seq hdr ct tg then ((recPt key iv seq ct).getD (ct.length - 1) 0).toNat else 0).testBit b) ∧
+    (∀ i, i < 16 → out (9 + i) =
+      (if recPass key iv seq hdr ct tg then recAlert (recPt key iv seq ct) ct.length else 0).testBit i) ∧
+    out 25 = (recPass key iv seq hdr ct tg && (decide (ct.length = 6) &&
+      PqTlsn.Circuit.RespCheck.keyUpdateInner ((recPt key iv seq ct).getD 0 0).toNat ((recPt key iv seq ct).getD 1 0).toNat
+        ((recPt key iv seq ct).getD 2 0).toNat ((recPt key iv seq ct).getD 3 0).toNat
+        ((recPt key iv seq ct).getD 4 0).toNat ((recPt key iv seq ct).getD 5 0).toNat)) := by
+  have hG : 1 ≤ G := by
+    rcases Nat.eq_zero_or_pos G with h | h
+    · subst h; simp at hcap
+    · exact h
+  have hwf := recordProg_wf K G hK hG
+  have hin : RecIns K G key iv seq hdr ct tg ((recordProg K G).eval (recordInput K G key iv seq hdr ct tg)) :=
+    fun t ht => (recordProg K G).eval_input hwf _ t ht
+  have hsat := (recordProg K G).eval_sat hwf (recordInput K G key iv seq hdr ct tg)
+  have h := PSound.program (recordP_sound K G hK key iv hiv seq hdr ct tg hh hl hl2 hcap htg) (pubBase K + 242 + 128 * K * G) id
+    ((recordProg K G).eval (recordInput K G key iv seq hdr ct tg)) hsat hin
+  have ho : (recordProg K G).outputs = ((recordP K G).run (pubBase K + 242 + 128 * K * G)).val := rfl
+  intro out
+  simp only [out, ho]
+  exact h
+
+/-! ## What `gcm_tag_k{K}_g{G}` computes -/
+
+theorem pfresh_tagP (K G : Nat) (hK : 1 ≤ K) : PFresh (tagP K G) (256 + 128 * K * G) fun n o => AllBelow n o := by
+  have hk := Nat.le_refl (256 + 128 * K * G)
+  unfold tagP
+  refine PFresh.bind (pfresh_powersP (allBelow_coeffs (allBelow_wires 0 128 _ (by omega))) K) fun ps n₁ h₁ hps => ?_
+  have hget : ∀ j, AllBelow n₁ (ps.getD j []) := fun j => by
+    rw [List.getD_eq_getElem?_getD]
+    cases hg : ps[j]? with
+    | none => exact fun _ hx => absurd hx List.not_mem_nil
+    | some x => exact hps x (List.mem_of_getElem? hg)
+  refine PFresh.bind (pfresh_ghashP K G n₁ n₁ _ _ ⟨fun j _ _ => hget _, fun j hj1 hj => allBelow_wires _ _ _ (by
+      have : 128 * (j - 1) + 128 ≤ 128 * K * G := by
+        rw [Nat.mul_assoc]; have := Nat.mul_le_mul_left 128 hj; rw [Nat.mul_sub, Nat.mul_one]; omega
+      omega)⟩ hK (Nat.le_refl _)) fun s n₂ h₂ hs => ?_
+  exact PFresh.pure _ fun n₃ h₃ => allBelow_xorL (allBelow_coeffs (hs.mono h₃)) (allBelow_wires _ _ _ (by omega))
+
+theorem tagProg_wf (K G : Nat) (hK : 1 ≤ K) : (tagProg K G).Wf = true := PFresh.wf (pfresh_tagP K G hK) _
+
+/-- What `tagProg K G` reads: `H`, `E_K(J0)`, the blocks `xs` reversed, zero past their end. -/
+def tagInput (K G : Nat) (hb e : List UInt8) (xs : List (List UInt8)) (t : Nat) : Bool :=
+  if t < 128 then byteBit hb t
+  else if t < 256 then byteBit e (t - 128)
+  else if t < 256 + 128 * K * G then byteBit (xs.reverse.getD ((t - 256) / 128) []) ((t - 256) % 128)
+  else false
+
+theorem ofBlock_rev_getD (xs : List (List UInt8)) (j : Nat) :
+    ofBlock (xs.reverse.getD j []) = (xs.map ofBlock).reverse.getD j 0 := by
+  rw [← List.map_reverse, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases xs.reverse[j]? with
+  | none => simp only [Option.getD_none, Option.map_none]; exact ofBlock_nil
+  | some b => simp only [Option.getD_some, Option.map_some]
+
+theorem tagP_sound (K G : Nat) (hK : 1 ≤ K) (hb e : List UInt8) (he : e.length = 16) (xs : List (List UInt8))
+    (hlen : xs.length ≤ K * G) :
+    PSound (tagP K G) fun w out => (∀ t, t < 256 + 128 * K * G → w t = tagInput K G hb e xs t) →
+      ∀ i, i < 128 → (out.getD i (Lin.const false)).val w =
+        byteBit (List.zipWith (· ^^^ ·) (toBlock (ghash (ofBlock hb) (xs.map ofBlock))) e) i := by
+  have hH := PqTlsn.Spec.Gcm.ofBlock_lt hb
+  unfold tagP
+  refine PSound.bind (powersP_sound _ (ofBlock hb) hH (coeffs_length _) K) fun ps => ?_
+  refine PSound.bind (ghashP_sound K G (ofBlock hb) (fun j => ofBlock (xs.reverse.getD (j - 1) []))
+    (fun j => ps.getD (j - 1) []) (fun j => wires (256 + 128 * (j - 1)) 128) hH (fun _ => PqTlsn.Spec.Gcm.ofBlock_lt _) hK)
+    fun s => PSound.pure _ ?_
+  intro w hs hps hw i hi
+  have hHd : DenC w (coeffs (wires 0 128)) (ofBlock hb) := coeffs_den fun t ht => by
+    rw [wires_getD _ _ _ ht, Lin.val_wire, Nat.zero_add, hw t (by omega), tagInput, if_pos ht]
+  obtain ⟨hpl, hpv⟩ := hps hHd
+  obtain ⟨hsl, hsd⟩ := hs ⟨fun j hj1 hj => coeffs_den fun t ht => by
+      have h1 : 128 * (j - 1) + t < 128 * K * G := by
+        rw [Nat.mul_assoc]; have := Nat.mul_le_mul_left 128 hj; rw [Nat.mul_sub, Nat.mul_one] at *; omega
+      rw [wires_getD _ _ _ ht, Lin.val_wire, hw _ (by omega), tagInput, if_neg (by omega), if_neg (by omega),
+        if_pos (by omega), show (256 + 128 * (j - 1) + t - 256) / 128 = j - 1 by omega,
+        show (256 + 128 * (j - 1) + t - 256) % 128 = t by omega],
+    fun j hj1 hj => by
+      have := (hpv (j - 1) (by omega)).2
+      rw [show j - 1 + 1 = j by omega] at this
+      exact this⟩
+  have hS : ghashV (ofBlock hb) K (fun j => ofBlock (xs.reverse.getD (j - 1) [])) G = ghash (ofBlock hb) (xs.map ofBlock) := by
+    have e1 : (fun j => ofBlock (xs.reverse.getD (j - 1) [])) = fun j => (xs.map ofBlock).reverse.getD (j - 1) 0 :=
+      funext fun j => ofBlock_rev_getD xs (j - 1)
+    rw [e1]
+    exact ghashV_eq_ghash _ _ _ _ hH hK (fun x hx => by
+      obtain ⟨b, _, rfl⟩ := List.mem_map.mp hx; exact PqTlsn.Spec.Gcm.ofBlock_lt _) (by simpa using hlen)
+  have hcl : (coeffs s).length = 128 := coeffs_length s
+  have hx : (xorL (coeffs s) (wires 128 128)).getD i (Lin.const false) =
+      ((coeffs s).getD i (Lin.const false)).add ((wires 128 128).getD i (Lin.const false)) := by
+    rw [xorL, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+      List.getElem?_zipWith, List.getElem?_eq_getElem (show i < (coeffs s).length by omega),
+      List.getElem?_eq_getElem (show i < (wires 128 128).length by simp; omega)]
+    rfl
+  rw [hx, Lin.val_add, wires_getD _ _ _ hi, Lin.val_wire, hw _ (by omega), tagInput, if_neg (by omega), if_pos (by omega),
+    Nat.add_sub_cancel_left]
+  have hc : ((coeffs s).getD i (Lin.const false)).val w = byteBit (toBlock (ghash (ofBlock hb) (xs.map ofBlock))) i := by
+    simp only [coeffs, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi, Option.map_some,
+      Option.getD_some]
+    rw [← List.getD_eq_getElem?_getD, hsd _ (by omega), hS, byteBit, PqTlsn.Spec.Gcm.toBlock_bit _ _ _ (by omega) (by omega)]
+  rw [hc, byteBit_xor, byteBit]
+  congr 2
+  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_zipWith,
+    List.getElem?_eq_getElem (show i / 8 < (toBlock _).length by rw [PqTlsn.Spec.Gcm.toBlock_length]; omega),
+    List.getElem?_eq_getElem (show i / 8 < e.length by omega)]
+  rfl
+
+/-- **The emitted `gcm_tag_k{K}_g{G}` program.** Evaluating `tagProg K G` on `H` (`hb`), `E_K(J0)`
+(`e`, 16 bytes) and `K G` slots holding the 16-byte blocks `xs` reversed, output `i < 128` is bit `i`
+of `toBlock (GHASH_H(xs)) ⊕ E_K(J0)` (GHASH as SP 800-38D Algorithm 2's left fold). With
+`hb = hashKey key`, `e = CIPH_K(counterBlock iv 1)` and `xs = ghashBlocks A C` this is
+`PqTlsn.Spec.Gcm.tag key iv A C` (`gcm_tag_is_sp800_38d`). -/
+theorem gcm_tag_eval (K G : Nat) (hK : 1 ≤ K) (hb e : List UInt8) (he : e.length = 16) (xs : List (List UInt8))
+    (hlen : xs.length ≤ K * G) :
+    ∀ i, i < 128 → ((tagProg K G).outputs.getD i (Lin.const false)).val ((tagProg K G).eval (tagInput K G hb e xs)) =
+      byteBit (List.zipWith (· ^^^ ·) (toBlock (ghash (ofBlock hb) (xs.map ofBlock))) e) i := by
+  have hwf := tagProg_wf K G hK
+  have hin : ∀ t, t < 256 + 128 * K * G → (tagProg K G).eval (tagInput K G hb e xs) t = tagInput K G hb e xs t :=
+    fun t ht => (tagProg K G).eval_input hwf _ t ht
+  have h := PSound.program (tagP_sound K G hK hb e he xs hlen) (256 + 128 * K * G) id
+    ((tagProg K G).eval (tagInput K G hb e xs)) ((tagProg K G).eval_sat hwf _) hin
+  have ho : (tagProg K G).outputs = ((tagP K G).run (256 + 128 * K * G)).val := rfl
+  rw [ho]
+  exact h
+
+/-- The bytes `gcm_tag_eval` names are SP 800-38D's tag when `H`, `E_K(J0)` and the blocks are the
+record's. -/
+theorem gcm_tag_is_sp800_38d (key iv a c : List UInt8) :
+    List.zipWith (· ^^^ ·) (toBlock (ghash (ofBlock (PqTlsn.Spec.Gcm.hashKey key)) ((PqTlsn.Spec.Gcm.ghashBlocks a c).map ofBlock)))
+      (PqTlsn.Spec.Gcm.ciph key (PqTlsn.Spec.Gcm.counterBlock iv 1)) = PqTlsn.Spec.Gcm.tag key iv a c := by
+  apply List.ext_getElem (by simp [PqTlsn.Spec.Gcm.toBlock_length, PqTlsn.Spec.Gcm.ciph_length, PqTlsn.Spec.Gcm.tag_length])
+  intro j h1 h2
+  have hj : j < 16 := by simpa [PqTlsn.Spec.Gcm.tag_length] using h2
+  have := PqTlsn.Spec.Gcm.tag_getD key iv a c j hj
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h2, Option.getD_some] at this
+  rw [this, List.getElem_zipWith]
+  simp [List.getD_eq_getElem?_getD, PqTlsn.Spec.Gcm.toBlock_length, PqTlsn.Spec.Gcm.ciph_length, hj]
 
 end PqTlsn.Circuit.GcmCheck
