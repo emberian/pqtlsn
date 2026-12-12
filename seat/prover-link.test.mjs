@@ -30,11 +30,11 @@ test("a registration, a wss URL, or both in the order to try them, and a relay's
 });
 
 test("anything else is refused, never read as a link", () => {
-  assert.throws(() => proverLink(""), /registration is needed/);
+  assert.throws(() => proverLink(""), /no registration/);
   assert.throws(() => proverLink(`#relay=${PAIR}`), /neither direct= .* nor wss=/);
   assert.throws(() => proverLink(`#direct=${REG}&relay=${PAIR}&link=ws://x`), /names link=/);
   assert.throws(() => proverLink(`direct=${REG}&direct=${REG}`), /twice/);
-  assert.throws(() => proverLink("abc"), /its registration's hex/, "odd-length hex is not a registration");
+  assert.throws(() => proverLink("abc"), /not a registration. Paste its hex/, "odd-length hex is not a registration");
   assert.throws(() => proverLink(`direct=${REG}&relay=${PAIR.slice(2)}`), /64 bytes/);
   assert.throws(() => proverLink(`prover_direct=${REG}&direct=${REG}`), /beside a relay/, "the prover's own endpoint names a relay's beside it");
   assert.throws(() => proverLink(`prover_direct=${REG}&prover_wss=${URL1.replace("5c5c", "5d5c")}&direct=${REG}&relay=${PAIR}`), /another ticket/);
