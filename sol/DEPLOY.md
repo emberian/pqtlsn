@@ -358,9 +358,64 @@ python3 sol/mainnet.py verify --rpc https://api.mainnet-beta.solana.com --progra
 reads the ProgramData account and compares: the cluster's program is the file's bytes, and every byte after them
 (an upgrade to a smaller binary leaves some) is zero. `solana program dump <id> out.so` gives the same bytes for a
 manual comparison. The commit, the toolchain and the `.so`'s SHA-256 of each deployment go in a table here, as
-`DEVNET.md` keeps them. Not done: a verified-build registry entry (`solana-verify`, OtterSec's), which runs the build
-in a pinned container; its use with this repository's layout (the program's path dependencies outside `sol/`) is
-untried.
+`DEVNET.md` keeps them.
+
+### Verified build
+
+A verified build (`solana-verify`, the Solana verified-build tool, 0.6.1; OtterSec runs the registry) rebuilds a
+program from a commit of `https://github.com/emberian/pqtlsn` in a pinned public image, and a record on-chain, signed by
+the program's upgrade authority, names the commit and the build's arguments. Anyone can then check that the program
+is that build: by asking the tool (it reads the record and OtterSec's verdict) or by rebuilding it themselves, with
+docker on any machine.
+
+- The image is Agave 4.0.2's, `solanafoundation/solana-verifiable-build@sha256:1c2a8ddf40e4b59dae120826224b0ed3a84cb1a348e52febf34210c3c6dee0ea`:
+  `cargo-build-sbf 4.0.0`, platform-tools v1.53, rustc 1.89.0, the toolchain of this page. `sol/Cargo.toml` names
+  it (`[workspace.metadata.cli] solana = "4.0.2"`); a commit without that table needs `--base-image <the digest>`,
+  and its record names the digest.
+- The arguments are `--library-name <lib> --workspace-path sol --arch v3 -- --ignore-rust-version`, with no
+  `--mount-path`: the mount is the repository's root, since the programs depend on crates outside `sol/`
+  (`crates/pqtlsn-wire`, `crates/pqtlsn-crypto`). The tool adds `--locked`. The libraries: `pqtlsn_sol_program`,
+  `pqtlsn_sol_consumer`, `pqtlsn_escrow`.
+- The base program's mainnet build is its default build (the mint and builders' wallet default to mainnet's). The
+  consumer and payments read `SOL_PQTLSN_BASE_PROGRAM`, or the cluster table's first deployed program
+  (`sol/wire/src/deployment.rs`): a commit whose `cluster::MAINNET.program` is
+  `8MbybwHzHwHD1GKVx1RrnaHtGUE59E6VXcKVi3MdDhPP` builds them for mainnet by default. For a commit whose table
+  does not name it, the tool passes the variable as a cargo argument, `--config 'env.SOL_PQTLSN_BASE_PROGRAM="8Mby…"'`,
+  and the record carries it. `sol/verified-build.sh` checks that each built application holds the mainnet base id.
+
+`sol/verified-build.sh <commit>` builds the three from a fresh clone of the commit, runs `mainnet.py so` on the base
+program, prints each file's executable hash and SHA-256, and prints the commands for mainnet day: deploy those
+files (step 3 above), then for each program `solana-verify verify-from-repo` (it rebuilds, refuses to write unless
+the hash equals the deployed program's, and writes the record signed by the upgrade authority, which pays the
+record's rent and fee: the authority holds SOL for this, unlike for the deploy; `solana-verify export-pda-tx
+--uploader <authority>` gives the same transaction unsigned, for an offline key) and `solana-verify remote
+submit-job` (OtterSec's verifier rebuilds from the record). It deploys, signs and sends nothing. Afterwards,
+read-only, for anyone:
+
+```sh
+solana-verify -um get-program-hash <program id>                                          # the deployed bytes
+solana-verify -um get-program-pda --program-id <program id> --signer 9WzXc4RnZuaNdSGyDzKsF71ALyFmCTAT1h5mMJCW9zsB   # the record
+solana-verify -um remote get-status --program-id <program id>                            # OtterSec's verdict
+sol/verified-build.sh <commit from the record>                                           # the same hashes
+```
+
+Measured at `26ce136` (2026-12-12), consumer and payments built for `8Mby…`; every build gave the same bytes:
+
+| library | bytes | executable hash | SHA-256 of the file |
+|---|---:|---|---|
+| `pqtlsn_sol_program` | 425,152 | `192b267b374d8c96fa0dff2055d8ae5740f61577bb7eb6dffa9484572917ff0e` | `2c7aadb17168719855ef122d23a0210dc8ce191b9ee863340a2ca34d0af1941d` |
+| `pqtlsn_sol_consumer` | 56,328 | `30e45f916f72c2034628ebca0e4d802e071a3008732ddbd89409ca8cbd536474` | `76808c5309d0145a7c02e4ce2d781c9cba8fb1e3bb63c52c612a76c44e12a79d` |
+| `pqtlsn_escrow` | 67,264 | `bf994321d36d4605288dadf731c7d766f32a1c53d2441551067460dbbe4b9768` | `f605bcf1ab2a7eb81274da012d59e86246a221fb54684dc2ff422a061c2ec47f` |
+
+The builds: the tool twice on hbox (Linux x86_64), once on the Mac (Docker Desktop, the image emulated on Apple
+silicon, about two minutes for the three), and step 1 above run natively on hbox in `/tmp/pqtlsn-mainnet-<commit>`;
+and the tool on a copy of the commit with `cluster::MAINNET.program` set to `8Mby…` and the image named by
+`sol/Cargo.toml`, with no `--config` and no `--base-image`. The build directory does not enter the bytes: the
+programs' panic locations name their files relative to the package or the workspace (`wire/src/account.rs`,
+`src/lib.rs`), and the one absolute path is platform-tools' own (`/home/runner/…`, its Linux build), which the image
+always has. So a Mac with docker gives the Linux bytes, and the Mac's native `cargo-build-sbf` does not ("1. Build",
+above). Deploy the files `sol/verified-build.sh` writes: they are what anyone's rebuild gives. A registry crate's
+panic location would carry its `CARGO_HOME` path (`/usr/local/cargo` in the image); none is in these builds.
 
 ### Rent and what the owner funds
 

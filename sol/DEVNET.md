@@ -11,29 +11,29 @@ transaction: genesis hash `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG` (devnet
 
 ## What is deployed
 
-Every program is the build of `16cd32e` (requests `PQSLREQF` with lists of requests and their results, seats
-`PQSLSEA3` with Jorts keys of height 16, attestation records `PQSLATT4`, the consumer `PQSLCON9`, the registry
-sentry `PQRSNTR4`, lockfile attestations `PQLKATT6`, feeds sponsorships `PQFSPN04`, bets `PQESBET4`), deployed fresh
-at these ids on 2026-12-12 between 16:37 and 16:39 UTC. `solana program dump` of each matched the file below.
+Every program is the build of `1b44a7f` (requests `PQSLREQF` with a declared suite, seats `PQSLSEA3` with Jorts keys
+of height 16, attestation records `PQSLATT4`, the consumer `PQSLCONA`, the registry sentry `PQRSNTR4`, lockfile
+attestations `PQLKATT6`, feeds sponsorships `PQFSPN04`, conditional payments `PQESPAY1`), deployed fresh at these ids
+on 2026-12-12 between 21:01 and 21:03 UTC. `solana program dump` of each matched the file below.
 
 | | address | built from | SHA-256 of the `.so` | size | rent held |
 |---|---|---|---|---:|---:|
-| sol-pqtlsn | [`4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo`](https://explorer.solana.com/address/4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo?cluster=devnet) | `16cd32e` | `06ecd5219241aa7e16ad527e9193887366d07588375bd2ac5f61b4ea2598b42c` | 416,784 B | 1.073664275 SOL |
-| example consumer | [`E167DTttZqjRtA3JoDbiEkGAJxWDY7p4Le617rsF4rb6`](https://explorer.solana.com/address/E167DTttZqjRtA3JoDbiEkGAJxWDY7p4Le617rsF4rb6?cluster=devnet) | `16cd32e` | `069f3e78eadfc732b7963d67085cd0620c8aa2a9897435a7d1a32e937b3249f3` | 55,640 B | 0.143718475 SOL |
-| registry sentry | [`7zpU9d9rzAL6kjNGETQzRMHEgrW9FaH6bw2n5r5dEG64`](https://explorer.solana.com/address/7zpU9d9rzAL6kjNGETQzRMHEgrW9FaH6bw2n5r5dEG64?cluster=devnet) | `16cd32e` | `44ff6e554a2e72185ac1ea2bf1d2488956680685882e1c72881031af897f2bf5` | 75,128 B | 0.193900075 SOL |
-| escrow | [`BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5`](https://explorer.solana.com/address/BpYwJ6CLssNFn2KYkDM5A3whLV1LXYtsC6AadPWkzPX5?cluster=devnet) | `16cd32e` | `997ce7c387e24915ffab65b050b85d18c5ba710f28aea0dccdf6710dde0251e2` | 69,320 B | 0.178944475 SOL |
-| lockfile attestation | [`5vxpm1W22NVMrDiBfbtvswNUsq6H5iAqxbJiL1bnmWva`](https://explorer.solana.com/address/5vxpm1W22NVMrDiBfbtvswNUsq6H5iAqxbJiL1bnmWva?cluster=devnet) | `16cd32e` | `c7a2cf344c74a2bd75e567d96b3f6383709bbf0174195051a08ea93f67aadb72` | 133,096 B | 0.343167675 SOL |
-| feeds | [`4HRAKNEJkThqGALMzhMGhZ5nQVRyBYYb63F9E2MyVpU9`](https://explorer.solana.com/address/4HRAKNEJkThqGALMzhMGhZ5nQVRyBYYb63F9E2MyVpU9?cluster=devnet) | `16cd32e` | `061e199bfe5895dda9f89659b9c7dc0a8ed34de7a5ff85f08c92a74fef4c5053` | 124,808 B | 0.321826075 SOL |
+| sol-pqtlsn | [`aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS`](https://explorer.solana.com/address/aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS?cluster=devnet) | `1b44a7f` | `7f3e1e3f570d930c81007e6289d80dee0c7547471c31b6d148c5bac9b89a6b06` | 425,152 B | 1.095211875 SOL |
+| example consumer | [`2X7qsd4iuTeAdFYKhGhYhABimVLCgJcKSCtFcxjdpFUX`](https://explorer.solana.com/address/2X7qsd4iuTeAdFYKhGhYhABimVLCgJcKSCtFcxjdpFUX?cluster=devnet) | `1b44a7f` | `1baf29bc385e4420b81e89095cfc30a22e92035f339ec36a9425db40af546f62` | 56,328 B | 0.145490075 SOL |
+| registry sentry | [`BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL`](https://explorer.solana.com/address/BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL?cluster=devnet) | `1b44a7f` | `51dd05387c429e5ea761ffa386ea5dfe5bf1a294e4ac86a9eb6ffe5899cc14dc` | 75,752 B | 0.195506875 SOL |
+| conditional payments (escrow) | [`FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd`](https://explorer.solana.com/address/FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd?cluster=devnet) | `1b44a7f` | `e13d68448bf67c6c3e7799ceb958faec024d68649ee569e2847b617d4297ec0b` | 67,264 B | 0.173650275 SOL |
+| lockfile attestation | [`sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW`](https://explorer.solana.com/address/sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW?cluster=devnet) | `1b44a7f` | `990c9cd44b6e4de221b55f2e093b93bcfec82803b646e0a714fcc9c1dad4d272` | 134,936 B | 0.347905675 SOL |
+| feeds | [`Ci2pzq771cjfYVp9QH4SxPQ4k989FRW3yxZJH3sQ88z1`](https://explorer.solana.com/address/Ci2pzq771cjfYVp9QH4SxPQ4k989FRW3yxZJH3sQ88z1?cluster=devnet) | `1b44a7f` | `698981623cbb015f25c8b58c49833a51c87fe4a0b5605c99f1859e5c1e4b8ffd` | 124,784 B | 0.321764275 SOL |
 | DREGG (devnet test) mint | [`BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB`](https://explorer.solana.com/address/BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB?cluster=devnet) | | Token-2022, 6 decimals, 1,000,000 supply, no mint or freeze authority, metadata pointer disabled | | |
 
 | program | deployed by | transaction |
 |---|---|---|
-| sol-pqtlsn | `solana program deploy` | [4BuDNQ3B…](https://explorer.solana.com/tx/4BuDNQ3BMWVp18ggG44REMMDCpLopo7h23qJ5m4Kd52dahT853ekaiziMwJNPHb12LFBwbywZCJN6Sn1fmDC3E8b?cluster=devnet) |
-| example consumer | the same | [3KPdNK7A…](https://explorer.solana.com/tx/3KPdNK7AyCXnmEtTDmfrqBrPjhfXZgUyqh2T9GdfaYSbcpQ3wR6PJdfa2odAHRSMfbBuyD3TSKpbVUbCdYG1DGTF?cluster=devnet) |
-| registry sentry | the same | [3JG66gcQ…](https://explorer.solana.com/tx/3JG66gcQPiUFA3axm2M5K9dZxxnm3EmjCSQxfSKbJ6ooLkoqosJnxzpWRA7QYYNKk68ZHLbYLVrCLHBxasVM8ADu?cluster=devnet) |
-| escrow | the same | [31Lg3YHu…](https://explorer.solana.com/tx/31Lg3YHuuveuHDognESnzDRuseyTFozwQLXGTfWGewWGAUWMm6MD7Gw7FVJGShZVof1vCPqTHmrd5AkCTXCxTvWY?cluster=devnet) |
-| lockfile attestation | the same | [3GoMwfx7…](https://explorer.solana.com/tx/3GoMwfx7ARnu9iER9tm45iFzGnZ8WEqE5j4VRrZFQGzCKfqG2tuPqp31oK9uwtAKxLuRmBQqzAgDZ1GymyLPabHq?cluster=devnet) |
-| feeds | the same | [5MN3giiG…](https://explorer.solana.com/tx/5MN3giiGnXPEMQCgsbNg5wJkBJePb3kkR4sPNq6RR1MHaY65MGr5nvWXgDhBMKFUK1ybPNgvPrxvry2zHfRAzhij?cluster=devnet) |
+| sol-pqtlsn | `solana program deploy` | [c689MFGK…](https://explorer.solana.com/tx/c689MFGKGY1EqTYqsvywTAwwBkepagAbNWWwif6koh6oA8cLNYnW47D7FHS54cP1VAHgGrehiXGjYqrdQ7mQ1Pm?cluster=devnet) |
+| example consumer | the same | [3ZHFHY5z…](https://explorer.solana.com/tx/3ZHFHY5zJg17WEkYKkCEwMH6Ec1QauzQU1HeHR4A59w5zPanwVp5RxPTjVLjKVe7D7vCyMeZFpofTdXDngGQoYBf?cluster=devnet) |
+| registry sentry | the same | [aX1jrVtW…](https://explorer.solana.com/tx/aX1jrVtWUzzzvBGQx8KT21gvjwzxyodNr3huQ7DBncSPD3ki84HNbNvrqS3akR8MwXojziAY4cDZWnY4K46vQdq?cluster=devnet) |
+| conditional payments (escrow) | the same | [2x6hRQdm…](https://explorer.solana.com/tx/2x6hRQdmN9jbKe19dqZe82iqxEURYte9asarchpdbtRH6EzhCm5M4FPEzctYhV67UxLhEUgUQaAQeU5cC327AKi?cluster=devnet) |
+| lockfile attestation | the same | [4wGhKMPW…](https://explorer.solana.com/tx/4wGhKMPWMYViVbMpcknq9VN5gicBancMjyWJHQojcEn8xjJtr7WGsiDgp19uPdHGLFoXQJtMJusRNkejtfWtpTWX?cluster=devnet) |
+| feeds | the same | [4YshQ7W1…](https://explorer.solana.com/tx/4YshQ7W17UCrobkttLb6oGFGSsDAFogWum7JPNEEBKm7wvRWmwDJStZy77Y5R2EPnq1LH3hXPragmwaV8PhHEB3e?cluster=devnet) |
 
 Each `.so` was built on bb2 (Debian, x86_64) from a `git archive` export of the commit, never from a working tree,
 at one fixed path (`/home/build/pqtlsn-lanes/deploy2/src`) so builds of two commits compare byte for byte, with
@@ -41,8 +41,8 @@ Agave v4.0.2's `cargo-build-sbf` (the release and SHA-256 CI pins; platform-tool
 
 ```sh
 export SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP
-export SOL_PQTLSN_BASE_PROGRAM=4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo   # the apps' base program; from the
-                                                                            # commit that names it, its default
+export SOL_PQTLSN_BASE_PROGRAM=aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS   # the apps' base program; from the
+                                                                           # commit that names it, its default
 for d in program consumer sentry escrow lockfile feeds/program; do
   (cd sol/$d && cargo-build-sbf --arch v3 --sbf-out-dir OUT -- --ignore-rust-version --locked); done
 ```
@@ -50,10 +50,11 @@ for d in program consumer sentry escrow lockfile feeds/program; do
 The sol-pqtlsn `.so` holds Intel's root key and not the test PKI's (`DEPLOY.md`'s check). Every client takes the
 mint, the builders' wallet and the programs from its profile: `pqtlsn-sol init --cluster devnet` writes these.
 
-The deployment before this one (2026-12-11 to 12-12, built from `9846e74`, the consumer upgraded to `31013b6`'s) ran
-at other ids; its six programs were closed on 2026-12-12 (1.911850850 SOL of rent back to the deployer) and what they
-owned is gone with them: sol-pqtlsn `GV2fcXGf…`, the consumer `374e1gCy…`, the registry sentry `8czGNUzY…`, the
-escrow `9CreYT4P…`, the lockfile attestation `EhMf6ETR…`, the feeds `8UdzXae5…`.
+The deployment before this one (2026-12-12, built from `16cd32e`) ran at other ids; its six programs were closed on
+2026-12-12 at 21:00 UTC (2.255191050 SOL of rent back to the deployer) and what they owned is gone with them:
+sol-pqtlsn `4K4rD8YT…`, the consumer `E167DTtt…`, the registry sentry `7zpU9d9r…`, the escrow `BpYwJ6CL…`, the lockfile
+attestation `5vxpm1W2…`, the feeds `4HRAKNEJ…`. **The sections below, from "Seats" on, still describe that deployment
+and are being redone for this one.**
 
 ## Seats, a prover, a keeper and a relay that stay up
 

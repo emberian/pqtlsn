@@ -5,10 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; style-src '@STYLE_HASH@'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>sol-pqtlsn: a notary seat in your browser</title>
+<title>sol-pqtlsn: a notary seat in this tab</title>
 <style>
-  body { font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em; max-width: 72em; }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 2em auto; padding: 0 1em; max-width: 60em; }
   h1 { font-size: 1.2em; }
+  h2 { font-size: 1.05em; margin-top: 1.8em; }
+  body > p, body > ul { max-width: 46em; }
+  li { margin: .25em 0; }
+  .kv { margin: .8em 0 .2em; color: #555; }
   .hash { word-break: break-all; background: #f4f4f4; padding: .4em; }
   table { border-collapse: collapse; margin-top: 1em; }
   td, th { padding: .15em .8em; text-align: right; border-bottom: 1px solid #ddd; }
@@ -24,62 +28,36 @@
 </style>
 </head>
 <body>
-<h1>sol-pqtlsn: a notary seat in your browser</h1>
-<p>This tab is the notary of a two-party pqtlsn session: it holds the only notary key share, checks the
-server's certificate itself, and signs the statement only after its own checks of the session pass. Its
-keys are made here, used once and never stored.</p>
-<p>sol-pqtlsn is a separate project built on the pqtlsn notary, a Solana program: a request for a notarized
-answer is an account, and a seat releases its key share only after the response is committed on-chain.</p>
-<h2>Two minutes on sol-pqtlsn</h2>
-<p><b>What this is.</b> A Solana program for notarized web answers. A request for a value from an HTTPS
-server is an account; a notary seat (this page can be one) shares the TLS session's keys with a prover, so
-the prover cannot read or forge the server's answer alone; the seat releases its share only after the
-encrypted response is committed on-chain, and then the chain decrypts it and checks it itself: the
-server's key, every record's tag, the value a program asked for.</p>
-<p><b>Three things you can do right now</b>, in this browser, on devnet:</p>
-<ol>
-<li><a href="watchtower/">The watchtower</a>: enter a Solana program id and see its <i>lockfile
-attestation</i>: each crates.io dependency, the checksum crates.io reported for it through a notarized
-session, which seat vouched, and flags for yanked versions and security advisories, all re-checked in your
-browser. Or attest your own program from its <code>Cargo.lock</code> with a wallet; the project's keeper
-fills it, and you get a link and a badge.</li>
-<li><a href="escrow/">The escrow</a>: a conditional payment on a public JSON value: DREGG released to a
-payee if the value meets a condition by a deadline (a station reported rain, a crate version is published),
-refunded to the payer otherwise; the payee has the value notarized and submitted, and nobody decides in
-between.</li>
-<li><b>Hold a seat</b> for someone else's request, below; and read everything that happened in
-<a href="explorer/">the explorer</a>.</li>
-</ol>
-<p><b>The honest limits.</b> Every response a request reads becomes public on-chain. An answer is exactly as
-trustworthy as the seat that vouched for it: the chain checks the seat's signature and the server's TLS
-key, not the seat's honesty, and a seat whose operator also proves can forge alone. On devnet the seat, the
-prover and the keeper these pages use all run on one machine of the project's author, so the demo shows
-the mechanism, not independence. The programs are research code, not audited.</p>
-<p class="warn">A demo on Solana devnet. Its program id, its token and every account on it will change
-without notice, and nothing on devnet is worth money. Research code, not audited.</p>
-<p>An answer is as trustworthy as the seat that signed it. This page shows which code runs in this tab
-(the commit and hashes below) and runs no file its manifest does not name; it does not show that whoever
-runs a seat is honest: a consumer of answers trusts the seat keys it chose to pin, and nothing else.</p>
-<p><strong>With only this browser</strong> you can hold a seat for someone else's request: connect a wallet
-(set to devnet) or make a throwaway key here and fund it with devnet SOL, then "Create seat". Give the seat's
-account address to a requester; their request lists it. When their prover is ready it gives you its
-registration: paste it and "Serve". The seat checks the server's certificate and the chain itself, and
-releases only for a request that lists it, after the response is committed. "Close seat" ends it and returns its rent; a request it serves
-afterwards is never released and expires, so close it only when no request you serve is open.</p>
-<p><strong>Making a request and proving it needs the native prover</strong>,
-<code>pqtlsn-sol</code>; with <code>pqtlsn-sol prover bridge</code> running, <a href="prove/">a page drives it</a>. Build them from source (<a href="https://github.com/emberian/pqtlsn/blob/main/docs/BUILDING.md">docs/BUILDING.md</a>,
-<a href="https://github.com/emberian/pqtlsn/blob/main/docs/RUNNING_A_PROVER.md">docs/RUNNING_A_PROVER.md</a>).
-Release binaries will be built by <a href="https://github.com/emberian/pqtlsn/blob/main/docs/RELEASES.md">docs/RELEASES.md</a>'s
-recipe; no release has been cut yet.</p>
-<p><a href="explorer/">the sol-pqtlsn explorer</a> · <a href="../">pqtlsn</a> · <a href="https://github.com/emberian/pqtlsn">the repository</a></p>
-<p>Built from commit</p>
+<h1>A notary seat in this tab</h1>
+<p>This tab is half of a TLS client. A prover elsewhere is the other half. Neither can read or forge the
+server's answer alone.</p>
+<p><b>What the tab does.</b> It holds one key share, checks the server's certificate, and releases its share only
+after the response is committed on-chain. Its keys are made here, used once, and never stored.</p>
+<p><b>Hold a seat.</b> Connect a wallet set to devnet. Create seat. Give its address to a requester. Paste the
+registration their prover prints. Serve.</p>
+<p><b>Close it</b> when no request you serve is open. Closing returns the rent. A request still waiting on a closed
+seat expires.</p>
+<p><b>Know this.</b></p>
+<ul>
+<li>Every response becomes public on-chain.</li>
+<li>An answer is as good as its seat. The chain checks the seat's signature and the server's key. It cannot
+check the seat's honesty.</li>
+<li>This is devnet. Accounts change without notice. Nothing here is worth money. Research code, not audited.</li>
+</ul>
+<p><b>To prove,</b> you need the native <code>pqtlsn-sol</code>.
+<a href="https://github.com/emberian/pqtlsn/blob/main/docs/BUILDING.md">Build it</a> ·
+<a href="https://github.com/emberian/pqtlsn/blob/main/docs/RUNNING_A_PROVER.md">Run a prover</a> ·
+<a href="prove/">Drive it from a page</a></p>
+<p><a href="escrow/">Payments</a> · <a href="watchtower/">Watchtower</a> · <a href="explorer/">Explorer</a> ·
+<a href="../">pqtlsn</a> · <a href="https://github.com/emberian/pqtlsn">Repository</a></p>
+<h2>What this tab runs</h2>
+<p class="kv">Commit</p>
 <div class="hash" id="commit"></div>
-<p>The code this tab runs, <code>pqtlsn_seat.wasm</code>, has SHA-256</p>
+<p class="kv">Seat code (<code>pqtlsn_seat.wasm</code>), SHA-256</p>
 <div class="hash" id="wasm-hash"></div>
-<p>The page refuses any file whose SHA-256 differs from the manifest below. That holds only if this page
-itself is the one the repository builds: whoever serves it (the host, the domain, a proxy) could serve you
-another page with another manifest, and nothing in the page can tell. To check it, rebuild the commit
-above and compare, or serve a copy you checked yourself (<a href="https://github.com/emberian/pqtlsn/blob/main/docs/PAGE.md">docs/PAGE.md</a>).</p>
+<p>The page runs only the files its manifest names, and refuses any that differ. That proves the files, not the
+page: whoever serves this page could serve another. To check, rebuild the commit and compare.
+<a href="https://github.com/emberian/pqtlsn/blob/main/docs/PAGE.md">How</a></p>
 <div id="chain" class="hidden"></div>
 <div id="config"></div>
 <div id="status">starting</div>

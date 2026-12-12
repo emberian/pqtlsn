@@ -102,14 +102,14 @@ seen by the seat).
 [`sol/DEVNET.md`](../sol/DEVNET.md) for the ids in force, the commit they were built from, every run made there
 with its transactions, and how devnet differs from the local validator. Do not pin an id, and keep nothing there.
 
-As of 2026-12-12, built from `16cd32e` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
+As of 2026-12-12, built from `1b44a7f` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
 feeds programs deployed beside these):
 
 | | address |
 |---|---|
-| sol-pqtlsn | `4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo` |
-| example consumer | `E167DTttZqjRtA3JoDbiEkGAJxWDY7p4Le617rsF4rb6` |
-| registry sentry | `7zpU9d9rzAL6kjNGETQzRMHEgrW9FaH6bw2n5r5dEG64` |
+| sol-pqtlsn | `aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS` |
+| example consumer | `2X7qsd4iuTeAdFYKhGhYhABimVLCgJcKSCtFcxjdpFUX` |
+| registry sentry | `BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL` |
 | DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
 | a demo seat you may use | `ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL` at `2.31.77.40:47910` (TCP) |
