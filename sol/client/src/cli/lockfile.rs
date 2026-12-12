@@ -535,7 +535,7 @@ impl<'a> Watchtower<'a> {
     fn flag_list(&self, at: &Address, d: &[u8]) -> Res<Vec<Value>> {
         let v = View(d);
         let mut out = Vec::new();
-        for (fa, fd) in lf::flags(&self.ctx.chain, &self.ix.program, Some(at))? {
+        for (fa, fd) in lf::flags(&self.ctx.chain, &self.ix.program, Some((at, v.u64(L::CREATED_SLOT))))? {
             let Some(f) = la::FlagView::new(&fd) else { continue };
             let e = v.entry(f.index());
             let evidence: Vec<Value> = (0..f.n_counted())
@@ -748,7 +748,7 @@ impl<'a> Watchtower<'a> {
     ) -> Res<Vec<Instruction>> {
         let v = View(d);
         let source = v.a32(if kind == la::ADVISORY { L::OSV_SENTRY } else { L::SENTRY });
-        let fd = self.ctx.chain.account(&self.ix.flag_address(att, index, kind))?.map(|a| a.data);
+        let fd = self.ctx.chain.account(&self.ix.flag_of(att, d, index, kind))?.map(|a| a.data);
         let me = self.ctx.keypair()?.address();
         let mut ixs = Vec::new();
         let mut tokens = Vec::new();
@@ -758,7 +758,7 @@ impl<'a> Watchtower<'a> {
             ixs.extend(create);
             tokens.push(t);
         }
-        ixs.push(self.ix.flag(me, *att, index, kind, source, *request, reading, &tokens));
+        ixs.push(self.ix.flag(me, *att, v.u64(L::CREATED_SLOT), index, kind, source, *request, reading, &tokens));
         Ok(ixs)
     }
 
@@ -952,7 +952,7 @@ impl Keeper for WantedKeeper<'_, '_> {
                 // Only a flag this reading adds to: a refused part would send the settlement's
                 // parts one by one.
                 if keeper_flags(yanked, &d) {
-                    let fd = ctx.chain.account(&w.ix.flag_address(&att, index, la::YANKED))?.map(|a| a.data);
+                    let fd = ctx.chain.account(&w.ix.flag_of(&att, &d, index, la::YANKED))?.map(|a| a.data);
                     let id = crate::sentry::counts_as(ctx, &View(&d).accept(), &r.answer.seat)?.unwrap_or(r.answer.seat);
                     if needs(fd.as_deref(), &id, true) {
                         parts.push((
@@ -1201,7 +1201,7 @@ impl Keeper for WatchKeeper<'_, '_> {
             // One reading per sentry: the attestations naming another are another entry.
             let mut by_source: BTreeMap<Address, Vec<(Address, u16)>> = BTreeMap::new();
             for &(at, i) in sites {
-                let fd = ctx.chain.account(&self.w.ix.flag_address(&at, i, la::YANKED))?.map(|a| a.data);
+                let fd = ctx.chain.account(&self.w.ix.flag_of(&at, &atts[&at], i, la::YANKED))?.map(|a| a.data);
                 if needs(fd.as_deref(), &self.counts_as(&atts[&at]), listed_now) {
                     by_source.entry(View(&atts[&at]).a32(L::SENTRY)).or_default().push((at, i));
                 }
@@ -1234,7 +1234,7 @@ impl Keeper for WatchKeeper<'_, '_> {
                 out.note(format!("attestation {}: an entry with more advisory id than one list query holds", b58(at)));
                 continue;
             };
-            let flags: HashMap<(usize, u8), Vec<u8>> = lf::flags(&ctx.chain, &self.w.ix.program, Some(at))?
+            let flags: HashMap<(usize, u8), Vec<u8>> = lf::flags(&ctx.chain, &self.w.ix.program, Some((at, v.u64(L::CREATED_SLOT))))?
                 .into_iter()
                 .filter_map(|(_, fd)| la::FlagView::new(&fd).map(|f| ((f.index(), f.kind()), fd.clone())))
                 .collect();
@@ -1353,11 +1353,11 @@ impl WatchKeeper<'_, '_> {
             for i in 0..usize::from(n) {
                 let listed = reg::batch_hit(&rd, i).map_err(|c| format!("the batch's result {i}: refusal {c}"))?.is_some();
                 let index = first + i as u16;
-                let fd = ctx.chain.account(&w.ix.flag_address(&att, index, la::ADVISORY))?.map(|a| a.data);
+                let d = w.attestation(&att)?;
+                let fd = ctx.chain.account(&w.ix.flag_of(&att, &d, index, la::ADVISORY))?.map(|a| a.data);
                 if !needs(fd.as_deref(), &id, listed) {
                     continue;
                 }
-                let d = w.attestation(&att)?;
                 let r = w
                     .flag_ixs(&att, &d, index, la::ADVISORY, req, &ans.seat, &me, lf::FlagReading::Advisory { first, n }, out)
                     .and_then(|ixs| send(ctx, "lockfile_flag", &ixs, out));

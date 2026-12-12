@@ -121,7 +121,7 @@ pub fn serve_forever_updated(
     suite: CipherSuite,
     response: std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>,
 ) {
-    serve_each(listener, pki, group, suite, response, |http| Shape::Updated { http, split: http.len() / 2, stale: false });
+    serve_each(listener, pki, group, suite, response, |http| Shape::Updated { http, updates: 1, stale: false });
 }
 
 fn serve_each(
@@ -181,12 +181,16 @@ pub enum Shape<'a> {
     Bytes(&'a [u8]),
     /// `NewSessionTicket`, these HTTP bytes in one record, and no `close_notify`.
     Unclosed(&'a [u8]),
-    /// `NewSessionTicket`, the first `split` HTTP bytes in one record, a server `KeyUpdate` alone in
-    /// its record, the rest in one record under the next generation from sequence number 0, then
-    /// `close_notify` under it. With `stale` the rest and the `close_notify` stay under the same
-    /// generation, numbered on (no TLS server does that: the attack a requester's own server could
-    /// run against a response check that moved by a rule the chain did not share).
-    Updated { http: &'a [u8], split: usize, stale: bool },
+    /// `NewSessionTicket`, these HTTP bytes cut into `records` records as even as they go,
+    /// `close_notify`: [`Shape::Updated`]'s records without its `KeyUpdate`s.
+    Cut { http: &'a [u8], records: usize },
+    /// `NewSessionTicket`, then the HTTP bytes cut into `updates + 1` records as even as they go,
+    /// each after the first behind a server `KeyUpdate` alone in its record and under the next
+    /// generation from sequence number 0, then `close_notify` under the last. With `stale` the
+    /// records after the last `KeyUpdate` and the `close_notify` stay under the generation before
+    /// it, numbered on (no TLS server does that: the attack a requester's own server could run
+    /// against a response check that moved by a rule the chain did not share).
+    Updated { http: &'a [u8], updates: usize, stale: bool },
     /// No ticket; the connection kept alive across requests, each whole request answered as
     /// [`KeepAlive`] says, in order, until one says `Connection: close` (then `close_notify`).
     KeepAlive(KeepAlive),
@@ -551,15 +555,24 @@ fn respond(s: &mut TcpStream, suite: CipherSuite, cats: &[u8], sats: &[u8], shap
             s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, http))?;
             seen.response = http.to_vec();
         }
-        Shape::Updated { http, split, stale } => {
-            let (a, b) = http.split_at(split.min(http.len()));
-            s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, a))?;
-            if stale {
-                s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &[24, 0, 0, 1, 0]))?;
-            } else {
-                update(s, &mut app_out)?;
+        Shape::Cut { http, records } => {
+            for i in 0..records {
+                s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, &http[http.len() * i / records..http.len() * (i + 1) / records]))?;
             }
-            s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, b))?;
+            seen.response = http.to_vec();
+        }
+        Shape::Updated { http, updates, stale } => {
+            let pieces = updates + 1;
+            for i in 0..pieces {
+                if i > 0 {
+                    if stale && i == updates {
+                        s.write_all(&app_out.seal(CONTENT_HANDSHAKE, &[24, 0, 0, 1, 0]))?;
+                    } else {
+                        update(s, &mut app_out)?;
+                    }
+                }
+                s.write_all(&app_out.seal(CONTENT_APPLICATION_DATA, &http[http.len() * i / pieces..http.len() * (i + 1) / pieces]))?;
+            }
             seen.response = http.to_vec();
         }
         Shape::Large { body, chunk, record } => {

@@ -282,8 +282,9 @@ pub struct OpenState {
     pub verdict_spec: Verdict,
 }
 
-/// What a record costs in [`OpenState::open`]'s budget besides its ciphertext bytes.
-pub const RECORD_COST: usize = 256;
+/// What a record costs in [`OpenState::open`]'s budget besides its ciphertext bytes
+/// ([`pqtlsn_sol_wire::ix::RECORD_COST`]).
+pub const RECORD_COST: usize = pqtlsn_sol_wire::ix::RECORD_COST as usize;
 
 /// What a concluded opening says; each query's result went to the caller's `put`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,8 +408,9 @@ impl OpenState {
     }
 
     /// The HTTP side of [`Self::emit`]: the splitter, and the current response's extractors fed
-    /// only that response's bytes. A splitting that ended (a framing fault, a 1xx, bytes after the
-    /// last response) takes nothing more: the response it refused keeps what its extractors made
+    /// only that response's bytes (an interim 1xx before a response is skipped by both, inside its
+    /// exchange). A splitting that ended (a framing fault, a `101`, bytes after the last response)
+    /// takes nothing more: the response it refused keeps what its extractors made
     /// of it.
     fn http<P: FnMut(Put<'_>)>(&mut self, x: &mut Readers<'_>, mut b: &[u8], put: &mut P) {
         while !b.is_empty() && self.split_spec.err == 0 {

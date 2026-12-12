@@ -585,6 +585,7 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         requests: n_requests,
         max_records: stored(u32::from(limits.records), u32::from(rq::LARGEST_RECORDS)) as u16,
         max_bytes: stored(limits.bytes, rq::MAX_BUFFER),
+        queries: (q.query.len() / rq::QUERY_SIZE) as u8,
     };
     let floors: Vec<Floors> = q.seats.iter().map(|s| seat_entry(ctx, s).map_or(Floors::SEAT, |(_, e)| e.floors())).collect();
     let (seat_floor, prover_floor) = default_fees(&floors, pool.is_some(), asked);
@@ -902,16 +903,20 @@ pub struct Reply {
 }
 
 impl Answer {
-    /// The outcome of the request whose account is `d`, its results account's bytes `results`
-    /// (empty for a request of one request).
+    /// The outcome of the request of the program `program` whose account is `d`, its results
+    /// account `results` (the address it was read at and its bytes; [`account::Results::NONE`] for a
+    /// request of one request), taken only at the address derived for the request
+    /// ([`pqtlsn_sol_wire::account::response`]).
+    ///
+    /// [`account::Results::NONE`]: pqtlsn_sol_wire::account::Results::NONE
     #[must_use]
-    pub fn read(request: Address, d: &[u8], results: &[u8]) -> Self {
+    pub fn read(program: &Address, request: Address, d: &[u8], results: pqtlsn_sol_wire::account::Results<'_>) -> Self {
         let state = d.get(rq::STATE).copied().unwrap_or(u8::MAX);
         let n = usize::from(d.get(rq::N_QUERIES).copied().unwrap_or(0));
         let a = pqtlsn_sol_wire::account::answer(d);
         let responses = (0..usize::from(d.get(rq::N_REQUESTS).copied().unwrap_or(0)))
             .map(|i| {
-                pqtlsn_sol_wire::account::response(d, &request, results, i)
+                pqtlsn_sol_wire::account::response(&crate::unseal::SolSha, program, d, &request, results, i)
                     .map(|r| Reply { date_unix: r.date_unix, values: (0..n).filter_map(|k| r.value(k)).map(|v| v.value.to_vec()).collect() })
             })
             .collect();
@@ -1032,7 +1037,7 @@ pub fn awaited(ctx: &Ctx, request: &Address, out: &Out) -> Res<Option<Answer>> {
         let slot = ctx.chain.slot()?;
         let deadline = u64_at(&d, rq::DEADLINE_SLOT);
         match d[rq::STATE] {
-            s if finish::concluded(s) => return Ok(Some(Answer::read(*request, &d, &finish::results(ctx, request, &d)?))),
+            s if finish::concluded(s) => return Ok(Some(Answer::read(&ctx.base(), *request, &d, finish::results(ctx, request, &d)?.as_results()))),
             rq::OPEN if slot >= deadline || rq::all_struck(&d) => {
                 return Err(format!("request {}: not answered by its deadline {deadline}; it expires at its settlement", b58(request)))
             }
@@ -1348,7 +1353,7 @@ fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, 
         session.receipt.disclosed_sats = Some(sats.to_vec());
         notarize::write_receipt(&receipt, &session.receipt)?;
     }
-    let mut a = Answer::read(*request, &d, &results);
+    let mut a = Answer::read(&ctx.base(), *request, &d, results.as_results());
     (a.session_s, a.prepared, a.receipt, a.landed, a.finished) = (session_s, prepared, receipt, opened.landed, opened.finished);
     Ok(After::Done(Box::new(Outcome::Answered(Box::new(a)))))
 }

@@ -1773,13 +1773,20 @@ fn a_four_request_batch_is_answered_with_per_response_results() {
     assert_eq!(values, [Some("0".into()), Some("1".into()), Some("2".into()), Some("3".into())], "each response its own value, in order");
     {
         let d = w.v.data(&req).expect("the request, open until its requester closes it");
-        let results =
-            w.v.data(&pqtlsn_sol_client::Ix::new(PROGRAM, DREGG_MINT_MAINNET, [0; 32]).pdas.results(&at32(&d, rq::REQUESTER), &req)).unwrap();
+        struct Sha;
+        impl pqtlsn_sol_wire::account::Sha256 for Sha {
+            fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
+                pqtlsn_crypto::sha2::sha256(&parts.concat())
+            }
+        }
+        let at = pqtlsn_sol_client::Ix::new(PROGRAM, DREGG_MINT_MAINNET, [0; 32]).pdas.results(&at32(&d, rq::REQUESTER), &req);
+        let data = w.v.data(&at).unwrap();
+        let results = pqtlsn_sol_wire::account::Results { address: at, data: &data };
         for i in 0..4 {
-            let r = pqtlsn_sol_wire::account::response(&d, &req, &results, i).expect("a whole response");
+            let r = pqtlsn_sol_wire::account::response(&Sha, &PROGRAM, &d, &req, results, i).expect("a whole response");
             assert_eq!(r.value(0).unwrap().value, i.to_string().as_bytes());
         }
-        assert!(pqtlsn_sol_wire::account::response(&d, &req, &results, 4).is_none());
+        assert!(pqtlsn_sol_wire::account::response(&Sha, &PROGRAM, &d, &req, results, 4).is_none());
         assert_eq!(d[rq::RESPONSES], 4);
     }
 }

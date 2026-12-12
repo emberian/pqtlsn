@@ -5,7 +5,11 @@
 //!
 //! The rules (sol-pqtlsn plan §5 and attacks A2, A4) refuse instead of skipping or guessing:
 //!
-//! * **HTTP.** Exactly one status line `HTTP/1.1 200 reason`, so every 1xx is refused. Header
+//! * **HTTP.** One final status line `HTTP/1.1 200 reason`, after any interim responses (a 1xx
+//!   other than `101`, [`interim`]), each skipped whole as RFC 9110 section 15.2 says a client
+//!   does: its head is held to the same rules (and may carry no `Content-Length` or
+//!   `Transfer-Encoding`, [`Error::InterimFraming`]), and none of its headers is the response's.
+//!   `101 Switching Protocols` and every other status are refused. Header
 //!   names are tokens matched case-insensitively; values hold VCHAR, SP and HTAB only; no obs-fold,
 //!   no bare CR or LF. One `Content-Length` (digits) or one `Transfer-Encoding: chunked`, never
 //!   both, never neither (no close-delimited body). `Content-Encoding` only as `identity`.
@@ -52,6 +56,17 @@ pub use split::Splitter;
 
 /// Longest required `Content-Type` prefix.
 pub const MAX_CTYPE: usize = 48;
+
+/// Whether `status` is an interim response's (RFC 9110 section 15.2): a 1xx other than `101
+/// Switching Protocols`, after which the connection speaks another protocol. An interim response
+/// is followed by the final response to the same request, on the same exchange; the extractor and
+/// the splitter skip its head (a 1xx ends with its header section, RFC 9112 section 6.3) and read
+/// the final response as the answer, so an interim response never counts as one and never moves
+/// a later response onto another request.
+#[must_use]
+pub const fn interim(status: u16) -> bool {
+    status >= 100 && status <= 199 && status != 101
+}
 /// Most JSON pointer segments.
 pub const MAX_SEGS: usize = 6;
 /// Most bytes of all key segments together.
@@ -696,7 +711,7 @@ impl Extractor {
                     return Err(Error::BadStatusLine);
                 }
                 self.status = self.status.saturating_mul(10).saturating_add(u16::from(b.wrapping_sub(b'0')));
-                if pos == 11 && self.status != 200 {
+                if pos == 11 && self.status != 200 && !interim(self.status) {
                     return Err(Error::BadStatus);
                 }
             }
@@ -756,6 +771,14 @@ impl Extractor {
                 if self.hdr_cand & bit(i) != 0 && usize::from(self.hpos) == name.len() {
                     id = i;
                 }
+            }
+            // An interim response's headers are not the response's: none is read, and a framing
+            // header in one is refused.
+            if interim(self.status) {
+                if id == H_CL || id == H_TE {
+                    return Err(Error::InterimFraming);
+                }
+                id = H_OTHER;
             }
             if id != H_OTHER {
                 if self.seen_hdr & bit(id) != 0 {
@@ -898,6 +921,12 @@ impl Extractor {
     }
 
     fn end_of_head(&mut self, q: &Query) -> Result<(), Error> {
+        // An interim response ends here: the final response's status line comes next, read as
+        // the first.
+        if interim(self.status) {
+            *self = Extractor::new();
+            return Ok(());
+        }
         let seen = |h: u8| self.seen_hdr & bit(h) != 0;
         if !seen(H_CT) {
             return Err(Error::MissingContentType);

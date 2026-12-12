@@ -278,7 +278,7 @@ fn main() {
         "close": ix_json(&lix.close(payer, att, associated_token(&payer, &mint))),
         "create_ata": ix_json(&pqtlsn_sol_client::create_associated_token(&payer, &seat_b, &mint)),
         "artifact": b(&artifact),
-        "flag_address": b(&lix.flag_address(&att, 1, pqtlsn_lockfile_attestation::ADVISORY)),
+        "flag_address": b(&lix.flag_of(&att, &account, 1, pqtlsn_lockfile_attestation::ADVISORY)),
         "sentry_template": {
             "crates_io": hex(&pqtlsn_registry_sentry::template_digest(&Keccak256, pqtlsn_registry_sentry::SOURCE_CRATES_IO, b"crates.io", e0.krate.as_bytes(), e0.version.as_bytes()).expect("a crates.io template")),
             "crate": e0.krate, "version": e0.version,
@@ -429,16 +429,17 @@ fn main() {
         "close_by_requester": bix.close_settled(requester, req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
         "close_by_stranger": bix.close_settled(addr(28), req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
     });
-    // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit]: the page's
-    // own requests (one request of the default limits), one that declares none (the largest, as
-    // the program stores it), and lists with declared limits.
+    // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit, queries]:
+    // the page's own requests (one request of the default limits, one query), one that declares
+    // none (the largest, as the program stores it) asking the most queries, and lists with
+    // declared limits.
     let default_fees: Vec<serde_json::Value> = [0usize, 120, 1024, 1025, 12_296, rq::MAX_TEMPLATE]
         .iter()
         .flat_map(|&n| {
             let (records, bytes) = rq::default_limits(1);
-            [(n, 1u8, records, bytes), (n, 1, 0, 0), (n, 4, 20, 30_000), (n, 32, 3, 5 * 1024)]
+            [(n, 1u8, records, bytes, 1u8), (n, 1, 0, 0, rq::MAX_QUERIES as u8), (n, 4, 20, 30_000, 5), (n, 32, 3, 5 * 1024, 1)]
         })
-        .flat_map(|(n, requests, records, bytes)| {
+        .flat_map(|(n, requests, records, bytes, queries)| {
             [false, true].map(|checked| {
                 let asked = pqtlsn_sol_wire::fees::Asked {
                     template_len: n,
@@ -446,9 +447,19 @@ fn main() {
                     requests,
                     max_records: if records == 0 { rq::LARGEST_RECORDS } else { records },
                     max_bytes: if bytes == 0 { rq::MAX_BUFFER } else { bytes },
+                    queries,
                 };
                 let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
-                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes])
+                serde_json::json!([
+                    n,
+                    checked,
+                    seat.total.to_string(),
+                    prover.expect("a pool request's").total.to_string(),
+                    requests,
+                    records,
+                    bytes,
+                    queries
+                ])
             })
         })
         .collect();

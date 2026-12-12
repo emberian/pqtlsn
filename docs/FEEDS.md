@@ -594,15 +594,22 @@ A keeper whose session began before a notice has `NOTICE_S` to record under the 
 
 `RequestWithdraw`, accounts `[funder s, sponsorship w]`, data `amount u64` (`u64::MAX` = everything). Sets
 `pending_withdraw = amount` and `pending_withdraw_at = now + NOTICE_S`, replacing any earlier request. The vault keeps
-paying bounties meanwhile.
+paying bounties meanwhile. A notice of everything is a notice of closing: once it has run it stands until
+`CloseSponsorship` (or a new request replaces it).
 
 `Withdraw`, accounts `[funder s, sponsorship w, vault w, funder_token w, mint, token_program]`:
 - requires `pending_withdraw_at ≠ 0` and `now ≥ pending_withdraw_at` (`TooEarly`);
 - transfers `min(pending_withdraw, vault balance)` to `funder_token`;
-- clears the request.
+- clears a request of an amount; a request of everything stands (above).
 
-`CloseSponsorship`, accounts `[payer s, funder w, sponsorship w, vault w, mint, token_program, topic w]`.
-- Permissionless. It requires a vault balance of 0 (`InUse`) and `funder` equal to the recorded funder.
+`CloseSponsorship`, accounts `[payer s, funder w, sponsorship w, vault w, funder_token w, mint, token_program, topic w]`.
+- Permissionless; `funder` must be the recorded funder.
+- A vault holding anything is paid out whole to `funder_token` (a DREGG account of the funder's) if the funder's
+  notice of everything has run (`TooEarly` while it runs, `InUse` without one). So a top-up anyone sends after the
+  notice, between `Withdraw` and the close for instance, goes to the funder and holds nothing open (review F3), as the
+  base program's `CloseRequest`, the escrow's and the lockfile's closes pay out what is there. The notice still means
+  what it did: no unit the funder put in leaves before keepers could see it coming for `NOTICE_S`; what arrives after
+  it is sent into a sponsorship already announced closing.
 - It closes the vault, then the account, with the rent to `funder`, and `topic.ref_count −= 1`.
 
 A funder that lost its key leaves its vault paying the bounties it was funded for. Nobody else has a claim on it.

@@ -61,6 +61,9 @@ pub mod err {
     // 15 retired (slashing). 16 retired (a withdrawal above a seat's earned fees).
     // 17 retired (a configuration).
     // 18 retired (a commitment after its claim window: there is no claim).
+    /// A seat whose key has expired (`account::seat::EXPIRY` before the slot): at `CreateRequest`
+    /// a listed seat; at `Commit` the serving seat, or one whose key expires before the release
+    /// end; at `Release` and `RotateSeatRoot` the seat.
     pub const SEAT_EXPIRED: u32 = 19;
     // 20 retired (the statement's slot, design D7).
     /// The pad and salt posted at `Commit` do not open the statement's pad commitment.
@@ -111,7 +114,8 @@ pub mod err {
     /// the one its attestation names, for good.
     pub const SEAT_ATTESTED: u32 = 32;
     /// A `Commit` with an endorsement of an attested seat whose last registration no longer counts
-    /// (`account::seat::ATTESTED_UNTIL` before the clock): it registers a fresh quote first.
+    /// (`account::seat::ATTESTED_UNTIL` before the clock): it registers a fresh quote first. At
+    /// `CreateRequest`, a listed seat in that state.
     pub const ATTESTATION_LAPSED: u32 = 33;
     /// A release token that does not open the release lock the serving seat's endorsement signed
     /// (`account::request::RELEASE_LOCK`).
@@ -522,7 +526,8 @@ const _: () = assert!(rq::RESULTS_HEAD == rq::BUFFER_HEAD);
 
 /// The requester creates a request listing 1 to [`rq::MAX_SEATS`] live seats (the accounts after
 /// `builder_token`, after a pool request's template buffer and a batch's results account; no two
-/// the same), open to a commitment by any key it allows ([`rq::may_commit`]) with any of them;
+/// the same; each one's key unexpired ([`err::SEAT_EXPIRED`]) and, if attested, its registration
+/// counting ([`err::ATTESTATION_LAPSED`])), open to a commitment by any key it allows ([`rq::may_commit`]) with any of them;
 /// nothing is reserved until that commitment. A pool request's templates are public in its
 /// template buffer, which it takes: the account the requester derives for it
 /// ([`rq::template_seed`]), its head zero, its bytes a list of [`rq::N_REQUESTS`] templates
@@ -555,11 +560,18 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     if !(1..=rq::MAX_SEATS).contains(&seats.len()) {
         return Err(e(err::SEATS));
     }
+    let (slot, unix) = chain::clock()?;
+    // Live seats only: a seat whose key has expired, or an attested one whose registration has
+    // lapsed, could never be committed with, and a request listing only such seats would hold its
+    // escrow to its deadline for nothing.
     for (i, seat) in seats.iter().enumerate() {
         check_seat(seat, id)?;
         if seats[..i].iter().any(|o| o.address() == seat.address()) {
             return Err(e(err::SEATS));
         }
+        let s = seat.try_borrow()?;
+        seat_live(&s, slot)?;
+        attestation_counts(&s, unix)?;
     }
     let n_queries = c.query.len() / rq::QUERY_SIZE;
     if c.url.len() > rq::MAX_URL || c.query.len() % rq::QUERY_SIZE != 0 || !(1..=rq::MAX_QUERIES).contains(&n_queries) || c.server_name.is_empty() {
@@ -646,7 +658,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
             return Err(e(err::QUERY));
         }
     }
-    let (slot, _) = chain::clock()?;
     // At most `MAX_DEADLINE_SLOTS` ahead: every slot the request waits for then comes (K7).
     if c.deadline_slot <= slot || c.deadline_slot - slot > rq::MAX_DEADLINE_SLOTS {
         return Err(e(err::DEADLINE));
@@ -1286,7 +1297,7 @@ fn open(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     };
     match progress {
         Progress::More => Ok(()),
-        Progress::Done(outcome) => conclude(&mut r, &req_addr, outcome, responses, slot),
+        Progress::Done(outcome) => conclude(&mut r, res.as_deref_mut().unwrap_or(&mut []), &req_addr, outcome, responses, slot),
     }
 }
 
@@ -1310,10 +1321,11 @@ fn open_err(x: OpenError) -> ProgramError {
 }
 
 /// The request's outcome, and how many responses were read whole (`responses`): the entries past
-/// them, written for responses in records that did not count, are zeroed, and with none whole so
-/// are response 0's values. Logged as the request's [`event::CONCLUDED`] event ([`request_event`]).
-fn conclude(r: &mut [u8], req: &Address, outcome: Outcome, responses: u32, slot: u64) -> ProgramResult {
-    record_outcome(r, outcome, responses, slot)?;
+/// them, written for responses in records that did not count, are zeroed, and so are their rows in
+/// the results account (`results`, empty for a single request) and, with none whole, response 0's
+/// values. Logged as the request's [`event::CONCLUDED`] event ([`request_event`]).
+fn conclude(r: &mut [u8], results: &mut [u8], req: &Address, outcome: Outcome, responses: u32, slot: u64) -> ProgramResult {
+    record_outcome(r, results, outcome, responses, slot)?;
     request_event(event::CONCLUDED, req, r, slot)
 }
 
@@ -1325,10 +1337,17 @@ fn request_event(kind: u8, req: &Address, r: &[u8], slot: u64) -> ProgramResult 
     Ok(())
 }
 
-fn record_outcome(r: &mut [u8], outcome: Outcome, responses: u32, slot: u64) -> ProgramResult {
+fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses: u32, slot: u64) -> ProgramResult {
     wr(r, rq::RESULT_SLOT, &slot.to_le_bytes())?;
     let whole = (responses as usize).min(usize::from(r[rq::N_REQUESTS]));
     r[rq::RESPONSES] = whole as u8;
+    // The rows of responses `max(whole, 1)..` in the results account: a response that ended inside
+    // a record that then failed wrote its values there (`put`), and nothing a reader takes may hold
+    // the values of a response that did not count (review F8).
+    if !results.is_empty() {
+        let from = rq::RESULTS_HEAD + whole.saturating_sub(1) * usize::from(r[rq::N_QUERIES]) * rq::RESULT_ROW_LEN;
+        results.get_mut(from..).ok_or(STATE)?.fill(0);
+    }
     {
         let Tail { head, rows, entries, .. } = tail_mut(r)?;
         entries.get_mut(whole * rq::ENTRY_LEN..).ok_or(STATE)?.fill(0);

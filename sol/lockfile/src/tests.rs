@@ -357,6 +357,23 @@ fn watch_terms_are_whole_and_seal_deposits_the_pool() {
     assert_eq!(watch_reserve(&new_att(1), 0), 0, "nothing deposited while posting");
 }
 
+/// Review F4: a flag records the created slot of the attestation it is a flag of, and an existing
+/// flag is taken only by the attestation of that created slot (an attestation made again at the
+/// same address has a later one: refused, nothing written).
+#[test]
+fn a_flag_is_the_flag_of_its_attestation_as_created() {
+    let mut d = watched(1, 500);
+    let mut f = vec![0u8; layout::flag::len(1)];
+    flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(2, true, 1_000), 200).unwrap();
+    let made = View::new(&d).unwrap().u64(layout::CREATED_SLOT);
+    assert_eq!(FlagView::new(&f).unwrap().attestation_slot(), made);
+    let mut again = d.clone();
+    again[layout::CREATED_SLOT..layout::CREATED_SLOT + 8].copy_from_slice(&(made + 1).to_le_bytes());
+    let before = f.clone();
+    assert_eq!(flag(&mut again, &mut f, &ATT, 1, YANKED, 250, &ev(0, true, 2_000), 300), Err(refuse::ACCOUNT));
+    assert_eq!(f, before, "nothing written");
+}
+
 #[test]
 fn a_flag_confirms_at_quorum_one_pays_its_requester_once_and_keeps_history() {
     let mut d = watched(1, 500);
@@ -379,7 +396,7 @@ fn a_flag_confirms_at_quorum_one_pays_its_requester_once_and_keeps_history() {
     // nothing, the same seat again neither.
     assert_eq!(flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(0, true, 900), 201), Err(refuse::NOTHING_NEW));
     assert_eq!(flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(2, true, 1_000), 202), Err(refuse::NOTHING_NEW));
-    assert_eq!(f.len(), 360, "216 + 144 x quorum");
+    assert_eq!(f.len(), 368, "224 + 144 x quorum");
     // The yank undone: recorded as the latest, nothing erased.
     flag(&mut d, &mut f, &ATT, 1, YANKED, 250, &ev(0, false, 2_000), 203).unwrap();
     let fv = FlagView::new(&f).unwrap();

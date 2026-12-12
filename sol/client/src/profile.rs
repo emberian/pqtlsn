@@ -141,11 +141,12 @@ pub struct Seat {
     /// journal beside it): present for a seat this machine runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<PathBuf>,
-    /// The least seat fee (DREGG base units) this seat works for. The six floors default to the
+    /// The least seat fee (DREGG base units) this seat works for. The eight floors default to the
     /// stock ones ([`Floors::SEAT`]: a session, under the check, a started KiB of template, a
-    /// request after the first, a response record and a response KiB beyond the allowance): the
-    /// owner's session and template floors above the cost `pqtlsn_sol_wire::fees::cost` models, the
-    /// rest the model's; 0 in all six serves any fee.
+    /// request after the first, a response record and a response KiB beyond the allowance, a
+    /// record opened beyond it and a further query's KiB): the owner's session and template floors
+    /// above the cost `pqtlsn_sol_wire::fees::cost` models, the rest the model's; 0 in all eight
+    /// serves any fee.
     #[serde(default = "seat_base", skip_serializing_if = "is_seat_base")]
     pub min_fee: u64,
     /// The least seat fee for a request under the response check, which costs the seat the check's
@@ -165,10 +166,20 @@ pub struct Seat {
     /// the three a session's floor covers (`pqtlsn_sol_wire::fees::ALLOWANCE_RECORDS`).
     #[serde(default = "seat_per_response_record", skip_serializing_if = "is_seat_per_response_record")]
     pub min_fee_per_response_record: u64,
-    /// Added for each started KiB the declared response limit allows beyond the 5 a session's
-    /// floor covers.
+    /// Added for each started KiB the declared response limit lets a prover commit (the limit and
+    /// the record that crosses it) beyond what a session's floor covers
+    /// (`pqtlsn_sol_wire::fees::ALLOWANCE_KIB`).
     #[serde(default = "seat_per_response_kb", skip_serializing_if = "is_seat_per_response_kb")]
     pub min_fee_per_response_kb: u64,
+    /// Added for each record the declared response limit allows beyond the allowance, with the
+    /// check or without: opening it on-chain (the stock seat's is 0: the `Open`s after its release
+    /// are the prover's).
+    #[serde(default = "seat_per_opened_record", skip_serializing_if = "is_seat_per_opened_record")]
+    pub min_fee_per_opened_record: u64,
+    /// Added for each query after the first, for each started KiB an `Open` budgets for the
+    /// request (`pqtlsn_sol_wire::fees::Asked::open_kib`; the stock seat's is 0).
+    #[serde(default = "seat_per_query_kb", skip_serializing_if = "is_seat_per_query_kb")]
+    pub min_fee_per_query_kb: u64,
     /// The notary daemon's configuration for `seat run` (the same type `pqtlsn notary serve
     /// --config` reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +210,8 @@ impl Default for Seat {
             min_fee_per_request: Floors::SEAT.per_request,
             min_fee_per_response_record: Floors::SEAT.per_response_record,
             min_fee_per_response_kb: Floors::SEAT.per_response_kb,
+            min_fee_per_opened_record: Floors::SEAT.per_opened_record,
+            min_fee_per_query_kb: Floors::SEAT.per_query_kb,
             serve: None,
             prover_accounts: BTreeMap::new(),
             attested: None,
@@ -217,6 +230,8 @@ impl Seat {
             per_request: self.min_fee_per_request,
             per_response_record: self.min_fee_per_response_record,
             per_response_kb: self.min_fee_per_response_kb,
+            per_opened_record: self.min_fee_per_opened_record,
+            per_query_kb: self.min_fee_per_query_kb,
         }
     }
 }
@@ -284,6 +299,34 @@ const fn seat_per_response_kb() -> u64 {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_seat_per_response_kb(v: &u64) -> bool {
     *v == Floors::SEAT.per_response_kb
+}
+const fn seat_per_opened_record() -> u64 {
+    Floors::SEAT.per_opened_record
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_opened_record(v: &u64) -> bool {
+    *v == Floors::SEAT.per_opened_record
+}
+const fn seat_per_query_kb() -> u64 {
+    Floors::SEAT.per_query_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_query_kb(v: &u64) -> bool {
+    *v == Floors::SEAT.per_query_kb
+}
+const fn prover_per_opened_record() -> u64 {
+    Floors::PROVER.per_opened_record
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_opened_record(v: &u64) -> bool {
+    *v == Floors::PROVER.per_opened_record
+}
+const fn prover_per_query_kb() -> u64 {
+    Floors::PROVER.per_query_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_query_kb(v: &u64) -> bool {
+    *v == Floors::PROVER.per_query_kb
 }
 const fn prover_per_request() -> u64 {
     Floors::PROVER.per_request
@@ -387,8 +430,8 @@ fn is_zero(v: &u64) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prover {
-    /// The least prover fee (DREGG base units) it answers for. The six floors default to the
-    /// stock ones ([`Floors::PROVER`], made as a seat's: [`Seat::min_fee`]); 0 in all six answers
+    /// The least prover fee (DREGG base units) it answers for. The eight floors default to the
+    /// stock ones ([`Floors::PROVER`], made as a seat's: [`Seat::min_fee`]); 0 in all eight answers
     /// for any fee.
     #[serde(default = "prover_base", skip_serializing_if = "is_prover_base")]
     pub min_fee: u64,
@@ -407,10 +450,19 @@ pub struct Prover {
     /// the three a session's floor covers (`pqtlsn_sol_wire::fees::ALLOWANCE_RECORDS`).
     #[serde(default = "prover_per_response_record", skip_serializing_if = "is_prover_per_response_record")]
     pub min_fee_per_response_record: u64,
-    /// Added for each started KiB the declared response limit allows beyond the 5 a session's
-    /// floor covers.
+    /// Added for each started KiB the declared response limit lets a prover commit (the limit and
+    /// the record that crosses it) beyond what a session's floor covers
+    /// (`pqtlsn_sol_wire::fees::ALLOWANCE_KIB`): uploading and opening it too.
     #[serde(default = "prover_per_response_kb", skip_serializing_if = "is_prover_per_response_kb")]
     pub min_fee_per_response_kb: u64,
+    /// Added for each record the declared response limit allows beyond the allowance, with the
+    /// check or without: opening it on-chain, in the `Open`s after the seat's first.
+    #[serde(default = "prover_per_opened_record", skip_serializing_if = "is_prover_per_opened_record")]
+    pub min_fee_per_opened_record: u64,
+    /// Added for each query after the first, for each started KiB an `Open` budgets for the
+    /// request (`pqtlsn_sol_wire::fees::Asked::open_kib`): every query reads every byte.
+    #[serde(default = "prover_per_query_kb", skip_serializing_if = "is_prover_per_query_kb")]
+    pub min_fee_per_query_kb: u64,
     /// The largest bond (DREGG base units) it posts with a commitment.
     #[serde(default = "default_max_bond")]
     pub max_bond: u64,
@@ -442,6 +494,8 @@ impl Default for Prover {
             min_fee_per_request: Floors::PROVER.per_request,
             min_fee_per_response_record: Floors::PROVER.per_response_record,
             min_fee_per_response_kb: Floors::PROVER.per_response_kb,
+            min_fee_per_opened_record: Floors::PROVER.per_opened_record,
+            min_fee_per_query_kb: Floors::PROVER.per_query_kb,
             max_bond: default_max_bond(),
             servers: None,
             seats: Vec::new(),
@@ -555,6 +609,8 @@ impl Prover {
             per_request: self.min_fee_per_request,
             per_response_record: self.min_fee_per_response_record,
             per_response_kb: self.min_fee_per_response_kb,
+            per_opened_record: self.min_fee_per_opened_record,
+            per_query_kb: self.min_fee_per_query_kb,
         }
     }
 }
@@ -621,7 +677,7 @@ const fn default_direct_wait_s() -> u64 {
 }
 
 /// The default `max_bond`: the bond (a seat fee and its 5% builders' share) of a stock seat's floor
-/// for the longest checked template with the expected response (364.14 DREGG), so the stock daemon
+/// for the longest checked template with the default limits (377.79 DREGG), so the stock daemon
 /// serves every such request a client prices for stock seats; an honest prover's bond comes back
 /// on every outcome but FAULTED.
 const fn default_max_bond() -> u64 {
@@ -835,7 +891,7 @@ mine = "FB5y"
         let p: Profiles = toml::from_str(ONE).unwrap();
         assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::SEAT);
         assert_eq!(toml::from_str::<Prover>("poll_s = 5").unwrap().floors(), Floors::PROVER);
-        let free = ONE.replacen("tcp = \"127.0.0.1:47910\"", "tcp = \"127.0.0.1:47910\"\nmin_fee = 0\nmin_fee_checked = 0\nmin_fee_per_kb = 0\nmin_fee_per_request = 0\nmin_fee_per_response_record = 0\nmin_fee_per_response_kb = 0", 1);
+        let free = ONE.replacen("tcp = \"127.0.0.1:47910\"", "tcp = \"127.0.0.1:47910\"\nmin_fee = 0\nmin_fee_checked = 0\nmin_fee_per_kb = 0\nmin_fee_per_request = 0\nmin_fee_per_response_record = 0\nmin_fee_per_response_kb = 0\nmin_fee_per_opened_record = 0\nmin_fee_per_query_kb = 0", 1);
         let p: Profiles = toml::from_str(&free).unwrap();
         assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::NONE);
         let text = toml::to_string_pretty(&p).unwrap();

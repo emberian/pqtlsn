@@ -248,6 +248,8 @@ impl<'a> Consumer<'a> {
             requests: 1,
             max_records: limits.records,
             max_bytes: limits.bytes,
+            // Its one query (`a.query`, encoded below).
+            queries: 1,
         };
         let floors = [crate::answer::seat_entry(self.ctx, &seat).map_or(pqtlsn_sol_wire::fees::Floors::SEAT, |(_, e)| e.floors())];
         let (seat_floor, prover_floor) = crate::answer::default_fees(&floors, true, asked);

@@ -444,7 +444,12 @@ impl World {
         let source = if kind == la::ADVISORY { self.osv_sentry } else { self.sentry };
         let at = self.at(request);
         let reading = if kind == la::ADVISORY { FlagReading::Advisory { first: 0, n: 3 } } else { FlagReading::Yank(&at) };
-        self.send(&[self.att_ix.flag(stranger.pubkey(), att, index, kind, source, request, reading, tokens)], &stranger, &[])
+        self.send(&[self.att_ix.flag(stranger.pubkey(), att, self.made(&att), index, kind, source, request, reading, tokens)], &stranger, &[])
+    }
+
+    /// The created slot of the attestation at `att` (`layout::CREATED_SLOT`): its flags' seeds hold it.
+    fn made(&self, att: &Address) -> u64 {
+        View::new(&self.view(att)).unwrap().u64(L::CREATED_SLOT)
     }
 
     /// `Sweep` of lock3's three entries with the batch reading `request`, sent by a stranger.
@@ -492,7 +497,11 @@ impl World {
 
     /// Create and post `lock`, the payer signing as the subject's upgrade authority when `signed`.
     fn attest(&mut self, lock: &Lock, quorum: u8, signed: bool) -> Result<Address, String> {
-        let att = Keypair::new();
+        self.attest_at(&Keypair::new(), lock, quorum, signed)
+    }
+
+    /// [`Self::attest`] at the address of the key pair `att`.
+    fn attest_at(&mut self, att: &Keypair, lock: &Lock, quorum: u8, signed: bool) -> Result<Address, String> {
         let lists = Lists {
             seats: self.seats[..self.listed.min(self.seats.len())].to_vec(),
             images: self.images.clone(),
@@ -512,7 +521,7 @@ impl World {
         let terms = lf::Terms { subject: self.subject, quorum, lists: &lists, bounty: BOUNTY, deadline_slots: DEADLINE, watch: self.watch };
         let create = self.att_ix.create(p, att.pubkey(), self.sentry, program_data(&self.subject), signed.then_some(p), &terms, lock)?;
         let payer = self.payer.insecure_clone();
-        let create_cu = self.send(&[create_account, create], &payer, &[&att])?;
+        let create_cu = self.send(&[create_account, create], &payer, &[att])?;
         let mut post_cu = 0;
         for b in self.post_batches(lock, &att.pubkey()) {
             post_cu = post_cu.max(self.send_v1(&[self.att_ix.post(p, att.pubkey(), &b)], &payer)?);
@@ -989,7 +998,11 @@ fn a_real_closure_is_posted_sealed_and_filled_and_measured() {
     w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
     let sweep_cu = w.send(&[w.att_ix.sweep(s.pubkey(), att, w.osv_sentry, req, 0, n as u16)], &s, &[]).unwrap();
     let flag_cu = w
-        .send(&[w.att_ix.flag(s.pubkey(), att, 7, la::ADVISORY, w.osv_sentry, req, FlagReading::Advisory { first: 0, n: n as u16 }, &[])], &s, &[])
+        .send(
+            &[w.att_ix.flag(s.pubkey(), att, w.made(&att), 7, la::ADVISORY, w.osv_sentry, req, FlagReading::Advisory { first: 0, n: n as u16 }, &[])],
+            &s,
+            &[],
+        )
         .unwrap();
     let d = w.view(&att);
     let v = View::new(&d).unwrap();
@@ -1024,7 +1037,7 @@ fn complete_watched(w: &mut World) -> Address {
 }
 
 fn flag_view(w: &World, att: &Address, index: u16, kind: u8) -> Vec<u8> {
-    w.svm.get_account(&w.att_ix.flag_address(att, index, kind)).unwrap().data
+    w.svm.get_account(&w.att_ix.flag_address(att, w.made(att), index, kind)).unwrap().data
 }
 
 /// One OSV batch reading of every entry: Sweep records the negatives (anyhow, log) and the one
@@ -1061,7 +1074,7 @@ fn a_batch_reading_sweeps_every_entry_and_raises_one_advisory_flag() {
     let view = View::new(&d).unwrap();
     assert_eq!((view.state(), view.u64(L::FLAG_PAID)), (la::COMPLETE, 2 * FLAG_BOUNTY), "an advisory is not a mismatch");
     let f = flag_view(&w, &att, 2, la::ADVISORY);
-    assert_eq!(f.len(), L::flag::len(1), "a flag of a quorum-1 attestation: 328 bytes");
+    assert_eq!(f.len(), L::flag::len(1), "a flag of a quorum-1 attestation: 368 bytes");
     let fv = la::FlagView::new(&f).unwrap();
     assert_eq!((fv.confirmed(), fv.id(), fv.attestation(), fv.index()), (true, &b"RUSTSEC-2026-0009"[..], att, 2));
     assert_eq!(fv.evidence(0).map(|e| (e.seat, e.request, e.requester, e.date)), Some((w.seats[2], adv, r2, date)));
@@ -1095,15 +1108,15 @@ fn a_batch_is_tied_to_the_entries_by_the_template_and_to_the_sources_keys_and_se
     let yank = w.fulfilled_y("log", "0.4.10", 1, &[0xb2; 32], &r, b"true", NOW as u64 - 5);
     let s = Keypair::new();
     w.svm.airdrop(&s.pubkey(), 1_000_000_000).unwrap();
-    let ix = w.att_ix.flag(s.pubkey(), att, 1, la::ADVISORY, w.sentry, yank, FlagReading::Advisory { first: 0, n: 3 }, &[t]);
+    let ix = w.att_ix.flag(s.pubkey(), att, w.made(&att), 1, la::ADVISORY, w.sentry, yank, FlagReading::Advisory { first: 0, n: 3 }, &[t]);
     assert_eq!(code(&w.send(&[ix], &s, &[]).unwrap_err()), la::refuse::SENTRY);
     // A batch reading offered as a yank.
     let adv = w.batch3(&[(1, b"RUSTSEC-2026-0009")], 1, &r, NOW as u64 - 5);
     assert_eq!(code(&w.flag(att, 1, la::YANKED, adv, &[t]).unwrap_err()), la::refuse::EVIDENCE);
     // The batch named for entries 0..2 (the reading covers 0..3); an entry outside the range.
-    let ix = w.att_ix.flag(s.pubkey(), att, 1, la::ADVISORY, w.osv_sentry, adv, FlagReading::Advisory { first: 0, n: 2 }, &[t]);
+    let ix = w.att_ix.flag(s.pubkey(), att, w.made(&att), 1, la::ADVISORY, w.osv_sentry, adv, FlagReading::Advisory { first: 0, n: 2 }, &[t]);
     assert_eq!(code(&w.send(&[ix], &s, &[]).unwrap_err()), la::refuse::EVIDENCE);
-    let ix = w.att_ix.flag(s.pubkey(), att, 2, la::ADVISORY, w.osv_sentry, adv, FlagReading::Advisory { first: 0, n: 2 }, &[t]);
+    let ix = w.att_ix.flag(s.pubkey(), att, w.made(&att), 2, la::ADVISORY, w.osv_sentry, adv, FlagReading::Advisory { first: 0, n: 2 }, &[t]);
     assert_eq!(code(&w.send(&[ix], &s, &[]).unwrap_err()), la::refuse::INDEX);
     // A seat the attestation does not accept, though the sentry might.
     w.seats.push(unique());
@@ -1144,6 +1157,7 @@ fn an_attestation_filled_and_closed_leaves_only_the_stated_rent() {
     let payer = w.payer.insecure_clone();
     let escrow = w.att_ix.escrow(&att);
     let back = w.svm.get_balance(&att).unwrap() + w.svm.get_balance(&escrow).unwrap();
+    let made = w.made(&att);
     let before = w.svm.get_balance(&payer.pubkey()).unwrap();
     w.send(&[w.att_ix.close(payer.pubkey(), att, w.payer_token)], &payer, &[]).unwrap();
     assert_eq!(w.svm.get_balance(&payer.pubkey()).unwrap(), before + back - 5_000, "the attestation's and the escrow's rent, back");
@@ -1158,7 +1172,7 @@ fn an_attestation_filled_and_closed_leaves_only_the_stated_rent() {
         stays += a.lamports;
     }
     for (i, kind) in [(1, la::YANKED), (2, la::ADVISORY)] {
-        let f = w.svm.get_account(&w.att_ix.flag_address(&att, i, kind)).unwrap();
+        let f = w.svm.get_account(&w.att_ix.flag_address(&att, made, i, kind)).unwrap();
         assert_eq!(f.data.len(), L::flag::len(1));
         want += w.svm.minimum_balance_for_rent_exemption(L::flag::len(1));
         stays += f.lamports;
@@ -1199,8 +1213,61 @@ fn the_watch_pool_stays_for_keepers_until_the_watch_ends() {
     let before = balance(&w.svm, &w.payer_token);
     w.send(&[w.att_ix.reclaim(att, w.payer_token)], &s, &[]).unwrap();
     assert_eq!(balance(&w.svm, &w.payer_token) - before, POOL - FLAG_BOUNTY);
+    let made = w.made(&att);
     w.send(&[w.att_ix.close(payer.pubkey(), att, w.payer_token)], &payer, &[]).unwrap();
-    assert!(w.svm.get_account(&w.att_ix.flag_address(&att, 1, la::YANKED)).is_some(), "flags outlive the attestation");
+    assert!(w.svm.get_account(&w.att_ix.flag_address(&att, made, 1, la::YANKED)).is_some(), "flags outlive the attestation");
+}
+
+/// Review F4: a flag is the flag of an attestation as created, not of whatever is at its address
+/// later. Attestation A at key K confirms a yank flag on entry 1 (log 0.4.10) and pays its bounty;
+/// A closes (not in the slot it was created in: the payer waits one); the payer makes B at K, whose
+/// entry 1 is another version (log 0.4.11). A yank reading of B's entry 1 creates a fresh flag,
+/// confirms it and pays its bounty from B's pool: B's flag address is not A's (the created slot is
+/// in the seeds), and A's flag stays where it was, naming A's created slot.
+#[test]
+fn an_attestation_made_again_at_its_address_inherits_no_flag() {
+    let mut w = World::new();
+    w.watch = lf::Watch { flag_bounty: FLAG_BOUNTY, pool: POOL, slots: WATCH, osv_sentry: Some(w.osv_sentry) };
+    let key = Keypair::new();
+    let payer = w.payer.insecure_clone();
+    // A, complete, its yank flag on log confirmed and paid.
+    let a = w.attest_at(&key, &lock3(), 1, false).unwrap();
+    w.seal(a).unwrap();
+    let (k, t) = keeper(&mut w);
+    for (i, e) in lock3().entries.iter().enumerate() {
+        let req = w.record(&k, &e.krate, &e.version, 0, &e.checksum, &k.pubkey()).unwrap();
+        w.fill(a, req, t, i as u16).unwrap();
+    }
+    let yank = w.record_y(&k, "log", "0.4.10", 1, &[0xb2; 32], &k.pubkey(), b"true").unwrap();
+    let paid = balance(&w.svm, &t);
+    w.flag(a, 1, la::YANKED, yank, &[t]).unwrap();
+    assert_eq!(balance(&w.svm, &t) - paid, FLAG_BOUNTY);
+    let made_a = w.made(&a);
+    let flag_a = w.att_ix.flag_address(&a, made_a, 1, la::YANKED);
+    w.warp(WATCH + 1);
+    w.send(&[w.att_ix.close(payer.pubkey(), a, w.payer_token)], &payer, &[]).unwrap();
+    // B at K: entry 1 another version of log.
+    let lock_b = lock_of(vec![entry("anyhow", "1.0.93", 0xa1), entry("log", "0.4.11", 0xb3), entry("serde", "1.0.215", 0xc3)]);
+    let b = w.attest_at(&key, &lock_b, 1, false).unwrap();
+    assert_eq!(b, a, "the same address");
+    // Not closed in the slot it was made in (so a later B has a later created slot).
+    assert_eq!(code(&w.send(&[w.att_ix.close(payer.pubkey(), b, w.payer_token)], &payer, &[]).unwrap_err()), la::refuse::NOT_YET);
+    w.seal(b).unwrap();
+    let made_b = w.made(&b);
+    assert!(made_b > made_a);
+    let flag_b = w.att_ix.flag_address(&b, made_b, 1, la::YANKED);
+    assert_ne!(flag_b, flag_a);
+    let yank_b = w.record_y(&k, "log", "0.4.11", 1, &[0xb3; 32], &k.pubkey(), b"true").unwrap();
+    let paid = balance(&w.svm, &t);
+    w.flag(b, 1, la::YANKED, yank_b, &[t]).unwrap();
+    assert_eq!(balance(&w.svm, &t) - paid, FLAG_BOUNTY, "B's first confirmation pays its bounty");
+    let fb = flag_view(&w, &b, 1, la::YANKED);
+    let fv = la::FlagView::new(&fb).unwrap();
+    assert_eq!((fv.confirmed(), fv.n_counted(), fv.attestation_slot(), fv.evidence(0).unwrap().request), (true, 1, made_b, yank_b));
+    let fa = w.svm.get_account(&flag_a).unwrap().data;
+    let fv = la::FlagView::new(&fa).unwrap();
+    assert_eq!((fv.attestation(), fv.attestation_slot(), fv.evidence(0).unwrap().request), (a, made_a, yank), "A's flag stays, A's");
+    assert_eq!(u32::from_le_bytes(w.view(&b)[L::N_CONFIRMED..L::N_CONFIRMED + 4].try_into().unwrap()), 1, "B counts its own flag only");
 }
 
 // --- seats accepted by image and platform, provers, and the brake --------------------------
@@ -1377,8 +1444,9 @@ fn removing_the_image_stops_new_readings_and_keeps_old_ones() {
 /// recomputes the list digest and checks the entry's template at that index), and each is
 /// recorded in its artifact the same way. The controls: a response named for another entry, the
 /// list in another order, another request's results account and bytes in an account the base
-/// program does not own are refused, and nothing of them is counted. (Only `CreateRequest` writes
-/// a base-program account whose head names the request, at the seeded address it checks.)
+/// program does not own are refused, and nothing of them is counted. (A base-program account whose
+/// head names the request at the results account's length is not enough: the request's response
+/// buffer is one, `a_response_buffer_shaped_as_the_results_account_is_not_read_for_it`.)
 #[test]
 fn a_batch_of_checksum_readings_fills_each_entry_from_its_own_response() {
     use pqtlsn_sol_client::sentry::At;
@@ -1425,4 +1493,52 @@ fn a_batch_of_checksum_readings_fills_each_entry_from_its_own_response() {
         let h = pqtlsn_registry_sentry::History::read(&w.svm.get_account(&w.artifact(krate, version)).unwrap().data).unwrap();
         assert_eq!((h.count, h.first.request), (1, req), "{krate} recorded from response {i}");
     }
+}
+
+/// Review F1: `Commit` sets the request's response buffer's head to the request, and its submitter
+/// chooses its length, so with four requests of the lockfile's five queries a buffer of
+/// `BUFFER_RECORDS` and 1,012 bytes of records is a base-program account with the results
+/// account's head and length (`32 + 3 x 5 x 136`), its rows of response 3 lying wholly in the
+/// committed records. `Fill` and `Record` take a results account only at the address derived for
+/// the request (`create_with_seed(requester, results_seed(request), base program)`): the same bytes
+/// at the buffer's address are refused and count nothing; at the derived address they count.
+#[test]
+fn a_response_buffer_shaped_as_the_results_account_is_not_read_for_it() {
+    use pqtlsn_sol_client::sentry::At;
+    const RECORDS: usize = 1_012;
+    const { assert!(rq::BUFFER_RECORDS + RECORDS == rq::results_len(4, rs::N_QUERIES) && RECORDS as u32 <= rq::MAX_COMMITTED) };
+    let mut w = World::new();
+    let lock =
+        lock_of(vec![entry("anyhow", "1.0.93", 0xa1), entry("itoa", "1.0.14", 0xd4), entry("log", "0.4.10", 0xb2), entry("serde", "1.0.215", 0xc3)]);
+    let att = w.attest(&lock, 1, false).unwrap();
+    w.seal(att).unwrap();
+    let k = Keypair::new();
+    w.svm.airdrop(&k.pubkey(), 1_000_000_000).unwrap();
+    let t = token_acct(&mut w.svm, &k.pubkey(), 0);
+    let names: Vec<(&str, &str, [u8; 32])> = lock.entries.iter().map(|e| (e.krate.as_str(), e.version.as_str(), e.checksum)).collect();
+    let (req, digests, results) = w.fulfilled_list(&names, 0, &k.pubkey(), NOW as u64 - 5);
+    // The request's response buffer under its submitter (the requester, proving itself here),
+    // holding the results account's bytes: head, length and rows alike.
+    let bytes = w.svm.get_account(&results).unwrap().data;
+    assert_eq!(bytes.len(), rq::BUFFER_RECORDS + RECORDS);
+    let buffer = pqtlsn_sol_client::Pdas { program: w.sol }.buffer(&k.pubkey(), &req);
+    w.svm.set_account(buffer, account(&w.sol, 10_000_000, bytes)).unwrap();
+    let at = |results: Address| At { index: 3, digests: digests.clone(), results };
+    let fill = |w: &mut World, at: &At| {
+        let ix = w.att_ix.fill(att, w.sentry, req, t, 3, at);
+        w.send(&[ix], &k, &[])
+    };
+    assert_eq!(code(&fill(&mut w, &at(buffer)).unwrap_err()), la::refuse::EVIDENCE, "Fill: the response buffer is not the results account");
+    let (krate, version, _) = names[3];
+    w.track(krate, version);
+    let record = |w: &mut World, at: &At| {
+        let ix = w.sentry_ix().record(k.pubkey(), w.sentry, w.artifact(krate, version), req, at);
+        w.send(&[ix], &k, &[])
+    };
+    assert_eq!(code(&record(&mut w, &at(buffer)).unwrap_err()), rs::refuse::NO_RESPONSE, "Record: the response buffer is not the results account");
+    assert_eq!((balance(&w.svm, &t), w.history(krate, version).count), (0, 0), "nothing counted, nothing recorded");
+    // The control: the same bytes at the derived address.
+    fill(&mut w, &at(results)).unwrap();
+    record(&mut w, &at(results)).unwrap();
+    assert_eq!((balance(&w.svm, &t), w.history(krate, version).count), (BOUNTY, 1));
 }

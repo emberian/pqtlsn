@@ -778,13 +778,14 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     assert.deepEqual([0, 1, 2].map((k) => M.b58encode(create.data.subarray(pAt + 1 + 32 * k, pAt + 33 + 32 * k))), [prover, listed[0], listed[2]], "the pool prover first, the bet's other listed provers after it");
     assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
     assert.equal(u64(field("seat_fee")), M.es.defaultFees(M.L, M.es.getTemplate(url).encoded.length, true).seat, "left blank: the stock seat floor for its template, checked, as the CLI offers it");
-    // One request of the default response limits (layouts.json's), which the floor's session
-    // term covers: the checked session and one started KiB of template, nothing for the response
-    // (the formula's terms for it, each its count beyond the allowance, are zero).
+    // One request of the default response limits (layouts.json's) and one query, which the
+    // floor's session term covers: the checked session and one started KiB of template, nothing
+    // for the response (the formula's terms for it, each its count beyond the allowance, are
+    // zero; the byte limit counted with the record that crosses it).
     const Fs = M.L.fees.SEAT, Fc = M.L.request_consts, KIB = M.L.fees.KIB;
     const beyond = (n, allowance) => BigInt(Math.max(n - allowance, 0));
-    const floor = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + beyond(Fc.DEFAULT_RESPONSE_RECORDS, M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD)
-      + beyond(Math.ceil(Fc.DEFAULT_RESPONSE_BYTES / KIB), M.L.fees.ALLOWANCE_KIB) * BigInt(Fs.PER_RESPONSE_KB);
+    const floor = BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB) + beyond(Fc.DEFAULT_RESPONSE_RECORDS, M.L.fees.ALLOWANCE_RECORDS) * BigInt(Fs.PER_RESPONSE_RECORD + Fs.PER_OPENED_RECORD)
+      + beyond(Math.ceil((Fc.DEFAULT_RESPONSE_BYTES + M.L.fees.PAST_LIMIT) / KIB), M.L.fees.ALLOWANCE_KIB) * BigInt(Fs.PER_RESPONSE_KB);
     assert.equal(u64(field("seat_fee")), floor, "the checked session, its one started KiB and the default response limits");
     assert.equal(floor, BigInt(Fs.CHECKED) + BigInt(Fs.PER_KB), "the default limits are the allowance");
     const le = (v, n) => Array.from({ length: n }, (_, i) => Number((BigInt(v) >> BigInt(8 * i)) & 255n));

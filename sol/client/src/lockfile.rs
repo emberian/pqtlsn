@@ -153,7 +153,7 @@ pub fn closure_objection(att: &[u8], lock: &Lock, allow_others: bool) -> Option<
 /// (`request::escrow_total`, the fees and the builders' shares, at the stock floors
 /// `pqtlsn_sol_wire::fees::Floors` of a checked request of [`crate::cli::sentry::checksum_batch`]
 /// readings of [`crate::cli::sentry::VERSION_RESPONSE`] bytes each, declaring the largest byte
-/// limit), divided by the readings. With no prover listed the keeper proves itself (a self
+/// limit, asking the crates.io sentry's queries), divided by the readings. With no prover listed the keeper proves itself (a self
 /// request); with provers listed it names one in a pool request, whose template list is priced
 /// too. The default `--bounty` and `--flag-bounty` of `lockfile attest`.
 #[must_use]
@@ -168,6 +168,7 @@ pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
         requests: n as u8,
         max_records: (3 * n + 2).min(usize::from(rq::LARGEST_RECORDS)) as u16,
         max_bytes: rq::MAX_BUFFER,
+        queries: pqtlsn_registry_sentry::n_queries(pqtlsn_registry_sentry::SOURCE_CRATES_IO) as u8,
     };
     let (prover, template_len) = if lists.provers.is_empty() {
         (0, 0)
@@ -319,12 +320,20 @@ impl AttIx {
         self.ix(accounts, vec![5])
     }
 
-    /// The flag `["flag", attestation, index, kind]`.
-    pub fn flag_address(&self, att: &Address, index: u16, kind: u8) -> Address {
-        crate::pda(&[la::layout::FLAG_SEED, att, &index.to_le_bytes(), &[kind]], &self.program)
+    /// The flag `["flag", attestation, its created slot, index, kind]` of the attestation at `att`
+    /// created at slot `made` (`la::layout::CREATED_SLOT`): an attestation made again at the same
+    /// address has other flag addresses.
+    pub fn flag_address(&self, att: &Address, made: u64, index: u16, kind: u8) -> Address {
+        crate::pda(&[la::layout::FLAG_SEED, att, &made.to_le_bytes(), &index.to_le_bytes(), &[kind]], &self.program)
     }
 
-    /// `Flag {index, kind}` with the reading `reading` of `request` under
+    /// [`Self::flag_address`] of the attestation at `att` whose data is `d`.
+    pub fn flag_of(&self, att: &Address, d: &[u8], index: u16, kind: u8) -> Address {
+        self.flag_address(att, la::View(d).u64(la::layout::CREATED_SLOT), index, kind)
+    }
+
+    /// `Flag {index, kind}` of the attestation at `att` created at slot `made` with the reading
+    /// `reading` of `request` under
     /// `source_sentry` (the attestation's sentry for a yank, its OSV sentry for an advisory),
     /// `payer` paying a new flag's rent. A flag's confirmation while
     /// the pool pays needs `requester_tokens`, one per counted seat in the order counted
@@ -334,6 +343,7 @@ impl AttIx {
         &self,
         payer: Address,
         att: Address,
+        made: u64,
         index: u16,
         kind: u8,
         source_sentry: Address,
@@ -350,7 +360,7 @@ impl AttIx {
         let mut accounts = vec![
             AccountMeta::writable_signer(payer),
             w(att),
-            w(self.flag_address(&att, index, kind)),
+            w(self.flag_address(&att, made, index, kind)),
             r(source_sentry),
             r(request),
             r(results),
@@ -399,11 +409,14 @@ pub fn flag_payees(att: &[u8], flag: Option<&[u8]>, counts_as: &[u8; 32], reques
     }
 }
 
-/// The flags of `program` (the attestation program), of `attestation` if given: `(address, data)`.
-pub fn flags(chain: &crate::net::Chain, program: &Address, attestation: Option<&Address>) -> crate::profile::Res<Vec<(Address, Vec<u8>)>> {
+/// The flags of `program` (the attestation program), of `attestation` if given (its address and
+/// created slot: the flags of an attestation closed and made again at that address are not its):
+/// `(address, data)`.
+pub fn flags(chain: &crate::net::Chain, program: &Address, attestation: Option<(&Address, u64)>) -> crate::profile::Res<Vec<(Address, Vec<u8>)>> {
     let mut filters = vec![serde_json::json!({"memcmp": {"offset": 0, "bytes": base58(&la::layout::flag::MAGIC)}})];
-    if let Some(a) = attestation {
+    if let Some((a, made)) = attestation {
         filters.push(serde_json::json!({"memcmp": {"offset": la::layout::flag::ATTESTATION, "bytes": base58(a)}}));
+        filters.push(serde_json::json!({"memcmp": {"offset": la::layout::flag::ATTESTATION_SLOT, "bytes": base58(&made.to_le_bytes())}}));
     }
     chain.program_accounts(program, serde_json::Value::Array(filters))
 }
@@ -496,12 +509,13 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
     }
 
     /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
-    /// default: its share of one checked batch request of 21 readings of 3,028 bytes, each term of
-    /// the floor written out here (the checked session, 20 more requests, the 65 records and 66
-    /// started KiB of its limits beyond the allowance), with the builders' 5%: at the stock
-    /// floors 321.216 DREGG proving itself, 15.296 a reading (81.9 a reading when every reading
-    /// was its own request); with a prover named, the prover's fee and the template list's bytes
-    /// too, 836.346 DREGG, 39.826 a reading.
+    /// default: its share of one checked batch request of 21 readings of 3,028 bytes, five
+    /// queries, each term of the floor written out here (the checked session, 20 more requests,
+    /// the 62 records beyond the allowance checked and opened, the 60 started KiB beyond it of the
+    /// largest limit and its crossing record, four more queries over the KiB an `Open` budgets),
+    /// with the builders' 5%: at the stock floors 334.74 DREGG proving itself, 15.94 a reading;
+    /// with a prover named, the prover's fee and the template list's bytes too, 910.581 DREGG,
+    /// 43.361 a reading.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
         use pqtlsn_sol_wire::account::request as rq;
@@ -509,13 +523,16 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
         let per = crate::cli::sentry::VERSION_RESPONSE;
         assert_eq!((per, crate::cli::sentry::checksum_batch(per)), (3_028, 21));
         let n = 21u64;
-        let (records, kib) = (3 * n + 2, u64::from(rq::MAX_BUFFER).div_ceil(KIB));
+        let committed = u64::from(rq::MAX_BUFFER) + u64::from(rq::MAX_RECORD);
+        let (records, kib, queries) = (3 * n + 2, committed.div_ceil(KIB), 5);
+        let open_kib = (committed + (records + 1) * u64::from(pqtlsn_sol_wire::ix::RECORD_COST)).div_ceil(KIB);
         let floor = |f: Floors, template_len: u64| {
             f.checked.max(f.base)
                 + f.per_kb * template_len.div_ceil(KIB)
                 + f.per_request * (n - 1)
-                + f.per_response_record * (records - ALLOWANCE_RECORDS)
+                + (f.per_response_record + f.per_opened_record) * (records - ALLOWANCE_RECORDS)
                 + f.per_response_kb * (kib - ALLOWANCE_KIB)
+                + f.per_query_kb * (queries - 1) * open_kib
         };
         let share = |prover, seat| rq::escrow_total(prover, seat).unwrap().div_ceil(n);
         let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };

@@ -104,12 +104,13 @@ pub const MAX_RESPONSE_LEN: usize = 1 << 24;
 pub const MAX_RESPONSE_CEILING: usize = crate::net::MAX_TCP_FRAME / 2;
 
 /// The [`Config::max_response_len`] a response limit of `max_records` records and `max_bytes`
-/// bytes needs: every record within the limit and the one that crosses it (at most
-/// `5 + MAX_PAYLOAD` bytes), each relayed after its four-byte length ([`crate::quorum::frame_records`]).
+/// bytes needs: every record within the limit and the one that crosses it
+/// ([`pqtlsn_wire::records::committed_ceiling`], the bytes the fee is priced on), each relayed after
+/// its four-byte length ([`crate::quorum::frame_records`]).
 #[must_use]
 pub fn response_ceiling(max_records: u32, max_bytes: u32) -> usize {
     let records = usize::try_from(max_records).unwrap_or(usize::MAX).saturating_add(1);
-    let bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX).saturating_add(5 + pqtlsn_wire::records::MAX_PAYLOAD);
+    let bytes = usize::try_from(pqtlsn_wire::records::committed_ceiling(max_bytes)).unwrap_or(usize::MAX);
     bytes.saturating_add(records.saturating_mul(4))
 }
 

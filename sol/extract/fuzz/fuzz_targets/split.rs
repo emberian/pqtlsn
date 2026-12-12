@@ -45,6 +45,7 @@ fn framing(e: Error) -> bool {
             | BadChunkSize
             | ChunkExtension
             | BadChunkTerminator
+            | InterimFraming
             | Trailers
     )
 }

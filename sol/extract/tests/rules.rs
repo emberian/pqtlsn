@@ -30,17 +30,39 @@ fn control_extracts_number_and_lengths() {
 #[test]
 fn status_must_be_200() {
     ok(&price_q(), &json_resp(PRICE));
-    for code in ["404 Not Found", "201 Created", "100 Continue", "103 Early Hints", "204 No Content", "999 X"] {
+    for code in ["404 Not Found", "201 Created", "101 Switching Protocols", "204 No Content", "999 X", "099 X"] {
         let r = with_head(&format!("HTTP/1.1 {code}\r\n{}Content-Length: {}\r\n\r\n", ct(), PRICE.len()), PRICE);
         refused(&price_q(), &r, Error::BadStatus);
     }
 }
 
+/// An interim response (a 1xx but `101`) before the 200 is skipped and the 200 is the answer, as
+/// RFC 9110 section 15.2 says a client reads it: one or several, with headers or none. Its head is
+/// held to the head rules and frames nothing (a `Content-Length` or `Transfer-Encoding` in it is
+/// `InterimFraming`), and none of its headers is the response's (a `Content-Type` or a `Date` in
+/// it is not read). `101 Switching Protocols` is refused; a stream that ends after an interim
+/// response is cut short.
 #[test]
-fn informational_before_200_is_refused_not_skipped() {
+fn an_interim_response_before_200_is_skipped() {
     let tail = String::from_utf8(json_resp(PRICE)).unwrap();
-    refused(&price_q(), format!("HTTP/1.1 100 Continue\r\n\r\n{tail}").as_bytes(), Error::BadStatus);
-    refused(&price_q(), format!("HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\n{tail}").as_bytes(), Error::BadStatus);
+    let want = ok(&price_q(), tail.as_bytes()).value().to_vec();
+    for interim in [
+        "HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n",
+        "HTTP/1.1 199 X\r\nContent-Type: text/html\r\nDate: not a date\r\n\r\n",
+    ] {
+        assert_eq!(ok(&price_q(), format!("{interim}{tail}").as_bytes()).value(), want, "{interim:?}");
+    }
+    refused(&price_q(), format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n{tail}").as_bytes(), Error::BadStatus);
+    refused(&price_q(), format!("HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n{tail}").as_bytes(), Error::InterimFraming);
+    refused(&price_q(), format!("HTTP/1.1 103 Early Hints\r\ntransfer-encoding: chunked\r\n\r\n{tail}").as_bytes(), Error::InterimFraming);
+    refused(&price_q(), format!("HTTP/1.1 103 Early Hints\r\nLink: </a>\nX: y\r\n\r\n{tail}").as_bytes(), Error::BareLf);
+    refused(&price_q(), format!("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n b\r\n\r\n{tail}").as_bytes(), Error::ObsFold);
+    refused(&price_q(), b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", Error::Truncated);
+    // The final response's own headers are read after it, a duplicate of an interim one included.
+    let ct_twice = format!("HTTP/1.1 103 Early Hints\r\n{}\r\n{tail}", ct());
+    assert_eq!(ok(&price_q(), ct_twice.as_bytes()).value(), want);
 }
 
 #[test]
@@ -864,7 +886,7 @@ fn the_splitter_agrees_with_the_extractor_on_single_messages() {
     let cases: &[fn()] = &[
         control_extracts_number_and_lengths,
         status_must_be_200,
-        informational_before_200_is_refused_not_skipped,
+        an_interim_response_before_200_is_skipped,
         version_must_be_http11,
         status_line_shape,
         reason_is_vchar_sp_htab,

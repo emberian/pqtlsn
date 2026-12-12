@@ -661,12 +661,13 @@ impl Reading {
 
 /// Which response of a request a reading is: response `index` of the list whose per-request
 /// template digests are `digests` (one for a single request), read from the request account and
-/// its results account `results` (not read for a single request).
+/// its results account `results`, the address the caller read it at and its data (taken only at
+/// the address derived for the request, `account::response`; not read for a single request).
 #[derive(Clone, Copy, Debug)]
 pub struct At<'a> {
     pub index: usize,
     pub digests: &'a [[u8; 32]],
-    pub results: &'a [u8],
+    pub results: account::Results<'a>,
 }
 
 /// What [`at_of`] reads: the index, the per-request template digests, and the bytes after them.
@@ -835,16 +836,19 @@ pub fn parse_rfc3339(v: &[u8]) -> Option<u64> {
 }
 
 /// The reading in response `at` of the request account bytes `data` at address `request`, under
-/// `t`; the caller has checked that the account is the sentry's sol-pqtlsn program's, at its own
-/// request address, and that `at.results` is the base program's account. The request's
+/// `t`; the caller has checked that the account is the sentry's sol-pqtlsn program's
+/// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]), at its own request address, and that
+/// `at.results` is that program's account, whose address `account::response` derives with `sha`
+/// (`SHA-256`) and compares. The request's
 /// list digest must be [`pqtlsn_wire::digest::requests_digest`] of `at.digests` and the digest at
 /// `at.index` the template of `t`'s (crate, version): the response is the server's answer to that
 /// request, whatever the other requests of the list asked. The seat and the submitter must be
 /// accepted (`t.accept`). The response's `Date` is checked against the chain clock `now` (not
 /// ahead of it by more than [`FUTURE_S`]; with `max_age`, not older than that).
 #[allow(clippy::too_many_arguments)]
-pub fn reading_of<H: Keccak>(
+pub fn reading_of<H: Keccak, S: account::Sha256>(
     h: &H,
+    sha: &S,
     data: &[u8],
     request: [u8; 32],
     t: &Terms<'_>,
@@ -856,7 +860,7 @@ pub fn reading_of<H: Keccak>(
     if t.source != SOURCE_CRATES_IO {
         return Err(refuse::TERMS);
     }
-    let resp = account::response(data, &request, at.results, at.index).ok_or(refuse::NO_RESPONSE)?;
+    let resp = account::response(sha, &pqtlsn_sol_wire::deployment::BASE_PROGRAM, data, &request, at.results, at.index).ok_or(refuse::NO_RESPONSE)?;
     if data.get(rq::REQUEST_SHAPE) != Some(&rq::SHAPE_JOINT) {
         return Err(refuse::POLICY);
     }

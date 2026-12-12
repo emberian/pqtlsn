@@ -705,11 +705,11 @@ fn feeds_withdrawal_waits_for_notice_and_the_sponsorship_closes_empty() {
     let keeper = unique();
     let kt = w.token(&keeper, 0);
     assert_eq!(w.refresh(&s, &keeper, kt, 0).unwrap(), 1_000);
-    // Closing with a balance is refused.
+    // Closing with a balance waits for the notice too.
     let closer = Keypair::new();
     w.svm.airdrop(&closer.pubkey(), 1_000_000_000).unwrap();
-    let close = w.f.close_sponsorship(closer.pubkey(), s.funder.pubkey(), s.sponsorship, s.topic);
-    assert_eq!(w.refused(std::slice::from_ref(&close), &[&closer]), err::IN_USE);
+    let close = w.f.close_sponsorship(closer.pubkey(), s.funder.pubkey(), s.sponsorship, s.funder_token, s.topic);
+    assert_eq!(w.refused(std::slice::from_ref(&close), &[&closer]), err::TOO_EARLY);
     w.wait(1);
     let before = w.balance(&s.funder_token);
     w.send(&[ix], &[&s.funder]).unwrap();
@@ -720,6 +720,46 @@ fn feeds_withdrawal_waits_for_notice_and_the_sponsorship_closes_empty() {
     let funder_before = w.lamports(&s.funder.pubkey());
     w.send(&[close], &[&closer]).unwrap();
     assert_eq!(w.lamports(&s.funder.pubkey()) - funder_before, rent);
+    assert_eq!(w.u32_at(&s.topic, tp::REF_COUNT), 0);
+}
+
+/// Review F3: a stranger's top-up between the funder's `Withdraw` and its `CloseSponsorship` no
+/// longer holds the sponsorship open: the close pays what the vault holds (the stranger's units) to
+/// the funder and closes, under the funder's notice of everything, which stands after the
+/// `Withdraw`. The controls: with a balance and only a notice of an amount, the close is `IN_USE`
+/// (the funder's units leave only after a notice of them), and the amount's `Withdraw` clears that
+/// notice.
+#[test]
+fn feeds_a_top_up_after_the_withdrawal_goes_to_the_funder_at_the_close() {
+    let mut w = World::new();
+    let s = sponsored(&mut w, 10, 1_000, 50_000);
+    let vault = w.f.vault(&s.sponsorship);
+    let stranger = Keypair::new();
+    w.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let st = w.token(&stranger.pubkey(), 1_000);
+    let close = w.f.close_sponsorship(stranger.pubkey(), s.funder.pubkey(), s.sponsorship, s.funder_token, s.topic);
+    // A notice of an amount: the close is refused with a balance, before and after it runs, and its
+    // Withdraw clears it.
+    w.send(&[w.f.request_withdraw(s.funder.pubkey(), s.sponsorship, 20_000)], &[&s.funder]).unwrap();
+    w.wait(pqtlsn_feeds_read::NOTICE_S);
+    assert_eq!(w.refused(std::slice::from_ref(&close), &[&stranger]), err::IN_USE, "a notice of an amount is no notice of closing");
+    w.send(&[w.f.withdraw(s.funder.pubkey(), s.sponsorship, s.funder_token)], &[&s.funder]).unwrap();
+    assert_eq!((w.balance(&vault), w.i64_at(&s.sponsorship, sp::PENDING_WITHDRAW_AT)), (30_000, 0));
+    // A notice of everything, its Withdraw, then a stranger's top-up.
+    w.send(&[w.f.request_withdraw(s.funder.pubkey(), s.sponsorship, u64::MAX)], &[&s.funder]).unwrap();
+    w.wait(pqtlsn_feeds_read::NOTICE_S);
+    let before = w.balance(&s.funder_token);
+    w.send(&[w.f.withdraw(s.funder.pubkey(), s.sponsorship, s.funder_token)], &[&s.funder]).unwrap();
+    assert_eq!((w.balance(&s.funder_token) - before, w.balance(&vault)), (30_000, 0));
+    assert_eq!(w.u64_at(&s.sponsorship, sp::PENDING_WITHDRAW), u64::MAX, "a notice of everything stands");
+    w.send(&[w.f.top_up(stranger.pubkey(), s.sponsorship, st, 1)], &[&stranger]).unwrap();
+    assert_eq!(w.balance(&vault), 1);
+    // The close lands, the stranger's unit to the funder, the rent to the funder.
+    let (units, rent, lamports) = (w.balance(&s.funder_token), w.lamports(&s.sponsorship) + w.lamports(&vault), w.lamports(&s.funder.pubkey()));
+    w.send(&[close], &[&stranger]).unwrap();
+    assert_eq!(w.balance(&s.funder_token) - units, 1, "the stranger's top-up, to the funder");
+    assert_eq!(w.lamports(&s.funder.pubkey()) - lamports, rent);
+    assert!(w.svm.get_account(&s.sponsorship).is_none_or(|a| a.lamports == 0));
     assert_eq!(w.u32_at(&s.topic, tp::REF_COUNT), 0);
 }
 

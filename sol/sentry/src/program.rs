@@ -286,7 +286,8 @@ fn track(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 
 /// The reading response `index` of `request` is of the artifact's (crate, version) under the
 /// sentry's terms, the request's list being the one of `digests` (its later responses read from
-/// its results account `results`, an account of the base program or none), its seat's appraisal
+/// its results account `results`, an account of the base program at the address derived for the
+/// request, `account::response`), its seat's appraisal
 /// the one `Commit` copied into it; with `fresh`, within the sentry's age limit.
 #[allow(clippy::too_many_arguments)]
 fn reading(
@@ -333,8 +334,9 @@ fn reading(
     };
     let max_age = fresh.then(|| u64::from(v.max_age()));
     let res = if results.owned_by(&BASE) { Some(results.try_borrow()?) } else { None };
-    let at = crate::At { index, digests, results: res.as_deref().unwrap_or(&[]) };
-    crate::reading_of(&Kec, &r, *request.address().as_array(), &terms, &at, now, max_age).map_err(no)
+    let results = account::Results { address: *results.address().as_array(), data: res.as_deref().unwrap_or(&[]) };
+    let at = crate::At { index, digests, results };
+    crate::reading_of(&Kec, &pqtlsn_sol_program::chain::SolSha, &r, *request.address().as_array(), &terms, &at, now, max_age).map_err(no)
 }
 
 fn record(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {

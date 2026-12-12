@@ -541,7 +541,7 @@ function tabPoolCard(bet, b, checkUrl, ready) {
     h("div", { class: "row" }, h("label", {}, "pool prover ", proverIn)), h("div", { class: "row" }, h("label", {}, "its registration ", regIn)),
     h("p", {}, "Give the seat's holder this registration, to paste into their seat tab (the page that made the seat, which holds its keys) and press Serve; that tab then serves whenever an open request lists the seat. Before the seat exists, the link below opens the seat page with it filled in:"), give,
     h("button", { onclick: guard(() => {
-      const t = terms(), url = checkUrl(), stock = defaultFees(L, getTemplate(url).encoded.length, true);
+      const t = terms(), url = checkUrl(), stock = defaultFees(L, getTemplate(url).encoded.length, true, { queries: b.query.length / L.request_consts.QUERY_SIZE });
       return poolProve(bet, b, url, { seat: t.seat, prover: t.prover, proverFee: t.proverFee ?? stock.prover, seatFee: t.seatFee ?? stock.seat, tab: t });
     }), disabled: !ready }, "Ask the pool prover through this seat"));
 }

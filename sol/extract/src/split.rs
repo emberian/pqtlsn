@@ -9,15 +9,19 @@
 //! both, never neither; chunks without extensions or trailers. What it does not judge is what the
 //! extractor judges of a response's content: the status may be any of 200 to 599 (a 429 is a whole
 //! response that answers nothing, and the next one is the answer to the next request), and the
-//! content type, encoding, `Date` and body size are not read. A 1xx is refused (an interim
-//! response would shift every later response onto the wrong request), and so is a status outside
-//! 100 to 599. A 204 or 304 ends with its header section (RFC 9112 section 6.3, rule 1).
+//! content type, encoding, `Date` and body size are not read. An interim response (a 1xx other than
+//! `101`, [`crate::interim`]) is skipped as the extractor skips it, its head held to the same rules
+//! and refused with a framing header ([`Error::InterimFraming`]): it is part of the exchange whose
+//! final response follows, so it never counts as a message and never moves a later response onto
+//! another request, and a stream that ends after one ends inside that exchange
+//! ([`Splitter::at_boundary`] is false). `101` and a status outside 100 to 599 are refused. A 204
+//! or 304 ends with its header section (RFC 9112 section 6.3, rule 1).
 //!
 //! The state is a few integers ([`Splitter`], 40 bytes, every bit pattern a value), so the program
 //! keeps it in the request account between transactions, as a committed and a speculative copy.
 //! Errors are sticky: a stream the splitter refuses has no message after the one it refused.
 
-use crate::{class, is_ows, span, Error, C_FIELD, C_TCHAR, MAX_HEADERS, MAX_LINE};
+use crate::{class, interim, is_ows, span, Error, C_FIELD, C_TCHAR, MAX_HEADERS, MAX_LINE};
 
 // Phases, as the extractor's.
 const P_STATUS: u8 = 0;
@@ -72,7 +76,10 @@ pub struct Splitter {
     pub hdr_id: u8,
     pub seen_hdr: u8,
     pub vstate: u8,
-    pub reserved: [u8; 4],
+    /// Nonzero once an interim response of the current exchange was skipped: the stream is inside
+    /// that exchange, not between two messages, until its final response ends.
+    pub interim: u8,
+    pub reserved: [u8; 3],
 }
 
 const _: () = assert!(core::mem::size_of::<Splitter>() == Splitter::SIZE);
@@ -108,7 +115,8 @@ impl Splitter {
             hdr_id: 0,
             seen_hdr: 0,
             vstate: 0,
-            reserved: [0; 4],
+            interim: 0,
+            reserved: [0; 3],
         }
     }
 
@@ -120,10 +128,11 @@ impl Splitter {
         }
     }
 
-    /// Whether the splitter stands between two messages: no byte of the next one seen, no error,
-    /// not stopped. A stream that ends here ended cleanly after [`Splitter::messages`] messages.
+    /// Whether the splitter stands between two messages: no byte of the next one seen (an interim
+    /// response of it included), no error, not stopped. A stream that ends here ended cleanly
+    /// after [`Splitter::messages`] messages.
     pub fn at_boundary(&self) -> bool {
-        self.err == 0 && self.phase == P_STATUS && self.hpos == 0
+        self.err == 0 && self.phase == P_STATUS && self.hpos == 0 && self.interim == 0
     }
 
     /// Whether [`Splitter::stop`] was called and no byte came after.
@@ -323,7 +332,7 @@ impl Splitter {
                     return Err(Error::BadStatusLine);
                 }
                 self.status = self.status.saturating_mul(10).saturating_add(u16::from(b.wrapping_sub(b'0')));
-                if pos == 11 && !(200..=599).contains(&self.status) {
+                if pos == 11 && !(200..=599).contains(&self.status) && !interim(self.status) {
                     return Err(Error::BadStatus);
                 }
             }
@@ -383,6 +392,10 @@ impl Splitter {
                 if self.hdr_cand & bit(i) != 0 && usize::from(self.hpos) == name.len() {
                     id = i;
                 }
+            }
+            // As the extractor: an interim response frames nothing.
+            if interim(self.status) && id != H_OTHER {
+                return Err(Error::InterimFraming);
             }
             if id != H_OTHER {
                 if self.seen_hdr & bit(id) != 0 {
@@ -472,6 +485,11 @@ impl Splitter {
 
     /// The header section ended; `Ok(true)` when the message ends with it.
     fn end_of_head(&mut self) -> Result<bool, Error> {
+        // An interim response: its exchange's final response comes next, read as the first.
+        if interim(self.status) {
+            *self = Self { messages: self.messages, interim: 1, ..Self::new() };
+            return Ok(false);
+        }
         let (cl, te) = (self.seen_hdr & bit(H_CL) != 0, self.seen_hdr & bit(H_TE) != 0);
         if cl && te {
             return Err(Error::ContentLengthAndTransferEncoding);

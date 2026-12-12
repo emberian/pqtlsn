@@ -661,8 +661,12 @@ fn withdraw(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(e(err::TOO_EARLY));
         }
         let amount = rd_u64(&s, sp::PENDING_WITHDRAW)?;
-        wr(&mut s, sp::PENDING_WITHDRAW, &[0; 8])?;
-        wr(&mut s, sp::PENDING_WITHDRAW_AT, &[0; 8])?;
+        // A notice of everything is a notice of closing: it stands until `CloseSponsorship` (or a
+        // new request replaces it), so what arrives after it is the funder's without another.
+        if amount != u64::MAX {
+            wr(&mut s, sp::PENDING_WITHDRAW, &[0; 8])?;
+            wr(&mut s, sp::PENDING_WITHDRAW_AT, &[0; 8])?;
+        }
         amount
     };
     let balance = dregg::token_account(vault, Some(sponsorship.address().as_array()))?;
@@ -672,8 +676,14 @@ fn withdraw(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     dregg::transfer(token, vault, mint, funder_token, sponsorship, amount.min(balance), dec, &[Signer::from(&seeds)])
 }
 
+/// Anyone closes a sponsorship whose vault is empty, or whose funder's notice of everything
+/// (`RequestWithdraw` of `u64::MAX`) has run: whatever the vault holds then (a top-up sent after
+/// the notice included) goes to the funder's DREGG account, as the base program's, the escrow's and
+/// the lockfile's closes pay out what is there, so nobody's top-up keeps it open (review F3). With
+/// a balance and no such notice it is `IN_USE` (`TOO_EARLY` while the notice runs): the funder's
+/// units leave only after a notice keepers can see.
 fn close_sponsorship(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [closer, funder, sponsorship, vault, _mint, token, topic] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [closer, funder, sponsorship, vault, funder_token, mint, token, topic] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(closer)?;
     if !d.is_empty() {
         return Err(BAD);
@@ -683,11 +693,23 @@ fn close_sponsorship(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramRe
         return Err(e(err::BAD_ADDRESS));
     }
     owned(topic, id, &tp::MAGIC, tp::HEAD, true)?;
-    if dregg::token_account(vault, Some(sponsorship.address().as_array()))? != 0 {
-        return Err(e(err::IN_USE));
-    }
     let b = [bump];
     let seeds = [Seed::from(sp::SEED), Seed::from(&s_topic), Seed::from(&f), Seed::from(&sid), Seed::from(&b)];
+    let balance = dregg::token_account(vault, Some(sponsorship.address().as_array()))?;
+    if balance != 0 {
+        {
+            let s = sponsorship.try_borrow()?;
+            if rd_u64(&s, sp::PENDING_WITHDRAW)? != u64::MAX || rd_i64(&s, sp::PENDING_WITHDRAW_AT)? == 0 {
+                return Err(e(err::IN_USE));
+            }
+            if chain::clock()?.1 < rd_i64(&s, sp::PENDING_WITHDRAW_AT)? {
+                return Err(e(err::TOO_EARLY));
+            }
+        }
+        dregg::token_account(funder_token, Some(&f))?;
+        let dec = dregg::dregg_decimals(mint)?;
+        dregg::transfer(token, vault, mint, funder_token, sponsorship, balance, dec, &[Signer::from(&seeds)])?;
+    }
     dregg::close_token_account(token, vault, funder, sponsorship, &[Signer::from(&seeds)])?;
     count(&mut topic.try_borrow_mut()?, tp::REF_COUNT, false)?;
     close_into(sponsorship, funder)

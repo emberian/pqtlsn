@@ -1039,6 +1039,17 @@ pub mod request {
         s
     }
 
+    /// The address of the results account of the request at `request` whose requester is
+    /// `requester`, under the program `program`: `create_with_seed(requester, results_seed(request),
+    /// program)`, `SHA-256(requester || seed || program)`. The only account `CreateRequest` takes
+    /// and `Open` writes for it, and so the only one a reader takes for it ([`super::response`]):
+    /// head and length alone do not identify it, since the request's response buffer carries the
+    /// same head at a length its submitter chose (review F1).
+    #[must_use]
+    pub fn results_address<H: super::Sha256>(h: &H, program: &[u8; 32], requester: &[u8; 32], request: &[u8; 32]) -> [u8; 32] {
+        h.hashv(&[requester, &results_seed(request), program])
+    }
+
     /// The first request of a template list and the rest: an encoding `u32 len || text || u32
     /// count || count x (u32, u32)` (big-endian, `pqtlsn_tls::request::encode_template`) whose text
     /// is at most one joint request record; `None` for a list that does not start with one.
@@ -1412,6 +1423,23 @@ pub fn negative(data: &[u8]) -> Option<Negative> {
     (date_unix != 0).then_some(Negative { query: *data.get(RESULT_QUERY)?, kind, date_unix, slot: u64_at(data, RESULT_SLOT)? })
 }
 
+/// SHA-256, which a reader supplies to derive a results account's address
+/// ([`request::results_address`]): `sol_sha256` on-chain, a software hash on the host.
+pub use pqtlsn_sbf_crypto::hkdf::Sha256;
+
+/// A request's results account as a reader holds it ([`response`]): the address it read it at and
+/// its data. [`Results::NONE`] for a request of one request, which has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Results<'a> {
+    pub address: [u8; 32],
+    pub data: &'a [u8],
+}
+
+impl Results<'_> {
+    /// No results account: what a reader of a single request passes.
+    pub const NONE: Results<'static> = Results { address: [0; 32], data: &[] };
+}
+
 /// One response of a request ([`response`]): read to its end, every query matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Response<'a> {
@@ -1454,12 +1482,15 @@ impl<'a> Response<'a> {
     }
 }
 
-/// Response `i` of the request account `data` at address `request`: when the request concluded
-/// [`request::FULFILLED`], [`request::UNANSWERED`] or [`request::NO_ANSWER`] (not
-/// [`request::FAULTED`], whose records the submitter's own rule refused, nor expired), response
-/// `i` was read to its end ([`request::RESPONSES`] past it, its entry whole) and every query
-/// matched it. `results` is the request's results account ([`request::results_seed`]) for a
-/// request of more than one request, and is not read for one request. `None` otherwise.
+/// Response `i` of the request account `data` at address `request` of the program `program`: when
+/// the request concluded [`request::FULFILLED`], [`request::UNANSWERED`] or
+/// [`request::NO_ANSWER`] (not [`request::FAULTED`], whose records the submitter's own rule
+/// refused, nor expired), response `i` was read to its end ([`request::RESPONSES`] past it, its
+/// entry whole) and every query matched it. `results` is the request's results account for a
+/// request of more than one request, taken only at the address [`request::results_address`]
+/// derives for this program, requester and request, of the length the counts give and its head the
+/// request (the caller checks the account's owner is `program`); it is not read for one request.
+/// `None` otherwise.
 ///
 /// Each response stands on its own: records are authenticated in order, so a whole response at
 /// position `i` is the server's answer to request `i` of the list, whatever came after it. A
@@ -1467,7 +1498,14 @@ impl<'a> Response<'a> {
 /// ([`pqtlsn_wire::digest::requests_digest`]) and its own request's digest at position `i`.
 /// [`answer`] and [`result`] keep their meaning: the request's all-or-nothing outcome.
 #[must_use]
-pub fn response<'a>(data: &'a [u8], request: &[u8; 32], results: &'a [u8], i: usize) -> Option<Response<'a>> {
+pub fn response<'a, H: Sha256>(
+    h: &H,
+    program: &[u8; 32],
+    data: &'a [u8],
+    request: &[u8; 32],
+    results: Results<'a>,
+    i: usize,
+) -> Option<Response<'a>> {
     use request::*;
     if !is_request(data) || !matches!(*data.get(STATE)?, FULFILLED | UNANSWERED | NO_ANSWER) {
         return None;
@@ -1476,9 +1514,17 @@ pub fn response<'a>(data: &'a [u8], request: &[u8; 32], results: &'a [u8], i: us
     if i >= n || i >= usize::from(*data.get(RESPONSES)?) || !(1..=MAX_QUERIES).contains(&q) {
         return None;
     }
-    if n > 1 && (results.len() != results_len(n, q) || results.get(..RESULTS_HEAD)? != request) {
-        return None;
-    }
+    let results = if n > 1 {
+        if results.address != results_address(h, program, &arr(data, REQUESTER)?, request)
+            || results.data.len() != results_len(n, q)
+            || results.data.get(..RESULTS_HEAD)? != request
+        {
+            return None;
+        }
+        results.data
+    } else {
+        &[]
+    };
     let at = usize::try_from(u32_at(data, RESULTS)?).ok()?.checked_add((q - 1) * RESULT_ROW_LEN + i * ENTRY_LEN)?;
     let entry = data.get(at..at + ENTRY_LEN)?;
     if entry[ENTRY_FLAGS] & ENTRY_WHOLE == 0 || u32_at(entry, ENTRY_CODE)? != 0 {
@@ -1922,6 +1968,17 @@ mod tests {
         assert_eq!(INCOMPLETE & 0xff, 9);
     }
 
+    /// The host's SHA-256, for the results account's address.
+    struct Sha;
+    impl pqtlsn_sbf_crypto::hkdf::Sha256 for Sha {
+        fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
+            pqtlsn_crypto::sha2::sha256(&parts.concat())
+        }
+    }
+    /// The program and requester of [`batch`]'s requests.
+    const PROGRAM: [u8; 32] = [0x9d; 32];
+    const REQUESTER_KEY: [u8; 32] = [0x51; 32];
+
     /// A request of `n` requests and 2 queries concluded in `state` after `whole` whole responses,
     /// its results account for the request at `addr`; entry `i` matched unless `i` is in `failed`.
     fn batch(n: usize, state: u8, whole: u8, failed: &[usize], addr: &[u8; 32]) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
@@ -1930,6 +1987,7 @@ mod tests {
         let rows = 2_000;
         let mut d = std::vec![0u8; rows + RESULT_ROW_LEN + n * ENTRY_LEN];
         d[..8].copy_from_slice(&MAGIC);
+        d[REQUESTER..REQUESTER + 32].copy_from_slice(&REQUESTER_KEY);
         d[STATE] = state;
         d[N_QUERIES] = q as u8;
         d[N_REQUESTS] = n as u8;
@@ -1968,39 +2026,47 @@ mod tests {
 
     /// Each whole, matched response reads on its own, in FULFILLED, UNANSWERED and NO_ANSWER
     /// alike; not past the responses read, not one that did not match, not in FAULTED, not with
-    /// another request's results account.
+    /// another request's results account, nor with an account of the right head and length at any
+    /// address but the one derived for the request (its response buffer carries the same head).
     #[test]
     fn a_response_reads_on_its_own_when_whole_and_matched() {
         use super::request::*;
-        use super::response;
+        use super::{response, Results};
         let addr = [3u8; 32];
+        let at = results_address(&Sha, &PROGRAM, &REQUESTER_KEY, &addr);
+        let read = |d: &[u8], r: &[u8], i: usize| response(&Sha, &PROGRAM, d, &addr, Results { address: at, data: r }, i).map(|x| x.date_unix);
         let (d, r) = batch(4, FULFILLED, 4, &[], &addr);
         for i in 0..4 {
-            let x = response(&d, &addr, &r, i).unwrap();
+            let x = response(&Sha, &PROGRAM, &d, &addr, Results { address: at, data: &r }, i).unwrap();
             assert_eq!((x.index as usize, x.date_unix, x.slot, x.n_queries()), (i, 1_000 + i as u64, 9, 2));
             for k in 0..2 {
                 assert_eq!(x.value(k).unwrap().value, &[b'r', b'0' + i as u8, b'0' + k as u8], "response {i} query {k}");
             }
             assert_eq!(x.value(2), None);
         }
-        assert_eq!(response(&d, &addr, &r, 4), None, "past the list");
-        assert_eq!(response(&d, &[4; 32], &r, 1), None, "another request's results");
-        assert_eq!(response(&d, &addr, &r[..r.len() - 1], 1), None, "a short results account");
+        assert_eq!(read(&d, &r, 4), None, "past the list");
+        assert_eq!(response(&Sha, &PROGRAM, &d, &[4; 32], Results { address: at, data: &r }, 1), None, "another request's results");
+        assert_eq!(read(&d, &r[..r.len() - 1], 1), None, "a short results account");
+        // The same bytes at any other address: the request's response buffer, say, whose head
+        // `Commit` sets to the request and whose length its submitter chose.
+        let buffer = super::request::results_address(&Sha, &PROGRAM, &[0x77; 32], &addr);
+        assert_eq!(response(&Sha, &PROGRAM, &d, &addr, Results { address: buffer, data: &r }, 1), None, "not the derived address");
+        assert_eq!(response(&Sha, &[0x9e; 32], &d, &addr, Results { address: at, data: &r }, 1), None, "derived under another program");
         // A 429 at response 2: the others stand.
         let (d, r) = batch(4, UNANSWERED, 4, &[2], &addr);
-        assert!(response(&d, &addr, &r, 1).is_some() && response(&d, &addr, &r, 3).is_some());
-        assert_eq!(response(&d, &addr, &r, 2), None);
+        assert!(read(&d, &r, 1).is_some() && read(&d, &r, 3).is_some());
+        assert_eq!(read(&d, &r, 2), None);
         // Two whole of four, then the stream ended: entries 0 and 1.
         let (d, r) = batch(4, NO_ANSWER, 2, &[], &addr);
-        assert!(response(&d, &addr, &r, 0).is_some() && response(&d, &addr, &r, 1).is_some());
-        assert_eq!(response(&d, &addr, &r, 2), None);
+        assert!(read(&d, &r, 0).is_some() && read(&d, &r, 1).is_some());
+        assert_eq!(read(&d, &r, 2), None);
         for state in [FAULTED, EXPIRED, RELEASED, OPEN] {
             let (d, r) = batch(4, state, 4, &[], &addr);
-            assert_eq!(response(&d, &addr, &r, 0), None, "state {state}");
+            assert_eq!(read(&d, &r, 0), None, "state {state}");
         }
         // One request: no results account, and response 0 is the head's.
         let (d, _) = batch(1, FULFILLED, 1, &[], &addr);
-        assert_eq!(response(&d, &addr, &[], 0).unwrap().value(1).unwrap().value, b"r01");
+        assert_eq!(response(&Sha, &PROGRAM, &d, &addr, Results::NONE, 0).unwrap().value(1).unwrap().value, b"r01");
     }
 
     /// A template list: one encoding is its own digest; several are the list digest of theirs; a

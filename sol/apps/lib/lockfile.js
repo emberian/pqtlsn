@@ -444,7 +444,10 @@ export class AttIx {
   }
   ix(keys, data) { return { program: this.program, keys, data }; }
   async escrow(att) { return (await this.pda([utf8("escrow"), key(att)], this.program))[0]; }
-  async flagAddress(att, index, kind) { return (await this.pda([utf8("flag"), key(att), le(index, 2), Uint8Array.of(kind)], this.program))[0]; }
+  /** The flag of entry `index`, kind `kind`, of the attestation at `att` created at slot `made`
+   *  (its CREATED_SLOT): `["flag", attestation, made u64, index u16, kind]`. An attestation made
+   *  again at the same address has other flag addresses. */
+  async flagAddress(att, made, index, kind) { return (await this.pda([utf8("flag"), key(att), le(made, 8), le(index, 2), Uint8Array.of(kind)], this.program))[0]; }
   /** The program's ProgramData under the upgradeable loader. */
   async programData(subject) { return (await this.pda([key(subject)], key(UPGRADEABLE_LOADER)))[0]; }
 
@@ -578,7 +581,7 @@ export function decodeFlag(acc, program, S) {
     evidence.push({ seat: b58encode(e.SEAT), request: b58encode(e.REQUEST), requester: b58encode(e.REQUESTER), date: Number(e.DATE), slot: e.SLOT });
   }
   return {
-    attestation: b58encode(f.ATTESTATION), index: f.INDEX, quorum, kind: f.KIND === C.YANKED ? "YANKED" : f.KIND === C.ADVISORY ? "ADVISORY" : `kind ${f.KIND}`,
+    attestation: b58encode(f.ATTESTATION), attestationSlot: f.ATTESTATION_SLOT, index: f.INDEX, quorum, kind: f.KIND === C.YANKED ? "YANKED" : f.KIND === C.ADVISORY ? "ADVISORY" : `kind ${f.KIND}`,
     confirmed: f.STATE === C.CONFIRMED, id: ascii(f.ID.subarray(0, f.ID_LEN)), latestListed: f.LATEST_LISTED === 1,
     createdSlot: f.CREATED_SLOT, confirmedSlot: f.CONFIRMED_SLOT, latestDate: Number(f.LATEST_DATE), latestSlot: f.LATEST_SLOT,
     paid: f.PAID, latestRequest: addr(f.LATEST_REQUEST), latestSeat: addr(f.LATEST_SEAT), evidence,

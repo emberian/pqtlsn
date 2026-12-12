@@ -9,6 +9,14 @@
 //! of how handshake messages are framed across records. A `KeyUpdate` sharing its record with
 //! another message, or split across records, moves neither side, so both read the next record
 //! under the same key; a server that sent one gets its next records refused by the check.
+//!
+//! A session follows at most [`MAX_FOLLOWED_KEY_UPDATES`] of them: each costs the check a key
+//! schedule in the computation (`pqtlsn_mpc::respcheck`), which the fee prices that many times
+//! (`pqtlsn_sol_wire::fees`). A lone `KeyUpdate` past them passes as a handshake record and moves
+//! neither side, as one sharing its record does: the records a TLS server seals after it under its
+//! next key fail under the old one, so an honest prover commits none of them, and records sealed
+//! under the old key are the server's (`STALE_KEY` on-chain, nobody's fault). The count is in the
+//! rule's state, so the check and an opening application stop following at the same record.
 
 /// The check's bit for every record's tag and content type ([`crate::table::Check::Tags`]).
 pub const TAGS: u8 = 1;
@@ -32,11 +40,20 @@ pub const NO_CLOSE: u32 = 6;
 /// [`step`]'s state bit: a `close_notify` passed.
 pub const CLOSED: u32 = 1 << 31;
 /// [`step`]'s state bit, set only by the record just judged: it is a server `KeyUpdate`
-/// ([`key_update`]) the rule admits, so the next record is read under the next traffic secret,
+/// ([`key_update`]) the rule follows, so the next record is read under the next traffic secret,
 /// from sequence number 0 (RFC 8446 section 7.2). See [`updates`].
 pub const UPDATE: u32 = 1 << 30;
-/// The largest record index a refusal names (the bits below [`UPDATE`]).
-const INDEX_MAX: u32 = 0x3f_ffff;
+/// The most server `KeyUpdate`s one response's rule follows (module documentation). The owner's
+/// number to move: no server measured sent one (36 connections, a 50 MB download among them), and
+/// each followed one costs a checked session about 200,507 AND gates of key schedule and a segment
+/// more of the check, which the fee prices this many times.
+pub const MAX_FOLLOWED_KEY_UPDATES: u32 = 2;
+/// Where [`step`]'s state counts the `KeyUpdate`s it followed ([`followed`]): two bits.
+const FOLLOWED_SHIFT: u32 = 28;
+const FOLLOWED: u32 = 3 << FOLLOWED_SHIFT;
+const _: () = assert!(MAX_FOLLOWED_KEY_UPDATES <= FOLLOWED >> FOLLOWED_SHIFT, "the count fits its bits");
+/// The largest record index a refusal names (the bits below the count).
+const INDEX_MAX: u32 = 0x0f_ffff;
 
 /// Whether a record's whole inner plaintext (content then type, padding included) is one
 /// `KeyUpdate` and nothing else: type 24, length 1, `request_update` 0 or 1, content type 22
@@ -61,9 +78,10 @@ pub const fn close_notify(alert: &[u8]) -> bool {
 /// not, its last inner-plaintext byte `last` (the content type unless it was padded),
 /// `close_notify` whether its inner plaintext is the three bytes of an alert with description 0,
 /// and `key_update` whether its tag is valid and its inner plaintext is one `KeyUpdate`
-/// ([`key_update`]). Handshake and application data pass; a `KeyUpdate` passes and sets
-/// [`UPDATE`] for the next record alone; a `close_notify` closes ([`CLOSED`]); anything after it,
-/// or anything else, is refused: `index << 8 | kind` (kinds [`BAD_TAG`] to [`AFTER_CLOSE`]), which
+/// ([`key_update`]). Handshake and application data pass; a `KeyUpdate` passes and, while fewer
+/// than [`MAX_FOLLOWED_KEY_UPDATES`] were followed, sets [`UPDATE`] for the next record alone and
+/// counts itself ([`followed`]); a `close_notify` closes ([`CLOSED`]); anything after it, or
+/// anything else, is refused: `index << 8 | kind` (kinds [`BAD_TAG`] to [`AFTER_CLOSE`]), which
 /// stays.
 #[must_use]
 pub const fn step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: bool, key_update: bool) -> u32 {
@@ -77,7 +95,7 @@ pub const fn step(rule: u32, index: u32, tag_ok: bool, last: u8, close_notify: b
         AFTER_CLOSE
     } else {
         match last {
-            22 if key_update => return rule | UPDATE,
+            22 if key_update && followed(rule) < MAX_FOLLOWED_KEY_UPDATES => return (rule + (1 << FOLLOWED_SHIFT)) | UPDATE,
             22 | 23 => 0,
             21 if close_notify => return rule | CLOSED,
             21 => ALERT,
@@ -100,6 +118,13 @@ pub const fn updates(rule: u32) -> bool {
     rule & UPDATE != 0
 }
 
+/// The server `KeyUpdate`s the rule followed in a [`step`] state, at most
+/// [`MAX_FOLLOWED_KEY_UPDATES`].
+#[must_use]
+pub const fn followed(rule: u32) -> u32 {
+    (rule & FOLLOWED) >> FOLLOWED_SHIFT
+}
+
 /// The refusal's kind in a [`step`] state (0 none).
 #[must_use]
 pub const fn refusal(rule: u32) -> u32 {
@@ -118,7 +143,7 @@ pub const fn verdict(rule: u32, records: u32, check: u8, over: bool) -> Option<u
         return None;
     }
     if refusal(rule) != 0 {
-        return Some(rule & !(CLOSED | UPDATE));
+        return Some(rule & !(CLOSED | UPDATE | FOLLOWED));
     }
     if check & CLOSE != 0 && rule & CLOSED == 0 && !over {
         let last = records.saturating_sub(1);
@@ -163,7 +188,7 @@ mod tests {
         assert_eq!(refusal(after), 0);
         let next = step(after, 2, true, 23, false, false);
         assert!(!updates(next), "for the next record alone");
-        assert_eq!(next, 0);
+        assert_eq!((refusal(next), followed(next), next & CLOSED), (0, 1, 0));
         assert!(!updates(step(0, 1, true, 22, false, false)), "control: a handshake record that is not one");
         assert!(!updates(step(step(0, 0, false, 0, false, false), 1, true, 22, false, true)), "after a refusal");
         let closed = step(0, 0, true, 21, true, false);
@@ -175,8 +200,35 @@ mod tests {
         // An update as the last record, under CLOSE: no close_notify.
         assert_eq!(verdict(after, 2, TAGS | CLOSE, false), Some(1 << 8 | NO_CLOSE));
         assert_eq!(verdict(after, 2, TAGS, false), None);
-        // The index a refusal names stops below the update bit.
+        // The index a refusal names stops below the count.
         assert_eq!(step(0, u32::MAX, false, 0, false, false), BAD_TAG | INDEX_MAX << 8);
         assert!(!updates(step(0, u32::MAX, false, 0, false, false)));
+    }
+
+    /// Three lone `KeyUpdate`s, each between application records: the rule follows the first
+    /// [`MAX_FOLLOWED_KEY_UPDATES`] (two) and not the third, which passes as a handshake record;
+    /// the record after the third is then read under the second update's key, so a TLS server's
+    /// record there fails its tag and the verdict names it. A refusal after the count, at the
+    /// largest index, keeps the count out of the code; the count is no fact of the stream past it.
+    #[test]
+    fn the_rule_follows_at_most_two_key_updates() {
+        assert_eq!(MAX_FOLLOWED_KEY_UPDATES, 2);
+        let mut rule = 0;
+        let mut moved = [false; 7];
+        for i in 0..7u32 {
+            rule = step(rule, i, true, if i % 2 == 1 { 22 } else { 23 }, false, i % 2 == 1);
+            assert_eq!(refusal(rule), 0, "record {i}");
+            moved[i as usize] = updates(rule);
+        }
+        assert_eq!(moved, [false, true, false, true, false, false, false], "the third update (record 5) is not followed");
+        assert_eq!(followed(rule), 2);
+        // Record 7, sealed by a TLS server under the third update's key, read under the second's.
+        let bad = step(rule, 7, false, 0, false, false);
+        assert_eq!(verdict(bad, 8, TAGS, false), Some(7 << 8 | BAD_TAG));
+        assert_eq!(verdict(step(rule, 7, true, 21, true, false), 8, TAGS | CLOSE, false), None, "closed under the old key: the rule's own pass");
+        let far = step(rule, u32::MAX, false, 0, false, false);
+        assert_eq!(verdict(far, u32::MAX, TAGS, false), Some(INDEX_MAX << 8 | BAD_TAG));
+        // The control: with the count below the cap the same record is followed.
+        assert!(updates(step(step(0, 0, true, 22, false, true), 1, true, 22, false, true)));
     }
 }

@@ -75,6 +75,16 @@ pub fn over_limit(lens: impl IntoIterator<Item = usize>, max_records: u32, max_b
     crossed.map_or(Over::Within, |at| Over::Crossed { at })
 }
 
+/// The most bytes of response records (framed, as a buffer holds them) a prover can commit under
+/// a declared byte limit of `max_bytes`: every record within it and the one that crosses it
+/// ([`over_limit`]), at most `5 + MAX_PAYLOAD` bytes. The one basis the response's fee is priced on
+/// (`pqtlsn_sol_wire::fees`), the relay is sized by and the seat books
+/// (`pqtlsn_mpc::session::response_ceiling`, which adds each record's four-byte relay framing).
+#[must_use]
+pub const fn committed_ceiling(max_bytes: u32) -> u64 {
+    max_bytes as u64 + (5 + MAX_PAYLOAD) as u64
+}
+
 /// Inner plaintext bytes, record by record, of the response one request is expected to get: a
 /// `NewSessionTicket` (up to 256 bytes), the HTTP answer in one record of up to 4 KiB, and
 /// `close_notify`, which is what a server sends for an API answer. A checked session's

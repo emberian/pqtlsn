@@ -113,6 +113,20 @@ fn appraised(d: &[u8], image: &[u8; 32], platform: &[u8; 32], eval: u32) -> Vec<
     d
 }
 
+/// The host's SHA-256, for a results account's address.
+struct Sha;
+impl account::Sha256 for Sha {
+    fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
+        pqtlsn_crypto::sha2::sha256(&parts.concat())
+    }
+}
+
+/// The address of [`REQ`]'s results account under the base program, its requester as
+/// [`concluded`] leaves it (zero).
+fn results_at() -> [u8; 32] {
+    rq::results_address(&Sha, &pqtlsn_sol_wire::deployment::BASE_PROGRAM, &[0; 32], &REQ)
+}
+
 fn sid() -> [u8; 32] {
     pqtlsn_wire::digest::server_id(&Keccak256, HOST, &SPKI).unwrap()
 }
@@ -196,7 +210,16 @@ fn read(d: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
 fn read_as(d: &[u8], provers: &[u8], max_age: Option<u64>) -> Result<Reading, u32> {
     let ids = [sid()];
     let digests = [template_digest(&Keccak256, SRC, HOST, b"serde", b"1.0.215").unwrap()];
-    reading_of(&Keccak256, d, REQ, &terms(&ids, provers, b"serde", b"1.0.215"), &At { index: 0, digests: &digests, results: &[] }, NOW, max_age)
+    reading_of(
+        &Keccak256,
+        &Sha,
+        d,
+        REQ,
+        &terms(&ids, provers, b"serde", b"1.0.215"),
+        &At { index: 0, digests: &digests, results: account::Results::NONE },
+        NOW,
+        max_age,
+    )
 }
 
 fn good() -> Vec<u8> {
@@ -284,8 +307,9 @@ fn every_term_of_a_reading_is_checked() {
 /// own response, 1, read from the results account, whatever the list's other requests asked
 /// and however the request as a whole concluded (UNANSWERED by a later response). The digest at
 /// the index must be the artifact's template and the list must hash to the request's digest;
-/// the results account must be the request's; a response not read whole gives no reading. The
-/// control is the reading itself.
+/// the results account must be the request's, at the address derived for it (the request's
+/// response buffer carries the same head at a length its submitter chooses); a response not read
+/// whole gives no reading. The control is the reading itself.
 #[test]
 fn a_batch_reading_is_its_own_response() {
     let names: [(&[u8], &[u8]); 3] = [(b"ahash", b"0.8.11"), (b"serde", b"1.0.215"), (b"keccak", b"0.1.5")];
@@ -294,9 +318,10 @@ fn a_batch_reading_is_its_own_response() {
     let (d, r) = concluded(rq::UNANSWERED, &names, &resp, NOW - 5);
     let ids = [sid()];
     let t = terms(&ids, &[], b"serde", b"1.0.215");
-    let read = |d: &[u8], i: usize, digests: &[[u8; 32]], r: &[u8]| {
-        reading_of(&Keccak256, d, REQ, &t, &At { index: i, digests, results: r }, NOW, Some(3600))
+    let read_at = |d: &[u8], i: usize, digests: &[[u8; 32]], address: [u8; 32], data: &[u8]| {
+        reading_of(&Keccak256, &Sha, d, REQ, &t, &At { index: i, digests, results: account::Results { address, data } }, NOW, Some(3600))
     };
+    let read = |d: &[u8], i: usize, digests: &[[u8; 32]], r: &[u8]| read_at(d, i, digests, results_at(), r);
     let x = read(&d, 1, &digests, &r).expect("serde from response 1");
     assert_eq!((x.yanked, x.date, x.request), (true, NOW - 5, REQ));
     assert_eq!(read(&d, 0, &digests, &r), Err(refuse::TEMPLATE), "response 0 is ahash's request");
@@ -309,6 +334,7 @@ fn a_batch_reading_is_its_own_response() {
     other[0] ^= 1;
     assert_eq!(read(&d, 1, &digests, &other), Err(refuse::NO_RESPONSE), "another request's results account");
     assert_eq!(read(&d, 1, &digests, &[]), Err(refuse::NO_RESPONSE), "no results account");
+    assert_eq!(read_at(&d, 1, &digests, [0x42; 32], &r), Err(refuse::NO_RESPONSE), "the same bytes at an address not derived for the request");
     let mut cut = d.clone();
     cut[entry_at(1) + rq::ENTRY_FLAGS] = 0;
     assert_eq!(read(&cut, 1, &digests, &r), Err(refuse::NO_RESPONSE));
@@ -636,7 +662,10 @@ fn every_term_of_a_batch_reading_is_checked() {
     let t = Terms { source: SRC, server_ids: ids.as_flattened(), accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], krate: b"", version: b"" };
     assert_eq!(batch_of(&good(), [1; 32], &t, NOW, 5), Err(refuse::TERMS));
     let t = Terms { source: SOURCE_OSV, ..t };
-    assert_eq!(reading_of(&Keccak256, &good(), REQ, &t, &At { index: 0, digests: &[[0; 32]], results: &[] }, NOW, None), Err(refuse::TERMS));
+    assert_eq!(
+        reading_of(&Keccak256, &Sha, &good(), REQ, &t, &At { index: 0, digests: &[[0; 32]], results: account::Results::NONE }, NOW, None),
+        Err(refuse::TERMS)
+    );
 }
 
 #[test]

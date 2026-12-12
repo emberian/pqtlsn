@@ -224,10 +224,12 @@ impl FeedsIx {
         )
     }
 
+    /// `CloseSponsorship` by `payer`: what the vault holds (after the funder's notice of everything
+    /// has run) to `funder_token`, a DREGG account of the funder's; the rent to the funder.
     #[must_use]
-    pub fn close_sponsorship(&self, payer: Address, funder: Address, sponsorship: Address, topic: Address) -> Instruction {
+    pub fn close_sponsorship(&self, payer: Address, funder: Address, sponsorship: Address, funder_token: Address, topic: Address) -> Instruction {
         self.ix(
-            vec![rs(payer), w(funder), w(sponsorship), w(self.vault(&sponsorship)), r(self.mint), r(crate::TOKEN_2022), w(topic)],
+            vec![rs(payer), w(funder), w(sponsorship), w(self.vault(&sponsorship)), w(funder_token), r(self.mint), r(crate::TOKEN_2022), w(topic)],
             vec![ix::CLOSE_SPONSORSHIP],
         )
     }

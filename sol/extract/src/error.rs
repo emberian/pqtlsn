@@ -14,7 +14,8 @@ pub enum Error {
     BadStatusLine = 3,
     /// The version is not `HTTP/1.1` (`HTTP/1.0` included).
     BadVersion = 4,
-    /// The status code is not 200 (every 1xx included: refused, never skipped).
+    /// The status code is not 200, nor an interim 1xx before it ([`crate::interim`]): `101
+    /// Switching Protocols` included, after which the stream is no HTTP.
     BadStatus = 5,
     /// The reason phrase holds a byte other than VCHAR, SP or HTAB.
     BadReason = 6,
@@ -110,6 +111,10 @@ pub enum Error {
     ListTooShort = 51,
     /// A list query's array has more than 65,535 elements (its output counts them in a u16).
     ListTooLong = 52,
+    /// A `Content-Length` or `Transfer-Encoding` in an interim (1xx) response, which RFC 9110
+    /// section 8.6 and RFC 9112 section 6.1 forbid a server to send: an interim response ends with
+    /// its header section, and a framing header in one is a server that frames otherwise.
+    InterimFraming = 53,
 }
 
 impl Error {
@@ -172,6 +177,7 @@ impl Error {
             50 => BodyTooShort,
             51 => ListTooShort,
             52 => ListTooLong,
+            53 => InterimFraming,
             _ => return None,
         })
     }

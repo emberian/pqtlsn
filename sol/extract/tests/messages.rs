@@ -1,6 +1,6 @@
 //! The splitter over a stream of responses: each ends where its framing says, whatever its status,
-//! at any split of the stream; a 1xx, a status outside 100 to 599 and a framing fault end the
-//! splitting; a 204 or 304 ends with its head; after the caller's last message every byte is
+//! at any split of the stream; an interim response is skipped inside its exchange; a `101`, a
+//! status outside 100 to 599 and a framing fault end the splitting; a 204 or 304 ends with its head; after the caller's last message every byte is
 //! refused.
 
 mod common;
@@ -96,12 +96,73 @@ fn a_stream_of_responses_splits_at_each_end() {
     assert_eq!(verdicts[6], Ok(b"3".to_vec()));
 }
 
-/// A 1xx would shift every later response onto the wrong request: refused at its last status
-/// digit, with every status outside 100 to 599; 200 to 599 are taken (the control).
+/// An interim response is part of the exchange its final response ends: skipped, it never counts
+/// as a message, so it never moves a later response onto another request; the stream after one is
+/// inside its exchange, not at a boundary. The independent reader (`pqtlsn_tls::http`) splits the
+/// same stream into the same answers at the same ends (the differential), and refuses what the
+/// splitter refuses: a framing header in an interim response, a `101`.
 #[test]
-fn an_interim_response_or_a_status_out_of_range_ends_the_splitting() {
+fn an_interim_response_is_skipped_inside_its_exchange() {
+    use pqtlsn_tls::http::{completeness_each, Completeness};
+    let a = with_status("200 OK", r#"{"data":{"price":1}}"#);
+    let b = with_status("429 Too Many Requests", "{}");
+    let early = b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n".to_vec();
+    let cont = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+    let cases: Vec<Vec<Vec<u8>>> = vec![
+        vec![[early.clone(), a.clone()].concat()],
+        vec![a.clone(), [cont.clone(), early.clone(), b.clone()].concat(), a.clone()],
+        vec![[early.clone(), a.clone()].concat(), [early.clone(), a.clone()].concat()],
+        vec![b"HTTP/1.1 199 X\r\n\r\n".to_vec(), a.clone()].concat().chunks(usize::MAX).map(<[u8]>::to_vec).collect(),
+    ];
+    for parts in &cases {
+        let stream = parts.concat();
+        let want: Vec<usize> = parts
+            .iter()
+            .scan(0, |at, p| {
+                Some({
+                    *at += p.len();
+                    *at
+                })
+            })
+            .collect();
+        for cut in 0..stream.len() {
+            let (got, s, err) = ends(&stream, &[cut]);
+            assert_eq!((got, err, s.at_boundary()), (want.clone(), None, true), "cut at {cut}");
+        }
+        let c = completeness_each(&stream, &vec!["GET"; parts.len()]).unwrap();
+        assert_eq!(c, vec![Completeness::Complete; parts.len()], "the independent reader: the same answers");
+        // Each answer's own extractor reads it, the interim responses skipped.
+        let mut from = 0;
+        for &to in &want {
+            let r = run(&price_q(), &stream[from..to]);
+            assert!(r.is_ok() || r == Err(Error::BadStatus), "{r:?}");
+            from = to;
+        }
+    }
+    // A stream that ends after an interim response ends inside its exchange: a cut, for both.
+    let (got, s, err) = ends(&[a.clone(), early.clone()].concat(), &[]);
+    assert_eq!((got, err, s.at_boundary(), s.messages), (vec![a.len()], None, false, 1));
+    let c = completeness_each(&[a.clone(), early.clone()].concat(), &["GET"; 2]).unwrap();
+    assert_eq!(c, [Completeness::Complete, Completeness::Truncated]);
+    // A framing header in an interim response, and a 101: refused by both.
+    for (bad, e) in [
+        (b"HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n".to_vec(), Error::InterimFraming),
+        (b"HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), Error::InterimFraming),
+        (b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n".to_vec(), Error::BadStatus),
+    ] {
+        let stream = [a.clone(), bad, a.clone()].concat();
+        let (got, _, err) = ends(&stream, &[]);
+        assert_eq!((got, err), (vec![a.len()], Some(e)));
+        assert!(completeness_each(&stream, &["GET"; 2]).is_err(), "the independent reader refuses it too");
+    }
+}
+
+/// A status outside 100 to 599, and `101 Switching Protocols`, are refused at the status's last
+/// digit; 200 to 599 are taken (the control).
+#[test]
+fn a_status_out_of_range_ends_the_splitting() {
     let ok = with_status("200 OK", "{}");
-    for status in ["100 Continue", "103 Early Hints", "199 X", "099 X", "600 X", "999 X"] {
+    for status in ["101 Switching Protocols", "099 X", "600 X", "999 X"] {
         let stream = [format!("HTTP/1.1 {status}\r\n\r\n").into_bytes(), ok.clone()].concat();
         let (got, s, err) = ends(&stream, &[]);
         assert_eq!((got, err, s.error()), (vec![], Some(Error::BadStatus), Some(Error::BadStatus)), "{status}");
@@ -156,7 +217,7 @@ fn after_the_last_message_every_byte_is_trailing() {
 #[test]
 fn random_responses_one_after_another_split_at_their_ends() {
     let mut rng = Rng(0xba7c_4000_0001);
-    let mut streams = 0;
+    let (mut streams, mut read_alike, mut interims) = (0, 0, 0);
     for _ in 0..400 {
         let mut parts = Vec::new();
         while parts.len() < rng.range(2, 6) {
@@ -179,9 +240,18 @@ fn random_responses_one_after_another_split_at_their_ends() {
         cuts.sort_unstable();
         let (got, s, err) = ends(&stream, &cuts);
         assert_eq!((got, err, s.at_boundary()), (want, None, true));
+        // The independent reader, where it reads the stream at all (it refuses a Content-Length
+        // with trailing whitespace, the one known disagreement): the same number of answers, each
+        // whole, interim responses (the generator prefixes some) skipped by both.
+        if let Ok(c) = pqtlsn_tls::http::completeness_each(&stream, &vec!["GET"; parts.len()]) {
+            assert_eq!(c, vec![pqtlsn_tls::http::Completeness::Complete; parts.len()], "{}", String::from_utf8_lossy(&stream));
+            read_alike += 1;
+            interims += usize::from(parts.iter().any(|p| p.starts_with(b"HTTP/1.1 1")));
+        }
         streams += 1;
     }
     assert_eq!(streams, 400);
+    assert!(read_alike > 300 && interims > 10, "{read_alike} streams read alike, {interims} with an interim response");
 }
 
 #[test]

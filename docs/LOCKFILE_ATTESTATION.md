@@ -166,7 +166,7 @@ POSTING --Seal--> OPEN --every entry present--> COMPLETE
 | 2 | `Fill {index, at}` (`at`: `index u8, n u8, n` digests of 32 bytes) | anyone | `[attestation w, sentry, request, results, escrow w, requester_token w, mint, token]` |
 | 3 | `Seal {}` | payer | `[payer s, attestation w, payer_token w, escrow w, mint, token]` |
 | 4 | `Reclaim {}` | anyone; FAILED, COMPLETE, or OPEN past the deadline (it lapses) | `[attestation w, escrow w, payer_token w, mint, token]` |
-| 5 | `Close {}` | payer; not OPEN, and no watch pool left before the watch ends | `[payer s w, attestation w, escrow w, payer_token w, mint, token]` |
+| 5 | `Close {}` | payer; not OPEN, no watch pool left before the watch ends, not in the slot it was created in | `[payer s w, attestation w, escrow w, payer_token w, mint, token]` |
 | 6 | `Flag {index, kind}`, and for YANKED `{at}` (as `Fill`'s), for ADVISORY `{first, n}` (the batch reading covers entries `first .. first + n`) | anyone | `[payer s w, attestation w, flag w, source_sentry, request, results, escrow w, mint, token, system]`, and on a paying confirmation one `requester_token w` per counted seat, in the order counted |
 | 7 | `Sweep {first, n}` | anyone | `[caller s, attestation w, osv_sentry, request]` |
 | 8 | `Reuse {index, which}` (0 first, 1 latest) | anyone, POSTING | `[attestation w, artifact]` |
@@ -349,8 +349,12 @@ admin has one sentry (`["sentry", admin]`), so the OSV sentry has its own admin 
 
 ### Flags
 
-A flag is an account `["flag", attestation, index u16, kind u8]` of the attestation program, created by the
-first `Flag` of that entry and kind (the sender pays its rent: `216 + 144 × quorum` bytes, 360 at quorum 1), at the
+A flag is an account `["flag", attestation, attestation's created slot u64, index u16, kind u8]` of the attestation
+program: the flag of the attestation as created, which it records (`ATTESTATION_SLOT`). An attestation is a key pair
+its payer signs for, so after `Close` the payer can make another at the same address; that one has a later created
+slot (`Close` is refused in the slot of creation), so none of the first one's flags is at its flag addresses, and
+a reader that lists flags by attestation filters on the created slot too (review F4). It is created by the
+first `Flag` of that entry and kind (the sender pays its rent: `224 + 144 × quorum` bytes, 368 at quorum 1), at the
 canonical bump, which the program searches for once and stores; every later `Flag` checks the flag's address with
 that stored bump (one `create_program_address`). It keeps:
 - per seat that showed it, in the order they came, up to `quorum` of them, that seat's first reading showing it:

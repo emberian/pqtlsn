@@ -639,7 +639,10 @@ impl<'a> Feeds<'a> {
             SponsorCmd::Close(a) => {
                 let s = addr("sponsorship", &a.sponsorship)?;
                 let d = self.data("sponsorship", &s, &sp::MAGIC)?;
-                self.send("feeds_close_sponsorship", &[self.f.close_sponsorship(me, key_at(&d, sp::FUNDER), s, key_at(&d, sp::TOPIC))], out)?;
+                let funder = key_at(&d, sp::FUNDER);
+                let (t, create) = self.ctx.token_to("funder", &funder, &me, out)?;
+                let ixs: Vec<_> = create.into_iter().chain([self.f.close_sponsorship(me, funder, s, t, key_at(&d, sp::TOPIC))]).collect();
+                self.send("feeds_close_sponsorship", &ixs, out)?;
                 out.line(format!("sponsorship {} closed", b58(&s)));
                 return Ok(());
             }

@@ -54,12 +54,14 @@ function nonceFor(iv, seq) {
 // The program's record walk (sol/program/src/open.rs `OpenState`), ported line for line: the same
 // fault codes (words.js FAULT, checked against open.rs), the same alert and close rules, the same
 // handshake framer, the same commit rule under the request's response check
-// (sol/wire/src/account.rs `rule_step`, `rule_verdict`).
+// (crates/pqtlsn-wire/src/check.rs `step`, `updates`, `verdict`).
 const KEY_UPDATE = 24, NEW_SESSION_TICKET = 4;
 const RULE_CLOSED = 0x80000000;
-// pqtlsn_wire::check::UPDATE: set by an admitted KeyUpdate record, for the next record alone.
+// pqtlsn_wire::check::UPDATE: set by a KeyUpdate record the rule follows, for the next record alone.
 const RULE_UPDATE = 0x40000000;
-const INDEX_MAX = 0x3fffff;
+// The KeyUpdates the rule followed (two bits), at most layouts.json `check.MAX_FOLLOWED_KEY_UPDATES`.
+const RULE_FOLLOWED_SHIFT = 28, RULE_FOLLOWED = 0x30000000;
+const INDEX_MAX = 0xfffff;
 
 /** pqtlsn_wire::check::key_update: a record's whole inner plaintext (content, then type) is one
  *  KeyUpdate and nothing else. */
@@ -103,14 +105,16 @@ class Framer {
   mid() { return this.hdrLen !== 0; }
 }
 
-/** pqtlsn_wire::check::step: the commit rule on record `index` (kinds from layouts.json `faulted`). */
-export function ruleStep(rule, index, tagOk, last, closeNotify, keyUpdate, F) {
+/** pqtlsn_wire::check::step: the commit rule on record `index` (kinds from layouts.json `faulted`;
+ *  `maxFollowed`: layouts.json `check.MAX_FOLLOWED_KEY_UPDATES`, past which a lone KeyUpdate passes
+ *  as a handshake record and moves nothing). */
+export function ruleStep(rule, index, tagOk, last, closeNotify, keyUpdate, F, maxFollowed) {
   rule = (rule & ~RULE_UPDATE) >>> 0;
   if (rule & 0xff) return rule;
   let kind;
   if (!tagOk) kind = F.BAD_TAG;
   else if (rule & RULE_CLOSED) kind = F.AFTER_CLOSE;
-  else if (last === HANDSHAKE && keyUpdate) return (rule | RULE_UPDATE) >>> 0;
+  else if (last === HANDSHAKE && keyUpdate && (rule & RULE_FOLLOWED) >>> RULE_FOLLOWED_SHIFT < maxFollowed) return ((rule + (1 << RULE_FOLLOWED_SHIFT)) | RULE_UPDATE) >>> 0;
   else if (last === HANDSHAKE || last === APPLICATION_DATA) kind = 0;
   else if (last === ALERT) { if (closeNotify) return (rule | RULE_CLOSED) >>> 0; kind = F.ALERT; }
   else if (last === 0) kind = F.PADDED;
@@ -128,7 +132,7 @@ export function ruleUpdates(rule) {
  *  not apply. */
 export function ruleVerdict(rule, records, check, F, C, over = false) {
   if (!(check & C.TAGS)) return null;
-  if (rule & 0xff) return (rule & 0x3fffffff) >>> 0;
+  if (rule & 0xff) return (rule & 0x0fffffff) >>> 0;
   if (check & C.CLOSE && !(rule & RULE_CLOSED) && !over) return (F.NO_CLOSE | (Math.min(Math.max(records - 1, 0), INDEX_MAX) << 8)) >>> 0;
   return null;
 }
@@ -147,7 +151,7 @@ export const SUITES = {
  *  (the records' up to the first fault), and `verdict`: the program's outcome where the TLS layer
  *  or the commit rule decides it ({ state: "FAULTED" | "NO_ANSWER", code } as RESULT_CODE stores
  *  it), else null (the extractor decides: `chainOutcome`). */
-export function openRecords(secret, records, { suite = 0x03, check = 0, over = false, faulted = {}, checkBits = { TAGS: 1, CLOSE: 2 } } = {}) {
+export function openRecords(secret, records, { suite = 0x03, check = 0, over = false, faulted = {}, checkBits = { TAGS: 1, CLOSE: 2, MAX_FOLLOWED_KEY_UPDATES: 2 } } = {}) {
   const S = SUITES[suite];
   if (!S) throw new Error(`suite 0x13${suite.toString(16).padStart(2, "0")}: the program opens no such suite`);
   let sec = secret, { key, iv } = trafficKeyIv(secret, S.keyLen), seq = 0, epoch = 0;
@@ -171,7 +175,7 @@ export function openRecords(secret, records, { suite = 0x03, check = 0, over = f
     const last = haveLast && trailing === 0 ? type : 0;
     const closeNotify = last === ALERT && content.length === 2 && content[1] === 0;
     const keyUpdate = o.ok && last !== 0 && isKeyUpdate(pt);
-    rule = ruleStep(rule, i, o.ok, last, closeNotify, keyUpdate, faulted);
+    rule = ruleStep(rule, i, o.ok, last, closeNotify, keyUpdate, faulted, checkBits.MAX_FOLLOWED_KEY_UPDATES);
     row.type = haveLast ? type : null;
     row.ptLen = content.length;
     const checked = (check & checkBits.TAGS) !== 0;

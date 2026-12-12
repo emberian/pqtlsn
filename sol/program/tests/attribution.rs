@@ -83,6 +83,7 @@ mod err {
     pub const POLICY: u32 = 26;
     pub const IN_USE: u32 = 22;
     pub const KEY_USED: u32 = 28;
+    pub const ATTESTATION_LAPSED: u32 = 33;
 }
 
 /// The `i`th Jorts key: seat `i`'s in `World::new` (a key is a seat's at most once). Keys 0 to 3
@@ -341,7 +342,21 @@ fn template_address(requester: &Address, req: &Address) -> Address {
 
 fn results_address(requester: &Address, req: &Address) -> Address {
     let seed = rq::results_seed(&req.to_bytes());
-    Address::create_with_seed(requester, std::str::from_utf8(&seed).unwrap(), &PROGRAM).unwrap()
+    let at = Address::create_with_seed(requester, std::str::from_utf8(&seed).unwrap(), &PROGRAM).unwrap();
+    assert_eq!(
+        at.to_bytes(),
+        rq::results_address(&Sha, &PROGRAM.to_bytes(), &requester.to_bytes(), &req.to_bytes()),
+        "the wire crate derives it alike"
+    );
+    at
+}
+
+/// The host's SHA-256, for the address `account::response` derives.
+struct Sha;
+impl account::Sha256 for Sha {
+    fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
+        pqtlsn_crypto::sha2::sha256(&parts.concat())
+    }
 }
 
 fn wm(a: Address) -> AccountMeta {
@@ -1361,6 +1376,41 @@ fn a_request_lists_one_to_four_distinct_live_seats() {
     assert_eq!(rq::seats(&w.data(&req)).map(<[_]>::len), Some(4));
 }
 
+/// Review F7: `CreateRequest` takes only live seats. A seat whose key has expired (its last live
+/// slot passed) and an attested seat whose registration has lapsed are refused (`SEAT_EXPIRED`,
+/// `ATTESTATION_LAPSED`), alone or beside a live one, and nothing is created or escrowed: such a
+/// request could never be committed and would hold its escrow to its deadline. The controls: the
+/// same seat at its key's last live slot, and the attested seat once its registration counts again.
+#[test]
+fn a_request_listing_an_expired_or_lapsed_seat_is_refused() {
+    let mut w = World::new(1);
+    let live = w.seat(0);
+    let expiry = w.now().0 + 10;
+    let short = w.add_seat_expiring(1, expiry);
+    let attested = w.add_seat(2);
+    attest_in_place(&mut w, &attested, &[0x5c; wa::appraisal::LEN]);
+    let until = |w: &mut World, t: u32| {
+        let mut a = w.svm.get_account(&attested).unwrap();
+        a.data[st::ATTESTED_UNTIL..st::ATTESTED_UNTIL + 4].copy_from_slice(&t.to_le_bytes());
+        w.svm.set_account(attested, a).unwrap();
+    };
+    w.warp(expiry);
+    w.create(&Terms { seats: vec![short], ..w.terms(90) }).expect("the key's last live slot");
+    w.warp(expiry + 1);
+    assert_eq!(code(w.create(&Terms { seats: vec![short], ..w.terms(91) })), err::SEAT_EXPIRED);
+    assert_eq!(code(w.create(&Terms { seats: vec![live, short], ..w.terms(91) })), err::SEAT_EXPIRED, "beside a live seat");
+    let now = w.now().1 as u32;
+    until(&mut w, now - 1);
+    assert_eq!(code(w.create(&Terms { seats: vec![attested], ..w.terms(92) })), err::ATTESTATION_LAPSED);
+    assert_eq!(code(w.create(&Terms { seats: vec![attested, live], ..w.terms(92) })), err::ATTESTATION_LAPSED, "beside a live seat");
+    for n in [91, 92] {
+        let req = request_address(&w.requester.pubkey(), n);
+        assert!(w.data(&req).is_empty() && w.data(&escrow_address(&req)).is_empty(), "nothing created for {n}");
+    }
+    until(&mut w, now);
+    w.create(&Terms { seats: vec![attested, live], ..w.terms(92) }).expect("a registration that counts this second");
+}
+
 /// sol-pqtlsn asks no HEAD request: its response has no body, and every query reads one. A pool
 /// request whose template buffer holds one is refused at `CreateRequest`; the same request as a GET
 /// is created.
@@ -1919,7 +1969,9 @@ fn silent_events(w: &World) -> Vec<Vec<u8>> {
     events(&w.logs).into_iter().filter(|e| e.starts_with(SILENT)).collect()
 }
 
-/// Every field a commitment sets, zero: what `Reopen` leaves.
+/// Every field a commitment sets, zero: what `Reopen` leaves. [`a_reopen_undoes_every_byte_the_commit_wrote`]
+/// derives the same set from the bytes a `Commit` changes, so a field `Commit` gains and `Reopen`
+/// forgets fails there whether or not it is listed here.
 fn uncommitted(d: &[u8]) -> bool {
     [
         (rq::SUBMITTER, 32),
@@ -1928,7 +1980,10 @@ fn uncommitted(d: &[u8]) -> bool {
         (rq::RESP_COMMIT, 32),
         (rq::SATS_COMMIT, 32),
         (rq::SEAT_OWNER, 32),
+        (rq::SEAT_LINK_KEY, 32),
         (rq::PAD, 32),
+        (rq::MASKED_COMMIT, 32),
+        (rq::SEALED_PAD, rq::SEALED_PAD_LEN),
         (rq::BUFFER, 32),
         (rq::RELEASE_LOCK, 32),
         (rq::COMMIT_BY, 8),
@@ -1936,10 +1991,48 @@ fn uncommitted(d: &[u8]) -> bool {
         (rq::N_RECORDS, 4),
         (rq::BUFFER_LEN, 4),
         (rq::ENGINE, 1),
+        (rq::SUITE, 1),
+        (rq::OVER, 1),
         (rq::APPRAISAL, wa::appraisal::LEN),
     ]
     .iter()
     .all(|&(at, n)| d[at..at + n].iter().all(|x| *x == 0))
+}
+
+/// Review F10: `Reopen` puts back every byte a `Commit` changed in the request account but the
+/// attempt's own bookkeeping (`ATTEMPT`, `OPENED_SLOT`, `STRUCK`, which `Commit` never writes): the
+/// set is derived from the account before and after the `Commit`, not listed, so a field `Commit`
+/// gains is covered at once. The `Commit` here sets every field it can at once: an attested seat
+/// (the appraisal), a session that crosses the record limit (`OVER`), the serving seat's link key
+/// and the suite; each is checked nonzero after it, so the derivation covers them. The sealed
+/// fields are the sealed reopen's (`a_sealed_commitment_left_unreleased_reopens_with_its_sealed_fields_zeroed`).
+#[test]
+fn a_reopen_undoes_every_byte_the_commit_wrote() {
+    let mut w = World::new(2);
+    let (a, b) = (w.seat(0), w.seat(1));
+    attest_in_place(&mut w, &a, &core::array::from_fn(|i| (i as u8) | 1));
+    let p = w.provers[0].insecure_clone();
+    let pk = p.pubkey();
+    let req = w.create(&Terms { seats: vec![a, b], limits: (1, 0), check: CHECKED, deadline_in: 5_000, ..w.terms(240) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 240, |s| records(s, &http(&body_of(400)), 200, false)[..2].to_vec());
+    let before = w.data(&req);
+    w.serve(0, &p, &req, &s, true).unwrap();
+    let committed = w.data(&req);
+    for (what, at, n) in
+        [("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32), ("SUITE", rq::SUITE, 1), ("OVER", rq::OVER, 1), ("APPRAISAL", rq::APPRAISAL, wa::appraisal::LEN)]
+    {
+        assert!(committed[at..at + n].iter().any(|x| *x != 0), "{what} is set by this Commit");
+    }
+    w.past_release_end(&req);
+    w.reopen(&req, &pk).unwrap();
+    let reopened = w.data(&req);
+    let bookkeeping = [(rq::ATTEMPT, 4), (rq::OPENED_SLOT, 8), (rq::STRUCK, 1)];
+    let ours = |i: usize| bookkeeping.iter().any(|&(at, n)| (at..at + n).contains(&i));
+    let changed: Vec<usize> = (0..before.len()).filter(|&i| committed[i] != before[i]).collect();
+    assert!(changed.iter().all(|&i| !ours(i)), "Commit writes none of the attempt's bookkeeping");
+    let left: Vec<usize> = changed.iter().copied().filter(|&i| reopened[i] != before[i]).collect();
+    assert_eq!(left, Vec::<usize>::new(), "bytes of the request account Commit wrote and Reopen left");
+    assert!(uncommitted(&reopened) && reopened[rq::STATE] == rq::OPEN);
 }
 
 fn attempt(d: &[u8]) -> u32 {
@@ -2572,11 +2665,14 @@ impl World {
         Terms { texts: BATCH[..n].to_vec(), check: CHECKED_CLOSE, ..self.terms(nonce) }
     }
 
-    /// Response `i` of `req` as a consumer reads it: its `Date` and query 0's value.
+    /// Response `i` of `req` as a consumer reads it: its `Date` and query 0's value, its results
+    /// account read at the address derived for it.
     fn response(&self, req: &Address, i: usize) -> Option<(u64, Vec<u8>)> {
         let d = self.data(req);
-        let r = self.data(&results_address(&self.requester.pubkey(), req));
-        account::response(&d, &req.to_bytes(), &r, i).map(|x| (x.date_unix, x.value(0).unwrap().value.to_vec()))
+        let at = results_address(&self.requester.pubkey(), req);
+        let r = self.data(&at);
+        account::response(&Sha, &PROGRAM.to_bytes(), &d, &req.to_bytes(), account::Results { address: at.to_bytes(), data: &r }, i)
+            .map(|x| (x.date_unix, x.value(0).unwrap().value.to_vec()))
     }
 
     /// `p` commits `s` for `req`, seat 0 endorsing, bonded; the seat releases; anyone opens.
@@ -2647,6 +2743,35 @@ fn a_429_in_the_middle_leaves_the_other_entries_good() {
     assert_eq!(account::answer(&d), None, "the request as a whole is unanswered");
     assert_eq!(account::negative(&d), None, "a batch's negative is read response by response");
     assert_eq!(w.settle_books(&req, &a, &pk), [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
+}
+
+/// Review F8: a response that ends inside a record whose tag then fails wrote its rows into the
+/// results account as it ended; the conclusion zeroes them with its entry, so a reader that reads
+/// the rows directly never sees values of a response that did not count. A batch of two, unchecked:
+/// response 0 in record 0, response 1 in record 1, whose tag fails: NO_ANSWER (a bad tag), one
+/// response read whole; its value stands, response 1's row is zero.
+#[test]
+fn rows_of_a_response_in_a_failed_record_are_zeroed_at_the_conclusion() {
+    let mut w = World::new(1);
+    let (a, p) = (w.seat(0), w.provers[0].insecure_clone());
+    let pk = p.pubkey();
+    let req = w.create(&Terms { check: 0, ..w.batch_terms(415, 2) }).unwrap();
+    let s = w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 49, |s| {
+        let mut r = each_in_records(s, &[priced(0), priced(1)], 1 << 14, false);
+        let last = r[1].len() - 1;
+        r[1][last] ^= 1;
+        r
+    });
+    w.serve(0, &p, &req, &s, false).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    w.open(&req);
+    let d = w.data(&req);
+    assert_eq!((w.state(&req), result_code(&d), d[rq::RESPONSES]), (rq::NO_ANSWER, 0x100 | 1, 1));
+    let rows = w.data(&results_address(&w.requester.pubkey(), &req));
+    assert_eq!(rows[..rq::RESULTS_HEAD], req.to_bytes());
+    assert!(rows[rq::RESULTS_HEAD..].iter().all(|x| *x == 0), "response 1's row, written as it ended, is zero");
+    assert_eq!(w.response(&req, 0).unwrap().1, b"40");
+    assert_eq!(w.response(&req, 1), None);
 }
 
 /// R9 and N6: the server sends more than the limit. The prover commits through the record that
@@ -3180,6 +3305,55 @@ fn a_sealed_commitment_left_unreleased_reopens_with_its_sealed_fields_zeroed() {
     assert_eq!(w.state(&req), rq::SEALED);
 }
 
+/// Review F10: a sealed batch. A sealed self request of two requests takes its results account at
+/// `CreateRequest` (its head the request), commits one session's records with the pad sealed to
+/// the recipient, and concludes SEALED at the release: nothing to open, the results account never
+/// written, no response a consumer reads, the seat paid at once; the recipient opens both responses
+/// from the committed records, and the results account closes with the request.
+#[test]
+fn a_sealed_batch_takes_its_results_account_and_concludes_sealed() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let to = recipient(0x59);
+    let me = w.requester.insecure_clone();
+    let req = w.create(&Terms { texts: BATCH[..2].to_vec(), ..w.sealed_terms(870, &to) }).unwrap();
+    let results = results_address(&me.pubkey(), &req);
+    let d = w.data(&req);
+    assert_eq!((d[rq::N_REQUESTS], d[rq::ANSWER], d[rq::MODE]), (2, rq::ANSWER_SEALED, rq::MODE_SELF));
+    assert_eq!(w.data(&results)[..rq::RESULTS_HEAD], req.to_bytes(), "CreateRequest took the results account");
+    let stream = [priced(0), priced(1)].concat();
+    let s = sealed(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 90, |s| records(s, &stream, 1 << 14, true)));
+    w.serve_sealed(0, &me, &req, &s).unwrap();
+    w.release(&req, &a, &s.masked(), &s.token).unwrap();
+    assert_eq!(w.state(&req), rq::SEALED);
+    assert_eq!(code(w.send(&[w.open_ix(&req, 1_000)], &[])), err::WRONG_STATE, "nothing to open");
+    assert!(w.data(&results)[rq::RESULTS_HEAD..].iter().all(|x| *x == 0), "the program never reads a sealed response");
+    assert_eq!((w.response(&req, 0), w.response(&req, 1)), (None, None), "no consumer reads a sealed answer");
+    assert_eq!(w.settle_books(&req, &a, &me.pubkey()), vec![0, 0, SEAT_FEE, BUILDER_ON_SEAT]);
+    // The recipient: the box, the secret, the records, both responses.
+    let d = w.data(&req);
+    let instance = u64::from_le_bytes(d[rq::CREATED_SLOT..rq::CREATED_SLOT + 8].try_into().unwrap());
+    let pad = pqtlsn_sol_seat::chain::open_sealed_pad(
+        &PROGRAM.to_bytes(),
+        &req.to_bytes(),
+        instance,
+        &seed_of(&to),
+        &d[rq::STATEMENT_DIGEST..rq::STATEMENT_DIGEST + 32].try_into().unwrap(),
+        &d[rq::SEALED_PAD..rq::SEALED_PAD + rq::SEALED_PAD_LEN],
+    )
+    .expect("the box is the recipient's");
+    let masked: [u8; 32] = d[rq::MASKED..rq::MASKED + 32].try_into().unwrap();
+    let secret = release::open(&Keccak256, &masked, &pad, &d[rq::SATS_COMMIT..rq::SATS_COMMIT + 32].try_into().unwrap()).unwrap();
+    let records = w.data(&buffer_address(&me.pubkey(), &req))[rq::BUFFER_RECORDS..].to_vec();
+    let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, &secret, 32);
+    let first = &records[..5 + usize::from(u16::from_be_bytes([records[3], records[4]]))];
+    let inner = aead::chacha20_poly1305_open(&key.try_into().unwrap(), &tls13::record_nonce(&iv, 0), &first[..5], &first[5..]).unwrap();
+    assert_eq!(&inner[..inner.len() - 1], &stream[..], "both responses");
+    w.close_buffer(&req, &me.pubkey(), Some(&me)).unwrap();
+    w.close_request(&req).unwrap();
+    assert!(w.data(&results).is_empty() && w.data(&req).is_empty(), "the results account closes with the request");
+}
+
 /// A TLS 1.3 record under `suite` (`0x1301` AES-128-GCM, `0x1303` ChaCha20-Poly1305) of inner
 /// plaintext `inner` (content, type, padding), sequence `seq`, under the server traffic secret
 /// `secret` (`pqtlsn-crypto`'s key schedule and AEADs, not the program's).
@@ -3274,6 +3448,114 @@ fn aes128_gcm_opens_within_the_cap_and_is_measured() {
             rows.push(format!(
                 "suite {suite:#06x}, {n} queries: {per_byte:.1} CU a byte, {fixed:.0} CU a transaction (median full Opens {at:?}); at ix::open_budget = {budget} B: (Opens, most CU) {most:?} (whole records, the largest record)"
             ));
+        }
+    }
+    eprintln!("{}", rows.join("\n"));
+}
+
+/// Review F10: the opener's per-record cost against the budget. A response cut into 1- and 2-byte
+/// application-data records, as many as the record limit allows (256), read with eight queries,
+/// under both suites: every `Open` at the client's budget (`ix::open_budget`) stays under the
+/// 1.4M-unit cap, and the response is answered. `RECORD_COST` charges each record's fixed work to
+/// the budget; this measures that it is enough. Prints the most units an `Open` took.
+#[test]
+fn many_tiny_records_at_eight_queries_open_within_the_cap() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    // 384 bytes: 128 records of 1 byte and 128 of 2, alternately.
+    let mut pad = 0;
+    let response = loop {
+        let r = http(&format!("{{\"data\":{{\"price\":42}},\"pad\":\"{}\"}}", "x".repeat(pad)));
+        if r.len() >= 384 {
+            break r;
+        }
+        pad += 1;
+    };
+    assert_eq!(response.len(), 384);
+    let mut rows = Vec::new();
+    for (nonce, suite) in [(680u64, 0x1303u16), (681, 0x1301)] {
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: 8, ..w.terms(nonce) }).unwrap();
+        let tiny = |sats: &[u8; 32]| {
+            let (mut out, mut at) = (Vec::new(), 0);
+            while at < response.len() {
+                let n = 1 + out.len() % 2;
+                let mut inner = response[at..at + n].to_vec();
+                inner.push(23);
+                out.push(seal_inner(suite, sats, out.len() as u64, &inner));
+                at += n;
+            }
+            out
+        };
+        let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, tiny), suite);
+        let n_records = pqtlsn_wire::records::tile(&s.records).unwrap();
+        assert_eq!(n_records, u32::from(rq::LARGEST_RECORDS), "as many records as the limit allows");
+        w.serve(0, &me, &req, &s, false).unwrap();
+        assert_eq!(w.data(&req)[rq::OVER], 0, "within the limit");
+        w.release(&req, &a, &s.masked(), &s.token).unwrap();
+        let budget = ix::open_budget(suite as u8, 8);
+        let (mut txs, mut top) = (0, 0u64);
+        while w.state(&req) == rq::RELEASED {
+            top = top.max(w.send(&[w.open_ix(&req, budget)], &[]).unwrap());
+            txs += 1;
+            assert!(txs < 64);
+        }
+        assert_eq!(w.state(&req), rq::FULFILLED, "suite {suite:#x}");
+        assert!(top <= 1_400_000, "suite {suite:#x}: {top} CU in one Open at the client's budget {budget}");
+        rows.push(format!("suite {suite:#06x}: {n_records} records of 1-2 bytes, 8 queries, budget {budget} B: {txs} Opens, at most {top} CU"));
+    }
+    eprintln!("{}", rows.join("\n"));
+}
+
+/// What a record costs `Open` beyond its bytes, measured: the same response opened whole (one
+/// record) and in records of 24 bytes of content, at the client's budget for the suite and query
+/// count (`ix::open_budget`), each `Open`'s fixed part (the slope measurement's, above) taken out;
+/// the difference over the records added is a record's units. Both suites, one and eight queries.
+/// The fee's per-record term is priced from it (`pqtlsn_sol_wire::fees::cost::OPEN_CU_PER_RECORD`),
+/// and `ix::RECORD_COST` budget bytes at the suite's units a byte cover it. Measured on bb2
+/// (2026-12-12), 1 and 55 records: ChaCha20-Poly1305 8,173 CU a record with one query and 8,443
+/// with eight, AES-128-GCM 3,743 and 4,013.
+#[test]
+fn a_record_s_open_cost_is_measured() {
+    let mut w = World::new(1);
+    let a = w.seat(0);
+    let me = w.requester.insecure_clone();
+    let body = http(&body_of(1_200));
+    let mut nonce = 700u64;
+    let mut rows = Vec::new();
+    for (suite, fixed) in [(0x1303u16, 1_042u64), (0x1301, 2_870)] {
+        for n in [1usize, 8] {
+            let mut at = Vec::new();
+            for size in [usize::MAX, 24] {
+                nonce += 1;
+                let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, ..w.terms(nonce) }).unwrap();
+                let s = under_suite(
+                    w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |sats| {
+                        body.chunks(size.min(body.len()))
+                            .enumerate()
+                            .map(|(i, c)| {
+                                let mut inner = c.to_vec();
+                                inner.push(23);
+                                seal_inner(suite, sats, i as u64, &inner)
+                            })
+                            .collect()
+                    }),
+                    suite,
+                );
+                let records = u64::from(pqtlsn_wire::records::tile(&s.records).unwrap());
+                w.serve(0, &me, &req, &s, false).unwrap();
+                w.release(&req, &a, &s.masked(), &s.token).unwrap();
+                let (mut txs, mut cu) = (0u64, 0u64);
+                while w.state(&req) == rq::RELEASED {
+                    cu += w.send(&[w.open_ix(&req, ix::open_budget(suite as u8, n))], &[]).unwrap();
+                    txs += 1;
+                    assert!(txs < 64);
+                }
+                assert_eq!(w.state(&req), rq::FULFILLED, "suite {suite:#x}, {n} queries, records of {size}");
+                at.push((records, txs, cu - txs * fixed));
+            }
+            let per_record = (at[1].2 - at[0].2) / (at[1].0 - at[0].0);
+            rows.push(format!("suite {suite:#06x}, {n} queries: {per_record} CU a record ((records, Opens, CU less each Open's fixed part) {at:?})"));
         }
     }
     eprintln!("{}", rows.join("\n"));

@@ -46,7 +46,8 @@ pub const ROTATE_SEAT_ROOT: u8 = 32;
 /// then the queries (1 to `MAX_QUERIES` of `QUERY_SIZE` bytes). The accounts after
 /// `builder_token` (and a pool request's `template`, a batch's `results`) are the seats the request
 /// lists ([`crate::account::request::SEATS`]): 1 to [`crate::account::request::MAX_SEATS`] live
-/// seat accounts, no two the same.
+/// seat accounts, no two the same: each one's key unexpired at this slot, and an attested one's
+/// registration counting now (refused otherwise, `SEAT_EXPIRED`, `ATTESTATION_LAPSED`).
 ///
 /// A pool request's templates are public, in `template`: the account at
 /// `create_with_seed(requester, template_seed(request), program)`
@@ -73,7 +74,8 @@ pub const ROTATE_SEAT_ROOT: u8 = 32;
 pub const CREATE_REQUEST: u8 = 50;
 /// `[submitter s, request w, seat w, attestation, buffer w]`, and for a request that takes a bond
 /// ([`crate::account::request::bond`] not zero) `[..., prover_token w, escrow w, mint,
-/// token_program]`; data `statement (355), pad (32), salt (32), R (32)`. The whole commitment, in
+/// token_program]`; data `statement (355), pad (32), salt (32)` ([`COMMIT_LEN`]; a sealed request's
+/// `statement (355), sealed pad (80)`, [`COMMIT_SEALED_LEN`]). The whole commitment, in
 /// one instruction, of an open request strictly before the seat's commit-by slot (which is at most
 /// the request's deadline slot), by a key the request allows
 /// ([`crate::account::request::may_commit`]):
@@ -97,9 +99,10 @@ pub const CREATE_REQUEST: u8 = 50;
 ///   then the response records, every header `17 03 03` with a length the program opens, tiling
 ///   the rest ([`pqtlsn_wire::records::tile`]), at most the request's byte limit
 ///   ([`crate::account::request::MAX_RESPONSE_BYTES`]) and one record of
-///   [`crate::account::request::MAX_RECORD`] bytes, whose `Keccak-256` is the `R` the submitter
-///   signs here (so what the buffer holds is the submitter's, whatever an RPC endpoint reported of
-///   its writes);
+///   [`crate::account::request::MAX_RECORD`] bytes, whose `Keccak-256` is `R`: the program hashes
+///   the buffer's records itself, and the seat's endorsement must sign that hash, so a write
+///   missing or wrong (whatever an RPC endpoint reported of the submitter's writes) fails the
+///   signature;
 /// * the records are within the request's limits, or cross one at their last record
 ///   ([`pqtlsn_wire::records::over_limit`] `Crossed`, recorded in
 ///   [`crate::account::request::OVER`]); records past the crossing one are refused.
@@ -546,6 +549,13 @@ pub const OPEN_BUDGET: u32 = 14_336;
 /// The compute units an `Open`'s bytes are budgeted against: [`OPEN_BUDGET`] at 89 a byte.
 pub const OPEN_CU: u32 = OPEN_BUDGET * 89;
 
+/// What a record costs in an `Open`'s budget besides its ciphertext bytes, in ciphertext bytes (its
+/// key block, its tag, the content-type decision, each query's extractor copied at its start and
+/// finished): many small records stop an `Open` sooner than few large. Measured in LiteSVM
+/// (`sol/program/tests/attribution.rs`, `a_record_s_open_cost_is_measured`); the fee prices a record's
+/// share of `Open`s by it (`crate::fees::cost::PROVER_LAMPORTS_PER_RECORD`).
+pub const RECORD_COST: u32 = 256;
+
 /// What a ciphertext byte costs the record opener of the committed suite
 /// ([`crate::account::request::SUITE`]), compute units, before the queries' share, and what the
 /// opener costs once a transaction (AES-128-GCM's round keys and GHASH tables, made again in
@@ -567,7 +577,7 @@ pub const fn opener_cu(suite: u8) -> (u32, u32) {
 /// ([`opener_cu`]) plus 17 a byte for each query (measured, LiteSVM, 16.5 kB fixture), so the
 /// bytes one transaction opens are [`OPEN_CU`] over that, in whole 64-byte chunks.
 #[must_use]
-pub fn open_budget(suite: u8, n_queries: usize) -> u32 {
+pub const fn open_budget(suite: u8, n_queries: usize) -> u32 {
     open_budget_beside(suite, n_queries, 0)
 }
 
@@ -587,8 +597,15 @@ pub fn open_budget_after_release(suite: u8, n_queries: usize) -> u32 {
 /// [`open_budget`] for an `Open` that leaves `room` compute units of its transaction to other
 /// instructions.
 #[must_use]
-pub fn open_budget_beside(suite: u8, n_queries: usize, room: u32) -> u32 {
-    let n = n_queries.clamp(1, crate::account::request::MAX_QUERIES) as u32;
+pub const fn open_budget_beside(suite: u8, n_queries: usize, room: u32) -> u32 {
+    let max = crate::account::request::MAX_QUERIES;
+    let n = (if n_queries < 1 {
+        1
+    } else if n_queries > max {
+        max
+    } else {
+        n_queries
+    }) as u32;
     let (per_byte, fixed) = opener_cu(suite);
     ((OPEN_CU - room - fixed) / (per_byte + 17 * n)) & !63
 }

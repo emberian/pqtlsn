@@ -78,6 +78,7 @@ pub fn framing(e: Error) -> bool {
             | BadChunkSize
             | ChunkExtension
             | BadChunkTerminator
+            | InterimFraming
             | Trailers
     )
 }
@@ -155,9 +156,10 @@ pub fn split_check(q: &Query, resp: &[u8]) {
             tally(|t| t.same_refusal += 1);
         }
         (None, Some((_, Error::BadStatus))) if serr.is_some_and(|(_, se)| se == Error::BadStatus) => {
-            // A 1xx, or a status outside 100 to 599: refused by both at the status's last digit.
+            // A 101, or a status outside 100 to 599: refused by both at the status's last digit
+            // (of the final response, after any interim ones).
             let (j, _) = serr.unwrap();
-            assert!(resp.get(9).is_some_and(|d| *d == b'1' || *d == b'0' || *d > b'5') && j == 11, "{}", ctx());
+            assert!(resp.get(j - 2..=j).is_some_and(|d| d == b"101" || d[0] == b'0' || d[0] > b'5'), "{}", ctx());
             tally(|t| t.same_refusal += 1);
         }
         (None, Some(_)) => {
@@ -165,8 +167,18 @@ pub fn split_check(q: &Query, resp: &[u8]) {
                 (Some(n), _) => {
                     // The one known disagreement (as in the fuzz target): a Content-Length value
                     // with trailing whitespace, which RFC 9110 allows and `pqtlsn_tls::http` refuses.
-                    let head_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(resp.len());
-                    let cl_ows = resp[..head_end].split(|&c| c == b'\n').any(|line| {
+                    // The final response's head: after the interim responses both skip.
+                    let mut start = 0;
+                    let head_end = loop {
+                        let end = resp[start..].windows(4).position(|w| w == b"\r\n\r\n").map_or(resp.len(), |e| start + e);
+                        let line = &resp[start..];
+                        if end < resp.len() && line.starts_with(b"HTTP/1.1 1") && !line.starts_with(b"HTTP/1.1 101") {
+                            start = end + 4;
+                            continue;
+                        }
+                        break end;
+                    };
+                    let cl_ows = resp[start..head_end].split(|&c| c == b'\n').any(|line| {
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
                         line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") && matches!(line.last(), Some(b' ' | b'\t'))
                     });
@@ -387,8 +399,47 @@ fn trim_ows(mut v: &[u8]) -> &[u8] {
     v
 }
 
-/// The reference: buffer the whole response, parse it with straightforward code.
-pub fn reference(q: &Query, resp: &[u8]) -> Result<RefOut, String> {
+/// The reference: buffer the whole response, parse it with straightforward code. Interim responses
+/// (a 1xx but 101) are skipped first, each head held to the head rules and carrying no framing
+/// header.
+pub fn reference(q: &Query, mut resp: &[u8]) -> Result<RefOut, String> {
+    while resp.len() >= 13
+        && resp.starts_with(b"HTTP/1.1 1")
+        && resp[10..12].iter().all(u8::is_ascii_digit)
+        && &resp[9..12] != b"101"
+        && resp[12] == b' '
+    {
+        let pos = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no end of an interim head")?;
+        for (i, &b) in resp[..pos + 4].iter().enumerate() {
+            if (b == b'\r' && resp.get(i + 1) != Some(&b'\n')) || (b == b'\n' && (i == 0 || resp[i - 1] != b'\r')) {
+                return Err("bare CR or LF".into());
+            }
+        }
+        let mut lines = resp[..pos].split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+        let status = lines.next().unwrap();
+        if status.len() > 8192 || !status[13..].iter().all(|&b| vchar_ows(b)) {
+            return Err("interim status line".into());
+        }
+        let mut n = 0;
+        for line in lines {
+            n += 1;
+            if line.len() > 8192 || matches!(line.first(), Some(b' ' | b'\t')) {
+                return Err("interim header line".into());
+            }
+            let colon = line.iter().position(|&b| b == b':').ok_or("no colon")?;
+            let (name, value) = (&line[..colon], &line[colon + 1..]);
+            if name.is_empty() || !name.iter().all(|&b| tchar(b)) || !value.iter().all(|&b| vchar_ows(b)) {
+                return Err("interim header".into());
+            }
+            if name.eq_ignore_ascii_case(b"content-length") || name.eq_ignore_ascii_case(b"transfer-encoding") {
+                return Err("interim framing".into());
+            }
+        }
+        if n > 100 {
+            return Err("too many headers".into());
+        }
+        resp = &resp[pos + 4..];
+    }
     let pos = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no end of head")?;
     let head = &resp[..pos];
     for (i, &b) in resp[..pos + 4].iter().enumerate() {

@@ -37,8 +37,8 @@ pub enum Cmd {
     /// What it serves is `[<profile>.prover]`: `min_fee`, `min_fee_checked`, `min_fee_per_kb` and
     /// `max_bond` (DREGG base units), `servers` (absent: any), `seats` (names in the profile;
     /// absent: every seat it can reach), `poll_s`. Without that section: the stock floors (69
-    /// DREGG a session, 80 under the check, 4.2 a started KiB of template, and the batch and
-    /// response terms: `pqtlsn_sol_wire::fees`), a bond up to 364.14 DREGG, every seat. A listed seat the profile has no entry for is reached where its
+    /// DREGG a session, 93 under the check, 4.2 a started KiB of template, and the batch,
+    /// response, record and query terms: `pqtlsn_sol_wire::fees`), a bond up to 377.79 DREGG, every seat. A listed seat the profile has no entry for is reached where its
     /// attestation record says it answers, if it is an attested seat (an application's keeper names
     /// a listed prover and lists TD seats nobody named): its link key is still the seat account's.
     /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file

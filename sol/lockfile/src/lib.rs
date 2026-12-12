@@ -27,7 +27,10 @@
 //! it covers ([`sweep`]): each records the reading's `Date` and whether OSV listed an advisory, so
 //! that "OSV listed none for this version on that date" is on-chain too. Neither changes the
 //! attestation's state (an advisory is not a mismatch). A flag is an account of its own (`["flag",
-//! attestation, index, kind]`, [`layout::flag`], sized by the quorum); it is CONFIRMED at
+//! attestation, attestation's created slot, index, kind]`, [`layout::flag`], sized by the quorum):
+//! the attestation's, as created at that slot, so an attestation made again at the same address
+//! (a later slot: `Close` waits for the slot after creation) finds none of an earlier one's flags
+//! at its own flag addresses; it is CONFIRMED at
 //! `quorum` accepted seats (counted as for an entry), and later readings, a yank undone or an advisory withdrawn included,
 //! are recorded as its latest reading without erasing what was flagged. The first confirmation of
 //! each (entry, kind) pays `flag_bounty` to the requester of each counted reading, from a watch pool
@@ -59,8 +62,10 @@
 //!   COMPLETE, or OPEN past its deadline (then LAPSED), the escrow's balance to the payer, less the
 //!   watch pool's unpaid rest until the watch ends ([`watch_reserve`]);
 //! * 5 `Close {}` `[payer s w, attestation w, escrow w, payer_token w, mint, token]`: not OPEN, and
-//!   no watch pool left unpaid before the watch ends; the escrow drained to the payer and both
-//!   accounts closed, their rent to the payer. Flag accounts stay;
+//!   no watch pool left unpaid before the watch ends, and not in the slot it was created in (so an
+//!   attestation made again at the address has a later created slot, and other flag addresses); the
+//!   escrow drained to the payer and both accounts closed, their rent to the payer. Flag accounts
+//!   stay, the closed attestation's (its address and created slot);
 //! * 6 `Flag {index u16, kind u8}` (and for [`YANKED`] `at`, for [`ADVISORY`] `first u16, n u16`)
 //!   `[payer s w, attestation w, flag w, source_sentry, request, results, escrow w,
 //!   mint, token, system]`
@@ -161,10 +166,11 @@ pub mod layout {
     pub const ESCROW_SEED: &[u8] = b"escrow";
     pub const FLAG_SEED: &[u8] = b"flag";
 
-    /// A flag: `["flag", attestation, index u16 le, kind u8]`, this program's, [`len`]`(quorum)`
-    /// bytes.
+    /// A flag: `["flag", attestation, attestation's CREATED_SLOT u64 le, index u16 le, kind u8]`,
+    /// this program's, [`len`]`(quorum)` bytes. The created slot in the seeds makes it the flag of
+    /// one attestation as made, not of whatever is at that address later (review F4).
     pub mod flag {
-        pub const MAGIC: [u8; 8] = *b"PQLKFLG4";
+        pub const MAGIC: [u8; 8] = *b"PQLKFLG5";
         pub const ATTESTATION: usize = 8; // 32
         pub const INDEX: usize = 40; // u16
         /// [`crate::YANKED`] or [`crate::ADVISORY`].
@@ -180,15 +186,18 @@ pub mod layout {
         /// 1 if the latest reading ([`LATEST_REQUEST`]) still shows it: 0 records a yank undone
         /// or an advisory no longer listed.
         pub const LATEST_LISTED: usize = 47; // u8
-        pub const CREATED_SLOT: usize = 48; // u64
-        pub const CONFIRMED_SLOT: usize = 56; // u64
+        /// The attestation's `CREATED_SLOT` ([`super::CREATED_SLOT`]), as the seeds hold it: a
+        /// reader that finds flags by [`ATTESTATION`] keeps those of the attestation as it is.
+        pub const ATTESTATION_SLOT: usize = 48; // u64
+        pub const CREATED_SLOT: usize = 56; // u64
+        pub const CONFIRMED_SLOT: usize = 64; // u64
         /// The server `Date` of the latest reading, positive or negative.
-        pub const LATEST_DATE: usize = 64; // u64
-        pub const LATEST_SLOT: usize = 72; // u64
+        pub const LATEST_DATE: usize = 72; // u64
+        pub const LATEST_SLOT: usize = 80; // u64
         /// The bounties this flag paid.
-        pub const PAID: usize = 80; // u64
+        pub const PAID: usize = 88; // u64
         /// The first advisory id of the first reading counted.
-        pub const ID: usize = 88; // MAX_ADVISORY_ID
+        pub const ID: usize = 96; // MAX_ADVISORY_ID
         pub const LATEST_REQUEST: usize = ID + pqtlsn_registry_sentry::MAX_ADVISORY_ID; // 32
         pub const LATEST_SEAT: usize = LATEST_REQUEST + 32; // 32
         /// One record per seat counted, [`EV_LEN`] bytes: the seat 32, the request 32, its requester
@@ -282,7 +291,8 @@ pub mod refuse {
     pub const NOT_WANTED: u32 = 12;
     /// `Seal` before every entry is posted.
     pub const INCOMPLETE: u32 = 13;
-    /// `Reclaim` of an OPEN attestation before its deadline.
+    /// `Reclaim` of an OPEN attestation before its deadline; `Close` while the watch pool is the
+    /// keepers', or in the slot the attestation was created in.
     pub const NOT_YET: u32 = 14;
     /// A token account is not the payer's, the requester's or the escrow.
     pub const TOKEN: u32 = 15;
@@ -868,8 +878,10 @@ pub struct Flagged {
 }
 
 /// `Flag` at `slot`: `ev` (a reading of `kind` of entry `index`) into flag account bytes `f`
-/// (zero if new, [`layout::flag::len`]`(quorum)` bytes at its address with `bump`), and attestation
-/// `d`'s counts.
+/// (zero if new, [`layout::flag::len`]`(quorum)` bytes at its address with `bump`, the address of
+/// the attestation's created slot), and attestation `d`'s counts. An existing flag must be this
+/// attestation's as made: its address, its created slot ([`layout::flag::ATTESTATION_SLOT`]), the
+/// entry and the kind.
 /// * A positive reading from an accepted seat (and prover: the caller checked both against the
 ///   attestation's lists) whose [`Evidence::counts_as`] is not counted yet is kept as that seat's
 ///   evidence; at `quorum` seats the
@@ -904,9 +916,11 @@ pub fn flag(d: &mut [u8], f: &mut [u8], attestation: &[u8; 32], index: usize, ki
         put(f, F::INDEX, &(index as u16).to_le_bytes());
         f[F::KIND] = kind;
         f[F::BUMP] = bump;
+        put(f, F::ATTESTATION_SLOT, &v.u64(layout::CREATED_SLOT).to_le_bytes());
         put(f, F::CREATED_SLOT, &slot.to_le_bytes());
     } else if f[..8] != F::MAGIC
         || f[F::ATTESTATION..F::ATTESTATION + 32] != *attestation
+        || u64_at(f, F::ATTESTATION_SLOT) != v.u64(layout::CREATED_SLOT)
         || usize::from(u16_at(f, F::INDEX)) != index
         || f[F::KIND] != kind
     {
@@ -1010,6 +1024,11 @@ impl<'a> FlagView<'a> {
     #[must_use]
     pub fn attestation(&self) -> [u8; 32] {
         self.0[layout::flag::ATTESTATION..layout::flag::ATTESTATION + 32].try_into().unwrap_or([0; 32])
+    }
+    /// The created slot of the attestation it is a flag of ([`layout::flag::ATTESTATION_SLOT`]).
+    #[must_use]
+    pub fn attestation_slot(&self) -> u64 {
+        u64_at(self.0, layout::flag::ATTESTATION_SLOT)
     }
     #[must_use]
     pub fn index(&self) -> usize {

@@ -10,7 +10,9 @@
 //! ```
 //!
 //! The run is `requests x records per answer x body bytes`; the request records are sized for 96
-//! bytes each, or `PQTLSN_MAX_REQUEST_LEN`. `idle_s` makes the session a prepared
+//! bytes each, or `PQTLSN_MAX_REQUEST_LEN`. `PQTLSN_SHAPE=updated<n>` answers one request with the
+//! stand-in's short answer behind `n` server `KeyUpdate`s (`Shape::Updated`), `cut<n>` with the same
+//! answer in `n` records and none (`Shape::Cut`, its control). `idle_s` makes the session a prepared
 //! one: prepared ahead, held unbound for that many seconds, then bound and run. The seat's line
 //! has its resident high-water mark over the session (`hwm_mib`, from `VmHWM`), its resident set
 //! before the session and while a prepared session waits (`rss_*_mib`), its heap peak, and what
@@ -200,7 +202,15 @@ fn prover(addr: &str, dir: &Path, engine: &str, check: &str, run: &str, idle: Op
             s
         }
     };
-    let shape = common::server::Shape::KeepAlive(common::server::KeepAlive { records, body, too_many_at: None, close_after: None });
+    let named = std::env::var("PQTLSN_SHAPE").unwrap_or_default();
+    let http = common::server::RESPONSE;
+    let shape = if let Some(n) = named.strip_prefix("updated") {
+        common::server::Shape::Updated { http, updates: n.parse().unwrap(), stale: false }
+    } else if let Some(n) = named.strip_prefix("cut") {
+        common::server::Shape::Cut { http, records: n.parse().unwrap() }
+    } else {
+        common::server::Shape::KeepAlive(common::server::KeepAlive { records, body, too_many_at: None, close_after: None })
+    };
     let timing = pqtlsn_mpc::Timing { request_gap: Duration::ZERO, ..Default::default() };
     let (r, _) = common::run_timed(&mut s, pki, common::server::ServerFault::None, shape, &requests, timing);
     let n = r.unwrap_or_else(|e| panic!("{e:?} {:?}", s.last_errors));

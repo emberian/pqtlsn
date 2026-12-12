@@ -85,8 +85,9 @@ impl std::fmt::Display for UnsealError {
     }
 }
 
-/// SHA-256 for the program's opener, on the host.
-struct SolSha;
+/// SHA-256 for the program's opener and a results account's address
+/// (`account::request::results_address`), on the host.
+pub(crate) struct SolSha;
 impl pqtlsn_sbf_crypto::hkdf::Sha256 for SolSha {
     fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
         let mut s = pqtlsn_crypto::sha2::Sha256::new();

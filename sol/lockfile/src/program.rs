@@ -10,7 +10,7 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pqtlsn_registry_sentry::layout::artifact as A;
-use pqtlsn_sol_program::chain::SolKeccak;
+use pqtlsn_sol_program::chain::{SolKeccak, SolSha};
 use pqtlsn_sol_token as dregg;
 use pqtlsn_sol_wire::account;
 
@@ -211,8 +211,8 @@ fn fill(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
         let rd = request.try_borrow()?;
         let res = results_of(results)?;
-        let at = pqtlsn_registry_sentry::At { index: response, digests, results: res.as_deref().unwrap_or(&[]) };
-        let r = pqtlsn_registry_sentry::reading_of(&SolKeccak, &rd, *request.address().as_array(), &terms, &at, now, Some(max_age))
+        let at = pqtlsn_registry_sentry::At { index: response, digests, results: as_results(results, res.as_deref()) };
+        let r = pqtlsn_registry_sentry::reading_of(&SolKeccak, &SolSha, &rd, *request.address().as_array(), &terms, &at, now, Some(max_age))
             .map_err(|c| no(fill_refusal(c)))?;
         let requester: [u8; 32] = rd[account::request::REQUESTER..account::request::REQUESTER + 32].try_into().map_err(|_| no(refuse::EVIDENCE))?;
         (r, requester)
@@ -280,11 +280,17 @@ fn entry_names(att: &AccountView, index: usize) -> Result<(Name, Name), ProgramE
     Ok((Name::of(e.krate)?, Name::of(e.version)?))
 }
 
-/// A request's results account, if it is the base program's (a list's later responses are read
-/// from it; `account::response` checks it names the request).
+/// A request's results account's data, if it is the base program's (a list's later responses are
+/// read from it; `account::response` takes it only at the address derived for the request).
 fn results_of(results: &AccountView) -> Result<Option<pinocchio::account::Ref<'_, [u8]>>, ProgramError> {
     let sol = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
     Ok(if results.owned_by(&sol) { Some(results.try_borrow()?) } else { None })
+}
+
+/// The results account `results` as `account::response` reads it: its address and, if it is the
+/// base program's, its data (`data`, from [`results_of`]).
+fn as_results<'a>(results: &AccountView, data: Option<&'a [u8]>) -> account::Results<'a> {
+    account::Results { address: *results.address().as_array(), data: data.unwrap_or(&[]) }
 }
 
 /// A crate or version name, at most 64 bytes, copied.
@@ -369,8 +375,11 @@ fn close(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if att.try_borrow()?[L::STATE] == crate::OPEN {
         return Err(no(refuse::STATE));
     }
-    // The watch pool is the keepers' until the watch ends.
-    if crate::watch_reserve(&att.try_borrow()?, slot()?) > 0 {
+    let now = slot()?;
+    // The watch pool is the keepers' until the watch ends. Not in the slot the attestation was
+    // created in: an attestation made again at this address then has a later created slot, and
+    // its flags other addresses than this one's, which stay (review F4).
+    if crate::watch_reserve(&att.try_borrow()?, now) > 0 || View(&att.try_borrow()?).u64(L::CREATED_SLOT) >= now {
         return Err(no(refuse::NOT_YET));
     }
     let bump = escrow_check(id, att, escrow)?;
@@ -520,8 +529,8 @@ fn yank_evidence(
     let at = *request.address().as_array();
     let requester: [u8; 32] = r[account::request::REQUESTER..account::request::REQUESTER + 32].try_into().map_err(|_| no(refuse::EVIDENCE))?;
     let res = results_of(results)?;
-    let which = rs::At { index: response, digests, results: res.as_deref().unwrap_or(&[]) };
-    let x = rs::reading_of(&SolKeccak, &r, at, &terms, &which, now, None).map_err(|_| no(refuse::EVIDENCE))?;
+    let which = rs::At { index: response, digests, results: as_results(results, res.as_deref()) };
+    let x = rs::reading_of(&SolKeccak, &SolSha, &r, at, &terms, &which, now, None).map_err(|_| no(refuse::EVIDENCE))?;
     let counts_as = terms.accept.seat(&x.seat, x.appraisal.as_ref()).map_err(|_| no(refuse::EVIDENCE))?;
     Ok(crate::Evidence {
         request: at,
@@ -604,15 +613,18 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         _ => return Err(no(refuse::KIND)),
     };
-    // The flag account: ["flag", attestation, index, kind], created by the first flagger at the
-    // canonical bump (searched once, then stored): an existing flag is checked with its own.
+    // The flag account: ["flag", attestation, its created slot, index, kind], created by the first
+    // flagger at the canonical bump (searched once, then stored): an existing flag is checked with
+    // its own. The created slot makes it this attestation's as made (review F4).
     let ix = index.to_le_bytes();
     let k = [kind];
-    let seeds: [&[u8]; 4] = [L::FLAG_SEED, att.address().as_ref(), &ix, &k];
+    let made = View(&att.try_borrow()?).u64(L::CREATED_SLOT).to_le_bytes();
+    let seeds: [&[u8]; 5] = [L::FLAG_SEED, att.address().as_ref(), &made, &ix, &k];
     let exists = fl.owned_by(id);
     let (at, bump) = if exists {
         let bump = *fl.try_borrow()?.get(L::flag::BUMP).ok_or(no(refuse::ACCOUNT))?;
-        let at = Address::create_program_address(&[seeds[0], seeds[1], seeds[2], seeds[3], &[bump]], id).map_err(|_| no(refuse::ACCOUNT))?;
+        let at =
+            Address::create_program_address(&[seeds[0], seeds[1], seeds[2], seeds[3], seeds[4], &[bump]], id).map_err(|_| no(refuse::ACCOUNT))?;
         (at, bump)
     } else {
         Address::find_program_address(&seeds, id)
@@ -625,7 +637,14 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             return Err(no(refuse::ACCOUNT));
         }
         let b = [bump];
-        let seeds = [Seed::from(L::FLAG_SEED), Seed::from(att.address().as_ref()), Seed::from(&ix[..]), Seed::from(&k[..]), Seed::from(&b[..])];
+        let seeds = [
+            Seed::from(L::FLAG_SEED),
+            Seed::from(att.address().as_ref()),
+            Seed::from(&made[..]),
+            Seed::from(&ix[..]),
+            Seed::from(&k[..]),
+            Seed::from(&b[..]),
+        ];
         let signer = [Signer::from(&seeds[..])];
         let len = L::flag::len(usize::from(att.try_borrow()?[L::QUORUM]));
         if fl.lamports() > 0 {

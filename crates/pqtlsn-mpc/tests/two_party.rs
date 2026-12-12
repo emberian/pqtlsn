@@ -362,6 +362,17 @@ fn checked_session(
     shape: common::server::Shape<'static>,
     context: [u8; 32],
 ) -> (pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>, Option<Vec<Vec<u8>>>, u64, u64) {
+    let (r, committed, ands, rounds, _) = checked_session_traffic(engine, shape, context);
+    (r, committed, ands, rounds)
+}
+
+/// [`checked_session`], and the bytes every party sent over the whole session, its preprocessing
+/// included.
+fn checked_session_traffic(
+    engine: pqtlsn_mpc::session::Engine,
+    shape: common::server::Shape<'static>,
+    context: [u8; 32],
+) -> (pqtlsn_mpc::error::Result<pqtlsn_mpc::Notarized>, Option<Vec<Vec<u8>>>, u64, u64, u64) {
     use pqtlsn_mpc::release::Ledger;
     use pqtlsn_mpc::session::ResponseCheck;
     let ledger = Ledger::new(std::time::Duration::from_secs(60));
@@ -379,7 +390,8 @@ fn checked_session(
     let (r, _) = common::run_shaped(&mut s, pki, ServerFault::None, shape, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]);
     let committed = ledger.entry(&context).and_then(|e| e.commitment).map(|c| c.1);
     let rounds = s.phases.iter().find(|p| p.name == "response").map_or(0, |p| p.traffic.rounds);
-    (r, committed, s.parties[0].party.pre.evaluated_ands, rounds)
+    let bytes = s.phases.iter().map(|p| p.traffic.bytes).sum();
+    (r, committed, s.parties[0].party.pre.evaluated_ands, rounds, bytes)
 }
 
 /// Server `KeyUpdate` (BATCH_BUILD section 5), the session's part: a stand-in server that updates
@@ -401,7 +413,7 @@ fn a_checked_session_follows_a_server_key_update_and_commits_the_answer() {
         let (r, committed, plain_ands, plain_rounds) = checked_session(engine, Shape::Bytes(http), [0x51; 32]);
         r.unwrap_or_else(|e| panic!("{engine:?}, no update: {e:?}"));
         assert_eq!(committed.map(|c| c.len()), Some(3));
-        let updated = Shape::Updated { http, split: http.len() / 2, stale: false };
+        let updated = Shape::Updated { http, updates: 1, stale: false };
         let (r, committed, ands, rounds) = checked_session(engine, updated, [0x52; 32]);
         let n = r.unwrap_or_else(|e| panic!("{engine:?}: {e:?}"));
         let committed = committed.expect("committed");
@@ -416,9 +428,52 @@ fn a_checked_session_follows_a_server_key_update_and_commits_the_answer() {
             "KEYUPDATE {engine:?}: no update {plain_ands} AND, response phase {plain_rounds} rounds; one update {ands} AND (+{}), {rounds} rounds",
             ands - plain_ands
         );
-        let stale = Shape::Updated { http, split: http.len() / 2, stale: true };
+        let stale = Shape::Updated { http, updates: 1, stale: true };
         let (r, committed, _, _) = checked_session(engine, stale, [0x53; 32]);
         assert!(r.is_err(), "{engine:?}: the prover committed a stream the check refuses");
         assert_eq!(committed, None, "{engine:?}: nothing committed");
+    }
+}
+
+/// The cap on followed server `KeyUpdate`s (`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`, two),
+/// in a session against the stand-in server (`Shape::Updated`): a server that updates twice is
+/// followed both times and the prover commits its seven records; one that updates three times, as
+/// TLS specifies, is followed twice, its records after the third update fail under the second
+/// update's key, and the honest prover commits nothing; the same three-update server sealing past
+/// its third update under the key before it (`stale`: the rule did not move, nor did the server)
+/// passes the check and is committed, and on-chain that is the server's `STALE_KEY`
+/// (`sol/program/src/open.rs`), nobody's fault. Prints (`KEYUPDATE2`) the bytes, AND gates and
+/// response-phase rounds of two updates beside the same records with none (`Shape::Cut`, the
+/// control): the measurement the fee's `KEY_UPDATE_KB` and the check's cap stand on.
+#[test]
+fn a_checked_session_follows_two_server_key_updates_and_not_a_third() {
+    use common::server::Shape;
+    use pqtlsn_mpc::session::Engine;
+    let _g = serial();
+    let http = RESPONSE;
+    for engine in [Engine::Authenticated, Engine::Asymmetric] {
+        let (r, committed, plain_ands, plain_rounds, plain_bytes) = checked_session_traffic(engine, Shape::Cut { http, records: 5 }, [0x61; 32]);
+        r.unwrap_or_else(|e| panic!("{engine:?}, five pieces, no update: {e:?}"));
+        assert_eq!(committed.map(|c| c.len()), Some(7), "{engine:?}: a ticket, five pieces, close_notify");
+        let (r, committed, ands, rounds, bytes) = checked_session_traffic(engine, Shape::Updated { http, updates: 2, stale: false }, [0x62; 32]);
+        let n = r.unwrap_or_else(|e| panic!("{engine:?}, two updates: {e:?}"));
+        let committed = committed.expect("two updates: committed");
+        assert_eq!(committed.len(), 7, "{engine:?}: a ticket, three pieces, two KeyUpdates, close_notify");
+        let opened =
+            pqtlsn_mpc::notarize::decrypt_response(CipherSuite::ChaCha20Poly1305Sha256, &n.release.server_application_traffic_secret, &committed)
+                .unwrap();
+        assert_eq!((opened.plaintext.as_slice(), opened.close_notify), (http, true), "{engine:?}");
+        println!(
+            "KEYUPDATE2 {engine:?}: five pieces {plain_bytes} B, {plain_ands} AND, {plain_rounds} rounds; two updates {bytes} B (+{}), {ands} AND (+{}), {rounds} rounds (+{})",
+            bytes - plain_bytes,
+            ands - plain_ands,
+            rounds - plain_rounds
+        );
+        let (r, committed, _, _) = checked_session(engine, Shape::Updated { http, updates: 3, stale: false }, [0x63; 32]);
+        assert!(r.is_err(), "{engine:?}: the prover committed past a third update the rule does not follow");
+        assert_eq!(committed, None, "{engine:?}: three updates, nothing committed");
+        let (_, committed, _, _) = checked_session(engine, Shape::Updated { http, updates: 3, stale: true }, [0x64; 32]);
+        let committed = committed.expect("three updates, the last not acted on by the server: committed");
+        assert_eq!(committed.len(), 9, "{engine:?}: a ticket, four pieces, three KeyUpdates, close_notify");
     }
 }

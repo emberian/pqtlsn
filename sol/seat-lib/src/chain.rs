@@ -351,7 +351,7 @@ impl Registration {
     }
 
     /// What of the request its fees price: its template's length, whether it is checked, its
-    /// count of requests and its response limits.
+    /// count of requests, its response limits and its count of queries.
     #[must_use]
     pub fn asked(&self) -> Asked {
         Asked {
@@ -360,6 +360,7 @@ impl Registration {
             requests: self.n_requests,
             max_records: self.max_response_records,
             max_bytes: self.max_response_bytes,
+            queries: self.n_queries,
         }
     }
 
@@ -4491,7 +4492,14 @@ mod tests {
         };
         let fee_for = |template_len| {
             Floors::SEAT
-                .floor(Asked { template_len, checked: true, requests: 1, max_records: request::LARGEST_RECORDS, max_bytes: request::MAX_BUFFER })
+                .floor(Asked {
+                    template_len,
+                    checked: true,
+                    requests: 1,
+                    max_records: request::LARGEST_RECORDS,
+                    max_bytes: request::MAX_BUFFER,
+                    queries: 1,
+                })
                 .total
         };
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);
@@ -4530,7 +4538,9 @@ mod tests {
             let block = Block { request, submitter: me, submitter_sig: submitter_proof(&seed, &sid) }.to_bytes();
             seat.admit(&Admission { cfg: &c, sid: &sid, prover_key: &[7; 32], seat_key: LINK, proof: &block }).map(|_| ()).map_err(|v| v.name)
         };
-        let floor = |max_records, max_bytes| Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes }).total;
+        let floor = |max_records, max_bytes| {
+            Floors::SEAT.floor(Asked { template_len: 0, checked: true, requests: 4, max_records, max_bytes, queries: 1 }).total
+        };
         let fee = floor(14, 16 * 1024);
         assert!(fee > Floors::SEAT.floor(Asked::plain(true)).total, "the batch and its limits are priced above one plain request");
         chain.register([9; 32], [1; 32], 1_000, [0; 32]);

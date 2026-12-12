@@ -1085,7 +1085,9 @@ fn json_extra() {
         ]),
     );
     // The stock fee floors (`fees::Floors`), which the escrow page offers by default as the client
-    // does (`answer::default_fees`).
+    // does (`answer::default_fees`), and what the rule counts in: the bytes past a byte limit a
+    // prover can commit (`pqtlsn_wire::records::committed_ceiling`: one record of
+    // `request_consts.MAX_RECORD`), a record's share of an `Open`'s budget (`ix::RECORD_COST`).
     let floors = |f: &Floors| {
         json_ints(&[
             ("BASE", f.base),
@@ -1094,15 +1096,19 @@ fn json_extra() {
             ("PER_REQUEST", f.per_request),
             ("PER_RESPONSE_RECORD", f.per_response_record),
             ("PER_RESPONSE_KB", f.per_response_kb),
+            ("PER_OPENED_RECORD", f.per_opened_record),
+            ("PER_QUERY_KB", f.per_query_kb),
         ])
     };
     json_member(
         "fees",
         format!(
-            "{{\"KIB\":{},\"ALLOWANCE_RECORDS\":{},\"ALLOWANCE_KIB\":{},\"SEAT\":{},\"PROVER\":{}}}",
+            "{{\"KIB\":{},\"ALLOWANCE_RECORDS\":{},\"ALLOWANCE_KIB\":{},\"PAST_LIMIT\":{},\"RECORD_COST\":{},\"SEAT\":{},\"PROVER\":{}}}",
             fees::KIB,
             fees::ALLOWANCE_RECORDS,
             fees::ALLOWANCE_KIB,
+            pqtlsn_wire::records::committed_ceiling(0),
+            pqtlsn_sol_wire::ix::RECORD_COST,
             floors(&Floors::SEAT),
             floors(&Floors::PROVER)
         ),
@@ -1132,7 +1138,12 @@ fn json_extra() {
     json_member("modes", json_ints(&[("POOL", rq::MODE_POOL), ("SELF", rq::MODE_SELF)]));
     json_member("shapes", json_ints(&[("JOINT", rq::SHAPE_JOINT), ("PROVER_TAIL", rq::SHAPE_PROVER_TAIL)]));
     json_member("prover_pay", json_ints(&[("ON_ANSWER", rq::PAY_ON_ANSWER), ("ON_MATCH", rq::PAY_ON_MATCH)]));
-    json_member("check", json_ints(&[("TAGS", rq::CHECK_TAGS), ("CLOSE", rq::CHECK_CLOSE)]));
+    // The response check's bits, and the server KeyUpdates its rule follows at most
+    // (`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`).
+    json_member(
+        "check",
+        json_ints(&[("TAGS", rq::CHECK_TAGS), ("CLOSE", rq::CHECK_CLOSE), ("MAX_FOLLOWED_KEY_UPDATES", check::MAX_FOLLOWED_KEY_UPDATES as u8)]),
+    );
     json_member("engines", json_ints(&[("ANY", rq::ENGINES_ANY), ("AUTHENTICATED_ONLY", rq::ENGINES_AUTHENTICATED_ONLY)]));
     json_member("answer", json_ints(&[("PUBLIC", rq::ANSWER_PUBLIC), ("SEALED", rq::ANSWER_SEALED)]));
     json_member(

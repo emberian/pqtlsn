@@ -6,6 +6,15 @@
 //! HTTP/1.1 message answering the request, whose method frames it too (a `HEAD` response ends with
 //! its header section), and [`completeness_each`] splits the answers to a session's list of
 //! requests, message by message.
+//!
+//! An interim response (a 1xx other than `101 Switching Protocols`, RFC 9110 section 15.2) is not
+//! an answer: it is followed by the final response to the same request, on the same exchange, and
+//! the reader skips it (its head, which ends the interim response, RFC 9112 section 6.3) and reads
+//! that final response as the answer, as the chain's splitter and extractor do
+//! (`pqtlsn_sol_extract`): one rule for both, so an interim response never moves a later response
+//! onto another request. An interim response carrying `Content-Length` or `Transfer-Encoding`
+//! (which RFC 9110 section 8.6 and RFC 9112 section 6.1 forbid a server to send) and a `101` are
+//! refused, as the chain refuses them.
 
 use crate::error::{http, Error, Result};
 
@@ -172,17 +181,39 @@ pub enum Completeness {
 
 /// Whether the answer to a `method` request with status `code` has no body whatever its headers
 /// say (RFC 9112 section 6.3, rule 1): the answer to `HEAD` (whose `Content-Length` is the one a
-/// `GET` would have been answered with), and `1xx`, `204`, `304` (a `304` carries the
-/// `Content-Length` of the representation it stands for).
+/// `GET` would have been answered with), and `204`, `304` (a `304` carries the `Content-Length`
+/// of the representation it stands for). An interim 1xx is no answer ([`interim`]).
 fn bodiless(method: &str, code: u16) -> bool {
-    method == "HEAD" || code == 204 || code == 304 || (100..200).contains(&code)
+    method == "HEAD" || code == 204 || code == 304
 }
 
-/// The first message of `bytes` answering a `method` request: `Ok(None)` without a whole head;
-/// else its completeness, the bytes it spans and its body (decoded, when it is whole).
+/// Whether `code` is an interim response's: a 1xx other than `101 Switching Protocols`
+/// (`pqtlsn_sol_extract::interim`, the chain's rule).
+#[must_use]
+pub fn interim(code: u16) -> bool {
+    (100..200).contains(&code) && code != 101
+}
+
+/// The first message of `bytes` answering a `method` request, after any interim responses
+/// ([`interim`]), which it skips: `Ok(None)` without the final response's whole head; else its
+/// completeness, the bytes it spans (the interim responses' included) and its body (decoded, when
+/// it is whole).
 fn message(bytes: &[u8], method: &str) -> Result<Option<(Completeness, usize, Vec<u8>)>> {
-    let Some((head_len, code, _reason, headers)) = parse_head(bytes)? else {
-        return Ok(None);
+    let mut skipped = 0;
+    let (head_len, code, headers) = loop {
+        let Some((head_len, code, _reason, headers)) = parse_head(&bytes[skipped..])? else {
+            return Ok(None);
+        };
+        if code == 101 {
+            return http("101 Switching Protocols: the connection left HTTP");
+        }
+        if !interim(code) {
+            break (skipped + head_len, code, headers);
+        }
+        if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-length") || n.eq_ignore_ascii_case("transfer-encoding")) {
+            return http("an interim (1xx) response with a framing header");
+        }
+        skipped += head_len;
     };
     let body = &bytes[head_len..];
     if bodiless(method, code) {
@@ -350,6 +381,25 @@ mod tests {
         let open = b"HTTP/1.1 200 OK\r\n\r\nto the end".to_vec();
         assert_eq!(completeness_each(&[a.clone(), open.clone()].concat(), &["GET", "GET"]).unwrap(), [Complete, CloseDelimited]);
         assert_eq!(completeness_each(&[open, a].concat(), &["GET", "GET"]).unwrap(), [CloseDelimited]);
+    }
+
+    /// An interim response is skipped and the final one is the answer, alone or in a list: it
+    /// never counts as a message. A stream that ends after one is the answer cut short; a `101`
+    /// and an interim response with a framing header are refused.
+    #[test]
+    fn an_interim_response_is_skipped_and_the_final_one_answers() {
+        use Completeness::{Complete, Truncated};
+        let a = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi".to_vec();
+        let early = b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>; rel=preload\r\n\r\n".to_vec();
+        let cont = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+        assert_eq!(body(&[early.clone(), a.clone()].concat(), GET).unwrap().as_deref(), Some(&b"hi"[..]));
+        assert_eq!(completeness(&[cont.clone(), early.clone(), a.clone()].concat(), GET).unwrap(), Complete);
+        let list = [a.clone(), early.clone(), a.clone(), a.clone()].concat();
+        assert_eq!(completeness_each(&list, &[GET; 3]).unwrap(), [Complete; 3], "three answers, not four messages");
+        assert_eq!(completeness_each(&[a.clone(), early.clone()].concat(), &[GET; 2]).unwrap(), [Complete, Truncated], "cut after an interim");
+        assert!(completeness(&[b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n".to_vec(), a.clone()].concat(), GET).is_err());
+        assert!(completeness(&[b"HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n".to_vec(), a.clone()].concat(), GET).is_err());
+        assert!(completeness_each(&[a.clone(), early].concat(), &[GET]).is_err(), "an interim after the last answer is bytes after it");
     }
 
     /// A HEAD response carries the Content-Length its GET would have had, and ends with its

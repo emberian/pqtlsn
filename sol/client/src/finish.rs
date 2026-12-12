@@ -258,9 +258,9 @@ pub struct Opened {
     /// requester's last transaction closed it, from a simulation of that transaction's `Open` (its
     /// conclusion slot taken from the landing, the rest the same bytes an `Open` concludes with).
     pub concluded: Vec<u8>,
-    /// The request's results account's bytes as the conclusion left them (a list of more than one
-    /// request; empty otherwise), read as `concluded` is.
-    pub results: Vec<u8>,
+    /// The request's results account as the conclusion left it (a list of more than one request;
+    /// none otherwise), read as `concluded` is.
+    pub results: ResultsAccount,
     /// Whether the finish landed with the last `Open` (settled, and for the requester closed).
     pub finished: bool,
 }
@@ -274,13 +274,31 @@ impl Opened {
     }
 }
 
+/// A request's results account as read: the address it was read at and its bytes (empty when the
+/// request has none, or it is closed or not the program's).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResultsAccount {
+    pub address: Address,
+    pub data: Vec<u8>,
+}
+
+impl ResultsAccount {
+    /// As `account::response` takes it.
+    #[must_use]
+    pub fn as_results(&self) -> pqtlsn_sol_wire::account::Results<'_> {
+        pqtlsn_sol_wire::account::Results { address: self.address, data: &self.data }
+    }
+}
+
 /// The results account of the request `req` whose account bytes are `d`, as the chain holds it
-/// (empty for a request of one request, or one closed).
-pub fn results(ctx: &Ctx, req: &Address, d: &[u8]) -> Res<Vec<u8>> {
+/// (none for a request of one request; empty bytes for one closed).
+pub fn results(ctx: &Ctx, req: &Address, d: &[u8]) -> Res<ResultsAccount> {
     let ix = ctx.ix()?;
     match ix.results_of(req, d) {
-        Some(at) => Ok(ctx.chain.account(&at)?.filter(|a| a.owner == ctx.base()).map(|a| a.data).unwrap_or_default()),
-        None => Ok(Vec::new()),
+        Some(at) => {
+            Ok(ResultsAccount { address: at, data: ctx.chain.account(&at)?.filter(|a| a.owner == ctx.base()).map(|a| a.data).unwrap_or_default() })
+        }
+        None => Ok(ResultsAccount::default()),
     }
 }
 
@@ -329,10 +347,11 @@ pub fn open_finishing(ctx: &Ctx, payer: &Keypair, req: &Address, finish: Finish,
         let last = ix.open(me, *req, &d, buffer, open_budget_beside_finish(d[rq::SUITE], n));
         // The conclusion as the last `Open` leaves it (the requester's transaction closes the
         // account and its results account, so they are read from a simulation first).
-        let watched: Vec<Address> = [*req].into_iter().chain(ix.results_of(req, &d)).collect();
+        let results_at = ix.results_of(req, &d);
+        let watched: Vec<Address> = [*req].into_iter().chain(results_at).collect();
         let mut after = ctx.chain.simulate_after(std::slice::from_ref(&last), &[payer], &watched)?.into_iter();
         let concluded_d = after.next().flatten().map(|a| a.data).filter(|c| concluded(c[rq::STATE]));
-        let results_d = after.next().flatten().map(|a| a.data).unwrap_or_default();
+        let results_d = ResultsAccount { address: results_at.unwrap_or_default(), data: after.next().flatten().map(|a| a.data).unwrap_or_default() };
         let Some(concluded_d) = concluded_d else {
             // It does not conclude with this budget after all: a full `Open`, and look again.
             let l = ctx.chain.send("open", &[ix.open(me, *req, &d, buffer, crate::open_budget(d[rq::SUITE], n))], &[payer])?;

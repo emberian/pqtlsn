@@ -8,6 +8,8 @@ description = "The byte layouts sol-pqtlsn's notary seats, prover and Solana pro
 
 [dependencies]
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
+# The SHA-256 a reader derives a results account's address with (`account::request::results_address`).
+pqtlsn-sbf-crypto = { path = "../sbf-crypto" }
 
 [dev-dependencies]
 pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }

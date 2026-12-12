@@ -78,9 +78,14 @@ pub(crate) fn records(rng: &mut Rng, sats: &[u8; 32], suite: Suite) -> Vec<Vec<u
     let mut out = Vec::new();
     let resp = http("{\"data\":{\"price\":42}}");
     let mut resp_at = 0;
-    for _ in 0..1 + rng.below(8) {
+    // One case in eight is a server that updates its keys often (each record a lone KeyUpdate
+    // with a chance of two in five), so that streams past the rule's cap
+    // (`check::MAX_FOLLOWED_KEY_UPDATES`) come up.
+    let updating = rng.below(8) == 0;
+    for _ in 0..1 + rng.below(if updating { 12 } else { 8 }) {
         let padding = if rng.below(4) == 0 { rng.below(64) as usize } else { 0 };
-        let rec = match rng.below(10) {
+        let pick = if updating && rng.below(5) < 2 { 3 } else { rng.below(10) };
+        let rec = match pick {
             0 | 1 => {
                 // The next piece of the HTTP response.
                 let take = (1 + rng.below(40) as usize).min(resp.len() - resp_at).max(1);
@@ -313,13 +318,15 @@ fn faulted(o: Outcome) -> Option<u32> {
 #[test]
 fn the_chain_judges_committed_records_as_the_check_read_them() {
     let mut rng = Rng(0x5851_f42d_4c95_7f2d);
-    let (mut honest, mut faults, mut followed, mut updated) = (0, 0, 0, 0);
+    let (mut honest, mut faults, mut followed, mut updated, mut capped) = (0, 0, 0, 0, 0);
     for case in 0..600 {
         let sats: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
         // The check reads ChaCha20-Poly1305 records only (`table::Rule::CheckProfile`).
         let recs = records(&mut rng, &sats, Suite::ChaCha20Poly1305Sha256);
         let check = if case % 2 == 0 { CHECK_TAGS } else { CHECK_TAGS | CHECK_CLOSE };
         let (view, check_secret) = check_view(&recs, &sats);
+        // Streams with a lone KeyUpdate the rule admits past its cap, which it does not follow.
+        capped += usize::from(view.iter().filter(|v| v.0 && v.1 == 22 && v.3).count() > commit_rule::MAX_FOLLOWED_KEY_UPDATES as usize);
         // What the honest prover commits is never a fault, whatever else the chain concludes.
         if let Some(k) = honest_prefix(&view, check).filter(|&k| k > 0) {
             let (o, _) = open_all(&recs[..k], &sats, check);
@@ -340,8 +347,8 @@ fn the_chain_judges_committed_records_as_the_check_read_them() {
         updated += usize::from(plain_secret != sats);
     }
     assert!(
-        honest > 0 && faults > 0 && followed > 0 && updated > 0,
-        "honest {honest}, faulted {faults}, KeyUpdates followed under the check {followed}, without it {updated}"
+        honest > 0 && faults > 0 && followed > 0 && updated > 0 && capped > 0,
+        "honest {honest}, faulted {faults}, KeyUpdates followed under the check {followed}, without it {updated}, past the cap {capped}"
     );
 }
 
@@ -450,6 +457,73 @@ fn a_server_sealing_past_its_key_update_under_the_old_key_faults_nobody_honest()
         assert_eq!(open_all(&moved, &sats, check).0, Outcome::Faulted(BAD_TAG | 2 << 8));
     }
     assert!(matches!(open_all(&moved, &sats, 0).0, Outcome::Fulfilled { .. }), "without the check the framer follows it");
+}
+
+/// Review W4 F1, the cap: a server that sends three lone `KeyUpdate`s, each between pieces of its
+/// answer. The rule (`check::MAX_FOLLOWED_KEY_UPDATES`, two) follows the first two and not the
+/// third, on both sides, so the check and the chain end on the same secret, `SATS_2`.
+/// - As TLS specifies (the records after the third under `SATS_3`): the check fails the record after
+///   the third update, the honest prover commits nothing (the request expires, nobody is charged).
+///   A prover that commits it anyway committed a record its own check refused: the rule's BAD_TAG
+///   there, FAULTED, as for any record it was told failed (`K2'` of the build's walk); the cap
+///   changes nothing in who is at fault, only where the rule stops following.
+/// - The server not acting on its third update (the records after it under `SATS_2`, numbered on):
+///   the check passes them, the honest prover commits, and the chain, which did not follow the
+///   third update either, takes no answer from records a TLS client would have read under the next
+///   key: `STALE_KEY`, NO_ANSWER, nobody FAULTED. An honest prover is never faulted by the cap.
+/// The control: two updates, as TLS specifies, followed and answered.
+#[test]
+fn a_third_server_key_update_is_not_followed_and_faults_only_a_knowing_commitment() {
+    use pqtlsn_wire::check::{BAD_TAG, MAX_FOLLOWED_KEY_UPDATES};
+    assert_eq!(MAX_FOLLOWED_KEY_UPDATES, 2);
+    let sats = [0x33u8; 32];
+    let body = http("{\"data\":{\"price\":42}}");
+    // The answer in `updates + 1` pieces under SATS_0, SATS_1, ..., a lone KeyUpdate between each
+    // two; with `stale` the last piece and the close_notify stay under the generation before the
+    // last update, numbered on.
+    let stream = |updates: usize, stale: bool| {
+        let mut secret = sats;
+        let mut out = Vec::new();
+        let n = updates + 1;
+        let pieces: Vec<&[u8]> = (0..n).map(|i| &body[body.len() * i / n..body.len() * (i + 1) / n]).collect();
+        for (i, p) in pieces.iter().enumerate() {
+            if i > 0 {
+                out.push(canned::seal(&secret, 1, &[24, 0, 0, 1, 0], 22, 0));
+                if !(stale && i == updates) {
+                    secret = next(&secret);
+                }
+            }
+            let seq = if stale && i == updates { 2 } else { 0 };
+            out.push(canned::seal(&secret, seq, p, 23, 0));
+        }
+        let seq = if stale { 3 } else { 1 };
+        out.push(canned::seal(&secret, seq, &[1, 0], 21, 0));
+        out
+    };
+    let s2 = next(&next(&sats));
+    for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+        // Two updates: followed both times, answered.
+        let two = stream(2, false);
+        let (view, after) = check_view(&two, &sats);
+        assert_eq!((honest_prefix(&view, check), after), (Some(two.len()), s2));
+        let (o, at) = open_all(&two, &sats, check);
+        assert!(matches!(o, Outcome::Fulfilled { .. }) && at == s2, "two updates, check {check}: {o:?}");
+        // Three, as TLS specifies: record 6 (the piece after the third update) fails.
+        let three = stream(3, false);
+        let (view, after) = check_view(&three, &sats);
+        assert!(view[5].3 && !view[6].0, "the check sees the third update and fails the record after it");
+        assert_eq!((honest_prefix(&view, check), after), (None, s2), "the honest prover commits nothing");
+        let (o, at) = open_all(&three, &sats, check);
+        assert_eq!((o, at), (Outcome::Faulted(BAD_TAG | 6 << 8), s2), "a knowing commitment, check {check}");
+        // Three, the server staying on SATS_2 after the third: committed, nobody's fault.
+        let stale = stream(3, true);
+        let (view, after) = check_view(&stale, &sats);
+        assert_eq!((honest_prefix(&view, check), after), (Some(stale.len()), s2));
+        let (o, at) = open_all(&stale, &sats, check);
+        assert_eq!((o, at), (Outcome::NoAnswer(0x100 | fault::STALE_KEY), s2), "check {check}");
+    }
+    // Without the check the chain follows every update as the framer reads it: the TLS stream answers.
+    assert!(matches!(open_all(&stream(3, false), &sats, 0).0, Outcome::Fulfilled { .. }));
 }
 
 /// A forged "KeyUpdate": a record that is not exactly the message (the message and one more byte;

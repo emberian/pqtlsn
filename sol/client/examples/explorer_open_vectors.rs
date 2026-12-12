@@ -228,5 +228,30 @@ fn main() {
         let buf: Vec<u8> = canned::records(&spec, &sats).concat();
         case(sats, spec.suite, &buf, 0, &queries[..1], 1, false);
     }
+    // A server that sends lone KeyUpdates between pieces of its answer, two or three of them, as
+    // TLS specifies or staying on the old key after the last: the rule follows two at most
+    // (`check::MAX_FOLLOWED_KEY_UPDATES`), under either check, and the explorer must stop where the
+    // program stops.
+    for (updates, stale) in [(2usize, false), (3, false), (3, true)] {
+        let sats: [u8; 32] = core::array::from_fn(|_| pick(256) as u8);
+        let (mut secret, n) = (sats, updates + 1);
+        let mut recs = Vec::new();
+        for i in 0..n {
+            if i > 0 {
+                recs.push(canned::seal(&secret, 1, &[24, 0, 0, 1, 0], 22, 0));
+                if !(stale && i == updates) {
+                    secret = pqtlsn_crypto::kdf::hkdf_expand_label(pqtlsn_crypto::kdf::HashAlg::Sha256, &secret, "traffic upd", b"", 32)
+                        .try_into()
+                        .unwrap();
+                }
+            }
+            let seq = if stale && i == updates { 2 } else { 0 };
+            recs.push(canned::seal(&secret, seq, &answer[answer.len() * i / n..answer.len() * (i + 1) / n], 23, 0));
+        }
+        recs.push(canned::seal(&secret, if stale { 3 } else { 1 }, &[1, 0], 21, 0));
+        for check in [CHECK_TAGS, CHECK_TAGS | CHECK_CLOSE] {
+            case(sats, Suite::ChaCha20Poly1305Sha256, &recs.concat(), check, &queries[..1], 1, false);
+        }
+    }
     println!("{}", serde_json::to_string(&out).unwrap());
 }
