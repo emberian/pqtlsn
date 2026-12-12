@@ -7,7 +7,7 @@
 
 import { chachaPolyOpen, aesGcmOpen, trafficKeyIv, nextTrafficSecret, keccak256 } from "./crypto.js";
 import { eq } from "./codec.js";
-import { FAULT, NO_ANSWER } from "./words.js";
+import { FAULT } from "./words.js";
 
 const ALERT = 21, HANDSHAKE = 22, APPLICATION_DATA = 23;
 
@@ -238,14 +238,14 @@ export function openRecords(secret, records, { suite = 0x03, check = 0, over = f
   return { records: out, plaintext, fault, alertCode, closed, rule, verdict };
 }
 
-/** open.rs `conclude` after the TLS layer, with process.rs's 408 rule: the outcome from the walk
- *  `w` of the application data by the program's splitter and extractors (extract.js `responses`)
- *  when `opened.verdict` is null. `requests` is the request's N_REQUESTS, `over` its OVER, `shape`
- *  its REQUEST_SHAPE; `L` the layouts. `{ state, code, query, response, date, status }`: for
+/** open.rs `conclude` after the TLS layer: the outcome from the walk `w` of the application data
+ *  by the program's splitter and extractors (extract.js `responses`) when `opened.verdict` is
+ *  null. `requests` is the request's N_REQUESTS, `over` its OVER; `L` the layouts.
+ *  `{ state, code, query, response, date }`: for
  *  UNANSWERED the response and query that did not match (RESULT_RESPONSE, RESULT_QUERY), and the
  *  `Date` (BigInt) the program records (RESULT_DATE): response 0's when FULFILLED, the failing
  *  response's when UNANSWERED. */
-export function chainOutcome(opened, w, { requests = 1, over = false, shape = null } = {}, L) {
+export function chainOutcome(opened, w, { requests = 1, over = false } = {}, L) {
   if (opened.verdict) return opened.verdict;
   if (!w || w.code) return null;
   const C = L.request_consts;
@@ -253,16 +253,15 @@ export function chainOutcome(opened, w, { requests = 1, over = false, shape = nu
   const truncated = { state: "NO_ANSWER", code: 0x100 | FAULT.TRUNCATED };
   const whole = w.messages.filter((m) => m.whole);
   const failed = whole.find((m) => m.code !== 0);
-  const unanswered = (m) => ({ state: "UNANSWERED", code: m.code, query: m.query, response: m.i, date: m.date, status: m.status });
-  let o;
+  const unanswered = (m) => ({ state: "UNANSWERED", code: m.code, query: m.query, response: m.i, date: m.date });
   if (w.whole >= requests) {
-    if (failed) o = unanswered(failed);
+    if (failed) return unanswered(failed);
     // Bytes after the last response: the server's, and nobody's answer to a query.
-    else if (w.splitError === code("TrailingBytes")) o = { state: "UNANSWERED", code: code("TrailingBytes"), query: 0, response: requests, date: 0n, status: 0 };
-    else return { state: "FULFILLED", code: 0, date: whole[0].date };
+    if (w.splitError === code("TrailingBytes")) return { state: "UNANSWERED", code: code("TrailingBytes"), query: 0, response: requests, date: 0n };
+    return { state: "FULFILLED", code: 0, date: whole[0].date };
   } else if (over) {
     // Fewer whole responses than requests, past the limit: the server sent more than allowed.
-    o = { state: "UNANSWERED", code: C.OVER_LIMIT, query: 0, response: w.whole, date: 0n, status: 0 };
+    return { state: "UNANSWERED", code: C.OVER_LIMIT, query: 0, response: w.whole, date: 0n };
   } else if (w.atBoundary) {
     // The stream ended cleanly between two responses: of several requests, the missing ones may be
     // the prover's, withheld; of one, a stream with no response is cut short.
@@ -272,10 +271,8 @@ export function chainOutcome(opened, w, { requests = 1, over = false, shape = nu
     // failing query, unless an earlier response failed first.
     const part = w.messages.find((m) => !m.whole);
     if (!part || part.values.some((v) => v.code === 0 || v.code === code("Truncated"))) return truncated;
-    o = failed ? unanswered(failed) : unanswered(part);
+    return failed ? unanswered(failed) : unanswered(part);
   }
-  if (o.status === 408 && shape !== L.shapes.JOINT) return { state: "NO_ANSWER", code: NO_ANSWER.STATUS | 408 };
-  return o;
 }
 
 /** An HTTP/1.1 response split for display: status line, headers, the body as sent, and the body

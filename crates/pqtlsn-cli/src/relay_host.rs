@@ -79,8 +79,17 @@ fn modified(paths: &[&Path]) -> Option<Vec<SystemTime>> {
 }
 
 /// Bind the relay's endpoints and serve on threads of its own, admitting provers by `check`;
-/// `log` gets one JSON object per event (start, registration, refused, spliced).
+/// `log` gets one JSON object per event (start, registration, refused, spliced), each stamped `t`
+/// (Unix milliseconds) as the daemons' lines are, so a reader of the log can tell which UTC day a
+/// `spliced` event's `egress_spent_today` is of (`pqtlsn-sol status`).
 pub fn start(cfg: HostConfig, check: Arc<dyn ClaimCheck>, log: Arc<dyn Fn(Value) + Send + Sync>) -> Result<Host, String> {
+    let log: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |mut v: Value| {
+        if let Value::Object(m) = &mut v {
+            let t = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            m.insert("t".into(), json!(u64::try_from(t).unwrap_or(u64::MAX)));
+        }
+        log(v);
+    });
     let d = DirectArgs {
         bind: cfg.webtransport,
         public: cfg.public,

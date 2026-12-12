@@ -629,8 +629,7 @@ pub mod request {
     /// Length of the template in the template buffer ([`request_template`]), 1 to
     /// [`MAX_TEMPLATE`] in [`MODE_POOL`]; 0 in [`MODE_SELF`], which stores none.
     pub const TEMPLATE_LEN: usize = 536; // u16
-    pub const URL_LEN: usize = 538; // u16
-    // Byte 540 is zero.
+    pub const URL_LEN: usize = 538; // u16, then byte 540, zero
     /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
     /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
     /// [`UNANSWERED`] alike.
@@ -685,8 +684,7 @@ pub mod request {
     /// selected key, or one that is not a single JSON value after the value, reads the same as one
     /// without. Set at the conclusion; 0 before it, and for a request whose queries each read the
     /// whole body.
-    pub const FIRST_MATCH: usize = 684; // u8
-    // Bytes 685 to 705 are zero.
+    pub const FIRST_MATCH: usize = 684; // u8, then bytes 685 to 705, zero
     /// The serving seat's release lock ([`crate::release::lock`] of its release token), as its
     /// endorsement signed it, set at `Commit`; `Release` takes the token that opens it.
     pub const RELEASE_LOCK: usize = 706; // 32

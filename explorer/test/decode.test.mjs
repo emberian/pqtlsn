@@ -95,20 +95,16 @@ test("a request's policy is found in the table of combinations by its bytes, sup
   const r = L.request(unhex(F.request.data));
   const row = combination(C, r.head);
   assert.ok(row && !row.refused, JSON.stringify(row));
-  assert.deepEqual([row.mode, row.shape, row.check, row.prover_pay, row.allows, row.default], ["pool", "joint", "off", "on-match", "authenticated-only", true]);
+  assert.deepEqual([row.mode, row.check, row.prover_pay, row.allows, row.default], ["pool", "off", "on-match", "authenticated-only", true]);
   assert.deepEqual(row.engines, ["authenticated"], "an authenticated-only request is served under that engine alone");
   const any = combination(C, { ...r.head, ENGINES: L.L.engines.ANY });
   assert.deepEqual([any.allows, any.default, any.refused], ["any", false, "PoolAnyEngine"], "the same pool policy accepting any engine: refused at CreateRequest");
   assert.match(any.why, /a pool request is authenticated-only/);
-  // A pool request with a tail: refused, with the message the program's refusal has in the table.
   const pool = L.request(unhex(F.request.data)).head;
-  const tail = combination(C, { ...pool, MODE: L.L.modes.POOL, REQUEST_SHAPE: 2, CHECK: 0, PROVER_PAY: 0 });
-  assert.equal(tail.refused, "PoolTail");
-  assert.match(tail.why, /a pool request is joint/);
   assert.equal(combination(C, { ...pool, CHECK: 2 }), null, "a check byte no axis has");
-  const sealedPool = combination(C, { ...pool, MODE: L.L.modes.POOL, REQUEST_SHAPE: 0, CHECK: 0, PROVER_PAY: 0, ENGINES: L.L.engines.AUTHENTICATED_ONLY, ANSWER: L.L.answer.SEALED });
+  const sealedPool = combination(C, { ...pool, MODE: L.L.modes.POOL, CHECK: 0, PROVER_PAY: 0, ENGINES: L.L.engines.AUTHENTICATED_ONLY, ANSWER: L.L.answer.SEALED });
   assert.equal(sealedPool.refused, "PoolSealed", "a sealed answer is self-proving");
-  const sealedSelf = combination(C, { ...pool, MODE: L.L.modes.SELF, REQUEST_SHAPE: 0, CHECK: 0, PROVER_PAY: 0, ENGINES: L.L.engines.ANY, ANSWER: L.L.answer.SEALED });
+  const sealedSelf = combination(C, { ...pool, MODE: L.L.modes.SELF, CHECK: 0, PROVER_PAY: 0, ENGINES: L.L.engines.ANY, ANSWER: L.L.answer.SEALED });
   assert.equal(sealedSelf.answer, "sealed");
   assert.ok(!sealedSelf.refused && sealedSelf.engines.length);
 });

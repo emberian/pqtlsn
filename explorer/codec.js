@@ -207,7 +207,7 @@ export const resultsSeed = (request) => utf8("r" + hex(key(request)).slice(0, 31
  * serves it (`engines`, `splits`, `seats`); a refused one names its rule (`refused`) and carries
  * the rule's message (`why`). `null`: bytes no row has. */
 export function combination(C, H) {
-  const key = [H.MODE, H.REQUEST_SHAPE, H.CHECK, H.PROVER_PAY, H.ENGINES, H.ANSWER].map((b) => Number(b ?? 0)).join(".");
+  const key = [H.MODE, H.CHECK, H.PROVER_PAY, H.ENGINES, H.ANSWER].map((b) => Number(b ?? 0)).join(".");
   const row = C.policies.find((p) => p.key === key);
   if (!row) return null;
   return row.refused ? { ...row, why: (C.rules.find((x) => x.name === row.refused) || {}).why || "" } : row;
@@ -576,7 +576,7 @@ export class Layouts {
     return {
       request_bump: c.request_bump, escrow_bump: c.escrow_bump,
       nonce: c.nonce, prover_fee: c.prover_fee, seat_fee: c.seat_fee, deadline_slot: c.deadline_slot,
-      mode: c.mode, shape: c.shape, prover_pay: c.prover_pay, check: c.check, engines: c.engines, answer: c.answer, recipient: c.recipient,
+      mode: c.mode, prover_pay: c.prover_pay, check: c.check, engines: c.engines, answer: c.answer, recipient: c.recipient,
       n_requests: c.n_requests, max_response_records: c.max_response_records, max_response_bytes: c.max_response_bytes,
       provers: c.provers, spki_sha256: c.spki_sha256, server_name: c.name,
       template: c.template, url: c.url, queries: c.queries, queryBytes: c.queryBytes,

@@ -1,9 +1,9 @@
 // The browser subset of the matrix is the tables' (explorer/combos.json, printed by sol-wire's
 // `combos` example): `run-chain.mjs --list` offers one run for each engine of every default row it
-// can drive that the tables serve on a browser seat (a self-proving joint request; `pqtlsn-sol ask`
+// can drive that the tables serve on a browser seat (a self-proving request; `pqtlsn-sol ask`
 // writes its mode's default engines, so only default rows are asked), names every other default
-// browser-served row as not driven with its reason (a pool request needs a prover daemon; the tab's
-// limits serve no prover-held tail), and offers nothing the tables refuse for a browser seat.
+// browser-served row as not driven with its reason (a pool request needs a prover daemon), and
+// offers nothing the tables refuse for a browser seat.
 // Offline: no browser, no chain.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const C = JSON.parse(readFileSync(new URL("../explorer/combos.json", import.meta.url)));
 const script = fileURLToPath(new URL("run-chain.mjs", import.meta.url));
-const name = (p) => [p.mode, p.shape, p.check, p.prover_pay, p.allows].join("/");
+const name = (p) => [p.mode, p.check, p.prover_pay, p.allows].join("/");
 
 test("run-chain.mjs --list is the table's browser rows: each driven under all its engines, or named", () => {
   const r = spawnSync(process.execPath, [script, "--list"], { encoding: "utf8" });
@@ -30,8 +30,8 @@ test("run-chain.mjs --list is the table's browser rows: each driven under all it
   }
   assert.equal(runs.length, driven, "a run the table has no row for");
   assert.ok(driven >= 6, "the three checks under both engines at least");
-  // Every self-proving joint row is driven: what is only named needs a prover daemon or a tail.
-  for (const p of served) assert.equal(named.includes(`not driven by this script: ${name(p)}`), p.mode === "pool" || p.shape !== "joint", name(p));
+  // Every self-proving row is driven: what is only named needs a prover daemon.
+  for (const p of served) assert.equal(named.includes(`not driven by this script: ${name(p)}`), p.mode === "pool", name(p));
   // What the tables refuse for a browser seat is never offered nor named.
   for (const p of C.policies.filter((p) => !p.refused && !p.seats.includes("browser"))) assert.ok(!named.includes(`not driven by this script: ${name(p)}`), name(p));
 });

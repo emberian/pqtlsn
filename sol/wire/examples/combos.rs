@@ -119,9 +119,7 @@ fn markdown() -> String {
         Combination::supported().count(),
     );
     o.push_str("## The policies `CreateRequest` takes, and what serves each\n\n");
-    o.push_str(
-        "| mode | check | prover pay | allows | answer | engines | splits | groups | seats |\n|---|---|---|---|---|---|---|---|---|\n",
-    );
+    o.push_str("| mode | check | prover pay | allows | answer | engines | splits | groups | seats |\n|---|---|---|---|---|---|---|---|---|\n");
     for Row { r, sessions } in &rows {
         let _ = writeln!(
             o,

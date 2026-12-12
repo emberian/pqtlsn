@@ -393,7 +393,6 @@ impl World {
             seat_fee: 100_000,
             deadline_slot: slot + 500,
             mode: rq::MODE_SELF,
-            shape: rq::SHAPE_JOINT,
             prover_pay: rq::PAY_ON_ANSWER,
             check: 0,
             engines: rq::ENGINES_ANY,
@@ -681,7 +680,6 @@ fn a_reading_of_another_question_or_account_is_refused() {
     let cases: Vec<(&str, u32, Bend)> = vec![
         ("UNANSWERED", refuse::NOT_FULFILLED, Box::new(|d| d[rq::STATE] = rq::UNANSWERED)),
         ("RELEASED, not yet opened", refuse::NOT_FULFILLED, Box::new(|d| d[rq::STATE] = rq::RELEASED)),
-        ("a prover-held tail", refuse::POLICY, Box::new(|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL)),
         (
             "another server name",
             refuse::SERVER,

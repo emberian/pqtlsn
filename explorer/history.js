@@ -303,10 +303,9 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   });
   const t = tile(buf.records);
   if (t.error) return { stage: "released", ...base, checks, error: `the records do not tile: ${t.error}` };
-  // The request's response check and shape decide parts of the outcome: from its account, or its
+  // The request's response check decides parts of the outcome: from its account, or its
   // CreateRequest once closed.
   const check = account ? account.head.CHECK ?? 0 : g.create?.d?.check ?? 0;
-  const shape = account ? account.head.REQUEST_SHAPE : g.create?.d?.shape ?? null;
   // How many requests the stream answers, and whether its records cross the request's limits (its
   // OVER, which Commit computed from them; from the CreateRequest's limits once closed, 0 there
   // being the largest).
@@ -326,5 +325,5 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   const accountOk = account
     ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), n: account.head.N_RECORDS === nRecords, r: eq(base.respCommit, account.head.RESP_COMMIT), lock: eq(buf.lock, account.head.RELEASE_LOCK), commitBy: account.head.COMMIT_BY === commitBy }
     : null;
-  return { stage: "released", ...base, checks, records: t.records, opened, http, suiteOk, nRecords, accountOk, program, request, check, shape, requests, limits, crossing, over };
+  return { stage: "released", ...base, checks, records: t.records, opened, http, suiteOk, nRecords, accountOk, program, request, check, requests, limits, crossing, over };
 }

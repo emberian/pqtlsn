@@ -35,7 +35,7 @@ use pqtlsn_sol_client::collateral::{self, Round, Upkeep};
 use pqtlsn_sol_client::ctx::{Ctx, Global};
 use pqtlsn_sol_client::net::Chain;
 use pqtlsn_sol_client::seat_host::Log;
-use pqtlsn_sol_client::status::{self, Level, Opts, Watch};
+use pqtlsn_sol_client::status::{self, Level, Opts};
 use pqtlsn_sol_client::Ix;
 use pqtlsn_sol_seat::chain::{base58, base58_decode};
 use pqtlsn_sol_seat::soltx::Keypair;
@@ -56,6 +56,12 @@ const CERTS: i64 = T0 - DAY;
 
 fn addr(s: &str) -> Address {
     base58_decode(s).and_then(|b| b.try_into().ok()).expect("an address")
+}
+
+/// The seat's owner: its keypair is in the TD (the host gave it), so the seat registers itself
+/// and the closer closes.
+fn owner_key() -> Keypair {
+    Keypair::from_seed(&[0x11; 32])
 }
 
 /// The quote device of the test platform: the test PKI's quotes over whatever report data.
@@ -81,7 +87,7 @@ struct Run {
     chain: Arc<Chain>,
     ctx: Ctx,
     ix: Ix,
-    owner: Arc<Keypair>,
+    owner: Address,
     payer: Arc<Keypair>,
     unix: i64,
     slot: u64,
@@ -96,7 +102,7 @@ impl Run {
             .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/deploy/pqtlsn_sol_program_attest_test.so"), PathBuf::from);
         let v = Validator::at(program, so);
         let rpc = v.serve();
-        let (owner, payer) = (Keypair::new(), Keypair::new());
+        let (owner, payer) = (owner_key(), Keypair::from_seed(&[0x22; 32]));
         for k in [&owner, &payer] {
             v.svm.lock().unwrap().airdrop(&k.address(), 100_000_000_000).unwrap();
         }
@@ -127,7 +133,7 @@ impl Run {
             chain: ctx.chain.clone(),
             ctx,
             ix: Ix::new(program, mint, builder),
-            owner: Arc::new(owner),
+            owner: owner.address(),
             payer: Arc::new(payer),
             unix: T0,
             slot: S0,
@@ -165,10 +171,9 @@ impl Run {
     fn identity(&self, n: u8, endpoint: &str) -> Ident {
         let (pk, link) = ([n; 40], [n.wrapping_add(100); 32]);
         let expiry = self.slot + 17_280_000;
-        let seat = self.ix.pdas.seat(&self.owner.address(), &GENESIS, &pk, pqtlsn_sol_wire::jorts::SEAT_HEIGHT as u8, expiry, &link);
-        let owner = Keypair::from_bytes(&self.owner.to_bytes()).unwrap();
+        let seat = self.ix.pdas.seat(&self.owner, &GENESIS, &pk, pqtlsn_sol_wire::jorts::SEAT_HEIGHT as u8, expiry, &link);
         let r = Registrar::new(
-            self.ix.clone(),
+            self.ix,
             GENESIS,
             pk,
             link,
@@ -176,18 +181,16 @@ impl Run {
             seat,
             self.chain.clone(),
             Box::new(TestPlatform),
-            Owner::Key(owner),
+            Owner::Key(owner_key()),
             self.payer.clone(),
             endpoint.into(),
             self.log.clone(),
         );
-        Ident { r, seat, next: self.unix, registered: false }
+        Ident { r, seat, next: self.unix, registered: false, refused: Vec::new() }
     }
 
     fn closer(&self, endpoints: &[&str]) -> Closer {
-        let owner = Keypair::from_bytes(&self.owner.to_bytes()).unwrap();
-        let payer = Keypair::from_bytes(&self.payer.to_bytes()).unwrap();
-        Closer::new(self.chain.clone(), self.ix.clone(), Owner::Key(owner), payer, endpoints.iter().map(|e| (*e).to_string()).collect(), self.log.clone())
+        Closer::new(self.chain.clone(), self.ix, Owner::Key(owner_key()), Keypair::from_seed(&[0x22; 32]), endpoints.iter().map(|e| (*e).to_string()).collect(), self.log.clone())
     }
 
     fn seat_data(&self, seat: &Address) -> Option<Vec<u8>> {
@@ -213,6 +216,8 @@ struct Ident {
     seat: Address,
     next: i64,
     registered: bool,
+    /// Each refused registration: the hour's Unix time and the program's reason.
+    refused: Vec<(i64, String)>,
 }
 
 impl Ident {
@@ -228,7 +233,10 @@ impl Ident {
                 self.registered = true;
                 self.next = now + REFRESH_EVERY.as_secs() as i64;
             }
-            Err(_) => self.next = now + HOUR,
+            Err(e) => {
+                self.refused.push((now, e));
+                self.next = now + HOUR;
+            }
         }
     }
 }
@@ -290,16 +298,18 @@ fn an_attested_seat_stays_registered_with_nobody_at_the_keyboard() {
     let mut seats = vec![b.as_ref().unwrap().id.seat];
     let (mut warned_before_refusal, mut lapsed_hours, mut stale_hours) = (false, 0, 0);
     let mut backoff = Vec::new();
-    let mut steady = (0usize, 0usize); // index range into the landed transactions of days 1 to 3
+    let mut steady = (0usize, 0usize); // index range into the landed transactions of hours 12 to 84
+    let mut refused_before_outage = 0;
+    let mut refusals: Vec<(i64, String)> = Vec::new();
     let mut refused_after_boot = Vec::new();
     for hour in 0..(21 * 24) {
         let day = hour / 24;
         match hour {
-            // Day 1 to 3 steady, counted.
-            24 => steady.0 = run.v.asked.lock().unwrap().len(),
-            96 => steady.1 = run.v.asked.lock().unwrap().len(),
+            // Hours 12 to 84, three steady days, counted.
+            12 => steady.0 = run.v.asked.lock().unwrap().len(),
             // Day 3.5: the identity's key serves no more; a successor with fresh keys starts.
             84 => {
+                steady.1 = run.v.asked.lock().unwrap().len();
                 let bt = b.as_mut().unwrap();
                 bt.retired.push(bt.id.seat);
                 bt.id = run.identity(2, "seat.example:47910");
@@ -311,7 +321,10 @@ fn an_attested_seat_stays_registered_with_nobody_at_the_keyboard() {
                 seats.push(b.as_ref().unwrap().id.seat);
             }
             // Day 7 to 10.5: Intel's PCS does not answer.
-            168 => outage.store(true, Ordering::SeqCst),
+            168 => {
+                outage.store(true, Ordering::SeqCst);
+                refused_before_outage = refusals.len();
+            }
             252 => outage.store(false, Ordering::SeqCst),
             // Day 11: the VM is stopped; day 19: booted again.
             264 => b = None,
@@ -333,11 +346,9 @@ fn an_attested_seat_stays_registered_with_nobody_at_the_keyboard() {
                 refused_after_boot.push(hour);
             }
             if bt.upkeep.due(run.unix) {
-                let before = bt.upkeep.next();
                 if let Round::Failed(_) = bt.upkeep.round(&run.chain, &run.payer, run.unix, &run.log) {
                     backoff.push(bt.upkeep.next() - run.unix);
                 }
-                let _ = before;
             }
             // A registration refused at boot is tried again at once once the collateral is posted
             // (the seat retries every 20 s).
@@ -358,7 +369,8 @@ fn an_attested_seat_stays_registered_with_nobody_at_the_keyboard() {
                 }
                 assert_ne!(r.verdict(), Level::Fail, "day {day} hour {hour}: {:#?}", r.findings);
             }
-            if outage.load(Ordering::SeqCst) && r.findings.iter().any(|f| f.code == "collateral_due") && run.count("register_refused") == 0 {
+            refusals.append(&mut bt.id.refused);
+            if outage.load(Ordering::SeqCst) && r.findings.iter().any(|f| f.code == "collateral_due") && refusals.len() == refused_before_outage {
                 warned_before_refusal = true;
             }
         }
@@ -371,10 +383,13 @@ fn an_attested_seat_stays_registered_with_nobody_at_the_keyboard() {
         (t.len(), t.iter().map(|m| u64::from(m.limit)).sum::<u64>(), t.iter().map(|m| m.used).sum::<u64>())
     };
     let (reg, col) = (per("registration"), per("collateral"));
-    println!("steady days 1-3 (72 h): registrations {} tx ({} CU asked, {} used); collateral {} tx ({} CU asked, {} used)", reg.0, reg.1, reg.2, col.0, col.1, col.2);
+    println!("steady hours 12-84 (72 h): registrations {} tx ({} CU asked, {} used); collateral {} tx ({} CU asked, {} used)", reg.0, reg.1, reg.2, col.0, col.1, col.2);
     println!("fetches {}, backoff waits {backoff:?}", fetches.lock().unwrap());
     println!("hours without a registration after a boot: {refused_after_boot:?}");
-    println!("events: collateral_kept {}, collateral_unfetched {}, register_refused {}, seat_closed {}", run.count("collateral_kept"), run.count("collateral_unfetched"), run.count("register_refused"), run.count("seat_closed"));
+    println!("events: collateral_kept {}, collateral_unfetched {}, seat_closed {}", run.count("collateral_kept"), run.count("collateral_unfetched"), run.count("seat_closed"));
+    for (t, e) in &refusals {
+        println!("refused at day {:.2}: {e}", (t - T0) as f64 / DAY as f64);
+    }
 
     assert_eq!(lapsed_hours, 0, "the attestation never lapsed while a supervisor ran");
     assert_eq!(stale_hours, 0, "the collateral never passed seven days while a supervisor ran");
@@ -389,5 +404,9 @@ fn an_attested_seat_stays_registered_with_nobody_at_the_keyboard() {
     assert!(backoff.iter().all(|w| *w <= 3600) && backoff.contains(&3600));
     // Steady state: a renewal every 12 hours (6 in 72 h) and one collateral round in three days.
     assert_eq!(reg.0, 6, "renewals in 72 hours");
-    assert!(run.count("register_refused") > 0, "the boots met no collateral (day 0) and stale collateral (day 19)");
+    // Refused only at the two boots that met no collateral (day 0) and collateral eight days stale
+    // (day 19), and registered within the same hour once the upkeep had posted.
+    assert_eq!(refused_after_boot, [0, 456]);
+    assert_eq!(refusals.iter().map(|(t, _)| (t - T0) / HOUR).collect::<Vec<_>>(), [0, 456]);
+    assert_eq!(run.count("collateral_unfetched"), 84, "the outage's 84 hours, each tried and logged");
 }

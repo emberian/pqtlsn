@@ -72,7 +72,8 @@ deployments' (made on their own machines, funded from the deployer); the seat se
 | persvati seat | [`H6VHktD2Mz46pv7Khi74txFzkSe7HjAjoz45bH5sV8oA`](https://explorer.solana.com/address/H6VHktD2Mz46pv7Khi74txFzkSe7HjAjoz45bH5sV8oA?cluster=devnet) (link key pin `d3da8db5…`) | `CKtGjWedZHfF2wbHYjog1eWTbWQsMwFqawmZqdnm4yRu` | TCP `192.168.50.120:47920` (home LAN only) | `/home/ember/mdpool/pqtlsn/devnet3/seat/` | `ssh persvati-lan 'kill $(cat /home/ember/mdpool/pqtlsn/devnet3/seat/seat.pid)'` |
 | bb2 pool prover (`prover run`) | prover `9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn` (ML-DSA pin `b699e1f5…`) | itself | dials its seat (bb2's, `127.0.0.1:47910`); tabs dial its direct endpoint, WebTransport UDP `2.31.77.40:47930` | `/home/build/pqtlsn-devnet3/prover/` (registration in `home/devnet/prover-direct/registration.hex`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet3/prover/prover.pid)'` |
 | bb2 keeper | `8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU` | itself | dials the bb2 seat at `127.0.0.1:47910` | `/home/build/pqtlsn-devnet3/keeper/` (`keeper-loop.sh`, `keeper.out`) | `ssh bb2 'kill -- -$(cat /home/build/pqtlsn-devnet3/keeper/keeper.pid)'` (the loop and a pass in flight) |
-| bb2 relay (`pqtlsn-sol relay`, open admission) | | | WebTransport UDP and provers TCP, both `2.31.77.40:47970` | `/home/build/pqtlsn-devnet3/relay/` (`home/devnet/relay/registration.hex`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet3/relay/relay.pid)'` |
+| GCP attested seat (TDX, `pqtlsn-seat`) | [`BgHvYXM8WqynUvjjhQ7293rgwx1qxeW1XtYqLFFXvnfc`](https://explorer.solana.com/address/BgHvYXM8WqynUvjjhQ7293rgwx1qxeW1XtYqLFFXvnfc?cluster=devnet) (link key SHA3 `757698b3…`) | owner `5Kiu1Zv6KgLQ1jJn6cvAb292h23tz2WX3GZ4VyX67K8B`, payer `FJiPwk7h7W2jvucjHaGQXg69Gus3N7G6yZeCPohJAja9` | TCP `35.208.78.86:47910` | Google Cloud, us-central1-b (below) | `gcloud compute instances delete pqtlsn-seat --zone us-central1-b` |
+| GCP relay (`pqtlsn-sol relay`, open admission, `pqtlsn-relay`) | | | WebTransport UDP and provers TCP, both `35.209.111.99:47970` | Google Cloud, us-central1-b (below); registration `/var/lib/pqtlsn-relay/home/devnet/relay/registration.hex` | `sudo systemctl stop pqtlsn-relay` on the instance |
 
 Before stopping one, check that its PID file still names it: `tr '\0' ' ' < /proc/$(cat <pid file>)/cmdline` shows
 `pqtlsn-sol seat run bb2` (or `seat run persvati`, `prover run`, `sh …/keeper-loop.sh`, `pqtlsn-sol … relay …`).
@@ -91,8 +92,87 @@ Never start a second `seat run` on a seat's keys or restore its journal (`docs/R
   the coming fifteen epochs are in `sol/apps/lib/chain.js` (`SERVICES.devnet.proverDirect`).
 - The keeper is a shell loop (`keeper-loop.sh`, 6 GB cap): each pass `pqtlsn-sol lockfile keep --rounds 1` and every
   tenth `pqtlsn-sol lockfile watch --rounds 1`, then 60 s of sleep.
-- The relay admits any prover that proves its key may commit an OPEN request of the program (no list), with the
-  default bounds (32 sessions, 256 MiB a session, 4 GiB of egress a UTC day).
+- The relay (Google Cloud's since 2026-12-12; bb2's relay at `2.31.77.40:47970` is no longer devnet's) admits any
+  prover that proves its key may commit an OPEN request of the program (no list), with the default bounds (32 sessions, 256 MiB a session, 4 GiB of egress a UTC day).
+
+## The attested seat and the relay on Google Cloud
+
+Two instances, created on 2026-12-12 by the `pqtlsn-vms` lane, labelled `pqtlsn`, in the cheapest zone the attested
+seat guide lists as working (`us-central1-b`). Both use the Standard network tier (200 GiB a month of internet egress
+from the region free, then $0.085/GiB) and a reserved static address, so a restart keeps the seat's endpoint hint and
+the relay's address.
+
+| instance | machine | zone | address | created (UTC) | hourly price as created (list, us-central1, 2026-12-12) |
+|---|---|---|---|---|---|
+| `pqtlsn-seat` | `c4-standard-2`, Intel TDX, on demand, `--maintenance-policy TERMINATE`, 4 GB `hyperdisk-balanced` boot disk from the image `pqtlsn-seat-devnet-mainnet-feb4f502` | `us-central1-b` | `35.208.78.86` (`pqtlsn-seat-ip`), TCP 47910 open (firewall `pqtlsn-seat-devnet`, tag `pqtlsn-seat`) | 18:25:11 | **$0.096866/h** (2 vCPU × $0.03465 + 7 GiB × $0.003938; the catalogue lists no TDX surcharge for C4) ≈ $70.71 a month, plus the disk ($0.08/GiB-month: $0.32 a month) |
+| `pqtlsn-relay` | `e2-micro`, 10 GB `pd-standard` boot disk, Debian 12 | `us-central1-b` | `35.209.111.99` (`pqtlsn-relay-ip`), UDP and TCP 47970 open (firewall `pqtlsn-relay`, tag `pqtlsn-relay`) | 18:22:40 | **$0.008376/h** list (0.25 vCPU × $0.02181159 + 1 GiB × $0.00292353, ≈ $6.11 a month); inside the free tier (one `e2-micro` in us-central1 and 30 GB-months of standard disk: the account ran no other instance), so $0 while that holds |
+
+The two external addresses are billed $0.005/h each past the first 744 address-hours of the month, which the
+account gets free: with both instances up, about $3.58 a month. Prices are the Cloud Billing catalogue's
+(`services/6F81-5844-456A/skus`), read when the instances were made. Expected total: about $74.7 a month, plus
+egress beyond the free 200 GiB.
+
+How they were made (from the Mac, `~/jobs/pqtlsn-vms`; the rerun script is `~/jobs/pqtlsn-vms/rerun.sh`):
+
+```sh
+# the image: seat/image/build.sh (SEAT_DEPLOYMENT=devnet-mainnet) on persvati, then mkdisk.py, then
+tar --format=gnutar -czf disk.tar.gz disk.raw
+gcloud storage buckets create gs://<throwaway> --location us-central1 && gcloud storage cp disk.tar.gz gs://<throwaway>/
+gcloud compute images create pqtlsn-seat-devnet-mainnet-feb4f502 --source-uri gs://<throwaway>/disk.tar.gz \
+  --guest-os-features UEFI_COMPATIBLE,TDX_CAPABLE,GVNIC --labels pqtlsn=devnet-seat
+gcloud storage rm -r gs://<throwaway>
+gcloud compute addresses create pqtlsn-seat-ip pqtlsn-relay-ip --region us-central1 --network-tier STANDARD
+gcloud compute firewall-rules create pqtlsn-seat-devnet --allow tcp:47910 --target-tags pqtlsn-seat
+gcloud compute firewall-rules create pqtlsn-relay --allow tcp:47970,udp:47970 --target-tags pqtlsn-relay
+gcloud compute instances create pqtlsn-seat --zone us-central1-b --machine-type c4-standard-2 \
+  --confidential-compute-type TDX --maintenance-policy TERMINATE --image pqtlsn-seat-devnet-mainnet-feb4f502 \
+  --boot-disk-type hyperdisk-balanced --boot-disk-size 4GB \
+  --network-interface nic-type=GVNIC,network-tier=STANDARD,address=pqtlsn-seat-ip --tags pqtlsn-seat --labels pqtlsn=seat \
+  --metadata-from-file pqtlsn-host=host.json        # {"devnet": {owner, payer, rpc_key, endpoint}}: no mainnet entry
+gcloud compute instances create pqtlsn-relay --zone us-central1-b --machine-type e2-micro \
+  --image-family debian-12 --image-project debian-cloud --boot-disk-type pd-standard --boot-disk-size 10GB \
+  --network-interface network-tier=STANDARD,address=pqtlsn-relay-ip --tags pqtlsn-relay --labels pqtlsn=relay \
+  --metadata block-project-ssh-keys=true
+```
+
+How to take them down (retire the seat first: `pqtlsn-sol seat close <seat>` with the owner key, "Retiring a seat" in
+`docs/RUNNING_AN_ATTESTED_SEAT.md`; the relay needs nothing):
+
+```sh
+gcloud compute instances delete pqtlsn-seat pqtlsn-relay --zone us-central1-b
+gcloud compute addresses delete pqtlsn-seat-ip pqtlsn-relay-ip --region us-central1
+gcloud compute firewall-rules delete pqtlsn-seat-devnet pqtlsn-relay
+gcloud compute images delete pqtlsn-seat-devnet-mainnet-feb4f502
+```
+
+**The seat.** The `devnet-mainnet` image (`seat/image/RELEASES.json`; one devnet identity on 47910 and two mainnet
+identities on 47920/47921 in one TD): its host input has a `devnet` entry only, so both mainnet identities print
+`not_run` at boot and stay down; nothing in it touches mainnet, and no mainnet key or funds exist for it. The devnet
+identity's owner `5Kiu1Zv6KgLQ1jJn6cvAb292h23tz2WX3GZ4VyX67K8B` and payer `FJiPwk7h7W2jvucjHaGQXg69Gus3N7G6yZeCPohJAja9`
+are fresh keys made for it (the owner keypair is in the instance metadata, as the guide says; it holds this seat's
+fees and nothing else); the RPC key is a Helius key. It serves any host, both engines, at the image's devnet floor
+`min_fee` 300 DREGG (so a client's profile entry for it needs `min_fee = 300000000`, or a seat fee given by hand), at
+most 3 sessions of its own in a pool of 4.
+
+| | |
+|---|---|
+| seat | [`BgHvYXM8WqynUvjjhQ7293rgwx1qxeW1XtYqLFFXvnfc`](https://explorer.solana.com/address/BgHvYXM8WqynUvjjhQ7293rgwx1qxeW1XtYqLFFXvnfc?cluster=devnet), attestation record `4Tw57UmEYXxkGPQMwshb4xzYcyovws7oTDMhgSKng3ZR` |
+| endpoint | TCP `35.208.78.86:47910`, link key SHA3 `757698b359d5e75e120777430823ae04ac1ba1026214ef2acf9ab2c82c4e2af8` |
+| image | `49fea21149fa9f9d1bd0a4e03d98d5af8cc024b48a4fd22f3e4fc5b1768a6d3d` (predicted from the build before the boot, and quoted) |
+| platform | `4b2fa09feed8ea84e87361155ad7aebff43024d1fb1c169f6716ff5b813ff22e` (`c4-standard-2/8fd75eca`: us-central1-b served this TDVF build that day) |
+| Intel's appraisal | UpToDate, TCB date 2026-08-12, evaluation 22, FMSPC `20a06d080000`, no advisory |
+| registered | 2026-12-12 18:30:08 UTC, [5BJkaxdN…](https://explorer.solana.com/tx/5BJkaxdNnZ14CmLTtZ4Ugd5aQobkvD5htYVUMq6Z6XXJWWxfwnhQZVkvPLdKbqTFnQ4kUygokxXEw3UEfLQoC2KH?cluster=devnet) (`CreateSeat` + secp256r1 + `RegisterAttestedSeat`, 108,307 CU, 3,752 B v1), valid until 2026-12-14 18:30:08 UTC and renewed by the seat every 12 h |
+| collateral | Intel's for FMSPC `20A06D080000` (PCS, `early`, evaluation 22), posted by the payer in 19 transactions before the registration (the TCB info, 6,199 B, through the buffer: 2 writes and 12 verifying transactions of 0.79M to 1.0M CU), 10.9M CU in all |
+| stop | none from outside but deleting the instance (no shell in the image); its seat is closed by the next boot's supervisor or `pqtlsn-sol seat close` |
+
+**The relay.** `pqtlsn-sol relay --listen 0.0.0.0:47970 --public 35.209.111.99:47970` (the static musl `pqtlsn-sol`
+of the seat image, `da884a18…`), open admission, the default bounds (32 sessions, 256 MiB a session, 4 GiB of egress
+a UTC day: within the free 200 GiB a month), as the systemd unit `pqtlsn-relay` (`MemoryMax=700M`, restarted by
+systemd; stop with `sudo systemctl stop pqtlsn-relay` over `gcloud compute ssh pqtlsn-relay --zone us-central1-b`).
+Its registration, rewritten when its WebTransport certificate turns every six days, is in
+`/var/lib/pqtlsn-relay/home/devnet/relay/registration.hex` on the instance; on 2026-12-12 it was
+`23d16f63bb6262f60b1057f4464a9588b9af0c7c0f76be695751f0c66db30d0a61a3784c2e04a7879dcac314cb14436969625acf3e7e1daf1b25c36aada586cc6447a97b440fb6534f478fe056b41ca876e0ff4eaf84`.
+It replaces bb2's relay as devnet's relay. Idle it holds 9.6 MB resident.
 
 ## Runs
 
@@ -301,6 +381,76 @@ were paid the 100-DREGG cap: requests [`DKMP3yxgJMNnsFAks7aEo7mp1BtCKzYVGHZ5jeSy
 | feeds sponsor | 17,648 | 5,000 | legacy | [4jY63Qhp…](https://explorer.solana.com/tx/4jY63QhpxbGtbyrHNuwxTVv2yZqM4WApxSex4mRedo4on6SF7cpNp7JLpjwmCm6e8v6jox1uuz3Q9FADeUnae3Vv?cluster=devnet) |
 | feeds record | 13,811 | 5,000 | legacy | [3QE4uY1Q…](https://explorer.solana.com/tx/3QE4uY1Q54NY7MM3X4th8joCDJr3Mokg7ffMZ1MSSfSRTkF3ykdpgEZNa1W7TP8e2nokboPoK41NTs19m3NcWBwC?cluster=devnet) |
 | feeds record | 13,761 | 5,000 | legacy | [4onv5Shz…](https://explorer.solana.com/tx/4onv5ShzPrSbuPXY6oiQU1YDsya4gtkoS4bt96sqhJK3sPfBjGxhVfyRbvRMDH4yAmjmruau2i9hn42AMDCZtQJL?cluster=devnet) |
+
+### The attested seat on Google Cloud: a pool request, the consumer, the sentry, and a tab through the new relay
+
+The seat is the TDX seat above (`BgHvYXM8…`, image `49fea211…`, platform `4b2fa09f…`). Requests from the Mac with the
+binaries of `18f6548` (requester the seat's owner `5Kiu1Zv6…`, the consumer's admin the deployer).
+
+**A checked pool request, served by the listed bb2 prover through the attested seat.** `request create … --pool
+--seat tdx --prover 9jCYhUZS… --prover-fee 110 --seat-fee 320` (api.kraken.com `/0/public/Time`, check tags+close):
+request [`57tFU48AwE8v8aJ6h2xaBs55RcwbuQ1tERJqyE2EBR4a`](https://explorer.solana.com/address/57tFU48AwE8v8aJ6h2xaBs55RcwbuQ1tERJqyE2EBR4a?cluster=devnet), FULFILLED `1797100611`,
+its commitment carrying the seat's appraisal (image `49fea211…`, platform `4b2fa09f…`); settled (prover 110, the
+seat's owner 320, builders 21.5 DREGG); closed by the requester.
+
+| step | CU | transaction |
+|---|---:|---|
+| create_request | 23,119 | [5Xj8HL31…](https://explorer.solana.com/tx/5Xj8HL31Vapf2pRFrJCjN1NWAUc3UqkPXBSzqx5CmfqBEwmqAkgXN4PSfXGvdEmJw4ik6KapZDQH1xjN4ygJvw6H?cluster=devnet) |
+| system + system + write + commit (the prover) | 78,963 | [ch4yTyw6…](https://explorer.solana.com/tx/ch4yTyw686bwATCNWitruiVXTZMjZ7hnV5267sYpWmXjWwoRuZv5vtWLrSJPU55WmrymLKth13S4UH2rgwgtoPo?cluster=devnet) |
+| release + open (posted by the seat from inside the TD) | 211,994 | [ot8EnTrs…](https://explorer.solana.com/tx/ot8EnTrsyZ9GJDbjiC2dJcpGuiFpnfm1Syk7PxzxeoZg3ULh1yxBq3ebxBKb3SVi23QmYRzSxbTCqTyq99NF4mb?cluster=devnet) |
+| settle | 17,247 | [2yk7kith…](https://explorer.solana.com/tx/2yk7kithR73FwordQ3ukn1hKwD5G4J1mbpLhQCZzguAXTFtmpXa14RzdZWMvKy16KxA3jBdR7rLnRiiwwWMw5EZq?cluster=devnet) |
+| close_buffer | 2,183 | [5A4guuwM…](https://explorer.solana.com/tx/5A4guuwMPZkUA51mGhz2iSGAbsk5p3mUzYiLHzYQ9Had6h7zGVgw3UCpZ6H4iifE4yvmMBLJ7RfSG8S9Ja6cRgSB?cluster=devnet) |
+
+**The example consumer accepting it by image and platform.** The consumer `J1i4HPa1nJya9YWev2opCzrLEWAUzi4NhB4rJLyVbNHv`
+(`consumer init --any-seat --seat-fee 320 --prover-fee 110`, then `init-attested --root intel --image 49fea211…
+--platform 4b2fa09f… --platform 4b804665…`, the two published `c4-standard-2` firmware builds; policy
+`3GjgPHj9AXppPW6w8Bvmk5c4ZEDDKqo9fSy9FQADWova`) asked by CPI naming the attested seat (`consumer ask --nonce 1 --seat
+tdx`); the bb2 prover answered; `consumer use-attested --nonce 1` took the answer `1797100680` and closed the request:
+
+| step | CU | transaction |
+|---|---:|---|
+| consumer ask (create_request by CPI) | 30,038 | [3RJvhFjg…](https://explorer.solana.com/tx/3RJvhFjgQUesMCPfB7a4BdJRifsPTzEMi1QAjWs5NxrM5YCV8JKK7GxVG5bKHctGFLHpkEVPhk15TR5k8PPfneS4?cluster=devnet) |
+| commit (the prover) | 78,953 | [A8GkNJ9W…](https://explorer.solana.com/tx/A8GkNJ9W2tQaLB6cbHVxeU78weFLFLMSWJ45ocBAB4X52PHZjynqdARvnrkyMKJXWpGdruAxk19Sb7tnpmC4Xc2?cluster=devnet) |
+| release + open (the seat) | 212,260 | [X8ci1pcJ…](https://explorer.solana.com/tx/X8ci1pcJrMFZb1gUKxPEGwVbDDqXn4uYn9NP5t9yB22wq7T4Q7rt3MdHSVLe4BBnWfsUQkEQjR38iMVoqtedNUn?cluster=devnet) |
+| settle | 17,255 | [2powGGai…](https://explorer.solana.com/tx/2powGGaiyErVefdoykfz3zJ98NVmQUYdyzbuySMA1LgVYZ54pbhfLhU1hp6MCJUrLFXxJKxMDhPpMLjefaAUk6Xz?cluster=devnet) |
+| use_attested + close_buffer + close | 15,315 | [46WdnW6z…](https://explorer.solana.com/tx/46WdnW6zQLhQsJE5SaWLCqmu38gtcdUsGQ1Beuh4QiV1HMtTKUdasHThGZ5Ry1A6Nb9q3sz8EDusRJ6PZu8TGw5p?cluster=devnet) |
+
+(The prover's own `close_buffer` after the consumer's close failed `InvalidAccountData`, [2TgNiuXT…](https://explorer.solana.com/tx/2TgNiuXTsqve1bBzBJKmFFVN79kY9RVQmUkuNyPwR58hTq8Rf3Ee55fP8QTwt3PFt3NdcCw2vgZV24JYCQgH5sWs?cluster=devnet): the buffer was already gone.)
+A second answer from the same seat (nonce 2, request `3QEXLuAp6jXEkehxcrGqDmmDdVnntT6CcWUKawYVR3UU`) was refused
+`IMAGE` under a policy listing only another image (`6f96088c…`, the `devnet-public` image of `cd508ea`) and `PLATFORM`
+under one listing the image on `4b804665…` alone; with the policy back to the image on both platforms the consumer took
+it (`1797100734`) and closed it.
+
+**The watchtower sentry accepting a reading through it.** A crates.io sentry whose admin is the seat's owner,
+[`24dTr6SJzQbMBuQqW2Ftbb2e6EkHuhX1xbSUEbAAiKsn`](https://explorer.solana.com/address/24dTr6SJzQbMBuQqW2Ftbb2e6EkHuhX1xbSUEbAAiKsn?cluster=devnet), lists no seat by address and takes
+any attested seat running image `49fea211…` on `4b2fa09f…` or `4b804665…` (`sentry init --image … --platform …`).
+`sentry track anyhow 1.0.100`, then `sentry request anyhow 1.0.100 --seat tdx` (self-proving from the Mac, 73.2 s
+session): request `6N3xvqEWMVhTMJ8HAJuZeji9T5uLWw8Y66kvyshKXctV` FULFILLED, recorded 1/1 in artifact
+`AfitDbPVRPye9TA48Q1SwDhV9MRdiosa12kafMKCTTrY`, settled and closed:
+
+| step | CU | transaction |
+|---|---:|---|
+| create_request | 25,881 | [3ZGrkneJ…](https://explorer.solana.com/tx/3ZGrkneJWCiZ5ZFWgme8u8yaPni63TP3qqn8SLFPakqnbUhvFZj8JHLUy3yAa1rN3kmVXvGoRgwHcUaxQs6ggcVS?cluster=devnet) |
+| system + system + write | 1,357 | [2CHw5S2a…](https://explorer.solana.com/tx/2CHw5S2aS1iHhxfxppn2grX2gSg4jMWqsFqi6jGpSak7hJeeE4gaWuu7Vte46CFUBDdbYbDNoWzbN8CYMbevsKD1?cluster=devnet) |
+| write + commit | 73,724 | [2KTK9Ec7…](https://explorer.solana.com/tx/2KTK9Ec7C5ymUyxsnnG6drEPzyLjaCR7o61wCFgNNnHvpGu2bA55BEdapKYXSexKoCSK48kf5xsGyURPX3BUg96z?cluster=devnet) |
+| release + open (the seat) | 760,340 | [2tq8r3Ec…](https://explorer.solana.com/tx/2tq8r3EcXWkMdWHRZJZse37jNzX3JmHeMdrkVgRXKcGEZsdWwdYup3WNnqtCG9YfrvLDZ3Zwp2cyaihvuNA2xLSi?cluster=devnet) |
+| sentry record + settle + close_buffer + close | 37,844 | [3hwTDwnm…](https://explorer.solana.com/tx/3hwTDwnmDyMqYtZPFAWRsqS9kRWvwcWcNNZqwwtdBezimDT8Mp5erTXRu2U1oYv8AECZm3Q5vhY9GiiGbfjvXuE4?cluster=devnet) |
+
+The first try (request `3WppG7ppPXjtM1KmPtVi49jjXCAu16kX6AEF6VrXDFMZ`) offered the stock seat fee (100.2 DREGG) and
+the seat refused it ("below the least this notary works for"): `sentry request` takes its fee from the profile's
+seat entry, and the image's floor is 300 DREGG.
+
+**A seat in a browser tab, through the new relay.** `tab-ask-devnet2.mjs` (the deploy lane's Playwright driver; the
+site of `18f6548` in headless Chromium on the Mac, the tab's key `4VBeevrPg3Jh2dZQegpNfbSbC8KwVykcfooAfSf8XFSN` its
+wallet, the Mac's prover behind NAT reaching the tab through `35.209.111.99:47970`): tab seat
+`AxFCccJ8RL45xM4angUGxWwgjzbR5RcTGXhpa7wiW4Vs` ([2uCtL48C…](https://explorer.solana.com/tx/2uCtL48CWQrwFvtSeNuGdM1tJHs7LjzhU22f44WdeXuiNAMqY5Cb1L93vRpxRrq3zZ73NUHerXyf4JjnE5B5TG9F?cluster=devnet)), self request
+`5gL4q1fDsnbYfP6pvXzRprVkhS42CLRoPd8ziVHmLiCT` FULFILLED `1797100604` after a 116.7 s session
+(create [VQuA35vD…](https://explorer.solana.com/tx/VQuA35vDqqxhSm5AQhaVWRebj4ejANbVTBUHdfiHH8eHBQp5WumUzbEChyd68pgZtjDoZMTzryM3JCT2TFQVTya?cluster=devnet), commit
+[xDjfaBfG…](https://explorer.solana.com/tx/xDjfaBfGVtUQtcxCub3FbezaqE1W67t6N1ySL2p2UkX7YEZPwuWJK6RFYSKBQ3mZgcFxeTrkT68ZM4FsWaxagqu?cluster=devnet), release + open by the tab
+[3GDjAQGL…](https://explorer.solana.com/tx/3GDjAQGLTocP23E1rJQPKxxYA2gVjdKa58vFP5Gxe11ggfkbLdXHethayTR4EawF2LDnMfumL3UUX5mbvWAF6U6Q?cluster=devnet), settle and close
+[4inCbdZR…](https://explorer.solana.com/tx/4inCbdZRCKVbFru34LqXA8rjs53upabgqgDZszzpykD6zmHBTqMxZyg6HcLBZkyC8LU4fgGsi834CpaLAqgwbUp8?cluster=devnet)); the tab closed its seat
+([2UX2Z93C…](https://explorer.solana.com/tx/2UX2Z93C7TSaVVUimFLs1K5eePMXUUsRYnXKhBbyUweA17eZBD4DJF7FpygL358KTTPCLD5ynCcqMv41DVmS2qzd?cluster=devnet)). The relay logged one
+splice: 49.9 MB to the browser, 79.2 MB to the prover.
 
 ### The explorer's and the watchtower's recordings
 

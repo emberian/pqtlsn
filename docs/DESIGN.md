@@ -14,7 +14,7 @@ code disagree, the code is right and the document is the bug.
 
 - **On `main`, with tests:** the program (`sol/program`), its client `pqtlsn-sol` (`sol/client`), the example
   consumer (`sol/consumer`), the seat and prover in `pqtlsn-sol` (`seat run`, `ask`, `prover run`,
-  `prover bridge`, all on the notary's own client and daemon, `pqtlsn_cli`), the proved and prover-held tails, the
+  `prover bridge`, all on the notary's own client and daemon, `pqtlsn_cli`), the
   registry sentry, the lockfile attestation, the escrow and the feeds (§9), the response check with FAULTED and the
   pool prover's bond (§5), the seat's endorsement at `Commit` (§3), requests that list up to four seats (§2), the
   seat's link key in its account (§2, "Who a prover runs with"), attested TDX seats (§8), the engines a request
@@ -153,8 +153,8 @@ credential stays in the requester's process, a private part of its request recor
   (`pqtlsn_wire::records::MAX_REQUEST_RECORD`, a seat's default `max_request_len`); a list's encoding is at most
   `MAX_TEMPLATE` (65,535 bytes); its rent is returned (`sol/DEPLOY.md`, "Rent and what the owner funds"). A self request stores
   no template bytes.
-- Joint request only (`CreateRequest` refuses another): a tail would let a stranger, or the seat on the path,
-  choose the question's body.
+- Joint requests only (a session that seals a tail is refused, `ChainSplit`): a tail would let a stranger, or the
+  seat on the path, choose the question's body.
 - **Who may commit it.** The request lists 0 to 4 provers (`PROVERS`, `N_PROVERS`; distinct and none zero, fixed at
   creation). None listed: any key, at any slot. Otherwise its first listed prover commits at any slot before the
   deadline, each other listed prover only from `OPENED_SLOT + PROVER_WINDOW_SLOTS` on (`OPENED_SLOT` is the
@@ -229,7 +229,7 @@ pad too; the buffer is then still the submitter's alone, holding the records it 
 | RELEASED | secret recovered; anyone opens (the seat's release carries the first `Open`; the seat's daemon opens the rest of what pays it). After `release_end + OPEN_GRACE` (576,000 slots, at least a day) it settles unopened, paying nobody: both fees back to the requester, a bond to the prover; nothing opens it after. |
 | FULFILLED | a whole HTTP response, and every query matched |
 | UNANSWERED | a whole HTTP response that some query does not match. The first failing query (`RESULT_QUERY`), its code and the response's `Date` (`RESULT_DATE`, or 0) are recorded. |
-| NO_ANSWER | no HTTP response: a bad tag, truncation, a fatal alert, a malformed TLS layer; also a 408 under a tail shape. Under the response check, only what the server itself sent behind valid tags and, without `CHECK_CLOSE`, a truncation. |
+| NO_ANSWER | no HTTP response: a bad tag, truncation, a fatal alert, a malformed TLS layer. Under the response check, only what the server itself sent behind valid tags and, without `CHECK_CLOSE`, a truncation. |
 | EXPIRED | `RESULT_CODE` 1 (`EXPIRED_UNCOMMITTED`): no commitment by the deadline. 2 (`EXPIRED_SEAT_SILENT`): committed under the authenticated engine before the seat's commit-by slot, no release by `release_end`, and not reopened before the deadline; logged against the seat. 6 (`EXPIRED_UNRELEASED`): the same under the asymmetric engine; logged against nobody (§5). |
 | FAULTED | under the response check: a committed record the prover's own commit rule refuses (§5) |
 | SEALED | a sealed request (`ANSWER` 1) whose seat's masked secret opened the statement's masked-secret commitment at `Release`: concluded there, never opened; settles at once, paying the seat |
@@ -690,12 +690,10 @@ seat checks and the statement binds names the port the requester meant (`pqtlsn_
 the name with or without a port); a prover that dials another port with those bytes is not caught. A requester whose
 server shares its key between services on several ports should ask a question only one of them answers.
 
-## 6. Policy: request shapes
+## 6. Policy
 
 A request names its policy at creation; the program refuses a value it does not know and `account::answer` returns
 it. No statement version is added for it: `H_C` names the request account, whose policy cannot change.
-- the request shape (`REQUEST_SHAPE`): joint records (one per request of its list), or a prover-held tail (one
-  request only);
 - when the prover is paid (`PROVER_PAY`, §4);
 - the response check (`CHECK`, §5). The seat and the prover each refuse a session that runs less than the request
   demands;
@@ -716,17 +714,16 @@ prints it whole; `sol/client/tests/matrix.rs` runs every supported policy end to
 boundary). The policies it takes, printed from it (CI fails if this list is stale):
 
 <!-- combos:policies -->
-- self, joint: engine authenticated or asymmetric (the request allows any or authenticated-only; the clients write any); check off, tags, tags+close; prover paid on-answer; answer public or sealed; seat daemon, attested, browser.
-- self, prover-tail: engine authenticated or asymmetric (the request allows any or authenticated-only; the clients write any); check off, tags, tags+close; prover paid on-answer; answer public or sealed; seat daemon, attested, browser.
-- pool, joint: engine authenticated (the request allows authenticated-only; the clients write authenticated-only); check off, tags, tags+close; prover paid on-answer or on-match; answer public; seat daemon, attested, browser.
+- self: engine authenticated or asymmetric (the request allows any or authenticated-only; the clients write any); check off, tags, tags+close; prover paid on-answer; answer public or sealed; seat daemon, attested, browser.
+- pool: engine authenticated (the request allows authenticated-only; the clients write authenticated-only); check off, tags, tags+close; prover paid on-answer or on-match; answer public; seat daemon, attested, browser.
 <!-- /combos:policies -->
 
-**Shapes.** A joint request is one TLS record made inside the computation, at most 16,383 bytes, at about 163 AND
-gates a byte. A list of joint requests is the same shape with one record per request (`N_REQUESTS` of them, sent one
-a second); the statement and its `split` byte do not change, and `req_commit` covers the records with their count. For larger requests, in mode A, the *prover-held tail*: a client `KeyUpdate` ends a joint head and
-the prover seals a private body alone under the next key; nobody attests it but by its length.
-Under a tail shape a 408 concludes NO_ANSWER, since the prover sends the last records itself and could provoke it.
-A larger joint request costs every session in proportion to its size, a failed one too, so seats and provers price
+**Requests.** Every request is joint: one TLS record made inside the computation, at most 16,383 bytes, at about 163
+AND gates a byte. A list of requests is one record per request (`N_REQUESTS` of them, sent one a second); the
+statement and its `split` byte do not change, and `req_commit` covers the records with their count. The notary's
+prover-held tail (a client `KeyUpdate` ends a joint head and the prover seals a private body alone, attested by
+nothing but its length; `pqtlsn notarize --prover-tail`) serves no request: the seat refuses it at its hello and the
+program its statement at `Commit` (`ChainSplit`). A larger joint request costs every session in proportion to its size, a failed one too, so seats and provers price
 it per kilobyte of template beside their floors (`RUNNING_A_SEAT.md`, "Which requests it serves").
 
 ## 7. Trust, per configuration
@@ -751,10 +748,9 @@ row that applies to it; "unchanged" means what its other rows say.
 | Configuration | Exists with | A forged answer needs | Also |
 |---|---|---|---|
 | Self-proving (mode A) | mode self | the submitter (the requester) and the seat together | The requester is fooled by nobody but itself; consumers trust the pair. |
-| Pool (mode B) | mode pool; shape joint; allows authenticated-only; answer public; engine authenticated | the submitter and the seat; a seat's operator can commit with a fresh key, so in effect the seat alone | A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing. |
+| Pool (mode B) | mode pool; allows authenticated-only; answer public; engine authenticated | the submitter and the seat; a seat's operator can commit with a fresh key, so in effect the seat alone | A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing. |
 | Authenticated engine | engine authenticated | unchanged | Nobody reads the response before it is committed. |
 | Asymmetric engine | mode self; allows any; engine asymmetric | unchanged | A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (the seat's silence and a failed proof look the same), so only a self-proving request allows this engine. |
-| Prover-held tail | mode self; shape prover-tail | unchanged | The body is attested only by its length. |
 | Response check | check tags, tags+close | unchanged | Adds attribution (FAULTED) and, for a pool request, the submitter's bond, posted with its commitment. |
 | Sealed answer | mode self; answer sealed | unchanged | The response is readable by the request's recipient alone, the seat included: the prover seals its pad to the recipient's Curve25519 key, and this one step is classical (a recorded box is opened by whoever later breaks Curve25519). The program checks the seat's release against the computation's commitment to its masked secret and never reads the response: no consumer reads an answer on-chain, and the recipient verifies it off-chain against the commitments. |
 | Attested seat (section 8) | seat attested | the submitter and a seat whose listed image misbehaves, or a broken TEE (Intel, a listed platform's firmware, physical access, side channels) | Removes trust in the seat's operator, adds a vendor. |
@@ -1092,7 +1088,7 @@ programs built on the base state their own rules in their documents (§9).
 | A prover sends some of a list's requests and waits for the server's close | `INCOMPLETE` pays nobody and returns the bond | §4, §5 |
 | A server, or a requester running one, answers in tiny records or without end | The declared limits stop the read at the crossing record; `OVER_LIMIT` pays as UNANSWERED and faults no prover | §4, §10 |
 | A prover forges or pads an "over" | Only valid records cross a limit: the check, or `Open`'s tags | §4, §5 |
-| Truncated or prefixed request records | One joint record; no proper prefix of a request in the grammar is a complete request; a 408 under a tail is NO_ANSWER | §6 |
+| Truncated or prefixed request records | One joint record; no proper prefix of a request in the grammar is a complete request | §6 |
 | A skewed Poly1305 share makes a valid tag for another request | IT-MAC commitments and the garbled recurrence check (`reqtag`) | §5 |
 | A notary skews garbled labels to learn the prover's inputs | Garble-then-Prove's equality test after each stage | README, "Evaluation core" |
 | A consumer reads an answer whose seat, requester, mode, engine or policy it did not want | `account::answer` returns them; the consumer checks | §2, "Reading an answer" |
@@ -1103,13 +1099,12 @@ programs built on the base state their own rules in their documents (§9).
 | A seat closed and re-created at its address with another key, or with the same contents | Content address; the first key's record (`KEY_USED`) | §2; `a_closed_seat_cannot_come_back_at_its_address` |
 | A third party creates a seat account naming another's seat keys | A seat serves only seat accounts its owner made; a Jorts key is accepted once in the program's life | §2 |
 | A seat that refuses or stalls a request | With several listed seats another serves; with one the request expires and every amount returns | §2 |
-| A pool prover seals a private tail | The table takes a pool request only joint (`PoolTail`) | §6, [`COMBINATIONS.md`](COMBINATIONS.md) |
+| A prover seals a private tail | No request takes one: the seat refuses the session at its hello, the program its statement at `Commit` (`ChainSplit`) | §6, [`COMBINATIONS.md`](COMBINATIONS.md) |
 | The seat is silent or posts a wrong release after its endorsement | Under the authenticated engine `Reopen` logs and strikes it and another listed seat serves; the bond returns, the escrow stays whole | §2, §5; `a_silent_seat_is_struck_on_reopen_and_the_next_listed_seat_answers`, `reopen_returns_the_bond` |
 | Race a `Settle` to turn a reopen into an expiry | `Reopen` acts only before the deadline, `Settle` of a committed unreleased request only from it | §2; `reopen_and_settle_partition_the_slots_after_release_end` |
 | An asymmetric prover fails its proof to have an honest seat struck | Under the asymmetric engine `Reopen` strikes nobody; a pool request does not accept that engine | §5, §6; `reopen_under_the_asymmetric_engine_strikes_nobody`, `a_commit_under_an_engine_the_request_refuses_is_refused` |
 | A template buffer written after its request was created, or committed as a response | `CreateRequest` freezes it (its head names the request); `Commit` takes only the response buffer | §2; `a_template_buffer_must_hash_to_the_template_and_is_frozen_at_creation` |
 | A path party flips, alerts or resets the response | NO_ANSWER moves nothing; under the check the prover does not commit | §4, §5 |
-| A second request after a prover-held tail | `Connection: close` and an exact `Content-Length` in the grammar | §6; `pqtlsn_tls::request` |
 
 ## 12. Parked designs
 

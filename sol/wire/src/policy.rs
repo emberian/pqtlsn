@@ -142,7 +142,13 @@ impl Request {
     /// From the bytes of a `CreateRequest` or a request account; `None` for a byte no axis has.
     #[must_use]
     pub const fn of(mode: u8, check: u8, prover_pay: u8, engines: u8, answer: u8) -> Option<Self> {
-        match (Mode::from_byte(mode), Check::from_byte(check), ProverPay::from_byte(prover_pay), Engines::from_byte(engines), Answer::from_byte(answer)) {
+        match (
+            Mode::from_byte(mode),
+            Check::from_byte(check),
+            ProverPay::from_byte(prover_pay),
+            Engines::from_byte(engines),
+            Answer::from_byte(answer),
+        ) {
             (Some(mode), Some(check), Some(prover_pay), Some(engines), Some(answer)) => Some(Self { mode, check, prover_pay, engines, answer }),
             _ => None,
         }
@@ -156,13 +162,7 @@ impl Request {
         if account.len() < rq::HEAD_LEN {
             return None;
         }
-        Self::of(
-            account[rq::MODE],
-            account[rq::CHECK],
-            account[rq::PROVER_PAY],
-            account[rq::ENGINES],
-            account[rq::ANSWER],
-        )
+        Self::of(account[rq::MODE], account[rq::CHECK], account[rq::PROVER_PAY], account[rq::ENGINES], account[rq::ANSWER])
     }
 }
 
@@ -597,11 +597,13 @@ mod tests {
     }
 
     /// No seat runs a session the program will refuse: a deferred session the notary's table
-    /// accepts over a suite the program opens serves a policy the program takes.
+    /// accepts over a suite the program opens, its request joint, serves a policy the program takes.
     #[test]
     fn every_deferred_session_the_hello_admits_serves_a_policy() {
         let mut admitted = 0;
-        for s in Session::all().filter(|s| s.release.deferred() && s.suite != Suite::Aes256GcmSha384 && table::session(s).is_ok()) {
+        for s in Session::all()
+            .filter(|s| s.release.deferred() && s.suite != Suite::Aes256GcmSha384 && s.split == Split::Joint && table::session(s).is_ok())
+        {
             admitted += 1;
             assert!(Request::all().any(|r| serve(&r, &s).is_ok()), "{s:?} is admitted and serves no request");
         }
@@ -706,13 +708,8 @@ mod tests {
         assert_eq!(Request::COUNT, 48);
         // A joint, unchecked request: both engines, any group, bound at the hello or by a
         // message, either suite the program opens, the session running any of the three checks.
-        let joint = Request {
-            mode: Mode::SelfProving,
-            check: Check::Off,
-            prover_pay: ProverPay::OnAnswer,
-            engines: Engines::Any,
-            answer: Answer::Public,
-        };
+        let joint =
+            Request { mode: Mode::SelfProving, check: Check::Off, prover_pay: ProverPay::OnAnswer, engines: Engines::Any, answer: Answer::Public };
         assert_eq!(Session::all().filter(|s| serve(&joint, s).is_ok()).count(), 2 * 3 * 2 * (3 * 2));
         // Sealed: the same sessions under the sealed release order, and no deferred one.
         let sealed = Request { answer: Answer::Sealed, ..joint };
@@ -770,13 +767,8 @@ mod tests {
     /// supported combination has.
     #[test]
     fn servable_by_follows_the_table() {
-        let joint = Request {
-            mode: Mode::SelfProving,
-            check: Check::Tags,
-            prover_pay: ProverPay::OnAnswer,
-            engines: Engines::Any,
-            answer: Answer::Public,
-        };
+        let joint =
+            Request { mode: Mode::SelfProving, check: Check::Tags, prover_pay: ProverPay::OnAnswer, engines: Engines::Any, answer: Answer::Public };
         assert!(servable_by(&joint, Engine::Asymmetric, SeatKind::Browser));
         assert!(servable_by(&joint, Engine::Authenticated, SeatKind::Daemon));
         assert!(!servable_by(&joint, Engine::Resumption, SeatKind::Daemon));

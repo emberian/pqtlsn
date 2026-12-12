@@ -23,7 +23,7 @@ refusals.words = {
   1: "TERMS: malformed, or refused (two parties, an amount, 1 ≤ q ≤ neutral seats ≤ 8 or an image, a key or name-only, a target the condition reads, a query the base program takes whose type is the payment's, not-before and accept-by no later than the deadline)", 2: "ACCOUNT: an account is not what the instruction names",
   3: "STATE: the payment is not in a state that takes this, or its time has not come or has passed", 4: "SEAT: a seat is not a live seat of this page's sol-pqtlsn, or not owned as its place requires (yours, or neither party's)",
   5: "TERMS_HASH: the terms are not the ones accepted", 6: "PARTY: the signer is not the party this needs",
-  10: "NOT_REQUEST: not a request of the sol-pqtlsn deployment the escrow reads", 11: "NOT_FULFILLED: the request has no answer yet", 12: "POLICY: not a joint request",
+  10: "NOT_REQUEST: not a request of the sol-pqtlsn deployment the escrow reads", 11: "NOT_FULFILLED: the request has no answer yet",
   13: "SERVER: another server or an unpinned key", 14: "TEMPLATE: another request than the payment's", 15: "QUERY: another query than the payment's", 16: "NOT_PINNED: the request's seat is none of the payment's",
   17: "DATE: the server's Date is too old (more than the payment's skew) or ahead of the chain", 18: "PREMATURE: read before the payment's not-before", 19: "VALUE: not a value of the payment's kind (a null: nothing reported)", 20: "NOT_MET: the value does not meet the condition",
   21: "DUPLICATE: this seat's reading is already counted", 22: "LATE: the server's Date is after the payment's deadline",

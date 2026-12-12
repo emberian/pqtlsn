@@ -591,9 +591,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     };
     match policy::request(&policy) {
         Ok(()) => {}
-        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolAnyEngine | policy::Rule::PoolSealed) => {
-            return Err(e(err::MODE))
-        }
+        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolAnyEngine | policy::Rule::PoolSealed) => return Err(e(err::MODE)),
         Err(_) => return Err(e(err::POLICY)),
     }
     // A sealed request names the recipient its pad is sealed to; a public one names none.

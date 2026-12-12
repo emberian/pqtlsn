@@ -354,7 +354,6 @@ impl World {
             seat_fee: SEAT_FEE,
             deadline_slot: self.now().0 + deadline_in,
             mode: rq::MODE_POOL,
-            shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
             prover_pay: rq::PAY_ON_ANSWER,
             check: 0,
             engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
@@ -432,7 +431,6 @@ impl World {
         let terms = pqtlsn_sol_wire::ix::CreateRequest {
             prover_fee: 0,
             mode: rq::MODE_SELF,
-            shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
             engines: rq::ENGINES_ANY,
             n_requests: 1,
             max_response_records: 0,
@@ -2288,12 +2286,7 @@ fn a_self_proving_request_is_committed_by_its_requester_alone_and_pays_only_the_
         ("a listed prover", &|t| t.provers = &[[7; 32]]),
         ("a prover paid only on a match", &|t| t.prover_pay = rq::PAY_ON_MATCH),
     ] {
-        let mut t = pqtlsn_sol_wire::ix::CreateRequest {
-            prover_fee: 0,
-            mode: rq::MODE_SELF,
-            shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
-            ..w.pool_terms(1, &q, DEADLINE_IN)
-        };
+        let mut t = pqtlsn_sol_wire::ix::CreateRequest { prover_fee: 0, mode: rq::MODE_SELF, ..w.pool_terms(1, &q, DEADLINE_IN) };
         f(&mut t);
         let e = w.create(&t).unwrap_err();
         assert!(e.contains("Custom(24)"), "{what}: {e}");
@@ -2641,38 +2634,20 @@ fn opening_eight_queries_fits_each_transaction_and_is_measured() {
     eprintln!("{}", rows.join("\n"));
 }
 
-/// A request with the given policy that the world's prover commits: a pool request under the joint
-/// shape, and under a tail shape (mode A only) a self-proving request of its own.
-fn create_with_policy(w: &mut World, nonce: u64, shape: u8) -> Result<Address, String> {
-    let q = &price_query().encode()[..];
-    let p = w.prover.insecure_clone();
-    // A pool request is joint; a tail is self-proving (the world's prover is then its own
-    // requester).
-    if shape == rq::SHAPE_JOINT {
-        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(nonce, q, DEADLINE_IN) };
-        return w.create(&terms);
-    }
-    let terms = pqtlsn_sol_wire::ix::CreateRequest { prover_fee: 0, mode: rq::MODE_SELF, shape, ..w.pool_terms(nonce, q, DEADLINE_IN) };
-    let ix = w.ix.create_request(w.payer.pubkey(), p.pubkey(), w.prover_token, &[w.seat], &terms);
-    w.send("create_request", &[ix], &[&p])?;
-    Ok(w.ix.pdas.request(&p.pubkey(), nonce))
-}
-
-/// Item 3: the request's policy (how it is sent) is fixed at creation, read back by
-/// `account::answer`, and checked at `Commit` against the statement: its split must be one the
-/// shape allows and the combination one the table has (`pqtlsn_sol_wire::policy::serve`). Under a tail shape a 408 is
-/// NO_ANSWER (the prover sends the last records itself and could provoke it); under the joint
-/// shape it stays UNANSWERED.
+/// Item 3: the request's policy is fixed at creation, read back by `account::answer`, and checked at
+/// `Commit` against the statement: the combination must be one the table has
+/// (`pqtlsn_sol_wire::policy::serve`), its split joint (`ChainSplit`: a statement of the notary's
+/// prover-held tail, with or without the ask of the server, is `STATEMENT`). A 408 is the
+/// server's answer: UNANSWERED.
 #[test]
 fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
-    const SPLIT_PROVER_TAIL: u8 = pqtlsn_wire::table::Split::ProverTail as u8;
+    use pqtlsn_wire::table::Split;
     let mut w = World::new();
-    // Refused at creation: an unknown shape.
-    assert!(create_with_policy(&mut w, 140, 3).is_err(), "unknown shape");
-
+    let q = &price_query().encode()[..];
     let resp_408 = b"HTTP/1.1 408 Request Timeout\r\nDate: Wed, 09 Dec 2026 07:00:00 GMT\r\nContent-Length: 0\r\n\r\n".to_vec();
-    let run = |w: &mut World, nonce: u64, shape: u8, split: u8, resp: &[u8]| -> Result<Address, String> {
-        let req = create_with_policy(w, nonce, shape)?;
+    let run = |w: &mut World, nonce: u64, split: u8, resp: &[u8]| -> Result<Address, String> {
+        let terms = w.pool_terms(nonce, q, DEADLINE_IN);
+        let req = w.create(&terms)?;
         let sats = [nonce as u8; 32];
         let mut s = canned::session(&w.context(req), sats, [nonce as u8; 32], canned::records(&canned::Spec::new(resp), &sats));
         s.statement.split = split;
@@ -2681,21 +2656,18 @@ fn the_request_policy_is_fixed_at_creation_and_checked_at_commit() {
         w.open(req).unwrap();
         Ok(req)
     };
-    // A prover-held tail, authenticated engine: the statement must say so.
-    assert!(run(&mut w, 150, rq::SHAPE_PROVER_TAIL, 0, &resp_408).is_err(), "a joint statement for a tail request");
-    let req = run(&mut w, 151, rq::SHAPE_PROVER_TAIL, SPLIT_PROVER_TAIL, &resp_408).unwrap();
-    let d = w.data(&req);
-    assert_eq!(d[rq::STATE], rq::NO_ANSWER, "a 408 under a tail");
-    assert_eq!(u32::from_le_bytes(d[rq::RESULT_CODE..rq::RESULT_CODE + 4].try_into().unwrap()), 0x300 | 408);
-    let req = run(&mut w, 152, rq::SHAPE_JOINT, 0, &resp_408).unwrap();
-    assert_eq!(w.state(&req), rq::UNANSWERED, "a 408 to a joint request is the server's answer");
-    assert!(run(&mut w, 153, rq::SHAPE_JOINT, SPLIT_PROVER_TAIL, &http("{}")).is_err(), "a tail statement for a joint request");
+    for (nonce, split) in [(150, Split::ProverTail), (151, Split::ProverTailAsk)] {
+        let e = run(&mut w, nonce, split as u8, &http("{}")).unwrap_err();
+        assert!(e.contains("Custom(3)"), "a {} statement: {e}", split.name());
+    }
+    let req = run(&mut w, 152, Split::Joint as u8, &resp_408).unwrap();
+    assert_eq!(w.state(&req), rq::UNANSWERED, "a 408 is the server's answer");
     // The policy reads back with the answer.
-    let req = run(&mut w, 155, rq::SHAPE_PROVER_TAIL, SPLIT_PROVER_TAIL, &http("{\"data\":{\"price\":5}}")).unwrap();
+    let req = run(&mut w, 155, Split::Joint as u8, &http("{\"data\":{\"price\":5}}")).unwrap();
     let d = w.data(&req);
     let a = pqtlsn_sol_wire::account::answer(&d).unwrap();
-    assert_eq!(a.shape, rq::SHAPE_PROVER_TAIL);
-    assert_eq!(a.mode, rq::MODE_SELF, "a tail is mode A's");
+    assert_eq!((a.mode, a.prover_pay, a.check), (rq::MODE_POOL, d[rq::PROVER_PAY], d[rq::CHECK]));
+    assert_eq!(pqtlsn_sol_wire::policy::Request::read(&d), w.pool_terms(155, q, DEADLINE_IN).policy());
 }
 /// A commitment on the deadline slot is refused (`DEADLINE`): the seat refuses one there, so it
 /// would otherwise be a commitment no seat releases. The control commits one slot earlier.
@@ -2728,18 +2700,20 @@ fn a_commitment_on_the_deadline_slot_is_refused() {
     }
 }
 
-/// C8 and the listed prover: a pool request is joint (a tail lets its prover, a stranger, choose
-/// the question's body), and a pool request that lists one prover is committed by that key alone,
-/// under either suite the program opens; a self-proving request lists none.
+/// C8 and the listed prover: a pool request takes only the policy the table gives it (joint, like
+/// every request: a tail would let its prover, a stranger, choose the question's body), and a pool
+/// request that lists one prover is committed by that key alone, under either suite the program
+/// opens; a self-proving request lists none.
 #[test]
 fn a_pool_request_is_joint_and_only_its_listed_prover_commits_it() {
     let mut w = World::new();
     let q = price_query().encode();
-    // A tail shape is the mode's refusal (MODE, 24); a shape no axis has, the policy's (POLICY, 26).
-    for (shape, code) in [(rq::SHAPE_PROVER_TAIL, "Custom(24)"), (1, "Custom(26)")] {
-        let terms = pqtlsn_sol_wire::ix::CreateRequest { shape, ..w.pool_terms(200 + u64::from(shape), &q, DEADLINE_IN) };
+    // Either engine is the mode's refusal (MODE, 24); an engines byte no axis has, the policy's
+    // (POLICY, 26).
+    for (engines, code) in [(rq::ENGINES_ANY, "Custom(24)"), (2, "Custom(26)")] {
+        let terms = pqtlsn_sol_wire::ix::CreateRequest { engines, ..w.pool_terms(200 + u64::from(engines), &q, DEADLINE_IN) };
         let e = w.create(&terms).unwrap_err();
-        assert!(e.contains(code), "a pool request of shape {shape}: {e}");
+        assert!(e.contains(code), "a pool request of engines {engines}: {e}");
     }
     let named = Keypair::new();
     w.svm.airdrop(&named.pubkey(), 1_000_000_000).unwrap();
@@ -3968,16 +3942,14 @@ fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself(
     });
     assert_eq!(paid, [0, 0, SEAT_FEE, BUILDER_ON_SEAT], "as NO_ANSWER: the seat paid for its release");
 
-    // System-read F5: a split asking the server to update its keys is refused under the check
-    // (the server would answer under the next secret, which the check never reads); the same
-    // tail without the ask commits.
-    const SPLIT_PROVER_TAIL: u8 = pqtlsn_wire::table::Split::ProverTail as u8;
-    const SPLIT_PROVER_TAIL_ASK: u8 = pqtlsn_wire::table::Split::ProverTailAsk as u8;
-    for (nonce, split, ok) in [(604u64, SPLIT_PROVER_TAIL_ASK, false), (605, SPLIT_PROVER_TAIL, true)] {
+    // System-read F5: a split asking the server to update its keys never commits under the check
+    // (the server would answer under the next secret, which the check never reads), nor does the
+    // same tail without the ask (`ChainSplit`): both are `STATEMENT`, and the request stays open.
+    use pqtlsn_wire::table::Split;
+    for (nonce, split) in [(604u64, Split::ProverTailAsk), (605, Split::ProverTail)] {
         let terms = pqtlsn_sol_wire::ix::CreateRequest {
             prover_fee: 0,
             mode: rq::MODE_SELF,
-            shape: rq::SHAPE_PROVER_TAIL,
             check: rq::CHECK_TAGS,
             engines: rq::ENGINES_ANY,
             n_requests: 1,
@@ -3991,14 +3963,10 @@ fn a_check_is_a_known_policy_and_a_self_proving_requester_faults_against_itself(
         let mut ctx = w.context(req);
         ctx.submitter = r.pubkey();
         let mut s = canned::session(&ctx, sats, [nonce as u8; 32], records);
-        s.statement.split = split;
-        let got = w.commit_by(req, &s, &r);
-        if ok {
-            got.unwrap();
-        } else {
-            let e = got.unwrap_err();
-            assert!(e.contains("Custom(26)"), "split {split}: {e}");
-        }
+        s.statement.split = split as u8;
+        let e = w.commit_by(req, &s, &r).unwrap_err();
+        assert!(e.contains("Custom(3)"), "split {}: {e}", split.name());
+        assert_eq!(w.state(&req), rq::OPEN);
     }
 }
 

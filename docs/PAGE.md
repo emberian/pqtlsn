@@ -54,7 +54,9 @@ Two more pages of sol-pqtlsn, built from `sol/apps/` into the same site (`seat/s
 **watchtower** (`/sol/watchtower/`) reads and creates lockfile attestations (`docs/LOCKFILE_ATTESTATION.md`),
 and the **escrow** (`/sol/escrow/`) proposes, accepts, proves, submits and settles conditional payments (`docs/ESCROW.md`).
 Their shared modules are `sol/lib/` (`sol/apps/lib/`); they import the explorer's modules (codec, crypto,
-the gentle RPC client, the layouts) and the seat page's `solana.js` (transactions, Wallet Standard).
+the gentle RPC client, the layouts) and the seat page's `solana.js` (transactions, Wallet Standard). What every
+page asks the RPC endpoint, the endpoint a visitor chooses (kept in their browser), and mainnet, whose public
+endpoint refuses web pages: `docs/EXPLORER.md`, "What the pages ask the endpoint".
 
 | file | what | checked by |
 |---|---|---|

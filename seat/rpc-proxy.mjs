@@ -79,7 +79,9 @@ export function invokedPrograms(b64) {
     const t = Buffer.from(b64, "base64");
     let i = 0;
     const cu = () => { let n = 0, s = 0; for (;;) { const x = t[i++]; if (x === undefined) throw new Error("short"); n |= (x & 0x7f) << s; if (!(x & 0x80)) return n; s += 7; } };
-    i += 64 * cu();
+    // (`i += cu()` would read i before cu() moves it: each count is taken first.)
+    const sigs = cu();
+    i += 64 * sigs;
     if (t[i] & 0x80) i++; // a versioned message's prefix
     i += 3;
     const n = cu();
@@ -90,8 +92,10 @@ export function invokedPrograms(b64) {
       const p = t[i++];
       if (p === undefined || p >= keys.length) throw new Error("bad program index");
       out.add(keys[p]);
-      i += cu();
-      i += cu();
+      const accounts = cu();
+      i += accounts;
+      const data = cu();
+      i += data;
       if (i > t.length) throw new Error("short");
     }
     return [...out];

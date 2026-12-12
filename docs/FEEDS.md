@@ -39,7 +39,7 @@ nothing on-chain tells operators apart. A prover list is what adds independence 
 
 **What it is written against.** The base layouts in `sol/wire`, through its constants and functions
 only (`account::request::MAGIC`, `HEAD_LEN`, `QUERY`, `account::result`, `account::seat::{MAGIC, LEN, OWNER}`):
-- the request account: the policy field `REQUEST_SHAPE`, up to eight queries, the builders' fee
+- the request account: up to eight queries, the builders' fee
   fields (not read here) and whatever else the base adds to its head;
 - the seat account `account::seat::MAGIC`: one seat, created by its own owner (`CreateSeat`), paid its seat fee
   directly at settlement (to the owner the request recorded at `Commit`), addressed by its contents, and gone when
@@ -125,7 +125,7 @@ escrow, `sol/escrow`, makes its own checks).
 | R4 | `request.TEMPLATE == terms.template_digest` | |
 | R5 | `request.N_QUERIES > terms.query_index`, and the request's query bytes at `layout.query() + query_index × QUERY_STRIDE` equal `terms.query`, byte for byte | |
 | R6, R7 | retired: the seat is the request's, whether it is still live or not (below) | |
-| R8 | `request.REQUEST_SHAPE == SHAPE_JOINT`. Topics refuse both tail shapes. | request policy |
+| R8 | retired: every request is joint (no request takes a tail) | |
 | R9 | the value: `account::result(request, terms.query_index)` gives `kind` and `value`; `date = RESULT_DATE`, `date ≠ 0` | |
 | R10 | `now − date ≤ terms.max_skew_s`, and `date ≤ now + FUTURE_S` | Clock sysvar |
 

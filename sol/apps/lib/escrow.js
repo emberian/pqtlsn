@@ -415,7 +415,7 @@ export async function poolRequestIx({ L, pda, program, mint, builderToken, token
   if (provers.length > most || provers.some((a) => a.every((x) => x === 0)) || new Set(provers.map(hex)).size !== provers.length) throw new Error(`a pool request lists 0 to ${most} provers, none zero, no two the same`);
   const vals = {
     tag: Uint8Array.of(T.tag), request_bump: Uint8Array.of(requestBump), escrow_bump: Uint8Array.of(escrowBump), nonce: le(c.nonce, 8), prover_fee: le(c.proverFee, 8), seat_fee: le(c.seatFee, 8), deadline_slot: le(c.deadlineSlot, 8),
-    mode: Uint8Array.of(L.modes.POOL), shape: Uint8Array.of(L.shapes.JOINT), prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
+    mode: Uint8Array.of(L.modes.POOL), prover_pay: Uint8Array.of(L.prover_pay.ON_ANSWER),
     check: Uint8Array.of(c.check || 0), engines: Uint8Array.of(L.engines.AUTHENTICATED_ONLY),
     // A payment's reading is public: anyone reads the answer, so no recipient.
     answer: Uint8Array.of(L.answer.PUBLIC), recipient: new Uint8Array(32),

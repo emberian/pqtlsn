@@ -538,7 +538,7 @@ function combinationWords(H) {
   const row = combination(ctx.C, H);
   if (!row) return h("span", { class: "warn" }, "a policy the table of combinations does not have: no session serves it");
   if (row.refused) return h("span", { class: "warn" }, `refused by the table (${row.refused}): ${row.why}`);
-  return `${row.shape} request, check ${row.check}, engines ${row.allows}${row.default ? ` (the ${row.mode} default)` : ""}, answer ${row.answer}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
+  return `${row.mode} request, check ${row.check}, engines ${row.allows}${row.default ? ` (the ${row.mode} default)` : ""}, answer ${row.answer}: served under the ${row.engines.join(" or ")} engine by a ${row.seats.join(", ")} seat`;
 }
 
 /** The provers a pool request lists (32-byte keys) in words, as `request::commit_from` lets them
@@ -752,7 +752,7 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
   // commit rule first, the responses only if they leave it open.
   const qbytes = r ? r.queryBytes : g.create?.d?.queryBytes || [];
   const walk = ctx.X && !o.opened.verdict && qbytes.length ? ctx.X.responses(qbytes, o.requests, o.opened.plaintext) : null;
-  const outcome = chainOutcome(o.opened, walk, { requests: o.requests, over: o.over, shape: o.shape }, L.L);
+  const outcome = chainOutcome(o.opened, walk, { requests: o.requests, over: o.over }, L.L);
   box.append(limitView(o, r));
   box.append(verdictView(outcome, r, walk, qbytes.length));
   // Each response read whole stands on its own (account::response) when the request concluded
@@ -1004,7 +1004,7 @@ async function viewContradictions(out, show, alive) {
       // Only responses the program's own conclusion lets stand (tls.js chainOutcome,
       // account::response): read whole, every query matched, the request concluded with one.
       const walk = ctx.X.responses(qbytes, o.requests, o.opened.plaintext);
-      const oc = chainOutcome(o.opened, walk, { requests: o.requests, over: o.over, shape: o.shape }, L.L);
+      const oc = chainOutcome(o.opened, walk, { requests: o.requests, over: o.over }, L.L);
       if (!oc || !["FULFILLED", "UNANSWERED", "NO_ANSWER"].includes(oc.state)) continue;
       opened++;
       const seat = L.roles("COMMIT", g.commit.accounts).seat;

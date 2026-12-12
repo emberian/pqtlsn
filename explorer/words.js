@@ -4,7 +4,7 @@
 // and checks these against it).
 
 export const FAULT = { BAD_TAG: 1, NO_CONTENT_TYPE: 2, BAD_CONTENT_TYPE: 3, BAD_HANDSHAKE: 4, AFTER_CLOSE: 5, SPLIT_HANDSHAKE: 6, TRUNCATED: 7, STALE_KEY: 8 };
-export const NO_ANSWER = { ALERT: 0x200, STATUS: 0x300 };
+export const NO_ANSWER = { ALERT: 0x200 };
 const FAULT_WORDS = {
   BAD_TAG: "a record failed its tag",
   NO_CONTENT_TYPE: "a record with no content type",
@@ -28,8 +28,6 @@ export function codeWords(code, L) {
     const n = Object.entries(FAULT).find(([, v]) => v === (code & 0xff));
     return `no HTTP response at the TLS layer: ${n ? FAULT_WORDS[n[0]] : `fault ${code & 0xff}`}`;
   }
-  // The program ORs these together (open.rs, process.rs `conclude`), so 408 under a tail is 0x398.
-  if (code === (NO_ANSWER.STATUS | 408)) return "HTTP 408 (request timeout) under a tail the prover sends itself: nobody's answer";
   if (code >= NO_ANSWER.ALERT && code < 0x400) {
     // ALERT | level << 8 | description: level 2 (fatal) leaves 0x2__, level 1 (warning) 0x3__.
     return `the server sent a ${code & 0x100 ? "warning" : "fatal"} alert, description ${code & 0xff}`;
@@ -102,7 +100,7 @@ export const PROGRAM_ERRORS = [
   [21, "PAD", "the pad and salt posted at Commit do not open the statement's pad commitment"],
   [22, "IN_USE", "the account to close is still referred to (a request whose buffer is open)"],
   [23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names, or are a HEAD request (no query can be answered from its bodiless response)"],
-  [24, "MODE", "the request's terms do not fit its mode (fees, provers, template buffer, shape; a pool request sealed or allowing the asymmetric engine)"],
+  [24, "MODE", "the request's terms do not fit its mode (fees, provers, template buffer; a pool request sealed or allowing the asymmetric engine)"],
   [25, "BUFFER", "a buffer: not the submitter's for this request, a write past its end or into a buffer a Commit or CreateRequest took, at Commit not whole application-data records, at CreateRequest a template buffer of another length or with its head set"],
   [26, "POLICY", "the request's policy: one this program does not know, or a statement the policy does not allow"],
   [27, "NOT_NAMED", "a Commit by a key the request does not allow at its slot (in self mode any key but the requester; in a pool request that lists provers a key it does not list, or a later listed one before the first prover's window has passed); at CreateRequest more than 4 provers, a zero key or one twice"],

@@ -25,12 +25,12 @@ if ((!existsSync(WASM) || !existsSync(VECTORS)) && process.env.PQTLSN_NO_SKIP) t
 const unhex = (s) => Uint8Array.from(s.match(/../g) || [], (x) => parseInt(x, 16));
 const opts = (check) => ({ check, faulted: L.faulted, checkBits: L.check });
 
-function verdict(X, secret, buffer, check, queries, { requests = 1, over = false, shape = L.shapes.JOINT, suite = 0x03 } = {}) {
+function verdict(X, secret, buffer, check, queries, { requests = 1, over = false, suite = 0x03 } = {}) {
   const t = tile(buffer);
   assert.ok(!t.error, t.error);
   const opened = openRecords(secret, t.records, { ...opts(check), over, suite });
   const walk = opened.verdict ? null : X.responses(queries, requests, opened.plaintext);
-  return { opened, walk, outcome: chainOutcome(opened, walk, { requests, over, shape }, L) };
+  return { opened, walk, outcome: chainOutcome(opened, walk, { requests, over }, L) };
 }
 
 test("the explorer reaches the program's own outcome on every generated buffer", { skip: (!existsSync(WASM) && "explorer/pqtlsn_extract.wasm not built (seat/build.sh)") || (!existsSync(VECTORS) && "no open-vectors.json") }, async () => {
@@ -80,7 +80,7 @@ test("a fatal alert after a whole HTTP 200 is the program's NO_ANSWER with the a
   const o = tls(buf(seal(SECRET, 0, HTTP, 23), seal(SECRET, 1, [2, 40], 21)));
   assert.deepEqual(o.verdict, { state: "NO_ANSWER", code: 0x200 | (2 << 8) | 40 });
   assert.equal(o.records.every((r) => r.ok), true, "every tag verifies, and still no answer");
-  assert.equal(chainOutcome(o, null, { shape: L.shapes.JOINT }, L).state, "NO_ANSWER", "no query is run, no value stands");
+  assert.equal(chainOutcome(o, null, {}, L).state, "NO_ANSWER", "no query is run, no value stands");
 });
 
 test("application data after a close_notify or a fatal alert is the program's AFTER_CLOSE", () => {

@@ -406,7 +406,6 @@ fn main() {
         seat_fee: 6,
         deadline_slot: 999_999,
         mode: rq::MODE_POOL,
-        shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_ANSWER,
         check: rq::CHECK_TAGS,
         engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
@@ -457,15 +456,7 @@ fn main() {
                     max_bytes: if bytes == 0 { rq::MAX_BUFFER } else { bytes },
                 };
                 let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
-                serde_json::json!([
-                    n,
-                    checked,
-                    seat.total.to_string(),
-                    prover.expect("a pool request's").total.to_string(),
-                    requests,
-                    records,
-                    bytes
-                ])
+                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes])
             })
         })
         .collect();

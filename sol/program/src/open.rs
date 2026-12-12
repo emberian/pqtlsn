@@ -890,12 +890,9 @@ impl OpenState {
         let failed = |v: Verdict| Outcome::Unanswered { code: v.code, query: v.query, response: v.failed - 1, date_unix: v.date };
         if whole >= x.requests {
             return match (v.failed, self.split.error()) {
-                (0, Some(ExtractError::TrailingBytes)) => Outcome::Unanswered {
-                    code: u32::from(ExtractError::TrailingBytes.code()),
-                    query: 0,
-                    response: x.requests,
-                    date_unix: 0,
-                },
+                (0, Some(ExtractError::TrailingBytes)) => {
+                    Outcome::Unanswered { code: u32::from(ExtractError::TrailingBytes.code()), query: 0, response: x.requests, date_unix: 0 }
+                }
                 (0, _) => Outcome::Fulfilled { date_unix: v.date0 },
                 _ => failed(v),
             };

@@ -10,15 +10,13 @@
 //
 // Which combination a run is comes from the table of combinations (explorer/combos.json, printed
 // by sol-wire's `combos` example from the notary's table and sol's; sol/client/tests/matrix.rs runs
-// the same tables with the seat in process): a self-proving, joint request under --check, the
+// the same tables with the seat in process): a self-proving request under --check, the
 // session under --engine, the seat a browser tab reached through a relay over --transport (default
 // webtransport). A run starts only for a row the table has for a browser seat under that engine.
 // --list prints the arguments of every such row, one run per line (`--check <c> --engine <e>`): the
 // browser subset of the matrix is one run of this script per line. The rows the table serves on a
 // browser seat that this script cannot drive are named on stderr with the reason: a pool request
-// needs a prover daemon, which this script does not run, and a prover-held tail is refused by the
-// tab's own limits (its NotaryLimits
-// are the default, which serve no tail: "tail not served"), not by the table.
+// needs a prover daemon, which this script does not run.
 //
 // --wallet test: sign with a wallet the page finds through the Wallet Standard instead of the
 // throwaway key: a test wallet this script injects before the page loads ("pqtlsn test wallet",
@@ -71,9 +69,9 @@ const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] :
 const COMBOS = JSON.parse(await readFile(join(here, "..", "explorer", "combos.json"), "utf8"));
 // `pqtlsn-sol ask` writes its mode's default engines (no flag), so only default rows are driven.
 const browserRows = COMBOS.policies.filter((p) => !p.refused && p.default && p.seats.includes("browser"));
-const notDriven = (p) => (p.mode === "pool" ? "a pool request needs a prover daemon" : p.shape !== "joint" ? "the tab's limits serve no prover-held tail" : null);
+const notDriven = (p) => (p.mode === "pool" ? "a pool request needs a prover daemon" : null);
 const drives = (p) => !notDriven(p);
-const rowName = (p) => [p.mode, p.shape, p.check, p.prover_pay, p.allows].join("/");
+const rowName = (p) => [p.mode, p.check, p.prover_pay, p.allows].join("/");
 if (argv.includes("--list")) {
   for (const p of browserRows.filter(drives)) for (const e of p.engines) console.log(`--check ${p.check} --engine ${e}`);
   for (const p of browserRows.filter((p) => !drives(p))) console.error(`not driven by this script: ${rowName(p)} (${notDriven(p)})`);

@@ -87,7 +87,7 @@ pub const BASE: &[(u32, &str, &str)] = &[
     (21, "PAD", "the pad and salt posted at Commit do not open the statement's pad commitment"),
     (22, "IN_USE", "the account to close is still referred to (a request whose buffer is open)"),
     (23, "TEMPLATE", "the template's bytes do not hash to the template digest the request names, or are a HEAD request (no query can be answered from its bodiless response)"),
-    (24, "MODE", "the request's terms do not fit its mode (fees, provers, template buffer, shape; a pool request sealed or allowing the asymmetric engine)"),
+    (24, "MODE", "the request's terms do not fit its mode (fees, provers, template buffer; a pool request sealed or allowing the asymmetric engine)"),
     (25, "BUFFER", "a buffer: not the submitter's for this request, a write past its end or into a buffer a Commit or CreateRequest took, at Commit not whole application-data records, at CreateRequest a template buffer of another length or with its head set"),
     (26, "POLICY", "the request's policy: one this program does not know, or a statement the policy does not allow"),
     (27, "NOT_NAMED", "a Commit by a key the request does not allow at its slot (in self mode any key but the requester; in a pool request that lists provers a key it does not list, or a later listed one before the first prover's window has passed); at CreateRequest more than 4 provers, a zero key or one twice"),
@@ -113,7 +113,6 @@ pub const ESCROW: &[(u32, &str, &str)] = &[
     (6, "PARTY", "the signer is not the party the instruction needs"),
     (10, "NOT_REQUEST", "the request account is not a request of the base program at its own address"),
     (11, "NOT_FULFILLED", "the request is not FULFILLED"),
-    (12, "POLICY", "not a joint request"),
     (13, "SERVER", "another server name, or a key the payment does not pin"),
     (14, "TEMPLATE", "another request template than the payment's"),
     (15, "QUERY", "another query, or another query index"),
@@ -136,7 +135,6 @@ pub const SENTRY: &[(u32, &str, &str)] = &[
     (1, "ACCOUNT", "an account is not what the instruction names (owner, magic, address, sentry)"),
     (2, "NOT_REQUEST", "the request account is not a request of the sentry's base program at its own address"),
     (3, "NOT_FULFILLED", "the request is not FULFILLED"),
-    (4, "POLICY", "not a joint request"),
     (5, "SERVER", "the server is not the sentry's name under a pinned key"),
     (6, "TEMPLATE", "another request template than the sentry's"),
     (7, "QUERIES", "the queries are not the ones the sentry builds"),
@@ -211,7 +209,7 @@ const FEEDS_NOT_READING: u32 = 100;
 /// The example consumer's codes (`sol/consumer/src/lib.rs`); `10 + n` are `attested::Refusal`.
 pub const CONSUMER: &[(u32, &str, &str)] = &[
     (1, "NOT_ANSWERED", "the request is not FULFILLED"),
-    (2, "NOT_ASKED", "the answer is not to this consumer's question (server, template, query, kind, requester, shape) or seat"),
+    (2, "NOT_ASKED", "the answer is not to this consumer's question (server, template, query, kind, requester) or seat"),
     (3, "AGE", "the answer's Date is in the future or older than the consumer's max age"),
     (4, "VALUE", "the value is not a number the consumer reads"),
     (5, "OLDER", "the answer is no newer than the price the consumer holds"),
