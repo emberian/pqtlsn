@@ -254,10 +254,8 @@ pub struct Registration {
     /// The serving seat's commit-by slot as its endorsement signed it ([`request::COMMIT_BY`]),
     /// set at `Commit`: the release window ends at [`request::release_end`] of it.
     pub commit_by: u64,
-    /// How the request may be sent ([`request::REQUEST_SHAPE`]) and how many queries it asks
-    /// ([`request::N_QUERIES`]): the requester's policy, which [`Registration::allows`] applies to
-    /// a configuration.
-    pub shape: u8,
+    /// How many queries the request asks ([`request::N_QUERIES`]): [`Registration::policy`] reads
+    /// only a count the program takes.
     pub n_queries: u8,
     /// What the escrow pays the seat for its release ([`request::SEAT_FEE`], DREGG base units).
     pub seat_fee: u64,
@@ -332,7 +330,6 @@ impl Registration {
             deadline_slot: u64::from_le_bytes(at(b, request::DEADLINE_SLOT)?),
             commit_slot: u64::from_le_bytes(at(b, request::COMMIT_SLOT)?),
             commit_by: u64::from_le_bytes(at(b, request::COMMIT_BY)?),
-            shape: *b.get(request::REQUEST_SHAPE)?,
             n_queries: *b.get(request::N_QUERIES)?,
             seat_fee: u64::from_le_bytes(at(b, request::SEAT_FEE)?),
             check: request::check(b)?,
@@ -419,7 +416,7 @@ impl Registration {
     /// bytes no axis has, or a number of queries the program never takes.
     #[must_use]
     pub fn policy(&self) -> Option<policy::Request> {
-        let p = policy::Request::of(self.mode, self.shape, self.check, self.prover_pay, self.engines, self.answer)?;
+        let p = policy::Request::of(self.mode, self.check, self.prover_pay, self.engines, self.answer)?;
         (1..=request::MAX_QUERIES as u8).contains(&self.n_queries).then_some(p)
     }
 
@@ -427,8 +424,8 @@ impl Registration {
     /// ([`policy::serve`]: the program applies it to the statement at `Commit`, so a seat that
     /// admits a session by it never works for a statement the program refuses): `Err` with the
     /// name of the rule that refuses it (the verdict a seat's hello sends) and its message.
-    /// Nothing is forced on the requester: a seat refuses a split the request did not ask for,
-    /// before any work, and a prover a request it would commit unchecked.
+    /// Nothing is forced on the requester: a seat refuses a session the request's policy does not
+    /// take, before any work, and a prover a request it would commit unchecked.
     ///
     /// # Errors
     ///
@@ -1815,18 +1812,6 @@ impl FakeChain {
         self.edit(&address, |b| b[request::CHECK] = check);
     }
 
-    /// Set the request's [`request::REQUEST_SHAPE`] ([`FakeChain::register`] makes a joint one).
-    pub fn set_shape(&self, address: [u8; 32], shape: u8) {
-        self.edit(&address, |b| {
-            b[request::REQUEST_SHAPE] = shape;
-            // As the program creates it: a request with a tail is its requester's own
-            // (`policy::Rule::PoolTail`).
-            if shape != request::SHAPE_JOINT {
-                b[request::MODE] = request::MODE_SELF;
-            }
-        });
-    }
-
     /// Make the request its requester's own ([`request::MODE_SELF`]): only the requester commits,
     /// under either engine ([`request::ENGINES_ANY`], what a client writes for one).
     pub fn set_self_mode(&self, address: [u8; 32]) {
@@ -3101,7 +3086,7 @@ mod tests {
         ] {
             let c = Config { response_check: run, ..cfg };
             assert_eq!(reg(check).allows(&c), ok, "request check {check}, session {run:?}");
-            // A refusal names the response check, not the shape the session does have.
+            // A refusal names the response check the session does not run.
             assert_eq!(rule(&reg(check), &c), (!ok).then_some("CheckNotRun"));
             // The program opens ChaCha20-Poly1305 and AES-128-GCM and the check reads both: a pool
             // request, checked or not, is served under AES-128-GCM exactly as under
@@ -3120,35 +3105,25 @@ mod tests {
             reg(both).refusal(&Config { response_check: ResponseCheck::Tags, ..cfg }),
             Some("the request account demands a response check this session does not run")
         );
-        // System-read F5: a split asking the server to update its keys can never pass the check
-        // (the server answers under the next secret, the check reads under the first).
-        let mut tail = reg(request::CHECK_TAGS);
-        tail.mode = request::MODE_SELF;
-        tail.shape = request::SHAPE_PROVER_TAIL;
-        for (ask_server, ok) in [(false, true), (true, false)] {
+        // The notary's prover-held tail serves no request, self-proving or pool, checked or not
+        // (`ChainSplit`). Under the check, a split asking the server to update its keys is the
+        // notary's refusal first (system-read F5: the server answers under the next secret, the
+        // check reads under the first).
+        let mut own = reg(request::CHECK_TAGS);
+        own.mode = request::MODE_SELF;
+        own.engines = request::ENGINES_ANY;
+        for (ask_server, refused) in [(false, "ChainSplit"), (true, "CheckAsksServer")] {
             let c =
                 Config { response_check: ResponseCheck::Tags, request_split: pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server }, ..cfg };
-            assert_eq!(rule(&tail, &c), (!ok).then_some("CheckAsksServer"), "ask_server {ask_server}");
-            let mut unchecked = tail;
+            assert_eq!(rule(&own, &c), Some(refused), "ask_server {ask_server}");
+            let mut unchecked = own;
             unchecked.check = 0;
-            assert!(unchecked.allows(&Config { response_check: ResponseCheck::Off, ..c }), "without the check, ask_server {ask_server}");
+            assert_eq!(rule(&unchecked, &Config { response_check: ResponseCheck::Off, ..c }), Some("ChainSplit"), "unchecked, ask_server {ask_server}");
+            assert_eq!(rule(&reg(0), &Config { response_check: ResponseCheck::Off, ..c }), Some("ChainSplit"), "a pool request, ask_server {ask_server}");
         }
-        // A pool request with a tail is not a policy the program makes; a seat works for none.
-        tail.mode = request::MODE_POOL;
-        assert_eq!(
-            rule(
-                &tail,
-                &Config {
-                    response_check: ResponseCheck::Tags,
-                    request_split: pqtlsn_mpc::keyupdate::RequestSplit::ProverTail { ask_server: false },
-                    ..cfg
-                }
-            ),
-            Some("PoolTail")
-        );
         // Bytes no axis has: another build's account.
         let mut unknown = reg(0);
-        unknown.shape = 9;
+        unknown.engines = 9;
         assert_eq!(unknown.verdict(&cfg), Err(UNKNOWN_POLICY));
         let mut faulted = reg(both);
         faulted.state = request::FAULTED;
@@ -4311,7 +4286,7 @@ mod tests {
             "request busy",
             "context not the request's",
             "ChainSuite",
-            "ShapeMismatch",
+            "ChainSplit",
             "EngineNotAllowed",
         ] {
             assert!(seat.verdicts().iter().any(|v| v.name == name), "{name}");

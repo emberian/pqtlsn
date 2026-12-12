@@ -148,12 +148,13 @@ One VM can serve several deployments and several seat keys of each. The image's 
   TDX shape, `c4-standard-2` (2 vCPUs, 7 GB; the shape of our real quotes): a pool of 4 sessions and 5,632 MiB (88
   places of 64 MiB), the VM's memory less about 1.5 GiB for the kernel, the initrd and the identities' processes
   (the supervisor's `image` line prints the VM's memory beside the pool). An authenticated session for a short
-  request is booked 1,343 MiB with the response check and a response limit of 3 records (21 places), 1,372 MiB
-  with a limit of 5 (22) and 1,689 MiB at the largest, 256 records (27), 1,052 MiB without the check; an asymmetric
-  one 652 MiB checked, 532 MiB not. So that VM carries 4 checked authenticated sessions at a small limit, 3 at the
-  largest, and 4 of any other kind (the pool's cap; by memory 5 unchecked authenticated, 8 to 9 asymmetric), over
-  every identity together. A response limit costs an authenticated session 14 MiB a record past 3 per request up to
-  one segment of the check (16 records) and half a MiB a record past that, an asymmetric one 15 MiB a record.
+  request is booked 1,400 MiB with the response check and the default response limit, 7 records and 8 KiB (22
+  places), and 1,689 MiB at the largest, 256 records (27), 1,049 MiB without the check; an asymmetric one 931 MiB
+  checked at the default limit and 1,862 MiB at the largest, 584 MiB not. So that VM carries 4 checked authenticated
+  sessions at the default limit, 3 at the largest, and 4 of any other kind (the pool's cap; by memory 5 unchecked
+  authenticated, 5 checked and 8 unchecked asymmetric), over every identity together. A response limit costs a
+  session 13 to 14 MiB a record past 3 per request up to one segment of the check (16 records), and past that half
+  a MiB a record authenticated and 3.3 MiB asymmetric.
 - **One prepared session per VM.** `max_prepared = 1` in `image.toml` lets one place of the pool hold a session a
   prover prepared before its request (its warm pool), for any prover key against a 22-bit puzzle (each identity's
   `serve.limits.prepared`: the image lists no prover). It is booked for what it holds until its bind (1,389 to

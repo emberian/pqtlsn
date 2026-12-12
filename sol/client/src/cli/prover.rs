@@ -39,8 +39,8 @@ pub enum Cmd {
     /// absent: every seat it can reach), `poll_s` (the rounds' pace when nothing wakes it: a pool
     /// request that opens or reopens wakes the next round at once through the RPC websocket's
     /// `programSubscribe`, and the poll is what remains while the websocket is absent or down). Without that section: the stock floors (69
-    /// DREGG a session, 93 under the check, 4.2 a started KiB of template, and the batch,
-    /// response, record and query terms: `pqtlsn_sol_wire::fees`), a bond up to 378.84 DREGG, every seat. A listed seat the profile has no entry for is reached where its
+    /// DREGG a session, 106 under the check, 4.2 a started KiB of template, and the batch and
+    /// response terms: `pqtlsn_sol_wire::fees`), a bond up to 390.39 DREGG, every seat. A listed seat the profile has no entry for is reached where its
     /// attestation record says it answers, if it is an attested seat (an application's keeper names
     /// a listed prover and lists TD seats nobody named): its link key is still the seat account's.
     /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file

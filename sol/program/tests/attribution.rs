@@ -572,7 +572,6 @@ impl World {
             seat_fee: SEAT_FEE,
             deadline_slot: self.now().0 + t.deadline_in,
             mode: t.mode,
-            shape: rq::SHAPE_JOINT,
             prover_pay: rq::PAY_ON_ANSWER,
             check: t.check,
             engines: t.engines,
@@ -2944,8 +2943,8 @@ fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
     w.upload_template(&req, &list_of(&three.texts)).unwrap();
     w.make_results(&req, rq::results_len(4, 1)).unwrap();
     let mut four = w.create_ix(&three);
-    // The tag, the bumps, four u64s, the six policy bytes (the answer the sixth): the request count.
-    let at = 1 + 2 + 32 + 6;
+    // The tag, the bumps, four u64s, the five policy bytes (the answer the fifth): the request count.
+    let at = 1 + 2 + 32 + 5;
     assert_eq!(four.data[at], 3);
     four.data[at] = 4;
     assert_eq!(code(w.send(&[four], &[&me])), err::TEMPLATE, "a list of three for a request of four");
@@ -2957,15 +2956,16 @@ fn a_batch_request_takes_its_list_its_limits_and_its_results_account() {
     w.upload_template(&req, &list_of(&t.texts)).unwrap();
     w.make_results(&req, rq::results_len(4, 1) - 1).unwrap();
     assert_eq!(code(w.create_only(&t)), err::BUFFER, "a results account one byte short");
-    // A tail is the last record's alone: not with several requests (a self request; a pool
-    // request is joint by its own rule). The same request joint is taken.
+    // The policy bytes follow the mode with nothing between: terms with a shape byte after the
+    // mode (2, the retired prover-held tail) are not a `CreateRequest`. The same terms are taken.
     let t = Terms { mode: rq::MODE_SELF, engines: Engines::default_for(Mode::SelfProving) as u8, ..w.batch_terms(464, 2) };
     let req = request_address(&me.pubkey(), 464);
     w.make_results(&req, rq::results_len(2, 1)).unwrap();
     let mut tail = w.create_ix(&t);
-    assert_eq!(tail.data[1 + 2 + 32 + 1], rq::SHAPE_JOINT);
-    tail.data[1 + 2 + 32 + 1] = rq::SHAPE_PROVER_TAIL;
-    assert_eq!(code(w.send(&[tail], &[&me])), err::POLICY, "a tail with two requests");
+    assert_eq!(tail.data[1 + 2 + 32..1 + 2 + 32 + 2], [rq::MODE_SELF, rq::PAY_ON_ANSWER]);
+    tail.data.insert(1 + 2 + 32 + 1, 2);
+    let f = w.send(&[tail], &[&me]).unwrap_err();
+    assert_eq!(f.instruction(), Some(&InstructionError::InvalidInstructionData), "a shape byte after the mode");
     w.create_only(&t).unwrap();
     // Limits past the largest: refused, as instruction data.
     for limits in [(rq::LARGEST_RECORDS + 1, 0), (0, rq::MAX_BUFFER + 1)] {

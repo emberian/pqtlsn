@@ -189,9 +189,9 @@ request), closes that attempt's buffer, and may answer the request again with an
 ```toml
 [devnet.prover]
 min_fee         = 69000000       # DREGG base units: the least prover fee it serves for
-min_fee_checked = 93000000       # under the response check, the greater of this and min_fee
+min_fee_checked = 106000000      # under the response check, the greater of this and min_fee
 min_fee_per_kb  = 4200000        # added for each started kilobyte of the request's template
-max_bond        = 378840000      # the largest bond it posts with a commitment (default 378.84 DREGG)
+max_bond        = 390390000      # the largest bond it posts with a commitment (default 390.39 DREGG)
 servers  = ["api.kraken.com"]    # absent: any its seats serve
 seats    = ["bb2"]               # names in [devnet.seats]; absent: every seat with a way to reach it
 poll_s   = 10
@@ -266,13 +266,13 @@ with one place for a prepared session refuses the next one ("busy") while the bo
 
 **What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at least
 `min_fee` (under the response check the greater of it and `min_fee_checked`) plus `min_fee_per_kb` for each started
-kilobyte of its template and the terms for its requests, response limits, records opened and queries
-(`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`, `min_fee_per_opened_record`,
-`min_fee_per_query_kb`: `pqtlsn_sol_wire::fees`; stock 3.9, 2.3, 1.5, 0.15 and 0.11 DREGG), accepts an engine one of its seats runs, asks a server in `servers` whose name resolves to public addresses
+kilobyte of its template and the terms for its requests and response limits beyond the default ones (7 records and
+8 KiB) (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`: `pqtlsn_sol_wire::fees`;
+stock 3.9, 2.3 and 7.1 DREGG, the KiB term its traffic, upload and opening), accepts an engine one of its seats runs, asks a server in `servers` whose name resolves to public addresses
 only (the requester chose it; the session then dials the addresses checked, never the name again), has a template
 (read from its template buffer, DESIGN.md §2) that is exactly the plain GET of its URL, and lists a seat in `seats`. A request under the response check
 (`CHECK`, DESIGN.md §5; the default for pool requests) is served only if its bond (its seat fee and the builders'
-share on it) is at most `max_bond` (default 378.84 DREGG: a stock seat's for the longest checked template). The session runs the check the request demands, the
+share on it) is at most `max_bond` (default 390.39 DREGG: a stock seat's for the longest checked template). The session runs the check the request demands, the
 prover commits only what its commit rule admits, and the `Commit` posts the bond from the keypair's associated
 DREGG account; the bond comes back on every outcome but FAULTED, which only a commitment the check refused reaches.
 The listing only says where to look: every request is read back (from the first RPC endpoint that answers, as every

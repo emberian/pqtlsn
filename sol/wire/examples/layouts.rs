@@ -656,7 +656,6 @@ fn accounts(out: &mut String) {
             f("CHECK", rq::CHECK, 1, "u8 (bit 0 the response checked, bit 1 and a final close_notify)"),
             f("BUILDER_WALLET", rq::BUILDER_WALLET, 32, "32 (the builders' wallet whose account the shares are paid to)"),
             f("TEMPLATE_LEN", rq::TEMPLATE_LEN, 2, "u16 (the template buffer's template; 0 in self mode)"),
-            f("REQUEST_SHAPE", rq::REQUEST_SHAPE, 1, "u8"),
             f("BUFFER_LEN", rq::BUFFER_LEN, 4, "u32"),
             f("RESULTS", rq::RESULTS, 4, "u32 (offset)"),
             f("PAYER", rq::PAYER, 32, "32"),
@@ -848,7 +847,6 @@ fn create_request(out: &mut String) {
         seat_fee: 0,
         deadline_slot: 0,
         mode: 0,
-        shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
         prover_pay: pqtlsn_sol_wire::account::request::PAY_ON_ANSWER,
         check: 0,
         engines: 0,
@@ -884,7 +882,6 @@ fn create_request(out: &mut String) {
         ("seat_fee", "u64", enc(&ix::CreateRequest { seat_fee: u64::MAX, ..c }), &[]),
         ("deadline_slot", "u64", enc(&ix::CreateRequest { deadline_slot: u64::MAX, ..c }), &[]),
         ("mode", "u8", enc(&ix::CreateRequest { mode: u8::MAX, ..c }), &[]),
-        ("shape", "u8", enc(&ix::CreateRequest { shape: u8::MAX, ..c }), &[]),
         ("prover_pay", "u8", enc(&ix::CreateRequest { prover_pay: u8::MAX, ..c }), &[]),
         ("check", "u8", enc(&ix::CreateRequest { check: u8::MAX, ..c }), &[]),
         ("engines", "u8", enc(&ix::CreateRequest { engines: u8::MAX, ..c }), &[]),
@@ -1120,7 +1117,6 @@ fn json_extra() {
         json_ints(&[("UNCOMMITTED", rq::EXPIRED_UNCOMMITTED), ("SEAT_SILENT", rq::EXPIRED_SEAT_SILENT), ("UNRELEASED", rq::EXPIRED_UNRELEASED)]),
     );
     json_member("modes", json_ints(&[("POOL", rq::MODE_POOL), ("SELF", rq::MODE_SELF)]));
-    json_member("shapes", json_ints(&[("JOINT", rq::SHAPE_JOINT), ("PROVER_TAIL", rq::SHAPE_PROVER_TAIL)]));
     json_member("prover_pay", json_ints(&[("ON_ANSWER", rq::PAY_ON_ANSWER), ("ON_MATCH", rq::PAY_ON_MATCH)]));
     // The response check's bits, and the server KeyUpdates its rule follows at most
     // (`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`).

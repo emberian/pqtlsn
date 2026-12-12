@@ -64,7 +64,7 @@ pub fn deadline_slots(requests: u8, max_bytes: u32) -> u64 {
 /// [`rq::MAX_RESPONSE_BYTES`]): the prover stops reading at the first record that crosses either,
 /// and the request concludes OVER_LIMIT if fewer than its requests' whole responses came before.
 /// A client declares them from its probe of the server ([`Probe::limits`]), else
-/// [`Limits::expected`]; larger ones, up to [`Limits::LARGEST`], are asked for by name and priced
+/// [`Limits::default_for`]; larger ones, up to [`Limits::LARGEST`], are asked for by name and priced
 /// by the floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -76,10 +76,10 @@ impl Limits {
     /// The largest limits the program takes.
     pub const LARGEST: Self = Self { records: rq::LARGEST_RECORDS, bytes: rq::MAX_BUFFER };
 
-    /// The limits of `n` requests whose server nothing measured: the expected response for each
+    /// The limits of `n` requests whose server nothing measured: the default ones for each
     /// ([`rq::default_limits`]), which a single request's session fee covers.
     #[must_use]
-    pub const fn expected(n: u8) -> Self {
+    pub const fn default_for(n: u8) -> Self {
         let (records, bytes) = rq::default_limits(n);
         Self { records, bytes }
     }
@@ -597,7 +597,7 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         _ => Check::Off,
     };
     // Whenever the caller names no limits the server was probed above.
-    let limits = q.limits.or_else(|| probed.map(|p| p.limits())).unwrap_or(Limits::expected(n_requests));
+    let limits = q.limits.or_else(|| probed.map(|p| p.limits())).unwrap_or(Limits::default_for(n_requests));
     out.note(format!(
         "response limit: {} records, {} B{}",
         limits.records,
@@ -605,7 +605,7 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         match (q.limits, probed) {
             (Some(_), _) => " as given",
             (None, Some(_)) => " from the probe",
-            (None, None) => " (the expected response)",
+            (None, None) => " (the default limits)",
         }
     ));
     if q.spki_sha256.is_none() {

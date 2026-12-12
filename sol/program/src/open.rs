@@ -136,10 +136,8 @@ pub struct Verdict {
     pub code: u32,
     /// One more than the first failing response's index; 0 while every response matched.
     pub failed: u32,
-    /// Its status code, as its query 0's extractor read it.
-    pub status: u16,
     pub query: u8,
-    pub reserved: [u8; 5],
+    pub reserved: [u8; 7],
 }
 
 /// TLS inner content types (RFC 8446 section 5.1).
@@ -166,11 +164,9 @@ pub mod fault {
     pub const STALE_KEY: u32 = 8;
 }
 
-/// A server alert other than `close_notify`, stored as `ALERT | level << 8 | description`; an HTTP
-/// status the prover could have provoked under its request's shape, stored as `STATUS | status`.
+/// A server alert other than `close_notify`, stored as `ALERT | level << 8 | description`.
 pub mod no_answer {
     pub const ALERT: u32 = 0x200;
-    pub const STATUS: u32 = 0x300;
 }
 
 /// Errors of the instruction itself (the transaction fails; nothing changes). None is reachable
@@ -334,9 +330,8 @@ pub enum Outcome {
     /// first that did not match, with `code` (or the records crossed the limit, [`OVER_LIMIT`],
     /// before response `response` ended; or bytes followed the last response, `TrailingBytes`
     /// with `response` the request count). That response's `Date` (0 without one): an
-    /// authenticated "as of then, no such value". Its status code (0 if its status line did not
-    /// parse).
-    Unanswered { code: u32, query: u8, response: u32, date_unix: u64, status: u16 },
+    /// authenticated "as of then, no such value".
+    Unanswered { code: u32, query: u8, response: u32, date_unix: u64 },
     /// `0x100 | fault` or a server alert ([`no_answer::ALERT`]).
     NoAnswer(u32),
     /// Under the response check: `record << 8 | kind` of the first record the commit rule refuses
@@ -486,9 +481,9 @@ impl OpenState {
             put(Put::Query { response, k, result: QueryResult { code: result, kind: 0, value: &[] } });
             first.get_or_insert((result, k as u8));
         }
-        // The `Date` and the status are headers of the one response: query 0's extractor read them
-        // as every other did.
-        let (date_unix, status) = x.spec.first().map_or((0, 0), |e| (e.date_unix, e.status));
+        // The `Date` is a header of the one response: query 0's extractor read it as every other
+        // did.
+        let date_unix = x.spec.first().map_or(0, |e| e.date_unix);
         let (code, query) = first.unwrap_or((0, 0));
         let first_match = x.spec.iter().any(|e| e.skim != 0);
         put(Put::Entry { response, code, query, date_unix, first_match });
@@ -497,7 +492,7 @@ impl OpenState {
             v.date0 = date_unix;
         }
         if code != 0 && v.failed == 0 {
-            *v = Verdict { failed: response + 1, code, query, date: date_unix, status, ..*v };
+            *v = Verdict { failed: response + 1, code, query, date: date_unix, ..*v };
         }
         for e in x.spec.iter_mut() {
             *e = Extractor::new();
@@ -892,7 +887,7 @@ impl OpenState {
             return Outcome::NoAnswer(self.alert_code);
         }
         let (whole, v) = (self.split.messages, self.verdict);
-        let failed = |v: Verdict| Outcome::Unanswered { code: v.code, query: v.query, response: v.failed - 1, date_unix: v.date, status: v.status };
+        let failed = |v: Verdict| Outcome::Unanswered { code: v.code, query: v.query, response: v.failed - 1, date_unix: v.date };
         if whole >= x.requests {
             return match (v.failed, self.split.error()) {
                 (0, Some(ExtractError::TrailingBytes)) => Outcome::Unanswered {
@@ -900,7 +895,6 @@ impl OpenState {
                     query: 0,
                     response: x.requests,
                     date_unix: 0,
-                    status: 0,
                 },
                 (0, _) => Outcome::Fulfilled { date_unix: v.date0 },
                 _ => failed(v),
@@ -908,7 +902,7 @@ impl OpenState {
         }
         // Fewer whole responses than requests. Past the limit: the server's, whatever came before.
         if over {
-            return Outcome::Unanswered { code: OVER_LIMIT, query: 0, response: whole, date_unix: 0, status: 0 };
+            return Outcome::Unanswered { code: OVER_LIMIT, query: 0, response: whole, date_unix: 0 };
         }
         // The stream ended cleanly between two responses: of several requests, the missing ones
         // may be the prover's, withheld (of one, a stream with no response is cut short).
@@ -930,9 +924,9 @@ impl OpenState {
         if v.failed != 0 {
             return failed(v);
         }
-        let (date_unix, status) = x.ext.first().map_or((0, 0), |e| (e.date_unix, e.status));
+        let date_unix = x.ext.first().map_or(0, |e| e.date_unix);
         match first {
-            Some((code, query)) => Outcome::Unanswered { code, query, response: whole, date_unix, status },
+            Some((code, query)) => Outcome::Unanswered { code, query, response: whole, date_unix },
             None => Outcome::NoAnswer(0x100 | fault::TRUNCATED),
         }
     }

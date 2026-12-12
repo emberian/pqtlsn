@@ -563,7 +563,7 @@ pub struct Doc {
 /// at most `KEEP_EVERY_S` (12 hours) apart.
 #[must_use]
 pub fn collateral_due_age() -> i64 {
-    crate::attest::REFRESH_AGE_S + crate::cli::seat::attest::KEEP_EVERY_S as i64
+    crate::attest::REFRESH_AGE_S + crate::collateral::KEEP_EVERY_S as i64
 }
 
 /// The findings of the documents a registration is checked against, and their report rows.

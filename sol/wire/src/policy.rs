@@ -2,7 +2,7 @@
 //! notary's table ([`pqtlsn_wire::table`]) already accepts.
 //!
 //! A request varies on its POLICY, fixed in the request account at `CreateRequest` ([`Request`]:
-//! [`Mode`], [`Shape`], [`Check`], [`ProverPay`], [`Engines`], [`Answer`]), on the SESSION a prover and its seat run for it
+//! [`Mode`], [`Check`], [`ProverPay`], [`Engines`], [`Answer`]), on the SESSION a prover and its seat run for it
 //! ([`Session`], the notary's), and on the DEPLOYMENT that carries the session ([`Deployment`]:
 //! [`SeatKind`], the notary's [`Transport`], [`TxFormat`]). Every combination has exactly one
 //! verdict ([`verdict`]): supported, or refused by one [`Refusal`]: a rule of the notary's table or
@@ -34,16 +34,6 @@ axis! {
         Pool = 0 => "pool",
         /// The requester is its own prover.
         SelfProving = 1 => "self",
-    }
-}
-
-axis! {
-    /// How the request may be sent (`account::request::REQUEST_SHAPE`).
-    Shape {
-        /// One request record made inside the computation.
-        Joint = 0 => "joint",
-        /// After a client `KeyUpdate`, a private body the prover seals alone.
-        ProverTail = 2 => "prover-tail",
     }
 }
 
@@ -138,21 +128,10 @@ impl Answer {
     }
 }
 
-/// The request shape a session's split is, or `None` for the seat-sealed tail no request allows.
-#[must_use]
-pub const fn shape_of(split: Split) -> Option<Shape> {
-    match split {
-        Split::Joint => Some(Shape::Joint),
-        Split::SeatTail | Split::SeatTailAsk => None,
-        Split::ProverTail | Split::ProverTailAsk => Some(Shape::ProverTail),
-    }
-}
-
 /// A request account's policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub mode: Mode,
-    pub shape: Shape,
     pub check: Check,
     pub prover_pay: ProverPay,
     pub engines: Engines,
@@ -162,18 +141,9 @@ pub struct Request {
 impl Request {
     /// From the bytes of a `CreateRequest` or a request account; `None` for a byte no axis has.
     #[must_use]
-    pub const fn of(mode: u8, shape: u8, check: u8, prover_pay: u8, engines: u8, answer: u8) -> Option<Self> {
-        match (
-            Mode::from_byte(mode),
-            Shape::from_byte(shape),
-            Check::from_byte(check),
-            ProverPay::from_byte(prover_pay),
-            Engines::from_byte(engines),
-            Answer::from_byte(answer),
-        ) {
-            (Some(mode), Some(shape), Some(check), Some(prover_pay), Some(engines), Some(answer)) => {
-                Some(Self { mode, shape, check, prover_pay, engines, answer })
-            }
+    pub const fn of(mode: u8, check: u8, prover_pay: u8, engines: u8, answer: u8) -> Option<Self> {
+        match (Mode::from_byte(mode), Check::from_byte(check), ProverPay::from_byte(prover_pay), Engines::from_byte(engines), Answer::from_byte(answer)) {
+            (Some(mode), Some(check), Some(prover_pay), Some(engines), Some(answer)) => Some(Self { mode, check, prover_pay, engines, answer }),
             _ => None,
         }
     }
@@ -188,7 +158,6 @@ impl Request {
         }
         Self::of(
             account[rq::MODE],
-            account[rq::REQUEST_SHAPE],
             account[rq::CHECK],
             account[rq::PROVER_PAY],
             account[rq::ENGINES],
@@ -283,8 +252,6 @@ rules! {
     // The policy alone: `CreateRequest`.
     /// `MODE_SELF` has no prover fee.
     SelfPaysNoProver: Program @ Create => "a self-proving request has no prover to pay: its prover-pay rule is on-answer",
-    /// A pool prover is a stranger: a tail would let it choose the question's body.
-    PoolTail: Program @ Create => "a pool request is joint: a tail would let a stranger choose the request's body",
     /// Under the asymmetric engine nothing tells a seat's silence from a prover's failed proof, so
     /// `Reopen` strikes nobody: a stranger prover could commit, withhold its proof and do it
     /// again until the deadline.
@@ -303,7 +270,10 @@ rules! {
     /// The program opens records with ChaCha20-Poly1305 or AES-128-GCM and nothing else (not
     /// AES-256-GCM: its SHA-384 key schedule and 48-byte secret are not the program's).
     ChainSuite: Seat @ Hello => "a session for a request runs TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256: the program opens no other suite",
-    ShapeMismatch: Seat @ Hello => "the request account's shape does not allow this request split",
+    /// The program reads every request byte as one record made inside the computation: a tail
+    /// sealed after a client `KeyUpdate` (the notary's prover-held tail) is attested by nothing but
+    /// its length, so no request takes one.
+    ChainSplit: Seat @ Hello => "a session for a request sends its request jointly, one record made inside the computation: the program takes no tail",
     CheckNotRun: Seat @ Hello => "the request account demands a response check this session does not run",
     /// An authenticated-only request (every pool request) and an asymmetric session.
     EngineNotAllowed: Seat @ Hello => "the request account allows only the authenticated engine",
@@ -363,9 +333,6 @@ pub const fn request(r: &Request) -> Result<(), Rule> {
             }
         }
         Mode::Pool => {
-            if !matches!(r.shape, Shape::Joint) {
-                return Err(Rule::PoolTail);
-            }
             if !matches!(r.engines, Engines::AuthenticatedOnly) {
                 return Err(Rule::PoolAnyEngine);
             }
@@ -389,9 +356,8 @@ pub const fn serves(r: &Request, s: &Session) -> Result<(), Rule> {
     if !matches!(s.suite, Suite::ChaCha20Poly1305Sha256 | Suite::Aes128GcmSha256) {
         return Err(Rule::ChainSuite);
     }
-    match shape_of(s.split) {
-        Some(shape) if shape as u8 == r.shape as u8 => {}
-        _ => return Err(Rule::ShapeMismatch),
+    if !matches!(s.split, Split::Joint) {
+        return Err(Rule::ChainSplit);
     }
     if !s.check.covers(r.check) {
         return Err(Rule::CheckNotRun);
@@ -509,12 +475,6 @@ pub const TRUST: &[Trust] = &[
         also: "A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (the seat's silence and a failed proof look the same), so only a self-proving request allows this engine.",
     },
     Trust {
-        name: "Prover-held tail",
-        applies: |r, _, _| matches!(r.shape, Shape::ProverTail),
-        forge: "unchanged",
-        also: "The body is attested only by its length.",
-    },
-    Trust {
         name: "Response check",
         applies: |r, _, _| !matches!(r.check, Check::Off),
         forge: "unchanged",
@@ -550,13 +510,12 @@ fn pick<T: Copy>(all: &[T], i: &mut usize) -> T {
 
 impl Request {
     /// How many policies there are.
-    pub const COUNT: usize = Mode::ALL.len() * Shape::ALL.len() * Check::ALL.len() * ProverPay::ALL.len() * Engines::ALL.len() * Answer::ALL.len();
+    pub const COUNT: usize = Mode::ALL.len() * Check::ALL.len() * ProverPay::ALL.len() * Engines::ALL.len() * Answer::ALL.len();
 
     /// Every policy.
     pub fn all() -> impl Iterator<Item = Self> {
         (0..Self::COUNT).map(|mut i| Self {
             mode: pick(Mode::ALL, &mut i),
-            shape: pick(Shape::ALL, &mut i),
             check: pick(Check::ALL, &mut i),
             prover_pay: pick(ProverPay::ALL, &mut i),
             engines: pick(Engines::ALL, &mut i),
@@ -598,7 +557,6 @@ impl Combination {
         let requests = Request::all().filter_map(move |r| {
             let m = me.request;
             let d = (r.mode != m.mode) as u8
-                + (r.shape != m.shape) as u8
                 + (r.check != m.check) as u8
                 + (r.prover_pay != m.prover_pay) as u8
                 + (r.engines != m.engines) as u8
@@ -633,9 +591,9 @@ mod tests {
                 "{r:?} can be created and never served"
             );
         }
-        // Pool: joint, three checks, two pay rules, authenticated-only, public. Self: two shapes and
-        // three checks, each with both engine choices, public or sealed.
-        assert_eq!(taken, 6 + 2 * 6 * 2);
+        // Pool: three checks, two pay rules, authenticated-only, public. Self: three checks, each
+        // with both engine choices, public or sealed.
+        assert_eq!(taken, 6 + 3 * 2 * 2);
     }
 
     /// No seat runs a session the program will refuse: a deferred session the notary's table
@@ -737,7 +695,7 @@ mod tests {
             assert!(seen.contains(r), "{r:?} refuses nothing");
             assert!(!r.why().is_empty());
         }
-        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 27);
+        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 26);
     }
 
     /// The supported combinations, counted: a change to the table shows here.
@@ -745,12 +703,11 @@ mod tests {
     fn the_supported_combinations_are_counted() {
         let all: Vec<Combination> = Combination::supported().collect();
         assert!(all.iter().all(|c| verdict(c).is_ok()));
-        assert_eq!(Request::COUNT, 96);
+        assert_eq!(Request::COUNT, 48);
         // A joint, unchecked request: both engines, any group, bound at the hello or by a
         // message, either suite the program opens, the session running any of the three checks.
         let joint = Request {
             mode: Mode::SelfProving,
-            shape: Shape::Joint,
             check: Check::Off,
             prover_pay: ProverPay::OnAnswer,
             engines: Engines::Any,
@@ -785,9 +742,9 @@ mod tests {
         assert_eq!(serve(&pool, &Session { suite: Suite::Aes256GcmSha384, ..aes }), Err(Refusal::Notary(table::Rule::CheckProfile)));
         assert_eq!(serve(&pool, &Session { suite: Suite::Aes256GcmSha384, check: Check::Off, ..aes }), Err(Refusal::Sol(Rule::ChainSuite)));
         assert!(Session::all().filter(|s| serve(&auth, s).is_ok()).all(|s| s.engine == Engine::Authenticated));
-        // A prover-held tail under a check: never asking the server.
-        let tail = Request { shape: Shape::ProverTail, check: Check::Tags, ..joint };
-        assert!(Session::all().filter(|s| serve(&tail, s).is_ok()).all(|s| s.split == Split::ProverTail));
+        // Every request is sent jointly: the notary's prover-held tail serves none.
+        assert!(Combination::supported().all(|c| c.session.split == Split::Joint));
+        assert_eq!(serve(&joint, &Session { split: Split::ProverTail, ..deferred }), Err(Refusal::Sol(Rule::ChainSplit)));
         // A browser seat carries a joint session over its three transports, in both formats.
         let s = Session::all().find(|s| serve(&joint, s).is_ok()).unwrap();
         assert_eq!(Deployment::all().filter(|d| d.seat == SeatKind::Browser && deploy(&s, d).is_ok()).count(), 3 * 2);
@@ -815,7 +772,6 @@ mod tests {
     fn servable_by_follows_the_table() {
         let joint = Request {
             mode: Mode::SelfProving,
-            shape: Shape::Joint,
             check: Check::Tags,
             prover_pay: ProverPay::OnAnswer,
             engines: Engines::Any,
@@ -831,20 +787,8 @@ mod tests {
         let pool_any = Request { engines: Engines::Any, ..pool };
         assert_eq!(request(&pool_any), Err(Rule::PoolAnyEngine));
         assert!(!servable_by(&pool_any, Engine::Authenticated, SeatKind::Daemon));
-        let tail = Request {
-            mode: Mode::SelfProving,
-            shape: Shape::ProverTail,
-            check: Check::Off,
-            prover_pay: ProverPay::OnAnswer,
-            engines: Engines::Any,
-            answer: Answer::Public,
-        };
         // A sealed pool request is refused at creation, so no prover serves it.
         assert!(!servable_by(&Request { answer: Answer::Sealed, ..pool }, Engine::Authenticated, SeatKind::Daemon));
-        assert!(servable_by(&tail, Engine::Authenticated, SeatKind::Daemon));
-        // A browser seat runs with the notary's default limits, which refuse tails: that is the
-        // operator's switch (`NotaryLimits`), not a combination, so the table admits it.
-        assert!(servable_by(&tail, Engine::Authenticated, SeatKind::Browser));
     }
 
     /// The trust statements cover the table and nothing else.
@@ -869,15 +813,14 @@ mod tests {
     fn bytes_round_trip() {
         use crate::account::request as rq;
         assert_eq!((Mode::Pool as u8, Mode::SelfProving as u8), (rq::MODE_POOL, rq::MODE_SELF));
-        assert_eq!((Shape::Joint as u8, Shape::ProverTail as u8), (rq::SHAPE_JOINT, rq::SHAPE_PROVER_TAIL));
         assert_eq!((Check::Tags as u8, Check::TagsAndClose as u8), (rq::CHECK_TAGS, rq::CHECK_TAGS | rq::CHECK_CLOSE));
         assert_eq!((ProverPay::OnAnswer as u8, ProverPay::OnMatch as u8), (rq::PAY_ON_ANSWER, rq::PAY_ON_MATCH));
         assert_eq!((Engines::Any as u8, Engines::AuthenticatedOnly as u8), (rq::ENGINES_ANY, rq::ENGINES_AUTHENTICATED_ONLY));
         assert_eq!((Suite::Aes128GcmSha256 as u8, Suite::ChaCha20Poly1305Sha256 as u8), (rq::SUITE_AES_128_GCM, rq::SUITE_CHACHA20_POLY1305));
         assert_eq!((Answer::Public as u8, Answer::Sealed as u8), (rq::ANSWER_PUBLIC, rq::ANSWER_SEALED));
-        assert_eq!(Request::of(0, 0, 2, 0, 0, 0), None, "close without tags");
-        assert_eq!(Request::of(0, 0, 0, 0, 2, 0), None, "an engines byte with no meaning");
-        assert_eq!(Request::of(1, 0, 0, 0, 0, 2), None, "an answer byte with no meaning");
+        assert_eq!(Request::of(0, 2, 0, 0, 0), None, "close without tags");
+        assert_eq!(Request::of(0, 0, 0, 2, 0), None, "an engines byte with no meaning");
+        assert_eq!(Request::of(1, 0, 0, 0, 2), None, "an answer byte with no meaning");
         assert_eq!((Engines::default_for(Mode::Pool), Engines::default_for(Mode::SelfProving)), (Engines::AuthenticatedOnly, Engines::Any));
     }
 }

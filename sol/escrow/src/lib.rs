@@ -222,8 +222,7 @@ pub mod refuse {
     /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]) at its own address.
     pub const NOT_REQUEST: u32 = 10;
     pub const NOT_FULFILLED: u32 = 11;
-    /// Not a joint request (R8).
-    pub const POLICY: u32 = 12;
+    // 12 retired (R8, a request's shape: every request is joint).
     /// Another server name, or a key the payment does not pin (R3, keys).
     pub const SERVER: u32 = 13;
     pub const TEMPLATE: u32 = 14;
@@ -605,9 +604,6 @@ pub struct Evidence {
 pub fn evidence<H: Keccak>(h: &H, p: &Payment<'_>, req: &[u8], root: &[u8; 32], now: u64) -> Result<Evidence, u32> {
     use layout::payment as P;
     let ans = account::answer(req).ok_or(refuse::NOT_FULFILLED)?;
-    if ans.shape != rq::SHAPE_JOINT {
-        return Err(refuse::POLICY);
-    }
     let spki: [u8; 32] = req.get(rq::SPKI_SHA256..rq::SPKI_SHA256 + 32).and_then(|s| s.try_into().ok()).ok_or(refuse::NOT_REQUEST)?;
     if digest::server_id(h, p.name(), &spki) != Some(ans.server_id) || !p.key_pinned(&spki) {
         return Err(refuse::SERVER);

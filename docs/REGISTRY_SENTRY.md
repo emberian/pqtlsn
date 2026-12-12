@@ -314,7 +314,7 @@ Measured 2026-12-10 on a Mac, against a local `solana-test-validator` 4.5.0-rc.1
 |---|---|
 | keeper's transactions per reading | 9 (45,000 lamports in fees); the seat sends one more, its release |
 | wall time per reading | 7.2 to 7.8 s |
-| DREGG per reading | the seat fee, by default the seat's floor (a stock seat's for a checked request: 92 DREGG), to the seat's owner (nothing if you are the seat's owner), and the builders' fee on it, 5% (`docs/DESIGN.md` §4), escrowed with it and paid only if the seat is paid |
+| DREGG per reading | the seat fee, by default the seat's floor (a stock seat's for a checked request: 103 DREGG), to the seat's owner (nothing if you are the seat's owner), and the builders' fee on it, 5% (`docs/DESIGN.md` §4), escrowed with it and paid only if the seat is paid |
 | rent the keeper fronts per reading | the request, its escrow and the buffer (about 3 kB); all returned at `close-request` and `close-buffer` |
 | artifact | 1,056 B then. Now (`PQRSART5`) 353 B and the names: 365 B for serde 1.0.215, 1,269,475 lamports at mainnet's rent (2,575 a byte with the 128-byte overhead), the tracker's, kept; a second reading that becomes the latest adds 297 B (764,775 lamports), a yank neither the first nor the latest another 297 B, a first alarm 634 B, each the caller's |
 | sentry | 920 B then; now its name, keys and lists exactly: 234 B for crates.io, one key, a seat, an image and a platform (932,150 lamports), the creator's |

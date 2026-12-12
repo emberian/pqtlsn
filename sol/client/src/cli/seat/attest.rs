@@ -42,6 +42,7 @@
 //! finds the slot by the hash in the quote (or takes `--slot`) and refuses a quote already too old.
 
 use crate::attest::{self, attestation_address, SeatArg};
+use crate::collateral::{post_collateral, KEEP_EVERY_S, KEEP_MAX_EVERY_S};
 use crate::ctx::{Ctx, Global};
 use crate::keeper::{self, KeepArgs, Keeper};
 use crate::net::{addr, Chain};
@@ -773,109 +774,6 @@ fn fetch(p: &Platform, file: &std::path::Path, set: TcbSet, now: Option<i64>, ou
     out.set("tcb_evaluation_data_number", pcs::tcb_eval(&s.c)?);
     Ok(())
 }
-
-/// Send one collateral item: one transaction, or a buffer's writes and then its post, sent again
-/// until the buffer is gone (each post runs part of the software P-256 verification). A buffer an
-/// earlier run left is resumed: written whole again (a write only overwrites its own bytes) while
-/// its verification has not begun, posted on from where it stands once it has.
-fn send_item(chain: &Chain, payer: &Keypair, it: &attest::Item, out: &Out) -> Res<()> {
-    match &it.tx {
-        attest::Tx::One(ixs) => {
-            out.note(chain.send(it.label, ixs, &[payer])?.line());
-            Ok(())
-        }
-        attest::Tx::Buffered { buffer, writes, post } => {
-            use wa::buffer as bf;
-            let begun = chain.account(buffer)?.is_some_and(|a| a.data.get(bf::LADDER..bf::BODY).is_some_and(|l| l.iter().any(|&b| b != 0)));
-            if !begun {
-                for w in writes {
-                    out.note(chain.send(&format!("{} (buffer write)", it.label), w, &[payer])?.line());
-                }
-            }
-            let mut n = 0;
-            while chain.account(buffer)?.is_some() {
-                n += 1;
-                if n > attest::MAX_BUFFERED_POSTS {
-                    return Err(format!("{}: the buffer {} is still open after {} posts", it.label, b58(buffer), n - 1));
-                }
-                out.note(chain.send(&format!("{} (verify {n})", it.label), post, &[payer])?.line());
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Post what the program lacks of `c` ([`attest::post_plan`] at `refresh_age_s`: 0 for every newer
-/// document, a keeper's [`attest::REFRESH_AGE_S`]); every item is checked here first as the program
-/// will check it. Returns how many items were sent.
-#[allow(clippy::too_many_arguments)]
-fn post_collateral(
-    chain: &Chain,
-    program: &Address,
-    payer: &Keypair,
-    c: &CollateralV3,
-    root: &[u8; 64],
-    now: i64,
-    refresh_age_s: i64,
-    out: &Out,
-) -> Res<usize> {
-    let ca = pcs::pck_ca(c)?;
-    pqtlsn_attest::host::hold(c, &ca, now, root).map_err(|e| format!("collateral refused before posting: {e:?}"))?;
-    // A held account that cannot be read is an error, never taken for one the program lacks.
-    let unread = std::cell::RefCell::new(None);
-    let held = |a: &Address| match chain.account(a) {
-        Ok(acc) => acc.filter(|acc| acc.owner == *program).map(|acc| acc.data),
-        Err(e) => {
-            unread.borrow_mut().get_or_insert(format!("reading the held collateral {}: {e}", b58(a)));
-            None
-        }
-    };
-    let planned = attest::post_plan(program, &payer.address(), c, root, now, refresh_age_s, held).map_err(|e| format!("{e:?}"));
-    if let Some(e) = unread.into_inner() {
-        return Err(e);
-    }
-    let (items, skipped) = planned?;
-    for (label, why) in &skipped {
-        out.line(format!("{label:<34} skipped: {why}"));
-    }
-    // This payer's buffers of documents no longer to be posted (older collateral, a verification
-    // the program refused): closed, their rent back. The plan's own are resumed by `send_item`.
-    let current: Vec<Address> =
-        items.iter().filter_map(|it| if let attest::Tx::Buffered { buffer, .. } = &it.tx { Some(*buffer) } else { None }).collect();
-    let me = payer.address();
-    let filters = json!([
-        {"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&wa::buffer::MAGIC)}},
-        {"memcmp": {"offset": wa::buffer::POSTER, "bytes": b58(&me)}},
-    ]);
-    for (stale, _) in chain.program_accounts(program, filters)?.into_iter().filter(|(b, _)| !current.contains(b)) {
-        out.note(chain.send("collateral buffer close", &[attest::buffer_close(program, &me, &stale)], &[payer])?.line());
-        out.line(format!("{:<34} closed (a buffer no longer posted)", b58(&stale)));
-    }
-    let mut failed = Vec::new();
-    for it in &items {
-        match send_item(chain, payer, it, out) {
-            Ok(()) => out.line(format!("{:<34} posted", it.label)),
-            Err(e) => {
-                out.line(format!("{:<34} failed: {e}", it.label));
-                failed.push(it.label);
-            }
-        }
-    }
-    if !failed.is_empty() {
-        return Err(format!("not posted: {}", failed.join(", ")));
-    }
-    Ok(items.len())
-}
-
-/// The longest interval `keep` takes: a document is posted once the chain's copy is
-/// [`attest::REFRESH_AGE_S`] old, at the first round after, and a registration is refused against
-/// collateral issued more than `pqtlsn_attest::MAX_COLLATERAL_AGE_S` (7 days) before, so rounds
-/// at most the four days between the two apart keep it posted.
-pub const KEEP_MAX_EVERY_S: u64 = (pqtlsn_attest::MAX_COLLATERAL_AGE_S - attest::REFRESH_AGE_S) as u64;
-/// `keep`'s default interval: twice a day. A round that posts nothing costs no transaction (one
-/// fetch from Intel and the held accounts read), so a revocation reaches the chain within half a day.
-pub const KEEP_EVERY_S: u64 = 43_200;
-const _: () = assert!(KEEP_MAX_EVERY_S == 345_600 && KEEP_EVERY_S < KEEP_MAX_EVERY_S);
 
 fn keep_interval(every_s: u64) -> Res<u64> {
     if every_s == 0 || every_s > KEEP_MAX_EVERY_S {

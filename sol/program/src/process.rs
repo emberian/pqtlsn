@@ -74,8 +74,8 @@ pub mod err {
     /// are a `HEAD` request, which no query can be answered from.
     pub const TEMPLATE: u32 = 23;
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a listed
-    /// prover or a prover paid only on a match; a pool request with a shape other than joint,
-    /// allowing the asymmetric engine, or sealed).
+    /// prover or a prover paid only on a match; a pool request allowing the asymmetric engine, or
+    /// sealed).
     pub const MODE: u32 = 24;
     /// A buffer: not one derived for its maker and the request (the response buffer, or for
     /// `Write` and `CreateRequest` the template buffer), not the program's, a write past its end or
@@ -84,8 +84,8 @@ pub mod err {
     /// application-data headers; at `CreateRequest` a template of no length or longer than
     /// `account::request::MAX_TEMPLATE`, or a head already set.
     pub const BUFFER: u32 = 25;
-    /// The request's policy (`account::request::REQUEST_SHAPE`, `CHECK`, `PROVER_PAY`): one this
-    /// program does not know at creation, or at `Commit` a statement whose split, engine, or check
+    /// The request's policy (`account::request::CHECK`, `PROVER_PAY`, `ENGINES`, `ANSWER`): one this
+    /// program does not know at creation, or at `Commit` a statement whose check or release order
     /// the policy does not allow (`pqtlsn_sol_wire::policy::serve`).
     pub const POLICY: u32 = 26;
     /// A `Commit` by a key the request does not allow at its slot (`account::request::may_commit`):
@@ -591,7 +591,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     };
     match policy::request(&policy) {
         Ok(()) => {}
-        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolTail | policy::Rule::PoolAnyEngine | policy::Rule::PoolSealed) => {
+        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolAnyEngine | policy::Rule::PoolSealed) => {
             return Err(e(err::MODE))
         }
         Err(_) => return Err(e(err::POLICY)),
@@ -609,10 +609,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     // them is the one with the window, `rq::may_commit`).
     if c.provers.len() > rq::MAX_PROVERS || c.provers.iter().enumerate().any(|(i, p)| *p == [0; 32] || c.provers[..i].contains(p)) {
         return Err(e(err::NOT_NAMED));
-    }
-    // Several requests are several joint records: a tail is the last record's alone.
-    if n_requests > 1 && policy.shape != policy::Shape::Joint {
-        return Err(e(err::POLICY));
     }
     // A pool prover learns the requests from the template buffer: the requester's, untaken, the
     // list of `n_requests` templates whose digest the request names.
@@ -677,7 +673,6 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     r[rq::BUMP] = bumps.request;
     r[rq::ESCROW_BUMP] = bumps.escrow;
     r[rq::MODE] = c.mode;
-    r[rq::REQUEST_SHAPE] = c.shape;
     wr(&mut r, rq::NONCE, &nonce)?;
     wr(&mut r, rq::REQUESTER, requester.address().as_ref())?;
     // The serving seat ([`rq::SEAT`]) stays zero until `Commit` records one of these.
@@ -787,7 +782,8 @@ fn check_statement<'s>(
     // session by at its hello, so nothing is first refused here. One seat: a deferred statement
     // names no other (`Statement::from_bytes`), and the notary's `DeferredOneSeat` agrees. A rule
     // about the request's policy is `POLICY`; a rule about the session by itself (the engines,
-    // the suite the program opens, the prover holding the connection) is `STATEMENT`.
+    // the suite the program opens, the joint split, the prover holding the connection) is
+    // `STATEMENT`.
     let policy = policy::Request::read(r).ok_or(e(err::POLICY))?;
     let session = Session::of_statement(s, policy.check).ok_or_else(bad)?;
     if let Err(refusal) = policy::serve(&policy, &session) {
@@ -795,11 +791,8 @@ fn check_statement<'s>(
             return Err(e(err::ENGINE));
         }
         let about_the_policy = match refusal {
-            Refusal::Sol(rule) => {
-                matches!(rule, policy::Rule::ShapeMismatch | policy::Rule::CheckNotRun | policy::Rule::AnswerRelease)
-                    || matches!(rule.at(), policy::At::Create)
-            }
-            Refusal::Notary(rule) => matches!(rule, table::Rule::CheckAsksServer),
+            Refusal::Sol(rule) => matches!(rule, policy::Rule::CheckNotRun | policy::Rule::AnswerRelease) || matches!(rule.at(), policy::At::Create),
+            Refusal::Notary(_) => false,
         };
         return Err(if about_the_policy { e(err::POLICY) } else { bad() });
     }
@@ -1367,15 +1360,9 @@ fn record_outcome(r: &mut [u8], results: &mut [u8], outcome: Outcome, responses:
             wr(r, rq::RESULT_CODE, &0u32.to_le_bytes())?;
             wr(r, rq::RESULT_DATE, &date_unix.to_le_bytes())
         }
-        // Under a tail the prover sends the request's last records itself, so it can withhold
-        // them and have the server time out: a 408 is then nobody's answer.
-        Outcome::Unanswered { status: 408, .. } if r[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT => {
-            r[rq::STATE] = rq::NO_ANSWER;
-            wr(r, rq::RESULT_CODE, &(crate::open::no_answer::STATUS | 408).to_le_bytes())
-        }
         // The server's `Date` too (I3): an authenticated "as of then, no such value". Which
         // response, of several.
-        Outcome::Unanswered { code, query, response, date_unix, status: _ } => {
+        Outcome::Unanswered { code, query, response, date_unix } => {
             r[rq::STATE] = rq::UNANSWERED;
             r[rq::RESULT_QUERY] = query;
             r[rq::RESULT_RESPONSE] = response.min(u32::from(u8::MAX)) as u8;

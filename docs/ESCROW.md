@@ -38,10 +38,10 @@ pqtlsn-sol escrow propose https://api.weather.gov/stations/KSEA/observations/202
   releases. NWS serves an observation for about seven days, so the deadline is within a week of it.
 - `pqtlsn probe api.weather.gov` (2026-12-12): X25519MLKEM768 under all three suites, server key spki-sha256
   `2813ef6c0475e42c87418f56d46d4e34d3172c4596a5ecc4f6588353fa0acdbb` (`propose` pins the key the server presents).
-- The response is `application/geo+json` (hence `--content-type`), its body 4.5 to 4.9 KB: with its headers more
-  than the 5 KiB a request declares by default (`request::default_limits`), so the request declares what a probe of
-  the server measured (`escrow ask` probes first: 4 records, 5,738 B on 2026-12-12, so 6 records and 9 KiB) and the
-  page's pool request declares 6 records and 8 KiB.
+- The response is `application/geo+json` (hence `--content-type`), its body 4.5 to 4.9 KB: with its headers 4
+  records and 5,738 B on 2026-12-12, within the 7 records and 8 KiB a request declares by default
+  (`request::default_limits`), which the page's pool request declares; `escrow ask` declares what its probe of the
+  server measured (the records and two more, the bytes and half again: 6 records and 9 KiB).
 - A seat serves the servers it is configured for (`pqtlsn-sol seat create --server`, `local up --server`; the stock
   list is api.kraken.com, api.npmjs.org and crates.io): a seat for this payment adds `api.weather.gov`.
 - Refund by default: the buyer wants the money only if rain was reported, so the buyer proves it; on a dry day there

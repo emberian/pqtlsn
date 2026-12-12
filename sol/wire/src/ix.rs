@@ -267,7 +267,7 @@ pub struct RequestBumps {
 }
 
 /// [`CREATE_REQUEST`] data after the tag: [`RequestBumps`] `(request u8, escrow u8)`, then the
-/// terms, `nonce u64, prover_fee u64, seat_fee u64, deadline_slot u64, mode u8, shape u8,
+/// terms, `nonce u64, prover_fee u64, seat_fee u64, deadline_slot u64, mode u8,
 /// prover_pay u8, check u8, engines u8, n_requests u8, max_response_records u16,
 /// max_response_bytes u32, n_provers u8, provers (32 each), spki_sha256 (32), name_len u8, name,
 /// template (32), url_len u16, url, query` (the query's bytes are the rest:
@@ -275,8 +275,7 @@ pub struct RequestBumps {
 ///
 /// In [`crate::account::request::MODE_SELF`] the prover fee is zero, no prover is listed and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own
 /// prover), and the template stays the requester's; in [`crate::account::request::MODE_POOL`] the
-/// shape is [`crate::account::request::SHAPE_JOINT`] and the template's bytes are in the template
-/// buffer, which the program checks against `template`, `engines` is
+/// template's bytes are in the template buffer, which the program checks against `template`, `engines` is
 /// [`crate::account::request::ENGINES_AUTHENTICATED_ONLY`], and the provers listed are 0 to
 /// [`crate::account::request::MAX_PROVERS`] distinct keys, none zero
 /// ([`crate::account::request::PROVERS`]). The clients write `engines` from
@@ -289,8 +288,6 @@ pub struct CreateRequest<'a> {
     /// After the creating slot, by at most [`crate::account::request::MAX_DEADLINE_SLOTS`].
     pub deadline_slot: u64,
     pub mode: u8,
-    /// The request's policy (`crate::account::request::REQUEST_SHAPE`): how it is sent.
-    pub shape: u8,
     /// [`crate::account::request::PROVER_PAY`]: whether an [`crate::account::request::UNANSWERED`]
     /// outcome pays the prover.
     pub prover_pay: u8,
@@ -323,18 +320,18 @@ pub struct CreateRequest<'a> {
 }
 
 /// Bytes of a [`CreateRequest`] encoding besides its server name, URL and query: the tag, the two
-/// bumps, four `u64`s, the six policy bytes, the request count and the two limits, the provers'
+/// bumps, four `u64`s, the five policy bytes, the request count and the two limits, the provers'
 /// count, the recipient, the key digest, the name's length, the template digest and the URL's `u16`
 /// length. A caller sizing a buffer for the largest terms it accepts adds its maxima of the provers
 /// (32 bytes each), the name, the URL and the query to this.
-pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 2 + 4 * 8 + 6 + 1 + 2 + 4 + 1 + 32 + 32 + 1 + 32 + 2;
+pub const CREATE_REQUEST_FIXED_LEN: usize = 1 + 2 + 4 * 8 + 5 + 1 + 2 + 4 + 1 + 32 + 32 + 1 + 32 + 2;
 
 impl<'a> CreateRequest<'a> {
     /// The policy these terms ask for, on the axes of the table of combinations
     /// ([`crate::policy::Request`]); `None` for a byte no axis has.
     #[must_use]
     pub const fn policy(&self) -> Option<crate::policy::Request> {
-        crate::policy::Request::of(self.mode, self.shape, self.check, self.prover_pay, self.engines, self.answer)
+        crate::policy::Request::of(self.mode, self.check, self.prover_pay, self.engines, self.answer)
     }
 
     /// Whether the recipient fits the answer: a sealed request names one (not zero), a public one
@@ -396,7 +393,7 @@ impl<'a> CreateRequest<'a> {
         for v in [self.nonce, self.prover_fee, self.seat_fee, self.deadline_slot] {
             put(out, &mut at, &v.to_le_bytes())?;
         }
-        put(out, &mut at, &[self.mode, self.shape, self.prover_pay, self.check, self.engines, self.answer, self.n_requests])?;
+        put(out, &mut at, &[self.mode, self.prover_pay, self.check, self.engines, self.answer, self.n_requests])?;
         put(out, &mut at, &self.max_response_records.to_le_bytes())?;
         put(out, &mut at, &self.max_response_bytes.to_le_bytes())?;
         put(out, &mut at, &[u8::try_from(self.provers.len()).ok()?])?;
@@ -430,7 +427,6 @@ impl<'a> CreateRequest<'a> {
             *v = u64::from_le_bytes(take(8)?.try_into().ok()?);
         }
         let mode = take(1)?[0];
-        let shape = take(1)?[0];
         let prover_pay = take(1)?[0];
         let check = take(1)?[0];
         let engines = take(1)?[0];
@@ -455,7 +451,6 @@ impl<'a> CreateRequest<'a> {
             seat_fee,
             deadline_slot,
             mode,
-            shape,
             prover_pay,
             check,
             engines,
@@ -667,7 +662,6 @@ mod tests {
             seat_fee: 3,
             deadline_slot: 5,
             mode: crate::account::request::MODE_POOL,
-            shape: crate::account::request::SHAPE_JOINT,
             prover_pay: crate::account::request::PAY_ON_MATCH,
             check: crate::account::request::CHECK_TAGS | crate::account::request::CHECK_CLOSE,
             engines: crate::account::request::ENGINES_AUTHENTICATED_ONLY,
@@ -690,12 +684,15 @@ mod tests {
         assert_eq!(out[..3], [CREATE_REQUEST, 254, 251]);
         assert_eq!(CreateRequest::parse(&out[1..n]), Some((c, bumps)));
         // Cut inside the url: its length no longer fits.
-        let cut = 1 + 2 + 4 * 8 + 6 + 7 + 1 + 64 + 32 + 32 + 1 + 15 + 32 + 2 + 3;
+        let cut = 1 + 2 + 4 * 8 + 5 + 7 + 1 + 64 + 32 + 32 + 1 + 15 + 32 + 2 + 3;
         assert_eq!(CreateRequest::parse(&out[1..cut]), None);
         assert_eq!(c.encode(bumps, &mut out[..n - 1]), None);
-        assert_eq!(out[1 + 2 + 32 + 6..1 + 2 + 32 + 6 + 7], [22, 70, 0, 0xd0, 0x01, 0x01, 0]);
+        // The five policy bytes after the `u64`s (mode, prover pay, check, engines, answer), then
+        // the request count and the two limits.
+        assert_eq!(out[1 + 2 + 32..1 + 2 + 32 + 5], [c.mode, c.prover_pay, c.check, c.engines, c.answer]);
+        assert_eq!(out[1 + 2 + 32 + 5..1 + 2 + 32 + 5 + 7], [22, 70, 0, 0xd0, 0x01, 0x01, 0]);
         // The provers' count, then the keys in order.
-        let at = 1 + 2 + 32 + 6 + 7;
+        let at = 1 + 2 + 32 + 5 + 7;
         assert_eq!((out[at], out[at + 1], out[at + 33]), (2, 4, 6));
         // A count claiming more keys than the data holds does not parse.
         out[at] = 200;
@@ -714,7 +711,7 @@ mod tests {
             ..c
         };
         let m = sealed.encode(bumps, &mut out).unwrap();
-        assert_eq!((out[1 + 2 + 32 + 5], &out[at + 1..at + 33]), (crate::account::request::ANSWER_SEALED, &[0x5e; 32][..]));
+        assert_eq!((out[1 + 2 + 32 + 4], &out[at + 1..at + 33]), (crate::account::request::ANSWER_SEALED, &[0x5e; 32][..]));
         assert_eq!(CreateRequest::parse(&out[1..m]), Some((sealed, bumps)));
         assert!(sealed.recipient_fits() && open.recipient_fits());
         assert!(!CreateRequest { recipient: [0; 32], ..sealed }.recipient_fits(), "a sealed request names its recipient");
@@ -731,7 +728,6 @@ mod tests {
             seat_fee: 0,
             deadline_slot: 0,
             mode: 1,
-            shape: 0,
             prover_pay: 0,
             check: 0,
             engines: 0,

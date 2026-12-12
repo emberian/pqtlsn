@@ -341,8 +341,6 @@ pub mod request {
     /// Mode B: any prover may commit the request ([`N_PROVERS`] zero), or only the provers it
     /// lists, the first at once and the others once its window has passed ([`may_commit`]).
     /// Its template is public, in its template buffer ([`request_template`]).
-    /// The request's shape is [`SHAPE_JOINT`]: a pool prover is a stranger, and a tail would let
-    /// it choose the body of the question.
     pub const MODE_POOL: u8 = 0;
     /// Mode A: the requester is its own prover: only the requester commits.
     pub const MODE_SELF: u8 = 1;
@@ -531,7 +529,13 @@ pub mod request {
     pub const STATE: usize = 8; // u8
     pub const BUMP: usize = 9; // u8
     pub const ESCROW_BUMP: usize = 10; // u8
-    /// [`MODE_POOL`] or [`MODE_SELF`].
+    /// [`MODE_POOL`] or [`MODE_SELF`]: with [`CHECK`], [`PROVER_PAY`], [`ENGINES`] and [`ANSWER`]
+    /// the request's POLICY, fixed at creation and returned by [`super::answer`]. Which policies
+    /// exist, and which sessions serve each, is one table ([`crate::policy`]: `request` at
+    /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
+    /// statement's context names the request account ([`crate::context`]), so it is bound to this
+    /// policy too. Every request is sent jointly: one record per request, made inside the
+    /// computation ([`crate::policy::Rule::ChainSplit`]).
     pub const MODE: usize = 11; // u8
     pub const ENGINE: usize = 12; // u8
     /// 1 once the escrow was paid out for the outcome in [`STATE`].
@@ -626,13 +630,7 @@ pub mod request {
     /// [`MAX_TEMPLATE`] in [`MODE_POOL`]; 0 in [`MODE_SELF`], which stores none.
     pub const TEMPLATE_LEN: usize = 536; // u16
     pub const URL_LEN: usize = 538; // u16
-    /// The request's POLICY, fixed at creation and returned by [`super::answer`]: how the request
-    /// is sent ([`REQUEST_SHAPE`]), with [`MODE`], [`CHECK`], [`PROVER_PAY`] and [`ENGINES`]. Which policies
-    /// exist, and which sessions serve each, is one table ([`crate::policy`]: `request` at
-    /// `CreateRequest`, `serve` at the seat's hello and at `Commit`), not a rule kept here. The
-    /// statement's context names the request account ([`crate::context`]), so it is bound to this
-    /// policy too.
-    pub const REQUEST_SHAPE: usize = 540; // u8
+    // Byte 540 is zero.
     /// Query 0's result (queries 1.. are in the rows at [`RESULTS`]): its JSON type, or 0 for a
     /// byte range, its length and its bytes; set when it matched, in [`FULFILLED`] and
     /// [`UNANSWERED`] alike.
@@ -735,8 +733,8 @@ pub mod request {
     /// ([`pqtlsn_wire::records::over_limit`]). 1 to [`LARGEST_RECORDS`]; 0 in `CreateRequest` is
     /// stored as [`LARGEST_RECORDS`].
     pub const MAX_RESPONSE_RECORDS: usize = 1092; // u16
-    /// How many requests the session sends, each one request record, 1 to [`MAX_REQUESTS`]
-    /// ([`SHAPE_JOINT`] only when more than one): the server answers each with one response, and
+    /// How many requests the session sends, each one request record, 1 to [`MAX_REQUESTS`]: the
+    /// server answers each with one response, and
     /// the program reads each into its own entry ([`super::response`]).
     pub const N_REQUESTS: usize = 1094; // u8
     /// 1 when `Commit` took records that cross a limit ([`pqtlsn_wire::records::Over::Crossed`]):
@@ -1017,13 +1015,6 @@ pub mod request {
             None => None,
         }
     }
-
-    /// [`REQUEST_SHAPE`]: one request record made inside the computation (statement `split` 0).
-    pub const SHAPE_JOINT: u8 = 0;
-    // 1 retired (the proved tail).
-    /// A prover-held tail: after the `KeyUpdate`, a private body the prover seals alone, attested
-    /// only by its length (`split` 5 or 6: [`pqtlsn_wire::table::Split::ProverTail`] and its ask).
-    pub const SHAPE_PROVER_TAIL: u8 = 2;
 
     /// The head of a buffer (a response buffer or a template buffer): zero while its maker writes
     /// it, the request it belongs to once `Commit` (or for a template buffer, `CreateRequest`) took
@@ -1317,8 +1308,6 @@ pub struct Answer<'a> {
     pub engine: u8,
     /// Who created (and paid for) the request.
     pub requester: [u8; 32],
-    /// The request's policy: how it was sent ([`request::REQUEST_SHAPE`]).
-    pub shape: u8,
     /// [`request::PROVER_PAY`]: whether the requester would have paid the prover for an
     /// unmatched answer ([`request::PAY_ON_ANSWER`]) or only for this, a matched one
     /// ([`request::PAY_ON_MATCH`]).
@@ -1357,7 +1346,7 @@ pub struct Answer<'a> {
 ///
 /// *It decides nothing for the consumer*, which checks for itself: that the account is the
 /// program's; the seat and the engine it trusts; the server and template it expects; the policy
-/// it accepts (the shape, the check); how old an answer may be
+/// it accepts (the mode, the check); how old an answer may be
 /// (`slot`, `date_unix`). What each policy means for whoever relies on the answer is
 /// [`crate::policy::TRUST`].
 ///
@@ -1379,7 +1368,6 @@ pub fn answer(data: &[u8]) -> Option<Answer<'_>> {
         seat: arr(data, SEAT)?,
         engine: *data.get(ENGINE)?,
         requester: arr(data, REQUESTER)?,
-        shape: *data.get(REQUEST_SHAPE)?,
         prover_pay: prover_pay(data)?,
         check: check(data)?,
         query: data.get(QUERY..)?,
@@ -1808,7 +1796,7 @@ mod tests {
         // Which check bytes exist is the table's (`crate::policy::request`).
         use crate::policy::{request, Request};
         for (c, verdict) in [(0, Some(Ok(()))), (1, Some(Ok(()))), (3, Some(Ok(()))), (2, None), (4, None)] {
-            assert_eq!(Request::of(MODE_SELF, SHAPE_JOINT, c, PAY_ON_ANSWER, ENGINES_ANY, ANSWER_PUBLIC).map(|r| request(&r)), verdict, "check {c}");
+            assert_eq!(Request::of(MODE_SELF, c, PAY_ON_ANSWER, ENGINES_ANY, ANSWER_PUBLIC).map(|r| request(&r)), verdict, "check {c}");
         }
         // A new state, after every state a reader knew.
         const { assert!(FAULTED > EXPIRED) };

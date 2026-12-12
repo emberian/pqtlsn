@@ -90,10 +90,6 @@ pub fn reading<'a, H: Keccak>(
     if usize::from(r[rq::N_QUERIES]) <= qi || terms.query.len() != rq::QUERY_SIZE || r.get(at..at + rq::QUERY_SIZE) != Some(terms.query) {
         return Err(5);
     }
-    // R8: a joint request.
-    if r[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT {
-        return Err(8);
-    }
     // R9: the value and its date.
     let res = account::result(r, qi).ok_or(9)?;
     let date = crate::u64_at(r, rq::RESULT_DATE).ok_or(9)?;
@@ -119,8 +115,8 @@ pub fn reading<'a, H: Keccak>(
 }
 
 /// Whether `request` asks `terms`' question: the checks of [`reading`] a request passes before it
-/// concludes (R1, R3, R4, R5, R8: the base program's joint request of the topic's server, template
-/// and query), in [`reading`]'s order; on refusal, the number of the check that failed. What a
+/// concludes (R1, R3, R4, R5: the base program's request of the topic's server, template and
+/// query), in [`reading`]'s order; on refusal, the number of the check that failed. What a
 /// keeper counts another's request in flight by (it is not a reading yet: R2, R9 and R10 wait for
 /// its conclusion). `reading` keeps its own copy of these checks, so the programs that run it are
 /// not changed by this one; a test holds the two to the same answers.
@@ -141,9 +137,6 @@ pub fn asks<H: Keccak>(h: &H, base_program: &[u8; 32], terms: &Terms<'_>, reques
     let at = rq::QUERY + qi * rq::QUERY_STRIDE;
     if usize::from(r[rq::N_QUERIES]) <= qi || terms.query.len() != rq::QUERY_SIZE || r.get(at..at + rq::QUERY_SIZE) != Some(terms.query) {
         return Err(5);
-    }
-    if r[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT {
-        return Err(8);
     }
     Ok(())
 }
@@ -215,13 +208,12 @@ pub(crate) mod tests {
             f(&mut r);
             r
         };
-        let cases: [(u8, std::vec::Vec<u8>); 7] = [
+        let cases: [(u8, std::vec::Vec<u8>); 6] = [
             (1, mutate(&|r| r[7] = b'Z').to_vec()),
             (2, mutate(&|r| r[rq::STATE] = rq::UNANSWERED).to_vec()),
             (3, mutate(&|r| r[rq::SERVER_ID] ^= 1).to_vec()),
             (4, mutate(&|r| r[rq::TEMPLATE] ^= 1).to_vec()),
             (5, mutate(&|r| r[rq::QUERY + 3] ^= 1).to_vec()),
-            (8, mutate(&|r| r[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL).to_vec()),
             (9, mutate(&|r| r[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0)).to_vec()),
         ];
         for (want, r) in cases {
@@ -229,7 +221,7 @@ pub(crate) mod tests {
             // `asks` refuses exactly the static checks, with the same number; the rest it passes.
             let q = query();
             let asked = asks(&H, &BASE, &terms(&q), View { address: &[1; 32], owner: &BASE, data: &r });
-            assert_eq!(asked, if [1, 3, 4, 5, 8].contains(&want) { Err(want) } else { Ok(()) }, "check {want}");
+            assert_eq!(asked, if [1, 3, 4, 5].contains(&want) { Err(want) } else { Ok(()) }, "check {want}");
         }
         // R5: a query index the request does not have.
         let r = mutate(&|r| r[rq::N_QUERIES] = 0);

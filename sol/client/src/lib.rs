@@ -13,6 +13,7 @@ pub mod attested_seat;
 pub mod canned;
 pub mod cli;
 pub mod closure;
+pub mod collateral;
 pub mod consumer;
 pub mod ctx;
 pub mod endorsement;

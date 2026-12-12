@@ -12,7 +12,11 @@ prover on another machine, which the tab dials over WebTransport (or `wss://`), 
 Pages at **<https://emberian.github.io/pqtlsn/sol/>** (a plain index at
 <https://emberian.github.io/pqtlsn/>); nothing on the path is operated by the project.
 `.github/workflows/pages.yml` builds the site from a commit and deploys it; it runs only when
-started by hand, and deploys only while the repository variable `PAGES_PUBLISH` is `yes`.
+started by hand, and deploys only while the repository variable `PAGES_PUBLISH` is `yes`. A run
+is started on `main` (the `github-pages` environment allows no other branch) and builds `main`'s
+head, or the commit its input `ref` names (`gh workflow run pages.yml --ref main -f ref=<sha>`),
+which it refuses unless that commit is an ancestor of `main` (`git merge-base --is-ancestor`): only
+commits in `main`'s history are ever published, and the page's manifest names the one that was.
 
 The published page is a demo on Solana devnet: it opens on devnet's program id and token
 (`seat/web/chain.js`, `CLUSTERS`, the ids of `sol/DEVNET.md`), which change when the devnet

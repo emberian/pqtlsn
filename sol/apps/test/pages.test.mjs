@@ -63,8 +63,10 @@ async function injectWallet(page, key, name) {
 }
 
 /** A page whose devnet RPC is replayed from `tape` (or live, and recorded when APPS_RECORD). Reads
- *  are counted per method. `edit(method, params, result)` may change a replayed answer. */
-async function open(browser, path, tape, { edit = null, missing = null, live = RECORD || WRITE } = {}) {
+ *  are counted per method. `edit(method, params, result)` may change a replayed answer;
+ *  `throttle(method, params, n)` (n: the call's number) may answer instead, `{ status, body }` (an
+ *  endpoint that limits or refuses), or null to let the call through. */
+async function open(browser, path, tape, { edit = null, missing = null, throttle = null, live = RECORD || WRITE } = {}) {
   await up();
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
@@ -73,12 +75,15 @@ async function open(browser, path, tape, { edit = null, missing = null, live = R
   page.on("console", (m) => { if (m.type() === "error" && !/status of 429/.test(m.text())) errors.push(m.text()); });
   const tapePath = tape && join(here, `${tape}.json`);
   const recorded = {}, calls = {};
+  let served = 0;
   const replay = !live && tapePath ? readTape(tapePath).tape : {};
   await page.route(`${RPC}/**`, async (r) => r.fallback());
   await page.route(RPC, async (r) => {
     const body = JSON.parse(r.request().postData());
     const k = `${body.method}${JSON.stringify(body.params)}`;
     calls[body.method] = (calls[body.method] || 0) + 1;
+    const t = throttle?.(body.method, body.params, ++served);
+    if (t) return r.fulfill({ status: t.status, contentType: "application/json", body: JSON.stringify(t.body ?? {}) });
     if (live) {
       const res = await r.fetch();
       const j = await res.json().catch(() => null);
@@ -990,7 +995,12 @@ test("watchtower: an attestation the Rust program wrote is shown per entry: the 
   // The fixture attestation (its first entry counted by a listed and an attested seat, then flagged
   // yanked; both swept by an OSV batch reading listing an advisory for the second) under the devnet
   // lockfile program; the artifact of its first entry under the sentry program it names.
-  const accounts = new Map([[DEV.mint, mintAccount()], [X.attestation, { owner: DEV.lockfile, data: M.unhex(X.account) }], [X.flag_address, { owner: DEV.lockfile, data: M.unhex(X.flag_account) }],
+  // The flag at the address the page derives for it under the devnet lockfile program (["flag",
+  // attestation, its created slot, index, kind]; the fixture's own address is under the Rust
+  // generator's program id): the page reads flags there, never by listing.
+  const fl = M.lf.decodeFlag({ owner: DEV.lockfile, data: M.unhex(X.flag_account) }, DEV.lockfile, M.S);
+  const flagAt = M.b58encode(await new M.lf.AttIx({ program: DEV.lockfile, mint: DEV.mint, pda: M.pda }).flagAddress(X.attestation, fl.attestationSlot, fl.index, M.S.lockfile.consts[fl.kind]));
+  const accounts = new Map([[DEV.mint, mintAccount()], [X.attestation, { owner: DEV.lockfile, data: M.unhex(X.account) }], [flagAt, { owner: DEV.lockfile, data: M.unhex(X.flag_account) }],
     [X.artifact, { owner: X.sentry_program, data: M.unhex(X.artifact_account) }]]);
   const chain = fakeDevnet(M, accounts);
   const listed = [];
@@ -1015,7 +1025,67 @@ test("watchtower: an attestation the Rust program wrote is shown per entry: the 
     assert.match(time, /listed: \(no flag recorded yet\) \(2026-12-10/);
     assert.match(time, /the sentry holds no reading of this version/);
     assert.match(time, new RegExp(`0 of ${X.terms.quorum} seats so far`));
-    assert.deepEqual([...new Set(listed)], [DEV.lockfile], "the only listings are the lockfile program's (attestations and flags), never the sentry's");
+    assert.deepEqual(listed, [], "an attestation's link opens without a listing: its flags are read at their derived addresses, the sentry's artifacts at theirs");
     assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("behind an endpoint that limits (HTTP 429 every third call) and refuses listings (HTTP 403): the watchtower opens an attestation by its link, flags included, and says it cannot search a program; the payments page and the seat tab load", { skip: NO_PW || ((RECORD || WRITE) && "replay only"), timeout: 300000 }, async () => {
+  const { chromium } = await import(PW);
+  const M = await siteModules();
+  const X = JSON.parse(readFileSync(join(here, "fixtures.json"), "utf8")).lockfile;
+  const fl = M.lf.decodeFlag({ owner: DEV.lockfile, data: M.unhex(X.flag_account) }, DEV.lockfile, M.S);
+  const flagAt = M.b58encode(await new M.lf.AttIx({ program: DEV.lockfile, mint: DEV.mint, pda: M.pda }).flagAddress(X.attestation, fl.attestationSlot, fl.index, M.S.lockfile.consts[fl.kind]));
+  const B = freshKeypair(), A = addrOf(41), seats = [addrOf(51), addrOf(52), addrOf(53)], pay = addrOf(61);
+  const url = "https://api.kraken.com/0/public/Time";
+  const accounts = new Map([[DEV.mint, mintAccount()], [X.attestation, { owner: DEV.lockfile, data: M.unhex(X.account) }], [flagAt, { owner: DEV.lockfile, data: M.unhex(X.flag_account) }],
+    [X.artifact, { owner: X.sentry_program, data: M.unhex(X.artifact_account) }], [seats[0], seatAccount(M, A)], [seats[1], seatAccount(M, B.address)], [seats[2], seatAccount(M, addrOf(42))]]);
+  accounts.set(pay, paymentAccount(M, { payer: A, payee: B.address, seat: seats[0], neutral: seats.slice(2), url, query: M.es.encodeQuery(M.L, { pointer: "/a/b" }) }));
+  const chain = fakeDevnet(M, accounts);
+  // Mainnet's public endpoint to a web page, and api.devnet.solana.com under load.
+  const seen = { listings: 0, limited: 0 };
+  const throttle = (method, _params, n) => {
+    if (method === "getProgramAccounts") { seen.listings++; return { status: 403, body: { jsonrpc: "2.0", id: 1, error: { code: 403, message: "Access forbidden" } } }; }
+    if (n % 3 === 0) { seen.limited++; return { status: 429, body: {} }; }
+    return null;
+  };
+  const browser = await chromium.launch();
+  try {
+    const { page, errors } = await open(browser, "", null, { live: false, missing: chain.answer, throttle });
+    // Every status line the page shows, kept as it changes.
+    await page.addInitScript(() => {
+      window.__statuses = [];
+      document.addEventListener("DOMContentLoaded", () => {
+        for (const id of ["status", "chain-status"]) {
+          const el = document.getElementById(id);
+          if (el) new MutationObserver(() => window.__statuses.push(el.textContent)).observe(el, { childList: true, characterData: true, subtree: true });
+        }
+      });
+    });
+    await page.goto(`${base}/sol/watchtower/#attestation=${X.attestation}`);
+    await page.locator(`#att-${X.attestation}`).waitFor({ timeout: 120000 }).catch(async (e) => { throw new Error(`${e.message}: ${await text(page, "#status")} ${errors.join(" | ")}`); });
+    const t = await text(page, `#att-${X.attestation}`);
+    assert.match(t, /YANKED: its author withdrew/, "the flag, read at its derived address");
+    assert.match(t, /OSV: 2 of 2 entries read/);
+    assert.equal(seen.listings, 0, "an attestation's link needs no listing");
+    assert.ok(seen.limited > 0, "the endpoint limited the page");
+    assert.ok((await page.evaluate(() => window.__statuses)).some((x) => /rate-limiting this page \(HTTP 429\): retrying in/.test(x)), "and the page said it was retrying");
+    // A program's attestations need the one listing this page makes: refused, and said so.
+    await page.evaluate((s) => { location.hash = `program=${s}`; }, X.subject);
+    await page.locator("#view", { hasText: "cannot be found through it" }).waitFor({ timeout: 60000 });
+    assert.match(await text(page, "#view"), /An attestation's own link \(#attestation=<its address>/);
+    assert.equal(seen.listings, 1);
+
+    // The payments page reads a payment by its address (derived from its payer, payee and id): no listing.
+    await page.goto(`${base}/sol/escrow/#${new URLSearchParams({ payment: pay, url })}`);
+    await page.locator("#view h2", { hasText: `Payment ${pay.slice(0, 4)}` }).waitFor({ timeout: 120000 });
+    assert.match(await text(page, "#view"), /released if\s+value ≥ target/);
+
+    // The seat tab: its genesis check and balance reads go through the limiting endpoint.
+    await page.goto(`${base}/sol/?chain=1&signer=throwaway&cluster=devnet`);
+    await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
+    await page.locator("#chain-cluster", { hasText: "genesis hash EtWTRABZ" }).waitFor({ timeout: 60000 });
+    assert.equal(seen.listings, 1, "no page but the watchtower's program search lists anything");
+    assert.deepEqual(errors.filter((e) => !/status of (403|429)/.test(e)), []);
   } finally { await browser.close(); }
 });

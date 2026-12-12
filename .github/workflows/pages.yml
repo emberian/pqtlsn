@@ -9,9 +9,18 @@ name: pages
 #   "GitHub Actions" (Settings > Pages).
 # Without both, a run builds the site and prints its SHA256SUMS, nothing more. docs/PAGE.md says
 # how anyone checks that the published site is this repository's.
+#
+# The input `ref` names the commit to build (default: the commit the run was started on, which the
+# github-pages environment requires to be main). A ref that is not an ancestor of main is refused,
+# so only commits in main's history are ever published: `gh workflow run pages.yml --ref main -f ref=<sha>`.
 
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "The commit to build and publish (default: main's head). It must be in main's history."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -32,6 +41,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          # The whole history, for the ancestry check below.
+          fetch-depth: 0
+      - name: the commit to build is in main's history
+        if: inputs.ref != ''
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          sha=$(git rev-parse --verify --end-of-options "$REF^{commit}") || { echo "::error::$REF names no commit"; exit 1; }
+          git merge-base --is-ancestor "$sha" origin/main || { echo "::error::$REF ($sha) is not an ancestor of main: not published"; exit 1; }
+          git checkout --quiet --detach "$sha"
+          echo "building $sha" >> "$GITHUB_STEP_SUMMARY"
       - name: toolchain
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
       - name: build the page

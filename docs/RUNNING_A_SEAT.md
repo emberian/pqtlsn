@@ -59,9 +59,9 @@ min_fee = 300000000                           # DREGG base units: the least seat
 min_fee_checked = 430000000                   # under the response check, the greater of this and min_fee
 min_fee_per_kb = 50000000                     # added for each started kilobyte of the request's template
 # min_fee_per_request, min_fee_per_response_record, min_fee_per_response_kb: added for each request of a list after
-# the first, each record (checked) and started KiB its response limits allow beyond 3 records and 22 KiB (5 KiB and
-# the record that crosses them); min_fee_per_opened_record, min_fee_per_query_kb: each record opened, each further
-# query's KiB (the seat may have to open the whole response itself: an unopened release pays it nothing)
+# the first, each record (checked) and started KiB its response limits allow beyond 7 records and 25 KiB (8 KiB and
+# the record that crosses them); the KiB term carries opening it on-chain (the seat may have to open the whole
+# response itself: an unopened release pays it nothing)
 # open_lamports = 1000000                     # the most SOL it spends opening one released request (default 0.001)
 
 [devnet.seats.mine.serve]
@@ -122,11 +122,11 @@ The seat refuses, at the prover's hello and before any work, every request that 
 - a seat fee of at least `min_fee` (DREGG base units), under the response check at least the greater of it and
   `min_fee_checked`, plus `min_fee_per_kb` for each started kilobyte of the template
   (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`), plus the list's and the response limits' terms
-  (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`, `min_fee_per_opened_record`,
-  `min_fee_per_query_kb`; a client declares the limits its probe of the server saw, or 3 records and 5 KiB a request,
-  which the session floor covers with the record that crosses them). Left out, they are the stock floors, 67, 92 and
-  4.2 DREGG: the owner's, set above what a session, a checked session (with the two server `KeyUpdate`s the check
-  follows at most) and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (42, 67 and 4.1
+  (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`; a client declares the limits
+  its probe of the server saw, or 7 records and 8 KiB a request, which the session floor covers with the record that
+  crosses them). Left out, they are the stock floors, 67, 103 and 4.2 DREGG: the owner's, set above what a session,
+  a checked session (with the records of the default limit and the two server `KeyUpdate`s the check follows at
+  most) and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (30, 66 and 4.1
   at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a $500,000 cap, a 50% margin),
   and what a client offers a seat it knows no floors of; 0 in all three serves any fee. The fee is the requester's
   offer, fixed in the request; set the minimums to what a session costs you (CPU, memory, the release's transaction
@@ -211,14 +211,15 @@ inside their hello deadline; the whole hello must finish within `deadlines_s.hel
 accept, however slowly the bytes arrive. Admitted sessions are capped by `max_sessions` and by
 `memory_budget_mb`: each session is booked before it starts for what a seat was measured to hold for its shape
 (`pqtlsn_mpc::daemon::session_memory`: its engine, count and length of requests and, under the response check,
-the records its response limit lets the check read, of which the authenticated engine holds one segment of 16 at a
-time), with 10% over the measurement and 128 MiB for what a prover can make the link hold ahead of the protocol
+the records its response limit lets the check read, of which either engine holds one segment of 16 at a time),
+with 10% over the measurement and 128 MiB for what a prover can make the link hold ahead of the protocol
 (`pqtlsn_mpc::net::LINK_HOLD`: a 64 MiB backlog and one frame of up to 64 MiB). An authenticated session for a short
-request is booked 1,052 MiB, 1,343 MiB with the response check and a response limit of 3 records, 14 MiB more for
-each record up to 19 and half a MiB for each past that: 1,689 MiB at the largest limit (256 records). An asymmetric
-one is booked 532 and 652 MiB, and 15 MiB more for every record (that engine holds all of them to its closing
-proof), so a stock seat's 4,096 MiB refuses an asymmetric checked session past about 225 records, naming the
-limit. Each
+request is booked 1,049 MiB, 1,400 MiB with the response check and the default response limit (7 records and 8
+KiB), 14 MiB more for each record up to 19 and half a MiB for each past that: 1,689 MiB at the largest limit (256
+records). A stock seat's 4,096 MiB holds two checked sessions of the default limit at once (three of the 3-record
+limit it had before), a 5,632 MiB pool four. An asymmetric one is booked 584 and 931 MiB, 13 MiB more for each
+record up to 19 and 3.3 MiB for each past that (the check's material is spent a segment at a time; what its closing
+proof keeps of each record is the rest): 1,862 MiB at the largest limit, which a stock seat admits. Each
 phase runs under `deadlines_s.phase` plus a second for every `phase_rate` bytes it moves (bytes per second,
 default 250000, 2 Mbit/s): a large phase over a slow path (a browser seat's 37 MB authenticated preprocessing)
 is not cut while its bytes keep moving at that rate, and a stalled peer ends its session once the floor and
@@ -346,7 +347,7 @@ profile's `priority_fee`) is within the seat entry's `open_lamports` (default 1,
 largest request the program admits, 28 `Open`s at eight queries, at 10,000 micro-lamports a unit; 0 never opens).
 A request over that budget is logged (`open_over_budget`) and left. It opens without first computing the outcome
 (the program decides it); an outcome that pays the seat nothing costs it at most that budget, and the floor's
-opening terms price what a request's limits let it cost. Anyone may settle, and nobody is paid to, so `seat run`
+KiB term prices opening what a request's limits let it commit. Anyone may settle, and nobody is paid to, so `seat run`
 settles what it is owed itself, once the request concluded. To retire a seat: stop accepting
 sessions and `pqtlsn-sol seat close mine`, at any time (`seat expire mine` first ends its key before its expiry slot); requests it serves are never released after that and
 expire, and the ones it released before still settle to the owner.

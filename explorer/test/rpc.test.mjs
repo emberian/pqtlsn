@@ -61,14 +61,14 @@ test("on a public endpoint the eleventh getTransaction in a window waits for its
 });
 
 test("HTTP 429: the endpoint's Retry-After, else a doubling wait jittered between half and all of it; the page says it is rate-limited and retrying", async () => {
-  const { rpc, asked, waits } = fake("https://rpc.example.org/", (m, n) => (n === 1 ? json(429, {}, { "retry-after": "1" }) : n === 2 ? json(429, {}) : result(42)), { random: () => 0 });
+  const { rpc, asked, waits } = fake("https://rpc.example.org/", (m, n) => (n === 1 ? json(429, {}, { "retry-after": "1" }) : n === 2 ? json(429, {}) : result(42)), { random: () => 0, gapMs: 10 });
   const t0 = Date.now();
   assert.equal(await rpc.call("getSlot", [], { maxAgeSlots: 0 }), 42);
   const at = asked.map(([, t]) => t - t0);
   assert.ok(at[1] >= 1000, `Retry-After: 1 s honoured (${at[1]} ms)`);
   assert.ok(at[2] - at[1] >= 1000 && at[2] - at[1] < 1400, `then the doubled 2 s wait, halved at random 0 (${at[2] - at[1]} ms)`);
   assert.equal(waits.filter((w) => /rate-limiting this page \(HTTP 429\): retrying in/.test(w)).length, 2, waits.join(" | "));
-  assert.ok(rpc.gapMs > 0, "and every later call is spaced further apart");
+  assert.ok(rpc.gapMs > 10, `and every later call is spaced further apart (${rpc.gapMs} ms)`);
   for (const r of [0, 0.5, 0.999]) { const j = jittered(1000, () => r); assert.ok(j >= 500 && j <= 1000, `${j}`); }
 });
 

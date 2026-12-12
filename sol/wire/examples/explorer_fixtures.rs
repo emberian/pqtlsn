@@ -147,7 +147,6 @@ fn main() {
         seat_fee: 1_000_000,
         deadline_slot: 7777,
         mode: rq::MODE_POOL,
-        shape: rq::SHAPE_JOINT,
         prover_pay: rq::PAY_ON_MATCH,
         check: 0,
         engines: rq::ENGINES_AUTHENTICATED_ONLY,

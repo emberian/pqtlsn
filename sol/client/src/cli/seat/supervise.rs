@@ -21,6 +21,14 @@
 //! endpoints before this boot began). `CloseSeat` is the owner's, so the closer reads the host's
 //! input as the identities do: with the owner's address only, it names the command for the operator.
 //!
+//! The same thread of each deployment keeps the platform's Intel collateral posted to the
+//! deployment's program, paid by the host's fee payer ([`crate::collateral::Upkeep`]): it learns
+//! the platform from the first quote an identity prints, fetches Intel's collateral every 12 hours,
+//! posts a document once the chain's copy is three days old (or at once when Intel's says something
+//! new), and retries a failed fetch or post after a minute, doubling to an hour. A registration is
+//! refused against collateral more than seven days old, so without this a TD seat nobody tends
+//! stops registering a week after the last post anyone made, and lapses two days later.
+//!
 //! One process per identity, not N identities in one process: each identity's daemon, key, journal,
 //! chain view and registration loop are then exactly the single seat's, and one identity's crash,
 //! memory exhaustion or end of key is its own (the kernel ends a process, frees its memory and drops
@@ -166,10 +174,28 @@ fn tag(line: &str, id: &Identity, generation: u32) -> String {
 }
 
 /// What an identity's process tells the loop: the seat account it registered (its `seat` log
-/// line), or how it ended.
+/// line), a quote it printed (its `quote` line, which names the platform), or how it ended.
 enum Event {
     Seat(usize, u32, [u8; 32]),
+    Quote(usize, Vec<u8>),
     Ended(usize, u32, Ended),
+}
+
+/// What the loop hands a deployment's upkeep thread ([`upkeep`]): a seat retired, or a quote of
+/// the platform.
+enum Upkept {
+    Retired([u8; 32]),
+    Quote(Vec<u8>),
+}
+
+/// The full quote a line an identity printed carries, if it is a `quote` or `registered` line with
+/// one (`attested_seat::Registrar`).
+fn quote_of(line: &str) -> Option<Vec<u8>> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if !matches!(v["ev"].as_str(), Some("quote" | "registered")) {
+        return None;
+    }
+    pqtlsn_crypto::parse_hex(v["quote"].as_str()?)
 }
 
 /// The seat account a line an identity printed names, if it is the identity's `seat` line
@@ -239,10 +265,12 @@ struct Place {
     seat: Option<[u8; 32]>,
 }
 
-/// The closer of `image`'s deployment `d` ([`attested_seat::Closer`]), for the life of the
-/// supervisor: the seats an earlier boot left (by this boot's start, `booted`), then each seat
-/// `retired` hands it, each looked at again every [`attested_seat::CLOSE_EVERY`] until it is closed.
-fn closer(g: Global, image: Image, d: usize, booted: i64, retired: mpsc::Receiver<[u8; 32]>, console: Console) {
+/// The upkeep of `image`'s deployment `d`, for the life of the supervisor. Its closer
+/// ([`attested_seat::Closer`]): the seats an earlier boot left (by this boot's start, `booted`),
+/// then each seat retired, each looked at again every [`attested_seat::CLOSE_EVERY`] until it is
+/// closed. Its collateral ([`crate::collateral::Upkeep`]): a round whenever one is due, once a
+/// quote has named the platform.
+fn upkeep(g: Global, image: Image, d: usize, booted: i64, rx: mpsc::Receiver<Upkept>, console: Console) {
     let dep = &image.deployments[d];
     let id = Identity { profile: dep.profile.clone(), index: 0 };
     let (c2, id2) = (console.clone(), id.clone());
@@ -252,6 +280,10 @@ fn closer(g: Global, image: Image, d: usize, booted: i64, retired: mpsc::Receive
         Err(e) => return console.say("closer_unstarted", vec![("deployment", dep.profile.clone().into()), ("error", e.into())]),
     };
     let names: Vec<String> = image.deployments.iter().map(|d| d.profile.clone()).collect();
+    let mut collateral = plan.0.upkeep();
+    if collateral.is_none() {
+        crate::seat_host::say(&log, "collateral_upkeep", &[("action", "none: a test platform's collateral is its harness's to post".into())]);
+    }
     let Some(c) = attested_seat::Closer::start(&plan.0, &plan.1.profile, &id, &names, dep.identities, log.clone()) else { return };
     let mut pending = loop {
         match c.earlier(booted) {
@@ -265,7 +297,24 @@ fn closer(g: Global, image: Image, d: usize, booted: i64, retired: mpsc::Receive
     if !pending.is_empty() {
         crate::seat_host::say(&log, "earlier_boot_seats", &[("seats", pending.iter().map(crate::out::b58).collect::<Vec<_>>().join(","))]);
     }
+    // Each message: a seat to close, or the platform to keep the collateral of.
+    fn take(m: Upkept, pending: &mut Vec<[u8; 32]>, collateral: &mut Option<crate::collateral::Upkeep>, log: &crate::seat_host::Log) {
+        match m {
+            Upkept::Retired(seat) => pending.push(seat),
+            Upkept::Quote(q) => {
+                if let Some((fmspc, ca)) = collateral.as_mut().and_then(|u| u.learn(&q)) {
+                    crate::seat_host::say(log, "collateral_platform", &[("fmspc", pqtlsn_crypto::hex(&fmspc)), ("ca", ca.name().into())]);
+                }
+            }
+        }
+    }
     loop {
+        if let Some(u) = collateral.as_mut() {
+            let now = c.chain().clock().map_or_else(|_| crate::pcs::unix_now(), |(_, unix)| unix);
+            if u.due(now) {
+                u.round(c.chain(), c.payer(), now, &log);
+            }
+        }
         pending.retain(|seat| match c.close(seat) {
             Ok(attested_seat::Closing::Wait(why)) => {
                 crate::seat_host::say(&log, "seat_close_waits", &[("seat", crate::out::b58(seat)), ("why", why)]);
@@ -281,12 +330,19 @@ fn closer(g: Global, image: Image, d: usize, booted: i64, retired: mpsc::Receive
                 true
             }
         });
-        match retired.recv_timeout(attested_seat::CLOSE_EVERY) {
-            Ok(seat) => pending.push(seat),
+        // Wake for the next collateral round when it comes before the next look at the seats.
+        let wait = collateral.as_ref().filter(|u| u.platform().is_some()).map_or(attested_seat::CLOSE_EVERY, |u| {
+            let now = crate::pcs::unix_now();
+            Duration::from_secs(u64::try_from(u.next().saturating_sub(now)).unwrap_or(0)).clamp(Duration::from_secs(1), attested_seat::CLOSE_EVERY)
+        });
+        match rx.recv_timeout(wait) {
+            Ok(m) => take(m, &mut pending, &mut collateral, &log),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        pending.extend(retired.try_iter());
+        while let Ok(m) = rx.try_recv() {
+            take(m, &mut pending, &mut collateral, &log);
+        }
     }
 }
 
@@ -315,12 +371,12 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
     );
     let (tx, rx) = mpsc::channel::<Event>();
     let booted = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let retire: Vec<mpsc::Sender<[u8; 32]>> = (0..image.deployments.len())
+    let upkept: Vec<mpsc::Sender<Upkept>> = (0..image.deployments.len())
         .map(|d| {
-            let (rtx, rrx) = mpsc::channel();
+            let (utx, urx) = mpsc::channel();
             let (g, image, console) = (g.clone(), image.clone(), console.clone());
-            let _ = std::thread::Builder::new().name("closer".into()).spawn(move || closer(g, image, d, booted, rrx, console));
-            rtx
+            let _ = std::thread::Builder::new().name("upkeep".into()).spawn(move || upkeep(g, image, d, booted, urx, console));
+            utx
         })
         .collect();
     let deployment_of = |id: &Identity| image.deployments.iter().position(|d| d.profile == id.profile).unwrap_or(0);
@@ -363,6 +419,10 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
                 }
                 continue;
             }
+            Ok(Event::Quote(i, quote)) => {
+                let _ = upkept[deployment_of(&places[i].id)].send(Upkept::Quote(quote));
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the supervisor lost its identities".into()),
         };
@@ -372,7 +432,7 @@ fn run(g: &Global, image: &Image, image_path: &Path) -> Res<()> {
         }
         // Its seat retires with it: its key was in that process's memory only.
         if let Some(seat) = p.seat.take() {
-            let _ = retire[deployment_of(&p.id)].send(seat);
+            let _ = upkept[deployment_of(&p.id)].send(Upkept::Retired(seat));
         }
         let ran = if let State::Running(at) = p.state { at.elapsed() } else { Duration::ZERO };
         let (again, quick) = next(&e, ran, p.quick);
@@ -435,6 +495,9 @@ fn start(
                 let line = String::from_utf8_lossy(&l);
                 if let Some(seat) = seat_of(&line) {
                     let _ = tx.send(Event::Seat(i, generation, seat));
+                }
+                if let Some(q) = quote_of(&line) {
+                    let _ = tx.send(Event::Quote(i, q));
                 }
                 console.line(&tag(&line, &id, generation));
                 l.clear();

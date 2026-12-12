@@ -497,6 +497,49 @@ fn a_checked_aes128_gcm_session_commits_the_answer_and_follows_a_server_key_upda
     }
 }
 
+/// `cargo test -p pqtlsn-mpc --test two_party checked_fee_terms_under_both_suites -- --ignored --nocapture`:
+/// the response check's fee terms (`sol/wire/src/fees.rs`: `PER_RESPONSE_RECORD_KB`,
+/// `PER_RESPONSE_KIB_KB`, `KEY_UPDATE_KB`) measured the same way under ChaCha20-Poly1305 and
+/// AES-128-GCM: whole two-party sessions (preprocessing included), the authenticated engine,
+/// `tags+close`, against the stand-in server answering under the suite, each pair differing in one
+/// thing. A record: the stand-in's answer in 13 records against 5 (`Shape::Cut`, the same bytes,
+/// eight records more). A KiB: one answer of 32,000 body bytes against the stand-in's short one,
+/// each cut in two records (the same records). A followed `KeyUpdate`: two updates against none
+/// over the same seven records (`Shape::Updated` against `Shape::Cut`, as `KEY_UPDATE_KB` was).
+#[test]
+#[ignore = "measurement"]
+fn checked_fee_terms_under_both_suites() {
+    use common::server::Shape;
+    use pqtlsn_mpc::session::Engine;
+    let _g = serial();
+    let http = RESPONSE;
+    let body = vec![b'7'; 32_000];
+    let mut big = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    big.extend(&body);
+    let big: &'static [u8] = Box::leak(big.into_boxed_slice());
+    for suite in [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes128GcmSha256] {
+        let run = |name: &str, shape: Shape<'static>, records: usize, context: u8| {
+            let (r, committed, ands, rounds, bytes) = checked_session_in(suite, Engine::Authenticated, shape, [context; 32]);
+            r.unwrap_or_else(|e| panic!("{suite:?} {name}: {e:?}"));
+            assert_eq!(committed.map(|c| c.len()), Some(records), "{suite:?} {name}");
+            println!("FEE {suite:?} | {name} | {records} records | {bytes} bytes | {ands} AND | response rounds {rounds}");
+            bytes
+        };
+        let cut5 = run("cut 5", Shape::Cut { http, records: 5 }, 7, 0x91);
+        let cut13 = run("cut 13", Shape::Cut { http, records: 13 }, 15, 0x92);
+        let short2 = run("short answer in 2", Shape::Cut { http, records: 2 }, 4, 0x93);
+        let big2 = run("32,000 B answer in 2", Shape::Cut { http: big, records: 2 }, 4, 0x94);
+        let updated2 = run("two updates", Shape::Updated { http, updates: 2, stale: false }, 7, 0x95);
+        let kib = (big.len() - http.len()) as f64 / 1024.0;
+        println!(
+            "FEETERMS {suite:?} | a record {:.0} kB | a KiB {:.0} kB | a followed KeyUpdate {:.0} kB",
+            (cut13 as f64 - cut5 as f64) / 8.0 / 1000.0,
+            (big2 as f64 - short2 as f64) / kib / 1000.0,
+            (updated2 as f64 - cut5 as f64) / 2.0 / 1000.0
+        );
+    }
+}
+
 /// The cap on followed server `KeyUpdate`s (`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`, two),
 /// in a session against the stand-in server (`Shape::Updated`): a server that updates twice is
 /// followed both times and the prover commits its seven records; one that updates three times, as

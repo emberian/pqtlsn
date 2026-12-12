@@ -555,7 +555,7 @@ fn now_unix() -> i64 {
 
 /// How often a seat registers a fresh quote. The program accepts an attestation for two days
 /// after its registration (`pqtlsn_sol_wire::attest`), so one missed round is not a lapse.
-const REFRESH_EVERY: Duration = Duration::from_secs(12 * 3600);
+pub const REFRESH_EVERY: Duration = Duration::from_secs(12 * 3600);
 /// How long a seat whose owner registers it from outside waits on one quote before it makes the
 /// next: the program takes a quote only while the slot hash it binds is among the cluster's last
 /// 512 (about 3.4 minutes).
@@ -563,7 +563,7 @@ const QUOTE_WINDOW: Duration = Duration::from_secs(150);
 
 /// What registers this seat's attestation, at boot and again every [`REFRESH_EVERY`]: each time a
 /// new quote, over the same keys and the newest slot hash the chain view shows.
-struct Registrar {
+pub struct Registrar {
     ix: crate::Ix,
     genesis: [u8; 32],
     pk: [u8; 40],
@@ -637,9 +637,39 @@ pub fn endorsements_left(key_left: usize, slot: u64, expiry: u64) -> usize {
 }
 
 impl Registrar {
+    /// The registrar of the seat `seat` (its address under `owner`, `genesis`, Jorts key `pk`,
+    /// link key hash `link_key_hash` and key expiry slot `expiry`), quoting with `device`,
+    /// registering through `chain` paid by `payer` (and signed by the owner's keypair when the host
+    /// gave it), with the endpoint hint `endpoint`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        ix: crate::Ix,
+        genesis: [u8; 32],
+        pk: [u8; 40],
+        link_key_hash: [u8; 32],
+        expiry: u64,
+        seat: [u8; 32],
+        chain: Arc<Chain>,
+        device: Box<dyn QuoteDevice>,
+        owner: Owner,
+        payer: Arc<Keypair>,
+        endpoint: String,
+        log: Log,
+    ) -> Self {
+        let attestation = attestation_address(&ix.pdas.program, &seat);
+        Self { ix, genesis, pk, link_key_hash, expiry, seat, attestation, chain, device, owner, payer, endpoint, valid_until: Arc::new(AtomicI64::new(0)), log }
+    }
+
+    /// The `VALID_UNTIL` of the last registration this registrar saw land (0 before the first).
+    #[must_use]
+    pub fn valid_until(&self) -> i64 {
+        self.valid_until.load(Ordering::SeqCst)
+    }
+
     /// One round: retried every [`RETRY`] until a registration made in this round shows (a
     /// refusal is logged with its cause each time: collateral not posted yet, or refused).
-    fn until_registered(&self) {
+    pub fn until_registered(&self) {
         let mut first = true;
         while let Err(e) = self.attempt(first) {
             say(&self.log, "register_refused", &[("seat", base58(&self.seat)), ("error", e)]);
@@ -653,7 +683,7 @@ impl Registrar {
     /// view may show the new record a little after the landing, so it is read until it moves (for
     /// a renewal at most two minutes, and the next round reads it again; for the first
     /// registration until it is seen, since the seat admits nothing before).
-    fn note_valid_until(&self) {
+    pub fn note_valid_until(&self) {
         let start = Instant::now();
         let first = self.valid_until.load(Ordering::SeqCst) == 0;
         loop {
@@ -672,7 +702,8 @@ impl Registrar {
         }
     }
 
-    fn attempt(&self, print_quote: bool) -> Result<(), String> {
+    /// One registration of a fresh quote (`print_quote`: the quote itself on the `quote` line).
+    pub fn attempt(&self, print_quote: bool) -> Result<(), String> {
         let before = ChainView::account(&*self.chain, &self.attestation).map_err(err)?;
         let (slot, slot_hash) = self.chain.rpc().slot_hash().map_err(err)?;
         let program = self.ix.pdas.program;
@@ -941,6 +972,14 @@ impl Plan {
         })
     }
 
+    /// What keeps the collateral of this seat's platform posted (`seat supervise` runs it for each
+    /// deployment, [`crate::collateral::Upkeep`]): Intel's, from Intel's PCS, for a seat that quotes
+    /// through configfs-tsm. None on a test platform, whose collateral its harness posts.
+    #[must_use]
+    pub fn upkeep(&self) -> Option<crate::collateral::Upkeep> {
+        (self.device.root_key() == pqtlsn_attest::INTEL_SGX_ROOT_CA_KEY).then(crate::collateral::Upkeep::intel)
+    }
+
     /// The hosts the seat reads the chain from, as the profile names them.
     #[must_use]
     pub fn hosts(&self) -> Vec<String> {
@@ -1156,23 +1195,9 @@ impl Seat {
             &[("seat", base58(&seat)), ("owner", base58(&owner)), ("payer", base58(&host.payer.address())), ("expiry_slot", expiry.to_string())],
         );
         let payer = Arc::new(host.payer);
-        let valid_until = Arc::new(AtomicI64::new(0));
-        let registrar = Registrar {
-            ix,
-            genesis: plan.genesis,
-            pk,
-            link_key_hash,
-            expiry,
-            seat,
-            attestation: attestation_address(&plan.program, &seat),
-            chain: chain.clone(),
-            device: plan.device,
-            owner: host.owner,
-            payer: payer.clone(),
-            endpoint: host.endpoint,
-            valid_until: valid_until.clone(),
-            log: log.clone(),
-        };
+        let registrar =
+            Registrar::new(ix, plan.genesis, pk, link_key_hash, expiry, seat, chain.clone(), plan.device, host.owner, payer.clone(), host.endpoint, log.clone());
+        let valid_until = registrar.valid_until.clone();
         registrar.until_registered();
         #[cfg(feature = "test-quote-device")]
         if let Some(after) = knobs.abort_after {
@@ -1461,6 +1486,18 @@ impl Closer {
                 }
             }
         }
+    }
+
+    /// The deployment's chain, under the roots its image pins.
+    #[must_use]
+    pub const fn chain(&self) -> &Arc<Chain> {
+        &self.chain
+    }
+
+    /// The host's fee payer of the deployment.
+    #[must_use]
+    pub const fn payer(&self) -> &Keypair {
+        &self.payer
     }
 
     /// The seats an earlier boot of this deployment left ([`left_by_an_earlier_boot`]), of this

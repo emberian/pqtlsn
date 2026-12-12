@@ -467,7 +467,6 @@ mod program {
         let check = fixed[60];
         let policy = pqtlsn_sol_wire::policy::Request::of(
             account::request::MODE_POOL,
-            account::request::SHAPE_JOINT,
             check,
             account::request::PAY_ON_MATCH,
             super::ENGINES,
@@ -552,7 +551,6 @@ mod program {
                 seat_fee: u64_at(L::SEAT_FEE)?,
                 deadline_slot: Clock::get()?.slot.saturating_add(u64_at(L::DEADLINE_SLOTS)?),
                 mode: account::request::MODE_POOL,
-                shape: pqtlsn_sol_wire::account::request::SHAPE_JOINT,
                 // The consumer records only a matched value: an unmatched answer is worth nothing
                 // to it, so it pays the prover only for a match (the seat is paid for its release
                 // either way).
@@ -796,12 +794,10 @@ mod program {
         }
         let ans = account::answer(&r).ok_or(ProgramError::Custom(1))?;
         // The server, the template and the very query this consumer asks: an answer to another
-        // question (another JSON pointer on the same server) is not this one. A joint request: a
-        // tail lets someone else choose the question's body. And the seat it
+        // question (another JSON pointer on the same server) is not this one. And the seat it
         // trusts, for a request it made. Either engine: no forged answer survives the asymmetric
         // one either.
-        if ans.shape != account::request::SHAPE_JOINT
-            || ans.server_id != arr::<32>(&c, L::SERVER_ID)?
+        if ans.server_id != arr::<32>(&c, L::SERVER_ID)?
             || ans.template != arr::<32>(&c, L::TEMPLATE)?
             || ans.query.get(..L::QUERY_LEN) != Some(&c[L::QUERY..L::QUERY + L::QUERY_LEN])
             || ans.kind != pqtlsn_sol_extract::TYPE_NUMBER
@@ -899,7 +895,6 @@ mod tests {
             seat_fee: 1,
             deadline_slot: 1,
             mode: rq::MODE_POOL,
-            shape: rq::SHAPE_JOINT,
             prover_pay: rq::PAY_ON_MATCH,
             check: 0,
             engines: super::ENGINES,

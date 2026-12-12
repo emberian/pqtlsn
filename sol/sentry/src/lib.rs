@@ -214,8 +214,7 @@ pub mod refuse {
     /// The request account is not a sol-pqtlsn request of the sentry's program at its own address.
     pub const NOT_REQUEST: u32 = 2;
     pub const NOT_FULFILLED: u32 = 3;
-    /// Not a joint request.
-    pub const POLICY: u32 = 4;
+    // 4 retired (a request's shape: every request is joint).
     /// The server is not the sentry's name under a pinned key.
     pub const SERVER: u32 = 5;
     pub const TEMPLATE: u32 = 6;
@@ -882,9 +881,6 @@ pub fn reading_of<H: Keccak, S: account::Sha256>(
         return Err(refuse::TERMS);
     }
     let resp = account::response(sha, &pqtlsn_sol_wire::deployment::BASE_PROGRAM, data, &request, at.results, at.index).ok_or(refuse::NO_RESPONSE)?;
-    if data.get(rq::REQUEST_SHAPE) != Some(&rq::SHAPE_JOINT) {
-        return Err(refuse::POLICY);
-    }
     let server_id = arr32(data, rq::SERVER_ID).ok_or(refuse::NOT_REQUEST)?;
     if !pqtlsn_sol_wire::accept::listed(t.server_ids, &server_id) {
         return Err(refuse::SERVER);
@@ -999,9 +995,6 @@ pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, now: u64, entries
         return Err(refuse::TERMS);
     }
     let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
-    if ans.shape != rq::SHAPE_JOINT {
-        return Err(refuse::POLICY);
-    }
     if !pqtlsn_sol_wire::accept::listed(t.server_ids, &ans.server_id) {
         return Err(refuse::SERVER);
     }

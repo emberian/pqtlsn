@@ -84,7 +84,8 @@ Never start a second `seat run` on a seat's keys or restore its journal (`docs/R
   22-bit puzzle (`limits.prepared.puzzle_bits`).
 - The prover's profile section: the stock prover fees (69 DREGG, 93 under the check, 4.2 a started KiB of
   template), `max_bond` the stock 377.79 DREGG, servers `api.kraken.com`, `api.npmjs.org`, `crates.io`,
-  `api.osv.dev`, `pq.cloudflareresearch.com`, seats `["bb2"]`, `poll_s` 10; `[prover.warm]` one session prepared
+  `api.osv.dev`, `pq.cloudflareresearch.com`, seats `["bb2", "tdx"]` (`tdx`: the attested seat `BgHvYXM8WqynUvjjhQ7293rgwx1qxeW1XtYqLFFXvnfc` at
+  `35.208.78.86:47910`, added at 18:4x UTC), `poll_s` 10; `[prover.warm]` one session prepared
   ahead with bb2 for one request of up to 768 B (authenticated, X25519MLKEM768, held up to 565 s and prepared again);
   `[prover.direct]` bound on `0.0.0.0:47930`, published as `2.31.77.40:47930` (`wait_s` 90). Its registrations for
   the coming fifteen epochs are in `sol/apps/lib/chain.js` (`SERVICES.devnet.proverDirect`).

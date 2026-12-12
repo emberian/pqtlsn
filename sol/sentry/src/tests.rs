@@ -288,7 +288,6 @@ fn every_term_of_a_reading_is_checked() {
     assert_eq!(edit(&|d| d[..8].copy_from_slice(b"PQSLREQ8")), Err(refuse::NO_RESPONSE));
     assert_eq!(edit(&|d| d[entry_at(0) + rq::ENTRY_FLAGS] = 0), Err(refuse::NO_RESPONSE), "a response not read to its end");
     assert_eq!(edit(&|d| d[rq::RESPONSES] = 0), Err(refuse::NO_RESPONSE));
-    assert_eq!(edit(&|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
     assert_eq!(edit(&|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
     assert_eq!(edit(&|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE));
     assert_eq!(edit(&|d| d[rq::N_QUERIES] = 4), Err(refuse::QUERIES));
@@ -675,7 +674,6 @@ fn every_term_of_a_batch_reading_is_checked() {
     assert!(batch(&good(), 5).is_ok());
     assert_eq!(batch(&good(), 4), Err(refuse::QUERIES), "the ranges tile another batch");
     assert_eq!(edit(&|d| d[rq::STATE] = rq::UNANSWERED), Err(refuse::NOT_FULFILLED));
-    assert_eq!(edit(&|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
     assert_eq!(edit(&|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
     assert_eq!(edit(&|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE), "other versions");
     assert_eq!(edit(&|d| d[rq::SEAT] ^= 1), Err(refuse::SEAT));

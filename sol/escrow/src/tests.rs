@@ -398,7 +398,6 @@ fn a_reading_is_evidence_only_of_the_payments_question_meeting_its_condition_fro
         ev(&r)
     };
     assert_eq!(bent(&|r| r[rq::STATE] = rq::UNANSWERED), Err(refuse::NOT_FULFILLED));
-    assert_eq!(bent(&|r| r[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
     // An unpinned key, under its own correct server id.
     assert_eq!(
         bent(&|r| {
