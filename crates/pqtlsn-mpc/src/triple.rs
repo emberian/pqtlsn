@@ -569,13 +569,17 @@ mod tests {
             all_ok(run_all(&mut parties, Party::setup_ot)).unwrap();
             parties[1].fault = fault;
             let r = run_all(&mut parties, |p| p.ensure_triples(64, 1 << 16));
-            // Some honest party names the check; every honest party fails (one that is still
-            // waiting for a message when another party has already aborted sees `PeerAborted`),
-            // and nobody holds a triple.
+            // The check is over opened values every party holds alike, so every party, the
+            // deviating one included, reaches the same verdict in the same round, and which of
+            // them reports it first is scheduling. The first to abort names the check (it saw no
+            // abort before its own); every other party, honest or not, fails with the check or
+            // with `PeerAborted` (it was still waiting for a message when the abort came), and
+            // nobody holds a triple. That some honest party names it is not a guarantee: a
+            // deviating party may abort whenever it likes.
             let cheat = MpcError::Cheat { check: Check::Triple, peer: None };
-            assert!((0..n).any(|p| p != 1 && r[p].as_ref().err() == Some(&cheat)), "n = {n}, {fault:?}: {r:?}");
-            for honest in (0..n).filter(|p| *p != 1) {
-                assert!(matches!(&r[honest], Err(e) if *e == cheat || *e == MpcError::PeerAborted), "n = {n}, {fault:?}: {r:?}");
+            assert!(r.iter().any(|x| x.as_ref().err() == Some(&cheat)), "n = {n}, {fault:?}: {r:?}");
+            for x in &r {
+                assert!(matches!(x, Err(e) if *e == cheat || *e == MpcError::PeerAborted), "n = {n}, {fault:?}: {r:?}");
             }
             assert!(parties.iter().all(|p| p.pre.triples[0].is_empty()));
         }

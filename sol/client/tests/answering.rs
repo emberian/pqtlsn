@@ -56,7 +56,7 @@ use pqtlsn_sol_wire::fees::{Asked, Floors};
 use pqtlsn_sol_wire::policy::Check;
 use pqtlsn_test_support as support;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -79,6 +79,11 @@ const PRICE: &[u8] = b"12345";
 /// refused as a failed preflight is, with its logs.
 struct Validator {
     svm: Mutex<Svm>,
+    /// The blockhashes a transaction may name, newest last: each landing makes a new one (a block),
+    /// and a cluster takes a transaction whose blockhash is one of its last [`BLOCKHASH_AGE`]
+    /// blocks', so the transactions of one wave, signed under one blockhash, all land. LiteSVM
+    /// itself takes only its latest, so its own check is off and this one stands in for it.
+    recent: Mutex<VecDeque<[u8; 32]>>,
     /// Signatures that landed, with their compute units.
     landed: Mutex<HashMap<String, u64>>,
     /// Every transaction that landed, in order: what it asked and used ([`Metered`]).
@@ -87,6 +92,9 @@ struct Validator {
     /// seat that endorses and then stays silent.
     silenced: Mutex<Option<Address>>,
 }
+
+/// Blocks a transaction's blockhash stays valid for (the cluster's `MAX_PROCESSING_AGE`).
+const BLOCKHASH_AGE: usize = 150;
 
 /// One landed transaction's compute units: the limit it asked (a legacy transaction's
 /// `SetComputeUnitLimit`, a v1 header's), the units it used, and its instructions (their
@@ -161,7 +169,7 @@ fn err_json(e: &solana_transaction_error::TransactionError) -> Value {
 
 impl Validator {
     fn new() -> Arc<Self> {
-        let mut svm = Svm(LiteSVM::new());
+        let mut svm = Svm(LiteSVM::new().with_blockhash_check(false));
         let so = so_path();
         svm.add_program_from_file(PROGRAM, &so).unwrap_or_else(|e| panic!("load the SBF program {}: {e:?}", so.display()));
         // A statement's time is the session's wall clock; the program takes it within 300 s of
@@ -171,7 +179,8 @@ impl Validator {
         clock.unix_timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         svm.set_sysvar(&clock);
         svm.set_account(DREGG_MINT_MAINNET, account(&TOKEN_2022, 10_000_000, token::mint(&DREGG_MINT_MAINNET, u64::MAX / 2))).unwrap();
-        Arc::new(Self { svm: Mutex::new(svm), landed: Mutex::new(HashMap::new()), asked: Mutex::new(Vec::new()), silenced: Mutex::new(None) })
+        let recent = Mutex::new(VecDeque::from([svm.latest_blockhash().to_bytes()]));
+        Arc::new(Self { svm: Mutex::new(svm), recent, landed: Mutex::new(HashMap::new()), asked: Mutex::new(Vec::new()), silenced: Mutex::new(None) })
     }
 
     /// The cluster at `slot`, its clock's time left as it is (a statement's time is the wall
@@ -313,9 +322,19 @@ impl Validator {
                     return Err(json!({"code": -32005, "message": "node is behind: the transaction was not forwarded"}));
                 }
                 let mut svm = self.svm.lock().unwrap();
+                let mut recent = self.recent.lock().unwrap();
+                if !recent.contains(&tx.message.recent_blockhash().to_bytes()) {
+                    return Err(
+                        json!({"code": -32002, "message": "Transaction simulation failed", "data": {"err": "BlockhashNotFound", "logs": []}}),
+                    );
+                }
                 match svm.send_transaction(tx.clone()) {
                     Ok(meta) => {
                         svm.expire_blockhash();
+                        recent.push_back(svm.latest_blockhash().to_bytes());
+                        if recent.len() > BLOCKHASH_AGE {
+                            recent.pop_front();
+                        }
                         self.landed.lock().unwrap().insert(sig.clone(), meta.compute_units_consumed);
                         self.asked.lock().unwrap().push(Metered::of(&tx, meta.compute_units_consumed));
                         json!(sig)

@@ -269,6 +269,17 @@ fn record(ty: u8, payload: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The client's key share in `group`, the one group this server takes. A hello with none (a client
+/// probing its groups in turn) is answered as a server that sends no HelloRetryRequest answers it:
+/// a `handshake_failure` alert, and the connection ends.
+fn share_in(s: &mut TcpStream, shares: Vec<(u16, Vec<u8>)>, group: NamedGroup) -> std::io::Result<Vec<u8>> {
+    if let Some((_, share)) = shares.into_iter().find(|(g, _)| *g == group.id()) {
+        return Ok(share);
+    }
+    s.write_all(&record(CONTENT_ALERT, &[2, 40]))?;
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("no key share in {}", group.name())))
+}
+
 struct Dir {
     suite: CipherSuite,
     key: Vec<u8>,
@@ -386,7 +397,7 @@ fn full_handshake(
     let (_, ch) = read_record(s)?;
     let body = parse_handshake_message(&ch, HS_CLIENT_HELLO).unwrap();
     let hello = parse_client_hello_body(body).unwrap();
-    let share = hello.key_shares().unwrap()[0].1.clone();
+    let share = share_in(s, hello.key_shares().unwrap(), group)?;
     let kx = super::server_key_exchange(group, &share, prg);
 
     let mut sh_body = vec![3, 3];
@@ -761,7 +772,7 @@ fn resume(
     if !r.binder_ok {
         return Ok(());
     }
-    let share = hello.key_shares().unwrap()[0].1.clone();
+    let share = share_in(s, hello.key_shares().unwrap(), group)?;
     let kx = super::server_key_exchange(group, &share, prg);
     let mut sh_body = vec![3, 3];
     sh_body.extend_from_slice(&prg.seed());

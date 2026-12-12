@@ -263,8 +263,8 @@ fn a_prepared_authenticated_session_serves_a_request_made_after_it() {
 /// booked at its hello (`daemon::prepared_memory`), a second one that would leave no room for a
 /// running session is refused, and at the bind the booking moves to what the binding's limits need,
 /// which the seat holds to the request account's. A request declaring 200 checked response records
-/// needs more than the budget has left: the bind is refused "busy" and the session gives its
-/// booking back. The same request declaring 3 records is bound by a session prepared in its place,
+/// needs more than the whole budget holds: the bind is refused as never admitted at that limit (a
+/// smaller one fits) and the session gives its booking back. The same request declaring 3 records is bound by a session prepared in its place,
 /// which endorses and releases after the chain's commitment.
 #[test]
 fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
@@ -353,9 +353,13 @@ fn a_chain_seat_books_a_bound_prepared_session_by_its_requests_limits() {
     assert_eq!((admission.in_use(), admission.prepared()), ((1, one), 1));
     assert_eq!(refusal(prepare()), busy, "a second would leave no running session room");
 
-    // 200 records declared, as the request account says: refused at the bind, booking returned.
+    // 200 records declared, as the request account says: beyond the whole budget, refused at the
+    // bind, booking returned.
     chain.set_limits(ACCT, 1, 200, 64 << 10);
-    assert_eq!(refusal(bind_prover(&mut held, &binding(200, 64 << 10), policy.clone(), Some(prover.clone()), seat)), busy);
+    assert_eq!(
+        refusal(bind_prover(&mut held, &binding(200, 64 << 10), policy.clone(), Some(prover.clone()), seat)),
+        "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits"
+    );
     drop(held);
     settle((0, 0));
     assert_eq!(chain.pending.lock().unwrap().len(), 0, "nothing endorsed");

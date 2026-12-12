@@ -644,10 +644,13 @@ fn a_seat_books_prepared_sessions_in_its_budget_and_keeps_a_place_for_a_running_
     settle(&admission, (1, one));
 
     // A bind whose response limit lets the check read a thousand records (within the relayed
-    // response the session was prepared for): more than the budget has left. Refused, and the
-    // session's end gives its booking back.
+    // response the session was prepared for): more than the whole budget holds, so never admitted
+    // at that limit (a smaller one fits). Refused, and the session's end gives its booking back.
     held.garble_request(common::HOST, &[pqtlsn_mpc::notarize::Request::new(REQUEST, &[bearer_range()])]).unwrap();
-    assert_eq!(refusal(bind_prover(&mut held, &binding(1000, 1 << 20), policy.clone(), Some(ledger.prover()), seat)), busy);
+    assert_eq!(
+        refusal(bind_prover(&mut held, &binding(1000, 1 << 20), policy.clone(), Some(ledger.prover()), seat)),
+        "the notary's whole memory budget holds no session of the response limit the prover declared; a smaller limit fits"
+    );
     drop(held);
     settle(&admission, (0, 0));
     assert_eq!(admission.prepared(), 0);
