@@ -8,7 +8,8 @@
 //! A process that holds a lease and is ended by SIGINT, SIGTERM or SIGHUP (on Windows: Ctrl-C,
 //! Ctrl-Break, its console closing, or shutdown) removes its mappings first (each by the same
 //! request that made it: PCP's with its own nonce), waiting at most [`SIGNAL_CLEANUP`] for the
-//! router, then dies of the signal (the event's default handler); a second one ends it at once.
+//! router, then dies of the signal (on Windows, ends with the status Ctrl-C's default handler gives);
+//! a second one ends it at once.
 //! A mapping whose public side is not a public address (the router is itself behind a
 //! carrier-grade or a second NAT) is removed again and refused: a tab could not reach it.
 //!
@@ -333,11 +334,16 @@ fn lease(method: Method, way: Way, protocol: Protocol, internal: u16, g: Granted
 /// meanwhile runs the default action at once. A signal this process inherited as ignored (`nohup`,
 /// a shell's background job) stays ignored.
 ///
-/// On Windows the system runs a console control handler on a thread of its own for each event; the
-/// first removes the mappings the same way and passes the event on to the default handler, which
-/// ends the process; one meanwhile is passed on at once. A process started with Ctrl-C disabled
-/// gets no Ctrl-C event, as a Unix one that inherited SIGINT ignored. Logoff is left alone: only a
-/// service is sent it, and a service outlives a user's logoff.
+/// On Windows the system runs the console control handlers on a thread of its own, one event at a
+/// time: a handler that waited for the router would hold back a second Ctrl-C until it returned.
+/// So the first Ctrl-C or Ctrl-Break is answered at once (handled) and the mappings are removed on
+/// a thread of their own, which then ends the process as the default handler would
+/// (STATUS_CONTROL_C_EXIT); one meanwhile is passed on to the default handler, which ends the
+/// process at once. Closing the console and shutdown end the process as soon as a handler returns
+/// (within the system's few seconds), so for those the handler removes the mappings itself before
+/// passing the event on. A process started with Ctrl-C disabled gets no Ctrl-C event, as a Unix one
+/// that inherited SIGINT ignored. Logoff is left alone: only a service is sent it, and a service
+/// outlives a user's logoff.
 mod on_signal {
     use super::{remove, Protocol, State, Way, SIGNAL_CLEANUP};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -420,23 +426,40 @@ mod on_signal {
             .map_err(std::io::Error::other)
     }
 
-    /// The console control handler (module documentation). FALSE passes the event on to the next
-    /// handler, the default one, which ends the process.
+    /// The console control handler (module documentation). TRUE: handled, the process goes on;
+    /// FALSE passes the event on to the next handler, the default one, which ends the process.
     #[cfg(windows)]
     unsafe extern "system" fn on_console_event(event: u32) -> windows_sys::core::BOOL {
         use std::sync::atomic::AtomicBool;
         use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT};
         static TAKEN: AtomicBool = AtomicBool::new(false);
-        let name = match event {
-            CTRL_C_EVENT => "Ctrl-C",
-            CTRL_BREAK_EVENT => "Ctrl-Break",
-            CTRL_CLOSE_EVENT => "the console closing",
-            CTRL_SHUTDOWN_EVENT => "shutdown",
+        let (name, ends_on_return) = match event {
+            CTRL_C_EVENT => ("Ctrl-C", false),
+            CTRL_BREAK_EVENT => ("Ctrl-Break", false),
+            CTRL_CLOSE_EVENT => ("the console closing", true),
+            CTRL_SHUTDOWN_EVENT => ("shutdown", true),
             _ => return 0,
         };
         if TAKEN.swap(true, Ordering::AcqRel) {
             return 0;
         }
+        if ends_on_return {
+            clean_up(name);
+            return 0;
+        }
+        let spawned = std::thread::Builder::new().name("pqtlsn-portmap-exit".into()).spawn(move || {
+            clean_up(name);
+            // As the default handler ends a process on Ctrl-C or Ctrl-Break.
+            const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+            std::process::exit(STATUS_CONTROL_C_EXIT as i32);
+        });
+        // No thread to do it: pass the event on, and the process ends without removing them.
+        i32::from(spawned.is_ok())
+    }
+
+    /// Remove the mappings and say so (`name`: what ends the process).
+    #[cfg(windows)]
+    fn clean_up(name: &str) {
         let (removed, n) = remove_all();
         if n > 0 {
             // Not eprintln!: a panic here, across the system's call, would abort the process.
@@ -445,7 +468,6 @@ mod on_signal {
                 format_args!("{name}: the router removed {removed} of this host's {n} port mappings; exiting\n"),
             );
         }
-        0
     }
 
     #[cfg(not(any(unix, windows)))]

@@ -1822,7 +1822,8 @@ fn session(
             let started = Instant::now();
             match notarize::bind_prepared(&taken.prepared, &q.requests, &options) {
                 Ok(()) => {
-                    let session = notarize::notarize(&q.requests, Notary::Prepared(&taken.prepared), &options).inspect_err(|_| *back = told.come_back())?;
+                    let session =
+                        notarize::notarize(&q.requests, Notary::Prepared(&taken.prepared), &options).inspect_err(|_| *back = told.come_back())?;
                     return Ok(Done { session, session_s: started.elapsed().as_secs_f64(), prepared: true });
                 }
                 // Refused until a slot: a cold session now would be refused the same way.

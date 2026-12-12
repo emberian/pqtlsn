@@ -168,8 +168,8 @@ pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
         .map(|cs| {
             let suite = pqtlsn_wire::table::Suite::from_id(cs.id()).expect("a suite the table knows");
             let (p, requests, n) = crate::cli::sentry::stock_batch(suite, listed);
-            let (seat, prover) = crate::cli::sentry::batch_fees(&p, &requests[..n], &[pqtlsn_sol_wire::fees::Floors::SEAT], listed)
-                .expect("a stock batch is priced");
+            let (seat, prover) =
+                crate::cli::sentry::batch_fees(&p, &requests[..n], &[pqtlsn_sol_wire::fees::Floors::SEAT], listed).expect("a stock batch is priced");
             rq::escrow_total(prover.map_or(0, |f| f.total), seat.total).map_or(u64::MAX, |t| t.div_ceil(n as u64))
         })
         .max()
@@ -525,7 +525,10 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
             let escrow = rq::escrow_total(prover.map_or(0, |f| f.total), seat.total).unwrap();
             (n, escrow, escrow.div_ceil(n as u64))
         };
-        let (open, named) = (crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }, crate::sentry::Lists { provers: vec![[2; 32]], seats: vec![[1; 32]], ..Default::default() });
+        let (open, named) = (
+            crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() },
+            crate::sentry::Lists { provers: vec![[2; 32]], seats: vec![[1; 32]], ..Default::default() },
+        );
         for (lists, listed) in [(&open, false), (&named, true)] {
             let (aes, chacha) = (share(Suite::Aes128GcmSha256, listed), share(Suite::ChaCha20Poly1305Sha256, listed));
             assert_eq!(default_bounty(lists), aes.2.max(chacha.2), "the larger share of the two suites");

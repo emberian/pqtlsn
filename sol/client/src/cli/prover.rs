@@ -936,7 +936,14 @@ impl Keeper for Prover<'_> {
                 // Until it is answered or lost, a failure here gives way to the round's next choice.
                 self.answer_failed = true;
                 let deadline = self.ctx.chain.account(&request)?.map_or(0, |a| u64_at(&a.data, rq::DEADLINE_SLOT));
-                let t = self.tried.entry(request).or_insert(Tried { attempt, failures: 0, next: Instant::now(), last: Instant::now(), deadline, back_at: None });
+                let t = self.tried.entry(request).or_insert(Tried {
+                    attempt,
+                    failures: 0,
+                    next: Instant::now(),
+                    last: Instant::now(),
+                    deadline,
+                    back_at: None,
+                });
                 if t.attempt != attempt {
                     (t.attempt, t.failures) = (attempt, 0);
                 }
