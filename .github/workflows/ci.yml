@@ -110,23 +110,28 @@ jobs:
       - name: owner-only files (pqtlsn-private-file)
         run: cargo test --locked -p pqtlsn-private-file --lib
       - name: a seed others may read is refused (pqtlsn-cli)
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p pqtlsn-cli --lib -- --exact keys::tests::a_new_seed_is_owner_only_never_overwritten_and_read_back
       - name: the default gateway, the registration's file, Ctrl-Break, wss, WebTransport and the relay (pqtlsn-transport)
+        if: ${{ !cancelled() }}
         run: |
           cargo test --locked -p pqtlsn-transport --lib -- portmap:: registration::
           cargo test --locked -p pqtlsn-transport --test portmap -- console::
-          cargo test --locked -p pqtlsn-transport --test wss --test webtransport --test relay
+          cargo test --locked --no-fail-fast -p pqtlsn-transport --test wss --test webtransport --test relay
       - name: the release key's journals (pqtlsn-sol-seat)
+        if: ${{ !cancelled() }}
         working-directory: sol
         run: |
           cargo test --locked -p pqtlsn-sol-seat --lib -- release_key:: chain::tests::the_release_journal_forgets_what_can_no_longer_be_released
       # LiteSVM, the sol client's test dependency, links OpenSSL (its secp256r1 precompile), which
       # openssl-sys finds through the runner's vcpkg on MSVC.
       - name: OpenSSL (vcpkg)
+        if: ${{ !cancelled() }}
         run: |
           vcpkg install openssl:x64-windows-static-md
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
       - name: pqtlsn-sol status (a daemon's PID, --on-change) and the profile directory
+        if: ${{ !cancelled() }}
         working-directory: sol
         run: >-
           cargo test --locked -p pqtlsn-sol-client --lib -- --exact

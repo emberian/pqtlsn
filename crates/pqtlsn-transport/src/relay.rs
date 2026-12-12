@@ -310,18 +310,36 @@ pub struct Usage {
     pub egress_reserved: u64,
 }
 
-/// One side of a splice: a browser's link, or a prover's TCP connection. Each direction of a
-/// splice runs on its own thread, one receiving from a side while the other sends to it.
+/// One side of a splice: a browser's link, or a prover's TCP connection ([`Carried::tcp`]). Each
+/// direction of a splice runs on its own thread, one receiving from a side while the other sends
+/// to it.
 pub enum Carried {
     Pipe(PipeLink),
     Tcp(TcpStream),
 }
 
+/// Whether `s` is ready to read (`write`: to write) within `timeout`, by poll(2) (WSAPoll on
+/// Windows). A prover's socket waits here, nonblocking, never in a socket timeout: on Windows a
+/// send that times out may already have sent part of its bytes, and the socket's state is then
+/// undefined (sending them again duplicated them in the stream); a receive that times out may
+/// lose what arrived as it was cancelled.
+fn ready(s: &TcpStream, write: bool, timeout: Duration) -> io::Result<bool> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let mut fds = [PollFd::new(s, if write { PollFlags::OUT } else { PollFlags::IN })];
+    let t = Timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
+    match poll(&mut fds, Some(&t)) {
+        Ok(n) => Ok(n > 0),
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Carried {
-    /// A prover's TCP connection, with the relay's small kernel buffers.
+    /// A prover's TCP connection, nonblocking (it waits in [`ready`]), with the relay's small
+    /// kernel buffers.
     pub fn tcp(s: TcpStream) -> Self {
         let _ = s.set_nodelay(true);
-        let _ = s.set_nonblocking(false);
+        let _ = s.set_nonblocking(true);
         let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&s, TCP_BUF);
         let _ = rustix::net::sockopt::set_socket_send_buffer_size(&s, TCP_BUF);
         Self::Tcp(s)
@@ -331,7 +349,9 @@ impl Carried {
         match self {
             Self::Pipe(l) => l.recv_some(buf, timeout),
             Self::Tcp(s) => {
-                s.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+                if !ready(s, false, timeout.max(Duration::from_millis(1)))? {
+                    return Err(ErrorKind::TimedOut.into());
+                }
                 match (&*s).read(buf) {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => Err(ErrorKind::TimedOut.into()),
                     r => r,
@@ -346,9 +366,11 @@ impl Carried {
             Self::Pipe(l) => l.send_some(b, until),
             Self::Tcp(s) => {
                 let left = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-                s.set_write_timeout(Some(left))?;
+                if !ready(s, true, left)? {
+                    return Ok(0);
+                }
                 match (&*s).write(b) {
-                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(0),
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
                     r => r,
                 }
             }
@@ -398,12 +420,9 @@ impl Carried {
     fn hung_up(&self) -> bool {
         match self {
             Self::Pipe(l) => l.remote_closed(),
+            // Nonblocking ([`Carried::tcp`]): a peek with nothing to read returns at once.
             Self::Tcp(s) => {
-                if s.set_nonblocking(true).is_err() {
-                    return true;
-                }
                 let r = s.peek(&mut [0u8; 1]);
-                let _ = s.set_nonblocking(false);
                 match r {
                     Ok(0) => true,
                     Ok(_) => false,
@@ -1267,7 +1286,10 @@ impl Link for TcpLink {
         self.0.write_all(b)
     }
     fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        self.0.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+        // Waits in poll, not a socket timeout (see `ready`); then the read returns what is there.
+        if !ready(&self.0, false, timeout.max(Duration::from_millis(1)))? {
+            return Err(ErrorKind::TimedOut.into());
+        }
         self.0.read(buf)
     }
     fn close(&mut self) {
