@@ -540,7 +540,9 @@ fn run(c: &Combination) -> Result<Ran, String> {
         use pqtlsn_tls::request::{encode_template, redact, template_digest};
         session.prepare_ahead().map_err(|e| format!("prepare ahead: {e}"))?;
         session.garble_request(support::HOST, &f.text, &f.private).map_err(|e| format!("garble-request: {e}"))?;
-        if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request") || session.bound() {
+        // Creating the request is the client's (a pool request's template buffer writes, then
+        // CreateRequest); the prepared session itself sends nothing before its bind.
+        if chain.w.lock().unwrap().sent.iter().any(|l| l != "create_request" && l != "write_template") || session.bound() {
             return Err("a prepared session touched the chain or was bound before its bind".into());
         }
         let binding = pqtlsn_mpc::session::Binding {

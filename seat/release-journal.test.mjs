@@ -18,6 +18,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 
+// Without JSPI the seat's waiting imports never resume: the tests are skipped, and under
+// PQTLSN_NO_SKIP (CI) that fails at once rather than waiting forever.
+const NO_JSPI = typeof WebAssembly.Suspending !== "function" && `this Node (${process.version}) has no JSPI (WebAssembly.Suspending)`;
+if (NO_JSPI && process.env.PQTLSN_NO_SKIP) throw new Error(`PQTLSN_NO_SKIP: ${NO_JSPI}`);
+
 const wasmPath = process.env.SEAT_WASM || new URL("./web/pqtlsn_seat.wasm", import.meta.url).pathname;
 const src = readFileSync(new URL("./web/worker.js", import.meta.url), "utf8");
 const dir = mkdtempSync(join(tmpdir(), "pqtlsn-opfs-"));
@@ -68,7 +73,7 @@ function b58(bytes) {
 }
 const fill = (x) => new Uint8Array(32).fill(x);
 
-test("the worker writes each line to the seat's journal and flushes it before it returns", async () => {
+test("the worker writes each line to the seat's journal and flushes it before it returns", { skip: NO_JSPI, timeout: 120000 }, async () => {
   const seat = hex(fill(0x5e));
   await ctx.openJournal(seat);
   const name = join(dir, `releases-${seat.slice(0, 32)}.journal`);
@@ -86,7 +91,7 @@ test("the worker writes each line to the seat's journal and flushes it before it
   assert.equal(ctx.appendJournal(new TextEncoder().encode("endorsed b")), -1, "no journal open: nothing kept");
 });
 
-test("a page opened again releases what a closed tab's seat owes from its journal", async () => {
+test("a page opened again releases what a closed tab's seat owes from its journal", { skip: NO_JSPI, timeout: 120000 }, async () => {
   // The cluster: four requests of the program, committed with endorsements of the seat that
   // journaled them; A authenticated, B asymmetric, C committed by another session (another lock),
   // D the same commitment as its journal line but of a later attempt (a Reopen came between).
