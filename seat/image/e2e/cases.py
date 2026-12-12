@@ -337,6 +337,9 @@ def run(E, a):
                 spent = vm.event("identity_exited", 300, gen(2), identity=B)
                 b3_seat = vm.event("seat", 300, gen(3), identity=B)["seat"]
                 vm.event("registered", 240, gen(3), identity=B)
+                # Read now: B's every generation has a budget of one, so after its session it too
+                # ends and the supervisor's closer closes its seat and record.
+                b3_att = E.check_attestation(b3_seat, vm.keys(5, gen(3), identity=B))
                 out["b2"] = {"request": b2, "prover_exit": rc_b2, "state": E.STATES.get(st_b2, st_b2), "exit": {"why": spent.get("why"), "action": spent.get("action")},
                              "successor_seat": b3_seat}
                 # A, still its first process, serves again; and B's third identity serves.
@@ -347,7 +350,6 @@ def run(E, a):
                 a_exits = [e for e in vm.events() if e.get("ev") == "identity_exited" and e.get("identity") == A]
                 a_gens = sorted({e.get("generation") for e in vm.events() if e.get("identity") == A and e.get("generation") is not None})
                 image = next((e for e in vm.events() if e.get("ev") == "image"), {})
-                b3_att = E.check_attestation(b3_seat, vm.keys(5, gen(3), identity=B))
                 vm.stop()
                 out.update(a_generations=a_gens, a_exits=len(a_exits), image={k: image.get(k) for k in ("deployments", "pool_sessions", "pool_mib", "mem_total_mib", "pool_fits")},
                            b3_measurement=b3_att and E.measured(b3_att))
