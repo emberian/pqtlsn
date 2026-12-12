@@ -410,6 +410,8 @@ fn main() {
         check: rq::CHECK_TAGS,
         engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
         answer: 0,
+        // What the escrow page's checked pool requests declare (`sol/apps/lib/escrow.js`).
+        suite: rq::SUITE_AES_128_GCM,
         recipient: [0; 32],
         n_requests: 1,
         max_response_records: rq::default_limits(1).0,
@@ -437,9 +439,10 @@ fn main() {
         "close_by_requester": bix.close_settled(requester, req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
         "close_by_stranger": bix.close_settled(addr(28), req, &settled, req_tok).expect("a request").iter().map(ix_json).collect::<Vec<_>>(),
     });
-    // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit]: the
-    // page's own requests (one request of the default limits), one that declares none (the
-    // largest, as the program stores it), and lists with declared limits.
+    // [template bytes, checked, seat fee, prover fee, requests, record limit, byte limit, suite]:
+    // the page's own requests (one request of the default limits), one that declares none (the
+    // largest, as the program stores it), and lists with declared limits, under each suite a
+    // request may declare.
     let default_fees: Vec<serde_json::Value> = [0usize, 120, 1024, 1025, 12_296, rq::MAX_TEMPLATE]
         .iter()
         .flat_map(|&n| {
@@ -447,17 +450,21 @@ fn main() {
             [(n, 1u8, records, bytes), (n, 1, 0, 0), (n, 4, 20, 30_000), (n, 32, 3, 5 * 1024)]
         })
         .flat_map(|(n, requests, records, bytes)| {
-            [false, true].map(|checked| {
+            [false, true].into_iter().flat_map(move |checked| pqtlsn_sol_wire::fees::SUITES.map(move |suite| (n, requests, records, bytes, checked, suite)))
+        })
+        .map(|(n, requests, records, bytes, checked, suite)| {
+            {
                 let asked = pqtlsn_sol_wire::fees::Asked {
                     template_len: n,
                     checked,
                     requests,
                     max_records: if records == 0 { rq::LARGEST_RECORDS } else { records },
                     max_bytes: if bytes == 0 { rq::MAX_BUFFER } else { bytes },
+                    suite,
                 };
                 let (seat, prover) = pqtlsn_sol_client::answer::default_fees(&[pqtlsn_sol_wire::fees::Floors::SEAT], true, asked);
-                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes])
-            })
+                serde_json::json!([n, checked, seat.total.to_string(), prover.expect("a pool request's").total.to_string(), requests, records, bytes, suite])
+            }
         })
         .collect();
     let pool = serde_json::json!({

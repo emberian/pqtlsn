@@ -168,6 +168,10 @@ pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
         requests: n as u8,
         max_records: (3 * n + 2).min(usize::from(rq::LARGEST_RECORDS)) as u16,
         max_bytes: rq::MAX_BUFFER,
+        // The costlier suite to check: crates.io completes AES-128-GCM too, which its requests then
+        // declare (`answer::chain_suites`), but the bounty is fixed before any request is made, and
+        // never leaves the keeper out of pocket.
+        suite: rq::SUITE_CHACHA20_POLY1305,
     };
     let (prover, template_len) = if lists.provers.is_empty() {
         (0, 0)
@@ -524,11 +528,12 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
         let committed = u64::from(rq::MAX_BUFFER) + u64::from(rq::MAX_RECORD);
         let (records, kib) = (3 * n + 2, committed.div_ceil(KIB));
         let floor = |f: Floors, template_len: u64| {
-            f.checked.max(f.base)
+            let t = f.of_suite(rq::SUITE_CHACHA20_POLY1305);
+            t.checked.max(f.base)
                 + f.per_kb * template_len.div_ceil(KIB)
                 + f.per_request * (n - 1)
-                + f.per_response_record * (records - ALLOWANCE_RECORDS)
-                + f.per_response_kb * (kib - ALLOWANCE_KIB)
+                + t.per_response_record * (records - ALLOWANCE_RECORDS)
+                + t.per_response_kb * (kib - ALLOWANCE_KIB)
         };
         let share = |prover, seat| rq::escrow_total(prover, seat).unwrap().div_ceil(n);
         let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };

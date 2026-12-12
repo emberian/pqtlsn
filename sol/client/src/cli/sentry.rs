@@ -608,7 +608,7 @@ impl Sentry {
     /// many ([`answer::booking`]).
     pub fn booking(&self, ctx: &Ctx, names: &[(String, String)], out: &Out) -> Res<usize> {
         let p = self.version_probe(ctx, &names[0], out)?;
-        answer::booking(&self.version_requests(names)?, p.limits_for(names.len()), p.check())
+        answer::booking(&self.version_requests(names)?, p.limits_for(names.len()), p.check(), p.suite)
     }
 
     /// How many of `names` (crates.io readings, in order) the next session of this sentry's keeper
@@ -622,7 +622,7 @@ impl Sentry {
                 "a session reading {} {} books {} MiB, more than the {} MiB of the seat asked (--seat-memory-mib, or the profile's serve.memory_budget_mb for it)",
                 first.0,
                 first.1,
-                answer::booking(&requests[..1], p.limits_for(1), p.check()).unwrap_or(0) >> 20,
+                answer::booking(&requests[..1], p.limits_for(1), p.check(), p.suite).unwrap_or(0) >> 20,
                 budget >> 20
             )
         })
@@ -777,7 +777,7 @@ pub fn checksum_batch(per_response: usize) -> usize {
 pub fn batch_size(p: &answer::Probe, requests: &[pqtlsn_cli::notarize::Request], budget: usize) -> Res<Option<usize>> {
     let most = checksum_batch(p.bytes.div_ceil(p.responses.max(1))).min(requests.len());
     for n in (1..=most).rev() {
-        if answer::booking(&requests[..n], p.limits_for(n), p.check())? <= budget {
+        if answer::booking(&requests[..n], p.limits_for(n), p.check(), p.suite)? <= budget {
             return Ok(Some(n));
         }
     }
@@ -1293,7 +1293,7 @@ mod tests {
         use pqtlsn_mpc::daemon::{beyond_budget, session_memory, RESPONSE_LIMIT_BEYOND_MEMORY};
         let (p, requests) = squads_first_21();
         let stock = usize::try_from(pqtlsn_cli::daemon::DEFAULT_MEMORY_BUDGET_MB).unwrap() << 20;
-        let cfg = |n: usize| crate::answer::session_for(&requests[..n], p.limits_for(n), p.check()).unwrap();
+        let cfg = |n: usize| crate::answer::session_for(&requests[..n], p.limits_for(n), p.check(), p.suite).unwrap();
         assert_eq!(super::batch_size(&p, &requests, stock).unwrap(), Some(12));
         assert_eq!(beyond_budget(&cfg(12), stock), None, "the stock seat admits the batch");
         // One more is refused for good, for the response limit 13 documents need.

@@ -400,7 +400,7 @@ function ixFields(d) {
     case "WRITE": return [["offset", d.offset], ["bytes", d.bytes.length]];
     case "RELEASE": return [["masked secret", h("span", { class: "hash" }, hex(d.masked))], ["release token", h("span", { class: "hash" }, hex(d.token))]];
     case "OPEN": return [["budget", d.budget]];
-    case "CREATE_REQUEST": return [["server", ascii(d.server_name)], ["url", ascii(d.url)], ["prover fee", tokens(d.prover_fee)], ["seat fee", tokens(d.seat_fee)], ["queries", d.queries.length]];
+    case "CREATE_REQUEST": return [["server", ascii(d.server_name)], ["url", ascii(d.url)], ["suite", SUITES[d.suite]?.name ?? `0x13${d.suite.toString(16).padStart(2, "0")}`], ["prover fee", tokens(d.prover_fee)], ["seat fee", tokens(d.seat_fee)], ["queries", d.queries.length]];
     default: return d.error ? [["error", d.error]] : [];
   }
 }

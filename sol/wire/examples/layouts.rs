@@ -1073,16 +1073,26 @@ fn json_extra() {
     // The stock fee floors (`fees::Floors`), which the escrow page offers by default as the client
     // does (`answer::default_fees`), and what the rule counts in: the bytes past a byte limit a
     // prover can commit (`pqtlsn_wire::records::committed_ceiling`: one record of
-    // `request_consts.MAX_RECORD`).
+    // `request_consts.MAX_RECORD`). The check's terms by the suite the request declares, keyed by
+    // its `request_head` SUITE byte (`fees::SUITES`).
     let floors = |f: &Floors| {
-        json_ints(&[
-            ("BASE", f.base),
-            ("CHECKED", f.checked),
-            ("PER_KB", f.per_kb),
-            ("PER_REQUEST", f.per_request),
-            ("PER_RESPONSE_RECORD", f.per_response_record),
-            ("PER_RESPONSE_KB", f.per_response_kb),
-        ])
+        let by_suite: Vec<String> = fees::SUITES
+            .iter()
+            .map(|&suite| {
+                let t = f.of_suite(suite);
+                format!(
+                    "\"{suite}\":{}",
+                    json_ints(&[("CHECKED", t.checked), ("PER_RESPONSE_RECORD", t.per_response_record), ("PER_RESPONSE_KB", t.per_response_kb)])
+                )
+            })
+            .collect();
+        format!(
+            "{{\"BASE\":{},\"PER_KB\":{},\"PER_REQUEST\":{},\"BY_SUITE\":{{{}}}}}",
+            f.base,
+            f.per_kb,
+            f.per_request,
+            by_suite.join(",")
+        )
     };
     json_member(
         "fees",

@@ -220,7 +220,9 @@ impl<'a> Consumer<'a> {
         let mut request = pqtlsn_cli::notarize::Request::get(&a.url)?;
         request.headers.clone_from(&a.request.headers);
         request.data = a.request.body()?;
-        let probe = crate::answer::probe(std::slice::from_ref(&request), &crate::answer::server_roots(self.ctx)?)?;
+        // Its requests are checked pool requests: the suite they declare is the first of
+        // `chain_suites(true)` the server completes.
+        let probe = crate::answer::probe(std::slice::from_ref(&request), &crate::answer::server_roots(self.ctx)?, true)?;
         out.note(format!(
             "{name} ended its answer {}: the consumer's requests are checked {}",
             if probe.close_notify { "with close_notify" } else { "without close_notify" },
@@ -248,6 +250,7 @@ impl<'a> Consumer<'a> {
             requests: 1,
             max_records: limits.records,
             max_bytes: limits.bytes,
+            suite: probe.suite as u8,
         };
         let floors = [crate::answer::seat_entry(self.ctx, &seat).map_or(pqtlsn_sol_wire::fees::Floors::SEAT, |(_, e)| e.floors())];
         let (seat_floor, prover_floor) = crate::answer::default_fees(&floors, true, asked);
@@ -266,6 +269,7 @@ impl<'a> Consumer<'a> {
             d.extend(v.to_le_bytes());
         }
         d.push(probe.check() as u8);
+        d.push(probe.suite as u8);
         d.extend(limits.records.to_le_bytes());
         d.extend(limits.bytes.to_le_bytes());
         d.extend(seat);

@@ -28,7 +28,7 @@
 //! ```
 
 use pqtlsn_sol_wire::account::request as rq;
-use pqtlsn_sol_wire::fees::{Asked, Floors};
+use pqtlsn_sol_wire::fees::{Asked, Floors, SuiteFloors};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -141,11 +141,11 @@ pub struct Seat {
     /// journal beside it): present for a seat this machine runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<PathBuf>,
-    /// The least seat fee (DREGG base units) this seat works for. The six floors default to the
+    /// The least seat fee (DREGG base units) this seat works for. The nine floors default to the
     /// stock ones ([`Floors::SEAT`]: a session, under the check, a started KiB of template, a
     /// request after the first, and a response record and a response KiB beyond the allowance):
     /// the owner's session and template floors above the cost `pqtlsn_sol_wire::fees::cost`
-    /// models, the rest the model's; 0 in all six serves any fee.
+    /// models, the rest the model's; 0 in all nine serves any fee.
     #[serde(default = "seat_base", skip_serializing_if = "is_seat_base")]
     pub min_fee: u64,
     /// The least seat fee for a request under the response check, which costs the seat the check's
@@ -171,6 +171,15 @@ pub struct Seat {
     /// may have to open the whole response itself: a released request nobody opens pays nobody).
     #[serde(default = "seat_per_response_kb", skip_serializing_if = "is_seat_per_response_kb")]
     pub min_fee_per_response_kb: u64,
+    /// The three terms above for a request that declares TLS_AES_128_GCM_SHA256
+    /// (`pqtlsn_sol_wire::fees::SuiteFloors`), whose response check costs less; those above are
+    /// for one declaring TLS_CHACHA20_POLY1305_SHA256.
+    #[serde(default = "seat_checked_aes128", skip_serializing_if = "is_seat_checked_aes128")]
+    pub min_fee_checked_aes128: u64,
+    #[serde(default = "seat_per_response_record_aes128", skip_serializing_if = "is_seat_per_response_record_aes128")]
+    pub min_fee_per_response_record_aes128: u64,
+    #[serde(default = "seat_per_response_kb_aes128", skip_serializing_if = "is_seat_per_response_kb_aes128")]
+    pub min_fee_per_response_kb_aes128: u64,
     /// The most SOL (lamports) `seat run` spends opening one released request to its conclusion
     /// when nobody else has (an unopened release pays the seat nothing,
     /// `crate::finish::open_cost` prices the rest before it starts): the default,
@@ -203,11 +212,14 @@ impl Default for Seat {
             relay_map_ports: default_relay_map_ports(),
             keys: None,
             min_fee: Floors::SEAT.base,
-            min_fee_checked: Floors::SEAT.checked,
+            min_fee_checked: Floors::SEAT.by_suite[0].checked,
             min_fee_per_kb: Floors::SEAT.per_kb,
             min_fee_per_request: Floors::SEAT.per_request,
-            min_fee_per_response_record: Floors::SEAT.per_response_record,
-            min_fee_per_response_kb: Floors::SEAT.per_response_kb,
+            min_fee_per_response_record: Floors::SEAT.by_suite[0].per_response_record,
+            min_fee_per_response_kb: Floors::SEAT.by_suite[0].per_response_kb,
+            min_fee_checked_aes128: Floors::SEAT.by_suite[1].checked,
+            min_fee_per_response_record_aes128: Floors::SEAT.by_suite[1].per_response_record,
+            min_fee_per_response_kb_aes128: Floors::SEAT.by_suite[1].per_response_kb,
             open_lamports: seat_open_lamports(),
             serve: None,
             prover_accounts: BTreeMap::new(),
@@ -222,11 +234,20 @@ impl Seat {
     pub const fn floors(&self) -> Floors {
         Floors {
             base: self.min_fee,
-            checked: self.min_fee_checked,
             per_kb: self.min_fee_per_kb,
             per_request: self.min_fee_per_request,
-            per_response_record: self.min_fee_per_response_record,
-            per_response_kb: self.min_fee_per_response_kb,
+            by_suite: [
+                SuiteFloors {
+                    checked: self.min_fee_checked,
+                    per_response_record: self.min_fee_per_response_record,
+                    per_response_kb: self.min_fee_per_response_kb,
+                },
+                SuiteFloors {
+                    checked: self.min_fee_checked_aes128,
+                    per_response_record: self.min_fee_per_response_record_aes128,
+                    per_response_kb: self.min_fee_per_response_kb_aes128,
+                },
+            ],
         }
     }
 }
@@ -235,7 +256,7 @@ const fn seat_base() -> u64 {
     Floors::SEAT.base
 }
 const fn seat_checked() -> u64 {
-    Floors::SEAT.checked
+    Floors::SEAT.by_suite[0].checked
 }
 const fn seat_per_kb() -> u64 {
     Floors::SEAT.per_kb
@@ -246,7 +267,7 @@ const fn is_seat_base(v: &u64) -> bool {
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_seat_checked(v: &u64) -> bool {
-    *v == Floors::SEAT.checked
+    *v == Floors::SEAT.by_suite[0].checked
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_seat_per_kb(v: &u64) -> bool {
@@ -256,7 +277,7 @@ const fn prover_base() -> u64 {
     Floors::PROVER.base
 }
 const fn prover_checked() -> u64 {
-    Floors::PROVER.checked
+    Floors::PROVER.by_suite[0].checked
 }
 const fn prover_per_kb() -> u64 {
     Floors::PROVER.per_kb
@@ -267,7 +288,7 @@ const fn is_prover_base(v: &u64) -> bool {
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_prover_checked(v: &u64) -> bool {
-    *v == Floors::PROVER.checked
+    *v == Floors::PROVER.by_suite[0].checked
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_prover_per_kb(v: &u64) -> bool {
@@ -282,18 +303,39 @@ const fn is_seat_per_request(v: &u64) -> bool {
     *v == Floors::SEAT.per_request
 }
 const fn seat_per_response_record() -> u64 {
-    Floors::SEAT.per_response_record
+    Floors::SEAT.by_suite[0].per_response_record
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_seat_per_response_record(v: &u64) -> bool {
-    *v == Floors::SEAT.per_response_record
+    *v == Floors::SEAT.by_suite[0].per_response_record
 }
 const fn seat_per_response_kb() -> u64 {
-    Floors::SEAT.per_response_kb
+    Floors::SEAT.by_suite[0].per_response_kb
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_seat_per_response_kb(v: &u64) -> bool {
-    *v == Floors::SEAT.per_response_kb
+    *v == Floors::SEAT.by_suite[0].per_response_kb
+}
+const fn seat_checked_aes128() -> u64 {
+    Floors::SEAT.by_suite[1].checked
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_checked_aes128(v: &u64) -> bool {
+    *v == Floors::SEAT.by_suite[1].checked
+}
+const fn seat_per_response_record_aes128() -> u64 {
+    Floors::SEAT.by_suite[1].per_response_record
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_response_record_aes128(v: &u64) -> bool {
+    *v == Floors::SEAT.by_suite[1].per_response_record
+}
+const fn seat_per_response_kb_aes128() -> u64 {
+    Floors::SEAT.by_suite[1].per_response_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_seat_per_response_kb_aes128(v: &u64) -> bool {
+    *v == Floors::SEAT.by_suite[1].per_response_kb
 }
 const fn seat_open_lamports() -> u64 {
     crate::finish::SEAT_OPEN_LAMPORTS
@@ -310,18 +352,39 @@ const fn is_prover_per_request(v: &u64) -> bool {
     *v == Floors::PROVER.per_request
 }
 const fn prover_per_response_record() -> u64 {
-    Floors::PROVER.per_response_record
+    Floors::PROVER.by_suite[0].per_response_record
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_prover_per_response_record(v: &u64) -> bool {
-    *v == Floors::PROVER.per_response_record
+    *v == Floors::PROVER.by_suite[0].per_response_record
 }
 const fn prover_per_response_kb() -> u64 {
-    Floors::PROVER.per_response_kb
+    Floors::PROVER.by_suite[0].per_response_kb
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_prover_per_response_kb(v: &u64) -> bool {
-    *v == Floors::PROVER.per_response_kb
+    *v == Floors::PROVER.by_suite[0].per_response_kb
+}
+const fn prover_checked_aes128() -> u64 {
+    Floors::PROVER.by_suite[1].checked
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_checked_aes128(v: &u64) -> bool {
+    *v == Floors::PROVER.by_suite[1].checked
+}
+const fn prover_per_response_record_aes128() -> u64 {
+    Floors::PROVER.by_suite[1].per_response_record
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_response_record_aes128(v: &u64) -> bool {
+    *v == Floors::PROVER.by_suite[1].per_response_record
+}
+const fn prover_per_response_kb_aes128() -> u64 {
+    Floors::PROVER.by_suite[1].per_response_kb
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_prover_per_response_kb_aes128(v: &u64) -> bool {
+    *v == Floors::PROVER.by_suite[1].per_response_kb
 }
 
 const fn default_relay_wait_s() -> u64 {
@@ -404,8 +467,8 @@ fn is_zero(v: &u64) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prover {
-    /// The least prover fee (DREGG base units) it answers for. The six floors default to the
-    /// stock ones ([`Floors::PROVER`], made as a seat's: [`Seat::min_fee`]); 0 in all six answers
+    /// The least prover fee (DREGG base units) it answers for. The nine floors default to the
+    /// stock ones ([`Floors::PROVER`], made as a seat's: [`Seat::min_fee`]); 0 in all nine answers
     /// for any fee.
     #[serde(default = "prover_base", skip_serializing_if = "is_prover_base")]
     pub min_fee: u64,
@@ -429,6 +492,15 @@ pub struct Prover {
     /// (`pqtlsn_sol_wire::fees::ALLOWANCE_KIB`): uploading and opening it too.
     #[serde(default = "prover_per_response_kb", skip_serializing_if = "is_prover_per_response_kb")]
     pub min_fee_per_response_kb: u64,
+    /// The three terms above for a request that declares TLS_AES_128_GCM_SHA256
+    /// (`pqtlsn_sol_wire::fees::SuiteFloors`), whose response check costs less; those above are
+    /// for one declaring TLS_CHACHA20_POLY1305_SHA256.
+    #[serde(default = "prover_checked_aes128", skip_serializing_if = "is_prover_checked_aes128")]
+    pub min_fee_checked_aes128: u64,
+    #[serde(default = "prover_per_response_record_aes128", skip_serializing_if = "is_prover_per_response_record_aes128")]
+    pub min_fee_per_response_record_aes128: u64,
+    #[serde(default = "prover_per_response_kb_aes128", skip_serializing_if = "is_prover_per_response_kb_aes128")]
+    pub min_fee_per_response_kb_aes128: u64,
     /// The largest bond (DREGG base units) it posts with a commitment.
     #[serde(default = "default_max_bond")]
     pub max_bond: u64,
@@ -457,11 +529,14 @@ impl Default for Prover {
     fn default() -> Self {
         Self {
             min_fee: Floors::PROVER.base,
-            min_fee_checked: Floors::PROVER.checked,
+            min_fee_checked: Floors::PROVER.by_suite[0].checked,
             min_fee_per_kb: Floors::PROVER.per_kb,
             min_fee_per_request: Floors::PROVER.per_request,
-            min_fee_per_response_record: Floors::PROVER.per_response_record,
-            min_fee_per_response_kb: Floors::PROVER.per_response_kb,
+            min_fee_per_response_record: Floors::PROVER.by_suite[0].per_response_record,
+            min_fee_per_response_kb: Floors::PROVER.by_suite[0].per_response_kb,
+            min_fee_checked_aes128: Floors::PROVER.by_suite[1].checked,
+            min_fee_per_response_record_aes128: Floors::PROVER.by_suite[1].per_response_record,
+            min_fee_per_response_kb_aes128: Floors::PROVER.by_suite[1].per_response_kb,
             max_bond: default_max_bond(),
             servers: None,
             seats: Vec::new(),
@@ -570,11 +645,20 @@ impl Prover {
     pub const fn floors(&self) -> Floors {
         Floors {
             base: self.min_fee,
-            checked: self.min_fee_checked,
             per_kb: self.min_fee_per_kb,
             per_request: self.min_fee_per_request,
-            per_response_record: self.min_fee_per_response_record,
-            per_response_kb: self.min_fee_per_response_kb,
+            by_suite: [
+                SuiteFloors {
+                    checked: self.min_fee_checked,
+                    per_response_record: self.min_fee_per_response_record,
+                    per_response_kb: self.min_fee_per_response_kb,
+                },
+                SuiteFloors {
+                    checked: self.min_fee_checked_aes128,
+                    per_response_record: self.min_fee_per_response_record_aes128,
+                    per_response_kb: self.min_fee_per_response_kb_aes128,
+                },
+            ],
         }
     }
 }
@@ -859,7 +943,7 @@ mine = "FB5y"
         let p: Profiles = toml::from_str(ONE).unwrap();
         assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::SEAT);
         assert_eq!(toml::from_str::<Prover>("poll_s = 5").unwrap().floors(), Floors::PROVER);
-        let free = ONE.replacen("tcp = \"127.0.0.1:47910\"", "tcp = \"127.0.0.1:47910\"\nmin_fee = 0\nmin_fee_checked = 0\nmin_fee_per_kb = 0\nmin_fee_per_request = 0\nmin_fee_per_response_record = 0\nmin_fee_per_response_kb = 0", 1);
+        let free = ONE.replacen("tcp = \"127.0.0.1:47910\"", "tcp = \"127.0.0.1:47910\"\nmin_fee = 0\nmin_fee_checked = 0\nmin_fee_per_kb = 0\nmin_fee_per_request = 0\nmin_fee_per_response_record = 0\nmin_fee_per_response_kb = 0\nmin_fee_checked_aes128 = 0\nmin_fee_per_response_record_aes128 = 0\nmin_fee_per_response_kb_aes128 = 0", 1);
         let p: Profiles = toml::from_str(&free).unwrap();
         assert_eq!(p.profiles["local"].seats["mine"].floors(), Floors::NONE);
         let text = toml::to_string_pretty(&p).unwrap();

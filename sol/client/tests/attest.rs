@@ -1181,6 +1181,8 @@ impl W {
         // The consumer's requests are checked, as `pqtlsn-sol consumer init` makes them; tags only,
         // as for a server whose answer does not end with close_notify (the records here do not).
         d.push(rq::CHECK_TAGS);
+        // The suite they declare: the records here are sealed under ChaCha20-Poly1305.
+        d.push(rq::SUITE_CHACHA20_POLY1305);
         let (records, bytes) = rq::default_limits(1);
         d.extend(records.to_le_bytes());
         d.extend(bytes.to_le_bytes());
@@ -1851,7 +1853,7 @@ fn test_pki_a_seat_nobody_listed_serves_the_watchtower_by_its_measurement_and_is
         prover_pay: rq::PAY_ON_ANSWER,
         check: 0,
         engines: rq::ENGINES_ANY,
-        answer: 0,
+        answer: 0, suite: pqtlsn_sol_wire::account::request::SUITE_CHACHA20_POLY1305,
         recipient: [0; 32],
         n_requests: 1,
         max_response_records: 0,
@@ -2035,7 +2037,7 @@ fn test_pki_a_keeper_with_no_prover_names_a_listed_one_and_all_three_are_paid() 
         prover_pay: rq::PAY_ON_ANSWER,
         check: 0,
         engines: rq::ENGINES_AUTHENTICATED_ONLY,
-        answer: 0,
+        answer: 0, suite: pqtlsn_sol_wire::account::request::SUITE_CHACHA20_POLY1305,
         recipient: [0; 32],
         n_requests: 1,
         max_response_records: 0,

@@ -396,7 +396,7 @@ impl World {
             prover_pay: rq::PAY_ON_ANSWER,
             check: 0,
             engines: rq::ENGINES_ANY,
-            answer: 0,
+            answer: 0, suite: pqtlsn_sol_wire::account::request::SUITE_CHACHA20_POLY1305,
             recipient: [0; 32],
             n_requests: 1,
             max_response_records: 0,

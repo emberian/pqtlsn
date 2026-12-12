@@ -681,8 +681,8 @@ fn the_probe_chooses_the_check_by_the_servers_close_notify() {
     let w = world();
     let _g = support::serial();
     let roots = answer::server_roots(&ctx(w, "req")).unwrap();
-    let closing = answer::probe(&question(w.closing, vec![], true, None).requests, &roots).unwrap();
-    let unclosed = answer::probe(&question(w.unclosed, vec![], true, None).requests, &roots).unwrap();
+    let closing = answer::probe(&question(w.closing, vec![], true, None).requests, &roots, true).unwrap();
+    let unclosed = answer::probe(&question(w.unclosed, vec![], true, None).requests, &roots, true).unwrap();
     assert_eq!((closing.close_notify, closing.check()), (true, Check::TagsAndClose));
     assert_eq!((unclosed.close_notify, unclosed.check()), (false, Check::Tags));
     let a = w.seats["a"];
@@ -730,10 +730,12 @@ fn a_checked_pool_request_of_a_server_that_refuses_chacha20_is_answered_under_ae
     let _g = support::serial();
     let a = w.seats["a"];
     let roots = answer::server_roots(&ctx(w, "req")).unwrap();
-    let probed = answer::probe(&question(w.aes, vec![], true, None).requests, &roots).unwrap();
+    let probed = answer::probe(&question(w.aes, vec![], true, None).requests, &roots, true).unwrap();
     assert_eq!((probed.suite, probed.check()), (Suite::Aes128GcmSha256, Check::TagsAndClose));
-    let closing = answer::probe(&question(w.closing, vec![], true, None).requests, &roots).unwrap();
-    assert_eq!(closing.suite, Suite::ChaCha20Poly1305Sha256, "ChaCha20-Poly1305 first where the server takes it");
+    let closing = answer::probe(&question(w.closing, vec![], true, None).requests, &roots, true).unwrap();
+    assert_eq!(closing.suite, Suite::ChaCha20Poly1305Sha256, "a checked request's probe offers AES-128-GCM first; this server completes only ChaCha20-Poly1305");
+    let unchecked = answer::probe(&question(w.aes, vec![], true, None).requests, &roots, false).unwrap();
+    assert_eq!(unchecked.suite, Suite::Aes128GcmSha256, "an unchecked request's probe offers ChaCha20-Poly1305 first; this server completes only AES-128-GCM");
     let q = question(w.aes, vec![a], true, None);
     let made = create(w, &q);
     let req = made.request;
@@ -1749,9 +1751,9 @@ fn the_probe_refuses_a_batch_the_server_does_not_keep_alive() {
     let w = world();
     let _g = support::serial();
     let roots = answer::server_roots(&ctx(w, "probe")).unwrap();
-    let kept = answer::probe_list(&batch_question(w.kept, vec![], 4).requests, &roots).unwrap();
+    let kept = answer::probe_list(&batch_question(w.kept, vec![], 4).requests, &roots, true).unwrap();
     assert_eq!((kept.requests, kept.responses, kept.records, kept.close_notify), (4, 4, 13, true));
-    let closed = answer::probe_list(&batch_question(w.kept_one, vec![], 4).requests, &roots).unwrap_err();
+    let closed = answer::probe_list(&batch_question(w.kept_one, vec![], 4).requests, &roots, true).unwrap_err();
     assert!(closed.contains("answered 1 of the 4"), "{closed}");
     let a = w.seats["a"];
     let n = w.v.landed.lock().unwrap().len();
@@ -2030,7 +2032,7 @@ fn a_keepers_batch_sized_for_a_stock_seat_is_admitted_and_one_more_is_refused_fo
     let req = answer::create(&c, &q, &out).unwrap().request;
     let e = answer::answer(&c, &req, &q, &out).unwrap_err();
     assert!(e.contains(RESPONSE_LIMIT_BEYOND_MEMORY_WHY) || e.contains(SESSION_BEYOND_MEMORY_WHY), "{e}");
-    let booked = answer::booking(&q.requests, p.limits_for(n + 1), p.check()).unwrap();
+    let booked = answer::booking(&q.requests, p.limits_for(n + 1), p.check(), p.suite).unwrap();
     assert_eq!(budgets.refused(&e, &[a], booked), vec![a]);
     assert_eq!(batch_size(&p, &all, budgets.of(&c, &a)).unwrap(), Some(n), "the next batch for it is the admitted size");
 }

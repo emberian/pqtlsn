@@ -357,7 +357,7 @@ impl World {
             prover_pay: rq::PAY_ON_ANSWER,
             check: 0,
             engines: pqtlsn_sol_wire::policy::Engines::default_for(pqtlsn_sol_wire::policy::Mode::Pool) as u8,
-            answer: 0,
+            answer: 0, suite: pqtlsn_sol_wire::account::request::SUITE_CHACHA20_POLY1305,
             recipient: [0; 32],
             n_requests: 1,
             max_response_records: 0,
@@ -2032,6 +2032,7 @@ fn consumer_close_returns_the_consumer_and_its_policy_rent_to_the_admin() {
         init.extend(v.to_le_bytes());
     }
     init.push(0);
+    init.push(pqtlsn_sol_wire::account::request::SUITE_CHACHA20_POLY1305);
     let (records, bytes) = pqtlsn_sol_wire::account::request::default_limits(1);
     init.extend(records.to_le_bytes());
     init.extend(bytes.to_le_bytes());

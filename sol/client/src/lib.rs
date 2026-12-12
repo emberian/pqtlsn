@@ -662,7 +662,7 @@ mod tests {
             prover_pay: 0,
             check: 0,
             engines: request::ENGINES_AUTHENTICATED_ONLY,
-            answer: 0,
+            answer: 0, suite: pqtlsn_sol_wire::account::request::SUITE_CHACHA20_POLY1305,
             recipient: [0; 32],
             n_requests: 1,
             max_response_records: 0,

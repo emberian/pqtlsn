@@ -695,7 +695,7 @@ mod tests {
         let s =
             spec(&body(json!({ "check": "tags", "engine": "resumption", "pool": true, "prover_fee": 9, "pay_on_match": true })), 300, false).unwrap();
         assert!(s.question.check.is_none() && s.question.pool.is_none(), "self-proving, the default check (none)");
-        let asked = s.question.policy(policy::Check::Off);
+        let asked = s.question.policy(policy::Check::Off, pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256);
         assert_eq!(
             asked,
             policy::Request {
@@ -704,6 +704,7 @@ mod tests {
                 prover_pay: policy::ProverPay::OnAnswer,
                 engines: policy::Engines::Any,
                 answer: policy::Answer::Public,
+                suite: pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256,
             }
         );
         assert_eq!(policy::request(&asked), Ok(()));

@@ -270,6 +270,7 @@ impl World {
             check: r.check as u8,
             engines: r.engines as u8,
             answer: r.answer as u8,
+            suite: r.suite as u8,
             recipient: if r.answer == policy::Answer::Sealed { recipient().pubkey() } else { [0; 32] },
             n_requests: 1,
             max_response_records: 0,

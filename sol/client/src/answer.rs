@@ -144,7 +144,7 @@ impl Question {
     /// the table's default for its mode ([`Engines::default_for`]: a pool request takes only the
     /// authenticated engine, a self-proving one either), which no client changes.
     #[must_use]
-    pub fn policy(&self, check: Check) -> policy::Request {
+    pub fn policy(&self, check: Check, suite: pqtlsn_wire::table::Suite) -> policy::Request {
         let mode = if self.pool.is_some() { Mode::Pool } else { Mode::SelfProving };
         policy::Request {
             mode,
@@ -152,6 +152,7 @@ impl Question {
             prover_pay: if self.pool.as_ref().is_some_and(|p| p.pay_on_match) { ProverPay::OnMatch } else { ProverPay::OnAnswer },
             engines: Engines::default_for(mode),
             answer: self.answer(),
+            suite,
         }
     }
 
@@ -270,7 +271,7 @@ pub fn presented_key(ctx: &Ctx, url: &notarize::HttpsUrl, accepted: &[[u8; 32]])
 /// session's will be.
 pub fn server_key_at(url: &notarize::HttpsUrl, roots: &[Vec<u8>]) -> Res<[u8; 32]> {
     let get = pqtlsn_tls::http::build_get_request(&url.host_header(), "/", &[]).map_err(|e| e.to_string())?;
-    let (n, _) = clear_send_chain(url, &[pqtlsn_mpc::notarize::Request::new(&get, &[])], roots)?;
+    let (n, _) = clear_send_chain(url, &[pqtlsn_mpc::notarize::Request::new(&get, &[])], roots, false)?;
     n.flight
         .certificate_chain
         .first()
@@ -278,22 +279,33 @@ pub fn server_key_at(url: &notarize::HttpsUrl, roots: &[Vec<u8>]) -> Res<[u8; 32
         .ok_or_else(|| format!("{}: no server key in the certificate chain", url.host))
 }
 
-/// The suites a session for a request runs, in the order the client offers them to a server:
-/// ChaCha20-Poly1305 where the server completes it (the cheaper to open on-chain, and the one the
-/// response check reads), AES-128-GCM where it does not (`policy::Rule::ChainSuite`; FIPS-mode
-/// front ends refuse ChaCha20).
-pub const CHAIN_SUITES: [pqtlsn_crypto::tls13::CipherSuite; 2] =
-    [pqtlsn_crypto::tls13::CipherSuite::ChaCha20Poly1305Sha256, pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256];
+/// The suites a request may declare (`policy::Rule::ChainSuite`), in the order its client tries
+/// them on the server, the first it completes being the one the request declares and its fees are
+/// priced by: for a request under the response check AES-128-GCM first, whose check costs a
+/// fraction of ChaCha20-Poly1305's in traffic (`pqtlsn_sol_wire::fees::PER_RESPONSE_RECORD_KB`);
+/// for an unchecked one ChaCha20-Poly1305 first, the cheaper to make the request in and to open
+/// on-chain. The one place the suite is chosen.
+#[must_use]
+pub const fn chain_suites(checked: bool) -> [pqtlsn_crypto::tls13::CipherSuite; 2] {
+    use pqtlsn_crypto::tls13::CipherSuite::{Aes128GcmSha256, ChaCha20Poly1305Sha256};
+    if checked {
+        [Aes128GcmSha256, ChaCha20Poly1305Sha256]
+    } else {
+        [ChaCha20Poly1305Sha256, Aes128GcmSha256]
+    }
+}
 
-/// [`notarize::clear_send`] under the first of [`CHAIN_SUITES`] the server completes, and that suite.
+/// [`notarize::clear_send`] under the first of [`chain_suites`] the server completes, and that
+/// suite.
 fn clear_send_chain(
     url: &notarize::HttpsUrl,
     list: &[pqtlsn_mpc::notarize::Request],
     roots: &[Vec<u8>],
+    checked: bool,
 ) -> Res<(pqtlsn_mpc::notarize::Notarized, pqtlsn_wire::table::Suite)> {
     use pqtlsn_crypto::tls13::NamedGroup;
     let mut errors = Vec::new();
-    for suite in CHAIN_SUITES {
+    for suite in chain_suites(checked) {
         match notarize::clear_send(url, list, NamedGroup::X25519MlKem768, suite, roots) {
             Ok(n) => return Ok((n, pqtlsn_wire::table::Suite::from_id(suite.id()).ok_or("a suite with no table value")?)),
             Err(e) => errors.push(format!("{}: {e}", suite.name())),
@@ -306,8 +318,8 @@ fn clear_send_chain(
 /// requests sent in the clear as the session will send them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Probe {
-    /// The suite it completed, the first of [`CHAIN_SUITES`] it takes: what a session for the
-    /// request runs.
+    /// The suite it completed, the first of [`chain_suites`] it takes: what the request declares,
+    /// and a session for it runs.
     pub suite: pqtlsn_wire::table::Suite,
     /// SHA-256 of the key (SPKI) it presents, its chain checked under the profile's roots.
     pub spki: [u8; 32],
@@ -364,11 +376,12 @@ impl Probe {
 /// pinned addresses if it has them), one a second as the session's driver sends them, its chain
 /// checked under `roots` (none: the Mozilla roots) as the session's will be: the key it presents,
 /// whether its answer ended with `close_notify`, how many whole responses came back, and the
-/// answer's records and bytes, read as a session reads it.
-pub fn probe(requests: &[Request], roots: &[Vec<u8>]) -> Res<Probe> {
+/// answer's records and bytes, read as a session reads it; under the suite a request `checked` or
+/// not declares ([`chain_suites`]).
+pub fn probe(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Probe> {
     let list = notarize::mpc_requests(requests)?;
     let url = &requests[0].url;
-    let (n, suite) = clear_send_chain(url, &list, roots)?;
+    let (n, suite) = clear_send_chain(url, &list, roots, checked)?;
     let spki = n
         .flight
         .certificate_chain
@@ -391,8 +404,8 @@ pub fn probe(requests: &[Request], roots: &[Vec<u8>]) -> Res<Probe> {
 
 /// [`probe`], refused for a list the server does not answer whole on one connection: a request
 /// made of it would never be answered.
-pub fn probe_list(requests: &[Request], roots: &[Vec<u8>]) -> Res<Probe> {
-    let p = probe(requests, roots)?;
+pub fn probe_list(requests: &[Request], roots: &[Vec<u8>], checked: bool) -> Res<Probe> {
+    let p = probe(requests, roots, checked)?;
     if !p.kept_alive() {
         return Err(format!(
             "{} answered {} of the {} requests whole on one connection{}: it does not keep a connection alive for this list, so no session could answer it",
@@ -418,7 +431,8 @@ pub fn keeper_probe(ctx: &Ctx, requests: &[Request], out: &Out) -> Res<Probe> {
     if let Some((_, _, p)) = PROBED.lock().expect("not poisoned").iter().find(|(h, pt, p)| *h == host && *pt == port && p.requests >= want) {
         return Ok(*p);
     }
-    let p = probe_list(&requests[..want], &server_roots(ctx)?)?;
+    // A keeper's requests are pool requests, checked (`keeper_check`).
+    let p = probe_list(&requests[..want], &server_roots(ctx)?, true)?;
     out.note(format!(
         "{host} answered {} request{} in {} records, {} B, and ended {}: this keeper's requests to it are checked {}",
         p.requests,
@@ -435,14 +449,15 @@ pub fn keeper_probe(ctx: &Ctx, requests: &[Request], out: &Out) -> Res<Probe> {
 }
 
 /// The configuration of [`attempt`]'s session for a request of `requests` (to one server)
-/// declaring `limits` under `check`: two parties, the authenticated engine, a public answer's
-/// release order, the
-/// requests' count and longest record ([`notarize::session_config`]), and the request's limits with
-/// the relay ceiling they need ([`chain::configure`]). What its seat admits it by.
-pub fn session_for(requests: &[Request], limits: Limits, check: Check) -> Res<pqtlsn_mpc::session::Config> {
+/// declaring `limits` and `suite` under `check`: two parties, the authenticated engine, a public
+/// answer's release order, the requests' count and longest record ([`notarize::session_config`]),
+/// and the request's limits with the relay ceiling they need ([`chain::configure`]). What its seat
+/// admits it by.
+pub fn session_for(requests: &[Request], limits: Limits, check: Check, suite: pqtlsn_wire::table::Suite) -> Res<pqtlsn_mpc::session::Config> {
     use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
     let o = Options { engine: pqtlsn_mpc::session::Engine::Authenticated, ..Options::default() };
-    let mut cfg = notarize::session_config(requests, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, o.mode, &o)?;
+    let suite = CipherSuite::from_id(suite.id()).ok_or("a suite this build does not know")?;
+    let mut cfg = notarize::session_config(requests, NamedGroup::X25519MlKem768, suite, o.mode, &o)?;
     // A keeper's requests are pool requests, whose answer is public (`policy::Rule::PoolSealed`).
     cfg.release = policy::Answer::Public.release();
     cfg.response_check = pqtlsn_mpc::session::ResponseCheck::from_byte(check as u8).ok_or("a response check this build does not know")?;
@@ -452,10 +467,11 @@ pub fn session_for(requests: &[Request], limits: Limits, check: Check) -> Res<pq
 }
 
 /// The memory a seat books for that session ([`session_for`]): `pqtlsn_mpc::daemon::session_memory`,
-/// what its admission and its "never fits" refusal go by. What a keeper sizes a batch by against a
-/// seat's budget (`cli::sentry::batch_size`).
-pub fn booking(requests: &[Request], limits: Limits, check: Check) -> Res<usize> {
-    Ok(pqtlsn_mpc::daemon::session_memory(&session_for(requests, limits, check)?))
+/// the one function its admission and its "never fits" refusal go by, under the suite the
+/// request declares. What a keeper sizes a batch by against a seat's budget
+/// (`cli::sentry::batch_size`).
+pub fn booking(requests: &[Request], limits: Limits, check: Check, suite: pqtlsn_wire::table::Suite) -> Res<usize> {
+    Ok(pqtlsn_mpc::daemon::session_memory(&session_for(requests, limits, check, suite)?))
 }
 
 /// A request made.
@@ -567,11 +583,13 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
     let url = q.url();
     let host = &q.server().host;
     let n_requests = q.n_requests();
-    // The requests go to the server in the clear first, as the session will send them, whenever
-    // the request's check or limits come from what it answers, and for a list, which the server
-    // must answer whole on one connection.
-    let probed = if (q.check.is_none() && q.pool.is_some()) || q.limits.is_none() || n_requests > 1 {
-        let p = probe_list(&q.requests, &server_roots(ctx)?)?;
+    // The requests go to the server in the clear first, as the session will send them: the suite
+    // the request declares is the first the server completes ([`chain_suites`]: AES-128-GCM first
+    // for a checked request), its check and limits (unless named) come from what it answers, and
+    // a list must be answered whole on one connection.
+    let checked = q.check.map_or(q.pool.is_some(), |c| c != Check::Off);
+    let probed = {
+        let p = probe_list(&q.requests, &server_roots(ctx)?, checked)?;
         out.note(format!(
             "{host} answered {} request{} under {} in {} records, {} B, ending {}",
             p.requests,
@@ -582,9 +600,8 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
             if p.close_notify { "with close_notify" } else { "without close_notify" },
         ));
         Some(p)
-    } else {
-        None
     };
+    let suite = probed.map_or(pqtlsn_wire::table::Suite::ChaCha20Poly1305Sha256, |p| p.suite);
     let spki = match (q.spki_sha256, probed) {
         (Some(s), _) => s,
         (None, Some(p)) => p.spki,
@@ -610,7 +627,7 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
     if q.spki_sha256.is_none() {
         out.note(format!("pinning {host}'s key as it presents it now: SPKI SHA-256 {}", pqtlsn_crypto::hex(&spki)));
     }
-    let policy = q.policy(check);
+    let policy = q.policy(check, suite);
     policy::request(&policy).map_err(|rule| rule.why().to_string())?;
     let pool = q.pool.as_ref();
     let (slot, _) = ctx.chain.clock()?;
@@ -621,6 +638,7 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         requests: n_requests,
         max_records: stored(u32::from(limits.records), u32::from(rq::LARGEST_RECORDS)) as u16,
         max_bytes: stored(limits.bytes, rq::MAX_BUFFER),
+        suite: suite as u8,
     };
     let floors: Vec<Floors> = q.seats.iter().map(|s| seat_entry(ctx, s).map_or(Floors::SEAT, |(_, e)| e.floors())).collect();
     let (seat_floor, prover_floor) = default_fees(&floors, pool.is_some(), asked);
@@ -649,6 +667,7 @@ pub fn create_with(ctx: &Ctx, q: &Question, lead: &[Instruction], out: &Out) -> 
         check: check as u8,
         engines: policy.engines as u8,
         answer: policy.answer as u8,
+        suite: suite as u8,
         recipient: q.sealed_to.unwrap_or([0; 32]),
         n_requests,
         max_response_records: limits.records,
@@ -1564,11 +1583,22 @@ fn session(
         seat_idle: chain::hold_wait() + d.phase + d.idle,
         in_process_seat: None,
     };
-    let options =
-        Options { engine, prover_seed: Some(prover_seed(ctx, out)?), roots: server_roots(ctx)?, deferred: Some(deferred), ..Options::default() };
+    // The session runs the suite the request declares (`policy::Rule::DeclaredSuite`): the only
+    // one offered to the server, and the only one a prepared session is taken for.
+    let declared = reg.cipher_suite().ok_or("the request declares a suite this build does not know")?;
+    let suite = if declared == pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256 { notarize::SuiteChoice::Aes128 } else { notarize::SuiteChoice::Chacha20 };
+    let options = Options {
+        engine,
+        suite,
+        prover_seed: Some(prover_seed(ctx, out)?),
+        roots: server_roots(ctx)?,
+        deferred: Some(deferred),
+        ..Options::default()
+    };
     if let (Reach::Tcp(at), Some(pool)) = (&reach, warm) {
         let fits = |had: &pqtlsn_mpc::session::Config| {
-            notarize::session_config(&q.requests, had.group, had.suite, had.mode, &options).is_ok_and(|want| notarize::prepared_fits(had, &want))
+            had.suite == declared
+                && notarize::session_config(&q.requests, had.group, had.suite, had.mode, &options).is_ok_and(|want| notarize::prepared_fits(had, &want))
         };
         let taken = pool.take(seat, &link, q.server(), &options.roots, WARM_WAIT, fits);
         for e in pool.events() {

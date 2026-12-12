@@ -367,8 +367,8 @@ impl Pool {
 
 /// A session of `engine` with the first seat of `q`, prepared on a thread of its own while the
 /// request is created ([`Pool::one`]), for a request under the response check whose first seat is
-/// a daemon this profile dials and whose account names a link key; its group and suite are the ones a cold session would choose
-/// (one probe handshake with the server, which the session then does not repeat). A seat that
+/// a daemon this profile dials and whose account names a link key; its group and suite are the ones the request will declare
+/// and a cold session would run (one probe handshake with the server, which the session then does not repeat). A seat that
 /// prepares no session for this prover's key refuses it, and the session runs cold after the
 /// request is created, as it would have.
 pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine: pqtlsn_mpc::session::Engine, out: &crate::out::Out) -> Option<Pool> {
@@ -382,9 +382,12 @@ pub fn prepare_ahead(ctx: &crate::ctx::Ctx, q: &crate::answer::Question, engine:
     let seat = q.seats[0];
     let crate::answer::Reach::Tcp(tcp) = crate::answer::reach(ctx, &seat).ok()? else { return None };
     let roots = crate::answer::server_roots(ctx).ok()?;
-    let (group, suite) =
-        pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, pqtlsn_cli::notarize::SuiteChoice::Auto, &roots)
-            .ok()?;
+    // The suite the request will declare: the first of `answer::chain_suites` (a checked request's
+    // order) the server completes.
+    let (group, suite) = crate::answer::chain_suites(true).iter().find_map(|s| {
+        let choice = if *s == CipherSuite::Aes128GcmSha256 { pqtlsn_cli::notarize::SuiteChoice::Aes128 } else { pqtlsn_cli::notarize::SuiteChoice::Chacha20 };
+        pqtlsn_cli::notarize::choose_group(q.server(), pqtlsn_cli::notarize::GroupChoice::Auto, choice, &roots).ok()
+    })?;
     let list = pqtlsn_cli::notarize::mpc_requests(&q.requests).ok()?;
     let class = Class {
         engine,

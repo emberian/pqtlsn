@@ -248,6 +248,8 @@ struct Terms {
     /// `rq::ANSWER` and `rq::RECIPIENT`: public (and none) unless a test seals the answer.
     answer: u8,
     recipient: [u8; 32],
+    /// `rq::SUITE`: the suite the request declares, ChaCha20-Poly1305 unless a test says otherwise.
+    suite: u8,
 }
 
 struct World {
@@ -515,6 +517,7 @@ impl World {
             deadline_in: DEADLINE_IN,
             answer: rq::ANSWER_PUBLIC,
             recipient: [0; 32],
+            suite: rq::SUITE_CHACHA20_POLY1305,
         }
     }
 
@@ -576,6 +579,7 @@ impl World {
             check: t.check,
             engines: t.engines,
             answer: t.answer,
+            suite: t.suite,
             recipient: t.recipient,
             n_requests: t.texts.len() as u8,
             max_response_records: t.limits.0,
@@ -2022,8 +2026,9 @@ fn uncommitted(d: &[u8]) -> bool {
 /// attempt's own bookkeeping (`ATTEMPT`, `OPENED_SLOT`, `STRUCK`, which `Commit` never writes): the
 /// set is derived from the account before and after the `Commit`, not listed, so a field `Commit`
 /// gains is covered at once. The `Commit` here sets every field it can at once: an attested seat
-/// (the appraisal), a session that crosses the record limit (`OVER`), the serving seat's link key
-/// and the suite; each is checked nonzero after it, so the derivation covers them. The sealed
+/// (the appraisal), a session that crosses the record limit (`OVER`) and the serving seat's link
+/// key; each is checked nonzero after it, so the derivation covers them. The suite is the
+/// request's own, declared at `CreateRequest`: no `Commit` writes it and `Reopen` keeps it. The sealed
 /// fields are the sealed reopen's (`a_sealed_commitment_left_unreleased_reopens_with_its_sealed_fields_zeroed`).
 #[test]
 fn a_reopen_undoes_every_byte_the_commit_wrote() {
@@ -2038,7 +2043,7 @@ fn a_reopen_undoes_every_byte_the_commit_wrote() {
     w.serve(0, &p, &req, &s, true).unwrap();
     let committed = w.data(&req);
     for (what, at, n) in
-        [("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32), ("SUITE", rq::SUITE, 1), ("OVER", rq::OVER, 1), ("APPRAISAL", rq::APPRAISAL, wa::appraisal::LEN)]
+        [("SEAT_LINK_KEY", rq::SEAT_LINK_KEY, 32), ("OVER", rq::OVER, 1), ("APPRAISAL", rq::APPRAISAL, wa::appraisal::LEN)]
     {
         assert!(committed[at..at + n].iter().any(|x| *x != 0), "{what} is set by this Commit");
     }
@@ -2052,6 +2057,8 @@ fn a_reopen_undoes_every_byte_the_commit_wrote() {
     let left: Vec<usize> = changed.iter().copied().filter(|&i| reopened[i] != before[i]).collect();
     assert_eq!(left, Vec::<usize>::new(), "bytes of the request account Commit wrote and Reopen left");
     assert!(uncommitted(&reopened) && reopened[rq::STATE] == rq::OPEN);
+    let c = rq::SUITE_CHACHA20_POLY1305;
+    assert_eq!((before[rq::SUITE], committed[rq::SUITE], reopened[rq::SUITE]), (c, c, c), "the declared suite, kept across the attempt");
 }
 
 fn attempt(d: &[u8]) -> u32 {
@@ -3426,10 +3433,10 @@ fn aes128_gcm_opens_within_the_cap_and_is_measured() {
     let mut rows = Vec::new();
     let mut serve_under = |w: &mut World, suite: u16, n: usize, padding: usize| -> Address {
         nonce += 1;
-        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, ..w.terms(nonce) }).unwrap();
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, suite: suite as u8, ..w.terms(nonce) }).unwrap();
         let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records_in(suite, s, &body, padding)), suite);
         w.serve(0, &me, &req, &s, false).unwrap();
-        assert_eq!(w.data(&req)[rq::SUITE], suite as u8, "Commit records the statement's suite");
+        assert_eq!(w.data(&req)[rq::SUITE], suite as u8, "the declared suite, which Commit took the statement of");
         w.release(&req, &a, &s.masked(), &s.token).unwrap();
         req
     };
@@ -3499,7 +3506,7 @@ fn an_early_value_opens_in_fewer_transactions_and_is_measured() {
     let mut nonce = 690u64;
     let mut serve = |w: &mut World, suite: u16, n: usize, body: &[u8]| -> Address {
         nonce += 1;
-        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, ..w.terms(nonce) }).unwrap();
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, suite: suite as u8, ..w.terms(nonce) }).unwrap();
         let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |s| records_in(suite, s, body, 0)), suite);
         w.serve(0, &me, &req, &s, false).unwrap();
         w.release(&req, &a, &s.masked(), &s.token).unwrap();
@@ -3610,7 +3617,7 @@ fn the_client_s_simulated_budget_opens_any_response_under_the_cap() {
      -> Result<(usize, usize, u64, u64, usize), String> {
         nonce += 1;
         let texts = if batch { BATCH.to_vec() } else { vec![REQUEST_TEXT] };
-        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries, texts, ..w.terms(nonce) }).unwrap();
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries, texts, suite: suite as u8, ..w.terms(nonce) }).unwrap();
         let stream: Vec<u8> = if batch { (0..4).flat_map(|_| body(3_000)).collect() } else { body(16_000) };
         let recs = |s: &[u8; 32]| {
             if split == 0 {
@@ -3731,7 +3738,7 @@ fn many_tiny_records_at_eight_queries_open_within_the_cap() {
     assert_eq!(response.len(), 384);
     let mut rows = Vec::new();
     for (nonce, suite) in [(680u64, 0x1303u16), (681, 0x1301)] {
-        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: 8, ..w.terms(nonce) }).unwrap();
+        let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: 8, suite: suite as u8, ..w.terms(nonce) }).unwrap();
         let tiny = |sats: &[u8; 32]| {
             let (mut out, mut at) = (Vec::new(), 0);
             while at < response.len() {
@@ -3784,7 +3791,7 @@ fn a_record_s_open_cost_is_measured() {
             let mut at = Vec::new();
             for size in [usize::MAX, 24] {
                 nonce += 1;
-                let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, ..w.terms(nonce) }).unwrap();
+                let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, queries: n, suite: suite as u8, ..w.terms(nonce) }).unwrap();
                 let s = under_suite(
                     w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, nonce as u8, |sats| {
                         body.chunks(size.min(body.len()))
@@ -3837,13 +3844,24 @@ fn commit_takes_aes_128_for_a_pool_request_and_refuses_aes_256_for_any() {
         r.push(seal_inner(0x1301, s, r.len() as u64, &[1, 0, 21]));
         r
     };
-    let req = w.create(&Terms { check: CHECKED_CLOSE, ..w.terms(660) }).unwrap();
+    let aes = rq::SUITE_AES_128_GCM;
+    // A request declaring AES-128-GCM takes no statement under ChaCha20-Poly1305, and one declaring
+    // ChaCha20-Poly1305 none under AES-128-GCM (`policy::Rule::DeclaredSuite`); the control below
+    // commits the same statement under the suite its request declares.
+    let wrong = w.create(&Terms { check: CHECKED_CLOSE, suite: aes, ..w.terms(659) }).unwrap();
+    let s = w.session(&wrong, &pk, &a, ENGINE_AUTHENTICATED, 65, |s| records_in(0x1303, s, &small, 0));
+    assert_eq!(code(w.serve(0, &p, &wrong, &s, false)), err::STATEMENT, "a ChaCha20-Poly1305 statement for a request declaring AES-128-GCM");
+    let declared_chacha = w.create(&Terms { check: CHECKED_CLOSE, ..w.terms(658) }).unwrap();
+    let s = under_suite(w.session(&declared_chacha, &pk, &a, ENGINE_AUTHENTICATED, 64, closed), 0x1301);
+    assert_eq!(code(w.serve(0, &p, &declared_chacha, &s, false)), err::STATEMENT, "an AES-128-GCM statement for a request declaring ChaCha20-Poly1305");
+    let req = w.create(&Terms { check: CHECKED_CLOSE, suite: aes, ..w.terms(660) }).unwrap();
+    assert_eq!(w.data(&req)[rq::SUITE], aes, "CreateRequest records the declared suite");
     let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 66, closed), 0x1301);
     w.serve_and_open(&p, &req, &s);
-    assert_eq!(w.data(&req)[rq::SUITE], rq::SUITE_AES_128_GCM, "Commit records the statement's suite");
+    assert_eq!(w.data(&req)[rq::SUITE], aes, "and Commit keeps it");
     assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::FULFILLED, 0), "a checked pool request under AES-128-GCM");
     assert_eq!(w.settle_books(&req, &a, &pk), [PROVER_FEE + BOND, 0, SEAT_FEE, BUILDER_ON_PROVER + BUILDER_ON_SEAT]);
-    let req = w.create(&Terms { check: CHECKED_CLOSE, ..w.terms(661) }).unwrap();
+    let req = w.create(&Terms { check: CHECKED_CLOSE, suite: aes, ..w.terms(661) }).unwrap();
     let flipped = |s: &[u8; 32]| {
         let mut r = closed(s);
         let n = r[0].len();
@@ -3854,17 +3872,18 @@ fn commit_takes_aes_128_for_a_pool_request_and_refuses_aes_256_for_any() {
     w.serve_and_open(&p, &req, &s);
     assert_eq!((w.state(&req), result_code(&w.data(&req))), (rq::FAULTED, BAD_TAG), "a committed record whose GHASH tag fails");
     assert_eq!(w.settle_books(&req, &a, &pk), [0, PROVER_FEE + BUILDER_ON_PROVER + BOND, SEAT_FEE, BUILDER_ON_SEAT]);
-    let req = w.create(&w.terms(662)).unwrap();
+    let req = w.create(&Terms { suite: aes, ..w.terms(662) }).unwrap();
     let s = under_suite(w.session(&req, &pk, &a, ENGINE_AUTHENTICATED, 68, |s| records_in(0x1301, s, &small, 0)), 0x1301);
     w.serve(0, &p, &req, &s, false).unwrap();
     w.release(&req, &a, &s.masked(), &s.token).unwrap();
     w.open(&req);
     assert_eq!(w.state(&req), rq::FULFILLED, "an unchecked pool request under AES-128-GCM");
     let me = w.requester.insecure_clone();
-    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(663) }).unwrap();
+    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, suite: aes, ..w.terms(663) }).unwrap();
     let s = w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 69, |s| records_in(0x1301, s, &small, 0));
     assert_eq!(code(w.serve(0, &me, &req, &under_suite(s.clone(), 0x1302), false)), err::STATEMENT, "AES-256-GCM, which the program does not open");
-    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, ..w.terms(664) }).unwrap();
+    assert_eq!(code(w.create(&Terms { suite: 0x02, ..w.terms(665) })), err::POLICY, "nor takes declared");
+    let req = w.create(&Terms { mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, suite: aes, ..w.terms(664) }).unwrap();
     let s = under_suite(w.session(&req, &me.pubkey(), &a, ENGINE_AUTHENTICATED, 70, |s| records_in(0x1301, s, &small, 0)), 0x1301);
     w.serve(0, &me, &req, &s, false).unwrap();
     w.release(&req, &a, &s.masked(), &s.token).unwrap();

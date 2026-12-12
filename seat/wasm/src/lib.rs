@@ -320,14 +320,11 @@ fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>, releaser: Arc<HostRele
         address,
         owner,
         // The arguments name no floor for a batch's requests or the response's records and KiB
-        // beyond its allowance: like the other floors' defaults, none.
-        fees: pqtlsn_sol_wire::fees::Floors {
-            base: c.min_seat_fee,
-            checked: c.min_seat_fee_checked,
-            per_kb: c.min_seat_fee_per_kb,
-            per_request: 0,
-            per_response_record: 0,
-            per_response_kb: 0,
+        // beyond its allowance: like the other floors' defaults, none. Its checked floor is the
+        // same whatever suite the request declares.
+        fees: {
+            let t = pqtlsn_sol_wire::fees::SuiteFloors { checked: c.min_seat_fee_checked, per_response_record: 0, per_response_kb: 0 };
+            pqtlsn_sol_wire::fees::Floors { base: c.min_seat_fee, per_kb: c.min_seat_fee_per_kb, per_request: 0, by_suite: [t, t] }
         },
         release_key,
         prover_accounts: None,
