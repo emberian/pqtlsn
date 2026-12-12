@@ -6,7 +6,7 @@
 
 import { $, h, kv, table, yes, addr, short, tokens, units, slotWhen, when, trust, statusLine, saveFile } from "../lib/ui.js";
 import { clusterFromQuery, clusterBanner, customSetup, loadLayouts, loadMint, freshAccounts, checkGenesis, wallets, connect, sendAll, explorerLink } from "../lib/chain.js";
-import { parseLock, entriesDigest, postBatches, heapLen, acceptWire, AttIx, artifactAddress, seatReadingAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
+import { parseLock, entriesDigest, postBatches, heapLen, acceptWire, AttIx, artifactAddress, decodeAttestation, decodeFlag, decodeProgramData, decodeProgramAccount } from "../lib/lockfile.js";
 import { decode, owned, b58encode, b58decode, b64decode, hex, eq, ascii, utf8, isAddress } from "../explorer/codec.js";
 import { readingOf } from "../explorer/sentry.js";
 import { localKey, SendError, pending, signatureFate, refusals, pda, ata, balance, rentFor } from "../solana.js";
@@ -32,6 +32,11 @@ function accepts(t, rd) {
   const seatOk = t.seats.includes(rd.seat) || (!!a && t.measurements.includes(a.measurement) && a.status <= (f.maxStatus ?? 1) && a.tcbEval >= (f.minTcbEval ?? 0) && a.tcbDate >= (f.minTcbDate ?? 0));
   return seatOk && (!t.provers.length || t.provers.includes(rd.prover));
 }
+
+/** A flag and why, as far as it can be known: an advisory names its id (OSV's word, read notarized);
+ *  a yank has no reason anyone can notarize (crates.io records none), and a yank is not a
+ *  vulnerability: its author withdrew the version, for whatever reason. */
+const flagWhy = (f) => (f.kind === "ADVISORY" ? `ADVISORY ${f.id || "(no id)"}: an advisory OSV lists for this version` : f.kind === "YANKED" ? "YANKED: its author withdrew this version from new resolution; crates.io records no reason, so none can be notarized (a yank is not itself a vulnerability)" : f.kind);
 
 /** How a reading's seat counts, in words: `listed`, or `attested <measurement>…`. */
 const howAccepted = (t, rd) => (t.seats.includes(rd.seat) ? "listed" : rd.attested ? `attested, running ${rd.attested.measurement.slice(0, 12)}…` : "not accepted");
@@ -132,15 +137,26 @@ async function renderAttestation(address, acc, slot) {
   const [subj, pdAcc, sentryAcc, ...seatAccs] = await C.rpc.accounts(head);
   const pd = decodeProgramData(pdAcc);
   const progOk = decodeProgramAccount(subj) === programData;
-  // One read per 100: the reading of each seat an entry counted, and each entry's artifact.
+  // One listing: the sentry's seat readings. A seat's reading is per prover, so each seat an entry
+  // counted is shown with its reading through a prover the attestation accepts (any of its readings
+  // if it has none such). One read per 100: each entry's artifact.
+  const T = S.sentry.seat_reading;
+  const gr = await C.rpc.call("getProgramAccounts", [a.sentryProgram, { encoding: "base64", commitment: "confirmed", withContext: true,
+    filters: [{ memcmp: { offset: 0, bytes: b58encode(utf8(T.magic)) } }, { memcmp: { offset: T.fields.find((x) => x.name === "SENTRY").at, bytes: a.sentry } }] }], { slotOf: (v) => v?.context?.slot });
+  const held = new Map();
+  for (const x of Array.isArray(gr) ? gr : gr.value) {
+    const got = seatReading({ owner: x.account.owner, data: b64decode(x.account.data[0]) }, a.sentryProgram);
+    if (!got) continue;
+    const k = `${b58encode(got.sr.ARTIFACT)}:${got.rd.seat}`;
+    if (!held.has(k) || (!accepts(a, held.get(k).rd) && accepts(a, got.rd))) held.set(k, got);
+  }
   const readAddrs = [], artAddrs = [];
   for (const e of a.entries) {
     const art = b58encode(await artifactAddress(pda, a.sentryProgram, a.sentry, e.crate, e.version));
     artAddrs.push(art);
-    for (const s of e.counted) readAddrs.push({ i: e.index, s, at: b58encode(await seatReadingAddress(pda, a.sentryProgram, b58decode(art), s)) });
+    for (const s of e.counted) readAddrs.push({ i: e.index, s, got: held.get(`${art}:${s}`) ?? null });
   }
-  const both = await C.rpc.accounts([...readAddrs.map((x) => x.at), ...artAddrs]);
-  const readings = both.slice(0, readAddrs.length), arts = both.slice(readAddrs.length);
+  const arts = await C.rpc.accounts(artAddrs);
   // The flags: one listing.
   const F = S.lockfile.flag;
   const fr = await C.rpc.call("getProgramAccounts", [C.programs.lockfile, { encoding: "base64", commitment: "confirmed", withContext: true,
@@ -199,8 +215,8 @@ async function renderAttestation(address, acc, slot) {
   const rows = a.entries.map((e, i) => {
     // The seats this entry counted, each with the reading it gave: which seat served it, how it was
     // accepted (listed, or attested and running what), and who proved it.
-    const cells = readAddrs.map((x, j) => [x, readings[j]]).filter(([x]) => x.i === i).map(([x, acc]) => {
-      const got = seatReading(acc, a.sentryProgram);
+    const cells = readAddrs.filter((x) => x.i === i).map((x) => {
+      const got = x.got;
       if (!got) return h("div", { class: "dim" }, `${short(x.s)}: counted; its reading account was closed since (its payer took the rent back)`);
       const { rd } = got;
       const same = hex(e.checksum) === rd.checksum;
@@ -211,7 +227,7 @@ async function renderAttestation(address, acc, slot) {
     if (e.state === "WANTED") cells.push(h("div", { class: "dim" }, `${e.counted.length} of ${a.quorum} seats so far`));
     const fl = flags.filter((f) => f.index === i);
     return h("tr", {}, h("td", {}, `${e.crate} ${e.version}`), h("td", { class: e.state === "PRESENT" ? "ok" : e.state === "MISMATCH" ? "bad" : "dim" }, e.state),
-      h("td", { class: "hash" }, hex(e.checksum).slice(0, 16) + "…"), h("td", {}, cells), h("td", {}, fl.map((f) => h("div", { class: "warn" }, `${f.kind}${f.id ? " " + f.id : ""}${f.confirmed ? "" : " (not confirmed)"}${f.latestListed ? "" : " (no longer listed)"}`))));
+      h("td", { class: "hash" }, hex(e.checksum).slice(0, 16) + "…"), h("td", {}, cells), h("td", {}, fl.map((f) => h("div", { class: "warn" }, `${flagWhy(f)}${f.confirmed ? "" : " (not confirmed)"}${f.latestListed ? "" : " (no longer listed)"}`))));
   });
   const flagRows = flags.map((f) => {
     const e = a.entries[f.index];

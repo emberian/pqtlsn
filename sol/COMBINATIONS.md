@@ -11,7 +11,7 @@ for an open request. The
 explorer shows a request's row of this table; the prove page asks for one policy, which a test of its bridge holds to the table.
 
 `sol/client/tests/matrix.rs` runs every policy below end to end against the program with the seat in the prover's process: each on
-every push, and in its slow lane under every session the table has for it (900 of the 5400 supported combinations); for every
+every push, and in its slow lane under every session the table has for it (612 of the 3672 supported combinations); for every
 combination one axis away from those that the table refuses, it asserts the refusal where the table says. With the seat in a browser
 tab, `seat/run-chain.mjs` drives the self-proving joint rows (one run per line of its `--list`) and names the rows it leaves; a seat
 in its own process over TCP is the local run of `docs/BUILDING.md`.
@@ -37,25 +37,19 @@ in its own process over TCP is the local run of `docs/BUILDING.md`.
 | deployment | `Transport` | in-process, tcp, relay, webtransport, wss |
 | deployment | `TxFormat` | legacy, v1 |
 
-48 policies, 6480 session configurations, 30 deployments. `CreateRequest` takes 24 policies; the notary's hello admits 393 session
-configurations (156 of them deferred); 5400 combinations of a policy, a session and a deployment are supported.
+48 policies, 6480 session configurations, 30 deployments. `CreateRequest` takes 18 policies; the notary's hello admits 393 session
+configurations (156 of them deferred); 3672 combinations of a policy, a session and a deployment are supported.
 
 ## The policies `CreateRequest` takes, and what serves each
 
 | mode | shape | check | prover pay | allows | engines | splits | groups | seats |
 |---|---|---|---|---|---|---|---|---|
-| pool | joint | off | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | joint | off | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | prover-tail | off | on-answer | any | authenticated, asymmetric | prover-tail, prover-tail+ask | any | daemon, attested, browser |
-| pool | joint | tags | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | joint | tags | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | prover-tail | tags | on-answer | any | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
-| pool | joint | tags+close | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | joint | tags+close | on-answer | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | self | prover-tail | tags+close | on-answer | any | authenticated, asymmetric | prover-tail | any | daemon, attested, browser |
-| pool | joint | off | on-match | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| pool | joint | tags | on-match | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
-| pool | joint | tags+close | on-match | any | authenticated, asymmetric | joint | any | daemon, attested, browser |
 | pool | joint | off | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
 | self | joint | off | on-answer | authenticated-only | authenticated | joint | any | daemon, attested, browser |
 | self | prover-tail | off | on-answer | authenticated-only | authenticated | prover-tail, prover-tail+ask | any | daemon, attested, browser |
@@ -70,7 +64,7 @@ configurations (156 of them deferred); 5400 combinations of a policy, a session 
 | pool | joint | tags+close | on-match | authenticated-only | authenticated | joint | any | daemon, attested, browser |
 
 `allows` is the request's engines (`account::request::ENGINES`). The clients write authenticated-only for a pool request and any for a
-self-proving one (`Engines::default_for`), and offer no other; the program takes either.
+self-proving one (`Engines::default_for`), and offer no other; the program takes only the first for a pool request (`PoolAnyEngine`).
 
 Every session for a request is deferred, one seat, `TLS_CHACHA20_POLY1305_SHA256`, the prover holding the connection;
 it runs at least the request's check and is bound at the hello or by a message.
@@ -86,6 +80,7 @@ the policy's rules below at `CreateRequest`, then the notary's (`docs/COMBINATIO
 |---|---|---|---|
 | `SelfPaysNoProver` | program | CreateRequest | a self-proving request has no prover to pay: its prover-pay rule is on-answer |
 | `PoolTail` | program | CreateRequest | a pool request is joint: a tail would let a stranger choose the request's body |
+| `PoolAnyEngine` | program | CreateRequest | a pool request is authenticated-only: under the asymmetric engine a stranger prover could fail its proof after its commitment, and nobody would be struck for the missing release |
 | `RequestNeedsDeferred` | seat | hello | a session for a request account releases deferred, after the program fixed the response |
 | `ChainSuite` | seat | hello | a session for a request runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite |
 | `ShapeMismatch` | seat | hello | the request account's shape does not allow this request split |

@@ -4,7 +4,7 @@
 // create` send. Offsets come from the generated layouts (layouts.json: the wire crate's; layouts-sol.json:
 // the escrow crate's); each builder is checked against the Rust client (test/encode.test.mjs).
 
-import { decode, owned, ascii, b58encode, hex, utf8, eq, cat, key, le, uint, seedAddress, templateSeed } from "../explorer/codec.js";
+import { decode, owned, ascii, b58encode, hex, unhex, utf8, eq, cat, key, le, uint, seedAddress, templateSeed } from "../explorer/codec.js";
 import { keccak256 } from "../explorer/crypto.js";
 import { meta, SYSTEM, TOKEN_2022 } from "../solana.js";
 
@@ -111,15 +111,20 @@ export const ROW_WORDS = {
 
 /** `Propose` data (after the tag), `Propose::encode`. `p`: partyB, id, stakeA, stakeB, notBefore,
  *  acceptDeadlineSlot, windowSlots, expirySlot, maxSkewS, rule, q, nNeutral, nameOnly, keys
- *  (32-byte SPKI hashes), strikeKind, strike (text), queryIndex, template (32), name, query (bytes).
- *  A bet names no base program: the escrow reads the one it was built for. */
+ *  (32-byte SPKI hashes), strikeKind, strike (text), queryIndex, template (32), name, query (bytes),
+ *  and the neutral side's other lists: measurements (32 bytes or hex each: any attested seat
+ *  running one is a neutral seat), floors {maxStatus, minTcbEval, minTcbDate}, provers (addresses:
+ *  the only provers of neutral evidence; none, anyone). A bet names no base program: the escrow
+ *  reads the one it was built for. */
 export function encodePropose(p) {
   const keys = cat(...(p.keys || []));
   const strike = utf8(p.strike), name = utf8(p.name);
-  if (strike.length > 128 || name.length > 255 || keys.length > 32 * 4) throw new Error("terms beyond their limits");
+  const m = (p.measurements || []).map((x) => (typeof x === "string" ? unhex(x) : x)), pr = (p.provers || []).map(key), f = p.floors || {};
+  if (strike.length > 128 || name.length > 255 || keys.length > 32 * 4 || p.nNeutral + m.length + pr.length > 8) throw new Error("terms beyond their limits");
   return cat(key(p.partyB), ...[p.id, p.stakeA, p.stakeB, p.notBefore, p.acceptDeadlineSlot, p.windowSlots, p.expirySlot].map((v) => le(v, 8)), le(p.maxSkewS, 4),
     Uint8Array.of(p.rule, p.q, p.nNeutral, p.nameOnly ? 1 : 0, keys.length / 32), keys, Uint8Array.of(p.strikeKind, strike.length), strike,
-    Uint8Array.of(p.queryIndex || 0), p.template, Uint8Array.of(name.length), name, p.query);
+    Uint8Array.of(p.queryIndex || 0), p.template, Uint8Array.of(name.length), name, p.query,
+    Uint8Array.of(m.length), ...m, Uint8Array.of(f.maxStatus ?? 1), le(f.minTcbEval ?? 0, 4), le(BigInt(f.minTcbDate ?? 0), 8), Uint8Array.of(pr.length), ...pr);
 }
 
 /** The escrow program's PDAs and instructions (sol/client/src/escrow.rs `EscrowIx`). */
@@ -143,7 +148,12 @@ export class EscrowIx {
   }
   cancel(payer, bet, aToken, partyA) { return this.closeLike(2, payer, bet, aToken, partyA); }
   close(payer, bet, aToken, partyA) { return this.closeLike(6, payer, bet, aToken, partyA); }
-  submit(payer, bet, request) { return this.ix([meta(payer, true, false), meta(bet, false, true), meta(request, false, false)], Uint8Array.of(3)); }
+  /** `Submit` the reading `request` of `seat` (its attestation account `["attest", seat]` of the
+   *  base program `base` read beside it, existing or not). */
+  async submit(payer, bet, request, seat, base) {
+    const record = (await this.pda([utf8("attest"), key(seat)], key(base)))[0];
+    return this.ix([meta(payer, true, false), meta(bet, false, true), meta(request, false, false), meta(record, false, false)], Uint8Array.of(3));
+  }
   async concede(loser, bet, winnerToken) {
     return this.ix([meta(loser, true, false), meta(bet, false, true), meta(await this.vault(bet), false, true), meta(winnerToken, false, true), meta(this.mint, false, false), meta(this.token, false, false)], Uint8Array.of(4));
   }
@@ -164,13 +174,19 @@ export function decodeBet(acc, program, S) {
   return {
     state: STATE_WORDS[f.STATE] || `state ${f.STATE}`, stateCode: f.STATE, row: f.ROW, winner: ["", "A", "B", "refund"][f.WINNER] ?? "?",
     forA: bits(f.FOR_A), forB: bits(f.FOR_B), nEvidence: f.N_EVIDENCE, windowEndSlot: f.WINDOW_END_SLOT, settleSlot: f.SETTLE_SLOT,
-    termsHash: f.TERMS_HASH, termsHashComputed: keccak256(utf8(S.escrow.domains.TERMS), d.subarray(C.TERMS)),
+    termsHash: f.TERMS_HASH, termsHashComputed: keccak256(utf8(S.escrow.domains.TERMS), d.subarray(C.TERMS, C.TERMS_END)),
     partyA: b58encode(f.PARTY_A), partyB: b58encode(f.PARTY_B), id: f.ID, stakeA: f.STAKE_A, stakeB: f.STAKE_B, notBefore: Number(f.NOT_BEFORE),
     acceptDeadlineSlot: f.ACCEPT_DEADLINE_SLOT, windowSlots: f.WINDOW_SLOTS, expirySlot: f.EXPIRY_SLOT, maxSkewS: f.MAX_SKEW_S,
     rule: f.RULE, q: f.Q, nameOnly: f.NAME_ONLY === 1, strikeKind: f.STRIKE_KIND, strike: ascii(f.STRIKE.subarray(0, f.STRIKE_LEN)), queryIndex: f.QUERY_INDEX,
     name: ascii(f.NAME.subarray(0, f.NAME_LEN)), topicId: f.TOPIC_ID, template: f.TEMPLATE,
     seatA: b58encode(f.SEAT_A), seatB: b58encode(f.SEAT_B), neutral: Array.from({ length: nN }, (_, j) => b58encode(f.NEUTRAL.subarray(32 * j, 32 * j + 32))),
     keys: Array.from({ length: nK }, (_, j) => f.KEYS.subarray(32 * j, 32 * j + 32)), query: f.QUERY,
+    // The neutral side's other lists, and the attested neutral seats counted per side.
+    measurements: Array.from({ length: Math.min(f.N_MEASUREMENTS, C.MAX_NEUTRAL) }, (_, j) => hex(f.MEASUREMENTS.subarray(32 * j, 32 * j + 32))),
+    floors: { maxStatus: f.MAX_STATUS, minTcbEval: f.MIN_TCB_EVAL, minTcbDate: Number(new DataView(f.MIN_TCB_DATE.buffer, f.MIN_TCB_DATE.byteOffset, 8).getBigInt64(0, true)) },
+    provers: Array.from({ length: Math.min(f.N_PROVERS, C.MAX_NEUTRAL) }, (_, j) => b58encode(f.PROVERS.subarray(32 * j, 32 * j + 32))),
+    attestedA: Array.from({ length: Math.min(f.N_ATT_A, C.MAX_NEUTRAL) }, (_, j) => b58encode(f.ATT_A.subarray(32 * j, 32 * j + 32))),
+    attestedB: Array.from({ length: Math.min(f.N_ATT_B, C.MAX_NEUTRAL) }, (_, j) => b58encode(f.ATT_B.subarray(32 * j, 32 * j + 32))),
   };
 }
 

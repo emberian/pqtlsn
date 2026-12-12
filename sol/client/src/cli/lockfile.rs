@@ -71,18 +71,21 @@ pub struct AttestArgs {
     /// Seats that must agree on each entry.
     #[arg(long, default_value_t = 1)]
     pub quorum: u8,
-    /// DREGG paid for each reading that counts.
-    #[arg(long, value_parser = parse_dregg, default_value = "400")]
-    pub bounty: u64,
+    /// DREGG paid for each reading that counts. Default: what a keeper pays out for the reading at
+    /// the stock fees (`lockfile::default_bounty`: 451.5 DREGG with no prover listed, the seat's and
+    /// a named prover's fees with provers listed), so a keeper never loses by default.
+    #[arg(long, value_parser = parse_dregg)]
+    pub bounty: Option<u64>,
     /// Slots until an incomplete attestation lapses.
     #[arg(long, default_value_t = 216_000)]
     pub deadline_slots: u64,
     /// Sign as the program's upgrade authority (your keypair must be it): readers may require it.
     #[arg(long)]
     pub as_authority: bool,
-    /// DREGG paid to each counted reading's requester when a flag is confirmed.
-    #[arg(long, value_parser = parse_dregg, default_value = "400")]
-    pub flag_bounty: u64,
+    /// DREGG paid to each counted reading's requester when a flag is confirmed. Default: as
+    /// --bounty's.
+    #[arg(long, value_parser = parse_dregg)]
+    pub flag_bounty: Option<u64>,
     /// DREGG deposited for flag bounties.
     #[arg(long, value_parser = parse_dregg, default_value = "0")]
     pub watch_pool: u64,
@@ -379,9 +382,14 @@ impl<'a> Watchtower<'a> {
             subject,
             quorum: a.quorum,
             lists: &lists,
-            bounty: a.bounty,
+            bounty: a.bounty.unwrap_or_else(|| lf::default_bounty(&lists)),
             deadline_slots: a.deadline_slots,
-            watch: lf::Watch { flag_bounty: a.flag_bounty, pool: a.watch_pool, slots: a.watch_slots, osv_sentry },
+            watch: lf::Watch {
+                flag_bounty: a.flag_bounty.unwrap_or_else(|| lf::default_bounty(&lists)),
+                pool: a.watch_pool,
+                slots: a.watch_slots,
+                osv_sentry,
+            },
         };
         // The most `Seal` can ask (every entry short of every reading), refused before anything is
         // sent if it does not fit.
@@ -477,12 +485,12 @@ impl<'a> Watchtower<'a> {
             let flags = self.flag_list(&at, &d)?;
             for f in &flags {
                 out.line(format!(
-                    "  flag {} {} {} {} {}",
+                    "  flag {} {} {} {}: {}",
                     f["kind"].as_str().unwrap_or_default(),
                     f["crate"].as_str().unwrap_or_default(),
                     f["version"].as_str().unwrap_or_default(),
-                    f["id"].as_str().unwrap_or_default(),
-                    if f["confirmed"] == true { "confirmed" } else { "pending" }
+                    if f["confirmed"] == true { "confirmed" } else { "pending" },
+                    f["why"].as_str().unwrap_or_default()
                 ));
             }
             row["flags"] = flags.into();
@@ -508,6 +516,7 @@ impl<'a> Watchtower<'a> {
                 "crate": e.map(|e| String::from_utf8_lossy(e.krate).into_owned()),
                 "version": e.map(|e| String::from_utf8_lossy(e.version).into_owned()),
                 "id": String::from_utf8_lossy(f.id()), "confirmed": f.confirmed(),
+                "why": if f.kind() == la::ADVISORY { format!("advisory {} (OSV's word, notarized)", String::from_utf8_lossy(f.id())) } else { "yanked by its author; crates.io records no reason, so none can be notarized (a yank is not itself a vulnerability)".to_string() },
                 "confirmed_slot": f.u64(L::flag::CONFIRMED_SLOT), "paid": f.u64(L::flag::PAID), "evidence": evidence,
                 "latest": {"listed": f.latest_listed(), "date_unix": f.u64(L::flag::LATEST_DATE),
                     "request": b58(&f.a32(L::flag::LATEST_REQUEST)), "seat": b58(&f.a32(L::flag::LATEST_SEAT))},
@@ -1217,7 +1226,7 @@ mod tests {
         let Ok(super::Cmd::Attest(a)) = parse(&["attest", "--subject", s, "--lockfile", "Cargo.lock", "--quorum", "1", "--bounty", "400"]) else {
             panic!("attest")
         };
-        assert_eq!((a.bounty, a.quorum, a.subject.as_str()), (400_000_000, 1, s));
+        assert_eq!((a.bounty, a.quorum, a.subject.as_str()), (Some(400_000_000), 1, s));
         let Ok(super::Cmd::Keep(k)) = parse(&["keep", "--subject", s, "--rounds", "1"]) else { panic!("keep") };
         assert_eq!(k.keep.rounds, Some(1));
         assert!(matches!(parse(&["verify", "--subject", s, "--lockfile", "Cargo.lock"]), Ok(super::Cmd::Verify(_))));

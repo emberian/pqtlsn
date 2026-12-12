@@ -166,6 +166,11 @@ fn a_prepared_session_serves_a_request_made_after_it(engine: Engine) {
     assert!(results.recv().unwrap().is_err());
     drop(stranger);
     assert_eq!(held.held(), 1, "the two refused sessions hold no place");
+    // A pool request is authenticated-only: an asymmetric session serves the requester's own.
+    if engine == Engine::Asymmetric {
+        chain.register(ACCT, solana(&SUBMITTER_SEED), 1_000, template_of(REQUEST));
+        chain.set_self_mode(ACCT);
+    }
 
     // A seat account that names another link key than the far end's: nothing is sent,
     // and the session is still whole.

@@ -68,9 +68,8 @@ axis! {
 
 impl Engines {
     /// What a client writes for a request of `mode`, always (no client offers another): a pool
-    /// request is authenticated-only, since under the asymmetric engine a stranger prover can fail
-    /// its proof after the commitment and kill the request for free; a self-proving requester is
-    /// its own prover, and takes either.
+    /// request is authenticated-only, the one value [`request`] takes for it
+    /// ([`Rule::PoolAnyEngine`]); a self-proving requester is its own prover, and takes either.
     #[must_use]
     pub const fn default_for(mode: Mode) -> Self {
         match mode {
@@ -241,6 +240,10 @@ rules! {
     SelfPaysNoProver: Program @ Create => "a self-proving request has no prover to pay: its prover-pay rule is on-answer",
     /// A pool prover is a stranger: a tail would let it choose the question's body.
     PoolTail: Program @ Create => "a pool request is joint: a tail would let a stranger choose the request's body",
+    /// Under the asymmetric engine nothing tells a seat's silence from a prover's failed proof, so
+    /// `Reopen` strikes nobody: a stranger prover could commit, withhold its proof and do it
+    /// again until the deadline.
+    PoolAnyEngine: Program @ Create => "a pool request is authenticated-only: under the asymmetric engine a stranger prover could fail its proof after its commitment, and nobody would be struck for the missing release",
 
     // A session for a request: the hello (and `Commit`, the backstop).
     RequestNeedsDeferred: Seat @ Hello => "a session for a request account releases deferred, after the program fixed the response",
@@ -248,7 +251,7 @@ rules! {
     ChainSuite: Seat @ Hello => "a session for a request runs TLS_CHACHA20_POLY1305_SHA256: the program opens no other suite",
     ShapeMismatch: Seat @ Hello => "the request account's shape does not allow this request split",
     CheckNotRun: Seat @ Hello => "the request account demands a response check this session does not run",
-    /// An authenticated-only request (every pool request by default) and an asymmetric session.
+    /// An authenticated-only request (every pool request) and an asymmetric session.
     EngineNotAllowed: Seat @ Hello => "the request account allows only the authenticated engine",
 
     // The deployment: the hello.
@@ -308,6 +311,9 @@ pub const fn request(r: &Request) -> Result<(), Rule> {
         Mode::Pool => {
             if !matches!(r.shape, Shape::Joint) {
                 return Err(Rule::PoolTail);
+            }
+            if !matches!(r.engines, Engines::AuthenticatedOnly) {
+                return Err(Rule::PoolAnyEngine);
             }
         }
     }
@@ -440,7 +446,7 @@ pub const TRUST: &[Trust] = &[
         name: "Asymmetric engine",
         applies: |_, s, _| matches!(s.engine, Engine::Asymmetric),
         forge: "unchanged",
-        also: "A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (the seat's silence and a failed proof look the same); a pool request is authenticated-only by default.",
+        also: "A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (the seat's silence and a failed proof look the same), so only a self-proving request allows this engine.",
     },
     Trust {
         name: "Prover-held tail",
@@ -559,9 +565,9 @@ mod tests {
                 "{r:?} can be created and never served"
             );
         }
-        // Pool: joint, three checks, two pay rules. Self: two shapes and three checks. Each with
-        // both engine choices.
-        assert_eq!(taken, 2 * (6 + 6));
+        // Pool: joint, three checks, two pay rules, authenticated-only. Self: two shapes and three
+        // checks, each with both engine choices.
+        assert_eq!(taken, 6 + 2 * 6);
     }
 
     /// No seat runs a session the program will refuse: a deferred session the notary's table
@@ -659,7 +665,7 @@ mod tests {
             assert!(seen.contains(r), "{r:?} refuses nothing");
             assert!(!r.why().is_empty());
         }
-        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 24);
+        assert_eq!(Rule::ALL.len() + table::Rule::ALL.len(), 25);
     }
 
     /// The supported combinations, counted: a change to the table shows here.
@@ -705,14 +711,18 @@ mod tests {
     /// supported combination has.
     #[test]
     fn servable_by_follows_the_table() {
-        let joint = Request { mode: Mode::Pool, shape: Shape::Joint, check: Check::Tags, prover_pay: ProverPay::OnMatch, engines: Engines::Any };
+        let joint =
+            Request { mode: Mode::SelfProving, shape: Shape::Joint, check: Check::Tags, prover_pay: ProverPay::OnAnswer, engines: Engines::Any };
         assert!(servable_by(&joint, Engine::Asymmetric, SeatKind::Browser));
         assert!(servable_by(&joint, Engine::Authenticated, SeatKind::Daemon));
         assert!(!servable_by(&joint, Engine::Resumption, SeatKind::Daemon));
-        // The pool default: no asymmetric session, whatever the seat.
-        let pool = Request { engines: Engines::default_for(Mode::Pool), ..joint };
+        // A pool request: no asymmetric session, whatever the seat; allowing any engine, nothing.
+        let pool = Request { mode: Mode::Pool, prover_pay: ProverPay::OnMatch, engines: Engines::default_for(Mode::Pool), ..joint };
         assert!(!servable_by(&pool, Engine::Asymmetric, SeatKind::Browser) && !servable_by(&pool, Engine::Asymmetric, SeatKind::Daemon));
         assert!(servable_by(&pool, Engine::Authenticated, SeatKind::Daemon));
+        let pool_any = Request { engines: Engines::Any, ..pool };
+        assert_eq!(request(&pool_any), Err(Rule::PoolAnyEngine));
+        assert!(!servable_by(&pool_any, Engine::Authenticated, SeatKind::Daemon));
         let tail =
             Request { mode: Mode::SelfProving, shape: Shape::ProverTail, check: Check::Off, prover_pay: ProverPay::OnAnswer, engines: Engines::Any };
         assert!(servable_by(&tail, Engine::Authenticated, SeatKind::Daemon));

@@ -141,7 +141,7 @@ fn markdown() -> String {
     let _ = write!(
         o,
         "\n`allows` is the request's engines (`account::request::ENGINES`). The clients write {} for a pool request and {} for a\n\
-         self-proving one (`Engines::default_for`), and offer no other; the program takes either.\n",
+         self-proving one (`Engines::default_for`), and offer no other; the program takes only the first for a pool request (`PoolAnyEngine`).\n",
         Engines::default_for(Mode::Pool).name(),
         Engines::default_for(Mode::SelfProving).name(),
     );

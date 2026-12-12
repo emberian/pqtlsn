@@ -218,8 +218,9 @@ fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
 /// zero and `prover_pay` is [`crate::account::request::PAY_ON_ANSWER`] (the requester is its own
 /// prover), and the template stays the requester's; in [`crate::account::request::MODE_POOL`] the
 /// shape is [`crate::account::request::SHAPE_JOINT`] and the template's bytes are in the template
-/// buffer, which the program checks against `template`. The clients write `engines` from
-/// [`crate::policy::Engines::default_for`] of the mode; the program takes either value.
+/// buffer, which the program checks against `template`, and `engines` is
+/// [`crate::account::request::ENGINES_AUTHENTICATED_ONLY`]. The clients write `engines` from
+/// [`crate::policy::Engines::default_for`] of the mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateRequest<'a> {
     pub nonce: u64,

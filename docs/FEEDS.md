@@ -20,6 +20,15 @@ The two-party escrow that was specified here is built separately, as `sol/escrow
 The base is one seat per session: a reading is one seat's word, and k comes from the reader combining independent
 readings (§4).
 
+**Whose readings count.** A sponsorship, a Tally and a reader's pins each name whose readings they take, by the one
+acceptance rule every application of sol-pqtlsn shares (`pqtlsn_sol_wire::accept`): seats listed by address, or any
+attested seat whose attestation record names a listed **measurement** on a platform appraised at least at the
+**floors** (TCB status, evaluation number, TCB date); and **provers** listed by key (the request's submitter), or anyone
+if none is. At most 8 entries over the three lists. A TD seat is a new address at every boot and is accepted by its
+measurement with no list edited; each attested seat counts as itself and earns its own seat fee. Listing a measurement
+trusts every machine running that image; listing provers makes a forgery take a listed prover too
+(`docs/DESIGN.md`'s trust table).
+
 **What it is written against.** The base layouts in `sol/wire`, through its constants and functions
 only (`account::request::MAGIC`, `HEAD_LEN`, `QUERY`, `account::result`, `account::seat::{MAGIC, LEN, OWNER}`):
 - the request account: the policy field `REQUEST_SHAPE`, up to eight queries, the builders' fee
@@ -89,9 +98,14 @@ payer (or creator, funder), never to the signer.
 ### 0.1 The reading rule: when a base request counts as a reading of a topic
 
 `Record`, `Attest` and `PostSigned` (through the Latests it reads) share this check: `pqtlsn_feeds_read::reading(terms,
-request, seat, now)`. Here `terms` is the topic's `(name, template_digest, query_index, query, max_skew_s)`. It returns
-`(seat_owner, kind, value, date, spki, commit_slot, requester)`, or the number of the check that failed. Any program
-may call it (the escrow, `sol/escrow`, makes its own checks).
+request, record, now)`. Here `terms` is the topic's `(name, template_digest, query_index, query, max_skew_s)` and
+`record` the base program's attestation account of the request's seat (`["attest", seat]`), if it exists: the program
+takes that account at that address, existing or not (another is `BadAddress`), so nobody records an attested seat's
+reading with its appraisal left out. It returns `(seat, submitter, appraisal, kind, value, date, spki, commit_slot,
+requester)`, or the number of the check that failed. The seat is the request's `SEAT` and the prover its `SUBMITTER`;
+the appraisal is `Appraisal::of_answer` of the record under the deployment's root (none for a seat with no record).
+The rule says what a reading is and whose; whom to believe is each account's own lists. Any program may call it (the
+escrow, `sol/escrow`, makes its own checks).
 
 | # | Check | Read from |
 |---|---|---|
@@ -100,8 +114,7 @@ may call it (the escrow, `sol/escrow`, makes its own checks).
 | R3 | `digest::server_id(terms.name, request.SPKI_SHA256) == request.SERVER_ID` | |
 | R4 | `request.TEMPLATE == terms.template_digest` | |
 | R5 | `request.N_QUERIES > terms.query_index`, and the request's query bytes at `layout.query() + query_index × QUERY_STRIDE` equal `terms.query`, byte for byte | |
-| R6 | `request.SEAT == seat.address` | |
-| R7 | `seat` is owned by `BASE_PROGRAM`, of length `seat::LEN`, with `seat::MAGIC` (not the tombstone); `seat_owner = seat.OWNER` | seat account |
+| R6, R7 | retired: the seat is the request's, whether it is still live or not (below) | |
 | R8 | `request.REQUEST_SHAPE == SHAPE_JOINT`. Topics refuse both tail shapes. | request policy |
 | R9 | the value: `account::result(request, terms.query_index)` gives `kind` and `value`; `date = RESULT_DATE`, `date ≠ 0` | |
 | R10 | `now − date ≤ terms.max_skew_s`, and `date ≤ now + FUTURE_S` | Clock sysvar |
@@ -109,8 +122,9 @@ may call it (the escrow, `sol/escrow`, makes its own checks).
 `spki` is `request.SPKI_SHA256`: the key the session saw. The reading rule accepts any key. Key pins are applied by
 whoever relies on the reading (§4, the Tally).
 
-Why the seat account is enough for R7: only its owner can create or close it, so no third party can list a seat in
-something it later closes. A closed seat leaves a tombstone, so a pinned address never names another key.
+Why no seat account is read (R7 is gone): retiring a seat must not un-accept the answers it gave (ember, 2026-12-11).
+A seat's releases were signed while it was live, and an attested seat's record never changes its TD, so a reading of a
+seat closed since is as good as it was. A closed seat leaves a tombstone, so its address never names another key.
 
 Why R10 bounds the future: a `Date` far ahead would block every honest reading on the same Latest until real time caught
 up, and would be paid as perfectly fresh.
@@ -180,11 +194,12 @@ it: the bytes `pqtlsn-sol ask` sends for that URL, so a keeper's readings match 
 
 ### 1.2 Latest: the newest reading of a topic from one seat, with its key history
 
-The PDA is `["latest", topic, seat]`. Its length is 616.
+The PDA is `["latest", topic, seat]`. Its length is 664. A TD seat is a new address at every boot, so a dead seat's
+Latest is left behind: its payer closes it at any time (`CloseLatest`), anyone else after the retention.
 
 | Offset | Bytes | Field |
 |---|---|---|
-| 0 | 8 | magic `PQFLAT01` |
+| 0 | 8 | magic `PQFLAT02` |
 | 8 | 1 | bump |
 | 9 | 1 | `kind` (the extractor's type code; 0 for a byte range) |
 | 10 | 1 | `len` (0..=128) |
@@ -192,7 +207,7 @@ The PDA is `["latest", topic, seat]`. Its length is 616.
 | 12 | 4 | `count`: readings recorded |
 | 16 | 32 | `topic` |
 | 48 | 32 | `seat` |
-| 80 | 32 | `seat_owner` |
+| 80 | 32 | `submitter`: the newest reading's prover |
 | 112 | 8 | `date_unix`: the server's `Date` |
 | 120 | 8 | `record_unix`: the chain clock at `Record` |
 | 128 | 8 | `commit_slot` |
@@ -202,6 +217,10 @@ The PDA is `["latest", topic, seat]`. Its length is 616.
 | 232 | 32 | `payer` (gets the rent back) |
 | 264 | 128 | `value`, zero-padded past `len` |
 | 392 | 4 × 56 | `keys[4]`, each laid out below |
+| 616 | 48 | the seat's appraisal when the newest reading was recorded (`Appraisal::keep`: `attested u8, status u8, 0 0, tcb_eval u32, tcb_date i64, measurement (32)`; zero for a seat with no record) |
+
+A Latest keeps its newest reading only: a refresh by a prover a reader does not take replaces it, and that reader then
+skips the Latest until a prover it takes refreshes it.
 
 Each `keys` entry is 56 bytes. Every time in it is the **chain clock** at `Record`, never the server's `Date`.
 
@@ -216,15 +235,24 @@ Each `keys` entry is 56 bytes. Every time in it is the **chain clock** at `Recor
 ### 1.3 Sponsorship: money pointed at a topic
 
 The PDA is `["sponsor", topic, funder, id u64]`. Its vault is the PDA `["svault", sponsorship]`, a Token-2022 account of
-the mint whose authority is the sponsorship PDA. The length is 608.
+the mint whose authority is the sponsorship PDA. The length is 1,128.
+
+It pays for the readings its lists accept. Each listed seat and each listed measurement is one **slot** with its own
+accrual (`last_paid`, `banked`, `paid_date`): a listed seat's slot pays that seat's refreshes, a measurement's slot pays
+the refreshes of any attested seat running it (not listed by address). The bounty goes to the keeper; each seat is
+paid its own seat fee by the base program, and counts as itself for every reader and Tally. A slot per measurement,
+not per attested seat, keeps a sponsorship's exposure fixed (`rate x slots`): any number of new TD seats can show up,
+and a sponsor that wants several attested seats kept fresh raises the rate.
 
 | Offset | Bytes | Field |
 |---|---|---|
-| 0 | 8 | magic `PQFSPN01` |
+| 0 | 8 | magic `PQFSPN02` |
 | 8 | 1 | bump |
 | 9 | 1 | vault bump |
-| 10 | 1 | `n_seats` (1..=8) |
-| 11 | 5 | reserved |
+| 10 | 1 | `n_seats` (0..=8): seats listed by address, their slots first |
+| 11 | 1 | `n_measurements`: their slots after the seats' |
+| 12 | 1 | `n_provers` (none: anyone) |
+| 13 | 3 | reserved |
 | 16 | 32 | `topic` |
 | 48 | 32 | `funder` |
 | 80 | 8 | `id` |
@@ -237,18 +265,21 @@ the mint whose authority is the sponsorship PDA. The length is 608.
 | 136 | 8 | `pending_withdraw` (amount) |
 | 144 | 8 | `pending_withdraw_at` (0 = none) |
 | 152 | 256 | `seats[8]`: seat addresses, distinct, unused slots zero |
-| 408 | 64 | `last_paid[8]`: unix seconds, one clock per listed seat |
-| 472 | 64 | `banked[8]`: accrued and unpaid, in base units, per listed seat |
-| 536 | 64 | `paid_date[8]`: the server `Date` of the reading last paid, per listed seat |
+| 408 | 64 | `last_paid[8]`: unix seconds, one clock per slot |
+| 472 | 64 | `banked[8]`: accrued and unpaid, in base units, per slot |
+| 536 | 64 | `paid_date[8]`: the server `Date` of the reading last paid, per slot |
+| 600 | 13 | floors (`Floors` wire form: max status u8, min evaluation u32, min TCB date i64), 3 reserved |
+| 616 | 256 | `measurements[8]` |
+| 872 | 256 | `provers[8]` |
 
 ### 1.4 Tally: a value settled by counting seats
 
 The PDA is `["tally", terms_digest]`, where (`layout::tally::terms_digest`)
 
 ```
-terms_digest = Keccak("pqtlsn-feeds/tally/v1" ‖ creator (32) ‖ topic (32) ‖ terms)
-terms        = not_before i64 ‖ window_slots u64 ‖ expiry_slot u64 ‖ retain_slots u64 ‖ n u8 ‖ k u8 ‖ q u8
-               ‖ seats (n × 32) ‖ name_only u8 ‖ n_keys u8 ‖ keys (n_keys × 32)
+terms_digest = Keccak("pqtlsn-feeds/tally/v2" ‖ creator (32) ‖ topic (32) ‖ terms)
+terms        = not_before i64 ‖ window_slots u64 ‖ expiry_slot u64 ‖ retain_slots u64 ‖ slots u8 ‖ k u8 ‖ q u8
+               ‖ accept (the lists' wire form) ‖ name_only u8 ‖ n_keys u8 ‖ keys (n_keys × 32)
 ```
 
 `terms` is `CreateTally`'s data exactly, and has one encoding (`name_only = 1` requires `n_keys = 0`). So a Tally's
@@ -256,19 +287,20 @@ address is its terms. A consumer derives the address from the terms it requires,
 them. When closed, the account shrinks to the 8-byte tombstone `PQFTALXX` and keeps that rent for good. No Tally is
 ever made again at that address.
 
-The length is 1,960.
+The length is 2,744. It counts each seat its lists accept once, by its address (an attested seat is a new address at
+every boot: its readings count as one more seat), at most `slots` of them.
 
 | Offset | Bytes | Field |
 |---|---|---|
-| 0 | 8 | magic `PQFTAL01` |
+| 0 | 8 | magic `PQFTAL02` |
 | 8 | 1 | bump |
 | 9 | 1 | `state`: 0 OPEN, 1 PROPOSED, 2 CONTESTED, 3 FINAL, 4 VOID |
-| 10 | 1 | `n_seats` (1..=8) |
+| 10 | 1 | `n_seats` (0..=8): listed by address |
 | 11 | 1 | `k` |
 | 12 | 1 | `q` |
 | 13 | 1 | `n_values` (0..=8) |
 | 14 | 1 | `final_index` (valid in FINAL) |
-| 15 | 1 | `counted`: bit `i` set once seat `i` attested |
+| 15 | 1 | `n_counted`: seats counted so far |
 | 16 | 32 | `topic` |
 | 48 | 32 | `creator` (gets the rent back) |
 | 80 | 32 | `terms_digest` |
@@ -280,10 +312,17 @@ The length is 1,960.
 | 152 | 8 | `retain_slots`: how long after expiry it must stay readable |
 | 160 | 1 | `name_only` (0: readings must be under a pinned key; 1: any key for the name, an explicit opt-in) |
 | 161 | 1 | `n_keys` (1..=4 unless `name_only`, then 0) |
-| 162 | 6 | reserved |
+| 162 | 1 | `slots`: the most seats counted |
+| 163 | 1 | `n_measurements` |
+| 164 | 1 | `n_provers` |
+| 165 | 3 | reserved |
 | 168 | 256 | `seats[8]` |
 | 424 | 128 | `keys[4]`: SPKI hashes |
 | 552 | 8 × 176 | `values[8]`, each laid out below |
+| 1960 | 13 | floors, 3 reserved |
+| 1976 | 256 | `measurements[8]` |
+| 2232 | 256 | `provers[8]` |
+| 2488 | 256 | `counted[8]`: the seats counted, in the order they attested |
 
 Each entry of `values` is 176 bytes:
 
@@ -291,16 +330,16 @@ Each entry of `values` is 176 bytes:
 |---|---|---|
 | 0 | 1 | `kind` |
 | 1 | 1 | `len` |
-| 2 | 1 | `seats`: bitmap of the seats that attested this value |
+| 2 | 1 | `seats`: bitmap over `counted` of the seats that attested this value |
 | 3 | 5 | reserved |
 | 8 | 8 | `earliest_date` |
 | 16 | 32 | `first_request` |
 | 48 | 128 | `value` |
 
-Eight value slots are enough, because each listed seat attests once.
+Eight value slots are enough, because at most eight seats are counted, each once.
 
 Constraints at creation:
-- `1 ≤ k ≤ q ≤ n_seats`, and `2q > n_seats`;
+- `1 ≤ k ≤ q ≤ slots ≤ 8`, and `2q > slots`; with no measurement listed, `slots ≤ n_seats`;
 - `window_slots ≥ MIN_WINDOW_SLOTS`;
 - `expiry_slot > now + window_slots`;
 - `name_only ∈ {0, 1}`; if 0, then `1 ≤ n_keys ≤ 4`, distinct; if 1, `n_keys = 0`.
@@ -308,10 +347,13 @@ Constraints at creation:
 A Tally compares bytes. It is for a value that is fixed once published, such as a settled result. It is not for a
 moving price: honest seats reading a moving value never agree.
 
-**What a Tally's k and q mean.** `q` colluding listed seats (each with a prover of its choice) make any value FINAL at
-once, whatever the others attest. `k` colluding seats make it FINAL if no listed seat attests another value within
-`window_slots` of their last attestation: a watcher with one honest listed seat turns that into CONTESTED, which then
-needs `q`. Since `2q > n`, two values cannot both reach `q`. A consumer that runs no watcher should require `k = q`.
+**What a Tally's k and q mean.** `q` colluding accepted seats (each with a listed prover, or a prover of its choice if
+none is listed) make any value FINAL at once, whatever the others attest. `k` colluding seats make it FINAL if no
+accepted seat attests another value within `window_slots` of their last attestation: a watcher with one honest accepted
+seat turns that into CONTESTED, which then needs `q`. Since at most `slots` seats count and `2q > slots`, two values
+cannot both reach `q`. A consumer that runs no watcher should require `k = q`. With a measurement listed, `q` attested
+seats running it are `q` machines running one image, not `q` operators: one operator may run several, and a break of
+the image breaks them all.
 
 ### 1.5 SourceKey and SignedValue: values a source signs itself
 
@@ -420,14 +462,15 @@ Effect: write every field; `payer` = payer.
 
 ### 2.2 Tag 1, `Record`
 
-Accounts: `[payer s w, topic w, latest w, request, seat, keeper_token w, mint, token_program, system, (sponsorship w,
-vault w) × m]`, with `m` from 0 to 8.
+Accounts: `[payer s w, topic w, latest w, request, seat_record, keeper_token w, mint, token_program, system,
+(sponsorship w, vault w) × m]`, with `m` from 0 to 8; `seat_record` is the base program's attestation account of the
+request's seat (`["attest", seat]`), existing or not.
 
 Data: none.
 
 Checks:
 1. `topic` is a Topic.
-2. `reading(topic, request, seat)` succeeds (§0.1).
+2. `reading(topic, request, seat_record)` succeeds (§0.1); `seat` below is the request's.
 3. `latest` is the PDA `["latest", topic, seat]`.
    - If it does not exist: create it, paid by `payer`; set `topic`, `seat` and `payer`; increment
      `topic.latest_count`.
@@ -437,7 +480,8 @@ Checks:
 4. `keeper_token` is a Token-2022 account of the mint whose owner is `request.REQUESTER`. It is checked only if
    `m > 0`.
 5. For each pair: `sponsorship.topic == topic` (`BadAddress`); `vault` is the sponsorship's vault PDA; the pairs are
-   distinct (`BadData`); `seat` is listed in the sponsorship (index `i`), else `NotListed`.
+   distinct (`BadData`); the sponsorship's lists accept the reading (`NotListed` for a seat neither listed nor
+   attested, `Measurement`, `Floor`, `Prover`): slot `i` is the seat's own if it is listed, else its measurement's.
 
 Effect on `latest`, with `now` the clock's unix time:
 - Key history.
@@ -448,7 +492,7 @@ Effect on `latest`, with `now` the clock's unix time:
     `last_unix`.
   - A reading under one key never changes another key's entry.
 - Then set `spki_sha256 = spki`, `kind`, `len`, `value`, `date_unix = date`, `commit_slot`, `record_unix = now`,
-  `request`, `keeper = request.REQUESTER`, `seat_owner`, and `count += 1`.
+  `request`, `keeper = request.REQUESTER`, `submitter`, the appraisal, and `count += 1`.
 
 Effect per sponsorship: if `date ≤ paid_date[i]` this reading was paid already, and nothing changes. Otherwise set
 `paid_date[i] = date`, apply matured pending terms (§2.4), then pay the bounty (§3) from `vault` to `keeper_token`.
@@ -460,21 +504,20 @@ The requester's own `Record` of the same request still claims it, once per spons
 
 ### 2.3 Tag 2, `Sponsor`
 
-Accounts: `[funder s w, sponsorship w, vault w, topic w, funder_token w, mint, token_program, system, seat × n]`: the
-listed seats' accounts last, in the order of the data.
+Accounts: `[funder s w, sponsorship w, vault w, topic w, funder_token w, mint, token_program, system]`.
 
-Data: `id u64, rate u64, cap u64, n u8, seats (n × 32), amount u64`.
+Data: `id u64, rate u64, cap u64, accept (the lists' wire form: seats, measurements, floors, provers), amount u64`.
 
 Checks:
 1. `topic` is a Topic.
-2. `n` is in 1..=8.
-3. `seats` are distinct and nonzero. Each is a seat of `BASE_PROGRAM` that passes R7 (`NotReading(R7)`).
-4. `rate > 0` and `cap > 0`.
-5. The PDAs are correct, and the accounts do not exist.
+2. The lists parse (at most 8 entries, none twice, at least one seat or measurement), else `BadData`. No seat account is
+   read: a listed address that is no seat never refreshes.
+3. `rate > 0` and `cap > 0`.
+4. The PDAs are correct, and the accounts do not exist.
 
 Effect:
 - create the sponsorship and the vault, with vault authority = the sponsorship;
-- `last_paid[i] = now` and `banked[i] = 0` for every listed seat;
+- `last_paid[i] = now` and `banked[i] = 0` for every slot;
 - transfer `amount` from `funder_token`;
 - `topic.ref_count += 1`.
 
@@ -522,8 +565,9 @@ A funder that lost its key leaves its vault paying the bounties it was funded fo
 
 ### 2.6 Tag 8, `CloseLatest`; tag 9, `CloseTopic`
 
-`CloseLatest`, accounts `[payer_signer s, payer w, latest w, topic w]`. Permissionless.
-- Requires `now − latest.record_unix ≥ RETENTION_S` and `payer` = `latest.payer`.
+`CloseLatest`, accounts `[closer s, payer w, latest w, topic w]`.
+- Requires `payer` = `latest.payer`, and either the payer signs as the closer (at any time: a dead TD seat's Latest is
+  its payer's to reclaim), or `now − latest.record_unix ≥ RETENTION_S` (anyone).
 - Closes the account, with the rent to the payer, and decrements `topic.latest_count`.
 
 `CloseTopic`, accounts `[payer_signer s, payer w, topic w]`. Permissionless.
@@ -532,32 +576,33 @@ A funder that lost its key leaves its vault paying the bounties it was funded fo
 
 ### 2.7 Tag 10, `CreateTally`; tag 11, `Attest`; tag 12, `FinalizeTally`; tag 13, `CloseTally`
 
-`CreateTally`, accounts `[creator s w, tally w, topic w, system, seat × n]`: the listed seats last, in order.
+`CreateTally`, accounts `[creator s w, tally w, topic w, system]`.
 
 Data: the `terms` of §1.4.
 
 Checks:
-- the constraints of §1.4;
-- the seats as in `Sponsor` check 3;
+- the constraints of §1.4 (the lists as in `Sponsor` check 2);
 - the account at `["tally", terms_digest]` holds neither a Tally nor a tombstone.
 
 Effect: `state = OPEN`; `topic.ref_count += 1`.
 
-`Attest`, accounts `[payer s, tally w, topic, request, seat]`.
+`Attest`, accounts `[payer s, tally w, topic, request, seat_record]`.
 
 Checks:
 1. `tally.topic == topic`.
-2. `reading(topic, request, seat)` succeeds.
+2. `reading(topic, request, seat_record)` succeeds.
 3. `date ≥ tally.not_before` (`TooEarly`).
 4. Unless `name_only`: `spki ∈ tally.keys`, else `NotPinned`.
-5. `seat` is `tally.seats[i]` (`NotListed`), and bit `i` of `counted` is clear (`NotNewer`).
+5. The tally's lists accept the reading's seat and prover (`NotListed`, `Measurement`, `Floor`, `Prover`); the seat's
+   address is not in `counted` yet (`NotNewer`); fewer than `slots` seats are counted (`Full`). The seat is `i =
+   n_counted`.
 6. `state ∈ {OPEN, PROPOSED, CONTESTED}`, and 7. `slot ≤ expiry_slot` (`WrongState`).
 
 Effect:
 1. Find the value slot with equal `(kind, len, value)`, or take the next free one (record `first_request` and
    `earliest_date = date`).
-2. Set seat bit `i` in that slot and in `counted`. Set `earliest_date = min(earliest_date, date)`.
-   `last_attest_slot = slot`.
+2. Set bit `i` in that slot's seats, `counted[i] = seat`, `n_counted += 1`. Set `earliest_date = min(earliest_date,
+   date)`. `last_attest_slot = slot`.
 3. Then, with `c(v)` the popcount of a slot's seats:
    - if some `c(v) ≥ q`: FINAL(v), whatever the state;
    - else if `n_values ≥ 2`: CONTESTED;
@@ -579,8 +624,8 @@ The same terms cannot be created again in any case once they expired (`expiry_sl
 tombstone keeps the address from ever holding another account.
 
 **What a consumer does:**
-1. Derive the address from the terms it requires (topic, seats, k, q, window, expiry, keys or `name_only`).
-2. Check owner and magic `PQFTAL01`.
+1. Derive the address from the terms it requires (topic, lists, slots, k, q, window, expiry, keys or `name_only`).
+2. Check owner and magic `PQFTAL02`.
 3. Require `state == FINAL` and read `values[final_index]` (`layout::tally::final_value`).
 
 VOID means "no value", and each consumer must define what VOID does for it. A consumer that runs no watcher should
@@ -603,8 +648,8 @@ Checks:
    - `now − latest.date_unix ≤ key_topic.max_skew_s`;
    - all have distinct `seat`, and all have the same `spki_sha256`;
    any failure so far is `Key`. Each Latest's seat account is at its `seat` (`BadAddress`) and is a live seat of the base
-   program (`NotReading(R7)`: a seat closed since it vouched declares nothing), and all of them declared the same
-   genesis (`Genesis`), which is the message's.
+   program (`Genesis`: a seat closed since it vouched declares no cluster), and all of them declared the same genesis
+   (`Genesis`), which is the message's.
 3. `timestamp ≤ now + FUTURE_S` and `now − timestamp ≤ key_topic.max_skew_s` (`TooEarly`).
 4. The Jorts Everyday80 signature verifies over the message of §1.5 under `pubkey` (`Signature`). Bit
    `key_index × 1,024 + leaf` is clear in `source_key.leaves`, else `LeafUsed`.
@@ -619,7 +664,8 @@ Effect:
 Measured in LiteSVM: 78,428 CU with one Latest, 77,094 with three (the signature is most of it).
 
 The SignedValue records which seats vouched for the root and under which server key. A program reading it applies its
-own k, seat pins and key pins to those fields.
+own k, lists and key pins to those fields (§4's `signed` counts a vouching seat when the reader takes that seat's fresh
+key-topic Latest).
 
 **Revocation.** The source publishes a new root at the path. Once keepers record it, any fresh Latest of a pinned seat
 carries a root other than the old one, and a reader that follows §4's `signed` refuses the old root at once.
@@ -694,13 +740,20 @@ brings its own reading.
 
 ### 3.1 The keeper `pqtlsn-sol feeds keep`
 
-One process refreshes one seat's Latest of one topic, `--rounds` times, `--every-s` apart. Per round:
-1. it creates a request in mode A (the keeper is its own prover) from the Topic account itself: its name, template
-   digest and query, the server key `--spki`, the seat. The reading then matches the topic byte for byte;
-2. it answers it as `ask` does, the URL being `https://NAME` and the template's request target;
-3. if the request is FULFILLED, it `Record`s it with `--sponsorship` (each sponsorship's bounty to the keeper's own
-   DREGG account, the profile's: the keeper is the request's requester);
-4. it settles and closes the request (the seat fee to the seat's owner, the rent back).
+One process refreshes Latests of one topic, `--rounds` times, `--every-s` apart. Per round:
+1. the seats: `--seat`, or up to four seats the sponsorships (and the tally) accept, at random: the listed seats the
+   profile reaches, and every live attested seat running a listed measurement, found by its attestation record and
+   reached at the endpoint the record names (`pqtlsn_sol_client::sentry::candidates`). With neither, the profile's
+   only seat;
+2. who proves: the keeper's own key where every list takes it (no prover listed, or it is one), a self-proving
+   request; otherwise a pool request naming one prover every list takes, at random, whose `prover run` answers it for
+   the prover fee while the keeper follows the request (`pqtlsn_sol_client::answer::awaited`). A named prover that
+   commits nothing within about two minutes is passed over by the process for an hour, and its request expires at its
+   deadline (settled and closed then by the keeper). The request is made from the Topic account itself: its name,
+   template digest and query, the server key `--spki`. The reading then matches the topic byte for byte;
+3. if the request is FULFILLED, it `Record`s it with the `--sponsorship`s whose lists take the reading (each bounty to
+   the keeper's own DREGG account, the profile's: the keeper is the request's requester);
+4. it settles and closes the request (the seat fee to the seat's owner, the prover fee to the prover, the rent back).
 
 It prints one line per round (with `--json`, one JSON object a line per round, then a closing object): the request,
 the state, the value and its date, whether it was recorded, the bounty paid, the Latest after it (`latest`: its
@@ -733,8 +786,10 @@ caller through the trait `Pda` (`create_program_address`: the syscall on-chain,
 1. **The account bytes it is handed.** It checks owner, magic, PDA and pins on those bytes, and cannot know they are
    the chain's. An off-chain caller must obtain them through `pqtlsn-feeds-fetch` (§4.1) or an equivalent. On-chain,
    the runtime supplies them.
-2. Its own pins: the feeds program id, the topics, the seats, the server keys, k and the ages. Seat sets should be
-   one per operator the reader believes independent. Nothing on-chain can tell two operators apart.
+2. Its own pins: the feeds program id, the topics, whose readings it takes (seats, measurements with floors, provers:
+   `pqtlsn_sol_wire::accept`), the server keys, k and the ages. Seats by address should be one per operator the reader
+   believes independent; nothing on-chain can tell two operators apart. A measurement takes every attested seat running
+   that image, each as itself: machines, not operators.
 3. The base program's code, and the feeds program's immutability.
 
 ```rust
@@ -743,7 +798,7 @@ pub struct Account<'a> { pub owner: [u8; 32], pub address: [u8; 32], pub data: &
 pub struct Pins<'a> {
     pub feeds_program: [u8; 32],
     pub topics: &'a [[u8; 32]],             // Topic account addresses the reader accepts
-    pub seats: &'a [[u8; 32]],              // seats the reader trusts
+    pub accept: Accept<'a>,                 // seats, measurements and floors, provers (pqtlsn_sol_wire::accept)
     pub keys: &'a [([u8; 32], [u8; 32])],   // (topic, spki_sha256) pairs the reader accepts (the default)
     pub name_only: bool,                    // explicit opt-in: accept any key for a topic's name, aged per key
     pub min_key_age_s: u64,                 // with name_only: record_unix - first_unix of the reading's key
@@ -770,12 +825,14 @@ A call takes at most 32 accounts (`MAX_READINGS`; more, or `k = 0`, is `Bad`).
 
 Per account, all three check, in this order:
 1. owner = `feeds_program`, else `Owner`;
-2. magic `PQFLAT01` and length 616, else `Magic`;
+2. magic `PQFLAT02` and length 664, else `Magic`;
 3. `address` = PDA `["latest", topic, seat]` under `feeds_program`, else `Address`;
-4. `topic ∈ pins.topics` and `seat ∈ pins.seats`, else `Pin`;
+4. `topic ∈ pins.topics`, else `Pin`;
 5. no address twice, else `Duplicate`.
 
 Then each account is either **fresh**, or skipped (skipping is not an error):
+- skipped unless `pins.accept` takes its seat (listed, or by the appraisal the Latest kept) and its `submitter` (a
+  reader that takes seats by measurement may be handed every Latest of its topics, and counts those it takes);
 - skipped if `now − date_unix > max_age_s`, or if `date_unix > now + FUTURE_S`;
 - **key, by default:** skipped unless `(topic, spki_sha256) ∈ pins.keys`;
 - **key, with `name_only`:**
@@ -856,13 +913,21 @@ records a request the base program itself fulfilled.
 cd sol
 cargo test -p pqtlsn-feeds-read --lib          # reading rule, bounty, agree/median, key tree (14)
 cargo test -p pqtlsn-feeds-fetch --lib         # the fetcher (2)
-cargo test -p pqtlsn-sol-client --test feeds   # the program (18)
+cargo test -p pqtlsn-sol-client --test feeds   # the program (22)
 cargo test -p pqtlsn-sol-client --test e2e a_fulfilled_request_is_a_feeds_reading
 ```
 
 What they cover, by test name in `sol/client/tests/feeds.rs` unless noted:
 - the reading rule, each check of §0.1 refused alone (`feeds_record_takes_a_reading_and_refuses_each_check_alone`);
 - the key history's runs on the chain clock (`feeds_the_key_history_keeps_runs_on_the_chain_clock`);
+- the acceptance rule: two attested seats nobody listed read at k = 2 by a reader taking their measurement, each
+  counted as itself, and a seat closed since still counting (its Latest, and a reading it gave before the close
+  recorded), a Latest closed by its payer at once
+  (`feeds_attested_seats_nobody_listed_read_k2_and_a_closed_seats_readings_still_count`; the library's
+  `a_reader_counts_attested_seats_by_measurement_each_as_itself` for floors, another measurement and provers); a
+  sponsorship paying attested seats from their measurement's slot through a listed prover only
+  (`feeds_a_sponsorship_pays_attested_seats_from_their_measurements_slot_through_a_listed_prover`); a Tally counting
+  attested seats once each, by address, up to its slots (`feeds_a_tally_counts_attested_seats_each_once_up_to_its_slots`);
 - the bounty: the cap, partial pay for a stale reading with the rest banked, the program equal to the model over a
   random run and never above `rate × T + cap` (also the library's `total_paid_never_exceeds_rate_times_time_plus_cap`),
   the requester paid whoever sends `Record`, a reading recorded without sponsorships still paying its requester once,

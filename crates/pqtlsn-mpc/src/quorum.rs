@@ -33,13 +33,10 @@ use pqtlsn_crypto::ct::ct_eq;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_crypto::mldsa;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-use pqtlsn_wire::statement::{self as wire, Kind, NotaryPosition, MLDSA_CONTEXT};
+use pqtlsn_wire::statement::{self as wire, Kind, NotaryPosition, MLDSA_CONTEXT, STATEMENT_TIME_SKEW};
 use pqtlsn_wire::table;
 use pqtlsn_wire::Keccak;
 use zeroize::Zeroize;
-
-/// How far the statement's time may be from a seat's clock, in seconds, for the seat to sign.
-pub const STATEMENT_TIME_SKEW: u64 = 120;
 
 /// Domain of [`sats_commitment`].
 pub const SATS_COMMITMENT_DOMAIN: &[u8] = pqtlsn_wire::digest::SATS_DOMAIN;

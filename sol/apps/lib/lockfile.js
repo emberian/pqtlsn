@@ -163,13 +163,14 @@ function listsOf(f, C) {
 }
 export { listsOf };
 
-/** The sentry's artifact of (crate, version) and a seat's reading of it. */
+/** The sentry's artifact of (crate, version), and a seat's reading of it through a prover. */
 export const artifactKey = (crate, version) => keccak256(utf8(crate), Uint8Array.of(0), utf8(version));
 export async function artifactAddress(pda, sentryProgram, sentry, crate, version) {
   return (await pda([utf8("artifact"), key(sentry), artifactKey(crate, version)], key(sentryProgram)))[0];
 }
-export async function seatReadingAddress(pda, sentryProgram, artifact, seat) {
-  return (await pda([utf8("reading"), key(artifact), key(seat)], key(sentryProgram)))[0];
+/** A seat's first reading of an artifact through one prover (its request's submitter). */
+export async function seatReadingAddress(pda, sentryProgram, artifact, seat, prover) {
+  return (await pda([utf8("reading"), key(artifact), key(seat), key(prover)], key(sentryProgram)))[0];
 }
 
 // --- the accounts -----------------------------------------------------------------------------

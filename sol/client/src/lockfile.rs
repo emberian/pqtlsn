@@ -107,6 +107,26 @@ impl Lock {
     }
 }
 
+/// What a keeper pays out for one reading an attestation under `lists` counts, the least bounty
+/// that never leaves it out of pocket: the escrow of its request (`request::escrow_total`, the fees
+/// and the builders' shares) at the stock floors (`pqtlsn_sol_wire::fees::Floors`) of a checked
+/// request (a keeper's requests take the check). With no prover listed the keeper proves itself:
+/// the seat's floor of a self request, 451.5 DREGG. With provers listed it names one in a pool
+/// request: the seat's and the prover's floors for a sentry's template (one started KiB). The
+/// default `--bounty` and `--flag-bounty` of `lockfile attest`.
+#[must_use]
+pub fn default_bounty(lists: &crate::sentry::Lists) -> u64 {
+    use pqtlsn_sol_wire::fees::{Asked, Floors};
+    let (prover, template_len) = if lists.provers.is_empty() {
+        (0, 0)
+    } else {
+        let asked = Asked { template_len: pqtlsn_registry_sentry::MAX_REQUEST + 8, checked: true };
+        (Floors::PROVER.floor(asked).total, asked.template_len)
+    };
+    let seat = Floors::SEAT.floor(Asked { template_len, checked: true }).total;
+    pqtlsn_sol_wire::account::request::escrow_total(prover, seat).unwrap_or(u64::MAX)
+}
+
 /// `Create`'s terms.
 pub struct Terms<'a> {
     pub subject: Address,
@@ -395,6 +415,19 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
         let batches = l.post_batches(60);
         assert_eq!(batches.len(), 2, "one entry is 32 + names + 2 bytes");
         assert_eq!(batches.iter().map(|b| b[0] as usize).sum::<usize>(), 2);
+    }
+
+    /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
+    /// default: 451.5 DREGG proving itself (430 for the checked seat, 5% to the builders); with a
+    /// prover named, the prover's checked fee and one KiB of template too, and the seat's KiB.
+    #[test]
+    fn the_default_bounty_covers_the_keepers_outlay() {
+        use pqtlsn_sol_wire::fees::DREGG;
+        let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };
+        assert_eq!(default_bounty(&open), 451 * DREGG + DREGG / 2);
+        let named = crate::sentry::Lists { provers: vec![[2; 32]], ..open };
+        assert_eq!(default_bounty(&named), (2_900 + 330 + 430 + 50) * DREGG * 105 / 100);
+        assert!(default_bounty(&named) > default_bounty(&crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }));
     }
 
     #[test]

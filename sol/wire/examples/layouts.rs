@@ -763,7 +763,7 @@ fn create_request(out: &mut String) {
 }
 
 /// The sizes and limits, by name, with a note.
-const LIMITS: [(&str, &str, u64); 23] = [
+const LIMITS: [(&str, &str, u64); 25] = [
     ("statement::SHARED_LEN", " (kinds 1 and 2)", SHARED_LEN as u64),
     ("statement::RESUMED_LEN", " (kind 3)", RESUMED_LEN as u64),
     ("statement::MAX_SEATS", "", MAX_SEATS as u64),
@@ -780,6 +780,8 @@ const LIMITS: [(&str, &str, u64); 23] = [
     ("request::MAX_URL", "", rq::MAX_URL as u64),
     ("request::MAX_SERVER_NAME", "", rq::MAX_SERVER_NAME as u64),
     ("request::RELEASE_WINDOW_SLOTS", "", rq::RELEASE_WINDOW_SLOTS),
+    ("request::MAX_COMMIT_WINDOW_SLOTS", " (the largest buffer's commit window)", rq::MAX_COMMIT_WINDOW_SLOTS),
+    ("request::STATEMENT_SKEW", " (seconds: a statement's time against the clock at `Commit`)", rq::STATEMENT_SKEW),
     ("request::MAX_DEADLINE_SLOTS", "", rq::MAX_DEADLINE_SLOTS),
     ("request::MAX_BUFFER", "", rq::MAX_BUFFER as u64),
     ("request::MAX_SEATS", "", rq::MAX_SEATS as u64),

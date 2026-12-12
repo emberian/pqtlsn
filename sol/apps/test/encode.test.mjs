@@ -75,7 +75,7 @@ test("every lockfile-attestation instruction is the Rust client's", async () => 
   const e0 = lock.entries[0];
   const art = await lf.artifactAddress(pda, X.sentry_program, X.sentry, e0.crate, e0.version);
   assert.equal(b58encode(art), X.artifact);
-  assert.equal(b58encode(await lf.seatReadingAddress(pda, X.sentry_program, art, X.seats[0])), X.seat_reading);
+  assert.equal(b58encode(await lf.seatReadingAddress(pda, X.sentry_program, art, X.seats[0], X.prover)), X.seat_reading);
 });
 
 test("the lists are refused where the programs refuse them", () => {
@@ -128,7 +128,8 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   const keys = [unhex(X.keys.slice(0, 64)), unhex(X.keys.slice(64))];
   const p = { partyB: X.party_b, id: 77n, stakeA: 40_000_000n, stakeB: 60_000_000n, notBefore: 1_796_900_000, acceptDeadlineSlot: 1000n, windowSlots: 25n, expirySlot: 5000n,
     maxSkewS: 600, rule: es.RULES.ge, q: 1, nNeutral: 2, nameOnly: false, keys, strikeKind: es.TYPES.number, strike: "1796899999.5", queryIndex: 0,
-    template: unhex(X.template), name: "api.kraken.com", query: unhex(X.query_number) };
+    template: unhex(X.template), name: "api.kraken.com", query: unhex(X.query_number),
+    measurements: [X.neutral_measurement], floors: { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, provers: [X.neutral_prover] };
   const aToken = await pda([b58decode(X.party_a), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
   const bToken = await pda([b58decode(X.party_b), b58decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"), b58decode(F.mint)], "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
   assert.deepEqual(asJson(await eix.propose(X.party_a, aToken[0], X.seats, p)), X.propose);
@@ -143,13 +144,14 @@ test("the escrow's Propose, its terms hash and its other instructions are the Ru
   assert.equal(hex(b.termsHashComputed), X.terms_hash);
   assert.equal(hex(b.topicId), X.topic_id);
   assert.deepEqual([b.partyA, b.partyB, b.strike, b.name, b.seatA, b.seatB, b.neutral], [X.party_a, X.party_b, "1796899999.5", "api.kraken.com", ...X.seats.slice(0, 2), X.seats.slice(2)]);
+  assert.deepEqual([b.measurements, b.floors, b.provers], [[X.neutral_measurement], { maxStatus: 0, minTcbEval: 17, minTcbDate: 1_700_000_000 }, [X.neutral_prover]]);
   const rq = es.readQuery(L, b.query);
   assert.deepEqual(rq.segs.map(es.segWords), ['key "result"', 'key "unixtime"']);
   assert.deepEqual([rq.type, rq.contentType, rq.maxBody, rq.requireDate], ["number", "application/json", 65536, true]);
   assert.equal(es.acceptRefusal(L, b), null, "the page's own proposal is one its provers can answer");
   const th = unhex(X.terms_hash);
   assert.deepEqual(asJson(await eix.accept(X.party_b, bet, bToken[0], th)), X.accept);
-  assert.deepEqual(asJson(eix.submit(X.party_b, bet, b58decode(F.escrow.submit.keys[2][0]))), X.submit);
+  assert.deepEqual(asJson(await eix.submit(X.party_b, bet, b58decode(X.submit.keys[2][0]), X.seats[2], X.bet_base)), X.submit);
   assert.deepEqual(asJson(await eix.concede(X.party_b, bet, aToken[0])), X.concede);
   assert.deepEqual(asJson(await eix.settle(X.party_b, bet, aToken[0], bToken[0])), X.settle);
   assert.deepEqual(asJson(await eix.cancel(X.party_b, bet, aToken[0], X.party_a)), X.cancel);

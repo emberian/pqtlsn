@@ -61,7 +61,7 @@ fn context() -> [u8; 32] {
 /// The notary's seat, and the Solana key that owns it.
 const SEAT: [u8; 32] = [0x5e; 32];
 const OWNER: [u8; 32] = [0x0e; 32];
-/// The requester of [`ACCT`], not the prover here.
+/// The requester of the pool request in the engine test, not its prover.
 const REQUESTER: [u8; 32] = [0x0d; 32];
 /// The seat's ML-DSA-87 link key, which its seat account names: the notary of every chain-ordered
 /// session here holds it, and a prover in another process accepts no other.
@@ -69,8 +69,9 @@ fn seat_link() -> pqtlsn_crypto::mldsa::SigningKey {
     pqtlsn_crypto::mldsa::SigningKey::from_seed(&[7; 32])
 }
 
-/// The open pool request [`ACCT`] for [`REQUEST`], any prover, listing a seat that holds the
-/// notary's Jorts key `pk` with [`OWNER`] and names its link key ([`seat_link`]).
+/// The open self-proving request [`ACCT`] for [`REQUEST`], its requester the prover's
+/// [`submitter`] (a pool request is authenticated-only), listing a seat that holds the notary's
+/// Jorts key `pk` with [`OWNER`] and names its link key ([`seat_link`]).
 fn register(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN]) {
     register_for(chain, pk, REQUEST);
 }
@@ -80,7 +81,8 @@ fn register_for(chain: &FakeChain, pk: [u8; pqtlsn_sol_wire::jorts::PK_LEN], req
     use pqtlsn_tls::request::{encode_template, redact, template_digest};
     let private = [bearer_range()];
     chain.add_seat(SEAT, OWNER, pk, &seat_link().public_key());
-    chain.register(ACCT, REQUESTER, 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
+    chain.register(ACCT, submitter(), 1_000, template_digest(&encode_template(&redact(request, &private), &private)));
+    chain.set_self_mode(ACCT);
 }
 
 /// The prover's committer: posts to the chain the records it is given, or, forging, those
@@ -691,22 +693,24 @@ fn remote_notary_serves_chain_order_only_for_an_open_request_it_can_watch() {
 }
 
 /// Round 3, the engine axis at the seat: a request that allows only the authenticated engine
-/// ([`pqtlsn_sol_wire::account::request::ENGINES_AUTHENTICATED_ONLY`], a pool request's default)
-/// gets no asymmetric session. The seat refuses its hello with the table's rule, after reading the
+/// ([`pqtlsn_sol_wire::account::request::ENGINES_AUTHENTICATED_ONLY`], every pool request) gets
+/// no asymmetric session. The seat refuses its hello with the table's rule, after reading the
 /// request and before anything else: no Jorts leaf, no slot of the request's bound, and nothing
 /// charged to the submitter's key (whose budget here is one session: the same key's authenticated
-/// hello right after is admitted). The control: the same asymmetric hello for a request that allows
-/// either engine is admitted.
+/// hello right after is admitted). The control: the same asymmetric hello for a self-proving
+/// request, which allows either engine, by its requester.
 #[test]
 fn an_asymmetric_hello_on_an_authenticated_only_request_is_refused_before_any_work() {
     use pqtlsn_mpc::remote::{connect_prover_with, serve_notary, NotaryConfig, NotaryLimits, ProverBudget, ProverLedger};
     use pqtlsn_sol_wire::account::request as rq;
     let chain = Arc::new(FakeChain::default());
     let key = || pqtlsn_sol_seat::jorts::JortsKey::generate([6; 32], [7; 20]);
-    register(&chain, key().public_key());
-    chain.set_engines(ACCT, rq::ENGINES_AUTHENTICATED_ONLY);
+    chain.add_seat(SEAT, OWNER, key().public_key(), &seat_link().public_key());
+    chain.register(ACCT, REQUESTER, 1_000, [0; 32]);
+    assert_eq!(chain.account(&ACCT).unwrap().unwrap()[rq::ENGINES], rq::ENGINES_AUTHENTICATED_ONLY, "a pool request");
     let either = [0xad; 32];
-    chain.register(either, REQUESTER, 1_000, [0; 32]);
+    chain.register(either, solana_address(&[0x5c; 32]), 1_000, [0; 32]);
+    chain.set_self_mode(either);
     let journal = fresh_journal("engines");
     let release_key = Arc::new(JortsSeat::new(key(), Some(&journal)).unwrap());
     let sessions = Sessions::default();
@@ -772,8 +776,8 @@ fn an_asymmetric_hello_on_an_authenticated_only_request_is_refused_before_any_wo
     let admitted = hello(SessionEngine::Authenticated, ACCT, SUBMITTER_SEED).expect("the key's one session is still there");
     assert_eq!(sessions.running(&ACCT), 1);
     drop(admitted);
-    // The control: an asymmetric hello for a request of either engine (another submitter, so
-    // another budget).
+    // The control: an asymmetric hello for a request of either engine, by its requester (another
+    // submitter, so another budget).
     drop(hello(SessionEngine::Asymmetric, either, [0x5c; 32]).expect("either engine: admitted"));
     let ends = served.join().unwrap();
     assert_eq!(ends[0].as_ref().err(), Some(&MpcError::Refused(rule.why())), "the seat's own end says why");

@@ -47,6 +47,9 @@ pub const TAG: [u8; 16] = *b"pqtlsn/statement";
 pub const VERSION: u8 = 1;
 /// The ML-DSA-87 context string the seats sign the statement under.
 pub const MLDSA_CONTEXT: &[u8] = b"pqtlsn/statement/v1";
+
+/// How far `time_unix` may be from a seat's clock, in seconds, for the seat to sign the statement.
+pub const STATEMENT_TIME_SKEW: u64 = 120;
 /// Bytes before the kind's part.
 pub const HEAD_LEN: usize = 286;
 /// Length of a kind 1 or 2 statement.

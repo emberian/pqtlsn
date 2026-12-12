@@ -34,27 +34,43 @@ bet holds every term, and nothing changes them after `Propose`:
 - **`not_before`**: a reading's server `Date` must be at least this (unix seconds);
 - **the rule and strike**: GE, GT, LE, LT (an exact decimal comparison at scale 18) or EQ (the value's
   bytes); true favours A;
-- **the seats**: A's own seat (index 0), B's own seat (index 1), and one to eight neutral seats
-  (2 to 9), with `q`, the number of neutral seats a side needs;
+- **the seats**: A's own seat (index 0), B's own seat (index 1), and the neutral side by
+  `pqtlsn_sol_wire::accept`'s rule: neutral seats listed by address (2 to 9), and measurements, any
+  attested seat whose record names one over the bet's floors (TCB status, evaluation, TCB date) being a
+  neutral seat nobody had to name, each counting as itself; with `q`, the number of neutral seats a side
+  needs; and the provers neutral evidence must come from (none: either party's own proving);
 - **the time**: the accept deadline, the window, the expiry (all slots);
 - **the stakes**, in DREGG base units.
 
 `Propose` checks each seat against its account: a live seat of the base program, at the seat address
 of the digest it stores. A's own seat must be owned by A, B's by B, and every neutral seat by neither.
-No seat appears twice, `1 <= q <= neutral seats <= 8`, A is not B, the strike is one the rule reads,
+No seat appears twice; at most 8 neutral seats, measurements and provers together, none twice, at least
+one neutral seat or measurement; `1 <= q <=` the neutral seats listed (8 with a measurement listed:
+attested seats are any number); A is not B, the strike is one the rule reads,
 the query is one the base program's own validator takes in a request (`Query::decode`) and its result
 is of the strike's kind, and the expiry leaves a full window after the accept deadline. A bet no request
 can ever answer is refused before it takes A's stake.
 
 `Accept` (party B, who deposits `stake_b`) names the bet's `terms_hash`
 (`Keccak("pqtlsn-escrow/terms/v1" || every term)`). B's signature is therefore on every term,
-including its own seat, the neutral seats, `q` and the keys, and on no other bet that might later
-stand at the same address.
+including its own seat, the neutral seats, measurements, floors and provers, `q` and the keys, and on
+no other bet that might later stand at the same address (the hash covers `TERMS..TERMS_END`; the
+attested evidence after it changes).
+
+**Provers.** A party proving for itself through the opponent's own seat is the base case and needs no
+list: that seat's operator is the one party with every reason not to help forge a reading for the other,
+so a forgery takes both parties. A prover only changes what neutral evidence is worth, and there both sides
+face the same question (a neutral seat with a colluding prover), so a bet holds one prover list, for neutral
+evidence, which both sign. Empty, each party proves its own neutral evidence and the reading is as good as the
+neutral seat; listed, a forgery through a neutral seat also takes a listed prover (through an attested
+neutral seat, a break of the TEE and a listed prover: `docs/DESIGN.md`'s trust table). Lists per side would
+add nothing: a party never proves for the other.
 
 ## Evidence
 
-`Submit` (anyone) takes one sol-pqtlsn request account. It counts as a reading of the bet's question
-when (FEEDS.md §0.1, with the bet's own terms):
+`Submit` (anyone) takes one sol-pqtlsn request account and the base program's attestation account of
+its seat (`["attest", seat]`, existing or not; another address is `ACCOUNT`). It counts as a reading of
+the bet's question when (FEEDS.md §0.1, with the bet's own terms):
 
 | Check | Refusal |
 |---|---|
@@ -64,22 +80,26 @@ when (FEEDS.md §0.1, with the bet's own terms):
 | `server_id(name, the request's key)` is the request's, and the key is pinned (unless `name_only`) | `SERVER` (13) |
 | the template digest | `TEMPLATE` (14) |
 | the query bytes at the bet's query index | `QUERY` (15) |
-| the request's serving seat is one of the bet's seats | `NOT_PINNED` (16) |
+| the request's serving seat is one of the bet's listed seats, or an attested seat whose record names a listed measurement | `NOT_PINNED` (16), `MEASUREMENT` (23) |
+| an attested neutral seat appraised at least at the floors | `FLOOR` (24) |
+| neutral evidence (listed or attested) proved by a listed prover, if any is listed | `PROVER` (25) |
 | a server `Date`, at most `max_skew_s` old and at most 60 s ahead of the chain clock | `DATE` (17) |
 | `Date >= not_before` | `PREMATURE` (18) |
 | a value of the strike's kind that the rule reads | `VALUE` (19) |
 | not A's own seat saying A, nor B's own seat saying B | `OWN_SEAT` (20) |
 | this (seat, side) not already recorded | `DUPLICATE` (21) |
+| an attested neutral seat: fewer than 8 counted for that side | `FULL` (26) |
 | a full window still fits before the expiry | `LATE` (22) |
 
-Evidence is one bit per (seat, side): at most twenty bits can ever be set, and no number of readings
-from one seat can crowd out another seat's. The first bit opens the window; every later bit extends
+Evidence is one bit per (listed seat, side), and per side a list of up to 8 attested neutral seats by
+address: no number of readings from one seat can crowd out another seat's. The first bit opens the window; every later bit extends
 it to a full window from itself, so no reading lands too late to be answered.
 
 `Submit` identifies the seat by its address alone. The bet pinned the address after checking the seat
 at `Propose`, and a seat's address never names another seat (it is derived from the digest of its owner,
 the cluster's genesis, its first key and first expiry, and a closed seat leaves a tombstone). So a seat closed after it signed cannot void its
-reading, and a request closed after `Submit` changes nothing: the bet keeps its bits.
+reading, and a request closed after `Submit` changes nothing: the bet keeps its bits. An attested neutral
+seat is read by its record, which never changes its TD; a seat closed since still counts.
 
 ## Settlement
 
@@ -87,7 +107,7 @@ reading, and a request closed after `Submit` changes nothing: the bet keeps its 
 Otherwise `Settle` (anyone) runs once the window has closed, or after the expiry if no evidence came:
 
 `O(A)` is B's own seat saying A, `O(B)` A's own seat saying B, `N(X)` the number of neutral seats
-saying X.
+saying X (listed and attested, each seat once).
 
 | Row | Evidence | Outcome |
 |---|---|---|
@@ -204,6 +224,12 @@ escrow charges nothing on the stakes.
   the party. One test takes a request the base program fulfilled itself through B's seat (real
   ChaCha20-Poly1305 records, a real Jorts release, opened on-chain), then closes that request and B's
   seat: the evidence stands, and an opposing reading from A's seat makes it row 2.
+  `a_bet_with_an_attested_neutral_seat_settles`: a bet whose neutral side is a measurement; two TD seats
+  nobody named, each read through its attestation record, count as two neutral seats and settle it to A
+  (row 3); another measurement, a seat below the floors and the same seat twice are refused; with a prover
+  list, neutral evidence from another prover is refused. The library's
+  `an_attested_neutral_seat_counts_by_its_measurement_and_neutral_evidence_by_a_listed_prover` covers each
+  refusal and the own-seat base case (no prover list).
 - `node seat/run-escrow.mjs --dir <d> --site <site>`: a local validator, two keys, B's seat in a headless
   browser tab, A proving a live public API value with the native prover.
 

@@ -93,11 +93,20 @@ pub struct ProposeArgs {
     /// B's own seat (name or address): its answers count only for you.
     #[arg(long)]
     pub their_seat: String,
-    /// A neutral seat, owned by neither party (name or address; 1 to 8, repeat the option).
-    #[arg(long = "neutral", required = true)]
+    /// A neutral seat, owned by neither party (name or address; repeat the option).
+    #[arg(long = "neutral", required_unless_present = "measurements")]
     pub neutral: Vec<String>,
-    /// Neutral seats that must agree for a side with no contradiction (at most the number of
-    /// neutral seats).
+    /// A measurement (hex) any attested seat running it is a neutral seat by, nobody naming it
+    /// (repeat; `seat/image/RELEASES.json` lists the published ones). Each such seat counts as
+    /// itself. At most 8 neutral seats, measurements and provers together.
+    #[arg(long = "measurement")]
+    pub measurements: Vec<String>,
+    /// The only prover whose neutral evidence counts (repeat). None: either party proves its own.
+    /// Evidence from the other party's own seat takes no prover list.
+    #[arg(long = "prover")]
+    pub provers: Vec<String>,
+    /// Neutral seats that must agree for a side with no contradiction (at most the neutral seats
+    /// listed, or 8 with a --measurement).
     #[arg(long, default_value_t = 1)]
     pub q: u8,
     /// Your stake, in DREGG.
@@ -233,7 +242,7 @@ struct Escrow<'a> {
 
 impl<'a> Escrow<'a> {
     fn new(ctx: &'a Ctx) -> Res<Self> {
-        Ok(Self { ctx, ix: EscrowIx { program: ctx.program(App::Escrow)?, mint: ctx.mint()? } })
+        Ok(Self { ctx, ix: EscrowIx { program: ctx.program(App::Escrow)?, mint: ctx.mint()?, base: ctx.base() } })
     }
 
     fn bet(&self, bet: &Address) -> Res<Vec<u8>> {
@@ -299,6 +308,13 @@ impl<'a> Escrow<'a> {
                 .concat()
         };
         let q = a.query.query()?.encode();
+        let measurements = a
+            .measurements
+            .iter()
+            .map(|h| pqtlsn_crypto::parse_hex_array::<32>(h).ok_or(format!("--measurement {h}: 32 bytes of hex")))
+            .collect::<Res<Vec<_>>>()?
+            .concat();
+        let provers = a.provers.iter().map(|p| addr("--prover", p)).collect::<Res<Vec<_>>>()?.concat();
         let (slot, now) = self.ctx.chain.clock()?;
         let past = |what: &str| format!("{what} is past the last slot: a smaller --accept-slots, --window-slots or --expiry-slots");
         let accept = slot.checked_add(a.accept_slots).ok_or_else(|| past("the accept deadline"))?;
@@ -325,10 +341,13 @@ impl<'a> Escrow<'a> {
             template,
             name: name.as_bytes(),
             query: &q,
+            measurements: &measurements,
+            floors: pqtlsn_sol_wire::accept::Floors { max_status: 1, min_tcb_eval: 0, min_tcb_date: 0 },
+            provers: &provers,
         };
         if !p.valid(&me) {
             return Err(format!(
-                "the terms are refused: B must not be you, 1 <= --q ({}) <= neutral seats ({}) <= 8, the strike must be one --rule reads (a decimal for ge/gt/le/lt, read as --type number or string)",
+                "the terms are refused: B must not be you, 1 <= --q ({}) <= neutral seats ({}, or 8 with a --measurement), at most 8 neutral seats, measurements and provers, none twice, the strike must be one --rule reads (a decimal for ge/gt/le/lt, read as --type number or string)",
                 a.q,
                 a.neutral.len()
             ));
@@ -440,7 +459,9 @@ impl<'a> Escrow<'a> {
 
     fn submit(&self, bet: &Address, request: &Address, out: &mut Out) -> Res<()> {
         let me = self.ctx.keypair()?.address();
-        self.send("escrow_submit", &[self.ix.submit(me, *bet, *request)], out)
+        let d = crate::finish::request(self.ctx, request)?;
+        let seat: Address = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
+        self.send("escrow_submit", &[self.ix.submit(me, *bet, *request, seat)], out)
     }
 
     fn concede(&self, bet: &Address, out: &mut Out) -> Res<()> {
@@ -599,7 +620,29 @@ fn print_bet(bet: &Address, d: &[u8], request: Option<&Asked>, out: &mut Out) {
     out.line(format!("  readings    server Date at or after {}, at most {skew} s old when submitted", iso_date(k.u64(B::NOT_BEFORE))));
     let seats: Vec<String> = (0..2 + k.n_neutral()).filter_map(|j| k.seat(j)).map(|s| b58(&s)).collect();
     out.line(format!("  seats       A's own {}  B's own {}", seats.first().map_or("?", String::as_str), seats.get(1).map_or("?", String::as_str)));
-    out.line(format!("              neutral {} ({} must agree)", seats.get(2..).unwrap_or_default().join(" "), d[B::Q]));
+    let neutral = k.neutral();
+    let measurements: Vec<String> = neutral.measurements.chunks_exact(32).map(hex).collect();
+    let provers: Vec<String> = neutral.provers.chunks_exact(32).map(|p| b58(&<Address>::try_from(p).expect("32"))).collect();
+    out.line(format!(
+        "              neutral {}{} ({} must agree)",
+        seats.get(2..).unwrap_or_default().join(" "),
+        if measurements.is_empty() { String::new() } else { format!(" and any attested seat running {}", measurements.join(", ")) },
+        d[B::Q]
+    ));
+    out.line(format!(
+        "              neutral evidence proved by {}",
+        if provers.is_empty() { "either party (as good as the neutral seat)".to_string() } else { provers.join(", ") }
+    ));
+    let attested: Vec<Vec<String>> = [pqtlsn_escrow::Side::A, pqtlsn_escrow::Side::B]
+        .iter()
+        .map(|s| k.attested(*s).chunks_exact(32).map(|x| b58(&<Address>::try_from(x).expect("32"))).collect())
+        .collect();
+    if attested.iter().any(|x| !x.is_empty()) {
+        out.line(format!("              attested neutral seats for A: {}; for B: {}", attested[0].join(" "), attested[1].join(" ")));
+    }
+    out.set("neutral_measurements", measurements);
+    out.set("neutral_provers", provers);
+    out.set("attested_for", json!({"a": attested[0], "b": attested[1]}));
     out.line(format!(
         "  slots       accept by {}, window {} slots, expiry {}",
         k.u64(B::ACCEPT_DEADLINE_SLOT),

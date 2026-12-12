@@ -350,6 +350,8 @@ Length: 65 bytes.
 | `request::MAX_URL` | 180 |
 | `request::MAX_SERVER_NAME` | 255 |
 | `request::RELEASE_WINDOW_SLOTS` | 600 |
+| `request::MAX_COMMIT_WINDOW_SLOTS` (the largest buffer's commit window) | 888 |
+| `request::STATEMENT_SKEW` (seconds: a statement's time against the clock at `Commit`) | 653 |
 | `request::MAX_DEADLINE_SLOTS` | 78840000 |
 | `request::MAX_BUFFER` | 66580 |
 | `request::MAX_SEATS` | 4 |

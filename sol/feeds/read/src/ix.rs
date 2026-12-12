@@ -36,7 +36,8 @@ pub mod err {
     pub const SIGNATURE: u32 = 13;
     /// A key topic's Latest does not carry the root, or the Latests disagree.
     pub const KEY: u32 = 14;
-    /// The seats behind a signed value's Latests declared different clusters (genesis hashes).
+    /// The seats behind a signed value's Latests declared different clusters (genesis hashes), or
+    /// one is no live seat (a closed seat's tombstone declares none).
     pub const GENESIS: u32 = 15;
     /// An attested seat whose measurement the lists do not name (a seat with no attestation, not
     /// listed by address, is [`NOT_LISTED`]).

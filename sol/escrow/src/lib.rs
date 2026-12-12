@@ -4,9 +4,20 @@
 //! keys, the request template, the query, and the earliest server `Date` that counts), and a rule
 //! that maps the value to a winner. Evidence is a FULFILLED sol-pqtlsn request answering that
 //! question, read from the request account the base program wrote; it counts once per (seat,
-//! side), and only from a seat the bet pinned: each party's own seat and one to eight neutral
-//! ones. A party's own seat never counts for that party, and the opponent's own seat outranks the
-//! neutral seats ([`outcome`]).
+//! side), each seat by its address, and only from a seat the bet accepts: each party's own seat,
+//! and neutral seats by `pqtlsn_sol_wire::accept`'s rule (listed by address, owned by neither
+//! party, or any attested seat whose record names a listed measurement meeting the floors; through
+//! a listed prover if the bet lists any). A party's own seat never counts for that party, and the
+//! opponent's own seat outranks the neutral seats ([`outcome`]).
+//!
+//! **Provers.** A party proving for itself through the opponent's own seat is the base case and
+//! takes no list: that seat's operator is the one party with every reason not to help forge a
+//! reading for the other, so a forgery takes both parties. The only evidence a prover changes is
+//! a neutral seat's, where both sides face the same question (a neutral seat with a colluding
+//! prover), so the bet holds one prover list for neutral evidence, signed by both: empty, a party
+//! proves its own neutral evidence (the reading is as good as the neutral seat); listed, a forgery
+//! through a neutral seat also takes a listed prover (with an attested neutral seat: a break of the
+//! TEE and a listed prover). Lists per side would add nothing: a party never proves for the other.
 //!
 //! The base program is the one sol-pqtlsn deployment this build reads
 //! ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`], fixed at build): a bet does not name one, so
@@ -25,8 +36,9 @@
 //!   deposits `stake_b`, before the accept deadline.
 //! * 2 `CancelUnaccepted {}` `[payer s, bet w, vault w, a_token w, mint, token_program, party_a w]`,
 //!   anyone after the accept deadline: A's stake back, both accounts closed, their rent to A.
-//! * 3 `Submit {}` `[payer s, bet w, request]`, anyone: one reading as evidence ([`evidence`],
-//!   [`take`]).
+//! * 3 `Submit {}` `[payer s, bet w, request, seat_record]`, anyone: one reading as evidence
+//!   ([`evidence`], [`take`]); `seat_record` is the base program's attestation account of the
+//!   request's seat (`["attest", seat]`, existing or not).
 //! * 4 `Concede {}` `[loser s, bet w, vault w, winner_token w, mint, token_program]`: both stakes to
 //!   the other party at once.
 //! * 5 `Settle {}` `[payer s, bet w, vault w, a_token w, b_token w, mint, token_program]`, anyone
@@ -37,12 +49,15 @@
 #![cfg_attr(target_os = "solana", no_std)]
 
 use pqtlsn_sol_extract::{Query, EXTRACT_JSON, TYPE_NUMBER, TYPE_RAW, TYPE_STRING};
+use pqtlsn_sol_wire::accept::{Accept, Appraisal, Floors, Refusal};
 use pqtlsn_sol_wire::account::{self, request as rq};
 use pqtlsn_wire::{digest, Keccak};
 
 /// A reading's `Date` at most this far ahead of the chain clock (FEEDS.md §0.1, R10).
 pub const FUTURE_S: u64 = 60;
-pub const MAX_NEUTRAL: usize = 8;
+/// Neutral entries (seats, measurements, provers together: `pqtlsn_sol_wire::accept::MAX_LISTED`),
+/// and attested neutral seats counted per side.
+pub const MAX_NEUTRAL: usize = pqtlsn_sol_wire::accept::MAX_LISTED;
 pub const MAX_KEYS: usize = 4;
 pub const MAX_STRIKE: usize = 128;
 pub const MAX_NAME: usize = rq::MAX_SERVER_NAME;
@@ -101,10 +116,11 @@ pub enum Side {
 
 /// Account layouts. Every account opens with an 8-byte magic whose last byte is its version.
 pub mod layout {
-    /// A bet. Its head ([`bet::TERMS`] bytes) changes; the terms after it never do, and
-    /// [`bet::TERMS_HASH`] is [`crate::terms_hash`] of them, which `Accept` must name.
+    /// A bet. Its head ([`bet::TERMS`] bytes) and its attested evidence (from [`bet::TERMS_END`])
+    /// change; the terms between never do, and [`bet::TERMS_HASH`] is [`crate::terms_hash`] of them,
+    /// which `Accept` must name.
     pub mod bet {
-        pub const MAGIC: [u8; 8] = *b"PQESBET2";
+        pub const MAGIC: [u8; 8] = *b"PQESBET3";
         pub const SEED: &[u8] = b"bet";
         pub const BUMP: usize = 8; // u8
         pub const VAULT_BUMP: usize = 9; // u8
@@ -115,8 +131,8 @@ pub mod layout {
         pub const ROW: usize = 11; // u8
         /// [`crate::Winner`] as a byte, 0 before.
         pub const WINNER: usize = 12; // u8
-        /// One bit per seat index ([`crate::SEAT_A`], [`crate::SEAT_B`], neutral `2 + k`): evidence
-        /// for A, and for B.
+        /// One bit per listed seat index ([`crate::SEAT_A`], [`crate::SEAT_B`], neutral `2 + k`):
+        /// evidence for A, and for B (attested neutral seats are in [`ATT_A`], [`ATT_B`]).
         pub const FOR_A: usize = 16; // u16
         pub const FOR_B: usize = 18; // u16
         /// How many readings were taken (each sets one new bit).
@@ -141,6 +157,7 @@ pub mod layout {
         pub const RULE: usize = 196; // u8
         /// Neutral seats needed for a side with no contradiction ([`crate::outcome`]).
         pub const Q: usize = 197; // u8
+        /// Neutral seats listed by address.
         pub const N_NEUTRAL: usize = 198; // u8
         pub const N_KEYS: usize = 199; // u8
         /// 1: any server key (the name alone); 0: the key must be one of [`KEYS`].
@@ -151,6 +168,10 @@ pub mod layout {
         /// Which of the request's queries is the question's.
         pub const QUERY_INDEX: usize = 203; // u8
         pub const NAME_LEN: usize = 204; // u8
+        /// Measurements an attested neutral seat is accepted by.
+        pub const N_MEASUREMENTS: usize = 205; // u8
+        /// Provers neutral evidence must come from (none: anyone).
+        pub const N_PROVERS: usize = 206; // u8
         /// [`crate::topic_id`] of the question under the base program
         /// ([`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]), for display and for a feeds topic of
         /// the same terms.
@@ -166,8 +187,19 @@ pub mod layout {
         /// The query's bytes (`pqtlsn_sol_extract::Query`), as a request stores them.
         pub const QUERY: usize = STRIKE + crate::MAX_STRIKE; // QUERY_SIZE
         pub const NAME: usize = QUERY + pqtlsn_sol_wire::account::request::QUERY_SIZE; // MAX_NAME
-        pub const LEN: usize = (NAME + crate::MAX_NAME + 7) & !7;
-        const _: () = assert!(KEYS == 592 && STRIKE == 720 && QUERY == 848 && NAME == 1044 && LEN == 1304);
+        /// The floors an attested neutral seat must meet (`pqtlsn_sol_wire::accept::Floors`).
+        pub const FLOORS: usize = NAME + crate::MAX_NAME; // 13
+        pub const MEASUREMENTS: usize = (FLOORS + 13 + 7) & !7; // MAX_NEUTRAL x 32
+        pub const PROVERS: usize = MEASUREMENTS + 32 * crate::MAX_NEUTRAL; // MAX_NEUTRAL x 32
+        /// Where the terms end.
+        pub const TERMS_END: usize = PROVERS + 32 * crate::MAX_NEUTRAL;
+        /// Attested neutral seats counted for A and for B, by address ([`ATT_A`], [`ATT_B`]).
+        pub const N_ATT_A: usize = TERMS_END; // u8
+        pub const N_ATT_B: usize = TERMS_END + 1; // u8
+        pub const ATT_A: usize = TERMS_END + 8; // MAX_NEUTRAL x 32
+        pub const ATT_B: usize = ATT_A + 32 * crate::MAX_NEUTRAL; // MAX_NEUTRAL x 32
+        pub const LEN: usize = ATT_B + 32 * crate::MAX_NEUTRAL;
+        const _: () = assert!(KEYS == 592 && STRIKE == 720 && QUERY == 848 && NAME == 1044 && FLOORS == 1299 && TERMS_END == 1824 && LEN == 2344);
     }
 
     /// The bet's DREGG account (Token-2022, the bet its authority).
@@ -216,6 +248,25 @@ pub mod refuse {
     pub const DUPLICATE: u32 = 21;
     /// Evidence too late for a full window before expiry.
     pub const LATE: u32 = 22;
+    /// An attested seat whose measurement the bet does not list for its neutral seats.
+    pub const MEASUREMENT: u32 = 23;
+    /// An attested seat of a listed measurement, appraised below the bet's floors.
+    pub const FLOOR: u32 = 24;
+    /// Neutral evidence whose prover (its request's submitter) the bet does not list.
+    pub const PROVER: u32 = 25;
+    /// A side already counts as many attested neutral seats as it holds.
+    pub const FULL: u32 = 26;
+}
+
+/// The refusal code of a neutral evidence's [`Refusal`].
+#[must_use]
+pub const fn refusal(r: Refusal) -> u32 {
+    match r {
+        Refusal::Seat => refuse::NOT_PINNED,
+        Refusal::Measurement => refuse::MEASUREMENT,
+        Refusal::Floor => refuse::FLOOR,
+        Refusal::Prover => refuse::PROVER,
+    }
 }
 
 /// The value at scale 18 (`value * 10^18`) of a decimal written as JSON writes a number without an
@@ -314,12 +365,12 @@ pub fn result_kind(q: &Query) -> u8 {
     }
 }
 
-/// `Keccak(TERMS_DOMAIN || bet[TERMS..LEN])`: what B's `Accept` names, so B's signature is on every
-/// term, and on no other bet that might later stand at the same address.
+/// `Keccak(TERMS_DOMAIN || bet[TERMS..TERMS_END])`: what B's `Accept` names, so B's signature is on
+/// every term, and on no other bet that might later stand at the same address.
 #[must_use]
 pub fn terms_hash<H: Keccak>(h: &H, bet: &[u8]) -> Option<[u8; 32]> {
     use layout::bet as B;
-    Some(h.hashv(&[TERMS_DOMAIN, bet.get(B::TERMS..B::LEN)?]))
+    Some(h.hashv(&[TERMS_DOMAIN, bet.get(B::TERMS..B::TERMS_END)?]))
 }
 
 /// The row of the settlement table and who is paid.
@@ -329,9 +380,10 @@ pub struct Outcome {
     pub winner: Winner,
 }
 
-/// The settlement table (docs/ESCROW.md) over the bitmaps when the window closes or the bet
+/// The settlement table (docs/ESCROW.md) over the evidence when the window closes or the bet
 /// expires. `O(A)` is B's own seat favouring A (bit 1 of `for_a`), `O(B)` A's own seat favouring B
-/// (bit 0 of `for_b`); `N(X)` counts neutral bits in X's bitmap.
+/// (bit 0 of `for_b`); `N(X)` counts the neutral seats favouring X: the neutral bits in X's bitmap
+/// and the attested neutral seats counted for X (`att_a`, `att_b`), each seat once.
 /// * 1: `O(X)` and not `O(Y)`: X, whatever the neutral seats say;
 /// * 2: `O(A)` and `O(B)`: refund;
 /// * 3: neither `O`, `N(X) >= q`, `N(Y) = 0`: X;
@@ -341,11 +393,11 @@ pub struct Outcome {
 ///
 /// (Row 0 is a concession, which never reaches here.)
 #[must_use]
-pub fn outcome(for_a: u16, for_b: u16, q: u8) -> Outcome {
+pub fn outcome(for_a: u16, for_b: u16, att_a: u8, att_b: u8, q: u8) -> Outcome {
     let o_a = for_a & (1 << SEAT_B) != 0;
     let o_b = for_b & (1 << SEAT_A) != 0;
-    let n_a = (for_a & NEUTRAL_BITS).count_ones();
-    let n_b = (for_b & NEUTRAL_BITS).count_ones();
+    let n_a = (for_a & NEUTRAL_BITS).count_ones() + u32::from(att_a);
+    let n_b = (for_b & NEUTRAL_BITS).count_ones() + u32::from(att_b);
     let q = u32::from(q);
     let (row, winner) = match (o_a, o_b) {
         (true, false) => (1, Winner::A),
@@ -431,6 +483,26 @@ impl<'a> Bet<'a> {
         use layout::bet as B;
         &self.0[B::QUERY..B::QUERY + rq::QUERY_SIZE]
     }
+    /// The neutral side's lists: the neutral seats listed by address, the measurements and floors an
+    /// attested neutral seat is taken by, the provers neutral evidence must come from.
+    #[must_use]
+    pub fn neutral(&self) -> Accept<'a> {
+        use layout::bet as B;
+        let list = |at: usize, n_at: usize| &self.0[at..at + 32 * usize::from(self.0[n_at]).min(MAX_NEUTRAL)];
+        Accept {
+            seats: list(B::NEUTRAL, B::N_NEUTRAL),
+            measurements: list(B::MEASUREMENTS, B::N_MEASUREMENTS),
+            floors: Floors::from_bytes(&self.0[B::FLOORS..]).unwrap_or_default(),
+            provers: list(B::PROVERS, B::N_PROVERS),
+        }
+    }
+    /// The attested neutral seats counted for `side`, 32 bytes each.
+    #[must_use]
+    pub fn attested(&self, side: Side) -> &'a [u8] {
+        use layout::bet as B;
+        let (n, at) = if side == Side::A { (B::N_ATT_A, B::ATT_A) } else { (B::N_ATT_B, B::ATT_B) };
+        &self.0[at..at + 32 * usize::from(self.0[n]).min(MAX_NEUTRAL)]
+    }
     /// Whether `spki` is a key the bet takes.
     #[must_use]
     pub fn key_pinned(&self, spki: &[u8; 32]) -> bool {
@@ -439,24 +511,37 @@ impl<'a> Bet<'a> {
     }
 }
 
-/// What one reading is evidence of: the seat's index among the bet's seats, and the side.
+/// Which seat a reading is from, as the bet counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// A seat the bet lists: its index ([`SEAT_A`], [`SEAT_B`], neutral `2 + k`).
+    Seat(usize),
+    /// An attested neutral seat nobody listed, accepted by its measurement: its address.
+    Attested([u8; 32]),
+}
+
+/// What one reading is evidence of: which seat, and the side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Evidence {
-    pub index: usize,
+    pub who: Who,
     pub side: Side,
     pub date: u64,
 }
 
-/// Whether request account bytes `req` are a reading of the bet's question (FEEDS.md §0.1 R2 to
-/// R10, with the bet's terms), and what it is evidence of. The caller checked R1: the account is
+/// Whether request account bytes `req` are a reading of the bet's question (FEEDS.md §0.1, with the
+/// bet's terms), and what it is evidence of. The caller checked R1: the account is
 /// [`pqtlsn_sol_wire::deployment::BASE_PROGRAM`]'s, at the request address of the requester and
-/// nonce it records. The seat is identified by its address alone (R6): the bet pinned it, after checking it was a seat
-/// of the base program owned by whom the bet says, and a seat's address never names another seat,
-/// so a seat closed since cannot void what it signed.
+/// nonce it records; and passes the base program's attestation account of the request's seat as
+/// `record` if it exists (at `["attest", seat]`), read under `root`. A seat the bet lists is
+/// identified by its address alone: the bet pinned it, after checking it was a seat of the base
+/// program owned by whom the bet says, and a seat's address never names another seat, so a seat
+/// closed since cannot void what it signed. Any other seat counts only as an attested neutral seat
+/// of a listed measurement over the floors. Neutral evidence (listed or attested) takes a listed
+/// prover if the bet lists any; a party's own seat takes no prover list (module docs).
 ///
 /// # Errors
 /// The [`refuse`] code of the first check that fails.
-pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], now: u64) -> Result<Evidence, u32> {
+pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], record: Option<&[u8]>, root: &[u8; 32], now: u64) -> Result<Evidence, u32> {
     use layout::bet as B;
     let ans = account::answer(req).ok_or(refuse::NOT_FULFILLED)?;
     if ans.shape != rq::SHAPE_JOINT {
@@ -473,7 +558,19 @@ pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], now: u64) -> Result
     if qi >= usize::from(ans.n_queries) || ans.query.get(qi * rq::QUERY_STRIDE..qi * rq::QUERY_STRIDE + rq::QUERY_SIZE) != Some(bet.query()) {
         return Err(refuse::QUERY);
     }
-    let index = bet.seat_index(&ans.seat).ok_or(refuse::NOT_PINNED)?;
+    let submitter: [u8; 32] = req.get(rq::SUBMITTER..rq::SUBMITTER + 32).and_then(|s| s.try_into().ok()).ok_or(refuse::NOT_REQUEST)?;
+    let who = match bet.seat_index(&ans.seat) {
+        Some(j @ (SEAT_A | SEAT_B)) => Who::Seat(j),
+        Some(j) => {
+            bet.neutral().prover(&submitter).map_err(refusal)?;
+            Who::Seat(j)
+        }
+        None => {
+            let appraisal = record.and_then(|r| Appraisal::of_answer(req, r, root));
+            bet.neutral().answer(&ans.seat, &submitter, appraisal.as_ref()).map_err(refusal)?;
+            Who::Attested(ans.seat)
+        }
+    };
     let date = ans.date_unix;
     let max_skew = u64::from(u32::from_le_bytes(bet.0[B::MAX_SKEW_S..B::MAX_SKEW_S + 4].try_into().unwrap_or([0; 4])));
     if date == 0 || date > now.saturating_add(FUTURE_S) || now.saturating_sub(date) > max_skew {
@@ -484,18 +581,19 @@ pub fn evidence<H: Keccak>(h: &H, bet: &Bet<'_>, req: &[u8], now: u64) -> Result
     }
     let r = account::result(req, qi).filter(|r| r.code == 0).ok_or(refuse::NOT_FULFILLED)?;
     let side = side(bet.0[B::RULE], bet.0[B::STRIKE_KIND], bet.strike(), r.kind, r.value).ok_or(refuse::VALUE)?;
-    if (index == SEAT_A && side == Side::A) || (index == SEAT_B && side == Side::B) {
+    if (who == Who::Seat(SEAT_A) && side == Side::A) || (who == Who::Seat(SEAT_B) && side == Side::B) {
         return Err(refuse::OWN_SEAT);
     }
-    Ok(Evidence { index, side, date })
+    Ok(Evidence { who, side, date })
 }
 
 /// Record evidence `e` in bet bytes `bet` at `slot`: the bet is ACTIVE or in its WINDOW, a full
-/// window still fits before expiry, and the (seat, side) bit is new. The first bit opens the
-/// window; every later one extends it to a full window from now.
+/// window still fits before expiry, and the (seat, side) is new (a listed seat's bit, or an
+/// attested seat's address in the side's list, which holds [`MAX_NEUTRAL`]). The first evidence
+/// opens the window; every later one extends it to a full window from now.
 ///
 /// # Errors
-/// [`refuse::STATE`], [`refuse::LATE`] or [`refuse::DUPLICATE`].
+/// [`refuse::STATE`], [`refuse::LATE`], [`refuse::DUPLICATE`] or [`refuse::FULL`].
 pub fn take(bet: &mut [u8], e: &Evidence, slot: u64) -> Result<(), u32> {
     use layout::bet as B;
     let st = bet[B::STATE];
@@ -506,13 +604,29 @@ pub fn take(bet: &mut [u8], e: &Evidence, slot: u64) -> Result<(), u32> {
     if slot.checked_add(window).is_none_or(|end| end > u64_at(bet, B::EXPIRY_SLOT)) {
         return Err(refuse::LATE);
     }
-    let at = if e.side == Side::A { B::FOR_A } else { B::FOR_B };
-    let bits = u16_at(bet, at);
-    let bit = 1u16 << e.index;
-    if bits & bit != 0 {
-        return Err(refuse::DUPLICATE);
+    match e.who {
+        Who::Seat(index) => {
+            let at = if e.side == Side::A { B::FOR_A } else { B::FOR_B };
+            let bits = u16_at(bet, at);
+            let bit = 1u16 << index;
+            if bits & bit != 0 {
+                return Err(refuse::DUPLICATE);
+            }
+            bet[at..at + 2].copy_from_slice(&(bits | bit).to_le_bytes());
+        }
+        Who::Attested(seat) => {
+            if pqtlsn_sol_wire::accept::listed(Bet(bet).attested(e.side), &seat) {
+                return Err(refuse::DUPLICATE);
+            }
+            let (n_at, list) = if e.side == Side::A { (B::N_ATT_A, B::ATT_A) } else { (B::N_ATT_B, B::ATT_B) };
+            let n = usize::from(bet[n_at]);
+            if n >= MAX_NEUTRAL {
+                return Err(refuse::FULL);
+            }
+            bet[list + 32 * n..list + 32 * n + 32].copy_from_slice(&seat);
+            bet[n_at] = (n + 1) as u8;
+        }
     }
-    bet[at..at + 2].copy_from_slice(&(bits | bit).to_le_bytes());
     let n = u16_at(bet, B::N_EVIDENCE).saturating_add(1);
     bet[B::N_EVIDENCE..B::N_EVIDENCE + 2].copy_from_slice(&n.to_le_bytes());
     let end = slot + window;
@@ -560,6 +674,11 @@ pub struct Propose<'a> {
     pub name: &'a [u8],
     /// [`rq::QUERY_SIZE`] bytes.
     pub query: &'a [u8],
+    /// Measurements an attested neutral seat is accepted by (`n x 32` bytes), at least the floors.
+    pub measurements: &'a [u8],
+    pub floors: Floors,
+    /// Provers neutral evidence must come from (`n x 32` bytes; none: anyone).
+    pub provers: &'a [u8],
 }
 
 /// Instruction data, read front to back.
@@ -587,7 +706,8 @@ impl<'a> Cursor<'a> {
 
 impl<'a> Propose<'a> {
     /// The most bytes [`Propose::encode`] writes.
-    pub const MAX_LEN: usize = 32 + 8 * 7 + 4 + 5 + 32 * MAX_KEYS + 2 + MAX_STRIKE + 1 + 32 + 1 + MAX_NAME + rq::QUERY_SIZE;
+    pub const MAX_LEN: usize =
+        32 + 8 * 7 + 4 + 5 + 32 * MAX_KEYS + 2 + MAX_STRIKE + 1 + 32 + 1 + MAX_NAME + rq::QUERY_SIZE + 2 + Floors::LEN + 32 * MAX_NEUTRAL;
 
     /// Parse; `None` for malformed data or bytes left over.
     #[must_use]
@@ -610,6 +730,11 @@ impl<'a> Propose<'a> {
         let n = usize::from(c.u8()?);
         let name = c.take(n)?;
         let query = c.take(rq::QUERY_SIZE)?;
+        let n = usize::from(c.u8()?);
+        let measurements = c.take(32 * n)?;
+        let floors = Floors::from_bytes(c.take(Floors::LEN)?)?;
+        let n = usize::from(c.u8()?);
+        let provers = c.take(32 * n)?;
         if !c.0.is_empty() {
             return None;
         }
@@ -634,13 +759,23 @@ impl<'a> Propose<'a> {
             template,
             name,
             query,
+            measurements,
+            floors,
+            provers,
         })
     }
 
     /// Write the data after the tag into `out`; its length, or `None` if a field is too long.
     #[must_use]
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        if !self.keys.len().is_multiple_of(32) || self.keys.len() > 32 * MAX_KEYS || self.strike.len() > MAX_STRIKE || self.name.len() > MAX_NAME {
+        if !self.keys.len().is_multiple_of(32)
+            || self.keys.len() > 32 * MAX_KEYS
+            || self.strike.len() > MAX_STRIKE
+            || self.name.len() > MAX_NAME
+            || !self.measurements.len().is_multiple_of(32)
+            || !self.provers.len().is_multiple_of(32)
+            || self.measurements.len() + self.provers.len() > 32 * MAX_NEUTRAL
+        {
             return None;
         }
         let mut at = 0;
@@ -663,24 +798,38 @@ impl<'a> Propose<'a> {
         put(&[self.name.len() as u8])?;
         put(self.name)?;
         put(self.query)?;
+        put(&[(self.measurements.len() / 32) as u8])?;
+        put(self.measurements)?;
+        put(&self.floors.to_bytes())?;
+        put(&[(self.provers.len() / 32) as u8])?;
+        put(self.provers)?;
         Some(at)
     }
 
     /// The checks on the terms alone (the seats are checked against their accounts by the
-    /// program): two parties, a rule the strike fits, `1 <= q <= n_neutral <= 8` (at least one
-    /// neutral seat), key pins or `name_only`, a server name, a query index a request can have, a
-    /// query the base program would take in a request (its own validator, [`Query::decode`]) whose
-    /// result is of the strike's kind, a window, and an expiry after the accept deadline and a
-    /// full window. A bet no request can ever answer is refused before it takes a stake.
+    /// program): two parties, a rule the strike fits; the neutral lists as
+    /// `pqtlsn_sol_wire::accept` takes them (at most 8 entries over the neutral seats,
+    /// measurements and provers, none twice, at least one neutral seat or measurement) and `1 <= q
+    /// <=` the neutral seats listed, or 8 with a measurement listed (attested seats are any number);
+    /// key pins or `name_only`, a server name, a query index a request can have, a query the base
+    /// program would take in a request (its own validator, [`Query::decode`]) whose result is of
+    /// the strike's kind, a window, and an expiry after the accept deadline and a full window. A bet
+    /// no request can ever answer is refused before it takes a stake.
     #[must_use]
     pub fn valid(&self, party_a: &[u8; 32]) -> bool {
         let n_keys = self.keys.len() / 32;
+        let n_m = self.measurements.len() / 32;
+        let reach = if n_m == 0 { usize::from(self.n_neutral) } else { MAX_NEUTRAL };
+        let n_lists = usize::from(self.n_neutral) + n_m + self.provers.len() / 32;
         *party_a != self.party_b
             && rule_valid(self.rule, self.strike_kind, self.strike)
             && Query::decode(self.query).is_ok_and(|q| result_kind(&q) == self.strike_kind)
             && self.q >= 1
-            && self.q <= self.n_neutral
-            && usize::from(self.n_neutral) <= MAX_NEUTRAL
+            && usize::from(self.q) <= reach
+            && usize::from(self.n_neutral) + n_m >= 1
+            && n_lists <= MAX_NEUTRAL
+            && pqtlsn_sol_wire::accept::distinct(self.measurements)
+            && pqtlsn_sol_wire::accept::distinct(self.provers)
             && (self.name_only || n_keys >= 1)
             && !self.name.is_empty()
             && usize::from(self.query_index) < rq::MAX_QUERIES
@@ -723,6 +872,8 @@ impl<'a> Propose<'a> {
                 self.strike.len() as u8,
                 self.query_index,
                 self.name.len() as u8,
+                (self.measurements.len() / 32) as u8,
+                (self.provers.len() / 32) as u8,
             ],
         )?;
         put(bet, B::TOPIC_ID, &topic_id(h, base, self.name, &self.template, self.query_index, self.query, self.max_skew_s))?;
@@ -737,6 +888,9 @@ impl<'a> Propose<'a> {
         put(bet, B::STRIKE, self.strike)?;
         put(bet, B::QUERY, self.query)?;
         put(bet, B::NAME, self.name)?;
+        put(bet, B::FLOORS, &self.floors.to_bytes())?;
+        put(bet, B::MEASUREMENTS, self.measurements)?;
+        put(bet, B::PROVERS, self.provers)?;
         let th = terms_hash(h, bet)?;
         put(bet, B::TERMS_HASH, &th)?;
         bet[B::ROW] = 0xff;

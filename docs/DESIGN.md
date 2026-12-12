@@ -542,9 +542,9 @@ prints it whole; `sol/client/tests/matrix.rs` runs every supported policy end to
 boundary). The policies it takes, printed from it (CI fails if this list is stale):
 
 <!-- combos:policies -->
-- pool, joint: engine authenticated or asymmetric (the request allows any or authenticated-only; the clients write authenticated-only); check off, tags, tags+close; prover paid on-answer or on-match; seat daemon, attested, browser.
 - self, joint: engine authenticated or asymmetric (the request allows any or authenticated-only; the clients write any); check off, tags, tags+close; prover paid on-answer; seat daemon, attested, browser.
 - self, prover-tail: engine authenticated or asymmetric (the request allows any or authenticated-only; the clients write any); check off, tags, tags+close; prover paid on-answer; seat daemon, attested, browser.
+- pool, joint: engine authenticated (the request allows authenticated-only; the clients write authenticated-only); check off, tags, tags+close; prover paid on-answer or on-match; seat daemon, attested, browser.
 <!-- /combos:policies -->
 
 **Shapes.** A joint request is one TLS record made inside the computation, at most 16,383 bytes, at about 163 AND
@@ -576,9 +576,9 @@ row that applies to it; "unchanged" means what its other rows say.
 | Configuration | Exists with | A forged answer needs | Also |
 |---|---|---|---|
 | Self-proving (mode A) | mode self | the submitter (the requester) and the seat together | The requester is fooled by nobody but itself; consumers trust the pair. |
-| Pool (mode B) | mode pool; shape joint | the submitter and the seat; a seat's operator can commit with a fresh key, so in effect the seat alone | A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing. |
+| Pool (mode B) | mode pool; shape joint; allows authenticated-only; engine authenticated | the submitter and the seat; a seat's operator can commit with a fresh key, so in effect the seat alone | A pool answer is as good as its seat. The prover sees every request byte. Extra prover keys add nothing. |
 | Authenticated engine | engine authenticated | unchanged | Nobody reads the response before it is committed. |
-| Asymmetric engine | allows any; engine asymmetric | unchanged | A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (the seat's silence and a failed proof look the same); a pool request is authenticated-only by default. |
+| Asymmetric engine | mode self; allows any; engine asymmetric | unchanged | A deviating prover can read the response early, walk away and retry: rerolling is not prevented. A missing release is nobody's on-chain (the seat's silence and a failed proof look the same), so only a self-proving request allows this engine. |
 | Prover-held tail | mode self; shape prover-tail | unchanged | The body is attested only by its length. |
 | Response check | check tags, tags+close | unchanged | Adds attribution (FAULTED) and, for a pool request, the submitter's bond, posted with its commitment. |
 | Attested seat (section 8) | seat attested | the submitter and a seat whose measured code misbehaves, or a broken TEE (Intel, the cloud's firmware, physical access, side channels) | Removes trust in the seat's operator, adds a vendor. |

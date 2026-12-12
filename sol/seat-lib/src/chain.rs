@@ -1155,7 +1155,9 @@ pub const COMMIT_BASE: u64 = FINALITY_SLOTS + 16;
 /// response records: [`COMMIT_BASE`] and the upload's own [`crate::commit::slots_for_upload`]. The
 /// commit-by slot it signs is `min(finalized slot + commit_window, deadline)` ([`commit_by`]), and
 /// `Commit` lands strictly before it. One small record: 168 slots, about 67 s at 400 ms a slot; the
-/// largest buffer: 888 slots. A prover's client sizes its default deadline from the same numbers.
+/// largest buffer: [`request::MAX_COMMIT_WINDOW_SLOTS`], which the program's statement skew
+/// ([`request::STATEMENT_SKEW`]) covers. A prover's client sizes its default deadline from the same
+/// numbers.
 #[must_use]
 pub fn commit_window(records_len: usize) -> u64 {
     COMMIT_BASE + crate::commit::slots_for_upload(records_len)
@@ -1166,8 +1168,8 @@ pub fn commit_window(records_len: usize) -> u64 {
 pub const FINALITY_SLOTS: u64 = 32;
 
 /// The longest a slot takes in the wall-clock bounds derived from slot counts ([`commit_wait`],
-/// [`release_wait`], [`hold_wait`]): 1.5 times the cluster's 400 ms target.
-pub const SLOT_TIME: Duration = Duration::from_millis(600);
+/// [`release_wait`], [`hold_wait`]): [`request::SLOT_TIME_MS`], the program's.
+pub const SLOT_TIME: Duration = Duration::from_millis(request::SLOT_TIME_MS);
 
 /// The commit-by slot a seat signs when it endorses `records_len` bytes of response records at
 /// finalized slot `finalized` for a request whose deadline slot is `deadline`: `min(finalized +
@@ -1189,14 +1191,12 @@ pub const fn lands_before(finalized: u64, after: u64, commit_by: u64) -> bool {
     finalized.saturating_add(FINALITY_SLOTS).saturating_add(after) < commit_by
 }
 
-/// The longest commit window, the largest buffer's ([`commit_window`] of
-/// [`request::MAX_BUFFER`] bytes), in wall-clock time at [`SLOT_TIME`] a slot, the finalized lag
-/// included: the most a seat waits from its endorsement until a finalized slot past its commit-by
-/// slot shows.
+/// The longest commit window, the largest buffer's ([`request::MAX_COMMIT_WINDOW_SLOTS`]), in
+/// wall-clock time at [`SLOT_TIME`] a slot, the finalized lag included: the most a seat waits from
+/// its endorsement until a finalized slot past its commit-by slot shows.
 #[must_use]
 pub fn commit_wait() -> Duration {
-    static WINDOW: OnceLock<u64> = OnceLock::new();
-    SLOT_TIME * (*WINDOW.get_or_init(|| commit_window(request::MAX_BUFFER as usize)) + FINALITY_SLOTS) as u32
+    SLOT_TIME * (request::MAX_COMMIT_WINDOW_SLOTS + FINALITY_SLOTS) as u32
 }
 
 /// The release window ([`request::RELEASE_WINDOW_SLOTS`]) in wall-clock time at [`SLOT_TIME`] a
@@ -1478,13 +1478,17 @@ impl FakeChain {
         });
     }
 
-    /// Make the request its requester's own ([`request::MODE_SELF`]): only the requester commits.
+    /// Make the request its requester's own ([`request::MODE_SELF`]): only the requester commits,
+    /// under either engine ([`request::ENGINES_ANY`], what a client writes for one).
     pub fn set_self_mode(&self, address: [u8; 32]) {
-        self.edit(&address, |b| b[request::MODE] = request::MODE_SELF);
+        self.edit(&address, |b| {
+            b[request::MODE] = request::MODE_SELF;
+            b[request::ENGINES] = request::ENGINES_ANY;
+        });
     }
 
     /// Set the request's [`request::ENGINES`] ([`FakeChain::register`] makes it
-    /// [`request::ENGINES_ANY`]).
+    /// [`request::ENGINES_AUTHENTICATED_ONLY`]).
     pub fn set_engines(&self, address: [u8; 32], engines: u8) {
         self.edit(&address, |b| b[request::ENGINES] = engines);
     }
@@ -1591,16 +1595,17 @@ impl FakeChain {
     }
 
     /// An open pool request at `address` by `requester` for the request template of digest
-    /// `template`, any prover, one query, joint, either engine ([`request::ENGINES_ANY`]: a client
-    /// writes authenticated-only for a pool request, [`FakeChain::set_engines`]), listing the seats
-    /// added so far, created at the chain's slot (its instance, [`request::CREATED_SLOT`]), its
-    /// first attempt.
+    /// `template`, any prover, one query, joint, authenticated-only (the program's only engines
+    /// for a pool request; [`FakeChain::set_self_mode`] for one that allows either), listing the
+    /// seats added so far, created at the chain's slot (its instance, [`request::CREATED_SLOT`]),
+    /// its first attempt.
     pub fn register(&self, address: [u8; 32], requester: [u8; 32], deadline_slot: u64, template: [u8; 32]) {
         let mut b = vec![0u8; request::HEAD_LEN];
         b[..8].copy_from_slice(&request::MAGIC);
         b[request::CREATED_SLOT..request::CREATED_SLOT + 8].copy_from_slice(&self.slot.lock().unwrap().to_le_bytes());
         b[request::STATE] = request::OPEN;
         b[request::MODE] = request::MODE_POOL;
+        b[request::ENGINES] = request::ENGINES_AUTHENTICATED_ONLY;
         b[request::TEMPLATE..request::TEMPLATE + 32].copy_from_slice(&template);
         b[request::N_QUERIES] = 1;
         b[request::REQUESTER..request::REQUESTER + 32].copy_from_slice(&requester);
@@ -2296,6 +2301,7 @@ mod tests {
             a[..8].copy_from_slice(&request::MAGIC);
             a[request::N_QUERIES] = 1;
             a[request::CHECK] = check;
+            a[request::ENGINES] = request::ENGINES_AUTHENTICATED_ONLY;
             Registration::read(&a).unwrap()
         };
         let rule = |r: &Registration, c: &Config| r.verdict(c).err().map(|(name, _)| name);
@@ -2692,8 +2698,10 @@ mod tests {
         )
     }
 
+    /// [`message_for`] of [`ACCT`] under the authenticated engine, the only one a pool request
+    /// allows.
     fn message_by(sid: u8, submitter: &[u8; 32]) -> Vec<u8> {
-        message_for(sid, &ACCT, submitter, pqtlsn_mpc::session::Engine::Asymmetric)
+        message_for(sid, &ACCT, submitter, pqtlsn_mpc::session::Engine::Authenticated)
     }
 
     fn message(sid: u8) -> Vec<u8> {
@@ -3140,9 +3148,10 @@ mod tests {
         let (chain, seat) = seat_on_chain(jorts_seat());
         let program = chain.cluster.program_id;
         let (asym, raced) = ([0xa1; 32], [0xa2; 32]);
-        for r in [asym, raced] {
-            chain.register(r, solana_address(&REQUESTER_SEED), DEADLINE, [0; 32]);
-        }
+        chain.register(raced, solana_address(&REQUESTER_SEED), DEADLINE, [0; 32]);
+        // An asymmetric session is the requester's own (a pool request is authenticated-only).
+        chain.register(asym, submitter(), DEADLINE, [0; 32]);
+        chain.set_self_mode(asym);
         let journal = Arc::new(ReleaseJournal::open(&path, &program, &SEAT).unwrap());
         let seat = ChainSeat { journal: Some(journal.clone()), ..seat };
         let mut sessions = Vec::new();
@@ -3573,8 +3582,11 @@ mod tests {
         hold2.committed(&m2).unwrap();
         hold2.release(&m2, &MASKED).unwrap();
         assert_eq!((reg().state, reg().attempt, reg().seat), (request::RELEASED, 1, SEAT2));
-        // The asymmetric engine: the same silence reopens, and strikes nobody.
+        // The asymmetric engine (a self-proving request, the submitter its requester): the same
+        // silence reopens, and strikes nobody.
         let (chain, seat) = seat_on_chain(jorts_seat());
+        chain.register(ACCT, submitter(), DEADLINE, [0; 32]);
+        chain.set_self_mode(ACCT);
         let m = message_for(1, &ACCT, &submitter(), Engine::Asymmetric);
         let bytes = seat.hold_for(ACCT, submitter(), LINK.to_vec()).endorse(&m, &records(), &MASKED).unwrap();
         prover(&chain, SUBMITTER_SEED).commit(&m, &bytes, &records(), &PAD, &SALT).unwrap();

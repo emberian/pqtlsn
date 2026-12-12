@@ -465,6 +465,17 @@ function fakeDevnet(M, accounts, { onSend = () => {} } = {}) {
       case "getBalance": return { context: { slot: SLOT }, value: 5_000_000_000 };
       case "getSignaturesForAddress": return [];
       case "getTransaction": return null;
+      case "getProgramAccounts": {
+        // The accounts of the program the filters (dataSize, memcmp) select, as a validator lists them.
+        const [program, cfg = {}] = params;
+        const ok = (x) => (cfg.filters || []).every((f) => {
+          if (f.dataSize !== undefined) return x.data.length === f.dataSize;
+          const b = M.b58decode(f.memcmp.bytes), o = f.memcmp.offset;
+          return x.data.length >= o + b.length && b.every((v, i) => x.data[o + i] === v);
+        });
+        const list = [...accounts].filter(([, x]) => x.owner === program && ok(x)).map(([pubkey]) => ({ pubkey, account: acct(pubkey) }));
+        return cfg.withContext ? { context: { slot: SLOT }, value: list } : list;
+      }
       case "getMinimumBalanceForRentExemption": return 1_000_000;
       case "getLatestBlockhash": return { context: { slot: SLOT }, value: { blockhash: b58(new Uint8Array(32).fill(3)), lastValidBlockHeight: 1000 } };
       case "getBlockHeight": return 900;
@@ -493,7 +504,7 @@ function betAccount(M, { partyA, partyB, seats, url, query, queryIndex = 0, base
     SEAT_A: seats[0], SEAT_B: seats[1], NEUTRAL: Uint8Array.from(seats.slice(2).flatMap((s) => [...M.b58decode(s)])), KEYS: new Uint8Array(32).fill(0x33), STRIKE: strike, QUERY: query, NAME: name }, M);
   const at = (n) => B.fields.find((x) => x.name === n).at;
   d.set(es.topicId(S, es.decodeBet({ owner: DEV.escrow, data: d }, DEV.escrow, S), base), at("TOPIC_ID"));
-  d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS)), at("TERMS_HASH"));
+  d.set(M.keccak256(M.utf8(S.escrow.domains.TERMS), d.subarray(S.escrow.consts.TERMS, S.escrow.consts.TERMS_END)), at("TERMS_HASH"));
   return { owner: DEV.escrow, data: d };
 }
 
@@ -773,7 +784,8 @@ test("watchtower: two prerecorded seats and quorum 1 count one reading per entry
   const seats = [addrOf(71), addrOf(72), addrOf(73)];
   const sentry = M.b58encode((await M.pda([M.utf8("sentry"), M.b58decode(DEV.sentryAdmin)], DEV.sentry))[0]);
   const art = await M.lf.artifactAddress(M.pda, DEV.sentry, sentry, e0.crate, e0.version);
-  const readingAt = async (s) => M.b58encode(await M.lf.seatReadingAddress(M.pda, DEV.sentry, art, s));
+  // Each seat's reading through the prover its request names (here the zero key: no prover listed).
+  const readingAt = async (s) => M.b58encode(await M.lf.seatReadingAddress(M.pda, DEV.sentry, art, s, M.b58encode(new Uint8Array(32))));
   const SR = M.S.sentry.seat_reading, RD = M.S.sentry.reading;
   const reading = (s) => {
     const rd = fill({ ...RD, magic: null }, { request: addrOf(80), seat: s, checksum: e0.checksum, date: 1_796_000_000 }, M, null);

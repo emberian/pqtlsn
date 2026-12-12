@@ -363,7 +363,10 @@ SUBJECT=<the consumer program local up printed>
 # The payer (the subject's upgrade authority, so --as-authority) attests; it deposits for what is missing. With no
 # --seat, --measurement or --prover, it accepts what the sentry accepts now; --measurement accepts any attested
 # seat running that image (seat/image/RELEASES.json lists the published ones).
-pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile consumer.lock --seat mine --quorum 1 --bounty 400 --as-authority
+# The bounty per reading defaults to what a keeper pays out for it at the stock fees (lockfile::default_bounty:
+# 451.5 DREGG for a checked self-proved reading; with --prover listed, the named prover's fee and the seat's for a
+# pool request, 3,895.5 DREGG), so a keeper never loses by default. --bounty sets another.
+pqtlsn-sol lockfile attest --subject $SUBJECT --lockfile consumer.lock --seat mine --quorum 1 --as-authority
 # A keeper with its own key and DREGG reads each wanted entry, asking up to four seats the attestation and its
 # sentry accept, at random: the listed seats it reaches, and every live attested seat running a listed
 # measurement, found by its attestation record and reached at the endpoint the record names (nobody lists it).

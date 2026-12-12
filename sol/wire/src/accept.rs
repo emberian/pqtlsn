@@ -156,7 +156,9 @@ pub fn listed(list: &[u8], x: &[u8; 32]) -> bool {
     list.chunks_exact(32).any(|e| e == x)
 }
 
-fn distinct(list: &[u8]) -> bool {
+/// Whether no 32-byte entry of `list` is there twice.
+#[must_use]
+pub fn distinct(list: &[u8]) -> bool {
     list.chunks_exact(32).enumerate().all(|(i, a)| list.chunks_exact(32).take(i).all(|b| a != b))
 }
 

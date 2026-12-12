@@ -226,7 +226,7 @@ fn accept(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 }
 
 fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [payer, bet, request] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [payer, bet, request, record] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     signer(payer)?;
     empty(d)?;
     bet_ok(id, bet)?;
@@ -253,14 +253,26 @@ fn submit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         if &at != request.address() {
             return Err(no(refuse::NOT_REQUEST));
         }
-        crate::evidence(&SolKeccak, &k, &r, now).map_err(no)?
+        // The seat's attestation account, at its PDA whether it exists or not: nobody submits an
+        // attested seat's reading with its appraisal left out.
+        let (rec_at, _) = Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &r[rq::SEAT..rq::SEAT + 32]], &BASE);
+        if record.address() != &rec_at {
+            return Err(no(refuse::ACCOUNT));
+        }
+        let rec = if record.owned_by(&BASE) { Some(record.try_borrow()?) } else { None };
+        crate::evidence(&SolKeccak, &k, &r, rec.as_deref(), &pqtlsn_sol_wire::deployment::ATTEST_ROOT, now).map_err(no)?
     };
     crate::take(&mut bet.try_borrow_mut()?, &e, c.slot).map_err(no)?;
     let side = [match e.side {
         Side::A => 1u8,
         Side::B => 2,
     }];
-    chain::log_data(&[EVENT, &[EV_EVIDENCE], bet.address().as_ref(), request.address().as_ref(), &[e.index as u8], &side]);
+    // The seat's index among the bet's, or 0xff for an attested neutral seat nobody listed.
+    let index = [match e.who {
+        crate::Who::Seat(i) => i as u8,
+        crate::Who::Attested(_) => 0xff,
+    }];
+    chain::log_data(&[EVENT, &[EV_EVIDENCE], bet.address().as_ref(), request.address().as_ref(), &index, &side]);
     Ok(())
 }
 
@@ -342,7 +354,7 @@ fn settle(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         }
         dregg::token_account(a_token, Some(&k.key(B::PARTY_A)))?;
         dregg::token_account(b_token, Some(&k.key(B::PARTY_B)))?;
-        (crate::outcome(k.for_a(), k.for_b(), b[B::Q]), k.u64(B::STAKE_B))
+        (crate::outcome(k.for_a(), k.for_b(), b[B::N_ATT_A], b[B::N_ATT_B], b[B::Q]), k.u64(B::STAKE_B))
     };
     match o.winner {
         Winner::A => pay(bet, vault, mint, token, a_token, None, None)?,

@@ -20,7 +20,7 @@ use common::*;
 use litesvm::LiteSVM;
 use pqtlsn_crypto::keccak::Keccak256;
 use pqtlsn_escrow::layout::bet as B;
-use pqtlsn_escrow::{refuse, rule, state, Propose};
+use pqtlsn_escrow::{refuse, rule, state, Bet, Propose};
 use pqtlsn_sol_client::escrow::EscrowIx;
 use pqtlsn_sol_client::{canned, token, Ix, DREGG_MINT_MAINNET, TOKEN_2022};
 use pqtlsn_sol_extract::{Query, Seg, TYPE_NUMBER, TYPE_STRING};
@@ -130,7 +130,7 @@ impl World {
             svm,
             base,
             ix,
-            esc: EscrowIx { program: esc, mint },
+            esc: EscrowIx { program: esc, mint, base },
             a,
             b,
             n,
@@ -228,6 +228,9 @@ impl World {
             template: template(),
             name: NAME,
             query,
+            measurements: &[],
+            floors: pqtlsn_sol_wire::accept::Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 },
+            provers: &[],
         }
     }
 
@@ -299,7 +302,28 @@ impl World {
 
     fn submit(&mut self, bet: Address, req: Address) -> Result<u64, String> {
         let n = self.n.insecure_clone();
-        self.send("submit", &[self.esc.submit(n.pubkey(), bet, req)], &n)
+        let seat: Address = self.data(&req)[rq::SEAT..rq::SEAT + 32].try_into().unwrap();
+        self.send("submit", &[self.esc.submit(n.pubkey(), bet, req, seat)], &n)
+    }
+
+    /// A seat nobody lists, attested: its attestation record placed at its address (TDX, running
+    /// `measurement` at evaluation `eval`, under Intel's root, the root of a base program at any id
+    /// but the test-root one).
+    fn attested_seat(&mut self, measurement: [u8; 32], eval: u32) -> Address {
+        use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
+        let seat = unique();
+        let (rec, bump) = soltx::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, &seat], &self.base).unwrap();
+        let mut a = vec![0u8; at::LEN];
+        a[..8].copy_from_slice(&at::MAGIC);
+        a[at::SEAT..at::SEAT + 32].copy_from_slice(&seat);
+        a[at::PLATFORM] = PLATFORM_TDX;
+        a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+        a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&measurement);
+        a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+        a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+        a[at::BUMP] = bump;
+        self.svm.set_account(rec, account(&self.base, 10_000_000, a)).unwrap();
+        seat
     }
 
     fn settle(&mut self, bet: Address) -> Result<u64, String> {
@@ -871,4 +895,49 @@ fn the_base_programs_own_reading_is_evidence_and_closing_its_accounts_changes_no
     for (l, cu) in rows {
         println!("escrow {l:<8} {cu:>7} CU");
     }
+}
+
+/// A bet whose neutral side is a measurement: two TD seats nobody named, each running it, read the
+/// value for A; each counts as one neutral seat of its own, and at q = 2 the bet settles to A (row
+/// 3). A seat running another measurement, a seat below the floors, and the same seat twice are
+/// refused; a neutral reading from a prover the bet does not list is refused when it lists one.
+#[test]
+fn a_bet_with_an_attested_neutral_seat_settles() {
+    let mut w = World::new();
+    let m = [0x6d; 32];
+    let (qb, keys) = (price_query().encode(), SPKI);
+    let p = Propose { measurements: &m, n_neutral: 0, ..w.terms(31, 2, 0, &qb, &keys) };
+    let seats = w.seats(0);
+    let bet = w.propose_with(&p, &seats).unwrap();
+    w.accept(bet).unwrap();
+    let (x, y) = (w.attested_seat(m, 17), w.attested_seat(m, 20));
+    let r = w.reading(&x, b"0.05");
+    w.submit(bet, r).unwrap();
+    let again = w.reading(&x, b"0.05");
+    assert!(custom(&w.submit(bet, again).unwrap_err(), pqtlsn_escrow::refuse::DUPLICATE), "one seat counts once");
+    let other = w.attested_seat([0x6e; 32], 17);
+    let r = w.reading(&other, b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), pqtlsn_escrow::refuse::MEASUREMENT));
+    let low = w.attested_seat(m, 16);
+    let r = w.reading(&low, b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), pqtlsn_escrow::refuse::FLOOR));
+    let r = w.reading(&y, b"0.05");
+    w.submit(bet, r).unwrap();
+    let d = w.data(&bet);
+    assert_eq!(Bet(&d).attested(pqtlsn_escrow::Side::A), &[x, y].concat()[..]);
+    let before = (w.balance(&w.a_token), w.balance(&w.b_token));
+    w.settle_late(bet).unwrap();
+    assert_eq!(w.row(&bet).0, 3, "two neutral seats, nobody against: A");
+    assert_eq!(paid(&w, before), ((STAKE_A + STAKE_B) as i64, 0));
+
+    // A prover list: neutral evidence only from a listed prover.
+    let listed = [0x77; 32];
+    let p = Propose { measurements: &m, n_neutral: 0, provers: &listed, ..w.terms(32, 1, 0, &qb, &keys) };
+    let bet = w.propose_with(&p, &seats).unwrap();
+    w.accept(bet).unwrap();
+    let z = w.attested_seat(m, 17);
+    let r = w.reading(&z, b"0.05");
+    assert!(custom(&w.submit(bet, r).unwrap_err(), pqtlsn_escrow::refuse::PROVER), "proved by its requester, not the listed prover");
+    let r = w.reading_with(&z, b"0.05", DATE, &|d| d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&listed));
+    w.submit(bet, r).unwrap();
 }

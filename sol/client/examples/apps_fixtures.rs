@@ -205,8 +205,11 @@ fn main() {
     }
 
     // --- the escrow --------------------------------------------------------------------------
-    let eix = EscrowIx { program: addr(10), mint };
     let (party_a, party_b, base) = (addr(11), addr(12), addr(13));
+    let eix = EscrowIx { program: addr(10), mint, base };
+    // The neutral side: two seats by address, any attested seat running one measurement over the
+    // floors, and one prover neutral evidence must come from.
+    let (measurement, eprover) = ([0x6d; 32], addr(20));
     let eseats = [addr(14), addr(15), addr(16), addr(17)];
     let q_num = query("/result/unixtime", TYPE_NUMBER, "application/json", 1 << 16, true).expect("query").encode();
     let q_str = query("/a/0/b-c", TYPE_STRING, "application/json", 4096, true).expect("query").encode();
@@ -243,6 +246,9 @@ fn main() {
         template,
         name: b"api.kraken.com",
         query: &q_num,
+        measurements: &measurement,
+        floors: pqtlsn_sol_wire::accept::Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 1_700_000_000 },
+        provers: &eprover,
     };
     assert!(p.valid(&party_a), "the fixture's terms are valid");
     let a_token = associated_token(&party_a, &mint);
@@ -259,11 +265,12 @@ fn main() {
         "query_number": hex(&q_num), "query_string": hex(&q_str), "query_typed": q_typed,
         "propose": ix_json(&propose),
         "bet_address": b(&bet_addr), "vault": b(&eix.vault(&bet_addr)),
-        "bet_terms": hex(&bet[pqtlsn_escrow::layout::bet::TERMS..]),
+        "bet_terms": hex(&bet[pqtlsn_escrow::layout::bet::TERMS..pqtlsn_escrow::layout::bet::TERMS_END]),
+        "neutral_measurement": hex(&measurement), "neutral_prover": b(&eprover), "bet_base": b(&base),
         "terms_hash": hex(&th),
         "topic_id": hex(&bet[pqtlsn_escrow::layout::bet::TOPIC_ID..pqtlsn_escrow::layout::bet::TOPIC_ID + 32]),
         "accept": ix_json(&eix.accept(party_b, bet_addr, b_token, &th)),
-        "submit": ix_json(&eix.submit(party_b, bet_addr, addr(18))),
+        "submit": ix_json(&eix.submit(party_b, bet_addr, addr(18), eseats[2])),
         "concede": ix_json(&eix.concede(party_b, bet_addr, a_token)),
         "settle": ix_json(&eix.settle(party_b, bet_addr, a_token, b_token)),
         "cancel": ix_json(&eix.cancel(party_b, bet_addr, a_token, party_a)),

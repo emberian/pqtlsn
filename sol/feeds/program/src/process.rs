@@ -94,10 +94,11 @@ fn signer(a: &AccountView) -> ProgramResult {
     }
 }
 
-/// A live seat of the base program: what `PostSigned` reads a vouching seat's genesis from.
+/// A live seat of the base program: what `PostSigned` reads a vouching seat's genesis from (a
+/// closed seat's tombstone declares none).
 fn check_seat(s: &AccountView) -> ProgramResult {
     if !s.owned_by(&BASE) || s.data_len() != st::LEN || s.try_borrow()?[..8] != st::MAGIC {
-        return Err(e(err::BAD_ADDRESS));
+        return Err(e(err::GENESIS));
     }
     Ok(())
 }

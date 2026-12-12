@@ -364,7 +364,7 @@ fn escrow_tables() -> Vec<(String, String)> {
         (
             "bet".into(),
             table(
-                "escrow bet (TERMS..len never changes; TERMS_HASH is Keccak(TERMS_DOMAIN || those bytes))",
+                "escrow bet (TERMS..TERMS_END never changes; TERMS_HASH is Keccak(TERMS_DOMAIN || those bytes))",
                 &B::MAGIC,
                 B::LEN,
                 vec![
@@ -398,6 +398,8 @@ fn escrow_tables() -> Vec<(String, String)> {
                     ("STRIKE_LEN", B::STRIKE_LEN, 1, "u8"),
                     ("QUERY_INDEX", B::QUERY_INDEX, 1, "u8"),
                     ("NAME_LEN", B::NAME_LEN, 1, "u8"),
+                    ("N_MEASUREMENTS", B::N_MEASUREMENTS, 1, "u8"),
+                    ("N_PROVERS", B::N_PROVERS, 1, "u8"),
                     ("TOPIC_ID", B::TOPIC_ID, 32, "32"),
                     ("TEMPLATE", B::TEMPLATE, 32, "32"),
                     ("SEAT_A", B::SEAT_A, 32, "32 (address)"),
@@ -407,6 +409,15 @@ fn escrow_tables() -> Vec<(String, String)> {
                     ("STRIKE", B::STRIKE, esc::MAX_STRIKE, "STRIKE_LEN bytes"),
                     ("QUERY", B::QUERY, pqtlsn_sol_wire::account::request::QUERY_SIZE, "Query"),
                     ("NAME", B::NAME, esc::MAX_NAME, "NAME_LEN bytes"),
+                    ("MAX_STATUS", B::FLOORS, 1, "u8 (floors: highest TCB status of an attested neutral seat)"),
+                    ("MIN_TCB_EVAL", B::FLOORS + 1, 4, "u32"),
+                    ("MIN_TCB_DATE", B::FLOORS + 5, 8, "i64 (unix s)"),
+                    ("MEASUREMENTS", B::MEASUREMENTS, 32 * esc::MAX_NEUTRAL, "32 x N_MEASUREMENTS"),
+                    ("PROVERS", B::PROVERS, 32 * esc::MAX_NEUTRAL, "32 x N_PROVERS (addresses)"),
+                    ("N_ATT_A", B::N_ATT_A, 1, "u8"),
+                    ("N_ATT_B", B::N_ATT_B, 1, "u8"),
+                    ("ATT_A", B::ATT_A, 32 * esc::MAX_NEUTRAL, "32 x N_ATT_A (attested neutral seats for A)"),
+                    ("ATT_B", B::ATT_B, 32 * esc::MAX_NEUTRAL, "32 x N_ATT_B (attested neutral seats for B)"),
                 ],
             ),
         ),
@@ -414,6 +425,7 @@ fn escrow_tables() -> Vec<(String, String)> {
             "consts".into(),
             consts(&[
                 ("TERMS", B::TERMS as u64),
+                ("TERMS_END", B::TERMS_END as u64),
                 ("MAX_NEUTRAL", esc::MAX_NEUTRAL as u64),
                 ("MAX_KEYS", esc::MAX_KEYS as u64),
                 ("MAX_STRIKE", esc::MAX_STRIKE as u64),

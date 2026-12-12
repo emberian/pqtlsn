@@ -8,8 +8,9 @@
 
 use crate::error::{MpcError, Result};
 use crate::keyupdate::{self, RequestSplit};
-use crate::quorum::{request_commitment, response_commitment, sats_commitment, server_key_digest, unix_now, Release, Statement, STATEMENT_TIME_SKEW};
+use crate::quorum::{request_commitment, response_commitment, sats_commitment, server_key_digest, unix_now, Release, Statement};
 use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
+use pqtlsn_wire::statement::STATEMENT_TIME_SKEW;
 
 use pqtlsn_crypto::mlkem::{DecapsKey, ML_KEM_1024, ML_KEM_768};
 use pqtlsn_crypto::rng::Prg;

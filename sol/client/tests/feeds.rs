@@ -1227,11 +1227,9 @@ fn feeds_post_signed_binds_the_genesis_the_seats_declared() {
     let mut ix = w.post_ix(&s3, label, now, b"1", 25, GENESIS, &s3.seats);
     ix.accounts[6].address = s2.seats[0];
     assert_eq!(custom(&w.send_v1(&[ix]).unwrap_err()), Some(err::BAD_ADDRESS));
-    // A seat closed since it vouched: its tombstone declares nothing.
-    let mut a = w.svm.get_account(&s3.seats[0]).unwrap();
-    a.data = [&st::CLOSED_MAGIC[..], &[0u8; 32]].concat();
-    w.svm.set_account(s3.seats[0], a).unwrap();
-    assert_eq!(custom(&w.post(&s3, label, now, b"1", 26, GENESIS, &s3.seats).unwrap_err()), Some(err::not_reading(7)));
+    // A seat closed since it vouched: its tombstone declares no cluster.
+    w.close_seat(&s3.seats[0]);
+    assert_eq!(custom(&w.post(&s3, label, now, b"1", 26, GENESIS, &s3.seats).unwrap_err()), Some(err::GENESIS));
 }
 
 // ---------------------------------------------------------------------------------------------

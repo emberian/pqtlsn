@@ -485,9 +485,11 @@ mod tests {
 
     /// Round 3: the window a seat signs grows with the records it endorses. A one-record response
     /// is two waves and gets 168 slots (the round-2 flat window was 750); the largest buffer is 11
-    /// waves and gets 888. The waves counted are those of the plan the prover's own sender makes
-    /// for records of that size (legacy, priced, bonded, the buffer created first), so a change in
-    /// what the sender puts in a transaction moves the window with it.
+    /// waves and gets the program's `MAX_COMMIT_WINDOW_SLOTS`, which its statement skew is sized
+    /// from. The waves counted are those of the plan the prover's own sender makes for records of
+    /// that size (legacy, priced, bonded, the buffer created first), so a change in what the
+    /// sender puts in a transaction moves the window with it, and fails here until the program's
+    /// constant follows.
     #[test]
     fn the_commit_window_is_sized_to_the_upload() {
         use crate::chain::{commit_window, COMMIT_BASE};
@@ -528,7 +530,7 @@ mod tests {
         // buffer's creation, so even one small record is two waves.
         assert_eq!((upload_waves(22), commit_window(22)), (2, COMMIT_BASE + 2 * (WAVE_SLOTS + LAND_SLOTS)));
         assert_eq!(commit_window(22), 168);
-        assert_eq!((upload_waves(rq::MAX_BUFFER as usize), commit_window(rq::MAX_BUFFER as usize)), (11, 888));
+        assert_eq!((upload_waves(rq::MAX_BUFFER as usize), commit_window(rq::MAX_BUFFER as usize)), (11, rq::MAX_COMMIT_WINDOW_SLOTS));
     }
 
     /// The writes of a plan, `(offset, length)`, in order, and whether every transaction fits.

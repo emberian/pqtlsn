@@ -74,7 +74,7 @@
 //!   [`Receipt::verify_committed`]. Without it a deferred receipt opens no plaintext
 //!   ([`Verified::response_bound`] false): anyone holding the disclosed secret can seal records of
 //!   its own under it;
-//! * the seats signed within [`crate::quorum::STATEMENT_TIME_SKEW`] of `time_unix` by their clocks.
+//! * the seats signed within [`pqtlsn_wire::statement::STATEMENT_TIME_SKEW`] of `time_unix` by their clocks.
 //!
 //! It does **not** attest:
 //!

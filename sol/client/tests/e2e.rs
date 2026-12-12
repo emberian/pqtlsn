@@ -1279,27 +1279,28 @@ fn records_sealed_under_what_a_seat_holds_do_not_fulfil() {
     let mut w = World::new();
     let sats = [0x4a; 32];
     let honest = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":2}}")), &sats);
+    // Under the asymmetric engine, so a self-proving request: the requester commits.
+    let r = w.requester.insecure_clone();
     let session = |w: &World, req: Address, records: Vec<Vec<u8>>| {
-        let mut s = canned::session(&w.context(req), sats, [8; 32], records);
+        let mut s = canned::session(&w.context_of(req, w.requester.pubkey()), sats, [8; 32], records);
         s.statement.engine = ENGINE_ASYMMETRIC;
         s
     };
-    let q = price_query().encode();
-    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { engines: rq::ENGINES_ANY, ..w.pool_terms(80, &q, DEADLINE_IN) }).unwrap();
+    let req = w.create_self(80, &price_query()).unwrap();
     // What the seat holds: SATS_0 xor pad.
     let held = session(&w, req, honest.clone()).masked();
     assert_ne!(held, sats);
     let injected = canned::records(&canned::Spec::new(&http("{\"data\":{\"price\":999}}")), &held);
     let s = session(&w, req, injected);
-    w.commit(req, &s).unwrap();
+    w.commit_by(req, &s, &r).unwrap();
     w.release(req, &s).unwrap();
     assert_eq!(w.state(&req), rq::RELEASED, "the program recovers SATS_0 from the release and the posted pad");
     assert!(w.open(req).is_err() || w.state(&req) != rq::FULFILLED, "injected records do not fulfil");
     assert_ne!(w.state(&req), rq::FULFILLED);
     // The control: the server's records, sealed under SATS_0.
-    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { engines: rq::ENGINES_ANY, ..w.pool_terms(81, &q, DEADLINE_IN) }).unwrap();
+    let req = w.create_self(81, &price_query()).unwrap();
     let s = session(&w, req, honest);
-    w.commit(req, &s).unwrap();
+    w.commit_by(req, &s, &r).unwrap();
     w.release(req, &s).unwrap();
     w.open(req).unwrap();
     assert_eq!(w.state(&req), rq::FULFILLED);
@@ -1396,27 +1397,29 @@ fn an_endorsement_signed_for_another_commitment_is_refused() {
 }
 
 /// Design D5 and round 3's engine axis: the asymmetric engine on a request that allows any engine
-/// (no engine floor; it forges nothing), refused at `Commit` (`ENGINE`) on one that allows only the
-/// authenticated engine, the clients' default for a pool request.
+/// (a self-proving one; no engine floor; it forges nothing), refused at `Commit` (`ENGINE`) on one
+/// that allows only the authenticated engine, as every pool request does.
 #[test]
 fn the_asymmetric_engine_is_accepted_and_forges_nothing() {
     let mut w = World::new();
     let spec = canned::Spec::new(&http("{\"data\":{\"price\":2}}"));
     let sats = [0x49; 32];
-    let session = |w: &World, req: Address| {
-        let mut s = canned::session(&w.context(req), sats, [7; 32], canned::records(&spec, &sats));
+    let session = |w: &World, req: Address, submitter: Address| {
+        let mut s = canned::session(&w.context_of(req, submitter), sats, [7; 32], canned::records(&spec, &sats));
         s.statement.engine = ENGINE_ASYMMETRIC;
         s
     };
     let q = price_query().encode();
     let only = w.create(&w.pool_terms(8, &q, DEADLINE_IN)).unwrap();
-    let e = w.commit(only, &session(&w, only)).unwrap_err();
+    let e = w.commit(only, &session(&w, only, w.prover.pubkey())).unwrap_err();
     assert!(e.contains("Custom(37)"), "an asymmetric statement on an authenticated-only request: {e}");
     assert_eq!(w.state(&only), rq::OPEN);
-    // Attested by the one notary, opened and fulfilled.
-    let req = w.create(&pqtlsn_sol_wire::ix::CreateRequest { engines: rq::ENGINES_ANY, ..w.pool_terms(7, &q, DEADLINE_IN) }).unwrap();
-    let s = session(&w, req);
-    w.commit(req, &s).unwrap();
+    // Attested by the one notary, opened and fulfilled: a self-proving request, its requester
+    // committing.
+    let r = w.requester.insecure_clone();
+    let req = w.create_self(7, &price_query()).unwrap();
+    let s = session(&w, req, r.pubkey());
+    w.commit_by(req, &s, &r).unwrap();
     // sol-review F1: once the notary has signed and released, the prover holds the keys and could
     // encrypt records of its own; a second commitment of them under the same statement (which the
     // signature covers, and which names no response) is refused, as is the same one again.
@@ -1424,8 +1427,8 @@ fn the_asymmetric_engine_is_accepted_and_forges_nothing() {
     let mut s2 = s.clone();
     s2.resp_commit = pqtlsn_wire::records::buffer_commitment(&Keccak256, &forged.iter().map(Vec::as_slice).collect::<Vec<_>>());
     s2.records = forged;
-    assert!(w.commit(req, &s2).is_err(), "a second commitment with records the prover made");
-    assert!(w.commit(req, &s).is_err(), "any second commitment");
+    assert!(w.commit_by(req, &s2, &r).is_err(), "a second commitment with records the prover made");
+    assert!(w.commit_by(req, &s, &r).is_err(), "any second commitment");
     w.release(req, &s).unwrap();
     assert_eq!(w.state(&req), rq::RELEASED);
     // The sealed records open and fulfil.

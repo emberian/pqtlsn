@@ -188,10 +188,12 @@ pub fn parse_journal(text: &str, program: &[u8; 32]) -> Option<([u8; 32], Vec<Jo
 /// only the lock, so it can endorse but never release, and a release after a restart needs
 /// nothing from it. A [`LeafJournal`] whose first line names the seat account (`key <seat hex>`),
 /// locked for the life of this value. The file is its owner's only (0600): its masked secrets
-/// open the responses of commitments not yet released.
+/// open the responses of commitments not yet released. A line is dropped once nothing can release
+/// its session any more ([`ReleaseJournal::forget`], [`crate::chain::recover`]).
 pub struct ReleaseJournal {
     seat: [u8; 32],
     program: [u8; 32],
+    path: std::path::PathBuf,
     state: Mutex<(LeafJournal, Vec<Journaled>)>,
 }
 
@@ -205,7 +207,47 @@ impl ReleaseJournal {
             .iter()
             .map(|l| Journaled::parse(&l.iter().map(String::as_str).collect::<Vec<_>>(), program, seat).ok_or_else(bad))
             .collect::<std::io::Result<Vec<_>>>()?;
-        Ok(Self { seat: *seat, program: *program, state: Mutex::new((journal, entries)) })
+        Ok(Self { seat: *seat, program: *program, path: path.to_path_buf(), state: Mutex::new((journal, entries)) })
+    }
+
+    /// Drop the lines of the sessions whose release locks are `locks` (sessions nothing can release
+    /// any more): the journal is written again without them to a file beside it, locked, synced
+    /// and owner-only (0600), which then replaces it (a crash leaves the old journal or the new
+    /// one, whole). Returns how many lines it dropped. The leaf journal ([`JortsSeat`]) is never
+    /// rewritten: its lines are what keeps a leaf from signing twice.
+    pub fn forget(&self, locks: &[[u8; 32]]) -> std::io::Result<usize> {
+        let mut st = self.state.lock().map_err(|_| std::io::Error::other("release journal"))?;
+        let kept: Vec<Journaled> = st.1.iter().filter(|j| !locks.contains(&j.endorsement.lock)).copied().collect();
+        let dropped = st.1.len() - kept.len();
+        if dropped == 0 {
+            return Ok(0);
+        }
+        // A name no reader of journals takes for one (they look for `releases-*.journal`). Only
+        // this value writes it (it holds the journal's lock): what a crash left there is stale.
+        let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("releases.journal");
+        let next = self.path.with_file_name(format!(".{name}.next"));
+        let _ = std::fs::remove_file(&next);
+        let mut o = std::fs::OpenOptions::new();
+        o.create_new(true).read(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut file = o.open(&next)?;
+        file.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "release journal: held by another process"))?;
+        let mut text = format!("key {}\n", hex(&self.seat));
+        for j in &kept {
+            text.push_str(&j.line());
+            text.push('\n');
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&next, &self.path)?;
+        #[cfg(unix)]
+        if let Some(dir) = self.path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        // The old file's lock goes with it; the new one is already held.
+        *st = (LeafJournal { file }, kept);
+        Ok(dropped)
     }
 
     /// The journal of seat `seat` in the directory `dir`: `releases-<first 16 bytes of the seat

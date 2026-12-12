@@ -337,6 +337,19 @@ pub mod request {
     /// behind), under the asymmetric engine verifies the prover's proof, and lands its release
     /// under load at its own priority fee.
     pub const RELEASE_WINDOW_SLOTS: u64 = 600;
+    /// The longest commit window a seat signs: slots from its finalized read to the commit-by
+    /// slot of an endorsement of [`MAX_BUFFER`] bytes of records (`pqtlsn_sol_seat::chain::
+    /// commit_window`, whose test holds it to this).
+    pub const MAX_COMMIT_WINDOW_SLOTS: u64 = 888;
+    /// The longest a slot takes wherever a bound in slots is turned into seconds: 1.5 times the
+    /// cluster's 400 ms target.
+    pub const SLOT_TIME_MS: u64 = 600;
+    /// How far, in seconds, a statement's `time_unix` may be from the cluster's clock at
+    /// `Commit`: the seat's own skew ([`pqtlsn_wire::statement::STATEMENT_TIME_SKEW`]) at its
+    /// endorsement, then the longest commit window at [`SLOT_TIME_MS`] a slot (653 s). Any
+    /// commitment an honest seat waits for lands inside it while slots average at most
+    /// [`SLOT_TIME_MS`].
+    pub const STATEMENT_SKEW: u64 = pqtlsn_wire::statement::STATEMENT_TIME_SKEW + (MAX_COMMIT_WINDOW_SLOTS * SLOT_TIME_MS).div_ceil(1000);
     /// Slots after [`release_end`] in which anyone may open a [`RELEASED`] request before it may
     /// be settled unopened (about a day).
     pub const OPEN_GRACE: u64 = 216_000;
@@ -528,11 +541,12 @@ pub mod request {
     pub const URL: usize = 898; // up to MAX_URL
     pub const MAX_URL: usize = 180;
     /// The engines whose sessions may commit the request, part of its policy, fixed at creation:
-    /// [`ENGINES_ANY`] or [`ENGINES_AUTHENTICATED_ONLY`] ([`crate::policy::Engines`]). A seat
-    /// refuses a session under another at its hello; `Commit` refuses its statement. Which engine
-    /// the committed session ran is [`ENGINE`].
+    /// [`ENGINES_ANY`] or [`ENGINES_AUTHENTICATED_ONLY`] ([`crate::policy::Engines`]); a pool
+    /// request is always the latter ([`crate::policy::Rule::PoolAnyEngine`]). A seat refuses a
+    /// session under another at its hello; `Commit` refuses its statement. Which engine the
+    /// committed session ran is [`ENGINE`].
     pub const ENGINES: usize = 1078; // u8
-    /// [`ENGINES`]: a session of either engine.
+    /// [`ENGINES`]: a session of either engine (a self-proving request only).
     pub const ENGINES_ANY: u8 = 0;
     /// [`ENGINES`]: only the authenticated engine, under which a release missing after the
     /// commitment is the seat's alone.

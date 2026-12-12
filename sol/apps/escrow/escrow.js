@@ -24,7 +24,18 @@ refusals.words = {
   13: "SERVER: another server or an unpinned key", 14: "TEMPLATE: another request than the bet's", 15: "QUERY: another query than the bet's", 16: "NOT_PINNED: the request's seat is none of the bet's",
   17: "DATE: the server's Date is too old (more than the bet's skew) or ahead of the chain", 18: "PREMATURE: read before the bet's time", 19: "VALUE: not a value of the strike's kind", 20: "OWN_SEAT: a party's own seat never counts for that party",
   21: "DUPLICATE: this seat already said this side", 22: "LATE: no full window left before the expiry",
+  23: "MEASUREMENT: an attested seat running a measurement the bet does not list for its neutral seats", 24: "FLOOR: an attested seat appraised below the bet's floors",
+  25: "PROVER: neutral evidence proved by a key the bet does not list", 26: "FULL: that side counts as many attested neutral seats as it holds",
 };
+
+/** `Submit` of `request`'s reading to `bet`: the request's seat read from the chain, its
+ *  attestation account passed beside it (an attested neutral seat is taken by what it records). */
+async function submitIx(bet, request) {
+  const [acc] = await C.rpc.accounts([request]);
+  const at = L.request_head.fields.find((x) => x.name === "SEAT").at;
+  if (!acc || acc.owner !== C.programs.sol || acc.data.length < at + 32) throw new Error(`request ${request}: not a request of sol-pqtlsn ${C.programs.sol}`);
+  return eix.submit(signer.address, b58decode(bet), b58decode(request), acc.data.subarray(at, at + 32), b58decode(C.programs.sol));
+}
 
 const seatWords = (b) => {
   if (!b) return {};
@@ -276,7 +287,8 @@ async function route() {
 /** The outcome the settlement table gives these bits now (docs/ESCROW.md, "Settlement"). */
 function outcome(b) {
   const oA = b.forA.includes(1), oB = b.forB.includes(0);
-  const nA = b.forA.filter((j) => j >= 2).length, nB = b.forB.filter((j) => j >= 2).length;
+  // Neutral seats for each side: listed ones by their bit, attested ones by address, each once.
+  const nA = b.forA.filter((j) => j >= 2).length + b.attestedA.length, nB = b.forB.filter((j) => j >= 2).length + b.attestedB.length;
   if (oA && !oB) return { row: 1, who: "A" };
   if (oB && !oA) return { row: 1, who: "B" };
   if (oA && oB) return { row: 2, who: "refund" };
@@ -332,10 +344,13 @@ async function renderBet(address, url, g = generation) {
       ["evidence from", yes(baseOk, baseOk ? `requests of sol-pqtlsn ${C.programs.sol}, this page's (the escrow reads that one deployment, fixed in its build; the bet's topic id says so)` : `not this page's sol-pqtlsn ${C.programs.sol}: the escrow that wrote this bet reads another deployment`)],
       ["A", [addr(b.partyA), ` stakes ${tokens(b.stakeA)}`, role === "A" ? h("b", {}, " (you)") : ""]],
       ["B", [addr(b.partyB), ` stakes ${tokens(b.stakeB)}`, role === "B" ? h("b", {}, " (you)") : ""]],
-      ["seats", [seatRow(b.seatA, 0), seatRow(b.seatB, 1), ...b.neutral.map((s, k) => seatRow(s, k + 2)), h("div", { class: "dim" }, `q = ${b.q}: neutral seats a side needs when no own seat speaks`)]],
+      ["seats", [seatRow(b.seatA, 0), seatRow(b.seatB, 1), ...b.neutral.map((s, k) => seatRow(s, k + 2)),
+        ...b.measurements.map((m) => h("div", {}, `neutral: any attested seat running ${m.slice(0, 16)}… (TCB status at most ${b.floors.maxStatus}, evaluation at least ${b.floors.minTcbEval}), each counted as itself: one image, any number of machines, whoever runs them`)),
+        h("div", { class: "dim" }, b.provers.length ? `neutral evidence counts only from the provers ${b.provers.map(short).join(", ")}; evidence from a party's own seat needs no listed prover` : "neutral evidence from either party's own proving: as good as the neutral seat"),
+        h("div", { class: "dim" }, `q = ${b.q}: neutral seats a side needs when no own seat speaks`)]],
       ["times", `accept by ${slotWhen(b.acceptDeadlineSlot, slot)}; a window of ${b.windowSlots} slots after each reading; expiry ${slotWhen(b.expirySlot, slot)}`],
       ["terms hash", [h("span", { class: "hash" }, hex(b.termsHash)), " ", yes(termsOk, termsOk ? "recomputed here from the bet's bytes: equal (this is what accepting signs)" : "differs from the bet's bytes")]],
-      ["evidence", b.forA.length || b.forB.length ? [`for A from ${b.forA.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)).join(", ") || "none"}; for B from ${b.forB.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)).join(", ") || "none"}`, b.stateCode === 2 ? `; the window ends ${slotWhen(b.windowEndSlot, slot)}` : ""] : "none yet"],
+      ["evidence", b.forA.length || b.forB.length || b.attestedA.length || b.attestedB.length ? [`for A from ${[...b.forA.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)), ...b.attestedA.map((s) => "attested " + short(s))].join(", ") || "none"}; for B from ${[...b.forB.map((j) => j === 0 ? "A's own" : j === 1 ? "B's own" : "neutral " + (j - 2)), ...b.attestedB.map((s) => "attested " + short(s))].join(", ") || "none"}`, b.stateCode === 2 ? `; the window ends ${slotWhen(b.windowEndSlot, slot)}` : ""] : "none yet"],
       ["outcome", b.stateCode >= 3 ? h("b", {}, `row ${b.row}: ${ROW_WORDS[b.row] || ""} → ${b.winner === "refund" ? "each party its stake" : b.winner + " has both stakes"}`) : `if settled now: row ${out.row}, ${ROW_WORDS[out.row]}`],
     ]),
     evidence.list.length ? [h("h3", {}, "The readings this bet took"),
@@ -377,7 +392,8 @@ async function submittedEvidence(bet, b) {
         const kind = b64decode(p[1]), at = b58encode(b64decode(p[2]));
         if (kind[0] !== 3 || at !== bet) continue;
         const j = b64decode(p[4])[0], side = b64decode(p[5])[0];
-        const seat = [b.seatA, b.seatB, ...b.neutral][j];
+        // 0xff: an attested neutral seat nobody listed; its address is the request's seat.
+        const seat = j === 0xff ? "an attested seat" : [b.seatA, b.seatB, ...b.neutral][j];
         if (seat) list.push({ sig: s.signature, request: b58encode(b64decode(p[3])), seat, side: side === 1 ? "A" : "B" });
       }
     }
@@ -419,7 +435,7 @@ function actions(bet, b, role, slot, url, { refusal, baseOk, termsOk }) {
     if (refusal) items.push(h("p", { class: "bad" }, `This page's provers cannot answer this bet: ${refusal}.`));
     else items.push(provePanel(bet, b, url, ready && !resumable));
     items.push(h("div", { class: "row" }, h("label", {}, "or submit a request already answered", h("input", { id: "submit-req", class: "wide", spellcheck: "false" })),
-      btn("Submit it", async () => done("submitted", [[eix.submit(signer.address, b58decode(bet), b58decode($("submit-req").value.trim()))]], { words: `Submit a request's reading to bet ${bet}. Only the fee is yours.` }))));
+      btn("Submit it", async () => done("submitted", [[await submitIx(bet, $("submit-req").value.trim())]], { words: `Submit a request's reading to bet ${bet}. Only the fee is yours.` }))));
     const settleable = (b.stateCode === 2 && slot > Number(b.windowEndSlot)) || (b.stateCode === 1 && slot > Number(b.expirySlot));
     if (settleable) items.push(btn("Settle (anyone)", async () => done("settled", [[await createAtaIx(signer.address, b.partyA, C.mint), await createAtaIx(signer.address, b.partyB, C.mint), await eix.settle(signer.address, b58decode(bet), await aTok(), await bTok())]],
       { words: `Settle bet ${bet}: the vault pays as the table says. Your wallet pays the fee and the rent of either party's token account if it has none.` })));
@@ -719,7 +735,7 @@ async function reopenOnce(request, r) {
 /** Submit `request` to the bet; a reading the bet already took (DUPLICATE) is taken, not failed. */
 async function submitOnce(bet, request) {
   try {
-    const [sig] = await send([[eix.submit(signer.address, b58decode(bet), b58decode(request))]], { spend: { words: `Submit request ${request}'s reading to bet ${bet}. Only the fee is yours.` } });
+    const [sig] = await send([[await submitIx(bet, request)]], { spend: { words: `Submit request ${request}'s reading to bet ${bet}. Only the fee is yours.` } });
     blog(h("span", {}, "✓ submitted (", txLink(sig), ")"), "ok");
   } catch (e) {
     if (e instanceof SendError && e.outcome === "failed" && /\b(0x15|Custom":21|Custom":3)\b|code (21|3):/.test(e.message)) { blog("the bet has this reading already (or no longer takes one)"); return; }

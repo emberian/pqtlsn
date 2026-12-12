@@ -71,7 +71,7 @@ const O_B: u16 = 1 << SEAT_A; // in for_b: A's own seat says B
 #[test]
 fn every_row_of_the_settlement_table() {
     let o = |fa, fb, q| {
-        let o = outcome(fa, fb, q);
+        let o = outcome(fa, fb, 0, 0, q);
         (o.row, o.winner)
     };
     // Row 1: the opponent's own seat outranks any neutral seats.
@@ -92,6 +92,16 @@ fn every_row_of_the_settlement_table() {
     assert_eq!(o(0, nb(0) | nb(1), 3), (5, Winner::Refund));
     // Row 6: nothing.
     assert_eq!(o(0, 0, 1), (6, Winner::Refund));
+    // Attested neutral seats count as neutral seats, each as itself.
+    let w = |fa, fb, aa, ab, q| {
+        let o = outcome(fa, fb, aa, ab, q);
+        (o.row, o.winner)
+    };
+    assert_eq!(w(0, 0, 2, 0, 2), (3, Winner::A), "two attested seats for A");
+    assert_eq!(w(nb(0), 0, 1, 0, 2), (3, Winner::A), "a listed and an attested seat");
+    assert_eq!(w(0, 0, 1, 0, 2), (5, Winner::Refund));
+    assert_eq!(w(0, 0, 2, 1, 1), (4, Winner::Refund), "an attested seat against");
+    assert_eq!(w(O_A, 0, 0, 3, 1), (1, Winner::A), "the opponent's own seat still outranks them");
 }
 
 fn query() -> [u8; rq::QUERY_SIZE] {
@@ -120,6 +130,9 @@ fn propose<'a>(keys: &'a [u8], q: &'a [u8]) -> Propose<'a> {
         template: [0x7e; 32],
         name: b"api.example.com",
         query: q,
+        measurements: &[],
+        floors: Floors { max_status: 1, min_tcb_eval: 17, min_tcb_date: 0 },
+        provers: &[],
     }
 }
 
@@ -142,6 +155,18 @@ fn propose_round_trips_and_refuses_bad_terms() {
     assert!(!Propose { n_neutral: 0, q: 0, ..p }.valid(&a), "no neutral seat");
     assert!(!Propose { q: 3, ..p }.valid(&a), "q above the neutral seats");
     assert!(!Propose { n_neutral: 9, q: 1, ..p }.valid(&a), "more than eight neutral seats");
+    // A neutral measurement: attested seats are any number, so q may exceed the listed seats.
+    let m = [0x6d; 32];
+    assert!(Propose { measurements: &m, q: 3, ..p }.valid(&a));
+    assert!(Propose { measurements: &m, n_neutral: 0, q: 1, ..p }.valid(&a), "measurements alone");
+    assert!(!Propose { measurements: &[0x6d; 64], ..p }.valid(&a), "a measurement twice");
+    assert!(!Propose { measurements: &[0x6d; 32 * 7], ..p }.valid(&a), "nine entries");
+    let mut mp = [0u8; 64];
+    mp[32] = 1;
+    let pr = [0x99; 32];
+    let p2 = Propose { measurements: &mp, provers: &pr, ..p };
+    let n = p2.encode(&mut buf).unwrap();
+    assert_eq!(Propose::parse(&buf[..n]), Some(p2), "the neutral lists round-trip");
     assert!(!Propose { keys: &[], ..p }.valid(&a), "no key and not name_only");
     assert!(Propose { keys: &[], name_only: true, ..p }.valid(&a));
     assert!(!Propose { expiry_slot: 150, ..p }.valid(&a), "no full window after the accept deadline");
@@ -180,7 +205,20 @@ fn the_terms_hash_covers_every_term_and_nothing_else() {
     let b = bet();
     let th: [u8; 32] = b[B::TERMS_HASH..B::TERMS_HASH + 32].try_into().unwrap();
     assert_eq!(terms_hash(&Keccak256, &b), Some(th));
-    for at in [B::PARTY_B, B::STAKE_B + 7, B::NOT_BEFORE, B::Q, B::NEUTRAL + 33, B::KEYS, B::STRIKE, B::QUERY + 195, B::NAME + 3] {
+    for at in [
+        B::PARTY_B,
+        B::STAKE_B + 7,
+        B::NOT_BEFORE,
+        B::Q,
+        B::NEUTRAL + 33,
+        B::KEYS,
+        B::STRIKE,
+        B::QUERY + 195,
+        B::NAME + 3,
+        B::FLOORS + 1,
+        B::MEASUREMENTS + 40,
+        B::PROVERS + 255,
+    ] {
         let mut c = b.clone();
         c[at] ^= 1;
         assert_ne!(terms_hash(&Keccak256, &c), Some(th), "offset {at}");
@@ -188,6 +226,8 @@ fn the_terms_hash_covers_every_term_and_nothing_else() {
     let mut c = b.clone();
     c[B::STATE] = state::WINDOW;
     c[B::FOR_A] = 4;
+    c[B::N_ATT_A] = 1;
+    c[B::ATT_B + 7] = 9;
     assert_eq!(terms_hash(&Keccak256, &c), Some(th), "the head is not a term");
     let k = Bet(&b);
     assert_eq!((k.seat_index(&[0xb0; 32]), k.seat_index(&[0xc1; 32]), k.seat_index(&[0xc2; 32])), (Some(1), Some(3), None));
@@ -198,7 +238,7 @@ fn the_terms_hash_covers_every_term_and_nothing_else() {
 #[test]
 fn evidence_counts_once_per_seat_and_side_and_extends_the_window() {
     let mut b = bet();
-    let e = |index, side| Evidence { index, side, date: 0 };
+    let e = |index, side| Evidence { who: Who::Seat(index), side, date: 0 };
     take(&mut b, &e(2, Side::A), 200).unwrap();
     assert_eq!((b[B::STATE], Bet(&b).u64(B::WINDOW_END_SLOT)), (state::WINDOW, 250));
     assert_eq!(take(&mut b, &e(2, Side::A), 210), Err(refuse::DUPLICATE));
@@ -219,6 +259,17 @@ fn evidence_counts_once_per_seat_and_side_and_extends_the_window() {
     assert_eq!(take(&mut p, &e(2, Side::A), 200), Err(refuse::STATE));
     let a = bet();
     assert!(!settleable(&a, 1_000) && settleable(&a, 1_001), "no evidence: after expiry");
+    // Attested neutral seats: by address, once per side, at most MAX_NEUTRAL a side.
+    let mut c = bet();
+    let at = |s: u8, side| Evidence { who: Who::Attested([s; 32]), side, date: 0 };
+    take(&mut c, &at(1, Side::A), 200).unwrap();
+    assert_eq!(take(&mut c, &at(1, Side::A), 201), Err(refuse::DUPLICATE));
+    take(&mut c, &at(1, Side::B), 201).unwrap();
+    for s in 2..=MAX_NEUTRAL as u8 {
+        take(&mut c, &at(s, Side::A), 202).unwrap();
+    }
+    assert_eq!(take(&mut c, &at(99, Side::A), 203), Err(refuse::FULL));
+    assert_eq!((Bet(&c).attested(Side::A).len() / 32, Bet(&c).attested(Side::B)), (MAX_NEUTRAL, &[1u8; 32][..]));
 }
 
 /// A FULFILLED request account answering the bet's question through `seat`, with `value` at the
@@ -248,12 +299,12 @@ fn a_reading_is_evidence_only_of_the_bets_question_from_its_seats() {
     let b = bet();
     let k = Bet(&b);
     let now = 1_800_000_100;
-    let ev = |r: &[u8]| evidence(&Keccak256, &k, r, now);
-    assert_eq!(ev(&request([0xc0; 32], b"97000.5", TYPE_NUMBER, now - 10)), Ok(Evidence { index: 2, side: Side::A, date: now - 10 }));
-    assert_eq!(ev(&request([0xc1; 32], b"96999", TYPE_NUMBER, now)).map(|e| (e.index, e.side)), Ok((3, Side::B)));
+    let ev = |r: &[u8]| evidence(&Keccak256, &k, r, None, &[0; 32], now);
+    assert_eq!(ev(&request([0xc0; 32], b"97000.5", TYPE_NUMBER, now - 10)), Ok(Evidence { who: Who::Seat(2), side: Side::A, date: now - 10 }));
+    assert_eq!(ev(&request([0xc1; 32], b"96999", TYPE_NUMBER, now)).map(|e| (e.who, e.side)), Ok((Who::Seat(3), Side::B)));
     // B's own seat says A, A's own seat says B: both are evidence.
-    assert_eq!(ev(&request([0xb0; 32], b"97000", TYPE_NUMBER, now)).map(|e| (e.index, e.side)), Ok((1, Side::A)));
-    assert_eq!(ev(&request([0xa0; 32], b"1", TYPE_NUMBER, now)).map(|e| (e.index, e.side)), Ok((0, Side::B)));
+    assert_eq!(ev(&request([0xb0; 32], b"97000", TYPE_NUMBER, now)).map(|e| (e.who, e.side)), Ok((Who::Seat(1), Side::A)));
+    assert_eq!(ev(&request([0xa0; 32], b"1", TYPE_NUMBER, now)).map(|e| (e.who, e.side)), Ok((Who::Seat(0), Side::B)));
     // A party's own seat for that party is refused.
     assert_eq!(ev(&request([0xa0; 32], b"97000", TYPE_NUMBER, now)), Err(refuse::OWN_SEAT));
     assert_eq!(ev(&request([0xb0; 32], b"1", TYPE_NUMBER, now)), Err(refuse::OWN_SEAT));
@@ -289,4 +340,52 @@ fn a_reading_is_evidence_only_of_the_bets_question_from_its_seats() {
     assert_eq!(bent(&|r| r[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE));
     assert_eq!(bent(&|r| r[rq::QUERY + rq::QUERY_STRIDE + 9] ^= 1), Err(refuse::QUERY));
     assert_eq!(bent(&|r| r[rq::N_QUERIES] = 1), Err(refuse::QUERY), "the query index past the request's queries");
+}
+
+/// The base program's attestation record of `seat`, running `measurement` at evaluation `eval`,
+/// under `root`.
+fn record(seat: [u8; 32], measurement: [u8; 32], eval: u32) -> Vec<u8> {
+    use pqtlsn_sol_wire::attest::{attestation as at, INTEL_ROOT, MEASUREMENT_VERSION, PLATFORM_TDX};
+    let mut a = vec![0u8; at::LEN];
+    a[..8].copy_from_slice(&at::MAGIC);
+    a[at::SEAT..at::SEAT + 32].copy_from_slice(&seat);
+    a[at::PLATFORM] = PLATFORM_TDX;
+    a[at::MEASUREMENT_VERSION] = MEASUREMENT_VERSION;
+    a[at::MEASUREMENT..at::MEASUREMENT + 32].copy_from_slice(&measurement);
+    a[at::ROOT..at::ROOT + 32].copy_from_slice(&INTEL_ROOT);
+    a[at::TCB_EVAL..at::TCB_EVAL + 4].copy_from_slice(&eval.to_le_bytes());
+    a
+}
+
+/// A neutral seat may be an attested seat nobody listed, by its measurement over the floors; with a
+/// prover list, neutral evidence (listed or attested) takes a listed prover, while a party's own
+/// seat takes none.
+#[test]
+fn an_attested_neutral_seat_counts_by_its_measurement_and_neutral_evidence_by_a_listed_prover() {
+    use pqtlsn_sol_wire::attest::INTEL_ROOT;
+    let (q, keys, m, pr) = (query(), [0x5a; 32], [0x6d; 32], [0x99; 32]);
+    let mut b = vec![0u8; B::LEN];
+    b[..8].copy_from_slice(&B::MAGIC);
+    let seats = [[0xa0; 32], [0xb0; 32], [0xc0; 32]];
+    Propose { n_neutral: 1, measurements: &m, provers: &pr, ..propose(&keys, &q) }
+        .write(&Keccak256, &[0x9d; 32], &[0xaa; 32], &seats, &mut b)
+        .unwrap();
+    let k = Bet(&b);
+    let now = 1_800_000_100;
+    let by = |seat: [u8; 32], prover: [u8; 32], value: &[u8]| {
+        let mut r = request(seat, value, TYPE_NUMBER, now);
+        r[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&prover);
+        r
+    };
+    let td = [0xd0; 32];
+    let ev = |r: &[u8], rec: Option<&[u8]>| evidence(&Keccak256, &k, r, rec, &INTEL_ROOT, now).map(|e| (e.who, e.side));
+    assert_eq!(ev(&by(td, pr, b"97000"), Some(&record(td, m, 17))), Ok((Who::Attested(td), Side::A)), "nobody listed it");
+    assert_eq!(ev(&by(td, pr, b"97000"), None), Err(refuse::NOT_PINNED), "no record: no seat of the bet's");
+    assert_eq!(ev(&by(td, pr, b"97000"), Some(&record(td, [0x6e; 32], 17))), Err(refuse::MEASUREMENT));
+    assert_eq!(ev(&by(td, pr, b"97000"), Some(&record(td, m, 16))), Err(refuse::FLOOR));
+    assert_eq!(ev(&by(td, [0x98; 32], b"97000"), Some(&record(td, m, 17))), Err(refuse::PROVER), "an attested neutral seat, another prover");
+    assert_eq!(ev(&by([0xc0; 32], [0x98; 32], b"97000"), None), Err(refuse::PROVER), "a listed neutral seat, another prover");
+    assert_eq!(ev(&by([0xc0; 32], pr, b"97000"), None), Ok((Who::Seat(2), Side::A)));
+    // The opponent's own seat: whoever proves (the party itself, the base case).
+    assert_eq!(ev(&by([0xb0; 32], [0x98; 32], b"97000"), None), Ok((Who::Seat(1), Side::A)));
 }

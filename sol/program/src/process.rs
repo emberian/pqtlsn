@@ -67,7 +67,8 @@ pub mod err {
     /// are a `HEAD` request, which no query can be answered from.
     pub const TEMPLATE: u32 = 23;
     /// The request's terms do not fit its mode (a self-proving request with a prover fee, a named
-    /// prover or a prover paid only on a match; a pool request with a shape other than joint).
+    /// prover or a prover paid only on a match; a pool request with a shape other than joint, or
+    /// allowing the asymmetric engine).
     pub const MODE: u32 = 24;
     /// A buffer: not one derived for its maker and the request (the response buffer, or for
     /// `Write` and `CreateRequest` the template buffer), not the program's, a write past its end or
@@ -128,9 +129,6 @@ pub mod err {
 fn e(code: u32) -> ProgramError {
     ProgramError::Custom(code)
 }
-
-/// Statement time against the clock at commit, seconds.
-pub const STATEMENT_SKEW: i64 = 300;
 
 // ---------------------------------------------------------------------------------------------
 // Bytes.
@@ -499,7 +497,7 @@ fn create_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResul
     };
     match policy::request(&policy) {
         Ok(()) => {}
-        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolTail) => return Err(e(err::MODE)),
+        Err(policy::Rule::SelfPaysNoProver | policy::Rule::PoolTail | policy::Rule::PoolAnyEngine) => return Err(e(err::MODE)),
         Err(_) => return Err(e(err::POLICY)),
     }
     // The mode's parameters. The requester as its own prover: nobody to pay or name, nobody to
@@ -670,9 +668,12 @@ fn check_statement<'s>(
         return Err(if about_the_policy { e(err::POLICY) } else { bad() });
     }
     let t = i64::try_from(sh.core.time_unix).map_err(|_| bad())?;
-    // The session ran recently. When it ran relative to the commitment is not bound (design D7):
-    // a prover choosing its moment, or running again, forges nothing.
-    if (unix - t).abs() > STATEMENT_SKEW {
+    // The session ran recently: within the seat's skew of its endorsement, which the commitment
+    // follows inside the longest commit window ([`rq::STATEMENT_SKEW`]). So the answer's time is
+    // the cluster's within that bound whatever the seat's clock said. When it ran relative to the
+    // commitment is not bound otherwise (design D7): a prover choosing its moment, or running
+    // again, forges nothing.
+    if unix.abs_diff(t) > rq::STATEMENT_SKEW {
         return Err(e(err::STALE));
     }
     Ok((sh, *pad_commit))
@@ -1344,7 +1345,8 @@ fn close_request(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult
 /// * under the authenticated engine nothing more was needed from the prover after its commitment,
 ///   so the silence was the serving seat's: it is logged ([`silent_event`]) and the seat is struck
 ///   from the request ([`rq::STRUCK`]: `Commit` refuses it). Under the asymmetric engine (an
-///   [`rq::ENGINES_ANY`] request) a silent seat and a failed proof look alike, and nobody is;
+///   [`rq::ENGINES_ANY`] request, self-proving) a silent seat and a failed proof look alike, and
+///   nobody is;
 /// * the ended attempt's buffer is no longer the request's, and its maker closes it
 ///   ([`close_buffer`]); the seat's leaf stays marked.
 ///
