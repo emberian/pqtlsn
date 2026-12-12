@@ -651,14 +651,14 @@ def consumer_ask(tag, seat, nonce, profile="e2e"):
 HOLD_WAIT_S = 932
 
 
-def session(tag, seat, port, nonce, during=None, after_response=None, vm=None, timeout=600):
-    """The consumer asks naming `seat`; the prover (`prover run`, one round, this request only:
+def session(tag, seat, port, nonce, during=None, after_response=None, vm=None, timeout=600, req=None):
+    """The consumer asks naming `seat` (or `req`, a request it asked before); the prover (`prover run`, one round, this request only:
     another case's request left open, its seat gone or refusing, is never this case's) runs the
     session with the seat at `port`, commits with the seat's endorsement, opens and settles.
     `after_response` runs once `vm`'s console shows the session's response phase ended (the moment
     between the session and the commitment). Returns (request, prover exit, request state, the
     receipt's path)."""
-    req = consumer_ask(tag, seat, nonce)
+    req = req or consumer_ask(tag, seat, nonce)
     profiles = prover_profiles(tag, {tag: (seat, port)})
     t0 = time.time()
     p = bg(f"prover-{tag}", [bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1", "--request", req])

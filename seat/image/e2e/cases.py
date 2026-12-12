@@ -158,7 +158,11 @@ def run(E, a):
                 v = E.sh("verify-main", [E.bins()["pqtlsn"], "verify", receipt, "--pin", s1["keys"]["link_key_sha3"]])
                 out["receipt_verified_pinned_to_link_key"] = s1["keys"]["link_key_sha3"]
                 out["verify"] = v.strip()[:400]
-                out["ok"] = rc == 0 and out["release_signature"] is not None and E.request_state(req) in (3, 4)
+                # `use-attested` settles and closes the request it takes: judged by the state the
+                # session left, the account gone after (or still RELEASED/FULFILLED, not yet closed).
+                after = E.request_state(req)
+                out["state_after_use"] = E.STATES.get(after, after) if after is not None else "closed"
+                out["ok"] = rc == 0 and out["release_signature"] is not None and st in (3, 4) and after in (None, 3, 4)
                 return out
 
             E.case("main", main_case)
@@ -222,9 +226,10 @@ def run(E, a):
             E.case("measurement", measurement)
 
         # --- The end of a key (review A7): after its last endorsement the seat admits nothing, lets
-        # the session in flight release, and stops; the image's supervisor then starts a successor:
-        # a fresh key, a fresh quote, a new seat account, on the same port. The test platform gives
-        # this seat a budget of one.
+        # the session in flight release, and stops; the image's supervisor closes its seat account
+        # (nothing it served can still be released) and starts a successor: a fresh key, a fresh
+        # quote, a new seat account, on the same port. The test platform gives this seat a budget of
+        # one. The requests that name the old seat after its end are made while it still exists.
         if on("lastleaf"):
             def lastleaf():
                 td, regs = E.td_registers(E.SHAPE, R["quote_issued"], "lastleaf")
@@ -239,8 +244,16 @@ def run(E, a):
                 first = lambda e: e.get("generation") == 1  # noqa: E731
                 seat = vm.event("seat", 240, first)["seat"]
                 vm.event("registered", 180, first)
-                req, rc, st, _ = E.session("lastleaf", seat, port, next_nonce())
+                req = E.consumer_ask("lastleaf", seat, next_nonce())
+                # Asked now, served after the key's end: a consumer request and a better-paid pool
+                # request (so a prover's round tries it first), both naming this seat.
+                req2 = E.consumer_ask("lastleaf-after", seat, next_nonce())
+                made = E.sol("lastleaf-stale", "--json", "request", "create", E.URL, "--pointer", E.POINTER, "--type", "number", "--pool", "--seat", seat,
+                             "--prover-fee", "9000")
+                stale = json.loads(made[made.index("{"):])["request"]
+                req, rc, st, _ = E.session("lastleaf", seat, port, None, req=req)
                 exited = vm.event("identity_exited", 240, first)
+                closed = vm.event("seat_closed", 120, lambda e: e.get("seat") == seat)
                 successor = vm.event("seat", 240, lambda e: e.get("generation") == 2)["seat"]
                 vm.event("registered", 180, lambda e: e.get("generation") == 2)
                 evs = [e for e in vm.events() if e.get("identity") == "e2e/0" and e.get("generation") == 1]
@@ -249,16 +262,14 @@ def run(E, a):
                 last = names.index("last_endorsement_signed") if "last_endorsement_signed" in names else None
                 stopped = names.index("stopped") if "stopped" in names else None
                 state = E.request_state(req)
-                # The old seat's key is gone: a request naming it finds, at its port, the successor,
-                # whose link key is not the one the old seat's account names. Nothing is released.
-                req2, rc2, st2, _ = E.session("lastleaf-after", seat, port, next_nonce())
-                # A prover's round with a request it cannot serve beside one it can: a pool request
+                # The old seat's key and account are gone: a request naming it is not served (at its
+                # port is the successor, whose link key is not the old seat's). Nothing is released.
+                old_gone = E.account(seat) is None
+                req2, rc2, st2, _ = E.session("lastleaf-after", seat, port, None, req=req2)
+                # A prover's round with a request it cannot serve beside one it can: the pool request
                 # naming the old seat, better paid (so tried first), and the consumer's naming the
                 # successor. The first fails and is reported, the round goes on to the second and
                 # answers it, and the bounded run exits 1 for the failure.
-                made = E.sol("lastleaf-stale", "--json", "request", "create", E.URL, "--pointer", E.POINTER, "--type", "number", "--pool", "--seat", seat,
-                             "--prover-fee", "9000")
-                stale = json.loads(made[made.index("{"):])["request"]
                 fresh = E.consumer_ask("lastleaf-next", successor, next_nonce())
                 profiles = E.prover_profiles("lastleaf-next", {"lastleaf-next": (successor, port)})
                 p = E.bg("prover-lastleaf-next", [E.bins()["sol"], "--profiles", profiles, "--profile", "e2e", "-y", "prover", "run", "--rounds", "1",
@@ -273,9 +284,10 @@ def run(E, a):
                 return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(state, state), "events": names[-8:],
                         "release_sent_before_stopped": bool(sent) and stopped is not None and sent[0] < stopped,
                         "exited": {"why": exited.get("why"), "action": exited.get("action")}, "successor_seat": successor,
+                        "old_seat_closed": {"tx": closed.get("tx"), "account_gone": old_gone},
                         "after": {"request": req2, "prover_exit": rc2, "state": E.STATES.get(st2, st2)}, "round_goes_on": round_goes_on,
                         "ok": rc == 0 and state in (3, 4) and last is not None and stopped is not None and last < stopped
-                              and bool(sent) and sent[0] < stopped and "last endorsement" in exited.get("why", "") and successor != seat
+                              and bool(sent) and sent[0] < stopped and "serves no more" in exited.get("why", "") and successor != seat and old_gone
                               and rc2 != 0 and st2 not in (3, 4)
                               and rc3 == 1 and st_stale == 0 and st_fresh in (3, 4) and round_goes_on["stale_failed_first"]}
 
@@ -340,7 +352,7 @@ def run(E, a):
                 released = lambda rc, st: rc == 0 and st in (3, 4)  # noqa: E731
                 out["ok"] = (out["keys_are_each_seats_own"] and all(m == R["measurement"] for m in out["measurements"].values()) and seats[A] != seats[B]
                              and released(rc_a1, st_a1) and "crashed (signal 6)" in crash.get("why", "") and b2_seat not in seats.values()
-                             and released(rc_b2, st_b2) and "last endorsement" in spent.get("why", "") and b3_seat not in (b2_seat, *seats.values())
+                             and released(rc_b2, st_b2) and "serves no more" in spent.get("why", "") and b3_seat not in (b2_seat, *seats.values())
                              and released(rc_a2, st_a2) and released(rc_b3, st_b3) and a_gens == [1] and not a_exits
                              and out["b3_measurement"] == R["measurement"])
                 return out
@@ -349,9 +361,10 @@ def run(E, a):
 
         # --- Retiring a seat, as the guide's procedure has it: stop the instance (its keys go with its
         # memory), ExpireSeat and CloseSeat by the owner. The seat account is closed (all its rent to
-        # the owner; a request records its serving seat's owner at Commit); the attestation account stays (it has no close instruction); and an answer the seat gave
-        # before, never taken, is still taken by the consumer afterwards: it is attested by its
-        # release, whatever became of the seat. Needs `main` (the consumer).
+        # the owner; a request records its serving seat's owner at Commit), its attestation record
+        # with it (`CloseAttestation` in the same transaction); and an answer the seat gave before,
+        # never taken, is still taken by the consumer afterwards: it is attested by the appraisal
+        # its request copied at Commit, whatever became of the seat. Needs `main` (the consumer).
         if on("retire"):
             def retire():
                 port = E.HOST_PORT + 6
@@ -370,8 +383,8 @@ def run(E, a):
                 rc_use, use = E.sol("use-retired", "consumer", "use-attested", "--nonce", str(n), check=False)
                 return {"seat": seat, "request": req, "prover_exit": rc, "state": E.STATES.get(st, st),
                         "consumer_after_retirement": use.strip().splitlines()[-1] if rc_use == 0 else use[-300:],
-                        "seat_account_gone": gone, "attestation_kept": att is not None,
-                        "ok": rc == 0 and st in (3, 4) and gone and att is not None and rc_use == 0}
+                        "seat_account_gone": gone, "attestation_closed": att is None,
+                        "ok": rc == 0 and st in (3, 4) and gone and att is None and rc_use == 0}
 
             E.case("retire", retire)
 
