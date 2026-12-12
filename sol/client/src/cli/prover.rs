@@ -35,7 +35,9 @@ pub enum Cmd {
     /// `max_bond` (DREGG base units), `servers` (absent: any), `seats` (names in the profile;
     /// absent: every seat it can reach), `poll_s`. Without that section: the stock floors (2,000
     /// DREGG a session, 2,900 under the check, 330 a started KiB of template), a bond up to 1,500
-    /// DREGG, every seat.
+    /// DREGG, every seat. A listed seat the profile has no entry for is reached where its
+    /// attestation record says it answers, if it is an attested seat (an application's keeper names
+    /// a listed prover and lists TD seats nobody named): its link key is still the seat account's.
     /// It creates its keypair's DREGG account if missing, and on a local cluster a keypair file
     /// that does not exist yet, funded.
     ///

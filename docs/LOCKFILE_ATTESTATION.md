@@ -465,7 +465,7 @@ Mainnet rent, 2026-12-09 to 10 (`solana rent`):
 **The keepers**, per reading:
 - 11 transactions (the 9 of a sentry reading, `Track` and `Fill`): 55,000 lamports;
 - the seat's own release transaction;
-- the seat fee, 300 DREGG at the default, and the builders' 15;
+- the seat fee, by default the seat's floor (a stock seat's for a checked request: 430 DREGG), and the builders' 5%;
 - up to 0.0042 SOL of permanent rent;
 - about 7 s.
 

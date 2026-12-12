@@ -124,8 +124,9 @@ impl FeedsIx {
         self.ix(vec![ws(payer), w(self.topic(t)), r(crate::SYSTEM)], d)
     }
 
-    /// `Record` the reading `request` (of `seat`) into its Latest, paying the bounty of each
-    /// `(sponsorship, vault)` to `keeper_token`, the requester's DREGG account.
+    /// `Record` the reading `request` (of `seat`, whose attestation account is read beside it) into
+    /// its Latest, paying the bounty of each `(sponsorship, vault)` to `keeper_token`, the
+    /// requester's DREGG account.
     #[must_use]
     pub fn record(
         &self,
@@ -141,7 +142,7 @@ impl FeedsIx {
             w(topic),
             w(self.latest(&topic, &seat)),
             r(request),
-            r(seat),
+            r(crate::attest::attestation_address(&self.base, &seat)),
             w(keeper_token),
             r(self.mint),
             r(crate::TOKEN_2022),
@@ -154,9 +155,9 @@ impl FeedsIx {
         self.ix(a, vec![ix::RECORD])
     }
 
-    /// `Sponsor` `seats` on `topic` with `amount` from `funder_token`.
+    /// `Sponsor` the refreshes of the seats `lists` accepts on `topic` (one slot per listed seat and
+    /// per listed measurement), with `amount` from `funder_token`; refused if the lists are.
     #[allow(clippy::too_many_arguments)]
-    #[must_use]
     pub fn sponsor(
         &self,
         funder: Address,
@@ -165,22 +166,18 @@ impl FeedsIx {
         id: u64,
         rate: u64,
         cap: u64,
-        seats: &[Address],
+        lists: &crate::sentry::Lists,
         amount: u64,
-    ) -> Instruction {
+    ) -> crate::profile::Res<Instruction> {
         let s = self.sponsorship(&topic, &funder, id);
         let mut d = vec![ix::SPONSOR];
         d.extend(id.to_le_bytes());
         d.extend(rate.to_le_bytes());
         d.extend(cap.to_le_bytes());
-        d.push(seats.len() as u8);
-        for x in seats {
-            d.extend(x.as_ref());
-        }
+        d.extend(lists.wire()?);
         d.extend(amount.to_le_bytes());
-        let mut a = vec![ws(funder), w(s), w(self.vault(&s)), w(topic), w(funder_token), r(self.mint), r(crate::TOKEN_2022), r(crate::SYSTEM)];
-        a.extend(seats.iter().map(|x| r(*x)));
-        self.ix(a, d)
+        let a = vec![ws(funder), w(s), w(self.vault(&s)), w(topic), w(funder_token), r(self.mint), r(crate::TOKEN_2022), r(crate::SYSTEM)];
+        Ok(self.ix(a, d))
     }
 
     #[must_use]
@@ -231,28 +228,27 @@ impl FeedsIx {
         self.ix(vec![rs(closer), w(payer), w(topic)], vec![ix::CLOSE_TOPIC])
     }
 
-    /// `CreateTally`'s data: the terms its address commits to.
+    /// `CreateTally`'s data: the terms its address commits to. At most `slots` seats count, each
+    /// one `lists` accepts; refused if the lists are.
     #[allow(clippy::too_many_arguments)]
-    #[must_use]
     pub fn tally_terms(
         not_before: i64,
         window_slots: u64,
         expiry_slot: u64,
         retain_slots: u64,
+        slots: u8,
         k: u8,
         q: u8,
-        seats: &[Address],
+        lists: &crate::sentry::Lists,
         keys: Option<&[[u8; 32]]>,
-    ) -> Vec<u8> {
+    ) -> crate::profile::Res<Vec<u8>> {
         let mut d = Vec::new();
         d.extend(not_before.to_le_bytes());
         d.extend(window_slots.to_le_bytes());
         d.extend(expiry_slot.to_le_bytes());
         d.extend(retain_slots.to_le_bytes());
-        d.extend([seats.len() as u8, k, q]);
-        for s in seats {
-            d.extend(s.as_ref());
-        }
+        d.extend([slots, k, q]);
+        d.extend(lists.wire()?);
         match keys {
             None => d.extend([1, 0]),
             Some(keys) => {
@@ -262,22 +258,20 @@ impl FeedsIx {
                 }
             }
         }
-        d
+        Ok(d)
     }
 
     #[must_use]
     pub fn create_tally(&self, creator: Address, topic: Address, terms: &[u8]) -> Instruction {
-        let t = ix::TallyTerms::parse(terms).expect("well-formed terms");
-        let mut a = vec![ws(creator), w(self.tally(&creator, &topic, terms)), w(topic), r(crate::SYSTEM)];
-        a.extend(t.seats.chunks(32).map(|s| r(s.try_into().expect("32"))));
         let mut d = vec![ix::CREATE_TALLY];
         d.extend(terms);
-        self.ix(a, d)
+        self.ix(vec![ws(creator), w(self.tally(&creator, &topic, terms)), w(topic), r(crate::SYSTEM)], d)
     }
 
+    /// `Attest` the reading `request` (of `seat`, whose attestation account is read beside it).
     #[must_use]
     pub fn attest(&self, payer: Address, tally: Address, topic: Address, request: Address, seat: Address) -> Instruction {
-        self.ix(vec![rs(payer), w(tally), r(topic), r(request), r(seat)], vec![ix::ATTEST])
+        self.ix(vec![rs(payer), w(tally), r(topic), r(request), r(crate::attest::attestation_address(&self.base, &seat))], vec![ix::ATTEST])
     }
 
     #[must_use]

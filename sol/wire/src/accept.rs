@@ -96,6 +96,36 @@ impl Appraisal {
     pub fn meets(&self, f: &Floors) -> bool {
         self.status <= f.max_status && self.tcb_eval >= f.min_tcb_eval && self.tcb_date >= f.min_tcb_date
     }
+
+    /// Bytes of [`Self::keep`]: `attested u8, status u8, 0 0, tcb_eval u32, tcb_date i64,
+    /// measurement (32)`, all zero for a seat with no attestation.
+    pub const KEPT_LEN: usize = 48;
+
+    /// The appraisal (or its absence) as an account keeps it beside an answer.
+    #[must_use]
+    pub fn keep(a: Option<&Self>) -> [u8; Self::KEPT_LEN] {
+        let mut o = [0u8; Self::KEPT_LEN];
+        if let Some(a) = a {
+            o[0] = 1;
+            o[1] = a.status;
+            o[4..8].copy_from_slice(&a.tcb_eval.to_le_bytes());
+            o[8..16].copy_from_slice(&a.tcb_date.to_le_bytes());
+            o[16..48].copy_from_slice(&a.measurement);
+        }
+        o
+    }
+
+    /// What [`Self::keep`] wrote: `None` for a seat with no attestation (or short bytes).
+    #[must_use]
+    pub fn kept(b: &[u8]) -> Option<Self> {
+        let b = b.get(..Self::KEPT_LEN)?;
+        (b[0] != 0).then(|| Self {
+            measurement: b[16..48].try_into().unwrap_or([0; 32]),
+            tcb_date: i64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8])),
+            tcb_eval: u32::from_le_bytes(b[4..8].try_into().unwrap_or([0; 4])),
+            status: b[1],
+        })
+    }
 }
 
 /// Why [`Accept`] refused.
@@ -238,6 +268,14 @@ mod tests {
         assert!(Accept::parse(&wire(&[], &[[2; 32], [2; 32]], f, &[])).is_none(), "twice");
         assert!(Accept::parse(&wire(&[], &[[2; 32]], f, &[])).is_some(), "measurements alone");
         assert!(Accept::parse(&d[..a.encoded_len() - 1]).is_none(), "truncated");
+    }
+
+    #[test]
+    fn an_appraisal_kept_reads_back_and_none_is_none() {
+        let a = Appraisal { measurement: [6; 32], tcb_date: -3, tcb_eval: 17, status: 1 };
+        assert_eq!(Appraisal::kept(&Appraisal::keep(Some(&a))), Some(a));
+        assert_eq!(Appraisal::kept(&Appraisal::keep(None)), None);
+        assert_eq!(Appraisal::kept(&[1; 47]), None, "short");
     }
 
     #[test]

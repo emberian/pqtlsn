@@ -176,7 +176,7 @@ pub struct LimitArgs {
     #[arg(long, default_value_t = Limits::default().waiting)]
     pub relay_waiting: usize,
     /// At most this many MiB per session, both ways summed (an authenticated session with the
-    /// response check moves about 141 MB).
+    /// response check through a relay moved 167.8 MB).
     #[arg(long, default_value_t = Limits::default().session_cap >> 20)]
     pub relay_session_cap_mib: u64,
     /// The most the relay sends in one UTC day, GiB; past it, new sessions are refused until the

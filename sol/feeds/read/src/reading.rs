@@ -1,7 +1,14 @@
 //! The reading rule (`docs/FEEDS.md` §0.1): when a sol-pqtlsn request is a reading of a topic.
 //! `Record`, `Attest` and `PostSigned` apply it; so may any program that takes readings.
+//!
+//! The rule says what a reading is and whose: its seat (the request's), its prover (the request's
+//! submitter) and, for an attested seat, the appraisal its record names. It does not say whom to
+//! believe: that is each account's own lists (a sponsorship's, a tally's, a reader's pins), all by
+//! `pqtlsn_sol_wire::accept`. A seat closed since does not undo its readings: a closed seat's
+//! releases were signed while it was live, and its attestation record (if any) never changes its TD.
 
-use pqtlsn_sol_wire::account::{self, request as rq, seat as st};
+use pqtlsn_sol_wire::accept::Appraisal;
+use pqtlsn_sol_wire::account::{self, request as rq};
 use pqtlsn_wire::{ct_eq, digest, Keccak};
 
 /// A topic's question: the server's name, the template's digest, which query of the request and
@@ -27,7 +34,13 @@ pub struct View<'a> {
 /// What a reading says, and whose word it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading<'a> {
-    pub seat_owner: [u8; 32],
+    /// The seat that served it (the request's `SEAT`).
+    pub seat: [u8; 32],
+    /// Its prover: the request's `SUBMITTER`.
+    pub submitter: [u8; 32],
+    /// The seat's appraisal, if its attestation record was given and checks
+    /// ([`Appraisal::of_answer`]).
+    pub appraisal: Option<Appraisal>,
     pub kind: u8,
     pub value: &'a [u8],
     /// The server's `Date`, unix seconds (never 0).
@@ -39,14 +52,17 @@ pub struct Reading<'a> {
     pub requester: [u8; 32],
 }
 
-/// Whether `request` (an account of `base_program`) is a reading of `terms` by `seat` at chain time
-/// `now`; on refusal, the number of the check of §0.1 that failed (1 to 10).
+/// Whether `request` (an account of `base_program`) is a reading of `terms` at chain time `now`,
+/// with `record` the base program's attestation account of the request's seat if it exists (the
+/// caller checked its address and owner), read under `root`; on refusal, the number of the check of
+/// §0.1 that failed (1 to 10; 6 and 7 are retired: the seat is the request's, live or not).
 pub fn reading<'a, H: Keccak>(
     h: &H,
     base_program: &[u8; 32],
+    root: &[u8; 32],
     terms: &Terms<'_>,
     request: View<'a>,
-    seat: View<'_>,
+    record: Option<&[u8]>,
     now: i64,
 ) -> Result<Reading<'a>, u8> {
     let r = request.data;
@@ -74,17 +90,6 @@ pub fn reading<'a, H: Keccak>(
     if usize::from(r[rq::N_QUERIES]) <= qi || terms.query.len() != rq::QUERY_SIZE || r.get(at..at + rq::QUERY_SIZE) != Some(terms.query) {
         return Err(5);
     }
-    // R6: the request's seat.
-    if r[rq::SEAT..rq::SEAT + 32] != *seat.address {
-        return Err(6);
-    }
-    // R7: a live seat account of the base program (a closed seat is a tombstone of another magic
-    // and length).
-    let s = seat.data;
-    if seat.owner != base_program || s.len() != st::LEN || s[..8] != st::MAGIC {
-        return Err(7);
-    }
-    let seat_owner: [u8; 32] = crate::arr(s, st::OWNER).ok_or(7)?;
     // R8: a joint request.
     if r[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT {
         return Err(8);
@@ -101,7 +106,9 @@ pub fn reading<'a, H: Keccak>(
         return Err(10);
     }
     Ok(Reading {
-        seat_owner,
+        seat: crate::arr(r, rq::SEAT).ok_or(1)?,
+        submitter: crate::arr(r, rq::SUBMITTER).ok_or(1)?,
+        appraisal: record.and_then(|rec| Appraisal::of_answer(r, rec, root)),
         kind: res.kind,
         value: res.value,
         date,
@@ -115,11 +122,11 @@ pub fn reading<'a, H: Keccak>(
 pub(crate) mod tests {
     use super::*;
     use crate::test_support::H;
-    use pqtlsn_sol_wire::account::{request as rq, seat as st};
+    use pqtlsn_sol_wire::account::request as rq;
 
     pub const BASE: [u8; 32] = [0x9d; 32];
     pub const SEAT: [u8; 32] = [0x51; 32];
-    pub const OWNER: [u8; 32] = [0x0e; 32];
+    pub const PROVER: [u8; 32] = [0x0e; 32];
     pub const SPKI: [u8; 32] = [0x5a; 32];
     pub const NOW: i64 = 1_796_800_000;
 
@@ -151,20 +158,14 @@ pub(crate) mod tests {
         r[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
         r[rq::COMMIT_SLOT..rq::COMMIT_SLOT + 8].copy_from_slice(&99u64.to_le_bytes());
         r[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(&[0x33; 32]);
+        r[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&PROVER);
         r
     }
 
-    pub fn seat() -> [u8; st::LEN] {
-        let mut s = [0u8; st::LEN];
-        s[..8].copy_from_slice(&st::MAGIC);
-        s[st::OWNER..st::OWNER + 32].copy_from_slice(&OWNER);
-        s
-    }
-
-    fn run(r: &[u8], s: &[u8], now: i64) -> Result<Reading<'static>, u8> {
+    fn run(r: &[u8], now: i64) -> Result<Reading<'static>, u8> {
         let q = query();
         let r: &'static [u8] = Box::leak(r.to_vec().into_boxed_slice());
-        reading(&H, &BASE, &terms(&q), View { address: &[1; 32], owner: &BASE, data: r }, View { address: &SEAT, owner: &BASE, data: s }, now)
+        reading(&H, &BASE, &[0; 32], &terms(&q), View { address: &[1; 32], owner: &BASE, data: r }, None, now)
     }
 
     extern crate std;
@@ -173,10 +174,10 @@ pub(crate) mod tests {
     #[test]
     fn a_fulfilled_joint_request_is_a_reading_and_each_check_refuses_alone() {
         let date = (NOW - 30) as u64;
-        let ok = run(&request(date, b"0.0421"), &seat(), NOW).unwrap();
+        let ok = run(&request(date, b"0.0421"), NOW).unwrap();
         assert_eq!(
-            (ok.value, ok.date, ok.kind, ok.seat_owner, ok.spki, ok.commit_slot, ok.requester),
-            (&b"0.0421"[..], date, 2, OWNER, SPKI, 99, [0x33; 32])
+            (ok.value, ok.date, ok.kind, ok.seat, ok.submitter, ok.appraisal, ok.spki, ok.commit_slot, ok.requester),
+            (&b"0.0421"[..], date, 2, SEAT, PROVER, None, SPKI, 99, [0x33; 32])
         );
 
         let mutate = |f: &dyn Fn(&mut [u8])| {
@@ -184,56 +185,29 @@ pub(crate) mod tests {
             f(&mut r);
             r
         };
-        let cases: [(u8, std::vec::Vec<u8>); 8] = [
+        let cases: [(u8, std::vec::Vec<u8>); 7] = [
             (1, mutate(&|r| r[7] = b'Z').to_vec()),
             (2, mutate(&|r| r[rq::STATE] = rq::UNANSWERED).to_vec()),
             (3, mutate(&|r| r[rq::SERVER_ID] ^= 1).to_vec()),
             (4, mutate(&|r| r[rq::TEMPLATE] ^= 1).to_vec()),
             (5, mutate(&|r| r[rq::QUERY + 3] ^= 1).to_vec()),
-            (6, mutate(&|r| r[rq::SEAT] ^= 1).to_vec()),
             (8, mutate(&|r| r[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL).to_vec()),
             (9, mutate(&|r| r[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0)).to_vec()),
         ];
         for (want, r) in cases {
-            assert_eq!(run(&r, &seat(), NOW).unwrap_err(), want);
+            assert_eq!(run(&r, NOW).unwrap_err(), want);
         }
         // R5: a query index the request does not have.
         let r = mutate(&|r| r[rq::N_QUERIES] = 0);
-        assert_eq!(run(&r, &seat(), NOW).unwrap_err(), 5);
-        // R7: a tombstone, another magic.
-        assert_eq!(run(&request(date, b"1"), &st::CLOSED_MAGIC, NOW).unwrap_err(), 7);
+        assert_eq!(run(&r, NOW).unwrap_err(), 5);
         // R10: too old, too far ahead; the edges pass.
-        assert_eq!(run(&request((NOW - 601) as u64, b"1"), &seat(), NOW).unwrap_err(), 10);
-        assert!(run(&request((NOW - 600) as u64, b"1"), &seat(), NOW).is_ok());
-        assert_eq!(run(&request((NOW + 61) as u64, b"1"), &seat(), NOW).unwrap_err(), 10);
-        assert!(run(&request((NOW + 60) as u64, b"1"), &seat(), NOW).is_ok());
+        assert_eq!(run(&request((NOW - 601) as u64, b"1"), NOW).unwrap_err(), 10);
+        assert!(run(&request((NOW - 600) as u64, b"1"), NOW).is_ok());
+        assert_eq!(run(&request((NOW + 61) as u64, b"1"), NOW).unwrap_err(), 10);
+        assert!(run(&request((NOW + 60) as u64, b"1"), NOW).is_ok());
         // R1: another owner.
         let q = query();
         let r = request(date, b"1");
-        let s = seat();
-        assert_eq!(
-            reading(
-                &H,
-                &BASE,
-                &terms(&q),
-                View { address: &[1; 32], owner: &[2; 32], data: &r },
-                View { address: &SEAT, owner: &BASE, data: &s },
-                NOW
-            )
-            .unwrap_err(),
-            1
-        );
-        assert_eq!(
-            reading(
-                &H,
-                &BASE,
-                &terms(&q),
-                View { address: &[1; 32], owner: &BASE, data: &r },
-                View { address: &SEAT, owner: &[2; 32], data: &s },
-                NOW
-            )
-            .unwrap_err(),
-            7
-        );
+        assert_eq!(reading(&H, &BASE, &[0; 32], &terms(&q), View { address: &[1; 32], owner: &[2; 32], data: &r }, None, NOW).unwrap_err(), 1);
     }
 }

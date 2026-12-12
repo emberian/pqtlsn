@@ -26,8 +26,9 @@ pub const NOTICE_S: i64 = 600;
 pub const FRESH_S: i64 = 60;
 /// The most a reading's `Date`, or a source's timestamp, may be ahead of the chain clock.
 pub const FUTURE_S: i64 = 60;
-/// Seats per Sponsorship, Tally, or SignedValue.
-pub const MAX_SEATS: usize = 8;
+/// Entries over a Sponsorship's or a Tally's lists (seats, measurements, provers:
+/// `pqtlsn_sol_wire::accept::MAX_LISTED`); seats a Tally counts; seats of a SignedValue.
+pub const MAX_SEATS: usize = pqtlsn_sol_wire::accept::MAX_LISTED;
 /// Server keys (SPKI hashes) pinned in a Tally; keys tracked per Latest.
 pub const MAX_KEYS: usize = 4;
 /// A key unseen this long starts a new run in a Latest's key history.

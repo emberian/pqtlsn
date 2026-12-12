@@ -8,6 +8,7 @@
 
 use crate::layout::{latest as la, signed as sg};
 use crate::{arr, i64_at, u64_at, Pda, FUTURE_S, MAX_SEATS, MAX_VALUE};
+use pqtlsn_sol_wire::accept::{Accept, Appraisal};
 
 /// The most Latest accounts one call takes.
 pub const MAX_READINGS: usize = 32;
@@ -26,9 +27,12 @@ pub struct Pins<'a> {
     pub feeds_program: [u8; 32],
     /// Topic account addresses the reader accepts.
     pub topics: &'a [[u8; 32]],
-    /// Seats the reader trusts: one per operator it believes independent. Nothing on-chain can
-    /// tell two operators apart.
-    pub seats: &'a [[u8; 32]],
+    /// Whose readings the reader takes (`pqtlsn_sol_wire::accept`): seats by address (one per
+    /// operator it believes independent: nothing on-chain can tell two operators apart), or any
+    /// attested seat whose record names a listed measurement over the floors (each counts as
+    /// itself: one image, any number of machines); provers by key, or anyone. A Latest keeps its
+    /// newest reading's prover and its seat's appraisal, so these apply to it as to a reading.
+    pub accept: Accept<'a>,
     /// `(topic, spki_sha256)` pairs the reader accepts: the default.
     pub keys: &'a [([u8; 32], [u8; 32])],
     /// An explicit opt-in: accept any key for a topic's name, aged per key.
@@ -77,6 +81,7 @@ pub enum Refusal {
     Owner,
     Magic,
     Address,
+    /// A Latest of a topic the reader did not pin.
     Pin,
     Duplicate,
     TooFew,
@@ -100,7 +105,9 @@ struct Fresh<'a> {
     date: u64,
 }
 
-/// Steps 1 to 5 of §4 for every account, then the freshness and key rules: the fresh readings.
+/// Steps 1 to 5 of §4 for every account, then the acceptance, freshness and key rules: the fresh
+/// readings. A Latest of a seat or prover the pins do not take is not counted (a reader that takes
+/// seats by measurement may be handed every Latest of its topics).
 fn fresh<'a, P: Pda>(
     pda: &P,
     pins: &Pins<'_>,
@@ -125,11 +132,15 @@ fn fresh<'a, P: Pda>(
         if pda.create_program_address(&[la::SEED, &topic, &seat, &[d[la::BUMP]]], &pins.feeds_program) != Some(a.address) {
             return Err(Refusal::Address);
         }
-        if !pins.topics.contains(&topic) || !pins.seats.contains(&seat) {
+        if !pins.topics.contains(&topic) {
             return Err(Refusal::Pin);
         }
         if accounts[..i].iter().any(|b| b.address == a.address) {
             return Err(Refusal::Duplicate);
+        }
+        let submitter: [u8; 32] = arr(d, la::SUBMITTER).ok_or(Refusal::Magic)?;
+        if pins.accept.answer(&seat, &submitter, Appraisal::kept(d.get(la::APPRAISAL..).ok_or(Refusal::Magic)?).as_ref()).is_err() {
+            continue;
         }
         let date = u64_at(d, la::DATE).ok_or(Refusal::Magic)?;
         let age = i128::from(now) - i128::from(date);
@@ -311,7 +322,9 @@ pub fn signed<'a, P: Pda>(
     }
     let spki: [u8; 32] = arr(d, sg::SPKI).ok_or(Refusal::Magic)?;
     let n_seats = usize::from(d[sg::N_SEATS]).min(MAX_SEATS);
-    let pinned = (0..n_seats).filter(|i| arr::<32>(d, sg::SEATS + 32 * i).is_some_and(|s| pins.seats.contains(&s))).count();
+    // The vouching seats the reader takes: those whose key-topic Latest it was handed and takes now
+    // (its seat and prover under the pins), fresh.
+    let pinned = (0..n_seats).filter(|i| arr::<32>(d, sg::SEATS + 32 * i).is_some_and(|s| f[..n].iter().flatten().any(|r| r.seat == s))).count();
     let timestamp = i64_at(d, sg::TIMESTAMP).ok_or(Refusal::Magic)?;
     let age = i128::from(now_unix) - i128::from(timestamp);
     if arr::<32>(d, sg::ROOT) != Some(root)
@@ -346,10 +359,12 @@ mod tests {
         spki: [u8; 32],
         keys: Vec<([u8; 32], i64, i64)>,
         record: i64,
+        prover: [u8; 32],
+        appraisal: Option<Appraisal>,
     }
 
     fn l(seat: u8, value: &'static [u8], date: i64) -> L {
-        L { seat, value, kind: 2, date, spki: KEY, keys: std::vec![(KEY, NOW - 100_000, NOW)], record: NOW }
+        L { seat, value, kind: 2, date, spki: KEY, keys: std::vec![(KEY, NOW - 100_000, NOW)], record: NOW, prover: [0x50; 32], appraisal: None }
     }
 
     fn account(x: &L) -> (Vec<u8>, [u8; 32]) {
@@ -365,6 +380,8 @@ mod tests {
         d[la::RECORD_UNIX..la::RECORD_UNIX + 8].copy_from_slice(&x.record.to_le_bytes());
         d[la::SPKI..la::SPKI + 32].copy_from_slice(&x.spki);
         d[la::VALUE..la::VALUE + x.value.len()].copy_from_slice(x.value);
+        d[la::SUBMITTER..la::SUBMITTER + 32].copy_from_slice(&x.prover);
+        d[la::APPRAISAL..la::APPRAISAL + Appraisal::KEPT_LEN].copy_from_slice(&Appraisal::keep(x.appraisal.as_ref()));
         for (j, (k, first, last)) in x.keys.iter().enumerate() {
             let at = la::KEYS + j * la::KEY_LEN;
             d[at..at + 32].copy_from_slice(k);
@@ -382,14 +399,29 @@ mod tests {
         f(&accts)
     }
 
-    const SEATS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    /// Seats 1 to 4, by address.
+    const SEATS: [u8; 128] = {
+        let mut s = [0u8; 128];
+        let mut i = 0;
+        while i < 128 {
+            s[i] = (i / 32) as u8 + 1;
+            i += 1;
+        }
+        s
+    };
     const KEYS: [([u8; 32], [u8; 32]); 1] = [(TOPIC, KEY)];
+    const IMAGE: [u8; 32] = [0x6d; 32];
 
     fn pins(k: u8) -> Pins<'static> {
         Pins {
             feeds_program: FEEDS,
             topics: &[TOPIC],
-            seats: &SEATS,
+            accept: Accept {
+                seats: &SEATS,
+                measurements: &[],
+                floors: pqtlsn_sol_wire::accept::Floors { max_status: 0, min_tcb_eval: 0, min_tcb_date: 0 },
+                provers: &[],
+            },
             keys: &KEYS,
             name_only: false,
             min_key_age_s: 0,
@@ -419,12 +451,14 @@ mod tests {
     #[test]
     fn checks_refuse_and_skips_skip() {
         let p = pins(1);
-        // A non-PDA address, another owner, a duplicate, an unpinned seat.
+        // A non-PDA address, another owner, a duplicate, an unpinned topic.
         let ls = [l(1, b"7", NOW)];
         assert_eq!(run(&ls, &p, |a| agree(&FakePda, &p, &[Account { address: [9; 32], ..a[0] }], NOW)), Err(Refusal::Address));
         assert_eq!(run(&ls, &p, |a| agree(&FakePda, &p, &[Account { owner: [9; 32], ..a[0] }], NOW)), Err(Refusal::Owner));
         assert_eq!(run(&ls, &p, |a| agree(&FakePda, &p, &[a[0], a[0]], NOW)), Err(Refusal::Duplicate));
-        assert_eq!(run(&[l(9, b"7", NOW)], &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::Pin));
+        assert_eq!(run(&ls, &p, |a| agree(&FakePda, &Pins { topics: &[[0x71; 32]], ..p }, a, NOW)), Err(Refusal::Pin));
+        // A seat the pins do not take is not counted: a reader may be handed every Latest of a topic.
+        assert_eq!(run(&[l(9, b"7", NOW)], &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew));
         // A reading under an unpinned key is skipped by default; a future-dated or old one too.
         let mut other = l(1, b"7", NOW);
         other.spki = [0x66; 32];
@@ -432,6 +466,35 @@ mod tests {
         assert_eq!(run(&[l(1, b"7", NOW + 61)], &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew));
         assert_eq!(run(&[l(1, b"7", NOW - 601)], &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew));
         assert!(run(&[l(1, b"7", NOW + 60)], &p, |a| agree(&FakePda, &p, a, NOW)).is_ok());
+    }
+
+    /// A reader that takes seats by measurement counts two attested seats it never listed, each as
+    /// itself, at k = 2; one under another measurement, or below the floors, or proved by a prover
+    /// the pins do not list, is not counted.
+    #[test]
+    fn a_reader_counts_attested_seats_by_measurement_each_as_itself() {
+        let floors = pqtlsn_sol_wire::accept::Floors { max_status: 0, min_tcb_eval: 17, min_tcb_date: 0 };
+        let m = [IMAGE];
+        let p = Pins { accept: Accept { seats: &[], measurements: m.as_flattened(), floors, provers: &[] }, ..pins(2) };
+        let good = Appraisal { measurement: IMAGE, tcb_date: 0, tcb_eval: 17, status: 0 };
+        let attested = |seat: u8, a: Appraisal| L { appraisal: Some(a), ..l(seat, b"7", NOW - 10) };
+        let two = [attested(20, good), attested(21, good)];
+        let a = run(&two, &p, |a| agree(&FakePda, &p, a, NOW)).unwrap();
+        assert_eq!((a.value, a.count), (&b"7"[..], 2), "two attested seats nobody listed, each counted");
+        for (why, other) in
+            [("another measurement", Appraisal { measurement: [0x6e; 32], ..good }), ("below the floors", Appraisal { tcb_eval: 16, ..good })]
+        {
+            let ls = [attested(20, good), attested(21, other)];
+            assert_eq!(run(&ls, &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew), "{why}");
+        }
+        let ls = [attested(20, good), L { seat: 21, ..l(21, b"7", NOW - 10) }];
+        assert_eq!(run(&ls, &p, |a| agree(&FakePda, &p, a, NOW)), Err(Refusal::TooFew), "a seat with no attestation");
+        // A prover list: the Latest's newest reading must be a listed prover's.
+        let provers = [[0x50; 32]];
+        let pp = Pins { accept: Accept { provers: provers.as_flattened(), ..p.accept }, ..p };
+        assert!(run(&two, &pp, |a| agree(&FakePda, &pp, a, NOW)).is_ok());
+        let ls = [attested(20, good), L { prover: [0x51; 32], ..attested(21, good) }];
+        assert_eq!(run(&ls, &pp, |a| agree(&FakePda, &pp, a, NOW)), Err(Refusal::TooFew), "another prover");
     }
 
     #[test]

@@ -27,7 +27,11 @@
 //!   12 kB request record, read by a stranger from its buffer and sent in its own bytes;
 //! * [`an_asymmetric_session_for_a_pool_request_is_refused_before_it_is_dialed`] shows the engine
 //!   axis at the client: a pool request allows only the authenticated engine, and a prover asking
-//!   for the asymmetric one is refused before anything is dialed or spent.
+//!   for the asymmetric one is refused before anything is dialed or spent;
+//! * [`a_keeper_follows_the_prover_it_named_and_an_absent_prover_costs_one_expiry`] shows the
+//!   applications' keepers with no prover of their own: a pool request naming a listed prover,
+//!   followed to its answer and settled (the prover and the seat paid), and a named prover that never
+//!   commits given up on, its request expired, settled and closed with the escrow back.
 //!
 //! ```text
 //! (cd sol/program && cargo-build-sbf --arch v3 -- --ignore-rust-version)
@@ -346,7 +350,8 @@ fn wait_listening(port: u16) {
 /// prover keys and receipts). A test's provers are its own, so a settlement of another test's
 /// request (the seats settle what they released, in the background) never moves the DREGG a test
 /// measures.
-const PARTIES: [&str; 12] = ["seats", "req", "race1", "race2", "sitter", "honest", "withholder", "stock", "probe", "reopener", "big", "pool"];
+const PARTIES: [&str; 14] =
+    ["seats", "req", "race1", "race2", "sitter", "honest", "withholder", "stock", "probe", "reopener", "big", "pool", "keeper", "named"];
 
 fn global(w: &World, party: &str) -> Global {
     Global { profile: Some(party.into()), profiles: Some(w.profiles.clone()), yes: true, ..Global::default() }
@@ -1142,4 +1147,52 @@ fn a_relayed_tab_seat_reaches_a_mapped_prover_directly_or_through_the_relay() {
         let log = router_log.lock().unwrap().clone();
         assert!(log.last().is_some_and(|l| l.ends_with(" 0")), "the mapping was removed after the session: {log:?}");
     }
+}
+
+/// A keeper with no prover of its own (`pqtlsn-sol lockfile keep` under lists naming provers):
+/// its pool request names one prover, whose session answers it as `prover run` does, while the
+/// keeper follows it ([`answer::awaited`]) to its conclusion and settles and closes it: the named
+/// prover is paid its fee, the seat's owner its fee, out of the keeper's escrow. A named prover that
+/// never commits is given up on once [`answer::PROVER_PATIENCE_SLOTS`] pass; the request waits for
+/// its deadline, and the keeper's sweep settles and closes it, all its escrow back.
+#[test]
+fn a_keeper_follows_the_prover_it_named_and_an_absent_prover_costs_one_expiry() {
+    let w = world();
+    let _g = support::serial();
+    let a = w.seats["a"];
+    let (kc, keeper, named, owner) = (ctx(w, "keeper"), key(w, "keeper").address(), key(w, "named").address(), key(w, "seats").address());
+    let out = Out::new(true);
+    let mut q = question(w.closing, vec![a], true, None);
+    q.pool = Some(answer::Pool { prover: Some(named), ..answer::Pool::default() });
+    let (k0, n0, o0) = (w.v.dregg(&keeper), w.v.dregg(&named), w.v.dregg(&owner));
+    let made_at = kc.chain.slot().unwrap();
+    let made = answer::create(&kc, &q, &out).unwrap();
+    let req = made.request;
+    assert_eq!(at32(&w.v.data(&req).unwrap(), rq::PROVER), named, "the request names the prover");
+    // The named prover's session, on its own thread; the keeper follows the request meanwhile.
+    let prover = std::thread::spawn(move || attempt(world(), "named", &req, &question(world().closing, vec![a], true, None)));
+    let ans = answer::awaited(&kc, &req, made_at, &out).unwrap().expect("its prover committed it");
+    assert_eq!((ans.state, ans.submitter, ans.values[0].as_deref()), (rq::FULFILLED, named, Some(PRICE)));
+    answered(prover.join().unwrap().unwrap());
+    pqtlsn_sol_client::finish::finish(&kc, &req, &out).unwrap();
+    assert!(w.v.data(&req).is_none(), "settled and closed by its keeper");
+    assert_eq!(w.v.dregg(&named), n0 + made.prover_fee, "the prover its fee (its bond back)");
+    let escrow = rq::escrow_total(made.prover_fee, made.seat_fee).unwrap();
+    assert_eq!(w.v.dregg(&keeper), k0 - escrow, "the keeper paid both workers and their builders' shares");
+    assert!(w.v.dregg(&owner) >= o0 + made.seat_fee, "the seat's owner its fee");
+
+    // A named prover that never runs: given up on after the patience, the request left to its
+    // deadline, then swept: settled (EXPIRED, nothing paid) and closed.
+    let absent = Keypair::from_seed(&[0x4b; 32]).address();
+    q.pool = Some(answer::Pool { prover: Some(absent), ..answer::Pool::default() });
+    let k1 = w.v.dregg(&keeper);
+    let made_at = kc.chain.slot().unwrap();
+    let req = answer::create(&kc, &q, &out).unwrap().request;
+    w.v.warp(made_at + answer::PROVER_PATIENCE_SLOTS + 1);
+    assert!(answer::awaited(&kc, &req, made_at, &out).unwrap().is_none(), "no commitment in time");
+    let deadline = u64::from_le_bytes(w.v.data(&req).unwrap()[rq::DEADLINE_SLOT..rq::DEADLINE_SLOT + 8].try_into().unwrap());
+    w.v.warp(deadline + 1);
+    assert_eq!(pqtlsn_sol_client::finish::sweep_expired(&kc, &out).unwrap(), 1);
+    assert!(w.v.data(&req).is_none(), "expired, settled and closed by the sweep");
+    assert_eq!(w.v.dregg(&keeper), k1, "an absent prover cost the keeper nothing but the wait");
 }

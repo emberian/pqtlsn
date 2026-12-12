@@ -335,7 +335,7 @@ pub fn sweep_expired(ctx: &Ctx, out: &Out) -> Res<usize> {
         if !rq::is_request(&d) {
             continue;
         }
-        let open_and_over = d[rq::STATE] == rq::OPEN && d[rq::SETTLED] == 0 && (slot >= u64_at(&d, rq::DEADLINE_SLOT) || rq::all_struck(&d));
+        let open_and_over = d[rq::STATE] == rq::OPEN && d[rq::SETTLED] == 0 && settles_from(&d).is_none_or(|from| slot > from);
         let expired_settled = d[rq::STATE] == rq::EXPIRED && d[rq::SETTLED] != 0;
         if !(open_and_over || expired_settled) {
             continue;

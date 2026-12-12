@@ -3084,7 +3084,8 @@ fn a_fulfilled_request_is_a_feeds_reading_and_earns_its_bounty() {
     w.svm.airdrop(&funder.pubkey(), 1_000_000_000).unwrap();
     let funder_token = token_acct(&mut w.svm, &funder.pubkey(), 1_000_000);
     let seat = w.seat;
-    w.send("feeds sponsor", &[f.sponsor(funder.pubkey(), t, funder_token, 1, 10, 5_000, &[seat], 1_000_000)], &[&funder]).unwrap();
+    let lists = pqtlsn_sol_client::sentry::Lists { seats: vec![seat], ..Default::default() };
+    w.send("feeds sponsor", &[f.sponsor(funder.pubkey(), t, funder_token, 1, 10, 5_000, &lists, 1_000_000).unwrap()], &[&funder]).unwrap();
     let sponsorship = f.sponsorship(&t, &funder.pubkey(), 1);
     let req = happy(&mut w, 1, &canned::Spec::new(&http(&body_of(300))));
     let mut clock: solana_clock::Clock = w.svm.get_sysvar();

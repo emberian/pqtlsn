@@ -68,10 +68,11 @@ pub mod topic {
 }
 
 /// The newest reading of a topic from one seat, with the history of the server keys it was read
-/// under. Seeds `["latest", topic, seat]`.
+/// under, its prover and, for an attested seat, its appraisal. Seeds `["latest", topic, seat]`: a
+/// TD seat is a new address at every boot, so its payer closes it when it is no longer wanted.
 pub mod latest {
     pub const SEED: &[u8] = b"latest";
-    pub const MAGIC: [u8; 8] = *b"PQFLAT01";
+    pub const MAGIC: [u8; 8] = *b"PQFLAT02";
     pub const BUMP: usize = 8;
     /// The extractor's type code (`pqtlsn_sol_extract::TYPE_*`; 0 for a byte range).
     pub const KIND: usize = 9;
@@ -81,8 +82,8 @@ pub mod latest {
     pub const COUNT: usize = 12; // u32
     pub const TOPIC: usize = 16;
     pub const SEAT: usize = 48;
-    /// The seat's owner when the reading was recorded.
-    pub const SEAT_OWNER: usize = 80;
+    /// The newest reading's prover: its request's submitter.
+    pub const SUBMITTER: usize = 80;
     /// The server's `Date`, unix seconds.
     pub const DATE: usize = 112; // u64
     /// The chain clock at `Record`.
@@ -103,20 +104,32 @@ pub mod latest {
     pub const KEY_FIRST: usize = 32;
     pub const KEY_LAST: usize = 40;
     pub const KEY_COUNT: usize = 48;
-    pub const LEN: usize = KEYS + crate::MAX_KEYS * KEY_LEN;
-    const _: () = assert!(LEN == 616);
+    /// The seat's attestation as its record said when the newest reading was recorded
+    /// (`pqtlsn_sol_wire::accept::Appraisal::keep`; all zero for a seat with no attestation).
+    pub const APPRAISAL: usize = KEYS + crate::MAX_KEYS * KEY_LEN;
+    pub const LEN: usize = APPRAISAL + pqtlsn_sol_wire::accept::Appraisal::KEPT_LEN;
+    const _: () = assert!(LEN == 664);
 }
 
-/// Money pointed at a topic, paid to whoever's request refreshes a listed seat's Latest. Seeds
+/// Money pointed at a topic, paid to whoever's request refreshes the Latest of a seat it accepts
+/// (`pqtlsn_sol_wire::accept`: a seat listed by address, or an attested seat whose record names a
+/// listed measurement meeting the floors; through a listed prover, or anyone's if none is). Each
+/// listed seat and each listed measurement is one **slot** with its own accrual: a listed seat's
+/// slot pays its refreshes, a measurement's slot the refreshes of any attested seat running it
+/// (each seat is still its own seat everywhere else, and earns its own seat fee). Seeds
 /// `["sponsor", topic, funder, id (8, LE)]`; its vault, a Token-2022 account of the pinned mint
 /// whose authority is the sponsorship, at seeds `["svault", sponsorship]`.
 pub mod sponsorship {
     pub const SEED: &[u8] = b"sponsor";
     pub const VAULT_SEED: &[u8] = b"svault";
-    pub const MAGIC: [u8; 8] = *b"PQFSPN01";
+    pub const MAGIC: [u8; 8] = *b"PQFSPN02";
     pub const BUMP: usize = 8;
     pub const VAULT_BUMP: usize = 9;
-    pub const N_SEATS: usize = 10; // 1..=MAX_SEATS
+    /// Seats listed by address (their slots first), 0..=MAX_SEATS.
+    pub const N_SEATS: usize = 10;
+    /// Measurements listed (their slots after the seats').
+    pub const N_MEASUREMENTS: usize = 11;
+    pub const N_PROVERS: usize = 12;
     pub const TOPIC: usize = 16;
     pub const FUNDER: usize = 48;
     pub const ID: usize = 80; // u64
@@ -133,23 +146,63 @@ pub mod sponsorship {
     /// When the pending withdrawal may be taken (0: none).
     pub const PENDING_WITHDRAW_AT: usize = 144; // i64
     pub const SEATS: usize = 152; // MAX_SEATS × 32, unused zero
-    /// Per listed seat, the unix second its accrual was last settled.
+    /// Per slot, the unix second its accrual was last settled.
     pub const LAST_PAID: usize = 408; // MAX_SEATS × i64
-    /// Per listed seat, accrued and unpaid, base units.
+    /// Per slot, accrued and unpaid, base units.
     pub const BANKED: usize = 472; // MAX_SEATS × u64
-    /// Per listed seat, the server `Date` of the reading last paid: a reading is paid at most once
-    /// per seat, however often it is recorded (review F1).
+    /// Per slot, the server `Date` of the reading last paid: a reading is paid at most once per
+    /// slot, however often it is recorded (review F1).
     pub const PAID_DATE: usize = 536; // MAX_SEATS × u64
-    pub const LEN: usize = 608;
+    /// The floors (`pqtlsn_sol_wire::accept::Floors`, its wire form) an attested seat must meet.
+    pub const FLOORS: usize = 600; // 13
+    pub const MEASUREMENTS: usize = 616; // MAX_SEATS × 32
+    /// Provers accepted; none listed: anyone.
+    pub const PROVERS: usize = 872; // MAX_SEATS × 32
+    pub const LEN: usize = 1128;
+    const _: () = assert!(PROVERS + crate::MAX_SEATS * 32 == LEN);
+
+    /// The lists of a sponsorship's bytes (length and magic checked by the caller).
+    #[must_use]
+    pub fn accept(d: &[u8]) -> Option<pqtlsn_sol_wire::accept::Accept<'_>> {
+        let list = |at: usize, n_at: usize| d.get(at..at + 32 * usize::from(*d.get(n_at)?).min(crate::MAX_SEATS));
+        Some(pqtlsn_sol_wire::accept::Accept {
+            seats: list(SEATS, N_SEATS)?,
+            measurements: list(MEASUREMENTS, N_MEASUREMENTS)?,
+            floors: pqtlsn_sol_wire::accept::Floors::from_bytes(d.get(FLOORS..)?)?,
+            provers: list(PROVERS, N_PROVERS)?,
+        })
+    }
+
+    /// The slot that pays a reading of `seat` (its kept `appraisal`) proved by `submitter`: the
+    /// seat's own if it is listed, else its measurement's; `None` if the lists refuse it.
+    #[must_use]
+    pub fn slot(d: &[u8], seat: &[u8; 32], submitter: &[u8; 32], appraisal: Option<&pqtlsn_sol_wire::accept::Appraisal>) -> Option<usize> {
+        let a = accept(d)?;
+        a.answer(seat, submitter, appraisal).ok()?;
+        if let Some(i) = a.seats.chunks_exact(32).position(|s| s == seat) {
+            return Some(i);
+        }
+        let m = appraisal?.measurement;
+        a.measurements.chunks_exact(32).position(|x| x == m).map(|j| a.seats.len() / 32 + j)
+    }
+
+    /// How many slots: the seats and measurements listed.
+    #[must_use]
+    pub fn n_slots(d: &[u8]) -> usize {
+        (usize::from(d[N_SEATS]) + usize::from(d[N_MEASUREMENTS])).min(crate::MAX_SEATS)
+    }
 }
 
-/// A value settled by counting seats: `k` readings to propose, `q` to settle a contest. Seeds
+/// A value settled by counting seats: `k` readings to propose, `q` to settle a contest, each from a
+/// seat the tally accepts (`pqtlsn_sol_wire::accept`: listed by address, or attested under a listed
+/// measurement over the floors; proved by a listed prover, if any is), each counted once by its
+/// address, at most `slots` of them (`2q > slots`, so two values can never both reach `q`). Seeds
 /// `["tally", terms_digest]` ([`tally::terms_digest`]): its address is its terms. Closed, it
 /// shrinks to [`tally::TOMBSTONE`] for good.
 pub mod tally {
     use super::*;
     pub const SEED: &[u8] = b"tally";
-    pub const MAGIC: [u8; 8] = *b"PQFTAL01";
+    pub const MAGIC: [u8; 8] = *b"PQFTAL02";
     pub const TOMBSTONE: [u8; 8] = *b"PQFTALXX";
     pub const TOMBSTONE_LEN: usize = 8;
     pub const OPEN: u8 = 0;
@@ -159,14 +212,15 @@ pub mod tally {
     pub const VOID: u8 = 4;
     pub const BUMP: usize = 8;
     pub const STATE: usize = 9;
+    /// Seats listed by address.
     pub const N_SEATS: usize = 10;
     pub const K: usize = 11;
     pub const Q: usize = 12;
     pub const N_VALUES: usize = 13;
     /// Valid in [`FINAL`].
     pub const FINAL_INDEX: usize = 14;
-    /// Bit `i` set once seat `i` attested.
-    pub const COUNTED: usize = 15;
+    /// Seats counted so far ([`COUNTED_SEATS`] lists them).
+    pub const N_COUNTED: usize = 15;
     pub const TOPIC: usize = 16;
     /// Who created it, and gets the rent back.
     pub const CREATOR: usize = 48;
@@ -182,10 +236,14 @@ pub mod tally {
     /// 0: readings must be under a pinned key; 1: any key for the name (an explicit opt-in).
     pub const NAME_ONLY: usize = 160;
     pub const N_KEYS: usize = 161;
+    /// The most seats counted, 1..=MAX_SEATS.
+    pub const SLOTS: usize = 162;
+    pub const N_MEASUREMENTS: usize = 163;
+    pub const N_PROVERS: usize = 164;
     pub const SEATS: usize = 168; // MAX_SEATS × 32
     pub const KEYS: usize = 424; // MAX_KEYS × 32
-    /// `MAX_SEATS` entries of [`VALUE_LEN`] bytes: `kind, len, seats (bitmap), reserved (5),
-    /// earliest_date u64, first_request (32), value (128)`.
+    /// `MAX_SEATS` entries of [`VALUE_LEN`] bytes: `kind, len, seats (bitmap over
+    /// [`COUNTED_SEATS`]), reserved (5), earliest_date u64, first_request (32), value (128)`.
     pub const VALUES: usize = 552;
     pub const VALUE_LEN: usize = 176;
     pub const V_KIND: usize = 0;
@@ -194,17 +252,40 @@ pub mod tally {
     pub const V_EARLIEST: usize = 8;
     pub const V_FIRST_REQUEST: usize = 16;
     pub const V_VALUE: usize = 48;
-    pub const LEN: usize = VALUES + crate::MAX_SEATS * VALUE_LEN;
-    const _: () = assert!(LEN == 1960);
-    pub const DIGEST_DOMAIN: &[u8] = b"pqtlsn-feeds/tally/v1";
+    /// The floors (`pqtlsn_sol_wire::accept::Floors`, its wire form).
+    pub const FLOORS: usize = VALUES + crate::MAX_SEATS * VALUE_LEN; // 13
+    pub const MEASUREMENTS: usize = FLOORS + 16; // MAX_SEATS × 32
+    pub const PROVERS: usize = MEASUREMENTS + crate::MAX_SEATS * 32; // MAX_SEATS × 32
+    /// The seats counted, in the order they attested: [`N_COUNTED`] x 32.
+    pub const COUNTED_SEATS: usize = PROVERS + crate::MAX_SEATS * 32; // MAX_SEATS × 32
+    pub const LEN: usize = COUNTED_SEATS + crate::MAX_SEATS * 32;
+    const _: () = assert!(FLOORS == 1960 && LEN == 2744);
+    pub const DIGEST_DOMAIN: &[u8] = b"pqtlsn-feeds/tally/v2";
 
     /// `Keccak(domain ‖ creator ‖ topic ‖ terms)`, `terms` being `CreateTally`'s data exactly
-    /// ([`crate::ix::TallyTerms`]: `not_before i64, window_slots u64, expiry_slot u64,
-    /// retain_slots u64, n u8, k u8, q u8, seats (n × 32), name_only u8, n_keys u8, keys (n_keys ×
-    /// 32)`), which has one encoding.
+    /// ([`crate::ix::TallyTerms`]), which has one encoding.
     #[must_use]
     pub fn terms_digest<H: Keccak>(h: &H, creator: &[u8; 32], topic: &[u8; 32], terms: &[u8]) -> [u8; 32] {
         h.hashv(&[DIGEST_DOMAIN, creator, topic, terms])
+    }
+
+    /// The lists of a tally's bytes (length and magic checked by the caller).
+    #[must_use]
+    pub fn accept(d: &[u8]) -> Option<pqtlsn_sol_wire::accept::Accept<'_>> {
+        let list = |at: usize, n_at: usize| d.get(at..at + 32 * usize::from(*d.get(n_at)?).min(crate::MAX_SEATS));
+        Some(pqtlsn_sol_wire::accept::Accept {
+            seats: list(SEATS, N_SEATS)?,
+            measurements: list(MEASUREMENTS, N_MEASUREMENTS)?,
+            floors: pqtlsn_sol_wire::accept::Floors::from_bytes(d.get(FLOORS..)?)?,
+            provers: list(PROVERS, N_PROVERS)?,
+        })
+    }
+
+    /// The seats counted, 32 bytes each, in the order they attested.
+    #[must_use]
+    pub fn counted(d: &[u8]) -> &[u8] {
+        let n = usize::from(d.get(N_COUNTED).copied().unwrap_or(0)).min(crate::MAX_SEATS);
+        d.get(COUNTED_SEATS..COUNTED_SEATS + 32 * n).unwrap_or(&[])
     }
 
     /// The final value of a Tally account (owner and address checked by the caller): `(kind,

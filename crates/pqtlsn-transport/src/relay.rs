@@ -192,9 +192,11 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// Sized for a 1 GB, shared-core machine and the sessions measured on 2026-12-10 (both ways
-    /// summed: an asymmetric session about 21 MB, an authenticated one about 85 MB, the response
-    /// check adding up to 56 MB to it). A session's release phase can sit quiet for as long as the
+    /// Sized for a 1 GB, shared-core machine and the sessions measured (both ways summed): an
+    /// asymmetric session about 21 MB, an authenticated one about 85 MB (2026-12-10), and an
+    /// authenticated pool session with the response check through a relay 167.8 MB (2026-12-11).
+    /// Each running splice reserves its whole cap of the day's egress, so the budget over the cap
+    /// (16) is also how many can run at once while the budget lasts. A session's release phase can sit quiet for as long as the
     /// seat waits for the commitment and its release (about 14 minutes at most, the chain's
     /// windows), so the deadline and the idle bound leave room for it.
     fn default() -> Self {
@@ -204,7 +206,7 @@ impl Default for Limits {
             per_source: 4,
             per_key: 2,
             per_voucher: 1,
-            session_cap: 160 << 20,
+            session_cap: 256 << 20,
             hello: Duration::from_secs(10),
             pair_timeout: Duration::from_secs(30),
             session_deadline: Duration::from_secs(20 * 60),

@@ -296,6 +296,7 @@ fn main() {
     // A settled request with an open buffer, closed by its requester and by a stranger.
     let req = bix.pdas.request(&requester, 123_456_789);
     let mut settled = vec![0u8; rq::HEAD_LEN];
+    settled[..8].copy_from_slice(&rq::MAGIC);
     settled[rq::BUFFER_LEN..rq::BUFFER_LEN + 4].copy_from_slice(&5u32.to_le_bytes());
     for (at, a) in [(rq::BUFFER, addr(25)), (rq::SUBMITTER, addr(26)), (rq::REQUESTER, requester), (rq::PAYER, addr(27))] {
         settled[at..at + 32].copy_from_slice(a.as_ref());

@@ -727,8 +727,8 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     assert.ok(!/relay/i.test(await bridgeCard.innerText()), "the page offers no relay");
     const reg = "ab".repeat(86);
     const inputs = card.locator("input");
-    // seat fee and prover fee, then the prover and its link (its registration, or with its wss
-    // listener the fragment parameters naming that URL too).
+    // the prover fee (the seat fee left blank: the stock floor), then the prover and its link (its
+    // registration, or with its wss listener the fragment parameters naming that URL too).
     await card.locator("label", { hasText: "prover fee" }).locator("input").fill("2");
     await card.locator("label", { hasText: "pool prover" }).locator("input").fill(prover);
     const withWss = `direct=${reg}&wss=wss://prover.example.org/pqtlsn/${"ab".repeat(16)}`;
@@ -754,7 +754,8 @@ test("escrow: a seat in a browser tab is asked through a pool prover: one listed
     assert.equal(field("mode")[0], M.L.modes.POOL);
     assert.equal(M.b58encode(field("prover")), prover, "only the pool prover the tab dials may commit it");
     assert.equal(u64(field("prover_fee")), 2_000_000n, "paid its prover fee (2 DREGG at 6 decimals)");
-    assert.equal(u64(field("seat_fee")), 0n);
+    assert.equal(u64(field("seat_fee")), M.es.defaultFees(M.L, M.es.getTemplate(url).encoded.length, true).seat, "left blank: the stock seat floor for its template, checked, as the CLI offers it");
+    assert.equal(u64(field("seat_fee")), 480_000_000n, "430 DREGG under the check and 50 for its one started KiB");
     assert.deepEqual(create.accounts.slice(M.L.accounts.CREATE_REQUEST.length - 1), [seats[1]], "the request lists that one seat");
     await page.locator("#bet-log pre", { hasText: `#direct=${reg}` }).waitFor({ timeout: 30000 });
     await page.locator("#bet-log div", { hasText: /: OPEN$/ }).waitFor({ timeout: 30000 });

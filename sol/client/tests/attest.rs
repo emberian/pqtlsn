@@ -1781,8 +1781,9 @@ fn test_pki_a_keeper_with_no_prover_names_a_listed_one_and_all_three_are_paid() 
     assert_eq!((got.reading.submitter, got.requester), (p, k));
 
     // The attestation counts it and pays the keeper, the request's requester, its bounty.
+    let before = w.balance(&keeper_token);
     w.send("lockfile Fill", &[aix.fill(att.pubkey(), sr, keeper_token, 0)]).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let after_bounty = w.balance(&keeper_token);
+    assert_eq!(w.balance(&keeper_token), before + 1_000, "the keeper is paid its bounty");
     let v_data = w.data(&att.pubkey());
     assert_eq!(la::View::new(&v_data).unwrap().state(), la::COMPLETE);
 
@@ -1792,7 +1793,6 @@ fn test_pki_a_keeper_with_no_prover_names_a_listed_one_and_all_three_are_paid() 
     w.put(owner_token, token::account(&mint, &admin, 0));
     w.send("Settle", &[w.ix.settle(req, seat, prover_token, keeper_token, owner_token)]).unwrap_or_else(|(_, e)| panic!("{e}"));
     assert_eq!((w.balance(&prover_token), w.balance(&owner_token)), (PROVER_FEE, SEAT_FEE), "the prover and the seat, each its fee");
-    assert!(after_bounty >= 1_000, "the keeper was paid its bounty: {after_bounty}");
 
     // The keeper proving a reading itself is no listed prover: the sentry refuses it.
     let c2 = pqtlsn_sol_wire::ix::CreateRequest { nonce: 10, prover_fee: 0, mode: rq::MODE_SELF, engines: rq::ENGINES_ANY, prover: [0; 32], ..c };

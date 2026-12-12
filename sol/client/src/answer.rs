@@ -860,7 +860,7 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
         let d = finish::request(ctx, request)?;
         if d[rq::STATE] != rq::OPEN {
             match committed(ctx, &payer, request, None, out)? {
-                After::Done(o) => return Ok(o),
+                After::Done(o) => return Ok(*o),
                 After::Reopened => continue,
             }
         }
@@ -876,7 +876,7 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
             let d = finish::request(ctx, request)?;
             if d[rq::STATE] != rq::OPEN {
                 match committed(ctx, &payer, request, None, out)? {
-                    After::Done(o) => return Ok(o),
+                    After::Done(o) => return Ok(*o),
                     After::Reopened => {
                         reopened = true;
                         break;
@@ -911,7 +911,7 @@ pub fn attempt(ctx: &Ctx, request: &Address, q: &Question, reach_by: Option<Reac
                 }
             };
             match after {
-                After::Done(o) => return Ok(o),
+                After::Done(o) => return Ok(*o),
                 After::Reopened => {
                     reopened = true;
                     break;
@@ -938,7 +938,7 @@ struct Done {
 
 /// What became of a commitment: an outcome, or the request open again for another attempt.
 enum After {
-    Done(Outcome),
+    Done(Box<Outcome>),
     Reopened,
 }
 
@@ -960,7 +960,7 @@ fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, 
         }
         out.note(format!("request {}: {} committed it first", b58(request), b58(&by)));
         close_my_buffer(ctx, payer, request, out)?;
-        return Ok(After::Done(Outcome::Lost { by }));
+        return Ok(After::Done(Box::new(Outcome::Lost { by })));
     }
     let receipt = receipt_path(ctx, request)?;
     if let Some(Done { session, session_s }) = &done {
@@ -991,7 +991,7 @@ fn committed(ctx: &Ctx, payer: &Keypair, request: &Address, done: Option<Done>, 
     }
     let mut a = Answer::read(*request, &d);
     (a.session_s, a.receipt, a.landed) = (session_s, receipt, landed);
-    Ok(After::Done(Outcome::Answered(a)))
+    Ok(After::Done(Box::new(Outcome::Answered(a))))
 }
 
 /// This key's commitment of `request` released and opened to its conclusion (what landed), or

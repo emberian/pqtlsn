@@ -38,6 +38,27 @@ pub mod err {
     pub const KEY: u32 = 14;
     /// The seats behind a signed value's Latests declared different clusters (genesis hashes).
     pub const GENESIS: u32 = 15;
+    /// An attested seat whose measurement the lists do not name (a seat with no attestation, not
+    /// listed by address, is [`NOT_LISTED`]).
+    pub const MEASUREMENT: u32 = 16;
+    /// An attested seat of a listed measurement, appraised below the floors.
+    pub const FLOOR: u32 = 17;
+    /// The reading's prover (its request's submitter) is not one the lists name.
+    pub const PROVER: u32 = 18;
+    /// A tally that counted as many seats as its terms allow.
+    pub const FULL: u32 = 19;
+
+    /// The code of an acceptance refusal.
+    #[must_use]
+    pub const fn refusal(r: pqtlsn_sol_wire::accept::Refusal) -> u32 {
+        use pqtlsn_sol_wire::accept::Refusal;
+        match r {
+            Refusal::Seat => NOT_LISTED,
+            Refusal::Measurement => MEASUREMENT,
+            Refusal::Floor => FLOOR,
+            Refusal::Prover => PROVER,
+        }
+    }
     /// `NotReading(Rn)`: check `n` of the reading rule failed.
     pub const NOT_READING: u32 = 100;
     #[must_use]
@@ -45,6 +66,8 @@ pub mod err {
         NOT_READING + n as u32
     }
 }
+
+use pqtlsn_sol_wire::accept::Accept;
 
 fn u64_at(d: &[u8], at: usize) -> Option<u64> {
     crate::u64_at(d, at)
@@ -79,39 +102,40 @@ impl<'a> CreateTopic<'a> {
     }
 }
 
-/// `Sponsor`: `id u64, rate u64, cap u64, n u8, seats (n × 32), amount u64`.
+/// `Sponsor`: `id u64, rate u64, cap u64, accept (pqtlsn_sol_wire::accept's wire form: the seats,
+/// measurements, floors and provers it pays for), amount u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sponsor<'a> {
     pub id: u64,
     pub rate: u64,
     pub cap: u64,
-    pub seats: &'a [u8],
+    pub accept: Accept<'a>,
     pub amount: u64,
 }
 
 impl<'a> Sponsor<'a> {
     #[must_use]
     pub fn parse(d: &'a [u8]) -> Option<Self> {
-        let n = usize::from(*d.get(24)?);
-        let seats = d.get(25..25 + 32 * n)?;
-        let amount = u64_at(d, 25 + 32 * n)?;
-        (d.len() == 33 + 32 * n).then_some(Self { id: u64_at(d, 0)?, rate: u64_at(d, 8)?, cap: u64_at(d, 16)?, seats, amount })
+        let (accept, rest) = Accept::parse(d.get(24..)?)?;
+        (rest.len() == 8).then_some(Self { id: u64_at(d, 0)?, rate: u64_at(d, 8)?, cap: u64_at(d, 16)?, accept, amount: u64_at(rest, 0)? })
     }
 }
 
 /// `CreateTally`'s data, which is also what its address commits to
 /// ([`crate::layout::tally::terms_digest`]): `not_before i64, window_slots u64, expiry_slot u64,
-/// retain_slots u64, n u8, k u8, q u8, seats (n × 32), name_only u8, n_keys u8, keys (n_keys ×
-/// 32)`.
+/// retain_slots u64, slots u8, k u8, q u8, accept (pqtlsn_sol_wire::accept's wire form), name_only
+/// u8, n_keys u8, keys (n_keys × 32)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TallyTerms<'a> {
     pub not_before: i64,
     pub window_slots: u64,
     pub expiry_slot: u64,
     pub retain_slots: u64,
+    /// The most seats counted.
+    pub slots: u8,
     pub k: u8,
     pub q: u8,
-    pub seats: &'a [u8],
+    pub accept: Accept<'a>,
     pub name_only: u8,
     pub keys: &'a [u8],
 }
@@ -119,23 +143,35 @@ pub struct TallyTerms<'a> {
 impl<'a> TallyTerms<'a> {
     #[must_use]
     pub fn parse(d: &'a [u8]) -> Option<Self> {
-        let n = usize::from(*d.get(32)?);
-        let seats = d.get(35..35 + 32 * n)?;
-        let at = 35 + 32 * n;
-        let name_only = *d.get(at)?;
-        let nk = usize::from(*d.get(at + 1)?);
-        let keys = d.get(at + 2..at + 2 + 32 * nk)?;
-        (d.len() == at + 2 + 32 * nk).then_some(Self {
+        let (accept, rest) = Accept::parse(d.get(35..)?)?;
+        let (&name_only, rest) = rest.split_first()?;
+        let (&nk, keys) = rest.split_first()?;
+        (keys.len() == 32 * usize::from(nk)).then_some(Self {
             not_before: crate::i64_at(d, 0)?,
             window_slots: u64_at(d, 8)?,
             expiry_slot: u64_at(d, 16)?,
             retain_slots: u64_at(d, 24)?,
+            slots: d[32],
             k: d[33],
             q: d[34],
-            seats,
+            accept,
             name_only,
             keys,
         })
+    }
+
+    /// The counting rule: `1 <= k <= q <= slots <= MAX_SEATS` and `2q > slots`, so two values can
+    /// never both reach `q`; with no measurement listed, `slots` at most the seats listed (no other
+    /// seat can count).
+    #[must_use]
+    pub fn counts(&self) -> bool {
+        let (k, q, n) = (usize::from(self.k), usize::from(self.q), usize::from(self.slots));
+        1 <= k
+            && k <= q
+            && q <= n
+            && n <= crate::MAX_SEATS
+            && 2 * q > n
+            && (!self.accept.measurements.is_empty() || n <= self.accept.seats.len() / 32)
     }
 }
 
