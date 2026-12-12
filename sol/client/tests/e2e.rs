@@ -3512,7 +3512,11 @@ fn a_commitment_names_its_records_so_a_dropped_write_is_refused_not_committed() 
 /// other outcome. A `KeyUpdate` alone in its record is followed on both sides (the check opened its
 /// bit): the rest under the next secret is answered; the rest under the old key, a forged update
 /// (one byte more in its record) followed by records under the next key, or a padded update, are
-/// what the check refused, FAULTED when committed.
+/// what the check refused, FAULTED when committed. The rule follows two lone updates at most
+/// (`check::MAX_FOLLOWED_KEY_UPDATES`): two are answered; a third, the server moving past it as TLS
+/// says, leaves the next record failing under the second update's key, which the check refused
+/// (its honest prover commits nothing), so a commitment of it is FAULTED at that record; the server
+/// staying on its key after the third is its own STALE_KEY, NO_ANSWER, the honest prover's bond back.
 #[test]
 fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
     use pqtlsn_wire::check::{AFTER_CLOSE, ALERT, BAD_TAG, NO_CLOSE, PADDED};
@@ -3523,7 +3527,7 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
     let closed = canned::Spec { close_notify: true, ..spec.clone() };
     use canned::seal;
     type Records = fn(&canned::Spec, &canned::Spec, &[u8; 32]) -> Vec<Vec<u8>>;
-    let cases: [(&str, u8, Records, u8, u32); 14] = [
+    let cases: [(&str, u8, Records, u8, u32); 17] = [
         ("honest, through close_notify", both, |_, c, s| canned::records(c, s), rq::FULFILLED, 0),
         (
             "a flipped tag bit",
@@ -3635,6 +3639,69 @@ fn a_checked_request_faults_only_what_the_prover_committed_against_its_check() {
                 let mut shared = canned::ticket(1);
                 shared.extend_from_slice(&[24, 0, 0, 1, 0]);
                 vec![seal(s, 0, &body[..20], 23, 0), seal(s, 1, &shared, 22, 0), seal(s, 2, &body[20..], 23, 0), seal(s, 3, &[1, 0], 21, 0)]
+            },
+            rq::NO_ANSWER,
+            // `open::fault::STALE_KEY`: the server's, not the prover's.
+            0x100 | 8,
+        ),
+        (
+            "two lone KeyUpdates, each followed by records under the next secret",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                let (s1, n) = (next_secret(s), body.len());
+                let s2 = next_secret(&s1);
+                vec![
+                    seal(s, 0, &body[..n / 3], 23, 0),
+                    seal(s, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s1, 0, &body[n / 3..2 * n / 3], 23, 0),
+                    seal(&s1, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s2, 0, &body[2 * n / 3..], 23, 0),
+                    seal(&s2, 1, &[1, 0], 21, 0),
+                ]
+            },
+            rq::FULFILLED,
+            0,
+        ),
+        (
+            "three lone KeyUpdates, as TLS: the third is not followed, the record after it fails",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                let (s1, n) = (next_secret(s), body.len());
+                let (s2, q) = (next_secret(&s1), n / 4);
+                let s3 = next_secret(&s2);
+                vec![
+                    seal(s, 0, &body[..q], 23, 0),
+                    seal(s, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s1, 0, &body[q..2 * q], 23, 0),
+                    seal(&s1, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s2, 0, &body[2 * q..3 * q], 23, 0),
+                    seal(&s2, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s3, 0, &body[3 * q..], 23, 0),
+                    seal(&s3, 1, &[1, 0], 21, 0),
+                ]
+            },
+            rq::FAULTED,
+            6 << 8 | BAD_TAG,
+        ),
+        (
+            "three lone KeyUpdates, the server staying on its key after the third",
+            both,
+            |_, _, s| {
+                let body = http("{\"data\":{\"price\":3}}");
+                let (s1, n) = (next_secret(s), body.len());
+                let (s2, q) = (next_secret(&s1), n / 4);
+                vec![
+                    seal(s, 0, &body[..q], 23, 0),
+                    seal(s, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s1, 0, &body[q..2 * q], 23, 0),
+                    seal(&s1, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s2, 0, &body[2 * q..3 * q], 23, 0),
+                    seal(&s2, 1, &[24, 0, 0, 1, 0], 22, 0),
+                    seal(&s2, 2, &body[3 * q..], 23, 0),
+                    seal(&s2, 3, &[1, 0], 21, 0),
+                ]
             },
             rq::NO_ANSWER,
             // `open::fault::STALE_KEY`: the server's, not the prover's.

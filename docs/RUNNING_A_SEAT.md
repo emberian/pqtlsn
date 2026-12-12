@@ -59,7 +59,9 @@ min_fee = 300000000                           # DREGG base units: the least seat
 min_fee_checked = 430000000                   # under the response check, the greater of this and min_fee
 min_fee_per_kb = 50000000                     # added for each started kilobyte of the request's template
 # min_fee_per_request, min_fee_per_response_record, min_fee_per_response_kb: added for each request of a list after
-# the first, each record (checked) and started KiB its response limits allow beyond 3 records and 5 KiB
+# the first, each record (checked) and started KiB its response limits allow beyond 3 records and 22 KiB (5 KiB and
+# the record that crosses them); min_fee_per_opened_record, min_fee_per_query_kb: each record opened, each further
+# query's KiB (0 for a stock seat: the Opens after its release are the prover's)
 
 [devnet.seats.mine.serve]
 listen = "0.0.0.0:47910"
@@ -118,11 +120,12 @@ The seat refuses, at the prover's hello and before any work, every request that 
 - a seat fee of at least `min_fee` (DREGG base units), under the response check at least the greater of it and
   `min_fee_checked`, plus `min_fee_per_kb` for each started kilobyte of the template
   (`fee ≥ floor + min_fee_per_kb × ceil(TEMPLATE_LEN / 1024)`), plus the list's and the response limits' terms
-  (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`; a client declares the limits its
-  probe of the server saw, or 3 records and 5 KiB a request, which the session floor covers). Left out, they are the stock floors, 67, 78 and
-  4.2 DREGG: the owner's, set above what a session, a checked session and a kilobyte of request cost a seat by the
-  cost model of DESIGN.md §10, "Fees" (28, 39 and 4.1 at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a
-  $500,000 cap, a 50% margin),
+  (`min_fee_per_request`, `min_fee_per_response_record`, `min_fee_per_response_kb`, `min_fee_per_opened_record`,
+  `min_fee_per_query_kb`; a client declares the limits its probe of the server saw, or 3 records and 5 KiB a request,
+  which the session floor covers with the record that crosses them). Left out, they are the stock floors, 67, 91 and
+  4.2 DREGG: the owner's, set above what a session, a checked session (with the two server `KeyUpdate`s the check
+  follows at most) and a kilobyte of request cost a seat by the cost model of DESIGN.md §10, "Fees" (30, 54 and 4.1
+  at a `c4-standard-2`, $0.12 a GB of egress, SOL at $150, a $500,000 cap, a 50% margin),
   and what a client offers a seat it knows no floors of; 0 in all three serves any fee. The fee is the requester's
   offer, fixed in the request; set the minimums to what a session costs you (CPU, memory, the release's transaction
   fee, a leaf of your key) plus what you want for it;

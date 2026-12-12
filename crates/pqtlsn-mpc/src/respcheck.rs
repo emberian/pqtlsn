@@ -23,7 +23,12 @@
 //! kept `SATS_n` (`key_update_sha256`, theorem `PqTlsn.Circuit.KeyUpdate.keyUpdate_eval`) and its
 //! key and IV from it ([`server_keys_stage`]), all kept wires, and the next segment starts at
 //! sequence number 0. An opening application moves by the same rule on the same facts, so the
-//! check and the chain read every record under the same key at the same number.
+//! check and the chain read every record under the same key at the same number. The rule follows
+//! at most [`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`] updates a response: each costs the
+//! two key stages (200,507 AND gates) and a segment more, which the fee prices that many times and
+//! the seat books (`crate::daemon::session_memory`); past them a lone `KeyUpdate` passes as a
+//! handshake record and nothing is derived, so the records a TLS server seals under its next key
+//! fail and the honest prover commits none of them.
 //!
 //! Per record, with `p = 2^130 - 5` and `k` Poly1305 blocks:
 //! 1. **Key block** ([`key_blocks_stage`], every record's in one stage): ChaCha20 block 0 gives the
@@ -744,10 +749,13 @@ fn verdict_stage(oz: &[Handle], kept: &[Vec<Handle>], mu: &[Fe1305], (coins, mu_
 /// What the check costs a session whose response has inner plaintexts of `inner` bytes, record
 /// by record (a checked session's preprocessing is made for
 /// [`pqtlsn_wire::records::EXPECTED_RESPONSE`] per request; a response with more or longer records
-/// makes the rest of its material on demand): every stage it evaluates, the server-key stage and
-/// each segment's ([`segments`]), built on placeholder handles and challenges (the gate count moves
-/// slightly with the challenges' constant bits), and the number of `F_p` products of its ladders
-/// and commitments (each takes 130 authenticated bits of OT).
+/// makes the rest of its material on demand, and so does a server `KeyUpdate` the check follows:
+/// no server measured sends one, so no session's preprocessing is made for the
+/// [`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`] it may follow, which the fee prices and the
+/// seat books instead): every stage it evaluates, the server-key stage and each segment's
+/// ([`segments`]), built on placeholder handles and challenges (the gate count moves slightly with
+/// the challenges' constant bits), and the number of `F_p` products of its ladders and commitments
+/// (each takes 130 authenticated bits of OT).
 #[must_use]
 pub fn sizing(inner: &[usize]) -> (Vec<Stage>, usize) {
     let mut prg = pqtlsn_crypto::rng::Prg::new(&[0x5a; 32], 0);

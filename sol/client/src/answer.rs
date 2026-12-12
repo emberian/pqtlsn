@@ -448,12 +448,24 @@ pub fn default_fees(seats: &[Floors], pool: bool, asked: Asked) -> (Floor, Optio
     (seat, pool.then(|| Floors::PROVER.floor(asked)))
 }
 
-/// A floor as its profile keys make it: `82.2 DREGG (min_fee_checked 78 + 1 started KiB of
-/// template × min_fee_per_kb 4.2)`.
+/// A floor as its profile keys make it, each term that adds something: `95.2 DREGG
+/// (min_fee_checked 91 + 1 started KiB of template × min_fee_per_kb 4.2)`.
 #[must_use]
 pub fn floor_line(f: &Floor) -> String {
     let session = if f.by_checked { "min_fee_checked" } else { "min_fee" };
-    let sized = if f.kib == 0 { String::new() } else { format!(" + {} started KiB of template × min_fee_per_kb {}", f.kib, dregg(f.per_kb)) };
+    let terms = [
+        (f.kib, "started KiB of template", "min_fee_per_kb", f.per_kb),
+        (f.extra_requests, "more requests", "min_fee_per_request", f.per_request),
+        (f.extra_records, "more response records", "min_fee_per_response_record", f.per_response_record),
+        (f.extra_kib, "more KiB of response", "min_fee_per_response_kb", f.per_response_kb),
+        (f.extra_opened_records, "more records opened", "min_fee_per_opened_record", f.per_opened_record),
+        (f.query_kib, "KiB read by more queries", "min_fee_per_query_kb", f.per_query_kb),
+    ];
+    let sized: String = terms
+        .iter()
+        .filter(|(n, .., rate)| *n != 0 && *rate != 0)
+        .map(|(n, what, key, rate)| format!(" + {n} {what} × {key} {}", dregg(*rate)))
+        .collect();
     format!("{} DREGG ({session} {}{sized})", dregg(f.total), dregg(f.session))
 }
 

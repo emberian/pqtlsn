@@ -54,9 +54,11 @@
 //!   read under that key: a server the requester runs could seal the records after its `KeyUpdate`
 //!   under the old key (the check, not moving, passes them, an honest prover commits) and fail them
 //!   under the new one, and neither AEAD binds a ciphertext to one key. A `KeyUpdate` that is not
-//!   alone in its record (after a ticket, or split across records) moves neither side; a record
+//!   alone in its record (after a ticket, or split across records), or a lone one past the
+//!   [`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`] the rule follows, moves neither side; a record
 //!   after it whose tag holds under the unchanged key the server sealed against TLS, and it is
-//!   nobody's answer ([`fault::STALE_KEY`], NO_ANSWER).
+//!   nobody's answer ([`fault::STALE_KEY`], NO_ANSWER); one whose tag fails there failed in the
+//!   check too, so a prover that committed it is FAULTED for it.
 
 use pqtlsn_sbf_crypto::aead::{Record, RecordKey};
 use pqtlsn_sbf_crypto::hkdf::{self, Sha256};
@@ -144,8 +146,8 @@ pub mod fault {
     pub const SPLIT_HANDSHAKE: u32 = 6;
     pub const TRUNCATED: u32 = 7;
     /// Under the response check: a record after a server `KeyUpdate` the commit rule does not
-    /// follow (one not alone in its record: after a ticket, or split across records) whose tag
-    /// holds under the key before it. RFC 8446 section 7.2 puts every record after the update
+    /// follow (one not alone in its record: after a ticket, or split across records; or a lone one
+    /// past `pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`) whose tag holds under the key before it. RFC 8446 section 7.2 puts every record after the update
     /// under the next key, so a TLS client would not have read this one; the server sealed it.
     pub const STALE_KEY: u32 = 8;
 }

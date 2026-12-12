@@ -78,14 +78,9 @@ pub(crate) fn records(rng: &mut Rng, sats: &[u8; 32], suite: Suite) -> Vec<Vec<u
     let mut out = Vec::new();
     let resp = http("{\"data\":{\"price\":42}}");
     let mut resp_at = 0;
-    // One case in eight is a server that updates its keys often (each record a lone KeyUpdate
-    // with a chance of two in five), so that streams past the rule's cap
-    // (`check::MAX_FOLLOWED_KEY_UPDATES`) come up.
-    let updating = rng.below(8) == 0;
-    for _ in 0..1 + rng.below(if updating { 12 } else { 8 }) {
+    for _ in 0..1 + rng.below(8) {
         let padding = if rng.below(4) == 0 { rng.below(64) as usize } else { 0 };
-        let pick = if updating && rng.below(5) < 2 { 3 } else { rng.below(10) };
-        let rec = match pick {
+        let rec = match rng.below(10) {
             0 | 1 => {
                 // The next piece of the HTTP response.
                 let take = (1 + rng.below(40) as usize).min(resp.len() - resp_at).max(1);
@@ -149,6 +144,44 @@ pub(crate) fn records(rng: &mut Rng, sats: &[u8; 32], suite: Suite) -> Vec<Vec<u
                 r.extend(rng.vec(len));
                 r
             }
+        };
+        seq += 1;
+        out.push(rec);
+    }
+    out
+}
+
+/// Records of a server that updates its keys often, so that streams past the rule's cap
+/// (`check::MAX_FOLLOWED_KEY_UPDATES`) come up: 2 to 13 records, each a lone `KeyUpdate` (any
+/// `request_update`, the valid two most often) with a chance of two in five, after which the server
+/// moves to its next secret three times in four (TLS) or stays; otherwise a piece of the answer, a
+/// ticket, a `close_notify` or a record under another key. ChaCha20-Poly1305, as the check reads.
+fn updating_records(rng: &mut Rng, sats: &[u8; 32]) -> Vec<Vec<u8>> {
+    let resp = http("{\"data\":{\"price\":42}}");
+    let (mut secret, mut seq, mut at) = (sats.to_vec(), 0u64, 0usize);
+    let mut out = Vec::new();
+    for _ in 0..2 + rng.below(12) {
+        let rec = match rng.below(10) {
+            0..=3 => {
+                let r = canned::seal(&secret, seq, &[24, 0, 0, 1, [0, 1, 0, 1, 2][rng.below(5) as usize]], 22, 0);
+                if rng.below(4) != 0 {
+                    secret = pqtlsn_crypto::kdf::hkdf_expand_label(HashAlg::Sha256, &secret, "traffic upd", &[], 32);
+                    seq = 0;
+                } else {
+                    seq += 1;
+                }
+                out.push(r);
+                continue;
+            }
+            4..=7 => {
+                let take = (1 + rng.below(30) as usize).min(resp.len() - at.min(resp.len())).max(1);
+                let piece = if at < resp.len() { resp[at..at + take].to_vec() } else { b"x".to_vec() };
+                at = (at + take).min(resp.len());
+                canned::seal(&secret, seq, &piece, 23, 0)
+            }
+            8 => canned::seal(&secret, seq, &canned::ticket(rng.next() as u8), 22, 0),
+            _ if rng.below(2) == 0 => canned::seal(&secret, seq, &[1, 0], 21, 0),
+            _ => canned::seal(&rng.vec(32), seq, b"elsewhere", 23, 0),
         };
         seq += 1;
         out.push(rec);
@@ -321,8 +354,9 @@ fn the_chain_judges_committed_records_as_the_check_read_them() {
     let (mut honest, mut faults, mut followed, mut updated, mut capped) = (0, 0, 0, 0, 0);
     for case in 0..600 {
         let sats: [u8; 32] = core::array::from_fn(|_| rng.next() as u8);
-        // The check reads ChaCha20-Poly1305 records only (`table::Rule::CheckProfile`).
-        let recs = records(&mut rng, &sats, Suite::ChaCha20Poly1305Sha256);
+        // The check reads ChaCha20-Poly1305 records only (`table::Rule::CheckProfile`). Every
+        // eighth case a server that updates its keys often.
+        let recs = if case % 8 == 7 { updating_records(&mut rng, &sats) } else { records(&mut rng, &sats, Suite::ChaCha20Poly1305Sha256) };
         let check = if case % 2 == 0 { CHECK_TAGS } else { CHECK_TAGS | CHECK_CLOSE };
         let (view, check_secret) = check_view(&recs, &sats);
         // Streams with a lone KeyUpdate the rule admits past its cap, which it does not follow.
@@ -471,6 +505,7 @@ fn a_server_sealing_past_its_key_update_under_the_old_key_faults_nobody_honest()
 ///   the check passes them, the honest prover commits, and the chain, which did not follow the
 ///   third update either, takes no answer from records a TLS client would have read under the next
 ///   key: `STALE_KEY`, NO_ANSWER, nobody FAULTED. An honest prover is never faulted by the cap.
+///
 /// The control: two updates, as TLS specifies, followed and answered.
 #[test]
 fn a_third_server_key_update_is_not_followed_and_faults_only_a_knowing_commitment() {

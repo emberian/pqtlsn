@@ -525,14 +525,17 @@ record that fails. The prover commits only what its commit rule admits: handshak
 through the first `close_notify`, none padded, none failing its tag, and under `CHECK_CLOSE` ending in that
 `close_notify`. `Open` applies the same rule under the released secret (`pqtlsn_wire::check::step`, one function on
 both sides), so a committed record the rule refuses was committed knowingly: FAULTED, recorded against the submitter.
-A failed or aborted check leads to no commitment, never to FAULTED. The chain does not follow a server's `KeyUpdate`
-under the check: it opens every committed record under the first application secret at the sequence number of its
-position, as the check read it, so FAULTED is the commit rule's verdict on what the prover was shown. A record after
-a real `KeyUpdate` fails its tag there as it failed in the check, so an honest prover does not commit it (the request
-expires: a checked request cannot be served by a server that updates its keys mid-response), and a prover that
-commits it anyway is FAULTED. Judging it under the next secret would let a server the requester runs seal those
-records under the old key, which the check passes, and fail them under the new one, since ChaCha20-Poly1305 does not
-bind a ciphertext to one key (`sol/program/src/open.rs`, `sol/client/tests/open_concludes.rs`).
+A failed or aborted check leads to no commitment, never to FAULTED. A server `KeyUpdate` alone in its record is
+followed on both sides by that rule (`check::updates`): the check opens one bit for a 27-byte record, derives the next
+secret and its keys in the computation, and reads on from sequence number 0, and `Open` moves at the same record, so
+FAULTED is the commit rule's verdict on what the prover was shown. The rule follows at most two updates a response
+(`check::MAX_FOLLOWED_KEY_UPDATES`; no server measured sends one, and each costs a checked session about 38 MB, which
+the checked floor prices twice, §10). Past them, and for an update sharing its record, neither side moves: the records
+a TLS server seals under its next key fail in the check, so an honest prover does not commit them, and a prover that
+commits anyway is FAULTED; records a server keeps sealing under the old key are its `STALE_KEY`, NO_ANSWER, nobody's
+fault. Moving by anything but the shared rule would let a server the requester runs seal records under the old key,
+which the check passes, and fail them under the new one, since neither AEAD binds a ciphertext to one key
+(`sol/program/src/open.rs`, `sol/client/tests/open_concludes.rs`).
 
 **The check is the default for pool requests.** The client learns from the probe it runs before it creates a
 request (its requests sent in the clear as the session will send them, one a second on one connection) whether the
@@ -924,8 +927,9 @@ Each reads answers of the base program and adds its own rule.
   and the request reopens or expires as for silence (§2, §5).
 
 **Measured:** the buffer is a 32-byte head naming the request, the seat's 1,028-byte endorsement, then the records with
-their headers and tags. Opening costs about 93 CU a byte and 23k a record; a response cut into one-byte records opens
-in 6 transactions. Settlement is 9.6k CU. The `Open` that concludes a request and every `Settle` each log one
+their headers and tags. Opening costs about 93 CU a byte (116 under AES-128-GCM, 207 and 231 with eight queries) and
+8.2k a record (3.7k under AES-128-GCM; `a_record_s_open_cost_is_measured`), budgeted as 256 bytes a record
+(`ix::RECORD_COST`); a response cut into one-byte records opens in 6 transactions. Settlement is 9.6k CU. The `Open` that concludes a request and every `Settle` each log one
 `pqtlsn/request` event (state, result code, request, seat, submitter, slot, first value; `docs/LAYOUTS.md`): 640 CU
 for a 115-byte event (a 2-byte value), of which the `sol_log_data` charge is 429 (100, plus 100 a field, plus a
 CU a byte); a 128-byte value adds 126 bytes to log and to copy (LiteSVM, the same build with and without the
@@ -933,17 +937,21 @@ events, `a_conclusion_and_a_settlement_each_log_the_requests_outcome`); 2,032 by
 costs, are in [`sol/DEPLOY.md`](../sol/DEPLOY.md).
 
 **Fees.** A seat and a prover each take at least a session floor (the greater one under the response check) plus a
-floor for each started KiB of a pool request's template, for each request of a batch after the first, and for what
-the request's response limits allow beyond the expected response (three records, 5 KiB): a record under the check,
-a KiB in any case (`pqtlsn_sol_wire::fees`: the seat's hello, the prover daemon, and the fees a client and the
-escrow page offer by default all use that one rule). A floor is paid only for a release, so it prices honest work
+floor for each started KiB of a pool request's template, for each request of a batch after the first, for what the
+request's response limits allow beyond what a single request of the default limits can commit (three records, and
+5 KiB with the record that crosses them: 22 KiB): a record under the check, a record opened, a KiB of what a prover
+can commit (the byte limit and the crossing record, the bytes the seat books), and for each query after the first a
+KiB of what an `Open` budgets (those bytes and 256 a record) (`pqtlsn_sol_wire::fees`: the seat's hello, the prover
+daemon, and the fees a client and the escrow page offer by default all use that one rule). The record and query terms
+are the prover's: the seat sends one transaction, its release with the first `Open`, whatever the request asks. A floor is paid only for a release, so it prices honest work
 across requests; a failed session is paid by nobody, whoever caused it (an expired request returns every fee to its
 requester), and admission bounds those (§5).
 
 The stock floors, which a profile that names none gets, are the owner's: a session floor of 67 DREGG for a seat
 and 69 for a prover, and 4.2 a started KiB of template for both (2026-12-12). They sit above what a cost model
 gives (`pqtlsn_sol_wire::fees::cost`, below), which is their justification; the checked floors add the model's
-check surcharge to them (11 DREGG for each party: 78 and 80), and the batch and response terms are the model's.
+check surcharge to them (24 DREGG for each party, the check and the two server `KeyUpdate`s it may follow: 91 and
+93), and the batch, response, record and query terms are the model's.
 `Floors::SEAT` and `Floors::PROVER` are made by `cost::stock`, which refuses at compile time a choice below the
 modeled cost. The model: each party's cost of a term in USD (the traffic it sends at an egress price, the share of its machine the session
 occupies while it runs, and for a session term its Solana transactions and rent), plus a margin, in DREGG at an
@@ -959,25 +967,29 @@ or read:
 | egress | $0.12 a GB, half the session's traffic sent | the same | **assumptions**: GCP premium-tier list price; the two parties send about the same; ingress is free |
 | machine | `c4-standard-2` TDX, $0.0969 an hour, 3 sessions at once | `e2-medium`, $0.03351 an hour, 1 session | GCP on demand, us-central1 ([RUNNING_AN_ATTESTED_SEAT](RUNNING_AN_ATTESTED_SEAT.md)); the prover's machine is an **assumption** (any with 2 GB) |
 | time | 10 s a baseline session, in proportion to traffic | the same | devnet readings 6.5 to 9.4 s (5.3 to 5.5 s in one process) |
-| Solana, per request | 1 transaction (release and first `Open`), 200,000 CU; a key record's rent over its 1,024 endorsements: 7,341 lamports | 3 transactions (upload with `Commit`, `Settle`, `CloseBuffer`), 200,000 CU; a small response buffer's 4,441,875 lamports held an hour at 7% a year (**assumption**): 17,035 lamports | 5,000 lamports a signature, 10,000 micro-lamports a CU asked (the seat's least, §3) |
+| Solana, per request | 1 transaction (release and first `Open`), 200,000 CU; a key record's rent over its 1,024 endorsements: 7,341 lamports | 3 transactions (upload with `Commit`, `Settle`, `CloseBuffer`), 200,000 CU; a small response buffer's 4,441,875 lamports held an hour at 7% a year (**assumption**): 17,035 lamports; and the `Open`s after the seat's first | 5,000 lamports a signature, 10,000 micro-lamports a CU asked (the seat's least, §3) |
+| opening | none past its release | AES-128-GCM (the costlier a byte) 116.2 CU a byte with one query, 230.9 with eight, linear between; ChaCha20-Poly1305 (the costlier a record) 8,443 CU a record at eight queries; `Open`s of 11,264 bytes (one query) to 5,440 (eight) a signature | LiteSVM, `attribution.rs` (`aes128_gcm_opens_within_the_cap_and_is_measured`, `a_record_s_open_cost_is_measured`) |
 | margin | 50% | 50% | **assumption** |
-| ***Per-session cost, USD*** | | | |
-| egress (66 MB sent) | 0.00792 | 0.00792 | |
-| machine | 0.00009 | 0.00009 | |
-| Solana | 0.00110 | 0.00256 | |
-| total | 0.00911 | 0.01057 | |
+| ***Per-session cost, USD*** (the baseline and the 17 KiB of allowance past the expected response) | | | |
+| egress (71 MB sent) | 0.00855 | 0.00855 | |
+| machine | 0.00010 | 0.00010 | |
+| Solana | 0.00110 | 0.01009 | the prover's upload and opening of the 17 KiB too |
+| total | 0.00975 | 0.01874 | |
 | ***Modeled floors, DREGG*** (cost × 1.5, rounded up to two significant figures) | | | |
-| session (132 MB, study §2.1) | 28 | 32 | |
-| under the check (191 MB, study §2.1) | 39 | 43 | |
+| session (132 MB, study §2.1, and 17 KiB past the expected response at the KiB rate) | 30 | 57 | |
+| under the check (191 MB, study §2.1; the same 17 KiB; two followed server `KeyUpdate`s, 38.3 MB each, measured) | 54 | 81 | |
 | a started KiB of template (22 MB: 5.7 MB online and 16 MB offline a kB, LR §3) | 4.1 | 4.1 | |
 | a further request of a batch (21.3 MB, measured) | 3.9 | 3.9 | |
 | a further response record under the check (12.6 MB, measured) | 2.3 | 2.3 | |
-| a further KiB of response (0.62 MB, measured; for a prover also its upload and opening, 2,898 lamports) | 0.12 | 1.5 | |
+| a further KiB a prover can commit (0.62 MB, measured; for a prover also its upload and opening with one query, 2,955 lamports) | 0.12 | 1.5 | |
+| a further record opened (for a prover 320 lamports: its units at eight queries and 256 bytes of an `Open`) | 0 | 0.15 | |
+| a further query, a KiB an `Open` budgets (for a prover 238 lamports: its units and signatures, eight queries less one, over seven) | 0 | 0.11 | |
 | ***Stock floors, DREGG*** (the owner's session and template floors; the rest as modeled) | | | |
-| session | **67** | **69** | the owner's choice, above 28 and 32 |
-| under the check | 78 | 80 | the session floor plus the model's 11 |
+| session | **67** | **69** | the owner's choice, above 30 and 57 |
+| under the check | 91 | 93 | the session floor plus the model's 24 |
 | a started KiB of template | **4.2** | **4.2** | the owner's choice, above 4.1 |
-| a further request, response record, KiB of response | 3.9, 2.3, 0.12 | 3.9, 2.3, 1.5 | as modeled |
+| a further request, response record, KiB | 3.9, 2.3, 0.12 | 3.9, 2.3, 1.5 | as modeled |
+| a further record opened, query KiB | 0, 0 | 0.15, 0.11 | as modeled |
 
 The session's traffic is the baseline: two parties, the authenticated engine, a plain GET and a three-record
 response, with base OT and preprocessing (`RESPONSE_CHECK_STUDY_2026-12-11.md` §2.1). Egress is most of every
@@ -985,7 +997,10 @@ term, so the floors move almost in proportion to the egress price and inversely 
 session terms only. The engine has no term: only pool templates are priced per KiB, and a pool request allows only
 the authenticated engine. A machine's idle hours are not in a floor: an operator whose machine waits for work most of
 the day prices that in its own floors. The builders' share stays 5% on top (§4). The default `max_bond` is the bond
-of a stock seat's floor for the longest checked template with the expected response, 364.14 DREGG.
+of a stock seat's floor for the longest checked template with the default limits, 377.79 DREGG. At the stock floors a
+single request of the default limits and one query pays 67 / 69 DREGG (91 / 93 checked); the largest request (32
+requests, 256 records, `MAX_BUFFER`, eight queries, the longest template, checked) 1,069.80 to a seat and 1,304.97 to a
+prover.
 
 ## 11. Attacks, and what stops each
 

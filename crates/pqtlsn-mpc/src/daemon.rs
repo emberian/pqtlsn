@@ -62,7 +62,10 @@ pub const DEFAULT_PER_SOURCE: usize = 8;
 /// 17, 33, 64, 129 and 256 response records: authenticated 1,071, 1,233, 1,217, 1,224, 1,268 and
 /// 1,290 MiB (resident; the last of 60 kB answers); asymmetric 454, 630, 766, 1,117, 1,868 and
 /// 3,471 MiB (heap from 129). Read in one run the authenticated engine had held every record's
-/// material at once: 1,649, 3,158 and 6,148 MiB for 32, 64 and 128 records.
+/// material at once: 1,649, 3,158 and 6,148 MiB for 32, 64 and 128 records. Two server `KeyUpdate`s
+/// the check follows (bb2, the same day, `PQTLSN_SHAPE=updated2` against `cut5`, the same seven
+/// records with none, two runs each): authenticated 1,088.7 and 1,089.2 MiB against 1,087.4 and
+/// 1,088.5; asymmetric 607.9 and 608.2 against 458.7 and 458.2 (heap 551 against 420).
 struct Peak {
     /// One request, no response check.
     base: usize,
@@ -88,6 +91,12 @@ struct Peak {
     /// Each byte of request record (`max_request_len`, per request): from 96 to 16,383 bytes,
     /// 1,315 MiB authenticated and 1,340 MiB asymmetric.
     per_byte: usize,
+    /// Each server `KeyUpdate` the check follows, of the
+    /// [`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`] it follows at most: the next secret's and its
+    /// keys' stages and the segment they start. The asymmetric engine keeps their material to the
+    /// end (149.6 MiB for two); the authenticated one spends it before the next is made (about 1
+    /// MiB for two, within a run's spread).
+    per_key_update: usize,
 }
 
 const MIB: usize = 1 << 20;
@@ -106,6 +115,7 @@ const fn peak(engine: Engine) -> Peak {
             held: usize::MAX,
             per_kept: 0,
             per_byte: 84 << 10,
+            per_key_update: 75 * MIB,
         },
         // 1,097 = 832 + 3 x 89 unchecked; 1,678 = 1,084 + 3 x (89 + 109) checked. Each record made
         // on demand within a segment: from 4 to 17 records, 12.4 MiB a record.
@@ -118,6 +128,7 @@ const fn peak(engine: Engine) -> Peak {
             held: crate::respcheck::SEGMENT_RECORDS,
             per_kept: 512 << 10,
             per_byte: 83 << 10,
+            per_key_update: MIB,
         },
     }
 }
@@ -138,7 +149,8 @@ const MIN_RELAYED_RECORD: usize = 4 + 5 + 17;
 /// response limit lets it read past the expected response ([`Config::max_response_records`] and
 /// one more, at most what [`Config::max_response_len`] carries), as many as its engine holds at
 /// once (the authenticated engine one segment's, [`crate::respcheck::SEGMENT_RECORDS`], and what
-/// the check keeps of each record past them); with
+/// the check keeps of each record past them), and the server `KeyUpdate`s the check follows at most
+/// ([`pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES`]); with
 /// [`MARGIN_PCT`]; times the peers its authenticated bits are MAC'd to; plus what a peer can make
 /// each link hold ([`crate::net::LINK_HOLD`]) and the relayed response held twice (the frame as
 /// received and its records unframed). A prepared session's hello names no check, so it is booked
@@ -159,6 +171,7 @@ pub fn session_memory(cfg: &Config) -> usize {
         let past = records.saturating_sub(expected);
         let held = past.min(p.held);
         session = session.saturating_add(p.per_record.saturating_mul(held)).saturating_add(p.per_kept.saturating_mul(past - held));
+        session = session.saturating_add(p.per_key_update * pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES as usize);
     }
     let session = session.saturating_mul(100 + MARGIN_PCT) / 100;
     // A seat's state grows with the number of peers its authenticated bits are MAC'd to: every
@@ -946,27 +959,31 @@ mod tests {
     #[test]
     fn bookings_are_the_measured_peaks_with_their_margin() {
         use crate::session::ResponseCheck;
-        const MEASURED: [(Engine, bool, u8, u32, usize, usize, usize); 20] = [
-            (Engine::Authenticated, false, 1, 4, 96, 832, 10),
-            (Engine::Authenticated, true, 1, 4, 96, 1084, 10),
-            (Engine::Authenticated, false, 4, 13, 96, 1097, 10),
-            (Engine::Authenticated, true, 4, 13, 96, 1677, 10),
-            (Engine::Authenticated, true, 1, 17, 96, 1233, 10),
-            (Engine::Authenticated, true, 1, 33, 96, 1217, 10),
-            (Engine::Authenticated, true, 1, 64, 96, 1224, 10),
-            (Engine::Authenticated, true, 1, 129, 96, 1268, 10),
-            (Engine::Authenticated, true, 1, 256, 96, 1290, 10),
-            (Engine::Asymmetric, false, 1, 4, 96, 359, 10),
-            (Engine::Asymmetric, true, 1, 4, 96, 454, 10),
-            (Engine::Asymmetric, true, 4, 13, 96, 598, 10),
-            (Engine::Asymmetric, true, 1, 17, 96, 630, 10),
-            (Engine::Asymmetric, true, 1, 33, 96, 766, 20),
-            (Engine::Asymmetric, true, 1, 64, 96, 1117, 20),
-            (Engine::Asymmetric, true, 1, 129, 96, 1868, 20),
-            (Engine::Asymmetric, true, 1, 256, 96, 3471, 20),
-            (Engine::Authenticated, true, 1, 4, 4096, 1369, 10),
-            (Engine::Authenticated, true, 1, 4, 16383, 2399, 10),
-            (Engine::Asymmetric, true, 1, 4, 16383, 1751, 10),
+        // (engine, checked, requests, records, request length, peak MiB, tolerance %, KeyUpdates
+        // followed): a session measured with fewer updates than the cap is booked the rest on top.
+        const MEASURED: [(Engine, bool, u8, u32, usize, usize, usize, usize); 22] = [
+            (Engine::Authenticated, false, 1, 4, 96, 832, 10, 0),
+            (Engine::Authenticated, true, 1, 4, 96, 1084, 10, 0),
+            (Engine::Authenticated, false, 4, 13, 96, 1097, 10, 0),
+            (Engine::Authenticated, true, 4, 13, 96, 1677, 10, 0),
+            (Engine::Authenticated, true, 1, 17, 96, 1233, 10, 0),
+            (Engine::Authenticated, true, 1, 33, 96, 1217, 10, 0),
+            (Engine::Authenticated, true, 1, 64, 96, 1224, 10, 0),
+            (Engine::Authenticated, true, 1, 129, 96, 1268, 10, 0),
+            (Engine::Authenticated, true, 1, 256, 96, 1290, 10, 0),
+            (Engine::Asymmetric, false, 1, 4, 96, 359, 10, 0),
+            (Engine::Asymmetric, true, 1, 4, 96, 454, 10, 0),
+            (Engine::Asymmetric, true, 4, 13, 96, 598, 10, 0),
+            (Engine::Asymmetric, true, 1, 17, 96, 630, 10, 0),
+            (Engine::Asymmetric, true, 1, 33, 96, 766, 20, 0),
+            (Engine::Asymmetric, true, 1, 64, 96, 1117, 20, 0),
+            (Engine::Asymmetric, true, 1, 129, 96, 1868, 20, 0),
+            (Engine::Asymmetric, true, 1, 256, 96, 3471, 20, 0),
+            (Engine::Authenticated, true, 1, 4, 4096, 1369, 10, 0),
+            (Engine::Authenticated, true, 1, 4, 16383, 2399, 10, 0),
+            (Engine::Asymmetric, true, 1, 4, 16383, 1751, 10, 0),
+            (Engine::Authenticated, true, 1, 7, 96, 1089, 10, 2),
+            (Engine::Asymmetric, true, 1, 7, 96, 608, 10, 2),
         ];
         let shape = |engine, check: bool, requests: u8, records: u32, len: usize| {
             let mut cfg = Config::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, Mode::TwoParty);
@@ -975,9 +992,11 @@ mod tests {
             (cfg.max_response_records, cfg.max_response_len) = (records - 1, 64 << 10);
             cfg
         };
-        for (engine, check, requests, records, len, peak_mib, above_pct) in MEASURED {
+        for (engine, check, requests, records, len, peak_mib, above_pct, updates) in MEASURED {
             let cfg = shape(engine, check, requests, records, len);
-            let session = session_memory(&cfg) - crate::net::LINK_HOLD - 2 * cfg.max_response_len;
+            let unmeasured =
+                if check { (pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES as usize - updates) * peak(engine).per_key_update * 110 / 100 } else { 0 };
+            let session = session_memory(&cfg) - crate::net::LINK_HOLD - 2 * cfg.max_response_len - unmeasured;
             let least = peak_mib * MIB * 110 / 100;
             let most = least + least * above_pct / 100;
             assert!(
@@ -1003,6 +1022,22 @@ mod tests {
         assert!((at(segment + 1) - at(segment)).abs_diff((512 << 10) * 110 / 100) <= 1, "past it, what is kept of a record");
         assert!(at(256) < 1_700 * MIB, "the largest record limit: {} MiB", at(256) / MIB);
         assert!(session_memory(&open) > 64 << 30, "no record limit at all: more than any seat holds");
+    }
+
+    /// Review W4 F2: the relay ceiling a seat books ([`crate::session::response_ceiling`]) is the
+    /// bytes the fee is priced on ([`pqtlsn_wire::records::committed_ceiling`]: the byte limit and
+    /// the record that crosses it) and each record's four-byte relay framing, saturating: one
+    /// function under both, so the fee and the booking cannot price different responses.
+    #[test]
+    fn the_booked_ceiling_is_the_fee_s_byte_basis_and_its_framing() {
+        use pqtlsn_wire::records::{committed_ceiling, MAX_PAYLOAD};
+        for (records, bytes) in [(3u32, 1u32), (3, 5 * 1024), (256, 66_580), (70, 66_000)] {
+            let basis = usize::try_from(committed_ceiling(bytes)).unwrap();
+            assert_eq!(basis, bytes as usize + 5 + MAX_PAYLOAD);
+            assert_eq!(crate::session::response_ceiling(records, bytes), basis + 4 * (records as usize + 1));
+        }
+        assert_eq!(committed_ceiling(1), 16_646, "the review's case: one byte declared, one whole record committed");
+        assert_eq!(crate::session::response_ceiling(u32::MAX, u32::MAX), u32::MAX as usize + 5 + MAX_PAYLOAD + 4 * (u32::MAX as usize + 1));
     }
 
     /// A session no idle notary of this budget admits is refused for good and told why: for its
