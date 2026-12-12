@@ -778,7 +778,7 @@ async function carryOn(payment, b, p) {
     }
     // A committed request its seat did not release by the release end (its COMMIT_BY plus
     // RELEASE_WINDOW_SLOTS) is not an end: before its deadline anyone reopens it (the program
-    // returns the prover's bond and, under the authenticated engine, strikes the silent seat), and
+    // returns the prover's bond and, under the authenticated engine, strikes the seat that did not release), and
     // the daemon may answer it again. An uncommitted request past its deadline stays OPEN, and a
     // committed one past both its release end and its deadline stays COMMITTED, until a Settle
     // expires it (its fees back); so does an open one whose listed seats are all struck.

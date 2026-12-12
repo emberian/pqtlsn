@@ -226,8 +226,8 @@ then list, with both costs above.
 - **A reboot loses the journal, and with it every release the seat still owed.** Each endorsement's token lives
   only in the TD's memory. A session the seat endorsed before the reboot and had not released is never released:
   if its prover commits it (before the commit-by slot the seat signed), the seat is not paid for it, and after
-  its release end the request reopens for another attempt or expires; under the authenticated engine the silence is
-  logged against the old seat (`pqtlsn/silent`) and strikes it from that request (`DESIGN.md` §5). Before a restart you plan, stop admitting sessions and wait until the last
+  its release end the request reopens for another attempt or expires; under the authenticated engine the missing release is
+  logged against the old seat (`pqtlsn/unreleased`) and strikes it from that request (`DESIGN.md` §5). Before a restart you plan, stop admitting sessions and wait until the last
   endorsement's release end (its commit-by slot plus `RELEASE_WINDOW_SLOTS`, 1,632 slots) has passed. An unplanned restart (a host's, or the
   cloud's maintenance) does the same to whatever was in flight, and the log names the seat. An identity that
   crashes is not a reboot: its journal is still in the TD's memory, and its successor releases what it owed.
@@ -315,7 +315,7 @@ never accepts a wrong one.
 
 | The host (you, or your cloud) can | It cannot |
 |---|---|
-| stop, starve, delay or cut the seat; refuse it network; skew its clock by up to 120 s; restart it, which loses the releases it still owed and has each one a prover commits logged against the seat as silent | read or change the seat's keys or memory (TDX), short of the physical attacks below |
+| stop, starve, delay or cut the seat; refuse it network; skew its clock by up to 120 s; restart it, which loses the releases it still owed and has each one a prover commits logged against the seat as unreleased | read or change the seat's keys or memory (TDX), short of the physical attacks below |
 | hand it an old disk or journal | do anything with it: there is nothing on disk, and a key never outlives the boot that made it |
 | intercept its RPC traffic | be believed without a certificate for the provider's name under the roots pinned in the image |
 | close the seat, collect its fees, change its endpoint hint (the owner key) | make the seat sign for anything else, or move its attestation to another key |

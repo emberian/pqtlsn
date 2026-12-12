@@ -207,7 +207,7 @@ the cost model a payout scheme has to beat.
 state is in program accounts with fixed layouts. Find them with `getProgramAccounts` filtered by
 the magic at offset 0 (`PQSLREQF` requests, `PQSLSEA2` seats), decode with the wire crate's offsets (or a port
 of [`LAYOUTS.md`](LAYOUTS.md)), and read the result with `account::answer`. Seat registration, rotation and expiry
-are logged as `pqtlsn/seat` events, expiries with silent seats as `pqtlsn/silent`. Per seat: its owner, its open
+are logged as `pqtlsn/seat` events, expiries unreleased by their serving seat as `pqtlsn/unreleased`. Per seat: its owner, its open
 requests, the leaf bitmap (which leaves of its key a `Commit` took), expiry. Per request: state, fees, the listed provers and their window, the
 outcome code, the value and its time. **Missing:** request state changes are not logged as events, so history means
 reading transactions; closed accounts vanish, so an explorer must index before `CloseRequest`; nothing maps a

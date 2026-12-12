@@ -196,7 +196,7 @@ Length: 1688 bytes.
 | FAULTED | 8 |
 | SEALED | 9 |
 
-`RESULT_CODE` of an EXPIRED request: uncommitted (also at once when every listed seat is struck) 1, seat silent (committed under the authenticated engine before the commit-by slot the seat signed, no release by the release end that slot sets, and the deadline come; logged `pqtlsn/silent`) 2, unreleased (the same under the asymmetric engine; nobody logged) 6. Before the deadline such a commitment reopens instead (`REOPEN`). Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6. Of an UNANSWERED request whose records crossed its response limit before its last response ended: 1024 (`OVER_LIMIT`). Of a NO_ANSWER request of several requests whose stream ended cleanly after fewer whole responses than requests: 265 (`INCOMPLETE`, which pays nobody). SEALED is a sealed request (`ANSWER` 1) concluded by its seat's release against `MASKED_COMMIT`: never opened, settled at once.
+`RESULT_CODE` of an EXPIRED request: uncommitted (also at once when every listed seat is struck) 1, unreleased by the seat (committed under the authenticated engine before the commit-by slot the seat signed, no release by the release end that slot sets, and the deadline come; logged `pqtlsn/unreleased`) 2, unreleased (the same under the asymmetric engine; nobody logged) 6. Before the deadline such a commitment reopens instead (`REOPEN`). Of a FAULTED request: `record << 8 | kind`, kind bad tag 1, padded 2, content type 3, alert 4, after close_notify 5, no close_notify 6. Of an UNANSWERED request whose records crossed its response limit before its last response ended: 1024 (`OVER_LIMIT`). Of a NO_ANSWER request of several requests whose stream ended cleanly after fewer whole responses than requests: 265 (`INCOMPLETE`, which pays nobody). SEALED is a sealed request (`ANSWER` 1) concluded by its seat's release against `MASKED_COMMIT`: never opened, settled at once.
 
 | `MODE` | value |
 |---|---:|
@@ -205,7 +205,7 @@ Length: 1688 bytes.
 
 ### Seat events
 
-`sol_log_data` with `["pqtlsn/seat", kind, seat (32), epoch (u32), pk_seed || pk_root (40), expiry (u64)]`; kind register 1, rotate 2, expire 3. A request committed under the authenticated engine and never released logs `["pqtlsn/silent", request (32), seat (32)]`, the serving seat: at `Reopen` (which strikes it) or at the `Settle` that expires it.
+`sol_log_data` with `["pqtlsn/seat", kind, seat (32), epoch (u32), pk_seed || pk_root (40), expiry (u64)]`; kind register 1, rotate 2, expire 3. A request committed under the authenticated engine and not released by its release end logs `["pqtlsn/unreleased", request (32), seat (32)]`, the serving seat: at `Reopen` (which strikes it) or at the `Settle` that expires it.
 
 ### Request event body
 

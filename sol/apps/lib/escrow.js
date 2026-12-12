@@ -358,7 +358,7 @@ export function nativeQuery(L, q) {
 /** The deadline a pool request is given, in slots after its creation: the client's default for
  *  one request of the default response limit (`pqtlsn_sol_client::answer::deadline_slots(1,
  *  request::default_limits(1).1)`), which holds three attempts (a session, the commit window of a
- *  response at that limit, the release window and finality each), so a seat that stays silent
+ *  response at that limit, the release window and finality each), so a seat that does not release
  *  costs an attempt and the request is reopened, not lost. */
 export const DEADLINE_SLOTS = 8361n;
 

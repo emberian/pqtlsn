@@ -5,7 +5,11 @@
 //! with the crafted cases among them (a `KeyUpdate` after a ticket in one record, split across
 //! records, past the rule's count, hidden as the tail of a ticket split across records; records
 //! sealed under the key either reading expects, the next one, or another), both read every record
-//! under the same key, stop at the same record, and open to the same application bytes.
+//! under the same key, stop at the same record, and open to the same application bytes; and both
+//! end alike: the rule's verdict on the whole stream (`pqtlsn_wire::check::verdict`, under
+//! `CHECK_CLOSE` no `close_notify` within the request's limit) refuses where `Open` concludes
+//! FAULTED, waived where the records cross the limit (`account::request::OVER`), and the receipt
+//! says `close_notify` exactly when `Open` closed on one.
 
 use pqtlsn_crypto::kdf::HashAlg;
 use pqtlsn_crypto::{sha2, tls13::CipherSuite};
@@ -14,7 +18,7 @@ use pqtlsn_sbf_crypto::hkdf;
 use pqtlsn_sol_client::canned::{self, Suite};
 use pqtlsn_sol_extract::{Extractor, Query, Seg, TYPE_NUMBER};
 use pqtlsn_sol_program::open::{fault, OpenState, Outcome, Progress, Readers};
-use pqtlsn_sol_wire::account::request::{CHECK_TAGS, SUITE_AES_128_GCM, SUITE_CHACHA20_POLY1305};
+use pqtlsn_sol_wire::account::request::{CHECK_CLOSE, CHECK_TAGS, SUITE_AES_128_GCM, SUITE_CHACHA20_POLY1305};
 use pqtlsn_tls::record::RecordKeys;
 use pqtlsn_wire::check as commit_rule;
 use pqtlsn_wire::records::tile;
@@ -55,17 +59,20 @@ fn next_secret(s: &[u8; 32]) -> [u8; 32] {
 /// What the chain's `Open` made of a stream: the key (secret, sequence number) it read each record
 /// under, and the first record from which nothing counts (its TLS layer faulted there, or under the
 /// check the commit rule refused it; the record count when the stream ends inside a handshake
-/// message), if any.
+/// message; the record the rule's verdict on the whole stream names, `NO_CLOSE`), if any.
 struct ChainRead {
     keys: Vec<([u8; 32], u64)>,
     stop: Option<usize>,
     /// The key the record after the last would be read under.
     next: ([u8; 32], u64),
+    outcome: Outcome,
+    /// The stream closed on the server's `close_notify` (no other alert).
+    close_notify: bool,
 }
 
 /// Run `Open` over `recs` one 64-byte chunk at a time, noting the key before each record begins
-/// and the state after each record ends.
-fn chain_read(recs: &[Vec<u8>], sats: &[u8; 32], suite: u8, check: u8) -> ChainRead {
+/// and the state after each record ends; `over` is the request's `OVER`.
+fn chain_read(recs: &[Vec<u8>], sats: &[u8; 32], suite: u8, check: u8, over: bool) -> ChainRead {
     let q = Query::json(b"application/json", &[Seg::Key(b"data")], TYPE_NUMBER, 1 << 20, false).unwrap();
     let buf: Vec<u8> = recs.concat();
     let n = tile(&buf).expect("records tile accepts");
@@ -78,7 +85,7 @@ fn chain_read(recs: &[Vec<u8>], sats: &[u8; 32], suite: u8, check: u8) -> ChainR
     let mut stop = None;
     let mut ended = 0;
     let outcome = loop {
-        let p = st.open(&HostSha, &mut x, &buf, n, 1, check, false, |_| {}).unwrap();
+        let p = st.open(&HostSha, &mut x, &buf, n, 1, check, over, |_| {}).unwrap();
         if st.records as usize > ended {
             ended = st.records as usize;
             let refused = check & CHECK_TAGS != 0 && commit_rule::refusal(st.rule) != 0;
@@ -94,8 +101,13 @@ fn chain_read(recs: &[Vec<u8>], sats: &[u8; 32], suite: u8, check: u8) -> ChainR
     if stop.is_none() && outcome == Outcome::NoAnswer(0x100 | fault::SPLIT_HANDSHAKE) {
         stop = Some(recs.len());
     }
+    // Every record counted, and the conclusion faults the stream: the rule's verdict on all of it.
+    if let (None, Outcome::Faulted(code)) = (stop, outcome) {
+        assert_eq!(code & 0xff, commit_rule::NO_CLOSE, "a per-record refusal stopped above");
+        stop = Some((code >> 8) as usize);
+    }
     let next = keys.pop().unwrap();
-    ChainRead { keys, stop, next }
+    ChainRead { keys, stop, next, outcome, close_notify: st.closed != 0 && st.alert_code == 0 }
 }
 
 /// The application bytes of `recs` read under `keys`, before `stop`.
@@ -179,7 +191,7 @@ fn stream(rng: &mut Rng, sats: &[u8; 32], suite: Suite, wire: u8) -> Vec<Vec<u8>
     let mut recs: Vec<Vec<u8>> = Vec::new();
     let mut pending: Vec<(Vec<u8>, u8)> = Vec::new();
     for _ in 0..1 + rng.below(10) {
-        let expect = |check| if recs.is_empty() { (*sats, 0) } else { chain_read(&recs, sats, wire, check).next };
+        let expect = |check| if recs.is_empty() { (*sats, 0) } else { chain_read(&recs, sats, wire, check, false).next };
         let (secret, seq) = match rng.below(10) {
             0..=4 => expect(CHECK_TAGS),
             5..=7 => expect(0),
@@ -203,7 +215,8 @@ fn stream(rng: &mut Rng, sats: &[u8; 32], suite: Suite, wire: u8) -> Vec<Vec<u8>
 #[test]
 fn a_receipt_reads_a_response_as_open_does_under_and_without_the_check() {
     let mut rng = Rng(0x5eed_0f0b_e11e_5eed);
-    let mut seen = [[0usize; 2]; 2];
+    let mut seen = [[0usize; 2]; 3];
+    let (mut no_close, mut waived) = (0, 0);
     let mut diverged = 0;
     for case in 0..2400 {
         let (suite, cipher, wire) = if case % 2 == 0 {
@@ -213,22 +226,44 @@ fn a_receipt_reads_a_response_as_open_does_under_and_without_the_check() {
         };
         let sats: [u8; 32] = rng.vec(32).try_into().unwrap();
         let recs = stream(&mut rng, &sats, suite, wire);
+        let over = rng.below(2) == 0;
         let mut reads = Vec::new();
-        for (m, (check, wire_check)) in [(Check::Tags, CHECK_TAGS), (Check::Off, 0)].into_iter().enumerate() {
-            let chain = chain_read(&recs, &sats, wire, wire_check);
-            let receipt = open_response(cipher, &sats, &recs, check);
+        for (m, (check, wire_check)) in [(Check::Tags, CHECK_TAGS), (Check::Off, 0), (Check::TagsAndClose, CHECK_TAGS | CHECK_CLOSE)].into_iter().enumerate() {
+            let chain = chain_read(&recs, &sats, wire, wire_check, over);
+            let receipt = open_response(cipher, &sats, &recs, check, over);
             let stop = receipt.as_ref().err().map(|s| s.record);
-            assert_eq!(stop, chain.stop, "case {case} {check:?}: where reading stops; {receipt:?}");
+            // The end verdict: the receipt accepts exactly the streams every record of which counts
+            // on-chain and whose conclusion is not FAULTED, and stops where they stop counting.
+            assert_eq!(stop, chain.stop, "case {case} {check:?} over {over}: where reading stops; {receipt:?}, chain {:?}", chain.outcome);
+            if stop.is_none() {
+                assert!(!matches!(chain.outcome, Outcome::Faulted(_)), "case {case} {check:?}: accepted, chain {:?}", chain.outcome);
+            }
             let want = plaintext(&recs, &chain.keys, chain.stop, cipher);
             match (&receipt, chain.stop) {
-                (Ok(o), None) => assert_eq!(o.plaintext, want, "case {case} {check:?}"),
+                (Ok(o), None) => {
+                    assert_eq!(o.plaintext, want, "case {case} {check:?}");
+                    assert_eq!(o.close_notify, chain.close_notify, "case {case} {check:?}: the end is the server's close_notify");
+                }
                 // Stopped at a record: the records before it read alike.
                 (Err(_), Some(k)) if k < recs.len() => {
-                    if let Ok(o) = open_response(cipher, &sats, &recs[..k], check) {
+                    if let Ok(o) = open_response(cipher, &sats, &recs[..k], check, over) {
                         assert_eq!(o.plaintext, want, "case {case} {check:?}: before the stop");
                     }
                 }
                 _ => {}
+            }
+            if check == Check::TagsAndClose {
+                // The same check without the close: whether the end verdict alone decided.
+                let tags = chain_read(&recs, &sats, wire, CHECK_TAGS, over);
+                if tags.stop.is_none() && !chain.close_notify {
+                    if over {
+                        assert_eq!(stop, None, "case {case}: past the limit no close_notify is demanded");
+                        waived += 1;
+                    } else {
+                        assert_eq!(chain.outcome, Outcome::Faulted(commit_rule::NO_CLOSE | ((recs.len() as u32 - 1) << 8)), "case {case}");
+                        no_close += 1;
+                    }
+                }
             }
             seen[m][usize::from(stop.is_none())] += 1;
             reads.push((chain.keys, chain.stop));
@@ -237,8 +272,42 @@ fn a_receipt_reads_a_response_as_open_does_under_and_without_the_check() {
             diverged += 1;
         }
     }
-    // Both readings both finish and stop, and the two readings part on a share of the streams:
-    // the crafted cases are reached.
-    assert!(seen.iter().flatten().all(|&n| n > 100), "{seen:?}");
+    // Every reading both finishes and stops (under tags+close fewer finish: a random stream rarely
+    // ends in close_notify), and the two readings part on a share of the streams: the crafted cases
+    // are reached; so are the end verdict's refusal and its waiver.
+    println!("finished/stopped by check {seen:?}; refused by the end verdict alone {no_close}, waived past the limit {waived}");
+    assert!(seen.iter().flatten().all(|&n| n > 50), "{seen:?}");
     assert!(diverged > 100, "streams the checked and the unchecked reading read apart: {diverged}");
+    assert!(no_close > 50 && waived > 50, "streams only the end verdict refuses {no_close}, it waives past the limit {waived}");
+}
+
+/// The end verdict on its own: one valid application record, no `close_notify`. Under
+/// `CHECK_TAGS | CHECK_CLOSE` within the limit `Open` concludes FAULTED (`NO_CLOSE` at record 0)
+/// and the receipt reader refuses at record 0; the same stream crossing the limit (`OVER = 1`)
+/// both accept, and it opens to the record's bytes, not closed. Under `CHECK_TAGS` alone (the
+/// control) both accept it within the limit.
+#[test]
+fn a_stream_without_close_notify_faults_within_the_limit_and_opens_past_it() {
+    let body = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n42";
+    for (suite, cipher, wire) in [
+        (Suite::ChaCha20Poly1305Sha256, CipherSuite::ChaCha20Poly1305Sha256, SUITE_CHACHA20_POLY1305),
+        (Suite::Aes128GcmSha256, CipherSuite::Aes128GcmSha256, SUITE_AES_128_GCM),
+    ] {
+        let sats = [0x5a; 32];
+        let recs = vec![canned::seal_with(suite, &sats, 0, body, 23, 0)];
+        let closing = CHECK_TAGS | CHECK_CLOSE;
+        let chain = chain_read(&recs, &sats, wire, closing, false);
+        assert_eq!(chain.outcome, Outcome::Faulted(commit_rule::NO_CLOSE));
+        let r = open_response(cipher, &sats, &recs, Check::TagsAndClose, false);
+        assert_eq!(r.as_ref().err().map(|s| s.record), Some(0), "the receipt reader refuses: {r:?}");
+        assert!(pqtlsn_mpc::notarize::decrypt_response(cipher, &sats, &recs, Check::TagsAndClose, false).is_err());
+        // Past the limit: the authenticated prefix, on both sides.
+        let chain = chain_read(&recs, &sats, wire, closing, true);
+        assert!(!matches!(chain.outcome, Outcome::Faulted(_)), "{:?}", chain.outcome);
+        let o = open_response(cipher, &sats, &recs, Check::TagsAndClose, true).unwrap();
+        assert_eq!((o.plaintext.as_slice(), o.close_notify), (&body[..], false));
+        // The control: no close demanded.
+        assert!(!matches!(chain_read(&recs, &sats, wire, CHECK_TAGS, false).outcome, Outcome::Faulted(_)));
+        assert_eq!(open_response(cipher, &sats, &recs, Check::Tags, false).unwrap().plaintext, body);
+    }
 }

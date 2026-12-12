@@ -154,14 +154,14 @@ A request's page shows the seats it lists, the struck ones marked, the engines i
 committed, the one that served, the commit-by slot its endorsement signed, the slot the `Commit` landed at and the
 release end (`COMMIT_BY` plus `RELEASE_WINDOW_SLOTS`, the last slot a release lands). Each attempt a `Reopen`
 ended is shown once, from the ledger: its `Commit` with the seat's endorsement checked for that attempt, the
-release end that passed, and the `Reopen`, with the seat it struck (its `pqtlsn/silent` log) or none under the
+release end that passed, and the `Reopen`, with the seat it struck (its `pqtlsn/unreleased` log) or none under the
 asymmetric engine, and the bond it returned. A failed transaction's refusal is named in `pqtlsn-sol`'s words
 (`words.js` `PROGRAM_ERRORS`, checked against `sol/client/src/errors.rs`). A seat's page counts the commitments it endorsed, its
-releases and the silences settled against it (a `Reopen` names the request, not the seat, so a strike shows on the
-request's page). A settled silence is `EXPIRED_SEAT_SILENT`: a commitment under the authenticated engine that
+releases and the missing releases settled against it (a `Reopen` names the request, not the seat, so a strike shows
+on the request's page). A settled missing release is `EXPIRED_UNRELEASED_BY_SEAT`: a commitment under the authenticated engine that
 landed before the commit-by slot the seat signed, which the seat did not release by the release end that slot
 sets and nobody reopened before the deadline, logged against it. An `EXPIRED_UNRELEASED`
-request (the asymmetric engine) is shown beside it and counted against nobody: there the seat's silence and a
+request (the asymmetric engine) is shown beside it and counted against nobody: there a seat that did not release and a
 prover's failed proof look alike. A request that expired uncommitted asked the seat for nothing on-chain. The
 contradictions page groups answers to the same server, template and query and shows those that differ, with
 the serving seat behind each: open request accounts at once, and, on request, recent released requests opened

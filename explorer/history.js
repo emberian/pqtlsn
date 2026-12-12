@@ -171,11 +171,11 @@ export function contextCheck(g, L, { program, request, genesis }, commit = g.com
   return { ok: eq(want, commit.d.statement.context), want, submitter, seat, genesis };
 }
 
-/** The silences a transaction's logs record: every `pqtlsn/silent` event (`sol_log_data`, logged
- *  as `Program data: <base64 field> ...`) as `{ request, seat }` (base58). The tag is
- *  layouts.json's `silent_event`. */
-export function silentEvents(logs, L) {
-  const tag = L.L.silent_event?.tag;
+/** The missing releases a transaction's logs record against a seat: every `pqtlsn/unreleased`
+ *  event (`sol_log_data`, logged as `Program data: <base64 field> ...`) as `{ request, seat }`
+ *  (base58). The tag is layouts.json's `unreleased_event`. */
+export function unreleasedEvents(logs, L) {
+  const tag = L.L.unreleased_event?.tag;
   const out = [];
   if (!tag) return out;
   for (const line of logs || []) {
@@ -257,7 +257,7 @@ function committed(g, L, commit, { program, request, instance, attempt, seat }) 
 
 /** The attempts a Reopen ended (`g.reopened`), each as the ledger says it went: what its Commit put
  *  on-chain (`committed`), the Reopen's slot and transaction, and whether that Reopen struck the
- *  serving seat (the program logs `pqtlsn/silent` for the seat it strikes, under the authenticated
+ *  serving seat (the program logs `pqtlsn/unreleased` for the seat it strikes, under the authenticated
  *  engine only). `seats` maps a seat's address to `{ pk, height, epoch, genesis }` of its account, for the
  *  seats readable here. */
 export function reopenedAttempts(g, L, { account = null, program, request, seats = {} } = {}) {
@@ -267,7 +267,7 @@ export function reopenedAttempts(g, L, { account = null, program, request, seats
     if (!commit) return { attempt, reopen, reopenSlot, struck: [] };
     const seat = L.roles("COMMIT", commit.accounts).seat;
     const c = committed(g, L, commit, { program, request, instance, attempt, seat: seats[seat] || null });
-    const struck = silentEvents(reopen.logs, L).filter((e) => e.request === request).map((e) => e.seat);
+    const struck = unreleasedEvents(reopen.logs, L).filter((e) => e.request === request).map((e) => e.seat);
     return { ...c, commit, reopen, reopenSlot, struck };
   });
 }

@@ -256,17 +256,22 @@ test("a closed request's query is answered by the program's own extractor on the
 });
 
 // A seat that endorsed a commitment under the authenticated engine and never released it: the
-// request's Settle logged the silence against it (pqtlsn/silent), which the seat's own
+// request's Settle logged the missing release against it (pqtlsn/unreleased), which the seat's own
 // transactions carry.
-const SILENT = { seat: "CkeQGbjeKxsfYDvZ2rHs37hRwtrEdKj1sfvA4T3fWRCh", request: "U7BkGvHsSxyH43WR3Cgx2QS98jrd76APDHDL97PS69C", tape: "devnet-CkeQGbje.json" };
+const UNRELEASED = { seat: "CkeQGbjeKxsfYDvZ2rHs37hRwtrEdKj1sfvA4T3fWRCh", request: "U7BkGvHsSxyH43WR3Cgx2QS98jrd76APDHDL97PS69C", tape: "devnet-CkeQGbje.json" };
+// The recording must carry the event under the tag the program logs now (layouts.json): one made
+// before the event was renamed from pqtlsn/silent holds a strike this explorer does not read.
+const unreleasedTag = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url))).unreleased_event.tag;
+const oldTag = (name) => !LIVE && existsSync(new URL(name, import.meta.url)) && !readFileSync(new URL(name, import.meta.url), "utf8").includes(Buffer.from(unreleasedTag).toString("base64"))
+  && `${name} holds no ${unreleasedTag} event (recorded before the event was renamed from pqtlsn/silent): re-record a seat struck by the current program (EXPLORER_RECORD=1)`;
 
-test("a seat's silence is told from the ledger: a commitment it endorsed and never released, logged at Settle", { skip: NO_PW || noTape(SILENT.tape), timeout: 300000 }, async () => {
-  const { text, errors, unrecorded, done } = await open(`seat/${SILENT.seat}`, SILENT.tape);
+test("a seat's missing release is told from the ledger: a commitment it endorsed and never released, logged at Settle", { skip: NO_PW || noTape(UNRELEASED.tape) || oldTag(UNRELEASED.tape), timeout: 300000 }, async () => {
+  const { text, errors, unrecorded, done } = await open(`seat/${UNRELEASED.seat}`, UNRELEASED.tape);
   try {
     assert.deepEqual(unrecorded, []);
     assert.deepEqual(errors, []);
-    assert.match(text, /0 releases, 1 silence logged against it/);
-    assert.ok(text.includes(`${SILENT.request}silent: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)`));
+    assert.match(text, /0 releases, 1 missing release logged against it/);
+    assert.ok(text.includes(`${UNRELEASED.request}unreleased: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)`));
   } finally {
     await done();
   }

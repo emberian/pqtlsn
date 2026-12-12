@@ -54,8 +54,8 @@ export function stateWords(h, L) {
     case S.EXPIRED: {
       const c = h.RESULT_CODE;
       const why = c === E.UNCOMMITTED ? "nobody committed a response in time, or every seat it listed was struck"
-        : c === E.SEAT_SILENT ? "the seat endorsed the commitment with its own commit-by slot, the commitment landed before it, the seat did not release by the release end that slot sets, and nobody reopened the request before its deadline: logged against the seat"
-        : c === E.UNRELEASED ? "not released by the release end, under the asymmetric engine, and not reopened before the deadline: there the seat endorses before the prover's proof, so a silent seat and a failed proof look alike, and nobody is logged"
+        : c === E.UNRELEASED_BY_SEAT ? "the seat endorsed the commitment with its own commit-by slot, the commitment landed before it, the seat did not release by the release end that slot sets, and nobody reopened the request before its deadline: logged against the seat"
+        : c === E.UNRELEASED ? "not released by the release end, under the asymmetric engine, and not reopened before the deadline: there the seat endorses before the prover's proof, so a seat that did not release and a failed proof look alike, and nobody is logged"
         : `code ${c}`;
       return `expired: ${why}`;
     }
@@ -113,7 +113,7 @@ export const PROGRAM_ERRORS = [
   [35, "SEATS", "a seat the request does not list: at CreateRequest none, more than 4 or one twice; at Commit a seat not among them"],
   [36, "LATE", "at Commit, the seat's commit-by slot has come (the seat no longer waits for this commitment), or it is past the request's deadline: the prover asks the seat again"],
   [37, "ENGINE", "at Commit, a statement of an engine the request refuses (an asymmetric session of an authenticated-only request)"],
-  [38, "STRUCK", "at Commit, a seat struck from the request: its silence ended an earlier attempt"],
+  [38, "STRUCK", "at Commit, a seat struck from the request: it did not release an earlier attempt by its release end"],
 ];
 
 /** `NAME (code n): cause` of a transaction error (`meta.err`) the program raised, or null for any

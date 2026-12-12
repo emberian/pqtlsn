@@ -511,7 +511,7 @@ def run(E, a):
                 # outlasts a run of failed reads up to its backstop (an outage must not blind it):
                 # it ends the session saying they disagree, having released nothing. The prover
                 # waits for it that long; by then the release end has passed, so the prover
-                # reopens the request (its bond back) with the silent seat struck from it.
+                # reopens the request (its bond back) with the seat, which did not release, struck from it.
                 E.set_proxy(1, {"mode": "lie"})
                 t = time.time()
                 req, rc, st, _ = E.session("lie", seat1, E.HOST_PORT, next_nonce(), timeout=E.HOLD_WAIT_S + 300)

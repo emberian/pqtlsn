@@ -6,7 +6,7 @@ import { Layouts, STATEMENT_TABLES, hex, b58decode, b58encode, ascii, eq, isZero
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions, slotWords } from "./rpc.js";
-import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, silentEvents, requestEvents } from "./history.js";
+import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, unreleasedEvents, requestEvents } from "./history.js";
 import { findAll, chainOutcome, SUITES } from "./tls.js";
 import { CLUSTERS, PROGRAMS, chosenRpc, saveRpc, endpointWords, endpointLabel } from "./clusters.js";
 import { codeWords, stateWords, releaseEnd, programErrorWords, TYPE_WORDS } from "./words.js";
@@ -579,7 +579,7 @@ function requestFields(r, addr, resultsData) {
     ["template", h("span", { class: "hash" }, hex(H.TEMPLATE)), H.MODE === M.POOL ? ` (${H.TEMPLATE_LEN} bytes in its template buffer, below)` : " (bytes not on-chain: a self request keeps its template)"],
     ["requester", plainKey(H.REQUESTER)], ["paid rent", plainKey(H.PAYER)], ["prover", plainKey(H.SUBMITTER)], ["serving seat", keyLink("seat", H.SEAT)],
     ["seats listed", r.seats.map((b, i) => [i ? ", " : "", keyLink("seat", b), r.struck.includes(b) ? h("span", { class: "bad" }, " (struck)") : ""]), r.seats.length > 1 ? h("span", { class: "dim" }, " (any one serves; an answer is as good as the weakest)") : "",
-      r.struck.length ? h("span", { class: "dim" }, ` · a struck seat was silent after its endorsement of an earlier attempt, under the authenticated engine; no commitment naming it is taken here again${r.struck.length === r.seats.length ? ", and with every listed seat struck the request can only be settled, its amounts back" : ""}`) : ""],
+      r.struck.length ? h("span", { class: "dim" }, ` · a struck seat did not release an earlier attempt it endorsed by its release end, under the authenticated engine; no commitment naming it is taken here again${r.struck.length === r.seats.length ? ", and with every listed seat struck the request can only be settled, its amounts back" : ""}`) : ""],
     ["engines", H.ENGINES === L.L.engines.AUTHENTICATED_ONLY ? "the authenticated engine only: an asymmetric session is refused at the seat's hello and at Commit" : "any: the authenticated or the asymmetric engine"],
     ["answer", H.ANSWER === L.L.answer.SEALED ? ["sealed to ", plainKey(H.RECIPIENT), h("span", { class: "dim" }, ": the prover seals its pad to this key's Curve25519 form at Commit, the seat's release is checked against the masked-secret commitment, and only this key reads the response")] : "public: the prover posts its pad and the program opens the response"],
     H.ATTEMPT ? ["attempt", `${H.ATTEMPT + 1}: ${H.ATTEMPT} earlier attempt${H.ATTEMPT === 1 ? " was" : "s were"} committed and reopened (below)`] : null,
@@ -669,8 +669,8 @@ function attemptsView(attempts) {
       ", served by seat ", addrLink("seat", a.servingSeat), ` under the ${asym ? "asymmetric" : "authenticated"} engine. The seat's endorsement of attempt ${a.attempt + 1} `,
       a.jorts ? yes(a.jorts.ok, a.jorts.ok ? "verifies under its key" : "does not verify under its current key") : h("span", { class: "dim" }, "is not checked here (its key is not readable)"),
       `, with commit-by slot ${a.commitBy}; no release landed by slot ${a.releaseEnd}.`, reopen,
-      a.struck.includes(a.servingSeat) ? [": ", h("span", { class: "bad" }, "the silence was logged against the seat (pqtlsn/silent) and the seat struck from this request")]
-        : asym ? ": under the asymmetric engine a silent seat and a failed proof look alike, so nobody was logged or struck" : ": nobody was struck",
+      a.struck.includes(a.servingSeat) ? [": ", h("span", { class: "bad" }, "the missing release was logged against the seat (pqtlsn/unreleased) and the seat struck from this request")]
+        : asym ? ": under the asymmetric engine a seat that did not release and a failed proof look alike, so nobody was logged or struck" : ": nobody was struck",
       back && back.delta > 0n ? `; the prover's bond, ${tokens(back.delta)}, went back to it` : "", ".");
   });
   return h("div", {}, h("h2", {}, `Earlier attempts (${attempts.length})`),
@@ -700,14 +700,14 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
   }
   if (o.stage === "unreleased") {
     const E = L.L.expired;
-    const silent = g.settles.some((s) => silentEvents(s.logs, L).some((e) => e.seat === seatAddr));
+    const bySeat = g.settles.some((s) => unreleasedEvents(s.logs, L).some((e) => e.seat === seatAddr));
     const code = r && r.head.STATE === L.L.states.EXPIRED ? r.head.RESULT_CODE : null;
     const asym = o.engine === L.L.statement_consts.ENGINES.ASYMMETRIC;
     box.append(h("ol", {}, endorsement()));
-    box.append(silent || code === E.SEAT_SILENT
-      ? h("p", { class: "bad" }, "The serving seat, ", addrLink("seat", seatAddr), `, endorsed this commitment with its own commit-by slot ${o.commitBy}, the Commit landed before it, the seat did not release by slot ${o.releaseEnd}, and nobody reopened the request before its deadline: settled EXPIRED with the silence logged against it (pqtlsn/silent). Every amount went back; the prover was not compensated.`)
+    box.append(bySeat || code === E.UNRELEASED_BY_SEAT
+      ? h("p", { class: "bad" }, "The serving seat, ", addrLink("seat", seatAddr), `, endorsed this commitment with its own commit-by slot ${o.commitBy}, the Commit landed before it, the seat did not release by slot ${o.releaseEnd}, and nobody reopened the request before its deadline: settled EXPIRED with the missing release logged against it (pqtlsn/unreleased). Every amount went back; the prover was not compensated.`)
       : g.settles.length || code === E.UNRELEASED
-        ? h("p", { class: "warn" }, `Not released by slot ${o.releaseEnd}, under the `, asym ? "asymmetric" : "authenticated", " engine, not reopened before the deadline, and settled EXPIRED", asym ? ": there the seat endorses before the prover's proof, so a silent seat and a failed proof look alike, and nobody is logged." : ".", " Every amount went back.")
+        ? h("p", { class: "warn" }, `Not released by slot ${o.releaseEnd}, under the `, asym ? "asymmetric" : "authenticated", " engine, not reopened before the deadline, and settled EXPIRED", asym ? ": there the seat endorses before the prover's proof, so a seat that did not release and a failed proof look alike, and nobody is logged." : ".", " Every amount went back.")
         : h("p", {}, "The seat that is to release it: ", addrLink("seat", seatAddr), `. It has not released yet; its release can land until slot `, slotWhen(o.releaseEnd),
           r ? [". After that slot, before the deadline (", slotWhen(r.head.DEADLINE_SLOT), "), anyone may reopen the request for another attempt", asym ? "" : ", striking this seat from it"] : "", "."));
     return box;
@@ -900,7 +900,7 @@ async function viewSeat(out, addr, show, alive, before = null) {
   if (!alive()) return;
   // Per request: what this seat did. A seat is named by a CreateRequest that lists it, by the
   // Commit it endorsed (the serving seat), by its Release, and by the Settle of a request it served,
-  // whose logs carry a silence the program attributed to it (`pqtlsn/silent`).
+  // whose logs carry a missing release the program logged against it (`pqtlsn/unreleased`).
   const per = new Map();
   for (const e of events) {
     if (e.err) continue;
@@ -908,10 +908,10 @@ async function viewSeat(out, addr, show, alive, before = null) {
       const roles = L.roles(ix.d.name, ix.accounts, ix.d);
       const named = ix.d.name === "CREATE_REQUEST" ? L.listedSeats(ix.accounts, ix.d).includes(addr) : roles.seat === addr;
       if (!named || !roles.request) continue;
-      const p = per.get(roles.request) || { request: roles.request, steps: [], first: e.slot, silent: false, engine: null };
+      const p = per.get(roles.request) || { request: roles.request, steps: [], first: e.slot, unreleased: false, engine: null };
       p.steps.push(ix.d.name);
       if (ix.d.name === "COMMIT") p.engine = ix.d.statement?.engine ?? null;
-      if (ix.d.name === "SETTLE" && silentEvents(e.logs, L).some((x) => x.request === roles.request && x.seat === addr)) p.silent = true;
+      if (ix.d.name === "SETTLE" && unreleasedEvents(e.logs, L).some((x) => x.request === roles.request && x.seat === addr)) p.unreleased = true;
       per.set(roles.request, p);
     }
   }
@@ -920,16 +920,16 @@ async function viewSeat(out, addr, show, alive, before = null) {
     const st = p.steps;
     if (st.includes("RELEASE")) return h("span", { class: "ok" }, "endorsed the commitment and released");
     if (!st.includes("COMMIT")) return h("span", { class: "dim" }, "listed; it served no commitment");
-    if (p.silent) return h("span", { class: "bad" }, "silent: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)");
-    if (st.includes("SETTLE")) return h("span", { class: "warn" }, p.engine === E.ASYMMETRIC ? "not released, under the asymmetric engine: a silent seat or a failed proof, logged against nobody" : "not released");
+    if (p.unreleased) return h("span", { class: "bad" }, "unreleased: the commitment landed inside the commit-by bound it signed, it did not release by the release end, and the request expired at its deadline (logged against it)");
+    if (st.includes("SETTLE")) return h("span", { class: "warn" }, p.engine === E.ASYMMETRIC ? "not released, under the asymmetric engine: a seat that did not release or a failed proof, logged against nobody" : "not released");
     // A Reopen names the request, not the seat, so it is not among the seat's transactions.
     return h("span", { class: "dim" }, "endorsed the commitment; not released (still due, or reopened: the request's page says, and whether the seat was struck)");
   };
   const list = [...per.values()].sort((a, b) => b.first - a.first);
   const endorsed = list.filter((p) => p.steps.includes("COMMIT")).length;
   const released = list.filter((p) => p.steps.includes("RELEASE")).length;
-  const silent = list.filter((p) => p.silent).length;
-  out.append(h("p", {}, `${endorsed} commitment${endorsed === 1 ? "" : "s"} it endorsed, ${released} release${released === 1 ? "" : "s"}, ${silent} silence${silent === 1 ? "" : "s"} logged against it, in the transactions read.`));
+  const unreleased = list.filter((p) => p.unreleased).length;
+  out.append(h("p", {}, `${endorsed} commitment${endorsed === 1 ? "" : "s"} it endorsed, ${released} release${released === 1 ? "" : "s"}, ${unreleased} missing release${unreleased === 1 ? "" : "s"} logged against it, in the transactions read.`));
   out.append(h("h2", {}, `Requests that named this seat (${list.length}, from ${before ? "an earlier page of " : "its latest "}${events.length} transactions)`),
     table(["request", "what the seat did", "instructions naming it"], list.map((p) => h("tr", {}, h("td", {}, addrLink("request", p.request)), h("td", {}, verdict(p)), h("td", {}, p.steps.join(", "))))),
     events.older ? h("p", {}, link(`seat/${addr}/${events.older}`, "its earlier transactions →")) : null);

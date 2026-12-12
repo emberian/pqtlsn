@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Layouts, unhex, hex, ascii, cat, b58encode, b64encode, le, decodeTemplate, combination } from "../codec.js";
-import { solContext, contextCheck, silentEvents, requestEvents, gather, openFromLedger, reopenedAttempts, templateFromLedger } from "../history.js";
+import { solContext, contextCheck, unreleasedEvents, requestEvents, gather, openFromLedger, reopenedAttempts, templateFromLedger } from "../history.js";
 import { keccak256 } from "../crypto.js";
 import { verify, signatureIn, sigLen, endorsementDigest } from "../jorts.js";
 import { releaseEnd } from "../words.js";
@@ -363,19 +363,19 @@ test("each Reopen ends an attempt: its Commit, its seat's endorsement checked fo
   const attestation = b58encode(new Uint8Array(32).fill(0xaa));
   const atRecords = L.L.request_consts.BUFFER_RECORDS - L.L.request_consts.BUFFER_HEAD;
   const ix = (accounts, data) => ({ accounts, d: L.ixData(data) });
-  const tag = new TextEncoder().encode(L.L.silent_event.tag);
-  const silentLog = (s) => `Program data: ${[tag, unhex(S.request), unhex(s)].map(b64encode).join(" ")}`;
+  const tag = new TextEncoder().encode(L.L.unreleased_event.tag);
+  const unreleasedLog = (s) => `Program data: ${[tag, unhex(S.request), unhex(s)].map(b64encode).join(" ")}`;
   const write = (off, bytes) => ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(off, 4), bytes));
   const commit = ix([submitter, request, seat, attestation, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt)));
   const reopen = ix([request, seat, submitter, seat, seat], Uint8Array.of(L.L.tags.REOPEN));
   const closeBuf = ix([request, buffer, submitter], Uint8Array.of(L.L.tags.CLOSE_BUFFER));
   const created = Number(R.instance), n = Number(R.attempt);
   // Attempts 0 .. n-1 each committed this seat's endorsement of attempt n and were reopened, the
-  // seat logged silent at every second one; attempt n is open.
+  // seat logged as unreleased at every second one; attempt n is open.
   const events = [{ slot: created, ixs: [ix([submitter, submitter, request], unhex(F.create_request.data))] }];
   for (let a = 0; a < n; a++) {
     events.push({ slot: created + 10 * a + 1, ixs: [write(0, unhex(R.in_buffer)), write(atRecords, unhex(R.records)), commit] });
-    events.push({ slot: created + 10 * a + 5, ixs: [reopen], logs: a % 2 ? [] : [silentLog(R.seat), silentLog(hex(new Uint8Array(32).fill(7)))] });
+    events.push({ slot: created + 10 * a + 5, ixs: [reopen], logs: a % 2 ? [] : [unreleasedLog(R.seat), unreleasedLog(hex(new Uint8Array(32).fill(7)))] });
     events.push({ slot: created + 10 * a + 6, ixs: [closeBuf] });
   }
   events.push({ slot: created + 10 * n + 1, ixs: [ix([other, request, other, other], Uint8Array.of(L.L.tags.OPEN))] });
@@ -415,14 +415,14 @@ test("a pool request's template is rebuilt from the Writes into the template buf
   assert.deepEqual(L.listedSeats(g.create.accounts, g.create.d), ["seat0"]);
 });
 
-test("a silence is read from a Settle's logs only as the program logs it: its tag, the request, the seat", () => {
-  const tag = new TextEncoder().encode(L.L.silent_event.tag);
+test("a missing release is read from a Settle's logs only as the program logs it: its tag, the request, the seat", () => {
+  const tag = new TextEncoder().encode(L.L.unreleased_event.tag);
   const [req, seat] = [new Uint8Array(32).fill(4), new Uint8Array(32).fill(5)];
   const line = (...f) => `Program data: ${f.map(b64encode).join(" ")}`;
-  assert.deepEqual(silentEvents(["Program log: x", line(tag, req, seat)], L), [{ request: b58encode(req), seat: b58encode(seat) }]);
-  assert.deepEqual(silentEvents([line(new TextEncoder().encode("pqtlsn/seat"), req, seat)], L), [], "another event's tag");
-  assert.deepEqual(silentEvents([line(tag, req)], L), [], "a field missing");
-  assert.deepEqual(silentEvents([line(tag, req, seat.subarray(1))], L), [], "a field cut short");
+  assert.deepEqual(unreleasedEvents(["Program log: x", line(tag, req, seat)], L), [{ request: b58encode(req), seat: b58encode(seat) }]);
+  assert.deepEqual(unreleasedEvents([line(new TextEncoder().encode("pqtlsn/seat"), req, seat)], L), [], "another event's tag");
+  assert.deepEqual(unreleasedEvents([line(tag, req)], L), [], "a field missing");
+  assert.deepEqual(unreleasedEvents([line(tag, req, seat.subarray(1))], L), [], "a field cut short");
 });
 
 test("a request's conclusion is read from its logs as the program logs it (pqtlsn_sol_wire::account::event::request_event)", () => {
@@ -445,7 +445,7 @@ test("a request's conclusion is read from its logs as the program logs it (pqtls
   none[o.KIND] = L.L.request_event.kinds.SETTLED;
   assert.deepEqual(requestEvents([line(unhex(X.tag), none)], L).map((x) => [x.kind, x.seat, x.submitter]), [["SETTLED", null, null]]);
   // Refused: another tag, a body cut short, a length that is not the value's, an unknown kind, a field more.
-  assert.deepEqual(requestEvents([line(new TextEncoder().encode(L.L.silent_event.tag), body)], L), []);
+  assert.deepEqual(requestEvents([line(new TextEncoder().encode(L.L.unreleased_event.tag), body)], L), []);
   assert.deepEqual(requestEvents([line(unhex(X.tag), body.subarray(0, body.length - 1))], L), []);
   const long = cat(body, new Uint8Array([0]));
   assert.deepEqual(requestEvents([line(unhex(X.tag), long)], L), []);
