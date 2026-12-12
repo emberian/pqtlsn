@@ -155,6 +155,7 @@ def main():
                 entry["tx_base64"] = params[0]
                 if mode == "hold":
                     entry["held_s"] = float(c.get("hold_s", 0))
+                    log(mode=mode, method=method, holding=entry["held_s"])
                     time.sleep(entry["held_s"])
             try:
                 answer = post(upstream, body)

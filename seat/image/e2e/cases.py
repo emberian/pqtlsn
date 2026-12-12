@@ -530,23 +530,22 @@ def run(E, a):
         HOLD_S = 15
         if on("mitm"):
             def mitm():
-                # After the session, before the commitment lands, the host intercepts every provider
-                # with a certificate under a CA the image does not pin: switched when the seat's
-                # console shows the response phase ended, before the prover's commitment (its
-                # uploads, then `Commit`, through its own provider) can have landed and been read. The
-                # seat reads the request again to endorse: if that read fails too, nothing is
-                # committed (OPEN); if not, the commitment lands and is never read (COMMITTED).
+                # After the seat's endorsement, before the commitment lands, the host intercepts every
+                # provider with a certificate under a CA the image does not pin (and resets the
+                # connections made before): switched when the prover's first commitment transaction
+                # reaches its own provider, which it sends only once it holds the endorsement.
                 # The prover reads and sends through its own provider (index 3), which holds each of its
                 # transactions HOLD_S: its commitment lands well after the interception starts (on a
                 # local validator the upload and `Commit` otherwise land within a second of the
-                # response, before a console poll can switch anything).
+                # endorsement).
                 # The interception lasts INTERCEPT_S, then the host stops: an outage to the seat,
                 # which holds its release through it (it is not blinded by one) and reads the real
                 # chain again afterwards, where the prover's commitment is: it releases that, after
                 # the interception, never during it.
                 back = {}
 
-                def flip():
+                def flip(_req):
+                    E.wait_for(lambda: any("holding" in e for e in E.proxy_log(3, t)), 600, "the prover's first commitment transaction")
                     for i in range(len(E.PROXIES)):
                         E.set_proxy(i, {"mode": "mitm"})
                     E.wait_for(lambda: any("tls_error" in e for i in range(len(E.PROXIES)) for e in E.proxy_log(i, t)), 120,
@@ -558,8 +557,7 @@ def run(E, a):
 
                 t = time.time()
                 E.set_proxy(3, {"mode": "hold", "hold_s": HOLD_S})
-                req, rc, st, _ = E.session("mitm", seat1, E.HOST_PORT, next_nonce(), after_response=flip, vm=s1["vm"],
-                                           rpc=f"http://127.0.0.1:{E.PROVER_PROXY}")
+                req, rc, st, _ = E.session("mitm", seat1, E.HOST_PORT, next_nonce(), during=flip, rpc=f"http://127.0.0.1:{E.PROVER_PROXY}")
                 for i in E.all_proxies():
                     E.set_proxy(i, {"mode": "honest"})
                 t_back = back.get("t", time.time())
