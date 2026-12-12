@@ -483,11 +483,11 @@ export class Layouts {
         const sealed = T.commit_data_of_a_sealed_request;
         if (d.length === sealed.len) {
           const f = take("commit_data_of_a_sealed_request");
-          return { name, sealed: true, statement: this.statement(f.statement), statementBytes: f.statement, sealed_pad: f.sealed_pad, resp_commit: f.resp_commit };
+          return { name, sealed: true, statement: this.statement(f.statement), statementBytes: f.statement, sealed_pad: f.sealed_pad };
         }
         if (d.length !== T.commit_data.len) throw new Error(`COMMIT data is ${T.commit_data.len} or ${sealed.len} bytes, not ${d.length}`);
         const f = take("commit_data");
-        return { name, sealed: false, statement: this.statement(f.statement), statementBytes: f.statement, pad: f.pad, salt: f.salt, resp_commit: f.resp_commit };
+        return { name, sealed: false, statement: this.statement(f.statement), statementBytes: f.statement, pad: f.pad, salt: f.salt };
       }
       case "WRITE": {
         const at = T.write_data.fields.find((x) => x.name === "bytes").at;

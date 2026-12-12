@@ -354,7 +354,7 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 
 ### `COMMIT` data
 
-`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 355 bytes), the prover's pad and the salt that open its pad commitment, and `R`, the Keccak-256 of the buffer's records. The seat's endorsement is in the buffer.
+`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 355 bytes), the prover's pad and the salt that open its pad commitment. The seat's endorsement is in the buffer; `R`, the Keccak-256 of the buffer's records, is the program's own hash of them.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -362,22 +362,20 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 | 1 | 355 | `statement` | 355 (`pqtlsn/statement` kind 2) |
 | 356 | 32 | `pad` | 32 |
 | 388 | 32 | `salt` | 32 |
-| 420 | 32 | `resp_commit` | 32 (R: Keccak-256 of the records) |
 
-Length: 452 bytes.
+Length: 420 bytes.
 
 ### `COMMIT` data of a sealed request
 
-`ix::commit_sealed`: a kind-4 statement (355 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE base mode, X25519, HKDF-SHA256, ChaCha20-Poly1305: `enc || ciphertext || tag`, under `release::sealed_pad_info` and the statement digest; the program stores it and never reads it), and `R`. No pad is posted.
+`ix::commit_sealed`: a kind-4 statement (355 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE base mode, X25519, HKDF-SHA256, ChaCha20-Poly1305: `enc || ciphertext || tag`, under `release::sealed_pad_info` and the statement digest; the program stores it and never reads it). No pad is posted.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 1 | `tag` | u8 |
 | 1 | 355 | `statement` | 355 (`pqtlsn/statement` kind 4) |
 | 356 | 80 | `sealed_pad` | 80 |
-| 436 | 32 | `resp_commit` | 32 (R: Keccak-256 of the records) |
 
-Length: 468 bytes.
+Length: 436 bytes.
 
 ### `WRITE` data
 
@@ -460,8 +458,8 @@ Length: 65 bytes.
 | `release::MASKED_LEN` | 32 |
 | `release::TOKEN_LEN` | 32 |
 | `release::ENDORSEMENT_LEN` (lock, commit-by slot and signature, in the buffer) | 1028 |
-| `ix::COMMIT_LEN` | 452 |
-| `ix::COMMIT_SEALED_LEN` (a sealed request's: the pad sealed in the pad and salt's place) | 468 |
+| `ix::COMMIT_LEN` | 420 |
+| `ix::COMMIT_SEALED_LEN` (a sealed request's: the pad sealed in the pad and salt's place) | 436 |
 | `request::SEALED_PAD_LEN` | 80 |
 | `ix::RELEASE_LEN` | 65 |
 | `request::MAX_TEMPLATE` | 65535 |

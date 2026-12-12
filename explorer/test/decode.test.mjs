@@ -162,10 +162,10 @@ test("the statement decodes by its kind, and its digest is Keccak-256 of its byt
   assert.equal(hex(s.context), F.statement.context);
   assert.equal(s.resp_commit, undefined, "a deferred statement names no response commitment");
   assert.equal(hex(keccak256(b)), F.statement.digest);
-  const [pad, salt, r] = [1, 2, 3].map((v) => new Uint8Array(32).fill(v));
-  const c = L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), b, pad, salt, r));
+  const [pad, salt] = [1, 2].map((v) => new Uint8Array(32).fill(v));
+  const c = L.ixData(cat(Uint8Array.of(L.L.tags.COMMIT), b, pad, salt));
   assert.equal(c.name, "COMMIT");
-  assert.deepEqual([c.pad[0], c.salt[0], c.resp_commit[0]], [1, 2, 3], "pad, salt and R in that order after the statement");
+  assert.deepEqual([c.pad[0], c.salt[0], c.resp_commit], [1, 2, undefined], "pad and salt in that order after the statement, and no R: the program hashes the buffer");
   assert.equal(hex(c.statementBytes), F.statement.data);
 });
 
@@ -369,7 +369,7 @@ test("each Reopen ends an attempt: its Commit, its seat's endorsement checked fo
   const tag = new TextEncoder().encode(L.L.silent_event.tag);
   const silentLog = (s) => `Program data: ${[tag, unhex(S.request), unhex(s)].map(b64encode).join(" ")}`;
   const write = (off, bytes) => ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(off, 4), bytes));
-  const commit = ix([submitter, request, seat, attestation, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), keccak256(unhex(R.records))));
+  const commit = ix([submitter, request, seat, attestation, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt)));
   const reopen = ix([request, seat, submitter, seat, seat], Uint8Array.of(L.L.tags.REOPEN));
   const closeBuf = ix([request, buffer, submitter], Uint8Array.of(L.L.tags.CLOSE_BUFFER));
   const created = Number(R.instance), n = Number(R.attempt);
@@ -463,12 +463,12 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
   const create = ix([submitter, submitter, request, seat, seat, seat, seat, seat, seat, seat], unhex(F.create_request.data));
   // The request's earlier attempts: a Reopen each, so the Commit below is of attempt R.attempt.
   const reopen = ix([request, seat, submitter, seat, seat], Uint8Array.of(L.L.tags.REOPEN));
-  const ledger = (endorsement, { commitR = keccak256(records), token = unhex(R.token), created = Number(R.instance), reopens = Number(R.attempt) } = {}) => [
+  const ledger = (endorsement, { written = records, token = unhex(R.token), created = Number(R.instance), reopens = Number(R.attempt) } = {}) => [
     { slot: created, ixs: [create] },
     ...Array.from({ length: reopens }, (_, i) => ({ slot: created + 0.5, ixs: [reopen] })),
     { slot: created + 1, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(0, 4), endorsement))] },
-    { slot: created + 2, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(atRecords, 4), records))] },
-    { slot: created + 3, ixs: [ix([submitter, request, seat, attestation, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt), commitR))] },
+    { slot: created + 2, ixs: [ix([submitter, request, buffer], cat(Uint8Array.of(L.L.tags.WRITE), le(atRecords, 4), written))] },
+    { slot: created + 3, ixs: [ix([submitter, request, seat, attestation, buffer], cat(Uint8Array.of(L.L.tags.COMMIT), unhex(S.data), unhex(R.pad), unhex(R.salt)))] },
     { slot: created + 4, ixs: [ix([submitter, request, seat], cat(Uint8Array.of(L.L.tags.RELEASE), unhex(R.masked), token))] },
   ];
   const seatAcct = { pk: unhex(F.release.pk), height: F.release.height, epoch: 0, genesis: b58(S.genesis) };
@@ -479,35 +479,39 @@ test("a request rebuilt from its instructions alone: the seat's endorsement veri
   assert.equal(o.jorts.ok, true, "the endorsement verifies under the seat's key");
   assert.equal(o.jorts.leaf, R.leaf);
   assert.equal(o.context.ok, true);
-  assert.ok(o.checks.lockOk && o.checks.rOk && o.checks.padOk && o.checks.satsOk);
+  assert.ok(o.checks.lockOk && o.checks.padOk && o.checks.satsOk);
+  assert.equal(hex(o.respCommit), hex(keccak256(records)), "R: the program's hash of the records the Writes left");
+  assert.equal(o.checks.rOk, null, "no request account read: nothing stored to hold R against");
   assert.equal(o.servingSeat, seat);
   assert.equal(String(o.instance), R.instance);
   assert.equal(String(o.attempt), String(R.attempt), "the attempt is the number of Reopens before the Commit");
   assert.equal(String(o.commitBy), R.commit_by);
   assert.equal(String(o.releaseEnd), R.release_end);
-  const others = (x) => [x.checks.lockOk, x.checks.rOk, x.checks.padOk, x.checks.satsOk, x.context.ok];
+  const others = (x) => [x.checks.lockOk, x.checks.padOk, x.checks.satsOk, x.context.ok];
   // Each piece changed alone fails its own check, and only it.
   const otherLock = Uint8Array.from(good);
   otherLock[0] ^= 1;
   const o2 = open(ledger(otherLock));
   assert.equal(o2.jorts.ok, false, "a lock the seat did not sign");
   assert.equal(o2.checks.lockOk, false, "and the token no longer opens it");
-  assert.ok(o2.checks.rOk && o2.checks.padOk && o2.checks.satsOk);
+  assert.ok(o2.checks.padOk && o2.checks.satsOk);
   const otherBy = Uint8Array.from(good);
   otherBy.set(le(BigInt(R.commit_by) + 1n, 8), 32);
   const o5 = open(ledger(otherBy));
   assert.equal(o5.jorts.ok, false, "a commit-by slot the seat did not sign");
-  assert.deepEqual(others(o5), [true, true, true, true, true]);
+  assert.deepEqual(others(o5), [true, true, true, true]);
   assert.equal(o5.releaseEnd, o5.commitBy + BigInt(L.L.request_consts.RELEASE_WINDOW_SLOTS));
   const o6 = open(ledger(good, { created: Number(R.instance) + 1 }));
   assert.equal(o6.jorts.ok, false, "another instance of the request at its address");
-  assert.deepEqual(others(o6), [true, true, true, true, true]);
+  assert.deepEqual(others(o6), [true, true, true, true]);
   const o7 = open(ledger(good, { reopens: Number(R.attempt) - 1 }));
   assert.equal(o7.jorts.ok, false, "another attempt of the request: one Reopen fewer");
-  assert.deepEqual(others(o7), [true, true, true, true, true]);
-  const o3 = open(ledger(good, { commitR: new Uint8Array(32) }));
-  assert.equal(o3.checks.rOk, false, "records that are not the committed R");
-  assert.equal(o3.jorts.ok, false, "and not the R the seat endorsed");
+  assert.deepEqual(others(o7), [true, true, true, true]);
+  const otherRecords = Uint8Array.from(records);
+  otherRecords[otherRecords.length - 1] ^= 1;
+  const o3 = open(ledger(good, { written: otherRecords }));
+  assert.equal(o3.jorts.ok, false, "records whose R the seat did not endorse");
+  assert.equal(o3.checks.rOk, null, "no request account read: R is checked by the seat's signature alone");
   assert.ok(o3.checks.lockOk && o3.checks.padOk && o3.checks.satsOk);
   const t = unhex(R.token);
   t[31] ^= 1;
@@ -531,7 +535,7 @@ test("a sealed request decodes: its statement (kind 4), its Commit with the pad 
   assert.equal(c.sealed, true);
   assert.equal(hex(c.sealed_pad), S.sealed_pad);
   assert.equal(c.pad, undefined, "a sealed Commit posts no pad");
-  assert.equal(hex(c.resp_commit), S.resp_commit);
+  assert.equal(c.resp_commit, undefined, "and no R: the program hashes the buffer");
   assert.equal(hex(c.statement.masked_commit), S.masked_commit);
   const d = unhex(S.request);
   assert.equal(L.kind(d).kind, "request");
@@ -550,9 +554,9 @@ test("a sealed request decodes: its statement (kind 4), its Commit with the pad 
   // The release checks as the program's Release made them: the masked secret opens the commitment;
   // another does not.
   const masked = unhex(S.masked), token = unhex(F.release.token), lock = unhex(F.release.lock), records = unhex(F.release.records);
-  const ok = sealedChecks({ masked, token, lock, records, statement: st, respCommit: c.resp_commit, domains: L.L.domains });
+  const ok = sealedChecks({ masked, token, lock, records, statement: st, respCommit: unhex(S.resp_commit), domains: L.L.domains });
   assert.deepEqual([ok.maskedOk, ok.rOk, ok.lockOk], [true, true, true]);
   const bad = masked.slice();
   bad[0] ^= 1;
-  assert.equal(sealedChecks({ masked: bad, token, lock, records, statement: st, respCommit: c.resp_commit, domains: L.L.domains }).maskedOk, false);
+  assert.equal(sealedChecks({ masked: bad, token, lock, records, statement: st, respCommit: unhex(S.resp_commit), domains: L.L.domains }).maskedOk, false);
 });

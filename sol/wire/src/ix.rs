@@ -472,43 +472,36 @@ impl<'a> CreateRequest<'a> {
     }
 }
 
-/// [`COMMIT`] data: `1 + 355 + 32 + 32 + 32` bytes: the statement, the prover's pad and the salt
-/// that open the statement's pad commitment, and the response commitment `R` the buffer's records
-/// must hash to ([`pqtlsn_wire::records::buffer_commitment`] of the records the prover commits).
-pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 96;
+/// [`COMMIT`] data: `1 + 355 + 32 + 32` bytes: the statement and the prover's pad and the salt that
+/// open the statement's pad commitment. The response commitment `R` is not in it: the program
+/// hashes the buffer's records ([`pqtlsn_wire::records::buffer_commitment`]) and stores that.
+pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 64;
 
-/// [`COMMIT`] data of a sealed request: `1 + 355 + 80 + 32` bytes: the statement (kind 4), the
+/// [`COMMIT`] data of a sealed request: `1 + 355 + 80` bytes: the statement (kind 4) and the
 /// prover's pad sealed to the request's recipient
 /// ([`crate::account::request::SEALED_PAD_LEN`] bytes, under [`crate::release::sealed_pad_info`]
-/// and the statement digest; the program stores it and does not read it) and `R`.
-pub const COMMIT_SEALED_LEN: usize = 1 + STATEMENT_LEN + crate::account::request::SEALED_PAD_LEN + 32;
+/// and the statement digest; the program stores it and does not read it).
+pub const COMMIT_SEALED_LEN: usize = 1 + STATEMENT_LEN + crate::account::request::SEALED_PAD_LEN;
 
 /// [`COMMIT`] data of a sealed request ([`COMMIT_SEALED_LEN`]).
 #[must_use]
-pub fn commit_sealed(
-    out: &mut [u8],
-    statement: &[u8],
-    sealed_pad: &[u8; crate::account::request::SEALED_PAD_LEN],
-    resp_commit: &[u8; 32],
-) -> Option<usize> {
+pub fn commit_sealed(out: &mut [u8], statement: &[u8], sealed_pad: &[u8; crate::account::request::SEALED_PAD_LEN]) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[COMMIT])?;
     put(out, &mut at, statement)?;
     put(out, &mut at, sealed_pad)?;
-    put(out, &mut at, resp_commit)?;
     Some(at)
 }
 
 /// [`COMMIT`] data for `statement`, the bytes of a `pqtlsn/statement` (355 for the kind 2 the
 /// program takes; another kind's length is written as given and refused by the program).
 #[must_use]
-pub fn commit(out: &mut [u8], statement: &[u8], pad: &[u8; 32], salt: &[u8; 32], resp_commit: &[u8; 32]) -> Option<usize> {
+pub fn commit(out: &mut [u8], statement: &[u8], pad: &[u8; 32], salt: &[u8; 32]) -> Option<usize> {
     let mut at = 0;
     put(out, &mut at, &[COMMIT])?;
     put(out, &mut at, statement)?;
     put(out, &mut at, pad)?;
     put(out, &mut at, salt)?;
-    put(out, &mut at, resp_commit)?;
     Some(at)
 }
 

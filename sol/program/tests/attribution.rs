@@ -70,11 +70,11 @@ mod err {
     pub const SATS: u32 = 9;
     pub const TOO_EARLY: u32 = 13;
     pub const SEAT_EXPIRED: u32 = 19;
+    pub const PAD: u32 = 21;
     pub const TEMPLATE: u32 = 23;
     pub const MODE: u32 = 24;
     pub const BUFFER: u32 = 25;
     pub const NOT_NAMED: u32 = 27;
-    pub const RESPONSE: u32 = 31;
     pub const LOCK: u32 = 34;
     pub const SEATS: u32 = 35;
     pub const LATE: u32 = 36;
@@ -735,7 +735,7 @@ impl World {
     /// `Commit` of `s` by `p` with seat account `seat`; with the bond's accounts if `bonded`.
     fn commit_ix(&self, p: &Address, req: &Address, seat: &Address, s: &Session, bonded: bool) -> Instruction {
         let mut data = vec![0u8; ix::COMMIT_LEN];
-        ix::commit(&mut data, &s.statement, &s.pad, &s.salt, &s.resp_commit()).unwrap();
+        ix::commit(&mut data, &s.statement, &s.pad, &s.salt).unwrap();
         let record = pda(&[wa::ATTEST_SEED, seat.as_ref()]);
         let mut accounts = vec![AccountMeta::new_readonly(*p, true), wm(*req), wm(*seat), rm(record), wm(buffer_address(p, req))];
         if bonded {
@@ -1018,13 +1018,13 @@ fn p8_a_sitter_holds_nothing_the_next_commit_lands() {
     let a = w.seat(0);
     let (sitter, p) = (w.provers[0].insecure_clone(), w.provers[1].insecure_clone());
     let req = w.create(&w.terms(10)).unwrap();
-    // The sitter uploads a whole endorsed session and sends a `Commit` whose `R` is not its
-    // buffer's.
+    // The sitter uploads a whole endorsed session and sends a `Commit` whose pad does not open
+    // the statement's pad commitment.
     let s = w.honest(&req, &sitter.pubkey(), &a, 10, true);
     let e = w.endorse(0, &req, &s);
     w.upload(&sitter, &req, &e, &s.records).unwrap();
-    let wrong = Session { records: [&s.records[..], b"x"].concat(), ..s.clone() };
-    assert_eq!(code(w.commit(&sitter, &req, &a, &wrong, false)), err::RESPONSE);
+    let wrong = Session { pad: [0x5a; 32], ..s.clone() };
+    assert_eq!(code(w.commit(&sitter, &req, &a, &wrong, false)), err::PAD);
     assert_eq!(w.state(&req), rq::OPEN);
     // A stranger cannot close the sitter's upload while the request is open (nor the sitter's
     // honest neighbour anyone's).
@@ -1816,8 +1816,8 @@ fn an_endorsement_of_a_closed_request_does_not_commit_its_successor_at_the_addre
 }
 
 /// Fix 3 (GLM construction D): the endorsement names `R` of the records the seat was shown. A
-/// `Commit` of other records under it is refused at the signature (the instruction's `R` the other
-/// records') or at the buffer (the instruction's `R` the endorsed one): nothing moves, the leaf is
+/// `Commit` of other records under it is refused at the signature (the program takes `R` from the
+/// buffer's records, not from the instruction): nothing moves, the leaf is
 /// untaken. The endorsed records then commit.
 #[test]
 fn a_commit_of_other_records_than_the_endorsed_ones_is_refused() {
@@ -1835,8 +1835,8 @@ fn a_commit_of_other_records_than_the_endorsed_ones_is_refused() {
     let forged = Session { records: other.clone(), ..s.clone() };
     w.upload(&p, &req, &bytes, &other).unwrap();
     let tokens = w.balance(&w.token(&pk));
-    assert_eq!(code(w.commit(&p, &req, &a, &forged, true)), err::SIGNATURE, "other records, their own R");
-    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), err::RESPONSE, "other records, the endorsed R");
+    assert_eq!(code(w.commit(&p, &req, &a, &forged, true)), err::SIGNATURE, "other records");
+    assert_eq!(code(w.commit(&p, &req, &a, &s, true)), err::SIGNATURE, "other records, whatever session the prover names");
     assert_eq!(w.state(&req), rq::OPEN);
     assert!(!w.leaf_taken(&a, leaf));
     assert_eq!(w.balance(&w.token(&pk)), tokens, "no bond moved");
@@ -2951,7 +2951,7 @@ impl World {
     /// The sealed `Commit` of `s` by `p` with seat account `seat`, carrying `sealed_pad`.
     fn commit_sealed_ix(&self, p: &Address, req: &Address, seat: &Address, s: &Session, sealed_pad: &[u8; rq::SEALED_PAD_LEN]) -> Instruction {
         let mut data = vec![0u8; ix::COMMIT_SEALED_LEN];
-        ix::commit_sealed(&mut data, &s.statement, sealed_pad, &s.resp_commit()).unwrap();
+        ix::commit_sealed(&mut data, &s.statement, sealed_pad).unwrap();
         let record = pda(&[wa::ATTEST_SEED, seat.as_ref()]);
         let accounts = vec![AccountMeta::new_readonly(*p, true), wm(*req), wm(*seat), rm(record), wm(buffer_address(p, req))];
         Instruction { program_id: PROGRAM, accounts, data }

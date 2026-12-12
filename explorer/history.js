@@ -233,7 +233,8 @@ function committed(g, L, commit, { program, request, instance, attempt, seat }) 
   const statementDigest = keccak256(commit.d.statementBytes);
   const context = contextCheck(g, L, { program, request, genesis: seat?.genesis ?? null }, commit);
   const buf = rebuildBuffer(g, L, commit);
-  const respCommit = commit.d.resp_commit;
+  // R: the program hashes the buffer's records at Commit (the instruction does not carry it).
+  const respCommit = keccak256(buf.records);
   const commitBy = buf.commitBy;
   const releaseEnd = commitBy + BigInt(L.L.request_consts.RELEASE_WINDOW_SLOTS);
   // The seat's Jorts signature on its endorsement: if it verifies, the seat signed this statement
@@ -250,7 +251,7 @@ function committed(g, L, commit, { program, request, instance, attempt, seat }) 
     jorts = { leaf, ok: leaf !== null, digest, epoch: seat.epoch };
   }
   const commitSlot = commit.slot != null ? BigInt(commit.slot) : null;
-  return { statement, statementDigest, context, buffer: buf, jorts, servingSeat, submitter: context.submitter, engine: statement.engine, instance, attempt, commitBy, releaseEnd, commitSlot };
+  return { statement, statementDigest, respCommit, context, buffer: buf, jorts, servingSeat, submitter: context.submitter, engine: statement.engine, instance, attempt, commitBy, releaseEnd, commitSlot };
 }
 
 /** The attempts a Reopen ended (`g.reopened`), each as the ledger says it went: what its Commit put
@@ -276,7 +277,8 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   const attempt = account ? account.head.ATTEMPT : g.attempt;
   const base = committed(g, L, g.commit, { program, request, instance, attempt, seat });
   const { statement, statementDigest, buffer: buf, commitBy } = base;
-  const respCommit = g.commit.d.resp_commit;
+  // The R the request account stores, when it is read: the rebuilt records are checked against it.
+  const respCommit = account ? account.head.RESP_COMMIT : null;
   if (!g.release) return { stage: "unreleased", ...base };
   // A sealed request: its pad was sealed to the recipient at Commit, never posted, so nothing is
   // opened here; the release is checked as the program checked it, against the masked commitment.
@@ -284,7 +286,7 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
     const checks = sealedChecks({ masked: g.release.d.masked, token: g.release.d.token, lock: buf.lock, records: buf.records, statement, respCommit, domains: L.L.domains });
     const recipient = account ? account.head.RECIPIENT : g.create?.d?.recipient ?? null;
     const accountOk = account
-      ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), r: eq(respCommit, account.head.RESP_COMMIT), lock: eq(buf.lock, account.head.RELEASE_LOCK), masked: eq(g.release.d.masked, account.head.MASKED) }
+      ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), r: eq(base.respCommit, account.head.RESP_COMMIT), lock: eq(buf.lock, account.head.RELEASE_LOCK), masked: eq(g.release.d.masked, account.head.MASKED) }
       : null;
     return { stage: "sealed", ...base, checks, recipient, sealedPad: g.commit.d.sealed_pad, nRecords: tile(buf.records).records?.length ?? null, accountOk, program, request };
   }
@@ -322,7 +324,7 @@ export function openFromLedger(g, L, { account = null, program, request, seat = 
   const http = splitHttp(opened.plaintext);
   const nRecords = t.records.length;
   const accountOk = account
-    ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), n: account.head.N_RECORDS === nRecords, r: eq(respCommit, account.head.RESP_COMMIT), lock: eq(buf.lock, account.head.RELEASE_LOCK), commitBy: account.head.COMMIT_BY === commitBy }
+    ? { stmt: eq(statementDigest, account.head.STATEMENT_DIGEST), n: account.head.N_RECORDS === nRecords, r: eq(base.respCommit, account.head.RESP_COMMIT), lock: eq(buf.lock, account.head.RELEASE_LOCK), commitBy: account.head.COMMIT_BY === commitBy }
     : null;
   return { stage: "released", ...base, checks, records: t.records, opened, http, suiteOk, nRecords, accountOk, program, request, check, shape, requests, limits, crossing, over };
 }

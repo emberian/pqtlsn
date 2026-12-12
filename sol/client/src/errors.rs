@@ -94,7 +94,6 @@ pub const BASE: &[(u32, &str, &str)] = &[
     (28, "KEY_USED", "a seat created with, or rotating to, a Jorts key the program accepted before"),
     (29, "BUILDER", "the builders' account is not the build's associated DREGG account, or does not exist or take a transfer"),
     (30, "ATTESTATION", "an attested-seat instruction refused: the quote, the collateral or the binding did not check (the log names why)"),
-    (31, "RESPONSE", "at Commit, the buffer does not hash to the response commitment signed: a write is missing or not the submitter's"),
     (32, "SEAT_ATTESTED", "RotateSeatRoot of an attested seat: its key is the one its attestation names"),
     (33, "ATTESTATION_LAPSED", "the attested seat's last registration no longer counts: it registers a fresh quote first"),
     (34, "LOCK", "the release token does not open the release lock the serving seat's endorsement signed"),

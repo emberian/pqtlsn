@@ -14,7 +14,7 @@ import { createCipheriv } from "node:crypto";
 import { tile, openRecords, chainOutcome } from "../tls.js";
 import { trafficKeyIv, nextTrafficSecret, keccak256 } from "../crypto.js";
 import { extractor } from "../extract.js";
-import { Layouts, b58encode, cat } from "../codec.js";
+import { Layouts, b58encode, cat, hex } from "../codec.js";
 import { gather, openFromLedger, wholeHistory } from "../history.js";
 
 const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
@@ -153,7 +153,7 @@ function closedLedger(check, records, chunk = records.length) {
   const ixs = [[[PAYER, PAYER, REQUEST, ESCROW, OTHER, OTHER, OTHER, OTHER, OTHER, SEAT], create]];
   ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(0), new Uint8Array(atRecords))]);
   for (let at = 0; at < records.length; at += chunk) ixs.push([[PAYER, REQUEST, BUFFER], cat(Uint8Array.of(L.tags.WRITE), u32(atRecords + at), records.subarray(at, at + chunk))]);
-  ixs.push([[PAYER, REQUEST, SEAT, OTHER, BUFFER], cat(Uint8Array.of(L.tags.COMMIT), unhex(FX.statement.data), pad, new Uint8Array(32), keccak256(records))]);
+  ixs.push([[PAYER, REQUEST, SEAT, OTHER, BUFFER], cat(Uint8Array.of(L.tags.COMMIT), unhex(FX.statement.data), pad, new Uint8Array(32))]);
   ixs.push([[PAYER, REQUEST, SEAT], cat(Uint8Array.of(L.tags.RELEASE), SECRET.map((x, i) => x ^ pad[i]), new Uint8Array(32))]);
   return ixs.map(([accounts, data], i) => {
     const keys = [...accounts.filter((a, j) => accounts.indexOf(a) === j), PROGRAM];
@@ -190,7 +190,7 @@ test("a closed request's response is opened from the ledger under the check its 
     const events = await wholeHistory(ledgerRpc(closedLedger(check, records)), LL, PROGRAM, REQUEST);
     const o = openFromLedger(gather(events, REQUEST), LL, { program: PROGRAM, request: REQUEST });
     assert.equal(o.stage, "released");
-    assert.equal(o.checks.rOk, true, "R is the records' Keccak-256, as the Commit carried it");
+    assert.equal(hex(o.respCommit), hex(keccak256(records)), "R is the Keccak-256 of the records the Writes left in the buffer");
     assert.equal(o.check, check);
     assert.deepEqual(o.opened.verdict, want, `check ${check}`);
   }

@@ -277,7 +277,7 @@ fn main() {
     let ssb = ss.to_bytes();
     let sealed_pad = [0xa5u8; rq::SEALED_PAD_LEN];
     let mut cd = vec![0u8; ix::COMMIT_SEALED_LEN];
-    let n = ix::commit_sealed(&mut cd, &ssb, &sealed_pad, &resp_commit).expect("encodes");
+    let n = ix::commit_sealed(&mut cd, &ssb, &sealed_pad).expect("encodes");
     cd.truncate(n);
     let recipient = [0x3e; 32];
     let mut sr = vec![0u8; rq::QUERY + rq::QUERY_SIZE + 64];

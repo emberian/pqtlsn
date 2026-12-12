@@ -138,16 +138,15 @@ impl Commitment<'_> {
     }
 
     /// `Commit`: `[submitter s, request w, seat w, attestation, buffer w]` and, bonded,
-    /// `[prover_token w, escrow w, mint, token_program]`; the statement, the opening (the pad and
-    /// salt, or the sealed pad) and `Keccak-256` of the records. `attestation` is the seat's record address
+    /// `[prover_token w, escrow w, mint, token_program]`; the statement and the opening (the pad
+    /// and salt, or the sealed pad); the program hashes the buffer's records itself (`R`). `attestation` is the seat's record address
     /// (`["attest", seat]`), which the program reads only for an attested seat.
     #[must_use]
     pub fn commit(&self) -> Instruction {
-        let r = pqtlsn_wire::records::buffer_commitment(&pqtlsn_crypto::keccak::Keccak256, &[self.records]);
-        let mut d = vec![0u8; 1 + self.statement.len() + rq::SEALED_PAD_LEN + 32];
+        let mut d = vec![0u8; 1 + self.statement.len() + rq::SEALED_PAD_LEN];
         let n = match &self.opening {
-            Opening::Posted { pad, salt } => ix::commit(&mut d, self.statement, pad, salt, &r),
-            Opening::Sealed { sealed_pad } => ix::commit_sealed(&mut d, self.statement, sealed_pad, &r),
+            Opening::Posted { pad, salt } => ix::commit(&mut d, self.statement, pad, salt),
+            Opening::Sealed { sealed_pad } => ix::commit_sealed(&mut d, self.statement, sealed_pad),
         }
         .expect("sized for the statement");
         d.truncate(n);
@@ -607,7 +606,7 @@ mod tests {
             assert!(window >= last, "{len} bytes: never shorter for more bytes");
             last = window;
         }
-        // Legacy: the 908-byte endorsement and the `Commit` never fit one transaction beside the
+        // Legacy: the 1,028-byte endorsement and the `Commit` never fit one transaction beside the
         // buffer's creation, so even one small record is two waves.
         assert_eq!((upload_waves(22), commit_window(22)), (2, COMMIT_BASE + 2 * (WAVE_SLOTS + LAND_SLOTS)));
         assert_eq!(commit_window(22), 291);
@@ -683,11 +682,12 @@ mod tests {
                 assert_eq!(last.data[0], ix::COMMIT, "{what}: Commit last");
                 assert_eq!(all.iter().filter(|i| i.program == [2; 32] && i.data[0] == ix::COMMIT).count(), 1, "{what}: one Commit");
                 assert_eq!(&last.data[1..1 + STATEMENT_LEN], &statement[..]);
-                assert_eq!(last.accounts.len(), if bonded { 8 } else { 4 }, "{what}");
+                assert_eq!(last.accounts.len(), if bonded { 9 } else { 5 }, "{what}");
                 assert!(last.accounts[2].writable && last.accounts[2].address == [4; 32], "{what}: the seat, writable (its leaf is marked)");
+                assert_eq!(last.accounts[3].address, attestation_address(&[2; 32], &[4; 32]), "{what}: the seat's attestation record");
                 if bonded {
-                    assert_eq!(last.accounts[4].address, bond.prover_token);
-                    assert_eq!(last.accounts[7].address, soltx::TOKEN_2022);
+                    assert_eq!(last.accounts[5].address, bond.prover_token);
+                    assert_eq!(last.accounts[8].address, soltx::TOKEN_2022);
                 }
                 // Commit goes in the last stage, after every write of earlier stages landed.
                 assert!(plan.last().unwrap().len() == 1 && plan.last().unwrap()[0].last().unwrap().data[0] == ix::COMMIT, "{what}");

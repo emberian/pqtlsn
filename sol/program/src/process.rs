@@ -104,10 +104,9 @@ pub mod err {
     /// An attested-seat instruction refused (`attest`): the quote, the collateral or the binding
     /// did not check; the log names why.
     pub const ATTESTATION: u32 = 30;
-    /// At `Commit`, the buffer's records do not hash to the response commitment the submitter
-    /// signs: a write missing or not the submitter's (an RPC endpoint that reported a write it
-    /// dropped).
-    pub const RESPONSE: u32 = 31;
+    // 31 retired (a buffer whose records do not hash to the `R` in `Commit`'s data: `R` is the
+    // hash of the buffer's records now, and a write missing shows as the endorsement's
+    // `SIGNATURE`).
     /// `RotateSeatRoot` of an attested seat (`account::seat::ATTESTED_UNTIL` not zero): its key is
     /// the one its attestation names, for good.
     pub const SEAT_ATTESTED: u32 = 32;
@@ -864,8 +863,8 @@ fn derived(id: &Address, maker: &Address, seed: &[u8; 32], a: &AccountView) -> P
 ///    an endorsement and at most the request's byte limit ([`rq::MAX_RESPONSE_BYTES`]) and one
 ///    record ([`rq::MAX_RECORD`]) of records that tile, within the request's limits or crossing one
 ///    at the last record (`pqtlsn_wire::records::over_limit`, recorded in [`rq::OVER`]: the server
-///    sent more and the prover stopped at the record that crossed) ([`err::BUFFER`]), and
-///    `Keccak-256` of the records is the `R` the submitter signs here ([`err::RESPONSE`]);
+///    sent more and the prover stopped at the record that crossed) ([`err::BUFFER`]); `R` is
+///    `Keccak-256` of the records;
 /// 6. the slot is strictly before the commit-by slot beside the endorsement, which is at most the
 ///    deadline ([`err::LATE`]), and the seat's key does not expire before the release end that
 ///    slot sets ([`rq::release_end`], [`err::SEAT_EXPIRED`]): the seat is still waiting for this
@@ -909,9 +908,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     if d.len() != if sealed { ix::COMMIT_SEALED_LEN - 1 } else { ix::COMMIT_LEN - 1 } {
         return Err(BAD);
     }
-    let (bytes, rest) = d.split_at(SHARED_LEN);
-    let (opening, r_bytes) = rest.split_at(rest.len() - 32);
-    let want: [u8; 32] = ix_arr(r_bytes, 0)?;
+    let (bytes, opening) = d.split_at(SHARED_LEN);
     let s = Statement::from_bytes(bytes).map_err(|_| e(err::STATEMENT))?;
     let (slot, unix) = chain::clock()?;
     let req_addr = Address::new_from_array(*req.address().as_array());
@@ -972,7 +969,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     own_buffer(id, &req_addr, submitter.address(), buffer)?;
     let most = max_bytes as usize + rq::MAX_RECORD as usize;
     let records_len = buffer.data_len().checked_sub(rq::BUFFER_RECORDS).filter(|n| (1..=most).contains(n)).ok_or(e(err::BUFFER))?;
-    let (lock, commit_by, n_records, over) = {
+    let (lock, commit_by, n_records, over, want) = {
         let b = buffer.try_borrow()?;
         if b[..rq::BUFFER_HEAD].iter().any(|x| *x != 0) {
             return Err(e(err::BUFFER));
@@ -986,9 +983,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
             pqtlsn_wire::records::Over::Crossed { .. } => 1,
             pqtlsn_wire::records::Over::Past => return Err(e(err::BUFFER)),
         };
-        if SolKeccak.hashv(&[records]) != want {
-            return Err(e(err::RESPONSE));
-        }
+        let want = SolKeccak.hashv(&[records]);
         let en = release::endorsement_parts(&b[rq::BUFFER_HEAD..rq::BUFFER_RECORDS]).ok_or(e(err::BUFFER))?;
         // The seat's bound, in slots: it waits for this commitment, token kept, until its
         // finalized view passes `commit_by`, and can release it until `release_end(commit_by)`.
@@ -1014,7 +1009,7 @@ fn commit(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let height = st::height_of(&seat.try_borrow()?).ok_or(STATE)?;
         let sig = en.signature(height).ok_or(e(err::SIGNATURE))?;
         sign_once(&mut seat.try_borrow_mut()?, &endorsement.digest(&SolKeccak), sig, true)?;
-        (*en.lock, en.commit_by, n_records, over)
+        (*en.lock, en.commit_by, n_records, over, want)
     };
     buffer.try_borrow_mut()?[..rq::BUFFER_HEAD].copy_from_slice(req_addr.as_ref());
     {

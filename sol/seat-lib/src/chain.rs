@@ -3360,7 +3360,8 @@ mod tests {
         }
         let (acct, sub, token) = ([1; 32], [2; 32], [0x70; 32]);
         let lock = pqtlsn_sol_wire::release::lock(&pqtlsn_crypto::keccak::Keccak256, &token);
-        // Committed at slot 0 with a commit-by slot of 400: the window ends at slot 1,000.
+        // Committed at slot 0 with a commit-by slot of 400: the window ends `RELEASE_WINDOW_SLOTS`
+        // after it.
         let e = Endorsement {
             program_id: [0; 32],
             request: acct,
@@ -3373,7 +3374,7 @@ mod tests {
             commit_by: 400,
         };
         let end = request::release_end(e.commit_by);
-        assert_eq!(end, 1_000);
+        assert_eq!(end, 400 + request::RELEASE_WINDOW_SLOTS);
         let committed = || {
             let chain = FakeChain::default();
             chain.add_seat([9; 32], [8; 32], [5; 40], 10, b"link key");
@@ -4316,8 +4317,9 @@ mod tests {
     /// `release_end` nothing acts; after it and before the deadline only `Reopen` does (`Settle`
     /// waits for the deadline): the request is OPEN for attempt 1 and the silent seat is struck.
     /// Then: the struck seat refuses at its hello and at its endorsement; its journaled session is
-    /// owed nothing; the second seat's endorsement of attempt 0 (a large response, so its commit-by
-    /// slot is still ahead) is refused by the prover before it sends anything and by `Commit`;
+    /// owed nothing; the second seat's endorsement of attempt 0 (a large response, the longest
+    /// commit window) is refused by the prover before it sends anything and by `Commit`, its
+    /// window closed as every earlier attempt's is once `Reopen` may act;
     /// the second seat serves attempt 1 and releases. Under the asymmetric engine the same silence
     /// reopens the request and strikes nobody.
     #[test]
@@ -4341,7 +4343,7 @@ mod tests {
         };
         let other = [0x66; 32];
         // Attempt 0: the second seat endorses a large response for another prover first (its
-        // commit-by slot one large window ahead), then the first seat's session commits.
+        // commit-by slot the longest window ahead), then the first seat's session commits.
         let full = || {
             let len = (1usize << 14) + 1 + 16;
             let mut r = vec![23, 3, 3, (len >> 8) as u8, len as u8];
@@ -4378,7 +4380,11 @@ mod tests {
             resp_commit: resp(&full()),
             ..endorsed(&chain, &m_old, &full(), &old)
         };
-        assert!(e_old.commit_by > end + 1, "still ahead: only the attempt refuses it");
+        // An earlier attempt's commit-by slot is never ahead once `Reopen` acts: it is at most the
+        // longest commit window past a slot before the first `Commit`, the release end the
+        // release window past that `Commit`'s commit-by slot.
+        const _: () = assert!(request::MAX_COMMIT_WINDOW_SLOTS < request::RELEASE_WINDOW_SLOTS);
+        assert!(e_old.commit_by <= end + 1, "the earlier attempt's window has closed too");
         let sig_old = pqtlsn_sol_wire::release::endorsement_parts(&old).unwrap();
         assert_eq!(
             check_endorsement(&*chain, &e_old, &sig_old),
@@ -4399,8 +4405,8 @@ mod tests {
         };
         assert_eq!(
             FakeCommitter { chain: chain.clone(), submitter: solana_address(&other) }.commit(&s_old),
-            Err(MpcError::Refused("the program refused the seat's endorsement")),
-            "and Commit refuses it"
+            Err(MpcError::Refused("the program refused the commitment: LATE")),
+            "and Commit refuses it: its commit-by slot has passed (the program checks that before the signature)"
         );
         // The second seat serves attempt 1 and releases.
         let m2 = message_to(4, &ACCT, &submitter(), &SEAT2, Engine::Authenticated);

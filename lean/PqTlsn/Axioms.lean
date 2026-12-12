@@ -50,6 +50,7 @@ checked by `ci/lean_axioms.py`, which also requires every theorem the emitter na
 #print axioms PqTlsn.Circuit.Release.mask_eval
 #print axioms PqTlsn.Circuit.Release.padCommit_eval
 #print axioms PqTlsn.Circuit.Release.release_eval
+#print axioms PqTlsn.Circuit.Release.maskedCommit_eval
 #print axioms PqTlsn.Circuit.RequestTag.and2_circuit_eval
 #print axioms PqTlsn.Circuit.RequestTag.eq_circuit_eval
 #print axioms PqTlsn.Circuit.RequestTag.gate_circuit_eval

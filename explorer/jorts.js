@@ -73,7 +73,8 @@ export function verify(pk, height, digest, sig) {
  *  `seat_endorsement_message` table says, the integers (`instance`, the request's CREATED_SLOT;
  *  `attempt`, its ATTEMPT; `commit_by`) little-endian. `e` names every field: `program_id`,
  *  `request`, `instance`, `attempt`, `seat`, `statement_digest` (Keccak-256 of the statement
- *  `Commit` carried), `resp_commit` (its R), `lock`, `commit_by` (both from the buffer). */
+ *  `Commit` carried), `resp_commit` (R, Keccak-256 of the buffer's records), `lock`, `commit_by` (all
+ *  three from the buffer). */
 export function endorsementDigest(J, e) {
   const D = J.endorsement_digest, T = J.seat_endorsement_message;
   const parts = D.order.map((name) => {

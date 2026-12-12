@@ -334,7 +334,6 @@ async function viewTx(out, sig) {
 function ixFields(d) {
   switch (d.name) {
     case "COMMIT": return [["statement digest", h("span", { class: "hash" }, hex(keccak256(d.statementBytes)), ` (Keccak-256 of its ${d.statementBytes.length} bytes)`)],
-      ["response commitment R", h("span", { class: "hash" }, hex(d.resp_commit))],
       ...(d.sealed ? [["sealed pad", h("span", { class: "hash" }, hex(d.sealed_pad)), h("span", { class: "dim" }, " (the prover's pad sealed to the request's recipient: only its key opens it; the program stores it unread)")]]
         : [["pad", h("span", { class: "hash" }, hex(d.pad))], ["salt", h("span", { class: "hash" }, hex(d.salt))]]),
       ...statementRows(d.statement)];
@@ -649,7 +648,7 @@ function responseView(o, r, g, seatAddr, kept = [], listed = [], resultsData = n
       o.context.ok === null ? h("span", { class: "dim" }, "not checked here") : yes(o.context.ok, o.context.ok ? "is the statement's, as the program found at Commit" : "is not the statement's"), "."),
     endorsement(),
     h("li", { class: "check" }, `Then ${c ? o.buffer.records.length : 0} bytes of TLS records: R = Keccak-256(records) = `, h("span", { class: "hash" }, hex(c.R)), " ",
-      yes(c.rOk, "is the R the Commit carried"), o.accountOk ? [" and ", yes(o.accountOk.r, "the R the request account stores")] : "", "."),
+      c.rOk === null ? h("span", { class: "dim" }, "(the R the seat's endorsement names: its signature above checks it)") : yes(c.rOk, "is the R the request account stores"), "."),
     h("li", { class: "check" }, "The Commit posted the prover's pad ", h("span", { class: "hash" }, hex(g.commit.d.pad)), " and salt: Keccak-256(\"pqtlsn/pad\" ‖ pad ‖ salt) = ",
       h("span", { class: "hash" }, hex(c.padCommit)), " ", yes(c.padOk, "opens the pad commitment"), "."),
     h("li", { class: "check" }, "The seat released (", tx(g.release), ") its token ", h("span", { class: "hash" }, hex(g.release.d.token)), ": Keccak-256(\"",
@@ -728,7 +727,7 @@ function sealedView(o, g, seatAddr, listed, endorsement, tx) {
       ", and to the seat's masked secret, ", h("span", { class: "hash" }, hex(o.statement.masked_commit)), a ? [". Statement digest ", yes(a.stmt, "is the one the request account stores")] : "", "."),
     endorsement(),
     h("li", { class: "check" }, `Then ${o.buffer.records.length} bytes of TLS records${o.nRecords != null ? ` (${o.nRecords} records)` : ""}: R = Keccak-256(records) = `, h("span", { class: "hash" }, hex(c.R)), " ",
-      yes(c.rOk, "is the R the Commit carried"), a ? [" and ", yes(a.r, "the R the request account stores")] : "", "."),
+      c.rOk === null ? h("span", { class: "dim" }, "(the R the seat's endorsement names: its signature above checks it)") : yes(c.rOk, "is the R the request account stores"), "."),
     h("li", { class: "check" }, "In the pad's place the Commit carried the pad sealed to ", o.recipient ? h("span", { class: "addr" }, b58encode(o.recipient)) : "the request's recipient", ": ",
       h("span", { class: "hash" }, hex(o.sealedPad)), " (HPKE: X25519 to the recipient's Curve25519 key, HKDF-SHA256, ChaCha20-Poly1305). No pad is on-chain."),
     h("li", { class: "check" }, "The seat released (", tx(g.release), ") its token ", h("span", { class: "hash" }, hex(g.release.d.token)), ": it ", yes(c.lockOk, "opens the lock its endorsement signed"),

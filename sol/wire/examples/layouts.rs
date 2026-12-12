@@ -787,36 +787,35 @@ fn instructions(out: &mut String) {
         b.truncate(n);
         b
     };
-    let base = enc(&|o| ix::commit(o, &st, &z32, &z32, &z32));
+    let base = enc(&|o| ix::commit(o, &st, &z32, &z32));
     assert_eq!(base.len(), ix::COMMIT_LEN);
     derived(
         out,
         "`COMMIT` data",
         "`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 355 bytes), the prover's pad and the salt that open its pad \
-         commitment, and `R`, the Keccak-256 of the buffer's records. The seat's endorsement is in the buffer.",
+         commitment. The seat's endorsement is in the buffer; `R`, the Keccak-256 of the buffer's records, is the program's \
+         own hash of them.",
         &base,
         &[
-            ("statement", "355 (`pqtlsn/statement` kind 2)", enc(&|o| ix::commit(o, &[0xff; SHARED_LEN], &z32, &z32, &z32))),
-            ("pad", "32", enc(&|o| ix::commit(o, &st, &x32, &z32, &z32))),
-            ("salt", "32", enc(&|o| ix::commit(o, &st, &z32, &x32, &z32))),
-            ("resp_commit", "32 (R: Keccak-256 of the records)", enc(&|o| ix::commit(o, &st, &z32, &z32, &x32))),
+            ("statement", "355 (`pqtlsn/statement` kind 2)", enc(&|o| ix::commit(o, &[0xff; SHARED_LEN], &z32, &z32))),
+            ("pad", "32", enc(&|o| ix::commit(o, &st, &x32, &z32))),
+            ("salt", "32", enc(&|o| ix::commit(o, &st, &z32, &x32))),
         ],
         &[("tag", 0, 1, "u8")],
     );
     let z80 = [0u8; rq::SEALED_PAD_LEN];
-    let base = enc(&|o| ix::commit_sealed(o, &st, &z80, &z32));
+    let base = enc(&|o| ix::commit_sealed(o, &st, &z80));
     assert_eq!(base.len(), ix::COMMIT_SEALED_LEN);
     derived(
         out,
         "`COMMIT` data of a sealed request",
         "`ix::commit_sealed`: a kind-4 statement (355 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE \
          base mode, X25519, HKDF-SHA256, ChaCha20-Poly1305: `enc || ciphertext || tag`, under `release::sealed_pad_info` and \
-         the statement digest; the program stores it and never reads it), and `R`. No pad is posted.",
+         the statement digest; the program stores it and never reads it). No pad is posted.",
         &base,
         &[
-            ("statement", "355 (`pqtlsn/statement` kind 4)", enc(&|o| ix::commit_sealed(o, &[0xff; SHARED_LEN], &z80, &z32))),
-            ("sealed_pad", "80", enc(&|o| ix::commit_sealed(o, &st, &[0xff; rq::SEALED_PAD_LEN], &z32))),
-            ("resp_commit", "32 (R: Keccak-256 of the records)", enc(&|o| ix::commit_sealed(o, &st, &z80, &x32))),
+            ("statement", "355 (`pqtlsn/statement` kind 4)", enc(&|o| ix::commit_sealed(o, &[0xff; SHARED_LEN], &z80))),
+            ("sealed_pad", "80", enc(&|o| ix::commit_sealed(o, &st, &[0xff; rq::SEALED_PAD_LEN]))),
         ],
         &[("tag", 0, 1, "u8")],
     );

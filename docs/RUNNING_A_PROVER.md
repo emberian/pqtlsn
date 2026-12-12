@@ -56,11 +56,14 @@ has none unless asked. `--spki` pins the server's key (default: the key it prese
 lands, go to standard error; `--json` prints one object (request, state, value, receipt). The off-chain receipt is
 kept in `$PQTLSN_SOL_HOME/<profile>/receipts/<request>.pqtlsn`.
 
-**Prepared while the request is created.** For a new request, `ask` prepares its session with the first listed seat,
-when that seat is a daemon the profile dials, while the request's transaction lands: the links, base OTs,
-preprocessing and key share need no request. The session is bound to the request once it exists. A seat that
-prepares no session for this prover's key (one that does not list its pin and sets no puzzle for strangers) refuses
-it, and the session runs cold after the creation, as it would have.
+**Prepared while the request is created.** For a new request under the response check (`--check tags` or
+`tags-close`), `ask` prepares its session with the first listed seat, when that seat is a daemon the profile dials,
+while the request's transaction lands: the links, base OTs, preprocessing and key share need no request. The session
+is bound to the request once it exists. A seat that prepares no session for this prover's key (one that does not
+list its pin and sets no puzzle for strangers) refuses it, and the session runs cold after the creation, as it would
+have. An unchecked request is not prepared ahead: a prepared session makes the check's material whatever its request
+turns out to ask, about 21 MB more each way than an unchecked session, which costs more than the creation it overlaps
+(the table under "Sessions prepared ahead", below).
 
 **The response becomes public.** When the seat releases, the key and every ciphertext byte are on-chain:
 anyone can read the whole HTTP response. `ask` and `request create` say so and ask before they create the
@@ -227,6 +230,29 @@ with the same seat. A held session keeps its whole session's memory, about 1.4 G
 with the response check's material, which every prepared session holds since its request may demand the check.
 Nothing of it is written to disk; a restart drops every one. The answer line says "a session prepared ahead" and its
 JSON `"prepared": true`, with `session_s` counted from the bind.
+
+Measured on 2026-12-12 (seconds; three runs each, in order). A local validator, the base program and one seat ran on
+bb2 (Hetzner fsn1); the seat listed both provers' pins and held prepared sessions at its defaults (one per key, one
+in all, 600 s). The WAN prover ran on a Mac on a home uplink, 113-157 ms from the seat, reaching the validator's RPC
+through an SSH tunnel to bb2; the loopback prover ran on bb2. Requests ask `https://api.kraken.com/0/public/Time`;
+a pool request is created on bb2 and timed from its creation landing to FULFILLED (the prover polls every second);
+an `ask` is timed as a whole.
+
+| | cold | prepared ahead |
+|---|---|---|
+| WAN pool request, `tags+close` | 70.5, 75.4, 92.8 | 17.1, 17.4, 18.8 |
+| WAN pool request, unchecked | 46.1, 57.9, 71.1 | 10.2, 9.4, 9.9 |
+| WAN `ask --check tags-close` | 97.7, 90.5, 102.1 | 82.4, 73.2, 82.6 |
+| WAN `ask`, unchecked (prepared ahead before the rule above) | 50.7, 59.9, 44.7 | 63.7, 72.0, 61.5 |
+| loopback pool request, `tags+close` | 6.8, 6.9, 6.6 | 2.4, 3.1, 1.9 |
+| loopback `ask --check tags-close` | 9.5, 9.8, 8.8 | 8.9, 9.0, 9.7 |
+| loopback `ask`, unchecked (as above) | 6.9, 6.8, 6.4 | 8.4, 8.5, 9.0 |
+
+Over the WAN the preprocessing alone took 25-63 s of a cold session (45-59 s checked), and the response check 10-19 s
+more; a warm checked pool session ran 15.0 s from its bind (bind 0.15, garble-request 1.0, handshake 1.3, application
+keys 0.5, request 2.7, response check 7.1, release 2.1). A session took 43-110 s to prepare there, off the path; a seat
+with one place for a prepared session refuses the next one ("busy") while the bound one runs, and the pool asks again
+30 s later.
 
 **What it serves.** An OPEN pool request before its deadline that names this prover or none, offers at least
 `min_fee` (under the response check the greater of it and `min_fee_checked`) plus `min_fee_per_kb` for each started
