@@ -45,7 +45,7 @@ use crate::attest::{self, attestation_address, SeatArg};
 use crate::collateral::{post_collateral, KEEP_EVERY_S, KEEP_MAX_EVERY_S};
 use crate::ctx::{Ctx, Global};
 use crate::keeper::{self, KeepArgs, Keeper};
-use crate::net::{addr, Chain};
+use crate::net::addr;
 use crate::out::{b58, iso_date, Out};
 use crate::pcs::{self, CaType, TcbSet};
 use crate::profile::Res;

@@ -36,22 +36,30 @@ const noTape = (name) => !LIVE && readTape(new URL(name, import.meta.url), "EXPL
 const open_ = new Set();
 after(async () => { for (const close of open_) await close(); });
 
-async function open(route, tapeName, edit = null, query = "cluster=devnet") {
+/** The page at `#/route`, its RPC answered from recording `tapeName` (`edit(tape)` may change it);
+ *  `throttle(method, n)` (n: the call's number) may answer instead with `{ status, body }` (an
+ *  endpoint that limits or refuses), or null to let the call through. */
+async function open(route, tapeName, edit = null, query = "cluster=devnet", throttle = null) {
   const { chromium } = await import(PW);
   const srv = await serve();
   const browser = await chromium.launch();
   const close = async () => { open_.delete(close); await browser.close(); srv.close(); };
   open_.add(close);
   try {
-    return await load(browser, route, tapeName, edit, query, srv, close);
+    return await load(browser, route, tapeName, edit, query, srv, close, throttle);
   } catch (e) {
     await close();
     throw e;
   }
 }
 
-async function load(browser, route, tapeName, edit, query, srv, close) {
+async function load(browser, route, tapeName, edit, query, srv, close, throttle) {
   const page = await browser.newPage();
+  // Every status line the page shows, kept as it changes (window.__statuses).
+  await page.addInitScript(() => {
+    window.__statuses = [];
+    document.addEventListener("DOMContentLoaded", () => { const el = document.getElementById("status"); new MutationObserver(() => window.__statuses.push(el.textContent)).observe(el, { childList: true, characterData: true, subtree: true }); });
+  });
   const errors = [];
   // A live endpoint's HTTP 429 is logged by the browser and asked again by the page: not an error.
   page.on("console", (m) => { if (m.type() === "error" && !(LIVE && /status of 429/.test(m.text()))) errors.push(m.text()); });
@@ -67,6 +75,8 @@ async function load(browser, route, tapeName, edit, query, srv, close) {
     const req = JSON.parse(r.request().postData());
     calls.total++;
     calls.byMethod[req.method] = (calls.byMethod[req.method] || 0) + 1;
+    const t = throttle?.(req.method, calls.total);
+    if (t) return r.fulfill({ status: t.status, contentType: "application/json", body: JSON.stringify(t.body ?? {}) });
     const key = req.method + JSON.stringify(req.params);
     if (LIVE) {
       const res = await r.fetch();
@@ -291,4 +301,61 @@ test("a devnet link naming other program ids reads devnet's own, and says it ign
     assert.equal(await page.inputValue("#program"), "4K4rD8YTtMUHm4SSk9YgRTGjw1TsYoNsAtrbHFATKjbo");
     assert.match(await page.textContent("#cluster-note"), /This link tried to set program=, sol=, sentry=: ignored/);
   } finally { await done(); }
+});
+
+test("behind an endpoint that limits (HTTP 429 every third call) and refuses listings (HTTP 403): the overview says what it cannot list and offers a lookup, through which a request opens with every check passing", { skip: NO_PW || (LIVE && "replay only") || noTape("devnet-overview.json") || noTape(CLOSED.tape), timeout: 300000 }, async () => {
+  const seen = { listings: 0, limited: 0 };
+  // Mainnet's public endpoint to a web page answers getProgramAccounts, like everything, with this.
+  const throttle = (method, n) => {
+    if (method === "getProgramAccounts") { seen.listings++; return { status: 403, body: { jsonrpc: "2.0", id: 1, error: { code: 403, message: "Access forbidden" } } }; }
+    if (n % 3 === 0) { seen.limited++; return { status: 429, body: {} }; }
+    return null;
+  };
+  const both = (tape) => Object.assign(tape, readTape(new URL("devnet-overview.json", import.meta.url)).tape, readTape(new URL(CLOSED.tape, import.meta.url)).tape);
+  const { page, text, errors, unrecorded, done } = await open("", null, both, "cluster=devnet", throttle);
+  try {
+    assert.match(text, /✓ is devnet's/, "the cluster is read and checked");
+    assert.match(text, /This endpoint does not list a program's accounts \(getProgramAccounts: Access forbidden \(403\)\), so the lists of open requests and seats cannot be drawn here/);
+    assert.equal(seen.listings, 1, "asked once: a refusal is not asked again");
+    assert.ok(seen.limited > 0);
+    assert.ok((await page.evaluate(() => window.__statuses)).some((x) => /rate-limiting this page \(HTTP 429\): retrying in/.test(x)), "the page said it was retrying");
+    await page.fill("#lookup input", CLOSED.request);
+    await page.click("#lookup button");
+    await page.waitForFunction((r) => location.hash === `#/request/${r}` && document.body.dataset.done === "1", CLOSED.request, { timeout: 120000 });
+    const t = await page.textContent("main");
+    assert.match(t, /✓ opens the secret commitment of the statement/);
+    assert.match(t, /✓ verifies under the seat's key/);
+    assert.doesNotMatch(t, /✗/);
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors.filter((e) => !/status of (403|429)/.test(e)), []);
+  } finally {
+    await done();
+  }
+});
+
+test("a request by its requester and nonce: its address is derived (no listing) and opened", { skip: NO_PW || (LIVE && "replay only") || noTape("devnet-overview.json") || noTape(CLOSED.tape), timeout: 300000 }, async () => {
+  const both = (tape) => Object.assign(tape, readTape(new URL("devnet-overview.json", import.meta.url)).tape, readTape(new URL(CLOSED.tape, import.meta.url)).tape);
+  const { page, done } = await open("", null, both);
+  try {
+    // The closed request's CreateRequest names its requester and nonce; the page derives the address from them.
+    const tape = readTape(new URL(CLOSED.tape, import.meta.url)).tape;
+    const { requestAddress } = await import("../codec.js");
+    const { CLUSTERS: C } = await import("../clusters.js");
+    let found = null;
+    for (const [k, v] of Object.entries(tape)) {
+      if (!k.startsWith("getTransaction") || !v) continue;
+      const keys = v.transaction.message.accountKeys;
+      for (const signer of keys.slice(0, v.transaction.message.header.numRequiredSignatures)) for (let nonce = 0; nonce < 64 && !found; nonce++) if (requestAddress(C.devnet.programs.sol, signer, nonce) === CLOSED.request) found = { signer, nonce };
+      if (found) break;
+    }
+    assert.ok(found, "the requester and nonce of the recorded request");
+    const inputs = page.locator("#lookup input");
+    await inputs.nth(1).fill(found.signer);
+    await inputs.nth(2).fill(String(found.nonce));
+    await page.locator("#lookup button", { hasText: "open the request" }).click();
+    await page.waitForFunction((r) => location.hash === `#/request/${r}` && document.body.dataset.done === "1", CLOSED.request, { timeout: 120000 });
+    assert.match(await page.textContent("main"), /✓ opens the secret commitment of the statement/);
+  } finally {
+    await done();
+  }
 });

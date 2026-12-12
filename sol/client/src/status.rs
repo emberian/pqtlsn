@@ -481,12 +481,14 @@ pub const REQUEST_SLICE: usize = rq::ATTEMPT + 4;
 #[derive(Clone, Debug, Default)]
 pub struct Requests {
     pub seen: usize,
+    /// What the requests say of each watched seat.
+    pub per_seat: std::collections::BTreeMap<Address, SeatRequests>,
     pub stuck: Vec<Value>,
     pub findings: Vec<Finding>,
 }
 
 /// One request head (the first [`REQUEST_SLICE`] bytes), against the watched seats and
-/// requesters: stuck findings into `out`, and per-seat facts into `per_seat`.
+/// requesters: stuck findings and per-seat facts into `out`.
 pub fn request_findings(
     address: &Address,
     d: &[u8],
@@ -494,7 +496,6 @@ pub fn request_findings(
     stuck_slots: u64,
     seats: &[Address],
     requesters: &[Address],
-    per_seat: &mut std::collections::BTreeMap<Address, SeatRequests>,
     out: &mut Requests,
 ) {
     if d.len() < REQUEST_SLICE || d[..8] != rq::MAGIC {
@@ -514,14 +515,14 @@ pub fn request_findings(
         if !seats.contains(&s) {
             continue;
         }
-        let e = per_seat.entry(s).or_default();
+        let e = out.per_seat.entry(s).or_default();
         if d[rq::STRUCK] & (1 << i) != 0 && opened.saturating_add(pqtlsn_sol_wire::timing::DAY_SLOTS) >= now.slot {
             e.struck_recently += 1;
         }
     }
     if state == rq::COMMITTED && serving != [0; 32] {
         if seats.contains(&serving) {
-            per_seat.entry(serving).or_default().committed_release_ends.push(end);
+            out.per_seat.entry(serving).or_default().committed_release_ends.push(end);
         }
         if now.slot > end && ours {
             let subject = format!("request {}", base58(address));
@@ -782,7 +783,7 @@ pub fn daemon_findings(d: &DaemonWatch, seen: &DaemonSeen, now: i64) -> (Value, 
             }
         }
         let lines: Vec<Value> = tail.lines().filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).filter(Value::is_object).collect();
-        let recent = |v: &Value| v["t"].as_i64().map_or(true, |t| now * 1000 - t <= 3_600_000);
+        let recent = |v: &Value| v["t"].as_i64().is_none_or(|t| now * 1000 - t <= 3_600_000);
         if d.kind != DaemonKind::Relay {
             let errors: Vec<&Value> = lines
                 .iter()
@@ -921,7 +922,7 @@ impl Report {
     #[must_use]
     pub fn summary(&self) -> Vec<String> {
         let mut f: Vec<&Finding> = self.findings.iter().collect();
-        f.sort_by(|a, b| b.level.cmp(&a.level));
+        f.sort_by_key(|f| std::cmp::Reverse(f.level));
         f.iter().map(|f| format!("{} {} {}: {}", f.level.name().to_uppercase(), f.code, f.subject, f.detail)).collect()
     }
 
@@ -1062,11 +1063,7 @@ fn slot_ms(chain: &crate::net::Chain) -> u64 {
         slots += s["numSlots"].as_u64().unwrap_or(0);
         secs += s["samplePeriodSecs"].as_u64().unwrap_or(0);
     }
-    if slots == 0 {
-        typical
-    } else {
-        secs * 1000 / slots
-    }
+    (secs * 1000).checked_div(slots).unwrap_or(typical)
 }
 
 /// The newest transactions that name `seat`: the last one's time, and the last `Release`'s among
@@ -1224,21 +1221,20 @@ fn chain_part(ctx: &Ctx, w: &Watch, o: &Opts, r: &mut Report) -> Res<()> {
             "dataSlice": {"offset": 0, "length": REQUEST_SLICE},
             "filters": [{"memcmp": {"offset": 0, "bytes": base58(&rq::MAGIC)}}]}]),
     )?;
-    let mut per_seat = std::collections::BTreeMap::new();
     let mut reqs = Requests::default();
     let seat_addrs: Vec<Address> = seats.iter().map(|s| s.address).collect();
     for e in heads.as_array().into_iter().flatten() {
         let Some(a) = e["pubkey"].as_str().and_then(|s| addr("pubkey", s).ok()) else { continue };
         let Some(d) = e["account"]["data"][0].as_str().and_then(|s| pqtlsn_crypto::base64_decode(s.as_bytes())) else { continue };
-        request_findings(&a, &d, &now, stuck_slots, &seat_addrs, &requesters, &mut per_seat, &mut reqs);
+        request_findings(&a, &d, &now, stuck_slots, &seat_addrs, &requesters, &mut reqs);
     }
     r.requests = json!({"seen": reqs.seen, "stuck": reqs.stuck, "stuck_after_slots": stuck_slots});
-    r.findings.extend(reqs.findings);
+    r.findings.extend(std::mem::take(&mut reqs.findings));
     // Each seat.
     let roles = roles(&seats);
     for (s, role) in seats.iter().zip(&roles) {
         let probed = (o.probe && *role == Role::Current).then(|| s.endpoint.as_deref().map(|e| probe(e, o.probe_timeout))).flatten();
-        let (mut row, f) = seat_findings(s, *role, per_seat.get(&s.address).unwrap_or(&SeatRequests::default()), &now, probed);
+        let (mut row, f) = seat_findings(s, *role, reqs.per_seat.get(&s.address).unwrap_or(&SeatRequests::default()), &now, probed);
         if o.history {
             let (last, release) = history(&ctx.chain, &s.address);
             row["last_activity_unix"] = json!(last);
